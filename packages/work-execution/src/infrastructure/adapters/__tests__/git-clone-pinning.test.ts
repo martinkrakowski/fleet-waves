@@ -102,7 +102,7 @@ describe('pinned argv builders', () => {
       'env', 'GIT_ALLOW_PROTOCOL=file:https:ssh', 'GIT_NO_LAZY_FETCH=1', 'GIT_TERMINAL_PROMPT=0',
       'git', '-C', '/x',
       '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.sshCommand=ssh',
-      'push', '--receive-pack=git-receive-pack', '--no-verify', '--no-recurse-submodules',
+      'push', '--receive-pack=git-receive-pack', '--no-verify', '--no-recurse-submodules', '--no-follow-tags', '--no-signed',
       'origin', 'a'.repeat(40) + ':refs/heads/fleet/run-1',
     ]);
     expect(push).not.toContain('--upload-pack=git-upload-pack');

@@ -49,7 +49,7 @@ export function pinnedLocalGitArgv(repoOrWorktreePath: string, gitArgs: readonly
 
 /**
  * One git call that reaches the remote, pinned. A `push` runs the fixed
- * receive-pack, no hooks and no submodule recursion; the caller passes the
+ * receive-pack, no hooks, no submodule recursion, no tags pushed along and no signed push; the caller passes the
  * literal remote `origin` and one refspec as the trailing arguments.
  */
 export function pinnedRemoteGitArgv(
@@ -62,7 +62,7 @@ export function pinnedRemoteGitArgv(
     'git', '-C', repoPath, ...CLONE_GIT_CONFIG_PINS,
     subcommand,
     ...(subcommand === 'push'
-      ? ['--receive-pack=git-receive-pack', '--no-verify', '--no-recurse-submodules']
+      ? ['--receive-pack=git-receive-pack', '--no-verify', '--no-recurse-submodules', '--no-follow-tags', '--no-signed']
       : ['--upload-pack=git-upload-pack']),
     ...(subcommand === 'fetch' ? ['--no-auto-maintenance', '--no-recurse-submodules'] : []),
     ...trailingArgs,

@@ -1,6 +1,7 @@
 // GCPARK1d: `conductor worktrees release [--dry-run] [--yes] [--grace-minutes N]`. The use case has its own
 // unit tests; here the flags, the dry-run default without --yes, the schedule lease, the journal-failed
 // message and the exit codes are pinned with the use case stubbed.
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import * as path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -34,7 +35,7 @@ const completed = (extra: Partial<Extract<ReleaseParkedWorktreesResult, { outcom
   ...extra,
 });
 
-async function run(runtime: FleetCliRuntime, args: readonly string[], stateDir: string | null) {
+async function run(runtime: FleetCliRuntime, args: readonly string[], stateDir: string | null, extra: Record<string, unknown> = {}) {
   const stdout: string[] = [];
   const stderr: string[] = [];
   const code = await runCli(
@@ -42,7 +43,7 @@ async function run(runtime: FleetCliRuntime, args: readonly string[], stateDir: 
     { stdout: (t: string) => void stdout.push(t), stderr: (t: string) => void stderr.push(t) },
     runtime,
     undefined, undefined, undefined, undefined, undefined, undefined,
-    stateDir === null ? { now: () => NOW } : { now: () => NOW, stateDir },
+    stateDir === null ? { now: () => NOW, ...extra } : { now: () => NOW, stateDir, ...extra },
   );
   return { code, stdout, stderr };
 }
@@ -135,6 +136,46 @@ describe('conductor worktrees release (GCPARK1d)', () => {
     expect(text).toContain(RUN);
     expect(text).toContain('fleet/' + RUN);
     expect(text).toContain('/srv/wt/x.attempt-1.park.patch');
+  });
+
+  it('passes a start deadline inside the lease for a live release and none for a dry run', async () => {
+    const stateDir = tempStateDir();
+    const live = stubbed(stateDir, completed());
+    const before = Date.now();
+    await run(live.runtime, ['release', '--yes'], stateDir);
+    const deadline = (live.spy.mock.calls[0]![0] as { deadlineAtMs: number }).deadlineAtMs;
+    expect(deadline).toBeGreaterThanOrEqual(before + 24 * 60_000);
+    expect(deadline).toBeLessThanOrEqual(Date.now() + 26 * 60_000);
+    const dry = stubbed(stateDir, completed());
+    await run(dry.runtime, ['release'], stateDir);
+    expect(dry.spy.mock.calls[0]![0]).not.toHaveProperty('deadlineAtMs');
+  });
+
+  it('exits 1 and says to run again when the start window ended before every run was looked at', async () => {
+    const stateDir = tempStateDir();
+    const { runtime } = stubbed(stateDir, completed({ dryRun: false, stoppedAtDeadline: true }));
+    const result = await run(runtime, ['release', '--yes'], stateDir);
+    expect(result.code).toBe(1);
+    expect(result.stderr.join('')).toContain('run it again');
+  });
+
+  it('releases the schedule lease on SIGINT and SIGTERM and exits 130 or 143', async () => {
+    for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]] as const) {
+      const stateDir = tempStateDir();
+      const source = new EventEmitter();
+      const { runtime } = stubbed(stateDir, () => new Promise<ReleaseParkedWorktreesResult>(() => undefined));
+      const pending = run(runtime, ['release', '--yes'], stateDir, { signalSource: source, signalGraceMs: 20 });
+      for (let i = 0; i < 200 && source.listenerCount(signal) === 0; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      source.emit(signal);
+      const result = await pending;
+      expect(result.code, signal).toBe(code);
+      expect(result.stderr.join('')).toContain('the lease was released');
+      const after = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(stateDir));
+      expect(await after.claim(Date.parse(NOW), false, 1000, true)).toBeNull();
+      expect(source.listenerCount('SIGINT') + source.listenerCount('SIGTERM')).toBe(0);
+    }
   });
 
   it('exits 1 when any run was refused or the sweep did not complete, and 0 otherwise', async () => {

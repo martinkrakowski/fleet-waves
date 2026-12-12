@@ -938,21 +938,64 @@ describe('ResumeLaneRunUseCase request-time fix-no-progress for a released workt
     expect(order).toEqual([]);
   });
 
+  const recreateEntry = (phase: 'intent' | 'completed'): ActionJournalEntryRecord => ({
+    id: ATTEMPT + ':collect:worktree-recreate:' + phase + ':1',
+    attemptId: ATTEMPT,
+    workOrderId: WO,
+    action: 'collect',
+    baseCommit: BASE_COMMIT,
+    recordedAtIso: LATER,
+    status: 'completed',
+    sessionId: null,
+    detail: formatWorktreeRecreateDetail(phase, FACT),
+  });
+
   it('keeps the plain refusal once a recreate was begun for the fact', async () => {
-    const intent: ActionJournalEntryRecord = {
-      id: ATTEMPT + ':collect:worktree-recreate:intent:1',
-      attemptId: ATTEMPT,
-      workOrderId: WO,
-      action: 'collect',
-      baseCommit: BASE_COMMIT,
-      recordedAtIso: LATER,
-      status: 'completed',
-      sessionId: null,
-      detail: formatWorktreeRecreateDetail('intent', FACT),
-    };
-    const { fx, order, calls } = await released(FACT, [intent]);
+    const { fx, order, calls } = await released(FACT, [recreateEntry('intent')]);
     expect(await requestOf(fx)).toMatchObject({ outcome: 'refused', reason: 'fix-no-progress' });
     expect(order).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it('keeps the plain refusal once a recreate completed: at request time any state but none refuses', async () => {
+    const { fx, order, calls } = await released(FACT, [recreateEntry('completed')]);
+    expect(await requestOf(fx)).toMatchObject({ outcome: 'refused', reason: 'fix-no-progress' });
+    expect(order).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it('keeps the plain refusal when the fact names another attempt than the run\'s last', async () => {
+    const other: WorktreeReleasedFact = { ...FACT, attemptId: 'attempt-other' };
+    const entry: ActionJournalEntryRecord = { ...releaseEntry(FACT), detail: formatWorktreeReleasedDetail(other) };
+    const { fx, order, calls } = await released(FACT);
+    fx.executionJournal.entries.length = 0;
+    fx.executionJournal.entries.push(entry);
+    expect(await requestOf(fx)).toMatchObject({ outcome: 'refused', reason: 'fix-no-progress' });
+    expect(order).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it('keeps the plain refusal when the journal cannot be read or is malformed', async () => {
+    for (const listed of [
+      () => Promise.reject(new Error('disk')),
+      () => Promise.resolve('not-an-array'),
+      () => Promise.resolve([null]),
+      () => Promise.resolve([{ action: 'collect', status: 'completed', detail: 'worktree-released/v1 runId=x' }]),
+    ]) {
+      const { fx, order, calls } = await released(FACT);
+      (fx.executionJournal as { listJournalEntriesForAttempt: unknown }).listJournalEntriesForAttempt = listed;
+      expect(await requestOf(fx)).toMatchObject({ outcome: 'refused', reason: 'fix-no-progress' });
+      expect(order).toEqual([]);
+      expect(calls).toEqual([]);
+    }
+  });
+
+  it('inspects the live worktree as before when the recreate dependencies are not wired, calling no recreate method', async () => {
+    const order: string[] = [];
+    const { ws, calls } = workspaceFake();
+    const fx = await resumeFixture({ workspace: ws, park: FIX_NO_PROGRESS_PARK, order, withRecreate: false });
+    expect(await requestOf(fx)).toMatchObject({ outcome: 'refused' });
+    expect(order).toEqual(['inspectWorktree']);
     expect(calls).toEqual([]);
   });
 

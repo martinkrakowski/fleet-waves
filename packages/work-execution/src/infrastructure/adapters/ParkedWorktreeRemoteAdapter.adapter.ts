@@ -7,9 +7,11 @@
  * (no force, no `+`, fixed receive-pack, no hooks, no submodule recursion), run
  * only after the clone's configuration passed the trust check including the
  * push-target keys, and never for a protected branch, a release branch or the
- * project's default branch.
+ * project's default branch. The repository root must be the run's own recorded
+ * clone for the recorded host (read from the project profile), never another clone.
  */
 
+import type { ProjectProfileReadPort } from '../../application/ports/out/ProjectProfileReadPort.out-port.js';
 import type { ParkedWorktreeRemotePort } from '../../application/ports/out/ParkedWorktreeRemotePort.out-port.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { isProtectedParkBranchName, isSafeParkBranchName } from '../../domain/park-release.js';
@@ -28,6 +30,8 @@ const MAX_PATH_LENGTH = 4096;
 
 export interface ParkedWorktreeRemoteAdapterOptions {
   readonly executorForRecordedHost: (recorded: AttemptRunnerRecord) => ExecutorForRecordedHostResult;
+  /** Where the project's recorded clone is read: the only repository a push or a read may address. */
+  readonly profileRead: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
 }
 
 function isCleanAbsolutePath(value: unknown): value is string {
@@ -58,12 +62,36 @@ export class ParkedWorktreeRemoteAdapter implements ParkedWorktreeRemotePort {
     }
   }
 
+  /**
+   * True only when `repositoryRoot` is the project's recorded clone path for the
+   * recorded host. `null` when the profile could not be read.
+   */
+  private async isRecordedClone(projectId: unknown, repositoryRoot: string, recordedHost: AttemptRunnerRecord): Promise<boolean | null> {
+    const hostName = (recordedHost as { readonly hostName?: unknown }).hostName;
+    if (typeof projectId !== 'string' || projectId === '' || typeof hostName !== 'string' || hostName === '') {
+      return false;
+    }
+    try {
+      const profile: unknown = await this.options.profileRead.readProjectProfile(projectId);
+      const clones = (profile as { readonly clones?: unknown } | null)?.clones;
+      if (typeof clones !== 'object' || clones === null || !Object.hasOwn(clones, hostName)) {
+        return false;
+      }
+      const clone = (clones as Record<string, unknown>)[hostName];
+      const path = typeof clone === 'object' && clone !== null ? (clone as { readonly path?: unknown }).path : undefined;
+      return typeof path === 'string' && path === repositoryRoot;
+    } catch {
+      return null;
+    }
+  }
+
   async pushBranch(request: {
     readonly repositoryRoot: string;
     readonly worktreePath: string;
     readonly headSha: string;
     readonly branchName: string;
     readonly defaultBranch?: string | null;
+    readonly projectId: string;
     readonly recordedHost: AttemptRunnerRecord;
   }): Promise<
     | { readonly outcome: 'pushed' }
@@ -77,6 +105,13 @@ export class ParkedWorktreeRemoteAdapter implements ParkedWorktreeRemotePort {
       }
       if (isProtectedParkBranchName(branchName, request.defaultBranch)) {
         return { outcome: 'refused', reason: 'protected-branch' };
+      }
+      const bound = await this.isRecordedClone(request.projectId, repositoryRoot, request.recordedHost);
+      if (bound === null) {
+        return { outcome: 'unknown', reason: 'profile-unreadable' };
+      }
+      if (!bound) {
+        return { outcome: 'refused', reason: 'not-the-recorded-clone' };
       }
       const executor = this.executorFor(request.recordedHost);
       if (executor === null) {
@@ -112,12 +147,17 @@ export class ParkedWorktreeRemoteAdapter implements ParkedWorktreeRemotePort {
   async readRemoteBranchHead(request: {
     readonly repositoryRoot: string;
     readonly branchName: string;
+    readonly projectId: string;
     readonly recordedHost: AttemptRunnerRecord;
   }): Promise<{ readonly outcome: 'read'; readonly headSha: string | null } | { readonly outcome: 'unknown'; readonly reason: string }> {
     try {
       const { repositoryRoot, branchName } = request;
       if (!isCleanAbsolutePath(repositoryRoot) || !isSafeParkBranchName(branchName)) {
         return { outcome: 'unknown', reason: 'invalid-request' };
+      }
+      const bound = await this.isRecordedClone(request.projectId, repositoryRoot, request.recordedHost);
+      if (bound !== true) {
+        return { outcome: 'unknown', reason: bound === null ? 'profile-unreadable' : 'not-the-recorded-clone' };
       }
       const executor = this.executorFor(request.recordedHost);
       if (executor === null) {

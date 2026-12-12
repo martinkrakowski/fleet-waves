@@ -107,4 +107,33 @@ describe('WorkspaceAdapter.verifySavedPatchExact', () => {
       }
     }
   });
+
+  it('is false for a clone whose configuration carries an untrusted key, and generates no diff', async () => {
+    const { repo, patch, adapter, rec } = await dirtyRepo();
+    await git(repo, ['config', 'http.proxy', 'x']);
+    rec.commands.length = 0;
+    expect(await adapter.verifySavedPatchExact({ worktreePath: repo, patchPath: patch })).toBe(false);
+    expect(rec.commands.some((argv) => argv.includes('read-tree'))).toBe(false);
+  });
+
+  it('is false when cmp reports an error exit, and still removes its temporary diff', async () => {
+    const { repo, patch, patchesDir } = await dirtyRepo();
+    const failingCmp = new WorkspaceAdapter({
+      executor: {
+        run: (argv, options) =>
+          argv[0] === 'cmp'
+            ? Promise.resolve({ exitCode: 2, signal: null, stdout: '', stderr: '' })
+            : new LocalExecutor().run(argv, options),
+      },
+    });
+    expect(await failingCmp.verifySavedPatchExact({ worktreePath: repo, patchPath: patch })).toBe(false);
+    expect((await fs.readdir(patchesDir)).sort()).toEqual(['saved.park.patch']);
+    const throwingCmp = new WorkspaceAdapter({
+      executor: {
+        run: (argv, options) => (argv[0] === 'cmp' ? Promise.reject(new Error('boom')) : new LocalExecutor().run(argv, options)),
+      },
+    });
+    expect(await throwingCmp.verifySavedPatchExact({ worktreePath: repo, patchPath: patch })).toBe(false);
+    expect((await fs.readdir(patchesDir)).sort()).toEqual(['saved.park.patch']);
+  });
 });

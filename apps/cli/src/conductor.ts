@@ -3088,8 +3088,13 @@ function printWorktreeSummary(summary: Awaited<ReturnType<typeof sweepWorktrees>
     : 1;
 }
 
-/** The lease a live `worktrees release` holds: the sweep releases at most 8 runs, each bounded by its own call deadlines. */
-const WORKTREE_RELEASE_LEASE_MS = 30 * 60_000;
+/**
+ * The lease a live `worktrees release` holds (60 minutes) and the time after which it starts no further run
+ * (25 minutes): a run already begun is bounded by its own call deadlines (about twelve calls of at most 150 s),
+ * so the last run ends inside the lease. A signal releases the lease like `worktrees gc` does.
+ */
+const WORKTREE_RELEASE_LEASE_MS = 60 * 60_000;
+const WORKTREE_RELEASE_START_WINDOW_MS = 25 * 60_000;
 
 /**
  * GCPARK1d: `conductor worktrees release [--dry-run] [--yes] [--grace-minutes N]`. Releases the worktrees
@@ -3097,7 +3102,8 @@ const WORKTREE_RELEASE_LEASE_MS = 30 * 60_000;
  * own branch, uncommitted edits are saved as an exactly-verified patch, then the worktree is removed and a
  * fact is journalled so a resume can recreate it. Without `--yes` it behaves as `--dry-run` and removes
  * nothing. A live run needs a durable state directory and claims the same worktree-schedule lease as
- * `worktrees gc`, so the two never run together. Prints one JSON document; a `journal-failed` refusal (the
+ * `worktrees gc`, so the two never run together; the lease is 60 minutes, no run starts after the first 25,
+ * and SIGINT or SIGTERM releases the lease (exit 130 or 143). Prints one JSON document; a `journal-failed` refusal (the
  * tree is gone and the branch pushed, but no fact was written) also prints the branch and patch path to
  * stderr. Exit 0 when nothing was refused, 1 otherwise, 2 on a usage error.
  */
@@ -3145,15 +3151,63 @@ async function worktreesReleaseCommand(
       return 1;
     }
   }
+  // A signal releases the lease (once) before the process ends; the handler only sets a flag. The release in
+  // flight is not cancelled: it ends on its own call deadlines, so the signalled command waits a grace period.
+  let releasing: Promise<void> | null = null;
+  const releaseOnce = (): Promise<void> => (releasing ??= (gate?.release() ?? Promise.resolve()).catch(() => undefined));
+  let resolveInterrupted: (signal: NodeJS.Signals) => void = () => undefined;
+  const interrupted = new Promise<NodeJS.Signals>((resolve) => {
+    resolveInterrupted = resolve;
+  });
+  let signalled = false;
+  const onSigint = (): void => {
+    if (!signalled) {
+      signalled = true;
+      resolveInterrupted('SIGINT');
+    }
+  };
+  const onSigterm = (): void => {
+    if (!signalled) {
+      signalled = true;
+      resolveInterrupted('SIGTERM');
+    }
+  };
+  const source = options.signalSource ?? process;
+  if (gate !== null) {
+    source.on('SIGINT', onSigint);
+    source.on('SIGTERM', onSigterm);
+  }
   let result: Awaited<ReturnType<typeof runtime.conductor.releaseParkedWorktrees.releaseParkedWorktrees>>;
   try {
-    result = await runtime.conductor.releaseParkedWorktrees.releaseParkedWorktrees({
+    const sweep = runtime.conductor.releaseParkedWorktrees.releaseParkedWorktrees({
       dryRun,
       nowIso: nowIsoOf(options),
+      ...(dryRun ? {} : { deadlineAtMs: Date.now() + WORKTREE_RELEASE_START_WINDOW_MS }),
       ...(graceMinutes === undefined ? {} : { graceMinutes }),
     });
+    const settled = sweep.then(
+      () => undefined,
+      () => undefined,
+    );
+    const first = await Promise.race([sweep.then((value) => ({ value })), interrupted.then((signal) => ({ signal }))]);
+    if ('signal' in first) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        settled,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, options.signalGraceMs ?? 20_000);
+        }),
+      ]);
+      clearTimeout(timer);
+      await releaseOnce();
+      io.stderr(`conductor worktrees release: interrupted by ${first.signal}; the lease was released\n`);
+      return first.signal === 'SIGINT' ? 130 : 143;
+    }
+    result = first.value;
   } finally {
-    await gate?.release();
+    source.removeListener('SIGINT', onSigint);
+    source.removeListener('SIGTERM', onSigterm);
+    await releaseOnce();
   }
   io.stdout(`${JSON.stringify(result)}\n`);
   if (result.outcome !== 'completed') {
@@ -3167,7 +3221,10 @@ async function worktreesReleaseCommand(
       );
     }
   }
-  return result.refused.length > 0 ? 1 : 0;
+  if (result.stoppedAtDeadline === true) {
+    io.stderr('conductor worktrees release: the start window ended before every parked run was looked at; run it again\n');
+  }
+  return result.refused.length > 0 || result.stoppedAtDeadline === true ? 1 : 0;
 }
 
 /** The longest one dry-run survey of orphan worktrees runs before it reports `capped`. */

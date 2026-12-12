@@ -16,6 +16,7 @@ import {
   ReleaseParkedWorktreesUseCase,
   type AttemptRunnerRecord,
   type ExecutorForRecordedHostResult,
+  type ProjectProfileReadPort,
   type ReleaseParkedWorktreesDependencies,
 } from '@fleet/work-execution';
 
@@ -24,8 +25,10 @@ export const WORKTREE_RELEASE_CALL_TIMEOUT_MS = 150_000;
 
 export type WorktreeReleaseInput = Pick<
   ReleaseParkedWorktreesDependencies,
-  'runRepo' | 'runJournal' | 'attemptRepo' | 'workOrderRepo' | 'executionJournal' | 'profileRead' | 'workspace'
+  'runRepo' | 'runJournal' | 'attemptRepo' | 'workOrderRepo' | 'executionJournal' | 'workspace'
 > & {
+  /** Required here: the remote adapter binds every push and read to the project's recorded clone. */
+  readonly profileRead: ProjectProfileReadPort;
   readonly executorForRecordedHost: (recorded: AttemptRunnerRecord) => ExecutorForRecordedHostResult;
 };
 
@@ -36,9 +39,12 @@ export function buildWorktreeRelease(input: WorktreeReleaseInput): ReleaseParked
     attemptRepo: input.attemptRepo,
     workOrderRepo: input.workOrderRepo,
     executionJournal: input.executionJournal,
-    ...(input.profileRead !== undefined ? { profileRead: input.profileRead } : {}),
+    profileRead: input.profileRead,
     ...(input.workspace !== undefined ? { workspace: input.workspace } : {}),
-    remote: new ParkedWorktreeRemoteAdapter({ executorForRecordedHost: input.executorForRecordedHost }),
+    remote: new ParkedWorktreeRemoteAdapter({
+      executorForRecordedHost: input.executorForRecordedHost,
+      profileRead: input.profileRead,
+    }),
     isProxy: types.isProxy,
     storeCallTimeoutMs: WORKTREE_RELEASE_CALL_TIMEOUT_MS,
   });

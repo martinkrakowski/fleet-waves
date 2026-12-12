@@ -292,7 +292,7 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
    * `PARK_ESCALATION_UNCOMMITTED_PATHS_MAX`, so no unbounded hostile input
    * is ever iterated and no getter ever runs.
    */
-  private async dirtyWorktreeFactOf(record: LaneRunRecord): Promise<DirtyWorktreeFact | null> {
+  private async dirtyWorktreeFactOf(record: LaneRunRecord, when: 'request' | 'apply'): Promise<DirtyWorktreeFact | null> {
     const inspect = this.deps.worktreeInspect;
     const attemptRepo = this.deps.attemptRepo;
     if (inspect?.inspectWorktree === undefined || attemptRepo?.findAttemptById === undefined) {
@@ -325,7 +325,7 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     }
     // GCPARK1d: a worktree that was released (removed, its tracked edits saved as a patch) cannot be
     // inspected on disk. Its dirty fact comes from the release fact, with zero workspace calls.
-    const released = await this.releasedDirtyFactOf(record, attemptId, worktreePath, headCommit);
+    const released = await this.releasedDirtyFactOf(record, attemptId, worktreePath, headCommit, when);
     if (released !== undefined) {
       return released;
     }
@@ -374,9 +374,10 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
    * GCPARK1d: the dirty fact of a run whose worktree was released. `undefined` when the run has no
    * release fact (or the recreate dependencies are not wired), so the live worktree is inspected as
    * before; `null` (the plain refusal, no workspace call) when a fact exists but cannot stand for the
-   * record: a recreate already begun or finished, a fact of another run, attempt or worktree path, an
-   * unreadable journal, or a clean release (no saved patch, nothing to escalate); `undefined` too once the
-   * recreate completed (the tree is back on disk); otherwise a dirty
+   * record: a recreate already begun, a fact of another run, attempt or worktree path, an unreadable
+   * journal, or a clean release (no saved patch, nothing to escalate); at request time a completed recreate
+   * is a plain refusal too, while at apply time (after this resume's own recreate step) it is `undefined`,
+   * so the live tree decides; otherwise a dirty
    * fact whose `headAdvanced` compares the released head with the attempt's recorded head.
    * Apply time still decides from the recreated tree.
    */
@@ -385,6 +386,7 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     attemptId: string,
     worktreePath: string,
     headCommit: string,
+    when: 'request' | 'apply',
   ): Promise<DirtyWorktreeFact | null | undefined> {
     const deps = this.deps.worktreeRecreate;
     if (deps === undefined) {
@@ -412,8 +414,8 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     }
     const fact = latest.fact;
     const recreateState = worktreeRecreateStateOfItems(journal, fact);
-    if (recreateState === 'completed') {
-      // Already recreated: the worktree exists on disk again, so the live tree decides.
+    if (recreateState === 'completed' && when === 'apply') {
+      // Already recreated by this resume's own recreate step: the tree is on disk again, so the live tree decides.
       return undefined;
     }
     if (
@@ -438,8 +440,9 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     record: LaneRunRecord,
     facts: ResumeFacts,
     expectedRevision: number,
+    when: 'request' | 'apply',
   ): Promise<ReturnType<typeof checkParkEscalation> | null> {
-    const dirtyWorktree = await this.dirtyWorktreeFactOf(record);
+    const dirtyWorktree = await this.dirtyWorktreeFactOf(record, when);
     if (dirtyWorktree === null) {
       return null;
     }
@@ -608,7 +611,7 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
       // resume check order first, so a stop, a stale revision or a one-way
       // door is never bypassed by the escalation.
       if (check.reason === 'fix-no-progress') {
-        const esc = await this.escalationCheck(record, facts, expected);
+        const esc = await this.escalationCheck(record, facts, expected, 'request');
         if (esc === null) {
           return { outcome: 'refused', reason: 'fix-no-progress' };
         }
@@ -1061,7 +1064,7 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
       if (recreateRefusal !== null) {
         return { outcome: 'refused', key: first.key, reason: recreateRefusal };
       }
-      const esc = await this.escalationCheck(record, facts, first.expectedRevision ?? record.revision);
+      const esc = await this.escalationCheck(record, facts, first.expectedRevision ?? record.revision, 'apply');
       if (esc === null) {
         await this.appendResult(runId, first.key as string, 'refused', 'fix-no-progress', nowIso);
         return { outcome: 'refused', key: first.key, reason: 'fix-no-progress' };

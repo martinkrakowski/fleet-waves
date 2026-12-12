@@ -17,6 +17,8 @@ export interface ParkedWorktreeRemotePort {
     readonly branchName: string;
     /** The profile's default branch (never pushed to), when it declares one. */
     readonly defaultBranch?: string | null;
+    /** The run's project: the adapter accepts only that project's recorded clone for the host. */
+    readonly projectId: string;
     readonly recordedHost: AttemptRunnerRecord;
   }): Promise<
     | { readonly outcome: 'pushed' }
@@ -27,6 +29,8 @@ export interface ParkedWorktreeRemotePort {
   readRemoteBranchHead?(request: {
     readonly repositoryRoot: string;
     readonly branchName: string;
+    /** The run's project: the adapter accepts only that project's recorded clone for the host. */
+    readonly projectId: string;
     readonly recordedHost: AttemptRunnerRecord;
   }): Promise<
     | { readonly outcome: 'read'; readonly headSha: string | null }
