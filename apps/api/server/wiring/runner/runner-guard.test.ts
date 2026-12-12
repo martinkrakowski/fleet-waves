@@ -1,5 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
-import { createApp, defineEventHandler, toWebHandler } from "h3";
+import { connect } from "node:net";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { createApp, defineEventHandler, toNodeListener, toWebHandler } from "h3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import guard from "../../middleware/01.runner-guard.js";
 import security from "../../middleware/security.js";
@@ -13,6 +16,11 @@ import {
   type JobTokenVerifierPort,
   type RunnerCredentialPort,
 } from "./runner-credentials.js";
+import {
+  RUNNER_AUTH_MAX_FAILURES,
+  configureTrustedTlsProxies,
+  resetRunnerAuthRateLimiter,
+} from "./runner-limits.js";
 
 const newToken = (): string => randomBytes(32).toString("base64url");
 const PULL = "/runner/v1/leases";
@@ -56,6 +64,7 @@ const UNAUTH = { error: "Unauthorized" };
 const FORBID = { error: "Forbidden" };
 
 beforeEach(() => {
+  resetRunnerAuthRateLimiter();
   runtimeToken = newToken();
   runnerToken = newToken();
   otherToken = newToken();
@@ -73,6 +82,7 @@ beforeEach(() => {
   handle = build();
 });
 afterEach(() => {
+  resetRunnerAuthRateLimiter();
   configureFleetApiRuntime(null);
   setActiveApiToken(null);
   configureRunnerCredentialPort(null);
@@ -295,5 +305,231 @@ describe("every runner path", () => {
     expect((await call("/v1/projects", bearer(runtimeToken))).status).toBe(200);
     configureFleetApiRuntime(null);
     expect((await call("/v1/projects")).status).toBe(200);
+  });
+});
+
+describe("runner request limits", () => {
+  const OVER = 64 * 1024 + 1;
+  let server: Server;
+  let base: string;
+  let reached: number;
+  let savedRemote: string | undefined;
+  let failStreams = false;
+
+  const listen = async (): Promise<void> => {
+    const app = createApp();
+    app.use(
+      defineEventHandler((event) => {
+        if (failStreams) {
+          setTimeout(() => event.node.req.emit("error", new Error("stream failed")), 100);
+        }
+      }),
+    );
+    app.use(guard);
+    app.use(security);
+    app.use(defineEventHandler(() => { reached += 1; return { ok: true }; }));
+    server = createServer(toNodeListener(app));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  };
+  const send = async (path: string, init: RequestInit = {}) => {
+    const response = await fetch(`${base}${path}`, init);
+    return { response, text: await response.text() };
+  };
+  const forwarded = (source: string, token: string): Record<string, string> => ({
+    ...bearer(token),
+    "x-forwarded-for": source,
+  });
+
+  beforeEach(async () => {
+    reached = 0;
+    failStreams = false;
+    savedRemote = process.env.FLEET_API_ALLOW_REMOTE;
+    delete process.env.FLEET_API_ALLOW_REMOTE;
+    configureTrustedTlsProxies(null);
+    await listen();
+  });
+  afterEach(async () => {
+    configureTrustedTlsProxies(null);
+    if (savedRemote === undefined) {
+      delete process.env.FLEET_API_ALLOW_REMOTE;
+    } else {
+      process.env.FLEET_API_ALLOW_REMOTE = savedRemote;
+    }
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it("answers 401 for failures 1-10 from one source and 429 with Retry-After on the 11th", async () => {
+    for (let i = 1; i <= RUNNER_AUTH_MAX_FAILURES; i += 1) {
+      expect((await send(PULL, { headers: bearer(newToken()) })).response.status, `failure ${i}`).toBe(401);
+    }
+    const limited = await send(PULL, { headers: bearer(runnerToken) });
+    expect(limited.response.status).toBe(429);
+    expect(limited.response.headers.get("cache-control")).toBe("no-store");
+    expect(Number(limited.response.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+    expect(limited.text).toBe(JSON.stringify({ error: "Too Many Requests" }));
+    expect(limited.text).not.toContain(runnerToken);
+    expect(reached).toBe(0);
+  });
+
+  it("gives a source-limited and a credential-limited refusal the same status, body and headers", async () => {
+    // Credential limit: one unknown token tried from many sources, never reaching a source limit.
+    const shared = newToken();
+    configureTrustedTlsProxies(["127.0.0.1"]);
+    for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES; i += 1) {
+      await send(PULL, { headers: forwarded(`198.51.100.${i + 1}`, shared) });
+    }
+    const byCredential = await send(PULL, { headers: forwarded("198.51.100.99", shared) });
+    // Source limit: many tokens from one source.
+    for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES; i += 1) {
+      await send(PULL, { headers: forwarded("203.0.113.5", newToken()) });
+    }
+    const bySource = await send(PULL, { headers: forwarded("203.0.113.5", newToken()) });
+    expect(byCredential.response.status).toBe(429);
+    expect(bySource.response.status).toBe(429);
+    expect(byCredential.text).toBe(bySource.text);
+    expect(byCredential.response.headers.get("cache-control")).toBe(bySource.response.headers.get("cache-control"));
+    expect(byCredential.response.headers.has("retry-after")).toBe(true);
+  });
+
+  it("does not let bad bearers from one source lock another source out of the same job", async () => {
+    configureTrustedTlsProxies(["127.0.0.1"]);
+    configureJobTokenVerifierPort({ verify: (token) => (token === jobToken ? { ok: true } : { ok: false, reason: "unknown" }) });
+    for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES; i += 1) {
+      expect((await send(JOB, { headers: forwarded("198.51.100.1", newToken()) })).response.status).toBe(401);
+    }
+    expect((await send(JOB, { headers: forwarded("198.51.100.1", jobToken) })).response.status).toBe(429);
+    expect((await send(JOB, { headers: forwarded("198.51.100.2", jobToken) })).response.status).toBe(200);
+  });
+
+  it("never counts port-null, port-throw or malformed-result refusals against a valid token", async () => {
+    configureJobTokenVerifierPort(null);
+    for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES + 5; i += 1) {
+      expect((await send(JOB, { headers: bearer(jobToken) })).response.status).toBe(401);
+    }
+    configureJobTokenVerifierPort({ verify: () => { throw new Error("boom"); } });
+    for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES + 5; i += 1) {
+      expect((await send(JOB, { headers: bearer(jobToken) })).response.status).toBe(401);
+    }
+    configureJobTokenVerifierPort({ verify: () => ({ ok: "maybe" }) as never });
+    for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES + 5; i += 1) {
+      expect((await send(JOB, { headers: bearer(jobToken) })).response.status).toBe(401);
+    }
+    configureRunnerCredentialPort(null);
+    for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES + 5; i += 1) {
+      expect((await send(PULL, { headers: bearer(runnerToken) })).response.status).toBe(401);
+    }
+    configureRunnerCredentialPort({ authenticate: () => ({ ok: "maybe" }) as never });
+    for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES + 5; i += 1) {
+      expect((await send(PULL, { headers: bearer(runnerToken) })).response.status).toBe(401);
+    }
+    configureRunnerCredentialPort(fakePort(new Map([[runnerToken, { runnerId: "runner-a", hostScope: "host-a" }]])));
+    expect((await send(PULL, { headers: bearer(runnerToken) })).response.status).toBe(200);
+  });
+
+  it("does not count 404, origin, 413 or 429 refusals toward the budget", async () => {
+    for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES + 5; i += 1) {
+      expect((await send("/runner/v1/other", { headers: bearer(runnerToken) })).response.status).toBe(404);
+      expect((await send(PULL, { headers: { ...bearer(runnerToken), origin: "https://example.test" } })).response.status).toBe(403);
+      const big = await send(PULL, { method: "POST", headers: bearer(newToken()), body: "x".repeat(OVER) });
+      expect(big.response.status).toBe(413);
+    }
+    expect((await send(PULL, { headers: bearer(runnerToken) })).response.status).toBe(200);
+  });
+
+  it("refuses a declared oversize body with 413 and no-store before authentication and before the handler", async () => {
+    const result = await send(PULL, { method: "POST", headers: bearer(runnerToken), body: "x".repeat(OVER) });
+    expect(result.response.status).toBe(413);
+    expect(result.response.headers.get("cache-control")).toBe("no-store");
+    expect(result.text).toBe(JSON.stringify({ error: "Payload Too Large" }));
+    expect(reached).toBe(0);
+  });
+
+  it("refuses a chunked oversize body from an authenticated runner with 413 while it streams", async () => {
+    const chunk = new Uint8Array(16 * 1024).fill(97);
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent >= 8) {
+          controller.close();
+          return;
+        }
+        sent += 1;
+        controller.enqueue(chunk);
+      },
+    });
+    const result = await send(PULL, { method: "POST", headers: bearer(runnerToken), body, duplex: "half" } as RequestInit);
+    expect(result.response.status).toBe(413);
+    expect(result.response.headers.get("cache-control")).toBe("no-store");
+    expect(reached).toBe(0);
+  });
+
+  it("does not read the stream of an unauthenticated chunked request: it is refused 401", async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(1024).fill(97));
+        controller.close();
+      },
+    });
+    const result = await send(PULL, { method: "POST", headers: bearer(newToken()), body, duplex: "half" } as RequestInit);
+    expect(result.response.status).toBe(401);
+    expect(reached).toBe(0);
+  });
+
+  it("passes a body of exactly the cap to the handler", async () => {
+    const result = await send(PULL, { method: "POST", headers: bearer(runnerToken), body: "x".repeat(64 * 1024) });
+    expect(result.response.status).toBe(200);
+    expect(reached).toBe(1);
+  });
+
+  it("answers a request stream that fails mid-body with a fixed 400, no-store, and does not count it", async () => {
+    failStreams = true;
+    const raw = await new Promise<string>((resolve, reject) => {
+      const socket = connect(Number(new URL(base).port), "127.0.0.1", () => {
+        socket.write(
+          `POST ${PULL} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer ${runnerToken}\r\ncontent-length: 100\r\n\r\nshort`,
+        );
+      });
+      let data = "";
+      socket.on("data", (d) => {
+        data += d.toString();
+        if (data.includes("\r\n\r\n") && data.includes("}")) {
+          socket.destroy();
+        }
+      });
+      socket.on("close", () => resolve(data));
+      socket.on("error", reject);
+    });
+    expect(raw).toMatch(/^HTTP\/1\.1 400/);
+    expect(raw.toLowerCase()).toContain("cache-control: no-store");
+    expect(raw).toContain(JSON.stringify({ error: "Bad Request" }));
+    expect(raw).not.toContain(runnerToken);
+    expect(reached).toBe(0);
+    failStreams = false;
+    for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES; i += 1) {
+      const retried = await send(PULL, { method: "POST", headers: bearer(newToken()), body: "x" });
+      expect(retried.response.status).toBe(401);
+    }
+  });
+
+  it("refuses plain HTTP on a remote listener with 403 and no-store, and counts nothing", async () => {
+    process.env.FLEET_API_ALLOW_REMOTE = "1";
+    for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES + 2; i += 1) {
+      const result = await send(PULL, { headers: bearer(runnerToken) });
+      expect(result.response.status).toBe(403);
+      expect(result.response.headers.get("cache-control")).toBe("no-store");
+    }
+    expect(reached).toBe(0);
+    delete process.env.FLEET_API_ALLOW_REMOTE;
+    expect((await send(PULL, { headers: bearer(runnerToken) })).response.status).toBe(200);
+  });
+
+  it("accepts a remote request only through a trusted proxy that states https", async () => {
+    process.env.FLEET_API_ALLOW_REMOTE = "1";
+    const headers = { ...bearer(runnerToken), "x-forwarded-proto": "https" };
+    expect((await send(PULL, { headers })).response.status).toBe(403);
+    configureTrustedTlsProxies(["127.0.0.1"]);
+    expect((await send(PULL, { headers })).response.status).toBe(200);
+    expect((await send(PULL, { headers: { ...headers, "x-forwarded-proto": "https, http" } })).response.status).toBe(403);
   });
 });
