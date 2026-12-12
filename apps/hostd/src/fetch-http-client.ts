@@ -70,7 +70,7 @@ async function nextChunk(reader: ChunkReader): Promise<Uint8Array | null> {
 
 async function readCounted(stream: unknown, limit: number): Promise<Uint8Array> {
   const reader = openReader(stream);
-  const chunks: Uint8Array[] = [];
+  const chunks: { readonly bytes: Uint8Array; readonly size: number }[] = [];
   let total = 0;
   try {
     for (;;) {
@@ -96,7 +96,7 @@ async function readCounted(stream: unknown, limit: number): Promise<Uint8Array> 
         }
         throw new Error(TOO_LARGE);
       }
-      chunks.push(chunk);
+      chunks.push({ bytes: chunk, size });
     }
   } finally {
     try {
@@ -107,9 +107,9 @@ async function readCounted(stream: unknown, limit: number): Promise<Uint8Array> 
   }
   const body = new Uint8Array(total);
   let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
+  for (const { bytes, size } of chunks) {
+    body.set(bytes, offset);
+    offset += size;
   }
   return body;
 }
