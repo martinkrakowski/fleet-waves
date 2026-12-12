@@ -52,6 +52,9 @@ const RUNTIME_ONLY = new Set([
   // Operator directory of the premerge receipt files `receipt-<pr>` (one directory per repository), read once at the
   // `conductor land adopt` CLI boundary (apps/cli/src/conductor-land.ts); no build or test output depends on it.
   "FLEET_LAND_RECEIPT_DIR",
+  // Operator file of literal path roots that need an owner approval, read per call by the same command
+  // (apps/cli/src/conductor-land.ts); no build or test output depends on it.
+  "FLEET_LAND_RESTRICTED_PATHS_FILE",
   // Operator path of the conductor lock file, read once by the drain-check CLI (apps/cli/src/conductor-drain-check.ts); a runtime path, not a build or test input.
   "FLEET_CONDUCTOR_LOCK",
   // Read at run time only to keep an operator-set ssh command for git calls (apps/cli/src/composition.ts); no build or test output depends on it.
