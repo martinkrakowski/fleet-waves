@@ -292,3 +292,48 @@ export function uncitedFindingIds(
   }
   return { ok: true, value: ids };
 }
+
+/** True when `path` is a clean repository-relative POSIX path. */
+function isRepoRelativePath(path: unknown): boolean {
+  if (typeof path !== 'string' || path.trim() === '' || path.trim() !== path || path.length > MAX_CITATION_PATH_LENGTH) {
+    return false;
+  }
+  if (path.startsWith('/') || path.includes('\\') || /^[A-Za-z]:/.test(path)) {
+    return false;
+  }
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(path)) {
+    return false;
+  }
+  return path.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..');
+}
+
+/**
+ * True when every blocker or major finding cites a clean repository-relative
+ * file. Minor and nit findings are exempt; an unknown severity is not. Reads
+ * through own data properties only, so an accessor or a throwing property is
+ * not anchored and no getter runs. A value that is not an array has no findings
+ * to check (the receipt's own validation refuses it).
+ */
+export function findingsAreRepoAnchored(findings: unknown): boolean {
+  if (!Array.isArray(findings)) {
+    return true;
+  }
+  for (let i = 0; i < findings.length; i += 1) {
+    const finding = ownData(findings, i);
+    if (finding === UNREADABLE || typeof finding !== 'object' || finding === null) {
+      return false;
+    }
+    const severity = ownData(finding, 'severity');
+    if (severity === UNREADABLE) {
+      return false;
+    }
+    if (severity === 'minor' || severity === 'nit') {
+      continue;
+    }
+    if (!isRepoRelativePath(ownData(finding, 'filePath'))) {
+      return false;
+    }
+  }
+  return true;
+}
