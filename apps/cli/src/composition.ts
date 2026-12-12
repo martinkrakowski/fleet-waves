@@ -1847,6 +1847,11 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     executionJournal,
     runRepo: conductor.laneRunRepository,
     runJournal: conductor.laneRunJournal,
+    // The pull-request close reads the forge and the attempts' journal; it takes no
+    // `leaseGuard` here, so it refuses `needs-lease-wiring` until the conductor
+    // command wraps it in the driver-lease guard (WOCLOSE1 plan).
+    attemptJournal: executionJournal,
+    ...(forgeMode === 'github' ? { forgeRead } : {}),
   });
 
   // SR6: `seats observe` is built here too, for the same reason as the close:
