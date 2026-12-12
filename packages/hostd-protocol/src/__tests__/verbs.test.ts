@@ -235,7 +235,7 @@ describe('gate.list', () => {
     expect(decodeGateListArgs({ prefixes: [JOB, 'b'.repeat(24)] }).ok).toBe(true);
     expect(decodeGateListArgs({ prefixes: [] }).ok).toBe(true);
     const entries = GATE_LIST_STATES.map((state) => ({ ...listEntry(), state }));
-    expect(decodeGateListResult({ entries })).toEqual({ ok: true, value: { entries } });
+    expect(decodeGateListResult({ entries, truncated: false, skipped: 0 })).toEqual({ ok: true, value: { entries, truncated: false, skipped: 0 } });
     expect(decodeGateListResult({ entries: [{ ...listEntry(), runId: null }] }).ok).toBe(true);
   });
 
