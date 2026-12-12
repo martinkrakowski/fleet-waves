@@ -73,6 +73,8 @@ const RUNTIME_ONLY = new Set([
   "GH_CONFIG_DIR",
   // Fleet installation and routing, read by the CLI/API composition roots at runtime.
   "FLEET_STATE_DIR",
+  // Operator checkout path read once by the conductor release-due command (apps/cli/src/conductor-release-due.ts); no build or test output depends on it.
+  "FLEET_RELEASE_CHECKOUT",
   "FLEET_INSTALLATION_FILE",
   "FLEET_API_URL",
   // The api review transport's endpoint and declared schema enforcement: read by the API and CLI
