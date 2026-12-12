@@ -42,6 +42,12 @@ export interface ReapLaneWorktreesRequest {
    * list also starts from the beginning.
    */
   readonly cursor?: string | null;
+  /**
+   * Bounds one pass to these run ids (each a well-formed run id; at most
+   * 4096); every other run is neither evaluated nor reported. Absent scans
+   * every run.
+   */
+  readonly runIds?: readonly string[];
 }
 
 /** One removed worktree: the run id and the kept branch's tip (null on a dry run). */
@@ -49,6 +55,11 @@ export interface RemovedLaneWorktreeEntry {
   readonly runId: string;
   /** The kept branch `fleet/<runId>`'s tip sha; null on a dry run, where nothing was removed. */
   readonly branchTip: string | null;
+  /**
+   * Present only when a merged run's dirty worktree was saved as a verified
+   * patch before it was cleaned and removed; absent for a clean worktree.
+   */
+  readonly patchPath?: string;
 }
 
 /** A refused or skipped run, with its typed reason. */
