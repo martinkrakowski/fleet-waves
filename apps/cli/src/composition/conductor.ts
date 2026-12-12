@@ -7,6 +7,7 @@ import { types } from 'node:util';
 import { newUlid } from '../ulid.js';
 import { autoMergeSettingsFromLoad } from '../auto-merge-settings.js';
 import { buildWorktreeRecreate } from './worktree-recreate.js';
+import { buildWorktreeRelease } from './worktree-release.js';
 
 import {
   ActionAuthorizationAdapter,
@@ -503,6 +504,17 @@ export function composeConductor(input: ComposeConductorInput) {
       actionAuthorization: unsealedRemovalAuthorization,
       runnerForAttempt,
       computeDigest: sha256HexDigest,
+    }),
+    // GCPARK1d: the operator-opt-in release of parked worktrees (conductor worktrees release --yes).
+    releaseParkedWorktrees: buildWorktreeRelease({
+      runRepo: laneRunRepository,
+      runJournal: laneRunJournal,
+      attemptRepo: attemptRepository,
+      workOrderRepo: workOrderRepository,
+      executionJournal,
+      profileRead,
+      workspace,
+      executorForRecordedHost,
     }),
     // GCU3: the operator-opt-in orphan-worktree sweep (conductor worktrees orphans).
     reapOrphanWorktrees: new ReapOrphanWorktreesUseCase({

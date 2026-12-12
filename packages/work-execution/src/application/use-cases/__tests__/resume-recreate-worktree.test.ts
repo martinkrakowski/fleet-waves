@@ -897,6 +897,75 @@ describe('ResumeLaneRunUseCase recreates a released worktree before resuming', (
   });
 });
 
+describe('ResumeLaneRunUseCase request-time fix-no-progress for a released worktree', () => {
+  const requestOf = (fx: ResumeFixture) =>
+    fx.resume.requestResume({ runId: RUN_ID, via: 'cli', entryId: newUlid(), nowIso: LATER, expectedRevision: 2 } as never);
+
+  async function released(fact: WorktreeReleasedFact, extra: readonly ActionJournalEntryRecord[] = []) {
+    const order: string[] = [];
+    const { ws, calls } = workspaceFake();
+    const fx = await resumeFixture({ workspace: ws, park: FIX_NO_PROGRESS_PARK, order });
+    fx.executionJournal.entries.length = 0;
+    fx.executionJournal.entries.push(releaseEntry(fact), ...extra);
+    return { fx, order, calls };
+  }
+
+  it('escalates from the release fact when the saved patch holds uncommitted work, reading no disk and calling no workspace method', async () => {
+    const { fx, order, calls } = await released(FACT);
+    const result = await requestOf(fx);
+    expect(result).not.toMatchObject({ outcome: 'refused' });
+    expect(order).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it('keeps the plain refusal for a clean release (no saved patch), with no disk read and no workspace call', async () => {
+    const { fx, order, calls } = await released({ ...FACT, patchPath: null });
+    expect(await requestOf(fx)).toMatchObject({ outcome: 'refused', reason: 'fix-no-progress' });
+    expect(order).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it('decides as for a live dirty tree when the released head differs from the attempt head: saved edits still escalate', async () => {
+    const { fx, order, calls } = await released({ ...FACT, headSha: 'e'.repeat(40) });
+    expect(await requestOf(fx)).not.toMatchObject({ outcome: 'refused' });
+    expect(order).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it('keeps the plain refusal when the fact names another worktree path', async () => {
+    const { fx, order } = await released({ ...FACT, worktreePath: '/srv/worktrees/wo-example-1/elsewhere' });
+    expect(await requestOf(fx)).toMatchObject({ outcome: 'refused', reason: 'fix-no-progress' });
+    expect(order).toEqual([]);
+  });
+
+  it('keeps the plain refusal once a recreate was begun for the fact', async () => {
+    const intent: ActionJournalEntryRecord = {
+      id: ATTEMPT + ':collect:worktree-recreate:intent:1',
+      attemptId: ATTEMPT,
+      workOrderId: WO,
+      action: 'collect',
+      baseCommit: BASE_COMMIT,
+      recordedAtIso: LATER,
+      status: 'completed',
+      sessionId: null,
+      detail: formatWorktreeRecreateDetail('intent', FACT),
+    };
+    const { fx, order, calls } = await released(FACT, [intent]);
+    expect(await requestOf(fx)).toMatchObject({ outcome: 'refused', reason: 'fix-no-progress' });
+    expect(order).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it('inspects the live worktree as before when the run has no release fact', async () => {
+    const order: string[] = [];
+    const { ws } = workspaceFake();
+    const fx = await resumeFixture({ workspace: ws, park: FIX_NO_PROGRESS_PARK, order });
+    fx.executionJournal.entries.length = 0;
+    expect(await requestOf(fx)).toMatchObject({ outcome: 'refused' });
+    expect(order).toEqual(['inspectWorktree']);
+  });
+});
+
 async function fixHarness(options: {
   readonly workspace?: ResumeRecreateWorkspace;
   readonly journal?: MemExecutionJournal;

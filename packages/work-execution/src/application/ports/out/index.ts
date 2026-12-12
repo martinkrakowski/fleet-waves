@@ -93,6 +93,7 @@ export * from "./OrphanPullRequestNoticePort.out-port.js";
 export * from "./OwnerDecisionPort.out-port.js";
 export * from "./OwnerItemsReadPort.out-port.js";
 export * from "./OwnerItemsWritePort.out-port.js";
+export * from "./ParkedWorktreeRemotePort.out-port.js";
 export * from "./PatchIdentityPort.out-port.js";
 export * from "./PolicyMergeGrantPort.out-port.js";
 export * from "./ProcessTreeTerminationPort.out-port.js";

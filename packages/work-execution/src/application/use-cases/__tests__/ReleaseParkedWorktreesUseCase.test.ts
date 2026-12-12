@@ -133,12 +133,14 @@ interface Options {
   preserve?: () => unknown;
   preserveWith?: (request: { patchPath: string }) => unknown;
   verify?: () => unknown;
+  verifyExact?: () => unknown;
+  defaultBranch?: string | null;
   reset?: () => unknown;
   remove?: () => unknown;
   append?: () => Promise<void>;
   getRun?: () => Promise<unknown>;
   withoutRemote?: 'push' | 'read' | 'all';
-  withoutWorkspace?: 'archive' | 'preserve' | 'verify' | 'reset';
+  withoutWorkspace?: 'archive' | 'preserve' | 'verify' | 'verify-exact' | 'reset';
   timeoutMs?: number;
 }
 
@@ -180,6 +182,10 @@ function setup(options: Options = {}) {
       calls.push('verify');
       return options.verify !== undefined ? options.verify() : true;
     },
+    async verifySavedPatchExact() {
+      calls.push('verify-exact');
+      return options.verifyExact !== undefined ? options.verifyExact() : true;
+    },
     async resetWorktreeToHead() {
       calls.push('reset');
       return options.reset !== undefined ? options.reset() : { outcome: 'reset', headCommit: HEAD };
@@ -187,7 +193,7 @@ function setup(options: Options = {}) {
   } as unknown as Record<string, unknown>;
   if (options.withoutWorkspace !== undefined) {
     delete workspace[
-      { archive: 'archiveWorktreeHead', preserve: 'preserveWorktreeEdits', verify: 'verifySavedPatch', reset: 'resetWorktreeToHead' }[
+      { archive: 'archiveWorktreeHead', preserve: 'preserveWorktreeEdits', verify: 'verifySavedPatch', 'verify-exact': 'verifySavedPatchExact', reset: 'resetWorktreeToHead' }[
         options.withoutWorkspace
       ]
     ];
@@ -265,6 +271,7 @@ function setup(options: Options = {}) {
           clones: { 'lane-host': { path: '/srv/fleet/clone', worktreeRoot: '/srv/fleet/worktrees' } },
           gateProcedures: [],
           revision: 1,
+          ...(options.defaultBranch === undefined ? {} : { defaultBranch: options.defaultBranch }),
         } as never;
       },
     },
@@ -286,7 +293,7 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     expect(result).toMatchObject({ outcome: 'completed', dryRun: false, refused: [], skipped: [] });
     expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'ls-remote', 'inspect', 'remove', 'journal']);
     expect(pushRequests).toEqual([
-      { repositoryRoot: '/srv/fleet/clone', worktreePath: WORKTREE, headSha: HEAD, branchName: BRANCH, recordedHost: HOST },
+      { repositoryRoot: '/srv/fleet/clone', worktreePath: WORKTREE, headSha: HEAD, branchName: BRANCH, defaultBranch: null, recordedHost: HOST },
     ]);
     expect(removeRequests).toHaveLength(1);
     expect(removeRequests[0]).toMatchObject({
@@ -331,7 +338,7 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     });
     const result = await useCase.releaseParkedWorktrees(REAL);
     expect(result).toMatchObject({ outcome: 'completed', released: [{ patchPath: PATCH }] });
-    expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'preserve', 'verify', 'reset', 'ls-remote', 'inspect', 'remove', 'journal']);
+    expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'preserve', 'verify', 'verify-exact', 'reset', 'ls-remote', 'inspect', 'remove', 'journal']);
     expect(parseWorktreeReleasedDetail(journal[0]?.detail)?.patchPath).toBe(PATCH);
   });
 
@@ -618,6 +625,10 @@ describe('ReleaseParkedWorktreesUseCase', () => {
         withoutWorkspace: 'reset',
         inspect: () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) }),
       },
+      {
+        withoutWorkspace: 'verify-exact',
+        inspect: () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) }),
+      },
     ];
     for (const options of cases) {
       const { useCase, calls, journal } = setup(options);
@@ -710,6 +721,59 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     });
     expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'journal-failed' }] });
     expect(calls.indexOf('remove')).toBeLessThan(calls.indexOf('journal'));
+  });
+
+  it('names the pushed branch and the saved patch when the fact cannot be journalled after the removal', async () => {
+    const { useCase } = setup({
+      inspect: () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) }),
+      inspectSecond: () => ({ outcome: 'inspected', facts: facts() }),
+      append: async () => {
+        throw new Error('disk full');
+      },
+    });
+    expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({
+      released: [],
+      refused: [{ runId: RUN, reason: 'journal-failed', branchName: BRANCH, patchPath: PATCH }],
+    });
+  });
+
+  it('keeps a worktree already removed with no fact: a retry skips it and touches nothing', async () => {
+    const { useCase, calls } = setup({ inspect: () => ({ outcome: 'refused', reason: 'not-a-linked-worktree' }) });
+    expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], skipped: [{ runId: RUN, reason: 'already-gone' }] });
+    expect(calls).toEqual(['inspect']);
+  });
+
+  it('refuses a protected run branch, the profile default branch and release branches before any workspace or remote call', async () => {
+    for (const [branch, defaultBranch] of [
+      ['main', undefined],
+      ['master', undefined],
+      ['release/1.0', undefined],
+      ['refs/heads/x', undefined],
+      ['fleet/custom', 'fleet/custom'],
+    ] as const) {
+      const { useCase, calls, journal } = setup({
+        run: runRecord({ branchName: branch } as Partial<LaneRunRecord>),
+        ...(defaultBranch === undefined ? {} : { defaultBranch }),
+      });
+      const result = await useCase.releaseParkedWorktrees(REAL);
+      expect(result, branch).toMatchObject({ released: [], refused: [{ runId: RUN, reason: expect.stringMatching(/protected-branch|record-malformed/) }] });
+      expect(calls, branch).toEqual([]);
+      expect(journal, branch).toEqual([]);
+    }
+    const main = setup({ run: runRecord({ branchName: 'main' } as Partial<LaneRunRecord>) });
+    expect(await main.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ refused: [{ reason: 'protected-branch' }] });
+  });
+
+  it('keeps the worktree and never resets when the saved patch is not byte-identical to the current diff', async () => {
+    const { useCase, calls, journal } = setup({
+      inspect: () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) }),
+      verifyExact: () => false,
+    });
+    expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ reason: 'patch-failed' }] });
+    expect(calls).not.toContain('reset');
+    expect(calls).not.toContain('remove');
+    expect(calls[calls.length - 1]).toBe('verify-exact');
+    expect(journal).toEqual([]);
   });
 
   it('dry run reports the candidate and calls no push, patch, reset, removal or journal', async () => {
@@ -952,6 +1016,9 @@ describe('ReleaseParkedWorktreesUseCase against a real bare remote', () => {
             } catch {
               return false;
             }
+          },
+          async verifySavedPatchExact(request) {
+            return fs.readFileSync(request.patchPath).equals(execFileSync('git', ['diff', '--binary', 'HEAD'], { cwd: env.clone }));
           },
           async resetWorktreeToHead() {
             git(env.clone, 'reset', '-q', '--hard');

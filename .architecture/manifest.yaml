@@ -543,6 +543,7 @@ bounded_contexts:
             - WorkspacePort
             - WorktreeExistencePort
             - WorktreeRecreatePort
+            - ParkedWorktreeRemotePort
             - AttemptArtifactPort
             - ForgeActionPort
             - ForgeReadPort
@@ -710,6 +711,7 @@ bounded_contexts:
       WorkspacePort: "Prepare scoped Git worktrees and inspect base/head commits and commit deltas and, for a conducted recovery only, resets a worktree after saving its edits.; remove a finished lane's clean worktree on explicit request, keeping its branch.; list one registered clone's worktrees and read one worktree's removal facts (branch, ancestor answer, status counts, lock, in-progress operations, last activity, size), all read-only.; read the free and total bytes of the filesystem holding a path; remove one worktree only after re-reading its HEAD, branch, status, lock and in-progress operations in the same call (removeWorktree, KW3'), keeping its branch and never forcing."
       WorktreeExistencePort: "Answer, for a batch of recorded worktree paths on their recorded hosts, whether each worktree exists, in one read-only existence round per host; one answer per request in request order, absent only when the host answered and the path is definitely missing under a readable parent, and any failed, short or malformed read is unknown, never present or absent."
       WorktreeRecreatePort: "Recreate a released parked worktree on its recorded host before a resume or fix round conducts on it: read the run branch head, create the worktree on the existing ref at the recorded head, apply the saved patch, install dependencies, and report whether a path stays contained under the worktree root; every command is an argv array, a path that cannot be resolved is a refusal, and an unanswered or malformed read is unknown, never a success."
+      ParkedWorktreeRemotePort: "Push one commit to a parked run's own branch on the remote and read that branch back, on the run's recorded host: the push is never forced, never targets a protected, release or default branch, and runs only after the clone's configuration (including push targets) passed the trust check; the readback accepts exactly one line for exactly that ref, a missing branch is a null head, and anything else is unknown, never a success."
       AttemptArtifactPort: "Place frozen briefs and templates under verified ignored paths and collect bounded immutable artifacts after lane completion."
       ForgeActionPort: "Perform permitted credential-bearing PR and merge operations through stable action IDs and explicit expected-head checks."
       ForgeReadPort: "Read one pull request's state by number or branch (open, merged or closed; head, base, merge time and merge commit) without mutating anything; a forge that cannot be read or a response that cannot be verified is unavailable, never a guess and never absence; also list the open pull requests against one base branch (number, head and base only, fully paginated), read one merged pull request's CI cost (check runs and billed minutes per workflow), and read the state of one named check context at one exact commit (fully paginated, a code only), where an unreadable or partial answer is unavailable, never an empty list, zero or a missing context."
@@ -912,6 +914,7 @@ bounded_contexts:
       - { adapter: WorkspaceAdapter, implements: WorkspacePort, integration: reviewed-git-worktree-subprocess }
       - { adapter: WorktreeExistenceAdapter, implements: WorktreeExistencePort, integration: batched-fixed-script-existence-round-per-host }
       - { adapter: WorktreeRecreateAdapter, implements: WorktreeRecreatePort, integration: reviewed-git-worktree-subprocess-argv-no-shell }
+      - { adapter: ParkedWorktreeRemoteAdapter, implements: ParkedWorktreeRemotePort, integration: pinned-git-push-and-ls-remote-argv-no-shell }
       - { adapter: AttemptArtifactAdapter, implements: AttemptArtifactPort, integration: bounded-filesystem-and-approved-remote-artifact-access }
       - { adapter: ForgeActionAdapter, implements: ForgeActionPort, integration: reviewed-github-cli-subprocess }
       - { adapter: ForgeReadAdapter, implements: ForgeReadPort, integration: reviewed-github-cli-subprocess-read-only }

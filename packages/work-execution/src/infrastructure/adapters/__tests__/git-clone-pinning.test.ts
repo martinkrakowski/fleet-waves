@@ -7,6 +7,7 @@ import {
   CLONE_GIT_CONFIG_PINS,
   CLONE_HELPER_KEYS_SOURCE,
   CLONE_UNTRUSTED_CONFIG_KEY_PATTERNS,
+  CLONE_UNTRUSTED_PUSH_CONFIG_KEY_PATTERNS,
   checkCloneConfigTrusted,
   findUntrustedCloneConfigKeys,
   pinnedLocalGitArgv,
@@ -93,6 +94,25 @@ describe('pinned argv builders', () => {
     const lsRemote = pinnedRemoteGitArgv('/x', 'ls-remote', ['origin']);
     expect(lsRemote.slice(-3)).toEqual(['ls-remote', '--upload-pack=git-upload-pack', 'origin']);
     expect(lsRemote).not.toContain('--no-auto-maintenance');
+  });
+
+  it('builds push with the fixed receive-pack, no hooks and no submodule recursion, and no upload-pack', () => {
+    const push = pinnedRemoteGitArgv('/x', 'push', ['origin', 'a'.repeat(40) + ':refs/heads/fleet/run-1']);
+    expect(push).toEqual([
+      'env', 'GIT_ALLOW_PROTOCOL=file:https:ssh', 'GIT_NO_LAZY_FETCH=1', 'GIT_TERMINAL_PROMPT=0',
+      'git', '-C', '/x',
+      '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.sshCommand=ssh',
+      'push', '--receive-pack=git-receive-pack', '--no-verify', '--no-recurse-submodules',
+      'origin', 'a'.repeat(40) + ':refs/heads/fleet/run-1',
+    ]);
+    expect(push).not.toContain('--upload-pack=git-upload-pack');
+  });
+
+  it('refuses push targets, refspecs, mirror and push options only when the push key patterns are passed', () => {
+    const names = ['remote.origin.pushurl', 'remote.origin.push', 'remote.origin.mirror', 'push.pushoption'].join('\0');
+    expect(findUntrustedCloneConfigKeys(names)).toEqual([]);
+    expect(findUntrustedCloneConfigKeys(names, CLONE_UNTRUSTED_PUSH_CONFIG_KEY_PATTERNS)).toHaveLength(4);
+    expect(findUntrustedCloneConfigKeys('remote.origin.url\0push.default', CLONE_UNTRUSTED_PUSH_CONFIG_KEY_PATTERNS)).toEqual([]);
   });
 });
 

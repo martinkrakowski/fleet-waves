@@ -48,7 +48,8 @@ export type WorktreeReleaseRefusalReason =
   | 'state-changed'
   | 'remove-refused'
   | 'remove-unknown'
-  | 'journal-failed';
+  | 'journal-failed'
+  | 'protected-branch';
 
 /** Why a parked run was left alone without a refusal. */
 export type WorktreeReleaseSkipReason =
@@ -175,6 +176,23 @@ export function isSafeParkBranchName(value: unknown): value is string {
     BRANCH_PATTERN.test(value) &&
     !value.includes('..') &&
     !value.split('/').some((part) => part.endsWith('.lock') || part.endsWith('.'))
+  );
+}
+
+const PROTECTED_PARK_BRANCHES: readonly string[] = ['main', 'master', 'HEAD', 'trunk', 'release'];
+
+/**
+ * A branch a release must never push to: the protected names, `release/*`,
+ * `releases/*`, any `refs/` spelling, and the project's own default branch
+ * (the same set `SweepChainsUseCase` protects, plus the profile's default).
+ */
+export function isProtectedParkBranchName(branchName: string, defaultBranch?: string | null): boolean {
+  return (
+    PROTECTED_PARK_BRANCHES.includes(branchName) ||
+    branchName.startsWith('release/') ||
+    branchName.startsWith('releases/') ||
+    branchName.startsWith('refs/') ||
+    (typeof defaultBranch === 'string' && defaultBranch !== '' && branchName === defaultBranch)
   );
 }
 

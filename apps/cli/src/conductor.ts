@@ -175,6 +175,7 @@ export const CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor worktrees gc [--dry-run]
        fleet-v2 conductor worktrees bundle
        fleet-v2 conductor worktrees orphans [--apply]
+       fleet-v2 conductor worktrees release [--dry-run] [--yes] [--grace-minutes N]
        fleet-v2 conductor premerge attest --run <runId> [--yes]
        fleet-v2 conductor release-due [--checkout <abs>] [--min-interval-minutes <n>]
 
@@ -2975,8 +2976,11 @@ async function worktreesCommand(
   runtime: FleetCliRuntime,
   options: ConductorCliOptions,
 ): Promise<number> {
-  const usage = `conductor worktrees takes exactly: gc [--dry-run] | bundle | orphans [--apply]\n${CONDUCTOR_HELP}\n`;
+  const usage = `conductor worktrees takes exactly: gc [--dry-run] | bundle | orphans [--apply] | release [--dry-run] [--yes] [--grace-minutes N]\n${CONDUCTOR_HELP}\n`;
   const [action, ...rest] = argv;
+  if (action === 'release') {
+    return worktreesReleaseCommand(rest, usage, io, runtime, options);
+  }
   if (action === 'orphans') {
     return worktreesOrphansCommand(rest, usage, io, runtime, options);
   }
@@ -3082,6 +3086,88 @@ function printWorktreeSummary(summary: Awaited<ReturnType<typeof sweepWorktrees>
     (summary.idleWorktrees === null || summary.idleWorktrees.unknown === 0)
     ? 0
     : 1;
+}
+
+/** The lease a live `worktrees release` holds: the sweep releases at most 8 runs, each bounded by its own call deadlines. */
+const WORKTREE_RELEASE_LEASE_MS = 30 * 60_000;
+
+/**
+ * GCPARK1d: `conductor worktrees release [--dry-run] [--yes] [--grace-minutes N]`. Releases the worktrees
+ * of runs parked longer than the grace (default 30 minutes): the head is archived and pushed to the run's
+ * own branch, uncommitted edits are saved as an exactly-verified patch, then the worktree is removed and a
+ * fact is journalled so a resume can recreate it. Without `--yes` it behaves as `--dry-run` and removes
+ * nothing. A live run needs a durable state directory and claims the same worktree-schedule lease as
+ * `worktrees gc`, so the two never run together. Prints one JSON document; a `journal-failed` refusal (the
+ * tree is gone and the branch pushed, but no fact was written) also prints the branch and patch path to
+ * stderr. Exit 0 when nothing was refused, 1 otherwise, 2 on a usage error.
+ */
+async function worktreesReleaseCommand(
+  rest: readonly string[],
+  usage: string,
+  io: CliIo,
+  runtime: FleetCliRuntime,
+  options: ConductorCliOptions,
+): Promise<number> {
+  let dryRunFlag = false;
+  let yes = false;
+  let graceMinutes: number | undefined;
+  for (let index = 0; index < rest.length; index += 1) {
+    const arg = rest[index];
+    if (arg === '--dry-run') {
+      dryRunFlag = true;
+    } else if (arg === '--yes') {
+      yes = true;
+    } else if (arg === '--grace-minutes' && graceMinutes === undefined) {
+      const value = rest[index + 1];
+      if (value === undefined || !/^[0-9]{1,5}$/.test(value)) {
+        io.stderr(usage);
+        return 2;
+      }
+      graceMinutes = Number(value);
+      index += 1;
+    } else {
+      io.stderr(usage);
+      return 2;
+    }
+  }
+  if (options.stateDir === undefined) {
+    io.stderr(
+      `conductor worktrees release needs a durable state directory (--state-dir or FLEET_STATE_DIR)\n${CONDUCTOR_HELP}\n`,
+    );
+    return 2;
+  }
+  const dryRun = dryRunFlag || !yes;
+  const gate = dryRun ? null : new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(options.stateDir));
+  if (gate !== null) {
+    const blocked = await gate.claim(Date.parse(nowIsoOf(options)), false, WORKTREE_RELEASE_LEASE_MS, true);
+    if (blocked !== null) {
+      io.stderr('conductor worktrees release: the worktree schedule is held or unusable (' + blocked + '); try again later\n');
+      return 1;
+    }
+  }
+  let result: Awaited<ReturnType<typeof runtime.conductor.releaseParkedWorktrees.releaseParkedWorktrees>>;
+  try {
+    result = await runtime.conductor.releaseParkedWorktrees.releaseParkedWorktrees({
+      dryRun,
+      nowIso: nowIsoOf(options),
+      ...(graceMinutes === undefined ? {} : { graceMinutes }),
+    });
+  } finally {
+    await gate?.release();
+  }
+  io.stdout(`${JSON.stringify(result)}\n`);
+  if (result.outcome !== 'completed') {
+    return 1;
+  }
+  for (const refusal of result.refused) {
+    if (refusal.reason === 'journal-failed') {
+      io.stderr(
+        `conductor worktrees release: ${refusal.runId} was removed and pushed but its release fact was not journalled; ` +
+          `branch ${refusal.branchName ?? 'unknown'}, saved patch ${refusal.patchPath ?? 'none'}\n`,
+      );
+    }
+  }
+  return result.refused.length > 0 ? 1 : 0;
 }
 
 /** The longest one dry-run survey of orphan worktrees runs before it reports `capped`. */

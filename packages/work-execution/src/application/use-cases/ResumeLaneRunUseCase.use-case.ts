@@ -39,8 +39,13 @@ import { canEnterLaneRunState, checkLaneRunResume, checkParkEscalation } from '.
 import type { ParkEscalationTransitionRefusal, RunStopMode } from '../../domain/lane-run-transitions.js';
 import type { DirtyWorktreeFact, ParkEscalationMode, SEAT_ESCALATION_MODE } from '../../domain/park-escalation.js';
 import type { WorkspacePort } from '../ports/out/WorkspacePort.out-port.js';
+import {
+  latestWorktreeReleasedFactOf,
+  snapshotWorktreeJournal,
+  worktreeRecreateStateOfItems,
+} from '../../domain/park-release.js';
 import type { WorktreeRecreateRefusalReason } from '../../domain/park-release.js';
-import { recreateReleasedWorktree } from './resume-recreate-worktree.js';
+import { call as boundedCall, recreateReleasedWorktree } from './resume-recreate-worktree.js';
 import type { ResumeRecreateDependencies } from './resume-recreate-worktree.js';
 import { resolveLaneRunBaseBranch } from '../../domain/base-branch.js';
 import type { AttemptRecord } from '../../domain/execution-records.js';
@@ -318,6 +323,12 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     if (typeof worktreePath !== 'string' || typeof baseCommit !== 'string') {
       return null;
     }
+    // GCPARK1d: a worktree that was released (removed, its tracked edits saved as a patch) cannot be
+    // inspected on disk. Its dirty fact comes from the release fact, with zero workspace calls.
+    const released = await this.releasedDirtyFactOf(record, attemptId, worktreePath, headCommit);
+    if (released !== undefined) {
+      return released;
+    }
     let inspection: unknown;
     try {
       inspection = await inspect.inspectWorktree({
@@ -357,6 +368,64 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * GCPARK1d: the dirty fact of a run whose worktree was released. `undefined` when the run has no
+   * release fact (or the recreate dependencies are not wired), so the live worktree is inspected as
+   * before; `null` (the plain refusal, no workspace call) when a fact exists but cannot stand for the
+   * record: a recreate already begun or finished, a fact of another run, attempt or worktree path, an
+   * unreadable journal, or a clean release (no saved patch, nothing to escalate); `undefined` too once the
+   * recreate completed (the tree is back on disk); otherwise a dirty
+   * fact whose `headAdvanced` compares the released head with the attempt's recorded head.
+   * Apply time still decides from the recreated tree.
+   */
+  private async releasedDirtyFactOf(
+    record: LaneRunRecord,
+    attemptId: string,
+    worktreePath: string,
+    headCommit: string,
+  ): Promise<DirtyWorktreeFact | null | undefined> {
+    const deps = this.deps.worktreeRecreate;
+    if (deps === undefined) {
+      return undefined;
+    }
+    const limit = deps.storeCallTimeoutMs ?? 15_000;
+    const journal: unknown[] = [];
+    for (const id of record.attemptIds) {
+      const listed = await boundedCall(limit, () => deps.executionJournal.listJournalEntriesForAttempt(id));
+      if (!listed.ok) {
+        return null;
+      }
+      const items = snapshotWorktreeJournal(listed.value, deps.isProxy);
+      if (items === null) {
+        return null;
+      }
+      journal.push(...items);
+    }
+    const latest = latestWorktreeReleasedFactOf(journal, record.runId);
+    if (latest.kind === 'none') {
+      return undefined;
+    }
+    if (latest.kind === 'refused') {
+      return null;
+    }
+    const fact = latest.fact;
+    const recreateState = worktreeRecreateStateOfItems(journal, fact);
+    if (recreateState === 'completed') {
+      // Already recreated: the worktree exists on disk again, so the live tree decides.
+      return undefined;
+    }
+    if (
+      recreateState !== 'none' ||
+      fact.runId !== record.runId ||
+      fact.attemptId !== attemptId ||
+      fact.worktreePath !== worktreePath ||
+      fact.patchPath === null
+    ) {
+      return null;
+    }
+    return { trackedFilesChanged: 1, headAdvanced: fact.headSha !== headCommit };
   }
 
   /**
