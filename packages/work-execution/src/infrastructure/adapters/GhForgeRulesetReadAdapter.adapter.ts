@@ -28,7 +28,15 @@ const MAX_STDOUT_BYTES = 1_048_576;
 const BUDGET_MIN_REMAINING_MS = 2_000;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_BRANCH_LENGTH = 200;
-const BRANCH_FORBIDDEN = /[\s\x00-\x1f\x7f~^:?*[\\]/;
+const BRANCH_FORBIDDEN = /[\s~^:?*[\\]/;
+
+function hasControlCharacter(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -45,7 +53,8 @@ function isSafeBranchName(value: unknown): value is string {
     !value.startsWith('/') &&
     !value.endsWith('/') &&
     !value.endsWith('.') &&
-    !BRANCH_FORBIDDEN.test(value)
+    !BRANCH_FORBIDDEN.test(value) &&
+    !hasControlCharacter(value)
   );
 }
 
