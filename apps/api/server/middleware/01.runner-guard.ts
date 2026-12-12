@@ -16,13 +16,36 @@ import {
   readBearerToken,
   type RunnerIdentity,
 } from "../wiring/runner/runner-credentials.js";
+import { MAX_JSON_BODY_BYTES, readBoundedRawBody } from "../wiring/http-input.js";
+import {
+  checkRunnerAuthRateLimit,
+  declaredBodyTooLarge,
+  isRunnerTransportAllowed,
+  recordRunnerAuthFailure,
+  runnerKeyDigest,
+  runnerSourceKey,
+} from "../wiring/runner/runner-limits.js";
 import { getActiveApiToken } from "../wiring/token";
 
-function refuse(event: H3Event, status: 401 | 403 | 404): { error: string } {
+const REFUSAL_BODIES = {
+  400: "Bad Request",
+  401: "Unauthorized",
+  403: "Forbidden",
+  404: "Not Found",
+  413: "Payload Too Large",
+  429: "Too Many Requests",
+} as const;
+
+function refuse(event: H3Event, status: 400 | 401 | 403 | 404 | 413 | 429): { error: string } {
   setResponseStatus(event, status);
   setResponseHeader(event, "content-type", "application/json");
   setResponseHeader(event, "cache-control", "no-store");
-  return { error: status === 401 ? "Unauthorized" : status === 403 ? "Forbidden" : "Not Found" };
+  return { error: REFUSAL_BODIES[status] };
+}
+
+function tooManyRequests(event: H3Event, retryAfterSeconds: number): { error: string } {
+  setResponseHeader(event, "retry-after", retryAfterSeconds);
+  return refuse(event, 429);
 }
 
 /** Own data-property value of a plain object, or undefined for anything else (accessor, proxy, throw). */
@@ -61,15 +84,32 @@ function strictIdentity(result: unknown): RunnerIdentity | null {
   return { runnerId, hostScope };
 }
 
-function authenticateRunner(token: string): RunnerIdentity | null {
+/** A well-formed refusal that is about the credential itself; "unavailable" and the rest are server faults. */
+function definitiveRefusal(result: unknown): boolean {
+  if (ownData(result, "ok") !== false) {
+    return false;
+  }
+  const reason = ownData(result, "reason");
+  return reason === "unknown" || reason === "malformed";
+}
+
+type Credential = { kind: "identity"; identity: RunnerIdentity } | { kind: "refused" } | { kind: "fault" };
+
+/** A well-formed refusal is "refused"; no port, a throwing port or a malformed result is a server "fault". */
+function authenticateRunner(token: string): Credential {
   const port = getRunnerCredentialPort();
   if (port === null) {
-    return null;
+    return { kind: "fault" };
   }
   try {
-    return strictIdentity(port.authenticate(token));
+    const result = port.authenticate(token);
+    const identity = strictIdentity(result);
+    if (identity !== null) {
+      return { kind: "identity", identity };
+    }
+    return definitiveRefusal(result) ? { kind: "refused" } : { kind: "fault" };
   } catch {
-    return null;
+    return { kind: "fault" };
   }
 }
 
@@ -81,7 +121,20 @@ function matchesSharedBearer(token: string): boolean {
   return timingSafeEqual(digestOf(token), digestOf(active));
 }
 
-export default defineEventHandler((event) => {
+/** Count a failed authentication; `recorded` refusals feed the limiter, server faults never do. */
+function failed(
+  event: H3Event,
+  status: 401 | 403,
+  keys: { source: string; credentialId?: string },
+  recorded: boolean,
+): { error: string } {
+  if (recorded) {
+    recordRunnerAuthFailure(keys);
+  }
+  return refuse(event, status);
+}
+
+export default defineEventHandler(async (event) => {
   const rawPath = event.path || "/";
   const pathClass = classifyRunnerPath(rawPath);
   if (pathClass === "not-runner") {
@@ -94,44 +147,85 @@ export default defineEventHandler((event) => {
   if (typeof origin === "string" ? origin.trim().length > 0 : origin !== undefined) {
     return refuse(event, 403);
   }
+  // Order: transport, source budget, declared size, bearer, credential budget, verification, body.
+  if (!isRunnerTransportAllowed(event).ok) {
+    return refuse(event, 403);
+  }
+  const source = runnerSourceKey(event);
+  const sourceBudget = checkRunnerAuthRateLimit({ source });
+  if (!sourceBudget.allowed) {
+    return tooManyRequests(event, sourceBudget.retryAfterSeconds);
+  }
+  if (declaredBodyTooLarge(event, MAX_JSON_BODY_BYTES)) {
+    setResponseHeader(event, "connection", "close");
+    return refuse(event, 413);
+  }
   const token = readBearerToken(getRequestHeader(event, "authorization"));
   if (token === null) {
-    return refuse(event, 401);
+    return failed(event, 401, { source }, true);
+  }
+  const jobId = pathClass === "job" ? jobIdOfRunnerPath(rawPath) : null;
+  // Pull: the credential key is a digest of the presented token. Job: source plus job id, so one
+  // source's bad bearers cannot lock another source out of the same job.
+  const credentialId = pathClass === "job" ? runnerKeyDigest("job", source, jobId ?? "") : runnerKeyDigest("pull", token);
+  const keys = { source, credentialId };
+  const credentialBudget = checkRunnerAuthRateLimit(keys);
+  if (!credentialBudget.allowed) {
+    return tooManyRequests(event, credentialBudget.retryAfterSeconds);
   }
 
   if (pathClass === "pull") {
     // The shared API bearer is never a runner credential, even if its digest is listed.
     if (matchesSharedBearer(token)) {
-      return refuse(event, 401);
+      return failed(event, 401, keys, true);
     }
-    const identity = authenticateRunner(token);
-    if (identity === null) {
-      return refuse(event, 401);
+    const credential = authenticateRunner(token);
+    if (credential.kind !== "identity") {
+      return failed(event, 401, keys, credential.kind === "refused");
+    }
+    const bodyRefusal = await readRunnerBody(event);
+    if (bodyRefusal !== null) {
+      return bodyRefusal;
     }
     setResponseHeader(event, "cache-control", "no-store");
-    event.context.runnerRoute = { kind: "pull", identity };
+    event.context.runnerRoute = { kind: "pull", identity: credential.identity };
     return undefined;
   }
 
   // Job class: neither the shared API bearer nor a runner credential is valid here.
-  if (matchesSharedBearer(token) || authenticateRunner(token) !== null) {
-    return refuse(event, 403);
+  if (matchesSharedBearer(token) || authenticateRunner(token).kind === "identity") {
+    return failed(event, 403, keys, true);
   }
   const verifier = getJobTokenVerifierPort();
-  const jobId = jobIdOfRunnerPath(rawPath);
   if (verifier === null || jobId === null) {
-    return refuse(event, 401);
+    return failed(event, 401, keys, false);
   }
   let verified: unknown;
   try {
     verified = verifier.verify(token, jobId);
   } catch {
-    return refuse(event, 401);
+    return failed(event, 401, keys, false);
   }
-  if (ownData(verified, "ok") !== true) {
-    return refuse(event, 401);
+  const verdict = ownData(verified, "ok");
+  if (verdict !== true) {
+    return failed(event, 401, keys, definitiveRefusal(verified));
+  }
+  const bodyRefusal = await readRunnerBody(event);
+  if (bodyRefusal !== null) {
+    return bodyRefusal;
   }
   setResponseHeader(event, "cache-control", "no-store");
   event.context.runnerRoute = { kind: "job" };
   return undefined;
 });
+
+/** Read the (already authenticated) body under the cap; a refusal is fixed, no-store and never counted. */
+async function readRunnerBody(event: H3Event): Promise<{ error: string } | null> {
+  try {
+    await readBoundedRawBody(event, MAX_JSON_BODY_BYTES);
+    return null;
+  } catch (error) {
+    const status = ownData(error, "statusCode");
+    return status === 413 ? refuse(event, 413) : refuse(event, 400);
+  }
+}
