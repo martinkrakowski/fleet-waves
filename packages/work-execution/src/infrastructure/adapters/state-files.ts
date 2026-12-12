@@ -322,9 +322,43 @@ function describeLandAdoptionStore(): StateFileDescriptor {
           };
         }
       }
+      if (await containsLinkEntry(dirPath)) {
+        return {
+          basename: inner.basename,
+          filePath: dirPath,
+          result: { status: 'unreadable', detail: 'land-adoptions holds a symlinked entry', recordIndex: null },
+          quarantineCopies: [],
+        };
+      }
       return inner.check(stateDir);
     },
   };
+}
+
+/** True when an entry of `dirPath`, or of a real directory one level below it, is not a plain file or directory (lstat). */
+async function containsLinkEntry(dirPath: string): Promise<boolean> {
+  let entries: string[];
+  try {
+    entries = await fs.readdir(dirPath);
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    const entryPath = join(dirPath, entry);
+    let stat;
+    try {
+      stat = await fs.lstat(entryPath);
+    } catch {
+      return true;
+    }
+    if (stat.isSymbolicLink()) {
+      return true;
+    }
+    if (stat.isDirectory() && (await containsLinkEntry(entryPath))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export const WORK_EXECUTION_STATE_FILES: readonly StateFileDescriptor[] = [
