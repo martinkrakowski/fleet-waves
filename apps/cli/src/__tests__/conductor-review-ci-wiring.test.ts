@@ -118,7 +118,19 @@ function makeAssessment(withReceipt: boolean): EvidenceAssessmentRecord {
             implementerModel: 'example-provider/glm-5.3',
             readOnlyVerified: true,
             result: 'pass',
-            findings: [],
+            // One anchored nit: a zero-finding pass needs a readable diff (attempt diff facts).
+            findings: [
+              {
+                findingId: 'rr-example-1:f-1',
+                severity: 'nit',
+                summary: 'a small remark',
+                filePath: 'docs/a.md',
+                line: 1,
+                state: 'unresolved',
+                dispositionReason: null,
+                dispositionEvidenceRef: null,
+              },
+            ],
             evidenceRef: 'evidence://review-example-1',
             policyRevision: 'policy-example-1',
             completedAtIso: '2026-10-28T08:00:00.000Z',
@@ -492,7 +504,19 @@ describe('conductor receipts-only acceptance wiring (KF-22b)', () => {
           implementerModel: 'openrouter/openai/gpt-4o',
           readOnlyVerified: true,
           result: 'pass',
-          findings: [],
+          // One anchored nit: a zero-finding pass needs a readable diff (attempt diff facts).
+          findings: [
+            {
+              findingId: `rr-${attemptId}:f-1`,
+              severity: 'nit',
+              summary: 'a small remark',
+              filePath: 'docs/a.md',
+              line: 1,
+              state: 'unresolved',
+              dispositionReason: null,
+              dispositionEvidenceRef: null,
+            },
+          ],
           evidenceRef: `review-seed@${headSha}`,
           policyRevision: 'policy-v1',
           completedAtIso: '2026-10-15T09:00:00.000Z',

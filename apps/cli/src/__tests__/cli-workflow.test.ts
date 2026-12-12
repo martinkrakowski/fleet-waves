@@ -681,7 +681,19 @@ describe('Fleet CLI workflow', () => {
           reviewerModel: 'openrouter/anthropic/claude-sonnet-4.5',
           readOnlyVerified: true,
           result: 'pass',
-          findings: [],
+          // One anchored nit: a zero-finding pass needs a readable diff (attempt diff facts).
+          findings: [
+            {
+              findingId: 'f-nit-684',
+              severity: 'nit',
+              summary: 'a small remark',
+              filePath: 'docs/a.md',
+              line: 1,
+              state: 'unresolved',
+              dispositionReason: null,
+              dispositionEvidenceRef: null,
+            },
+          ],
           evidenceRef: 'evidence://independent-review/rr-1',
           policyRevision: POLICY_REVISION,
           completedAtIso: '2026-10-15T08:45:00.000Z',
@@ -1824,7 +1836,19 @@ describe('Fleet CLI workflow', () => {
           reviewerModel: 'openrouter/anthropic/claude-sonnet-4.5',
           readOnlyVerified: true,
           result: 'pass',
-          findings: [],
+          // One anchored nit: a zero-finding pass needs a readable diff (attempt diff facts).
+          findings: [
+            {
+              findingId: 'f-nit-1827',
+              severity: 'nit',
+              summary: 'a small remark',
+              filePath: 'docs/a.md',
+              line: 1,
+              state: 'unresolved',
+              dispositionReason: null,
+              dispositionEvidenceRef: null,
+            },
+          ],
           evidenceRef: 'evidence://independent-review/rr-mp-1',
           policyRevision: POLICY_REVISION,
           completedAtIso: '2026-10-15T10:45:00.000Z',

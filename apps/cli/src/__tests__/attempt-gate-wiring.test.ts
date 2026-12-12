@@ -107,7 +107,7 @@ function makeRuntime(options: {
   attemptGate?: EvaluateAttemptGatePort;
   forgeActionDelegate?: Pick<ForgeActionDelegate, "runGh" | "verifyCurrentHeadSha">;
 }): ReturnType<typeof createFleetCliRuntime> {
-  return createFleetCliRuntime({
+  const runtime = createFleetCliRuntime({
     stateDir: options.stateDir,
     installation: options.installation,
     loadInstallationForAutoMerge: options.load,
@@ -115,6 +115,13 @@ function makeRuntime(options: {
     ...(options.attemptGate !== undefined ? { attemptGate: options.attemptGate } : {}),
     ...(options.forgeActionDelegate !== undefined ? { forgeActionDelegate: options.forgeActionDelegate } : {}),
   });
+  // These tests are about the gate and the grant, not the diff: the attempt's
+  // diff is a small ordinary one. The real clone read is covered by
+  // attempt-auto-merge-diff-facts.test.ts.
+  (runtime.execution.autoMergeAttempt as unknown as { deps: { attemptDiffFacts: unknown } }).deps.attemptDiffFacts = {
+    readAttemptDiffFacts: async () => ({ outcome: "read", changedLines: 3, files: ["docs/a.md"] }),
+  };
+  return runtime;
 }
 
 function makeWorkOrder(): WorkOrderRecord {
@@ -193,7 +200,19 @@ function makeAssessment(): EvidenceAssessmentRecord {
         implementerModel: IMPLEMENTER_MODEL,
         readOnlyVerified: true,
         result: "pass",
-        findings: [],
+        // One anchored nit: a zero-finding pass needs a readable diff (attempt diff facts).
+        findings: [
+          {
+            findingId: 'f-nit-196',
+            severity: 'nit',
+            summary: 'a small remark',
+            filePath: 'docs/a.md',
+            line: 1,
+            state: 'unresolved',
+            dispositionReason: null,
+            dispositionEvidenceRef: null,
+          },
+        ],
         evidenceRef: "evidence://review-example-1",
         policyRevision: POLICY_REVISION,
         completedAtIso: "2026-10-28T09:00:00.000Z",

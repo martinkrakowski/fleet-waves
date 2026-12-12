@@ -51,6 +51,8 @@ import {
   type ChangeSignalPort,
   type OwnerDecisionDelegate,
   type AttemptOwnerDecisionDelegate,
+  type AttemptRecord,
+  type CommandExecutorPort,
   type OwnerItemsReadDelegate,
   type ConductorHaltPort,
   type RequestLaneRunStopPort,
@@ -125,6 +127,12 @@ export interface WorkComposition {
   registerWorkOrder: RegisterWorkOrderUseCase;
   inspectWorkOrder: InspectWorkOrderUseCase;
   inspectAttempt: InspectAttemptUseCase;
+  /**
+   * The executor of the host that recorded an attempt, for the read-only diff
+   * facts read; null when that host is not configured. Absent on a composition
+   * that never bound lane hosts.
+   */
+  attemptExecutorFor?: (attempt: AttemptRecord) => CommandExecutorPort | null;
   listAttempts: ListAttemptsUseCase;
   // GET /v1/runs: the read-only conductor schedule (A-R-1)
   listLaneRuns: ListLaneRunsUseCase;
@@ -724,6 +732,10 @@ export function createConfiguredWorkComposition(
     registerWorkOrder: new RegisterWorkOrderUseCase({ workOrderRepo, profileRead }),
     inspectWorkOrder: new InspectWorkOrderUseCase({ workOrderRepo, attemptRepo, journal }),
     inspectAttempt: new InspectAttemptUseCase({ attemptRepo, runnerForAttempt }),
+    attemptExecutorFor: (attempt) => {
+      const resolved = executorForHost.executorForRecordedHost(attempt.runner ?? null);
+      return resolved.ok ? resolved.executor : null;
+    },
     listAttempts: new ListAttemptsUseCase({ attemptRepo, workOrderRepo, journal }),
     listLaneRuns: new ListLaneRunsUseCase({
       runRepo: laneRunRepo,

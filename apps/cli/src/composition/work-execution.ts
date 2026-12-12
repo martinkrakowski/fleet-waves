@@ -51,6 +51,7 @@ import {
   KillallHaltMarkerAdapter,
   KillallTrainPauseAdapter,
   AttemptDiffFactsAdapter,
+  cloneForAttemptFromProfiles,
   LaneDiffCheckAdapter,
   LanePlanRepositoryAdapter,
   MergeRecordRepositoryAdapter,
@@ -1003,6 +1004,9 @@ export function composeExecution(input: ComposeExecutionInput) {
   // shared with the evidence context's assessment through the attempt lookup.
   const attemptDiffFacts = new AttemptDiffFactsAdapter({
     inspectAttempt: execution.inspectAttempt,
+    // The commits are read from the repository clone the attempt's worktree
+    // belongs to (the worktree itself may be gone by assessment time).
+    cloneFor: (attempt) => cloneForAttemptFromProfiles(coordination.listProjectProfilesReadOnly, attempt),
     executorFor: (attempt) => {
       const resolved = executorForHost.executorForRecordedHost(attempt.runner ?? null);
       return resolved.ok ? resolved.executor : null;

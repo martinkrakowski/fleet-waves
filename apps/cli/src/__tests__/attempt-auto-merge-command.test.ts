@@ -183,7 +183,20 @@ function makeAssessment(): EvidenceAssessmentRecord {
         implementerModel: IMPLEMENTER_MODEL,
         readOnlyVerified: true,
         result: "pass",
-        findings: [],
+        // One anchored nit, so the seeded pass is not a zero-finding pass
+        // (that kind needs a readable diff; see attempt-auto-merge-diff-facts).
+        findings: [
+          {
+            findingId: "rr-example-1:f-1",
+            severity: "nit",
+            summary: "a small remark",
+            filePath: "docs/a.md",
+            line: 1,
+            state: "unresolved",
+            dispositionReason: null,
+            dispositionEvidenceRef: null,
+          },
+        ],
         evidenceRef: "evidence://review-example-1",
         policyRevision: POLICY_REVISION,
         completedAtIso: "2026-10-28T09:00:00.000Z",
@@ -258,7 +271,7 @@ describe("fleet-v2 attempt auto-merge (AM5-3)", () => {
     expect(gh.calls).toHaveLength(0);
   });
 
-  it("not-merged with exit 1 when the setting is on but no gate predicates are bound", async () => {
+  it("not-merged with exit 1 when the setting is on and the diff cannot be read (no clone declared)", async () => {
     const dir = makeTempDir();
     const stateDir = path.join(dir, "state");
     mkdirSync(stateDir);
@@ -280,7 +293,8 @@ describe("fleet-v2 attempt auto-merge (AM5-3)", () => {
     expect(code).toBe(1);
     const result = JSON.parse(out.join("")) as { outcome: string; reason: string };
     expect(result.outcome).toBe("not-merged");
-    expect(result.reason).toBe("gate-not-passed");
+    // No project clone is declared for the attempt, so its diff is unreadable: never merged.
+    expect(result.reason).toBe("doors-unreadable");
     expect(gh.calls).toHaveLength(0);
   });
 

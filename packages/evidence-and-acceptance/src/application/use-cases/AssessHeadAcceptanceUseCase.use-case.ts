@@ -301,6 +301,16 @@ function collectReviewBlockers(
           ),
         );
       }
+      // A zero-finding pass is judged against the diff; when the diff could not
+      // be read it is unknown, and the blocker names that (fixed text only).
+      if (diffFacts === REVIEW_DIFF_FACTS_UNREADABLE && receipt.result === 'pass' && receipt.findings.length === 0) {
+        blockers.push(
+          acceptanceBlocker(
+            'review-missing',
+            'the candidate diff could not be read, so a review pass with no findings cannot be accepted',
+          ),
+        );
+      }
       continue;
     }
     if (

@@ -96,6 +96,7 @@ async function storeAcceptedAssessment(
   stateDir: string,
   assessmentId: string,
   recordAttemptId: string = ATTEMPT_ID,
+  options: { readonly zeroFindingReview?: boolean } = {},
 ) {
   const evidence = createConfiguredEvidenceUseCases(
     { stateDir, installation: makeInstallation() },
@@ -152,7 +153,22 @@ async function storeAcceptedAssessment(
       implementerModel: IMPLEMENTER_MODEL,
       readOnlyVerified: true,
       result: "pass",
-      findings: [],
+      // One anchored nit keeps the seeded pass off the zero-finding rule, which
+      // needs a readable diff; the zero-finding case is its own test below.
+      findings: options.zeroFindingReview === true
+        ? []
+        : [
+            {
+              findingId: `rr-${assessmentId}-1:f-1`,
+              severity: "nit",
+              summary: "a small remark",
+              filePath: "docs/a.md",
+              line: 1,
+              state: "unresolved",
+              dispositionReason: null,
+              dispositionEvidenceRef: null,
+            },
+          ],
       evidenceRef: `review-seed@${HEAD_SHA}`,
       policyRevision: POLICY_REVISION,
       completedAtIso: "2026-10-15T08:05:00.000Z",
@@ -160,6 +176,11 @@ async function storeAcceptedAssessment(
   });
   expect(reviewReceipt.outcome).toBe("recorded");
 
+  if (options.zeroFindingReview === true) {
+    // Stored but deliberately not assessed: the runtime's assess delegate is the
+    // subject of that test, and nothing reads the return value.
+    return undefined as never;
+  }
   const stored = await evidence.assessHeadAcceptance.assessHeadAcceptance({
     assessmentId,
     candidateHeadSha: HEAD_SHA,
@@ -182,6 +203,33 @@ async function stateDirSnapshot(stateDir: string): Promise<Map<string, string>> 
   }
   return snapshot;
 }
+
+describe("the API runtime reads the attempt diff facts", () => {
+  it("an unreadable diff blocks a zero-finding review pass through the runtime's assess delegate", async () => {
+    const stateDir = await makeTempDir();
+    const assessmentId = assessmentIdForAttempt(ATTEMPT_ID);
+    await storeAcceptedAssessment(stateDir, assessmentId, ATTEMPT_ID, { zeroFindingReview: true });
+    await writeFile(join(stateDir, "attempts.json"), `${JSON.stringify([makeAttempt()], null, 2)}\n`, "utf8");
+
+    configureFleetApiRuntime({ stateDir });
+    try {
+      const work = workComposition();
+      const acceptancePort = (work.requestAttemptAcceptance as unknown as {
+        deps: { acceptancePort: AcceptanceAssessmentPort };
+      }).deps.acceptancePort;
+      const assessed = await acceptancePort.assessHeadAcceptance({
+        attemptId: ATTEMPT_ID,
+        workOrderId: "wo-1",
+        candidateHeadSha: HEAD_SHA,
+        policyRevision: POLICY_REVISION,
+      });
+      // No project clone is declared, so the diff is unreadable: never accepted.
+      expect(assessed.outcome).toBe("rejected");
+    } finally {
+      configureFleetApiRuntime(null);
+    }
+  });
+});
 
 describe("assessment id cross-root (L9 M17)", () => {
   it("assessmentIdForAttempt prefixes the attempt id", () => {

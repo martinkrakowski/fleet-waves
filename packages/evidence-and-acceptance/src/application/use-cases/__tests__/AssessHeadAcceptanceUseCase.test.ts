@@ -1036,7 +1036,13 @@ describe('AssessHeadAcceptanceUseCase zero-finding pass and the attempt diff fac
       { outcome: 'unavailable', reason: 'not-configured' } as const,
       new Error('boom'),
     ]) {
-      expect((await assess(portOf(answer))).outcome).toBe('blocked');
+      const result = await assess(portOf(answer));
+      expect(result.outcome).toBe('blocked');
+      if (result.outcome === 'blocked') {
+        expect(result.blockers).toContain(
+          'the candidate diff could not be read, so a review pass with no findings cannot be accepted',
+        );
+      }
     }
   });
 

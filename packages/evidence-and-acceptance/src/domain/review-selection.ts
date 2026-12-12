@@ -296,8 +296,11 @@ function findingIdOf(finding: unknown): string | null {
  *   `ZERO_FINDING_PASS_DIFF_LINE_THRESHOLD` changed lines) touching pure
  *   domain code or a `lane-diff-check` protected path (owner decision D3): a
  *   clean review of such a diff must be confirmed by another round on a
- *   different reviewer seat. When `diffFacts` is omitted or malformed the
- *   check is bypassed and the receipt evaluates exactly as before.
+ *   different reviewer seat. Only an omitted `diffFacts` bypasses the check
+ *   (the receipt then evaluates exactly as before); the unreadable marker
+ *   (`REVIEW_DIFF_FACTS_UNREADABLE`) and any malformed value read the
+ *   zero-finding pass as `unknown`, because an unmeasured diff is never a
+ *   small diff.
  * - `fail` when any `blocker` or `major` finding is unresolved: with
  *   `unresolvedFindingIds` supplied, a finding is unresolved when that set
  *   holds its id, or (on a `fail` receipt) the id is not resolved by an
