@@ -2,7 +2,8 @@
 /**
  * LaneScorecardPort stores lane-performance rows under `<stateDir>/scorecard/`
  * as versioned JSONL whose first line is `{"schemaVersion":1}`. A row is ids,
- * codes, counts and durations only. An append is atomic under the store's
+ * codes, counts and durations only, plus one optional bounded model name
+ * (`firstPassModel`). An append is atomic under the store's
  * lock and refuses a duplicate run id; a read returns the rows in append order
  * and names every line it cannot parse by its line number, never skipping or
  * guessing one. An absent file is known absence; an unreadable one is
@@ -11,8 +12,15 @@
 
 export const LANE_SCORECARD_SCHEMA_VERSION = 1 as const;
 
-/** The only id shape a row may carry: no path separator, no whitespace, bounded. */
+/** The only id shape a row may carry: no `/`, no `\\`, no whitespace, bounded (`firstPassModel` has its own pattern below). */
 export const LANE_SCORECARD_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/**
+ * The only model-name shape a row may carry in `firstPassModel`: a bounded
+ * token with no whitespace, control character or backslash. Unlike an id it
+ * may hold `/` and `@`, which provider-qualified model names use.
+ */
+export const LANE_SCORECARD_MODEL_PATTERN = /^[A-Za-z0-9._:/@-]{1,128}$/;
 
 export const LANE_SCORECARD_FINAL_STATES = ['merged', 'stopped'] as const;
 export type LaneScorecardFinalState = (typeof LANE_SCORECARD_FINAL_STATES)[number];
@@ -45,6 +53,13 @@ export interface LaneScorecardRow {
   readonly verificationResult: LaneScorecardVerificationResult;
   /** Milliseconds between the first attempt's creation and the last one's end; null when it cannot be computed. */
   readonly durationMs: number | null;
+  /**
+   * The model the run's first attempt was bound to and, when the attempt
+   * recorded one, also ran on. Omitted (never null) when unknown, unsafe, or
+   * when the recorded runner model differs from the plan. Rows written before
+   * this key existed lack it; absent means unknown.
+   */
+  readonly firstPassModel?: string;
 }
 
 export type LaneScorecardAppendRefusal =

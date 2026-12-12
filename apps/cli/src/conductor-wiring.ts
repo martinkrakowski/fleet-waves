@@ -47,6 +47,7 @@ import {
 import { isSameModelFamily, underlyingModelFamily, EvidenceArchiveAdapter } from '@fleet/evidence-and-acceptance';
 
 import { createDryRunFakes } from './conductor-dry-run.js';
+import { ConductorPassOutcomeStore, passOutcomeStoreOf } from './conductor-pass-outcomes.js';
 import { types } from 'node:util';
 import { newUlid } from './ulid.js';
 import type { FleetCliRuntime } from './composition.js';
@@ -150,6 +151,8 @@ export interface ConductorDriver {
   readonly passRecorder?: PassPhaseRecorder;
   /** PF3: writes the pass metrics file; absent in the dry-run driver. */
   readonly passMetrics?: PassMetrics;
+  /** F281c1: records every pass outcome, ok or failed; absent in the dry-run driver. */
+  readonly passOutcomes?: Pick<ConductorPassOutcomeStore, 'append'>;
 }
 
 /**
@@ -481,6 +484,7 @@ export function buildLiveConductorDriver(
     passTrace,
     passRecorder,
     passMetrics: new PassMetrics(options.stateDir),
+    passOutcomes: passOutcomeStoreOf(options.stateDir),
   };
 }
 

@@ -21,6 +21,7 @@ import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-por
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import {
   LANE_SCORECARD_ID_PATTERN,
+  LANE_SCORECARD_MODEL_PATTERN,
   type LaneScorecardFindings,
   type LaneScorecardPort,
   type LaneScorecardRow,
@@ -155,15 +156,59 @@ export function deriveDurationMs(attempts: readonly AttemptRecord[]): number | n
   return Number.isSafeInteger(duration) && duration >= 0 ? duration : null;
 }
 
-/** True when the attempt with the lowest fixNumber ended with outcome `done`. */
-export function deriveFirstPassCompleted(attempts: readonly AttemptRecord[]): boolean {
+/**
+ * The first attempt: the lowest fixNumber, and on a tie the earliest in the
+ * run's `attemptIds` order (`keepRunAttempts` preserves it). A first-pass seat
+ * rotation can create a second fixNumber 0 attempt on another seat; the earlier
+ * one is the first attempt, and `firstPassCompleted` and `firstPassModel` both
+ * describe that same attempt, so they pair only with each other.
+ */
+function firstAttemptOf(attempts: readonly AttemptRecord[]): AttemptRecord | null {
   let first: AttemptRecord | null = null;
   for (const attempt of attempts) {
     if (first === null || attempt.fixNumber < first.fixNumber) {
       first = attempt;
     }
   }
+  return first;
+}
+
+/** True when the attempt with the lowest fixNumber ended with outcome `done`. */
+export function deriveFirstPassCompleted(attempts: readonly AttemptRecord[]): boolean {
+  const first = firstAttemptOf(attempts);
   return first !== null && first.outcome === 'done';
+}
+
+/**
+ * The model the first attempt was bound to (`seatSelection.model`), kept only
+ * when it is also the model that ran: when the attempt's `runner.model` is a
+ * string that differs (an operator seat override changed it), the plan is not
+ * what ran and the value is omitted. A null or absent `runner.model` does not
+ * contradict the plan. Never falls back to the runner, the brief or a later
+ * attempt, never throws, never echoes the value.
+ */
+export function deriveFirstPassModel(attempts: readonly AttemptRecord[]): string | null {
+  try {
+    const first = firstAttemptOf(attempts);
+    if (first === null) {
+      return null;
+    }
+    const selection = first.seatSelection;
+    if (typeof selection !== 'object' || selection === null || Array.isArray(selection)) {
+      return null;
+    }
+    const model: unknown = selection.model;
+    if (typeof model !== 'string' || !LANE_SCORECARD_MODEL_PATTERN.test(model)) {
+      return null;
+    }
+    const ran: unknown = first.runner?.model;
+    if (typeof ran === 'string' && ran !== model) {
+      return null;
+    }
+    return model;
+  } catch {
+    return null;
+  }
 }
 
 export interface ScorecardRowFacts {
@@ -187,6 +232,7 @@ export function deriveScorecardRow(facts: ScorecardRowFacts): LaneScorecardRow |
   ) {
     return null;
   }
+  const firstPassModel = deriveFirstPassModel(attempts);
   return {
     runId: run.runId,
     workOrderId: run.workOrderId,
@@ -200,6 +246,7 @@ export function deriveScorecardRow(facts: ScorecardRowFacts): LaneScorecardRow |
     reviewFindings,
     verificationResult: deriveVerificationResult(receiptReads),
     durationMs: deriveDurationMs(attempts),
+    ...(firstPassModel === null ? {} : { firstPassModel }),
   };
 }
 

@@ -523,6 +523,7 @@ export const MERGE_REPO_KEYS: readonly string[] = freezeKeys<MergeRepositoryPoli
   'macosProcedure',
   'maxAttempts',
   'premergePosterLogin',
+  'landAdoption',
   'checksGraceMinutes',
   'veto',
   'prepare',
