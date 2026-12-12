@@ -34,6 +34,8 @@ export interface JobEnd {
   readonly jobId: string;
   readonly epoch: number;
   readonly end: JobEndCode;
+  /** Present and true when log bytes were dropped (a cap, a full transport queue, or a non-byte input). */
+  readonly logTruncated?: true;
 }
 
 export interface JobContext {
@@ -82,6 +84,14 @@ export const MAX_LOG_BYTES_PER_JOB = 16 * MAX_LOG_CHUNK_BYTES;
 export const MAX_ARTIFACT_BYTES = 8 * MAX_ARTIFACT_CHUNK_BYTES;
 export const MAX_ARTIFACT_BYTES_PER_JOB = 16 * MAX_ARTIFACT_CHUNK_BYTES;
 export const MAX_ARTIFACTS_PER_JOB = 8;
+/**
+ * The smallest transport queue the loop is sized for: the frames of one maximal artifact, the outcome
+ * artifact, and one lease renewal. Below it a large artifact can end the lease `transport-failed`;
+ * logs are dropped instead (see `JobEnd.logTruncated`).
+ */
+export const MIN_TRANSPORT_QUEUE = MAX_ARTIFACT_BYTES / MAX_ARTIFACT_CHUNK_BYTES + 2;
+/** Log frames sent before the event loop turns over; it leaves room in a `MIN_TRANSPORT_QUEUE` queue for the outcome and a renewal. */
+export const MAX_LOG_FRAMES_PER_TICK = MIN_TRANSPORT_QUEUE - 2;
 
 type Step =
   | { readonly ok: false }
@@ -110,12 +120,16 @@ interface Lease {
   readonly wake: () => void;
   readonly offsets: Record<LogStream, number>;
   logBytes: number;
+  logFramesThisTick: number;
   logTruncated: boolean;
   artifactBytes: number;
   readonly artifactNames: Set<string>;
   readonly timers: unknown[];
   done: Promise<void> | undefined;
 }
+
+const truncation = (lease: { readonly logTruncated: boolean }): { readonly logTruncated?: true } =>
+  lease.logTruncated ? { logTruncated: true } : {};
 
 function newLease(frame: LeaseGrantFrame): Lease {
   let wake: () => void = () => undefined;
@@ -142,6 +156,7 @@ function newLease(frame: LeaseGrantFrame): Lease {
     wake,
     offsets: { stdout: 0, stderr: 0 },
     logBytes: 0,
+    logFramesThisTick: 0,
     logTruncated: false,
     artifactBytes: 0,
     artifactNames: new Set<string>(),
@@ -226,7 +241,7 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
       // No job frame arrived, but the grant names the job: still report one typed outcome.
       if (reason !== 'transport-failed') sendOutcome(lease, reason);
       release(lease);
-      record({ jobId: lease.jobId, epoch: lease.epoch, end: lease.sendFailed ? 'transport-failed' : reason });
+      record({ jobId: lease.jobId, epoch: lease.epoch, end: lease.sendFailed ? 'transport-failed' : reason, ...truncation(lease) });
     }
   };
 
@@ -264,24 +279,50 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
 
   const forwardLog = (lease: Lease, stream: LogStream, bytes: Uint8Array): void => {
     if (lease.closed || lease.reason !== undefined) return;
+    if (!(bytes instanceof Uint8Array)) {
+      lease.logTruncated = true;
+      return;
+    }
     const allowed = Math.min(bytes.byteLength, MAX_LOG_CALL_BYTES, MAX_LOG_BYTES_PER_JOB - lease.logBytes);
     if (allowed < bytes.byteLength) lease.logTruncated = true;
     if (allowed <= 0) return;
-    lease.logBytes += allowed;
     for (const chunk of splitStream(bytes.subarray(0, allowed), lease.offsets[stream], MAX_LOG_CHUNK_BYTES, false)) {
       if (lease.closed || lease.reason !== undefined) return;
+      if (lease.logFramesThisTick >= MAX_LOG_FRAMES_PER_TICK) {
+        // Diagnostics yield to the outcome: past the per-tick quota the rest of the call is dropped.
+        lease.logTruncated = true;
+        return;
+      }
+      try {
+        transport.send({
+          ...encodeLogChunkFrame({
+            jobId: lease.jobId,
+            leaseId: lease.leaseId,
+            epoch: lease.epoch,
+            stream,
+            offset: chunk.offset,
+            data: chunk.data,
+          }),
+        });
+      } catch (error) {
+        if (error instanceof Error && error.message === 'queue-full') {
+          // A full queue costs diagnostics, not the job: this chunk and the rest of the call are dropped,
+          // the offset does not advance, and the end record says so.
+          lease.logTruncated = true;
+          return;
+        }
+        lease.sendFailed = true;
+        finish(lease, 'transport-failed');
+        return;
+      }
       lease.offsets[stream] = chunk.offset + chunk.data.byteLength;
-      const sent = emit(lease, () =>
-        encodeLogChunkFrame({
-          jobId: lease.jobId,
-          leaseId: lease.leaseId,
-          epoch: lease.epoch,
-          stream,
-          offset: chunk.offset,
-          data: chunk.data,
-        }),
-      );
-      if (!sent) return;
+      lease.logBytes += chunk.data.byteLength;
+      if (lease.logFramesThisTick === 0) {
+        setImmediate(() => {
+          lease.logFramesThisTick = 0;
+        });
+      }
+      lease.logFramesThisTick += 1;
     }
   };
 
@@ -417,7 +458,7 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
       if (lease.sendFailed) final = 'transport-failed';
     }
     release(lease);
-    record({ jobId: lease.jobId, epoch: lease.epoch, end: final });
+    record({ jobId: lease.jobId, epoch: lease.epoch, end: final, ...truncation(lease) });
   };
 
   const onGrant = (frame: LeaseGrantFrame): void => {

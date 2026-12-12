@@ -23,6 +23,8 @@ import {
   MAX_ARTIFACT_BYTES_PER_JOB,
   MAX_LOG_BYTES_PER_JOB,
   MAX_LOG_CALL_BYTES,
+  MAX_LOG_FRAMES_PER_TICK,
+  MIN_TRANSPORT_QUEUE,
   handlerExecutor,
   runJobLoop,
   type JobEnd,
@@ -1043,9 +1045,13 @@ describe('runJobLoop outcome artifact', () => {
 
     it('drops log bytes past the per-call and per-job budget, marks nothing degraded, and the job still ends ok', async () => {
       const executor: JobExecutor = async (_job, ctx) => {
+        const yieldTick = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
         ctx.log('stdout', new Uint8Array(MAX_LOG_CALL_BYTES + 1000).fill(0x61));
+        await yieldTick();
         ctx.log('stdout', new Uint8Array(MAX_LOG_CALL_BYTES).fill(0x62));
+        await yieldTick();
         ctx.log('stdout', new Uint8Array(MAX_LOG_CALL_BYTES).fill(0x63));
+        await yieldTick();
         ctx.log('stderr', new Uint8Array([0x64]));
         return { ok: true, result: {} };
       };
@@ -1063,6 +1069,74 @@ describe('runJobLoop outcome artifact', () => {
       expect(expected).toBe(MAX_LOG_BYTES_PER_JOB);
       expect(chunks.some((frame) => frame['stream'] === 'stderr')).toBe(false);
       expect(MAX_LOG_CALL_BYTES / MAX_LOG_CHUNK_BYTES).toBe(8);
+      expect(ends[0]?.logTruncated).toBe(true);
+    });
+
+    /** A transport whose queue holds `capacity` frames and drains one macrotask later, like a pump awaiting its post. */
+    function queued(s: Setup, capacity: number): void {
+      let held = 0;
+      const original = s.h.transport.send.bind(s.h.transport);
+      s.h.transport.send = (frame) => {
+        if (held >= capacity) throw new Error('queue-full');
+        held += 1;
+        original(frame);
+        setImmediate(() => {
+          held -= 1;
+        });
+      };
+    }
+
+    it('drops log chunks on a full transport queue without advancing the offset, reports logTruncated, and the job ends ok', async () => {
+      const executor: JobExecutor = async (_job, ctx) => {
+        ctx.log('stdout', new Uint8Array(MAX_LOG_CALL_BYTES).fill(0x61));
+        ctx.log('stdout', new Uint8Array(MAX_LOG_CALL_BYTES).fill(0x62));
+        for (let i = 0; i < 20; i += 1) ctx.log('stdout', new Uint8Array([0x63]));
+        return { ok: true, result: {} };
+      };
+      const s = setup(executor);
+      queued(s, MIN_TRANSPORT_QUEUE);
+      s.h.push(grant(s.c.now()));
+      s.h.push(job(s.c.now()));
+      await waitUntil(() => s.entries.some((entry) => entry.id === 'job-1/result'));
+      s.h.end();
+      const ends = await s.loop;
+      expect(ends).toEqual([{ jobId: 'job-1', epoch: 1, end: 'ok', logTruncated: true }]);
+      const chunks = s.h.sent.filter((frame) => frame['type'] === 'log.chunk');
+      expect(chunks).toHaveLength(MAX_LOG_FRAMES_PER_TICK);
+      let expected = 0;
+      for (const frame of chunks) {
+        expect(frame['offset']).toBe(expected);
+        expected += (frame['data'] as { bytes: number }).bytes;
+      }
+      expect(outcomesOf(s.h.sent)).toEqual([{ ok: true, result: {} }]);
+    });
+
+    it('sizes the minimum transport queue so a maximal artifact still fits', async () => {
+      expect(MIN_TRANSPORT_QUEUE).toBe(MAX_ARTIFACT_BYTES / MAX_ARTIFACT_CHUNK_BYTES + 2);
+      const executor: JobExecutor = async (_job, ctx) => {
+        expect(ctx.artifact('max.bin', new Uint8Array(MAX_ARTIFACT_BYTES))).toBe(true);
+        return { ok: true, result: {} };
+      };
+      const s = setup(executor);
+      queued(s, MIN_TRANSPORT_QUEUE);
+      s.h.push(grant(s.c.now()));
+      s.h.push(job(s.c.now()));
+      await waitUntil(() => s.entries.some((entry) => entry.id === 'job-1/result'));
+      s.h.end();
+      expect(endsOf(await s.loop)).toEqual(['ok']);
+      expect(named(s.h.sent, 'max.bin')).toHaveLength(MAX_ARTIFACT_BYTES / MAX_ARTIFACT_CHUNK_BYTES);
+    });
+
+    it('ignores non-byte log input, marks the job log-truncated and does not degrade it', async () => {
+      const executor: JobExecutor = async (_job, ctx) => {
+        ctx.log('stdout', 'text' as never);
+        ctx.log('stdout', null as never);
+        ctx.log('stdout', { length: 3 } as never);
+        return { ok: true, result: {} };
+      };
+      const { s, ends } = await runWith(executor);
+      expect(ends).toEqual([{ jobId: 'job-1', epoch: 1, end: 'ok', logTruncated: true }]);
+      expect(s.h.sent.some((frame) => frame['type'] === 'log.chunk')).toBe(false);
     });
 
     it('sends no log or artifact frame once the lease is closing', async () => {
