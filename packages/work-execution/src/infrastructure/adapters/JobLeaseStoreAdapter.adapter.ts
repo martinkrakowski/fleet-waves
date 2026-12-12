@@ -530,12 +530,7 @@ export class JobLeaseStoreAdapter implements JobLeaseStorePort {
     try {
       await writeJsonAtomically(this.tablePath, nextTable);
     } catch {
-      try {
-        await this.journal.appendJournalEntry(this.journalEntry(op, 'result', row, nowMs, true));
-      } catch {
-        // The intent entry already stands as evidence.
-      }
-      return { outcome: 'unknown', reason: 'write-failed' };
+      return this.settleFailedWrite(op, row, nowMs);
     }
     const resultEntry = this.journalEntry(op, 'result', row, nowMs);
     try {
@@ -549,28 +544,62 @@ export class JobLeaseStoreAdapter implements JobLeaseStorePort {
     };
   }
 
+  /**
+   * A write error can leave the new row visible (the rename lands before the
+   * directory sync). Still holding the table lock, re-read the table and journal
+   * the actual outcome; the caller always gets the typed write-failed result
+   * because the write was not confirmed.
+   */
+  private async settleFailedWrite(
+    op: LeaseOp,
+    row: JobLeaseRecord,
+    nowMs: number,
+  ): Promise<JobLeaseMutationResult> {
+    const reload = await this.loadTable();
+    let outcome: 'landed' | 'absent' | 'uncertain';
+    if (reload.outcome === 'refused') {
+      outcome = 'uncertain';
+    } else {
+      const visible = reload.rows.find((candidate) => candidate.jobId === row.jobId);
+      outcome =
+        visible !== undefined && JSON.stringify(visible) === JSON.stringify(row)
+          ? 'landed'
+          : 'absent';
+    }
+    try {
+      await this.journal.appendJournalEntry(
+        outcome === 'landed'
+          ? this.journalEntry(op, 'result', row, nowMs)
+          : this.journalEntry(op, 'result', row, nowMs, outcome === 'uncertain' ? 'uncertain' : 'refused'),
+      );
+    } catch {
+      // The intent entry already stands as evidence.
+    }
+    return { outcome: 'unknown', reason: 'write-failed' };
+  }
+
   private journalEntry(
     op: LeaseOp,
     phase: 'intent' | 'result',
     row: JobLeaseRecord,
     nowMs: number,
-    writeFailed = false,
+    failure: 'refused' | 'uncertain' | null = null,
   ): ActionJournalEntryRecord {
     const detail =
       `job-lease ${op} ${phase} epoch=${row.epoch} job=${row.jobId} runner=${row.runnerId}` +
-      (writeFailed
-        ? ' failed=write-failed'
+      (failure !== null
+        ? ` failed=write-failed outcome=${failure}`
         : op === 'release' && phase === 'result' && row.result !== null
           ? ` result=${row.result}`
           : '');
     return {
-      id: `job-lease:${row.jobId}:${row.epoch}:${op}:${row.renewals}:${nowMs}:${phase}${writeFailed ? ':failed' : ''}`,
+      id: `job-lease:${row.jobId}:${row.epoch}:${op}:${row.renewals}:${nowMs}:${phase}${failure !== null ? ':failed' : ''}`,
       attemptId: row.subject.attemptId,
       workOrderId: row.subject.workOrderId,
       action: 'job-lease',
       baseCommit: row.subject.baseCommit,
       recordedAtIso: new Date(nowMs).toISOString(),
-      status: phase === 'intent' ? 'intent-recorded' : writeFailed ? 'refused' : 'completed',
+      status: phase === 'intent' ? 'intent-recorded' : failure ?? 'completed',
       sessionId: null,
       detail,
     };

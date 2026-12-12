@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, promises as fs, readFileSync } from 'node:fs';
+import { existsSync, promises as fs, readFileSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MAX_TTL_MS } from '@fleet/hostd-protocol';
 
@@ -12,6 +12,25 @@ import type {
   JobLeaseRecord,
 } from '../../../application/ports/out/JobLeaseStorePort.out-port.js';
 import { withFileLock } from '../file-store.js';
+
+const failAfterWrite = vi.hoisted(() => ({ armed: false, failBefore: false }));
+vi.mock('../file-store.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../file-store.js')>();
+  return {
+    ...original,
+    writeJsonAtomically: async (filePath: string, data: unknown) => {
+      if (failAfterWrite.failBefore) {
+        failAfterWrite.failBefore = false;
+        throw new Error('rename failed');
+      }
+      await original.writeJsonAtomically(filePath, data);
+      if (failAfterWrite.armed) {
+        failAfterWrite.armed = false;
+        throw new Error('directory sync failed after rename');
+      }
+    },
+  };
+});
 import { JobLeaseStoreAdapter } from '../JobLeaseStoreAdapter.adapter.js';
 
 const TTL = 60_000;
@@ -321,23 +340,28 @@ describe('JobLeaseStoreAdapter', () => {
   });
 
   it('a failed table write returns unknown write-failed', async () => {
-    journal.onAppend = (entry) => {
-      if (entry.status === 'intent-recorded') {
-        mkdirSync(tablePath); // the table path becomes a directory, so the rename fails
-      }
-    };
+    failAfterWrite.failBefore = true; // the write fails before anything lands
     const result = await adapter.grant(grantRequest());
     expect(result).toEqual({ outcome: 'unknown', reason: 'write-failed' });
     expect(journal.entries).toHaveLength(2);
     expect(journal.entries[0].status).toBe('intent-recorded');
     expect(journal.entries[1].status).toBe('refused');
     expect(journal.entries[1].detail).toBe(
-      'job-lease grant result epoch=1 job=job-1 runner=runner-1 failed=write-failed',
+      'job-lease grant result epoch=1 job=job-1 runner=runner-1 failed=write-failed outcome=refused',
     );
-    // Nothing became visible: with the obstruction gone the job has no lease.
-    await fs.rm(tablePath, { recursive: true, force: true });
-    journal.onAppend = undefined;
+    // Nothing became visible.
     expect(await adapter.read('job-1')).toEqual({ outcome: 'absent' });
+  });
+
+  it('a write that lands before the error is journaled as landed, matching the visible row', async () => {
+    failAfterWrite.armed = true;
+    const result = await adapter.grant(grantRequest());
+    expect(result).toEqual({ outcome: 'unknown', reason: 'write-failed' });
+    const read = await adapter.read('job-1');
+    if (read.outcome !== 'found') throw new Error('expected the row to be visible');
+    expect(read.lease.epoch).toBe(1);
+    expect(journal.entries.map((entry) => entry.status)).toEqual(['intent-recorded', 'completed']);
+    expect(journal.entries[1].detail).toBe('job-lease grant result epoch=1 job=job-1 runner=runner-1');
   });
 
   it('renew or release of a job with no lease returns not-granted', async () => {
