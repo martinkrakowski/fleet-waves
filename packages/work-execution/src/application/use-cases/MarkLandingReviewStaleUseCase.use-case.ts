@@ -103,7 +103,13 @@ export class MarkLandingReviewStaleUseCase implements MarkLandingReviewStalePort
         return { outcome: 'refused', reason: 'head-not-moved' };
       }
       let wasStale = first.status === 'review-stale';
-      if (!wasStale) {
+      if (wasStale) {
+        // A head that moved again can need the stronger review: escalate, never weaken.
+        const escalated = await this.escalate(key, first, parsed);
+        if (escalated !== null) {
+          return { outcome: 'refused', reason: escalated };
+        }
+      } else {
         const written = await this.markRecord(key, first, parsed);
         if (typeof written === 'string') {
           return { outcome: 'refused', reason: written };
@@ -123,6 +129,30 @@ export class MarkLandingReviewStaleUseCase implements MarkLandingReviewStalePort
     }
     const checked = readLandAdoption(read.record, this.deps.isProxy);
     return checked.ok ? checked.record : null;
+  }
+
+  /** `review-stale` with a light kind and a recomputed heavier one: CAS the kind up. Null when nothing is needed or it was done. */
+  private async escalate(
+    key: { readonly repositoryDigest: string; readonly pullRequest: number },
+    record: LandAdoptionRecord,
+    parsed: Parsed,
+  ): Promise<'conflict' | 'write-refused' | null> {
+    if (record.reReviewKind !== 'luna-recheck' || reReviewKindOf(record.reviewedPaths, parsed.prChangedPaths) !== 'fable-pass') {
+      return null;
+    }
+    const written = await this.deps.repository.update({
+      key,
+      expected: { status: 'review-stale', mode: 'live', reviewedHeadOid: record.reviewedHeadOid },
+      next: { ...record, reReviewKind: 'fable-pass' },
+    });
+    if (written.outcome === 'saved') {
+      return null;
+    }
+    if (written.outcome === 'conflict') {
+      const again = await this.readRecord(key);
+      return again !== null && again.status === 'review-stale' && again.reReviewKind === 'fable-pass' ? null : 'conflict';
+    }
+    return 'write-refused';
   }
 
   /** The compare-and-set write; one re-read on a conflict. Returns a refusal reason, or whether another writer already marked it. */
@@ -160,7 +190,7 @@ export class MarkLandingReviewStaleUseCase implements MarkLandingReviewStalePort
     }
     const attention = await this.deps.attention.recordAttention({
       projectId: parsed.projectId,
-      kind: `landing-review-stale-${parsed.pullRequest}`,
+      kind: `landing-review-stale-${parsed.repositoryDigest.slice(0, 12)}-${parsed.pullRequest}`,
       subject: { kind: 'project', ref: parsed.projectId },
       workOrderId: null,
       summary: STALE_SUMMARY(parsed.pullRequest),

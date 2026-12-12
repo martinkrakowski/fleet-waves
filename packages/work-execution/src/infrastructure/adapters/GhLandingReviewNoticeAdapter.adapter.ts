@@ -19,6 +19,8 @@ import type { GhInvocationResult } from './ForgeActionAdapter.adapter.js';
 export interface GhLandingReviewNoticeAdapterOptions {
   readonly owner?: string;
   readonly repo?: string;
+  /** The account the adapter's `gh` posts as; only its own comments count as the marker. Required. */
+  readonly authorLogin?: string;
   readonly runGh?: (args: readonly string[], timeoutMs?: number) => Promise<GhInvocationResult>;
   /** Test hook: the clock the absolute deadline is read against; default `Date.now`. */
   readonly nowMs?: () => number;
@@ -27,12 +29,13 @@ export interface GhLandingReviewNoticeAdapterOptions {
 export const NEEDS_RE_REVIEW_LABEL = 'needs-re-review';
 export const LANDING_REVIEW_REQUESTED_COMMENT = 'The head changed since review; a fresh review is requested.';
 
-/** The hidden marker that makes the comment findable; only the first 12 characters of the head enter it. */
+/** The hidden marker that makes the comment findable; it names the full head. */
 export function landingReviewMarker(headOid: string): string {
-  return `<!-- landing-review-requested:${headOid.slice(0, 12)} -->`;
+  return `<!-- landing-review-requested:${headOid} -->`;
 }
 
 const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+$/;
+const LOGIN_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/;
 const HEAD_PATTERN = /^[0-9a-f]{40}$/;
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_VIEW_BYTES = 262_144;
@@ -43,6 +46,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 interface View {
   readonly labels: readonly string[];
+  /** The bodies of the comments written by the configured account only. */
   readonly comments: readonly string[];
 }
 
@@ -71,7 +75,9 @@ export class GhLandingReviewNoticeAdapter implements LandingReviewNoticePort {
 
   private slugOf(): string | null {
     const { owner, repo } = this.options;
-    return typeof owner === 'string' && typeof repo === 'string' && REPOSITORY_PATTERN.test(owner) && REPOSITORY_PATTERN.test(repo)
+    const login = this.options.authorLogin;
+    return typeof owner === 'string' && typeof repo === 'string' && REPOSITORY_PATTERN.test(owner) && REPOSITORY_PATTERN.test(repo) &&
+      typeof login === 'string' && LOGIN_PATTERN.test(login)
       ? `${owner}/${repo}`
       : null;
   }
@@ -102,7 +108,11 @@ export class GhLandingReviewNoticeAdapter implements LandingReviewNoticePort {
     }
     return {
       labels: parsed.labels.map((entry) => (isRecord(entry) && typeof entry.name === 'string' ? entry.name : '')),
-      comments: parsed.comments.map((entry) => (isRecord(entry) && typeof entry.body === 'string' ? entry.body : '')),
+      comments: parsed.comments.map((entry) =>
+        isRecord(entry) && typeof entry.body === 'string' && isRecord(entry.author) && entry.author.login === this.options.authorLogin
+          ? entry.body
+          : '',
+      ),
     };
   }
 
@@ -166,9 +176,10 @@ export class GhLandingReviewNoticeAdapter implements LandingReviewNoticePort {
         return { outcome: 'already-done' };
       }
       const deadline = Number.isFinite(request.deadlineAtMs) ? request.deadlineAtMs : undefined;
-      // Creates the label when missing and refreshes it otherwise; a failure surfaces at `--add-label`.
+      // Creates the label only when missing: no `--force`, so an existing label's colour and
+      // description are never overwritten. A failed create (it exists) surfaces, if at all, at `--add-label`.
       await this.gh(
-        ['label', 'create', NEEDS_RE_REVIEW_LABEL, '-R', slug, '--force', '--color', 'FBCA04', '--description', 'A fresh review is requested'],
+        ['label', 'create', NEEDS_RE_REVIEW_LABEL, '-R', slug, '--color', 'FBCA04', '--description', 'A fresh review is requested'],
         deadline,
       );
       const edit = await this.gh(['pr', 'edit', String(request.pullRequest), '-R', slug, '--add-label', NEEDS_RE_REVIEW_LABEL], deadline);

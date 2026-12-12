@@ -32,7 +32,7 @@ function withDelegate(answer: unknown) {
 }
 
 describe('DoctorAttentionAdapter landing review kind', () => {
-  const LANDING = { ...BODY, kind: 'landing-review-stale-12' as const, summary: 'Pull request #12: a fresh review is requested.' };
+  const LANDING = { ...BODY, kind: 'landing-review-stale-0123456789ab-12' as const, summary: 'Pull request #12: a fresh review is requested.' };
 
   it('accepts a landing review kind that names one pull request', async () => {
     const { adapter, calls } = withDelegate({ outcome: 'raised', item: { id: 'x' }, revision: 1, previousRaisedAtIso: null });
@@ -41,7 +41,7 @@ describe('DoctorAttentionAdapter landing review kind', () => {
   });
 
   it('refuses a landing kind without a number, with a zero or a too long one', async () => {
-    for (const kind of ['landing-review-stale', 'landing-review-stale-0', 'landing-review-stale-1234567890', 'landing-review-stale-1a']) {
+    for (const kind of ['landing-review-stale', 'landing-review-stale-12', 'landing-review-stale-0123456789ab-0', 'landing-review-stale-0123456789ab-1234567890', 'landing-review-stale-0123456789ab-1a', 'landing-review-stale-xyz-12']) {
       const { adapter, calls } = withDelegate({ outcome: 'raised' });
       expect(await adapter.recordAttention({ ...LANDING, kind } as never)).toEqual({ outcome: 'refused', reasonCode: 'invalid-input' });
       expect(calls).toHaveLength(0);

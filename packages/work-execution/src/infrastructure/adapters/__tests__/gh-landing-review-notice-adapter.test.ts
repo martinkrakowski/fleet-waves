@@ -10,11 +10,12 @@ import {
 const HEAD = 'a'.repeat(40);
 const request = { pullRequest: 77, headOid: HEAD };
 
-function harness(view: { state?: string; headRefOid?: string; labels?: string[]; comments?: string[] } | 'fail' | 'junk', failOn: string | null = null) {
+function harness(view: { state?: string; headRefOid?: string; labels?: string[]; comments?: string[]; author?: string } | 'fail' | 'junk', failOn: string | null = null) {
   const calls: string[][] = [];
   const adapter = new GhLandingReviewNoticeAdapter({
     owner: 'o',
     repo: 'r',
+    authorLogin: 'poster-bot',
     runGh: async (args) => {
       calls.push([...args]);
       if (args[0] === 'pr' && args[1] === 'view') {
@@ -30,7 +31,7 @@ function harness(view: { state?: string; headRefOid?: string; labels?: string[];
             state: view.state ?? 'OPEN',
             headRefOid: view.headRefOid ?? HEAD,
             labels: (view.labels ?? []).map((name) => ({ name })),
-            comments: (view.comments ?? []).map((body) => ({ body })),
+            comments: (view.comments ?? []).map((body) => ({ body, author: { login: view.author ?? 'poster-bot' } })),
           }),
           stderr: '',
         };
@@ -63,6 +64,25 @@ describe('GhLandingReviewNoticeAdapter', () => {
     expect(calls.some((call) => call[1] === 'comment')).toBe(false);
   });
 
+  it('counts the marker only when the comment was written by the configured account', async () => {
+    const { adapter, calls } = harness({ author: 'someone-else', comments: [landingReviewMarker(HEAD)] });
+    expect(await adapter.postReviewRequestedComment(request)).toEqual({ outcome: 'done' });
+    expect(calls.some((call) => call[1] === 'comment')).toBe(true);
+  });
+
+  it('refuses without a configured author account, and the marker names the full head', async () => {
+    const unbound = new GhLandingReviewNoticeAdapter({ owner: 'o', repo: 'r', runGh: async () => ({ exitCode: 0, stdout: '', stderr: '' }) });
+    expect(await unbound.postReviewRequestedComment(request)).toEqual({ outcome: 'refused', reason: 'forge-not-configured' });
+    expect(landingReviewMarker(HEAD)).toContain(HEAD);
+  });
+
+  it('never forces the label: an existing label keeps its colour and description', async () => {
+    const { adapter, calls } = harness({});
+    await adapter.addNeedsReReviewLabel(request);
+    expect(calls.flat()).not.toContain('--force');
+    expect(calls.some((call) => call[1] === 'create')).toBe(true);
+  });
+
   it('posts again for a new head: the marker names the head', async () => {
     const { adapter } = harness({ headRefOid: 'b'.repeat(40), comments: [landingReviewMarker(HEAD)] });
     expect(await adapter.postReviewRequestedComment({ ...request, headOid: 'b'.repeat(40) })).toEqual({ outcome: 'done' });
@@ -92,7 +112,7 @@ describe('GhLandingReviewNoticeAdapter', () => {
       expect((await adapter.postReviewRequestedComment(bad)).outcome).toBe('refused');
     }
     expect(calls.length).toBe(0);
-    const unbound = new GhLandingReviewNoticeAdapter({ owner: 'o', repo: 'r' });
+    const unbound = new GhLandingReviewNoticeAdapter({ owner: 'o', repo: 'r', authorLogin: 'poster-bot' });
     expect(await unbound.addNeedsReReviewLabel(request)).toEqual({ outcome: 'refused', reason: 'forge-not-configured' });
     await adapter.postReviewRequestedComment(request);
     await adapter.addNeedsReReviewLabel(request);
@@ -101,9 +121,9 @@ describe('GhLandingReviewNoticeAdapter', () => {
   });
 
   it('refuses once the deadline has passed and never throws when the runner throws', async () => {
-    const late = new GhLandingReviewNoticeAdapter({ owner: 'o', repo: 'r', runGh: async () => ({ exitCode: 0, stdout: '', stderr: '' }), nowMs: () => 10 });
+    const late = new GhLandingReviewNoticeAdapter({ owner: 'o', repo: 'r', authorLogin: 'poster-bot', runGh: async () => ({ exitCode: 0, stdout: '', stderr: '' }), nowMs: () => 10 });
     expect((await late.postReviewRequestedComment({ ...request, deadlineAtMs: 5 })).outcome).toBe('refused');
-    const boom = new GhLandingReviewNoticeAdapter({ owner: 'o', repo: 'r', runGh: async () => { throw new Error('x'); } });
+    const boom = new GhLandingReviewNoticeAdapter({ owner: 'o', repo: 'r', authorLogin: 'poster-bot', runGh: async () => { throw new Error('x'); } });
     expect((await boom.addNeedsReReviewLabel(request)).outcome).toBe('refused');
   });
 });

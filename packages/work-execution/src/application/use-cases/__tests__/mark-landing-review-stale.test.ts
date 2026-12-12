@@ -112,7 +112,7 @@ describe('MarkLandingReviewStaleUseCase', () => {
     for (const word of ['fable', 'luna', 'recheck', 'src/', 'carry', 'refus']) {
       expect(body).not.toContain(word);
     }
-    expect(r.attention[0]?.kind).toBe('landing-review-stale-12');
+    expect(r.attention[0]?.kind).toBe(`landing-review-stale-${DIGEST.slice(0, 12)}-12`);
   });
 
   it('skips the write for an already stale record but still posts the notice, and reports already-marked when everything exists', async () => {
@@ -123,6 +123,23 @@ describe('MarkLandingReviewStaleUseCase', () => {
     const repeat = rig({ stored: { status: 'ok', record: stale }, comment: { outcome: 'already-done' }, label: { outcome: 'already-done' } });
     expect(await repeat.useCase.markStale(request())).toEqual({ outcome: 'already-marked' });
     expect(repeat.updates.length).toBe(0);
+  });
+
+  it('escalates a light kind on a stale record to fable-pass when the head moved again, and never weakens it', async () => {
+    const light = record({ status: 'review-stale', reReviewKind: 'luna-recheck' });
+    const up = rig({ stored: { status: 'ok', record: light } });
+    expect(await up.useCase.markStale(request({ prChangedPaths: ['src/a.ts', 'src/b.ts'] }))).toEqual({ outcome: 'marked' });
+    expect(up.updates[0]?.expected).toEqual({ status: 'review-stale', mode: 'live', reviewedHeadOid: REVIEWED });
+    expect(up.updates[0]?.next.reReviewKind).toBe('fable-pass');
+    const same = rig({ stored: { status: 'ok', record: light } });
+    await same.useCase.markStale(request());
+    expect(same.updates.length).toBe(0);
+    const heavy = rig({ stored: { status: 'ok', record: record({ status: 'review-stale', reReviewKind: 'fable-pass' }) } });
+    await heavy.useCase.markStale(request());
+    expect(heavy.updates.length).toBe(0);
+    const lost = rig({ stored: { status: 'ok', record: light }, update: () => ({ outcome: 'conflict' }) });
+    expect(await lost.useCase.markStale(request({ prChangedPaths: ['src/z.ts'] }))).toEqual({ outcome: 'refused', reason: 'conflict' });
+    expect(lost.steps).not.toContain('comment');
   });
 
   it('retries only what is missing after a failure between the comment and the label', async () => {
