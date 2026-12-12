@@ -27,14 +27,6 @@ export interface ReviewTransportSeat {
   readonly id: string;
   readonly tool: string;
   readonly model: string;
-  /**
-   * The optional bare provider wire model id for the `api` review transport.
-   * Set only on seats that opted into the api transport: when present it is
-   * the model the api call targets, while `model` stays the seat's opencode
-   * id used for reviewer-chain matching. Absent means the api call uses
-   * `model` itself.
-   */
-  readonly reviewApiModel?: string;
   readonly variant?: string;
   readonly agent?: string;
   readonly roles: readonly string[];
@@ -167,7 +159,6 @@ interface ParsedSeat {
   readonly id: string;
   readonly tool: string;
   readonly model: string;
-  readonly reviewApiModel?: string;
   readonly variant?: string;
   readonly agent?: string;
   readonly roles: string[];
@@ -198,10 +189,6 @@ function parseSeat(value: unknown): ParsedSeat | null {
   if (variant === null) {
     return null;
   }
-  const reviewApiModel = readOptionalString('reviewApiModel');
-  if (reviewApiModel === null) {
-    return null;
-  }
   const agent = readOptionalString('agent');
   if (agent === null) {
     return null;
@@ -225,7 +212,6 @@ function parseSeat(value: unknown): ParsedSeat | null {
     id: cleanId,
     tool,
     model,
-    ...(reviewApiModel !== undefined ? { reviewApiModel } : {}),
     ...(variant !== undefined ? { variant } : {}),
     ...(agent !== undefined ? { agent } : {}),
     roles: roleStrings,
@@ -432,7 +418,6 @@ export function selectReviewerSeat(
     id: seat.id,
     tool: seat.tool,
     model: seat.model,
-    ...(seat.reviewApiModel !== undefined ? { reviewApiModel: seat.reviewApiModel } : {}),
     ...(seat.variant !== undefined ? { variant: seat.variant } : {}),
     ...(seat.agent !== undefined ? { agent: seat.agent } : {}),
     roles: [...seat.roles],
@@ -623,23 +608,17 @@ function runApi(
     );
   }
 
-  // The api transport's wire model is the seat's configured review-api model
-  // when the seat declares one; `model` (the seat's opencode id, used for
-  // reviewer-chain matching) is the fallback for seats that did not opt into
-  // a distinct wire id.
-  const wireModel = seat.reviewApiModel ?? seat.model;
-
   const generate =
     options.apiGenerate ??
     createSdkApiReviewGenerate({
       baseURL: options.apiBaseURL,
-      model: wireModel,
+      model: seat.model,
       schemaEnforcement: options.apiSchemaEnforcement,
     });
 
   const transport = createApiReviewTransport({
     baseURL: options.apiBaseURL,
-    model: wireModel,
+    model: seat.model,
     schemaEnforcement: options.apiSchemaEnforcement,
     location,
     generate,
