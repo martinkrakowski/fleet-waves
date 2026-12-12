@@ -363,6 +363,59 @@ describe('buildReviewSpendLedgerRow', () => {
   });
 });
 
+describe('buildReviewSpendAttemptId', () => {
+  const LONG_ATTEMPT_ID = 'a'.repeat(128);
+  const NONCE = '0123456789abcdef0123456789abcdef';
+
+  it('truncates a full-length attempt id from the head and always keeps the review suffix, so the id never equals the implementer attempt id', () => {
+    const id = ledger.buildReviewSpendAttemptId(LONG_ATTEMPT_ID, NONCE, 'ca11b4d5');
+    expect(id).not.toBeNull();
+    expect(id!.length).toBeLessThanOrEqual(128);
+    expect(id).not.toBe(LONG_ATTEMPT_ID);
+    expect(id!.includes(':review:')).toBe(true);
+    expect(id!.endsWith(`:review:${NONCE}:ca11b4d5`)).toBe(true);
+    // What got cut is the head, never the review scope.
+    expect(id!.startsWith(LONG_ATTEMPT_ID.slice(0, 63))).toBe(true);
+  });
+
+  it('keeps a short attempt id whole and is deterministic for the same inputs', () => {
+    expect(ledger.buildReviewSpendAttemptId('att-1', 'n0nce', '7a11e57')).toBe(
+      'att-1:review:n0nce:7a11e57',
+    );
+  });
+
+  it('differs for repeated calls with the same attempt id and nonce, so the ledger records each call', () => {
+    const first = ledger.buildReviewSpendAttemptId('att-1', 'same-nonce', '7a11e57');
+    const second = ledger.buildReviewSpendAttemptId('att-1', 'same-nonce', '9b22f60');
+    expect(first).not.toBeNull();
+    expect(second).not.toBeNull();
+    expect(first).not.toBe(second);
+  });
+
+  it('returns an id the row builder and the ledger reader accept as an attempt id', () => {
+    const id = ledger.buildReviewSpendAttemptId(LONG_ATTEMPT_ID, NONCE, 'ca11b4d5');
+    const row = buildReviewRow(reviewInput({ attemptId: id }));
+    expect(row).not.toBeNull();
+    expect(row?.attemptId).toBe(id);
+    expect(readSpendLedgerRow(row)).toEqual({ ok: true, row });
+  });
+
+  it('reduces a hostile nonce to the identifier character set and never throws', () => {
+    expect(ledger.buildReviewSpendAttemptId('att-1', 'a b/c\nd', '7a11e57')).toBe(
+      'att-1:review:abcd:7a11e57',
+    );
+    expect(() => ledger.buildReviewSpendAttemptId(null, 'n', 't')).not.toThrow();
+    expect(ledger.buildReviewSpendAttemptId(null, 'n', 't')).toBeNull();
+    expect(ledger.buildReviewSpendAttemptId(42, 'n', 't')).toBeNull();
+    expect(ledger.buildReviewSpendAttemptId('att-1', 42, 't')).toBeNull();
+  });
+
+  it('returns null when no usable per-call token remains', () => {
+    expect(ledger.buildReviewSpendAttemptId('att-1', 'n', '')).toBeNull();
+    expect(ledger.buildReviewSpendAttemptId('att-1', 'n', '   ')).toBeNull();
+  });
+});
+
 describe('readSpendLedgerRow', () => {
   it('readSpendLedgerRow refuses null, primitives, arrays, Proxies, extra keys, and prototype-polluting keys', () => {
     expect(readSpendLedgerRow(null).ok).toBe(false);

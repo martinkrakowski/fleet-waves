@@ -3,6 +3,7 @@
  * stack from the shared root inputs; called by the CLI composition root.
  */
 import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { types } from 'node:util';
 
 import { GH_BINARY_CANDIDATES } from '../gh-binary.js';
@@ -37,6 +38,7 @@ import type {
   resolveRoleExecutors,
 } from '@fleet/work-execution';
 import {
+  buildReviewSpendAttemptId,
   buildReviewSpendLedgerRow,
   defaultOcmRunPath,
   ForgeReadAdapter,
@@ -103,8 +105,9 @@ export function composeEvidence(input: ComposeEvidenceInput) {
   if (hasReviewerSeat(reviewSeats, reviewChains)) {
     const apiReview = resolveApiReviewSettings(options?.env ?? process.env);
     // A review's token usage joins the same monthly ledger as the implementer's
-    // rows; its attempt ids are review-scoped so they never collide with them.
-    // A failing record never changes the review verdict.
+    // rows; its attempt ids are review-scoped so they never collide with them,
+    // and unique per call so each review call's usage is recorded. A failing
+    // record never changes the review verdict.
     const reviewSpendLedger = new SpendLedgerFileAdapter(stateDir === undefined ? {} : { stateDir });
     independentReview = new IndependentReviewAdapter({
       runReview: createReviewTransportRouter({
@@ -139,7 +142,18 @@ export function composeEvidence(input: ComposeEvidenceInput) {
             // A chain or brief pseudo attempt id is never found, so it falls back to the attempt id.
             const workOrderId =
               inspection?.outcome === 'found' ? inspection.attempt.workOrderId : event.attemptId;
-            const reviewAttemptId = `${event.attemptId}:review:${event.nonce}`.slice(0, 128);
+            // Review-scoped AND unique per call: the api transport's default
+            // nonce is derived from the candidate head, so repeated reviews of
+            // the same attempt and head repeat it, and the ledger — which
+            // deduplicates rows by attempt id — would drop every call after
+            // the first. A fresh random token per invocation distinguishes
+            // them; the shaper truncates the attempt id's head, never its
+            // review suffix, so a full-length attempt id cannot collide.
+            const reviewAttemptId = buildReviewSpendAttemptId(
+              event.attemptId,
+              event.nonce,
+              randomBytes(12).toString('hex'),
+            );
             const row = buildReviewSpendLedgerRow(
               {
                 attemptId: reviewAttemptId,

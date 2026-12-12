@@ -430,6 +430,68 @@ function reviewTokenCount(value: unknown): number | null | 'invalid' {
   return isNonNegativeNumber(value) ? value : 'invalid';
 }
 
+/** The attempt id bound a review-scoped ledger row never exceeds: the ledger identifier's own bound. */
+export const REVIEW_SPEND_ATTEMPT_ID_MAX_LENGTH = 128;
+
+/** The nonce's and the per-call token's character budget inside the review attempt id. */
+const REVIEW_NONCE_MAX_LENGTH = 32;
+const REVIEW_CALL_TOKEN_MAX_LENGTH = 32;
+
+/** The base used when an attempt id cannot start a ledger identifier at all. */
+const REVIEW_ATTEMPT_ID_FALLBACK_BASE = 'review';
+
+/** Only these characters may survive into a ledger identifier; everything else is dropped. */
+const NON_IDENTIFIER_CHARACTERS = /[^A-Za-z0-9._:-]/g;
+
+/**
+ * The review-scoped ledger attempt id for one `api` review call. The ledger
+ * deduplicates rows by `attemptId`, so the id carries two guarantees:
+ *
+ * - It always keeps a `:review:` suffix, so it is never equal to the
+ *   implementer's attempt id: an attempt id at the 128-character identifier
+ *   bound is truncated from the HEAD to make room for the suffix, so
+ *   truncation can never erase the review scope and make the review's row
+ *   deduplicate into the implementer's row.
+ * - It is unique per call. The api transport's default nonce is derived from
+ *   the candidate head, so repeated reviews of the same attempt and head
+ *   repeat the nonce and would deduplicate; the caller passes a fresh
+ *   per-call token (new entropy per transport invocation) and every call's
+ *   id differs.
+ *
+ * The nonce and the token are reduced to the ledger identifier's character
+ * set and to their character budgets, so the result always passes the
+ * ledger's identifier rule. `null` when no usable call token remains — the
+ * token is the per-call guarantee, and an id without one must not be
+ * recorded. Pure: never throws.
+ */
+export function buildReviewSpendAttemptId(
+  attemptId: unknown,
+  nonce: unknown,
+  callToken: unknown,
+): string | null {
+  try {
+    if (typeof attemptId !== 'string' || typeof nonce !== 'string' || typeof callToken !== 'string') {
+      return null;
+    }
+    const safeNonce = nonce.replace(NON_IDENTIFIER_CHARACTERS, '').slice(0, REVIEW_NONCE_MAX_LENGTH);
+    const safeToken = callToken
+      .replace(NON_IDENTIFIER_CHARACTERS, '')
+      .slice(0, REVIEW_CALL_TOKEN_MAX_LENGTH);
+    if (safeToken === '') {
+      return null;
+    }
+    const tail = `:review:${safeNonce}:${safeToken}`;
+    const head = attemptId.slice(0, REVIEW_SPEND_ATTEMPT_ID_MAX_LENGTH - tail.length);
+    // A ledger identifier must start alphanumeric; an attempt id that is
+    // empty or begins otherwise cannot start one, so the row keeps a fixed
+    // review base and stays recordable and review-scoped.
+    const base = /^[A-Za-z0-9]/.test(head) ? head : REVIEW_ATTEMPT_ID_FALLBACK_BASE;
+    return `${base}${tail}`;
+  } catch {
+    return null;
+  }
+}
+
 /** Per-provider token totals; `null` when no month row carries the field. */
 export interface SpendMonthTokens {
   readonly input: number | null;
