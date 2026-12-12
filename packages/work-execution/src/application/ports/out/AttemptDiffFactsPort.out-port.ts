@@ -11,7 +11,7 @@
 
 export interface ReadAttemptDiffFactsRequest {
   readonly attemptId: string;
-  /** The exact candidate head, 40 lowercase hex digits. */
+  /** The exact candidate head: 40 (or 64) lowercase hex digits. */
   readonly headCommit: string;
 }
 
@@ -20,7 +20,10 @@ export type AttemptDiffFactsUnavailableReason = 'unreadable' | 'too-large' | 'no
 export type AttemptDiffFactsResult =
   | {
       readonly outcome: 'read';
-      /** Insertions plus deletions; a binary file counts as a fixed conservative weight. */
+      /**
+       * Insertions plus deletions. A binary file counts as a fixed conservative
+       * weight (200 lines), so a binary-only diff reads as large, never as zero.
+       */
       readonly changedLines: number;
       /** Repository-relative POSIX paths, each once, in diff order. */
       readonly files: readonly string[];

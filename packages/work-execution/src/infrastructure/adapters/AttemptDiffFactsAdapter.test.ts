@@ -1,4 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import * as path from 'node:path';
+
+import { afterAll, describe, expect, it } from 'vitest';
 
 import type { CommandExecutorPort, CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { AttemptRecord } from '../../domain/execution-records.js';
@@ -7,8 +12,10 @@ import {
   ATTEMPT_DIFF_MAX_FILES,
   ATTEMPT_DIFF_MAX_LINES,
   AttemptDiffFactsAdapter,
+  cloneForAttemptFromProfiles,
   parseAttemptDiffNumstat,
 } from './AttemptDiffFactsAdapter.adapter.js';
+import { LocalExecutor } from './LocalExecutor.adapter.js';
 
 const BASE = 'a'.repeat(40);
 const HEAD = 'b'.repeat(40);
@@ -34,6 +41,7 @@ function adapterWith(run: (argv: readonly string[]) => Promise<CommandRunResult>
       inspectAttempt: async () =>
         rec === null ? { outcome: 'not-found', attemptId: 'att-1' } : { outcome: 'found', attempt: rec },
     },
+    cloneFor: () => '/clone',
     executorFor: () => executor,
   });
   return { adapter, calls };
@@ -47,6 +55,14 @@ describe('parseAttemptDiffNumstat', () => {
       outcome: 'read',
       changedLines: 9,
       files: ['a b.ts', 'docs/ü.md'],
+    });
+  });
+
+  it('a binary-only diff reads as large, never as zero lines', () => {
+    expect(parseAttemptDiffNumstat('-\t-\timg.png\x00')).toEqual({
+      outcome: 'read',
+      changedLines: ATTEMPT_DIFF_BINARY_FILE_LINES,
+      files: ['img.png'],
     });
   });
 
@@ -94,14 +110,17 @@ describe('AttemptDiffFactsAdapter', () => {
     expect(await read(adapter)).toEqual({ outcome: 'read', changedLines: 6, files: ['src/a.ts'] });
     const argv = calls[0]!.join(' ');
     expect(argv).toContain(`${BASE}...${HEAD}`);
-    expect(argv).toContain('-C /wt/a');
-    expect(argv).toContain('--no-ext-diff');
+    expect(argv).toContain('-C /clone');
+    expect(argv).not.toContain('/wt/a');
+    for (const flag of ['--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv']) {
+      expect(calls[0]).toContain(flag);
+    }
   });
 
   it('is not-configured with no wiring, and unreadable when the attempt or its base is unrecorded', async () => {
     expect(await read(new AttemptDiffFactsAdapter())).toEqual({ outcome: 'unavailable', reason: 'not-configured' });
     expect(await read(adapterWith(async () => ok(''), null).adapter)).toEqual({ outcome: 'unavailable', reason: 'unreadable' });
-    for (const rec of [attempt({ baseCommit: null }), attempt({ baseCommit: 'main' }), attempt({ worktreePath: 'rel' })]) {
+    for (const rec of [attempt({ baseCommit: null }), attempt({ baseCommit: 'main' })]) {
       const { adapter, calls } = adapterWith(async () => ok(''), rec);
       expect(await read(adapter)).toEqual({ outcome: 'unavailable', reason: 'unreadable' });
       expect(calls).toHaveLength(0);
@@ -134,5 +153,82 @@ describe('AttemptDiffFactsAdapter', () => {
     const result = await read(adapter);
     expect(result).toEqual({ outcome: 'unavailable', reason: 'unreadable' });
     expect(JSON.stringify(result)).not.toContain('SECRET');
+  });
+});
+
+describe('AttemptDiffFactsAdapter over a real clone', () => {
+  const dirs: string[] = [];
+  afterAll(() => {
+    for (const dir of dirs) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function git(cwd: string, ...args: string[]): string {
+    return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], {
+      cwd,
+      encoding: 'utf8',
+    }).trim();
+  }
+
+  it('reads the diff from the clone although the attempt worktree no longer exists', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'fleet-diff-facts-'));
+    dirs.push(root);
+    const clone = path.join(root, 'clone');
+    mkdirSync(clone);
+    git(clone, 'init', '-q', '-b', 'main');
+    writeFileSync(path.join(clone, 'a.txt'), 'one\n');
+    git(clone, 'add', '.');
+    git(clone, 'commit', '-q', '-m', 'base');
+    const base = git(clone, 'rev-parse', 'HEAD');
+    mkdirSync(path.join(clone, 'docs'));
+    writeFileSync(path.join(clone, 'docs', 'b.md'), 'x\ny\nz\n');
+    git(clone, 'add', '.');
+    git(clone, 'commit', '-q', '-m', 'head');
+    const head = git(clone, 'rev-parse', 'HEAD');
+    const gone = path.join(root, 'worktrees', 'removed');
+    const adapter = new AttemptDiffFactsAdapter({
+      inspectAttempt: {
+        inspectAttempt: async () => ({
+          outcome: 'found',
+          attempt: attempt({ baseCommit: base, worktreePath: gone }),
+        }),
+      },
+      cloneFor: () => clone,
+      executorFor: () => new LocalExecutor(),
+    });
+    expect(await adapter.readAttemptDiffFacts({ attemptId: 'att-1', headCommit: head })).toEqual({
+      outcome: 'read',
+      changedLines: 3,
+      files: ['docs/b.md'],
+    });
+  });
+});
+
+describe('cloneForAttemptFromProfiles', () => {
+  const lister = (clones: Record<string, { path: string; worktreeRoot: string }>[]) => ({
+    listProjectProfiles: async () => ({ outcome: 'listed' as const, profiles: clones.map((c) => ({ clones: c })) }),
+  });
+
+  it('picks the one clone whose worktree root contains the worktree', async () => {
+    const l = lister([{ h: { path: '/srv/clone', worktreeRoot: '/srv/wt' } }, { h: { path: '/srv/other', worktreeRoot: '/srv/wt2' } }]);
+    expect(await cloneForAttemptFromProfiles(l, { worktreePath: '/srv/wt/lane-1' })).toBe('/srv/clone');
+  });
+
+  it('is null for no match, an ambiguous match, a refused listing or a throwing listing', async () => {
+    expect(await cloneForAttemptFromProfiles(lister([]), { worktreePath: '/srv/wt/lane-1' })).toBeNull();
+    const two = lister([{ a: { path: '/c1', worktreeRoot: '/srv/wt' } }, { b: { path: '/c2', worktreeRoot: '/srv/wt' } }]);
+    expect(await cloneForAttemptFromProfiles(two, { worktreePath: '/srv/wt/x' })).toBeNull();
+    expect(await cloneForAttemptFromProfiles({ listProjectProfiles: async () => ({ outcome: 'refused' }) }, { worktreePath: '/srv/wt/x' })).toBeNull();
+    expect(
+      await cloneForAttemptFromProfiles(
+        {
+          listProjectProfiles: async () => {
+            throw new Error('boom');
+          },
+        },
+        { worktreePath: '/srv/wt/x' },
+      ),
+    ).toBeNull();
   });
 });

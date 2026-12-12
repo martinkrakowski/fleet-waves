@@ -1,8 +1,10 @@
 /**
  * AttemptDiffFactsAdapter implements AttemptDiffFactsPort: a read-only
  * `git diff --numstat` of the attempt's recorded base against the candidate
- * head, run in the attempt's worktree on the host that recorded it. The base
- * and the worktree come from the attempt record, never from the request. The
+ * head, run on the host that recorded the attempt in the repository CLONE that
+ * holds the commit objects, never in the attempt's worktree (which may be
+ * removed by the time an assessment runs). The base comes from the attempt
+ * record and the clone from `cloneFor`, never from the request. The
  * argv is hardened exactly like the lane diff check (no replace refs, no
  * grafts, pinned config, no external diff or textconv), no shell is involved
  * and no stderr text is ever returned.
@@ -18,6 +20,7 @@ import type {
 } from '../../application/ports/out/AttemptDiffFactsPort.out-port.js';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { AttemptRecord } from '../../domain/execution-records.js';
+import { pathUnderPrefix } from '../../domain/lane-diff-check.js';
 import { hardenedGitArgv } from './LaneDiffCheckAdapter.adapter.js';
 
 /** At most this many changed files are read; more is `too-large`. */
@@ -40,6 +43,11 @@ const COUNT_PATTERN = /^\d{1,9}$/;
 
 export interface AttemptDiffFactsAdapterDependencies {
   readonly inspectAttempt?: Pick<InspectAttemptPort, 'inspectAttempt'>;
+  /**
+   * The repository clone (on the attempt's recorded host) that holds the
+   * attempt's commit objects, or null when it cannot be determined uniquely.
+   */
+  readonly cloneFor: (attempt: AttemptRecord) => Promise<string | null> | string | null;
   /** The executor for the host that recorded the attempt, or null when none is configured. */
   readonly executorFor: (attempt: AttemptRecord) => CommandExecutorPort | null;
 }
@@ -132,13 +140,11 @@ export class AttemptDiffFactsAdapter implements AttemptDiffFactsPort {
       }
       const attempt = inspection.attempt;
       const base = attempt.baseCommit;
-      const worktree = attempt.worktreePath;
-      if (
-        typeof base !== 'string' ||
-        !SHA_PATTERN.test(base) ||
-        typeof worktree !== 'string' ||
-        !worktree.startsWith('/')
-      ) {
+      if (typeof base !== 'string' || !SHA_PATTERN.test(base)) {
+        return UNREADABLE;
+      }
+      const clone = await deps.cloneFor(attempt);
+      if (typeof clone !== 'string' || !clone.startsWith('/')) {
         return UNREADABLE;
       }
       const executor = deps.executorFor(attempt);
@@ -146,7 +152,7 @@ export class AttemptDiffFactsAdapter implements AttemptDiffFactsPort {
         return { outcome: 'unavailable', reason: 'not-configured' };
       }
       const outcome = await executor.run(
-        hardenedGitArgv(worktree, [
+        hardenedGitArgv(clone, [
           'diff',
           '--numstat',
           '-z',
@@ -156,7 +162,7 @@ export class AttemptDiffFactsAdapter implements AttemptDiffFactsPort {
           `${base}...${request.headCommit}`,
           '--',
         ]),
-        { cwd: worktree, timeoutMs: ATTEMPT_DIFF_TIMEOUT_MS, maxBufferBytes: ATTEMPT_DIFF_MAX_BUFFER_BYTES },
+        { cwd: clone, timeoutMs: ATTEMPT_DIFF_TIMEOUT_MS, maxBufferBytes: ATTEMPT_DIFF_MAX_BUFFER_BYTES },
       );
       if (outcome.errorCode === 'max-buffer') {
         return TOO_LARGE;
@@ -168,5 +174,47 @@ export class AttemptDiffFactsAdapter implements AttemptDiffFactsPort {
     } catch {
       return UNREADABLE;
     }
+  }
+}
+
+/** The clone shape this adapter needs from a project profile (structural subset). */
+export interface DiffFactsProfileClone {
+  readonly path: string;
+  readonly worktreeRoot: string;
+}
+
+export interface DiffFactsProfileLister {
+  listProjectProfiles(request: { readonly status: 'active' }): Promise<
+    | { readonly outcome: 'listed'; readonly profiles: readonly { readonly clones: Readonly<Record<string, DiffFactsProfileClone>> }[] }
+    | { readonly outcome: string }
+  >;
+}
+
+/**
+ * The one repository clone whose worktree root contains the attempt's
+ * worktree path, from the active project profiles. Zero matches, several
+ * different clones, or an unreadable listing is null (the diff is then
+ * unreadable, never guessed).
+ */
+export async function cloneForAttemptFromProfiles(
+  lister: DiffFactsProfileLister,
+  attempt: Pick<AttemptRecord, 'worktreePath'>,
+): Promise<string | null> {
+  try {
+    const listed = await lister.listProjectProfiles({ status: 'active' });
+    if (listed.outcome !== 'listed' || !('profiles' in listed)) {
+      return null;
+    }
+    const matches = new Set<string>();
+    for (const profile of listed.profiles) {
+      for (const clone of Object.values(profile.clones)) {
+        if (pathUnderPrefix(attempt.worktreePath, clone.worktreeRoot)) {
+          matches.add(clone.path);
+        }
+      }
+    }
+    return matches.size === 1 ? [...matches][0]! : null;
+  } catch {
+    return null;
   }
 }
