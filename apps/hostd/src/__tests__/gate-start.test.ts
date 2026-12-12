@@ -191,6 +191,24 @@ describe('gate.start handler', () => {
     }
   });
 
+  it('the gate child receives an allow-listed environment without hostd secret-looking variables', async () => {
+    const fx = await fixture();
+    const outFile = path.join(fx.dir, 'child-env.txt');
+    process.env['FLEET_TEST_SECRET_TOKEN'] = 'canary-value-not-for-children';
+    try {
+      const argv = ['/bin/sh', '-c', `env > ${outFile}`];
+      const handler = handlerFor(fx, argv);
+      expect(resultOf(await handler.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+      await until(() => existsSync(path.join(fx.stateDir, JOB_REF, 'exit')));
+    } finally {
+      delete process.env['FLEET_TEST_SECRET_TOKEN'];
+    }
+    const lines = readFileSync(outFile, 'utf8').split('\n');
+    expect(lines.some((line) => line.startsWith('FLEET_TEST_SECRET_TOKEN='))).toBe(false);
+    expect(readFileSync(outFile, 'utf8')).not.toContain('canary-value-not-for-children');
+    expect(lines.some((line) => line.startsWith('PATH='))).toBe(true);
+  });
+
   it('the exit record carries a MAC the conductor existing verifier accepts', async () => {
     const fx = await fixture();
     const handler = handlerFor(fx, EXIT_ARGV);

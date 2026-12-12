@@ -123,11 +123,29 @@ function removeJobDir(jobDir: string): void {
   rmSync(jobDir, { recursive: true, force: true });
 }
 
+// The gate child gets only these names from hostd's own environment. The wrapper and its
+// tools (sh, setsid, timeout, date, mv, python3 -I) need PATH to run; HOME and TMPDIR are
+// the usual working locations of a build command; LANG fixes the locale. The registered
+// command is a fixed argv and documents no further variable, so nothing else is copied.
+const GATE_ENV_NAMES = ['PATH', 'HOME', 'TMPDIR', 'LANG'] as const;
+const MAX_ENV_VALUE_LENGTH = 4096;
+
+export function gateChildEnv(source: Readonly<Record<string, unknown>>): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const name of GATE_ENV_NAMES) {
+    const value = source[name];
+    if (typeof value === 'string' && value.length >= 1 && value.length <= MAX_ENV_VALUE_LENGTH && !value.includes('\u0000')) {
+      env[name] = value;
+    }
+  }
+  return env;
+}
+
 function launch(setsid: string, argv: readonly string[], cwd: string, key: string): Promise<boolean> {
   return new Promise((resolve) => {
     let child: ChildProcess;
     try {
-      child = spawn(setsid, argv, { cwd, detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
+      child = spawn(setsid, argv, { cwd, detached: true, stdio: ['pipe', 'ignore', 'ignore'], env: gateChildEnv(process.env) });
     } catch {
       resolve(false);
       return;
