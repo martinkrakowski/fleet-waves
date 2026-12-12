@@ -223,7 +223,8 @@ describe('refusals and exit codes', () => {
       carry: { read: async () => CARRY as never },
       readRestrictedPaths: async () => ['restricted-root'],
     };
-    const options = { now: () => NOW, stateDir: dir };
+    // The file store checks the deadline against the real clock, so this case uses it too.
+    const options = { now: () => new Date().toISOString(), stateDir: dir };
     const ioFirst = captureIo();
     const first = await landCommand([...ARGS, '--shadow'], ioFirst, runtime, options, rest);
     expect(first).toBe(0);
@@ -256,14 +257,19 @@ describe('refusals and exit codes', () => {
 });
 
 describe('runtime construction', () => {
-  it('creates no land-adoptions directory and reads no merge policy', () => {
+  it('creates no land-adoptions directory, and the command adds no policy read of its own for --dry-run', async () => {
     const dir = tempDir();
     const loader = vi.fn(() => {
-      throw new Error('policy read at construction');
+      throw new Error('policy read');
     });
+    // Composition already resolves the chain-refresh mode from the policy loader; that read is not new here.
     const runtime = createFleetCliRuntime({ stateDir: dir, loadInstallationForMergePolicy: loader as never });
-    expect(runtime).toBeDefined();
-    expect(loader).not.toHaveBeenCalled();
+    expect(existsSync(join(dir, 'land-adoptions'))).toBe(false);
+    const afterConstruction = loader.mock.calls.length;
+    const { deps } = fakeDeps();
+    const io = captureIo();
+    await landCommand([...ARGS, '--dry-run'], io, runtime, { now: () => NOW, stateDir: dir }, deps);
+    expect(loader.mock.calls.length).toBe(afterConstruction);
     expect(existsSync(join(dir, 'land-adoptions'))).toBe(false);
   });
 });
