@@ -164,11 +164,13 @@ function groupHasMember(pid: number): boolean {
 
 function expireOverdueJob(jobDir: string, meta: GateMeta): VerbHandlerOutcome {
   const pidRead = parsePid(jobDir);
-  // A wrapper that has not published its pid yet may still be about to start
-  // the job, so the poll refuses instead of reporting TIMEOUT.
-  if (!pidRead.ok || pidRead.pid === null) return refuseInternal();
+  if (!pidRead.ok) return refuseInternal();
+  // No published pid means no process is live, so nothing is signalled and the
+  // marker is written below.
   const pid = pidRead.pid;
-  if (isAlive(pid, jobDir)) {
+  if (pid === null) {
+    // fall through to the marker write
+  } else if (isAlive(pid, jobDir)) {
     try {
       process.kill(-pid, 'SIGKILL');
     } catch (error) {
@@ -195,9 +197,9 @@ function expireOverdueJob(jobDir: string, meta: GateMeta): VerbHandlerOutcome {
  * `gate.poll`: one job's state from its state directory. A poll past the
  * deadline kills the verified process group and writes `timed-out`, while still
  * returning the stored `mac` unchanged. When the job's process state cannot be
- * verified — no published pid, or a dead leader whose group still has members —
+ * verified — a malformed pid file, or a dead leader whose group still has members —
  * the poll refuses as `internal` without writing the marker, so a later poll
- * retries. The key is never read because it is never present on this host.
+ * retries. A missing pid file means no process is live: the marker is written. The key is never read because it is never present on this host.
  */
 export function createGatePollHandler(options: GateReadOptions): { handle(args: unknown): Promise<VerbHandlerOutcome> } {
   return {

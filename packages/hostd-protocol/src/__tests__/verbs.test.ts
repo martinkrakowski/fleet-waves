@@ -69,12 +69,12 @@ function holey(items: unknown[], index: number): unknown[] {
 }
 
 describe('verb registry', () => {
-  it('registers the three reading verbs as read and gate.poll and gate.start as write', () => {
+  it('registers the four reading verbs as read and gate.start as write', () => {
     expect([...VERB_REGISTRY.keys()].sort()).toEqual([...VERB_NAMES].sort());
     for (const name of VERB_NAMES) {
       const definition = lookupVerb(name);
       expect(definition?.name).toBe(name);
-      expect(definition?.verbClass).toBe(name === 'gate.start' || name === 'gate.poll' ? 'write' : 'read');
+      expect(definition?.verbClass).toBe(name === 'gate.start' ? 'write' : 'read');
       expect(typeof definition?.decodeArgs).toBe('function');
       expect(typeof definition?.decodeResult).toBe('function');
     }

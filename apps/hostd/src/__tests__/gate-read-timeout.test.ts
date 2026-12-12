@@ -115,10 +115,10 @@ describe('gate.poll past the deadline', () => {
     }
   });
 
-  it('a poll past the deadline with no published pid returns internal and writes no marker', async () => {
+  it('a poll past the deadline with no published pid writes timed-out and reads TIMEOUT', async () => {
     const missing = makeJob(4, PAST);
-    expect(await handler.handle({ jobRef: ref(4) })).toEqual({ ok: false, code: 'internal' });
-    expect(existsSync(path.join(missing, 'timed-out'))).toBe(false);
+    expect(stateOf(await handler.handle({ jobRef: ref(4) }))).toBe('TIMEOUT');
+    expect(existsSync(path.join(missing, 'timed-out'))).toBe(true);
   });
 
   it('a poll past the deadline with a dead leader and no group left writes timed-out and reads TIMEOUT', async () => {

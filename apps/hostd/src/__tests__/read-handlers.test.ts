@@ -258,12 +258,12 @@ describe('gate.poll handler', () => {
     expect(outcome.result).toEqual({ state: 'FINISHED', start: 1000, deadline: FUTURE, code: 3, ended: 1234, mac: 'cafecafe' });
   });
 
-  it('refuses a past-deadline poll whose job published no pid with internal and writes no marker', async () => {
+  it('reads TIMEOUT past the deadline and writes timed-out', async () => {
     mkdirSync(path.join(stateRoot, `${HEX}-c2`), { recursive: true });
     writeFileSync(path.join(stateRoot, `${HEX}-c2`, 'meta'), '100 200\n');
     const outcome = await handler.handle(pollArgs(`${HEX}-c2`));
-    expect(outcome).toEqual({ ok: false, code: 'internal' });
-    expect(existsSync(path.join(stateRoot, `${HEX}-c2`, 'timed-out'))).toBe(false);
+    expect(outcome).toMatchObject({ ok: true, result: { state: 'TIMEOUT' } });
+    expect(existsSync(path.join(stateRoot, `${HEX}-c2`, 'timed-out'))).toBe(true);
     rmSync(path.join(stateRoot, `${HEX}-c2`), { recursive: true });
   });
 

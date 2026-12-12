@@ -24,9 +24,7 @@ const DEFINITIONS: readonly VerbDefinition[] = [
     decodeArgs: decodeWorktreeInspectArgs,
     decodeResult: decodeWorktreeInspectResult,
   },
-  // `gate.poll` kills the overdue job's process group and writes the
-  // `timed-out` marker, so it is classed write and never runs as a leased job.
-  { name: 'gate.poll', verbClass: 'write', decodeArgs: decodeGatePollArgs, decodeResult: decodeGatePollResult },
+  { name: 'gate.poll', verbClass: 'read', decodeArgs: decodeGatePollArgs, decodeResult: decodeGatePollResult },
   { name: 'gate.list', verbClass: 'read', decodeArgs: decodeGateListArgs, decodeResult: decodeGateListResult },
   { name: 'gate.start', verbClass: 'write', decodeArgs: decodeGateStartArgs, decodeResult: decodeGateStartResult },
 ];
