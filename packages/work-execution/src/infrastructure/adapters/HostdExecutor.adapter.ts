@@ -36,6 +36,8 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
   private session: HostdSession | undefined;
   /** Advanced by `close()`, so a verb it interrupted is not retried. */
   private closeCount = 0;
+  /** Highest epoch any session of this executor has sent; a replacement session resumes from it. */
+  private highestEpoch = 0;
   readonly mode: HostdMode;
 
   constructor(private readonly options: HostdExecutorOptions) {
@@ -89,7 +91,7 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
     const finishVerbCall = noteVerbCall();
     let result: HostVerbResult;
     try {
-      result = await session.verb(name, args, epoch);
+      result = await session.verb(name, args, epoch === undefined && this.highestEpoch > 0 ? this.highestEpoch : epoch);
     } finally {
       try {
         finishVerbCall();
@@ -97,6 +99,7 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
         // Telemetry never changes the verb result.
       }
     }
+    this.highestEpoch = Math.max(this.highestEpoch, session.sentEpoch);
     let discarded = false;
     if (!result.ok && result.kind === 'transport' && session.closed) {
       // Another verb may already have started a newer session; leave that one.

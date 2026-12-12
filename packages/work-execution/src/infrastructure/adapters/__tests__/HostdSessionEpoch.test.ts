@@ -12,7 +12,7 @@ const ARGS = { prefixes: [] };
 const OK = { ok: true, result: { entries: [] } };
 const INVALID = { ok: false, kind: 'transport', reason: 'invalid session epoch' };
 
-type Behaviour = 'answer' | 'stale' | 'exit-on-request';
+type Behaviour = 'answer' | 'stale' | 'exit-on-request' | 'answer-then-exit';
 
 class FakePipe extends EventEmitter {
   constructor(private readonly onWrite: (text: string) => void = () => {}) {
@@ -33,12 +33,14 @@ function harness(...behaviours: Behaviour[]) {
     const index = spawned++;
     const behaviour = behaviours[Math.min(index, behaviours.length - 1)] ?? 'answer';
     const stdout = new FakePipe();
+    let requests = 0;
     const child = Object.assign(new EventEmitter(), {
       stdin: new FakePipe((text) => {
         const { id, epoch } = JSON.parse(text) as { id: string; epoch: number };
         wire.push({ epoch, child: index });
         queueMicrotask(() => {
-          if (behaviour === 'exit-on-request') child.emit('close', 255, null);
+          requests += 1;
+          if (behaviour === 'exit-on-request' || (behaviour === 'answer-then-exit' && requests > 1)) child.emit('close', 255, null);
           else if (behaviour === 'stale') {
             stdout.emit('data', encodeFrame({ v: 1, id, ok: false, error: { code: 'stale-epoch' } }));
           } else stdout.emit('data', encodeFrame({ v: 1, id, ok: true, result: { entries: [] } }));
@@ -121,6 +123,13 @@ describe('HostdSession epoch', () => {
     await expect(executor.verb('gate.list', ARGS)).resolves.toEqual(refusal);
     expect(wrapped.spawner).toHaveBeenCalledTimes(1);
     expect(wrapped.wire).toEqual([{ epoch: 5, child: 0 }]);
+    // The session stays open: a second call reuses it, with no new spawn.
+    await expect(executor.verb('gate.list', ARGS)).resolves.toEqual(refusal);
+    expect(wrapped.spawner).toHaveBeenCalledTimes(1);
+    expect(wrapped.wire).toEqual([
+      { epoch: 5, child: 0 },
+      { epoch: 5, child: 0 },
+    ]);
     await executor.close();
   });
 
@@ -136,15 +145,36 @@ describe('HostdSession epoch', () => {
     await executor.close();
   });
 
+  it('a replacement session resumes from the highest epoch already sent', async () => {
+    const { spawner, wire } = harness('answer-then-exit', 'answer');
+    const executor = new HostdExecutor({ host: 'runner', spawner });
+    await expect(executor.verb('gate.list', ARGS, 9)).resolves.toEqual(OK);
+    await expect(executor.verb('gate.list', ARGS)).resolves.toEqual(OK);
+    await executor.verb('gate.list', ARGS);
+    expect(wire.map((entry) => entry.epoch)).toEqual([9, 9, 9, 9]);
+    expect(spawner).toHaveBeenCalledTimes(2);
+    await executor.close();
+  });
+
+  it('a replacement session after an epoch-omitted failure keeps the epoch earlier calls sent', async () => {
+    const { spawner, wire } = harness('answer', 'answer');
+    const executor = new HostdExecutor({ host: 'runner', spawner });
+    await executor.verb('gate.list', ARGS, 9);
+    await executor.close();
+    await executor.verb('gate.list', ARGS);
+    expect(wire).toEqual([
+      { epoch: 9, child: 0 },
+      { epoch: 9, child: 1 },
+    ]);
+  });
+
   it('rejects invalid session and call epochs without spawning or sending epoch 0', async () => {
-    const key = randomBytes(32).toString('hex');
     const invalid: unknown[] = [null, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '5', Number.MAX_SAFE_INTEGER + 1];
     for (const value of invalid) {
       const call = harness('answer');
       const session = new HostdSession({ host: 'runner', spawner: call.spawner });
-      const result = await session.verb('gate.list', { prefixes: [key] }, value as number);
+      const result = await session.verb('gate.list', ARGS, value as number);
       expect(result, String(value)).toEqual(INVALID);
-      expect(JSON.stringify(result)).not.toContain(key);
       expect(call.spawner).not.toHaveBeenCalled();
       expect(call.wire).toEqual([]);
 
@@ -157,6 +187,42 @@ describe('HostdSession epoch', () => {
       await expect(executor.verb('gate.list', ARGS, value as number)).resolves.toEqual(INVALID);
       expect(configured.spawner).not.toHaveBeenCalled();
     }
+  });
+
+  it('refuses a Proxy as args without running any trap and sends nothing', async () => {
+    const { spawner, wire } = harness('answer');
+    const session = new HostdSession({ host: 'runner', spawner });
+    const trap = vi.fn();
+    const hostile = new Proxy(
+      { prefixes: [] },
+      { get: trap, ownKeys: trap, getOwnPropertyDescriptor: trap, has: trap, getPrototypeOf: trap },
+    );
+    await expect(session.verb('gate.list', hostile as unknown as typeof ARGS)).resolves.toEqual({
+      ok: false,
+      kind: 'transport',
+      reason: 'the gate.list request could not be encoded',
+    });
+    expect(trap).not.toHaveBeenCalled();
+    expect(wire).toEqual([]);
+    expect(session.closed).toBe(false);
+    await session.close();
+  });
+
+  it('never leaks a runtime-derived key in transport error reasons', async () => {
+    const key = randomBytes(32).toString('hex');
+    const { spawner, wire } = harness('answer');
+    const session = new HostdSession({ host: 'runner', spawner });
+    const args = {
+      prefixes: [key],
+      get extra(): string {
+        throw new Error(key);
+      },
+    };
+    const result = await session.verb('gate.list', args as unknown as typeof ARGS);
+    expect(result).toEqual({ ok: false, kind: 'transport', reason: 'the gate.list request could not be encoded' });
+    expect(JSON.stringify(result)).not.toContain(key);
+    expect(wire).toEqual([]);
+    await session.close();
   });
 
   it('refuses a throwing epoch getter on session options after reading it once', async () => {
