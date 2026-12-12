@@ -4,7 +4,9 @@
  * recently. It answers one question for a watchdog: is every run that ought
  * to be moving stuck for longer than a bounded threshold?
  *
- * It reads only the lane-run repository list and the lane-run journals, writes
+ * It reads only the lane-run repository list, the lane-run journals and the
+ * pass-trace ring through read-only, bounded stores (a corrupt or missing file
+ * is `store-unreadable`, never quarantined or created), writes
  * nothing, takes no lock and never contacts a lane host. Advancement is the
  * recorded time of a run's latest journal entry of any kind. Known limit: a CLI
  * stop or resume append is a journal entry too, so it counts as advancement.
@@ -24,6 +26,9 @@
 import {
   DEFAULT_STALL_THRESHOLDS,
   LANE_RUN_STATES,
+  LaneRunJournalAdapter,
+  LaneRunRepositoryAdapter,
+  readBoundedStoreBytes,
   isCanonicalIso,
   isLegitimateIdleWait,
   isTerminalLaneRunState,
@@ -35,6 +40,8 @@ import {
   type LaneRunJournalEntryRecord,
   type LaneRunRecord,
 } from '@fleet/work-execution';
+
+import { join } from 'node:path';
 
 import type { FleetCliRuntime } from './composition.js';
 import { CONDUCTOR_HELP, type ConductorCliOptions } from './conductor.js';
@@ -55,6 +62,10 @@ const MAX_RUN_ID_LENGTH = 256;
 const MAX_ARGV_TOKENS = 16;
 const DEFAULT_READ_TIMEOUT_MS = 5_000;
 const MS_PER_MINUTE = 60_000;
+/** A journal or pass time this far ahead of the clock is not evidence of advancement. */
+const CLOCK_SKEW_ALLOWANCE_MS = 5 * MS_PER_MINUTE;
+/** The most bytes of the pass-trace ring the check reads. */
+const MAX_PASS_TRACE_BYTES = 1024 * 1024;
 
 export type PassHealthReason =
   | 'advancing'
@@ -64,7 +75,8 @@ export type PassHealthReason =
   | 'store-unreadable'
   | 'malformed-state'
   | 'invalid-timestamp'
-  | 'state-too-large';
+  | 'state-too-large'
+  | 'no-recent-pass';
 
 export interface PassHealthResult {
   readonly status: 'healthy' | 'unhealthy';
@@ -83,6 +95,8 @@ export interface PassHealthOptions {
 
 /** The two read-only ports the check consumes. */
 export interface PassHealthPorts {
+  /** The recorded time of the driver's latest pass, or null when none is on record; read only when every live run is waiting. */
+  readonly lastPassAtIso?: () => Promise<unknown>;
   readonly laneRunRepository: { readonly list: () => Promise<unknown> };
   readonly laneRunJournal: {
     readonly listForRun: (runId: string) => Promise<unknown>;
@@ -192,10 +206,27 @@ function snapshotRecord(value: unknown): Record<string, unknown> | null {
   }
 }
 
+/**
+ * The own `length` data property of an array, read through its descriptor so no
+ * `get` trap or getter runs; 0 when the value is not an array or the descriptor
+ * is not a plain number (`readBoundedDenseArray` then refuses it).
+ */
+function declaredLengthOf(value: unknown): number {
+  try {
+    if (!Array.isArray(value)) {
+      return 0;
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(value, 'length');
+    return descriptor !== undefined && typeof descriptor.value === 'number' ? descriptor.value : 0;
+  } catch {
+    return 0;
+  }
+}
+
 /** A dense array of at most `cap` elements; over-cap is `state-too-large`, anything else bad is `malformed-state`. */
 function denseArrayOf(value: unknown, cap: number): readonly unknown[] {
   try {
-    if (Array.isArray(value) && value.length > cap) {
+    if (declaredLengthOf(value) > cap) {
       throw new PassHealthRefusal('state-too-large');
     }
     const read = readBoundedDenseArray(value, cap);
@@ -293,10 +324,15 @@ async function readRunViews(ports: PassHealthPorts | null | undefined, timeoutMs
   }
   const records = denseArrayOf(listed, MAX_RUNS).map(runRecordOf);
   const runIds = records.map((record) => record.runId);
-  const journals = await boundedRead(
-    () => journalsForRuns(journal as Parameters<typeof journalsForRuns>[0], runIds),
-    timeoutMs,
-  );
+  // An optional `listForRuns` that is not a function is absent: fall back to `listForRun`.
+  const batch: unknown = journal.listForRuns;
+  const facade: Parameters<typeof journalsForRuns>[0] = {
+    listForRun: (runId) => journal.listForRun(runId) as ReturnType<typeof journal.listForRun> & never,
+    ...(typeof batch === 'function'
+      ? { listForRuns: (ids: readonly string[]) => (batch as (ids: readonly string[]) => never).call(journal, ids) }
+      : {}),
+  };
+  const journals = await boundedRead(() => journalsForRuns(facade, runIds), timeoutMs);
   if (!(journals instanceof Map)) {
     throw new PassHealthRefusal('store-unreadable');
   }
@@ -310,6 +346,29 @@ async function readRunViews(ports: PassHealthPorts | null | undefined, timeoutMs
     }
     return { record, entries };
   });
+}
+
+/** Whether the latest recorded driver pass is within the threshold (and not far in the future). */
+async function passIsRecent(
+  ports: PassHealthPorts | null | undefined,
+  nowMs: number,
+  thresholdMinutes: number,
+  timeoutMs: number,
+): Promise<boolean> {
+  try {
+    const read = ports?.lastPassAtIso;
+    if (typeof read !== 'function') {
+      return false;
+    }
+    const at = await boundedRead(() => read.call(ports), timeoutMs);
+    if (!isCanonicalIso(at)) {
+      return false;
+    }
+    const elapsedMs = nowMs - Date.parse(at);
+    return elapsedMs >= -CLOCK_SKEW_ALLOWANCE_MS && elapsedMs <= thresholdMinutes * MS_PER_MINUTE;
+  } catch {
+    return false;
+  }
 }
 
 /** The verdict over the runs. Never throws; every refusal is a typed unhealthy result. */
@@ -329,13 +388,18 @@ export async function evaluatePassHealth(
     let advanceableRunCount = 0;
     let oldestAgeMinutes: number | null = null;
     let anyFresh = false;
+    let idleWaitCount = 0;
     for (const { record, entries } of views) {
       const state = laneRunJournalState(entries, record.runId);
       if (isTerminalLaneRunState(state)) {
         continue;
       }
       liveRunCount += 1;
-      if (record.parked !== null || state === 'parked' || isLegitimateIdleWait(record, entries)) {
+      if (record.parked !== null || state === 'parked') {
+        continue;
+      }
+      if (isLegitimateIdleWait(record, entries)) {
+        idleWaitCount += 1;
         continue;
       }
       advanceableRunCount += 1;
@@ -344,6 +408,10 @@ export async function evaluatePassHealth(
         throw new PassHealthRefusal('invalid-timestamp');
       }
       const elapsedMs = nowMs - Date.parse(lastAdvancedAtIso);
+      // A time well ahead of the clock is not evidence of advancement.
+      if (elapsedMs < -CLOCK_SKEW_ALLOWANCE_MS) {
+        throw new PassHealthRefusal('invalid-timestamp');
+      }
       // An age exactly equal to the threshold is still healthy.
       if (elapsedMs <= thresholdMinutes * MS_PER_MINUTE) {
         anyFresh = true;
@@ -355,6 +423,11 @@ export async function evaluatePassHealth(
     }
     const counts = { live: liveRunCount, advanceable: advanceableRunCount, oldest: oldestAgeMinutes };
     if (advanceableRunCount === 0) {
+      // Runs that all wait on the forge or the merge train are quiet by design,
+      // but only while the driver is still passing: a stale pass is not idle.
+      if (idleWaitCount > 0 && !(await passIsRecent(ports, nowMs, thresholdMinutes, options.readTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS))) {
+        return unhealthy('no-recent-pass', thresholdMinutes, counts);
+      }
       return { ...unhealthy('idle', thresholdMinutes, counts), status: 'healthy' };
     }
     if (anyFresh) {
@@ -379,10 +452,68 @@ export async function passHealthCommand(
   }
   const nowIso = options.now !== undefined ? options.now() : new Date().toISOString();
   const result = await evaluatePassHealth(
-    runtime.conductor as unknown as PassHealthPorts,
+    options.stateDir === undefined
+      ? (runtime.conductor as unknown as PassHealthPorts)
+      : readOnlyStatePorts(options.stateDir),
     nowIso,
     flags.thresholdMinutes,
   );
   io.stdout(`${JSON.stringify(result)}\n`);
   return result.status === 'healthy' ? 0 : 1;
+}
+
+/** One read-only store read: a missing file is an unreadable store here, never an empty one. */
+async function requirePresent(stateDir: string, fileName: string): Promise<void> {
+  const probe = await readBoundedStoreBytes(join(stateDir, fileName), 1);
+  if (probe.status === 'missing') {
+    throw new PassHealthRefusal('store-unreadable');
+  }
+}
+
+/** The newest canonical `nowIso` of the pass-trace ring, read once and bounded; null when absent or unreadable. */
+async function lastPassAtIsoOf(stateDir: string): Promise<string | null> {
+  const read = await readBoundedStoreBytes(join(stateDir, 'conductor-passes.json'), MAX_PASS_TRACE_BYTES);
+  if (read.status !== 'ok') {
+    return null;
+  }
+  const parsed: unknown = JSON.parse(read.bytes.toString('utf8'));
+  const items = denseArrayOf(parsed, 1000);
+  let newest: string | null = null;
+  for (const item of items) {
+    const record = snapshotRecord(item);
+    const at = record?.nowIso;
+    if (isCanonicalIso(at) && (newest === null || at > newest)) {
+      newest = at;
+    }
+  }
+  return newest;
+}
+
+/**
+ * Read-only ports over a durable state directory. The stores are built with
+ * `readOnly`, so an unreadable file is a read error and is never quarantined,
+ * copied, chmodded or pruned, and every read is bounded. The check never writes.
+ */
+function readOnlyStatePorts(stateDir: string): PassHealthPorts {
+  const repository = new LaneRunRepositoryAdapter({ stateDir, readOnly: true });
+  const journal = new LaneRunJournalAdapter({ stateDir, readOnly: true });
+  return {
+    laneRunRepository: {
+      list: async () => {
+        await requirePresent(stateDir, 'lane-runs.json');
+        return await repository.list();
+      },
+    },
+    laneRunJournal: {
+      listForRun: async (runId) => {
+        await requirePresent(stateDir, 'run-journal.json');
+        return await journal.listForRun(runId);
+      },
+      listForRuns: async (runIds) => {
+        await requirePresent(stateDir, 'run-journal.json');
+        return await journal.listForRuns(runIds);
+      },
+    },
+    lastPassAtIso: () => lastPassAtIsoOf(stateDir),
+  };
 }

@@ -5,6 +5,10 @@
  * state directory, a lock, a subprocess or the network.
  */
 
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import type { FleetCliRuntime } from '../composition.js';
@@ -52,6 +56,8 @@ interface FakeOptions {
   readonly runs?: unknown;
   readonly journals?: Record<string, unknown>;
   readonly withListForRuns?: boolean;
+  readonly lastPassAtIso?: unknown;
+  readonly listForRunsValue?: unknown;
 }
 
 function fakePorts(options: FakeOptions): PassHealthPorts {
@@ -66,9 +72,13 @@ function fakePorts(options: FakeOptions): PassHealthPorts {
     journal.listForRuns = (runIds: readonly string[]): Promise<unknown> =>
       Promise.resolve(new Map(runIds.map((id) => [id, journals[id] ?? []])));
   }
+  if ('listForRunsValue' in options) {
+    journal.listForRuns = options.listForRunsValue;
+  }
   return {
     laneRunRepository: { list: () => Promise.resolve('runs' in options ? options.runs : []) },
     laneRunJournal: journal,
+    ...('lastPassAtIso' in options ? { lastPassAtIso: () => Promise.resolve(options.lastPassAtIso) } : {}),
   } as unknown as PassHealthPorts;
 }
 
@@ -164,6 +174,7 @@ describe('conductor pass-health', () => {
         [RUN_A]: [conduct(RUN_A, 'watching-ci', minutesAgo(600))],
         [RUN_B]: [conduct(RUN_B, 'parked', minutesAgo(600))],
       },
+      lastPassAtIso: minutesAgo(2),
     });
     const result = await evaluatePassHealth(ports, NOW, T);
     expect(result).toMatchObject({ status: 'healthy', reason: 'idle', liveRunCount: 2, advanceableRunCount: 0 });
@@ -340,9 +351,6 @@ describe('conductor pass-health', () => {
     const longJournal = Array.from({ length: 10_001 }, () => conduct(RUN_A, 'running', minutesAgo(1)));
     const ports = fakePorts({ runs: [run(RUN_A)], journals: { [RUN_A]: longJournal } });
     expect((await evaluatePassHealth(ports, NOW, T)).reason).toBe('state-too-large');
-    // An array-like with an enormous lying length is refused before it is walked.
-    const lying = new Proxy([], { get: (_t, key) => (key === 'length' ? 2 ** 31 : undefined) });
-    expect((await evaluatePassHealth(fakePorts({ runs: lying }), NOW, T)).reason).toMatch(/state-too-large|malformed-state|store-unreadable/);
   });
 
   it('returns unhealthy with store-unreadable when a store read exceeds the timeout', async () => {
@@ -393,6 +401,67 @@ describe('conductor pass-health', () => {
     expect(readPassHealthFlags(Array.from({ length: 16 }, () => '--threshold-minutes=5').slice(0, 1), captureIo())).toEqual({ thresholdMinutes: 5 });
   });
 
+  it('does not read idle when every live run waits on the forge but the last driver pass is stale, absent or in the future', async () => {
+    const waiting = { runs: [run(RUN_A)], journals: { [RUN_A]: [conduct(RUN_A, 'watching-ci', minutesAgo(1))] } };
+    for (const lastPassAtIso of [minutesAgo(16), null, 'garbage', minutesAgo(-30)]) {
+      expect(await evaluatePassHealth(fakePorts({ ...waiting, lastPassAtIso }), NOW, T)).toMatchObject({
+        status: 'unhealthy',
+        reason: 'no-recent-pass',
+      });
+    }
+    expect((await evaluatePassHealth(fakePorts(waiting), NOW, T)).reason).toBe('no-recent-pass');
+    expect(await evaluatePassHealth(fakePorts({ ...waiting, lastPassAtIso: minutesAgo(15) }), NOW, T)).toMatchObject({
+      status: 'healthy',
+      reason: 'idle',
+    });
+  });
+
+  it('does not count a journal entry dated beyond the clock-skew allowance as fresh', async () => {
+    const at = (minutes: number): PassHealthPorts =>
+      fakePorts({ runs: [run(RUN_A)], journals: { [RUN_A]: [conduct(RUN_A, 'running', minutesAgo(-minutes))] } });
+    expect(await evaluatePassHealth(at(60), NOW, T)).toMatchObject({ status: 'unhealthy', reason: 'invalid-timestamp' });
+    expect(await evaluatePassHealth(at(4), NOW, T)).toMatchObject({ status: 'healthy', reason: 'advancing' });
+  });
+
+  it('never invokes a get trap or length getter on an array Proxy when checking the run list cap', async () => {
+    let traps = 0;
+    const hostile = new Proxy([run(RUN_A)], {
+      get(_t, key) {
+        // Promise resolution itself looks up `then`; only other reads are ours.
+        if (key !== 'then') {
+          traps += 1;
+        }
+        throw new Error('trap');
+      },
+    });
+    const result = await evaluatePassHealth(fakePorts({ runs: hostile }), NOW, T);
+    expect(traps).toBe(0);
+    expect(result.status === 'healthy' || result.status === 'unhealthy').toBe(true);
+    const lying = new Proxy([], {
+      get(_t, key) {
+        if (key !== 'then') {
+          traps += 1;
+        }
+        return key === 'length' ? 2 ** 31 : undefined;
+      },
+    });
+    expect(['idle', 'malformed-state', 'store-unreadable', 'state-too-large']).toContain(
+      (await evaluatePassHealth(fakePorts({ runs: lying }), NOW, T)).reason,
+    );
+    expect(traps).toBe(0);
+  });
+
+  it('falls back to listForRun when listForRuns is present but not a function', async () => {
+    for (const listForRunsValue of ['yes', 5, {}, null]) {
+      const ports = fakePorts({
+        runs: [run(RUN_A)],
+        journals: { [RUN_A]: [conduct(RUN_A, 'running', minutesAgo(2))] },
+        listForRunsValue,
+      });
+      expect(await evaluatePassHealth(ports, NOW, T), String(listForRunsValue)).toMatchObject({ reason: 'advancing' });
+    }
+  });
+
   it('treats an unknown state entry as malformed-state unhealthy', async () => {
     const ports = fakePorts({
       runs: [run(RUN_A)],
@@ -431,5 +500,68 @@ describe('conductor pass-health', () => {
   it('reports an empty run list as healthy idle with zero live runs', async () => {
     const result = await evaluatePassHealth(fakePorts({ runs: [] }), NOW, T);
     expect(result).toMatchObject({ status: 'healthy', reason: 'idle', liveRunCount: 0 });
+  });
+
+  describe('over a real temp state directory', () => {
+    function snapshotOf(dir: string): Record<string, string> {
+      const out: Record<string, string> = {};
+      for (const name of readdirSync(dir).sort()) {
+        const path = join(dir, name);
+        out[name] = `${(statSync(path).mode & 0o777).toString(8)}:${readFileSync(path, 'utf8')}`;
+      }
+      return out;
+    }
+
+    async function check(dir: string): Promise<{ code: number; out: string[] }> {
+      const io = captureIo();
+      const code = await conductorCommand(['pass-health'], io, {} as unknown as FleetCliRuntime, { now: () => NOW, stateDir: dir });
+      return { code, out: io.out };
+    }
+
+    it('reports an unreadable store and leaves a corrupt lane-runs.json and journal byte-identical with no quarantine file', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'pass-health-'));
+      try {
+        writeFileSync(join(dir, 'lane-runs.json'), '{ this is not json', { mode: 0o640 });
+        writeFileSync(join(dir, 'run-journal.json'), '\u0000garbage', { mode: 0o640 });
+        chmodSync(join(dir, 'lane-runs.json'), 0o640);
+        chmodSync(join(dir, 'run-journal.json'), 0o640);
+        const before = snapshotOf(dir);
+        const { code, out } = await check(dir);
+        expect(code).toBe(1);
+        expect(JSON.parse(out[0] as string)).toMatchObject({ status: 'unhealthy', reason: 'store-unreadable' });
+        expect(snapshotOf(dir)).toEqual(before);
+        expect(readdirSync(dir).sort()).toEqual(['lane-runs.json', 'run-journal.json']);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('reports a missing store as unreadable, never as idle, and creates nothing', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'pass-health-'));
+      try {
+        mkdirSync(join(dir, 'sub'));
+        const { code, out } = await check(dir);
+        expect(code).toBe(1);
+        expect(JSON.parse(out[0] as string)).toMatchObject({ status: 'unhealthy', reason: 'store-unreadable' });
+        expect(readdirSync(dir)).toEqual(['sub']);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('reads valid empty stores as healthy idle', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'pass-health-'));
+      try {
+        writeFileSync(join(dir, 'lane-runs.json'), '[]');
+        writeFileSync(join(dir, 'run-journal.json'), '[]');
+        const before = snapshotOf(dir);
+        const { code, out } = await check(dir);
+        expect(code).toBe(0);
+        expect(JSON.parse(out[0] as string)).toMatchObject({ status: 'healthy', reason: 'idle' });
+        expect(snapshotOf(dir)).toEqual(before);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 });
