@@ -5,8 +5,10 @@
  * The credential file is stat'ed through `fileMode` and never read.
  */
 
+import { types } from 'node:util';
+
 import { boundDoctorDetail } from './run-doctor.js';
-import type { RunnerRegistryEntry, RunnerRegistryResult } from './runner-registry.js';
+import { MAX_RUNNERS, type RunnerRegistryEntry, type RunnerRegistryResult } from './runner-registry.js';
 import type { DoctorLine, DoctorScope, DoctorStatus } from './types.js';
 
 export interface RunnerDoctorProbes {
@@ -137,6 +139,7 @@ async function credentialLine(
     line('credential', entry.credentialFile, 'credential-mode', 'UNKNOWN', detail);
   const probe = readFunction(probes, 'fileMode');
   if (probe === undefined) return unknown('mode probe not available');
+  if (!ID_PATTERN.test(entry.host)) return unknown('host is missing or invalid; mode not probed');
   if (timeoutMs === undefined) return unknown('probe budget exhausted');
   const result = await bounded(
     async () => (probe as (host: string, path: string) => Promise<unknown>).call(probes, entry.host, entry.credentialFile),
@@ -185,11 +188,20 @@ export async function checkRunnerRegistry(
     }
     const registry = ownData(result, 'registry').value;
     const runners = ownData(registry, 'runners').value;
-    if (!Array.isArray(runners)) return unreadable('invalid result');
-    const lines: DoctorLine[] = [];
-    for (const runner of runners) {
-      lines.push(...(await checkRunnerEntry(runner as RunnerRegistryEntry, probes, options)));
+    if (!Array.isArray(runners) || types.isProxy(runners)) return unreadable('invalid result');
+    // A bounded, dense read: an oversized or sparse list is unknown, never walked.
+    const length = ownData(runners, 'length').value;
+    if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0 || length > MAX_RUNNERS) {
+      return unreadable('invalid result');
     }
+    const entries: RunnerRegistryEntry[] = [];
+    for (let index = 0; index < length; index += 1) {
+      const item = ownData(runners, String(index));
+      if (!item.found) return unreadable('invalid result');
+      entries.push(item.value as RunnerRegistryEntry);
+    }
+    const lines: DoctorLine[] = [];
+    for (const entry of entries) lines.push(...(await checkRunnerEntry(entry, probes, options)));
     return lines;
   } catch {
     return unreadable('invalid result');

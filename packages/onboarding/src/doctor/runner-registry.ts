@@ -7,7 +7,8 @@
  */
 
 import { Buffer } from 'node:buffer';
-import { readFile, stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open as openFile } from 'node:fs/promises';
 import { types } from 'node:util';
 
 import { snapshotPlainData, type IsProxy } from '@fleet/shared';
@@ -139,9 +140,15 @@ export function parseRunnerRegistry(raw: unknown, isProxy: IsProxy = types.isPro
   }
 }
 
+/** The slice of a file handle the reader uses; injectable so a failing handle can be tested. */
+export interface RunnerRegistryFileHandle {
+  stat(): Promise<{ readonly size: number; isFile(): boolean }>;
+  read(buffer: Uint8Array, offset: number, length: number, position: number): Promise<{ readonly bytesRead: number }>;
+  close(): Promise<void>;
+}
+
 export interface RunnerRegistryFileDeps {
-  readonly readFile?: (path: string) => Promise<string | Uint8Array>;
-  readonly stat?: (path: string) => Promise<{ readonly size: number; readonly isFile: () => boolean }>;
+  readonly open?: (path: string) => Promise<RunnerRegistryFileHandle>;
 }
 
 function isMissing(error: unknown): boolean {
@@ -152,11 +159,20 @@ function isMissing(error: unknown): boolean {
   }
 }
 
-/** Reads and parses the registry file: stat first, bounded read, then the parser. Never throws. */
+// O_NONBLOCK keeps opening a FIFO from blocking; it has no effect on a regular file.
+const OPEN_FLAGS = constants.O_RDONLY | constants.O_NONBLOCK;
+
+/**
+ * Reads and parses the registry file. The file is opened once; the handle is
+ * inspected with fstat and then read for at most `MAX_RUNNER_REGISTRY_BYTES + 1`
+ * bytes, so a file that grows after the open, or a non-file, cannot cost more
+ * than the bound. Never throws.
+ */
 export async function readRunnerRegistryFile(
   configPath: unknown,
   deps: RunnerRegistryFileDeps = {},
 ): Promise<RunnerRegistryResult> {
+  let handle: RunnerRegistryFileHandle | undefined;
   try {
     if (
       typeof configPath !== 'string' ||
@@ -167,24 +183,29 @@ export async function readRunnerRegistryFile(
     ) {
       return refuse('invalid-entry');
     }
-    const statFile = deps.stat ?? ((path: string) => stat(path));
-    const read = deps.readFile ?? ((path: string) => readFile(path));
-    let info: { readonly size: number; readonly isFile: () => boolean };
+    const open = deps.open ?? ((path: string) => openFile(path, OPEN_FLAGS) as unknown as Promise<RunnerRegistryFileHandle>);
     try {
-      info = await statFile(configPath);
+      handle = await open(configPath);
     } catch (error) {
       return refuse(isMissing(error) ? 'missing' : 'unreadable');
     }
-    if (!info.isFile()) return refuse('unreadable');
-    if (!Number.isSafeInteger(info.size) || info.size > MAX_RUNNER_REGISTRY_BYTES) return refuse('too-large');
-    let bytes: string | Uint8Array;
+    let text: string;
     try {
-      bytes = await read(configPath);
-    } catch (error) {
-      return refuse(isMissing(error) ? 'missing' : 'unreadable');
+      const info = await handle.stat();
+      if (!info.isFile()) return refuse('unreadable');
+      if (!Number.isSafeInteger(info.size) || info.size > MAX_RUNNER_REGISTRY_BYTES) return refuse('too-large');
+      const buffer = Buffer.alloc(MAX_RUNNER_REGISTRY_BYTES + 1);
+      let total = 0;
+      while (total < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
+        if (bytesRead <= 0) break;
+        total += bytesRead;
+      }
+      if (total > MAX_RUNNER_REGISTRY_BYTES) return refuse('too-large');
+      text = buffer.subarray(0, total).toString('utf8');
+    } catch {
+      return refuse('unreadable');
     }
-    const text = typeof bytes === 'string' ? bytes : Buffer.from(bytes).toString('utf8');
-    if (Buffer.byteLength(text, 'utf8') > MAX_RUNNER_REGISTRY_BYTES) return refuse('too-large');
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
@@ -194,5 +215,11 @@ export async function readRunnerRegistryFile(
     return parseRunnerRegistry(parsed);
   } catch {
     return refuse('unreadable');
+  } finally {
+    try {
+      await handle?.close();
+    } catch {
+      // A failed close cannot change the answer.
+    }
   }
 }

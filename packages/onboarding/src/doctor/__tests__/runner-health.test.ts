@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { checkRunnerEntry, checkRunnerRegistry, type RunnerDoctorProbes } from '../runner-health.js';
-import type { RunnerRegistryEntry, RunnerRegistryResult } from '../runner-registry.js';
+import { MAX_RUNNERS, type RunnerRegistryEntry, type RunnerRegistryResult } from '../runner-registry.js';
 
 const ENTRY: RunnerRegistryEntry = {
   runnerId: 'runner-a',
@@ -128,6 +128,15 @@ describe('checkRunnerEntry', () => {
     expect(find(await checkRunnerEntry(ENTRY, getter as never, opts), 'credential-mode').status).toBe('UNKNOWN');
   });
 
+  it('reports UNKNOWN for a host that failed validation without calling fileMode', async () => {
+    const fileMode = vi.fn(async () => 0o600);
+    for (const host of ['', 'a b', '-x', 'h\nx']) {
+      const lines = await checkRunnerEntry({ ...ENTRY, host }, { fileMode }, opts);
+      expect(find(lines, 'credential-mode').status).toBe('UNKNOWN');
+    }
+    expect(fileMode).not.toHaveBeenCalled();
+  });
+
   it('calls only fileMode for the credential and never a content reader', async () => {
     const readFile = vi.fn();
     const fileMode = vi.fn(async () => 0o600);
@@ -175,6 +184,18 @@ describe('checkRunnerRegistry', () => {
       expect(lines[0]?.status).toBe('UNKNOWN');
     }
     const getter = { get ok(): boolean { throw new Error('x'); } };
+    const many = Array.from({ length: MAX_RUNNERS + 1 }, (_, i) => ({ ...ENTRY, runnerId: `r${i}` }));
+    const sparse = [ENTRY, , { ...ENTRY, runnerId: 'b' }]; // eslint-disable-line no-sparse-arrays
+    const lying = Object.assign([ENTRY], { length: 2 ** 31 });
+    const fileMode = vi.fn(async () => 0o600);
+    for (const runners of [many, sparse, lying, new Proxy([ENTRY], {})]) {
+      const lines = await checkRunnerRegistry(ok(runners as never), { fileMode }, opts);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatchObject({ check: 'runner-registry', status: 'UNKNOWN' });
+    }
+    expect(fileMode).not.toHaveBeenCalled();
+    const exactly = Array.from({ length: MAX_RUNNERS }, (_, i) => ({ ...ENTRY, runnerId: `r${i}` }));
+    expect(await checkRunnerRegistry(ok(exactly), { fileMode }, opts)).toHaveLength(MAX_RUNNERS * 3);
     expect((await checkRunnerRegistry(getter as never, probes(0o600), opts))[0]?.status).toBe('UNKNOWN');
   });
 });

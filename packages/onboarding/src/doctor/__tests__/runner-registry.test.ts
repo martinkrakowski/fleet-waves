@@ -1,4 +1,8 @@
-import { describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import {
   DEFAULT_MAX_HEARTBEAT_AGE_MS,
@@ -55,7 +59,7 @@ describe('parseRunnerRegistry', () => {
     // eslint-disable-next-line no-sparse-arrays
     expect(reason(registry([entry(), , entry({ runnerId: 'b' })]))).toBe('invalid-shape');
     const lying = Object.assign([entry()], { length: 2 ** 31 });
-    expect(['hostile-input', 'invalid-shape', 'too-many-runners']).toContain(reason(registry(lying)));
+    expect(reason(registry(lying))).toBe('too-many-runners');
   });
 
   it('refuses throwing getters and Proxy wrappers without invoking traps', () => {
@@ -126,52 +130,88 @@ describe('parseRunnerRegistry', () => {
 });
 
 describe('readRunnerRegistryFile', () => {
-  const stat = (size: number, isFile = true) => async () => ({ size, isFile: () => isFile });
+  let dir: string;
+  beforeAll(async () => {
+    dir = await mkdtemp(path.join(tmpdir(), 'runner-registry-'));
+  });
+  afterAll(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
   const GOOD = JSON.stringify(registry([entry()]));
+  const place = async (name: string, content: string): Promise<string> => {
+    const file = path.join(dir, name);
+    await writeFile(file, content);
+    return file;
+  };
 
   it('reads a valid file', async () => {
-    const r = await readRunnerRegistryFile('/etc/fleet/runners.json', { stat: stat(GOOD.length), readFile: async () => GOOD });
+    const r = await readRunnerRegistryFile(await place('good.json', GOOD));
     expect(r.ok).toBe(true);
   });
 
   it('returns missing when the registry file does not exist', async () => {
-    const enoent = Object.assign(new Error('x'), { code: 'ENOENT' });
-    const r = await readRunnerRegistryFile('/nope.json', {
-      stat: async () => {
-        throw enoent;
-      },
-    });
-    expect(r).toEqual({ ok: false, reason: 'missing' });
+    expect(await readRunnerRegistryFile(path.join(dir, 'nope.json'))).toEqual({ ok: false, reason: 'missing' });
   });
 
-  it('returns unreadable when stat or readFile throws or path is not a file', async () => {
+  it('returns unreadable for a directory, a failing open, and a failing read', async () => {
+    expect(await readRunnerRegistryFile(dir)).toEqual({ ok: false, reason: 'unreadable' });
     const boom = async (): Promise<never> => {
       throw new Error('EACCES');
     };
-    expect(await readRunnerRegistryFile('/a.json', { stat: boom })).toEqual({ ok: false, reason: 'unreadable' });
-    expect(await readRunnerRegistryFile('/a.json', { stat: stat(10), readFile: boom })).toEqual({ ok: false, reason: 'unreadable' });
-    expect(await readRunnerRegistryFile('/a.json', { stat: stat(10, false) })).toEqual({ ok: false, reason: 'unreadable' });
+    expect(await readRunnerRegistryFile('/a.json', { open: boom })).toEqual({ ok: false, reason: 'unreadable' });
+    const closed = vi.fn(async () => undefined);
+    const handle = { stat: async () => ({ size: 10, isFile: () => true }), read: boom, close: closed };
+    expect(await readRunnerRegistryFile('/a.json', { open: async () => handle })).toEqual({ ok: false, reason: 'unreadable' });
+    expect(closed).toHaveBeenCalledTimes(1);
   });
 
   it('returns too-large when file exceeds MAX_RUNNER_REGISTRY_BYTES', async () => {
-    const readFile = vi.fn(async () => GOOD);
-    expect(await readRunnerRegistryFile('/a.json', { stat: stat(MAX_RUNNER_REGISTRY_BYTES + 1), readFile })).toEqual({
-      ok: false,
-      reason: 'too-large',
-    });
-    expect(readFile).not.toHaveBeenCalled();
-    const big = 'x'.repeat(MAX_RUNNER_REGISTRY_BYTES + 1);
-    expect(await readRunnerRegistryFile('/a.json', { stat: stat(10), readFile: async () => big })).toEqual({
-      ok: false,
-      reason: 'too-large',
-    });
+    const big = await place('big.json', 'x'.repeat(MAX_RUNNER_REGISTRY_BYTES + 1));
+    expect(await readRunnerRegistryFile(big)).toEqual({ ok: false, reason: 'too-large' });
+  });
+
+  it('reads at most the bound when the handle reports a small size but yields more bytes', async () => {
+    let served = 0;
+    const handle = {
+      stat: async () => ({ size: 10, isFile: () => true }),
+      read: async (buffer: Uint8Array, offset: number, length: number) => {
+        buffer.fill(0x20, offset, offset + length);
+        served += length;
+        return { bytesRead: length };
+      },
+      close: async () => undefined,
+    };
+    expect(await readRunnerRegistryFile('/a.json', { open: async () => handle })).toEqual({ ok: false, reason: 'too-large' });
+    expect(served).toBe(MAX_RUNNER_REGISTRY_BYTES + 1);
+  });
+
+  it('stays bounded when a real file grows after it is opened', async () => {
+    const file = await place('grow.json', GOOD);
+    const real = await import('node:fs/promises');
+    const open = async (p: string) => {
+      const handle = await real.open(p, 'r');
+      const inner = handle.stat.bind(handle);
+      return {
+        stat: async () => {
+          const info = await inner();
+          await real.appendFile(p, ' '.repeat(MAX_RUNNER_REGISTRY_BYTES + 10));
+          return info;
+        },
+        read: (b: Uint8Array, o: number, l: number, pos: number) => handle.read(b, o, l, pos),
+        close: () => handle.close(),
+      };
+    };
+    expect(await readRunnerRegistryFile(file, { open })).toEqual({ ok: false, reason: 'too-large' });
   });
 
   it('returns invalid-json on malformed JSON', async () => {
-    expect(await readRunnerRegistryFile('/a.json', { stat: stat(5), readFile: async () => '{nope' })).toEqual({
-      ok: false,
-      reason: 'invalid-json',
-    });
+    expect(await readRunnerRegistryFile(await place('bad.json', '{nope'))).toEqual({ ok: false, reason: 'invalid-json' });
+  });
+
+  it('refuses a FIFO without blocking', async () => {
+    const fifo = path.join(dir, 'pipe');
+    execFileSync('mkfifo', [fifo]);
+    expect(await readRunnerRegistryFile(fifo)).toEqual({ ok: false, reason: 'unreadable' });
   });
 
   it('refuses blank, non-string, relative, and NUL-bearing paths', async () => {
@@ -182,7 +222,7 @@ describe('readRunnerRegistryFile', () => {
 
   it('never echoes file contents in a refusal', async () => {
     const secret = 'SECRET-TOKEN-VALUE';
-    const r = await readRunnerRegistryFile('/a.json', { stat: stat(30), readFile: async () => `{"${secret}":` });
+    const r = await readRunnerRegistryFile(await place('secret.json', `{"${secret}":`));
     expect(JSON.stringify(r)).not.toContain(secret);
   });
 });
