@@ -14,7 +14,10 @@
  * Pure: no I/O, no clock, no console.
  */
 
+import { snapshotPlainData, type IsProxy } from '@fleet/shared';
+
 import { readBoundedDenseArray, readExactPlainRecord, snapshotPlainDataRecord } from './plain-record-reads.js';
+import { isPlainRecordObject } from './record-schema-version.js';
 
 const SHA_40 = /^[0-9a-f]{40}$/;
 /** Changed-path lists above this refuse (never carry); a PR this wide gets a human look. */
@@ -292,4 +295,79 @@ export function premergeCarryMatches(
     isSha(fromHeadSha) && isSha(toHeadSha) &&
     carry.fromHeadSha === fromHeadSha && carry.toHeadSha === toHeadSha
   );
+}
+
+/** The most links (pure base merges) one chained carry may span. */
+export const RECEIPT_CARRY_MAX_CHAIN_LINKS = 3;
+
+export type ReceiptCarryChainRefusalReason = ReceiptCarryRefusalReason | 'chain-too-long';
+
+export type ReceiptCarryChainResult =
+  | { readonly carry: true; readonly reason: PremergeCarryReason }
+  | { readonly carry: false; readonly reason: ReceiptCarryChainRefusalReason };
+
+/**
+ * Snapshot limits of one chain input: at most 3 links, each with two path
+ * lists of up to `RECEIPT_CARRY_MAX_PATHS` entries. One more than the path cap
+ * is allowed so an oversize list reaches the qualifier's `too-many-paths`
+ * refusal rather than a hostile-shape refusal.
+ */
+const CHAIN_SNAPSHOT_LIMITS = Object.freeze({
+  maxArrayLength: RECEIPT_CARRY_MAX_PATHS + 1,
+  maxNodes: 31_000,
+});
+
+function chainRefuse(reason: ReceiptCarryChainRefusalReason): ReceiptCarryChainResult {
+  return Object.freeze({ carry: false, reason });
+}
+
+/**
+ * Decide whether a chain of at most `RECEIPT_CARRY_MAX_CHAIN_LINKS` base
+ * merges carries the release from the first link's reviewed head to the last
+ * link's new head. `input` is `{ links: [...] }`, each link the input of
+ * `qualifyBaseMergeCarry`, and is untrusted: it is read ONCE through
+ * `snapshotPlainData` (injected `isProxy` detector first, descriptors only,
+ * bounded by `CHAIN_SNAPSHOT_LIMITS`; cost `O(maxKeys + 1)` per object plus
+ * `O(maxArrayLength)` per dense array, and at most 3 links evaluated). Every
+ * malformed or hostile shape is a typed `invalid-input` result, never a throw.
+ * Each link is qualified in order and the first refusal is the answer; link
+ * `i`'s reviewed head must be link `i - 1`'s new head.
+ */
+export function qualifyBaseMergeCarryChain(input: unknown, isProxy: IsProxy): ReceiptCarryChainResult {
+  try {
+    const snapshot = snapshotPlainData(input, isProxy, CHAIN_SNAPSHOT_LIMITS);
+    if (!snapshot.ok || !isPlainRecordObject(snapshot.value)) {
+      return chainRefuse('invalid-input');
+    }
+    const record = snapshot.value;
+    const keys = Object.keys(record);
+    if (keys.length !== 1 || keys[0] !== 'links' || !Array.isArray(record.links)) {
+      return chainRefuse('invalid-input');
+    }
+    const links: readonly unknown[] = record.links;
+    if (links.length === 0) {
+      return chainRefuse('invalid-input');
+    }
+    if (links.length > RECEIPT_CARRY_MAX_CHAIN_LINKS) {
+      return chainRefuse('chain-too-long');
+    }
+    let previousNewHead: unknown = null;
+    for (let index = 0; index < links.length; index += 1) {
+      const link = links[index];
+      if (!isPlainRecordObject(link)) {
+        return chainRefuse('invalid-input');
+      }
+      if (index > 0 && link.reviewedHeadSha !== previousNewHead) {
+        return chainRefuse(isSha(link.reviewedHeadSha) && isSha(previousNewHead) ? 'first-parent-not-reviewed-head' : 'invalid-input');
+      }
+      const result = qualifyBaseMergeCarry(link);
+      if (!result.carry) {
+        return chainRefuse(result.reason);
+      }
+      previousNewHead = link.newHeadSha;
+    }
+    return Object.freeze({ carry: true, reason: 'base-merge-clean' });
+  } catch {
+    return chainRefuse('invalid-input');
+  }
 }
