@@ -40,6 +40,9 @@ export interface LaneDispatchHandler {
   handle(args: unknown): Promise<VerbHandlerOutcome>;
 }
 
+/** In-flight launches per job, kept with the epoch map they belong to so handlers sharing one map see each other's launches. */
+const LAUNCHING_BY_MAP = new WeakMap<Map<string, number>, Map<string, number>>();
+
 const UNKNOWN_RESULT = {
   outcome: 'unknown',
   sessionId: null,
@@ -59,16 +62,21 @@ function validateOptions(options: LaneDispatchOptions): void {
 export function createLaneDispatchHandler(options: LaneDispatchOptions): LaneDispatchHandler {
   validateOptions(options);
   const highestEpochByJob = options.highestEpochByJob ?? new Map<string, number>();
-  const launching = new Map<string, number>();
+  let launching = LAUNCHING_BY_MAP.get(highestEpochByJob);
+  if (launching === undefined) {
+    launching = new Map<string, number>();
+    LAUNCHING_BY_MAP.set(highestEpochByJob, launching);
+  }
+  const inFlight = launching;
   const settle = (jobId: string): void => {
-    const left = (launching.get(jobId) ?? 1) - 1;
-    if (left > 0) launching.set(jobId, left);
-    else launching.delete(jobId);
+    const left = (inFlight.get(jobId) ?? 1) - 1;
+    if (left > 0) inFlight.set(jobId, left);
+    else inFlight.delete(jobId);
   };
   const makeRoom = (): boolean => {
     for (const jobId of highestEpochByJob.keys()) {
       if (highestEpochByJob.size < MAX_TRACKED_JOBS) return true;
-      if (!launching.has(jobId)) highestEpochByJob.delete(jobId);
+      if (!inFlight.has(jobId)) highestEpochByJob.delete(jobId);
     }
     return highestEpochByJob.size < MAX_TRACKED_JOBS;
   };
@@ -93,7 +101,7 @@ export function createLaneDispatchHandler(options: LaneDispatchOptions): LaneDis
       // Advanced before the launch is awaited, so a concurrent duplicate at this epoch is stale.
       highestEpochByJob.delete(request.jobId);
       highestEpochByJob.set(request.jobId, request.epoch);
-      launching.set(request.jobId, (launching.get(request.jobId) ?? 0) + 1);
+      inFlight.set(request.jobId, (inFlight.get(request.jobId) ?? 0) + 1);
       let outcome: unknown;
       try {
         outcome = await launcher.launch({

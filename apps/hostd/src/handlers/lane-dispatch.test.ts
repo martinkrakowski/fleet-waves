@@ -220,6 +220,39 @@ describe('lane.dispatch handler', () => {
     await Promise.all([...pending, next]);
   }, 60_000);
 
+  it('keeps in-flight launches with a shared epoch map, so a full map never lets one handler evict another handler\'s live job', async () => {
+    const releases: (() => void)[] = [];
+    const launcher = {
+      launch: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            releases.push(() => resolve(STARTED));
+          }),
+      ),
+    };
+    const shared = new Map<string, number>();
+    const make = () =>
+      createLaneDispatchHandler({
+        config,
+        registeredRepositories: new Set(['org/repo']),
+        highestEpochByJob: shared,
+        launcher: launcher as never,
+      });
+    const a = make();
+    const b = make();
+    const pendingB = b.handle(args({ jobId: 'job-b' }));
+    await vi.waitFor(() => expect(launcher.launch).toHaveBeenCalledTimes(1));
+    const rest = Array.from({ length: MAX_TRACKED_JOBS - 1 }, (_, i) => a.handle(args({ jobId: `job-a-${i}` })));
+    await vi.waitFor(() => expect(launcher.launch).toHaveBeenCalledTimes(MAX_TRACKED_JOBS));
+    expect(shared.size).toBe(MAX_TRACKED_JOBS);
+    // The map is full of live jobs: handler A must not evict B's job-b.
+    expect(await a.handle(args({ jobId: 'job-new' }))).toEqual({ ok: false, code: 'busy' });
+    expect(shared.has('job-b')).toBe(true);
+    expect(await b.handle(args({ jobId: 'job-b' }))).toEqual({ ok: false, code: 'stale-epoch' });
+    for (const release of releases) release();
+    await Promise.all([pendingB, ...rest]);
+  }, 60_000);
+
   it('validates its options', () => {
     const base = { config, registeredRepositories: new Set(['org/repo']) };
     expect(() => createLaneDispatchHandler({ ...base, registeredRepositories: ['org/repo'] as never })).toThrow(TypeError);
