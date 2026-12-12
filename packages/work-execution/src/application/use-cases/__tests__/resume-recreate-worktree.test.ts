@@ -868,6 +868,7 @@ async function fixHarness(options: {
   readonly stopped?: boolean;
   readonly journalFails?: boolean;
   readonly runsAnswer?: unknown;
+  readonly journalAnswer?: unknown;
 }) {
   const attempts = new AttemptRepositoryAdapter();
   await attempts.saveAttempt(attemptRecord());
@@ -889,6 +890,9 @@ async function fixHarness(options: {
             },
           } as never,
         }
+      : {}),
+    ...('journalAnswer' in options
+      ? { runJournal: { listForRun: async () => options.journalAnswer } as never }
       : {}),
     ...(options.stopped === true
       ? {
@@ -960,6 +964,17 @@ describe('PrepareFixAttemptUseCase recreates a released worktree before a fix ro
     const fx = await fixHarness({ runsAnswer });
     expect(await fx.useCase.prepareFixAttempt(FIX_REQUEST as never)).toEqual({ outcome: 'refused', reason: 'worktree-recreate-refused: store-unreadable' });
     expect(fx.calls).toEqual([]);
+  });
+
+  it.each([
+    ['an object', { length: 0 }],
+    ['null', null],
+    ['a string', 'stopped'],
+  ])('a fix round refuses store-unreadable and calls no workspace method when the run journal list resolves to %s', async (_name, journalAnswer) => {
+    const fx = await fixHarness({ journalAnswer });
+    expect(await fx.useCase.prepareFixAttempt(FIX_REQUEST as never)).toEqual({ outcome: 'refused', reason: 'worktree-recreate-refused: store-unreadable' });
+    expect(fx.calls).toEqual([]);
+    expect(await fx.attempts.findAttemptById('attempt-example-2')).toBeNull();
   });
 
   it('a fix round whose prior attempt is held by no run continues unchanged', async () => {
