@@ -314,7 +314,10 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
     }
     const args = definition.decodeArgs(frame.args);
     if (!args.ok) return concludeResult('invalid-args');
-    if (!(await journal('intent', 'intent'))) return 'audit-failed';
+    if (!(await journal('intent', 'intent'))) {
+      lease.sealed = 'audit-failed';
+      return 'audit-failed';
+    }
     if (lease.reason !== undefined) return concludeResult(lease.reason);
 
     const context: JobContext = {
@@ -463,7 +466,7 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
   if (last?.done !== undefined) await last.done;
   // Nothing may outlive the loop: close the transport, then settle the outstanding read and the iterator.
   try {
-    transport.close();
+    await transport.close();
   } catch {
     // closing is best effort
   }
