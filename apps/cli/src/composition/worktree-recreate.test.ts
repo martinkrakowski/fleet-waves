@@ -13,9 +13,10 @@ const stores = {
 } as unknown as Parameters<typeof buildWorktreeRecreate>[0];
 
 describe('buildWorktreeRecreate', () => {
-  it('sets the per-call deadline above the install budget so a slow install is never a timeout', () => {
+  it('gives only the workspace calls a deadline above the install budget; store calls keep the short default', () => {
     const deps = buildWorktreeRecreate({ ...stores, executorForRecordedHost: () => ({ ok: false, reason: 'x' }) as never });
-    expect(deps.storeCallTimeoutMs).toBeGreaterThan(WORKTREE_INSTALL_TIMEOUT_MS);
+    expect(deps.workspaceCallTimeoutMs).toBeGreaterThan(WORKTREE_INSTALL_TIMEOUT_MS);
+    expect(deps.storeCallTimeoutMs).toBeUndefined();
   });
   it('wires the git workspace, the trusted proxy detector and the given stores', () => {
     const deps = buildWorktreeRecreate({ ...stores, executorForRecordedHost: () => ({ ok: false, reason: 'x' }) as never });
@@ -39,7 +40,8 @@ describe('composition reaches the use cases', () => {
       for (const useCase of [runtime.conductor.resumeLaneRun, runtime.execution.prepareFixAttempt]) {
         const deps = (useCase as unknown as { deps: { worktreeRecreate?: ReturnType<typeof buildWorktreeRecreate> } }).deps;
         expect(deps.worktreeRecreate?.workspace).toBeInstanceOf(WorktreeRecreateAdapter);
-        expect(deps.worktreeRecreate?.storeCallTimeoutMs).toBeGreaterThan(WORKTREE_INSTALL_TIMEOUT_MS);
+        expect(deps.worktreeRecreate?.workspaceCallTimeoutMs).toBeGreaterThan(WORKTREE_INSTALL_TIMEOUT_MS);
+        expect(deps.worktreeRecreate?.storeCallTimeoutMs).toBeUndefined();
         expect(deps.worktreeRecreate?.profileRead).toBeDefined();
         expect(deps.worktreeRecreate?.workOrderRepo).toBeDefined();
       }

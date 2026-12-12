@@ -2,13 +2,16 @@
  * GCPARK1c: the one place the conductor and the fix-round composition build
  * GCPARK1b's `worktreeRecreate` dependencies, so the two cannot drift.
  *
- * Blocking budget: a recreate pass makes at most a dozen bounded calls and one
- * long one, the dependency install (`WORKTREE_INSTALL_TIMEOUT_MS`). The use
- * case's per-call deadline is therefore set ABOVE the install budget
- * (`WORKTREE_RECREATE_CALL_TIMEOUT_MS`); at its 15 s default a slow install
- * would be reported as a timeout after the intent entry was journalled, and
- * every retry would then refuse. The pass blocks for the install time plus the
- * short git calls (each at most a minute), nothing more.
+ * Two deadlines, on purpose. Journal and repository reads and writes keep the
+ * use case's short default (15 s), so a hanging store call holds a pass for
+ * seconds, not minutes. Only the workspace calls (containment, ref read,
+ * create, patch, install) get the long ceiling
+ * (`WORKTREE_RECREATE_CALL_TIMEOUT_MS`, above the install method's 750 s of
+ * pre-checks plus install), because a slow install reported as a timeout after
+ * the intent entry was journalled would make every retry refuse. That ceiling
+ * is per workspace call, not a pass-wide budget: a pass makes at most six
+ * workspace calls, and the real bound on each is the command timeouts inside
+ * the adapter (30, 60 and 600 s), which the executor enforces.
  */
 
 import { types } from 'node:util';
@@ -35,6 +38,6 @@ export function buildWorktreeRecreate(input: WorktreeRecreateInput): ResumeRecre
     ...(input.profileRead !== undefined ? { profileRead: input.profileRead } : {}),
     workspace: new WorktreeRecreateAdapter({ executorForRecordedHost: input.executorForRecordedHost }),
     isProxy: types.isProxy,
-    storeCallTimeoutMs: WORKTREE_RECREATE_CALL_TIMEOUT_MS,
+    workspaceCallTimeoutMs: WORKTREE_RECREATE_CALL_TIMEOUT_MS,
   };
 }
