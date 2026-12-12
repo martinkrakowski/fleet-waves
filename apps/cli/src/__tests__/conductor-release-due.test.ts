@@ -384,4 +384,25 @@ describe('conductor release-due', () => {
     expect(code).toBe(1);
     expect(doc).toEqual({ due: false, reason: 'already-current' });
   });
+
+  it('a throwing clock is exit 1 reason invalid-facts', async () => {
+    const h = harness();
+    const io = captureIo();
+    const code = await releaseDueCommand([], io, runtimeWith(), {
+      ...h.options,
+      now: () => {
+        throw new Error('clock boom');
+      },
+    });
+    expect(code).toBe(1);
+    expect(JSON.parse(io.out[0] ?? 'null')).toEqual({ due: false, reason: 'invalid-facts' });
+  });
+
+  it('a NaN clock is exit 1 reason invalid-facts', async () => {
+    const h = harness();
+    const io = captureIo();
+    const code = await releaseDueCommand([], io, runtimeWith(), { ...h.options, now: (() => Number.NaN) as unknown as () => string });
+    expect(code).toBe(1);
+    expect(JSON.parse(io.out[0] ?? 'null')).toEqual({ due: false, reason: 'invalid-facts' });
+  });
 });

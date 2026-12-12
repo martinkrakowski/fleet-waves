@@ -251,7 +251,12 @@ export async function releaseDueCommand(
   const openOperations = await readLock(store, root);
   const origin = await readOrigin(executor, checkout);
   const gate = await readGate(options, origin.originMainSha, runtime);
-  const nowIso = options.now !== undefined ? options.now() : new Date().toISOString();
+  let nowIso: unknown;
+  try {
+    nowIso = options.now !== undefined ? options.now() : new Date().toISOString();
+  } catch {
+    nowIso = null;
+  }
   let decision: ReleaseDueDecision;
   try {
     decision = decideReleaseDue(
