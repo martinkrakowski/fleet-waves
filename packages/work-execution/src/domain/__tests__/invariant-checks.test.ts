@@ -1186,7 +1186,7 @@ describe("INV14 active-runs-nonzero-while-backlog", () => {
     expect(inv14(UNAVAILABLE)).toMatchObject({ verdict: "unknown", evidence: ["refusal:probe-unavailable"] });
   });
 
-  it("is unknown with refusal:invalid-snapshot when the probe key is missing or null, and refuses every check as hostile input when it is undefined", () => {
+  it("is unknown with refusal:invalid-snapshot when the probe key is missing, refusal:malformed-field when it is null, and refuses every check as hostile input when it is undefined", () => {
     const missing = healthy();
     delete missing.activeRunsBacklog;
     const results = evaluateInvariants(missing as unknown as InvariantSnapshot, undefined, NOW, types.isProxy);
@@ -1386,7 +1386,7 @@ describe("INV15 premerge-pending stall and INV16 parked-runs threshold", () => {
     expect(inv16(UNAVAILABLE)).toMatchObject({ verdict: "unknown", evidence: ["refusal:probe-unavailable"] });
   });
 
-  it("is unknown with refusal:invalid-snapshot when a probe is null and only that check", () => {
+  it("is unknown with refusal:malformed-field when a probe is null and only that check", () => {
     for (const [key, id] of [
       ["premergePendingRuns", "INV15"],
       ["parkedRuns", "INV16"],
@@ -1575,7 +1575,14 @@ describe("INV17 default-branch required CI", () => {
     });
   });
 
-  it("inv17-unknown-malformed-and-null: a malformed INV17 probe is unknown with malformed-field, and a null probe or an undefined snapshot with invalid-snapshot", () => {
+  it("inv17-accepts-any-non-empty-baseBranch: a release/x or chain/feature-a branch is read as ok on green and fail on red", () => {
+    for (const branch of ["release/x", "chain/feature-a"]) {
+      expect(run({ defaultBranchCi: { baseBranch: branch, headSha: HEAD, state: "green" } }).find((x) => x.id === "INV17")!.verdict).toBe("ok");
+      expect(run({ defaultBranchCi: { baseBranch: branch, headSha: HEAD, state: "red" } }).find((x) => x.id === "INV17")!.verdict).toBe("fail");
+    }
+  });
+
+  it("inv17-unknown-malformed-and-null: a malformed INV17 probe is unknown with malformed-field, and a null probe with malformed-field and an undefined snapshot with invalid-snapshot", () => {
     const malformed: unknown[] = [
       { baseBranch: 5, headSha: HEAD, state: "green" },
       { baseBranch: "", headSha: HEAD, state: "green" },
@@ -1585,9 +1592,6 @@ describe("INV17 default-branch required CI", () => {
       { baseBranch: "main", headSha: HEAD, state: "blue" },
       { baseBranch: "main", headSha: HEAD, state: 1 },
       { baseBranch: "main", state: "green" },
-      { baseBranch: "release/x", headSha: HEAD, state: "green" },
-      { baseBranch: "release/x", headSha: HEAD, state: "red" },
-      { baseBranch: "chain/feature-a", headSha: HEAD, state: "green" },
       ci("green", { constructor: "x" }),
       [],
       5,

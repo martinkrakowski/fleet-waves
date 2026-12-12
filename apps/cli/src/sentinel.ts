@@ -527,6 +527,9 @@ async function defaultBranchCiReading(options: SentinelCliOptions, timeoutMs: nu
     const policy = resolveMergePolicy(installation.policy as PolicySection | undefined);
     if (policy.outcome !== 'resolved') return UNAVAILABLE_PROBE;
     const repository = policy.repositories.find((entry) => entry.repositoryKey === `${owner}/${repo}`);
+    // resolveMergePolicy defaults an unwritten requiredContexts; only checks written in the installation count.
+    const writtenEntry = ownData(ownData(ownData(installation.policy, 'merge'), 'repos'), `${owner}/${repo}`);
+    if (typeof writtenEntry !== 'object' || writtenEntry === null || ownData(writtenEntry, 'requiredContexts') === undefined) return UNAVAILABLE_PROBE;
     const requiredChecks = repository?.requiredContexts ?? [];
     if (requiredChecks.length === 0) return UNAVAILABLE_PROBE;
     const forgeRead =

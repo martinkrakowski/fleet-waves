@@ -13,7 +13,6 @@
 import { snapshotPlainData } from "@fleet/shared";
 import type { IsProxy, PlainDataLimits } from "@fleet/shared";
 import { isZonedIsoDateTime } from "./conductor-halt.js";
-import { DEFAULT_BASE_BRANCH } from "./base-branch.js";
 import { PHANTOM_GRACE_MINUTES_BOUNDS, PHANTOM_GRACE_MINUTES_DEFAULT, decidePhantomRun } from "./phantom-run-guard.js";
 
 export const INVARIANT_IDS = [
@@ -794,7 +793,8 @@ function inv17(p: unknown): Outcome {
   const headSha = own(p, "headSha");
   const state = own(p, "state");
   if (
-    baseBranch !== DEFAULT_BASE_BRANCH ||
+    typeof baseBranch !== "string" ||
+    baseBranch === "" ||
     typeof headSha !== "string" ||
     !HEX_40.test(headSha) ||
     typeof state !== "string" ||

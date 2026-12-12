@@ -983,6 +983,16 @@ describe('sentinel INV17 default-branch required CI', () => {
     expect(seen).toEqual([]);
   });
 
+  it('cli-sentinel-inv17-unwritten-required-checks: a policy repo entry with a projectId but no written requiredContexts is unknown and never reads the forge', async () => {
+    const seen: unknown[] = [];
+    const r = await inv17({
+      loadInstallation: () => ({ status: 'loaded', installation: { forge: { mode: 'github', owner: 'acme', repo: 'fleet' }, policy: { merge: { repos: { 'acme/fleet': { projectId: 'proj-1' } } } } } }),
+      forgeRead: forgeReturning({ outcome: 'found', baseBranch: 'main', headSha: HEAD, state: 'green' }, seen),
+    });
+    expect(r.row).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+    expect(seen).toEqual([]);
+  });
+
   it('cli-sentinel-inv17-v1-forge: a v1 {owner, repo} forge is read as github, an unsupported mode is unknown and never reads the forge', async () => {
     const answer = { outcome: 'found', baseBranch: 'main', headSha: HEAD, state: 'green' };
     const seen: unknown[] = [];
