@@ -103,6 +103,8 @@ async function readCredentialHeaders(auth: RunnerAuth, use: CredentialUse): Prom
   }
 }
 
+/** Queue slots kept free of log chunks: the outcome artifact and one lease renewal (job-loop `MIN_TRANSPORT_QUEUE`). */
+const LOG_QUEUE_RESERVE = 2;
 const DEFAULT_MAX_RESPONSE_FRAMES = 64;
 const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_CLOSE_DRAIN_MS = 5_000;
@@ -258,6 +260,11 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
     send(frame) {
       assertUsable();
       if (queue.length >= options.maxQueued) throw new Error('queue-full');
+      // Diagnostics yield to results: a log chunk is refused once occupancy reaches `maxQueued - LOG_QUEUE_RESERVE`,
+      // so a job's outcome and a lease renewal always find room.
+      if (frame['type'] === 'log.chunk' && queue.length >= options.maxQueued - LOG_QUEUE_RESERVE) {
+        throw new Error('queue-full');
+      }
       queue.push({ jobId: frame['jobId'], body: encodeFrame(frame) });
       if (!pumping) pumpDone = pump();
     },

@@ -78,7 +78,7 @@ export interface JobLoopOptions {
 
 const DEFAULT_KILL_GRACE_MS = 1_000;
 const OUTCOME_ARTIFACT = 'outcome.json';
-/** At most 8 frames are queued synchronously by one call, so the transport queue must hold at least 9 (8 plus the outcome). */
+/** One `ctx.log` call forwards at most 8 chunks; the transport, not the loop, decides how many it will queue (see `MIN_TRANSPORT_QUEUE`). */
 export const MAX_LOG_CALL_BYTES = 8 * MAX_LOG_CHUNK_BYTES;
 export const MAX_LOG_BYTES_PER_JOB = 16 * MAX_LOG_CHUNK_BYTES;
 export const MAX_ARTIFACT_BYTES = 8 * MAX_ARTIFACT_CHUNK_BYTES;
@@ -86,12 +86,12 @@ export const MAX_ARTIFACT_BYTES_PER_JOB = 16 * MAX_ARTIFACT_CHUNK_BYTES;
 export const MAX_ARTIFACTS_PER_JOB = 8;
 /**
  * The smallest transport queue the loop is sized for: the frames of one maximal artifact, the outcome
- * artifact, and one lease renewal. Below it a large artifact can end the lease `transport-failed`;
- * logs are dropped instead (see `JobEnd.logTruncated`).
+ * artifact, and one lease renewal. The transport must refuse `log.chunk` frames once its occupancy reaches
+ * `maxQueued - 2`, so the outcome and a renewal always fit; the loop then drops the log chunk (see
+ * `JobEnd.logTruncated`). Wiring must assert `maxQueued >= MIN_TRANSPORT_QUEUE`. Below it a large artifact can
+ * end the lease `transport-failed`.
  */
 export const MIN_TRANSPORT_QUEUE = MAX_ARTIFACT_BYTES / MAX_ARTIFACT_CHUNK_BYTES + 2;
-/** Log frames sent before the event loop turns over; it leaves room in a `MIN_TRANSPORT_QUEUE` queue for the outcome and a renewal. */
-export const MAX_LOG_FRAMES_PER_TICK = MIN_TRANSPORT_QUEUE - 2;
 
 type Step =
   | { readonly ok: false }
@@ -120,7 +120,6 @@ interface Lease {
   readonly wake: () => void;
   readonly offsets: Record<LogStream, number>;
   logBytes: number;
-  logFramesThisTick: number;
   logTruncated: boolean;
   artifactBytes: number;
   readonly artifactNames: Set<string>;
@@ -156,7 +155,6 @@ function newLease(frame: LeaseGrantFrame): Lease {
     wake,
     offsets: { stdout: 0, stderr: 0 },
     logBytes: 0,
-    logFramesThisTick: 0,
     logTruncated: false,
     artifactBytes: 0,
     artifactNames: new Set<string>(),
@@ -288,11 +286,6 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
     if (allowed <= 0) return;
     for (const chunk of splitStream(bytes.subarray(0, allowed), lease.offsets[stream], MAX_LOG_CHUNK_BYTES, false)) {
       if (lease.closed || lease.reason !== undefined) return;
-      if (lease.logFramesThisTick >= MAX_LOG_FRAMES_PER_TICK) {
-        // Diagnostics yield to the outcome: past the per-tick quota the rest of the call is dropped.
-        lease.logTruncated = true;
-        return;
-      }
       try {
         transport.send({
           ...encodeLogChunkFrame({
@@ -317,12 +310,6 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
       }
       lease.offsets[stream] = chunk.offset + chunk.data.byteLength;
       lease.logBytes += chunk.data.byteLength;
-      if (lease.logFramesThisTick === 0) {
-        setImmediate(() => {
-          lease.logFramesThisTick = 0;
-        });
-      }
-      lease.logFramesThisTick += 1;
     }
   };
 

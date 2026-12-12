@@ -271,10 +271,26 @@ describe('assertSafeBaseUrl and the pull transport', () => {
     const f = fixture(route(() => reply(200, text([grantLine])), () => reply(200)));
     const transport = f.make({ maxQueued: 1 });
     await transport.receive()[Symbol.asyncIterator]().next();
+    // A non-log frame: log chunks are refused earlier, by the reserve below.
+    const result = { ...frameLine, type: 'artifact' };
+    transport.send(result);
+    expect(() => transport.send(result)).toThrow('queue-full');
+    transport.close();
+    expect(() => transport.send(result)).toThrow('transport-closed');
+  });
+
+  it('refuses log chunks once occupancy reaches maxQueued - 2 while other frames still fit', async () => {
+    const f = fixture(route(() => reply(200, text([grantLine])), () => new Promise<HttpResponse>(() => undefined) as never));
+    const transport = f.make({ maxQueued: 4 });
+    await transport.receive()[Symbol.asyncIterator]().next();
+    transport.send(frameLine);
     transport.send(frameLine);
     expect(() => transport.send(frameLine)).toThrow('queue-full');
+    const result = { ...frameLine, type: 'artifact' };
+    transport.send(result);
+    transport.send(result);
+    expect(() => transport.send(result)).toThrow('queue-full');
     transport.close();
-    expect(() => transport.send(frameLine)).toThrow('transport-closed');
   });
 
   it('a failed pump makes the next send throw', async () => {
