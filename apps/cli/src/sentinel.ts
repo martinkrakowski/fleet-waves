@@ -522,7 +522,8 @@ async function defaultBranchCiReading(options: SentinelCliOptions, timeoutMs: nu
     const mode = ownData(installation.forge, 'mode');
     const owner = ownData(installation.forge, 'owner');
     const repo = ownData(installation.forge, 'repo');
-    if (mode !== 'github' || typeof owner !== 'string' || typeof repo !== 'string') return UNAVAILABLE_PROBE;
+    // A v1 forge section carries only owner and repo (no mode); the installation normaliser reads it as github.
+    if ((mode !== undefined && mode !== 'github') || typeof owner !== 'string' || typeof repo !== 'string') return UNAVAILABLE_PROBE;
     const policy = resolveMergePolicy(installation.policy as PolicySection | undefined);
     if (policy.outcome !== 'resolved') return UNAVAILABLE_PROBE;
     const repository = policy.repositories.find((entry) => entry.repositoryKey === `${owner}/${repo}`);

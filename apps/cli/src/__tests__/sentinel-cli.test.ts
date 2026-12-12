@@ -983,6 +983,24 @@ describe('sentinel INV17 default-branch required CI', () => {
     expect(seen).toEqual([]);
   });
 
+  it('cli-sentinel-inv17-v1-forge: a v1 {owner, repo} forge is read as github, an unsupported mode is unknown and never reads the forge', async () => {
+    const answer = { outcome: 'found', baseBranch: 'main', headSha: HEAD, state: 'green' };
+    const seen: unknown[] = [];
+    const v1 = await inv17({
+      loadInstallation: () => ({ status: 'loaded', installation: { forge: { owner: 'acme', repo: 'fleet' }, policy: POLICY } }),
+      forgeRead: forgeReturning(answer, seen),
+    });
+    expect(v1.row).toMatchObject({ verdict: 'ok' });
+    expect(seen).toHaveLength(1);
+    const refusedSeen: unknown[] = [];
+    const bad = await inv17({
+      loadInstallation: () => ({ status: 'loaded', installation: { forge: { mode: 'gitlab', owner: 'acme', repo: 'fleet' }, policy: POLICY } }),
+      forgeRead: forgeReturning(answer, refusedSeen),
+    });
+    expect(bad.row).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+    expect(refusedSeen).toEqual([]);
+  });
+
   it('cli-sentinel-inv17-unknown-forge-unavailable: a refused, not-found or mismatched forge answer is unknown with probe-unavailable and the pass exits 1', async () => {
     const answers: unknown[] = [
       { outcome: 'unavailable', reason: 'ci-timed-out' },

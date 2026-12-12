@@ -811,6 +811,11 @@ describe("refusals", () => {
     const r1 = run({ creditBalance: null });
     expect(r1[3]).toMatchObject({
       verdict: "unknown",
+      evidence: ["refusal:malformed-field"],
+    });
+    const r1u = run({ creditBalance: undefined });
+    expect(r1u[3]).toMatchObject({
+      verdict: "unknown",
       evidence: ["refusal:invalid-snapshot"],
     });
     const r2 = evaluateInvariants(

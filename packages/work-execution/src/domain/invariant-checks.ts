@@ -964,10 +964,15 @@ export function evaluateInvariants(
     return INVARIANT_IDS.map((id): InvariantResult => {
       const probe = own(s, PROBE_KEYS[id]);
       let outcome: Outcome;
-      if (probe === undefined || probe === null) {
+      if (probe === undefined) {
         outcome = {
           verdict: "unknown",
           evidence: ["refusal:invalid-snapshot"],
+        };
+      } else if (probe === null) {
+        outcome = {
+          verdict: "unknown",
+          evidence: ["refusal:malformed-field"],
         };
       } else if (isRec(probe) && own(probe, "unavailable") === true) {
         outcome = UNAVAILABLE;
