@@ -556,9 +556,9 @@ export class JobLeaseStoreAdapter implements JobLeaseStorePort {
     nowMs: number,
   ): Promise<JobLeaseMutationResult> {
     const reload = await this.loadTable();
-    let outcome: 'landed' | 'absent' | 'uncertain';
+    let outcome: 'landed' | 'absent' | 'ambiguous';
     if (reload.outcome === 'refused') {
-      outcome = 'uncertain';
+      outcome = 'ambiguous';
     } else {
       const visible = reload.rows.find((candidate) => candidate.jobId === row.jobId);
       outcome =
@@ -570,7 +570,7 @@ export class JobLeaseStoreAdapter implements JobLeaseStorePort {
       await this.journal.appendJournalEntry(
         outcome === 'landed'
           ? this.journalEntry(op, 'result', row, nowMs)
-          : this.journalEntry(op, 'result', row, nowMs, outcome === 'uncertain' ? 'uncertain' : 'refused'),
+          : this.journalEntry(op, 'result', row, nowMs, outcome === 'ambiguous' ? 'ambiguous' : 'refused'),
       );
     } catch {
       // The intent entry already stands as evidence.
@@ -583,7 +583,7 @@ export class JobLeaseStoreAdapter implements JobLeaseStorePort {
     phase: 'intent' | 'result',
     row: JobLeaseRecord,
     nowMs: number,
-    failure: 'refused' | 'uncertain' | null = null,
+    failure: 'refused' | 'ambiguous' | null = null,
   ): ActionJournalEntryRecord {
     const detail =
       `job-lease ${op} ${phase} epoch=${row.epoch} job=${row.jobId} runner=${row.runnerId}` +

@@ -1,4 +1,4 @@
-import { existsSync, promises as fs, readFileSync } from 'node:fs';
+import { existsSync, promises as fs, readFileSync, writeFileSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,9 +11,10 @@ import type {
   JobLeaseMutationResult,
   JobLeaseRecord,
 } from '../../../application/ports/out/JobLeaseStorePort.out-port.js';
+import { ActionJournalEntry } from '../../../domain/entities/ActionJournalEntry.js';
 import { withFileLock } from '../file-store.js';
 
-const failAfterWrite = vi.hoisted(() => ({ armed: false, failBefore: false }));
+const failAfterWrite = vi.hoisted(() => ({ armed: false, failBefore: false, afterWrite: undefined as (() => void) | undefined }));
 vi.mock('../file-store.js', async (importOriginal) => {
   const original = await importOriginal<typeof import('../file-store.js')>();
   return {
@@ -26,6 +27,8 @@ vi.mock('../file-store.js', async (importOriginal) => {
       await original.writeJsonAtomically(filePath, data);
       if (failAfterWrite.armed) {
         failAfterWrite.armed = false;
+        failAfterWrite.afterWrite?.();
+        failAfterWrite.afterWrite = undefined;
         throw new Error('directory sync failed after rename');
       }
     },
@@ -362,6 +365,22 @@ describe('JobLeaseStoreAdapter', () => {
     expect(read.lease.epoch).toBe(1);
     expect(journal.entries.map((entry) => entry.status)).toEqual(['intent-recorded', 'completed']);
     expect(journal.entries[1].detail).toBe('job-lease grant result epoch=1 job=job-1 runner=runner-1');
+  });
+
+  it('journals an ambiguous entry the journal validator accepts when the re-read also fails', async () => {
+    failAfterWrite.armed = true;
+    // The write lands, then the intent-time obstruction is not possible; make the
+    // re-read fail by corrupting the table right after the real write.
+    failAfterWrite.afterWrite = () => writeFileSync(tablePath, '{not json');
+    const result = await adapter.grant(grantRequest());
+    expect(result).toEqual({ outcome: 'unknown', reason: 'write-failed' });
+    expect(journal.entries.map((entry) => entry.status)).toEqual(['intent-recorded', 'ambiguous']);
+    for (const entry of journal.entries) {
+      expect(() => ActionJournalEntry.fromRecord(entry)).not.toThrow();
+    }
+    expect(journal.entries[1].detail).toBe(
+      'job-lease grant result epoch=1 job=job-1 runner=runner-1 failed=write-failed outcome=ambiguous',
+    );
   });
 
   it('renew or release of a job with no lease returns not-granted', async () => {
