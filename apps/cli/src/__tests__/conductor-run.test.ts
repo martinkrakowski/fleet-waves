@@ -1953,7 +1953,7 @@ describe('admission blockers in start and run output (AB-CB10)', () => {
       reason: 'admission',
       blockedBy: { ...blockedBy, overlaps: [{ kind: 'run', id: RUN_A, path: 'path-overlap' }] },
     });
-    expect(result.stderr.join('')).toContain(`conductor run: ${RUN_ID} blocked by 1 run(s) and 0 reservation(s): ${RUN_A} (packages/a/src)`);
+    expect(result.stderr.join('')).toContain(`conductor run: ${RUN_ID} blocked by 1 run(s) and 0 reservation(s): ${RUN_A} (path-overlap)`);
   });
 
   it('waiting admission without blockedBy logs nothing and completes pass', async () => {
@@ -2039,7 +2039,7 @@ describe('admission blockers in start and run output (AB-CB10)', () => {
     expect(formatAdmissionNoCapacityLog(null)).toBeNull();
     expect(sanitizeAdmissionBlockersForOutput(null)).toBeUndefined();
     expect(formatAdmissionNoCapacityLog({ runIds: [RUN_A], attemptIds: [], overlaps: [null, 3, [], { kind: 'run', id: RUN_A, path: 'p/x' }] })).toBe(
-      `blocked by 1 run(s) and 0 reservation(s): ${RUN_A} (p/x)`,
+      `blocked by 1 run(s) and 0 reservation(s): ${RUN_A} (path-overlap)`,
     );
   });
 
