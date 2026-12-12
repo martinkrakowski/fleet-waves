@@ -216,6 +216,7 @@ describe('ForgeEvidenceAdapter', () => {
       ciState: 'pass',
       unresolvedThreadCount: null,
       observedHeadSha: HEAD,
+      requiredContextsStatus: 'absent',
     });
   });
 
@@ -227,6 +228,7 @@ describe('ForgeEvidenceAdapter', () => {
       ciState: 'pass',
       unresolvedThreadCount: null,
       observedHeadSha: HEAD,
+      requiredContextsStatus: 'absent',
     });
   });
 
@@ -243,6 +245,7 @@ describe('ForgeEvidenceAdapter', () => {
       ciState: 'pass',
       unresolvedThreadCount: null,
       observedHeadSha: HEAD,
+      requiredContextsStatus: 'absent',
     });
   });
 
@@ -254,6 +257,7 @@ describe('ForgeEvidenceAdapter', () => {
       ciState: 'pass',
       unresolvedThreadCount: null,
       observedHeadSha: HEAD,
+      requiredContextsStatus: 'absent',
     });
   });
 
@@ -265,6 +269,7 @@ describe('ForgeEvidenceAdapter', () => {
       ciState: 'pass',
       unresolvedThreadCount: 2,
       observedHeadSha: HEAD,
+      requiredContextsStatus: 'absent',
     });
   });
 
