@@ -3181,12 +3181,13 @@ function printWorktreeSummary(summary: Awaited<ReturnType<typeof sweepWorktrees>
 }
 
 /**
- * The lease a live `worktrees release` holds (60 minutes) and the time after which it starts no further run
- * (25 minutes): a run already begun is bounded by its own call deadlines (about twelve calls of at most 150 s),
- * so the last run ends inside the lease. A signal releases the lease like `worktrees gc` does.
+ * The lease a live `worktrees release` holds (55 minutes) and the runs it releases per command (one). One run makes
+ * at most about twenty bounded calls (store reads, two inspects, archive, push, two ls-remotes, patch save, verify,
+ * exact check, reset, remove, journal) of at most 150 s each, 50 minutes in the worst case; the lease covers that
+ * with margin, so a run never outlives its lease. Run the command again for the next run.
  */
-const WORKTREE_RELEASE_LEASE_MS = 60 * 60_000;
-const WORKTREE_RELEASE_START_WINDOW_MS = 25 * 60_000;
+const WORKTREE_RELEASE_LEASE_MS = 55 * 60_000;
+const WORKTREE_RELEASE_MAX_RUNS = 1;
 
 /**
  * GCPARK1d: `conductor worktrees release [--dry-run] [--yes] [--grace-minutes N]`. Releases the worktrees
@@ -3194,8 +3195,10 @@ const WORKTREE_RELEASE_START_WINDOW_MS = 25 * 60_000;
  * own branch, uncommitted edits are saved as an exactly-verified patch, then the worktree is removed and a
  * fact is journalled so a resume can recreate it. Without `--yes` it behaves as `--dry-run` and removes
  * nothing. A live run needs a durable state directory and claims the same worktree-schedule lease as
- * `worktrees gc`, so the two never run together; the lease is 60 minutes, no run starts after the first 25,
- * and SIGINT or SIGTERM releases the lease (exit 130 or 143). Prints one JSON document; a `journal-failed` refusal (the
+ * `worktrees gc`, so the two never run together; the lease (55 minutes) covers the one run a command releases.
+ * SIGINT or SIGTERM asks the use case to stop (no new run, and a run before its destructive steps ends untouched),
+ * and the lease is released only after the use case has settled, never while it is still running (exit 130 or 143).
+ * Prints one JSON document; a `journal-failed` refusal (the
  * tree is gone and the branch pushed, but no fact was written) also prints the branch and patch path to
  * stderr. Exit 0 when nothing was refused, 1 otherwise, 2 on a usage error.
  */
@@ -3243,56 +3246,50 @@ async function worktreesReleaseCommand(
       return 1;
     }
   }
-  // A signal releases the lease (once) before the process ends; the handler only sets a flag. The release in
-  // flight is not cancelled: it ends on its own call deadlines, so the signalled command waits a grace period.
+  // A signal asks the use case to stop; the handler only sets a flag. The lease is released only after the use
+  // case has settled, so the schedule never shows the lease free while a release is still pushing or removing.
+  const useCase = runtime.conductor.releaseParkedWorktrees;
   let releasing: Promise<void> | null = null;
-  const releaseOnce = (): Promise<void> => (releasing ??= (gate?.release() ?? Promise.resolve()).catch(() => undefined));
+  const releaseOnce = (): Promise<void> =>
+    (releasing ??= useCase
+      .whenIdle()
+      .then(() => gate?.release())
+      .catch(() => undefined));
   let resolveInterrupted: (signal: NodeJS.Signals) => void = () => undefined;
   const interrupted = new Promise<NodeJS.Signals>((resolve) => {
     resolveInterrupted = resolve;
   });
   let signalled = false;
-  const onSigint = (): void => {
+  const onSignal = (signal: NodeJS.Signals): void => {
     if (!signalled) {
       signalled = true;
-      resolveInterrupted('SIGINT');
+      useCase.requestStop();
+      resolveInterrupted(signal);
     }
   };
-  const onSigterm = (): void => {
-    if (!signalled) {
-      signalled = true;
-      resolveInterrupted('SIGTERM');
-    }
-  };
+  const onSigint = (): void => onSignal('SIGINT');
+  const onSigterm = (): void => onSignal('SIGTERM');
   const source = options.signalSource ?? process;
   if (gate !== null) {
     source.on('SIGINT', onSigint);
     source.on('SIGTERM', onSigterm);
   }
-  let result: Awaited<ReturnType<typeof runtime.conductor.releaseParkedWorktrees.releaseParkedWorktrees>>;
+  let result: Awaited<ReturnType<typeof useCase.releaseParkedWorktrees>>;
   try {
-    const sweep = runtime.conductor.releaseParkedWorktrees.releaseParkedWorktrees({
+    const sweep = useCase.releaseParkedWorktrees({
       dryRun,
       nowIso: nowIsoOf(options),
-      ...(dryRun ? {} : { deadlineAtMs: Date.now() + WORKTREE_RELEASE_START_WINDOW_MS }),
+      ...(dryRun ? {} : { maxReleases: WORKTREE_RELEASE_MAX_RUNS }),
       ...(graceMinutes === undefined ? {} : { graceMinutes }),
     });
-    const settled = sweep.then(
-      () => undefined,
-      () => undefined,
-    );
     const first = await Promise.race([sweep.then((value) => ({ value })), interrupted.then((signal) => ({ signal }))]);
     if ('signal' in first) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        settled,
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, options.signalGraceMs ?? 20_000);
-        }),
-      ]);
-      clearTimeout(timer);
+      io.stderr(
+        `conductor worktrees release: interrupted by ${first.signal}; no new run starts, and the lease is held until the run in flight ends\n`,
+      );
+      await sweep;
       await releaseOnce();
-      io.stderr(`conductor worktrees release: interrupted by ${first.signal}; the lease was released\n`);
+      io.stderr('conductor worktrees release: the run in flight has ended; the lease was released\n');
       return first.signal === 'SIGINT' ? 130 : 143;
     }
     result = first.value;
@@ -3313,10 +3310,7 @@ async function worktreesReleaseCommand(
       );
     }
   }
-  if (result.stoppedAtDeadline === true) {
-    io.stderr('conductor worktrees release: the start window ended before every parked run was looked at; run it again\n');
-  }
-  return result.refused.length > 0 || result.stoppedAtDeadline === true ? 1 : 0;
+  return result.refused.length > 0 ? 1 : 0;
 }
 
 /** The longest one dry-run survey of orphan worktrees runs before it reports `capped`. */

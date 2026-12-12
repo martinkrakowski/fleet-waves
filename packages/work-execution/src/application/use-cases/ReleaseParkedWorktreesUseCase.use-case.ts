@@ -117,6 +117,8 @@ export type ReleaseParkedWorktreesResult =
       readonly skipped: readonly { readonly runId: string; readonly reason: WorktreeReleaseSkipReason }[];
       /** True when the deadline stopped the sweep before every parked run was looked at. */
       readonly stoppedAtDeadline?: true;
+      /** True when `requestStop` ended the sweep before every parked run was looked at. */
+      readonly stopped?: true;
     }
   | { readonly outcome: 'refused'; readonly reason: 'invalid-input' }
   | { readonly outcome: 'unknown'; readonly reason: 'store-unreadable' };
@@ -169,13 +171,51 @@ interface RunContext {
 }
 
 export class ReleaseParkedWorktreesUseCase {
+  private stopRequested = false;
+  private running = 0;
+  private idleWaiters: (() => void)[] = [];
+
   constructor(private readonly deps: ReleaseParkedWorktreesDependencies) {}
 
+  /**
+   * Ask the sweep to stop: no further run is started, and a run not yet past its last non-destructive step
+   * (before the patch is saved and the worktree reset) ends `stopped` with the tree untouched. A run already
+   * past that point finishes its removal and journal entry, so a stop never leaves a half-released run. Final
+   * for this instance: the flag is never cleared.
+   */
+  requestStop(): void {
+    this.stopRequested = true;
+  }
+
+  /** True while a sweep of this instance is running. */
+  isRunning(): boolean {
+    return this.running > 0;
+  }
+
+  /** Resolves when no sweep of this instance is running (at once when none is). */
+  whenIdle(): Promise<void> {
+    return this.running === 0
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => {
+          this.idleWaiters.push(resolve);
+        });
+  }
+
   async releaseParkedWorktrees(request: unknown): Promise<ReleaseParkedWorktreesResult> {
+    this.running += 1;
     try {
       return await this.sweep(request);
     } catch {
       return { outcome: 'unknown', reason: 'store-unreadable' };
+    } finally {
+      this.running -= 1;
+      if (this.running === 0) {
+        const waiters = this.idleWaiters;
+        this.idleWaiters = [];
+        for (const resolve of waiters) {
+          resolve();
+        }
+      }
     }
   }
 
@@ -195,8 +235,13 @@ export class ReleaseParkedWorktreesUseCase {
     const skipped: { runId: string; reason: WorktreeReleaseSkipReason }[] = [];
     let candidates = 0;
     let stoppedAtDeadline = false;
+    let stopped = false;
     for (const item of items) {
       if (candidates >= config.maxReleases) {
+        break;
+      }
+      if (this.stopRequested) {
+        stopped = true;
         break;
       }
       if (config.deadlineAtMs !== null && Date.now() >= config.deadlineAtMs) {
@@ -228,7 +273,7 @@ export class ReleaseParkedWorktreesUseCase {
         candidates += verdict.reason === 'dry-run' ? 1 : 0;
       }
     }
-    return { outcome: 'completed', dryRun: config.dryRun, released, refused, skipped, ...(stoppedAtDeadline ? { stoppedAtDeadline: true as const } : {}) };
+    return { outcome: 'completed', dryRun: config.dryRun, released, refused, skipped, ...(stoppedAtDeadline ? { stoppedAtDeadline: true as const } : {}), ...(stopped ? { stopped: true as const } : {}) };
   }
 
   /** One run, start to finish. Never throws. */
@@ -458,6 +503,10 @@ export class ReleaseParkedWorktreesUseCase {
     // Every read of the run and its journal comes before anything touches the worktree.
     if (!(await this.stillParked(context))) {
       return refuse('state-changed');
+    }
+    // The last point before anything destructive: a stop asked for until now leaves the tree untouched.
+    if (this.stopRequested) {
+      return refuse('stopped');
     }
     let patchPath: string | null = null;
     if (dirty) {

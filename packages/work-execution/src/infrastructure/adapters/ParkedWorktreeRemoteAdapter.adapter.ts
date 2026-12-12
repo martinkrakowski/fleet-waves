@@ -63,23 +63,33 @@ export class ParkedWorktreeRemoteAdapter implements ParkedWorktreeRemotePort {
   }
 
   /**
-   * True only when `repositoryRoot` is the project's recorded clone path for the
-   * recorded host. `null` when the profile could not be read.
+   * The project's recorded clone path for the recorded host is `repositoryRoot`, read together with the profile's
+   * own default branch (never taken from the caller). `null` when the profile could not be read; `bound: false`
+   * for any other clone, a missing project or host, or a default branch that is present but not a string.
    */
-  private async isRecordedClone(projectId: unknown, repositoryRoot: string, recordedHost: AttemptRunnerRecord): Promise<boolean | null> {
+  private async readBinding(
+    projectId: unknown,
+    repositoryRoot: string,
+    recordedHost: AttemptRunnerRecord,
+  ): Promise<{ readonly bound: boolean; readonly defaultBranch: string | null } | null> {
     const hostName = (recordedHost as { readonly hostName?: unknown }).hostName;
     if (typeof projectId !== 'string' || projectId === '' || typeof hostName !== 'string' || hostName === '') {
-      return false;
+      return { bound: false, defaultBranch: null };
     }
     try {
       const profile: unknown = await this.options.profileRead.readProjectProfile(projectId);
-      const clones = (profile as { readonly clones?: unknown } | null)?.clones;
+      const fields = profile as { readonly clones?: unknown; readonly defaultBranch?: unknown } | null;
+      const declared = fields?.defaultBranch;
+      if (declared !== undefined && declared !== null && typeof declared !== 'string') {
+        return { bound: false, defaultBranch: null };
+      }
+      const clones = fields?.clones;
       if (typeof clones !== 'object' || clones === null || !Object.hasOwn(clones, hostName)) {
-        return false;
+        return { bound: false, defaultBranch: null };
       }
       const clone = (clones as Record<string, unknown>)[hostName];
       const path = typeof clone === 'object' && clone !== null ? (clone as { readonly path?: unknown }).path : undefined;
-      return typeof path === 'string' && path === repositoryRoot;
+      return { bound: typeof path === 'string' && path === repositoryRoot, defaultBranch: typeof declared === 'string' ? declared : null };
     } catch {
       return null;
     }
@@ -106,12 +116,16 @@ export class ParkedWorktreeRemoteAdapter implements ParkedWorktreeRemotePort {
       if (isProtectedParkBranchName(branchName, request.defaultBranch)) {
         return { outcome: 'refused', reason: 'protected-branch' };
       }
-      const bound = await this.isRecordedClone(request.projectId, repositoryRoot, request.recordedHost);
-      if (bound === null) {
+      const binding = await this.readBinding(request.projectId, repositoryRoot, request.recordedHost);
+      if (binding === null) {
         return { outcome: 'unknown', reason: 'profile-unreadable' };
       }
-      if (!bound) {
+      if (!binding.bound) {
         return { outcome: 'refused', reason: 'not-the-recorded-clone' };
+      }
+      // The profile's own default branch is read here, so a caller that omits or misstates it cannot widen the push.
+      if (isProtectedParkBranchName(branchName, binding.defaultBranch)) {
+        return { outcome: 'refused', reason: 'protected-branch' };
       }
       const executor = this.executorFor(request.recordedHost);
       if (executor === null) {
@@ -155,9 +169,9 @@ export class ParkedWorktreeRemoteAdapter implements ParkedWorktreeRemotePort {
       if (!isCleanAbsolutePath(repositoryRoot) || !isSafeParkBranchName(branchName)) {
         return { outcome: 'unknown', reason: 'invalid-request' };
       }
-      const bound = await this.isRecordedClone(request.projectId, repositoryRoot, request.recordedHost);
-      if (bound !== true) {
-        return { outcome: 'unknown', reason: bound === null ? 'profile-unreadable' : 'not-the-recorded-clone' };
+      const binding = await this.readBinding(request.projectId, repositoryRoot, request.recordedHost);
+      if (binding === null || !binding.bound) {
+        return { outcome: 'unknown', reason: binding === null ? 'profile-unreadable' : 'not-the-recorded-clone' };
       }
       const executor = this.executorFor(request.recordedHost);
       if (executor === null) {
