@@ -300,6 +300,90 @@ function tierLabelCodes(labels: readonly string[], declared: LandTier): LandAdop
   return tierLabels[0] === `${TIER_LABEL_PREFIX}${declared}` ? [] : ['tier-mismatch'];
 }
 
+interface ParsedFacts {
+  readonly raw: Record<string, unknown>;
+  readonly labels: readonly string[];
+  readonly paths: readonly string[];
+  readonly flags: readonly string[];
+  readonly restricted: ReadonlySet<string>;
+  readonly tier: LandTier;
+  readonly headBranch: string;
+}
+
+const isTri = (value: unknown): value is boolean | 'unknown' => typeof value === 'boolean' || value === 'unknown';
+
+/** The scalar facts have their declared types; every one is checked, none is trusted. */
+function scalarFactsValid(raw: Record<string, unknown>): boolean {
+  return (
+    isText(raw.headBranch) && isText(raw.baseBranch) &&
+    isTri(raw.isForkPullRequest) && isTri(raw.isDraft) && isTri(raw.halted) && isTri(raw.alreadyAdopted) &&
+    typeof raw.receiptHeadLinePresent === 'boolean' &&
+    isMember(CARRY_STATES, raw.headCarryable)
+  );
+}
+
+/** The restricted roots as a normalised set, or null when any entry is unusable. */
+function restrictedSet(entries: readonly string[]): ReadonlySet<string> | null {
+  const restricted = new Set<string>();
+  for (const entry of entries) {
+    const normal = normaliseRestricted(entry);
+    if (normal === null) {
+      return null;
+    }
+    restricted.add(normal);
+  }
+  return restricted;
+}
+
+function parseFacts(snapshot: Record<string, unknown> | null, restrictedPaths: unknown, isProxy: IsProxy): ParsedFacts | null {
+  if (snapshot === null || Object.keys(snapshot).length !== FACT_KEYS.length ||
+    !FACT_KEYS.every((key) => Object.hasOwn(snapshot, key))) {
+    return null;
+  }
+  const labels = stringList(snapshot.labels, LAND_ADOPTION_MAX_LABELS, MAX_TEXT);
+  const paths = stringList(snapshot.changedPaths, LAND_ADOPTION_MAX_PATHS, MAX_PATH_CHARS);
+  const flags = stringList(snapshot.ownerOkFlags, LAND_ADOPTION_MAX_OWNER_OK, MAX_TEXT);
+  const restrictedRead = stringList(snapshotOf(restrictedPaths, isProxy), LAND_ADOPTION_MAX_RESTRICTED_ENTRIES, MAX_PATH_CHARS);
+  const tier = snapshot.declaredTier;
+  if (
+    labels === null || paths === null || flags === null || restrictedRead === null ||
+    (tier !== 0 && tier !== 1 && tier !== 2) ||
+    !scalarFactsValid(snapshot) ||
+    !flags.every((flag) => isMember(LAND_OWNER_OK_FLAGS, flag))
+  ) {
+    return null;
+  }
+  const restricted = restrictedSet(restrictedRead);
+  if (restricted === null) {
+    return null;
+  }
+  return { raw: snapshot, labels, paths, flags, restricted, tier, headBranch: snapshot.headBranch as string };
+}
+
+/** Refusals about where the pull request comes from and where it is going. */
+function originCodes(facts: ParsedFacts): LandAdoptionRefusalCode[] {
+  const codes: LandAdoptionRefusalCode[] = [];
+  if (facts.raw.isForkPullRequest !== false) codes.push('fork-pr');
+  codes.push(...tierLabelCodes(facts.labels, facts.tier));
+  if (facts.headBranch.startsWith(CONDUCTED_BRANCH_PREFIX)) codes.push('conducted-branch');
+  if (facts.raw.isDraft !== false) codes.push('draft');
+  if (facts.raw.baseBranch !== 'main') codes.push('base-not-main');
+  return codes;
+}
+
+/** Refusals about the landing state, the receipt, the owner's approval and the head. */
+function stateCodes(facts: ParsedFacts): LandAdoptionRefusalCode[] {
+  const codes: LandAdoptionRefusalCode[] = [];
+  if (facts.raw.halted !== false) codes.push('halted');
+  if (facts.raw.alreadyAdopted !== false) codes.push('already-adopted');
+  if (facts.tier === 2 && !facts.raw.receiptHeadLinePresent) codes.push('receipt-head-missing');
+  const touchesRoot = facts.paths.some((path) =>
+    touchesRestricted(path.split('/').filter((part) => part !== '').join('/'), facts.restricted));
+  if (touchesRoot && !facts.flags.includes('restricted-area')) codes.push('owner-ok-missing');
+  if (facts.raw.headCarryable !== 'reviewed-head' && facts.raw.headCarryable !== 'carried') codes.push('head-not-carryable');
+  return codes;
+}
+
 /**
  * Every reason the adoption is refused, in the closed order of
  * `LAND_ADOPTION_REFUSAL_CODES`; `{ ok: true }` only when there is none. A
@@ -309,48 +393,11 @@ function tierLabelCodes(labels: readonly string[], declared: LandTier): LandAdop
  */
 export function evaluateAdoptionRefusals(facts: unknown, restrictedPaths: unknown, isProxy: IsProxy): LandAdoptionVerdict {
   try {
-    const snapshot = snapshotRecord(facts, isProxy);
-    if (snapshot === null || Object.keys(snapshot).length !== FACT_KEYS.length ||
-      !FACT_KEYS.every((key) => Object.hasOwn(snapshot, key))) {
+    const parsed = parseFacts(snapshotRecord(facts, isProxy), restrictedPaths, isProxy);
+    if (parsed === null) {
       return INVALID_VERDICT;
     }
-    const labels = stringList(snapshot.labels, LAND_ADOPTION_MAX_LABELS, MAX_TEXT);
-    const paths = stringList(snapshot.changedPaths, LAND_ADOPTION_MAX_PATHS, MAX_PATH_CHARS);
-    const flagsRead = stringList(snapshot.ownerOkFlags, LAND_ADOPTION_MAX_OWNER_OK, MAX_TEXT);
-    const restrictedRead = stringList(snapshotOf(restrictedPaths, isProxy), LAND_ADOPTION_MAX_RESTRICTED_ENTRIES, MAX_PATH_CHARS);
-    const tier = snapshot.declaredTier;
-    const tri = (value: unknown): value is boolean | 'unknown' => typeof value === 'boolean' || value === 'unknown';
-    if (
-      labels === null || paths === null || flagsRead === null || restrictedRead === null ||
-      (tier !== 0 && tier !== 1 && tier !== 2) ||
-      !isText(snapshot.headBranch) || !isText(snapshot.baseBranch) ||
-      !tri(snapshot.isForkPullRequest) || !tri(snapshot.isDraft) || !tri(snapshot.halted) || !tri(snapshot.alreadyAdopted) ||
-      typeof snapshot.receiptHeadLinePresent !== 'boolean' ||
-      !isMember(CARRY_STATES, snapshot.headCarryable) ||
-      !flagsRead.every((flag) => isMember(LAND_OWNER_OK_FLAGS, flag))
-    ) {
-      return INVALID_VERDICT;
-    }
-    const restricted = new Set<string>();
-    for (const entry of restrictedRead) {
-      const normal = normaliseRestricted(entry);
-      if (normal === null) {
-        return INVALID_VERDICT;
-      }
-      restricted.add(normal);
-    }
-    const hit = paths.some((path) => touchesRestricted(path.split('/').filter((part) => part !== '').join('/'), restricted));
-    const reasons = new Set<LandAdoptionRefusalCode>();
-    if (snapshot.isForkPullRequest !== false) reasons.add('fork-pr');
-    for (const code of tierLabelCodes(labels, tier)) reasons.add(code);
-    if (snapshot.headBranch.startsWith(CONDUCTED_BRANCH_PREFIX)) reasons.add('conducted-branch');
-    if (snapshot.isDraft !== false) reasons.add('draft');
-    if (snapshot.baseBranch !== 'main') reasons.add('base-not-main');
-    if (snapshot.halted !== false) reasons.add('halted');
-    if (snapshot.alreadyAdopted !== false) reasons.add('already-adopted');
-    if (tier === 2 && !snapshot.receiptHeadLinePresent) reasons.add('receipt-head-missing');
-    if (hit && !flagsRead.includes('restricted-area')) reasons.add('owner-ok-missing');
-    if (snapshot.headCarryable !== 'reviewed-head' && snapshot.headCarryable !== 'carried') reasons.add('head-not-carryable');
+    const reasons = new Set<LandAdoptionRefusalCode>([...originCodes(parsed), ...stateCodes(parsed)]);
     if (reasons.size === 0) {
       return Object.freeze({ ok: true });
     }
