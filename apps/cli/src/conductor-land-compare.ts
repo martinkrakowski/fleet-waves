@@ -98,7 +98,7 @@ export async function landCompareCommand(
   const adoptions = new LandAdoptionListAdapter({ stateDir: options.stateDir, isProxy });
   const legacy = deps.legacy ?? runtime.execution.legacyTrainState;
   const useCase = new CompareLandShadowUseCase({
-    landingRows: deps.landingRows ?? createEvidenceLandingRows(runtime, options.stateDir, adoptions, { isProxy, now: () => nowIso }),
+    landingRows: deps.landingRows ?? createEvidenceLandingRows(runtime, options.stateDir, adoptions, { isProxy, now: () => new Date().toISOString() }),
     legacy: legacy.readLegacyTrainEvents === undefined ? {} : { readLegacyTrainEvents: legacy.readLegacyTrainEvents.bind(legacy) },
     isProxy,
   });

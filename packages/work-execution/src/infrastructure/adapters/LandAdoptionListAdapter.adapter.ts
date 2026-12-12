@@ -84,8 +84,19 @@ export class LandAdoptionListAdapter implements LandAdoptionListPort {
     if (!state.isDirectory()) return unavailable('store-unreadable');
 
     const prefix = `${repositoryDigest}-`;
-    const names = (await fs.readdir(dir)).filter((name) => name.startsWith(prefix) && !name.endsWith('.lock')).sort();
-    if (names.length > LAND_ADOPTION_LIST_MAX_RECORDS) return unavailable('too-many-records');
+    // Stream the directory and stop as soon as the cap is passed: a huge store is never read in full.
+    const names: string[] = [];
+    const handle = await fs.opendir(dir);
+    try {
+      for await (const entry of handle) {
+        if (!entry.name.startsWith(prefix) || entry.name.endsWith('.lock')) continue;
+        names.push(entry.name);
+        if (names.length > LAND_ADOPTION_LIST_MAX_RECORDS) return unavailable('too-many-records');
+      }
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+    names.sort();
     const records: LandAdoptionRecord[] = [];
     for (const name of names) {
       if (reached()) return unavailable('deadline-exceeded');

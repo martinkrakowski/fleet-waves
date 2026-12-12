@@ -61,8 +61,12 @@ export interface LandRowsDeps extends PremergeCarryDeps {
 
 const unavailable = (reason: string): { readonly outcome: 'unavailable'; readonly reason: string } => ({ outcome: 'unavailable', reason });
 
-/** The first-parent heads from `reviewed` (exclusive) to `final` in order, or a definite or unknown outcome. */
-async function headChain(gitDir: string, reviewed: string, final: string): Promise<LandHeadChain> {
+/**
+ * The head moves from `reviewed` to `final`. A `chain` answer lists the heads in order, FIRST `reviewed`, LAST
+ * `final`, both included (so N links need N + 1 heads, at most four). This is also the contract of the
+ * `readHeadChain` seam: the caller appends nothing.
+ */
+export async function headChain(gitDir: string, reviewed: string, final: string): Promise<LandHeadChain> {
   if (reviewed === final) return { kind: 'no-moves' };
   const walk = await runGit(gitDir, ['rev-list', '--first-parent', `--max-count=${RECEIPT_CARRY_MAX_CHAIN_LINKS + 2}`, final]);
   if (walk === null || !walk.clean || walk.exitCode !== 0) return { kind: 'unknown' };
@@ -70,11 +74,17 @@ async function headChain(gitDir: string, reviewed: string, final: string): Promi
   if (shas.length === 0 || !shas.every((sha) => SHA_40.test(sha)) || shas[0] !== final) return { kind: 'unknown' };
   const at = shas.indexOf(reviewed);
   if (at > 0 && at <= RECEIPT_CARRY_MAX_CHAIN_LINKS) {
+    // shas = [final, ..., reviewed]: the heads after `reviewed` in order are shas[at - 1] .. shas[0] (= final).
     return { kind: 'chain', heads: [reviewed, ...shas.slice(0, at).reverse()] };
   }
   const ancestor = await isAncestor(gitDir, reviewed, final);
   if (ancestor === null) return { kind: 'unknown' };
   return { kind: 'park', reason: ancestor ? 'chain-too-long' : 'head-not-carryable' };
+}
+
+function parkReason(reason: string): LandShadowReason {
+  if (reason === 'chain-too-long') return 'chain-too-long';
+  return reason === 'ci-red' || reason === 'too-many-paths' ? 'other' : 'head-not-carryable';
 }
 
 /** Binds LandShadowLandingRowsPort over the adoption list, the open-PR read and the conductor mirror. */
@@ -113,7 +123,7 @@ export function createEvidenceLandingRows(
           rows.push({ pullRequest: record.pullRequest, oldHeadOid: record.reviewedHeadOid, newHeadOid: pull.headSha, verdict: 'park', reason: chain.reason });
           continue;
         }
-        const heads = [...chain.heads, pull.headSha];
+        const heads = chain.heads;
         const finalCi = await readFinalCi(runtime, pull.headSha, isProxy);
         const links: Record<string, unknown>[] = [];
         for (let index = 0; index + 1 < heads.length; index += 1) {
@@ -126,17 +136,19 @@ export function createEvidenceLandingRows(
           if (!link.ok) return unavailable('carry-evidence-unavailable');
           links.push(link.link);
         }
-        const result = qualifyBaseMergeCarryChain({ links }, isProxy);
-        if (!result.carry && result.reason !== 'chain-too-long' && receiptCarryRefusalIsTransient(result.reason)) {
-          return unavailable('carry-evidence-unavailable');
+        // Each link is qualified on its own: the head chain already makes them consecutive, so a refusal
+        // belongs to the link that failed and an earlier clean link keeps its own decision.
+        const decided: { verdict: 'carry' | 'park'; reason: LandShadowReason }[] = [];
+        for (const link of links) {
+          const result = qualifyBaseMergeCarryChain({ links: [link] }, isProxy);
+          if (!result.carry && result.reason !== 'chain-too-long' && receiptCarryRefusalIsTransient(result.reason)) {
+            return unavailable('carry-evidence-unavailable');
+          }
+          decided.push(result.carry ? { verdict: 'carry', reason: 'none' } : { verdict: 'park', reason: parkReason(result.reason) });
         }
-        const verdict = result.carry ? 'carry' : 'park';
-        const reason: LandShadowReason = result.carry
-          ? 'none'
-          : result.reason === 'chain-too-long' ? 'chain-too-long' : result.reason === 'ci-red' || result.reason === 'too-many-paths' ? 'other' : 'head-not-carryable';
-        for (let index = 0; index + 1 < heads.length; index += 1) {
+        for (const [index, decision] of decided.entries()) {
           rows.push({
-            pullRequest: record.pullRequest, oldHeadOid: heads[index] as string, newHeadOid: heads[index + 1] as string, verdict, reason,
+            pullRequest: record.pullRequest, oldHeadOid: heads[index] as string, newHeadOid: heads[index + 1] as string, ...decision,
           });
         }
       }

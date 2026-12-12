@@ -51,7 +51,7 @@ function makeRuntime(options: { open?: boolean; ci?: string; headFor?: (pr: numb
 function evidenceDeps(overrides: Partial<LandRowsDeps> = {}, bad?: string): LandRowsDeps {
   return {
     now: () => NOW,
-    readHeadChain: async (): Promise<LandHeadChain> => ({ kind: 'chain', heads: [sha(1), sha(2), sha(3)] }),
+    readHeadChain: async (): Promise<LandHeadChain> => ({ kind: 'chain', heads: [sha(1), sha(2), sha(3), sha(4)] }),
     readCarryEvidence: async (request: { reviewedHeadSha: string; newHeadSha: string }) => ({
       ok: true,
       newHeadParents: [request.reviewedHeadSha, sha(900)],
@@ -86,18 +86,22 @@ describe('createEvidenceLandingRows', () => {
     });
   });
 
-  it('emits a park row per link for a definitive refusal (a hand-resolved merge)', async () => {
+  it('attributes a refusal to the failing link only (a hand-resolved merge into the second head)', async () => {
     const { port } = binding([record(101)], makeRuntime(), evidenceDeps({}, sha(3)));
     const result = await port.read(REQUEST);
-    expect(result.outcome === 'found' && result.rows.map((r) => [r.verdict, r.reason])).toEqual([
-      ['park', 'head-not-carryable'], ['park', 'head-not-carryable'], ['park', 'head-not-carryable'],
+    expect(result.outcome === 'found' && result.rows.map((r) => [r.oldHeadOid, r.newHeadOid, r.verdict, r.reason])).toEqual([
+      [sha(1), sha(2), 'carry', 'none'],
+      [sha(2), sha(3), 'park', 'head-not-carryable'],
+      [sha(3), sha(4), 'carry', 'none'],
     ]);
   });
 
-  it('a failed CI at the final head is a park row with reason other', async () => {
+  it('a failed final CI parks only the final link', async () => {
     const { port } = binding([record(101)], makeRuntime({ ci: 'failed' }));
     const result = await port.read(REQUEST);
-    expect(result.outcome === 'found' && result.rows.every((r) => r.verdict === 'park' && r.reason === 'other')).toBe(true);
+    expect(result.outcome === 'found' && result.rows.map((r) => [r.verdict, r.reason])).toEqual([
+      ['carry', 'none'], ['carry', 'none'], ['park', 'other'],
+    ]);
   });
 
   it.each([
