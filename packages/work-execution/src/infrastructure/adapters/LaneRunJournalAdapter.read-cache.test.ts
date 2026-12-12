@@ -5,8 +5,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import { writeBytesAtomically, writeJsonAtomically } from './file-store.js';
-import { StateFileUnreadableError } from './file-store.js';
-import { LaneRunJournalAdapter, resetRunJournalReadCache } from './LaneRunJournalAdapter.adapter.js';
+import { StateFileUnknownVersionError, StateFileUnreadableError, StateFileUnreadableReadOnlyError } from './file-store.js';
+import {
+  LaneRunJournalAdapter,
+  resetRunJournalReadCache,
+  setRunJournalReadCacheTotalBytesForTest,
+} from './LaneRunJournalAdapter.adapter.js';
 import { PassPhaseRecorder } from './PassPhaseRecorder.adapter.js';
 
 let counter = 0;
@@ -254,5 +258,64 @@ describe('LaneRunJournalAdapter read cache (STATUSCOST1b)', () => {
     const readOnly = cached({ readOnly: true });
     expect(await diskReads(() => readOnly.listAll())).toBe(0);
     await expect(readOnly.append(entry(RUN_A))).rejects.toThrow();
+  });
+
+  // Aged 3000-entry file: a pass-like sequence of mixed reads is one disk read with the cache and one per call without.
+  it('turns a pass-like sequence of mixed reads over an aged file into one disk read, with equal results', async () => {
+    await seed(...Array.from({ length: 3000 }, (_unused, index) => entry(index % 2 === 0 ? RUN_A : RUN_B)));
+    const on = cached();
+    const off = new LaneRunJournalAdapter({ stateDir: dir, readCache: false });
+    const sequence = async (adapter: LaneRunJournalAdapter): Promise<unknown[]> => {
+      const out: unknown[] = [];
+      for (let i = 0; i < 20; i += 1) {
+        out.push((await adapter.listForRun(i % 2 === 0 ? RUN_A : RUN_B)).length, (await adapter.listForKey('none')).length);
+      }
+      return out;
+    };
+    let resultOn: unknown[] = [];
+    let resultOff: unknown[] = [];
+    const readsOn = await diskReads(async () => { resultOn = await sequence(on); });
+    const readsOff = await diskReads(async () => { resultOff = await sequence(off); });
+    expect([readsOn, readsOff]).toEqual([1, 40]);
+    expect(resultOn).toEqual(resultOff);
+  });
+
+  it('evicts the oldest snapshot when the total source-byte bound is exceeded', async () => {
+    const paths: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const d = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-run-journal-cache-big-'));
+      paths.push(d);
+      await writeJsonAtomically(path.join(d, 'run-journal.json'), [entry(RUN_A), entry(RUN_B)]);
+    }
+    try {
+      const size = (await fs.stat(path.join(paths[0] as string, 'run-journal.json'))).size;
+      setRunJournalReadCacheTotalBytesForTest(size * 2 + 1);
+      for (const d of paths) {
+        await new LaneRunJournalAdapter({ stateDir: d, nowMs: LATER }).listAll();
+      }
+      const first = await diskReads(async () => { await new LaneRunJournalAdapter({ stateDir: paths[0] as string, nowMs: LATER }).listAll(); });
+      const last = await diskReads(async () => { await new LaneRunJournalAdapter({ stateDir: paths[2] as string, nowMs: LATER }).listAll(); });
+      expect([first, last]).toEqual([1, 0]);
+    } finally {
+      await Promise.all(paths.map((d) => fs.rm(d, { recursive: true, force: true })));
+    }
+  });
+
+  it('does not cache an unknown-version file, and recovers when it is replaced', async () => {
+    await fs.writeFile(file, JSON.stringify([{ ...entry(RUN_A), schemaVersion: 99 }]), { mode: 0o600 });
+    const adapter = cached();
+    await expect(adapter.listAll()).rejects.toBeInstanceOf(StateFileUnknownVersionError);
+    await expect(adapter.listAll()).rejects.toBeInstanceOf(StateFileUnknownVersionError);
+    await seed(entry(RUN_A));
+    expect(await adapter.listAll()).toHaveLength(1);
+  });
+
+  it('does not cache an unreadable file for a read-only adapter', async () => {
+    await fs.writeFile(file, 'not json', { mode: 0o600 });
+    const readOnly = cached({ readOnly: true });
+    await expect(readOnly.listAll()).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    await expect(readOnly.listAll()).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    await seed(entry(RUN_A));
+    expect(await readOnly.listAll()).toHaveLength(1);
   });
 });

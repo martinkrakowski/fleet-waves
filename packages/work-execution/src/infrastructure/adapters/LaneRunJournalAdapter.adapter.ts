@@ -107,18 +107,24 @@ const OTHER_STORE_FILE_NAMES = [
  * an atomic rename (new inode) or changes ctime, so a changed file is never served from a stale
  * snapshot; dropping the snapshot after this adapter's own append is only a courtesy. A file that is
  * not a regular file, is a symlink, is over the size cap, or was changed too recently to be trusted
- * (racy window of 100 ms, longer than any local filesystem timestamp tick, on max(mtime, ctime), and never when either is ahead of the clock) is not retained.
+ * (racy window of 100 ms, ext4/xfs/btrfs kernel tick (10 ms or less), on max(mtime, ctime), and never when either is ahead of the clock) is not retained.
  * Local filesystems only.
  */
 const READ_CACHE_MAX_ENTRIES = 4;
 const READ_CACHE_MAX_FILE_BYTES = 64 * 1024 * 1024;
-const READ_CACHE_MAX_TOTAL_BYTES = 96 * 1024 * 1024;
+let readCacheMaxTotalBytes = 96 * 1024 * 1024;
 const READ_CACHE_RACY_WINDOW_MS = 100;
 
 interface ReadCacheSnapshot {
   readonly identity: string;
   readonly bytes: number;
   readonly entries: readonly LaneRunJournalEntryRecord[];
+}
+
+/** What one cached read actually consumed: the byte count, and whether the file grew past its stat. */
+interface ReadProbe {
+  bytes: number;
+  grew: boolean;
 }
 
 interface ReadCacheInflight {
@@ -131,10 +137,16 @@ interface ReadCacheInflight {
 const readCacheSnapshots = new Map<string, ReadCacheSnapshot>();
 const readCacheInflight = new Map<string, ReadCacheInflight>();
 
-/** Test-only: forget every retained snapshot and shared in-flight read. */
+/** Test-only: forget every retained snapshot and shared in-flight read, and restore the default total bound. */
 export function resetRunJournalReadCache(): void {
+  readCacheMaxTotalBytes = 96 * 1024 * 1024;
   readCacheSnapshots.clear();
   readCacheInflight.clear();
+}
+
+/** Test-only: lower the total source-byte bound (restored by `resetRunJournalReadCache`). */
+export function setRunJournalReadCacheTotalBytesForTest(bytes: number): void {
+  readCacheMaxTotalBytes = bytes;
 }
 
 function dropRunJournalReadSnapshot(target: string): void {
@@ -156,7 +168,7 @@ function retainReadSnapshot(key: string, snapshot: ReadCacheSnapshot): void {
     total += held.bytes;
   }
   for (const oldest of readCacheSnapshots.keys()) {
-    if (readCacheSnapshots.size <= READ_CACHE_MAX_ENTRIES && total <= READ_CACHE_MAX_TOTAL_BYTES) {
+    if (readCacheSnapshots.size <= READ_CACHE_MAX_ENTRIES && total <= readCacheMaxTotalBytes) {
       break;
     }
     if (oldest === key) {
@@ -507,12 +519,14 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       const clockMs = (this.options?.nowMs ?? Date.now)();
       const newestMs = Number((stat.mtimeNs > stat.ctimeNs ? stat.mtimeNs : stat.ctimeNs) / 1_000_000n);
       const trusted = newestMs <= clockMs && clockMs - newestMs >= READ_CACHE_RACY_WINDOW_MS;
-      const promise = this.readEntriesFromDisk(target, handle).then((records) => {
-        if (!trusted) {
+      const probe: ReadProbe = { bytes: 0, grew: false };
+      const promise = this.readEntriesFromDisk(target, handle, { expectedSize: Number(stat.size), probe }).then((records) => {
+        // A writer that grew the file after the stat: the identity no longer describes these bytes.
+        if (!trusted || probe.grew || probe.bytes > READ_CACHE_MAX_FILE_BYTES) {
           return records;
         }
         const entries = freezeEntries(records);
-        retainReadSnapshot(key, { identity, bytes: Number(stat.size), entries });
+        retainReadSnapshot(key, { identity, bytes: probe.bytes, entries });
         return entries;
       });
       const inflight: ReadCacheInflight = { identity, readOnly, promise };
@@ -543,12 +557,35 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
   private async readEntriesFromDisk(
     target: string,
     handle?: Awaited<ReturnType<typeof fs.open>>,
+    bound?: { readonly expectedSize: number; readonly probe: ReadProbe },
   ): Promise<LaneRunJournalEntryRecord[]> {
     const finishRead = noteStateRead('run-journal');
     try {
       let buffer: Buffer;
       try {
-        buffer = handle === undefined ? await fs.readFile(target) : await handle.readFile();
+        if (handle === undefined) {
+          buffer = await fs.readFile(target);
+        } else if (bound === undefined) {
+          buffer = await handle.readFile();
+        } else {
+          // At most the stat'd size plus one byte; one byte more means the file grew since the stat.
+          const head = Buffer.alloc(bound.expectedSize + 1);
+          let filled = 0;
+          while (filled < head.length) {
+            const { bytesRead } = await handle.read(head, filled, head.length - filled, filled);
+            if (bytesRead === 0) {
+              break;
+            }
+            filled += bytesRead;
+          }
+          if (filled > bound.expectedSize) {
+            bound.probe.grew = true;
+            buffer = await handle.readFile();
+          } else {
+            buffer = head.subarray(0, filled);
+          }
+          bound.probe.bytes = buffer.length;
+        }
       } catch (error: unknown) {
         if (
           typeof error === 'object' &&
