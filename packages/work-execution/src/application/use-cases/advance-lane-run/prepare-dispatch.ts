@@ -266,10 +266,13 @@ function isUnsetVariant(value: string | null | undefined): boolean {
   return trimmed === '' || trimmed === 'default';
 }
 
-export function fixSeatForDispatch(
+/**
+ * RSTPARK1c: the manifest-independent half of the fix-seat check. A fix attempt's selection must
+ * be a fix seat that is the frozen plan's fix seat at its index; nothing here reads the manifest.
+ */
+function fixSeatPlanCheck(
   latest: AttemptRecord,
-  manifest: Record<string, unknown> | null,
-): FixSeatForDispatch {
+): { readonly kind: 'none' } | { readonly kind: 'seat'; readonly seat: AttemptSeatSelectionRecord } | { readonly kind: 'refused'; readonly detail: 'seat-not-in-plan' } {
   const selection = latest.seatSelection ?? null;
   if (latest.kind !== 'fix' || selection === null) {
     return { kind: 'none' };
@@ -296,6 +299,18 @@ export function fixSeatForDispatch(
   ) {
     return { kind: 'refused', detail: 'seat-not-in-plan' };
   }
+  return { kind: 'seat', seat: selection };
+}
+
+export function fixSeatForDispatch(
+  latest: AttemptRecord,
+  manifest: Record<string, unknown> | null,
+): FixSeatForDispatch {
+  const planned = fixSeatPlanCheck(latest);
+  if (planned.kind !== 'seat') {
+    return planned;
+  }
+  const selection = planned.seat;
   // The override carries model, agent and variant only: the frozen
   // assignment's tool is the one dispatched, and an unset override field
   // inherits the assignment's value. A seat whose variant is unset while the
@@ -752,7 +767,14 @@ export async function performDispatch(ctx: AdvanceStepContext,
   // than the frozen assignment's, or an agent left unset where the assignment
   // sets one) never dispatches: it refuses and parks with a fixed detail,
   // never a guessed or inherited seat field.
-  const fixSeat = escalationGuardedSeat(ctx, record, facts, latest, fixSeatForDispatch(latest, manifest));
+  // RSTPARK1c: while the manifest is unreadable its seat tool is unknown, so the whole pass uses
+  // the plan-only seat (the manifest-dependent expressibility check cannot be answered). Nothing
+  // dispatches then (inputs are unreadable); the wait below applies to a fix attempt on any seat
+  // tool, and the park after the budget is `dispatch-inputs-unreadable`, never `seat-not-expressible`.
+  const fixSeat = escalationGuardedSeat(
+    ctx, record, facts, latest,
+    classified.kind === 'manifest-unreadable' ? fixSeatPlanCheck(latest) : fixSeatForDispatch(latest, manifest),
+  );
   // RSTPARK1a: a read that threw or returned null (an ssh exit 255 does) is
   // transient. Wait up to FROZEN_MANIFEST_UNREADABLE_MAX_RETRIES passes,
   // counted in the execution journal, before the park below. The wait returns
