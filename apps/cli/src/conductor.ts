@@ -97,7 +97,11 @@ import {
 } from './conductor-orchestrator.js';
 import { openChangeWakeReader, resolveWakeConfig, type ChangeWakeReader } from './conductor-wake.js';
 import { premergeCommand } from './conductor-premerge-attest.js';
-import { releaseDueCommand } from './conductor-release-due.js';
+import {
+  conductorSubcommandHelpText,
+  conductorSubcommandUsageLines,
+  findConductorSubcommand,
+} from './conductor-subcommands.js';
 import { ArchiveBundleGate, runArchiveBundle } from './conductor-archive-bundle.js';
 import {
   WORKTREE_GC_DEADLINE_MS,
@@ -176,12 +180,9 @@ export const CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor worktrees bundle
        fleet-v2 conductor worktrees orphans [--apply]
        fleet-v2 conductor premerge attest --run <runId> [--yes]
-       fleet-v2 conductor release-due [--checkout <abs>] [--min-interval-minutes <n>]
+${conductorSubcommandUsageLines()}
 
-conductor release-due is read-only: it prints one JSON document, exits 0 when a
-release is due, 1 when it is not due and 2 on a usage error, and never
-releases, restarts or writes a lock. It never fetches; fetch origin/main in
-the checkout first.
+${conductorSubcommandHelpText()}
 
 conductor status --stalled lists the runs held longer than
 policy.daemon.stallAfterMinutes (default 30), oldest first: a parked row is
@@ -3574,9 +3575,10 @@ export async function conductorCommand(
   if (subcommand === 'premerge') {
     return await premergeCommand(argv.slice(1), io, runtime, options);
   }
-  // Release-due validates its own arguments and is read-only.
-  if (subcommand === 'release-due') {
-    return await releaseDueCommand(argv.slice(1), io, runtime, options);
+  // Table-driven subcommands validate their own arguments (see conductor-subcommands.ts).
+  const tableEntry = findConductorSubcommand(subcommand);
+  if (tableEntry !== undefined) {
+    return await tableEntry.run(argv.slice(1), io, runtime, options);
   }
   if (conductorHelpRequested(subcommand, argv)) {
     io.stdout(`${CONDUCTOR_HELP}\n`);
