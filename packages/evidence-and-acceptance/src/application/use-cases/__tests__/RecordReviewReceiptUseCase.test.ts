@@ -553,7 +553,7 @@ describe('RecordReviewReceiptUseCase finding anchors', () => {
     return { result, saves };
   }
 
-  it.each([null, '', '   ', '/etc/x', '../x', 'a/../x', './a', 'a//b', 'a\\b', 'C:/x', 'a\u0000b', ' a/b', 'x'.repeat(501), 7])(
+  it.each([null, '', '   ', '/etc/x', '../x', 'a/../x', './a', 'a//b', 'a\\b', 'C:/x', 'a\u0000b', 'a/\u0085/b.ts', 'a\u009fb.ts', ' a/b', 'x'.repeat(501), 7])(
     'refuses a blocker or major finding whose filePath is %j',
     async (filePath) => {
       for (const severity of ['blocker', 'major', 'unknown-level']) {
@@ -561,6 +561,9 @@ describe('RecordReviewReceiptUseCase finding anchors', () => {
         expect(result.outcome).toBe('rejected');
         expect(saves).toBe(0);
         if (result.outcome === 'rejected') {
+          expect(result.reason).toBe(
+            'Review receipt has a blocker or major finding that does not cite a repository-relative file',
+          );
           expect(result.reason).not.toContain('f1');
           expect(result.reason).not.toContain('SUMMARY-TEXT');
           expect(result.reason).not.toContain('etc/x');
@@ -568,6 +571,11 @@ describe('RecordReviewReceiptUseCase finding anchors', () => {
       }
     },
   );
+
+  it('accepts a path of exactly 500 characters', async () => {
+    const { result } = await record([finding({ severity: 'blocker', filePath: 'x'.repeat(500) })]);
+    expect(result.outcome).toBe('recorded');
+  });
 
   it('records minor and nit findings without an anchor, and anchored blockers', async () => {
     for (const findings of [

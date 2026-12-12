@@ -302,7 +302,7 @@ function isRepoRelativePath(path: unknown): boolean {
     return false;
   }
   // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(path)) {
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(path)) {
     return false;
   }
   return path.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..');
