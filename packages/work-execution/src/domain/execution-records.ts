@@ -130,7 +130,8 @@ export interface WorkOrderRecord {
   readonly pullRequestTitle?: string;
   /**
    * Set only when an operator closed the work order `merged` against a verified
-   * pull request that no run of this work order carried. Absent on every other record.
+   * pull request the forge confirms. Absent unless the operator supplied a reference; it may
+   * also accompany a close where a run had merged.
    */
   readonly mergeEvidence?: WorkOrderMergeEvidence;
 }

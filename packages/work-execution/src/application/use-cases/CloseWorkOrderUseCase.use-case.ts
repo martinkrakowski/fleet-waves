@@ -14,7 +14,7 @@ import type { WorkOrderStateValue } from '../../domain/value-objects/WorkOrderSt
 import { CAPACITY_RELEASE_STATES } from '../../domain/value-objects/AttemptState.vo.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
-import type { ForgeReadPort } from '../ports/out/ForgeReadPort.out-port.js';
+import type { ForgeReadPort, PullRequestSnapshot } from '../ports/out/ForgeReadPort.out-port.js';
 import type {
   CloseWorkOrderRefusal,
 } from '../ports/in/CloseWorkOrderPort.in-port.js';
@@ -259,103 +259,30 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
    */
   private async verifyPullRequest(deps: CloseWorkOrderDependencies,
     workOrder: WorkOrderRecord,
-    reference: { readonly number: number; readonly sha: string },
+    reference: PullRequestReference,
   ): Promise<WorkOrderMergeEvidence | CloseWorkOrderRefusal> {
     const repository = parseForgeRepositoryCoordinates(workOrder.repository);
     if (repository === null || deps.forgeRead === undefined) {
       return 'pr-unverifiable';
     }
-    let read;
-    try {
-      read = await deps.forgeRead.readPullRequest({ ref: { kind: 'number', number: reference.number }, repository });
-    } catch {
-      return 'pr-unverifiable';
+    const pr = await readSnapshot(deps.forgeRead, repository, reference.number);
+    if (typeof pr === 'string') {
+      return pr;
     }
-    if (read.outcome !== 'found') {
-      return 'pr-unverifiable';
-    }
-    const pr = read.pullRequest;
-    if (pr.number !== reference.number || pr.isCrossRepository !== false) {
-      return 'pr-not-bound';
-    }
-    if (pr.state !== 'merged') {
-      return 'pr-not-merged';
-    }
-    if (pr.mergeCommitSha === null || pr.mergeCommitSha === undefined) {
-      return 'pr-unverifiable';
-    }
-    if (pr.mergeCommitSha.toLowerCase() !== reference.sha) {
-      return 'pr-sha-mismatch';
-    }
-    const mergedAt = pr.mergedAtIso === null ? Number.NaN : Date.parse(pr.mergedAtIso);
-    const createdAt = Date.parse(workOrder.createdAtIso);
-    if (Number.isNaN(mergedAt) || Number.isNaN(createdAt)) {
-      return 'pr-unverifiable';
-    }
-    if (pr.baseRef !== resolveWorkOrderBaseBranch(workOrder) || mergedAt < createdAt) {
-      return 'pr-not-bound';
+    const snapshotRefusal = snapshotRefusalFor(pr, workOrder, reference);
+    if (snapshotRefusal !== null) {
+      return snapshotRefusal;
     }
     const repositoryKey = `${repository.owner}/${repository.repo}`.toLowerCase();
-    let ownRuns: readonly LaneRunRecord[];
-    const bound = new Set<number>();
-    try {
-      const runs = await deps.runRepo.list();
-      // Run records carry no repository, so a run of another work order in another repository that
-      // used the same number also refuses here (a false refusal in multi-repository installations).
-      if (runs.some((run) => run.workOrderId !== workOrder.id && run.prNumber === reference.number)) {
-        return 'pr-not-bound';
-      }
-      ownRuns = runs.filter((run) => run.workOrderId === workOrder.id);
-      for (const run of ownRuns) {
-        if (typeof run.prNumber === 'number') bound.add(run.prNumber);
-      }
-      if (deps.attemptJournal === undefined || deps.workOrderRepo.listWorkOrdersByProject === undefined) {
-        return 'pr-unverifiable';
-      }
-      for (const attempt of await deps.attemptRepo.listAttemptsByWorkOrder(workOrder.id)) {
-        for (const entry of await deps.attemptJournal.listJournalEntriesForAttempt(attempt.id)) {
-          if (entry.workOrderId !== workOrder.id || entry.pullRequest === undefined) continue;
-          const named = parseForgeRepositoryCoordinates(entry.pullRequest.repository);
-          if (named !== null && `${named.owner}/${named.repo}`.toLowerCase() === repositoryKey) {
-            bound.add(entry.pullRequest.number);
-          }
-        }
-      }
-      for (const other of await deps.workOrderRepo.listWorkOrdersByProject()) {
-        const claimed = other.mergeEvidence;
-        if (other.id !== workOrder.id && claimed !== undefined
-          && claimed.pullRequestNumber === reference.number
-          && claimed.repository.toLowerCase() === repositoryKey) {
-          return 'pr-not-bound';
-        }
-      }
-    } catch {
-      return 'pr-unverifiable';
+    const bindings = await readBindings(deps, workOrder, reference.number, repositoryKey);
+    if (typeof bindings === 'string') {
+      return bindings;
     }
-    if (ownRuns.length > 0 || bound.size > 0) {
-      const linked = bound.has(reference.number) || ownRuns.some((run) => run.branchName !== undefined && run.branchName === pr.headRef);
-      if (!linked) {
-        return 'pr-not-bound';
-      }
-    } else {
-      // Nothing carried this work order to a pull request: the changed files must sit inside what it owns.
-      if (deps.forgeRead.readPullRequestChangedFiles === undefined) {
-        return 'pr-unverifiable';
-      }
-      let files;
-      try {
-        files = await deps.forgeRead.readPullRequestChangedFiles({ pullRequestNumber: reference.number, repository });
-      } catch {
-        return 'pr-unverifiable';
-      }
-      if (files.outcome !== 'found') {
-        return 'pr-unverifiable';
-      }
-      const inside = (path: string): boolean =>
-        workOrder.ownedPaths.some((owned) => path === owned || path.startsWith(`${owned}/`));
-      if (files.files.length === 0 || !files.files.every(inside)) {
-        return 'pr-not-bound';
-      }
+    const linkRefusal = bindings.ownRuns.length > 0 || bindings.bound.size > 0
+      ? linkageRefusalFor(bindings, pr.headRef, reference.number)
+      : await changedFilesRefusalFor(deps.forgeRead, repository, workOrder, reference.number);
+    if (linkRefusal !== null) {
+      return linkRefusal;
     }
     return {
       pullRequestNumber: reference.number,
@@ -364,6 +291,122 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
       source: 'operator-pr-reference',
     };
   }
+}
+
+type PullRequestReference = { readonly number: number; readonly sha: string };
+type ForgeCoordinates = { readonly owner: string; readonly repo: string };
+type ForgeReader = NonNullable<CloseWorkOrderDependencies['forgeRead']>;
+
+async function readSnapshot(forgeRead: ForgeReader, repository: ForgeCoordinates, number: number):
+  Promise<PullRequestSnapshot | CloseWorkOrderRefusal> {
+  try {
+    const read = await forgeRead.readPullRequest({ ref: { kind: 'number', number }, repository });
+    return read.outcome === 'found' ? read.pullRequest : 'pr-unverifiable';
+  } catch {
+    return 'pr-unverifiable';
+  }
+}
+
+/** The checks on the forge's own answer: same pull request, same repository, merged at the stated commit onto the base, after registration. */
+function snapshotRefusalFor(pr: PullRequestSnapshot, workOrder: WorkOrderRecord, reference: PullRequestReference):
+  CloseWorkOrderRefusal | null {
+  if (pr.number !== reference.number || pr.isCrossRepository !== false) {
+    return 'pr-not-bound';
+  }
+  if (pr.state !== 'merged') {
+    return 'pr-not-merged';
+  }
+  if (pr.mergeCommitSha === null || pr.mergeCommitSha === undefined) {
+    return 'pr-unverifiable';
+  }
+  if (pr.mergeCommitSha.toLowerCase() !== reference.sha) {
+    return 'pr-sha-mismatch';
+  }
+  const mergedAt = pr.mergedAtIso === null ? Number.NaN : Date.parse(pr.mergedAtIso);
+  const createdAt = Date.parse(workOrder.createdAtIso);
+  if (Number.isNaN(mergedAt) || Number.isNaN(createdAt)) {
+    return 'pr-unverifiable';
+  }
+  return pr.baseRef !== resolveWorkOrderBaseBranch(workOrder) || mergedAt < createdAt ? 'pr-not-bound' : null;
+}
+
+interface PullRequestBindings {
+  readonly ownRuns: readonly LaneRunRecord[];
+  readonly bound: ReadonlySet<number>;
+}
+
+/** What else claims the number, and which numbers this work order's runs and attempts carry. Unreadable is `pr-unverifiable`. */
+async function readBindings(deps: CloseWorkOrderDependencies,
+  workOrder: WorkOrderRecord,
+  number: number,
+  repositoryKey: string,
+): Promise<PullRequestBindings | CloseWorkOrderRefusal> {
+  if (deps.attemptJournal === undefined || deps.workOrderRepo.listWorkOrdersByProject === undefined) {
+    return 'pr-unverifiable';
+  }
+  try {
+    const runs = await deps.runRepo.list();
+    // Run records carry no repository, so a run of another work order in another repository that
+    // used the same number also refuses here (a false refusal in multi-repository installations).
+    if (runs.some((run) => run.workOrderId !== workOrder.id && run.prNumber === number)) {
+      return 'pr-not-bound';
+    }
+    for (const other of await deps.workOrderRepo.listWorkOrdersByProject()) {
+      const claimed = other.mergeEvidence;
+      if (other.id !== workOrder.id && claimed?.pullRequestNumber === number
+        && claimed.repository.toLowerCase() === repositoryKey) {
+        return 'pr-not-bound';
+      }
+    }
+    const ownRuns = runs.filter((run) => run.workOrderId === workOrder.id);
+    const bound = new Set<number>();
+    for (const run of ownRuns) {
+      if (typeof run.prNumber === 'number') bound.add(run.prNumber);
+    }
+    for (const attempt of await deps.attemptRepo.listAttemptsByWorkOrder(workOrder.id)) {
+      for (const entry of await deps.attemptJournal.listJournalEntriesForAttempt(attempt.id)) {
+        const named = entry.workOrderId === workOrder.id && entry.pullRequest !== undefined
+          ? parseForgeRepositoryCoordinates(entry.pullRequest.repository)
+          : null;
+        if (named !== null && entry.pullRequest !== undefined
+          && `${named.owner}/${named.repo}`.toLowerCase() === repositoryKey) {
+          bound.add(entry.pullRequest.number);
+        }
+      }
+    }
+    return { ownRuns, bound };
+  } catch {
+    return 'pr-unverifiable';
+  }
+}
+
+function linkageRefusalFor(bindings: PullRequestBindings, headRef: string, number: number): CloseWorkOrderRefusal | null {
+  const linked = bindings.bound.has(number)
+    || bindings.ownRuns.some((run) => run.branchName !== undefined && run.branchName === headRef);
+  return linked ? null : 'pr-not-bound';
+}
+
+/** With nothing carrying the work order to a pull request, the changed files must sit inside what it owns. */
+async function changedFilesRefusalFor(forgeRead: ForgeReader,
+  repository: ForgeCoordinates,
+  workOrder: WorkOrderRecord,
+  number: number,
+): Promise<CloseWorkOrderRefusal | null> {
+  if (forgeRead.readPullRequestChangedFiles === undefined) {
+    return 'pr-unverifiable';
+  }
+  let files;
+  try {
+    files = await forgeRead.readPullRequestChangedFiles({ pullRequestNumber: number, repository });
+  } catch {
+    return 'pr-unverifiable';
+  }
+  if (files.outcome !== 'found') {
+    return 'pr-unverifiable';
+  }
+  const inside = (path: string): boolean =>
+    workOrder.ownedPaths.some((owned) => path === owned || path.startsWith(`${owned}/`));
+  return files.files.length > 0 && files.files.every(inside) ? null : 'pr-not-bound';
 }
 
 /** An absent `nowIso` falls back to the clock; a present one must be a non-blank ISO timestamp. */
