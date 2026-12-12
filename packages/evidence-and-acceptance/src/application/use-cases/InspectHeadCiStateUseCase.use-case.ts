@@ -58,21 +58,21 @@ function mapReadStatus(status: ForgeCheckStatus): InspectHeadCiStateResult {
   };
 }
 
-function ownValue(source: object, key: string): { readonly present: boolean; readonly value?: unknown } {
+/** One property read that never throws: a throwing getter or trap reads as absent. */
+function safeRead(source: object, key: string): { readonly present: boolean; readonly value?: unknown } {
   try {
-    const descriptor = Object.getOwnPropertyDescriptor(source, key);
-    if (descriptor === undefined || !('value' in descriptor)) {
+    if (!Object.prototype.hasOwnProperty.call(source, key)) {
       return { present: false };
     }
-    return { present: true, value: descriptor.value };
+    return { present: true, value: (source as Record<string, unknown>)[key] };
   } catch {
     return { present: false };
   }
 }
 
-/** A dense array of non-empty strings, read through own data descriptors; anything else is omitted. */
+/** A dense array of non-empty strings; anything else (a hole, a throwing element, a non-array) is omitted. */
 function readNonRequiredFailingChecks(status: ForgeCheckStatus): readonly string[] | undefined {
-  const field = ownValue(status, 'nonRequiredFailingChecks');
+  const field = safeRead(status, 'nonRequiredFailingChecks');
   if (!field.present || !Array.isArray(field.value)) {
     return undefined;
   }
@@ -80,7 +80,7 @@ function readNonRequiredFailingChecks(status: ForgeCheckStatus): readonly string
   try {
     const length = field.value.length;
     for (let index = 0; index < length; index += 1) {
-      const entry = ownValue(field.value, String(index));
+      const entry = safeRead(field.value, String(index));
       if (!entry.present || typeof entry.value !== 'string' || entry.value === '') {
         return undefined;
       }
@@ -93,26 +93,22 @@ function readNonRequiredFailingChecks(status: ForgeCheckStatus): readonly string
 }
 
 function readContextsStatus(status: ForgeCheckStatus): ForgeCheckStatus['requiredContextsStatus'] {
-  const field = ownValue(status, 'requiredContextsStatus');
+  const field = safeRead(status, 'requiredContextsStatus');
   return field.present && REQUIRED_CONTEXTS_STATUSES.some((known) => known === field.value)
     ? (field.value as ForgeCheckStatus['requiredContextsStatus'])
     : undefined;
 }
 
 /**
- * The request's `requiredContexts` when present as an own data property. A throwing getter is
- * `unreadable` (forwarded as the shared marker, which the adapter reports as `unreadable` so every failing
- * check blocks).
+ * The request's `requiredContexts` when it is an own property. A read that throws is forwarded as the
+ * shared unreadable marker, which the adapter reports as `unreadable` so every failing check blocks.
  */
 function readRequiredContexts(request: object): { readonly forward: boolean; readonly value?: unknown } {
+  if (!Object.prototype.hasOwnProperty.call(request, 'requiredContexts')) {
+    return { forward: false };
+  }
   try {
-    const descriptor = Object.getOwnPropertyDescriptor(request, 'requiredContexts');
-    if (descriptor === undefined) {
-      return { forward: false };
-    }
-    return 'value' in descriptor
-      ? { forward: true, value: descriptor.value }
-      : { forward: true, value: UNREADABLE_REQUIRED_CONTEXTS };
+    return { forward: true, value: (request as Record<string, unknown>).requiredContexts };
   } catch {
     return { forward: true, value: UNREADABLE_REQUIRED_CONTEXTS };
   }
@@ -126,7 +122,7 @@ export class InspectHeadCiStateUseCase implements InspectHeadCiStatePort {
     let contexts: { readonly forward: boolean; readonly value?: unknown } = { forward: false };
     try {
       candidateHeadSha =
-        request === null || typeof request !== 'object' ? undefined : ownValue(request, 'candidateHeadSha').value;
+        request === null || typeof request !== 'object' ? undefined : safeRead(request, 'candidateHeadSha').value;
       contexts = request === null || typeof request !== 'object' ? contexts : readRequiredContexts(request);
     } catch {
       candidateHeadSha = undefined;
