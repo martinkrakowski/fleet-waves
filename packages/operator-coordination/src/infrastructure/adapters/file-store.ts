@@ -3,7 +3,7 @@ import { constants as fsConstants, promises as fs } from 'node:fs';
 import { hostname, uptime } from 'node:os';
 import * as path from 'node:path';
 
-// --- file lock: copy-parity section begins (kept identical across the four file-store copies) ---
+// --- file lock: copy-parity section begins (kept identical across the seven file-store copies) ---
 /** Why a lock was not taken, or why a takeover happened. */
 export type FileLockRefusalReason =
   | 'live-holder'
@@ -70,8 +70,6 @@ export class FileLockTimeoutError extends Error {
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
-
-let quarantineCounter = 0;
 
 async function readLockHolderInfo(
   lockPath: string,
@@ -278,18 +276,23 @@ async function reportTakeover(info: LockTakeoverInfo, context: TakeoverContext):
     return;
   }
   const logPath = `${info.lockPath}.takeovers.jsonl`;
+  let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
   try {
-    const size = await fs.stat(logPath).then(
-      (stat) => stat.size,
-      () => 0,
+    // One descriptor: a symlink is refused (O_NOFOLLOW), and the mode and size are judged on the
+    // opened file itself, never on a path that could change between a check and the write.
+    handle = await fs.open(
+      logPath,
+      fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW,
+      0o600,
     );
-    if (size >= TAKEOVER_LOG_MAX_BYTES) return;
-    await fs.appendFile(logPath, `${JSON.stringify({ ...info, atMs: Date.now() })}\n`, {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size >= TAKEOVER_LOG_MAX_BYTES) return;
+    await handle.chmod(0o600);
+    await handle.write(`${JSON.stringify({ ...info, atMs: Date.now() })}\n`, null, 'utf8');
   } catch {
     // The record is best effort; the takeover itself already happened.
+  } finally {
+    await handle?.close().catch(() => undefined);
   }
 }
 
@@ -486,6 +489,8 @@ export async function withFileLock<T>(
   }
 }
 // --- file lock: copy-parity section ends ---
+
+let quarantineCounter = 0;
 
 const TEMP_OPEN_ATTEMPTS = 8;
 
