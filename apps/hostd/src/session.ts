@@ -48,6 +48,11 @@ interface Encoded {
 const DEFAULT_MAX_IN_FLIGHT = 16;
 const PROBE_VERB = 'host.probe';
 
+// Sessions without an explicit hostState share this one state for the whole
+// process, so the highest accepted write epoch survives across sessions even
+// when a caller does not thread the state through itself.
+const processHostState = { highestEpoch: -1 };
+
 function encodeResponse(id: string, outcome: Outcome, result?: JsonObject): Encoded | undefined {
   try {
     const frame = outcome === 'ok' ? { v: 1, id, ok: true, result } : { v: 1, id, ok: false, error: { code: outcome } };
@@ -64,7 +69,7 @@ export async function runSession(options: SessionOptions): Promise<0 | 1> {
   const transport =
     'transport' in options ? options.transport : createStdioTransport({ input: options.input, output: options.output });
   const maxInFlight = options.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT;
-  const hostState = options.hostState ?? { highestEpoch: -1 };
+  const hostState = options.hostState ?? processHostState;
   const inFlight = new Set<string>();
   const tasks = new Set<Promise<void>>();
   const verbs = [...handlers.keys()].filter((verb) => VERB_REGISTRY.has(verb));

@@ -150,15 +150,38 @@ function hasErrorCode(error: unknown, code: string): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && (error as { code?: unknown }).code === code;
 }
 
+/** True while a process group led by `pid` still has at least one member. */
+function groupHasMember(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    // Any error other than ESRCH leaves the group's existence unknown, so it
+    // is treated as present rather than as gone.
+    return !hasErrorCode(error, 'ESRCH');
+  }
+}
+
 function expireOverdueJob(jobDir: string, meta: GateMeta): VerbHandlerOutcome {
   const pidRead = parsePid(jobDir);
-  if (!pidRead.ok) return refuseInternal();
-  if (pidRead.pid !== null && isAlive(pidRead.pid, jobDir)) {
+  // A wrapper that has not published its pid yet may still be about to start
+  // the job, so the poll refuses instead of reporting TIMEOUT.
+  if (!pidRead.ok || pidRead.pid === null) return refuseInternal();
+  const pid = pidRead.pid;
+  if (isAlive(pid, jobDir)) {
     try {
-      process.kill(-pidRead.pid, 'SIGKILL');
+      process.kill(-pid, 'SIGKILL');
     } catch (error) {
+      // ESRCH means the whole group is already gone.
       if (!hasErrorCode(error, 'ESRCH')) return refuseInternal();
     }
+  } else if (groupHasMember(pid)) {
+    // The recorded leader is gone but its group still has a member: the leader
+    // may have exited while descendants remain, or its pid may have been
+    // reused. The two cannot be told apart here, so the poll refuses rather
+    // than signalling an unverified group or reporting TIMEOUT while work may
+    // still be running.
+    return refuseInternal();
   }
   try {
     writeFileSync(`${jobDir}/timed-out`, '', { flag: 'wx', mode: 0o600 });
@@ -171,8 +194,10 @@ function expireOverdueJob(jobDir: string, meta: GateMeta): VerbHandlerOutcome {
 /**
  * `gate.poll`: one job's state from its state directory. A poll past the
  * deadline kills the verified process group and writes `timed-out`, while still
- * returning the stored `mac` unchanged. The key is never read because it is
- * never present on this host.
+ * returning the stored `mac` unchanged. When the job's process state cannot be
+ * verified — no published pid, or a dead leader whose group still has members —
+ * the poll refuses as `internal` without writing the marker, so a later poll
+ * retries. The key is never read because it is never present on this host.
  */
 export function createGatePollHandler(options: GateReadOptions): { handle(args: unknown): Promise<VerbHandlerOutcome> } {
   return {

@@ -115,17 +115,37 @@ describe('gate.poll past the deadline', () => {
     }
   });
 
-  it('a poll past the deadline with no live process writes timed-out and reads TIMEOUT', async () => {
+  it('a poll past the deadline with no published pid returns internal and writes no marker', async () => {
     const missing = makeJob(4, PAST);
-    expect(stateOf(await handler.handle({ jobRef: ref(4) }))).toBe('TIMEOUT');
-    expect(existsSync(path.join(missing, 'timed-out'))).toBe(true);
+    expect(await handler.handle({ jobRef: ref(4) })).toEqual({ ok: false, code: 'internal' });
+    expect(existsSync(path.join(missing, 'timed-out'))).toBe(false);
+  });
 
+  it('a poll past the deadline with a dead leader and no group left writes timed-out and reads TIMEOUT', async () => {
     const dead = makeJob(5, PAST);
     const exited = spawn(process.execPath, ['-e', 'process.exit(0);'], { stdio: 'ignore' });
     await new Promise<void>((resolve) => exited.on('exit', () => resolve()));
     writeFileSync(path.join(dead, 'pid'), `${exited.pid}\n`);
     expect(stateOf(await handler.handle({ jobRef: ref(5) }))).toBe('TIMEOUT');
     expect(existsSync(path.join(dead, 'timed-out'))).toBe(true);
+  });
+
+  it('a poll past the deadline whose leader is gone but whose group still runs returns internal and writes no marker', async () => {
+    const dir = makeJob(9, PAST);
+    // The leader exits at once while its `sleep` descendant stays in the group.
+    const leader = spawn('sh', ['-c', 'sleep 60 & exit 0', dir], { detached: true, stdio: 'ignore' });
+    spawned.push(leader);
+    try {
+      const pid = leader.pid;
+      if (pid === undefined) throw new Error('leader did not start');
+      writeFileSync(path.join(dir, 'pid'), `${pid}\n`);
+      expect(await waitForExit(pid)).toBe(true);
+      expect(isLive(pid)).toBe(false);
+      expect(await handler.handle({ jobRef: ref(9) })).toEqual({ ok: false, code: 'internal' });
+      expect(existsSync(path.join(dir, 'timed-out'))).toBe(false);
+    } finally {
+      killGroup(leader);
+    }
   });
 
   it('a kill error other than ESRCH returns internal and writes no marker', async () => {
