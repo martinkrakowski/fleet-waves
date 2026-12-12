@@ -5,7 +5,7 @@
  * accept no further dispatch, and a work order owns its paths and revision.
  */
 
-import type { PlanRef, WorkOrderRecord, WorkOrderRisk } from '../execution-records.js';
+import type { PlanRef, WorkOrderMergeEvidence, WorkOrderRecord, WorkOrderRisk } from '../execution-records.js';
 import { resolveWorkOrderRisk } from '../execution-records.js';
 import { BASE_BRANCH_INVALID_MESSAGE, isSafeWorkOrderBranchName, resolveWorkOrderBaseBranch } from '../base-branch.js';
 import { PLAN_ID_PATTERN, PLANNED_LANE_ID_PATTERN } from '../lane-plan-records.js';
@@ -63,6 +63,9 @@ export class WorkOrder {
     }
     if (Object.hasOwn(record, 'pullRequestTitle') && !parsePullRequestTitle(record.pullRequestTitle).ok) {
       throw new Error('WorkOrder pullRequestTitle is invalid');
+    }
+    if (Object.hasOwn(record, 'mergeEvidence') && !isMergeEvidence(record.mergeEvidence)) {
+      throw new Error('WorkOrder mergeEvidence is invalid');
     }
     return new WorkOrder(storedRecord(record));
   }
@@ -125,7 +128,8 @@ export class WorkOrder {
 
 /** A fresh record; `planRef`, `risk` and `baseBranch` are copied when present and omitted when absent. */
 function storedRecord(record: WorkOrderRecord): WorkOrderRecord {
-  const stored: Omit<WorkOrderRecord, 'planRef' | 'risk' | 'supersedesWorkOrderId' | 'baseBranch' | 'pullRequestTitle'> & {
+  const stored: Omit<WorkOrderRecord, 'planRef' | 'risk' | 'supersedesWorkOrderId' | 'baseBranch' | 'pullRequestTitle' | 'mergeEvidence'> & {
+    mergeEvidence?: WorkOrderMergeEvidence;
     planRef?: PlanRef;
     risk?: WorkOrderRisk;
     supersedesWorkOrderId?: string;
@@ -165,7 +169,29 @@ function storedRecord(record: WorkOrderRecord): WorkOrderRecord {
   if (Object.hasOwn(record, 'pullRequestTitle') && record.pullRequestTitle !== undefined) {
     stored.pullRequestTitle = record.pullRequestTitle;
   }
+  if (Object.hasOwn(record, 'mergeEvidence') && record.mergeEvidence !== undefined) {
+    stored.mergeEvidence = {
+      pullRequestNumber: record.mergeEvidence.pullRequestNumber,
+      mergeCommitSha: record.mergeEvidence.mergeCommitSha,
+      repository: record.mergeEvidence.repository,
+      source: record.mergeEvidence.source,
+    };
+  }
   return stored;
+}
+
+function isMergeEvidence(value: unknown): value is WorkOrderMergeEvidence {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    Number.isSafeInteger(candidate.pullRequestNumber) &&
+    (candidate.pullRequestNumber as number) > 0 &&
+    typeof candidate.mergeCommitSha === 'string' &&
+    /^[0-9a-f]{40}$/.test(candidate.mergeCommitSha) &&
+    typeof candidate.repository === 'string' &&
+    candidate.repository.trim().length > 0 &&
+    candidate.source === 'operator-pr-reference'
+  );
 }
 
 function planRefError(value: unknown, projectId: string): string | null {

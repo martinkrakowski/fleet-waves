@@ -23,7 +23,7 @@ import type {
 } from '../../../ports/out/MergeVerificationPort.out-port.js';
 import type { ConductorHaltState } from '../../../../domain/conductor-halt.js';
 import type { ConductorHaltPort } from '../../../ports/out/ConductorHaltPort.out-port.js';
-import { LaneRunJournalAdapter } from '../../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
+import { LaneRunJournalAdapter, resetRunJournalReadCache } from '../../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { MERGE_QUEUE_ENTRY_VERSION } from '../../../../domain/merge-queue-records.js';
 import type { MergeQueueEntryRecord } from '../../../../domain/merge-queue-records.js';
 import { LANE_RUN_JOURNAL_ENTRY_VERSION } from '../../../../domain/lane-run-journal.js';
@@ -570,4 +570,9 @@ describe('RunMergePassUseCase journal snapshot', () => {
     expect(fake.calls.listAll).toBe(0);
     expect(fake.calls.listForKey).toBe(0);
   });
+});
+
+// STATUSCOST1b: no retained run-journal parse outlives a test that writes the file directly.
+afterEach(() => {
+  resetRunJournalReadCache();
 });
