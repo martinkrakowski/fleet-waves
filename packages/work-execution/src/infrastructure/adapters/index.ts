@@ -10,6 +10,7 @@ export * from "./AllowedSeatAdapter.adapter.js";
 export * from "./ArchiveBundleAdapter.adapter.js";
 export * from "./ArchiveBundleJournalAdapter.adapter.js";
 export * from "./AttemptArtifactAdapter.adapter.js";
+export * from "./AttemptDiffFactsAdapter.adapter.js";
 export * from "./AttemptOwnerDecisionAdapter.adapter.js";
 export * from "./AttemptRepositoryAdapter.adapter.js";
 export * from "./AttemptReviewLocator.helper.js";

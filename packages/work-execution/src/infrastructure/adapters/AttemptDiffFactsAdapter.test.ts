@@ -1,0 +1,138 @@
+import { describe, expect, it } from 'vitest';
+
+import type { CommandExecutorPort, CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
+import type { AttemptRecord } from '../../domain/execution-records.js';
+import {
+  ATTEMPT_DIFF_BINARY_FILE_LINES,
+  ATTEMPT_DIFF_MAX_FILES,
+  ATTEMPT_DIFF_MAX_LINES,
+  AttemptDiffFactsAdapter,
+  parseAttemptDiffNumstat,
+} from './AttemptDiffFactsAdapter.adapter.js';
+
+const BASE = 'a'.repeat(40);
+const HEAD = 'b'.repeat(40);
+
+function attempt(overrides: Record<string, unknown> = {}): AttemptRecord {
+  return { id: 'att-1', baseCommit: BASE, worktreePath: '/wt/a', ...overrides } as unknown as AttemptRecord;
+}
+
+function ok(stdout: string): CommandRunResult {
+  return { exitCode: 0, signal: null, stdout, stderr: '' };
+}
+
+function adapterWith(run: (argv: readonly string[]) => Promise<CommandRunResult>, rec: AttemptRecord | null = attempt()) {
+  const calls: (readonly string[])[] = [];
+  const executor: CommandExecutorPort = {
+    run: async (argv) => {
+      calls.push(argv);
+      return run(argv);
+    },
+  };
+  const adapter = new AttemptDiffFactsAdapter({
+    inspectAttempt: {
+      inspectAttempt: async () =>
+        rec === null ? { outcome: 'not-found', attemptId: 'att-1' } : { outcome: 'found', attempt: rec },
+    },
+    executorFor: () => executor,
+  });
+  return { adapter, calls };
+}
+
+const read = (adapter: AttemptDiffFactsAdapter) => adapter.readAttemptDiffFacts({ attemptId: 'att-1', headCommit: HEAD });
+
+describe('parseAttemptDiffNumstat', () => {
+  it('reads lines and paths, including spaces and unicode', () => {
+    expect(parseAttemptDiffNumstat('3\t1\ta b.ts\x000\t5\tdocs/ü.md\x00')).toEqual({
+      outcome: 'read',
+      changedLines: 9,
+      files: ['a b.ts', 'docs/ü.md'],
+    });
+  });
+
+  it('a real empty diff is read with zero lines, distinct from unavailable', () => {
+    expect(parseAttemptDiffNumstat('')).toEqual({ outcome: 'read', changedLines: 0, files: [] });
+  });
+
+  it('a binary entry in a mixed diff is counted at the fixed weight, never as zero', () => {
+    expect(parseAttemptDiffNumstat('2\t0\ta.ts\x00-\t-\timg.png\x00')).toEqual({
+      outcome: 'read',
+      changedLines: 2 + ATTEMPT_DIFF_BINARY_FILE_LINES,
+      files: ['a.ts', 'img.png'],
+    });
+    expect(ATTEMPT_DIFF_BINARY_FILE_LINES).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['unterminated', '1\t1\ta.ts'],
+    ['missing fields', '1\ta.ts\x00'],
+    ['non-numeric', 'x\t1\ta.ts\x00'],
+    ['mixed binary marker', '-\t1\ta.ts\x00'],
+    ['absolute path', '1\t1\t/etc/x\x00'],
+    ['parent segment', '1\t1\ta/../x\x00'],
+    ['duplicate path', '1\t1\ta.ts\x001\t1\ta.ts\x00'],
+    ['empty path', '1\t1\t\x00'],
+    ['over-long path', `1\t1\t${'x'.repeat(501)}\x00`],
+  ])('is unreadable for %s', (_name, stdout) => {
+    expect(parseAttemptDiffNumstat(stdout)).toEqual({ outcome: 'unavailable', reason: 'unreadable' });
+  });
+
+  it('is too-large past the file and line bounds, never a truncated list', () => {
+    const many = Array.from({ length: ATTEMPT_DIFF_MAX_FILES + 1 }, (_v, i) => `1\t0\tf${i}.ts\x00`).join('');
+    expect(parseAttemptDiffNumstat(many)).toEqual({ outcome: 'unavailable', reason: 'too-large' });
+    expect(parseAttemptDiffNumstat(`${ATTEMPT_DIFF_MAX_LINES + 1}\t0\ta.ts\x00`)).toEqual({
+      outcome: 'unavailable',
+      reason: 'too-large',
+    });
+    expect(parseAttemptDiffNumstat(`${ATTEMPT_DIFF_MAX_LINES}\t0\ta.ts\x00`).outcome).toBe('read');
+  });
+});
+
+describe('AttemptDiffFactsAdapter', () => {
+  it('reads the diff of the recorded base against the head in the recorded worktree', async () => {
+    const { adapter, calls } = adapterWith(async () => ok('4\t2\tsrc/a.ts\x00'));
+    expect(await read(adapter)).toEqual({ outcome: 'read', changedLines: 6, files: ['src/a.ts'] });
+    const argv = calls[0]!.join(' ');
+    expect(argv).toContain(`${BASE}...${HEAD}`);
+    expect(argv).toContain('-C /wt/a');
+    expect(argv).toContain('--no-ext-diff');
+  });
+
+  it('is not-configured with no wiring, and unreadable when the attempt or its base is unrecorded', async () => {
+    expect(await read(new AttemptDiffFactsAdapter())).toEqual({ outcome: 'unavailable', reason: 'not-configured' });
+    expect(await read(adapterWith(async () => ok(''), null).adapter)).toEqual({ outcome: 'unavailable', reason: 'unreadable' });
+    for (const rec of [attempt({ baseCommit: null }), attempt({ baseCommit: 'main' }), attempt({ worktreePath: 'rel' })]) {
+      const { adapter, calls } = adapterWith(async () => ok(''), rec);
+      expect(await read(adapter)).toEqual({ outcome: 'unavailable', reason: 'unreadable' });
+      expect(calls).toHaveLength(0);
+    }
+  });
+
+  it('refuses a request that is not a 40 hex head without running git', async () => {
+    const { adapter, calls } = adapterWith(async () => ok(''));
+    expect(await adapter.readAttemptDiffFacts({ attemptId: 'att-1', headCommit: '--upload-pack=x' })).toEqual({
+      outcome: 'unavailable',
+      reason: 'unreadable',
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    ['git failure', { exitCode: 128, signal: null, stdout: '', stderr: 'fatal: SECRET' }, 'unreadable'],
+    ['signal', { exitCode: null, signal: 'SIGKILL', stdout: '', stderr: '' }, 'unreadable'],
+    ['timeout', { exitCode: null, signal: null, stdout: '', stderr: '', error: 'x', errorCode: 'timeout' }, 'unreadable'],
+    ['buffer limit', { exitCode: null, signal: null, stdout: '', stderr: '', error: 'x', errorCode: 'max-buffer' }, 'too-large'],
+  ] as const)('is unavailable on %s', async (_name, result, reason) => {
+    const { adapter } = adapterWith(async () => result);
+    expect(await read(adapter)).toEqual({ outcome: 'unavailable', reason });
+  });
+
+  it('is unavailable when the executor or the lookup throws, and never echoes error text', async () => {
+    const { adapter } = adapterWith(async () => {
+      throw new Error('SECRET');
+    });
+    const result = await read(adapter);
+    expect(result).toEqual({ outcome: 'unavailable', reason: 'unreadable' });
+    expect(JSON.stringify(result)).not.toContain('SECRET');
+  });
+});

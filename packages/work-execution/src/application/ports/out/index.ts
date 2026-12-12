@@ -8,6 +8,7 @@ export * from "./AllowedSeatPort.out-port.js";
 export * from "./ArchiveBundleJournalPort.out-port.js";
 export * from "./ArchiveBundlePort.out-port.js";
 export * from "./AttemptArtifactPort.out-port.js";
+export * from "./AttemptDiffFactsPort.out-port.js";
 export * from "./AttemptOwnerDecisionPort.out-port.js";
 export * from "./AttemptRepositoryPort.out-port.js";
 export * from "./AttentionRecordPort.out-port.js";
