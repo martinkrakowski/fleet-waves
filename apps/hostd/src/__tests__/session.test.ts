@@ -23,8 +23,8 @@ interface HarnessOptions {
   readonly audit?: AuditSink;
   readonly maxInFlight?: number;
   readonly hostState?: { highestEpoch: number };
-  /** Omit hostState so the session falls back to its shared process default. */
-  readonly sharedHostState?: boolean;
+  /** Leave hostState out so the session initialises its own state. */
+  readonly omitHostState?: boolean;
 }
 
 function harness(options: HarnessOptions = {}) {
@@ -62,9 +62,7 @@ function harness(options: HarnessOptions = {}) {
     handlers,
     audit: createAuditLog(audit),
     agentVersion: AGENT,
-    // A fresh state per harness keeps tests hermetic; the shared process
-    // default is exercised only by the test that opts into it on purpose.
-    ...(options.sharedHostState ? {} : { hostState: options.hostState ?? { highestEpoch: -1 } }),
+    ...(options.omitHostState ? {} : { hostState: options.hostState ?? { highestEpoch: -1 } }),
     ...(options.maxInFlight === undefined ? {} : { maxInFlight: options.maxInFlight }),
   });
   const frames = (): Record<string, unknown>[] =>
@@ -597,21 +595,22 @@ describe('hostd stdio session', () => {
     expect(audit[1]['argsDigest']).toBe(createHash('sha256').update(canonicalBad, 'utf8').digest('hex'));
   });
 
-  it('sessions without an explicit hostState share the highest epoch within the process', async () => {
+  it('sessions without an explicit hostState each start their own highest epoch', async () => {
     const calls = { count: 0 };
-    const first = harness({ handlers: gateHandlers(calls), sharedHostState: true });
+    const first = harness({ handlers: gateHandlers(calls), omitHostState: true });
     first.send(request('high', 'gate.start', GATE_START_ARGS, { epoch: 7 }));
     await first.until(() => first.responsesFor('high').length === 1);
     first.input.end();
     expect(await first.done).toBe(0);
     expect(first.responsesFor('high')[0]).toMatchObject({ ok: true });
 
-    const second = harness({ handlers: gateHandlers(calls), sharedHostState: true });
+    const second = harness({ handlers: gateHandlers(calls), omitHostState: true });
     second.send(request('low', 'gate.start', GATE_START_ARGS, { epoch: 3 }));
     await second.until(() => second.responsesFor('low').length === 1);
     second.input.end();
     expect(await second.done).toBe(0);
-    expect(second.responsesFor('low')[0]).toEqual({ v: 1, id: 'low', ok: false, error: { code: 'stale-epoch' } });
+    expect(second.responsesFor('low')[0]).toMatchObject({ ok: true });
+    expect(calls.count).toBe(2);
   });
 
   it('exits 2 on unknown or missing cli arguments and writes nothing to stdout', async () => {
