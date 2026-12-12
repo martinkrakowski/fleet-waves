@@ -100,6 +100,10 @@ export default defineEventHandler((event) => {
   }
 
   if (pathClass === "pull") {
+    // The shared API bearer is never a runner credential, even if its digest is listed.
+    if (matchesSharedBearer(token)) {
+      return refuse(event, 401);
+    }
     const identity = authenticateRunner(token);
     if (identity === null) {
       return refuse(event, 401);

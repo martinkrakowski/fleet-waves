@@ -82,6 +82,10 @@ describe("readRunnerDigestFile", () => {
       put(bad);
       expect(readRunnerDigestFile(file)).toEqual({ ok: false, reason: "malformed" });
     }
+    put(`${good}\n# note ${String.fromCharCode(0x85)}\n`);
+    expect(readRunnerDigestFile(file)).toEqual({ ok: false, reason: "malformed" });
+    put(`${good}\n# note ${String.fromCharCode(0x9f)}\n`);
+    expect(readRunnerDigestFile(file)).toEqual({ ok: false, reason: "malformed" });
     put(`${good}\r\n# note\r\n\r\n`);
     expect(readRunnerDigestFile(file).ok).toBe(true);
   });

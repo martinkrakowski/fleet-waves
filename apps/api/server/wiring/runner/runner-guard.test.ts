@@ -151,6 +151,15 @@ describe("pull class", () => {
     expect((await call(PULL, bearer(runnerToken))).status).toBe(200);
   });
 
+  it("refuses the shared API bearer on the pull class even when a port would accept it", async () => {
+    // A port that knows the shared bearer, as a digest file listing it would.
+    configureRunnerCredentialPort(
+      fakePort(new Map([[runtimeToken, { runnerId: "runner-a", hostScope: "host-a" }], [runnerToken, { runnerId: "runner-a", hostScope: "host-a" }]])),
+    );
+    expect(await call(PULL, bearer(runtimeToken))).toEqual({ status: 401, body: UNAUTH, cache: "no-store" });
+    expect((await call(PULL, bearer(runnerToken))).status).toBe(200);
+  });
+
   it("treats a throwing or malformed port result as a refusal", async () => {
     const results: unknown[] = [
       null,

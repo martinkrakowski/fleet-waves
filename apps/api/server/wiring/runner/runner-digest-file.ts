@@ -22,7 +22,7 @@ function hasForbiddenChar(text: string): boolean {
     if (code === 0x0a || code === 0x0d) {
       continue;
     }
-    if (code <= 0x1f || code === 0x7f || code === 0xfeff) {
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f) || code === 0xfeff) {
       return true;
     }
   }
