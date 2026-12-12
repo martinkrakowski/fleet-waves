@@ -64,6 +64,7 @@ import type {
   ReapLaneWorktreesRequest,
   ReapLaneWorktreesResult,
   ReapWorktreeJournalFailureEntry,
+  RemovedLaneWorktreeEntry,
 } from '../ports/in/ReapLaneWorktreesPort.in-port.js';
 
 /** The reads and writes the reap needs; narrowed so composition supplies only what it has. */
@@ -83,7 +84,12 @@ export interface ReapLaneWorktreesDependencies {
    * a removal is refused `not-configured`.
    */
   readonly workspace?: Pick<WorkspacePort, 'inspectWorktreeForRemoval' | 'removeWorktree' | 'archiveWorktreeHead'> &
-    Partial<Pick<WorkspacePort, 'listWorktrees'>>;
+    Partial<
+      Pick<
+        WorkspacePort,
+        'listWorktrees' | 'preserveWorktreeEdits' | 'verifySavedPatch' | 'resetWorktreeToHead' | 'removeUntrackedFiles'
+      >
+    >;
   /** C2': the fail-closed artifact-manifest check for `--force-unsealed`. */
   readonly attemptArtifact?: Pick<AttemptArtifactPort, 'checkArtifactManifestForRemoval'>;
   /** C2': the scoped owner approval for `--force-unsealed`. */
@@ -416,9 +422,15 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
         }
         malformedRunIds.add(runId);
       }
-      runs = [...validByRunId.values()].filter((run) => !malformedRunIds.has(run.runId));
+      // A bounded pass looks at its named runs only: no other run is evaluated or reported.
+      const only: ReadonlySet<string> | null = request.runIds === undefined ? null : new Set(request.runIds);
+      runs = [...validByRunId.values()].filter(
+        (run) => !malformedRunIds.has(run.runId) && (only === null || only.has(run.runId)),
+      );
       for (const runId of malformedRunIds) {
-        refused.push({ runId, reason: 'record-malformed' });
+        if (only === null || only.has(runId)) {
+          refused.push({ runId, reason: 'record-malformed' });
+        }
       }
     } catch {
       return { outcome: 'unknown', reason: 'store-unreadable' };
@@ -457,7 +469,7 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
       return { outcome: 'unknown', reason: 'store-unreadable' };
     }
 
-    const removed: { readonly runId: string; readonly branchTip: string | null }[] = [];
+    const removed: RemovedLaneWorktreeEntry[] = [];
     const alreadyRemoved: { readonly runId: string }[] = [];
     const skipped: { readonly runId: string; readonly reason: string }[] = [];
     const journalFailed: ReapWorktreeJournalFailureEntry[] = [];
@@ -516,6 +528,7 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
           budget,
           skipped,
           refused,
+          mergedImmediate: archiveUncollected && !forceUnsealed,
         });
         if (evaluation.outcome !== 'candidate') {
           continue;
@@ -543,6 +556,7 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
           workOrder: evaluation.workOrder,
           clone: evaluation.clone,
           recordedHost: evaluation.recordedHost,
+          isMerged: evaluation.isMerged,
           dryRun,
           forceUnsealed,
           archiveUncollected,
@@ -831,6 +845,22 @@ function validateReapRequest(input: unknown): ReapRequestValidation {
   ) {
     return 'invalid-request';
   }
+  const runIds = snap['runIds'];
+  if (runIds !== undefined) {
+    const dense = readDenseArray(runIds, MAX_RUNS_PER_REAP);
+    if (dense.kind !== 'ok') {
+      return 'invalid-request';
+    }
+    const ids: string[] = [];
+    for (const id of dense.items) {
+      if (typeof id !== 'string' || !LANE_RUN_ID_PATTERN.test(id)) {
+        return 'invalid-request';
+      }
+      ids.push(id);
+    }
+    // The copy replaces the caller's array, so the reap never re-reads it.
+    snap['runIds'] = Object.freeze(ids);
+  }
   const deadlineAtMs = snap['deadlineAtMs'];
   if (deadlineAtMs !== undefined && (typeof deadlineAtMs !== 'number' || !Number.isFinite(deadlineAtMs))) {
     return 'invalid-request';
@@ -868,6 +898,8 @@ type RunCandidateEvaluation =
       readonly workOrder: WorkOrderRecord;
       readonly clone: CloneRecord;
       readonly recordedHost: AttemptRunnerRecord;
+      /** True when the merged bypass applies: journal and work order are both `merged` and the pass allows it. */
+      readonly isMerged: boolean;
     }
   | { readonly outcome: 'skipped' }
   | { readonly outcome: 'refused' };
@@ -885,6 +917,8 @@ interface EvaluateRunCandidateParams {
   readonly budget: number;
   readonly skipped: { readonly runId: string; readonly reason: string }[];
   readonly refused: { readonly runId: string; readonly reason: string }[];
+  /** Conductor gc without `forceUnsealed`: a merged run skips the idle windows. */
+  readonly mergedImmediate: boolean;
 }
 
 type RunVerdict = { readonly outcome: 'skipped' | 'refused' };
@@ -1013,16 +1047,22 @@ function isLiveAttempt(attempt: AttemptRecord): boolean {
  * collected (attempt-missing); an unsettled attempt not yet ended is live;
  * only when every unsettled attempt has ended is the run uncollected.
  * A run whose every attempt is ended or missing (no other state) passes only
- * once its newest journal entry is at least `ENDED_RUN_IDLE_MS` old.
+ * once its newest journal entry is at least `ENDED_RUN_IDLE_MS` old. A merged
+ * run (`isMerged`, conductor gc only) skips that wait: with no live attempt it
+ * goes on at once, its commits archived and its edits saved before removal.
  */
 function attemptSkipReason(
   runAttempts: readonly AttemptRecord[],
   missingAttempt: boolean,
   lastActivityMs: number | null,
   nowMs: number,
+  isMerged: boolean,
 ): 'attempt-missing' | 'attempt-live' | 'attempt-uncollected' | null {
   if (runAttempts.some(isLiveAttempt)) {
     return missingAttempt ? 'attempt-missing' : 'attempt-live';
+  }
+  if (isMerged) {
+    return null;
   }
   const anyEnded = runAttempts.some((attempt) => attempt.state === 'ended');
   const anyUnsettled = anyEnded || missingAttempt;
@@ -1091,11 +1131,13 @@ async function evaluateRunCandidate(
     return attempts.verdict;
   }
   const { runAttempts } = attempts;
+  const isMerged = params.mergedImmediate && journal.state === 'merged' && order.workOrder.state === 'merged';
   const attemptReason = attemptSkipReason(
     runAttempts,
     attempts.missingAttempt,
     lastRunActivityMs(journal.entries),
     params.nowMs,
+    isMerged,
   );
   if (attemptReason === 'attempt-live' || (attemptReason === 'attempt-missing' && runAttempts.some(isLiveAttempt))) {
     return skipRun(params, run, attemptReason);
@@ -1117,7 +1159,14 @@ async function evaluateRunCandidate(
   if (cloneResult.kind === 'verdict') {
     return cloneResult.verdict;
   }
-  return { outcome: 'candidate', latestAttempt, workOrder: order.workOrder, clone: cloneResult.clone, recordedHost };
+  return {
+    outcome: 'candidate',
+    latestAttempt,
+    workOrder: order.workOrder,
+    clone: cloneResult.clone,
+    recordedHost,
+    isMerged,
+  };
 }
 
 /**
@@ -1217,13 +1266,15 @@ interface ReapCandidateWorktreeParams {
   readonly workOrder: WorkOrderRecord;
   readonly clone: CloneRecord;
   readonly recordedHost: AttemptRunnerRecord;
+  /** The merged bypass applies to this run (conductor gc, no `forceUnsealed`, journal and work order merged). */
+  readonly isMerged: boolean;
   readonly dryRun: boolean;
   readonly forceUnsealed: boolean;
   /** Conductor gc only: an uncollected worktree may go once its archive ref was written. */
   readonly archiveUncollected: boolean;
   readonly nowIso: string;
   readonly budget: number;
-  readonly removed: { readonly runId: string; readonly branchTip: string | null }[];
+  readonly removed: RemovedLaneWorktreeEntry[];
   readonly alreadyRemoved: { readonly runId: string }[];
   readonly refused: { readonly runId: string; readonly reason: string }[];
   readonly journalFailed: ReapWorktreeJournalFailureEntry[];
@@ -1263,13 +1314,31 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
   if (await listingShowsWorktreeGone(params, workspace)) {
     return;
   }
-  const ready = await inspectRemovableWorktree(params, workspace);
-  if (ready === null || !(await runnerIsIdle(params))) {
+  const firstReady = await inspectRemovableWorktree(params, workspace, params.isMerged);
+  if (firstReady === null || !(await runnerIsIdle(params))) {
     return;
   }
+  let ready: ReadyWorktree = firstReady;
   const archiveNote = await checkArchiveStep(params, workspace, ready);
   if (archiveNote === null) {
     return;
+  }
+  // A merged run's dirty worktree: its edits are saved and verified, then cleaned, before any removal.
+  let savedPatchPath: string | undefined;
+  if (ready.dirty) {
+    const patchWorkspace = readPatchWorkspace(workspace);
+    if (patchWorkspace === null) {
+      refused.push({ runId: run.runId, reason: 'not-configured' });
+      return;
+    }
+    if (!dryRun) {
+      const cleaned = await saveAndCleanDirtyWorktree(params, workspace, patchWorkspace, ready);
+      if (cleaned === null) {
+        return;
+      }
+      ready = cleaned.ready;
+      savedPatchPath = cleaned.patchPath;
+    }
   }
   // C2': where the sealed manifest lives, read from the attempt's record.
   const coords = attemptManifestCoordinates(latestAttempt.artifacts);
@@ -1284,7 +1353,127 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
   if (manifest === null) {
     return;
   }
-  await removeWorktreeAndRecord(params, workspace, ready, manifest, archiveNote);
+  await removeWorktreeAndRecord(params, workspace, ready, manifest, archiveNote, savedPatchPath);
+}
+
+/** The four ports a dirty merged worktree needs, each present. */
+interface PatchWorkspace {
+  readonly preserveWorktreeEdits: NonNullable<ReapWorkspace['preserveWorktreeEdits']>;
+  readonly verifySavedPatch: NonNullable<ReapWorkspace['verifySavedPatch']>;
+  readonly resetWorktreeToHead: NonNullable<ReapWorkspace['resetWorktreeToHead']>;
+  readonly removeUntrackedFiles: NonNullable<ReapWorkspace['removeUntrackedFiles']>;
+}
+
+function readPatchWorkspace(workspace: ConfiguredReapWorkspace): PatchWorkspace | null {
+  const { preserveWorktreeEdits, verifySavedPatch, resetWorktreeToHead, removeUntrackedFiles } = workspace;
+  if (
+    preserveWorktreeEdits === undefined ||
+    verifySavedPatch === undefined ||
+    resetWorktreeToHead === undefined ||
+    removeUntrackedFiles === undefined
+  ) {
+    return null;
+  }
+  return { preserveWorktreeEdits, verifySavedPatch, resetWorktreeToHead, removeUntrackedFiles };
+}
+
+/** True only for a `preserved` answer that names a patch path and a positive byte count. */
+function preserveAnswerSaved(raw: unknown): boolean {
+  const snap = snapshotPlainDataRecord(raw);
+  return (
+    snap !== null &&
+    snap['outcome'] === 'preserved' &&
+    typeof snap['patchPath'] === 'string' &&
+    typeof snap['patchBytes'] === 'number' &&
+    Number.isSafeInteger(snap['patchBytes']) &&
+    snap['patchBytes'] > 0
+  );
+}
+
+/** True only for a `refused` answer whose reason is `destination-exists`. */
+function preserveAnswerDestinationExists(raw: unknown): boolean {
+  const snap = snapshotPlainDataRecord(raw);
+  return snap !== null && snap['outcome'] === 'refused' && snap['reason'] === 'destination-exists';
+}
+
+/**
+ * Save the dirty worktree's edits as a patch next to the worktree, verify it,
+ * then reset tracked edits and remove untracked files, and read the worktree
+ * again so its head and activity are fresh. Any failure keeps the worktree
+ * (reported as refused) and returns null; nothing is cleaned before the patch
+ * is proven saved.
+ */
+async function saveAndCleanDirtyWorktree(
+  params: ReapCandidateWorktreeParams,
+  workspace: ConfiguredReapWorkspace,
+  patch: PatchWorkspace,
+  ready: ReadyWorktree,
+): Promise<{ readonly ready: ReadyWorktree; readonly patchPath: string } | null> {
+  const { run, latestAttempt, recordedHost, budget, refused } = params;
+  // The patch sits beside the worktree, as a preserved refused-dispatch patch does.
+  const patchPath = `${latestAttempt.worktreePath}.${latestAttempt.id}.patch`;
+  const refuse = (reason: string): null => {
+    refused.push({ runId: run.runId, reason });
+    return null;
+  };
+  if (!isSafeAbsolutePath(patchPath)) {
+    return refuse('patch-failed');
+  }
+  let saved = false;
+  try {
+    const rawPreserve: unknown = await withBudget(
+      patch.preserveWorktreeEdits.call(workspace, { worktreePath: latestAttempt.worktreePath, patchPath, recordedHost }),
+      budget,
+    );
+    if (preserveAnswerSaved(rawPreserve)) {
+      saved = true;
+    } else if (preserveAnswerDestinationExists(rawPreserve)) {
+      const verified: unknown = await withBudget(
+        patch.verifySavedPatch.call(workspace, { worktreePath: latestAttempt.worktreePath, patchPath, recordedHost }),
+        budget,
+      );
+      saved = verified === true;
+    }
+  } catch {
+    saved = false;
+  }
+  if (!saved) {
+    return refuse('patch-failed');
+  }
+  const { tracked, untracked, unmerged } = ready.status;
+  try {
+    if (tracked > 0 || unmerged > 0) {
+      const rawReset: unknown = await withBudget(
+        patch.resetWorktreeToHead.call(workspace, { worktreePath: latestAttempt.worktreePath, recordedHost }),
+        budget,
+      );
+      const reset = snapshotPlainDataRecord(rawReset);
+      if (reset === null || reset['outcome'] !== 'reset') {
+        return refuse('patch-clean-failed');
+      }
+    }
+    if (untracked > 0) {
+      const rawClean: unknown = await withBudget(
+        patch.removeUntrackedFiles.call(workspace, { worktreePath: latestAttempt.worktreePath, recordedHost }),
+        budget,
+      );
+      const clean = snapshotPlainDataRecord(rawClean);
+      if (clean === null || clean['outcome'] !== 'removed') {
+        return refuse('patch-clean-failed');
+      }
+    }
+  } catch {
+    return refuse('patch-clean-failed');
+  }
+  // Fresh head and activity: the clean moved the worktree's newest write.
+  const again = await inspectRemovableWorktree(params, workspace, false);
+  if (again === null) {
+    return null;
+  }
+  if (again.head !== ready.head) {
+    return refuse('busy');
+  }
+  return { ready: again, patchPath };
 }
 
 type ReapWorkspace = NonNullable<ReapLaneWorktreesDependencies['workspace']>;
@@ -1299,6 +1488,9 @@ function isConfiguredWorkspace(workspace: ReapWorkspace | undefined): workspace 
 interface ReadyWorktree {
   readonly head: string;
   readonly lastActivityIso: string;
+  /** True only when `allowDirty` was set and the worktree has uncommitted changes. */
+  readonly dirty: boolean;
+  readonly status: ValidatedRemovalFacts['status'];
 }
 
 type RemovalManifestResolution = {
@@ -1424,14 +1616,14 @@ async function listingShowsWorktreeGone(
 }
 
 /** The first refusal code the inspected facts call for, or null when the worktree is clean, unlocked and quiet. */
-function inspectRefusalReason(runId: string, facts: ValidatedRemovalFacts): string | null {
+function inspectRefusalReason(runId: string, facts: ValidatedRemovalFacts, allowDirty: boolean): string | null {
   if (facts.branch === null) {
     return 'detached';
   }
   if (facts.branch !== branchForRun(runId)) {
     return 'branch-mismatch';
   }
-  if (facts.status.tracked + facts.status.untracked + facts.status.unmerged > 0) {
+  if (!allowDirty && facts.status.tracked + facts.status.untracked + facts.status.unmerged > 0) {
     return 'dirty';
   }
   if (facts.locked !== false) {
@@ -1452,7 +1644,8 @@ function inspectRefusalReason(runId: string, facts: ValidatedRemovalFacts): stri
 async function inspectRemovableWorktree(
   params: ReapCandidateWorktreeParams,
   workspace: ConfiguredReapWorkspace,
-): Promise<(ReadyWorktree & { readonly facts: ValidatedRemovalFacts }) | null> {
+  allowDirty: boolean,
+): Promise<ReadyWorktree | null> {
   const { run, latestAttempt, clone, recordedHost, budget, alreadyRemoved, refused } = params;
   let rawInspect: unknown;
   try {
@@ -1480,12 +1673,13 @@ async function inspectRemovableWorktree(
     return null;
   }
   const facts = inspect.facts;
-  const reason = inspectRefusalReason(run.runId, facts);
+  const reason = inspectRefusalReason(run.runId, facts, allowDirty);
   if (reason !== null || facts.head === null || facts.lastActivity.iso === null) {
     refused.push({ runId: run.runId, reason: reason ?? 'busy' });
     return null;
   }
-  return { facts, head: facts.head, lastActivityIso: facts.lastActivity.iso };
+  const dirty = facts.status.tracked + facts.status.untracked + facts.status.unmerged > 0;
+  return { head: facts.head, lastActivityIso: facts.lastActivity.iso, dirty, status: facts.status };
 }
 
 /**
@@ -1660,7 +1854,12 @@ async function resolveRemovalManifest(
   const { latestAttempt, forceUnsealed, archiveUncollected, refused, run } = params;
   if (coords.kind !== 'sealed') {
     // Owner decision 2026-12-11: conductor gc only, and only once this very run wrote a refs/archive/ ref.
-    if (!forceUnsealed && archiveUncollected && archiveNote.startsWith('; archived refs/archive/')) {
+    // A merged run whose head needed no archive (published or patch-equivalent) has nothing to protect either.
+    if (
+      !forceUnsealed &&
+      archiveUncollected &&
+      (archiveNote.startsWith('; archived refs/archive/') || (params.isMerged && archiveNote === ''))
+    ) {
       return { manifest: { kind: 'force-unsealed', attemptId: latestAttempt.id, approvalReference: 'archive-ref' } };
     }
     return forceUnsealed ? authorizeUnsealed(params, priorEntries, head) : { manifest: { kind: 'uncollected' } };
@@ -1694,6 +1893,7 @@ async function removeWorktreeAndRecord(
   ready: ReadyWorktree,
   resolution: RemovalManifestResolution,
   archiveNote: string,
+  savedPatchPath?: string,
 ): Promise<void> {
   const { deps, run, latestAttempt, clone, recordedHost, nowIso, budget, removed, refused, journalFailed, journalIndex } =
     params;
@@ -1731,7 +1931,8 @@ async function removeWorktreeAndRecord(
       budget,
       journalIndex,
       resolution.approvalReference,
-      archiveNote,
+      // Only the patch file's name is journalled, never a path.
+      archiveNote + (savedPatchPath === undefined ? '' : `; patch=${savedPatchPath.slice(savedPatchPath.lastIndexOf('/') + 1)}`),
     );
     if (failureReason !== null) {
       journalFailed.push({
@@ -1741,7 +1942,11 @@ async function removeWorktreeAndRecord(
         reason: failureReason,
       });
     }
-    removed.push({ runId: run.runId, branchTip: result.branchTip });
+    removed.push(
+      savedPatchPath === undefined
+        ? { runId: run.runId, branchTip: result.branchTip }
+        : { runId: run.runId, branchTip: result.branchTip, patchPath: savedPatchPath },
+    );
   } else if (result.kind === 'refused') {
     refused.push({ runId: run.runId, reason: result.reason });
   } else {
