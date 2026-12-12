@@ -44,6 +44,8 @@ export interface FileLockOptions {
   readonly hostTag?: string;
   /** Probe override: this host's boot time in epoch milliseconds. */
   readonly bootStartMs?: number;
+  /** Test seam: runs once the takeover guard is held, just before the same-bytes re-check. */
+  readonly beforeTakeoverRecheck?: () => void | Promise<void>;
 }
 
 export class FileLockTimeoutError extends Error {
@@ -73,6 +75,29 @@ export class FileLockTimeoutError extends Error {
   }
 }
 
+/** A real lock or guard file is a few dozen bytes; anything larger is never read into memory. */
+const LOCK_FILE_MAX_BYTES = 4096;
+
+/**
+ * Read a lock or guard file through one descriptor, never more than `LOCK_FILE_MAX_BYTES`.
+ * `null` means the file is larger than the cap (judged by its size and by the bytes read);
+ * any other failure is thrown as the system reported it.
+ */
+async function readCappedLockText(filePath: string): Promise<{ text: string; mtimeMs: number } | null> {
+  // O_NONBLOCK: a FIFO placed at the path must not block the open.
+  const handle = await fs.open(filePath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > LOCK_FILE_MAX_BYTES) return null;
+    const buffer = Buffer.alloc(LOCK_FILE_MAX_BYTES + 1);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    if (bytesRead > LOCK_FILE_MAX_BYTES) return null;
+    return { text: buffer.toString('utf8', 0, bytesRead), mtimeMs: stat.mtimeMs };
+  } finally {
+    await handle.close();
+  }
+}
+
 async function readLockHolderInfo(
   lockPath: string,
 ): Promise<{ holderPid?: number | string; ageMs?: number }> {
@@ -81,7 +106,8 @@ async function readLockHolderInfo(
     let holderPid: number | string | undefined;
     let lockTime: number | null = null;
     try {
-      const raw = await fs.readFile(lockPath, 'utf8');
+      const capped = await readCappedLockText(lockPath);
+      const raw = capped?.text ?? '';
       try {
         const data = JSON.parse(raw) as { pid?: unknown; time?: unknown };
         if (typeof data?.pid === 'number' || typeof data?.pid === 'string') {
@@ -188,6 +214,7 @@ interface TakeoverContext {
   readonly bootStartMs: number;
   readonly isPidAlive: (pid: number) => boolean;
   readonly onTakeover: FileLockOptions['onTakeover'];
+  readonly beforeRecheck?: FileLockOptions['beforeTakeoverRecheck'];
 }
 
 const LEGACY_BOOT_MARGIN_MS = 10 * 60 * 1000;
@@ -284,7 +311,11 @@ async function reportTakeover(info: LockTakeoverInfo, context: TakeoverContext):
     // opened file itself, never on a path that could change between a check and the write.
     handle = await fs.open(
       logPath,
-      fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW,
+      fsConstants.O_WRONLY |
+        fsConstants.O_APPEND |
+        fsConstants.O_CREAT |
+        fsConstants.O_NOFOLLOW |
+        fsConstants.O_NONBLOCK,
       0o600,
     );
     const stat = await handle.stat();
@@ -304,7 +335,7 @@ async function readStaleGuard(guardPath: string): Promise<Refusal | null> {
     const stat = await fs.stat(guardPath);
     const ageMs = Math.max(0, Date.now() - stat.mtimeMs);
     if (ageMs < STALE_GUARD_MS) return null;
-    const holder = Number(/^(\d{1,10})-/.exec(await fs.readFile(guardPath, 'utf8'))?.[1]);
+    const holder = Number(/^(\d{1,10})-/.exec((await readCappedLockText(guardPath))?.text ?? '')?.[1]);
     return {
       reason: 'stale-takeover-guard',
       ageMs,
@@ -328,8 +359,10 @@ async function takeOverDeadLock(
   let originalRaw: string;
   let mtimeMs: number;
   try {
-    originalRaw = await fs.readFile(lockPath, 'utf8');
-    mtimeMs = (await fs.stat(lockPath)).mtimeMs;
+    const read = await readCappedLockText(lockPath);
+    if (read === null) return { taken: false, refusal: { reason: 'malformed-lock' } };
+    originalRaw = read.text;
+    mtimeMs = read.mtimeMs;
   } catch (error: unknown) {
     const code = (error as { code?: unknown } | null)?.code;
     return { taken: false, ...(code === 'ENOENT' ? {} : { refusal: { reason: 'unreadable-lock' } }) };
@@ -357,7 +390,8 @@ async function takeOverDeadLock(
     } finally {
       await guard.close();
     }
-    if ((await fs.readFile(lockPath, 'utf8')) !== originalRaw) return { taken: false };
+    await context.beforeRecheck?.();
+    if ((await readCappedLockText(lockPath))?.text !== originalRaw) return { taken: false };
     await fs.unlink(lockPath);
     await reportTakeover(
       {
@@ -374,7 +408,7 @@ async function takeOverDeadLock(
     return { taken: false };
   } finally {
     try {
-      if ((await fs.readFile(guardPath, 'utf8')) === guardToken) {
+      if ((await readCappedLockText(guardPath))?.text === guardToken) {
         await fs.unlink(guardPath);
       }
     } catch {
@@ -411,6 +445,7 @@ export async function withFileLock<T>(
     bootStartMs: options?.bootStartMs ?? Date.now() - uptime() * 1000,
     isPidAlive: options?.isPidAlive ?? processExists,
     onTakeover: options?.onTakeover,
+    beforeRecheck: options?.beforeTakeoverRecheck,
   };
   const token = JSON.stringify({
     pid: process.pid,
@@ -481,8 +516,8 @@ export async function withFileLock<T>(
     return await fn();
   } finally {
     try {
-      const current = await fs.readFile(lockPath, 'utf8');
-      if (current.trim() === token.trim()) {
+      const current = (await readCappedLockText(lockPath))?.text;
+      if (current !== undefined && current.trim() === token.trim()) {
         await fs.unlink(lockPath);
       }
     } catch {
