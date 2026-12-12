@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest';
 import type { AttemptRecord, AttemptRunnerRecord, ActionJournalEntryRecord } from '../../../domain/execution-records.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import type { AdvanceLaneRunRequest, SessionStartGate } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { DispatchAttemptRequest } from '../../ports/in/DispatchAttemptPort.in-port.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
@@ -135,6 +136,10 @@ interface HarnessOptions {
   readonly appendThrows?: boolean;
   /** The error name a `throw` step raises. */
   readonly throwName?: string;
+  /** RSTPARK1c: make the attempt a fix attempt on the named fix seat. */
+  readonly fixSeat?: { readonly tool: string; readonly planTool?: string; readonly seatId?: string };
+  /** RSTPARK1c: records `dispatch` when the runner is called. */
+  readonly order?: string[];
 }
 
 async function makeHarness(options: HarnessOptions): Promise<Harness> {
@@ -144,7 +149,31 @@ async function makeHarness(options: HarnessOptions): Promise<Harness> {
   const executionJournal = new ExecutionJournalAdapter();
   const dispatchRequests: DispatchAttemptRequest[] = [];
   const manifestJson = options.manifestJson ?? MANIFEST_JSON;
-  const attempt = { ...attemptFixture(), briefDigest: digestFor(manifestJson) };
+  const fix = options.fixSeat;
+  const attempt: AttemptRecord = {
+    ...attemptFixture(),
+    briefDigest: digestFor(manifestJson),
+    ...(fix === undefined
+      ? {}
+      : {
+          kind: 'fix' as const,
+          fixNumber: 1,
+          priorAttemptId: 'attempt-prior-1',
+          seatPlan: {
+            ...SEAT_PLAN,
+            fix: [{ id: 'fx-agy', model: 'model-example-3', tool: fix.planTool ?? fix.tool }],
+          },
+          seatSelection: {
+            role: 'fix' as const,
+            seatIndex: 0,
+            seatId: fix.seatId ?? 'fx-agy',
+            model: 'model-example-3',
+            tool: fix.tool,
+            variant: null,
+            agent: null,
+          },
+        }),
+  };
   expect((await runRepo.create(runRecord())).outcome).toBe('saved');
   expect(
     (await runRepo.acquireLease(RUN_ID, { holderId: HOLDER, observedFence: 0, leaseUntilIso: LEASE_UNTIL, nowIso: NOW }))
@@ -221,6 +250,7 @@ async function makeHarness(options: HarnessOptions): Promise<Harness> {
       dispatchAttempt: {
         dispatchAttempt: async (request) => {
           dispatchRequests.push(request);
+          options.order?.push('dispatch');
           return { outcome: 'started', attempt: { ...attempt, id: request.attemptId }, sessionId: 'session-example-1' };
         },
       },
@@ -230,12 +260,13 @@ async function makeHarness(options: HarnessOptions): Promise<Harness> {
   return harness;
 }
 
-function advance(harness: Harness) {
+function advance(harness: Harness, startGate?: AdvanceLaneRunRequest['startGate']) {
   return new AdvanceLaneRunUseCase(harness.deps).advanceLaneRun({
     runId: RUN_ID,
     lease: { holderId: HOLDER, fence: 1 },
     halted: false,
     nowIso: LATER,
+    ...(startGate === undefined ? {} : { startGate }),
   });
 }
 
@@ -346,6 +377,95 @@ describe('RSTPARK1a: an unreadable frozen manifest at dispatch waits before it p
 
   it('a journal list the snapshot refuses parks dispatch with dispatch-inputs-unreadable on the first advance', async () => {
     await expectImmediatePark(await makeHarness({ reads: ['throw'], isProxy: () => true }));
+  });
+});
+
+const AGY_MANIFEST = JSON.stringify({
+  stepLimit: 100,
+  timeLimitSeconds: 2700,
+  expectedArtifacts: [],
+  modelAssignment: { seatTool: 'agy' },
+});
+const AGY_FIX = { tool: 'agy' } as const;
+
+async function expectInputsUnreadablePark(harness: Harness): Promise<void> {
+  expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'dispatch' });
+  expect(harness.dispatchRequests).toEqual([]);
+  const results = (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.kind === 'result');
+  expect(results).toContainEqual(expect.objectContaining({ outcome: 'refused', reasonCode: 'dispatch-inputs-unreadable' }));
+  expect(results).not.toContainEqual(expect.objectContaining({ reasonCode: 'seat-not-expressible' }));
+}
+
+describe('RSTPARK1c: a fix attempt on a non-opencode seat gets the same bounded manifest wait', () => {
+  it('an agy fix attempt with a null manifest read waits twice, journals two refused wait entries, then dispatches on the agy fix seat when the third read is readable', async () => {
+    const harness = await makeHarness({ reads: ['null', 'null', 'ok'], manifestJson: AGY_MANIFEST, fixSeat: AGY_FIX });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'manifest-unreadable' });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'manifest-unreadable' });
+    expect((await waitEntries(harness)).map((entry) => entry.id)).toEqual([`${PREFIX}1`, `${PREFIX}2`]);
+    expect(harness.dispatchRequests).toEqual([]);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'dispatch', reasonCode: 'dispatch-started' });
+    expect(harness.dispatchRequests).toHaveLength(1);
+    expect(harness.dispatchRequests[0]?.seatOverride).toMatchObject({ model: 'model-example-3', setBy: 'conductor' });
+  });
+
+  it('an agy fix attempt whose manifest read throws a transient error waits twice and dispatches when the third read is readable', async () => {
+    const harness = await makeHarness({ reads: ['throw', 'throw', 'ok'], manifestJson: AGY_MANIFEST, fixSeat: AGY_FIX });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'manifest-unreadable' });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'manifest-unreadable' });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'dispatch', reasonCode: 'dispatch-started' });
+    expect(harness.dispatchRequests).toHaveLength(1);
+  });
+
+  it('an agy fix attempt whose manifest read returns null on every pass waits twice, then parks dispatch-inputs-unreadable and never seat-not-expressible', async () => {
+    const harness = await makeHarness({ reads: ['null', 'null', 'null'], manifestJson: AGY_MANIFEST, fixSeat: AGY_FIX });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'manifest-unreadable' });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'manifest-unreadable' });
+    await expectInputsUnreadablePark(harness);
+    expect(await waitEntries(harness)).toHaveLength(2);
+  });
+
+  it('an agy fix attempt on an unresolvable recorded host parks dispatch-inputs-unreadable at once with no wait entry', async () => {
+    const harness = await makeHarness({
+      reads: ['throw'], throwName: 'UnresolvableRecordedHostError', manifestJson: AGY_MANIFEST, fixSeat: AGY_FIX,
+    });
+    await expectInputsUnreadablePark(harness);
+    expect(await waitEntries(harness)).toEqual([]);
+  });
+
+  it('a fix attempt whose seat is not the frozen plan seat parks at once with a null manifest and journals no wait entry', async () => {
+    const harness = await makeHarness({
+      reads: ['null'], manifestJson: AGY_MANIFEST, fixSeat: { tool: 'agy', planTool: 'opencode' },
+    });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'dispatch' });
+    expect(harness.dispatchRequests).toEqual([]);
+    expect(await waitEntries(harness)).toEqual([]);
+  });
+
+  it('on an unreadable manifest the endpoint stagger is not asked during the wait, and on the readable pass it is asked before the runner is called', async () => {
+    const order: string[] = [];
+    const startGate: SessionStartGate = {
+      tryStart: () => ({ ok: true }),
+      tryStartForEndpoint: () => {
+        order.push('stagger');
+        return { ok: true };
+      },
+    };
+    const harness = await makeHarness({ reads: ['null', 'ok'], manifestJson: AGY_MANIFEST, fixSeat: AGY_FIX, order });
+    expect(await advance(harness, startGate)).toEqual({ outcome: 'waiting', reason: 'manifest-unreadable' });
+    expect(order).toEqual([]);
+    expect(await advance(harness, startGate)).toMatchObject({ outcome: 'acted', reasonCode: 'dispatch-started' });
+    expect(order).toEqual(['stagger', 'dispatch']);
+  });
+});
+
+describe('classifyCollectManifestRead on a null read', () => {
+  it('returns manifest-unreadable with cause null when the manifest read returns null', async () => {
+    const harness = await makeHarness({ reads: ['null'] });
+    const attempt = await harness.deps.attemptRepo.findAttemptById('attempt-example-1');
+    expect(await classifyCollectManifestRead(attempt as AttemptRecord, harness.deps.artifactPort)).toMatchObject({
+      kind: 'manifest-unreadable',
+      cause: 'null',
+    });
   });
 });
 
