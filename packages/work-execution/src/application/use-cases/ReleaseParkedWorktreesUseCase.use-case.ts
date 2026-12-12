@@ -384,7 +384,7 @@ export class ReleaseParkedWorktreesUseCase {
     if (
       workspace === undefined ||
       typeof workspace.inspectWorktreeForRemoval !== 'function' ||
-      typeof workspace['removeWorktree'] !== 'function' ||
+      typeof workspace.removeWorktree !== 'function' ||
       remote?.pushBranch === undefined ||
       remote.readRemoteBranchHead === undefined ||
       workspace.archiveWorktreeHead === undefined
@@ -448,10 +448,9 @@ export class ReleaseParkedWorktreesUseCase {
     if (!(await this.stillParked(context))) {
       return refuse('state-changed');
     }
-    const { removeWorktree: removeFn } = workspace;
     const lastActivityIso = second.facts.lastActivityIso;
     const removed = await this.call(() =>
-      removeFn.call(workspace, {
+      workspace.removeWorktree({
         repositoryRoot: clonePath,
         worktreeRoot: context.worktreeRoot,
         worktreePath: attempt.worktreePath,
