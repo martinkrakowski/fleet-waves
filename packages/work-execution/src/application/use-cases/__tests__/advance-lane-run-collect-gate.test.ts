@@ -1477,6 +1477,10 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
       const harness = await makeHarness(runRecord(), [attempt]);
       await harness.setManifest(null);
       await conduct(harness, 'collecting', NOW);
+      // RSTPARK1b: two transient waits, then the refusal.
+      for (let wait = 0; wait < 2; wait += 1) {
+        expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'manifest-unreadable' });
+      }
       expect(await advance(harness)).toEqual({
         outcome: 'acted',
         step: 'collect',

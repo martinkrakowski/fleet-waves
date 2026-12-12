@@ -21,7 +21,7 @@ import { parseStopReason, MODEL_REFUSAL_CLASSES } from '../../../domain/value-ob
 import { conductedRunnerOf } from './conducted-host.js';
 import type { AdvanceStepContext, AdvanceStepRefusal, GatheredLaneRunFacts } from './step-context.js';
 import { appendConduct, appendRunIntent, appendRunResult, ceilingPark, performPark, refusedResult, saveOrRefuse } from './step-context.js';
-import { manifestExpectedArtifacts, manifestPositiveInteger, manifestTimeLimitSeconds, readVerifiedFrozenManifest } from './frozen-manifest.js';
+import { manifestExpectedArtifacts, manifestPositiveInteger, manifestTimeLimitSeconds, classifyCollectManifestRead, frozenManifestUnreadableRetryOf, FROZEN_MANIFEST_UNREADABLE_DETAIL } from './frozen-manifest.js';
 import { performFixPrepare } from './review-fix.js';
 import { parkSpentOneWayKey } from './merge.js';
 import { isDirtyWorktreeDetail, lastDispatchLeftDirtyWorktree, lastStopLeftTimedOutSeat } from './dirty-handover.js';
@@ -735,7 +735,8 @@ export async function performDispatch(ctx: AdvanceStepContext,
   if (spent !== null) {
     return spent;
   }
-  const manifest = await readVerifiedFrozenManifest(latest, ctx.deps.artifactPort, ctx.deps.computeDigest);
+  const classified = await classifyCollectManifestRead(latest, ctx.deps.artifactPort, ctx.deps.computeDigest);
+  const manifest = classified.kind === 'verified' ? classified.manifest : null;
   const { stepLimit, timeLimitSeconds, expectedArtifacts, briefPackagePath, briefDigest } =
     dispatchInputsOf(latest, manifest);
   const inputsReadable =
@@ -752,6 +753,19 @@ export async function performDispatch(ctx: AdvanceStepContext,
   // sets one) never dispatches: it refuses and parks with a fixed detail,
   // never a guessed or inherited seat field.
   const fixSeat = escalationGuardedSeat(ctx, record, facts, latest, fixSeatForDispatch(latest, manifest));
+  // RSTPARK1a: a read that threw or returned null (an ssh exit 255 does) is
+  // transient. Wait up to FROZEN_MANIFEST_UNREADABLE_MAX_RETRIES passes,
+  // counted in the execution journal, before the park below. The wait returns
+  // BEFORE the endpoint stagger is asked and appends no run-journal intent, so
+  // pending-intent crash-replay is unchanged. A refused fix seat, a digest
+  // mismatch or any other failure never waits.
+  // An unresolvable recorded host (renamed or unknown) is permanent: it parks at once.
+  if (classified.kind === 'manifest-unreadable' && classified.unresolvableHost !== true && fixSeat.kind !== 'refused') {
+    const waited = await waitForUnreadableManifest(ctx, record, latest, request);
+    if (waited !== null) {
+      return waited;
+    }
+  }
   // CO13: the endpoint stagger is asked only when this dispatch can start a
   // session (mirroring the global gate), so a refused fix seat or unreadable
   // inputs report their own refusal at once instead of waiting first.
@@ -774,6 +788,45 @@ export async function performDispatch(ctx: AdvanceStepContext,
     if (endpointCheck.kind === 'grant' && !contact.runnerContacted) {
       request.startGate?.releaseStartForEndpoint?.(request.runId);
     }
+  }
+}
+
+/**
+ * Journals one counted wait for an unreadable frozen manifest and returns the
+ * waiting result, or null when the dispatch must fall through to the existing
+ * park (budget spent, journal unreadable or unwritable). Never throws.
+ */
+async function waitForUnreadableManifest(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  request: AdvanceLaneRunRequest,
+): Promise<AdvanceLaneRunResult | null> {
+  const journal = ctx.deps.executionJournal;
+  if (journal.appendJournalEntry === undefined) {
+    return null;
+  }
+  try {
+    const entries: unknown = await journal.listJournalEntriesForAttempt(latest.id);
+    const prefix = `${latest.id}:dispatch:${FROZEN_MANIFEST_UNREADABLE_DETAIL}:`;
+    const retry = frozenManifestUnreadableRetryOf(entries, 'dispatch', ctx.deps.isProxy ?? (() => false), prefix);
+    if (retry.kind !== 'wait') {
+      return null;
+    }
+    await journal.appendJournalEntry({
+      id: `${prefix}${retry.count + 1}`,
+      attemptId: latest.id,
+      workOrderId: record.workOrderId,
+      action: 'dispatch',
+      baseCommit: latest.baseCommit,
+      recordedAtIso: request.nowIso,
+      status: 'refused',
+      sessionId: null,
+      detail: FROZEN_MANIFEST_UNREADABLE_DETAIL,
+    });
+    return { outcome: 'waiting', reason: 'manifest-unreadable' };
+  } catch {
+    return null;
   }
 }
 

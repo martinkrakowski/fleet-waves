@@ -681,22 +681,22 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@hexagen-monaco/arch-linter@npm:0.16.0":
-  version: 0.16.0
-  resolution: "@hexagen-monaco/arch-linter@npm:0.16.0"
+"@hexagen-monaco/arch-linter@npm:0.17.4":
+  version: 0.17.4
+  resolution: "@hexagen-monaco/arch-linter@npm:0.17.4"
   dependencies:
     js-yaml: "npm:^4.1.1"
     ts-morph: "npm:^27.0.2"
     zod: "npm:^3.23.8"
   bin:
     hexagen-lint: dist/cli.js
-  checksum: 10c0/f26effa882b0196ef05a0893830493884e3e212a8a9696b79164afeb935a089ae0489babd16ad8ad7bcd1d0e2b6331ebc0536b0fa201d90f5e0b187ee0091309
+  checksum: 10c0/c6c43355f3bd5e5fad1a7036aa6cf090e6b307e2a7f0fecc0b0a26c57a8d808bd8f262e8f811d23e61a5a1596d712312884fdabdcb88449df6313aa8e7d0b697
   languageName: node
   linkType: hard
 
-"@hexagen-monaco/sync@npm:0.16.0":
-  version: 0.16.0
-  resolution: "@hexagen-monaco/sync@npm:0.16.0"
+"@hexagen-monaco/sync@npm:0.17.4":
+  version: 0.17.4
+  resolution: "@hexagen-monaco/sync@npm:0.17.4"
   dependencies:
     commander: "npm:^14.0.3"
     js-yaml: "npm:^4.1.1"
@@ -704,7 +704,7 @@ __metadata:
     zod: "npm:^3.23.8"
   bin:
     hexagen: dist/cli.js
-  checksum: 10c0/8131c349dd2cdafb6e1489f61a246bc5142ad0242d8f38a183ff296ac1c9acc5d73490f709945a95025f0b3ddeecfc5f16a917c5f36d936726acaf224d961bb3
+  checksum: 10c0/d2b51fad010e5f94a97be89dd06da688d5df0a9831560508d97256ab7a122c31a30cf707782605d01e973b636a4dd692825ef7909aa93fb8db95b7e6a0251f25
   languageName: node
   linkType: hard
 
@@ -3825,8 +3825,8 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "fleet@workspace:."
   dependencies:
-    "@hexagen-monaco/arch-linter": "npm:0.16.0"
-    "@hexagen-monaco/sync": "npm:0.16.0"
+    "@hexagen-monaco/arch-linter": "npm:0.17.4"
+    "@hexagen-monaco/sync": "npm:0.17.4"
     "@vitest/coverage-v8": "npm:^4.1.0"
     eslint: "npm:^9.0.0"
     prettier: "npm:^3.0.0"

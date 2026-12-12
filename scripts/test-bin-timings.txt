@@ -19,7 +19,6 @@ tests/fleet-host-bootstrap.test.sh 3 3
 tests/gate-slot.test.sh 16 16
 tests/hexagen-contract.test.sh 1 1
 tests/kill-worktree-tree.test.sh 13 13
-tests/lint-arch.test.sh 3 3
 tests/lane-diff-check-owned-paths.test.sh 4 4
 tests/lane-diff-check-lint-suppression.test.sh 2 2
 tests/lane-diff-check.test.sh 43 43

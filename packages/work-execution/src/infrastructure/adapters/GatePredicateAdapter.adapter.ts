@@ -94,7 +94,7 @@ import {
   gateArgvEquals,
 } from '../../domain/ci-gate-parity.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
-import { DetachedGateJobs, gateJobKeyHash, type BatchJobStatusResult } from './DetachedGateJobs.helper.js';
+import { DetachedGateJobs, gateJobKeyHash, type BatchJobStatusResult, type DetachedPollRequest, type DetachedPollResult } from './DetachedGateJobs.helper.js';
 import type { DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
 import type { GateJobRecord } from '../../application/ports/out/GatePredicatePort.out-port.js';
 
@@ -127,6 +127,19 @@ export interface GatePredicateAdapterOptions {
   readonly detachedGateJobs?: boolean;
   /** Host state root and ptrace-scope file for the detached jobs; tests only. */
   readonly detachedGateJobOptions?: DetachedGateJobsOptions;
+  /**
+   * GATESETTLE: how long a freshly started detached command is waited for before one read of its job.
+   * A finished answer is used in the same call, so short commands do not cost a conductor pass each.
+   * Default 10000. A value that is not a finite number >= 0 means 0 (settle off); clamped to at most 30000.
+   */
+  readonly gateSettleMs?: number;
+  /**
+   * The budget of ONE `evaluateGatePredicates` call (not of a conductor pass) that bounds the settle sleeps and
+   * reads. Default 180000. A non-finite value or one below 1000 falls back to the default.
+   */
+  readonly gatePassBudgetMs?: number;
+  /** The sleep of the settle; default a `setTimeout` promise. Tests inject a fake clock. */
+  readonly gateSleep?: (ms: number) => Promise<void>;
 }
 
 /**
@@ -169,6 +182,9 @@ const RESOURCE_EXHAUSTED_EXIT_CODES: ReadonlySet<number> = new Set([137, 143]);
 /** The slot wait may use at most a third of the command budget, capped at 600 s. */
 const GATE_SLOT_MAX_WAIT_SECONDS = 600;
 const GATE_SLOT_WAIT_DIVISOR_MS = 3000;
+/** How often a detached command that hit the slot wait limit is started again in the same gate generation. */
+const GATE_SLOT_RETRY_MAX = 3;
+const GATE_SLOT_RETRIES_EXHAUSTED_DETAIL = 'gate slot wait retries exhausted';
 const GIT_TIMEOUT_MS = 60 * 1000;
 /**
  * Unit GATE1: CI's `e2e` job bounds `yarn build` plus both e2e steps to 15
@@ -288,12 +304,30 @@ interface DetachedGateContext {
    * awaited, never re-run.
    */
   batchStatuses?: Promise<BatchJobStatusResult>;
+  /**
+   * The per-job `poll` answer of each known job, read at most once per evaluation (one pass, one fresh
+   * process): a second caller of the same pass gets the first answer. Nothing is kept across passes.
+   */
+  readonly polledThisPass: Map<string, DetachedPollResult>;
+  /** The call's deadline (the call's start plus the pass budget); the settle never sleeps or reads past it. */
+  readonly passDeadlineMs: number;
+  /** Settle chains (start, sleep, read) begun by this call; capped at `MAX_SETTLE_STARTS_PER_PASS`. */
+  settleStarts: number;
 }
 
 /** A detached job still running (or waiting for a start slot): the caller reports `pending`. */
 const JOB_PENDING = Symbol('gate-job-pending');
 /** How long past a journalled deadline an unreachable host is waited for before the job counts as lost. */
 const UNREACHABLE_GRACE_MS = 5 * 60 * 1000;
+/** GATESETTLE: the most start-settle-read chains one call runs. */
+const MAX_SETTLE_STARTS_PER_PASS = 8;
+/** GATESETTLE: time kept before the call's deadline for the settle read, and the cap on that read. */
+const SETTLE_READ_RESERVE_MS = 5000;
+/** GATESETTLE: a settle sleep shorter than this is not worth taking. */
+const MIN_SETTLE_SLEEP_MS = 500;
+const DEFAULT_GATE_SETTLE_MS = 10000;
+const MAX_GATE_SETTLE_MS = 30000;
+const DEFAULT_GATE_PASS_BUDGET_MS = 180000;
 /** Yarn's marker that the worktree's dependencies are installed (node-modules linker). */
 const YARN_STATE_FILE = join('node_modules', '.yarn-state.yml');
 const YARN_INSTALL_ARGV: readonly string[] = ['yarn', 'install', '--immutable'];
@@ -418,6 +452,11 @@ const COMMAND_RUN_ERROR_CODES: ReadonlySet<CommandRunErrorCode> = new Set(['time
 /** A run that never reported a completed exit is not a verdict. Untrusted runtime input: an unusable shape reads as failed. */
 function gitFailed(run: unknown): boolean {
   return !isUsableRun(run) || run.error !== undefined || run.exitCode === null;
+}
+
+/** The job role of attempt `attempt` of command `index`: `c<index>` first, then `c<attempt * 100 + index>`. */
+function retryRole(index: number, attempt: number): string {
+  return 'c' + String(attempt * 100 + index);
 }
 
 /** The last stderr line after stripping one trailing newline, trimmed. */
@@ -1127,6 +1166,9 @@ export class GatePredicateAdapter implements GatePredicatePort {
   private readonly receiptReuse: GateReceiptReuseWiring | undefined;
   private readonly detachedGateJobs: boolean;
   private readonly detachedGateJobOptions: DetachedGateJobsOptions;
+  private readonly gateSettleMs: number;
+  private readonly gatePassBudgetMs: number;
+  private readonly gateSleep: (ms: number) => Promise<void>;
   /** One budget per host, shared by every lane gated through this adapter. */
   private readonly budgets = new Map<string, GateSlotBudget>();
   /** PF1: in-memory, bounded caches of the batched receipt-input probes (never on disk, failures never stored). */
@@ -1154,6 +1196,20 @@ export class GatePredicateAdapter implements GatePredicatePort {
     this.receiptReuse = options.receiptReuse;
     this.detachedGateJobs = options.detachedGateJobs === true;
     this.detachedGateJobOptions = options.detachedGateJobOptions ?? {};
+    const settle = options.gateSettleMs === undefined ? DEFAULT_GATE_SETTLE_MS : options.gateSettleMs;
+    this.gateSettleMs =
+      typeof settle === 'number' && Number.isFinite(settle) && settle >= 0
+        ? Math.min(settle, MAX_GATE_SETTLE_MS)
+        : 0;
+    const budgetMs = options.gatePassBudgetMs;
+    this.gatePassBudgetMs =
+      typeof budgetMs === 'number' && Number.isFinite(budgetMs) && budgetMs >= 1000
+        ? budgetMs
+        : DEFAULT_GATE_PASS_BUDGET_MS;
+    this.gateSleep =
+      typeof options.gateSleep === 'function'
+        ? options.gateSleep
+        : (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms));
   }
 
   async evaluateGatePredicates(
@@ -1240,7 +1296,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         }
       }
       if (allStarted || (sequentialSet && anyStarted)) {
-        await this.holdWhileKnownJobsRun(early);
+        await this.holdWhileKnownJobsRun(early, true);
         if (early.running.length > 0) {
           return { outcome: 'pending', jobs: [...early.running] };
         }
@@ -1314,7 +1370,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // ASYNC-GATE: while a journalled job still runs, a commit or diff predicate that does not pass (a transient
     // ssh failure, files a running build left behind) decides nothing; the gate stays pending until its jobs end.
     if (detached !== undefined && detached.known.size > 0 && (commit.verdict !== 'pass' || diff.verdict !== 'pass')) {
-      await this.holdWhileKnownJobsRun(detached);
+      await this.holdWhileKnownJobsRun(detached, false);
     }
     const commandResults = await this.runCommands(
       executor,
@@ -1366,7 +1422,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
    * deadline, missing from the batch, or a failed batch — falls through to the per-job `poll`, which
    * alone verifies the MAC, kills and marks a timeout and reads the tails.
    */
-  private async holdWhileKnownJobsRun(detached: DetachedGateContext): Promise<void> {
+  private async holdWhileKnownJobsRun(detached: DetachedGateContext, skipFinished: boolean): Promise<void> {
     const batch = await this.batchStatusesFor(detached);
     for (const known of detached.known.values()) {
       const status = batch.ok ? batch.statuses.get(known.jobRef) : undefined;
@@ -1379,14 +1435,13 @@ export class GatePredicateAdapter implements GatePredicatePort {
         detached.running.push(known);
         continue;
       }
-      const polled = await detached.jobs.poll({
-        jobRef: known.jobRef,
-        key: known.key,
-        mode: 'read',
-        timeoutMs: this.commandTimeoutMs,
-        argv: [],
-        maxOutputBytes: 1,
-      });
+      // The first hold of a pass (before any command is evaluated) has nothing to learn from a job the
+      // batch reports FINISHED: it cannot be waiting. The second hold keeps polling it, so a transport
+      // failure after the batch read still leaves the gate pending.
+      if (skipFinished && batch.ok && status?.state === 'FINISHED') {
+        continue;
+      }
+      const polled = await this.pollKnownOnce(detached, known);
       const waiting =
         polled.state === 'running' ||
         (polled.state === 'unreachable' && this.nowMs() <= Date.parse(known.deadlineIso) + UNREACHABLE_GRACE_MS);
@@ -1394,6 +1449,24 @@ export class GatePredicateAdapter implements GatePredicatePort {
         detached.running.push(known);
       }
     }
+  }
+
+  /** One per-job `read` poll of a journalled job, answered from the pass's memo when this pass already polled it. Never throws. */
+  private async pollKnownOnce(detached: DetachedGateContext, known: GateJobRecord): Promise<DetachedPollResult> {
+    const earlier = detached.polledThisPass.get(known.jobRef);
+    if (earlier !== undefined) {
+      return earlier;
+    }
+    const polled = await detached.jobs.poll({
+      jobRef: known.jobRef,
+      key: known.key,
+      mode: 'read',
+      timeoutMs: this.commandTimeoutMs,
+      argv: [],
+      maxOutputBytes: this.maxOutputBytes,
+    });
+    detached.polledThisPass.set(known.jobRef, polled);
+    return polled;
   }
 
   /**
@@ -1453,7 +1526,69 @@ export class GatePredicateAdapter implements GatePredicatePort {
       queued: false,
       active: 0,
       capacity: budget.capacity,
+      polledThisPass: new Map(),
+      passDeadlineMs: this.nowMs() + this.gatePassBudgetMs,
+      settleStarts: 0,
     };
+  }
+
+  /**
+   * GATESETTLE: after a start answered `running`, sleep briefly and read the job once. Returns the answer only
+   * when it is `done` (the poll has verified the MAC); anything else, a throw, or a read that outlasts the
+   * reserve returns null so the start's `running` answer stands. The sleep is clamped to the call's remaining
+   * budget minus the reserve; the read is raced against a real timer of at most the reserve. A hung read stops
+   * every further settle of this call. Calls `jobs.poll` directly: it never touches `polledThisPass`, which
+   * holds known jobs only.
+   */
+  private async settleRead(
+    detached: DetachedGateContext,
+    request: DetachedPollRequest,
+  ): Promise<DetachedPollResult | null> {
+    if (this.gateSettleMs === 0 || detached.settleStarts >= MAX_SETTLE_STARTS_PER_PASS) {
+      return null;
+    }
+    const sleepMs = Math.min(
+      this.gateSettleMs,
+      detached.passDeadlineMs - this.nowMs() - SETTLE_READ_RESERVE_MS,
+    );
+    if (!(sleepMs >= MIN_SETTLE_SLEEP_MS)) {
+      return null;
+    }
+    detached.settleStarts += 1;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const stop = (): null => {
+      detached.settleStarts = MAX_SETTLE_STARTS_PER_PASS;
+      return null;
+    };
+    const raceTimer = (ms: number): Promise<null> =>
+      new Promise<null>((resolve) => {
+        timers.push(setTimeout(() => resolve(null), Math.max(0, ms)));
+      });
+    try {
+      // The sleep itself is raced against the time left, so a sleep that never resolves cannot hang the call.
+      const slept = this.gateSleep(sleepMs).then(() => true as const);
+      slept.catch(() => undefined);
+      const sleepOutcome = await Promise.race([slept, raceTimer(detached.passDeadlineMs - this.nowMs())]);
+      if (sleepOutcome === null || this.nowMs() >= detached.passDeadlineMs) {
+        return stop();
+      }
+      const readBudgetMs = Math.min(SETTLE_READ_RESERVE_MS, detached.passDeadlineMs - this.nowMs());
+      const read = detached.jobs.poll({ ...request, mode: 'read' });
+      // A read that rejects after losing the race must not surface as an unhandled rejection.
+      read.catch(() => undefined);
+      const answer = await Promise.race([read, raceTimer(readBudgetMs)]);
+      // A read that completes after the deadline is never accepted.
+      if (answer === null || answer.state !== 'done' || this.nowMs() > detached.passDeadlineMs) {
+        return stop();
+      }
+      return answer;
+    } catch {
+      return null;
+    } finally {
+      for (const timer of timers) {
+        clearTimeout(timer);
+      }
+    }
   }
 
   /**
@@ -1518,15 +1653,27 @@ export class GatePredicateAdapter implements GatePredicatePort {
       }
     }
     detached.active += 1;
-    const polled = await detached.jobs.poll({
+    const startRequest: DetachedPollRequest = {
       jobRef,
       key,
-      mode: known === undefined ? 'start' : 'read',
+      mode: 'start',
       runId: detached.runId,
       timeoutMs: options.timeoutMs,
       argv,
       maxOutputBytes: options.maxBufferBytes,
-    });
+    };
+    let polled = known !== undefined
+      ? await this.pollKnownOnce(detached, known)
+      : await detached.jobs.poll(startRequest);
+    // GATESETTLE: only a job started by this call settles (a known job never does), and never the install.
+    // The settle holds this gate-slot budget turn for at most `gateSettleMs` plus the bounded read; a long
+    // command costs at most one settle wait, at its start.
+    if (polled.state === 'running' && known === undefined && role !== 'install') {
+      const settled = await this.settleRead(detached, startRequest);
+      if (settled !== null && settled.state === 'done') {
+        polled = settled;
+      }
+    }
     if (polled.state === 'running') {
       detached.running.push(
         known ?? prepared ?? {
@@ -2193,6 +2340,15 @@ export class GatePredicateAdapter implements GatePredicatePort {
     return this.diffUnknown(started, 'diff check error: ' + result.reason);
   }
 
+  /** The highest retry attempt already journalled for a command; at most GATE_SLOT_RETRY_MAX lookups. */
+  private currentAttempt(detached: DetachedGateContext, index: number): number {
+    let n = 0;
+    while (n < GATE_SLOT_RETRY_MAX && detached.known.has(detached.keyHash + '-' + retryRole(index, n + 1))) {
+      n += 1;
+    }
+    return n;
+  }
+
   private async runCommand(
     executor: CommandExecutorPort,
     worktreePath: string,
@@ -2252,79 +2408,94 @@ export class GatePredicateAdapter implements GatePredicatePort {
       [...ciEnvPrefix(command), ...command.argv],
       waitSeconds,
     );
+    // KF-30b: with a declared gate slot, exit 75 whose LAST stderr line (after
+    // one trailing newline) is the fixed `gate-slot` line is host congestion,
+    // not the command's own verdict — earlier stderr lines (ssh warnings) do
+    // not matter. A detached slot wait is retried in place, in the same gate
+    // generation, at most GATE_SLOT_RETRY_MAX times, each retry on the role
+    // `c<attempt * 100 + index>`; a retry that is still running leaves the pass
+    // pending and carries no cause. Exhaustion, or a run without detached
+    // jobs, returns `unknown` with cause `gate-slot-wait-limit`, which parks
+    // the run `ambiguous` at the gate, fail closed and visible to the owner.
+    // A run carrying an executor error (such as an executor timeout) is never
+    // congestion, even when its partial stderr ends with the fixed line — its
+    // exit code is not the command's verdict. Without a declared gate slot,
+    // exit 75 is the command's own result. Any other exit 75 stays the
+    // command's result.
+    let attempt = ciRunState.detached === undefined ? 0 : this.currentAttempt(ciRunState.detached, index);
     let run: CommandRunResult;
-    try {
-      const ran = await this.runMaybeDetached(
-        executor,
-        ciRunState.detached,
-        'c' + String(index),
-        worktreePath,
-        argv,
-        { timeoutMs: effectiveTimeoutMs, maxBufferBytes: this.maxOutputBytes },
-      );
-      if (ran === JOB_PENDING) {
+    let slotWait = false;
+    for (;;) {
+      try {
+        const ran = await this.runMaybeDetached(
+          executor,
+          ciRunState.detached,
+          retryRole(index, attempt),
+          worktreePath,
+          argv,
+          { timeoutMs: effectiveTimeoutMs, maxBufferBytes: this.maxOutputBytes },
+        );
+        if (ran === JOB_PENDING) {
+          return {
+            name,
+            kind: 'command',
+            verdict: 'unknown',
+            exitCode: null,
+            durationMs: this.nowMs() - started,
+            detail: 'gate job still running',
+          };
+        }
+        run = ran.run;
+        if (ran.elapsedMs !== null) {
+          // A detached job's own wall time, from the host clock, not this poll's.
+          started = this.nowMs() - ran.elapsedMs;
+        }
+      } catch {
         return {
           name,
           kind: 'command',
           verdict: 'unknown',
           exitCode: null,
           durationMs: this.nowMs() - started,
-          detail: 'gate job still running',
+          detail: 'command did not complete',
         };
       }
-      run = ran.run;
-      if (ran.elapsedMs !== null) {
-        // A detached job's own wall time, from the host clock, not this poll's.
-        started = this.nowMs() - ran.elapsedMs;
+      // Untrusted runtime input: a run whose shape is not a usable record (a
+      // non-string stream, a wrong exit code, a getter on any field) is refused
+      // whole — no field is read afterwards, so a getter is never invoked and a
+      // wrong-typed value can never pass.
+      if (!isUsableRun(run)) {
+        return {
+          name,
+          kind: 'command',
+          verdict: 'unknown',
+          exitCode: null,
+          durationMs: this.nowMs() - started,
+          detail: 'command did not complete',
+        };
       }
-    } catch {
-      return {
-        name,
-        kind: 'command',
-        verdict: 'unknown',
-        exitCode: null,
-        durationMs: this.nowMs() - started,
-        detail: 'command did not complete',
-      };
+      slotWait =
+        gateSlot !== undefined &&
+        run.error === undefined &&
+        run.exitCode === GATE_SLOT_EXIT_CODE &&
+        lastStderrLine(run.stderr) === GATE_SLOT_WAIT_LIMIT_LINE;
+      if (slotWait && ciRunState.detached !== undefined && attempt < GATE_SLOT_RETRY_MAX) {
+        attempt += 1;
+        continue;
+      }
+      break;
     }
-    // Untrusted runtime input: a run whose shape is not a usable record (a
-    // non-string stream, a wrong exit code, a getter on any field) is refused
-    // whole — no field is read afterwards, so a getter is never invoked and a
-    // wrong-typed value can never pass.
-    if (!isUsableRun(run)) {
-      return {
-        name,
-        kind: 'command',
-        verdict: 'unknown',
-        exitCode: null,
-        durationMs: this.nowMs() - started,
-        detail: 'command did not complete',
-      };
-    }
-
-    // KF-30b: with a declared gate slot, exit 75 whose LAST stderr line (after
-    // one trailing newline) is the fixed `gate-slot` line is host congestion,
-    // not the command's own verdict — earlier stderr lines (ssh warnings) do
-    // not matter. A congestion `unknown` verdict parks the run `ambiguous` at
-    // the gate, fail closed and visible to the owner; automatic wait-and-retry
-    // is a separate unit (KF-30c). A run carrying an executor error (such as
-    // an executor timeout) is never congestion, even when its partial stderr
-    // ends with the fixed line — its exit code is not the command's verdict.
-    // Without a declared gate slot, exit 75 is the command's own result. Any
-    // other exit 75 stays the command's result.
-    if (
-      gateSlot !== undefined &&
-      run.error === undefined &&
-      run.exitCode === GATE_SLOT_EXIT_CODE &&
-      lastStderrLine(run.stderr) === GATE_SLOT_WAIT_LIMIT_LINE
-    ) {
+    if (slotWait) {
       return {
         name,
         kind: 'command',
         verdict: 'unknown',
         exitCode: run.exitCode,
         durationMs: this.nowMs() - started,
-        detail: 'gate slot wait limit reached',
+        detail:
+          ciRunState.detached === undefined
+            ? 'gate slot wait limit reached'
+            : GATE_SLOT_RETRIES_EXHAUSTED_DETAIL,
         cause: 'gate-slot-wait-limit',
       };
     }

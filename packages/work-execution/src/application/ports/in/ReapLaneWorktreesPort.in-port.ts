@@ -17,6 +17,13 @@ export interface ReapLaneWorktreesRequest {
    * activity guard still runs.
    */
   readonly forceUnsealed?: boolean;
+  /**
+   * Conductor gc only: a terminal run's worktree whose artifacts were never
+   * collected is removed, without an owner approval, once its branch was
+   * archived under `refs/archive/` in this very pass. Never set by a manual
+   * reap.
+   */
+  readonly archiveUncollected?: boolean;
   /** Clock override for tests; absent falls back to the system clock. */
   readonly nowIso?: string;
   /**

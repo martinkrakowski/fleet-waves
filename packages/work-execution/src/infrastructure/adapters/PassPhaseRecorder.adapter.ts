@@ -67,21 +67,25 @@ export function noteRemoteCall(): () => void {
     }
     const startedAtMs = store.recorder.nowMs();
     store.recorder.addCall(store.phase);
-    let finished = false;
-    return () => {
-      if (finished) {
-        return;
-      }
-      finished = true;
-      try {
-        store.recorder.addCallDuration(store.phase, Math.max(0, store.recorder.nowMs() - startedAtMs));
-      } catch {
-        // Telemetry never affects the command.
-      }
-    };
+    return durationFinisher(store, startedAtMs);
   } catch {
     return () => {};
   }
+}
+
+function durationFinisher(store: PassStore, startedAtMs: number): () => void {
+  let finished = false;
+  return () => {
+    if (finished) {
+      return;
+    }
+    finished = true;
+    try {
+      store.recorder.addCallDuration(store.phase, Math.max(0, store.recorder.nowMs() - startedAtMs));
+    } catch {
+      // Telemetry never affects the command.
+    }
+  };
 }
 
 function noteInActivePhase(count: (recorder: PassPhaseRecorder, phase: ConductorPassPhase) => void): void {
@@ -95,11 +99,28 @@ function noteInActivePhase(count: (recorder: PassPhaseRecorder, phase: Conductor
   }
 }
 
-/** Called by the host agent executor for each verb call it carries; a no-op outside a pass. Never throws. */
-export function noteVerbCall(): void {
-  noteInActivePhase((recorder, phase) => {
-    recorder.addVerbCall(phase);
-  });
+/**
+ * Called by the host agent executor when it starts a verb call; a no-op outside a pass.
+ * Counts the call in `verbCalls` and returns a finisher that adds the call's duration to
+ * `remoteCallMs` once (idempotent). `remoteCalls` is never changed. Never throws.
+ */
+export function noteVerbCall(): () => void {
+  try {
+    const store = context.getStore();
+    if (store === undefined) {
+      return () => {};
+    }
+    store.recorder.addVerbCall(store.phase);
+    let startedAtMs: number;
+    try {
+      startedAtMs = store.recorder.nowMs();
+    } catch {
+      return () => {};
+    }
+    return durationFinisher(store, startedAtMs);
+  } catch {
+    return () => {};
+  }
 }
 
 /** Called when a verb call falls back to the older command path; a no-op outside a pass. Never throws. */

@@ -623,7 +623,7 @@ export type LaneRunWaitReason =
   | 'session-stagger'
   | 'stop-unconfirmed' | 'facts-inconsistent' | 'stop-draining' | 'stop-grace-exceeded'
   | 'gate-congested'
-  | 'review-seat-unavailable';
+  | 'review-seat-unavailable' | 'manifest-unreadable';
 
 export type LaneRunDecision =
   | { readonly kind: 'act'; readonly step: LaneRunKeyStep; readonly key: string; readonly round: number;

@@ -146,6 +146,14 @@ export type RefreshCapacityReservationIfHeldResult =
   | { readonly outcome: 'not-held' }
   | { readonly outcome: 'unknown'; readonly reason: 'unreadable' | 'lock-timeout' };
 
+/**
+ * The answer of `listAllJournalEntries`: every entry across every attempt, or
+ * `per-attempt-only` when the store cannot list them in one bounded read.
+ */
+export type ListAllJournalEntriesResult =
+  | { readonly outcome: 'listed'; readonly entries: readonly ActionJournalEntryRecord[] }
+  | { readonly outcome: 'per-attempt-only' };
+
 export interface ExecutionJournalPort {
   /** Append one journal entry; the journal is append-only evidence. */
   /**
@@ -159,6 +167,13 @@ export interface ExecutionJournalPort {
 
   /** List the journal entries for one attempt in recorded order. */
   listJournalEntriesForAttempt(attemptId: string): Promise<readonly ActionJournalEntryRecord[]>;
+
+  /**
+   * List every journal entry across all attempts in one bounded read. A throw
+   * means the journal is unreadable, never an empty list. `per-attempt-only`
+   * means the store cannot answer in one read: use the per-attempt read.
+   */
+  listAllJournalEntries?(): Promise<ListAllJournalEntriesResult>;
 
   /**
    * Persist one capacity reservation or its release. A held claim never
