@@ -153,7 +153,7 @@ export function readPassOutcomeRing(parsed: unknown): RingRead {
   if (types.isProxy(parsed)) {
     return { ok: false, reason: 'store-unreadable' };
   }
-  const dense = readBoundedDenseArray(parsed, MAX_PASS_OUTCOMES_BYTES);
+  const dense = readBoundedDenseArray(parsed, CONDUCTOR_PASS_OUTCOMES_RING_LENGTH);
   if (dense === null) {
     return { ok: false, reason: 'store-unreadable' };
   }

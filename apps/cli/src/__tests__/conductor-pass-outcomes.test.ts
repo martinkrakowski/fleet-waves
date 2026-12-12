@@ -313,6 +313,19 @@ describe('ConductorPassOutcomeStore (F281c1)', () => {
     }
   });
 
+  it('a ring file holding more than the ring length fails closed without modifying bytes', async () => {
+    const dir = tempDir();
+    const records = Array.from({ length: CONDUCTOR_PASS_OUTCOMES_RING_LENGTH + 1 }, (_, index) =>
+      validRecord(`pass-${index}`),
+    );
+    writeFileSync(join(dir, FILE), JSON.stringify(records));
+    const before = treeOf(dir);
+    const store = new ConductorPassOutcomeStore({ stateDir: dir });
+    expect(await store.list()).toEqual({ outcome: 'unreadable', reason: 'store-unreadable' });
+    expect(await store.append(validInput())).toEqual({ outcome: 'not-recorded', reason: 'store-unreadable' });
+    expect(treeOf(dir)).toEqual(before);
+  });
+
   it('unknown schemaVersion fails closed without overwriting', async () => {
     for (const version of [2, '1']) {
       const dir = tempDir();
