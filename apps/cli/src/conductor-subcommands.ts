@@ -7,6 +7,8 @@
  */
 import type { FleetCliRuntime } from './composition.js';
 import type { ConductorCliOptions } from './conductor.js';
+import { drainCheckCommand } from './conductor-drain-check.js';
+import { haltLiftIfCommand } from './conductor-halt-lift.js';
 import { releaseDueCommand } from './conductor-release-due.js';
 import type { CliIo } from './index.js';
 
@@ -16,6 +18,11 @@ export interface ConductorSubcommand {
   readonly usage: readonly string[];
   /** Explanatory paragraph(s) for CONDUCTOR_HELP, without surrounding blank lines. */
   readonly help: string;
+  /**
+   * Optional: when set, the entry takes a call only when this accepts the arguments after the subcommand;
+   * otherwise the name falls through to the built-in handler (the plain `halt` and `halt --lift`).
+   */
+  readonly claims?: (argv: readonly string[]) => boolean;
   readonly run: (
     argv: readonly string[],
     io: CliIo,
@@ -25,6 +32,29 @@ export interface ConductorSubcommand {
 }
 
 export const CONDUCTOR_SUBCOMMANDS: readonly ConductorSubcommand[] = [
+  {
+    name: 'drain-check',
+    usage: ['fleet-v2 conductor drain-check'],
+    help: `conductor drain-check is read-only: it prints one JSON document, exits 0 when the
+state is drained, 1 when it is not drained or a store could not be read and
+2 on a usage error (it takes no arguments and needs a durable state
+directory). It writes nothing and takes no lock.`,
+    run: (argv, io, _runtime, options) =>
+      drainCheckCommand(argv, io, {
+        ...(options.stateDir === undefined ? {} : { stateDir: options.stateDir }),
+        ...(options.now === undefined ? {} : { now: options.now }),
+      }),
+  },
+  {
+    name: 'halt',
+    usage: ['fleet-v2 conductor halt --lift --if-changed-at <iso>'],
+    help: `conductor halt --lift --if-changed-at lifts the halt only while the record still
+carries that stamp (the changedAtIso a halt that changed the record reported);
+it prints halt-not-ours and exits 1 otherwise, exits 0 when the halt is
+lifted or already clear, and 2 on a usage error.`,
+    claims: (argv) => argv.includes('--if-changed-at'),
+    run: (argv, io, runtime, options) => haltLiftIfCommand(argv, io, runtime, options),
+  },
   {
     name: 'release-due',
     usage: ['fleet-v2 conductor release-due [--checkout <abs>] [--min-interval-minutes <n>]'],
@@ -36,8 +66,10 @@ the checkout first.`,
   },
 ];
 
-export function findConductorSubcommand(name: string): ConductorSubcommand | undefined {
-  return CONDUCTOR_SUBCOMMANDS.find((entry) => entry.name === name);
+export function findConductorSubcommand(name: string, argv?: readonly string[]): ConductorSubcommand | undefined {
+  return CONDUCTOR_SUBCOMMANDS.find(
+    (entry) => entry.name === name && (entry.claims === undefined || (argv !== undefined && entry.claims(argv))),
+  );
 }
 
 /** The table's usage lines, each prefixed with the help block's continuation indent. */

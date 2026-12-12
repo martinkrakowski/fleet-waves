@@ -3596,7 +3596,7 @@ export async function conductorCommand(
     return await premergeCommand(argv.slice(1), io, runtime, options);
   }
   // Table-driven subcommands validate their own arguments (see conductor-subcommands.ts).
-  const tableEntry = findConductorSubcommand(subcommand);
+  const tableEntry = findConductorSubcommand(subcommand, argv.slice(1));
   if (tableEntry !== undefined) {
     return await tableEntry.run(argv.slice(1), io, runtime, options);
   }
