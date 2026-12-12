@@ -3326,6 +3326,22 @@ type MergeRepositoryFields = {
  * so a getter on the entry never runs. Error messages name the field only and
  * never echo the rejected value.
  */
+const MERGE_LAND_ADOPTION_MODES: readonly string[] = ['off', 'shadow', 'live'];
+
+/** F223B-B2: read `landAdoption` through its own data property; the rejected value is never echoed. */
+function readMergeLandAdoption(
+  entry: JsonObject,
+  path: string,
+  errors: string[],
+): MergeRepositoryPolicy['landAdoption'] {
+  const value = readOwnDataProperty(entry as Record<string, unknown>, 'landAdoption');
+  if (typeof value !== 'string' || !MERGE_LAND_ADOPTION_MODES.includes(value)) {
+    errors.push(`${path}.landAdoption: must be one of off, shadow, live`);
+    return undefined;
+  }
+  return value as MergeRepositoryPolicy['landAdoption'];
+}
+
 function readMergePremergePosterLogin(
   entry: JsonObject,
   path: string,
@@ -3442,7 +3458,7 @@ function buildMergeRepositoryPolicy(
 ): MergeRepositoryPolicy {
   const { shadow, unattended, requiredContexts, updateBranch } = fields;
   const { macosProcedure, maxAttempts, checksGraceMinutes, veto, prepare } = fields;
-  const { premergePosterLogin } = fields;
+  const { premergePosterLogin, landAdoption } = fields;
   return {
     projectId,
     ...(shadow !== undefined ? { shadow } : {}),
@@ -3452,6 +3468,7 @@ function buildMergeRepositoryPolicy(
     ...(macosProcedure !== undefined ? { macosProcedure } : {}),
     ...(maxAttempts !== undefined ? { maxAttempts } : {}),
     ...(premergePosterLogin !== undefined ? { premergePosterLogin } : {}),
+    ...(landAdoption !== undefined ? { landAdoption } : {}),
     ...(checksGraceMinutes !== undefined ? { checksGraceMinutes } : {}),
     ...(veto !== undefined ? { veto } : {}),
     ...(prepare !== undefined ? { prepare } : {}),
@@ -3492,6 +3509,9 @@ function parseMergeRepository(
     ),
     premergePosterLogin: ifPresent(entry, 'premergePosterLogin', () =>
       readMergePremergePosterLogin(entry, path, errors),
+    ),
+    landAdoption: ifPresent(entry, 'landAdoption', () =>
+      readMergeLandAdoption(entry, path, errors),
     ),
     checksGraceMinutes: ifPresent(entry, 'checksGraceMinutes', () =>
       readMergeInteger(

@@ -17,7 +17,7 @@ import { promises as fs } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   assertValidSchemaVersionPolicy,
@@ -31,6 +31,7 @@ import {
 import {
   LaneRunJournalAdapter,
   LANE_RUN_JOURNAL_STORE_VERSION_POLICY,
+  resetRunJournalReadCache,
 } from '../LaneRunJournalAdapter.adapter.js';
 import {
   LaneRunRepositoryAdapter,
@@ -225,4 +226,9 @@ describe.each(STORES)('$basename accepts its pre-Q5a fixture', (spec) => {
       expect(checked.acceptedVersions).toContain(checked.writerVersion - 1);
     }
   });
+});
+
+// STATUSCOST1b: no retained run-journal parse outlives a test that writes the file directly.
+afterEach(() => {
+  resetRunJournalReadCache();
 });

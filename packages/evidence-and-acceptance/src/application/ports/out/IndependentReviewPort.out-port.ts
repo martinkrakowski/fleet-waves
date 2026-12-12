@@ -6,8 +6,11 @@
 
 import type { EvidenceResultValue } from '../../../domain/value-objects/EvidenceResult.vo.js';
 import type {
+  ReviewFallbackCode,
+  ReviewFallbackSource,
   ReviewFindingRecord,
   ReviewKind,
+  ReviewTransport,
   ReviewUnknownReason,
 } from '../../../domain/evidence-records.js';
 
@@ -63,6 +66,11 @@ export type RunIndependentReviewResult =
       readonly completedAtIso: string;
       /** Fixed cause code when `result === 'unknown'`; absent otherwise. */
       readonly unknownReason?: ReviewUnknownReason;
+      /** Which transport produced the review; absent when the transport did not say (for example a cli seat). */
+      readonly transport?: ReviewTransport;
+      /** Set with `fallbackCode` only on an opencode review reached after an api failure. */
+      readonly fallbackFrom?: ReviewFallbackSource;
+      readonly fallbackCode?: ReviewFallbackCode;
     }
   | {
       readonly outcome: 'unavailable';
