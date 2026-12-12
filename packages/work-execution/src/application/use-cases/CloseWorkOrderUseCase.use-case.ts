@@ -171,10 +171,11 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
     // A hand-carried work order has no run at all and closes as `stopped`.
     let evidence: WorkOrderMergeEvidence | undefined;
     const parkedRunIds = reference === null ? [] : holdFacts.parkedRunIds;
-    if (state === 'merged' && holdFacts.mergedRunIds.length === 0) {
-      if (reference === null) {
-        return { outcome: 'refused', workOrderId, reason: 'no-merged-run' };
-      }
+    if (state === 'merged' && reference === null && holdFacts.mergedRunIds.length === 0) {
+      return { outcome: 'refused', workOrderId, reason: 'no-merged-run' };
+    }
+    // A reference is always verified, whether or not a run merged: it is what lets parked runs pass.
+    if (state === 'merged' && reference !== null) {
       if (parkedRunIds.length > 0 && deps.recordRunStop === undefined) {
         return { outcome: 'refused', workOrderId, reason: 'needs-lease-wiring' };
       }
@@ -299,6 +300,8 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
     const bound = new Set<number>();
     try {
       const runs = await deps.runRepo.list();
+      // Run records carry no repository, so a run of another work order in another repository that
+      // used the same number also refuses here (a false refusal in multi-repository installations).
       if (runs.some((run) => run.workOrderId !== workOrder.id && run.prNumber === reference.number)) {
         return 'pr-not-bound';
       }

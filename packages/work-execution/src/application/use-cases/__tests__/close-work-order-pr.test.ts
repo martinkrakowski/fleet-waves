@@ -256,6 +256,22 @@ describe('close merged against a pull request reference', () => {
       expect(h.records.get(WO)!.state).toBe('approved');
     });
 
+    const mergedAndParked = { runs: [run(RUN_A, { prNumber: 1753 }), run(RUN_B, { prNumber: 1753 })], states: new Map([[RUN_A, 'merged'], [RUN_B, 'parked']]) };
+
+    it('verifies the reference when a run merged too: a mismatching sha refuses and saves nothing', async () => {
+      const h = build({ ...mergedAndParked, pr: snapshot({ mergeCommitSha: 'e'.repeat(40) }) });
+      expect(refusal(await h.closeIt())).toBe('pr-sha-mismatch');
+      expect(h.calls).not.toContain('save');
+      expect(h.stopCalls).toEqual([]);
+    });
+
+    it('stops and lists the parked run when a run merged and the reference verifies', async () => {
+      const h = build(mergedAndParked);
+      const result = await h.closeIt();
+      expect(result).toMatchObject({ outcome: 'closed', state: 'merged', stoppedParkedRunIds: [RUN_B] });
+      expect(h.stopCalls).toEqual([RUN_B]);
+    });
+
     it('refuses a parked run without a reference, as before', async () => {
       const h = build(parked);
       const result = await h.useCase.execute({ workOrderId: WO, state: 'merged' }) as CloseWorkOrderResult;
