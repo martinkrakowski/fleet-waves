@@ -210,7 +210,8 @@ describe('gate.start handler', () => {
     expect(readFileSync(outFile, 'utf8')).not.toContain('canary-value-not-for-children');
     expect(lines.some((line) => line.startsWith('PATH='))).toBe(true);
     const keys = lines.filter((line) => line.includes('=')).map((line) => line.slice(0, line.indexOf('=')));
-    expect(keys.filter((key) => !['PATH', 'HOME', 'TMPDIR', 'LANG'].includes(key))).toEqual([]);
+    // PWD is set by the wrapper shell itself, not copied from hostd.
+    expect(keys.filter((key) => !['PATH', 'HOME', 'TMPDIR', 'LANG', 'PWD'].includes(key))).toEqual([]);
   });
 
   it('the exit record carries a MAC the conductor existing verifier accepts', async () => {
