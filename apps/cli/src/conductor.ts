@@ -113,6 +113,7 @@ import {
 } from './conductor-worktree-gc.js';
 import { fileWorktreeGcScheduleStore } from './conductor-worktree-gc-state.js';
 import { buildLiveConductorDriver, buildDryRunConductorDriver, type ConductorDriver, type DryRunStores } from './conductor-wiring.js';
+import { ConductorPassOutcomeStore, sanitizeOutcomeReasonCode, type ConductorPassOutcomeInput } from './conductor-pass-outcomes.js';
 import { withFileLock } from './file-store.js';
 import type { CliIo } from './index.js';
 import type { RunnerTunnelPort } from './runner-tunnel.js';
@@ -1584,10 +1585,12 @@ async function runCommand(
 ): Promise<number> {
   const flags = readRunFlags(argv, io);
   if (flags === null) {
+    await recordUsageErrorOutcome(io, runtime, options, argv);
     return 2;
   }
   if (flags.live === flags.dryRun) {
     io.stderr(`conductor run takes exactly one of --live or --dry-run\n${CONDUCTOR_HELP}\n`);
+    await recordUsageErrorOutcome(io, runtime, options, argv);
     return 2;
   }
   if (flags.dryRun) {
@@ -1600,249 +1603,266 @@ async function runCommand(
     );
     return 2;
   }
-  const driver =
-    options.buildDriver !== undefined
-      ? options.buildDriver(runtime, 'live', driverOptionsOf(flags))
-      : buildLiveConductorDriver(runtime, { ...driverOptionsOf(flags), stateDir: options.stateDir });
-  if (driver.policy.enabled !== true) {
-    io.stdout(`${JSON.stringify({ outcome: 'refused', reason: 'conductor-disabled' })}\n`);
-    return 1;
-  }
-  // KF-35: one runner tunnel for the driver's whole lifetime. Opened before
-  // the first pass (also with --once, never with --dry-run) so every ocm-run
-  // call of every pass finds the dial port listening and races no forward.
-  // A failure exits 1 and drives no pass; an already-listening port is an
-  // operator's tunnel and takes no ownership; an owned child that exits
-  // mid-run is logged once and later passes fall back to their own forwards.
-  // The SIGINT/SIGTERM handlers are bound before the tunnel starts, so an
-  // interrupt during the startup wait stops the tunnel child too.
-  const tunnel = options.tunnel ?? runtime.runnerTunnel;
-  const controller = new AbortController();
-  let wake: ChangeWakeReader | undefined;
-  const signal = options.stopSignal ?? controller.signal;
-  const onSignal = (): void => {
-    controller.abort();
-  };
-  const bindOwnSignals = options.stopSignal === undefined;
-  if (bindOwnSignals) {
-    process.once('SIGINT', onSignal);
-    process.once('SIGTERM', onSignal);
-  }
-  // The startup wait races the stop signal: an interrupt before the tunnel
-  // opens stops the (possibly already spawned) child instead of orphaning it.
-  let onAbort: (() => void) | null = null;
-  const interrupted = new Promise<'interrupted'>((resolve) => {
-    onAbort = () => resolve('interrupted');
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-  // O9: the orchestrator session this process registers; null until a pass
-  // holds the lease. Its id drives the heartbeat gap and the final retire.
-  let registeredOrchestratorId: string | null = null;
-  // Registration is attempted exactly once per process, whether it succeeds or not.
-  let registrationAttempted = false;
-  // The heartbeat re-registers a refused (retired or missing) session once per process.
-  let reRegistrationUsed = false;
-  // One stderr line per distinct non-renewed heartbeat code per process.
-  const seenHeartbeatCodes = new Set<string>();
-  // O9 fix: the heartbeat gap is anchored to the last beat, never to the pass
-  // start. A between-pass sleep up to the 60 s cap plus a fresh 60 s in-pass
-  // timer would let the first beat of the next pass arrive up to 120 s after
-  // the previous beat, past the 90 s lease. Waiting only the remainder of the
-  // gap keeps every beat within 60 s of the last. Null until the first beat or
-  // registration, so that first in-pass wait is the full gap.
-  let lastHeartbeatAtMs: number | null = null;
-  const nextBeatDelayMs = (): number => {
-    if (lastHeartbeatAtMs === null) {
-      return CONDUCTOR_HEARTBEAT_GAP_CAP_MS;
-    }
-    return Math.max(0, CONDUCTOR_HEARTBEAT_GAP_CAP_MS - (Date.now() - lastHeartbeatAtMs));
-  };
-  // O9 fix: the heartbeat used both during a pass and before the sleep. It
-  // no-ops until a session id is registered and never stops the loop.
-  const beatNow = async (): Promise<void> => {
-    if (registeredOrchestratorId === null) {
-      return;
-    }
-    const heartbeat = await heartbeatOrReRegisterConductorOrchestrator(
-      {
-        sessionRepo: runtime.coordination.orchestratorSessionRepository,
-        listProfiles: () => runtime.coordination.projectProfileRepository.listProfiles(),
-        installation: runtime.installation,
-        clock: { nowIso: () => nowIsoOf(options) },
-        newOrchestratorId: () => runtime.conductor.newUlid(),
-      },
-      registeredOrchestratorId,
-      !reRegistrationUsed,
-    );
-    lastHeartbeatAtMs = Date.now();
-    if (heartbeat.reRegistration !== null) {
-      // Self-heal is one-shot per process.
-      reRegistrationUsed = true;
-      registeredOrchestratorId = heartbeat.orchestratorId;
-      io.stderr(
-        `${JSON.stringify(
-          heartbeat.reRegistration === 'registered'
-            ? { orchestrator: 're-registered', orchestratorId: heartbeat.orchestratorId }
-            : { orchestrator: heartbeat.reRegistration },
-        )}\n`,
-      );
-      if (heartbeat.reRegistration === 'registered') {
-        return;
-      }
-    }
-    if (heartbeat.code !== 'renewed' && !seenHeartbeatCodes.has(heartbeat.code)) {
-      seenHeartbeatCodes.add(heartbeat.code);
-      io.stderr(`${JSON.stringify({ orchestrator: heartbeat.code })}\n`);
-    }
-  };
   try {
-    const startPromise = tunnel.ensureTunnel({
-      onEarlyExit: () => {
-        io.stderr(`${RUNNER_TUNNEL_EXITED_MESSAGE}\n`);
-      },
-      // IH1b: a failed optional host is reported by its host key alone (never
-      // the alias, the port or subprocess output) and the run continues.
-      onOptionalFailed: (hostName) => {
-        io.stderr(`conductor run --live: optional runner tunnel failed for host ${hostName}; skipping\n`);
-      },
-    });
-    const raced = await Promise.race([startPromise.then((outcome) => ({ outcome })), interrupted]);
-    if (raced === 'interrupted') {
-      // Stop what the startup already spawned, let its bounded wait finish,
-      // and stop again for whatever the tail of that wait may have opened.
-      await tunnel.stop();
-      await startPromise;
-      await tunnel.stop();
-      return 0;
-    }
-    if (raced.outcome === 'failed') {
-      io.stderr(`${RUNNER_TUNNEL_FAILED_MESSAGE}\n`);
+    const driver =
+      options.buildDriver !== undefined
+        ? options.buildDriver(runtime, 'live', driverOptionsOf(flags))
+        : buildLiveConductorDriver(runtime, { ...driverOptionsOf(flags), stateDir: options.stateDir });
+    if (driver.policy.enabled !== true) {
+      io.stdout(`${JSON.stringify({ outcome: 'refused', reason: 'conductor-disabled' })}\n`);
+      await recordPassOutcome(io, driver.passOutcomes, passOutcomeOf(runtime, nowIsoOf(options), 'failed', 'conductor-disabled'));
       return 1;
     }
-    // OT5: start the background exporter once the tunnel is up; it drains
-    // marks off the critical path. Never throws, but the isolation test proves
-    // a throwing start cannot affect the run.
-    try {
-      runtime.telemetry.startExporter?.();
-    } catch {
-      // a lost exporter delays only the next export
-    }
-    // K9: open the change-feed wake reader (when configured) so a signal ends
-    // the between-passes sleep; a reader that cannot open never prevents
-    // polling, and the stop signal ends the opener wait itself (an API that
-    // never answers cannot hold the run hostage).
-    const opened = await resolveWakeReader(io, options, signal);
-    if (opened === WAKE_OPENER_INTERRUPTED) {
-      // Same contract as the tunnel startup race: an interrupt ends the opener
-      // wait, and the owned tunnel is stopped here too — the poll loop never
-      // starts, so its tunnel-release path would otherwise be skipped.
-      await tunnel.stop();
-      return 0;
-    }
-    wake = opened;
-    const holderId = 'driver-' + runtime.conductor.newUlid();
-    const seenAttention = new Set<string>();
-    const worktreeGate = new WorktreeGcGate(
-      undefined,
-      undefined,
-      undefined,
-      options.stateDir === undefined ? undefined : fileWorktreeGcScheduleStore(options.stateDir),
-    );
-    const archiveGate = new ArchiveBundleGate();
-    // O9: once a session is registered, cap the poll sleep to the heartbeat
-    // gap so the 90 s lease never lapses across the sleep.
-    const baseSleep = options.sleep ?? defaultSleep;
-    const conductorSleep = async (delayMs: number, signal: AbortSignal): Promise<void> => {
-      const delay = registeredOrchestratorId === null ? delayMs : pollDelayWhileRegistered(delayMs);
-      await baseSleep(delay, signal);
+    // KF-35: one runner tunnel for the driver's whole lifetime. Opened before
+    // the first pass (also with --once, never with --dry-run) so every ocm-run
+    // call of every pass finds the dial port listening and races no forward.
+    // A failure exits 1 and drives no pass; an already-listening port is an
+    // operator's tunnel and takes no ownership; an owned child that exits
+    // mid-run is logged once and later passes fall back to their own forwards.
+    // The SIGINT/SIGTERM handlers are bound before the tunnel starts, so an
+    // interrupt during the startup wait stops the tunnel child too.
+    const tunnel = options.tunnel ?? runtime.runnerTunnel;
+    const controller = new AbortController();
+    let wake: ChangeWakeReader | undefined;
+    const signal = options.stopSignal ?? controller.signal;
+    const onSignal = (): void => {
+      controller.abort();
     };
-    return await pollConductorPasses({
-      driver,
-      holderId,
-      nowIso: () => nowIsoOf(options),
-      sleep: conductorSleep,
-      stopSignal: signal,
-      once: flags.once,
-      wake,
-      releaseTunnel: () => tunnel.release(),
-      heartbeatDuringPass: beatNow,
-      nextBeatDelayMs,
-      eachPass: async (pass, result, nowIso, timing) => {
-        io.stdout(`${JSON.stringify({ pass, ...withSanitizedAdmissionBlockers(result) })}\n`);
-        logAdmissionWaits(io, result);
-        if (result.outcome === 'refused') {
-          return { stop: true, exitCode: 1 };
-        }
-        if (result.outcome === 'completed') {
-          if (!registrationAttempted) {
-            registrationAttempted = true;
-            const registration = await registerConductorOrchestrator({
-              sessionRepo: runtime.coordination.orchestratorSessionRepository,
-              listProfiles: () => runtime.coordination.projectProfileRepository.listProfiles(),
-              installation: runtime.installation,
-              clock: { nowIso: () => nowIsoOf(options) },
-              newOrchestratorId: () => runtime.conductor.newUlid(),
-            });
-            registeredOrchestratorId =
-              registration.code === 'registered' ? registration.orchestratorId : null;
-            if (registeredOrchestratorId !== null) {
-              // Anchor the gap to the moment the session was created: the next
-              // pass may follow a sleep up to the 60 s cap, and the lease is
-              // only 90 s, so the first beat of that pass must not wait a full
-              // fresh 60 s timer.
-              lastHeartbeatAtMs = Date.now();
-            }
-            logRegistrationOutcome(io, registration);
-          } else if (registeredOrchestratorId !== null) {
-            await beatNow();
-          }
-        }
-        await recordPassTrace(io, driver.passTrace, {
-          passId: 'pass-' + runtime.conductor.newUlid(),
-          nowIso,
-          holderId,
-          halted: result.halted,
-          progressed: result.progressed,
-          runs: result.runs,
-          attention: result.attention,
-          ...(timing === null || timing === undefined ? {} : { timing }),
-        });
-        if (timing !== null && timing !== undefined) {
-          await driver.passMetrics?.record(timing);
-        }
-        // OT5: mark every advanced run after its pass has journalled its result
-        // (only advanced passes journalled results; the exporter re-reads the
-        // records, so the root is emitted whenever the run is already terminal).
-        markAdvancedRunsQuietly(runtime.telemetry.mark, result.runs);
-        reportNewAttention(io, seenAttention, result.attention);
-        reportInstallationTrust(io, options);
-        await maybeSweepWorktrees(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, worktreeGate, result);
-        maybeBundleArchive(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, archiveGate);
-        return { stop: false };
-      },
-    });
-  } finally {
-    if (onAbort !== null) {
-      signal.removeEventListener('abort', onAbort);
-    }
+    const bindOwnSignals = options.stopSignal === undefined;
     if (bindOwnSignals) {
-      process.removeListener('SIGINT', onSignal);
-      process.removeListener('SIGTERM', onSignal);
+      process.once('SIGINT', onSignal);
+      process.once('SIGTERM', onSignal);
     }
-    // OT5: stop the background exporter within the 2 s stop race (plan §3.5).
-    await stopTelemetryExporter(runtime);
-    // K9: close the change-feed reader after the poll loop; idempotent.
-    wake?.close();
-    // O9: retire the registered session on exit, including after a throw; the
-    // pass exit code is never changed here.
-    if (registeredOrchestratorId !== null) {
-      const retirement = await retireConductorOrchestrator(
-        runtime.coordination.orchestratorSessionRepository,
-        { nowIso: () => nowIsoOf(options) },
+    // The startup wait races the stop signal: an interrupt before the tunnel
+    // opens stops the (possibly already spawned) child instead of orphaning it.
+    let onAbort: (() => void) | null = null;
+    const interrupted = new Promise<'interrupted'>((resolve) => {
+      onAbort = () => resolve('interrupted');
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    // O9: the orchestrator session this process registers; null until a pass
+    // holds the lease. Its id drives the heartbeat gap and the final retire.
+    let registeredOrchestratorId: string | null = null;
+    // Registration is attempted exactly once per process, whether it succeeds or not.
+    let registrationAttempted = false;
+    // The heartbeat re-registers a refused (retired or missing) session once per process.
+    let reRegistrationUsed = false;
+    // One stderr line per distinct non-renewed heartbeat code per process.
+    const seenHeartbeatCodes = new Set<string>();
+    // O9 fix: the heartbeat gap is anchored to the last beat, never to the pass
+    // start. A between-pass sleep up to the 60 s cap plus a fresh 60 s in-pass
+    // timer would let the first beat of the next pass arrive up to 120 s after
+    // the previous beat, past the 90 s lease. Waiting only the remainder of the
+    // gap keeps every beat within 60 s of the last. Null until the first beat or
+    // registration, so that first in-pass wait is the full gap.
+    let lastHeartbeatAtMs: number | null = null;
+    const nextBeatDelayMs = (): number => {
+      if (lastHeartbeatAtMs === null) {
+        return CONDUCTOR_HEARTBEAT_GAP_CAP_MS;
+      }
+      return Math.max(0, CONDUCTOR_HEARTBEAT_GAP_CAP_MS - (Date.now() - lastHeartbeatAtMs));
+    };
+    // O9 fix: the heartbeat used both during a pass and before the sleep. It
+    // no-ops until a session id is registered and never stops the loop.
+    const beatNow = async (): Promise<void> => {
+      if (registeredOrchestratorId === null) {
+        return;
+      }
+      const heartbeat = await heartbeatOrReRegisterConductorOrchestrator(
+        {
+          sessionRepo: runtime.coordination.orchestratorSessionRepository,
+          listProfiles: () => runtime.coordination.projectProfileRepository.listProfiles(),
+          installation: runtime.installation,
+          clock: { nowIso: () => nowIsoOf(options) },
+          newOrchestratorId: () => runtime.conductor.newUlid(),
+        },
         registeredOrchestratorId,
+        !reRegistrationUsed,
       );
-      io.stderr(`${JSON.stringify({ orchestrator: retirement.code })}\n`);
+      lastHeartbeatAtMs = Date.now();
+      if (heartbeat.reRegistration !== null) {
+        // Self-heal is one-shot per process.
+        reRegistrationUsed = true;
+        registeredOrchestratorId = heartbeat.orchestratorId;
+        io.stderr(
+          `${JSON.stringify(
+            heartbeat.reRegistration === 'registered'
+              ? { orchestrator: 're-registered', orchestratorId: heartbeat.orchestratorId }
+              : { orchestrator: heartbeat.reRegistration },
+          )}\n`,
+        );
+        if (heartbeat.reRegistration === 'registered') {
+          return;
+        }
+      }
+      if (heartbeat.code !== 'renewed' && !seenHeartbeatCodes.has(heartbeat.code)) {
+        seenHeartbeatCodes.add(heartbeat.code);
+        io.stderr(`${JSON.stringify({ orchestrator: heartbeat.code })}\n`);
+      }
+    };
+    try {
+      const startPromise = tunnel.ensureTunnel({
+        onEarlyExit: () => {
+          io.stderr(`${RUNNER_TUNNEL_EXITED_MESSAGE}\n`);
+        },
+        // IH1b: a failed optional host is reported by its host key alone (never
+        // the alias, the port or subprocess output) and the run continues.
+        onOptionalFailed: (hostName) => {
+          io.stderr(`conductor run --live: optional runner tunnel failed for host ${hostName}; skipping\n`);
+        },
+      });
+      const raced = await Promise.race([startPromise.then((outcome) => ({ outcome })), interrupted]);
+      if (raced === 'interrupted') {
+        // Stop what the startup already spawned, let its bounded wait finish,
+        // and stop again for whatever the tail of that wait may have opened.
+        await tunnel.stop();
+        await startPromise;
+        await tunnel.stop();
+        return 0;
+      }
+      if (raced.outcome === 'failed') {
+        io.stderr(`${RUNNER_TUNNEL_FAILED_MESSAGE}\n`);
+        await recordPassOutcome(io, driver.passOutcomes, passOutcomeOf(runtime, nowIsoOf(options), 'failed', 'runner-tunnel-failed'));
+        return 1;
+      }
+      // OT5: start the background exporter once the tunnel is up; it drains
+      // marks off the critical path. Never throws, but the isolation test proves
+      // a throwing start cannot affect the run.
+      try {
+        runtime.telemetry.startExporter?.();
+      } catch {
+        // a lost exporter delays only the next export
+      }
+      // K9: open the change-feed wake reader (when configured) so a signal ends
+      // the between-passes sleep; a reader that cannot open never prevents
+      // polling, and the stop signal ends the opener wait itself (an API that
+      // never answers cannot hold the run hostage).
+      const opened = await resolveWakeReader(io, options, signal);
+      if (opened === WAKE_OPENER_INTERRUPTED) {
+        // Same contract as the tunnel startup race: an interrupt ends the opener
+        // wait, and the owned tunnel is stopped here too — the poll loop never
+        // starts, so its tunnel-release path would otherwise be skipped.
+        await tunnel.stop();
+        return 0;
+      }
+      wake = opened;
+      const holderId = 'driver-' + runtime.conductor.newUlid();
+      const seenAttention = new Set<string>();
+      const worktreeGate = new WorktreeGcGate(
+        undefined,
+        undefined,
+        undefined,
+        options.stateDir === undefined ? undefined : fileWorktreeGcScheduleStore(options.stateDir),
+      );
+      const archiveGate = new ArchiveBundleGate();
+      // O9: once a session is registered, cap the poll sleep to the heartbeat
+      // gap so the 90 s lease never lapses across the sleep.
+      const baseSleep = options.sleep ?? defaultSleep;
+      const conductorSleep = async (delayMs: number, signal: AbortSignal): Promise<void> => {
+        const delay = registeredOrchestratorId === null ? delayMs : pollDelayWhileRegistered(delayMs);
+        await baseSleep(delay, signal);
+      };
+      return await pollConductorPasses({
+        driver,
+        holderId,
+        nowIso: () => nowIsoOf(options),
+        sleep: conductorSleep,
+        stopSignal: signal,
+        once: flags.once,
+        wake,
+        releaseTunnel: () => tunnel.release(),
+        heartbeatDuringPass: beatNow,
+        nextBeatDelayMs,
+        eachPass: async (pass, result, nowIso, timing) => {
+          io.stdout(`${JSON.stringify({ pass, ...withSanitizedAdmissionBlockers(result) })}\n`);
+          logAdmissionWaits(io, result);
+          if (result.outcome === 'refused') {
+            await recordPassOutcome(io, driver.passOutcomes, passOutcomeOf(runtime, nowIso, 'failed', sanitizeOutcomeReasonCode(result.reason)));
+            return { stop: true, exitCode: 1 };
+          }
+          if (result.outcome === 'completed') {
+            if (!registrationAttempted) {
+              registrationAttempted = true;
+              const registration = await registerConductorOrchestrator({
+                sessionRepo: runtime.coordination.orchestratorSessionRepository,
+                listProfiles: () => runtime.coordination.projectProfileRepository.listProfiles(),
+                installation: runtime.installation,
+                clock: { nowIso: () => nowIsoOf(options) },
+                newOrchestratorId: () => runtime.conductor.newUlid(),
+              });
+              registeredOrchestratorId =
+                registration.code === 'registered' ? registration.orchestratorId : null;
+              if (registeredOrchestratorId !== null) {
+                // Anchor the gap to the moment the session was created: the next
+                // pass may follow a sleep up to the 60 s cap, and the lease is
+                // only 90 s, so the first beat of that pass must not wait a full
+                // fresh 60 s timer.
+                lastHeartbeatAtMs = Date.now();
+              }
+              logRegistrationOutcome(io, registration);
+            } else if (registeredOrchestratorId !== null) {
+              await beatNow();
+            }
+          }
+          await recordPassTrace(io, driver.passTrace, {
+            passId: 'pass-' + runtime.conductor.newUlid(),
+            nowIso,
+            holderId,
+            halted: result.halted,
+            progressed: result.progressed,
+            runs: result.runs,
+            attention: result.attention,
+            ...(timing === null || timing === undefined ? {} : { timing }),
+          });
+          await recordPassOutcome(
+            io,
+            driver.passOutcomes,
+            passOutcomeOf(runtime, nowIso, 'ok', result.halted ? 'halted' : 'completed'),
+          );
+          if (timing !== null && timing !== undefined) {
+            await driver.passMetrics?.record(timing);
+          }
+          // OT5: mark every advanced run after its pass has journalled its result
+          // (only advanced passes journalled results; the exporter re-reads the
+          // records, so the root is emitted whenever the run is already terminal).
+          markAdvancedRunsQuietly(runtime.telemetry.mark, result.runs);
+          reportNewAttention(io, seenAttention, result.attention);
+          reportInstallationTrust(io, options);
+          await maybeSweepWorktrees(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, worktreeGate, result);
+          maybeBundleArchive(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, archiveGate);
+          return { stop: false };
+        },
+      });
+    } finally {
+      if (onAbort !== null) {
+        signal.removeEventListener('abort', onAbort);
+      }
+      if (bindOwnSignals) {
+        process.removeListener('SIGINT', onSignal);
+        process.removeListener('SIGTERM', onSignal);
+      }
+      // OT5: stop the background exporter within the 2 s stop race (plan §3.5).
+      await stopTelemetryExporter(runtime);
+      // K9: close the change-feed reader after the poll loop; idempotent.
+      wake?.close();
+      // O9: retire the registered session on exit, including after a throw; the
+      // pass exit code is never changed here.
+      if (registeredOrchestratorId !== null) {
+        const retirement = await retireConductorOrchestrator(
+          runtime.coordination.orchestratorSessionRepository,
+          { nowIso: () => nowIsoOf(options) },
+          registeredOrchestratorId,
+        );
+        io.stderr(`${JSON.stringify({ orchestrator: retirement.code })}\n`);
+      }
     }
+  } catch (error: unknown) {
+    await recordPassOutcome(
+      io,
+      new ConductorPassOutcomeStore({ stateDir: options.stateDir }),
+      passOutcomeOf(runtime, nowIsoOf(options), 'failed', 'run-threw'),
+    );
+    throw error;
   }
 }
 
@@ -1951,6 +1971,61 @@ export function maybeBundleArchive(
 interface PollPassOutcome {
   readonly stop: boolean;
   readonly exitCode?: number;
+}
+
+/**
+ * F281c1: one pass outcome for `conductor run --live`. The id is a fresh pass id; the
+ * reason is a fixed token, never an error message.
+ */
+function passOutcomeOf(
+  runtime: FleetCliRuntime,
+  atIso: string,
+  outcome: ConductorPassOutcomeInput['outcome'],
+  reasonCode: string,
+): ConductorPassOutcomeInput {
+  return { passId: 'pass-' + runtime.conductor.newUlid(), atIso, outcome, reasonCode };
+}
+
+/**
+ * F281c1: a `--live` usage error is recorded only when the state directory is known and the
+ * `--live` flag is the one the operator typed (a mistyped flag is not recorded; staleness shows it).
+ */
+async function recordUsageErrorOutcome(
+  io: CliIo,
+  runtime: FleetCliRuntime,
+  options: ConductorCliOptions,
+  argv: readonly string[],
+): Promise<void> {
+  if (options.stateDir === undefined || !argv.includes('--live') || argv.includes('--dry-run')) {
+    return;
+  }
+  await recordPassOutcome(
+    io,
+    new ConductorPassOutcomeStore({ stateDir: options.stateDir }),
+    passOutcomeOf(runtime, nowIsoOf(options), 'failed', 'usage-error'),
+  );
+}
+
+/**
+ * F281c1: append one pass outcome. Never throws and never changes the exit code or stdout;
+ * a not-recorded answer or a throw prints exactly one stderr line. An absent store writes nothing.
+ */
+async function recordPassOutcome(
+  io: CliIo,
+  store: Pick<ConductorPassOutcomeStore, 'append'> | undefined,
+  input: ConductorPassOutcomeInput,
+): Promise<void> {
+  if (store === undefined) {
+    return;
+  }
+  try {
+    const result = await store.append(input);
+    if (result.outcome === 'not-recorded') {
+      io.stderr(`conductor run: pass outcome not recorded (${result.reason})\n`);
+    }
+  } catch {
+    io.stderr('conductor run: pass outcome not recorded (write-failed)\n');
+  }
 }
 
 /**
