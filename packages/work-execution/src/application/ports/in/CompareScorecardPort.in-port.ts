@@ -75,6 +75,23 @@ export interface ScorecardPeriodCiCostSummary {
   readonly unknownPullRequests: readonly UnknownPullRequestCiCost[];
 }
 
+/**
+ * One first-pass model's share of a period. Run-level counts (fix rounds,
+ * review findings, escaped defects) are attributed to the run's first-pass
+ * seat, so they reflect the whole run and not only that model's attempt.
+ * `model` is null for rows that carry no usable `firstPassModel`.
+ */
+export interface ScorecardFirstPassModelSummary {
+  readonly model: string | null;
+  readonly runCount: number;
+  readonly mergedRunCount: number;
+  readonly stoppedRunCount: number;
+  readonly firstPassCompletions: number;
+  readonly fixRounds: number;
+  readonly reviewFindings: LaneScorecardFindings;
+  readonly escapedDefects: number;
+}
+
 /** One period's aggregate over its readable rows; unknown rows are named, never folded into the counts. */
 export interface ScorecardPeriodSummary {
   readonly runCount: number;
@@ -85,6 +102,8 @@ export interface ScorecardPeriodSummary {
   readonly reviewFindings: LaneScorecardFindings;
   readonly escapedDefects: number;
   readonly ciCost: ScorecardPeriodCiCostSummary;
+  /** Named models in code-unit order, then the null group; only groups with runs appear. */
+  readonly byFirstPassModel: readonly ScorecardFirstPassModelSummary[];
 }
 
 export type CompareScorecardRefusalReason =
