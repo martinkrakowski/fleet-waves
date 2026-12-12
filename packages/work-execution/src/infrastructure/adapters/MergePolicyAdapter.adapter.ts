@@ -73,6 +73,8 @@ const STALL_AFTER_KEY = 'stallAfterMinutes';
 const AUTO_RESUME_KEY = 'autoResumeMax';
 /** EV1b: `premergePosterLogin` is optional on the source; present, it must be a valid GitHub login. */
 const PREMERGE_POSTER_LOGIN_KEY = 'premergePosterLogin';
+/** F223B-B2: `landAdoption` is optional on the source; present, it must be off, shadow or live. */
+const LAND_ADOPTION_KEY = 'landAdoption';
 /** EV1a's GitHub login shape (brief-review correction): 1-39 characters of A-Za-z0-9 or '-', no leading or trailing hyphen. */
 const PREMERGE_POSTER_LOGIN_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const PREMERGE_POSTER_LOGIN_MAX_LENGTH = 39;
@@ -186,6 +188,11 @@ function readPremergePosterLogin(value: unknown): string | null | undefined {
   return value;
 }
 
+/** F223B-B2: O(1); anything other than the three literals is refused (never read as off). */
+function readLandAdoption(value: unknown): 'off' | 'shadow' | 'live' | undefined {
+  return value === 'off' || value === 'shadow' || value === 'live' ? value : undefined;
+}
+
 function isIntegerInRange(value: unknown, range: { readonly min: number; readonly max: number }): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= range.min && value <= range.max;
 }
@@ -253,7 +260,10 @@ function readRepository(value: unknown): MergePolicyRepository | undefined {
   const rawPoster = ownValue(value, PREMERGE_POSTER_LOGIN_KEY);
   const premergePosterLogin =
     !hasPoster || rawPoster === null ? null : readPremergePosterLogin(rawPoster);
+  const hasLandAdoption = Object.hasOwn(value, LAND_ADOPTION_KEY);
+  const landAdoption = hasLandAdoption ? readLandAdoption(ownValue(value, LAND_ADOPTION_KEY)) : undefined;
   if (
+    (hasLandAdoption && landAdoption === undefined) ||
     !isName(owner) ||
     !isName(repo) ||
     !isBoundedText(projectId, MAX_PROJECT_ID_LENGTH) ||
@@ -268,10 +278,11 @@ function readRepository(value: unknown): MergePolicyRepository | undefined {
     premergePosterLogin === undefined ||
     // EV1b: an unexpected key of any name (own, symbol, or prototype-polluting) still
     // fails, so the expected set widens only when the poster key is actually present.
-    !hasExactlyKeys(
-      value,
-      hasPoster ? [...REPOSITORY_KEYS, PREMERGE_POSTER_LOGIN_KEY] : REPOSITORY_KEYS,
-    ) ||
+    !hasExactlyKeys(value, [
+      ...REPOSITORY_KEYS,
+      ...(hasPoster ? [PREMERGE_POSTER_LOGIN_KEY] : []),
+      ...(hasLandAdoption ? [LAND_ADOPTION_KEY] : []),
+    ]) ||
     repositoryKey !== `${owner}/${repo}`
   ) {
     return undefined;
@@ -289,6 +300,7 @@ function readRepository(value: unknown): MergePolicyRepository | undefined {
     maxAttempts,
     checksGraceMinutes,
     premergePosterLogin,
+    ...(landAdoption !== undefined ? { landAdoption } : {}),
     veto,
   });
 }
