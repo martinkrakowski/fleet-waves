@@ -267,7 +267,7 @@ describe('AdoptLandingUseCase hostile requests', () => {
     ['a Proxy', new Proxy({ ...REQUEST }, {})],
     ['a getter', { ...REQUEST, get adopter() { return 'x'; } }],
     ['an extra key', { ...REQUEST, extra: 1 }],
-    ['a missing key', (() => { const { adopter: _omitted, ...rest } = REQUEST; return rest; })()],
+    ['a missing key', (() => { const rest: Record<string, unknown> = { ...REQUEST }; delete rest.adopter; return rest; })()],
     ['null', null],
     ['an array', []],
     ['NaN pull request', asRequest({ pullRequest: Number.NaN })],
