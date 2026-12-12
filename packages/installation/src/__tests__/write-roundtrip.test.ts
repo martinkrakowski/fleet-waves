@@ -177,6 +177,7 @@ const fullV2File = {
       roles: ['implementer', 'reviewer'],
       costClass: 'plan-quota',
       health: 'healthy',
+      reviewApiModel: 'example-provider/example-api-model',
     },
     {
       id: 'escalation',

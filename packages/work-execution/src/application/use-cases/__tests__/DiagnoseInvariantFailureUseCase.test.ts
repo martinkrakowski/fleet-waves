@@ -12,6 +12,7 @@ import { computeEvidenceDigest } from '../../../domain/invariant-doctor.js';
 import type { DoctorAttentionBody } from '../../ports/out/AttentionRecordPort.out-port.js';
 import type { DoctorDiagnosisPortResult } from '../../ports/out/DoctorDiagnosisPort.out-port.js';
 import type { DoctorFindingRecord, ListFindingsResult } from '../../ports/out/FindingsLogPort.out-port.js';
+import { INVARIANT_IDS } from '../../../domain/invariant-checks.js';
 import { DiagnoseInvariantFailureUseCase } from '../DiagnoseInvariantFailureUseCase.use-case.js';
 
 const NOW = '2026-12-02T12:00:00.000Z';
@@ -123,6 +124,15 @@ describe('DiagnoseInvariantFailureUseCase', () => {
     const out = await h.useCase.diagnoseInvariantFailures(request(ids.map((id) => result(id, 'fail'))));
     expect(out).toMatchObject({ outcome: 'completed', diagnosed: 1, escalated: 16 });
     expect(h.bundles.map((b) => (b as { invariantId: string }).invariantId)).toEqual(ids);
+  });
+
+  it('refuses a request carrying more results than there are invariants, with no port call', async () => {
+    const h = harness({ notifier: 'ok' });
+    const eighteen = [...INVARIANT_IDS, INVARIANT_IDS[0]].map((id) => result(id, 'fail'));
+    expect(eighteen).toHaveLength(INVARIANT_IDS.length + 1);
+    const out = await h.useCase.diagnoseInvariantFailures(request(eighteen));
+    expect(out).toEqual({ outcome: 'refused', exitCode: 1, reasonCode: 'invalid-request' });
+    expect(h.calls).toEqual([]);
   });
 
   it('sends the seat only a redacted bundle, never a secret from the evidence or the excerpts', async () => {
