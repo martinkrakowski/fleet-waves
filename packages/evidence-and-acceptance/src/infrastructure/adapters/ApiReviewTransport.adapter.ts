@@ -154,6 +154,60 @@ export interface ApiReviewGenerateResult {
   readonly readOnly?: boolean;
 }
 
+/**
+ * One api review call, as the run-telemetry path may see it. Only closed enums,
+ * counts, the model id and the attempt id: never a prompt, diff, brief, finding
+ * text, provider error text, header or URL.
+ */
+export interface ApiReviewTelemetryEvent {
+  readonly model: string;
+  readonly attemptId: string;
+  readonly kind?: ReviewKind;
+  readonly outcome: 'ok' | 'empty' | 'error' | 'timeout';
+  readonly result?: EvidenceResultValue;
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  readonly wallSeconds: number;
+  readonly nowIso: string;
+}
+
+const TELEMETRY_HOOK_DEADLINE_MS = 1000;
+
+/**
+ * Fire-and-forget: scheduled in a macrotask so the caller resumes first, never
+ * awaited, abandoned after a deadline, and every throw or rejection swallowed.
+ */
+function emitApiReviewTelemetry(
+  hook: ApiReviewTransportOptions['onTelemetry'],
+  event: ApiReviewTelemetryEvent,
+): void {
+  if (typeof hook !== 'function') {
+    return;
+  }
+  try {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, TELEMETRY_HOOK_DEADLINE_MS);
+      timer.unref();
+    });
+    const invocation = new Promise<void>((resolve, reject) => {
+      const scheduled = setTimeout(() => {
+        try {
+          Promise.resolve(hook(event)).then(resolve, reject);
+        } catch (error) {
+          reject(error);
+        }
+      }, 0);
+      scheduled.unref();
+    });
+    void Promise.race([invocation, deadline])
+      .catch(() => {})
+      .finally(() => clearTimeout(timer));
+  } catch {
+    // A telemetry failure never fails the review.
+  }
+}
+
 export interface ApiReviewTransportOptions {
   /** The key proxy's base URL. No credential is sent with the request. */
   readonly baseURL: string;
@@ -170,6 +224,7 @@ export interface ApiReviewTransportOptions {
    * Receives the call's token usage once the provider has answered. A failure
    * here never fails the review: the verdict is returned regardless.
    */
+  readonly onTelemetry?: (event: ApiReviewTelemetryEvent) => void | Promise<void>;
   readonly onUsage?: (event: {
     readonly inputTokens?: number;
     readonly outputTokens?: number;
@@ -712,6 +767,14 @@ export function createApiReviewTransport(
     const nonce = makeNonce(request.candidateHeadSha);
     const timeoutMs = options.timeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS;
     let answer: ApiReviewGenerateResult;
+    const startedMs = Date.now();
+    // Clamped: a clock step back must not make the span builder refuse the event.
+    const wallSeconds = (): number => Math.max(0, (Date.now() - startedMs) / 1000);
+    const telemetryBase = {
+      model: options.model,
+      attemptId: request.attemptId,
+      ...(kindPlan !== undefined ? { kind: kind as ReviewKind } : {}),
+    };
     try {
       answer = await options.generate({
         system: kindPlan === undefined ? SYSTEM_PROMPT : KIND_SYSTEM_PROMPT,
@@ -720,8 +783,15 @@ export function createApiReviewTransport(
       });
     } catch (error) {
       const classified = classifyProviderFailure(error);
+      emitApiReviewTelemetry(options.onTelemetry, {
+        ...telemetryBase,
+        outcome: classified.code === 'timeout' ? 'timeout' : 'error',
+        wallSeconds: wallSeconds(),
+        nowIso: new Date().toISOString(),
+      });
       throw new ReviewTransportError(classified.reason, classified.code);
     }
+    const callWallSeconds = wallSeconds();
 
     const completedAtIso = new Date().toISOString();
     if (typeof options.onUsage === 'function') {
@@ -747,6 +817,12 @@ export function createApiReviewTransport(
     // correspondence.
     const warnings = answer.warnings ?? [];
     if (options.schemaEnforcement !== 'json-object' && warnings.includes('unsupported:responseFormat')) {
+      emitApiReviewTelemetry(options.onTelemetry, {
+        ...telemetryBase,
+        outcome: 'error',
+        wallSeconds: callWallSeconds,
+        nowIso: completedAtIso,
+      });
       throw new ReviewTransportError(
         'The endpoint did not enforce the declared response schema',
         'transport-failed',
@@ -757,6 +833,16 @@ export function createApiReviewTransport(
       answer.noObject === true
         ? ({ result: 'unknown', findings: [], unknownReason: 'unparseable-verdict' } as const)
         : decodeApiVerdict(answer.object);
+
+    emitApiReviewTelemetry(options.onTelemetry, {
+      ...telemetryBase,
+      outcome: answer.noObject === true ? 'empty' : 'ok',
+      result: parsed.result,
+      ...(typeof answer.usage?.inputTokens === 'number' ? { inputTokens: answer.usage.inputTokens } : {}),
+      ...(typeof answer.usage?.outputTokens === 'number' ? { outputTokens: answer.usage.outputTokens } : {}),
+      wallSeconds: callWallSeconds,
+      nowIso: completedAtIso,
+    });
 
     // The receipt copy is built from the DECODED verdict, never from the
     // provider's object: serialising the raw answer would persist any extra

@@ -16,7 +16,11 @@ import { CLI_REVIEW_ARGV_TEMPLATES, createCliReviewTransport } from './CliReview
 import type { CliReviewSpawn } from './CliReviewTransport.adapter.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
 import { createSdkApiReviewGenerate } from './ApiReviewProvider.js';
-import { apiKindPlanOf, createApiReviewTransport } from './ApiReviewTransport.adapter.js';
+import {
+  apiKindPlanOf,
+  createApiReviewTransport,
+  type ApiReviewTelemetryEvent,
+} from './ApiReviewTransport.adapter.js';
 import type { ApiReviewGenerate, ApiSchemaEnforcement } from './ApiReviewTransport.adapter.js';
 import { createOcmReviewTransport, DEFAULT_REVIEW_TIMEOUT_MS, ReviewTransportError } from './OcmReviewTransport.adapter.js';
 import type { ReviewFallbackCode } from '../../domain/evidence-records.js';
@@ -493,6 +497,7 @@ export interface ReviewTransportRouterOptions {
    * Receives each `api` review call's token usage, with the attempt, seat and
    * model it was spent on. A failure here never fails the review.
    */
+  readonly onApiReviewTelemetry?: (event: ApiReviewTelemetryEvent) => void | Promise<void>;
   readonly onApiUsage?: (event: {
     readonly attemptId: string;
     readonly seatId: string;
@@ -660,6 +665,7 @@ async function runApi(
     generate,
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.makeNonce !== undefined ? { makeNonce: options.makeNonce } : {}),
+    ...(options.onApiReviewTelemetry !== undefined ? { onTelemetry: options.onApiReviewTelemetry } : {}),
     ...(onApiUsage !== undefined
       ? {
           onUsage: (event: {
