@@ -51,6 +51,7 @@ const REAPER: ResolvedConductorReaperPolicy = {
     'stale-stop': false,
     'stale-attention': false,
     'merged-worktree': true,
+    'park-release': false,
     'orphan-session': false,
   },
   worktrees: { retentionHours: 168, maxRemovalsPerPass: 10, passBudgetSeconds: 120, gateJobRetentionDays: 3 },
@@ -81,6 +82,7 @@ function fakeRuntime(opts: {
   reap?: ReturnType<typeof vi.fn>;
   zombies?: ReturnType<typeof vi.fn>;
   gateSweep?: ReturnType<typeof vi.fn>;
+  release?: ReturnType<typeof vi.fn>;
   halt?: unknown;
   killallHalt?: unknown;
 }): FleetCliRuntime {
@@ -90,6 +92,7 @@ function fakeRuntime(opts: {
       killallHalt: 'killallHalt' in opts ? opts.killallHalt : { read: vi.fn(async () => ({ state: 'clear' })) },
       reapLaneWorktrees: { reapLaneWorktrees: opts.reap ?? vi.fn(async () => reaped([])) },
       sweepGateJobs: { sweep: opts.gateSweep ?? vi.fn(async () => swept()) },
+      ...(opts.release === undefined ? {} : { releaseParkedWorktrees: { releaseParkedWorktrees: opts.release } }),
       reapZombies: {
         reapZombies:
           opts.zombies ??
@@ -113,6 +116,84 @@ function fakeRuntime(opts: {
     },
   } as unknown as FleetCliRuntime;
 }
+
+const RELEASE_ON = { ...REAPER, repairs: { ...REAPER.repairs, 'park-release': true } } as ResolvedConductorReaperPolicy;
+
+function released(over: Record<string, unknown> = {}) {
+  return { outcome: 'completed' as const, dryRun: false, released: [], refused: [], skipped: [], ...over };
+}
+
+describe('sweepWorktrees parked-run release (GCPARK1d)', () => {
+  it('does nothing when the park-release repair is off, even with the use case wired', async () => {
+    const release = vi.fn(async () => released());
+    const summary = await sweepWorktrees({ runtime: fakeRuntime({ release }), reaper: REAPER, nowIso: NOW, dryRun: false });
+    expect(release).not.toHaveBeenCalled();
+    expect(summary.parkedRelease).toBeUndefined();
+  });
+
+  it('does nothing when the reaper itself is off, even with the repair flag on', async () => {
+    const release = vi.fn(async () => released());
+    await sweepWorktrees({ runtime: fakeRuntime({ release }), reaper: { ...RELEASE_ON, enabled: false }, nowIso: NOW, dryRun: false });
+    expect(release).not.toHaveBeenCalled();
+  });
+
+  it('releases under the sweep bound and reports counts only when the repair is on', async () => {
+    const release = vi.fn(async () =>
+      released({
+        released: [{ runId: 'run-a' }],
+        refused: [{ runId: 'run-b', reason: 'busy' }],
+        skipped: [{ runId: 'run-c', reason: 'within-grace' }, { runId: 'run-d', reason: 'within-grace' }],
+      }),
+    );
+    const summary = await sweepWorktrees({ runtime: fakeRuntime({ release }), reaper: RELEASE_ON, nowIso: NOW, dryRun: false });
+    expect(release).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, maxReleases: 4 });
+    expect(summary.parkedRelease).toEqual({ outcome: 'completed', released: 1, refused: 1, skipped: 2, journalFailed: 0, journalFailedRuns: [] });
+    expect(summary.retrySoon).toBe(false);
+  });
+
+  it('a dry run asks for a dry run, so nothing is released', async () => {
+    const release = vi.fn(async () => released({ dryRun: true }));
+    await sweepWorktrees({ runtime: fakeRuntime({ release }), reaper: RELEASE_ON, nowIso: NOW, dryRun: true });
+    expect(release).toHaveBeenCalledWith(expect.objectContaining({ dryRun: true }));
+  });
+
+  it('lists a journal-failed release with its branch and patch path and asks for an early retry', async () => {
+    const release = vi.fn(async () =>
+      released({ refused: [{ runId: 'run-a', reason: 'journal-failed', branchName: 'fleet/run-a', patchPath: '/srv/wt/a.park.patch' }] }),
+    );
+    const summary = await sweepWorktrees({ runtime: fakeRuntime({ release }), reaper: RELEASE_ON, nowIso: NOW, dryRun: false });
+    expect(summary.parkedRelease).toMatchObject({
+      outcome: 'completed',
+      journalFailed: 1,
+      journalFailedRuns: [{ runId: 'run-a', branchName: 'fleet/run-a', patchPath: '/srv/wt/a.park.patch' }],
+    });
+    expect(summary.retrySoon).toBe(true);
+  });
+
+  it('reports an unknown outcome and a throw as codes, never a message, and asks for a retry', async () => {
+    const unknown = await sweepWorktrees({
+      runtime: fakeRuntime({ release: vi.fn(async () => ({ outcome: 'unknown' as const, reason: 'store-unreadable' })) }),
+      reaper: RELEASE_ON, nowIso: NOW, dryRun: false,
+    });
+    expect(unknown.parkedRelease).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
+    expect(unknown.retrySoon).toBe(true);
+    const threw = await sweepWorktrees({
+      runtime: fakeRuntime({ release: vi.fn(async () => { throw new Error('secret /srv/path'); }) }),
+      reaper: RELEASE_ON, nowIso: NOW, dryRun: false,
+    });
+    expect(JSON.stringify(threw.parkedRelease)).not.toContain('secret');
+    expect(threw.parkedRelease).toMatchObject({ outcome: 'unknown' });
+  });
+
+  it('does not start a release once the sweep deadline has passed', async () => {
+    const release = vi.fn(async () => released());
+    const summary = await sweepWorktrees({
+      runtime: fakeRuntime({ release }), reaper: RELEASE_ON, nowIso: NOW, dryRun: false, deadlineAtMs: Date.now() - 1,
+    });
+    expect(release).not.toHaveBeenCalled();
+    expect(summary.parkedRelease).toBeUndefined();
+  });
+});
 
 describe('sweepWorktrees gate-job directories', () => {
   it('asks for the policy retention and the driver bound, and reports the counts', async () => {

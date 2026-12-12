@@ -87,6 +87,7 @@ describe('policy.conductor.reaper worktrees/disk (KWp)', () => {
     });
     expect(defaults.disk).toEqual({ minFreePercent: 15, clearFreePercent: 20 });
     expect(defaults.repairs['merged-worktree']).toBe(false);
+    expect(defaults.repairs['park-release']).toBe(false);
     expect(Object.isFrozen(defaults.worktrees)).toBe(true);
     expect(Object.isFrozen(defaults.disk)).toBe(true);
     expect(Object.isFrozen(defaults)).toBe(true);
@@ -228,9 +229,10 @@ describe('policy.conductor.reaper worktrees/disk (KWp)', () => {
       'stale-stop',
       'stale-attention',
       'merged-worktree',
+      'park-release',
       'orphan-session',
     ]);
-    expect(CONDUCTOR_DESTRUCTIVE_REPAIR_KINDS).toEqual(['orphan-session', 'merged-worktree']);
+    expect(CONDUCTOR_DESTRUCTIVE_REPAIR_KINDS).toEqual(['orphan-session', 'merged-worktree', 'park-release']);
     const input = withReaper({ enabled: true, repairs: { 'merged-worktree': true } });
     const parsed = parseV2Fixture(input);
     expect(parsed.policy?.conductor?.reaper?.repairs?.['merged-worktree']).toBe(true);
@@ -514,5 +516,31 @@ describe('policy.conductor.reaper worktrees/disk (KWp)', () => {
         ),
       ).not.toBe(base);
     }
+  });
+});
+
+describe('policy.conductor.reaper park-release repair (GCPARK1d)', () => {
+  it('is off by default and only an explicit true turns it on, leaving the other repairs as they were', () => {
+    const off = resolveConductorPolicy({ conductor: { enabled: true, reaper: { enabled: true } } } as never);
+    expect(off.reaper.repairs['park-release']).toBe(false);
+    const on = resolveConductorPolicy({
+      conductor: { enabled: true, reaper: { enabled: true, repairs: { 'park-release': true } } },
+    } as never);
+    expect(on.reaper.repairs['park-release']).toBe(true);
+    expect(on.reaper.repairs['merged-worktree']).toBe(false);
+    expect(on.reaper.repairs['orphan-session']).toBe(false);
+  });
+
+  it('rejects a non-boolean value and an unknown repair name', () => {
+    for (const repairs of [{ 'park-release': 'yes' }, { 'park-relase': true }]) {
+      const resolved = resolveConductorPolicy({
+        conductor: { enabled: true, reaper: { enabled: true, repairs } },
+      } as never);
+      expect(resolved.reaper.repairs['park-release']).toBe(false);
+    }
+  });
+
+  it('is destructive: it is listed with the opt-in-only kinds', () => {
+    expect(CONDUCTOR_DESTRUCTIVE_REPAIR_KINDS).toContain('park-release');
   });
 });

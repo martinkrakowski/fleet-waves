@@ -116,6 +116,19 @@ export interface WorktreeGcSummary {
     readonly capped: boolean;
   } | { readonly outcome: 'unknown'; readonly reason: string } | null;
   /**
+   * GCPARK1d: the parked-run release pass, run only when `policy.conductor.reaper.repairs['park-release']` is on
+   * (default off). Counts by outcome; a release whose worktree was removed but whose fact could not be journalled
+   * is listed (run id, pushed branch, saved patch path) so the owner can recover it. `null` when it did not run.
+   */
+  readonly parkedRelease?: {
+    readonly outcome: 'completed';
+    readonly released: number;
+    readonly refused: number;
+    readonly skipped: number;
+    readonly journalFailed: number;
+    readonly journalFailedRuns: readonly { readonly runId: string; readonly branchName: string | null; readonly patchPath: string | null }[];
+  } | { readonly outcome: 'refused' | 'unknown'; readonly reason: string } | null;
+  /**
    * The detached gate-job directory sweep: counts only. `null` when it did not run (deadline, lease lost);
    * `unknown` carries a code. A dry run counts what it would remove.
    */
@@ -395,6 +408,17 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
   } else if (reaper.enabled && orphanRemaining !== undefined && orphanRemaining === 0) {
     capped = true;
   }
+  // GCPARK1d: release the worktrees of long-parked runs, only when the opt-in repair is on.
+  let parkedRelease: NonNullable<WorktreeGcSummary['parkedRelease']> | null = null;
+  if (
+    reaper.enabled &&
+    reaper.repairs['park-release'] === true &&
+    !(runWorktrees.outcome === 'unknown' && runWorktrees.reason.startsWith('sweep-threw')) &&
+    (input.deadlineAtMs === undefined || Date.now() < input.deadlineAtMs) &&
+    (input.renew === undefined || (await input.renew()))
+  ) {
+    parkedRelease = await sweepParkedRelease(runtime, nowIso, dryRun, input.deadlineAtMs, input.hold);
+  }
   // The gate-job directories: a separate, bounded call that never shares the worktree removal bound.
   let gateJobs: WorktreeGcSummary['gateJobs'] = null;
   // Only with the reaper enabled (it is the opt-in for removals that reach hosts): a disabled installation, and every
@@ -420,13 +444,15 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     // The scan stopped early (budget or bound): more runs are waiting after the cursor.
     (runWorktrees.nextCursor !== undefined && runWorktrees.nextCursor !== null) ||
     (idleWorktrees !== null && idleWorktrees.unknown > 0) ||
-    (orphanWorktrees !== null && orphanWorktrees.outcome === 'unknown');
+    (orphanWorktrees !== null && orphanWorktrees.outcome === 'unknown') ||
+    (parkedRelease !== null && (parkedRelease.outcome !== 'completed' || parkedRelease.journalFailed > 0));
   return {
     dryRun,
     runWorktrees,
     idleWorktrees,
     orphanWorktrees,
     gateJobs,
+    ...(parkedRelease === null ? {} : { parkedRelease }),
     retrySoon,
     refusedRunIds,
     ...(refusedOutcomes !== undefined ? { refusedOutcomes, alertedRefusals: alertedRefusals ?? [] } : {}),
@@ -543,6 +569,55 @@ async function raiseRefusalAttention(
     }
   }
   return raised;
+}
+
+/** Most runs one sweep releases; a release pushes, saves and removes, so the bound keeps a sweep short. */
+export const PARKED_RELEASE_MAX_PER_SWEEP = 4;
+
+/**
+ * GCPARK1d: one release pass over the parked runs past the grace. A dry run reports candidates and releases
+ * nothing. Counts only, plus the three facts a `journal-failed` recovery needs. Never throws.
+ */
+async function sweepParkedRelease(
+  runtime: FleetCliRuntime,
+  nowIso: string,
+  dryRun: boolean,
+  deadlineAtMs: number | undefined,
+  hold: ((underlying: Promise<unknown>) => void) | undefined,
+): Promise<NonNullable<WorktreeGcSummary['parkedRelease']> | null> {
+  const port = (runtime.conductor as { readonly releaseParkedWorktrees?: { readonly releaseParkedWorktrees?: unknown } }).releaseParkedWorktrees;
+  if (port === undefined || typeof port.releaseParkedWorktrees !== 'function') {
+    return null;
+  }
+  try {
+    const result = await withTimeout(
+      runtime.conductor.releaseParkedWorktrees.releaseParkedWorktrees({
+        dryRun,
+        nowIso,
+        maxReleases: PARKED_RELEASE_MAX_PER_SWEEP,
+      }),
+      deadlineAtMs === undefined ? WORKTREE_GC_CALL_TIMEOUT_MS * 240 : Math.max(1_000, deadlineAtMs - Date.now() + WORKTREE_GC_CALL_TIMEOUT_MS * 6),
+      hold,
+    );
+    if (result.outcome !== 'completed') {
+      return { outcome: result.outcome, reason: result.reason };
+    }
+    const failed = result.refused.filter((entry) => entry.reason === 'journal-failed');
+    return {
+      outcome: 'completed',
+      released: result.released.length,
+      refused: result.refused.length,
+      skipped: result.skipped.length,
+      journalFailed: failed.length,
+      journalFailedRuns: failed.slice(0, 8).map((entry) => ({
+        runId: entry.runId,
+        branchName: entry.branchName ?? null,
+        patchPath: entry.patchPath ?? null,
+      })),
+    };
+  } catch (error) {
+    return { outcome: 'unknown', reason: `release-threw:${sweepErrorCode(error)}` };
+  }
 }
 
 async function sweepOrphanWorktrees(

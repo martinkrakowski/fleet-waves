@@ -142,6 +142,7 @@ describe('policy.conductor (K2)', () => {
       'stale-stop': false,
       'stale-attention': false,
       'merged-worktree': false,
+      'park-release': false,
       'orphan-session': false,
     });
     expect(Object.isFrozen(off)).toBe(true);
@@ -492,26 +493,26 @@ describe('policy.conductor (K2)', () => {
       {
         policy: defaultPolicy,
         canonical:
-          '{"enabled":false,"stopGraceMinutes":45,"reaper":{"enabled":true,"intervalMinutes":10,"graceMinutes":5,"staleStopMinutes":30,"repairs":{"dead-attempt":false,"leaked-slot":false,"stale-stop":false,"stale-attention":false,"merged-worktree":false,"orphan-session":false},"worktrees":{"retentionHours":24,"maxRemovalsPerPass":10,"passBudgetSeconds":120},"disk":{"minFreePercent":15,"clearFreePercent":20}}}',
-        revision: '78cc1fdb1b30',
+          '{"enabled":false,"stopGraceMinutes":45,"reaper":{"enabled":true,"intervalMinutes":10,"graceMinutes":5,"staleStopMinutes":30,"repairs":{"dead-attempt":false,"leaked-slot":false,"stale-stop":false,"stale-attention":false,"merged-worktree":false,"park-release":false,"orphan-session":false},"worktrees":{"retentionHours":24,"maxRemovalsPerPass":10,"passBudgetSeconds":120},"disk":{"minFreePercent":15,"clearFreePercent":20}}}',
+        revision: 'e745dde6bf7c',
       },
       {
         policy: enabledPolicy,
         canonical:
-          '{"enabled":true,"stopGraceMinutes":45,"reaper":{"enabled":true,"intervalMinutes":10,"graceMinutes":5,"staleStopMinutes":30,"repairs":{"dead-attempt":false,"leaked-slot":false,"stale-stop":false,"stale-attention":false,"merged-worktree":false,"orphan-session":false},"worktrees":{"retentionHours":24,"maxRemovalsPerPass":10,"passBudgetSeconds":120},"disk":{"minFreePercent":15,"clearFreePercent":20}}}',
-        revision: 'ed656a35e15c',
+          '{"enabled":true,"stopGraceMinutes":45,"reaper":{"enabled":true,"intervalMinutes":10,"graceMinutes":5,"staleStopMinutes":30,"repairs":{"dead-attempt":false,"leaked-slot":false,"stale-stop":false,"stale-attention":false,"merged-worktree":false,"park-release":false,"orphan-session":false},"worktrees":{"retentionHours":24,"maxRemovalsPerPass":10,"passBudgetSeconds":120},"disk":{"minFreePercent":15,"clearFreePercent":20}}}',
+        revision: 'd6e1dc12c759',
       },
       {
         policy: recordOnlyPolicy,
         canonical:
-          '{"enabled":true,"stopGraceMinutes":45,"reaper":{"enabled":true,"intervalMinutes":10,"graceMinutes":5,"staleStopMinutes":30,"repairs":{"dead-attempt":true,"leaked-slot":true,"stale-stop":true,"stale-attention":true,"merged-worktree":false,"orphan-session":false},"worktrees":{"retentionHours":24,"maxRemovalsPerPass":10,"passBudgetSeconds":120},"disk":{"minFreePercent":15,"clearFreePercent":20}}}',
-        revision: 'b47b30195765',
+          '{"enabled":true,"stopGraceMinutes":45,"reaper":{"enabled":true,"intervalMinutes":10,"graceMinutes":5,"staleStopMinutes":30,"repairs":{"dead-attempt":true,"leaked-slot":true,"stale-stop":true,"stale-attention":true,"merged-worktree":false,"park-release":false,"orphan-session":false},"worktrees":{"retentionHours":24,"maxRemovalsPerPass":10,"passBudgetSeconds":120},"disk":{"minFreePercent":15,"clearFreePercent":20}}}',
+        revision: '653dfbc3d695',
       },
       {
         policy: orphanSessionPolicy,
         canonical:
-          '{"enabled":true,"stopGraceMinutes":45,"reaper":{"enabled":true,"intervalMinutes":10,"graceMinutes":5,"staleStopMinutes":30,"repairs":{"dead-attempt":false,"leaked-slot":false,"stale-stop":false,"stale-attention":false,"merged-worktree":false,"orphan-session":true},"worktrees":{"retentionHours":24,"maxRemovalsPerPass":10,"passBudgetSeconds":120},"disk":{"minFreePercent":15,"clearFreePercent":20}}}',
-        revision: '4e739224b097',
+          '{"enabled":true,"stopGraceMinutes":45,"reaper":{"enabled":true,"intervalMinutes":10,"graceMinutes":5,"staleStopMinutes":30,"repairs":{"dead-attempt":false,"leaked-slot":false,"stale-stop":false,"stale-attention":false,"merged-worktree":false,"park-release":false,"orphan-session":true},"worktrees":{"retentionHours":24,"maxRemovalsPerPass":10,"passBudgetSeconds":120},"disk":{"minFreePercent":15,"clearFreePercent":20}}}',
+        revision: '94d514bd1ac5',
       },
     ];
     for (const { policy, canonical, revision } of pinned) {
@@ -524,12 +525,12 @@ describe('policy.conductor (K2)', () => {
   it('is stable across key order', () => {
     const canonical = parseV2Fixture(withConductor({ enabled: true }));
     const reversed = parseV2Fixture(withConductor(REVERSED_DEFAULT_ON));
-    expect(conductorRevision(resolveConductorPolicy(canonical.policy))).toBe('ed656a35e15c');
-    expect(conductorRevision(resolveConductorPolicy(reversed.policy))).toBe('ed656a35e15c');
+    expect(conductorRevision(resolveConductorPolicy(canonical.policy))).toBe('d6e1dc12c759');
+    expect(conductorRevision(resolveConductorPolicy(reversed.policy))).toBe('d6e1dc12c759');
   });
 
   it('changes the revision when any field changes', () => {
-    const base = 'ed656a35e15c';
+    const base = 'd6e1dc12c759';
     expect(
       conductorRevision(resolveConductorPolicy({ conductor: { enabled: false } } as never)),
     ).not.toBe(base);
@@ -644,7 +645,7 @@ describe('policy.conductor.premergeMode (CO21)', () => {
     expect(human).toBe(humanGate);
     expect(human).not.toContain('premergeMode');
     expect(conductorRevision(resolveConductorPolicy({ conductor: { enabled: true } } as never))).toBe(
-      'ed656a35e15c',
+      'd6e1dc12c759',
     );
     expect(
       conductorRevision(
@@ -652,14 +653,14 @@ describe('policy.conductor.premergeMode (CO21)', () => {
           conductor: { enabled: true, premergeMode: 'human-gate' },
         } as never),
       ),
-    ).toBe('ed656a35e15c');
+    ).toBe('d6e1dc12c759');
     const auto = resolveConductorPolicy({
       conductor: { enabled: true, premergeMode: 'auto-attest' },
     } as never);
     expect(canonicalConductorJson(auto)).toBe(
-      '{"enabled":true,"stopGraceMinutes":45,"premergeMode":"auto-attest","reaper":{"enabled":true,"intervalMinutes":10,"graceMinutes":5,"staleStopMinutes":30,"repairs":{"dead-attempt":false,"leaked-slot":false,"stale-stop":false,"stale-attention":false,"merged-worktree":false,"orphan-session":false},"worktrees":{"retentionHours":24,"maxRemovalsPerPass":10,"passBudgetSeconds":120},"disk":{"minFreePercent":15,"clearFreePercent":20}}}',
+      '{"enabled":true,"stopGraceMinutes":45,"premergeMode":"auto-attest","reaper":{"enabled":true,"intervalMinutes":10,"graceMinutes":5,"staleStopMinutes":30,"repairs":{"dead-attempt":false,"leaked-slot":false,"stale-stop":false,"stale-attention":false,"merged-worktree":false,"park-release":false,"orphan-session":false},"worktrees":{"retentionHours":24,"maxRemovalsPerPass":10,"passBudgetSeconds":120},"disk":{"minFreePercent":15,"clearFreePercent":20}}}',
     );
-    expect(conductorRevision(auto)).toBe('2d666f03d92f');
+    expect(conductorRevision(auto)).toBe('f514ca262b7f');
   });
 
   it('hashes an unknown premergeMode on a hand-built policy as human-gate', () => {

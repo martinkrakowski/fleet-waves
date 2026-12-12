@@ -3083,7 +3083,10 @@ function printWorktreeSummary(summary: Awaited<ReturnType<typeof sweepWorktrees>
   return summary.runWorktrees.outcome === 'reaped' &&
     summary.runWorktrees.refused === 0 &&
     summary.runWorktrees.journalFailed === 0 &&
-    (summary.idleWorktrees === null || summary.idleWorktrees.unknown === 0)
+    (summary.idleWorktrees === null || summary.idleWorktrees.unknown === 0) &&
+    (summary.parkedRelease === undefined ||
+      summary.parkedRelease === null ||
+      (summary.parkedRelease.outcome === 'completed' && summary.parkedRelease.journalFailed === 0))
     ? 0
     : 1;
 }
