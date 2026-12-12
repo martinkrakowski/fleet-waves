@@ -1390,6 +1390,9 @@ function preserveAnswerSaved(raw: unknown): boolean {
   );
 }
 
+/** Highest sibling index `<worktree>.<attempt>.<n>.patch` tried after the base name is taken. */
+const MAX_PATCH_SIBLINGS = 8;
+
 /** True only for a `refused` answer whose reason is `destination-exists`. */
 function preserveAnswerDestinationExists(raw: unknown): boolean {
   const snap = snapshotPlainDataRecord(raw);
@@ -1411,33 +1414,51 @@ async function saveAndCleanDirtyWorktree(
 ): Promise<{ readonly ready: ReadyWorktree; readonly patchPath: string } | null> {
   const { run, latestAttempt, recordedHost, budget, refused } = params;
   // The patch sits beside the worktree, as a preserved refused-dispatch patch does.
-  const patchPath = `${latestAttempt.worktreePath}.${latestAttempt.id}.patch`;
+  // The adapter never overwrites a patch, so an existing one may be older than the
+  // worktree's current state: the current state goes to the next free sibling name.
+  const basePatchPath = `${latestAttempt.worktreePath}.${latestAttempt.id}.patch`;
   const refuse = (reason: string): null => {
     refused.push({ runId: run.runId, reason });
     return null;
   };
-  if (!isSafeAbsolutePath(patchPath)) {
-    return refuse('patch-failed');
-  }
-  let saved = false;
+  let patchPath: string | null = null;
   try {
-    const rawPreserve: unknown = await withBudget(
-      patch.preserveWorktreeEdits.call(workspace, { worktreePath: latestAttempt.worktreePath, patchPath, recordedHost }),
-      budget,
-    );
-    if (preserveAnswerSaved(rawPreserve)) {
-      saved = true;
-    } else if (preserveAnswerDestinationExists(rawPreserve)) {
-      const verified: unknown = await withBudget(
-        patch.verifySavedPatch.call(workspace, { worktreePath: latestAttempt.worktreePath, patchPath, recordedHost }),
+    for (let n = 0; n <= MAX_PATCH_SIBLINGS && patchPath === null; n += 1) {
+      const candidate =
+        n === 0 ? basePatchPath : `${latestAttempt.worktreePath}.${latestAttempt.id}.${String(n)}.patch`;
+      if (!isSafeAbsolutePath(candidate)) {
+        return refuse('patch-failed');
+      }
+      const rawPreserve: unknown = await withBudget(
+        patch.preserveWorktreeEdits.call(workspace, {
+          worktreePath: latestAttempt.worktreePath,
+          patchPath: candidate,
+          recordedHost,
+        }),
         budget,
       );
-      saved = verified === true;
+      if (preserveAnswerSaved(rawPreserve)) {
+        const verified: unknown = await withBudget(
+          patch.verifySavedPatch.call(workspace, {
+            worktreePath: latestAttempt.worktreePath,
+            patchPath: candidate,
+            recordedHost,
+          }),
+          budget,
+        );
+        if (verified !== true) {
+          return refuse('patch-failed');
+        }
+        patchPath = candidate;
+      } else if (!preserveAnswerDestinationExists(rawPreserve)) {
+        return refuse('patch-failed');
+      }
     }
   } catch {
-    saved = false;
+    return refuse('patch-failed');
   }
-  if (!saved) {
+  if (patchPath === null) {
+    // Every sibling name is taken: keep the worktree rather than clean it unsaved.
     return refuse('patch-failed');
   }
   const { tracked, untracked, unmerged } = ready.status;
