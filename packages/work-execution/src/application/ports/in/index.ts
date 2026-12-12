@@ -17,6 +17,7 @@ export * from "./CloseWorkOrderPort.in-port.js";
 export * from "./CollectAttemptArtifactsPort.in-port.js";
 export * from "./CommitEditOnlyAttemptPort.in-port.js";
 export * from "./CommitSeatSelectionPort.in-port.js";
+export * from "./CompareLandShadowPort.in-port.js";
 export * from "./CompareScorecardPort.in-port.js";
 export * from "./DecideShadowMergePort.in-port.js";
 export * from "./DeclareLaneActivityPort.in-port.js";

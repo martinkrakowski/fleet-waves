@@ -178,6 +178,7 @@ export const CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor worktrees orphans [--apply]
        fleet-v2 conductor premerge attest --run <runId> [--yes]
        fleet-v2 conductor land adopt --pr <n> --tier <0|1|2> --adopter <id> (--dry-run | --shadow)
+       fleet-v2 conductor land compare --legacy-state-dir <path>
        fleet-v2 conductor release-due [--checkout <abs>] [--min-interval-minutes <n>]
 
 conductor release-due is read-only: it prints one JSON document, exits 0 when a
