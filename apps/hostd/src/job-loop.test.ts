@@ -17,7 +17,17 @@ import {
 } from '@fleet/hostd-protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createAuditLog, type AuditEntry, type AuditLog, type AuditWriteResult } from './audit-log.js';
-import { handlerExecutor, runJobLoop, type JobEnd, type JobExecutor } from './job-loop.js';
+import {
+  MAX_ARTIFACTS_PER_JOB,
+  MAX_ARTIFACT_BYTES,
+  MAX_ARTIFACT_BYTES_PER_JOB,
+  MAX_LOG_BYTES_PER_JOB,
+  MAX_LOG_CALL_BYTES,
+  handlerExecutor,
+  runJobLoop,
+  type JobEnd,
+  type JobExecutor,
+} from './job-loop.js';
 import { createProcessGroup } from './process-group.js';
 import { createPullTransport, type HttpRequest, type HttpResponse } from './pull-transport.js';
 import type { VerbHandler, VerbHandlerOutcome } from './session.js';
@@ -944,5 +954,177 @@ describe('runJobLoop outcome artifact', () => {
     s.h.push(job(s.c.now()));
     await s.loop;
     expect(s.h.state.closed).toBe(true);
+  });
+  describe('streamed logs and named artifacts', () => {
+    const named = (sent: readonly Record<string, unknown>[], name: string) =>
+      sent.filter((frame) => frame['type'] === 'artifact' && frame['name'] === name);
+    const bytesOf = (frames: readonly Record<string, unknown>[]): Buffer =>
+      Buffer.concat(frames.map((frame) => Buffer.from((frame['data'] as { b64: string }).b64, 'base64')));
+
+    async function runWith(executor: JobExecutor, over: (h: Harness) => void = () => undefined) {
+      const s = setup(executor);
+      over(s.h);
+      s.h.push(grant(s.c.now()));
+      s.h.push(job(s.c.now()));
+      await waitUntil(() => s.entries.some((entry) => entry.id === 'job-1/result'));
+      s.h.end();
+      const ends = await s.loop;
+      return { s, ends };
+    }
+
+    it('sends each named artifact whole with its own offsets, final only on the last frame, and matching digests', async () => {
+      const first = new Uint8Array(MAX_ARTIFACT_CHUNK_BYTES + 5).fill(0x41);
+      const second = new Uint8Array([1, 2, 3]);
+      const executor: JobExecutor = async (_job, ctx) => {
+        expect(ctx.artifact('reports/a.bin', first)).toBe(true);
+        expect(ctx.artifact('b.bin', second)).toBe(true);
+        expect(ctx.artifact('empty.bin', new Uint8Array(0))).toBe(true);
+        return { ok: true, result: {} };
+      };
+      const { s, ends } = await runWith(executor);
+      expect(endsOf(ends)).toEqual(['ok']);
+      const a = named(s.h.sent, 'reports/a.bin');
+      expect(a.map((frame) => [frame['offset'], frame['final']])).toEqual([
+        [0, false],
+        [MAX_ARTIFACT_CHUNK_BYTES, true],
+      ]);
+      expect(bytesOf(a).equals(Buffer.from(first))).toBe(true);
+      for (const frame of a) {
+        const raw = Buffer.from((frame['data'] as { b64: string }).b64, 'base64');
+        expect(frame['sha256']).toBe(createHash('sha256').update(raw).digest('hex'));
+        expect(decodeJobProtocolFrame(frame).ok).toBe(true);
+      }
+      expect(named(s.h.sent, 'b.bin').map((frame) => [frame['offset'], frame['final']])).toEqual([[0, true]]);
+      const empty = named(s.h.sent, 'empty.bin');
+      expect(empty.map((frame) => [frame['offset'], frame['final'], (frame['data'] as { bytes: number }).bytes])).toEqual([[0, true, 0]]);
+      expect(empty[0]?.['sha256']).toBe(createHash('sha256').update('').digest('hex'));
+    });
+
+    it('refuses invalid, reserved, duplicate and over-cap artifacts, sends nothing for them and ends the job internal', async () => {
+      const results: boolean[] = [];
+      const executor: JobExecutor = async (_job, ctx) => {
+        results.push(ctx.artifact('ok.bin', new Uint8Array([1])));
+        for (const name of ['outcome.json', '../x', '/abs', 'a//b', 'a\\b', '', 'ok.bin', 'x\ny']) {
+          results.push(ctx.artifact(name, new Uint8Array([2])));
+        }
+        results.push(ctx.artifact('big.bin', new Uint8Array(MAX_ARTIFACT_BYTES + 1)));
+        results.push(ctx.artifact('notbytes', 'text' as never));
+        return { ok: true, result: {} };
+      };
+      const { s, ends } = await runWith(executor);
+      expect(results).toEqual([true, ...Array.from({ length: 10 }, () => false)]);
+      expect(endsOf(ends)).toEqual(['internal']);
+      const names = new Set(s.h.sent.filter((frame) => frame['type'] === 'artifact').map((frame) => frame['name']));
+      expect(names).toEqual(new Set(['ok.bin', 'outcome.json']));
+      expect(named(s.h.sent, 'ok.bin')).toHaveLength(1);
+      expect(outcomesOf(s.h.sent)).toEqual([{ ok: false, code: 'internal' }]);
+    });
+
+    it('caps distinct artifact names and total artifact bytes per job', async () => {
+      const results: boolean[] = [];
+      const executor: JobExecutor = async (_job, ctx) => {
+        for (let i = 0; i < MAX_ARTIFACTS_PER_JOB + 1; i += 1) results.push(ctx.artifact(`n${i}`, new Uint8Array([i])));
+        return { ok: true, result: {} };
+      };
+      const { ends } = await runWith(executor);
+      expect(results.filter(Boolean)).toHaveLength(MAX_ARTIFACTS_PER_JOB);
+      expect(results[MAX_ARTIFACTS_PER_JOB]).toBe(false);
+      expect(endsOf(ends)).toEqual(['internal']);
+      const bytes: boolean[] = [];
+      const perJob = MAX_ARTIFACT_BYTES_PER_JOB / MAX_ARTIFACT_BYTES;
+      const second: JobExecutor = async (_job, ctx) => {
+        for (let i = 0; i < perJob + 1; i += 1) bytes.push(ctx.artifact(`f${i}`, new Uint8Array(MAX_ARTIFACT_BYTES)));
+        return { ok: true, result: {} };
+      };
+      await runWith(second);
+      expect(bytes.filter(Boolean)).toHaveLength(perJob);
+      expect(bytes[perJob]).toBe(false);
+    });
+
+    it('drops log bytes past the per-call and per-job budget, marks nothing degraded, and the job still ends ok', async () => {
+      const executor: JobExecutor = async (_job, ctx) => {
+        ctx.log('stdout', new Uint8Array(MAX_LOG_CALL_BYTES + 1000).fill(0x61));
+        ctx.log('stdout', new Uint8Array(MAX_LOG_CALL_BYTES).fill(0x62));
+        ctx.log('stdout', new Uint8Array(MAX_LOG_CALL_BYTES).fill(0x63));
+        ctx.log('stderr', new Uint8Array([0x64]));
+        return { ok: true, result: {} };
+      };
+      const { s, ends } = await runWith(executor);
+      expect(endsOf(ends)).toEqual(['ok']);
+      const chunks = s.h.sent.filter((frame) => frame['type'] === 'log.chunk');
+      const total = chunks.reduce((sum, frame) => sum + (frame['data'] as { bytes: number }).bytes, 0);
+      expect(total).toBe(MAX_LOG_BYTES_PER_JOB);
+      const stdout = chunks.filter((frame) => frame['stream'] === 'stdout');
+      let expected = 0;
+      for (const frame of stdout) {
+        expect(frame['offset']).toBe(expected);
+        expected += (frame['data'] as { bytes: number }).bytes;
+      }
+      expect(expected).toBe(MAX_LOG_BYTES_PER_JOB);
+      expect(chunks.some((frame) => frame['stream'] === 'stderr')).toBe(false);
+      expect(MAX_LOG_CALL_BYTES / MAX_LOG_CHUNK_BYTES).toBe(8);
+    });
+
+    it('sends no log or artifact frame once the lease is closing', async () => {
+      const results: boolean[] = [];
+      const executor: JobExecutor = (_job, ctx) =>
+        new Promise<VerbHandlerOutcome>((resolve) => {
+          ctx.signal.addEventListener(
+            'abort',
+            () => {
+              ctx.log('stdout', new Uint8Array([1]));
+              results.push(ctx.artifact('late.bin', new Uint8Array([1])));
+              resolve({ ok: false, code: 'internal' });
+            },
+            { once: true },
+          );
+        });
+      const s = setup(executor);
+      s.h.push(grant(s.c.now()));
+      s.h.push(job(s.c.now()));
+      await waitUntil(() => s.entries.some((entry) => entry.id === 'job-1/intent'));
+      s.h.push(cancel('operator'));
+      await waitUntil(() => s.entries.some((entry) => entry.id === 'job-1/result'));
+      s.h.end();
+      await s.loop;
+      expect(results).toEqual([false]);
+      expect(s.h.sent.some((frame) => frame['type'] === 'log.chunk')).toBe(false);
+      expect(named(s.h.sent, 'late.bin')).toHaveLength(0);
+    });
+
+    it('ends transport-failed and returns false when the transport refuses a frame while sending an artifact', async () => {
+      const results: boolean[] = [];
+      const executor: JobExecutor = async (_job, ctx) => {
+        results.push(ctx.artifact('big.bin', new Uint8Array(MAX_ARTIFACT_CHUNK_BYTES * 3)));
+        return { ok: true, result: {} };
+      };
+      const s = setup(executor);
+      let count = 0;
+      const original = s.h.transport.send.bind(s.h.transport);
+      s.h.transport.send = (frame) => {
+        count += 1;
+        if (count > 2) throw new Error('queue-full');
+        original(frame);
+      };
+      s.h.push(grant(s.c.now()));
+      s.h.push(job(s.c.now()));
+      await waitUntil(() => s.entries.some((entry) => entry.id === 'job-1/result'));
+      s.h.end();
+      const ends = await s.loop;
+      expect(results).toEqual([false]);
+      expect(endsOf(ends)).toEqual(['transport-failed']);
+    });
+
+    it('never puts the job token in a log or artifact frame', async () => {
+      const executor: JobExecutor = async (_job, ctx) => {
+        ctx.log('stdout', new Uint8Array([1, 2]));
+        ctx.artifact('a.bin', new Uint8Array([3]));
+        return { ok: true, result: {} };
+      };
+      const { s } = await runWith(executor);
+      const frames = s.h.sent.filter((frame) => frame['type'] === 'log.chunk' || frame['type'] === 'artifact');
+      expect(frames.length).toBeGreaterThan(0);
+      expect(JSON.stringify(frames)).not.toContain('token-1');
+    });
   });
 });

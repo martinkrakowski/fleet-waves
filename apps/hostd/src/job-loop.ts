@@ -1,5 +1,6 @@
 import {
   MAX_ARTIFACT_CHUNK_BYTES,
+  MAX_ARTIFACT_NAME_LENGTH,
   MAX_LOG_CHUNK_BYTES,
   MAX_TTL_MS,
   encodeArtifactFrame,
@@ -16,6 +17,7 @@ import {
 import { argsDigest, type AuditEntry, type AuditLog } from './audit-log.js';
 import type { ProcessGroup } from './process-group.js';
 import type { VerbHandler, VerbHandlerOutcome } from './session.js';
+import { isArtifactName, splitStream } from './stream-chunker.js';
 import type { HostdTransport } from './transport.js';
 
 export type JobEndCode =
@@ -37,7 +39,20 @@ export interface JobEnd {
 export interface JobContext {
   readonly signal: AbortSignal;
   readonly group: ProcessGroup;
+  /**
+   * Best effort diagnostics. Bytes past `MAX_LOG_CALL_BYTES` in one call, or past
+   * `MAX_LOG_BYTES_PER_JOB` for the lease, are dropped and the lease is marked log-truncated; this
+   * never degrades the job.
+   */
   log(stream: LogStream, bytes: Uint8Array): void;
+  /**
+   * Sends one whole named artifact (`final` on its last frame). Returns false, sends nothing and
+   * degrades the lease, so an otherwise ok job ends `internal`, when the name is invalid or reserved
+   * (`outcome.json`) or already sent, the count or byte caps are exceeded, `bytes` is not a
+   * `Uint8Array`, or the lease is closing. A transport failure while sending ends the lease
+   * `transport-failed` and also returns false.
+   */
+  artifact(name: string, bytes: Uint8Array): boolean;
 }
 
 export type JobExecutor = (
@@ -61,6 +76,12 @@ export interface JobLoopOptions {
 
 const DEFAULT_KILL_GRACE_MS = 1_000;
 const OUTCOME_ARTIFACT = 'outcome.json';
+/** At most 8 frames are queued synchronously by one call, so the transport queue must hold at least 9 (8 plus the outcome). */
+export const MAX_LOG_CALL_BYTES = 8 * MAX_LOG_CHUNK_BYTES;
+export const MAX_LOG_BYTES_PER_JOB = 16 * MAX_LOG_CHUNK_BYTES;
+export const MAX_ARTIFACT_BYTES = 8 * MAX_ARTIFACT_CHUNK_BYTES;
+export const MAX_ARTIFACT_BYTES_PER_JOB = 16 * MAX_ARTIFACT_CHUNK_BYTES;
+export const MAX_ARTIFACTS_PER_JOB = 8;
 
 type Step =
   | { readonly ok: false }
@@ -88,6 +109,10 @@ interface Lease {
   readonly woken: Promise<void>;
   readonly wake: () => void;
   readonly offsets: Record<LogStream, number>;
+  logBytes: number;
+  logTruncated: boolean;
+  artifactBytes: number;
+  readonly artifactNames: Set<string>;
   readonly timers: unknown[];
   done: Promise<void> | undefined;
 }
@@ -116,6 +141,10 @@ function newLease(frame: LeaseGrantFrame): Lease {
     woken,
     wake,
     offsets: { stdout: 0, stderr: 0 },
+    logBytes: 0,
+    logTruncated: false,
+    artifactBytes: 0,
+    artifactNames: new Set<string>(),
     timers: [],
     done: undefined,
   };
@@ -234,16 +263,61 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
   };
 
   const forwardLog = (lease: Lease, stream: LogStream, bytes: Uint8Array): void => {
-    for (let start = 0; start < bytes.byteLength && !lease.closed && lease.reason === undefined; ) {
-      const data = bytes.subarray(start, start + MAX_LOG_CHUNK_BYTES);
-      const offset = lease.offsets[stream];
-      lease.offsets[stream] += data.byteLength;
-      start += data.byteLength;
+    if (lease.closed || lease.reason !== undefined) return;
+    const allowed = Math.min(bytes.byteLength, MAX_LOG_CALL_BYTES, MAX_LOG_BYTES_PER_JOB - lease.logBytes);
+    if (allowed < bytes.byteLength) lease.logTruncated = true;
+    if (allowed <= 0) return;
+    lease.logBytes += allowed;
+    for (const chunk of splitStream(bytes.subarray(0, allowed), lease.offsets[stream], MAX_LOG_CHUNK_BYTES, false)) {
+      if (lease.closed || lease.reason !== undefined) return;
+      lease.offsets[stream] = chunk.offset + chunk.data.byteLength;
       const sent = emit(lease, () =>
-        encodeLogChunkFrame({ jobId: lease.jobId, leaseId: lease.leaseId, epoch: lease.epoch, stream, offset, data }),
+        encodeLogChunkFrame({
+          jobId: lease.jobId,
+          leaseId: lease.leaseId,
+          epoch: lease.epoch,
+          stream,
+          offset: chunk.offset,
+          data: chunk.data,
+        }),
       );
       if (!sent) return;
     }
+  };
+
+  const sendArtifactBytes = (lease: Lease, name: string, bytes: Uint8Array): boolean => {
+    for (const chunk of splitStream(bytes, 0, MAX_ARTIFACT_CHUNK_BYTES, true)) {
+      const sent = emit(lease, () =>
+        encodeArtifactFrame({
+          jobId: lease.jobId,
+          leaseId: lease.leaseId,
+          epoch: lease.epoch,
+          name,
+          offset: chunk.offset,
+          final: chunk.final,
+          data: chunk.data,
+        }),
+      );
+      if (!sent) return false;
+    }
+    return true;
+  };
+
+  const sendArtifact = (lease: Lease, name: unknown, bytes: unknown): boolean => {
+    const refuse = (): false => {
+      lease.degraded = true;
+      return false;
+    };
+    if (lease.closed || lease.reason !== undefined) return refuse();
+    if (!isArtifactName(name, MAX_ARTIFACT_NAME_LENGTH) || name === OUTCOME_ARTIFACT || lease.artifactNames.has(name)) {
+      return refuse();
+    }
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength > MAX_ARTIFACT_BYTES) return refuse();
+    if (lease.artifactNames.size >= MAX_ARTIFACTS_PER_JOB) return refuse();
+    if (lease.artifactBytes + bytes.byteLength > MAX_ARTIFACT_BYTES_PER_JOB) return refuse();
+    lease.artifactNames.add(name);
+    lease.artifactBytes += bytes.byteLength;
+    return sendArtifactBytes(lease, name, bytes);
   };
 
   /** Sends the job's one `outcome.json`; a second call for the same lease sends nothing. */
@@ -252,24 +326,7 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
     lease.outcomeSent = true;
     const outcome = lease.produced;
     const payload = end === 'ok' && outcome?.ok === true ? { ok: true, result: outcome.result } : { ok: false, code: end };
-    const bytes = new TextEncoder().encode(JSON.stringify(payload));
-    for (let offset = 0; ; ) {
-      const data = bytes.subarray(offset, offset + MAX_ARTIFACT_CHUNK_BYTES);
-      const final = offset + data.byteLength >= bytes.byteLength;
-      const sent = emit(lease, () =>
-        encodeArtifactFrame({
-          jobId: lease.jobId,
-          leaseId: lease.leaseId,
-          epoch: lease.epoch,
-          name: OUTCOME_ARTIFACT,
-          offset,
-          final,
-          data,
-        }),
-      );
-      if (!sent || final) return;
-      offset += data.byteLength;
-    }
+    sendArtifactBytes(lease, OUTCOME_ARTIFACT, new TextEncoder().encode(JSON.stringify(payload)));
   };
 
   const guarded = (lease: Lease): ProcessGroup => ({
@@ -324,6 +381,7 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
       signal: lease.controller.signal,
       group: guarded(lease),
       log: (stream, bytes) => forwardLog(lease, stream, bytes),
+      artifact: (name, bytes) => sendArtifact(lease, name, bytes),
     };
     const run = (async () => executor({ verb: frame.verb, args: args.value }, context))().catch(
       (): VerbHandlerOutcome => ({ ok: false, code: 'internal' }),
