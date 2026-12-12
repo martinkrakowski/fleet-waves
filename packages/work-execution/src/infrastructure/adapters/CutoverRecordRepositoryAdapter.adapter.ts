@@ -58,6 +58,7 @@ const OTHER_STORE_FILE_NAMES = [
   // files, never this one's.
   'cutover-shadow.json',
   'cutover-shadow-attestations.json',
+  'land-adoptions',
 ];
 const SAFE_FILE_NAME = /^[A-Za-z0-9._-]{1,128}$/;
 const CAS_KEYS = ['expectedRevision', 'next', 'deadlineIso'];

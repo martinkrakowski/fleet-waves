@@ -109,6 +109,13 @@ describe('gate.start', () => {
     bad({ mac: 'x'.repeat(65) });
   });
 
+  it('accepts FINISHED results with exit codes 126 and 127 and a null mac', () => {
+    for (const code of [126, 127]) {
+      const finished = { state: 'FINISHED', start: 1, deadline: 2, code, ended: 2, mac: null };
+      expect(decodeGateStartResult(finished)).toEqual({ ok: true, value: finished });
+    }
+  });
+
   it('a worktree path with dot segments, a doubled slash or a control character is refused', () => {
     const bad = (worktree: string) => refused(decodeGateStartArgs({ ...args(), worktree }), 'invalid-field');
     for (const worktree of ['/a//b', '//a', '/.', '/..', '/a/..', '/a/./b', '/a/../b', '/a/.', '/a\n', '/a\u007f', '/a\u0000', `/${'a'.repeat(1024)}`]) {
