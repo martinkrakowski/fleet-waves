@@ -599,17 +599,19 @@ export function ambiguousGateParkDetail(
   runId: string,
   entries: readonly LaneRunJournalEntryRecord[],
 ): string | null {
-  let latestHead: string | null = null;
+  // The latest gate entry fixes the head, round and seat (the same head can be
+  // re-gated in a later round with retry null, GD1).
+  let latest: { head12: string | null; round: number; seatIndex: number } | null = null;
   for (const entry of entries) {
     if (entry.runId !== runId || entry.key === null) {
       continue;
     }
     const parsed = parseLaneRunKey(entry.key);
     if (parsed?.kind === 'step' && parsed.step === 'gate') {
-      latestHead = parsed.head12;
+      latest = { head12: parsed.head12, round: parsed.round, seatIndex: parsed.seatIndex };
     }
   }
-  if (latestHead === null) {
+  if (latest === null) {
     return null;
   }
   let topRetry = -1;
@@ -619,7 +621,8 @@ export function ambiguousGateParkDetail(
       continue;
     }
     const parsed = parseLaneRunKey(entry.key);
-    if (parsed?.kind !== 'step' || parsed.step !== 'gate' || parsed.head12 !== latestHead) {
+    if (parsed?.kind !== 'step' || parsed.step !== 'gate' ||
+      parsed.head12 !== latest.head12 || parsed.round !== latest.round || parsed.seatIndex !== latest.seatIndex) {
       continue;
     }
     const retry = parsed.retry ?? 0;
