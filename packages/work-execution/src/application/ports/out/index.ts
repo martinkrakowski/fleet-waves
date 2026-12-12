@@ -66,6 +66,7 @@ export * from "./KillallHaltMarkerPort.out-port.js";
 export * from "./KillallStopAgentPort.out-port.js";
 export * from "./KillallTrainPausePort.out-port.js";
 export * from "./LandAdoptionRepositoryPort.out-port.js";
+export * from "./LandingReviewNoticePort.out-port.js";
 export * from "./LaneDiffCheckPort.out-port.js";
 export * from "./LaneEditSavePort.out-port.js";
 export * from "./LanePlanRepositoryPort.out-port.js";

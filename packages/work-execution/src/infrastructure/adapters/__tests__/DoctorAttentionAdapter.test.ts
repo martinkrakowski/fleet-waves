@@ -31,6 +31,24 @@ function withDelegate(answer: unknown) {
   return { adapter, calls };
 }
 
+describe('DoctorAttentionAdapter landing review kind', () => {
+  const LANDING = { ...BODY, kind: 'landing-review-stale-12' as const, summary: 'Pull request #12: a fresh review is requested.' };
+
+  it('accepts a landing review kind that names one pull request', async () => {
+    const { adapter, calls } = withDelegate({ outcome: 'raised', item: { id: 'x' }, revision: 1, previousRaisedAtIso: null });
+    expect(await adapter.recordAttention(LANDING)).toEqual({ outcome: 'raised' });
+    expect(calls[0].body).toEqual(LANDING);
+  });
+
+  it('refuses a landing kind without a number, with a zero or a too long one', async () => {
+    for (const kind of ['landing-review-stale', 'landing-review-stale-0', 'landing-review-stale-1234567890', 'landing-review-stale-1a']) {
+      const { adapter, calls } = withDelegate({ outcome: 'raised' });
+      expect(await adapter.recordAttention({ ...LANDING, kind } as never)).toEqual({ outcome: 'refused', reasonCode: 'invalid-input' });
+      expect(calls).toHaveLength(0);
+    }
+  });
+});
+
 describe('DoctorAttentionAdapter', () => {
   it('delegates the closed body once as the invariant-doctor actor and maps each success outcome', async () => {
     for (const outcome of ['raised', 'refreshed', 'reopened']) {
