@@ -61,7 +61,10 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
     }
     // A session that ended while idle is replaced here, and that is the one new session.
     const replacing = this.session?.closed === true;
-    if (replacing) this.session = undefined;
+    if (replacing) {
+      this.highestEpoch = Math.max(this.highestEpoch, this.session?.sentEpoch ?? 0);
+      this.session = undefined;
+    }
     const closeCount = this.closeCount;
     const first = await this.attempt(name, args, epoch);
     if (first.result.ok || first.result.kind === 'refusal') return first.result;
@@ -74,6 +77,7 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
   async close(): Promise<void> {
     this.closeCount += 1;
     const session = this.session;
+    if (session !== undefined) this.highestEpoch = Math.max(this.highestEpoch, session.sentEpoch);
     this.session = undefined;
     await session?.close();
   }

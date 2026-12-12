@@ -18,7 +18,7 @@ import type { ChildProcess } from 'node:child_process';
 import { decodeHello, decodeResponse, encodeFrame, FrameDecoder, lookupVerb } from '@fleet/hostd-protocol';
 import type { HostdResponse, JsonObject, VerbDefinition, VerbName } from '@fleet/hostd-protocol';
 
-import { snapshotPlainData, type IsProxy } from '@fleet/shared';
+import { snapshotPlainData } from '@fleet/shared';
 
 import type { HostVerbResult, HostVerbTransportFailure } from './HostVerbs.helper.js';
 import { allowListedChildEnv } from './spawn-run.js';
@@ -42,8 +42,6 @@ export interface HostdSessionOptions {
   readonly requestTimeoutMs?: number;
   /** Session epoch carried on every request; omitted means 0. */
   readonly epoch?: number;
-  /** Proxy detector for request args; defaults to node's `types.isProxy`. */
-  readonly isProxy?: IsProxy;
 }
 
 interface PendingRequest {
@@ -81,11 +79,9 @@ export class HostdSession {
   /** The highest epoch sent so far; starts at the configured session epoch, else 0. */
   private highestEpoch = 0;
   private readonly epochValid: boolean;
-  private readonly isProxy: IsProxy;
 
   constructor(private readonly options: HostdSessionOptions) {
     // The configured epoch is read exactly once; a throwing getter or bad value refuses every verb.
-    this.isProxy = typeof options.isProxy === 'function' ? options.isProxy : types.isProxy;
     let valid = true;
     try {
       const configured: unknown = options.epoch;
@@ -185,7 +181,7 @@ export class HostdSession {
       let frame: Uint8Array;
       try {
         // One bounded snapshot refuses a Proxy or accessor without running a trap or getter.
-        const snapshot = snapshotPlainData(args, this.isProxy);
+        const snapshot = snapshotPlainData(args, types.isProxy);
         if (!snapshot.ok) throw new Error('args refused');
         frame = encodeFrame({ v: 1, id, epoch: frameEpoch, verb: definition.name, args: snapshot.value as JsonObject });
       } catch {

@@ -168,6 +168,17 @@ describe('HostdSession epoch', () => {
     ]);
   });
 
+  it('an unawaited close followed by a verb still sends the highest epoch', async () => {
+    const { spawner, wire } = harness('answer');
+    const executor = new HostdExecutor({ host: 'runner', spawner });
+    await executor.verb('gate.list', ARGS, 9);
+    void executor.close();
+    await expect(executor.verb('gate.list', ARGS)).resolves.toEqual(OK);
+    expect(wire.map((entry) => entry.epoch)).toEqual([9, 9]);
+    expect(spawner).toHaveBeenCalledTimes(2);
+    await executor.close();
+  });
+
   it('rejects invalid session and call epochs without spawning or sending epoch 0', async () => {
     const invalid: unknown[] = [null, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '5', Number.MAX_SAFE_INTEGER + 1];
     for (const value of invalid) {
