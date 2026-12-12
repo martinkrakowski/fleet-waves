@@ -101,6 +101,34 @@ describe.each([['file', true], ['memory', false]])('LandAdoptionFileRepositoryAd
       expect(await repo.read(key as never)).toEqual({ status: 'unreadable' });
     }
   });
+
+  it('refuses a record over the byte cap reached through reviewedPaths, before any write', async () => {
+    const repo = make();
+    const paths = Array.from({ length: 300 }, (_unused, index) => `${String(index).padStart(4, '0')}${'p'.repeat(4000)}`);
+    expect(await repo.put({ record: rec({ reviewedPaths: paths }) })).toEqual({ outcome: 'refused', reason: 'record-too-large' });
+    expect(await repo.read(KEY)).toEqual({ status: 'missing' });
+  });
+
+  it('update refuses a Proxy key, expected or next, and a past deadline, changing nothing', async () => {
+    const repo = make();
+    await repo.put({ record: rec() });
+    const expected = { status: 'adopted', mode: null, reviewedHeadOid: HEAD } as const;
+    const next = rec({ status: 'review-stale', reReviewKind: 'luna-recheck' });
+    expect(await repo.update({ key: new Proxy({ ...KEY }, {}), expected, next } as never)).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(await repo.update({ key: KEY, expected: new Proxy({ ...expected }, {}), next } as never)).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(await repo.update({ key: KEY, expected, next: new Proxy(raw({ status: 'review-stale', reReviewKind: 'luna-recheck' }), {}) } as never))
+      .toEqual({ outcome: 'refused', reason: 'invalid-record' });
+    expect(await repo.update({ key: KEY, expected, next, deadlineIso: '2000-01-01T00:00:00.000Z' }))
+      .toEqual({ outcome: 'refused', reason: 'deadline-exceeded' });
+    const after = await repo.read(KEY);
+    expect(after.status === 'ok' && after.record.status).toBe('adopted');
+  });
+
+  it('put with a deadline already passed is refused deadline-exceeded and writes nothing', async () => {
+    const repo = make();
+    expect(await repo.put({ record: rec(), deadlineIso: '2000-01-01T00:00:00.000Z' })).toEqual({ outcome: 'refused', reason: 'deadline-exceeded' });
+    expect(await repo.read(KEY)).toEqual({ status: 'missing' });
+  });
 });
 
 describe('LandAdoptionFileRepositoryAdapter on disk only', () => {
@@ -145,6 +173,120 @@ describe('LandAdoptionFileRepositoryAdapter on disk only', () => {
     await fs.writeFile(`${file()}.lock`, JSON.stringify({ pid: process.pid, nonce: 'n', host: 'h' }));
     const out = await repo.put({ record: rec(), deadlineIso: new Date(Date.now() + 300).toISOString() });
     expect(out).toEqual({ outcome: 'refused', reason: 'lock-timeout' });
+  });
+
+  it('empty and truncated files are unreadable, and a put never overwrites them', async () => {
+    const repo = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
+    await fs.writeFile(file(), '');
+    expect(await repo.read(KEY)).toEqual({ status: 'unreadable' });
+    expect(await repo.put({ record: rec() })).toEqual({ outcome: 'refused', reason: 'unreadable' });
+    expect(await fs.readFile(file(), 'utf8')).toBe('');
+    const whole = JSON.stringify(raw(), null, 2);
+    await fs.writeFile(file(), whole.slice(0, whole.length - 20));
+    expect(await repo.read(KEY)).toEqual({ status: 'unreadable' });
+    expect(await fs.readFile(file(), 'utf8')).toBe(whole.slice(0, whole.length - 20));
+  });
+
+  it('update on an unreadable or unknown-version file leaves its bytes unchanged', async () => {
+    const repo = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
+    const expected = { status: 'adopted', mode: null, reviewedHeadOid: HEAD } as const;
+    const next = rec({ status: 'review-stale', reReviewKind: 'luna-recheck' });
+    await fs.writeFile(file(), '{broken');
+    expect(await repo.update({ key: KEY, expected, next })).toEqual({ outcome: 'refused', reason: 'unreadable' });
+    expect(await fs.readFile(file(), 'utf8')).toBe('{broken');
+    const future = JSON.stringify(raw({ schemaVersion: 9 }));
+    await fs.writeFile(file(), future);
+    expect(await repo.update({ key: KEY, expected, next })).toEqual({ outcome: 'refused', reason: 'unknown-version' });
+    expect(await fs.readFile(file(), 'utf8')).toBe(future);
+  });
+
+  it('a put onto a symlink or a directory target is refused and the target stays untouched', async () => {
+    const repo = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
+    const outside = path.join(dir, 'outside.json');
+    await fs.writeFile(outside, 'untouched');
+    await fs.symlink(outside, file());
+    expect(await repo.put({ record: rec() })).toEqual({ outcome: 'refused', reason: 'unreadable' });
+    expect(await fs.readFile(outside, 'utf8')).toBe('untouched');
+    await fs.rm(file());
+    await fs.mkdir(file());
+    expect(await repo.put({ record: rec() })).toEqual({ outcome: 'refused', reason: 'unreadable' });
+    expect(await fs.readdir(file())).toEqual([]);
+    expect(await repo.read(KEY)).toEqual({ status: 'unreadable' });
+  });
+
+  it('a symlinked store directory is unreadable on read and refused on write, and is not followed', async () => {
+    const elsewhere = path.join(dir, 'elsewhere');
+    await fs.mkdir(elsewhere);
+    await fs.writeFile(path.join(elsewhere, `${DIGEST}-12.json`), JSON.stringify(raw()));
+    await fs.rm(path.join(dir, 'land-adoptions'), { recursive: true });
+    await fs.symlink(elsewhere, path.join(dir, 'land-adoptions'));
+    const repo = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
+    expect(await repo.read(KEY)).toEqual({ status: 'unreadable' });
+    expect(await repo.put({ record: rec({ pullRequest: 13 }) })).toEqual({ outcome: 'refused', reason: 'unreadable' });
+    expect(await repo.update({
+      key: KEY, expected: { status: 'adopted', mode: null, reviewedHeadOid: HEAD },
+      next: rec({ status: 'review-stale', reReviewKind: 'luna-recheck' }),
+    })).toEqual({ outcome: 'refused', reason: 'unreadable' });
+    expect(await fs.readdir(elsewhere)).toEqual([`${DIGEST}-12.json`]);
+  });
+
+  it('a store path that is a regular file is unreadable on read and refused on write', async () => {
+    await fs.rm(path.join(dir, 'land-adoptions'), { recursive: true });
+    await fs.writeFile(path.join(dir, 'land-adoptions'), 'not a directory');
+    const repo = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
+    expect(await repo.read(KEY)).toEqual({ status: 'unreadable' });
+    expect(await repo.put({ record: rec() })).toEqual({ outcome: 'refused', reason: 'unreadable' });
+    expect(await fs.readFile(path.join(dir, 'land-adoptions'), 'utf8')).toBe('not a directory');
+  });
+
+  it('an absent store directory reads missing and is created by the first put', async () => {
+    await fs.rm(path.join(dir, 'land-adoptions'), { recursive: true });
+    const repo = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
+    expect(await repo.read(KEY)).toEqual({ status: 'missing' });
+    expect((await repo.put({ record: rec() })).outcome).toBe('saved');
+    expect((await fs.lstat(path.join(dir, 'land-adoptions'))).isDirectory()).toBe(true);
+    expect((await repo.read(KEY)).status).toBe('ok');
+  });
+
+  it('racing puts from two adapter instances yield one saved and one exists, with one stored record', async () => {
+    const one = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
+    const two = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
+    const results = await Promise.all([one.put({ record: rec({ adopter: 'one' }) }), two.put({ record: rec({ adopter: 'two' }) })]);
+    expect(results.map((r) => r.outcome).sort()).toEqual(['exists', 'saved']);
+    const saved = results.find((r) => r.outcome === 'saved');
+    const stored = await one.read(KEY);
+    expect(stored.status === 'ok' && stored.record.adopter).toBe(saved?.outcome === 'saved' ? saved.record.adopter : null);
+  });
+
+  it('a held lock with a past deadline is refused deadline-exceeded and with a short deadline lock-timeout', async () => {
+    const repo = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
+    await fs.writeFile(`${file()}.lock`, JSON.stringify({ pid: process.pid, nonce: 'n', host: 'h' }));
+    expect(await repo.put({ record: rec(), deadlineIso: '2000-01-01T00:00:00.000Z' })).toEqual({ outcome: 'refused', reason: 'deadline-exceeded' });
+    expect(await repo.read(KEY)).toEqual({ status: 'missing' });
+  });
+
+  it('with no deadline a held lock is waited for about the default 10 s cap, then refused lock-timeout', async () => {
+    const repo = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
+    await fs.writeFile(`${file()}.lock`, JSON.stringify({ pid: process.pid, nonce: 'n', host: 'h' }));
+    const started = Date.now();
+    expect(await repo.put({ record: rec() })).toEqual({ outcome: 'refused', reason: 'lock-timeout' });
+    const waited = Date.now() - started;
+    expect(waited).toBeGreaterThanOrEqual(9_000);
+    expect(waited).toBeLessThan(14_000);
+  }, 20_000);
+
+  it('a stored record re-serialises byte-identically, with and without a mode', async () => {
+    const repo = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
+    for (const [pullRequest, extra] of [[12, {}], [13, { mode: 'shadow' }]] as const) {
+      await repo.put({ record: rec({ pullRequest, ...extra }) });
+      const bytes = await fs.readFile(path.join(dir, 'land-adoptions', `${DIGEST}-${pullRequest}.json`), 'utf8');
+      const read = await repo.read({ repositoryDigest: DIGEST, pullRequest });
+      expect(read.status).toBe('ok');
+      if (read.status === 'ok') {
+        expect(`${JSON.stringify(read.record, null, 2)}\n`).toBe(bytes);
+        expect(('mode' in read.record)).toBe(pullRequest === 13);
+      }
+    }
   });
 
   it('read never writes or locks', async () => {

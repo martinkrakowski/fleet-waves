@@ -9,6 +9,7 @@
  * and runs under that file's own lock with an atomic rename. An unreadable or
  * unknown-version file is never overwritten.
  */
+import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 
 import type {
@@ -175,8 +176,10 @@ export class LandAdoptionFileRepositoryAdapter implements LandAdoptionRepository
       this.memory.set(name, record);
       return { outcome: 'saved', record };
     }
+    if (!(await this.ensureDirectory(dir))) return refused('unreadable');
     const target = path.join(dir, name);
     return withFileLock(`${target}.lock`, async (): Promise<LandAdoptionPutResult> => {
+      if ((await directoryState(dir)) !== 'directory') return refused('unreadable');
       const current = await this.load(name);
       if (current.status === 'ok') return { outcome: 'exists', record: current.record };
       if (current.status !== 'missing') return refused(current.status);
@@ -226,14 +229,30 @@ export class LandAdoptionFileRepositoryAdapter implements LandAdoptionRepository
       this.memory.set(name, next);
       return { outcome: 'saved', record: next };
     }
+    if (!(await this.ensureDirectory(dir))) return refused('unreadable');
     const target = path.join(dir, name);
     return withFileLock(`${target}.lock`, async (): Promise<LandAdoptionUpdateResult> => {
+      if ((await directoryState(dir)) !== 'directory') return refused('unreadable');
       const stop = decide(await this.load(name));
       if (stop !== null) return stop;
       if (deadline.kind === 'at' && this.deadlineReached(deadline.ms)) return refused('deadline-exceeded');
       await writeBytesAtomically(target, bytes);
       return { outcome: 'saved', record: next };
     }, { timeoutMs: this.lockTimeout(deadline) });
+  }
+
+  /** The store directory exists as a real directory (never a symlink): created when absent, then re-checked. */
+  private async ensureDirectory(dir: string): Promise<boolean> {
+    const first = await directoryState(dir);
+    if (first === 'directory') return true;
+    if (first !== 'absent') return false;
+    try {
+      await fs.mkdir(path.dirname(dir), { recursive: true });
+      await fs.mkdir(dir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return false;
+    }
+    return (await directoryState(dir)) === 'directory';
   }
 
   private lockTimeout(deadline: Deadline): number {
@@ -253,6 +272,9 @@ export class LandAdoptionFileRepositoryAdapter implements LandAdoptionRepository
   private async load(name: string): Promise<LandAdoptionReadResult> {
     const dir = this.dir;
     if (dir === null) return this.memoryState(name);
+    const state = await directoryState(dir);
+    if (state === 'absent') return { status: 'missing' };
+    if (state !== 'directory') return { status: 'unreadable' };
     let bounded;
     try {
       bounded = await readBoundedStoreBytes(path.join(dir, name), LAND_ADOPTION_MAX_BYTES);
@@ -272,6 +294,15 @@ export class LandAdoptionFileRepositoryAdapter implements LandAdoptionRepository
       return landAdoptionFileName(read.record) === name ? { status: 'ok', record: read.record } : { status: 'unreadable' };
     }
     return isUnknownVersion(raw) ? { status: 'unknown-version' } : { status: 'unreadable' };
+  }
+}
+
+/** lstat (never following a link) the store directory: a symlink or non-directory is not a store. */
+async function directoryState(dir: string): Promise<'directory' | 'absent' | 'invalid'> {
+  try {
+    return (await fs.lstat(dir)).isDirectory() ? 'directory' : 'invalid';
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'invalid';
   }
 }
 

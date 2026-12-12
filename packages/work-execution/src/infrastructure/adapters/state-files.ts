@@ -4,6 +4,7 @@
  */
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
+import { types } from 'node:util';
 
 import {
   describeJsonlProjection,
@@ -43,7 +44,6 @@ import { parseConductorDriverLeaseStateRecord } from './ConductorDriverLeaseAdap
 import { parseConductorHaltStateRecord } from './ConductorHaltAdapter.adapter.js';
 import { parseKillallHaltMarkerStateRecord } from './KillallHaltMarkerAdapter.adapter.js';
 import { parseKillallTrainPauseStateRecord } from './KillallTrainPauseAdapter.adapter.js';
-import { types } from 'node:util';
 import { inspectSingleLandAdoption } from './LandAdoptionFileRepositoryAdapter.adapter.js';
 import { inspectSingleCutoverRecord } from './CutoverRecordRepositoryAdapter.adapter.js';
 import { inspectSingleShadowLedger } from './ShadowEvidenceAdapter.adapter.js';
