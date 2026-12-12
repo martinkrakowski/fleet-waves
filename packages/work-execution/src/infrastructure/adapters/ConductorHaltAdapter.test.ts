@@ -9,7 +9,9 @@ import { ReadOnlyStateStoreError } from './file-store.js';
 
 const NOW = '2026-10-27T10:00:00.000Z';
 const HALTED_RECORD = { version: 1, halted: true, changedAtIso: NOW };
-const CLEAR_RECORD = { version: 1, halted: false, changedAtIso: NOW };
+/** A write over an existing record is stamped strictly later than it: here, one millisecond after NOW. */
+const NOW_PLUS_1 = '2026-10-27T10:00:00.001Z';
+const CLEAR_RECORD = { version: 1, halted: false, changedAtIso: NOW_PLUS_1 };
 
 describe.each(['memory', 'file'] as const)('ConductorHaltAdapter (%s)', (mode) => {
   const isFile = mode === 'file';
@@ -73,6 +75,82 @@ describe.each(['memory', 'file'] as const)('ConductorHaltAdapter (%s)', (mode) =
     });
     expect(await adapter.read()).toEqual({ state: 'clear', record: CLEAR_RECORD });
     expect(isConductorHalted(await adapter.read())).toBe(false);
+  });
+
+  it('halt, lift and halt at one fixed clock get strictly increasing stamps', async () => {
+    const first = await adapter.set({ halted: true, nowIso: NOW });
+    const lift = await adapter.set({ halted: false, nowIso: NOW });
+    const second = await adapter.set({ halted: true, nowIso: NOW });
+    const stamps = [first, lift, second].map((r) => (r.outcome === 'changed' ? r.record.changedAtIso : 'x'));
+    expect(stamps).toEqual([NOW, NOW_PLUS_1, '2026-10-27T10:00:00.002Z']);
+  });
+
+  it('compare-and-lift lifts the caller\'s own halt', async () => {
+    const set = await adapter.set({ halted: true, nowIso: NOW });
+    expect(set.outcome).toBe('changed');
+    expect(await adapter.liftIfChangedAt({ expectedChangedAtIso: NOW, nowIso: NOW })).toEqual({
+      outcome: 'lifted',
+      record: CLEAR_RECORD,
+    });
+    expect(await adapter.read()).toEqual({ state: 'clear', record: CLEAR_RECORD });
+  });
+
+  it('compare-and-lift matches the stamp as an instant in another zone offset', async () => {
+    await adapter.set({ halted: true, nowIso: NOW });
+    const result = await adapter.liftIfChangedAt({ expectedChangedAtIso: '2026-10-27T12:00:00+02:00', nowIso: NOW });
+    expect(result.outcome).toBe('lifted');
+  });
+
+  it('compare-and-lift refuses a halt another caller re-set after a lift, and writes nothing', async () => {
+    await adapter.set({ halted: true, nowIso: NOW });
+    await adapter.set({ halted: false, nowIso: NOW });
+    const theirs = await adapter.set({ halted: true, nowIso: NOW });
+    expect(theirs.outcome).toBe('changed');
+    const before = await adapter.read();
+    const result = await adapter.liftIfChangedAt({ expectedChangedAtIso: NOW, nowIso: NOW });
+    expect(result.outcome).toBe('halt-not-ours');
+    expect(await adapter.read()).toEqual(before);
+    expect(before.state).toBe('halted');
+  });
+
+  it('compare-and-lift on a clear marker is already-clear and writes nothing', async () => {
+    expect(await adapter.liftIfChangedAt({ expectedChangedAtIso: NOW, nowIso: NOW })).toEqual({ outcome: 'already-clear' });
+    await adapter.set({ halted: true, nowIso: NOW });
+    await adapter.set({ halted: false, nowIso: NOW });
+    expect(await adapter.liftIfChangedAt({ expectedChangedAtIso: NOW, nowIso: NOW })).toEqual({ outcome: 'already-clear' });
+    expect(await adapter.read()).toEqual({ state: 'clear', record: CLEAR_RECORD });
+  });
+
+  it('a re-halt of an already-halted marker is unchanged, keeps the stamp, and the compare-and-lift still lifts', async () => {
+    await adapter.set({ halted: true, nowIso: NOW });
+    const again = await adapter.set({ halted: true, nowIso: '2026-10-27T11:00:00.000Z' });
+    expect(again).toEqual({ outcome: 'unchanged', record: HALTED_RECORD });
+    const result = await adapter.liftIfChangedAt({ expectedChangedAtIso: NOW, nowIso: '2026-10-27T11:00:00.000Z' });
+    expect(result.outcome).toBe('lifted');
+    expect((await adapter.read()).state).toBe('clear');
+  });
+
+  it.each([
+    ['a non-string expected stamp', { expectedChangedAtIso: 5, nowIso: NOW }],
+    ['an unzoned expected stamp', { expectedChangedAtIso: '2026-10-27T10:00:00', nowIso: NOW }],
+    ['an extra key', { expectedChangedAtIso: NOW, nowIso: NOW, extra: 'x' }],
+    ['a missing now', { expectedChangedAtIso: NOW }],
+    ['null', null],
+  ])('compare-and-lift refuses %s with invalid-request and writes nothing', async (_label, request) => {
+    await adapter.set({ halted: true, nowIso: NOW });
+    expect(
+      await adapter.liftIfChangedAt(request as unknown as { expectedChangedAtIso: string; nowIso: string }),
+    ).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(await adapter.read()).toEqual({ state: 'halted', record: HALTED_RECORD });
+  });
+
+  it('two parallel compare-and-lifts with the same stamp: exactly one lifts, the other finds it clear', async () => {
+    await adapter.set({ halted: true, nowIso: NOW });
+    const results = await Promise.all([
+      adapter.liftIfChangedAt({ expectedChangedAtIso: NOW, nowIso: NOW }),
+      adapter.liftIfChangedAt({ expectedChangedAtIso: NOW, nowIso: NOW }),
+    ]);
+    expect(results.map((r) => r.outcome).sort()).toEqual(['already-clear', 'lifted']);
   });
 
   it.each([
@@ -224,7 +302,7 @@ describe('readConductorHaltRecord', () => {
   it('reads a valid record and never echoes a distinctive input', () => {
     expect(readConductorHaltRecord({ version: 1, halted: false, changedAtIso: NOW })).toEqual({
       ok: true,
-      record: CLEAR_RECORD,
+      record: { version: 1, halted: false, changedAtIso: NOW },
     });
     const bad = readConductorHaltRecord({ version: 1, halted: true, changedAtIso: 'XYZZY' });
     expect(bad.ok).toBe(false);
@@ -280,4 +358,50 @@ describe('ConductorHaltAdapter read-only mode', () => {
     expect(await readonlyAdapter.read()).toEqual({ state: 'clear', record: null });
   });
 
+});
+
+describe('ConductorHaltAdapter compare-and-lift over one state directory', () => {
+  let tempDir: string;
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-conductor-halt-cas-'));
+  });
+  afterEach(async () => {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  it('refuses an unreadable marker and leaves its bytes alone', async () => {
+    const file = path.join(tempDir, 'conductor-halt.json');
+    await fs.writeFile(file, 'not json at all');
+    const adapter = new ConductorHaltAdapter({ stateDir: tempDir });
+    expect(await adapter.liftIfChangedAt({ expectedChangedAtIso: NOW, nowIso: NOW })).toEqual({
+      outcome: 'refused',
+      reason: 'marker-unreadable',
+    });
+    expect((await fs.readFile(file, 'utf8')).length).toBeGreaterThan(0);
+  });
+
+  it('a concurrent re-halt (unchanged, no write) never leaves a halted marker the caller lifted over a newer halt', async () => {
+    for (let round = 0; round < 40; round += 1) {
+      await fs.rm(path.join(tempDir, 'conductor-halt.json'), { force: true });
+      const a = new ConductorHaltAdapter({ stateDir: tempDir });
+      const b = new ConductorHaltAdapter({ stateDir: tempDir });
+      const ours = await a.set({ halted: true, nowIso: NOW });
+      const stamp = ours.outcome === 'changed' ? ours.record.changedAtIso : NOW;
+      const [halt, lift] = await Promise.all([
+        b.set({ halted: true, nowIso: '2026-10-27T10:30:00.000Z' }),
+        a.liftIfChangedAt({ expectedChangedAtIso: stamp, nowIso: '2026-10-27T10:30:00.000Z' }),
+      ]);
+      const final = await a.read();
+      if (halt.outcome === 'unchanged') {
+        // The re-halt ran first: nothing was written, so the stamp is ours and the lift succeeds.
+        expect(lift.outcome).toBe('lifted');
+        expect(final.state).toBe('clear');
+      } else {
+        // The lift ran first, then the halt landed on a clear marker: a new halt stays.
+        expect(lift.outcome).toBe('lifted');
+        expect(halt.outcome).toBe('changed');
+        expect(final.state).toBe('halted');
+      }
+    }
+  });
 });

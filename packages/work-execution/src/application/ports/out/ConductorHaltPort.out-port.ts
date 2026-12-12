@@ -12,6 +12,12 @@ export type ConductorHaltSetResult =
   | { readonly outcome: 'changed' | 'unchanged'; readonly record: ConductorHaltRecord }
   | { readonly outcome: 'refused'; readonly reason: 'invalid-request' | 'marker-unreadable' };
 
+export type ConductorHaltLiftIfResult =
+  | { readonly outcome: 'lifted'; readonly record: ConductorHaltRecord }
+  | { readonly outcome: 'already-clear' }
+  | { readonly outcome: 'halt-not-ours'; readonly record: ConductorHaltRecord }
+  | { readonly outcome: 'refused'; readonly reason: 'invalid-request' | 'marker-unreadable' };
+
 export interface ConductorHaltPort {
   /** Never throws for an unreadable file: it reads `unreadable`. Absent file or in-memory nothing → clear, record null. */
   read(): Promise<ConductorHaltState>;
@@ -21,4 +27,18 @@ export interface ConductorHaltPort {
    * Same value as stored → unchanged (nothing written); else the new record is written → changed.
    */
   set(request: { readonly halted: boolean; readonly nowIso: string }): Promise<ConductorHaltSetResult>;
+}
+
+/** The compare-and-lift of the same marker; a separate interface so existing ConductorHaltPort fakes stay valid. */
+export interface ConductorHaltCompareAndLiftPort {
+  /**
+   * Compare-and-lift, in the same critical section as `set`: lifts only when the stored record is halted and its
+   * `changedAtIso` equals `expectedChangedAtIso` (compared as an instant). Clear → already-clear (nothing written);
+   * halted with another stamp → halt-not-ours (nothing written); unreadable → refused marker-unreadable.
+   * A caller whose `set` answered `unchanged` does not own the halt and must not call this.
+   */
+  liftIfChangedAt(request: {
+    readonly expectedChangedAtIso: string;
+    readonly nowIso: string;
+  }): Promise<ConductorHaltLiftIfResult>;
 }
