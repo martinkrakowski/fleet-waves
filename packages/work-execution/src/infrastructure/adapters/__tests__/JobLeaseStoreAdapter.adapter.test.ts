@@ -495,6 +495,52 @@ describe('JobLeaseStoreAdapter', () => {
     ).toThrow(/^JobLeaseStoreAdapter requires/);
   });
 
+  it('samples the clock after the table lock is held, never returning an expired grant', async () => {
+    let releaseHold!: () => void;
+    let markAcquired!: () => void;
+    const acquired = new Promise<void>((resolve) => {
+      markAcquired = resolve;
+    });
+    const hold = withFileLock(path.join(tempDir, 'job-leases.json.lock'), () => {
+      markAcquired();
+      return new Promise<void>((resolve) => {
+        releaseHold = resolve;
+      });
+    });
+    await acquired;
+    const shortTtl = 1000;
+    const pending = makeAdapter(tempDir, journal, {
+      nowMs: () => now,
+      lockTimeoutMs: 20_000,
+    }).grant(grantRequest({ ttlMs: shortTtl }));
+    // The lock is held past the requested TTL before the grant can proceed.
+    now += 10 * shortTtl;
+    const afterWait = now;
+    releaseHold();
+    await hold;
+    const lease = grantOf(await pending);
+    expect(lease.grantedAtMs).toBe(afterWait);
+    expect(lease.expiresAtMs).toBe(afterWait + shortTtl);
+    expect(lease.expiresAtMs).toBeGreaterThan(now);
+  });
+
+  it('falls back to defaults for non-finite numeric options', () => {
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const built = makeAdapter(tempDir, journal, { lockTimeoutMs: bad, maxLeases: bad }) as unknown as {
+        lockTimeoutMs: number;
+        maxLeases: number;
+      };
+      expect(built.lockTimeoutMs).toBe(10_000);
+      expect(built.maxLeases).toBe(10_000);
+    }
+    const clamped = makeAdapter(tempDir, journal, { lockTimeoutMs: 1e9, maxLeases: 1e9 }) as unknown as {
+      lockTimeoutMs: number;
+      maxLeases: number;
+    };
+    expect(clamped.lockTimeoutMs).toBe(120_000);
+    expect(clamped.maxLeases).toBe(10_000);
+  });
+
   it('two concurrent grants for one job yield exactly one granted', async () => {
     const other = makeAdapter(tempDir, new FakeJournal(), { nowMs: () => now });
     const [first, second] = await Promise.all([

@@ -233,6 +233,15 @@ function parseStoredRow(value: unknown): JobLeaseRecord | null {
   };
 }
 
+/**
+ * A numeric option that is not a finite number (NaN, Infinity, a string) falls
+ * back to the default; a finite one is truncated to an integer and clamped.
+ */
+function clampOption(value: unknown, fallback: number, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(Math.trunc(value), max));
+}
+
 export class JobLeaseStoreAdapter implements JobLeaseStorePort {
   private readonly tablePath: string;
   private readonly lockPath: string;
@@ -256,10 +265,13 @@ export class JobLeaseStoreAdapter implements JobLeaseStorePort {
     this.lockPath = path.join(options.stateDir, 'job-leases.json.lock');
     this.journal = options.journal;
     this.nowMs = options.nowMs ?? (() => Date.now());
-    const lockTimeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
-    this.lockTimeoutMs = Math.max(1, Math.min(lockTimeoutMs, MAX_LOCK_TIMEOUT_MS));
-    const maxLeases = options.maxLeases ?? MAX_LEASES_CAP;
-    this.maxLeases = Math.max(1, Math.min(maxLeases, MAX_LEASES_CAP));
+    this.lockTimeoutMs = clampOption(
+      options.lockTimeoutMs,
+      DEFAULT_LOCK_TIMEOUT_MS,
+      1,
+      MAX_LOCK_TIMEOUT_MS,
+    );
+    this.maxLeases = clampOption(options.maxLeases, MAX_LEASES_CAP, 1, MAX_LEASES_CAP);
   }
 
   async grant(request: unknown): Promise<JobLeaseMutationResult> {
@@ -453,9 +465,6 @@ export class JobLeaseStoreAdapter implements JobLeaseStorePort {
       nowMs: number,
     ) => { outcome: 'apply'; row: JobLeaseRecord; isNewRow: boolean } | Refusal,
   ): Promise<JobLeaseMutationResult> {
-    const clock = await this.readNowMs();
-    if (!('nowMs' in clock)) return clock;
-    const nowMs = clock.nowMs;
     try {
       await fs.mkdir(path.dirname(this.tablePath), { recursive: true });
     } catch {
@@ -464,7 +473,7 @@ export class JobLeaseStoreAdapter implements JobLeaseStorePort {
     try {
       return await withFileLock(
         this.lockPath,
-        () => this.mutateLocked(op, jobId, decide, nowMs),
+        () => this.mutateLocked(op, jobId, decide),
         { timeoutMs: this.lockTimeoutMs },
       );
     } catch (error) {
@@ -480,8 +489,12 @@ export class JobLeaseStoreAdapter implements JobLeaseStorePort {
       rows: readonly JobLeaseRecord[],
       nowMs: number,
     ) => { outcome: 'apply'; row: JobLeaseRecord; isNewRow: boolean } | Refusal,
-    nowMs: number,
   ): Promise<JobLeaseMutationResult> {
+    // Sampled only now that the table lock is held, so time spent waiting for
+    // the lock can never leave a freshly granted lease already expired.
+    const clock = await this.readNowMs();
+    if (!('nowMs' in clock)) return clock;
+    const nowMs = clock.nowMs;
     const load = await this.loadTable();
     if (load.outcome === 'refused') return refused(load.reason);
     const decision = decide(load.rows, nowMs);
