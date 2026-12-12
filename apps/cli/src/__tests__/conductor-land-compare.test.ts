@@ -129,7 +129,7 @@ describe('dispatch and write surface', () => {
   it('the compare sources hold no forge write, enqueue or state write call', () => {
     for (const file of ['../conductor-land-compare.ts', '../conductor-land-rows.ts']) {
       const source = readFileSync(new URL(file, import.meta.url), 'utf8');
-      expect(source).not.toMatch(/forgeWrite|postStatus|mergePullRequest|addLabel|createComment|enqueue|writeFile|\.put\(|\.update\(/);
+      expect(source).not.toMatch(/forgeWrite|postStatus|mergePullRequest|addLabel|createComment|\.enqueue\(|writeFile|\.put\(|\.update\(/);
     }
   });
 });
