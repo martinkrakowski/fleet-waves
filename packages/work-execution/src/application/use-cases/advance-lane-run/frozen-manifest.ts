@@ -193,7 +193,11 @@ export async function classifyCollectManifestRead(
   }
 }
 
-/** The bound on dispatch waits for an unreadable frozen manifest (two passes, then park). */
+/**
+ * The bound on dispatch waits for an unreadable frozen manifest (two passes, then park). Two waits
+ * span the driver's default pass cadence, drive-runs.sh:21 (SLEEP=${FLEET_DRIVE_SLEEP:-20}), so a
+ * transient ssh failure has about two sleeps to clear before the park.
+ */
 export const FROZEN_MANIFEST_UNREADABLE_MAX_RETRIES = 2;
 
 /** The execution-journal detail of one counted wait for an unreadable frozen manifest. */
