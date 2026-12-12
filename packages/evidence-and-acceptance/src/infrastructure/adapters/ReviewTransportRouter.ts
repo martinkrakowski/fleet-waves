@@ -16,8 +16,13 @@ import { CLI_REVIEW_ARGV_TEMPLATES, createCliReviewTransport } from './CliReview
 import type { CliReviewSpawn } from './CliReviewTransport.adapter.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
 import { createSdkApiReviewGenerate } from './ApiReviewProvider.js';
-import { apiKindPlanOf, createApiReviewTransport } from './ApiReviewTransport.adapter.js';
-import type { ApiReviewGenerate, ApiSchemaEnforcement } from './ApiReviewTransport.adapter.js';
+import {
+  apiKindPlanOf,
+  createApiReviewTransport,
+  type ApiReviewGenerate,
+  type ApiReviewTelemetryEvent,
+  type ApiSchemaEnforcement,
+} from './ApiReviewTransport.adapter.js';
 import { createOcmReviewTransport, DEFAULT_REVIEW_TIMEOUT_MS, ReviewTransportError } from './OcmReviewTransport.adapter.js';
 import type { ReviewFallbackCode } from '../../domain/evidence-records.js';
 import { isSameModelFamily, underlyingModelFamily } from '../../domain/entities/ReviewReceipt.js';
@@ -489,6 +494,8 @@ export interface ReviewTransportRouterOptions {
    * `api` seat refused with `transport-missing` instead of calling anything.
    */
   readonly apiGenerate?: ApiReviewGenerate;
+  /** Observes each `api` review call with a closed, text-free event; a failure never changes the review. */
+  readonly onApiReviewTelemetry?: (event: ApiReviewTelemetryEvent) => void | Promise<void>;
   /**
    * Receives each `api` review call's token usage, with the attempt, seat and
    * model it was spent on. A failure here never fails the review.
@@ -660,6 +667,7 @@ async function runApi(
     generate,
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.makeNonce !== undefined ? { makeNonce: options.makeNonce } : {}),
+    ...(options.onApiReviewTelemetry !== undefined ? { onTelemetry: options.onApiReviewTelemetry } : {}),
     ...(onApiUsage !== undefined
       ? {
           onUsage: (event: {
