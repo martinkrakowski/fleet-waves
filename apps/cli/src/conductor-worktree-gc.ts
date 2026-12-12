@@ -140,6 +140,8 @@ export interface WorktreeGcSummary {
   readonly refusedOutcomes?: readonly WorktreeGcRefusalOutcome[];
   /** Live reaped sweeps only: the refusals an owner attention item was raised for in this sweep. */
   readonly alertedRefusals?: readonly WorktreeGcRefusalOutcome[];
+  /** True when the sweep was given an invalid `nowIso`: its empty refusal arrays are not a clean sweep. */
+  readonly invalidNowIso?: true;
 }
 
 /** The reaper policy the sweep hands `reapZombies`; a dry run turns every repair off. */
@@ -280,6 +282,7 @@ export function sweepErrorCode(error: unknown): string {
 /** One sweep: terminal runs first, then the idle-worktree report/repair. Never throws. */
 export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGcSummary> {
   const { runtime, reaper, nowIso, dryRun } = input;
+  const nowIsoInvalid = Number.isNaN(Date.parse(nowIso));
   let runWorktrees: WorktreeGcSummary['runWorktrees'];
   let capped = false;
   let refusedRunIds: readonly string[] = [];
@@ -332,7 +335,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
       capped = input.maxRemovals !== undefined && result.removed.length >= input.maxRemovals;
       refusedRunIds = result.refused.map((entry) => entry.runId);
       if (!dryRun) {
-        refusedOutcomes = Number.isNaN(Date.parse(nowIso)) ? [] : result.refused
+        refusedOutcomes = nowIsoInvalid ? [] : result.refused
           .filter((entry) => WORKTREE_GC_ALERT_CODES.has(entry.reason))
           .slice(0, WORKTREE_GC_MAX_MEMO_ENTRIES)
           .map((entry) => ({ runId: entry.runId, reason: entry.reason }));
@@ -427,6 +430,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     retrySoon,
     refusedRunIds,
     ...(refusedOutcomes !== undefined ? { refusedOutcomes, alertedRefusals: alertedRefusals ?? [] } : {}),
+    ...(nowIsoInvalid ? { invalidNowIso: true as const } : {}),
   };
 }
 
@@ -861,7 +865,7 @@ export class WorktreeGcGate {
     outcomes?: { readonly refusedOutcomes?: readonly WorktreeGcRefusalOutcome[]; readonly alertedRefusals?: readonly WorktreeGcRefusalOutcome[] },
   ): void {
     this.cursor = nextCursor;
-    if (outcomes !== undefined) {
+    if (outcomes !== undefined && Number.isFinite(nowMs)) {
       this.applyRefusedHistory(nowMs, outcomes.refusedOutcomes ?? [], outcomes.alertedRefusals ?? []);
     }
     const ceiling = nowMs + WORKTREE_GC_REFUSED_MEMO_MS;
@@ -1073,7 +1077,7 @@ export class WorktreeGcGate {
           nowMs,
           summary.runWorktrees.outcome === 'reaped' ? (summary.runWorktrees.nextCursor ?? null) : this.cursor,
           summary.refusedRunIds,
-          summary.dryRun === false && summary.runWorktrees.outcome === 'reaped'
+          summary.dryRun === false && summary.runWorktrees.outcome === 'reaped' && summary.invalidNowIso !== true
             ? { refusedOutcomes: summary.refusedOutcomes ?? [], alertedRefusals: summary.alertedRefusals ?? [] }
             : undefined,
         );
@@ -1333,10 +1337,11 @@ export async function sweepInBatches(input: {
     }
     // The scan position is kept after every batch, so an interrupted sweep resumes there.
     const next = typeof reaped.nextCursor === 'string' ? reaped.nextCursor : null;
-    await input.gate.recordProgress(Date.parse(input.nowIso()), next, summary.refusedRunIds, {
-      refusedOutcomes: summary.refusedOutcomes ?? [],
-      alertedRefusals: summary.alertedRefusals ?? [],
-    });
+    await input.gate.recordProgress(Date.parse(input.nowIso()), next, summary.refusedRunIds,
+      summary.invalidNowIso === true
+        ? undefined
+        : { refusedOutcomes: summary.refusedOutcomes ?? [], alertedRefusals: summary.alertedRefusals ?? [] },
+    );
     // Stop at the end of the run list (null or absent) and when a batch made no progress.
     if (next === null || next === cursor) {
       break;

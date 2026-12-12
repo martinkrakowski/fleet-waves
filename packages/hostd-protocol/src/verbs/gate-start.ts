@@ -1,7 +1,7 @@
 import type { DecodeResult } from '../errors.js';
 import { GATE_JOB_REF_PATTERN, decodeGatePollResult } from './gate-read.js';
 import type { GatePollResult } from './gate-read.js';
-import { fail, isPosixAbsolutePath, readClosedFields } from './host-probe.js';
+import { fail, readClosedFields } from './host-probe.js';
 
 /**
  * The write verb that starts one detached gate job. The command is a name the
@@ -22,6 +22,7 @@ export type GateStartResult = GatePollResult;
 
 const ARGS_KEYS = ['repository', 'worktree', 'command', 'jobRef', 'runId', 'timeoutSeconds', 'key'] as const;
 const MAX_TEXT_LENGTH = 128;
+const MAX_WORKTREE_LENGTH = 1024;
 const MAX_TIMEOUT_SECONDS = 86_400;
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const KEY_PATTERN = /^[0-9a-f]{64}$/;
@@ -35,6 +36,19 @@ function isRepository(value: unknown): value is string {
     value.length <= MAX_TEXT_LENGTH &&
     !CONTROL_PATTERN.test(value) &&
     !value.split('/').includes('..')
+  );
+}
+
+function isWorktreePath(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length >= 1 &&
+    value.length <= MAX_WORKTREE_LENGTH &&
+    value.startsWith('/') &&
+    value !== '/' &&
+    !CONTROL_PATTERN.test(value) &&
+    !value.includes('//') &&
+    !value.split('/').some((segment) => segment === '.' || segment === '..')
   );
 }
 
@@ -54,7 +68,7 @@ export function decodeGateStartArgs(input: unknown): DecodeResult<GateStartArgs>
   const timeoutSeconds = fields.get('timeoutSeconds');
   const key = fields.get('key');
   if (!isRepository(repository)) return fail('invalid-field');
-  if (!isPosixAbsolutePath(worktree) || worktree === '/') return fail('invalid-field');
+  if (!isWorktreePath(worktree)) return fail('invalid-field');
   if (!matches(command, NAME_PATTERN)) return fail('invalid-field');
   if (!matches(jobRef, GATE_JOB_REF_PATTERN)) return fail('invalid-field');
   if (!matches(runId, NAME_PATTERN)) return fail('invalid-field');

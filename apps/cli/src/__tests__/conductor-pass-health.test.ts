@@ -331,7 +331,7 @@ describe('conductor pass-health', () => {
     }
   });
 
-  it('returns unhealthy with state-too-large when run list or a journal exceeds scan cap', async () => {
+  it('returns state-too-large above the run and journal caps, accepts exactly 10000 runs, and refuses a lying array length', async () => {
     const many = Array.from({ length: 10_001 }, () => run(RUN_A));
     expect((await evaluatePassHealth(fakePorts({ runs: many }), NOW, T)).reason).toBe('state-too-large');
     const atCap = Array.from({ length: 10_000 }, (_, i) => run(`run-01JB${String(i).padStart(20, '0')}`));
@@ -428,8 +428,8 @@ describe('conductor pass-health', () => {
     expect(JSON.parse(io2.out[0] as string)).toMatchObject({ reason: 'no-run-advanced', thresholdMinutes: 30 });
   });
 
-  it('reports no live runs as healthy with reason idle', async () => {
+  it('reports an empty run list as healthy idle with zero live runs', async () => {
     const result = await evaluatePassHealth(fakePorts({ runs: [] }), NOW, T);
-    expect(result.status).toBe('healthy');
+    expect(result).toMatchObject({ status: 'healthy', reason: 'idle', liveRunCount: 0 });
   });
 });
