@@ -47,6 +47,7 @@ export * from "./invariant-checks.js";
 export * from "./invariant-doctor.js";
 export * from "./killall-drill.js";
 export * from "./killall-stop.js";
+export * from "./land-shadow-comparator.js";
 export * from "./lane-activity-records.js";
 export * from "./lane-diff-check.js";
 export * from "./lane-history.js";
