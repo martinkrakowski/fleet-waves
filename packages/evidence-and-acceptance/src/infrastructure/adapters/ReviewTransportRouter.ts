@@ -709,7 +709,8 @@ function apiFirstSeatOf(options: ReviewTransportRouterOptions, seat: ReviewTrans
   // An empty family (an id the family rule cannot place) is no match: the
   // same-family helper treats it as compatible, which is the wrong way here.
   const apiFamily = underlyingModelFamily(apiModel);
-  if (apiFamily === '' || !isSameModelFamily(apiFamily, underlyingModelFamily(seat.model))) {
+  const seatFamily = underlyingModelFamily(seat.model);
+  if (apiFamily === '' || seatFamily === '' || !isSameModelFamily(apiFamily, seatFamily)) {
     return null;
   }
   return { ...seat, model: apiModel };
