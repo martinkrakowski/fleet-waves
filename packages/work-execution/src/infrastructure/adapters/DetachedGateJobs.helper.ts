@@ -940,7 +940,8 @@ export class DetachedGateJobs {
       const descriptor = Object.getOwnPropertyDescriptor(target, name);
       return descriptor !== undefined && 'value' in descriptor && typeof descriptor.value === 'string' ? descriptor.value : undefined;
     };
-    const target = request.verbStart as object;
+    const target: unknown = request.verbStart;
+    if (target === null || typeof target !== 'object') return refused('gate job start arguments refused');
     const worktree = ownString(target, 'worktree');
     const command = ownString(target, 'command');
     const args = {
