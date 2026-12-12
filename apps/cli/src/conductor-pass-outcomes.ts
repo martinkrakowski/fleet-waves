@@ -291,3 +291,8 @@ export class ConductorPassOutcomeStore {
     return join(stateDir, fileName ?? DEFAULT_FILE_NAME);
   }
 }
+
+/** The one place a store for the state directory is built. */
+export function passOutcomeStoreOf(stateDir: string | undefined): ConductorPassOutcomeStore {
+  return new ConductorPassOutcomeStore({ stateDir });
+}

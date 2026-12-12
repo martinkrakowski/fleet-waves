@@ -6,7 +6,7 @@
  * and a read-only store never writes.
  */
 
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { types } from 'node:util';
@@ -113,6 +113,7 @@ interface FakeLiveOptions {
   readonly throwOnPass?: string;
   readonly passOutcomes?: Pick<ConductorPassOutcomeStore, 'append'> | null;
   readonly passTrace?: Pick<ConductorPassTracePort, 'append'>;
+  readonly throwOnRelease?: string;
 }
 
 /** A live-shaped driver with scripted passes; `passOutcomes: null` omits the store seam. */
@@ -134,7 +135,12 @@ function fakeLive(dir: string, options: FakeLiveOptions = {}): ConductorDriver {
         }
         return scripted;
       },
-      releaseLeases: async () => ({ released: 0 }),
+      releaseLeases: async () => {
+        if (options.throwOnRelease !== undefined) {
+          throw new Error(options.throwOnRelease);
+        }
+        return { released: 0 };
+      },
     },
     start: null,
     policy: resolveConductorPolicy(options.enabled === false ? undefined : { conductor: { enabled: true } }),
@@ -424,6 +430,21 @@ describe('ConductorPassOutcomeStore (F281c1)', () => {
     });
   });
 
+  it('a state directory without write permission returns write-failed and leaves the bytes alone', async () => {
+    const dir = tempDir();
+    chmodSync(dir, 0o500);
+    try {
+      const before = treeOf(dir);
+      expect(await new ConductorPassOutcomeStore({ stateDir: dir }).append(validInput())).toEqual({
+        outcome: 'not-recorded',
+        reason: 'write-failed',
+      });
+      expect(treeOf(dir)).toEqual(before);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+  });
+
   it('refuses an unsafe or colliding fileName', () => {
     expect(() => new ConductorPassOutcomeStore({ stateDir: '/tmp', fileName: '..' })).toThrow();
     expect(() => new ConductorPassOutcomeStore({ stateDir: '/tmp', fileName: 'a/b.json' })).toThrow();
@@ -521,6 +542,22 @@ describe('conductor run --live pass outcomes (F281c1)', () => {
     expect(result.code).toBe(1);
     expect(result.stderr.join('\n')).toContain('boom');
     expect(readOutcomesFile(dir)).toMatchObject([{ outcome: 'failed', reasonCode: 'run-threw' }]);
+  });
+
+  it('a throw after the ok outcome is recorded leaves exactly one outcome and still surfaces', async () => {
+    const dir = tempDir();
+    const result = await runConductor(runtimeOf(dir), ['run', '--live', '--once'], {
+      stateDir: dir,
+      buildDriver: () =>
+        fakeLive(dir, {
+          passes: [completedPass()],
+          throwOnRelease: 'post-record-boom',
+        }),
+    });
+    expect(result.code).toBe(1);
+    expect(result.stderr.join('\n')).toContain('post-record-boom');
+    expect(readOutcomesFile(dir)).toMatchObject([{ outcome: 'ok', reasonCode: 'completed' }]);
+    expect(readOutcomesFile(dir)).toHaveLength(1);
   });
 
   it('the 2026-12-11 pattern: pass traces may exist while failed passes are recorded as failed', async () => {
