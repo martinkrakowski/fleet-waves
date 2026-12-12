@@ -581,12 +581,12 @@ async function raiseRefusalAttention(
 }
 
 /**
- * Most runs one sweep releases, and the lease claimed for them: one run pushes, saves and removes under about twelve
- * calls of at most 150 s each, so the lease covers one run's worst case (35 minutes). The driver's own lease is 60 s,
- * which is why the pass extends it first and never runs without that extension.
+ * Most runs one sweep releases, and the lease claimed for them: one run pushes, saves and removes under about twenty
+ * calls of at most 150 s each (50 minutes in the worst case), so the lease (55 minutes) covers one run with margin.
+ * The driver's own lease is 60 s, which is why the pass extends it first and never runs without that extension.
  */
 export const PARKED_RELEASE_MAX_PER_SWEEP = 1;
-export const PARKED_RELEASE_LEASE_MS = 35 * 60_000;
+export const PARKED_RELEASE_LEASE_MS = 55 * 60_000;
 
 /**
  * GCPARK1d: one release pass over the parked runs past the grace. A dry run reports candidates and releases
