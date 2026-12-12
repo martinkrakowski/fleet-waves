@@ -72,6 +72,8 @@ export interface LaneRunJournalAdapterOptions {
    * filesystem whose identity fields are not trustworthy) reads and validates the file every call.
    */
   readonly readCache?: boolean;
+  /** Per-file byte bound of the cached read and of the grown-file re-read; defaults to 64 MiB. */
+  readonly maxFileBytes?: number;
   /** Test seam: the clock the racy-window rule compares file times against; defaults to `Date.now`. */
   readonly nowMs?: () => number;
 }
@@ -113,7 +115,6 @@ const OTHER_STORE_FILE_NAMES = [
  */
 const READ_CACHE_MAX_ENTRIES = 4;
 const READ_CACHE_DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024;
-let readCacheMaxFileBytes = READ_CACHE_DEFAULT_MAX_FILE_BYTES;
 let readCacheMaxTotalBytes = 96 * 1024 * 1024;
 const READ_CACHE_RACY_WINDOW_MS = 100;
 
@@ -142,7 +143,6 @@ const readCacheInflight = new Map<string, ReadCacheInflight>();
 /** Test-only: forget every retained snapshot and shared in-flight read, and restore the default total bound. */
 export function resetRunJournalReadCache(): void {
   readCacheMaxTotalBytes = 96 * 1024 * 1024;
-  readCacheMaxFileBytes = READ_CACHE_DEFAULT_MAX_FILE_BYTES;
   readCacheSnapshots.clear();
   readCacheInflight.clear();
 }
@@ -150,11 +150,6 @@ export function resetRunJournalReadCache(): void {
 /** Test-only: lower the total source-byte bound (restored by `resetRunJournalReadCache`). */
 export function setRunJournalReadCacheTotalBytesForTest(bytes: number): void {
   readCacheMaxTotalBytes = bytes;
-}
-
-/** Test-only: lower the per-file byte bound (restored by `resetRunJournalReadCache`). */
-export function setRunJournalReadCacheMaxFileBytesForTest(bytes: number): void {
-  readCacheMaxFileBytes = bytes;
 }
 
 function dropRunJournalReadSnapshot(target: string): void {
@@ -519,6 +514,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       return this.readEntriesFromDisk(target);
     }
     const key = path.resolve(target);
+    const maxFileBytes = this.options?.maxFileBytes ?? READ_CACHE_DEFAULT_MAX_FILE_BYTES;
     let handle: Awaited<ReturnType<typeof fs.open>>;
     try {
       handle = await fs.open(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
@@ -527,7 +523,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
     }
     try {
       const stat = await handle.stat({ bigint: true });
-      if (!stat.isFile() || stat.size > BigInt(readCacheMaxFileBytes)) {
+      if (!stat.isFile() || stat.size > BigInt(maxFileBytes)) {
         return await this.readEntriesFromDisk(target);
       }
       const identity = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
@@ -546,9 +542,9 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       const newestMs = Number((stat.mtimeNs > stat.ctimeNs ? stat.mtimeNs : stat.ctimeNs) / 1_000_000n);
       const trusted = newestMs <= clockMs && clockMs - newestMs >= READ_CACHE_RACY_WINDOW_MS;
       const probe: ReadProbe = { bytes: 0, grew: false };
-      const promise = this.readEntriesFromDisk(target, handle, { expectedSize: Number(stat.size), probe }).then((records) => {
+      const promise = this.readEntriesFromDisk(target, handle, { expectedSize: Number(stat.size), maxBytes: maxFileBytes, probe }).then((records) => {
         // A writer that grew the file after the stat: the identity no longer describes these bytes.
-        if (!trusted || probe.grew || probe.bytes > readCacheMaxFileBytes) {
+        if (!trusted || probe.grew || probe.bytes > maxFileBytes) {
           return records;
         }
         const entries = freezeEntries(records);
@@ -583,7 +579,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
   private async readEntriesFromDisk(
     target: string,
     handle?: Awaited<ReturnType<typeof fs.open>>,
-    bound?: { readonly expectedSize: number; readonly probe: ReadProbe },
+    bound?: { readonly expectedSize: number; readonly maxBytes: number; readonly probe: ReadProbe },
   ): Promise<LaneRunJournalEntryRecord[]> {
     const finishRead = noteStateRead('run-journal');
     try {
@@ -607,7 +603,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
           if (filled > bound.expectedSize) {
             bound.probe.grew = true;
             // The file grew after the stat: read it again, but never past the per-file bound.
-            const regrown = await readUpTo(handle, readCacheMaxFileBytes);
+            const regrown = await readUpTo(handle, bound.maxBytes);
             if (regrown === null) {
               throw new StateFileUnreadableReadOnlyError(
                 target,

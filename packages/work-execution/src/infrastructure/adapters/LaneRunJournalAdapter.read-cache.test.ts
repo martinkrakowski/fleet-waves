@@ -9,7 +9,6 @@ import { StateFileUnknownVersionError, StateFileUnreadableError, StateFileUnread
 import {
   LaneRunJournalAdapter,
   resetRunJournalReadCache,
-  setRunJournalReadCacheMaxFileBytesForTest,
   setRunJournalReadCacheTotalBytesForTest,
 } from './LaneRunJournalAdapter.adapter.js';
 import { PassPhaseRecorder } from './PassPhaseRecorder.adapter.js';
@@ -355,9 +354,8 @@ describe('LaneRunJournalAdapter read cache (STATUSCOST1b)', () => {
   it('refuses a file that grew past the per-file bound during the read, as unreadable and without quarantine', async () => {
     await seed(entry(RUN_A));
     const size = (await fs.stat(file)).size;
-    setRunJournalReadCacheMaxFileBytesForTest(size + 16);
     growDuringFirstRead([entry(RUN_A), entry(RUN_B), entry(RUN_B)]);
-    const adapter = cached();
+    const adapter = new LaneRunJournalAdapter({ stateDir: dir, nowMs: LATER, maxFileBytes: size + 16 });
     await expect(adapter.listAll()).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
     vi.restoreAllMocks();
     expect(await fs.readdir(dir)).toEqual(['run-journal.json']);
