@@ -96,7 +96,7 @@ export class LandAdoptionListAdapter implements LandAdoptionListPort {
     } finally {
       await handle.close().catch(() => undefined);
     }
-    names.sort();
+    names.sort((a, b) => a.localeCompare(b));
     const records: LandAdoptionRecord[] = [];
     for (const name of names) {
       if (reached()) return unavailable('deadline-exceeded');
