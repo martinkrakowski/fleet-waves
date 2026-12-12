@@ -205,11 +205,14 @@ describe('invalid and hostile input', () => {
     expect(compareLandShadow({ landing: new Array(2 ** 32 - 1), shell: [], parseHealth: HEALTH })).toEqual({ ok: false, reason: 'invalid-input' });
     expect(touched).toBe(false);
   });
-  it('runs no get trap of a Proxy list: zero reads, refused', () => {
+  it('runs no get trap of a Proxy list: zero reads, only the plain data its descriptors report is used', () => {
     let reads = 0;
     const proxy = new Proxy([landing(1, 1, 2, 'carry')], { get() { reads += 1; return undefined; } });
-    expect(compareLandShadow({ landing: proxy, shell: [], parseHealth: HEALTH })).toEqual({ ok: false, reason: 'invalid-input' });
-    expect(compareLandShadow({ landing: [], shell: proxy, parseHealth: HEALTH })).toEqual({ ok: false, reason: 'invalid-input' });
+    const r = compareLandShadow({ landing: proxy, shell: [], parseHealth: HEALTH });
+    expect(reads).toBe(0);
+    expect(r.ok && r.counts['unpaired-landing-carry']).toBe(1);
+    const throwing = new Proxy([], { get() { reads += 1; throw new Error('trap'); }, getPrototypeOf() { throw new Error('trap'); } });
+    expect(compareLandShadow({ landing: throwing, shell: [], parseHealth: HEALTH })).toEqual({ ok: false, reason: 'invalid-input' });
     expect(reads).toBe(0);
   });
   it('polluting keys are invalid items', () => {
