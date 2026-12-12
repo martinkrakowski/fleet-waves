@@ -1108,7 +1108,11 @@ function readBlockerStrings(source: object, key: string): BlockerStrings | null 
   const scan = Math.min(length, ADMISSION_BLOCKER_ARRAY_SCAN_LIMIT);
   for (let index = 0; index < scan; index += 1) {
     const entry = safeOwnDataValue(field.value, String(index));
-    if (entry.present && typeof entry.value === 'string') {
+    if (!entry.present) {
+      // A hole or an accessor: the list is not a dense array, so the field is omitted, never partly read.
+      return null;
+    }
+    if (typeof entry.value === 'string') {
       strings.push(entry.value);
     }
   }

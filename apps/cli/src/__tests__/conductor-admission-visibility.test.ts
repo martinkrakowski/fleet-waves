@@ -61,6 +61,24 @@ describe('sanitizeAdmissionBlockersForOutput: pendingDependencies', () => {
   });
 });
 
+describe('sparse blocker lists', () => {
+  it('omits runIds, attemptIds and unreadable when the array has a hole, never reading around it', () => {
+    const sparse = (first: string): string[] => {
+      const list = new Array<string>(3);
+      list[0] = first;
+      list[2] = 'other';
+      return list;
+    };
+    const out = sanitizeAdmissionBlockersForOutput({
+      runIds: sparse(RUN_A),
+      attemptIds: sparse(ATT_A),
+      unreadable: sparse('wo-1'),
+    });
+    expect(out).toEqual({ runIds: [], attemptIds: [] });
+    expect(formatAdmissionNoCapacityLog({ runIds: sparse(RUN_A), attemptIds: [], overlaps: [] })).toBeNull();
+  });
+});
+
 describe('sanitizeAdmissionBlockersForOutput: overlaps', () => {
   it('maps overlap entries to closed path codes and never echoes raw paths', () => {
     const out = sanitizeAdmissionBlockersForOutput({

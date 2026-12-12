@@ -76,7 +76,7 @@ const BRIEF: PrepareBriefPackageRequest = {
   },
 };
 
-function start(answer: unknown) {
+function start(answer: unknown, guard: ((value: unknown) => boolean) | undefined = types.isProxy) {
   const attemptStore = new AttemptRepositoryAdapter();
   const attemptRepo: AttemptRepositoryPort = {
     saveAttempt: (record) => attemptStore.saveAttempt(record),
@@ -126,7 +126,7 @@ function start(answer: unknown) {
     runJournal: new LaneRunJournalAdapter({ verifyFence: async () => null }),
     cancelPreparedAttempt: new CancelPreparedAttemptUseCase({ attemptRepo, journal: executionJournal }),
     computeDigest: () => 'd'.repeat(64),
-    isProxy: types.isProxy,
+    isProxy: guard as (value: unknown) => boolean,
   });
   return useCase.startLaneRun({
     runId: RUN_ID,
@@ -232,5 +232,12 @@ describe('StartLaneRunUseCase admission reason', () => {
         expect(Object.prototype.hasOwnProperty.call(result, 'reason')).toBe(false);
       }
     }
+  });
+
+  it('refuses every capacity answer field when the isProxy dependency is missing at run time', async () => {
+    const blockedBy = { runIds: [OVERLAP.id], attemptIds: [], overlaps: [OVERLAP] };
+    expect(await start({ outcome: 'no-capacity', reason: 'dependency-pending', blockedBy }, undefined)).toEqual({
+      outcome: 'no-capacity',
+    });
   });
 });

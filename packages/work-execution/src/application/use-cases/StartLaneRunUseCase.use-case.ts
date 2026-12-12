@@ -82,9 +82,9 @@ import type {
 export interface StartLaneRunDependencies {
   /**
    * `types.isProxy`, injected: a Proxy answer from the capacity port is refused before any trap can run.
-   * Absent, no answer is treated as a Proxy.
+   * Required; a caller that leaves it out at run time has every capacity answer's fields refused.
    */
-  readonly isProxy?: (value: unknown) => boolean;
+  readonly isProxy: (value: unknown) => boolean;
   readonly workOrderRepo: Pick<WorkOrderRepositoryPort, 'findWorkOrderById'>;
   readonly profileRead: ProjectProfileReadPort;
   /** The conductor's halt marker; read before any write or external action. */
@@ -552,7 +552,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         nowIso: request.nowIso,
       });
       if (reserved.outcome === 'no-capacity') {
-        const isProxy = this.deps?.isProxy ?? (() => false);
+        const isProxy = this.deps?.isProxy ?? (() => true);
         const blockedBy = ownDataField(reserved, 'blockedBy', isProxy);
         const reason = admissionReason(ownDataField(reserved, 'reason', isProxy), isProxy(blockedBy) ? undefined : blockedBy, isProxy);
         return {
