@@ -29,7 +29,7 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
 
 conductor pass-health is read-only: it reads the recorded pass outcomes and prints
 one JSON document, exits 0 when a pass inside the window (default 30 minutes)
-succeeded, 1 when every recent pass failed or the evidence is missing,
+succeeded, 1 when every recent pass failed, none is recent or the evidence is missing,
 unreadable, stale or dated in the future, and 2 on a usage error. It writes
 nothing and takes no lock.
 

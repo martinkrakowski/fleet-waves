@@ -113,6 +113,7 @@ describe('verdicts', () => {
       recentCount: 3,
       okCount: 1,
       failedCount: 2,
+      excludedCount: 0,
       newestOutcome: 'failed',
       newestAgeSeconds: 60,
     });
@@ -131,18 +132,33 @@ describe('verdicts', () => {
     expect(doc).toMatchObject({ outcome: 'unhealthy', reason: 'recent-pass-failures', recentCount: 3, okCount: 0, failedCount: 3 });
   });
 
-  it('returns unknown no-recent-pass with exit 1 when store is empty or all outcomes are stale', async () => {
-    for (const outcomes of [[], [rec('ok', 31), rec('ok', 600)], [rec('failed', 31)]]) {
+  it('returns unknown no-recent-pass with exit 1 for an empty store, and unhealthy no-recent-pass with exit 1 when records exist but all are stale', async () => {
+    const empty = await run([], withStore(listed([])));
+    expect(empty.code).toBe(1);
+    expect(empty.doc).toMatchObject({ outcome: 'unknown', reason: 'no-recent-pass', recentCount: 0 });
+    for (const outcomes of [[rec('ok', 31), rec('ok', 600)], [rec('failed', 31)]]) {
       const { code, doc } = await run([], withStore(listed(outcomes)));
       expect(code).toBe(1);
-      expect(doc).toMatchObject({ outcome: 'unknown', reason: 'no-recent-pass', recentCount: 0 });
+      expect(doc).toMatchObject({ outcome: 'unhealthy', reason: 'no-recent-pass', recentCount: 0 });
     }
+  });
+
+  it('sets aside manual-run refusals (lease held, usage error, disabled) and never counts them as driver failures or passes', async () => {
+    const manual = (code: string, minutes: number) => ({ ...rec('failed', minutes, `pass-${code}-${minutes}`), reasonCode: code });
+    const only = await run([], withStore(listed([manual('driver-lease-held', 2), manual('usage-error', 1), manual('conductor-disabled', 3)])));
+    expect(only.code).toBe(1);
+    expect(only.doc).toMatchObject({ outcome: 'unhealthy', reason: 'no-recent-pass', recentCount: 0, failedCount: 0, excludedCount: 3 });
+    const mixed = await run([], withStore(listed([rec('ok', 20), manual('driver-lease-held', 1)])));
+    expect(mixed.code).toBe(0);
+    expect(mixed.doc).toMatchObject({ outcome: 'healthy', okCount: 1, failedCount: 0, excludedCount: 1, newestOutcome: 'ok' });
+    const real = await run([], withStore(listed([manual('driver-lease-held', 1), rec('failed', 2)])));
+    expect(real.doc).toMatchObject({ outcome: 'unhealthy', reason: 'recent-pass-failures', failedCount: 1, excludedCount: 1 });
   });
 
   it('applies the window: a stale-only store never reads healthy, and the boundary minute is inside', async () => {
     expect((await run(['--max-age-minutes', '30'], withStore(listed([rec('ok', 30)])))).doc).toMatchObject({ outcome: 'healthy' });
     expect((await run(['--max-age-minutes', '30'], withStore(listed([rec('ok', 31)])))).doc).toMatchObject({
-      outcome: 'unknown',
+      outcome: 'unhealthy',
       reason: 'no-recent-pass',
     });
     expect((await run(['--max-age-minutes', '60'], withStore(listed([rec('ok', 31)])))).doc).toMatchObject({ outcome: 'healthy' });
@@ -176,6 +192,7 @@ describe('verdicts', () => {
       (await run([], withStore(listed([])))).doc,
     ];
     expect(new Set(docs.map((doc) => doc?.reason)).size).toBe(3);
+    expect(docs.map((doc) => doc?.outcome)).toEqual(['healthy', 'unhealthy', 'unknown']);
   });
 });
 
