@@ -587,24 +587,63 @@ function lastQualifierResult(
   return last;
 }
 
+/**
+ * GATERETRY1: the fixed detail token of an `ambiguous`/`gate` park, read ONLY
+ * from the newest result of the highest-retry gate key of the run's latest
+ * head (the CX7a rule: never an older head's or an older retry's cause).
+ * Null when that key has no result, or its newest result carries no usable
+ * token (an unfinished intent or a congestion-exhausted park shows no cause
+ * rather than a stale one). Shared by both parkDetail readers.
+ */
+export function ambiguousGateParkDetail(
+  runId: string,
+  entries: readonly LaneRunJournalEntryRecord[],
+): string | null {
+  let latestHead: string | null = null;
+  for (const entry of entries) {
+    if (entry.runId !== runId || entry.key === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed?.kind === 'step' && parsed.step === 'gate') {
+      latestHead = parsed.head12;
+    }
+  }
+  if (latestHead === null) {
+    return null;
+  }
+  let topRetry = -1;
+  let topKey: string | null = null;
+  for (const entry of entries) {
+    if (entry.runId !== runId || entry.key === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed?.kind !== 'step' || parsed.step !== 'gate' || parsed.head12 !== latestHead) {
+      continue;
+    }
+    const retry = parsed.retry ?? 0;
+    if (retry >= topRetry) {
+      topRetry = retry;
+      topKey = entry.key;
+    }
+  }
+  let detail: string | null = null;
+  for (const entry of entries) {
+    if (entry.kind === 'result' && entry.runId === runId && entry.key === topKey) {
+      detail = entry.detail;
+    }
+  }
+  return detail !== null && LANE_RUN_JOURNAL_REASON_CODE_PATTERN.test(detail) && !hasAnySecretShape(detail)
+    ? detail
+    : null;
+}
+
 /** The fixed refusal detail of a `step-refused` park (GB3a): its last qualifier result's token, if usable. */
 function parkRefusalDetailOf(record: LaneRunRecord, entries: readonly LaneRunJournalEntryRecord[]): string | null {
   const parked = record.parked;
   if (parked?.reason === 'ambiguous' && parked.qualifier === 'gate') {
-    for (let index = entries.length - 1; index >= 0; index -= 1) {
-      const entry = entries[index]!;
-      if (entry.kind !== 'result' || entry.runId !== record.runId || entry.key === null || entry.detail === null) {
-        continue;
-      }
-      const parsedKey = parseLaneRunKey(entry.key);
-      if (parsedKey?.kind !== 'step' || parsedKey.step !== 'gate') {
-        continue;
-      }
-      return LANE_RUN_JOURNAL_REASON_CODE_PATTERN.test(entry.detail) && !hasAnySecretShape(entry.detail)
-        ? entry.detail
-        : null;
-    }
-    return null;
+    return ambiguousGateParkDetail(record.runId, entries);
   }
   if (parked?.reason !== 'step-refused' || parked.qualifier === null) {
     return null;

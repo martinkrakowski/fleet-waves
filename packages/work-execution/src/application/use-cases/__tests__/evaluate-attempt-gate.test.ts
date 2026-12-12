@@ -747,12 +747,32 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
     const run0 = await useCase.evaluateAttemptGate(gateRequest());
     expect(run0.verdict).toBe('passed');
 
-    const replayed = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 1 }));
+    const replayed = await useCase.evaluateAttemptGate({ ...gateRequest({ gateRun: 1 }), allowPending: true });
     expect(replayed).toEqual(run0);
     const replayedAgain = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 2 }));
     expect(replayedAgain).toEqual(run0);
     expect(gate.requests).toHaveLength(1);
     expect(journal.entries.every((entry) => !entry.id.includes('/g'))).toBe(true);
+  });
+
+  it('GATERETRY1 guard: an unfinished predecessor without allowPending still refuses prior-run-ineligible', async () => {
+    const gate = new FakeGatePredicatePort(EVALUATED_ALL_PASS);
+    const { deps, journal } = makeDeps({ gate });
+    await journal.appendJournalEntry({
+      id: `attempt-1:accept:${HEAD_SHA}:0`,
+      attemptId: 'attempt-1',
+      workOrderId: ATTEMPT.workOrderId,
+      action: 'accept',
+      baseCommit: ATTEMPT.baseCommit,
+      recordedAtIso: '2026-10-10T00:00:00.000Z',
+      sessionId: ATTEMPT.sessionId,
+      status: 'intent-recorded',
+      detail: 'gate: 3 predicates for head ' + HEAD_SHA,
+    });
+    const useCase = new RequestAttemptAcceptanceUseCase(deps);
+    const refused = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 1 }));
+    expect(refused.verdict === 'unknown' ? refused.refused : null).toBe('prior-run-ineligible');
+    expect(gate.requests).toHaveLength(0);
   });
 
   it('GATERETRY1: a replayed stored pass keeps the command coverage and exit code the receipts need', async () => {

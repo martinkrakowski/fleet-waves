@@ -1808,6 +1808,7 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
       harness.setGateReceiptsAnswer({ outcome: 'recorded', count: 2 });
       const retried = await advance(harness);
       expect(retried).toMatchObject({ result: 'completed', reasonCode: 'gate-passed' });
+      expect(harness.gateRequests[1]).toEqual({ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, gateRun: 1, allowPending: true });
       expect(harness.gateReceiptRequests).toHaveLength(2);
       expect(harness.gateReceiptRequests[1]!.receipts.map((receipt) => receipt.procedureName)).toEqual(['build', 'test']);
     });

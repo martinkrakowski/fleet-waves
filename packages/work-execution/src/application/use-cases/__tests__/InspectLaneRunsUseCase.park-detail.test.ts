@@ -199,4 +199,29 @@ describe('InspectLaneRunsUseCase parkDetail: ambiguous gate (GATERETRY1)', () =>
     ]);
     expect(view.parkDetail).toBe('assessment-store-unreadable');
   });
+
+  it('shows no cause when the highest-retry gate key has no detail (never a stale earlier-retry token)', async () => {
+    const record = runRecord({
+      parked: { reason: 'ambiguous', qualifier: 'gate', parkedFrom: 'gating', questionId: null },
+      parkCount: 1,
+    });
+    const retry1 = buildLaneRunStepKey({
+      runId: RUN_ID, round: 0, step: 'gate', seatIndex: 0, attemptOrdinal: null, head12: '0123456789ab', retry: 1,
+    });
+    if (!retry1.ok) {
+      throw new Error('fixture must build a retry key');
+    }
+    const key0 = gateKey(0, '0123456789ab');
+    const view = await inspectView(record, [
+      [
+        laneRunIntentEntry('01JB0000000000000000000020', RUN_ID, key0, 'attempt-example-2', NOW),
+        laneRunResultEntry('01JB0000000000000000000021', RUN_ID, key0, 'ambiguous', 'gate-unknown', NOW, 'assessment-store-unreadable'),
+      ],
+      [
+        laneRunIntentEntry('01JB0000000000000000000022', RUN_ID, retry1.key, 'attempt-example-3', NOW),
+        laneRunResultEntry('01JB0000000000000000000023', RUN_ID, retry1.key, 'completed', 'gate-congested', NOW, null),
+      ],
+    ]);
+    expect(view.parkDetail ?? null).toBeNull();
+  });
 });
