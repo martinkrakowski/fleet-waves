@@ -18,8 +18,20 @@ interface ChunkReader {
 const HTTP_FAILED = 'http-failed';
 const TOO_LARGE = 'response-too-large';
 
+const nativeByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength')?.get;
+const nativeSet = Uint8Array.prototype.set;
+
 function httpFailed(): Error {
   return new Error(HTTP_FAILED);
+}
+
+function byteLengthOf(chunk: Uint8Array): number {
+  try {
+    if (nativeByteLength === undefined) throw httpFailed();
+    return nativeByteLength.call(chunk) as number;
+  } catch {
+    throw httpFailed();
+  }
 }
 
 function defaultFetch(): FetchLike {
@@ -76,13 +88,7 @@ async function readCounted(stream: unknown, limit: number): Promise<Uint8Array> 
     for (;;) {
       const chunk = await nextChunk(reader);
       if (chunk === null) break;
-      let size: number;
-      try {
-        size = chunk.byteLength;
-      } catch {
-        // a hostile byteLength getter must not leak its message
-        throw httpFailed();
-      }
+      const size = byteLengthOf(chunk);
       total += size;
       if (total > limit) {
         try {
@@ -105,13 +111,17 @@ async function readCounted(stream: unknown, limit: number): Promise<Uint8Array> 
       // a failed release does not change the outcome
     }
   }
-  const body = new Uint8Array(total);
-  let offset = 0;
-  for (const { bytes, size } of chunks) {
-    body.set(bytes, offset);
-    offset += size;
+  try {
+    const body = new Uint8Array(total);
+    let offset = 0;
+    for (const { bytes, size } of chunks) {
+      nativeSet.call(body, bytes, offset);
+      offset += size;
+    }
+    return body;
+  } catch {
+    throw httpFailed();
   }
-  return body;
 }
 
 export function createFetchHttpClient(options: FetchHttpClientOptions = {}): HttpClient {
