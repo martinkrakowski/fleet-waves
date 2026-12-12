@@ -173,9 +173,10 @@ describe('formatAdmissionNoCapacityLog: pending dependencies and closed codes', 
     expect(sanitizeAdmissionBlockersForOutput({ runIds: [], attemptIds: [], pendingDependencies: ids })?.pendingDependencies).toHaveLength(64);
   });
 
-  it('counts unnamed pending dependencies when every id fails validation', () => {
-    expect(formatAdmissionNoCapacityLog({ runIds: [], attemptIds: [], pendingDependencies: ['a b', 'c/d'] })).toBe(
-      'blocked by 0 run(s) and 0 reservation(s); 2 unnamed pending dependencies',
+  it('returns null when only invalid pending ids remain and no run or reservation blocks', () => {
+    expect(formatAdmissionNoCapacityLog({ runIds: [], attemptIds: [], pendingDependencies: ['a b', 'c/d'] })).toBeNull();
+    expect(formatAdmissionNoCapacityLog({ runIds: [RUN_A], attemptIds: [], pendingDependencies: ['a b'] })).toBe(
+      `blocked by 1 run(s) and 0 reservation(s): ${RUN_A}`,
     );
   });
 

@@ -4,6 +4,8 @@
  * capacity port answers a scripted value, every other port is unused on the no-capacity path.
  */
 
+import { types } from 'node:util';
+
 import { describe, expect, it } from 'vitest';
 
 import type { WorkOrderRecord } from '../../../domain/execution-records.js';
@@ -124,6 +126,7 @@ function start(answer: unknown) {
     runJournal: new LaneRunJournalAdapter({ verifyFence: async () => null }),
     cancelPreparedAttempt: new CancelPreparedAttemptUseCase({ attemptRepo, journal: executionJournal }),
     computeDigest: () => 'd'.repeat(64),
+    isProxy: types.isProxy,
   });
   return useCase.startLaneRun({
     runId: RUN_ID,
@@ -202,5 +205,32 @@ describe('StartLaneRunUseCase admission reason', () => {
     const result = await start({ outcome: 'no-capacity', blockedBy });
     expect(calls).toBe(0);
     expect(Object.prototype.hasOwnProperty.call(result, 'reason')).toBe(false);
+  });
+
+  it('refuses a Proxy blockedBy or overlaps array before any trap runs', async () => {
+    let traps = 0;
+    const handler: ProxyHandler<object> = {
+      get() { traps += 1; throw new Error('trap'); },
+      getOwnPropertyDescriptor() { traps += 1; throw new Error('trap'); },
+      getPrototypeOf() { traps += 1; throw new Error('trap'); },
+      has() { traps += 1; throw new Error('trap'); },
+      ownKeys() { traps += 1; throw new Error('trap'); },
+    };
+    const answers: readonly unknown[] = [
+      { outcome: 'no-capacity', blockedBy: new Proxy({ runIds: [], attemptIds: [], overlaps: [OVERLAP] }, handler) },
+      { outcome: 'no-capacity', blockedBy: { runIds: [], attemptIds: [], overlaps: new Proxy([OVERLAP], handler) } },
+    ];
+    for (const answer of answers) {
+      let result: Awaited<ReturnType<typeof start>> | undefined;
+      try {
+        result = await start(answer);
+      } catch {
+        result = undefined;
+      }
+      expect(traps).toBe(0);
+      if (result !== undefined) {
+        expect(Object.prototype.hasOwnProperty.call(result, 'reason')).toBe(false);
+      }
+    }
   });
 });

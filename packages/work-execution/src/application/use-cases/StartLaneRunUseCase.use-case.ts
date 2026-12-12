@@ -80,6 +80,11 @@ import type {
 } from '../ports/out/LaneRunStartCapacityPort.out-port.js';
 
 export interface StartLaneRunDependencies {
+  /**
+   * `types.isProxy`, injected: a Proxy answer from the capacity port is refused before any trap can run.
+   * Absent, no answer is treated as a Proxy.
+   */
+  readonly isProxy?: (value: unknown) => boolean;
   readonly workOrderRepo: Pick<WorkOrderRepositoryPort, 'findWorkOrderById'>;
   readonly profileRead: ProjectProfileReadPort;
   /** The conductor's halt marker; read before any write or external action. */
@@ -284,8 +289,11 @@ function resolveDeclaredWorkOrderBaseBranch(workOrder: WorkOrderRecord): BaseBra
 }
 
 /** An own data property, read through its descriptor; a getter, a missing key or a throwing trap reads as `undefined`. */
-function ownDataField(source: object, key: string): unknown {
+function ownDataField(source: object, key: string, isProxy: (value: unknown) => boolean): unknown {
   try {
+    if (isProxy(source)) {
+      return undefined;
+    }
     const descriptor = Object.getOwnPropertyDescriptor(source, key);
     return descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
   } catch {
@@ -297,7 +305,11 @@ function ownDataField(source: object, key: string): unknown {
  * The closed refusal code of a `no-capacity` answer: the capacity port's own `dependency-pending`, or
  * `path-overlap` when `blockedBy` carries at least one overlap entry; anything else names no reason.
  */
-function admissionReason(rawReason: unknown, blockedBy: unknown): 'dependency-pending' | 'path-overlap' | undefined {
+function admissionReason(
+  rawReason: unknown,
+  blockedBy: unknown,
+  isProxy: (value: unknown) => boolean,
+): 'dependency-pending' | 'path-overlap' | undefined {
   if (rawReason === 'dependency-pending') {
     return 'dependency-pending';
   }
@@ -305,8 +317,8 @@ function admissionReason(rawReason: unknown, blockedBy: unknown): 'dependency-pe
     return undefined;
   }
   try {
-    const overlaps = ownDataField(blockedBy, 'overlaps');
-    if (!Array.isArray(overlaps) || overlaps.length === 0) {
+    const overlaps = ownDataField(blockedBy, 'overlaps', isProxy);
+    if (!Array.isArray(overlaps) || isProxy(overlaps) || overlaps.length === 0) {
       return undefined;
     }
     for (let index = 0; index < overlaps.length; index += 1) {
@@ -540,12 +552,13 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         nowIso: request.nowIso,
       });
       if (reserved.outcome === 'no-capacity') {
-        const blockedBy = ownDataField(reserved, 'blockedBy');
-        const reason = admissionReason(ownDataField(reserved, 'reason'), blockedBy);
+        const isProxy = this.deps?.isProxy ?? (() => false);
+        const blockedBy = ownDataField(reserved, 'blockedBy', isProxy);
+        const reason = admissionReason(ownDataField(reserved, 'reason', isProxy), isProxy(blockedBy) ? undefined : blockedBy, isProxy);
         return {
           outcome: 'no-capacity',
           ...(reason === undefined ? {} : { reason }),
-          ...(blockedBy === undefined ? {} : { blockedBy: blockedBy as NonNullable<typeof reserved.blockedBy> }),
+          ...(blockedBy === undefined || isProxy(blockedBy) ? {} : { blockedBy: blockedBy as NonNullable<typeof reserved.blockedBy> }),
         };
       }
       if (reserved.outcome === 'refused') {

@@ -1270,7 +1270,7 @@ export function formatAdmissionNoCapacityLog(blockedBy: unknown): string | null 
     const runCount = runs?.length ?? 0;
     const attemptCount = attempts?.length ?? 0;
     const unreadableCount = unreadable?.length ?? 0;
-    const pendingCount = pending?.count ?? 0;
+    const pendingCount = pending?.validCount ?? 0;
     if (runCount === 0 && attemptCount === 0 && unreadableCount === 0 && pendingCount === 0) {
       return null;
     }
@@ -1305,10 +1305,7 @@ export function formatAdmissionNoCapacityLog(blockedBy: unknown): string | null 
     }
     if (pending !== null && pendingCount > 0) {
       const shownIds = pending.ids.slice(0, ADMISSION_BLOCKER_LOG_LIMIT);
-      line +=
-        shownIds.length === 0
-          ? `; ${pendingCount} unnamed pending dependencies`
-          : `; pending dependencies: ${shownIds.join(', ')}${pending.validCount > shownIds.length ? `, +${pending.validCount - shownIds.length} more` : ''}`;
+      line += `; pending dependencies: ${shownIds.join(', ')}${pending.validCount > shownIds.length ? `, +${pending.validCount - shownIds.length} more` : ''}`;
     }
     return line;
   } catch {
