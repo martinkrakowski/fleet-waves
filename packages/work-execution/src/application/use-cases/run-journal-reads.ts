@@ -587,59 +587,90 @@ function lastQualifierResult(
   return last;
 }
 
-/**
- * GATERETRY1: the fixed detail token of an `ambiguous`/`gate` park, read ONLY
- * from the newest result of the highest-retry gate key of the run's latest
- * head (the CX7a rule: never an older head's or an older retry's cause).
- * Null when that key has no result, or its newest result carries no usable
- * token (an unfinished intent or a congestion-exhausted park shows no cause
- * rather than a stale one). Shared by both parkDetail readers.
- */
-export function ambiguousGateParkDetail(
-  runId: string,
-  entries: readonly LaneRunJournalEntryRecord[],
-): string | null {
-  // The latest gate entry fixes the head, round and seat (the same head can be
-  // re-gated in a later round with retry null, GD1).
-  let latest: { head12: string | null; round: number; seatIndex: number } | null = null;
-  for (const entry of entries) {
-    if (entry.runId !== runId || entry.key === null) {
-      continue;
-    }
-    const parsed = parseLaneRunKey(entry.key);
-    if (parsed?.kind === 'step' && parsed.step === 'gate') {
-      latest = { head12: parsed.head12, round: parsed.round, seatIndex: parsed.seatIndex };
-    }
-  }
-  if (latest === null) {
+interface GateKeyScope {
+  readonly head12: string | null;
+  readonly round: number;
+  readonly seatIndex: number;
+}
+
+/** The gate-step key parts of one entry of the run, or null for any other entry. */
+function gateKeyPartsOf(runId: string, entry: LaneRunJournalEntryRecord): (GateKeyScope & { readonly retry: number }) | null {
+  if (entry.runId !== runId || entry.key === null) {
     return null;
   }
+  const parsed = parseLaneRunKey(entry.key);
+  if (parsed?.kind !== 'step' || parsed.step !== 'gate') {
+    return null;
+  }
+  return { head12: parsed.head12, round: parsed.round, seatIndex: parsed.seatIndex, retry: parsed.retry ?? 0 };
+}
+
+/**
+ * The head, round and seat of the run's last gate entry (the same head can be
+ * re-gated in a later round with retry null, GD1); null when it has none.
+ */
+function latestGateScope(runId: string, entries: readonly LaneRunJournalEntryRecord[]): GateKeyScope | null {
+  let latest: GateKeyScope | null = null;
+  for (const entry of entries) {
+    const parts = gateKeyPartsOf(runId, entry);
+    if (parts !== null) {
+      latest = { head12: parts.head12, round: parts.round, seatIndex: parts.seatIndex };
+    }
+  }
+  return latest;
+}
+
+/** The highest-retry gate key within one head, round and seat, or null. */
+function highestRetryGateKey(
+  runId: string,
+  entries: readonly LaneRunJournalEntryRecord[],
+  scope: GateKeyScope,
+): string | null {
   let topRetry = -1;
   let topKey: string | null = null;
   for (const entry of entries) {
-    if (entry.runId !== runId || entry.key === null) {
-      continue;
-    }
-    const parsed = parseLaneRunKey(entry.key);
-    if (parsed?.kind !== 'step' || parsed.step !== 'gate' ||
-      parsed.head12 !== latest.head12 || parsed.round !== latest.round || parsed.seatIndex !== latest.seatIndex) {
-      continue;
-    }
-    const retry = parsed.retry ?? 0;
-    if (retry >= topRetry) {
-      topRetry = retry;
+    const parts = gateKeyPartsOf(runId, entry);
+    const inScope = parts !== null && parts.head12 === scope.head12 &&
+      parts.round === scope.round && parts.seatIndex === scope.seatIndex;
+    if (inScope && parts.retry >= topRetry) {
+      topRetry = parts.retry;
       topKey = entry.key;
     }
   }
+  return topKey;
+}
+
+/** The newest result detail of one key when it is a usable, screened token, else null. */
+function usableResultDetailOf(entries: readonly LaneRunJournalEntryRecord[], key: string | null): string | null {
   let detail: string | null = null;
   for (const entry of entries) {
-    if (entry.kind === 'result' && entry.runId === runId && entry.key === topKey) {
+    if (entry.kind === 'result' && entry.key === key) {
       detail = entry.detail;
     }
   }
   return detail !== null && LANE_RUN_JOURNAL_REASON_CODE_PATTERN.test(detail) && !hasAnySecretShape(detail)
     ? detail
     : null;
+}
+
+/**
+ * GATERETRY1: the fixed detail token of an `ambiguous`/`gate` park, read ONLY
+ * from the newest result of the highest-retry gate key of the run's latest
+ * head, round and seat (the CX7a rule: never an older head's, round's, seat's
+ * or retry's cause). Null when that key has no result, or its newest result
+ * carries no usable token (an unfinished intent or a congestion-exhausted park
+ * shows no cause rather than a stale one). Shared by both parkDetail readers.
+ */
+export function ambiguousGateParkDetail(
+  runId: string,
+  entries: readonly LaneRunJournalEntryRecord[],
+): string | null {
+  const scope = latestGateScope(runId, entries);
+  if (scope === null) {
+    return null;
+  }
+  const key = highestRetryGateKey(runId, entries, scope);
+  return key === null ? null : usableResultDetailOf(entries.filter((entry) => entry.runId === runId), key);
 }
 
 /** The fixed refusal detail of a `step-refused` park (GB3a): its last qualifier result's token, if usable. */
