@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RunIndependentReviewRequest } from '../../../application/ports/out/IndependentReviewPort.out-port.js';
 import type { CliReviewSpawn } from '../CliReviewTransport.adapter.js';
 import { IndependentReviewAdapter } from '../IndependentReviewAdapter.adapter.js';
-import type { ApiReviewGenerate } from '../ApiReviewTransport.adapter.js';
+import type { ApiReviewGenerate, ApiReviewTelemetryEvent } from '../ApiReviewTransport.adapter.js';
 import { ReviewTransportError, type OcmReviewTransportSpawn } from '../OcmReviewTransport.adapter.js';
 import {
   createReviewTransportRouter,
@@ -1454,6 +1454,84 @@ describe('ReviewTransportRouter', () => {
       });
       await expect(router(OPTED_REQUEST)).rejects.toBeInstanceOf(ReviewTransportError);
       expect(spawns).toHaveLength(0);
+    });
+  });
+
+  describe('api review telemetry through the router (APIRV3c)', () => {
+    const SEAT: ReviewTransportSeat = {
+      id: 'reviewer-tel',
+      tool: 'opencode',
+      model: 'example-provider/review-1',
+      reviewApiModel: 'example-vendor/review-1',
+      roles: ['reviewer'],
+    };
+    const CHAINS: ReviewTransportChains = { reviewer: [{ seatId: 'reviewer-tel' }] };
+    const REQ: RunIndependentReviewRequest = { ...BASE_REQUEST, reviewerModel: SEAT.model };
+
+    function build(
+      seat: ReviewTransportSeat,
+      generate: ApiReviewGenerate,
+      events: ApiReviewTelemetryEvent[] | null,
+    ) {
+      return createReviewTransportRouter({
+        seats: [seat],
+        chains: CHAINS,
+        locate: async () => ({
+          ...fixtureLocation({ kind: 'installation', remotePort: 46000, remoteHost: '' }, REQ.candidateHeadSha),
+          readDiff: async () => 'diff --git a/a.txt b/a.txt\n-old\n+new\n',
+        }),
+        ocmRunBin: '/bundled/bin/ocm-run',
+        ocmSpawn: async () => ({ exitCode: 0, stdout: PASS_FIXTURE, stderr: '' }),
+        apiBaseURL: 'http://127.0.0.1:9',
+        apiSchemaEnforcement: 'json-object',
+        apiGenerate: generate,
+        timeoutMs: 600_000,
+        ...(events !== null ? { onApiReviewTelemetry: (event: ApiReviewTelemetryEvent) => void events.push(event) } : {}),
+      });
+    }
+    const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20));
+
+    it('forwards the attempt, the api model and the review kind for an api call', async () => {
+      const events: ApiReviewTelemetryEvent[] = [];
+      const router = build(SEAT, async () => ({ object: { result: 'pass', findings: [] } }), events);
+      await router({ ...REQ, kind: 'code-review' });
+      await settle();
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        attemptId: REQ.attemptId, model: 'example-vendor/review-1', kind: 'code-review', outcome: 'ok', result: 'pass',
+      });
+    });
+
+    it('an api failure then an opencode fallback emits exactly one api event and leaves the verdict unchanged', async () => {
+      for (const [failure, outcome] of [
+        [{ name: 'TimeoutError' }, 'timeout'],
+        [new Error('unreachable'), 'error'],
+      ] as const) {
+        const events: ApiReviewTelemetryEvent[] = [];
+        const failing: ApiReviewGenerate = async () => {
+          throw failure;
+        };
+        const withHook = await build(SEAT, failing, events)(REQ);
+        const withoutHook = await build(SEAT, failing, null)(REQ);
+        await settle();
+        expect(events).toHaveLength(1);
+        expect(events[0]!.outcome).toBe(outcome);
+        expect(withHook.transport).toBe('opencode');
+        expect(withHook.fallbackFrom).toBe('api');
+        const strip = (r: typeof withHook) => ({ ...r, completedAtIso: 'x' });
+        expect(strip(withHook)).toEqual(strip(withoutHook));
+      }
+    });
+
+    it('an opencode seat that is not opted in emits nothing', async () => {
+      const events: ApiReviewTelemetryEvent[] = [];
+      const seat: ReviewTransportSeat = { ...SEAT };
+      delete (seat as { reviewApiModel?: string }).reviewApiModel;
+      const generate = vi.fn<ApiReviewGenerate>(async () => ({ object: { result: 'pass', findings: [] } }));
+      await build(seat, generate, events)(REQ);
+      await settle();
+      expect(generate).not.toHaveBeenCalled();
+      expect(events).toEqual([]);
     });
   });
 });
