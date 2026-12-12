@@ -3,7 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { types } from 'node:util';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { inspectSingleLandAdoption, LandAdoptionFileRepositoryAdapter, landAdoptionFileName } from '../LandAdoptionFileRepositoryAdapter.adapter.js';
 
@@ -258,7 +258,7 @@ describe('LandAdoptionFileRepositoryAdapter on disk only', () => {
     expect(stored.status === 'ok' && stored.record.adopter).toBe(saved?.outcome === 'saved' ? saved.record.adopter : null);
   });
 
-  it('a held lock with a past deadline is refused deadline-exceeded and with a short deadline lock-timeout', async () => {
+  it('a past deadline is refused deadline-exceeded even while the lock is held', async () => {
     const repo = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
     await fs.writeFile(`${file()}.lock`, JSON.stringify({ pid: process.pid, nonce: 'n', host: 'h' }));
     expect(await repo.put({ record: rec(), deadlineIso: '2000-01-01T00:00:00.000Z' })).toEqual({ outcome: 'refused', reason: 'deadline-exceeded' });
@@ -287,6 +287,25 @@ describe('LandAdoptionFileRepositoryAdapter on disk only', () => {
         expect(('mode' in read.record)).toBe(pullRequest === 13);
       }
     }
+  });
+
+  it('a symlink planted between the directory check and the mkdir is refused and not followed', async () => {
+    const elsewhere = path.join(dir, 'elsewhere');
+    await fs.mkdir(elsewhere);
+    await fs.rm(path.join(dir, 'land-adoptions'), { recursive: true });
+    const original = fs.mkdir.bind(fs) as (...args: unknown[]) => Promise<unknown>;
+    const target = path.join(dir, 'land-adoptions');
+    const spy = vi.spyOn(fs, 'mkdir').mockImplementation((async (...args: unknown[]) => {
+      if (args[0] === target) await fs.symlink(elsewhere, target);
+      return original(...args);
+    }) as never);
+    try {
+      const repo = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
+      expect(await repo.put({ record: rec() })).toEqual({ outcome: 'refused', reason: 'unreadable' });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await fs.readdir(elsewhere)).toEqual([]);
   });
 
   it('read never writes or locks', async () => {

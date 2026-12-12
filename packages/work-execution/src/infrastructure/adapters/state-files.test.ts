@@ -847,6 +847,21 @@ describe('daemon state file descriptors', () => {
     expect(bad.result.status === 'unreadable' ? bad.result.detail : '').toContain('notifier.json');
   });
 
+  it('land-adoptions reports a symlinked or non-directory store as unreadable and is missing when absent', async () => {
+    const descriptor = descriptorFor('land-adoptions');
+    expect((await descriptor.check(tempDir)).result).toEqual({ status: 'missing' });
+    const elsewhere = path.join(tempDir, 'elsewhere');
+    await fs.mkdir(elsewhere);
+    await fs.symlink(elsewhere, path.join(tempDir, 'land-adoptions'));
+    expect((await descriptor.check(tempDir)).result.status).toBe('unreadable');
+    await fs.rm(path.join(tempDir, 'land-adoptions'));
+    await fs.writeFile(path.join(tempDir, 'land-adoptions'), 'x');
+    expect((await descriptor.check(tempDir)).result.status).toBe('unreadable');
+    await fs.rm(path.join(tempDir, 'land-adoptions'));
+    await fs.mkdir(path.join(tempDir, 'land-adoptions'));
+    expect((await descriptor.check(tempDir)).result).toEqual({ status: 'ok', recordCount: 0 });
+  });
+
   it('daemon/leases is missing when absent and refuses directory-wide restore', async () => {
     const descriptor = descriptorFor('daemon/leases');
     const missing = await descriptor.check(tempDir);

@@ -292,6 +292,41 @@ function describeJournalJsonStore(): StateFileDescriptor {
   };
 }
 
+/**
+ * The per-PR adoption directory as a glob store whose directory is lstat-ed first: a symlink or a
+ * non-directory reports unreadable and is never listed, so `state check` cannot call a store readable
+ * by following a link out of the state directory.
+ */
+function describeLandAdoptionStore(): StateFileDescriptor {
+  const inner = describeRecordGlob('land-adoptions', (raw) => inspectSingleLandAdoption(raw, (value) => types.isProxy(value)));
+  return {
+    ...inner,
+    check: async (stateDir: string) => {
+      const dirPath = join(stateDir, 'land-adoptions');
+      try {
+        if (!(await fs.lstat(dirPath)).isDirectory()) {
+          return {
+            basename: inner.basename,
+            filePath: dirPath,
+            result: { status: 'unreadable', detail: 'land-adoptions is not a plain directory', recordIndex: null },
+            quarantineCopies: [],
+          };
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          return {
+            basename: inner.basename,
+            filePath: dirPath,
+            result: { status: 'unreadable', detail: 'land-adoptions cannot be inspected', recordIndex: null },
+            quarantineCopies: [],
+          };
+        }
+      }
+      return inner.check(stateDir);
+    },
+  };
+}
+
 export const WORK_EXECUTION_STATE_FILES: readonly StateFileDescriptor[] = [
   describeRecordListStore('work-orders.json', parseWorkOrderStateRecord),
   describeVersionedRecordListStore('attempts.json', parseVersionedAttemptStateRecord),
@@ -326,5 +361,5 @@ export const WORK_EXECUTION_STATE_FILES: readonly StateFileDescriptor[] = [
   describeSingleRecordStore('cutover.json', inspectSingleCutoverRecord),
   describeSingleRecordStore('cutover-shadow.json', inspectSingleShadowLedger),
   describeSingleRecordStore('cutover-shadow-attestations.json', inspectSingleShadowAttestations),
-  describeRecordGlob('land-adoptions', (raw) => inspectSingleLandAdoption(raw, (value) => types.isProxy(value))),
+  describeLandAdoptionStore(),
 ];
