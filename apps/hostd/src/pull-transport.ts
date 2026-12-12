@@ -56,8 +56,8 @@ const MAX_REMEMBERED_JOBS = 1024;
 // These two patterns mirror the runner guard in apps/api (`runner-credentials.ts`: RUNNER_ID_PATTERN and
 // RUNNER_TOKEN_PATTERN) and its path layout (`RUNNER_PULL_PATH`, `jobIdOfRunnerPath`). hostd cannot import
 // the guard, so they are duplicated; the guard's side pins the same vectors.
-const RUNNER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const RUNNER_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
+export const RUNNER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+export const RUNNER_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
 const BEARER_PREFIX = 'Bearer ';
 const PULL_PATH = '/runner/v1/leases';
 const LOOPBACK_IPV4 = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;

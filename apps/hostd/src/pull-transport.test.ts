@@ -1,6 +1,8 @@
 import { MAX_FRAME_BYTES, decodeJobProtocolFrame, encodeFrame } from '@fleet/hostd-protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  RUNNER_ID_PATTERN,
+  RUNNER_TOKEN_PATTERN,
   assertSafeBaseUrl,
   createPullTransport,
   type CredentialUse,
@@ -113,7 +115,7 @@ describe('assertSafeBaseUrl and the pull transport', () => {
     const transport = f.make();
     const iterator = transport.receive()[Symbol.asyncIterator]();
     await iterator.next();
-    for (const jobId of ['a/b', '..', '.', 'a%2Fb', 'a\\b', 'a\nb', 'x'.repeat(129), '', 5, undefined, '-a']) {
+    for (const jobId of ['a/b', '..', '.', 'a%2Fb', 'a\\b', 'a\nb', 'x'.repeat(129), '', 5, undefined, '-a', 'a~b']) {
       expect(() => transport.send({ ...frameLine, jobId })).toThrow('bad-frame');
     }
     await settle();
@@ -130,6 +132,42 @@ describe('assertSafeBaseUrl and the pull transport', () => {
       await settle();
       expect(f.requests.at(-1)?.url).toBe(`${BASE}/runner/v1/jobs/${jobId}/frames`);
     }
+  });
+
+  it('copies the guard patterns exactly (the guard-side test asserts the same literals)', () => {
+    expect(RUNNER_ID_PATTERN.source).toBe('^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$');
+    expect(RUNNER_TOKEN_PATTERN.source).toBe('^[A-Za-z0-9_-]{32,256}$');
+  });
+
+  it.each([
+    [31, false],
+    [32, true],
+    [256, true],
+    [257, false],
+  ])('pull credential token of %i characters: accepted=%s', async (length, accepted) => {
+    const f = fixture(() => reply(401));
+    const transport = f.make({
+      auth: { credentialHeaders: () => ({ authorization: `Bearer ${'a'.repeat(length)}` }) } as unknown as RunnerAuth,
+    });
+    const message = await nextError(transport.receive()[Symbol.asyncIterator]());
+    expect(message).toBe(accepted ? 'http-401' : 'auth-failed');
+    expect(f.requests).toHaveLength(accepted ? 1 : 0);
+  });
+
+  it.each([
+    [31, false],
+    [32, true],
+    [256, true],
+    [257, false],
+  ])('grant token of %i characters: a job post is made=%s', async (length, accepted) => {
+    const jobToken = 'a'.repeat(length);
+    const f = fixture(route(() => reply(200, text([{ ...grantLine, jobToken }])), () => reply(200)));
+    const transport = f.make();
+    const iterator = transport.receive()[Symbol.asyncIterator]();
+    await iterator.next();
+    transport.send(frameLine);
+    await settle();
+    expect(f.requests.filter((request) => request.url.includes('/jobs/'))).toHaveLength(accepted ? 1 : 0);
   });
 
   it('a grant token outside the guard pattern fails before the port is asked and before any post', async () => {
