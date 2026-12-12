@@ -290,17 +290,21 @@ describe('state lock-clear', () => {
       'unreadable-lock',
       'stale-takeover-guard',
     ];
-    it('maps every refusal reason to clear or to a named refusal', () => {
+    it('maps every refusal reason to its exact action', () => {
+      const expected: Record<FileLockRefusalReason, string> = {
+        'live-holder': 'live-holder',
+        'other-host': 'other-host',
+        'no-boot-identity': 'no-boot-identity',
+        'unattributed-legacy': 'clear',
+        'empty-lock': 'clear',
+        'malformed-lock': 'malformed-lock',
+        'unreadable-lock': 'unreadable-lock',
+        'stale-takeover-guard': 'clear',
+      };
       expect(Object.keys(LOCK_CLEAR_REASON_TABLE).sort()).toEqual([...ALL].sort());
       for (const reason of ALL) {
-        const action = LOCK_CLEAR_REASON_TABLE[reason];
-        expect(action === 'clear' || typeof action === 'string').toBe(true);
+        expect(LOCK_CLEAR_REASON_TABLE[reason], reason).toBe(expected[reason]);
       }
-      expect(ALL.filter((reason) => LOCK_CLEAR_REASON_TABLE[reason] === 'clear').sort()).toEqual([
-        'empty-lock',
-        'stale-takeover-guard',
-        'unattributed-legacy',
-      ]);
     });
     it('exposes the judgement the section defines', () => {
       expect(typeof judgeLock).toBe('function');
