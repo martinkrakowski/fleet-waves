@@ -142,6 +142,8 @@ export interface MergeRepoPolicy {
   readonly unattended?: boolean;
   readonly requiredContexts?: readonly string[];
   readonly premergePosterLogin?: string | null;
+  /** F223B-B2: carried, not read by the decider yet; absent means off. */
+  readonly landAdoption?: 'shadow' | 'live';
   readonly updateBranch: boolean;
   readonly updateGraceMinutes?: number;
   readonly macosProcedure?: string | null;
