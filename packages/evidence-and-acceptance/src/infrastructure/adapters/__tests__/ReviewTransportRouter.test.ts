@@ -1,4 +1,19 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+const sdkGenerateCalls = vi.hoisted(() => {
+  const calls: Array<{ baseURL: string; model: string }> = [];
+  return calls;
+});
+
+// The provider library seam: mocking it here lets the router tests observe the
+// wire model `runApi` binds when it builds the real generate call, without any
+// network or SDK.
+vi.mock('../ApiReviewProvider.js', () => ({
+  createSdkApiReviewGenerate: (options: { baseURL: string; model: string }) => {
+    sdkGenerateCalls.push({ baseURL: options.baseURL, model: options.model });
+    return async () => ({ object: { result: 'pass', findings: [] }, readOnly: true });
+  },
+}));
 
 import type { RunIndependentReviewRequest } from '../../../application/ports/out/IndependentReviewPort.out-port.js';
 import type { CliReviewSpawn } from '../CliReviewTransport.adapter.js';
@@ -995,7 +1010,7 @@ describe('ReviewTransportRouter', () => {
         route,
         readHead: async () => API_REQUEST.candidateHeadSha,
         readStatus: async () => '',
-        readDiff: async () => '',
+        readDiff: async () => 'diff --git a/f b/f\n+added line\n',
       };
     }
 
@@ -1049,6 +1064,117 @@ describe('ReviewTransportRouter', () => {
       it('returns the code for a real ReviewTransportError carrying a valid code', () => {
         const error = new ApiReviewConfigProblemError('base-url-not-a-url', 'reviewer-api');
         expect(apiReviewConfigProblemCodeOf(error)).toBe('base-url-not-a-url');
+      });
+    });
+
+    describe('reviewApiModel wiring', () => {
+      const WIRE_MODEL = 'example-wire-provider/wire-model';
+
+      const API_SEAT: ReviewTransportSeat = {
+        id: 'reviewer-api',
+        tool: 'api',
+        // The seat's chain-matching model is its opencode id; the api wire
+        // call targets the distinct reviewApiModel.
+        model: 'example-vendor/review-seat-model',
+        reviewApiModel: WIRE_MODEL,
+        roles: ['reviewer'],
+      };
+
+      const API_CHAINS: ReviewTransportChains = {
+        reviewer: [{ seatId: 'reviewer-api' }],
+      };
+
+      it('selectReviewerSeat exposes reviewApiModel on the selected seat and omits it when absent', () => {
+        const chains = { reviewer: [{ seatId: 's1' }, { seatId: 's2' }] };
+        const seats: ReviewTransportSeat[] = [
+          { id: 's1', tool: 'api', model: 'm', reviewApiModel: WIRE_MODEL, roles: ['reviewer'] },
+          { id: 's2', tool: 'opencode', model: 'm2', roles: ['reviewer'] },
+        ];
+
+        const withField = selectReviewerSeat(seats, chains, 'm');
+        expect(withField.ok).toBe(true);
+        if (withField.ok) {
+          expect(withField.seat.reviewApiModel).toBe(WIRE_MODEL);
+        }
+
+        const withoutField = selectReviewerSeat(
+          [{ id: 's2', tool: 'opencode', model: 'm2', roles: ['reviewer'] }],
+          { reviewer: [{ seatId: 's2' }] },
+          'm2',
+        );
+        expect(withoutField.ok).toBe(true);
+        if (withoutField.ok) {
+          expect(Object.hasOwn(withoutField.seat, 'reviewApiModel')).toBe(false);
+        }
+      });
+
+      it('selectReviewerSeat refuses a seat whose reviewApiModel is not a string', () => {
+        const hostile = {
+          id: 's1',
+          tool: 'api',
+          model: 'm',
+          reviewApiModel: 7,
+          roles: ['reviewer'],
+        } as unknown as ReviewTransportSeat;
+        const outcome = selectReviewerSeat([hostile], { reviewer: [{ seatId: 's1' }] }, 'm');
+        expect(outcome).toMatchObject({ ok: false, code: 'seat-none' });
+      });
+
+      it('an api seat passes reviewApiModel, not the seat model, as the wire model', async () => {
+        sdkGenerateCalls.length = 0;
+        const router = createReviewTransportRouter({
+          seats: [API_SEAT],
+          chains: API_CHAINS,
+          locate: async () => apiLocation({ kind: 'installation', remotePort: 46000, remoteHost: '' }),
+          ocmRunBin: '/bundled/bin/ocm-run',
+          apiBaseURL: 'https://proxy.example.test',
+          apiSchemaEnforcement: 'native-json-schema',
+        });
+
+        // Chain matching runs on the seat's own model, not the wire id; the
+        // generate call the router binds must carry the reviewApiModel.
+        const result = await router({
+          attemptId: 'att-api',
+          candidateHeadSha: 'sha-candidate-head',
+          implementerModel: IMPLEMENTER_SEAT.model,
+          reviewerModel: API_SEAT.model,
+        });
+
+        expect(result.result).toBe('pass');
+        expect(result.readOnlyVerified).toBe(true);
+        expect(sdkGenerateCalls).toEqual([
+          { baseURL: 'https://proxy.example.test', model: WIRE_MODEL },
+        ]);
+      });
+
+      it('an api seat without reviewApiModel keeps using the seat model on the wire', async () => {
+        sdkGenerateCalls.length = 0;
+        const seatNoWireModel: ReviewTransportSeat = {
+          id: 'reviewer-api',
+          tool: 'api',
+          model: 'example-vendor/review-seat-model',
+          roles: ['reviewer'],
+        };
+        const router = createReviewTransportRouter({
+          seats: [seatNoWireModel],
+          chains: API_CHAINS,
+          locate: async () => apiLocation({ kind: 'installation', remotePort: 46000, remoteHost: '' }),
+          ocmRunBin: '/bundled/bin/ocm-run',
+          apiBaseURL: 'https://proxy.example.test',
+          apiSchemaEnforcement: 'native-json-schema',
+        });
+
+        const result = await router({
+          attemptId: 'att-api',
+          candidateHeadSha: 'sha-candidate-head',
+          implementerModel: IMPLEMENTER_SEAT.model,
+          reviewerModel: API_SEAT.model,
+        });
+
+        expect(result.result).toBe('pass');
+        expect(sdkGenerateCalls).toEqual([
+          { baseURL: 'https://proxy.example.test', model: 'example-vendor/review-seat-model' },
+        ]);
       });
     });
   });
