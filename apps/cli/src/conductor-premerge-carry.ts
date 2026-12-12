@@ -165,9 +165,9 @@ export interface PremergeCarryDeps {
   readonly isProxy?: IsProxy;
 }
 
-type GitResult = { readonly exitCode: number | null; readonly stdout: string; readonly clean: boolean };
+export type GitResult = { readonly exitCode: number | null; readonly stdout: string; readonly clean: boolean };
 
-async function runGit(
+export async function runGit(
   gitDir: string,
   args: readonly string[],
   env?: Readonly<Record<string, string>>,
