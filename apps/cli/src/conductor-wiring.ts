@@ -47,7 +47,7 @@ import {
 import { isSameModelFamily, underlyingModelFamily, EvidenceArchiveAdapter } from '@fleet/evidence-and-acceptance';
 
 import { createDryRunFakes } from './conductor-dry-run.js';
-import { ConductorPassOutcomeStore } from './conductor-pass-outcomes.js';
+import { ConductorPassOutcomeStore, passOutcomeStoreOf } from './conductor-pass-outcomes.js';
 import { types } from 'node:util';
 import { newUlid } from './ulid.js';
 import type { FleetCliRuntime } from './composition.js';
@@ -484,7 +484,7 @@ export function buildLiveConductorDriver(
     passTrace,
     passRecorder,
     passMetrics: new PassMetrics(options.stateDir),
-    passOutcomes: new ConductorPassOutcomeStore({ stateDir: options.stateDir }),
+    passOutcomes: passOutcomeStoreOf(options.stateDir),
   };
 }
 

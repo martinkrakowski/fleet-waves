@@ -117,7 +117,7 @@ import {
 } from './conductor-worktree-gc.js';
 import { fileWorktreeGcScheduleStore } from './conductor-worktree-gc-state.js';
 import { buildLiveConductorDriver, buildDryRunConductorDriver, type ConductorDriver, type DryRunStores } from './conductor-wiring.js';
-import { ConductorPassOutcomeStore, sanitizeOutcomeReasonCode, type ConductorPassOutcomeInput } from './conductor-pass-outcomes.js';
+import { ConductorPassOutcomeStore, passOutcomeStoreOf, sanitizeOutcomeReasonCode, type ConductorPassOutcomeInput } from './conductor-pass-outcomes.js';
 import { withFileLock } from './file-store.js';
 import type { CliIo } from './index.js';
 import type { RunnerTunnelPort } from './runner-tunnel.js';
@@ -1604,6 +1604,8 @@ async function runCommand(
     );
     return 2;
   }
+  // True once the current pass has its outcome, so a later throw in the same pass records no second one.
+  let passOutcomeRecorded = false;
   try {
     const driver =
       options.buildDriver !== undefined
@@ -1611,7 +1613,7 @@ async function runCommand(
         : buildLiveConductorDriver(runtime, { ...driverOptionsOf(flags), stateDir: options.stateDir });
     if (driver.policy.enabled !== true) {
       io.stdout(`${JSON.stringify({ outcome: 'refused', reason: 'conductor-disabled' })}\n`);
-      await recordPassOutcome(io, driver.passOutcomes, passOutcomeOf(runtime, nowIsoOf(options), 'failed', 'conductor-disabled'));
+      await recordPassOutcome(io, driver.passOutcomes, passOutcomeOf(runtime, () => nowIsoOf(options), 'failed', 'conductor-disabled'));
       return 1;
     }
     // KF-35: one runner tunnel for the driver's whole lifetime. Opened before
@@ -1723,7 +1725,7 @@ async function runCommand(
       }
       if (raced.outcome === 'failed') {
         io.stderr(`${RUNNER_TUNNEL_FAILED_MESSAGE}\n`);
-        await recordPassOutcome(io, driver.passOutcomes, passOutcomeOf(runtime, nowIsoOf(options), 'failed', 'runner-tunnel-failed'));
+        await recordPassOutcome(io, driver.passOutcomes, passOutcomeOf(runtime, () => nowIsoOf(options), 'failed', 'runner-tunnel-failed'));
         return 1;
       }
       // OT5: start the background exporter once the tunnel is up; it drains
@@ -1763,8 +1765,20 @@ async function runCommand(
         const delay = registeredOrchestratorId === null ? delayMs : pollDelayWhileRegistered(delayMs);
         await baseSleep(delay, signal);
       };
+      // A new pass starts unrecorded: whatever throws after a pass has its outcome (post-record
+      // handling, lease release, tunnel release) must not add a second outcome for it.
+      const trackedDriver: ConductorDriver = {
+        ...driver,
+        pass: {
+          runPass: async (request) => {
+            passOutcomeRecorded = false;
+            return await driver.pass.runPass(request);
+          },
+          releaseLeases: (request) => driver.pass.releaseLeases(request),
+        },
+      };
       return await pollConductorPasses({
-        driver,
+        driver: trackedDriver,
         holderId,
         nowIso: () => nowIsoOf(options),
         sleep: conductorSleep,
@@ -1775,10 +1789,12 @@ async function runCommand(
         heartbeatDuringPass: beatNow,
         nextBeatDelayMs,
         eachPass: async (pass, result, nowIso, timing) => {
+          const passId = 'pass-' + runtime.conductor.newUlid();
           io.stdout(`${JSON.stringify({ pass, ...withSanitizedAdmissionBlockers(result) })}\n`);
           logAdmissionWaits(io, result);
           if (result.outcome === 'refused') {
-            await recordPassOutcome(io, driver.passOutcomes, passOutcomeOf(runtime, nowIso, 'failed', sanitizeOutcomeReasonCode(result.reason)));
+            passOutcomeRecorded = true;
+            await recordPassOutcome(io, driver.passOutcomes, passOutcomeOf(runtime, () => nowIso, 'failed', sanitizeOutcomeReasonCode(result.reason), passId));
             return { stop: true, exitCode: 1 };
           }
           if (result.outcome === 'completed') {
@@ -1806,7 +1822,7 @@ async function runCommand(
             }
           }
           await recordPassTrace(io, driver.passTrace, {
-            passId: 'pass-' + runtime.conductor.newUlid(),
+            passId,
             nowIso,
             holderId,
             halted: result.halted,
@@ -1818,8 +1834,9 @@ async function runCommand(
           await recordPassOutcome(
             io,
             driver.passOutcomes,
-            passOutcomeOf(runtime, nowIso, 'ok', result.halted ? 'halted' : 'completed'),
+            passOutcomeOf(runtime, () => nowIso, 'ok', result.halted ? 'halted' : 'completed', passId),
           );
+          passOutcomeRecorded = true;
           if (timing !== null && timing !== undefined) {
             await driver.passMetrics?.record(timing);
           }
@@ -1858,11 +1875,13 @@ async function runCommand(
       }
     }
   } catch (error: unknown) {
-    await recordPassOutcome(
-      io,
-      new ConductorPassOutcomeStore({ stateDir: options.stateDir }),
-      passOutcomeOf(runtime, nowIsoOf(options), 'failed', 'run-threw'),
-    );
+    if (!passOutcomeRecorded) {
+      await recordPassOutcome(
+        io,
+        passOutcomeStoreOf(options.stateDir),
+        passOutcomeOf(runtime, () => nowIsoOf(options), 'failed', 'run-threw'),
+      );
+    }
     throw error;
   }
 }
@@ -1980,11 +1999,12 @@ interface PollPassOutcome {
  */
 function passOutcomeOf(
   runtime: FleetCliRuntime,
-  atIso: string,
+  atIso: () => string,
   outcome: ConductorPassOutcomeInput['outcome'],
   reasonCode: string,
-): ConductorPassOutcomeInput {
-  return { passId: 'pass-' + runtime.conductor.newUlid(), atIso, outcome, reasonCode };
+  passId?: string,
+): () => ConductorPassOutcomeInput {
+  return () => ({ passId: passId ?? 'pass-' + runtime.conductor.newUlid(), atIso: atIso(), outcome, reasonCode });
 }
 
 /**
@@ -2002,8 +2022,8 @@ async function recordUsageErrorOutcome(
   }
   await recordPassOutcome(
     io,
-    new ConductorPassOutcomeStore({ stateDir: options.stateDir }),
-    passOutcomeOf(runtime, nowIsoOf(options), 'failed', 'usage-error'),
+    passOutcomeStoreOf(options.stateDir),
+    passOutcomeOf(runtime, () => nowIsoOf(options), 'failed', 'usage-error'),
   );
 }
 
@@ -2014,13 +2034,13 @@ async function recordUsageErrorOutcome(
 async function recordPassOutcome(
   io: CliIo,
   store: Pick<ConductorPassOutcomeStore, 'append'> | undefined,
-  input: ConductorPassOutcomeInput,
+  input: () => ConductorPassOutcomeInput,
 ): Promise<void> {
   if (store === undefined) {
     return;
   }
   try {
-    const result = await store.append(input);
+    const result = await store.append(input());
     if (result.outcome === 'not-recorded') {
       io.stderr(`conductor run: pass outcome not recorded (${result.reason})\n`);
     }

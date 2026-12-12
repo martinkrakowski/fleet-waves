@@ -519,6 +519,14 @@ function receiptCandidateOf(
     run.result === 'unknown' && run.unknownReason !== undefined
       ? { unknownReason: run.unknownReason }
       : {};
+  // APIRV1a: the transport that produced the review, and the typed api
+  // failure when it fell back; keys are omitted when absent so stored
+  // receipts stay identical.
+  const transportFields: Partial<ReviewReceiptRecord> = {
+    ...(run.transport !== undefined ? { transport: run.transport } : {}),
+    ...(run.fallbackFrom !== undefined ? { fallbackFrom: run.fallbackFrom } : {}),
+    ...(run.fallbackCode !== undefined ? { fallbackCode: run.fallbackCode } : {}),
+  };
   const receiptId =
     request.requestId !== undefined
       ? 'rr-' + request.assessmentId + '-' + request.candidateHeadSha.slice(0, 8) + '-' + request.requestId
@@ -551,6 +559,7 @@ function receiptCandidateOf(
     ...requestIdFields,
     ...subjectFields,
     ...unknownReasonFields,
+    ...transportFields,
   };
 }
 

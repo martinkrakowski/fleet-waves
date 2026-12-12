@@ -153,7 +153,7 @@ export function readPassOutcomeRing(parsed: unknown): RingRead {
   if (types.isProxy(parsed)) {
     return { ok: false, reason: 'store-unreadable' };
   }
-  const dense = readBoundedDenseArray(parsed, MAX_PASS_OUTCOMES_BYTES);
+  const dense = readBoundedDenseArray(parsed, CONDUCTOR_PASS_OUTCOMES_RING_LENGTH);
   if (dense === null) {
     return { ok: false, reason: 'store-unreadable' };
   }
@@ -290,4 +290,9 @@ export class ConductorPassOutcomeStore {
     }
     return join(stateDir, fileName ?? DEFAULT_FILE_NAME);
   }
+}
+
+/** The one place a store for the state directory is built. */
+export function passOutcomeStoreOf(stateDir: string | undefined): ConductorPassOutcomeStore {
+  return new ConductorPassOutcomeStore({ stateDir });
 }

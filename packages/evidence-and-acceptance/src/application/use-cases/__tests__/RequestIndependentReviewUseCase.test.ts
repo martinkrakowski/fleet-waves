@@ -1196,3 +1196,74 @@ describe('brief-verify and the brief subject', () => {
     }
   });
 });
+
+describe('RequestIndependentReview transport provenance (APIRV1a)', () => {
+  const request: RequestIndependentReviewRequest = {
+    assessmentId: 'asm-1',
+    projectId: 'proj-1',
+    attemptId: 'att-1',
+    candidateHeadSha: HEAD1,
+    policyRevision: 'pol-1',
+    implementerModel: 'anthropic/claude-3-5-sonnet',
+    reviewerModel: 'openai/gpt-4o',
+  };
+
+  function reviewerAnswering(extra: Record<string, unknown>): StubReviewer {
+    const reviewer = new StubReviewer();
+    reviewer.runIndependentReview = async (call) => {
+      reviewer.calls.push(call);
+      return {
+        outcome: 'completed',
+        readOnlyVerified: true,
+        result: 'pass',
+        findings: [],
+        rawOutput: 'clean review',
+        completedAtIso: '2026-12-12T00:00:00.000Z',
+        ...extra,
+      } as RunIndependentReviewResult;
+    };
+    return reviewer;
+  }
+
+  async function review(extra: Record<string, unknown>) {
+    const repo = new InMemoryAssessmentRepo([sampleRecord()]);
+    const useCase = new RequestIndependentReviewUseCase({
+      repo,
+      reviewer: reviewerAnswering(extra),
+      archive: new StubArchive(),
+    });
+    const result = await useCase.requestIndependentReview(request);
+    if (result.outcome !== 'reviewed') {
+      throw new Error('expected a recorded review');
+    }
+    const stored = await repo.findAssessmentById('asm-1');
+    return { receipt: result.receipt, stored: stored?.reviewReceipts[0] };
+  }
+
+  it('stores the api transport on the saved receipt without fallback keys', async () => {
+    const { receipt, stored } = await review({ transport: 'api' });
+    expect(receipt.transport).toBe('api');
+    expect(stored?.transport).toBe('api');
+    expect('fallbackFrom' in (stored ?? {})).toBe(false);
+    expect('fallbackCode' in (stored ?? {})).toBe(false);
+  });
+
+  it('stores a fell-back opencode review with its fallback source and code', async () => {
+    const { receipt, stored } = await review({
+      transport: 'opencode',
+      fallbackFrom: 'api',
+      fallbackCode: 'seat-busy',
+    });
+    expect(receipt.transport).toBe('opencode');
+    expect(stored?.fallbackFrom).toBe('api');
+    expect(stored?.fallbackCode).toBe('seat-busy');
+  });
+
+  it('a result with no transport leaves all three keys off the saved receipt', async () => {
+    const { stored } = await review({});
+    expect(stored).toBeDefined();
+    expect('transport' in (stored ?? {})).toBe(false);
+    expect('fallbackFrom' in (stored ?? {})).toBe(false);
+    expect('fallbackCode' in (stored ?? {})).toBe(false);
+  });
+});

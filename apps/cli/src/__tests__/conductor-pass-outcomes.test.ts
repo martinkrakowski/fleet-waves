@@ -6,7 +6,7 @@
  * and a read-only store never writes.
  */
 
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { types } from 'node:util';
@@ -113,6 +113,7 @@ interface FakeLiveOptions {
   readonly throwOnPass?: string;
   readonly passOutcomes?: Pick<ConductorPassOutcomeStore, 'append'> | null;
   readonly passTrace?: Pick<ConductorPassTracePort, 'append'>;
+  readonly throwOnRelease?: string;
 }
 
 /** A live-shaped driver with scripted passes; `passOutcomes: null` omits the store seam. */
@@ -134,7 +135,12 @@ function fakeLive(dir: string, options: FakeLiveOptions = {}): ConductorDriver {
         }
         return scripted;
       },
-      releaseLeases: async () => ({ released: 0 }),
+      releaseLeases: async () => {
+        if (options.throwOnRelease !== undefined) {
+          throw new Error(options.throwOnRelease);
+        }
+        return { released: 0 };
+      },
     },
     start: null,
     policy: resolveConductorPolicy(options.enabled === false ? undefined : { conductor: { enabled: true } }),
@@ -220,9 +226,12 @@ describe('ConductorPassOutcomeStore (F281c1)', () => {
       ],
     });
 
-    for (let index = 0; index < CONDUCTOR_PASS_OUTCOMES_RING_LENGTH + 1; index += 1) {
-      await store.append(validInput({ passId: `pass-r${index}` }));
-    }
+    // Seed a full ring in one write (r0..r63), so rotation needs a single append, not 65 locked writes.
+    writeFileSync(
+      join(dir, FILE),
+      JSON.stringify(Array.from({ length: CONDUCTOR_PASS_OUTCOMES_RING_LENGTH }, (_, index) => validRecord(`pass-r${index}`))),
+    );
+    await store.append(validInput({ passId: `pass-r${CONDUCTOR_PASS_OUTCOMES_RING_LENGTH}` }));
     const rotated = await store.list();
     if (rotated.outcome !== 'listed') {
       throw new Error('expected a listed ring');
@@ -311,6 +320,19 @@ describe('ConductorPassOutcomeStore (F281c1)', () => {
       });
       expect(treeOf(dir), testCase.name).toEqual(before);
     }
+  });
+
+  it('a ring file holding more than the ring length fails closed without modifying bytes', async () => {
+    const dir = tempDir();
+    const records = Array.from({ length: CONDUCTOR_PASS_OUTCOMES_RING_LENGTH + 1 }, (_, index) =>
+      validRecord(`pass-${index}`),
+    );
+    writeFileSync(join(dir, FILE), JSON.stringify(records));
+    const before = treeOf(dir);
+    const store = new ConductorPassOutcomeStore({ stateDir: dir });
+    expect(await store.list()).toEqual({ outcome: 'unreadable', reason: 'store-unreadable' });
+    expect(await store.append(validInput())).toEqual({ outcome: 'not-recorded', reason: 'store-unreadable' });
+    expect(treeOf(dir)).toEqual(before);
   });
 
   it('unknown schemaVersion fails closed without overwriting', async () => {
@@ -411,6 +433,21 @@ describe('ConductorPassOutcomeStore (F281c1)', () => {
     });
   });
 
+  it('a state directory without write permission returns write-failed and leaves the bytes alone', async () => {
+    const dir = tempDir();
+    chmodSync(dir, 0o500);
+    try {
+      const before = treeOf(dir);
+      expect(await new ConductorPassOutcomeStore({ stateDir: dir }).append(validInput())).toEqual({
+        outcome: 'not-recorded',
+        reason: 'write-failed',
+      });
+      expect(treeOf(dir)).toEqual(before);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+  });
+
   it('refuses an unsafe or colliding fileName', () => {
     expect(() => new ConductorPassOutcomeStore({ stateDir: '/tmp', fileName: '..' })).toThrow();
     expect(() => new ConductorPassOutcomeStore({ stateDir: '/tmp', fileName: 'a/b.json' })).toThrow();
@@ -508,6 +545,22 @@ describe('conductor run --live pass outcomes (F281c1)', () => {
     expect(result.code).toBe(1);
     expect(result.stderr.join('\n')).toContain('boom');
     expect(readOutcomesFile(dir)).toMatchObject([{ outcome: 'failed', reasonCode: 'run-threw' }]);
+  });
+
+  it('a throw after the ok outcome is recorded leaves exactly one outcome and still surfaces', async () => {
+    const dir = tempDir();
+    const result = await runConductor(runtimeOf(dir), ['run', '--live', '--once'], {
+      stateDir: dir,
+      buildDriver: () =>
+        fakeLive(dir, {
+          passes: [completedPass()],
+          throwOnRelease: 'post-record-boom',
+        }),
+    });
+    expect(result.code).toBe(1);
+    expect(result.stderr.join('\n')).toContain('post-record-boom');
+    expect(readOutcomesFile(dir)).toMatchObject([{ outcome: 'ok', reasonCode: 'completed' }]);
+    expect(readOutcomesFile(dir)).toHaveLength(1);
   });
 
   it('the 2026-12-11 pattern: pass traces may exist while failed passes are recorded as failed', async () => {
