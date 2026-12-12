@@ -62,6 +62,7 @@ export interface AdoptedCarryResult {
 
 const EVIDENCE_BUDGET_MS = 60_000;
 const SHA_40 = /^[0-9a-f]{40}$/;
+const PORT_REFUSAL_CODES: ReadonlySet<string> = new Set(['bad-digest', 'bad-sha', 'bad-base', 'no-mirror']);
 /** A fixed label for the qualifier's required attempt field; adopted pull requests have no attempt and none is recorded. */
 const QUALIFIER_ATTEMPT_LABEL = 'adopted-landing';
 
@@ -181,7 +182,9 @@ async function readEvidence(
       return { code: 'evidence-error' };
     }
     if (answer.ok !== true) {
-      return { code: answer.code };
+      // Only the four known port refusals pass through; anything else is an unreadable answer.
+      const code: unknown = (answer as { readonly code?: unknown }).code;
+      return { code: typeof code === 'string' && PORT_REFUSAL_CODES.has(code) ? code : 'evidence-error' };
     }
     return answer;
   } catch {

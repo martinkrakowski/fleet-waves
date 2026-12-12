@@ -208,7 +208,7 @@ describe('gatherAdoptedPremergeCarry', () => {
 
   it.each([
     ['not-a-merge-commit', clean(REVIEWED, { newHeadParents: [REVIEWED] }), 'ineligible'],
-    ['second-parent-not-on-base', clean(REVIEWED, { secondParentOnBase: false }), 'ineligible'],
+    ['second-parent-not-on-base', clean(REVIEWED, { secondParentOnBase: false }), 'unknown'],
     ['conflict-resolved', clean(REVIEWED, { newHeadTreeSha: '8'.repeat(40) }), 'ineligible'],
     ['lane-authored-change', clean(REVIEWED, { prChangedPaths: ['src/a.ts', 'src/b.ts'] }), 'ineligible'],
     ['too-many-paths', clean(REVIEWED, { prChangedPaths: Array.from({ length: 5001 }, (_, i) => `f${i}`) }), 'ineligible'],
@@ -219,6 +219,16 @@ describe('gatherAdoptedPremergeCarry', () => {
     const out = await gatherAdoptedPremergeCarry(rig({ answers: { [`${REVIEWED}>${H1}`]: evidence } }).deps, request());
     expect(out.reason).toBe(reason);
     expect(out.fact.status).toBe(kind);
+  });
+
+  it('passes through only the four known port refusal codes: a missing, non-string or unlisted code is an unreadable answer (unknown)', async () => {
+    for (const bad of [undefined, 7, null, {}, 'surprise', 'conflict-resolved', 'ci-red', 'not-a-merge-commit']) {
+      const answers = { [`*>${H1}`]: { ok: false, reason: 'refused', code: bad } as unknown as ReceiptCarryEvidenceResult };
+      const out = await gatherAdoptedPremergeCarry(rig({ answers }).deps, request());
+      expect(out).toMatchObject({ fact: { status: 'unknown' }, reason: 'evidence-error' });
+    }
+    const missing = { [`*>${H1}`]: { ok: false, reason: 'refused' } as unknown as ReceiptCarryEvidenceResult };
+    expect((await gatherAdoptedPremergeCarry(rig({ answers: missing }).deps, request())).fact.status).toBe('unknown');
   });
 
   it('keeps a first parent that is not the reviewed head as ineligible once the walk ends', async () => {
@@ -236,6 +246,15 @@ describe('gatherAdoptedPremergeCarry', () => {
     expect((await gatherAdoptedPremergeCarry(rig({ answers: { [`*>${H1}`]: 'throw' } }).deps, request())).fact.status).toBe('unknown');
     const nullParents = { [`*>${H1}`]: clean(REVIEWED, { newHeadParents: null }) };
     expect((await gatherAdoptedPremergeCarry(rig({ answers: nullParents }).deps, request())).fact.status).toBe('unknown');
+  });
+
+  it('treats a base ref that lacks the second parent as unknown, never a definitive refusal, at any link', async () => {
+    const answers = {
+      [`*>${H2}`]: clean(H1),
+      [`*>${H1}`]: clean(REVIEWED, { secondParentOnBase: false }),
+    };
+    const out = await gatherAdoptedPremergeCarry(rig({ answers }).deps, request({ entry: entry({ headOid: H2 }) }));
+    expect(out).toMatchObject({ fact: { status: 'unknown' }, reason: 'second-parent-not-on-base' });
   });
 
   it('never carries from a stale mirror that cannot say whether the second parent is on the base', async () => {

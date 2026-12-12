@@ -63,7 +63,7 @@ describe('readAdoptedCarry', () => {
 describe('adoptedCarryFactKindOf', () => {
   it('maps transient, port and unreadable reasons to unknown', () => {
     for (const reason of [
-      'unknown-evidence', 'invalid-input', 'ci-not-ready', 'bad-digest', 'bad-sha', 'bad-base', 'no-mirror',
+      'unknown-evidence', 'invalid-input', 'ci-not-ready', 'bad-digest', 'bad-sha', 'bad-base', 'no-mirror', 'second-parent-not-on-base',
       'evidence-error', 'ci-error', 'record-unreadable', 'record-mismatch', 'not-configured', 'deadline',
     ]) {
       expect(adoptedCarryFactKindOf(reason)).toBe('unknown');
@@ -72,7 +72,7 @@ describe('adoptedCarryFactKindOf', () => {
 
   it('maps every definitive refusal, and any unlisted code, to ineligible', () => {
     for (const reason of [
-      'not-a-merge-commit', 'first-parent-not-reviewed-head', 'second-parent-not-on-base', 'conflict-resolved',
+      'not-a-merge-commit', 'first-parent-not-reviewed-head', 'conflict-resolved',
       'lane-authored-change', 'ci-red', 'too-many-paths', 'chain-too-long', 'review-stale', 'something-new',
     ]) {
       expect(adoptedCarryFactKindOf(reason)).toBe('ineligible');

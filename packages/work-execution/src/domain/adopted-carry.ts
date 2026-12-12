@@ -84,13 +84,16 @@ export function readAdoptedCarry(input: unknown, isProxy: IsProxy): AdoptedCarry
 
 /**
  * Refusals that mean "not known yet" (the pass waits): the evidence is
- * missing, unreadable or refused by the port. Everything else is a definitive
- * no. Unlisted codes are definitive, so a new refusal parks rather than waits
- * forever.
+ * missing, unreadable or refused by the port. Everything else the QUALIFIER
+ * returns is a definitive no, so a new qualifier refusal parks rather than
+ * waits forever. Port codes never reach this default: the gatherer passes only
+ * the four known port codes through and maps any other to `evidence-error`.
  */
 const UNKNOWN_REASONS: ReadonlySet<string> = new Set([
   'unknown-evidence', 'invalid-input', 'ci-not-ready',
   'bad-digest', 'bad-sha', 'bad-base', 'no-mirror',
+  // A mirror that lacks the second parent may only be stale, so this never parks on its own.
+  'second-parent-not-on-base',
   'evidence-error', 'ci-error', 'record-unreadable', 'record-mismatch', 'not-configured', 'deadline',
 ]);
 

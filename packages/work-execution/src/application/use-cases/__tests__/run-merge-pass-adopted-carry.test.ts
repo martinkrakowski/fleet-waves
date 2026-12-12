@@ -55,7 +55,7 @@ const halt: ConductorHaltPort = {
 
 interface Spies { writes: number; notifies: number; evidenceCalls: number }
 
-function harness(options: { readonly runId?: string | null; readonly landAdoption?: 'off' | 'shadow' | 'live'; readonly refuse?: boolean }) {
+function harness(options: { readonly runId?: string | null; readonly landAdoption?: 'off' | 'shadow' | 'live'; readonly refuse?: boolean; readonly clean?: boolean }) {
   const spies: Spies = { writes: 0, notifies: 0, evidenceCalls: 0 };
   const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   let ulid = 0;
@@ -81,11 +81,15 @@ function harness(options: { readonly runId?: string | null; readonly landAdoptio
         async readCarryEvidence() {
           spies.evidenceCalls += 1;
           // The head is a merge commit whose first parent is not the reviewed head and has one parent: a definitive refusal.
+          if (options.clean === true) {
+            return { ok: true, newHeadParents: [REVIEWED, '9'.repeat(40)], secondParentOnBase: true, mainRangeBaseSha: REVIEWED, automaticMergeTreeSha: HEAD, newHeadTreeSha: HEAD, prChangedPaths: ['src/a.ts'] };
+          }
           return options.refuse === false
             ? { ok: false, reason: 'refused', code: 'no-mirror' }
             : { ok: true, newHeadParents: [REVIEWED], secondParentOnBase: true, mainRangeBaseSha: REVIEWED, automaticMergeTreeSha: HEAD, newHeadTreeSha: HEAD, prChangedPaths: ['src/a.ts'] };
         },
       },
+      ciState: { async readHeadCiState(request: { headSha: string }) { return { headSha: request.headSha, state: 'passed', reason: 'read' }; } },
       adoptionRepositoryDigest: () => KEY_DIGEST,
     },
   } as unknown as RunMergePassDependencies;
@@ -111,6 +115,26 @@ describe('RunMergePassUseCase adopted carry', () => {
     expect(result.entries[0]?.reasonCode).toBe('would-park');
     const rows = await h.journal.listForKey(result.entries[0]?.journalKey as string);
     expect(rows.some((row) => row.kind === 'result' && row.detail === 'not-a-merge-commit')).toBe(true);
+  });
+
+  it('takes the same would-park path when landAdoption is live', async () => {
+    const h = harness({ landAdoption: 'live' });
+    const result = await h.useCase.runMergePass(h.request);
+    expect(h.spies.writes).toBe(0);
+    expect(h.spies.notifies).toBe(0);
+    expect(result.entries[0]?.reasonCode).toBe('would-park');
+  });
+
+  it('an eligible adopted carry writes nothing and notifies nothing (live policy: deferred)', async () => {
+    for (const landAdoption of ['shadow', 'live'] as const) {
+      const h = harness({ landAdoption, clean: true });
+      const result = await h.useCase.runMergePass(h.request);
+      expect(h.spies.evidenceCalls).toBeGreaterThan(0);
+      expect(h.spies.writes).toBe(0);
+      expect(h.spies.notifies).toBe(0);
+      expect(result.entries.map((row) => row.decision)).toEqual(['live-deferred']);
+      expect(result.entries[0]?.reasonCode).toBe('premerge-carry');
+    }
   });
 
   it('keeps the legacy behaviour when landAdoption is off or absent: no evidence read', async () => {

@@ -460,11 +460,15 @@ function leavesQueueOnly(decision: MergeStepDecision): boolean {
 export class RunMergePassUseCase implements RunMergePassPort {
   /** F223B6: the adopted carry's refusal code per entry this pass; journal detail only. */
   private readonly adoptedCarryReasons = new Map<string, string>();
+  /** F223B6: the entries this pass found adopted; only these may take the would-park hook. */
+  private readonly adoptedEntryIds = new Set<string>();
 
   constructor(private readonly deps: RunMergePassDependencies) {}
 
   async runMergePass(request: RunMergePassRequest): Promise<RunMergePassResult> {
     // The pass never throws on runtime input: any escape is a typed refusal.
+    this.adoptedCarryReasons.clear();
+    this.adoptedEntryIds.clear();
     try {
       const scoped = scopeJournalForPass(this.deps.journal, this.deps.isProxy);
       if (scoped === this.deps.journal) {
@@ -1258,6 +1262,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
     entry: MergeQueueEntryRecord,
   ): Promise<MergeStepFacts['premergeCarry']> {
     this.adoptedCarryReasons.delete(entry.entryId);
+    this.adoptedEntryIds.delete(entry.entryId);
     const mode = request.policy.landAdoption;
     if (this.deps.adoptedCarry === undefined || entry.runId !== null || (mode !== 'shadow' && mode !== 'live')) {
       return { status: 'unknown' };
@@ -1276,6 +1281,9 @@ export class RunMergePassUseCase implements RunMergePassPort {
     if (gathered.reason !== null) {
       this.adoptedCarryReasons.set(entry.entryId, gathered.reason);
     }
+    if (gathered.adopted) {
+      this.adoptedEntryIds.add(entry.entryId);
+    }
     return gathered.fact;
   }
 
@@ -1287,6 +1295,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
   ): Promise<MergePassEntryReport> {
     if (
       entry.runId === null &&
+      this.adoptedEntryIds.has(entry.entryId) &&
       decision.reason === 'premerge' &&
       (request.policy.landAdoption === 'shadow' || request.policy.landAdoption === 'live')
     ) {
