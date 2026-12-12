@@ -257,6 +257,9 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
         throw error;
       }
     },
+    headroom() {
+      return Math.max(0, options.maxQueued - queue.length);
+    },
     send(frame) {
       assertUsable();
       if (queue.length >= options.maxQueued) throw new Error('queue-full');

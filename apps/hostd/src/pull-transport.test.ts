@@ -279,6 +279,16 @@ describe('assertSafeBaseUrl and the pull transport', () => {
     expect(() => transport.send(result)).toThrow('transport-closed');
   });
 
+  it('reports its free queue slots as headroom', async () => {
+    const f = fixture(route(() => reply(200, text([grantLine])), () => new Promise<HttpResponse>(() => undefined) as never));
+    const transport = f.make({ maxQueued: 4 });
+    expect(transport.headroom?.()).toBe(4);
+    await transport.receive()[Symbol.asyncIterator]().next();
+    transport.send(frameLine);
+    expect(transport.headroom?.()).toBe(3);
+    transport.close();
+  });
+
   it('refuses log chunks once occupancy reaches maxQueued - 2 while other frames still fit', async () => {
     const f = fixture(route(() => reply(200, text([grantLine])), () => new Promise<HttpResponse>(() => undefined) as never));
     const transport = f.make({ maxQueued: 4 });

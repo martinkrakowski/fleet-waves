@@ -1080,6 +1080,7 @@ describe('runJobLoop outcome artifact', () => {
         held += 1;
         original(frame);
       };
+      s.h.transport.headroom = () => capacity - held;
       return {
         drain: () => {
           held = 0;
@@ -1103,11 +1104,13 @@ describe('runJobLoop outcome artifact', () => {
       return { s, ends: await s.loop };
     }
 
+    /** A queue just big enough for one maximal artifact plus the outcome and a renewal. */
+    const SMALL_QUEUE = MAX_ARTIFACT_BYTES / MAX_ARTIFACT_CHUNK_BYTES + 2;
     const logChunks = (sent: readonly Record<string, unknown>[]) => sent.filter((frame) => frame['type'] === 'log.chunk');
     const sizeOf = (frame: Record<string, unknown>): number => (frame['data'] as { bytes: number }).bytes;
 
     it('keeps the outcome landing when logs fill the queue and the drain is slower than a tick', async () => {
-      const { s, ends } = await runQueued(MIN_TRANSPORT_QUEUE, (ctx) => {
+      const { s, ends } = await runQueued(SMALL_QUEUE, (ctx) => {
         ctx.log('stdout', new Uint8Array(MAX_LOG_CALL_BYTES).fill(0x61));
         ctx.log('stdout', new Uint8Array(MAX_LOG_CALL_BYTES).fill(0x62));
         for (let i = 0; i < 20; i += 1) ctx.log('stdout', new Uint8Array([0x63]));
@@ -1115,7 +1118,7 @@ describe('runJobLoop outcome artifact', () => {
       expect(ends).toEqual([{ jobId: 'job-1', epoch: 1, end: 'ok', logTruncated: true }]);
       const chunks = logChunks(s.h.sent);
       // Occupancy stops logs at capacity - 2, so the first synchronous call fills it and the rest are dropped.
-      expect(chunks).toHaveLength(MIN_TRANSPORT_QUEUE - 2);
+      expect(chunks).toHaveLength(SMALL_QUEUE - 2);
       let expected = 0;
       for (const frame of chunks) {
         expect(frame['offset']).toBe(expected);
@@ -1126,7 +1129,7 @@ describe('runJobLoop outcome artifact', () => {
 
     it('logs 8 chunks, yields, logs 8 more with the drain still slower: the second batch is dropped and the outcome lands ok', async () => {
       let first = 0;
-      const { s, ends } = await runQueued(MIN_TRANSPORT_QUEUE, (ctx, q) => {
+      const { s, ends } = await runQueued(SMALL_QUEUE, (ctx, q) => {
         ctx.log('stdout', new Uint8Array(MAX_LOG_CALL_BYTES));
         first = q.held();
         ctx.log('stdout', new Uint8Array(MAX_LOG_CALL_BYTES));
@@ -1139,7 +1142,7 @@ describe('runJobLoop outcome artifact', () => {
     });
 
     it('one maximal artifact then logs: the logs are refused, the artifact is whole and the outcome lands ok', async () => {
-      const { s, ends } = await runQueued(MIN_TRANSPORT_QUEUE, (ctx) => {
+      const { s, ends } = await runQueued(SMALL_QUEUE, (ctx) => {
         expect(ctx.artifact('max.bin', new Uint8Array(MAX_ARTIFACT_BYTES))).toBe(true);
         ctx.log('stdout', new Uint8Array(MAX_LOG_CHUNK_BYTES));
       });
@@ -1163,13 +1166,47 @@ describe('runJobLoop outcome artifact', () => {
       expect(outcomesOf(s.h.sent)).toEqual([{ ok: true, result: {} }]);
     });
 
-    it('sizes the minimum transport queue so a maximal artifact still fits', async () => {
-      expect(MIN_TRANSPORT_QUEUE).toBe(MAX_ARTIFACT_BYTES / MAX_ARTIFACT_CHUNK_BYTES + 2);
+    it('derives the minimum transport queue from the caps', () => {
+      expect(MIN_TRANSPORT_QUEUE).toBe(8 + MAX_ARTIFACT_BYTES_PER_JOB / MAX_ARTIFACT_CHUNK_BYTES + 2);
+      expect(MIN_TRANSPORT_QUEUE).toBe(26);
+    });
+
+    it('at the minimum queue, 8 queued log chunks plus a multi-chunk artifact still leave room for the outcome (non-draining)', async () => {
       const { s, ends } = await runQueued(MIN_TRANSPORT_QUEUE, (ctx) => {
-        expect(ctx.artifact('max.bin', new Uint8Array(MAX_ARTIFACT_BYTES))).toBe(true);
+        ctx.log('stdout', new Uint8Array(MAX_LOG_CALL_BYTES).fill(0x61));
+        expect(ctx.artifact('multi.bin', new Uint8Array(MAX_ARTIFACT_BYTES))).toBe(true);
+        expect(ctx.artifact('second.bin', new Uint8Array(MAX_ARTIFACT_BYTES))).toBe(true);
       });
       expect(endsOf(ends)).toEqual(['ok']);
-      expect(named(s.h.sent, 'max.bin')).toHaveLength(MAX_ARTIFACT_BYTES / MAX_ARTIFACT_CHUNK_BYTES);
+      expect(logChunks(s.h.sent)).toHaveLength(8);
+      expect(named(s.h.sent, 'multi.bin')).toHaveLength(8);
+      expect(named(s.h.sent, 'second.bin')).toHaveLength(8);
+      expect(outcomesOf(s.h.sent)).toEqual([{ ok: true, result: {} }]);
+    });
+
+    it('at the minimum queue, two maximal artifacts then logs end ok with the outcome landed (non-draining)', async () => {
+      const { s, ends } = await runQueued(MIN_TRANSPORT_QUEUE, (ctx) => {
+        expect(ctx.artifact('a.bin', new Uint8Array(MAX_ARTIFACT_BYTES))).toBe(true);
+        expect(ctx.artifact('b.bin', new Uint8Array(MAX_ARTIFACT_BYTES))).toBe(true);
+        ctx.log('stdout', new Uint8Array(MAX_LOG_CALL_BYTES));
+      });
+      expect(ends[0]?.end).toBe('ok');
+      expect(named(s.h.sent, 'a.bin')).toHaveLength(8);
+      expect(named(s.h.sent, 'b.bin')).toHaveLength(8);
+      expect(outcomesOf(s.h.sent)).toEqual([{ ok: true, result: {} }]);
+    });
+
+    it('refuses an artifact the queue has no room for (frames plus 2): the lease is degraded, never transport-failed', async () => {
+      const results: boolean[] = [];
+      const { s, ends } = await runQueued(12, (ctx) => {
+        results.push(ctx.artifact('a.bin', new Uint8Array(MAX_ARTIFACT_BYTES)));
+        results.push(ctx.artifact('b.bin', new Uint8Array(MAX_ARTIFACT_BYTES)));
+        results.push(ctx.artifact('small.bin', new Uint8Array(1)));
+      });
+      expect(results).toEqual([true, false, true]);
+      expect(endsOf(ends)).toEqual(['internal']);
+      expect(named(s.h.sent, 'b.bin')).toHaveLength(0);
+      expect(outcomesOf(s.h.sent)).toEqual([{ ok: false, code: 'internal' }]);
     });
 
     it('ignores non-byte log input, marks the job log-truncated and does not degrade it', async () => {

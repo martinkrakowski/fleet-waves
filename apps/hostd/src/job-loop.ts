@@ -85,13 +85,16 @@ export const MAX_ARTIFACT_BYTES = 8 * MAX_ARTIFACT_CHUNK_BYTES;
 export const MAX_ARTIFACT_BYTES_PER_JOB = 16 * MAX_ARTIFACT_CHUNK_BYTES;
 export const MAX_ARTIFACTS_PER_JOB = 8;
 /**
- * The smallest transport queue the loop is sized for: the frames of one maximal artifact, the outcome
- * artifact, and one lease renewal. The transport must refuse `log.chunk` frames once its occupancy reaches
- * `maxQueued - 2`, so the outcome and a renewal always fit; the loop then drops the log chunk (see
- * `JobEnd.logTruncated`). Wiring must assert `maxQueued >= MIN_TRANSPORT_QUEUE`. Below it a large artifact can
- * end the lease `transport-failed`.
+ * The smallest transport queue the loop is sized for: the log frames one call may leave queued (8), every
+ * artifact frame a job may send (`MAX_ARTIFACT_BYTES_PER_JOB`, 16), the outcome artifact and one lease
+ * renewal: 26. The transport must refuse `log.chunk` frames once its occupancy reaches `maxQueued - 2`, so the
+ * outcome and a renewal always fit; the loop then drops the log chunk (see `JobEnd.logTruncated`). An artifact
+ * is refused (the lease is degraded, never `transport-failed`) when `transport.headroom()` is below its frames
+ * plus 2. Wiring must assert `maxQueued >= MIN_TRANSPORT_QUEUE`; below it a job's frames can still meet a full
+ * queue and end the lease `transport-failed`.
  */
-export const MIN_TRANSPORT_QUEUE = MAX_ARTIFACT_BYTES / MAX_ARTIFACT_CHUNK_BYTES + 2;
+export const MIN_TRANSPORT_QUEUE =
+  MAX_LOG_CALL_BYTES / MAX_LOG_CHUNK_BYTES + MAX_ARTIFACT_BYTES_PER_JOB / MAX_ARTIFACT_CHUNK_BYTES + 2;
 
 type Step =
   | { readonly ok: false }
@@ -331,6 +334,16 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
     return true;
   };
 
+  /** The transport's free queue slots, or unbounded when it reports none (or reports nonsense). */
+  const headroomOf = (): number => {
+    try {
+      const room = transport.headroom?.();
+      return typeof room === 'number' && Number.isFinite(room) ? room : Number.POSITIVE_INFINITY;
+    } catch {
+      return Number.POSITIVE_INFINITY;
+    }
+  };
+
   const sendArtifact = (lease: Lease, name: unknown, bytes: unknown): boolean => {
     const refuse = (): false => {
       lease.degraded = true;
@@ -343,6 +356,8 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
     if (!(bytes instanceof Uint8Array) || bytes.byteLength > MAX_ARTIFACT_BYTES) return refuse();
     if (lease.artifactNames.size >= MAX_ARTIFACTS_PER_JOB) return refuse();
     if (lease.artifactBytes + bytes.byteLength > MAX_ARTIFACT_BYTES_PER_JOB) return refuse();
+    const frames = Math.max(1, Math.ceil(bytes.byteLength / MAX_ARTIFACT_CHUNK_BYTES));
+    if (headroomOf() < frames + 2) return refuse();
     lease.artifactNames.add(name);
     lease.artifactBytes += bytes.byteLength;
     return sendArtifactBytes(lease, name, bytes);
