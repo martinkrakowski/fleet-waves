@@ -30,8 +30,14 @@ const IMPLEMENTER_MODEL = 'example-provider/glm-5.3';
 const REVIEWER_MODEL = 'example-vendor/review-1';
 const CANARY_DIFF = 'CANARY-DIFF-TEXT';
 const CANARY_URL = 'canary-proxy.invalid';
+const CANARY_BRIEF = 'CANARY-BRIEF-TEXT';
+const CANARY_FINDING = 'CANARY-FINDING-SUMMARY';
 
-const OK_RESULT: RunTelemetrySendResult = { dispositions: [], errorKind: null };
+const EXPORTED = { state: 'exported', route: 'collector' } as const;
+
+function exportedResult(spans: readonly TelemetrySpan[]): RunTelemetrySendResult {
+  return { dispositions: spans.map((span) => ({ spanId: span.spanId, disposition: EXPORTED })), errorKind: null };
+}
 
 function policy(overrides: Partial<ResolvedTelemetryPolicy> = {}): ResolvedTelemetryPolicy {
   return {
@@ -62,15 +68,20 @@ function event(overrides: Partial<ApiReviewTelemetryEvent> = {}): ApiReviewTelem
   };
 }
 
-function recordingPort(result: RunTelemetrySendResult | (() => Promise<RunTelemetrySendResult>) = OK_RESULT) {
+function recordingPort(result?: RunTelemetrySendResult | (() => Promise<RunTelemetrySendResult>)) {
   const spans: TelemetrySpan[] = [];
+  let calls = 0;
   const port: RunTelemetryPort = {
     send: async (batch) => {
+      calls += 1;
       spans.push(...batch);
+      if (result === undefined) {
+        return exportedResult(batch);
+      }
       return typeof result === 'function' ? result() : result;
     },
   };
-  return { port, spans };
+  return { port, spans, calls: () => calls };
 }
 
 describe('recordApiReviewSpan', () => {
@@ -119,6 +130,21 @@ describe('recordApiReviewSpan', () => {
     const erroring = recordingPort({ dispositions: [], errorKind: 'network' as never });
     const b = composeTelemetry({ policy: policy(), env: {}, telemetryPort: erroring.port });
     await expect(b.telemetry.recordApiReviewSpan(event())).resolves.toBe('refused');
+  });
+
+  it('a pending disposition is skipped and a rejected one is refused, never sent', async () => {
+    const pending = recordingPort({ dispositions: [{ spanId: 'x', disposition: { state: 'pending' } }], errorKind: null });
+    const a = composeTelemetry({ policy: policy(), env: {}, telemetryPort: pending.port });
+    await expect(a.telemetry.recordApiReviewSpan(event())).resolves.toBe('skipped');
+    const rejected = recordingPort({
+      dispositions: [{ spanId: 'x', disposition: { state: 'rejected', reason: 'invalid' as never } }],
+      errorKind: null,
+    });
+    const b = composeTelemetry({ policy: policy(), env: {}, telemetryPort: rejected.port });
+    await expect(b.telemetry.recordApiReviewSpan(event())).resolves.toBe('refused');
+    const empty = recordingPort({ dispositions: [], errorKind: null });
+    const c = composeTelemetry({ policy: policy(), env: {}, telemetryPort: empty.port });
+    await expect(c.telemetry.recordApiReviewSpan(event())).resolves.toBe('skipped');
   });
 
   it('failed when the port throws or rejects, with no error text', async () => {
@@ -237,7 +263,7 @@ describe('api review through the real runtime', () => {
     const code = await runCli(
       ['evidence', 'request-review', '--json', JSON.stringify({
         assessmentId: ASSESSMENT_ID, projectId: PROJECT_ID, attemptId: ATTEMPT_ID, candidateHeadSha: head,
-        policyRevision: 'policy-1', reviewerModel: REVIEWER_MODEL, requestId: 'req-1', kind: 'code-review',
+        policyRevision: 'policy-1', reviewerModel: REVIEWER_MODEL, requestId: 'req-1', kind: 'code-review', briefText: CANARY_BRIEF,
       })],
       io,
       runtime,
@@ -248,14 +274,23 @@ describe('api review through the real runtime', () => {
   }
 
   it('an api review sends exactly one review span and leaks neither the diff nor the endpoint', async () => {
-    const { port, spans } = recordingPort();
-    const run = await review({ telemetryPort: port });
-    expect(run).toMatchObject({ code: 0, outcome: 'reviewed', result: 'pass' });
+    const { port, spans, calls } = recordingPort();
+    const run = await review({
+      telemetryPort: port,
+      generate: async () => ({
+        object: { result: 'fail', findings: [{ severity: 'major', summary: CANARY_FINDING, filePath: null, line: null }] },
+        readOnly: true,
+      }),
+    });
+    expect(run).toMatchObject({ code: 0, outcome: 'reviewed', result: 'fail' });
+    expect(calls()).toBe(1);
     expect(spans).toHaveLength(1);
     expect(spans[0]!.attributes).toMatchObject({ 'fleet.seat.tool': 'api', 'fleet.outcome': 'ok' });
     const text = JSON.stringify(spans[0]);
     expect(text).not.toContain(CANARY_DIFF);
     expect(text).not.toContain(CANARY_URL);
+    expect(text).not.toContain(CANARY_BRIEF);
+    expect(text).not.toContain(CANARY_FINDING);
   });
 
   it('a sender that throws or never answers leaves the review and the exit code unchanged', async () => {

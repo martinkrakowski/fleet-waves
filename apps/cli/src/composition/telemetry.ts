@@ -52,7 +52,7 @@ export interface ComposeTelemetryOptions {
 
 /**
  * What became of one api review span, as a closed word: `sent` (the port took
- * it), `skipped` (no usable salt, or telemetry is off), `refused` (the span
+ * it), `skipped` (no usable salt, telemetry off, or the span stayed pending), `refused` (the span
  * could not be built from the event, or the port refused it) or `failed` (the
  * port threw, rejected or did not answer in time). Never an error text.
  */
@@ -560,9 +560,13 @@ export function composeTelemetry({ stateDir, policy, env, telemetryPort: injecte
         if (sent === 'timeout') {
           return 'failed';
         }
-        return sent.errorKind === null && sent.dispositions.every((d) => !String(d.disposition).startsWith('rejected'))
+        if (sent.errorKind !== null || sent.dispositions.some((d) => d.disposition.state === 'rejected')) {
+          return 'refused';
+        }
+        // Only an exported span counts as sent; pending (no endpoint, no-op port) is not delivery.
+        return sent.dispositions.length > 0 && sent.dispositions.every((d) => d.disposition.state === 'exported')
           ? 'sent'
-          : 'refused';
+          : 'skipped';
       } finally {
         clearTimeout(timer);
       }

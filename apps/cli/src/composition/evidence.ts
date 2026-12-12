@@ -140,8 +140,8 @@ export function composeEvidence(input: ComposeEvidenceInput) {
         ...(options?.reviewSpawn !== undefined ? { ocmSpawn: options.reviewSpawn } : {}),
         ...(options?.reviewApiGenerate !== undefined ? { apiGenerate: options.reviewApiGenerate } : {}),
         // Fire-and-forget by the transport; the optional call is a no-op until telemetry is composed.
-        onApiReviewTelemetry: (event) => {
-          void reviewTelemetryRef?.onApiReviewTelemetry?.(event);
+        onApiReviewTelemetry: async (event) => {
+          await reviewTelemetryRef?.onApiReviewTelemetry?.(event);
         },
         onApiUsage: async (event) => {
           try {
