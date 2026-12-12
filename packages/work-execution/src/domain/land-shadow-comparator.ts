@@ -185,11 +185,14 @@ function emptyCounts(): Record<LandShadowClass, number> {
   return Object.fromEntries(LAND_SHADOW_CLASSES.map((c) => [c, 0])) as Record<LandShadowClass, number>;
 }
 
-/** Group valid rows by key, counting invalid ones. Identical rows collapse; differing rows stay as a group. */
+/**
+ * Group valid rows by key, counting invalid ones. Rows that `combine` merges collapse into one
+ * (deterministically, so row order never changes the result); the rest stay as a conflicting group.
+ */
 function group<T extends { pr: number; oldHead: string; newHead: string }>(
   list: readonly unknown[],
   read: (raw: unknown) => T | null,
-  sameRow: (a: T, b: T) => boolean,
+  combine: (a: T, b: T) => T | null,
 ): { groups: Map<string, T[]>; invalid: number } {
   const groups = new Map<string, T[]>();
   let invalid = 0;
@@ -197,18 +200,38 @@ function group<T extends { pr: number; oldHead: string; newHead: string }>(
     const row = read(raw);
     if (row === null) {
       invalid += 1;
-      continue;
-    }
-    const key = keyOf(row.pr, row.oldHead, row.newHead);
-    const existing = groups.get(key);
-    if (existing === undefined) {
-      groups.set(key, [row]);
-    } else if (!existing.some((e) => sameRow(e, row))) {
-      existing.push(row);
+    } else {
+      addRow(groups, row, combine);
     }
   }
   return { groups, invalid };
 }
+
+function addRow<T extends { pr: number; oldHead: string; newHead: string }>(
+  groups: Map<string, T[]>,
+  row: T,
+  combine: (a: T, b: T) => T | null,
+): void {
+  const key = keyOf(row.pr, row.oldHead, row.newHead);
+  const existing = groups.get(key);
+  if (existing === undefined) {
+    groups.set(key, [row]);
+    return;
+  }
+  for (let i = 0; i < existing.length; i += 1) {
+    const merged = combine(existing[i] as T, row);
+    if (merged !== null) {
+      existing[i] = merged;
+      return;
+    }
+  }
+  existing.push(row);
+}
+
+/** Identical landing rows collapse. */
+const combineLanding = (a: Landing, b: Landing): Landing | null => (a.verdict === b.verdict && a.reason === b.reason ? a : null);
+/** Same-verdict shell rows collapse to the EARLIEST timestamp, whatever the row order. */
+const combineShell = (a: Shell, b: Shell): Shell | null => (a.carried === b.carried ? (b.atMs < a.atMs ? b : a) : null);
 
 export function compareLandShadow(input: unknown): LandShadowReport {
   try {
@@ -228,100 +251,142 @@ export function compareLandShadow(input: unknown): LandShadowReport {
   }
 }
 
+interface Tally {
+  readonly counts: Record<LandShadowClass, number>;
+  readonly reasonCounts: Record<LandShadowReason, number>;
+  readonly unsafeKeys: string[];
+  readonly consumedShell: Set<string>;
+  readonly barPrs: Set<number>;
+  minAt: number;
+  maxAt: number;
+  pairs: number;
+}
+
+function markUnsafe(t: Tally, key: string, cls: 'unsafe-disagree' | 'unpaired-landing-carry' | null): void {
+  if (cls !== null) {
+    t.counts[cls] += 1;
+  }
+  t.unsafeKeys.push(key);
+}
+
+/** Shell group keys by "pr:newHead", so a landing row with another old head can be found. */
+function indexShellByNewHead(shell: Map<string, Shell[]>): Map<string, string[]> {
+  const index = new Map<string, string[]>();
+  for (const [key, rows] of shell) {
+    const first = rows[0] as Shell;
+    const id = `${first.pr}:${first.newHead}`;
+    index.set(id, [...(index.get(id) ?? []), key]);
+  }
+  return index;
+}
+
+/** A landing key with no shell row under the same key. */
+function classifyUnpaired(
+  t: Tally,
+  key: string,
+  rows: readonly Landing[],
+  shell: Map<string, Shell[]>,
+  byNewHead: Map<string, string[]>,
+): void {
+  const first = rows[0] as Landing;
+  const hasCarry = rows.some((r) => r.verdict === 'carry');
+  if (!hasCarry) {
+    t.counts['unpaired-landing-park'] += 1;
+    return;
+  }
+  const sameNew = (byNewHead.get(`${first.pr}:${first.newHead}`) ?? []).filter((k) => k !== key);
+  if (sameNew.length === 0) {
+    markUnsafe(t, key, 'unpaired-landing-carry');
+    return;
+  }
+  t.counts['old-head-mismatch'] += 1;
+  for (const k of sameNew) {
+    t.consumedShell.add(k);
+  }
+  // A carry where the shell refused is unsafe whatever the old head.
+  if (sameNew.some((k) => (shell.get(k) ?? []).some((r) => !r.carried))) {
+    markUnsafe(t, key, null);
+  }
+}
+
+/** A landing key with shell rows under the same key. */
+function classifyPaired(t: Tally, key: string, rows: readonly Landing[], shellRows: readonly Shell[]): void {
+  t.consumedShell.add(key);
+  const hasCarry = rows.some((r) => r.verdict === 'carry');
+  if (rows.length > 1 || shellRows.length > 1) {
+    if (hasCarry && shellRows.some((r) => !r.carried)) {
+      markUnsafe(t, key, 'unsafe-disagree');
+    } else {
+      t.counts['ambiguous-key'] += 1;
+    }
+    return;
+  }
+  const l = rows[0] as Landing;
+  const s = shellRows[0] as Shell;
+  if (l.verdict === 'carry' && !s.carried) {
+    markUnsafe(t, key, 'unsafe-disagree');
+    return;
+  }
+  const cls: LandShadowClass = l.verdict === 'carry' ? 'agree-carry' : s.carried ? 'safe-disagree' : 'agree-park';
+  t.counts[cls] += 1;
+  t.pairs += 1;
+  t.reasonCounts[l.reason] += 1;
+  t.barPrs.add(l.pr);
+  t.minAt = Math.min(t.minAt, s.atMs);
+  t.maxAt = Math.max(t.maxAt, s.atMs);
+}
+
+function isClean(t: Tally, health: { unknownLines: number; secretShapedLines: number; anomalies: number }): boolean {
+  return (
+    t.unsafeKeys.length === 0 && t.counts['old-head-mismatch'] === 0 && t.counts['ambiguous-key'] === 0 &&
+    t.counts['invalid-item'] === 0 && health.unknownLines === 0 && health.secretShapedLines === 0 && health.anomalies === 0
+  );
+}
+
 function classify(
   landingList: readonly unknown[],
   shellList: readonly unknown[],
   health: { unknownLines: number; secretShapedLines: number; anomalies: number },
 ): LandShadowReport {
-  const landing = group(landingList, readLanding, (a, b) => a.verdict === b.verdict && a.reason === b.reason);
-  const shell = group(shellList, readShell, (a, b) => a.carried === b.carried);
-  const counts = emptyCounts();
-  const reasonCounts = Object.fromEntries(LAND_SHADOW_REASONS.map((r) => [r, 0])) as Record<LandShadowReason, number>;
-  counts['invalid-item'] = landing.invalid + shell.invalid;
-  const unsafeKeys: string[] = [];
-  const consumedShell = new Set<string>();
-  const barPrs = new Set<number>();
-  let minAt = Number.POSITIVE_INFINITY;
-  let maxAt = Number.NEGATIVE_INFINITY;
-  let pairs = 0;
-
-  const shellByNewHead = new Map<string, string[]>();
-  for (const [key, rows] of shell.groups) {
-    const first = rows[0] as Shell;
-    const index = `${first.pr}:${first.newHead}`;
-    shellByNewHead.set(index, [...(shellByNewHead.get(index) ?? []), key]);
-  }
-
-  const markUnsafe = (key: string, cls: 'unsafe-disagree' | 'unpaired-landing-carry'): void => {
-    counts[cls] += 1;
-    unsafeKeys.push(key);
+  const landing = group(landingList, readLanding, combineLanding);
+  const shell = group(shellList, readShell, combineShell);
+  const t: Tally = {
+    counts: emptyCounts(),
+    reasonCounts: Object.fromEntries(LAND_SHADOW_REASONS.map((r) => [r, 0])) as Record<LandShadowReason, number>,
+    unsafeKeys: [],
+    consumedShell: new Set<string>(),
+    barPrs: new Set<number>(),
+    minAt: Number.POSITIVE_INFINITY,
+    maxAt: Number.NEGATIVE_INFINITY,
+    pairs: 0,
   };
-
+  t.counts['invalid-item'] = landing.invalid + shell.invalid;
+  const byNewHead = indexShellByNewHead(shell.groups);
   for (const [key, rows] of landing.groups) {
-    const first = rows[0] as Landing;
     const shellRows = shell.groups.get(key);
-    const hasCarry = rows.some((r) => r.verdict === 'carry');
     if (shellRows === undefined) {
-      const sameNew = (shellByNewHead.get(`${first.pr}:${first.newHead}`) ?? []).filter((k) => k !== key);
-      if (hasCarry && sameNew.length > 0) {
-        counts['old-head-mismatch'] += 1;
-        for (const k of sameNew) {
-          consumedShell.add(k);
-        }
-      } else if (hasCarry) {
-        markUnsafe(key, 'unpaired-landing-carry');
-      } else {
-        counts['unpaired-landing-park'] += 1;
-      }
-      continue;
+      classifyUnpaired(t, key, rows, shell.groups, byNewHead);
+    } else {
+      classifyPaired(t, key, rows, shellRows);
     }
-    consumedShell.add(key);
-    const hasNot = shellRows.some((s) => !s.carried);
-    if (rows.length > 1 || shellRows.length > 1) {
-      if (hasCarry && hasNot) {
-        markUnsafe(key, 'unsafe-disagree');
-      } else {
-        counts['ambiguous-key'] += 1;
-      }
-      continue;
-    }
-    const l = first;
-    const s = shellRows[0] as Shell;
-    const cls: LandShadowClass =
-      l.verdict === 'carry' ? (s.carried ? 'agree-carry' : 'unsafe-disagree') : s.carried ? 'safe-disagree' : 'agree-park';
-    if (cls === 'unsafe-disagree') {
-      markUnsafe(key, 'unsafe-disagree');
-      continue;
-    }
-    counts[cls] += 1;
-    pairs += 1;
-    reasonCounts[l.reason] += 1;
-    barPrs.add(l.pr);
-    minAt = Math.min(minAt, s.atMs);
-    maxAt = Math.max(maxAt, s.atMs);
   }
   for (const key of shell.groups.keys()) {
-    if (!consumedShell.has(key)) {
-      counts['unpaired-shell'] += 1;
+    if (!t.consumedShell.has(key)) {
+      t.counts['unpaired-shell'] += 1;
     }
   }
-
-  const spanDays = pairs === 0 ? null : (maxAt - minAt) / DAY_MS;
-  const unsafe = counts['unsafe-disagree'] + counts['unpaired-landing-carry'];
-  const clean =
-    unsafe === 0 && counts['old-head-mismatch'] === 0 && counts['ambiguous-key'] === 0 && counts['invalid-item'] === 0 &&
-    health.unknownLines === 0 && health.secretShapedLines === 0 && health.anomalies === 0;
-  const enough = barPrs.size >= LAND_SHADOW_BAR_PULL_REQUESTS || (spanDays !== null && spanDays >= LAND_SHADOW_BAR_DAYS);
-  unsafeKeys.sort();
+  const spanDays = t.pairs === 0 ? null : (t.maxAt - t.minAt) / DAY_MS;
+  const enough = t.barPrs.size >= LAND_SHADOW_BAR_PULL_REQUESTS || (spanDays !== null && spanDays >= LAND_SHADOW_BAR_DAYS);
+  t.unsafeKeys.sort();
   return {
     ok: true,
-    pairs,
-    counts,
-    reasonCounts,
-    unsafe,
-    unsafeKeys: unsafeKeys.slice(0, LAND_SHADOW_UNSAFE_KEYS_MAX),
-    truncated: unsafeKeys.length > LAND_SHADOW_UNSAFE_KEYS_MAX,
+    pairs: t.pairs,
+    counts: t.counts,
+    reasonCounts: t.reasonCounts,
+    unsafe: t.unsafeKeys.length,
+    unsafeKeys: t.unsafeKeys.slice(0, LAND_SHADOW_UNSAFE_KEYS_MAX),
+    truncated: t.unsafeKeys.length > LAND_SHADOW_UNSAFE_KEYS_MAX,
     unparsed: { unknownLines: health.unknownLines, secretShapedLines: health.secretShapedLines, anomalies: health.anomalies },
-    barEvidence: { distinctPullRequests: barPrs.size, spanDays, meetsBar: pairs > 0 && clean && enough },
+    barEvidence: { distinctPullRequests: t.barPrs.size, spanDays, meetsBar: t.pairs > 0 && isClean(t, health) && enough },
   };
 }

@@ -58,6 +58,14 @@ describe('classification', () => {
     expect(r.counts['unpaired-shell']).toBe(0);
     expect(r.barEvidence.meetsBar).toBe(false);
   });
+  it('a landing carry against a shell not-carried with another old head is also unsafe', () => {
+    const r = run([landing(5, 7, 8, 'carry')], [shell(5, 9, 8, false)]);
+    expect(r.counts['old-head-mismatch']).toBe(1);
+    expect(r.unsafe).toBe(1);
+    expect(r.unsafeKeys).toEqual([`5:${head(7)}:${head(8)}`]);
+    const ok = run([landing(5, 7, 8, 'carry')], [shell(5, 9, 8, true)]);
+    expect(ok.unsafe).toBe(0);
+  });
   it('counts reasons of paired landing rows', () => {
     const r = run([landing(1, 1, 2, 'park', 'review-stale')], [shell(1, 1, 2, false)]);
     expect(r.reasonCounts['review-stale']).toBe(1);
@@ -69,6 +77,14 @@ describe('duplicates', () => {
     const r = run([landing(1, 1, 2, 'carry'), landing(1, 1, 2, 'carry')], [shell(1, 1, 2, true), shell(1, 1, 2, true)]);
     expect(r.counts['agree-carry']).toBe(1);
     expect(r.counts['ambiguous-key']).toBe(0);
+  });
+  it('same-verdict shell duplicates collapse to the earliest timestamp, whatever the row order', () => {
+    const l = [landing(1, 1, 2, 'carry'), landing(2, 1, 2, 'carry')];
+    const a = [shell(1, 1, 2, true, 1), shell(1, 1, 2, true, 9), shell(2, 1, 2, true, 2)];
+    const fwd = run(l, a);
+    const rev = run(l, [...a].reverse());
+    expect(rev).toEqual(fwd);
+    expect(fwd.barEvidence.spanDays).toBe(1);
   });
   it('marks conflicting duplicates ambiguous, which blocks the bar', () => {
     const { l, s } = agreeing(20);
