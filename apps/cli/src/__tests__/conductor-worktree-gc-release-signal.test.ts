@@ -39,7 +39,7 @@ describe('conductor worktrees gc signal and the parked-worktree release (GCPARK1
       { stdout: () => undefined, stderr: (t: string) => void stderr.push(t) },
       runtime,
       undefined, undefined, undefined, undefined, undefined, undefined,
-      { now: () => NOW, stateDir, signalSource: source, signalGraceMs: 20 },
+      { now: () => NOW, stateDir, signalSource: source as never, signalGraceMs: 20 },
     );
     for (let i = 0; i < 300 && source.listenerCount('SIGTERM') === 0; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 10));
