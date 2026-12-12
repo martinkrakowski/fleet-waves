@@ -25,6 +25,7 @@ import { types } from 'node:util';
 import { GH_BINARY_CANDIDATES, resolveGhBinary } from './gh-binary.js';
 import { SSH_BINARY_CANDIDATES, resolveSshBinary } from './ssh-binary.js';
 import { parseConfiguredCliPath } from './release.js';
+import { CliUsageError } from './commands/payload.js';
 import {
   isUsableSshHost,
   RunnerTunnelAdapter,
@@ -195,12 +196,14 @@ import {
   type StallAttentionAdapter,
   type ReconcileOrphanPullRequestsUseCase as ReconcileOrphanPullRequestsUseCaseType,
   type ExportRunTelemetryUseCase,
+  type ExportRunTelemetrySelection,
   type TelemetryDispositionAdapter,
   type TelemetryResourceInput,
   type RunTelemetryMarkPort,
   type HostAudibleAlertPort,
   type CutoverJournalPort,
   type DetachedGateJobsOptions,
+  type HeldWorkOrderRepositoryAdapter,
 } from '@fleet/work-execution';
 import { readCurrentReleaseSha } from './shadow-release-sha.js';
 
@@ -388,6 +391,11 @@ export interface FleetCliRuntimeOptions {
    * (tests only). Production omits it, so `DetachedGateJobs` uses its host default.
    */
   readonly detachedGateJobOptions?: DetachedGateJobsOptions;
+  /**
+   * Settle sleep, in milliseconds (1..30000), after the conductor's gate starts a detached
+   * gate job. Omitted keeps the adapter default; any other value is refused.
+   */
+  readonly gateSettleMs?: number;
   /**
    * Test-only delegate for the forge action's reviewed gh subprocess and the
    * live head read; production binds the reviewed gh subprocess and the live
@@ -1160,6 +1168,8 @@ export interface FleetCliRuntime {
     readonly listStaleWorkOrders: ListStaleWorkOrdersUseCase;
     /** PT1ca: the read-only listing of registrations held by overlap admission. */
     readonly listHeldWorkOrders: ListHeldWorkOrdersUseCase;
+    /** HLD1b3: the held registration store, read by the live conductor's per-pass release. */
+    readonly heldWorkOrderRepository: HeldWorkOrderRepositoryAdapter;
     readonly inspectAttempt: InspectAttemptUseCase;
     readonly explainAttempt: ExplainAttemptUseCase;
     readonly prepareBriefPackage: PrepareBriefPackageUseCase;
@@ -1315,7 +1325,7 @@ export interface FleetCliRuntime {
     /** The OTLP resource input for dry-run encoding (plan §3.2); frozen. */
     readonly resource: TelemetryResourceInput;
     /** The redaction canary values of the real state directory's records (OT4b-3). */
-    readonly canaryValues: () => Promise<readonly string[]>;
+    readonly canaryValues: (selection: ExportRunTelemetrySelection, nowIso: string) => Promise<readonly string[]>;
     /**
      * The driver's mark port (OT5): the no-op mark when telemetry is
      * unconfigured, else the driver exporter's `mark`. The driver calls this
@@ -1495,7 +1505,39 @@ export function summarizeInventoryForCutover(
   return { status: 'ok', unrecorded, unknownListings };
 }
 
+const MAX_CLI_GATE_SETTLE_MS = 30_000;
+
+/** Reads `gateSettleMs` once; undefined when absent, a usage error for anything outside 1..30000. */
+export function validateGateSettleMs(options: FleetCliRuntimeOptions | undefined): number | undefined {
+  if (options === undefined) {
+    return undefined;
+  }
+  let value: unknown;
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(options, 'gateSettleMs');
+    if (descriptor === undefined) {
+      return undefined;
+    }
+    value = 'value' in descriptor ? descriptor.value : descriptor.get?.call(options);
+  } catch {
+    throw new CliUsageError('gateSettleMs could not be read; expected an integer from 1 to 30000.');
+  }
+  if (value === undefined) {
+    return undefined;
+  }
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < 1 ||
+    value > MAX_CLI_GATE_SETTLE_MS
+  ) {
+    throw new CliUsageError('gateSettleMs must be an integer from 1 to 30000.');
+  }
+  return value;
+}
+
 export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCliRuntime {
+  const gateSettleMs = validateGateSettleMs(options);
   const stateDir = options?.stateDir;
   // Taken before any adapter is composed (some create the directory): the relaunch commands refuse
   // a state directory that did not exist as a directory instead of reading it as an empty installation.
@@ -1665,6 +1707,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
   const { execution } = composeExecution({
     stateDir,
     options,
+    ...(gateSettleMs !== undefined ? { gateSettleMs } : {}),
     installationModel,
     runnerHost,
     runnerProfile,

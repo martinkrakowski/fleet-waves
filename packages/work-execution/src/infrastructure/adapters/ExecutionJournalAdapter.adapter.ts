@@ -27,6 +27,7 @@ import {
 import type {
   CapacityReservationClaim,
   ExecutionJournalPort,
+  ListAllJournalEntriesResult,
   RefreshCapacityReservationIfHeldRequest,
   RefreshCapacityReservationIfHeldResult,
   ReleaseCapacityReservationIfUnchangedRequest,
@@ -132,6 +133,7 @@ const DECLARED_JOURNAL_ACTION_KEYS: Record<ActionJournalEntryRecord['action'], t
   'forge': true,
   'accept': true,
   'release-held': true,
+  'job-lease': true,
 };
 const DECLARED_JOURNAL_ACTIONS: ReadonlySet<unknown> = new Set(Object.keys(DECLARED_JOURNAL_ACTION_KEYS));
 
@@ -519,6 +521,19 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
     const target = path.join(stateDir, 'journal.json');
     const entries = await this.readJournalFromDisk(target);
     return entries.filter((entry) => entry.attemptId === attemptId).map(normalizeJournalEntry);
+  }
+
+  async listAllJournalEntries(): Promise<ListAllJournalEntriesResult> {
+    const stateDir = this.options?.stateDir;
+    if (stateDir === undefined) {
+      return { outcome: 'listed', entries: this.inMemoryJournalEntries.map(normalizeJournalEntry) };
+    }
+    const mode = await detectJournalMode(stateDir);
+    if (mode.kind === 'segmented') {
+      return { outcome: 'per-attempt-only' };
+    }
+    const entries = await this.readJournalFromDisk(path.join(stateDir, 'journal.json'));
+    return { outcome: 'listed', entries: entries.map(normalizeJournalEntry) };
   }
 
   async appendStartIncomplete(fact: unknown): Promise<

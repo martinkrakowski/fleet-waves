@@ -183,7 +183,7 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
     expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
 
-    expect(journal.entries.filter((entry) => entry.id.endsWith(':0'))).toHaveLength(1);
+    expect(journal.entries.filter((entry) => entry.id.endsWith(':0') && !entry.id.includes(':progress:'))).toHaveLength(1);
     expect(journal.entries.filter((entry) => entry.id.includes(':job:'))).toHaveLength(1);
     expect(journal.entries.filter(isResult)).toHaveLength(0);
   });
@@ -216,7 +216,7 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     expect((await after.evaluateAttemptGate(REQUEST)).verdict).toBe('passed');
 
     expect(afterGate.requests).toHaveLength(1);
-    expect(journal.entries.filter((entry) => entry.id.endsWith(':0'))).toHaveLength(1);
+    expect(journal.entries.filter((entry) => entry.id.endsWith(':0') && !entry.id.includes(':progress:'))).toHaveLength(1);
     expect(journal.entries.filter(isResult)).toHaveLength(3);
   });
 
@@ -238,7 +238,7 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     expect(result.verdict).toBe('passed');
     expect(gate.requests).toHaveLength(1);
     expect(gate.requests[0]?.knownJobs).toEqual([]);
-    expect(journal.entries.filter((entry) => entry.id.endsWith(':0'))).toHaveLength(1);
+    expect(journal.entries.filter((entry) => entry.id.endsWith(':0') && !entry.id.includes(':progress:'))).toHaveLength(1);
     expect(journal.entries.filter(isResult)).toHaveLength(3);
   });
 

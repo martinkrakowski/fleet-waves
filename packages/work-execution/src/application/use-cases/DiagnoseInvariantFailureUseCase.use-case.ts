@@ -48,10 +48,10 @@ import type { DoctorFindingRecord, FindingsLogPort } from '../ports/out/Findings
 
 const NORMAL_TIMEOUT_MS = 30_000;
 /** A pending claim older than this (twice the call cap) is a crashed pass, not one in flight. */
-const PENDING_CLAIM_LEASE_MS = 2 * NORMAL_TIMEOUT_MS;
+export const PENDING_CLAIM_LEASE_MS = 2 * NORMAL_TIMEOUT_MS;
 const PROJECT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const VERDICTS: readonly string[] = ['ok', 'fail', 'unknown'];
-const REQUEST_LIMITS = { maxDepth: 5, maxKeys: 16, maxArrayLength: 16, maxNodes: 1024, maxStringLength: 16_384 } as const;
+const REQUEST_LIMITS = { maxDepth: 5, maxKeys: INVARIANT_IDS.length, maxArrayLength: INVARIANT_IDS.length, maxNodes: 1024, maxStringLength: 16_384 } as const;
 const NO_DETECTOR: IsProxy = () => false;
 const ATTENTION_OK: readonly string[] = ['raised', 'refreshed', 'reopened'];
 
@@ -335,7 +335,8 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     if (!parsed.ok) {
       return this.record(validated, bundle, counters, null, `answer-${parsed.reason}`, true, unchangedNoneRepeat);
     }
-    return this.record(validated, bundle, counters, parsed.diagnosis, null, true, unchangedNoneRepeat);
+    const repeat = repeatOf(recent, bundle, parsed.diagnosis, validated.verdictHistory[bundle.invariantId], this.budget(validated.deadlineIso));
+    return this.record(validated, bundle, counters, parsed.diagnosis, null, true, unchangedNoneRepeat, repeat);
   }
 
   /** Escalates a failure for which no usable bundle or log exists, with no diagnosis call. */
@@ -423,6 +424,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     reasonCode: string | null,
     append = true,
     repeatOfNone = false,
+    repeat: RepeatState | null = null,
   ): Promise<DiagnoseInvariantFailureResult | null> {
     const escalated = diagnosis === null;
     const action: DoctorSuggestedAction = diagnosis === null ? 'none' : diagnosis.action;
@@ -455,12 +457,24 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       }
       recorded = stored.ok;
     }
+    // A repeated identical diagnosis raises one item, on its third sighting, and never again until the
+    // diagnosis changes or the invariant passes; the second and every later sighting only append the row.
+    if (repeat !== null && repeat.count >= 2 && repeat.count !== 3) {
+      return null;
+    }
+    const repeated = repeat !== null && repeat.count === 3 && diagnosis !== null;
+    const repeatSummary =
+      repeat !== null && diagnosis !== null && repeat.count === 3
+        ? `Lane Doctor repeated diagnosis for ${bundle.invariantId}: ${diagnosis.category}, ${action}, seen ${repeat.count} times since ${repeat.firstSeenIso}. ${text}`.slice(0, 600)
+        : null;
     const body: DoctorAttentionBody = {
       projectId: validated.projectId,
       kind: `invariant-doctor-${bundle.invariantId.toLowerCase()}` as DoctorAttentionBody['kind'],
       subject: { kind: 'project', ref: validated.projectId },
       workOrderId: null,
-      summary: attentionSummary(bundle.invariantId, action, escalated, text, diagnosis === null ? 'none' : diagnosis.nextCheck),
+      summary:
+        repeatSummary ??
+        attentionSummary(bundle.invariantId, action, escalated, text, diagnosis === null ? 'none' : diagnosis.nextCheck),
     };
     const raised = await this.call(validated.deadlineIso, () => this.deps.attention.recordAttention(body));
     if (raised.kind === 'invalid-clock') {
@@ -476,7 +490,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     // No finding on record means no notice: an unwritable or unreadable log must not repeat one every pass.
     // An unchanged `none` repeat is already on record and needs no second notice.
     const quietRepeat = repeatOfNone && action === 'none';
-    if (recorded && !quietRepeat && notifier !== undefined && typeof notifier.notify === 'function') {
+    if (recorded && !quietRepeat && !repeated && notifier !== undefined && typeof notifier.notify === 'function') {
       const notification = { projectId: validated.projectId, invariantId: bundle.invariantId, action, escalated };
       const sent = await this.call(validated.deadlineIso, () => notifier.notify!(notification));
       if (sent.kind === 'invalid-clock') {
@@ -633,6 +647,53 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
   }
 }
 
+interface RepeatState {
+  readonly count: number;
+  readonly firstSeenIso: string;
+}
+
+/**
+ * How many times in a row this exact diagnosis (category and action) has been recorded for the invariant, the new one
+ * included, and when the streak began. Escalations, other categories and other actions end the streak; so does a
+ * passing verdict in the invariant's history (the history can only lower the count). Pure; never throws.
+ */
+function repeatOf(
+  recent: readonly unknown[],
+  bundle: DoctorEvidenceBundle,
+  diagnosis: { readonly category: string; readonly action: DoctorSuggestedAction },
+  history: readonly DoctorVerdictCode[] | undefined,
+  budget: { readonly ok: boolean; readonly nowIso?: string },
+): RepeatState | null {
+  try {
+    if (!budget.ok || typeof budget.nowIso !== 'string') {
+      return null;
+    }
+    const matched: Record<string, unknown>[] = [];
+    for (const entry of newestFirst(recent)) {
+      if (entry.invariantId !== bundle.invariantId) {
+        continue;
+      }
+      if (entry.escalated !== false || entry.category !== diagnosis.category || entry.action !== diagnosis.action) {
+        break;
+      }
+      matched.push(entry);
+    }
+    let count = matched.length + 1;
+    if (history !== undefined && history.includes('ok')) {
+      let trailing = 0;
+      for (let index = history.length - 1; index >= 0 && history[index] !== 'ok'; index -= 1) {
+        trailing += 1;
+      }
+      count = Math.max(1, Math.min(count, trailing));
+    }
+    const oldest = count >= 2 ? matched[count - 2] : undefined;
+    const firstSeenIso = oldest !== undefined && typeof oldest.recordedAtIso === 'string' ? oldest.recordedAtIso : budget.nowIso;
+    return { count, firstSeenIso };
+  } catch {
+    return null;
+  }
+}
+
 /** A row's time; an unreadable time sorts first, so the trigger still sees it and refuses the bad timestamp. */
 function recordedAtMs(entry: Record<string, unknown>): number {
   const at = typeof entry.recordedAtIso === 'string' ? Date.parse(entry.recordedAtIso) : Number.NaN;
@@ -644,4 +705,110 @@ function newestFirst(recent: readonly unknown[]): Record<string, unknown>[] {
   return recent
     .filter((entry): entry is Record<string, unknown> => isRecord(entry) && entry.reasonCode !== 'diagnosis-pending')
     .sort((a, b) => recordedAtMs(b) - recordedAtMs(a));
+}
+
+export interface DoctorFindingsItem {
+  readonly kind: 'finding' | 'not-completed' | 'in-progress';
+  readonly invariantId: string;
+  readonly recordedAtIso: string;
+  readonly category?: unknown;
+  readonly action?: unknown;
+  readonly confidence?: unknown;
+  readonly escalated?: unknown;
+  readonly reasonCode?: unknown;
+}
+
+export type PresentedDoctorFindings =
+  | { readonly outcome: 'unreadable' }
+  | { readonly outcome: 'presented'; readonly items: readonly DoctorFindingsItem[]; readonly hiddenClaims: number };
+
+/**
+ * The reader view of the findings log: a pending claim row is not a finding. A claim that a later completed row of
+ * the same invariant and evidence digest answered is hidden (one claim per completion); an unanswered claim past the
+ * lease is `not-completed` and a young one is `in-progress`. Anything it cannot classify is `unreadable`, never
+ * hidden and never healthy. Pure; never throws and never echoes a row.
+ */
+export function presentDoctorFindings(rows: unknown, nowIso: unknown): PresentedDoctorFindings {
+  try {
+    const nowMs = typeof nowIso === 'string' ? Date.parse(nowIso) : Number.NaN;
+    if (!Array.isArray(rows) || Number.isNaN(nowMs)) {
+      return { outcome: 'unreadable' };
+    }
+    const parsed = parseFindingRows(rows);
+    if (parsed === null) {
+      return { outcome: 'unreadable' };
+    }
+    const consumed = consumeAnsweredClaims(parsed);
+    const items: { readonly at: number; readonly item: DoctorFindingsItem }[] = [];
+    for (const entry of parsed) {
+      if (!consumed.has(entry)) {
+        items.push({ at: entry.atMs, item: itemOf(entry, nowMs) });
+      }
+    }
+    items.sort((a, b) => b.at - a.at);
+    return { outcome: 'presented', items: items.map((entry) => entry.item), hiddenClaims: consumed.size };
+  } catch {
+    return { outcome: 'unreadable' };
+  }
+}
+
+interface ParsedFindingRow {
+  readonly row: Record<string, unknown>;
+  readonly invariantId: string;
+  readonly recordedAtIso: string;
+  readonly atMs: number;
+  readonly pending: boolean;
+  readonly digest: unknown;
+}
+
+/** Every row classified, or null when any row is a hole, not an object, or lacks a usable id or time. */
+function parseFindingRows(rows: readonly unknown[]): ParsedFindingRow[] | null {
+  const parsed: ParsedFindingRow[] = [];
+  for (let index = 0; index < rows.length; index += 1) {
+    const row: unknown = Object.hasOwn(rows, index) ? rows[index] : undefined;
+    if (!isRecord(row)) {
+      return null;
+    }
+    const { invariantId, recordedAtIso } = row;
+    const atMs = typeof recordedAtIso === 'string' ? Date.parse(recordedAtIso) : Number.NaN;
+    if (typeof invariantId !== 'string' || invariantId.length === 0 || typeof recordedAtIso !== 'string' || Number.isNaN(atMs)) {
+      return null;
+    }
+    parsed.push({ row, invariantId, recordedAtIso, atMs, pending: row.reasonCode === 'diagnosis-pending', digest: row.evidenceDigest });
+  }
+  return parsed;
+}
+
+/** True when this pending claim could have been answered by that completion. */
+function answers(claim: ParsedFindingRow, completion: ParsedFindingRow): boolean {
+  return (
+    claim.invariantId === completion.invariantId &&
+    typeof claim.digest === 'string' &&
+    claim.digest === completion.digest &&
+    claim.atMs <= completion.atMs
+  );
+}
+
+/** One to one: each completion, oldest first, consumes the latest unconsumed claim that could have answered it. */
+function consumeAnsweredClaims(parsed: readonly ParsedFindingRow[]): Set<ParsedFindingRow> {
+  const consumed = new Set<ParsedFindingRow>();
+  const claims = parsed.filter((entry) => entry.pending);
+  const completions = parsed.filter((entry) => !entry.pending).sort((a, b) => a.atMs - b.atMs);
+  for (const completion of completions) {
+    const candidates = claims.filter((claim) => !consumed.has(claim) && answers(claim, completion));
+    const best = candidates.reduce<ParsedFindingRow | undefined>((latest, claim) => (latest === undefined || claim.atMs >= latest.atMs ? claim : latest), undefined);
+    if (best !== undefined) {
+      consumed.add(best);
+    }
+  }
+  return consumed;
+}
+
+function itemOf(entry: ParsedFindingRow, nowMs: number): DoctorFindingsItem {
+  if (entry.pending) {
+    const kind = nowMs - entry.atMs >= PENDING_CLAIM_LEASE_MS ? 'not-completed' : 'in-progress';
+    return { kind, invariantId: entry.invariantId, recordedAtIso: entry.recordedAtIso };
+  }
+  const { category, action, confidence, escalated, reasonCode } = entry.row;
+  return { kind: 'finding', invariantId: entry.invariantId, recordedAtIso: entry.recordedAtIso, category, action, confidence, escalated, reasonCode };
 }

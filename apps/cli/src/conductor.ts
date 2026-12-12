@@ -153,6 +153,10 @@ export interface ConductorCliOptions {
   readonly checkInstallationTrust?: () => 'trusted' | 'untrusted' | 'unknown';
   /** The opener seam; production uses `openChangeWakeReader`. */
   readonly openWakeReader?: (config: { readonly baseUrl: string; readonly token: string }) => Promise<ChangeWakeReader | null>;
+  /** GCW4: where the live worktree gc sweep listens for SIGINT and SIGTERM; tests only; production uses the process. */
+  readonly signalSource?: Pick<NodeJS.Process, 'on' | 'removeListener'>;
+  /** GCW4: the longest a signalled gc sweep waits for its in-flight call before releasing the lease; tests only; production uses the process default (20 s). */
+  readonly signalGraceMs?: number;
 }
 
 export const CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
@@ -1873,12 +1877,13 @@ export async function maybeSweepWorktrees(
     gate.start(
       nowMs,
       WORKTREE_GC_DEADLINE_MS,
-      (deadlineAtMs, skipRunIds, hold, cursor) =>
+      (deadlineAtMs, skipRunIds, hold, cursor, refusedHistory) =>
         sweepWorktrees({
           deadlineAtMs,
           hold,
           skipRunIds,
           cursor,
+          refusedHistory,
           runtime,
           reaper,
           nowIso: nowIsoOf(options),
@@ -2859,7 +2864,8 @@ async function reapCommand(
  * run (branches kept) and runs the reaper's idle-worktree pass when
  * `policy.conductor.reaper.enabled` is on. A dry run removes and repairs
  * nothing. Prints one JSON summary of counts. Exit 0 unless the sweep refused,
- * could not read a store or hit an unknown; 2 on a usage error.
+ * could not read a store or hit an unknown; 2 on a usage error. A live sweep
+ * releases its lease on SIGTERM and SIGINT and exits 143 or 130.
  */
 async function worktreesCommand(
   argv: readonly string[],
@@ -2906,16 +2912,67 @@ async function worktreesCommand(
       return 1;
     }
   }
-  let summary: Awaited<ReturnType<typeof sweepWorktrees>>;
-  try {
-    const reaper = resolveConductorPolicy(runtime.installation?.policy).reaper;
-    summary =
-      manualGate === null
-        ? await sweepWorktrees({ runtime, reaper, nowIso: nowIsoOf(options), dryRun })
-        : await sweepInBatches({ runtime, reaper, nowIso: () => nowIsoOf(options), gate: manualGate });
-  } finally {
-    await manualGate?.release();
+  const reaper = resolveConductorPolicy(runtime.installation?.policy).reaper;
+  if (manualGate === null) {
+    const dry = await sweepWorktrees({ runtime, reaper, nowIso: nowIsoOf(options), dryRun });
+    return printWorktreeSummary(dry, io);
   }
+  // GCW4: a signal releases the lease (once) before the process ends; the handler only sets a flag.
+  const gate = manualGate;
+  let releasing: Promise<void> | null = null;
+  const releaseOnce = (): Promise<void> => (releasing ??= gate.release().catch(() => undefined));
+  let stopRequested: NodeJS.Signals | null = null;
+  let resolveInterrupted: (signal: NodeJS.Signals) => void = () => undefined;
+  const interrupted = new Promise<NodeJS.Signals>((resolve) => {
+    resolveInterrupted = resolve;
+  });
+  const onSignal = (signal: NodeJS.Signals): void => {
+    if (stopRequested !== null) {
+      return;
+    }
+    stopRequested = signal;
+    resolveInterrupted(signal);
+  };
+  const onSigint = (): void => onSignal('SIGINT');
+  const onSigterm = (): void => onSignal('SIGTERM');
+  const source = options.signalSource ?? process;
+  source.on('SIGINT', onSigint);
+  source.on('SIGTERM', onSigterm);
+  try {
+    const sweepPromise = sweepInBatches({
+      runtime,
+      reaper,
+      nowIso: () => nowIsoOf(options),
+      gate,
+      shouldStop: () => stopRequested !== null,
+    });
+    const settled = sweepPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    const first = await Promise.race([sweepPromise.then((value) => ({ value })), interrupted.then((signal) => ({ signal }))]);
+    if ('signal' in first) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        settled,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, options.signalGraceMs ?? 20_000);
+        }),
+      ]);
+      clearTimeout(timer);
+      await releaseOnce();
+      io.stderr(`conductor worktrees gc: interrupted by ${first.signal}; the lease was released\n`);
+      return first.signal === 'SIGINT' ? 130 : 143;
+    }
+    return printWorktreeSummary(first.value, io);
+  } finally {
+    source.removeListener('SIGINT', onSigint);
+    source.removeListener('SIGTERM', onSigterm);
+    await releaseOnce();
+  }
+}
+
+function printWorktreeSummary(summary: Awaited<ReturnType<typeof sweepWorktrees>>, io: CliIo): number {
   io.stdout(`${JSON.stringify(summary)}\n`);
   return summary.runWorktrees.outcome === 'reaped' &&
     summary.runWorktrees.refused === 0 &&

@@ -409,7 +409,7 @@ function attemptYoungActivity(attempt: AttemptRecord, nowMs: number, graceMs: nu
  * intent recorded within the grace window is young — a stop (or any action)
  * is in flight, and the reaper must not race it.
  */
-function actionJournalHasYoungIntent(entries: readonly ActionJournalEntryRecord[], nowMs: number, graceMs: number): boolean {
+export function actionJournalHasYoungIntent(entries: readonly ActionJournalEntryRecord[], nowMs: number, graceMs: number): boolean {
   for (const entry of entries) {
     if (entry.status === 'intent-recorded' && typeof entry.recordedAtIso === 'string') {
       const ms = Date.parse(entry.recordedAtIso);

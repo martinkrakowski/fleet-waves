@@ -42,4 +42,8 @@ export interface LaneRunJournalPort {
    * refusing.
    */
   listForKeyPrefix?(prefix: string): Promise<readonly LaneRunJournalEntryRecord[]>;
+  /**
+   * Optional full read: every entry in append order from a single underlying read of the store; rejects exactly where `listForKey` would reject (unreadable or unknown-version store).
+   */
+  listAll?(): Promise<readonly LaneRunJournalEntryRecord[]>;
 }

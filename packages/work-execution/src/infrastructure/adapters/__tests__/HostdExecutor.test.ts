@@ -4,9 +4,9 @@ import type { ChildProcess } from 'node:child_process';
 import { encodeFrame, MAX_FRAME_BYTES } from '@fleet/hostd-protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { PassPhaseRecorder } from '../PassPhaseRecorder.adapter.js';
+import { noteRemoteCall, noteVerbFallback, PassPhaseRecorder } from '../PassPhaseRecorder.adapter.js';
 import { HostdExecutor, sshHostOf } from '../HostdExecutor.adapter.js';
-import type { HostdSpawner } from '../HostdSession.helper.js';
+import { HostdSession, type HostdSpawner } from '../HostdSession.helper.js';
 import { hostVerbsOf } from '../HostVerbs.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { SshExecutor } from '../SshExecutor.adapter.js';
@@ -28,8 +28,13 @@ class FakePipe extends EventEmitter {
   end(): void {}
 }
 
-/** A scripted agent: each spawned child follows the next behaviour, then the last one. */
-function harness(...behaviours: Behaviour[]) {
+/**
+ * A scripted agent: each spawned child follows the next behaviour, then the last one.
+ * A function argument runs once per request, before the agent answers.
+ */
+function harness(...args: Array<Behaviour | (() => void)>) {
+  const behaviours = args.filter((arg): arg is Behaviour => typeof arg === 'string');
+  const onRequest = args.find((arg): arg is () => void => typeof arg === 'function');
   const children: EventEmitter[] = [];
   const spawner = vi.fn<HostdSpawner>(() => {
     const behaviour = behaviours[Math.min(children.length, behaviours.length - 1)] ?? 'answer';
@@ -37,6 +42,7 @@ function harness(...behaviours: Behaviour[]) {
     const child = Object.assign(new EventEmitter(), {
       stdin: new FakePipe((text) => {
         const { id } = JSON.parse(text) as { id: string };
+        onRequest?.();
         queueMicrotask(() => {
           if (behaviour === 'exit-on-request') child.emit('close', 255, null);
           else if (behaviour === 'refuse') {
@@ -58,6 +64,14 @@ function harness(...behaviours: Behaviour[]) {
   return { executor: new HostdExecutor({ host: 'runner', spawner }), spawner, children };
 }
 
+async function withSpy<T, S extends { mockRestore(): void }>(spy: S, body: (spy: S) => Promise<T>): Promise<T> {
+  try {
+    return await body(spy);
+  } finally {
+    spy.mockRestore();
+  }
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
 });
@@ -65,16 +79,17 @@ afterEach(() => {
 describe('HostdExecutor', () => {
   it('run delegates every argv to the wrapped ssh executor unchanged', async () => {
     const outcome = { exitCode: 0, signal: null, stdout: 'out', stderr: '' };
-    const run = vi.spyOn(SshExecutor.prototype, 'run').mockResolvedValue(outcome);
-    const { executor, spawner } = harness();
-    const options = { timeoutMs: 5, input: 'in' };
-    for (const argv of [['git', 'status'], [], ['a\0b']]) {
-      await expect(executor.run(argv, options)).resolves.toBe(outcome);
-      expect(run.mock.lastCall?.[0]).toBe(argv);
-      expect(run.mock.lastCall?.[1]).toBe(options);
-    }
-    expect((run.mock.contexts[0] as SshExecutor).sshHost).toBe('runner');
-    expect(spawner).not.toHaveBeenCalled();
+    await withSpy(vi.spyOn(SshExecutor.prototype, 'run').mockResolvedValue(outcome), async (run) => {
+      const { executor, spawner } = harness();
+      const options = { timeoutMs: 5, input: 'in' };
+      for (const argv of [['git', 'status'], [], ['a\0b']]) {
+        await expect(executor.run(argv, options)).resolves.toBe(outcome);
+        expect(run.mock.lastCall?.[0]).toBe(argv);
+        expect(run.mock.lastCall?.[1]).toBe(options);
+      }
+      expect((run.mock.contexts[0] as SshExecutor).sshHost).toBe('runner');
+      expect(spawner).not.toHaveBeenCalled();
+    });
   });
 
   it('verb sends one request and resolves with the matching response', async () => {
@@ -140,20 +155,21 @@ describe('HostdExecutor', () => {
 
   it('a session host moves only the session, never the argv transport', async () => {
     const outcome = { exitCode: 0, signal: null, stdout: '', stderr: '' };
-    const run = vi.spyOn(SshExecutor.prototype, 'run').mockResolvedValue(outcome);
-    const spawner = vi.fn<HostdSpawner>(() => {
-      throw new Error('no ssh');
+    await withSpy(vi.spyOn(SshExecutor.prototype, 'run').mockResolvedValue(outcome), async (run) => {
+      const spawner = vi.fn<HostdSpawner>(() => {
+        throw new Error('no ssh');
+      });
+      const executor = new HostdExecutor({ host: 'runner', sessionHost: 'agent.example', spawner });
+      await executor.run(['true']);
+      expect((run.mock.contexts[0] as SshExecutor).sshHost).toBe('runner');
+      await executor.verb('gate.list', ARGS);
+      expect(spawner.mock.lastCall?.[1]).toContain('agent.example');
+      expect(spawner.mock.lastCall?.[1]).not.toContain('runner');
+      const unsafe = new HostdExecutor({ host: 'runner', sessionHost: '-oProxyCommand=x', spawner });
+      spawner.mockClear();
+      await expect(unsafe.verb('gate.list', ARGS)).resolves.toMatchObject(TRANSPORT);
+      expect(spawner).not.toHaveBeenCalled();
     });
-    const executor = new HostdExecutor({ host: 'runner', sessionHost: 'agent.example', spawner });
-    await executor.run(['true']);
-    expect((run.mock.contexts[0] as SshExecutor).sshHost).toBe('runner');
-    await executor.verb('gate.list', ARGS);
-    expect(spawner.mock.lastCall?.[1]).toContain('agent.example');
-    expect(spawner.mock.lastCall?.[1]).not.toContain('runner');
-    const unsafe = new HostdExecutor({ host: 'runner', sessionHost: '-oProxyCommand=x', spawner });
-    spawner.mockClear();
-    await expect(unsafe.verb('gate.list', ARGS)).resolves.toMatchObject(TRANSPORT);
-    expect(spawner).not.toHaveBeenCalled();
   });
 
   it('sshHostOf reports the argv host of an ssh or host agent executor and nothing else', () => {
@@ -173,10 +189,11 @@ describe('HostdExecutor', () => {
         return definition === undefined ? undefined : { ...definition, verbClass: 'write' as const };
       },
     }));
+    let noted: { mockRestore(): void } | undefined;
     try {
       const { HostdExecutor: Mocked } = await import('../HostdExecutor.adapter.js');
       const recorder = await import('../PassPhaseRecorder.adapter.js');
-      const noted = vi.spyOn(recorder, 'noteVerbCall');
+      noted = vi.spyOn(recorder, 'noteVerbCall');
       const spawner = vi.fn<HostdSpawner>(() => {
         const child = Object.assign(new EventEmitter(), {
           stdin: new FakePipe(() => queueMicrotask(() => child.emit('close', 255, null))),
@@ -194,6 +211,7 @@ describe('HostdExecutor', () => {
       expect(spawner).toHaveBeenCalledTimes(1);
       expect(noted).toHaveBeenCalledTimes(1);
     } finally {
+      noted?.mockRestore();
       vi.doUnmock('@fleet/hostd-protocol');
       vi.resetModules();
     }
@@ -231,30 +249,131 @@ describe('HostdExecutor', () => {
       expect(hostVerbsOf(other)).toBeUndefined();
     }
   });
+
+  it('spies are restored when an assertion throws', async () => {
+    await expect(
+      withSpy(vi.spyOn(SshExecutor.prototype, 'run'), async () => {
+        expect(1).toBe(2);
+      }),
+    ).rejects.toThrow();
+    expect(vi.isMockFunction(SshExecutor.prototype.run)).toBe(false);
+  });
 });
 
 describe('HostdExecutor pass timing', () => {
-  async function decideOf(executor: HostdExecutor, work: () => Promise<unknown>) {
-    const recorder = new PassPhaseRecorder(() => 0);
+  async function decideOf(executor: HostdExecutor, recorder: PassPhaseRecorder, work: () => Promise<unknown>) {
     const { timing } = await recorder.measure(work);
     await executor.close();
     return timing?.phases.find((p) => p.phase === 'decide');
   }
 
   it('remoteCalls is unchanged by a verb call', async () => {
-    const answered = harness('answer');
-    const one = await decideOf(answered.executor, () => answered.executor.verb('gate.list', ARGS));
-    expect(one).toMatchObject({ verbCalls: 1, remoteCalls: 0 });
-    expect(one).not.toHaveProperty('remoteCallMs');
+    let now = 0;
+    const clock = () => now;
+    const advance = () => {
+      now += 40;
+    };
 
-    const retried = harness('exit-on-request', 'answer');
-    const two = await decideOf(retried.executor, () => retried.executor.verb('gate.list', ARGS));
+    const answered = harness('answer', advance);
+    const one = await decideOf(answered.executor, new PassPhaseRecorder(clock), () =>
+      answered.executor.verb('gate.list', ARGS),
+    );
+    expect(one).toMatchObject({ verbCalls: 1, remoteCalls: 0 });
+    expect(one?.remoteCallMs).toEqual({ sumMs: 40, p50Ms: 40, maxMs: 40 });
+
+    const retried = harness('exit-on-request', 'answer', advance);
+    const two = await decideOf(retried.executor, new PassPhaseRecorder(clock), () =>
+      retried.executor.verb('gate.list', ARGS),
+    );
     expect(two).toMatchObject({ verbCalls: 2, remoteCalls: 0 });
-    expect(two).not.toHaveProperty('remoteCallMs');
+    expect(two?.remoteCallMs).toEqual({ sumMs: 80, p50Ms: 40, maxMs: 40 });
 
     const unsafe = { executor: new HostdExecutor({ host: '-oProxyCommand=x', spawner: vi.fn<HostdSpawner>() }) };
-    const none = await decideOf(unsafe.executor, () => unsafe.executor.verb('gate.list', ARGS));
+    const none = await decideOf(unsafe.executor, new PassPhaseRecorder(clock), () =>
+      unsafe.executor.verb('gate.list', ARGS),
+    );
     expect(none).toMatchObject({ verbCalls: 0, remoteCalls: 0 });
     expect(none).not.toHaveProperty('remoteCallMs');
+  });
+
+  it('a verb call records its duration in remoteCallMs', async () => {
+    let now = 0;
+    const recorder = new PassPhaseRecorder(() => now);
+    const { executor } = harness('answer', () => {
+      now += 40;
+    });
+    const { result, timing } = await recorder.measure(() => executor.verb('gate.list', ARGS));
+    await executor.close();
+    expect(result).toEqual(OK);
+    expect(timing?.phases.find((p) => p.phase === 'decide')).toMatchObject({
+      verbCalls: 1,
+      remoteCalls: 0,
+      remoteCallMs: { sumMs: 40, p50Ms: 40, maxMs: 40 },
+    });
+  });
+
+  it('an ssh fallback after a verb failure records both durations', async () => {
+    let now = 0;
+    const recorder = new PassPhaseRecorder(() => now);
+    const { executor } = harness('exit-on-request', () => {
+      now += 40;
+    });
+    const outcome = { exitCode: 0, signal: null, stdout: '', stderr: '' };
+    const { timing } = await recorder.measure(async () =>
+      withSpy(vi.spyOn(SshExecutor.prototype, 'run'), async (run) => {
+        run.mockImplementation(async () => {
+          const finish = noteRemoteCall();
+          now += 25;
+          finish();
+          return outcome;
+        });
+        await expect(executor.verb('gate.list', ARGS)).resolves.toMatchObject(TRANSPORT);
+        noteVerbFallback();
+        await expect(executor.run(['true'])).resolves.toBe(outcome);
+      }),
+    );
+    await executor.close();
+    expect(timing?.phases.find((p) => p.phase === 'decide')).toMatchObject({
+      verbCalls: 2,
+      verbFallbacks: 1,
+      remoteCalls: 1,
+      remoteCallMs: { sumMs: 105, p50Ms: 40, maxMs: 40 },
+    });
+  });
+
+  it('a typed refusal records its duration and is returned unchanged', async () => {
+    let now = 0;
+    const recorder = new PassPhaseRecorder(() => now);
+    const { executor } = harness('refuse', () => {
+      now += 40;
+    });
+    const { result, timing } = await recorder.measure(() => executor.verb('gate.list', ARGS));
+    await executor.close();
+    expect(result).toEqual({ ok: false, kind: 'refusal', code: 'path-refused' });
+    expect(timing?.phases.find((p) => p.phase === 'decide')?.remoteCallMs).toEqual({
+      sumMs: 40,
+      p50Ms: 40,
+      maxMs: 40,
+    });
+  });
+
+  it('a verb whose session throws still records its duration and rethrows', async () => {
+    let now = 0;
+    const recorder = new PassPhaseRecorder(() => now);
+    const { executor } = harness();
+    const original = new Error('session failed');
+    await withSpy(vi.spyOn(HostdSession.prototype, 'verb'), async (verb) => {
+      verb.mockImplementation(async () => {
+        now += 15;
+        throw original;
+      });
+      await expect(recorder.measure(() => executor.verb('gate.list', ARGS))).rejects.toBe(original);
+    });
+    await executor.close();
+    expect(recorder.timing()?.phases.find((p) => p.phase === 'decide')?.remoteCallMs).toEqual({
+      sumMs: 15,
+      p50Ms: 15,
+      maxMs: 15,
+    });
   });
 });

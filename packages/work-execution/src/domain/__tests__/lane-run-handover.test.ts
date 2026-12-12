@@ -18,6 +18,8 @@ import {
   ORIGINAL_BRIEF_MARKER,
   originalBriefOf,
   MAX_HANDOVER_BRIEF_BYTES,
+  ARCHITECTURE_CONFIG_REVERT_REASON,
+  isArchitectureConfigPath,
 } from '../lane-run-handover.js';
 import type { HandoverFinding, RenderHandoverBriefInput } from '../lane-run-handover.js';
 
@@ -1339,5 +1341,119 @@ describe('renderHandoverBrief edit boundaries and path lists', () => {
       ok: false,
       reason: 'secret-shaped-input',
     });
+  });
+});
+
+describe('renderHandoverBrief revert section', () => {
+  const gateInput = (partial: Record<string, unknown> = {}): RenderHandoverBriefInput =>
+    input({ source: 'gate', gateReasonCodes: ['gate-failed'], isProxy: types.isProxy, ...partial });
+
+  const renderedResult = (partial: Record<string, unknown> = {}) => {
+    const result = renderHandoverBrief(gateInput(partial));
+    if (!result.ok) {
+      throw new Error('expected an ok render, got ' + result.reason);
+    }
+    return result;
+  };
+  const rendered = (partial: Record<string, unknown> = {}): string => renderedResult(partial).text;
+
+  const HEADING = `## Revert these files (reason: ${ARCHITECTURE_CONFIG_REVERT_REASON})`;
+  const fenceAfter = (text: string, heading: string): string[] => {
+    const lines = text.split('\n');
+    const open = lines.indexOf('```', lines.indexOf(heading));
+    const close = lines.indexOf('```', open + 1);
+    return lines.slice(open + 1, close);
+  };
+
+  it('renders a revert section with the architecture-config-outside-owned reason when a diff refusal path is under .architecture', () => {
+    const text = rendered({ diffRefusalPaths: ['.architecture/layout.yaml'] });
+    expect(text.split('\n')).toContain('## Revert these files (reason: architecture-config-outside-owned)');
+    expect(fenceAfter(text, HEADING)).toEqual(['.architecture/layout.yaml']);
+  });
+
+  it('lists only the architecture and tsconfig paths in the revert section, not the other diff refusal paths', () => {
+    const text = rendered({
+      diffRefusalPaths: ['.architecture/layout.yaml', 'packages/x/tsconfig.build.json', 'docs/x.md', 'package.json'],
+    });
+    expect(fenceAfter(text, HEADING)).toEqual(['.architecture/layout.yaml', 'packages/x/tsconfig.build.json']);
+    expect(fenceAfter(text, '## Diff-check offending paths')).toEqual([
+      '.architecture/layout.yaml',
+      'packages/x/tsconfig.build.json',
+      'docs/x.md',
+      'package.json',
+    ]);
+    const revertBlock = text.slice(text.indexOf(HEADING));
+    expect(revertBlock).not.toContain('docs/x.md');
+    expect(revertBlock).not.toContain('package.json');
+  });
+
+  it('renders no revert section and no reason code when no diff refusal path is architecture or tsconfig', () => {
+    const near = ['tsconfig.json.bak', 'xtsconfig.json', '.architecturex/a', 'my.architecture/a', 'docs/x.md'];
+    const without = rendered({ diffRefusalPaths: near });
+    const withPath = rendered({ diffRefusalPaths: [...near, '.architecture/x'] });
+    expect(without).not.toContain('## Revert these files');
+    expect(without).not.toContain(ARCHITECTURE_CONFIG_REVERT_REASON);
+    expect(withPath).toContain(HEADING);
+    expect(fenceAfter(withPath, HEADING)).toEqual(['.architecture/x']);
+    for (const path of ['TSCONFIG.JSON', 'a/b/tsconfig.app.json']) {
+      expect(fenceAfter(rendered({ diffRefusalPaths: [path] }), HEADING)).toEqual([path]);
+    }
+  });
+
+  it('keeps numberedFixes identical with and without the revert section', () => {
+    const without = renderedResult({ diffRefusalPaths: ['docs/x.md'] });
+    const withPath = renderedResult({ diffRefusalPaths: ['docs/x.md', '.architecture/x'] });
+    expect(without.text).not.toContain(HEADING);
+    expect(withPath.text).toContain(HEADING);
+    expect(withPath.numberedFixes).toEqual(without.numberedFixes);
+  });
+
+  describe('regression: already passing before this change', () => {
+    it('refuses invalid-diff-refusal-paths and renders no revert section for null, non-array, hole, throwing getter, Proxy (types.isProxy), array-like with lying length, and 201 entries', () => {
+      const throwing: unknown[] = ['.architecture/x'];
+      Object.defineProperty(throwing, 0, {
+        get: () => {
+          throw new Error('read');
+        },
+        enumerable: true,
+      });
+      const cases: readonly (readonly [string, unknown])[] = [
+        ['null', null],
+        ['non-array', { 0: '.architecture/x', length: 1 }],
+        ['hole', new Array(2)],
+        ['throwing getter', throwing],
+        ['Proxy', new Proxy(['.architecture/x'], {})],
+        ['lying length', { length: 2 ** 32 }],
+        ['201 entries', Array.from({ length: 201 }, (_, index) => `.architecture/p${index}`)],
+      ];
+      for (const [label, value] of cases) {
+        expect(renderHandoverBrief(gateInput({ diffRefusalPaths: value })), label).toEqual({
+          ok: false,
+          reason: 'invalid-diff-refusal-paths',
+        });
+      }
+    });
+
+    it('refuses invalid-diff-refusal-paths for .architecture/../x and for a number element, and secret-shaped-input for a secret-shaped path', () => {
+      for (const value of [['.architecture/../x'], [7]]) {
+        expect(renderHandoverBrief(gateInput({ diffRefusalPaths: value }))).toEqual({
+          ok: false,
+          reason: 'invalid-diff-refusal-paths',
+        });
+      }
+      const secretShaped = ['ghp', 'a1B2'.repeat(9)].join('_');
+      expect(renderHandoverBrief(gateInput({ diffRefusalPaths: [secretShaped] }))).toEqual({
+        ok: false,
+        reason: 'secret-shaped-input',
+      });
+    });
+  });
+
+  it('isArchitectureConfigPath returns false for null, undefined, 5 and a Proxy, and true for .architecture/x', () => {
+    expect(isArchitectureConfigPath(null)).toBe(false);
+    expect(isArchitectureConfigPath(undefined)).toBe(false);
+    expect(isArchitectureConfigPath(5)).toBe(false);
+    expect(isArchitectureConfigPath(new Proxy({}, {}))).toBe(false);
+    expect(isArchitectureConfigPath('.architecture/x')).toBe(true);
   });
 });
