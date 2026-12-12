@@ -215,6 +215,21 @@ describe('cloneForAttemptFromProfiles', () => {
     expect(await cloneForAttemptFromProfiles(l, { worktreePath: '/srv/wt/lane-1' })).toBe('/srv/clone');
   });
 
+  it('refuses a worktree path that is not absolute or that normalisation would change', async () => {
+    const l = lister([{ h: { path: '/srv/clone', worktreeRoot: '/srv/wt' } }, { h: { path: '/srv/outside', worktreeRoot: '/srv/outside' } }]);
+    for (const worktreePath of ['/srv/wt/../outside/lane', '/srv/wt/./lane', '/srv/wt//lane', 'srv/wt/lane', '/srv/wt/lane/..', '']) {
+      expect(await cloneForAttemptFromProfiles(l, { worktreePath })).toBeNull();
+    }
+  });
+
+  it('requires the clone host key to match the recorded host when the record carries one', async () => {
+    const l = lister([{ a: { path: '/srv/ca', worktreeRoot: '/srv/wt' } }, { b: { path: '/srv/cb', worktreeRoot: '/srv/wt' } }]);
+    expect(await cloneForAttemptFromProfiles(l, { worktreePath: '/srv/wt/x', runner: { host: 'b' } })).toBe('/srv/cb');
+    expect(await cloneForAttemptFromProfiles(l, { worktreePath: '/srv/wt/x', runner: { host: 'c' } })).toBeNull();
+    // No recorded host: the two matching clones are ambiguous.
+    expect(await cloneForAttemptFromProfiles(l, { worktreePath: '/srv/wt/x', runner: { host: null } })).toBeNull();
+  });
+
   it('is null for no match, an ambiguous match, a refused listing or a throwing listing', async () => {
     expect(await cloneForAttemptFromProfiles(lister([]), { worktreePath: '/srv/wt/lane-1' })).toBeNull();
     const two = lister([{ a: { path: '/c1', worktreeRoot: '/srv/wt' } }, { b: { path: '/c2', worktreeRoot: '/srv/wt' } }]);
