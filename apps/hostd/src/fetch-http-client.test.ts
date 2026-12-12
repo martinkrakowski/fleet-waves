@@ -114,6 +114,53 @@ describe('createFetchHttpClient', () => {
     expect(message).toBe('response-too-large');
   });
 
+  it('a Uint8Array subclass reporting byteLength 0 still trips response-too-large', async () => {
+    const body = chunkedBody([new LyingBytes(60), new LyingBytes(60), new LyingBytes(60)]);
+    const client = createFetchHttpClient({ fetch: stubFetch(() => ({ status: 200, body: body.stream })) });
+
+    const message = await messageOf(client.request(httpRequest()));
+    expect(message).toBe('response-too-large');
+    expect(body.onCancel).toHaveBeenCalledTimes(1);
+    expect(body.pulls()).toBeLessThanOrEqual(2);
+  });
+
+  it('a failure while assembling the response body is mapped to http-failed', async () => {
+    let first: Uint8Array | undefined;
+    let pulls = 0;
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pulls += 1;
+          if (pulls === 1) {
+            first = bytes(10);
+            controller.enqueue(first);
+          } else {
+            if (first) {
+              const buffer = first.buffer as ArrayBuffer;
+              // the structured-transfer form is not in this package's lib
+              // target; the cast keeps the runtime behaviour without a
+              // compiler option change
+              const detach = structuredClone as unknown as (
+                value: ArrayBuffer,
+                options: { transfer: ArrayBuffer[] },
+              ) => ArrayBuffer;
+              detach(buffer, { transfer: [buffer] });
+            }
+            controller.close();
+          }
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const client = createFetchHttpClient({ fetch: stubFetch(() => ({ status: 200, body: stream })) });
+
+    const message = await messageOf(client.request(httpRequest()));
+    expect(message).toBe('http-failed');
+    expect(message).not.toContain('RangeError');
+    expect(message).not.toContain('TypeError');
+    expect(message).not.toContain(CANARY);
+  });
+
   it('a body of exactly maxResponseBytes is accepted and one byte more is refused', async () => {
     const exact = chunkedBody([bytes(50), bytes(50)]);
     const client = createFetchHttpClient({ fetch: stubFetch(() => ({ status: 200, body: exact.stream })) });
@@ -175,6 +222,7 @@ describe('createFetchHttpClient', () => {
       ['a fetch that rejects', async () => {
         throw new Error(CANARY);
       }],
+      ['a zero status', () => ({ status: 0, body: null })],
       ['a non-integer status', () => ({ status: 200.5, body: null })],
       ['an out-of-range status', () => ({ status: 700, body: null })],
       ['a string status', () => ({ status: '200', body: null })],
@@ -281,41 +329,6 @@ describe('createFetchHttpClient', () => {
     expect(message).not.toContain(CANARY);
     expect(message).not.toContain('runner.example.test');
     expect(body.onCancel).toHaveBeenCalledTimes(1);
-  });
-
-  it('a Uint8Array subclass reporting byteLength 0 still trips response-too-large', async () => {
-    const body = chunkedBody([new LyingBytes(60), new LyingBytes(60), new LyingBytes(60)]);
-    const client = createFetchHttpClient({ fetch: stubFetch(() => ({ status: 200, body: body.stream })) });
-
-    const message = await messageOf(client.request(httpRequest()));
-    expect(message).toBe('response-too-large');
-    expect(body.onCancel).toHaveBeenCalledTimes(1);
-    expect(body.pulls()).toBeLessThanOrEqual(2);
-  });
-
-  it('a failure while assembling the response body is mapped to http-failed', async () => {
-    const backing = new ArrayBuffer(3, { maxByteLength: 10 });
-    const growing = new Uint8Array(backing).fill(9);
-    let pulls = 0;
-    const stream = new ReadableStream<Uint8Array>(
-      {
-        pull(controller) {
-          pulls += 1;
-          if (pulls === 1) controller.enqueue(growing);
-          else {
-            backing.resize(10);
-            controller.close();
-          }
-        },
-      },
-      { highWaterMark: 0 },
-    );
-    const client = createFetchHttpClient({ fetch: stubFetch(() => ({ status: 200, body: stream })) });
-
-    const message = await messageOf(client.request(httpRequest()));
-    expect(message).toBe('http-failed');
-    expect(message).not.toContain('RangeError');
-    expect(message).not.toContain(CANARY);
   });
 
   it('defaultFetch handles 200, unfollowed 302, response-too-large, abort and refused on loopback', async () => {

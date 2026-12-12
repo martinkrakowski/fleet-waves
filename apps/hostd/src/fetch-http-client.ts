@@ -26,8 +26,10 @@ function httpFailed(): Error {
 }
 
 function byteLengthOf(chunk: Uint8Array): number {
+  if (typeof nativeByteLength !== 'function') throw httpFailed();
   try {
-    if (nativeByteLength === undefined) throw httpFailed();
+    // a hostile public getter is refused; the native slot is what gets counted
+    void chunk.byteLength;
     return nativeByteLength.call(chunk) as number;
   } catch {
     throw httpFailed();
@@ -52,7 +54,7 @@ function limitOf(request: HttpRequest): number {
 }
 
 function isStatus(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && (value === 0 || (value >= 100 && value <= 599));
+  return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599;
 }
 
 function openReader(stream: unknown): ChunkReader {
