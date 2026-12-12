@@ -27,7 +27,7 @@ describe("pull transport vectors shared with the host agent", () => {
   });
 
   it("refuses the job ids the transport refuses at send", () => {
-    for (const jobId of ["..", ".", "a%2Fb", "a\\b", "a\nb", "x".repeat(129), "-a"]) {
+    for (const jobId of ["..", ".", "a%2Fb", "a\\b", "a\nb", "x".repeat(129), "-a", "a~b"]) {
       expect(RUNNER_ID_PATTERN.test(jobId)).toBe(false);
       expect(classifyRunnerPath(`/runner/v1/jobs/${jobId}/frames`)).not.toBe("job");
     }
@@ -41,6 +41,17 @@ describe("pull transport vectors shared with the host agent", () => {
       expect(classifyRunnerPath(path)).not.toBe("job");
     }
     expect(classifyRunnerPath("/runner/v1/leases")).toBe("pull");
+  });
+
+  it("accepts bearer tokens of 32 and 256 characters and refuses 31 and 257, as the transport does", () => {
+    for (const length of [32, 256]) {
+      expect(RUNNER_TOKEN_PATTERN.test("a".repeat(length))).toBe(true);
+      expect(readBearerToken(`Bearer ${"a".repeat(length)}`)).toBe("a".repeat(length));
+    }
+    for (const length of [31, 257]) {
+      expect(RUNNER_TOKEN_PATTERN.test("a".repeat(length))).toBe(false);
+      expect(readBearerToken(`Bearer ${"a".repeat(length)}`)).toBeNull();
+    }
   });
 
   it("accepts exactly the bearer shapes the transport emits and refuses its near misses", () => {
