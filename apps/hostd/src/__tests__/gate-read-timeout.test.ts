@@ -62,6 +62,23 @@ async function waitForExit(pid: number): Promise<boolean> {
   return !isLive(pid);
 }
 
+function groupLive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForGroupExit(pgid: number): Promise<boolean> {
+  for (let waited = 0; waited < 5000; waited += 50) {
+    if (!groupLive(pgid)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return !groupLive(pgid);
+}
+
 beforeAll(() => {
   mkdirSync(TMP_ROOT, { recursive: true });
   stateRoot = mkdtempSync(path.join(TMP_ROOT, 'gate-timeout-'));
@@ -84,6 +101,8 @@ describe('gate.poll past the deadline', () => {
       writeFileSync(path.join(dir, 'pid'), `${pid}\n`);
       expect(stateOf(await handler.handle({ jobRef: ref(1) }))).toBe('TIMEOUT');
       expect(await waitForExit(pid)).toBe(true);
+      // The whole group must be gone, so an orphaned `sleep` would fail here.
+      expect(await waitForGroupExit(pid)).toBe(true);
       expect(existsSync(path.join(dir, 'timed-out'))).toBe(true);
       expect(stateOf(await handler.handle({ jobRef: ref(1) }))).toBe('TIMEOUT');
     } finally {

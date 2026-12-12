@@ -111,7 +111,7 @@ function blockingHandler(): { handler: VerbHandler; calls: Array<(value: JsonObj
   return { handler, calls };
 }
 
-const GATE_KEY = '0123456789abcdef'.repeat(4);
+const FLEET_TEST_SESSION_KEY = createHash('sha256').update('session-key').digest('hex');
 const GATE_START_ARGS: JsonObject = {
   repository: 'repo',
   worktree: '/srv/wt/a',
@@ -119,7 +119,7 @@ const GATE_START_ARGS: JsonObject = {
   jobRef: 'abcdef0123456789abcdef01-c1',
   runId: 'run-1',
   timeoutSeconds: 60,
-  key: GATE_KEY,
+  key: FLEET_TEST_SESSION_KEY,
 };
 const GATE_RESULT: JsonObject = { state: 'RUNNING', start: 1, deadline: 2, code: null, ended: null, mac: null };
 
@@ -587,10 +587,10 @@ describe('hostd stdio session', () => {
     // they guard the session layer only. The digest equality below is the assertion that fails without the fix.
     for (const name of await readdir(dir, { recursive: true })) {
       const full = path.join(dir, name);
-      if ((await stat(full)).isFile()) expect(await readFile(full, 'utf8'), name).not.toContain(GATE_KEY);
+      if ((await stat(full)).isFile()) expect(await readFile(full, 'utf8'), name).not.toContain(FLEET_TEST_SESSION_KEY);
     }
-    expect(process.argv.join(' ')).not.toContain(GATE_KEY);
-    expect(JSON.stringify(process.env)).not.toContain(GATE_KEY);
+    expect(process.argv.join(' ')).not.toContain(FLEET_TEST_SESSION_KEY);
+    expect(JSON.stringify(process.env)).not.toContain(FLEET_TEST_SESSION_KEY);
     const canonicalBad = '{"command":"build","jobRef":"abcdef0123456789abcdef01-c1","repository":"repo","runId":"run-1","timeoutSeconds":0,"worktree":"/srv/wt/a"}';
     expect(audit[1]['argsDigest']).toBe(createHash('sha256').update(canonicalBad, 'utf8').digest('hex'));
   });
