@@ -43,7 +43,7 @@ import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPo
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
-import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
+import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS, readPlainRecord } from '@fleet/shared';
 import { APPEND_SCORECARD_MAX_ATTEMPTS } from './AppendScorecardUseCase.use-case.js';
 
 /** Journal entries above this per run make the store unreadable, never partial. */
@@ -291,6 +291,15 @@ interface ValidRowShape {
   readonly firstPassModel: string | null;
 }
 
+const FIRST_PASS_MODEL_SCHEMA = { firstPassModel: { kind: 'string', maxLength: 256, optional: true } } as const;
+
+/** The row's `firstPassModel` read only as an own data property (an accessor is never invoked); null unless a plain, non-secret-shaped string. */
+function ownDataModelOf(record: Record<string, unknown>): string | null {
+  const read = readPlainRecord(record, FIRST_PASS_MODEL_SCHEMA);
+  const value = read.ok && Object.hasOwn(read.value, 'firstPassModel') ? read.value.firstPassModel : undefined;
+  return typeof value === 'string' && LANE_SCORECARD_MODEL_PATTERN.test(value) && !isSecretShaped(value) ? value : null;
+}
+
 /** The row's fields when every one carries a value a row may hold; null otherwise (or when a getter throws). */
 function validRowShapeOf(row: unknown): ValidRowShape | null {
   try {
@@ -342,13 +351,7 @@ function validRowShapeOf(row: unknown): ValidRowShape | null {
     },
     verificationResult: verificationResult as (typeof LANE_SCORECARD_VERIFICATION_RESULTS)[number],
     durationMs,
-    firstPassModel:
-      Object.hasOwn(record, 'firstPassModel') &&
-      typeof record.firstPassModel === 'string' &&
-      LANE_SCORECARD_MODEL_PATTERN.test(record.firstPassModel) &&
-      !isSecretShaped(record.firstPassModel)
-        ? record.firstPassModel
-        : null,
+    firstPassModel: ownDataModelOf(record),
   };
   } catch {
     return null;
