@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -12,8 +12,8 @@ import { createGateStartHandler } from '../handlers/gate-start.js';
 import { runSession, type VerbHandlerOutcome } from '../session.js';
 
 const TMP_ROOT = '/tmp/opencode';
-const KEY = '0123456789abcdef'.repeat(4);
-const OTHER_KEY = 'fedcba9876543210'.repeat(4);
+const FLEET_TEST_CANARY_A = createHash('sha256').update('canary-a').digest('hex');
+const FLEET_TEST_CANARY_B = createHash('sha256').update('canary-b').digest('hex');
 const JOB_REF = `${'a'.repeat(24)}-c1`;
 const EXIT_ARGV = ['/bin/sh', '-c', 'exit 3'];
 
@@ -60,7 +60,7 @@ function startArgs(fx: Fixture, overrides: Record<string, unknown> = {}): Record
     jobRef: JOB_REF,
     runId: 'run-1',
     timeoutSeconds: 600,
-    key: KEY,
+    key: FLEET_TEST_CANARY_A,
     ...overrides,
   };
 }
@@ -143,7 +143,7 @@ describe('gate.start handler', () => {
     expect(first).toMatchObject({ state: 'RUNNING' });
     await until(() => existsSync(path.join(jobDir, 'pid')));
 
-    const second = resultOf(await handler.handle(startArgs(fx, { runId: 'run-2', key: OTHER_KEY })));
+    const second = resultOf(await handler.handle(startArgs(fx, { runId: 'run-2', key: FLEET_TEST_CANARY_B })));
     expect(second).toEqual({ state: 'EXISTS', ...NULL_SHAPE });
     expect(await readFile(path.join(jobDir, 'meta'), 'utf8')).toMatch(/ run-1\n$/);
     expect(readdirSync(jobDir).filter((name) => name === 'pid')).toHaveLength(1);
@@ -214,6 +214,22 @@ describe('gate.start handler', () => {
     expect(keys.filter((key) => !['PATH', 'HOME', 'TMPDIR', 'LANG', 'PWD'].includes(key))).toEqual([]);
   });
 
+  it('the wrapper pid recorded for the job is the leader of its own process group and session', async () => {
+    const fx = await fixture();
+    const handler = handlerFor(fx, ['/bin/sh', '-c', 'sleep 3']);
+    const jobDir = path.join(fx.stateDir, JOB_REF);
+    expect(resultOf(await handler.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await until(() => existsSync(path.join(jobDir, 'pid')));
+    const pid = Number(readFileSync(path.join(jobDir, 'pid'), 'utf8').trim());
+    // The spawn-wait timeout signals -child.pid, which is only the wrapper's group when
+    // the spawned process is the wrapper itself (setsid did not fork): pgrp and session equal the pid.
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    expect(Number(fields[2])).toBe(pid);
+    expect(Number(fields[3])).toBe(pid);
+    process.kill(-pid, 'SIGKILL');
+  });
+
   it('the exit record carries a MAC the conductor existing verifier accepts', async () => {
     const fx = await fixture();
     const handler = handlerFor(fx, EXIT_ARGV);
@@ -225,16 +241,16 @@ describe('gate.start handler', () => {
     expect(code).toBe('3');
     expect(ended).toMatch(/^[0-9]+$/);
     expect(mac).toMatch(/^[0-9a-f]{64}$/);
-    expect(verifies(KEY, JOB_REF, 3, ended, mac)).toBe(true);
-    expect(verifies(OTHER_KEY, JOB_REF, 3, ended, mac)).toBe(false);
-    expect(verifies(KEY, JOB_REF, 4, ended, mac)).toBe(false);
-    expect(verifies(KEY, `${'b'.repeat(24)}-c1`, 3, ended, mac)).toBe(false);
+    expect(verifies(FLEET_TEST_CANARY_A, JOB_REF, 3, ended, mac)).toBe(true);
+    expect(verifies(FLEET_TEST_CANARY_B, JOB_REF, 3, ended, mac)).toBe(false);
+    expect(verifies(FLEET_TEST_CANARY_A, JOB_REF, 4, ended, mac)).toBe(false);
+    expect(verifies(FLEET_TEST_CANARY_A, `${'b'.repeat(24)}-c1`, 3, ended, mac)).toBe(false);
 
     const polled = resultOf(await createGatePollHandler({ config: loaded(fx, EXIT_ARGV) }).handle({ jobRef: JOB_REF }));
     expect(polled).toMatchObject({ state: 'FINISHED', code: 3, mac });
 
     for (const name of readdirSync(jobDir)) {
-      expect(readFileSync(path.join(jobDir, name), 'utf8')).not.toContain(KEY);
+      expect(readFileSync(path.join(jobDir, name), 'utf8')).not.toContain(FLEET_TEST_CANARY_A);
     }
   });
 

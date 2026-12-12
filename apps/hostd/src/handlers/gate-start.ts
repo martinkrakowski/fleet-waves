@@ -145,7 +145,10 @@ function launch(setsid: string, argv: readonly string[], cwd: string, key: strin
   return new Promise((resolve) => {
     let child: ChildProcess;
     try {
-      child = spawn(setsid, argv, { cwd, detached: true, stdio: ['pipe', 'ignore', 'ignore'], env: gateChildEnv(process.env) });
+      // Not detached: setsid forks when it is already a group leader, which would leave the
+      // spawned pid outside the wrapper's group. As a non-leader it starts the new session in
+      // place, so the spawned pid is the wrapper's own group id.
+      child = spawn(setsid, argv, { cwd, stdio: ['pipe', 'ignore', 'ignore'], env: gateChildEnv(process.env) });
     } catch {
       resolve(false);
       return;

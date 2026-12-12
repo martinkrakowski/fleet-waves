@@ -177,8 +177,8 @@ async function parseConfig(value: unknown, stateDir: string): Promise<ConfigLoad
   const gateCommands = declaredGateCommands === undefined ? undefined : readGateCommands(declaredGateCommands);
   if (declaredGateCommands !== undefined && gateCommands === undefined) return MALFORMED;
 
-  // `gateStateDir` is the only accepted spelling: no environment variable is
-  // read anywhere in hostd. When omitted the gate jobs live beside the other
+  // `gateStateDir` is the only accepted spelling: no environment variable
+  // configures hostd (the gate child's allow-listed variables are copied, never read as settings). When omitted the gate jobs live beside the other
   // state; when present it must be a non-empty absolute path without NUL that
   // stays outside every configured worktree root, so a job directory can
   // never alias a worktree path the agent is asked to confine.
