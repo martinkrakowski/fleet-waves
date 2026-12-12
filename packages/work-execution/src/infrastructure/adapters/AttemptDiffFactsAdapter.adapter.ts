@@ -20,6 +20,8 @@ import type {
 } from '../../application/ports/out/AttemptDiffFactsPort.out-port.js';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { AttemptRecord } from '../../domain/execution-records.js';
+import { posix } from 'node:path';
+
 import { pathUnderPrefix } from '../../domain/lane-diff-check.js';
 import { hardenedGitArgv } from './LaneDiffCheckAdapter.adapter.js';
 
@@ -198,8 +200,15 @@ export interface DiffFactsProfileLister {
  */
 export async function cloneForAttemptFromProfiles(
   lister: DiffFactsProfileLister,
-  attempt: Pick<AttemptRecord, 'worktreePath'>,
+  attempt: Pick<AttemptRecord, 'worktreePath'> & { readonly runner?: { readonly host?: string | null } | null },
 ): Promise<string | null> {
+  const worktreePath = attempt.worktreePath;
+  // A path that is not absolute, or that normalisation would change (a `.` or
+  // `..` segment, a doubled slash), could select another profile's clone.
+  if (typeof worktreePath !== 'string' || !posix.isAbsolute(worktreePath) || posix.normalize(worktreePath) !== worktreePath) {
+    return null;
+  }
+  const recordedHost = attempt.runner?.host;
   try {
     const listed = await lister.listProjectProfiles({ status: 'active' });
     if (listed.outcome !== 'listed' || !('profiles' in listed)) {
@@ -207,8 +216,11 @@ export async function cloneForAttemptFromProfiles(
     }
     const matches = new Set<string>();
     for (const profile of listed.profiles) {
-      for (const clone of Object.values(profile.clones)) {
-        if (pathUnderPrefix(attempt.worktreePath, clone.worktreeRoot)) {
+      for (const [hostKey, clone] of Object.entries(profile.clones)) {
+        if (typeof recordedHost === 'string' && recordedHost !== '' && hostKey !== recordedHost) {
+          continue;
+        }
+        if (pathUnderPrefix(worktreePath, clone.worktreeRoot)) {
           matches.add(clone.path);
         }
       }
