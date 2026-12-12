@@ -16,7 +16,7 @@ import { CLI_REVIEW_ARGV_TEMPLATES, createCliReviewTransport } from './CliReview
 import type { CliReviewSpawn } from './CliReviewTransport.adapter.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
 import { createSdkApiReviewGenerate } from './ApiReviewProvider.js';
-import { createApiReviewTransport } from './ApiReviewTransport.adapter.js';
+import { apiKindPlanOf, createApiReviewTransport } from './ApiReviewTransport.adapter.js';
 import type { ApiReviewGenerate, ApiSchemaEnforcement } from './ApiReviewTransport.adapter.js';
 import { createOcmReviewTransport, DEFAULT_REVIEW_TIMEOUT_MS, ReviewTransportError } from './OcmReviewTransport.adapter.js';
 import type { ReviewFallbackCode } from '../../domain/evidence-records.js';
@@ -200,7 +200,13 @@ function parseSeat(value: unknown): ParsedSeat | null {
     return null;
   }
   const reviewApiModel = readOptionalString('reviewApiModel');
-  if (reviewApiModel === null) {
+  if (
+    reviewApiModel === null ||
+    (reviewApiModel !== undefined &&
+      (reviewApiModel.trim().length === 0 ||
+        reviewApiModel.length > MAX_REVIEWER_MODEL_BYTES ||
+        new TextEncoder().encode(reviewApiModel).length > MAX_REVIEWER_MODEL_BYTES))
+  ) {
     return null;
   }
   const agent = readOptionalString('agent');
@@ -700,7 +706,10 @@ function apiFirstSeatOf(options: ReviewTransportRouterOptions, seat: ReviewTrans
   ) {
     return null;
   }
-  if (!isSameModelFamily(underlyingModelFamily(apiModel), underlyingModelFamily(seat.model))) {
+  // An empty family (an id the family rule cannot place) is no match: the
+  // same-family helper treats it as compatible, which is the wrong way here.
+  const apiFamily = underlyingModelFamily(apiModel);
+  if (apiFamily === '' || !isSameModelFamily(apiFamily, underlyingModelFamily(seat.model))) {
     return null;
   }
   return { ...seat, model: apiModel };
@@ -720,7 +729,11 @@ async function runOpencodeOrApiFirst(
   request: RunIndependentReviewRequest,
 ): Promise<IndependentReviewTransportResult> {
   const apiSeat = apiFirstSeatOf(options, seat);
-  if (apiSeat === null) {
+  // The api transport refuses an unknown kind and a kind without a diff before
+  // any call; those go straight to opencode rather than being stamped a fallback.
+  const kind: unknown = request.kind;
+  const kindPlan = kind === undefined ? undefined : apiKindPlanOf(kind);
+  if (apiSeat === null || (kind !== undefined && (kindPlan === null || kindPlan === undefined || !kindPlan.diff))) {
     return runOpencode(options, seat, location, request);
   }
   const budgetMs = options.timeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS;

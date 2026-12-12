@@ -1246,6 +1246,34 @@ describe('ReviewTransportRouter', () => {
       expect('fallbackCode' in result).toBe(false);
     });
 
+    it('a reviewApiModel with an empty family stays on opencode with no api call and no fallback stamp', async () => {
+      const seat: ReviewTransportSeat = { ...OPTED_SEAT, reviewApiModel: 'openai/4o-mini' };
+      const { router, spawns, generated } = harness(passes, {}, seat);
+      const result = await router(OPTED_REQUEST);
+      expect(generated).toHaveLength(0);
+      expect(spawns.length).toBeGreaterThan(0);
+      expect(result.transport).toBe('opencode');
+      expect('fallbackFrom' in result).toBe(false);
+    });
+
+    it('a brief-verify review goes straight to opencode with no api call and no fallback stamp', async () => {
+      const { router, spawns, generated } = harness(passes);
+      const result = await router({ ...OPTED_REQUEST, kind: 'brief-verify' } as RunIndependentReviewRequest).catch(
+        (error: unknown) => error,
+      );
+      expect(generated).toHaveLength(0);
+      expect(spawns.length + (result instanceof Error ? 1 : 0)).toBeGreaterThan(0);
+      expect(result).not.toHaveProperty('fallbackFrom');
+    });
+
+    it('a reviewApiModel that is empty or over the length cap refuses the seat', async () => {
+      for (const reviewApiModel of ['', '   ', 'x'.repeat(257)]) {
+        const { router, generated } = harness(passes, {}, { ...OPTED_SEAT, reviewApiModel });
+        await expect(router(OPTED_REQUEST)).rejects.toMatchObject({ code: 'seat-none' });
+        expect(generated).toHaveLength(0);
+      }
+    });
+
     it('a seat with a variant stays on opencode', async () => {
       const { router, generated } = harness(passes, {}, { ...OPTED_SEAT, variant: 'low' });
       const result = await router(OPTED_REQUEST);
