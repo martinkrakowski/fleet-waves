@@ -84,6 +84,15 @@ function strictIdentity(result: unknown): RunnerIdentity | null {
   return { runnerId, hostScope };
 }
 
+/** A well-formed refusal that is about the credential itself; "unavailable" and the rest are server faults. */
+function definitiveRefusal(result: unknown): boolean {
+  if (ownData(result, "ok") !== false) {
+    return false;
+  }
+  const reason = ownData(result, "reason");
+  return reason === "unknown" || reason === "malformed";
+}
+
 type Credential = { kind: "identity"; identity: RunnerIdentity } | { kind: "refused" } | { kind: "fault" };
 
 /** A well-formed refusal is "refused"; no port, a throwing port or a malformed result is a server "fault". */
@@ -98,7 +107,7 @@ function authenticateRunner(token: string): Credential {
     if (identity !== null) {
       return { kind: "identity", identity };
     }
-    return ownData(result, "ok") === false ? { kind: "refused" } : { kind: "fault" };
+    return definitiveRefusal(result) ? { kind: "refused" } : { kind: "fault" };
   } catch {
     return { kind: "fault" };
   }
@@ -199,7 +208,7 @@ export default defineEventHandler(async (event) => {
   }
   const verdict = ownData(verified, "ok");
   if (verdict !== true) {
-    return failed(event, 401, keys, verdict === false);
+    return failed(event, 401, keys, definitiveRefusal(verified));
   }
   const bodyRefusal = await readRunnerBody(event);
   if (bodyRefusal !== null) {

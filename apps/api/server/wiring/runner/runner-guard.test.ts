@@ -427,6 +427,26 @@ describe("runner request limits", () => {
     expect((await send(PULL, { headers: bearer(runnerToken) })).response.status).toBe(200);
   });
 
+  it("does not count an unavailable port against a valid token, which works once the port recovers", async () => {
+    let up = false;
+    configureRunnerCredentialPort({
+      authenticate: (token) =>
+        up && token === runnerToken
+          ? { ok: true, identity: { runnerId: "runner-a", hostScope: "host-a" } }
+          : { ok: false, reason: "unavailable" },
+    });
+    configureJobTokenVerifierPort({
+      verify: (token) => (up && token === jobToken ? { ok: true } : { ok: false, reason: "unavailable" }),
+    });
+    for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES + 5; i += 1) {
+      expect((await send(PULL, { headers: bearer(runnerToken) })).response.status).toBe(401);
+      expect((await send(JOB, { headers: bearer(jobToken) })).response.status).toBe(401);
+    }
+    up = true;
+    expect((await send(PULL, { headers: bearer(runnerToken) })).response.status).toBe(200);
+    expect((await send(JOB, { headers: bearer(jobToken) })).response.status).toBe(200);
+  });
+
   it("does not count 404, origin, 413 or 429 refusals toward the budget", async () => {
     for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES + 5; i += 1) {
       expect((await send("/runner/v1/other", { headers: bearer(runnerToken) })).response.status).toBe(404);
