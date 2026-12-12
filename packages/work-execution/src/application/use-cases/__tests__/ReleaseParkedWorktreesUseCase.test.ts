@@ -810,6 +810,78 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     expect(journal).toEqual([]);
   });
 
+  it('a stop asked for before the sweep starts no run and says so', async () => {
+    const { useCase, calls, journal } = setup();
+    useCase.requestStop();
+    expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ outcome: 'completed', released: [], stopped: true });
+    expect(calls).toEqual([]);
+    expect(journal).toEqual([]);
+  });
+
+  it('a stop asked for during the push ends the run untouched: no patch, reset, removal or journal entry', async () => {
+    const holder: { stop: () => void } = { stop: () => undefined };
+    const { useCase, calls, journal } = setup({
+      inspect: () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) }),
+      push: () => {
+        holder.stop();
+        return { outcome: 'pushed' };
+      },
+    });
+    holder.stop = () => useCase.requestStop();
+    const result = await useCase.releaseParkedWorktrees(REAL);
+    expect(result).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'stopped' }] });
+    expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote']);
+    expect(journal).toEqual([]);
+  });
+
+  it('a stop asked for once the reset has begun still finishes the removal and the journal entry', async () => {
+    const holder: { stop: () => void } = { stop: () => undefined };
+    let inspected = 0;
+    const { useCase, calls, journal } = setup({
+      inspect: () => {
+        inspected += 1;
+        return { outcome: 'inspected', facts: facts({ status: { tracked: inspected === 1 ? 1 : 0, untracked: 0, unmerged: 0 } }) };
+      },
+      reset: () => {
+        holder.stop();
+        return { outcome: 'reset', headCommit: HEAD };
+      },
+    });
+    holder.stop = () => useCase.requestStop();
+    const result = await useCase.releaseParkedWorktrees(REAL);
+    expect(result).toMatchObject({ released: [{ runId: RUN, patchPath: PATCH }], refused: [] });
+    expect(calls.slice(-3)).toEqual(['inspect', 'remove', 'journal']);
+    expect(journal).toHaveLength(1);
+  });
+
+  it('reports running while a sweep is in flight and goes idle only after it settles', async () => {
+    let release: () => void = () => undefined;
+    const gateOpen = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { useCase } = setup({
+      push: async () => {
+        await gateOpen;
+        return { outcome: 'pushed' };
+      },
+    });
+    expect(useCase.isRunning()).toBe(false);
+    const sweep = useCase.releaseParkedWorktrees(REAL);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(useCase.isRunning()).toBe(true);
+    let idle = false;
+    void useCase.whenIdle().then(() => {
+      idle = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(idle).toBe(false);
+    release();
+    await sweep;
+    await useCase.whenIdle();
+    expect(idle).toBe(true);
+    expect(useCase.isRunning()).toBe(false);
+  });
+
   it('dry run reports the candidate and calls no push, patch, reset, removal or journal', async () => {
     const { useCase, calls, journal } = setup();
     expect(await useCase.releaseParkedWorktrees({ dryRun: true })).toMatchObject({

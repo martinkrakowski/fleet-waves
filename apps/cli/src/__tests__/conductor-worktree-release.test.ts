@@ -138,42 +138,49 @@ describe('conductor worktrees release (GCPARK1d)', () => {
     expect(text).toContain('/srv/wt/x.attempt-1.park.patch');
   });
 
-  it('passes a start deadline inside the lease for a live release and none for a dry run', async () => {
+  it('releases at most one run per live command, and lists freely in a dry run', async () => {
     const stateDir = tempStateDir();
     const live = stubbed(stateDir, completed());
-    const before = Date.now();
     await run(live.runtime, ['release', '--yes'], stateDir);
-    const deadline = (live.spy.mock.calls[0]![0] as { deadlineAtMs: number }).deadlineAtMs;
-    expect(deadline).toBeGreaterThanOrEqual(before + 24 * 60_000);
-    expect(deadline).toBeLessThanOrEqual(Date.now() + 26 * 60_000);
+    expect(live.spy.mock.calls[0]![0]).toMatchObject({ dryRun: false, maxReleases: 1 });
+    expect(live.spy.mock.calls[0]![0]).not.toHaveProperty('deadlineAtMs');
     const dry = stubbed(stateDir, completed());
     await run(dry.runtime, ['release'], stateDir);
-    expect(dry.spy.mock.calls[0]![0]).not.toHaveProperty('deadlineAtMs');
+    expect(dry.spy.mock.calls[0]![0]).not.toHaveProperty('maxReleases');
   });
 
-  it('exits 1 and says to run again when the start window ended before every run was looked at', async () => {
-    const stateDir = tempStateDir();
-    const { runtime } = stubbed(stateDir, completed({ dryRun: false, stoppedAtDeadline: true }));
-    const result = await run(runtime, ['release', '--yes'], stateDir);
-    expect(result.code).toBe(1);
-    expect(result.stderr.join('')).toContain('run it again');
-  });
-
-  it('releases the schedule lease on SIGINT and SIGTERM and exits 130 or 143', async () => {
+  it('on SIGINT or SIGTERM asks the use case to stop, holds the lease while it is still running, and frees it only after it settles', async () => {
     for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]] as const) {
       const stateDir = tempStateDir();
       const source = new EventEmitter();
-      const { runtime } = stubbed(stateDir, () => new Promise<ReleaseParkedWorktreesResult>(() => undefined));
-      const pending = run(runtime, ['release', '--yes'], stateDir, { signalSource: source, signalGraceMs: 20 });
+      let settle: (value: ReleaseParkedWorktreesResult) => void = () => undefined;
+      const inFlight = new Promise<ReleaseParkedWorktreesResult>((resolve) => {
+        settle = resolve;
+      });
+      const { runtime } = stubbed(stateDir, () => inFlight);
+      const useCase = runtime.conductor.releaseParkedWorktrees;
+      const stop = vi.spyOn(useCase, 'requestStop').mockImplementation(() => undefined);
+      // The stub does not count itself as running, so idleness follows the in-flight promise.
+      vi.spyOn(useCase, 'whenIdle').mockImplementation(() => inFlight.then(() => undefined));
+      const pending = run(runtime, ['release', '--yes'], stateDir, { signalSource: source });
       for (let i = 0; i < 200 && source.listenerCount(signal) === 0; i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
       source.emit(signal);
+      for (let i = 0; i < 200 && stop.mock.calls.length === 0; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(stop, signal).toHaveBeenCalledTimes(1);
+      // Well past any short grace period: the run in flight still holds the schedule lease.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const probe = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(stateDir));
+      expect(await probe.claim(Date.parse(NOW), false, 1000, true), signal).toBe('lock');
+      settle(completed({ dryRun: false, stopped: true }));
       const result = await pending;
       expect(result.code, signal).toBe(code);
-      expect(result.stderr.join('')).toContain('the lease was released');
+      expect(result.stderr.join('')).toContain('lease is held until the run in flight ends');
       const after = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(stateDir));
-      expect(await after.claim(Date.parse(NOW), false, 1000, true)).toBeNull();
+      expect(await after.claim(Date.parse(NOW), false, 1000, true), signal).toBeNull();
       expect(source.listenerCount('SIGINT') + source.listenerCount('SIGTERM')).toBe(0);
     }
   });

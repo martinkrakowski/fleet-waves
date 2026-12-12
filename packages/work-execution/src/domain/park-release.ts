@@ -49,7 +49,8 @@ export type WorktreeReleaseRefusalReason =
   | 'remove-refused'
   | 'remove-unknown'
   | 'journal-failed'
-  | 'protected-branch';
+  | 'protected-branch'
+  | 'stopped';
 
 /** Why a parked run was left alone without a refusal. */
 export type WorktreeReleaseSkipReason =
