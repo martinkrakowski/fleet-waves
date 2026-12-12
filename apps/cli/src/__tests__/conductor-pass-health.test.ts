@@ -37,6 +37,11 @@ function rec(outcome: 'ok' | 'failed', minutesAgo: number, id = `pass-${outcome}
   return { schemaVersion: 1, passId: id, atIso: ago(minutesAgo), outcome, reasonCode: outcome === 'ok' ? 'pass-completed' : 'pass-refused' };
 }
 
+/** The fields `append` takes: a record without its schema version. */
+function appendInput(record: ReturnType<typeof rec>) {
+  return { passId: record.passId, atIso: record.atIso, outcome: record.outcome, reasonCode: record.reasonCode };
+}
+
 function listed(outcomes: unknown) {
   return { outcome: 'listed', outcomes };
 }
@@ -341,8 +346,7 @@ describe('real store directory', () => {
     const dir = tempDir();
     const writer = new ConductorPassOutcomeStore({ stateDir: dir });
     for (const record of [rec('failed', 20), rec('ok', 10), rec('failed', 1)]) {
-      const { schemaVersion: _version, ...input } = record;
-      expect((await writer.append(input as never)).outcome).toBe('recorded');
+      expect((await writer.append(appendInput(record))).outcome).toBe('recorded');
     }
     const before = snapshot(dir);
     expect(Object.keys(before)).toContain('conductor-pass-outcomes.json');
@@ -373,8 +377,7 @@ describe('real store directory', () => {
   it('gives the same verdict and the same stdout from an unwritable state directory', async () => {
     const dir = tempDir();
     const writer = new ConductorPassOutcomeStore({ stateDir: dir });
-    const { schemaVersion: _version, ...input } = rec('ok', 3);
-    await writer.append(input as never);
+    await writer.append(appendInput(rec('ok', 3)));
     const writable = await run([], { now: () => NOW, stateDir: dir });
     mkdirSync(join(dir, 'sub'));
     chmodSync(dir, 0o500);
