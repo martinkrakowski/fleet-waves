@@ -49,7 +49,7 @@ describe('state lock-clear', () => {
   const journal = async (file = lock): Promise<Record<string, unknown>[]> =>
     (await fs.readFile(`${file}.takeovers.jsonl`, 'utf8').catch(() => ''))
       .split('\n')
-      .filter((line) => line !== '')
+      .filter((line) => line.startsWith('{'))
       .map((line) => JSON.parse(line) as Record<string, unknown>);
   const legacy = (pid: number, host?: string, timeMs = Date.now() - OLD_MS): string =>
     `${pid}-${HEX}-${timeMs}${host === undefined ? '' : `-${host}`}`;
@@ -101,6 +101,7 @@ describe('state lock-clear', () => {
 
   describe('refuses with bytes unchanged and no journal', () => {
     const expectRefused = async (target: string, code: string, bytes: string, args = SOLE): Promise<void> => {
+      err.length = 0;
       expect(await run([target, ...args])).toBe(1);
       expect(err.join('')).toBe(`refused ${code}\n`);
       expect(await fs.readFile(target, 'utf8')).toBe(bytes);
@@ -251,8 +252,8 @@ describe('state lock-clear', () => {
       const code = await run([lock, ...SOLE], {
         lockClearHooks: {
           beforeRecheck: async () => {
-            await fs.rm(lock);
-            await fs.writeFile(lock, '');
+            await fs.writeFile(`${lock}.next`, '');
+            await fs.rename(`${lock}.next`, lock);
           },
         },
       });
