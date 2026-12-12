@@ -11,7 +11,7 @@ import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import fc from 'fast-check';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { ActionJournalEntryRecord, CapacityReservationRecord } from '../../../domain/execution-records.js';
@@ -25,7 +25,7 @@ import {
   type VersionedRecordParseResult,
 } from '../file-store.js';
 import { AttemptRepositoryAdapter } from '../AttemptRepositoryAdapter.adapter.js';
-import { LaneRunJournalAdapter } from '../LaneRunJournalAdapter.adapter.js';
+import { LaneRunJournalAdapter, resetRunJournalReadCache } from '../LaneRunJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../LaneRunRepositoryAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../ExecutionJournalAdapter.adapter.js';
 
@@ -637,4 +637,9 @@ describe('ExecutionJournalAdapter start-incomplete ledger', () => {
       await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
     }
   });
+});
+
+// STATUSCOST1b: no retained run-journal parse outlives a test that writes the file directly.
+afterEach(() => {
+  resetRunJournalReadCache();
 });
