@@ -437,12 +437,25 @@ export function snapshotWorktreeJournal(entries: unknown, isProxy: IsProxy): rea
  * later entry winning a tie). Refused `record-malformed` for a non-array or
  * unreadable entries list, a non-record entry, a non-string `action` or
  * `status`, a non-string `runId`, or a corrupt `worktree-released/v1` detail.
- * It answers about releases only: whether a recreate was started or finished is
- * `unfinishedWorktreeRecreate` and `worktreeRecreateStateOf`.
+ * A fact that already has a `worktree-recreate/v1` intent (finished or not) is `none`. The
+ * recreate use case reads `latestWorktreeReleasedFactOf` instead, so it can tell an unfinished
+ * intent (a refusal) from no release at all.
  */
 export function findLatestWorktreeReleasedFact(entries: unknown, runId: unknown, isProxy: IsProxy): LatestWorktreeReleasedFact {
   const items = snapshotWorktreeJournal(entries, isProxy);
-  return items === null ? { kind: 'refused', reason: 'record-malformed' } : latestWorktreeReleasedFactOf(items, runId);
+  if (items === null) {
+    return { kind: 'refused', reason: 'record-malformed' };
+  }
+  const latest = latestWorktreeReleasedFactOf(items, runId);
+  if (latest.kind !== 'found') {
+    return latest;
+  }
+  const state = worktreeRecreateStateOfItems(items, latest.fact);
+  if (state === 'refused') {
+    return { kind: 'refused', reason: 'record-malformed' };
+  }
+  // A fact with a recreate intent (finished or not) is never offered again.
+  return state === 'none' ? latest : { kind: 'none' };
 }
 
 /** `findLatestWorktreeReleasedFact` over entries already read once as a plain array (no length cap here). */

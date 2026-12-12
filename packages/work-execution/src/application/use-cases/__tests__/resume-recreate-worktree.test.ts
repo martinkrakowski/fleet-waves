@@ -14,6 +14,7 @@ import type { LaneRunParkRecord, LaneRunRecord } from '../../../domain/lane-run-
 import { laneRunConductEntry, laneRunIntentEntry } from '../../../domain/lane-run-step-facts.js';
 import {
   findLatestWorktreeReleasedFact,
+  formatWorktreeRecreateDetail,
   formatWorktreeReleasedDetail,
   type WorktreeReleasedFact,
 } from '../../../domain/park-release.js';
@@ -554,6 +555,19 @@ describe('findLatestWorktreeReleasedFact hostile input', () => {
     expect(find(Array.from({ length: 4097 }, () => ({ ...filler })))).toEqual({ kind: 'refused', reason: 'record-malformed' });
   });
 
+  it('returns none for a fact that already has a recreate intent, and the newer fact when there is one', () => {
+    const intent = (fact: WorktreeReleasedFact, phase: 'intent' | 'completed'): ActionJournalEntryRecord => ({
+      ...releaseEntry(fact),
+      id: recreateEntryId(phase, fact),
+      detail: formatWorktreeRecreateDetail(phase, fact),
+    });
+    expect(find([releaseEntry(), intent(FACT, 'intent')])).toEqual({ kind: 'none' });
+    expect(find([releaseEntry(), intent(FACT, 'intent'), intent(FACT, 'completed')])).toEqual({ kind: 'none' });
+    const newer = { ...FACT, patchPath: null, releasedAtIso: '2026-10-27T09:30:00.000Z' };
+    expect(find([releaseEntry(), releaseEntry(newer), intent(FACT, 'intent')])).toEqual({ kind: 'found', fact: newer });
+    expect(find([releaseEntry()])).toEqual({ kind: 'found', fact: FACT });
+  });
+
   it('returns the newest fact of the run, a later entry winning a tie', () => {
     const older = { ...FACT, releasedAtIso: '2026-10-27T08:00:00.000Z', attemptId: 'attempt-example-0' };
     const latest = find([releaseEntry(older), releaseEntry(FACT), { ...releaseEntry(FACT), id: 'tie' }]);
@@ -852,6 +866,8 @@ async function fixHarness(options: {
   readonly journal?: MemExecutionJournal;
   readonly withRunRepo?: boolean;
   readonly stopped?: boolean;
+  readonly journalFails?: boolean;
+  readonly runsAnswer?: unknown;
 }) {
   const attempts = new AttemptRepositoryAdapter();
   await attempts.saveAttempt(attemptRecord());
@@ -860,11 +876,20 @@ async function fixHarness(options: {
   const workspace = options.workspace ?? ws;
   const run = runRecord();
   const runRepo = {
-    list: async () => (options.withRunRepo === false ? [] : [run]),
+    list: async () => ('runsAnswer' in options ? options.runsAnswer : options.withRunRepo === false ? [] : [run]),
   };
   const deps: PrepareFixAttemptDependencies = {
     attemptRepo: attempts,
     runRepo: runRepo as never,
+    ...(options.journalFails === true
+      ? {
+          runJournal: {
+            listForRun: async () => {
+              throw new Error('journal fault');
+            },
+          } as never,
+        }
+      : {}),
     ...(options.stopped === true
       ? {
           runJournal: {
@@ -918,6 +943,22 @@ describe('PrepareFixAttemptUseCase recreates a released worktree before a fix ro
   it('a fix round of a stopped run skips the recreate and calls no workspace method', async () => {
     const fx = await fixHarness({ stopped: true });
     expect((await fx.useCase.prepareFixAttempt(FIX_REQUEST as never)).outcome).toBe('prepared');
+    expect(fx.calls).toEqual([]);
+  });
+
+  it('a fix round refuses store-unreadable and calls no workspace method when the run journal read throws', async () => {
+    const fx = await fixHarness({ journalFails: true });
+    expect(await fx.useCase.prepareFixAttempt(FIX_REQUEST as never)).toEqual({ outcome: 'refused', reason: 'worktree-recreate-refused: store-unreadable' });
+    expect(fx.calls).toEqual([]);
+    expect(await fx.attempts.findAttemptById('attempt-example-2')).toBeNull();
+  });
+
+  it.each([
+    ['a record with a throwing getter', [{ workOrderId: 'other', attemptIds: [], get extra(): never { throw new Error('getter ran'); } }]],
+    ['a Proxy list', new Proxy([], {})],
+  ])('a fix round refuses store-unreadable when the runs list is %s', async (_name, runsAnswer) => {
+    const fx = await fixHarness({ runsAnswer });
+    expect(await fx.useCase.prepareFixAttempt(FIX_REQUEST as never)).toEqual({ outcome: 'refused', reason: 'worktree-recreate-refused: store-unreadable' });
     expect(fx.calls).toEqual([]);
   });
 

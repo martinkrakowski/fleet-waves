@@ -460,7 +460,7 @@ export function recreateEntryId(phase: 'intent' | 'completed', fact: WorktreeRel
 }
 
 /** One outbound call under the deadline; a throw or a timeout is a typed failure. */
-async function call<T>(limit: number, fn: () => Promise<T>): Promise<Called<T>> {
+export async function call<T>(limit: number, fn: () => Promise<T>): Promise<Called<T>> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<typeof TIMED_OUT>((resolve) => {
     timer = setTimeout(() => resolve(TIMED_OUT), limit);
