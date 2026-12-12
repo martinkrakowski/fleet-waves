@@ -313,7 +313,7 @@ describe('CompareScorecardUseCase', () => {
 
   it('ignores an own accessor firstPassModel without invoking it and puts the row in the null group', async () => {
     let invoked = false;
-    const row = rowOf({ runId: 'run-2', workOrderId: 'wo-2', prNumber: 12 }) as Record<string, unknown>;
+    const row = rowOf({ runId: 'run-2', workOrderId: 'wo-2', prNumber: 12 }) as unknown as Record<string, unknown>;
     Object.defineProperty(row, 'firstPassModel', {
       enumerable: true,
       configurable: true,
