@@ -284,6 +284,42 @@ describe('JobLeaseStoreAdapter', () => {
     expect(journal.entries[0].status).toBe('intent-recorded');
   });
 
+  it('refuses a clock or expiry beyond the Date range and writes nothing', async () => {
+    await adapter.grant(grantRequest());
+    const entries = journal.entries.length;
+    const huge = makeAdapter(tempDir, journal, { nowMs: () => Number.MAX_SAFE_INTEGER });
+    expect(await huge.grant(grantRequest({ jobId: 'job-2' }))).toEqual({
+      outcome: 'refused',
+      reason: 'clock-invalid',
+    });
+    const aboveDate = makeAdapter(tempDir, journal, { nowMs: () => 8.64e15 + 1 });
+    expect(await aboveDate.grant(grantRequest({ jobId: 'job-2' }))).toEqual({
+      outcome: 'refused',
+      reason: 'clock-invalid',
+    });
+    // The clock is a valid Date value but now + ttl is not.
+    const edge = makeAdapter(tempDir, journal, { nowMs: () => 8.64e15 });
+    expect(await edge.grant(grantRequest({ jobId: 'job-2' }))).toEqual({
+      outcome: 'refused',
+      reason: 'clock-invalid',
+    });
+    const renewLeaseId = `l-${'a'.repeat(32)}`;
+    const nearMax = JSON.stringify(
+      { schemaVersion: 1, leases: [storedRow({ expiresAtMs: 8.64e15, leaseId: renewLeaseId })] },
+      null,
+      2,
+    );
+    await fs.writeFile(tablePath, nearMax, 'utf8');
+    const lateRenew = makeAdapter(tempDir, journal, { nowMs: () => 8.64e15 - 1 });
+    expect(await lateRenew.renew(renewRequest({ leaseId: renewLeaseId }))).toEqual({
+      outcome: 'refused',
+      reason: 'clock-invalid',
+    });
+    expect(readFileSync(tablePath, 'utf8')).toBe(nearMax);
+    expect(journal.entries).toHaveLength(entries);
+    expect((await adapter.read('job-1')).outcome).toBe('found');
+  });
+
   it('a failed table write returns unknown write-failed', async () => {
     journal.onAppend = (entry) => {
       if (entry.status === 'intent-recorded') {
@@ -292,8 +328,16 @@ describe('JobLeaseStoreAdapter', () => {
     };
     const result = await adapter.grant(grantRequest());
     expect(result).toEqual({ outcome: 'unknown', reason: 'write-failed' });
-    expect(journal.entries).toHaveLength(1);
+    expect(journal.entries).toHaveLength(2);
     expect(journal.entries[0].status).toBe('intent-recorded');
+    expect(journal.entries[1].status).toBe('refused');
+    expect(journal.entries[1].detail).toBe(
+      'job-lease grant result epoch=1 job=job-1 runner=runner-1 failed=write-failed',
+    );
+    // Nothing became visible: with the obstruction gone the job has no lease.
+    await fs.rm(tablePath, { recursive: true, force: true });
+    journal.onAppend = undefined;
+    expect(await adapter.read('job-1')).toEqual({ outcome: 'absent' });
   });
 
   it('renew or release of a job with no lease returns not-granted', async () => {
@@ -345,11 +389,12 @@ describe('JobLeaseStoreAdapter', () => {
       ['a string epoch', JSON.stringify({ schemaVersion: 1, leases: [storedRow({ epoch: '1' })] })],
       [
         'a __proto__ key',
-        `{"schemaVersion":1,"leases":[${JSON.stringify(validRow).slice(0, -1)},"__proto__":{"injected":true}]}`,
+        `{"schemaVersion":1,"leases":[${JSON.stringify(validRow).slice(0, -1)},"__proto__":{"injected":true}}]}`,
       ],
       ['an empty file', ''],
     ];
     for (const [name, bytes] of cases) {
+      if (name === 'a __proto__ key') expect(() => JSON.parse(bytes)).not.toThrow();
       journal.entries.length = 0;
       await fs.writeFile(tablePath, bytes, 'utf8');
       const grant = await adapter.grant(grantRequest());

@@ -242,6 +242,9 @@ function clampOption(value: unknown, fallback: number, min: number, max: number)
   return Math.max(min, Math.min(Math.trunc(value), max));
 }
 
+/** The largest time value a Date can hold, so `toISOString` cannot throw. */
+const MAX_TIME_MS = 8.64e15;
+
 export class JobLeaseStoreAdapter implements JobLeaseStorePort {
   private readonly tablePath: string;
   private readonly lockPath: string;
@@ -396,7 +399,7 @@ export class JobLeaseStoreAdapter implements JobLeaseStorePort {
     } catch {
       return refused('clock-invalid');
     }
-    if (typeof nowMs !== 'number' || !Number.isSafeInteger(nowMs) || nowMs < 0) {
+    if (typeof nowMs !== 'number' || !Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > MAX_TIME_MS) {
       return refused('clock-invalid');
     }
     return { ok: true, nowMs };
@@ -500,6 +503,11 @@ export class JobLeaseStoreAdapter implements JobLeaseStorePort {
     const decision = decide(load.rows, nowMs);
     if (decision.outcome === 'refused') return decision;
     const row = decision.row;
+    // A computed expiry beyond the Date range would make the table unreadable on
+    // the next read; refuse before any journal entry or write. Closest code: clock-invalid.
+    if (!Number.isSafeInteger(row.expiresAtMs) || row.expiresAtMs > MAX_TIME_MS) {
+      return refused('clock-invalid');
+    }
     const nextRows = decision.isNewRow
       ? [...load.rows, row]
       : load.rows.map((existing) => (existing.jobId === jobId ? row : existing));
@@ -522,6 +530,11 @@ export class JobLeaseStoreAdapter implements JobLeaseStorePort {
     try {
       await writeJsonAtomically(this.tablePath, nextTable);
     } catch {
+      try {
+        await this.journal.appendJournalEntry(this.journalEntry(op, 'result', row, nowMs, true));
+      } catch {
+        // The intent entry already stands as evidence.
+      }
       return { outcome: 'unknown', reason: 'write-failed' };
     }
     const resultEntry = this.journalEntry(op, 'result', row, nowMs);
@@ -541,18 +554,23 @@ export class JobLeaseStoreAdapter implements JobLeaseStorePort {
     phase: 'intent' | 'result',
     row: JobLeaseRecord,
     nowMs: number,
+    writeFailed = false,
   ): ActionJournalEntryRecord {
     const detail =
       `job-lease ${op} ${phase} epoch=${row.epoch} job=${row.jobId} runner=${row.runnerId}` +
-      (op === 'release' && phase === 'result' && row.result !== null ? ` result=${row.result}` : '');
+      (writeFailed
+        ? ' failed=write-failed'
+        : op === 'release' && phase === 'result' && row.result !== null
+          ? ` result=${row.result}`
+          : '');
     return {
-      id: `job-lease:${row.jobId}:${row.epoch}:${op}:${row.renewals}:${nowMs}:${phase}`,
+      id: `job-lease:${row.jobId}:${row.epoch}:${op}:${row.renewals}:${nowMs}:${phase}${writeFailed ? ':failed' : ''}`,
       attemptId: row.subject.attemptId,
       workOrderId: row.subject.workOrderId,
       action: 'job-lease',
       baseCommit: row.subject.baseCommit,
       recordedAtIso: new Date(nowMs).toISOString(),
-      status: phase === 'intent' ? 'intent-recorded' : 'completed',
+      status: phase === 'intent' ? 'intent-recorded' : writeFailed ? 'refused' : 'completed',
       sessionId: null,
       detail,
     };
