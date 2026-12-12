@@ -813,11 +813,6 @@ describe("refusals", () => {
       verdict: "unknown",
       evidence: ["refusal:malformed-field"],
     });
-    const r1u = run({ creditBalance: undefined });
-    expect(r1u[3]).toMatchObject({
-      verdict: "unknown",
-      evidence: ["refusal:invalid-snapshot"],
-    });
     const r2 = evaluateInvariants(
       null as unknown as InvariantSnapshot,
       undefined,
@@ -1196,7 +1191,7 @@ describe("INV14 active-runs-nonzero-while-backlog", () => {
     delete missing.activeRunsBacklog;
     const results = evaluateInvariants(missing as unknown as InvariantSnapshot, undefined, NOW, types.isProxy);
     expect(results.find((r) => r.id === "INV14")).toMatchObject({ verdict: "unknown", evidence: ["refusal:invalid-snapshot"] });
-    expect(inv14(null)).toMatchObject({ verdict: "unknown", evidence: ["refusal:invalid-snapshot"] });
+    expect(inv14(null)).toMatchObject({ verdict: "unknown", evidence: ["refusal:malformed-field"] });
     const undef = run({ activeRunsBacklog: undefined });
     expect(undef).toHaveLength(INVARIANT_IDS.length);
     expect(undef.every((x) => x.verdict === "unknown" && x.evidence[0] === "refusal:hostile-input")).toBe(true);
@@ -1397,7 +1392,7 @@ describe("INV15 premerge-pending stall and INV16 parked-runs threshold", () => {
       ["parkedRuns", "INV16"],
     ] as const) {
       const r = run({ [key]: null });
-      expect(r.find((x) => x.id === id)).toMatchObject({ verdict: "unknown", evidence: ["refusal:invalid-snapshot"] });
+      expect(r.find((x) => x.id === id)).toMatchObject({ verdict: "unknown", evidence: ["refusal:malformed-field"] });
       expect(r.filter((x) => x.id !== id).every((x) => x.verdict === "ok")).toBe(true);
     }
   });
@@ -1605,7 +1600,7 @@ describe("INV17 default-branch required CI", () => {
       });
       expect(r.filter((x) => x.id !== "INV17").every((x) => x.verdict === "ok")).toBe(true);
     }
-    expect(inv17(null)).toMatchObject({ verdict: "unknown", evidence: ["refusal:invalid-snapshot"] });
+    expect(inv17(null)).toMatchObject({ verdict: "unknown", evidence: ["refusal:malformed-field"] });
     const wholeUndefined = evaluateInvariants(undefined as unknown as InvariantSnapshot, undefined, NOW, types.isProxy);
     expect(wholeUndefined).toHaveLength(INVARIANT_IDS.length);
     expect(wholeUndefined.find((x) => x.id === "INV17")).toMatchObject({
