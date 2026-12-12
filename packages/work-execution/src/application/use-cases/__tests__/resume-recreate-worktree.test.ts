@@ -333,6 +333,42 @@ describe('recreateReleasedWorktree', () => {
     expect(await recreateReleasedWorktree(depsFor({ workspace: ws, timeoutMs: 20 }), RUN, LATER)).toEqual({ kind: 'refused', reason: 'timeout' });
   });
 
+  it('times out a hanging repository read at the short store deadline, whatever the workspace deadline', async () => {
+    const { ws, calls } = workspaceFake();
+    const started = Date.now();
+    const result = await recreateReleasedWorktree(
+      { ...depsFor({ workspace: ws, attempt: 'never', timeoutMs: 20 }), workspaceCallTimeoutMs: 60_000 },
+      RUN,
+      LATER,
+    );
+    expect(result).toEqual({ kind: 'refused', reason: 'timeout' });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(calls).toEqual([]);
+  });
+
+  it('times out a hanging journal read at the short store deadline, whatever the workspace deadline', async () => {
+    const { ws, calls } = workspaceFake();
+    const hanging = { ...new MemExecutionJournal([releaseEntry()]), listJournalEntriesForAttempt: () => new Promise<never>(() => undefined), appendJournalEntry: async () => undefined };
+    const started = Date.now();
+    const result = await recreateReleasedWorktree(
+      { ...depsFor({ workspace: ws, timeoutMs: 20 }), executionJournal: hanging as never, workspaceCallTimeoutMs: 60_000 },
+      RUN,
+      LATER,
+    );
+    expect(result).toEqual({ kind: 'refused', reason: 'timeout' });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(calls).toEqual([]);
+  });
+
+  it('lets a workspace call run past the store deadline up to the workspace deadline', async () => {
+    const { ws } = workspaceFake();
+    const slow = { ...ws, installWorktreeDependencies: () => new Promise((resolve) => setTimeout(() => resolve({ outcome: 'installed' }), 120)) } as ResumeRecreateWorkspace;
+    const deps = depsFor({ workspace: slow, timeoutMs: 40 });
+    expect((await recreateReleasedWorktree(deps, RUN, LATER)).kind).toBe('refused');
+    const fresh = depsFor({ workspace: slow, timeoutMs: 40, journal: new MemExecutionJournal([releaseEntry()]) });
+    expect(await recreateReleasedWorktree({ ...fresh, workspaceCallTimeoutMs: 5_000 }, RUN, LATER)).toEqual({ kind: 'recreated', fact: FACT });
+  });
+
   it('returns store-unreadable when a port call throws or returns an unknown outcome', async () => {
     const thrown = workspaceFake({ create: new Error('adapter fault') });
     expect(await recreateReleasedWorktree(depsFor({ workspace: thrown.ws }), RUN, LATER)).toEqual({ kind: 'refused', reason: 'store-unreadable' });
