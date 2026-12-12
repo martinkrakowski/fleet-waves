@@ -268,6 +268,55 @@ describe('ReviewReceipt transport and fallback fields', () => {
       expect(created.value!.getFallbackCode()).toBe('seat-busy');
     });
 
+    it('validates the snapshot it stores: a Proxy whose transport changes between reads stores the validated value', () => {
+      const record = baseRecord();
+      let reads = 0;
+      const shifting = new Proxy(record, {
+        get(target, key, receiver) {
+          if (key === 'transport') {
+            reads += 1;
+            // Validation reads see 'api'; any later read sees 'cli'.
+            return reads === 1 ? 'api' : 'cli';
+          }
+          return Reflect.get(target, key, receiver);
+        },
+      });
+      const created = ReviewReceipt.create(shifting);
+      expect(created.success).toBe(true);
+      expect(created.value!.getTransport()).toBe('api');
+      expect(created.value!.getFallbackFrom()).toBeUndefined();
+      expect(created.value!.toRecord().transport).toBe('api');
+      expect(() => ReviewReceipt.fromRecord(created.value!.toRecord())).not.toThrow();
+    });
+
+    it('refuses a changing Proxy whose first transport read is invalid', () => {
+      const record = baseRecord();
+      let reads = 0;
+      const shifting = new Proxy(record, {
+        get(target, key, receiver) {
+          if (key === 'transport') {
+            reads += 1;
+            // The first (validation) read sees the invalid 'cli'; a later
+            // read would see the valid 'api'.
+            return reads === 1 ? 'cli' : 'api';
+          }
+          return Reflect.get(target, key, receiver);
+        },
+      });
+      const created = ReviewReceipt.create(shifting);
+      expect(created.success).toBe(false);
+      expect(created.error?.message).toBe('ReviewReceipt has an invalid transport');
+      const fresh = new Proxy(record, {
+        get(target, key, receiver) {
+          if (key === 'transport') {
+            return 'cli';
+          }
+          return Reflect.get(target, key, receiver);
+        },
+      });
+      expect(() => ReviewReceipt.fromRecord(fresh)).toThrow('ReviewReceipt has an invalid transport');
+    });
+
     it('validates each field read through a Proxy and refuses an invalid one', () => {
       const record = baseRecord({ transport: 'api' });
       const lying = new Proxy(record, {
