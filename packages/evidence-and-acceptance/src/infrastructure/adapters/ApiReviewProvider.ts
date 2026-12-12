@@ -79,7 +79,22 @@ function reportTelemetry(
     timer = setTimeout(resolve, TELEMETRY_HOOK_DEADLINE_MS);
     timer.unref();
   });
-  void Promise.race([Promise.resolve().then(() => hook(event)), deadline])
+  // Schedule the hook in a macrotask, not a microtask. A
+  // `Promise.resolve().then(...)` microtask is queued while the review call is
+  // still returning, so it runs BEFORE the caller's own `await` continuation
+  // and slow synchronous hook work there would delay the caller resuming —
+  // exactly what the fire-and-forget guarantee forbids. Microtasks always
+  // drain before timers, so with a timer-scheduled hook the caller always
+  // resumes first (fix-round finding, 2026-12).
+  const invocation = new Promise<void>((resolve, reject) => {
+    const scheduled = setTimeout(() => {
+      Promise.resolve()
+        .then(() => hook(event))
+        .then(resolve, reject);
+    }, 0);
+    scheduled.unref();
+  });
+  void Promise.race([invocation, deadline])
     .catch(() => {})
     .finally(() => clearTimeout(timer));
 }

@@ -124,6 +124,31 @@ describe('onTelemetry hook is fire-and-forget and bounded', () => {
     expect(Object.keys(events[0]!).every((key) => allowed.includes(key))).toBe(true);
   });
 
+  it('lets the caller resume before slow synchronous hook work runs', async () => {
+    let hookFinished = false;
+    const generate = createSdkApiReviewGenerate(
+      reviewOptions(model.baseURL, {
+        onTelemetry: () => {
+          // Slow but finite synchronous work, as a blocking write would be.
+          const start = Date.now();
+          while (Date.now() - start < 150) {
+            // spin
+          }
+          hookFinished = true;
+        },
+      }),
+    );
+
+    const pending = generate(CALL);
+    await pending;
+    // The caller resumes in a microtask when the review settles; the hook is
+    // scheduled in a macrotask, so it must not have run yet.
+    expect(hookFinished).toBe(false);
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(hookFinished).toBe(true);
+  });
+
   it('resolves promptly when the hook never settles', async () => {
     const generate = createSdkApiReviewGenerate(
       reviewOptions(model.baseURL, {
