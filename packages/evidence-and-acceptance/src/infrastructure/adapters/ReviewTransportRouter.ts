@@ -592,7 +592,7 @@ export function apiReviewConfigProblemCodeOf(error: unknown): ApiReviewConfigPro
  * profile to select), so a seat that sets one is refused rather than silently
  * ignored.
  */
-function runApi(
+async function runApi(
   options: ReviewTransportRouterOptions,
   seat: ReviewTransportSeat,
   location: ReviewLocation,
@@ -655,7 +655,7 @@ function runApi(
         }
       : {}),
   });
-  return transport(request);
+  return { ...(await transport(request)), transport: 'api' };
 }
 
 function runCli(
@@ -729,7 +729,7 @@ function resolveOpencodeRemotePort(route: ActiveReviewRunnerRoute, attemptId: st
   return route.remotePort;
 }
 
-function runOpencode(
+async function runOpencode(
   options: ReviewTransportRouterOptions,
   seat: ReviewTransportSeat,
   location: ReviewLocation,
@@ -744,7 +744,7 @@ function runOpencode(
       remotePort: 0,
       route,
     });
-    return transport(request);
+    return { ...(await transport(request)), transport: 'opencode' };
   }
 
   const transport = createOcmReviewTransport({
@@ -758,5 +758,5 @@ function runOpencode(
     readDiff: (fromSha: string, toSha: string) => location.readDiff(fromSha, toSha),
   });
 
-  return transport(request);
+  return { ...(await transport(request)), transport: 'opencode' };
 }
