@@ -226,9 +226,12 @@ describe('ConductorPassOutcomeStore (F281c1)', () => {
       ],
     });
 
-    for (let index = 0; index < CONDUCTOR_PASS_OUTCOMES_RING_LENGTH + 1; index += 1) {
-      await store.append(validInput({ passId: `pass-r${index}` }));
-    }
+    // Seed a full ring in one write (r0..r63), so rotation needs a single append, not 65 locked writes.
+    writeFileSync(
+      join(dir, FILE),
+      JSON.stringify(Array.from({ length: CONDUCTOR_PASS_OUTCOMES_RING_LENGTH }, (_, index) => validRecord(`pass-r${index}`))),
+    );
+    await store.append(validInput({ passId: `pass-r${CONDUCTOR_PASS_OUTCOMES_RING_LENGTH}` }));
     const rotated = await store.list();
     if (rotated.outcome !== 'listed') {
       throw new Error('expected a listed ring');
