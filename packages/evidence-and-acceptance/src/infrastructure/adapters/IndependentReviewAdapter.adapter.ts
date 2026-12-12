@@ -5,8 +5,19 @@
  */
 
 import type { EvidenceResultValue } from '../../domain/value-objects/EvidenceResult.vo.js';
-import type { ReviewFindingRecord, ReviewUnknownReason } from '../../domain/evidence-records.js';
-import { REVIEW_UNKNOWN_REASONS } from '../../domain/evidence-records.js';
+import type {
+  ReviewFallbackCode,
+  ReviewFallbackSource,
+  ReviewFindingRecord,
+  ReviewTransport,
+  ReviewUnknownReason,
+} from '../../domain/evidence-records.js';
+import {
+  REVIEW_FALLBACK_CODES,
+  REVIEW_FALLBACK_SOURCES,
+  REVIEW_TRANSPORTS,
+  REVIEW_UNKNOWN_REASONS,
+} from '../../domain/evidence-records.js';
 import { isSameModelFamily, underlyingModelFamily } from '../../domain/entities/ReviewReceipt.js';
 import type {
   IndependentReviewPort,
@@ -26,6 +37,14 @@ export interface IndependentReviewTransportResult {
   readonly completedAtIso?: string;
   /** Fixed cause code when `result === 'unknown'`; absent otherwise. */
   readonly unknownReason?: ReviewUnknownReason;
+  /** Which transport produced the review (APIRV1a); an unknown value is dropped. */
+  readonly transport?: ReviewTransport;
+  readonly fallbackFrom?: ReviewFallbackSource;
+  readonly fallbackCode?: ReviewFallbackCode;
+}
+
+function isOneOf<T extends string>(set: readonly T[], value: unknown): value is T {
+  return typeof value === 'string' && (set as readonly string[]).includes(value);
 }
 
 export interface IndependentReviewOptions {
@@ -183,6 +202,18 @@ export class IndependentReviewAdapter implements IndependentReviewPort {
       const findings = (rawFindings as unknown as ReviewFindingRecord[]).map((finding) => ({ ...finding }));
       const result: unknown = review.result;
       const unknownReason: unknown = review.unknownReason;
+      const rawTransport: unknown = review.transport;
+      const rawFallbackFrom: unknown = review.fallbackFrom;
+      const rawFallbackCode: unknown = review.fallbackCode;
+      const transport = isOneOf(REVIEW_TRANSPORTS, rawTransport) ? rawTransport : undefined;
+      // The fallback pair travels only whole, from an opencode review: an
+      // inconsistent pair is dropped rather than failing the review.
+      const fallback =
+        transport === 'opencode' &&
+        isOneOf(REVIEW_FALLBACK_SOURCES, rawFallbackFrom) &&
+        isOneOf(REVIEW_FALLBACK_CODES, rawFallbackCode)
+          ? { fallbackFrom: rawFallbackFrom, fallbackCode: rawFallbackCode }
+          : undefined;
       return {
         outcome: 'completed',
         readOnlyVerified: review.readOnlyVerified === true,
@@ -199,6 +230,8 @@ export class IndependentReviewAdapter implements IndependentReviewPort {
         (REVIEW_UNKNOWN_REASONS as readonly string[]).includes(unknownReason)
           ? { unknownReason: unknownReason as ReviewUnknownReason }
           : {}),
+        ...(transport !== undefined ? { transport } : {}),
+        ...(fallback !== undefined ? fallback : {}),
       };
     } catch {
       return {

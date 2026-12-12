@@ -970,7 +970,7 @@ describe('conductor reap --worktrees against real git (C2\')', () => {
     expect(await fs.readFile(patchFileFor(s), 'utf8')).not.toContain('late untracked content');
   });
 
-  it('GCMERGE1c: an unreadable existing patch is skipped and the current state is saved to a sibling patch before the clean', async () => {
+  it('GCMERGE1c: a readable non-patch file at the base patch name is skipped and the current state is saved to a sibling patch before the clean', async () => {
     const s = await setupReal();
     await markAttemptEnded(s);
     await fs.writeFile(path.join(s.worktreePath, 'README.md'), '# unsaved work\n', 'utf8');
@@ -981,16 +981,20 @@ describe('conductor reap --worktrees against real git (C2\')', () => {
     expect(await fs.readFile(patchFileFor(s), 'utf8')).toBe('not a patch of this worktree\n');
   });
 
-  it('GCMERGE1c: with the base patch and all eight sibling names taken the run is refused patch-failed and the worktree keeps its edits', async () => {
+  it('GCMERGE1c: with the base patch and all eight sibling names taken the run is refused patch-names-exhausted, all nine patch files stay unchanged and the worktree keeps its edits', async () => {
     const s = await setupReal();
     await markAttemptEnded(s);
     await fs.writeFile(path.join(s.worktreePath, 'README.md'), '# unsaved work\n', 'utf8');
-    await fs.writeFile(patchFileFor(s), 'taken\n', 'utf8');
+    await fs.writeFile(patchFileFor(s), 'taken base\n', 'utf8');
     for (let n = 1; n <= 8; n += 1) {
-      await fs.writeFile(siblingPatch(s, n), 'taken\n', 'utf8');
+      await fs.writeFile(siblingPatch(s, n), `taken ${n}\n`, 'utf8');
     }
     const result = await gcReap(s);
-    expect(result).toMatchObject({ outcome: 'reaped', removed: [], refused: [{ runId: RUN_ID, reason: 'patch-failed' }] });
+    expect(result).toMatchObject({ outcome: 'reaped', removed: [], refused: [{ runId: RUN_ID, reason: 'patch-names-exhausted' }] });
+    expect(await fs.readFile(patchFileFor(s), 'utf8')).toBe('taken base\n');
+    for (let n = 1; n <= 8; n += 1) {
+      expect(await fs.readFile(siblingPatch(s, n), 'utf8')).toBe(`taken ${n}\n`);
+    }
     expect(await fs.readFile(path.join(s.worktreePath, 'README.md'), 'utf8')).toBe('# unsaved work\n');
     await expect(fs.stat(`${s.worktreePath}.attempt-example-1.9.patch`)).rejects.toBeTruthy();
   });
@@ -2118,7 +2122,7 @@ describe('ReapLaneWorktreesUseCase merged runs with a fake workspace (GCMERGE1a)
       preserveWorktreeEdits: vi.fn(async () => ({ outcome: 'refused', reason: 'destination-exists' })),
     });
     const result = await useCaseWith(await mergedRuntime(), ws).reapLaneWorktrees(gc);
-    expect(result).toMatchObject({ removed: [], refused: [{ runId: RUN, reason: 'patch-failed' }] });
+    expect(result).toMatchObject({ removed: [], refused: [{ runId: RUN, reason: 'patch-names-exhausted' }] });
     expect(ws.preserveWorktreeEdits).toHaveBeenCalledTimes(9);
     expect(ws.preserveWorktreeEdits).not.toHaveBeenCalledWith(expect.objectContaining({ patchPath: `${WT}.attempt-fake-1.9.patch` }));
     expect(ws.verifySavedPatch).not.toHaveBeenCalled();

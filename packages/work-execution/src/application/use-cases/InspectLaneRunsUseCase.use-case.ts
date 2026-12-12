@@ -27,6 +27,7 @@ import type { AttemptRecord, CapacityReservationRecord } from '../../domain/exec
 import type { LaneRunParkFindingView } from '../../domain/park-findings-view.js';
 import { boundedFindingsView, causingParkFindingsView } from '../../domain/park-findings-view.js';
 import { gatingViewOf } from './gate-progress.js';
+import { ambiguousGateParkDetail } from './run-journal-reads.js';
 import { decideConductorReviewOutcome } from '../../domain/lane-run-decider.js';
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import { isTerminalLaneRunState } from '../../domain/value-objects/LaneRunState.vo.js';
@@ -229,6 +230,9 @@ function latestHeadRefusalDetail(
  */
 function parkRefusalDetailOf(record: LaneRunRecord, entries: readonly LaneRunJournalEntryRecord[]): string | null {
   const parked = record.parked;
+  if (parked !== null && parked.reason === 'ambiguous' && parked.qualifier === 'gate') {
+    return ambiguousGateParkDetail(record.runId, entries);
+  }
   if (parked === null || parked.reason !== 'step-refused' || parked.qualifier === null) {
     return null;
   }
@@ -391,16 +395,19 @@ export class InspectLaneRunsUseCase implements InspectLaneRunsPort {
       lapsed: isLeaseLapsed(driver, request.nowIso),
     };
 
-    // The journals are read in bounded batches so only the current batch's
-    // per-run entry maps stay in memory: with the grouped read one read of
-    // the store serves the whole batch, and a batch's terminal journals are
-    // discarded before the next batch begins.
+    // One grouped read of the store serves every run: the adapter validates the
+    // whole journal file on each `listForRuns` call, so a call per batch made the
+    // cost grow with the square of the run count. All runs are therefore read from
+    // one journal snapshot. Projection still proceeds in bounded batches, and each
+    // batch's entries are released as soon as the batch is consumed (the port
+    // returns a read-only map, so a local copy of it is trimmed).
+    const allGrouped = known.length > 0 && typeof this.deps.runJournal.listForRuns === 'function'
+      ? new Map(await this.deps.runJournal.listForRuns(known.map((record) => record.runId)))
+      : null;
     const runs: LaneRunStatusView[] = [];
     for (let start = 0; start < known.length; start += DEFAULT_JOURNAL_READ_CONCURRENCY) {
       const batch = known.slice(start, start + DEFAULT_JOURNAL_READ_CONCURRENCY);
-      const grouped = typeof this.deps.runJournal.listForRuns === 'function'
-        ? await this.deps.runJournal.listForRuns(batch.map((record) => record.runId))
-        : null;
+      const grouped = allGrouped;
       // A grouped read returns every requested id; the fallback is one read
       // per run, bounded by the same concurrency.
       const fallback = grouped === null
@@ -432,6 +439,11 @@ export class InspectLaneRunsUseCase implements InspectLaneRunsPort {
           (record, index) => statusViewOf(this.deps, record, entriesOf(record, index), request.nowIso),
         );
         runs.push(...views);
+      }
+      if (allGrouped !== null) {
+        for (const record of batch) {
+          allGrouped.delete(record.runId);
+        }
       }
     }
 

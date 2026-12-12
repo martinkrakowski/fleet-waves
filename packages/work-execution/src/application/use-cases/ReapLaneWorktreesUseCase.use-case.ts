@@ -1458,8 +1458,9 @@ async function saveAndCleanDirtyWorktree(
     return refuse('patch-failed');
   }
   if (patchPath === null) {
-    // Every sibling name is taken: keep the worktree rather than clean it unsaved.
-    return refuse('patch-failed');
+    // Every candidate name, from the base through `.${MAX_PATCH_SIBLINGS}.patch`, is taken: keep the
+    // worktree rather than clean it unsaved, and name the cause apart from a git or path failure.
+    return refuse('patch-names-exhausted');
   }
   const { tracked, untracked, unmerged } = ready.status;
   try {

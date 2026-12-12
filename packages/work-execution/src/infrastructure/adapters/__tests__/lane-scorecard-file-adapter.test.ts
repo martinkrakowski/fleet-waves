@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { LaneScorecardRow } from '../../../application/ports/out/LaneScorecardPort.out-port.js';
-import { LaneScorecardFileAdapter } from '../LaneScorecardFileAdapter.adapter.js';
+import { LaneScorecardFileAdapter, parseLaneScorecardRow } from '../LaneScorecardFileAdapter.adapter.js';
 
 const HEADER = '{"schemaVersion":1}';
 
@@ -213,5 +213,84 @@ describe('LaneScorecardFileAdapter', () => {
     expect(await adapter.append(row(RUN_A))).toEqual({ outcome: 'appended' });
     expect(await adapter.append(row(RUN_A))).toEqual({ outcome: 'refused', reason: 'duplicate-run' });
     expect(await adapter.read()).toEqual({ outcome: 'read', rows: [row(RUN_A)], problems: [] });
+  });
+
+  it('reads an old-shape row without firstPassModel and keeps the key absent', async () => {
+    const adapter = new LaneScorecardFileAdapter({ stateDir });
+    await fs.mkdir(path.dirname(scorecardFile()), { recursive: true });
+    await fs.writeFile(scorecardFile(), `${HEADER}\n${JSON.stringify(row(RUN_A))}\n`, 'utf8');
+    const read = await adapter.read();
+    expect(read.outcome).toBe('read');
+    if (read.outcome === 'read') {
+      expect(read.problems).toEqual([]);
+      expect(read.rows).toHaveLength(1);
+      expect(Object.hasOwn(read.rows[0]!, 'firstPassModel')).toBe(false);
+    }
+  });
+
+  it('round-trips a firstPassModel with every allowed punctuation byte-exact', async () => {
+    const adapter = new LaneScorecardFileAdapter({ stateDir });
+    const model = 'provider/model_1:fast@v2.a-b';
+    const stored = row(RUN_A, { firstPassModel: model });
+    expect(await adapter.append(stored)).toEqual({ outcome: 'appended' });
+    const text = await fs.readFile(scorecardFile(), 'utf8');
+    expect(text.split('\n')[1]).toBe(JSON.stringify(stored));
+    expect(JSON.parse(text.split('\n')[1]!).firstPassModel).toBe(model);
+    expect(await adapter.read()).toEqual({ outcome: 'read', rows: [stored], problems: [] });
+  });
+
+  it('reports a row whose firstPassModel is invalid as a malformed line and refuses a later append', async () => {
+    const adapter = new LaneScorecardFileAdapter({ stateDir });
+    await adapter.append(row(RUN_A));
+    const invalid: unknown[] = [1, null, true, { a: 1 }, ['x'], '', 'x'.repeat(129), 'a b', 'a\nb', 'a\\b', 'a\u0001b'];
+    const lines = invalid.map((value, index) => JSON.stringify({ ...row(`run-bad-${index}`), firstPassModel: value }));
+    await fs.appendFile(scorecardFile(), `${lines.join('\n')}\n`, 'utf8');
+    const read = await adapter.read();
+    expect(read).toEqual({
+      outcome: 'read',
+      rows: [row(RUN_A)],
+      problems: invalid.map((_, index) => ({ lineNumber: index + 3, reason: 'malformed-line' })),
+    });
+    expect(await adapter.append(row(RUN_B))).toEqual({ outcome: 'refused', reason: 'unreadable-store' });
+  });
+
+  it('accepts a 128-character firstPassModel and rejects 129', () => {
+    expect(parseLaneScorecardRow(row(RUN_A, { firstPassModel: 'm'.repeat(128) }))).not.toBeNull();
+    expect(parseLaneScorecardRow(row(RUN_A, { firstPassModel: 'm'.repeat(129) }))).toBeNull();
+  });
+
+  it('refuses to append a row with an invalid firstPassModel by throwing', async () => {
+    const adapter = new LaneScorecardFileAdapter({ stateDir });
+    await expect(adapter.append(row(RUN_A, { firstPassModel: 'has space' }))).rejects.toThrow(
+      'LaneScorecardFileAdapter refuses a row that is not a scorecard row',
+    );
+  });
+
+  it('reports a row with firstPassModel and an extra unknown key as a malformed line', async () => {
+    const adapter = new LaneScorecardFileAdapter({ stateDir });
+    await adapter.append(row(RUN_A));
+    await fs.appendFile(scorecardFile(), `${JSON.stringify({ ...row(RUN_B), firstPassModel: 'm', note: 'x' })}\n`, 'utf8');
+    expect(await adapter.read()).toEqual({
+      outcome: 'read',
+      rows: [row(RUN_A)],
+      problems: [{ lineNumber: 3, reason: 'malformed-line' }],
+    });
+  });
+
+  it('returns null from parseLaneScorecardRow for a throwing firstPassModel getter and a proxy', () => {
+    const throwing = { ...row(RUN_A) } as Record<string, unknown>;
+    Object.defineProperty(throwing, 'firstPassModel', {
+      enumerable: true,
+      get() {
+        throw new Error('boom');
+      },
+    });
+    expect(parseLaneScorecardRow(throwing)).toBeNull();
+    const proxy = new Proxy(row(RUN_A, { firstPassModel: 'm' }), {
+      ownKeys() {
+        throw new Error('boom');
+      },
+    });
+    expect(parseLaneScorecardRow(proxy)).toBeNull();
   });
 });

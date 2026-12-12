@@ -162,6 +162,10 @@ export function toDaemonRepositoryRefs(
       // EV1b: forward the poster only when present; a null/absent value keeps the
       // policy object byte-identical to pre-EV1b behaviour.
       ...(entry.premergePosterLogin != null ? { premergePosterLogin: entry.premergePosterLogin } : {}),
+      // F223B-B2: forward only shadow or live; absent and off keep the object byte-identical.
+      ...(entry.landAdoption === 'shadow' || entry.landAdoption === 'live'
+        ? { landAdoption: entry.landAdoption }
+        : {}),
       veto: {
         mode: entry.veto.mode,
         holdConfidence: entry.veto.holdConfidence,
