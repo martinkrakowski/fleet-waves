@@ -11,13 +11,10 @@
  * Root containment of the patch and worktree paths for `applySavedPatch` and
  * `installWorktreeDependencies` rests on the caller's `resolveContainedPath`
  * check (GCPARK1b amendment 9); these two add a toplevel and config check.
- *
- * Declared as a helper, not an adapter: it implements a structural optional
- * port that is not (yet) a manifest port, so the manifest does not list it.
  */
 
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
-import type { ResumeRecreateWorkspace } from '../../application/use-cases/resume-recreate-worktree.js';
+import type { WorktreeRecreatePort } from "../../application/ports/out/WorktreeRecreatePort.out-port.js";
 import { PARK_PATCH_SUFFIX } from '../../application/use-cases/advance-lane-run/park-preserve.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { isSafeParkBranchName } from '../../domain/park-release.js';
@@ -28,17 +25,19 @@ import { RECOVERY_GIT_CONFIG } from './WorkspaceAdapter.adapter.js';
 
 /** One `yarn install --immutable` in the recreated worktree: its budget. */
 export const WORKTREE_INSTALL_TIMEOUT_MS = 600_000;
-/**
- * The per-call deadline the use case must be given: above the install budget,
- * so a slow install is never reported as a timeout mid-run (a timeout after
- * the intent entry makes every retry refuse). The longest a single recreate
- * pass can block is this value for the install plus the shorter calls, each
- * bounded by `GIT_TIMEOUT_MS`; in practice install time plus about a minute.
- */
-export const WORKTREE_RECREATE_CALL_TIMEOUT_MS = WORKTREE_INSTALL_TIMEOUT_MS + 60_000;
-
 const GIT_TIMEOUT_MS = 60_000;
 const PROBE_TIMEOUT_MS = 30_000;
+/**
+ * The per-call deadline the use case must be given: above the longest single
+ * adapter method, which is the install after its pre-checks (one physical-path
+ * probe, the config check and the toplevel read) plus the install itself
+ * (30 + 60 + 60 + 600 = 750 s), with a minute of margin. A slow install is
+ * then never reported as a timeout mid-run (a timeout after the intent entry
+ * makes every retry refuse).
+ */
+export const WORKTREE_RECREATE_CALL_TIMEOUT_MS =
+  PROBE_TIMEOUT_MS + 2 * GIT_TIMEOUT_MS + WORKTREE_INSTALL_TIMEOUT_MS + 60_000;
+
 const INSTALL_MAX_BUFFER_BYTES = 1_048_576;
 const COMMIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MAX_PATH_LENGTH = 4096;
@@ -48,7 +47,7 @@ type Refused = { readonly outcome: 'refused'; readonly reason: string };
 const unknown = (reason: string): Unknown => ({ outcome: 'unknown', reason });
 const refused = (reason: string): Refused => ({ outcome: 'refused', reason });
 
-export interface WorktreeRecreateWorkspaceOptions {
+export interface WorktreeRecreateAdapterOptions {
   readonly executorForRecordedHost: (recorded: AttemptRunnerRecord) => ExecutorForRecordedHostResult;
 }
 
@@ -78,8 +77,10 @@ const FREE_PATH_ARGV = (path: string): string[] => ['sh', '-c', '[ ! -e "$1" ] &
 /** `[ -f "$1" ] && [ ! -L "$1" ]`: exit 0 means a regular, non-symlink file. */
 const REGULAR_FILE_ARGV = (path: string): string[] => ['sh', '-c', '[ -f "$1" ] && [ ! -L "$1" ]', 'fleet-file', path];
 /**
- * The deepest existing ancestor of "$1" and its physical form, two lines; a
- * symlink leaf prints `symlink` instead. The path is a parameter, never script text.
+ * The deepest existing ancestor of "$1" and its physical form (for a file,
+ * its physical directory plus the file's own name), two lines; a symlink leaf
+ * prints `symlink` instead. A root that is itself a symlink resolves through
+ * `cd -P` in both this script and `resolvePhysicalPath`, so the two agree. The path is a parameter, never script text.
  */
 const ANCESTOR_ARGV = (path: string): string[] => [
   'sh',
@@ -87,8 +88,9 @@ const ANCESTOR_ARGV = (path: string): string[] => [
   'p="$1"; if [ -L "$p" ]; then echo symlink; exit 0; fi; ' +
     'while [ ! -e "$p" ] && [ ! -L "$p" ] && [ "$p" != / ]; do p=$(dirname -- "$p"); done; ' +
     'if [ -L "$p" ]; then echo symlink; exit 0; fi; ' +
-    'if [ -d "$p" ]; then d="$p"; else d=$(dirname -- "$p"); fi; ' +
-    'printf "%s\\n" "$p"; cd -P -- "$d" && pwd -P',
+    'printf "%s\\n" "$p"; ' +
+    'if [ -d "$p" ]; then cd -P -- "$p" && pwd -P; ' +
+    'else d=$(dirname -- "$p"); b=$(basename -- "$p"); cd -P -- "$d" && printf "%s/%s\\n" "$(pwd -P)" "$b"; fi',
   'fleet-ancestor',
   path,
 ];
@@ -103,8 +105,8 @@ const INSTALL_ARGV = (path: string): string[] => [
   '--immutable',
 ];
 
-export class WorktreeRecreateWorkspace implements ResumeRecreateWorkspace {
-  constructor(private readonly options: WorktreeRecreateWorkspaceOptions) {}
+export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
+  constructor(private readonly options: WorktreeRecreateAdapterOptions) {}
 
   private executorFor(recordedHost: AttemptRunnerRecord): CommandExecutorPort | null {
     try {
@@ -174,7 +176,12 @@ export class WorktreeRecreateWorkspace implements ResumeRecreateWorkspace {
       if (physicalRoot === null) {
         return unknown('root-unresolved');
       }
-      const run = await executor.run(ANCESTOR_ARGV(request.path), { timeoutMs: PROBE_TIMEOUT_MS });
+      // The root's own leaf may be a symlink: walk from its physical form so the
+      // root and the path agree. A path outside the root is walked as given.
+      const walked = request.path.startsWith(request.root + '/')
+        ? physicalRoot + request.path.slice(request.root.length)
+        : request.path;
+      const run = await executor.run(ANCESTOR_ARGV(walked), { timeoutMs: PROBE_TIMEOUT_MS });
       if (run.exitCode !== 0 || run.error !== undefined) {
         return unknown('path-unresolved');
       }
@@ -184,10 +191,10 @@ export class WorktreeRecreateWorkspace implements ResumeRecreateWorkspace {
       }
       const ancestor = lines[0] ?? '';
       const physicalAncestor = (lines[1] ?? '').trim();
-      if (!isCleanAbsolutePath(physicalAncestor) || !within(ancestor, request.path)) {
+      if (!isCleanAbsolutePath(physicalAncestor) || !within(ancestor, walked)) {
         return unknown('path-unresolved');
       }
-      const physical = physicalAncestor + request.path.slice(ancestor.length);
+      const physical = physicalAncestor + walked.slice(ancestor.length);
       return physical.startsWith(physicalRoot + '/') ? { outcome: 'contained' } : { outcome: 'escaped' };
     } catch {
       return unknown('path-unresolved');

@@ -14,7 +14,7 @@
 import { types } from 'node:util';
 import {
   WORKTREE_RECREATE_CALL_TIMEOUT_MS,
-  WorktreeRecreateWorkspace,
+  WorktreeRecreateAdapter,
   type ExecutorForRecordedHostResult,
   type AttemptRunnerRecord,
   type ResumeRecreateDependencies,
@@ -33,7 +33,7 @@ export function buildWorktreeRecreate(input: WorktreeRecreateInput): ResumeRecre
     attemptRepo: input.attemptRepo,
     ...(input.workOrderRepo !== undefined ? { workOrderRepo: input.workOrderRepo } : {}),
     ...(input.profileRead !== undefined ? { profileRead: input.profileRead } : {}),
-    workspace: new WorktreeRecreateWorkspace({ executorForRecordedHost: input.executorForRecordedHost }),
+    workspace: new WorktreeRecreateAdapter({ executorForRecordedHost: input.executorForRecordedHost }),
     isProxy: types.isProxy,
     storeCallTimeoutMs: WORKTREE_RECREATE_CALL_TIMEOUT_MS,
   };

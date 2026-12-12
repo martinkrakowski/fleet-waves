@@ -1,5 +1,5 @@
 /**
- * GCPARK1c: WorktreeRecreateWorkspace against real git in a temp directory
+ * GCPARK1c: WorktreeRecreateAdapter against real git in a temp directory
  * (local executor), plus a recording executor for argv and refusal-before-run
  * assertions.
  */
@@ -20,9 +20,9 @@ import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import {
   WORKTREE_INSTALL_TIMEOUT_MS,
   WORKTREE_RECREATE_CALL_TIMEOUT_MS,
-  WorktreeRecreateWorkspace,
+  WorktreeRecreateAdapter,
   isCleanAbsolutePath,
-} from '../WorktreeRecreate.helper.js';
+} from '../WorktreeRecreateAdapter.adapter.js';
 
 const HOST = { hostName: 'h' } as unknown as AttemptRunnerRecord;
 const BRANCH = 'fleet/run-01ARZ3NDEKTSV4RRFFQ69G5FAV';
@@ -67,8 +67,8 @@ class Recording implements CommandExecutorPort {
   }
 }
 
-function workspaceOver(executor: CommandExecutorPort): WorktreeRecreateWorkspace {
-  return new WorktreeRecreateWorkspace({ executorForRecordedHost: () => ({ ok: true, executor }) });
+function workspaceOver(executor: CommandExecutorPort): WorktreeRecreateAdapter {
+  return new WorktreeRecreateAdapter({ executorForRecordedHost: () => ({ ok: true, executor }) });
 }
 const local = (): Recording => new Recording(new LocalExecutor());
 const failed: CommandRunResult = { exitCode: null, signal: null, stdout: '', stderr: '', error: 'x' };
@@ -319,9 +319,91 @@ describe('resolveContainedPath', () => {
   });
 });
 
+describe('resolveContainedPath on files', () => {
+  it('contains an existing patch file directly under the root, keeping its own name', async () => {
+    const env = setup();
+    const patch = path.join(env.root, 'attempt-1.attempt-1.park.patch');
+    writeFileSync(patch, 'x\n');
+    expect(await workspaceOver(local()).resolveContainedPath({ root: env.root, path: patch, recordedHost: HOST })).toEqual({ outcome: 'contained' });
+  });
+  it('flags the same file reached through a symlinked directory as escaped', async () => {
+    const env = setup();
+    const outside = path.join(env.base, 'outside');
+    mkdirSync(outside);
+    writeFileSync(path.join(outside, 'p.park.patch'), 'x\n');
+    symlinkSync(outside, path.join(env.root, 'link'));
+    expect(await workspaceOver(local()).resolveContainedPath({ root: env.root, path: path.join(env.root, 'link', 'p.park.patch'), recordedHost: HOST })).toEqual({ outcome: 'escaped' });
+  });
+  it('flags an existing file outside the root as escaped, not contained', async () => {
+    const env = setup();
+    const file = path.join(env.base, 'elsewhere.park.patch');
+    writeFileSync(file, 'x\n');
+    expect(await workspaceOver(local()).resolveContainedPath({ root: env.root, path: file, recordedHost: HOST })).toEqual({ outcome: 'escaped' });
+  });
+  it('treats a root that is itself a symlink as its physical directory in both walks', async () => {
+    const env = setup();
+    const linkRoot = path.join(env.base, 'rootlink');
+    symlinkSync(env.root, linkRoot);
+    const ws = workspaceOver(local());
+    expect(await ws.resolveContainedPath({ root: linkRoot, path: path.join(linkRoot, 'attempt-1'), recordedHost: HOST })).toEqual({ outcome: 'contained' });
+    const created = await ws.createWorktreeFromRef({
+      clonePath: env.clone, worktreeRoot: linkRoot, worktreePath: path.join(linkRoot, 'attempt-1'), branchName: BRANCH, expectedHead: env.head, recordedHost: HOST,
+    });
+    expect(created).toEqual({ outcome: 'recreated' });
+  });
+});
+
+describe('host, config and post-add verification', () => {
+  const req = (env: Env) => ({
+    clonePath: env.clone, worktreeRoot: env.root, worktreePath: env.worktree, branchName: BRANCH, expectedHead: env.head, recordedHost: HOST,
+  });
+  it('answers unknown with no command run when the host does not resolve or the resolver throws', async () => {
+    const env = setup();
+    const none = new WorktreeRecreateAdapter({ executorForRecordedHost: () => ({ ok: false, reason: 'no host' }) as never });
+    const boom = new WorktreeRecreateAdapter({ executorForRecordedHost: () => { throw new Error('x'); } });
+    for (const ws of [none, boom]) {
+      expect((await ws.readRefHead({ clonePath: env.clone, branchName: BRANCH, recordedHost: HOST })).outcome).toBe('unknown');
+      expect((await ws.createWorktreeFromRef(req(env))).outcome).toBe('unknown');
+      expect((await ws.resolveContainedPath({ root: env.root, path: env.worktree, recordedHost: HOST })).outcome).toBe('unknown');
+      expect((await ws.installWorktreeDependencies({ worktreePath: env.worktree, recordedHost: HOST })).outcome).toBe('unknown');
+    }
+    expect(existsSync(env.worktree)).toBe(false);
+  });
+  it('refuses to create from a clone whose configuration carries an untrusted key, and never adds', async () => {
+    const env = setup();
+    git(env.clone, 'config', 'http.proxy', 'x');
+    const rec = local();
+    expect(await workspaceOver(rec).createWorktreeFromRef(req(env))).toEqual({ outcome: 'refused', reason: 'clone-config-untrusted' });
+    expect(rec.calls.some((argv) => argv.includes('add'))).toBe(false);
+    expect((await workspaceOver(local()).readRefHead({ clonePath: env.clone, branchName: BRANCH, recordedHost: HOST })).outcome).toBe('unknown');
+  });
+  const okRun = (stdout: string): CommandRunResult => ({ exitCode: 0, signal: null, stdout, stderr: '' });
+  it('refuses head-mismatch when git reports the add done but the new worktree HEAD differs', async () => {
+    const env = setup();
+    const rec = new Recording(new LocalExecutor(), (argv) => {
+      if (argv.includes('add')) return okRun('');
+      if (argv.includes('--verify') && argv.includes('HEAD')) return okRun('e'.repeat(40) + '\n');
+      if (argv.includes('symbolic-ref')) return okRun('refs/heads/' + BRANCH + '\n');
+      return null;
+    });
+    expect(await workspaceOver(rec).createWorktreeFromRef(req(env))).toEqual({ outcome: 'refused', reason: 'head-mismatch' });
+  });
+  it('refuses branch-mismatch when the new worktree sits on another branch', async () => {
+    const env = setup();
+    const rec = new Recording(new LocalExecutor(), (argv) => {
+      if (argv.includes('add')) return okRun('');
+      if (argv.includes('--verify') && argv.includes('HEAD')) return okRun(env.head + '\n');
+      if (argv.includes('symbolic-ref')) return okRun('refs/heads/other\n');
+      return null;
+    });
+    expect(await workspaceOver(rec).createWorktreeFromRef(req(env))).toEqual({ outcome: 'refused', reason: 'branch-mismatch' });
+  });
+});
+
 describe('budget and path shape', () => {
   it('keeps the per-call deadline above the install budget', () => {
-    expect(WORKTREE_RECREATE_CALL_TIMEOUT_MS).toBeGreaterThan(WORKTREE_INSTALL_TIMEOUT_MS);
+    // install pre-checks (30 s + 60 s + 60 s) plus the install itself, with margin.
+    expect(WORKTREE_RECREATE_CALL_TIMEOUT_MS).toBeGreaterThan(30_000 + 60_000 + 60_000 + WORKTREE_INSTALL_TIMEOUT_MS);
   });
   it('accepts only clean absolute paths', () => {
     expect(isCleanAbsolutePath('/a/b')).toBe(true);
