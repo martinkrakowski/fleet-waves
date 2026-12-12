@@ -12,12 +12,16 @@ const DIGEST = 'b'.repeat(64);
 const HEAD = 'a'.repeat(40);
 const KEY = { repositoryDigest: DIGEST, pullRequest: 12 };
 
-function rec(overrides: Record<string, unknown> = {}): never {
+function raw(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     schemaVersion: 1, repositoryDigest: DIGEST, pullRequest: 12, baseBranch: 'main', tier: 2, reviewedHeadOid: HEAD,
     receiptDigest: 'c'.repeat(64), receiptKind: 'luna-review', receiptModelFamily: 'family-x', reviewedPaths: ['src/a.ts'],
     ownerOk: [], adopter: 'orchestrator', adoptedAtIso: '2026-12-12T11:00:00.000Z', status: 'adopted', ...overrides,
-  } as never;
+  };
+}
+
+function rec(overrides: Record<string, unknown> = {}): never {
+  return raw(overrides) as never;
 }
 
 describe.each([['file', true], ['memory', false]])('LandAdoptionFileRepositoryAdapter (%s)', (_label, onDisk) => {
@@ -83,7 +87,7 @@ describe.each([['file', true], ['memory', false]])('LandAdoptionFileRepositoryAd
     const repo = make();
     const proxy = new Proxy({ record: rec() }, {});
     const getter = { get record() { return rec(); } };
-    for (const bad of [proxy, getter, null, [], { record: rec(), extra: 1 }, { record: { ...rec(), pullRequest: 0 } }]) {
+    for (const bad of [proxy, getter, null, [], { record: rec(), extra: 1 }, { record: raw({ pullRequest: 0 }) }]) {
       expect((await repo.put(bad as never)).outcome).toBe('refused');
     }
     expect(await repo.read(KEY)).toEqual({ status: 'missing' });
@@ -116,7 +120,7 @@ describe('LandAdoptionFileRepositoryAdapter on disk only', () => {
     expect(await repo.read(KEY)).toEqual({ status: 'unreadable' });
     expect(await repo.put({ record: rec() })).toEqual({ outcome: 'refused', reason: 'unreadable' });
     expect(await fs.readFile(file(), 'utf8')).toBe('{not json');
-    await fs.writeFile(file(), JSON.stringify({ ...rec(), schemaVersion: 9 }));
+    await fs.writeFile(file(), JSON.stringify(raw({ schemaVersion: 9 })));
     expect(await repo.read(KEY)).toEqual({ status: 'unknown-version' });
     expect((await repo.put({ record: rec() })).outcome).toBe('refused');
     await fs.writeFile(file(), 'x'.repeat(1_048_577));
@@ -124,14 +128,14 @@ describe('LandAdoptionFileRepositoryAdapter on disk only', () => {
   });
 
   it('a symlink is unreadable, never missing', async () => {
-    await fs.writeFile(path.join(dir, 'target.json'), JSON.stringify(rec()));
+    await fs.writeFile(path.join(dir, 'target.json'), JSON.stringify(raw()));
     await fs.symlink(path.join(dir, 'target.json'), file());
     const repo = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
     expect(await repo.read(KEY)).toEqual({ status: 'unreadable' });
   });
 
   it('a file whose content names another key is unreadable', async () => {
-    await fs.writeFile(file(), JSON.stringify(rec({ pullRequest: 13 })));
+    await fs.writeFile(file(), JSON.stringify(raw({ pullRequest: 13 })));
     const repo = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
     expect(await repo.read(KEY)).toEqual({ status: 'unreadable' });
   });
@@ -150,8 +154,8 @@ describe('LandAdoptionFileRepositoryAdapter on disk only', () => {
   });
 
   it('state-check inspection maps versions', () => {
-    expect(inspectSingleLandAdoption(rec(), isProxy).status).toBe('ok');
-    expect(inspectSingleLandAdoption({ ...rec(), schemaVersion: 9 }, isProxy).status).toBe('unknown-version');
+    expect(inspectSingleLandAdoption(raw(), isProxy).status).toBe('ok');
+    expect(inspectSingleLandAdoption(raw({ schemaVersion: 9 }), isProxy).status).toBe('unknown-version');
     expect(inspectSingleLandAdoption('x', isProxy).status).toBe('unreadable');
   });
 });
