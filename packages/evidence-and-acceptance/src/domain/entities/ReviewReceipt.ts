@@ -9,14 +9,20 @@
 
 import type {
   ReceiptSubject,
+  ReviewFallbackCode,
+  ReviewFallbackSource,
   ReviewFindingRecord,
   ReviewReceiptRecord,
   ReviewKind,
+  ReviewTransport,
   ReviewUnknownReason,
 } from '../evidence-records.js';
 import {
+  REVIEW_FALLBACK_CODES,
+  REVIEW_FALLBACK_SOURCES,
   REVIEW_KINDS,
   REVIEW_REQUEST_ID_PATTERN,
+  REVIEW_TRANSPORTS,
   REVIEW_UNKNOWN_REASONS,
   assessmentIdForBrief,
   attemptIdForBrief,
@@ -50,6 +56,12 @@ export interface ReviewReceiptProps {
   readonly subject?: ReceiptSubject;
   /** Fixed cause code when `result === 'unknown'`; absent on pass/fail and pre-RV2 receipts. */
   readonly unknownReason?: ReviewUnknownReason;
+  /** The transport that produced the review; absent on receipts recorded before APIRV1a. */
+  readonly transport?: ReviewTransport;
+  /** Set only on a fell-back receipt: the transport it fell back from. */
+  readonly fallbackFrom?: ReviewFallbackSource;
+  /** Set only on a fell-back receipt: the typed transport failure that caused the fallback. */
+  readonly fallbackCode?: ReviewFallbackCode;
 }
 
 function isNonEmptyTrimmedString(value: unknown): value is string {
@@ -149,8 +161,8 @@ function findingsAreValid(findings: unknown): boolean {
 
 /**
  * The later checks of `create`, in their order: the in-receipt duplicate finding
- * ids, then the optional kind, requestId and subject. Returns the refusal
- * message, or null when all hold.
+ * ids, then the optional kind, requestId and subject, then the optional
+ * transport and fallback. Returns the refusal message, or null when all hold.
  */
 function checkOptionalFields(props: ReviewReceiptProps): string | null {
   // Finding ids are numbered per receipt: one receipt may not raise two
@@ -207,6 +219,25 @@ function checkOptionalFields(props: ReviewReceiptProps): string | null {
     if (props.assessmentId !== assessmentIdForBrief(subject.projectId, subject.briefPackageDigest)) {
       return 'ReviewReceipt with a brief subject has an assessmentId that is not the brief assessment id';
     }
+  }
+  if (props.transport !== undefined && !REVIEW_TRANSPORTS.includes(props.transport)) {
+    return 'ReviewReceipt has an invalid transport';
+  }
+  if (
+    props.fallbackFrom !== undefined &&
+    (!REVIEW_FALLBACK_SOURCES.includes(props.fallbackFrom) ||
+      props.transport !== 'opencode' ||
+      props.fallbackCode === undefined)
+  ) {
+    return 'ReviewReceipt has an invalid fallbackFrom';
+  }
+  if (
+    props.fallbackCode !== undefined &&
+    (!REVIEW_FALLBACK_CODES.includes(props.fallbackCode) ||
+      props.transport !== 'opencode' ||
+      props.fallbackFrom !== 'api')
+  ) {
+    return 'ReviewReceipt has an invalid fallbackCode';
   }
   return null;
 }
@@ -294,13 +325,16 @@ export class ReviewReceipt {
       if (optionalFieldsError !== null) {
         return { success: false, error: new Error(optionalFieldsError) };
       }
-      // The optional `unknownReason` key is omitted completely when absent, so
-      // existing receipt assertions without it stay identical.
-      const { unknownReason, ...rest } = props;
-      const storedProps: ReviewReceiptProps =
-        unknownReason === undefined
-          ? rest
-          : { ...rest, unknownReason };
+      // The optional keys are omitted completely when absent, so existing
+      // receipt assertions without them stay identical.
+      const { unknownReason, transport, fallbackFrom, fallbackCode, ...rest } = props;
+      const storedProps: ReviewReceiptProps = {
+        ...rest,
+        ...(unknownReason === undefined ? {} : { unknownReason }),
+        ...(transport === undefined ? {} : { transport }),
+        ...(fallbackFrom === undefined ? {} : { fallbackFrom }),
+        ...(fallbackCode === undefined ? {} : { fallbackCode }),
+      };
       return {
         success: true,
         value: new ReviewReceipt({ ...storedProps, findings: [...storedProps.findings] }),
@@ -359,6 +393,18 @@ export class ReviewReceipt {
 
   getUnknownReason(): ReviewUnknownReason | undefined {
     return this.props.unknownReason;
+  }
+
+  getTransport(): ReviewTransport | undefined {
+    return this.props.transport;
+  }
+
+  getFallbackFrom(): ReviewFallbackSource | undefined {
+    return this.props.fallbackFrom;
+  }
+
+  getFallbackCode(): ReviewFallbackCode | undefined {
+    return this.props.fallbackCode;
   }
 
   /** A review only proves the head it was produced for. */
