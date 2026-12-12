@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mergeQueueRepositoryDigest } from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from '../composition.js';
-import { createLandCarryVerdictPort, type LandCarryBindingOptions } from '../conductor-land-carry.js';
+import { createLandCarryVerdictPort, landFirstParentWalk, type LandCarryBindingOptions } from '../conductor-land-carry.js';
 
 const REPO = { owner: 'example', repo: 'example' };
 const REVIEWED = 'a'.repeat(40);
@@ -129,9 +129,28 @@ describe('land carry port', () => {
         isProxy: (v) => types.isProxy(v), nowIso: '2026-12-12T11:00:00.000Z',
       });
     };
+    const mirrorDir = join(state, 'mirrors', `${mergeQueueRepositoryDigest(REPO)}.git`);
+    const mirrorState = () => ({
+      refs: execFileSync('git', ['--git-dir', mirrorDir, 'for-each-ref'], { encoding: 'utf8' }),
+      objects: execFileSync('git', ['--git-dir', mirrorDir, 'count-objects', '-v'], { encoding: 'utf8' }),
+    });
+    const before = mirrorState();
     expect(await port(reviewed).read(KEY)).toEqual({ outcome: 'found', reviewedHeadOid: reviewed, carry: 'carried', reviewedPaths: ['lane.txt'] });
+    expect(mirrorState()).toEqual(before);
     // The merge's own first parent is the reviewed head; any other receipt head is off the path.
     const base = git('rev-parse', 'main');
     expect(await reason(port(base))).toBe('found:not-carryable');
+  });
+
+  it('bounds the real first-parent walk to one more than the longest chain', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'land-walk-'));
+    dirs.push(work);
+    const git = (...args: string[]) => execFileSync('git', ['-C', work, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' }).trim();
+    git('init', '-q', '-b', 'main');
+    for (let index = 0; index < 7; index += 1) git('commit', '-q', '--allow-empty', '-m', `c${index}`);
+    const tip = git('rev-parse', 'HEAD');
+    const walk = await landFirstParentWalk(join(work, '.git'), tip);
+    expect(walk).toHaveLength(4);
+    expect(walk?.[0]).toBe(tip);
   });
 });
