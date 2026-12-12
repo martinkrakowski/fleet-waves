@@ -195,6 +195,9 @@ const PROCEDURE_NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 /** Container names share the procedure-name shape; see parseHostContainer. */
 const CONTAINER_NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 const MAX_CONTAINER_NAME_LENGTH = 64;
+const MAX_REVIEW_API_MODEL_LENGTH = 128;
+const REVIEW_API_MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/;
+const FORBIDDEN_REVIEW_API_MODEL_PREFIXES = ['openrouter/', 'opencode/'] as const;
 /** CI runner slots are bounded so a host cannot declare an unbounded unit list (OG-28a). */
 const MAX_CI_RUNNER_SLOTS = 16;
 /** Slot names share the lowercase identifier shape with an extra separator set. */
@@ -1667,6 +1670,58 @@ function parseHostContainer(
 }
 
 /**
+ * Reads the optional `reviewApiModel` of one v2 seat. The value is a bare
+ * provider wire model id for the `api` review transport. A refused value
+ * never appears in the message.
+ */
+function parseSeatReviewApiModel(
+  entry: JsonObject,
+  seatPath: string,
+  errors: string[],
+): string | undefined {
+  const fieldPath = `${seatPath}.reviewApiModel`;
+  const field = readOptionalDataField(entry, 'reviewApiModel');
+  if (field.kind === 'absent') {
+    return undefined;
+  }
+  if (field.kind === 'accessor') {
+    errors.push(`${fieldPath}: must be a plain data property`);
+    return undefined;
+  }
+  const value = field.value;
+  if (typeof value !== 'string' || !isNonEmptyString(value)) {
+    errors.push(`${fieldPath}: must be a non-empty string`);
+    return undefined;
+  }
+  if (value !== value.trim()) {
+    errors.push(`${fieldPath}: must not have leading or trailing whitespace`);
+    return undefined;
+  }
+  if (value.length > MAX_REVIEW_API_MODEL_LENGTH) {
+    errors.push(`${fieldPath}: must be at most 128 characters`);
+    return undefined;
+  }
+  if (containsSecretShape(value)) {
+    errors.push(`${fieldPath}: must not contain secret-shaped text`);
+    return undefined;
+  }
+  const lowered = value.toLowerCase();
+  if (FORBIDDEN_REVIEW_API_MODEL_PREFIXES.some((prefix) => lowered.startsWith(prefix))) {
+    errors.push(
+      `${fieldPath}: must be a bare provider model id (not model ids with the \`openrouter\` prefix or model ids with the \`opencode\` prefix)`,
+    );
+    return undefined;
+  }
+  if (!REVIEW_API_MODEL_PATTERN.test(value)) {
+    errors.push(
+      `${fieldPath}: must match ^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$`,
+    );
+    return undefined;
+  }
+  return value;
+}
+
+/**
  * The optional `hosts.<name>.roleAliases` map: one ssh alias per held role
  * that overrides the host's own alias for that role. Only an ssh host may
  * declare it, only held roles may appear as keys, and every value must pass
@@ -2206,6 +2261,7 @@ function parseV2Seats(
         errors,
       );
     }
+    const reviewApiModel = parseSeatReviewApiModel(entry, seatPath, errors);
     if (id !== undefined) {
       if (seenIds.has(id)) {
         repeated = true;
@@ -2231,6 +2287,7 @@ function parseV2Seats(
       roles,
       costClass,
       ...(health !== undefined ? { health } : {}),
+      ...(reviewApiModel !== undefined ? { reviewApiModel } : {}),
     });
   }
   if (repeated) {
