@@ -26,6 +26,8 @@ import {
 import type {
   ConductorHaltCompareAndLiftPort,
   ConductorHaltLiftIfResult,
+} from '../../application/ports/out/ConductorHaltCompareAndLiftPort.out-port.js';
+import type {
   ConductorHaltPort,
   ConductorHaltSetResult,
 } from '../../application/ports/out/ConductorHaltPort.out-port.js';

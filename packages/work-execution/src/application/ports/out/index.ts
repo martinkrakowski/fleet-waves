@@ -26,6 +26,7 @@ export * from "./CloudProviderPort.out-port.js";
 export * from "./CommandExecutorPort.out-port.js";
 export * from "./ConductorDriverLeasePort.out-port.js";
 export * from "./ConductorForgeGrantPort.out-port.js";
+export * from "./ConductorHaltCompareAndLiftPort.out-port.js";
 export * from "./ConductorHaltPort.out-port.js";
 export * from "./ConductorPassTracePort.out-port.js";
 export * from "./ConductorSupervisorPort.out-port.js";

@@ -107,9 +107,16 @@ describe.each(['memory', 'file'] as const)('ConductorHaltAdapter (%s)', (mode) =
     const theirs = await adapter.set({ halted: true, nowIso: NOW });
     expect(theirs.outcome).toBe('changed');
     const before = await adapter.read();
+    const file = isFile ? path.join(tempDir, 'conductor-halt.json') : '';
+    const bytesBefore = isFile ? await fs.readFile(file, 'utf8') : null;
+    const mtimeBefore = isFile ? (await fs.stat(file)).mtimeMs : null;
     const result = await adapter.liftIfChangedAt({ expectedChangedAtIso: NOW, nowIso: NOW });
     expect(result.outcome).toBe('halt-not-ours');
     expect(await adapter.read()).toEqual(before);
+    if (isFile) {
+      expect(await fs.readFile(file, 'utf8')).toBe(bytesBefore);
+      expect((await fs.stat(file)).mtimeMs).toBe(mtimeBefore);
+    }
     expect(before.state).toBe('halted');
   });
 
@@ -377,7 +384,7 @@ describe('ConductorHaltAdapter compare-and-lift over one state directory', () =>
       outcome: 'refused',
       reason: 'marker-unreadable',
     });
-    expect((await fs.readFile(file, 'utf8')).length).toBeGreaterThan(0);
+    expect(await fs.readFile(file, 'utf8')).toBe('not json at all');
   });
 
   it('a concurrent re-halt (unchanged, no write) never leaves a halted marker the caller lifted over a newer halt', async () => {
