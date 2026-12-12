@@ -146,4 +146,40 @@ describe('work-order close (KF-36b-1b)', () => {
     expect(inspected.code).toBe(0);
     expect(JSON.parse(inspected.out).workOrder.state).toBe('stopped');
   });
+
+  const SHA = 'c'.repeat(40);
+
+  it.each([
+    ['--pr without --merge-sha', ['--pr', '1753']],
+    ['--merge-sha without --pr', ['--merge-sha', SHA]],
+    ['a non-numeric --pr', ['--pr', 'abc', '--merge-sha', SHA]],
+  ])('treats %s as a usage error', async (_name, extra) => {
+    const stateDir = mkdtempSync(path.join(tmpdir(), 'fleet-cli-close-'));
+    tempStateDirs.push(stateDir);
+    const runtime = createFleetCliRuntime({ stateDir });
+    const closed = await cli(runtime, ['work-order', 'close', '--work-order-id', 'wo-x', '--state', 'merged', ...extra, '--yes']);
+    expect(closed.code).toBe(2);
+    expect(closed.err).toContain('work-order close --pr');
+  });
+
+  it('refuses --pr with --state stopped as a usage error', async () => {
+    const stateDir = mkdtempSync(path.join(tmpdir(), 'fleet-cli-close-'));
+    tempStateDirs.push(stateDir);
+    const runtime = createFleetCliRuntime({ stateDir });
+    const closed = await cli(runtime, ['work-order', 'close', '--work-order-id', 'wo-x', '--state', 'stopped', '--pr', '1', '--merge-sha', SHA, '--yes']);
+    expect(closed.code).toBe(2);
+  });
+
+  it('refuses a pull-request close with needs-lease-wiring until the lease guard is wired, and saves nothing', async () => {
+    const stateDir = mkdtempSync(path.join(tmpdir(), 'fleet-cli-close-'));
+    tempStateDirs.push(stateDir);
+    const runtime = createFleetCliRuntime({ stateDir });
+    await registerProfile(runtime);
+    await registerWorkOrder(runtime, 'wo-close-3');
+    const closed = await cli(runtime, ['work-order', 'close', '--work-order-id', 'wo-close-3', '--state', 'merged', '--pr', '1753', '--merge-sha', SHA, '--yes']);
+    expect(closed.code).toBe(1);
+    expect(JSON.parse(closed.out)).toMatchObject({ outcome: 'refused', reason: 'needs-lease-wiring' });
+    const inspected = await cli(runtime, ['work-order', 'inspect', '--work-order-id', 'wo-close-3']);
+    expect(JSON.parse(inspected.out).workOrder.state).not.toBe('merged');
+  });
 });

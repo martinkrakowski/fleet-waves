@@ -24,7 +24,7 @@ import { ExecutionJournalAdapter } from './ExecutionJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter, parseLaneRunStateRecord } from './LaneRunRepositoryAdapter.adapter.js';
 import { ConductorDriverLeaseAdapter } from './ConductorDriverLeaseAdapter.adapter.js';
 import { ConductorHaltAdapter } from './ConductorHaltAdapter.adapter.js';
-import { LaneRunJournalAdapter } from './LaneRunJournalAdapter.adapter.js';
+import { LaneRunJournalAdapter, resetRunJournalReadCache } from './LaneRunJournalAdapter.adapter.js';
 import { LanePlanRepositoryAdapter } from './LanePlanRepositoryAdapter.adapter.js';
 import { MergeQueueRepositoryAdapter } from './MergeQueueRepositoryAdapter.adapter.js';
 import { MergeRecordRepositoryAdapter } from './MergeRecordRepositoryAdapter.adapter.js';
@@ -1061,4 +1061,9 @@ describe('daemon state file descriptors', () => {
       ).toThrow('MergeQueueRepositoryAdapter refuses a fileName that collides with another store');
     }
   });
+});
+
+// STATUSCOST1b: no retained run-journal parse outlives a test that writes the file directly.
+afterEach(() => {
+  resetRunJournalReadCache();
 });

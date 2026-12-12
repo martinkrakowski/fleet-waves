@@ -128,6 +128,21 @@ export interface WorkOrderRecord {
   readonly baseBranch?: string;
   /** Optional pull-request title given at registration; absent when none was given. */
   readonly pullRequestTitle?: string;
+  /**
+   * Set only when an operator closed the work order `merged` against a verified
+   * pull request the forge confirms. Absent unless the operator supplied a reference; it may
+   * also accompany a close where a run had merged.
+   */
+  readonly mergeEvidence?: WorkOrderMergeEvidence;
+}
+
+/** The pull request and merge commit a hand-merged work order was closed against. */
+export interface WorkOrderMergeEvidence {
+  readonly pullRequestNumber: number;
+  readonly mergeCommitSha: string;
+  /** `owner/repo` the pull request was read from. */
+  readonly repository: string;
+  readonly source: 'operator-pr-reference';
 }
 
 /** Fix rounds are fresh attempts; they never resume the prior conversation. */
