@@ -183,3 +183,20 @@ describe('InspectLaneRunsUseCase parkDetail: latest head only (CX7a)', () => {
     expect(view.parkDetail).not.toBe('gate-unknown');
   });
 });
+
+describe('InspectLaneRunsUseCase parkDetail: ambiguous gate (GATERETRY1)', () => {
+  it('shows the ambiguous gate result detail of an ambiguous/gate park', async () => {
+    const record = runRecord({
+      parked: { reason: 'ambiguous', qualifier: 'gate', parkedFrom: 'gating', questionId: null },
+      parkCount: 1,
+    });
+    const key = gateKey(0, '0123456789ab');
+    const view = await inspectView(record, [
+      [
+        laneRunIntentEntry('01JB0000000000000000000010', RUN_ID, key, 'attempt-example-2', NOW),
+        laneRunResultEntry('01JB0000000000000000000011', RUN_ID, key, 'ambiguous', 'gate-unknown', NOW, 'assessment-store-unreadable'),
+      ],
+    ]);
+    expect(view.parkDetail).toBe('assessment-store-unreadable');
+  });
+});

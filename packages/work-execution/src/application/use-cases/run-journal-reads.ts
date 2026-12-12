@@ -590,6 +590,22 @@ function lastQualifierResult(
 /** The fixed refusal detail of a `step-refused` park (GB3a): its last qualifier result's token, if usable. */
 function parkRefusalDetailOf(record: LaneRunRecord, entries: readonly LaneRunJournalEntryRecord[]): string | null {
   const parked = record.parked;
+  if (parked?.reason === 'ambiguous' && parked.qualifier === 'gate') {
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      const entry = entries[index]!;
+      if (entry.kind !== 'result' || entry.runId !== record.runId || entry.key === null || entry.detail === null) {
+        continue;
+      }
+      const parsedKey = parseLaneRunKey(entry.key);
+      if (parsedKey?.kind !== 'step' || parsedKey.step !== 'gate') {
+        continue;
+      }
+      return LANE_RUN_JOURNAL_REASON_CODE_PATTERN.test(entry.detail) && !hasAnySecretShape(entry.detail)
+        ? entry.detail
+        : null;
+    }
+    return null;
+  }
   if (parked?.reason !== 'step-refused' || parked.qualifier === null) {
     return null;
   }

@@ -221,6 +221,26 @@ function latestHeadRefusalDetail(
 }
 
 /**
+ * GATERETRY1: the newest fixed detail token on any gate-step result of the run
+ * (an ambiguous `gate-unknown` carries the receipt-store cause), so an
+ * `ambiguous`/`gate` park shows why. Never free text: only a token.
+ */
+function latestGateResultDetail(runId: string, entries: readonly LaneRunJournalEntryRecord[]): string | null {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]!;
+    if (entry.kind !== 'result' || entry.runId !== runId || entry.key === null || entry.detail === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed === null || parsed.kind !== 'step' || parsed.step !== 'gate') {
+      continue;
+    }
+    return /^[a-z][a-z0-9-]{0,63}$/.test(entry.detail) ? entry.detail : null;
+  }
+  return null;
+}
+
+/**
  * The fixed refusal detail of a `step-refused` park (GB3a): the cause comes
  * from the latest head's results on the park's qualifier step — the newest
  * usable detail there, else that head's newest `gate-` reason code — or null
@@ -229,6 +249,9 @@ function latestHeadRefusalDetail(
  */
 function parkRefusalDetailOf(record: LaneRunRecord, entries: readonly LaneRunJournalEntryRecord[]): string | null {
   const parked = record.parked;
+  if (parked !== null && parked.reason === 'ambiguous' && parked.qualifier === 'gate') {
+    return latestGateResultDetail(record.runId, entries);
+  }
   if (parked === null || parked.reason !== 'step-refused' || parked.qualifier === null) {
     return null;
   }

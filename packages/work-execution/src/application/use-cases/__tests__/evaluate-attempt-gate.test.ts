@@ -729,18 +729,17 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
     expect(gate.requests).toHaveLength(1);
     expect(journal.entries.some((entry) => entry.id.includes('/g3'))).toBe(false);
 
-    // A passed run 0 is stored: run 2 clamps to run 1, which a passed run 0
-    // does not grant, so it is refused with the typed signal and runs nothing.
-    const refused2 = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 2 }));
-    expect(refused2.verdict).toBe('unknown');
-    expect(refused2.verdict === 'unknown' && refused2.congested).toBeUndefined();
-    expect(refused2.verdict === 'unknown' && refused2.refused).toBe('prior-run-ineligible');
+    // GATERETRY1 (intended behaviour change): a passed run 0 is stored, so run 2
+    // clamps to run 1, and the stored pass is REPLAYED (never re-run, never
+    // refused): the caller may need it to record receipts again.
+    const replayed2 = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 2 }));
+    expect(replayed2).toEqual(granted);
 
     expect(gate.requests).toHaveLength(1);
     expect(journal.entries.every((entry) => !entry.id.includes('/g'))).toBe(true);
   });
 
-  it('refuses gate run 1 after a stored PASSED run 0 and runs nothing', async () => {
+  it('GATERETRY1: gate run 1 after a stored PASSED run 0 replays the stored pass and runs nothing', async () => {
     const gate = new FakeGatePredicatePort(EVALUATED_ALL_PASS);
     const { deps, journal } = makeDeps({ gate });
     const useCase = new RequestAttemptAcceptanceUseCase(deps);
@@ -748,15 +747,29 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
     const run0 = await useCase.evaluateAttemptGate(gateRequest());
     expect(run0.verdict).toBe('passed');
 
-    const refused = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 1 }));
-    expect(refused).toEqual({
-      verdict: 'unknown',
-      reason:
-        'Unknown: gate run 1 requires a stored congested, unknown or failed gate run 0 for head ' + HEAD_SHA,
-      refused: 'prior-run-ineligible',
-    });
+    const replayed = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 1 }));
+    expect(replayed).toEqual(run0);
+    const replayedAgain = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 2 }));
+    expect(replayedAgain).toEqual(run0);
     expect(gate.requests).toHaveLength(1);
     expect(journal.entries.every((entry) => !entry.id.includes('/g'))).toBe(true);
+  });
+
+  it('GATERETRY1: a replayed stored pass keeps the command coverage and exit code the receipts need', async () => {
+    const withCoverage: readonly GatePredicateResult[] = [
+      PASS_RESULTS[0]!,
+      PASS_RESULTS[1]!,
+      { ...PASS_RESULTS[2]!, coverage: { ran: true, unitKind: 'tests', units: 7 } },
+    ];
+    const gate = new FakeGatePredicatePort({ outcome: 'evaluated', results: withCoverage });
+    const { deps } = makeDeps({ gate });
+    const useCase = new RequestAttemptAcceptanceUseCase(deps);
+
+    await useCase.evaluateAttemptGate(gateRequest());
+    const replayed = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 1 }));
+    expect(replayed.verdict).toBe('passed');
+    expect(replayed.verdict === 'passed' ? replayed.results : null).toEqual(withCoverage);
+    expect(gate.requests).toHaveLength(1);
   });
 
   // H30: a first non-pass that is `unknown` and not congestion (a diff-check

@@ -1787,6 +1787,42 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
         reasonCode: 'gate-unknown',
       });
       expect(harness.gateReceiptRequests).toHaveLength(0);
+      const gateResults = (await harness.runJournal.listForKey(gateKey())).filter((entry) => entry.kind === 'result');
+      expect(gateResults[gateResults.length - 1]!.kind === 'result' ? gateResults[gateResults.length - 1]!.detail : 'wrong').toBe('assessment-head-mismatch');
+    });
+
+    it('GATERETRY1: receipts that failed once are recorded again by the retry, which then passes', async () => {
+      const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+      const harness = await makeHarness(runRecord(), [collected], { wireReviewAssessment: true, wireGateReceipts: true });
+      await harness.setManifest(CHECKS_MANIFEST);
+      harness.setManifestVerdict('sealed');
+      const passed = {
+        verdict: 'passed' as const,
+        results: [commandResult('command 1: build', 'pass', 0), commandResult('command 2: test', 'pass', 0)],
+      };
+      harness.setGateReceiptsAnswer({ outcome: 'unavailable', reason: 'host gone' });
+      harness.setGateAnswer(passed);
+      await conduct(harness, 'gating', NOW);
+      expect(await advance(harness)).toMatchObject({ result: 'ambiguous', reasonCode: 'gate-unknown' });
+
+      harness.setGateReceiptsAnswer({ outcome: 'recorded', count: 2 });
+      const retried = await advance(harness);
+      expect(retried).toMatchObject({ result: 'completed', reasonCode: 'gate-passed' });
+      expect(harness.gateReceiptRequests).toHaveLength(2);
+      expect(harness.gateReceiptRequests[1]!.receipts.map((receipt) => receipt.procedureName)).toEqual(['build', 'test']);
+    });
+
+    it('GATERETRY1: an unreadable assessment store journals assessment-store-unreadable, not null', async () => {
+      const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+      const harness = await makeHarness(runRecord(), [collected], { wireReviewAssessment: true, wireGateReceipts: true });
+      await harness.setManifest(CHECKS_MANIFEST);
+      harness.setManifestVerdict('sealed');
+      harness.setReviewAssessmentAnswer({ outcome: 'unavailable', reason: 'unreadable' });
+      harness.setGateAnswer({ verdict: 'passed', results: [commandResult('command 1: build', 'pass', 0), commandResult('command 2: test', 'pass', 0)] });
+      await conduct(harness, 'gating', NOW);
+      await advance(harness);
+      const gateResults = (await harness.runJournal.listForKey(gateKey())).filter((entry) => entry.kind === 'result');
+      expect(gateResults[gateResults.length - 1]!.kind === 'result' ? gateResults[gateResults.length - 1]!.detail : 'wrong').toBe('assessment-store-unreadable');
     });
 
     it('fails closed to gate-unknown when the record is unavailable', async () => {
@@ -1817,6 +1853,8 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
         reasonCode: 'gate-unknown',
       });
       expect(harness.gateReceiptRequests).toHaveLength(1);
+      const gateResults = (await harness.runJournal.listForKey(gateKey())).filter((entry) => entry.kind === 'result');
+      expect(gateResults[gateResults.length - 1]!.kind === 'result' ? gateResults[gateResults.length - 1]!.detail : 'wrong').toBe('receipt-unrecorded');
     });
 
     it('fails closed to gate-unknown when two checks share a name, with no record (KF-13a Luna pre-merge)', async () => {

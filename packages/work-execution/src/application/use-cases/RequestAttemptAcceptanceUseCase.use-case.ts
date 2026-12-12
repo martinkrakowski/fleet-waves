@@ -49,6 +49,7 @@ import { gateJobKey } from '../../domain/execution-records.js';
 import type { AttemptRecord, WorkOrderRecord, ActionJournalEntryRecord } from '../../domain/execution-records.js';
 import { WorkOrder } from '../../domain/entities/WorkOrder.js';
 import {
+  isCheckCoverage,
   isSameModelFamily,
   screenFailingFile,
   underlyingModelFamily,
@@ -409,6 +410,9 @@ export function parseStoredPredicateResult(entry: ActionJournalEntryRecord): Gat
     (record.failingFiles.length > MAX_JOURNAL_FAILING_FILES || record.truncated === true);
   // GD2: an archived tail reference is kept only when well formed; anything
   // else reads as absent, never a throw.
+  // GATERETRY1: a replayed stored pass feeds the receipts, so the stored
+  // coverage declaration must round-trip; a malformed one reads as absent.
+  const coverage = isCheckCoverage(record.coverage) ? record.coverage : undefined;
   const outputEvidenceRef =
     typeof record.outputEvidenceRef === 'string' &&
     record.outputEvidenceRef.startsWith('evidence://') &&
@@ -423,6 +427,7 @@ export function parseStoredPredicateResult(entry: ActionJournalEntryRecord): Gat
     durationMs: record.durationMs,
     detail: record.detail,
     ...(cause === undefined ? {} : { cause }),
+    ...(coverage === undefined ? {} : { coverage }),
     ...(failingFile === undefined ? {} : { failingFile }),
     ...(failingFiles === undefined ? {} : { failingFiles }),
     ...(failingFilesTruncated ? { failingFilesTruncated: true } : {}),
@@ -1324,6 +1329,16 @@ export class RequestAttemptAcceptanceUseCase
           priorRun.kind === 'completed' &&
           (priorRun.verdict.verdict === 'unknown' ||
             (priorRun.verdict.verdict === 'failed' && failedRuns === 1));
+        // GATERETRY1: a stored `passed` predecessor is REPLAYED, never re-run
+        // and never refused. The lane journal can hold that run as ambiguous
+        // because its receipts could not be recorded; the caller then records
+        // them again from this stored verdict (receipt ids carry no run
+        // number, so the recording is idempotent) and appends its own result.
+        // No new run is stored, so no failed-run count moves; a stored
+        // `failed` keeps its single GD1 retry and two failures stay terminal.
+        if (!priorEligible && priorRun.kind === 'completed' && priorRun.verdict.verdict === 'passed') {
+          return priorRun.verdict;
+        }
         if (!priorEligible) {
           // GC2: a refusal runs nothing and journals nothing; it carries a typed
           // `refused` signal so the caller never mistakes it for an unknown
