@@ -66,6 +66,12 @@ describe('classification', () => {
     const ok = run([landing(5, 7, 8, 'carry')], [shell(5, 9, 8, true)]);
     expect(ok.unsafe).toBe(0);
   });
+  it('counts an unsafe disagreement in pairs', () => {
+    const r = run([landing(1, 1, 2, 'carry')], [shell(1, 1, 2, false)]);
+    expect(r.pairs).toBe(1);
+    expect(r.unsafe).toBe(1);
+    expect(r.barEvidence.meetsBar).toBe(false);
+  });
   it('counts reasons of paired landing rows', () => {
     const r = run([landing(1, 1, 2, 'park', 'review-stale')], [shell(1, 1, 2, false)]);
     expect(r.reasonCounts['review-stale']).toBe(1);
@@ -168,14 +174,17 @@ describe('invalid and hostile input', () => {
     const r = run([], [{ ...shell(1, 1, 2, true), atIso: 'yesterday' }, { ...shell(1, 1, 2, true), shellCarry: 'maybe' }]);
     expect(r.counts['invalid-item']).toBe(2);
   });
-  it('counts accessors and holes as invalid, never running a getter', () => {
+  it('counts an item with a getter as invalid, never running it', () => {
     let ran = false;
     const item = { pullRequest: 1, oldHeadOid: head(1), newHeadOid: head(2), reason: null };
     Object.defineProperty(item, 'verdict', { enumerable: true, get: () => { ran = true; return 'carry'; } });
-    // eslint-disable-next-line no-sparse-arrays
-    const r = run([item, , landing(1, 1, 2, 'park')], []);
+    const r = run([item, landing(1, 1, 2, 'park')], []);
     expect(ran).toBe(false);
-    expect(r.counts['invalid-item']).toBe(2);
+    expect(r.counts['invalid-item']).toBe(1);
+  });
+  it('refuses a list with a hole', () => {
+    // eslint-disable-next-line no-sparse-arrays
+    expect(compareLandShadow({ landing: [landing(1, 1, 2, 'park'), , landing(2, 1, 2, 'park')], shell: [], parseHealth: HEALTH })).toEqual({ ok: false, reason: 'invalid-input' });
   });
   it('refuses non-arrays, proxies of bad lists and a missing or invalid parseHealth', () => {
     const refuse = (i: unknown) => compareLandShadow(i);

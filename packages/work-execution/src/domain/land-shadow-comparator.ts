@@ -10,7 +10,7 @@
  * never map a tier<2 `premerge-reposted` event to a carry.
  */
 import { isMergeHex40 } from './merge-queue-records.js';
-import { isCalendarDateTime } from './plain-record-reads.js';
+import { isCalendarDateTime, readBoundedDenseArray, readExactPlainRecord } from './plain-record-reads.js';
 
 export const LAND_SHADOW_BAR_PULL_REQUESTS = 20;
 export const LAND_SHADOW_BAR_DAYS = 7;
@@ -89,49 +89,13 @@ const HEALTH_KEYS = ['unknownLines', 'secretShapedLines', 'anomalyCount'];
 
 class TooMany extends Error {}
 
-/** A plain object whose own keys are exactly `keys`, all data properties; the values by key, else null. */
-function readExact(value: unknown, keys: readonly string[]): Record<string, unknown> | null {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return null;
-  }
-  const proto: unknown = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
-    return null;
-  }
-  const own = Reflect.ownKeys(value);
-  if (own.length !== keys.length) {
-    return null;
-  }
-  const out: Record<string, unknown> = {};
-  for (const key of keys) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (descriptor === undefined || !('value' in descriptor)) {
-      return null;
-    }
-    out[key] = descriptor.value;
-  }
-  return out;
-}
-
-/** Elements (undefined for a hole or accessor) of a genuine array, capped from the length descriptor first. */
+/** Items of a genuine dense array through the shared reader; refused when over the cap before any element is read. */
 function readList(value: unknown): readonly unknown[] | null {
-  if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) {
-    return null;
-  }
-  const descriptor = Object.getOwnPropertyDescriptor(value, 'length');
-  const length: unknown = descriptor === undefined ? undefined : descriptor.value;
-  if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0) {
-    return null;
-  }
-  if (length > LAND_SHADOW_MAX_ITEMS) {
+  if (Array.isArray(value) && value.length > LAND_SHADOW_MAX_ITEMS) {
     throw new TooMany();
   }
-  const out: unknown[] = [];
-  for (let index = 0; index < length; index += 1) {
-    const element = Object.getOwnPropertyDescriptor(value, String(index));
-    out.push(element !== undefined && 'value' in element ? element.value : undefined);
-  }
-  return out;
+  const read = readBoundedDenseArray(value, LAND_SHADOW_MAX_ITEMS);
+  return read === null ? null : read.array;
 }
 
 function isPr(value: unknown): value is number {
@@ -139,7 +103,7 @@ function isPr(value: unknown): value is number {
 }
 
 function readLanding(raw: unknown): Landing | null {
-  const r = readExact(raw, LANDING_KEYS);
+  const r = readExactPlainRecord(raw, LANDING_KEYS);
   if (r === null || !isPr(r.pullRequest) || !isMergeHex40(r.oldHeadOid) || !isMergeHex40(r.newHeadOid)) {
     return null;
   }
@@ -154,7 +118,7 @@ function readLanding(raw: unknown): Landing | null {
 }
 
 function readShell(raw: unknown): Shell | null {
-  const r = readExact(raw, SHELL_KEYS);
+  const r = readExactPlainRecord(raw, SHELL_KEYS);
   if (r === null || !isPr(r.pullRequest) || !isMergeHex40(r.oldHeadOid) || !isMergeHex40(r.newHeadOid)) {
     return null;
   }
@@ -168,7 +132,7 @@ function readShell(raw: unknown): Shell | null {
 }
 
 function readHealth(raw: unknown): { unknownLines: number; secretShapedLines: number; anomalies: number } | null {
-  const r = readExact(raw, HEALTH_KEYS);
+  const r = readExactPlainRecord(raw, HEALTH_KEYS);
   if (r === null) {
     return null;
   }
@@ -235,7 +199,7 @@ const combineShell = (a: Shell, b: Shell): Shell | null => (a.carried === b.carr
 
 export function compareLandShadow(input: unknown): LandShadowReport {
   try {
-    const root = readExact(input, ['landing', 'shell', 'parseHealth']);
+    const root = readExactPlainRecord(input, ['landing', 'shell', 'parseHealth']);
     if (root === null) {
       return { ok: false, reason: 'invalid-input' };
     }
@@ -260,6 +224,7 @@ interface Tally {
   minAt: number;
   maxAt: number;
   pairs: number;
+  barPairs: number;
 }
 
 function markUnsafe(t: Tally, key: string, cls: 'unsafe-disagree' | 'unpaired-landing-carry' | null): void {
@@ -315,6 +280,7 @@ function classifyPaired(t: Tally, key: string, rows: readonly Landing[], shellRo
   const hasCarry = rows.some((r) => r.verdict === 'carry');
   if (rows.length > 1 || shellRows.length > 1) {
     if (hasCarry && shellRows.some((r) => !r.carried)) {
+      t.pairs += 1;
       markUnsafe(t, key, 'unsafe-disagree');
     } else {
       t.counts['ambiguous-key'] += 1;
@@ -323,13 +289,14 @@ function classifyPaired(t: Tally, key: string, rows: readonly Landing[], shellRo
   }
   const l = rows[0] as Landing;
   const s = shellRows[0] as Shell;
+  t.pairs += 1;
   if (l.verdict === 'carry' && !s.carried) {
     markUnsafe(t, key, 'unsafe-disagree');
     return;
   }
   const cls: LandShadowClass = l.verdict === 'carry' ? 'agree-carry' : s.carried ? 'safe-disagree' : 'agree-park';
   t.counts[cls] += 1;
-  t.pairs += 1;
+  t.barPairs += 1;
   t.reasonCounts[l.reason] += 1;
   t.barPrs.add(l.pr);
   t.minAt = Math.min(t.minAt, s.atMs);
@@ -359,6 +326,7 @@ function classify(
     minAt: Number.POSITIVE_INFINITY,
     maxAt: Number.NEGATIVE_INFINITY,
     pairs: 0,
+    barPairs: 0,
   };
   t.counts['invalid-item'] = landing.invalid + shell.invalid;
   const byNewHead = indexShellByNewHead(shell.groups);
@@ -375,7 +343,7 @@ function classify(
       t.counts['unpaired-shell'] += 1;
     }
   }
-  const spanDays = t.pairs === 0 ? null : (t.maxAt - t.minAt) / DAY_MS;
+  const spanDays = t.barPairs === 0 ? null : (t.maxAt - t.minAt) / DAY_MS;
   const enough = t.barPrs.size >= LAND_SHADOW_BAR_PULL_REQUESTS || (spanDays !== null && spanDays >= LAND_SHADOW_BAR_DAYS);
   t.unsafeKeys.sort();
   return {
@@ -387,6 +355,6 @@ function classify(
     unsafeKeys: t.unsafeKeys.slice(0, LAND_SHADOW_UNSAFE_KEYS_MAX),
     truncated: t.unsafeKeys.length > LAND_SHADOW_UNSAFE_KEYS_MAX,
     unparsed: { unknownLines: health.unknownLines, secretShapedLines: health.secretShapedLines, anomalies: health.anomalies },
-    barEvidence: { distinctPullRequests: t.barPrs.size, spanDays, meetsBar: t.pairs > 0 && isClean(t, health) && enough },
+    barEvidence: { distinctPullRequests: t.barPrs.size, spanDays, meetsBar: t.barPairs > 0 && isClean(t, health) && enough },
   };
 }
