@@ -46,7 +46,12 @@ export type StartLaneRunResult =
    * was written.
    */
   | { readonly outcome: 'refused'; readonly reason: StartLaneRunRefusal }
-  | { readonly outcome: 'no-capacity'; readonly blockedBy?: LaneRunAdmissionBlockers }
+  | {
+      readonly outcome: 'no-capacity';
+      /** Closed code for why admission refused; absent when the use case cannot name one. */
+      readonly reason?: 'dependency-pending' | 'path-overlap';
+      readonly blockedBy?: LaneRunAdmissionBlockers;
+    }
   /**
    * A step after the reserve did not finish: the reservation stays held;
    * retry with the same ids, or abandon. A brief rejected after the reserve (`step: 'brief'`,
