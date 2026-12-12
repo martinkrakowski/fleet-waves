@@ -7,6 +7,7 @@
  */
 import type { FleetCliRuntime } from './composition.js';
 import type { ConductorCliOptions } from './conductor.js';
+import { passHealthCommand } from './conductor-pass-health.js';
 import { releaseDueCommand } from './conductor-release-due.js';
 import type { CliIo } from './index.js';
 
@@ -25,6 +26,16 @@ export interface ConductorSubcommand {
 }
 
 export const CONDUCTOR_SUBCOMMANDS: readonly ConductorSubcommand[] = [
+  {
+    name: 'pass-health',
+    usage: ['fleet-v2 conductor pass-health [--max-age-minutes <n>]'],
+    help: `conductor pass-health is read-only: it reads the recorded pass outcomes and prints
+one JSON document, exits 0 when a pass inside the window (default 30 minutes)
+succeeded, 1 when every recent pass failed or the evidence is missing,
+unreadable, stale or dated in the future, and 2 on a usage error. It writes
+nothing and takes no lock.`,
+    run: (argv, io, runtime, options) => passHealthCommand(argv, io, runtime, options),
+  },
   {
     name: 'release-due',
     usage: ['fleet-v2 conductor release-due [--checkout <abs>] [--min-interval-minutes <n>]'],

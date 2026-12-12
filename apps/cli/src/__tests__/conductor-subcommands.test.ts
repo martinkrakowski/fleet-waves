@@ -8,7 +8,7 @@ import {
 } from '../conductor-subcommands.js';
 import type { CliIo } from '../index.js';
 
-// The help text as it read before the subcommand table existed.
+// The help text as it read before the subcommand table existed, plus the pass-health entry.
 const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor status --stalled
        fleet-v2 conductor status --live
@@ -24,7 +24,14 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor worktrees bundle
        fleet-v2 conductor worktrees orphans [--apply]
        fleet-v2 conductor premerge attest --run <runId> [--yes]
+       fleet-v2 conductor pass-health [--max-age-minutes <n>]
        fleet-v2 conductor release-due [--checkout <abs>] [--min-interval-minutes <n>]
+
+conductor pass-health is read-only: it reads the recorded pass outcomes and prints
+one JSON document, exits 0 when a pass inside the window (default 30 minutes)
+succeeded, 1 when every recent pass failed or the evidence is missing,
+unreadable, stale or dated in the future, and 2 on a usage error. It writes
+nothing and takes no lock.
 
 conductor release-due is read-only: it prints one JSON document, exits 0 when a
 release is due, 1 when it is not due and 2 on a usage error, and never
