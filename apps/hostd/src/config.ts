@@ -3,11 +3,19 @@ import path from 'node:path';
 
 const MAX_WORKTREE_ROOTS = 64;
 const AUDIT_LOG_FILE = 'audit.jsonl';
+const MAX_GATE_REPOSITORIES = 64;
+const MAX_GATE_COMMANDS = 32;
+const MAX_GATE_ARGV_ITEMS = 64;
+const MAX_GATE_ARGV_ITEM_LENGTH = 4096;
+const MAX_GATE_REPOSITORY_LENGTH = 128;
+const GATE_COMMAND_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const RESERVED_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
 export interface HostdConfig {
   readonly worktreeRoots: readonly string[];
   readonly auditLogPath: string;
   readonly gateStateDir: string;
+  readonly gateCommands?: ReadonlyMap<string, ReadonlyMap<string, readonly string[]>>;
 }
 
 export type ConfigFailureReason = 'missing' | 'unreadable' | 'malformed';
@@ -37,6 +45,69 @@ function readWorktreeRoots(value: unknown): readonly string[] | undefined {
     roots.push(root);
   }
   return roots;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function isGateRepository(value: string): boolean {
+  return (
+    value.length > 0 &&
+    value.length <= MAX_GATE_REPOSITORY_LENGTH &&
+    !hasControlCharacter(value) &&
+    !value.split('/').includes('..') &&
+    !RESERVED_KEYS.has(value)
+  );
+}
+
+function isGateCommandName(value: string): boolean {
+  return GATE_COMMAND_PATTERN.test(value) && !RESERVED_KEYS.has(value);
+}
+
+function readGateArgv(value: unknown): readonly string[] | undefined {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_GATE_ARGV_ITEMS) return undefined;
+  const argv: string[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    if (!Object.prototype.hasOwnProperty.call(value, index)) return undefined;
+    const item: unknown = value[index];
+    if (typeof item !== 'string' || item.length === 0 || item.length > MAX_GATE_ARGV_ITEM_LENGTH || item.includes('\0')) {
+      return undefined;
+    }
+    argv.push(item);
+  }
+  return argv;
+}
+
+function readGateCommands(value: unknown): ReadonlyMap<string, ReadonlyMap<string, readonly string[]>> | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const repositories = Object.keys(value);
+  if (repositories.length > MAX_GATE_REPOSITORIES) return undefined;
+  const gateCommands = new Map<string, ReadonlyMap<string, readonly string[]>>();
+  for (const repository of repositories) {
+    if (!isGateRepository(repository)) return undefined;
+    const commands = value[repository];
+    if (!isPlainObject(commands)) return undefined;
+    const names = Object.keys(commands);
+    if (names.length > MAX_GATE_COMMANDS) return undefined;
+    const registered = new Map<string, readonly string[]>();
+    for (const name of names) {
+      if (!isGateCommandName(name)) return undefined;
+      const argv = readGateArgv(commands[name]);
+      if (argv === undefined) return undefined;
+      registered.set(name, argv);
+    }
+    gateCommands.set(repository, registered);
+  }
+  return gateCommands;
 }
 
 async function entryExists(target: string): Promise<boolean> {
@@ -102,9 +173,12 @@ async function parseConfig(value: unknown, stateDir: string): Promise<ConfigLoad
   const record = value as Record<string, unknown>;
   const worktreeRoots = readWorktreeRoots(record['worktreeRoots']);
   if (worktreeRoots === undefined) return MALFORMED;
+  const declaredGateCommands = record['gateCommands'];
+  const gateCommands = declaredGateCommands === undefined ? undefined : readGateCommands(declaredGateCommands);
+  if (declaredGateCommands !== undefined && gateCommands === undefined) return MALFORMED;
 
-  // `gateStateDir` is the only accepted spelling: no environment variable is
-  // read anywhere in hostd. When omitted the gate jobs live beside the other
+  // `gateStateDir` is the only accepted spelling: no environment variable
+  // configures hostd (the gate child's allow-listed variables are copied, never read as settings). When omitted the gate jobs live beside the other
   // state; when present it must be a non-empty absolute path without NUL that
   // stays outside every configured worktree root, so a job directory can
   // never alias a worktree path the agent is asked to confine.
@@ -134,7 +208,8 @@ async function parseConfig(value: unknown, stateDir: string): Promise<ConfigLoad
   // after resolving symlinks in the existing ancestors.
   if (!(await containmentAllows(stateDir, auditLogPath, worktreeRoots))) return MALFORMED;
 
-  return { ok: true, config: { worktreeRoots, auditLogPath, gateStateDir } };
+  if (gateCommands === undefined) return { ok: true, config: { worktreeRoots, auditLogPath, gateStateDir } };
+  return { ok: true, config: { worktreeRoots, auditLogPath, gateStateDir, gateCommands } };
 }
 
 export async function loadConfig(configPath: string, stateDir: string): Promise<ConfigLoadResult> {
