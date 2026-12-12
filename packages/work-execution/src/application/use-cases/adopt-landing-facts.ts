@@ -201,7 +201,8 @@ export function readStoreReadAnswer(raw: unknown, isProxy: IsProxy): StoreReadFa
 }
 
 export type PutFact =
-  | { readonly outcome: 'saved' | 'exists'; readonly record: LandAdoptionRecord }
+  | { readonly outcome: 'saved'; readonly record: LandAdoptionRecord }
+  | { readonly outcome: 'exists'; readonly record: LandAdoptionRecord }
   | { readonly outcome: 'refused'; readonly reason: LandAdoptionWriteRefusalReason };
 
 /** The store's answer to a put, copied and validated: a record must read cleanly and carry the requested key. */
@@ -221,5 +222,5 @@ export function readPutAnswer(raw: unknown, isProxy: IsProxy, key: { readonly re
   if (read === null || !read.ok || read.record.repositoryDigest !== key.repositoryDigest || read.record.pullRequest !== key.pullRequest) {
     return null;
   }
-  return { outcome, record: read.record };
+  return outcome === 'saved' ? { outcome: 'saved', record: read.record } : { outcome: 'exists', record: read.record };
 }
