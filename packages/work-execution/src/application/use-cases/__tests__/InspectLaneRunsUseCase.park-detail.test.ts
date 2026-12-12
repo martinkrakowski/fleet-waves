@@ -183,3 +183,72 @@ describe('InspectLaneRunsUseCase parkDetail: latest head only (CX7a)', () => {
     expect(view.parkDetail).not.toBe('gate-unknown');
   });
 });
+
+describe('InspectLaneRunsUseCase parkDetail: ambiguous gate (GATERETRY1)', () => {
+  it('shows the ambiguous gate result detail of an ambiguous/gate park', async () => {
+    const record = runRecord({
+      parked: { reason: 'ambiguous', qualifier: 'gate', parkedFrom: 'gating', questionId: null },
+      parkCount: 1,
+    });
+    const key = gateKey(0, '0123456789ab');
+    const view = await inspectView(record, [
+      [
+        laneRunIntentEntry('01JB0000000000000000000010', RUN_ID, key, 'attempt-example-2', NOW),
+        laneRunResultEntry('01JB0000000000000000000011', RUN_ID, key, 'ambiguous', 'gate-unknown', NOW, 'assessment-store-unreadable'),
+      ],
+    ]);
+    expect(view.parkDetail).toBe('assessment-store-unreadable');
+  });
+
+  it('shows no cause when the highest-retry gate key has no detail (never a stale earlier-retry token)', async () => {
+    const record = runRecord({
+      parked: { reason: 'ambiguous', qualifier: 'gate', parkedFrom: 'gating', questionId: null },
+      parkCount: 1,
+    });
+    const retry1 = buildLaneRunStepKey({
+      runId: RUN_ID, round: 0, step: 'gate', seatIndex: 0, attemptOrdinal: null, head12: '0123456789ab', retry: 1,
+    });
+    if (!retry1.ok) {
+      throw new Error('fixture must build a retry key');
+    }
+    const key0 = gateKey(0, '0123456789ab');
+    const view = await inspectView(record, [
+      [
+        laneRunIntentEntry('01JB0000000000000000000020', RUN_ID, key0, 'attempt-example-2', NOW),
+        laneRunResultEntry('01JB0000000000000000000021', RUN_ID, key0, 'ambiguous', 'gate-unknown', NOW, 'assessment-store-unreadable'),
+      ],
+      [
+        laneRunIntentEntry('01JB0000000000000000000022', RUN_ID, retry1.key, 'attempt-example-3', NOW),
+        laneRunResultEntry('01JB0000000000000000000023', RUN_ID, retry1.key, 'completed', 'gate-congested', NOW, null),
+      ],
+    ]);
+    expect(view.parkDetail ?? null).toBeNull();
+  });
+
+  it('reads only the latest round of the same head (a later round re-gating it never shows an earlier round detail)', async () => {
+    const record = runRecord({
+      parked: { reason: 'ambiguous', qualifier: 'gate', parkedFrom: 'gating', questionId: null },
+      parkCount: 1,
+    });
+    const keyOf = (round: number, retry: number | null) => {
+      const built = buildLaneRunStepKey({
+        runId: RUN_ID, round, step: 'gate', seatIndex: 0, attemptOrdinal: null, head12: '0123456789ab', retry,
+      });
+      if (!built.ok) {
+        throw new Error('fixture must build a gate key');
+      }
+      return built.key;
+    };
+    const view = await inspectView(record, [
+      [
+        laneRunIntentEntry('01JB0000000000000000000030', RUN_ID, keyOf(0, 1), 'attempt-example-2', NOW),
+        laneRunResultEntry('01JB0000000000000000000031', RUN_ID, keyOf(0, 1), 'ambiguous', 'gate-unknown', NOW, 'receipt-unrecorded'),
+      ],
+      [
+        laneRunIntentEntry('01JB0000000000000000000032', RUN_ID, keyOf(1, null), 'attempt-example-3', NOW),
+        laneRunResultEntry('01JB0000000000000000000033', RUN_ID, keyOf(1, null), 'ambiguous', 'gate-unknown', NOW, null),
+      ],
+    ]);
+    expect(view.parkDetail ?? null).toBeNull();
+  });
+});
