@@ -64,7 +64,7 @@ export class GhLandPullRequestMetaReadAdapter implements LandPullRequestMetaPort
     if (gh === 'timeout') return unavailable('meta-timeout');
     if (gh === 'failed' || typeof gh !== 'object' || gh === null) return unavailable('meta-gh-failed');
     if (gh.exitCode !== 0) {
-      return typeof gh.stderr === 'string' && gh.stderr.includes('Could not resolve to a pull request')
+      return typeof gh.stderr === 'string' && gh.stderr.toLowerCase().includes('could not resolve to a pullrequest')
         ? { outcome: 'not-found' }
         : unavailable('meta-gh-failed');
     }
