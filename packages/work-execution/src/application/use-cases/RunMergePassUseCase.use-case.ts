@@ -79,6 +79,7 @@ import {
   type LaneRunJournalEntryRecord,
 } from '../../domain/lane-run-journal.js';
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
+import { gatherAdoptedPremergeCarry, type AdoptedCarryDependencies } from './merge-pass/premerge-carry-facts.js';
 
 export interface RunMergePassDependencies {
   readonly queue: Pick<MergeQueueRepositoryPort, 'listMergeEntries'>;
@@ -110,6 +111,11 @@ export interface RunMergePassDependencies {
    */
   readonly vetoAdvice?: Pick<MergeVetoPort, 'adviseMergeVeto'>;
   readonly vetoState?: Pick<MergeVetoStatePort, 'readMergeVetoState'>;
+  /**
+   * F223B6: the adopted-entry carry facts. Any of these absent, or the policy
+   * `landAdoption` off, and the carry fact stays `unknown` exactly as before.
+   */
+  readonly adoptedCarry?: Omit<AdoptedCarryDependencies, 'isProxy' | 'nowIso'>;
 }
 
 /** Inputs are size-bounded: a larger queue or id is refused or truncated, never read whole. */
@@ -452,6 +458,9 @@ function leavesQueueOnly(decision: MergeStepDecision): boolean {
 }
 
 export class RunMergePassUseCase implements RunMergePassPort {
+  /** F223B6: the adopted carry's refusal code per entry this pass; journal detail only. */
+  private readonly adoptedCarryReasons = new Map<string, string>();
+
   constructor(private readonly deps: RunMergePassDependencies) {}
 
   async runMergePass(request: RunMergePassRequest): Promise<RunMergePassResult> {
@@ -1240,12 +1249,52 @@ export class RunMergePassUseCase implements RunMergePassPort {
     return this.report(entry, 'no-action', 'veto', null);
   }
 
+  /**
+   * F223B6: the carry fact of an entry. `unknown` for every conducted entry and
+   * whenever `landAdoption` is off or the adoption ports are unbound.
+   */
+  private async adoptedCarryFact(
+    request: RunMergePassRequest,
+    entry: MergeQueueEntryRecord,
+  ): Promise<MergeStepFacts['premergeCarry']> {
+    this.adoptedCarryReasons.delete(entry.entryId);
+    const mode = request.policy.landAdoption;
+    if (this.deps.adoptedCarry === undefined || entry.runId !== null || (mode !== 'shadow' && mode !== 'live')) {
+      return { status: 'unknown' };
+    }
+    this.ensureBudget(request); // D-DT9: guard before the evidence reads
+    const gathered = await gatherAdoptedPremergeCarry(
+      { ...this.deps.adoptedCarry, isProxy: this.deps.isProxy, nowIso: this.deps.nowIso },
+      {
+        entry,
+        repository: request.repository,
+        mirrorDigest: request.repoDigest,
+        landAdoption: request.policy.landAdoption,
+        deadlineIso: request.deadlineIso,
+      },
+    );
+    if (gathered.reason !== null) {
+      this.adoptedCarryReasons.set(entry.entryId, gathered.reason);
+    }
+    return gathered.fact;
+  }
+
   /** A park is stored once; the first park of an entry notifies once (§3.3 "first parked"). */
   private async recordPark(
     request: RunMergePassRequest,
     entry: MergeQueueEntryRecord,
     decision: Extract<MergeStepDecision, { kind: 'park' }>,
   ): Promise<MergePassEntryReport> {
+    if (
+      entry.runId === null &&
+      decision.reason === 'premerge' &&
+      (request.policy.landAdoption === 'shadow' || request.policy.landAdoption === 'live')
+    ) {
+      // F223B6: an adopted entry's carry refusal never writes the queue or
+      // notifies; it is journalled as `would-park` with the closed refusal
+      // code. (The live executor for adopted entries is a later slice.)
+      return this.journalShadowOutcome(request, entry, 'would-park', this.adoptedCarryReasons.get(entry.entryId) ?? decision.reason);
+    }
     if (request.policy.shadow === true && decision.reason === 'veto-hold') {
       // Owner decision A+ (2026-11-18): the `veto-hold` park is the only park
       // the conductor treats as final, so it is suppressed and journalled as
@@ -1748,7 +1797,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
       unresolvedThreads,
       updatesInLastHour: await this.updatesInLastHour(request, entry, repoRecords),
       pendingUpdateSinceIso: undefined, // no live update in this lane
-      premergeCarry: { status: 'unknown' }, // PatchIdentityPort is cut (no baseSha source)
+      premergeCarry: await this.adoptedCarryFact(request, entry),
       disjointness: 'not-applicable', // deferred until KS5
       macosVerification,
       veto,

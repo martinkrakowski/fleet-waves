@@ -1,0 +1,290 @@
+/**
+ * F223B6: the premerge carry fact of one ADOPTED queue entry. The merge pass
+ * keeps `unknown` for every conducted entry; for an entry with no run that has
+ * a readable landing adoption it walks the first-parent chain from the entry's
+ * head back to the adoption's reviewed head (at most three base merges), reads
+ * the git evidence per link through `ReceiptCarryEvidencePort`, reads CI at the
+ * FINAL head only, and lets the pure `qualifyBaseMergeCarryChain` decide.
+ *
+ * It only gathers; it never writes, enqueues or posts. Every failed or hostile
+ * read is `unknown` (the pass waits); a definitive refusal is `ineligible`;
+ * only a full qualification is `eligible`. Never throws. Costs at most
+ * 2 * RECEIPT_CARRY_MAX_CHAIN_LINKS - 1 evidence reads and one CI read.
+ */
+
+import type { IsProxy } from '@fleet/shared';
+
+import {
+  adoptedCarryFactKindOf,
+  readAdoptedCarry,
+  type AdoptedCarryRecord,
+} from '../../../domain/adopted-carry.js';
+import { resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
+import { readLandAdoption, type LandAdoptionRecord } from '../../../domain/land-adoption.js';
+import type { MergePremergeCarryFact } from '../../../domain/merge-queue-decider.js';
+import type { MergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
+import { qualifyBaseMergeCarryChain, RECEIPT_CARRY_MAX_CHAIN_LINKS } from '../../../domain/receipt-carry.js';
+import type { CiStatePort } from '../../ports/out/CiStatePort.out-port.js';
+import type { LandAdoptionRepositoryPort } from '../../ports/out/LandAdoptionRepositoryPort.out-port.js';
+import type {
+  ReceiptCarryEvidencePort,
+  ReceiptCarryEvidenceResult,
+} from '../../ports/out/ReceiptCarryEvidencePort.out-port.js';
+
+export interface AdoptedCarryDependencies {
+  readonly landAdoptionRepository?: Pick<LandAdoptionRepositoryPort, 'read'>;
+  readonly receiptCarryEvidence?: ReceiptCarryEvidencePort;
+  readonly ciState?: CiStatePort;
+  /** The 64-hex key digest of the adoption store for one repository; null when it cannot be derived. */
+  readonly adoptionRepositoryDigest?: (repository: { readonly owner: string; readonly repo: string }) => string | null;
+  readonly isProxy: IsProxy;
+  readonly nowIso: () => string;
+}
+
+export interface AdoptedCarryRequest {
+  readonly entry: MergeQueueEntryRecord;
+  readonly repository: { readonly owner: string; readonly repo: string };
+  /** 12-hex repository digest naming the evidence mirror. */
+  readonly mirrorDigest: string;
+  readonly landAdoption: 'off' | 'shadow' | 'live' | undefined;
+  readonly deadlineIso: string;
+}
+
+export interface AdoptedCarryResult {
+  readonly fact: MergePremergeCarryFact;
+  /** The closed refusal or wait code (a lowercase token), or null when none applies. */
+  readonly reason: string | null;
+  /** The carry record of an `eligible` fact, in memory only. */
+  readonly carry: AdoptedCarryRecord | null;
+  /** Whether the entry is an adopted one (a readable adoption record exists for it). */
+  readonly adopted: boolean;
+}
+
+const EVIDENCE_BUDGET_MS = 60_000;
+const SHA_40 = /^[0-9a-f]{40}$/;
+/** A fixed label for the qualifier's required attempt field; adopted pull requests have no attempt and none is recorded. */
+const QUALIFIER_ATTEMPT_LABEL = 'adopted-landing';
+
+const UNKNOWN: AdoptedCarryResult = Object.freeze({ fact: Object.freeze({ status: 'unknown' as const }), reason: null, carry: null, adopted: false });
+
+function result(
+  kind: 'unknown' | 'ineligible',
+  reason: string,
+  adopted: boolean,
+): AdoptedCarryResult {
+  return Object.freeze({ fact: Object.freeze({ status: kind } as MergePremergeCarryFact), reason, carry: null, adopted });
+}
+
+function refusal(reason: string, adopted: boolean): AdoptedCarryResult {
+  return result(adoptedCarryFactKindOf(reason), reason, adopted);
+}
+
+type Evidence = Extract<ReceiptCarryEvidenceResult, { ok: true }>;
+
+export async function gatherAdoptedPremergeCarry(
+  deps: AdoptedCarryDependencies,
+  request: AdoptedCarryRequest,
+): Promise<AdoptedCarryResult> {
+  try {
+    const { entry } = request;
+    if (entry.runId !== null) {
+      return UNKNOWN;
+    }
+    if (request.landAdoption !== 'shadow' && request.landAdoption !== 'live') {
+      return UNKNOWN;
+    }
+    const repository = deps.landAdoptionRepository;
+    const evidencePort = deps.receiptCarryEvidence;
+    if (repository === undefined || evidencePort === undefined || deps.adoptionRepositoryDigest === undefined) {
+      return UNKNOWN;
+    }
+    const digest = deps.adoptionRepositoryDigest(request.repository);
+    if (typeof digest !== 'string' || !SHA_40.test(entry.headOid)) {
+      return UNKNOWN;
+    }
+    const read = await repository.read({ repositoryDigest: digest, pullRequest: entry.pullRequest });
+    if (read.status !== 'ok') {
+      return UNKNOWN; // missing, unreadable or unknown version: never eligible, never ineligible
+    }
+    const parsed = readLandAdoption(read.record, deps.isProxy);
+    if (!parsed.ok) {
+      return refusal('record-unreadable', false);
+    }
+    const adoption = parsed.record;
+    if (adoption.pullRequest !== entry.pullRequest || adoption.repositoryDigest !== digest) {
+      return refusal('record-mismatch', false);
+    }
+    if (adoption.status === 'review-stale') {
+      return result('ineligible', 'review-stale', true);
+    }
+    if (adoption.baseBranch !== resolveLaneRunBaseBranch(entry) || adoption.receiptDigest === null) {
+      return refusal('record-mismatch', true);
+    }
+    const now = deps.nowIso();
+    const nowMs = Date.parse(now);
+    const deadlineMs = Math.min(Date.parse(request.deadlineIso), nowMs + EVIDENCE_BUDGET_MS);
+    if (!Number.isFinite(deadlineMs) || deadlineMs <= nowMs) {
+      return refusal('deadline', true);
+    }
+    const deadlineIso = new Date(deadlineMs).toISOString();
+    if (entry.headOid === adoption.reviewedHeadOid) {
+      return eligible(adoption, [adoption.reviewedHeadOid], 'head-unchanged', now, deps.isProxy);
+    }
+    return await walk(deps, evidencePort, request, adoption, deadlineIso, now);
+  } catch {
+    return UNKNOWN;
+  }
+}
+
+function eligible(
+  adoption: LandAdoptionRecord,
+  heads: readonly string[],
+  reason: 'head-unchanged' | 'base-merge-clean',
+  now: string,
+  isProxy: IsProxy,
+): AdoptedCarryResult {
+  const carry = readAdoptedCarry({
+    reviewedHeadOid: adoption.reviewedHeadOid,
+    carriedHeadOid: heads[heads.length - 1],
+    chainHeads: [...heads],
+    reason,
+    decidedAtIso: new Date(now).toISOString(),
+  }, isProxy);
+  if (!carry.ok) {
+    return refusal('record-unreadable', true);
+  }
+  return Object.freeze({
+    fact: Object.freeze({ status: 'eligible' as const, receiptHeadOid: adoption.reviewedHeadOid }),
+    reason: null,
+    carry: carry.record,
+    adopted: true,
+  });
+}
+
+async function readEvidence(
+  port: ReceiptCarryEvidencePort,
+  request: AdoptedCarryRequest,
+  baseBranch: string,
+  reviewedHeadSha: string,
+  newHeadSha: string,
+  deadlineIso: string,
+): Promise<Evidence | { readonly code: string }> {
+  try {
+    const answer = await port.readCarryEvidence({
+      repositoryDigest: request.mirrorDigest,
+      reviewedHeadSha,
+      newHeadSha,
+      baseBranch,
+      deadlineIso,
+    });
+    if (typeof answer !== 'object' || answer === null) {
+      return { code: 'evidence-error' };
+    }
+    if (answer.ok !== true) {
+      return { code: answer.code };
+    }
+    return answer;
+  } catch {
+    return { code: 'evidence-error' };
+  }
+}
+
+function isEvidence(value: Evidence | { readonly code: string }): value is Evidence {
+  return (value as Evidence).ok === true;
+}
+
+async function walk(
+  deps: AdoptedCarryDependencies,
+  port: ReceiptCarryEvidencePort,
+  request: AdoptedCarryRequest,
+  adoption: LandAdoptionRecord,
+  deadlineIso: string,
+  now: string,
+): Promise<AdoptedCarryResult> {
+  const baseBranch = adoption.baseBranch;
+  const reviewed = adoption.reviewedHeadOid;
+  // Phase 1: first-parent walk from the entry head back to the reviewed head, one read per step.
+  const nodes: string[] = [request.entry.headOid];
+  let cached: { readonly newHead: string; readonly evidence: Evidence } | null = null;
+  let found = false;
+  for (let step = 0; step < RECEIPT_CARRY_MAX_CHAIN_LINKS; step += 1) {
+    const current = nodes[0] as string;
+    const evidence = await readEvidence(port, request, baseBranch, reviewed, current, deadlineIso);
+    if (!isEvidence(evidence)) {
+      return refusal(evidence.code, true);
+    }
+    const parents = evidence.newHeadParents;
+    if (!Array.isArray(parents)) {
+      return refusal('unknown-evidence', true);
+    }
+    if (parents.length !== 2 || !parents.every((parent) => typeof parent === 'string' && SHA_40.test(parent))) {
+      return result('ineligible', 'not-a-merge-commit', true);
+    }
+    const first = parents[0] as string;
+    if (first === reviewed) {
+      cached = { newHead: current, evidence };
+      found = true;
+      break;
+    }
+    if (nodes.includes(first)) {
+      return result('ineligible', 'first-parent-not-reviewed-head', true);
+    }
+    nodes.unshift(first);
+  }
+  if (!found) {
+    return result('ineligible', 'chain-too-long', true);
+  }
+  const heads = [reviewed, ...nodes];
+  // Phase 2: one evidence answer per link (the link nearest the reviewed head is already read).
+  const links: Record<string, unknown>[] = [];
+  const ciHead = heads[heads.length - 1] as string;
+  let ci: 'passed' | 'failed' | 'pending' | 'unknown' = 'unknown';
+  for (let index = 0; index < heads.length - 1; index += 1) {
+    const from = heads[index] as string;
+    const to = heads[index + 1] as string;
+    let evidence: Evidence | { readonly code: string };
+    if (index === 0 && cached !== null && cached.newHead === to) {
+      evidence = cached.evidence;
+    } else {
+      evidence = await readEvidence(port, request, baseBranch, from, to, deadlineIso);
+    }
+    if (!isEvidence(evidence)) {
+      return refusal(evidence.code, true);
+    }
+    if (to === ciHead) {
+      ci = await readCi(deps, ciHead);
+    }
+    links.push({
+      attemptId: QUALIFIER_ATTEMPT_LABEL,
+      reviewedHeadSha: from,
+      newHeadSha: to,
+      newHeadParents: evidence.newHeadParents,
+      secondParentOnBase: evidence.secondParentOnBase,
+      mainRangeBaseSha: evidence.mainRangeBaseSha,
+      automaticMergeTreeSha: evidence.automaticMergeTreeSha,
+      newHeadTreeSha: evidence.newHeadTreeSha,
+      prChangedPaths: evidence.prChangedPaths,
+      laneChangedPaths: [...adoption.reviewedPaths],
+      // CI is read at the final head only; an intermediate head's CI is never consulted.
+      ci: to === ciHead ? ci : 'passed',
+      decidedAtIso: now,
+    });
+  }
+  const verdict = qualifyBaseMergeCarryChain({ links }, deps.isProxy);
+  if (!verdict.carry) {
+    return refusal(verdict.reason, true);
+  }
+  return eligible(adoption, heads, 'base-merge-clean', now, deps.isProxy);
+}
+
+async function readCi(
+  deps: AdoptedCarryDependencies,
+  headSha: string,
+): Promise<'passed' | 'failed' | 'pending' | 'unknown'> {
+  try {
+    const read = await deps.ciState?.readHeadCiState({ headSha });
+    return read !== undefined && read.headSha === headSha ? read.state : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
