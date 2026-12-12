@@ -84,7 +84,8 @@ describe('usage', () => {
 
   it('prints the help text and exits 0 for --help or -h alone', async () => {
     for (const flag of ['--help', '-h']) {
-      const { code, io } = await run([flag], withStore(listed([])));
+      const io = captureIo();
+      const code = await passHealthCommand([flag], io, runtime, withStore(listed([])));
       expect(code).toBe(0);
       expect(io.out.join('')).toContain('conductor pass-health');
     }
