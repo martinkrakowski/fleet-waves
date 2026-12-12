@@ -41,6 +41,8 @@ export const LOCK_CLEAR_REASON_TABLE: Readonly<Record<FileLockRefusalReason, 'cl
 };
 
 export interface LockClearHooks {
+  /** Test seam: the boot id the judgement uses (default: the Linux boot id). */
+  readonly readBootId?: () => Promise<string | null>;
   /** Test seam: runs after the journal intent and before the takeover guard is taken. */
   readonly beforeGuard?: () => Promise<void>;
   /** Test seam: runs after the guard is held and before the re-read that precedes the removal. */
@@ -60,9 +62,11 @@ const APPEND_FLAGS =
 
 class Refused extends Error {
   readonly code: LockClearRefusal;
-  constructor(code: LockClearRefusal) {
+  readonly blockedBy: string | undefined;
+  constructor(code: LockClearRefusal, blockedBy?: string) {
     super(code);
     this.code = code;
+    this.blockedBy = blockedBy;
   }
 }
 
@@ -159,7 +163,9 @@ async function resolveTarget(arg: string, stateDir: string): Promise<Target> {
   if (journal !== null && !journal.isFile()) throw new Refused('journal-unwritable');
   if (mode === 'lock') {
     const guard = await lstatOrNull(guardPath);
-    if (guard !== null) throw new Refused(guard.isFile() ? 'guard-held' : 'not-a-lock');
+    if (guard !== null) {
+      throw guard.isFile() ? new Refused('guard-held', guardPath) : new Refused('not-a-lock');
+    }
   }
   return { mode, dir, lockPath, guardPath, journalPath, clearingPath: `${lockPath}.lock-clear`, targetPath };
 }
@@ -170,20 +176,20 @@ interface Decision {
   readonly ageMs: number;
 }
 
-async function buildContext(): Promise<LockJudgeContext> {
+async function buildContext(hooks: LockClearHooks | undefined): Promise<LockJudgeContext> {
   return {
     hostTag: lockHostTag(),
-    bootId: await readLinuxBootId(),
+    bootId: await (hooks?.readBootId ?? readLinuxBootId)(),
     bootStartMs: Date.now() - os.uptime() * 1000,
     isPidAlive: (pid: number): boolean => !pidIsGone(pid),
     onTakeover: undefined,
   };
 }
 
-async function decideLock(snapshot: Snapshot): Promise<Decision> {
+async function decideLock(snapshot: Snapshot, hooks: LockClearHooks | undefined): Promise<Decision> {
   const now = Date.now();
   const raw = snapshot.bytes.toString('utf8');
-  const judgement = judgeLock(raw, snapshot.mtimeMs, await buildContext());
+  const judgement = judgeLock(raw, snapshot.mtimeMs, await buildContext(hooks));
   if (judgement.dead) throw new Refused('attributed-lock');
   const { reason, pid } = judgement.refusal;
   const action = LOCK_CLEAR_REASON_TABLE[reason];
@@ -200,11 +206,11 @@ async function decideLock(snapshot: Snapshot): Promise<Decision> {
   return { reason, ...(pid !== undefined ? { pid } : {}), ageMs };
 }
 
-async function decideGuard(target: Target, snapshot: Snapshot): Promise<Decision> {
+async function decideGuard(target: Target, snapshot: Snapshot, hooks: LockClearHooks | undefined): Promise<Decision> {
   const now = Date.now();
   try {
     const sibling = await readSnapshot(target.lockPath);
-    const judgement = judgeLock(sibling.bytes.toString('utf8'), sibling.mtimeMs, await buildContext());
+    const judgement = judgeLock(sibling.bytes.toString('utf8'), sibling.mtimeMs, await buildContext(hooks));
     if (!judgement.dead && judgement.refusal.reason === 'other-host') throw new Refused('other-host');
   } catch (error: unknown) {
     if (error instanceof Refused && error.code === 'other-host') throw error;
@@ -243,21 +249,22 @@ async function releaseIfOurs(file: string, token: string): Promise<void> {
   }
 }
 
-async function takeFile(file: string, token: string): Promise<boolean> {
+async function takeFile(file: string, token: string): Promise<'ok' | 'exists' | 'error'> {
+  let handle: fs.FileHandle;
   try {
-    const handle = await fs.open(file, 'wx', 0o600);
-    try {
-      await handle.writeFile(token, 'utf8');
-    } catch {
-      await handle.close().catch(() => undefined);
-      await fs.unlink(file).catch(() => undefined);
-      return false;
-    }
-    await handle.close();
-    return true;
-  } catch {
-    return false;
+    handle = await fs.open(file, 'wx', 0o600);
+  } catch (error: unknown) {
+    return errorCode(error) === 'EEXIST' ? 'exists' : 'error';
   }
+  try {
+    await handle.writeFile(token, 'utf8');
+  } catch {
+    await handle.close().catch(() => undefined);
+    await fs.unlink(file).catch(() => undefined);
+    return 'error';
+  }
+  await handle.close().catch(() => undefined);
+  return 'ok';
 }
 
 async function execute(
@@ -267,7 +274,9 @@ async function execute(
   options: LockClearOptions,
 ): Promise<void> {
   const token = `${process.pid}-${randomBytes(8).toString('hex')}`;
-  if (!(await takeFile(target.clearingPath, token))) throw new Refused('clear-in-progress');
+  const clearing = await takeFile(target.clearingPath, token);
+  if (clearing === 'exists') throw new Refused('clear-in-progress', target.clearingPath);
+  if (clearing === 'error') throw new Refused('unreadable-lock');
   let guardToken: string | null = null;
   const base = {
     kind: 'operator-clear',
@@ -281,20 +290,21 @@ async function execute(
   };
   try {
     await appendJournal(target.journalPath, { ...base, phase: 'intent', atMs: Date.now() }, true);
-    const abort = async (code: LockClearRefusal): Promise<never> => {
+    const abort = async (code: LockClearRefusal, blockedBy?: string): Promise<never> => {
       await appendJournal(
         target.journalPath,
         { ...base, phase: 'result', outcome: `aborted:${code}`, atMs: Date.now() },
         false,
       );
-      throw new Refused(code);
+      throw new Refused(code, blockedBy);
     };
     if (target.mode === 'lock') {
       await options.hooks?.beforeGuard?.();
       guardToken = `${process.pid}-${randomBytes(8).toString('hex')}`;
-      if (!(await takeFile(target.guardPath, guardToken))) {
+      const taken = await takeFile(target.guardPath, guardToken);
+      if (taken !== 'ok') {
         guardToken = null;
-        return await abort('guard-held');
+        return await abort(taken === 'exists' ? 'guard-held' : 'unreadable-lock', taken === 'exists' ? target.guardPath : undefined);
       }
     }
     await options.hooks?.beforeRecheck?.();
@@ -304,7 +314,12 @@ async function execute(
     } catch {
       return await abort('changed');
     }
-    if (!again.bytes.equals(first.bytes) || again.dev !== first.dev || again.ino !== first.ino) {
+    if (
+      !again.bytes.equals(first.bytes) ||
+      again.dev !== first.dev ||
+      again.ino !== first.ino ||
+      again.mtimeMs !== first.mtimeMs
+    ) {
       return await abort('changed');
     }
     try {
@@ -348,7 +363,7 @@ export async function lockClearCommand(
     if (!soleWriter) throw new Refused('missing-assertion');
     const target = await resolveTarget(positional[0]!, stateDir);
     const first = await readSnapshot(target.targetPath);
-    const decision = target.mode === 'lock' ? await decideLock(first) : await decideGuard(target, first);
+    const decision = target.mode === 'lock' ? await decideLock(first, options.hooks) : await decideGuard(target, first, options.hooks);
     if (!yes) {
       const confirm = options.confirm ?? options.defaultConfirm(io);
       if (!(await confirm(`clear ${decision.reason} ${target.mode}? [y/N]`))) {
@@ -360,7 +375,8 @@ export async function lockClearCommand(
     io.stdout(`cleared ${decision.reason} pid=${decision.pid ?? 'none'} ageMs=${Math.round(decision.ageMs)}\n`);
     return 0;
   } catch (error: unknown) {
-    io.stderr(`refused ${error instanceof Refused ? error.code : 'unreadable-lock'}\n`);
+    const blocked = error instanceof Refused && error.blockedBy !== undefined ? ` ${error.blockedBy}` : '';
+    io.stderr(`refused ${error instanceof Refused ? error.code : 'unreadable-lock'}${blocked}\n`);
     return 1;
   }
 }

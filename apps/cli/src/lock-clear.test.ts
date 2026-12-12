@@ -100,10 +100,16 @@ describe('state lock-clear', () => {
   });
 
   describe('refuses with bytes unchanged and no journal', () => {
-    const expectRefused = async (target: string, code: string, bytes: string, args = SOLE): Promise<void> => {
+    const expectRefused = async (
+      target: string,
+      code: string,
+      bytes: string,
+      args: readonly string[] = SOLE,
+      blockedBy?: string,
+    ): Promise<void> => {
       err.length = 0;
       expect(await run([target, ...args])).toBe(1);
-      expect(err.join('')).toBe(`refused ${code}\n`);
+      expect(err.join('')).toBe(`refused ${code}${blockedBy === undefined ? '' : ` ${blockedBy}`}\n`);
       expect(await fs.readFile(target, 'utf8')).toBe(bytes);
       expect(await exists(`${lock}.takeovers.jsonl`)).toBe(false);
     };
@@ -170,12 +176,12 @@ describe('state lock-clear', () => {
     it('a clear in progress', async () => {
       await planted(lock, '');
       await fs.writeFile(`${lock}.lock-clear`, 'x');
-      await expectRefused(lock, 'clear-in-progress', '');
+      await expectRefused(lock, 'clear-in-progress', '', SOLE, `${lock}.lock-clear`);
     });
     it('a guard beside a clearable lock', async () => {
       await planted(lock, '');
       await fs.writeFile(`${lock}.takeover`, 'x');
-      await expectRefused(lock, 'guard-held', '');
+      await expectRefused(lock, 'guard-held', '', SOLE, `${lock}.takeover`);
     });
   });
 
@@ -266,7 +272,7 @@ describe('state lock-clear', () => {
       const guard = `${lock}.takeover`;
       const code = await run([lock, ...SOLE], { lockClearHooks: { beforeGuard: () => fs.writeFile(guard, 'other') } });
       expect(code).toBe(1);
-      expect(err.join('')).toBe('refused guard-held\n');
+      expect(err.join('')).toBe(`refused guard-held ${guard}\n`);
       expect(await fs.readFile(guard, 'utf8')).toBe('other');
       expect(await exists(lock)).toBe(true);
       expect((await journal()).map((line) => line['outcome'] ?? line['phase'])).toEqual(['intent', 'aborted:guard-held']);
@@ -276,6 +282,79 @@ describe('state lock-clear', () => {
       const results = await Promise.all([run([lock, ...SOLE]), run([lock, ...SOLE])]);
       expect(results.filter((code) => code === 0)).toHaveLength(1);
       expect(await exists(lock)).toBe(false);
+    });
+  });
+
+  describe('boot identity, unreadable and non-regular siblings', () => {
+    const jsonLock = (pid: number): string =>
+      JSON.stringify({ pid, host: lockHostTag(), bootId: 'some-boot', nonce: HEX, time: Date.now() - OLD_MS });
+    const noBoot = { lockClearHooks: { readBootId: async (): Promise<null> => null } };
+    const mkfifo = (file: string): void => {
+      expect(spawnSync('mkfifo', [file]).status).toBe(0);
+    };
+
+    it.each([
+      ['a dead pid', () => deadPid()],
+      ['a live pid', () => process.pid],
+    ])('refuses a this-host JSON lock with %s when no boot id is known', async (_name, pid) => {
+      const bytes = jsonLock(pid());
+      await planted(lock, bytes);
+      expect(await run([lock, ...SOLE], noBoot)).toBe(1);
+      expect(err.join('')).toBe('refused no-boot-identity\n');
+      expect(await fs.readFile(lock, 'utf8')).toBe(bytes);
+      expect(await exists(`${lock}.takeovers.jsonl`)).toBe(false);
+    });
+
+    it.skipIf(process.getuid?.() === 0)('refuses an unreadable lock with mode and bytes unchanged', async () => {
+      await planted(lock, 'secret-ish');
+      await fs.chmod(lock, 0o000);
+      expect(await run([lock, ...SOLE])).toBe(1);
+      expect(err.join('')).toBe('refused unreadable-lock\n');
+      expect((await fs.stat(lock)).mode & 0o777).toBe(0);
+      await fs.chmod(lock, 0o600);
+      expect(await fs.readFile(lock, 'utf8')).toBe('secret-ish');
+      expect(await exists(`${lock}.takeovers.jsonl`)).toBe(false);
+    });
+
+    it('returns, and still clears, a guard whose sibling lock is a FIFO', async () => {
+      const guard = `${lock}.takeover`;
+      mkfifo(lock);
+      await planted(guard, '');
+      expect(await run([guard, ...SOLE])).toBe(0);
+      expect(await exists(guard)).toBe(false);
+    });
+
+    it('returns when the journal is swapped for a FIFO before the recheck', async () => {
+      await planted(lock, '');
+      const code = await run([lock, ...SOLE], {
+        lockClearHooks: {
+          beforeRecheck: async () => {
+            await fs.rm(`${lock}.takeovers.jsonl`);
+            mkfifo(`${lock}.takeovers.jsonl`);
+          },
+        },
+      });
+      expect(code).toBe(0);
+      expect(await exists(lock)).toBe(false);
+    });
+
+    it.skipIf(process.getuid?.() === 0)('refuses a 0400 journal and keeps the lock', async () => {
+      await planted(lock, '');
+      await fs.writeFile(`${lock}.takeovers.jsonl`, '', { mode: 0o400 });
+      expect(await run([lock, ...SOLE])).toBe(1);
+      expect(err.join('')).toBe('refused journal-unwritable\n');
+      expect(await exists(lock)).toBe(true);
+    });
+
+    it('refuses a symlinked guard beside a lock and leaves its target alone', async () => {
+      await planted(lock, '');
+      const victim = path.join(outside, 'victim');
+      await fs.writeFile(victim, 'keep');
+      await fs.symlink(victim, `${lock}.takeover`);
+      expect(await run([lock, ...SOLE])).toBe(1);
+      expect(err.join('')).toBe('refused not-a-lock\n');
+      expect(await fs.readFile(victim, 'utf8')).toBe('keep');
+      expect(await exists(lock)).toBe(true);
     });
   });
 
