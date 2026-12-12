@@ -44,7 +44,7 @@ import { parseConductorHaltStateRecord } from './ConductorHaltAdapter.adapter.js
 import { parseKillallHaltMarkerStateRecord } from './KillallHaltMarkerAdapter.adapter.js';
 import { parseKillallTrainPauseStateRecord } from './KillallTrainPauseAdapter.adapter.js';
 import { types } from 'node:util';
-import { inspectSingleLandAdoption } from './LandAdoptionFileRepository.adapter.js';
+import { inspectSingleLandAdoption } from './LandAdoptionFileRepositoryAdapter.adapter.js';
 import { inspectSingleCutoverRecord } from './CutoverRecordRepositoryAdapter.adapter.js';
 import { inspectSingleShadowLedger } from './ShadowEvidenceAdapter.adapter.js';
 import { inspectSingleShadowAttestations } from './ShadowAttestationAdapter.adapter.js';

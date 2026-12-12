@@ -5,7 +5,7 @@ import { types } from 'node:util';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { inspectSingleLandAdoption, LandAdoptionFileRepositoryAdapter, landAdoptionFileName } from '../LandAdoptionFileRepository.adapter.js';
+import { inspectSingleLandAdoption, LandAdoptionFileRepositoryAdapter, landAdoptionFileName } from '../LandAdoptionFileRepositoryAdapter.adapter.js';
 
 const isProxy = (value: unknown): boolean => types.isProxy(value);
 const DIGEST = 'b'.repeat(64);

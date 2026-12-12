@@ -114,7 +114,7 @@ export class LandAdoptionFileRepositoryAdapter implements LandAdoptionRepository
 
   async read(key: LandAdoptionKey, options?: { readonly deadlineIso?: string }): Promise<LandAdoptionReadResult> {
     try {
-      const name = landAdoptionFileName(key);
+      const name = this.options.isProxy(key) ? null : landAdoptionFileName(key);
       const deadline = readDeadline(options?.deadlineIso);
       if (name === null || deadline.kind === 'invalid' || (deadline.kind === 'at' && this.deadlineReached(deadline.ms))) {
         return { status: 'unreadable' };
@@ -155,7 +155,7 @@ export class LandAdoptionFileRepositoryAdapter implements LandAdoptionRepository
 
   private async putUnchecked(raw: unknown): Promise<LandAdoptionPutResult> {
     if (!this.writable()) return refused('read-only');
-    const snapshot = snapshotPlainDataRecord(raw);
+    const snapshot = this.options.isProxy(raw) ? null : snapshotPlainDataRecord(raw);
     if (snapshot === null || Object.keys(snapshot).some((key) => !PUT_KEYS.includes(key))) return refused('invalid-request');
     const deadline = readDeadline(snapshot.deadlineIso);
     if (deadline.kind === 'invalid') return refused('invalid-request');
@@ -188,11 +188,11 @@ export class LandAdoptionFileRepositoryAdapter implements LandAdoptionRepository
 
   private async updateUnchecked(raw: unknown): Promise<LandAdoptionUpdateResult> {
     if (!this.writable()) return refused('read-only');
-    const snapshot = snapshotPlainDataRecord(raw);
+    const snapshot = this.options.isProxy(raw) ? null : snapshotPlainDataRecord(raw);
     if (snapshot === null || Object.keys(snapshot).some((key) => !UPDATE_KEYS.includes(key))) return refused('invalid-request');
     const deadline = readDeadline(snapshot.deadlineIso);
-    const name = landAdoptionFileName(snapshot.key);
-    const expected = snapshotPlainDataRecord(snapshot.expected);
+    const name = this.options.isProxy(snapshot.key) ? null : landAdoptionFileName(snapshot.key);
+    const expected = this.options.isProxy(snapshot.expected) ? null : snapshotPlainDataRecord(snapshot.expected);
     if (deadline.kind === 'invalid' || name === null || expected === null ||
       Object.keys(expected).some((key) => !EXPECTED_KEYS.includes(key)) ||
       (expected.mode !== null && expected.mode !== 'shadow' && expected.mode !== 'live') ||
