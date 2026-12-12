@@ -343,7 +343,10 @@ function validRowShapeOf(row: unknown): ValidRowShape | null {
     verificationResult: verificationResult as (typeof LANE_SCORECARD_VERIFICATION_RESULTS)[number],
     durationMs,
     firstPassModel:
-      typeof record.firstPassModel === 'string' && LANE_SCORECARD_MODEL_PATTERN.test(record.firstPassModel) && !isSecretShaped(record.firstPassModel)
+      Object.hasOwn(record, 'firstPassModel') &&
+      typeof record.firstPassModel === 'string' &&
+      LANE_SCORECARD_MODEL_PATTERN.test(record.firstPassModel) &&
+      !isSecretShaped(record.firstPassModel)
         ? record.firstPassModel
         : null,
   };
@@ -592,18 +595,24 @@ export class CompareScorecardUseCase implements CompareScorecardPort {
 
     const before = createEmptySummary();
     const after = createEmptySummary();
+    const countedRunIds = new Set<string>();
     for (const row of knownRows) {
       const summary = row.period === 'before' ? before : after;
-      if (!addCounts(summary, row)) {
+      if (addCounts(summary, row)) {
+        countedRunIds.add(row.runId);
+      } else {
         unknownRows.push({ kind: 'row', runId: row.runId, reason: 'stores-unreadable' });
       }
     }
     const modelByRunId = new Map(knownRows.map((row) => [row.runId, row.model] as const));
     for (const defect of escaped.defects) {
+      if (!countedRunIds.has(defect.runId)) {
+        continue; // The row is reported unknown; its defect is not counted or grouped.
+      }
       const summary = defect.period === 'before' ? before : after;
       if (Number.isSafeInteger(summary.escapedDefects + 1)) {
         summary.escapedDefects += 1;
-        groupOf(summary, modelByRunId.get(defect.runId) ?? null).escapedDefects += 1;
+        groupOf(summary, modelByRunId.get(defect.runId) as string | null).escapedDefects += 1;
       } else {
         unknownRows.push({ kind: 'row', runId: defect.runId, reason: 'stores-unreadable' });
       }
