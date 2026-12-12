@@ -358,6 +358,41 @@ describe('conductor pass-health', () => {
     expect((await evaluatePassHealth(hungJournal, NOW, T, { readTimeoutMs: 20 })).reason).toBe('store-unreadable');
   });
 
+  it('returns malformed-state when a journal entry runId is null, empty or oversized', async () => {
+    for (const runId of [null, '', 'r'.repeat(257), undefined]) {
+      const ports = fakePorts({
+        runs: [run(RUN_A)],
+        journals: { [RUN_A]: [conduct(RUN_A, 'running', minutesAgo(1)), { ...conduct(RUN_A, 'running', minutesAgo(1)), runId }] },
+      });
+      expect(await evaluatePassHealth(ports, NOW, T), String(runId)).toMatchObject({
+        status: 'unhealthy',
+        reason: 'malformed-state',
+      });
+    }
+  });
+
+  it('refuses an oversize or throwing argv with a usage error and exit 2', async () => {
+    const io = captureIo();
+    expect(readPassHealthFlags(Array.from({ length: 17 }, () => '--threshold-minutes=5'), io)).toBeNull();
+    expect(io.out).toEqual([]);
+    expect(io.err.join('')).toContain(CONDUCTOR_HELP);
+    const throwing = new Proxy(['--threshold-minutes=5'], {
+      get(target, key, receiver) {
+        if (key === '0') {
+          throw new Error('accessor');
+        }
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const io2 = captureIo();
+    expect(readPassHealthFlags(throwing, io2)).toBeNull();
+    expect(io2.out).toEqual([]);
+    const io3 = captureIo();
+    const code = await conductorCommand(['pass-health', ...Array.from({ length: 16 }, () => 'x')], io3, {} as unknown as FleetCliRuntime, { now: () => NOW });
+    expect(code).toBe(2);
+    expect(readPassHealthFlags(Array.from({ length: 16 }, () => '--threshold-minutes=5').slice(0, 1), captureIo())).toEqual({ thresholdMinutes: 5 });
+  });
+
   it('treats an unknown state entry as malformed-state unhealthy', async () => {
     const ports = fakePorts({
       runs: [run(RUN_A)],
@@ -393,7 +428,7 @@ describe('conductor pass-health', () => {
     expect(JSON.parse(io2.out[0] as string)).toMatchObject({ reason: 'no-run-advanced', thresholdMinutes: 30 });
   });
 
-  it('treats idle as healthy, never unhealthy', async () => {
+  it('reports no live runs as healthy with reason idle', async () => {
     const result = await evaluatePassHealth(fakePorts({ runs: [] }), NOW, T);
     expect(result.status).toBe('healthy');
   });

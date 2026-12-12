@@ -49,6 +49,10 @@ const MAX_RUNS = 10_000;
 const MAX_ENTRIES_PER_RUN = 10_000;
 /** The most journal entries one check scans in total. */
 const MAX_TOTAL_ENTRIES = 100_000;
+/** The longest run id an entry may carry. */
+const MAX_RUN_ID_LENGTH = 256;
+/** The most argv tokens the flag reader walks. */
+const MAX_ARGV_TOKENS = 16;
 const DEFAULT_READ_TIMEOUT_MS = 5_000;
 const MS_PER_MINUTE = 60_000;
 
@@ -113,10 +117,26 @@ function usageError(io: CliIo, message: string): null {
  * an unknown flag, an empty value or a positional is refused.
  */
 export function readPassHealthFlags(argv: readonly string[], io: CliIo): { readonly thresholdMinutes: number } | null {
+  let tokens: string[];
+  try {
+    if (!Array.isArray(argv) || argv.length > MAX_ARGV_TOKENS) {
+      return usageError(io, 'conductor pass-health: too many arguments');
+    }
+    tokens = [];
+    for (let index = 0; index < argv.length; index += 1) {
+      const token: unknown = argv[index];
+      if (typeof token !== 'string') {
+        return usageError(io, 'conductor pass-health: unreadable argument');
+      }
+      tokens.push(token);
+    }
+  } catch {
+    return usageError(io, 'conductor pass-health: unreadable argument');
+  }
   let raw: string | undefined;
   let seen = false;
   let pendingValue = false;
-  for (const token of argv) {
+  for (const token of tokens) {
     if (pendingValue) {
       pendingValue = false;
       raw = token;
@@ -233,7 +253,8 @@ function journalEntryOf(value: unknown): LaneRunJournalEntryRecord {
     throw new PassHealthRefusal('malformed-state');
   }
   requireString(entry, 'kind');
-  if (entry.runId !== null && typeof entry.runId !== 'string') {
+  // Every entry of a per-run journal names its run: a null, empty or oversized id is malformed.
+  if (typeof entry.runId !== 'string' || entry.runId === '' || entry.runId.length > MAX_RUN_ID_LENGTH) {
     throw new PassHealthRefusal('malformed-state');
   }
   // A non-canonical recorded time is malformed; an invalid-timestamp is only an empty journal.
