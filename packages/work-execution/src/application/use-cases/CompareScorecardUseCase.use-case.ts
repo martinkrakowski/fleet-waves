@@ -16,6 +16,7 @@ import type {
   CompareScorecardRequest,
   CompareScorecardResult,
   MergedPullRequestCiCostItem,
+  ScorecardFirstPassModelSummary,
   ScorecardPeriodSummary,
   UnknownPullRequestCiCost,
   UnknownScorecardRow,
@@ -34,6 +35,7 @@ import {
   LANE_SCORECARD_FINAL_STATES,
   LANE_SCORECARD_ID_PATTERN,
   LANE_SCORECARD_VERIFICATION_RESULTS,
+  LANE_SCORECARD_MODEL_PATTERN,
   type LaneScorecardFindings,
   type LaneScorecardPort,
 } from '../ports/out/LaneScorecardPort.out-port.js';
@@ -199,6 +201,48 @@ interface MutableSummary {
   reviewFindings: { blocker: number; major: number; minor: number; nit: number };
   escapedDefects: number;
   ciCost: MutableCiCostSummary;
+  groups: Map<string | null, MutableGroup>;
+}
+
+interface MutableGroup {
+  runCount: number;
+  mergedRunCount: number;
+  stoppedRunCount: number;
+  firstPassCompletions: number;
+  fixRounds: number;
+  reviewFindings: { blocker: number; major: number; minor: number; nit: number };
+  escapedDefects: number;
+}
+
+function createEmptyGroup(): MutableGroup {
+  return {
+    runCount: 0,
+    mergedRunCount: 0,
+    stoppedRunCount: 0,
+    firstPassCompletions: 0,
+    fixRounds: 0,
+    reviewFindings: { blocker: 0, major: 0, minor: 0, nit: 0 },
+    escapedDefects: 0,
+  };
+}
+
+function groupOf(summary: MutableSummary, model: string | null): MutableGroup {
+  let group = summary.groups.get(model);
+  if (group === undefined) {
+    group = createEmptyGroup();
+    summary.groups.set(model, group);
+  }
+  return group;
+}
+
+/** Named models in code-unit order, then the unknown (null) group. */
+function frozenGroups(summary: MutableSummary): readonly ScorecardFirstPassModelSummary[] {
+  const named = [...summary.groups.keys()].filter((key): key is string => key !== null).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const keys: (string | null)[] = summary.groups.has(null) ? [...named, null] : named;
+  return keys.map((model) => {
+    const group = summary.groups.get(model) as MutableGroup;
+    return { model, ...group, reviewFindings: { ...group.reviewFindings } };
+  });
 }
 
 function createEmptySummary(): MutableSummary {
@@ -211,6 +255,7 @@ function createEmptySummary(): MutableSummary {
     reviewFindings: { blocker: 0, major: 0, minor: 0, nit: 0 },
     escapedDefects: 0,
     ciCost: createEmptyCiCostSummary(),
+    groups: new Map(),
   };
 }
 
@@ -224,6 +269,7 @@ function frozenSummary(summary: MutableSummary): ScorecardPeriodSummary {
     reviewFindings: { ...summary.reviewFindings },
     escapedDefects: summary.escapedDefects,
     ciCost: { ...summary.ciCost },
+    byFirstPassModel: frozenGroups(summary),
   };
 }
 
@@ -241,6 +287,8 @@ interface ValidRowShape {
   readonly reviewFindings: LaneScorecardFindings;
   readonly verificationResult: (typeof LANE_SCORECARD_VERIFICATION_RESULTS)[number];
   readonly durationMs: number | null;
+  /** The row's `firstPassModel` when present, plain and not secret-shaped; null otherwise. */
+  readonly firstPassModel: string | null;
 }
 
 /** The row's fields when every one carries a value a row may hold; null otherwise (or when a getter throws). */
@@ -294,6 +342,10 @@ function validRowShapeOf(row: unknown): ValidRowShape | null {
     },
     verificationResult: verificationResult as (typeof LANE_SCORECARD_VERIFICATION_RESULTS)[number],
     durationMs,
+    firstPassModel:
+      typeof record.firstPassModel === 'string' && LANE_SCORECARD_MODEL_PATTERN.test(record.firstPassModel) && !isSecretShaped(record.firstPassModel)
+        ? record.firstPassModel
+        : null,
   };
   } catch {
     return null;
@@ -349,6 +401,7 @@ interface PeriodRow {
   readonly repository: unknown;
   readonly period: 'before' | 'after';
   readonly runAttemptIds: readonly unknown[];
+  readonly model: string | null;
 }
 
 function addCounts(summary: MutableSummary, row: PeriodRow): boolean {
@@ -378,6 +431,22 @@ function addCounts(summary: MutableSummary, row: PeriodRow): boolean {
   summary.reviewFindings.major = findings.major;
   summary.reviewFindings.minor = findings.minor;
   summary.reviewFindings.nit = findings.nit;
+  // A group's sums never exceed the period's, so they are safe once the totals are.
+  const group = groupOf(summary, row.model);
+  group.runCount += 1;
+  if (row.finalState === 'merged') {
+    group.mergedRunCount += 1;
+  } else {
+    group.stoppedRunCount += 1;
+  }
+  if (row.firstPassCompleted) {
+    group.firstPassCompletions += 1;
+  }
+  group.fixRounds += row.fixRounds;
+  group.reviewFindings.blocker += row.reviewFindings.blocker;
+  group.reviewFindings.major += row.reviewFindings.major;
+  group.reviewFindings.minor += row.reviewFindings.minor;
+  group.reviewFindings.nit += row.reviewFindings.nit;
   return true;
 }
 
@@ -529,10 +598,12 @@ export class CompareScorecardUseCase implements CompareScorecardPort {
         unknownRows.push({ kind: 'row', runId: row.runId, reason: 'stores-unreadable' });
       }
     }
+    const modelByRunId = new Map(knownRows.map((row) => [row.runId, row.model] as const));
     for (const defect of escaped.defects) {
       const summary = defect.period === 'before' ? before : after;
       if (Number.isSafeInteger(summary.escapedDefects + 1)) {
         summary.escapedDefects += 1;
+        groupOf(summary, modelByRunId.get(defect.runId) ?? null).escapedDefects += 1;
       } else {
         unknownRows.push({ kind: 'row', runId: defect.runId, reason: 'stores-unreadable' });
       }
@@ -604,6 +675,7 @@ export class CompareScorecardUseCase implements CompareScorecardPort {
       repository: facts.repository,
       period: rowMs < window.split.ms ? 'before' : 'after',
       runAttemptIds: facts.runAttemptIds,
+      model: shape.firstPassModel,
     };
   }
 
