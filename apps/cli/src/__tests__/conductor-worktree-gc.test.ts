@@ -81,6 +81,7 @@ function fakeRuntime(opts: {
   reap?: ReturnType<typeof vi.fn>;
   zombies?: ReturnType<typeof vi.fn>;
   gateSweep?: ReturnType<typeof vi.fn>;
+  release?: ReturnType<typeof vi.fn>;
   halt?: unknown;
   killallHalt?: unknown;
 }): FleetCliRuntime {
@@ -90,6 +91,7 @@ function fakeRuntime(opts: {
       killallHalt: 'killallHalt' in opts ? opts.killallHalt : { read: vi.fn(async () => ({ state: 'clear' })) },
       reapLaneWorktrees: { reapLaneWorktrees: opts.reap ?? vi.fn(async () => reaped([])) },
       sweepGateJobs: { sweep: opts.gateSweep ?? vi.fn(async () => swept()) },
+      ...(opts.release === undefined ? {} : { releaseParkedWorktrees: { releaseParkedWorktrees: opts.release } }),
       reapZombies: {
         reapZombies:
           opts.zombies ??
@@ -113,6 +115,17 @@ function fakeRuntime(opts: {
     },
   } as unknown as FleetCliRuntime;
 }
+
+describe('sweepWorktrees never runs the parked-worktree release (GCPARK1d part 1)', () => {
+  it('leaves the release use case untouched on a live sweep and on a dry run, and adds nothing to the summary', async () => {
+    for (const dryRun of [false, true]) {
+      const release = vi.fn(async () => ({ outcome: 'completed', dryRun, released: [], refused: [], skipped: [] }));
+      const summary = await sweepWorktrees({ runtime: fakeRuntime({ release }), reaper: REAPER, nowIso: NOW, dryRun });
+      expect(release).not.toHaveBeenCalled();
+      expect(summary).not.toHaveProperty('parkedRelease');
+    }
+  });
+});
 
 describe('sweepWorktrees gate-job directories', () => {
   it('asks for the policy retention and the driver bound, and reports the counts', async () => {
