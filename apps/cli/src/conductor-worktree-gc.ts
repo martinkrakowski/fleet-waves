@@ -22,6 +22,7 @@ import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
 import { LANE_RUN_TERMINAL_STATES, type ReaperPolicy } from '@fleet/work-execution';
 import type { FleetCliRuntime } from './composition.js';
 import { FileLockTimeoutError } from './file-store.js';
+import { RELEASE_HEARTBEAT_MS, RELEASE_LEASE_MS, startLeaseHeartbeat } from './conductor-lease-heartbeat.js';
 import {
   WORKTREE_GC_MAX_MEMO_ENTRIES,
   WorktreeGcStateUnreadableError,
@@ -194,6 +195,8 @@ export interface WorktreeGcInput {
    * answers false, the release does not run.
    */
   readonly renewFor?: (leaseMs: number) => Promise<boolean>;
+  /** How often the release pass renews its lease; tests only (production: 5 minutes). */
+  readonly releaseHeartbeatMs?: number;
   /** True for every batch after the first of a manual sweep: the release pass runs once per command. */
   readonly skipParkedRelease?: boolean;
   /** Epoch ms after which no new project or removal batch starts; absent: no limit. */
@@ -426,7 +429,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     (input.deadlineAtMs === undefined || Date.now() < input.deadlineAtMs) &&
     (input.renew === undefined || (await input.renew()))
   ) {
-    parkedRelease = await sweepParkedRelease(runtime, nowIso, dryRun, input.hold, input.renewFor);
+    parkedRelease = await sweepParkedRelease(runtime, nowIso, dryRun, input.hold, input.renewFor, input.releaseHeartbeatMs ?? RELEASE_HEARTBEAT_MS);
   }
   // The gate-job directories: a separate, bounded call that never shares the worktree removal bound.
   let gateJobs: WorktreeGcSummary['gateJobs'] = null;
@@ -581,12 +584,16 @@ async function raiseRefusalAttention(
 }
 
 /**
- * Most runs one sweep releases, and the lease claimed for them: one run pushes, saves and removes under about twenty
- * calls of at most 150 s each (50 minutes in the worst case), so the lease (55 minutes) covers one run with margin.
- * The driver's own lease is 60 s, which is why the pass extends it first and never runs without that extension.
+ * Most runs one sweep releases, parked runs it examines, and how long it keeps starting new ones. The lease is not
+ * sized for a run: the pass extends it to 15 minutes before it starts and renews it every 5 minutes while the use
+ * case runs (`startLeaseHeartbeat`), so a run of any length keeps the schedule; a failed renewal asks the use case to
+ * stop. The driver's own lease is 60 s, which is why the pass extends it first and never runs without that.
  */
 export const PARKED_RELEASE_MAX_PER_SWEEP = 1;
-export const PARKED_RELEASE_LEASE_MS = 55 * 60_000;
+export const PARKED_RELEASE_MAX_EXAMINED = 16;
+export const PARKED_RELEASE_START_WINDOW_MS = 5 * 60_000;
+/** The longest the sweep waits for the use case (it keeps running past this and the gate holds it): two hours. */
+export const PARKED_RELEASE_MAX_WAIT_MS = 2 * 60 * 60_000;
 
 /**
  * GCPARK1d: one release pass over the parked runs past the grace. A dry run reports candidates and releases
@@ -598,24 +605,40 @@ async function sweepParkedRelease(
   dryRun: boolean,
   hold: ((underlying: Promise<unknown>) => void) | undefined,
   renewFor: ((leaseMs: number) => Promise<boolean>) | undefined,
+  heartbeatMs: number,
 ): Promise<NonNullable<WorktreeGcSummary['parkedRelease']> | null> {
-  const port = (runtime.conductor as { readonly releaseParkedWorktrees?: { readonly releaseParkedWorktrees?: unknown } }).releaseParkedWorktrees;
+  const port = (runtime.conductor as {
+    readonly releaseParkedWorktrees?: { readonly releaseParkedWorktrees?: unknown; readonly requestStop?: () => void };
+  }).releaseParkedWorktrees;
   if (port === undefined || typeof port.releaseParkedWorktrees !== 'function') {
     return null;
   }
   try {
-    if (!dryRun && (renewFor === undefined || !(await renewFor(PARKED_RELEASE_LEASE_MS)))) {
+    if (!dryRun && (renewFor === undefined || !(await renewFor(RELEASE_LEASE_MS)))) {
       return { outcome: 'unknown', reason: 'lease-unavailable' };
     }
-    const result = await withTimeout(
-      runtime.conductor.releaseParkedWorktrees.releaseParkedWorktrees({
-        dryRun,
-        nowIso,
-        maxReleases: PARKED_RELEASE_MAX_PER_SWEEP,
-      }),
-      PARKED_RELEASE_LEASE_MS - 2 * WORKTREE_GC_CALL_TIMEOUT_MS,
-      hold,
+    const heartbeat =
+      dryRun || renewFor === undefined
+        ? null
+        : startLeaseHeartbeat({
+            renew: renewFor,
+            leaseMs: RELEASE_LEASE_MS,
+            everyMs: heartbeatMs,
+            onLost: () => port.requestStop?.(),
+          });
+    const running = runtime.conductor.releaseParkedWorktrees.releaseParkedWorktrees({
+      dryRun,
+      nowIso,
+      maxReleases: PARKED_RELEASE_MAX_PER_SWEEP,
+      maxExamined: PARKED_RELEASE_MAX_EXAMINED,
+      deadlineAtMs: Date.now() + PARKED_RELEASE_START_WINDOW_MS,
+    });
+    // The heartbeat lasts as long as the use case runs, even when the sweep stops waiting for it.
+    void running.then(
+      () => heartbeat?.stop(),
+      () => heartbeat?.stop(),
     );
+    const result = await withTimeout(running, PARKED_RELEASE_MAX_WAIT_MS, hold);
     if (result.outcome !== 'completed') {
       return { outcome: result.outcome, reason: result.reason };
     }
