@@ -357,6 +357,7 @@ async function takeOverDeadLock(
   let originalRaw: string;
   let mtimeMs: number;
   try {
+    // Content and age come from one open descriptor, so both describe the same inode.
     const read = await readCappedLockText(lockPath);
     if (read === null) return { taken: false, refusal: { reason: 'malformed-lock' } };
     originalRaw = read.text;
@@ -525,8 +526,10 @@ export async function withFileLock<T>(
 }
 // --- file lock: copy-parity section ends ---
 
-/** The host tag written into, and matched against, lock files. */
-export { lockHostTag };
+/** The host tag written into, and matched against, lock files; the judgement and boot id the operator command reuses. */
+export { judgeLock, lockHostTag, readLinuxBootId };
+export type LockJudgement = ReturnType<typeof judgeLock>;
+export type LockJudgeContext = Parameters<typeof judgeLock>[2];
 
 const TEMP_OPEN_ATTEMPTS = 8;
 

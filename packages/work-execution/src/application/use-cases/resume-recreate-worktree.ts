@@ -93,8 +93,15 @@ export interface ResumeRecreateDependencies {
   readonly workspace?: ResumeRecreateWorkspace;
   /** The trusted Proxy detector, passed in by infrastructure. */
   readonly isProxy: IsProxy;
-  /** The deadline of one outbound call. Default 15 s. */
+  /** The deadline of one journal or repository read or write. Default 15 s. */
   readonly storeCallTimeoutMs?: number;
+  /**
+   * The deadline of one workspace call (containment, ref read, create, patch,
+   * install), which runs real git and install commands. Default: the store
+   * deadline. It is a per-call ceiling, not a pass-wide budget: each command
+   * also carries its own timeout in the adapter.
+   */
+  readonly workspaceCallTimeoutMs?: number;
 }
 
 export interface ResumeRecreateRun {
@@ -140,6 +147,7 @@ async function recreate(
   nowIso: string,
 ): Promise<RecreateReleasedWorktreeResult> {
   const limit = deps.storeCallTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
+  const wsLimit = deps.workspaceCallTimeoutMs ?? limit;
   if (run.attemptIds.length === 0) {
     return NOT_RELEASED;
   }
@@ -167,11 +175,11 @@ async function recreate(
   if (scope.kind === 'refused') {
     return scope;
   }
-  const contained = await checkContainment(deps, ws, scope, fact, limit);
+  const contained = await checkContainment(deps, ws, scope, fact, wsLimit);
   if (contained !== null) {
     return contained;
   }
-  const head = await checkRefHead(deps, ws, scope, fact, limit);
+  const head = await checkRefHead(deps, ws, scope, fact, wsLimit);
   if (head !== null) {
     return head;
   }
@@ -179,7 +187,7 @@ async function recreate(
   if (intent !== null) {
     return refuse(intent);
   }
-  const mutated = await mutateWorktree(deps, ws, scope, fact, limit);
+  const mutated = await mutateWorktree(deps, ws, scope, fact, wsLimit);
   if (mutated !== null) {
     return mutated;
   }

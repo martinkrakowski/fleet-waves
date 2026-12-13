@@ -142,6 +142,7 @@ describe('policy.conductor (K2)', () => {
       'stale-stop': false,
       'stale-attention': false,
       'merged-worktree': false,
+      'park-release': false,
       'orphan-session': false,
     });
     expect(Object.isFrozen(off)).toBe(true);

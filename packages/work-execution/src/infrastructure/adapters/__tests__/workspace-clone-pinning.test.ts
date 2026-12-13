@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
 import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
@@ -300,6 +301,7 @@ describe('StartLaneRunUseCase expected repository', () => {
       runJournal: new LaneRunJournalAdapter({ verifyFence: async () => null }),
       cancelPreparedAttempt: new CancelPreparedAttemptUseCase({ attemptRepo, journal: executionJournal }),
       computeDigest: () => 'd'.repeat(64),
+      isProxy: types.isProxy,
     });
     return await useCase.startLaneRun({
       runId: 'run-01JB0000000000000000000000',

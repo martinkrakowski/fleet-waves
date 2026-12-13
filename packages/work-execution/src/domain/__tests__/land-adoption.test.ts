@@ -281,3 +281,19 @@ describe('evaluateAdoptionRefusals', () => {
     }
   });
 });
+
+describe('adoption record mode', () => {
+  it('reads an absent mode as absent and leaves the record unchanged', () => {
+    const read = readLandAdoption(record(), isProxy);
+    expect(read.ok && 'mode' in read.record).toBe(false);
+  });
+  it('round-trips shadow and live and refuses any other value', () => {
+    for (const mode of ['shadow', 'live']) {
+      const read = readLandAdoption(record({ mode }), isProxy);
+      expect(read.ok && read.record.mode).toBe(mode);
+    }
+    for (const mode of ['off', '', 1, null]) {
+      expect(readLandAdoption(record({ mode }), isProxy).ok).toBe(false);
+    }
+  });
+});

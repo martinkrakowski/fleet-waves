@@ -101,7 +101,7 @@ export class DoctorAttentionAdapter implements AttentionRecordPort {
     if (typeof projectId !== 'string' || !PROJECT_ID_PATTERN.test(projectId) || containsSecretShape(projectId)) {
       return 'invalid-input';
     }
-    if (typeof kind !== 'string' || !/^invariant-doctor-inv[1-9]$/.test(kind) || workOrderId !== null) {
+    if (typeof kind !== 'string' || !/^(?:invariant-doctor-inv[1-9]|landing-review-stale-[0-9a-f]{12}-[1-9][0-9]{0,8})$/.test(kind) || workOrderId !== null) {
       return 'invalid-input';
     }
     if (typeof subject !== 'object' || subject === null || Array.isArray(subject)) {
