@@ -226,6 +226,8 @@ describe('production bindings', () => {
       const { runtime } = makeRuntime('shadow');
       const code = await landCommand([...ARGS, mode], io, runtime, { now: () => new Date().toISOString(), stateDir: dir }, {
         readRestrictedPaths: async () => ['restricted-root'],
+        env: {},
+        runGh: async () => ({ exitCode: 1, stdout: '', stderr: '' }),
       });
       expect(code).toBe(1);
       const json = JSON.parse(io.out.join(''));
@@ -252,11 +254,14 @@ describe('refusals and exit codes', () => {
     expect(result.json).toEqual({ outcome: 'refused', reason: 'invalid-input', wrote: false });
   });
 
-  it('with the production bindings every fact is unavailable and nothing is adopted', async () => {
+  it('with the production bindings and no source configured every fact is unavailable and nothing is adopted', async () => {
     const dir = tempDir();
     const io = captureIo();
     const { runtime } = makeRuntime('shadow');
-    const code = await landCommand([...ARGS, '--shadow'], io, runtime, { now: () => NOW, stateDir: dir }, {});
+    const code = await landCommand([...ARGS, '--shadow'], io, runtime, { now: () => NOW, stateDir: dir }, {
+      env: {},
+      runGh: async () => ({ exitCode: 1, stdout: '', stderr: '' }),
+    });
     expect(code).toBe(1);
     expect(existsSync(join(dir, 'land-adoptions'))).toBe(false);
   });

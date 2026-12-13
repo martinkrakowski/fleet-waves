@@ -63,6 +63,7 @@ export * from "./gh-repository-ref.js";
 export * from "./GhForgeMergeReadAdapter.adapter.js";
 export * from "./GhForgeRulesetReadAdapter.adapter.js";
 export * from "./GhLandingReviewNoticeAdapter.adapter.js";
+export * from "./GhLandPullRequestMetaReadAdapter.adapter.js";
 export * from "./GhMergeVetoStateAdapter.adapter.js";
 export * from "./GhReviewThreadHelperAdapter.adapter.js";
 export * from "./GitClonePinning.helper.js";
