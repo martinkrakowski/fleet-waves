@@ -11,7 +11,6 @@
  * refusal, unknown or already-adopted answer; 2 usage.
  */
 
-import { createHash } from 'node:crypto';
 import { types } from 'node:util';
 
 import type { IsProxy } from '@fleet/shared';
@@ -34,6 +33,8 @@ import { CONDUCTOR_HELP, type ConductorCliOptions } from './conductor.js';
 import { runGhSubprocess } from './composition.js';
 import { forgeRepositoryOf } from './conductor-premerge-carry.js';
 import { createLandCarryVerdictPort } from './conductor-land-carry.js';
+import { landCompareCommand, type LandCompareDeps } from './conductor-land-compare.js';
+import { landRepositoryDigest } from './conductor-land-ports.js';
 import { createLandReceiptHeadPort } from './conductor-land-receipt.js';
 import { createLandRestrictedPathsReader } from './conductor-land-restricted.js';
 import { GH_BINARY_CANDIDATES } from './gh-binary.js';
@@ -51,10 +52,7 @@ const ADOPTER = /^[A-Za-z0-9._:-]{1,64}$/;
 const DEADLINE_MS = 60_000;
 const VALUE_FLAGS = ['--pr', '--tier', '--adopter', '--owner-ok'] as const;
 
-/** The 64-hex repository digest the adoption store is keyed by. */
-export function landRepositoryDigest(repository: { readonly owner: string; readonly repo: string }): string {
-  return createHash('sha256').update(`${repository.owner}/${repository.repo}`).digest('hex');
-}
+export { landRepositoryDigest };
 
 export interface LandAdoptFlags {
   readonly pr: number;
@@ -72,6 +70,8 @@ export interface LandCommandDeps {
   readonly repository?: AdoptLandingDeps['repository'];
   readonly readRestrictedPaths?: AdoptLandingDeps['readRestrictedPaths'];
   readonly isProxy?: IsProxy;
+  /** Seams of `land compare`. */
+  readonly compare?: LandCompareDeps;
   /** The environment the receipt directory is read from, once; production passes `process.env`. */
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** Test seam for the read-only `gh` runner the meta binding uses; production runs the reviewed subprocess. */
@@ -224,7 +224,7 @@ async function installationHasOneRepository(runtime: FleetCliRuntime): Promise<b
   }
 }
 
-/** `fleet-v2 conductor land <subcommand>`: only `adopt` exists in this slice. */
+/** `fleet-v2 conductor land <subcommand>`: only x. */
 export async function landCommand(
   argv: readonly string[],
   io: CliIo,
@@ -233,6 +233,9 @@ export async function landCommand(
   deps: LandCommandDeps = {},
 ): Promise<number> {
   const subcommand = argv[0] ?? '';
+  if (subcommand === 'compare') {
+    return await landCompareCommand(argv.slice(1), io, runtime, options, deps.compare);
+  }
   if (subcommand !== 'adopt') {
     io.stderr(`Unknown conductor land subcommand: ${subcommand === '' ? '(none)' : subcommand}\n${LAND_USAGE}\n${CONDUCTOR_HELP}\n`);
     return 2;

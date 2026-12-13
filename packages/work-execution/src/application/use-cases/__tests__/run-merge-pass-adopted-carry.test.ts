@@ -15,6 +15,7 @@ import type { ConductorHaltPort } from '../../ports/out/ConductorHaltPort.out-po
 import type { MergeRepoPolicy } from '../../../domain/merge-queue-decider.js';
 import { MERGE_QUEUE_ENTRY_VERSION } from '../../../domain/merge-queue-records.js';
 import type { MergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
+import { LANE_RUN_JOURNAL_ENTRY_VERSION } from '../../../domain/lane-run-journal.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 
 const HEAD = '2'.repeat(40);
@@ -55,7 +56,7 @@ const halt: ConductorHaltPort = {
 
 interface Spies { writes: number; notifies: number; evidenceCalls: number }
 
-function harness(options: { readonly runId?: string | null; readonly landAdoption?: 'off' | 'shadow' | 'live'; readonly refuse?: boolean; readonly clean?: boolean; readonly enqueuedAtIso?: string }) {
+function harness(options: { readonly runId?: string | null; readonly landAdoption?: 'off' | 'shadow' | 'live'; readonly refuse?: boolean; readonly clean?: boolean; readonly shadow?: boolean; readonly enqueuedAtIso?: string }) {
   const spies: Spies = { writes: 0, notifies: 0, evidenceCalls: 0 };
   const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   let ulid = 0;
@@ -94,7 +95,7 @@ function harness(options: { readonly runId?: string | null; readonly landAdoptio
     },
   } as unknown as RunMergePassDependencies;
   const policy = {
-    policyRevision: 'rev-1', shadow: false, unattended: true, updateBranch: false, macosProcedure: null,
+    policyRevision: 'rev-1', shadow: options.shadow === true, unattended: true, updateBranch: false, macosProcedure: null,
     requiredContexts: ['gate', 'premerge'], veto: { mode: 'off' },
     ...(options.landAdoption === undefined ? {} : { landAdoption: options.landAdoption }),
   } as unknown as MergeRepoPolicy;
@@ -179,5 +180,22 @@ describe('RunMergePassUseCase adopted carry', () => {
     const result = await h.useCase.runMergePass(h.request);
     expect(h.spies.writes).toBe(0);
     expect(result.entries.map((row) => row.reasonCode)).toEqual(['premerge-carry-unknown']);
+  });
+
+  it('under a shadow policy an open would-park intent from an interrupted pass is completed with the refusal code, not closed', async () => {
+    const h = harness({ landAdoption: 'shadow', shadow: true });
+    const key = `merge/${DIGEST}/12/${HEAD.slice(0, 12)}/would-park`;
+    const seeded = await h.journal.append({
+      version: LANE_RUN_JOURNAL_ENTRY_VERSION, entryId: '01JC0000000000000000000001', kind: 'intent', key, runId: null,
+      recordedAtIso: NOW, mode: null, expectedRevision: null, mintedId: null, outcome: null, reasonCode: null,
+      detail: null, grantId: null, state: null,
+    } as never);
+    expect(seeded.outcome).toBe('appended');
+    const result = await h.useCase.runMergePass(h.request);
+    expect(h.spies.writes).toBe(0);
+    expect(result.entries.map((row) => row.reasonCode)).toEqual(['would-park']);
+    const rows = await h.journal.listForKey(key);
+    expect(rows.some((row) => row.kind === 'result' && row.reasonCode === 'shadow-intent-closed')).toBe(false);
+    expect(rows.some((row) => row.kind === 'result' && row.detail === 'not-a-merge-commit')).toBe(true);
   });
 });

@@ -221,7 +221,7 @@ async function parentsOf(gitDir: string, sha: string): Promise<readonly string[]
   return self === sha && parents.every((parent) => SHA_40.test(parent)) ? parents : null;
 }
 
-async function isAncestor(gitDir: string, ancestor: string, ref: string): Promise<boolean | null> {
+export async function isAncestor(gitDir: string, ancestor: string, ref: string): Promise<boolean | null> {
   const outcome = await runGit(gitDir, ['merge-base', '--is-ancestor', ancestor, ref]);
   if (outcome === null || !outcome.clean) {
     return null;
@@ -349,7 +349,7 @@ export async function readOpenPullRequest(
 }
 
 /** The final head's CI as the qualifier reads it; anything but a clean read of that exact head is `unknown`. */
-async function readFinalCi(runtime: FleetCliRuntime, headSha: string, isProxy: IsProxy): Promise<string> {
+export async function readFinalCi(runtime: FleetCliRuntime, headSha: string, isProxy: IsProxy): Promise<string> {
   const reader = runtime.conductor?.ciState?.readHeadCiState;
   if (typeof reader !== 'function') {
     return 'unknown';

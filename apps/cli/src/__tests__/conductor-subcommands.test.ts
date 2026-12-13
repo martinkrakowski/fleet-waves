@@ -26,6 +26,7 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor worktrees release [--dry-run] [--yes] [--grace-minutes N]
        fleet-v2 conductor premerge attest --run <runId> [--yes]
        fleet-v2 conductor land adopt --pr <n> --tier <0|1|2> --adopter <id> (--dry-run | --shadow)
+       fleet-v2 conductor land compare --legacy-state-dir <path>
        fleet-v2 conductor close-work-order --work-order-id <id> --pr <n> --merge-sha <sha> --yes
        fleet-v2 conductor drain-check
        fleet-v2 conductor halt --lift --if-changed-at <iso>
