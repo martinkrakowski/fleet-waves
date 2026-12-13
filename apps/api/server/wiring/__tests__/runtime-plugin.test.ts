@@ -4,7 +4,9 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { configureFleetApiRuntime } from "../runtime";
-import { bootstrapFleetApiFromEnv } from "../../plugins/runtime";
+import { bootstrapFleetApiFromEnv, startFleetApi } from "../../plugins/runtime";
+import { configureTrustedTlsProxies } from "../runner/runner-limits";
+import { getActiveApiToken, setActiveApiToken } from "../token";
 
 describe("API runtime installation bootstrap", () => {
   let tempDir: string;
@@ -80,5 +82,41 @@ describe("API runtime installation bootstrap", () => {
     });
 
     expect(configured).toBe(true);
+  });
+});
+
+describe("startFleetApi ordering", () => {
+  let tempDir: string;
+  let tokenFile: string;
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "fleet-api-start-"));
+    tokenFile = join(tempDir, "api-token");
+    writeFileSync(tokenFile, `${"t".repeat(40)}\n`);
+    chmodSync(tokenFile, 0o600);
+  });
+  const ok = (stateDir: string, tokenPath: string) => ({
+    FLEET_STATE_DIR: stateDir,
+    FLEET_API_TOKEN_FILE: tokenPath,
+    HOST: "127.0.0.1",
+  });
+  afterEach(() => {
+    configureTrustedTlsProxies(null);
+    setActiveApiToken(null);
+    configureFleetApiRuntime(null);
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+  it("starts when both checks pass", () => {
+    expect(startFleetApi(ok(tempDir, tokenFile))).toEqual({ ok: true });
+    expect(getActiveApiToken()).not.toBeNull();
+  });
+  it("a listen-host refusal wins over a runner refusal", () => {
+    const result = startFleetApi({ ...ok(tempDir, tokenFile), HOST: "0.0.0.0", FLEET_RUNNER_TRUSTED_PROXIES: "bad" });
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.reason).toContain("listen host");
+  });
+  it("a runner refusal leaves the bootstrap unrun", () => {
+    const result = startFleetApi({ ...ok(tempDir, tokenFile), FLEET_RUNNER_TRUSTED_PROXIES: "bad" });
+    expect(result).toEqual({ ok: false, reason: "invalid FLEET_RUNNER_TRUSTED_PROXIES" });
+    expect(getActiveApiToken()).toBeNull();
   });
 });
