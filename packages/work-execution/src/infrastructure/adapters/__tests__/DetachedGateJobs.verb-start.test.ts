@@ -42,9 +42,9 @@ interface Setup {
 function setup(
   mode: HostdMode,
   verbAnswer: HostVerbResult | (() => HostVerbResult),
-  options: { sshAnswer?: string; fence?: () => unknown; repository?: string | null; withFence?: boolean } = {},
+  options: { key?: string; sshAnswer?: string; fence?: () => unknown; repository?: string | null; withFence?: boolean } = {},
 ): Setup {
-  const key = randomBytes(32).toString('hex');
+  const key = options.key ?? randomBytes(32).toString('hex');
   const executor = new HostdExecutor({ host: 'runner', mode });
   const verb = vi.fn(async () => (typeof verbAnswer === 'function' ? verbAnswer() : verbAnswer));
   const ssh = vi.fn(async () => sshOk(options.sshAnswer ?? 'RUNNING 1999000 2001000'));
@@ -106,9 +106,11 @@ describe('gate.start over the verb', () => {
     const s = setup('on', () => {
       throw new Error('boom');
     });
-    expect(await s.jobs.poll(s.request())).toMatchObject({ state: 'unreachable' });
+    const result = await s.jobs.poll(s.request());
+    expect(result).toMatchObject({ state: 'unreachable' });
     expect(s.verb).toHaveBeenCalledTimes(1);
     expect(s.ssh).not.toHaveBeenCalled();
+    expect(errorOf(result)).not.toContain(s.key);
   });
 
   it('the next poll after a lost start reads the job, whichever transport started it', async () => {
@@ -139,23 +141,29 @@ describe('gate.start over the verb', () => {
     const check = async (startMode: HostdMode, readMode: HostdMode): Promise<void> => {
       const start = setup(startMode, answer());
       const macOf = (key: string): string => createHmac('sha256', key).update(`${JOB}|0|2000500`).digest('hex');
-      await start.jobs.poll(start.request());
+      expect(await start.jobs.poll(start.request())).toMatchObject({ state: 'running' });
+      // The key that reaches the host at start is the key the reader verifies with.
+      if (startMode === 'on') {
+        expect((start.verb.mock.calls[0] as unknown[][])[1]).toMatchObject({ key: start.key });
+      } else {
+        expect(start.ssh.mock.calls[0]?.[1]).toMatchObject({ input: `${start.key}\n` });
+      }
       const finished = (s: Setup, mac: string): void => {
         s.verb.mockImplementation(async () => answer({ state: 'FINISHED', code: 0, ended: 2_000_500, mac }));
         s.ssh.mockImplementation(async (argv: readonly string[]) =>
           sshOk(argv.includes('fleet-gate-poll') ? `FINISHED 1999000 2001000 0 2000500 ${mac}` : ''),
         );
       };
-      const reader = setup(readMode, answer());
-      finished(reader, macOf(reader.key));
+      const reader = setup(readMode, answer(), { key: start.key });
+      finished(reader, macOf(start.key));
       expect(await reader.jobs.poll(reader.request({ mode: 'read', verbStart: undefined }))).toMatchObject({ state: 'done', run: { exitCode: 0 } });
-      const wrong = setup(readMode, answer());
+      const wrong = setup(readMode, answer(), { key: start.key });
       const otherKey = randomBytes(32).toString('hex');
       finished(wrong, macOf(otherKey));
       const bad = await wrong.jobs.poll(wrong.request({ mode: 'read', verbStart: undefined }));
       expect(bad).toMatchObject({ state: 'done', run: { exitCode: null } });
       expect(errorOf(bad)).toContain('not authenticated');
-      expect(errorOf(bad)).not.toContain(wrong.key);
+      expect(errorOf(bad)).not.toContain(start.key);
       expect(errorOf(bad)).not.toContain(otherKey);
     };
     await check('on', 'shadow');
@@ -175,9 +183,11 @@ describe('gate.start over the verb', () => {
 
   it('an internal refusal is pending, not a pass and not an ssh start', async () => {
     const s = setup('on', refusal('internal'));
-    expect(await s.jobs.poll(s.request())).toMatchObject({ state: 'unreachable' });
+    const result = await s.jobs.poll(s.request());
+    expect(result).toMatchObject({ state: 'unreachable' });
     expect(s.verb).toHaveBeenCalledTimes(1);
     expect(s.ssh).not.toHaveBeenCalled();
+    expect(errorOf(result)).not.toContain(s.key);
   });
 
   it('a start answer that is not RUNNING, EXISTS or NOTOOLS is pending', async () => {
@@ -192,28 +202,41 @@ describe('gate.start over the verb', () => {
     ];
     for (const over of cases) {
       const s = setup('on', answer(over));
-      expect(await s.jobs.poll(s.request())).toMatchObject({ state: 'unreachable' });
+      const result = await s.jobs.poll(s.request());
+      expect(result).toMatchObject({ state: 'unreachable' });
       expect(s.ssh).not.toHaveBeenCalled();
+      expect(errorOf(result)).not.toContain(s.key);
     }
     const malformed = setup('on', { ok: true, result: { state: 'RUNNING' } });
-    expect(await malformed.jobs.poll(malformed.request())).toMatchObject({ state: 'unreachable' });
+    const malformedResult = await malformed.jobs.poll(malformed.request());
+    expect(malformedResult).toMatchObject({ state: 'unreachable' });
+    expect(errorOf(malformedResult)).not.toContain(malformed.key);
     expect(malformed.verb).toHaveBeenCalledTimes(1);
     expect(malformed.ssh).not.toHaveBeenCalled();
   });
 
   it('EXISTS and NOTOOLS answers match the ssh strings', async () => {
     const exists = setup('on', answer({ state: 'EXISTS' }));
-    expect(await exists.jobs.poll(exists.request())).toMatchObject({ state: 'done', run: { error: 'gate job directory already exists; refused' } });
+    const existsResult = await exists.jobs.poll(exists.request());
+    expect(existsResult).toMatchObject({ state: 'done', run: { error: 'gate job directory already exists; refused' } });
+    expect(errorOf(existsResult)).not.toContain(exists.key);
     const notools = setup('on', answer({ state: 'NOTOOLS' }));
-    expect(await notools.jobs.poll(notools.request())).toMatchObject({ state: 'done', run: { error: 'gate host lacks timeout or python3; no job started' } });
+    const notoolsResult = await notools.jobs.poll(notools.request());
+    expect(notoolsResult).toMatchObject({ state: 'done', run: { error: 'gate host lacks timeout or python3; no job started' } });
+    expect(errorOf(notoolsResult)).not.toContain(notools.key);
     expect(exists.ssh).not.toHaveBeenCalled();
     expect(notools.ssh).not.toHaveBeenCalled();
   });
 
   it('an implausible timestamp is unreachable', async () => {
-    const s = setup('on', answer({ start: 1e12 }));
-    expect(await s.jobs.poll(s.request())).toMatchObject({ state: 'unreachable' });
-    expect(s.ssh).not.toHaveBeenCalled();
+    for (const over of [{ start: 1e12 }, { deadline: 1e12 }, { state: 'FINISHED', code: 0, ended: 1e12, mac: 'f'.repeat(64) }]) {
+      const s = setup('on', answer(over));
+      const result = await s.jobs.poll(s.request());
+      expect(result).toMatchObject({ state: 'unreachable' });
+      expect(s.verb).toHaveBeenCalledTimes(1);
+      expect(s.ssh).not.toHaveBeenCalled();
+      expect(errorOf(result)).not.toContain(s.key);
+    }
   });
 
   it('an unusable driver fence starts nothing', async () => {
@@ -250,6 +273,9 @@ describe('gate.start over the verb', () => {
     const polluted = JSON.parse('{"__proto__": {"x": 1}, "worktree": "/work/tree", "command": "c1"}') as { worktree: string; command: string };
     const refused: Array<Partial<DetachedPollRequest>> = [
       { verbStart: { worktree: 'relative', command: 'c1' } },
+      { verbStart: { worktree: '/', command: 'c1' } },
+      { verbStart: null as never },
+      { verbStart: 'x' as never },
       { verbStart: { worktree: '/a/../b', command: 'c1' } },
       { verbStart: { worktree: '/a\nb', command: 'c1' } },
       { verbStart: { worktree: WORKTREE, command: 'a/b' } },
@@ -270,7 +296,9 @@ describe('gate.start over the verb', () => {
     }
     expect(getterRead).toBe(false);
     const badRepo = setup('on', answer(), { repository: 'a/../b' });
-    expect(await badRepo.jobs.poll(badRepo.request())).toMatchObject({ state: 'done', run: { error: 'gate job start arguments refused' } });
+    const badRepoResult = await badRepo.jobs.poll(badRepo.request());
+    expect(badRepoResult).toMatchObject({ state: 'done', run: { error: 'gate job start arguments refused' } });
+    expect(errorOf(badRepoResult)).not.toContain(badRepo.key);
     expect(badRepo.verb).not.toHaveBeenCalled();
     const ok = setup('on', answer());
     expect(await ok.jobs.poll(ok.request({ verbStart: polluted }))).toMatchObject({ state: 'running' });

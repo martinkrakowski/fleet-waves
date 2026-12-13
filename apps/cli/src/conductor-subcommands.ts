@@ -10,6 +10,7 @@ import type { ConductorCliOptions } from './conductor.js';
 import { closeWorkOrderCommand } from './conductor-close-work-order.js';
 import { drainCheckCommand } from './conductor-drain-check.js';
 import { haltLiftIfCommand } from './conductor-halt-lift.js';
+import { passHealthCommand } from './conductor-pass-health.js';
 import { releaseDueCommand } from './conductor-release-due.js';
 import type { CliIo } from './index.js';
 
@@ -65,6 +66,16 @@ it prints halt-not-ours and exits 1 otherwise, exits 0 when the halt is
 lifted or already clear, and 2 on a usage error.`,
     claims: (argv) => argv.includes('--if-changed-at'),
     run: (argv, io, runtime, options) => haltLiftIfCommand(argv, io, runtime, options),
+  },
+  {
+    name: 'pass-health',
+    usage: ['fleet-v2 conductor pass-health [--max-age-minutes <n>]'],
+    help: `conductor pass-health is read-only: it reads the recorded pass outcomes and prints
+one JSON document, exits 0 when a pass inside the window (default 30 minutes)
+succeeded, 1 when every recent pass failed, none is recent or the evidence is missing,
+unreadable, stale or dated in the future, and 2 on a usage error. It writes
+nothing and takes no lock.`,
+    run: (argv, io, runtime, options) => passHealthCommand(argv, io, runtime, options),
   },
   {
     name: 'release-due',
