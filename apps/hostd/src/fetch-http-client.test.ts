@@ -6,7 +6,7 @@ import { createPullTransport, type HttpRequest } from './pull-transport.js';
 
 type FetchInit = Parameters<FetchLike>[1];
 
-const CANARY = 'CRED-CANARY-93b1';
+const CANARY = 'CRED-CANARY-93b1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const BASE = 'https://runner.example.test';
 
 const bytes = (length: number, fill = 1): Uint8Array => new Uint8Array(length).fill(fill);
@@ -20,7 +20,7 @@ class LyingBytes extends Uint8Array {
 function httpRequest(overrides: Partial<HttpRequest> = {}): HttpRequest {
   return {
     method: 'POST',
-    url: `${BASE}/v1/runner/pull`,
+    url: `${BASE}/runner/v1/leases`,
     headers: { authorization: `Bearer ${CANARY}` },
     body: new Uint8Array([1, 2, 3]),
     signal: new AbortController().signal,
