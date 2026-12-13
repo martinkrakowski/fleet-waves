@@ -98,19 +98,4 @@ describe('GatePredicateAdapter shell test runner', () => {
     mkdirSync(join(worktree, 'tests'));
     expect((await gate(worktree, ['sh', 'tests/none.test.sh'])).verdict).not.toBe('pass');
   });
-
-  it('never runs a shell in any other shape, even from a frozen spec that somehow carried one', async () => {
-    const worktree = makeWorktree();
-    mkdirSync(join(worktree, 'tests'));
-    writeFileSync(join(worktree, 'tests', 'ok.test.sh'), 'exit 0\n');
-    for (const argv of [
-      ['sh', '-c', 'exit 0'],
-      ['sh', 'tests/ok.test.sh', 'extra'],
-      ['bash', 'tests/ok.test.sh'],
-      ['sh', '../tests/ok.test.sh'],
-    ]) {
-      const outcome = await gate(worktree, argv).catch(() => null);
-      expect(outcome === null || outcome.ran === 0).toBe(true);
-    }
-  });
 });

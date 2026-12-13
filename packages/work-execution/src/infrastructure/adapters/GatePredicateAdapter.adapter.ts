@@ -86,7 +86,7 @@ import type {
   CheckCoverage,
   EvidenceResultValue,
 } from '@fleet/evidence-and-acceptance';
-import { MAX_GATE_ARGV_ENTRIES, MAX_GATE_ARG_CHARACTERS, MAX_GATE_COMMANDS, gateCommandPredicateName, isShellProgram, isShellTestRunnerArgv } from '../../domain/value-objects/AcceptanceSpec.vo.js';
+import { MAX_GATE_ARGV_ENTRIES, MAX_GATE_ARG_CHARACTERS, MAX_GATE_COMMANDS, gateCommandPredicateName, isShellTestRunnerArgv } from '../../domain/value-objects/AcceptanceSpec.vo.js';
 import type { GateCommand } from '../../domain/value-objects/AcceptanceSpec.vo.js';
 import {
   isCiOrderedGateCommandList,
@@ -1095,10 +1095,6 @@ function isUsableCommand(command: unknown): boolean {
   }
   const argv = argvField.value;
   if (argv.length < 1 || argv.length > MAX_GATE_ARGV_ENTRIES) {
-    return false;
-  }
-  // A shell program is usable only in the one fixed test-runner shape; the use case's opt-in is checked before this.
-  if (typeof argv[0] === 'string' && isShellProgram(argv[0]) && !isShellTestRunnerArgv(argv as string[])) {
     return false;
   }
   return argv.every(

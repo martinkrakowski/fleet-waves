@@ -68,11 +68,6 @@ const SHELL_BASENAMES: readonly string[] = ['sh', 'bash', 'zsh', 'dash', 'ksh', 
  */
 const SHELL_TEST_SCRIPT = /^tests\/(?:[A-Za-z0-9_][A-Za-z0-9._-]*\/)*[A-Za-z0-9_][A-Za-z0-9._-]*\.test\.sh$/;
 
-/** True when the program's last path segment is a shell name. */
-export function isShellProgram(program: string): boolean {
-  return SHELL_BASENAMES.indexOf(program.slice(program.lastIndexOf('/') + 1)) !== -1;
-}
-
 export function isShellTestRunnerArgv(argv: readonly string[]): boolean {
   return argv.length === 2 && argv[0] === 'sh' && SHELL_TEST_SCRIPT.test(argv[1] as string);
 }
