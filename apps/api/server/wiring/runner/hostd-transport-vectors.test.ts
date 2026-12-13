@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   RUNNER_ID_PATTERN,
@@ -6,6 +7,7 @@ import {
   classifyRunnerPath,
   readBearerToken,
 } from "./runner-credentials.js";
+import { RUNNER_JOB_BODY_MAX_BYTES, RUNNER_PULL_BODY_MAX_BYTES } from "./runner-limits.js";
 
 // The host agent's pull transport (apps/hostd/src/pull-transport.ts) cannot import this module, so it
 // carries copies of the id and token patterns, the pull path and the job frames path layout. This test pins
@@ -67,5 +69,15 @@ describe("pull transport vectors shared with the host agent", () => {
     ]) {
       expect(readBearerToken(header)).toBeNull();
     }
+  });
+});
+
+describe("body caps shared with the host agent", () => {
+  it("pins the pull cap at 64 KiB and the job cap at hostd's MAX_FRAME_BYTES, which holds a 524,288-byte chunk", () => {
+    expect(RUNNER_PULL_BODY_MAX_BYTES).toBe(65_536);
+    expect(RUNNER_JOB_BODY_MAX_BYTES).toBe(1_048_576);
+    const source = readFileSync(new URL("../../../../../packages/hostd-protocol/src/errors.ts", import.meta.url), "utf8");
+    expect(source).toMatch(/export const MAX_FRAME_BYTES = 1_048_576;/);
+    expect(RUNNER_JOB_BODY_MAX_BYTES).toBeGreaterThan(Math.ceil((524_288 * 4) / 3));
   });
 });

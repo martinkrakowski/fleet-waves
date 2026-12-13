@@ -7,6 +7,14 @@ import { readBoundedDenseArray, snapshotPlainDataRecord } from "@fleet/work-exec
 
 import { MAX_JSON_BODY_BYTES } from "../http-input.js";
 
+/** Pull class body cap. */
+export const RUNNER_PULL_BODY_MAX_BYTES = MAX_JSON_BODY_BYTES;
+/**
+ * Job class body cap: a copy of hostd's MAX_FRAME_BYTES (packages/hostd-protocol/src/errors.ts), because
+ * the host agent posts frames carrying up to 524,288-byte chunks. hostd-transport-vectors.test.ts pins it.
+ */
+export const RUNNER_JOB_BODY_MAX_BYTES = 1_048_576;
+
 export const RUNNER_AUTH_MAX_FAILURES = 10;
 export const RUNNER_AUTH_WINDOW_MS = 60_000;
 export const RUNNER_RATE_LIMIT_MAX_KEYS = 4096;

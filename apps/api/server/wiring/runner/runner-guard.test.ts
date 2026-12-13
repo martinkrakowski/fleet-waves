@@ -500,6 +500,16 @@ describe("runner request limits", () => {
     expect(reached).toBe(0);
   });
 
+  it("lets the job class carry a hostd-sized frame, refuses one over the frame cap, and keeps the pull cap at 64 KiB", async () => {
+    configureJobTokenVerifierPort({ verify: (token) => (token === jobToken ? { ok: true } : { ok: false, reason: "unknown" }) });
+    const frame = await send(JOB, { method: "POST", headers: bearer(jobToken), body: "x".repeat(700_000) });
+    expect(frame.response.status).toBe(200);
+    const over = await send(JOB, { method: "POST", headers: bearer(jobToken), body: "x".repeat(1_048_577) });
+    expect(over.response.status).toBe(413);
+    const pull = await send(PULL, { method: "POST", headers: bearer(runnerToken), body: "x".repeat(OVER) });
+    expect(pull.response.status).toBe(413);
+  });
+
   it("passes a body of exactly the cap to the handler", async () => {
     const result = await send(PULL, { method: "POST", headers: bearer(runnerToken), body: "x".repeat(64 * 1024) });
     expect(result.response.status).toBe(200);
