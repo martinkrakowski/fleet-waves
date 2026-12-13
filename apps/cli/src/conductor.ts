@@ -97,6 +97,7 @@ import {
 } from './conductor-orchestrator.js';
 import { openChangeWakeReader, resolveWakeConfig, type ChangeWakeReader } from './conductor-wake.js';
 import { premergeCommand } from './conductor-premerge-attest.js';
+import { landCommand } from './conductor-land.js';
 import {
   conductorSubcommandHelpText,
   conductorSubcommandUsageLines,
@@ -185,6 +186,7 @@ export const CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor worktrees orphans [--apply]
        fleet-v2 conductor worktrees release [--dry-run] [--yes] [--grace-minutes N]
        fleet-v2 conductor premerge attest --run <runId> [--yes]
+       fleet-v2 conductor land adopt --pr <n> --tier <0|1|2> --adopter <id> (--dry-run | --shadow)
 ${conductorSubcommandUsageLines()}
 
 ${conductorSubcommandHelpText()}
@@ -3871,6 +3873,10 @@ export async function conductorCommand(
   // and be refused as a usage error rather than answered by the generic help.
   if (subcommand === 'premerge') {
     return await premergeCommand(argv.slice(1), io, runtime, options);
+  }
+  // Land validates its own arguments, so `land --help` is a usage error.
+  if (subcommand === 'land') {
+    return await landCommand(argv.slice(1), io, runtime, options);
   }
   // Table-driven subcommands validate their own arguments (see conductor-subcommands.ts).
   const tableEntry = findConductorSubcommand(subcommand);
