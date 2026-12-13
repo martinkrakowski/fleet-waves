@@ -13,7 +13,12 @@
  * profile cannot dispatch anything.
  */
 
-import type { ProjectProfileRecord } from '../../domain/coordination-records.js';
+import {
+  PROJECT_CAPABILITIES_CREATE_MARKER,
+  snapshotRunnerCapabilities,
+  type ProjectProfileRecord,
+} from '../../domain/coordination-records.js';
+import type { ProjectCapabilityGuard } from './project-capability-guard.js';
 import type { InstallationReferencePort } from '../ports/out/InstallationReferencePort.out-port.js';
 import type { ProjectProfileRepositoryPort } from '../ports/out/ProjectProfileRepositoryPort.out-port.js';
 import type {
@@ -34,6 +39,8 @@ import {
 export interface RegisterProjectProfileDependencies {
   readonly profileRepo: ProjectProfileRepositoryPort;
   readonly installationRefs?: InstallationReferencePort;
+  /** The owner-grant check for a non-empty `runnerCapabilities` map; without it such a registration is refused. */
+  readonly capabilityGuard?: ProjectCapabilityGuard;
 }
 
 const REQUIRED_TEXT_FIELDS = [
@@ -84,7 +91,13 @@ export class RegisterProjectProfileUseCase implements RegisterProjectProfilePort
         reason: `project ${projectId} is already registered; edit it with update`,
       };
     }
-    const candidate = this.buildCandidateRecord(request, projectId);
+    // One descriptor-safe snapshot of the map feeds both the grant digest and
+    // the persisted record; validateRequestFields already proved it readable.
+    const capabilities = snapshotRunnerCapabilities(request.runnerCapabilities);
+    if (capabilities === null) {
+      return { outcome: 'rejected', reason: 'runnerCapabilities must be a map of boolean or string values' };
+    }
+    const candidate = this.buildCandidateRecord(request, projectId, capabilities);
     const parsed = parseProfileRecord(candidate, 'profile registration was refused');
     if ('reason' in parsed) {
       return { outcome: 'rejected', reason: parsed.reason };
@@ -92,6 +105,27 @@ export class RegisterProjectProfileUseCase implements RegisterProjectProfilePort
     const nameError = checkInstallationNames(this.deps.installationRefs, parsed.profile);
     if (nameError !== null) {
       return { outcome: 'rejected', reason: nameError };
+    }
+    // The grant is bound to the map the entity will actually persist.
+    const persistedCapabilities = parsed.profile.runnerCapabilities;
+    if (Object.keys(persistedCapabilities).length > 0) {
+      const guard = this.deps.capabilityGuard;
+      if (guard === undefined) {
+        return {
+          outcome: 'rejected',
+          reason:
+            'runnerCapabilities change needs an owner grant (project:capabilities); no grant check is configured',
+        };
+      }
+      const verdict = await guard({
+        projectId,
+        capabilities: persistedCapabilities,
+        baseRevision: PROJECT_CAPABILITIES_CREATE_MARKER,
+        grantId: typeof request.capabilityGrantId === 'string' ? request.capabilityGrantId : undefined,
+      });
+      if (verdict.outcome !== 'authorized') {
+        return { outcome: 'rejected', reason: verdict.reason };
+      }
     }
     const conflictError = await saveProfileWithConflictCheck(
       this.deps.profileRepo,
@@ -139,6 +173,7 @@ export class RegisterProjectProfileUseCase implements RegisterProjectProfilePort
   private buildCandidateRecord(
     request: RegisterProjectProfileRequest,
     projectId: string,
+    capabilities: Readonly<Record<string, boolean | string>>,
   ): ProjectProfileRecord {
     // The composition root supplies the clock; no authority depends on it here.
     const nowIso = isFilled(request.nowIso) ? request.nowIso : new Date().toISOString();
@@ -151,7 +186,7 @@ export class RegisterProjectProfileUseCase implements RegisterProjectProfilePort
       designatedDispatcherHost: trimString(request.designatedDispatcherHost),
       policyRevision: trimString(request.policyRevision),
       maxConcurrentLanes: request.maxConcurrentLanes,
-      runnerCapabilities: Object.freeze({ ...request.runnerCapabilities }),
+      runnerCapabilities: capabilities,
       revision: 0,
       updatedAtIso: nowIso,
       status: 'active',
