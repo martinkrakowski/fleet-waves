@@ -1,12 +1,19 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 
+import {
+  PROJECT_CAPABILITIES_ACTION_SCOPE,
+  PROJECT_CAPABILITIES_DIGEST_PREFIX,
+  canonicalDecisionBytes,
+  projectCapabilitiesDigestPayload,
+  projectCapabilitiesProposalPayload,
+} from "@fleet/operator-coordination";
 import {
   CaptureCompletedAttemptNotesUseCase,
   CheckKnowledgeClaimUseCase,
@@ -608,9 +615,72 @@ describe("configured compositions execute real operations", () => {
 
   it("operator composition registers profiles, decides, relays and reads attention", async () => {
     const stateDir = await makeTempDir();
-    const operator = createConfiguredOperatorComposition({ stateDir });
+    // The installation pins the owner key that signs the capability grant.
+    const ownerKeys = generateKeyPairSync("ed25519");
+    const operator = createConfiguredOperatorComposition({
+      stateDir,
+      installation: {
+        schemaVersion: 2,
+        owner: {
+          publicKey: ownerKeys.publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("base64"),
+        },
+        hosts: {
+          "host-1": { transport: "local", worktreeRoot: "/srv/fleet/host-1", roles: ["orchestrator"] },
+        },
+        forge: { mode: "none" },
+        verification: { procedures: { verify: { command: "yarn verify" } } },
+      } as never,
+    });
 
-    const registered = await operator.registerProjectProfile.execute(PROFILE_REQUEST);
+    // The capability map is stored under a signed project:capabilities grant.
+    const capabilityMap = { networkEgressRestricted: true };
+    const proposalDigest = createHash("sha256")
+      .update(projectCapabilitiesProposalPayload({ capabilities: capabilityMap, baseRevision: "create" }))
+      .digest("hex");
+    const createdAtIso = new Date().toISOString();
+    const grantRequestId = `${PROJECT_CAPABILITIES_DIGEST_PREFIX}${createHash("sha256")
+      .update(
+        projectCapabilitiesDigestPayload({
+          projectId: PROFILE_REQUEST.projectId,
+          proposalDigest,
+          createdAtIso,
+        }),
+      )
+      .digest("hex")}`;
+    const grantRequested = await operator.requestScopedDecision.execute({
+      requestId: grantRequestId,
+      projectId: PROFILE_REQUEST.projectId,
+      kind: "action-decision",
+      actionScope: PROJECT_CAPABILITIES_ACTION_SCOPE,
+      expectedHeadSha: null,
+      proposalDigest,
+      policyRevision: PROFILE_REQUEST.policyRevision,
+      nowIso: createdAtIso,
+    } as never);
+    expect(grantRequested.outcome).toBe("requested");
+    const grantFields = {
+      requestId: grantRequestId,
+      projectId: PROFILE_REQUEST.projectId,
+      actionScope: PROJECT_CAPABILITIES_ACTION_SCOPE,
+      expectedHeadSha: null,
+      decisionRevision: "dec-capabilities-r1",
+      grantId: `grant-${grantRequestId}`,
+      state: "approved" as const,
+    };
+    await mkdir(path.join(stateDir, "decisions"), { recursive: true });
+    await writeFile(
+      path.join(stateDir, "decisions", `${grantRequestId}.json`),
+      JSON.stringify({
+        ...grantFields,
+        signature: sign(null, canonicalDecisionBytes(grantFields), ownerKeys.privateKey).toString("base64"),
+      }),
+    );
+
+    const registered = await operator.registerProjectProfile.execute({
+      ...PROFILE_REQUEST,
+      runnerCapabilities: capabilityMap,
+      capabilityGrantId: grantFields.grantId,
+    });
     expect(registered.outcome).toBe("registered");
 
     // A credential-named field is refused by name; values are never read.
@@ -623,7 +693,7 @@ describe("configured compositions execute real operations", () => {
 
     const capabilities = await operator.inspectConfiguredCapabilities.execute({
       projectId: PROFILE_REQUEST.projectId,
-      requiredCapabilities: [],
+      requiredCapabilities: ["networkEgressRestricted"],
     });
     expect(capabilities.outcome).toBe("inspected");
     if (capabilities.outcome === "inspected") {

@@ -951,8 +951,8 @@ describe('fleet-v2 projects probe and adopt (P6b)', () => {
 });
 
 describe('fleet-v2 projects runner capabilities need an owner grant', () => {
-  const CAPS = { shellTestRunner: true, isolated: true };
-  const CAPS_FLAG = 'shellTestRunner=true,isolated=true';
+  const CAPS = { shellTestRunner: true, isolated: true, mode: 'strict' };
+  const CAPS_FLAG = 'shellTestRunner=true,isolated=true,mode=strict';
 
   function grantRuntime() {
     const stateDir = makeTempDir();
@@ -1055,6 +1055,33 @@ describe('fleet-v2 projects runner capabilities need an owner grant', () => {
     );
     expect(derivedCode).toBe(0);
     expect(JSON.parse(derived.stdout.join(''))).toMatchObject({ outcome: 'ready', grantId: expect.stringMatching(/^grant-project-capabilities-[0-9a-f]{64}$/) });
+  });
+
+  it('capabilities-grant quotes what it prints and refuses hostile or padded project ids and revisions', async () => {
+    const { runtime } = grantRuntime();
+    const run = async (payload: Record<string, unknown>) => {
+      const captured = mockIo();
+      const code = await runCli(
+        ['coordination', 'capabilities-grant', '--json', JSON.stringify(payload)],
+        captured.io,
+        runtime,
+      );
+      return { code, out: captured.stdout.join(''), err: captured.stderr.join('') };
+    };
+    const base = { runnerCapabilities: CAPS, baseRevision: 'create', policyRevision: 'pol-1' };
+    for (const hostile of ["a;b", 'a$(touch x)', "a'b", 'a\nb', ' alpha', 'alpha ', '']) {
+      const result = await run({ ...base, projectId: hostile });
+      expect(result.code, JSON.stringify(hostile)).toBe(2);
+      expect(result.out).toBe('');
+    }
+    const badRevision = await run({ ...base, projectId: 'alpha', policyRevision: "p'; rm -rf /" });
+    expect(badRevision.code).toBe(2);
+    const ok = await run({ ...base, projectId: 'alpha' });
+    expect(ok.code).toBe(0);
+    const printed = JSON.parse(ok.out) as { requestCommand: string; resolveCommand: string };
+    expect(printed.requestCommand).toContain("--project-id 'alpha'");
+    expect(printed.requestCommand).toContain("--policy-revision 'pol-1'");
+    expect(printed.resolveCommand).toContain("--project-id 'alpha'");
   });
 
   it('adopt takes --capability-grant too', async () => {

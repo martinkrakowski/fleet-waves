@@ -2104,6 +2104,44 @@ describe('Fleet CLI workflow', () => {
       expect(registered.code).toBe(0);
       expect(jsonOf(registered)).toMatchObject({ outcome: 'registered' });
 
+      // A profile that carries a capability is registered by a runtime that pins
+      // the owner key, under a signed grant, in the same state directory; the
+      // environment-composed runtime then reads the stored capability back.
+      const pinnedRuntime = createFleetCliRuntime({ stateDir: envStateDir, ownerPublicKey: testOwnerPublicKey });
+      const pinnedCli = async (argv: readonly string[]): Promise<Invocation> => {
+        const out: string[] = [];
+        const err: string[] = [];
+        const io: CliIo = { stdout: (text) => void out.push(text), stderr: (text) => void err.push(text) };
+        const code = await runCli([...argv], io, pinnedRuntime);
+        return { code, text: out.join(''), stderr: err.join('') };
+      };
+      const grantedCapabilities = { 'scoped-worktree': true };
+      const grantId = await grantWorkflowCapabilities(pinnedCli, envStateDir, 'proj-env-cap', grantedCapabilities);
+      const grantedRegistration = await pinnedCli([
+        'coordination',
+        'register-profile',
+        '--json',
+        jsonArg({
+          projectId: 'proj-env-cap',
+          displayName: 'Env Capability Project',
+          repository: 'github.com/org/repo',
+          designatedDispatcherHost: 'host-1',
+          policyRevision: POLICY_REVISION,
+          maxConcurrentLanes: 1,
+          runnerCapabilities: grantedCapabilities,
+          capabilityGrantId: grantId,
+        }),
+      ]);
+      expect(grantedRegistration.code, grantedRegistration.stderr).toBe(0);
+      const capabilityRead = await bareCli([
+        'coordination',
+        'capabilities',
+        '--json',
+        jsonArg({ projectId: 'proj-env-cap', requiredCapabilities: ['scoped-worktree'] }),
+      ]);
+      expect(capabilityRead.code).toBe(0);
+      expect(jsonOf(capabilityRead)).toMatchObject({ outcome: 'inspected', missingRequirements: [] });
+
       // A second fresh runtime reads the profile back from the same directory.
       const inspected = await bareCli([
         'coordination',
