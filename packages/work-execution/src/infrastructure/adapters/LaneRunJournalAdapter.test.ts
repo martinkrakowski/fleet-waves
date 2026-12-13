@@ -22,8 +22,13 @@ import type {
 import type { LaneRunStopKeyMode } from '../../domain/lane-run-keys.js';
 import { LANE_RUN_KEY_ATTEMPT_RULE, LANE_RUN_KEY_HEAD_RULE } from '../../domain/lane-run-records.js';
 import type { LaneRunKeyStep } from '../../domain/lane-run-records.js';
-import { StateFileUnreadableError } from './file-store.js';
-import { LaneRunJournalAdapter, resetRunJournalReadCache } from './LaneRunJournalAdapter.adapter.js';
+import { FileLockTimeoutError, StateFileUnreadableError, withFileLock } from './file-store.js';
+import {
+  LaneRunJournalAdapter,
+  RUN_JOURNAL_DEFAULT_LOCK_WAIT_MS,
+  RUN_JOURNAL_LOCK_WAIT_MS,
+  resetRunJournalReadCache,
+} from './LaneRunJournalAdapter.adapter.js';
 import { ConductorDriverLeaseAdapter } from './ConductorDriverLeaseAdapter.adapter.js';
 import type { FenceRefusal, FenceToken } from '../../domain/fence-token.js';
 import type { FenceVerifier } from './LaneRunJournalAdapter.adapter.js';
@@ -1052,4 +1057,76 @@ describe('LaneRunJournalAdapter fence (FT2)', () => {
 // STATUSCOST1b: no retained run-journal parse outlives a test that writes the file directly.
 afterEach(() => {
   resetRunJournalReadCache();
+});
+
+describe('LaneRunJournalAdapter append lock wait (CB3)', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-lane-run-journal-lock-'));
+  });
+
+  afterEach(async () => {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  const holdLock = (ms: number): Promise<void> =>
+    withFileLock(path.join(tempDir, 'run-journal.json.lock'), () => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+
+  it('regression guard: a writer waits out a held lock while status-style reads run, and still appends', async () => {
+    const writer = new LaneRunJournalAdapter({ stateDir: tempDir });
+    const reader = new LaneRunJournalAdapter({ stateDir: tempDir, readOnly: true });
+    const held = holdLock(400);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const reads: Array<Promise<readonly LaneRunJournalEntryRecord[]>> = [];
+    for (let i = 0; i < 5; i += 1) {
+      reads.push(reader.listAll());
+    }
+    const appended = writer.append(conductEntry());
+    // Reads never queue behind the lock: they settle while the holder still holds it.
+    let holderReleased = false;
+    void held.then(() => {
+      holderReleased = true;
+    });
+    await expect(Promise.all(reads)).resolves.toHaveLength(5);
+    expect(holderReleased).toBe(false);
+    await expect(appended).resolves.toMatchObject({ outcome: 'appended' });
+    await held;
+    expect(await writer.listAll()).toHaveLength(1);
+  });
+
+  it('an append refuses with FileLockTimeoutError once its wait budget is spent, leaving the journal unchanged', async () => {
+    const writer = new LaneRunJournalAdapter({ stateDir: tempDir, lockTimeoutMs: 50 });
+    const held = holdLock(400);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await expect(writer.append(conductEntry())).rejects.toBeInstanceOf(FileLockTimeoutError);
+    await held;
+    expect(await new LaneRunJournalAdapter({ stateDir: tempDir }).listAll()).toHaveLength(0);
+  });
+
+  it('a fenced append honours the same wait budget and refuses with FileLockTimeoutError', async () => {
+    const verify = vi.fn(async () => null);
+    const writer = new LaneRunJournalAdapter({ stateDir: tempDir, lockTimeoutMs: 50, verifyFence: verify });
+    const held = holdLock(400);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await expect(writer.append(stepIntent('dispatch'), { holderId: 'holder-a', fence: 3 })).rejects.toBeInstanceOf(
+      FileLockTimeoutError,
+    );
+    // The fence is only checked under the lock, which was never taken.
+    expect(verify).not.toHaveBeenCalled();
+    await held;
+    const patient = new LaneRunJournalAdapter({ stateDir: tempDir, lockTimeoutMs: 5_000, verifyFence: verify });
+    const second = holdLock(200);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await expect(patient.append(stepIntent('dispatch'), { holderId: 'holder-a', fence: 3 })).resolves.toMatchObject({
+      outcome: 'appended',
+    });
+    await second;
+  });
+
+  it('keeps the 10 s default and exposes the 60 s driver budget', () => {
+    expect(new LaneRunJournalAdapter({ stateDir: tempDir }).appendLockWaitMs).toBe(RUN_JOURNAL_DEFAULT_LOCK_WAIT_MS);
+    expect(RUN_JOURNAL_DEFAULT_LOCK_WAIT_MS).toBe(10_000);
+    expect(new LaneRunJournalAdapter({ stateDir: tempDir, lockTimeoutMs: RUN_JOURNAL_LOCK_WAIT_MS }).appendLockWaitMs).toBe(60_000);
+  });
 });
