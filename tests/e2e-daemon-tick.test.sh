@@ -2,7 +2,7 @@
 # End-to-end tests of the daemon tick over a fake `gh` (lane DT14, daemon-tick
 # plan §4.3). Run it as `sh tests/e2e-daemon-tick.test.sh` after `yarn build`.
 #
-# Coverage of `MERGE_PARK_REASONS` is 12 of 12, split by what is reachable today:
+# Coverage of `MERGE_PARK_REASONS` is 13 of 13, split by what is reachable today:
 #   - through `daemon tick` + tests/e2e/fake-gh.sh (real CLI composition, real
 #     merge pass, real queue/journal/status files): `checks`, `threads`,
 #     `forge-error`, `update-refused` and `owner-merge`. A DIRTY pull
@@ -13,7 +13,7 @@
 #     still defers `macos-verify`, `veto`, premerge carry and disjointness to
 #     DT9b/KS5 and always reports `premergeCarry: unknown` and
 #     `disjointness: not-applicable`): `conflict`, `premerge`, `macos`,
-#     `update-churn`, `disjointness`, `veto-hold`, `policy-unreadable`, plus
+#     `update-churn`, `disjointness`, `veto-hold`, `policy-unreadable`, `carry-evidence-timeout`, plus
 #     `veto.mode: shadow` (`would-hold`).
 # The tick tests also cover the forge-unreachable wake probe (§4.3(4)),
 # concurrent-tick lease contention, the §4.3(1) shadow `would-merge`
@@ -381,6 +381,8 @@ decision_case 'decider premerge: ineligible carry parks' "{\"entry\":{\"tier\":2
 decision_case 'decider premerge: eligible carry acts' "{\"entry\":{\"tier\":2,\"enqueuedBy\":\"update\",\"supersedes\":\"01ARZ3NDEKTSV4RRFFQ69G5FAW\"},\"policy\":{\"requiredContexts\":[\"gate\",\"premerge\"],\"premergePosterLogin\":\"poster-bot\"},\"facts\":{\"premergeCarry\":{\"status\":\"eligible\",\"receiptHeadOid\":\"$REPLAY_HEAD\"}}}" act premerge-carry
 expect 'decider premerge: the carry names the receipt head' "$(json_eval "$DECISION" d.receiptHeadOid)" "$REPLAY_HEAD"
 
+decision_case 'decider carry-evidence-timeout: an adopted carry unknown past the deadline parks' "{\"entry\":{\"tier\":2,\"enqueuedBy\":\"update\",\"supersedes\":\"01ARZ3NDEKTSV4RRFFQ69G5FAW\"},\"policy\":{\"requiredContexts\":[\"gate\",\"premerge\"],\"premergePosterLogin\":\"poster-bot\"},\"facts\":{\"premergeCarry\":{\"status\":\"unknown\"},\"adopted\":true,\"carryWaitingSinceIso\":\"2000-01-01T00:00:00.000Z\"}}" park carry-evidence-timeout carry-evidence-timeout
+
 decision_case 'decider macos: failed verification parks' "{\"entry\":{$READY_ENTRY},\"policy\":{\"macosProcedure\":\"gate\"},\"facts\":{\"macosVerification\":{\"status\":\"failed\"}}}" park macos macos
 expect 'decider macos: parks with backoff' "$(json_eval "$DECISION" d.backoff)/$(json_eval "$DECISION" d.nextAttempt)" true/1
 
@@ -441,7 +443,7 @@ for reason in $reasons; do
     *) bad "MERGE_PARK_REASONS: $reason has no test" ;;
   esac
 done
-expect 'MERGE_PARK_REASONS: the list still has 12 codes' "$count" 12
+expect 'MERGE_PARK_REASONS: the list still has 13 codes' "$count" 13
 
 if [ "$fails" -eq 0 ]; then
   echo 'e2e-daemon-tick: all tests passed'
