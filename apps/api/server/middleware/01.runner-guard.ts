@@ -145,6 +145,11 @@ export default defineEventHandler(async (event) => {
   if (pathClass === "unknown") {
     return refuse(event, 404);
   }
+  // Unmounted unless configured: without the credential port (and, for jobs, the verifier) nothing under
+  // /runner answers anything but a fixed 404, before any transport, limiter or credential work.
+  if (getRunnerCredentialPort() === null || (pathClass === "job" && getJobTokenVerifierPort() === null)) {
+    return refuse(event, 404);
+  }
   const origin = getRequestHeader(event, "origin");
   if (typeof origin === "string" ? origin.trim().length > 0 : origin !== undefined) {
     return refuse(event, 403);

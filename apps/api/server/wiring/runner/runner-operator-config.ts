@@ -4,6 +4,7 @@
 import { isIP } from "node:net";
 
 import { createDigestFileCredentialPort, readRunnerDigestFile } from "./runner-digest-file.js";
+import { createJobTokenVerifier } from "./runner-job-verifier.js";
 import { configureJobTokenVerifierPort, configureRunnerCredentialPort } from "./runner-credentials.js";
 import { RUNNER_MAX_TRUSTED_PROXIES, configureTrustedTlsProxies } from "./runner-limits.js";
 
@@ -135,7 +136,7 @@ function reset(): void {
 
 /**
  * The one startup entry for runner operator configuration. Any refusal leaves proxies and the
- * credential port unset. The job-token verifier is never configured here.
+ * credential port unset. The job-token verifier is configured only together with the digest file port.
  */
 export function configureRunnerFromEnv(env: Record<string, string | undefined>): RunnerConfigResult {
   reset();
@@ -163,6 +164,7 @@ export function configureRunnerFromEnv(env: Record<string, string | undefined>):
   }
   if (digestPath !== undefined && digestPath !== "") {
     configureRunnerCredentialPort(createDigestFileCredentialPort(digestPath));
+    configureJobTokenVerifierPort(createJobTokenVerifier());
   }
   return { ok: true };
 }
