@@ -201,6 +201,7 @@ import {
   type TelemetryDispositionAdapter,
   type TelemetryResourceInput,
   type RunTelemetryMarkPort,
+  type RunTelemetryPort,
   type HostAudibleAlertPort,
   type CutoverJournalPort,
   type DetachedGateJobsOptions,
@@ -218,6 +219,8 @@ import {
   InspectAcceptanceEvidenceUseCase,
   InspectHeadCiStateUseCase,
   OpenEvidenceAssessmentUseCase,
+  type ApiReviewGenerate,
+  type ApiReviewTelemetryEvent,
   type OcmReviewTransportSpawn,
   OwnerDecisionAdapter,
   RecordFindingDispositionUseCase,
@@ -382,6 +385,10 @@ export interface FleetCliRuntimeOptions {
   readonly adviceReadKey?: (path: string) => Promise<string>;
   /** Spy transport for the review subprocess (tests only); production runs ocm-run. */
   readonly reviewSpawn?: OcmReviewTransportSpawn;
+  /** The api review provider call (tests only); production binds the AI SDK. */
+  readonly reviewApiGenerate?: ApiReviewGenerate;
+  /** The run-telemetry sender (tests only); production builds the OTLP adapter. */
+  readonly telemetryPort?: RunTelemetryPort;
   /**
    * Gate used by auto-merge and the conductor (tests only); production
    * composes the gate predicates.
@@ -1615,6 +1622,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
 
   const { knowledge } = composeKnowledge({ stateDir, options });
 
+  const reviewTelemetryRef: { onApiReviewTelemetry?: (event: ApiReviewTelemetryEvent) => unknown } = {};
   const {
     evidence,
     reviewLocatorRef,
@@ -1625,6 +1633,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     ownerDecision,
     attemptOwnerDecision,
   } = composeEvidence({
+    reviewTelemetryRef,
     stateDir,
     roleExecutors,
     options,
@@ -1909,7 +1918,9 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     stateDir,
     policy: resolveTelemetryPolicy(options?.installation?.policy),
     env: process.env,
+    ...(options?.telemetryPort !== undefined ? { telemetryPort: options.telemetryPort } : {}),
   });
+  reviewTelemetryRef.onApiReviewTelemetry = telemetry.recordApiReviewSpan;
 
   // KF-35: the driver's runner tunnel, aimed at the same target the runner
   // dispatches to: the installation's selected lane-runner host for v2, else the
