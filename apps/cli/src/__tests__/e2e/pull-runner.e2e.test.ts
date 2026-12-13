@@ -375,9 +375,9 @@ describe.skipIf(!ENABLED)('pull runner loopback', () => {
       const server = new RunnerServer(pullCredential, new Map([['job-1', newToken()]]), (pull) =>
         pull === 1 ? { status: 200, body: lines([grant({ jobToken: newToken() }), jobFrame()]) } : undefined,
       );
-      await runAgent(server);
-      // The exit code is deliberately not asserted: the loop stops at --max-jobs once the job has ended, and a
-      // later refusal of the outcome post is not reported back to it (a known gap, tracked outside this test).
+      const result = await runAgent(server);
+      // The loop stops at --max-jobs once the job has ended; the refusal of the outcome post that follows exits 3.
+      expect(result.code).toBe(3);
       const posts = server.records.filter((record) => record.kind === 'post');
       expect(posts.length).toBeGreaterThan(0);
       expect(posts.every((record) => record.status === 401)).toBe(true);
