@@ -1661,6 +1661,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       timeoutMs: options.timeoutMs,
       argv,
       maxOutputBytes: options.maxBufferBytes,
+      ...(known === undefined ? { verbStart: { worktree: worktreePath, command: role } } : {}),
     };
     let polled = known !== undefined
       ? await this.pollKnownOnce(detached, known)

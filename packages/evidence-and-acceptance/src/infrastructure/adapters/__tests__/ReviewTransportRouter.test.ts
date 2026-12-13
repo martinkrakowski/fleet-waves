@@ -1,9 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { RunIndependentReviewRequest } from '../../../application/ports/out/IndependentReviewPort.out-port.js';
 import type { CliReviewSpawn } from '../CliReviewTransport.adapter.js';
 import { IndependentReviewAdapter } from '../IndependentReviewAdapter.adapter.js';
-import type { ApiReviewGenerate } from '../ApiReviewTransport.adapter.js';
+import type { ApiReviewGenerate, ApiReviewTelemetryEvent } from '../ApiReviewTransport.adapter.js';
 import { ReviewTransportError, type OcmReviewTransportSpawn } from '../OcmReviewTransport.adapter.js';
 import {
   createReviewTransportRouter,
@@ -1137,6 +1137,401 @@ describe('ReviewTransportRouter', () => {
       );
       expect(failure).toBeInstanceOf(ReviewTransportError);
       expect((failure as ReviewTransportError).code).toBe('seat-variant-unsupported');
+    });
+  });
+
+  describe('api-first routing for an opted-in opencode seat (APIRV1b)', () => {
+    const OPTED_SEAT: ReviewTransportSeat = {
+      id: 'reviewer-opted',
+      tool: 'opencode',
+      model: 'example-provider/review-1',
+      reviewApiModel: 'example-vendor/review-1',
+      roles: ['reviewer'],
+    };
+    const OPTED_CHAINS: ReviewTransportChains = { reviewer: [{ seatId: 'reviewer-opted' }] };
+    const OPTED_REQUEST: RunIndependentReviewRequest = { ...BASE_REQUEST, reviewerModel: OPTED_SEAT.model };
+    const BUDGET_MS = 600_000;
+    const API_ERRORS: ReadonlyArray<readonly [string, unknown]> = [
+      ['timeout', { name: 'TimeoutError' }],
+      ['seat-busy', { statusCode: 429 }],
+      ['transport-failed', { statusCode: 402 }],
+      ['transport', new Error('unreachable')],
+    ];
+    const DIFF = 'diff --git a/a.txt b/a.txt\n-old\n+new\n';
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    function location(readHead?: () => Promise<string | null>): ReviewLocation {
+      return {
+        ...fixtureLocation({ kind: 'installation', remotePort: 46000, remoteHost: '' }, OPTED_REQUEST.candidateHeadSha),
+        readDiff: async () => DIFF,
+        ...(readHead !== undefined ? { readHead } : {}),
+      };
+    }
+
+    function harness(
+      generate: ApiReviewGenerate,
+      overrides: Partial<Parameters<typeof createReviewTransportRouter>[0]> = {},
+      seat: ReviewTransportSeat = OPTED_SEAT,
+    ) {
+      const spawns: Array<readonly string[]> = [];
+      const generated: string[] = [];
+      const router = createReviewTransportRouter({
+        seats: [seat],
+        chains: OPTED_CHAINS,
+        locate: async () => location(),
+        ocmRunBin: '/bundled/bin/ocm-run',
+        ocmSpawn: async (_file, args) => {
+          spawns.push(args);
+          return { exitCode: 0, stdout: PASS_FIXTURE, stderr: '' };
+        },
+        apiBaseURL: 'http://127.0.0.1:9',
+        apiSchemaEnforcement: 'json-object',
+        apiGenerate: async (input) => {
+          generated.push(input.prompt);
+          return generate(input);
+        },
+        timeoutMs: BUDGET_MS,
+        ...overrides,
+      });
+      return { router, spawns, generated };
+    }
+
+    const passes: ApiReviewGenerate = async () => ({ object: { result: 'pass', findings: [] } });
+
+    it('an opted-in seat calls api once and never spawns opencode', async () => {
+      const { router, spawns, generated } = harness(passes);
+      const result = await router(OPTED_REQUEST);
+      expect(generated).toHaveLength(1);
+      expect(spawns).toHaveLength(0);
+      expect(result.transport).toBe('api');
+      expect('fallbackFrom' in result).toBe(false);
+    });
+
+    it('the api call is bound to the reviewApiModel, not the seat model', async () => {
+      const models: string[] = [];
+      const { router } = harness(
+        async () => ({ object: { result: 'pass', findings: [] }, usage: { inputTokens: 1, outputTokens: 1 } }),
+        {
+          onApiUsage: (event) => {
+            models.push(event.model);
+          },
+        },
+      );
+      await router(OPTED_REQUEST);
+      expect(models).toEqual(['example-vendor/review-1']);
+    });
+
+    it('a seat without reviewApiModel never calls api, even for an openrouter model id', async () => {
+      const seat: ReviewTransportSeat = { ...OPTED_SEAT, model: 'openrouter/example-vendor/review-1' };
+      delete (seat as { reviewApiModel?: string }).reviewApiModel;
+      const { router, spawns, generated } = harness(passes, {}, seat);
+      const result = await router({ ...OPTED_REQUEST, reviewerModel: seat.model });
+      expect(generated).toHaveLength(0);
+      expect(spawns.length).toBeGreaterThan(0);
+      expect(result.transport).toBe('opencode');
+      expect('fallbackFrom' in result).toBe(false);
+    });
+
+    it('a reviewApiModel of another family stays on opencode with no api call and no fallback stamp', async () => {
+      const seat: ReviewTransportSeat = { ...OPTED_SEAT, reviewApiModel: 'example-vendor/other-family-9' };
+      const { router, spawns, generated } = harness(passes, {}, seat);
+      const result = await router(OPTED_REQUEST);
+      expect(generated).toHaveLength(0);
+      expect(spawns.length).toBeGreaterThan(0);
+      expect(result.transport).toBe('opencode');
+      expect('fallbackFrom' in result).toBe(false);
+      expect('fallbackCode' in result).toBe(false);
+    });
+
+    it('a reviewApiModel with an empty family stays on opencode with no api call and no fallback stamp', async () => {
+      const seat: ReviewTransportSeat = { ...OPTED_SEAT, reviewApiModel: 'openai/4o-mini' };
+      const { router, spawns, generated } = harness(passes, {}, seat);
+      const result = await router(OPTED_REQUEST);
+      expect(generated).toHaveLength(0);
+      expect(spawns.length).toBeGreaterThan(0);
+      expect(result.transport).toBe('opencode');
+      expect('fallbackFrom' in result).toBe(false);
+    });
+
+    it('a brief-verify review goes straight to opencode with no api call and no fallback stamp', async () => {
+      const { router, spawns, generated } = harness(passes, {
+        locate: async () => ({ ...location(), baseCommit: OPTED_REQUEST.candidateHeadSha }),
+      });
+      const result = await router({
+        ...OPTED_REQUEST,
+        kind: 'brief-verify',
+        briefText: 'A brief.',
+      } as RunIndependentReviewRequest);
+      expect(generated).toHaveLength(0);
+      expect(spawns.length).toBeGreaterThan(0);
+      expect(result.transport).toBe('opencode');
+      expect('fallbackFrom' in result).toBe(false);
+      expect('fallbackCode' in result).toBe(false);
+    });
+
+    it('a seat whose own model has an empty family never takes the api path', async () => {
+      const seat: ReviewTransportSeat = { ...OPTED_SEAT, model: 'openai/4o-mini', reviewApiModel: 'example-vendor/review-1' };
+      const { router, spawns, generated } = harness(passes, {}, seat);
+      const result = await router({ ...OPTED_REQUEST, reviewerModel: seat.model });
+      expect(generated).toHaveLength(0);
+      expect(spawns.length).toBeGreaterThan(0);
+      expect(result.transport).toBe('opencode');
+      expect('fallbackFrom' in result).toBe(false);
+    });
+
+    it('an unknown review kind goes straight to opencode with no api call and no fallback stamp', async () => {
+      const { router, spawns, generated } = harness(passes);
+      const result = await router({
+        ...OPTED_REQUEST,
+        kind: 'security-review',
+      } as unknown as RunIndependentReviewRequest).catch((error: unknown) => error);
+      expect(generated).toHaveLength(0);
+      expect(result).not.toHaveProperty('fallbackFrom');
+      expect(result).not.toHaveProperty('fallbackCode');
+      expect(spawns.length + (result instanceof Error ? 1 : 0)).toBeGreaterThan(0);
+    });
+
+    it('a reviewApiModel that is empty or over the length cap refuses the seat', async () => {
+      for (const reviewApiModel of ['', '   ', 'x'.repeat(257)]) {
+        const { router, generated } = harness(passes, {}, { ...OPTED_SEAT, reviewApiModel });
+        await expect(router(OPTED_REQUEST)).rejects.toMatchObject({ code: 'seat-none' });
+        expect(generated).toHaveLength(0);
+      }
+    });
+
+    it('a seat with a variant stays on opencode', async () => {
+      const { router, generated } = harness(passes, {}, { ...OPTED_SEAT, variant: 'low' });
+      const result = await router(OPTED_REQUEST);
+      expect(generated).toHaveLength(0);
+      expect(result.transport).toBe('opencode');
+    });
+
+    it('missing api settings or a config problem keep the seat on opencode without a fallback stamp', async () => {
+      for (const overrides of [
+        { apiBaseURL: undefined },
+        { apiSchemaEnforcement: undefined },
+        { apiConfigProblemCode: 'schema-not-allowed' as const },
+      ]) {
+        const { router, generated } = harness(passes, overrides);
+        const result = await router(OPTED_REQUEST);
+        expect(generated).toHaveLength(0);
+        expect(result.transport).toBe('opencode');
+        expect('fallbackFrom' in result).toBe(false);
+      }
+    });
+
+    it('an api fail verdict is returned and opencode is never spawned', async () => {
+      const failing: ApiReviewGenerate = async () => ({
+        object: { result: 'fail', findings: [{ severity: 'major', summary: 'broken', filePath: 'a.txt', line: 1 }] },
+      });
+      const { router, spawns } = harness(failing);
+      const result = await router(OPTED_REQUEST);
+      expect(result.result).toBe('fail');
+      expect(result.transport).toBe('api');
+      expect(spawns).toHaveLength(0);
+    });
+
+    it('an api fail with no findings (unknown no-findings-on-fail) is returned and never retried', async () => {
+      const { router, spawns } = harness(async () => ({ object: { result: 'fail', findings: [] } }));
+      const result = await router(OPTED_REQUEST);
+      expect(result.result).toBe('unknown');
+      expect(result.unknownReason).toBe('no-findings-on-fail');
+      expect(result.transport).toBe('api');
+      expect(spawns).toHaveLength(0);
+    });
+
+    for (const [code, failure] of API_ERRORS) {
+      it(`an api '${code}' failure falls back once to opencode and stamps the code`, async () => {
+        const { router, spawns, generated } = harness(async () => {
+          throw failure;
+        });
+        const result = await router(OPTED_REQUEST);
+        expect(generated).toHaveLength(1);
+        expect(spawns.filter((args) => !args.includes('--wait'))).toHaveLength(1);
+        expect(result.result).toBe('pass');
+        expect(result.transport).toBe('opencode');
+        expect(result.fallbackFrom).toBe('api');
+        expect(result.fallbackCode).toBe(code);
+      });
+    }
+
+    it('a non-transport error from api rethrows and spawns nothing', async () => {
+      const spawns: Array<readonly string[]> = [];
+      const router = createReviewTransportRouter({
+        seats: [OPTED_SEAT],
+        chains: OPTED_CHAINS,
+        locate: async () => {
+          // Only the first head read throws, so a wrongly retried opencode run would succeed.
+          let reads = 0;
+          return location(async () => {
+            reads += 1;
+            if (reads === 1) {
+              throw new TypeError('head read exploded');
+            }
+            return OPTED_REQUEST.candidateHeadSha;
+          });
+        },
+        ocmRunBin: '/bundled/bin/ocm-run',
+        ocmSpawn: async (_file, args) => {
+          spawns.push(args);
+          return { exitCode: 0, stdout: PASS_FIXTURE, stderr: '' };
+        },
+        apiBaseURL: 'http://127.0.0.1:9',
+        apiSchemaEnforcement: 'json-object',
+        apiGenerate: passes,
+      });
+      await expect(router(OPTED_REQUEST)).rejects.toBeInstanceOf(TypeError);
+      expect(spawns).toHaveLength(0);
+    });
+
+    it('when the fallback opencode also fails the router throws', async () => {
+      const { router } = harness(
+        async () => {
+          throw { statusCode: 429 };
+        },
+        { ocmSpawn: async () => ({ exitCode: 1, stdout: '', stderr: 'boom' }) },
+      );
+      await expect(router(OPTED_REQUEST)).rejects.toBeInstanceOf(ReviewTransportError);
+    });
+
+    it('api receives half the budget and the fallback receives only the remaining time', async () => {
+      let now = 1_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => now);
+      const apiTimeouts: number[] = [];
+      vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
+        apiTimeouts.push(ms);
+        return new AbortController().signal;
+      });
+      const ocmTimeouts: Array<number | undefined> = [];
+      const { router } = harness(
+        async () => {
+          now += 100_000;
+          throw { statusCode: 429 };
+        },
+        {
+          ocmSpawn: async (_file, _args, _env, spawnOptions) => {
+            ocmTimeouts.push(spawnOptions?.timeoutMs);
+            return { exitCode: 0, stdout: PASS_FIXTURE, stderr: '' };
+          },
+        },
+      );
+      await router(OPTED_REQUEST);
+      expect(apiTimeouts[0]).toBe(BUDGET_MS / 2);
+      expect(ocmTimeouts.length).toBeGreaterThan(0);
+      for (const timeout of ocmTimeouts) {
+        expect(timeout).toBeLessThanOrEqual(BUDGET_MS - 100_000);
+      }
+    });
+
+    it('an exhausted budget throws timeout and spawns nothing', async () => {
+      let now = 1_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => now);
+      const { router, spawns } = harness(async () => {
+        now += BUDGET_MS + 1;
+        throw { statusCode: 429 };
+      });
+      await expect(router(OPTED_REQUEST)).rejects.toMatchObject({ code: 'timeout' });
+      expect(spawns).toHaveLength(0);
+    });
+
+    it('a moved head ends in a throw with no receipt: the api refusal falls back and opencode refuses too', async () => {
+      const spawns: Array<readonly string[]> = [];
+      const router = createReviewTransportRouter({
+        seats: [OPTED_SEAT],
+        chains: OPTED_CHAINS,
+        locate: async () => location(async () => 'moved-head-sha'),
+        ocmRunBin: '/bundled/bin/ocm-run',
+        ocmSpawn: async (_file, args) => {
+          spawns.push(args);
+          return { exitCode: 0, stdout: PASS_FIXTURE, stderr: '' };
+        },
+        apiBaseURL: 'http://127.0.0.1:9',
+        apiSchemaEnforcement: 'json-object',
+        apiGenerate: passes,
+      });
+      await expect(router(OPTED_REQUEST)).rejects.toBeInstanceOf(ReviewTransportError);
+      expect(spawns).toHaveLength(0);
+    });
+  });
+
+  describe('api review telemetry through the router (APIRV3c)', () => {
+    const SEAT: ReviewTransportSeat = {
+      id: 'reviewer-tel',
+      tool: 'opencode',
+      model: 'example-provider/review-1',
+      reviewApiModel: 'example-vendor/review-1',
+      roles: ['reviewer'],
+    };
+    const CHAINS: ReviewTransportChains = { reviewer: [{ seatId: 'reviewer-tel' }] };
+    const REQ: RunIndependentReviewRequest = { ...BASE_REQUEST, reviewerModel: SEAT.model };
+
+    function build(
+      seat: ReviewTransportSeat,
+      generate: ApiReviewGenerate,
+      events: ApiReviewTelemetryEvent[] | null,
+    ) {
+      return createReviewTransportRouter({
+        seats: [seat],
+        chains: CHAINS,
+        locate: async () => ({
+          ...fixtureLocation({ kind: 'installation', remotePort: 46000, remoteHost: '' }, REQ.candidateHeadSha),
+          readDiff: async () => 'diff --git a/a.txt b/a.txt\n-old\n+new\n',
+        }),
+        ocmRunBin: '/bundled/bin/ocm-run',
+        ocmSpawn: async () => ({ exitCode: 0, stdout: PASS_FIXTURE, stderr: '' }),
+        apiBaseURL: 'http://127.0.0.1:9',
+        apiSchemaEnforcement: 'json-object',
+        apiGenerate: generate,
+        timeoutMs: 600_000,
+        ...(events !== null ? { onApiReviewTelemetry: (event: ApiReviewTelemetryEvent) => void events.push(event) } : {}),
+      });
+    }
+    const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20));
+
+    it('forwards the attempt, the api model and the review kind for an api call', async () => {
+      const events: ApiReviewTelemetryEvent[] = [];
+      const router = build(SEAT, async () => ({ object: { result: 'pass', findings: [] } }), events);
+      await router({ ...REQ, kind: 'code-review' });
+      await settle();
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        attemptId: REQ.attemptId, model: 'example-vendor/review-1', kind: 'code-review', outcome: 'ok', result: 'pass',
+      });
+    });
+
+    it('an api failure then an opencode fallback emits exactly one api event and leaves the verdict unchanged', async () => {
+      for (const [failure, outcome] of [
+        [{ name: 'TimeoutError' }, 'timeout'],
+        [new Error('unreachable'), 'error'],
+      ] as const) {
+        const events: ApiReviewTelemetryEvent[] = [];
+        const failing: ApiReviewGenerate = async () => {
+          throw failure;
+        };
+        const withHook = await build(SEAT, failing, events)(REQ);
+        const withoutHook = await build(SEAT, failing, null)(REQ);
+        await settle();
+        expect(events).toHaveLength(1);
+        expect(events[0]!.outcome).toBe(outcome);
+        expect(withHook.transport).toBe('opencode');
+        expect(withHook.fallbackFrom).toBe('api');
+        const strip = (r: typeof withHook) => ({ ...r, completedAtIso: 'x' });
+        expect(strip(withHook)).toEqual(strip(withoutHook));
+      }
+    });
+
+    it('an opencode seat that is not opted in emits nothing', async () => {
+      const events: ApiReviewTelemetryEvent[] = [];
+      const seat: ReviewTransportSeat = { ...SEAT };
+      delete (seat as { reviewApiModel?: string }).reviewApiModel;
+      const generate = vi.fn<ApiReviewGenerate>(async () => ({ object: { result: 'pass', findings: [] } }));
+      await build(seat, generate, events)(REQ);
+      await settle();
+      expect(generate).not.toHaveBeenCalled();
+      expect(events).toEqual([]);
     });
   });
 });

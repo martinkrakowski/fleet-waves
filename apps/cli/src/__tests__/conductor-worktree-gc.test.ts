@@ -3,7 +3,9 @@
 // case's and are pinned in conductor-reap.test.ts; here the sweep's wiring,
 // bounds, dry run, idempotence and the gate are pinned over fake ports.
 import { EventEmitter } from 'node:events';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,7 +19,7 @@ import { types } from 'node:util';
 import { readSweepHaltStatus } from '@fleet/work-execution';
 
 import { conductorCommand, maybeSweepWorktrees } from '../conductor.js';
-import { lockHostTag, withFileLock } from '../file-store.js';
+import { FileLockTimeoutError, lockHostTag, withFileLock } from '../file-store.js';
 import {
   ORPHAN_SWEEP_HOST_NAMES,
   WORKTREE_GC_ALERT_AGE_MS,
@@ -34,7 +36,7 @@ import {
   reaperPolicyForSweep,
   sweepWorktrees,
 } from '../conductor-worktree-gc.js';
-import { WORKTREE_GC_MAX_MEMO_ENTRIES, WORKTREE_GC_STATE_FILE, fileWorktreeGcScheduleStore, reclaimDeadLock, WorktreeGcStateUnreadableError } from '../conductor-worktree-gc-state.js';
+import { WORKTREE_GC_MAX_MEMO_ENTRIES, WORKTREE_GC_STATE_FILE, fileWorktreeGcScheduleStore, WorktreeGcStateUnreadableError } from '../conductor-worktree-gc-state.js';
 
 const NOW = '2026-12-01T00:00:00.000Z';
 
@@ -79,6 +81,7 @@ function fakeRuntime(opts: {
   reap?: ReturnType<typeof vi.fn>;
   zombies?: ReturnType<typeof vi.fn>;
   gateSweep?: ReturnType<typeof vi.fn>;
+  release?: ReturnType<typeof vi.fn>;
   halt?: unknown;
   killallHalt?: unknown;
 }): FleetCliRuntime {
@@ -88,6 +91,7 @@ function fakeRuntime(opts: {
       killallHalt: 'killallHalt' in opts ? opts.killallHalt : { read: vi.fn(async () => ({ state: 'clear' })) },
       reapLaneWorktrees: { reapLaneWorktrees: opts.reap ?? vi.fn(async () => reaped([])) },
       sweepGateJobs: { sweep: opts.gateSweep ?? vi.fn(async () => swept()) },
+      ...(opts.release === undefined ? {} : { releaseParkedWorktrees: { releaseParkedWorktrees: opts.release } }),
       reapZombies: {
         reapZombies:
           opts.zombies ??
@@ -111,6 +115,17 @@ function fakeRuntime(opts: {
     },
   } as unknown as FleetCliRuntime;
 }
+
+describe('sweepWorktrees never runs the parked-worktree release (GCPARK1d part 1)', () => {
+  it('leaves the release use case untouched on a live sweep and on a dry run, and adds nothing to the summary', async () => {
+    for (const dryRun of [false, true]) {
+      const release = vi.fn(async () => ({ outcome: 'completed', dryRun, released: [], refused: [], skipped: [] }));
+      const summary = await sweepWorktrees({ runtime: fakeRuntime({ release }), reaper: REAPER, nowIso: NOW, dryRun });
+      expect(release).not.toHaveBeenCalled();
+      expect(summary).not.toHaveProperty('parkedRelease');
+    }
+  });
+});
 
 describe('sweepWorktrees gate-job directories', () => {
   it('asks for the policy retention and the driver bound, and reports the counts', async () => {
@@ -935,66 +950,218 @@ describe('GC1: one claim across concurrent processes', () => {
     }
   });
 
-  it('writes through an unpredictable exclusive temp name and reclaims a lock whose holder is dead', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gc1-lock-'));
+  // The shared lock reads the boot id from /proc; the dead-holder paths are judged only on Linux.
+  const linuxOnly = process.platform !== 'linux';
+  const BOOT_ID_FILE = '/proc/sys/kernel/random/boot_id';
+
+  /** The pid of a child that has already exited and been reaped (retried once on reuse). */
+  function reapedPid(): number {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const pid = spawnSync(process.execPath, ['-e', '']).pid;
+      try {
+        process.kill(pid, 0);
+      } catch (error) {
+        if ((error as { code?: string }).code === 'ESRCH') {
+          return pid;
+        }
+      }
+    }
+    throw new Error('no reaped pid available');
+  }
+
+  /** A well-formed token of the current format. */
+  function jsonToken(opts: { pid: number; host?: string; bootId?: string; time?: number }): string {
+    return JSON.stringify({
+      pid: opts.pid,
+      nonce: randomBytes(8).toString('hex'),
+      time: opts.time ?? Date.now(),
+      host: opts.host ?? lockHostTag(),
+      bootId: opts.bootId ?? (existsSync(BOOT_ID_FILE) ? readFileSync(BOOT_ID_FILE, 'utf8').trim() : 'x'),
+    });
+  }
+
+  /** A token of the previous cli version: `<pid>-<16 hex>-<epoch ms>[-<host>]`. */
+  function legacyToken(pid: number, host?: string): string {
+    return `${pid}-${randomBytes(8).toString('hex')}-${Date.now()}${host !== undefined ? `-${host}` : ''}`;
+  }
+
+  function newStore(prefix: string) {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    const store = fileWorktreeGcScheduleStore(dir);
+    const lock = join(dir, `${WORKTREE_GC_STATE_FILE}.lock`);
+    return { dir, store, lock };
+  }
+
+  const decideRun = () => ({ next: { nextDueMs: 5, lastRunMs: 5, runningUntilMs: 0, ownerToken: '' }, result: 'ran' as const });
+
+  async function refusedWith(store: ReturnType<typeof newStore>['store']) {
+    return await store.update(decideRun).then(
+      () => null,
+      (error: unknown) => error,
+    );
+  }
+
+  /** The lock keeps its bytes, and no guard or takeover record appears. */
+  function expectUntouched(lock: string, bytes: string) {
+    expect(readFileSync(lock, 'utf8')).toBe(bytes);
+    expect(existsSync(`${lock}.takeover`)).toBe(false);
+    expect(existsSync(`${lock}.takeovers.jsonl`)).toBe(false);
+  }
+
+  it.skipIf(linuxOnly)('writes through an exclusive temp name and takes over a lock whose holder is dead', async () => {
+    const { dir, store, lock } = newStore('gc1-lock-');
     try {
-      const store = fileWorktreeGcScheduleStore(dir);
       store.save({ nextDueMs: 1, lastRunMs: 1, runningUntilMs: 0, ownerToken: '' });
-      const { readdirSync } = await import('node:fs');
       expect(readdirSync(dir).filter((name) => name.endsWith('.tmp'))).toEqual([]); // renamed away, none left behind
-      const lock = join(dir, `${WORKTREE_GC_STATE_FILE}.lock`);
-      writeFileSync(lock, `2147483646-deadbeef-1`); // no such pid
-      reclaimDeadLock(lock);
+      writeFileSync(lock, jsonToken({ pid: reapedPid() }));
+      expect(await store.update(decideRun)).toBe('ran');
+      expect(store.load()?.nextDueMs).toBe(5);
       expect(existsSync(lock)).toBe(false);
-      writeFileSync(lock, `${process.pid}-live-1`);
-      reclaimDeadLock(lock);
-      expect(existsSync(lock)).toBe(true); // a live holder is left alone
-      rmSync(lock);
-      expect(await new WorktreeGcGate(undefined, undefined, undefined, store).claim(10, false, 1, true)).toBeNull();
+      expect(existsSync(`${lock}.takeover`)).toBe(false);
+      const records = readFileSync(`${lock}.takeovers.jsonl`, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as { reason: string; format: string });
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({ reason: 'dead-pid', format: 'json' });
+      expect(readdirSync(dir).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+      expect(await new WorktreeGcGate(undefined, undefined, undefined, newStore('gc1-lock2-').store).claim(10, false, 1, true)).toBeNull();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it('judges only a holder on this host, and a token written now carries the host tag', async () => {
+  it.skipIf(linuxOnly)('takes over a dead holder written by the previous version with this host tag', async () => {
+    const { dir, store, lock } = newStore('gc1-legacy-');
+    try {
+      writeFileSync(lock, legacyToken(reapedPid(), lockHostTag()));
+      expect(await store.update(decideRun)).toBe('ran');
+      expect(existsSync(lock)).toBe(false);
+      const record = JSON.parse(readFileSync(`${lock}.takeovers.jsonl`, 'utf8').trim()) as { format: string };
+      expect(record.format).toBe('legacy-host');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(linuxOnly)('takes over a lock from an earlier boot even when its pid is alive', async () => {
+    const { dir, store, lock } = newStore('gc1-boot-');
+    try {
+      writeFileSync(lock, jsonToken({ pid: process.pid, bootId: 'a-different-boot' }));
+      expect(await store.update(decideRun)).toBe('ran');
+      const record = JSON.parse(readFileSync(`${lock}.takeovers.jsonl`, 'utf8').trim()) as { reason: string };
+      expect(record.reason).toBe('earlier-boot');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(linuxOnly)('refuses a live holder, another host, and unattributed, empty or junk locks, leaving the bytes alone', async () => {
+    const rows: Array<[string, string, string]> = [
+      ['live holder', jsonToken({ pid: process.pid }), 'live-holder'],
+      ['another host', jsonToken({ pid: reapedPid(), host: 'some.other.host' }), 'other-host'],
+      ['no host part', legacyToken(reapedPid()), 'unattributed-legacy'],
+      ['empty', '', 'empty-lock'],
+      ['junk', 'not-a-token', 'malformed-lock'],
+      ['a megabyte of junk', 'x'.repeat(1024 * 1024), 'malformed-lock'],
+    ];
+    for (const [label, bytes, reason] of rows) {
+      const { dir, store, lock } = newStore('gc1-refuse-');
+      try {
+        writeFileSync(lock, bytes);
+        const error = await refusedWith(store);
+        expect(error, label).toBeInstanceOf(FileLockTimeoutError);
+        expect((error as FileLockTimeoutError).reason, label).toBe(reason);
+        expectUntouched(lock, bytes);
+        expect(store.load(), label).toBeNull(); // fn never ran
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  }, 30_000);
+
+  it.skipIf(linuxOnly)('a token written now is JSON naming this process, this host and this boot, and is gone after the call', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gc1-host-'));
     try {
       const lock = join(dir, 'x.lock');
-      writeFileSync(lock, '2147483646-deadbeef-1-some.other.host');
-      reclaimDeadLock(lock);
-      expect(existsSync(lock)).toBe(true); // a dead-looking pid on another host is left alone
-      writeFileSync(lock, `2147483646-deadbeef-1-${lockHostTag()}`);
-      reclaimDeadLock(lock);
-      expect(existsSync(lock)).toBe(false); // the same host's dead holder is reclaimed
       let seen = '';
       await withFileLock(lock, () => { seen = readFileSync(lock, 'utf8'); });
-      expect(seen).toMatch(new RegExp(`^${process.pid}-[0-9a-f]{16}-\\d+-${lockHostTag().replace(/\./g, '\\.')}$`));
+      const token = JSON.parse(seen) as { pid: number; host: string; nonce: string; time: unknown; bootId: unknown };
+      expect(token.pid).toBe(process.pid);
+      expect(token.host).toBe(lockHostTag());
+      expect(token.nonce).toMatch(/^[0-9a-f]{16}$/);
+      expect(typeof token.time).toBe('number');
+      expect(typeof token.bootId === 'string' && token.bootId.length > 0).toBe(true);
       expect(existsSync(lock)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it('serializes reclaimers: a held guard blocks a reclaim, a crashed reclaimer guard is cleared, and the guard never outlives the call', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gc1-guard-'));
+  // Inverts the earlier guard test: a crashed contender's guard used to be cleared by the next
+  // contender; the shared lock reports an old guard and leaves it for the operator.
+  it.skipIf(linuxOnly)('a young takeover guard blocks a takeover and is never removed by the contender', async () => {
+    const { dir, store, lock } = newStore('gc1-young-');
     try {
-      const lock = join(dir, 'x.lock');
-      const guard = `${lock}.reclaim`;
-      writeFileSync(lock, '2147483646-deadbeef-1');
-      writeFileSync(guard, `${process.pid}-live-1`);
-      reclaimDeadLock(lock);
-      expect(existsSync(lock)).toBe(true); // another live reclaimer is at work: nothing is removed
-      expect(existsSync(guard)).toBe(true); // and its guard is not ours to remove
-      writeFileSync(guard, '2147483646-deadbeef-1'); // a crashed reclaimer's guard
-      reclaimDeadLock(lock);
-      expect(existsSync(lock)).toBe(false); // a crashed reclaimer's guard no longer blocks
-      expect(existsSync(guard)).toBe(false);
-      for (const holder of [`${process.pid}-live-1`, 'not-a-token']) {
-        writeFileSync(lock, holder);
-        reclaimDeadLock(lock);
-        expect(existsSync(lock)).toBe(true);
-        expect(existsSync(guard)).toBe(false);
-      }
+      const bytes = jsonToken({ pid: reapedPid() });
+      const guard = `${lock}.takeover`;
+      writeFileSync(lock, bytes);
+      writeFileSync(guard, `${process.pid}-live`);
+      const error = await refusedWith(store);
+      expect(error).toBeInstanceOf(FileLockTimeoutError);
+      expect((error as FileLockTimeoutError).reason).toBeUndefined(); // a young guard is no refusal
+      expect(readFileSync(lock, 'utf8')).toBe(bytes);
+      expect(readFileSync(guard, 'utf8')).toBe(`${process.pid}-live`);
+      expect(existsSync(`${lock}.takeovers.jsonl`)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(linuxOnly)('a stale takeover guard makes claim answer lock and leaves both files', async () => {
+    const { dir, store, lock } = newStore('gc1-stale-');
+    try {
+      const bytes = jsonToken({ pid: reapedPid() });
+      const guard = `${lock}.takeover`;
+      const guardBytes = `${reapedPid()}-${randomBytes(8).toString('hex')}`;
+      writeFileSync(lock, bytes);
+      writeFileSync(guard, guardBytes);
+      const old = new Date(Date.now() - 60_000);
+      utimesSync(guard, old, old);
+      const error = await refusedWith(store);
+      expect(error).toBeInstanceOf(FileLockTimeoutError);
+      expect((error as FileLockTimeoutError).reason).toBe('stale-takeover-guard');
+      expect(await new WorktreeGcGate(undefined, undefined, undefined, store).claim(10, false, 1, true)).toBe('lock');
+      expect(readFileSync(lock, 'utf8')).toBe(bytes);
+      expect(readFileSync(guard, 'utf8')).toBe(guardBytes);
+      expect(existsSync(`${lock}.takeovers.jsonl`)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it.skipIf(linuxOnly)('a stale guard that the operator removed lets the next claim take the lock', async () => {
+    const { dir, store, lock } = newStore('gc1-stale-lock-');
+    try {
+      writeFileSync(lock, jsonToken({ pid: reapedPid() }));
+      writeFileSync(`${lock}.takeover`, `${reapedPid()}-old`);
+      const old = new Date(Date.now() - 60_000);
+      utimesSync(`${lock}.takeover`, old, old);
+      expect(((await refusedWith(store)) as FileLockTimeoutError).reason).toBe('stale-takeover-guard');
+      rmSync(`${lock}.takeover`); // the documented manual step, after confirming the guard's pid is gone
+      expect(await store.update(decideRun)).toBe('ran');
+      expect(existsSync(lock)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it.skipIf(linuxOnly)('two contenders on one dead lock both complete and leave exactly one takeover record', async () => {
+    const { dir, store, lock } = newStore('gc1-contend-');
+    try {
+      writeFileSync(lock, jsonToken({ pid: reapedPid() }));
+      const run = () => store.update((current) => ({ next: current ?? { nextDueMs: 1, lastRunMs: 1, runningUntilMs: 0, ownerToken: '' }, result: 'ran' as const }));
+      expect(await Promise.all([run(), run()])).toEqual(['ran', 'ran']);
+      expect(readFileSync(`${lock}.takeovers.jsonl`, 'utf8').trim().split('\n')).toHaveLength(1);
+      expect(existsSync(lock)).toBe(false);
+      expect(existsSync(`${lock}.takeover`)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

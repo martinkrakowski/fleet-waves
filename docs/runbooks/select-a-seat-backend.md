@@ -43,6 +43,16 @@ Setting only one of the two variables is a **half-configured** transport, and th
 
 On an `api` seat, `seat.model` is the **bare provider wire model id** (for example `openai/gpt-6-luna`) — **not** opencode's `openrouter/...` prefixed form. Passing an `openrouter/...` (or otherwise opencode-prefixed) model id to an `api` seat yields an opaque transport error from the upstream endpoint. Check the model id before blaming the network.
 
+## Opting an opencode seat in to the api transport
+
+An `opencode` reviewer seat is opencode-only unless it sets the optional `reviewApiModel`: the bare provider wire model id (no `openrouter/...` prefix) that the `api` transport sends. With it, and with `FLEET_REVIEW_API_BASE_URL` and `FLEET_REVIEW_API_SCHEMA` both set, the review tries the `api` transport first with half of the review time budget. On a typed transport failure (`timeout`, `seat-busy`, `transport-failed`, `transport`) it falls back once to opencode with the time that remains, and the saved receipt records `transport: 'opencode'`, `fallbackFrom: 'api'` and the failure code. A returned verdict (pass, fail or unknown) is never retried.
+
+Rules:
+
+- `reviewApiModel` must be the same model family as the seat's `model`; otherwise the seat stays on opencode, with no api call and no fallback record.
+- A seat that sets a `variant` stays on opencode; the api transport has none.
+- Without `reviewApiModel`, or with the api settings absent or invalid, nothing changes: opencode only, receipt `transport: 'opencode'`.
+
 ## Where configuration lives
 
 **Installation file** (`installation/fleet.json`, or `FLEET_INSTALLATION_FILE`):
