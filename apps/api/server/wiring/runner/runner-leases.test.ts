@@ -7,6 +7,7 @@ import {
   LeaseStore,
   MAX_QUEUED_BYTES,
   MAX_QUEUED_JOBS,
+  MAX_EPOCH_MARKS,
   MAX_FRAMES_PER_PULL,
   MAX_QUEUE_AGE_MS,
   MAX_SINK_BYTES_PER_JOB,
@@ -238,6 +239,17 @@ describe("LeaseStore leases", () => {
     store.take(A);
     store.finish("job-1");
     expect(store.enqueue(A, spec({ epoch: 4, leaseId: "lease-3" }))).toEqual({ ok: false, reason: "stale-epoch" });
+  });
+  it("keeps refusing old epochs after the mark map evicts (global floor)", () => {
+    const store = make();
+    for (let i = 0; i <= MAX_EPOCH_MARKS; i += 1) {
+      expect(store.enqueue(A, spec({ jobId: `job-${i}`, trailing: [] })).ok).toBe(true);
+      expect(store.take(A)).not.toBeNull();
+      store.finish(`job-${i}`);
+    }
+    // job-0 was evicted from the map; its old epoch must still be refused, a higher one accepted
+    expect(store.enqueue(A, spec({ jobId: "job-0", epoch: 1 }))).toEqual({ ok: false, reason: "stale-epoch" });
+    expect(store.enqueue(A, spec({ jobId: "job-0", epoch: 2 })).ok).toBe(true);
   });
   it("answers stale at the total-life cap instead of ok with an unchanged expiry", () => {
     const store = make();
