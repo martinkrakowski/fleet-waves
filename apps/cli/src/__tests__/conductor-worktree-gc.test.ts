@@ -1249,10 +1249,18 @@ describe('GCU1: cursor, budget split and refusal counts', () => {
         return page({ alreadyRemoved: 5, nextCursor: r.cursor === undefined ? 'c1' : null });
       });
       const completed = { outcome: 'completed', halted: false, progressed: false, runs: [], attention: [] } as never;
-      const log = { stdout: () => undefined, stderr: () => undefined };
+      const lines: string[] = [];
+      const log = { stdout: () => undefined, stderr: (line: string) => void lines.push(line) };
+      // A sweep is detached; it ends in exactly one non-skipped decision line, so wait for that, bounded.
+      const finished = (): number => lines.filter((line) => !line.includes('"decision":"skipped"') && line.includes('"decision"')).length;
+      let ended = 0;
       for (const iso of ['2026-12-02T00:00:00.000Z', '2026-12-02T00:20:00.000Z']) {
         await maybeSweepWorktrees('live', log, fakeRuntime({ reap }), { now: () => iso } as never, { ...REAPER, enabled: false }, new WorktreeGcGate(undefined, undefined, undefined, store), completed);
-        await new Promise((resolve) => setTimeout(resolve, 60));
+        ended += 1;
+        for (let waited = 0; finished() < ended && waited < 5_000; waited += 5) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        expect(finished()).toBe(ended);
       }
       expect(seen).toEqual([undefined, 'c1']); // an early stop retries at the retry spacing, from the cursor
       expect(store.load()?.cursor).toBeUndefined(); // the second sweep reached the end
