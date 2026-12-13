@@ -742,6 +742,18 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       return await this.recordIncomplete(request, 'run', 'run-exists');
     }
 
+    // A close of the work order (which takes no driver lease for an order with no run) may have
+    // landed between the first read and the run record: re-read, and give the start up if the
+    // order is no longer open. The attempt is cancelled and its slot released; the run record the
+    // store cannot remove is left for the operator to stop.
+    const settled = await deps.workOrderRepo.findWorkOrderById(request.brief.workOrderId);
+    const settledState = settled === null ? undefined : WorkOrderState.create(settled.state).value;
+    if (settledState === undefined || settledState.isTerminal()) {
+      await deps.cancelPreparedAttempt.cancelPreparedAttempt({ attemptId: request.attemptId, nowIso: request.nowIso });
+      await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
+      return { outcome: 'refused', reason: 'work-order-not-open' };
+    }
+
     // Step 6: started.
     return this.startedResult(request, reservation);
   }

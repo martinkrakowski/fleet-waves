@@ -22,6 +22,12 @@ export interface CloseWorkOrderRequest {
    */
   readonly pullRequestNumber?: number;
   readonly mergeCommitSha?: string;
+  /**
+   * With both fields, an operator's explicit binding of a pull request merged outside the conductor:
+   * needs no live run, takes no driver lease, replaces the run linkage with the lane-token and
+   * owned-path checks, and records the evidence source `operator-external-binding`.
+   */
+  readonly bindExternal?: true;
 }
 
 export type CloseWorkOrderRefusal =
@@ -39,6 +45,8 @@ export type CloseWorkOrderRefusal =
   /** The forge could not be read, or answered without what the check needs. */
   | 'pr-unverifiable'
   | 'driver-lease-live'
+  /** The intent entry of an external binding could not be recorded; nothing was saved. */
+  | 'audit-unavailable'
   /** The pull-request path needs the driver-lease guard (and a stop recorder for parked runs), which this build did not wire: run `fleet-v2 conductor close-work-order` instead. */
   | 'needs-lease-wiring';
 
@@ -49,6 +57,8 @@ export type CloseWorkOrderResult =
       readonly state: CloseWorkOrderState;
       readonly revision: number;
       readonly mergeEvidence?: WorkOrderMergeEvidence;
+      /** An external binding closed, but its result audit entry was not recorded. */
+      readonly auditGap?: true;
       /** Parked runs whose graceful stop was recorded. */
       readonly stoppedParkedRunIds?: readonly string[];
     }
@@ -60,6 +70,16 @@ export type CloseWorkOrderResult =
       readonly revision: number;
       readonly mergeEvidence: WorkOrderMergeEvidence;
       readonly unrecordedRunIds: readonly string[];
+    }
+  /** Closed `merged` by external binding, but a run for the work order appeared meanwhile: the operator stops it. Not a success. */
+  | {
+      readonly outcome: 'closed-late-run';
+      readonly workOrderId: string;
+      readonly state: 'merged';
+      readonly revision: number;
+      readonly mergeEvidence: WorkOrderMergeEvidence;
+      readonly lateRunIds: readonly string[];
+      readonly auditGap?: true;
     }
   | { readonly outcome: 'not-found'; readonly workOrderId: string }
   | {

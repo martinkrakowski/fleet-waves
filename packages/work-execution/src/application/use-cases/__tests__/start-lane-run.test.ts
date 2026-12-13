@@ -150,6 +150,8 @@ interface HarnessOptions {
   readonly profileRepository?: string;
   /** The conductor's halt port; defaults to a fresh in-memory ConductorHaltAdapter. */
   readonly halt?: ConductorHaltPort;
+  /** A close of the work order landing right after the run record is written. */
+  readonly closeOrderAfterRunCreate?: boolean;
 }
 
 function makeHarness(options: HarnessOptions = {}) {
@@ -201,7 +203,12 @@ function makeHarness(options: HarnessOptions = {}) {
         failCreateRunOnce = false;
         throw new Error('example run create failure');
       }
-      return runRepoStore.create(record);
+      const saved = await runRepoStore.create(record);
+      if (options.closeOrderAfterRunCreate === true) {
+        const current = workOrders.get(record.workOrderId);
+        if (current !== undefined) workOrders.set(current.id, { ...current, state: 'merged' });
+      }
+      return saved;
     },
     acquireLease: (runId: string, request: Parameters<LaneRunRepositoryAdapter['acquireLease']>[1]) =>
       runRepoStore.acquireLease(runId, request),
@@ -541,6 +548,15 @@ describe('StartLaneRunUseCase', () => {
     // The run record names the worktree branch start gave the workspace (KF-5a).
     expect(run?.branchName).toBe(`fleet/${RUN_ID}`);
     expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(true);
+  });
+
+  it('gives the start up when the work order was closed while the run record was being written', async () => {
+    const harness = makeHarness({ closeOrderAfterRunCreate: true });
+    expect(await harness.useCase.startLaneRun(requestFixture())).toEqual({
+      outcome: 'refused',
+      reason: 'work-order-not-open',
+    });
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
   });
 
   it('test 2: every step-0 refusal writes nothing and calls no fake', async () => {
