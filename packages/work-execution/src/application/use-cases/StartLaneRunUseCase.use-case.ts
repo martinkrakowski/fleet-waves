@@ -59,6 +59,7 @@ import type {
 import type { CancelPreparedAttemptPort } from '../ports/in/CancelPreparedAttemptPort.in-port.js';
 import type { PrepareBriefPackagePort, PrepareBriefPackageRequest } from '../ports/in/PrepareBriefPackagePort.in-port.js';
 import { applyCiGateParity, isPlatformRepository } from '../../domain/ci-gate-parity.js';
+import type { ProjectHostScope } from '../../domain/project-host-scope.js';
 import type { PrepareBriefPackageUseCaseRequest } from './PrepareBriefPackageUseCase.use-case.js';
 import { validateStaticBriefRequest } from './PrepareBriefPackageUseCase.use-case.js';
 import { isAcceptanceSpecShellError } from '../../domain/value-objects/AcceptanceSpec.vo.js';
@@ -419,6 +420,14 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     // exceed the command cap) is refused here with the same brief-rejection
     // shape a prepare would produce, before any reserve.
     const platformGate = isPlatformRepository(profile.repository);
+    // CB2b: which hosts may run this project's lanes. The profile is the one
+    // source: its repository decides platform membership and its clone entries
+    // name the hosts that hold a clone.
+    const projectScope: ProjectHostScope = {
+      projectId: request.brief.projectId,
+      platform: platformGate,
+      cloneHosts: Object.keys(profile.clones),
+    };
     const parity = !platformGate
       ? ({ ok: true, spec: request.brief.acceptanceSpec, acceptanceChecks: request.brief.acceptanceChecks } as const)
       : applyCiGateParity({
@@ -529,6 +538,14 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     let sshAlias: string | null;
     let port: number | null;
     if (held !== null && held.hostName != null && held.worktreePath != null && held.hostKind != null) {
+      // CB2b: a reservation held from an earlier try (or made before the host
+      // rule existed) is reused only on a host that serves the run's project;
+      // otherwise it is released and the start refused, never run elsewhere.
+      const heldServes = deps.capacity.hostServesProject(held.hostName, projectScope);
+      if (!heldServes.serves) {
+        await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
+        return { outcome: 'refused', reason: 'no-project-host', detail: heldServes.detail };
+      }
       hostName = held.hostName;
       hostKind = held.hostKind;
       worktreePath = held.worktreePath;
@@ -551,6 +568,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         attemptId: request.attemptId,
         workOrderId: request.brief.workOrderId,
         seatTool: request.brief.modelAssignment.seatTool,
+        project: projectScope,
         nowIso: request.nowIso,
       });
       if (reserved.outcome === 'no-capacity') {
@@ -569,7 +587,12 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         // caller may retry or choose another work order.
         const reason: StartLaneRunRefusal =
           reserved.reason === 'reservation-incomplete' ? 'reserve-refused' : reserved.reason;
-        return { outcome: 'refused', reason };
+        const rawDetail =
+          reserved.reason === 'no-project-host'
+            ? ownDataField(reserved, 'detail', this.deps?.isProxy ?? (() => true))
+            : undefined;
+        const detail = typeof rawDetail === 'string' ? rawDetail.slice(0, 400) : undefined;
+        return { outcome: 'refused', reason, ...(detail === undefined ? {} : { detail }) };
       }
       hostName = reserved.hostName;
       hostKind = reserved.hostKind;

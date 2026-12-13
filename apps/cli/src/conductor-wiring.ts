@@ -89,6 +89,9 @@ export function laneRunnerCandidateHosts(
       reviewRoute,
       // AB-TP3B: rank and availability pass through only when present, so an
       // unranked installation keeps the exact candidate shape it had before.
+      ...(host.runner.kind === 'opencode' && host.runner.projects !== undefined
+        ? { projects: host.runner.projects }
+        : {}),
       ...(host.runner.rank !== undefined ? { rank: host.runner.rank } : {}),
       ...(host.runner.availability !== undefined
         ? { availability: host.runner.availability }
