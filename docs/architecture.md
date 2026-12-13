@@ -82,6 +82,17 @@ shapes of work.
   missing or malformed verdict is a parse failure rather than something a caller
   must notice.
 
+Which server runs a project's lanes is chosen by project, not only by capacity.
+A lane-runner host names the projects its opencode server can see in
+`runner.projects`. A host that names none serves only the platform project; when
+it is the installation's only opencode host it serves every project, so a
+single-host installation needs no declaration. A declared host also needs a
+clone entry for itself in the project profile. A start for a project that no
+host serves is refused with the typed reason `no-project-host`, which names the
+project and `hosts.<name>.runner.projects`; it never falls back to another
+host. A run already pinned to a host that does not serve its project parks
+instead of dispatching again.
+
 The agent-CLI adapters stay fully supported and are the default. A deployment
 that already runs one of these tools keeps working as configured, needs no
 provider credential of its own, and selects the provider-API runner only by

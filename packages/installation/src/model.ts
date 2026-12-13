@@ -195,7 +195,11 @@ function deriveHostRunner(runner: NonNullable<HostSection['runner']>): HostRunne
         : {}),
     };
   }
-  return { kind: 'opencode', ...common };
+  return {
+    kind: 'opencode',
+    ...common,
+    ...(runner.projects !== undefined ? { projects: runner.projects } : {}),
+  };
 }
 
 /**
