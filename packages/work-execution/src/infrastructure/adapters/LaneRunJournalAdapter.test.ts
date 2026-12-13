@@ -23,7 +23,7 @@ import type { LaneRunStopKeyMode } from '../../domain/lane-run-keys.js';
 import { LANE_RUN_KEY_ATTEMPT_RULE, LANE_RUN_KEY_HEAD_RULE } from '../../domain/lane-run-records.js';
 import type { LaneRunKeyStep } from '../../domain/lane-run-records.js';
 import { StateFileUnreadableError } from './file-store.js';
-import { LaneRunJournalAdapter } from './LaneRunJournalAdapter.adapter.js';
+import { LaneRunJournalAdapter, resetRunJournalReadCache } from './LaneRunJournalAdapter.adapter.js';
 import { ConductorDriverLeaseAdapter } from './ConductorDriverLeaseAdapter.adapter.js';
 import type { FenceRefusal, FenceToken } from '../../domain/fence-token.js';
 import type { FenceVerifier } from './LaneRunJournalAdapter.adapter.js';
@@ -1047,4 +1047,9 @@ describe('LaneRunJournalAdapter fence (FT2)', () => {
     expect(secondResult).toEqual({ outcome: 'refused', reason: 'duplicate-key', detail: null });
     expect(verifier).toHaveBeenCalledTimes(2);
   });
+});
+
+// STATUSCOST1b: no retained run-journal parse outlives a test that writes the file directly.
+afterEach(() => {
+  resetRunJournalReadCache();
 });
