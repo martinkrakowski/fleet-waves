@@ -11,7 +11,7 @@
  * termination and log chunking are proved by the job loop's own unit tests, not through the binary.
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -21,7 +21,7 @@ import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 /** The opt-in rule shared with the other e2e suites: exactly the string `1`. */
 export function e2eEnabled(value: unknown): boolean {
@@ -44,6 +44,7 @@ interface Recorded {
   readonly headers: Record<string, string | string[] | undefined>;
   readonly body: Buffer;
   readonly status: number;
+  readonly at: number;
 }
 
 /** A scripted server: each pull answers the next scripted response (then 204), each post is recorded. */
@@ -80,7 +81,7 @@ class RunnerServer {
       response.end(payload);
     };
     const record = (kind: 'pull' | 'post', status: number): void => {
-      this.records.push({ kind, path: url, headers: request.headers, body, status });
+      this.records.push({ kind, path: url, headers: request.headers, body, status, at: Date.now() });
     };
     if (request.method !== 'POST') return reply(405);
     if (request.headers.origin !== undefined) {
@@ -151,6 +152,7 @@ describe.skipIf(!ENABLED)('pull runner loopback', () => {
   let credentialFile: string;
   let pullCredential: string;
   let counter = 0;
+  const children: ChildProcess[] = [];
 
   beforeAll(async () => {
     if (!existsSync(AGENT_BIN)) throw new Error(`the host agent is not built: ${AGENT_BIN}`);
@@ -162,13 +164,16 @@ describe.skipIf(!ENABLED)('pull runner loopback', () => {
     await writeFile(credentialFile, `${pullCredential}\n`);
     await chmod(credentialFile, 0o600);
   });
+  afterEach(() => {
+    for (const child of children.splice(0)) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  });
   afterAll(async () => {
     await rm(dir, { recursive: true, force: true });
   });
 
   async function runAgent(
     server: RunnerServer,
-    options: { maxJobs?: number; credential?: string; killAfterMs?: number } = {},
+    options: { maxJobs?: number; credential?: string; terminateAfterFirstPull?: boolean } = {},
   ): Promise<RunResult> {
     counter += 1;
     const stateDir = path.join(dir, `state-${counter}`);
@@ -179,15 +184,24 @@ describe.skipIf(!ENABLED)('pull runner loopback', () => {
         [AGENT_BIN, '--pull', '--config', configPath, '--state-dir', stateDir, '--server', url, '--credential-file', options.credential ?? credentialFile, '--max-jobs', String(options.maxJobs ?? 1)],
         { stdio: ['ignore', 'ignore', 'pipe'], env: { PATH: process.env['PATH'] ?? '' } },
       );
+      children.push(child);
       let stderr = '';
       child.stderr.on('data', (chunk: Buffer) => {
         stderr += chunk.toString('utf8');
       });
       const timer = setTimeout(() => child.kill('SIGKILL'), 20_000);
-      const killer = options.killAfterMs === undefined ? undefined : setTimeout(() => child.kill('SIGTERM'), options.killAfterMs);
+      // SIGTERM once the server has recorded a pull, so the signal always lands on a running pull loop.
+      const killer = options.terminateAfterFirstPull
+        ? setInterval(() => {
+            if (server.records.some((record) => record.kind === 'pull')) {
+              child.kill('SIGTERM');
+              clearInterval(killer);
+            }
+          }, 20)
+        : undefined;
       const code = await new Promise<number | null>((resolve) => child.on('close', resolve));
       clearTimeout(timer);
-      if (killer !== undefined) clearTimeout(killer);
+      if (killer !== undefined) clearInterval(killer);
       const audit = await readFile(path.join(stateDir, 'audit.jsonl'), 'utf8').catch(() => '');
       return { code, stderr, audit };
     } finally {
@@ -253,9 +267,10 @@ describe.skipIf(!ENABLED)('pull runner loopback', () => {
     expect(stderr).not.toContain(pullCredential);
   });
 
-  it('renews the lease at half its life, with the grant token in the renewal frame', async () => {
+  it('renews the lease before it expires, with the grant token in the renewal frame', async () => {
     const jobToken = newToken();
-    const first = grant({ jobToken, expiresAt: Date.now() + 3_000 });
+    const grantedAt = Date.now();
+    const first = grant({ jobToken, expiresAt: grantedAt + 3_000 });
     let renewedAt = 0;
     const server = new RunnerServer(pullCredential, new Map([['job-1', jobToken]]), (pull, self) => {
       if (pull === 1) return { status: 200, body: lines([first]) };
@@ -270,6 +285,11 @@ describe.skipIf(!ENABLED)('pull runner loopback', () => {
     expect(renewals.length).toBeGreaterThan(0);
     expect(renewals[0]).toMatchObject({ jobId: 'job-1', leaseId: 'lease-1', epoch: 1, jobToken });
     expect(renewedAt).toBeGreaterThan(0);
+    // The agent renews at half the granted life (3 s): the renewal post lands after a quarter and before expiry.
+    const renewPost = server.records.find((record) => record.kind === 'post' && record.body.toString('utf8').includes('"lease.renew"'));
+    expect(renewPost).toBeDefined();
+    expect((renewPost?.at ?? 0) - grantedAt).toBeGreaterThanOrEqual(750);
+    expect((renewPost?.at ?? 0)).toBeLessThan(grantedAt + 3_000);
     expect(outcomeOf(server.frames)['ok']).toBe(true);
   }, 30_000);
 
@@ -312,7 +332,8 @@ describe.skipIf(!ENABLED)('pull runner loopback', () => {
 
   it('a SIGTERM while idle exits 0 without a job', async () => {
     const server = new RunnerServer(pullCredential, new Map(), () => undefined);
-    const { code } = await runAgent(server, { maxJobs: 5, killAfterMs: 1_200 });
+    const { code } = await runAgent(server, { maxJobs: 5, terminateAfterFirstPull: true });
+    expect(server.records.filter((record) => record.kind === 'pull').length).toBeGreaterThanOrEqual(1);
     expect(code).toBe(0);
     expect(server.frames).toEqual([]);
   });
