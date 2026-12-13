@@ -230,6 +230,18 @@ describe('cloneForAttemptFromProfiles', () => {
     expect(await cloneForAttemptFromProfiles(l, { worktreePath: '/srv/wt/x', runner: { hostName: null } })).toBeNull();
   });
 
+  it('with no recorded host name the key is ignored and the one matching clone resolves', async () => {
+    const l = lister([{ anything: { path: '/srv/only', worktreeRoot: '/srv/wt' } }]);
+    expect(await cloneForAttemptFromProfiles(l, { worktreePath: '/srv/wt/x' })).toBe('/srv/only');
+    expect(await cloneForAttemptFromProfiles(l, { worktreePath: '/srv/wt/x', runner: null })).toBe('/srv/only');
+    expect(await cloneForAttemptFromProfiles(l, { worktreePath: '/srv/wt/x', runner: { hostName: '' } })).toBe('/srv/only');
+    expect(await cloneForAttemptFromProfiles(l, { worktreePath: '/srv/wt/x', runner: {} })).toBe('/srv/only');
+    expect(await cloneForAttemptFromProfiles(l, { worktreePath: '/srv/wt/x', runner: { hostName: null } })).toBe('/srv/only');
+    expect(await cloneForAttemptFromProfiles(l, { worktreePath: '/srv/wt/x', runner: { hostName: 7 as unknown as string } })).toBe('/srv/only');
+    // A recorded host name that differs from the key is no match.
+    expect(await cloneForAttemptFromProfiles(l, { worktreePath: '/srv/wt/x', runner: { hostName: 'other' } })).toBeNull();
+  });
+
   it('is null for no match, an ambiguous match, a refused listing or a throwing listing', async () => {
     expect(await cloneForAttemptFromProfiles(lister([]), { worktreePath: '/srv/wt/lane-1' })).toBeNull();
     const two = lister([{ a: { path: '/c1', worktreeRoot: '/srv/wt' } }, { b: { path: '/c2', worktreeRoot: '/srv/wt' } }]);
