@@ -13,8 +13,11 @@ dispatch, host administration, real data migration or deployment authority.
 ## Licence boundary
 
 The runner agent (`apps/hostd`) and the job protocol (`packages/hostd-protocol`)
-are licensed under `Apache-2.0`; everything else in this repository remains under
-its existing licence (`FSL-1.1-ALv2`).
+are licensed under `Apache-2.0`. The packages `packages/tenancy`,
+`packages/billing` and `packages/cloud-runtime` are not covered by the root
+licence: each declares `UNLICENSED` and is proprietary. Only the remaining
+packages and apps fall under the root licence (`FSL-1.1-ALv2`), so do not rely on
+it for those three packages.
 
 ## Cell model
 
