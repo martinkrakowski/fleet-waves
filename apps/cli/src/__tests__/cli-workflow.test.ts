@@ -152,6 +152,58 @@ describe('Fleet CLI workflow', () => {
     return sign(null, canonicalDecisionBytes(fields), testOwnerPrivateKey).toString('base64');
   }
 
+  /**
+   * The owner flow for a `project:capabilities` grant through the CLI itself:
+   * `capabilities-grant` derives the coordinates, `request-decision` records
+   * the request and the owner's key signs the answer. Returns the grant id.
+   */
+  async function grantWorkflowCapabilities(
+    run: (argv: readonly string[]) => Promise<Invocation>,
+    decisionsStateDir: string,
+    projectId: string,
+    runnerCapabilities: Record<string, boolean | string>,
+  ): Promise<string> {
+    const derived = await run([
+      'coordination',
+      'capabilities-grant',
+      '--json',
+      JSON.stringify({ projectId, runnerCapabilities, baseRevision: 'create', policyRevision: POLICY_REVISION }),
+    ]);
+    expect(derived.code).toBe(0);
+    const grant = jsonOf<{ requestId: string; grantId: string; proposalDigest: string; createdAtIso: string }>(derived);
+    const requested = await run([
+      'coordination',
+      'request-decision',
+      '--json',
+      JSON.stringify({
+        requestId: grant.requestId,
+        projectId,
+        kind: 'action-decision',
+        actionScope: 'project:capabilities',
+        expectedHeadSha: null,
+        proposalDigest: grant.proposalDigest,
+        policyRevision: POLICY_REVISION,
+        nowIso: grant.createdAtIso,
+      }),
+    ]);
+    expect(requested.code, requested.stderr).toBe(0);
+    const fields = {
+      requestId: grant.requestId,
+      projectId,
+      actionScope: 'project:capabilities',
+      expectedHeadSha: null,
+      decisionRevision: 'dec-capabilities-r1',
+      grantId: grant.grantId,
+      state: 'approved',
+    };
+    mkdirSync(path.join(decisionsStateDir, 'decisions'), { recursive: true });
+    writeFileSync(
+      path.join(decisionsStateDir, 'decisions', `${grant.requestId}.json`),
+      `${JSON.stringify({ ...fields, signature: signDecisionForWorkflow(fields) }, null, 2)}\n`,
+    );
+    return grant.grantId;
+  }
+
   beforeEach(() => {
     // KEY0b: FLEET_OWNER_PUBLIC_KEY is never an authority, so the suite no
     // longer plants it; every runtime composes from its pinned key.
@@ -342,6 +394,10 @@ describe('Fleet CLI workflow', () => {
       '--json',
       jsonArg({
         projectId: PROJECT_ID,
+        capabilityGrantId: await grantWorkflowCapabilities(cli, stateDir, PROJECT_ID, {
+          'scoped-worktree': true,
+          networkEgressRestricted: true,
+        }),
         displayName: 'CLI Workflow Project',
         repository: 'github.com/org/repo',
         designatedDispatcherHost: 'host-1',
@@ -1203,7 +1259,7 @@ describe('Fleet CLI workflow', () => {
     const help = await cli(['--help']);
     expect(help.code).toBe(0);
     expect(help.text).toContain('work-order register|inspect');
-    expect(help.text).toContain('coordination register-profile|capabilities|request-decision');
+    expect(help.text).toContain('coordination register-profile|capabilities-grant|capabilities|request-decision');
 
     const helpWord = await cli(['help']);
     expect(helpWord.code).toBe(0);
@@ -1552,6 +1608,10 @@ describe('Fleet CLI workflow', () => {
       '--json',
       jsonArg({
         projectId: PROJECT_ID,
+        capabilityGrantId: await grantWorkflowCapabilities(mpCli, multiProcStateDir, PROJECT_ID, {
+          'scoped-worktree': true,
+          networkEgressRestricted: true,
+        }),
         displayName: 'Multi-Process Project',
         repository: 'github.com/org/repo',
         designatedDispatcherHost: 'host-1',
@@ -2038,18 +2098,56 @@ describe('Fleet CLI workflow', () => {
           designatedDispatcherHost: 'host-1',
           policyRevision: POLICY_REVISION,
           maxConcurrentLanes: 1,
-          runnerCapabilities: { 'scoped-worktree': true },
+          runnerCapabilities: {},
         }),
       ]);
       expect(registered.code).toBe(0);
       expect(jsonOf(registered)).toMatchObject({ outcome: 'registered' });
+
+      // A profile that carries a capability is registered by a runtime that pins
+      // the owner key, under a signed grant, in the same state directory; the
+      // environment-composed runtime then reads the stored capability back.
+      const pinnedRuntime = createFleetCliRuntime({ stateDir: envStateDir, ownerPublicKey: testOwnerPublicKey });
+      const pinnedCli = async (argv: readonly string[]): Promise<Invocation> => {
+        const out: string[] = [];
+        const err: string[] = [];
+        const io: CliIo = { stdout: (text) => void out.push(text), stderr: (text) => void err.push(text) };
+        const code = await runCli([...argv], io, pinnedRuntime);
+        return { code, text: out.join(''), stderr: err.join('') };
+      };
+      const grantedCapabilities = { 'scoped-worktree': true };
+      const grantId = await grantWorkflowCapabilities(pinnedCli, envStateDir, 'proj-env-cap', grantedCapabilities);
+      const grantedRegistration = await pinnedCli([
+        'coordination',
+        'register-profile',
+        '--json',
+        jsonArg({
+          projectId: 'proj-env-cap',
+          displayName: 'Env Capability Project',
+          repository: 'github.com/org/repo',
+          designatedDispatcherHost: 'host-1',
+          policyRevision: POLICY_REVISION,
+          maxConcurrentLanes: 1,
+          runnerCapabilities: grantedCapabilities,
+          capabilityGrantId: grantId,
+        }),
+      ]);
+      expect(grantedRegistration.code, grantedRegistration.stderr).toBe(0);
+      const capabilityRead = await bareCli([
+        'coordination',
+        'capabilities',
+        '--json',
+        jsonArg({ projectId: 'proj-env-cap', requiredCapabilities: ['scoped-worktree'] }),
+      ]);
+      expect(capabilityRead.code).toBe(0);
+      expect(jsonOf(capabilityRead)).toMatchObject({ outcome: 'inspected', missingRequirements: [] });
 
       // A second fresh runtime reads the profile back from the same directory.
       const inspected = await bareCli([
         'coordination',
         'capabilities',
         '--json',
-        jsonArg({ projectId: 'proj-env-1', requiredCapabilities: ['scoped-worktree'] }),
+        jsonArg({ projectId: 'proj-env-1', requiredCapabilities: [] }),
       ]);
       expect(inspected.code).toBe(0);
       expect(jsonOf(inspected)).toMatchObject({
@@ -2072,7 +2170,7 @@ describe('Fleet CLI workflow', () => {
           designatedDispatcherHost: 'host-1',
           policyRevision: POLICY_REVISION,
           maxConcurrentLanes: 1,
-          runnerCapabilities: { 'scoped-worktree': true },
+          runnerCapabilities: {},
         }),
       ]);
       expect(flagged.code).toBe(0);

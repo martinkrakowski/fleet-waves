@@ -28,6 +28,7 @@ import {
 
 import { createFleetCliRuntime, summarizeInventoryForCutover, type FleetCliRuntime } from '../composition.js';
 import { runCli, type CliIo } from '../index.js';
+import { seedProfile } from './capability-grant-fixture.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -134,7 +135,7 @@ async function fixture(options: FixtureOptions = {}): Promise<Fixture> {
 
 /** One profile on the real host over the real clone (D18: registered clones only). */
 async function registerRealCloneProfile(fx: Fixture): Promise<void> {
-  const registered = await fx.runtime.coordination.registerProjectProfile.execute({
+  const registered = await seedProfile(fx.runtime, {
     projectId: 'proj-1',
     displayName: 'Project One',
     repository: 'https://example.com/example.git',
@@ -640,7 +641,7 @@ describe('cutover switch with countUnrecordedLanes wired (CO30c)', () => {
 
   it('answers unknown when the clone listing cannot be read', async () => {
     const fx = await fixture({});
-    const registered = await fx.runtime.coordination.registerProjectProfile.execute({
+    const registered = await seedProfile(fx.runtime, {
       projectId: 'proj-1',
       displayName: 'Project One',
       repository: 'https://example.com/example.git',
