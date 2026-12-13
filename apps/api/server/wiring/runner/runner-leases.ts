@@ -117,7 +117,7 @@ export class LeaseStore {
   private readonly live = new Map<string, Live>();
   private sinkTotal = 0;
   private readonly epochMarks = new Map<string, number>();
-  /** Highest epoch of any evicted mark: a job without a mark is held to it, so eviction never re-opens an old epoch. */
+  /** Highest epoch of any evicted mark: a job without a mark is held to it, so eviction never re-opens an old epoch. Deliberately fail-closed: once marks have been evicted, a new job at or below the floor is refused too. */
   private epochFloor = -1;
   private readonly sinkPerJob: number;
   private readonly sinkTotalMax: number;
@@ -224,7 +224,8 @@ export class LeaseStore {
   verifyToken(token: unknown, jobId: unknown): boolean {
     this.sweep();
     const lease = typeof jobId === "string" ? this.live.get(jobId) : undefined;
-    return lease !== undefined && this.tokenMatches(lease, typeof token === "string" ? token : "");
+    // Read-only: a request the guard accepts but whose body is then refused must not end the previous token's grace.
+    return this.peekToken(lease, typeof token === "string" ? token : "") !== null;
   }
 
   /** Non-mutating: which of the lease's digests `token` matches. Both are always compared in constant time. */

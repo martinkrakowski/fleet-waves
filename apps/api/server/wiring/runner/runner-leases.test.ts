@@ -145,7 +145,9 @@ describe("LeaseStore leases", () => {
     expect(regrant.jobToken).not.toBe(g.jobToken);
     expect(store.verifyToken(g.jobToken, "job-1")).toBe(true); // within the rotation grace
     expect(store.verifyToken(regrant.jobToken, "job-1")).toBe(true);
-    expect(store.verifyToken(g.jobToken, "job-1")).toBe(false); // first use of the new token ends the grace
+    expect(store.verifyToken(g.jobToken, "job-1")).toBe(true); // a read-only check never ends the grace
+    clock += TOKEN_GRACE_MS;
+    expect(store.verifyToken(g.jobToken, "job-1")).toBe(false);
     clock += LEASE_MAX_LIFE_MS;
     expect(store.verifyToken(regrant.jobToken, "job-1")).toBe(false);
   });
@@ -284,7 +286,22 @@ describe("LeaseStore leases", () => {
     expect(renewWith(second.jobToken)).toBe("ok");
     const third = grantOf(store.take(A));
     expect(store.verifyToken(third.jobToken, "job-1")).toBe(true);
+    expect(store.verifyToken(second.jobToken, "job-1")).toBe(true);
+    clock += TOKEN_GRACE_MS;
     expect(store.verifyToken(second.jobToken, "job-1")).toBe(false);
+  });
+  it("verifying the new token (guard check) does not end the previous token's grace; a successful renew does", () => {
+    const store = make();
+    store.enqueue(A, spec({ ttlMs: 600_000, trailing: [] }));
+    const t1 = grantOf(store.take(A));
+    const renew = (token: string) => store.renew({ v: 1, type: "lease.renew", jobId: "job-1", leaseId: "lease-1", epoch: 1, jobToken: token, requestedTtlMs: 5_000 });
+    expect(renew(t1.jobToken)).toBe("ok");
+    const t2 = grantOf(store.take(A));
+    // the guard verifies T2, then the body is refused: T1 must still be accepted
+    expect(store.verifyToken(t2.jobToken, "job-1")).toBe(true);
+    expect(store.verifyToken(t1.jobToken, "job-1")).toBe(true);
+    expect(renew(t2.jobToken)).toBe("ok");
+    expect(store.verifyToken(t1.jobToken, "job-1")).toBe(false);
   });
   it("refuses an equal or lower epoch after expiry, revoke and finish", () => {
     const store = make();
