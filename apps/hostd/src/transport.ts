@@ -8,5 +8,7 @@ export interface HostdTransport {
   receive(): AsyncIterable<Record<string, unknown>>;
   /** Synchronous; a throw means the transport failed. */
   send(frame: Record<string, unknown>): void;
+  /** Optional: how many more frames `send` would accept right now. A transport with no bounded queue omits it. */
+  headroom?(): number;
   close(): void | Promise<void>;
 }
