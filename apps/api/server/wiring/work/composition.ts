@@ -803,6 +803,7 @@ export function createConfiguredWorkComposition(
       artifactPort,
       briefKnowledge,
       computeDigest: sha256HexDigest,
+      profileRead,
     }),
     reserveExecutionCapacity: new ReserveExecutionCapacityUseCase({ journal, attemptRepo }),
     dispatchAttempt: new DispatchAttemptUseCase({
@@ -894,6 +895,7 @@ export function createConfiguredWorkComposition(
     requestAttemptAcceptance: new RequestAttemptAcceptanceUseCase({
       attemptRepo,
       workOrderRepo,
+      profileRead,
       acceptancePort,
       artifactPort,
       allowedSeats,

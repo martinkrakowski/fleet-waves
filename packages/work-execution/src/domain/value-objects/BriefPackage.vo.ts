@@ -1050,7 +1050,7 @@ function limitsFromPlain(
  */
 export function readBriefPackageManifest(
   input: unknown,
-  options?: { readonly currentVersion?: number; readonly computeDigest?: (content: string) => string },
+  options?: { readonly currentVersion?: number; readonly computeDigest?: (content: string) => string; readonly shellTestRunner?: boolean },
 ): { readonly ok: true; readonly value: BriefPackage; readonly schemaVersion: number; readonly explicitSchemaVersion: boolean } | { readonly ok: false; readonly code: BriefPackageRefusalCode } {
   try {
     return readBriefPackageManifestUnchecked(input, options);
@@ -1061,7 +1061,7 @@ export function readBriefPackageManifest(
 
 function readBriefPackageManifestUnchecked(
   input: unknown,
-  options?: { readonly currentVersion?: number; readonly computeDigest?: (content: string) => string },
+  options?: { readonly currentVersion?: number; readonly computeDigest?: (content: string) => string; readonly shellTestRunner?: boolean },
 ): { readonly ok: true; readonly value: BriefPackage; readonly schemaVersion: number; readonly explicitSchemaVersion: boolean } | { readonly ok: false; readonly code: BriefPackageRefusalCode } {
   const digestFn = options?.computeDigest ?? fallbackDigest;
   const snapshot = stableSnapshot(input);
@@ -1155,7 +1155,7 @@ function readBriefPackageManifestUnchecked(
     }
   }
 
-  const specCreated = AcceptanceSpec.create(snap.acceptanceSpec);
+  const specCreated = AcceptanceSpec.create(snap.acceptanceSpec, { shellTestRunner: options?.shellTestRunner === true });
   if (!specCreated.success || specCreated.value === undefined) {
     return { ok: false, code: 'missing-acceptance-spec' };
   }

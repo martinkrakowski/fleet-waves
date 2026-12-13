@@ -594,6 +594,7 @@ export function composeExecution(input: ComposeExecutionInput) {
   const composedAttemptGate = new RequestAttemptAcceptanceUseCase({
     attemptRepo: attemptRepository,
     workOrderRepo: workOrderRepository,
+    profileRead,
     acceptancePort: acceptanceAssessment,
     artifactPort: attemptArtifact,
     allowedSeats,
@@ -847,6 +848,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       artifactPort: attemptArtifact,
       briefKnowledge,
       computeDigest: sha256HexDigest,
+      profileRead,
       // SR5a: `firstPassSeat auto` commits the first-pass seat and its ticket
       // through the installation's seat policy before the brief is placed.
       commitSeatSelection,
@@ -966,6 +968,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     requestAttemptAcceptance: new RequestAttemptAcceptanceUseCase({
       attemptRepo: attemptRepository,
       workOrderRepo: workOrderRepository,
+      profileRead,
       acceptancePort: acceptanceAssessment,
       artifactPort: attemptArtifact,
       allowedSeats,
