@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   API_NO_REPOSITORY_REASON,
@@ -10,7 +10,7 @@ import {
   MAX_API_REVIEW_DIFF_BYTES,
   requireApiKindPlan,
 } from './ApiReviewTransport.adapter.js';
-import type { ApiReviewGenerate, ApiReviewGenerateResult } from './ApiReviewTransport.adapter.js';
+import type { ApiReviewGenerate, ApiReviewGenerateResult, ApiReviewTelemetryEvent } from './ApiReviewTransport.adapter.js';
 import { BRIEF_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { REVIEW_KINDS } from '../../domain/evidence-records.js';
 import { IndependentReviewAdapter } from './IndependentReviewAdapter.adapter.js';
@@ -1198,5 +1198,229 @@ describe('api review usage: the token counts reach the usage callback', () => {
       throw new Error('lock timeout');
     });
     await expect(rejecter(request)).resolves.toMatchObject({ result: 'pass', findings: [] });
+  });
+});
+
+describe('createApiReviewTransport: the telemetry event of one api review call', () => {
+  const ALLOWED_KEYS = [
+    'attemptId', 'inputTokens', 'kind', 'model', 'nowIso', 'outcome', 'outputTokens', 'result', 'wallSeconds',
+  ];
+
+  async function collect(
+    generate: ApiReviewGenerate,
+    extra: { kind?: RunIndependentReviewRequest['kind']; locationOverrides?: Partial<ReviewLocation> } = {},
+  ): Promise<{ events: ApiReviewTelemetryEvent[]; outcome: unknown }> {
+    const events: ApiReviewTelemetryEvent[] = [];
+    const run = createApiReviewTransport({
+      baseURL: 'http://10.0.0.1:4176/inception/v1',
+      model: 'mercury-3',
+      schemaEnforcement: 'native-json-schema',
+      location: location(extra.locationOverrides),
+      makeNonce: () => '0123456789abcdef',
+      generate,
+      onTelemetry: (event) => {
+        events.push(event);
+      },
+    });
+    let outcome: unknown;
+    try {
+      outcome = await run({ ...request, ...(extra.kind !== undefined ? { kind: extra.kind } : {}) });
+    } catch (error) {
+      outcome = error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return { events, outcome };
+  }
+
+  it('an ok pass carries the result, the token counts, the kind and the attempt', async () => {
+    const { events } = await collect(
+      async () => ({ object: { result: 'pass', findings: [] }, readOnly: true, usage: { inputTokens: 11, outputTokens: 7 } }),
+      { kind: 'code-review' },
+    );
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      model: 'mercury-3', attemptId: 'att-1', kind: 'code-review', outcome: 'ok', result: 'pass', inputTokens: 11, outputTokens: 7,
+    });
+    expect(events[0]!.wallSeconds).toBeGreaterThanOrEqual(0);
+    expect(Number.isNaN(Date.parse(events[0]!.nowIso))).toBe(false);
+  });
+
+  it('a fail verdict reports result fail and a manual review carries no kind key', async () => {
+    const { events } = await collect(async () => ({
+      object: { result: 'fail', findings: [{ severity: 'major', summary: 'x', filePath: null, line: null }] },
+      readOnly: true,
+    }));
+    expect(events[0]).toMatchObject({ outcome: 'ok', result: 'fail' });
+    expect('kind' in events[0]!).toBe(false);
+    expect('inputTokens' in events[0]!).toBe(false);
+  });
+
+  it('a no-object answer is outcome empty with result unknown', async () => {
+    const { events } = await collect(async () => ({ object: undefined, noObject: true, readOnly: true }));
+    expect(events[0]).toMatchObject({ outcome: 'empty', result: 'unknown' });
+  });
+
+  it('a timeout is outcome timeout and the throw is still code timeout', async () => {
+    const { events, outcome } = await collect(async () => {
+      throw Object.assign(new Error('boom'), { name: 'TimeoutError' });
+    });
+    expect(events[0]).toMatchObject({ outcome: 'timeout' });
+    expect('result' in events[0]!).toBe(false);
+    expect(outcome).toMatchObject({ code: 'timeout' });
+  });
+
+  it('a 429 and a 401 are outcome error and keep their codes', async () => {
+    const busy = await collect(async () => {
+      throw Object.assign(new Error('rate'), { statusCode: 429 });
+    });
+    expect(busy.events[0]).toMatchObject({ outcome: 'error' });
+    expect(busy.outcome).toMatchObject({ code: 'seat-busy' });
+    const refused = await collect(async () => {
+      throw Object.assign(new Error('nope'), { statusCode: 401 });
+    });
+    expect(refused.events[0]).toMatchObject({ outcome: 'error' });
+    expect(refused.outcome).toMatchObject({ code: 'transport-failed' });
+  });
+
+  it('the post-generate unsupported-format refusal is outcome error with no result', async () => {
+    const { events, outcome } = await collect(async () => ({
+      object: { result: 'pass', findings: [] }, readOnly: true, warnings: ['unsupported:responseFormat'],
+    }));
+    expect(events[0]).toMatchObject({ outcome: 'error' });
+    expect('result' in events[0]!).toBe(false);
+    expect(outcome).toMatchObject({ code: 'transport-failed' });
+  });
+
+  it('no event is emitted when the call is refused before the provider is reached', async () => {
+    const generate = vi.fn(answers({ result: 'pass', findings: [] }));
+    for (const locationOverrides of [
+      { readHead: async () => 'c'.repeat(40) },
+      { readDiff: async () => '   ' },
+    ] as Partial<ReviewLocation>[]) {
+      const { events } = await collect(generate, { locationOverrides });
+      expect(events).toEqual([]);
+    }
+    const unknownKind = await collect(generate, { kind: 'not-a-kind' as never });
+    expect(unknownKind.events).toEqual([]);
+    expect(unknownKind.outcome).toBeInstanceOf(ReviewTransportError);
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it('every outcome carries only the allowed keys and none of the canary text', async () => {
+    const canaries = ['CANARY-FINDING-TEXT', 'CANARY-EXTRA-PROP', 'CANARY-ERROR-MESSAGE', 'CANARY-DIFF-LINE'];
+    const generates: ApiReviewGenerate[] = [
+      async () => ({
+        object: {
+          result: 'fail', extra: canaries[1],
+          findings: [{ severity: 'major', summary: canaries[0], filePath: null, line: null }],
+        },
+        readOnly: true, usage: { inputTokens: 1, outputTokens: 2 },
+      }),
+      async () => ({ object: undefined, noObject: true, readOnly: true }),
+      async () => {
+        throw Object.assign(new Error(canaries[2]), { name: 'TimeoutError' });
+      },
+      async () => {
+        throw new Error(canaries[2]);
+      },
+    ];
+    const seen = new Set<string>();
+    for (const generate of generates) {
+      const { events } = await collect(generate, { locationOverrides: { readDiff: async () => `diff\n+${canaries[3]}\n` } });
+      expect(events).toHaveLength(1);
+      seen.add(events[0]!.outcome);
+      expect(Object.keys(events[0]!).every((key) => ALLOWED_KEYS.includes(key))).toBe(true);
+      expect('reason' in events[0]!).toBe(false);
+      const text = JSON.stringify(events[0]);
+      for (const canary of canaries) {
+        expect(text).not.toContain(canary);
+      }
+      expect(text).not.toContain('10.0.0.1');
+    }
+    expect([...seen].sort()).toEqual(['empty', 'error', 'ok', 'timeout']);
+  });
+
+  it('a credential-shaped model value is replaced by a fixed marker in the event', async () => {
+    const events: ApiReviewTelemetryEvent[] = [];
+    const secretModel = 'example/sk-' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6';
+    const run = createApiReviewTransport({
+      baseURL: 'http://10.0.0.1:4176/inception/v1',
+      model: secretModel,
+      schemaEnforcement: 'native-json-schema',
+      location: location(),
+      makeNonce: () => '0123456789abcdef',
+      generate: answers({ result: 'pass', findings: [] }),
+      onTelemetry: (event) => void events.push(event),
+    });
+    await run(request);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(events).toHaveLength(1);
+    expect(events[0]!.model).toBe('redacted');
+    expect(JSON.stringify(events[0])).not.toContain('a1B2c3D4');
+  });
+
+  it('wallSeconds is never negative when the clock steps back', async () => {
+    const now = vi.spyOn(Date, 'now');
+    now.mockReturnValueOnce(2_000_000).mockReturnValue(1_000_000);
+    try {
+      const { events } = await collect(answers({ result: 'pass', findings: [] }));
+      expect(events[0]!.wallSeconds).toBe(0);
+    } finally {
+      now.mockRestore();
+    }
+  });
+});
+
+describe('createApiReviewTransport: a failing or slow telemetry hook never changes the review', () => {
+  const pass = answers({ result: 'pass', findings: [] });
+  const build = (onTelemetry?: (event: ApiReviewTelemetryEvent) => void | Promise<void>) =>
+    createApiReviewTransport({
+      baseURL: 'http://10.0.0.1:4176/inception/v1',
+      model: 'mercury-3',
+      schemaEnforcement: 'native-json-schema',
+      location: location(),
+      makeNonce: () => '0123456789abcdef',
+      generate: pass,
+      ...(onTelemetry !== undefined ? { onTelemetry } : {}),
+    });
+
+  const strip = (r: IndependentReviewTransportResult) => ({ ...r, completedAtIso: 'x' });
+
+  it('a hook that throws, rejects or never settles leaves the result equal to the no-hook result', async () => {
+    const unhandled: unknown[] = [];
+    const listener = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', listener);
+    try {
+      const baseline = strip(await build()(request));
+      const hooks: Array<(event: ApiReviewTelemetryEvent) => void | Promise<void>> = [
+        () => {
+          throw new Error('sync boom');
+        },
+        async () => {
+          throw new Error('async boom');
+        },
+        () => new Promise<void>(() => {}),
+      ];
+      for (const hook of hooks) {
+        expect(strip(await build(hook)(request))).toEqual(baseline);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', listener);
+    }
+  });
+
+  it('the caller resumes before the hook runs', async () => {
+    const order: string[] = [];
+    const run = build(() => {
+      order.push('hook');
+    });
+    await run(request);
+    order.push('caller');
+    await vi.waitFor(() => expect(order).toContain('hook'));
+    expect(order).toEqual(['caller', 'hook']);
   });
 });
