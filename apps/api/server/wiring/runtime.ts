@@ -64,6 +64,8 @@ import {
   type WorkCrossContextDelegates,
 } from "./work/composition";
 import { configureTelemetryReadComposition } from "./telemetry/composition";
+import { AttemptDiffFactsAdapter, cloneForAttemptFromProfiles } from "@fleet/work-execution";
+import type { AttemptDiffFactsPort } from "@fleet/evidence-and-acceptance";
 import { readOwnerDecisionReferencesFromAttempt } from "@fleet/work-execution";
 import { readAcceptanceForAttempt } from "@fleet/work-execution";
 
@@ -418,7 +420,15 @@ export function configureFleetApiRuntime(options?: FleetApiRuntimeOptions | null
   });
   // The attempt lookup below is filled in once the work composition exists;
   // the evidence delegates only run at assessment time.
-  const attemptLookup: { inspectAttempt?: InspectAttemptUseCase } = {};
+  const attemptLookup: { inspectAttempt?: InspectAttemptUseCase; attemptDiffFacts?: AttemptDiffFactsPort } = {};
+  // The diff-facts read is bound once the work composition exists; until then it
+  // answers not-configured, which acceptance reads as unknown, never as an empty diff.
+  const attemptDiffFacts: AttemptDiffFactsPort = {
+    readAttemptDiffFacts: async (request) =>
+      attemptLookup.attemptDiffFacts !== undefined
+        ? attemptLookup.attemptDiffFacts.readAttemptDiffFacts(request)
+        : { outcome: "unavailable", reason: "not-configured" },
+  };
   const ownerDecisionDelegate: EvidenceOwnerDecisionDelegate = {
     // The coordination request's own authorization rule decides; this
     // delegate calls the supplier's application port, never its repository.
@@ -448,6 +458,7 @@ export function configureFleetApiRuntime(options?: FleetApiRuntimeOptions | null
     {
       ownerDecision: ownerDecisionDelegate,
       attemptOwnerDecision: attemptOwnerDecisionDelegate,
+      attemptDiffFacts,
     },
   );
 
@@ -717,6 +728,14 @@ export function configureFleetApiRuntime(options?: FleetApiRuntimeOptions | null
   );
   workLookup.inspectWorkOrder = work.inspectWorkOrder;
   attemptLookup.inspectAttempt = work.inspectAttempt;
+  if (work.attemptExecutorFor !== undefined) {
+    const executorFor = work.attemptExecutorFor;
+    attemptLookup.attemptDiffFacts = new AttemptDiffFactsAdapter({
+      inspectAttempt: work.inspectAttempt,
+      cloneFor: (attempt) => cloneForAttemptFromProfiles(operator.listProjectProfiles, attempt),
+      executorFor,
+    });
+  }
 
   if (stateDir !== undefined && changeFeed !== null) {
     // Each watched file key must match the stores' path.resolve form.

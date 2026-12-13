@@ -11,6 +11,7 @@ import {
   IndependentReviewAdapter,
   OwnerDecisionAdapter,
   VerificationExecutorAdapter,
+  type AttemptDiffFactsPort,
   type AttemptOwnerDecisionDelegate,
   type IndependentReviewTransportResult,
   type OwnerDecisionDelegate,
@@ -42,6 +43,12 @@ export interface EvidenceCrossContextDelegates {
   readonly ownerDecision?: OwnerDecisionDelegate;
   /** Reads the attempt record that carries the frozen owner decision doors. */
   readonly attemptOwnerDecision?: AttemptOwnerDecisionDelegate;
+  /**
+   * The read-only attempt diff facts read. Bound: a zero-finding review pass is
+   * judged against the diff and an unreadable diff reads it as unknown. Absent:
+   * the diff rule is not applied (this root has no lane-host executors).
+   */
+  readonly attemptDiffFacts?: AttemptDiffFactsPort;
 }
 
 export interface EvidenceUseCasesOptions {
@@ -155,6 +162,7 @@ export function createConfiguredEvidenceUseCases(
       ...(forgeMode === "none" ? { forgeMode: "none" as const } : {}),
       ownerDecisionPort,
       attemptOwnerDecisionPort,
+      ...(crossContext?.attemptDiffFacts !== undefined ? { attemptDiffFacts: crossContext.attemptDiffFacts } : {}),
     }),
     inspectAcceptanceEvidence: new InspectAcceptanceEvidenceUseCase({ repo }),
     recordFindingDisposition: new RecordFindingDispositionUseCase({ repo }),

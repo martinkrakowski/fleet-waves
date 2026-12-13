@@ -20,8 +20,9 @@ import {
   type AcceptanceBlockerKind,
 } from '../../domain/acceptance-blockers.js';
 import type { EvidenceAssessmentRecord, ReviewReceiptRecord } from '../../domain/evidence-records.js';
-import type { ReviewTally } from '../../domain/review-selection.js';
+import type { ReviewDiffFacts, ReviewTally } from '../../domain/review-selection.js';
 import {
+  REVIEW_DIFF_FACTS_UNREADABLE,
   decideReviewReceiptOutcome,
   isAttemptReceiptSubject,
   isReceiptAboutAssessment,
@@ -35,6 +36,7 @@ import { isSameModelFamily, underlyingModelFamily } from '../../domain/entities/
 import type { EvidenceAssessmentRepositoryPort } from '../ports/out/EvidenceAssessmentRepositoryPort.out-port.js';
 import type { ForgeEvidencePort } from '../ports/out/ForgeEvidencePort.out-port.js';
 import type { OwnerDecisionPort } from '../ports/out/OwnerDecisionPort.out-port.js';
+import type { AttemptDiffFactsPort } from '../ports/out/AttemptDiffFactsPort.out-port.js';
 import type { AttemptOwnerDecisionPort } from '../ports/out/AttemptOwnerDecisionPort.out-port.js';
 import type {
   AssessHeadAcceptancePort,
@@ -62,9 +64,48 @@ export interface AssessHeadAcceptanceDependencies {
   readonly ownerDecisionPort?: OwnerDecisionPort;
   /** Reads the one-way doors the frozen brief named for this attempt. */
   readonly attemptOwnerDecisionPort?: AttemptOwnerDecisionPort;
+  /**
+   * Reads the candidate's diff facts (size and touched paths). Bound: a
+   * zero-finding `pass` on a large diff touching protected code needs another
+   * review, and a diff that cannot be read reads that pass as unknown. Absent:
+   * the rule is not applied (today's behaviour).
+   */
+  readonly attemptDiffFacts?: AttemptDiffFactsPort;
 }
 
 const NOT_IMPLEMENTED = 'Not implemented: AssessHeadAcceptanceUseCase';
+
+/**
+ * The diff facts a zero-finding pass is judged against, read once per
+ * assessment and only when some current receipt is a zero-finding pass on an
+ * attempt subject. `undefined` (no port, a chain or brief subject, or no such
+ * receipt) leaves today's behaviour; a port that answers `unavailable` or throws
+ * is the unreadable marker, never an empty diff.
+ */
+async function readDiffFactsFor(
+  port: AttemptDiffFactsPort | undefined,
+  assessment: EvidenceAssessmentRecord,
+): Promise<ReviewDiffFacts | typeof REVIEW_DIFF_FACTS_UNREADABLE | undefined> {
+  if (
+    port === undefined ||
+    assessment.attemptId.startsWith('chain:') ||
+    assessment.attemptId.startsWith('brief:') ||
+    !assessment.reviewReceipts.some(
+      (receipt) => receipt.candidateHeadSha === assessment.candidateHeadSha && receipt.result === 'pass' && receipt.findings.length === 0,
+    )
+  ) {
+    return undefined;
+  }
+  try {
+    const read = await port.readAttemptDiffFacts({
+      attemptId: assessment.attemptId,
+      headCommit: assessment.candidateHeadSha,
+    });
+    return read.outcome === 'read' ? { changedLines: read.changedLines, files: read.files } : REVIEW_DIFF_FACTS_UNREADABLE;
+  } catch {
+    return REVIEW_DIFF_FACTS_UNREADABLE;
+  }
+}
 
 /**
  * The assessment scope. `full` is always the complete assessment, including
@@ -217,7 +258,10 @@ function selectReviewEvidence(assessment: EvidenceAssessmentRecord): {
  *   findings are carried, never dispositioned) adds zero blockers, and a
  *   `pass` of kind `code-review` (default) satisfies the passing gate.
  */
-function collectReviewBlockers(assessment: EvidenceAssessmentRecord): readonly AcceptanceBlocker[] {
+function collectReviewBlockers(
+  assessment: EvidenceAssessmentRecord,
+  diffFacts?: ReviewDiffFacts | typeof REVIEW_DIFF_FACTS_UNREADABLE,
+): readonly AcceptanceBlocker[] {
   const selection = selectReviewEvidence(assessment);
   if (selection.reviews.length === 0) {
     return [acceptanceBlocker('review-missing', 'no independent review was recorded for this candidate head')];
@@ -236,7 +280,7 @@ function collectReviewBlockers(assessment: EvidenceAssessmentRecord): readonly A
   );
   let passing = false;
   for (const receipt of [...selection.latest, ...selection.notAbout]) {
-    const decision = decideReviewReceiptOutcome(receipt, outOfScopeResolvedFindingIds, unresolvedFindingIds);
+    const decision = decideReviewReceiptOutcome(receipt, outOfScopeResolvedFindingIds, unresolvedFindingIds, diffFacts);
     if (decision.outcome === 'fail') {
       blockers.push(
         acceptanceBlocker(
@@ -254,6 +298,31 @@ function collectReviewBlockers(assessment: EvidenceAssessmentRecord): readonly A
           acceptanceBlocker(
             'review-missing',
             `review by '${receipt.reviewerModel}' failed for this head with no findings (unparseable-verdict, receipt '${receipt.id}')`,
+          ),
+        );
+      }
+      // A zero-finding pass is judged against the diff; when the diff could not
+      // be read it is unknown, and the blocker names that (fixed text only).
+      if (diffFacts === REVIEW_DIFF_FACTS_UNREADABLE && receipt.result === 'pass' && receipt.findings.length === 0) {
+        blockers.push(
+          acceptanceBlocker(
+            'review-missing',
+            'the candidate diff could not be read, so a review pass with no findings cannot be accepted',
+          ),
+        );
+      }
+      // A diff with no changed files is likewise never a measured small diff.
+      if (
+        diffFacts !== undefined &&
+        diffFacts !== REVIEW_DIFF_FACTS_UNREADABLE &&
+        diffFacts.files.length === 0 &&
+        receipt.result === 'pass' &&
+        receipt.findings.length === 0
+      ) {
+        blockers.push(
+          acceptanceBlocker(
+            'review-missing',
+            'the candidate diff is empty, so a review pass with no findings cannot be accepted',
           ),
         );
       }
@@ -514,7 +583,7 @@ export class AssessHeadAcceptanceUseCase implements AssessHeadAcceptancePort {
     const blockers: AcceptanceBlocker[] = [
       ...doorBlockers,
       ...collectCheckBlockers(assessment),
-      ...collectReviewBlockers(assessment),
+      ...collectReviewBlockers(assessment, await readDiffFactsFor(deps.attemptDiffFacts, assessment)),
       ...collectFindingBlockers(assessment),
     ];
 

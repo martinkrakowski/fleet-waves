@@ -208,42 +208,57 @@ function isPureDomainPath(normalizedPath: string): boolean {
 }
 
 /**
- * Whether the diff facts (hostile-input safe: never throws) describe a large
- * diff (at least `ZERO_FINDING_PASS_DIFF_LINE_THRESHOLD` changed lines)
- * touching pure domain code or a protected path. Malformed values read as
- * `false`.
+ * The caller's marker that the candidate's diff facts could not be read. A
+ * zero-finding `pass` then reads as `unknown`, never as a pass on a diff nobody
+ * measured.
+ */
+export const REVIEW_DIFF_FACTS_UNREADABLE = 'unreadable' as const;
+
+/**
+ * Whether a zero-finding `pass` needs a non-zero-finding review for these diff
+ * facts (hostile-input safe: never throws). Only `undefined` (no facts supplied
+ * at all) bypasses the rule. The unreadable marker, a malformed value, a path
+ * that is not a string, or a changed-line count that is not a safe non-negative
+ * integer all read as `true`: an unmeasured diff is never a small diff. A
+ * well-formed diff needs it when it has at least
+ * `ZERO_FINDING_PASS_DIFF_LINE_THRESHOLD` changed lines touching pure domain code
+ * or a protected path.
  */
 function requiresNonZeroFindingReview(diffFacts: unknown): boolean {
+  if (diffFacts === undefined) {
+    return false;
+  }
   try {
-    if (!isPlainRecordObject(diffFacts)) {
-      return false;
+    if (diffFacts === REVIEW_DIFF_FACTS_UNREADABLE || !isPlainRecordObject(diffFacts)) {
+      return true;
     }
     const changedLines = ownProp(diffFacts, 'changedLines');
-    if (
-      typeof changedLines !== 'number' ||
-      !Number.isSafeInteger(changedLines) ||
-      changedLines < ZERO_FINDING_PASS_DIFF_LINE_THRESHOLD
-    ) {
-      return false;
+    if (typeof changedLines !== 'number' || !Number.isSafeInteger(changedLines) || changedLines < 0) {
+      return true;
     }
     const files = ownProp(diffFacts, 'files');
     if (!Array.isArray(files)) {
-      return false;
+      return true;
+    }
+    // An empty diff (no changed files) is not a measured small diff: a pass that
+    // reviewed nothing is never accepted.
+    if (files.length === 0) {
+      return true;
     }
     let relevant = false;
     for (let index = 0; index < files.length; index += 1) {
       const descriptor = Object.getOwnPropertyDescriptor(files, index);
       if (descriptor === undefined || typeof descriptor.value !== 'string') {
-        return false;
+        return true;
       }
       const normalized = descriptor.value.replace(/^(?:\.\/)+/, '');
       if (isPureDomainPath(normalized) || isProtectedDiffPath(normalized)) {
         relevant = true;
       }
     }
-    return relevant;
+    return changedLines >= ZERO_FINDING_PASS_DIFF_LINE_THRESHOLD && relevant;
   } catch {
-    return false;
+    return true;
   }
 }
 
@@ -286,8 +301,11 @@ function findingIdOf(finding: unknown): string | null {
  *   `ZERO_FINDING_PASS_DIFF_LINE_THRESHOLD` changed lines) touching pure
  *   domain code or a `lane-diff-check` protected path (owner decision D3): a
  *   clean review of such a diff must be confirmed by another round on a
- *   different reviewer seat. When `diffFacts` is omitted or malformed the
- *   check is bypassed and the receipt evaluates exactly as before.
+ *   different reviewer seat. Only an omitted `diffFacts` bypasses the check
+ *   (the receipt then evaluates exactly as before); the unreadable marker
+ *   (`REVIEW_DIFF_FACTS_UNREADABLE`) and any malformed value read the
+ *   zero-finding pass as `unknown`, because an unmeasured diff is never a
+ *   small diff.
  * - `fail` when any `blocker` or `major` finding is unresolved: with
  *   `unresolvedFindingIds` supplied, a finding is unresolved when that set
  *   holds its id, or (on a `fail` receipt) the id is not resolved by an
@@ -301,7 +319,7 @@ export function decideReviewReceiptOutcome(
   receipt: unknown,
   outOfScopeResolvedFindingIds?: ReadonlySet<string>,
   unresolvedFindingIds?: ReadonlySet<string>,
-  diffFacts?: ReviewDiffFacts,
+  diffFacts?: ReviewDiffFacts | typeof REVIEW_DIFF_FACTS_UNREADABLE,
 ):
   | { readonly outcome: 'unknown'; readonly unknownReason: ReviewUnknownReason | null }
   | { readonly outcome: 'fail' }

@@ -405,7 +405,19 @@ describe('apps/api runtime wiring', () => {
               implementerModel: 'seat/implementer',
               readOnlyVerified: true,
               result: 'pass',
-              findings: [],
+              // One anchored nit: a zero-finding pass needs a readable diff (attempt diff facts).
+              findings: [
+                {
+                  findingId: 'f-nit-408',
+                  severity: 'nit',
+                  summary: 'a small remark',
+                  filePath: 'docs/a.md',
+                  line: 1,
+                  state: 'unresolved',
+                  dispositionReason: null,
+                  dispositionEvidenceRef: null,
+                },
+              ],
               evidenceRef: `ev-${attemptId}`,
               policyRevision: 'pol-1',
               completedAtIso: '2026-10-15T10:00:00Z',
@@ -1185,7 +1197,19 @@ describe('KEY0c3: unsigned owner grants refuse through the API wiring', () => {
           implementerModel: 'seat/implementer',
           readOnlyVerified: true,
           result: 'pass',
-          findings: [],
+          // One anchored nit: a zero-finding pass needs a readable diff (attempt diff facts).
+          findings: [
+            {
+              findingId: 'f-nit-1188',
+              severity: 'nit',
+              summary: 'a small remark',
+              filePath: 'docs/a.md',
+              line: 1,
+              state: 'unresolved',
+              dispositionReason: null,
+              dispositionEvidenceRef: null,
+            },
+          ],
           evidenceRef: `ev-${attemptId}`,
           policyRevision: 'pol-1',
           completedAtIso: '2026-10-15T10:00:00Z',

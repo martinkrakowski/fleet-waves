@@ -10,13 +10,15 @@
  * assessment, not "Assessment not found".
  */
 
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 
 import { afterAll, describe, expect, it } from "vitest";
 
 import { assessmentIdForAttempt } from "@fleet/evidence-and-acceptance";
+import { ProjectProfileRepositoryAdapter } from "@fleet/operator-coordination";
 import type { AcceptanceAssessmentPort } from "@fleet/work-execution";
 import type { AcceptanceEvidencePort } from "@fleet/work-execution";
 
@@ -52,7 +54,8 @@ function makeInstallation() {
 }
 
 /** The collected attempt whose recorded seat implemented HEAD_SHA. */
-function makeAttempt() {
+function makeAttempt(overrides: { head?: string; base?: string; worktreePath?: string } = {}) {
+  const head = overrides.head ?? HEAD_SHA;
   return {
     id: ATTEMPT_ID,
     ownerDecisionReferences: [],
@@ -60,8 +63,8 @@ function makeAttempt() {
     kind: "initial",
     fixNumber: 0,
     priorAttemptId: null,
-    worktreePath: "/tmp/opencode/lanes/a1",
-    baseCommit: BASE_COMMIT,
+    worktreePath: overrides.worktreePath ?? "/tmp/opencode/lanes/a1",
+    baseCommit: overrides.base ?? BASE_COMMIT,
     state: "collected",
     outcome: "done",
     briefDigest: "digest-1",
@@ -69,8 +72,8 @@ function makeAttempt() {
     sessionId: "session-1",
     completionReceipt: null,
     artifacts: {
-      headCommit: HEAD_SHA,
-      commitsSinceBase: [HEAD_SHA],
+      headCommit: head,
+      commitsSinceBase: [head],
       collectedArtifactPaths: [],
       notes: "present",
     },
@@ -96,7 +99,9 @@ async function storeAcceptedAssessment(
   stateDir: string,
   assessmentId: string,
   recordAttemptId: string = ATTEMPT_ID,
+  options: { readonly zeroFindingReview?: boolean; readonly headSha?: string } = {},
 ) {
+  const headSha = options.headSha ?? HEAD_SHA;
   const evidence = createConfiguredEvidenceUseCases(
     { stateDir, installation: makeInstallation() },
     {
@@ -113,7 +118,7 @@ async function storeAcceptedAssessment(
     assessmentId,
     projectId: PROJECT_ID,
     attemptId: recordAttemptId,
-    candidateHeadSha: HEAD_SHA,
+    candidateHeadSha: headSha,
     policyRevision: POLICY_REVISION,
     hostId: "host-1",
     implementerModel: IMPLEMENTER_MODEL,
@@ -128,12 +133,12 @@ async function storeAcceptedAssessment(
       assessmentId,
       projectId: PROJECT_ID,
       attemptId: recordAttemptId,
-      candidateHeadSha: HEAD_SHA,
+      candidateHeadSha: headSha,
       hostId: "host-1",
       procedureName: "typecheck",
       result: "pass",
       exitCode: 0,
-      evidenceRef: `seed@${HEAD_SHA}`,
+      evidenceRef: `seed@${headSha}`,
       policyRevision: POLICY_REVISION,
       completedAtIso: "2026-10-15T08:00:00.000Z",
     },
@@ -147,26 +152,46 @@ async function storeAcceptedAssessment(
       assessmentId,
       projectId: PROJECT_ID,
       attemptId: recordAttemptId,
-      candidateHeadSha: HEAD_SHA,
+      candidateHeadSha: headSha,
       reviewerModel: REVIEWER_MODEL,
       implementerModel: IMPLEMENTER_MODEL,
       readOnlyVerified: true,
       result: "pass",
-      findings: [],
-      evidenceRef: `review-seed@${HEAD_SHA}`,
+      // One anchored nit keeps the seeded pass off the zero-finding rule, which
+      // needs a readable diff; the zero-finding case is its own test below.
+      findings: options.zeroFindingReview === true
+        ? []
+        : [
+            {
+              findingId: `rr-${assessmentId}-1:f-1`,
+              severity: "nit",
+              summary: "a small remark",
+              filePath: "docs/a.md",
+              line: 1,
+              state: "unresolved",
+              dispositionReason: null,
+              dispositionEvidenceRef: null,
+            },
+          ],
+      evidenceRef: `review-seed@${headSha}`,
       policyRevision: POLICY_REVISION,
       completedAtIso: "2026-10-15T08:05:00.000Z",
     },
   });
   expect(reviewReceipt.outcome).toBe("recorded");
 
+  if (options.zeroFindingReview === true) {
+    // Stored but deliberately not assessed: the runtime's assess delegate is the
+    // subject of that test, and nothing reads the return value.
+    return undefined as never;
+  }
   const stored = await evidence.assessHeadAcceptance.assessHeadAcceptance({
     assessmentId,
-    candidateHeadSha: HEAD_SHA,
+    candidateHeadSha: headSha,
     policyRevision: POLICY_REVISION,
   });
   expect(stored.outcome).toBe("accepted");
-  expect(stored.outcome === "accepted" && stored.candidateHeadSha).toBe(HEAD_SHA);
+  expect(stored.outcome === "accepted" && stored.candidateHeadSha).toBe(headSha);
   return stored;
 }
 
@@ -182,6 +207,102 @@ async function stateDirSnapshot(stateDir: string): Promise<Map<string, string>> 
   }
   return snapshot;
 }
+
+describe("the API runtime reads the attempt diff facts", () => {
+  it("an unreadable diff blocks a zero-finding review pass through the runtime's assess delegate", async () => {
+    const stateDir = await makeTempDir();
+    const assessmentId = assessmentIdForAttempt(ATTEMPT_ID);
+    await storeAcceptedAssessment(stateDir, assessmentId, ATTEMPT_ID, { zeroFindingReview: true });
+    await writeFile(join(stateDir, "attempts.json"), `${JSON.stringify([makeAttempt()], null, 2)}\n`, "utf8");
+
+    configureFleetApiRuntime({ stateDir, installation: makeInstallation() });
+    try {
+      const work = workComposition();
+      const acceptancePort = (work.requestAttemptAcceptance as unknown as {
+        deps: { acceptancePort: AcceptanceAssessmentPort };
+      }).deps.acceptancePort;
+      const assessed = await acceptancePort.assessHeadAcceptance({
+        attemptId: ATTEMPT_ID,
+        workOrderId: "wo-1",
+        candidateHeadSha: HEAD_SHA,
+        policyRevision: POLICY_REVISION,
+      });
+      // No project clone is declared, so the diff is unreadable: never accepted.
+      expect(assessed.outcome).toBe("rejected");
+      expect(JSON.stringify(assessed)).toContain(
+        "the candidate diff could not be read, so a review pass with no findings cannot be accepted",
+      );
+    } finally {
+      configureFleetApiRuntime(null);
+    }
+  });
+
+  it("a zero-finding pass with a readable small diff is accepted through the runtime (the adapter is bound and consulted)", async () => {
+    const stateDir = await makeTempDir();
+    const root = await makeTempDir();
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], {
+        cwd,
+        encoding: "utf8",
+      }).trim();
+    const clone = join(root, "clone");
+    await mkdir(clone);
+    git(clone, "init", "-q", "-b", "main");
+    await writeFile(join(clone, "README.md"), "base\n");
+    git(clone, "add", ".");
+    git(clone, "commit", "-q", "-m", "base");
+    const base = git(clone, "rev-parse", "HEAD");
+    await mkdir(join(clone, "docs"));
+    await writeFile(join(clone, "docs", "a.md"), "x\n");
+    git(clone, "add", ".");
+    git(clone, "commit", "-q", "-m", "head");
+    const head = git(clone, "rev-parse", "HEAD");
+    const worktreeRoot = join(root, "worktrees");
+    await new ProjectProfileRepositoryAdapter({ stateDir }).saveProfile({
+      projectId: PROJECT_ID,
+      displayName: "Project",
+      repository: "https://github.com/example/repo",
+      designatedDispatcherHost: "here",
+      policyRevision: POLICY_REVISION,
+      maxConcurrentLanes: 1,
+      runnerCapabilities: {},
+      revision: 0,
+      updatedAtIso: "2026-10-31T00:00:00Z",
+      status: "active",
+      defaultBranch: null,
+      clones: { here: { path: clone, worktreeRoot } },
+      gateProcedures: [],
+      defaultAllowedPathPrefixes: [],
+      lastProbe: null,
+    });
+    const assessmentId = assessmentIdForAttempt(ATTEMPT_ID);
+    await storeAcceptedAssessment(stateDir, assessmentId, ATTEMPT_ID, { zeroFindingReview: true, headSha: head });
+    // The worktree path does not exist: the diff is read from the clone.
+    await writeFile(
+      join(stateDir, "attempts.json"),
+      `${JSON.stringify([makeAttempt({ head, base, worktreePath: join(worktreeRoot, "a1") })], null, 2)}\n`,
+      "utf8",
+    );
+
+    configureFleetApiRuntime({ stateDir, installation: makeInstallation() });
+    try {
+      const work = workComposition();
+      const acceptancePort = (work.requestAttemptAcceptance as unknown as {
+        deps: { acceptancePort: AcceptanceAssessmentPort };
+      }).deps.acceptancePort;
+      const assessed = await acceptancePort.assessHeadAcceptance({
+        attemptId: ATTEMPT_ID,
+        workOrderId: "wo-1",
+        candidateHeadSha: head,
+        policyRevision: POLICY_REVISION,
+      });
+      // Accepted only if the runtime bound the adapter and it read the clone.
+      expect(assessed.outcome).toBe("accepted");
+    } finally {
+      configureFleetApiRuntime(null);
+    }
+  });
+});
 
 describe("assessment id cross-root (L9 M17)", () => {
   it("assessmentIdForAttempt prefixes the attempt id", () => {

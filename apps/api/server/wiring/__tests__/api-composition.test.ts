@@ -458,6 +458,48 @@ describe("configured compositions execute real operations", () => {
     expect(persisted.outcome).toBe("found");
   });
 
+  it("evidence composition forwards the attempt diff facts read into the acceptance assessment", async () => {
+    const stateDir = await makeTempDir();
+    const calls: unknown[] = [];
+    const evidence = createConfiguredEvidenceUseCases(
+      { stateDir },
+      {
+        attemptDiffFacts: {
+          readAttemptDiffFacts: async (request) => {
+            calls.push(request);
+            return { outcome: "unavailable", reason: "unreadable" };
+          },
+        },
+      },
+    );
+    await evidence.requestVerification.execute(VERIFICATION_REQUEST);
+    const recorded = await evidence.recordReviewReceipt.execute({
+      assessmentId: VERIFICATION_REQUEST.assessmentId,
+      receipt: {
+        id: "rr-zero-1",
+        assessmentId: VERIFICATION_REQUEST.assessmentId,
+        projectId: VERIFICATION_REQUEST.projectId,
+        attemptId: VERIFICATION_REQUEST.attemptId,
+        candidateHeadSha: VERIFICATION_REQUEST.candidateHeadSha,
+        reviewerModel: "other-vendor/reviewer-model",
+        implementerModel: VERIFICATION_REQUEST.implementerModel,
+        readOnlyVerified: true,
+        result: "pass",
+        findings: [],
+        evidenceRef: "review@def5678",
+        policyRevision: VERIFICATION_REQUEST.policyRevision,
+        completedAtIso: "2026-10-15T10:00:00.000Z",
+      },
+    });
+    expect(recorded.outcome).toBe("recorded");
+    await evidence.assessHeadAcceptance.assessHeadAcceptance({
+      assessmentId: VERIFICATION_REQUEST.assessmentId,
+      candidateHeadSha: VERIFICATION_REQUEST.candidateHeadSha,
+      policyRevision: VERIFICATION_REQUEST.policyRevision,
+    });
+    expect(calls).toEqual([{ attemptId: "att-api-1", headCommit: "def5678" }]);
+  });
+
   it("knowledge composition captures, checks, accepts, publishes and supersedes keepers", async () => {
     const stateDir = await makeTempDir();
     const knowledge = createConfiguredKnowledgeComposition({ stateDir });

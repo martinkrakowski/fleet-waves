@@ -84,7 +84,19 @@ describe('Fleet CLI composition root cross-process safe persistence', () => {
           implementerModel: 'openrouter/openai/gpt-4o',
           readOnlyVerified: true,
           result: 'pass',
-          findings: [],
+          // One anchored nit: a zero-finding pass needs a readable diff (attempt diff facts).
+          findings: [
+            {
+              findingId: 'f-nit-87',
+              severity: 'nit',
+              summary: 'a small remark',
+              filePath: 'docs/a.md',
+              line: 1,
+              state: 'unresolved',
+              dispositionReason: null,
+              dispositionEvidenceRef: null,
+            },
+          ],
           evidenceRef: 'evidence-ref-a',
           policyRevision: 'policy-v1',
           completedAtIso: '2026-10-15T10:00:00.000Z',
@@ -118,7 +130,19 @@ describe('Fleet CLI composition root cross-process safe persistence', () => {
           implementerModel: 'openrouter/openai/gpt-4o',
           readOnlyVerified: true,
           result: 'pass',
-          findings: [],
+          // One anchored nit: a zero-finding pass needs a readable diff (attempt diff facts).
+          findings: [
+            {
+              findingId: 'f-nit-121',
+              severity: 'nit',
+              summary: 'a small remark',
+              filePath: 'docs/a.md',
+              line: 1,
+              state: 'unresolved',
+              dispositionReason: null,
+              dispositionEvidenceRef: null,
+            },
+          ],
           evidenceRef: 'evidence-ref-b',
           policyRevision: 'policy-v1',
           completedAtIso: '2026-10-15T10:00:00.000Z',
@@ -303,7 +327,19 @@ describe('Fleet CLI composition root cross-process safe persistence', () => {
           implementerModel: 'openrouter/openai/gpt-4o',
           readOnlyVerified: true,
           result: 'pass',
-          findings: [],
+          // One anchored nit: a zero-finding pass needs a readable diff (attempt diff facts).
+          findings: [
+            {
+              findingId: 'f-nit-306',
+              severity: 'nit',
+              summary: 'a small remark',
+              filePath: 'docs/a.md',
+              line: 1,
+              state: 'unresolved',
+              dispositionReason: null,
+              dispositionEvidenceRef: null,
+            },
+          ],
           evidenceRef: 'evidence-ref-corrupt',
           policyRevision: 'policy-v1',
           completedAtIso: '2026-10-15T10:00:00.000Z',

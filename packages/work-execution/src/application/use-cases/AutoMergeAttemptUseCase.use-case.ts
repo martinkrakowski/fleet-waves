@@ -38,6 +38,7 @@ import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.o
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { AttemptOwnerDecisionPort } from '../ports/out/AttemptOwnerDecisionPort.out-port.js';
+import type { AttemptDiffFactsPort, AttemptDiffFactsResult } from '../ports/out/AttemptDiffFactsPort.out-port.js';
 import type {
   EvaluateAttemptGatePort,
   EvaluateAttemptGateResult,
@@ -88,6 +89,12 @@ export interface AutoMergeAttemptDependencies {
   readonly workOrderRepo: WorkOrderRepositoryPort;
   readonly journal: ExecutionJournalPort;
   readonly attemptOwnerDecisionPort?: AttemptOwnerDecisionPort;
+  /**
+   * Reads the attempt's touched paths (read-only). Bound: a head whose diff
+   * cannot be read is never merged by policy, and a touched decision-machinery
+   * or protected path is a door. Absent: no path check (today's behaviour).
+   */
+  readonly attemptDiffFacts?: AttemptDiffFactsPort;
   readonly evaluateAttemptGate?: EvaluateAttemptGatePort;
   readonly acceptancePort?: AcceptanceAssessmentPort;
   readonly routing?: AutoMergeOwnerRoutingPort;
@@ -289,8 +296,29 @@ export class AutoMergeAttemptUseCase implements AutoMergeAttemptPort {
 
     // 10. One-way doors, then risk and forge mode (A4, in the domain's order).
     const doors = await this.readDoors(deps, attempt.id);
+    let touchedPaths: readonly string[] | undefined;
+    if (deps.attemptDiffFacts !== undefined) {
+      let facts: AttemptDiffFactsResult | null = null;
+      try {
+        facts = await deps.attemptDiffFacts.readAttemptDiffFacts({ attemptId: attempt.id, headCommit: head });
+      } catch {
+        facts = null;
+      }
+      if (facts === null || facts.outcome !== 'read') {
+        return this.notMerged(headCtx, 'doors-unreadable', 'the touched paths could not be read', [
+          'the touched paths could not be read',
+        ]);
+      }
+      if (facts.files.length === 0) {
+        return this.notMerged(headCtx, 'doors-unreadable', 'the attempt diff is empty', [
+          'the attempt diff is empty',
+        ]);
+      }
+      touchedPaths = facts.files;
+    }
     const ineligibility = autoMergeIneligibility({
       doors,
+      ...(touchedPaths !== undefined ? { touchedPaths } : {}),
       risk: resolveWorkOrderRisk(workOrder),
       allowHighRisk: settings.settings.allowHighRisk,
       forgeMode: settings.settings.forgeMode,

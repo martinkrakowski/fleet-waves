@@ -11,6 +11,7 @@ import { describe, expect, it } from 'vitest';
 
 import { AutoMergeAttemptUseCase } from '../AutoMergeAttemptUseCase.use-case.js';
 import type { AutoMergeAttemptDependencies } from '../AutoMergeAttemptUseCase.use-case.js';
+import type { AttemptDiffFactsPort, AttemptDiffFactsResult } from '../../ports/out/AttemptDiffFactsPort.out-port.js';
 import type { AutoMergeSettingsAnswer, AutoMergeSettingsPort } from '../../ports/out/AutoMergeSettingsPort.out-port.js';
 import type { AttemptRepositoryPort } from '../../ports/out/AttemptRepositoryPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../../ports/out/WorkOrderRepositoryPort.out-port.js';
@@ -917,5 +918,73 @@ describe('AutoMergeAttemptUseCase (AM4a-2)', () => {
     const entries = await built.journal.listJournalEntriesForAttempt(ATTEMPT_ID);
     const acceptEntries = entries.filter((entry) => entry.id.startsWith(ATTEMPT_ID + ':accept:'));
     expect(acceptEntries).toHaveLength(0);
+  });
+});
+
+describe('AutoMergeAttemptUseCase touched paths (read-only diff facts)', () => {
+
+  function factsPort(answer: AttemptDiffFactsResult | Error): AttemptDiffFactsPort & { calls: unknown[] } {
+    const calls: unknown[] = [];
+    return {
+      calls,
+      readAttemptDiffFacts: async (request) => {
+        calls.push(request);
+        if (answer instanceof Error) {
+          throw answer;
+        }
+        return answer;
+      },
+    };
+  }
+
+  it('treats a touched decision-machinery path as a door and never asks the gate', async () => {
+    for (const path of ['packages/work-execution/src/domain/auto-merge.ts', 'apps/cli/src/conductor.ts', '.github/workflows/ci.yml']) {
+      const port = factsPort({ outcome: 'read', changedLines: 3, files: ['docs/a.md', path] });
+      const built = build({ attemptDiffFacts: port });
+      await seed(built);
+      const result = await built.run();
+      expect(result).toMatchObject({ outcome: 'not-merged', reason: 'door-named' });
+      expect(built.gate.calls).toBe(0);
+      expect(port.calls).toHaveLength(1);
+    }
+  });
+
+  it('continues to the gate when the touched paths are ordinary', async () => {
+    const built = build({ attemptDiffFacts: factsPort({ outcome: 'read', changedLines: 3, files: ['docs/a.md'] }) });
+    await seed(built);
+    await built.run();
+    expect(built.gate.calls).toBe(1);
+  });
+
+  it('never merges on an unreadable diff and routes it as unreadable, not as an empty diff', async () => {
+    for (const answer of [
+      { outcome: 'unavailable', reason: 'unreadable' } as const,
+      { outcome: 'unavailable', reason: 'too-large' } as const,
+      { outcome: 'unavailable', reason: 'not-configured' } as const,
+      new Error('boom'),
+    ]) {
+      const built = build({ attemptDiffFacts: factsPort(answer) });
+      await seed(built);
+      const result = await built.run();
+      expect(result).toMatchObject({ outcome: 'not-merged', reason: 'doors-unreadable', route: 'attention' });
+      expect(built.gate.calls).toBe(0);
+      expect(built.forge.calls).toBe(0);
+    }
+  });
+
+  it('an empty diff keeps the door shut and never runs the door check', async () => {
+    const built = build({ attemptDiffFacts: factsPort({ outcome: 'read', changedLines: 0, files: [] }) });
+    await seed(built);
+    const result = await built.run();
+    expect(result).toMatchObject({ outcome: 'not-merged', reason: 'doors-unreadable', route: 'attention' });
+    expect(built.gate.calls).toBe(0);
+    expect(built.forge.calls).toBe(0);
+  });
+
+  it('keeps today’s behaviour when the port is not wired', async () => {
+    const built = build();
+    await seed(built);
+    await built.run();
+    expect(built.gate.calls).toBe(1);
   });
 });

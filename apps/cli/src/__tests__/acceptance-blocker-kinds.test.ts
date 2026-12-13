@@ -110,7 +110,20 @@ function pendingAssessment(
             implementerModel: 'openrouter/openai/gpt-4o',
             readOnlyVerified: true,
             result: 'pass',
-            findings: [],
+            // One anchored nit, so the seeded pass is not a zero-finding pass
+            // (that kind needs a readable diff; see attempt-diff-facts-wiring).
+            findings: [
+              {
+                findingId: `rr-${attemptId}:f-1`,
+                severity: 'nit' as const,
+                summary: 'a small remark',
+                filePath: 'docs/a.md',
+                line: 1,
+                state: 'unresolved' as const,
+                dispositionReason: null,
+                dispositionEvidenceRef: null,
+              },
+            ],
             evidenceRef: `review-seed@${headSha}`,
             policyRevision: 'policy-v1',
             completedAtIso: '2026-10-15T09:00:00.000Z',

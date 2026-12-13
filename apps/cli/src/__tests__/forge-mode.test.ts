@@ -96,7 +96,19 @@ function makeAssessment(requiredChecks: readonly string[]): EvidenceAssessmentRe
         implementerModel: 'nvidia/z-ai/glm-5.3',
         readOnlyVerified: true,
         result: 'pass',
-        findings: [],
+        // One anchored nit: a zero-finding pass needs a readable diff (attempt diff facts).
+        findings: [
+          {
+            findingId: 'f-nit-99',
+            severity: 'nit',
+            summary: 'a small remark',
+            filePath: 'docs/a.md',
+            line: 1,
+            state: 'unresolved',
+            dispositionReason: null,
+            dispositionEvidenceRef: null,
+          },
+        ],
         evidenceRef: 'evidence://review-forge-1',
         policyRevision: 'pol-1',
         completedAtIso: '2026-10-16T08:00:00.000Z',
