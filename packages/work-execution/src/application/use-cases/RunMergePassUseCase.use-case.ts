@@ -1347,13 +1347,15 @@ export class RunMergePassUseCase implements RunMergePassPort {
     if (
       entry.runId === null &&
       this.adoptedEntryIds.has(entry.entryId) &&
-      decision.reason === 'premerge' &&
+      (decision.reason === 'premerge' || decision.reason === 'carry-evidence-timeout') &&
       (request.policy.landAdoption === 'shadow' || request.policy.landAdoption === 'live')
     ) {
-      // F223B6: an adopted entry's carry refusal never writes the queue or
-      // notifies; it is journalled as `would-park` with the closed refusal
-      // code. (The live executor for adopted entries is a later slice.)
-      return this.journalShadowOutcome(request, entry, 'would-park', this.adoptedCarryReasons.get(entry.entryId) ?? decision.reason);
+      // F223B6/B7: an adopted entry's carry refusal or evidence timeout never
+      // writes the queue or notifies; it is journalled as `would-park` with the
+      // closed refusal code (the park reason for a timeout). (The live executor
+      // for adopted entries is a later slice.)
+      const detail = decision.reason === 'premerge' ? (this.adoptedCarryReasons.get(entry.entryId) ?? decision.reason) : decision.reason;
+      return this.journalShadowOutcome(request, entry, 'would-park', detail);
     }
     if (request.policy.shadow === true && decision.reason === 'veto-hold') {
       // Owner decision A+ (2026-11-18): the `veto-hold` park is the only park

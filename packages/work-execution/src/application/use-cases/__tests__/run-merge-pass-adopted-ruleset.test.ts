@@ -32,16 +32,20 @@ function entry(n: number, overrides: Partial<MergeQueueEntryRecord> = {}): Merge
   } as MergeQueueEntryRecord;
 }
 
-const forgeRead = {
-  async readForgeMerge(): Promise<ReadForgeMergeResult> {
-    return {
-      outcome: 'ok', prState: 'open', liveHeadSha: REVIEWED, mergeState: 'behind', mergedAtIso: null,
-      contexts: [{ name: 'gate', state: 'SUCCESS', isGreen: true, creatorLogin: null, createdAtIso: NOW }, { name: 'premerge', state: 'SUCCESS', isGreen: true, creatorLogin: 'premerge-bot', createdAtIso: NOW }],
-      unresolvedThreads: 0,
-    } as ReadForgeMergeResult;
-  },
-  isConfigured: () => true,
-} as unknown as ForgeMergeReadPort;
+function forgeReadOf(shape: 'behind' | 'premerge-missing'): ForgeMergeReadPort {
+  return {
+    async readForgeMerge(): Promise<ReadForgeMergeResult> {
+      const gate = { name: 'gate', state: 'SUCCESS', isGreen: true, creatorLogin: null, createdAtIso: NOW };
+      const premerge = { name: 'premerge', state: 'SUCCESS', isGreen: true, creatorLogin: 'premerge-bot', createdAtIso: NOW };
+      return {
+        outcome: 'ok', prState: 'open', liveHeadSha: REVIEWED, mergeState: shape === 'behind' ? 'behind' : 'clean', mergedAtIso: null,
+        contexts: shape === 'behind' ? [gate, premerge] : [gate],
+        unresolvedThreads: 0,
+      } as ReadForgeMergeResult;
+    },
+    isConfigured: () => true,
+  } as unknown as ForgeMergeReadPort;
+}
 
 const verification = {
   async readVerification() { return { outcome: 'unknown', reasonCode: 'no-receipt' }; },
@@ -54,6 +58,7 @@ function harness(options: {
   readonly entries: readonly MergeQueueEntryRecord[];
   readonly landAdoption?: 'off' | 'shadow' | 'live';
   readonly ruleset?: ForgeRulesetReadResult | 'throw';
+  readonly forge?: 'behind' | 'premerge-missing';
 }) {
   const counts = { ruleset: 0 };
   const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
@@ -61,7 +66,7 @@ function harness(options: {
   const deps = {
     isProxy: types.isProxy,
     queue: { async listMergeEntries() { return options.entries; } },
-    forgeRead, verification, journal, halt,
+    forgeRead: forgeReadOf(options.forge ?? 'behind'), verification, journal, halt,
     newUlid: () => { ulid += 1; return `01JD${String(ulid).padStart(22, '0')}`; },
     nowIso: () => NOW,
     adoptedCarry: {
@@ -95,6 +100,26 @@ function harness(options: {
   const request: RunMergePassRequest = { repository: { owner: 'o', repo: 'r' }, repoDigest: DIGEST, projectId: 'proj-1', policy, deadlineIso: DEADLINE };
   return { useCase: new RunMergePassUseCase(deps), request, counts };
 }
+
+describe('RunMergePassUseCase conducted entries with landing adoption on', () => {
+  const CONDUCTED = 'run-01JB0000000000000000000000';
+
+  it.each([
+    ['a conducted BEHIND entry', 'behind', { tier: 2 }],
+    ['a conducted tier 1 entry with premerge missing', 'premerge-missing', { tier: 1 }],
+    ['a conducted tier 0 update entry with premerge missing', 'premerge-missing', { tier: 0, enqueuedBy: 'update', supersedes: '01JB0000000000000000000009' }],
+  ] as const)('returns the same full result for %s whether landAdoption is off, shadow or live', async (_name, forge, overrides) => {
+    const entries = [entry(1, { runId: CONDUCTED, ...overrides } as Partial<MergeQueueEntryRecord>)];
+    const off = await (async () => { const h = harness({ entries, forge, landAdoption: 'off' }); return h.useCase.runMergePass(h.request); })();
+    for (const landAdoption of ['shadow', 'live'] as const) {
+      const h = harness({ entries, forge, landAdoption });
+      expect(await h.useCase.runMergePass(h.request)).toEqual(off);
+      expect(h.counts.ruleset).toBe(0);
+    }
+    const absent = harness({ entries, forge });
+    expect(await absent.useCase.runMergePass(absent.request)).toEqual(off);
+  });
+});
 
 describe('RunMergePassUseCase adopted ruleset fact', () => {
   it('updates an adopted BEHIND entry when the base requires up-to-date branches', async () => {

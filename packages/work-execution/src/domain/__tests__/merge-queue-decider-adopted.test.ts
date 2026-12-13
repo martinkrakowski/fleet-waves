@@ -52,9 +52,13 @@ describe('update row with the ruleset fact', () => {
     }
   });
 
-  it('never emits update-branch when the base does not require up-to-date branches', () => {
+  it('never emits update-branch when the base does not require up-to-date branches, and falls through to the ready rows', () => {
     const decision = decideMergeStep(entry(), facts({ ...BEHIND, branchUpToDateRequired: false }), policy(), NOW);
     expect(decision).not.toMatchObject({ action: 'update-branch' });
+    // The same facts with the fact absent update; with `false` they reach the ready rows, which wait on a non-clean merge state.
+    expect(decision).toEqual({ kind: 'wait', reason: 'merge-state-blocked' });
+    const absent = decideMergeStep(entry(), facts({ ...BEHIND }), policy(), NOW);
+    expect(absent).toMatchObject({ kind: 'act', action: 'update-branch' });
   });
 
   it('waits ruleset-unknown and never updates when the ruleset could not be read', () => {
@@ -113,6 +117,23 @@ describe('adopted carry step', () => {
     expect(decideMergeStep(entry({ tier: 1 }), facts(BEHIND), policy(), NOW)).toMatchObject({ kind: 'act', action: 'update-branch' });
     const missing = decideMergeStep(entry({ tier: 1 }), facts({ ...MISSING, headObservedAtIso: minutesAgo(600) }), policy(), NOW);
     expect(missing).not.toMatchObject({ action: 'premerge-carry' });
+  });
+});
+
+describe('hostile adopted facts (Proxy and unreadable dates)', () => {
+  it('refuses a Proxy or accessor in place of a fact value', () => {
+    const proxy = new Proxy({}, { get() { throw new Error('trap'); } });
+    for (const key of ['branchUpToDateRequired', 'carryReason', 'carryWaitingSinceIso', 'adopted']) {
+      expect(decideMergeStep(entry(), facts({ [key]: proxy }), policy(), NOW)).toEqual({ kind: 'wait', reason: 'facts-inconsistent' });
+    }
+    const getter = facts();
+    Object.defineProperty(getter, 'adopted', { enumerable: true, get() { throw new Error('boom'); } });
+    expect(decideMergeStep(entry(), getter, policy(), NOW)).toEqual({ kind: 'wait', reason: 'facts-inconsistent' });
+  });
+
+  it.each(['NaN', '2026-13-45T00:00:00.000Z', '2026-12-12', '2026-02-30T00:00:00.000Z', ''])('refuses the waiting-since %j', (since) => {
+    const unknown = { ...MISSING, premergeCarry: { status: 'unknown' }, adopted: true, carryWaitingSinceIso: since };
+    expect(decideMergeStep(updateEntry(), facts(unknown), policy(), NOW)).toEqual({ kind: 'wait', reason: 'facts-inconsistent' });
   });
 });
 
