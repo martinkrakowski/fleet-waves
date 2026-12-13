@@ -227,19 +227,27 @@ export class LeaseStore {
     return lease !== undefined && this.tokenMatches(lease, typeof token === "string" ? token : "");
   }
 
-  /** Both digests are always compared; using the current token ends the previous token's grace. */
-  private tokenMatches(lease: Live | undefined, token: string): boolean {
+  /** Non-mutating: which of the lease's digests `token` matches. Both are always compared in constant time. */
+  private peekToken(lease: Live | undefined, token: string): "current" | "previous" | null {
     const presented = digestOf(token);
     const current = timingSafeEqual(presented, lease?.digest ?? DUMMY_DIGEST);
     const previous = timingSafeEqual(presented, lease?.previousDigest ?? DUMMY_DIGEST);
     if (lease === undefined) {
-      return false;
+      return null;
     }
     if (current) {
-      lease.previousDigest = null;
-      return true;
+      return "current";
     }
-    return previous && lease.previousDigest !== null && this.now() < lease.previousUntil;
+    return previous && lease.previousDigest !== null && this.now() < lease.previousUntil ? "previous" : null;
+  }
+
+  /** Using the current token ends the previous token's grace. */
+  private tokenMatches(lease: Live | undefined, token: string): boolean {
+    const which = this.peekToken(lease, token);
+    if (which === "current" && lease !== undefined) {
+      lease.previousDigest = null;
+    }
+    return which !== null;
   }
 
   isLive(jobId: string, leaseId: string, epoch: number): boolean {
@@ -299,9 +307,14 @@ export class LeaseStore {
   applyBatch(jobId: string, bearer: string, frames: readonly BatchFrame[]): BatchResult {
     this.sweep();
     const lease = this.live.get(jobId);
-    if (lease === undefined || !this.tokenMatches(lease, bearer)) {
+    const bearerKind = this.peekToken(lease, bearer);
+    if (lease === undefined || bearerKind === null) {
       return "unknown";
     }
+    const now = this.now();
+    const capAt = lease.grantedAt + LEASE_MAX_LIFE_MS;
+    // Validation is read-only: nothing, including the previous token's grace, changes until every check has passed.
+    let simulatedExpiry = lease.expiresAt;
     let bytes = 0;
     let chunks = 0;
     for (const item of frames) {
@@ -310,12 +323,14 @@ export class LeaseStore {
         return "stale";
       }
       if (item.kind === "renew") {
-        if (!this.tokenMatches(lease, item.frame.jobToken)) {
+        if (this.peekToken(lease, item.frame.jobToken) === null) {
           return "unknown";
         }
-        if (lease.expiresAt >= lease.grantedAt + LEASE_MAX_LIFE_MS) {
+        if (simulatedExpiry >= capAt) {
           return "stale";
         }
+        const requested = isSafeNonNegative(item.frame.requestedTtlMs) ? item.frame.requestedTtlMs : lease.ttlMs;
+        simulatedExpiry = Math.min(Math.max(now + clamp(requested, LEASE_MIN_TTL_MS, lease.ttlMs), simulatedExpiry), capAt);
       } else {
         bytes += chargeOf(item.chunk);
         chunks += 1;
@@ -334,6 +349,9 @@ export class LeaseStore {
       } else {
         this.append(jobId, lease.leaseId, lease.epoch, item.chunk);
       }
+    }
+    if (bearerKind === "current") {
+      lease.previousDigest = null;
     }
     return "ok";
   }

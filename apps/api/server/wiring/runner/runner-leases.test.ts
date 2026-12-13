@@ -180,6 +180,33 @@ describe("LeaseStore leases", () => {
     expect(store.applyBatch("job-1", g.jobToken, [chunk(1)])).toBe("unknown");
     expect(store.applyBatch("job-1", next.jobToken, [chunk(1)])).toBe("ok");
   });
+  it("a rejected batch does not end the previous token's grace, and a second renew past the cap makes the batch stale", () => {
+    clock = 1_000_000;
+    counter = 0;
+    const store = new LeaseStore({ now: () => clock, randomToken: () => `token-${(counter += 1)}-${"x".repeat(40)}`, sinkPerJobBytes: 1_000 });
+    store.enqueue(A, spec({ ttlMs: 600_000, trailing: [] }));
+    const t1 = grantOf(store.take(A));
+    const base = { jobId: "job-1", leaseId: "lease-1", epoch: 1 };
+    const renew = (token: string, ttl = 5_000) => ({ kind: "renew" as const, frame: { v: 1 as const, type: "lease.renew" as const, ...base, jobToken: token, requestedTtlMs: ttl } });
+    const chunk = (n: number) => ({ kind: "chunk" as const, frame: base, chunk: { type: "log.chunk" as const, name: "s", offset: 0, data: new Uint8Array(n) } });
+    expect(store.applyBatch("job-1", t1.jobToken, [renew(t1.jobToken)])).toBe("ok");
+    const t2 = grantOf(store.take(A));
+    // under T1 (in grace) a batch carrying T2's renewal and an oversized chunk is rejected as a whole
+    expect(store.applyBatch("job-1", t1.jobToken, [renew(t2.jobToken), chunk(5_000)])).toBe("full");
+    expect(store.applyBatch("job-1", t1.jobToken, [chunk(10)])).toBe("ok");
+    expect(store.sinkOf("job-1").length).toBe(1);
+    // a batch whose second renewal passes the total-life cap answers stale and applies nothing
+    let token = t2.jobToken;
+    for (let i = 0; i < 5; i += 1) {
+      clock += 500_000;
+      expect(store.applyBatch("job-1", token, [renew(token, 600_000)])).toBe("ok");
+      token = grantOf(store.take(A)).jobToken;
+    }
+    clock += 500_000;
+    const before = store.sinkOf("job-1").length;
+    expect(store.applyBatch("job-1", token, [chunk(10), renew(token, 600_000), renew(token, 600_000)])).toBe("stale");
+    expect(store.sinkOf("job-1").length).toBe(before);
+  });
   it("applies the per-job byte ceiling including name and overhead, and frees it on finish", () => {
     const store = make();
     store.enqueue(A, spec());
