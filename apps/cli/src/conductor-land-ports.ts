@@ -6,6 +6,8 @@
  * and a refusal. Nothing here reads or writes anything.
  */
 
+import { createHash } from 'node:crypto';
+
 import type {
   LandCarryVerdictPort,
   LandPullRequestMetaPort,
@@ -34,3 +36,8 @@ export const unavailableLandCarry: LandCarryVerdictPort = {
 export const unboundRestrictedPaths = async (): Promise<readonly string[]> => {
   throw new Error('restricted-paths-unbound');
 };
+
+/** The 64-hex repository digest the adoption store is keyed by. */
+export function landRepositoryDigest(repository: { readonly owner: string; readonly repo: string }): string {
+  return createHash('sha256').update(`${repository.owner}/${repository.repo}`).digest('hex');
+}
