@@ -17,6 +17,7 @@ export const MAX_SINK_BYTES_TOTAL = 128 * 1024 * 1024;
 export const MAX_FRAMES_PER_PULL = 16;
 export const MAX_SINK_CHUNKS_PER_JOB = 4096;
 export const SINK_CHUNK_OVERHEAD_BYTES = 128;
+/** Bounded rotation grace: after a rotation the previous token, and a body still in flight under it, is accepted for at most this long. */
 export const TOKEN_GRACE_MS = 5_000;
 export const MAX_QUEUE_AGE_MS = 900_000;
 export const MAX_EPOCH_MARKS = 4096;
@@ -116,6 +117,8 @@ export class LeaseStore {
   private readonly live = new Map<string, Live>();
   private sinkTotal = 0;
   private readonly epochMarks = new Map<string, number>();
+  /** Highest epoch of any evicted mark: a job without a mark is held to it, so eviction never re-opens an old epoch. */
+  private epochFloor = -1;
   private readonly sinkPerJob: number;
   private readonly sinkTotalMax: number;
 
@@ -140,7 +143,7 @@ export class LeaseStore {
       return { ok: false, reason: "duplicate" };
     }
     const live = this.live.get(spec.jobId);
-    const mark = Math.max(live?.epoch ?? -1, this.epochMarks.get(spec.jobId) ?? -1);
+    const mark = Math.max(live?.epoch ?? -1, this.epochMarks.get(spec.jobId) ?? this.epochFloor);
     if (spec.epoch <= mark) {
       return { ok: false, reason: "stale-epoch" };
     }
@@ -188,7 +191,8 @@ export class LeaseStore {
       }
       const entry = this.queue[index]!;
       const existing = this.live.get(entry.spec.jobId);
-      if (existing !== undefined && entry.spec.epoch <= existing.epoch) {
+      const mark = Math.max(existing?.epoch ?? -1, this.epochMarks.get(entry.spec.jobId) ?? this.epochFloor);
+      if (entry.spec.epoch <= mark) {
         this.dropQueued(index);
         return null;
       }
@@ -380,6 +384,7 @@ export class LeaseStore {
     this.live.clear();
     this.sinkTotal = 0;
     this.epochMarks.clear();
+    this.epochFloor = -1;
   }
 
   private markEpoch(jobId: string, epoch: number): void {
@@ -388,6 +393,7 @@ export class LeaseStore {
     if (this.epochMarks.size > MAX_EPOCH_MARKS) {
       const oldest = this.epochMarks.keys().next().value;
       if (oldest !== undefined) {
+        this.epochFloor = Math.max(this.epochFloor, this.epochMarks.get(oldest) ?? -1);
         this.epochMarks.delete(oldest);
       }
     }
