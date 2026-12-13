@@ -117,7 +117,7 @@ export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
       }
       if (p.yes !== true) {
         throw new CliUsageError(
-          `work-order close needs --yes: it marks the work order ${state} and releases its owned paths to new work orders; --state merged needs a run that ended merged, or --pr and --merge-sha naming a merged pull request the forge confirms (the one command that may also close the work order's parked runs, under the driver lease); it changes no branch or pull request, and cannot be undone.`,
+          `work-order close needs --yes: it marks the work order ${state} and releases its owned paths to new work orders; --state merged needs a run that ended merged, or --pr and --merge-sha naming a merged pull request the forge confirms (that form refuses here: use "fleet-v2 conductor close-work-order", the one command that also closes the work order's parked runs, under the driver lease); it changes no branch or pull request, and cannot be undone.`,
         );
       }
       return rt.execution.closeWorkOrder.closeWorkOrder({ workOrderId, state, ...pullRequest });
