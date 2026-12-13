@@ -83,6 +83,8 @@ beforeEach(() => {
       ]),
     ),
   );
+  // The job class is mounted only when a verifier exists; the default one refuses every token.
+  configureJobTokenVerifierPort({ verify: () => ({ ok: false, reason: "unknown" }) });
   handle = build();
 });
 afterEach(() => {
@@ -140,11 +142,11 @@ describe("pull class", () => {
     expect(a.cache).toBe("no-store");
   });
 
-  it("fails closed with 401 when no credential port is configured", async () => {
+  it("answers a fixed 404 when no credential port is configured (the path space is unmounted)", async () => {
     expect((await call(PULL, bearer(runnerToken))).status).toBe(200);
     configureRunnerCredentialPort(null);
     const refused = await call(PULL, bearer(runnerToken));
-    expect(refused).toEqual({ status: 401, body: UNAUTH, cache: "no-store" });
+    expect(refused).toEqual({ status: 404, body: { error: "Not Found" }, cache: "no-store" });
   });
 
   it("refuses an unknown runner token", async () => {
@@ -221,8 +223,9 @@ describe("pull class", () => {
 });
 
 describe("job class", () => {
-  it("refuses a well-formed job bearer when no job-token verifier is configured", async () => {
-    expect(await call(JOB, bearer(jobToken))).toEqual({ status: 401, body: UNAUTH, cache: "no-store" });
+  it("answers a fixed 404 for a job path when no job-token verifier is configured", async () => {
+    configureJobTokenVerifierPort(null);
+    expect(await call(JOB, bearer(jobToken))).toEqual({ status: 404, body: { error: "Not Found" }, cache: "no-store" });
   });
 
   it("accepts a job bearer only when the injected verifier says ok", async () => {
@@ -409,7 +412,7 @@ describe("runner request limits", () => {
   it("never counts port-null, port-throw or malformed-result refusals against a valid token", async () => {
     configureJobTokenVerifierPort(null);
     for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES + 5; i += 1) {
-      expect((await send(JOB, { headers: bearer(jobToken) })).response.status).toBe(401);
+      expect((await send(JOB, { headers: bearer(jobToken) })).response.status).toBe(404);
     }
     configureJobTokenVerifierPort({ verify: () => { throw new Error("boom"); } });
     for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES + 5; i += 1) {
@@ -421,7 +424,7 @@ describe("runner request limits", () => {
     }
     configureRunnerCredentialPort(null);
     for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES + 5; i += 1) {
-      expect((await send(PULL, { headers: bearer(runnerToken) })).response.status).toBe(401);
+      expect((await send(PULL, { headers: bearer(runnerToken) })).response.status).toBe(404);
     }
     configureRunnerCredentialPort({ authenticate: () => ({ ok: "maybe" }) as never });
     for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES + 5; i += 1) {

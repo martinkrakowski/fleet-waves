@@ -165,9 +165,9 @@ export interface PremergeCarryDeps {
   readonly isProxy?: IsProxy;
 }
 
-type GitResult = { readonly exitCode: number | null; readonly stdout: string; readonly clean: boolean };
+export type GitResult = { readonly exitCode: number | null; readonly stdout: string; readonly clean: boolean };
 
-async function runGit(
+export async function runGit(
   gitDir: string,
   args: readonly string[],
   env?: Readonly<Record<string, string>>,
@@ -260,7 +260,7 @@ async function automaticMergeTree(gitDir: string, first: string, second: string)
 }
 
 /** The default evidence read: read-only git argv against one git directory; every failure is a `null` field. */
-async function readGitDirEvidence(request: CarryEvidenceRequest): Promise<unknown> {
+export async function readGitDirEvidence(request: CarryEvidenceRequest): Promise<unknown> {
   const { gitDir, reviewedHeadSha, newHeadSha, baseBranch } = request;
   const baseRef = `refs/heads/${baseBranch}`;
   const parents = await parentsOf(gitDir, newHeadSha);
@@ -280,7 +280,7 @@ async function readGitDirEvidence(request: CarryEvidenceRequest): Promise<unknow
   };
 }
 
-async function readGitDirReviewedHeadPaths(
+export async function readGitDirReviewedHeadPaths(
   gitDir: string,
   reviewedHeadSha: string,
   baseBranch: string,
@@ -306,7 +306,7 @@ function recordOf(value: unknown): Record<string, unknown> | null {
 }
 
 /** The forge repository of the installation, as `forgeRepositoryOf` in the conductor wiring decides it. */
-function forgeRepositoryOf(
+export function forgeRepositoryOf(
   installation: FleetCliRuntime['installation'],
 ): { readonly owner: string; readonly repo: string } | undefined {
   const forge = installation?.forge;
@@ -319,10 +319,10 @@ function forgeRepositoryOf(
   return { owner: forge.owner, repo: forge.repo };
 }
 
-type Verdict = { readonly carry: boolean; readonly reason: string };
+export type Verdict = { readonly carry: boolean; readonly reason: string };
 
 /** The open PR's head and base branch, or the verdict that stops the command. */
-async function readOpenPullRequest(
+export async function readOpenPullRequest(
   runtime: FleetCliRuntime,
   pr: number,
   isProxy: IsProxy,
@@ -364,9 +364,9 @@ async function readFinalCi(runtime: FleetCliRuntime, headSha: string, isProxy: I
 }
 
 /** One link's qualifier input; null evidence the qualifier would call hostile is `unknown-evidence` instead. */
-type LinkRead = { ok: true; link: Record<string, unknown> } | { ok: false; verdict: Verdict };
+export type LinkRead = { ok: true; link: Record<string, unknown> } | { ok: false; verdict: Verdict };
 
-async function readLink(
+export async function readLink(
   request: CarryEvidenceRequest,
   deps: Required<Pick<PremergeCarryDeps, 'readCarryEvidence' | 'readReviewedHeadPaths' | 'isProxy'>>,
   context: { readonly pr: number; readonly nowIso: string; readonly ci: string },

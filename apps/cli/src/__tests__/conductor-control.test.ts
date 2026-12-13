@@ -268,7 +268,12 @@ describe('fleet-v2 conductor (K7-4)', () => {
     await seedPlainRun(runtime);
     const set = await runConductor(runtime, ['halt']);
     expect(set.code).toBe(0);
-    expect(parseDocument(set.stdout)).toEqual({ outcome: 'recorded', halted: true, changed: true });
+    expect(parseDocument(set.stdout)).toEqual({
+      outcome: 'recorded',
+      halted: true,
+      changed: true,
+      changedAtIso: '2026-10-27T10:00:00.000Z',
+    });
     const status = await runConductor(runtime, ['status']);
     expect(status.code).toBe(0);
     expect(parseDocument(status.stdout)).toMatchObject({ halt: 'halted' });
@@ -278,7 +283,21 @@ describe('fleet-v2 conductor (K7-4)', () => {
       outcome: 'recorded',
       halted: false,
       changed: true,
+      changedAtIso: '2026-10-27T10:00:00.001Z',
       haltedParkedRuns: 0,
+    });
+  });
+
+  it('halt on an already halted marker prints changed:false and the stamp of the earlier halt', async () => {
+    const runtime = makeRuntime(tempStateDir());
+    expect((await runConductor(runtime, ['halt'])).code).toBe(0);
+    const again = await runConductor(runtime, ['halt']);
+    expect(again.code).toBe(0);
+    expect(parseDocument(again.stdout)).toEqual({
+      outcome: 'recorded',
+      halted: true,
+      changed: false,
+      changedAtIso: '2026-10-27T10:00:00.000Z',
     });
   });
 
@@ -293,6 +312,7 @@ describe('fleet-v2 conductor (K7-4)', () => {
       outcome: 'recorded',
       halted: false,
       changed: true,
+      changedAtIso: '2026-10-27T10:00:00.001Z',
       haltedParkedRuns: 1,
     });
     expect(await runtime.conductor.laneRunRepository.get(RUN_ID)).toEqual(before);

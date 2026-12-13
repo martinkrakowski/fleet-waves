@@ -49,6 +49,9 @@ const EXTENSIONS = new Set([
 // is a review decision: if a task's result can depend on the variable, declare it in turbo.json
 // `env` instead.
 const RUNTIME_ONLY = new Set([
+  // Operator directory of the premerge receipt files `receipt-<pr>` (one directory per repository), read once at the
+  // `conductor land adopt` CLI boundary (apps/cli/src/conductor-land.ts); no build or test output depends on it.
+  "FLEET_LAND_RECEIPT_DIR",
   // Operator path of the conductor lock file, read once by the drain-check CLI (apps/cli/src/conductor-drain-check.ts); a runtime path, not a build or test input.
   "FLEET_CONDUCTOR_LOCK",
   // Read at run time only to keep an operator-set ssh command for git calls (apps/cli/src/composition.ts); no build or test output depends on it.
@@ -95,6 +98,9 @@ const RUNTIME_ONLY = new Set([
   "FLEET_RUNNER_AGENT",
   "FLEET_RUNNER_MODEL",
   "FLEET_RUNNER_VARIANT",
+  // Trusted TLS proxy peer addresses for the /runner path space, read once by the API startup plugin
+  // (apps/api/server/wiring/runner/runner-operator-config.ts); no build or test output depends on it.
+  "FLEET_RUNNER_TRUSTED_PROXIES",
   "FLEET_WORKTREE_SSH_HOST",
   "FLEET_FORGE_PUSH_ORIGIN",
   "FLEET_OWNER_PUBLIC_KEY",
@@ -147,6 +153,8 @@ const RUNTIME_ONLY = new Set([
 // Credential-shaped names (or their file paths and sockets): never declared in turbo.json, never
 // hashed and never passed into a task. Code reads them only at runtime; tests plant fakes.
 const CREDENTIAL = new Set([
+  // Path to the runner digest file (hashes of runner credentials): read once by the API startup plugin; never a task input.
+  "FLEET_RUNNER_DIGEST_FILE",
   // Path to the ntfy publish token for the Lane Doctor (apps/cli/src/sentinel.ts); never a task input.
   "FLEET_DOCTOR_NTFY_TOKEN_FILE",
   "AWS_SECRET_ACCESS_KEY",

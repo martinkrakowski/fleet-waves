@@ -1,8 +1,9 @@
 /**
  * Pull runner loopback end to end: the built host agent (`apps/hostd/dist/bin.js --pull`) against a loopback
  * HTTP server that speaks the runner guard's contract (paths, bearer shapes, a job token per lease). The
- * server side is written here, byte for byte from the wire contract, because the API's runner routes land in a
- * later unit; the frames the agent sends are checked independently of the protocol package (plain JSON, the
+ * server side is written here, byte for byte from the wire contract, because it exercises hostile servers and
+ * credential files outside the real contract; the real guard and routes are covered in
+ * apps/api/test/pull-runner-real-guard.e2e.test.ts. The frames the agent sends are checked independently of the protocol package (plain JSON, the
  * SHA-256 recomputed from the decoded bytes). Runs only with FLEET_E2E_SSH=1, like the other e2e suites; when
  * the agent is not built the suite fails at beforeAll, never a silent pass.
  *

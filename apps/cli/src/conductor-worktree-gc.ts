@@ -22,6 +22,7 @@ import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
 import { LANE_RUN_TERMINAL_STATES, type ReaperPolicy } from '@fleet/work-execution';
 import type { FleetCliRuntime } from './composition.js';
 import { FileLockTimeoutError } from './file-store.js';
+import { RELEASE_HEARTBEAT_MS, RELEASE_LEASE_MS, startLeaseHeartbeat } from './conductor-lease-heartbeat.js';
 import {
   WORKTREE_GC_MAX_MEMO_ENTRIES,
   WorktreeGcStateUnreadableError,
@@ -116,6 +117,19 @@ export interface WorktreeGcSummary {
     readonly capped: boolean;
   } | { readonly outcome: 'unknown'; readonly reason: string } | null;
   /**
+   * GCPARK1d: the parked-run release pass, run only when `policy.conductor.reaper.repairs['park-release']` is on
+   * (default off). Counts by outcome; a release whose worktree was removed but whose fact could not be journalled
+   * is listed (run id, pushed branch, saved patch path) so the owner can recover it. `null` when it did not run.
+   */
+  readonly parkedRelease?: {
+    readonly outcome: 'completed';
+    readonly released: number;
+    readonly refused: number;
+    readonly skipped: number;
+    readonly journalFailed: number;
+    readonly journalFailedRuns: readonly { readonly runId: string; readonly branchName: string | null; readonly patchPath: string | null }[];
+  } | { readonly outcome: 'refused' | 'unknown'; readonly reason: string } | null;
+  /**
    * The detached gate-job directory sweep: counts only. `null` when it did not run (deadline, lease lost);
    * `unknown` carries a code. A dry run counts what it would remove.
    */
@@ -175,6 +189,16 @@ export interface WorktreeGcInput {
   readonly hold?: (underlying: Promise<unknown>) => void;
   /** Extends the sweep's lease before each removal batch; false (lease gone) stops all removals. */
   readonly renew?: () => Promise<boolean>;
+  /**
+   * Extends the sweep's lease to `leaseMs` from now. The parked-run release needs more than a removal batch (it
+   * pushes, saves and removes), so it claims the longer lease through this before it starts; without it, or when it
+   * answers false, the release does not run.
+   */
+  readonly renewFor?: (leaseMs: number) => Promise<boolean>;
+  /** How often the release pass renews its lease; tests only (production: 5 minutes). */
+  readonly releaseHeartbeatMs?: number;
+  /** True for every batch after the first of a manual sweep: the release pass runs once per command. */
+  readonly skipParkedRelease?: boolean;
   /** Epoch ms after which no new project or removal batch starts; absent: no limit. */
   readonly deadlineAtMs?: number;
   /** Resume the terminal-run scan after this run id (the previous sweep's `nextCursor`); absent starts from the beginning. */
@@ -395,6 +419,18 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
   } else if (reaper.enabled && orphanRemaining !== undefined && orphanRemaining === 0) {
     capped = true;
   }
+  // GCPARK1d: release the worktrees of long-parked runs, only when the opt-in repair is on.
+  let parkedRelease: NonNullable<WorktreeGcSummary['parkedRelease']> | null = null;
+  if (
+    reaper.enabled &&
+    reaper.repairs['park-release'] === true &&
+    !(runWorktrees.outcome === 'unknown' && runWorktrees.reason.startsWith('sweep-threw')) &&
+    input.skipParkedRelease !== true &&
+    (input.deadlineAtMs === undefined || Date.now() < input.deadlineAtMs) &&
+    (input.renew === undefined || (await input.renew()))
+  ) {
+    parkedRelease = await sweepParkedRelease(runtime, nowIso, dryRun, input.hold, input.renewFor, input.releaseHeartbeatMs ?? RELEASE_HEARTBEAT_MS);
+  }
   // The gate-job directories: a separate, bounded call that never shares the worktree removal bound.
   let gateJobs: WorktreeGcSummary['gateJobs'] = null;
   // Only with the reaper enabled (it is the opt-in for removals that reach hosts): a disabled installation, and every
@@ -420,13 +456,15 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     // The scan stopped early (budget or bound): more runs are waiting after the cursor.
     (runWorktrees.nextCursor !== undefined && runWorktrees.nextCursor !== null) ||
     (idleWorktrees !== null && idleWorktrees.unknown > 0) ||
-    (orphanWorktrees !== null && orphanWorktrees.outcome === 'unknown');
+    (orphanWorktrees !== null && orphanWorktrees.outcome === 'unknown') ||
+    parkedReleaseNeedsRetry(parkedRelease);
   return {
     dryRun,
     runWorktrees,
     idleWorktrees,
     orphanWorktrees,
     gateJobs,
+    ...(parkedRelease === null ? {} : { parkedRelease }),
     retrySoon,
     refusedRunIds,
     ...(refusedOutcomes !== undefined ? { refusedOutcomes, alertedRefusals: alertedRefusals ?? [] } : {}),
@@ -543,6 +581,83 @@ async function raiseRefusalAttention(
     }
   }
   return raised;
+}
+
+/**
+ * Most runs one sweep releases, parked runs it examines, and how long it keeps starting new ones. The lease is not
+ * sized for a run: the pass extends it to 15 minutes before it starts and renews it every 5 minutes while the use
+ * case runs (`startLeaseHeartbeat`), so a run of any length keeps the schedule; a failed renewal asks the use case to
+ * stop. The driver's own lease is 60 s, which is why the pass extends it first and never runs without that.
+ */
+export const PARKED_RELEASE_MAX_PER_SWEEP = 1;
+export const PARKED_RELEASE_MAX_EXAMINED = 16;
+export const PARKED_RELEASE_START_WINDOW_MS = 5 * 60_000;
+/** The longest the sweep waits for the use case (it keeps running past this and the gate holds it): two hours. */
+export const PARKED_RELEASE_MAX_WAIT_MS = 2 * 60 * 60_000;
+
+/**
+ * GCPARK1d: one release pass over the parked runs past the grace. A dry run reports candidates and releases
+ * nothing and needs no lease. Counts only, plus the three facts a `journal-failed` recovery needs. Never throws.
+ */
+async function sweepParkedRelease(
+  runtime: FleetCliRuntime,
+  nowIso: string,
+  dryRun: boolean,
+  hold: ((underlying: Promise<unknown>) => void) | undefined,
+  renewFor: ((leaseMs: number) => Promise<boolean>) | undefined,
+  heartbeatMs: number,
+): Promise<NonNullable<WorktreeGcSummary['parkedRelease']> | null> {
+  const port = (runtime.conductor as {
+    readonly releaseParkedWorktrees?: { readonly releaseParkedWorktrees?: unknown; readonly requestStop?: () => void };
+  }).releaseParkedWorktrees;
+  if (port === undefined || typeof port.releaseParkedWorktrees !== 'function') {
+    return null;
+  }
+  try {
+    if (!dryRun && (renewFor === undefined || !(await renewFor(RELEASE_LEASE_MS)))) {
+      return { outcome: 'unknown', reason: 'lease-unavailable' };
+    }
+    const heartbeat =
+      dryRun || renewFor === undefined
+        ? null
+        : startLeaseHeartbeat({
+            renew: renewFor,
+            leaseMs: RELEASE_LEASE_MS,
+            everyMs: heartbeatMs,
+            onLost: () => port.requestStop?.(),
+          });
+    const running = runtime.conductor.releaseParkedWorktrees.releaseParkedWorktrees({
+      dryRun,
+      nowIso,
+      maxReleases: PARKED_RELEASE_MAX_PER_SWEEP,
+      maxExamined: PARKED_RELEASE_MAX_EXAMINED,
+      deadlineAtMs: Date.now() + PARKED_RELEASE_START_WINDOW_MS,
+    });
+    // The heartbeat lasts as long as the use case runs, even when the sweep stops waiting for it.
+    void running.then(
+      () => heartbeat?.stop(),
+      () => heartbeat?.stop(),
+    );
+    const result = await withTimeout(running, PARKED_RELEASE_MAX_WAIT_MS, hold);
+    if (result.outcome !== 'completed') {
+      return { outcome: result.outcome, reason: result.reason };
+    }
+    const failed = result.refused.filter((entry) => entry.reason === 'journal-failed');
+    return {
+      outcome: 'completed',
+      released: result.released.length,
+      refused: result.refused.length,
+      skipped: result.skipped.length,
+      journalFailed: failed.length,
+      journalFailedRuns: failed.slice(0, 8).map((entry) => ({
+        runId: entry.runId,
+        branchName: entry.branchName ?? null,
+        patchPath: entry.patchPath ?? null,
+      })),
+    };
+  } catch (error) {
+    return { outcome: 'unknown', reason: `release-threw:${sweepErrorCode(error)}` };
+  }
 }
 
 async function sweepOrphanWorktrees(
@@ -1260,7 +1375,8 @@ function mergeBatches(total: WorktreeGcSummary | null, next: WorktreeGcSummary):
     idleWorktrees: next.idleWorktrees,
     orphanWorktrees: next.orphanWorktrees ?? total.orphanWorktrees ?? null,
     gateJobs: next.gateJobs ?? total.gateJobs ?? null,
-    retrySoon: next.retrySoon,
+    ...mergedParkedRelease(total.parkedRelease, next.parkedRelease),
+    retrySoon: next.retrySoon || parkedReleaseNeedsRetry(total.parkedRelease),
     refusedRunIds: [...new Set([...total.refusedRunIds, ...next.refusedRunIds])].slice(0, 4096),
     ...(total.refusedOutcomes !== undefined || next.refusedOutcomes !== undefined
       ? {
@@ -1268,6 +1384,43 @@ function mergeBatches(total: WorktreeGcSummary | null, next: WorktreeGcSummary):
           alertedRefusals: mergeOutcomes(total.alertedRefusals, next.alertedRefusals),
         }
       : {}),
+  };
+}
+
+/** A release pass that did not complete, or left a journal failure, asks for an early retry. */
+function parkedReleaseNeedsRetry(pass: WorktreeGcSummary['parkedRelease']): boolean {
+  return pass !== undefined && pass !== null && (pass.outcome !== 'completed' || pass.journalFailed > 0);
+}
+
+/**
+ * Combine the release passes of two batches of one manual sweep: counts add, the journal-failed list (the recovery
+ * facts) is kept whole, and a pass that did not complete is never replaced by a later one that did.
+ */
+function mergedParkedRelease(
+  a: WorktreeGcSummary['parkedRelease'],
+  b: WorktreeGcSummary['parkedRelease'],
+): { readonly parkedRelease?: NonNullable<WorktreeGcSummary['parkedRelease']> } {
+  if (a === undefined || a === null) {
+    return b === undefined || b === null ? {} : { parkedRelease: b };
+  }
+  if (b === undefined || b === null) {
+    return { parkedRelease: a };
+  }
+  if (a.outcome !== 'completed') {
+    return { parkedRelease: a };
+  }
+  if (b.outcome !== 'completed') {
+    return { parkedRelease: b };
+  }
+  return {
+    parkedRelease: {
+      outcome: 'completed',
+      released: a.released + b.released,
+      refused: a.refused + b.refused,
+      skipped: a.skipped + b.skipped,
+      journalFailed: a.journalFailed + b.journalFailed,
+      journalFailedRuns: [...a.journalFailedRuns, ...b.journalFailedRuns].slice(0, 8),
+    },
   };
 }
 
@@ -1316,6 +1469,8 @@ export async function sweepInBatches(input: {
       nowIso: input.nowIso(),
       dryRun: false,
       maxRemovals: WORKTREE_GC_MAX_REMOVALS,
+      skipParkedRelease: batch > 0,
+      renewFor: async (ms) => (input.shouldStop?.() === true ? false : input.gate.renew(Date.parse(input.nowIso()), ms)),
       deadlineAtMs: Date.now() + WORKTREE_GC_MANUAL_BATCH_MS - WORKTREE_GC_PRE_DEADLINE_MS,
       skipRunIds: [...new Set([...memoSkips, ...(total?.refusedRunIds ?? [])])].slice(0, 4096),
       cursor,
