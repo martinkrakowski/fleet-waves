@@ -18,7 +18,7 @@ import { snapshotPlainData } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
 
 import { AcceptanceSpec, MAX_GATE_COMMANDS } from './value-objects/AcceptanceSpec.vo.js';
-import type { GateCommand } from './value-objects/AcceptanceSpec.vo.js';
+import type { AcceptanceSpecOptions, GateCommand } from './value-objects/AcceptanceSpec.vo.js';
 
 /**
  * The canonical ordered CI-parity gate commands, in CI's own order: the
@@ -311,6 +311,7 @@ const CHECK_NAME_PREFIX = 'ci-gate ';
 export function applyCiGateParity(
   input: CiGateParityInput,
   isProxy: IsProxy = () => false,
+  specOptions?: AcceptanceSpecOptions,
 ): CiGateParityResult {
   // Read the untrusted input ONCE, before touching `acceptanceSpec` or
   // `acceptanceChecks`: the snapshot deep-copies plain data and refuses any
@@ -336,7 +337,7 @@ export function applyCiGateParity(
   if (containsPrototypePollutingKey(snapshot.value)) {
     return { ok: false, reason: PROTOTYPE_POLLUTING_REASON };
   }
-  const created = AcceptanceSpec.create(plain.acceptanceSpec);
+  const created = AcceptanceSpec.create(plain.acceptanceSpec, specOptions);
   if (!created.success || created.value === undefined) {
     return { ok: false, reason: created.error?.message ?? 'acceptanceSpec is invalid' };
   }
@@ -443,7 +444,7 @@ export function applyCiGateParity(
     acceptanceChecks = rebuilt;
   }
 
-  const rebuilt = AcceptanceSpec.create({ commitRequired: true, diffCheck: true, commands });
+  const rebuilt = AcceptanceSpec.create({ commitRequired: true, diffCheck: true, commands }, specOptions);
   if (!rebuilt.success || rebuilt.value === undefined) {
     // Unreachable for commands that came from a validated spec plus the fixed
     // parity argv; refuse closed rather than freeze anything unvalidated.
