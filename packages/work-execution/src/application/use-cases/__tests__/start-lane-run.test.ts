@@ -157,6 +157,8 @@ interface HarnessOptions {
   readonly createRefusesAfterSaving?: boolean;
   /** The run journal offers no append, so the run cannot be marked stopped. */
   readonly withoutRunStop?: boolean;
+  /** The cancel of the prepared attempt answers a refusal, as when a concurrent transition moved it. */
+  readonly cancelRefuses?: boolean;
 }
 
 function makeHarness(options: HarnessOptions = {}) {
@@ -311,7 +313,11 @@ function makeHarness(options: HarnessOptions = {}) {
     },
   };
 
-  const cancelPreparedAttempt = new CancelPreparedAttemptUseCase({ attemptRepo, journal: executionJournal });
+  const realCancel = new CancelPreparedAttemptUseCase({ attemptRepo, journal: executionJournal });
+  const cancelPreparedAttempt: CancelPreparedAttemptUseCase | Pick<CancelPreparedAttemptUseCase, 'cancelPreparedAttempt'> =
+    options.cancelRefuses === true
+      ? { cancelPreparedAttempt: async () => ({ outcome: 'refused' as const, reason: 'not-prepared' as never }) }
+      : realCancel;
 
   const halt = options.halt ?? new ConductorHaltAdapter();
 
@@ -567,6 +573,17 @@ describe('StartLaneRunUseCase', () => {
     expect((await harness.attemptRepoStore.findAttemptById(ATTEMPT_ID))?.state).not.toBe('intent-recorded');
     const entries = await harness.runJournal.listForRun(RUN_ID);
     expect(laneRunJournalState(entries, RUN_ID)).toBe('stopped');
+  });
+
+  it('fails closed when the cancel is refused: slot still held, run not stopped, start recorded incomplete', async () => {
+    const harness = makeHarness({ closeOrderAfterRunCreate: true, cancelRefuses: true });
+    expect(await harness.useCase.startLaneRun(requestFixture())).toMatchObject({
+      outcome: 'incomplete', runId: RUN_ID, attemptId: ATTEMPT_ID, step: 'run',
+    });
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(true);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries.some((entry) => entry.kind === 'conduct' && entry.state === 'stopped')).toBe(false);
+    expect(laneRunJournalState(entries, RUN_ID)).not.toBe('stopped');
   });
 
   it('records the start incomplete, naming the run, when the run cannot be marked stopped', async () => {

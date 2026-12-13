@@ -766,7 +766,19 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     if (settledState !== undefined && !settledState.isTerminal()) {
       return null;
     }
-    await deps.cancelPreparedAttempt.cancelPreparedAttempt({ attemptId: request.attemptId, nowIso: request.nowIso });
+    // Fail closed: only a confirmed cancel frees the slot and stops the run. A refused (or failed) cancel
+    // means a concurrent transition moved the attempt, which may be using the slot; leave all of it
+    // to the operator or the reaper.
+    let cancelled = false;
+    try {
+      const answer = await deps.cancelPreparedAttempt.cancelPreparedAttempt({ attemptId: request.attemptId, nowIso: request.nowIso });
+      cancelled = answer.outcome === 'cancelled';
+    } catch {
+      cancelled = false;
+    }
+    if (!cancelled) {
+      return await this.recordIncomplete(request, 'run', 'work-order-closed');
+    }
     await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
     let stopped = false;
     try {
