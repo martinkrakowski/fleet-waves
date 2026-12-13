@@ -11,7 +11,11 @@ import { assertSafeBaseUrl, createPullTransport, type HttpClient, type RunnerAut
 import { createFileRunnerAuth, readRunnerCredential } from './runner-auth.js';
 import type { HostdTransport } from './transport.js';
 
-/** Exit code when the loop ended but a queued frame, typically the final outcome, was refused or failed in flight. */
+/**
+ * Exit code when any posted frame (any job's outcome, a renewal or a log chunk, not only the last job's) was
+ * refused or failed in flight. It wins over the transport-failure code, because a failed post is what makes
+ * the next receive and send fail, and the operator needs to know a result never arrived.
+ */
 export const EXIT_UNDELIVERED = 3;
 
 /** Jobs the loop runs before it returns and the process exits 0 for its supervisor to restart. */
@@ -145,9 +149,8 @@ export async function runPullAgent(options: PullAgentOptions): Promise<number> {
       maxJobs,
     });
     if (signalled) return 0;
-    if (receiveFailed || ends.some((end) => end.end === 'transport-failed')) return 1;
-    // The loop closed the transport and waited for it to drain: a frame still failed, so a result never arrived.
-    return transport.failed?.() === true ? EXIT_UNDELIVERED : 0;
+    if (transport.failed?.() === true) return EXIT_UNDELIVERED;
+    return receiveFailed || ends.some((end) => end.end === 'transport-failed') ? 1 : 0;
   } finally {
     stopSignals();
   }

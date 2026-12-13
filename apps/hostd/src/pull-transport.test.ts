@@ -472,6 +472,13 @@ describe('assertSafeBaseUrl and the pull transport', () => {
     expect(transport.failed?.()).toBe(true);
   });
 
+  it('a failed pull does not count as a failed post', async () => {
+    const f = fixture(() => reply(500));
+    const transport = f.make();
+    expect(await nextError(transport.receive()[Symbol.asyncIterator]())).toBe('http-500');
+    expect(transport.failed?.()).toBe(false);
+  });
+
   it('a failed pump makes the next send throw', async () => {
     const f = fixture(route(() => reply(200, text([grantLine])), () => reply(500)));
     const transport = f.make();
