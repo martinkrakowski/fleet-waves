@@ -1446,6 +1446,50 @@ function parseRunnerAvailability(
   return value as RunnerAvailability;
 }
 
+/** Bounds of the optional `runner.projects` list (CB2b). */
+const RUNNER_PROJECT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,30}$/;
+const MAX_RUNNER_PROJECTS = 64;
+
+/**
+ * The optional `hosts.<name>.runner.projects` field (CB2b): the project ids
+ * the runner's server can see. Read without running a getter; a non-array,
+ * an over-long list, a malformed id or a duplicate is refused.
+ */
+function parseRunnerProjects(
+  runner: JsonObject,
+  runnerPath: string,
+  errors: string[],
+): readonly string[] | undefined {
+  const fieldPath = `${runnerPath}.projects`;
+  const field = readOptionalDataField(runner, 'projects');
+  if (field.kind === 'absent') {
+    return undefined;
+  }
+  if (field.kind === 'accessor') {
+    errors.push(`${fieldPath}: must be a plain data property`);
+    return undefined;
+  }
+  const value = field.value;
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_RUNNER_PROJECTS) {
+    errors.push(`${fieldPath}: must be a non-empty array of at most ${MAX_RUNNER_PROJECTS} project ids`);
+    return undefined;
+  }
+  const ids: string[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const id: unknown = value[index];
+    if (typeof id !== 'string' || !RUNNER_PROJECT_ID_PATTERN.test(id)) {
+      errors.push(`${fieldPath}[${index}]: must be a project id (lowercase letters, digits, hyphen)`);
+      return undefined;
+    }
+    if (ids.includes(id)) {
+      errors.push(`${fieldPath}[${index}]: duplicate project id`);
+      return undefined;
+    }
+    ids.push(id);
+  }
+  return ids;
+}
+
 function parseHostRunner(
   runner: JsonObject,
   runnerPath: string,
@@ -1491,6 +1535,10 @@ function parseHostRunner(
   const optional = parseRunnerOptional(runner, runnerPath, errors);
   const rank = parseRunnerRank(runner, runnerPath, errors);
   const availability = parseRunnerAvailability(runner, runnerPath, errors);
+  const projects = parseRunnerProjects(runner, runnerPath, errors);
+  if (kind === 'agy' && Object.hasOwn(runner, 'projects')) {
+    errors.push(`${runnerPath}.projects: not accepted on an agy runner`);
+  }
   let agyMode: 'edit-only' | 'full' | undefined;
   let agyAcknowledgement:
     { textVersion: string; acceptedAt: string } | undefined;
@@ -1551,7 +1599,11 @@ function parseHostRunner(
       ...(agyAcknowledgement !== undefined ? { agyAcknowledgement } : {}),
     };
   }
-  return { kind: 'opencode', ...common };
+  return {
+    kind: 'opencode',
+    ...common,
+    ...(projects !== undefined ? { projects } : {}),
+  };
 }
 
 function parseRoles<T extends string>(

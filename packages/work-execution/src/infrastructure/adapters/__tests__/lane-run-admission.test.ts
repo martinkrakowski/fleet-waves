@@ -33,6 +33,10 @@ const HOST_NAME = 'lane-example';
 const RUN_A_ID = 'run-01JB0000000000000000000000';
 const RUN_B_ID = 'run-01JB0000000000000000000001';
 
+const PLATFORM_REPOSITORY = 'git@github.com:martinkrakowski/fleet-waves.git';
+const OTHER_REPOSITORY = 'git@github.com:martinkrakowski/fleet.git';
+const PLATFORM_SCOPE = { projectId: 'project-example-1', platform: true, cloneHosts: ['lane-example'] };
+
 const CANDIDATE_HOSTS = [
   {
     name: HOST_NAME,
@@ -161,6 +165,10 @@ interface AdmissionHarnessOptions {
   readonly forgeRead?: Pick<ForgeReadPort, 'readPullRequest'>;
   /** AD-1: a profile read answering with this lane cap (absent = no cap). */
   readonly profileRead?: { readonly maxConcurrentLanes?: number };
+  /** CB2b: the project profile the admission reads (repository and clone hosts); absent = platform repo, clone on every host. */
+  readonly profile?: { readonly repository?: string; readonly clones?: Record<string, { path: string; worktreeRoot: string }> | null };
+  /** CB2b: no profile read wired at all (fail closed). */
+  readonly noProfileRead?: boolean;
   /** B3: serialize the check, reserve and re-check sequence of each admission. */
   readonly admissionSerializer?: AdmissionSerializer;
 }
@@ -212,14 +220,18 @@ function makeHarness(options: AdmissionHarnessOptions = {}) {
     ...(options.candidateHosts === undefined ? { candidateHosts: CANDIDATE_HOSTS } : { candidateHosts: options.candidateHosts }),
     ...(options.forgeRead !== undefined || options.wireForgeRead ? { forgeRead } : {}),
     ...(options.admissionSerializer === undefined ? {} : { admissionSerializer: options.admissionSerializer }),
-    ...(options.profileRead !== undefined
-      ? {
+    ...(options.noProfileRead
+      ? {}
+      : {
           profileRead: {
             readProjectProfile: async () => ({
               projectId: 'project-example-1',
               status: 'active' as const,
-              repository: 'repo-example-1',
-              clones: {},
+              repository: options.profile?.repository ?? PLATFORM_REPOSITORY,
+              clones: options.profile?.clones ?? {
+                [HOST_NAME]: { path: '/tmp/fleet-example/clone', worktreeRoot: WORKTREE_ROOT },
+                'lane-other': { path: '/tmp/fleet-example/clone', worktreeRoot: WORKTREE_ROOT },
+              },
               gateProcedures: [],
               revision: 1,
               ...(options.profileRead?.maxConcurrentLanes !== undefined
@@ -227,8 +239,7 @@ function makeHarness(options: AdmissionHarnessOptions = {}) {
                 : {}),
             }),
           },
-        }
-      : {}),
+        }),
     newReservationId: () => {
       reservationCounter += 1;
       return 'res-adm-' + String(reservationCounter);
@@ -281,6 +292,7 @@ function firstReservationRequest(overrides: Record<string, unknown> = {}) {
     attemptId: 'attempt-example-1',
     workOrderId: 'wo-example-1',
     seatTool: 'opencode' as const,
+    project: PLATFORM_SCOPE,
     nowIso: NOW,
     ...overrides,
   };
@@ -1108,6 +1120,87 @@ describe('LaneRunAdmissionAdapter admit (a later attempt of a run)', () => {
       outcome: 'refused',
       reason: 'run-host-unknown',
     });
+    expect(harness.reserveCalls).toHaveLength(0);
+  });
+});
+
+describe('LaneRunAdmissionAdapter project host rule (CB2b)', () => {
+  const OTHER_HOST = { ...CANDIDATE_HOSTS[0], name: 'lane-other' };
+  const OTHER_SCOPE = { projectId: 'project-example-1', platform: false, cloneHosts: ['lane-example', 'lane-other'] };
+
+  it('test CB2b-1: the platform project with undeclared hosts reserves exactly as before', async () => {
+    const harness = makeHarness();
+    const result = await harness.adapter.reserveFirst(firstReservationRequest());
+    expect(result.outcome).toBe('reserved');
+    expect(harness.reserveCalls[0].candidateHosts).toEqual(CANDIDATE_HOSTS);
+  });
+
+  it('test CB2b-2: a non-platform project with no declaring host is refused no-project-host and never reserves', async () => {
+    const harness = makeHarness();
+    const result = await harness.adapter.reserveFirst(firstReservationRequest({ project: OTHER_SCOPE }));
+    expect(result).toMatchObject({ outcome: 'refused', reason: 'no-project-host' });
+    expect((result as { detail?: string }).detail).toContain("project 'project-example-1'");
+    expect((result as { detail?: string }).detail).toContain('hosts.<name>.runner.projects');
+    expect(harness.reserveCalls).toHaveLength(0);
+  });
+
+  it('test CB2b-3: only the host declaring the project is offered, and only with a clone entry', async () => {
+    const declared = { ...OTHER_HOST, projects: ['project-example-1'] };
+    const harness = makeHarness({ candidateHosts: [CANDIDATE_HOSTS[0], declared] });
+    await harness.adapter.reserveFirst(firstReservationRequest({ project: OTHER_SCOPE }));
+    expect(harness.reserveCalls[0].candidateHosts?.map((host) => host.name)).toEqual(['lane-other']);
+    const noClone = makeHarness({ candidateHosts: [CANDIDATE_HOSTS[0], declared] });
+    const refused = await noClone.adapter.reserveFirst(
+      firstReservationRequest({ project: { ...OTHER_SCOPE, cloneHosts: ['lane-example'] } }),
+    );
+    expect(refused).toMatchObject({ outcome: 'refused', reason: 'no-project-host' });
+    expect(noClone.reserveCalls).toHaveLength(0);
+  });
+
+  it('test CB2b-4: a host declaring other projects is not offered the platform project', async () => {
+    const other = { ...OTHER_HOST, projects: ['another-project'] };
+    const harness = makeHarness({ candidateHosts: [other] });
+    const result = await harness.adapter.reserveFirst(firstReservationRequest());
+    expect(result).toMatchObject({ outcome: 'refused', reason: 'no-project-host' });
+    expect(harness.reserveCalls).toHaveLength(0);
+  });
+
+  it('test CB2b-5: hostServesProject answers for a held reservation, failing closed on an unknown host', () => {
+    const declared = { ...OTHER_HOST, projects: ['project-example-1'] };
+    const harness = makeHarness({ candidateHosts: [CANDIDATE_HOSTS[0], declared] });
+    expect(harness.adapter.hostServesProject('lane-other', OTHER_SCOPE)).toEqual({ serves: true });
+    expect(harness.adapter.hostServesProject('lane-example', OTHER_SCOPE)).toMatchObject({ serves: false });
+    expect(harness.adapter.hostServesProject('gone', PLATFORM_SCOPE)).toMatchObject({ serves: false });
+  });
+
+  it('test CB2b-6: admit refuses a run pinned to a host that does not serve a non-platform project', async () => {
+    const harness = makeHarness({ profile: { repository: OTHER_REPOSITORY } });
+    await harness.createRun(runRecord(RUN_A_ID, ['attempt-example-1', 'attempt-example-2']));
+    harness.attempts.set('attempt-example-1', attemptFixture('attempt-example-1'));
+    await harness.holdReservation('attempt-example-1');
+    const result = await harness.adapter.admit(admitRequest());
+    expect(result).toMatchObject({ outcome: 'refused' });
+    expect((result as { reason: string }).reason).toContain('no-project-host');
+    expect((result as { reason: string }).reason).toContain('hosts.<name>.runner.projects');
+    expect(harness.reserveCalls).toHaveLength(0);
+  });
+
+  it('test CB2b-7: admit admits a non-platform run on a host that declares it, and a platform run on an undeclared host', async () => {
+    const declared = { ...CANDIDATE_HOSTS[0], projects: ['project-example-1'] };
+    const harness = makeHarness({ candidateHosts: [declared], profile: { repository: OTHER_REPOSITORY } });
+    await harness.createRun(runRecord(RUN_A_ID, ['attempt-example-1', 'attempt-example-2']));
+    harness.attempts.set('attempt-example-1', attemptFixture('attempt-example-1'));
+    await harness.holdReservation('attempt-example-1');
+    expect(await harness.adapter.admit(admitRequest())).toEqual({ outcome: 'admitted' });
+  });
+
+  it('test CB2b-8: admit with no profile read fails closed', async () => {
+    const harness = makeHarness({ noProfileRead: true });
+    await harness.createRun(runRecord(RUN_A_ID, ['attempt-example-1', 'attempt-example-2']));
+    harness.attempts.set('attempt-example-1', attemptFixture('attempt-example-1'));
+    await harness.holdReservation('attempt-example-1');
+    const result = await harness.adapter.admit(admitRequest());
+    expect(result).toMatchObject({ outcome: 'refused' });
     expect(harness.reserveCalls).toHaveLength(0);
   });
 });

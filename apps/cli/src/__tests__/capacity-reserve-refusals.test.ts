@@ -149,6 +149,30 @@ describe("capacity reserve refusals and host selection", () => {
     expect(out["worktreePath"]).toBe("/srv/fleet/worktrees/0123456789abcdef0123456789abcdef");
   });
 
+  it("CB2b: candidate hosts carry runner.projects, and a reserve whose work order is not on record offers no declaring host", async () => {
+    const declaring = parseV2({
+      schemaVersion: 2,
+      forge: { mode: "none" },
+      hosts: {
+        "host-a": {
+          transport: "local",
+          worktreeRoot: "/srv/fleet/worktrees",
+          roles: ["orchestrator", "lane-runner", "verifier"],
+          runner: { kind: "opencode", port: 46000, authFile: "/run/fleet/opencode-auth", projects: ["other-project"] },
+        },
+      },
+    });
+    expect(laneRunnerCandidateHosts(declaring)?.[0]?.projects).toEqual(["other-project"]);
+    expect(laneRunnerCandidateHosts(laneRunnerInstallation)?.[0]).not.toHaveProperty("projects");
+    const { runtime, fake } = compose(declaring, undefined, reservedResult);
+    const { code, stdout } = await reserve(runtime, { seatTool: "opencode" });
+    expect(code).toBe(1);
+    expect(fake.calls).toEqual([]);
+    const out = JSON.parse(stdout) as Record<string, unknown>;
+    expect(out["reason"]).toBe("no-project-host");
+    expect(String(out["detail"])).toContain("hosts.<name>.runner.projects");
+  });
+
   it("v2 installation: refuses --hostId with exit 2 and never calls reserveExecutionCapacity", async () => {
     const { runtime, fake } = compose(laneRunnerInstallation, undefined, reservedResult);
     const { code, stderr } = await reserve(runtime, { seatTool: "opencode", hostId: "host-x" });

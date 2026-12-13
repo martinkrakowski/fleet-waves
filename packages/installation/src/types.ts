@@ -206,6 +206,13 @@ interface HostRunnerCommon {
   /** Declared availability; absent means `DEFAULT_RUNNER_AVAILABILITY`. */
   readonly availability?: RunnerAvailability;
   /**
+   * The project ids this runner's server can see (CB2b). A host that declares
+   * none serves only the platform project; a conducted run of any other
+   * project starts only on a host that names it here (and has a clone entry in
+   * the project profile). Opencode runners only.
+   */
+  readonly projects?: readonly string[];
+  /**
    * The offset the bundled runner program adds to `port` when it dials the
    * server over an ssh tunnel. The frozen `bin/ocm-run` dials `port + 1`, so
    * the loader only accepts the offset that program implements; absent means 1.
@@ -1020,6 +1027,8 @@ export interface OpencodeHostRunnerModel {
   readonly rank?: number;
   /** Copied only when present; absent means `DEFAULT_RUNNER_AVAILABILITY`. */
   readonly availability?: RunnerAvailability;
+  /** Copied only when present (CB2b); see `HostRunnerCommon.projects`. */
+  readonly projects?: readonly string[];
   readonly tunnelOffset?: number;
   readonly authFile?: string;
   readonly capabilities: DerivedRunnerCapabilities;

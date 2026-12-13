@@ -1454,6 +1454,35 @@ describe('parseInstallation v2', () => {
     }
   });
 
+  it('CB2b: parses runner.projects on an opencode runner and carries it into the model; absent stays absent', () => {
+    const parsed = parseInstallation(withRankAvailability('opencode', { projects: ['fleet', 'client-portal'] }));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) {
+      return;
+    }
+    const { model } = deriveInstallationModel(parsed.installation);
+    expect(model.hosts['lane-host']?.runner).toMatchObject({ kind: 'opencode', projects: ['fleet', 'client-portal'] });
+    const absent = parseInstallation(withRankAvailability('opencode', {}));
+    expect(absent.ok).toBe(true);
+    if (absent.ok) {
+      expect(deriveInstallationModel(absent.installation).model.hosts['lane-host']?.runner).not.toHaveProperty('projects');
+    }
+  });
+
+  it('CB2b: refuses a malformed, empty, duplicated or agy runner.projects without echoing the value', () => {
+    for (const projects of ['fleet', [], [1], ['Bad_Id'], ['fleet', 'fleet'], null]) {
+      const result = parseInstallation(withRankAvailability('opencode', { projects }));
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors).toHaveLength(1);
+        expect(result.errors[0]).toContain('hosts.lane-host.runner.projects');
+        expect(result.errors[0]).not.toContain('Bad_Id');
+      }
+    }
+    const agy = parseInstallation(withRankAvailability('agy', { projects: ['fleet'] }));
+    expect(agy).toEqual({ ok: false, errors: ['hosts.lane-host.runner.projects: not accepted on an agy runner'] });
+  });
+
   it('refuses an accessor on rank or availability without running the getter', () => {
     for (const field of ['rank', 'availability'] as const) {
       let getterRan = false;

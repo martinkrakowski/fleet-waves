@@ -208,8 +208,14 @@ function makeHarness(options: HarnessOptions = {}) {
   };
 
   const capacityCalls: LaneRunFirstReservationRequest[] = [];
+  const hostServesCalls: Array<{ hostName: string; project: { projectId: string; platform: boolean; cloneHosts: readonly string[] } }> = [];
+  let hostServesAnswer: { serves: true } | { serves: false; detail: string } = { serves: true };
   let capacityAnswer: LaneRunFirstReservationResult | null = null;
   const capacity: LaneRunStartCapacityPort = {
+    hostServesProject(hostName, project) {
+      hostServesCalls.push({ hostName, project });
+      return hostServesAnswer;
+    },
     async reserveFirst(request) {
       capacityCalls.push(request);
       const answer =
@@ -328,6 +334,10 @@ function makeHarness(options: HarnessOptions = {}) {
     runRepo,
     runJournal,
     capacityCalls,
+    hostServesCalls,
+    setHostServesAnswer: (answer: { serves: true } | { serves: false; detail: string }) => {
+      hostServesAnswer = answer;
+    },
     setCapacityAnswer: (answer: LaneRunFirstReservationResult | null) => {
       capacityAnswer = answer;
     },
@@ -470,6 +480,7 @@ describe('StartLaneRunUseCase', () => {
       attemptId: ATTEMPT_ID,
       workOrderId: 'wo-example-1',
       seatTool: 'opencode',
+      project: { projectId: 'project-example-1', platform: false, cloneHosts: [HOST_NAME] },
       nowIso: NOW,
     });
     expect(harness.worktreeCalls).toHaveLength(1);
@@ -732,6 +743,54 @@ describe('StartLaneRunUseCase', () => {
     expect(harness.capacityCalls).toHaveLength(1);
     expect(harness.worktreeCalls).toHaveLength(0);
     expect(harness.briefCalls).toHaveLength(0);
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
+  });
+
+  it('CB2b test 1: a held reservation on a host that does not serve the project is released and refused no-project-host', async () => {
+    const harness = makeHarness();
+    await harness.executionJournal.saveCapacityReservation({
+      id: 'res-example-pre-upgrade',
+      attemptId: ATTEMPT_ID,
+      hostId: HOST_NAME,
+      slotIndex: 0,
+      held: true,
+      seatTool: 'opencode',
+      hostName: HOST_NAME,
+      hostKind: 'opencode',
+      transport: 'local',
+      sshAlias: null,
+      port: 41001,
+      worktreePath: WORKTREE_PATH,
+      reservedAtIso: NOW,
+      releasedAtIso: null,
+    });
+    harness.setHostServesAnswer({ serves: false, detail: 'no lane-runner host serves project' });
+    const result = await harness.useCase.startLaneRun(requestFixture());
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: 'no-project-host',
+      detail: 'no lane-runner host serves project',
+    });
+    expect(harness.hostServesCalls[0]).toMatchObject({
+      hostName: HOST_NAME,
+      project: { projectId: 'project-example-1', platform: false, cloneHosts: [HOST_NAME] },
+    });
+    expect(harness.capacityCalls).toHaveLength(0);
+    expect(harness.worktreeCalls).toHaveLength(0);
+    expect(harness.briefCalls).toHaveLength(0);
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
+  });
+
+  it('CB2b test 2: a no-project-host refusal from the reserve carries its detail and writes nothing', async () => {
+    const harness = makeHarness();
+    harness.setCapacityAnswer({ outcome: 'refused', reason: 'no-project-host', detail: 'hosts.<name>.runner.projects example' });
+    const result = await harness.useCase.startLaneRun(requestFixture());
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: 'no-project-host',
+      detail: 'hosts.<name>.runner.projects example',
+    });
+    expect(harness.worktreeCalls).toHaveLength(0);
     expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
   });
 

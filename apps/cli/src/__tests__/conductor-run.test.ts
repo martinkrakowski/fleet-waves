@@ -1426,7 +1426,17 @@ describe('conductor start AcceptanceSpec diagnostics (OG-3)', () => {
     spec: Record<string, unknown>,
   ): Promise<{ readonly dir: string; readonly result: RunResult }> {
     const dir = tempStateDir();
-    const runtime = runtimeOf(dir, makeInstallation({ conductorEnabled: true }));
+    // CB2b: a non-platform project starts only on a host that declares it.
+    const base = makeInstallation({ conductorEnabled: true });
+    const localHost = base.hosts?.['local'];
+    const installation = {
+      ...base,
+      hosts: {
+        ...base.hosts,
+        local: { ...localHost, runner: { ...localHost?.runner, projects: ['project-example-1'] } },
+      },
+    } as unknown as FleetInstallation;
+    const runtime = runtimeOf(dir, installation);
     await runtime.execution.workOrderRepository.saveWorkOrder({
       id: 'wo-example-1',
       projectId: 'project-example-1',

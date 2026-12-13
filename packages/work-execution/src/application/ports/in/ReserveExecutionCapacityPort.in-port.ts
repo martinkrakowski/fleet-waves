@@ -48,6 +48,13 @@ export interface ReserveExecutionCapacityCandidateHost {
    * selected for a new reservation; absent means `'available'`.
    */
   readonly availability?: 'available' | 'draining' | 'absent';
+  /**
+   * The project ids the host's runner server declares it can see (CB2b,
+   * `hosts.<name>.runner.projects`). Absent means the host serves only the
+   * platform project. The reserve itself ignores it; the start and the
+   * admission filter on it before the reserve.
+   */
+  readonly projects?: readonly string[];
 }
 
 export interface ReserveExecutionCapacityRequest {
