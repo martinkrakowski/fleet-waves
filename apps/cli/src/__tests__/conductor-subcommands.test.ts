@@ -27,7 +27,7 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor premerge attest --run <runId> [--yes]
        fleet-v2 conductor land adopt --pr <n> --tier <0|1|2> --adopter <id> (--dry-run | --shadow)
        fleet-v2 conductor land compare --legacy-state-dir <path>
-       fleet-v2 conductor close-work-order --work-order-id <id> --pr <n> --merge-sha <sha> --yes
+       fleet-v2 conductor close-work-order --work-order-id <id> --pr <n> --merge-sha <sha> [--bind-external] --yes
        fleet-v2 conductor drain-check
        fleet-v2 conductor halt --lift --if-changed-at <iso>
        fleet-v2 conductor pass-health [--max-age-minutes <n>]
@@ -35,7 +35,11 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
 
 conductor close-work-order closes a hand-merged work order as merged against a
 pull request the forge confirms, and records a graceful stop for its parked
-runs, all under the driver lease (a live driver lease refuses it). It prints
+runs, all under the driver lease (a live driver lease refuses it). With
+--bind-external, a pull request merged outside the conductor binds an order that
+has no live run: no driver lease is taken, the forge must confirm the merge, the
+head branch must carry the lane token and a changed file must lie in the owned
+paths, and an intent and a result line go to work-order-close-audit.jsonl. It prints
 one JSON document, exits 0 when closed, 1 when refused, not found or a stop
 is not recorded, and 2 on a usage error.
 
