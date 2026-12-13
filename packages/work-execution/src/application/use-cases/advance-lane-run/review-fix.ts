@@ -1,5 +1,6 @@
 /** The conductor's review and fix-round acts (K5). */
 
+import { resolveShellTestRunner } from '../shell-test-runner-opt-in.js';
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { PrepareFixAttemptRequest, PrepareFixAttemptResult } from '../../ports/in/PrepareFixAttemptPort.in-port.js';
 import type { PrepareBriefPackageResult } from '../../ports/in/PrepareBriefPackagePort.in-port.js';
@@ -2011,7 +2012,11 @@ async function fixPrepareProofCommandsStep(
   shared: FixPrepareWired,
   manifest: Record<string, unknown>,
 ): Promise<FixPrepareStepOutcome<readonly (readonly string[])[]>> {
-  const spec = AcceptanceSpec.create(manifest.acceptanceSpec);
+  // The shell-test-runner opt-in is re-resolved from the stored profile of the run's work order, never the manifest.
+  const fixWorkOrder = await shared.ctx.deps.workOrderRepo?.findWorkOrderById(shared.record.workOrderId);
+  const spec = AcceptanceSpec.create(manifest.acceptanceSpec, {
+    shellTestRunner: await resolveShellTestRunner(shared.ctx.deps.profileRead, fixWorkOrder?.projectId),
+  });
   if (!spec.success || spec.value === undefined) {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-acceptance-spec-invalid') };
   }

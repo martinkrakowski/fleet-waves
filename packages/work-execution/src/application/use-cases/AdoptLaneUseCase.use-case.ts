@@ -40,6 +40,9 @@ import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.o
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
+import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
+import type { AcceptanceSpecOptions } from '../../domain/value-objects/AcceptanceSpec.vo.js';
+import { resolveShellTestRunner } from './shell-test-runner-opt-in.js';
 
 const MAX_BRIEF_TEXT_LENGTH = 262_144;
 const MAX_ID_LENGTH = 128;
@@ -309,6 +312,8 @@ export interface AdoptLaneDependencies {
   readonly runJournal: LaneRunJournalPort;
   readonly cutoverJournal: CutoverJournalPort;
   readonly computeDigest: (content: string) => string;
+  /** Resolves the project's `shellTestRunner` gate opt-in from the stored profile; absent means never opted in. */
+  readonly profileRead?: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
   /** A ULID for each journal entry. */
   readonly mintEntryId: () => string;
   /** Live clock for the deadline check; falls back to `request.nowIso`. */
@@ -365,6 +370,7 @@ export function isAdoptLaneId(value: unknown): value is string {
 export function adoptBriefFault(
   request: Pick<AdoptLaneRequest, 'brief' | 'attempt' | 'workOrder'>,
   computeDigest: (content: string) => string,
+  specOptions?: AcceptanceSpecOptions,
 ): AdoptLaneRefusalReason | null {
   const { brief } = request;
   let digest: string;
@@ -374,7 +380,7 @@ export function adoptBriefFault(
     return 'brief-digest-mismatch';
   }
   if (digest !== brief.expectedBriefDigest) return 'brief-digest-mismatch';
-  const spec = AcceptanceSpec.create(brief.acceptanceSpec);
+  const spec = AcceptanceSpec.create(brief.acceptanceSpec, specOptions);
   if (!spec.success || spec.value === undefined) return 'invalid-brief';
   const pkg = BriefPackage.create({
     attemptId: request.attempt.attemptId,
@@ -429,9 +435,10 @@ export function adoptLaneInputFault(
     readonly source?: AdoptLaneSource;
   },
   computeDigest: (content: string) => string,
+  specOptions?: AcceptanceSpecOptions,
 ): AdoptLaneInputFault | null {
   if (!isAdoptLaneId(request.laneId)) return { outcome: 'refused', reason: 'invalid-request' };
-  const brief = adoptBriefFault(request, computeDigest);
+  const brief = adoptBriefFault(request, computeDigest, specOptions);
   if (brief !== null) return { outcome: 'refused', reason: brief };
   return request.source === undefined ? null : cleanCommitSourceFault(request.source, request);
 }
@@ -452,7 +459,7 @@ export class AdoptLaneUseCase implements AdoptLanePort {
       if (request === null) return { outcome: 'refused', reason: 'invalid-request' };
       const secret = checkAdoptLaneText(request);
       if (secret !== null) return { outcome: 'refused', reason: secret };
-      this.verifyBrief(request);
+      await this.verifyBrief(request);
       const call = new AdoptLaneUseCase(this.deps);
       call.context = { request, completed: [], current: 'work-order' };
       return await call.adopt(request);
@@ -462,8 +469,9 @@ export class AdoptLaneUseCase implements AdoptLanePort {
   }
 
   /** The digest is only verified, never recomputed into a replacement; the package must be valid. */
-  private verifyBrief(request: AdoptLaneRequest): void {
-    const fault = adoptBriefFault(request, this.deps.computeDigest);
+  private async verifyBrief(request: AdoptLaneRequest): Promise<void> {
+    const shellTestRunner = await resolveShellTestRunner(this.deps.profileRead, request.projectId);
+    const fault = adoptBriefFault(request, this.deps.computeDigest, { shellTestRunner });
     if (fault !== null) throw refuse(fault);
   }
 

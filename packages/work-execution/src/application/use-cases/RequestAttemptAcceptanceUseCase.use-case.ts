@@ -28,6 +28,8 @@
  * no boundary (CLI, API) can state an implementer model of its own.
  */
 
+import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
+import { resolveShellTestRunner } from './shell-test-runner-opt-in.js';
 import type {
   RequestAttemptAcceptancePort,
   RequestAttemptAcceptanceRequest,
@@ -867,6 +869,8 @@ export interface RequestAttemptAcceptanceDependencies {
    * Without it no policy-scoped assessment can be requested.
    */
   readonly workOrderRepo?: WorkOrderRepositoryPort;
+  /** Resolves the project's `shellTestRunner` gate opt-in from the stored profile; absent means never opted in. */
+  readonly profileRead?: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
   /** Consumes the evidence context's exact-head assessment. */
   readonly acceptancePort: AcceptanceAssessmentPort;
   /** Reads the frozen brief package (prose and manifest) for the gate. */
@@ -1241,7 +1245,12 @@ export class RequestAttemptAcceptanceUseCase
         `Frozen brief manifest 'expectedArtifacts' for attempt ${id} must be a bounded array of non-empty strings`,
       );
     }
-    const created = AcceptanceSpec.create(manifest.acceptanceSpec);
+    // The opt-in is re-resolved from the stored profile of the attempt's work order at every gate, never from the
+    // frozen manifest, so an edited brief cannot widen it.
+    const gateWorkOrder = deps.workOrderRepo ? await deps.workOrderRepo.findWorkOrderById(attempt.workOrderId) : null;
+    const created = AcceptanceSpec.create(manifest.acceptanceSpec, {
+      shellTestRunner: await resolveShellTestRunner(deps.profileRead, gateWorkOrder?.projectId),
+    });
     if (!created.success || created.value === undefined) {
       return gateUnknown(
         `Frozen brief has no valid acceptance spec: ${created.error?.message ?? 'unknown error'}`,
