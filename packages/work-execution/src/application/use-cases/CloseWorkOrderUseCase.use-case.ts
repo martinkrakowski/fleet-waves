@@ -7,6 +7,7 @@
  */
 import { resolveWorkOrderBaseBranch } from '../../domain/base-branch.js';
 import type { WorkOrderMergeEvidence, WorkOrderRecord } from '../../domain/execution-records.js';
+import { isPlatformRepository } from '../../domain/ci-gate-parity.js';
 import { parseForgeRepositoryCoordinates } from '../../domain/held-work-order.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
 import { workOrderReleaseFor } from '../../domain/lane-run-transitions.js';
@@ -50,6 +51,22 @@ export interface CloseWorkOrderDependencies {
   readonly leaseGuard?: <T>(work: () => Promise<T>) => Promise<{ readonly refused: true } | { readonly refused: false; readonly result: T }>;
   /** Records a graceful stop for one parked run; `true` only when the stop is on record. */
   readonly recordRunStop?: (runId: string) => Promise<boolean>;
+  /**
+   * Appends one audit entry (`intent` before the save, `result` after it); `true` only when the
+   * entry is on record. Absent or false at `intent`, an external binding refuses `audit-unavailable`.
+   */
+  readonly recordCloseAudit?: (entry: CloseWorkOrderAuditEntry) => Promise<boolean>;
+}
+
+/** One audit line of an external-binding close: ids, numbers and reason codes only. */
+export interface CloseWorkOrderAuditEntry {
+  readonly phase: 'intent' | 'result';
+  readonly workOrderId: string;
+  readonly pullRequestNumber: number;
+  readonly mergeCommitSha: string;
+  readonly binding: 'external';
+  readonly outcome?: string;
+  readonly reason?: string;
 }
 
 type CloseWorkOrderRequestRecord = {
@@ -58,13 +75,14 @@ type CloseWorkOrderRequestRecord = {
   nowIso?: unknown;
   pullRequestNumber?: unknown;
   mergeCommitSha?: unknown;
+  bindExternal?: unknown;
 };
 
 export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
   constructor(private readonly deps?: CloseWorkOrderDependencies) {}
 
   /** The same use case with the lease guard and stop recorder a command supplies at call time (they need the state directory and the clock). */
-  withGuards(guards: Pick<CloseWorkOrderDependencies, 'leaseGuard' | 'recordRunStop'>): CloseWorkOrderUseCase {
+  withGuards(guards: Pick<CloseWorkOrderDependencies, 'leaseGuard' | 'recordRunStop' | 'recordCloseAudit'>): CloseWorkOrderUseCase {
     if (!this.deps) {
       throw new Error('Not implemented: CloseWorkOrderUseCase');
     }
@@ -85,6 +103,7 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
       nowIso: record.nowIso as string | undefined,
       ...(Object.hasOwn(record, 'pullRequestNumber') ? { pullRequestNumber: record.pullRequestNumber as number } : {}),
       ...(Object.hasOwn(record, 'mergeCommitSha') ? { mergeCommitSha: record.mergeCommitSha as string } : {}),
+      ...(Object.hasOwn(record, 'bindExternal') ? { bindExternal: record.bindExternal as true } : {}),
     });
   }
 
@@ -106,6 +125,10 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
       return { outcome: 'refused', workOrderId, reason: 'invalid-request' };
     }
     const hasPrReference = Object.hasOwn(request, 'pullRequestNumber') || Object.hasOwn(request, 'mergeCommitSha');
+    const bindExternal = request.bindExternal === true;
+    if (Object.hasOwn(request, 'bindExternal') && (request.bindExternal !== true || !hasPrReference)) {
+      return { outcome: 'refused', workOrderId, reason: 'invalid-request' };
+    }
     let reference: { readonly number: number; readonly sha: string } | null = null;
     if (hasPrReference) {
       const number = request.pullRequestNumber;
@@ -115,13 +138,18 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
         return { outcome: 'refused', workOrderId, reason: 'invalid-request' };
       }
       reference = { number: number as number, sha: sha.toLowerCase() };
+      if (bindExternal) {
+        // No run may exist, so the driver never acts on this order: no driver lease is taken. The
+        // revision check on the save and the hold-facts re-reads around it cover a run that appears.
+        return this.closeChecked(deps, request, workOrderId, state, reference, true);
+      }
       if (deps.leaseGuard === undefined) {
         return { outcome: 'refused', workOrderId, reason: 'needs-lease-wiring' };
       }
-      const guarded = await deps.leaseGuard(() => this.closeChecked(deps, request, workOrderId, state, reference));
+      const guarded = await deps.leaseGuard(() => this.closeChecked(deps, request, workOrderId, state, reference, false));
       return guarded.refused ? { outcome: 'refused', workOrderId, reason: 'driver-lease-live' } : guarded.result;
     }
-    return this.closeChecked(deps, request, workOrderId, state, null);
+    return this.closeChecked(deps, request, workOrderId, state, null, false);
   }
 
   private async closeChecked(deps: CloseWorkOrderDependencies,
@@ -129,6 +157,7 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
     workOrderId: string,
     state: CloseWorkOrderState,
     reference: { readonly number: number; readonly sha: string } | null,
+    bindExternal: boolean,
   ): Promise<CloseWorkOrderResult> {
     const workOrder = await deps.workOrderRepo.findWorkOrderById(workOrderId);
     if (workOrder === null) {
@@ -143,7 +172,7 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
       null,
     );
     // Only a verified pull-request close may pass a parked run; every other active run still holds the work order.
-    const blockingRunIds = reference === null
+    const blockingRunIds = reference === null || bindExternal
       ? holdFacts.nonTerminalRunIds
       : holdFacts.nonTerminalRunIds.filter((runId) => !holdFacts.parkedRunIds.includes(runId));
     if (blockingRunIds.length > 0) {
@@ -170,7 +199,7 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
     // `merged` needs evidence: some run naming the work order reached `merged`.
     // A hand-carried work order has no run at all and closes as `stopped`.
     let evidence: WorkOrderMergeEvidence | undefined;
-    const parkedRunIds = reference === null ? [] : holdFacts.parkedRunIds;
+    const parkedRunIds = reference === null || bindExternal ? [] : holdFacts.parkedRunIds;
     if (state === 'merged' && reference === null && holdFacts.mergedRunIds.length === 0) {
       return { outcome: 'refused', workOrderId, reason: 'no-merged-run' };
     }
@@ -179,7 +208,7 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
       if (parkedRunIds.length > 0 && deps.recordRunStop === undefined) {
         return { outcome: 'refused', workOrderId, reason: 'needs-lease-wiring' };
       }
-      const verified = await this.verifyPullRequest(deps, workOrder, reference);
+      const verified = await this.verifyPullRequest(deps, workOrder, reference, bindExternal);
       if (typeof verified === 'string') {
         return { outcome: 'refused', workOrderId, reason: verified };
       }
@@ -196,6 +225,24 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
     }
     const now = deps.now ?? (() => new Date().toISOString());
     const revision = workOrder.revision + 1;
+    const audit = (phase: 'intent' | 'result', outcome?: string, reason?: string): Promise<boolean> =>
+      auditEntry(deps, phase, workOrderId, reference as PullRequestReference, outcome, reason);
+    if (bindExternal) {
+      if (!(await audit('intent'))) {
+        return { outcome: 'refused', workOrderId, reason: 'audit-unavailable' };
+      }
+      // Last look before the write: a run that appeared since the first read holds the order again.
+      const late = await this.currentHolds(deps, workOrderId);
+      if (late.runIds.length > 0) {
+        await audit('result', 'refused', 'run-not-terminal');
+        return { outcome: 'refused', workOrderId, reason: 'run-not-terminal', runIds: late.runIds };
+      }
+      if (late.attemptIds.length > 0) {
+        const reason = late.unfinished ? 'attempt-not-ended' : 'slot-held';
+        await audit('result', 'refused', reason);
+        return { outcome: 'refused', workOrderId, reason, attemptIds: late.attemptIds };
+      }
+    }
     try {
       await deps.workOrderRepo.saveWorkOrder({
         ...workOrder,
@@ -210,9 +257,26 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
       // never dressed up as a race.
       const fresh = await deps.workOrderRepo.findWorkOrderById(workOrderId);
       if (fresh === null || fresh.revision !== workOrder.revision) {
+        if (bindExternal) await audit('result', 'refused', 'stale-revision');
         return { outcome: 'refused', workOrderId, reason: 'stale-revision' };
       }
+      if (bindExternal) await audit('result', 'refused', 'save-failed');
       throw error;
+    }
+    if (bindExternal) {
+      // A run created between the re-read and the save is reported, never hidden.
+      const late = await this.currentHolds(deps, workOrderId);
+      const held = late.runIds.length > 0 || late.attemptIds.length > 0;
+      const recorded = await audit('result', held ? 'closed-late-run' : 'closed');
+      if (held) {
+        return {
+          outcome: 'closed-late-run', workOrderId, state: 'merged', revision, mergeEvidence: evidence as WorkOrderMergeEvidence,
+          lateRunIds: late.runIds,
+          ...(late.attemptIds.length > 0 ? { lateAttemptIds: late.attemptIds } : {}),
+          ...(recorded ? {} : { auditGap: true as const }),
+        };
+      }
+      return { outcome: 'closed', workOrderId, state: answer, revision, mergeEvidence: evidence as WorkOrderMergeEvidence, ...(recorded ? {} : { auditGap: true as const }) };
     }
     if (evidence === undefined) {
       return { outcome: 'closed', workOrderId, state: answer, revision };
@@ -251,6 +315,29 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
   }
 
   /**
+   * What holds the work order right now, from fresh reads: non-terminal runs, and attempts that
+   * are unfinished or hold a slot (a start with no run record yet). Unreadable counts as holding.
+   */
+  private async currentHolds(deps: CloseWorkOrderDependencies, workOrderId: string): Promise<{
+    readonly runIds: readonly string[];
+    readonly attemptIds: readonly string[];
+    readonly unfinished: boolean;
+  }> {
+    try {
+      const attempts = await deps.attemptRepo.listAttemptsByWorkOrder(workOrderId);
+      const facts = await workOrderHoldFacts(deps, workOrderId, attempts.map((attempt) => attempt.id), null);
+      const unfinished = attempts
+        .filter((attempt) => !(CAPACITY_RELEASE_STATES as readonly string[]).includes(attempt.state))
+        .map((attempt) => attempt.id);
+      const attemptIds = [...new Set([...unfinished, ...facts.heldAttemptIds])]
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      return { runIds: facts.nonTerminalRunIds, attemptIds, unfinished: unfinished.length > 0 };
+    } catch {
+      return { runIds: ['unreadable'], attemptIds: [], unfinished: false };
+    }
+  }
+
+  /**
    * Check that the named pull request is this work order's merged change: read
    * from the work order's own repository, merged at the stated commit, onto its
    * base branch, after it was registered, not claimed by anything else, and
@@ -260,6 +347,7 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
   private async verifyPullRequest(deps: CloseWorkOrderDependencies,
     workOrder: WorkOrderRecord,
     reference: PullRequestReference,
+    bindExternal: boolean,
   ): Promise<WorkOrderMergeEvidence | CloseWorkOrderRefusal> {
     const repository = parseForgeRepositoryCoordinates(workOrder.repository);
     if (repository === null || deps.forgeRead === undefined) {
@@ -269,16 +357,18 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
     if (typeof pr === 'string') {
       return pr;
     }
-    const snapshotRefusal = snapshotRefusalFor(pr, workOrder, reference);
+    const snapshotRefusal = snapshotRefusalFor(pr, workOrder, reference, bindExternal);
     if (snapshotRefusal !== null) {
       return snapshotRefusal;
     }
-    const repositoryKey = `${repository.owner}/${repository.repo}`.toLowerCase();
+    const repositoryKey = canonicalRepositoryKey(repository);
     const bindings = await readBindings(deps, workOrder, reference.number, repositoryKey);
     if (typeof bindings === 'string') {
       return bindings;
     }
-    const linkRefusal = bindings.ownRuns.length > 0 || bindings.bound.size > 0
+    const linkRefusal = bindExternal
+      ? await externalBindingRefusalFor(deps.forgeRead, repository, workOrder, pr.headRef, reference.number)
+      : bindings.ownRuns.length > 0 || bindings.bound.size > 0
       ? linkageRefusalFor(bindings, pr.headRef, reference.number)
       : await changedFilesRefusalFor(deps.forgeRead, repository, workOrder, reference.number);
     if (linkRefusal !== null) {
@@ -288,7 +378,7 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
       pullRequestNumber: reference.number,
       mergeCommitSha: reference.sha,
       repository: `${repository.owner}/${repository.repo}`,
-      source: 'operator-pr-reference',
+      source: bindExternal ? 'operator-external-binding' : 'operator-pr-reference',
     };
   }
 }
@@ -308,7 +398,7 @@ async function readSnapshot(forgeRead: ForgeReader, repository: ForgeCoordinates
 }
 
 /** The checks on the forge's own answer: same pull request, same repository, merged at the stated commit onto the base, after registration. */
-function snapshotRefusalFor(pr: PullRequestSnapshot, workOrder: WorkOrderRecord, reference: PullRequestReference):
+function snapshotRefusalFor(pr: PullRequestSnapshot, workOrder: WorkOrderRecord, reference: PullRequestReference, bindExternal: boolean):
   CloseWorkOrderRefusal | null {
   if (pr.number !== reference.number || pr.isCrossRepository !== false) {
     return 'pr-not-bound';
@@ -321,6 +411,10 @@ function snapshotRefusalFor(pr: PullRequestSnapshot, workOrder: WorkOrderRecord,
   }
   if (pr.mergeCommitSha.toLowerCase() !== reference.sha) {
     return 'pr-sha-mismatch';
+  }
+  if (bindExternal) {
+    // An externally merged change predates the order's registration; the lane-token and path checks bind it instead.
+    return pr.baseRef !== resolveWorkOrderBaseBranch(workOrder) ? 'pr-not-bound' : null;
   }
   const mergedAt = pr.mergedAtIso === null ? Number.NaN : Date.parse(pr.mergedAtIso);
   const createdAt = Date.parse(workOrder.createdAtIso);
@@ -354,7 +448,7 @@ async function readBindings(deps: CloseWorkOrderDependencies,
     for (const other of await deps.workOrderRepo.listWorkOrdersByProject()) {
       const claimed = other.mergeEvidence;
       if (other.id !== workOrder.id && claimed?.pullRequestNumber === number
-        && claimed.repository.toLowerCase() === repositoryKey) {
+        && canonicalRepositoryText(claimed.repository) === repositoryKey) {
         return 'pr-not-bound';
       }
     }
@@ -369,7 +463,7 @@ async function readBindings(deps: CloseWorkOrderDependencies,
           ? parseForgeRepositoryCoordinates(entry.pullRequest.repository)
           : null;
         if (named !== null && entry.pullRequest !== undefined
-          && `${named.owner}/${named.repo}`.toLowerCase() === repositoryKey) {
+          && canonicalRepositoryKey(named) === repositoryKey) {
           bound.add(entry.pullRequest.number);
         }
       }
@@ -407,6 +501,74 @@ async function changedFilesRefusalFor(forgeRead: ForgeReader,
   const inside = (path: string): boolean =>
     workOrder.ownedPaths.some((owned) => path === owned || path.startsWith(`${owned}/`));
   return files.files.length > 0 && files.files.every(inside) ? null : 'pr-not-bound';
+}
+
+/**
+ * The comparison key of a repository: lower-cased `owner/repo`, with the platform's two slugs
+ * (fleet-v2 and fleet-waves, which stored work orders mix) as one repository.
+ */
+function canonicalRepositoryKey(repository: ForgeCoordinates): string {
+  const key = `${repository.owner}/${repository.repo}`.toLowerCase();
+  return isPlatformRepository(`https://github.com/${key}`) ? 'martinkrakowski/fleet-v2' : key;
+}
+
+function canonicalRepositoryText(raw: string): string {
+  const parsed = parseForgeRepositoryCoordinates(raw);
+  return parsed === null ? raw.toLowerCase() : canonicalRepositoryKey(parsed);
+}
+
+/**
+ * The operator's explicit binding, backed by two forge facts: the head branch carries the lane's
+ * token (its lane id without the `lane-` prefix) and at least one changed file lies in the owned paths.
+ */
+async function externalBindingRefusalFor(forgeRead: ForgeReader,
+  repository: ForgeCoordinates,
+  workOrder: WorkOrderRecord,
+  headRef: string,
+  number: number,
+): Promise<CloseWorkOrderRefusal | null> {
+  const token = workOrder.laneId.replace(/^lane-/, '').toLowerCase();
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (token.length === 0 || !new RegExp(`(^|[/_-])${escaped}($|[/_-])`).test(headRef.toLowerCase())) {
+    return 'pr-not-bound';
+  }
+  if (forgeRead.readPullRequestChangedFiles === undefined) {
+    return 'pr-unverifiable';
+  }
+  let files;
+  try {
+    files = await forgeRead.readPullRequestChangedFiles({ pullRequestNumber: number, repository });
+  } catch {
+    return 'pr-unverifiable';
+  }
+  if (files.outcome !== 'found') {
+    return 'pr-unverifiable';
+  }
+  const inside = (path: string): boolean =>
+    workOrder.ownedPaths.some((owned) => path === owned || path.startsWith(`${owned}/`));
+  return files.files.some(inside) ? null : 'pr-not-bound';
+}
+
+async function auditEntry(deps: CloseWorkOrderDependencies,
+  phase: 'intent' | 'result',
+  workOrderId: string,
+  reference: PullRequestReference,
+  outcome?: string,
+  reason?: string,
+): Promise<boolean> {
+  try {
+    return (await deps.recordCloseAudit?.({
+      phase,
+      workOrderId,
+      pullRequestNumber: reference.number,
+      mergeCommitSha: reference.sha,
+      binding: 'external',
+      ...(outcome === undefined ? {} : { outcome }),
+      ...(reason === undefined ? {} : { reason }),
+    })) === true;
+  } catch {
+    return false;
+  }
 }
 
 /** An absent `nowIso` falls back to the clock; a present one must be a non-blank ISO timestamp. */

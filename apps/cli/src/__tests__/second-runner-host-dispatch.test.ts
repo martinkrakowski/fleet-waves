@@ -432,6 +432,7 @@ describe('IH1b: a down tunnel host is excluded at reservation only', () => {
       attemptId: 'ih1b-1',
       workOrderId: 'wo-ih1b-1',
       seatTool: 'opencode',
+      project: { projectId: 'ih1b-project', platform: true, cloneHosts: [] },
       nowIso: IH1B_NOW,
     });
     expect(first).toMatchObject({ outcome: 'reserved', hostName: 'runner-a', port: 4166 });
@@ -439,6 +440,7 @@ describe('IH1b: a down tunnel host is excluded at reservation only', () => {
       attemptId: 'ih1b-2',
       workOrderId: 'wo-ih1b-2',
       seatTool: 'opencode',
+      project: { projectId: 'ih1b-project', platform: true, cloneHosts: [] },
       nowIso: IH1B_NOW,
     });
     // The up host's own maxLanes (2) is preserved: the second lane still lands there.
@@ -447,6 +449,7 @@ describe('IH1b: a down tunnel host is excluded at reservation only', () => {
       attemptId: 'ih1b-3',
       workOrderId: 'wo-ih1b-3',
       seatTool: 'opencode',
+      project: { projectId: 'ih1b-project', platform: true, cloneHosts: [] },
       nowIso: IH1B_NOW,
     });
     // runner-a is full and runner-b is down: a wait, never a park.
@@ -461,6 +464,7 @@ describe('IH1b: a down tunnel host is excluded at reservation only', () => {
       attemptId: 'ih1b-all-down',
       workOrderId: 'wo-ih1b-1',
       seatTool: 'opencode',
+      project: { projectId: 'ih1b-project', platform: true, cloneHosts: [] },
       nowIso: IH1B_NOW,
     });
     expect(result).toEqual({ outcome: 'no-capacity' });
@@ -481,6 +485,7 @@ describe('IH1b: a down tunnel host is excluded at reservation only', () => {
       attemptId: 'ih1b-single-up',
       workOrderId: 'wo-ih1b-1',
       seatTool: 'opencode',
+      project: { projectId: 'ih1b-project', platform: true, cloneHosts: [] },
       nowIso: IH1B_NOW,
     })).toMatchObject({ outcome: 'reserved', hostName: 'runner-a' });
 
@@ -492,6 +497,7 @@ describe('IH1b: a down tunnel host is excluded at reservation only', () => {
       attemptId: 'ih1b-single-down',
       workOrderId: 'wo-ih1b-1',
       seatTool: 'opencode',
+      project: { projectId: 'ih1b-project', platform: true, cloneHosts: [] },
       nowIso: IH1B_NOW,
     })).toEqual({ outcome: 'no-capacity' });
   });
@@ -557,6 +563,17 @@ describe('IH1b: a down tunnel host is excluded at reservation only', () => {
       },
       maxActiveRuns: 1,
       candidateHosts: laneRunnerCandidateHosts(runtime.installation),
+      // CB2b: the admission reads the run's project; the platform's own repository is served by undeclared hosts.
+      profileRead: {
+        readProjectProfile: async () => ({
+          projectId: 'project-example',
+          status: 'active' as const,
+          repository: 'git@github.com:martinkrakowski/fleet-waves.git',
+          clones: {},
+          gateProcedures: [],
+          revision: 1,
+        }),
+      },
       newReservationId: () => 'res-ih1b-admit',
       // Every host reads as down, yet the pinned attempt must still admit.
       isHostUp: () => false,

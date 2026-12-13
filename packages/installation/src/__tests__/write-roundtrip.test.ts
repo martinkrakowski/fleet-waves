@@ -116,6 +116,7 @@ const fullV2File = {
         optional: true,
         rank: 100,
         availability: 'available',
+        projects: ['example-project'],
       },
       hostd: { mode: 'shadow', sshAlias: 'hostd.example' },
     },

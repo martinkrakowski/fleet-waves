@@ -298,6 +298,7 @@ export const KNOWN_NON_ZERO_OUTCOMES: ReadonlySet<string> = new Set([
   'still-waiting',
   'not-merged',
   'closed-stop-unrecorded',
+  'closed-late-run',
   'unknown',
   'runner-unavailable',
   'not-started',

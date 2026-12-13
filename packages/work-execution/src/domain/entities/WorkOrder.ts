@@ -190,7 +190,7 @@ function isMergeEvidence(value: unknown): value is WorkOrderMergeEvidence {
     /^[0-9a-f]{40}$/.test(candidate.mergeCommitSha) &&
     typeof candidate.repository === 'string' &&
     candidate.repository.trim().length > 0 &&
-    candidate.source === 'operator-pr-reference'
+    (candidate.source === 'operator-pr-reference' || candidate.source === 'operator-external-binding')
   );
 }
 

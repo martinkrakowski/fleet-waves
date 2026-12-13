@@ -142,7 +142,7 @@ export interface WorkOrderMergeEvidence {
   readonly mergeCommitSha: string;
   /** `owner/repo` the pull request was read from. */
   readonly repository: string;
-  readonly source: 'operator-pr-reference';
+  readonly source: 'operator-pr-reference' | 'operator-external-binding';
 }
 
 /** Fix rounds are fresh attempts; they never resume the prior conversation. */
