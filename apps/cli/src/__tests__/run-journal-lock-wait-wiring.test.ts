@@ -6,13 +6,30 @@ import type { FleetInstallation } from '@fleet/installation';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const passDeps = vi.hoisted(() => [] as Array<{ readonly runJournal: { readonly appendLockWaitMs: number } }>);
+const advanceDeps = vi.hoisted(() => [] as Array<{ readonly runJournal: { readonly appendLockWaitMs: number } }>);
+const startDeps = vi.hoisted(() => [] as Array<{ readonly runJournal: { readonly appendLockWaitMs: number } }>);
 const daemonInputs = vi.hoisted(() => [] as Array<{ readonly conductor: { readonly laneRunJournal: { readonly appendLockWaitMs: number } } }>);
 
 vi.mock('@fleet/work-execution', async (importOriginal) => {
   const original = await importOriginal<Record<string, unknown>>();
   const Original = original.RunConductorPassUseCase as new (deps: unknown) => object;
+  const Advance = original.AdvanceLaneRunUseCase as new (deps: unknown) => object;
+  const Start = original.StartLaneRunUseCase as new (deps: unknown) => object;
+  type Deps = { readonly runJournal: { readonly appendLockWaitMs: number } };
   return {
     ...original,
+    AdvanceLaneRunUseCase: class extends Advance {
+      constructor(deps: Deps) {
+        super(deps);
+        advanceDeps.push(deps);
+      }
+    },
+    StartLaneRunUseCase: class extends Start {
+      constructor(deps: Deps) {
+        super(deps);
+        startDeps.push(deps);
+      }
+    },
     RunConductorPassUseCase: class extends Original {
       constructor(deps: { readonly runJournal: { readonly appendLockWaitMs: number } }) {
         super(deps);
@@ -35,6 +52,7 @@ vi.mock('../composition/daemon.js', async (importOriginal) => {
 
 import { createFleetCliRuntime } from '../composition.js';
 import { buildLiveConductorDriver } from '../conductor-wiring.js';
+import { storesForScratch } from '../conductor.js';
 
 const HOSTS = {
   local: {
@@ -50,6 +68,8 @@ describe('run-journal append lock wait wiring (CB3)', () => {
 
   afterEach(async () => {
     passDeps.length = 0;
+    advanceDeps.length = 0;
+    startDeps.length = 0;
     daemonInputs.length = 0;
     if (dir !== undefined) await rm(dir, { recursive: true, force: true });
     dir = undefined;
@@ -70,5 +90,17 @@ describe('run-journal append lock wait wiring (CB3)', () => {
     buildLiveConductorDriver(runtime, { maxActiveRuns: 1, stateDir: dir });
     expect(passDeps).toHaveLength(1);
     expect(passDeps[0]?.runJournal.appendLockWaitMs).toBe(60_000);
+    // The appenders inside the live driver pass wait 60 s as well; the shared journal stays at 10 s.
+    expect(advanceDeps).toHaveLength(1);
+    expect(advanceDeps[0]?.runJournal.appendLockWaitMs).toBe(60_000);
+    expect(startDeps).toHaveLength(1);
+    expect(startDeps[0]?.runJournal.appendLockWaitMs).toBe(60_000);
+    expect(runtime.conductor.laneRunJournal.appendLockWaitMs).toBe(10_000);
+  });
+
+  it('keeps the dry-run scratch journal at the 10 s default', async () => {
+    dir = await mkdtemp(path.join(tmpdir(), 'fleet-cb3-scratch-'));
+    expect(storesForScratch(dir).runJournal.appendLockWaitMs).toBe(10_000);
+    expect(storesForScratch(null).runJournal.appendLockWaitMs).toBe(10_000);
   });
 });

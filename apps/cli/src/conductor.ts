@@ -53,7 +53,6 @@ import {
   ConductorHaltAdapter,
   ExecutionJournalAdapter,
   LaneRunJournalAdapter,
-  RUN_JOURNAL_LOCK_WAIT_MS,
   LaneRunRepositoryAdapter,
   WorkOrderRepositoryAdapter,
   isLeaseLapsed,
@@ -2622,7 +2621,6 @@ export function storesForScratch(scratchDir: string | null): DryRunStores {
     runRepo,
     runJournal: new LaneRunJournalAdapter({
       stateDir,
-      lockTimeoutMs: RUN_JOURNAL_LOCK_WAIT_MS,
       verifyFence: (token, nowIso, runId) =>
         runId === null ? Promise.resolve('no-lease') : runRepo.verifyFence(runId, token, nowIso),
     }),

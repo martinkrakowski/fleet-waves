@@ -326,10 +326,22 @@ export function buildLiveConductorDriver(
       .filter((host) => host.transport === 'ssh' && host.kind === 'opencode')
       .map((host) => host.name),
   );
+  // Everything the live driver pass uses to append (the pass, advance and start) waits 60 s for the journal
+  // lock: its appends queue behind each other on a large journal. Every consumer outside the pass, the orphan
+  // reaper and the daemon included, keeps the 10 s default so an abandoned append cannot land after its caller's budget. In memory there is one shared store.
+  const passRunJournal =
+    options.stateDir === undefined || options.stateDir.trim().length === 0
+      ? conductor.laneRunJournal
+      : new LaneRunJournalAdapter({
+          stateDir: options.stateDir,
+          lockTimeoutMs: RUN_JOURNAL_LOCK_WAIT_MS,
+          verifyFence: (token, nowIso, runId) =>
+            runId === null ? Promise.resolve('no-lease') : conductor.laneRunRepository.verifyFence(runId, token, nowIso),
+        });
   const admission = new LaneRunAdmissionAdapter({
     reserve: execution.reserveExecutionCapacity,
     runRepo: conductor.laneRunRepository,
-    runJournal: conductor.laneRunJournal,
+    runJournal: passRunJournal,
     workOrderRepo: execution.workOrderRepository,
     attemptRepo: execution.attemptRepository,
     executionJournal: execution.executionJournal,
@@ -358,7 +370,7 @@ export function buildLiveConductorDriver(
   const passRecorder = new PassPhaseRecorder();
   const advance = new AdvanceLaneRunUseCase({
     runRepo: conductor.laneRunRepository,
-    runJournal: conductor.laneRunJournal,
+    runJournal: passRunJournal,
     attemptRepo: execution.attemptRepository,
     executionJournal: execution.executionJournal,
     artifactPort: execution.attemptArtifact,
@@ -425,7 +437,7 @@ export function buildLiveConductorDriver(
     prepareBrief: execution.prepareBriefPackage,
     attemptRepo: execution.attemptRepository,
     runRepo: conductor.laneRunRepository,
-    runJournal: conductor.laneRunJournal,
+    runJournal: passRunJournal,
     cancelPreparedAttempt,
     computeDigest: sha256HexDigest,
     isProxy: types.isProxy,
@@ -452,18 +464,6 @@ export function buildLiveConductorDriver(
     isProxy: types.isProxy,
     recordHeldRelease: createHeldReleaseRecorder(execution.executionJournal),
   });
-  // Only the driver's own run pass waits 60 s for the journal lock (its appends queue behind each other
-  // on a large journal). Every other consumer, the orphan reaper and the daemon included, keeps the 10 s
-  // default so an abandoned append cannot land after its caller's budget. In memory there is one shared store.
-  const passRunJournal =
-    options.stateDir === undefined || options.stateDir.trim().length === 0
-      ? conductor.laneRunJournal
-      : new LaneRunJournalAdapter({
-          stateDir: options.stateDir,
-          lockTimeoutMs: RUN_JOURNAL_LOCK_WAIT_MS,
-          verifyFence: (token, nowIso, runId) =>
-            runId === null ? Promise.resolve('no-lease') : conductor.laneRunRepository.verifyFence(runId, token, nowIso),
-        });
   return {
     ...buildConductorDriver({
       driverLease: conductor.driverLease,
