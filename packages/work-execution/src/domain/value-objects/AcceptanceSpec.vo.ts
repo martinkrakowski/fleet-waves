@@ -58,47 +58,163 @@ export const MAX_GATE_COMMANDS = 20;
 export const MAX_GATE_ARGV_ENTRIES = 64;
 export const MAX_GATE_ARG_CHARACTERS = 4096;
 
-/** Guards against a pasted shell string (word splitting), not a sandbox: env, interpreters with -c/-e and package scripts still reach a shell. */
-const SHELL_BASENAMES: readonly string[] = ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'csh', 'tcsh', 'ash', 'hush', 'rbash'];
-
-/** Programs that execute another program named later in argv; a shell named after one is still a shell run. */
-const LAUNCHER_BASENAMES: readonly string[] = [
-  'env', 'nice', 'ionice', 'timeout', 'nohup', 'stdbuf', 'xargs', 'busybox', 'setsid', 'chrt', 'taskset',
-  'unbuffer', 'script', 'sudo', 'doas', 'su', 'command', 'exec', 'builtin', 'flock', 'time', 'watch', 'chroot',
-  'unshare', 'nsenter', 'runuser', 'setpriv', 'strace', 'ltrace', 'find', 'parallel',
+/**
+ * Deny-by-default for programs that run another program or a command line (reason class: the shell-run refusal).
+ * This is a screen against pasted shell strings and launcher chains, not a sandbox: argv[0] stays allow-by-default,
+ * and interpreters such as `node --eval` and package scripts still run arbitrary code by design.
+ */
+const SHELL_BASENAMES: readonly string[] = [
+  'sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'csh', 'tcsh', 'ash', 'hush', 'rbash',
+  'mksh', 'yash', 'posh', 'oksh', 'sash', 'elvish', 'nu', 'xonsh', 'pwsh',
 ];
+
+/** Tier A: refused outright as argv[0] (or as the program after a launcher), whatever their arguments. */
+const DENIED_BASENAMES: readonly string[] = [
+  'script', 'watch', 'xargs', 'find', 'parallel',
+  'su', 'sudo', 'doas', 'runuser', 'chroot', 'setpriv', 'unshare', 'nsenter',
+  'ssh', 'rsh', 'flock', 'time', 'strace', 'ltrace', 'busybox', 'toybox', 'expect', 'tclsh',
+  'command', 'exec', 'builtin', 'unbuffer',
+  'perl', 'ruby', 'awk', 'gawk', 'mawk', 'nawk', 'sed', 'php', 'lua', 'make', 'git', 'tar', 'rsync',
+  'npx', 'bunx', 'docker',
+];
+const DENIED_PATTERNS: readonly RegExp[] = [/^python[0-9.]*$/, /^pypy[0-9.]*$/];
+
+/** Tier C: prefix launchers; each may only be followed by its known options and then a program word that passes. */
+const LAUNCHER_BASENAMES: readonly string[] = [
+  'env', 'nice', 'ionice', 'timeout', 'nohup', 'stdbuf', 'setsid', 'chrt', 'taskset', 'corepack',
+];
+
+const PACKAGE_MANAGERS: readonly string[] = ['yarn', 'npm', 'pnpm'];
+
+/** A program word after a launcher: no quote, escape, expansion or metacharacter can appear in it. */
+const PROGRAM_WORD = /^[A-Za-z0-9_./@+-]+$/;
+const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const INTEGER = /^-?[0-9]+$/;
 
 function basenameOf(word: string): string {
   return word.slice(word.lastIndexOf('/') + 1);
 }
 
-const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
-
 /**
- * An `env` word list (words[0] is env) is allowed only as zero or more NAME=VALUE words and then a program: any word
- * starting with `-` is refused, so no env option in any spelling or abbreviation (`-S`, `--split=...`, `-i`, `--`)
- * gets through. The program that follows is checked by the same rules.
+ * Index of the program word in a launcher's words (words[0] is the launcher), parsing only the option shapes listed
+ * here; any other word starting with `-` returns -1 (refuse), as does a launcher with no program.
  */
-function envRunsShell(words: readonly string[]): boolean {
+function programIndexAfterLauncher(words: readonly string[]): number {
+  const launcher = basenameOf(words[0] as string);
+  const at = (index: number): string => words[index] as string;
   let index = 1;
-  while (index < words.length && ENV_ASSIGNMENT.test(words[index] as string)) {
-    index += 1;
+  switch (launcher) {
+    case 'env':
+      while (index < words.length && ENV_ASSIGNMENT.test(at(index))) {
+        index += 1;
+      }
+      break;
+    case 'nice':
+      if (index < words.length && at(index) === '-n' && index + 1 < words.length && INTEGER.test(at(index + 1))) {
+        index += 2;
+      } else if (index < words.length && /^-[0-9]+$/.test(at(index))) {
+        index += 1;
+      }
+      break;
+    case 'ionice':
+      while (index < words.length) {
+        if ((at(index) === '-c' || at(index) === '-n') && index + 1 < words.length && /^[0-9]+$/.test(at(index + 1))) {
+          index += 2;
+        } else if (at(index) === '-t') {
+          index += 1;
+        } else {
+          break;
+        }
+      }
+      break;
+    case 'timeout':
+      while (index < words.length && at(index).startsWith('-')) {
+        const word = at(index);
+        if ((word === '-s' || word === '-k') && index + 1 < words.length && /^[A-Za-z0-9.]+$/.test(at(index + 1))) {
+          index += 2;
+        } else if (/^--(?:signal|kill-after)=[A-Za-z0-9.]+$/.test(word) || /^--(?:preserve-status|foreground|verbose)$/.test(word) || word === '-v') {
+          index += 1;
+        } else {
+          return -1;
+        }
+      }
+      if (index >= words.length || !/^[0-9]+(?:\.[0-9]+)?[smhd]?$/.test(at(index))) {
+        return -1;
+      }
+      index += 1;
+      break;
+    case 'stdbuf':
+      while (index < words.length && at(index).startsWith('-')) {
+        if (/^-[ioe][LB0-9KMG]+$/.test(at(index))) {
+          index += 1;
+        } else if (/^-[ioe]$/.test(at(index)) && index + 1 < words.length && /^[LB0-9KMG]+$/.test(at(index + 1))) {
+          index += 2;
+        } else {
+          return -1;
+        }
+      }
+      break;
+    case 'setsid':
+      while (index < words.length && /^-[cfw]$/.test(at(index))) {
+        index += 1;
+      }
+      break;
+    case 'chrt':
+      while (index < words.length && /^-[bfiorRv]$/.test(at(index))) {
+        index += 1;
+      }
+      if (index >= words.length || !/^[0-9]+$/.test(at(index))) {
+        return -1;
+      }
+      index += 1;
+      break;
+    case 'taskset':
+      if (index < words.length && at(index) === '-c') {
+        index += 1;
+      }
+      if (index >= words.length || !/^[0-9a-fA-Fx,-]+$/.test(at(index))) {
+        return -1;
+      }
+      index += 1;
+      break;
+    default:
+      break;
   }
-  if (index >= words.length) {
-    return false;
+  if (index >= words.length || at(index).startsWith('-')) {
+    return -1;
   }
-  const program = words[index] as string;
-  if (program.startsWith('-')) {
-    return true;
-  }
-  return wordsRunShell(words.slice(index));
+  return index;
 }
 
-/** True when a program with its words runs a shell directly, or through launchers, under the rules above. */
+/** yarn/npm/pnpm: refuse `exec`/`dlx` anywhere in the arguments and `-c`/`--call` among the leading options. */
+function packageManagerRunsCommand(words: readonly string[]): boolean {
+  let leading = true;
+  for (let index = 1; index < words.length; index += 1) {
+    const word = words[index] as string;
+    if (word === 'exec' || word === 'dlx') {
+      return true;
+    }
+    if (leading && (word === '-c' || word === '--call' || word.startsWith('--call='))) {
+      return true;
+    }
+    if (!word.startsWith('-')) {
+      leading = false;
+    }
+  }
+  return false;
+}
+
+/** True when a program with its words is refused: a shell, a Tier A program, or a launcher chain that ends in one. */
 function wordsRunShell(words: readonly string[]): boolean {
   const name = basenameOf(words[0] as string);
-  if (SHELL_BASENAMES.indexOf(name) !== -1) {
+  if (SHELL_BASENAMES.indexOf(name) !== -1 || DENIED_BASENAMES.indexOf(name) !== -1) {
     return true;
+  }
+  if (DENIED_PATTERNS.some((pattern) => pattern.test(name))) {
+    return true;
+  }
+  if (PACKAGE_MANAGERS.indexOf(name) !== -1) {
+    return packageManagerRunsCommand(words);
   }
   if (LAUNCHER_BASENAMES.indexOf(name) === -1) {
     return false;
@@ -107,32 +223,29 @@ function wordsRunShell(words: readonly string[]): boolean {
 }
 
 /**
- * True when a launcher's words name a shell once quotes and backslashes are dropped and the word is split on
- * whitespace, quotes, backslashes and `=` (so `'sh`, `"sh"`, `sh\` and `--x=sh` all count), when any word carries a
- * `$` or a backtick (no variable or command expansion), or when an `env` inside it breaks the env rule.
+ * True when a launcher chain is refused. Layer one: the launcher's options must match its table and the next word must
+ * be a plain program word that itself passes (recursively). Layer two: no word carries `$` or a backtick, and no word,
+ * once quotes, backslashes, whitespace, `=` and shell metacharacters (`; & | < > ( )` newline) split it, names a shell.
  */
 function launcherRunsShell(words: readonly string[]): boolean {
   if (words.slice(1).some((word) => word.includes('$') || word.includes('`'))) {
     return true;
   }
-  if (basenameOf(words[0] as string) === 'env') {
-    if (envRunsShell(words)) {
-      return true;
-    }
-  } else {
-    const envAt = words.findIndex((word, position) => position > 0 && basenameOf(word) === 'env');
-    if (envAt !== -1 && envRunsShell(words.slice(envAt))) {
-      return true;
-    }
+  const programAt = programIndexAfterLauncher(words);
+  if (programAt === -1) {
+    return true;
+  }
+  if (!PROGRAM_WORD.test(words[programAt] as string)) {
+    return true;
   }
   for (let index = 1; index < words.length; index += 1) {
-    for (const token of (words[index] as string).split(/[\s'"`\\=]+/)) {
+    for (const token of (words[index] as string).split(/[\s'"`\\=;&|<>()]+/)) {
       if (token !== '' && SHELL_BASENAMES.indexOf(basenameOf(token)) !== -1) {
         return true;
       }
     }
   }
-  return false;
+  return wordsRunShell(words.slice(programAt));
 }
 
 /**
@@ -222,7 +335,7 @@ function commandError(value: unknown, n: number, shellTestRunner: boolean): stri
   const lastSegment = basenameOf(program);
   if (
     (SHELL_BASENAMES.indexOf(lastSegment) !== -1 && !shellTestShape) ||
-    (LAUNCHER_BASENAMES.indexOf(lastSegment) !== -1 && launcherRunsShell(argv as string[]))
+    (SHELL_BASENAMES.indexOf(lastSegment) === -1 && wordsRunShell(argv as string[]))
   ) {
     return `AcceptanceSpec command ${n} ${ACCEPTANCE_SHELL_RUN_TAIL}`;
   }
