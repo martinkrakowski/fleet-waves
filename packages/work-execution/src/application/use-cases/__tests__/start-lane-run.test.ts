@@ -18,6 +18,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { AttemptRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import { CI_PARITY_GATE_ARGV } from '../../../domain/ci-gate-parity.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import { laneRunJournalState } from '../../../domain/lane-run-journal.js';
 import type { PrepareBriefPackagePort, PrepareBriefPackageRequest } from '../../ports/in/PrepareBriefPackagePort.in-port.js';
 import type {
   PrepareLaneWorktreeRequest,
@@ -152,6 +153,10 @@ interface HarnessOptions {
   readonly halt?: ConductorHaltPort;
   /** A close of the work order landing right after the run record is written. */
   readonly closeOrderAfterRunCreate?: boolean;
+  /** The run store saves the record but answers a refusal, as after a crash between write and answer. */
+  readonly createRefusesAfterSaving?: boolean;
+  /** The run journal offers no append, so the run cannot be marked stopped. */
+  readonly withoutRunStop?: boolean;
 }
 
 function makeHarness(options: HarnessOptions = {}) {
@@ -208,7 +213,7 @@ function makeHarness(options: HarnessOptions = {}) {
         const current = workOrders.get(record.workOrderId);
         if (current !== undefined) workOrders.set(current.id, { ...current, state: 'merged' });
       }
-      return saved;
+      return options.createRefusesAfterSaving === true ? { outcome: 'refused' as const, reason: 'run-exists' as const } : saved;
     },
     acquireLease: (runId: string, request: Parameters<LaneRunRepositoryAdapter['acquireLease']>[1]) =>
       runRepoStore.acquireLease(runId, request),
@@ -320,7 +325,8 @@ function makeHarness(options: HarnessOptions = {}) {
     prepareBrief,
     attemptRepo,
     runRepo,
-    runJournal,
+    runJournal: options.withoutRunStop === true ? { listForRun: (id: string) => runJournal.listForRun(id), listForRuns: (ids: readonly string[]) => runJournal.listForRuns!(ids) } : runJournal,
+    newEntryId: () => '01JB0000000000000000000099',
     cancelPreparedAttempt,
     computeDigest: (content) => DIGEST.slice(0, 8) + String(content.length).padStart(56, '0'),
     isProxy: types.isProxy,
@@ -556,7 +562,28 @@ describe('StartLaneRunUseCase', () => {
       outcome: 'refused',
       reason: 'work-order-not-open',
     });
+    // The slot is released, the attempt is cancelled, and the run reads stopped, so nothing dispatches it.
     expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
+    expect((await harness.attemptRepoStore.findAttemptById(ATTEMPT_ID))?.state).not.toBe('intent-recorded');
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(laneRunJournalState(entries, RUN_ID)).toBe('stopped');
+  });
+
+  it('records the start incomplete, naming the run, when the run cannot be marked stopped', async () => {
+    const harness = makeHarness({ closeOrderAfterRunCreate: true, withoutRunStop: true });
+    expect(await harness.useCase.startLaneRun(requestFixture())).toMatchObject({
+      outcome: 'incomplete', runId: RUN_ID, step: 'run',
+    });
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
+  });
+
+  it('gives the start up on the path where the run record already exists too', async () => {
+    const harness = makeHarness({ closeOrderAfterRunCreate: true, createRefusesAfterSaving: true });
+    expect(await harness.useCase.startLaneRun(requestFixture())).toEqual({
+      outcome: 'refused',
+      reason: 'work-order-not-open',
+    });
+    expect(laneRunJournalState(await harness.runJournal.listForRun(RUN_ID), RUN_ID)).toBe('stopped');
   });
 
   it('test 2: every step-0 refusal writes nothing and calls no fake', async () => {

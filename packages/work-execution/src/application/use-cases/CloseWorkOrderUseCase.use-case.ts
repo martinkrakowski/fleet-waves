@@ -232,11 +232,15 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
         return { outcome: 'refused', workOrderId, reason: 'audit-unavailable' };
       }
       // Last look before the write: a run that appeared since the first read holds the order again.
-      const late = await this.currentBlockingRunIds(deps, workOrderId);
-      if (late.length > 0) {
-        const refused: CloseWorkOrderResult = { outcome: 'refused', workOrderId, reason: 'run-not-terminal', runIds: late };
+      const late = await this.currentHolds(deps, workOrderId);
+      if (late.runIds.length > 0) {
         await audit('result', 'refused', 'run-not-terminal');
-        return refused;
+        return { outcome: 'refused', workOrderId, reason: 'run-not-terminal', runIds: late.runIds };
+      }
+      if (late.attemptIds.length > 0) {
+        const reason = late.unfinished ? 'attempt-not-ended' : 'slot-held';
+        await audit('result', 'refused', reason);
+        return { outcome: 'refused', workOrderId, reason, attemptIds: late.attemptIds };
       }
     }
     try {
@@ -261,10 +265,16 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
     }
     if (bindExternal) {
       // A run created between the re-read and the save is reported, never hidden.
-      const late = await this.currentBlockingRunIds(deps, workOrderId);
-      const recorded = await audit('result', late.length > 0 ? 'closed-late-run' : 'closed');
-      if (late.length > 0) {
-        return { outcome: 'closed-late-run', workOrderId, state: 'merged', revision, mergeEvidence: evidence as WorkOrderMergeEvidence, lateRunIds: late, ...(recorded ? {} : { auditGap: true as const }) };
+      const late = await this.currentHolds(deps, workOrderId);
+      const held = late.runIds.length > 0 || late.attemptIds.length > 0;
+      const recorded = await audit('result', held ? 'closed-late-run' : 'closed');
+      if (held) {
+        return {
+          outcome: 'closed-late-run', workOrderId, state: 'merged', revision, mergeEvidence: evidence as WorkOrderMergeEvidence,
+          lateRunIds: late.runIds,
+          ...(late.attemptIds.length > 0 ? { lateAttemptIds: late.attemptIds } : {}),
+          ...(recorded ? {} : { auditGap: true as const }),
+        };
       }
       return { outcome: 'closed', workOrderId, state: answer, revision, mergeEvidence: evidence as WorkOrderMergeEvidence, ...(recorded ? {} : { auditGap: true as const }) };
     }
@@ -304,14 +314,26 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
     };
   }
 
-  /** Non-terminal runs naming the work order right now, from a fresh read; unreadable counts as blocking. */
-  private async currentBlockingRunIds(deps: CloseWorkOrderDependencies, workOrderId: string): Promise<readonly string[]> {
+  /**
+   * What holds the work order right now, from fresh reads: non-terminal runs, and attempts that
+   * are unfinished or hold a slot (a start with no run record yet). Unreadable counts as holding.
+   */
+  private async currentHolds(deps: CloseWorkOrderDependencies, workOrderId: string): Promise<{
+    readonly runIds: readonly string[];
+    readonly attemptIds: readonly string[];
+    readonly unfinished: boolean;
+  }> {
     try {
       const attempts = await deps.attemptRepo.listAttemptsByWorkOrder(workOrderId);
       const facts = await workOrderHoldFacts(deps, workOrderId, attempts.map((attempt) => attempt.id), null);
-      return facts.nonTerminalRunIds;
+      const unfinished = attempts
+        .filter((attempt) => !(CAPACITY_RELEASE_STATES as readonly string[]).includes(attempt.state))
+        .map((attempt) => attempt.id);
+      const attemptIds = [...new Set([...unfinished, ...facts.heldAttemptIds])]
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      return { runIds: facts.nonTerminalRunIds, attemptIds, unfinished: unfinished.length > 0 };
     } catch {
-      return ['unreadable'];
+      return { runIds: ['unreadable'], attemptIds: [], unfinished: false };
     }
   }
 
@@ -506,7 +528,8 @@ async function externalBindingRefusalFor(forgeRead: ForgeReader,
   number: number,
 ): Promise<CloseWorkOrderRefusal | null> {
   const token = workOrder.laneId.replace(/^lane-/, '').toLowerCase();
-  if (token.length === 0 || !headRef.toLowerCase().includes(token)) {
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (token.length === 0 || !new RegExp(`(^|[/_-])${escaped}($|[/_-])`).test(headRef.toLowerCase())) {
     return 'pr-not-bound';
   }
   if (forgeRead.readPullRequestChangedFiles === undefined) {

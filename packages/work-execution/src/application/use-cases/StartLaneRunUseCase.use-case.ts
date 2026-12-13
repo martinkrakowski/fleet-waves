@@ -98,7 +98,9 @@ export interface StartLaneRunDependencies {
   readonly prepareBrief: PrepareBriefPackagePort;
   readonly attemptRepo: AttemptRepositoryPort;
   readonly runRepo: Pick<LaneRunRepositoryPort, 'get' | 'create' | 'list'>;
-  readonly runJournal: Pick<LaneRunJournalPort, 'listForRun' | 'listForRuns'>;
+  /** `append` and `newEntryId` let a start that gave up on a closed work order mark its run stopped; absent, the start is recorded incomplete instead. */
+  readonly runJournal: Pick<LaneRunJournalPort, 'listForRun' | 'listForRuns'> & Partial<Pick<LaneRunJournalPort, 'append'>>;
+  readonly newEntryId?: () => string;
   readonly cancelPreparedAttempt: CancelPreparedAttemptPort;
   readonly computeDigest: (content: string) => string;
 }
@@ -737,25 +739,63 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     if (created.outcome !== 'saved') {
       const reread = await deps.runRepo.get(request.runId);
       if (reread !== null && reread.attemptIds[0] === request.attemptId) {
-        return this.startedResult(request, reservation);
+        return (await this.giveUpIfOrderClosed(request)) ?? this.startedResult(request, reservation);
       }
       return await this.recordIncomplete(request, 'run', 'run-exists');
     }
 
-    // A close of the work order (which takes no driver lease for an order with no run) may have
-    // landed between the first read and the run record: re-read, and give the start up if the
-    // order is no longer open. The attempt is cancelled and its slot released; the run record the
-    // store cannot remove is left for the operator to stop.
-    const settled = await deps.workOrderRepo.findWorkOrderById(request.brief.workOrderId);
-    const settledState = settled === null ? undefined : WorkOrderState.create(settled.state).value;
-    if (settledState === undefined || settledState.isTerminal()) {
-      await deps.cancelPreparedAttempt.cancelPreparedAttempt({ attemptId: request.attemptId, nowIso: request.nowIso });
-      await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
-      return { outcome: 'refused', reason: 'work-order-not-open' };
+    const closed = await this.giveUpIfOrderClosed(request);
+    if (closed !== null) {
+      return closed;
     }
 
     // Step 6: started.
     return this.startedResult(request, reservation);
+  }
+
+  /**
+   * A close of the work order (which takes no driver lease for an order with no run) may have
+   * landed between the first read and the run record: re-read, and when the order is no longer
+   * open cancel the attempt, release its slot and mark the run stopped so nothing dispatches it.
+   * A run that cannot be marked is recorded incomplete (`work-order-closed`), naming the run.
+   */
+  private async giveUpIfOrderClosed(request: StartLaneRunRequest): Promise<StartLaneRunResult | null> {
+    const deps = this.deps!;
+    const settled = await deps.workOrderRepo.findWorkOrderById(request.brief.workOrderId);
+    const settledState = settled === null ? undefined : WorkOrderState.create(settled.state).value;
+    if (settledState !== undefined && !settledState.isTerminal()) {
+      return null;
+    }
+    await deps.cancelPreparedAttempt.cancelPreparedAttempt({ attemptId: request.attemptId, nowIso: request.nowIso });
+    await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
+    let stopped = false;
+    try {
+      if (deps.runJournal.append !== undefined && deps.newEntryId !== undefined) {
+        const appended = await deps.runJournal.append({
+          version: 1,
+          entryId: deps.newEntryId(),
+          kind: 'conduct',
+          key: null,
+          runId: request.runId,
+          recordedAtIso: request.nowIso,
+          mode: null,
+          expectedRevision: null,
+          mintedId: null,
+          outcome: null,
+          reasonCode: null,
+          detail: null,
+          grantId: null,
+          state: 'stopped',
+        });
+        stopped = appended.outcome === 'appended';
+      }
+    } catch {
+      stopped = false;
+    }
+    if (!stopped) {
+      return await this.recordIncomplete(request, 'run', 'work-order-closed');
+    }
+    return { outcome: 'refused', reason: 'work-order-not-open' };
   }
 
   async abandonStart(request: AbandonStartRequest): Promise<AbandonStartResult> {

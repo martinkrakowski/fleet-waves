@@ -79,6 +79,8 @@ export type CloseWorkOrderResult =
       readonly revision: number;
       readonly mergeEvidence: WorkOrderMergeEvidence;
       readonly lateRunIds: readonly string[];
+      /** Attempts that were unfinished or held a slot when the post-save re-read ran. */
+      readonly lateAttemptIds?: readonly string[];
       readonly auditGap?: true;
     }
   | { readonly outcome: 'not-found'; readonly workOrderId: string }
