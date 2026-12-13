@@ -15,6 +15,11 @@ export const MAX_LIVE_LEASES = 1024;
 export const MAX_SINK_BYTES_PER_JOB = 16 * 1024 * 1024;
 export const MAX_SINK_BYTES_TOTAL = 128 * 1024 * 1024;
 export const MAX_FRAMES_PER_PULL = 16;
+export const MAX_SINK_CHUNKS_PER_JOB = 4096;
+export const SINK_CHUNK_OVERHEAD_BYTES = 128;
+export const TOKEN_GRACE_MS = 5_000;
+export const MAX_QUEUE_AGE_MS = 900_000;
+export const MAX_EPOCH_MARKS = 4096;
 const MAX_VERBS = 64;
 
 export interface RunnerTarget {
@@ -52,11 +57,15 @@ export interface SinkChunk {
 export interface LeaseStoreOptions {
   readonly now?: () => number;
   readonly randomToken?: () => string;
+  /** Lower the byte ceilings (tests); never raise above the exported constants. */
+  readonly sinkPerJobBytes?: number;
+  readonly sinkTotalBytes?: number;
 }
 
 interface Queued extends RunnerTarget {
   readonly spec: LeaseSpec;
   readonly bytes: number;
+  readonly queuedAt: number;
 }
 
 interface Live extends RunnerTarget {
@@ -66,13 +75,18 @@ interface Live extends RunnerTarget {
   readonly grantedAt: number;
   readonly ttlMs: number;
   digest: Buffer;
+  /** Digest of the token before the last rotation, valid for a short grace or until the new token is first used. */
+  previousDigest: Buffer | null;
+  previousUntil: number;
   expiresAt: number;
   regrant: boolean;
-  cancels: Array<Extract<TrailingFrame, { type: "cancel" }>>;
+  pending: TrailingFrame[];
   sink: SinkChunk[];
+  /** Charged bytes: data plus name plus a fixed overhead per chunk. */
   sinkBytes: number;
 }
 
+const chargeOf = (chunk: SinkChunk): number => chunk.data.byteLength + chunk.name.length + SINK_CHUNK_OVERHEAD_BYTES;
 const digestOf = (token: string): Buffer => createHash("sha256").update(token, "utf8").digest();
 const DUMMY_DIGEST = digestOf("runner-job-token-dummy");
 const clamp = (value: number, low: number, high: number): number => Math.min(high, Math.max(low, value));
@@ -83,6 +97,13 @@ function sameIdentity(a: RunnerTarget, b: RunnerTarget): boolean {
   return a.runnerId === b.runnerId && a.hostScope === b.hostScope;
 }
 
+function frameOf(lease: Live, frame: TrailingFrame): JobProtocolFrame {
+  const base = { v: 1 as const, jobId: lease.jobId, leaseId: frame.leaseId ?? lease.leaseId, epoch: frame.epoch ?? lease.epoch };
+  return frame.type === "job"
+    ? { ...base, type: "job", verb: frame.verb, args: frame.args, expiresAt: lease.expiresAt }
+    : { ...base, type: "cancel", reason: frame.reason };
+}
+
 export class LeaseStore {
   private readonly now: () => number;
   private readonly randomToken: () => string;
@@ -90,8 +111,13 @@ export class LeaseStore {
   private queuedBytes = 0;
   private readonly live = new Map<string, Live>();
   private sinkTotal = 0;
+  private readonly epochMarks = new Map<string, number>();
+  private readonly sinkPerJob: number;
+  private readonly sinkTotalMax: number;
 
   constructor(options: LeaseStoreOptions = {}) {
+    this.sinkPerJob = Math.min(options.sinkPerJobBytes ?? MAX_SINK_BYTES_PER_JOB, MAX_SINK_BYTES_PER_JOB);
+    this.sinkTotalMax = Math.min(options.sinkTotalBytes ?? MAX_SINK_BYTES_TOTAL, MAX_SINK_BYTES_TOTAL);
     this.now = options.now ?? Date.now;
     this.randomToken = options.randomToken ?? (() => randomBytes(32).toString("base64url"));
   }
@@ -101,7 +127,8 @@ export class LeaseStore {
     this.sweep();
     if (
       !isId(target.runnerId) || !isId(target.hostScope) || !isId(spec.jobId) || !isId(spec.leaseId) ||
-      !isSafeNonNegative(spec.epoch) || !Number.isFinite(spec.ttlMs) || !Array.isArray(spec.trailing)
+      !isSafeNonNegative(spec.epoch) || !Number.isFinite(spec.ttlMs) || !Array.isArray(spec.trailing) ||
+      spec.trailing.length > MAX_FRAMES_PER_PULL - 1
     ) {
       return { ok: false, reason: "invalid" };
     }
@@ -109,14 +136,15 @@ export class LeaseStore {
       return { ok: false, reason: "duplicate" };
     }
     const live = this.live.get(spec.jobId);
-    if (live !== undefined && spec.epoch <= live.epoch) {
+    const mark = Math.max(live?.epoch ?? -1, this.epochMarks.get(spec.jobId) ?? -1);
+    if (spec.epoch <= mark) {
       return { ok: false, reason: "stale-epoch" };
     }
     const bytes = Buffer.byteLength(JSON.stringify(spec), "utf8") + 256;
     if (this.queue.length >= MAX_QUEUED_JOBS || this.queuedBytes + bytes > MAX_QUEUED_BYTES) {
       return { ok: false, reason: "queue-full" };
     }
-    this.queue.push({ runnerId: target.runnerId, hostScope: target.hostScope, spec, bytes });
+    this.queue.push({ runnerId: target.runnerId, hostScope: target.hostScope, spec, bytes, queuedAt: this.now() });
     this.queuedBytes += bytes;
     return { ok: true };
   }
@@ -131,17 +159,20 @@ export class LeaseStore {
     const now = this.now();
     const out: JobProtocolFrame[] = [];
     for (const lease of this.live.values()) {
-      if (!sameIdentity(lease, identity) || out.length >= MAX_FRAMES_PER_PULL - 2) {
+      if (!sameIdentity(lease, identity)) {
         continue;
       }
-      if (lease.regrant) {
+      if (lease.regrant && out.length < MAX_FRAMES_PER_PULL) {
         const token = this.randomToken();
+        lease.previousDigest = lease.digest;
+        lease.previousUntil = Math.min(now + TOKEN_GRACE_MS, lease.expiresAt);
         lease.digest = digestOf(token);
         lease.regrant = false;
         out.push({ v: 1, type: "lease.grant", jobId: lease.jobId, leaseId: lease.leaseId, epoch: lease.epoch, expiresAt: lease.expiresAt, jobToken: token });
       }
-      for (const cancel of lease.cancels.splice(0)) {
-        out.push({ v: 1, type: "cancel", jobId: lease.jobId, leaseId: cancel.leaseId ?? lease.leaseId, epoch: cancel.epoch ?? lease.epoch, reason: cancel.reason });
+      const room = MAX_FRAMES_PER_PULL - out.length;
+      for (const frame of lease.pending.splice(0, Math.max(0, room))) {
+        out.push(frameOf(lease, frame));
       }
     }
     if (out.length === 0) {
@@ -168,30 +199,39 @@ export class LeaseStore {
       const token = this.randomToken();
       const lease: Live = {
         runnerId: entry.runnerId, hostScope: entry.hostScope, jobId: entry.spec.jobId, leaseId: entry.spec.leaseId,
-        epoch: entry.spec.epoch, grantedAt: now, ttlMs, digest: digestOf(token), expiresAt: now + ttlMs,
-        regrant: false, cancels: [], sink: [], sinkBytes: 0,
+        epoch: entry.spec.epoch, grantedAt: now, ttlMs, digest: digestOf(token), previousDigest: null, previousUntil: 0,
+        expiresAt: now + ttlMs, regrant: false, pending: [], sink: [], sinkBytes: 0,
       };
       this.live.set(lease.jobId, lease);
+      this.markEpoch(lease.jobId, lease.epoch);
       out.push({ v: 1, type: "lease.grant", jobId: lease.jobId, leaseId: lease.leaseId, epoch: lease.epoch, expiresAt: lease.expiresAt, jobToken: token });
       for (const frame of entry.spec.trailing) {
-        const base = { v: 1 as const, jobId: lease.jobId, leaseId: frame.leaseId ?? lease.leaseId, epoch: frame.epoch ?? lease.epoch };
-        out.push(
-          frame.type === "job"
-            ? { ...base, type: "job", verb: frame.verb, args: frame.args, expiresAt: lease.expiresAt }
-            : { ...base, type: "cancel", reason: frame.reason },
-        );
+        out.push(frameOf(lease, frame));
       }
     }
     return out.length === 0 ? null : out;
   }
 
-  /** The lease for the job when `token` is its current token and it has not expired. Constant-time either way. */
+  /** Whether `token` is the job's current token (or its previous one within the rotation grace) and the lease has not expired. Constant-time either way. */
   verifyToken(token: unknown, jobId: unknown): boolean {
     this.sweep();
     const lease = typeof jobId === "string" ? this.live.get(jobId) : undefined;
-    const presented = digestOf(typeof token === "string" ? token : "");
-    const match = timingSafeEqual(presented, lease?.digest ?? DUMMY_DIGEST);
-    return lease !== undefined && match;
+    return lease !== undefined && this.tokenMatches(lease, typeof token === "string" ? token : "");
+  }
+
+  /** Both digests are always compared; using the current token ends the previous token's grace. */
+  private tokenMatches(lease: Live | undefined, token: string): boolean {
+    const presented = digestOf(token);
+    const current = timingSafeEqual(presented, lease?.digest ?? DUMMY_DIGEST);
+    const previous = timingSafeEqual(presented, lease?.previousDigest ?? DUMMY_DIGEST);
+    if (lease === undefined) {
+      return false;
+    }
+    if (current) {
+      lease.previousDigest = null;
+      return true;
+    }
+    return previous && lease.previousDigest !== null && this.now() < lease.previousUntil;
   }
 
   isLive(jobId: string, leaseId: string, epoch: number): boolean {
@@ -204,20 +244,20 @@ export class LeaseStore {
   renew(frame: LeaseRenewFrame): RenewResult {
     this.sweep();
     const lease = this.live.get(frame.jobId);
-    const match = timingSafeEqual(digestOf(frame.jobToken), lease?.digest ?? DUMMY_DIGEST);
-    if (lease === undefined || !match) {
+    if (lease === undefined || !this.tokenMatches(lease, frame.jobToken)) {
       return "unknown";
     }
     if (lease.leaseId !== frame.leaseId || lease.epoch !== frame.epoch) {
       return "stale";
     }
     const now = this.now();
-    const requested = isSafeNonNegative(frame.requestedTtlMs) ? frame.requestedTtlMs : lease.ttlMs;
-    const extension = clamp(requested, LEASE_MIN_TTL_MS, lease.ttlMs);
-    lease.expiresAt = Math.min(now + extension, lease.grantedAt + LEASE_MAX_LIFE_MS);
-    if (lease.expiresAt <= now) {
+    const capAt = lease.grantedAt + LEASE_MAX_LIFE_MS;
+    if (lease.expiresAt >= capAt) {
       return "stale";
     }
+    const requested = isSafeNonNegative(frame.requestedTtlMs) ? frame.requestedTtlMs : lease.ttlMs;
+    const extension = clamp(requested, LEASE_MIN_TTL_MS, lease.ttlMs);
+    lease.expiresAt = Math.min(Math.max(now + extension, lease.expiresAt), capAt);
     lease.regrant = true;
     return "ok";
   }
@@ -229,13 +269,17 @@ export class LeaseStore {
     if (lease === undefined || lease.leaseId !== leaseId || lease.epoch !== epoch) {
       return "stale";
     }
-    const size = chunk.data.byteLength;
-    if (lease.sinkBytes + size > MAX_SINK_BYTES_PER_JOB || this.sinkTotal + size > MAX_SINK_BYTES_TOTAL) {
+    const charge = chargeOf(chunk);
+    if (
+      lease.sink.length >= MAX_SINK_CHUNKS_PER_JOB ||
+      lease.sinkBytes + charge > this.sinkPerJob ||
+      this.sinkTotal + charge > this.sinkTotalMax
+    ) {
       return "full";
     }
     lease.sink.push(chunk);
-    lease.sinkBytes += size;
-    this.sinkTotal += size;
+    lease.sinkBytes += charge;
+    this.sinkTotal += charge;
     return "ok";
   }
 
@@ -262,10 +306,20 @@ export class LeaseStore {
   /** Queue a cancel frame for the next pull of the lease's runner; the lease stays live so outcome frames land. */
   cancel(jobId: string, reason: CancelReason, scripted: { leaseId?: string; epoch?: number } = {}): boolean {
     const lease = this.live.get(jobId);
-    if (lease === undefined) {
+    if (lease === undefined || lease.pending.length >= MAX_FRAMES_PER_PULL) {
       return false;
     }
-    lease.cancels.push({ type: "cancel", reason, ...scripted });
+    lease.pending.push({ type: "cancel", reason, ...scripted });
+    return true;
+  }
+
+  /** Queue further job or cancel frames for the next pull of the lease's runner (the lease stays as it is). */
+  script(jobId: string, frames: readonly TrailingFrame[]): boolean {
+    const lease = this.live.get(jobId);
+    if (lease === undefined || lease.pending.length + frames.length > MAX_FRAMES_PER_PULL) {
+      return false;
+    }
+    lease.pending.push(...frames);
     return true;
   }
 
@@ -274,6 +328,18 @@ export class LeaseStore {
     this.queuedBytes = 0;
     this.live.clear();
     this.sinkTotal = 0;
+    this.epochMarks.clear();
+  }
+
+  private markEpoch(jobId: string, epoch: number): void {
+    this.epochMarks.delete(jobId);
+    this.epochMarks.set(jobId, epoch);
+    if (this.epochMarks.size > MAX_EPOCH_MARKS) {
+      const oldest = this.epochMarks.keys().next().value;
+      if (oldest !== undefined) {
+        this.epochMarks.delete(oldest);
+      }
+    }
   }
 
   private dropQueued(index: number): void {
@@ -290,6 +356,10 @@ export class LeaseStore {
 
   private sweep(): void {
     const now = this.now();
+    if (this.queue.some((entry) => now - entry.queuedAt >= MAX_QUEUE_AGE_MS)) {
+      this.queue = this.queue.filter((entry) => now - entry.queuedAt < MAX_QUEUE_AGE_MS);
+      this.queuedBytes = this.queue.reduce((sum, entry) => sum + entry.bytes, 0);
+    }
     for (const lease of [...this.live.values()]) {
       if (lease.expiresAt <= now) {
         this.release(lease);
