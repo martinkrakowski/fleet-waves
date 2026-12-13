@@ -63,6 +63,23 @@ describe('AcceptanceSpec shell test runner opt-in', () => {
       ['env', 'sh', '-c', 'x'],
       ['env', 'sh', 'tests/a.test.sh'],
       ['/usr/bin/env', 'sh', '-c', 'x'],
+      ['env', '--split=$SHELL -c x'],
+      ['env', '--sp=sh -c x'],
+      ['env', '--sp', 'node x.mjs'],
+      ['env', '-i', 'sh'],
+      ['env', '-i', 'node', 'x.mjs'],
+      ['env', '--', 'sh', '-c', 'x'],
+      ['env', '--', 'node', 'x.mjs'],
+      ['env', 'FOO=1', 'sh', '-c', 'x'],
+      ['env', 'FOO=1', '-u', 'BAR', 'node', 'x.mjs'],
+      ['nice', 'env', 'FOO=1', 'sh'],
+      ['nice', 'env', '-S', 'node x.mjs'],
+      ['timeout', '5', 'env', '--split=node x.mjs'],
+      ['timeout', '5', '$SHELL'],
+      ['timeout', '5', '${SHELL}', '-c', 'x'],
+      ['nice', 'yarn', '$(id)'],
+      ['nice', 'yarn', '`id`'],
+      ['env', 'FOO=$BAR', 'node', 'x.mjs'],
       ['env', '-S', 'sh -c x'],
       ['env', '-S', "'sh -c x'"],
       ['env', '-S', '"sh -c x"'],
@@ -106,7 +123,7 @@ describe('AcceptanceSpec shell test runner opt-in', () => {
   });
 
   it('keeps launchers that run no shell unchanged', () => {
-    for (const argv of [['env', 'FOO=1', 'node', 'x.mjs'], ['nice', 'yarn', 'test'], ['timeout', '10', 'yarn', 'build'], ['nice', 'node', '--eval', "console.log('hello')"], ['env', 'FOO="bar baz"', 'node', 'x.mjs']]) {
+    for (const argv of [['env', 'FOO=1', 'node', 'x.mjs'], ['nice', 'yarn', 'test'], ['timeout', '10', 'yarn', 'build'], ['nice', 'node', '--eval', "console.log('hello')"], ['env', 'FOO="bar baz"', 'node', 'x.mjs'], ['env', 'FOO=1', 'node', 'x.mjs'], ['env', 'A=1', 'B=2', 'yarn', 'test'], ['nice', 'env', 'FOO=1', 'node', 'x.mjs']]) {
       expect(AcceptanceSpec.create(spec(argv)).success, argv.join(' ')).toBe(true);
     }
   });

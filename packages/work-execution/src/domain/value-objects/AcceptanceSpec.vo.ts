@@ -72,26 +72,61 @@ function basenameOf(word: string): string {
   return word.slice(word.lastIndexOf('/') + 1);
 }
 
-/** `env -S` / `--split-string` re-parses its operand as a command line, so it is refused whatever follows. */
-function isEnvSplitString(program: string, argv: readonly string[]): boolean {
-  if (basenameOf(program) !== 'env') {
+const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+/**
+ * An `env` word list (words[0] is env) is allowed only as zero or more NAME=VALUE words and then a program: any word
+ * starting with `-` is refused, so no env option in any spelling or abbreviation (`-S`, `--split=...`, `-i`, `--`)
+ * gets through. The program that follows is checked by the same rules.
+ */
+function envRunsShell(words: readonly string[]): boolean {
+  let index = 1;
+  while (index < words.length && ENV_ASSIGNMENT.test(words[index] as string)) {
+    index += 1;
+  }
+  if (index >= words.length) {
     return false;
   }
-  return argv.slice(1).some(
-    (word) => word === '--split-string' || word.startsWith('--split-string=') || /^-[A-Za-z0-9]*S/.test(word),
-  );
+  const program = words[index] as string;
+  if (program.startsWith('-')) {
+    return true;
+  }
+  return wordsRunShell(words.slice(index));
+}
+
+/** True when a program with its words runs a shell directly, or through launchers, under the rules above. */
+function wordsRunShell(words: readonly string[]): boolean {
+  const name = basenameOf(words[0] as string);
+  if (SHELL_BASENAMES.indexOf(name) !== -1) {
+    return true;
+  }
+  if (LAUNCHER_BASENAMES.indexOf(name) === -1) {
+    return false;
+  }
+  return launcherRunsShell(words);
 }
 
 /**
- * True when any word after argv[0] names a shell once quotes and backslashes are dropped and the word is split on
- * whitespace, quotes, backslashes and `=` (so `'sh`, `"sh"`, `sh\` and `--x=sh` all count), or the launcher is `env -S`.
+ * True when a launcher's words name a shell once quotes and backslashes are dropped and the word is split on
+ * whitespace, quotes, backslashes and `=` (so `'sh`, `"sh"`, `sh\` and `--x=sh` all count), when any word carries a
+ * `$` or a backtick (no variable or command expansion), or when an `env` inside it breaks the env rule.
  */
-function launcherRunsShell(argv: readonly string[]): boolean {
-  if (isEnvSplitString(argv[0] as string, argv)) {
+function launcherRunsShell(words: readonly string[]): boolean {
+  if (words.slice(1).some((word) => word.includes('$') || word.includes('`'))) {
     return true;
   }
-  for (let index = 1; index < argv.length; index += 1) {
-    for (const token of (argv[index] as string).split(/[\s'"`\\=]+/)) {
+  if (basenameOf(words[0] as string) === 'env') {
+    if (envRunsShell(words)) {
+      return true;
+    }
+  } else {
+    const envAt = words.findIndex((word, position) => position > 0 && basenameOf(word) === 'env');
+    if (envAt !== -1 && envRunsShell(words.slice(envAt))) {
+      return true;
+    }
+  }
+  for (let index = 1; index < words.length; index += 1) {
+    for (const token of (words[index] as string).split(/[\s'"`\\=]+/)) {
       if (token !== '' && SHELL_BASENAMES.indexOf(basenameOf(token)) !== -1) {
         return true;
       }
