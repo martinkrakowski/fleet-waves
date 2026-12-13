@@ -1,0 +1,197 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  LEASE_MAX_LIFE_MS,
+  LEASE_MAX_TTL_MS,
+  LEASE_MIN_TTL_MS,
+  LeaseStore,
+  MAX_QUEUED_BYTES,
+  MAX_QUEUED_JOBS,
+  MAX_SINK_BYTES_PER_JOB,
+  MAX_SINK_BYTES_TOTAL,
+  readPullVerbs,
+  type LeaseSpec,
+} from "./runner-leases.js";
+import { createJobTokenVerifier } from "./runner-job-verifier.js";
+
+const A = { runnerId: "runner-a", hostScope: "host-1" };
+const B = { runnerId: "runner-b", hostScope: "host-1" };
+let clock = 1_000_000;
+let counter = 0;
+const make = (): LeaseStore => {
+  clock = 1_000_000;
+  counter = 0;
+  return new LeaseStore({ now: () => clock, randomToken: () => `token-${(counter += 1)}-${"x".repeat(40)}` });
+};
+const spec = (over: Partial<LeaseSpec> = {}): LeaseSpec => ({
+  jobId: "job-1", leaseId: "lease-1", epoch: 1, ttlMs: 60_000, trailing: [{ type: "job", verb: "host.probe", args: {} }], ...over,
+});
+const grantOf = (frames: ReturnType<LeaseStore["take"]>) => {
+  const grant = frames?.find((f) => f.type === "lease.grant");
+  if (grant?.type !== "lease.grant") throw new Error("no grant");
+  return grant;
+};
+
+describe("LeaseStore queue", () => {
+  it("hands a lease only to its runner, FIFO, and mints the token at take", () => {
+    const store = make();
+    store.enqueue(A, spec({ jobId: "job-a1" }));
+    store.enqueue(A, spec({ jobId: "job-a2" }));
+    store.enqueue(B, spec({ jobId: "job-b1" }));
+    expect(counter).toBe(0);
+    expect(grantOf(store.take(B)).jobId).toBe("job-b1");
+    expect(grantOf(store.take(A)).jobId).toBe("job-a1");
+    expect(grantOf(store.take(A)).jobId).toBe("job-a2");
+    expect(store.take(A)).toBeNull();
+    expect(store.take({ ...A, hostScope: "host-2" })).toBeNull();
+  });
+  it("answers grant plus the scripted job frame; a grant-only lease has no trailing frames", () => {
+    const store = make();
+    store.enqueue(A, spec());
+    const frames = store.take(A)!;
+    expect(frames.map((f) => f.type)).toEqual(["lease.grant", "job"]);
+    store.enqueue(A, spec({ jobId: "job-2", trailing: [] }));
+    expect(store.take(A)!.map((f) => f.type)).toEqual(["lease.grant"]);
+  });
+  it("skips a lease whose verb the runner does not serve, leaving it queued", () => {
+    const store = make();
+    store.enqueue(A, spec());
+    expect(store.take(A, ["gate.poll"])).toBeNull();
+    expect(store.take(A, ["host.probe"])).not.toBeNull();
+  });
+  it("scripts a stale-epoch job frame and a cancel frame", () => {
+    const store = make();
+    store.enqueue(A, spec({ epoch: 2, trailing: [{ type: "job", verb: "host.probe", args: {}, epoch: 1 }, { type: "cancel", reason: "operator" }] }));
+    const frames = store.take(A)!;
+    expect(frames.map((f) => [f.type, f.epoch])).toEqual([["lease.grant", 2], ["job", 1], ["cancel", 2]]);
+  });
+  it("refuses invalid, duplicate and over-capacity entries", () => {
+    const store = make();
+    expect(store.enqueue(A, spec({ jobId: "bad id" }))).toEqual({ ok: false, reason: "invalid" });
+    expect(store.enqueue(A, spec()).ok).toBe(true);
+    expect(store.enqueue(A, spec())).toEqual({ ok: false, reason: "duplicate" });
+    for (let i = 0; i < MAX_QUEUED_JOBS - 1; i++) expect(store.enqueue(A, spec({ jobId: `j${i}` })).ok).toBe(true);
+    expect(store.enqueue(A, spec({ jobId: "over" }))).toEqual({ ok: false, reason: "queue-full" });
+  });
+  it("caps the queue by bytes", () => {
+    const store = make();
+    const big = { type: "job" as const, verb: "host.probe", args: { blob: "x".repeat(MAX_QUEUED_BYTES / 2) } };
+    expect(store.enqueue(A, spec({ jobId: "j1", trailing: [big] })).ok).toBe(true);
+    expect(store.enqueue(A, spec({ jobId: "j2", trailing: [big] }))).toEqual({ ok: false, reason: "queue-full" });
+  });
+});
+
+describe("LeaseStore leases", () => {
+  it("holds no token: the store never serialises one", () => {
+    const store = make();
+    store.enqueue(A, spec());
+    const token = grantOf(store.take(A)).jobToken;
+    expect(JSON.stringify(store, (_k, v) => (typeof v === "bigint" ? 0 : v))).not.toContain(token);
+  });
+  it("clamps the ttl and expires the token", () => {
+    const store = make();
+    store.enqueue(A, spec({ ttlMs: 5 }));
+    const g = grantOf(store.take(A));
+    expect(g.expiresAt - clock).toBe(LEASE_MIN_TTL_MS);
+    clock += LEASE_MIN_TTL_MS;
+    expect(store.verifyToken(g.jobToken, "job-1")).toBe(false);
+    store.enqueue(A, spec({ jobId: "job-2", ttlMs: 10 ** 9 }));
+    expect(grantOf(store.take(A)).expiresAt - clock).toBe(LEASE_MAX_TTL_MS);
+  });
+  it("a higher epoch re-grant revokes the previous token; an equal or lower epoch is refused", () => {
+    const store = make();
+    store.enqueue(A, spec());
+    const first = grantOf(store.take(A));
+    expect(store.enqueue(A, spec({ epoch: 1, leaseId: "lease-2" }))).toEqual({ ok: false, reason: "stale-epoch" });
+    expect(store.enqueue(A, spec({ epoch: 2, leaseId: "lease-2" })).ok).toBe(true);
+    expect(store.verifyToken(first.jobToken, "job-1")).toBe(true);
+    const second = grantOf(store.take(A));
+    expect(store.verifyToken(first.jobToken, "job-1")).toBe(false);
+    expect(store.verifyToken(second.jobToken, "job-1")).toBe(true);
+  });
+  it("revoke and finish make the token unknown; cancel keeps the lease live and queues one frame", () => {
+    const store = make();
+    store.enqueue(A, spec());
+    const g = grantOf(store.take(A));
+    expect(store.cancel("job-1", "operator")).toBe(true);
+    expect(store.verifyToken(g.jobToken, "job-1")).toBe(true);
+    expect(store.take(A)!.map((f) => f.type)).toEqual(["cancel"]);
+    expect(store.take(A)).toBeNull();
+    expect(store.finish("job-1")).toBe(true);
+    expect(store.verifyToken(g.jobToken, "job-1")).toBe(false);
+    store.enqueue(A, spec({ jobId: "job-2" }));
+    const h = grantOf(store.take(A));
+    expect(store.revoke("job-2")).toBe(true);
+    expect(store.verifyToken(h.jobToken, "job-2")).toBe(false);
+  });
+  it("renews by digest, clamps the ttl, caps total life and rotates the token on the next pull", () => {
+    const store = make();
+    store.enqueue(A, spec({ ttlMs: 10_000 }));
+    const g = grantOf(store.take(A));
+    const renew = (token: string, over = {}) =>
+      store.renew({ v: 1, type: "lease.renew", jobId: "job-1", leaseId: "lease-1", epoch: 1, jobToken: token, requestedTtlMs: 10 ** 9, ...over });
+    expect(renew("wrong-token-" + "y".repeat(30))).toBe("unknown");
+    expect(renew(g.jobToken, { epoch: 2 })).toBe("stale");
+    clock += 4_000;
+    expect(renew(g.jobToken)).toBe("ok");
+    expect(store.verifyToken(g.jobToken, "job-1")).toBe(true);
+    const regrant = grantOf(store.take(A));
+    expect(regrant.expiresAt).toBe(clock + 10_000);
+    expect(regrant.jobToken).not.toBe(g.jobToken);
+    expect(store.verifyToken(g.jobToken, "job-1")).toBe(false);
+    expect(store.verifyToken(regrant.jobToken, "job-1")).toBe(true);
+    clock += LEASE_MAX_LIFE_MS;
+    expect(store.verifyToken(regrant.jobToken, "job-1")).toBe(false);
+  });
+  it("applies sink ceilings per job and globally and frees them on finish", () => {
+    const store = make();
+    store.enqueue(A, spec());
+    store.enqueue(A, spec({ jobId: "job-2" }));
+    store.take(A);
+    store.take(A);
+    const chunk = (n: number) => ({ type: "log.chunk" as const, name: "stdout", offset: 0, data: new Uint8Array(n) });
+    expect(store.append("job-1", "lease-1", 1, chunk(MAX_SINK_BYTES_PER_JOB))).toBe("ok");
+    expect(store.append("job-1", "lease-1", 1, chunk(1))).toBe("full");
+    expect(store.append("job-1", "lease-1", 2, chunk(1))).toBe("stale");
+    expect(MAX_SINK_BYTES_TOTAL).toBeGreaterThan(MAX_SINK_BYTES_PER_JOB);
+    store.finish("job-1");
+    expect(store.append("job-2", "lease-1", 1, chunk(MAX_SINK_BYTES_PER_JOB))).toBe("ok");
+  });
+});
+
+describe("job token verifier", () => {
+  it("answers ok only for the live token of that job; everything else is unknown", () => {
+    const store = make();
+    const verifier = createJobTokenVerifier(() => store);
+    store.enqueue(A, spec());
+    store.enqueue(A, spec({ jobId: "job-2" }));
+    const g1 = grantOf(store.take(A));
+    const g2 = grantOf(store.take(A));
+    const unknown = { ok: false, reason: "unknown" };
+    expect(verifier.verify(g1.jobToken, "job-1")).toEqual({ ok: true });
+    expect(verifier.verify(g1.jobToken, "job-2")).toEqual(unknown);
+    expect(verifier.verify(g2.jobToken, "job-1")).toEqual(unknown);
+    expect(verifier.verify("nope-" + "z".repeat(40), "job-1")).toEqual(unknown);
+    expect(verifier.verify(g1.jobToken, "job-missing")).toEqual(unknown);
+    expect(verifier.verify(undefined as never, 7 as never)).toEqual(unknown);
+    store.revoke("job-1");
+    expect(verifier.verify(g1.jobToken, "job-1")).toEqual(unknown);
+    clock += LEASE_MAX_TTL_MS;
+    expect(verifier.verify(g2.jobToken, "job-2")).toEqual(unknown);
+  });
+  it("a throwing store is unknown, never a throw", () => {
+    const verifier = createJobTokenVerifier(() => { throw new Error("boom"); });
+    expect(verifier.verify("t".repeat(40), "job-1")).toEqual({ ok: false, reason: "unknown" });
+  });
+});
+
+describe("readPullVerbs", () => {
+  it("accepts hostd's body and refuses other shapes", () => {
+    expect(readPullVerbs({ v: 1, verbs: ["host.probe", "gate.poll"] })).toEqual(["host.probe", "gate.poll"]);
+    expect(readPullVerbs({ v: 1, verbs: [] })).toEqual([]);
+    for (const bad of [null, [], {}, { v: 1 }, { v: 2, verbs: [] }, { v: 1, verbs: "x" }, { v: 1, verbs: [1] }, { v: 1, verbs: ["bad verb"] },
+      { v: 1, verbs: [], extra: 1 }, { v: 1, verbs: Array.from({ length: 65 }, () => "a") }]) {
+      expect(readPullVerbs(bad), JSON.stringify(bad)).toBeNull();
+    }
+  });
+});

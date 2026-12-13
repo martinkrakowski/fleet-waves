@@ -1,0 +1,332 @@
+// In-memory lease store for the /runner path space. Jobs are queued per runner identity; the job
+// token is minted inside take() for the authenticated identity and only its SHA-256 digest is
+// kept. Everything is process-local and bounded; a restart drops every lease and the runner
+// re-pulls. No value that could carry a token is ever placed in an error or a return other than
+// the single grant frame handed to the authenticated puller.
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import type { CancelReason, JobProtocolFrame, JsonObject, LeaseRenewFrame } from "@fleet/hostd-protocol";
+
+export const LEASE_MIN_TTL_MS = 1_000;
+export const LEASE_MAX_TTL_MS = 900_000;
+export const LEASE_MAX_LIFE_MS = 3_600_000;
+export const MAX_QUEUED_JOBS = 1024;
+export const MAX_QUEUED_BYTES = 4 * 1024 * 1024;
+export const MAX_LIVE_LEASES = 1024;
+export const MAX_SINK_BYTES_PER_JOB = 16 * 1024 * 1024;
+export const MAX_SINK_BYTES_TOTAL = 128 * 1024 * 1024;
+export const MAX_FRAMES_PER_PULL = 16;
+const MAX_VERBS = 64;
+
+export interface RunnerTarget {
+  readonly runnerId: string;
+  readonly hostScope: string;
+}
+
+/** A frame sent after the grant. Absent leaseId or epoch default to the lease's own (set them to script a stale frame). */
+export type TrailingFrame =
+  | { readonly type: "job"; readonly verb: string; readonly args: JsonObject; readonly leaseId?: string; readonly epoch?: number }
+  | { readonly type: "cancel"; readonly reason: CancelReason; readonly leaseId?: string; readonly epoch?: number };
+
+export interface LeaseSpec {
+  readonly jobId: string;
+  readonly leaseId: string;
+  readonly epoch: number;
+  readonly ttlMs: number;
+  readonly trailing: readonly TrailingFrame[];
+}
+
+export type EnqueueResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: "invalid" | "queue-full" | "duplicate" | "stale-epoch" };
+
+export type RenewResult = "ok" | "unknown" | "stale";
+export type SinkResult = "ok" | "full" | "stale";
+
+export interface SinkChunk {
+  readonly type: "log.chunk" | "artifact";
+  readonly name: string;
+  readonly offset: number;
+  readonly data: Uint8Array;
+}
+
+export interface LeaseStoreOptions {
+  readonly now?: () => number;
+  readonly randomToken?: () => string;
+}
+
+interface Queued extends RunnerTarget {
+  readonly spec: LeaseSpec;
+  readonly bytes: number;
+}
+
+interface Live extends RunnerTarget {
+  readonly jobId: string;
+  readonly leaseId: string;
+  readonly epoch: number;
+  readonly grantedAt: number;
+  readonly ttlMs: number;
+  digest: Buffer;
+  expiresAt: number;
+  regrant: boolean;
+  cancels: Array<Extract<TrailingFrame, { type: "cancel" }>>;
+  sink: SinkChunk[];
+  sinkBytes: number;
+}
+
+const digestOf = (token: string): Buffer => createHash("sha256").update(token, "utf8").digest();
+const DUMMY_DIGEST = digestOf("runner-job-token-dummy");
+const clamp = (value: number, low: number, high: number): number => Math.min(high, Math.max(low, value));
+const isId = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
+const isSafeNonNegative = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+function sameIdentity(a: RunnerTarget, b: RunnerTarget): boolean {
+  return a.runnerId === b.runnerId && a.hostScope === b.hostScope;
+}
+
+export class LeaseStore {
+  private readonly now: () => number;
+  private readonly randomToken: () => string;
+  private queue: Queued[] = [];
+  private queuedBytes = 0;
+  private readonly live = new Map<string, Live>();
+  private sinkTotal = 0;
+
+  constructor(options: LeaseStoreOptions = {}) {
+    this.now = options.now ?? Date.now;
+    this.randomToken = options.randomToken ?? (() => randomBytes(32).toString("base64url"));
+  }
+
+  /** Queue one lease for the runner. Holds no token and no digest. */
+  enqueue(target: RunnerTarget, spec: LeaseSpec): EnqueueResult {
+    this.sweep();
+    if (
+      !isId(target.runnerId) || !isId(target.hostScope) || !isId(spec.jobId) || !isId(spec.leaseId) ||
+      !isSafeNonNegative(spec.epoch) || !Number.isFinite(spec.ttlMs) || !Array.isArray(spec.trailing)
+    ) {
+      return { ok: false, reason: "invalid" };
+    }
+    if (this.queue.some((entry) => entry.spec.jobId === spec.jobId)) {
+      return { ok: false, reason: "duplicate" };
+    }
+    const live = this.live.get(spec.jobId);
+    if (live !== undefined && spec.epoch <= live.epoch) {
+      return { ok: false, reason: "stale-epoch" };
+    }
+    const bytes = Buffer.byteLength(JSON.stringify(spec), "utf8") + 256;
+    if (this.queue.length >= MAX_QUEUED_JOBS || this.queuedBytes + bytes > MAX_QUEUED_BYTES) {
+      return { ok: false, reason: "queue-full" };
+    }
+    this.queue.push({ runnerId: target.runnerId, hostScope: target.hostScope, spec, bytes });
+    this.queuedBytes += bytes;
+    return { ok: true };
+  }
+
+  /**
+   * Frames for an authenticated puller: pending renewal re-grants, pending cancels, then the oldest
+   * queued lease this identity can serve (every scripted job verb must be in `verbs` when given).
+   * The token is minted here; a higher-epoch grant revokes the prior lease of the same job.
+   */
+  take(identity: RunnerTarget, verbs?: readonly string[]): JobProtocolFrame[] | null {
+    this.sweep();
+    const now = this.now();
+    const out: JobProtocolFrame[] = [];
+    for (const lease of this.live.values()) {
+      if (!sameIdentity(lease, identity) || out.length >= MAX_FRAMES_PER_PULL - 2) {
+        continue;
+      }
+      if (lease.regrant) {
+        const token = this.randomToken();
+        lease.digest = digestOf(token);
+        lease.regrant = false;
+        out.push({ v: 1, type: "lease.grant", jobId: lease.jobId, leaseId: lease.leaseId, epoch: lease.epoch, expiresAt: lease.expiresAt, jobToken: token });
+      }
+      for (const cancel of lease.cancels.splice(0)) {
+        out.push({ v: 1, type: "cancel", jobId: lease.jobId, leaseId: cancel.leaseId ?? lease.leaseId, epoch: cancel.epoch ?? lease.epoch, reason: cancel.reason });
+      }
+    }
+    if (out.length === 0) {
+      const index = this.queue.findIndex(
+        (entry) => sameIdentity(entry, identity) && (verbs === undefined || entry.spec.trailing.every((f) => f.type !== "job" || verbs.includes(f.verb))),
+      );
+      if (index === -1) {
+        return null;
+      }
+      const entry = this.queue[index]!;
+      const existing = this.live.get(entry.spec.jobId);
+      if (existing !== undefined && entry.spec.epoch <= existing.epoch) {
+        this.dropQueued(index);
+        return null;
+      }
+      if (existing === undefined && this.live.size >= MAX_LIVE_LEASES) {
+        return null;
+      }
+      this.dropQueued(index);
+      if (existing !== undefined) {
+        this.release(existing);
+      }
+      const ttlMs = clamp(entry.spec.ttlMs, LEASE_MIN_TTL_MS, LEASE_MAX_TTL_MS);
+      const token = this.randomToken();
+      const lease: Live = {
+        runnerId: entry.runnerId, hostScope: entry.hostScope, jobId: entry.spec.jobId, leaseId: entry.spec.leaseId,
+        epoch: entry.spec.epoch, grantedAt: now, ttlMs, digest: digestOf(token), expiresAt: now + ttlMs,
+        regrant: false, cancels: [], sink: [], sinkBytes: 0,
+      };
+      this.live.set(lease.jobId, lease);
+      out.push({ v: 1, type: "lease.grant", jobId: lease.jobId, leaseId: lease.leaseId, epoch: lease.epoch, expiresAt: lease.expiresAt, jobToken: token });
+      for (const frame of entry.spec.trailing) {
+        const base = { v: 1 as const, jobId: lease.jobId, leaseId: frame.leaseId ?? lease.leaseId, epoch: frame.epoch ?? lease.epoch };
+        out.push(
+          frame.type === "job"
+            ? { ...base, type: "job", verb: frame.verb, args: frame.args, expiresAt: lease.expiresAt }
+            : { ...base, type: "cancel", reason: frame.reason },
+        );
+      }
+    }
+    return out.length === 0 ? null : out;
+  }
+
+  /** The lease for the job when `token` is its current token and it has not expired. Constant-time either way. */
+  verifyToken(token: unknown, jobId: unknown): boolean {
+    this.sweep();
+    const lease = typeof jobId === "string" ? this.live.get(jobId) : undefined;
+    const presented = digestOf(typeof token === "string" ? token : "");
+    const match = timingSafeEqual(presented, lease?.digest ?? DUMMY_DIGEST);
+    return lease !== undefined && match;
+  }
+
+  isLive(jobId: string, leaseId: string, epoch: number): boolean {
+    this.sweep();
+    const lease = this.live.get(jobId);
+    return lease !== undefined && lease.leaseId === leaseId && lease.epoch === epoch;
+  }
+
+  /** Accept a decoded renewal: digest compare, then lease and epoch, then a clamped extension. The frame goes nowhere else. */
+  renew(frame: LeaseRenewFrame): RenewResult {
+    this.sweep();
+    const lease = this.live.get(frame.jobId);
+    const match = timingSafeEqual(digestOf(frame.jobToken), lease?.digest ?? DUMMY_DIGEST);
+    if (lease === undefined || !match) {
+      return "unknown";
+    }
+    if (lease.leaseId !== frame.leaseId || lease.epoch !== frame.epoch) {
+      return "stale";
+    }
+    const now = this.now();
+    const requested = isSafeNonNegative(frame.requestedTtlMs) ? frame.requestedTtlMs : lease.ttlMs;
+    const extension = clamp(requested, LEASE_MIN_TTL_MS, lease.ttlMs);
+    lease.expiresAt = Math.min(now + extension, lease.grantedAt + LEASE_MAX_LIFE_MS);
+    if (lease.expiresAt <= now) {
+      return "stale";
+    }
+    lease.regrant = true;
+    return "ok";
+  }
+
+  /** Record decoded log or artifact bytes for a live lease under the per-job and global byte ceilings. */
+  append(jobId: string, leaseId: string, epoch: number, chunk: SinkChunk): SinkResult {
+    this.sweep();
+    const lease = this.live.get(jobId);
+    if (lease === undefined || lease.leaseId !== leaseId || lease.epoch !== epoch) {
+      return "stale";
+    }
+    const size = chunk.data.byteLength;
+    if (lease.sinkBytes + size > MAX_SINK_BYTES_PER_JOB || this.sinkTotal + size > MAX_SINK_BYTES_TOTAL) {
+      return "full";
+    }
+    lease.sink.push(chunk);
+    lease.sinkBytes += size;
+    this.sinkTotal += size;
+    return "ok";
+  }
+
+  /** Test and operator view: recorded chunks of a live lease. */
+  sinkOf(jobId: string): readonly SinkChunk[] {
+    return this.live.get(jobId)?.sink ?? [];
+  }
+
+  /** Drop the lease now: its token answers unknown from here on. */
+  revoke(jobId: string): boolean {
+    const lease = this.live.get(jobId);
+    if (lease === undefined) {
+      return false;
+    }
+    this.release(lease);
+    return true;
+  }
+
+  /** The runner finished the job; same effect as revoke, kept distinct for callers. */
+  finish(jobId: string): boolean {
+    return this.revoke(jobId);
+  }
+
+  /** Queue a cancel frame for the next pull of the lease's runner; the lease stays live so outcome frames land. */
+  cancel(jobId: string, reason: CancelReason, scripted: { leaseId?: string; epoch?: number } = {}): boolean {
+    const lease = this.live.get(jobId);
+    if (lease === undefined) {
+      return false;
+    }
+    lease.cancels.push({ type: "cancel", reason, ...scripted });
+    return true;
+  }
+
+  clear(): void {
+    this.queue = [];
+    this.queuedBytes = 0;
+    this.live.clear();
+    this.sinkTotal = 0;
+  }
+
+  private dropQueued(index: number): void {
+    const [entry] = this.queue.splice(index, 1);
+    if (entry !== undefined) {
+      this.queuedBytes -= entry.bytes;
+    }
+  }
+
+  private release(lease: Live): void {
+    this.sinkTotal -= lease.sinkBytes;
+    this.live.delete(lease.jobId);
+  }
+
+  private sweep(): void {
+    const now = this.now();
+    for (const lease of [...this.live.values()]) {
+      if (lease.expiresAt <= now) {
+        this.release(lease);
+      }
+    }
+  }
+}
+
+let store = new LeaseStore();
+export function getLeaseStore(): LeaseStore {
+  return store;
+}
+/** Replace the process store (tests and startup); returns the new one. */
+export function resetLeaseStore(options?: LeaseStoreOptions): LeaseStore {
+  store = new LeaseStore(options);
+  return store;
+}
+
+export function readPullVerbs(body: unknown): readonly string[] | null {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return null;
+  }
+  const keys = Object.keys(body);
+  const record = body as Record<string, unknown>;
+  if (keys.length !== 2 || !keys.includes("v") || !keys.includes("verbs") || record.v !== 1) {
+    return null;
+  }
+  const verbs = record.verbs;
+  if (!Array.isArray(verbs) || verbs.length > MAX_VERBS) {
+    return null;
+  }
+  const seen: string[] = [];
+  for (const verb of verbs) {
+    if (typeof verb !== "string" || !/^[A-Za-z][A-Za-z0-9._-]{0,127}$/.test(verb)) {
+      return null;
+    }
+    seen.push(verb);
+  }
+  return seen;
+}

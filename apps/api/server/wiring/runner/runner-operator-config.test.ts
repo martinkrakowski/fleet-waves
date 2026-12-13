@@ -120,14 +120,14 @@ describe("configureRunnerFromEnv", () => {
     expect(configureRunnerFromEnv({ [PROXIES]: "bad" }).ok).toBe(false);
     expect(getJobTokenVerifierPort()).toBeNull();
   });
-  it("wires the digest file port: known token passes, unknown refused, verifier stays null", () => {
+  it("wires the digest file port and the verifier: known token passes, unknown refused", () => {
     const known = token();
     const file = putDigest(`runner-1 host-1 ${createHash("sha256").update(known).digest("hex")}\n`);
     expect(configureRunnerFromEnv({ [DIGEST]: file })).toEqual({ ok: true });
     const port = getRunnerCredentialPort();
     expect(port?.authenticate(known)).toEqual({ ok: true, identity: { runnerId: "runner-1", hostScope: "host-1" } });
     expect(port?.authenticate(token())).toEqual({ ok: false, reason: "unknown" });
-    expect(getJobTokenVerifierPort()).toBeNull();
+    expect(getJobTokenVerifierPort()).not.toBeNull();
   });
   it("empty digest setting means unconfigured", () => {
     expect(configureRunnerFromEnv({ [DIGEST]: "" })).toEqual({ ok: true });

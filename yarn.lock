@@ -399,6 +399,7 @@ __metadata:
     "@eslint/js": "npm:^9.0.0"
     "@fleet/brief-knowledge": "workspace:*"
     "@fleet/evidence-and-acceptance": "workspace:*"
+    "@fleet/hostd-protocol": "workspace:*"
     "@fleet/installation": "workspace:*"
     "@fleet/onboarding": "workspace:*"
     "@fleet/operator-coordination": "workspace:*"
