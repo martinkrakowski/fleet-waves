@@ -73,11 +73,12 @@ describe("pull transport vectors shared with the host agent", () => {
 });
 
 describe("body caps shared with the host agent", () => {
-  it("pins the pull cap at 64 KiB and the job cap at hostd's MAX_FRAME_BYTES, which holds a 524,288-byte chunk", () => {
+  it("pins the pull cap at 64 KiB and the job cap at hostd's MAX_FRAME_BYTES plus its newline, which holds a 524,288-byte chunk", () => {
     expect(RUNNER_PULL_BODY_MAX_BYTES).toBe(65_536);
-    expect(RUNNER_JOB_BODY_MAX_BYTES).toBe(1_048_576);
+    expect(RUNNER_JOB_BODY_MAX_BYTES).toBe(1_048_577);
     const source = readFileSync(new URL("../../../../../packages/hostd-protocol/src/errors.ts", import.meta.url), "utf8");
     expect(source).toMatch(/export const MAX_FRAME_BYTES = 1_048_576;/);
+    expect(RUNNER_JOB_BODY_MAX_BYTES).toBe(1_048_576 + 1); // encodeFrame appends a newline to a MAX_FRAME_BYTES body
     expect(RUNNER_JOB_BODY_MAX_BYTES).toBeGreaterThan(Math.ceil((524_288 * 4) / 3));
   });
 });
