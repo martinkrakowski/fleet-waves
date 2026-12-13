@@ -281,6 +281,61 @@ describe('LaneRunJournalAdapter tail (CB4)', () => {
     expect(await ids(reader())).toEqual(expected);
   }, 120_000);
 
+  it('compactTail with no tail never reads, validates or quarantines the snapshot', async () => {
+    await fs.writeFile(file, '{ corrupt');
+    const before = await fs.readFile(file);
+    expect(await writer().compactTail()).toEqual({ outcome: 'none', folded: 0 });
+    expect((await fs.readFile(file)).equals(before)).toBe(true);
+    expect((await fs.readdir(dir)).sort()).toEqual(['run-journal.json']);
+  });
+
+  it('a base mismatch names the recovery and changes nothing', async () => {
+    await seed(2);
+    await writer().append(entry(RUN_A));
+    const snapshot = JSON.parse(await fs.readFile(file, 'utf8')) as LaneRunJournalEntryRecord[];
+    await writeJsonAtomically(file, [...snapshot, entry(RUN_A)]);
+    const bytes = await fs.readFile(tail);
+    await expect(reader().listAll()).rejects.toThrow(/recovery: .*run-journal\.json\.tail\.orphan/);
+    expect((await fs.readFile(tail)).equals(bytes)).toBe(true);
+  });
+
+  it('a short write is continued, not mistaken for success', async () => {
+    await seed(1);
+    const realOpen = fs.open.bind(fs);
+    vi.spyOn(fs, 'open').mockImplementation((async (...args: Parameters<typeof fs.open>) => {
+      const handle = await realOpen(...args);
+      if (!String(args[0]).endsWith('.tail')) {
+        return handle;
+      }
+      const realWrite = handle.write.bind(handle) as (...a: unknown[]) => Promise<{ bytesWritten: number }>;
+      (handle as unknown as { write: unknown }).write = (buffer: Buffer, offset: number, length: number) =>
+        realWrite(buffer, offset, Math.min(length, 7));
+      return handle;
+    }) as typeof fs.open);
+    const result = await writer().append(entry(RUN_A));
+    vi.restoreAllMocks();
+    expect(result.outcome).toBe('appended');
+    expect((await reader().listAll()).length).toBe(2);
+  });
+
+  it('a write that makes no progress fails the append and leaves no partial line', async () => {
+    await seed(1);
+    await writer().append(entry(RUN_A));
+    const before = await fs.readFile(tail);
+    const realOpen = fs.open.bind(fs);
+    vi.spyOn(fs, 'open').mockImplementation((async (...args: Parameters<typeof fs.open>) => {
+      const handle = await realOpen(...args);
+      if (String(args[0]).endsWith('.tail')) {
+        (handle as unknown as { write: unknown }).write = async () => ({ bytesWritten: 0 });
+      }
+      return handle;
+    }) as typeof fs.open);
+    await expect(writer().append(entry(RUN_A))).rejects.toThrow(/short write/);
+    vi.restoreAllMocks();
+    expect((await fs.readFile(tail)).equals(before)).toBe(true);
+    expect((await reader().listAll()).length).toBe(2);
+  });
+
   it('a fenced append takes the same tail path and the same refusals', async () => {
     await seed(1);
     const fenced = new LaneRunJournalAdapter({

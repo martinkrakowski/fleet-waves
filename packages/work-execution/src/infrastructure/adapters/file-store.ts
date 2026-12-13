@@ -1586,11 +1586,13 @@ function checkCurrentStoreRefusal(
   return { refused: false };
 }
 
-async function restoreRecordListStore(
+export async function restoreRecordListStore(
   basename: string,
   inspect: (bytes: Buffer) => StateFileInspection,
   request: RestoreStateFileRequest,
   relativePath: string = basename,
+  /** Runs inside the store's lock, before anything is written; a string refuses the restore with that reason. */
+  guardInsideLock?: () => Promise<string | null>,
 ): Promise<RestoreStateFileOutcome> {
   const filePath = path.join(request.stateDir, relativePath);
   return withFileLock<RestoreStateFileOutcome>(
@@ -1619,6 +1621,10 @@ async function restoreRecordListStore(
       const refusal = checkCurrentStoreRefusal(basename, current, inspect);
       if (refusal.refused) {
         return { status: 'refused', reason: refusal.reason };
+      }
+      const guardReason = guardInsideLock === undefined ? null : await guardInsideLock();
+      if (guardReason !== null) {
+        return { status: 'refused', reason: guardReason };
       }
       let previousCopyPath: string | null = null;
       if (current !== null) {

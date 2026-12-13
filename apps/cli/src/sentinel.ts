@@ -14,7 +14,7 @@
  * provider credit read. FLEET_SENTINEL_STALL_MINUTES (optional, integer 1..10080, default 60) sets INV14's idle
  * window; a set-but-invalid value makes every check `unknown`. A probe without its configuration is `unknown`, never `ok`.
  */
-import { mkdir, stat } from 'node:fs/promises';
+import { mkdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { types } from 'node:util';
 import { resolveApiReviewSettings } from '@fleet/evidence-and-acceptance';
@@ -470,13 +470,42 @@ async function countQueuedOrders(
 async function readJournalFileEntries(stateDir: string): Promise<unknown> {
   const target = join(stateDir, 'run-journal.json');
   try {
+    // The pending tail is read BEFORE the snapshot (a compaction landing between them then shows as a
+    // snapshot that already holds the tail's entries). Parsing stays as tolerant as it always was.
+    const tailEntries = await readPendingTailEntries(`${target}.tail`);
     if ((await stat(target)).size > BACKLOG_MAX_JOURNAL_BYTES) throw new Error('run journal too large');
-    // The merged view of the snapshot and its pending tail (read-only, never quarantines, fails closed).
-    return await new LaneRunJournalAdapter({ stateDir, readOnly: true }).listAll();
+    const snapshot: unknown = JSON.parse(await readFile(target, 'utf8'));
+    if (tailEntries === null || !Array.isArray(snapshot)) return snapshot;
+    if (snapshot.length < tailEntries.baseCount) throw new Error('run journal tail does not match its snapshot');
+    // Equal length: the tail extends the snapshot. Longer: a compaction already folded it in.
+    return snapshot.length === tailEntries.baseCount ? [...snapshot, ...tailEntries.entries] : snapshot;
   } catch (error: unknown) {
     if (typeof error === 'object' && error !== null && (error as { code?: string }).code === 'ENOENT') return [];
     throw error;
   }
+}
+
+/** The tail's header base count and entries (unvalidated, like the snapshot read); null when there is no tail. */
+async function readPendingTailEntries(
+  tailPath: string,
+): Promise<{ readonly baseCount: number; readonly entries: readonly unknown[] } | null> {
+  let text: string;
+  try {
+    if ((await stat(tailPath)).size > BACKLOG_MAX_JOURNAL_BYTES) throw new Error('run journal tail too large');
+    text = await readFile(tailPath, 'utf8');
+  } catch (error: unknown) {
+    if (typeof error === 'object' && error !== null && (error as { code?: string }).code === 'ENOENT') return null;
+    throw error;
+  }
+  const complete = text.slice(0, text.lastIndexOf('\n') + 1);
+  if (complete === '') return null; // a creation torn before its header completed holds nothing
+  const lines = complete.slice(0, -1).split('\n');
+  const header: unknown = JSON.parse(lines[0] as string);
+  const baseCount = typeof header === 'object' && header !== null ? (header as { baseCount?: unknown }).baseCount : undefined;
+  if (typeof baseCount !== 'number' || !Number.isSafeInteger(baseCount) || baseCount < 0) {
+    throw new Error('run journal tail header is not valid');
+  }
+  return { baseCount, entries: lines.slice(1).map((line) => JSON.parse(line) as unknown) };
 }
 
 /**

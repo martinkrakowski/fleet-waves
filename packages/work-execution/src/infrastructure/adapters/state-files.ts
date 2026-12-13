@@ -12,6 +12,7 @@ import {
   describeRecordListStore,
   describeSingleRecordStore,
   describeVersionedRecordListStore,
+  restoreRecordListStore,
   StateFileUnknownVersionError,
   StateFileUnreadableReadOnlyError,
   UNKNOWN_SCHEMA_VERSION_REASON,
@@ -291,10 +292,11 @@ function describeRunJournalStore(): StateFileDescriptor {
         return { ...snapshot, result: { status: 'unreadable', detail: `pending tail: ${detail}`, recordIndex: null } };
       }
     },
+    // The no-tail check runs inside the lock restore holds, so no append can create a tail between them.
     restore: async (request): Promise<RestoreStateFileOutcome> =>
-      (await hasTail(request.stateDir))
-        ? { status: 'refused', reason: RUN_JOURNAL_TAIL_RESTORE_REFUSAL }
-        : base.restore(request),
+      restoreRecordListStore('run-journal.json', base.inspect, request, 'run-journal.json', async () =>
+        (await hasTail(request.stateDir)) ? RUN_JOURNAL_TAIL_RESTORE_REFUSAL : null,
+      ),
   };
 }
 

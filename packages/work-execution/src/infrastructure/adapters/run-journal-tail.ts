@@ -190,6 +190,18 @@ export function runJournalTailHeaderFor(snapshot: readonly LaneRunJournalEntryRe
   return { baseCount: snapshot.length, baseLastEntryId: last === undefined ? null : last.entryId };
 }
 
+/** Writes every byte or throws; a short write is never reported as success. */
+async function writeAll(handle: Awaited<ReturnType<typeof fs.open>>, bytes: Buffer): Promise<void> {
+  let written = 0;
+  while (written < bytes.length) {
+    const { bytesWritten } = await handle.write(bytes, written, bytes.length - written);
+    if (bytesWritten <= 0) {
+      throw new Error('short write to the run journal tail');
+    }
+    written += bytesWritten;
+  }
+}
+
 async function syncDirectoryOf(filePath: string): Promise<void> {
   const dir = await fs.open(filePath.slice(0, filePath.lastIndexOf('/')) || '/', fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
   try {
@@ -223,11 +235,15 @@ export async function appendRunJournalTailLine(
       0o600,
     );
     try {
-      await handle.write(Buffer.from(encodeRunJournalTailHeader(runJournalTailHeaderFor(snapshot)) + line, 'utf8'));
+      await writeAll(handle, Buffer.from(encodeRunJournalTailHeader(runJournalTailHeaderFor(snapshot)) + line, 'utf8'));
       await handle.sync();
-    } finally {
-      await handle.close();
+    } catch (error: unknown) {
+      // A partial creation is cut away: the entry was never acknowledged and nothing may read it later.
+      await handle.close().catch(() => undefined);
+      await fs.rm(tailPath, { force: true }).catch(() => undefined);
+      throw error;
     }
+    await handle.close();
     await syncDirectoryOf(tailPath);
     return;
   }
@@ -236,8 +252,14 @@ export async function appendRunJournalTailLine(
     if ((await handle.stat()).size > existing.offset) {
       await handle.truncate(existing.offset);
     }
-    await handle.write(Buffer.from(line, 'utf8'));
-    await handle.sync();
+    try {
+      await writeAll(handle, Buffer.from(line, 'utf8'));
+      await handle.sync();
+    } catch (error: unknown) {
+      // Cut a partial line back under the lock; the append is refused, never acknowledged.
+      await handle.truncate(existing.offset).catch(() => undefined);
+      throw error;
+    }
   } finally {
     await handle.close();
   }

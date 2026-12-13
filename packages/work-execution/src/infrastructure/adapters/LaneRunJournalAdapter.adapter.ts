@@ -50,6 +50,7 @@ import {
   removeRunJournalTail,
   RUN_JOURNAL_TAIL_COMPACT_BYTES,
   RUN_JOURNAL_TAIL_COMPACT_ENTRIES,
+  RUN_JOURNAL_TAIL_SUFFIX,
   type RunJournalTailRead,
 } from './run-journal-tail.js';
 
@@ -117,6 +118,20 @@ function fenceRefusal(detail: string): LaneRunJournalAppendResult {
 }
 
 const DEFAULT_FILE_NAME = 'run-journal.json';
+/** Snapshot plus tail, read whole: the bound of the pair (the snapshot alone is bounded by the store cap). */
+const RUN_JOURNAL_COMBINED_MAX_BYTES = 256 * 1024 * 1024;
+
+async function tailExists(target: string): Promise<boolean> {
+  try {
+    await fs.lstat(`${target}${RUN_JOURNAL_TAIL_SUFFIX}`);
+    return true;
+  } catch (error: unknown) {
+    if ((error as { code?: string } | null)?.code === 'ENOENT') {
+      return false;
+    }
+    return true; // anything else: let the locked read report it
+  }
+}
 /** The other work-execution stores own their own files; never those. */
 const OTHER_STORE_FILE_NAMES = [
   'work-orders.json',
@@ -524,7 +539,9 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
 
   /** Warms the validated snapshot cache outside the lock (a failure is the locked read's to report). */
   private async warmReadCache(target: string): Promise<void> {
-    if (!readCacheEnabled(this.options)) {
+    // Only a tail-append adapter keeps the snapshot untouched between appends, so only there can the cache
+    // survive to the locked read; otherwise a warm parse is pure extra work.
+    if (!this.tailAppendEnabled || !readCacheEnabled(this.options)) {
       return;
     }
     try {
@@ -543,6 +560,13 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
     let lastDetail = 'the tail does not match the snapshot';
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const tail = await readRunJournalTail(target, parseVersionedLaneRunJournalStateRecord);
+      if (tail !== null) {
+        // The pair is read whole; bound it together, not only each half.
+        const snapshotBytes = await fs.stat(target).then((stat) => stat.size, () => 0);
+        if (snapshotBytes + tail.size > RUN_JOURNAL_COMBINED_MAX_BYTES) {
+          throw new StateFileUnreadableReadOnlyError(`${target}.tail`, 'the snapshot and its tail are over the combined size bound');
+        }
+      }
       const snapshot = await this.readEntriesCached(target);
       if (tail === null) {
         return { entries: snapshot, tail: null, tailState: 'none' };
@@ -557,7 +581,10 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       lastDetail = `the tail (base ${tail.header.baseCount}) does not match the snapshot (${snapshot.length} entries)`;
       await new Promise((resolve) => setTimeout(resolve, 15 * (attempt + 1)));
     }
-    throw new StateFileUnreadableReadOnlyError(`${target}.tail`, lastDetail);
+    throw new StateFileUnreadableReadOnlyError(
+      `${target}.tail`,
+      `${lastDetail}; recovery: stop writers, review ${path.basename(target)}.tail, and if its entries are not wanted move it aside (mv ${path.basename(target)}.tail ${path.basename(target)}.tail.orphan); nothing was changed`,
+    );
   }
 
   /** The merged view for a writer holding the lock; an unreadable pair is an error, never a rewrite. */
@@ -634,10 +661,13 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
   async compactTail(): Promise<{ readonly outcome: 'none' | 'compacted'; readonly folded: number }> {
     assertStoreWritable(this.options?.readOnly === true, 'LaneRunJournalAdapter');
     const target = this.statePath;
-    if (target === null) {
+    if (target === null || !(await tailExists(target))) {
+      // No tail: the snapshot is not read, validated or quarantined, exactly as before this feature.
       return { outcome: 'none', folded: 0 };
     }
-    return withFileLock(`${target}.lock`, async () => this.compactLocked(target));
+    return withFileLock(`${target}.lock`, async () =>
+      (await tailExists(target)) ? this.compactLocked(target) : { outcome: 'none' as const, folded: 0 },
+    );
   }
 
   /**
