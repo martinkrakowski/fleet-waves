@@ -12,6 +12,8 @@ import type { RunMergePassRequest } from '../../ports/in/RunMergePassPort.in-por
 import type { ForgeMergeReadPort, ReadForgeMergeResult } from '../../ports/out/ForgeMergeReadPort.out-port.js';
 import type { MergeVerificationPort } from '../../ports/out/MergeVerificationPort.out-port.js';
 import type { ConductorHaltPort } from '../../ports/out/ConductorHaltPort.out-port.js';
+import type { CarryFirstSeenPort } from '../../ports/out/CarryFirstSeenPort.out-port.js';
+import { CarryFirstSeenFileAdapter } from '../../../infrastructure/adapters/CarryFirstSeenFileAdapter.adapter.js';
 import type { MergeRepoPolicy } from '../../../domain/merge-queue-decider.js';
 import { MERGE_QUEUE_ENTRY_VERSION } from '../../../domain/merge-queue-records.js';
 import type { MergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
@@ -56,7 +58,7 @@ const halt: ConductorHaltPort = {
 
 interface Spies { writes: number; notifies: number; evidenceCalls: number }
 
-function harness(options: { readonly runId?: string | null; readonly landAdoption?: 'off' | 'shadow' | 'live'; readonly refuse?: boolean; readonly clean?: boolean; readonly shadow?: boolean; readonly enqueuedAtIso?: string }) {
+function harness(options: { readonly runId?: string | null; readonly landAdoption?: 'off' | 'shadow' | 'live'; readonly refuse?: boolean; readonly clean?: boolean; readonly shadow?: boolean; readonly enqueuedAtIso?: string; readonly store?: CarryFirstSeenPort; readonly adoption?: 'missing'; readonly tier?: 0 | 1 | 2; readonly nowIso?: string }) {
   const spies: Spies = { writes: 0, notifies: 0, evidenceCalls: 0 };
   const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   let ulid = 0;
@@ -67,7 +69,7 @@ function harness(options: { readonly runId?: string | null; readonly landAdoptio
   };
   const deps = {
     isProxy: types.isProxy,
-    queue: { async listMergeEntries() { return [{ ...entry, runId: options.runId ?? null, ...(options.enqueuedAtIso === undefined ? {} : { enqueuedAtIso: options.enqueuedAtIso }) }]; } },
+    queue: { async listMergeEntries() { return [{ ...entry, runId: options.runId ?? null, ...(options.tier === undefined ? {} : { tier: options.tier }), ...(options.enqueuedAtIso === undefined ? {} : { enqueuedAtIso: options.enqueuedAtIso }) }]; } },
     queueWriter: { async applyMergeTransition() { spies.writes += 1; return { status: 'written' } as never; } },
     notifier: { async notify() { spies.notifies += 1; return { outcome: 'sent' } as never; } },
     forgeRead,
@@ -75,9 +77,10 @@ function harness(options: { readonly runId?: string | null; readonly landAdoptio
     journal,
     halt,
     newUlid: () => { ulid += 1; return `01JD${String(ulid).padStart(22, '0')}`; },
-    nowIso: () => NOW,
+    nowIso: () => options.nowIso ?? NOW,
+    ...(options.store === undefined ? {} : { carryFirstSeen: options.store }),
     adoptedCarry: {
-      landAdoptionRepository: { async read() { return { status: 'ok', record } as never; } },
+      landAdoptionRepository: { async read() { return (options.adoption === 'missing' ? { status: 'missing' } : { status: 'ok', record }) as never; } },
       receiptCarryEvidence: {
         async readCarryEvidence() {
           spies.evidenceCalls += 1;
@@ -100,7 +103,8 @@ function harness(options: { readonly runId?: string | null; readonly landAdoptio
     ...(options.landAdoption === undefined ? {} : { landAdoption: options.landAdoption }),
   } as unknown as MergeRepoPolicy;
   const request: RunMergePassRequest = {
-    repository: { owner: 'o', repo: 'r' }, repoDigest: DIGEST, projectId: 'proj-1', policy, deadlineIso: DEADLINE,
+    repository: { owner: 'o', repo: 'r' }, repoDigest: DIGEST, projectId: 'proj-1', policy,
+    deadlineIso: options.nowIso === undefined ? DEADLINE : new Date(Date.parse(options.nowIso) + 600_000).toISOString(),
   };
   return { useCase: new RunMergePassUseCase(deps), request, spies, journal };
 }
@@ -197,5 +201,62 @@ describe('RunMergePassUseCase adopted carry', () => {
     const rows = await h.journal.listForKey(key);
     expect(rows.some((row) => row.kind === 'result' && row.reasonCode === 'shadow-intent-closed')).toBe(false);
     expect(rows.some((row) => row.kind === 'result' && row.detail === 'not-a-merge-commit')).toBe(true);
+  });
+});
+
+describe('RunMergePassUseCase adopted carry wait clock (F223B10)', () => {
+  const at = (minutes: number): string => new Date(Date.parse(NOW) + minutes * 60_000).toISOString();
+
+  it('starts the wait at the first unknown observation, not at enqueuedAtIso', async () => {
+    // Enqueued 3 hours ago: the old clock would park at once.
+    const store = new CarryFirstSeenFileAdapter();
+    const enqueuedAtIso = new Date(Date.parse(NOW) - 180 * 60_000).toISOString();
+    const first = harness({ landAdoption: 'shadow', refuse: false, enqueuedAtIso, store });
+    expect((await first.useCase.runMergePass(first.request)).entries.map((row) => row.reasonCode)).toEqual(['premerge-carry-unknown']);
+    const mid = harness({ landAdoption: 'shadow', refuse: false, enqueuedAtIso, store, nowIso: at(29) });
+    expect((await mid.useCase.runMergePass(mid.request)).entries.map((row) => row.reasonCode)).toEqual(['premerge-carry-unknown']);
+    const late = harness({ landAdoption: 'shadow', refuse: false, enqueuedAtIso, store, nowIso: at(31) });
+    expect((await late.useCase.runMergePass(late.request)).entries.map((row) => row.reasonCode)).toEqual(['would-park']);
+  });
+
+  it('a new head restarts the clock', async () => {
+    const store = new CarryFirstSeenFileAdapter();
+    const old = harness({ landAdoption: 'shadow', refuse: false, store });
+    await old.useCase.runMergePass(old.request);
+    const key = { repositoryDigest: KEY_DIGEST, pullRequest: 12, headOid: '3'.repeat(40) };
+    expect(await store.observe(key, at(40))).toEqual({ status: 'ok', firstSeenIso: at(40) });
+    const moved = await store.observe({ ...key, headOid: HEAD }, at(41));
+    expect(moved).toEqual({ status: 'ok', firstSeenIso: at(41) });
+  });
+
+  it('a known carry fact clears the clock', async () => {
+    const store = new CarryFirstSeenFileAdapter();
+    const waiting = harness({ landAdoption: 'shadow', refuse: false, store });
+    await waiting.useCase.runMergePass(waiting.request);
+    const known = harness({ landAdoption: 'shadow', clean: true, store, nowIso: at(5) });
+    await known.useCase.runMergePass(known.request);
+    const again = await store.observe({ repositoryDigest: KEY_DIGEST, pullRequest: 12, headOid: HEAD }, at(10));
+    expect(again).toEqual({ status: 'ok', firstSeenIso: at(10) });
+  });
+
+  it('an unavailable store reads as unknown: the entry waits and never expires', async () => {
+    const store: CarryFirstSeenPort = { async observe() { return { status: 'unavailable' }; }, async clear() { /* none */ } };
+    const throwing: CarryFirstSeenPort = { async observe() { throw new Error('x'); }, async clear() { throw new Error('x'); } };
+    for (const bound of [store, throwing]) {
+      const h = harness({ landAdoption: 'shadow', refuse: false, store: bound, enqueuedAtIso: new Date(Date.parse(NOW) - 600 * 60_000).toISOString() });
+      expect((await h.useCase.runMergePass(h.request)).entries.map((row) => row.reasonCode)).toEqual(['premerge-carry-unknown']);
+    }
+  });
+
+  it('F9: an imported entry without an adoption record stays deferred, even at tier 1', async () => {
+    for (const tier of [1, 2] as const) {
+      const h = harness({ landAdoption: 'live', adoption: 'missing', tier });
+      const result = await h.useCase.runMergePass(h.request);
+      expect(h.spies.writes).toBe(0);
+      expect(h.spies.notifies).toBe(0);
+      expect(result.entries.map((row) => row.decision)).not.toContain('live-deferred');
+      expect(result.entries.map((row) => row.reasonCode)).not.toContain('premerge-carry');
+      expect(result.entries.map((row) => row.reasonCode)).not.toContain('would-post-status');
+    }
   });
 });

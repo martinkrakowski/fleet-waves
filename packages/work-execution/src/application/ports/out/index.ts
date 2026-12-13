@@ -18,6 +18,7 @@ export * from "./AutoMergeSettingsPort.out-port.js";
 export * from "./BriefAuthoringPort.out-port.js";
 export * from "./BriefKnowledgePort.out-port.js";
 export * from "./BriefReadRepositoryPort.out-port.js";
+export * from "./CarryFirstSeenPort.out-port.js";
 export * from "./ChainAttentionPort.out-port.js";
 export * from "./ChainLandingPort.out-port.js";
 export * from "./ChainRepositoryPort.out-port.js";

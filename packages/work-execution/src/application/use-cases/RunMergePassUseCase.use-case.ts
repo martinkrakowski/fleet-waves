@@ -80,6 +80,7 @@ import {
 } from '../../domain/lane-run-journal.js';
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import type { ForgeRulesetReadPort } from '../ports/out/ForgeRulesetReadPort.out-port.js';
+import type { CarryFirstSeenPort } from '../ports/out/CarryFirstSeenPort.out-port.js';
 import { gatherAdoptedPremergeCarry, type AdoptedCarryDependencies } from './merge-pass/premerge-carry-facts.js';
 
 export interface RunMergePassDependencies {
@@ -117,6 +118,12 @@ export interface RunMergePassDependencies {
    * `landAdoption` off, and the carry fact stays `unknown` exactly as before.
    */
   readonly adoptedCarry?: Omit<AdoptedCarryDependencies, 'isProxy' | 'nowIso'>;
+  /**
+   * F223B10: the first time an adopted entry's carry was seen unknown for a head.
+   * Bound, the evidence wait runs from that observation (an unavailable store
+   * never expires it); unbound, it runs from the entry's enqueue time as before.
+   */
+  readonly carryFirstSeen?: CarryFirstSeenPort;
   /**
    * F223B7: whether a base branch requires up-to-date branches, read once per
    * base per pass and only for an adopted entry. Absent, the fact is left out
@@ -1313,14 +1320,48 @@ export class RunMergePassUseCase implements RunMergePassPort {
     }
     this.adoptedEntryIds.add(entry.entryId);
     const strict = await this.branchUpToDateRequired(request, entry);
+    const since = await this.carryWaitingSince(request, entry, gathered.fact.status === 'unknown');
     return {
       premergeCarry: gathered.fact,
       adopted: true,
       carryReason: gathered.reason,
-      // The wait clock is the head's own enqueue time: no extra store, and a new head starts a new wait.
-      carryWaitingSinceIso: gathered.fact.status === 'unknown' ? entry.enqueuedAtIso : null,
+      carryWaitingSinceIso: since,
       ...(strict === undefined ? {} : { branchUpToDateRequired: strict }),
     };
+  }
+
+  /**
+   * F223B10: the carry wait clock. From the first observation of an unknown
+   * carry for this head when the store is bound (an unavailable store gives no
+   * clock, so the entry waits and never expires); the enqueue time when it is
+   * not. A known fact clears the clock.
+   */
+  private async carryWaitingSince(
+    request: RunMergePassRequest,
+    entry: MergeQueueEntryRecord,
+    unknown: boolean,
+  ): Promise<string | null> {
+    const store = this.deps.carryFirstSeen;
+    if (store === undefined) {
+      return unknown ? entry.enqueuedAtIso : null;
+    }
+    const digest = this.deps.adoptedCarry?.adoptionRepositoryDigest?.(request.repository);
+    if (typeof digest !== 'string') {
+      return null;
+    }
+    try {
+      if (!unknown) {
+        await store.clear({ repositoryDigest: digest, pullRequest: entry.pullRequest });
+        return null;
+      }
+      const seen = await store.observe(
+        { repositoryDigest: digest, pullRequest: entry.pullRequest, headOid: entry.headOid },
+        this.deps.nowIso(),
+      );
+      return seen.status === 'ok' ? seen.firstSeenIso : null;
+    } catch {
+      return null;
+    }
   }
 
   /** F223B7: one ruleset read per base per pass; a refusal or a throw is `unknown`, never `false`. */

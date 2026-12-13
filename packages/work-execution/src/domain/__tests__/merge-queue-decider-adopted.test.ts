@@ -108,6 +108,20 @@ describe('adopted carry step', () => {
     expect(shadow).toMatchObject({ kind: 'act', execution: 'shadow', shadowReason: 'would-post-status', receiptHeadOid: null });
   });
 
+  it('re-posts premerge for an adopted entry below Tier 2 whatever the carry says: review-stale, base mismatch, unknown', () => {
+    for (const carryReason of ['review-stale', 'record-mismatch', 'not-a-merge-commit']) {
+      const decision = decideMergeStep(
+        entry({ tier: 1 }),
+        facts({ ...MISSING, premergeCarry: { status: 'ineligible' }, adopted: true, carryReason }),
+        policy(),
+        NOW,
+      );
+      expect(decision).toMatchObject({ kind: 'act', action: 'premerge-carry', receiptHeadOid: null });
+    }
+    expect(decideMergeStep(entry({ tier: 2 }), facts({ ...MISSING, premergeCarry: { status: 'ineligible' }, adopted: true, carryReason: 'review-stale' }), policy(), NOW))
+      .toMatchObject({ kind: 'park', reason: 'premerge' });
+  });
+
   it('a conducted tier 2 update entry stays byte-identical to today with landing facts absent', () => {
     expect(decideMergeStep(updateEntry(), facts({ ...MISSING, premergeCarry: { status: 'eligible', receiptHeadOid: HEAD } }), policy(), NOW))
       .toMatchObject({ kind: 'act', action: 'premerge-carry', receiptHeadOid: HEAD });

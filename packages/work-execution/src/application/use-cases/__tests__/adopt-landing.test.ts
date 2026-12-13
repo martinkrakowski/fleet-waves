@@ -166,6 +166,14 @@ describe('AdoptLandingUseCase dry-run and shadow', () => {
     });
   });
 
+  it('the receipt family is a membership check only: the same family on two adoptions is stored as given and refuses nothing', async () => {
+    for (let round = 0; round < 2; round += 1) {
+      const { useCase, spies } = build();
+      expect((await useCase.adopt(REQUEST)).outcome).toBe('saved');
+      expect(spies.put.mock.calls[0]?.[0]).toMatchObject({ receiptModelFamily: 'family-x' });
+    }
+  });
+
   it('a Tier 1 shadow adoption without a receipt stores no receipt fields', async () => {
     const { useCase, spies } = build({
       meta: () => ({ outcome: 'found', meta: { ...META, labels: ['tier:1'] } }),
