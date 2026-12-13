@@ -4,7 +4,7 @@
 import { isIP } from "node:net";
 
 import { createDigestFileCredentialPort, readRunnerDigestFile } from "./runner-digest-file.js";
-import { configureRunnerCredentialPort } from "./runner-credentials.js";
+import { configureJobTokenVerifierPort, configureRunnerCredentialPort } from "./runner-credentials.js";
 import { RUNNER_MAX_TRUSTED_PROXIES, configureTrustedTlsProxies } from "./runner-limits.js";
 
 export const RUNNER_TRUSTED_PROXIES_ENV = "FLEET_RUNNER_TRUSTED_PROXIES";
@@ -48,14 +48,14 @@ function ipv6Groups(text: string): number[] | null {
   return fill < 1 ? null : [...head, ...new Array<number>(fill).fill(0), ...rest];
 }
 
-/** The text a socket reports for an IPv6 peer (inet_ntop form), or null. */
+/** The text a socket reports for an IPv6 peer (inet_ntop form). */
 function inetNtop6(groups: readonly number[]): string {
   const dotted = (hi: number, lo: number): string => `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
   const zeroHead = groups.slice(0, 5).every((g) => g === 0);
   if (zeroHead && groups[5] === 0xffff) {
     return `::ffff:${dotted(groups[6]!, groups[7]!)}`;
   }
-  if (zeroHead && groups[5] === 0 && (groups[6]! !== 0 || groups[7]! > 1)) {
+  if (zeroHead && groups[5] === 0 && groups[6]! !== 0) {
     return `::${dotted(groups[6]!, groups[7]!)}`;
   }
   let bestStart = -1;
@@ -90,7 +90,13 @@ function isCanonicalPeerAddress(text: string): boolean {
   }
   if (family === 6) {
     const groups = ipv6Groups(text);
-    return groups !== null && !groups.every((g) => g === 0) && inetNtop6(groups) === text;
+    // fe80::/10 peers carry a zone id in Node's report, so no canonical spelling exists: refused.
+    return (
+      groups !== null &&
+      !groups.every((g) => g === 0) &&
+      (groups[0]! & 0xffc0) !== 0xfe80 &&
+      inetNtop6(groups) === text
+    );
   }
   return false;
 }
@@ -124,6 +130,7 @@ export function parseTrustedTlsProxies(raw: string | undefined): ParsedProxies {
 function reset(): void {
   configureTrustedTlsProxies(null);
   configureRunnerCredentialPort(null);
+  configureJobTokenVerifierPort(null);
 }
 
 /**
