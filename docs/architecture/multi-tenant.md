@@ -58,9 +58,24 @@ Caller identity resolves to exactly one organisation and one role within it. A
 request that cannot be resolved to an organisation is refused. It is never
 assigned to a default organisation.
 
-The API defines seven scopes as design intent. Their names and grants are not
-fixed in this document and are settled in the identity slice (slice 3). This
-document does not define a route implementation or a token format.
+The API defines seven scopes as design intent. Caller identity resolves to an
+organisation and a role, and each role is granted a set of scopes. A request
+that needs a scope the caller's role does not hold is refused like any other
+missing-authority request. The scopes are:
+
+| Scope | Grants |
+| --- | --- |
+| `org:read` | Read organisation, project and membership records within the caller's organisation. |
+| `org:admin` | Create and update organisations, projects and memberships; manage tenancy configuration. |
+| `work:read` | Read work orders, attempts, lane runs and lane plans within the caller's organisation. |
+| `work:dispatch` | Create, dispatch and cancel work orders and lane runs. |
+| `evidence:write` | Submit evidence, record assessments, and accept or reject delivered work. |
+| `forge:operate` | Drive forge actions through the forge ports and manage forge App installations. |
+| `audit:export` | Run read-only audit exports of authority and lifecycle records. |
+
+These names and grants are design intent, not a route implementation or a token
+format. They are settled and enforced in the identity slice (slice 3). This
+document does not define route wiring or token encoding.
 
 ## Forge App boundary
 
