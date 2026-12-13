@@ -118,7 +118,7 @@ describe('adopted carry step', () => {
       );
       expect(decision).toMatchObject({ kind: 'act', action: 'premerge-carry', receiptHeadOid: null });
     }
-    expect(decideMergeStep(entry({ tier: 2 }), facts({ ...MISSING, premergeCarry: { status: 'ineligible' }, adopted: true, carryReason: 'review-stale' }), policy(), NOW))
+    expect(decideMergeStep(updateEntry({ tier: 2 }), facts({ ...MISSING, premergeCarry: { status: 'ineligible' }, adopted: true, carryReason: 'review-stale' }), policy(), NOW))
       .toMatchObject({ kind: 'park', reason: 'premerge' });
   });
 
