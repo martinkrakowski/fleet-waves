@@ -27,6 +27,7 @@ import type {
   LiveTailContent,
   MergePolicyInvalidReason,
   MergePolicyRead,
+  MergeLandAdoptionMode,
   MergeVetoMode,
   PolicySection,
   ProjectPrepareArgvInvalidReason,
@@ -1426,6 +1427,23 @@ function readMergePremergePosterLoginField(
   return mergeOk(value);
 }
 
+/**
+ * F223B-B2: `landAdoption` is absent-preserving; present, it must be one of off, shadow, live
+ * (anything else is `policy-merge-invalid`, never read as off). Read through its own data property.
+ */
+function readMergeLandAdoptionField(
+  entry: Record<string, unknown>,
+): MergeReadResult<MergeLandAdoptionMode | undefined> {
+  if (!Object.hasOwn(entry, 'landAdoption')) {
+    return mergeOk(undefined);
+  }
+  const value = readOwnDataProperty(entry, 'landAdoption');
+  if (value === 'off' || value === 'shadow' || value === 'live') {
+    return mergeOk(value);
+  }
+  return MERGE_INVALID;
+}
+
 function readMergeVetoField(
   entry: Record<string, unknown>,
   fallback: { readonly mode: MergeVetoMode; readonly holdConfidence: number },
@@ -1511,6 +1529,10 @@ function readMergeRepository(
   if (!premergePosterLogin.ok) {
     return premergePosterLogin;
   }
+  const landAdoption = readMergeLandAdoptionField(entry);
+  if (!landAdoption.ok) {
+    return landAdoption;
+  }
   return mergeOk(
     Object.freeze({
       owner: parts.owner,
@@ -1529,6 +1551,7 @@ function readMergeRepository(
       ...(premergePosterLogin.value !== undefined
         ? { premergePosterLogin: premergePosterLogin.value }
         : {}),
+      ...(landAdoption.value !== undefined ? { landAdoption: landAdoption.value } : {}),
     }),
   );
 }
@@ -1704,6 +1727,8 @@ export function resolveMergePolicy(policy: PolicySection | undefined): MergePoli
  * `daemon.chainRefresh` is deliberately excluded: it only gates the chain-refresh job, not the
  * merge policy, so adding it here would change the revision for every existing installation even
  * when the key is absent and defaults to `shadow`.
+ * `merge.repos[].landAdoption` is excluded likewise (F223B-B2): the digest is installation-wide and
+ * readiness and macOS verification are keyed by it, so a mode flip must not re-verify queued entries.
  */
 export function canonicalMergePolicyJson(input: {
   readonly repositories: readonly ResolvedMergeRepositoryPolicy[];
