@@ -12,6 +12,14 @@ import {
   isReleaseActionScope,
   isReleaseRootCoordinate,
   isRelaunchApplyActionScope,
+  isProjectCapabilitiesActionScope,
+  PROJECT_CAPABILITIES_ACTION_SCOPE,
+  PROJECT_CAPABILITIES_CREATE_MARKER,
+  PROJECT_CAPABILITIES_DIGEST_PREFIX,
+  projectCapabilitiesDigestPayload,
+  projectCapabilitiesProposalPayload,
+  snapshotRunnerCapabilities,
+  isStrictIsoInstant,
   releaseGrantDigestPayload,
   shadowImportDigestPayload,
   buildPreSignShadowImportPlan,
@@ -33,6 +41,15 @@ import {
 import type { CommandHandler, Payload } from './payload.js';
 import type { FleetCliRuntime } from '../composition.js';
 
+/** A project id the printed capability-grant commands may carry; a padded or hostile id is refused before anything is derived. */
+const CAPABILITY_GRANT_PROJECT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const CAPABILITY_GRANT_POLICY_REVISION_PATTERN = /^[A-Za-z0-9._:/@-]{1,128}$/;
+
+/** POSIX single-quote one shell word, escaping embedded single quotes. */
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 const REPOSITORY_SEGMENT_PATTERN = /^[A-Za-z0-9_.-]{1,100}$/;
 
 /** The SHA-256 hex digest a shadow import grant's request id is bound by. */
@@ -50,6 +67,7 @@ export const coordinationCommands: Readonly<Record<string, CommandHandler>> = {
         policyRevision: str(p, 'policyRevision'),
         maxConcurrentLanes: num(p, 'maxConcurrentLanes', 1),
         runnerCapabilities: nested<Record<string, boolean | string>>(p, 'runnerCapabilities') ?? {},
+        ...(optStr(p, 'capabilityGrantId') !== undefined ? { capabilityGrantId: optStr(p, 'capabilityGrantId') } : {}),
         nowIso: optStr(p, 'nowIso'),
       }),
     capabilities: async (p, rt) =>
@@ -86,6 +104,46 @@ export const coordinationCommands: Readonly<Record<string, CommandHandler>> = {
         nowIso: optStr(p, 'nowIso'),
       });
     },
+    // Derives the digest-bound `project:capabilities` grant coordinates for one proposed
+    // capability map on one profile revision, and prints the owner's next commands.
+    'capabilities-grant': async (p) => {
+      const projectId = str(p, 'projectId');
+      if (!CAPABILITY_GRANT_PROJECT_ID_PATTERN.test(projectId)) {
+        throw new CliUsageError("capabilities-grant: '--projectId' must be a project id (letters, digits, . _ -) with no padding");
+      }
+      const capabilities = snapshotRunnerCapabilities(nested<Record<string, boolean | string>>(p, 'runnerCapabilities'));
+      if (capabilities === null) {
+        throw new CliUsageError("capabilities-grant: '--runnerCapabilities' must be a JSON map of boolean or string values");
+      }
+      const baseRaw = str(p, 'baseRevision');
+      const baseRevision = baseRaw === PROJECT_CAPABILITIES_CREATE_MARKER ? baseRaw : /^\d{1,15}$/.test(baseRaw) ? Number(baseRaw) : NaN;
+      if (baseRevision !== PROJECT_CAPABILITIES_CREATE_MARKER && !Number.isSafeInteger(baseRevision)) {
+        throw new CliUsageError("capabilities-grant: '--baseRevision' must be the stored revision or 'create'");
+      }
+      const policyRevision = str(p, 'policyRevision');
+      if (!CAPABILITY_GRANT_POLICY_REVISION_PATTERN.test(policyRevision)) {
+        throw new CliUsageError("capabilities-grant: '--policyRevision' must be 1-128 characters of letters, digits or . _ : / @ -");
+      }
+      const createdAtIso = optStr(p, 'now') ?? new Date().toISOString();
+      if (!isStrictIsoInstant(createdAtIso)) {
+        throw new CliUsageError("capabilities-grant: '--now' must be a strict ISO-8601 UTC instant");
+      }
+      const proposalDigest = sha256HexDigest(projectCapabilitiesProposalPayload({ capabilities, baseRevision }));
+      const requestId =
+        PROJECT_CAPABILITIES_DIGEST_PREFIX +
+        sha256HexDigest(projectCapabilitiesDigestPayload({ projectId, proposalDigest, createdAtIso }));
+      const grantId = `grant-${requestId}`;
+      return {
+        outcome: 'ready',
+        requestId,
+        grantId,
+        proposalDigest,
+        createdAtIso,
+        requestCommand: `fleet-v2 coordination request-decision --request-id ${requestId} --project-id ${shellQuote(projectId)} --kind action-decision --action-scope ${PROJECT_CAPABILITIES_ACTION_SCOPE} --proposal-digest ${proposalDigest} --policy-revision ${shellQuote(policyRevision)} --now-iso ${createdAtIso}`,
+        signCommand: `fleet-v2 coordination sign-decision --request ${requestId} --answer approve --key <path> --yes`,
+        resolveCommand: `fleet-v2 coordination resolve-auth --project-id ${shellQuote(projectId)} --action-scope ${PROJECT_CAPABILITIES_ACTION_SCOPE} --proposal-digest ${proposalDigest} --authorization-grant-id ${grantId}`,
+      };
+    },
     'resolve-auth': async (p, rt) => {
       const actionScope = str(p, 'actionScope');
       // RR1: the release root travels with the grant coordinates on a
@@ -109,7 +167,7 @@ export const coordinationCommands: Readonly<Record<string, CommandHandler>> = {
       // standing shadow import grant: it is bound by its digest-bound grant id
       // and the plan digest it names, never by a commit, so no
       // `--expected-head-sha` is taken or required.
-      if (isRelaunchApplyActionScope(actionScope)) {
+      if (isRelaunchApplyActionScope(actionScope) || isProjectCapabilitiesActionScope(actionScope)) {
         return rt.coordination.resolveActionAuthorization.resolveActionAuthorization({
           projectId: str(p, 'projectId'),
           actionScope,

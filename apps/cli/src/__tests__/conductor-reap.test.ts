@@ -38,6 +38,7 @@ import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import { unsealedWorktreeRemovalAuthorizer } from '../composition/conductor.js';
 import { runCli } from '../index.js';
 import type { CliIo } from '../index.js';
+import { seedProfile } from './capability-grant-fixture.js';
 
 const RUN_ID = 'run-01JB000000000000000000000A';
 const NOW = '2026-10-31T00:00:00.000Z';
@@ -109,7 +110,7 @@ async function runConductor(
 }
 
 async function registerProfile(runtime: FleetCliRuntime): Promise<void> {
-  const result = await runtime.coordination.registerProjectProfile.execute({
+  const result = await seedProfile(runtime, {
     projectId: 'example-project',
     displayName: 'Example Project',
     repository: 'https://example.com/example.git',
@@ -530,7 +531,7 @@ describe('conductor reap --worktrees against real git (C2\')', () => {
     const { publicKeyBase64, privateKey } = createOwnerKeyPair();
     const runtime = createFleetCliRuntime({ stateDir, ownerPublicKey: publicKeyBase64 });
     // The project profile points at the real clone and worktree root.
-    const profile = await runtime.coordination.registerProjectProfile.execute({
+    const profile = await seedProfile(runtime, {
       projectId: 'example-project',
       displayName: 'Example Project',
       repository: 'https://example.com/example.git',
@@ -1142,7 +1143,7 @@ describe('conductor reap --worktrees through production composition (C2)', () =>
       runSubprocess: options.runSubprocess,
       env: {},
     });
-    const profile = await runtime.coordination.registerProjectProfile.execute({
+    const profile = await seedProfile(runtime, {
       projectId: 'example-project',
       displayName: 'Example Project',
       repository: 'https://example.com/example.git',
