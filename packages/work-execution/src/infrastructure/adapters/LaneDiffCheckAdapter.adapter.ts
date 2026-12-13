@@ -132,7 +132,7 @@ const GIT_GRAFT_FILE_NEVER =
  * Shared by the worktree scan and the per-commit range scan, so both run git
  * with exactly the same flags and environment.
  */
-function hardenedGitArgv(worktreePath: string, argv: readonly string[]): string[] {
+export function hardenedGitArgv(worktreePath: string, argv: readonly string[]): string[] {
   return [
     "env",
     "GIT_NO_REPLACE_OBJECTS=1",

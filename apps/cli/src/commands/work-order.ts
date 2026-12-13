@@ -6,7 +6,7 @@ import {
   parseBaseBranch,
   resolveWorkOrderRisk,
 } from '@fleet/work-execution';
-import { CliUsageError, str, optStr, strArr, enumOf } from './payload.js';
+import { CliUsageError, str, optStr, optNum, strArr, enumOf } from './payload.js';
 import type {
   CommandHandler,
 } from './payload.js';
@@ -100,12 +100,27 @@ export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
         throw new CliUsageError('work-order close requires --work-order-id');
       }
       const state = enumOf(p, 'state', CLOSE_WORK_ORDER_STATES, 'work-order close --state');
+      // A pull-request reference closes a hand-merged work order: both flags, `merged` only.
+      const hasPr = Object.hasOwn(p, 'pr');
+      const hasSha = Object.hasOwn(p, 'mergeSha');
+      let pullRequest: { readonly pullRequestNumber: number; readonly mergeCommitSha: string } | undefined;
+      if (hasPr || hasSha) {
+        const number = optNum(p, 'pr');
+        const sha = optStr(p, 'mergeSha');
+        if (!hasPr || !hasSha || number === undefined || !Number.isSafeInteger(number) || number <= 0 || sha === undefined) {
+          throw new CliUsageError('work-order close --pr needs a pull request number and --merge-sha the merge commit sha, together');
+        }
+        if (state !== 'merged') {
+          throw new CliUsageError('work-order close --pr and --merge-sha apply to --state merged only');
+        }
+        pullRequest = { pullRequestNumber: number, mergeCommitSha: sha };
+      }
       if (p.yes !== true) {
         throw new CliUsageError(
-          `work-order close needs --yes: it marks the work order ${state} and releases its owned paths to new work orders; --state merged needs a run that ended merged; it changes no run, attempt, branch or pull request, and cannot be undone.`,
+          `work-order close needs --yes: it marks the work order ${state} and releases its owned paths to new work orders; --state merged needs a run that ended merged, or --pr and --merge-sha naming a merged pull request the forge confirms (that form refuses here: use "fleet-v2 conductor close-work-order", the one command that also closes the work order's parked runs, under the driver lease); it changes no branch or pull request, and cannot be undone.`,
         );
       }
-      return rt.execution.closeWorkOrder.closeWorkOrder({ workOrderId, state });
+      return rt.execution.closeWorkOrder.closeWorkOrder({ workOrderId, state, ...pullRequest });
     },
     stale: async (p, rt) => {
       // A given --project-id must carry a value: a bare flag parses as `true` and an empty value would widen the

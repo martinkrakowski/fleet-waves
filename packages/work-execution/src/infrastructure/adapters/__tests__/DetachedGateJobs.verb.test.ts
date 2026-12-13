@@ -70,7 +70,11 @@ function setup(
   executor.run = ssh as unknown as HostdExecutor['run'];
   const jobs = new DetachedGateJobs(executor, { nowMs: () => NOW_MS, ...(root === undefined ? {} : { root }) });
   const measure = async <T,>(work: () => Promise<T>) => {
-    const { result, timing } = await new PassPhaseRecorder(() => 0).measure(work);
+    const { result, timing } = await new PassPhaseRecorder(() => 0).measure(async () => {
+      const value = await work();
+      await new Promise((resolve) => setImmediate(resolve)); // a shadow comparison lands after the ssh answer
+      return value;
+    });
     const decide = timing?.phases.find((p) => p.phase === 'decide');
     return { value: result, fallbacks: decide?.verbFallbacks ?? 0, mismatches: decide?.shadowMismatches ?? 0 };
   };
@@ -117,7 +121,7 @@ describe('plain executors and custom roots', () => {
 
 describe('listJobs over the verb', () => {
   it('in mode on, a listing is answered by the verb with no ssh call', async () => {
-    const s = setup('on', { ok: true, result: { entries: [entry(), entry({ jobRef: `${HASH}-install`, runId: null })] } });
+    const s = setup('on', { ok: true, result: { entries: [entry(), entry({ jobRef: `${HASH}-install`, runId: null })], truncated: false, skipped: 0 } });
     expect(await s.jobs.listJobs({ keyHashes: [HASH] })).toEqual({
       ok: true,
       jobs: [
@@ -127,6 +131,13 @@ describe('listJobs over the verb', () => {
     });
     expect(s.verb).toHaveBeenCalledWith('gate.list', { prefixes: [HASH] });
     expect(s.ssh).not.toHaveBeenCalled();
+  });
+
+  it('in mode on, a listing without the truncated flag is unknown and read over ssh', async () => {
+    const s = setup('on', { ok: true, result: { entries: [] } });
+    const list = await s.measure(() => s.jobs.listJobs());
+    expect(list).toMatchObject({ value: { ok: true, jobs: [] }, fallbacks: 1 });
+    expect(s.ssh).toHaveBeenCalledTimes(1);
   });
 
   it('in mode on, a transport failure of read poll or listJobs falls back to ssh and counts one fallback', async () => {
@@ -217,10 +228,10 @@ describe('listJobs over the verb', () => {
   });
 
   it('in mode shadow, a differing verb state or listing counts one mismatch and ssh answers', async () => {
-    const differing = setup('shadow', { ok: true, result: { entries: [entry()] } });
+    const differing = setup('shadow', { ok: true, result: { entries: [entry()], truncated: false, skipped: 0 } });
     const a = await differing.measure(() => differing.jobs.listJobs());
     expect(a).toMatchObject({ value: { ok: true, jobs: [] }, mismatches: 1 });
-    const same = setup('shadow', { ok: true, result: { entries: [] } });
+    const same = setup('shadow', { ok: true, result: { entries: [], truncated: false, skipped: 0 } });
     expect(await same.measure(() => same.jobs.listJobs())).toMatchObject({ mismatches: 0 });
     const refused = setup('shadow', refusal('internal'));
     expect(await refused.measure(() => refused.jobs.listJobs())).toMatchObject({ mismatches: 1 });
