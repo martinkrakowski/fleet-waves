@@ -62,13 +62,12 @@ function readInput(input: unknown): { source: string | null; credentialId: strin
 }
 
 function live(entry: Entry | undefined, nowMs: number): Entry | undefined {
-  return entry !== undefined && nowMs >= entry.windowStart && nowMs - entry.windowStart < RUNNER_AUTH_WINDOW_MS
-    ? entry
-    : undefined;
+  // A clock that stepped backwards (nowMs < windowStart) keeps the entry live: a step back never unblocks a key.
+  return entry !== undefined && nowMs - entry.windowStart < RUNNER_AUTH_WINDOW_MS ? entry : undefined;
 }
 
 function retryAfter(entry: Entry, nowMs: number): number {
-  return Math.max(1, Math.ceil((entry.windowStart + RUNNER_AUTH_WINDOW_MS - nowMs) / 1000));
+  return Math.max(1, Math.ceil((entry.windowStart + RUNNER_AUTH_WINDOW_MS - Math.max(nowMs, entry.windowStart)) / 1000));
 }
 
 function blockedSeconds(map: Map<string, Entry>, key: string | null, nowMs: number): number {
@@ -138,7 +137,12 @@ export function getTrustedTlsProxies(): readonly string[] {
   return [...trustedProxies];
 }
 
-/** null clears the set; anything but a bounded dense array of plain address strings is refused unchanged. */
+/**
+ * Merge condition: trusted TLS proxy wiring (configureTrustedTlsProxies from operator config) must land
+ * before any /runner route is mounted. Until then no proxy is trusted: a remote listener refuses every
+ * non-TLS runner request and the rate-limit source is the peer address.
+ *
+ * null clears the set; anything but a bounded dense array of plain address strings is refused unchanged. */
 export function configureTrustedTlsProxies(
   addresses: unknown,
 ): { ok: true } | { ok: false; reason: "invalid-proxies" } {

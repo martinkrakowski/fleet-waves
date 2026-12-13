@@ -33,6 +33,22 @@ afterEach(() => {
   configureTrustedTlsProxies(null);
 });
 
+describe("failed-auth limiter clock", () => {
+  it("keeps a blocked key blocked when the clock steps backwards, with a bounded retry-after", () => {
+    const source = id();
+    for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES; i += 1) {
+      recordRunnerAuthFailure({ source, nowMs: 100_000 });
+    }
+    for (const back of [99_999, 50_000, 0, -5_000]) {
+      expect(checkRunnerAuthRateLimit({ source, nowMs: back })).toEqual({
+        allowed: false,
+        retryAfterSeconds: RUNNER_AUTH_WINDOW_MS / 1000,
+      });
+    }
+    expect(checkRunnerAuthRateLimit({ source, nowMs: 100_000 + RUNNER_AUTH_WINDOW_MS })).toEqual({ allowed: true });
+  });
+});
+
 describe("failed-auth limiter", () => {
   it("allows failures 1-10 to be recorded and blocks from the next check", () => {
     const source = id();
