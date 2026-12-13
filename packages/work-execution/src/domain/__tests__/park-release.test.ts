@@ -31,6 +31,8 @@ describe('parseParkReleaseConfig', () => {
       nowIso: null,
       dryRun: true,
       maxReleases: PARK_RELEASE_DEFAULT_MAX_RELEASES,
+      deadlineAtMs: null,
+      maxExamined: 256,
     });
     expect(PARK_RELEASE_DEFAULT_GRACE_MINUTES).toBe(30);
   });
@@ -42,6 +44,8 @@ describe('parseParkReleaseConfig', () => {
       nowIso: NOW,
       dryRun: false,
       maxReleases: 256,
+      deadlineAtMs: null,
+      maxExamined: 256,
     });
     expect(parseParkReleaseConfig({ dryRun: false, graceMinutes: 10_080 }, isProxy)).toMatchObject({ ok: true, graceMinutes: 10_080 });
     for (const graceMinutes of [0, -1, 1.5, 10_081, Number.NaN, Number.POSITIVE_INFINITY, '30', null]) {
@@ -49,6 +53,14 @@ describe('parseParkReleaseConfig', () => {
     }
     for (const maxReleases of [0, 257, 1.5, '8', null]) {
       expect(parseParkReleaseConfig({ dryRun: false, maxReleases }, isProxy)).toEqual(INVALID);
+    }
+    expect(parseParkReleaseConfig({ dryRun: false, deadlineAtMs: 1_800_000_000_000 }, isProxy)).toMatchObject({ ok: true, deadlineAtMs: 1_800_000_000_000 });
+    for (const deadlineAtMs of [0, -1, 1.5, '1', null, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(parseParkReleaseConfig({ dryRun: false, deadlineAtMs }, isProxy)).toEqual(INVALID);
+    }
+    expect(parseParkReleaseConfig({ dryRun: false, maxExamined: 4096 }, isProxy)).toMatchObject({ ok: true, maxExamined: 4096 });
+    for (const maxExamined of [0, 4097, 1.5, '8', null]) {
+      expect(parseParkReleaseConfig({ dryRun: false, maxExamined }, isProxy)).toEqual(INVALID);
     }
     for (const nowIso of ['yesterday', '2026-12-11', 12, null, '2026-12-11T12:00:00']) {
       expect(parseParkReleaseConfig({ dryRun: false, nowIso }, isProxy)).toEqual(INVALID);
