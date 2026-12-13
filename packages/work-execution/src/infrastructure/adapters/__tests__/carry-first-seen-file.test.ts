@@ -77,4 +77,13 @@ describe('CarryFirstSeenFileAdapter', () => {
     expect(await new CarryFirstSeenFileAdapter({ stateDir: dir, readOnly: true }).observe(key(), T1)).toEqual({ status: 'unavailable' });
     expect(await readdir(dir)).toEqual([]);
   });
+
+  it('a failed clear is not trusted later: a stale file is ignored and a fresh clock starts', async () => {
+    const dir = await stateDir();
+    const adapter = new CarryFirstSeenFileAdapter({ stateDir: dir, remove: async () => { throw new Error('denied'); } });
+    expect(await adapter.observe(key(), T1)).toEqual({ status: 'ok', firstSeenIso: T1 });
+    await adapter.clear({ repositoryDigest: DIGEST, pullRequest: 7 });
+    expect(await adapter.observe(key(), T3)).toEqual({ status: 'ok', firstSeenIso: T3 });
+    expect(await adapter.observe(key(), '2026-12-12T11:00:00.000Z')).toEqual({ status: 'ok', firstSeenIso: T3 });
+  });
 });

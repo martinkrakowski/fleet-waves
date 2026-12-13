@@ -31,6 +31,8 @@ export interface CarryFirstSeenFileAdapterOptions {
   /** Directory for file-backed persistence; in-memory only when omitted or blank. */
   readonly stateDir?: string;
   readonly readOnly?: boolean;
+  /** Test seam for the file removal behind `clear`; defaults to `fs.rm`. */
+  readonly remove?: (target: string) => Promise<void>;
 }
 
 function nameOf(digest: unknown, pullRequest: unknown): string | null {
@@ -41,6 +43,13 @@ function nameOf(digest: unknown, pullRequest: unknown): string | null {
 
 export class CarryFirstSeenFileAdapter implements CarryFirstSeenPort {
   private readonly memory = new Map<string, Stored>();
+  /**
+   * Per-process guard against a stale clock after a failed `clear`: `null`
+   * means the stored file is stale and must be ignored; a record is the fresh
+   * clock to use when the file could not be rewritten. Dropped once a fresh
+   * file is written.
+   */
+  private readonly overrides = new Map<string, Stored | null>();
   private readonly dir: string | null;
 
   constructor(private readonly options: CarryFirstSeenFileAdapterOptions = {}) {
@@ -67,11 +76,22 @@ export class CarryFirstSeenFileAdapter implements CarryFirstSeenPort {
       if (this.options.readOnly === true || !(await this.ensureDirectory(dir))) return { status: 'unavailable' };
       const target = path.join(dir, name);
       return await withFileLock(`${target}.lock`, async (): Promise<CarryFirstSeenResult> => {
-        const current = await this.load(target);
-        if (current === 'unreadable') return { status: 'unavailable' };
+        const override = this.overrides.get(name);
+        if (override !== undefined && override !== null && override.headOid === head) {
+          return { status: 'ok', firstSeenIso: override.firstSeenIso };
+        }
+        const loaded = await this.load(target);
+        if (loaded === 'unreadable') return { status: 'unavailable' };
+        // A failed clear left a file that must not be trusted: start afresh.
+        const current = override === undefined ? loaded : null;
         if (current !== null && current.headOid === head) return { status: 'ok', firstSeenIso: current.firstSeenIso };
         const next: Stored = { headOid: head, firstSeenIso: nowIso };
-        await writeBytesAtomically(target, Buffer.from(`${JSON.stringify(next)}\n`, 'utf8'));
+        try {
+          await writeBytesAtomically(target, Buffer.from(`${JSON.stringify(next)}\n`, 'utf8'));
+          this.overrides.delete(name);
+        } catch {
+          this.overrides.set(name, next);
+        }
         return { status: 'ok', firstSeenIso: nowIso };
       }, { timeoutMs: LOCK_MAX_WAIT_MS });
     } catch {
@@ -80,9 +100,9 @@ export class CarryFirstSeenFileAdapter implements CarryFirstSeenPort {
   }
 
   async clear(key: Pick<CarryFirstSeenKey, 'repositoryDigest' | 'pullRequest'>): Promise<void> {
+    const name = nameOf(key?.repositoryDigest, key?.pullRequest);
+    if (name === null || this.options.readOnly === true) return;
     try {
-      const name = nameOf(key?.repositoryDigest, key?.pullRequest);
-      if (name === null || this.options.readOnly === true) return;
       const dir = this.dir;
       if (dir === null) {
         this.memory.delete(name);
@@ -90,12 +110,16 @@ export class CarryFirstSeenFileAdapter implements CarryFirstSeenPort {
       }
       if (!(await this.isRealDirectory(dir))) return;
       const target = path.join(dir, name);
+      const remove = this.options.remove ?? ((file: string) => fs.rm(file, { force: true }));
       await withFileLock(`${target}.lock`, async () => {
         const current = await this.load(target);
-        if (current !== 'unreadable' && current !== null) await fs.rm(target, { force: true });
+        if (current !== 'unreadable' && current !== null) await remove(target);
       }, { timeoutMs: LOCK_MAX_WAIT_MS });
+      this.overrides.delete(name);
     } catch {
-      // best effort: a stale clock is replaced by the next head's own observation
+      // A failed clear must not leave a clock that is trusted later: this
+      // process ignores the stale file and starts the next wait afresh.
+      this.overrides.set(name, null);
     }
   }
 

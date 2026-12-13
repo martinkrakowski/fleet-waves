@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import * as path from 'node:path';
 import { types } from 'node:util';
 
 // F223B6: an adopted entry's carry fact in the merge pass. A conducted entry
@@ -239,12 +242,33 @@ describe('RunMergePassUseCase adopted carry wait clock (F223B10)', () => {
     expect(again).toEqual({ status: 'ok', firstSeenIso: at(10) });
   });
 
-  it('an unavailable store reads as unknown: the entry waits and never expires', async () => {
+  it('an unavailable or throwing store falls back to the enqueue-time clock: bounded, still waits then parks', async () => {
     const store: CarryFirstSeenPort = { async observe() { return { status: 'unavailable' }; }, async clear() { /* none */ } };
     const throwing: CarryFirstSeenPort = { async observe() { throw new Error('x'); }, async clear() { throw new Error('x'); } };
     for (const bound of [store, throwing]) {
-      const h = harness({ landAdoption: 'shadow', refuse: false, store: bound, enqueuedAtIso: new Date(Date.parse(NOW) - 600 * 60_000).toISOString() });
-      expect((await h.useCase.runMergePass(h.request)).entries.map((row) => row.reasonCode)).toEqual(['premerge-carry-unknown']);
+      const recent = harness({ landAdoption: 'shadow', refuse: false, store: bound, enqueuedAtIso: new Date(Date.parse(NOW) - 5 * 60_000).toISOString() });
+      expect((await recent.useCase.runMergePass(recent.request)).entries.map((row) => row.reasonCode)).toEqual(['premerge-carry-unknown']);
+      const old = harness({ landAdoption: 'shadow', refuse: false, store: bound, enqueuedAtIso: new Date(Date.parse(NOW) - 31 * 60_000).toISOString() });
+      expect((await old.useCase.runMergePass(old.request)).entries.map((row) => row.reasonCode)).toEqual(['would-park']);
+    }
+  });
+
+  it('a failed clear never leaves a stale clock: the next unknown starts a fresh wait with no immediate park', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'cfs-pass-'));
+    try {
+      const store = new CarryFirstSeenFileAdapter({ stateDir: dir, remove: async () => { throw new Error('denied'); } });
+      const first = harness({ landAdoption: 'shadow', refuse: false, store });
+      await first.useCase.runMergePass(first.request); // first seen at NOW
+      const known = harness({ landAdoption: 'shadow', clean: true, store, nowIso: at(10) });
+      await known.useCase.runMergePass(known.request); // known: clear fails
+      const again = harness({ landAdoption: 'shadow', refuse: false, store, nowIso: at(40) });
+      expect((await again.useCase.runMergePass(again.request)).entries.map((row) => row.reasonCode)).toEqual(['premerge-carry-unknown']);
+      const later = harness({ landAdoption: 'shadow', refuse: false, store, nowIso: at(69) });
+      expect((await later.useCase.runMergePass(later.request)).entries.map((row) => row.reasonCode)).toEqual(['premerge-carry-unknown']);
+      const expired = harness({ landAdoption: 'shadow', refuse: false, store, nowIso: at(71) });
+      expect((await expired.useCase.runMergePass(expired.request)).entries.map((row) => row.reasonCode)).toEqual(['would-park']);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 

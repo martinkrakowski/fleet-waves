@@ -121,7 +121,7 @@ export interface RunMergePassDependencies {
   /**
    * F223B10: the first time an adopted entry's carry was seen unknown for a head.
    * Bound, the evidence wait runs from that observation (an unavailable store
-   * never expires it); unbound, it runs from the entry's enqueue time as before.
+   * falls back to the enqueue time); unbound, it runs from the entry's enqueue time as before.
    */
   readonly carryFirstSeen?: CarryFirstSeenPort;
   /**
@@ -1332,35 +1332,46 @@ export class RunMergePassUseCase implements RunMergePassPort {
 
   /**
    * F223B10: the carry wait clock. From the first observation of an unknown
-   * carry for this head when the store is bound (an unavailable store gives no
-   * clock, so the entry waits and never expires); the enqueue time when it is
-   * not. A known fact clears the clock.
+   * carry for this head when the store is bound and answers; the enqueue time
+   * when it is not bound, cannot be derived for, is unavailable or throws (the
+   * wait stays bounded and still fails closed: wait, then park, never act). A
+   * known fact clears the clock.
    */
   private async carryWaitingSince(
     request: RunMergePassRequest,
     entry: MergeQueueEntryRecord,
     unknown: boolean,
   ): Promise<string | null> {
-    const store = this.deps.carryFirstSeen;
-    if (store === undefined) {
-      return unknown ? entry.enqueuedAtIso : null;
-    }
-    const digest = this.deps.adoptedCarry?.adoptionRepositoryDigest?.(request.repository);
-    if (typeof digest !== 'string') {
+    if (!unknown) {
+      await this.clearCarryClock(request, entry);
       return null;
     }
+    const store = this.deps.carryFirstSeen;
+    const digest = this.deps.adoptedCarry?.adoptionRepositoryDigest?.(request.repository);
+    if (store === undefined || typeof digest !== 'string') {
+      return entry.enqueuedAtIso;
+    }
     try {
-      if (!unknown) {
-        await store.clear({ repositoryDigest: digest, pullRequest: entry.pullRequest });
-        return null;
-      }
       const seen = await store.observe(
         { repositoryDigest: digest, pullRequest: entry.pullRequest, headOid: entry.headOid },
         this.deps.nowIso(),
       );
-      return seen.status === 'ok' ? seen.firstSeenIso : null;
+      return seen.status === 'ok' ? seen.firstSeenIso : entry.enqueuedAtIso;
     } catch {
-      return null;
+      return entry.enqueuedAtIso;
+    }
+  }
+
+  private async clearCarryClock(request: RunMergePassRequest, entry: MergeQueueEntryRecord): Promise<void> {
+    const store = this.deps.carryFirstSeen;
+    const digest = this.deps.adoptedCarry?.adoptionRepositoryDigest?.(request.repository);
+    if (store === undefined || typeof digest !== 'string') {
+      return;
+    }
+    try {
+      await store.clear({ repositoryDigest: digest, pullRequest: entry.pullRequest });
+    } catch {
+      // the store's own guard keeps a stale clock from being trusted
     }
   }
 
