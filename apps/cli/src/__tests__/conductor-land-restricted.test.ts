@@ -163,6 +163,30 @@ describe('restricted paths through the command', () => {
     expect(JSON.parse(result.text)).toEqual({ outcome: 'refused', reason: 'invalid-input', wrote: false });
   });
 
+  it('a symlink loop in the path is restricted-not-regular, and the land command still refuses', async (context) => {
+    const dir = tempDir();
+    try {
+      symlinkSync(join(dir, 'self'), join(dir, 'self'));
+      symlinkSync(join(dir, 'b'), join(dir, 'a'));
+      symlinkSync(join(dir, 'a'), join(dir, 'b'));
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== 'EPERM' && code !== 'ENOSYS' && code !== 'EACCES') throw error;
+      context.skip(); // a platform or account that cannot make symlinks
+      return;
+    }
+    putSpy.mockClear();
+    for (const file of [join(dir, 'self'), join(dir, 'a'), join(dir, 'a', 'list.txt')]) {
+      expect(await reasonOf(file)).toBe('restricted-not-regular');
+      const result = await run(file, ['src/a.ts']);
+      expect(result.code).toBe(1);
+      expect(JSON.parse(result.text)).toEqual({ outcome: 'refused', reason: 'invalid-input', wrote: false });
+      expect(putSpy).not.toHaveBeenCalled(); // refused with no write
+    }
+    // Any other failure to resolve the path stays an io error, and also refuses.
+    expect(await reasonOf(join(dir, 'missing.txt'))).toBe('restricted-io-error');
+  });
+
   it('a shadow adoption with an invalid entry refuses, writes nothing and prints no entry text', async () => {
     const policy = { outcome: 'known', policyRevision: 'r', daemon: {}, repositories: [{ owner: 'example', repo: 'example', landAdoption: 'shadow' }] };
     const file = fileWith('secret/ root\n');
