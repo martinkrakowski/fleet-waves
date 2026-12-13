@@ -9,12 +9,15 @@
  */
 
 import type { RunnerKind } from '../../../domain/execution-records.js';
+import type { ProjectHostScope } from '../../../domain/project-host-scope.js';
 import type { LaneRunAdmissionBlockers } from './LaneRunAdmissionPort.out-port.js';
 
 export interface LaneRunFirstReservationRequest {
   readonly attemptId: string;
   readonly workOrderId: string;
   readonly seatTool: RunnerKind;
+  /** The run's project; only a host that serves it may be offered to the reserve (CB2b). */
+  readonly project: ProjectHostScope;
   readonly nowIso: string;
 }
 
@@ -39,11 +42,20 @@ export type LaneRunFirstReservationResult =
       readonly reason:
         | 'no-host'
         | 'no-review-route'
+        | 'no-project-host'
         | 'reserve-refused'
         | 'reservation-incomplete';
+      /** Names the project and the installation field to declare (set with `no-project-host`). */
+      readonly detail?: string;
     };
 
 /** The first attempt of a new run: global cap and owned-file overlap, then the reserve chooses host and worktree path (K7-D7). */
 export interface LaneRunStartCapacityPort {
   reserveFirst(request: LaneRunFirstReservationRequest): Promise<LaneRunFirstReservationResult>;
+  /**
+   * CB2b: whether the named host may run the project's lanes. A start that
+   * finds a reservation already held (a retry, or one made before the host
+   * rule existed) asks before it reuses it.
+   */
+  hostServesProject(hostName: string, project: ProjectHostScope): { readonly serves: true } | { readonly serves: false; readonly detail: string };
 }

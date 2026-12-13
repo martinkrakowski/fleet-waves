@@ -87,6 +87,7 @@ function start(answer: unknown, guard: ((value: unknown) => boolean) | null = ty
   const executionJournal = new ExecutionJournalAdapter();
   const runStore = new LaneRunRepositoryAdapter();
   const capacity: LaneRunStartCapacityPort = {
+    hostServesProject: () => ({ serves: true }),
     reserveFirst: async () => answer as Awaited<ReturnType<LaneRunStartCapacityPort['reserveFirst']>>,
   };
   const prepareBrief = {

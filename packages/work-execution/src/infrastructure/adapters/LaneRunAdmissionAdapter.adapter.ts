@@ -26,6 +26,9 @@ import { LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunStat
 import type { LaneRunStateValue } from '../../domain/value-objects/LaneRunState.vo.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
 import { laneRunOwnedPathsOverlap } from '../../domain/lane-run-packages.js';
+import { hostServesProject, isSoleOpencodeHost, noProjectHostDetail } from '../../domain/project-host-scope.js';
+import type { ProjectHostScope } from '../../domain/project-host-scope.js';
+import { isPlatformRepository } from '../../domain/ci-gate-parity.js';
 import type { ForgeReadPort } from '../../application/ports/out/ForgeReadPort.out-port.js';
 import type {
   LaneRunAdmissionBlockers,
@@ -130,12 +133,25 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     if (candidateHosts.length === 0) {
       return { outcome: 'refused', reason: 'no-host' };
     }
+    // CB2b: only a host that serves the run's project is a candidate, so a
+    // project's lane never runs on a server that cannot see its clone. No
+    // such host is a typed refusal, never a fallback to another host.
+    const projectHosts = candidateHosts.filter((host) =>
+      hostServesProject(host, request.project, isSoleOpencodeHost(candidateHosts)),
+    );
+    if (projectHosts.length === 0) {
+      return {
+        outcome: 'refused',
+        reason: 'no-project-host',
+        detail: noProjectHostDetail(request.project.projectId),
+      };
+    }
     // KF-14b: a host whose remote review route cannot be built (an ssh host
     // declaring no `runner.authFile`) is never offered to the reserve — a run
     // must never get far enough to park `review-seat-unavailable` at
     // brief-check. The original list was non-empty, so this refusal is
     // distinguishable from `no-host`.
-    const routableHosts = candidateHosts.filter((host) => host.reviewRoute !== 'no-auth-file');
+    const routableHosts = projectHosts.filter((host) => host.reviewRoute !== 'no-auth-file');
     if (routableHosts.length === 0) {
       return { outcome: 'refused', reason: 'no-review-route' };
     }
@@ -196,6 +212,43 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     return this.firstReservationResultOf(reserved, request);
   }
 
+  hostServesProject(
+    hostName: string,
+    project: ProjectHostScope,
+  ): { readonly serves: true } | { readonly serves: false; readonly detail: string } {
+    const all = this.options.candidateHosts ?? [];
+    const host = all.find((candidate) => candidate.name === hostName);
+    if (host !== undefined && hostServesProject(host, project, isSoleOpencodeHost(all))) {
+      return { serves: true };
+    }
+    return { serves: false, detail: noProjectHostDetail(project.projectId) };
+  }
+
+  /**
+   * CB2b: the project scope of a run's work order, read from the profile. A
+   * work order or profile that cannot be read is no scope, which no host
+   * serves (fail closed).
+   */
+  private async projectScopeOfWorkOrder(workOrderId: string): Promise<ProjectHostScope | null> {
+    const readProfile = this.options.profileRead;
+    if (readProfile === undefined) {
+      return null;
+    }
+    const workOrder = await this.options.workOrderRepo.findWorkOrderById(workOrderId);
+    if (workOrder === null || workOrder === undefined) {
+      return null;
+    }
+    const profile = await readProfile.readProjectProfile(workOrder.projectId);
+    if (profile === null) {
+      return null;
+    }
+    return {
+      projectId: workOrder.projectId,
+      platform: isPlatformRepository(profile.repository),
+      cloneHosts: Object.keys(profile.clones),
+    };
+  }
+
   async admit(request: LaneRunAdmissionRequest): Promise<LaneRunAdmissionResult> {
     const serialize = this.options.admissionSerializer;
     if (serialize === undefined) {
@@ -227,6 +280,14 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     const candidate = candidateHosts.find((host) => host.name === pinnedHost);
     if (candidate === undefined) {
       return { outcome: 'refused', reason: 'run-host-unknown' };
+    }
+    // CB2b: a run already pinned to a host that does not serve its project
+    // (started before the host rule, or the declaration was removed) never
+    // dispatches another attempt there. Refused, not parked as a wait.
+    const projectScope = await this.projectScopeOfWorkOrder(request.workOrderId);
+    if (!hostServesProject(candidate, projectScope, isSoleOpencodeHost(candidateHosts))) {
+      const projectId = projectScope?.projectId ?? 'unknown';
+      return { outcome: 'refused', reason: `no-project-host: ${noProjectHostDetail(projectId)}` };
     }
     if (candidate.kind !== request.seatTool) {
       // A seat of another tool cannot run in this host's worktree; K5's fix
