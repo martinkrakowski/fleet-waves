@@ -107,7 +107,7 @@ These values belong to the operator's installation, never to this repository.
 | `FLEET_API_ALLOWED_ORIGINS` | Origins the API accepts. |
 | `FLEET_API_ALLOW_REMOTE` | `1` lets the API listen on a non-loopback host. |
 | Owner key | The key that verifies signed decisions is pinned as `owner.publicKey` in the installation file (see the cutover runbook). `FLEET_OWNER_PUBLIC_KEY` is never an authority: when it is set it must equal the pinned key or the composition refuses. |
-| `FLEET_LAND_RECEIPT_DIR` | Absolute path of a real (non-symlink) directory holding the premerge receipt files `receipt-<pr>`, read once by `conductor land adopt`. One directory per repository: the file name carries no repository scope, so the command answers unavailable when the installation names more than one repository. |
+| `FLEET_LAND_RECEIPT_DIR` | Absolute path of a real (non-symlink) directory holding the premerge receipt files `receipt-<pr>`, read once by `conductor land adopt`. One directory per repository: the file name carries no repository scope, so the command answers unavailable when the installation names more than one repository. A receipt may carry one optional line `Family: <family>` (lowercase letters, nothing else on the line); it counts only when the family is one the installation's seats yield through the model-family rule. Absent, repeated, malformed or unknown, the family is unset and a Tier 2 landing is refused. |
 | `OCM_HOST` | SSH target `bin/ocm-run` uses for its tunnel to the lane server. |
 | `FLEET_OCM_RUN_BIN`, `FLEET_USAGE_NODE_BIN` | Overrides for the runner binary and for the node binary that reads usage on the runner host. |
 | `AGY_BIN` | The agy binary `bin/agy-run` runs, set on the lane host. |

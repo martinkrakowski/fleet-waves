@@ -87,6 +87,12 @@ runner environment allowlist to smuggle a setting through.
   models (an empty list skips the step, since nothing could be checked), a missing setting skips the step with a fixed code, and the token file is read per send and is
   never placed on a command line.
 
+- `FLEET_LAND_RECEIPT_DIR` — absolute real directory (no symlink on any path component, no
+  trailing slash) holding the premerge receipt files `receipt-<pr>`, each with an exact `Head:`
+  line and an optional `Family:` line. One directory per repository.
+- `FLEET_LAND_RESTRICTED_PATHS_FILE` — operator file outside tracked content, one repo-relative
+  path root per line, `#` comments; read once without following links, and any doubt refuses.
+
 - `FLEET_API_URL` — the server-side base URL for `@fleet/api`. The web client
   prefers it, falls back to `NEXT_PUBLIC_FLEET_API_URL`, and falls back again to
   the fixture set when neither is configured.
