@@ -17,6 +17,7 @@ import type { IsProxy } from '@fleet/shared';
 import {
   AdoptLandingUseCase,
   LAND_OWNER_OK_FLAGS,
+  GhLandPullRequestMetaReadAdapter,
   LandAdoptionFileRepositoryAdapter,
   isZonedIsoDateTime,
   type AdoptLandingDeps,
@@ -29,15 +30,12 @@ import {
 
 import type { FleetCliRuntime } from './composition.js';
 import { CONDUCTOR_HELP, type ConductorCliOptions } from './conductor.js';
+import { runGhSubprocess } from './composition.js';
 import { forgeRepositoryOf } from './conductor-premerge-carry.js';
 import { landCompareCommand, type LandCompareDeps } from './conductor-land-compare.js';
-import {
-  landRepositoryDigest,
-  unavailableLandCarry,
-  unavailableLandMeta,
-  unavailableLandReceipt,
-  unboundRestrictedPaths,
-} from './conductor-land-ports.js';
+import { landRepositoryDigest, unavailableLandCarry, unboundRestrictedPaths } from './conductor-land-ports.js';
+import { createLandReceiptHeadPort } from './conductor-land-receipt.js';
+import { GH_BINARY_CANDIDATES } from './gh-binary.js';
 import type { CliIo } from './index.js';
 
 const LAND_USAGE = `Usage: fleet-v2 conductor land adopt --pr <n> --tier <0|1|2> --adopter <id> (--dry-run | --shadow) [--owner-ok <flag,reference,iso>...]
@@ -72,6 +70,10 @@ export interface LandCommandDeps {
   readonly isProxy?: IsProxy;
   /** Seams of `land compare`. */
   readonly compare?: LandCompareDeps;
+  /** The environment the receipt directory is read from, once; production passes `process.env`. */
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  /** Test seam for the read-only `gh` runner the meta binding uses; production runs the reviewed subprocess. */
+  readonly runGh?: (args: readonly string[], timeoutMs?: number) => ReturnType<typeof runGhSubprocess>;
 }
 
 function usageError(io: CliIo, message: string): null {
@@ -210,7 +212,17 @@ async function readLandAdoptionMode(
   }
 }
 
-/** `fleet-v2 conductor land <subcommand>`: `adopt` and the read-only `compare`. */
+/** Whether the merge policy names exactly one repository; unreadable or several is false. */
+async function installationHasOneRepository(runtime: FleetCliRuntime): Promise<boolean> {
+  try {
+    const answer = await runtime.daemon.mergePolicy.readMergePolicy();
+    return answer.outcome === 'known' && answer.repositories.length === 1;
+  } catch {
+    return false;
+  }
+}
+
+/** `fleet-v2 conductor land <subcommand>`: only x. */
 export async function landCommand(
   argv: readonly string[],
   io: CliIo,
@@ -253,9 +265,18 @@ export async function landCommand(
     isProxy,
     readOnly: flags.mode === 'dry-run',
   });
+  const env = deps.env ?? process.env;
   const useCase = new AdoptLandingUseCase({
-    meta: deps.meta ?? unavailableLandMeta,
-    receipt: deps.receipt ?? unavailableLandReceipt,
+    meta: deps.meta ?? new GhLandPullRequestMetaReadAdapter({
+      owner: repository.owner,
+      repo: repository.repo,
+      isProxy,
+      runGh: deps.runGh ?? ((args, ghTimeoutMs) => runGhSubprocess(args, GH_BINARY_CANDIDATES, undefined, ghTimeoutMs)),
+    }),
+    receipt: deps.receipt ?? createLandReceiptHeadPort({
+      dir: env['FLEET_LAND_RECEIPT_DIR'],
+      singleRepository: await installationHasOneRepository(runtime),
+    }),
     carry: deps.carry ?? unavailableLandCarry,
     halt: runtime.conductor.halt,
     killallTrainPause: runtime.daemon.killallTrainPause,

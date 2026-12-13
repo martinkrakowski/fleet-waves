@@ -311,15 +311,15 @@ describe('withFileLock', () => {
   it('refuses takeover with FileLockTimeoutError when lock file is unreadable', async () => {
     const raw = lockRecord();
     const lockPath = await plantLock(raw);
-    const realReadFile = fs.readFile.bind(fs);
-    const readFile = vi.spyOn(fs, 'readFile').mockImplementation((async (
-      ...args: Parameters<typeof fs.readFile>
+    const realOpen = fs.open.bind(fs);
+    const readFile = vi.spyOn(fs, 'open').mockImplementation((async (
+      ...args: Parameters<typeof fs.open>
     ) => {
-      if (args[0] === lockPath) {
+      if (args[0] === lockPath && typeof args[1] === 'number') {
         throw Object.assign(new Error('denied'), { code: 'EACCES' });
       }
-      return realReadFile(...args);
-    }) as typeof fs.readFile);
+      return realOpen(...args);
+    }) as typeof fs.open);
     try {
       await expect(
         withFileLock(lockPath, () => undefined, { ...probes, timeoutMs: 60 }),

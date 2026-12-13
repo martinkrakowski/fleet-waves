@@ -1,11 +1,10 @@
 /**
- * The production bindings of the three read-only landing fact ports used by
- * `conductor land adopt`. No source for them exists on main yet: the forge read
- * returns no labels, draft flag or fork flag; no premerge-receipt reader exists;
- * and the reviewed head and intermediate heads are not recorded anywhere a
- * command can read for a bare pull request number. Each port therefore answers
- * `unavailable`, which the use case maps to an unknown fact and a refusal.
- * Real bindings are a later slice (B4b). Nothing here reads or writes anything.
+ * Stub bindings of the landing fact ports. The meta and receipt-head ports have
+ * real read-only bindings (GhLandPullRequestMetaRead, conductor-land-receipt.ts);
+ * the carry port and the restricted-path reader still have no source on main, so
+ * they answer `unavailable` or reject, which the use case maps to an unknown
+ * fact and a refusal. The unavailable constants stay exported as test doubles.
+ * Nothing here reads or writes anything.
  */
 
 import { createHash } from 'node:crypto';

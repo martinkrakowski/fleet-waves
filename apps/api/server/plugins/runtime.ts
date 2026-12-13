@@ -7,6 +7,7 @@
 import { loadInstallation } from "@fleet/installation";
 
 import { listenHostRefusal } from "../wiring/listen-host";
+import { configureRunnerFromEnv } from "../wiring/runner/runner-operator-config";
 import { configureFleetApiRuntime } from "../wiring/runtime";
 import { bootstrapSetupModeFromEnv } from "../wiring/setup-mode";
 import { configureSessionExchange } from "../wiring/session-exchange";
@@ -60,6 +61,25 @@ const definePlugin =
     ? defineNitroPlugin
     : <T>(plugin: T) => plugin;
 
+/**
+ * Normal-mode startup order: the listen-host check, then the runner operator configuration, then the
+ * runtime bootstrap. The first refusal wins and later steps do not run.
+ */
+export function startFleetApi(
+  env: NodeJS.ProcessEnv = process.env,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  const refusal = listenHostRefusal(env);
+  if (refusal !== null) {
+    return { ok: false, reason: refusal };
+  }
+  const runner = configureRunnerFromEnv(env as Record<string, string | undefined>);
+  if (!runner.ok) {
+    return { ok: false, reason: runner.reason };
+  }
+  bootstrapFleetApiFromEnv(env);
+  return { ok: true };
+}
+
 export default definePlugin(() => {
   if (process.env.FLEET_SETUP_MODE?.trim() === "1") {
     // Setup mode never configures the normal runtime: only the `/setup`
@@ -71,10 +91,9 @@ export default definePlugin(() => {
     }
     return;
   }
-  const refusal = listenHostRefusal(process.env);
-  if (refusal !== null) {
-    process.stderr.write(`fleet-api: refusing to start: ${refusal}\n`);
+  const started = startFleetApi(process.env);
+  if (!started.ok) {
+    process.stderr.write(`fleet-api: refusing to start: ${started.reason}\n`);
     process.exit(1);
   }
-  bootstrapFleetApiFromEnv(process.env);
 });

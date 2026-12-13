@@ -69,12 +69,12 @@ function holey(items: unknown[], index: number): unknown[] {
 }
 
 describe('verb registry', () => {
-  it('registers the four reading verbs as read and gate.start as write', () => {
+  it('registers the four reading verbs as read and gate.start and lane.dispatch as write', () => {
     expect([...VERB_REGISTRY.keys()].sort()).toEqual([...VERB_NAMES].sort());
     for (const name of VERB_NAMES) {
       const definition = lookupVerb(name);
       expect(definition?.name).toBe(name);
-      expect(definition?.verbClass).toBe(name === 'gate.start' ? 'write' : 'read');
+      expect(definition?.verbClass).toBe(name === 'gate.start' || name === 'lane.dispatch' ? 'write' : 'read');
       expect(typeof definition?.decodeArgs).toBe('function');
       expect(typeof definition?.decodeResult).toBe('function');
     }
@@ -235,7 +235,7 @@ describe('gate.list', () => {
     expect(decodeGateListArgs({ prefixes: [JOB, 'b'.repeat(24)] }).ok).toBe(true);
     expect(decodeGateListArgs({ prefixes: [] }).ok).toBe(true);
     const entries = GATE_LIST_STATES.map((state) => ({ ...listEntry(), state }));
-    expect(decodeGateListResult({ entries })).toEqual({ ok: true, value: { entries } });
+    expect(decodeGateListResult({ entries, truncated: false, skipped: 0 })).toEqual({ ok: true, value: { entries, truncated: false, skipped: 0 } });
     expect(decodeGateListResult({ entries: [{ ...listEntry(), runId: null }] }).ok).toBe(true);
   });
 
