@@ -690,7 +690,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
       const closed = await this.closeOpenShadowIntents(
         request,
         current,
-        this.shadowIntentExemptions(decision),
+        this.shadowIntentExemptions(decision, current, request),
       );
       if (closed !== null) {
         return closed;
@@ -716,7 +716,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
         const closed = await this.closeOpenShadowIntents(
           request,
           current,
-          this.shadowIntentExemptions(decision),
+          this.shadowIntentExemptions(decision, current, request),
         );
         if (closed !== null) {
           return closed;
@@ -787,9 +787,26 @@ export class RunMergePassUseCase implements RunMergePassPort {
    * settles `merge-pr` inside `actOnShadowAlreadyMerged`; closing it here would
    * stamp `shadow-intent-closed` before retro eligibility is evaluated.
    */
-  private shadowIntentExemptions(decision: MergeStepDecision): string | ReadonlySet<string> | null {
+  private shadowIntentExemptions(
+    decision: MergeStepDecision,
+    entry?: MergeQueueEntryRecord,
+    request?: RunMergePassRequest,
+  ): string | ReadonlySet<string> | null {
     if (decision.kind === 'wait' && decision.reason === 'already-merged') {
       return ALREADY_MERGED_CLOSE_EXEMPTIONS;
+    }
+    // An adopted entry's premerge park is journalled as `would-park` by recordPark with the closed refusal
+    // code: an open `would-park` intent from an interrupted pass is completed there, never closed here.
+    if (
+      entry !== undefined &&
+      request !== undefined &&
+      decision.kind === 'park' &&
+      decision.reason === 'premerge' &&
+      entry.runId === null &&
+      this.adoptedEntryIds.has(entry.entryId) &&
+      (request.policy.landAdoption === 'shadow' || request.policy.landAdoption === 'live')
+    ) {
+      return 'would-park';
     }
     return this.actingShadowAction(decision);
   }
