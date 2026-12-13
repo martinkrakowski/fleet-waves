@@ -22,6 +22,8 @@ export interface WorkOrderHoldFacts {
   readonly nonTerminalRunIds: readonly string[];
   /** Runs naming the work order (except `exceptRunId`) in journal state `merged`. */
   readonly mergedRunIds: readonly string[];
+  /** The subset of `nonTerminalRunIds` whose journal state is `parked`. */
+  readonly parkedRunIds: readonly string[];
 }
 
 const byCodeUnit = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
@@ -44,6 +46,7 @@ export async function workOrderHoldFacts(deps: WorkOrderHoldFactsDeps,
     .sort(byCodeUnit);
   const nonTerminalRunIds: string[] = [];
   const mergedRunIds: string[] = [];
+  const parkedRunIds: string[] = [];
   const runs = (await deps.runRepo.list()).filter(
     (run) => run.workOrderId === workOrderId && run.runId !== exceptRunId,
   );
@@ -61,10 +64,14 @@ export async function workOrderHoldFacts(deps: WorkOrderHoldFactsDeps,
       continue;
     }
     nonTerminalRunIds.push(run.runId);
+    if (state === 'parked') {
+      parkedRunIds.push(run.runId);
+    }
   }
   return {
     heldAttemptIds,
     nonTerminalRunIds: nonTerminalRunIds.sort(byCodeUnit),
     mergedRunIds: mergedRunIds.sort(byCodeUnit),
+    parkedRunIds: parkedRunIds.sort(byCodeUnit),
   };
 }

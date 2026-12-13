@@ -53,6 +53,13 @@ export interface PullTransportOptions {
 
 const NEWLINE = 0x0a;
 const MAX_REMEMBERED_JOBS = 1024;
+// These two patterns mirror the runner guard in apps/api (`runner-credentials.ts`: RUNNER_ID_PATTERN and
+// RUNNER_TOKEN_PATTERN) and its path layout (`RUNNER_PULL_PATH`, `jobIdOfRunnerPath`). hostd cannot import
+// the guard, so they are duplicated; the guard's side pins the same vectors.
+export const RUNNER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+export const RUNNER_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
+const BEARER_PREFIX = 'Bearer ';
+const PULL_PATH = '/runner/v1/leases';
 const LOOPBACK_IPV4 = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 const SERVER_NEVER_SENDS: ReadonlySet<string> = new Set(['lease.renew', 'log.chunk', 'artifact']);
 
@@ -71,6 +78,8 @@ export function assertSafeBaseUrl(url: string): URL {
     throw new TypeError('unsafe runner url');
   }
   if (parsed.username !== '' || parsed.password !== '' || parsed.hash !== '') throw new TypeError('unsafe runner url');
+  // The guard matches only from `/runner`, so a base with a path or query could never reach it.
+  if (parsed.pathname !== '/' || parsed.search !== '') throw new TypeError('unsafe runner url');
   if (parsed.protocol === 'https:') return parsed;
   if (parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname)) return parsed;
   throw new TypeError('unsafe runner url');
@@ -87,22 +96,34 @@ function asResponse(value: unknown): HttpResponse {
   return { status, body };
 }
 
-/** Reads the headers once; any refusal from the port, or a malformed value, is the fixed code `auth-failed`. */
+/**
+ * Reads the headers once. The port must answer exactly one `authorization` header (any case); it is
+ * emitted lowercase and alone. A job credential must equal `Bearer <that job's token>` and a pull
+ * credential must be `Bearer <token>` in the guard's token shape. Anything else, or a throw, is the
+ * fixed code `auth-failed`, so the pull credential can never be sent on a job path.
+ */
 async function readCredentialHeaders(auth: RunnerAuth, use: CredentialUse): Promise<Record<string, string>> {
   try {
     const source: unknown = await auth.credentialHeaders(use);
     if (typeof source !== 'object' || source === null || Array.isArray(source)) throw new Error('auth-failed');
-    const entries: [string, string][] = [];
-    for (const [name, value] of Object.entries(source)) {
-      if (typeof value !== 'string' || value.length === 0) throw new Error('auth-failed');
-      entries.push([name, value]);
-    }
-    return Object.fromEntries(entries);
+    const entries = Object.entries(source);
+    const [entry] = entries;
+    if (entries.length !== 1 || entry === undefined) throw new Error('auth-failed');
+    const [name, value] = entry;
+    if (name.toLowerCase() !== 'authorization' || typeof value !== 'string') throw new Error('auth-failed');
+    const valid =
+      use.kind === 'job'
+        ? value === `${BEARER_PREFIX}${use.jobToken}`
+        : value.startsWith(BEARER_PREFIX) && RUNNER_TOKEN_PATTERN.test(value.slice(BEARER_PREFIX.length));
+    if (!valid) throw new Error('auth-failed');
+    return { authorization: value };
   } catch {
     throw new Error('auth-failed');
   }
 }
 
+/** Queue slots kept free of log chunks: the outcome artifact and one lease renewal (job-loop `MIN_TRANSPORT_QUEUE`). */
+const LOG_QUEUE_RESERVE = 2;
 const DEFAULT_MAX_RESPONSE_FRAMES = 64;
 const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_CLOSE_DRAIN_MS = 5_000;
@@ -140,15 +161,18 @@ interface QueuedFrame {
  */
 export function createPullTransport(options: PullTransportOptions): HostdTransport {
   const parsed = assertSafeBaseUrl(options.baseUrl);
-  const root = `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
-  const pullUrl = `${root}/v1/runner/pull`;
-  const framesUrl = `${root}/v1/runner/frames`;
+  const root = parsed.origin;
+  const pullUrl = `${root}${PULL_PATH}`;
+  // The job id is inserted verbatim, never percent-encoded: the guard refuses `%`.
+  const framesUrl = (jobId: string): string => `${root}/runner/v1/jobs/${jobId}/frames`;
   const pullBody = new TextEncoder().encode(JSON.stringify({ v: 1, verbs: [...options.verbs] }));
   const tokens = new Map<string, string>();
   const queue: QueuedFrame[] = [];
   let closing = false;
   let closed = false;
   let failed = false;
+  // Set only when a frame post was refused or failed; a failed pull does not set it.
+  let postFailed = false;
   let pumping = false;
   let pumpDone: Promise<void> | undefined;
   let closeDrain: Promise<void> | undefined;
@@ -206,15 +230,19 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
         const item = queue[0];
         if (item === undefined) break;
         const token = typeof item.jobId === 'string' ? tokens.get(item.jobId) : undefined;
-        if (token === undefined) throw new Error('auth-failed');
+        // A token the guard would refuse is failed here, before the port is asked and before any request.
+        if (token === undefined || !RUNNER_TOKEN_PATTERN.test(token) || typeof item.jobId !== 'string') {
+          throw new Error('auth-failed');
+        }
         const headers = await readCredentialHeaders(options.auth, { kind: 'job', jobToken: token });
         if (closed) throw new Error('transport-closed');
-        const response = await exchange('post', framesUrl, { ...headers, 'content-type': 'application/x-ndjson' }, item.body);
+        const response = await exchange('post', framesUrl(item.jobId), { ...headers, 'content-type': 'application/x-ndjson' }, item.body);
         if (response.status !== 200 && response.status !== 204) throw statusError(response.status);
         queue.shift();
       }
     } catch {
       failed = true;
+      postFailed = true;
       queue.length = 0;
     } finally {
       pumping = false;
@@ -255,9 +283,22 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
         throw error;
       }
     },
+    failed() {
+      return postFailed;
+    },
+    headroom() {
+      return Math.max(0, options.maxQueued - queue.length);
+    },
     send(frame) {
       assertUsable();
+      const jobId = frame['jobId'];
+      if (typeof jobId !== 'string' || !RUNNER_ID_PATTERN.test(jobId)) throw new Error('bad-frame');
       if (queue.length >= options.maxQueued) throw new Error('queue-full');
+      // Diagnostics yield to results: a log chunk is refused once occupancy reaches `maxQueued - LOG_QUEUE_RESERVE`,
+      // so a job's outcome and a lease renewal always find room.
+      if (frame['type'] === 'log.chunk' && queue.length >= options.maxQueued - LOG_QUEUE_RESERVE) {
+        throw new Error('queue-full');
+      }
       queue.push({ jobId: frame['jobId'], body: encodeFrame(frame) });
       if (!pumping) pumpDone = pump();
     },

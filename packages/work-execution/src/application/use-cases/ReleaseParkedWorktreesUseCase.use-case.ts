@@ -40,6 +40,7 @@ import type { LaneRunRecord } from '../../domain/lane-run-records.js';
 import {
   checkParkReleaseGrace,
   formatWorktreeReleasedDetail,
+  isProtectedParkBranchName,
   parkReleaseBranchFor,
   parseParkReleaseConfig,
 } from '../../domain/park-release.js';
@@ -53,44 +54,21 @@ import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.o
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
+import type { ParkedWorktreeRemotePort } from '../ports/out/ParkedWorktreeRemotePort.out-port.js';
 import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type { WorkspacePort } from '../ports/out/WorkspacePort.out-port.js';
 import { conductedRunnerOf } from './advance-lane-run/conducted-host.js';
 import { PARK_PATCH_SUFFIX } from './advance-lane-run/park-preserve.js';
 
-/**
- * The remote side of the release: push one commit to the run branch and read
- * the remote branch back. Optional methods: an adapter without them makes
- * every release refuse `not-configured`.
- */
-export interface ParkedWorktreeRemotePort {
-  /** Push `headSha` to `refs/heads/<branchName>`; a fast-forward or no-op only, never a force. */
-  pushBranch?(request: {
-    readonly repositoryRoot: string;
-    readonly worktreePath: string;
-    readonly headSha: string;
-    readonly branchName: string;
-    readonly recordedHost: AttemptRunnerRecord;
-  }): Promise<
-    | { readonly outcome: 'pushed' }
-    | { readonly outcome: 'refused'; readonly reason: string }
-    | { readonly outcome: 'unknown'; readonly reason: string }
-  >;
-  /** `git ls-remote origin refs/heads/<branchName>`: the remote head, or null when the branch is absent. */
-  readRemoteBranchHead?(request: {
-    readonly repositoryRoot: string;
-    readonly branchName: string;
-    readonly recordedHost: AttemptRunnerRecord;
-  }): Promise<
-    | { readonly outcome: 'read'; readonly headSha: string | null }
-    | { readonly outcome: 'unknown'; readonly reason: string }
-  >;
-}
+export type { ParkedWorktreeRemotePort };
 
 export type ParkReleaseWorkspace = Required<Pick<WorkspacePort, 'inspectWorktreeForRemoval' | 'removeWorktree'>> &
   Partial<
-    Pick<WorkspacePort, 'archiveWorktreeHead' | 'preserveWorktreeEdits' | 'verifySavedPatch' | 'resetWorktreeToHead'>
+    Pick<
+      WorkspacePort,
+      'archiveWorktreeHead' | 'preserveWorktreeEdits' | 'verifySavedPatch' | 'verifySavedPatchExact' | 'resetWorktreeToHead'
+    >
   >;
 
 export interface ReleaseParkedWorktreesDependencies {
@@ -109,11 +87,27 @@ export interface ReleaseParkedWorktreesDependencies {
   readonly storeCallTimeoutMs?: number;
 }
 
+/**
+ * One refused run. `journal-failed` is the one refusal that happens AFTER the
+ * worktree was removed, so it names the pushed branch and the saved patch (null
+ * when the tree was clean): the operator needs them to recover.
+ */
+export interface ReleaseRefusal {
+  readonly runId: string;
+  readonly reason: WorktreeReleaseRefusalReason;
+  readonly branchName?: string;
+  readonly patchPath?: string | null;
+}
+
 export interface ReleaseParkedWorktreesRequest {
   readonly dryRun: boolean;
   readonly graceMinutes?: number;
   readonly nowIso?: string;
   readonly maxReleases?: number;
+  /** Epoch milliseconds: no further run is started once it has passed (a run already begun finishes). */
+  readonly deadlineAtMs?: number;
+  /** Most parked runs examined in one call, released, refused or skipped alike (default 256). */
+  readonly maxExamined?: number;
 }
 
 export type ReleaseParkedWorktreesResult =
@@ -121,8 +115,14 @@ export type ReleaseParkedWorktreesResult =
       readonly outcome: 'completed';
       readonly dryRun: boolean;
       readonly released: readonly WorktreeReleasedFact[];
-      readonly refused: readonly { readonly runId: string; readonly reason: WorktreeReleaseRefusalReason }[];
+      readonly refused: readonly ReleaseRefusal[];
       readonly skipped: readonly { readonly runId: string; readonly reason: WorktreeReleaseSkipReason }[];
+      /** True when the deadline stopped the sweep before every parked run was looked at. */
+      readonly stoppedAtDeadline?: true;
+      /** True when `requestStop` ended the sweep before every parked run was looked at. */
+      readonly stopped?: true;
+      /** True when `maxExamined` ended the sweep before every parked run was looked at. */
+      readonly cappedAtExamined?: true;
     }
   | { readonly outcome: 'refused'; readonly reason: 'invalid-input' }
   | { readonly outcome: 'unknown'; readonly reason: 'store-unreadable' };
@@ -140,7 +140,7 @@ const ARCHIVE_REF_APPROVAL = 'archive-ref';
 
 type Verdict =
   | { readonly kind: 'released'; readonly fact: WorktreeReleasedFact }
-  | { readonly kind: 'refused'; readonly reason: WorktreeReleaseRefusalReason }
+  | { readonly kind: 'refused'; readonly reason: WorktreeReleaseRefusalReason; readonly branchName?: string; readonly patchPath?: string | null }
   | { readonly kind: 'skipped'; readonly reason: WorktreeReleaseSkipReason };
 
 const refuse = (reason: WorktreeReleaseRefusalReason): Verdict => ({ kind: 'refused', reason });
@@ -168,18 +168,58 @@ interface RunContext {
   readonly clonePath: string;
   readonly worktreeRoot: string;
   readonly branchName: string;
+  readonly projectId: string;
+  readonly defaultBranch: string | null;
   readonly parkedAtIso: string;
   readonly nowIso: string;
 }
 
 export class ReleaseParkedWorktreesUseCase {
+  private stopRequested = false;
+  private running = 0;
+  private idleWaiters: (() => void)[] = [];
+
   constructor(private readonly deps: ReleaseParkedWorktreesDependencies) {}
 
+  /**
+   * Ask the sweep to stop: no further run is started, and a run not yet past its last non-destructive step
+   * (before the patch is saved and the worktree reset) ends `stopped` with the tree untouched. A run already
+   * past that point finishes its removal and journal entry, so a stop never leaves a half-released run. Final
+   * for this instance: the flag is never cleared.
+   */
+  requestStop(): void {
+    this.stopRequested = true;
+  }
+
+  /** True while a sweep of this instance is running. */
+  isRunning(): boolean {
+    return this.running > 0;
+  }
+
+  /** Resolves when no sweep of this instance is running (at once when none is). */
+  whenIdle(): Promise<void> {
+    return this.running === 0
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => {
+          this.idleWaiters.push(resolve);
+        });
+  }
+
   async releaseParkedWorktrees(request: unknown): Promise<ReleaseParkedWorktreesResult> {
+    this.running += 1;
     try {
       return await this.sweep(request);
     } catch {
       return { outcome: 'unknown', reason: 'store-unreadable' };
+    } finally {
+      this.running -= 1;
+      if (this.running === 0) {
+        const waiters = this.idleWaiters;
+        this.idleWaiters = [];
+        for (const resolve of waiters) {
+          resolve();
+        }
+      }
     }
   }
 
@@ -195,15 +235,33 @@ export class ReleaseParkedWorktreesUseCase {
       return { outcome: 'unknown', reason: 'store-unreadable' };
     }
     const released: WorktreeReleasedFact[] = [];
-    const refused: { runId: string; reason: WorktreeReleaseRefusalReason }[] = [];
+    const refused: ReleaseRefusal[] = [];
     const skipped: { runId: string; reason: WorktreeReleaseSkipReason }[] = [];
     let candidates = 0;
+    let stoppedAtDeadline = false;
+    let stopped = false;
+    let examined = 0;
+    let cappedAtExamined = false;
     for (const item of items) {
       if (candidates >= config.maxReleases) {
         break;
       }
+      if (this.stopRequested) {
+        stopped = true;
+        break;
+      }
+      if (config.deadlineAtMs !== null && Date.now() >= config.deadlineAtMs) {
+        stoppedAtDeadline = true;
+        break;
+      }
       const read = readLaneRunRecord(item);
       if (!read.ok) {
+        // An unreadable record is examined work too: it counts toward the cap.
+        if (examined >= config.maxExamined) {
+          cappedAtExamined = true;
+          break;
+        }
+        examined += 1;
         refused.push({ runId: UNREADABLE_RUN, reason: 'record-malformed' });
         continue;
       }
@@ -211,18 +269,29 @@ export class ReleaseParkedWorktreesUseCase {
       if (run.parked === null) {
         continue;
       }
+      // A run examined costs store reads and may cost a push: bound the examined runs, not only the releases.
+      if (examined >= config.maxExamined) {
+        cappedAtExamined = true;
+        break;
+      }
+      examined += 1;
       const verdict = await this.releaseOne(run, nowIso, config.graceMinutes, config.dryRun);
       if (verdict.kind === 'released') {
         released.push(verdict.fact);
         candidates += 1;
       } else if (verdict.kind === 'refused') {
-        refused.push({ runId: run.runId, reason: verdict.reason });
+        refused.push({
+          runId: run.runId,
+          reason: verdict.reason,
+          ...(verdict.branchName === undefined ? {} : { branchName: verdict.branchName }),
+          ...(verdict.patchPath === undefined ? {} : { patchPath: verdict.patchPath }),
+        });
       } else {
         skipped.push({ runId: run.runId, reason: verdict.reason });
         candidates += verdict.reason === 'dry-run' ? 1 : 0;
       }
     }
-    return { outcome: 'completed', dryRun: config.dryRun, released, refused, skipped };
+    return { outcome: 'completed', dryRun: config.dryRun, released, refused, skipped, ...(stoppedAtDeadline ? { stoppedAtDeadline: true as const } : {}), ...(stopped ? { stopped: true as const } : {}), ...(cappedAtExamined ? { cappedAtExamined: true as const } : {}) };
   }
 
   /** One run, start to finish. Never throws. */
@@ -317,6 +386,13 @@ export class ReleaseParkedWorktreesUseCase {
     if (!profile.ok) {
       return { kind: 'verdict', verdict: refuse(profile.reason) };
     }
+    const defaultBranch = this.record(profile.value)?.['defaultBranch'];
+    if (defaultBranch !== undefined && defaultBranch !== null && typeof defaultBranch !== 'string') {
+      return { kind: 'verdict', verdict: refuse('record-malformed') };
+    }
+    if (isProtectedParkBranchName(branch.branchName, typeof defaultBranch === 'string' ? defaultBranch : null)) {
+      return { kind: 'verdict', verdict: refuse('protected-branch') };
+    }
     const clone = this.record(this.record(this.record(profile.value)?.['clones'])?.[recordedHost.hostName ?? '']);
     const clonePath = clone?.['path'];
     const worktreeRoot = clone?.['worktreeRoot'];
@@ -325,7 +401,18 @@ export class ReleaseParkedWorktreesUseCase {
     }
     return {
       kind: 'ready',
-      context: { run, attempt, recordedHost, clonePath, worktreeRoot, branchName: branch.branchName, parkedAtIso, nowIso },
+      context: {
+        run,
+        attempt,
+        recordedHost,
+        clonePath,
+        worktreeRoot,
+        branchName: branch.branchName,
+        projectId,
+        defaultBranch: typeof defaultBranch === 'string' ? defaultBranch : null,
+        parkedAtIso,
+        nowIso,
+      },
     };
   }
 
@@ -411,7 +498,13 @@ export class ReleaseParkedWorktreesUseCase {
       // The preserve port saves tracked edits only: untracked files would be lost.
       return refuse('patch-failed');
     }
-    if (dirty && (workspace.preserveWorktreeEdits === undefined || workspace.verifySavedPatch === undefined || workspace.resetWorktreeToHead === undefined)) {
+    if (
+      dirty &&
+      (workspace.preserveWorktreeEdits === undefined ||
+        workspace.verifySavedPatch === undefined ||
+        workspace.verifySavedPatchExact === undefined ||
+        workspace.resetWorktreeToHead === undefined)
+    ) {
       return refuse('not-configured');
     }
     if (dryRun) {
@@ -428,6 +521,10 @@ export class ReleaseParkedWorktreesUseCase {
     // Every read of the run and its journal comes before anything touches the worktree.
     if (!(await this.stillParked(context))) {
       return refuse('state-changed');
+    }
+    // The last point before anything destructive: a stop asked for until now leaves the tree untouched.
+    if (this.stopRequested) {
+      return refuse('stopped');
     }
     let patchPath: string | null = null;
     if (dirty) {
@@ -490,7 +587,11 @@ export class ReleaseParkedWorktreesUseCase {
       patchPath,
       releasedAtIso: context.nowIso,
     };
-    return (await this.journalFact(context, fact)) ? { kind: 'released', fact } : refuse('journal-failed');
+    if (await this.journalFact(context, fact)) {
+      return { kind: 'released', fact };
+    }
+    // The tree is gone and the branch is pushed: name them, so the fact can be written by hand.
+    return { kind: 'refused', reason: 'journal-failed', branchName, patchPath };
   }
 
   private refusalOf(facts: Inspected, branchName: string): WorktreeReleaseRefusalReason | null {
@@ -609,6 +710,8 @@ export class ReleaseParkedWorktreesUseCase {
         worktreePath: context.attempt.worktreePath,
         headSha: head,
         branchName: context.branchName,
+        defaultBranch: context.defaultBranch,
+        projectId: context.projectId,
         recordedHost: context.recordedHost,
       }),
     );
@@ -635,7 +738,12 @@ export class ReleaseParkedWorktreesUseCase {
       return 'not-configured';
     }
     const remoteHead = await this.call(() =>
-      read.call(remote, { repositoryRoot: context.clonePath, branchName: context.branchName, recordedHost: context.recordedHost }),
+      read.call(remote, {
+        repositoryRoot: context.clonePath,
+        branchName: context.branchName,
+        projectId: context.projectId,
+        recordedHost: context.recordedHost,
+      }),
     );
     const answer = remoteHead.ok ? this.record(remoteHead.value) : null;
     if (answer?.['outcome'] !== 'read') {
@@ -656,8 +764,9 @@ export class ReleaseParkedWorktreesUseCase {
     const { workspace } = this.deps;
     const preserve = workspace?.preserveWorktreeEdits;
     const verify = workspace?.verifySavedPatch;
+    const verifyExact = workspace?.verifySavedPatchExact;
     const reset = workspace?.resetWorktreeToHead;
-    if (workspace === undefined || preserve === undefined || verify === undefined || reset === undefined) {
+    if (workspace === undefined || preserve === undefined || verify === undefined || verifyExact === undefined || reset === undefined) {
       return { kind: 'refused', reason: 'not-configured' };
     }
     const worktreePath = context.attempt.worktreePath;
@@ -680,6 +789,11 @@ export class ReleaseParkedWorktreesUseCase {
     }
     if (patchPath === null) {
       // Every name is taken: keep the worktree rather than reset it unsaved.
+      return { kind: 'refused', reason: 'patch-failed' };
+    }
+    // The last call before the reset: the saved patch must equal what the worktree holds right now.
+    const exact = await this.call(() => verifyExact.call(workspace, { worktreePath, patchPath, recordedHost }));
+    if (!exact.ok || exact.value !== true) {
       return { kind: 'refused', reason: 'patch-failed' };
     }
     const resetResult = await this.call(() => reset.call(workspace, { worktreePath, recordedHost }));
