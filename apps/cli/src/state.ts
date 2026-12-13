@@ -40,7 +40,6 @@ import { BRIEF_KNOWLEDGE_STATE_FILES } from '@fleet/brief-knowledge';
 import { OPERATOR_COORDINATION_STATE_FILES } from '@fleet/operator-coordination';
 
 import { confirmFromStdin } from './hosts.js';
-import { lockClearCommand, type LockClearHooks } from './lock-clear.js';
 import type { CliIo } from './index.js';
 
 export interface StateCliOptions {
@@ -48,8 +47,6 @@ export interface StateCliOptions {
   readonly stateDir?: string;
   /** Confirmation for restore; defaults to one stdin y/N prompt. */
   readonly confirm?: (question: string) => Promise<boolean>;
-  /** Test seam for `state lock-clear`. */
-  readonly lockClearHooks?: LockClearHooks;
 }
 
 /** Every store file, in a fixed order: work-execution, evidence, knowledge, coordination. */
@@ -60,7 +57,7 @@ export const STATE_FILE_DESCRIPTORS: readonly StateFileDescriptor[] = [
   ...OPERATOR_COORDINATION_STATE_FILES,
 ];
 
-export const STATE_HELP = `Usage: fleet-v2 [--state-dir <path>] state check | state restore <file> --from <quarantine copy> [--yes] | state compact [--yes] | state migrate-journal [--rollback] [--yes] | state lock-clear <lock or guard path> --yes --sole-writer
+export const STATE_HELP = `Usage: fleet-v2 [--state-dir <path>] state check | state restore <file> --from <quarantine copy> [--yes] | state compact [--yes] | state migrate-journal [--rollback] [--yes]
 
 Read-only check of every JSON state store under the state directory
 (--state-dir or FLEET_STATE_DIR): one line per store file (ok, missing,
@@ -96,13 +93,6 @@ journal.json becomes a sentinel beside a hard-linked backup of the legacy file.
 journal/ aside. It refuses with driver-live while the conductor driver lease is
 live, asks y/N unless --yes, and changes nothing when refused. Exit codes for
 migrate-journal: 0 migrated or rolled back; 1 refused, declined or failed; 2 usage.
-
-lock-clear: removes one lock file (*.lock) or takeover guard (*.lock.takeover) that the
-automatic takeover refuses: an unattributed legacy lock, an empty lock or a stale guard. It
-refuses a live holder, another host, an attributed lock and a young file (under 60 s), and it
-needs --sole-writer, your assertion that nothing else writes this state directory. It journals
-first to <lock>.takeovers.jsonl and prints one line, never the lock's bytes. 0 cleared; 1 refused
-or declined; 2 usage.
 
 Exit codes: 0 every store file is readable or missing, 1 any store file is
 unreadable or holds an unsupported schemaVersion, 2 usage error (including
@@ -973,8 +963,7 @@ export async function stateCommand(
     subcommand !== 'check' &&
     subcommand !== 'restore' &&
     subcommand !== 'compact' &&
-    subcommand !== 'migrate-journal' &&
-    subcommand !== 'lock-clear'
+    subcommand !== 'migrate-journal'
   ) {
     io.stderr(`Unknown state subcommand: ${subcommand === '' ? '(none)' : subcommand}\n${STATE_HELP}\n`);
     return 2;
@@ -988,13 +977,6 @@ export async function stateCommand(
   }
   if (subcommand === 'compact') {
     return stateCompact(argv.slice(1), io, options.stateDir, options);
-  }
-  if (subcommand === 'lock-clear') {
-    return lockClearCommand(argv.slice(1), io, options.stateDir, {
-      ...(options.confirm !== undefined ? { confirm: options.confirm } : {}),
-      ...(options.lockClearHooks !== undefined ? { hooks: options.lockClearHooks } : {}),
-      defaultConfirm: confirmFromStdin,
-    });
   }
   if (subcommand === 'migrate-journal') {
     return stateMigrateJournal(argv.slice(1), io, options.stateDir, options);

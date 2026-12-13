@@ -1642,7 +1642,6 @@ describe('ForgeEvidenceAdapter', () => {
       ciState: 'pass',
       unresolvedThreadCount: 1,
       observedHeadSha: HEAD,
-      requiredContextsStatus: 'absent',
     });
   });
 

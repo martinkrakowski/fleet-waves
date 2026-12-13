@@ -1,4 +1,3 @@
-import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 
 import { listenHostRefusal } from "../server/wiring/listen-host.js";
@@ -65,21 +64,5 @@ describe("listenHostRefusal", () => {
       FLEET_API_TOKEN_FILE: "fake-super-secret-token",
     });
     expect(reason).not.toContain("fake-super-secret-token");
-  });
-
-  it("refuses a non-loopback HOST when FLEET_API_ALLOW_REMOTE is '0'", () => {
-    expect(listenHostRefusal({ HOST: "0.0.0.0", FLEET_API_ALLOW_REMOTE: "0" })).not.toBeNull();
-  });
-
-  it("does not echo a runtime-derived canary env value in the refusal for a host or the flag", () => {
-    const canary = randomBytes(16).toString("hex");
-    const reason = listenHostRefusal({
-      HOST: "0.0.0.0",
-      FLEET_API_ALLOW_REMOTE: "0",
-      FLEET_API_TOKEN_FILE: canary,
-      SOME_OTHER_SETTING: canary,
-    });
-    expect(reason).not.toBeNull();
-    expect(reason).not.toContain(canary);
   });
 });

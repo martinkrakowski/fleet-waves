@@ -6,20 +6,8 @@
 
 import type { EvidenceResultValue } from '../../../domain/value-objects/EvidenceResult.vo.js';
 
-/** How the required-check list was read: anything but `known` makes every failing check block. */
-export const REQUIRED_CONTEXTS_STATUSES = ['known', 'absent', 'empty', 'malformed', 'unreadable'] as const;
-export type RequiredContextsStatus = (typeof REQUIRED_CONTEXTS_STATUSES)[number];
-
-/**
- * What a caller forwards as `requiredContexts` when it could not read the list at all (a throwing
- * accessor): the adapter answers `requiredContextsStatus: 'unreadable'` and every failing check blocks.
- */
-export const UNREADABLE_REQUIRED_CONTEXTS: readonly string[] = Object.freeze([]) as readonly string[];
-
 export interface ReadForgeCheckStatusRequest {
   readonly candidateHeadSha: string;
-  /** Required check names (merge policy shape); absent, empty or malformed fails closed. */
-  readonly requiredContexts?: readonly string[];
 }
 
 export interface ForgeCheckStatus {
@@ -33,9 +21,6 @@ export interface ForgeCheckStatus {
    * did not move between the two reads.
    */
   readonly observedHeadSha: string | null;
-  /** Failing checks that are not required; reported, never blocking. */
-  readonly nonRequiredFailingChecks?: readonly string[];
-  readonly requiredContextsStatus?: RequiredContextsStatus;
 }
 
 export interface ForgeEvidencePort {

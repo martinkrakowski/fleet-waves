@@ -38,9 +38,6 @@
  * a finished result of such a job is unauthenticated and decides `unknown`. A
  * directory with any other meta stays refused (fail closed).
  *
- * A start in mode `on` of a host agent executor (with the repository, the driver fence and the start target
- * configured) goes over the `gate.start` verb with the driver fence as the epoch; it is never repeated over ssh.
- *
  * States: running; finished (authenticated); timeout; died (no exit and the
  * process is gone); lost (the caller journalled the job but its directory is
  * gone). Terminal states map onto the `CommandRunResult` the gate adapter
@@ -49,14 +46,7 @@
 
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 
-import { decodeGateStartArgs, type JsonObject } from '@fleet/hostd-protocol';
-
-import {
-  listGateJobsOverVerb,
-  pollGateJobOverVerb,
-  startGateJobOverVerb,
-  type GatePollVerbOutcome,
-} from './GateJobVerb.helper.js';
+import { listGateJobsOverVerb, pollGateJobOverVerb, type GatePollVerbOutcome } from './GateJobVerb.helper.js';
 import { hostVerbsOf } from './HostVerbs.helper.js';
 import { noteShadowMismatch, noteVerbFallback } from './PassPhaseRecorder.adapter.js';
 import type {
@@ -341,7 +331,7 @@ export interface GateJobListing {
 }
 
 export type GateJobListResult =
-  | { readonly ok: true; readonly jobs: readonly GateJobListing[]; readonly skipped?: number }
+  | { readonly ok: true; readonly jobs: readonly GateJobListing[] }
   | { readonly ok: false };
 
 export type GateJobSweepResult =
@@ -411,10 +401,6 @@ export interface DetachedGateJobsOptions {
   readonly ptraceScopeFile?: string;
   /** The clock for the overdue check of a verb answer; default `Date.now`. */
   readonly nowMs?: () => number;
-  /** The repository name the host agent knows; a start goes over the `gate.start` verb only when it is set. */
-  readonly repository?: string;
-  /** The conductor driver fence, sent as the epoch of a `gate.start` call; read once per start. */
-  readonly driverFence?: () => number;
 }
 
 export interface DetachedPollRequest {
@@ -430,8 +416,6 @@ export interface DetachedPollRequest {
   /** The argv the job runs (already wrapped for the worktree and the gate slot). */
   readonly argv: readonly string[];
   readonly maxOutputBytes: number;
-  /** What the `gate.start` verb needs beyond the request: the worktree and the registered command name. */
-  readonly verbStart?: { readonly worktree: string; readonly command: string };
 }
 
 export type DetachedPollResult =
@@ -623,8 +607,23 @@ function sameListing(a: GateJobListResult, b: GateJobListResult): boolean {
   });
 }
 
-/** At most this many shadow comparisons run at once; a further one is skipped, never queued. */
-const MAX_SHADOW_IN_FLIGHT = 4;
+/** How long a shadow comparison waits for the verb after the ssh answer is in hand. */
+const SHADOW_VERB_WAIT_MS = 5_000;
+
+/** The verb's outcome, or `undefined` when it throws or takes longer than the bound; never rejects. */
+async function boundedShadowWait<T>(pending: Promise<T>): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      pending.catch(() => undefined),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), SHADOW_VERB_WAIT_MS);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 /** The coarse outcome of an ssh poll, for the shadow comparison. */
 function sshPollClass(result: DetachedPollResult): string {
@@ -650,30 +649,10 @@ function verbPollClass(outcome: GatePollVerbOutcome): string {
 }
 
 export class DetachedGateJobs {
-  private shadowInFlight = 0;
-
   constructor(
     private readonly executor: CommandExecutorPort,
     private readonly options: DetachedGateJobsOptions = {},
   ) {}
-
-  /**
-   * Starts one shadow comparison without waiting for it. A comparison beyond the in-flight budget is skipped.
-   * Never throws and returns nothing: the ssh answer never depends on the verb.
-   */
-  private runShadow(start: () => Promise<void>): void {
-    if (this.shadowInFlight >= MAX_SHADOW_IN_FLIGHT) return;
-    this.shadowInFlight += 1;
-    try {
-      void start()
-        .catch(() => undefined)
-        .finally(() => {
-          this.shadowInFlight -= 1;
-        });
-    } catch {
-      this.shadowInFlight -= 1;
-    }
-  }
 
   /**
    * Every job on the host, read-only: one bounded script run. A root that does not exist is a host with no
@@ -702,18 +681,16 @@ export class DetachedGateJobs {
       const prefixes = hashes ?? [];
       if (verbs.mode === 'on') {
         const outcome = await listGateJobsOverVerb(verbs, prefixes);
-        if (outcome.kind === 'ok') return outcome.skipped > 0 ? { ok: true, jobs: outcome.jobs, skipped: outcome.skipped } : { ok: true, jobs: outcome.jobs };
+        if (outcome.kind === 'ok') return { ok: true, jobs: outcome.jobs };
         if (outcome.kind === 'refusal') return { ok: false };
         noteVerbFallback();
         return await this.listOverSsh(hashes, timeoutMs, maxBufferBytes);
       }
       const viaSsh = await this.listOverSsh(hashes, timeoutMs, maxBufferBytes);
-      this.runShadow(async () => {
-        const outcome = await listGateJobsOverVerb(verbs, prefixes);
-        if (!sameListing(viaSsh, outcome.kind === 'ok' ? { ok: true, jobs: outcome.jobs } : { ok: false })) {
-          noteShadowMismatch();
-        }
-      });
+      const outcome = await listGateJobsOverVerb(verbs, prefixes);
+      if (!sameListing(viaSsh, outcome.kind === 'ok' ? { ok: true, jobs: outcome.jobs } : { ok: false })) {
+        noteShadowMismatch();
+      }
       return viaSsh;
     } catch {
       return { ok: false };
@@ -879,97 +856,18 @@ export class DetachedGateJobs {
     if (!isValidJobRef(request.jobRef)) {
       return { state: 'done', run: failedRun('invalid gate job reference', 'spawn-error'), elapsedMs: 0 };
     }
-    if (request.mode === 'start') {
-      const startVerbs = this.startVerbsOf(request);
-      if (startVerbs !== undefined) {
-        try {
-          return await this.startOverVerb(request, startVerbs);
-        } catch {
-          return { state: 'unreachable', run: failedRun('gate job start did not complete', 'spawn-error') };
-        }
-      }
-    }
     const verbs = request.mode === 'read' && this.options.root === undefined ? hostVerbsOf(this.executor) : undefined;
     if (verbs === undefined) return this.pollOverSsh(request);
     try {
       if (verbs.mode === 'on') return await this.answerPollFromVerb(request, await pollGateJobOverVerb(verbs, request.jobRef));
       // Shadow: the ssh answer is read first and is returned; a stalled agent only loses its comparison.
       const viaSsh = await this.pollOverSsh(request);
-      this.runShadow(async () => {
-        const outcome = await pollGateJobOverVerb(verbs, request.jobRef);
-        if (verbPollClass(outcome) !== sshPollClass(viaSsh)) noteShadowMismatch();
-      });
+      const outcome = await boundedShadowWait(pollGateJobOverVerb(verbs, request.jobRef));
+      if (outcome !== undefined && verbPollClass(outcome) !== sshPollClass(viaSsh)) noteShadowMismatch();
       return viaSsh;
     } catch {
       return { state: 'unreachable', run: failedRun('gate job poll did not complete', 'spawn-error') };
     }
-  }
-
-  /** The verbs for a start, only in mode `on` with every start option present; otherwise the ssh start. */
-  private startVerbsOf(request: DetachedPollRequest): ReturnType<typeof hostVerbsOf> {
-    try {
-      if (
-        this.options.root !== undefined ||
-        request.verbStart === undefined ||
-        this.options.repository === undefined ||
-        this.options.driverFence === undefined
-      ) {
-        return undefined;
-      }
-      const verbs = hostVerbsOf(this.executor);
-      return verbs !== undefined && verbs.mode === 'on' ? verbs : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  /** One `gate.start` call; every outcome is decided from its answer alone, never by an ssh start. */
-  private async startOverVerb(request: DetachedPollRequest, verbs: NonNullable<ReturnType<typeof hostVerbsOf>>): Promise<DetachedPollResult> {
-    const refused = (error: string): DetachedPollResult => ({ state: 'done', run: failedRun(error, 'spawn-error'), elapsedMs: 0 });
-    const pending: DetachedPollResult = { state: 'unreachable', run: failedRun('gate job start did not complete', 'spawn-error') };
-    let fence: unknown;
-    try {
-      fence = (this.options.driverFence as () => number)();
-    } catch {
-      return refused('gate job start has no usable driver fence');
-    }
-    if (typeof fence !== 'number' || !Number.isSafeInteger(fence) || fence < 0) {
-      return refused('gate job start has no usable driver fence');
-    }
-    const ownString = (target: object, name: string): string | undefined => {
-      const descriptor = Object.getOwnPropertyDescriptor(target, name);
-      return descriptor !== undefined && 'value' in descriptor && typeof descriptor.value === 'string' ? descriptor.value : undefined;
-    };
-    const target: unknown = request.verbStart;
-    if (target === null || typeof target !== 'object') return refused('gate job start arguments refused');
-    const worktree = ownString(target, 'worktree');
-    const command = ownString(target, 'command');
-    const args = {
-      repository: this.options.repository,
-      worktree,
-      command,
-      jobRef: request.jobRef,
-      runId: request.runId,
-      timeoutSeconds: Math.max(1, Math.ceil(request.timeoutMs / 1000)),
-      key: request.key,
-    };
-    if (worktree === undefined || command === undefined || !decodeGateStartArgs(args).ok) {
-      return refused('gate job start arguments refused');
-    }
-    const outcome = await startGateJobOverVerb(verbs, args as JsonObject, fence);
-    if (outcome.kind === 'transport') return pending;
-    if (outcome.kind === 'refusal') {
-      // `internal` may mean the start partly happened; the next poll reads the job.
-      if (outcome.code === 'internal') return pending;
-      return refused(`gate job start refused by host agent: ${outcome.code}`);
-    }
-    const { state, start, deadline } = outcome.result;
-    if (state === 'EXISTS') return refused('gate job directory already exists; refused');
-    if (state === 'NOTOOLS') return refused('gate host lacks timeout or python3; no job started');
-    if (state === 'RUNNING' && start !== null && deadline !== null) {
-      return { state: 'running', startedAtMs: start * 1000, deadlineMs: deadline * 1000 };
-    }
-    return pending;
   }
 
   private async answerPollFromVerb(request: DetachedPollRequest, outcome: GatePollVerbOutcome): Promise<DetachedPollResult> {

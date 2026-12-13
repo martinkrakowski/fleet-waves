@@ -15,7 +15,6 @@ import {
   SHARED_BEARER_TOKEN_ID,
 } from "../wiring/presented-token.js";
 import { normalizePath, requiredScope } from "../wiring/route-scopes.js";
-import { classifyRunnerPath } from "../wiring/runner/runner-credentials.js";
 import {
   authenticateSessionExchange,
   isSessionExchangePath,
@@ -117,25 +116,12 @@ function hasJsonContentType(event: H3Event): boolean {
 }
 
 export default defineEventHandler((event) => {
-  const requestPath = requestPathOf(event);
-
-  // Runner paths are owned by 01.runner-guard.ts, which marks an authenticated request.
-  // An unmarked one (raw or decoded form) is refused here, even when the runtime is unconfigured.
-  if (
-    classifyRunnerPath(event.path || "/") !== "not-runner" ||
-    classifyRunnerPath(requestPath) !== "not-runner"
-  ) {
-    if (event.context.runnerRoute) {
-      return;
-    }
-    setResponseHeader(event, "cache-control", "no-store");
-    return unauthorized(event, "Unauthorized");
-  }
-
   // When the runtime is unconfigured, keep today's 501 behaviour (middleware does not need the token then).
   if (!isFleetApiRuntimeConfigured()) {
     return;
   }
+
+  const requestPath = requestPathOf(event);
 
   // Second line of the setup-mode 404: the setup guard (00.setup-guard.ts)
   // runs first, but the runtime-configured path must also refuse /setup/*.

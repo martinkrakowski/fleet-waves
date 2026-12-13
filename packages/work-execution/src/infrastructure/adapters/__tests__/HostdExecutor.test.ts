@@ -12,7 +12,7 @@ import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { SshExecutor } from '../SshExecutor.adapter.js';
 
 const ARGS = { prefixes: [] };
-const OK = { ok: true, result: { entries: [], truncated: false, skipped: 0 } };
+const OK = { ok: true, result: { entries: [] } };
 const TRANSPORT = { ok: false, kind: 'transport' };
 
 type Behaviour = 'answer' | 'refuse' | 'exit-on-hello' | 'exit-on-request';
@@ -47,7 +47,7 @@ function harness(...args: Array<Behaviour | (() => void)>) {
           if (behaviour === 'exit-on-request') child.emit('close', 255, null);
           else if (behaviour === 'refuse') {
             stdout.emit('data', encodeFrame({ v: 1, id, ok: false, error: { code: 'path-refused' } }));
-          } else stdout.emit('data', encodeFrame({ v: 1, id, ok: true, result: { entries: [], truncated: false, skipped: 0 } }));
+          } else stdout.emit('data', encodeFrame({ v: 1, id, ok: true, result: { entries: [] } }));
         });
       }),
       stdout,

@@ -160,7 +160,6 @@ import {
   WORK_EXECUTION_STATE_FILES,
   ReapLaneWorktreesUseCase,
   ReapOrphanWorktreesUseCase,
-  ReleaseParkedWorktreesUseCase,
   ReapOrphanReservationsUseCase,
   ReapOrphanSessionsUseCase,
   ReapZombiesUseCase,
@@ -201,7 +200,6 @@ import {
   type TelemetryDispositionAdapter,
   type TelemetryResourceInput,
   type RunTelemetryMarkPort,
-  type RunTelemetryPort,
   type HostAudibleAlertPort,
   type CutoverJournalPort,
   type DetachedGateJobsOptions,
@@ -219,8 +217,6 @@ import {
   InspectAcceptanceEvidenceUseCase,
   InspectHeadCiStateUseCase,
   OpenEvidenceAssessmentUseCase,
-  type ApiReviewGenerate,
-  type ApiReviewTelemetryEvent,
   type OcmReviewTransportSpawn,
   OwnerDecisionAdapter,
   RecordFindingDispositionUseCase,
@@ -385,10 +381,6 @@ export interface FleetCliRuntimeOptions {
   readonly adviceReadKey?: (path: string) => Promise<string>;
   /** Spy transport for the review subprocess (tests only); production runs ocm-run. */
   readonly reviewSpawn?: OcmReviewTransportSpawn;
-  /** The api review provider call (tests only); production binds the AI SDK. */
-  readonly reviewApiGenerate?: ApiReviewGenerate;
-  /** The run-telemetry sender (tests only); production builds the OTLP adapter. */
-  readonly telemetryPort?: RunTelemetryPort;
   /**
    * Gate used by auto-merge and the conductor (tests only); production
    * composes the gate predicates.
@@ -1274,8 +1266,6 @@ export interface FleetCliRuntime {
     readonly resumeLaneRun: ResumeLaneRunUseCase;
     /** EX-2b: the operator-opt-in worktree reap (conductor reap --worktrees). */
     readonly reapLaneWorktrees: ReapLaneWorktreesUseCase;
-    /** GCPARK1d: the operator-opt-in release of parked worktrees (conductor worktrees release --yes). */
-    readonly releaseParkedWorktrees: ReleaseParkedWorktreesUseCase;
     /** GCU3: the operator-opt-in orphan-worktree sweep (conductor worktrees orphans). */
     readonly reapOrphanWorktrees: ReapOrphanWorktreesUseCase;
     /** EX-4: the operator-opt-in orphan-session reap (conductor reap --sessions). */
@@ -1622,7 +1612,6 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
 
   const { knowledge } = composeKnowledge({ stateDir, options });
 
-  const reviewTelemetryRef: { onApiReviewTelemetry?: (event: ApiReviewTelemetryEvent) => unknown } = {};
   const {
     evidence,
     reviewLocatorRef,
@@ -1633,7 +1622,6 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     ownerDecision,
     attemptOwnerDecision,
   } = composeEvidence({
-    reviewTelemetryRef,
     stateDir,
     roleExecutors,
     options,
@@ -1860,8 +1848,8 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     runRepo: conductor.laneRunRepository,
     runJournal: conductor.laneRunJournal,
     // The pull-request close reads the forge and the attempts' journal; it takes no
-    // `leaseGuard` here, so it refuses `needs-lease-wiring`: that close runs through
-    // `fleet-v2 conductor close-work-order`, which wraps it in the driver-lease guard.
+    // `leaseGuard` here, so it refuses `needs-lease-wiring` until the conductor
+    // command wraps it in the driver-lease guard (WOCLOSE1 plan).
     attemptJournal: executionJournal,
     ...(forgeMode === 'github' ? { forgeRead } : {}),
   });
@@ -1918,9 +1906,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     stateDir,
     policy: resolveTelemetryPolicy(options?.installation?.policy),
     env: process.env,
-    ...(options?.telemetryPort !== undefined ? { telemetryPort: options.telemetryPort } : {}),
   });
-  reviewTelemetryRef.onApiReviewTelemetry = telemetry.recordApiReviewSpan;
 
   // KF-35: the driver's runner tunnel, aimed at the same target the runner
   // dispatches to: the installation's selected lane-runner host for v2, else the

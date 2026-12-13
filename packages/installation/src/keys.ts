@@ -442,8 +442,8 @@ export const CONDUCTOR_REAPER_KEYS: readonly string[] = freezeKeys<ConductorReap
   'archive',
 ]);
 
-/** Repair kinds in canonical order; the first four are record-only (D14); `merged-worktree`,
- * `park-release` and `orphan-session` are destructive (D17). `orphan-session` stays last. */
+/** Repair kinds in canonical order; the first four are record-only (D14); `merged-worktree` and
+ * `orphan-session` are destructive (D17). `orphan-session` stays last. */
 export const CONDUCTOR_REAPER_REPAIR_KINDS: readonly ConductorReaperRepairKind[] =
   Object.freeze([
     'dead-attempt',
@@ -451,7 +451,6 @@ export const CONDUCTOR_REAPER_REPAIR_KINDS: readonly ConductorReaperRepairKind[]
     'stale-stop',
     'stale-attention',
     'merged-worktree',
-    'park-release',
     'orphan-session',
   ]);
 

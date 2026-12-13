@@ -36,8 +36,6 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
   private session: HostdSession | undefined;
   /** Advanced by `close()`, so a verb it interrupted is not retried. */
   private closeCount = 0;
-  /** Highest epoch any session of this executor has sent; a replacement session resumes from it. */
-  private highestEpoch = 0;
   readonly mode: HostdMode;
 
   constructor(private readonly options: HostdExecutorOptions) {
@@ -54,30 +52,26 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
     return this.ssh.run(argv, options);
   }
 
-  async verb(name: VerbName, args: JsonObject, epoch?: number): Promise<HostVerbResult> {
+  async verb(name: VerbName, args: JsonObject): Promise<HostVerbResult> {
     const host = this.options.sessionHost ?? this.options.host;
     if (!isSafeSshHost(host)) {
       return { ok: false, kind: 'transport', reason: `Refusing to execute on unsafe SSH host: ${host}` };
     }
     // A session that ended while idle is replaced here, and that is the one new session.
     const replacing = this.session?.closed === true;
-    if (replacing) {
-      this.highestEpoch = Math.max(this.highestEpoch, this.session?.sentEpoch ?? 0);
-      this.session = undefined;
-    }
+    if (replacing) this.session = undefined;
     const closeCount = this.closeCount;
-    const first = await this.attempt(name, args, epoch);
+    const first = await this.attempt(name, args);
     if (first.result.ok || first.result.kind === 'refusal') return first.result;
     // A request that only failed to encode leaves its session open and is not retried.
     if (!first.discarded) return first.result;
     if (replacing || closeCount !== this.closeCount || lookupVerb(name)?.verbClass !== 'read') return first.result;
-    return (await this.attempt(name, args, epoch)).result;
+    return (await this.attempt(name, args)).result;
   }
 
   async close(): Promise<void> {
     this.closeCount += 1;
     const session = this.session;
-    if (session !== undefined) this.highestEpoch = Math.max(this.highestEpoch, session.sentEpoch);
     this.session = undefined;
     await session?.close();
   }
@@ -85,7 +79,6 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
   private async attempt(
     name: VerbName,
     args: JsonObject,
-    epoch?: number,
   ): Promise<{ readonly result: HostVerbResult; readonly discarded: boolean }> {
     const { sessionHost, ...sessionOptions } = this.options;
     const session = (this.session ??= new HostdSession({
@@ -95,7 +88,7 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
     const finishVerbCall = noteVerbCall();
     let result: HostVerbResult;
     try {
-      result = await session.verb(name, args, epoch === undefined && this.highestEpoch > 0 ? this.highestEpoch : epoch);
+      result = await session.verb(name, args);
     } finally {
       try {
         finishVerbCall();
@@ -103,7 +96,6 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
         // Telemetry never changes the verb result.
       }
     }
-    this.highestEpoch = Math.max(this.highestEpoch, session.sentEpoch);
     let discarded = false;
     if (!result.ok && result.kind === 'transport' && session.closed) {
       // Another verb may already have started a newer session; leave that one.

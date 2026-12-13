@@ -664,7 +664,7 @@ export function isNotificationsExplicitlyDisabled(
 
 /** The destructive repair kinds: an opt-in per installation, never a default (D14, D17). */
 export const CONDUCTOR_DESTRUCTIVE_REPAIR_KINDS: readonly ConductorReaperRepairKind[] = Object.freeze([
-  'orphan-session', 'merged-worktree', 'park-release',
+  'orphan-session', 'merged-worktree',
 ]);
 
 /** Inclusive integer bounds per number, in minutes (K2 brief, decision 4). */
@@ -737,7 +737,6 @@ function readConductorRepairs(
     'stale-stop': false,
     'stale-attention': false,
     'merged-worktree': false,
-    'park-release': false,
     'orphan-session': false,
   };
   for (const key of Object.keys(value)) {
@@ -864,7 +863,6 @@ function freshDefaultConductorRepairs(): Readonly<Record<ConductorReaperRepairKi
     'stale-stop': false,
     'stale-attention': false,
     'merged-worktree': false,
-    'park-release': false,
     'orphan-session': false,
   });
 }

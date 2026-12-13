@@ -21,9 +21,9 @@ function refused(r: R, code: string): void {
 }
 
 describe('gate.start', () => {
-  it('gate.start and lane.dispatch are the only verbs classed write', () => {
+  it('gate.start is the only verb classed write', () => {
     const writes = VERB_NAMES.filter((n) => VERB_REGISTRY.get(n)?.verbClass === 'write');
-    expect(writes).toEqual(['gate.start', 'lane.dispatch']);
+    expect(writes).toEqual(['gate.start']);
     expect(lookupVerb('gate.start')?.decodeArgs(args()).ok).toBe(true);
     expect(lookupVerb('gate.start')?.decodeResult(result()).ok).toBe(true);
   });
@@ -107,13 +107,6 @@ describe('gate.start', () => {
     bad({ ended: '1' });
     bad({ mac: '' });
     bad({ mac: 'x'.repeat(65) });
-  });
-
-  it('accepts FINISHED results with exit codes 126 and 127 and a null mac', () => {
-    for (const code of [126, 127]) {
-      const finished = { state: 'FINISHED', start: 1, deadline: 2, code, ended: 2, mac: null };
-      expect(decodeGateStartResult(finished)).toEqual({ ok: true, value: finished });
-    }
   });
 
   it('a worktree path with dot segments, a doubled slash or a control character is refused', () => {

@@ -165,9 +165,9 @@ export interface PremergeCarryDeps {
   readonly isProxy?: IsProxy;
 }
 
-export type GitResult = { readonly exitCode: number | null; readonly stdout: string; readonly clean: boolean };
+type GitResult = { readonly exitCode: number | null; readonly stdout: string; readonly clean: boolean };
 
-export async function runGit(
+async function runGit(
   gitDir: string,
   args: readonly string[],
   env?: Readonly<Record<string, string>>,
@@ -221,7 +221,7 @@ async function parentsOf(gitDir: string, sha: string): Promise<readonly string[]
   return self === sha && parents.every((parent) => SHA_40.test(parent)) ? parents : null;
 }
 
-export async function isAncestor(gitDir: string, ancestor: string, ref: string): Promise<boolean | null> {
+async function isAncestor(gitDir: string, ancestor: string, ref: string): Promise<boolean | null> {
   const outcome = await runGit(gitDir, ['merge-base', '--is-ancestor', ancestor, ref]);
   if (outcome === null || !outcome.clean) {
     return null;
@@ -260,7 +260,7 @@ async function automaticMergeTree(gitDir: string, first: string, second: string)
 }
 
 /** The default evidence read: read-only git argv against one git directory; every failure is a `null` field. */
-export async function readGitDirEvidence(request: CarryEvidenceRequest): Promise<unknown> {
+async function readGitDirEvidence(request: CarryEvidenceRequest): Promise<unknown> {
   const { gitDir, reviewedHeadSha, newHeadSha, baseBranch } = request;
   const baseRef = `refs/heads/${baseBranch}`;
   const parents = await parentsOf(gitDir, newHeadSha);
@@ -280,7 +280,7 @@ export async function readGitDirEvidence(request: CarryEvidenceRequest): Promise
   };
 }
 
-export async function readGitDirReviewedHeadPaths(
+async function readGitDirReviewedHeadPaths(
   gitDir: string,
   reviewedHeadSha: string,
   baseBranch: string,
@@ -306,7 +306,7 @@ function recordOf(value: unknown): Record<string, unknown> | null {
 }
 
 /** The forge repository of the installation, as `forgeRepositoryOf` in the conductor wiring decides it. */
-export function forgeRepositoryOf(
+function forgeRepositoryOf(
   installation: FleetCliRuntime['installation'],
 ): { readonly owner: string; readonly repo: string } | undefined {
   const forge = installation?.forge;
@@ -319,10 +319,10 @@ export function forgeRepositoryOf(
   return { owner: forge.owner, repo: forge.repo };
 }
 
-export type Verdict = { readonly carry: boolean; readonly reason: string };
+type Verdict = { readonly carry: boolean; readonly reason: string };
 
 /** The open PR's head and base branch, or the verdict that stops the command. */
-export async function readOpenPullRequest(
+async function readOpenPullRequest(
   runtime: FleetCliRuntime,
   pr: number,
   isProxy: IsProxy,
@@ -349,7 +349,7 @@ export async function readOpenPullRequest(
 }
 
 /** The final head's CI as the qualifier reads it; anything but a clean read of that exact head is `unknown`. */
-export async function readFinalCi(runtime: FleetCliRuntime, headSha: string, isProxy: IsProxy): Promise<string> {
+async function readFinalCi(runtime: FleetCliRuntime, headSha: string, isProxy: IsProxy): Promise<string> {
   const reader = runtime.conductor?.ciState?.readHeadCiState;
   if (typeof reader !== 'function') {
     return 'unknown';
@@ -364,9 +364,9 @@ export async function readFinalCi(runtime: FleetCliRuntime, headSha: string, isP
 }
 
 /** One link's qualifier input; null evidence the qualifier would call hostile is `unknown-evidence` instead. */
-export type LinkRead = { ok: true; link: Record<string, unknown> } | { ok: false; verdict: Verdict };
+type LinkRead = { ok: true; link: Record<string, unknown> } | { ok: false; verdict: Verdict };
 
-export async function readLink(
+async function readLink(
   request: CarryEvidenceRequest,
   deps: Required<Pick<PremergeCarryDeps, 'readCarryEvidence' | 'readReviewedHeadPaths' | 'isProxy'>>,
   context: { readonly pr: number; readonly nowIso: string; readonly ci: string },

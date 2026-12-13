@@ -215,7 +215,7 @@ describe("the API runtime reads the attempt diff facts", () => {
     await storeAcceptedAssessment(stateDir, assessmentId, ATTEMPT_ID, { zeroFindingReview: true });
     await writeFile(join(stateDir, "attempts.json"), `${JSON.stringify([makeAttempt()], null, 2)}\n`, "utf8");
 
-    configureFleetApiRuntime({ stateDir });
+    configureFleetApiRuntime({ stateDir, installation: makeInstallation() });
     try {
       const work = workComposition();
       const acceptancePort = (work.requestAttemptAcceptance as unknown as {
@@ -229,6 +229,9 @@ describe("the API runtime reads the attempt diff facts", () => {
       });
       // No project clone is declared, so the diff is unreadable: never accepted.
       expect(assessed.outcome).toBe("rejected");
+      expect(JSON.stringify(assessed)).toContain(
+        "the candidate diff could not be read, so a review pass with no findings cannot be accepted",
+      );
     } finally {
       configureFleetApiRuntime(null);
     }

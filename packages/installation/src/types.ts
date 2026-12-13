@@ -336,9 +336,8 @@ export interface AutoMergePolicy {
 
 /**
  * Reaper finding kinds that have a repair (conductor plan §3.9.2, D14, §3.10.4). The first four
- * are record-only; `merged-worktree` removes a merged worktree, `park-release` releases the worktree of
- * a long-parked run (archived, pushed, saved and removed, GCPARK1d) and `orphan-session` aborts a
- * session — all destructive and opt-in (D17, D14). `driverless-run` and `orphan-worktree` are
+ * are record-only; `merged-worktree` removes a merged worktree and `orphan-session` aborts a
+ * session — both destructive and opt-in (D17, D14). `driverless-run` and `orphan-worktree` are
  * report-only and have no repair (D15: no worktree removal).
  */
 export type ConductorReaperRepairKind =
@@ -347,7 +346,6 @@ export type ConductorReaperRepairKind =
   | 'stale-stop'
   | 'stale-attention'
   | 'merged-worktree'
-  | 'park-release'
   | 'orphan-session';
 
 /** Per-kind repair opt-ins as written in the file; an absent kind is off. */

@@ -357,7 +357,6 @@ async function takeOverDeadLock(
   let originalRaw: string;
   let mtimeMs: number;
   try {
-    // Content and age come from one open descriptor, so both describe the same inode.
     const read = await readCappedLockText(lockPath);
     if (read === null) return { taken: false, refusal: { reason: 'malformed-lock' } };
     originalRaw = read.text;

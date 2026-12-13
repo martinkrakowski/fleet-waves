@@ -537,6 +537,13 @@ describe('decideReviewReceiptOutcome unreadable diff facts', () => {
     });
   });
 
+  it('an empty diff (no changed files) reads a zero-finding pass as unknown, never as a pass', () => {
+    expect(decideReviewReceiptOutcome(receipt(), undefined, undefined, { changedLines: 0, files: [] })).toEqual({
+      outcome: 'unknown',
+      unknownReason: 'unparseable-verdict',
+    });
+  });
+
   it('does not change a receipt that carries findings', () => {
     const blocking = {
       findingId: 'rr-1:f-1',

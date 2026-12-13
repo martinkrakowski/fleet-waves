@@ -427,7 +427,6 @@ export function buildLiveConductorDriver(
     runJournal: conductor.laneRunJournal,
     cancelPreparedAttempt,
     computeDigest: sha256HexDigest,
-    isProxy: types.isProxy,
   });
   const passTrace = new ConductorPassTraceAdapter({
     stateDir: options.stateDir,

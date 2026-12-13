@@ -1112,25 +1112,18 @@ export function parseUntrackedListing(stdoutA: string, stdoutB: string): string[
   ].sort((a, b) => a.localeCompare(b));
 }
 
-/**
- * The one diff generator of a worktree's change set (tracked edits and
- * untracked files against HEAD, from a TEMPORARY index) written to a fresh
- * temp file beside `physicalParent`. `writeAndVerifyPatch` saves its output
- * and `verifySavedPatchExact` compares it with a saved patch, so the two can
- * never differ in argv or configuration. The caller owns `tempPath`
- * (move or remove it); the temp index is always removed here.
- */
-async function generateWorktreeDiff(
+export async function writeAndVerifyPatch(
   executor: CommandExecutorPort,
   physicalParent: string,
+  patchPath: string,
   worktreePath: string,
-): Promise<{ readonly outcome: 'diff'; readonly tempPath: string; readonly empty: boolean } | { readonly outcome: 'git-refused' }> {
+): Promise<'preserved' | 'destination-exists' | 'nothing-to-preserve' | 'git-refused'> {
   const mkTemp = await executor.run(
     ['mktemp', path.join(physicalParent, '.fleet-patch.XXXXXX')],
     { timeoutMs: GIT_TIMEOUT_MS },
   );
   if (mkTemp.exitCode !== 0 || mkTemp.error !== undefined) {
-    return { outcome: 'git-refused' };
+    return 'git-refused';
   }
   const tempPath = mkTemp.stdout.trim();
   // SN1: untracked files are part of the preserved change set. They are
@@ -1143,7 +1136,7 @@ async function generateWorktreeDiff(
   );
   if (tempIndexMk.exitCode !== 0 || tempIndexMk.error !== undefined) {
     await executor.run(['rm', '-f', tempPath], { timeoutMs: GIT_TIMEOUT_MS });
-    return { outcome: 'git-refused' };
+    return 'git-refused';
   }
   const tempIndex = tempIndexMk.stdout.trim();
   const cleanupTemps = async (): Promise<void> => {
@@ -1154,7 +1147,7 @@ async function generateWorktreeDiff(
   const filterOverrides = await collectFilterDriverOverrides(executor, worktreePath);
   if (filterOverrides === null) {
     await cleanupTemps();
-    return { outcome: 'git-refused' };
+    return 'git-refused';
   }
   const indexGit = (...args: readonly string[]): string[] => [
     'env',
@@ -1172,7 +1165,7 @@ async function generateWorktreeDiff(
     const run = await executor.run(indexGit(...stage), { timeoutMs: GIT_TIMEOUT_MS });
     if (run.exitCode !== 0 || run.error !== undefined) {
       await cleanupTemps();
-      return { outcome: 'git-refused' };
+      return 'git-refused';
     }
   }
   const diffRun = await executor.run(
@@ -1182,33 +1175,16 @@ async function generateWorktreeDiff(
   await executor.run(['rm', '-f', tempIndex], { timeoutMs: GIT_TIMEOUT_MS });
   if (diffRun.exitCode !== 0 || diffRun.error !== undefined) {
     await executor.run(['rm', '-f', tempPath], { timeoutMs: GIT_TIMEOUT_MS });
-    return { outcome: 'git-refused' };
+    return 'git-refused';
   }
   const sizeCheck = await executor.run(['test', '-s', tempPath], { timeoutMs: GIT_TIMEOUT_MS });
   if (sizeCheck.exitCode === 1) {
-    return { outcome: 'diff', tempPath, empty: true };
+    await executor.run(['rm', '-f', tempPath], { timeoutMs: GIT_TIMEOUT_MS });
+    return 'nothing-to-preserve';
   }
   if (sizeCheck.exitCode !== 0 || sizeCheck.error !== undefined) {
     await executor.run(['rm', '-f', tempPath], { timeoutMs: GIT_TIMEOUT_MS });
-    return { outcome: 'git-refused' };
-  }
-  return { outcome: 'diff', tempPath, empty: false };
-}
-
-export async function writeAndVerifyPatch(
-  executor: CommandExecutorPort,
-  physicalParent: string,
-  patchPath: string,
-  worktreePath: string,
-): Promise<'preserved' | 'destination-exists' | 'nothing-to-preserve' | 'git-refused'> {
-  const generated = await generateWorktreeDiff(executor, physicalParent, worktreePath);
-  if (generated.outcome !== 'diff') {
     return 'git-refused';
-  }
-  const tempPath = generated.tempPath;
-  if (generated.empty) {
-    await executor.run(['rm', '-f', tempPath], { timeoutMs: GIT_TIMEOUT_MS });
-    return 'nothing-to-preserve';
   }
   const move = await executor.run(['mv', '-n', tempPath, patchPath], { timeoutMs: GIT_TIMEOUT_MS });
   if (move.exitCode !== 0 || move.error !== undefined) {
@@ -2601,65 +2577,6 @@ export class WorkspaceAdapter implements WorkspacePort {
       { timeoutMs: GIT_TIMEOUT_MS },
     );
     return result.exitCode === 0 && result.error === undefined;
-  }
-
-  /**
-   * GCPARK1d: true only when the saved patch is BYTE-IDENTICAL to the diff the
-   * worktree would be saved as right now. The diff comes from the same
-   * generator `preserveWorktreeEdits` uses (`generateWorktreeDiff`), so an edit
-   * made after the save, a new untracked file or a changed byte shows up as a
-   * difference. Checks the same path refusals, the clone configuration trust
-   * and that the saved patch is a regular, non-symlink file; only `cmp`'s exit 0
-   * is true. It never writes, moves or removes the saved patch: its own temp
-   * file is the only thing removed.
-   */
-  async verifySavedPatchExact(request: VerifySavedPatchRequest): Promise<boolean> {
-    try {
-      if (worktreeRootRefusal(request.worktreePath) !== null) {
-        return false;
-      }
-      if (patchPathRefusal(request.patchPath, request.worktreePath) !== null) {
-        return false;
-      }
-      let executor: CommandExecutorPort;
-      try {
-        executor = this.executorFor(request.recordedHost);
-      } catch {
-        return false;
-      }
-      const configCheck = await checkCloneConfigTrusted(executor, request.worktreePath, GIT_TIMEOUT_MS);
-      if (configCheck.outcome !== 'trusted') {
-        return false;
-      }
-      const regular = await executor.run(
-        ['sh', '-c', '[ -f "$1" ] && [ ! -L "$1" ]', 'fleet-patch-file', request.patchPath],
-        { timeoutMs: GIT_TIMEOUT_MS },
-      );
-      if (regular.exitCode !== 0 || regular.error !== undefined) {
-        return false;
-      }
-      const physicalParent = await resolvePhysicalPath(executor, path.dirname(request.patchPath), GIT_TIMEOUT_MS);
-      if (physicalParent === null) {
-        return false;
-      }
-      const generated = await generateWorktreeDiff(executor, physicalParent, request.worktreePath);
-      if (generated.outcome !== 'diff') {
-        return false;
-      }
-      try {
-        if (generated.empty) {
-          return false;
-        }
-        const compared = await executor.run(['cmp', '-s', '--', generated.tempPath, request.patchPath], {
-          timeoutMs: GIT_TIMEOUT_MS,
-        });
-        return compared.exitCode === 0 && compared.error === undefined;
-      } finally {
-        await executor.run(['rm', '-f', '--', generated.tempPath], { timeoutMs: GIT_TIMEOUT_MS });
-      }
-    } catch {
-      return false;
-    }
   }
 
   /**

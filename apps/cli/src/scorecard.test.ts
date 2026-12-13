@@ -334,8 +334,8 @@ describe('fleet-v2 scorecard append', () => {
       outcome: 'compared',
       scorecardAbsent: false,
       unknownRowCount: 0,
-      before: { runCount: 1, stoppedRunCount: 1, byFirstPassModel: [{ model: null, runCount: 1, stoppedRunCount: 1 }] },
-      after: { runCount: 0, byFirstPassModel: [] },
+      before: { runCount: 1, stoppedRunCount: 1 },
+      after: { runCount: 0 },
     });
 
     const after = await run(runtime, [

@@ -309,6 +309,11 @@ export class AutoMergeAttemptUseCase implements AutoMergeAttemptPort {
           'the touched paths could not be read',
         ]);
       }
+      if (facts.files.length === 0) {
+        return this.notMerged(headCtx, 'doors-unreadable', 'the attempt diff is empty', [
+          'the attempt diff is empty',
+        ]);
+      }
       touchedPaths = facts.files;
     }
     const ineligibility = autoMergeIneligibility({

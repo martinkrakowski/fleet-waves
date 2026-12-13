@@ -1046,6 +1046,14 @@ describe('AssessHeadAcceptanceUseCase zero-finding pass and the attempt diff fac
     }
   });
 
+  it('an empty diff refuses a zero-finding pass with its own fixed blocker', async () => {
+    const result = await assess(portOf({ outcome: 'read', changedLines: 0, files: [] }));
+    expect(result.outcome).toBe('blocked');
+    if (result.outcome === 'blocked') {
+      expect(result.blockers).toContain('the candidate diff is empty, so a review pass with no findings cannot be accepted');
+    }
+  });
+
   it('keeps today\u2019s result when the port is not wired, and never reads it for a chain subject', async () => {
     expect((await assess(undefined)).outcome).toBe('accepted');
     const port = portOf({ outcome: 'unavailable', reason: 'unreadable' });

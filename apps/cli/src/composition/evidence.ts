@@ -9,7 +9,6 @@ import { types } from 'node:util';
 import { GH_BINARY_CANDIDATES } from '../gh-binary.js';
 
 import {
-  type ApiReviewTelemetryEvent,
   AssessHeadAcceptanceUseCase,
   AttemptOwnerDecisionAdapter,
   createReviewTransportRouter,
@@ -22,7 +21,6 @@ import {
   IndependentReviewAdapter,
   InspectAcceptanceEvidenceUseCase,
   InspectHeadCiStateUseCase,
-  readOwnDataProperty,
   OpenEvidenceAssessmentUseCase,
   OwnerDecisionAdapter,
   RecordFindingDispositionUseCase,
@@ -53,8 +51,6 @@ import type { FleetCliRuntime, FleetCliRuntimeOptions } from '../composition.js'
 import { readOwnerDecisionReferencesFromAttempt } from '@fleet/work-execution';
 
 export interface ComposeEvidenceInput {
-  /** Filled by the composition root once telemetry is composed; absent leaves api review spans off. */
-  readonly reviewTelemetryRef?: { onApiReviewTelemetry?: (event: ApiReviewTelemetryEvent) => unknown };
   readonly stateDir?: string;
   readonly roleExecutors: ReturnType<typeof resolveRoleExecutors>;
   readonly options?: FleetCliRuntimeOptions;
@@ -80,7 +76,6 @@ export function composeEvidence(input: ComposeEvidenceInput) {
     forgeMode,
     coordination,
     runGhSubprocess,
-    reviewTelemetryRef,
   } = input;
 
   // --- evidence-and-acceptance ------------------------------------------------
@@ -140,11 +135,6 @@ export function composeEvidence(input: ComposeEvidenceInput) {
           : {}),
         ...(apiReview.problemCode !== undefined ? { apiConfigProblemCode: apiReview.problemCode } : {}),
         ...(options?.reviewSpawn !== undefined ? { ocmSpawn: options.reviewSpawn } : {}),
-        ...(options?.reviewApiGenerate !== undefined ? { apiGenerate: options.reviewApiGenerate } : {}),
-        // Fire-and-forget by the transport; the optional call is a no-op until telemetry is composed.
-        onApiReviewTelemetry: async (event) => {
-          await reviewTelemetryRef?.onApiReviewTelemetry?.(event);
-        },
         onApiUsage: async (event) => {
           try {
             const inspection = attemptLookup.inspectAttempt
@@ -311,7 +301,7 @@ export function composeEvidence(input: ComposeEvidenceInput) {
     // Forge mode `github` only, as for assessHeadAcceptance; otherwise every
     // head answers unknown / not-configured.
     inspectHeadCiState: new InspectHeadCiStateUseCase(
-      forgeMode === 'github' ? { forgeEvidence, readOwnData: readOwnDataProperty } : { readOwnData: readOwnDataProperty },
+      forgeMode === 'github' ? { forgeEvidence } : {},
     ),
   };
 

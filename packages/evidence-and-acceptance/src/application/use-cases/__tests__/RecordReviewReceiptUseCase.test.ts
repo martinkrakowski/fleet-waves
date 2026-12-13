@@ -260,7 +260,7 @@ describe('RecordReviewReceiptUseCase finding normalisation', () => {
           findingId: 'f-1',
           severity: 'major',
           summary: 'summary for f-1',
-          filePath: 'packages/x/y.ts',
+          filePath: null,
           line: null,
           state: 'fixed',
           dispositionReason: 'caller-supplied reason',
@@ -281,7 +281,7 @@ describe('RecordReviewReceiptUseCase finding normalisation', () => {
         findingId: 'rr-1:f-1',
         severity: 'major',
         summary: 'summary for f-1',
-        filePath: 'packages/x/y.ts',
+        filePath: null,
         line: null,
         state: 'unresolved',
         dispositionReason: null,
@@ -298,7 +298,7 @@ describe('RecordReviewReceiptUseCase finding normalisation', () => {
       findingId: 'f-1',
       severity: 'major' as const,
       summary: 'summary for f-1',
-      filePath: 'packages/x/y.ts',
+      filePath: null,
       line: null,
       state: 'unresolved' as const,
       dispositionReason: null,
@@ -417,7 +417,7 @@ describe('RecordReviewReceiptUseCase finding id scoping', () => {
     findingId,
     severity: 'major',
     summary: `summary for ${findingId}`,
-    filePath: 'packages/x/y.ts',
+    filePath: null,
     line: null,
     state: 'unresolved',
     dispositionReason: null,
@@ -520,90 +520,5 @@ describe('scopeFindingIdsToReceipt blank ids (KF-33b1c Grok re-review)', () => {
       { ...base, findingId: 'review-1' },
     ] as never);
     expect(scoped.map((finding) => finding.findingId)).toEqual(['', '   ', 42, 'rr-1:review-1']);
-  });
-});
-
-describe('RecordReviewReceiptUseCase finding anchors', () => {
-  function finding(overrides: Record<string, unknown>): ReviewFindingRecord {
-    return {
-      findingId: 'f1',
-      severity: 'blocker',
-      summary: 'SUMMARY-TEXT',
-      filePath: 'packages/x/y.ts',
-      line: 3,
-      state: 'unresolved',
-      dispositionReason: null,
-      dispositionEvidenceRef: null,
-      ...overrides,
-    } as ReviewFindingRecord;
-  }
-
-  async function record(findings: unknown[]) {
-    const repo = new InMemoryAssessmentRepo([sampleRecord()]);
-    let saves = 0;
-    const originalSave = repo.saveAssessment.bind(repo);
-    repo.saveAssessment = async (r) => {
-      saves += 1;
-      return originalSave(r);
-    };
-    const result = await new RecordReviewReceiptUseCase({ repo }).recordReviewReceipt({
-      assessmentId: 'asm-1',
-      receipt: sampleReceipt({ result: 'fail', findings: findings as ReviewFindingRecord[] }),
-    });
-    return { result, saves };
-  }
-
-  it.each([null, '', '   ', '/etc/x', '../x', 'a/../x', './a', 'a//b', 'a\\b', 'C:/x', 'a\u0000b', 'a/\u0085/b.ts', 'a\u009fb.ts', ' a/b', 'x'.repeat(501), 7])(
-    'refuses a blocker or major finding whose filePath is %j',
-    async (filePath) => {
-      for (const severity of ['blocker', 'major', 'unknown-level']) {
-        const { result, saves } = await record([finding({ severity, filePath })]);
-        expect(result.outcome).toBe('rejected');
-        expect(saves).toBe(0);
-        if (result.outcome === 'rejected') {
-          expect(result.reason).toBe(
-            'Review receipt has a blocker or major finding that does not cite a repository-relative file',
-          );
-          expect(result.reason).not.toContain('f1');
-          expect(result.reason).not.toContain('SUMMARY-TEXT');
-          expect(result.reason).not.toContain('etc/x');
-        }
-      }
-    },
-  );
-
-  it('accepts a path of exactly 500 characters', async () => {
-    const { result } = await record([finding({ severity: 'blocker', filePath: 'x'.repeat(500) })]);
-    expect(result.outcome).toBe('recorded');
-  });
-
-  it('records minor and nit findings without an anchor, and anchored blockers', async () => {
-    for (const findings of [
-      [finding({ severity: 'minor', filePath: null })],
-      [finding({ severity: 'nit', filePath: '' })],
-      [finding({ severity: 'blocker', filePath: 'packages/x/y.ts' }), finding({ findingId: 'f2', severity: 'minor', filePath: null })],
-    ]) {
-      const { result } = await record(findings);
-      expect(result.outcome).toBe('recorded');
-    }
-  });
-
-  it('refuses a throwing accessor without invoking it and records a receipt with no findings', async () => {
-    let invoked = false;
-    const hostile = finding({});
-    Object.defineProperty(hostile, 'filePath', {
-      enumerable: true,
-      get() {
-        invoked = true;
-        throw new Error('boom');
-      },
-    });
-    const { result } = await record([hostile]);
-    expect(result.outcome).toBe('rejected');
-    expect(invoked).toBe(false);
-    const sev = finding({});
-    Object.defineProperty(sev, 'severity', { enumerable: true, get: () => 'minor' });
-    expect((await record([sev])).result.outcome).toBe('rejected');
-    expect((await record([])).result.outcome).toBe('recorded');
   });
 });

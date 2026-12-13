@@ -73,8 +73,8 @@ describe('HostdSession', () => {
     expect(options.stdio).toEqual(['pipe', 'pipe', 'pipe']);
     expect(options.env).not.toHaveProperty('FLEET_UNLISTED_VARIABLE');
     expect(child.requests()).toEqual([{ v: 1, id: '1', epoch: 0, verb: 'gate.list', args: ARGS }]);
-    child.send({ v: 1, id: '1', ok: true, result: { entries: [], truncated: false, skipped: 0 } });
-    await expect(result).resolves.toEqual({ ok: true, result: { entries: [], truncated: false, skipped: 0 } });
+    child.send({ v: 1, id: '1', ok: true, result: { entries: [] } });
+    await expect(result).resolves.toEqual({ ok: true, result: { entries: [] } });
     await context.session.close();
   });
 
@@ -86,12 +86,12 @@ describe('HostdSession', () => {
     await sent;
     const bytes = Buffer.concat([
       encodeFrame({ v: 1, id: '2', ok: false, error: { code: 'busy' } }),
-      encodeFrame({ v: 1, id: '1', ok: true, result: { entries: [], truncated: false, skipped: 0 } }),
+      encodeFrame({ v: 1, id: '1', ok: true, result: { entries: [] } }),
     ]);
     child.stdout.emit('data', bytes.subarray(0, 7));
     child.stdout.emit('data', bytes.subarray(7));
     await expect(second).resolves.toEqual({ ok: false, kind: 'refusal', code: 'busy' });
-    await expect(result).resolves.toEqual({ ok: true, result: { entries: [], truncated: false, skipped: 0 } });
+    await expect(result).resolves.toEqual({ ok: true, result: { entries: [] } });
     expect(context.session.closed).toBe(false);
     expect(context.spawner).toHaveBeenCalledTimes(1);
     await context.session.close();
@@ -136,12 +136,12 @@ describe('HostdSession', () => {
   });
 
   const badResponses: [string, unknown][] = [
-    ['another version', { v: 2, id: '1', ok: true, result: { entries: [], truncated: false, skipped: 0 } }],
-    ['a non-string id', { v: 1, id: 1, ok: true, result: { entries: [], truncated: false, skipped: 0 } }],
-    ['a non-boolean ok', { v: 1, id: '1', ok: 'yes', result: { entries: [], truncated: false, skipped: 0 } }],
-    ['result and error', { v: 1, id: '1', ok: true, result: { entries: [], truncated: false, skipped: 0 }, error: { code: 'busy' } }],
+    ['another version', { v: 2, id: '1', ok: true, result: { entries: [] } }],
+    ['a non-string id', { v: 1, id: 1, ok: true, result: { entries: [] } }],
+    ['a non-boolean ok', { v: 1, id: '1', ok: 'yes', result: { entries: [] } }],
+    ['result and error', { v: 1, id: '1', ok: true, result: { entries: [] }, error: { code: 'busy' } }],
     ['an unknown error code', { v: 1, id: '1', ok: false, error: { code: 'nope' } }],
-    ['an unmatched id', { v: 1, id: '9', ok: true, result: { entries: [], truncated: false, skipped: 0 } }],
+    ['an unmatched id', { v: 1, id: '9', ok: true, result: { entries: [] } }],
     ['a result the verb decoder refuses', { v: 1, id: '1', ok: true, result: { entries: 'none' } }],
     ['a second hello', HELLO],
   ];
@@ -184,8 +184,8 @@ describe('HostdSession', () => {
     expect(child.kill).not.toHaveBeenCalled();
     const next = context.session.verb('gate.list', ARGS);
     await vi.waitFor(() => expect(child.requests()).toHaveLength(1));
-    child.send({ v: 1, id: child.requests()[0].id, ok: true, result: { entries: [], truncated: false, skipped: 0 } });
-    await expect(next).resolves.toEqual({ ok: true, result: { entries: [], truncated: false, skipped: 0 } });
+    child.send({ v: 1, id: child.requests()[0].id, ok: true, result: { entries: [] } });
+    await expect(next).resolves.toEqual({ ok: true, result: { entries: [] } });
   });
 
   it('control characters in the stderr tail never reach the failure reason', async () => {
@@ -269,7 +269,7 @@ describe('HostdSession', () => {
     vi.useFakeTimers();
     const context = harness();
     const { result, child } = await inFlight(context);
-    child.send({ v: 1, id: '1', ok: true, result: { entries: [], truncated: false, skipped: 0 } });
+    child.send({ v: 1, id: '1', ok: true, result: { entries: [] } });
     await result;
     expect(child.unref).toHaveBeenCalled();
     expect(child.stdin.unref).toHaveBeenCalled();

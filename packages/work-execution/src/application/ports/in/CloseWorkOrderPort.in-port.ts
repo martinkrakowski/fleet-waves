@@ -39,7 +39,7 @@ export type CloseWorkOrderRefusal =
   /** The forge could not be read, or answered without what the check needs. */
   | 'pr-unverifiable'
   | 'driver-lease-live'
-  /** The pull-request path needs the driver-lease guard (and a stop recorder for parked runs), which this build did not wire: run `fleet-v2 conductor close-work-order` instead. */
+  /** The pull-request path needs the driver-lease guard (and a stop recorder for parked runs), which this build did not wire. */
   | 'needs-lease-wiring';
 
 export type CloseWorkOrderResult =

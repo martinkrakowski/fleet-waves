@@ -311,6 +311,21 @@ function collectReviewBlockers(
           ),
         );
       }
+      // A diff with no changed files is likewise never a measured small diff.
+      if (
+        diffFacts !== undefined &&
+        diffFacts !== REVIEW_DIFF_FACTS_UNREADABLE &&
+        diffFacts.files.length === 0 &&
+        receipt.result === 'pass' &&
+        receipt.findings.length === 0
+      ) {
+        blockers.push(
+          acceptanceBlocker(
+            'review-missing',
+            'the candidate diff is empty, so a review pass with no findings cannot be accepted',
+          ),
+        );
+      }
       continue;
     }
     if (

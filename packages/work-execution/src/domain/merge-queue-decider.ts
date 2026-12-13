@@ -116,18 +116,6 @@ export interface MergeStepFacts {
   readonly updatesInLastHour: number | 'unknown';
   readonly pendingUpdateSinceIso?: string | null;
   readonly premergeCarry: MergePremergeCarryFact;
-  /**
-   * F223B7, set only for an adopted entry (no run, a readable adoption). Absent
-   * keeps today's behaviour exactly. Whether the base branch requires
-   * up-to-date branches: `false` never updates the branch, `'unknown'` waits.
-   */
-  readonly branchUpToDateRequired?: boolean | 'unknown';
-  /** F223B7: the closed refusal code of an adopted entry's carry; null or absent when none. */
-  readonly carryReason?: string | null;
-  /** F223B7: since when the adopted carry has been unknown (the head's enqueue time); null or absent when not waiting. */
-  readonly carryWaitingSinceIso?: string | null;
-  /** F223B7: true only for an adopted entry. Below Tier 2 it asks for the premerge status to be posted again. */
-  readonly adopted?: boolean;
   readonly disjointness: MergeDisjointnessFact;
   readonly macosVerification: MergeMacosVerificationFact;
   readonly veto?: MergeQueueVetoRecord | null;
@@ -171,7 +159,7 @@ export type MergeStepExecutionMode = 'live' | 'shadow';
 export type MergeStepWaitReason =
   | 'terminal' | 'halted' | 'paused' | 'backoff' | 'updating' | 'checks-pending'
   | 'threads-unknown' | 'not-queue-head' | 'already-merged' | 'pr-unknown'
-  | 'checks-unknown' | 'updates-unknown' | 'premerge-carry-unknown' | 'ruleset-unknown' | 'disjointness-unknown'
+  | 'checks-unknown' | 'updates-unknown' | 'premerge-carry-unknown' | 'disjointness-unknown'
   | 'merge-state-unknown' | 'merge-state-blocked' | 'macos-unknown' | 'head-reread-unknown'
   | 'unverified-head' | 'facts-inconsistent' | 'base-unobserved' | 'base-mismatch';
 
@@ -511,27 +499,10 @@ function validateFacts(raw: unknown): Read<MergeStepFacts> {
     if (!updatesOk) {
       return { ok: false };
     }
-    if (!adoptedFactsOk(raw)) {
-      return { ok: false };
-    }
     return { ok: true, value: raw as unknown as MergeStepFacts };
   } catch {
     return { ok: false };
   }
-}
-
-/** The optional adopted-entry facts are each absent or well formed; anything else refuses the whole fact set. */
-function adoptedFactsOk(raw: Record<string, unknown>): boolean {
-  const strict = raw.branchUpToDateRequired;
-  const reason = raw.carryReason;
-  const since = raw.carryWaitingSinceIso;
-  const adopted = raw.adopted;
-  return (
-    (strict === undefined || typeof strict === 'boolean' || strict === 'unknown') &&
-    (reason === undefined || reason === null || (typeof reason === 'string' && LANE_RUN_JOURNAL_REASON_CODE_PATTERN.test(reason))) &&
-    (since === undefined || since === null || isZonedIsoDateTime(since)) &&
-    (adopted === undefined || typeof adopted === 'boolean')
-  );
 }
 
 /** A hold needs `hold-for-human` at or above the policy confidence; every other outcome passes. */
@@ -767,7 +738,6 @@ function classifyContext(
   entry: MergeQueueEntryRecord,
   policy: NormalizedMergeRepoPolicy,
   elapsedMs: number,
-  adopted: boolean,
 ): ContextVerdict {
   if (fact.state === 'pending') {
     return 'pending';
@@ -777,10 +747,6 @@ function classifyContext(
   }
   if (fact.state === 'missing') {
     if (name === 'premerge' && entry.tier === 2 && entry.enqueuedBy === 'update') {
-      return 'defer-carry';
-    }
-    // F223B7: an adopted entry below Tier 2 has no receipt to carry; the premerge status is posted again.
-    if (name === 'premerge' && adopted && entry.tier < 2) {
       return 'defer-carry';
     }
     return elapsedMs < contextGraceMinutes(name, policy) * 60_000 ? 'pending' : 'failed';
@@ -876,7 +842,7 @@ function checksStep(
     if (!read.ok) {
       return { decision: FACTS_INCONSISTENT, deferCarry: false };
     }
-    const verdict = classifyContext(read.value, name, entry, policy, elapsedMs, facts.adopted === true);
+    const verdict = classifyContext(read.value, name, entry, policy, elapsedMs);
     if (verdict === 'pending') {
       anyPending = true;
     } else if (verdict === 'failed' && firstFailed === null) {
@@ -922,35 +888,17 @@ function threadsStep(entry: MergeQueueEntryRecord, facts: MergeStepFacts): Merge
   return count > 0 ? parkNoBackoff(entry, 'threads', null) : null;
 }
 
-/** F223B7: how long an adopted entry's carry evidence may stay unknown before the entry parks. */
-export const MERGE_ADOPTED_CARRY_WAIT_MINUTES = 30;
-
 function carryStep(
   entry: MergeQueueEntryRecord,
   facts: MergeStepFacts,
   policy: NormalizedMergeRepoPolicy,
-  nowMs: number,
 ): MergeStepDecision | null {
-  if (facts.adopted === true && entry.tier < 2) {
-    // Action only: there is no receipt below Tier 2, so the premerge status is posted again, never carried.
-    return actDecision({
-      action: 'premerge-carry',
-      expectedHeadOid: entry.headOid,
-      receiptHeadOid: null,
-      oneWayShadowReason: 'would-post-status',
-      shadow: policy.shadow,
-    });
-  }
   const carry = facts.premergeCarry;
   if (carry.status === 'unknown') {
-    const since = facts.carryWaitingSinceIso;
-    if (typeof since === 'string' && nowMs - Date.parse(since) > MERGE_ADOPTED_CARRY_WAIT_MINUTES * 60_000) {
-      return parkNoBackoff(entry, 'carry-evidence-timeout', null);
-    }
     return waitDecision('premerge-carry-unknown');
   }
   if (carry.status === 'ineligible') {
-    return parkNoBackoff(entry, 'premerge', typeof facts.carryReason === 'string' ? facts.carryReason : null);
+    return parkNoBackoff(entry, 'premerge', null);
   }
   if (carry.status === 'eligible') {
     if (!isMergeHex40(carry.receiptHeadOid)) {
@@ -1182,7 +1130,7 @@ function decideRows(
     return threads;
   }
   if (checks.deferCarry) {
-    const carry = carryStep(entry, facts, policy, nowMs);
+    const carry = carryStep(entry, facts, policy);
     if (carry !== null) {
       return carry;
     }
@@ -1222,14 +1170,6 @@ function updateRowStep(
   }
   if (pr.mergeStateStatus !== 'BEHIND') {
     return null;
-  }
-  // F223B7: an adopted entry on a base that does not require up-to-date branches is never updated; an
-  // unreadable ruleset waits rather than updates. Absent or true keeps today's rows.
-  if (facts.branchUpToDateRequired === false) {
-    return null;
-  }
-  if (facts.branchUpToDateRequired === 'unknown') {
-    return waitDecision('ruleset-unknown');
   }
   if (!policy.updateBranch) {
     return parkNoBackoff(entry, 'update-refused', null);

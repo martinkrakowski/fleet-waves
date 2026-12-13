@@ -7,7 +7,6 @@
  * against a fake-acting `AdvanceLaneRunUseCase`.
  */
 
-import { types } from 'node:util';
 import { crashedStartNoticeSummary } from '../../../domain/start-incomplete-fact.js';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -316,7 +315,6 @@ function makeHarness(options: HarnessOptions = {}) {
     runJournal,
     cancelPreparedAttempt,
     computeDigest: (content) => DIGEST.slice(0, 8) + String(content.length).padStart(56, '0'),
-    isProxy: types.isProxy,
   });
 
   return {

@@ -1,9 +1,8 @@
 /**
- * STATUSCOST1b: the `FLEET_RUN_JOURNAL_READ_CACHE` switch does not change what
- * `conductor run --dry-run --once` prints. This pass does not read the run journal (the file below is
- * present but untouched), so this proves the switch is inert for the dry-run output; the cache's
- * own behaviour is covered by the adapter's read-cache tests. Excluded from the comparison, by name:
- * the `stateReads` counts and every duration or clock field.
+ * STATUSCOST1b: `conductor run --dry-run --once` prints the same output with the run-journal read
+ * cache on and off. Excluded from the comparison, by name: the `stateReads` counts and every
+ * duration or clock field (noteStateRead counts feed the pass timing, and a cache hit reads less by
+ * design).
  */
 
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -49,7 +48,7 @@ function normalise(text: string): string {
     .replace(/\b\d+(\.\d+)?ms\b/g, '0ms');
 }
 
-describe('conductor run --dry-run with the run-journal read cache switch', { timeout: 60_000 }, () => {
+describe('conductor run --dry-run with the run-journal read cache', { timeout: 60_000 }, () => {
   const savedTmpdir = process.env.TMPDIR;
   let privateTmp = '';
   let dir = '';
@@ -92,7 +91,7 @@ describe('conductor run --dry-run with the run-journal read cache switch', { tim
     return { code, stdout: out.join(''), stderr: err.join('') };
   }
 
-  it('prints equal output whether the read-cache switch is on or off (the pass does not read the journal)', async () => {
+  it('prints equal output with the cache on and off', async () => {
     await fs.writeFile(
       path.join(dir, 'run-journal.json'),
       `${JSON.stringify(Array.from({ length: 12 }, (_unused, n) => entry(n + 1)), null, 2)}\n`,

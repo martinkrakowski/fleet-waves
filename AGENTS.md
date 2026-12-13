@@ -87,28 +87,9 @@ runner environment allowlist to smuggle a setting through.
   models (an empty list skips the step, since nothing could be checked), a missing setting skips the step with a fixed code, and the token file is read per send and is
   never placed on a command line.
 
-- `FLEET_LAND_RECEIPT_DIR` — absolute real directory (no symlink on any path component, no
-  trailing slash) holding the premerge receipt files `receipt-<pr>`, each with an exact `Head:`
-  line and an optional `Family:` line, accepted only for a family of the installation's configured
-  seats. One directory per repository.
-- `FLEET_LAND_RESTRICTED_PATHS_FILE` — absolute path of an operator file outside tracked content,
-  one file per repository, one repo-relative path root per line, `#` comments; opened once per call
-  without following links, and any doubt refuses.
-
 - `FLEET_API_URL` — the server-side base URL for `@fleet/api`. The web client
   prefers it, falls back to `NEXT_PUBLIC_FLEET_API_URL`, and falls back again to
   the fixture set when neither is configured.
-
-- `FLEET_RUNNER_TRUSTED_PROXIES` — API process only. Comma-separated peer addresses of
-  TLS-terminating proxies trusted for `/runner` requests, each spelled exactly as Node reports a
-  peer address (no CIDR, hostnames, spaces or zone ids; a mapped IPv4 peer is `::ffff:a.b.c.d`).
-  Absent or empty trusts no proxy; a malformed value stops the API from starting. Never passed
-  to a runner.
-
-- `FLEET_RUNNER_DIGEST_FILE` — API process only. Absolute path to the runner digest file, used
-  exactly as written (never trimmed or resolved). Absent leaves the `/runner` routes unmounted
-  (a fixed 404); setting it mounts the lease pull and frames routes. An unreadable or malformed
-  file stops the API from starting. Never passed to a runner.
 
 - `AGY_BIN` — set in the lane host's own environment (never added to the runner
   environment allow-list) to override the agy binary used by `bin/agy-run`, the agy

@@ -138,10 +138,6 @@ function readPassOutcomeRecord(item: unknown): RecordRead {
   if (snapshot === null) {
     return { ok: false, reason: 'store-unreadable' };
   }
-  // A record carrying its own `constructor` or `prototype` key is not one this store wrote.
-  if (Object.hasOwn(snapshot, 'constructor') || Object.hasOwn(snapshot, 'prototype')) {
-    return { ok: false, reason: 'store-unreadable' };
-  }
   if (snapshot.schemaVersion !== undefined && snapshot.schemaVersion !== SCHEMA_VERSION) {
     return { ok: false, reason: 'unknown-schema-version' };
   }

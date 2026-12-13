@@ -121,13 +121,6 @@ describe('withFileLock takeover of a gone holder (copy-parity suite)', () => {
     await refused(`${DEAD_PID}-${HEX}-${Date.now() - 86_400_000}`, 'unattributed-legacy');
   });
 
-  it('judges the lock age from the open descriptor, never from a second lookup by path', async () => {
-    await fs.writeFile(lockPath, json(), 'utf8');
-    const byPath = vi.spyOn(fs, 'stat');
-    await withFileLock(lockPath, () => undefined, probes);
-    expect(byPath.mock.calls.filter(([target]) => String(target) === lockPath)).toEqual([]);
-  });
-
   it('refuses an empty lock with reason empty-lock', async () => {
     await refused('', 'empty-lock');
   });

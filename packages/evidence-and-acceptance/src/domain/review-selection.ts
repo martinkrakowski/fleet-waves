@@ -240,6 +240,11 @@ function requiresNonZeroFindingReview(diffFacts: unknown): boolean {
     if (!Array.isArray(files)) {
       return true;
     }
+    // An empty diff (no changed files) is not a measured small diff: a pass that
+    // reviewed nothing is never accepted.
+    if (files.length === 0) {
+      return true;
+    }
     let relevant = false;
     for (let index = 0; index < files.length; index += 1) {
       const descriptor = Object.getOwnPropertyDescriptor(files, index);

@@ -519,10 +519,6 @@ describe('gate.start handler', () => {
       // timeoutSeconds + 3: the backup kill at timeoutSeconds + 5 must not be what ends the job.
       await until(() => existsSync(path.join(jobDir, 'exit')), 4000);
       expect(existsSync(path.join(jobDir, 'exit'))).toBe(true);
-      // The exit record can land before the kernel has finished delivering SIGKILL to the rest of
-      // the group, so wait for the grandchild to go. Still failing if KILL never reaches it.
-      const target = grandchild;
-      await until(() => !alive(target), 3000);
       expect(alive(grandchild)).toBe(false);
     } finally {
       if (grandchild !== undefined && alive(grandchild)) process.kill(grandchild, 'SIGKILL');

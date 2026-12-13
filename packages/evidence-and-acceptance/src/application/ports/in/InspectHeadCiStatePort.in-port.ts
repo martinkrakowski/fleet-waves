@@ -8,23 +8,9 @@ export type HeadCiState = (typeof HEAD_CI_STATES)[number];
 export const HEAD_CI_REASONS = ['read', 'not-configured', 'invalid-head', 'unreadable', 'head-moved'] as const;
 export type HeadCiReason = (typeof HEAD_CI_REASONS)[number];
 
-export const HEAD_REQUIRED_CONTEXTS_STATUSES = ['known', 'absent', 'empty', 'malformed', 'unreadable'] as const;
-export type HeadRequiredContextsStatus = (typeof HEAD_REQUIRED_CONTEXTS_STATUSES)[number];
-
-/** One own property read for what it is: a data value, nothing there, or an accessor (never run). */
-export type OwnDataRead =
-  | { readonly kind: 'data'; readonly value: unknown }
-  | { readonly kind: 'absent' }
-  | { readonly kind: 'accessor' };
-
-/** Reads one own property of `source` without running a getter or a Proxy trap. */
-export type ReadOwnData = (source: object, key: string) => OwnDataRead;
-
 export interface InspectHeadCiStateRequest {
   /** 40 lowercase hex. */
   readonly candidateHeadSha: string;
-  /** Required check names; absent, empty or malformed makes every failing check block. */
-  readonly requiredContexts?: readonly string[];
 }
 
 export interface InspectHeadCiStateResult {
@@ -32,9 +18,6 @@ export interface InspectHeadCiStateResult {
   readonly state: HeadCiState;
   /** `read` exactly when `state` is `pending`, `passed` or `failed`. */
   readonly reason: HeadCiReason;
-  /** Failing checks that are not required (reported, never blocking). */
-  readonly nonRequiredFailingChecks?: readonly string[];
-  readonly requiredContextsStatus?: HeadRequiredContextsStatus;
 }
 
 export interface InspectHeadCiStatePort {

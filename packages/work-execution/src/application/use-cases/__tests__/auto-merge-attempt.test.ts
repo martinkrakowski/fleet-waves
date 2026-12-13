@@ -972,6 +972,15 @@ describe('AutoMergeAttemptUseCase touched paths (read-only diff facts)', () => {
     }
   });
 
+  it('an empty diff keeps the door shut and never runs the door check', async () => {
+    const built = build({ attemptDiffFacts: factsPort({ outcome: 'read', changedLines: 0, files: [] }) });
+    await seed(built);
+    const result = await built.run();
+    expect(result).toMatchObject({ outcome: 'not-merged', reason: 'doors-unreadable', route: 'attention' });
+    expect(built.gate.calls).toBe(0);
+    expect(built.forge.calls).toBe(0);
+  });
+
   it('keeps today’s behaviour when the port is not wired', async () => {
     const built = build();
     await seed(built);

@@ -21,8 +21,6 @@ export const PARK_RELEASE_MAX_GRACE_MINUTES = 10_080;
 /** The most worktrees one sweep releases when the caller names no cap. */
 export const PARK_RELEASE_DEFAULT_MAX_RELEASES = 8;
 export const PARK_RELEASE_MAX_MAX_RELEASES = 256;
-export const PARK_RELEASE_DEFAULT_MAX_EXAMINED = 256;
-export const PARK_RELEASE_MAX_MAX_EXAMINED = 4096;
 
 /** The version tag of the `worktree-released` journal detail. */
 export const WORKTREE_RELEASED_DETAIL_VERSION = 'worktree-released/v1';
@@ -50,9 +48,7 @@ export type WorktreeReleaseRefusalReason =
   | 'state-changed'
   | 'remove-refused'
   | 'remove-unknown'
-  | 'journal-failed'
-  | 'protected-branch'
-  | 'stopped';
+  | 'journal-failed';
 
 /** Why a parked run was left alone without a refusal. */
 export type WorktreeReleaseSkipReason =
@@ -82,14 +78,10 @@ export type ParkReleaseConfigRead =
       readonly nowIso: string | null;
       readonly dryRun: boolean;
       readonly maxReleases: number;
-      /** Epoch milliseconds after which no further run is started; null for none. */
-      readonly deadlineAtMs: number | null;
-      /** Most parked runs examined in one call (released, refused or skipped alike). */
-      readonly maxExamined: number;
     }
   | { readonly ok: false; readonly reason: 'invalid-input' };
 
-const CONFIG_KEYS: ReadonlySet<string> = new Set(['dryRun', 'graceMinutes', 'nowIso', 'maxReleases', 'deadlineAtMs', 'maxExamined']);
+const CONFIG_KEYS: ReadonlySet<string> = new Set(['dryRun', 'graceMinutes', 'nowIso', 'maxReleases']);
 const INVALID = { ok: false, reason: 'invalid-input' } as const;
 
 /** True for a zoned ISO-8601 instant that parses. Never throws. */
@@ -109,7 +101,7 @@ function boundedInteger(value: unknown, min: number, max: number): value is numb
 /**
  * Read a release request once. `dryRun` is required and boolean; `graceMinutes`
  * (default 30, whole minutes 1 to 10080), `nowIso` (zoned instant) and
- * `maxReleases` (1 to 256, default 8) `deadlineAtMs` (a positive safe integer: no run is examined after it) and `maxExamined` (1 to 4096, default 256: parked runs examined per call, whatever their outcome) are optional; any other key, a Proxy, an
+ * `maxReleases` (1 to 256, default 8) are optional; any other key, a Proxy, an
  * accessor, a non-plain object, `null` or `undefined` is refused.
  */
 export function parseParkReleaseConfig(input: unknown, isProxy: IsProxy): ParkReleaseConfigRead {
@@ -151,21 +143,7 @@ export function parseParkReleaseConfig(input: unknown, isProxy: IsProxy): ParkRe
     }
     maxReleases = record['maxReleases'];
   }
-  let deadlineAtMs: number | null = null;
-  if (Object.hasOwn(record, 'deadlineAtMs')) {
-    if (!boundedInteger(record['deadlineAtMs'], 1, Number.MAX_SAFE_INTEGER)) {
-      return INVALID;
-    }
-    deadlineAtMs = record['deadlineAtMs'];
-  }
-  let maxExamined = PARK_RELEASE_DEFAULT_MAX_EXAMINED;
-  if (Object.hasOwn(record, 'maxExamined')) {
-    if (!boundedInteger(record['maxExamined'], 1, PARK_RELEASE_MAX_MAX_EXAMINED)) {
-      return INVALID;
-    }
-    maxExamined = record['maxExamined'];
-  }
-  return { ok: true, graceMinutes, nowIso, dryRun: record['dryRun'], maxReleases, deadlineAtMs, maxExamined };
+  return { ok: true, graceMinutes, nowIso, dryRun: record['dryRun'], maxReleases };
 }
 
 /**
@@ -197,23 +175,6 @@ export function isSafeParkBranchName(value: unknown): value is string {
     BRANCH_PATTERN.test(value) &&
     !value.includes('..') &&
     !value.split('/').some((part) => part.endsWith('.lock') || part.endsWith('.'))
-  );
-}
-
-const PROTECTED_PARK_BRANCHES: readonly string[] = ['main', 'master', 'HEAD', 'trunk', 'release'];
-
-/**
- * A branch a release must never push to: the protected names, `release/*`,
- * `releases/*`, any `refs/` spelling, and the project's own default branch
- * (the same set `SweepChainsUseCase` protects, plus the profile's default).
- */
-export function isProtectedParkBranchName(branchName: string, defaultBranch?: string | null): boolean {
-  return (
-    PROTECTED_PARK_BRANCHES.includes(branchName) ||
-    branchName.startsWith('release/') ||
-    branchName.startsWith('releases/') ||
-    branchName.startsWith('refs/') ||
-    (typeof defaultBranch === 'string' && defaultBranch !== '' && branchName === defaultBranch)
   );
 }
 

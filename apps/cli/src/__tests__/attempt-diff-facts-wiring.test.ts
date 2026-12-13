@@ -5,10 +5,10 @@ import { execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EvidenceAssessmentRecord } from '@fleet/evidence-and-acceptance';
-import type { AttemptRecord } from '@fleet/work-execution';
+import { AttemptDiffFactsAdapter, type AttemptRecord } from '@fleet/work-execution';
 import { assessmentIdForAttempt, createFleetCliRuntime } from '../composition.js';
 
 /**
@@ -160,8 +160,14 @@ describe('Fleet CLI attempt diff facts binding', () => {
   });
 
   it('does not read the diff for a review that carries a finding', async () => {
-    const result = await assess('attempt-nit', 'head-sha-nit', true);
-    expect(result.outcome).not.toBe('rejected');
+    const spy = vi.spyOn(AttemptDiffFactsAdapter.prototype, 'readAttemptDiffFacts');
+    try {
+      const result = await assess('attempt-nit', 'head-sha-nit', true);
+      expect(result.outcome).not.toBe('rejected');
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('accepts a zero-finding pass whose diff is small and readable from the project clone', async () => {

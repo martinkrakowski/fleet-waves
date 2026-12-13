@@ -47,37 +47,20 @@ export function pinnedLocalGitArgv(repoOrWorktreePath: string, gitArgs: readonly
   ];
 }
 
-/**
- * One git call that reaches the remote, pinned. A `push` runs the fixed
- * receive-pack, no hooks, no submodule recursion, no tags pushed along and no signed push; the caller passes the
- * literal remote `origin` and one refspec as the trailing arguments.
- */
+/** One git call that reaches the remote, pinned. */
 export function pinnedRemoteGitArgv(
   repoPath: string,
-  subcommand: 'fetch' | 'ls-remote' | 'push',
+  subcommand: 'fetch' | 'ls-remote',
   trailingArgs: readonly string[],
 ): string[] {
   return [
     'env', ...CLONE_REMOTE_GIT_ENV_VARS,
     'git', '-C', repoPath, ...CLONE_GIT_CONFIG_PINS,
-    subcommand,
-    ...(subcommand === 'push'
-      ? ['--receive-pack=git-receive-pack', '--no-verify', '--no-recurse-submodules', '--no-follow-tags', '--no-signed']
-      : ['--upload-pack=git-upload-pack']),
+    subcommand, '--upload-pack=git-upload-pack',
     ...(subcommand === 'fetch' ? ['--no-auto-maintenance', '--no-recurse-submodules'] : []),
     ...trailingArgs,
   ];
 }
-
-/**
- * Extra configuration keys a PUSH refuses, on top of the clone's untrusted set:
- * a push target, push refspec, mirror setting or push option the clone carries
- * could redirect or widen the one fixed refspec a release pushes.
- */
-export const CLONE_UNTRUSTED_PUSH_CONFIG_KEY_PATTERNS: readonly RegExp[] = [
-  /^remote\..+\.(pushurl|push|mirror)$/is,
-  /^push\.pushoption$/is,
-];
 
 /**
  * The helper-key set of `scripts/lane-diff-check.sh` (`HELPER_KEYS`), verbatim.
@@ -128,16 +111,13 @@ function maskKey(key: string): string {
  * Untrusted keys among NUL-delimited key names: masked, lowercased,
  * deduplicated, at most 16, never a value.
  */
-export function findUntrustedCloneConfigKeys(configNamesStdout: string, extraPatterns: readonly RegExp[] = []): string[] {
+export function findUntrustedCloneConfigKeys(configNamesStdout: string): string[] {
   const found = new Set<string>();
   for (const key of configNamesStdout.split('\0')) {
     if (key === '') {
       continue;
     }
-    if (
-      CLONE_UNTRUSTED_CONFIG_KEY_PATTERNS.some((pattern) => pattern.test(key)) ||
-      extraPatterns.some((pattern) => pattern.test(key))
-    ) {
+    if (CLONE_UNTRUSTED_CONFIG_KEY_PATTERNS.some((pattern) => pattern.test(key))) {
       found.add(maskKey(key));
       if (found.size >= MAX_REPORTED_KEYS) {
         break;
@@ -260,7 +240,6 @@ export async function checkCloneConfigTrusted(
   clonePath: string,
   timeoutMs: number,
   expectedRepository?: string,
-  extraKeyPatterns: readonly RegExp[] = [],
 ): Promise<CloneConfigCheck> {
   try {
     const run = await executor.run(
@@ -273,7 +252,7 @@ export async function checkCloneConfigTrusted(
     if (run.exitCode === null || run.error !== undefined || run.exitCode !== 0) {
       return { outcome: 'unknown' };
     }
-    const keys = findUntrustedCloneConfigKeys(run.stdout, extraKeyPatterns);
+    const keys = findUntrustedCloneConfigKeys(run.stdout);
     if (keys.length > 0) {
       return { outcome: 'refused', reason: 'clone-config-untrusted', keys };
     }

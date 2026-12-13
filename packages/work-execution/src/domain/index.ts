@@ -2,7 +2,6 @@
 
 export * from "./adaptive-admission.js";
 export * from "./admission-order.js";
-export * from "./adopted-carry.js";
 export * from "./artifact-manifest.js";
 export * from "./attempt-environment.js";
 export * from "./attempt-quota-reaper.js";
@@ -49,8 +48,6 @@ export * from "./invariant-doctor.js";
 export * from "./killall-drill.js";
 export * from "./killall-stop.js";
 export * from "./land-adoption.js";
-export * from "./land-adoption-rereview.js";
-export * from "./land-shadow-comparator.js";
 export * from "./lane-activity-records.js";
 export * from "./lane-diff-check.js";
 export * from "./lane-history.js";

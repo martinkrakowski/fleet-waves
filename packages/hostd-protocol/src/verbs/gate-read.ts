@@ -10,7 +10,6 @@ export const GATE_LIST_STATES = ['running', 'finished', 'timed-out', 'died', 'lo
 export type GateListState = (typeof GATE_LIST_STATES)[number];
 
 export const GATE_LIST_MAX_ENTRIES = 512;
-export const GATE_LIST_MAX_SKIPPED = 1_000_000;
 
 export interface GatePollArgs {
   readonly jobRef: string;
@@ -39,16 +38,12 @@ export interface GateListEntry {
 
 export interface GateListResult {
   readonly entries: readonly GateListEntry[];
-  /** `true` when the listing may be incomplete; an agent that does not send the flag is treated as truncating. */
-  readonly truncated: boolean;
-  /** How many directory names the agent skipped while listing. */
-  readonly skipped: number;
 }
 
 const POLL_ARGS_KEYS = ['jobRef'] as const;
 const POLL_RESULT_KEYS = ['state', 'start', 'deadline', 'code', 'ended', 'mac'] as const;
 const LIST_ARGS_KEYS = ['prefixes'] as const;
-const LIST_RESULT_KEYS = ['entries', 'truncated', 'skipped'] as const;
+const LIST_RESULT_KEYS = ['entries'] as const;
 const LIST_ENTRY_KEYS = ['jobRef', 'state', 'start', 'deadline', 'runId'] as const;
 const PREFIX_PATTERN = /^[0-9a-f]{24}$/;
 const MAX_MAC_LENGTH = 64;
@@ -118,12 +113,6 @@ export function decodeGateListResult(input: unknown): DecodeResult<GateListResul
   if (!shape.ok) return shape;
   const listed = readList(shape.value.get('entries'), GATE_LIST_MAX_ENTRIES);
   if (!listed.ok) return listed;
-  const truncatedField = shape.value.get('truncated');
-  if (truncatedField !== undefined && typeof truncatedField !== 'boolean') return fail('invalid-field');
-  const truncated = truncatedField ?? true;
-  const skippedField = shape.value.get('skipped');
-  const skipped = skippedField === undefined ? 0 : skippedField;
-  if (!isNonNegativeSafeInteger(skipped) || skipped > GATE_LIST_MAX_SKIPPED) return fail('invalid-field');
   const entries: GateListEntry[] = [];
   for (const item of listed.value) {
     const entry = readNestedFields(item, LIST_ENTRY_KEYS);
@@ -138,5 +127,5 @@ export function decodeGateListResult(input: unknown): DecodeResult<GateListResul
     if (runId !== null && !boundedText(runId)) return fail('invalid-field');
     entries.push({ jobRef, state, start, deadline, runId });
   }
-  return { ok: true, value: { entries, truncated, skipped } };
+  return { ok: true, value: { entries } };
 }

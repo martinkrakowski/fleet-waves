@@ -9,7 +9,6 @@
  */
 
 import type { EvidenceAssessmentRecord, ReviewFindingRecord } from '../../domain/evidence-records.js';
-import { findingsAreRepoAnchored } from '../../domain/finding-citations.js';
 import { EvidenceAssessment } from '../../domain/entities/EvidenceAssessment.js';
 import { AssessmentState } from '../../domain/value-objects/AssessmentState.vo.js';
 import { ReviewReceipt, isSameModelFamily, underlyingModelFamily } from '../../domain/entities/ReviewReceipt.js';
@@ -32,8 +31,6 @@ const NOT_IMPLEMENTED = 'Not implemented: RecordReviewReceiptUseCase';
 function isNonEmptyTrimmedString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
-
-const ANCHOR_REFUSAL = 'Review receipt has a blocker or major finding that does not cite a repository-relative file';
 
 /**
  * Rewrite each finding's id to `<receiptId>:<findingId>` unless it already
@@ -182,10 +179,6 @@ export class RecordReviewReceiptUseCase implements RecordReviewReceiptPort {
       if (check.outcome === 'refused') {
         return { outcome: 'rejected', reason: check.reason };
       }
-    }
-
-    if (!findingsAreRepoAnchored(receipt.findings)) {
-      return { outcome: 'rejected', reason: ANCHOR_REFUSAL };
     }
 
     // Caller-supplied finding states are not trusted: every incoming finding is

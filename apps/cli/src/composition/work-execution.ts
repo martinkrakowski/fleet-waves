@@ -10,7 +10,6 @@ import { join } from 'node:path';
 import { withFileLock, writeJsonAtomically } from '../file-store.js';
 import { newUlid } from '../ulid.js';
 import { autoMergeSettingsFromLoad } from '../auto-merge-settings.js';
-import { buildWorktreeRecreate } from './worktree-recreate.js';
 
 import {
   AcceptanceAssessmentAdapter,
@@ -943,14 +942,6 @@ export function composeExecution(input: ComposeExecutionInput) {
       attemptRepo: attemptRepository,
       runRepo: laneRunRepo,
       runJournal: laneRunJournal,
-      // GCPARK1c: recreate a released parked worktree before a fix round is saved on it.
-      worktreeRecreate: buildWorktreeRecreate({
-        executionJournal,
-        attemptRepo: attemptRepository,
-        workOrderRepo: workOrderRepository,
-        profileRead,
-        executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
-      }),
     }),
     cancelPreparedAttempt: new CancelPreparedAttemptUseCase({
       attemptRepo: attemptRepository,

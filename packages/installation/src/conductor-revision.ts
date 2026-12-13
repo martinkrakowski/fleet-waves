@@ -10,18 +10,13 @@ export const CONDUCTOR_REVISION_LENGTH = 12;
  * The canonical JSON the revision hashes: `enabled`, `stopGraceMinutes`, `premergeMode` (only
  * when `'auto-attest'`, so `'human-gate'` and absent hash identically), then `reaper` with
  * `enabled`, `intervalMinutes`, `graceMinutes`, `staleStopMinutes`, `repairs` (every kind, in
- * CONDUCTOR_REAPER_REPAIR_KINDS order; `park-release` only when it is on), `worktrees` (`retentionHours`, `maxRemovalsPerPass`,
+ * CONDUCTOR_REAPER_REPAIR_KINDS order), `worktrees` (`retentionHours`, `maxRemovalsPerPass`,
  * `passBudgetSeconds`) and `disk` (`minFreePercent`, `clearFreePercent`), no whitespace. Pass a
  * resolved policy (`resolveConductorPolicy`) so an absent block hashes as the default.
  */
 export function canonicalConductorJson(policy: ResolvedConductorPolicy): string {
   const repairs: Record<string, boolean> = {};
   for (const kind of CONDUCTOR_REAPER_REPAIR_KINDS) {
-    // GCPARK1d: `park-release` is hashed only when it is on, so every existing installation keeps its revision
-    // (the revision names which setting authorised a conductor grant; a default-off key must not change it).
-    if (kind === 'park-release' && policy.reaper.repairs[kind] !== true) {
-      continue;
-    }
     repairs[kind] = policy.reaper.repairs[kind];
   }
   return JSON.stringify({

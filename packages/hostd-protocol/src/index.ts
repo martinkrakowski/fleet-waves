@@ -21,5 +21,4 @@ export type { HostProbeArgs, HostProbeResult } from './verbs/host-probe.js';
 export * from './verbs/worktree-inspect.js';
 export * from './verbs/gate-read.js';
 export * from './verbs/gate-start.js';
-export * from './verbs/lane-dispatch.js';
 export * from './verbs/registry.js';
