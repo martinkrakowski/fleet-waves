@@ -25,6 +25,7 @@ export type StartIncompleteReasonCode =
   | 'attempt-differs'
   | 'attempt-save-failed'
   | 'run-exists'
+  | 'work-order-closed'
   | 'reservation-incomplete'
   | 'attempt-incomplete';
 
@@ -41,6 +42,7 @@ const REASON_CODES: readonly StartIncompleteReasonCode[] = [
   'attempt-differs',
   'attempt-save-failed',
   'run-exists',
+  'work-order-closed',
   'reservation-incomplete',
   'attempt-incomplete',
 ];
