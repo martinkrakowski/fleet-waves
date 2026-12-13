@@ -13,6 +13,7 @@
 
 import { types } from 'node:util';
 
+import { underlyingModelFamily } from '@fleet/installation';
 import type { IsProxy } from '@fleet/shared';
 import {
   AdoptLandingUseCase,
@@ -224,7 +225,27 @@ async function installationHasOneRepository(runtime: FleetCliRuntime): Promise<b
   }
 }
 
-/** `fleet-v2 conductor land <subcommand>`: only x. */
+/** The model families of the installation's seats; empty when there is none to read. */
+function knownModelFamilies(runtime: FleetCliRuntime): ReadonlySet<string> {
+  const found = new Set<string>();
+  try {
+    const seats = (runtime.installation as { seats?: unknown } | undefined)?.seats;
+    if (Array.isArray(seats)) {
+      for (const seat of seats) {
+        const model = (seat as { model?: unknown } | null)?.model;
+        if (typeof model === 'string') {
+          const family = underlyingModelFamily(model);
+          if (family !== '') found.add(family);
+        }
+      }
+    }
+  } catch {
+    return new Set();
+  }
+  return found;
+}
+
+/** `fleet-v2 conductor land <subcommand>`: `adopt` and the read-only `compare`. */
 export async function landCommand(
   argv: readonly string[],
   io: CliIo,
@@ -280,6 +301,7 @@ export async function landCommand(
     receipt: deps.receipt ?? createLandReceiptHeadPort({
       dir: env['FLEET_LAND_RECEIPT_DIR'],
       singleRepository,
+      knownFamilies: knownModelFamilies(runtime),
     }),
     carry: deps.carry ?? createLandCarryVerdictPort({
       receiptDir: env['FLEET_LAND_RECEIPT_DIR'],

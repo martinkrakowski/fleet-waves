@@ -26,7 +26,7 @@ const reasonOf = async (dir: string | undefined) => {
 };
 
 describe('receipt head port', () => {
-  it('finds the exact Head line, returns a 64-hex digest, kind and a null family, and no text', async () => {
+  it('finds the exact Head line, returns a 64-hex digest, kind and a null family without a Family line, and no text', async () => {
     const dir = tempDir();
     const body = `A receipt with prose naming ${HEAD} in a sentence\nHead: ${HEAD}\n`;
     writeFileSync(join(dir, 'receipt-7'), body);
@@ -117,13 +117,13 @@ describe('receipt head port', () => {
 });
 
 describe('receipt through the real use case', () => {
-  const META = { labels: ['tier:1'], isDraft: false, headBranch: 'helper/x', baseBranch: 'main', isForkPullRequest: false };
-  const build = (dir: string, put = vi.fn(async (request: { record: never }) => ({ outcome: 'saved' as const, record: request.record }))) =>
+  const metaFor = (tier: 1 | 2) => ({ labels: [`tier:${tier}`], isDraft: false, headBranch: 'helper/x', baseBranch: 'main', isForkPullRequest: false });
+  const build = (dir: string, known: ReadonlySet<string> | undefined, tier: 1 | 2, put = vi.fn(async (request: { record: never }) => ({ outcome: 'saved' as const, record: request.record }))) =>
     ({
       put,
       useCase: new AdoptLandingUseCase({
-        meta: { read: async () => ({ outcome: 'found', meta: META }) },
-        receipt: createLandReceiptHeadPort({ dir, singleRepository: true }),
+        meta: { read: async () => ({ outcome: 'found', meta: metaFor(tier) }) },
+        receipt: createLandReceiptHeadPort({ dir, singleRepository: true, knownFamilies: known }),
         carry: { read: async () => ({ outcome: 'found', reviewedHeadOid: HEAD, carry: 'reviewed-head', reviewedPaths: ['src/a.ts'] }) },
         halt: { read: async () => ({ state: 'clear', record: null }) } as never,
         killallTrainPause: { read: async () => ({ status: 'clear' }) } as never,
@@ -137,16 +137,54 @@ describe('receipt through the real use case', () => {
     nowIso: '2026-12-12T11:00:00.000Z', deadlineIso: '2026-12-12T11:01:00.000Z',
   });
 
-  it('reads a 64-hex digest, passes Tier 1 and always refuses a family-less receipt at Tier 2', async () => {
+  it('reads a 64-hex digest and passes Tier 1; Tier 2 refuses an absent family', async () => {
     const dir = tempDir();
     writeFileSync(join(dir, 'receipt-7'), `Head: ${HEAD}\n`);
-    const { useCase } = build(dir);
+    const { useCase } = build(dir, new Set(['claude']), 1);
     const portAnswer = await createLandReceiptHeadPort({ dir, singleRepository: true }).read({ key: KEY, headOid: HEAD });
-    expect(portAnswer).toMatchObject({ outcome: 'found', headLinePresent: true });
+    expect(portAnswer).toMatchObject({ outcome: 'found', headLinePresent: true, receiptModelFamily: null });
     expect((portAnswer as { receiptDigest: string }).receiptDigest).toMatch(/^[0-9a-f]{64}$/);
     expect(await useCase.adopt(request(1))).toMatchObject({ outcome: 'verdict', verdict: { ok: true } });
-    const tier2 = await useCase.adopt(request(2));
-    expect(tier2).toMatchObject({ outcome: 'verdict', verdict: { ok: false } });
-    expect(JSON.stringify(tier2)).toContain('receipt-head-missing');
+    const tier2 = build(dir, new Set(['claude']), 2).useCase;
+    expect(await tier2.adopt(request(2))).toMatchObject({ outcome: 'verdict', verdict: { ok: false } });
+    expect(JSON.stringify(await tier2.adopt(request(2)))).toContain('receipt-head-missing');
+  });
+
+  it('accepts a known Family line end to end at Tier 2', async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, 'receipt-7'), `Head: ${HEAD}\nFamily: claude\n`);
+    const { useCase } = build(dir, new Set(['claude']), 2);
+    expect(await useCase.adopt(request(2))).toMatchObject({ outcome: 'verdict', verdict: { ok: true } });
+  });
+
+  it('refuses an unknown, duplicated or malformed Family line at Tier 2', async () => {
+    for (const lines of ['Family: mystery\n', 'Family: claude\nFamily: claude\n', 'Family: Claude\n', 'Family:\n', 'Family: claude x\n', 'Family: claude\n Family: malformed\n', 'Family: claude\n\tFamily: claude\n', 'Family: claude\r\n', 'Family:\tclaude\n']) {
+      const dir = tempDir();
+      writeFileSync(join(dir, 'receipt-7'), `Head: ${HEAD}\n${lines}`);
+      const answer = await createLandReceiptHeadPort({ dir, singleRepository: true, knownFamilies: new Set(['claude']) }).read({ key: KEY, headOid: HEAD });
+      expect(answer).toMatchObject({ outcome: 'found', receiptModelFamily: null });
+      const { useCase } = build(dir, new Set(['claude']), 2);
+      expect(await useCase.adopt(request(2))).toMatchObject({ outcome: 'verdict', verdict: { ok: false } });
+    }
   });
 });
+
+describe('receipt family set and limits', () => {
+  const read = (dir: string, known: ReadonlySet<string> | undefined) =>
+    createLandReceiptHeadPort({ dir, singleRepository: true, knownFamilies: known }).read({ key: KEY, headOid: HEAD });
+
+  it('leaves a well-formed Family line unset for an empty or undefined known set', async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, 'receipt-7'), `Head: ${HEAD}\nFamily: claude\n`);
+    expect(await read(dir, new Set())).toMatchObject({ receiptModelFamily: null });
+    expect(await read(dir, undefined)).toMatchObject({ receiptModelFamily: null });
+    expect(await read(dir, new Set(['claude']))).toMatchObject({ receiptModelFamily: 'claude' });
+  });
+
+  it('refuses nine or more Family lines as unreadable', async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, 'receipt-7'), `Head: ${HEAD}\n${'Family: claude\n'.repeat(9)}`);
+    expect(await read(dir, new Set(['claude']))).toEqual({ outcome: 'unavailable', reason: 'receipt-unreadable' });
+  });
+});
+
