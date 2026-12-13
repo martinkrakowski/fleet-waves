@@ -11,6 +11,9 @@ import { assertSafeBaseUrl, createPullTransport, type HttpClient, type RunnerAut
 import { createFileRunnerAuth, readRunnerCredential } from './runner-auth.js';
 import type { HostdTransport } from './transport.js';
 
+/** Exit code when the loop ended but a queued frame, typically the final outcome, was refused or failed in flight. */
+export const EXIT_UNDELIVERED = 3;
+
 /** Jobs the loop runs before it returns and the process exits 0 for its supervisor to restart. */
 export const DEFAULT_MAX_JOBS = 100_000;
 export const MAX_MAX_JOBS = 1_000_000;
@@ -113,6 +116,7 @@ export async function runPullAgent(options: PullAgentOptions): Promise<number> {
     },
     send: (frame) => transport.send(frame),
     headroom: () => transport.headroom?.() ?? Number.POSITIVE_INFINITY,
+    failed: () => transport.failed?.() ?? false,
     close: () => {
       // A failure after the loop itself began closing is the close, not a transport fault.
       closing = true;
@@ -141,7 +145,9 @@ export async function runPullAgent(options: PullAgentOptions): Promise<number> {
       maxJobs,
     });
     if (signalled) return 0;
-    return receiveFailed || ends.some((end) => end.end === 'transport-failed') ? 1 : 0;
+    if (receiveFailed || ends.some((end) => end.end === 'transport-failed')) return 1;
+    // The loop closed the transport and waited for it to drain: a frame still failed, so a result never arrived.
+    return transport.failed?.() === true ? EXIT_UNDELIVERED : 0;
   } finally {
     stopSignals();
   }

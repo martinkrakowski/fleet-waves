@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { parseArgs } from '../bin.js';
 import { MIN_TRANSPORT_QUEUE } from '../job-loop.js';
 import type { ProcessGroup } from '../process-group.js';
-import { DEFAULT_MAX_JOBS, MAX_MAX_JOBS, runPullAgent, type PullAgentOptions } from '../pull-main.js';
+import { DEFAULT_MAX_JOBS, EXIT_UNDELIVERED, MAX_MAX_JOBS, runPullAgent, type PullAgentOptions } from '../pull-main.js';
 import type { HttpClient, HttpRequest, HttpResponse } from '../pull-transport.js';
 
 const CREDENTIAL = 'runner-credential-canary-aaaaaaaaaaaaaaaaaaaa';
@@ -196,6 +196,22 @@ describe('runPullAgent', () => {
     expect(audit).not.toContain(CREDENTIAL);
     expect(audit).not.toContain(JOB_TOKEN);
     expect(reports.join('\n')).not.toContain(CREDENTIAL);
+  });
+
+  it.each([401, 500])('a final outcome post answered %i exits with the undelivered code, never 0', async (status) => {
+    const now = Date.now();
+    const grant = encodeLeaseGrantFrame({ jobId: 'job-1', leaseId: 'lease-1', epoch: 1, expiresAt: now + 60_000, jobToken: JOB_TOKEN });
+    const job = encodeJobFrame({ jobId: 'job-1', leaseId: 'lease-1', epoch: 1, verb: 'host.probe', args: {}, expiresAt: now + 60_000 });
+    const { client, requests } = recordingClient((request, n) => {
+      if (request.url.endsWith('/runner/v1/leases')) return n === 1 ? reply(200, lines([grant, job])) : hang(request);
+      return reply(status);
+    });
+    const { opts } = options(client);
+    const code = await runPullAgent(opts);
+    expect(requests.some((request) => request.url.endsWith('/frames'))).toBe(true);
+    expect(code).toBe(EXIT_UNDELIVERED);
+    expect(EXIT_UNDELIVERED).not.toBe(0);
+    expect(EXIT_UNDELIVERED).not.toBe(2);
   });
 
   it('a signal kills the process group, closes the transport and exits 0', async () => {
