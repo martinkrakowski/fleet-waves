@@ -177,4 +177,39 @@ describe('withFileLock takeover of a gone holder (copy-parity suite)', () => {
     await writeJsonAtomically(target, { ok: true });
     expect(JSON.parse(await fs.readFile(target, 'utf8'))).toEqual({ ok: true });
   });
+
+  // red-first: the whole file used to be read into memory on every retry
+  it('refuses an oversized (sparse) lock with reason malformed-lock without reading it, and leaves it alone', async () => {
+    const handle = await fs.open(lockPath, 'w');
+    await handle.truncate(10 * 1024 * 1024);
+    await handle.close();
+    const readFileSpy = vi.spyOn(fs, 'readFile');
+    const critical = vi.fn();
+    const error = await withFileLock(lockPath, critical, probes).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(FileLockTimeoutError);
+    expect((error as FileLockTimeoutError).reason).toBe('malformed-lock');
+    expect(critical).not.toHaveBeenCalled();
+    expect((await fs.stat(lockPath)).size).toBe(10 * 1024 * 1024);
+    expect(readFileSpy.mock.calls.filter(([p]) => p === lockPath)).toEqual([]);
+  });
+
+  // red-first: removing the same-bytes re-check lets the takeover delete a new holder's lock
+  it('aborts a takeover when the lock is rewritten after the judgement, and the new holder keeps its lock', async () => {
+    await fs.writeFile(lockPath, json(), 'utf8');
+    const newHolder = JSON.stringify({ pid: process.pid, nonce: 'new', time: Date.now(), host: HOST, bootId: BOOT });
+    const onTakeover = vi.fn();
+    const error = await withFileLock(lockPath, vi.fn(), {
+      ...probes,
+      onTakeover,
+      beforeTakeoverRecheck: async () => {
+        await fs.rm(lockPath);
+        await fs.writeFile(lockPath, newHolder, 'utf8');
+      },
+    }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(FileLockTimeoutError);
+    expect((error as FileLockTimeoutError).reason).toBe('live-holder');
+    expect(onTakeover).not.toHaveBeenCalled();
+    expect(await fs.readFile(lockPath, 'utf8')).toBe(newHolder);
+    await expect(fs.access(`${lockPath}.takeover`)).rejects.toThrow();
+  });
 });
