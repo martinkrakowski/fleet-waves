@@ -636,6 +636,14 @@ export interface WorkspacePort {
   verifySavedPatch?(request: VerifySavedPatchRequest): Promise<boolean>;
 
   /**
+   * GCPARK1d: true only when the saved patch is byte-identical to the diff the
+   * worktree would be saved as right now (the same generator as
+   * `preserveWorktreeEdits`). Read-only: it never writes, moves or removes the
+   * saved patch. Any failure, or a missing patch, is false.
+   */
+  verifySavedPatchExact?(request: VerifySavedPatchRequest): Promise<boolean>;
+
+  /**
    * GB3: discard the worktree's tracked modifications back to HEAD
    * (`git reset --hard`, no ref argument), leaving untracked files untouched.
    * Refuses before resetting when restoring a tracked path would overwrite or

@@ -160,6 +160,7 @@ import {
   WORK_EXECUTION_STATE_FILES,
   ReapLaneWorktreesUseCase,
   ReapOrphanWorktreesUseCase,
+  ReleaseParkedWorktreesUseCase,
   ReapOrphanReservationsUseCase,
   ReapOrphanSessionsUseCase,
   ReapZombiesUseCase,
@@ -1273,6 +1274,8 @@ export interface FleetCliRuntime {
     readonly resumeLaneRun: ResumeLaneRunUseCase;
     /** EX-2b: the operator-opt-in worktree reap (conductor reap --worktrees). */
     readonly reapLaneWorktrees: ReapLaneWorktreesUseCase;
+    /** GCPARK1d: the operator-opt-in release of parked worktrees (conductor worktrees release --yes). */
+    readonly releaseParkedWorktrees: ReleaseParkedWorktreesUseCase;
     /** GCU3: the operator-opt-in orphan-worktree sweep (conductor worktrees orphans). */
     readonly reapOrphanWorktrees: ReapOrphanWorktreesUseCase;
     /** EX-4: the operator-opt-in orphan-session reap (conductor reap --sessions). */
