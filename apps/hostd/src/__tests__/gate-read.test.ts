@@ -36,13 +36,11 @@ function killGroup(child: ChildProcess): void {
   }
 }
 
-function isLive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+/** A zombie still answers kill(pid, 0), so a process counts as untouched only while Node saw neither a signal nor an exit. */
+async function expectUntouched(child: ChildProcess): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  expect(child.signalCode).toBeNull();
+  expect(child.exitCode).toBeNull();
 }
 
 async function deadPid(): Promise<number> {
@@ -116,6 +114,16 @@ describe('gate.poll exit records', () => {
     }
   });
 
+  it('a three-token record with an out-of-range code or an over-long MAC is refused as internal', async () => {
+    let n = 90;
+    for (const content of [`256 100 ${MAC}\n`, `126 100 ${'a'.repeat(65)}\n`, `126 100 ${MAC}0\n`]) {
+      const dir = makeJob(n, FUTURE);
+      writeFileSync(path.join(dir, 'exit'), content);
+      expect(await handler.handle({ jobRef: ref(n) })).toEqual({ ok: false, code: 'internal' });
+      n += 1;
+    }
+  });
+
   it('a non-numeric code or ended in a two-token record is refused as internal', async () => {
     let n = 30;
     for (const content of ['x 100\n', `126 x\n`, '126 -1\n']) {
@@ -141,13 +149,13 @@ describe('gate.poll supervisor death and PID reuse', () => {
         ok: true,
         result: { state: 'DIED', start: FUTURE - 100, deadline: FUTURE, code: null, ended: null, mac: null },
       });
-      expect(isLive(pid)).toBe(true);
+      await expectUntouched(unrelated);
 
       const expired = makeJob(41, PAST);
       writeFileSync(path.join(expired, 'pid'), `${pid}\n`);
       expect(await handler.handle({ jobRef: ref(41) })).toEqual({ ok: false, code: 'internal' });
       expect(existsSync(path.join(expired, 'timed-out'))).toBe(false);
-      expect(isLive(pid)).toBe(true);
+      await expectUntouched(unrelated);
     } finally {
       killGroup(unrelated);
     }

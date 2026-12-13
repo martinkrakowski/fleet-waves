@@ -311,6 +311,33 @@ describe('CompareScorecardUseCase', () => {
     }
   });
 
+  it('ignores an own accessor firstPassModel without invoking it and puts the row in the null group', async () => {
+    let invoked = false;
+    const row = rowOf({ runId: 'run-2', workOrderId: 'wo-2', prNumber: 12 }) as unknown as Record<string, unknown>;
+    Object.defineProperty(row, 'firstPassModel', {
+      enumerable: true,
+      configurable: true,
+      get: () => {
+        invoked = true;
+        return 'accessor/model';
+      },
+    });
+    const rows = [row as never];
+    const scenario: Scenario = {
+      rows,
+      runs: new Map([['run-2', { workOrderId: 'wo-2', attemptIds: [] }]]),
+      workOrders: new Map([['wo-2', { projectId: 'p1', repository: 'acme/widget', updatedAtIso: AFTER_TS }]]),
+      projects: new Map(),
+      journals: journalsOf(rows),
+    };
+    const result = await compare(depsOf(scenario), { split: SPLIT });
+    if (result.outcome !== 'compared') {
+      throw new Error('expected a compared result');
+    }
+    expect(result.after.byFirstPassModel.map((group) => group.model)).toEqual([null]);
+    expect(invoked).toBe(false);
+  });
+
   it('accepts YYYY-MM-DD boundaries, excludes rows outside [from, to], and normalizes the day to UTC start and end', async () => {
     const rows = [
       rowOf({ runId: 'run-1', workOrderId: 'wo-1' }),
