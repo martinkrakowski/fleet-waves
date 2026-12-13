@@ -25,6 +25,7 @@ import { sha256HexDigest, type AttemptRecord, type LaneRunRecord } from '@fleet/
 import type { FleetInstallation } from '@fleet/installation';
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import { buildLiveConductorDriver } from '../conductor-wiring.js';
+import { seedProfile } from './capability-grant-fixture.js';
 
 const ATTEMPT_ID = 'att-rv5';
 const PROJECT_ID = 'proj-rv5';
@@ -267,7 +268,7 @@ describe('conductor review structured composition (RV5, F153)', () => {
         throw new Error(`unexpected subprocess dispatch: ${args.join(' ')}`);
       },
     });
-    await runtime.coordination.registerProjectProfile.registerProjectProfile({
+    await seedProfile(runtime, {
       projectId: PROJECT_ID,
       displayName: 'RV5 Example',
       repository: repo.repoDir,

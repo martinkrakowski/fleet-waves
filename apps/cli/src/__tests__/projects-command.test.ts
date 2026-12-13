@@ -25,6 +25,8 @@ import {
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import { runCli, type CliIo } from '../index.js';
 import type { ProjectsCliOptions } from '../projects.js';
+import { grantCapabilities } from './capability-grant-fixture.js';
+import { ephemeralOwnerKey } from './signed-decision-fixture.js';
 
 // ---------------------------------------------------------------------------
 // Fixtures and helpers
@@ -146,8 +148,6 @@ describe('fleet-v2 projects', () => {
         'verify',
         '--allowed-prefixes',
         'packages/a,packages/b',
-        '--runner-capabilities',
-        'isolated=true,mode=strict',
         '--yes',
       ],
       runtime,
@@ -947,5 +947,137 @@ describe('fleet-v2 projects probe and adopt (P6b)', () => {
     expect(code).toBe(0);
     const parsed = JSON.parse(stdout.join('')) as { outcome: string };
     expect(parsed.outcome).toBe('registered');
+  });
+});
+
+describe('fleet-v2 projects runner capabilities need an owner grant', () => {
+  const CAPS = { shellTestRunner: true, isolated: true };
+  const CAPS_FLAG = 'shellTestRunner=true,isolated=true';
+
+  function grantRuntime() {
+    const stateDir = makeTempDir();
+    const ownerKey = ephemeralOwnerKey();
+    const runtime = createFleetCliRuntime({
+      stateDir,
+      installation: v2Installation(),
+      ownerPublicKey: ownerKey.ownerPublicKey,
+    });
+    return { stateDir, ownerKey, runtime, fixture: { runtime, stateDir, ownerKey } };
+  }
+
+  it('refuses add with --runner-capabilities and --yes but no grant, registering nothing', async () => {
+    const { runtime } = grantRuntime();
+    const added = await runProjects(['add', ...BASE_ADD_FLAGS, '--runner-capabilities', CAPS_FLAG, '--yes'], runtime);
+    expect(added.code).toBe(1);
+    expect(added.err).toContain('owner grant');
+    expect((await runProjects(['list'], runtime)).out).toBe('');
+  });
+
+  it('adds with a grant bound to the create marker, and refuses the same grant for another map', async () => {
+    const { runtime, fixture } = grantRuntime();
+    const grant = await grantCapabilities(fixture, 'alpha', CAPS, 'create');
+    const wrongMap = await runProjects(
+      ['add', ...BASE_ADD_FLAGS, '--runner-capabilities', 'shellTestRunner=false', '--capability-grant', grant, '--yes'],
+      runtime,
+    );
+    expect(wrongMap.code).toBe(1);
+    const added = await runProjects(
+      ['add', ...BASE_ADD_FLAGS, '--runner-capabilities', CAPS_FLAG, '--capability-grant', grant, '--yes'],
+      runtime,
+    );
+    expect(added.code, added.err).toBe(0);
+    expect(added.out).toContain('registered project alpha (rev 0)\n');
+  });
+
+  it('refuses edit of the capability map with --yes alone, then applies it under a grant for the stored revision', async () => {
+    const { runtime, fixture } = grantRuntime();
+    await runProjects(['add', ...BASE_ADD_FLAGS, '--yes'], runtime);
+    const refused = await runProjects(['edit', 'alpha', '--runner-capabilities', CAPS_FLAG, '--yes'], runtime);
+    expect(refused.code).toBe(1);
+    expect(refused.err).toContain('owner grant');
+    const grant = await grantCapabilities(fixture, 'alpha', CAPS, 0);
+    const applied = await runProjects(
+      ['edit', 'alpha', '--runner-capabilities', CAPS_FLAG, '--capability-grant', grant, '--yes'],
+      runtime,
+    );
+    expect(applied.code, applied.err).toBe(0);
+    expect(applied.out).toContain('updated project alpha (rev 1)\n');
+    const replay = await runProjects(
+      ['edit', 'alpha', '--runner-capabilities', 'shellTestRunner=false', '--capability-grant', grant, '--yes'],
+      runtime,
+    );
+    expect(replay.code).toBe(1);
+  });
+
+  it('keeps every other edit free of a grant', async () => {
+    const { runtime } = grantRuntime();
+    await runProjects(['add', ...BASE_ADD_FLAGS, '--yes'], runtime);
+    const edited = await runProjects(['edit', 'alpha', '--max-lanes', '3', '--yes'], runtime);
+    expect(edited.code).toBe(0);
+  });
+
+  it('coordination register-profile refuses a capability map without a grant, and capabilities-grant derives its coordinates', async () => {
+    const { runtime } = grantRuntime();
+    const { io, stdout, stderr } = mockIo();
+    const code = await runCli(
+      [
+        'coordination',
+        'register-profile',
+        '--json',
+        JSON.stringify({
+          projectId: 'beta',
+          displayName: 'Beta',
+          repository: 'https://example.com/beta.git',
+          designatedDispatcherHost: 'orch',
+          policyRevision: 'pol-1',
+          maxConcurrentLanes: 1,
+          runnerCapabilities: CAPS,
+        }),
+      ],
+      io,
+      runtime,
+    );
+    expect(code).toBe(1);
+    expect(stdout.join('')).toContain('owner grant');
+    expect(stderr.join('')).not.toContain('Error');
+    expect((await runProjects(['list'], runtime)).out).toBe('');
+
+    const derived = mockIo();
+    const derivedCode = await runCli(
+      [
+        'coordination',
+        'capabilities-grant',
+        '--json',
+        JSON.stringify({ projectId: 'beta', runnerCapabilities: CAPS, baseRevision: 'create', policyRevision: 'pol-1' }),
+      ],
+      derived.io,
+      runtime,
+    );
+    expect(derivedCode).toBe(0);
+    expect(JSON.parse(derived.stdout.join(''))).toMatchObject({ outcome: 'ready', grantId: expect.stringMatching(/^grant-project-capabilities-[0-9a-f]{64}$/) });
+  });
+
+  it('adopt takes --capability-grant too', async () => {
+    const { runtime, fixture } = grantRuntime();
+    await new RegisterWorkOrderUseCase({
+      workOrderRepo: new WorkOrderRepositoryAdapter({ stateDir: fixture.stateDir }),
+    }).registerWorkOrder({
+      workOrderId: 'wo-adopt-cap',
+      projectId: 'gamma',
+      taskId: 'task-1',
+      laneId: 'lane-1',
+      repository: 'https://example.com/gamma.git',
+      baseCommit: 'abc123',
+      ownedPaths: ['packages/gamma'],
+      policyRevision: 'pol-1',
+    });
+    const flags = ['adopt', 'gamma', '--dispatcher-host', 'orch', '--policy-revision', 'pol-1', '--max-lanes', '1', '--runner-capabilities', CAPS_FLAG, '--yes'];
+    const refused = await runProjects(flags, runtime);
+    expect(refused.code).toBe(1);
+    expect(refused.err).toContain('owner grant');
+    const grant = await grantCapabilities(fixture, 'gamma', CAPS, 'create');
+    const adopted = await runProjects([...flags, '--capability-grant', grant], runtime);
+    expect(adopted.code, adopted.err).toBe(0);
+    expect(adopted.out).toContain('registered project gamma (rev 0)\n');
   });
 });

@@ -1133,7 +1133,7 @@ Commands:
   evidence request-verification|record-verification|request-review|record-review|disposition|assess|inspect
   knowledge capture-notes|check-claim|decide|publish|propose-context|select-context|candidates|record-reuse|supersede
   decisions report --consumer knowledge-ranking
-  coordination register-profile|capabilities|request-decision|resolve-auth|consume-auth|publish-observation|attention|attention-items|attention-dismiss|send-relay|ack-relay|outstanding|sign-decision|owner-key
+  coordination register-profile|capabilities-grant|capabilities|request-decision|resolve-auth|consume-auth|publish-observation|attention|attention-items|attention-dismiss|send-relay|ack-relay|outstanding|sign-decision|owner-key
     (sign-decision --pre-sign --action-scope merge:import-shadow --repository <owner/repo> --project <id> --expires-at <iso> --key <path> --yes pre-signs the standing grant before request-decision)
     (owner-key init --out <path> generates a 0600 Ed25519 owner key file; owner-key public --key <path> derives the public key)
   questions ask|list|show|answer|sync|expire|acknowledge|wait

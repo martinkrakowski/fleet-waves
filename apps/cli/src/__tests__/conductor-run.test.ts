@@ -46,6 +46,7 @@ import {
 import type { ChangeWakeReader } from '../conductor-wake.js';
 import { buildLiveConductorDriver, laneRunnerCandidateHosts, type ConductorDriver } from '../conductor-wiring.js';
 import { RunnerTunnelAdapter, type TunnelChild } from '../runner-tunnel.js';
+import { seedProfile } from './capability-grant-fixture.js';
 
 const NOW = '2026-10-27T10:00:00.000Z';
 const RUN_ID = 'run-01JB0000000000000000000000';
@@ -1757,7 +1758,7 @@ describe('the live wiring reaches no host in tests (K7-7)', () => {
       updatedAtIso: NOW,
     });
     expect(
-      await runtime.coordination.registerProjectProfile.registerProjectProfile({
+      await seedProfile(runtime, {
         projectId: 'project-example-1',
         displayName: 'Example Project',
         repository: 'repo-example-1',

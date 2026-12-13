@@ -11,6 +11,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { WorkOrderRepositoryAdapter } from '@fleet/work-execution';
 
 import { createFleetCliRuntime } from '../composition.js';
+import { seedProfile } from './capability-grant-fixture.js';
 
 const tempStateDirs: string[] = [];
 
@@ -30,7 +31,7 @@ describe('work-order register records a skipped hold for an invalid blocker id',
     tempStateDirs.push(stateDir);
     const runtime = createFleetCliRuntime({ stateDir });
 
-    const profile = await runtime.coordination.registerProjectProfile.registerProjectProfile({
+    const profile = await seedProfile(runtime, {
       projectId: 'proj-1',
       displayName: 'Example Project',
       repository: 'https://example.com/example.git',

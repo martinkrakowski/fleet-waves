@@ -147,7 +147,7 @@ const PROFILE_REQUEST = {
   designatedDispatcherHost: "host-1",
   policyRevision: "policy-1",
   maxConcurrentLanes: 2,
-  runnerCapabilities: { networkEgressRestricted: true },
+  runnerCapabilities: {},
 };
 
 describe("default unconfigured compositions", () => {
@@ -623,7 +623,7 @@ describe("configured compositions execute real operations", () => {
 
     const capabilities = await operator.inspectConfiguredCapabilities.execute({
       projectId: PROFILE_REQUEST.projectId,
-      requiredCapabilities: ["networkEgressRestricted"],
+      requiredCapabilities: [],
     });
     expect(capabilities.outcome).toBe("inspected");
     if (capabilities.outcome === "inspected") {

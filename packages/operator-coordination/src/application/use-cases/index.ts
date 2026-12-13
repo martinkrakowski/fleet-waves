@@ -26,6 +26,7 @@ export * from "./orchestrator-request-notices.js";
 export * from "./OrchestratorRequestsUseCase.use-case.js";
 export * from "./policy-grant-cancel.js";
 export * from "./profile-write-checks.js";
+export * from "./project-capability-guard.js";
 export * from "./PublishProjectObservationUseCase.use-case.js";
 export * from "./ReadOwnerQuestionUseCase.use-case.js";
 export * from "./ReadProjectAttentionUseCase.use-case.js";

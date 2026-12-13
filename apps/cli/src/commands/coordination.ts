@@ -12,6 +12,14 @@ import {
   isReleaseActionScope,
   isReleaseRootCoordinate,
   isRelaunchApplyActionScope,
+  isProjectCapabilitiesActionScope,
+  PROJECT_CAPABILITIES_ACTION_SCOPE,
+  PROJECT_CAPABILITIES_CREATE_MARKER,
+  PROJECT_CAPABILITIES_DIGEST_PREFIX,
+  projectCapabilitiesDigestPayload,
+  projectCapabilitiesProposalPayload,
+  snapshotRunnerCapabilities,
+  isStrictIsoInstant,
   releaseGrantDigestPayload,
   shadowImportDigestPayload,
   buildPreSignShadowImportPlan,
@@ -50,6 +58,7 @@ export const coordinationCommands: Readonly<Record<string, CommandHandler>> = {
         policyRevision: str(p, 'policyRevision'),
         maxConcurrentLanes: num(p, 'maxConcurrentLanes', 1),
         runnerCapabilities: nested<Record<string, boolean | string>>(p, 'runnerCapabilities') ?? {},
+        ...(optStr(p, 'capabilityGrantId') !== undefined ? { capabilityGrantId: optStr(p, 'capabilityGrantId') } : {}),
         nowIso: optStr(p, 'nowIso'),
       }),
     capabilities: async (p, rt) =>
@@ -86,6 +95,40 @@ export const coordinationCommands: Readonly<Record<string, CommandHandler>> = {
         nowIso: optStr(p, 'nowIso'),
       });
     },
+    // Derives the digest-bound `project:capabilities` grant coordinates for one proposed
+    // capability map on one profile revision, and prints the owner's next commands.
+    'capabilities-grant': async (p) => {
+      const projectId = str(p, 'projectId');
+      const capabilities = snapshotRunnerCapabilities(nested<Record<string, boolean | string>>(p, 'runnerCapabilities'));
+      if (capabilities === null) {
+        throw new CliUsageError("capabilities-grant: '--runnerCapabilities' must be a JSON map of boolean or string values");
+      }
+      const baseRaw = str(p, 'baseRevision');
+      const baseRevision = baseRaw === PROJECT_CAPABILITIES_CREATE_MARKER ? baseRaw : /^\d{1,15}$/.test(baseRaw) ? Number(baseRaw) : NaN;
+      if (baseRevision !== PROJECT_CAPABILITIES_CREATE_MARKER && !Number.isSafeInteger(baseRevision)) {
+        throw new CliUsageError("capabilities-grant: '--baseRevision' must be the stored revision or 'create'");
+      }
+      const policyRevision = str(p, 'policyRevision');
+      const createdAtIso = optStr(p, 'now') ?? new Date().toISOString();
+      if (!isStrictIsoInstant(createdAtIso)) {
+        throw new CliUsageError("capabilities-grant: '--now' must be a strict ISO-8601 UTC instant");
+      }
+      const proposalDigest = sha256HexDigest(projectCapabilitiesProposalPayload({ capabilities, baseRevision }));
+      const requestId =
+        PROJECT_CAPABILITIES_DIGEST_PREFIX +
+        sha256HexDigest(projectCapabilitiesDigestPayload({ projectId, proposalDigest, createdAtIso }));
+      const grantId = `grant-${requestId}`;
+      return {
+        outcome: 'ready',
+        requestId,
+        grantId,
+        proposalDigest,
+        createdAtIso,
+        requestCommand: `fleet-v2 coordination request-decision --request-id ${requestId} --project-id ${projectId} --kind action-decision --action-scope ${PROJECT_CAPABILITIES_ACTION_SCOPE} --proposal-digest ${proposalDigest} --policy-revision ${policyRevision} --now-iso ${createdAtIso}`,
+        signCommand: `fleet-v2 coordination sign-decision --request ${requestId} --answer approve --key <path> --yes`,
+        resolveCommand: `fleet-v2 coordination resolve-auth --project-id ${projectId} --action-scope ${PROJECT_CAPABILITIES_ACTION_SCOPE} --proposal-digest ${proposalDigest} --authorization-grant-id ${grantId}`,
+      };
+    },
     'resolve-auth': async (p, rt) => {
       const actionScope = str(p, 'actionScope');
       // RR1: the release root travels with the grant coordinates on a
@@ -109,7 +152,7 @@ export const coordinationCommands: Readonly<Record<string, CommandHandler>> = {
       // standing shadow import grant: it is bound by its digest-bound grant id
       // and the plan digest it names, never by a commit, so no
       // `--expected-head-sha` is taken or required.
-      if (isRelaunchApplyActionScope(actionScope)) {
+      if (isRelaunchApplyActionScope(actionScope) || isProjectCapabilitiesActionScope(actionScope)) {
         return rt.coordination.resolveActionAuthorization.resolveActionAuthorization({
           projectId: str(p, 'projectId'),
           actionScope,

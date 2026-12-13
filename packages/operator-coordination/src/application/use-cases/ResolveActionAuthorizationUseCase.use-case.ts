@@ -22,6 +22,11 @@ import {
   releaseRootsAgree,
   isShadowImportActionScope,
   isRelaunchApplyActionScope,
+  isProjectCapabilitiesActionScope,
+  projectCapabilitiesDigestPayload,
+  PROJECT_CAPABILITIES_ACTION_SCOPE,
+  PROJECT_CAPABILITIES_DIGEST_PREFIX,
+  PROJECT_CAPABILITIES_GRANT_MAX_TTL_DAYS,
   isStrictIsoInstant,
   relaunchApplyDigestPayload,
   RELAUNCH_APPLY_DIGEST_PREFIX,
@@ -83,6 +88,7 @@ function isFilled(value: unknown): value is string {
  */
 const MAX_RELAUNCH_PROJECT_ID_LENGTH = 64;
 const MAX_RELAUNCH_GRANT_ID_LENGTH = 256;
+const MAX_PROJECT_CAPABILITIES_PROJECT_ID_LENGTH = 128;
 
 /**
  * Prototype-polluting own keys. A request body carrying any of these as an own
@@ -394,6 +400,62 @@ function checkRelaunchExpiry(createdAtIso: string, nowIso: string): ResolveActio
   return null;
 }
 
+/** The project-capabilities request fields: a real project id, a grant handle and the 64-hex proposal digest. */
+function checkProjectCapabilitiesRequestFields(
+  request: ResolveActionAuthorizationRequest,
+):
+  | { readonly ok: true; readonly grantId: string; readonly projectId: string }
+  | { readonly ok: false; readonly block: ResolveActionAuthorizationResult } {
+  if (
+    typeof request.projectId !== 'string' ||
+    request.projectId.length > MAX_PROJECT_CAPABILITIES_PROJECT_ID_LENGTH ||
+    !isFilled(request.projectId)
+  ) {
+    return { ok: false, block: blocked('grant-wrong-project') };
+  }
+  const relaunchShaped = checkRelaunchRequestFields({ ...request, projectId: RELAUNCH_APPLY_PROJECT_ID });
+  if (!relaunchShaped.ok) {
+    return relaunchShaped;
+  }
+  return { ok: true, grantId: relaunchShaped.grantId, projectId: request.projectId.trim() };
+}
+
+function checkProjectCapabilitiesGrantRecord(
+  candidate: CoordinationRequest,
+  refreshed: CoordinationRequestRecord,
+  request: ResolveActionAuthorizationRequest,
+  projectId: string,
+): ResolveActionAuthorizationResult | null {
+  if (candidate.getActionScope() !== PROJECT_CAPABILITIES_ACTION_SCOPE || refreshed.expectedHeadSha !== null) {
+    return blocked('grant-wrong-scope');
+  }
+  if (refreshed.projectId !== projectId) {
+    return blocked('grant-wrong-project');
+  }
+  if (refreshed.proposalDigest !== request.proposalDigest) {
+    return blocked('grant-digest-mismatch');
+  }
+  return null;
+}
+
+function checkProjectCapabilitiesExpiry(
+  createdAtIso: string,
+  nowIso: string,
+): ResolveActionAuthorizationResult | null {
+  if (!isStrictIsoInstant(createdAtIso)) {
+    return blocked('grant-expired');
+  }
+  const createdAtMs = Date.parse(createdAtIso);
+  const nowMs = Date.parse(nowIso);
+  if (createdAtMs > nowMs) {
+    return blocked('grant-created-in-future');
+  }
+  if (nowMs >= createdAtMs + PROJECT_CAPABILITIES_GRANT_MAX_TTL_DAYS * 86_400_000) {
+    return blocked('grant-expired');
+  }
+  return null;
+}
+
 export class ResolveActionAuthorizationUseCase implements ResolveActionAuthorizationPort {
   constructor(private readonly deps?: ResolveActionAuthorizationDependencies) {}
 
@@ -439,6 +501,15 @@ export class ResolveActionAuthorizationUseCase implements ResolveActionAuthoriza
             return blocked('invalid-request');
           }
           const scopeValue = scopeDescriptor === undefined ? undefined : scopeDescriptor.value;
+          if (typeof scopeValue === 'string' && isProjectCapabilitiesActionScope(scopeValue.trim())) {
+            const capabilityFields = readRelaunchRequestFields(input);
+            if (capabilityFields === null) {
+              return blocked('invalid-request');
+            }
+            return this.resolveProjectCapabilities(
+              capabilityFields as unknown as ResolveActionAuthorizationRequest,
+            );
+          }
           if (typeof scopeValue === 'string' && isRelaunchApplyActionScope(scopeValue.trim())) {
             const relaunchFields = readRelaunchRequestFields(input);
             if (relaunchFields === null) {
@@ -520,6 +591,12 @@ export class ResolveActionAuthorizationUseCase implements ResolveActionAuthoriza
         repository: snapshotRepository(snapshot['repository']),
       };
       return this.resolveShadowImport(shadowRequest as unknown as ResolveActionAuthorizationRequest);
+    }
+    if (isProjectCapabilitiesActionScope(scope)) {
+      if (snapshot === null) {
+        return blocked('invalid-request');
+      }
+      return this.resolveProjectCapabilities(snapshot as unknown as ResolveActionAuthorizationRequest);
     }
     if (isRelaunchApplyActionScope(scope)) {
       if (snapshot === null) {
@@ -907,6 +984,72 @@ export class ResolveActionAuthorizationUseCase implements ResolveActionAuthoriza
     };
   }
 
+  /**
+   * The head-free resolve of a `project:capabilities` grant: bound to the real
+   * project id, to the digest of the exact proposed capability map plus the
+   * profile revision it applies on, and to a one-day expiry measured with the
+   * injected clock alone. The signed owner decision is re-verified. A grant
+   * is effectively single-use because applying it moves the revision it is
+   * bound to.
+   */
+  private async resolveProjectCapabilities(
+    request: ResolveActionAuthorizationRequest,
+  ): Promise<ResolveActionAuthorizationResult> {
+    const fieldCheck = checkProjectCapabilitiesRequestFields(request);
+    if (!fieldCheck.ok) {
+      return fieldCheck.block;
+    }
+    const { grantId, projectId } = fieldCheck;
+    const trustedNow = this.readTrustedNow();
+    if (!trustedNow.ok) {
+      return trustedNow.block;
+    }
+    const loaded = await this.loadApprovedRelaunchGrant(
+      grantId,
+      request.proposalDigest ?? '',
+      projectId,
+      PROJECT_CAPABILITIES_ACTION_SCOPE,
+    );
+    if (!loaded.ok) {
+      return loaded.block;
+    }
+    const { refreshed, candidate } = loaded;
+    const recordBlock = checkProjectCapabilitiesGrantRecord(candidate, refreshed, request, projectId);
+    if (recordBlock !== null) {
+      return recordBlock;
+    }
+    const computeDigest = this.deps?.computeDigest;
+    if (computeDigest === undefined) {
+      return blocked('digest-unavailable');
+    }
+    const expectedRequestId = `${PROJECT_CAPABILITIES_DIGEST_PREFIX}${computeDigest.call(
+      this.deps,
+      projectCapabilitiesDigestPayload({
+        projectId: refreshed.projectId,
+        proposalDigest: refreshed.proposalDigest,
+        createdAtIso: refreshed.createdAtIso,
+      }),
+    )}`;
+    if (refreshed.id !== expectedRequestId) {
+      return blocked('grant-request-digest-mismatch');
+    }
+    const expiryBlock = checkProjectCapabilitiesExpiry(refreshed.createdAtIso, trustedNow.nowIso);
+    if (expiryBlock !== null) {
+      return expiryBlock;
+    }
+    const signatureBlock = await this.verifyOwnerDecisionForRecord(candidate, refreshed);
+    if (signatureBlock !== null) {
+      return signatureBlock;
+    }
+    return {
+      outcome: 'authorized',
+      grantId,
+      requestId: candidate.getId(),
+      expectedHeadSha: '',
+      policyRevision: candidate.getPolicyRevision(),
+    };
+  }
+
   /** The injected clock's strict instant, or the typed refusal; a request field is never the clock. */
   private readTrustedNow():
     | { readonly ok: true; readonly nowIso: string }
@@ -974,6 +1117,8 @@ export class ResolveActionAuthorizationUseCase implements ResolveActionAuthoriza
   private async loadApprovedRelaunchGrant(
     grantId: string,
     proposalDigest: string,
+    listProjectId: string = RELAUNCH_APPLY_PROJECT_ID,
+    listScope: string = RELAUNCH_APPLY_ACTION_SCOPE,
   ): Promise<
     | { readonly ok: true; readonly refreshed: CoordinationRequestRecord; readonly candidate: CoordinationRequest }
     | { readonly ok: false; readonly block: ResolveActionAuthorizationResult }
@@ -982,11 +1127,11 @@ export class ResolveActionAuthorizationUseCase implements ResolveActionAuthoriza
     if (direct.ok || direct.block.outcome !== 'blocked' || direct.block.reason !== 'grant-missing') {
       return direct;
     }
-    const candidates = await (this.deps?.requestRepo.listRequests(RELAUNCH_APPLY_PROJECT_ID) ?? []);
+    const candidates = await (this.deps?.requestRepo.listRequests(listProjectId) ?? []);
     for (const record of candidates) {
       if (
         record.state !== 'awaiting-decision' ||
-        record.actionScope !== RELAUNCH_APPLY_ACTION_SCOPE ||
+        record.actionScope !== listScope ||
         record.proposalDigest !== proposalDigest
       ) {
         continue;
