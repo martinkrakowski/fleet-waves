@@ -171,6 +171,8 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
   let closing = false;
   let closed = false;
   let failed = false;
+  // Set only when a frame post was refused or failed; a failed pull does not set it.
+  let postFailed = false;
   let pumping = false;
   let pumpDone: Promise<void> | undefined;
   let closeDrain: Promise<void> | undefined;
@@ -240,6 +242,7 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
       }
     } catch {
       failed = true;
+      postFailed = true;
       queue.length = 0;
     } finally {
       pumping = false;
@@ -279,6 +282,9 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
         }
         throw error;
       }
+    },
+    failed() {
+      return postFailed;
     },
     headroom() {
       return Math.max(0, options.maxQueued - queue.length);
