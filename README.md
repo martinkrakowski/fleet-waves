@@ -100,6 +100,8 @@ These values belong to the operator's installation, never to this repository.
 | `FLEET_INSTALLATION_FILE` | Path to the installation configuration file (default `installation/fleet.json` under the working directory). |
 | `FLEET_WORKTREE_SSH_HOST` | Host that owns the lane worktrees. Worktree inspection and artifact collection run there over SSH. |
 | `FLEET_RUNNER_AGENT`, `FLEET_RUNNER_MODEL`, `FLEET_RUNNER_VARIANT` | The runner seat. The model and variant are recorded in the frozen brief manifest. |
+| `FLEET_RUNNER_TRUSTED_PROXIES` | API process only. Comma-separated peer addresses of TLS-terminating proxies trusted for `/runner` requests, each spelled exactly as Node reports a peer address (no CIDR, no hostnames, no spaces, no zone ids; a mapped IPv4 peer is `::ffff:a.b.c.d`). Absent or empty trusts no proxy. A malformed value stops the API from starting. Never passed to a runner. |
+| `FLEET_RUNNER_DIGEST_FILE` | API process only. Absolute path to the runner digest file (mode 0600, owned by the API user); used exactly as written, never trimmed or resolved. Absent leaves runner authentication unconfigured. An unreadable or malformed file stops the API from starting. Never passed to a runner. |
 | `OCM_REMOTE_PORT` | The single port passed to the runner subprocess. |
 | `FLEET_FORGE_PUSH_ORIGIN`, `FLEET_PR_TITLE`, `FLEET_PR_BODY`, `FLEET_PR_DELETE_BRANCH` | Forge settings used by `gh` after acceptance. |
 | `FLEET_API_URL`, `NEXT_PUBLIC_FLEET_API_URL` | Base URL of the HTTP API for the MCP server and the web app's client (`api-client.ts`). Pages currently render fixtures. |
