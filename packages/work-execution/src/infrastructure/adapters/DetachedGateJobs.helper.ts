@@ -341,7 +341,7 @@ export interface GateJobListing {
 }
 
 export type GateJobListResult =
-  | { readonly ok: true; readonly jobs: readonly GateJobListing[] }
+  | { readonly ok: true; readonly jobs: readonly GateJobListing[]; readonly skipped?: number }
   | { readonly ok: false };
 
 export type GateJobSweepResult =
@@ -623,23 +623,8 @@ function sameListing(a: GateJobListResult, b: GateJobListResult): boolean {
   });
 }
 
-/** How long a shadow comparison waits for the verb after the ssh answer is in hand. */
-const SHADOW_VERB_WAIT_MS = 5_000;
-
-/** The verb's outcome, or `undefined` when it throws or takes longer than the bound; never rejects. */
-async function boundedShadowWait<T>(pending: Promise<T>): Promise<T | undefined> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      pending.catch(() => undefined),
-      new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => resolve(undefined), SHADOW_VERB_WAIT_MS);
-      }),
-    ]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
-}
+/** At most this many shadow comparisons run at once; a further one is skipped, never queued. */
+const MAX_SHADOW_IN_FLIGHT = 4;
 
 /** The coarse outcome of an ssh poll, for the shadow comparison. */
 function sshPollClass(result: DetachedPollResult): string {
@@ -665,10 +650,30 @@ function verbPollClass(outcome: GatePollVerbOutcome): string {
 }
 
 export class DetachedGateJobs {
+  private shadowInFlight = 0;
+
   constructor(
     private readonly executor: CommandExecutorPort,
     private readonly options: DetachedGateJobsOptions = {},
   ) {}
+
+  /**
+   * Starts one shadow comparison without waiting for it. A comparison beyond the in-flight budget is skipped.
+   * Never throws and returns nothing: the ssh answer never depends on the verb.
+   */
+  private runShadow(start: () => Promise<void>): void {
+    if (this.shadowInFlight >= MAX_SHADOW_IN_FLIGHT) return;
+    this.shadowInFlight += 1;
+    try {
+      void start()
+        .catch(() => undefined)
+        .finally(() => {
+          this.shadowInFlight -= 1;
+        });
+    } catch {
+      this.shadowInFlight -= 1;
+    }
+  }
 
   /**
    * Every job on the host, read-only: one bounded script run. A root that does not exist is a host with no
@@ -697,16 +702,18 @@ export class DetachedGateJobs {
       const prefixes = hashes ?? [];
       if (verbs.mode === 'on') {
         const outcome = await listGateJobsOverVerb(verbs, prefixes);
-        if (outcome.kind === 'ok') return { ok: true, jobs: outcome.jobs };
+        if (outcome.kind === 'ok') return outcome.skipped > 0 ? { ok: true, jobs: outcome.jobs, skipped: outcome.skipped } : { ok: true, jobs: outcome.jobs };
         if (outcome.kind === 'refusal') return { ok: false };
         noteVerbFallback();
         return await this.listOverSsh(hashes, timeoutMs, maxBufferBytes);
       }
       const viaSsh = await this.listOverSsh(hashes, timeoutMs, maxBufferBytes);
-      const outcome = await listGateJobsOverVerb(verbs, prefixes);
-      if (!sameListing(viaSsh, outcome.kind === 'ok' ? { ok: true, jobs: outcome.jobs } : { ok: false })) {
-        noteShadowMismatch();
-      }
+      this.runShadow(async () => {
+        const outcome = await listGateJobsOverVerb(verbs, prefixes);
+        if (!sameListing(viaSsh, outcome.kind === 'ok' ? { ok: true, jobs: outcome.jobs } : { ok: false })) {
+          noteShadowMismatch();
+        }
+      });
       return viaSsh;
     } catch {
       return { ok: false };
@@ -888,8 +895,10 @@ export class DetachedGateJobs {
       if (verbs.mode === 'on') return await this.answerPollFromVerb(request, await pollGateJobOverVerb(verbs, request.jobRef));
       // Shadow: the ssh answer is read first and is returned; a stalled agent only loses its comparison.
       const viaSsh = await this.pollOverSsh(request);
-      const outcome = await boundedShadowWait(pollGateJobOverVerb(verbs, request.jobRef));
-      if (outcome !== undefined && verbPollClass(outcome) !== sshPollClass(viaSsh)) noteShadowMismatch();
+      this.runShadow(async () => {
+        const outcome = await pollGateJobOverVerb(verbs, request.jobRef);
+        if (verbPollClass(outcome) !== sshPollClass(viaSsh)) noteShadowMismatch();
+      });
       return viaSsh;
     } catch {
       return { state: 'unreachable', run: failedRun('gate job poll did not complete', 'spawn-error') };
@@ -931,7 +940,8 @@ export class DetachedGateJobs {
       const descriptor = Object.getOwnPropertyDescriptor(target, name);
       return descriptor !== undefined && 'value' in descriptor && typeof descriptor.value === 'string' ? descriptor.value : undefined;
     };
-    const target = request.verbStart as object;
+    const target: unknown = request.verbStart;
+    if (target === null || typeof target !== 'object') return refused('gate job start arguments refused');
     const worktree = ownString(target, 'worktree');
     const command = ownString(target, 'command');
     const args = {
