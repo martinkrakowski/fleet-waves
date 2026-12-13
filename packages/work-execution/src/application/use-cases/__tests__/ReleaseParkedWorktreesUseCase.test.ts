@@ -817,6 +817,18 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     expect(all).not.toHaveProperty('cappedAtExamined');
   });
 
+  it('counts malformed records toward the examined cap and reports the cap', async () => {
+    const { useCase } = setup({ runs: [null, 7, 'x', null, 7, 'y'] });
+    const result = await useCase.releaseParkedWorktrees({ ...REAL, maxExamined: 3 });
+    expect(result).toMatchObject({ outcome: 'completed', cappedAtExamined: true });
+    if (result.outcome === 'completed') {
+      expect(result.refused).toHaveLength(3);
+      expect(result.refused.every((entry) => entry.reason === 'record-malformed')).toBe(true);
+    }
+    const under = await setup({ runs: [null, 7] }).useCase.releaseParkedWorktrees({ ...REAL, maxExamined: 3 });
+    expect(under).not.toHaveProperty('cappedAtExamined');
+  });
+
   it('refuses a deadline that is not a positive safe integer', async () => {
     const { useCase, calls } = setup();
     for (const bad of [0, -1, 1.5, '1', null, Number.MAX_SAFE_INTEGER + 1]) {
