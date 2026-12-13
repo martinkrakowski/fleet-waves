@@ -149,7 +149,6 @@ import {
   KillallHaltMarkerAdapter,
   InspectLaneRunsUseCase,
   LaneRunJournalAdapter,
-  RUN_JOURNAL_LOCK_WAIT_MS,
   LaneRunRepositoryAdapter,
   ListConductorPassesUseCase,
   ListLaneRunsUseCase,
@@ -1711,8 +1710,6 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
   const laneRunRepository = new LaneRunRepositoryAdapter({ stateDir });
   const laneRunJournal = new LaneRunJournalAdapter({
     stateDir,
-    // The driver's appends queue behind each other on a large journal; the daemon gets its own adapter.
-    lockTimeoutMs: RUN_JOURNAL_LOCK_WAIT_MS,
     // Journal writes carry the run's own lease token, so they verify against the run's lease.
     verifyFence: (token, nowIso, runId) =>
       runId === null ? Promise.resolve('no-lease') : laneRunRepository.verifyFence(runId, token, nowIso),
@@ -2029,19 +2026,6 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     mintNonce: () => randomBytes(16).toString('hex'),
   });
 
-  // The daemon's job lease is shorter than the driver's journal-lock wait, so its merge-pass appends keep
-  // the adapter default wait: a durable store gets its own adapter on the same file (one lock, one file).
-  const daemonConductor =
-    stateDir === undefined || stateDir.trim().length === 0
-      ? conductor
-      : {
-          ...conductor,
-          laneRunJournal: new LaneRunJournalAdapter({
-            stateDir,
-            verifyFence: (token, nowIso, runId) =>
-              runId === null ? Promise.resolve('no-lease') : conductor.laneRunRepository.verifyFence(runId, token, nowIso),
-          }),
-        };
   // DT10b: the daemon stack (merge pass, tick, status, pause, forge probe).
   const daemon = composeDaemon({
     stateDir,
@@ -2052,7 +2036,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     mergeQueueRepository: execution.mergeQueueRepository,
     chainBranchRead: execution.forgeAction,
     evidence,
-    conductor: daemonConductor,
+    conductor,
     runGh: (args, timeoutMs) =>
       (
         options?.forgeGhRunner ??

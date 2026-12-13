@@ -1084,7 +1084,12 @@ describe('LaneRunJournalAdapter append lock wait (CB3)', () => {
     }
     const appended = writer.append(conductEntry());
     // Reads never queue behind the lock: they settle while the holder still holds it.
+    let holderReleased = false;
+    void held.then(() => {
+      holderReleased = true;
+    });
     await expect(Promise.all(reads)).resolves.toHaveLength(5);
+    expect(holderReleased).toBe(false);
     await expect(appended).resolves.toMatchObject({ outcome: 'appended' });
     await held;
     expect(await writer.listAll()).toHaveLength(1);
@@ -1097,6 +1102,26 @@ describe('LaneRunJournalAdapter append lock wait (CB3)', () => {
     await expect(writer.append(conductEntry())).rejects.toBeInstanceOf(FileLockTimeoutError);
     await held;
     expect(await new LaneRunJournalAdapter({ stateDir: tempDir }).listAll()).toHaveLength(0);
+  });
+
+  it('a fenced append honours the same wait budget and refuses with FileLockTimeoutError', async () => {
+    const verify = vi.fn(async () => null);
+    const writer = new LaneRunJournalAdapter({ stateDir: tempDir, lockTimeoutMs: 50, verifyFence: verify });
+    const held = holdLock(400);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await expect(writer.append(stepIntent('dispatch'), { holderId: 'holder-a', fence: 3 })).rejects.toBeInstanceOf(
+      FileLockTimeoutError,
+    );
+    // The fence is only checked under the lock, which was never taken.
+    expect(verify).not.toHaveBeenCalled();
+    await held;
+    const patient = new LaneRunJournalAdapter({ stateDir: tempDir, lockTimeoutMs: 5_000, verifyFence: verify });
+    const second = holdLock(200);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await expect(patient.append(stepIntent('dispatch'), { holderId: 'holder-a', fence: 3 })).resolves.toMatchObject({
+      outcome: 'appended',
+    });
+    await second;
   });
 
   it('keeps the 10 s default and exposes the 60 s driver budget', () => {

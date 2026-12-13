@@ -35,7 +35,8 @@ import {
   type ConductorHaltAdapter,
   type ConductorPassTracePort,
   type ExecutionJournalAdapter,
-  type LaneRunJournalAdapter,
+  LaneRunJournalAdapter,
+  RUN_JOURNAL_LOCK_WAIT_MS,
   type LaneRunRepositoryAdapter,
   type KillallHaltMarkerPort,
   type ReserveExecutionCapacityCandidateHost,
@@ -451,11 +452,23 @@ export function buildLiveConductorDriver(
     isProxy: types.isProxy,
     recordHeldRelease: createHeldReleaseRecorder(execution.executionJournal),
   });
+  // Only the driver's own run pass waits 60 s for the journal lock (its appends queue behind each other
+  // on a large journal). Every other consumer, the orphan reaper and the daemon included, keeps the 10 s
+  // default so an abandoned append cannot land after its caller's budget. In memory there is one shared store.
+  const passRunJournal =
+    options.stateDir === undefined || options.stateDir.trim().length === 0
+      ? conductor.laneRunJournal
+      : new LaneRunJournalAdapter({
+          stateDir: options.stateDir,
+          lockTimeoutMs: RUN_JOURNAL_LOCK_WAIT_MS,
+          verifyFence: (token, nowIso, runId) =>
+            runId === null ? Promise.resolve('no-lease') : conductor.laneRunRepository.verifyFence(runId, token, nowIso),
+        });
   return {
     ...buildConductorDriver({
       driverLease: conductor.driverLease,
       runRepo: conductor.laneRunRepository,
-      runJournal: conductor.laneRunJournal,
+      runJournal: passRunJournal,
       halt: conductor.halt,
       killallHalt: conductor.killallHalt,
       resume: conductor.resumeLaneRun,
