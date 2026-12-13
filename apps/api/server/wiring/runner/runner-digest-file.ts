@@ -151,7 +151,8 @@ export function createDigestFileCredentialPort(filePath: string): RunnerCredenti
         }
         const file = readRunnerDigestFile(path);
         if (!file.ok) {
-          return { ok: false, reason: file.reason };
+          // A broken, oversized, unreadable or wrong-mode file is a server fault, never a verdict on the token.
+          return { ok: false, reason: "unavailable" };
         }
         const presented = createHash("sha256").update(token, "utf8").digest();
         let matched: RunnerIdentity | null = null;

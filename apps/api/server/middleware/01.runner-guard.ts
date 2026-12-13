@@ -16,11 +16,13 @@ import {
   readBearerToken,
   type RunnerIdentity,
 } from "../wiring/runner/runner-credentials.js";
-import { MAX_JSON_BODY_BYTES, readBoundedRawBody } from "../wiring/http-input.js";
+import { readBoundedRawBody } from "../wiring/http-input.js";
 import {
   checkRunnerAuthRateLimit,
   declaredBodyTooLarge,
   isRunnerTransportAllowed,
+  RUNNER_JOB_BODY_MAX_BYTES,
+  RUNNER_PULL_BODY_MAX_BYTES,
   recordRunnerAuthFailure,
   runnerKeyDigest,
   runnerSourceKey,
@@ -84,13 +86,13 @@ function strictIdentity(result: unknown): RunnerIdentity | null {
   return { runnerId, hostScope };
 }
 
-/** A well-formed refusal that is about the credential itself; "unavailable" and the rest are server faults. */
+/** A well-formed refusal that is about the credential itself ("unknown"); everything else is a server fault. */
 function definitiveRefusal(result: unknown): boolean {
   if (ownData(result, "ok") !== false) {
     return false;
   }
   const reason = ownData(result, "reason");
-  return reason === "unknown" || reason === "malformed";
+  return reason === "unknown";
 }
 
 type Credential = { kind: "identity"; identity: RunnerIdentity } | { kind: "refused" } | { kind: "fault" };
@@ -156,7 +158,8 @@ export default defineEventHandler(async (event) => {
   if (!sourceBudget.allowed) {
     return tooManyRequests(event, sourceBudget.retryAfterSeconds);
   }
-  if (declaredBodyTooLarge(event, MAX_JSON_BODY_BYTES)) {
+  const bodyCap = pathClass === "job" ? RUNNER_JOB_BODY_MAX_BYTES : RUNNER_PULL_BODY_MAX_BYTES;
+  if (declaredBodyTooLarge(event, bodyCap)) {
     setResponseHeader(event, "connection", "close");
     return refuse(event, 413);
   }
@@ -183,7 +186,7 @@ export default defineEventHandler(async (event) => {
     if (credential.kind !== "identity") {
       return failed(event, 401, keys, credential.kind === "refused");
     }
-    const bodyRefusal = await readRunnerBody(event);
+    const bodyRefusal = await readRunnerBody(event, bodyCap);
     if (bodyRefusal !== null) {
       return bodyRefusal;
     }
@@ -210,7 +213,7 @@ export default defineEventHandler(async (event) => {
   if (verdict !== true) {
     return failed(event, 401, keys, definitiveRefusal(verified));
   }
-  const bodyRefusal = await readRunnerBody(event);
+  const bodyRefusal = await readRunnerBody(event, bodyCap);
   if (bodyRefusal !== null) {
     return bodyRefusal;
   }
@@ -220,9 +223,9 @@ export default defineEventHandler(async (event) => {
 });
 
 /** Read the (already authenticated) body under the cap; a refusal is fixed, no-store and never counted. */
-async function readRunnerBody(event: H3Event): Promise<{ error: string } | null> {
+async function readRunnerBody(event: H3Event, cap: number): Promise<{ error: string } | null> {
   try {
-    await readBoundedRawBody(event, MAX_JSON_BODY_BYTES);
+    await readBoundedRawBody(event, cap);
     return null;
   } catch (error) {
     const status = ownData(error, "statusCode");

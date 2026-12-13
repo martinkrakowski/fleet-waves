@@ -1,4 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { connect } from "node:net";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -8,6 +11,7 @@ import guard from "../../middleware/01.runner-guard.js";
 import security from "../../middleware/security.js";
 import { configureFleetApiRuntime } from "../runtime.js";
 import { setActiveApiToken } from "../token.js";
+import { createDigestFileCredentialPort } from "./runner-digest-file.js";
 import {
   classifyRunnerPath,
   configureJobTokenVerifierPort,
@@ -496,6 +500,16 @@ describe("runner request limits", () => {
     expect(reached).toBe(0);
   });
 
+  it("lets the job class carry a hostd-sized frame, refuses one over the frame cap, and keeps the pull cap at 64 KiB", async () => {
+    configureJobTokenVerifierPort({ verify: (token) => (token === jobToken ? { ok: true } : { ok: false, reason: "unknown" }) });
+    const frame = await send(JOB, { method: "POST", headers: bearer(jobToken), body: "x".repeat(700_000) });
+    expect(frame.response.status).toBe(200);
+    const over = await send(JOB, { method: "POST", headers: bearer(jobToken), body: "x".repeat(1_048_577) });
+    expect(over.response.status).toBe(413);
+    const pull = await send(PULL, { method: "POST", headers: bearer(runnerToken), body: "x".repeat(OVER) });
+    expect(pull.response.status).toBe(413);
+  });
+
   it("passes a body of exactly the cap to the handler", async () => {
     const result = await send(PULL, { method: "POST", headers: bearer(runnerToken), body: "x".repeat(64 * 1024) });
     expect(result.response.status).toBe(200);
@@ -551,5 +565,28 @@ describe("runner request limits", () => {
     configureTrustedTlsProxies(["127.0.0.1"]);
     expect((await send(PULL, { headers })).response.status).toBe(200);
     expect((await send(PULL, { headers: { ...headers, "x-forwarded-proto": "https, http" } })).response.status).toBe(403);
+  });
+});
+
+describe("runner guard over the real digest-file port", () => {
+  it("answers 401 and never 429 for a valid token while the digest file is broken, then 200 once repaired", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "runner-guard-digest-"));
+    try {
+      const file = join(dir, "digests");
+      const put = (content: string): void => {
+        writeFileSync(file, content, { mode: 0o600 });
+        chmodSync(file, 0o600);
+      };
+      const good = `runner-a host-a ${createHash("sha256").update(runnerToken).digest("hex")}\n`;
+      put(`${good}not a record\n`);
+      configureRunnerCredentialPort(createDigestFileCredentialPort(file));
+      for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES + 1; i += 1) {
+        expect((await call(PULL, bearer(runnerToken))).status).toBe(401);
+      }
+      put(good);
+      expect((await call(PULL, bearer(runnerToken))).status).toBe(200);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

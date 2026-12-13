@@ -7,6 +7,14 @@ import { readBoundedDenseArray, snapshotPlainDataRecord } from "@fleet/work-exec
 
 import { MAX_JSON_BODY_BYTES } from "../http-input.js";
 
+/** Pull class body cap. */
+export const RUNNER_PULL_BODY_MAX_BYTES = MAX_JSON_BODY_BYTES;
+/**
+ * Job class body cap: a copy of hostd's MAX_FRAME_BYTES (packages/hostd-protocol/src/errors.ts), because
+ * the host agent posts frames carrying up to 524,288-byte chunks. hostd-transport-vectors.test.ts pins it.
+ */
+export const RUNNER_JOB_BODY_MAX_BYTES = 1_048_576;
+
 export const RUNNER_AUTH_MAX_FAILURES = 10;
 export const RUNNER_AUTH_WINDOW_MS = 60_000;
 export const RUNNER_RATE_LIMIT_MAX_KEYS = 4096;
@@ -54,13 +62,12 @@ function readInput(input: unknown): { source: string | null; credentialId: strin
 }
 
 function live(entry: Entry | undefined, nowMs: number): Entry | undefined {
-  return entry !== undefined && nowMs >= entry.windowStart && nowMs - entry.windowStart < RUNNER_AUTH_WINDOW_MS
-    ? entry
-    : undefined;
+  // A clock that stepped backwards (nowMs < windowStart) keeps the entry live: a step back never unblocks a key.
+  return entry !== undefined && nowMs - entry.windowStart < RUNNER_AUTH_WINDOW_MS ? entry : undefined;
 }
 
 function retryAfter(entry: Entry, nowMs: number): number {
-  return Math.max(1, Math.ceil((entry.windowStart + RUNNER_AUTH_WINDOW_MS - nowMs) / 1000));
+  return Math.max(1, Math.ceil((entry.windowStart + RUNNER_AUTH_WINDOW_MS - Math.max(nowMs, entry.windowStart)) / 1000));
 }
 
 function blockedSeconds(map: Map<string, Entry>, key: string | null, nowMs: number): number {
@@ -130,7 +137,12 @@ export function getTrustedTlsProxies(): readonly string[] {
   return [...trustedProxies];
 }
 
-/** null clears the set; anything but a bounded dense array of plain address strings is refused unchanged. */
+/**
+ * Merge condition: trusted TLS proxy wiring (configureTrustedTlsProxies from operator config) must land
+ * before any /runner route is mounted. Until then no proxy is trusted: a remote listener refuses every
+ * non-TLS runner request and the rate-limit source is the peer address.
+ *
+ * null clears the set; anything but a bounded dense array of plain address strings is refused unchanged. */
 export function configureTrustedTlsProxies(
   addresses: unknown,
 ): { ok: true } | { ok: false; reason: "invalid-proxies" } {
