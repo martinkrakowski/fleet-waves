@@ -14,7 +14,7 @@ import {
   StateFileUnreadableError,
   StateFileUnreadableReadOnlyError,
 } from '../file-store.js';
-import { LaneRunJournalAdapter } from '../LaneRunJournalAdapter.adapter.js';
+import { LaneRunJournalAdapter, resetRunJournalReadCache } from '../LaneRunJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../LaneRunRepositoryAdapter.adapter.js';
 import { PassPhaseRecorder } from '../PassPhaseRecorder.adapter.js';
 
@@ -240,4 +240,9 @@ describe('whole-file state read timing', () => {
       expect(reads).toEqual([{ file: 'lane-runs', count: 1, totalMs: STEP_MS }]);
     });
   });
+});
+
+// STATUSCOST1b: no retained run-journal parse outlives a test that writes the file directly.
+afterEach(() => {
+  resetRunJournalReadCache();
 });

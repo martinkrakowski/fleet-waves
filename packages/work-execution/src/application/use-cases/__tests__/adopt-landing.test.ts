@@ -184,7 +184,9 @@ describe('AdoptLandingUseCase dry-run and shadow', () => {
   });
 
   it('a racing writer is reported as exists, the stored record is returned and nothing is overwritten', async () => {
-    const stored = { adopter: 'other' } as LandAdoptionRecord;
+    const first = build();
+    await first.useCase.adopt(REQUEST);
+    const stored = first.spies.put.mock.calls[0]![0];
     const { useCase } = build({ put: async () => ({ outcome: 'exists', record: stored }) });
     expect(await useCase.adopt(REQUEST)).toEqual({ outcome: 'exists', record: stored, wrote: false });
   });
@@ -197,12 +199,75 @@ describe('AdoptLandingUseCase dry-run and shadow', () => {
   });
 });
 
+describe('AdoptLandingUseCase hostile port answers', () => {
+  const proxied = <T extends object>(value: T): T => new Proxy(value, {});
+  const portCases: ReadonlyArray<[string, Overrides]> = [
+    ['meta answer a Proxy', { meta: () => proxied({ outcome: 'found', meta: META }) }],
+    ['meta record a Proxy', { meta: () => ({ outcome: 'found', meta: proxied({ ...META }) }) }],
+    ['meta answer with a getter', { meta: () => ({ outcome: 'found', get meta() { return META; } }) }],
+    ['carry answer a Proxy', { carry: () => proxied({ ...CARRY }) }],
+    ['carry answer with a getter', { carry: () => ({ ...CARRY, get carry() { return 'reviewed-head'; } }) }],
+    ['carry paths a Proxy', { carry: () => ({ ...CARRY, reviewedPaths: proxied(['src/a.ts']) }) }],
+    ['receipt answer a Proxy', { receipt: () => proxied({ ...RECEIPT }) }],
+    ['receipt answer with a getter', { receipt: () => ({ ...RECEIPT, get headLinePresent() { return true; } }) }],
+    ['store read a Proxy saying missing', { read: async () => proxied({ status: 'missing' }) as never }],
+    ['store read with a getter saying missing', { read: async () => ({ get status() { return 'missing'; } }) as never }],
+    ['store read off-contract', { read: async () => ({ status: 'perhaps' }) as never }],
+    ['store read ok with a bad record', { read: async () => ({ status: 'ok', record: { nope: 1 } }) as never }],
+  ];
+
+  it.each(portCases)('%s is refused and never adopted', async (_label, over) => {
+    const { useCase, spies } = build(over);
+    const result = await useCase.adopt(REQUEST);
+    expect(result.outcome === 'verdict' && !result.verdict.ok).toBe(true);
+    expect(spies.put).not.toHaveBeenCalled();
+  });
+
+  it('a restricted list that is a Proxy or has a getter refuses invalid-input', async () => {
+    for (const restricted of [async () => proxied(['restricted-root']), async () => ({ get 0() { return 'x'; }, length: 1 }) as never]) {
+      const { useCase, spies } = build({ restricted });
+      expect(await useCase.adopt(REQUEST)).toEqual({ outcome: 'refused', reason: 'invalid-input', wrote: false });
+      expect(spies.meta).not.toHaveBeenCalled();
+    }
+  });
+
+  it('an off-contract, Proxy or mismatched put answer is refused unreadable, never saved', async () => {
+    const good = build();
+    await good.useCase.adopt(REQUEST);
+    const record = good.spies.put.mock.calls[0]![0];
+    const answers: unknown[] = [
+      { outcome: 'adopted-somehow' },
+      { outcome: 'saved' },
+      { outcome: 'saved', record: { nope: 1 } },
+      { outcome: 'saved', record: { ...record, pullRequest: 99 } },
+      { outcome: 'refused', reason: 'made-up' },
+      proxied({ outcome: 'saved', record }),
+      { outcome: 'saved', get record() { return record; } },
+      null,
+    ];
+    for (const answer of answers) {
+      const { useCase } = build({ put: async () => answer as never });
+      expect(await useCase.adopt(REQUEST)).toEqual({ outcome: 'refused', reason: 'unreadable', wrote: false });
+    }
+  });
+
+  it('below Tier 2 receipt fields are stored only when the receipt holds the head line', async () => {
+    const tier1 = { meta: () => ({ outcome: 'found', meta: { ...META, labels: ['tier:1'] } }) };
+    const without = build({ ...tier1, receipt: () => ({ ...RECEIPT, headLinePresent: false }) });
+    await without.useCase.adopt({ ...REQUEST, tier: 1 });
+    expect(without.spies.put.mock.calls[0]?.[0]).toMatchObject({ receiptDigest: null, receiptKind: null, receiptModelFamily: null });
+    const withHead = build(tier1);
+    await withHead.useCase.adopt({ ...REQUEST, tier: 1 });
+    expect(withHead.spies.put.mock.calls[0]?.[0]).toMatchObject({ receiptDigest: 'c'.repeat(64) });
+  });
+});
+
 describe('AdoptLandingUseCase hostile requests', () => {
   const bad: ReadonlyArray<[string, unknown]> = [
     ['a Proxy', new Proxy({ ...REQUEST }, {})],
     ['a getter', { ...REQUEST, get adopter() { return 'x'; } }],
     ['an extra key', { ...REQUEST, extra: 1 }],
-    ['a missing key', { ...REQUEST, adopter: undefined }],
+    ['a missing key', (() => { const rest: Record<string, unknown> = { ...REQUEST }; delete rest.adopter; return rest; })()],
     ['null', null],
     ['an array', []],
     ['NaN pull request', asRequest({ pullRequest: Number.NaN })],
@@ -214,6 +279,7 @@ describe('AdoptLandingUseCase hostile requests', () => {
     ['tier 3', asRequest({ tier: 3 })],
     ['a bad owner-ok entry', asRequest({ ownerOk: [{ flag: 'nope', reference: 'r', dateIso: '2026-12-12T00:00:00.000Z' }] })],
     ['a bad time', asRequest({ nowIso: 'yesterday' })],
+    ['a bad owner-ok date', asRequest({ ownerOk: [{ flag: 'one-way-door', reference: 'r', dateIso: '2026-12-12' }] })],
   ];
 
   it.each(bad)('%s is refused invalid-request and no port is called', async (_label, request) => {

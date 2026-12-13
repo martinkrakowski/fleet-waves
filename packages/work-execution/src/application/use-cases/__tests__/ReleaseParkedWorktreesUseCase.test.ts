@@ -133,12 +133,14 @@ interface Options {
   preserve?: () => unknown;
   preserveWith?: (request: { patchPath: string }) => unknown;
   verify?: () => unknown;
+  verifyExact?: () => unknown;
+  defaultBranch?: string | null;
   reset?: () => unknown;
   remove?: () => unknown;
   append?: () => Promise<void>;
   getRun?: () => Promise<unknown>;
   withoutRemote?: 'push' | 'read' | 'all';
-  withoutWorkspace?: 'archive' | 'preserve' | 'verify' | 'reset';
+  withoutWorkspace?: 'archive' | 'preserve' | 'verify' | 'verify-exact' | 'reset';
   timeoutMs?: number;
 }
 
@@ -180,6 +182,10 @@ function setup(options: Options = {}) {
       calls.push('verify');
       return options.verify !== undefined ? options.verify() : true;
     },
+    async verifySavedPatchExact() {
+      calls.push('verify-exact');
+      return options.verifyExact !== undefined ? options.verifyExact() : true;
+    },
     async resetWorktreeToHead() {
       calls.push('reset');
       return options.reset !== undefined ? options.reset() : { outcome: 'reset', headCommit: HEAD };
@@ -187,7 +193,7 @@ function setup(options: Options = {}) {
   } as unknown as Record<string, unknown>;
   if (options.withoutWorkspace !== undefined) {
     delete workspace[
-      { archive: 'archiveWorktreeHead', preserve: 'preserveWorktreeEdits', verify: 'verifySavedPatch', reset: 'resetWorktreeToHead' }[
+      { archive: 'archiveWorktreeHead', preserve: 'preserveWorktreeEdits', verify: 'verifySavedPatch', 'verify-exact': 'verifySavedPatchExact', reset: 'resetWorktreeToHead' }[
         options.withoutWorkspace
       ]
     ];
@@ -224,13 +230,13 @@ function setup(options: Options = {}) {
       },
     },
     runJournal: {
-      async listForRun() {
+      async listForRun(runId: string) {
         if (options.listForRun !== undefined) {
           return (await options.listForRun()) as never;
         }
         return [
-          laneRunConductEntry('01JB0000000000000000000001', RUN, 'gating', '2026-12-11T09:00:00.000Z'),
-          laneRunConductEntry('01JB0000000000000000000002', RUN, options.journalState ?? 'parked', options.parkedAtIso ?? PARKED_AT),
+          laneRunConductEntry('01JB0000000000000000000001', runId, 'gating', '2026-12-11T09:00:00.000Z'),
+          laneRunConductEntry('01JB0000000000000000000002', runId, options.journalState ?? 'parked', options.parkedAtIso ?? PARKED_AT),
         ];
       },
     },
@@ -265,6 +271,7 @@ function setup(options: Options = {}) {
           clones: { 'lane-host': { path: '/srv/fleet/clone', worktreeRoot: '/srv/fleet/worktrees' } },
           gateProcedures: [],
           revision: 1,
+          ...(options.defaultBranch === undefined ? {} : { defaultBranch: options.defaultBranch }),
         } as never;
       },
     },
@@ -286,7 +293,7 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     expect(result).toMatchObject({ outcome: 'completed', dryRun: false, refused: [], skipped: [] });
     expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'ls-remote', 'inspect', 'remove', 'journal']);
     expect(pushRequests).toEqual([
-      { repositoryRoot: '/srv/fleet/clone', worktreePath: WORKTREE, headSha: HEAD, branchName: BRANCH, recordedHost: HOST },
+      { repositoryRoot: '/srv/fleet/clone', worktreePath: WORKTREE, headSha: HEAD, branchName: BRANCH, defaultBranch: null, projectId: 'project-a', recordedHost: HOST },
     ]);
     expect(removeRequests).toHaveLength(1);
     expect(removeRequests[0]).toMatchObject({
@@ -331,7 +338,7 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     });
     const result = await useCase.releaseParkedWorktrees(REAL);
     expect(result).toMatchObject({ outcome: 'completed', released: [{ patchPath: PATCH }] });
-    expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'preserve', 'verify', 'reset', 'ls-remote', 'inspect', 'remove', 'journal']);
+    expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'preserve', 'verify', 'verify-exact', 'reset', 'ls-remote', 'inspect', 'remove', 'journal']);
     expect(parseWorktreeReleasedDetail(journal[0]?.detail)?.patchPath).toBe(PATCH);
   });
 
@@ -618,6 +625,10 @@ describe('ReleaseParkedWorktreesUseCase', () => {
         withoutWorkspace: 'reset',
         inspect: () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) }),
       },
+      {
+        withoutWorkspace: 'verify-exact',
+        inspect: () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) }),
+      },
     ];
     for (const options of cases) {
       const { useCase, calls, journal } = setup(options);
@@ -710,6 +721,204 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     });
     expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'journal-failed' }] });
     expect(calls.indexOf('remove')).toBeLessThan(calls.indexOf('journal'));
+  });
+
+  it('names the pushed branch and the saved patch when the fact cannot be journalled after the removal', async () => {
+    const { useCase } = setup({
+      inspect: () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) }),
+      inspectSecond: () => ({ outcome: 'inspected', facts: facts() }),
+      append: async () => {
+        throw new Error('disk full');
+      },
+    });
+    expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({
+      released: [],
+      refused: [{ runId: RUN, reason: 'journal-failed', branchName: BRANCH, patchPath: PATCH }],
+    });
+  });
+
+  it('keeps a worktree already removed with no fact: a retry skips it and touches nothing', async () => {
+    const { useCase, calls } = setup({ inspect: () => ({ outcome: 'refused', reason: 'not-a-linked-worktree' }) });
+    expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], skipped: [{ runId: RUN, reason: 'already-gone' }] });
+    expect(calls).toEqual(['inspect']);
+  });
+
+  it('refuses a protected run branch, a release branch and the profile default branch with exactly protected-branch, before any workspace or remote call', async () => {
+    for (const [branch, defaultBranch] of [
+      ['main', undefined],
+      ['master', undefined],
+      ['trunk', undefined],
+      ['release/1.0', undefined],
+      ['releases/x', undefined],
+      ['refs/heads/x', undefined],
+      ['fleet/custom', 'fleet/custom'],
+    ] as const) {
+      const { useCase, calls, journal } = setup({
+        run: runRecord({ branchName: branch } as Partial<LaneRunRecord>),
+        ...(defaultBranch === undefined ? {} : { defaultBranch }),
+      });
+      const result = await useCase.releaseParkedWorktrees(REAL);
+      expect(result, branch).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'protected-branch' }] });
+      expect(calls, branch).toEqual([]);
+      expect(journal, branch).toEqual([]);
+    }
+  });
+
+  it('refuses an unsafe branch spelling as record-malformed, not as a protected branch', async () => {
+    for (const branchName of ['-x', 'a..b', 'x.lock']) {
+      const { useCase, calls } = setup({ run: runRecord({ branchName } as Partial<LaneRunRecord>) });
+      expect(await useCase.releaseParkedWorktrees(REAL), branchName).toMatchObject({ refused: [{ reason: 'record-malformed' }] });
+      expect(calls).toEqual([]);
+    }
+  });
+
+  it('refuses record-malformed when the profile carries a default branch that is not a string', async () => {
+    for (const defaultBranch of [7, true, {}, ['main']]) {
+      const { useCase, calls } = setup({ defaultBranch: defaultBranch as never });
+      expect(await useCase.releaseParkedWorktrees(REAL), JSON.stringify(defaultBranch)).toMatchObject({ refused: [{ reason: 'record-malformed' }] });
+      expect(calls).toEqual([]);
+    }
+  });
+
+  it('stops starting runs once the deadline has passed and says so', async () => {
+    const { useCase, calls } = setup();
+    const result = await useCase.releaseParkedWorktrees({ ...REAL, deadlineAtMs: Date.now() - 1 });
+    expect(result).toMatchObject({ outcome: 'completed', released: [], stoppedAtDeadline: true });
+    expect(calls).toEqual([]);
+    const later = await setup().useCase.releaseParkedWorktrees({ ...REAL, deadlineAtMs: Date.now() + 60_000 });
+    expect(later).toMatchObject({ outcome: 'completed', released: [{ runId: RUN }] });
+    expect(later).not.toHaveProperty('stoppedAtDeadline');
+  });
+
+  const manyRuns = (count: number): LaneRunRecord[] =>
+    Array.from({ length: count }, (_, i) => runRecord({ runId: 'run-01JB00000000000000000' + String(i).padStart(5, '0') } as Partial<LaneRunRecord>));
+
+  it('stops examining runs at the deadline when every run times out, and leaves the rest', async () => {
+    const { useCase } = setup({ runs: manyRuns(200), timeoutMs: 15, listAttempts: () => new Promise(() => undefined) });
+    const started = Date.now();
+    const result = await useCase.releaseParkedWorktrees({ ...REAL, deadlineAtMs: started + 150 });
+    expect(result).toMatchObject({ outcome: 'completed', released: [], stoppedAtDeadline: true });
+    if (result.outcome === 'completed') {
+      expect(result.refused.length).toBeGreaterThan(0);
+      expect(result.refused.length).toBeLessThan(200);
+      expect(result.refused.every((entry) => entry.reason === 'timeout')).toBe(true);
+    }
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it('examines at most maxExamined parked runs, refused or skipped alike, and says so', async () => {
+    const { useCase } = setup({ runs: manyRuns(10), listAttempts: () => Promise.resolve([]) });
+    const result = await useCase.releaseParkedWorktrees({ ...REAL, maxExamined: 3 });
+    expect(result).toMatchObject({ outcome: 'completed', cappedAtExamined: true });
+    if (result.outcome === 'completed') {
+      expect(result.refused.length + result.skipped.length + result.released.length).toBe(3);
+    }
+    const all = await setup({ runs: manyRuns(2), listAttempts: () => Promise.resolve([]) }).useCase.releaseParkedWorktrees({ ...REAL, maxExamined: 3 });
+    expect(all).not.toHaveProperty('cappedAtExamined');
+  });
+
+  it('counts malformed records toward the examined cap and reports the cap', async () => {
+    const { useCase } = setup({ runs: [null, 7, 'x', null, 7, 'y'] });
+    const result = await useCase.releaseParkedWorktrees({ ...REAL, maxExamined: 3 });
+    expect(result).toMatchObject({ outcome: 'completed', cappedAtExamined: true });
+    if (result.outcome === 'completed') {
+      expect(result.refused).toHaveLength(3);
+      expect(result.refused.every((entry) => entry.reason === 'record-malformed')).toBe(true);
+    }
+    const under = await setup({ runs: [null, 7] }).useCase.releaseParkedWorktrees({ ...REAL, maxExamined: 3 });
+    expect(under).not.toHaveProperty('cappedAtExamined');
+  });
+
+  it('refuses a deadline that is not a positive safe integer', async () => {
+    const { useCase, calls } = setup();
+    for (const bad of [0, -1, 1.5, '1', null, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(await useCase.releaseParkedWorktrees({ ...REAL, deadlineAtMs: bad }), String(bad)).toEqual({ outcome: 'refused', reason: 'invalid-input' });
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('keeps the worktree and never resets when the saved patch is not byte-identical to the current diff', async () => {
+    const { useCase, calls, journal } = setup({
+      inspect: () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) }),
+      verifyExact: () => false,
+    });
+    expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ reason: 'patch-failed' }] });
+    expect(calls).not.toContain('reset');
+    expect(calls).not.toContain('remove');
+    expect(calls[calls.length - 1]).toBe('verify-exact');
+    expect(journal).toEqual([]);
+  });
+
+  it('a stop asked for before the sweep starts no run and says so', async () => {
+    const { useCase, calls, journal } = setup();
+    useCase.requestStop();
+    expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ outcome: 'completed', released: [], stopped: true });
+    expect(calls).toEqual([]);
+    expect(journal).toEqual([]);
+  });
+
+  it('a stop asked for during the push ends the run untouched: no patch, reset, removal or journal entry', async () => {
+    const holder: { stop: () => void } = { stop: () => undefined };
+    const { useCase, calls, journal } = setup({
+      inspect: () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) }),
+      push: () => {
+        holder.stop();
+        return { outcome: 'pushed' };
+      },
+    });
+    holder.stop = () => useCase.requestStop();
+    const result = await useCase.releaseParkedWorktrees(REAL);
+    expect(result).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'stopped' }] });
+    expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote']);
+    expect(journal).toEqual([]);
+  });
+
+  it('a stop asked for once the reset has begun still finishes the removal and the journal entry', async () => {
+    const holder: { stop: () => void } = { stop: () => undefined };
+    let inspected = 0;
+    const { useCase, calls, journal } = setup({
+      inspect: () => {
+        inspected += 1;
+        return { outcome: 'inspected', facts: facts({ status: { tracked: inspected === 1 ? 1 : 0, untracked: 0, unmerged: 0 } }) };
+      },
+      reset: () => {
+        holder.stop();
+        return { outcome: 'reset', headCommit: HEAD };
+      },
+    });
+    holder.stop = () => useCase.requestStop();
+    const result = await useCase.releaseParkedWorktrees(REAL);
+    expect(result).toMatchObject({ released: [{ runId: RUN, patchPath: PATCH }], refused: [] });
+    expect(calls.slice(-3)).toEqual(['inspect', 'remove', 'journal']);
+    expect(journal).toHaveLength(1);
+  });
+
+  it('reports running while a sweep is in flight and goes idle only after it settles', async () => {
+    let release: () => void = () => undefined;
+    const gateOpen = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { useCase } = setup({
+      push: async () => {
+        await gateOpen;
+        return { outcome: 'pushed' };
+      },
+    });
+    expect(useCase.isRunning()).toBe(false);
+    const sweep = useCase.releaseParkedWorktrees(REAL);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(useCase.isRunning()).toBe(true);
+    let idle = false;
+    void useCase.whenIdle().then(() => {
+      idle = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(idle).toBe(false);
+    release();
+    await sweep;
+    await useCase.whenIdle();
+    expect(idle).toBe(true);
+    expect(useCase.isRunning()).toBe(false);
   });
 
   it('dry run reports the candidate and calls no push, patch, reset, removal or journal', async () => {
@@ -952,6 +1161,9 @@ describe('ReleaseParkedWorktreesUseCase against a real bare remote', () => {
             } catch {
               return false;
             }
+          },
+          async verifySavedPatchExact(request) {
+            return fs.readFileSync(request.patchPath).equals(execFileSync('git', ['diff', '--binary', 'HEAD'], { cwd: env.clone }));
           },
           async resetWorktreeToHead() {
             git(env.clone, 'reset', '-q', '--hard');
