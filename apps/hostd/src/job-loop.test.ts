@@ -35,6 +35,8 @@ import type { VerbHandler, VerbHandlerOutcome } from './session.js';
 import type { HostdTransport } from './transport.js';
 
 const CANARY = 'CANARY-7f3a9c';
+const PULL_CREDENTIAL = 'pull-credential-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const JOB_TOKEN = 'job-token-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const SLEEP_TREE = 'sleep 30 & echo $!; wait';
 const PROBE_RESULT: JsonObject = { agentVersion: '1.0.0', protocolVersion: 1, worktreeRoots: [] };
 
@@ -203,7 +205,7 @@ function setup(
 }
 
 const grant = (now: number, over: Partial<LeaseGrantFrameInput> = {}) =>
-  encodeLeaseGrantFrame({ jobId: 'job-1', leaseId: 'lease-1', epoch: 1, expiresAt: now + 1_000, jobToken: 'token-1', ...over });
+  encodeLeaseGrantFrame({ jobId: 'job-1', leaseId: 'lease-1', epoch: 1, expiresAt: now + 1_000, jobToken: JOB_TOKEN, ...over });
 
 const job = (now: number, over: Partial<JobFrameInput> = {}) =>
   encodeJobFrame({ jobId: 'job-1', leaseId: 'lease-1', epoch: 1, verb: 'host.probe', args: {}, expiresAt: now + 1_000, ...over });
@@ -805,7 +807,7 @@ describe('runJobLoop outcome artifact', () => {
     let aborted = false;
     const client = {
       request: (request: HttpRequest): Promise<HttpResponse> => {
-        if (!request.url.endsWith('/v1/runner/pull')) return Promise.resolve({ status: 200, body: new Uint8Array() });
+        if (!request.url.endsWith('/runner/v1/leases')) return Promise.resolve({ status: 200, body: new Uint8Array() });
         pulls += 1;
         if (pulls === 1) return Promise.resolve({ status: 200, body: encoded([grant(c.now()), job(c.now())]) });
         return new Promise<HttpResponse>((_resolve, reject) => {
@@ -822,7 +824,7 @@ describe('runJobLoop outcome artifact', () => {
     };
     const transport = createPullTransport({
       client,
-      auth: { credentialHeaders: () => ({ authorization: 'Bearer x' }) },
+      auth: { credentialHeaders: (use) => ({ authorization: use.kind === 'job' ? `Bearer ${use.jobToken}` : `Bearer ${PULL_CREDENTIAL}` }) },
       baseUrl: 'https://runner.example.test',
       verbs: ['host.probe'],
       pollIntervalMs: 10,
@@ -857,7 +859,7 @@ describe('runJobLoop outcome artifact', () => {
     const posted: Uint8Array[] = [];
     const client = {
       request: (request: HttpRequest): Promise<HttpResponse> => {
-        if (!request.url.endsWith('/v1/runner/pull')) {
+        if (!request.url.endsWith('/runner/v1/leases')) {
           return new Promise<HttpResponse>((resolve, reject) => {
             const timer = setTimeout(() => {
               posted.push(request.body);
@@ -882,7 +884,7 @@ describe('runJobLoop outcome artifact', () => {
     };
     const transport = createPullTransport({
       client,
-      auth: { credentialHeaders: () => ({ authorization: 'Bearer x' }) },
+      auth: { credentialHeaders: (use) => ({ authorization: use.kind === 'job' ? `Bearer ${use.jobToken}` : `Bearer ${PULL_CREDENTIAL}` }) },
       baseUrl: 'https://runner.example.test',
       verbs: ['host.probe'],
       pollIntervalMs: 10,

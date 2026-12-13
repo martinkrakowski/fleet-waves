@@ -333,6 +333,42 @@ describe('recreateReleasedWorktree', () => {
     expect(await recreateReleasedWorktree(depsFor({ workspace: ws, timeoutMs: 20 }), RUN, LATER)).toEqual({ kind: 'refused', reason: 'timeout' });
   });
 
+  it('times out a hanging repository read at the short store deadline, whatever the workspace deadline', async () => {
+    const { ws, calls } = workspaceFake();
+    const started = Date.now();
+    const result = await recreateReleasedWorktree(
+      { ...depsFor({ workspace: ws, attempt: 'never', timeoutMs: 20 }), workspaceCallTimeoutMs: 60_000 },
+      RUN,
+      LATER,
+    );
+    expect(result).toEqual({ kind: 'refused', reason: 'timeout' });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(calls).toEqual([]);
+  });
+
+  it('times out a hanging journal read at the short store deadline, whatever the workspace deadline', async () => {
+    const { ws, calls } = workspaceFake();
+    const hanging = { ...new MemExecutionJournal([releaseEntry()]), listJournalEntriesForAttempt: () => new Promise<never>(() => undefined), appendJournalEntry: async () => undefined };
+    const started = Date.now();
+    const result = await recreateReleasedWorktree(
+      { ...depsFor({ workspace: ws, timeoutMs: 20 }), executionJournal: hanging as never, workspaceCallTimeoutMs: 60_000 },
+      RUN,
+      LATER,
+    );
+    expect(result).toEqual({ kind: 'refused', reason: 'timeout' });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(calls).toEqual([]);
+  });
+
+  it('lets a workspace call run past the store deadline up to the workspace deadline', async () => {
+    const { ws } = workspaceFake();
+    const slow = { ...ws, installWorktreeDependencies: () => new Promise((resolve) => setTimeout(() => resolve({ outcome: 'installed' }), 120)) } as ResumeRecreateWorkspace;
+    const deps = depsFor({ workspace: slow, timeoutMs: 40 });
+    expect((await recreateReleasedWorktree(deps, RUN, LATER)).kind).toBe('refused');
+    const fresh = depsFor({ workspace: slow, timeoutMs: 40, journal: new MemExecutionJournal([releaseEntry()]) });
+    expect(await recreateReleasedWorktree({ ...fresh, workspaceCallTimeoutMs: 5_000 }, RUN, LATER)).toEqual({ kind: 'recreated', fact: FACT });
+  });
+
   it('returns store-unreadable when a port call throws or returns an unknown outcome', async () => {
     const thrown = workspaceFake({ create: new Error('adapter fault') });
     expect(await recreateReleasedWorktree(depsFor({ workspace: thrown.ws }), RUN, LATER)).toEqual({ kind: 'refused', reason: 'store-unreadable' });
@@ -868,6 +904,7 @@ async function fixHarness(options: {
   readonly stopped?: boolean;
   readonly journalFails?: boolean;
   readonly runsAnswer?: unknown;
+  readonly journalAnswer?: unknown;
 }) {
   const attempts = new AttemptRepositoryAdapter();
   await attempts.saveAttempt(attemptRecord());
@@ -889,6 +926,9 @@ async function fixHarness(options: {
             },
           } as never,
         }
+      : {}),
+    ...('journalAnswer' in options
+      ? { runJournal: { listForRun: async () => options.journalAnswer } as never }
       : {}),
     ...(options.stopped === true
       ? {
@@ -960,6 +1000,17 @@ describe('PrepareFixAttemptUseCase recreates a released worktree before a fix ro
     const fx = await fixHarness({ runsAnswer });
     expect(await fx.useCase.prepareFixAttempt(FIX_REQUEST as never)).toEqual({ outcome: 'refused', reason: 'worktree-recreate-refused: store-unreadable' });
     expect(fx.calls).toEqual([]);
+  });
+
+  it.each([
+    ['an object', { length: 0 }],
+    ['null', null],
+    ['a string', 'stopped'],
+  ])('a fix round refuses store-unreadable and calls no workspace method when the run journal list resolves to %s', async (_name, journalAnswer) => {
+    const fx = await fixHarness({ journalAnswer });
+    expect(await fx.useCase.prepareFixAttempt(FIX_REQUEST as never)).toEqual({ outcome: 'refused', reason: 'worktree-recreate-refused: store-unreadable' });
+    expect(fx.calls).toEqual([]);
+    expect(await fx.attempts.findAttemptById('attempt-example-2')).toBeNull();
   });
 
   it('a fix round whose prior attempt is held by no run continues unchanged', async () => {

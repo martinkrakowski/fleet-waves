@@ -21,9 +21,9 @@ function refused(r: R, code: string): void {
 }
 
 describe('gate.start', () => {
-  it('gate.start is the only verb classed write', () => {
+  it('gate.start and lane.dispatch are the only verbs classed write', () => {
     const writes = VERB_NAMES.filter((n) => VERB_REGISTRY.get(n)?.verbClass === 'write');
-    expect(writes).toEqual(['gate.start']);
+    expect(writes).toEqual(['gate.start', 'lane.dispatch']);
     expect(lookupVerb('gate.start')?.decodeArgs(args()).ok).toBe(true);
     expect(lookupVerb('gate.start')?.decodeResult(result()).ok).toBe(true);
   });
