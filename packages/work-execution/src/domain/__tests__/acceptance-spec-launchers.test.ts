@@ -94,9 +94,44 @@ describe('AcceptanceSpec launcher deny-by-default', () => {
       ['corepack', 'yarn', 'vitest', '-c', 'vitest.config.ts'],
       ['yarn', 'test'],
       ['node', '--eval', "console.log('hi')"],
-      ['nohup', 'yarn', 'test'],
     ]) {
       expectAccepted(argv);
     }
+  });
+  it('refuses every bypass found in the later reviews (allow-list)', () => {
+    for (const argv of [
+      ['taskset', '-a', 'sh'], ['taskset', '-c', '0', 'yarn', 'test'], ['taskset', '1', 'yarn'],
+      ['npm', 'x', 'y'], ['npm', 'explore', 'p', '--', 'id'], ['npm', 'exec', 'x'], ['npm'], ['npm', '--yes', 'run', 'x'],
+      ['pnpm', 'sh', 'x'], ['pnpm', 'x', 'y'], ['pnpm', 'create', 'x'], ['pnpm', 'run-x'],
+      ['yarnpkg', 'exec', 'sh'], ['pnpx', 'x'], ['npx', 'x'],
+      ['corepack', 'yarn@1.22.22', 'exec', 'sh'], ['corepack', 'yarn@1.22.22', 'dlx', 'x'], ['corepack', 'yarnpkg'],
+      ['corepack', 'yarn@latest', 'test'], ['corepack', 'node', 'x.mjs'], ['corepack', 'npm@10.0.0', 'exec', 'x'],
+      ['perl5.38.2', '-e', 'x'], ['bash5', '-c', 'x'], ['ksh93', '-c', 'x'], ['bash-static', '-c', 'x'],
+      ['tclsh8.6'], ['ruby3.2', '-e', 'x'], ['php8.3', '-r', 'x'], ['lua5.4', '-e', 'x'], ['gmake'],
+      ['setarch', 'x86_64', 'yarn'], ['prlimit', '--nproc=1', 'yarn'], ['systemd-run', 'yarn'],
+      ['nohup', 'yarn', 'test'], ['nice', '--adjust=5', 'yarn'], ['nice', '-5', 'yarn'], ['nice', '-n', 'x', 'yarn'],
+      ['timeout', '--preserve-status', '5', 'yarn'], ['timeout', '-v', '5', 'yarn'], ['timeout', 'yarn'],
+      ['timeout', '-k', 'x', '5', 'yarn'], ['env', '-u', 'A', 'yarn'], ['env', 'A=1', 'ionice', 'yarn'],
+      ['nice', 'setsid', 'yarn'], ['turbo', 'build'], ['turbo', 'daemon'], ['turbo', 'prune', 'x'], ['turbo', '--filter=x', 'run', 'build'], ['turbo'], ['echo', 'hi'], ['true'], ['mktemp'], ['vitest', 'run'],
+    ]) {
+      expectRefused(argv);
+    }
+  });
+
+  it('accepts the allow-listed samples', () => {
+    for (const argv of [
+      ['corepack', 'yarn', 'build'], ['corepack', 'yarn@1.22.22', 'build'], ['corepack', 'pnpm@9.1.0', 'run', 'x'],
+      ['yarn', 'test'], ['yarn', 'build'], ['node', 'scripts/x.mjs'], ['/usr/bin/node', 'x.mjs'],
+      ['node', '--eval', "console.log('x')"],
+      ['turbo', 'run', 'build'], ['turbo', 'test'], ['npm', 'run', 'test'], ['npm', 'run-script', 'x'], ['npm', 'test'], ['npm', 'ci'], ['pnpm', 'run', 'build'],
+      ['nice', '-n', '10', 'env', 'A=1', 'node', 'x.mjs'],
+      ['timeout', '600', 'yarn', 'vitest', '-t', 'a|b'], ['timeout', '--signal=KILL', '-k', '5s', '30', 'yarn', 'test'],
+    ]) {
+      expectAccepted(argv);
+    }
+    for (const options of [{ shellTestRunner: true }]) {
+      expect(AcceptanceSpec.create(spec(['sh', 'tests/a.test.sh']), options).success).toBe(true);
+    }
+    expect(AcceptanceSpec.create(spec(['sh', 'tests/a.test.sh'])).success).toBe(false);
   });
 });

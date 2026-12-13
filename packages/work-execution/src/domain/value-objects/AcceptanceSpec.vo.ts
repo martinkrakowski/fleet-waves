@@ -204,8 +204,8 @@ function packageManagerRunsCommand(words: readonly string[]): boolean {
   return false;
 }
 
-/** True when a program with its words is refused: a shell, a Tier A program, or a launcher chain that ends in one. */
-function wordsRunShell(words: readonly string[]): boolean {
+/** Second layer: true when a program with its words is a shell, a denied program, or a launcher chain that ends in one. */
+function denyListRefuses(words: readonly string[]): boolean {
   const name = basenameOf(words[0] as string);
   if (SHELL_BASENAMES.indexOf(name) !== -1 || DENIED_BASENAMES.indexOf(name) !== -1) {
     return true;
@@ -245,7 +245,96 @@ function launcherRunsShell(words: readonly string[]): boolean {
       }
     }
   }
-  return wordsRunShell(words.slice(programAt));
+  return denyListRefuses(words.slice(programAt));
+}
+
+const SEMVER_SUFFIX = /^(yarn|npm|pnpm)(?:@[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)?$/;
+const NPM_SUBCOMMANDS: readonly string[] = ['run', 'run-script', 'test', 'ci'];
+const DURATION = /^[0-9]+(?:\.[0-9]+)?[smhd]?$/;
+const SIGNAL = /^[A-Za-z0-9]+$/;
+
+/** Strict option words of the three allowed launchers; returns the program index, or -1 when anything else appears. */
+function strictLauncherProgramIndex(words: readonly string[]): number {
+  const launcher = basenameOf(words[0] as string);
+  const at = (index: number): string => words[index] as string;
+  let index = 1;
+  if (launcher === 'env') {
+    while (index < words.length && ENV_ASSIGNMENT.test(at(index))) {
+      index += 1;
+    }
+  } else if (launcher === 'nice') {
+    if (index < words.length && at(index) === '-n') {
+      if (index + 1 >= words.length || !INTEGER.test(at(index + 1))) {
+        return -1;
+      }
+      index += 2;
+    }
+  } else {
+    let sawDuration = false;
+    while (index < words.length && !sawDuration) {
+      const word = at(index);
+      if (word === '-s' && index + 1 < words.length && SIGNAL.test(at(index + 1))) {
+        index += 2;
+      } else if (word === '-k' && index + 1 < words.length && DURATION.test(at(index + 1))) {
+        index += 2;
+      } else if (/^--signal=[A-Za-z0-9]+$/.test(word) || /^--kill-after=[0-9]+(?:\.[0-9]+)?[smhd]?$/.test(word)) {
+        index += 1;
+      } else if (DURATION.test(word)) {
+        sawDuration = true;
+        index += 1;
+      } else {
+        return -1;
+      }
+    }
+    if (!sawDuration) {
+      return -1;
+    }
+  }
+  if (index >= words.length || !PROGRAM_WORD.test(at(index)) || at(index).startsWith('-')) {
+    return -1;
+  }
+  return index;
+}
+
+/**
+ * Primary check (allow-list): argv[0] must be corepack, yarn, node, npm, pnpm or turbo (run/test only), or env/nice/timeout with strict
+ * options followed, recursively, by an allowed program. Everything else is refused; `sh` is handled by the caller
+ * only in the opted-in test-script shape. A project needing another program needs a profile allow entry (not built).
+ */
+function allowListAccepts(words: readonly string[]): boolean {
+  const name = basenameOf(words[0] as string);
+  switch (name) {
+    case 'node':
+      return true;
+    case 'yarn':
+      return !packageManagerRunsCommand(words);
+    case 'turbo':
+      return words.length >= 2 && (words[1] === 'run' || words[1] === 'test');
+    case 'npm':
+    case 'pnpm':
+      return words.length >= 2 && NPM_SUBCOMMANDS.indexOf(words[1] as string) !== -1;
+    case 'corepack': {
+      const manager = words[1];
+      const match = manager === undefined ? null : SEMVER_SUFFIX.exec(manager);
+      if (match === null) {
+        return false;
+      }
+      return allowListAccepts([match[1] as string, ...words.slice(2)]);
+    }
+    case 'env':
+    case 'nice':
+    case 'timeout': {
+      const programAt = strictLauncherProgramIndex(words);
+      return programAt !== -1 && allowListAccepts(words.slice(programAt));
+    }
+    default:
+      return false;
+  }
+}
+
+/** True when a command is refused: the allow-list does not accept it, or the deny-list second layer matches. */
+function wordsRunShell(words: readonly string[]): boolean {
+  return denyListRefuses(words) || !allowListAccepts(words);
 }
 
 /**

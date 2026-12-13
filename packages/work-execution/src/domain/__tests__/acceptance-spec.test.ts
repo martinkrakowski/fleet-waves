@@ -173,7 +173,7 @@ describe('AcceptanceSpec', () => {
         ...VALID,
         commands: [
           {
-            argv: ['x'],
+            argv: ['yarn', 'test'],
             coverage: { reader: 'vitest-summary', unitKind: 'tests', minUnits: 1, extra: true },
           },
         ],
@@ -184,7 +184,7 @@ describe('AcceptanceSpec', () => {
       'rejects an unknown coverage reader',
       {
         ...VALID,
-        commands: [{ argv: ['x'], coverage: { reader: 'jest', unitKind: 'tests', minUnits: 1 } }],
+        commands: [{ argv: ['yarn', 'test'], coverage: { reader: 'jest', unitKind: 'tests', minUnits: 1 } }],
       },
       'AcceptanceSpec command 1 names an unknown coverage reader',
     ],
@@ -193,19 +193,19 @@ describe('AcceptanceSpec', () => {
       {
         ...VALID,
         commands: [
-          { argv: ['x'], coverage: { reader: 'vitest-summary', unitKind: 'files', minUnits: 1 } },
+          { argv: ['yarn', 'test'], coverage: { reader: 'vitest-summary', unitKind: 'files', minUnits: 1 } },
         ],
       },
       'AcceptanceSpec command 1 coverage unitKind does not match its reader',
     ],
     [
       'rejects minUnits of zero',
-      { ...VALID, commands: [{ argv: ['x'], coverage: { reader: 'vitest-summary', unitKind: 'tests', minUnits: 0 } }] },
+      { ...VALID, commands: [{ argv: ['yarn', 'test'], coverage: { reader: 'vitest-summary', unitKind: 'tests', minUnits: 0 } }] },
       'AcceptanceSpec command 1 coverage minUnits must be a whole number of at least 1',
     ],
     [
       'rejects a fractional minUnits',
-      { ...VALID, commands: [{ argv: ['x'], coverage: { reader: 'vitest-summary', unitKind: 'tests', minUnits: 1.5 } }] },
+      { ...VALID, commands: [{ argv: ['yarn', 'test'], coverage: { reader: 'vitest-summary', unitKind: 'tests', minUnits: 1.5 } }] },
       'AcceptanceSpec command 1 coverage minUnits must be a whole number of at least 1',
     ],
   ];
@@ -224,7 +224,7 @@ describe('AcceptanceSpec', () => {
 
     const second = AcceptanceSpec.create({
       ...VALID,
-      commands: [{ argv: ['scripts/lane-gate', 'x y'] }],
+      commands: [{ argv: ['node', 'scripts/lane-gate.mjs', 'x y'] }],
     });
     expect(second.success).toBe(true);
   });
