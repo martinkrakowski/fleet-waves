@@ -60,6 +60,7 @@ import {
   RequestScopedDecisionUseCase,
   RequestToolPermissionUseCase,
   ResolveActionAuthorizationUseCase,
+  createProjectCapabilityGuard,
   ResolveOwnerItemUseCase,
   RetireOrchestratorSessionUseCase,
   RetireProjectProfileUseCase,
@@ -286,6 +287,19 @@ export function createConfiguredOperatorComposition(
         })
       : undefined;
 
+  const resolveActionAuthorization = new ResolveActionAuthorizationUseCase({
+    requestRepo,
+    decisionTransport,
+    attemptFactsRead,
+    // The standing shadow import grant resolves head-free: its digest and
+    // expiry are re-checked here with the root's own clock and digest.
+    shadowImportClock: systemClock,
+    computeDigest: computeSha256HexDigest,
+  });
+  const capabilityGuard = createProjectCapabilityGuard({
+    resolveActionAuthorization,
+    computeDigest: computeSha256HexDigest,
+  });
   return {
     coordinationRequestRepository: requestRepo,
     inspectConfiguredCapabilities: new InspectConfiguredCapabilitiesUseCase({ profileRepo }),
@@ -299,15 +313,7 @@ export function createConfiguredOperatorComposition(
       // The request id a shadow import grant is bound by carries this digest.
       computeDigest: computeSha256HexDigest,
     }),
-    resolveActionAuthorization: new ResolveActionAuthorizationUseCase({
-      requestRepo,
-      decisionTransport,
-      attemptFactsRead,
-      // The standing shadow import grant resolves head-free: its digest and
-      // expiry are re-checked here with the root's own clock and digest.
-      shadowImportClock: systemClock,
-      computeDigest: computeSha256HexDigest,
-    }),
+    resolveActionAuthorization,
     resolveOwnerItem: new ResolveOwnerItemUseCase({
       itemRepo: ownerItemRepo,
       ownerQuestionRepo,
@@ -334,10 +340,12 @@ export function createConfiguredOperatorComposition(
     registerProjectProfile: new RegisterProjectProfileUseCase({
       profileRepo,
       ...(installationRefs !== undefined ? { installationRefs } : {}),
+      capabilityGuard,
     }),
     updateProjectProfile: new UpdateProjectProfileUseCase({
       profileRepo,
       ...(installationRefs !== undefined ? { installationRefs } : {}),
+      capabilityGuard,
     }),
     retireProjectProfile: new RetireProjectProfileUseCase({ profileRepo }),
     listProjectProfiles: new ListProjectProfilesUseCase({ profileRepo }),

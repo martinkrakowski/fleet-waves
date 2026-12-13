@@ -216,7 +216,7 @@ const PILOT_PROFILE_REQUEST = {
   designatedDispatcherHost: "host-pilot-1",
   policyRevision: "policy-pilot-1",
   maxConcurrentLanes: 2,
-  runnerCapabilities: { networkEgressRestricted: true },
+  runnerCapabilities: {},
 };
 
 const PILOT_WORK_ORDER_REQUEST = {

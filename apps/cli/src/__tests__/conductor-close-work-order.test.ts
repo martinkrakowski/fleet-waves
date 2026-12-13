@@ -10,6 +10,7 @@ import { conductorCommand, type ConductorCliOptions } from '../conductor.js';
 import { recordCloseAudit, recordGracefulStop } from '../conductor-close-work-order.js';
 import { runCli } from '../index.js';
 import type { CliIo } from '../index.js';
+import { seedProfile } from './capability-grant-fixture.js';
 
 const NOW = '2026-12-12T10:00:00.000Z';
 const SHA = 'c'.repeat(40);
@@ -138,16 +139,11 @@ describe('conductor close-work-order', () => {
     const runtime = createFleetCliRuntime({ stateDir });
     const io: CliIo = { stdout: () => undefined, stderr: () => undefined };
     const cliRun = async (argv: string[]) => runCli(argv, io, runtime);
-    expect(
-      await cliRun([
-        'coordination', 'register-profile', '--json',
-        JSON.stringify({
+    expect((await seedProfile(runtime, {
           projectId: 'example-project', displayName: 'Example Project', repository: 'https://example.com/example.git',
           designatedDispatcherHost: 'host-example', policyRevision: 'pol-1', maxConcurrentLanes: 2,
           runnerCapabilities: { 'scoped-worktree': true, networkEgressRestricted: true },
-        }),
-      ]),
-    ).toBe(0);
+        })).outcome).toBe('registered');
     expect(
       await cliRun([
         'work-order', 'register', '--work-order-id', 'wo-1', '--project-id', 'example-project', '--task-id', 'task-1',

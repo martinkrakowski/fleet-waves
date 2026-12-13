@@ -42,6 +42,7 @@ import {
   retireConductorOrchestrator,
   type RegisterConductorOrchestratorInput,
 } from '../conductor-orchestrator.js';
+import { seedProfile } from './capability-grant-fixture.js';
 
 const NOW = '2026-10-27T10:00:00.000Z';
 const PAST = '2026-10-27T09:00:00.000Z';
@@ -907,7 +908,7 @@ async function seedAdapterSession(
 
 describe('o9 live composition', () => {
   async function registerProfile(runtime: FleetCliRuntime, dispatcherHost = 'local'): Promise<void> {
-    const result = await runtime.coordination.registerProjectProfile.registerProjectProfile({
+    const result = await seedProfile(runtime, {
       projectId: 'project-example-1',
       displayName: 'Example Project',
       repository: 'repo-example-1',
