@@ -280,6 +280,9 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
         throw error;
       }
     },
+    failed() {
+      return failed;
+    },
     headroom() {
       return Math.max(0, options.maxQueued - queue.length);
     },

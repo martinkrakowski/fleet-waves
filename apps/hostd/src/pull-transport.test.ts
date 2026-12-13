@@ -460,6 +460,18 @@ describe('assertSafeBaseUrl and the pull transport', () => {
     transport.close();
   });
 
+  it('reports a refused post as failed, also after close', async () => {
+    const f = fixture(route(() => reply(200, text([grantLine])), () => reply(401)));
+    const transport = f.make();
+    await transport.receive()[Symbol.asyncIterator]().next();
+    expect(transport.failed?.()).toBe(false);
+    transport.send(frameLine);
+    await settle();
+    expect(transport.failed?.()).toBe(true);
+    await transport.close();
+    expect(transport.failed?.()).toBe(true);
+  });
+
   it('a failed pump makes the next send throw', async () => {
     const f = fixture(route(() => reply(200, text([grantLine])), () => reply(500)));
     const transport = f.make();
