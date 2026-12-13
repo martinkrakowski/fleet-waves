@@ -33,6 +33,7 @@ import { isChainPassHalted } from './chain-pass-halt.js';
 import type { IsProxy } from '@fleet/shared';
 import type { ConductorHaltPort } from '../ports/out/ConductorHaltPort.out-port.js';
 import type { MergeForgeActionPort } from '../ports/out/MergeForgeActionPort.out-port.js';
+import { sameRepository } from '@fleet/shared';
 
 interface ValidCommand {
   readonly repository: ChainRepositoryRef;
@@ -157,8 +158,7 @@ export class StartChainUseCase implements StartChainPort {
     if (
       record.chainName !== command.chainName ||
       record.branchName !== command.branchName ||
-      record.repository.owner !== command.repository.owner ||
-      record.repository.repo !== command.repository.repo
+      !sameRepository(record.repository, command.repository)
     ) {
       return unresolved();
     }

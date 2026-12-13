@@ -94,6 +94,7 @@ import type { ReleaseStorePort } from '../ports/out/ReleaseStorePort.out-port.js
 import type { ShadowAttestationPort } from '../ports/out/ShadowAttestationPort.out-port.js';
 import type { ShadowEvidencePort, ShadowLedgerCasResult } from '../ports/out/ShadowEvidencePort.out-port.js';
 import { isValidRepositoryRef } from './ImportTrainStateUseCase.use-case.js';
+import { sameRepository } from '@fleet/shared';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
@@ -2237,8 +2238,7 @@ export class RecordShadowDayUseCase implements RecordShadowDayPort {
     const conducted = this.deps.conducted;
     return (
       conducted !== undefined &&
-      conducted.repository.owner === context.repository.owner &&
-      conducted.repository.repo === context.repository.repo
+      sameRepository(conducted.repository, context.repository)
     );
   }
 

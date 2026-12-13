@@ -3,7 +3,7 @@
  * §3.5, §3.6, §6). No clock, hashing, or id minting.
  */
 
-import { containsSecretShape } from '@fleet/shared';
+import { containsSecretShape, sameRepository } from '@fleet/shared';
 import { DEFAULT_BASE_BRANCH, parseBaseBranch } from './base-branch.js';
 import type { BaseBranchValue } from './base-branch.js';
 import { isZonedIsoDateTime } from './conductor-halt.js';
@@ -528,8 +528,7 @@ export function sameMergeQueueIdentity(
 ): boolean {
   try {
     return (
-      left.repository.owner === right.repository.owner &&
-      left.repository.repo === right.repository.repo &&
+      sameRepository(left.repository, right.repository) &&
       left.pullRequest === right.pullRequest &&
       left.headOid === right.headOid
     );

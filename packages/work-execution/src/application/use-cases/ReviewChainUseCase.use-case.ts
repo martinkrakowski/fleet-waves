@@ -18,7 +18,7 @@
  */
 
 import { attemptIdForChain, isSameModelFamily, underlyingModelFamily } from '@fleet/evidence-and-acceptance';
-import { containsSecretShape } from '@fleet/shared';
+import { containsSecretShape, sameRepository } from '@fleet/shared';
 import { resolveLaneRunBaseBranch } from '../../domain/base-branch.js';
 import {
   chainReviewRequestIdOf as chainReviewRequestIdOfDomain,
@@ -768,8 +768,7 @@ export class ReviewChainUseCase implements ReviewChainPort {
     if (
       record.chainName !== command.chainName ||
       record.branchName !== command.branchName ||
-      record.repository.owner !== command.repository.owner ||
-      record.repository.repo !== command.repository.repo
+      !sameRepository(record.repository, command.repository)
     ) {
       return { ok: false, fail: unknownWith('chain-unreadable') };
     }

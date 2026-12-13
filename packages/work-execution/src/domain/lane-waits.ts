@@ -11,7 +11,7 @@
  * 200-distinct-lane node cap.
  */
 
-import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
+import { LANE_DIFF_SECRET_PATTERNS, canonicalRepositorySlug, containsSecretShape } from '@fleet/shared';
 import { parseBaseBranch } from './base-branch.js';
 import { LANE_RUN_PARK_REASONS } from './lane-run-records.js';
 import { isPlainRecordObject } from './record-schema-version.js';
@@ -2009,9 +2009,9 @@ function unionClosureSources(
       const reading = board.sources.find((r) => r.source === source);
       if (reading !== undefined) readings.push(reading);
     }
-    const repos = new Set(card.pullRequests.map((pr) => pr.repository));
+    const repos = new Set(card.pullRequests.map((pr) => canonicalRepositorySlug(pr.repository)));
     for (const reading of board.sources) {
-      if (reading.source === 'forge-observation' && reading.repository !== null && repos.has(reading.repository)) {
+      if (reading.source === 'forge-observation' && reading.repository !== null && repos.has(canonicalRepositorySlug(reading.repository))) {
         readings.push(reading);
       }
     }

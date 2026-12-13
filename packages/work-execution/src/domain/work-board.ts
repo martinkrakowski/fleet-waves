@@ -52,6 +52,7 @@ import type {
   BoardSeat,
   BoardStep,
 } from './work-board-steps.js';
+import { canonicalRepositorySlug, sameRepository } from '@fleet/shared';
 
 export const BOARD_COLUMNS = ['done', 'waiting', 'in-flight', 'queued'] as const;
 export type BoardColumn = (typeof BOARD_COLUMNS)[number];
@@ -390,7 +391,7 @@ function latestMergeForLinks(links: readonly BoardPullRequestLinkFact[], merges:
   let best: BoardMergeFact | null = null;
   for (const link of links) {
     for (const merge of merges) {
-      if (merge.repository !== link.repository || merge.number !== link.number) continue;
+      if (!sameRepository(merge.repository, link.repository) || merge.number !== link.number) continue;
       if (best === null || compareMerge(merge, best) > 0) best = merge;
     }
   }
@@ -569,12 +570,12 @@ function notReadFor(sources: readonly BoardSource[], readings: readonly SourceRe
 /** Rule S8: a card's not-read readings, extended with its linked PRs' forge readings and, In flight, review-evidence. */
 function cardNotRead(card: Card, readings: readonly SourceReading[]): SourceReading[] {
   const bases = CARD_NOT_READ[card.placement];
-  const repos = new Set(card.links.map((link) => link.repository));
+  const repos = new Set(card.links.map((link) => canonicalRepositorySlug(link.repository)));
   const inFlight = card.placement === 'in-flight';
   return readings.filter((reading) => {
     if (reading.status !== 'not-read') return false;
     if (bases.includes(reading.source)) return true;
-    if (reading.source === 'forge-observation' && reading.repository !== null && repos.has(reading.repository)) return true;
+    if (reading.source === 'forge-observation' && reading.repository !== null && repos.has(canonicalRepositorySlug(reading.repository))) return true;
     if (inFlight && reading.source === 'review-evidence') return true;
     return false;
   });
@@ -1055,13 +1056,13 @@ function buildDoneColumn(
 
   const projectsByRepo = [...facts.projects].sort((a, b) => a.projectId.localeCompare(b.projectId));
   const linked = new Set<string>();
-  for (const link of facts.links) linked.add(link.repository + '#' + String(link.number));
+  for (const link of facts.links) linked.add(canonicalRepositorySlug(link.repository) + '#' + String(link.number));
   for (const merge of facts.merges) {
-    const key = merge.repository + '#' + String(merge.number);
+    const key = canonicalRepositorySlug(merge.repository) + '#' + String(merge.number);
     if (linked.has(key)) continue;
-    const project = projectsByRepo.find((p) => p.repository === merge.repository);
+    const project = projectsByRepo.find((p) => sameRepository(p.repository, merge.repository));
     const integrityBadges: BoardBadge[] = facts.mergeIntegrity
-      .filter((f) => f.repository === merge.repository && f.number === merge.number)
+      .filter((f) => sameRepository(f.repository, merge.repository) && f.number === merge.number)
       .map((f): Extract<BoardBadge, { kind: 'merge-integrity' }> => ({ kind: 'merge-integrity', repository: f.repository, number: f.number, readAtIso: f.readAtIso }))
       .sort((a, b) => a.readAtIso.localeCompare(b.readAtIso));
     const entry: BoardDoneEntry = {

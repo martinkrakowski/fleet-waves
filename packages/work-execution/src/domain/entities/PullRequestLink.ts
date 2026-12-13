@@ -27,6 +27,7 @@ import type {
   PlanPullRequestRef,
 } from '../lane-plan-records.js';
 import { isPlanSecretShaped, planIdError, pullRequestRefError } from '../lane-plan-sidecar.js';
+import { canonicalRepositorySlug } from '@fleet/shared';
 
 export type PullRequestLinkResult =
   | { readonly success: true; readonly value: PullRequestLink }
@@ -180,7 +181,7 @@ export class PullRequestLink {
  * names are ASCII, so only ASCII letters ever change case.
  */
 function asciiLowerRepository(text: string): string {
-  return text.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+  return canonicalRepositorySlug(text);
 }
 
 /** Whether two repository strings name the same repository on the canonical key. */

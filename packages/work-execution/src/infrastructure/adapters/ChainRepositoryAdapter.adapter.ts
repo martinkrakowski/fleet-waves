@@ -75,6 +75,7 @@ import {
 } from '../../domain/chain-records.js';
 import type { ChainRecord, ChainRefreshTerminalOutcome, ChainRepositoryRef, ChainReviewPin } from '../../domain/chain-records.js';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
+import { CANONICAL_REPOSITORY_SLUG, repositorySlugAliases, sameRepository } from '@fleet/shared';
 
 export interface ChainRepositoryAdapterOptions {
   /** When set, records persist under `<stateDir>/chains`; otherwise in memory. */
@@ -153,14 +154,20 @@ interface ChainIdentity {
   readonly repository: ChainRepositoryRef;
   readonly chainName: string;
   readonly key: string;
+  /** Keys of the same chain stored under another spelling of the same repository (an earlier slug), tried after `key` on read. */
+  readonly altKeys: readonly string[];
 }
 
 function identityOf(repositoryValue: unknown, chainNameValue: unknown): ChainIdentity | undefined {
   const repository = parseChainRepository(repositoryValue);
   const chainName = parseChainName(chainNameValue);
   if (repository === undefined || chainName === undefined) return undefined;
-  const key = createHash('sha256').update(`${repository.owner}/${repository.repo}/${chainName}`).digest('hex');
-  return { repository, chainName, key };
+  const keyOf = (slug: string): string => createHash('sha256').update(`${slug}/${chainName}`).digest('hex');
+  const slug = `${repository.owner}/${repository.repo}`;
+  const aliases = repositorySlugAliases(slug);
+  if (aliases.length === 1) return { repository, chainName, key: keyOf(slug), altKeys: [] };
+  const keys = [...new Set([keyOf(CANONICAL_REPOSITORY_SLUG), keyOf(slug), ...aliases.map(keyOf)])];
+  return { repository, chainName, key: keys[0] as string, altKeys: keys.slice(1) };
 }
 
 function freshDeadline(value: unknown): 'ok' | 'invalid-deadline' | 'deadline-expired' {
@@ -574,12 +581,12 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
       read: async (id) => this.readMemory(id),
       count: async () => this.memory.size,
       write: async (record, id) => {
-        this.memory.set(id.key, record);
+        this.memory.set(this.memoryKeyOf(id), record);
       },
       list: async (repository) => {
         const records: ChainRecord[] = [];
         for (const record of this.memory.values()) {
-          if (record.repository.owner === repository.owner && record.repository.repo === repository.repo) {
+          if (sameRepository(record.repository, repository)) {
             records.push(record);
           }
         }
@@ -588,8 +595,12 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
     };
   }
 
+  private memoryKeyOf(id: ChainIdentity): string {
+    return [id.key, ...id.altKeys].find((key) => this.memory.has(key)) ?? id.key;
+  }
+
   private readMemory(id: ChainIdentity): ChainRecordRead {
-    const record = this.memory.get(id.key);
+    const record = this.memory.get(this.memoryKeyOf(id));
     return record === undefined ? { status: 'not-found' } : { status: 'ok', record };
   }
 
@@ -717,7 +728,7 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
           if ('ok' in read) {
             return { ok: false, reason: read.reason };
           }
-          if (read.repository.owner === repository.owner && read.repository.repo === repository.repo) {
+          if (sameRepository(read.repository, repository)) {
             records.push(read);
             if (records.length > CHAIN_RECORD_MAX_COUNT) {
               return { ok: false, reason: 'record-limit' };
@@ -730,7 +741,11 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
   }
 
   private async readFile(dir: string, id: ChainIdentity): Promise<ChainRecordRead> {
-    const read = await this.readRecordFile(join(dir, `${id.key}.json`));
+    let read = await this.readRecordFile(join(dir, `${id.key}.json`));
+    for (const altKey of id.altKeys) {
+      if (read !== 'not-found') break;
+      read = await this.readRecordFile(join(dir, `${altKey}.json`));
+    }
     if (read === 'not-found') {
       return { status: 'not-found' };
     }
@@ -738,8 +753,7 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
       return unreadable(read.reason);
     }
     if (
-      read.repository.owner !== id.repository.owner ||
-      read.repository.repo !== id.repository.repo ||
+      !sameRepository(read.repository, id.repository) ||
       read.chainName !== id.chainName
     ) {
       return unreadable('identity-mismatch');
@@ -790,8 +804,15 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
   private async writeFile(dir: string, id: ChainIdentity, record: ChainRecord): Promise<void> {
     const body = `${JSON.stringify(record, null, 2)}\n`;
     if (Buffer.byteLength(body, 'utf8') > CHAIN_RECORD_MAX_BYTES) throw new Error('record-too-large');
-    const target = join(dir, `${id.key}.json`);
-    const temp = join(dir, `${id.key}.${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+    let key = id.key;
+    for (const candidate of [id.key, ...id.altKeys]) {
+      if (await fs.lstat(join(dir, `${candidate}.json`)).then(() => true, () => false)) {
+        key = candidate;
+        break;
+      }
+    }
+    const target = join(dir, `${key}.json`);
+    const temp = join(dir, `${key}.${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
     try {
       const handle = await fs.open(temp, 'wx', 0o600);
       try {

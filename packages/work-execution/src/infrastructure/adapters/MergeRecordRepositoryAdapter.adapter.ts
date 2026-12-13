@@ -17,7 +17,7 @@
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 
-import { readPlainRecord } from '@fleet/shared';
+import { canonicalRepositorySlug, readPlainRecord } from '@fleet/shared';
 import type { PlainRecordSchema } from '@fleet/shared';
 
 import {
@@ -95,7 +95,7 @@ function isCanonicalIso(value: unknown): boolean {
  * names are ASCII, so only ASCII letters ever change case.
  */
 function asciiLowerRepository(text: string): string {
-  return text.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+  return canonicalRepositorySlug(text);
 }
 
 /** `<repository>#<number>` on the canonical key: the store key of a merge record (one per key), ASCII-lower-cased so a pre-WB5b3 mixed-case stored record is still found (WB5b3). */

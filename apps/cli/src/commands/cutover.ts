@@ -29,6 +29,7 @@ import {
   SHADOW_FACTS_WARN_RUNS,
   type LegacyTrainQueueLine,
 } from '@fleet/work-execution';
+import { sameRepository } from '@fleet/shared';
 
 const REPOSITORY_SEGMENT_PATTERN = /^[A-Za-z0-9_.-]{1,100}$/;
 
@@ -375,8 +376,7 @@ async function fleetEnqueueSet(
     .filter(
       (entry) =>
         isMergeQueueEntryLive(entry) &&
-        entry.repository.owner === repository.owner &&
-        entry.repository.repo === repository.repo,
+        sameRepository(entry.repository, repository),
     )
     .map((entry) => ({
       pullRequest: entry.pullRequest,

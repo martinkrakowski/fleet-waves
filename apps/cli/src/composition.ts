@@ -303,6 +303,7 @@ import {
   type FleetInstallationModel,
   type LoadResult,
 } from '@fleet/installation';
+import { sameRepository } from '@fleet/shared';
 
 export interface FleetCliRuntimeOptions {
   /** Directory for file-backed state; every store is in-memory when omitted. */
@@ -2451,8 +2452,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
                   const parsed = parseMergeRepositoryKey(candidate.repositoryKey);
                   return (
                     parsed !== undefined &&
-                    parsed.owner === input.repository.owner &&
-                    parsed.repo === input.repository.repo
+                    sameRepository(parsed, input.repository)
                   );
                 })
               : undefined;

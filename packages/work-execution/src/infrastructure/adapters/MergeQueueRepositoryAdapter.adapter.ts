@@ -46,6 +46,7 @@ import {
   writeJsonAtomically,
 } from './file-store.js';
 import { sha256HexDigest } from './AttemptArtifactAdapter.adapter.js';
+import { repositorySlugAliases, sameRepository } from '@fleet/shared';
 
 export interface MergeQueueRepositoryAdapterOptions {
   /** When set, the store persists here and reloads on first use. */
@@ -191,8 +192,7 @@ export function duplicateMergeQueueIdentityListError(records: readonly MergeQueu
         continue;
       }
       if (
-        left.repository.owner === right.repository.owner &&
-        left.repository.repo === right.repository.repo &&
+        sameRepository(left.repository, right.repository) &&
         left.pullRequest === right.pullRequest &&
         left.headOid === right.headOid
       ) {
@@ -310,13 +310,13 @@ export class MergeQueueRepositoryAdapter implements MergeQueueRepositoryPort {
    * `LIST_QUERY_REPOSITORY_ALLOWED_KEYS.length` on `repository`).
    */
   async listMergeEntries(query: MergeQueueListQuery): Promise<readonly MergeQueueEntryRecord[]> {
-    const targetDigest = this.readListTargetDigest(query);
+    const targetDigests = this.readListTargetDigest(query);
     const target = this.statePath;
     const entries = target === null ? this.inMemoryEntries : await this.readRecordsFromDisk(target);
-    if (targetDigest === undefined) {
+    if (targetDigests === undefined) {
       return target === null ? [...entries] : entries;
     }
-    return entries.filter((entry) => entry.repoDigest === targetDigest);
+    return entries.filter((entry) => targetDigests.includes(entry.repoDigest));
   }
 
   /**
@@ -326,7 +326,7 @@ export class MergeQueueRepositoryAdapter implements MergeQueueRepositoryPort {
    * the caught value's prototype, so it sits in its own try: a Proxy whose
    * `getPrototypeOf` trap throws is not a `MergeQueueDeadlineError`.
    */
-  private readListTargetDigest(query: MergeQueueListQuery): string | undefined {
+  private readListTargetDigest(query: MergeQueueListQuery): readonly string[] | undefined {
     try {
       return this.readListTargetDigestUnchecked(query);
     } catch (error: unknown) {
@@ -343,7 +343,7 @@ export class MergeQueueRepositoryAdapter implements MergeQueueRepositoryPort {
     }
   }
 
-  private readListTargetDigestUnchecked(query: unknown): string | undefined {
+  private readListTargetDigestUnchecked(query: unknown): readonly string[] | undefined {
     if (!isPlainQueryObject(query)) {
       throw new MergeQueueDeadlineError();
     }
@@ -367,8 +367,12 @@ export class MergeQueueRepositoryAdapter implements MergeQueueRepositoryPort {
       return undefined;
     }
     const repository = readQueryRepository(repositoryDescriptor.value);
-    const targetDigest = mergeQueueRepositoryDigest(repository);
-    return targetDigest;
+    // A record stored under the earlier slug keeps its stored digest: the query
+    // matches the digest of every spelling of the same repository.
+    return repositorySlugAliases(`${repository.owner}/${repository.repo}`).map((slug) => {
+      const slash = slug.indexOf('/');
+      return mergeQueueRepositoryDigest({ owner: slug.slice(0, slash), repo: slug.slice(slash + 1) });
+    });
   }
 
   /**

@@ -7,6 +7,7 @@ import {
   orderMergeQueue,
 } from '../../domain/merge-queue-records.js';
 import type { MergeQueueRepositoryRef } from '../../domain/merge-queue-records.js';
+import { canonicalRepositorySlug, sameRepository } from '@fleet/shared';
 
 /** List merge-queue entries live-first in queue order with a head per repository. */
 export class ListMergeQueueUseCase implements ListMergeQueuePort {
@@ -18,24 +19,20 @@ export class ListMergeQueueUseCase implements ListMergeQueuePort {
       query.repository === undefined
         ? [...all]
         : all.filter(
-            (entry) =>
-              entry.repository.owner === query.repository!.owner &&
-              entry.repository.repo === query.repository!.repo,
+            (entry) => sameRepository(entry.repository, query.repository!),
           );
     const live = filtered.filter(isMergeQueueEntryLive);
     const ordered = orderMergeQueue(live);
     const heads: { readonly repository: MergeQueueRepositoryRef; readonly headEntryId: string | null }[] = [];
     const seen = new Set<string>();
     for (const entry of ordered) {
-      const key = `${entry.repository.owner}\u0000${entry.repository.repo}`;
+      const key = canonicalRepositorySlug(`${entry.repository.owner}/${entry.repository.repo}`);
       if (seen.has(key)) {
         continue;
       }
       seen.add(key);
       const group = ordered.filter(
-        (candidate) =>
-          candidate.repository.owner === entry.repository.owner &&
-          candidate.repository.repo === entry.repository.repo,
+        (candidate) => sameRepository(candidate.repository, entry.repository),
       );
       const head = findMergeQueueHead(group);
       heads.push({
@@ -43,7 +40,7 @@ export class ListMergeQueueUseCase implements ListMergeQueuePort {
         headEntryId: head === null ? null : head.entryId,
       });
     }
-    if (query.repository !== undefined && !seen.has(`${query.repository.owner}\u0000${query.repository.repo}`)) {
+    if (query.repository !== undefined && !seen.has(canonicalRepositorySlug(`${query.repository.owner}/${query.repository.repo}`))) {
       heads.push({
         repository: { owner: query.repository.owner, repo: query.repository.repo },
         headEntryId: null,

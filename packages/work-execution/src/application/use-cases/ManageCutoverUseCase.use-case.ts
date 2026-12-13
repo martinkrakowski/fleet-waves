@@ -20,7 +20,7 @@
  * default. Nothing here echoes a path or a raw input value.
  */
 
-import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
+import { LANE_DIFF_SECRET_PATTERNS, canonicalRepositorySlug, containsSecretShape, sameRepository } from '@fleet/shared';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import {
   CUTOVER_RETIREMENT_SCRIPTS,
@@ -366,8 +366,7 @@ function trySnapshot(value: unknown): Record<string, unknown> | null {
 function sameShadowParkRecord(left: CutoverShadowParkRecord, right: CutoverShadowParkRecord): boolean {
   return (
     left.entryId === right.entryId &&
-    left.repository.owner === right.repository.owner &&
-    left.repository.repo === right.repository.repo &&
+    sameRepository(left.repository, right.repository) &&
     left.pullRequest === right.pullRequest &&
     left.headOid === right.headOid &&
     left.reason === right.reason &&
@@ -990,7 +989,7 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
         return unknown('merge-policy-unreadable');
       }
       if (snapshot.shadow) {
-        shadowRepos.add(snapshot.repositoryKey);
+        shadowRepos.add(canonicalRepositorySlug(snapshot.repositoryKey));
       }
     }
 
@@ -1003,7 +1002,7 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     for (const element of queueEntries.array) {
       const read = readMergeQueueEntryRecord(element);
       if (!read.ok) return unknown('merge-queue-unreadable');
-      if (shadowRepos.has(`${read.record.repository.owner}/${read.record.repository.repo}`) && read.record.state === 'parked') {
+      if (shadowRepos.has(canonicalRepositorySlug(`${read.record.repository.owner}/${read.record.repository.repo}`)) && read.record.state === 'parked') {
         parked.push(read.record);
       }
     }

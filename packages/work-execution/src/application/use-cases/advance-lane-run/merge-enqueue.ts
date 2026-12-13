@@ -21,6 +21,7 @@ import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-fact
 import { MERGE_DROP_REASONS } from '../../../domain/merge-queue-records.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, refusedResult } from './step-context.js';
+import { sameRepository } from '@fleet/shared';
 
 type ActDecision = Extract<LaneRunDecision, { kind: 'act' }>;
 type ReconcileDecision = Extract<LaneRunDecision, { kind: 'reconcile' }>;
@@ -58,7 +59,7 @@ function viewOfEntry(raw: unknown, repository: { readonly owner: string; readonl
     const repo = entry.repository as Record<string, unknown> | null | undefined;
     if (
       typeof repo !== 'object' || repo === null ||
-      repo.owner !== repository.owner || repo.repo !== repository.repo ||
+      typeof repo.owner !== 'string' || typeof repo.repo !== 'string' || !sameRepository({ owner: repo.owner, repo: repo.repo }, repository) ||
       entry.pullRequest !== pullRequest ||
       typeof entry.entryId !== 'string' || typeof entry.state !== 'string' ||
       typeof entry.headOid !== 'string' ||
@@ -101,7 +102,7 @@ function isForeignEntry(raw: unknown, repository: { readonly owner: string; read
     if (typeof owner !== 'string' || typeof name !== 'string' || typeof number !== 'number') {
       return false;
     }
-    return owner !== repository.owner || name !== repository.repo || number !== pullRequest;
+    return !sameRepository({ owner, repo: name }, repository) || number !== pullRequest;
   } catch {
     return false;
   }

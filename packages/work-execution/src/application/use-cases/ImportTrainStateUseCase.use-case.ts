@@ -20,6 +20,7 @@ import type { LegacyTrainStateRead, LegacyTrainStateReadPort } from '../ports/ou
 import type { MergeQueueRepositoryPort } from '../ports/out/MergeQueueRepositoryPort.out-port.js';
 import type { ActionAuthorizationPort, AuthorizeShadowImportResult } from '../ports/out/ActionAuthorizationPort.out-port.js';
 import type { CutoverJournalAppendResult, CutoverJournalPort } from '../ports/out/CutoverJournalPort.out-port.js';
+import { sameRepository } from '@fleet/shared';
 
 const REPOSITORY_SEGMENT_PATTERN = /^[A-Za-z0-9_.-]{1,100}$/;
 
@@ -646,8 +647,7 @@ export class ImportTrainStateUseCase implements ImportTrainStatePort {
   ): boolean {
     return liveEntries.some(
       (record) =>
-        record.repository.owner === repository.owner &&
-        record.repository.repo === repository.repo &&
+        sameRepository(record.repository, repository) &&
         record.pullRequest === entry.pullRequest &&
         record.headOid === entry.headOid,
     );
