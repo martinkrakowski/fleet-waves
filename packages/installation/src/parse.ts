@@ -1495,7 +1495,8 @@ function parseHostRunner(
   runnerPath: string,
   errors: string[],
 ): HostRunnerSection | undefined {
-  collectUnknownKeys(runner, AGY_HOST_RUNNER_KEYS, runnerPath, errors);
+  // `projects` is opencode-only; an agy runner that names it gets its own error below.
+  collectUnknownKeys(runner, [...AGY_HOST_RUNNER_KEYS, 'projects'], runnerPath, errors);
   const kind = readRequiredEnum(
     runner,
     'kind',

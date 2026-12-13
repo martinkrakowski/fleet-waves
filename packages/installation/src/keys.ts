@@ -223,7 +223,6 @@ export const AGY_HOST_RUNNER_KEYS: readonly string[] = freezeKeys<AgyHostRunnerS
   'optional',
   'rank',
   'availability',
-  'projects',
   'agyMode',
   'agyAcknowledgement',
 ]);
