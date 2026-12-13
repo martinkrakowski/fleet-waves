@@ -56,7 +56,7 @@ export async function readRestrictedPathsFile(file: string | undefined): Promise
     if (realpathSync(file) !== resolve(file)) return fail('restricted-not-regular');
   } catch (error) {
     // A link loop (or too many links) on the path is a link, not an I/O fault.
-    const code = (error as NodeJS.ErrnoException).code;
+    const code = typeof error === 'object' && error !== null ? (error as NodeJS.ErrnoException).code : undefined;
     return fail(code === 'ELOOP' || code === 'EMLINK' ? 'restricted-not-regular' : 'restricted-io-error');
   }
   let handle;
