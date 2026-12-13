@@ -492,6 +492,7 @@ function make(
     authorization?: FakeAuthorization;
     clock?: () => string;
     stateDir?: string;
+    compactRunJournal?: () => Promise<void>;
   } = {},
 ): Made {
   const store = options.store ?? new FakeStore();
@@ -513,6 +514,7 @@ function make(
       FLEET_NTFY_TOKEN: 'tk_operator',
     }),
     stateDir: options.stateDir ?? STATE_DIR,
+    ...(options.compactRunJournal !== undefined ? { compactRunJournal: options.compactRunJournal } : {}),
   });
   return { useCase, store, executor, lease, authorization };
 }
@@ -2355,5 +2357,49 @@ describe('ManageReleaseUseCase', () => {
     const { useCase } = granted(SWAP, B, { store });
     const result = await manage(useCase, applyRequest({ action: 'swap', sha: B, source: null }));
     expect(result).toMatchObject({ outcome: 'applied', action: 'swap', target: B, current: B, pruned: [], pruneOutcome: 'unreadable' });
+  });
+});
+
+describe('run journal compaction before the served build changes (CB4)', () => {
+  it('a swap folds the run journal tail before the repoint', async () => {
+    const store = new FakeStore([build('a', 1), build('b', 2), build('c', 3)], C);
+    const order: string[] = [];
+    const repoint = store.repoint.bind(store);
+    store.repoint = async (input) => {
+      order.push('repoint');
+      return repoint(input);
+    };
+    const made = granted(SWAP, A, {
+      store,
+      compactRunJournal: async () => {
+        order.push('compact');
+      },
+    });
+    const result = await manage(made.useCase, applyRequest({ action: 'swap', sha: A, source: null }));
+    expect(result).toMatchObject({ outcome: 'applied', current: A });
+    expect(order).toEqual(['compact', 'repoint']);
+  });
+
+  it('a failed compaction refuses the swap and leaves current where it was', async () => {
+    const store = new FakeStore([build('a', 1), build('b', 2), build('c', 3)], C);
+    const made = granted(SWAP, A, {
+      store,
+      compactRunJournal: async () => {
+        throw new Error('lock timeout');
+      },
+    });
+    const result = await manage(made.useCase, applyRequest({ action: 'swap', sha: A, source: null }));
+    expect(result).toEqual({ outcome: 'refused', reason: 'run-journal-compaction-failed' });
+    expect(store.current).toBe(C);
+  });
+
+  it('a plan-only request and an install never compact', async () => {
+    let calls = 0;
+    const compactRunJournal = async (): Promise<void> => {
+      calls += 1;
+    };
+    const store = new FakeStore([build('a', 1), build('b', 2)], B);
+    await manage(make({ store, compactRunJournal }).useCase, request({ action: 'swap', sha: A }));
+    expect(calls).toBe(0);
   });
 });

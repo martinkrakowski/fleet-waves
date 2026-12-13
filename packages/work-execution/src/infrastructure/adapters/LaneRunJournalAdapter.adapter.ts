@@ -43,6 +43,15 @@ import {
   type VersionedRecordParseResult,
 } from './file-store.js';
 import { noteStateRead } from './PassPhaseRecorder.adapter.js';
+import {
+  appendRunJournalTailLine,
+  readRunJournalTail,
+  relateRunJournalTail,
+  removeRunJournalTail,
+  RUN_JOURNAL_TAIL_COMPACT_BYTES,
+  RUN_JOURNAL_TAIL_COMPACT_ENTRIES,
+  type RunJournalTailRead,
+} from './run-journal-tail.js';
 
 /** The schema-version policy of `run-journal.json` (Q5a, D6). */
 export const LANE_RUN_JOURNAL_STORE_VERSION_POLICY = assertValidSchemaVersionPolicy('run-journal.json', {
@@ -74,8 +83,21 @@ export interface LaneRunJournalAdapterOptions {
   readonly readCache?: boolean;
   /** Per-file byte bound of the cached read and of the grown-file re-read; defaults to 64 MiB. */
   readonly maxFileBytes?: number;
+  /**
+   * Tail appends (CB4): append one durable line to `<journal>.tail` instead of rewriting the snapshot.
+   * Off by default; `FLEET_RUN_JOURNAL_TAIL_APPEND=1` turns it on for an adapter that does not say.
+   * Reading and compacting a tail never depend on it.
+   */
+  readonly tailAppend?: boolean;
   /** Test seam: the clock the racy-window rule compares file times against; defaults to `Date.now`. */
   readonly nowMs?: () => number;
+}
+
+interface MergedView {
+  readonly entries: readonly LaneRunJournalEntryRecord[];
+  readonly tail: RunJournalTailRead | null;
+  readonly tailState: 'none' | 'applied' | 'consumed';
+  readonly snapshotCount?: number;
 }
 
 /** FT2: verifies one token; null when the token names the current, unexpired lease. */
@@ -276,6 +298,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       }
       // In file mode the whole decide-verify-check-update runs under the
       // store's file lock, so it is atomic against every process.
+      await this.warmReadCache(target);
       return withFileLock(`${target}.lock`, async () => this.appendFenced(target, entry, fence));
     }
     const target = this.statePath;
@@ -294,19 +317,15 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
     }
 
     const lockPath = `${target}.lock`;
+    await this.warmReadCache(target);
     return withFileLock(lockPath, async () => {
-      const entries = await this.readEntriesFromDisk(target);
-      const decision = prepareLaneRunJournalAppend(entries, entry);
+      const view = await this.readMergedForWrite(target);
+      const decision = prepareLaneRunJournalAppend(view.entries, entry);
       if (!decision.ok) {
         return { outcome: 'refused', reason: decision.reason, detail: decision.detail };
       }
       const stamped = copyEntry(decision.entry);
-      entries.push(stamped);
-      try {
-        await writeJsonAtomically(target, entries);
-      } finally {
-        dropRunJournalReadSnapshot(target);
-      }
+      await this.persistAppend(target, view, stamped);
       return { outcome: 'appended', entry: copyEntry(stamped) };
     });
   }
@@ -388,7 +407,8 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       return fenceRefusal(refusal as string);
     }
     // 6. The pure append decision; a refusal raises no mark and writes nothing.
-    const entries = target === null ? this.inMemoryEntries : await this.readEntriesFromDisk(target);
+    const view = target === null ? null : await this.readMergedForWrite(target);
+    const entries = view === null ? this.inMemoryEntries : view.entries;
     const decision = prepareLaneRunJournalAppend(entries, normalized);
     if (!decision.ok) {
       return { outcome: 'refused', reason: decision.reason, detail: decision.detail };
@@ -419,12 +439,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       }
       await writeJsonAtomically(`${target}.fence.json`, next);
     }
-    entries.push(stamped);
-    try {
-      await writeJsonAtomically(target, entries);
-    } finally {
-      dropRunJournalReadSnapshot(target);
-    }
+    await this.persistAppend(target, view as MergedView, stamped);
     return { outcome: 'appended', entry: copyEntry(stamped) };
   }
 
@@ -459,7 +474,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
   /** One read of the store for a scan: the in-memory list, or one file read. */
   private async entriesForScan(): Promise<readonly LaneRunJournalEntryRecord[]> {
     const target = this.statePath;
-    return target === null ? this.inMemoryEntries : await this.readEntriesCached(target);
+    return target === null ? this.inMemoryEntries : (await this.readMerged(target)).entries;
   }
 
   async listForKey(key: string): Promise<readonly LaneRunJournalEntryRecord[]> {
@@ -501,6 +516,128 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       );
     }
     return path.join(stateDir, name);
+  }
+
+  private get tailAppendEnabled(): boolean {
+    return this.options?.tailAppend ?? process.env['FLEET_RUN_JOURNAL_TAIL_APPEND'] === '1';
+  }
+
+  /** Warms the validated snapshot cache outside the lock (a failure is the locked read's to report). */
+  private async warmReadCache(target: string): Promise<void> {
+    if (!readCacheEnabled(this.options)) {
+      return;
+    }
+    try {
+      await new LaneRunJournalAdapter({ ...this.options, readOnly: true }).readEntriesCached(target);
+    } catch {
+      // The locked read reports it.
+    }
+  }
+
+  /**
+   * The merged view of snapshot and tail. The tail is read first, then the snapshot, so a compaction
+   * landing between them shows up as a consumed tail, never as lost records. A pair that does not relate
+   * is retried; when it still does not, the read fails closed (nothing is written, nothing quarantined).
+   */
+  private async readMerged(target: string): Promise<MergedView> {
+    let lastDetail = 'the tail does not match the snapshot';
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const tail = await readRunJournalTail(target, parseVersionedLaneRunJournalStateRecord);
+      const snapshot = await this.readEntriesCached(target);
+      if (tail === null) {
+        return { entries: snapshot, tail: null, tailState: 'none' };
+      }
+      const relation = relateRunJournalTail(snapshot, tail);
+      if (relation === 'applied') {
+        return { entries: [...snapshot, ...tail.records], tail, tailState: 'applied', snapshotCount: snapshot.length };
+      }
+      if (relation === 'consumed') {
+        return { entries: snapshot, tail, tailState: 'consumed' };
+      }
+      lastDetail = `the tail (base ${tail.header.baseCount}) does not match the snapshot (${snapshot.length} entries)`;
+      await new Promise((resolve) => setTimeout(resolve, 15 * (attempt + 1)));
+    }
+    throw new StateFileUnreadableReadOnlyError(`${target}.tail`, lastDetail);
+  }
+
+  /** The merged view for a writer holding the lock; an unreadable pair is an error, never a rewrite. */
+  private async readMergedForWrite(target: string): Promise<MergedView> {
+    return this.readMerged(target);
+  }
+
+  /**
+   * One accepted append, durable before it returns. With tail appends on, one line goes to the tail;
+   * otherwise the snapshot is rewritten (folding any tail first, so the layout never drifts).
+   * Compaction runs after the append is durable and can never change its outcome.
+   */
+  private async persistAppend(target: string, view: MergedView, stamped: LaneRunJournalEntryRecord): Promise<void> {
+    if (this.tailAppendEnabled) {
+      if (view.tailState === 'consumed') {
+        await removeRunJournalTail(target);
+      }
+      const existing = view.tailState === 'applied' ? view.tail : null;
+      const snapshotView = view.tailState === 'applied' ? view.entries.slice(0, view.snapshotCount) : view.entries;
+      // The snapshot file is untouched, so its cached validation stays valid.
+      await appendRunJournalTailLine(target, existing, snapshotView, JSON.stringify(stamped));
+    } else {
+      try {
+        await writeJsonAtomically(target, [...view.entries, stamped]);
+        if (view.tail !== null) {
+          await removeRunJournalTail(target).catch(() => undefined);
+        }
+      } finally {
+        dropRunJournalReadSnapshot(target);
+      }
+      return;
+    }
+    const pending = (view.tailState === 'applied' && view.tail !== null ? view.tail.records.length : 0) + 1;
+    const pendingBytes = (view.tailState === 'applied' && view.tail !== null ? view.tail.size : 0);
+    if (pending >= RUN_JOURNAL_TAIL_COMPACT_ENTRIES || pendingBytes >= RUN_JOURNAL_TAIL_COMPACT_BYTES) {
+      try {
+        await this.compactLocked(target, [...view.entries, stamped]);
+      } catch {
+        // The append is durable and acknowledged; a failed compaction is retried by the next one.
+      }
+    }
+  }
+
+  /** Folds the tail into the snapshot. The caller holds the lock. */
+  private async compactLocked(
+    target: string,
+    known?: readonly LaneRunJournalEntryRecord[],
+  ): Promise<{ readonly outcome: 'none' | 'compacted'; readonly folded: number }> {
+    // `known` is the merged list the caller just made durable: no re-read under the lock.
+    const view = known === undefined ? await this.readMerged(target) : null;
+    if (view !== null && view.tail === null) {
+      return { outcome: 'none', folded: 0 };
+    }
+    const entries = known ?? (view as MergedView).entries;
+    try {
+      if (known !== undefined || view?.tailState === 'applied') {
+        await writeJsonAtomically(target, entries);
+      }
+      await removeRunJournalTail(target);
+    } finally {
+      dropRunJournalReadSnapshot(target);
+    }
+    return {
+      outcome: 'compacted',
+      folded: view?.tailState === 'applied' ? (view.tail?.records.length ?? 0) : 0,
+    };
+  }
+
+  /**
+   * Folds the pending tail into `run-journal.json` under the lock, leaving the layout older builds read.
+   * The release swap and rollback call this before the served build changes; `state compact-run-journal`
+   * is the operator's form. A failure throws: the caller refuses, it never proceeds on a failed fold.
+   */
+  async compactTail(): Promise<{ readonly outcome: 'none' | 'compacted'; readonly folded: number }> {
+    assertStoreWritable(this.options?.readOnly === true, 'LaneRunJournalAdapter');
+    const target = this.statePath;
+    if (target === null) {
+      return { outcome: 'none', folded: 0 };
+    }
+    return withFileLock(`${target}.lock`, async () => this.compactLocked(target));
   }
 
   /**

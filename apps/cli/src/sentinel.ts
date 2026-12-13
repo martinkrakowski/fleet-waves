@@ -14,7 +14,7 @@
  * provider credit read. FLEET_SENTINEL_STALL_MINUTES (optional, integer 1..10080, default 60) sets INV14's idle
  * window; a set-but-invalid value makes every check `unknown`. A probe without its configuration is `unknown`, never `ok`.
  */
-import { mkdir, readFile, stat } from 'node:fs/promises';
+import { mkdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { types } from 'node:util';
 import { resolveApiReviewSettings } from '@fleet/evidence-and-acceptance';
@@ -471,7 +471,8 @@ async function readJournalFileEntries(stateDir: string): Promise<unknown> {
   const target = join(stateDir, 'run-journal.json');
   try {
     if ((await stat(target)).size > BACKLOG_MAX_JOURNAL_BYTES) throw new Error('run journal too large');
-    return JSON.parse(await readFile(target, 'utf8'));
+    // The merged view of the snapshot and its pending tail (read-only, never quarantines, fails closed).
+    return await new LaneRunJournalAdapter({ stateDir, readOnly: true }).listAll();
   } catch (error: unknown) {
     if (typeof error === 'object' && error !== null && (error as { code?: string }).code === 'ENOENT') return [];
     throw error;

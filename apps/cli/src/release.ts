@@ -13,6 +13,7 @@
  */
 
 import {
+  LaneRunJournalAdapter,
   ActionAuthorizationAdapter,
   ConductorDriverLeaseAdapter,
   LocalExecutor,
@@ -75,6 +76,8 @@ export interface ReleaseCommandDependencies {
    * supplies the same value it already resolved for the lease adapter.
    */
   readonly stateDir: string;
+  /** Folds the run journal's pending tail before a swap or rollback; see ManageReleaseDependencies. */
+  readonly compactRunJournal?: () => Promise<void>;
 }
 
 /**
@@ -247,6 +250,10 @@ function releaseHandler(action: ReleaseAction): CommandHandler {
         env: () => process.env, // the use case passes only a filtered allowlist to the git child
         store,
         stateDir,
+        // The outgoing build folds the run journal's pending tail before the served build changes.
+        compactRunJournal: async () => {
+          await new LaneRunJournalAdapter({ stateDir }).compactTail();
+        },
       },
     );
   };
@@ -410,6 +417,7 @@ export async function manageReleaseFromPayload(
     nowIso: deps.nowIso,
     env: deps.env,
     stateDir: deps.stateDir,
+    ...(deps.compactRunJournal !== undefined ? { compactRunJournal: deps.compactRunJournal } : {}),
   });
   return await useCase.manageRelease(request);
 }

@@ -60,7 +60,7 @@ export const STATE_FILE_DESCRIPTORS: readonly StateFileDescriptor[] = [
   ...OPERATOR_COORDINATION_STATE_FILES,
 ];
 
-export const STATE_HELP = `Usage: fleet-v2 [--state-dir <path>] state check | state restore <file> --from <quarantine copy> [--yes] | state compact [--yes] | state migrate-journal [--rollback] [--yes] | state lock-clear <lock or guard path> --yes --sole-writer
+export const STATE_HELP = `Usage: fleet-v2 [--state-dir <path>] state check | state restore <file> --from <quarantine copy> [--yes] | state compact [--yes] | state migrate-journal [--rollback] [--yes] | state compact-run-journal | state lock-clear <lock or guard path> --yes --sole-writer
 
 Read-only check of every JSON state store under the state directory
 (--state-dir or FLEET_STATE_DIR): one line per store file (ok, missing,
@@ -88,6 +88,11 @@ refuses with driver-live while the conductor driver lease is live. A segmented
 journal is refused: compaction of segmented journals is not supported. It locks one store at a time, so a lane run
 saved while it works is only caught by a second read of the lane runs just
 before the stores are rewritten.
+
+compact-run-journal folds the run journal's pending tail (run-journal.json.tail) into run-journal.json under
+the store's lock, leaving the single-file layout that older builds read. Run it before installing an older
+build; the release swap and rollback commands run it for you and refuse if it fails. Exit codes: 0 folded or
+nothing pending; 1 failed.
 
 migrate-journal converts the legacy journal.json array into the segmented
 journal: journal/ holds sealed and active segments and MANIFEST.json, and
@@ -974,6 +979,7 @@ export async function stateCommand(
     subcommand !== 'restore' &&
     subcommand !== 'compact' &&
     subcommand !== 'migrate-journal' &&
+    subcommand !== 'compact-run-journal' &&
     subcommand !== 'lock-clear'
   ) {
     io.stderr(`Unknown state subcommand: ${subcommand === '' ? '(none)' : subcommand}\n${STATE_HELP}\n`);
@@ -995,6 +1001,24 @@ export async function stateCommand(
       ...(options.lockClearHooks !== undefined ? { hooks: options.lockClearHooks } : {}),
       defaultConfirm: confirmFromStdin,
     });
+  }
+  if (subcommand === 'compact-run-journal') {
+    if (argv.length > 1) {
+      io.stderr(`state compact-run-journal takes no arguments\n${STATE_HELP}\n`);
+      return 2;
+    }
+    try {
+      const result = await new LaneRunJournalAdapter({ stateDir: options.stateDir }).compactTail();
+      io.stdout(
+        result.outcome === 'none'
+          ? 'run journal: no pending tail\n'
+          : `run journal: folded ${result.folded} pending entries into run-journal.json\n`,
+      );
+      return 0;
+    } catch {
+      io.stderr('state compact-run-journal failed; run state check to see the run journal state\n');
+      return 1;
+    }
   }
   if (subcommand === 'migrate-journal') {
     return stateMigrateJournal(argv.slice(1), io, options.stateDir, options);

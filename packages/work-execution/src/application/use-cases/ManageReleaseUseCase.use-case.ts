@@ -244,6 +244,12 @@ export interface ManageReleaseDependencies {
    * was ever checked -- a security gap: see `bindRootIfUnbound`.
    */
   readonly stateDir: string;
+  /**
+   * Folds the run journal's pending tail into its snapshot under the store's lock. A swap or a rollback
+   * runs it before the served build changes, so the build that takes over reads the single-file layout;
+   * a rejection refuses the operation. Absent only where no run journal is wired (tests).
+   */
+  readonly compactRunJournal?: () => Promise<void>;
 }
 
 const REQUEST_KEYS = ['action', 'root', 'sha', 'source', 'keep', 'apply', 'projectId'] as const;
@@ -513,6 +519,13 @@ export class ManageReleaseUseCase implements ManageReleasePort {
         pruneOutcome: 'pruned',
         rebuilt,
       };
+    }
+    if (this.deps.compactRunJournal !== undefined) {
+      try {
+        await this.deps.compactRunJournal();
+      } catch {
+        return refuse('run-journal-compaction-failed');
+      }
     }
     const repointed = await this.fencedRepoint(request, target, plannedCurrent, grant, operation);
     if ('refusal' in repointed) {
