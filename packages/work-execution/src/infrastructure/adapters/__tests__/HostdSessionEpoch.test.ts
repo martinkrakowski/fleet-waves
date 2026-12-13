@@ -9,7 +9,7 @@ import { HostdExecutor } from '../HostdExecutor.adapter.js';
 import { HostdSession, type HostdSpawner } from '../HostdSession.helper.js';
 
 const ARGS = { prefixes: [] };
-const OK = { ok: true, result: { entries: [] } };
+const OK = { ok: true, result: { entries: [], truncated: false, skipped: 0 } };
 const INVALID = { ok: false, kind: 'transport', reason: 'invalid session epoch' };
 
 type Behaviour = 'answer' | 'stale' | 'exit-on-request' | 'answer-then-exit';
@@ -43,7 +43,7 @@ function harness(...behaviours: Behaviour[]) {
           if (behaviour === 'exit-on-request' || (behaviour === 'answer-then-exit' && requests > 1)) child.emit('close', 255, null);
           else if (behaviour === 'stale') {
             stdout.emit('data', encodeFrame({ v: 1, id, ok: false, error: { code: 'stale-epoch' } }));
-          } else stdout.emit('data', encodeFrame({ v: 1, id, ok: true, result: { entries: [] } }));
+          } else stdout.emit('data', encodeFrame({ v: 1, id, ok: true, result: { entries: [], truncated: false, skipped: 0 } }));
         });
       }),
       stdout,

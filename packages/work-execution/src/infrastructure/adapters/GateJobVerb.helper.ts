@@ -34,7 +34,7 @@ export type GatePollVerbOutcome =
 export type GateStartVerbOutcome = GatePollVerbOutcome;
 
 export type GateListVerbOutcome =
-  | { readonly kind: 'ok'; readonly jobs: readonly GateVerbListing[] }
+  | { readonly kind: 'ok'; readonly jobs: readonly GateVerbListing[]; readonly skipped: number }
   | { readonly kind: 'refusal'; readonly code: HostdErrorCode }
   | { readonly kind: 'transport'; readonly reason: string };
 
@@ -103,6 +103,7 @@ export async function listGateJobsOverVerb(
     if (answer.ok) {
       const decoded = decodeGateListResult(answer.result);
       if (!decoded.ok) return transport('malformed gate.list result');
+      if (decoded.value.truncated) return transport('gate.list result is truncated');
       const entries = decoded.value.entries;
       if (entries.length >= LIST_TRUNCATION_BOUND) return transport('gate.list result may be truncated');
       const jobs: GateVerbListing[] = [];
@@ -123,7 +124,7 @@ export async function listGateJobsOverVerb(
           runId: entry.runId,
         });
       }
-      return { kind: 'ok', jobs };
+      return { kind: 'ok', jobs, skipped: decoded.value.skipped };
     }
     if (answer.kind === 'refusal') return { kind: 'refusal', code: answer.code };
     return transport(answer.reason);
