@@ -197,7 +197,7 @@ describe("createDigestFileCredentialPort", () => {
     chmodSync(file, 0o640);
     expect(port.authenticate(token)).toEqual({ ok: false, reason: "unavailable" });
     put(`${line("r1", "h1", token)}\nnot a record\n`);
-    expect(port.authenticate(token)).toEqual({ ok: false, reason: "malformed" });
+    expect(port.authenticate(token)).toEqual({ ok: false, reason: "unavailable" });
   });
 
   it("returns no path, token or digest in a refusal", () => {

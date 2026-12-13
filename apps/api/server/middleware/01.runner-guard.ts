@@ -84,13 +84,13 @@ function strictIdentity(result: unknown): RunnerIdentity | null {
   return { runnerId, hostScope };
 }
 
-/** A well-formed refusal that is about the credential itself; "unavailable" and the rest are server faults. */
+/** A well-formed refusal that is about the credential itself ("unknown"); everything else is a server fault. */
 function definitiveRefusal(result: unknown): boolean {
   if (ownData(result, "ok") !== false) {
     return false;
   }
   const reason = ownData(result, "reason");
-  return reason === "unknown" || reason === "malformed";
+  return reason === "unknown";
 }
 
 type Credential = { kind: "identity"; identity: RunnerIdentity } | { kind: "refused" } | { kind: "fault" };
