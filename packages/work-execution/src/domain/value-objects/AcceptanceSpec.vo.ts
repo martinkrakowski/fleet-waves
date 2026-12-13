@@ -72,10 +72,26 @@ function basenameOf(word: string): string {
   return word.slice(word.lastIndexOf('/') + 1);
 }
 
-/** True when any word after argv[0] (or any whitespace-separated token inside one, as `env -S` splits) names a shell. */
+/** `env -S` / `--split-string` re-parses its operand as a command line, so it is refused whatever follows. */
+function isEnvSplitString(program: string, argv: readonly string[]): boolean {
+  if (basenameOf(program) !== 'env') {
+    return false;
+  }
+  return argv.slice(1).some(
+    (word) => word === '--split-string' || word.startsWith('--split-string=') || /^-[A-Za-z0-9]*S/.test(word),
+  );
+}
+
+/**
+ * True when any word after argv[0] names a shell once quotes and backslashes are dropped and the word is split on
+ * whitespace, quotes, backslashes and `=` (so `'sh`, `"sh"`, `sh\` and `--x=sh` all count), or the launcher is `env -S`.
+ */
 function launcherRunsShell(argv: readonly string[]): boolean {
+  if (isEnvSplitString(argv[0] as string, argv)) {
+    return true;
+  }
   for (let index = 1; index < argv.length; index += 1) {
-    for (const token of (argv[index] as string).split(/\s+/)) {
+    for (const token of (argv[index] as string).split(/[\s'"`\\=]+/)) {
       if (token !== '' && SHELL_BASENAMES.indexOf(basenameOf(token)) !== -1) {
         return true;
       }
