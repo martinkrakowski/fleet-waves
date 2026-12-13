@@ -25,6 +25,9 @@ import {
   parseShadowImportGrant,
   releaseGrantDigestPayload,
   isRelaunchApplyActionScope,
+  isProjectCapabilitiesActionScope,
+  projectCapabilitiesDigestPayload,
+  PROJECT_CAPABILITIES_DIGEST_PREFIX,
   isStrictIsoInstant,
   relaunchApplyDigestPayload,
   RELAUNCH_APPLY_DIGEST_PREFIX,
@@ -107,6 +110,7 @@ interface ValidatedDecisionRequest {
   readonly isReleaseScope: boolean;
   readonly isShadowScope: boolean;
   readonly isRelaunchScope: boolean;
+  readonly isCapabilitiesScope: boolean;
 }
 
 type ShadowImportGrantEvaluation =
@@ -333,6 +337,7 @@ export class RequestScopedDecisionUseCase implements RequestScopedDecisionPort {
         isReleaseScope,
         isShadowScope: isShadowImportActionScope(request.actionScope.trim()),
         isRelaunchScope: isRelaunchApplyActionScope(request.actionScope.trim()),
+        isCapabilitiesScope: isProjectCapabilitiesActionScope(request.actionScope.trim()),
       },
     };
   }
@@ -352,13 +357,20 @@ export class RequestScopedDecisionUseCase implements RequestScopedDecisionPort {
     deps: RequestScopedDecisionDependencies,
     scope: ValidatedDecisionRequest,
   ): DecisionStep<string> {
-    if (scope.isRelaunchScope) {
+    if (scope.isRelaunchScope || scope.isCapabilitiesScope) {
       // AR3a: the grant's creation instant is bound into the request id (and
       // so under the owner's signature), so the requester names it — but it is
       // only accepted inside a narrow window around the trusted clock, never a
       // far-future instant that would make the grant outlive its TTL.
       if (deps.shadowImportClock === undefined) {
-        return { result: { outcome: 'rejected', reason: 'relaunch-apply-clock-unavailable' } };
+        return {
+          result: {
+            outcome: 'rejected',
+            reason: scope.isCapabilitiesScope
+              ? 'project-capabilities-clock-unavailable'
+              : 'relaunch-apply-clock-unavailable',
+          },
+        };
       }
       const trusted = deps.shadowImportClock.nowIso();
       const claimed = scope.request.nowIso;
@@ -370,7 +382,14 @@ export class RequestScopedDecisionUseCase implements RequestScopedDecisionPort {
         !isStrictIsoInstant(claimed) ||
         Math.abs(Date.parse(claimed) - Date.parse(trusted)) > RELAUNCH_APPLY_CLOCK_SKEW_MS
       ) {
-        return { result: { outcome: 'rejected', reason: 'relaunch-apply-created-at-out-of-window' } };
+        return {
+          result: {
+            outcome: 'rejected',
+            reason: scope.isCapabilitiesScope
+              ? 'project-capabilities-created-at-out-of-window'
+              : 'relaunch-apply-created-at-out-of-window',
+          },
+        };
       }
       return { value: claimed };
     }
@@ -413,6 +432,7 @@ export class RequestScopedDecisionUseCase implements RequestScopedDecisionPort {
     }
     const bindingReason =
       (scope.isRelaunchScope ? this.relaunchBindingRejection(deps, scope, nowIso) : null) ??
+      (scope.isCapabilitiesScope ? this.capabilitiesBindingRejection(deps, scope, nowIso) : null) ??
       (scope.isReleaseScope ? this.releaseBindingRejection(deps, scope) : null);
     if (bindingReason !== null) {
       return rejectedStep(bindingReason);
@@ -439,6 +459,34 @@ export class RequestScopedDecisionUseCase implements RequestScopedDecisionPort {
     return scope.request.requestId.trim() === expectedRelaunchId
       ? null
       : 'relaunch-apply-request-digest-mismatch';
+  }
+
+  /**
+   * A project-capabilities request is head-free, names a 64-hex proposal digest and
+   * carries a request id equal to the digest of its exact coordinates; a reason or null.
+   */
+  private capabilitiesBindingRejection(
+    deps: RequestScopedDecisionDependencies,
+    scope: ValidatedDecisionRequest,
+    nowIso: string,
+  ): string | null {
+    if (scope.request.expectedHeadSha !== null) {
+      return 'project-capabilities-head-forbidden';
+    }
+    if (!/^[0-9a-f]{64}$/.test(scope.request.proposalDigest.trim())) {
+      return 'project-capabilities-proposal-digest-invalid';
+    }
+    if (deps.computeDigest === undefined) {
+      return 'project-capabilities-digest-unavailable';
+    }
+    const expectedId = `${PROJECT_CAPABILITIES_DIGEST_PREFIX}${deps.computeDigest(
+      projectCapabilitiesDigestPayload({
+        projectId: scope.request.projectId.trim(),
+        proposalDigest: scope.request.proposalDigest.trim(),
+        createdAtIso: nowIso,
+      }),
+    )}`;
+    return scope.request.requestId.trim() === expectedId ? null : 'project-capabilities-request-digest-mismatch';
   }
 
   /** A release grant needs its head and a request id bound to its exact coordinates; a reason or null. */
@@ -559,7 +607,7 @@ export class RequestScopedDecisionUseCase implements RequestScopedDecisionPort {
       revision: recorded.revision + 1,
       // A shadow request's moment is the trusted clock's, never the
       // request-supplied one; ordinary decisions keep main's behaviour.
-      updatedAtIso: scope.isShadowScope || scope.isRelaunchScope
+      updatedAtIso: scope.isShadowScope || scope.isRelaunchScope || scope.isCapabilitiesScope
         ? nowIso
         : isFilled(scope.request.nowIso)
           ? scope.request.nowIso

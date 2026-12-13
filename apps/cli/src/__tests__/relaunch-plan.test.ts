@@ -21,6 +21,7 @@ import { LaneRun, type PlanRelaunchResult, type RelaunchPlanRecord } from '@flee
 
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import { runCli, type CliIo } from '../index.js';
+import { seedProfile } from './capability-grant-fixture.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -104,7 +105,7 @@ async function fixture(worktrees: readonly string[]): Promise<Fixture> {
   writeFileSync(ocmRunBin, FAKE_OCM_RUN);
   chmodSync(ocmRunBin, 0o755);
   const runtime = createFleetCliRuntime({ stateDir, installation: installation(root), ocmRunBin });
-  const registered = await runtime.coordination.registerProjectProfile.execute({
+  const registered = await seedProfile(runtime, {
     projectId: 'proj-1',
     displayName: 'Project One',
     repository: 'https://example.com/example.git',

@@ -29,6 +29,8 @@ import { runCli } from '../../index.js';
 import type { TunnelSpawner } from '../../runner-tunnel.js';
 import { buildLiveConductorDriver, type ConductorDriver } from '../../conductor-wiring.js';
 import { processHasArgument, resolveE2eDir, startE2eFixture, type E2eFixture } from './fixture.js';
+import { grantCapabilities } from '../capability-grant-fixture.js';
+import { ephemeralOwnerKey } from '../signed-decision-fixture.js';
 
 /** [0-9A-HJKMNP-TV-Z]: the ULID charset minus I, L, O and U. */
 const ID_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -1004,9 +1006,12 @@ export async function startConductedFixture(
       openPullRequests,
     });
     const review = makeReviewSpawn(options?.reviewVerdicts ?? []);
+    // The owner's capability grant is signed with an ephemeral key the runtime pins.
+    const capabilityOwnerKey = ephemeralOwnerKey();
     const buildRuntime = (installationForRuntime: FleetInstallationV2): FleetCliRuntime => {
       return createFleetCliRuntime({
         stateDir: e2e.stateDir,
+        ownerPublicKey: capabilityOwnerKey.ownerPublicKey,
         installation: installationForRuntime,
         loadInstallationForAutoMerge: () => ({
           status: 'loaded' as const,
@@ -1033,6 +1038,12 @@ export async function startConductedFixture(
     let currentRuntime: FleetCliRuntime = runtime;
 
     // --- project profile + work order ------------------------------------
+    const CAPABILITIES = {
+      networkEgressRestricted: true,
+      cpuAndMemoryLimited: true,
+      processTreeTermination: true,
+      filesystemScope: 'scoped-worktree',
+    } as const;
     const profileResult = await runtime.coordination.registerProjectProfile.execute({
       projectId: PROJECT_ID,
       displayName: 'Example Project',
@@ -1040,12 +1051,13 @@ export async function startConductedFixture(
       designatedDispatcherHost: 'orchestrator-host',
       policyRevision: POLICY_REVISION,
       maxConcurrentLanes: options?.secondRun === true ? 2 : 1,
-      runnerCapabilities: {
-        networkEgressRestricted: true,
-        cpuAndMemoryLimited: true,
-        processTreeTermination: true,
-        filesystemScope: 'scoped-worktree',
-      },
+      capabilityGrantId: await grantCapabilities(
+        { runtime, stateDir: e2e.stateDir, ownerKey: capabilityOwnerKey },
+        PROJECT_ID,
+        CAPABILITIES,
+        'create',
+      ),
+      runnerCapabilities: CAPABILITIES,
       clones: { 'lane-host': { path: clonePath, worktreeRoot } },
     });
     if (profileResult.outcome !== 'registered') {

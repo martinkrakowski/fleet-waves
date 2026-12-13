@@ -55,6 +55,7 @@ changed' and exits 1.
       [--clones h=/path:/worktreeRoot,...]
       [--gate-procedures a,b] [--allowed-prefixes x,y]
       [--runner-capabilities k=true,k2=false]
+      [--capability-grant <grantId>]
       [--yes]
                       register a new project profile (revision 0)
   adopt [<projectId>] [flags as add except --project-id]
@@ -68,6 +69,10 @@ changed' and exits 1.
                       value
   retire <projectId> [--yes]
                       mark a project profile retired (history is kept)
+
+A non-empty or changed --runner-capabilities map also needs the owner's
+project:capabilities grant, named with --capability-grant; --yes alone does
+not stand in for it. See 'coordination capabilities-grant'.
 
 Exit codes: 0 completed, 1 refused/rejected/not-found (or a declined
 confirmation), 2 usage error.`;
@@ -91,6 +96,7 @@ const SUBCOMMAND_FLAGS: Readonly<Record<ProjectsSubcommand, ReadonlySet<string>>
     'gate-procedures',
     'allowed-prefixes',
     'runner-capabilities',
+    'capability-grant',
     'yes',
   ]),
   adopt: new Set([
@@ -104,6 +110,7 @@ const SUBCOMMAND_FLAGS: Readonly<Record<ProjectsSubcommand, ReadonlySet<string>>
     'gate-procedures',
     'allowed-prefixes',
     'runner-capabilities',
+    'capability-grant',
     'yes',
   ]),
   edit: new Set([
@@ -117,6 +124,7 @@ const SUBCOMMAND_FLAGS: Readonly<Record<ProjectsSubcommand, ReadonlySet<string>>
     'gate-procedures',
     'allowed-prefixes',
     'runner-capabilities',
+    'capability-grant',
     'yes',
   ]),
   retire: new Set(['yes']),
@@ -517,6 +525,8 @@ interface RegistrationFieldArgs {
   readonly clones?: Readonly<Record<string, ProjectCloneRecord>>;
   readonly gateProcedures?: readonly string[];
   readonly defaultAllowedPathPrefixes?: readonly string[];
+  /** The owner's `project:capabilities` grant id; only a non-empty capability map needs one. */
+  readonly capabilityGrantId?: string;
   readonly yes: boolean;
 }
 
@@ -595,8 +605,10 @@ function buildRegistrationFields(
   const defaultBranch = optionalStringFlag(flags, 'default-branch');
   const gateProcedures = optionalListFlag(flags, 'gate-procedures');
   const defaultAllowedPathPrefixes = optionalListFlag(flags, 'allowed-prefixes');
+  const capabilityGrantId = optionalStringFlag(flags, 'capability-grant');
   return {
     ...base,
+    ...(capabilityGrantId !== undefined ? { capabilityGrantId } : {}),
     ...(repository !== undefined ? { repository } : {}),
     ...(defaultBranch !== undefined ? { defaultBranch } : {}),
     ...(gateProcedures !== undefined ? { gateProcedures } : {}),
@@ -730,6 +742,7 @@ async function registerConfirmedCandidate(
     policyRevision: args.policyRevision,
     maxConcurrentLanes: args.maxConcurrentLanes,
     runnerCapabilities: args.runnerCapabilities,
+    ...(args.capabilityGrantId !== undefined ? { capabilityGrantId: args.capabilityGrantId } : {}),
     ...(args.defaultBranch !== undefined ? { defaultBranch: args.defaultBranch } : {}),
     ...(args.clones !== undefined ? { clones: args.clones } : {}),
     ...(args.gateProcedures !== undefined ? { gateProcedures: args.gateProcedures } : {}),
@@ -1019,6 +1032,9 @@ async function projectsEdit(
     projectId,
     expectedRevision: profile.revision,
     changes: parsed.changes,
+    ...(optionalStringFlag(flags, 'capability-grant') !== undefined
+      ? { capabilityGrantId: optionalStringFlag(flags, 'capability-grant') }
+      : {}),
   });
   if (result.outcome === 'rejected') {
     io.stderr(`${result.reason}\n`);
