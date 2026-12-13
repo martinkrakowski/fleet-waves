@@ -59,7 +59,30 @@ export const MAX_GATE_ARGV_ENTRIES = 64;
 export const MAX_GATE_ARG_CHARACTERS = 4096;
 
 /** Guards against a pasted shell string (word splitting), not a sandbox: env, interpreters with -c/-e and package scripts still reach a shell. */
-const SHELL_BASENAMES: readonly string[] = ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'csh', 'tcsh'];
+const SHELL_BASENAMES: readonly string[] = ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'csh', 'tcsh', 'ash', 'hush', 'rbash'];
+
+/** Programs that execute another program named later in argv; a shell named after one is still a shell run. */
+const LAUNCHER_BASENAMES: readonly string[] = [
+  'env', 'nice', 'ionice', 'timeout', 'nohup', 'stdbuf', 'xargs', 'busybox', 'setsid', 'chrt', 'taskset',
+  'unbuffer', 'script', 'sudo', 'doas', 'su', 'command', 'exec', 'builtin', 'flock', 'time', 'watch', 'chroot',
+  'unshare', 'nsenter', 'runuser', 'setpriv', 'strace', 'ltrace', 'find', 'parallel',
+];
+
+function basenameOf(word: string): string {
+  return word.slice(word.lastIndexOf('/') + 1);
+}
+
+/** True when any word after argv[0] (or any whitespace-separated token inside one, as `env -S` splits) names a shell. */
+function launcherRunsShell(argv: readonly string[]): boolean {
+  for (let index = 1; index < argv.length; index += 1) {
+    for (const token of (argv[index] as string).split(/\s+/)) {
+      if (token !== '' && SHELL_BASENAMES.indexOf(basenameOf(token)) !== -1) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 /**
  * The one shell-run shape a project may opt into (profile runner capability `shellTestRunner`):
@@ -145,8 +168,11 @@ function commandError(value: unknown, n: number, shellTestRunner: boolean): stri
   if (argv.length === 1 && program.includes(' ')) {
     return `AcceptanceSpec command ${n} ${ACCEPTANCE_SHELL_STRING_TAIL}`;
   }
-  const lastSegment = program.slice(program.lastIndexOf('/') + 1);
-  if (SHELL_BASENAMES.indexOf(lastSegment) !== -1 && !shellTestShape) {
+  const lastSegment = basenameOf(program);
+  if (
+    (SHELL_BASENAMES.indexOf(lastSegment) !== -1 && !shellTestShape) ||
+    (LAUNCHER_BASENAMES.indexOf(lastSegment) !== -1 && launcherRunsShell(argv as string[]))
+  ) {
     return `AcceptanceSpec command ${n} ${ACCEPTANCE_SHELL_RUN_TAIL}`;
   }
   if (record.coverage !== undefined) {

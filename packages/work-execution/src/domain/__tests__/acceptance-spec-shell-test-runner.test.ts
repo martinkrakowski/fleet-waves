@@ -58,6 +58,44 @@ describe('AcceptanceSpec shell test runner opt-in', () => {
     }
   });
 
+  it('refuses a shell run through a launcher or a path-qualified program, opted in or not', () => {
+    const refused: string[][] = [
+      ['env', 'sh', '-c', 'x'],
+      ['env', 'sh', 'tests/a.test.sh'],
+      ['/usr/bin/env', 'sh', '-c', 'x'],
+      ['env', '-S', 'sh -c x'],
+      ['env', '-i', 'FOO=1', 'bash', 'tests/a.test.sh'],
+      ['nice', '-n', '5', 'sh', '-c', 'x'],
+      ['timeout', '10', 'sh', '-c', 'x'],
+      ['xargs', 'sh', '-c', 'x'],
+      ['xargs', '-I{}', 'bash', '-c', '{}'],
+      ['busybox', 'sh', '-c', 'x'],
+      ['busybox', 'ash', 'tests/a.test.sh'],
+      ['nohup', 'sh', 'tests/a.test.sh'],
+      ['setsid', 'sh', '-c', 'x'],
+      ['sudo', 'sh'],
+      ['command', 'sh', '-c', 'x'],
+      ['exec', 'sh'],
+      ['./sh', 'tests/a.test.sh'],
+      ['/bin/sh', 'tests/a.test.sh'],
+      ['/usr/bin/bash', '-c', 'x'],
+      ['ash', 'tests/a.test.sh'],
+    ];
+    for (const options of [undefined, OPTED]) {
+      for (const argv of refused) {
+        const made = AcceptanceSpec.create(spec(argv), options);
+        expect(made.success, argv.join(' ')).toBe(false);
+        expect(made.error?.message, argv.join(' ')).toBe(SHELL_REFUSAL);
+      }
+    }
+  });
+
+  it('keeps launchers that run no shell unchanged', () => {
+    for (const argv of [['env', 'FOO=1', 'node', 'x.mjs'], ['nice', 'yarn', 'test'], ['timeout', '10', 'yarn', 'build']]) {
+      expect(AcceptanceSpec.create(spec(argv)).success, argv.join(' ')).toBe(true);
+    }
+  });
+
   it('keeps non-shell programs unchanged under either setting', () => {
     for (const options of [undefined, OPTED]) {
       expect(AcceptanceSpec.create(spec(['yarn', 'test']), options).success).toBe(true);
