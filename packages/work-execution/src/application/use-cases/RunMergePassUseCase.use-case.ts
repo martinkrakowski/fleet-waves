@@ -805,20 +805,28 @@ export class RunMergePassUseCase implements RunMergePassPort {
     if (decision.kind === 'wait' && decision.reason === 'already-merged') {
       return ALREADY_MERGED_CLOSE_EXEMPTIONS;
     }
-    // An adopted entry's premerge park is journalled as `would-park` by recordPark with the closed refusal
-    // code: an open `would-park` intent from an interrupted pass is completed there, never closed here.
+    // An adopted entry's premerge park, its carry-evidence-timeout park and the wait before that timeout keep an open
+    // `would-park` intent from an interrupted pass open: recordPark completes it with the closed refusal code, and the
+    // wait must not close it before the timeout can.
     if (
-      entry !== undefined &&
-      request !== undefined &&
-      decision.kind === 'park' &&
-      decision.reason === 'premerge' &&
-      entry.runId === null &&
-      this.adoptedEntryIds.has(entry.entryId) &&
-      (request.policy.landAdoption === 'shadow' || request.policy.landAdoption === 'live')
+      this.adoptedWouldParkIntentOpen(entry, request) &&
+      ((decision.kind === 'park' && (decision.reason === 'premerge' || decision.reason === 'carry-evidence-timeout')) ||
+        (decision.kind === 'wait' && decision.reason === 'premerge-carry-unknown'))
     ) {
       return 'would-park';
     }
     return this.actingShadowAction(decision);
+  }
+
+  /** True for an adopted, unconducted entry under a shadow or live land adoption; false when entry or request is absent. */
+  private adoptedWouldParkIntentOpen(entry?: MergeQueueEntryRecord, request?: RunMergePassRequest): boolean {
+    return (
+      entry !== undefined &&
+      request !== undefined &&
+      entry.runId === null &&
+      this.adoptedEntryIds.has(entry.entryId) &&
+      (request.policy.landAdoption === 'shadow' || request.policy.landAdoption === 'live')
+    );
   }
 
   /** Shadow mode with both advisory veto ports bound (OG-16a). */
