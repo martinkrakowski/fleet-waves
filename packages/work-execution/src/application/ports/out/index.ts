@@ -68,6 +68,7 @@ export * from "./KillallStopAgentPort.out-port.js";
 export * from "./KillallTrainPausePort.out-port.js";
 export * from "./LandAdoptionRepositoryPort.out-port.js";
 export * from "./LandCarryVerdictPort.out-port.js";
+export * from "./LandingReviewNoticePort.out-port.js";
 export * from "./LandPullRequestMetaPort.out-port.js";
 export * from "./LandReceiptHeadPort.out-port.js";
 export * from "./LaneDiffCheckPort.out-port.js";
