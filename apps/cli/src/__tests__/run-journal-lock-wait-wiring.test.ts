@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 const passDeps = vi.hoisted(() => [] as Array<{ readonly runJournal: { readonly appendLockWaitMs: number } }>);
 const advanceDeps = vi.hoisted(() => [] as Array<{ readonly runJournal: { readonly appendLockWaitMs: number } }>);
 const startDeps = vi.hoisted(() => [] as Array<{ readonly runJournal: { readonly appendLockWaitMs: number } }>);
+const admissionDeps = vi.hoisted(() => [] as Array<{ readonly runJournal: { readonly appendLockWaitMs: number } }>);
 const daemonInputs = vi.hoisted(() => [] as Array<{ readonly conductor: { readonly laneRunJournal: { readonly appendLockWaitMs: number } } }>);
 
 vi.mock('@fleet/work-execution', async (importOriginal) => {
@@ -15,9 +16,16 @@ vi.mock('@fleet/work-execution', async (importOriginal) => {
   const Original = original.RunConductorPassUseCase as new (deps: unknown) => object;
   const Advance = original.AdvanceLaneRunUseCase as new (deps: unknown) => object;
   const Start = original.StartLaneRunUseCase as new (deps: unknown) => object;
+  const Admission = original.LaneRunAdmissionAdapter as new (deps: unknown) => object;
   type Deps = { readonly runJournal: { readonly appendLockWaitMs: number } };
   return {
     ...original,
+    LaneRunAdmissionAdapter: class extends Admission {
+      constructor(deps: Deps) {
+        super(deps);
+        admissionDeps.push(deps);
+      }
+    },
     AdvanceLaneRunUseCase: class extends Advance {
       constructor(deps: Deps) {
         super(deps);
@@ -70,6 +78,7 @@ describe('run-journal append lock wait wiring (CB3)', () => {
     passDeps.length = 0;
     advanceDeps.length = 0;
     startDeps.length = 0;
+    admissionDeps.length = 0;
     daemonInputs.length = 0;
     if (dir !== undefined) await rm(dir, { recursive: true, force: true });
     dir = undefined;
@@ -95,6 +104,10 @@ describe('run-journal append lock wait wiring (CB3)', () => {
     expect(advanceDeps[0]?.runJournal.appendLockWaitMs).toBe(60_000);
     expect(startDeps).toHaveLength(1);
     expect(startDeps[0]?.runJournal.appendLockWaitMs).toBe(60_000);
+    // Admission appends through the run-pass journal too, never the shared 10 s one.
+    expect(admissionDeps).toHaveLength(1);
+    expect(admissionDeps[0]?.runJournal.appendLockWaitMs).toBe(60_000);
+    expect(admissionDeps[0]?.runJournal).not.toBe(runtime.conductor.laneRunJournal);
     expect(runtime.conductor.laneRunJournal.appendLockWaitMs).toBe(10_000);
   });
 
