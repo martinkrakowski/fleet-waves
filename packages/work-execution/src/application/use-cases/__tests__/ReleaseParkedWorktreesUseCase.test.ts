@@ -230,13 +230,13 @@ function setup(options: Options = {}) {
       },
     },
     runJournal: {
-      async listForRun() {
+      async listForRun(runId: string) {
         if (options.listForRun !== undefined) {
           return (await options.listForRun()) as never;
         }
         return [
-          laneRunConductEntry('01JB0000000000000000000001', RUN, 'gating', '2026-12-11T09:00:00.000Z'),
-          laneRunConductEntry('01JB0000000000000000000002', RUN, options.journalState ?? 'parked', options.parkedAtIso ?? PARKED_AT),
+          laneRunConductEntry('01JB0000000000000000000001', runId, 'gating', '2026-12-11T09:00:00.000Z'),
+          laneRunConductEntry('01JB0000000000000000000002', runId, options.journalState ?? 'parked', options.parkedAtIso ?? PARKED_AT),
         ];
       },
     },
@@ -788,6 +788,33 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     const later = await setup().useCase.releaseParkedWorktrees({ ...REAL, deadlineAtMs: Date.now() + 60_000 });
     expect(later).toMatchObject({ outcome: 'completed', released: [{ runId: RUN }] });
     expect(later).not.toHaveProperty('stoppedAtDeadline');
+  });
+
+  const manyRuns = (count: number): LaneRunRecord[] =>
+    Array.from({ length: count }, (_, i) => runRecord({ runId: 'run-01JB00000000000000000' + String(i).padStart(5, '0') } as Partial<LaneRunRecord>));
+
+  it('stops examining runs at the deadline when every run times out, and leaves the rest', async () => {
+    const { useCase } = setup({ runs: manyRuns(200), timeoutMs: 15, listAttempts: () => new Promise(() => undefined) });
+    const started = Date.now();
+    const result = await useCase.releaseParkedWorktrees({ ...REAL, deadlineAtMs: started + 150 });
+    expect(result).toMatchObject({ outcome: 'completed', released: [], stoppedAtDeadline: true });
+    if (result.outcome === 'completed') {
+      expect(result.refused.length).toBeGreaterThan(0);
+      expect(result.refused.length).toBeLessThan(200);
+      expect(result.refused.every((entry) => entry.reason === 'timeout')).toBe(true);
+    }
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it('examines at most maxExamined parked runs, refused or skipped alike, and says so', async () => {
+    const { useCase } = setup({ runs: manyRuns(10), listAttempts: () => Promise.resolve([]) });
+    const result = await useCase.releaseParkedWorktrees({ ...REAL, maxExamined: 3 });
+    expect(result).toMatchObject({ outcome: 'completed', cappedAtExamined: true });
+    if (result.outcome === 'completed') {
+      expect(result.refused.length + result.skipped.length + result.released.length).toBe(3);
+    }
+    const all = await setup({ runs: manyRuns(2), listAttempts: () => Promise.resolve([]) }).useCase.releaseParkedWorktrees({ ...REAL, maxExamined: 3 });
+    expect(all).not.toHaveProperty('cappedAtExamined');
   });
 
   it('refuses a deadline that is not a positive safe integer', async () => {

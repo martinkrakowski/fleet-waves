@@ -3188,6 +3188,13 @@ function printWorktreeSummary(summary: Awaited<ReturnType<typeof sweepWorktrees>
  */
 const WORKTREE_RELEASE_LEASE_MS = 55 * 60_000;
 const WORKTREE_RELEASE_MAX_RUNS = 1;
+/**
+ * The worst case of one run (about twenty calls of 150 s) and the runs a live command examines. No run is examined
+ * after `lease - worst case` from the claim, so the one that starts last still ends inside the lease, however many
+ * parked runs are skipped or refused first.
+ */
+const WORKTREE_RELEASE_WORST_RUN_MS = 20 * 150_000;
+const WORKTREE_RELEASE_MAX_EXAMINED = 16;
 
 /**
  * GCPARK1d: `conductor worktrees release [--dry-run] [--yes] [--grace-minutes N]`. Releases the worktrees
@@ -3279,7 +3286,13 @@ async function worktreesReleaseCommand(
     const sweep = useCase.releaseParkedWorktrees({
       dryRun,
       nowIso: nowIsoOf(options),
-      ...(dryRun ? {} : { maxReleases: WORKTREE_RELEASE_MAX_RUNS }),
+      ...(dryRun
+        ? {}
+        : {
+            maxReleases: WORKTREE_RELEASE_MAX_RUNS,
+            maxExamined: WORKTREE_RELEASE_MAX_EXAMINED,
+            deadlineAtMs: Date.now() + WORKTREE_RELEASE_LEASE_MS - WORKTREE_RELEASE_WORST_RUN_MS,
+          }),
       ...(graceMinutes === undefined ? {} : { graceMinutes }),
     });
     const first = await Promise.race([sweep.then((value) => ({ value })), interrupted.then((signal) => ({ signal }))]);
@@ -3309,6 +3322,9 @@ async function worktreesReleaseCommand(
           `branch ${refusal.branchName ?? 'unknown'}, saved patch ${refusal.patchPath ?? 'none'}\n`,
       );
     }
+  }
+  if (result.stoppedAtDeadline === true || result.cappedAtExamined === true) {
+    io.stderr('conductor worktrees release: stopped before every parked run was looked at; run it again\n');
   }
   return result.refused.length > 0 ? 1 : 0;
 }

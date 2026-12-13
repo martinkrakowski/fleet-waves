@@ -106,6 +106,8 @@ export interface ReleaseParkedWorktreesRequest {
   readonly maxReleases?: number;
   /** Epoch milliseconds: no further run is started once it has passed (a run already begun finishes). */
   readonly deadlineAtMs?: number;
+  /** Most parked runs examined in one call, released, refused or skipped alike (default 256). */
+  readonly maxExamined?: number;
 }
 
 export type ReleaseParkedWorktreesResult =
@@ -119,6 +121,8 @@ export type ReleaseParkedWorktreesResult =
       readonly stoppedAtDeadline?: true;
       /** True when `requestStop` ended the sweep before every parked run was looked at. */
       readonly stopped?: true;
+      /** True when `maxExamined` ended the sweep before every parked run was looked at. */
+      readonly cappedAtExamined?: true;
     }
   | { readonly outcome: 'refused'; readonly reason: 'invalid-input' }
   | { readonly outcome: 'unknown'; readonly reason: 'store-unreadable' };
@@ -236,6 +240,8 @@ export class ReleaseParkedWorktreesUseCase {
     let candidates = 0;
     let stoppedAtDeadline = false;
     let stopped = false;
+    let examined = 0;
+    let cappedAtExamined = false;
     for (const item of items) {
       if (candidates >= config.maxReleases) {
         break;
@@ -257,6 +263,12 @@ export class ReleaseParkedWorktreesUseCase {
       if (run.parked === null) {
         continue;
       }
+      // A run examined costs store reads and may cost a push: bound the examined runs, not only the releases.
+      if (examined >= config.maxExamined) {
+        cappedAtExamined = true;
+        break;
+      }
+      examined += 1;
       const verdict = await this.releaseOne(run, nowIso, config.graceMinutes, config.dryRun);
       if (verdict.kind === 'released') {
         released.push(verdict.fact);
@@ -273,7 +285,7 @@ export class ReleaseParkedWorktreesUseCase {
         candidates += verdict.reason === 'dry-run' ? 1 : 0;
       }
     }
-    return { outcome: 'completed', dryRun: config.dryRun, released, refused, skipped, ...(stoppedAtDeadline ? { stoppedAtDeadline: true as const } : {}), ...(stopped ? { stopped: true as const } : {}) };
+    return { outcome: 'completed', dryRun: config.dryRun, released, refused, skipped, ...(stoppedAtDeadline ? { stoppedAtDeadline: true as const } : {}), ...(stopped ? { stopped: true as const } : {}), ...(cappedAtExamined ? { cappedAtExamined: true as const } : {}) };
   }
 
   /** One run, start to finish. Never throws. */
