@@ -451,6 +451,24 @@ describe("runner request limits", () => {
     expect((await send(JOB, { headers: bearer(jobToken) })).response.status).toBe(200);
   });
 
+  it("counts only the \"unknown\" refusal: eleven \"malformed\" results stay 401 and the valid token then works", async () => {
+    let good = false;
+    configureRunnerCredentialPort({
+      authenticate: (token) =>
+        good && token === runnerToken
+          ? { ok: true, identity: { runnerId: "runner-a", hostScope: "host-a" } }
+          : { ok: false, reason: "malformed" },
+    });
+    configureJobTokenVerifierPort({ verify: (token) => (good && token === jobToken ? { ok: true } : { ok: false, reason: "malformed" }) });
+    for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES + 1; i += 1) {
+      expect((await send(PULL, { headers: bearer(runnerToken) })).response.status).toBe(401);
+      expect((await send(JOB, { headers: bearer(jobToken) })).response.status).toBe(401);
+    }
+    good = true;
+    expect((await send(PULL, { headers: bearer(runnerToken) })).response.status).toBe(200);
+    expect((await send(JOB, { headers: bearer(jobToken) })).response.status).toBe(200);
+  });
+
   it("does not count 404, origin, 413 or 429 refusals toward the budget", async () => {
     for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES + 5; i += 1) {
       expect((await send("/runner/v1/other", { headers: bearer(runnerToken) })).response.status).toBe(404);
@@ -504,7 +522,9 @@ describe("runner request limits", () => {
     configureJobTokenVerifierPort({ verify: (token) => (token === jobToken ? { ok: true } : { ok: false, reason: "unknown" }) });
     const frame = await send(JOB, { method: "POST", headers: bearer(jobToken), body: "x".repeat(700_000) });
     expect(frame.response.status).toBe(200);
-    const over = await send(JOB, { method: "POST", headers: bearer(jobToken), body: "x".repeat(1_048_577) });
+    const largest = await send(JOB, { method: "POST", headers: bearer(jobToken), body: "x".repeat(1_048_576 + 1) }); // a MAX_FRAME_BYTES body plus encodeFrame's newline
+    expect(largest.response.status).toBe(200);
+    const over = await send(JOB, { method: "POST", headers: bearer(jobToken), body: "x".repeat(1_048_576 + 2) });
     expect(over.response.status).toBe(413);
     const pull = await send(PULL, { method: "POST", headers: bearer(runnerToken), body: "x".repeat(OVER) });
     expect(pull.response.status).toBe(413);
