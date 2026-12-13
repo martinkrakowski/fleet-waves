@@ -143,6 +143,15 @@ describe("LeaseStore leases", () => {
     clock += LEASE_MAX_LIFE_MS;
     expect(store.verifyToken(regrant.jobToken, "job-1")).toBe(false);
   });
+  it("scripts further frames for the next pull, bounded", () => {
+    const store = make();
+    store.enqueue(A, spec({ trailing: [] }));
+    store.take(A);
+    expect(store.script("job-1", [{ type: "job", verb: "host.probe", args: {} }])).toBe(true);
+    expect(store.take(A)!.map((f) => f.type)).toEqual(["job"]);
+    expect(store.script("job-x", [])).toBe(false);
+    expect(store.script("job-1", Array.from({ length: 17 }, () => ({ type: "cancel" as const, reason: "operator" as const })))).toBe(false);
+  });
   it("applies sink ceilings per job and globally and frees them on finish", () => {
     const store = make();
     store.enqueue(A, spec());

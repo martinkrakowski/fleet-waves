@@ -1,0 +1,196 @@
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { createApp, createRouter, toNodeListener } from "h3";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { decodeJobProtocolFrame, encodeBytes, encodeLeaseRenewFrame } from "@fleet/hostd-protocol";
+
+import guard from "../../middleware/01.runner-guard";
+import security from "../../middleware/security";
+import framesRoute from "../../routes/runner/v1/jobs/[jobId]/frames.post";
+import leasesRoute from "../../routes/runner/v1/leases.post";
+import { configureFleetApiRuntime } from "../runtime";
+import { setActiveApiToken } from "../token";
+import { configureJobTokenVerifierPort, configureRunnerCredentialPort } from "./runner-credentials";
+import { MAX_SINK_BYTES_PER_JOB, resetLeaseStore, type LeaseStore } from "./runner-leases";
+import { RUNNER_AUTH_MAX_FAILURES, configureTrustedTlsProxies, resetRunnerAuthRateLimiter } from "./runner-limits";
+import { configureRunnerFromEnv } from "./runner-operator-config";
+
+const ID = { runnerId: "runner-1", hostScope: "host-1" };
+let dir: string;
+let runnerToken: string;
+let store: LeaseStore;
+let clock: number;
+let server: Server;
+let base: string;
+
+const newToken = (): string => randomBytes(32).toString("base64url");
+const bearer = (token: string): Record<string, string> => ({ authorization: `Bearer ${token}` });
+const post = async (path: string, token: string, body = "", extra: Record<string, string> = {}) =>
+  fetch(`${base}${path}`, { method: "POST", headers: { ...bearer(token), ...extra }, body: body === "" ? undefined : body });
+const PULL_BODY = JSON.stringify({ v: 1, verbs: ["host.probe"] });
+const lines = (frames: readonly object[]): string => frames.map((f) => `${JSON.stringify(f)}\n`).join("");
+const frameOf = (over: object) => ({ v: 1, jobId: "job-1", leaseId: "lease-1", epoch: 1, ...over });
+const logFrame = (bytes = 4, over: object = {}) =>
+  frameOf({ type: "log.chunk", stream: "stdout", offset: 0, data: encodeBytes(new Uint8Array(bytes)), ...over });
+
+async function start(): Promise<void> {
+  const app = createApp();
+  app.use(guard);
+  app.use(security);
+  const router = createRouter();
+  router.post("/runner/v1/leases", leasesRoute);
+  router.post("/runner/v1/jobs/:jobId/frames", framesRoute);
+  app.use(router);
+  server = createServer(toNodeListener(app));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+async function grantJob(jobId = "job-1"): Promise<string> {
+  expect(store.enqueue(ID, { jobId, leaseId: "lease-1", epoch: 1, ttlMs: 60_000, trailing: [{ type: "job", verb: "host.probe", args: {} }] }).ok).toBe(true);
+  const response = await post("/runner/v1/leases", runnerToken, PULL_BODY);
+  expect(response.status).toBe(200);
+  const first = (await response.text()).split("\n")[0]!;
+  const grant = decodeJobProtocolFrame(JSON.parse(first));
+  if (!grant.ok || grant.value.type !== "lease.grant") throw new Error("no grant");
+  return grant.value.jobToken;
+}
+
+beforeEach(async () => {
+  clock = 5_000_000;
+  store = resetLeaseStore({ now: () => clock });
+  resetRunnerAuthRateLimiter();
+  dir = mkdtempSync(join(tmpdir(), "runner-routes-"));
+  runnerToken = newToken();
+  const file = join(dir, "digests");
+  writeFileSync(file, `${ID.runnerId} ${ID.hostScope} ${createHash("sha256").update(runnerToken).digest("hex")}\n`, { mode: 0o600 });
+  chmodSync(file, 0o600);
+  configureFleetApiRuntime({});
+  setActiveApiToken(newToken());
+  expect(configureRunnerFromEnv({ FLEET_RUNNER_DIGEST_FILE: file })).toEqual({ ok: true });
+  await start();
+});
+afterEach(async () => {
+  server.closeAllConnections();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  configureRunnerCredentialPort(null);
+  configureJobTokenVerifierPort(null);
+  configureTrustedTlsProxies(null);
+  configureFleetApiRuntime(null);
+  setActiveApiToken(null);
+  resetRunnerAuthRateLimiter();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("unmounted unless configured", () => {
+  it("answers a fixed 404 on both routes with the settings absent and records no limiter state", async () => {
+    configureRunnerFromEnv({});
+    for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES + 3; i += 1) {
+      for (const path of ["/runner/v1/leases", "/runner/v1/jobs/job-1/frames"]) {
+        const response = await post(path, newToken(), PULL_BODY);
+        expect(response.status).toBe(404);
+        expect(await response.json()).toEqual({ error: "Not Found" });
+      }
+    }
+    configureRunnerFromEnv({ FLEET_RUNNER_DIGEST_FILE: join(dir, "digests") });
+    expect((await post("/runner/v1/leases", runnerToken, PULL_BODY)).status).toBe(204);
+  });
+});
+
+describe("POST /runner/v1/leases", () => {
+  it("answers 204 with nothing queued, and 400 for a body that is not hostd's pull shape", async () => {
+    const empty = await post("/runner/v1/leases", runnerToken, PULL_BODY);
+    expect(empty.status).toBe(204);
+    expect(empty.headers.get("cache-control")).toBe("no-store");
+    for (const body of ["", "{}", "[]", "not json", JSON.stringify({ v: 1, verbs: "x" }), JSON.stringify({ v: 1, verbs: [], extra: 1 })]) {
+      const response = await post("/runner/v1/leases", runnerToken, body);
+      expect(response.status, body).toBe(400);
+      expect(await response.json()).toEqual({ error: "Bad Request" });
+    }
+  });
+  it("answers grant plus job as ndjson that the protocol decoder accepts, and mints the token for the puller", async () => {
+    store.enqueue(ID, { jobId: "job-1", leaseId: "lease-1", epoch: 1, ttlMs: 60_000, trailing: [{ type: "job", verb: "host.probe", args: {} }] });
+    const response = await post("/runner/v1/leases", runnerToken, PULL_BODY);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toContain("application/x-ndjson");
+    const frames = (await response.text()).trim().split("\n").map((l) => decodeJobProtocolFrame(JSON.parse(l)));
+    expect(frames.every((f) => f.ok)).toBe(true);
+    expect(frames.map((f) => (f.ok ? f.value.type : null))).toEqual(["lease.grant", "job"]);
+  });
+  it("does not hand a lease to a verb set that cannot serve it", async () => {
+    store.enqueue(ID, { jobId: "job-1", leaseId: "lease-1", epoch: 1, ttlMs: 60_000, trailing: [{ type: "job", verb: "gate.poll", args: {} }] });
+    expect((await post("/runner/v1/leases", runnerToken, PULL_BODY)).status).toBe(204);
+  });
+});
+
+describe("POST /runner/v1/jobs/<jobId>/frames", () => {
+  it("accepts frames for the live lease and records the bytes", async () => {
+    const token = await grantJob();
+    const response = await post("/runner/v1/jobs/job-1/frames", token, lines([logFrame(8)]));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(store.sinkOf("job-1").map((c) => c.data.byteLength)).toEqual([8]);
+  });
+  it("refuses a wrong token, another job's token, the pull credential, an expired lease and a revoked one", async () => {
+    const token = await grantJob("job-1");
+    const other = await grantJob("job-2");
+    const path = "/runner/v1/jobs/job-1/frames";
+    expect((await post(path, newToken(), lines([logFrame()]))).status).toBe(401);
+    expect((await post(path, other, lines([logFrame()]))).status).toBe(401);
+    expect((await post(path, runnerToken, lines([logFrame()]))).status).toBe(403);
+    expect((await post("/runner/v1/leases", token, PULL_BODY)).status).toBe(401);
+    store.revoke("job-1");
+    expect((await post(path, token, lines([logFrame()]))).status).toBe(401);
+    clock += 60_000;
+    expect((await post("/runner/v1/jobs/job-2/frames", other, lines([logFrame(4, { jobId: "job-2" })]))).status).toBe(401);
+  });
+  it("refuses malformed bodies with a fixed 400 and applies nothing", async () => {
+    const token = await grantJob();
+    const path = "/runner/v1/jobs/job-1/frames";
+    const bad = [
+      "", "not json\n", `${JSON.stringify(logFrame())}`, lines([logFrame(), { junk: true }]),
+      lines([frameOf({ type: "job", verb: "host.probe", args: {}, expiresAt: 1 })]),
+      lines([logFrame(4, { jobId: "job-2" })]),
+    ];
+    for (const body of bad) {
+      const response = await post(path, token, body);
+      expect(response.status, body).toBe(400);
+      expect(await response.json()).toEqual({ error: "Bad Request" });
+    }
+    expect(store.sinkOf("job-1")).toEqual([]);
+  });
+  it("answers 409 for a stale lease or epoch and applies none of the frames", async () => {
+    const token = await grantJob();
+    const path = "/runner/v1/jobs/job-1/frames";
+    expect((await post(path, token, lines([logFrame(4), logFrame(4, { epoch: 2 })]))).status).toBe(409);
+    expect((await post(path, token, lines([logFrame(4, { leaseId: "lease-9" })]))).status).toBe(409);
+    expect(store.sinkOf("job-1")).toEqual([]);
+  });
+  it("answers 413 once the per-job sink is full", async () => {
+    const token = await grantJob();
+    expect(store.append("job-1", "lease-1", 1, { type: "log.chunk", name: "stdout", offset: 0, data: new Uint8Array(MAX_SINK_BYTES_PER_JOB) })).toBe("ok");
+    expect((await post("/runner/v1/jobs/job-1/frames", token, lines([logFrame(1)]))).status).toBe(413);
+  });
+  it("renews through the route without recording the frame, then rotates the token on the next pull", async () => {
+    const token = await grantJob();
+    const renew = encodeLeaseRenewFrame({ jobId: "job-1", leaseId: "lease-1", epoch: 1, jobToken: token, requestedTtlMs: 30_000 });
+    const response = await post("/runner/v1/jobs/job-1/frames", token, lines([renew]));
+    expect(response.status).toBe(200);
+    expect(store.sinkOf("job-1")).toEqual([]);
+    const pulled = await post("/runner/v1/leases", runnerToken, PULL_BODY);
+    expect(pulled.status).toBe(200);
+    const grant = decodeJobProtocolFrame(JSON.parse((await pulled.text()).trim()));
+    if (!grant.ok || grant.value.type !== "lease.grant") throw new Error("no regrant");
+    expect(grant.value.jobToken).not.toBe(token);
+    expect((await post("/runner/v1/jobs/job-1/frames", token, lines([logFrame()]))).status).toBe(401);
+    expect((await post("/runner/v1/jobs/job-1/frames", grant.value.jobToken, lines([logFrame()]))).status).toBe(200);
+  });
+  it("refuses a request carrying an Origin header", async () => {
+    const token = await grantJob();
+    expect((await post("/runner/v1/jobs/job-1/frames", token, lines([logFrame()]), { origin: "https://example.test" })).status).toBe(403);
+  });
+});

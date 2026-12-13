@@ -68,7 +68,7 @@ interface Live extends RunnerTarget {
   digest: Buffer;
   expiresAt: number;
   regrant: boolean;
-  cancels: Array<Extract<TrailingFrame, { type: "cancel" }>>;
+  pending: TrailingFrame[];
   sink: SinkChunk[];
   sinkBytes: number;
 }
@@ -81,6 +81,13 @@ const isSafeNonNegative = (value: unknown): value is number => typeof value === 
 
 function sameIdentity(a: RunnerTarget, b: RunnerTarget): boolean {
   return a.runnerId === b.runnerId && a.hostScope === b.hostScope;
+}
+
+function frameOf(lease: Live, frame: TrailingFrame): JobProtocolFrame {
+  const base = { v: 1 as const, jobId: lease.jobId, leaseId: frame.leaseId ?? lease.leaseId, epoch: frame.epoch ?? lease.epoch };
+  return frame.type === "job"
+    ? { ...base, type: "job", verb: frame.verb, args: frame.args, expiresAt: lease.expiresAt }
+    : { ...base, type: "cancel", reason: frame.reason };
 }
 
 export class LeaseStore {
@@ -140,8 +147,8 @@ export class LeaseStore {
         lease.regrant = false;
         out.push({ v: 1, type: "lease.grant", jobId: lease.jobId, leaseId: lease.leaseId, epoch: lease.epoch, expiresAt: lease.expiresAt, jobToken: token });
       }
-      for (const cancel of lease.cancels.splice(0)) {
-        out.push({ v: 1, type: "cancel", jobId: lease.jobId, leaseId: cancel.leaseId ?? lease.leaseId, epoch: cancel.epoch ?? lease.epoch, reason: cancel.reason });
+      for (const frame of lease.pending.splice(0)) {
+        out.push(frameOf(lease, frame));
       }
     }
     if (out.length === 0) {
@@ -169,17 +176,12 @@ export class LeaseStore {
       const lease: Live = {
         runnerId: entry.runnerId, hostScope: entry.hostScope, jobId: entry.spec.jobId, leaseId: entry.spec.leaseId,
         epoch: entry.spec.epoch, grantedAt: now, ttlMs, digest: digestOf(token), expiresAt: now + ttlMs,
-        regrant: false, cancels: [], sink: [], sinkBytes: 0,
+        regrant: false, pending: [], sink: [], sinkBytes: 0,
       };
       this.live.set(lease.jobId, lease);
       out.push({ v: 1, type: "lease.grant", jobId: lease.jobId, leaseId: lease.leaseId, epoch: lease.epoch, expiresAt: lease.expiresAt, jobToken: token });
       for (const frame of entry.spec.trailing) {
-        const base = { v: 1 as const, jobId: lease.jobId, leaseId: frame.leaseId ?? lease.leaseId, epoch: frame.epoch ?? lease.epoch };
-        out.push(
-          frame.type === "job"
-            ? { ...base, type: "job", verb: frame.verb, args: frame.args, expiresAt: lease.expiresAt }
-            : { ...base, type: "cancel", reason: frame.reason },
-        );
+        out.push(frameOf(lease, frame));
       }
     }
     return out.length === 0 ? null : out;
@@ -265,7 +267,17 @@ export class LeaseStore {
     if (lease === undefined) {
       return false;
     }
-    lease.cancels.push({ type: "cancel", reason, ...scripted });
+    lease.pending.push({ type: "cancel", reason, ...scripted });
+    return true;
+  }
+
+  /** Queue further job or cancel frames for the next pull of the lease's runner (the lease stays as it is). */
+  script(jobId: string, frames: readonly TrailingFrame[]): boolean {
+    const lease = this.live.get(jobId);
+    if (lease === undefined || lease.pending.length + frames.length > MAX_FRAMES_PER_PULL) {
+      return false;
+    }
+    lease.pending.push(...frames);
     return true;
   }
 
