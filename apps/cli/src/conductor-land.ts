@@ -11,7 +11,6 @@
  * refusal, unknown or already-adopted answer; 2 usage.
  */
 
-import { createHash } from 'node:crypto';
 import { types } from 'node:util';
 
 import { underlyingModelFamily } from '@fleet/installation';
@@ -34,8 +33,11 @@ import type { FleetCliRuntime } from './composition.js';
 import { CONDUCTOR_HELP, type ConductorCliOptions } from './conductor.js';
 import { runGhSubprocess } from './composition.js';
 import { forgeRepositoryOf } from './conductor-premerge-carry.js';
+import { createLandCarryVerdictPort } from './conductor-land-carry.js';
+import { landCompareCommand, type LandCompareDeps } from './conductor-land-compare.js';
+import { landRepositoryDigest } from './conductor-land-ports.js';
 import { createLandReceiptHeadPort } from './conductor-land-receipt.js';
-import { unavailableLandCarry, unboundRestrictedPaths } from './conductor-land-ports.js';
+import { createLandRestrictedPathsReader } from './conductor-land-restricted.js';
 import { GH_BINARY_CANDIDATES } from './gh-binary.js';
 import type { CliIo } from './index.js';
 
@@ -51,10 +53,7 @@ const ADOPTER = /^[A-Za-z0-9._:-]{1,64}$/;
 const DEADLINE_MS = 60_000;
 const VALUE_FLAGS = ['--pr', '--tier', '--adopter', '--owner-ok'] as const;
 
-/** The 64-hex repository digest the adoption store is keyed by. */
-export function landRepositoryDigest(repository: { readonly owner: string; readonly repo: string }): string {
-  return createHash('sha256').update(`${repository.owner}/${repository.repo}`).digest('hex');
-}
+export { landRepositoryDigest };
 
 export interface LandAdoptFlags {
   readonly pr: number;
@@ -72,6 +71,8 @@ export interface LandCommandDeps {
   readonly repository?: AdoptLandingDeps['repository'];
   readonly readRestrictedPaths?: AdoptLandingDeps['readRestrictedPaths'];
   readonly isProxy?: IsProxy;
+  /** Seams of `land compare`. */
+  readonly compare?: LandCompareDeps;
   /** The environment the receipt directory is read from, once; production passes `process.env`. */
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** Test seam for the read-only `gh` runner the meta binding uses; production runs the reviewed subprocess. */
@@ -244,7 +245,7 @@ function knownModelFamilies(runtime: FleetCliRuntime): ReadonlySet<string> {
   return found;
 }
 
-/** `fleet-v2 conductor land <subcommand>`: only `adopt` exists in this slice. */
+/** `fleet-v2 conductor land <subcommand>`: `adopt` and the read-only `compare`. */
 export async function landCommand(
   argv: readonly string[],
   io: CliIo,
@@ -253,6 +254,9 @@ export async function landCommand(
   deps: LandCommandDeps = {},
 ): Promise<number> {
   const subcommand = argv[0] ?? '';
+  if (subcommand === 'compare') {
+    return await landCompareCommand(argv.slice(1), io, runtime, options, deps.compare);
+  }
   if (subcommand !== 'adopt') {
     io.stderr(`Unknown conductor land subcommand: ${subcommand === '' ? '(none)' : subcommand}\n${LAND_USAGE}\n${CONDUCTOR_HELP}\n`);
     return 2;
@@ -285,6 +289,8 @@ export async function landCommand(
     readOnly: flags.mode === 'dry-run',
   });
   const env = deps.env ?? process.env;
+  // Read only when a production binding needs it, so an injected-deps run reads no policy.
+  const singleRepository = deps.receipt !== undefined && deps.carry !== undefined && deps.readRestrictedPaths !== undefined ? false : await installationHasOneRepository(runtime);
   const useCase = new AdoptLandingUseCase({
     meta: deps.meta ?? new GhLandPullRequestMetaReadAdapter({
       owner: repository.owner,
@@ -294,14 +300,25 @@ export async function landCommand(
     }),
     receipt: deps.receipt ?? createLandReceiptHeadPort({
       dir: env['FLEET_LAND_RECEIPT_DIR'],
-      singleRepository: await installationHasOneRepository(runtime),
+      singleRepository,
       knownFamilies: knownModelFamilies(runtime),
     }),
-    carry: deps.carry ?? unavailableLandCarry,
+    carry: deps.carry ?? createLandCarryVerdictPort({
+      receiptDir: env['FLEET_LAND_RECEIPT_DIR'],
+      singleRepository,
+      stateDir: options.stateDir,
+      repository,
+      runtime,
+      isProxy,
+      nowIso,
+    }),
     halt: runtime.conductor.halt,
     killallTrainPause: runtime.daemon.killallTrainPause,
     repository: store,
-    readRestrictedPaths: deps.readRestrictedPaths ?? unboundRestrictedPaths,
+    readRestrictedPaths: deps.readRestrictedPaths ?? createLandRestrictedPathsReader({
+      file: env['FLEET_LAND_RESTRICTED_PATHS_FILE'],
+      singleRepository,
+    }),
     isProxy,
   });
   let result: AdoptLandingResult;

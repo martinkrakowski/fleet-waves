@@ -13,7 +13,7 @@
  * refused.
  */
 
-import { promises as fs } from 'node:fs';
+import { constants as fsConstants, promises as fs } from 'node:fs';
 import * as path from 'node:path';
 
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
@@ -36,6 +36,7 @@ import {
   readBoundedStoreBytes,
   readStoreRecordSchemaVersion,
   rejectUnreadableStateFile,
+  StateFileUnreadableReadOnlyError,
   StateFileUnknownVersionError,
   withFileLock,
   writeJsonAtomically,
@@ -65,6 +66,16 @@ export interface LaneRunJournalAdapterOptions {
    * appends; legacy unfenced appends never consult it.
    */
   readonly verifyFence?: FenceVerifier;
+  /**
+   * STATUSCOST1b: the validated-parse read cache. On by default for local filesystems; `false`
+   * (or the environment variable `FLEET_RUN_JOURNAL_READ_CACHE=0`, the setting for a network
+   * filesystem whose identity fields are not trustworthy) reads and validates the file every call.
+   */
+  readonly readCache?: boolean;
+  /** Per-file byte bound of the cached read and of the grown-file re-read; defaults to 64 MiB. */
+  readonly maxFileBytes?: number;
+  /** Test seam: the clock the racy-window rule compares file times against; defaults to `Date.now`. */
+  readonly nowMs?: () => number;
 }
 
 /** FT2: verifies one token; null when the token names the current, unexpired lease. */
@@ -91,6 +102,113 @@ const OTHER_STORE_FILE_NAMES = [
   'journal.json',
   'reservations.json',
 ];
+
+/**
+ * STATUSCOST1b read cache. One validated snapshot per resolved path, process-wide, because one pass
+ * builds several adapters over the same file. The invariant is file IDENTITY, taken from the handle
+ * the bytes are read from: (dev, ino, size, mtime ns, ctime ns). A writer always replaces the file by
+ * an atomic rename (new inode) or changes ctime, so a changed file is never served from a stale
+ * snapshot; dropping the snapshot after this adapter's own append is only a courtesy. A file that is
+ * not a regular file, is a symlink, is over the size cap, or was changed too recently to be trusted
+ * (racy window of 100 ms, ext4/xfs/btrfs kernel tick (10 ms or less), on max(mtime, ctime), and never when either is ahead of the clock) is not retained.
+ * Local filesystems only.
+ */
+const READ_CACHE_MAX_ENTRIES = 4;
+const READ_CACHE_DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024;
+let readCacheMaxTotalBytes = 96 * 1024 * 1024;
+const READ_CACHE_RACY_WINDOW_MS = 100;
+
+interface ReadCacheSnapshot {
+  readonly identity: string;
+  readonly bytes: number;
+  readonly entries: readonly LaneRunJournalEntryRecord[];
+}
+
+/** What one cached read actually consumed: the byte count, and whether the file grew past its stat. */
+interface ReadProbe {
+  bytes: number;
+  grew: boolean;
+}
+
+interface ReadCacheInflight {
+  readonly identity: string;
+  readonly readOnly: boolean;
+  readonly promise: Promise<readonly LaneRunJournalEntryRecord[]>;
+}
+
+/** Insertion order is recency order (a hit re-inserts). */
+const readCacheSnapshots = new Map<string, ReadCacheSnapshot>();
+const readCacheInflight = new Map<string, ReadCacheInflight>();
+
+/** Test-only: forget every retained snapshot and shared in-flight read, and restore the default total bound. */
+export function resetRunJournalReadCache(): void {
+  readCacheMaxTotalBytes = 96 * 1024 * 1024;
+  readCacheSnapshots.clear();
+  readCacheInflight.clear();
+}
+
+/** Test-only: lower the total source-byte bound (restored by `resetRunJournalReadCache`). */
+export function setRunJournalReadCacheTotalBytesForTest(bytes: number): void {
+  readCacheMaxTotalBytes = bytes;
+}
+
+function dropRunJournalReadSnapshot(target: string): void {
+  readCacheSnapshots.delete(path.resolve(target));
+}
+
+function readCacheEnabled(options: LaneRunJournalAdapterOptions | undefined): boolean {
+  if (options?.readCache === false) {
+    return false;
+  }
+  return process.env['FLEET_RUN_JOURNAL_READ_CACHE'] !== '0';
+}
+
+function retainReadSnapshot(key: string, snapshot: ReadCacheSnapshot): void {
+  readCacheSnapshots.delete(key);
+  readCacheSnapshots.set(key, snapshot);
+  let total = 0;
+  for (const held of readCacheSnapshots.values()) {
+    total += held.bytes;
+  }
+  for (const oldest of readCacheSnapshots.keys()) {
+    if (readCacheSnapshots.size <= READ_CACHE_MAX_ENTRIES && total <= readCacheMaxTotalBytes) {
+      break;
+    }
+    if (oldest === key) {
+      continue;
+    }
+    total -= readCacheSnapshots.get(oldest)?.bytes ?? 0;
+    readCacheSnapshots.delete(oldest);
+  }
+}
+
+function freezeEntries(
+  records: readonly LaneRunJournalEntryRecord[],
+): readonly LaneRunJournalEntryRecord[] {
+  for (const record of records) {
+    Object.freeze(record);
+  }
+  return Object.freeze([...records]);
+}
+
+/** Reads from offset 0 up to `limit` bytes; null when the file holds more than `limit`. */
+async function readUpTo(handle: Awaited<ReturnType<typeof fs.open>>, limit: number): Promise<Buffer | null> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    const chunk = Buffer.alloc(Math.min(1024 * 1024, limit + 1 - total));
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, total);
+    if (bytesRead === 0) {
+      return Buffer.concat(chunks, total);
+    }
+    total += bytesRead;
+    if (total > limit) {
+      return null;
+    }
+    chunks.push(chunk.subarray(0, bytesRead));
+  }
+}
+
 /** A configured file name may not escape the state directory it belongs to. */
 const SAFE_FILE_NAME = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -184,7 +302,11 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       }
       const stamped = copyEntry(decision.entry);
       entries.push(stamped);
-      await writeJsonAtomically(target, entries);
+      try {
+        await writeJsonAtomically(target, entries);
+      } finally {
+        dropRunJournalReadSnapshot(target);
+      }
       return { outcome: 'appended', entry: copyEntry(stamped) };
     });
   }
@@ -298,7 +420,11 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       await writeJsonAtomically(`${target}.fence.json`, next);
     }
     entries.push(stamped);
-    await writeJsonAtomically(target, entries);
+    try {
+      await writeJsonAtomically(target, entries);
+    } finally {
+      dropRunJournalReadSnapshot(target);
+    }
     return { outcome: 'appended', entry: copyEntry(stamped) };
   }
 
@@ -333,7 +459,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
   /** One read of the store for a scan: the in-memory list, or one file read. */
   private async entriesForScan(): Promise<readonly LaneRunJournalEntryRecord[]> {
     const target = this.statePath;
-    return target === null ? this.inMemoryEntries : await this.readEntriesFromDisk(target);
+    return target === null ? this.inMemoryEntries : await this.readEntriesCached(target);
   }
 
   async listForKey(key: string): Promise<readonly LaneRunJournalEntryRecord[]> {
@@ -377,12 +503,119 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
     return path.join(stateDir, name);
   }
 
-  private async readEntriesFromDisk(target: string): Promise<LaneRunJournalEntryRecord[]> {
+  /**
+   * STATUSCOST1b: the scan read. Opens the file without following a symlink, takes the handle's
+   * identity, and serves the retained snapshot when it matches; otherwise reads and validates from
+   * that same handle (sharing one in-flight read per identity). Anything that cannot be cached
+   * safely falls back to the uncached read, which is exactly the previous behaviour.
+   */
+  private async readEntriesCached(target: string): Promise<readonly LaneRunJournalEntryRecord[]> {
+    if (!readCacheEnabled(this.options)) {
+      return this.readEntriesFromDisk(target);
+    }
+    const key = path.resolve(target);
+    const maxFileBytes = this.options?.maxFileBytes ?? READ_CACHE_DEFAULT_MAX_FILE_BYTES;
+    let handle: Awaited<ReturnType<typeof fs.open>>;
+    try {
+      handle = await fs.open(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    } catch {
+      return this.readEntriesFromDisk(target);
+    }
+    try {
+      const stat = await handle.stat({ bigint: true });
+      if (!stat.isFile() || stat.size > BigInt(maxFileBytes)) {
+        return await this.readEntriesFromDisk(target);
+      }
+      const identity = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+      const held = readCacheSnapshots.get(key);
+      if (held !== undefined && held.identity === identity) {
+        readCacheSnapshots.delete(key);
+        readCacheSnapshots.set(key, held);
+        return held.entries;
+      }
+      const readOnly = this.options?.readOnly === true;
+      const shared = readCacheInflight.get(key);
+      if (shared !== undefined && shared.identity === identity && shared.readOnly === readOnly) {
+        return await shared.promise;
+      }
+      const clockMs = (this.options?.nowMs ?? Date.now)();
+      const newestMs = Number((stat.mtimeNs > stat.ctimeNs ? stat.mtimeNs : stat.ctimeNs) / 1_000_000n);
+      const trusted = newestMs <= clockMs && clockMs - newestMs >= READ_CACHE_RACY_WINDOW_MS;
+      const probe: ReadProbe = { bytes: 0, grew: false };
+      const promise = this.readEntriesFromDisk(target, handle, { expectedSize: Number(stat.size), maxBytes: maxFileBytes, probe }).then((records) => {
+        // A writer that grew the file after the stat: the identity no longer describes these bytes.
+        if (!trusted || probe.grew || probe.bytes > maxFileBytes) {
+          return records;
+        }
+        const entries = freezeEntries(records);
+        retainReadSnapshot(key, { identity, bytes: probe.bytes, entries });
+        return entries;
+      });
+      const inflight: ReadCacheInflight = { identity, readOnly, promise };
+      readCacheInflight.set(key, inflight);
+      try {
+        return await promise;
+      } finally {
+        if (readCacheInflight.get(key) === inflight) {
+          readCacheInflight.delete(key);
+        }
+      }
+    } finally {
+      await handle.close();
+    }
+  }
+
+  private async inspectEntries(target: string, buffer: Buffer): Promise<LaneRunJournalEntryRecord[]> {
+    const inspection = inspectVersionedRecordListBytes(buffer, parseVersionedLaneRunJournalStateRecord);
+    if (inspection.status === 'unknown-version') {
+      throw new StateFileUnknownVersionError(target, inspection.recordIndex);
+    }
+    if (inspection.status === 'unreadable') {
+      return await rejectUnreadableStateFile(target, inspection.detail, buffer, this.options?.readOnly === true);
+    }
+    return [...inspection.records];
+  }
+
+  private async readEntriesFromDisk(
+    target: string,
+    handle?: Awaited<ReturnType<typeof fs.open>>,
+    bound?: { readonly expectedSize: number; readonly maxBytes: number; readonly probe: ReadProbe },
+  ): Promise<LaneRunJournalEntryRecord[]> {
     const finishRead = noteStateRead('run-journal');
     try {
       let buffer: Buffer;
       try {
-        buffer = await fs.readFile(target);
+        if (handle === undefined) {
+          buffer = await fs.readFile(target);
+        } else if (bound === undefined) {
+          buffer = await handle.readFile();
+        } else {
+          // At most the stat'd size plus one byte; one byte more means the file grew since the stat.
+          const head = Buffer.alloc(bound.expectedSize + 1);
+          let filled = 0;
+          while (filled < head.length) {
+            const { bytesRead } = await handle.read(head, filled, head.length - filled, filled);
+            if (bytesRead === 0) {
+              break;
+            }
+            filled += bytesRead;
+          }
+          if (filled > bound.expectedSize) {
+            bound.probe.grew = true;
+            // The file grew after the stat: read it again, but never past the per-file bound.
+            const regrown = await readUpTo(handle, bound.maxBytes);
+            if (regrown === null) {
+              throw new StateFileUnreadableReadOnlyError(
+                target,
+                'the file grew past the read bound while it was being read',
+              );
+            }
+            buffer = regrown;
+          } else {
+            buffer = head.subarray(0, filled);
+          }
+          bound.probe.bytes = buffer.length;
+        }
       } catch (error: unknown) {
         if (
           typeof error === 'object' &&
@@ -393,14 +626,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
         }
         throw error;
       }
-      const inspection = inspectVersionedRecordListBytes(buffer, parseVersionedLaneRunJournalStateRecord);
-      if (inspection.status === 'unknown-version') {
-        throw new StateFileUnknownVersionError(target, inspection.recordIndex);
-      }
-      if (inspection.status === 'unreadable') {
-        return rejectUnreadableStateFile(target, inspection.detail, buffer, this.options?.readOnly === true);
-      }
-      return [...inspection.records];
+      return await this.inspectEntries(target, buffer);
     } finally {
       finishRead();
     }

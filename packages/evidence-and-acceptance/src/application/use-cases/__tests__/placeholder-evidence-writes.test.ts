@@ -156,7 +156,7 @@ function sampleFinding(overrides: Partial<ReviewFindingRecord> = {}): ReviewFind
     findingId: 'f-1',
     severity: 'major',
     summary: 'finding summary',
-    filePath: null,
+    filePath: 'packages/x/y.ts',
     line: null,
     state: 'unresolved',
     dispositionReason: null,
