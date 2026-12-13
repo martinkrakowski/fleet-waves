@@ -54,8 +54,10 @@ export async function readRestrictedPathsFile(file: string | undefined): Promise
   try {
     // No link on any path component: the canonical path must equal the written one.
     if (realpathSync(file) !== resolve(file)) return fail('restricted-not-regular');
-  } catch {
-    return fail('restricted-io-error');
+  } catch (error) {
+    // A link loop (or too many links) on the path is a link, not an I/O fault.
+    const code = (error as NodeJS.ErrnoException).code;
+    return fail(code === 'ELOOP' || code === 'EMLINK' ? 'restricted-not-regular' : 'restricted-io-error');
   }
   let handle;
   try {
