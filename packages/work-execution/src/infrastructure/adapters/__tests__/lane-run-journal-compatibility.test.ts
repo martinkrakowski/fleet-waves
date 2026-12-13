@@ -38,6 +38,7 @@ import {
   LANE_RUN_JOURNAL_STORE_VERSION_POLICY,
   LaneRunJournalAdapter,
   parseVersionedLaneRunJournalStateRecord,
+  resetRunJournalReadCache,
 } from '../LaneRunJournalAdapter.adapter.js';
 import {
   ReadOnlyStateStoreError,
@@ -775,4 +776,9 @@ describe('escalation conduct marker', () => {
     expect(readLaneRunJournalEntry({ ...intent(COLLECT_LEGACY), mode: 'commit-pending' }).ok).toBe(false);
     expect(readLaneRunJournalEntry({ ...result(COLLECT_LEGACY, 'completed'), mode: 'commit-pending' }).ok).toBe(false);
   });
+});
+
+// STATUSCOST1b: no retained run-journal parse outlives a test that writes the file directly.
+afterEach(() => {
+  resetRunJournalReadCache();
 });

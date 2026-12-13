@@ -88,13 +88,19 @@ function readGateMeta(jobDir: string): { ok: true; meta: GateMeta } | { ok: fals
 interface GateExit {
   readonly code: number;
   readonly ended: number;
-  readonly mac: string;
+  readonly mac: string | null;
 }
 
 function readGateExit(jobDir: string): { ok: true; exit: GateExit } | { ok: false; missing: boolean } {
   const read = readTextFile(`${jobDir}/exit`);
   if (!read.ok) return { ok: false, missing: read.missing };
   const tokens = read.text.trim().split(/\s+/);
+  if (tokens.length === 2) {
+    const code = parseCount(tokens[0]);
+    const ended = parseCount(tokens[1]);
+    if (code === null || (code !== 126 && code !== 127) || ended === null) return { ok: false, missing: false };
+    return { ok: true, exit: { code, ended, mac: null } };
+  }
   if (tokens.length !== 3) return { ok: false, missing: false };
   const code = parseCount(tokens[0]);
   const ended = parseCount(tokens[1]);
