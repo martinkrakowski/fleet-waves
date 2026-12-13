@@ -207,6 +207,9 @@ describe('CompareScorecardUseCase', () => {
         pullRequests: [{ runId: 'run-1', prNumber: 11, checkRuns: 3, billedMinutes: 7, workflows: [{ workflowName: 'build', checkRuns: 3, billedMinutes: 7 }] }],
         unknownPullRequests: [],
       },
+      byFirstPassModel: [
+        { model: null, runCount: 1, mergedRunCount: 1, stoppedRunCount: 0, firstPassCompletions: 1, fixRounds: 1, reviewFindings: { blocker: 1, major: 0, minor: 2, nit: 0 }, escapedDefects: 1 },
+      ],
     });
     expect(result.after).toEqual({
       runCount: 2,
@@ -227,7 +230,112 @@ describe('CompareScorecardUseCase', () => {
         ] }],
         unknownPullRequests: [],
       },
+      byFirstPassModel: [
+        { model: null, runCount: 2, mergedRunCount: 1, stoppedRunCount: 1, firstPassCompletions: 0, fixRounds: 2, reviewFindings: { blocker: 0, major: 1, minor: 0, nit: 3 }, escapedDefects: 1 },
+      ],
     });
+  });
+
+  it('groups each period by first-pass model, sums groups to the totals, orders named models then the null group, and attributes escaped defects', async () => {
+    const rows = [
+      rowOf({ runId: 'run-1', workOrderId: 'wo-1', prNumber: 11, firstPassModel: 'b/model:2', firstPassCompleted: true, fixRounds: 1, reviewFindings: { blocker: 1, major: 0, minor: 0, nit: 0 } }),
+      rowOf({ runId: 'run-2', workOrderId: 'wo-2', prNumber: null, finalState: 'stopped', firstPassModel: 'a/model:1', firstPassCompleted: false, fixRounds: 2, reviewFindings: { blocker: 0, major: 1, minor: 0, nit: 0 } }),
+      rowOf({ runId: 'run-3', workOrderId: 'wo-3', prNumber: 12, firstPassCompleted: true, reviewFindings: { blocker: 0, major: 0, minor: 0, nit: 0 } }),
+      rowOf({ runId: 'run-4', workOrderId: 'wo-4', prNumber: 13, firstPassModel: 'a/model:1', firstPassCompleted: true, fixRounds: 1, reviewFindings: { blocker: 0, major: 0, minor: 1, nit: 0 } }),
+    ];
+    const scenario: Scenario = {
+      rows,
+      runs: new Map(rows.map((row) => [row.runId, { workOrderId: row.workOrderId, attemptIds: [] }])),
+      workOrders: new Map(rows.map((row, index) => [row.workOrderId, { projectId: 'p1', repository: 'acme/widget', updatedAtIso: index === 0 ? BEFORE_TS : AFTER_TS }])),
+      projects: new Map([['p1', [
+        { id: 'wo-20', projectId: 'p1', repository: 'acme/widget', updatedAtIso: AFTER_TS, supersedesWorkOrderId: 'wo-4' },
+      ]]]),
+      journals: journalsOf(rows),
+    };
+    const result = await compare(depsOf(scenario), { split: SPLIT });
+    if (result.outcome !== 'compared') {
+      throw new Error('expected a compared result');
+    }
+    expect(result.before.byFirstPassModel.map((group) => [group.model, group.runCount])).toEqual([['b/model:2', 1]]);
+    expect(result.after.byFirstPassModel).toEqual([
+      { model: 'a/model:1', runCount: 2, mergedRunCount: 1, stoppedRunCount: 1, firstPassCompletions: 1, fixRounds: 3, reviewFindings: { blocker: 0, major: 1, minor: 1, nit: 0 }, escapedDefects: 1 },
+      { model: null, runCount: 1, mergedRunCount: 1, stoppedRunCount: 0, firstPassCompletions: 1, fixRounds: 0, reviewFindings: { blocker: 0, major: 0, minor: 0, nit: 0 }, escapedDefects: 0 },
+    ]);
+    for (const period of [result.before, result.after]) {
+      expect(period.byFirstPassModel.reduce((sum, group) => sum + group.runCount, 0)).toBe(period.runCount);
+      expect(period.byFirstPassModel.reduce((sum, group) => sum + group.fixRounds, 0)).toBe(period.fixRounds);
+      expect(period.byFirstPassModel.reduce((sum, group) => sum + group.escapedDefects, 0)).toBe(period.escapedDefects);
+    }
+  });
+
+  it('puts a row with an invalid or secret-shaped firstPassModel in the null group without echoing the value', async () => {
+    const secretShaped = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';
+    const rows = [
+      rowOf({ runId: 'run-2', workOrderId: 'wo-2', prNumber: 12, firstPassModel: 'has space' }),
+      rowOf({ runId: 'run-3', workOrderId: 'wo-3', prNumber: 13, firstPassModel: secretShaped }),
+    ];
+    const scenario: Scenario = {
+      rows,
+      runs: new Map(rows.map((row) => [row.runId, { workOrderId: row.workOrderId, attemptIds: [] }])),
+      workOrders: new Map(rows.map((row) => [row.workOrderId, { projectId: 'p1', repository: 'acme/widget', updatedAtIso: AFTER_TS }])),
+      projects: new Map(),
+      journals: journalsOf(rows),
+    };
+    const result = await compare(depsOf(scenario), { split: SPLIT });
+    if (result.outcome !== 'compared') {
+      throw new Error('expected a compared result');
+    }
+    expect(result.after.byFirstPassModel.map((group) => [group.model, group.runCount])).toEqual([[null, 2]]);
+    expect(JSON.stringify(result)).not.toContain(secretShaped);
+    expect(JSON.stringify(result)).not.toContain('has space');
+  });
+
+  it('reads firstPassModel only as an own property, ignoring one inherited from Object.prototype', async () => {
+    const rows = [rowOf({ runId: 'run-2', workOrderId: 'wo-2', prNumber: 12 })];
+    const scenario: Scenario = {
+      rows,
+      runs: new Map([['run-2', { workOrderId: 'wo-2', attemptIds: [] }]]),
+      workOrders: new Map([['wo-2', { projectId: 'p1', repository: 'acme/widget', updatedAtIso: AFTER_TS }]]),
+      projects: new Map(),
+      journals: journalsOf(rows),
+    };
+    Object.defineProperty(Object.prototype, 'firstPassModel', { value: 'inherited/model', configurable: true, writable: true, enumerable: false });
+    try {
+      const result = await compare(depsOf(scenario), { split: SPLIT });
+      if (result.outcome !== 'compared') {
+        throw new Error('expected a compared result');
+      }
+      expect(result.after.byFirstPassModel.map((group) => group.model)).toEqual([null]);
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).firstPassModel;
+    }
+  });
+
+  it('ignores an own accessor firstPassModel without invoking it and puts the row in the null group', async () => {
+    let invoked = false;
+    const row = rowOf({ runId: 'run-2', workOrderId: 'wo-2', prNumber: 12 }) as unknown as Record<string, unknown>;
+    Object.defineProperty(row, 'firstPassModel', {
+      enumerable: true,
+      configurable: true,
+      get: () => {
+        invoked = true;
+        return 'accessor/model';
+      },
+    });
+    const rows = [row as never];
+    const scenario: Scenario = {
+      rows,
+      runs: new Map([['run-2', { workOrderId: 'wo-2', attemptIds: [] }]]),
+      workOrders: new Map([['wo-2', { projectId: 'p1', repository: 'acme/widget', updatedAtIso: AFTER_TS }]]),
+      projects: new Map(),
+      journals: journalsOf(rows),
+    };
+    const result = await compare(depsOf(scenario), { split: SPLIT });
+    if (result.outcome !== 'compared') {
+      throw new Error('expected a compared result');
+    }
+    expect(result.after.byFirstPassModel.map((group) => group.model)).toEqual([null]);
+    expect(invoked).toBe(false);
   });
 
   it('accepts YYYY-MM-DD boundaries, excludes rows outside [from, to], and normalizes the day to UTC start and end', async () => {
@@ -288,6 +396,7 @@ describe('CompareScorecardUseCase', () => {
         runCount: 0, mergedRunCount: 0, stoppedRunCount: 0, firstPassCompletions: 0, fixRounds: 0,
         reviewFindings: { blocker: 0, major: 0, minor: 0, nit: 0 }, escapedDefects: 0,
         ciCost: { knownPullRequestCount: 0, unknownPullRequestCount: 0, totalCheckRuns: 0, totalBilledMinutes: 0, pullRequests: [], unknownPullRequests: [] },
+        byFirstPassModel: [],
       },
       after: absent.outcome === 'compared' ? absent.after : null,
       unknownRowCount: 0,
@@ -723,6 +832,29 @@ describe('CompareScorecardUseCase', () => {
       expect(result.after.fixRounds).toBe(Number.MAX_SAFE_INTEGER);
       expect(result.after.reviewFindings.blocker).toBe(1);
       expect(result.unknownRows).toEqual([{ kind: 'row', runId: 'run-3', reason: 'stores-unreadable' }]);
+    });
+
+    it('creates no model group and counts no escaped defect for a row rejected by the overflow guard', async () => {
+      const rows = [
+        rowOf({ runId: 'run-2', workOrderId: 'wo-2', prNumber: 12, firstPassModel: 'a/model:1', fixRounds: Number.MAX_SAFE_INTEGER }),
+        rowOf({ runId: 'run-3', workOrderId: 'wo-3', prNumber: 13, firstPassModel: 'z/model:9', fixRounds: Number.MAX_SAFE_INTEGER }),
+      ];
+      const scenario: Scenario = {
+        rows,
+        runs: new Map(rows.map((row) => [row.runId, { workOrderId: row.workOrderId, attemptIds: [] }])),
+        workOrders: new Map(rows.map((row) => [row.workOrderId, { projectId: 'p1', repository: 'acme/widget', updatedAtIso: AFTER_TS }])),
+        projects: new Map([['p1', [
+          { id: 'wo-20', projectId: 'p1', repository: 'acme/widget', updatedAtIso: AFTER_TS, supersedesWorkOrderId: 'wo-3' },
+        ]]]),
+        journals: journalsOf(rows),
+      };
+      const result = await compare(depsOf(scenario), { split: SPLIT });
+      if (result.outcome !== 'compared' || result.scorecardAbsent) {
+        throw new Error('expected a compared result');
+      }
+      expect(result.unknownRows).toEqual([{ kind: 'row', runId: 'run-3', reason: 'stores-unreadable' }]);
+      expect(result.after.escapedDefects).toBe(0);
+      expect(result.after.byFirstPassModel.map((group) => [group.model, group.runCount, group.escapedDefects])).toEqual([['a/model:1', 1, 0]]);
     });
   });
 });

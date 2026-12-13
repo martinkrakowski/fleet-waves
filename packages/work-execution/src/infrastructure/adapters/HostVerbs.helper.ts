@@ -26,7 +26,7 @@ export type HostdMode = 'shadow' | 'on';
 
 export interface HostVerbs {
   readonly mode: HostdMode;
-  verb(name: VerbName, args: JsonObject): Promise<HostVerbResult>;
+  verb(name: VerbName, args: JsonObject, epoch?: number): Promise<HostVerbResult>;
   close(): Promise<void>;
 }
 

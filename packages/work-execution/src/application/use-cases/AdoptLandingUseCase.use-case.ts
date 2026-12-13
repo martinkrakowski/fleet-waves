@@ -18,8 +18,10 @@ import {
   parseAdoptLandingRequest,
   readCarryAnswer,
   readMetaAnswer,
+  readPutAnswer,
   readReceiptAnswer,
   readRestrictedList,
+  readStoreReadAnswer,
   type ParsedAdoptLandingRequest,
   type ReceiptFacts,
 } from './adopt-landing-facts.js';
@@ -88,7 +90,7 @@ export class AdoptLandingUseCase implements AdoptLandingPort {
     reviewed: { readonly baseBranch: string; readonly reviewedHeadOid: string; readonly reviewedPaths: readonly string[] },
     receipt: ReceiptFacts | null,
   ): Promise<AdoptLandingResult> {
-    const stored = receipt?.receipt ?? null;
+    const stored = receipt !== null && (parsed.tier === 2 || receipt.headLinePresent) ? receipt.receipt : null;
     const draft = {
       schemaVersion: LAND_ADOPTION_SCHEMA_VERSION,
       repositoryDigest: parsed.repositoryDigest,
@@ -110,10 +112,15 @@ export class AdoptLandingUseCase implements AdoptLandingPort {
     if (!read.ok) return refused('invalid-record');
     let put;
     try {
-      put = await this.deps.repository.put({ record: read.record, deadlineIso: parsed.deadlineIso });
+      put = readPutAnswer(
+        await this.deps.repository.put({ record: read.record, deadlineIso: parsed.deadlineIso }),
+        this.deps.isProxy,
+        { repositoryDigest: parsed.repositoryDigest, pullRequest: parsed.pullRequest },
+      );
     } catch {
       return refused('unreadable');
     }
+    if (put === null) return refused('unreadable');
     if (put.outcome === 'saved') return { outcome: 'saved', record: put.record, wrote: true };
     if (put.outcome === 'exists') return { outcome: 'exists', record: put.record, wrote: false };
     return refused(put.reason);
@@ -122,9 +129,9 @@ export class AdoptLandingUseCase implements AdoptLandingPort {
   /** `true` stored, `false` missing, `'unknown'` for anything unreadable: never `false` on a doubt. */
   private async storedState(key: LandAdoptionKey, deadlineIso: string): Promise<boolean | 'unknown'> {
     try {
-      const read = await this.deps.repository.read(key, { deadlineIso });
-      if (read.status === 'ok') return true;
-      return read.status === 'missing' ? false : 'unknown';
+      const read = readStoreReadAnswer(await this.deps.repository.read(key, { deadlineIso }), this.deps.isProxy);
+      if (read === 'ok') return true;
+      return read === 'missing' ? false : 'unknown';
     } catch {
       return 'unknown';
     }

@@ -2,10 +2,12 @@
 // the export wiring — no-ops unless policy, salt, endpoint and token file
 // configure it (plan §3.3, §3.5, §3.9). The reads are its own instances, never
 // the evidence context's; the export writes only its own disposition store.
-import { createHmac } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
+import { types } from 'node:util';
 import { createRequire } from 'node:module';
 
 import {
+  type ApiReviewTelemetryEvent,
   EvidenceAssessmentRepositoryAdapter,
   InspectAcceptanceEvidenceUseCase,
 } from '@fleet/evidence-and-acceptance';
@@ -13,6 +15,7 @@ import {
   AcceptanceReceiptReadAdapter,
   AttemptRepositoryAdapter,
   ExportRunTelemetryUseCase,
+  apiReviewSpan,
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   NoopRunTelemetryAdapter,
@@ -43,7 +46,20 @@ export interface ComposeTelemetryOptions {
    * `FLEET_TELEMETRY_TOKEN_FILE` (plan §3.9); neither is ever logged.
    */
   readonly env: Readonly<Record<string, string | undefined>>;
+  /** The span sender (tests only); production builds the OTLP adapter from the policy and environment. */
+  readonly telemetryPort?: RunTelemetryPort;
 }
+
+/**
+ * What became of one api review span, as a closed word: `sent` (the port took
+ * it), `skipped` (no usable salt, telemetry off, or the span stayed pending), `refused` (the span
+ * could not be built from the event, or the port refused it) or `failed` (the
+ * port threw, rejected or did not answer in time). Never an error text.
+ */
+export type ApiReviewSpanDelivery = 'sent' | 'skipped' | 'refused' | 'failed';
+
+/** An api review span waits this long for the port; delivery is best-effort. */
+const API_REVIEW_SPAN_SEND_MS = 2000;
 
 /** The resolved policy without its salt: what the runtime may expose (the salt never leaves the composer). */
 export type TelemetryPolicyView = Omit<ResolvedTelemetryPolicy, 'salt'>;
@@ -388,7 +404,7 @@ export async function computeCanaryValues(
   return [...values].sort(compareCodeUnits);
 }
 
-export function composeTelemetry({ stateDir, policy, env }: ComposeTelemetryOptions) {
+export function composeTelemetry({ stateDir, policy, env, telemetryPort: injectedPort }: ComposeTelemetryOptions) {
   const repository = new EvidenceAssessmentRepositoryAdapter({ stateDir, readOnly: true });
   const inspector = new InspectAcceptanceEvidenceUseCase({ repo: repository });
   const acceptanceReceiptRead = new AcceptanceReceiptReadAdapter({ inspector });
@@ -428,6 +444,9 @@ export function composeTelemetry({ stateDir, policy, env }: ComposeTelemetryOpti
     configured = 'disabled';
   } else if (salt === null) {
     configured = saltSet ? 'salt-invalid' : 'no-salt';
+  } else if (injectedPort !== undefined) {
+    telemetryPort = injectedPort;
+    configured = 'configured';
   } else if (typeof endpoint !== 'string' || endpoint.trim() === '') {
     configured = 'no-endpoint';
   } else if (typeof tokenFile !== 'string' || tokenFile.trim() === '') {
@@ -495,8 +514,74 @@ export function composeTelemetry({ stateDir, policy, env }: ComposeTelemetryOpti
   const canaryValues = (selection: ExportRunTelemetrySelection, nowIso: string): Promise<readonly string[]> =>
     computeCanaryValues({ attempts: attemptRepo, runs: runRepo, workOrders: workOrderRepo, journal }, selection, nowIso);
 
+  /**
+   * Records one api review call as a closed `review` span. Delivery is
+   * best-effort: the command line force-exits a bounded command shortly after
+   * it finishes, so a span still in flight then is lost. Never throws, never
+   * rejects, and the review never waits on it beyond the transport's own
+   * fire-and-forget hand-off. Spans go to the attempt trace (no run id).
+   */
+  const recordApiReviewSpan = async (event: ApiReviewTelemetryEvent): Promise<ApiReviewSpanDelivery> => {
+    try {
+      if (hmac === null || !policy.enabled) {
+        return 'skipped';
+      }
+      const span = apiReviewSpan(
+        hmac,
+        {
+          callId: randomBytes(16).toString('hex'),
+          attemptId: event.attemptId,
+          runId: null,
+          model: event.model,
+          provider: null,
+          outcome: event.outcome,
+          kind: event.kind ?? null,
+          result: event.result ?? null,
+          inputTokens: event.inputTokens ?? null,
+          outputTokens: event.outputTokens ?? null,
+          wallSeconds: event.wallSeconds,
+          nowIso: event.nowIso,
+        },
+        types.isProxy,
+      );
+      if (span === null) {
+        return 'refused';
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<'timeout'>((resolve) => {
+        timer = setTimeout(() => resolve('timeout'), API_REVIEW_SPAN_SEND_MS);
+        timer.unref();
+      });
+      try {
+        const sent = await Promise.race([
+          telemetryPort.send([span], { atMs: Date.now() + API_REVIEW_SPAN_SEND_MS }),
+          timeout,
+        ]);
+        if (sent === 'timeout') {
+          return 'failed';
+        }
+        if (sent.errorKind !== null) {
+          // A network, timeout or other send error: the port tried and failed.
+          return 'failed';
+        }
+        if (sent.dispositions.some((d) => d.disposition.state === 'rejected')) {
+          return 'refused';
+        }
+        // Only an exported span counts as sent; pending (no endpoint, no-op port) is not delivery.
+        return sent.dispositions.length > 0 && sent.dispositions.every((d) => d.disposition.state === 'exported')
+          ? 'sent'
+          : 'skipped';
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      return 'failed';
+    }
+  };
+
   return {
     telemetry: {
+      recordApiReviewSpan,
       acceptanceReceiptRead,
       dispositions,
       exportTelemetry,

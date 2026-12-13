@@ -16,6 +16,7 @@
   "dependencies": {
     "@fleet/brief-knowledge": "workspace:*",
     "@fleet/evidence-and-acceptance": "workspace:*",
+    "@fleet/hostd-protocol": "workspace:*",
     "@fleet/installation": "workspace:*",
     "@fleet/onboarding": "workspace:*",
     "@fleet/operator-coordination": "workspace:*",
@@ -26,6 +27,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.0.0",
+    "@fleet/hostd": "workspace:*",
     "@types/node": "^22.0.0",
     "eslint": "^9.0.0",
     "typescript": "^5.5.4",

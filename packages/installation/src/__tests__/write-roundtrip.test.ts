@@ -218,6 +218,7 @@ const fullV2File = {
           'stale-stop': true,
           'stale-attention': true,
           'merged-worktree': true,
+          'park-release': true,
           'orphan-session': true,
         },
         worktrees: { retentionHours: 48, maxRemovalsPerPass: 20, passBudgetSeconds: 300, gateJobRetentionDays: 7 },

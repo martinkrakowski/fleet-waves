@@ -13,12 +13,15 @@ import {
   LAND_ADOPTION_MAX_OWNER_OK,
   LAND_ADOPTION_MAX_PATHS,
   LAND_OWNER_OK_FLAGS,
+  readLandAdoption,
+  type LandAdoptionRecord,
   type LandOwnerOk,
   type LandOwnerOkFlag,
   type LandTier,
 } from '../../domain/land-adoption.js';
-import { readBoundedDenseArray, readExactPlainRecord } from '../../domain/plain-record-reads.js';
+import { isCalendarDateTime, readBoundedDenseArray, readExactPlainRecord } from '../../domain/plain-record-reads.js';
 import { ADOPT_LANDING_MODES, type AdoptLandingMode } from '../ports/in/AdoptLandingPort.in-port.js';
+import type { LandAdoptionWriteRefusalReason } from '../ports/out/LandAdoptionRepositoryPort.out-port.js';
 import type { LandCarryState } from '../ports/out/LandCarryVerdictPort.out-port.js';
 
 const MAX_TEXT = 256;
@@ -60,6 +63,12 @@ function isText(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_TEXT;
 }
 
+/** The domain's own rule for stored times: `Z` form, a real calendar time. */
+function isZIso(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= MAX_TEXT &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(value) && isCalendarDateTime(value);
+}
+
 function strings(value: unknown, cap: number, maxChars: number): readonly string[] | null {
   const read = readBoundedDenseArray(value, cap);
   if (read === null) return null;
@@ -76,7 +85,7 @@ function ownerOkList(value: unknown): readonly LandOwnerOk[] | null {
   for (const entry of read.array) {
     const item = readExactPlainRecord(entry, OWNER_OK_KEYS);
     if (item === null || typeof item.flag !== 'string' || !(LAND_OWNER_OK_FLAGS as readonly string[]).includes(item.flag) ||
-      !isText(item.reference) || typeof item.dateIso !== 'string') {
+      !isText(item.reference) || !isZIso(item.dateIso)) {
       return null;
     }
     out.push({ flag: item.flag as LandOwnerOkFlag, reference: item.reference, dateIso: item.dateIso });
@@ -170,4 +179,48 @@ export function readReceiptAnswer(raw: unknown, isProxy: IsProxy): ReceiptFacts 
 /** The restricted roots as a bounded list of strings, or null. */
 export function readRestrictedList(raw: unknown, isProxy: IsProxy, cap: number): readonly string[] | null {
   return strings(plain(raw, isProxy), cap, MAX_PATH_CHARS);
+}
+
+const WRITE_REFUSALS: readonly LandAdoptionWriteRefusalReason[] = [
+  'invalid-request', 'invalid-record', 'record-too-large', 'unknown-version', 'unreadable', 'read-only',
+  'lock-timeout', 'deadline-exceeded', 'live-not-permitted',
+];
+
+/** What the adoption store said about one key: a validated stored record, `missing`, or `other` (anything unreadable). Null is off-contract. */
+export type StoreReadFact = 'ok' | 'missing' | 'other';
+
+export function readStoreReadAnswer(raw: unknown, isProxy: IsProxy): StoreReadFact | null {
+  const snapshot = plain(raw, isProxy);
+  const status = snapshot !== null && typeof snapshot === 'object' ? (snapshot as Record<string, unknown>).status : undefined;
+  if (status === 'missing' || status === 'unknown-version' || status === 'unreadable') {
+    return readExactPlainRecord(snapshot, ['status']) === null ? null : status === 'missing' ? 'missing' : 'other';
+  }
+  if (status !== 'ok') return null;
+  const exact = readExactPlainRecord(snapshot, ['status', 'record']);
+  return exact !== null && readLandAdoption(exact.record, isProxy).ok ? 'ok' : null;
+}
+
+export type PutFact =
+  | { readonly outcome: 'saved'; readonly record: LandAdoptionRecord }
+  | { readonly outcome: 'exists'; readonly record: LandAdoptionRecord }
+  | { readonly outcome: 'refused'; readonly reason: LandAdoptionWriteRefusalReason };
+
+/** The store's answer to a put, copied and validated: a record must read cleanly and carry the requested key. */
+export function readPutAnswer(raw: unknown, isProxy: IsProxy, key: { readonly repositoryDigest: string; readonly pullRequest: number }): PutFact | null {
+  const snapshot = plain(raw, isProxy);
+  const outcome = snapshot !== null && typeof snapshot === 'object' ? (snapshot as Record<string, unknown>).outcome : undefined;
+  if (outcome === 'refused') {
+    const exact = readExactPlainRecord(snapshot, ['outcome', 'reason']);
+    const reason = exact === null ? null : exact.reason;
+    return typeof reason === 'string' && (WRITE_REFUSALS as readonly string[]).includes(reason)
+      ? { outcome: 'refused', reason: reason as LandAdoptionWriteRefusalReason }
+      : null;
+  }
+  if (outcome !== 'saved' && outcome !== 'exists') return null;
+  const exact = readExactPlainRecord(snapshot, ['outcome', 'record']);
+  const read = exact === null ? null : readLandAdoption(exact.record, isProxy);
+  if (read === null || !read.ok || read.record.repositoryDigest !== key.repositoryDigest || read.record.pullRequest !== key.pullRequest) {
+    return null;
+  }
+  return outcome === 'saved' ? { outcome: 'saved', record: read.record } : { outcome: 'exists', record: read.record };
 }

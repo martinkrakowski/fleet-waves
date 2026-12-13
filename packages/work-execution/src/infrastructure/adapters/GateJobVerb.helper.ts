@@ -8,8 +8,10 @@ import {
   GATE_JOB_REF_PATTERN,
   decodeGateListResult,
   decodeGatePollResult,
+  decodeGateStartResult,
   type GatePollResult,
   type HostdErrorCode,
+  type JsonObject,
 } from '@fleet/hostd-protocol';
 
 import type { HostVerbs } from './HostVerbs.helper.js';
@@ -28,8 +30,11 @@ export type GatePollVerbOutcome =
   | { readonly kind: 'refusal'; readonly code: HostdErrorCode }
   | { readonly kind: 'transport'; readonly reason: string };
 
+/** The outcome of a `gate.start` call: the same three kinds as a poll. */
+export type GateStartVerbOutcome = GatePollVerbOutcome;
+
 export type GateListVerbOutcome =
-  | { readonly kind: 'ok'; readonly jobs: readonly GateVerbListing[] }
+  | { readonly kind: 'ok'; readonly jobs: readonly GateVerbListing[]; readonly skipped: number }
   | { readonly kind: 'refusal'; readonly code: HostdErrorCode }
   | { readonly kind: 'transport'; readonly reason: string };
 
@@ -62,6 +67,33 @@ export async function pollGateJobOverVerb(verbs: HostVerbs, jobRef: string): Pro
   }
 }
 
+/**
+ * The write verb that starts one detached gate job. It carries the driver fence as the request epoch and is
+ * called exactly once: a write is never retried here, and a lost answer is a transport outcome.
+ */
+export async function startGateJobOverVerb(
+  verbs: HostVerbs,
+  args: JsonObject,
+  epoch: number,
+): Promise<GateStartVerbOutcome> {
+  try {
+    const answer = await verbs.verb('gate.start', args, epoch);
+    if (answer.ok) {
+      const decoded = decodeGateStartResult(answer.result);
+      if (!decoded.ok) return transport('malformed gate.start result');
+      const { start, deadline, ended } = decoded.value;
+      if ([start, deadline, ended].some((n) => n !== null && n >= MAX_EPOCH_SECONDS)) {
+        return transport('implausible gate.start timestamp');
+      }
+      return { kind: 'ok', result: decoded.value };
+    }
+    if (answer.kind === 'refusal') return { kind: 'refusal', code: answer.code };
+    return transport(answer.reason);
+  } catch {
+    return transport('gate.start call failed');
+  }
+}
+
 export async function listGateJobsOverVerb(
   verbs: HostVerbs,
   prefixes: readonly string[],
@@ -71,6 +103,7 @@ export async function listGateJobsOverVerb(
     if (answer.ok) {
       const decoded = decodeGateListResult(answer.result);
       if (!decoded.ok) return transport('malformed gate.list result');
+      if (decoded.value.truncated) return transport('gate.list result is truncated');
       const entries = decoded.value.entries;
       if (entries.length >= LIST_TRUNCATION_BOUND) return transport('gate.list result may be truncated');
       const jobs: GateVerbListing[] = [];
@@ -91,7 +124,7 @@ export async function listGateJobsOverVerb(
           runId: entry.runId,
         });
       }
-      return { kind: 'ok', jobs };
+      return { kind: 'ok', jobs, skipped: decoded.value.skipped };
     }
     if (answer.kind === 'refusal') return { kind: 'refusal', code: answer.code };
     return transport(answer.reason);

@@ -1879,7 +1879,7 @@ describe('admission blockers in start and run output (AB-CB10)', () => {
   const waiting = (blockedBy?: unknown): AdvanceLaneRunResult =>
     ({ outcome: 'waiting', reason: 'admission', ...(blockedBy === undefined ? {} : { blockedBy }) }) as AdvanceLaneRunResult;
 
-  it('IDs and first path printed: start names blockers and the first overlapping path on stderr, stdout stays exact', async () => {
+  it('IDs and a closed path code printed: start names blockers and the first overlap code on stderr, never the raw path', async () => {
     const blockedBy = {
       runIds: [RUN_A],
       attemptIds: [ATT_A],
@@ -1887,18 +1887,73 @@ describe('admission blockers in start and run output (AB-CB10)', () => {
     };
     const result = await startWith(blockedBy);
     expect(result.code).toBe(1);
-    expect(parseDocument(result.stdout)).toEqual({ outcome: 'no-capacity', blockedBy });
-    expect(result.stderr.join('')).toContain(`conductor start: blocked by 1 run(s) and 1 reservation(s): ${RUN_A} (packages/a/src), ${ATT_A}\n`);
-    expect(result.stderr.join('')).not.toContain('packages/b/src');
+    expect(parseDocument(result.stdout)).toEqual({
+      outcome: 'no-capacity',
+      blockedBy: { ...blockedBy, overlaps: blockedBy.overlaps.map((overlap) => ({ ...overlap, path: 'path-overlap' })) },
+    });
+    expect(result.stderr.join('')).toContain(`conductor start: blocked by 1 run(s) and 1 reservation(s): ${RUN_A} (path-overlap), ${ATT_A}\n`);
+    expect(result.stderr.join('')).not.toContain('packages/');
+    expect(result.stdout.join('')).not.toContain('packages/');
   });
 
-  it('IDs and first path printed: run logs the waiting admission step and carries blockedBy on stdout', async () => {
+  it('start emits the closed reason and pending dependency ids on stdout for a dependency-pending refusal', async () => {
+    const dir = tempStateDir();
+    const briefPath = writeBriefRequest(dir, briefFixture());
+    const fake = makeFakeDriver({
+      enabled: true,
+      startResult: {
+        outcome: 'no-capacity',
+        reason: 'dependency-pending',
+        blockedBy: { runIds: [], attemptIds: [], pendingDependencies: ['wo-prereq-1'] },
+      } as StartLaneRunResult,
+    });
+    const result = await runConductor(runtimeOf(dir), ['start', '--brief-request', briefPath, '--tier', '2'], {
+      stateDir: dir,
+      buildDriver: () => fake.driver,
+    });
+    expect(result.code).toBe(1);
+    expect(parseDocument(result.stdout)).toEqual({
+      outcome: 'no-capacity',
+      reason: 'dependency-pending',
+      blockedBy: { runIds: [], attemptIds: [], pendingDependencies: ['wo-prereq-1'] },
+    });
+    expect(result.stderr.join('')).toContain('pending dependencies: wo-prereq-1');
+  });
+
+  it('start omits an unrecognised, non-string or accessor admission reason', async () => {
+    for (const reason of ['bogus', 7, null, {}]) {
+      const dir = tempStateDir();
+      const briefPath = writeBriefRequest(dir, briefFixture());
+      const fake = makeFakeDriver({ enabled: true, startResult: { outcome: 'no-capacity', reason } as unknown as StartLaneRunResult });
+      const result = await runConductor(runtimeOf(dir), ['start', '--brief-request', briefPath, '--tier', '2'], {
+        stateDir: dir,
+        buildDriver: () => fake.driver,
+      });
+      expect(parseDocument(result.stdout), String(reason)).toEqual({ outcome: 'no-capacity' });
+    }
+    const dir = tempStateDir();
+    const briefPath = writeBriefRequest(dir, briefFixture());
+    const accessor: Record<string, unknown> = { outcome: 'no-capacity' };
+    Object.defineProperty(accessor, 'reason', { enumerable: true, get: () => 'dependency-pending' });
+    const fake = makeFakeDriver({ enabled: true, startResult: accessor as unknown as StartLaneRunResult });
+    const result = await runConductor(runtimeOf(dir), ['start', '--brief-request', briefPath, '--tier', '2'], {
+      stateDir: dir,
+      buildDriver: () => fake.driver,
+    });
+    expect(parseDocument(result.stdout)).toEqual({ outcome: 'no-capacity' });
+  });
+
+  it('IDs and a closed path code printed: run logs the waiting admission step and carries sanitized blockedBy on stdout', async () => {
     const blockedBy = { runIds: [RUN_A], attemptIds: [], overlaps: [{ kind: 'run', id: RUN_A, path: 'packages/a/src' }] };
     const result = await runWith(waiting(blockedBy));
     expect(result.code).toBe(0);
     const line = parseDocument(result.stdout) as { runs: Array<{ steps: unknown[] }> };
-    expect(line.runs[0].steps[0]).toEqual({ outcome: 'waiting', reason: 'admission', blockedBy });
-    expect(result.stderr.join('')).toContain(`conductor run: ${RUN_ID} blocked by 1 run(s) and 0 reservation(s): ${RUN_A} (packages/a/src)`);
+    expect(line.runs[0].steps[0]).toEqual({
+      outcome: 'waiting',
+      reason: 'admission',
+      blockedBy: { ...blockedBy, overlaps: [{ kind: 'run', id: RUN_A, path: 'path-overlap' }] },
+    });
+    expect(result.stderr.join('')).toContain(`conductor run: ${RUN_ID} blocked by 1 run(s) and 0 reservation(s): ${RUN_A} (path-overlap)`);
   });
 
   it('waiting admission without blockedBy logs nothing and completes pass', async () => {
@@ -1984,7 +2039,7 @@ describe('admission blockers in start and run output (AB-CB10)', () => {
     expect(formatAdmissionNoCapacityLog(null)).toBeNull();
     expect(sanitizeAdmissionBlockersForOutput(null)).toBeUndefined();
     expect(formatAdmissionNoCapacityLog({ runIds: [RUN_A], attemptIds: [], overlaps: [null, 3, [], { kind: 'run', id: RUN_A, path: 'p/x' }] })).toBe(
-      `blocked by 1 run(s) and 0 reservation(s): ${RUN_A} (p/x)`,
+      `blocked by 1 run(s) and 0 reservation(s): ${RUN_A} (path-overlap)`,
     );
   });
 
@@ -2040,13 +2095,15 @@ describe('admission blockers in start and run output (AB-CB10)', () => {
     expect(started.stderr.join('')).toContain('[REDACTED]');
     expect(parseDocument(started.stdout)).toEqual({
       outcome: 'no-capacity',
-      blockedBy: { runIds: ['[REDACTED]'], attemptIds: [ATT_A], unreadable: ['[REDACTED]'], overlaps: [{ kind: 'attempt', id: ATT_A, path: '[REDACTED]' }] },
+      blockedBy: { runIds: ['[REDACTED]'], attemptIds: [ATT_A], unreadable: ['[REDACTED]'], overlaps: [{ kind: 'attempt', id: ATT_A, path: 'path-overlap' }] },
     });
   });
 
-  it('ordinary words that merely contain credential prefixes are not redacted', () => {
+  it('ordinary paths are never echoed: the log line names the closed code instead', () => {
     const path = 'packages/task-queue-handlers/src';
-    expect(formatAdmissionNoCapacityLog({ runIds: ['run-1'], attemptIds: [], overlaps: [{ kind: 'run', id: 'run-1', path }] })).toContain(path);
+    const line = formatAdmissionNoCapacityLog({ runIds: ['run-1'], attemptIds: [], overlaps: [{ kind: 'run', id: 'run-1', path }] });
+    expect(line).toContain('run-1 (path-overlap)');
+    expect(line).not.toContain(path);
   });
 
   it('ANSI escape sequences and control characters are stripped from stderr log', async () => {
@@ -2082,7 +2139,8 @@ describe('admission blockers in start and run output (AB-CB10)', () => {
     expect(line).toContain(`${'x'.repeat(117)}...`);
     const mid = 'z'.repeat(500);
     const midLine = formatAdmissionNoCapacityLog({ runIds: ['r'], attemptIds: [], overlaps: [{ kind: 'run', id: 'r', path: mid }] });
-    expect(midLine).toContain(`(${'z'.repeat(237)}...)`);
+    expect(midLine).toContain('r (path-overlap)');
+    expect(midLine).not.toContain('zzz');
     expect(sanitizeAdmissionBlockersForOutput({ runIds: [big], attemptIds: [] })?.runIds[0]).toHaveLength(4096);
   });
 });
