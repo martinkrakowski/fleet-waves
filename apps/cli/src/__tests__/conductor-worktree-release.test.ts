@@ -142,11 +142,16 @@ describe('conductor worktrees release (GCPARK1d)', () => {
     const stateDir = tempStateDir();
     const live = stubbed(stateDir, completed());
     await run(live.runtime, ['release', '--yes'], stateDir);
-    expect(live.spy.mock.calls[0]![0]).toMatchObject({ dryRun: false, maxReleases: 1 });
-    expect(live.spy.mock.calls[0]![0]).not.toHaveProperty('deadlineAtMs');
+    const before = Date.now();
+    const liveRequest = live.spy.mock.calls[0]![0] as { dryRun: boolean; maxReleases: number; maxExamined: number; deadlineAtMs: number };
+    expect(liveRequest).toMatchObject({ dryRun: false, maxReleases: 1, maxExamined: 16 });
+    // No run is examined after the lease end minus one run's worst case (55 min lease, 50 min run): about 5 minutes.
+    expect(liveRequest.deadlineAtMs).toBeGreaterThan(before + 4 * 60_000);
+    expect(liveRequest.deadlineAtMs).toBeLessThanOrEqual(Date.now() + 5 * 60_000);
     const dry = stubbed(stateDir, completed());
     await run(dry.runtime, ['release'], stateDir);
     expect(dry.spy.mock.calls[0]![0]).not.toHaveProperty('maxReleases');
+    expect(dry.spy.mock.calls[0]![0]).not.toHaveProperty('deadlineAtMs');
   });
 
   it('on SIGINT or SIGTERM asks the use case to stop, holds the lease while it is still running, and frees it only after it settles', async () => {
