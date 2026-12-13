@@ -229,7 +229,7 @@ describe('gate.start over the verb', () => {
   });
 
   it('an implausible timestamp is unreachable', async () => {
-    for (const over of [{ start: 1e12 }, { deadline: 1e12 }]) {
+    for (const over of [{ start: 1e12 }, { deadline: 1e12 }, { state: 'FINISHED', code: 0, ended: 1e12, mac: 'f'.repeat(64) }]) {
       const s = setup('on', answer(over));
       const result = await s.jobs.poll(s.request());
       expect(result).toMatchObject({ state: 'unreachable' });
