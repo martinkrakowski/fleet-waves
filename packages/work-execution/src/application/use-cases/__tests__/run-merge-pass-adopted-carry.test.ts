@@ -58,6 +58,7 @@ interface Spies { writes: number; notifies: number; evidenceCalls: number }
 
 function harness(options: { readonly runId?: string | null; readonly landAdoption?: 'off' | 'shadow' | 'live'; readonly refuse?: boolean; readonly clean?: boolean; readonly shadow?: boolean; readonly enqueuedAtIso?: string }) {
   const spies: Spies = { writes: 0, notifies: 0, evidenceCalls: 0 };
+  let enqueuedAtIso = options.enqueuedAtIso;
   const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   let ulid = 0;
   const record = {
@@ -67,7 +68,7 @@ function harness(options: { readonly runId?: string | null; readonly landAdoptio
   };
   const deps = {
     isProxy: types.isProxy,
-    queue: { async listMergeEntries() { return [{ ...entry, runId: options.runId ?? null, ...(options.enqueuedAtIso === undefined ? {} : { enqueuedAtIso: options.enqueuedAtIso }) }]; } },
+    queue: { async listMergeEntries() { return [{ ...entry, runId: options.runId ?? null, ...(enqueuedAtIso === undefined ? {} : { enqueuedAtIso }) }]; } },
     queueWriter: { async applyMergeTransition() { spies.writes += 1; return { status: 'written' } as never; } },
     notifier: { async notify() { spies.notifies += 1; return { outcome: 'sent' } as never; } },
     forgeRead,
@@ -102,8 +103,21 @@ function harness(options: { readonly runId?: string | null; readonly landAdoptio
   const request: RunMergePassRequest = {
     repository: { owner: 'o', repo: 'r' }, repoDigest: DIGEST, projectId: 'proj-1', policy, deadlineIso: DEADLINE,
   };
-  return { useCase: new RunMergePassUseCase(deps), request, spies, journal };
+  return { useCase: new RunMergePassUseCase(deps), request, spies, journal, setEnqueuedAtIso: (iso: string) => { enqueuedAtIso = iso; } };
 }
+
+const WOULD_PARK_KEY = `merge/${DIGEST}/12/${HEAD.slice(0, 12)}/would-park`;
+
+async function seedOpenWouldParkIntent(journal: LaneRunJournalAdapter): Promise<void> {
+  const seeded = await journal.append({
+    version: LANE_RUN_JOURNAL_ENTRY_VERSION, entryId: '01JC0000000000000000000001', kind: 'intent', key: WOULD_PARK_KEY, runId: null,
+    recordedAtIso: NOW, mode: null, expectedRevision: null, mintedId: null, outcome: null, reasonCode: null,
+    detail: null, grantId: null, state: null,
+  } as never);
+  expect(seeded.outcome).toBe('appended');
+}
+
+const minutesAgo = (minutes: number): string => new Date(Date.parse(NOW) - minutes * 60_000).toISOString();
 
 describe('RunMergePassUseCase adopted carry', () => {
   it('journals would-park for an adopted refusal with policy.shadow false: no queue write, no notification', async () => {
@@ -197,5 +211,53 @@ describe('RunMergePassUseCase adopted carry', () => {
     const rows = await h.journal.listForKey(key);
     expect(rows.some((row) => row.kind === 'result' && row.reasonCode === 'shadow-intent-closed')).toBe(false);
     expect(rows.some((row) => row.kind === 'result' && row.detail === 'not-a-merge-commit')).toBe(true);
+  });
+
+  it('under a shadow policy an open would-park intent is completed, not closed, on a carry-evidence-timeout park', async () => {
+    for (const landAdoption of ['shadow', 'live'] as const) {
+      const h = harness({ landAdoption, shadow: true, refuse: false, enqueuedAtIso: minutesAgo(31) });
+      await seedOpenWouldParkIntent(h.journal);
+      const result = await h.useCase.runMergePass(h.request);
+      expect(h.spies.writes).toBe(0);
+      expect(h.spies.notifies).toBe(0);
+      expect(result.entries.map((row) => row.reasonCode)).toEqual(['would-park']);
+      const rows = await h.journal.listForKey(WOULD_PARK_KEY);
+      expect(rows.some((row) => row.kind === 'result' && row.reasonCode === 'shadow-intent-closed')).toBe(false);
+      expect(rows.some((row) => row.kind === 'result' && row.detail === 'carry-evidence-timeout')).toBe(true);
+    }
+  });
+
+  it('under a shadow policy an open would-park intent stays open across a premerge-carry-unknown wait and completes at the timeout', async () => {
+    const h = harness({ landAdoption: 'shadow', shadow: true, refuse: false, enqueuedAtIso: minutesAgo(29) });
+    await seedOpenWouldParkIntent(h.journal);
+    const waited = await h.useCase.runMergePass(h.request);
+    expect(h.spies.writes).toBe(0);
+    expect(waited.entries.map((row) => row.reasonCode)).toEqual(['premerge-carry-unknown']);
+    const open = await h.journal.listForKey(WOULD_PARK_KEY);
+    expect(open.map((row) => row.kind)).toEqual(['intent']);
+    h.setEnqueuedAtIso(minutesAgo(31));
+    const parked = await h.useCase.runMergePass(h.request);
+    expect(parked.entries.map((row) => row.reasonCode)).toEqual(['would-park']);
+    const rows = await h.journal.listForKey(WOULD_PARK_KEY);
+    expect(rows.some((row) => row.kind === 'result' && row.reasonCode === 'shadow-intent-closed')).toBe(false);
+    expect(rows.some((row) => row.kind === 'result' && row.detail === 'carry-evidence-timeout')).toBe(true);
+  });
+
+  it('a conducted entry still has its open would-park intent closed on the carry-unknown wait', async () => {
+    const h = harness({ landAdoption: 'shadow', shadow: true, refuse: false, runId: 'run-01JB0000000000000000000000', enqueuedAtIso: minutesAgo(29) });
+    await seedOpenWouldParkIntent(h.journal);
+    const result = await h.useCase.runMergePass(h.request);
+    expect(result.entries.map((row) => row.reasonCode)).toEqual(['premerge-carry-unknown']);
+    const rows = await h.journal.listForKey(WOULD_PARK_KEY);
+    expect(rows.some((row) => row.kind === 'result' && row.reasonCode === 'shadow-intent-closed')).toBe(true);
+  });
+
+  it('with landAdoption off the open would-park intent is still closed on the carry-unknown wait', async () => {
+    const h = harness({ landAdoption: 'off', shadow: true, refuse: false, enqueuedAtIso: minutesAgo(29) });
+    await seedOpenWouldParkIntent(h.journal);
+    const result = await h.useCase.runMergePass(h.request);
+    expect(result.entries.map((row) => row.reasonCode)).toEqual(['premerge-carry-unknown']);
+    const rows = await h.journal.listForKey(WOULD_PARK_KEY);
+    expect(rows.some((row) => row.kind === 'result' && row.reasonCode === 'shadow-intent-closed')).toBe(true);
   });
 });
