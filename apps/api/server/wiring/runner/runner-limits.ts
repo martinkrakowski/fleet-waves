@@ -10,10 +10,12 @@ import { MAX_JSON_BODY_BYTES } from "../http-input.js";
 /** Pull class body cap. */
 export const RUNNER_PULL_BODY_MAX_BYTES = MAX_JSON_BODY_BYTES;
 /**
- * Job class body cap: a copy of hostd's MAX_FRAME_BYTES (packages/hostd-protocol/src/errors.ts), because
- * the host agent posts frames carrying up to 524,288-byte chunks. hostd-transport-vectors.test.ts pins it.
+ * Job class body cap: hostd's MAX_FRAME_BYTES (packages/hostd-protocol/src/errors.ts) plus one, because
+ * the host agent posts frames carrying up to 524,288-byte chunks and encodeFrame appends a newline to a
+ * body of up to MAX_FRAME_BYTES, so the largest legal POST is MAX_FRAME_BYTES + 1 bytes.
+ * hostd-transport-vectors.test.ts pins it.
  */
-export const RUNNER_JOB_BODY_MAX_BYTES = 1_048_576;
+export const RUNNER_JOB_BODY_MAX_BYTES = 1_048_577;
 
 export const RUNNER_AUTH_MAX_FAILURES = 10;
 export const RUNNER_AUTH_WINDOW_MS = 60_000;

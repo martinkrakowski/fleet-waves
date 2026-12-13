@@ -64,13 +64,16 @@ describe('shadow comparisons', () => {
       throw new Error('boom');
     });
     s.runSpy.mockImplementation(async () => sshOk(''));
-    const { result } = await new PassPhaseRecorder(() => 0).measure(async () => {
+    const { result, timing } = await new PassPhaseRecorder(() => 0).measure(async () => {
       const answer = [await s.jobs.listJobs(), await s.jobs.poll(request)];
       await new Promise((r) => setImmediate(r));
       return answer;
     });
     expect(result[0]).toEqual({ ok: true, jobs: [] });
     expect(result[1]).toMatchObject({ state: 'unreachable' });
+    expect(s.verbSpy).toHaveBeenCalledTimes(2);
+    // A throwing verb is a failed comparison, counted once per verb (the listing and the poll), never an ssh change.
+    expect(timing?.phases.find((p) => p.phase === 'decide')?.shadowMismatches).toBe(2);
   });
 
   it('at most four shadow comparisons are in flight', async () => {
@@ -79,6 +82,21 @@ describe('shadow comparisons', () => {
     expect(s.verbSpy).toHaveBeenCalledTimes(4);
     await s.jobs.poll(request);
     expect(s.verbSpy).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe('shadow in-flight budget', () => {
+  it('releases the budget when stalled verbs settle, so a later poll calls the verb again', async () => {
+    const releases: Array<(v: HostVerbResult) => void> = [];
+    const s = setup('shadow', () => new Promise((r) => { releases.push(r); }));
+    for (let i = 0; i < 4; i += 1) await s.jobs.poll(request);
+    await s.jobs.poll(request);
+    expect(s.verbSpy).toHaveBeenCalledTimes(4); // the fifth was skipped while four were in flight
+    expect(releases).toHaveLength(4);
+    for (const release of releases) release({ ok: true, result: { state: 'RUNNING', start: 1, deadline: 2, code: null, ended: null, mac: null } });
+    await new Promise((r) => setImmediate(r));
+    await s.jobs.poll(request);
+    expect(s.verbSpy).toHaveBeenCalledTimes(5);
   });
 });
 
