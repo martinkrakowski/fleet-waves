@@ -26,8 +26,27 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor worktrees release [--dry-run] [--yes] [--grace-minutes N]
        fleet-v2 conductor premerge attest --run <runId> [--yes]
        fleet-v2 conductor land adopt --pr <n> --tier <0|1|2> --adopter <id> (--dry-run | --shadow)
+       fleet-v2 conductor close-work-order --work-order-id <id> --pr <n> --merge-sha <sha> --yes
+       fleet-v2 conductor drain-check
+       fleet-v2 conductor halt --lift --if-changed-at <iso>
        fleet-v2 conductor pass-health [--max-age-minutes <n>]
        fleet-v2 conductor release-due [--checkout <abs>] [--min-interval-minutes <n>]
+
+conductor close-work-order closes a hand-merged work order as merged against a
+pull request the forge confirms, and records a graceful stop for its parked
+runs, all under the driver lease (a live driver lease refuses it). It prints
+one JSON document, exits 0 when closed, 1 when refused, not found or a stop
+is not recorded, and 2 on a usage error.
+
+conductor drain-check is read-only: it prints one JSON document, exits 0 when the
+state is drained, 1 when it is not drained or a store could not be read and
+2 on a usage error (it takes no arguments and needs a durable state
+directory). It writes nothing and takes no lock.
+
+conductor halt --lift --if-changed-at lifts the halt only while the record still
+carries that stamp (the changedAtIso a halt that changed the record reported);
+it prints halt-not-ours and exits 1 otherwise, exits 0 when the halt is
+lifted or already clear, and 2 on a usage error.
 
 conductor pass-health is read-only: it reads the recorded pass outcomes and prints
 one JSON document, exits 0 when a pass inside the window (default 30 minutes)
@@ -145,6 +164,89 @@ describe('conductor subcommand table', () => {
   it('looks up release-due and nothing for an unknown name', () => {
     expect(findConductorSubcommand('release-due')?.name).toBe('release-due');
     expect(findConductorSubcommand('status')).toBeUndefined();
+  });
+
+  it('claims halt only when --if-changed-at is present', () => {
+    expect(findConductorSubcommand('halt')).toBeUndefined();
+    expect(findConductorSubcommand('halt', ['--lift'])).toBeUndefined();
+    expect(findConductorSubcommand('halt', ['--lift', '--if-changed-at', 'x'])?.name).toBe('halt');
+    expect(findConductorSubcommand('drain-check', [])?.name).toBe('drain-check');
+  });
+
+  async function route(argv: readonly string[], options: ConductorCliOptions) {
+    const out: string[] = [];
+    const err: string[] = [];
+    const io = { stdout: (t: string) => out.push(t), stderr: (t: string) => err.push(t) } as unknown as CliIo;
+    const code = await conductorCommand(argv, io, {} as FleetCliRuntime, options);
+    return { code, out, err };
+  }
+
+  it('routes drain-check through the table: usage error 2 for an argument or no state dir', async () => {
+    const withArg = await route(['drain-check', '--zz-unknown'], { stateDir: '/x' } as ConductorCliOptions);
+    expect(withArg.code).toBe(2);
+    expect(withArg.err.join('')).toContain('conductor drain-check');
+    expect(withArg.out).toEqual([]);
+    const noDir = await route(['drain-check'], {} as ConductorCliOptions);
+    expect(noDir.code).toBe(2);
+  });
+
+  it('routes drain-check to exit 0 over a drained state directory and leaves the directory untouched', async () => {
+    const { mkdtempSync, mkdirSync, readdirSync, statSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const root = mkdtempSync(join(tmpdir(), 'fleet-condreg2-drain-'));
+    const stateDir = join(root, 'state');
+    mkdirSync(stateDir);
+    writeFileSync(join(root, 'conductor.lock'), '');
+    for (const name of ['lane-runs.json', 'run-journal.json', 'work-orders.json']) {
+      writeFileSync(join(stateDir, name), '[]');
+    }
+    const snapshot = () =>
+      [root, stateDir].flatMap((dir) =>
+        readdirSync(dir).sort().map((name) => `${dir === root ? '' : 'state/'}${name}:${statSync(join(dir, name)).mtimeMs}:${statSync(join(dir, name)).size}`),
+      );
+    const before = snapshot();
+    const result = await route(['drain-check'], { stateDir } as ConductorCliOptions);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.out.join('')).outcome).toBe('drained');
+    expect(snapshot()).toEqual(before);
+  });
+
+  it('routes drain-check to exit 1 (never drained) when the state directory cannot be read', async () => {
+    const result = await route(['drain-check'], { stateDir: '/nonexistent-fleet-state-dir/state' } as ConductorCliOptions);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.out.join('')).outcome).toBe('not-drained');
+  });
+
+  it('routes halt --if-changed-at through the table: usage error 2 without --lift', async () => {
+    const result = await route(['halt', '--if-changed-at', '2026-12-01T10:00:00.000Z'], { stateDir: '/x' } as ConductorCliOptions);
+    expect(result.code).toBe(2);
+    expect(result.err.join('')).toContain('--if-changed-at');
+  });
+
+  it('routes drain-check and halt --if-changed-at to exit 0 over a real state directory', async () => {
+    const { mkdtempSync, mkdirSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { createFleetCliRuntime } = await import('../composition.js');
+    const root = mkdtempSync(join(tmpdir(), 'fleet-condreg2-'));
+    const stateDir = join(root, 'state');
+    mkdirSync(stateDir);
+    const runtime = createFleetCliRuntime({ stateDir, runSubprocess: () => { throw new Error('no subprocess expected'); } });
+    const stamp = '2026-12-01T10:00:00.000Z';
+    await runtime.conductor.halt.set({ halted: true, nowIso: stamp });
+    const out: string[] = [];
+    const io = { stdout: (t: string) => out.push(t), stderr: () => undefined } as unknown as CliIo;
+    const options = { stateDir, now: () => stamp } as ConductorCliOptions;
+    expect(await conductorCommand(['halt', '--lift', '--if-changed-at', stamp], io, runtime, options)).toBe(0);
+    expect(JSON.parse(out.join('')).outcome).toBe('recorded');
+    out.length = 0;
+    expect(await conductorCommand(['halt', '--lift', '--if-changed-at', stamp], io, runtime, options)).toBe(0);
+    expect(JSON.parse(out.join('')).outcome).toBe('already-clear');
+    await runtime.conductor.halt.set({ halted: true, nowIso: '2026-12-01T11:00:00.000Z' });
+    out.length = 0;
+    expect(await conductorCommand(['halt', '--lift', '--if-changed-at', stamp], io, runtime, options)).toBe(1);
+    expect(JSON.parse(out.join('')).outcome).toBe('halt-not-ours');
   });
 
   it('routes release-due through the table before the generic help shortcut', async () => {

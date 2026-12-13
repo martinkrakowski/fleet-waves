@@ -423,7 +423,7 @@ async function liveDriverLeaseHeld(runtime: FleetCliRuntime, nowIso: string): Pr
  * stop or resume never lands while a live lease is held. An unreadable lease
  * or an un-lockable store fails closed.
  */
-async function recordUnderDriverLeaseGuard<T>(
+export async function recordUnderDriverLeaseGuard<T>(
   runtime: FleetCliRuntime,
   stateDir: string,
   nowIso: string,
@@ -3751,6 +3751,7 @@ async function conductorHaltExit(
           outcome: 'recorded',
           halted: result.record.halted,
           changed: result.outcome === 'changed',
+          changedAtIso: result.record.changedAtIso,
           // A lift reports the runs still parked `halted`; the driver's next pass moves them.
           ...(lift ? { haltedParkedRuns: await countHaltedParkedRuns(conductor, nowIso) } : {}),
         };
@@ -3879,7 +3880,7 @@ export async function conductorCommand(
     return await landCommand(argv.slice(1), io, runtime, options);
   }
   // Table-driven subcommands validate their own arguments (see conductor-subcommands.ts).
-  const tableEntry = findConductorSubcommand(subcommand);
+  const tableEntry = findConductorSubcommand(subcommand, argv.slice(1));
   if (tableEntry !== undefined) {
     return await tableEntry.run(argv.slice(1), io, runtime, options);
   }
