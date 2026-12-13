@@ -52,7 +52,7 @@ export type MergeRecordedVetoMode = (typeof MERGE_RECORDED_VETO_MODES)[number];
 
 export const MERGE_PARK_REASONS = [
   'conflict', 'checks', 'threads', 'premerge', 'macos', 'forge-error', 'update-refused',
-  'update-churn', 'disjointness', 'veto-hold', 'owner-merge', 'policy-unreadable',
+  'update-churn', 'disjointness', 'veto-hold', 'owner-merge', 'policy-unreadable', 'carry-evidence-timeout',
 ] as const;
 export type MergeParkReason = (typeof MERGE_PARK_REASONS)[number];
 

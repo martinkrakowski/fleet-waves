@@ -60,6 +60,7 @@ export * from "./GateSlotBudget.helper.js";
 export * from "./gh-refusal.js";
 export * from "./gh-repository-ref.js";
 export * from "./GhForgeMergeReadAdapter.adapter.js";
+export * from "./GhForgeRulesetReadAdapter.adapter.js";
 export * from "./GhLandingReviewNoticeAdapter.adapter.js";
 export * from "./GhMergeVetoStateAdapter.adapter.js";
 export * from "./GhReviewThreadHelperAdapter.adapter.js";

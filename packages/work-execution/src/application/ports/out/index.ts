@@ -51,6 +51,7 @@ export * from "./ForgeActionPort.out-port.js";
 export * from "./ForgeAncestryPort.out-port.js";
 export * from "./ForgeMergeReadPort.out-port.js";
 export * from "./ForgeReadPort.out-port.js";
+export * from "./ForgeRulesetReadPort.out-port.js";
 export * from "./GateFailingFilePort.out-port.js";
 export * from "./GatePredicatePort.out-port.js";
 export * from "./GateReceiptPort.out-port.js";
