@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { types } from 'node:util';
 import { newUlid } from '../ulid.js';
 import { autoMergeSettingsFromLoad } from '../auto-merge-settings.js';
+import { buildWorktreeRecreate } from './worktree-recreate.js';
 
 import {
   ActionAuthorizationAdapter,
@@ -477,6 +478,14 @@ export function composeConductor(input: ComposeConductorInput) {
       attemptRepo: attemptRepository,
       worktreeInspect: workspace,
       isProxy: types.isProxy,
+      // GCPARK1c: recreate a released parked worktree before the resume conducts on it.
+      worktreeRecreate: buildWorktreeRecreate({
+        executionJournal,
+        attemptRepo: attemptRepository,
+        workOrderRepo: workOrderRepository,
+        profileRead,
+        executorForRecordedHost,
+      }),
     }),
     // EX-2b: the operator-opt-in worktree reap, built beside the lane-run
     // stores it scans and the execution stores it journals to. C2': the

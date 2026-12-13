@@ -24,7 +24,7 @@ import { ExecutionJournalAdapter } from './ExecutionJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter, parseLaneRunStateRecord } from './LaneRunRepositoryAdapter.adapter.js';
 import { ConductorDriverLeaseAdapter } from './ConductorDriverLeaseAdapter.adapter.js';
 import { ConductorHaltAdapter } from './ConductorHaltAdapter.adapter.js';
-import { LaneRunJournalAdapter } from './LaneRunJournalAdapter.adapter.js';
+import { LaneRunJournalAdapter, resetRunJournalReadCache } from './LaneRunJournalAdapter.adapter.js';
 import { LanePlanRepositoryAdapter } from './LanePlanRepositoryAdapter.adapter.js';
 import { MergeQueueRepositoryAdapter } from './MergeQueueRepositoryAdapter.adapter.js';
 import { MergeRecordRepositoryAdapter } from './MergeRecordRepositoryAdapter.adapter.js';
@@ -862,6 +862,23 @@ describe('daemon state file descriptors', () => {
     expect((await descriptor.check(tempDir)).result).toEqual({ status: 'ok', recordCount: 0 });
   });
 
+  it('land-adoptions reports a symlinked entry inside a real directory as unreadable', async () => {
+    const descriptor = descriptorFor('land-adoptions');
+    const store = path.join(tempDir, 'land-adoptions');
+    const elsewhere = path.join(tempDir, 'elsewhere');
+    await fs.mkdir(store);
+    await fs.mkdir(elsewhere);
+    await fs.writeFile(path.join(elsewhere, 'pr-1.json'), '{}');
+    await fs.symlink(path.join(elsewhere, 'pr-1.json'), path.join(store, 'pr-1.json'));
+    expect((await descriptor.check(tempDir)).result.status).toBe('unreadable');
+    await fs.rm(path.join(store, 'pr-1.json'));
+    await fs.mkdir(path.join(store, 'nested'));
+    await fs.symlink(elsewhere, path.join(store, 'nested', 'link'));
+    expect((await descriptor.check(tempDir)).result.status).toBe('unreadable');
+    await fs.rm(path.join(store, 'nested'), { recursive: true });
+    expect((await descriptor.check(tempDir)).result).toEqual({ status: 'ok', recordCount: 0 });
+  });
+
   it('daemon/leases is missing when absent and refuses directory-wide restore', async () => {
     const descriptor = descriptorFor('daemon/leases');
     const missing = await descriptor.check(tempDir);
@@ -1061,4 +1078,9 @@ describe('daemon state file descriptors', () => {
       ).toThrow('MergeQueueRepositoryAdapter refuses a fileName that collides with another store');
     }
   });
+});
+
+// STATUSCOST1b: no retained run-journal parse outlives a test that writes the file directly.
+afterEach(() => {
+  resetRunJournalReadCache();
 });

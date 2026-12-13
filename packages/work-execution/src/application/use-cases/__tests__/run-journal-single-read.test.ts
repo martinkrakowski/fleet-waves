@@ -232,6 +232,7 @@ describe('EX-3a: scans read the run journal once', () => {
         heldAttemptIds: [],
         nonTerminalRunIds: [RUN_A, RUN_C],
         mergedRunIds: [RUN_B],
+        parkedRunIds: [],
       });
 
       const fallback = await workOrderHoldFacts(
