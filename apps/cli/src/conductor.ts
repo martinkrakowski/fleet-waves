@@ -97,6 +97,7 @@ import {
 } from './conductor-orchestrator.js';
 import { openChangeWakeReader, resolveWakeConfig, type ChangeWakeReader } from './conductor-wake.js';
 import { premergeCommand } from './conductor-premerge-attest.js';
+import { landCommand } from './conductor-land.js';
 import {
   conductorSubcommandHelpText,
   conductorSubcommandUsageLines,
@@ -185,6 +186,8 @@ export const CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor worktrees orphans [--apply]
        fleet-v2 conductor worktrees release [--dry-run] [--yes] [--grace-minutes N]
        fleet-v2 conductor premerge attest --run <runId> [--yes]
+       fleet-v2 conductor land adopt --pr <n> --tier <0|1|2> --adopter <id> (--dry-run | --shadow)
+       fleet-v2 conductor land compare --legacy-state-dir <path>
 ${conductorSubcommandUsageLines()}
 
 ${conductorSubcommandHelpText()}
@@ -421,7 +424,7 @@ async function liveDriverLeaseHeld(runtime: FleetCliRuntime, nowIso: string): Pr
  * stop or resume never lands while a live lease is held. An unreadable lease
  * or an un-lockable store fails closed.
  */
-async function recordUnderDriverLeaseGuard<T>(
+export async function recordUnderDriverLeaseGuard<T>(
   runtime: FleetCliRuntime,
   stateDir: string,
   nowIso: string,
@@ -1732,6 +1735,10 @@ async function runCommand(
       process.once('SIGINT', onSignal);
       process.once('SIGTERM', onSignal);
     }
+    // GCPARK1d: a stop ends any parked-worktree release between runs and before its destructive steps; the loop
+    // below does not end until a release already begun has settled, so its lease is never freed under it.
+    const stopRelease = (): void => runtime.conductor.releaseParkedWorktrees?.requestStop?.();
+    signal.addEventListener('abort', stopRelease, { once: true });
     // The startup wait races the stop signal: an interrupt before the tunnel
     // opens stops the (possibly already spawned) child instead of orphaning it.
     let onAbort: (() => void) | null = null;
@@ -1951,10 +1958,13 @@ async function runCommand(
       if (onAbort !== null) {
         signal.removeEventListener('abort', onAbort);
       }
+      signal.removeEventListener('abort', stopRelease);
       if (bindOwnSignals) {
         process.removeListener('SIGINT', onSignal);
         process.removeListener('SIGTERM', onSignal);
       }
+      // GCPARK1d: never leave while a release is mid-run: its worktree work ends on its own call deadlines.
+      await runtime.conductor.releaseParkedWorktrees?.whenIdle?.();
       // OT5: stop the background exporter within the 2 s stop race (plan §3.5).
       await stopTelemetryExporter(runtime);
       // K9: close the change-feed reader after the poll loop; idempotent.
@@ -2033,6 +2043,7 @@ export async function maybeSweepWorktrees(
           dryRun: false,
           maxRemovals: WORKTREE_GC_MAX_REMOVALS,
           renew: () => gate.renew(Date.parse(nowIsoOf(options)), leaseMs),
+          renewFor: (ms) => gate.renew(Date.parse(nowIsoOf(options)), ms),
           checkHalt: () => readSweepHaltStatus(runtime.conductor.halt, runtime.conductor.killallHalt, types.isProxy),
         }),
       (summary) => {
@@ -3122,7 +3133,11 @@ async function worktreesCommand(
   // GCW4: a signal releases the lease (once) before the process ends; the handler only sets a flag.
   const gate = manualGate;
   let releasing: Promise<void> | null = null;
-  const releaseOnce = (): Promise<void> => (releasing ??= gate.release().catch(() => undefined));
+  // GCPARK1d: the lease is freed only once a parked-worktree release in this process has settled.
+  const releaseOnce = (): Promise<void> =>
+    (releasing ??= (runtime.conductor.releaseParkedWorktrees?.whenIdle?.() ?? Promise.resolve())
+      .then(() => gate.release())
+      .catch(() => undefined));
   let stopRequested: NodeJS.Signals | null = null;
   let resolveInterrupted: (signal: NodeJS.Signals) => void = () => undefined;
   const interrupted = new Promise<NodeJS.Signals>((resolve) => {
@@ -3133,6 +3148,7 @@ async function worktreesCommand(
       return;
     }
     stopRequested = signal;
+    runtime.conductor.releaseParkedWorktrees?.requestStop?.();
     resolveInterrupted(signal);
   };
   const onSigint = (): void => onSignal('SIGINT');
@@ -3179,7 +3195,10 @@ function printWorktreeSummary(summary: Awaited<ReturnType<typeof sweepWorktrees>
   return summary.runWorktrees.outcome === 'reaped' &&
     summary.runWorktrees.refused === 0 &&
     summary.runWorktrees.journalFailed === 0 &&
-    (summary.idleWorktrees === null || summary.idleWorktrees.unknown === 0)
+    (summary.idleWorktrees === null || summary.idleWorktrees.unknown === 0) &&
+    (summary.parkedRelease === undefined ||
+      summary.parkedRelease === null ||
+      (summary.parkedRelease.outcome === 'completed' && summary.parkedRelease.journalFailed === 0))
     ? 0
     : 1;
 }
@@ -3733,6 +3752,7 @@ async function conductorHaltExit(
           outcome: 'recorded',
           halted: result.record.halted,
           changed: result.outcome === 'changed',
+          changedAtIso: result.record.changedAtIso,
           // A lift reports the runs still parked `halted`; the driver's next pass moves them.
           ...(lift ? { haltedParkedRuns: await countHaltedParkedRuns(conductor, nowIso) } : {}),
         };
@@ -3856,8 +3876,12 @@ export async function conductorCommand(
   if (subcommand === 'premerge') {
     return await premergeCommand(argv.slice(1), io, runtime, options);
   }
+  // Land validates its own arguments, so `land --help` is a usage error.
+  if (subcommand === 'land') {
+    return await landCommand(argv.slice(1), io, runtime, options);
+  }
   // Table-driven subcommands validate their own arguments (see conductor-subcommands.ts).
-  const tableEntry = findConductorSubcommand(subcommand);
+  const tableEntry = findConductorSubcommand(subcommand, argv.slice(1));
   if (tableEntry !== undefined) {
     return await tableEntry.run(argv.slice(1), io, runtime, options);
   }

@@ -583,6 +583,8 @@ describe('S2 shadow park-reasons e2e (narrowed per owner decision 2026-11-17)', 
       'veto-hold',
       'conflict',
       'policy-unreadable',
+      // Adopted entries only, journal-only under the landing adoption shadow policy; proved at the decider seam.
+      'carry-evidence-timeout',
     ];
     for (const reason of MERGE_PARK_REASONS) {
       expect([...tested, ...deferredOrDropping], reason).toContain(reason);

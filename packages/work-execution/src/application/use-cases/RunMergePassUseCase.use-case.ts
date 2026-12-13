@@ -79,6 +79,7 @@ import {
   type LaneRunJournalEntryRecord,
 } from '../../domain/lane-run-journal.js';
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
+import type { ForgeRulesetReadPort } from '../ports/out/ForgeRulesetReadPort.out-port.js';
 import { gatherAdoptedPremergeCarry, type AdoptedCarryDependencies } from './merge-pass/premerge-carry-facts.js';
 
 export interface RunMergePassDependencies {
@@ -116,6 +117,12 @@ export interface RunMergePassDependencies {
    * `landAdoption` off, and the carry fact stays `unknown` exactly as before.
    */
   readonly adoptedCarry?: Omit<AdoptedCarryDependencies, 'isProxy' | 'nowIso'>;
+  /**
+   * F223B7: whether a base branch requires up-to-date branches, read once per
+   * base per pass and only for an adopted entry. Absent, the fact is left out
+   * and an adopted entry's update row behaves as before.
+   */
+  readonly forgeRulesetRead?: Pick<ForgeRulesetReadPort, 'readBranchUpToDateRequired'>;
 }
 
 /** Inputs are size-bounded: a larger queue or id is refused or truncated, never read whole. */
@@ -462,6 +469,8 @@ export class RunMergePassUseCase implements RunMergePassPort {
   private readonly adoptedCarryReasons = new Map<string, string>();
   /** F223B6: the entries this pass found adopted; only these may take the would-park hook. */
   private readonly adoptedEntryIds = new Set<string>();
+  /** F223B7: the ruleset answer per base branch this pass. */
+  private readonly rulesetByBase = new Map<string, boolean | 'unknown'>();
 
   constructor(private readonly deps: RunMergePassDependencies) {}
 
@@ -469,6 +478,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
     // The pass never throws on runtime input: any escape is a typed refusal.
     this.adoptedCarryReasons.clear();
     this.adoptedEntryIds.clear();
+    this.rulesetByBase.clear();
     try {
       const scoped = scopeJournalForPass(this.deps.journal, this.deps.isProxy);
       if (scoped === this.deps.journal) {
@@ -690,7 +700,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
       const closed = await this.closeOpenShadowIntents(
         request,
         current,
-        this.shadowIntentExemptions(decision),
+        this.shadowIntentExemptions(decision, current, request),
       );
       if (closed !== null) {
         return closed;
@@ -716,7 +726,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
         const closed = await this.closeOpenShadowIntents(
           request,
           current,
-          this.shadowIntentExemptions(decision),
+          this.shadowIntentExemptions(decision, current, request),
         );
         if (closed !== null) {
           return closed;
@@ -787,9 +797,26 @@ export class RunMergePassUseCase implements RunMergePassPort {
    * settles `merge-pr` inside `actOnShadowAlreadyMerged`; closing it here would
    * stamp `shadow-intent-closed` before retro eligibility is evaluated.
    */
-  private shadowIntentExemptions(decision: MergeStepDecision): string | ReadonlySet<string> | null {
+  private shadowIntentExemptions(
+    decision: MergeStepDecision,
+    entry?: MergeQueueEntryRecord,
+    request?: RunMergePassRequest,
+  ): string | ReadonlySet<string> | null {
     if (decision.kind === 'wait' && decision.reason === 'already-merged') {
       return ALREADY_MERGED_CLOSE_EXEMPTIONS;
+    }
+    // An adopted entry's premerge park is journalled as `would-park` by recordPark with the closed refusal
+    // code: an open `would-park` intent from an interrupted pass is completed there, never closed here.
+    if (
+      entry !== undefined &&
+      request !== undefined &&
+      decision.kind === 'park' &&
+      decision.reason === 'premerge' &&
+      entry.runId === null &&
+      this.adoptedEntryIds.has(entry.entryId) &&
+      (request.policy.landAdoption === 'shadow' || request.policy.landAdoption === 'live')
+    ) {
+      return 'would-park';
     }
     return this.actingShadowAction(decision);
   }
@@ -1257,15 +1284,15 @@ export class RunMergePassUseCase implements RunMergePassPort {
    * F223B6: the carry fact of an entry. `unknown` for every conducted entry and
    * whenever `landAdoption` is off or the adoption ports are unbound.
    */
-  private async adoptedCarryFact(
+  private async adoptedCarryFacts(
     request: RunMergePassRequest,
     entry: MergeQueueEntryRecord,
-  ): Promise<MergeStepFacts['premergeCarry']> {
+  ): Promise<Pick<MergeStepFacts, 'premergeCarry' | 'branchUpToDateRequired' | 'carryReason' | 'carryWaitingSinceIso' | 'adopted'>> {
     this.adoptedCarryReasons.delete(entry.entryId);
     this.adoptedEntryIds.delete(entry.entryId);
     const mode = request.policy.landAdoption;
     if (this.deps.adoptedCarry === undefined || entry.runId !== null || (mode !== 'shadow' && mode !== 'live')) {
-      return { status: 'unknown' };
+      return { premergeCarry: { status: 'unknown' } };
     }
     this.ensureBudget(request); // D-DT9: guard before the evidence reads
     const gathered = await gatherAdoptedPremergeCarry(
@@ -1281,10 +1308,51 @@ export class RunMergePassUseCase implements RunMergePassPort {
     if (gathered.reason !== null) {
       this.adoptedCarryReasons.set(entry.entryId, gathered.reason);
     }
-    if (gathered.adopted) {
-      this.adoptedEntryIds.add(entry.entryId);
+    if (!gathered.adopted) {
+      return { premergeCarry: gathered.fact };
     }
-    return gathered.fact;
+    this.adoptedEntryIds.add(entry.entryId);
+    const strict = await this.branchUpToDateRequired(request, entry);
+    return {
+      premergeCarry: gathered.fact,
+      adopted: true,
+      carryReason: gathered.reason,
+      // The wait clock is the head's own enqueue time: no extra store, and a new head starts a new wait.
+      carryWaitingSinceIso: gathered.fact.status === 'unknown' ? entry.enqueuedAtIso : null,
+      ...(strict === undefined ? {} : { branchUpToDateRequired: strict }),
+    };
+  }
+
+  /** F223B7: one ruleset read per base per pass; a refusal or a throw is `unknown`, never `false`. */
+  private async branchUpToDateRequired(
+    request: RunMergePassRequest,
+    entry: MergeQueueEntryRecord,
+  ): Promise<boolean | 'unknown' | undefined> {
+    const port = this.deps.forgeRulesetRead;
+    if (port === undefined) {
+      return undefined;
+    }
+    const base = entry.baseBranch ?? 'main';
+    const cached = this.rulesetByBase.get(base);
+    if (cached !== undefined) {
+      return cached;
+    }
+    this.ensureBudget(request); // D-DT9: guard before the ruleset read
+    let answer: boolean | 'unknown' = 'unknown';
+    try {
+      const read = await port.readBranchUpToDateRequired({
+        repository: request.repository,
+        baseBranch: base,
+        deadlineIso: request.deadlineIso,
+      });
+      if (read.status === 'read' && (typeof read.branchUpToDateRequired === 'boolean' || read.branchUpToDateRequired === 'unknown')) {
+        answer = read.branchUpToDateRequired;
+      }
+    } catch {
+      answer = 'unknown';
+    }
+    this.rulesetByBase.set(base, answer);
+    return answer;
   }
 
   /** A park is stored once; the first park of an entry notifies once (§3.3 "first parked"). */
@@ -1296,13 +1364,15 @@ export class RunMergePassUseCase implements RunMergePassPort {
     if (
       entry.runId === null &&
       this.adoptedEntryIds.has(entry.entryId) &&
-      decision.reason === 'premerge' &&
+      (decision.reason === 'premerge' || decision.reason === 'carry-evidence-timeout') &&
       (request.policy.landAdoption === 'shadow' || request.policy.landAdoption === 'live')
     ) {
-      // F223B6: an adopted entry's carry refusal never writes the queue or
-      // notifies; it is journalled as `would-park` with the closed refusal
-      // code. (The live executor for adopted entries is a later slice.)
-      return this.journalShadowOutcome(request, entry, 'would-park', this.adoptedCarryReasons.get(entry.entryId) ?? decision.reason);
+      // F223B6/B7: an adopted entry's carry refusal or evidence timeout never
+      // writes the queue or notifies; it is journalled as `would-park` with the
+      // closed refusal code (the park reason for a timeout). (The live executor
+      // for adopted entries is a later slice.)
+      const detail = decision.reason === 'premerge' ? (this.adoptedCarryReasons.get(entry.entryId) ?? decision.reason) : decision.reason;
+      return this.journalShadowOutcome(request, entry, 'would-park', detail);
     }
     if (request.policy.shadow === true && decision.reason === 'veto-hold') {
       // Owner decision A+ (2026-11-18): the `veto-hold` park is the only park
@@ -1806,7 +1876,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
       unresolvedThreads,
       updatesInLastHour: await this.updatesInLastHour(request, entry, repoRecords),
       pendingUpdateSinceIso: undefined, // no live update in this lane
-      premergeCarry: await this.adoptedCarryFact(request, entry),
+      ...(await this.adoptedCarryFacts(request, entry)),
       disjointness: 'not-applicable', // deferred until KS5
       macosVerification,
       veto,
