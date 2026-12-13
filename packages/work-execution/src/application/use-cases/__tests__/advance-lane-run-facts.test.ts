@@ -682,6 +682,26 @@ describe('AdvanceLaneRunUseCase facts (K4-4b)', () => {
     expect(await lastJournalState(harness)).toBe('parked');
   });
 
+  it('CB2b test 10b: a refused admit for a project no host serves records a refused dispatch result the park detail reads', async () => {
+    const harness = await makeHarness(runRecord(), [attemptFixture()]);
+    harness.setAdmissionAnswer({ outcome: 'refused', reason: 'no-project-host: no lane-runner host serves project example' });
+    const result = await advance(harness);
+    expect(result).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'dispatch' });
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    const results = entries.filter((entry) => entry.kind === 'result' && entry.key?.includes('/dispatch'));
+    expect(results).toEqual([
+      expect.objectContaining({ outcome: 'refused', reasonCode: 'dispatch-refused', detail: 'no-project-host' }),
+    ]);
+  });
+
+  it('CB2b test 10c: any other refused admit writes no dispatch result', async () => {
+    const harness = await makeHarness(runRecord(), [attemptFixture()]);
+    harness.setAdmissionAnswer({ outcome: 'refused', reason: 'run-host-unknown' });
+    await advance(harness);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries.filter((entry) => entry.kind === 'result')).toEqual([]);
+  });
+
   it('test 11: a no-capacity admit keeps waiting admission and never parks', async () => {
     const harness = await makeHarness(runRecord(), [attemptFixture()]);
     harness.setAdmissionAnswer({ outcome: 'no-capacity' });

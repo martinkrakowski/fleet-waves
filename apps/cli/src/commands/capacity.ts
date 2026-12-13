@@ -1,9 +1,49 @@
 /** The `capacity` command group of the CLI driver; its entries moved verbatim from the command table. */
 
-import { parseSeatTool } from '@fleet/work-execution';
+import {
+  hostServesProject,
+  isPlatformRepository,
+  isSoleOpencodeHost,
+  noProjectHostDetail,
+  parseSeatTool,
+  type ReserveExecutionCapacityCandidateHost,
+} from '@fleet/work-execution';
 import { laneRunnerCandidateHosts } from '../conductor-wiring.js';
 import { str, optStr, num, CliUsageError } from './payload.js';
 import type { CommandHandler } from './payload.js';
+
+/**
+ * CB2b: the same project rule the conductor start applies. A work order on
+ * record names the project, whose profile decides which hosts may run it; one
+ * that is not on record can name no project, so only hosts that declare no
+ * projects (the platform's own, or the only host) are offered, as before the
+ * rule existed.
+ */
+async function hostsForWorkOrder(
+  rt: Parameters<CommandHandler>[1],
+  workOrderId: string,
+  candidates: readonly ReserveExecutionCapacityCandidateHost[],
+): Promise<
+  | { readonly ok: true; readonly hosts: readonly ReserveExecutionCapacityCandidateHost[] }
+  | { readonly ok: false; readonly detail: string }
+> {
+  const workOrder = await rt.execution.workOrderRepository.findWorkOrderById(workOrderId);
+  let hosts: readonly ReserveExecutionCapacityCandidateHost[];
+  let projectId = '(no work order on record)';
+  if (workOrder === null || workOrder === undefined) {
+    hosts = candidates.filter((host) => host.projects === undefined);
+  } else {
+    projectId = workOrder.projectId;
+    const profile = await rt.conductor.profileRead.readProjectProfile(projectId);
+    const scope =
+      profile === null
+        ? null
+        : { projectId, platform: isPlatformRepository(profile.repository), cloneHosts: Object.keys(profile.clones) };
+    const sole = isSoleOpencodeHost(candidates);
+    hosts = candidates.filter((host) => hostServesProject(host, scope, sole));
+  }
+  return hosts.length === 0 ? { ok: false, detail: noProjectHostDetail(projectId) } : { ok: true, hosts };
+}
 
 export const capacityCommands: Readonly<Record<string, CommandHandler>> = {
     reserve: async (p, rt) => {
@@ -42,12 +82,18 @@ export const capacityCommands: Readonly<Record<string, CommandHandler>> = {
             'capacity reserve requires --seatTool naming a declared runner kind (opencode or agy)',
           );
         }
+        const workOrderId = str(p, 'workOrderId');
+        const offered = await hostsForWorkOrder(rt, workOrderId, v2Candidates);
+        if (!offered.ok) {
+          return { outcome: 'refused', reason: 'no-project-host', detail: offered.detail };
+        }
+        const projectCandidates = offered.hosts;
         const v2Result = await rt.execution.reserveExecutionCapacity.reserveExecutionCapacity({
           reservationId: str(p, 'reservationId'),
           attemptId: str(p, 'attemptId'),
-          workOrderId: str(p, 'workOrderId'),
+          workOrderId,
           seatTool: seatToolV2,
-          candidateHosts: v2Candidates,
+          candidateHosts: projectCandidates,
           nowIso: optStr(p, 'nowIso'),
         });
         if (v2Result.outcome === 'reserved') {
