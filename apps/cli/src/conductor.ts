@@ -116,6 +116,7 @@ import {
   sweepWorktrees,
 } from './conductor-worktree-gc.js';
 import { fileWorktreeGcScheduleStore } from './conductor-worktree-gc-state.js';
+import { RELEASE_HEARTBEAT_MS, RELEASE_LEASE_MS, startLeaseHeartbeat } from './conductor-lease-heartbeat.js';
 import { buildLiveConductorDriver, buildDryRunConductorDriver, type ConductorDriver, type DryRunStores } from './conductor-wiring.js';
 import { ConductorPassOutcomeStore, passOutcomeStoreOf, sanitizeOutcomeReasonCode, type ConductorPassOutcomeInput } from './conductor-pass-outcomes.js';
 import { withFileLock } from './file-store.js';
@@ -163,6 +164,9 @@ export interface ConductorCliOptions {
   readonly signalSource?: Pick<NodeJS.Process, 'on' | 'removeListener'>;
   /** GCW4: the longest a signalled gc sweep waits for its in-flight call before releasing the lease; tests only; production uses the process default (20 s). */
   readonly signalGraceMs?: number;
+  /** GCPARK1d: the lease a live `worktrees release` holds and how often it renews it; tests only (production: 15 min and 5 min). */
+  readonly releaseLeaseMs?: number;
+  readonly releaseHeartbeatMs?: number;
 }
 
 export const CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
@@ -3197,19 +3201,13 @@ function printWorktreeSummary(summary: Awaited<ReturnType<typeof sweepWorktrees>
 }
 
 /**
- * The lease a live `worktrees release` holds (55 minutes) and the runs it releases per command (one). One run makes
- * at most about twenty bounded calls (store reads, two inspects, archive, push, two ls-remotes, patch save, verify,
- * exact check, reset, remove, journal) of at most 150 s each, 50 minutes in the worst case; the lease covers that
- * with margin, so a run never outlives its lease. Run the command again for the next run.
+ * A live `worktrees release` holds a 15-minute lease and renews it every 5 minutes while the use case runs (see
+ * `startLeaseHeartbeat`), so a run of any length keeps the schedule and a crashed command frees it within 15 minutes.
+ * It releases at most one run per command and examines at most 16 parked runs, none after the first 5 minutes of
+ * the command, so skipped or refused runs cannot hold the lease while no run has started.
  */
-const WORKTREE_RELEASE_LEASE_MS = 55 * 60_000;
 const WORKTREE_RELEASE_MAX_RUNS = 1;
-/**
- * The worst case of one run (about twenty calls of 150 s) and the runs a live command examines. No run is examined
- * after `lease - worst case` from the claim, so the one that starts last still ends inside the lease, however many
- * parked runs are skipped or refused first.
- */
-const WORKTREE_RELEASE_WORST_RUN_MS = 20 * 150_000;
+const WORKTREE_RELEASE_START_WINDOW_MS = 5 * 60_000;
 const WORKTREE_RELEASE_MAX_EXAMINED = 16;
 
 /**
@@ -3261,9 +3259,10 @@ async function worktreesReleaseCommand(
     return 2;
   }
   const dryRun = dryRunFlag || !yes;
+  const leaseMs = options.releaseLeaseMs ?? RELEASE_LEASE_MS;
   const gate = dryRun ? null : new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(options.stateDir));
   if (gate !== null) {
-    const blocked = await gate.claim(Date.parse(nowIsoOf(options)), false, WORKTREE_RELEASE_LEASE_MS, true);
+    const blocked = await gate.claim(Date.parse(nowIsoOf(options)), false, leaseMs, true);
     if (blocked !== null) {
       io.stderr('conductor worktrees release: the worktree schedule is held or unusable (' + blocked + '); try again later\n');
       return 1;
@@ -3297,6 +3296,20 @@ async function worktreesReleaseCommand(
     source.on('SIGINT', onSigint);
     source.on('SIGTERM', onSigterm);
   }
+  // The lease is kept alive while the use case runs; a failed renewal stops new work and leaves the run's own re-reads
+  // (head, status) as its safety.
+  const heartbeat =
+    gate === null
+      ? null
+      : startLeaseHeartbeat({
+          renew: (ms) => gate.renew(Date.parse(nowIsoOf(options)), ms),
+          leaseMs,
+          everyMs: options.releaseHeartbeatMs ?? RELEASE_HEARTBEAT_MS,
+          onLost: () => {
+            useCase.requestStop();
+            io.stderr('conductor worktrees release: the schedule lease could not be renewed; no new run starts\n');
+          },
+        });
   let result: Awaited<ReturnType<typeof useCase.releaseParkedWorktrees>>;
   try {
     const sweep = useCase.releaseParkedWorktrees({
@@ -3307,7 +3320,7 @@ async function worktreesReleaseCommand(
         : {
             maxReleases: WORKTREE_RELEASE_MAX_RUNS,
             maxExamined: WORKTREE_RELEASE_MAX_EXAMINED,
-            deadlineAtMs: Date.now() + WORKTREE_RELEASE_LEASE_MS - WORKTREE_RELEASE_WORST_RUN_MS,
+            deadlineAtMs: Date.now() + WORKTREE_RELEASE_START_WINDOW_MS,
           }),
       ...(graceMinutes === undefined ? {} : { graceMinutes }),
     });
@@ -3317,6 +3330,7 @@ async function worktreesReleaseCommand(
         `conductor worktrees release: interrupted by ${first.signal}; no new run starts, and the lease is held until the run in flight ends\n`,
       );
       await sweep;
+      heartbeat?.stop();
       await releaseOnce();
       io.stderr('conductor worktrees release: the run in flight has ended; the lease was released\n');
       return first.signal === 'SIGINT' ? 130 : 143;
@@ -3325,6 +3339,9 @@ async function worktreesReleaseCommand(
   } finally {
     source.removeListener('SIGINT', onSigint);
     source.removeListener('SIGTERM', onSigterm);
+    // The use case has settled (or the sweep threw) before the heartbeat ends and the lease is freed.
+    await useCase.whenIdle();
+    heartbeat?.stop();
     await releaseOnce();
   }
   io.stdout(`${JSON.stringify(result)}\n`);

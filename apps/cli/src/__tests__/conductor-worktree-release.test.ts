@@ -145,7 +145,7 @@ describe('conductor worktrees release (GCPARK1d)', () => {
     const before = Date.now();
     const liveRequest = live.spy.mock.calls[0]![0] as { dryRun: boolean; maxReleases: number; maxExamined: number; deadlineAtMs: number };
     expect(liveRequest).toMatchObject({ dryRun: false, maxReleases: 1, maxExamined: 16 });
-    // No run is examined after the lease end minus one run's worst case (55 min lease, 50 min run): about 5 minutes.
+    // No run is examined after the first 5 minutes of the command.
     expect(liveRequest.deadlineAtMs).toBeGreaterThan(before + 4 * 60_000);
     expect(liveRequest.deadlineAtMs).toBeLessThanOrEqual(Date.now() + 5 * 60_000);
     const dry = stubbed(stateDir, completed());
@@ -187,6 +187,68 @@ describe('conductor worktrees release (GCPARK1d)', () => {
       const after = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(stateDir));
       expect(await after.claim(Date.parse(NOW), false, 1000, true), signal).toBeNull();
       expect(source.listenerCount('SIGINT') + source.listenerCount('SIGTERM')).toBe(0);
+    }
+  });
+
+  it('keeps the schedule lease alive while a slow run outlasts one lease period, and frees it afterwards', async () => {
+    const stateDir = tempStateDir();
+    let finish: (value: ReleaseParkedWorktreesResult) => void = () => undefined;
+    const slow = new Promise<ReleaseParkedWorktreesResult>((resolve) => {
+      finish = resolve;
+    });
+    const { runtime } = stubbed(stateDir, () => slow);
+    const useCase = runtime.conductor.releaseParkedWorktrees;
+    vi.spyOn(useCase, 'whenIdle').mockImplementation(() => slow.then(() => undefined));
+    const renew = vi.spyOn(WorktreeGcGate.prototype, 'renew');
+    try {
+      // Real clock: the lease lasts 250 ms and is renewed every 60 ms; the run takes 700 ms.
+      const pending = run(runtime, ['release', '--yes'], stateDir, {
+        now: () => new Date().toISOString(),
+        releaseLeaseMs: 250,
+        releaseHeartbeatMs: 60,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      const probe = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(stateDir));
+      expect(await probe.claim(Date.now(), false, 1000, true)).toBe('lock');
+      expect(renew.mock.calls.length).toBeGreaterThanOrEqual(5);
+      expect(renew.mock.calls.every((call) => call[1] === 250)).toBe(true);
+      finish(completed({ dryRun: false }));
+      expect((await pending).code).toBe(0);
+      const after = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(stateDir));
+      expect(await after.claim(Date.now(), false, 1000, true)).toBeNull();
+      const calls = renew.mock.calls.length;
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(renew.mock.calls.length).toBe(calls);
+    } finally {
+      renew.mockRestore();
+    }
+  });
+
+  it('asks the use case to stop and says so when a renewal fails mid-run, and still lets the run settle', async () => {
+    const stateDir = tempStateDir();
+    let finish: (value: ReleaseParkedWorktreesResult) => void = () => undefined;
+    const slow = new Promise<ReleaseParkedWorktreesResult>((resolve) => {
+      finish = resolve;
+    });
+    const { runtime } = stubbed(stateDir, () => slow);
+    const useCase = runtime.conductor.releaseParkedWorktrees;
+    const stop = vi.spyOn(useCase, 'requestStop').mockImplementation(() => undefined);
+    vi.spyOn(useCase, 'whenIdle').mockImplementation(() => slow.then(() => undefined));
+    const renew = vi.spyOn(WorktreeGcGate.prototype, 'renew').mockResolvedValue(false);
+    try {
+      const pending = run(runtime, ['release', '--yes'], stateDir, { now: () => new Date().toISOString(), releaseLeaseMs: 250, releaseHeartbeatMs: 40 });
+      for (let i = 0; i < 100 && stop.mock.calls.length === 0; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(stop).toHaveBeenCalledTimes(1);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(renew).toHaveBeenCalledTimes(1);
+      finish(completed({ dryRun: false, stopped: true }));
+      const result = await pending;
+      expect(result.stderr.join('')).toContain('could not be renewed');
+      expect(result.code).toBe(0);
+    } finally {
+      renew.mockRestore();
     }
   });
 

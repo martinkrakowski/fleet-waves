@@ -256,6 +256,12 @@ export class ReleaseParkedWorktreesUseCase {
       }
       const read = readLaneRunRecord(item);
       if (!read.ok) {
+        // An unreadable record is examined work too: it counts toward the cap.
+        if (examined >= config.maxExamined) {
+          cappedAtExamined = true;
+          break;
+        }
+        examined += 1;
         refused.push({ runId: UNREADABLE_RUN, reason: 'record-malformed' });
         continue;
       }
