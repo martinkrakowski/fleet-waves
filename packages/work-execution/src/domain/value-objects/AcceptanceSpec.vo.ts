@@ -61,6 +61,27 @@ export const MAX_GATE_ARG_CHARACTERS = 4096;
 /** Guards against a pasted shell string (word splitting), not a sandbox: env, interpreters with -c/-e and package scripts still reach a shell. */
 const SHELL_BASENAMES: readonly string[] = ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'csh', 'tcsh'];
 
+/**
+ * The one shell-run shape a project may opt into (profile runner capability `shellTestRunner`):
+ * exactly `sh <tests/...test.sh>` with no further argument. Every path segment starts with a letter, digit,
+ * underscore or hyphen, so `..`, a leading `/` or `-` (`-c`, `-s`) and shell metacharacters cannot match.
+ */
+const SHELL_TEST_SCRIPT = /^tests\/(?:[A-Za-z0-9_][A-Za-z0-9._-]*\/)*[A-Za-z0-9_][A-Za-z0-9._-]*\.test\.sh$/;
+
+/** True when the program's last path segment is a shell name. */
+export function isShellProgram(program: string): boolean {
+  return SHELL_BASENAMES.indexOf(program.slice(program.lastIndexOf('/') + 1)) !== -1;
+}
+
+export function isShellTestRunnerArgv(argv: readonly string[]): boolean {
+  return argv.length === 2 && argv[0] === 'sh' && SHELL_TEST_SCRIPT.test(argv[1] as string);
+}
+
+export interface AcceptanceSpecOptions {
+  /** Default false. Set only from the project profile's installation-side runner capability, never from a brief or manifest. */
+  readonly shellTestRunner?: boolean;
+}
+
 export const ACCEPTANCE_SHELL_STRING_TAIL = 'looks like a shell string; give each argument its own argv entry';
 export const ACCEPTANCE_SHELL_RUN_TAIL = 'must not run a shell';
 
@@ -95,7 +116,7 @@ function coverageError(value: unknown, n: number): string | null {
   return null;
 }
 
-function commandError(value: unknown, n: number): string | null {
+function commandError(value: unknown, n: number, shellTestRunner: boolean): string | null {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     return `AcceptanceSpec command ${n} must be an object with argv and optional coverage`;
   }
@@ -125,11 +146,12 @@ function commandError(value: unknown, n: number): string | null {
   if (program === '' || program !== program.trim() || program.startsWith('-')) {
     return `AcceptanceSpec command ${n} argv[0] must name a program`;
   }
+  const shellTestShape = shellTestRunner && isShellTestRunnerArgv(argv as string[]);
   if (argv.length === 1 && program.includes(' ')) {
     return `AcceptanceSpec command ${n} ${ACCEPTANCE_SHELL_STRING_TAIL}`;
   }
   const lastSegment = program.slice(program.lastIndexOf('/') + 1);
-  if (SHELL_BASENAMES.indexOf(lastSegment) !== -1) {
+  if (SHELL_BASENAMES.indexOf(lastSegment) !== -1 && !shellTestShape) {
     return `AcceptanceSpec command ${n} ${ACCEPTANCE_SHELL_RUN_TAIL}`;
   }
   if (record.coverage !== undefined) {
@@ -142,7 +164,7 @@ export class AcceptanceSpec {
   private constructor(private readonly props: AcceptanceSpecProps) {}
 
   /** Validates untyped input (CLI and stored manifests); never throws. */
-  static create(input: unknown): { success: boolean; value?: AcceptanceSpec; error?: Error } {
+  static create(input: unknown, options?: AcceptanceSpecOptions): { success: boolean; value?: AcceptanceSpec; error?: Error } {
     if (input === null || typeof input !== 'object' || Array.isArray(input)) {
       return { success: false, error: new Error('AcceptanceSpec must be an object') };
     }
@@ -166,7 +188,7 @@ export class AcceptanceSpec {
     const commands: GateCommand[] = [];
     for (let index = 0; index < record.commands.length; index += 1) {
       const n = index + 1;
-      const error = commandError(record.commands[index], n);
+      const error = commandError(record.commands[index], n, options?.shellTestRunner === true);
       if (error !== null) {
         return { success: false, error: new Error(error) };
       }

@@ -874,3 +874,79 @@ describe('nonPassingGatePredicatesOf', () => {
     ]);
   });
 });
+
+
+describe('RequestAttemptAcceptanceUseCase shell test runner opt-in', () => {
+  const SHELL_SPEC = { commitRequired: true, diffCheck: true, commands: [{ argv: ['sh', 'tests/a.test.sh'] }] };
+
+  function shellCase(manifestExtra: Record<string, unknown> = {}) {
+    const manifest = JSON.stringify(
+      { baseCommit: BASE_COMMIT, allowedPathPrefixes: ['src'], acceptanceSpec: SHELL_SPEC, ...manifestExtra },
+      null,
+      2,
+    );
+    const attempt = makeAttempt({
+      briefPackagePath: '.lane/brief.md',
+      briefDigest: simpleDeterministicHexDigest(PROSE + '\n' + manifest),
+    });
+    const artifact = new FakeArtifactPort();
+    artifact.manifest = manifest;
+    const gate = new FakeGatePredicatePort({
+      outcome: 'evaluated',
+      results: [
+        PASS_RESULTS[0],
+        PASS_RESULTS[1],
+        { ...PASS_RESULTS[2], name: 'command 1: sh tests/a.test.sh' },
+      ] as readonly GatePredicateResult[],
+    });
+    return { ...makeDeps({ gate, artifact, attempt }), gate };
+  }
+
+  const profile = (shellTestRunner: boolean | undefined) => ({
+    async readProjectProfile() {
+      return {
+        projectId: 'p',
+        status: 'active' as const,
+        repository: 'r',
+        clones: {},
+        gateProcedures: [],
+        revision: 1,
+        ...(shellTestRunner === undefined ? {} : { shellTestRunner }),
+      };
+    },
+  });
+
+  it('rejects a frozen shell gate at gate time when no profile is wired or the project has not opted in', async () => {
+    for (const profileRead of [undefined, profile(undefined), profile(false)]) {
+      const { deps, gate } = shellCase();
+      const result = await new RequestAttemptAcceptanceUseCase({ ...deps, ...(profileRead ? { profileRead } : {}) })
+        .requestAttemptAcceptance(acceptanceRequest());
+      expect(result.outcome).toBe('rejected');
+      expect(gate.requests).toHaveLength(0);
+    }
+  });
+
+  it('a flag written into the frozen manifest cannot opt in', async () => {
+    const { deps, gate } = shellCase({ shellTestRunner: true, acceptanceSpecOptions: { shellTestRunner: true } });
+    const result = await new RequestAttemptAcceptanceUseCase({ ...deps, profileRead: profile(false) })
+      .requestAttemptAcceptance(acceptanceRequest());
+    expect(result.outcome).toBe('rejected');
+    expect(gate.requests).toHaveLength(0);
+  });
+
+  it('accepts the shell gate when the stored profile opts in, and a failing profile read fails closed', async () => {
+    const { deps, gate } = shellCase();
+    const ok = await new RequestAttemptAcceptanceUseCase({ ...deps, profileRead: profile(true) })
+      .requestAttemptAcceptance(acceptanceRequest());
+    expect(ok.outcome).toBe('accepted');
+    expect(gate.requests[0]?.spec).toEqual(SHELL_SPEC);
+
+    const broken = shellCase();
+    const failed = await new RequestAttemptAcceptanceUseCase({
+      ...broken.deps,
+      profileRead: { readProjectProfile: async () => { throw new Error('down'); } },
+    }).requestAttemptAcceptance(acceptanceRequest());
+    expect(failed.outcome).toBe('rejected');
+    expect(broken.gate.requests).toHaveLength(0);
+  });
+});

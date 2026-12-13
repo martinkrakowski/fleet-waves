@@ -26,6 +26,12 @@ export interface ProjectProfileView {
    * resolve against it.
    */
   readonly defaultBranch?: string | null;
+
+  /**
+   * True only when the operator-set runner capability `shellTestRunner` is the boolean `true`: the
+   * project's gates may run `sh tests/<name>.test.sh`. Absent means false.
+   */
+  readonly shellTestRunner?: boolean;
 }
 
 export interface ProjectProfileReadPort {

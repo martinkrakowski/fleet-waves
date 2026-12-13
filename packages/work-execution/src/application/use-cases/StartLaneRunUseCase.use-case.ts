@@ -417,12 +417,14 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     // exceed the command cap) is refused here with the same brief-rejection
     // shape a prepare would produce, before any reserve.
     const platformGate = isPlatformRepository(profile.repository);
+    // Opt-in from the stored profile only (a brief cannot set it).
+    const specOptions = { shellTestRunner: profile.shellTestRunner === true };
     const parity = !platformGate
       ? ({ ok: true, spec: request.brief.acceptanceSpec, acceptanceChecks: request.brief.acceptanceChecks } as const)
       : applyCiGateParity({
       acceptanceSpec: request.brief.acceptanceSpec,
       ...(request.brief.acceptanceChecks === undefined ? {} : { acceptanceChecks: request.brief.acceptanceChecks }),
-    });
+    }, undefined, specOptions);
     if (!parity.ok) {
       // A shell rejection keeps its class (test 4k): the parity augmentation
       // validates the whole spec, so its shell reason is the spec's own.
@@ -486,7 +488,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     // would refuse on its face. Refusals that need the worktree or the
     // prepare's I/O stay at the brief step below; a rejected brief there
     // releases the reservation and keeps the worktree.
-    const staticBrief = validateStaticBriefRequest(brief);
+    const staticBrief = validateStaticBriefRequest(brief, specOptions);
     if (!staticBrief.ok) {
       return briefRejectionResult(request, staticBrief.reason, staticBrief.reasonClass);
     }
