@@ -32,9 +32,11 @@ import type { FleetCliRuntime } from './composition.js';
 import { CONDUCTOR_HELP, type ConductorCliOptions } from './conductor.js';
 import { runGhSubprocess } from './composition.js';
 import { forgeRepositoryOf } from './conductor-premerge-carry.js';
+import { createLandCarryVerdictPort } from './conductor-land-carry.js';
 import { landCompareCommand, type LandCompareDeps } from './conductor-land-compare.js';
-import { landRepositoryDigest, unavailableLandCarry, unboundRestrictedPaths } from './conductor-land-ports.js';
+import { landRepositoryDigest } from './conductor-land-ports.js';
 import { createLandReceiptHeadPort } from './conductor-land-receipt.js';
+import { createLandRestrictedPathsReader } from './conductor-land-restricted.js';
 import { GH_BINARY_CANDIDATES } from './gh-binary.js';
 import type { CliIo } from './index.js';
 
@@ -266,6 +268,8 @@ export async function landCommand(
     readOnly: flags.mode === 'dry-run',
   });
   const env = deps.env ?? process.env;
+  // Read only when a production binding needs it, so an injected-deps run reads no policy.
+  const singleRepository = deps.receipt !== undefined && deps.carry !== undefined && deps.readRestrictedPaths !== undefined ? false : await installationHasOneRepository(runtime);
   const useCase = new AdoptLandingUseCase({
     meta: deps.meta ?? new GhLandPullRequestMetaReadAdapter({
       owner: repository.owner,
@@ -275,13 +279,24 @@ export async function landCommand(
     }),
     receipt: deps.receipt ?? createLandReceiptHeadPort({
       dir: env['FLEET_LAND_RECEIPT_DIR'],
-      singleRepository: await installationHasOneRepository(runtime),
+      singleRepository,
     }),
-    carry: deps.carry ?? unavailableLandCarry,
+    carry: deps.carry ?? createLandCarryVerdictPort({
+      receiptDir: env['FLEET_LAND_RECEIPT_DIR'],
+      singleRepository,
+      stateDir: options.stateDir,
+      repository,
+      runtime,
+      isProxy,
+      nowIso,
+    }),
     halt: runtime.conductor.halt,
     killallTrainPause: runtime.daemon.killallTrainPause,
     repository: store,
-    readRestrictedPaths: deps.readRestrictedPaths ?? unboundRestrictedPaths,
+    readRestrictedPaths: deps.readRestrictedPaths ?? createLandRestrictedPathsReader({
+      file: env['FLEET_LAND_RESTRICTED_PATHS_FILE'],
+      singleRepository,
+    }),
     isProxy,
   });
   let result: AdoptLandingResult;
