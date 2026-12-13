@@ -61,18 +61,23 @@ interface Options {
   stops?: Map<string, boolean | 'throw'>;
   noGuard?: boolean;
   attempts?: AttemptRecord[];
+  audit?: 'fail' | 'throw' | 'fail-result';
+  onAudit?: (entry: Record<string, unknown>) => void;
+  onSave?: () => void;
+  reservations?: { attemptId: string; held: boolean }[];
 }
 
 function build(options: Options = {}) {
   const records = new Map<string, WorkOrderRecord>((options.workOrders ?? [workOrder()]).map((r) => [r.id, r]));
   const calls: string[] = [];
   const stopCalls: string[] = [];
+  const auditLog: Record<string, unknown>[] = [];
   const states = options.states ?? new Map<string, string>();
   const pr = options.pr ?? snapshot();
   const deps: CloseWorkOrderDependencies = {
     workOrderRepo: {
       async findWorkOrderById(id) { return records.get(id) ?? null; },
-      async saveWorkOrder(record) { calls.push('save'); records.set(record.id, record); },
+      async saveWorkOrder(record) { calls.push('save'); records.set(record.id, record); options.onSave?.(); },
       async listWorkOrdersByProject() { return [...records.values()]; },
     },
     attemptRepo: { async listAttemptsByWorkOrder() { return options.attempts ?? []; } },
@@ -91,7 +96,7 @@ function build(options: Options = {}) {
         return out;
       },
     } as unknown as CloseWorkOrderDependencies['runJournal'],
-    executionJournal: { async listActiveReservations() { return []; } },
+    executionJournal: { async listActiveReservations() { return (options.reservations ?? []) as never; } },
     attemptJournal: { async listJournalEntriesForAttempt() { return []; } },
     now: () => NOW,
     forgeRead: {
@@ -115,6 +120,14 @@ function build(options: Options = {}) {
         return { refused: false as const, result: await work() };
       },
     }),
+    recordCloseAudit: async (entry) => {
+      calls.push(`audit-${entry.phase}`);
+      auditLog.push(entry as unknown as Record<string, unknown>);
+      options.onAudit?.(entry as unknown as Record<string, unknown>);
+      if (options.audit === 'throw') throw new Error('boom');
+      if (options.audit === 'fail-result') return entry.phase === 'intent';
+      return options.audit !== 'fail';
+    },
     recordRunStop: async (runId: string) => {
       stopCalls.push(runId);
       calls.push('stop');
@@ -126,7 +139,7 @@ function build(options: Options = {}) {
   const useCase = new CloseWorkOrderUseCase(deps);
   const closeIt = (overrides: Record<string, unknown> = {}) =>
     useCase.execute({ workOrderId: WO, state: 'merged', nowIso: NOW, pullRequestNumber: 1753, mergeCommitSha: SHA, ...overrides }) as Promise<CloseWorkOrderResult>;
-  return { records, calls, stopCalls, closeIt, useCase };
+  return { records, calls, stopCalls, auditLog, closeIt, useCase };
 }
 
 const refusal = (result: CloseWorkOrderResult): string => (result.outcome === 'refused' ? result.reason : result.outcome);
@@ -311,5 +324,153 @@ describe('WorkOrder entity and mergeEvidence', () => {
     ['not an object', 'x'],
   ])('fromRecord rejects %s', (_name, bad) => {
     expect(() => WorkOrder.fromRecord(workOrder({ mergeEvidence: bad as never }))).toThrow('mergeEvidence');
+  });
+});
+
+describe('close merged by external binding (bindExternal)', () => {
+  const LANE_WO = { laneId: 'lane-cr4a', ownedPaths: ['packages/example/src/a.ts'] };
+  const external = (overrides: Partial<Options> = {}): Options => ({
+    workOrders: [workOrder(LANE_WO)],
+    pr: snapshot({ headRef: 'rescue/cr4a-fix', mergedAtIso: '2026-12-01T00:00:00.000Z' }),
+    files: { outcome: 'found', files: ['packages/example/src/a.ts', 'docs/other.md'] },
+    ...overrides,
+  });
+  const bind = { bindExternal: true };
+
+  it('closes a PR merged before the order was created, with files beyond the owned paths, without the lease', async () => {
+    const h = build(external());
+    const result = await h.closeIt(bind);
+    expect(result).toEqual({
+      outcome: 'closed', workOrderId: WO, state: 'merged', revision: 2,
+      mergeEvidence: { pullRequestNumber: 1753, mergeCommitSha: SHA, repository: 'example-owner/example-repo', source: 'operator-external-binding' },
+    });
+    expect(h.calls).not.toContain('guard');
+    expect(h.records.get(WO)!.state).toBe('merged');
+  });
+
+  it('journals intent before the save and the result after it, ids and codes only', async () => {
+    const h = build(external());
+    await h.closeIt(bind);
+    expect(h.calls.filter((c) => c === 'save' || c.startsWith('audit-'))).toEqual(['audit-intent', 'save', 'audit-result']);
+    expect(h.auditLog).toEqual([
+      { phase: 'intent', workOrderId: WO, pullRequestNumber: 1753, mergeCommitSha: SHA, binding: 'external' },
+      { phase: 'result', workOrderId: WO, pullRequestNumber: 1753, mergeCommitSha: SHA, binding: 'external', outcome: 'closed' },
+    ]);
+  });
+
+  it.each([
+    ['flag without a reference', { workOrderId: WO, state: 'merged', bindExternal: true }],
+    ['a non-true flag', { workOrderId: WO, state: 'merged', pullRequestNumber: 1753, mergeCommitSha: SHA, bindExternal: 'yes' }],
+  ])('refuses invalid-request for %s', async (_name, input) => {
+    const h = build(external());
+    expect(refusal((await h.useCase.execute(input)) as CloseWorkOrderResult)).toBe('invalid-request');
+    expect(h.calls).toEqual([]);
+  });
+
+  it.each([
+    ['open', { pr: snapshot({ state: 'open', headRef: 'rescue/cr4a-fix' }) }, 'pr-not-merged'],
+    ['closed unmerged', { pr: snapshot({ state: 'closed', headRef: 'rescue/cr4a-fix' }) }, 'pr-not-merged'],
+    ['sha differs', { pr: snapshot({ mergeCommitSha: 'e'.repeat(40), headRef: 'rescue/cr4a-fix' }) }, 'pr-sha-mismatch'],
+    ['fork pull request', { pr: snapshot({ isCrossRepository: true, headRef: 'rescue/cr4a-fix' }) }, 'pr-not-bound'],
+    ['other base branch', { pr: snapshot({ baseRef: 'chain/x', headRef: 'rescue/cr4a-fix' }) }, 'pr-not-bound'],
+    ['forge unreadable', { pr: { outcome: 'unavailable', reason: 'x' } as ReadPullRequestResult }, 'pr-unverifiable'],
+    ['head branch without the lane token', { pr: snapshot({ headRef: 'rescue/other-lane' }) }, 'pr-not-bound'],
+    ['zero intersection with the owned paths', { files: { outcome: 'found', files: ['docs/other.md'] } as const }, 'pr-not-bound'],
+    ['changed files unreadable', { files: { outcome: 'unknown', reason: 'files-failed' } as const }, 'pr-unverifiable'],
+    ['claimed by another run', { runs: [run(RUN_A, { workOrderId: 'wo-other', prNumber: 1753 })] }, 'pr-not-bound'],
+    ['claimed by an order under the other platform slug', {
+      workOrders: [workOrder(LANE_WO), workOrder({
+        id: 'wo-other', state: 'merged', repository: 'https://github.com/martinkrakowski/fleet-v2.git',
+        mergeEvidence: { pullRequestNumber: 1753, mergeCommitSha: SHA, repository: 'martinkrakowski/fleet-v2', source: 'operator-pr-reference' },
+      })].map((o) => (o.id === WO ? { ...o, repository: 'https://github.com/martinkrakowski/fleet-waves.git' } : o)),
+    }, 'pr-not-bound'],
+    ['a running run', { runs: [run(RUN_A)], states: new Map([[RUN_A, 'running']]) }, 'run-not-terminal'],
+    ['a parked run', { runs: [run(RUN_A)], states: new Map([[RUN_A, 'parked']]) }, 'run-not-terminal'],
+  ] as const)('refuses %s and saves nothing', async (_name, overrides, reason) => {
+    const h = build(external(overrides as Partial<Options>));
+    expect(refusal(await h.closeIt(bind))).toBe(reason);
+    expect(h.calls).not.toContain('save');
+    expect(h.calls).not.toContain('guard');
+    expect(h.records.get(WO)!.state).toBe('approved');
+  });
+
+  it('refuses audit-unavailable when the intent cannot be recorded, saving nothing', async () => {
+    for (const audit of ['fail', 'throw'] as const) {
+      const h = build(external({ audit }));
+      expect(refusal(await h.closeIt(bind))).toBe('audit-unavailable');
+      expect(h.calls).not.toContain('save');
+    }
+  });
+
+  it('refuses a run created between the first read and the save, saving nothing', async () => {
+    const runs: LaneRunRecord[] = [];
+    const h = build(external({ runs, states: new Map([[RUN_B, 'running']]), onAudit: (e) => { if (e.phase === 'intent') runs.push(run(RUN_B)); } }));
+    const result = await h.closeIt(bind);
+    expect(result).toMatchObject({ outcome: 'refused', reason: 'run-not-terminal', runIds: [RUN_B] });
+    expect(h.calls).not.toContain('save');
+  });
+
+  it('reports a run created between the re-check and the save, and still records the result', async () => {
+    const runs: LaneRunRecord[] = [];
+    const h = build(external({ runs, states: new Map([[RUN_B, 'running']]), onSave: () => { runs.push(run(RUN_B)); } }));
+    const result = await h.closeIt(bind);
+    expect(result).toMatchObject({ outcome: 'closed-late-run', state: 'merged', lateRunIds: [RUN_B] });
+    expect(h.auditLog.at(-1)).toMatchObject({ phase: 'result', outcome: 'closed-late-run' });
+  });
+
+  const startingAttempt = { id: 'attempt-start', workOrderId: WO, state: 'intent-recorded' } as unknown as AttemptRecord;
+
+  it('refuses a start that holds an unfinished attempt with no run record yet, saving nothing', async () => {
+    const attempts: AttemptRecord[] = [];
+    const h = build(external({ attempts, onAudit: (e) => { if (e.phase === 'intent') attempts.push(startingAttempt); } }));
+    expect(await h.closeIt(bind)).toMatchObject({ outcome: 'refused', reason: 'attempt-not-ended', attemptIds: ['attempt-start'] });
+    expect(h.calls).not.toContain('save');
+  });
+
+  it('refuses a held slot that appears before the save, saving nothing', async () => {
+    const attempts: AttemptRecord[] = [{ ...startingAttempt, state: 'ended' } as AttemptRecord];
+    const reservations: { attemptId: string; held: boolean }[] = [];
+    const h = build(external({ attempts, reservations, onAudit: (e) => { if (e.phase === 'intent') reservations.push({ attemptId: 'attempt-start', held: true }); } }));
+    expect(await h.closeIt(bind)).toMatchObject({ outcome: 'refused', reason: 'slot-held', attemptIds: ['attempt-start'] });
+    expect(h.calls).not.toContain('save');
+  });
+
+  it('reports an attempt that appears between the re-check and the save', async () => {
+    const attempts: AttemptRecord[] = [];
+    const h = build(external({ attempts, onSave: () => { attempts.push(startingAttempt); } }));
+    expect(await h.closeIt(bind)).toMatchObject({ outcome: 'closed-late-run', lateRunIds: [], lateAttemptIds: ['attempt-start'] });
+  });
+
+  it.each([
+    ['a longer token ending in the lane token', 'rescue/cr4a-fix', 'lane-r4a', 'refuses'],
+    ['a longer token starting with the lane token', 'rescue/r4ab-fix', 'lane-r4a', 'refuses'],
+    ['the lane token between separators', 'rescue/r4a-fix', 'lane-r4a', 'closes'],
+    ['the lane token as the whole branch', 'r4a', 'lane-r4a', 'closes'],
+    ['the lane token after an underscore at the end', 'helper_r4a', 'lane-r4a', 'closes'],
+  ])('matches the lane token on a boundary: %s', async (_name, headRef, laneId, expected) => {
+    const h = build(external({
+      workOrders: [workOrder({ ...LANE_WO, laneId })],
+      pr: snapshot({ headRef }),
+    }));
+    const result = await h.closeIt(bind);
+    expect(expected === 'closes' ? result.outcome : refusal(result)).toBe(expected === 'closes' ? 'closed' : 'pr-not-bound');
+  });
+
+  it('flags an audit gap when only the result entry fails, the close stands', async () => {
+    const h = build(external({ audit: 'fail-result' }));
+    expect(await h.closeIt(bind)).toMatchObject({ outcome: 'closed', auditGap: true });
+    expect(h.records.get(WO)!.state).toBe('merged');
+  });
+  it('keeps already-terminal, not-found and the lease path without the flag', async () => {
+    const h = build(external({ leaseLive: true }));
+    expect(refusal(await h.closeIt())).toBe('driver-lease-live');
+    const t = build(external({ workOrders: [workOrder({ ...LANE_WO, state: 'merged' })] }));
+    expect(refusal(await t.closeIt(bind))).toBe('already-terminal');
+    expect((await build(external()).closeIt({ ...bind, workOrderId: 'nope' })).outcome).toBe('not-found');
+  });
+
+  it('without the flag a merged-before-created PR and out-of-path files still refuse', async () => {
+    const h = build(external());
+    expect(refusal(await h.closeIt())).toBe('pr-not-bound');
   });
 });
