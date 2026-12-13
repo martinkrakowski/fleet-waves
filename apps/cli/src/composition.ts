@@ -2069,6 +2069,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     runJournal: conductor.laneRunJournal,
     cutoverJournal,
     computeDigest: sha256HexDigest,
+    profileRead: conductor.profileRead,
     mintEntryId: daemon.newUlid,
     now: daemon.now,
   });

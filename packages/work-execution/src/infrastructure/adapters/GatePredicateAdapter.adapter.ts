@@ -86,7 +86,7 @@ import type {
   CheckCoverage,
   EvidenceResultValue,
 } from '@fleet/evidence-and-acceptance';
-import { MAX_GATE_ARGV_ENTRIES, MAX_GATE_ARG_CHARACTERS, MAX_GATE_COMMANDS, gateCommandPredicateName } from '../../domain/value-objects/AcceptanceSpec.vo.js';
+import { MAX_GATE_ARGV_ENTRIES, MAX_GATE_ARG_CHARACTERS, MAX_GATE_COMMANDS, gateCommandPredicateName, isShellTestRunnerArgv } from '../../domain/value-objects/AcceptanceSpec.vo.js';
 import type { GateCommand } from '../../domain/value-objects/AcceptanceSpec.vo.js';
 import {
   isCiOrderedGateCommandList,
@@ -660,18 +660,31 @@ function isTypecheckCommand(command: GateCommand): boolean {
  * The fixed command argv for running one argv inside the worktree through the
  * trusted wrapper, optionally prefixed with the host's gate-slot throttle.
  */
+/**
+ * The wrapper for the one shell shape a gate may run, `sh tests/<name>.test.sh`. The realpath checks run in the same
+ * step as the exec, on the host that runs the command: the script's directory must resolve inside the worktree's own
+ * `tests` directory (no symlinked `tests` or subdirectory), and the script must be a regular file, not a symlink.
+ */
+const SHELL_TEST_GUARD_SCRIPT =
+  'cd -- "$1" || exit 126; s=$2; shift 2; root=$(pwd -P) || exit 126; ' +
+  'd=$(cd -- "${s%/*}" 2>/dev/null && pwd -P) || exit 126; ' +
+  'case $d in "$root"/tests|"$root"/tests/*) ;; *) exit 126;; esac; ' +
+  '[ -f "$s" ] && [ ! -L "$s" ] || exit 126; exec "$@"';
+
 function worktreeCommandArgv(
   worktreePath: string,
   gateSlot: GateSlotConfiguration | undefined,
   commandArgv: readonly string[],
   waitSeconds: number,
+  shellTestScript?: string,
 ): string[] {
   return [
     'sh',
     '-c',
-    'cd -- "$1" && shift && exec "$@"',
-    'fleet-gate',
+    shellTestScript === undefined ? 'cd -- "$1" && shift && exec "$@"' : SHELL_TEST_GUARD_SCRIPT,
+    shellTestScript === undefined ? 'fleet-gate' : 'fleet-gate-test',
     worktreePath,
+    ...(shellTestScript === undefined ? [] : [shellTestScript]),
     ...(gateSlot === undefined
       ? []
       : [
@@ -2408,6 +2421,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       gateSlot,
       [...ciEnvPrefix(command), ...command.argv],
       waitSeconds,
+      isShellTestRunnerArgv(command.argv) ? command.argv[1] : undefined,
     );
     // KF-30b: with a declared gate slot, exit 75 whose LAST stderr line (after
     // one trailing newline) is the fixed `gate-slot` line is host congestion,

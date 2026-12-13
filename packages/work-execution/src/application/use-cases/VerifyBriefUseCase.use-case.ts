@@ -51,6 +51,8 @@ import type {
   VerifyBriefUnverifiedReason,
 } from '../ports/in/VerifyBriefPort.in-port.js';
 import { VERIFY_BRIEF_DEFAULT_MANIFEST_PATH, VERIFY_BRIEF_DEFAULT_PROSE_PATH } from '../ports/in/VerifyBriefPort.in-port.js';
+import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
+import { resolveShellTestRunner } from './shell-test-runner-opt-in.js';
 
 export interface VerifyBriefDependencies {
   readonly workOrderRepo: Pick<WorkOrderRepositoryPort, 'findWorkOrderById'>;
@@ -59,6 +61,8 @@ export interface VerifyBriefDependencies {
   readonly computeDigest: (content: string) => string;
   /** Independent review port; omitted at runtime fails closed as `unverified`. */
   readonly reviews: Pick<ReviewRequestPort, 'requestReview'>;
+  /** Resolves the project's `shellTestRunner` gate opt-in from the stored profile; absent means never opted in. */
+  readonly profileRead?: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
 }
 
 const HEX_64 = /^[0-9a-f]{64}$/;
@@ -480,6 +484,7 @@ export class VerifyBriefUseCase implements VerifyBriefPort {
       return refuse('owned-paths-mismatch', null);
     }
 
+    const shellTestRunner = await resolveShellTestRunner(this.deps.profileRead, workOrderRecord.projectId);
     const read = readBriefPackageManifest(
       {
         manifestRaw,
@@ -496,7 +501,7 @@ export class VerifyBriefUseCase implements VerifyBriefPort {
         // reduce any acceptance spec to `{}` and break `AcceptanceSpec.create`.
         acceptanceSpec: manifestPaths.acceptanceSpec,
       },
-      { computeDigest },
+      { computeDigest, shellTestRunner },
     );
     if (!read.ok) {
       return refuse('malformed-package', read.code);

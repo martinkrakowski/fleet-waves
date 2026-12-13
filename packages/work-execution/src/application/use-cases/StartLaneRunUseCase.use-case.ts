@@ -420,6 +420,8 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     // exceed the command cap) is refused here with the same brief-rejection
     // shape a prepare would produce, before any reserve.
     const platformGate = isPlatformRepository(profile.repository);
+    // Opt-in from the stored profile only (a brief cannot set it).
+    const specOptions = { shellTestRunner: profile.shellTestRunner === true };
     // CB2b: which hosts may run this project's lanes. The profile is the one
     // source: its repository decides platform membership and its clone entries
     // name the hosts that hold a clone.
@@ -433,7 +435,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       : applyCiGateParity({
       acceptanceSpec: request.brief.acceptanceSpec,
       ...(request.brief.acceptanceChecks === undefined ? {} : { acceptanceChecks: request.brief.acceptanceChecks }),
-    });
+    }, undefined, specOptions);
     if (!parity.ok) {
       // A shell rejection keeps its class (test 4k): the parity augmentation
       // validates the whole spec, so its shell reason is the spec's own.
@@ -497,7 +499,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     // would refuse on its face. Refusals that need the worktree or the
     // prepare's I/O stay at the brief step below; a rejected brief there
     // releases the reservation and keeps the worktree.
-    const staticBrief = validateStaticBriefRequest(brief);
+    const staticBrief = validateStaticBriefRequest(brief, specOptions);
     if (!staticBrief.ok) {
       return briefRejectionResult(request, staticBrief.reason, staticBrief.reasonClass);
     }
