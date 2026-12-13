@@ -25,6 +25,7 @@ import {
   InspectLaneRunsUseCase,
   KillallHaltMarkerAdapter,
   LaneRunJournalAdapter,
+  RUN_JOURNAL_LOCK_WAIT_MS,
   LaneRunRepositoryAdapter,
   ListConductorPassesUseCase,
   ListLaneRunsUseCase,
@@ -171,6 +172,8 @@ export function composeConductor(input: ComposeConductorInput) {
     input.laneRunJournal ??
     new LaneRunJournalAdapter({
       stateDir,
+      // The driver's appends queue behind each other on a large journal; the daemon gets its own adapter.
+      lockTimeoutMs: RUN_JOURNAL_LOCK_WAIT_MS,
       // Journal writes carry the run's own lease token, so they verify against
       // the run's lease, not the driver lease.
       verifyFence: (token, nowIso, runId) =>
