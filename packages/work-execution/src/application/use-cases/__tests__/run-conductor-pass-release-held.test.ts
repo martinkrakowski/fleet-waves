@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ConductorDriverLeaseAdapter } from '../../../infrastructure/adapters/ConductorDriverLeaseAdapter.adapter.js';
 import { ConductorHaltAdapter } from '../../../infrastructure/adapters/ConductorHaltAdapter.adapter.js';
-import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
+import { LaneRunJournalAdapter, resetRunJournalReadCache } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { RunConductorPassUseCase } from '../RunConductorPassUseCase.use-case.js';
 
@@ -116,4 +116,9 @@ describe('RunConductorPassUseCase held work-order release (HLD1b3)', () => {
       expect(vi.getTimerCount()).toBe(0);
     },
   );
+});
+
+// STATUSCOST1b: no retained run-journal parse outlives a test that writes the file directly.
+afterEach(() => {
+  resetRunJournalReadCache();
 });

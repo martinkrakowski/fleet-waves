@@ -23,6 +23,7 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor worktrees gc [--dry-run]
        fleet-v2 conductor worktrees bundle
        fleet-v2 conductor worktrees orphans [--apply]
+       fleet-v2 conductor worktrees release [--dry-run] [--yes] [--grace-minutes N]
        fleet-v2 conductor premerge attest --run <runId> [--yes]
        fleet-v2 conductor pass-health [--max-age-minutes <n>]
        fleet-v2 conductor release-due [--checkout <abs>] [--min-interval-minutes <n>]

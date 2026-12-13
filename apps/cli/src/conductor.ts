@@ -116,6 +116,7 @@ import {
   sweepWorktrees,
 } from './conductor-worktree-gc.js';
 import { fileWorktreeGcScheduleStore } from './conductor-worktree-gc-state.js';
+import { RELEASE_HEARTBEAT_MS, RELEASE_LEASE_MS, startLeaseHeartbeat } from './conductor-lease-heartbeat.js';
 import { buildLiveConductorDriver, buildDryRunConductorDriver, type ConductorDriver, type DryRunStores } from './conductor-wiring.js';
 import { ConductorPassOutcomeStore, passOutcomeStoreOf, sanitizeOutcomeReasonCode, type ConductorPassOutcomeInput } from './conductor-pass-outcomes.js';
 import { withFileLock } from './file-store.js';
@@ -163,6 +164,9 @@ export interface ConductorCliOptions {
   readonly signalSource?: Pick<NodeJS.Process, 'on' | 'removeListener'>;
   /** GCW4: the longest a signalled gc sweep waits for its in-flight call before releasing the lease; tests only; production uses the process default (20 s). */
   readonly signalGraceMs?: number;
+  /** GCPARK1d: the lease a live `worktrees release` holds and how often it renews it; tests only (production: 15 min and 5 min). */
+  readonly releaseLeaseMs?: number;
+  readonly releaseHeartbeatMs?: number;
 }
 
 export const CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
@@ -179,6 +183,7 @@ export const CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor worktrees gc [--dry-run]
        fleet-v2 conductor worktrees bundle
        fleet-v2 conductor worktrees orphans [--apply]
+       fleet-v2 conductor worktrees release [--dry-run] [--yes] [--grace-minutes N]
        fleet-v2 conductor premerge attest --run <runId> [--yes]
 ${conductorSubcommandUsageLines()}
 
@@ -854,7 +859,14 @@ async function startCommand(
   if (result.outcome === 'no-capacity') {
     const blocked = safeOwnDataValue(result, 'blockedBy').value;
     const sanitized = sanitizeAdmissionBlockersForOutput(blocked);
-    io.stdout(`${JSON.stringify(sanitized === undefined ? { outcome: 'no-capacity' } : { outcome: 'no-capacity', blockedBy: sanitized })}\n`);
+    const reason = admissionReasonCode(safeOwnDataValue(result, 'reason').value);
+    io.stdout(
+      `${JSON.stringify({
+        outcome: 'no-capacity',
+        ...(reason === undefined ? {} : { reason }),
+        ...(sanitized === undefined ? {} : { blockedBy: sanitized }),
+      })}\n`,
+    );
     const line = formatAdmissionNoCapacityLog(blocked);
     if (line !== null) {
       io.stderr(`conductor start: ${line}\n`);
@@ -903,19 +915,22 @@ function ownDataValue(source: object, key: string): { readonly present: boolean;
 /** The blockers an admission refusal names (the shape `StartLaneRunResult` carries on `no-capacity`). */
 type LaneRunAdmissionBlockers = NonNullable<Extract<StartLaneRunResult, { readonly outcome: 'no-capacity' }>['blockedBy']>;
 
-/** `ownDataValue` that never throws: a throwing or revoked-Proxy descriptor trap reads as absent. */
+/** `ownDataValue` that never throws: a Proxy is refused before any trap can run, and a throwing descriptor reads as absent. */
 function safeOwnDataValue(source: object, key: string): { readonly present: boolean; readonly value?: unknown } {
   try {
+    if (types.isProxy(source)) {
+      return { present: false };
+    }
     return ownDataValue(source, key);
   } catch {
     return { present: false };
   }
 }
 
-/** `Array.isArray` that never throws: a revoked Proxy is not an array. */
+/** `Array.isArray` that never throws: a Proxy (revoked or not) is refused and is not an array. */
 function safeIsArray(value: unknown): value is readonly unknown[] {
   try {
-    return Array.isArray(value);
+    return !types.isProxy(value) && Array.isArray(value);
   } catch {
     return false;
   }
@@ -935,8 +950,6 @@ function safeArrayLength(value: readonly unknown[]): number | null {
 const ADMISSION_BLOCKER_RAW_MAX_CHARS = 4096;
 /** The longest displayed blocker or unreadable id, in characters. */
 const ADMISSION_BLOCKER_ID_MAX_CHARS = 120;
-/** The longest displayed owned path, in characters. */
-const ADMISSION_BLOCKER_PATH_MAX_CHARS = 240;
 /** The most blockers (and unreadable work orders) one log line names. */
 const ADMISSION_BLOCKER_LOG_LIMIT = 5;
 /** The most array entries one blocker list is read through. */
@@ -1019,6 +1032,67 @@ function boundText(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 3)}...` : text;
 }
 
+/** The closed set of admission refusal reasons a `no-capacity` answer may carry on stdout. */
+const ADMISSION_REASON_CODES = ['dependency-pending', 'path-overlap'] as const;
+type AdmissionReasonCode = (typeof ADMISSION_REASON_CODES)[number];
+
+function admissionReasonCode(value: unknown): AdmissionReasonCode | undefined {
+  return ADMISSION_REASON_CODES.find((code) => code === value);
+}
+
+/** A work-order id token: bounded, no whitespace, slash or control character, and never credential-shaped. */
+const ADMISSION_ID_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
+/** The most pending dependency ids one stdout document names. */
+const ADMISSION_PENDING_OUTPUT_LIMIT = 64;
+
+function isAdmissionIdToken(value: unknown): value is string {
+  return typeof value === 'string' && ADMISSION_ID_TOKEN.test(value) && !looksLikeCredential(value);
+}
+
+/** An overlap's owned path as a closed code, never the raw (untrusted) path text. */
+function overlapPathCode(path: string): 'whole-work-order' | 'path-overlap' {
+  return path === '(whole work order)' ? 'whole-work-order' : 'path-overlap';
+}
+
+interface PendingDependencies {
+  /** Valid, deduplicated id tokens, in order, bounded. */
+  readonly ids: readonly string[];
+  /** The array's full length; larger than `validCount` when entries were invalid or duplicate. */
+  readonly count: number;
+  /** How many valid unique ids the array held, before `ids` was bounded. */
+  readonly validCount: number;
+}
+
+/**
+ * `pendingDependencies` read as a dense array of strings; `null` when absent, not an array, sparse, over the scan
+ * limit or unreadable (never `[]` or partial garbage).
+ */
+function readPendingDependencies(source: object): PendingDependencies | null {
+  const field = safeOwnDataValue(source, 'pendingDependencies');
+  if (!field.present || !safeIsArray(field.value)) {
+    return null;
+  }
+  const length = safeArrayLength(field.value);
+  if (length === null || length > ADMISSION_BLOCKER_ARRAY_SCAN_LIMIT) {
+    return null;
+  }
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (let index = 0; index < length; index += 1) {
+    const entry = safeOwnDataValue(field.value, String(index));
+    if (!entry.present) {
+      return null;
+    }
+    if (isAdmissionIdToken(entry.value) && !seen.has(entry.value)) {
+      seen.add(entry.value);
+      if (ids.length < ADMISSION_PENDING_OUTPUT_LIMIT) {
+        ids.push(entry.value);
+      }
+    }
+  }
+  return { ids, count: length, validCount: seen.size };
+}
+
 interface BlockerStrings {
   /** The field's full array length (never capped by the scan limit); 0 when absent or unreadable. */
   readonly length: number;
@@ -1040,7 +1114,11 @@ function readBlockerStrings(source: object, key: string): BlockerStrings | null 
   const scan = Math.min(length, ADMISSION_BLOCKER_ARRAY_SCAN_LIMIT);
   for (let index = 0; index < scan; index += 1) {
     const entry = safeOwnDataValue(field.value, String(index));
-    if (entry.present && typeof entry.value === 'string') {
+    if (!entry.present) {
+      // A hole or an accessor: the list is not a dense array, so the field is omitted, never partly read.
+      return null;
+    }
+    if (typeof entry.value === 'string') {
       strings.push(entry.value);
     }
   }
@@ -1067,13 +1145,17 @@ function readBlockerOverlaps(source: object): readonly BlockerOverlapRead[] | nu
   const scan = Math.min(length, ADMISSION_BLOCKER_ARRAY_SCAN_LIMIT);
   for (let index = 0; index < scan; index += 1) {
     const entry = safeOwnDataValue(field.value, String(index));
-    if (!entry.present || typeof entry.value !== 'object' || entry.value === null || safeIsArray(entry.value)) {
+    if (!entry.present) {
+      // A hole or an accessor: the list is not a dense array, so the field is omitted, never partly read.
+      return null;
+    }
+    if (typeof entry.value !== 'object' || entry.value === null || safeIsArray(entry.value)) {
       continue;
     }
     const kind = safeOwnDataValue(entry.value, 'kind');
     const id = safeOwnDataValue(entry.value, 'id');
     const path = safeOwnDataValue(entry.value, 'path');
-    if ((kind.value === 'run' || kind.value === 'attempt') && typeof id.value === 'string' && typeof path.value === 'string') {
+    if ((kind.value === 'run' || kind.value === 'attempt') && isAdmissionIdToken(id.value) && typeof path.value === 'string') {
       overlaps.push({ kind: kind.value, id: id.value, path: path.value });
     }
   }
@@ -1082,7 +1164,7 @@ function readBlockerOverlaps(source: object): readonly BlockerOverlapRead[] | nu
 
 /** `blockedBy` as an object; `null` for a non-object, an array or a revoked Proxy (whose prototype read throws). */
 function blockersObject(blockedBy: unknown): object | null {
-  if (blockedBy === null || typeof blockedBy !== 'object' || safeIsArray(blockedBy)) {
+  if (blockedBy === null || typeof blockedBy !== 'object' || types.isProxy(blockedBy) || safeIsArray(blockedBy)) {
     return null;
   }
   try {
@@ -1098,7 +1180,9 @@ function blockersObject(blockedBy: unknown): object | null {
  * control and credential-redacted (ordinary ids and paths are unchanged), lists read up to 10_000 entries,
  * malformed entries dropped. `undefined` for anything that is not an object. Never throws, never runs a getter.
  */
-export function sanitizeAdmissionBlockersForOutput(blockedBy: unknown): LaneRunAdmissionBlockers | undefined {
+export function sanitizeAdmissionBlockersForOutput(
+  blockedBy: unknown,
+): (LaneRunAdmissionBlockers & { readonly pendingDependencyCount?: number }) | undefined {
   const source = blockersObject(blockedBy);
   if (source === null) {
     return undefined;
@@ -1107,17 +1191,23 @@ export function sanitizeAdmissionBlockersForOutput(blockedBy: unknown): LaneRunA
     readBlockerStrings(source, key)?.strings.map(sanitizeBlockerText) ?? null;
   const overlaps = readBlockerOverlaps(source);
   const unreadable = clean('unreadable');
+  const pending = readPendingDependencies(source);
   return {
     runIds: clean('runIds') ?? [],
     attemptIds: clean('attemptIds') ?? [],
     ...(unreadable === null ? {} : { unreadable }),
+    ...(pending === null || pending.count === 0
+      ? {}
+      : pending.ids.length > 0
+        ? { pendingDependencies: pending.ids }
+        : { pendingDependencyCount: pending.count }),
     ...(overlaps === null
       ? {}
       : {
           overlaps: overlaps.map((overlap) => ({
             kind: overlap.kind,
             id: sanitizeBlockerText(overlap.id),
-            path: sanitizeBlockerText(overlap.path),
+            path: overlapPathCode(overlap.path),
           })),
         }),
   };
@@ -1190,10 +1280,12 @@ export function formatAdmissionNoCapacityLog(blockedBy: unknown): string | null 
     const runs = readBlockerStrings(source, 'runIds');
     const attempts = readBlockerStrings(source, 'attemptIds');
     const unreadable = readBlockerStrings(source, 'unreadable');
+    const pending = readPendingDependencies(source);
     const runCount = runs?.length ?? 0;
     const attemptCount = attempts?.length ?? 0;
     const unreadableCount = unreadable?.length ?? 0;
-    if (runCount === 0 && attemptCount === 0 && unreadableCount === 0) {
+    const pendingCount = pending?.validCount ?? 0;
+    if (runCount === 0 && attemptCount === 0 && unreadableCount === 0 && pendingCount === 0) {
       return null;
     }
     const overlaps = readBlockerOverlaps(source) ?? [];
@@ -1206,7 +1298,7 @@ export function formatAdmissionNoCapacityLog(blockedBy: unknown): string | null 
       const overlap = overlaps.find((entry) => entry.kind === candidate.kind && entry.id === candidate.id);
       return overlap === undefined
         ? id
-        : `${id} (${boundText(sanitizeBlockerText(overlap.path), ADMISSION_BLOCKER_PATH_MAX_CHARS)})`;
+        : `${id} (${overlapPathCode(overlap.path)})`;
     });
     const total = runCount + attemptCount;
     let line = `blocked by ${runCount} run(s) and ${attemptCount} reservation(s)`;
@@ -1224,6 +1316,10 @@ export function formatAdmissionNoCapacityLog(blockedBy: unknown): string | null 
       if (unreadableCount > ADMISSION_BLOCKER_LOG_LIMIT) {
         line += `, +${unreadableCount - ids.length} more`;
       }
+    }
+    if (pending !== null && pendingCount > 0) {
+      const shownIds = pending.ids.slice(0, ADMISSION_BLOCKER_LOG_LIMIT);
+      line += `; pending dependencies: ${shownIds.join(', ')}${pending.validCount > shownIds.length ? `, +${pending.validCount - shownIds.length} more` : ''}`;
     }
     return line;
   } catch {
@@ -2976,8 +3072,11 @@ async function worktreesCommand(
   runtime: FleetCliRuntime,
   options: ConductorCliOptions,
 ): Promise<number> {
-  const usage = `conductor worktrees takes exactly: gc [--dry-run] | bundle | orphans [--apply]\n${CONDUCTOR_HELP}\n`;
+  const usage = `conductor worktrees takes exactly: gc [--dry-run] | bundle | orphans [--apply] | release [--dry-run] [--yes] [--grace-minutes N]\n${CONDUCTOR_HELP}\n`;
   const [action, ...rest] = argv;
+  if (action === 'release') {
+    return worktreesReleaseCommand(rest, usage, io, runtime, options);
+  }
   if (action === 'orphans') {
     return worktreesOrphansCommand(rest, usage, io, runtime, options);
   }
@@ -3083,6 +3182,168 @@ function printWorktreeSummary(summary: Awaited<ReturnType<typeof sweepWorktrees>
     (summary.idleWorktrees === null || summary.idleWorktrees.unknown === 0)
     ? 0
     : 1;
+}
+
+/**
+ * A live `worktrees release` holds a 15-minute lease and renews it every 5 minutes while the use case runs (see
+ * `startLeaseHeartbeat`), so a run of any length keeps the schedule and a crashed command frees it within 15 minutes.
+ * It releases at most one run per command and examines at most 16 parked runs, none after the first 5 minutes of
+ * the command, so skipped or refused runs cannot hold the lease while no run has started.
+ */
+const WORKTREE_RELEASE_MAX_RUNS = 1;
+const WORKTREE_RELEASE_START_WINDOW_MS = 5 * 60_000;
+const WORKTREE_RELEASE_MAX_EXAMINED = 16;
+
+/**
+ * GCPARK1d: `conductor worktrees release [--dry-run] [--yes] [--grace-minutes N]`. Releases the worktrees
+ * of runs parked longer than the grace (default 30 minutes): the head is archived and pushed to the run's
+ * own branch, uncommitted edits are saved as an exactly-verified patch, then the worktree is removed and a
+ * fact is journalled so a resume can recreate it. Without `--yes` it behaves as `--dry-run` and removes
+ * nothing. A live run needs a durable state directory and claims the same worktree-schedule lease as
+ * `worktrees gc`, so the two never run together; the lease (55 minutes) covers the one run a command releases.
+ * SIGINT or SIGTERM asks the use case to stop (no new run, and a run before its destructive steps ends untouched),
+ * and the lease is released only after the use case has settled, never while it is still running (exit 130 or 143).
+ * Prints one JSON document; a `journal-failed` refusal (the
+ * tree is gone and the branch pushed, but no fact was written) also prints the branch and patch path to
+ * stderr. Exit 0 when nothing was refused, 1 otherwise, 2 on a usage error.
+ */
+async function worktreesReleaseCommand(
+  rest: readonly string[],
+  usage: string,
+  io: CliIo,
+  runtime: FleetCliRuntime,
+  options: ConductorCliOptions,
+): Promise<number> {
+  let dryRunFlag = false;
+  let yes = false;
+  let graceMinutes: number | undefined;
+  for (let index = 0; index < rest.length; index += 1) {
+    const arg = rest[index];
+    if (arg === '--dry-run') {
+      dryRunFlag = true;
+    } else if (arg === '--yes') {
+      yes = true;
+    } else if (arg === '--grace-minutes' && graceMinutes === undefined) {
+      const value = rest[index + 1];
+      if (value === undefined || !/^[0-9]{1,5}$/.test(value)) {
+        io.stderr(usage);
+        return 2;
+      }
+      graceMinutes = Number(value);
+      index += 1;
+    } else {
+      io.stderr(usage);
+      return 2;
+    }
+  }
+  if (options.stateDir === undefined) {
+    io.stderr(
+      `conductor worktrees release needs a durable state directory (--state-dir or FLEET_STATE_DIR)\n${CONDUCTOR_HELP}\n`,
+    );
+    return 2;
+  }
+  const dryRun = dryRunFlag || !yes;
+  const leaseMs = options.releaseLeaseMs ?? RELEASE_LEASE_MS;
+  const gate = dryRun ? null : new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(options.stateDir));
+  if (gate !== null) {
+    const blocked = await gate.claim(Date.parse(nowIsoOf(options)), false, leaseMs, true);
+    if (blocked !== null) {
+      io.stderr('conductor worktrees release: the worktree schedule is held or unusable (' + blocked + '); try again later\n');
+      return 1;
+    }
+  }
+  // A signal asks the use case to stop; the handler only sets a flag. The lease is released only after the use
+  // case has settled, so the schedule never shows the lease free while a release is still pushing or removing.
+  const useCase = runtime.conductor.releaseParkedWorktrees;
+  let releasing: Promise<void> | null = null;
+  const releaseOnce = (): Promise<void> =>
+    (releasing ??= useCase
+      .whenIdle()
+      .then(() => gate?.release())
+      .catch(() => undefined));
+  let resolveInterrupted: (signal: NodeJS.Signals) => void = () => undefined;
+  const interrupted = new Promise<NodeJS.Signals>((resolve) => {
+    resolveInterrupted = resolve;
+  });
+  let signalled = false;
+  const onSignal = (signal: NodeJS.Signals): void => {
+    if (!signalled) {
+      signalled = true;
+      useCase.requestStop();
+      resolveInterrupted(signal);
+    }
+  };
+  const onSigint = (): void => onSignal('SIGINT');
+  const onSigterm = (): void => onSignal('SIGTERM');
+  const source = options.signalSource ?? process;
+  if (gate !== null) {
+    source.on('SIGINT', onSigint);
+    source.on('SIGTERM', onSigterm);
+  }
+  // The lease is kept alive while the use case runs; a failed renewal stops new work and leaves the run's own re-reads
+  // (head, status) as its safety.
+  const heartbeat =
+    gate === null
+      ? null
+      : startLeaseHeartbeat({
+          renew: (ms) => gate.renew(Date.parse(nowIsoOf(options)), ms),
+          leaseMs,
+          everyMs: options.releaseHeartbeatMs ?? RELEASE_HEARTBEAT_MS,
+          onLost: () => {
+            useCase.requestStop();
+            io.stderr('conductor worktrees release: the schedule lease could not be renewed; no new run starts\n');
+          },
+        });
+  let result: Awaited<ReturnType<typeof useCase.releaseParkedWorktrees>>;
+  try {
+    const sweep = useCase.releaseParkedWorktrees({
+      dryRun,
+      nowIso: nowIsoOf(options),
+      ...(dryRun
+        ? {}
+        : {
+            maxReleases: WORKTREE_RELEASE_MAX_RUNS,
+            maxExamined: WORKTREE_RELEASE_MAX_EXAMINED,
+            deadlineAtMs: Date.now() + WORKTREE_RELEASE_START_WINDOW_MS,
+          }),
+      ...(graceMinutes === undefined ? {} : { graceMinutes }),
+    });
+    const first = await Promise.race([sweep.then((value) => ({ value })), interrupted.then((signal) => ({ signal }))]);
+    if ('signal' in first) {
+      io.stderr(
+        `conductor worktrees release: interrupted by ${first.signal}; no new run starts, and the lease is held until the run in flight ends\n`,
+      );
+      await sweep;
+      heartbeat?.stop();
+      await releaseOnce();
+      io.stderr('conductor worktrees release: the run in flight has ended; the lease was released\n');
+      return first.signal === 'SIGINT' ? 130 : 143;
+    }
+    result = first.value;
+  } finally {
+    source.removeListener('SIGINT', onSigint);
+    source.removeListener('SIGTERM', onSigterm);
+    // The use case has settled (or the sweep threw) before the heartbeat ends and the lease is freed.
+    await useCase.whenIdle();
+    heartbeat?.stop();
+    await releaseOnce();
+  }
+  io.stdout(`${JSON.stringify(result)}\n`);
+  if (result.outcome !== 'completed') {
+    return 1;
+  }
+  for (const refusal of result.refused) {
+    if (refusal.reason === 'journal-failed') {
+      io.stderr(
+        `conductor worktrees release: ${refusal.runId} was removed and pushed but its release fact was not journalled; ` +
+          `branch ${refusal.branchName ?? 'unknown'}, saved patch ${refusal.patchPath ?? 'none'}\n`,
+      );
+    }
+  }
+  if (result.stoppedAtDeadline === true || result.cappedAtExamined === true) {
+    io.stderr('conductor worktrees release: stopped before every parked run was looked at; run it again\n');
+  }
+  return result.refused.length > 0 ? 1 : 0;
 }
 
 /** The longest one dry-run survey of orphan worktrees runs before it reports `capped`. */

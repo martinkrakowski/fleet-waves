@@ -46,6 +46,10 @@ export type LandAdoptionStatus = (typeof LAND_ADOPTION_STATUSES)[number];
 export const LAND_RE_REVIEW_KINDS = ['luna-recheck', 'fable-pass'] as const;
 export type LandReReviewKind = (typeof LAND_RE_REVIEW_KINDS)[number];
 
+/** Whether an adoption is only observed (`shadow`) or acted on (`live`). Absent reads as not live. */
+export const LAND_ADOPTION_MODES = ['shadow', 'live'] as const;
+export type LandAdoptionMode = (typeof LAND_ADOPTION_MODES)[number];
+
 export const LAND_OWNER_OK_FLAGS = ['one-way-door', 'restricted-area', 'security-scope', 'data-safety-scope'] as const;
 export type LandOwnerOkFlag = (typeof LAND_OWNER_OK_FLAGS)[number];
 
@@ -94,6 +98,8 @@ export interface LandAdoptionRecord {
   readonly status: LandAdoptionStatus;
   /** Present only once the adoption is `review-stale`. */
   readonly reReviewKind?: LandReReviewKind;
+  /** Absent means not live (B6/B10 read it that way). */
+  readonly mode?: LandAdoptionMode;
 }
 
 export type LandAdoptionRead =
@@ -104,7 +110,7 @@ const RECORD_REQUIRED = [
   'schemaVersion', 'repositoryDigest', 'pullRequest', 'baseBranch', 'tier', 'reviewedHeadOid', 'receiptDigest',
   'receiptKind', 'receiptModelFamily', 'reviewedPaths', 'ownerOk', 'adopter', 'adoptedAtIso', 'status',
 ] as const;
-const RECORD_KEYS = [...RECORD_REQUIRED, 'reReviewKind'] as const;
+const RECORD_KEYS = [...RECORD_REQUIRED, 'reReviewKind', 'mode'] as const;
 const OWNER_OK_KEYS = ['flag', 'reference', 'dateIso'] as const;
 
 const INVALID_READ: LandAdoptionRead = Object.freeze({ ok: false, reason: 'invalid-input' });
@@ -192,6 +198,7 @@ export function readLandAdoption(input: unknown, isProxy: IsProxy): LandAdoption
     const receiptFull = typeof snapshot.receiptDigest === 'string' && HEX_DIGEST.test(snapshot.receiptDigest) &&
       isText(snapshot.receiptKind) && isText(snapshot.receiptModelFamily);
     const hasKind = Object.hasOwn(snapshot, 'reReviewKind');
+    const hasMode = Object.hasOwn(snapshot, 'mode');
     const status = snapshot.status;
     if (
       snapshot.schemaVersion !== LAND_ADOPTION_SCHEMA_VERSION ||
@@ -206,7 +213,8 @@ export function readLandAdoption(input: unknown, isProxy: IsProxy): LandAdoption
       !isText(snapshot.adopter) || !isIso(snapshot.adoptedAtIso) ||
       !isMember(LAND_ADOPTION_STATUSES, status) ||
       (status === 'review-stale') !== hasKind ||
-      (hasKind && !isMember(LAND_RE_REVIEW_KINDS, snapshot.reReviewKind))
+      (hasKind && !isMember(LAND_RE_REVIEW_KINDS, snapshot.reReviewKind)) ||
+      (hasMode && !isMember(LAND_ADOPTION_MODES, snapshot.mode))
     ) {
       return INVALID_READ;
     }
@@ -226,6 +234,7 @@ export function readLandAdoption(input: unknown, isProxy: IsProxy): LandAdoption
       adoptedAtIso: snapshot.adoptedAtIso,
       status,
       ...(hasKind ? { reReviewKind: snapshot.reReviewKind as LandReReviewKind } : {}),
+      ...(hasMode ? { mode: snapshot.mode as LandAdoptionMode } : {}),
     };
     return Object.freeze({ ok: true, record: Object.freeze(record) });
   } catch {
