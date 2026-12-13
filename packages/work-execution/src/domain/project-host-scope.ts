@@ -31,7 +31,7 @@ export function isSoleOpencodeHost(candidates: readonly { readonly kind: string 
 }
 
 export function hostServesProject(
-  host: { readonly name: string; readonly projects?: readonly string[] },
+  host: { readonly name: string; readonly kind: string; readonly projects?: readonly string[] },
   scope: ProjectHostScope | null | undefined,
   soleOpencodeHost = false,
 ): boolean {
@@ -39,7 +39,8 @@ export function hostServesProject(
     return false;
   }
   if (host.projects === undefined) {
-    return scope.platform || soleOpencodeHost;
+    // The single-host exception is for the one opencode host only; an agy host never gets it.
+    return scope.platform || (soleOpencodeHost && host.kind === 'opencode');
   }
   return host.projects.includes(scope.projectId) && scope.cloneHosts.includes(host.name);
 }

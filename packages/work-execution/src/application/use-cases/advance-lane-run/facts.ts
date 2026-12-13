@@ -29,7 +29,7 @@ import {
   laneRunStopsIssued,
   laneRunTimedOut,
 } from '../../../domain/lane-run-step-facts.js';
-import { head12Of } from '../../../domain/lane-run-keys.js';
+import { buildLaneRunStepKey, head12Of } from '../../../domain/lane-run-keys.js';
 import { readBoundedDenseArray, readDataProperty } from '../../../domain/plain-record-reads.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type {
@@ -44,7 +44,7 @@ import { selectImplementerSeatFromLane } from '../gather-seat-selection-facts.js
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
-import { performPark } from './step-context.js';
+import { appendRunIntent, appendRunResult, performPark } from './step-context.js';
 import { conductorTimeLimitSeconds, manifestTimeLimitSeconds, readVerifiedFrozenManifest } from './frozen-manifest.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import { reviewFactsOf } from './review-fix.js';
@@ -583,35 +583,41 @@ export function implementerSeatOf(
 }
 
 /**
- * CB2b: a refused admission for a project no host serves carries its reason
- * onto the attempt's journal as a refused dispatch entry, so the park shows
- * `no-project-host` and its detail and not only `step-refused dispatch`. Any
- * other refusal keeps its shape (no entry). Best effort: a journal that
- * cannot take the entry never blocks the park.
+ * CB2b: a refused admission for a project no host serves is recorded as a
+ * refused result on the attempt's dispatch key, where the park detail reads
+ * it, so an operator sees `no-project-host` and not only `step-refused
+ * dispatch`. The key is the one the decider mints for this attempt's
+ * dispatch; on resume the refused result takes the same pivot as any refused
+ * dispatch. Any other refusal keeps its shape (nothing is written). Best
+ * effort: a journal that cannot take the entries never blocks the park.
  */
 async function recordAdmissionRefusal(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
-  latest: AttemptRecord,
+  attempt: LaneRunAttemptFact,
   reason: string,
-  nowIso: string,
+  request: AdvanceLaneRunRequest,
 ): Promise<void> {
-  const journal = ctx.deps.executionJournal;
-  if (!reason.startsWith('no-project-host') || journal.appendJournalEntry === undefined) {
+  if (!reason.startsWith('no-project-host')) {
     return;
   }
   try {
-    await journal.appendJournalEntry({
-      id: `${latest.id}:dispatch:no-project-host`,
-      attemptId: latest.id,
-      workOrderId: record.workOrderId,
-      action: 'dispatch',
-      baseCommit: latest.baseCommit,
-      recordedAtIso: nowIso,
-      status: 'refused',
-      sessionId: null,
-      detail: reason.slice(0, 400),
+    const built = buildLaneRunStepKey({
+      runId: record.runId,
+      round: attempt.round,
+      step: 'dispatch',
+      seatIndex: attempt.seatIndex,
+      attemptOrdinal: record.attemptIds.indexOf(attempt.attemptId) + 1,
+      head12: null,
+      retry: null,
     });
+    if (!built.ok) {
+      return;
+    }
+    if ((await appendRunIntent(ctx, request, built.key, null)) !== null) {
+      return;
+    }
+    await appendRunResult(ctx, request, built.key, 'refused', 'dispatch-refused', 'no-project-host');
   } catch {
     // The park below still records the refusal.
   }
@@ -638,7 +644,7 @@ export async function performAdmissionWait(ctx: AdvanceStepContext,
       nowIso: request.nowIso,
     });
     if (admission.outcome === 'refused') {
-      await recordAdmissionRefusal(ctx, record, latest, admission.reason, request.nowIso);
+      await recordAdmissionRefusal(ctx, record, attempt, admission.reason, request);
       return performPark(ctx, record, 'step-refused', 'dispatch', facts.state, request);
     }
     if (admission.outcome === 'no-capacity' && admission.blockedBy !== undefined) {

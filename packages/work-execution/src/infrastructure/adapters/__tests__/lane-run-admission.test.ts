@@ -1202,6 +1202,16 @@ describe('LaneRunAdmissionAdapter project host rule (CB2b)', () => {
     expect(await harness.adapter.admit(admitRequest())).toEqual({ outcome: 'admitted' });
   });
 
+  it('test CB2b-10: with one opencode host and one agy host, a non-platform project is allowed on the opencode host only', async () => {
+    const agy = { ...OTHER_HOST, name: 'lane-agy', kind: 'agy' as const };
+    const harness = makeHarness({ candidateHosts: [CANDIDATE_HOSTS[0], agy] });
+    expect(harness.adapter.hostServesProject(HOST_NAME, OTHER_SCOPE)).toEqual({ serves: true });
+    expect(harness.adapter.hostServesProject('lane-agy', OTHER_SCOPE)).toMatchObject({ serves: false });
+    const agyOnly = makeHarness({ candidateHosts: [agy] });
+    const refused = await agyOnly.adapter.reserveFirst(firstReservationRequest({ project: OTHER_SCOPE, seatTool: 'agy' }));
+    expect(refused).toMatchObject({ outcome: 'refused', reason: 'no-project-host' });
+  });
+
   it('test CB2b-9: with exactly one opencode host an undeclared host serves every project, and a second opencode host ends that', async () => {
     const sole = makeHarness();
     const served = await sole.adapter.reserveFirst(firstReservationRequest({ project: OTHER_SCOPE }));
