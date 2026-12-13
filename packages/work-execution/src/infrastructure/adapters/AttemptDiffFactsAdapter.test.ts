@@ -236,6 +236,8 @@ describe('cloneForAttemptFromProfiles', () => {
     expect(await cloneForAttemptFromProfiles(l, { worktreePath: '/srv/wt/x', runner: null })).toBe('/srv/only');
     expect(await cloneForAttemptFromProfiles(l, { worktreePath: '/srv/wt/x', runner: { hostName: '' } })).toBe('/srv/only');
     expect(await cloneForAttemptFromProfiles(l, { worktreePath: '/srv/wt/x', runner: {} })).toBe('/srv/only');
+    expect(await cloneForAttemptFromProfiles(l, { worktreePath: '/srv/wt/x', runner: { hostName: null } })).toBe('/srv/only');
+    expect(await cloneForAttemptFromProfiles(l, { worktreePath: '/srv/wt/x', runner: { hostName: 7 as unknown as string } })).toBe('/srv/only');
     // A recorded host name that differs from the key is no match.
     expect(await cloneForAttemptFromProfiles(l, { worktreePath: '/srv/wt/x', runner: { hostName: 'other' } })).toBeNull();
   });
