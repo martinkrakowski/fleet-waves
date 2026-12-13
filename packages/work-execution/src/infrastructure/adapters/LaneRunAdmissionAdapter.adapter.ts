@@ -26,7 +26,7 @@ import { LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunStat
 import type { LaneRunStateValue } from '../../domain/value-objects/LaneRunState.vo.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
 import { laneRunOwnedPathsOverlap } from '../../domain/lane-run-packages.js';
-import { hostServesProject, noProjectHostDetail } from '../../domain/project-host-scope.js';
+import { hostServesProject, isSoleOpencodeHost, noProjectHostDetail } from '../../domain/project-host-scope.js';
 import type { ProjectHostScope } from '../../domain/project-host-scope.js';
 import { isPlatformRepository } from '../../domain/ci-gate-parity.js';
 import type { ForgeReadPort } from '../../application/ports/out/ForgeReadPort.out-port.js';
@@ -136,7 +136,9 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     // CB2b: only a host that serves the run's project is a candidate, so a
     // project's lane never runs on a server that cannot see its clone. No
     // such host is a typed refusal, never a fallback to another host.
-    const projectHosts = candidateHosts.filter((host) => hostServesProject(host, request.project));
+    const projectHosts = candidateHosts.filter((host) =>
+      hostServesProject(host, request.project, isSoleOpencodeHost(candidateHosts)),
+    );
     if (projectHosts.length === 0) {
       return {
         outcome: 'refused',
@@ -214,8 +216,9 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     hostName: string,
     project: ProjectHostScope,
   ): { readonly serves: true } | { readonly serves: false; readonly detail: string } {
-    const host = (this.options.candidateHosts ?? []).find((candidate) => candidate.name === hostName);
-    if (host !== undefined && hostServesProject(host, project)) {
+    const all = this.options.candidateHosts ?? [];
+    const host = all.find((candidate) => candidate.name === hostName);
+    if (host !== undefined && hostServesProject(host, project, isSoleOpencodeHost(all))) {
       return { serves: true };
     }
     return { serves: false, detail: noProjectHostDetail(project.projectId) };
@@ -282,7 +285,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     // (started before the host rule, or the declaration was removed) never
     // dispatches another attempt there. Refused, not parked as a wait.
     const projectScope = await this.projectScopeOfWorkOrder(request.workOrderId);
-    if (!hostServesProject(candidate, projectScope)) {
+    if (!hostServesProject(candidate, projectScope, isSoleOpencodeHost(candidateHosts))) {
       const projectId = projectScope?.projectId ?? 'unknown';
       return { outcome: 'refused', reason: `no-project-host: ${noProjectHostDetail(projectId)}` };
     }

@@ -1476,7 +1476,10 @@ function parseRunnerProjects(
   }
   const ids: string[] = [];
   for (let index = 0; index < value.length; index += 1) {
-    const id: unknown = value[index];
+    // An index read goes through the own property descriptor: a getter or a
+    // hole is refused and never invoked.
+    const descriptor = Object.getOwnPropertyDescriptor(value, index);
+    const id: unknown = descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
     if (typeof id !== 'string' || !RUNNER_PROJECT_ID_PATTERN.test(id)) {
       errors.push(`${fieldPath}[${index}]: must be a project id (lowercase letters, digits, hyphen)`);
       return undefined;

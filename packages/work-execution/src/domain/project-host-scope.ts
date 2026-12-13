@@ -6,7 +6,10 @@
  * - A host that declares `runner.projects` serves exactly the ids it names,
  *   and only when the project profile also has a clone entry for that host.
  * - A host that declares none serves only the platform project, which is how
- *   every installation behaved before the field existed.
+ *   every installation behaved before the field existed, except that an
+ *   installation with exactly one opencode lane-runner host serves every
+ *   project on it (there is no other server to choose, so a single-host
+ *   installation such as `init`'s own output keeps working).
  * - An unreadable project (no scope) is served by no host: fail closed.
  */
 
@@ -19,15 +22,24 @@ export interface ProjectHostScope {
   readonly cloneHosts: readonly string[];
 }
 
+/**
+ * Whether the installation has exactly one opencode lane-runner host. The
+ * count is taken from the whole candidate list, never from a filtered one.
+ */
+export function isSoleOpencodeHost(candidates: readonly { readonly kind: string }[]): boolean {
+  return candidates.filter((candidate) => candidate.kind === 'opencode').length === 1;
+}
+
 export function hostServesProject(
   host: { readonly name: string; readonly projects?: readonly string[] },
   scope: ProjectHostScope | null | undefined,
+  soleOpencodeHost = false,
 ): boolean {
   if (scope === null || scope === undefined) {
     return false;
   }
   if (host.projects === undefined) {
-    return scope.platform;
+    return scope.platform || soleOpencodeHost;
   }
   return host.projects.includes(scope.projectId) && scope.cloneHosts.includes(host.name);
 }

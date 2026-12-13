@@ -33,7 +33,7 @@ import {
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 
 import {
   GH_BINARY_CANDIDATES,
@@ -429,23 +429,9 @@ describe("the refused dispatch on an isolation-none installation (O12')", () => 
 
     // 2. Compose the runtime over the file init just wrote, so the runner
     //    adapter sees the false capabilities.
-    // CB2b: the project is not the platform's own, so the single host must
-    // declare it before a lane of it may be reserved there.
-    const declared = parsed.ok
-      ? ({
-          ...parsed.installation,
-          hosts: {
-            ...parsed.installation.hosts,
-            'this-machine': {
-              ...parsed.installation.hosts?.['this-machine'],
-              runner: { ...parsed.installation.hosts?.['this-machine']?.runner, projects: [PROJECT_ID] },
-            },
-          },
-        } as unknown as typeof parsed.installation)
-      : undefined;
     const runtime = createFleetCliRuntime({
       stateDir: path.join(dir, 'state'),
-      installation: declared,
+      installation: parsed.ok ? parsed.installation : undefined,
     });
 
     // 3. A throwaway local git upstream; the repository string is file://.
@@ -454,14 +440,6 @@ describe("the refused dispatch on an isolation-none installation (O12')", () => 
     initUpstream(upstream);
     const head = git('-C', upstream, 'rev-parse', 'HEAD');
     const repositoryUrl = `file://${upstream}`;
-    // CB2b: the host that serves the project also needs a clone entry in its profile; register-profile takes none, so the read adds it.
-    const realProfileRead = runtime.conductor.profileRead.readProjectProfile.bind(runtime.conductor.profileRead);
-    vi.spyOn(runtime.conductor.profileRead, 'readProjectProfile').mockImplementation(async (projectId) => {
-      const found = await realProfileRead(projectId);
-      return found === null
-        ? null
-        : { ...found, clones: { 'this-machine': { path: upstream, worktreeRoot: path.join(dir, 'worktrees') } } };
-    });
 
     // 4. Walk the chain through the CLI, up to the refused dispatch.
     const profile = await runCliCommand(

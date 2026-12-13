@@ -583,6 +583,41 @@ export function implementerSeatOf(
 }
 
 /**
+ * CB2b: a refused admission for a project no host serves carries its reason
+ * onto the attempt's journal as a refused dispatch entry, so the park shows
+ * `no-project-host` and its detail and not only `step-refused dispatch`. Any
+ * other refusal keeps its shape (no entry). Best effort: a journal that
+ * cannot take the entry never blocks the park.
+ */
+async function recordAdmissionRefusal(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  reason: string,
+  nowIso: string,
+): Promise<void> {
+  const journal = ctx.deps.executionJournal;
+  if (!reason.startsWith('no-project-host') || journal.appendJournalEntry === undefined) {
+    return;
+  }
+  try {
+    await journal.appendJournalEntry({
+      id: `${latest.id}:dispatch:no-project-host`,
+      attemptId: latest.id,
+      workOrderId: record.workOrderId,
+      action: 'dispatch',
+      baseCommit: latest.baseCommit,
+      recordedAtIso: nowIso,
+      status: 'refused',
+      sessionId: null,
+      detail: reason.slice(0, 400),
+    });
+  } catch {
+    // The park below still records the refusal.
+  }
+}
+
+/**
  * The `wait admission` hook: reserve once for a prepared attempt, never
  * while halted. A refused admit parks `step-refused dispatch` (the dispatch
  * refusal's park) so the owner sees it; admitted and no-capacity wait.
@@ -603,6 +638,7 @@ export async function performAdmissionWait(ctx: AdvanceStepContext,
       nowIso: request.nowIso,
     });
     if (admission.outcome === 'refused') {
+      await recordAdmissionRefusal(ctx, record, latest, admission.reason, request.nowIso);
       return performPark(ctx, record, 'step-refused', 'dispatch', facts.state, request);
     }
     if (admission.outcome === 'no-capacity' && admission.blockedBy !== undefined) {

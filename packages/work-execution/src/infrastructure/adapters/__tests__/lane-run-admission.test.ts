@@ -1136,7 +1136,7 @@ describe('LaneRunAdmissionAdapter project host rule (CB2b)', () => {
   });
 
   it('test CB2b-2: a non-platform project with no declaring host is refused no-project-host and never reserves', async () => {
-    const harness = makeHarness();
+    const harness = makeHarness({ candidateHosts: [CANDIDATE_HOSTS[0], OTHER_HOST] });
     const result = await harness.adapter.reserveFirst(firstReservationRequest({ project: OTHER_SCOPE }));
     expect(result).toMatchObject({ outcome: 'refused', reason: 'no-project-host' });
     expect((result as { detail?: string }).detail).toContain("project 'project-example-1'");
@@ -1174,7 +1174,7 @@ describe('LaneRunAdmissionAdapter project host rule (CB2b)', () => {
   });
 
   it('test CB2b-6: admit refuses a run pinned to a host that does not serve a non-platform project', async () => {
-    const harness = makeHarness({ profile: { repository: OTHER_REPOSITORY } });
+    const harness = makeHarness({ profile: { repository: OTHER_REPOSITORY }, candidateHosts: [CANDIDATE_HOSTS[0], OTHER_HOST] });
     await harness.createRun(runRecord(RUN_A_ID, ['attempt-example-1', 'attempt-example-2']));
     harness.attempts.set('attempt-example-1', attemptFixture('attempt-example-1'));
     await harness.holdReservation('attempt-example-1');
@@ -1192,6 +1192,23 @@ describe('LaneRunAdmissionAdapter project host rule (CB2b)', () => {
     harness.attempts.set('attempt-example-1', attemptFixture('attempt-example-1'));
     await harness.holdReservation('attempt-example-1');
     expect(await harness.adapter.admit(admitRequest())).toEqual({ outcome: 'admitted' });
+  });
+
+  it('test CB2b-7b: a platform run pinned to an undeclared host is admitted', async () => {
+    const harness = makeHarness({ candidateHosts: [CANDIDATE_HOSTS[0], OTHER_HOST] });
+    await harness.createRun(runRecord(RUN_A_ID, ['attempt-example-1', 'attempt-example-2']));
+    harness.attempts.set('attempt-example-1', attemptFixture('attempt-example-1'));
+    await harness.holdReservation('attempt-example-1');
+    expect(await harness.adapter.admit(admitRequest())).toEqual({ outcome: 'admitted' });
+  });
+
+  it('test CB2b-9: with exactly one opencode host an undeclared host serves every project, and a second opencode host ends that', async () => {
+    const sole = makeHarness();
+    const served = await sole.adapter.reserveFirst(firstReservationRequest({ project: OTHER_SCOPE }));
+    expect(served.outcome).toBe('reserved');
+    expect(sole.adapter.hostServesProject(HOST_NAME, OTHER_SCOPE)).toEqual({ serves: true });
+    const two = makeHarness({ candidateHosts: [CANDIDATE_HOSTS[0], OTHER_HOST] });
+    expect(two.adapter.hostServesProject(HOST_NAME, OTHER_SCOPE)).toMatchObject({ serves: false });
   });
 
   it('test CB2b-8: admit with no profile read fails closed', async () => {

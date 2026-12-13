@@ -1479,6 +1479,18 @@ describe('parseInstallation v2', () => {
         expect(result.errors[0]).not.toContain('Bad_Id');
       }
     }
+    let getterRan = false;
+    const withGetter: unknown[] = [];
+    Object.defineProperty(withGetter, 0, {
+      enumerable: true,
+      get() {
+        getterRan = true;
+        return 'fleet';
+      },
+    });
+    const accessor = parseInstallation(withRankAvailability('opencode', { projects: withGetter }));
+    expect(accessor.ok).toBe(false);
+    expect(getterRan).toBe(false);
     const agy = parseInstallation(withRankAvailability('agy', { projects: ['fleet'] }));
     expect(agy).toEqual({ ok: false, errors: ['hosts.lane-host.runner.projects: not accepted on an agy runner'] });
   });
