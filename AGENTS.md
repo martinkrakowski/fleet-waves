@@ -89,9 +89,11 @@ runner environment allowlist to smuggle a setting through.
 
 - `FLEET_LAND_RECEIPT_DIR` — absolute real directory (no symlink on any path component, no
   trailing slash) holding the premerge receipt files `receipt-<pr>`, each with an exact `Head:`
-  line and an optional `Family:` line. One directory per repository.
-- `FLEET_LAND_RESTRICTED_PATHS_FILE` — operator file outside tracked content, one repo-relative
-  path root per line, `#` comments; read once without following links, and any doubt refuses.
+  line and an optional `Family:` line, accepted only for a family of the installation's configured
+  seats. One directory per repository.
+- `FLEET_LAND_RESTRICTED_PATHS_FILE` — absolute path of an operator file outside tracked content,
+  one file per repository, one repo-relative path root per line, `#` comments; opened once per call
+  without following links, and any doubt refuses.
 
 - `FLEET_API_URL` — the server-side base URL for `@fleet/api`. The web client
   prefers it, falls back to `NEXT_PUBLIC_FLEET_API_URL`, and falls back again to

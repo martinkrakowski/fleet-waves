@@ -85,7 +85,7 @@ export async function readReceiptFile(dir: string | undefined, pullRequest: numb
     for (const line of text.split('\n')) {
       const match = HEAD_LINE.exec(line);
       if (match !== null) heads.push(match[1] as string);
-      if (line.startsWith(FAMILY_PREFIX)) {
+      if (line.trimStart().startsWith(FAMILY_PREFIX)) {
         // A malformed Family line is recorded as an empty entry so the family is refused.
         families.push(FAMILY_LINE.exec(line)?.[1] ?? '');
         if (families.length > LAND_RECEIPT_MAX_HEAD_LINES) return { ok: false, reason: 'receipt-unreadable' };

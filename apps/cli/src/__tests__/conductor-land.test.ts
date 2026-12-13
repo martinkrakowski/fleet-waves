@@ -6,7 +6,7 @@
  * state directory.
  */
 
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -333,3 +333,30 @@ describe('no write port', () => {
     expect(source).not.toMatch(/forgeWrite|postStatus|mergePullRequest|addLabel|createComment/);
   });
 });
+
+describe('the production receipt binding reads the installation seats', () => {
+  const withSeats = (seats: readonly { model: string }[]) => {
+    const { runtime } = makeRuntime('shadow');
+    return { ...runtime, installation: { forge: { mode: 'github', ...REPO }, seats } } as unknown as FleetCliRuntime;
+  };
+  const adopt = async (runtime: FleetCliRuntime) => {
+    const receiptDir = realpathSync(tempDir());
+    writeFileSync(join(receiptDir, 'receipt-12'), `Head: ${HEAD}\nFamily: claude\n`);
+    const { deps } = fakeDeps({ receipt: undefined, env: { FLEET_LAND_RECEIPT_DIR: receiptDir } });
+    const io = captureIo();
+    const code = await landCommand([...ARGS, '--dry-run'], io, runtime, { now: () => NOW, stateDir: '/state-dir-example' }, deps);
+    return { code, json: JSON.parse(io.out.join('')) as { verdict?: { ok: boolean; reasons?: string[] } } };
+  };
+
+  it('accepts a known family at Tier 2 when a seat of that family is configured', async () => {
+    const result = await adopt(withSeats([{ model: 'anthropic/claude-opus-5-5' }]));
+    expect(JSON.stringify(result.json)).not.toContain('receipt-head-missing');
+  });
+
+  it('refuses at Tier 2 when no seat of that family is configured', async () => {
+    for (const runtime of [withSeats([{ model: 'glm-5.3' }]), withSeats([])]) {
+      expect(JSON.stringify((await adopt(runtime)).json)).toContain('receipt-head-missing');
+    }
+  });
+});
+

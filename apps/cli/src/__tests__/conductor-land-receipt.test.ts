@@ -158,7 +158,7 @@ describe('receipt through the real use case', () => {
   });
 
   it('refuses an unknown, duplicated or malformed Family line at Tier 2', async () => {
-    for (const lines of ['Family: mystery\n', 'Family: claude\nFamily: claude\n', 'Family: Claude\n', 'Family:\n', 'Family: claude x\n']) {
+    for (const lines of ['Family: mystery\n', 'Family: claude\nFamily: claude\n', 'Family: Claude\n', 'Family:\n', 'Family: claude x\n', 'Family: claude\n Family: malformed\n', 'Family: claude\n\tFamily: claude\n', 'Family: claude\r\n', 'Family:\tclaude\n']) {
       const dir = tempDir();
       writeFileSync(join(dir, 'receipt-7'), `Head: ${HEAD}\n${lines}`);
       const answer = await createLandReceiptHeadPort({ dir, singleRepository: true, knownFamilies: new Set(['claude']) }).read({ key: KEY, headOid: HEAD });
@@ -168,3 +168,23 @@ describe('receipt through the real use case', () => {
     }
   });
 });
+
+describe('receipt family set and limits', () => {
+  const read = (dir: string, known: ReadonlySet<string> | undefined) =>
+    createLandReceiptHeadPort({ dir, singleRepository: true, knownFamilies: known }).read({ key: KEY, headOid: HEAD });
+
+  it('leaves a well-formed Family line unset for an empty or undefined known set', async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, 'receipt-7'), `Head: ${HEAD}\nFamily: claude\n`);
+    expect(await read(dir, new Set())).toMatchObject({ receiptModelFamily: null });
+    expect(await read(dir, undefined)).toMatchObject({ receiptModelFamily: null });
+    expect(await read(dir, new Set(['claude']))).toMatchObject({ receiptModelFamily: 'claude' });
+  });
+
+  it('refuses nine or more Family lines as unreadable', async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, 'receipt-7'), `Head: ${HEAD}\n${'Family: claude\n'.repeat(9)}`);
+    expect(await read(dir, new Set(['claude']))).toEqual({ outcome: 'unavailable', reason: 'receipt-unreadable' });
+  });
+});
+
