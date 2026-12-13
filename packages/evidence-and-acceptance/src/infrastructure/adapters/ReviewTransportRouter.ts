@@ -16,9 +16,16 @@ import { CLI_REVIEW_ARGV_TEMPLATES, createCliReviewTransport } from './CliReview
 import type { CliReviewSpawn } from './CliReviewTransport.adapter.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
 import { createSdkApiReviewGenerate } from './ApiReviewProvider.js';
-import { createApiReviewTransport } from './ApiReviewTransport.adapter.js';
-import type { ApiReviewGenerate, ApiSchemaEnforcement } from './ApiReviewTransport.adapter.js';
-import { createOcmReviewTransport, ReviewTransportError } from './OcmReviewTransport.adapter.js';
+import {
+  apiKindPlanOf,
+  createApiReviewTransport,
+  type ApiReviewGenerate,
+  type ApiReviewTelemetryEvent,
+  type ApiSchemaEnforcement,
+} from './ApiReviewTransport.adapter.js';
+import { createOcmReviewTransport, DEFAULT_REVIEW_TIMEOUT_MS, ReviewTransportError } from './OcmReviewTransport.adapter.js';
+import type { ReviewFallbackCode } from '../../domain/evidence-records.js';
+import { isSameModelFamily, underlyingModelFamily } from '../../domain/entities/ReviewReceipt.js';
 import type { OcmReviewTransportOptions, OcmReviewTransportSpawn } from './OcmReviewTransport.adapter.js';
 import { describeApiReviewConfigProblem, isApiReviewConfigProblemCode } from './ApiReviewSettings.js';
 import type { ApiReviewConfigProblemCode } from './ApiReviewSettings.js';
@@ -27,6 +34,13 @@ export interface ReviewTransportSeat {
   readonly id: string;
   readonly tool: string;
   readonly model: string;
+  /**
+   * The optional bare provider wire model id of the `api` review transport.
+   * An `opencode` seat that sets it is opted in to api-first routing and the
+   * api call targets this id, while `model` stays the seat's opencode id used
+   * for reviewer-chain matching. Absent means the seat is not opted in.
+   */
+  readonly reviewApiModel?: string;
   readonly variant?: string;
   readonly agent?: string;
   readonly roles: readonly string[];
@@ -159,6 +173,7 @@ interface ParsedSeat {
   readonly id: string;
   readonly tool: string;
   readonly model: string;
+  readonly reviewApiModel?: string;
   readonly variant?: string;
   readonly agent?: string;
   readonly roles: string[];
@@ -189,6 +204,16 @@ function parseSeat(value: unknown): ParsedSeat | null {
   if (variant === null) {
     return null;
   }
+  const reviewApiModel = readOptionalString('reviewApiModel');
+  if (
+    reviewApiModel === null ||
+    (reviewApiModel !== undefined &&
+      (reviewApiModel.trim().length === 0 ||
+        reviewApiModel.length > MAX_REVIEWER_MODEL_BYTES ||
+        new TextEncoder().encode(reviewApiModel).length > MAX_REVIEWER_MODEL_BYTES))
+  ) {
+    return null;
+  }
   const agent = readOptionalString('agent');
   if (agent === null) {
     return null;
@@ -212,6 +237,7 @@ function parseSeat(value: unknown): ParsedSeat | null {
     id: cleanId,
     tool,
     model,
+    ...(reviewApiModel !== undefined ? { reviewApiModel } : {}),
     ...(variant !== undefined ? { variant } : {}),
     ...(agent !== undefined ? { agent } : {}),
     roles: roleStrings,
@@ -418,6 +444,7 @@ export function selectReviewerSeat(
     id: seat.id,
     tool: seat.tool,
     model: seat.model,
+    ...(seat.reviewApiModel !== undefined ? { reviewApiModel: seat.reviewApiModel } : {}),
     ...(seat.variant !== undefined ? { variant: seat.variant } : {}),
     ...(seat.agent !== undefined ? { agent: seat.agent } : {}),
     roles: [...seat.roles],
@@ -467,6 +494,8 @@ export interface ReviewTransportRouterOptions {
    * `api` seat refused with `transport-missing` instead of calling anything.
    */
   readonly apiGenerate?: ApiReviewGenerate;
+  /** Observes each `api` review call with a closed, text-free event; a failure never changes the review. */
+  readonly onApiReviewTelemetry?: (event: ApiReviewTelemetryEvent) => void | Promise<void>;
   /**
    * Receives each `api` review call's token usage, with the attempt, seat and
    * model it was spent on. A failure here never fails the review.
@@ -508,7 +537,7 @@ export function createReviewTransportRouter(
 
     switch (seat.tool) {
       case 'opencode':
-        return runOpencode(options, seat, location, request);
+        return runOpencodeOrApiFirst(options, seat, location, request);
       case 'api':
         return runApi(options, seat, location, request);
       default:
@@ -638,6 +667,7 @@ async function runApi(
     generate,
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.makeNonce !== undefined ? { makeNonce: options.makeNonce } : {}),
+    ...(options.onApiReviewTelemetry !== undefined ? { onTelemetry: options.onApiReviewTelemetry } : {}),
     ...(onApiUsage !== undefined
       ? {
           onUsage: (event: {
@@ -656,6 +686,80 @@ async function runApi(
       : {}),
   });
   return { ...(await transport(request)), transport: 'api' };
+}
+
+/** Seat tokens whose errors mean the api transport could not answer, so one opencode attempt is allowed. */
+const API_FALLBACK_CODES: readonly ReviewFallbackCode[] = ['transport', 'transport-failed', 'seat-busy', 'timeout'];
+
+function isApiFallbackCode(code: unknown): code is ReviewFallbackCode {
+  return typeof code === 'string' && (API_FALLBACK_CODES as readonly string[]).includes(code);
+}
+
+/**
+ * An opencode seat opts in to api-first routing by naming a `reviewApiModel`.
+ * Every condition must hold: no variant (the api transport has none), a
+ * complete api configuration, and a wire model of the seat's own family, since
+ * the reviewer model and the same-family check are on `seat.model`.
+ */
+function apiFirstSeatOf(options: ReviewTransportRouterOptions, seat: ReviewTransportSeat): ReviewTransportSeat | null {
+  const apiModel = seat.reviewApiModel;
+  if (apiModel === undefined || seat.variant !== undefined) {
+    return null;
+  }
+  if (
+    options.apiConfigProblemCode !== undefined ||
+    options.apiBaseURL === undefined ||
+    options.apiBaseURL.trim() === '' ||
+    options.apiSchemaEnforcement === undefined
+  ) {
+    return null;
+  }
+  // An empty family (an id the family rule cannot place) is no match: the
+  // same-family helper treats it as compatible, which is the wrong way here.
+  const apiFamily = underlyingModelFamily(apiModel);
+  const seatFamily = underlyingModelFamily(seat.model);
+  if (apiFamily === '' || seatFamily === '' || !isSameModelFamily(apiFamily, seatFamily)) {
+    return null;
+  }
+  return { ...seat, model: apiModel };
+}
+
+/**
+ * The opencode seat's route. An opted-in seat tries the api transport first
+ * with half of the time budget and falls back at most once to opencode on a
+ * typed transport failure, with what remains of the budget. A returned verdict
+ * is never retried. The deadline is taken before the api call because the
+ * head and diff reads run outside its abort signal.
+ */
+async function runOpencodeOrApiFirst(
+  options: ReviewTransportRouterOptions,
+  seat: ReviewTransportSeat,
+  location: ReviewLocation,
+  request: RunIndependentReviewRequest,
+): Promise<IndependentReviewTransportResult> {
+  const apiSeat = apiFirstSeatOf(options, seat);
+  // The api transport refuses an unknown kind and a kind without a diff before
+  // any call; those go straight to opencode rather than being stamped a fallback.
+  const kind: unknown = request.kind;
+  const kindPlan = kind === undefined ? undefined : apiKindPlanOf(kind);
+  if (apiSeat === null || (kind !== undefined && (kindPlan === null || kindPlan === undefined || !kindPlan.diff))) {
+    return runOpencode(options, seat, location, request);
+  }
+  const budgetMs = options.timeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS;
+  const deadlineMs = Date.now() + budgetMs;
+  try {
+    return await runApi({ ...options, timeoutMs: Math.floor(budgetMs / 2) }, apiSeat, location, request);
+  } catch (error) {
+    if (!(error instanceof ReviewTransportError) || !isApiFallbackCode(error.code)) {
+      throw error;
+    }
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      throw new ReviewTransportError('Independent review time budget exhausted before fallback', 'timeout');
+    }
+    const fallback = await runOpencode({ ...options, timeoutMs: remainingMs }, seat, location, request);
+    return { ...fallback, transport: 'opencode', fallbackFrom: 'api', fallbackCode: error.code };
+  }
 }
 
 function runCli(
