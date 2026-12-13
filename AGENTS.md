@@ -91,6 +91,17 @@ runner environment allowlist to smuggle a setting through.
   prefers it, falls back to `NEXT_PUBLIC_FLEET_API_URL`, and falls back again to
   the fixture set when neither is configured.
 
+- `FLEET_RUNNER_TRUSTED_PROXIES` — API process only. Comma-separated peer addresses of
+  TLS-terminating proxies trusted for `/runner` requests, each spelled exactly as Node reports a
+  peer address (no CIDR, hostnames, spaces or zone ids; a mapped IPv4 peer is `::ffff:a.b.c.d`).
+  Absent or empty trusts no proxy; a malformed value stops the API from starting. Never passed
+  to a runner.
+
+- `FLEET_RUNNER_DIGEST_FILE` — API process only. Absolute path to the runner digest file, used
+  exactly as written (never trimmed or resolved). Absent leaves the `/runner` routes unmounted
+  (a fixed 404); setting it mounts the lease pull and frames routes. An unreadable or malformed
+  file stops the API from starting. Never passed to a runner.
+
 - `AGY_BIN` — set in the lane host's own environment (never added to the runner
   environment allow-list) to override the agy binary used by `bin/agy-run`, the agy
   sibling of `bin/ocm-run`. agy lanes dispatch only through that script: the prompt is
