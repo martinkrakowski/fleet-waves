@@ -15,7 +15,8 @@ import leasesRoute from "../../routes/runner/v1/leases.post";
 import { configureFleetApiRuntime } from "../runtime";
 import { setActiveApiToken } from "../token";
 import { configureJobTokenVerifierPort, configureRunnerCredentialPort } from "./runner-credentials";
-import { MAX_SINK_BYTES_PER_JOB, resetLeaseStore, type LeaseStore } from "./runner-leases";
+import { MAX_SINK_BYTES_PER_JOB, TOKEN_GRACE_MS, resetLeaseStore, type LeaseStore } from "./runner-leases";
+import { handleFrames } from "./runner-routes";
 import { RUNNER_AUTH_MAX_FAILURES, configureTrustedTlsProxies, resetRunnerAuthRateLimiter } from "./runner-limits";
 import { configureRunnerFromEnv } from "./runner-operator-config";
 
@@ -172,7 +173,7 @@ describe("POST /runner/v1/jobs/<jobId>/frames", () => {
   });
   it("answers 413 once the per-job sink is full", async () => {
     const token = await grantJob();
-    expect(store.append("job-1", "lease-1", 1, { type: "log.chunk", name: "stdout", offset: 0, data: new Uint8Array(MAX_SINK_BYTES_PER_JOB) })).toBe("ok");
+    expect(store.append("job-1", "lease-1", 1, { type: "log.chunk", name: "stdout", offset: 0, data: new Uint8Array(MAX_SINK_BYTES_PER_JOB - 200) })).toBe("ok");
     expect((await post("/runner/v1/jobs/job-1/frames", token, lines([logFrame(1)]))).status).toBe(413);
   });
   it("renews through the route without recording the frame, then rotates the token on the next pull", async () => {
@@ -186,11 +187,29 @@ describe("POST /runner/v1/jobs/<jobId>/frames", () => {
     const grant = decodeJobProtocolFrame(JSON.parse((await pulled.text()).trim()));
     if (!grant.ok || grant.value.type !== "lease.grant") throw new Error("no regrant");
     expect(grant.value.jobToken).not.toBe(token);
-    expect((await post("/runner/v1/jobs/job-1/frames", token, lines([logFrame()]))).status).toBe(401);
     expect((await post("/runner/v1/jobs/job-1/frames", grant.value.jobToken, lines([logFrame()]))).status).toBe(200);
+    // first use of the new token ended the previous token's grace
+    expect((await post("/runner/v1/jobs/job-1/frames", token, lines([logFrame()]))).status).toBe(401);
   });
   it("refuses a request carrying an Origin header", async () => {
     const token = await grantJob();
     expect((await post("/runner/v1/jobs/job-1/frames", token, lines([logFrame()]), { origin: "https://example.test" })).status).toBe(403);
+  });
+  it("handleFrames re-checks the token at apply time: a body delayed past a rotation is refused, a mixed batch applies nothing", async () => {
+    const token = await grantJob();
+    const body = Buffer.from(lines([logFrame(4)]));
+    const renew = encodeLeaseRenewFrame({ jobId: "job-1", leaseId: "lease-1", epoch: 1, jobToken: token, requestedTtlMs: 30_000 });
+    expect(handleFrames("job-1", token, Buffer.from(lines([renew]))).status).toBe(200);
+    const rotated = await post("/runner/v1/leases", runnerToken, PULL_BODY);
+    const next = decodeJobProtocolFrame(JSON.parse((await rotated.text()).trim()));
+    if (!next.ok || next.value.type !== "lease.grant") throw new Error("no regrant");
+    clock += TOKEN_GRACE_MS;
+    expect(handleFrames("job-1", token, body)).toEqual({ status: 401 });
+    expect(handleFrames("job-1", null, body)).toEqual({ status: 401 });
+    const wrongRenew = encodeLeaseRenewFrame({ jobId: "job-1", leaseId: "lease-1", epoch: 1, jobToken: "w".repeat(40), requestedTtlMs: 30_000 });
+    expect(handleFrames("job-1", next.value.jobToken, Buffer.from(lines([logFrame(4), wrongRenew])))).toEqual({ status: 401 });
+    expect(store.sinkOf("job-1")).toEqual([]);
+    expect(handleFrames("job-1", next.value.jobToken, body).status).toBe(200);
+    expect(store.sinkOf("job-1").length).toBe(1);
   });
 });

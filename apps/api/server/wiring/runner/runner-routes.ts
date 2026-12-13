@@ -4,7 +4,7 @@
 import { decodeJobProtocolFrame, type JobProtocolFrame } from "@fleet/hostd-protocol";
 
 import type { RunnerIdentity } from "./runner-credentials.js";
-import { getLeaseStore, readPullVerbs } from "./runner-leases.js";
+import { getLeaseStore, readPullVerbs, type BatchFrame } from "./runner-leases.js";
 
 export const MAX_FRAME_LINES = 4096;
 
@@ -69,41 +69,36 @@ function decodeLines(raw: Buffer | undefined, jobId: string): RunnerFrame[] | nu
 }
 
 /**
- * POST /runner/v1/jobs/<jobId>/frames. All lines are decoded first; then, synchronously and after the
- * guard's awaited body read, every frame's lease is re-checked as live before any frame is applied.
+ * POST /runner/v1/jobs/<jobId>/frames. All lines are decoded first; then the whole batch is checked and applied
+ * atomically by the store, synchronously after the guard's awaited body read: the bearer must still be the lease's
+ * current token, each frame's lease and epoch the current ones, and the sink charge must fit. Nothing is applied otherwise.
  */
-export function handleFrames(jobId: string, raw: Buffer | undefined): RouteAnswer {
+export function handleFrames(jobId: string, bearer: string | null, raw: Buffer | undefined): RouteAnswer {
   const frames = decodeLines(raw, jobId);
   if (frames === null) {
     return BAD;
   }
-  const store = getLeaseStore();
-  for (const frame of frames) {
-    if (!store.isLive(frame.jobId, frame.leaseId, frame.epoch)) {
-      return { status: 409 };
-    }
+  if (bearer === null) {
+    return { status: 401 };
   }
-  for (const frame of frames) {
-    if (frame.type === "lease.renew") {
-      // The renewal frame, token included, goes only to the store.
-      const result = store.renew(frame);
-      if (result === "unknown") {
-        return { status: 401 };
-      }
-      if (result === "stale") {
-        return { status: 409 };
-      }
-      continue;
-    }
-    const data = Buffer.from(frame.data.b64, "base64");
-    const name = frame.type === "artifact" ? frame.name : frame.stream;
-    const result = store.append(frame.jobId, frame.leaseId, frame.epoch, { type: frame.type, name, offset: frame.offset, data });
-    if (result === "full") {
-      return { status: 413 };
-    }
-    if (result === "stale") {
-      return { status: 409 };
-    }
+  const batch: BatchFrame[] = frames.map((frame) =>
+    frame.type === "lease.renew"
+      ? { kind: "renew", frame }
+      : {
+          kind: "chunk",
+          frame,
+          chunk: { type: frame.type, name: frame.type === "artifact" ? frame.name : frame.stream, offset: frame.offset, data: Buffer.from(frame.data.b64, "base64") },
+        },
+  );
+  const result = getLeaseStore().applyBatch(jobId, bearer, batch);
+  if (result === "unknown") {
+    return { status: 401 };
+  }
+  if (result === "stale") {
+    return { status: 409 };
+  }
+  if (result === "full") {
+    return { status: 413 };
   }
   return { status: 200, contentType: "application/json", body: "{}" };
 }

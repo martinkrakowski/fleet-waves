@@ -44,6 +44,10 @@ export type EnqueueResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: "invalid" | "queue-full" | "duplicate" | "stale-epoch" };
 
+export type BatchFrame =
+  | { readonly kind: "renew"; readonly frame: LeaseRenewFrame }
+  | { readonly kind: "chunk"; readonly frame: { readonly jobId: string; readonly leaseId: string; readonly epoch: number }; readonly chunk: SinkChunk };
+export type BatchResult = "ok" | "unknown" | "stale" | "full";
 export type RenewResult = "ok" | "unknown" | "stale";
 export type SinkResult = "ok" | "full" | "stale";
 
@@ -280,6 +284,53 @@ export class LeaseStore {
     lease.sink.push(chunk);
     lease.sinkBytes += charge;
     this.sinkTotal += charge;
+    return "ok";
+  }
+
+  /**
+   * Apply one decoded request batch atomically at apply time: the bearer must still be the lease's current token
+   * (or its previous one within the rotation grace), every frame's lease and epoch must still be the current ones,
+   * renewals must verify by digest, and the cumulative sink charge must fit. Nothing changes unless every check passes.
+   */
+  applyBatch(jobId: string, bearer: string, frames: readonly BatchFrame[]): BatchResult {
+    this.sweep();
+    const lease = this.live.get(jobId);
+    if (lease === undefined || !this.tokenMatches(lease, bearer)) {
+      return "unknown";
+    }
+    let bytes = 0;
+    let chunks = 0;
+    for (const item of frames) {
+      const frame = item.frame;
+      if (frame.jobId !== jobId || frame.leaseId !== lease.leaseId || frame.epoch !== lease.epoch) {
+        return "stale";
+      }
+      if (item.kind === "renew") {
+        if (!this.tokenMatches(lease, item.frame.jobToken)) {
+          return "unknown";
+        }
+        if (lease.expiresAt >= lease.grantedAt + LEASE_MAX_LIFE_MS) {
+          return "stale";
+        }
+      } else {
+        bytes += chargeOf(item.chunk);
+        chunks += 1;
+      }
+    }
+    if (
+      lease.sink.length + chunks > MAX_SINK_CHUNKS_PER_JOB ||
+      lease.sinkBytes + bytes > this.sinkPerJob ||
+      this.sinkTotal + bytes > this.sinkTotalMax
+    ) {
+      return "full";
+    }
+    for (const item of frames) {
+      if (item.kind === "renew") {
+        this.renew(item.frame);
+      } else {
+        this.append(jobId, lease.leaseId, lease.epoch, item.chunk);
+      }
+    }
     return "ok";
   }
 

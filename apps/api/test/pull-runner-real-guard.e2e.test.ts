@@ -231,6 +231,9 @@ async function freePort(): Promise<number> {
   });
 }
 
+// This block proves only that the built process mounts the leases route and refuses on a bad setting: the frames
+// route cannot be seeded in a separate process (jobs are enqueued in-process), so its behaviour is covered by the
+// in-process block above and by runner-routes.test.ts.
 describe("built API process", () => {
   async function startApi(env: Record<string, string>): Promise<{ base: string; stop: () => void }> {
     const port = await freePort();
