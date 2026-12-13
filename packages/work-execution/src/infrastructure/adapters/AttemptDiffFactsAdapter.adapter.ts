@@ -200,7 +200,7 @@ export interface DiffFactsProfileLister {
  */
 export async function cloneForAttemptFromProfiles(
   lister: DiffFactsProfileLister,
-  attempt: Pick<AttemptRecord, 'worktreePath'> & { readonly runner?: { readonly host?: string | null } | null },
+  attempt: Pick<AttemptRecord, 'worktreePath'> & { readonly runner?: { readonly hostName?: string | null } | null },
 ): Promise<string | null> {
   const worktreePath = attempt.worktreePath;
   // A path that is not absolute, or that normalisation would change (a `.` or
@@ -208,7 +208,9 @@ export async function cloneForAttemptFromProfiles(
   if (typeof worktreePath !== 'string' || !posix.isAbsolute(worktreePath) || posix.normalize(worktreePath) !== worktreePath) {
     return null;
   }
-  const recordedHost = attempt.runner?.host;
+  // The profile's clone keys are logical host names, which is what the attempt
+  // record's `hostName` carries (its `host` is the transport alias).
+  const recordedHost = attempt.runner?.hostName;
   try {
     const listed = await lister.listProjectProfiles({ status: 'active' });
     if (listed.outcome !== 'listed' || !('profiles' in listed)) {
