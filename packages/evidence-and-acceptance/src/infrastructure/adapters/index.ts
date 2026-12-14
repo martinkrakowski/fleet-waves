@@ -12,6 +12,7 @@ export * from "./EvidenceSeatPolicyAdapter.adapter.js";
 export * from "./file-store.js";
 export * from "./ForgeEvidenceAdapter.adapter.js";
 export * from "./IndependentReviewAdapter.adapter.js";
+export * from "./keyed-delta.js";
 export * from "./LocalExecutor.adapter.js";
 export * from "./OcmReviewTransport.adapter.js";
 export * from "./OwnerDecisionAdapter.adapter.js";

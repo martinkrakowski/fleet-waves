@@ -97,6 +97,10 @@ export class ProjectProfile {
     if (defaultBranch !== null && !isValidBranchName(defaultBranch)) {
       throw new Error('ProjectProfile requires defaultBranch to be null or a non-empty branch name');
     }
+    const allowFreeSeats = record.allowFreeSeats ?? false;
+    if (typeof allowFreeSeats !== 'boolean') {
+      throw new Error('ProjectProfile requires allowFreeSeats to be a boolean');
+    }
     const clones = ProjectProfile.readClones(record.clones);
     const gateProcedures = ProjectProfile.readGateProcedures(record.gateProcedures);
     const defaultAllowedPathPrefixes = ProjectProfile.readAllowedPathPrefixes(
@@ -108,6 +112,7 @@ export class ProjectProfile {
       runnerCapabilities: capabilities,
       status,
       defaultBranch,
+      allowFreeSeats,
       clones,
       gateProcedures,
       defaultAllowedPathPrefixes,
@@ -353,6 +358,11 @@ export class ProjectProfile {
 
   getPolicyRevision(): string {
     return this.record.policyRevision;
+  }
+
+  /** True only when the operator set `allowFreeSeats`; absent reads as false. */
+  allowsFreeSeats(): boolean {
+    return this.record.allowFreeSeats === true;
   }
 
   getMaxConcurrentLanes(): number {

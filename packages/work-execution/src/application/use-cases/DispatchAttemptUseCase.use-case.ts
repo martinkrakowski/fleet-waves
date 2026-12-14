@@ -50,6 +50,7 @@ import type {
   WorkspacePort,
 } from '../ports/out/WorkspacePort.out-port.js';
 import type { RunnerSelectorPort } from '../ports/out/RunnerSelectorPort.out-port.js';
+import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { AllowedSeatPort } from '../ports/out/AllowedSeatPort.out-port.js';
 import type { LaneDiffCheckPort, LaneDiffCommitRangeResult } from '../ports/out/LaneDiffCheckPort.out-port.js';
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
@@ -90,6 +91,12 @@ export interface DispatchAttemptDependencies {
   readonly runnerSelector?: RunnerSelectorPort;
   /** Free-seat check (plan F3): refuses a free or unknown seat when wired. */
   readonly allowedSeats?: AllowedSeatPort;
+  /**
+   * CB17: the project profile read for `allowFreeSeats`. With `allowedSeats` wired, a project whose
+   * profile does not say true (or cannot be read) never dispatches on a free seat; unwired reads as
+   * not allowed.
+   */
+  readonly profileRead?: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
   /**
    * Optional (PK-1b). When wired, a started session that must be stopped
    * after a second save conflict also terminates the worktree process tree
@@ -862,10 +869,18 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         typeof rawCheckTool === 'string' && rawCheckTool.trim() !== ''
           ? rawCheckTool.trim()
           : 'opencode';
+      let projectAllowsFreeSeats = false;
+      try {
+        projectAllowsFreeSeats =
+          (await this.deps.profileRead?.readProjectProfile(workOrder.projectId))?.allowFreeSeats === true;
+      } catch {
+        projectAllowsFreeSeats = false;
+      }
       const verdict = this.deps.allowedSeats.checkDispatchSeat({
         tool: checkTool,
         model: effectiveModel.trim(),
         variant: effectiveVariant ?? null,
+        projectAllowsFreeSeats,
       });
       if (!verdict.allowed) {
         await appendJournalEntry(this.deps.journal, {

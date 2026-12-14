@@ -57,7 +57,7 @@ import type {
   ProcessTreeTerminationPort,
   TerminateWorktreeProcessesResult,
 } from '../../ports/out/ProcessTreeTerminationPort.out-port.js';
-import { DispatchAttemptUseCase } from '../DispatchAttemptUseCase.use-case.js';
+import { DispatchAttemptUseCase, type DispatchAttemptDependencies } from '../DispatchAttemptUseCase.use-case.js';
 import { InspectWorkOrderUseCase } from '../InspectWorkOrderUseCase.use-case.js';
 import { CollectAttemptArtifactsUseCase } from '../CollectAttemptArtifactsUseCase.use-case.js';
 import { PrepareFixAttemptUseCase } from '../PrepareFixAttemptUseCase.use-case.js';
@@ -1588,6 +1588,7 @@ function makeDispatchSetup(
     workspaceInspection?: Partial<WorktreeInspection>;
     workspaceOptions?: Parameters<typeof makeWorkspace>[0];
     allowedSeats?: AllowedSeatPort;
+    profileRead?: DispatchAttemptDependencies['profileRead'];
   } = {},
 ) {
   const workOrderRepo = makeWorkOrderRepo();
@@ -1611,6 +1612,7 @@ function makeDispatchSetup(
     runner: runner.port,
     observation: observation.port,
     ...(options.allowedSeats !== undefined ? { allowedSeats: options.allowedSeats } : {}),
+    ...(options.profileRead !== undefined ? { profileRead: options.profileRead } : {}),
   });
   return { workOrderRepo, attemptRepo, journal, runner, workspace, observation, useCase };
 }
@@ -2662,6 +2664,7 @@ describe('DispatchAttemptUseCase free-seat check (F3, F4, F7)', () => {
     ];
     const setup = makeDispatchSetup({
       allowedSeats: new AllowedSeatAdapter({ seats: mixed, policy: { useFreeSeats: false } }),
+      profileRead: profileOf(true),
     });
 
     const result = await setup.useCase.dispatchAttempt(
@@ -2675,9 +2678,83 @@ describe('DispatchAttemptUseCase free-seat check (F3, F4, F7)', () => {
     expect(setup.runner.startCalls).toHaveLength(0);
   });
 
+  const profileOf = (allowFreeSeats: boolean | undefined, fail = false) => ({
+    readProjectProfile: async () => {
+      if (fail) {
+        throw new Error('profile store unreadable');
+      }
+      return {
+        projectId: 'project-1',
+        status: 'active' as const,
+        repository: 'example/repo',
+        clones: {},
+        gateProcedures: [],
+        revision: 1,
+        ...(allowFreeSeats === undefined ? {} : { allowFreeSeats }),
+      };
+    },
+  });
+
+  it.each([
+    ['declares allowFreeSeats false', profileOf(false)],
+    ['declares nothing', profileOf(undefined)],
+    ['cannot be read', profileOf(true, true)],
+    ['is not wired', undefined],
+  ])('refuses a free seat for a project whose profile %s, with useFreeSeats on (CB17)', async (_name, profileRead) => {
+    const setup = makeDispatchSetup({
+      allowedSeats: new AllowedSeatAdapter({ seats }),
+      ...(profileRead !== undefined ? { profileRead } : {}),
+    });
+
+    const result = await setup.useCase.dispatchAttempt(
+      validDispatchRequest() as Parameters<DispatchAttemptUseCase['dispatchAttempt']>[0],
+    );
+
+    expect(result.outcome).toBe('refused');
+    expect(result.outcome === 'refused' && result.reason).toContain('the project does not allow free seats');
+    expect(setup.runner.startCalls).toHaveLength(0);
+    expect(setup.attemptRepo.attempts.size).toBe(0);
+    expect(setup.journal.entries[0]?.status).toBe('refused');
+  });
+
+  it('dispatches a paid seat for a project that does not allow free seats (CB17)', async () => {
+    const setup = makeDispatchSetup({
+      allowedSeats: new AllowedSeatAdapter({ seats }),
+      profileRead: profileOf(false),
+    });
+
+    const result = await setup.useCase.dispatchAttempt(
+      validDispatchRequest({
+        seatOverride: {
+          model: 'b/paid-model',
+          reason: 'paid seat',
+          setBy: 'operator',
+          expiresAtIso: '2026-10-16T08:00:00.000Z',
+        },
+      }) as Parameters<DispatchAttemptUseCase['dispatchAttempt']>[0],
+    );
+
+    expect(result.outcome).toBe('started');
+    expect(setup.runner.startCalls[0].model).toBe('b/paid-model');
+  });
+
+  it('dispatches the free brief for a project that allows free seats (CB17)', async () => {
+    const setup = makeDispatchSetup({
+      allowedSeats: new AllowedSeatAdapter({ seats }),
+      profileRead: profileOf(true),
+    });
+
+    const result = await setup.useCase.dispatchAttempt(
+      validDispatchRequest() as Parameters<DispatchAttemptUseCase['dispatchAttempt']>[0],
+    );
+
+    expect(result.outcome).toBe('started');
+  });
+
   it('dispatches the free brief when no flag is set and records the flag it saw', async () => {
     const setup = makeDispatchSetup({
       allowedSeats: new AllowedSeatAdapter({ seats }),
+      profileRead: profileOf(true),
     });
 
     const result = await setup.useCase.dispatchAttempt(

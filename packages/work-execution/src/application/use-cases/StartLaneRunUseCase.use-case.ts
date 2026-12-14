@@ -34,7 +34,15 @@ import type { BaseBranchValue } from '../../domain/base-branch.js';
 import { isConductorHalted } from '../../domain/conductor-halt.js';
 import { laneRunJournalState } from '../../domain/lane-run-journal.js';
 import type { SeatHistoryEntry } from '../../domain/seat-selection.js';
-import { selectSeat, seatMatchesAssignment, seatSelectionRecord } from '../../domain/seat-selection.js';
+import {
+  FREE_SEATS_NOT_ALLOWED_REASON,
+  seatPlanNamesCatalogueSeats,
+  selectSeat,
+  seatMatchesAssignment,
+  seatSelectionRecord,
+} from '../../domain/seat-selection.js';
+import type { FreeSeatBarResolver } from './free-seat-eligibility.js';
+import type { SeatCatalogPort } from '../ports/out/SeatCatalogPort.out-port.js';
 import { isCalendarDateTime } from '../../domain/plain-record-reads.js';
 import {
   ATTEMPT_ID_PATTERN,
@@ -105,6 +113,17 @@ export interface StartLaneRunDependencies {
   readonly newEntryId?: () => string;
   readonly cancelPreparedAttempt: CancelPreparedAttemptPort;
   readonly computeDigest: (content: string) => string;
+  /**
+   * CB17: the free seat ids the work order's project may not use; the fixed first-pass seat skips
+   * them. Absent: nothing is barred here (the rotation commit and the dispatch check still guard).
+   */
+  readonly freeSeatBar?: FreeSeatBarResolver;
+  /**
+   * CB17: the installation's seat catalogue. When wired and it holds seats, every start path checks
+   * that the request plan's implementer seats are the catalogue's own (id, tool, model) before any
+   * reserve; an unreadable catalogue refuses. Absent, or an installation with no catalogue: not checked.
+   */
+  readonly seatCatalog?: Pick<SeatCatalogPort, 'readSeatCatalog'>;
   /**
    * First-pass seat rotation (installation `policy.seats.rotate` names `first-pass`).
    * Absent, or `enabled` false: every start takes seat 0, as before. When enabled, a Tier 1
@@ -271,9 +290,19 @@ function attemptShapeError(request: StartLaneRunRequest): StartLaneRunRefusal | 
 }
 
 /** The lane's history is empty on a first pass: selection starts at seat 0. */
-function firstPassSeatOf(plan: SeatPlan): { readonly ok: true; readonly seatIndex: number } | { readonly ok: false } {
-  const selection = selectSeat({ plan, role: 'first-pass', history: [] as readonly SeatHistoryEntry[] });
-  return selection.ok ? { ok: true, seatIndex: selection.seatIndex } : { ok: false };
+function firstPassSeatOf(
+  plan: SeatPlan,
+  ineligibleSeatIds: readonly string[],
+): { readonly ok: true; readonly seatIndex: number } | { readonly ok: false; readonly freeBarred: boolean } {
+  const selection = selectSeat({
+    plan,
+    role: 'first-pass',
+    history: [] as readonly SeatHistoryEntry[],
+    ineligibleSeatIds,
+  });
+  return selection.ok
+    ? { ok: true, seatIndex: selection.seatIndex }
+    : { ok: false, freeBarred: selection.reason === FREE_SEATS_NOT_ALLOWED_REASON };
 }
 
 /**
@@ -502,6 +531,13 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       seatTool: (chosen.tool ?? request.brief.modelAssignment.seatTool) as PrepareBriefPackageRequest['modelAssignment']['seatTool'],
       ...(chosen.agent !== undefined ? { agent: chosen.agent } : {}),
     });
+    let freeBarred = false;
+    // A free seat barred for the project moved the first pass off the caller's seat: its assignment is the chosen seat's.
+    let seatMoved = false;
+    const noSeatRefusal = (): StartLaneRunResult =>
+      freeBarred
+        ? { outcome: 'refused', reason: 'free-seats-not-allowed-for-project' }
+        : { outcome: 'refused', reason: 'no-first-pass-seat' };
     const takeTicket = async (): Promise<number | null> => {
       const committed = await rotation!.commit.commitSeatSelection({
         projectId: request.brief.projectId,
@@ -510,31 +546,77 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         attemptId: request.attemptId,
         seatPlan: request.brief.seatPlan,
       });
+      if (
+        (committed.outcome === 'exhausted' && committed.reason === FREE_SEATS_NOT_ALLOWED_REASON) ||
+        (committed.outcome === 'refused' && committed.code === 'free-seats-not-allowed')
+      ) {
+        freeBarred = true;
+      }
       return committed.outcome === 'selected' && firstPassSeats[committed.seatIndex] !== undefined
         ? committed.seatIndex
         : null;
     };
+    // CB17: a request plan cannot name a seat of its own, so its cost class is always the catalogue's.
+    // A retry of a start whose attempt is saved keeps the plan that attempt was frozen with, and only
+    // that plan: the match guards a new plan, never an in-flight one. A different plan on the retry, or
+    // a start with no saved attempt (a held reservation carries no plan), is matched like a new start.
+    // The free-seat bar and the dispatch check below apply to every retry.
+    let startUnderWay = false;
+    if (attempt !== null && attempt.seatPlan !== null && attempt.seatPlan !== undefined) {
+      const frozen = SeatPlan.create(attempt.seatPlan);
+      startUnderWay =
+        frozen.success &&
+        frozen.value !== undefined &&
+        JSON.stringify(frozen.value.toJSON()) === JSON.stringify(planValue.toJSON());
+    }
+    if (deps.seatCatalog !== undefined && !startUnderWay) {
+      let catalogRead: ReturnType<SeatCatalogPort['readSeatCatalog']>;
+      try {
+        catalogRead = deps.seatCatalog.readSeatCatalog();
+      } catch {
+        return { outcome: 'refused', reason: 'no-seat-plan' };
+      }
+      if (catalogRead.outcome === 'unknown') {
+        return { outcome: 'refused', reason: 'no-seat-plan' };
+      }
+      if (catalogRead.outcome === 'ok' && !seatPlanNamesCatalogueSeats(planValue, catalogRead.catalog)) {
+        return { outcome: 'refused', reason: 'no-seat-plan' };
+      }
+    }
+    // CB17: free-seat eligibility is settled before any reserve, worktree or ticket, for every path
+    // (a retry's recorded seat included).
+    const ineligibleSeatIds =
+      deps.freeSeatBar === undefined ? [] : await deps.freeSeatBar(request.brief.workOrderId);
+    const eligibleSeats = firstPassSeats.filter((candidate) => !ineligibleSeatIds.includes(candidate.id));
+    if (ineligibleSeatIds.length > 0) {
+      const recordedBarred = recordedIndex !== undefined && ineligibleSeatIds.includes(firstPassSeats[recordedIndex]!.id);
+      if (recordedBarred || eligibleSeats.length === 0) {
+        return { outcome: 'refused', reason: 'free-seats-not-allowed-for-project' };
+      }
+    }
     let seatIndex: number | undefined;
     if (recordedIndex !== undefined) {
       seatIndex = recordedIndex;
     } else if (!rotated) {
-      const fixed = firstPassSeatOf(planValue);
+      const fixed = firstPassSeatOf(planValue, ineligibleSeatIds);
       if (!fixed.ok) {
-        return { outcome: 'refused', reason: 'no-first-pass-seat' };
+        freeBarred = fixed.freeBarred;
+        return noSeatRefusal();
       }
       seatIndex = fixed.seatIndex;
+      seatMoved = fixed.seatIndex !== 0 && ineligibleSeatIds.length > 0;
     } else {
       // The reserve needs the seat tool. When every in-rotation seat runs the
       // same tool it is known now and the ticket waits; with mixed tools the
       // ticket is taken here, before the reserve.
-      const inRotation = firstPassSeats.filter((candidate) => candidate.on === undefined);
+      const inRotation = eligibleSeats.filter((candidate) => candidate.on === undefined);
       if (inRotation.length === 0 || inRotation.some((candidate) => typeof candidate.tool !== 'string')) {
         return { outcome: 'refused', reason: 'no-first-pass-seat' };
       }
       if (new Set(inRotation.map((candidate) => candidate.tool)).size > 1) {
         const early = await takeTicket();
         if (early === null) {
-          return { outcome: 'refused', reason: 'no-first-pass-seat' };
+          return noSeatRefusal();
         }
         seatIndex = early;
       }
@@ -542,7 +624,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     const reserveSeat =
       seatIndex !== undefined
         ? firstPassSeats[seatIndex]
-        : firstPassSeats.find((candidate) => candidate.on === undefined);
+        : eligibleSeats.find((candidate) => candidate.on === undefined);
     if (reserveSeat === undefined) {
       return { outcome: 'refused', reason: 'no-first-pass-seat' };
     }
@@ -552,7 +634,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     // write. A rotated or recorded seat has no caller assignment to compare:
     // its assignment is built from that seat alone.
     let modelAssignment =
-      rotated || recordedIndex !== undefined ? assignmentOf(reserveSeat) : request.brief.modelAssignment;
+      rotated || recordedIndex !== undefined || seatMoved ? assignmentOf(reserveSeat) : request.brief.modelAssignment;
     if (
       !seatMatchesAssignment(reserveSeat, {
         model: modelAssignment.model,

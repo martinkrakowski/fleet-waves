@@ -416,6 +416,7 @@ function selectSeatFor(
     role: request.role,
     history: facts.history,
     unhealthySeatIds: facts.unhealthySeatIds,
+    ineligibleSeatIds: facts.ineligibleSeatIds,
     unavailable: facts.unavailable,
     ...(facts.rotationStart !== null && facts.policy.rotate.includes(seatTicketRoleOf(request.role))
       ? { rotationStart: facts.rotationStart }

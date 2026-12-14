@@ -263,6 +263,45 @@ describe('fleet-v2 projects', () => {
     expect(parsed.profile.revision).toBe(2);
   });
 
+  it('registers allowFreeSeats false by default, sets it with --allow-free-seats and shows it (CB17)', async () => {
+    const stateDir = makeTempDir();
+    const runtime = makeV2Runtime(stateDir);
+
+    const added = await runProjects(['add', ...BASE_ADD_FLAGS, '--yes'], runtime);
+    expect(added.code).toBe(0);
+    const before = await runProjects(['show', 'alpha'], runtime);
+    expect(before.out).toContain('allowFreeSeats: false');
+
+    const edited = await runProjects(['edit', 'alpha', '--allow-free-seats', 'true', '--yes'], runtime);
+    expect(edited.code).toBe(0);
+    expect(edited.out).toContain('- allowFreeSeats: false\n+ allowFreeSeats: true\n');
+    const after = await runProjects(['show', 'alpha'], runtime);
+    expect(after.out).toContain('allowFreeSeats: true');
+
+    const back = await runProjects(['edit', 'alpha', '--allow-free-seats', 'false', '--yes'], runtime);
+    expect(back.code).toBe(0);
+    expect((await runProjects(['show', 'alpha'], runtime)).out).toContain('allowFreeSeats: false');
+  });
+
+  it('registers a project with --allow-free-seats true, and refuses any other value as a usage error (CB17)', async () => {
+    const stateDir = makeTempDir();
+    const runtime = makeV2Runtime(stateDir);
+
+    const added = await runProjects(['add', ...BASE_ADD_FLAGS, '--allow-free-seats', 'true', '--yes'], runtime);
+    expect(added.code).toBe(0);
+    expect(added.out).toContain('  allowFreeSeats: true\n');
+    expect((await runProjects(['show', 'alpha'], runtime)).out).toContain('allowFreeSeats: true');
+
+    const bad = await runProjects(['edit', 'alpha', '--allow-free-seats', 'maybe', '--yes'], runtime);
+    expect(bad.code).toBe(2);
+    expect(bad.err).toContain('--allow-free-seats must be true or false');
+    const badAdd = await runProjects(
+      ['add', ...BASE_ADD_FLAGS.map((flag) => (flag === 'alpha' ? 'beta' : flag)), '--allow-free-seats', '--yes'],
+      runtime,
+    );
+    expect(badAdd.code).toBe(2);
+  });
+
   it('refuses edit with no field flags as a usage error (exit 2)', async () => {
     const stateDir = makeTempDir();
     const runtime = makeV2Runtime(stateDir);
