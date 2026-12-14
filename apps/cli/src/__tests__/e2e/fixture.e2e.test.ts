@@ -123,13 +123,24 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')(
           ['-N', '-L', `127.0.0.1:${port + 1}:127.0.0.1:${port}`, '--', fixture.alias],
           { detached: true, stdio: 'ignore' },
         );
-        child.once('error', () => {});
-        for (let i = 0; i < 100; i += 1) {
-          if ((await findProcessesWithArgument(config)).length > 0) break;
-          await new Promise((resolve) => setTimeout(resolve, 50));
+        const early: { failure?: string } = {};
+        child.once('error', (error) => {
+          early.failure = `ssh forwarder failed to spawn: ${error.message}`;
+        });
+        child.once('exit', (code, signal) => {
+          early.failure ??= `ssh forwarder exited before it was observed (code ${code}, signal ${signal})`;
+        });
+        const deadline = Date.now() + 20_000;
+        let pids: number[] = [];
+        while (pids.length === 0 && early.failure === undefined && Date.now() < deadline) {
+          pids = await findProcessesWithArgument(config);
+          if (pids.length === 0 && early.failure === undefined) {
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
         }
+        if (pids.length === 0 && early.failure !== undefined) throw new Error(early.failure);
         // The forwarder is really running before the teardown is judged.
-        expect((await findProcessesWithArgument(config)).length).toBeGreaterThan(0);
+        expect(pids.length).toBeGreaterThan(0);
         body();
       } finally {
         await fixture.stop();

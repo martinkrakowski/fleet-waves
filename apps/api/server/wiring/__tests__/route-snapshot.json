@@ -483,6 +483,15 @@
   },
   {
     "method": "GET",
+    "path": "/v1/runners",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
+    "method": "GET",
     "path": "/v1/runs",
     "envelope": [
       "operationId",

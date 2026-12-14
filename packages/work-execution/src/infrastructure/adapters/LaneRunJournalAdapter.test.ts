@@ -1070,58 +1070,76 @@ describe('LaneRunJournalAdapter append lock wait (CB3)', () => {
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
   });
 
-  const holdLock = (ms: number): Promise<void> =>
-    withFileLock(path.join(tempDir, 'run-journal.json.lock'), () => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const holdLockGate = (): { acquired: Promise<void>; release: () => void; done: Promise<void> } => {
+    let markAcquired: () => void = () => {};
+    const acquired = new Promise<void>((resolve) => {
+      markAcquired = resolve;
+    });
+    let releaseHold: () => void = () => {};
+    const released = new Promise<void>((resolve) => {
+      releaseHold = resolve;
+    });
+    const done = withFileLock(path.join(tempDir, 'run-journal.json.lock'), async () => {
+      markAcquired();
+      await released;
+    });
+    return { acquired, release: releaseHold, done };
+  };
 
   it('regression guard: a writer waits out a held lock while status-style reads run, and still appends', async () => {
     const writer = new LaneRunJournalAdapter({ stateDir: tempDir });
     const reader = new LaneRunJournalAdapter({ stateDir: tempDir, readOnly: true });
-    const held = holdLock(400);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    const lock = holdLockGate();
+    await lock.acquired;
     const reads: Array<Promise<readonly LaneRunJournalEntryRecord[]>> = [];
     for (let i = 0; i < 5; i += 1) {
       reads.push(reader.listAll());
     }
-    const appended = writer.append(conductEntry());
     // Reads never queue behind the lock: they settle while the holder still holds it.
     let holderReleased = false;
-    void held.then(() => {
+    void lock.done.then(() => {
       holderReleased = true;
     });
     await expect(Promise.all(reads)).resolves.toHaveLength(5);
     expect(holderReleased).toBe(false);
+    const appended = writer.append(conductEntry());
+    lock.release();
+    await lock.done;
     await expect(appended).resolves.toMatchObject({ outcome: 'appended' });
-    await held;
     expect(await writer.listAll()).toHaveLength(1);
   });
 
   it('an append refuses with FileLockTimeoutError once its wait budget is spent, leaving the journal unchanged', async () => {
     const writer = new LaneRunJournalAdapter({ stateDir: tempDir, lockTimeoutMs: 50 });
-    const held = holdLock(400);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    const lock = holdLockGate();
+    await lock.acquired;
     await expect(writer.append(conductEntry())).rejects.toBeInstanceOf(FileLockTimeoutError);
-    await held;
+    lock.release();
+    await lock.done;
     expect(await new LaneRunJournalAdapter({ stateDir: tempDir }).listAll()).toHaveLength(0);
   });
 
   it('a fenced append honours the same wait budget and refuses with FileLockTimeoutError', async () => {
     const verify = vi.fn(async () => null);
     const writer = new LaneRunJournalAdapter({ stateDir: tempDir, lockTimeoutMs: 50, verifyFence: verify });
-    const held = holdLock(400);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    const lock = holdLockGate();
+    await lock.acquired;
     await expect(writer.append(stepIntent('dispatch'), { holderId: 'holder-a', fence: 3 })).rejects.toBeInstanceOf(
       FileLockTimeoutError,
     );
     // The fence is only checked under the lock, which was never taken.
     expect(verify).not.toHaveBeenCalled();
-    await held;
+    lock.release();
+    await lock.done;
+    expect(await new LaneRunJournalAdapter({ stateDir: tempDir }).listAll()).toHaveLength(0);
     const patient = new LaneRunJournalAdapter({ stateDir: tempDir, lockTimeoutMs: 5_000, verifyFence: verify });
-    const second = holdLock(200);
+    const second = holdLockGate();
+    await second.acquired;
+    const appended = patient.append(stepIntent('dispatch'), { holderId: 'holder-a', fence: 3 });
     await new Promise((resolve) => setTimeout(resolve, 30));
-    await expect(patient.append(stepIntent('dispatch'), { holderId: 'holder-a', fence: 3 })).resolves.toMatchObject({
-      outcome: 'appended',
-    });
-    await second;
+    second.release();
+    await second.done;
+    await expect(appended).resolves.toMatchObject({ outcome: 'appended' });
   });
 
   it('keeps the 10 s default and exposes the 60 s driver budget', () => {
