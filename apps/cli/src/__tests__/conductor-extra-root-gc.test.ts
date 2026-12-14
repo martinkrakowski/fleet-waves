@@ -1,0 +1,427 @@
+// The extra-root worktree cleanup: every guard, the happy path, the idle windows, the forge read and the dry run,
+// over a fake host; plus the real host over a throwaway git repository.
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import {
+  EXTRA_ROOT_MERGED_IDLE_MS,
+  EXTRA_ROOT_UNMERGED_IDLE_MS,
+  extraRootRefusal,
+  sweepExtraRoots,
+  type ExtraRootForge,
+  type ExtraRootHost,
+  type ExtraRootWorktree,
+  type ExtraRootsInput,
+} from '../conductor-extra-root-gc.js';
+import { createExtraRootHost, parseWorktreeList } from '../conductor-extra-root-host.js';
+import { decisionOfSummary, sweepWorktrees } from '../conductor-worktree-gc.js';
+import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
+import type { FleetCliRuntime } from '../composition.js';
+
+const NOW_MS = Date.parse('2026-12-14T12:00:00.000Z');
+const ROOT = { path: '/srv/wt/app', repository: '/srv/app', forge: { owner: 'acme', repo: 'app' } };
+const SHA = 'a'.repeat(40);
+
+function wt(name: string, extra: Partial<ExtraRootWorktree> = {}): ExtraRootWorktree {
+  return { path: `/srv/wt/app/${name}`, head: SHA, branch: `helper/${name}`, locked: false, prunable: false, ...extra };
+}
+
+interface Knobs {
+  list?: readonly ExtraRootWorktree[] | null;
+  clean?: boolean | null;
+  ancestor?: boolean | null;
+  pushed?: boolean | null;
+  /** Age of the newest file in ms. */
+  idleMs?: number | null;
+  busy?: boolean | null;
+  removeOk?: boolean;
+}
+
+function fakeHost(knobs: Knobs = {}): ExtraRootHost & { removed: string[]; calls: string[] } {
+  const removed: string[] = [];
+  const calls: string[] = [];
+  const pick = <T>(value: T | undefined, fallback: T): T => (value === undefined ? fallback : value);
+  return {
+    removed,
+    calls,
+    async listWorktrees() {
+      return pick(knobs.list, [{ path: '/srv/app', head: SHA, branch: 'main', locked: false, prunable: false }, wt('one')]);
+    },
+    async isTrackedClean() { return pick(knobs.clean, true); },
+    async isAncestorOfOriginMain() { calls.push('ancestor'); return pick(knobs.ancestor, true); },
+    async isInRemoteBranch() { calls.push('pushed'); return pick(knobs.pushed, true); },
+    async anyModifiedSince(_path, sinceMs) {
+      const idle = pick(knobs.idleMs, 10 * 24 * 3_600_000);
+      return idle === null ? null : NOW_MS - idle >= sinceMs;
+    },
+    async isCwdOfLiveProcess() { return pick(knobs.busy, false); },
+    async removeWorktree(_repo, path) { removed.push(path); return pick(knobs.removeOk, true); },
+  };
+}
+
+function run(host: ExtraRootHost, over: Partial<ExtraRootsInput> = {}) {
+  return sweepExtraRoots({
+    roots: [ROOT],
+    homeDir: '/home/op',
+    poolRoots: ['/pool/worktrees'],
+    records: { paths: new Set(), runIds: new Set() },
+    host,
+    nowMs: NOW_MS,
+    dryRun: false,
+    ...over,
+  });
+}
+
+function completed(summary: Awaited<ReturnType<typeof run>>) {
+  if (summary.outcome !== 'completed') {
+    throw new Error(`not completed: ${summary.reason}`);
+  }
+  return summary;
+}
+
+describe('extra-root worktree cleanup guards', () => {
+  it('removes a registered, clean, merged, idle entry with git worktree remove only (happy path)', async () => {
+    const host = fakeHost();
+    const summary = completed(await run(host));
+    expect(host.removed).toEqual(['/srv/wt/app/one']);
+    expect(summary).toMatchObject({ roots: 1, registered: 1, candidates: 1, removed: 1, refused: 0, skipped: 0, capped: false });
+    expect(summary.wouldRemove).toBeUndefined();
+  });
+
+  it('never touches the clone itself or an entry outside the root, and counts only direct children', async () => {
+    const host = fakeHost({
+      list: [
+        { path: '/srv/app', head: SHA, branch: 'main', locked: false, prunable: false },
+        wt('one', { path: '/srv/elsewhere/one' }),
+        wt('two', { path: '/srv/wt/app/two/nested' }),
+        wt('three', { path: '/srv/wt/app2/three' }),
+      ],
+    });
+    const summary = completed(await run(host));
+    expect(summary.registered).toBe(0);
+    expect(host.removed).toEqual([]);
+  });
+
+  it('refuses an entry a conductor run records (path, run id name, or fleet/<runId> branch)', async () => {
+    for (const [records, entry] of [
+      [{ paths: new Set(['/srv/wt/app/one']), runIds: new Set<string>() }, wt('one')],
+      [{ paths: new Set<string>(), runIds: new Set(['run-1']) }, wt('run-1')],
+      [{ paths: new Set<string>(), runIds: new Set(['run-2']) }, wt('x', { branch: 'fleet/run-2' })],
+    ] as const) {
+      const host = fakeHost({ list: [{ path: '/srv/app', head: SHA, branch: 'main', locked: false, prunable: false }, entry] });
+      const summary = completed(await run(host, { records }));
+      expect(host.removed).toEqual([]);
+      expect(summary.refusedByCode).toEqual({ recorded: 1 });
+    }
+  });
+
+  it('removes nothing when the records could not be read', async () => {
+    const host = fakeHost();
+    expect(await run(host, { records: null })).toEqual({ outcome: 'unknown', reason: 'records-unreadable' });
+    expect(host.removed).toEqual([]);
+  });
+
+  it('refuses a dirty tracked tree', async () => {
+    const host = fakeHost({ clean: false });
+    expect(completed(await run(host)).refusedByCode).toEqual({ dirty: 1 });
+    expect(host.removed).toEqual([]);
+  });
+
+  it('refuses a locked, a prunable and a headless entry', async () => {
+    const base = { path: '/srv/app', head: SHA, branch: 'main', locked: false, prunable: false };
+    const host = fakeHost({ list: [base, wt('a', { locked: true }), wt('b', { prunable: true }), wt('c', { head: null })] });
+    expect(completed(await run(host)).refusedByCode).toEqual({ locked: 1, prunable: 1, 'no-head': 1 });
+    expect(host.removed).toEqual([]);
+  });
+
+  it('refuses an entry that is the cwd of a live process', async () => {
+    const host = fakeHost({ busy: true });
+    expect(completed(await run(host)).refusedByCode).toEqual({ busy: 1 });
+    expect(host.removed).toEqual([]);
+  });
+
+  it('refuses unmerged work that is not pushed, and removes it once pushed and idle for 24 hours', async () => {
+    const unpushed = fakeHost({ ancestor: false, pushed: false });
+    expect(completed(await run(unpushed)).refusedByCode).toEqual({ unpushed: 1 });
+    expect(unpushed.removed).toEqual([]);
+    const pushed = fakeHost({ ancestor: false, pushed: true, idleMs: EXTRA_ROOT_UNMERGED_IDLE_MS + 1000 });
+    expect(completed(await run(pushed)).removed).toBe(1);
+  });
+
+  it('keeps unmerged pushed work idle for under 24 hours', async () => {
+    const host = fakeHost({ ancestor: false, pushed: true, idleMs: EXTRA_ROOT_UNMERGED_IDLE_MS - 60_000 });
+    expect(completed(await run(host)).refusedByCode).toEqual({ recent: 1 });
+    expect(host.removed).toEqual([]);
+  });
+
+  it('removes merged work after one hour of quiet, not before', async () => {
+    const young = fakeHost({ ancestor: true, idleMs: EXTRA_ROOT_MERGED_IDLE_MS - 60_000 });
+    expect(completed(await run(young)).refusedByCode).toEqual({ recent: 1 });
+    const old = fakeHost({ ancestor: true, idleMs: EXTRA_ROOT_MERGED_IDLE_MS + 60_000 });
+    expect(completed(await run(old)).removed).toBe(1);
+  });
+
+  it('counts a merged-or-closed pull request with exactly this head as merged, with no push needed', async () => {
+    const forge: ExtraRootForge = {
+      readPullRequest: vi.fn(async () => ({ outcome: 'found' as const, pullRequest: { state: 'closed' as const, headSha: SHA } })),
+    };
+    const host = fakeHost({ ancestor: false, pushed: false, idleMs: 2 * 3_600_000 });
+    expect(completed(await run(host, { forge })).removed).toBe(1);
+    expect(forge.readPullRequest).toHaveBeenCalledWith(expect.objectContaining({ repository: ROOT.forge, ref: { kind: 'branch', branchName: 'helper/one' } }));
+  });
+
+  it('does not trust a pull request whose head differs, an open one, or a failing read: it falls back to ancestry and the 24 hour rule', async () => {
+    const reads = [
+      async () => ({ outcome: 'found' as const, pullRequest: { state: 'merged' as const, headSha: 'b'.repeat(40) } }),
+      async () => ({ outcome: 'found' as const, pullRequest: { state: 'open' as const, headSha: SHA } }),
+      async () => ({ outcome: 'unavailable' as const }),
+      async () => { throw new Error('boom'); },
+    ];
+    for (const readPullRequest of reads) {
+      const host = fakeHost({ ancestor: false, pushed: true, idleMs: 2 * 3_600_000 });
+      const summary = completed(await run(host, { forge: { readPullRequest } }));
+      expect(summary.refusedByCode).toEqual({ recent: 1 });
+      expect(host.removed).toEqual([]);
+    }
+  });
+
+  it('reads no pull request for a root without a forge repository', async () => {
+    const forge: ExtraRootForge = { readPullRequest: vi.fn(async () => ({ outcome: 'not-found' as const })) };
+    const host = fakeHost({ ancestor: false, pushed: false });
+    await run(host, { forge, roots: [{ path: ROOT.path, repository: ROOT.repository }] });
+    expect(forge.readPullRequest).not.toHaveBeenCalled();
+  });
+
+  it('refuses on any unreadable answer', async () => {
+    for (const knobs of [{ clean: null }, { busy: null }, { ancestor: null, pushed: true }, { ancestor: false, pushed: null }, { idleMs: null }] as Knobs[]) {
+      const host = fakeHost(knobs);
+      expect(completed(await run(host)).refusedByCode).toEqual({ unknown: 1 });
+      expect(host.removed).toEqual([]);
+    }
+    const unreadable = fakeHost({ list: null });
+    expect(completed(await run(unreadable)).refusedByCode).toEqual({ 'list-unreadable': 1 });
+  });
+
+  it('reports a removal git refuses, and never retries or forces it', async () => {
+    const host = fakeHost({ removeOk: false });
+    const summary = completed(await run(host));
+    expect(summary).toMatchObject({ candidates: 1, removed: 0, refused: 1, refusedByCode: { 'remove-refused': 1 } });
+    expect(host.removed).toHaveLength(1);
+  });
+
+  it('honours the removal bound and the deadline, counting the rest as skipped', async () => {
+    const base = { path: '/srv/app', head: SHA, branch: 'main', locked: false, prunable: false };
+    const list = [base, wt('a'), wt('b'), wt('c')];
+    const bounded = completed(await run(fakeHost({ list }), { maxRemovals: 1 }));
+    expect(bounded).toMatchObject({ removed: 1, skipped: 2, capped: true });
+    const late = completed(await run(fakeHost({ list }), { deadlineAtMs: Date.now() - 1 }));
+    expect(late).toMatchObject({ removed: 0, skipped: 3, capped: true });
+    const lost = completed(await run(fakeHost({ list }), { renew: async () => false }));
+    expect(lost).toMatchObject({ removed: 0, capped: true });
+  });
+
+  it('a dry run removes nothing and lists the candidates by name', async () => {
+    const base = { path: '/srv/app', head: SHA, branch: 'main', locked: false, prunable: false };
+    const host = fakeHost({ list: [base, wt('a'), wt('b', { locked: true }), wt('c')] });
+    const summary = completed(await run(host, { dryRun: true }));
+    expect(host.removed).toEqual([]);
+    expect(summary).toMatchObject({ candidates: 2, removed: 0, refused: 1, wouldRemove: ['a', 'c'] });
+  });
+
+  it('refuses a root that is the filesystem root, home, or the conductor pool', async () => {
+    expect(extraRootRefusal({ path: '/', repository: '/r' }, '/home/op', [])).toBe('filesystem-root');
+    expect(extraRootRefusal({ path: '/home/op', repository: '/r' }, '/home/op', [])).toBe('home');
+    expect(extraRootRefusal({ path: '/home', repository: '/r' }, '/home/op', [])).toBe('home');
+    expect(extraRootRefusal({ path: '/pool/worktrees', repository: '/r' }, '/home/op', ['/pool/worktrees'])).toBe('pool-root');
+    expect(extraRootRefusal({ path: '/pool/worktrees/x', repository: '/r' }, '/home/op', ['/pool/worktrees'])).toBe('pool-root');
+    expect(extraRootRefusal({ path: '/pool', repository: '/r' }, '/home/op', ['/pool/worktrees'])).toBe('pool-root');
+    expect(extraRootRefusal({ path: '/home/op/Projects/.worktrees/app', repository: '/r' }, '/home/op', ['/pool/worktrees'])).toBeNull();
+    const host = fakeHost();
+    const summary = completed(await run(host, { roots: [{ path: '/home/op', repository: '/srv/app' }] }));
+    expect(summary.refusedByCode).toEqual({ 'root-home': 1 });
+    expect(host.removed).toEqual([]);
+  });
+});
+
+describe('parseWorktreeList', () => {
+  it('reads path, head, branch, lock and prunable marks', () => {
+    const text = [
+      `worktree /srv/app\nHEAD ${SHA}\nbranch refs/heads/main`,
+      `worktree /srv/wt/app/a\nHEAD ${SHA}\ndetached\nlocked reason`,
+      `worktree /srv/wt/app/b\nHEAD ${SHA}\nbranch refs/heads/helper/b\nprunable gitdir file points to non-existent location`,
+    ].join('\n\n') + '\n';
+    expect(parseWorktreeList(text)).toEqual([
+      { path: '/srv/app', head: SHA, branch: 'main', locked: false, prunable: false },
+      { path: '/srv/wt/app/a', head: SHA, branch: null, locked: true, prunable: false },
+      { path: '/srv/wt/app/b', head: SHA, branch: 'helper/b', locked: false, prunable: true },
+    ]);
+  });
+});
+
+describe('the real host over a throwaway repository', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function git(cwd: string, ...args: string[]): string {
+    return execFileSync('git', ['-c', 'user.email=t@example.test', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8' });
+  }
+
+  function fixture() {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'extra-root-')));
+    dirs.push(base);
+    const origin = join(base, 'origin.git');
+    const clone = join(base, 'clone');
+    const trees = join(base, 'trees');
+    mkdirSync(trees);
+    git(base, 'init', '-q', '--bare', '-b', 'main', origin);
+    git(base, 'clone', '-q', origin, clone);
+    writeFileSync(join(clone, 'f.txt'), 'x\n');
+    git(clone, 'add', 'f.txt');
+    git(clone, 'commit', '-q', '-m', 'init');
+    git(clone, 'push', '-q', 'origin', 'main');
+    git(clone, 'worktree', 'add', '-q', '-b', 'helper/one', join(trees, 'one'));
+    return { base, clone, trees, one: join(trees, 'one') };
+  }
+
+  it('removes a merged, idle, clean worktree and keeps its branch; refuses it while busy or recently changed', async () => {
+    const { clone, trees, one } = fixture();
+    const host = createExtraRootHost();
+    const old = new Date('2026-01-01T00:00:00Z');
+    for (const path of [one, join(one, 'f.txt'), join(one, '.git')]) {
+      utimesSync(path, old, old);
+    }
+    const input = (over: Partial<ExtraRootsInput>): ExtraRootsInput => ({
+      roots: [{ path: trees, repository: clone }],
+      homeDir: '/nonexistent-home',
+      poolRoots: [],
+      records: { paths: new Set(), runIds: new Set() },
+      host,
+      nowMs: Date.now(),
+      dryRun: false,
+      ...over,
+    });
+    // A file touched just now is a recent change: kept.
+    writeFileSync(join(one, 'fresh.txt'), 'new');
+    const recent = completed(await sweepExtraRoots(input({})));
+    expect(recent.refusedByCode).toMatchObject({ recent: 1 });
+    expect(existsSync(one)).toBe(true);
+    rmSync(join(one, 'fresh.txt'));
+    utimesSync(one, old, old);
+    // A process standing in the worktree keeps it.
+    const stay = completed(await sweepExtraRoots(input({ host: { ...host, isCwdOfLiveProcess: async () => true } })));
+    expect(stay.refusedByCode).toEqual({ busy: 1 });
+    // Dry run lists, removes nothing.
+    const dry = completed(await sweepExtraRoots(input({ dryRun: true })));
+    expect(dry.wouldRemove).toEqual(['one']);
+    expect(existsSync(one)).toBe(true);
+    const live = completed(await sweepExtraRoots(input({})));
+    expect(live.removed).toBe(1);
+    expect(existsSync(one)).toBe(false);
+    expect(git(clone, 'branch', '--list', 'helper/one')).toContain('helper/one');
+  });
+
+  it('keeps a dirty worktree, an unpushed one with its own commit, and a process cwd', async () => {
+    const { clone, trees, one } = fixture();
+    const host = createExtraRootHost();
+    writeFileSync(join(one, 'f.txt'), 'changed\n');
+    expect(await host.isTrackedClean(one)).toBe(false);
+    git(one, 'checkout', '-q', '--', 'f.txt');
+    expect(await host.isTrackedClean(one)).toBe(true);
+    writeFileSync(join(one, 'g.txt'), 'g\n');
+    git(one, 'add', 'g.txt');
+    git(one, 'commit', '-q', '-m', 'own work');
+    const head = git(one, 'rev-parse', 'HEAD').trim();
+    expect(await host.isAncestorOfOriginMain(clone, head)).toBe(false);
+    expect(await host.isInRemoteBranch(clone, head)).toBe(false);
+    expect(await host.removeWorktree(clone, join(trees, 'missing'))).toBe(false);
+    const child = (await import('node:child_process')).spawn('sleep', ['30'], { cwd: one });
+    try {
+      expect(await host.isCwdOfLiveProcess(one)).toBe(true);
+    } finally {
+      child.kill();
+    }
+    expect(await host.isCwdOfLiveProcess(join(trees, 'nope'))).toBe(false);
+  });
+});
+
+describe('sweepWorktrees wiring of the extra roots', () => {
+  const NOW = '2026-12-14T12:00:00.000Z';
+  const REAPER_BASE = {
+    enabled: true, intervalMinutes: 5, graceMinutes: 5, staleStopMinutes: 30,
+    repairs: { 'dead-attempt': false, 'leaked-slot': false, 'stale-stop': false, 'stale-attention': false, 'merged-worktree': false, 'park-release': false, 'orphan-session': false },
+    worktrees: { retentionHours: 24, maxRemovalsPerPass: 10, passBudgetSeconds: 120, gateJobRetentionDays: 3 },
+    disk: { minFreePercent: 15, clearFreePercent: 20 },
+    archive: { destination: null, retentionDays: 30, excludeProjects: [] },
+  } as unknown as ResolvedConductorReaperPolicy;
+  const withRoots = {
+    ...REAPER_BASE,
+    worktrees: { ...REAPER_BASE.worktrees, extraRoots: [ROOT] },
+  } as ResolvedConductorReaperPolicy;
+
+  function runtime(records: { runs?: unknown; attempts?: unknown } = {}): FleetCliRuntime {
+    return {
+      installation: { hosts: { lane: { worktreeRoot: '/pool/worktrees' } } },
+      conductor: {
+        halt: { read: vi.fn(async () => ({ state: 'clear', record: null })) },
+        killallHalt: { read: vi.fn(async () => ({ state: 'clear' })) },
+        laneRunRepository: { list: async () => records.runs ?? [{ runId: 'run-9' }] },
+        reapLaneWorktrees: { reapLaneWorktrees: vi.fn(async () => ({ outcome: 'reaped', dryRun: false, removed: [], alreadyRemoved: [], refused: [], skipped: [], journalFailed: [] })) },
+        sweepGateJobs: { sweep: vi.fn(async () => ({ outcome: 'swept', removed: 0, keptLive: 0, keptYoung: 0, keptNoExit: 0, refused: 0, hostsFailed: 0, capped: false })) },
+        reapZombies: { reapZombies: vi.fn(async () => ({ outcome: 'completed', findings: [], attention: [], repairs: [], worktrees: [], unknown: [] })) },
+      },
+      coordination: { listProjectProfiles: { listProjectProfiles: vi.fn(async () => ({ outcome: 'listed', profiles: [] })) } },
+      execution: {
+        attemptRepository: { listAllAttempts: async () => records.attempts ?? [{ worktreePath: '/srv/wt/app/recorded' }] },
+        executionJournal: { listActiveReservations: async () => [] },
+      },
+    } as unknown as FleetCliRuntime;
+  }
+
+  const base = { path: '/srv/app', head: SHA, branch: 'main', locked: false, prunable: false };
+
+  it('does nothing and reports nothing when no extra root is configured', async () => {
+    const host = fakeHost();
+    const summary = await sweepWorktrees({ runtime: runtime(), reaper: REAPER_BASE, nowIso: NOW, dryRun: false, extraRootHost: host });
+    expect(summary.extraRoots).toBeUndefined();
+    expect(host.calls).toEqual([]);
+  });
+
+  it('a dry run lists the candidates and keeps recorded entries; a live sweep removes them with git worktree remove', async () => {
+    const list = [base, wt('free'), wt('recorded')];
+    const dryHost = fakeHost({ list });
+    const dry = await sweepWorktrees({ runtime: runtime(), reaper: withRoots, nowIso: NOW, dryRun: true, extraRootHost: dryHost });
+    expect(dry.extraRoots).toMatchObject({ outcome: 'completed', candidates: 1, removed: 0, refusedByCode: { recorded: 1 }, wouldRemove: ['free'] });
+    expect(dryHost.removed).toEqual([]);
+    const liveHost = fakeHost({ list });
+    const live = await sweepWorktrees({ runtime: runtime(), reaper: withRoots, nowIso: NOW, dryRun: false, extraRootHost: liveHost });
+    expect(live.extraRoots).toMatchObject({ outcome: 'completed', removed: 1 });
+    expect(liveHost.removed).toEqual(['/srv/wt/app/free']);
+    expect(decisionOfSummary(live)).toMatchObject({ extraRoots: { removed: 1, candidates: 1 } });
+  });
+
+  it('removes nothing when the conductor records cannot be read, and the sweep asks for a retry', async () => {
+    const host = fakeHost({ list: [base, wt('free')] });
+    const rt = runtime({ attempts: undefined });
+    (rt.execution as unknown as { attemptRepository: unknown }).attemptRepository = { listAllAttempts: async () => { throw new Error('boom'); } };
+    const summary = await sweepWorktrees({ runtime: rt, reaper: withRoots, nowIso: NOW, dryRun: false, extraRootHost: host });
+    expect(summary.extraRoots).toEqual({ outcome: 'unknown', reason: 'records-unreadable' });
+    expect(summary.retrySoon).toBe(true);
+    expect(host.removed).toEqual([]);
+  });
+
+  it('is off with the reaper off, and runs once per manual command', async () => {
+    const host = fakeHost();
+    const off = { ...withRoots, enabled: false } as ResolvedConductorReaperPolicy;
+    expect((await sweepWorktrees({ runtime: runtime(), reaper: off, nowIso: NOW, dryRun: false, extraRootHost: host })).extraRoots).toBeUndefined();
+    const later = await sweepWorktrees({ runtime: runtime(), reaper: withRoots, nowIso: NOW, dryRun: false, skipParkedRelease: true, extraRootHost: host });
+    expect(later.extraRoots).toBeUndefined();
+    expect(host.removed).toEqual([]);
+  });
+});

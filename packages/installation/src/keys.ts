@@ -466,7 +466,11 @@ export const CONDUCTOR_REAPER_WORKTREE_KEYS: readonly string[] =
     'maxRemovalsPerPass',
     'passBudgetSeconds',
     'gateJobRetentionDays',
+    'extraRoots',
   ]);
+
+export const CONDUCTOR_REAPER_EXTRA_ROOT_KEYS: readonly string[] = ['path', 'repository', 'forge'];
+export const CONDUCTOR_REAPER_EXTRA_ROOT_FORGE_KEYS: readonly string[] = ['owner', 'repo'];
 
 export const CONDUCTOR_REAPER_ARCHIVE_KEYS: readonly string[] =
   freezeKeys<ConductorReaperArchivePolicy>()(['destination', 'retentionDays', 'excludeProjects']);

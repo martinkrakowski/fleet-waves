@@ -20,6 +20,7 @@ import {
   CONDUCTOR_REAPER_DISK_KEYS,
   CONDUCTOR_REAPER_KEYS,
   CONDUCTOR_REAPER_REPAIR_KINDS,
+  CONDUCTOR_REAPER_EXTRA_ROOT_KEYS,
   CONDUCTOR_REAPER_WORKTREE_KEYS,
   DAEMON_KEYS,
   DAEMON_SHADOW_KEYS,
@@ -65,6 +66,7 @@ import type {
   CiRunnerSlotSection,
   ConductorPolicy,
   ConductorReaperArchivePolicy,
+  ConductorReaperExtraRoot,
   ConductorReaperDiskPolicy,
   ConductorReaperPolicy,
   ConductorReaperWorktreePolicy,
@@ -334,7 +336,12 @@ function serializeConductorReaper(
       return out;
     },
     worktrees: (worktrees) =>
-      serializeByKeys(worktrees as ConductorReaperWorktreePolicy, CONDUCTOR_REAPER_WORKTREE_KEYS),
+      serializeByKeys(worktrees as ConductorReaperWorktreePolicy, CONDUCTOR_REAPER_WORKTREE_KEYS, {
+        extraRoots: (roots) =>
+          (roots as readonly ConductorReaperExtraRoot[]).map((root) =>
+            serializeByKeys(root, CONDUCTOR_REAPER_EXTRA_ROOT_KEYS),
+          ),
+      }),
     disk: (disk) =>
       serializeByKeys(disk as ConductorReaperDiskPolicy, CONDUCTOR_REAPER_DISK_KEYS),
     archive: (archive) =>
