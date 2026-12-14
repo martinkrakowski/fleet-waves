@@ -95,99 +95,127 @@ function basenameOf(word: string): string {
   return word.slice(word.lastIndexOf('/') + 1);
 }
 
+type LauncherParser = (words: readonly string[]) => number;
+
+const at = (words: readonly string[], index: number): string => words[index] as string;
+
+/** Each parser returns the index just past the launcher's own options, or -1 for an option shape it does not know. */
+const parseEnv: LauncherParser = (words) => {
+  let index = 1;
+  while (index < words.length && ENV_ASSIGNMENT.test(at(words, index))) {
+    index += 1;
+  }
+  return index;
+};
+
+const parseNice: LauncherParser = (words) => {
+  if (words.length > 1 && at(words, 1) === '-n' && words.length > 2 && INTEGER.test(at(words, 2))) {
+    return 3;
+  }
+  return words.length > 1 && /^-[0-9]+$/.test(at(words, 1)) ? 2 : 1;
+};
+
+const parseIonice: LauncherParser = (words) => {
+  let index = 1;
+  while (index < words.length) {
+    if ((at(words, index) === '-c' || at(words, index) === '-n') && index + 1 < words.length && /^[0-9]+$/.test(at(words, index + 1))) {
+      index += 2;
+    } else if (at(words, index) === '-t') {
+      index += 1;
+    } else {
+      break;
+    }
+  }
+  return index;
+};
+
+const parseTimeout: LauncherParser = (words) => {
+  let index = 1;
+  while (index < words.length && at(words, index).startsWith('-')) {
+    const word = at(words, index);
+    if ((word === '-s' || word === '-k') && index + 1 < words.length && /^[A-Za-z0-9.]+$/.test(at(words, index + 1))) {
+      index += 2;
+    } else if (/^--(?:signal|kill-after)=[A-Za-z0-9.]+$/.test(word) || /^--(?:preserve-status|foreground|verbose)$/.test(word) || word === '-v') {
+      index += 1;
+    } else {
+      return -1;
+    }
+  }
+  return index < words.length && /^[0-9]+(?:\.[0-9]+)?[smhd]?$/.test(at(words, index)) ? index + 1 : -1;
+};
+
+const parseStdbuf: LauncherParser = (words) => {
+  let index = 1;
+  while (index < words.length && at(words, index).startsWith('-')) {
+    if (/^-[ioe][LB0-9KMG]+$/.test(at(words, index))) {
+      index += 1;
+    } else if (/^-[ioe]$/.test(at(words, index)) && index + 1 < words.length && /^[LB0-9KMG]+$/.test(at(words, index + 1))) {
+      index += 2;
+    } else {
+      return -1;
+    }
+  }
+  return index;
+};
+
+const parseSetsid: LauncherParser = (words) => {
+  let index = 1;
+  while (index < words.length && /^-[cfw]$/.test(at(words, index))) {
+    index += 1;
+  }
+  return index;
+};
+
+const parseChrt: LauncherParser = (words) => {
+  let index = 1;
+  while (index < words.length && /^-[bfiorRv]$/.test(at(words, index))) {
+    index += 1;
+  }
+  return index < words.length && /^[0-9]+$/.test(at(words, index)) ? index + 1 : -1;
+};
+
+const parseTaskset: LauncherParser = (words) => {
+  const index = words.length > 1 && at(words, 1) === '-c' ? 2 : 1;
+  return index < words.length && /^[0-9a-fA-Fx,-]+$/.test(at(words, index)) ? index + 1 : -1;
+};
+
+const LAUNCHER_PARSERS: Readonly<Record<string, LauncherParser>> = {
+  env: parseEnv, nice: parseNice, ionice: parseIonice, timeout: parseTimeout, stdbuf: parseStdbuf,
+  setsid: parseSetsid, chrt: parseChrt, taskset: parseTaskset,
+};
+
 /**
- * Index of the program word in a launcher's words (words[0] is the launcher), parsing only the option shapes listed
- * here; any other word starting with `-` returns -1 (refuse), as does a launcher with no program.
+ * Index of the program word in a launcher's words (words[0] is the launcher), parsing only the option shapes above;
+ * any other word starting with `-` returns -1 (refuse), as does a launcher with no program.
  */
 function programIndexAfterLauncher(words: readonly string[]): number {
-  const launcher = basenameOf(words[0] as string);
-  const at = (index: number): string => words[index] as string;
-  let index = 1;
-  switch (launcher) {
-    case 'env':
-      while (index < words.length && ENV_ASSIGNMENT.test(at(index))) {
-        index += 1;
-      }
-      break;
-    case 'nice':
-      if (index < words.length && at(index) === '-n' && index + 1 < words.length && INTEGER.test(at(index + 1))) {
-        index += 2;
-      } else if (index < words.length && /^-[0-9]+$/.test(at(index))) {
-        index += 1;
-      }
-      break;
-    case 'ionice':
-      while (index < words.length) {
-        if ((at(index) === '-c' || at(index) === '-n') && index + 1 < words.length && /^[0-9]+$/.test(at(index + 1))) {
-          index += 2;
-        } else if (at(index) === '-t') {
-          index += 1;
-        } else {
-          break;
-        }
-      }
-      break;
-    case 'timeout':
-      while (index < words.length && at(index).startsWith('-')) {
-        const word = at(index);
-        if ((word === '-s' || word === '-k') && index + 1 < words.length && /^[A-Za-z0-9.]+$/.test(at(index + 1))) {
-          index += 2;
-        } else if (/^--(?:signal|kill-after)=[A-Za-z0-9.]+$/.test(word) || /^--(?:preserve-status|foreground|verbose)$/.test(word) || word === '-v') {
-          index += 1;
-        } else {
-          return -1;
-        }
-      }
-      if (index >= words.length || !/^[0-9]+(?:\.[0-9]+)?[smhd]?$/.test(at(index))) {
-        return -1;
-      }
-      index += 1;
-      break;
-    case 'stdbuf':
-      while (index < words.length && at(index).startsWith('-')) {
-        if (/^-[ioe][LB0-9KMG]+$/.test(at(index))) {
-          index += 1;
-        } else if (/^-[ioe]$/.test(at(index)) && index + 1 < words.length && /^[LB0-9KMG]+$/.test(at(index + 1))) {
-          index += 2;
-        } else {
-          return -1;
-        }
-      }
-      break;
-    case 'setsid':
-      while (index < words.length && /^-[cfw]$/.test(at(index))) {
-        index += 1;
-      }
-      break;
-    case 'chrt':
-      while (index < words.length && /^-[bfiorRv]$/.test(at(index))) {
-        index += 1;
-      }
-      if (index >= words.length || !/^[0-9]+$/.test(at(index))) {
-        return -1;
-      }
-      index += 1;
-      break;
-    case 'taskset':
-      if (index < words.length && at(index) === '-c') {
-        index += 1;
-      }
-      if (index >= words.length || !/^[0-9a-fA-Fx,-]+$/.test(at(index))) {
-        return -1;
-      }
-      index += 1;
-      break;
-    default:
-      break;
-  }
-  if (index >= words.length || at(index).startsWith('-')) {
+  const parse = LAUNCHER_PARSERS[basenameOf(words[0] as string)];
+  const index = parse === undefined ? 1 : parse(words);
+  if (index === -1 || index >= words.length || at(words, index).startsWith('-')) {
     return -1;
   }
   return index;
 }
 
-/** yarn/npm/pnpm: refuse `exec`/`dlx` anywhere in the arguments and `-c`/`--call` among the leading options. */
+/** Names an allow-list env assignment may not set: they change which program, shell or library a gate runs. */
+const ENV_NAME = /^[A-Z][A-Z0-9_]*$/;
+const ENV_DENIED_NAME = /^(?:PATH|NODE_OPTIONS|SHELL|BASH_ENV|ENV|LD_.*|DYLD_.*|NPM_CONFIG_.*|YARN_.*|COREPACK_.*)$/;
+
+function strictEnvAssignment(word: string): boolean {
+  if (!ENV_ASSIGNMENT.test(word)) {
+    return false;
+  }
+  const name = word.slice(0, word.indexOf('='));
+  return ENV_NAME.test(name) && !ENV_DENIED_NAME.test(name);
+}
+
+/**
+ * yarn/npm/pnpm: refuse `exec`/`dlx` anywhere in the arguments, `-c`/`--call` among the leading options, and a
+ * subcommand or script named `create` or `env` (`yarn create` is a dlx alias; `npm run env` runs `env` with the
+ * passthrough arguments).
+ */
 function packageManagerRunsCommand(words: readonly string[]): boolean {
+  const names: string[] = [];
   let leading = true;
   for (let index = 1; index < words.length; index += 1) {
     const word = words[index] as string;
@@ -199,9 +227,11 @@ function packageManagerRunsCommand(words: readonly string[]): boolean {
     }
     if (!word.startsWith('-')) {
       leading = false;
+      names.push(word);
     }
   }
-  return false;
+  const script = names[0] === 'run' || names[0] === 'run-script' ? names[1] : names[0];
+  return names[0] === 'create' || script === 'create' || script === 'env';
 }
 
 /** Second layer: true when a program with its words is a shell, a denied program, or a launcher chain that ends in one. */
@@ -259,7 +289,7 @@ function strictLauncherProgramIndex(words: readonly string[]): number {
   const at = (index: number): string => words[index] as string;
   let index = 1;
   if (launcher === 'env') {
-    while (index < words.length && ENV_ASSIGNMENT.test(at(index))) {
+    while (index < words.length && strictEnvAssignment(at(index))) {
       index += 1;
     }
   } else if (launcher === 'nice') {
@@ -312,7 +342,12 @@ function allowListAccepts(words: readonly string[]): boolean {
       return words.length >= 2 && (words[1] === 'run' || words[1] === 'test');
     case 'npm':
     case 'pnpm':
-      return words.length >= 2 && NPM_SUBCOMMANDS.indexOf(words[1] as string) !== -1;
+      return (
+        words.length >= 2 &&
+        NPM_SUBCOMMANDS.indexOf(words[1] as string) !== -1 &&
+        !words.includes('--') &&
+        !packageManagerRunsCommand(words)
+      );
     case 'corepack': {
       const manager = words[1];
       const match = manager === undefined ? null : SEMVER_SUFFIX.exec(manager);

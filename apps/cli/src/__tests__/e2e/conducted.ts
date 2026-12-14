@@ -1145,7 +1145,7 @@ export async function startConductedFixture(
       acceptanceSpec: {
         commitRequired: true,
         diffCheck: true,
-        commands: [{ argv: ['true'] }],
+        commands: [{ argv: ['node', '--eval', ''] }],
       },
       stepLimit: 10,
       timeLimitSeconds: 300,

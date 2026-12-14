@@ -84,7 +84,7 @@ describe('AcceptanceSpec launcher deny-by-default', () => {
 
   it('keeps accepted gate shapes, including metacharacters inside one argument', () => {
     for (const argv of [
-      ['timeout', '600', 'yarn', 'vitest', '-t', 'a|b'],
+      ['timeout', '600', 'yarn', 'vitest', '-t', 'a|b'], ['env', 'CI=1', 'FOO_2=x', 'yarn', 'test'], ['npm', 'run', 'build'], ['yarn', 'build', 'env'],
       ['timeout', '-s', 'KILL', '5', 'yarn', 'test'],
       ['nice', 'yarn', 'test'],
       ['nice', '-n', '5', 'yarn', 'test'],
