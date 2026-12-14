@@ -99,7 +99,7 @@ export interface PrepareLaneWorktreeRequest {
   readonly clonePath: string;
   /** The reservation's worktree path (absolute, normalised, outside the clone). */
   readonly worktreePath: string;
-  /** 'fleet/' + runId. */
+  /** 'fleet/' + runId, or fleet/<runId>-c1 or -c2 for candidate branches. */
   readonly branch: string;
   /** 40 lowercase hex: the work order's base. */
   readonly baseCommit: string;
@@ -607,6 +607,66 @@ export type RemoveOrphanWorktreeRequest = Omit<RemoveWorktreeRequest, 'manifest'
 /** The same answers as `removeWorktree`; the manifest refusals cannot occur here. */
 export type RemoveOrphanWorktreeResult = RemoveWorktreeResult;
 
+/** Request for removing one fan-out candidate worktree. */
+export interface RemoveFanOutCandidateWorktreeRequest {
+  /** The project profile's clone (absolute, normalised). */
+  readonly clonePath: string;
+  /** The worktree root the worktree path must sit under (absolute, normalised). */
+  readonly worktreeRoot: string;
+  /** The worktree to remove (absolute, normalised, under `worktreeRoot`). */
+  readonly worktreePath: string;
+  /** The expected branch the worktree must be checked out on. */
+  readonly expectedBranch: string;
+  /** The attempt's recorded runner block: the removal runs on that host's executor. */
+  readonly recordedHost: AttemptRunnerRecord;
+}
+
+/** Result of removing one fan-out candidate worktree. */
+export type RemoveFanOutCandidateWorktreeResult =
+  | { readonly outcome: 'removed' }
+  /** The path is gone: nothing to remove. */
+  | { readonly outcome: 'already-removed' }
+  /** Request was invalid or a guard refused before any command ran. */
+  | {
+      readonly outcome: 'refused';
+      readonly reason:
+        | 'invalid-request'
+        | 'not-a-worktree'
+        | 'branch-mismatch'
+        | 'detached'
+        | 'locked'
+        | 'git-refused';
+    }
+  /** The removal command ran but the directory or its admin entry is still there. */
+  | { readonly outcome: 'partial'; readonly detail: 'directory-present' | 'admin-entry-present' }
+  /** The executor did not answer: the worktree may or may not be removed. */
+  | { readonly outcome: 'unknown'; readonly reason: string };
+
+/** Request for deleting a sibling branch (fleet/<runId>-c<k>). */
+export interface DeleteSiblingBranchRequest {
+  /** The project profile's clone (absolute, normalised, <=4096 chars). */
+  readonly clonePath: string;
+  /** The run id the sibling branch belongs to. */
+  readonly runId: string;
+  /** The sibling branch to delete, must match ^fleet/<runId>-c[1-2]$ */
+  readonly branch: string;
+  /** The attempt's recorded runner block: the branch command runs on that host's executor. */
+  readonly recordedHost: AttemptRunnerRecord;
+}
+
+/** Result of deleting a sibling branch. */
+export type DeleteSiblingBranchResult =
+  | { readonly outcome: 'deleted' }
+  /** The branch was already absent. */
+  | { readonly outcome: 'already-deleted' }
+  /** Request was invalid or the branch is in use by another worktree. */
+  | {
+      readonly outcome: 'refused';
+      readonly reason: 'invalid-request' | 'branch-in-use' | 'git-refused';
+    }
+  /** The executor did not answer: the branch may or may not be deleted. */
+  | { readonly outcome: 'unknown'; readonly reason: string };
+
 export interface WorkspacePort {
   /** Inspect the worktree as a typed record; part of readiness, once per prepared environment. */
   inspectWorktree(request: WorktreeInspectionRequest): Promise<WorktreeInspection>;
@@ -754,6 +814,20 @@ export interface WorkspacePort {
   listWorktreeRootEntries?(
     request: ListWorktreeRootEntriesRequest,
   ): Promise<ListWorktreeRootEntriesResult>;
+
+  /**
+   * Remove one candidate worktree of a best-of-N run. Never touches a branch.
+   * The path is removed even when dirty or uncollected; only the worktree
+   * directory goes. Every command runs through the recorded host's executor.
+   */
+  removeFanOutCandidateWorktree?(request: RemoveFanOutCandidateWorktreeRequest): Promise<RemoveFanOutCandidateWorktreeResult>;
+
+  /**
+   * Delete a sibling branch (fleet/<runId>-c<k>) from the clone. Never deletes
+   * the primary run branch `fleet/<runId>` or `main`. The branch command runs
+   * through the recorded host's executor.
+   */
+  deleteSiblingBranch?(request: DeleteSiblingBranchRequest): Promise<DeleteSiblingBranchResult>;
 
   /**
    * GCU3: remove one registered worktree no run owns, after the same re-reads
