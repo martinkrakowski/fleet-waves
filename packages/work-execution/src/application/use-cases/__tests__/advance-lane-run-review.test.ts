@@ -52,7 +52,7 @@ import type {
   ReviewRequestResult,
 } from '../../ports/out/ReviewRequestPort.out-port.js';
 import type { OpenReviewAssessmentRequest, OpenReviewAssessmentResult } from '../../ports/out/ReviewAssessmentPort.out-port.js';
-import type { AcceptanceAssessmentRequest } from '../../ports/out/AcceptanceAssessmentPort.out-port.js';
+import type { AcceptanceAssessmentRequest, AcceptanceReceiptsResult } from '../../ports/out/AcceptanceAssessmentPort.out-port.js';
 import { reviewFactsOf, performFixPrepare } from '../advance-lane-run/review-fix.js';
 import { PreviewSeatSelectionUseCase } from '../PreviewSeatSelectionUseCase.use-case.js';
 import { CommitSeatSelectionUseCase } from '../CommitSeatSelectionUseCase.use-case.js';
@@ -1595,6 +1595,85 @@ describe('AdvanceLaneRunUseCase review acts scope dispositions (KF-33b2)', () =>
       },
     ]);
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'opening-pr' });
+  });
+});
+
+describe('AdvanceLaneRunUseCase second review of a clean large diff (CB21)', () => {
+  function wireAssessment(harness: Harness, answers: AcceptanceReceiptsResult[]): AcceptanceAssessmentRequest[] {
+    const seen: AcceptanceAssessmentRequest[] = [];
+    Object.assign(harness.deps, {
+      acceptanceAssessment: {
+        assessHeadAcceptance: async () => {
+          throw new Error('assessHeadAcceptance is not used by the accept step');
+        },
+        assessHeadReceipts: async (request: AcceptanceAssessmentRequest) => {
+          seen.push(request);
+          return answers[Math.min(seen.length - 1, answers.length - 1)]!;
+        },
+      },
+    });
+    return seen;
+  }
+
+  const SECOND_REVIEW_REJECTION: AcceptanceReceiptsResult = {
+    outcome: 'rejected',
+    reason: 'second review needed',
+    blockerDetails: [{ kind: 'second-review-required', text: 'second review needed' }],
+  };
+
+  it('requests the code-review from the next eligible seat, then re-assesses and accepts', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await conduct(harness, 'accepting', NOW);
+    await appendIntent(harness, reviewKey('code-review', 0, HEAD12_A), null, NOW);
+    await appendResult(harness, reviewKey('code-review', 0, HEAD12_A), 'completed', 'review-passed', NOW);
+    const seen = wireAssessment(harness, [
+      SECOND_REVIEW_REJECTION,
+      { outcome: 'passed', receiptsId: 'rcp-cb21', assessedHeadSha: COMMIT_A },
+    ]);
+    expect(await advance(harness)).toMatchObject({ step: 'accept', reasonCode: 'acceptance-rejected', detail: 'second-review-required' });
+    // The second review goes to seat 1, never back to the seat that reviewed first.
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted',
+      step: 'code-review',
+      key: reviewKey('code-review', 1, HEAD12_A),
+      result: 'completed',
+      reasonCode: 'review-passed',
+    });
+    expect(harness.reviewRequests.map((request) => request.reviewerModel)).toEqual(['review-model-2']);
+    // The review landed: the head is assessed again under a retry key.
+    const retryKey = buildLaneRunStepKey({
+      runId: RUN_ID, round: 0, step: 'accept', seatIndex: 0, attemptOrdinal: null, head12: HEAD12_A, retry: 1,
+    });
+    expect(retryKey.ok).toBe(true);
+    expect(await advance(harness)).toMatchObject({
+      step: 'accept', key: retryKey.ok ? retryKey.key : '', reasonCode: 'accepted',
+    });
+    expect(seen).toHaveLength(2);
+  });
+
+  it('a seat whose model is of the same family as the first reviewer is not eligible as the second review', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await conduct(harness, 'accepting', NOW);
+    harness.setSameFamily((left, right) => left.startsWith('review-model') && right.startsWith('review-model') || left === right);
+    wireAssessment(harness, [SECOND_REVIEW_REJECTION]);
+    await appendIntent(harness, reviewKey('code-review', 0, HEAD12_A), null, NOW);
+    await appendResult(harness, reviewKey('code-review', 0, HEAD12_A), 'completed', 'review-passed', NOW);
+    expect(await advance(harness)).toMatchObject({ detail: 'second-review-required' });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'second-review-unavailable', qualifier: null });
+    expect(harness.reviewRequests).toEqual([]);
+  });
+
+  it('with the only eligible seat already used, parks second-review-unavailable and requests nothing', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await conduct(harness, 'accepting', NOW);
+    wireAssessment(harness, [SECOND_REVIEW_REJECTION]);
+    for (const seat of [0, 1]) {
+      await appendIntent(harness, reviewKey('code-review', seat, HEAD12_A), null, NOW);
+      await appendResult(harness, reviewKey('code-review', seat, HEAD12_A), 'completed', 'review-passed', NOW);
+    }
+    expect(await advance(harness)).toMatchObject({ detail: 'second-review-required' });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'second-review-unavailable', qualifier: null });
+    expect(harness.reviewRequests).toEqual([]);
   });
 });
 

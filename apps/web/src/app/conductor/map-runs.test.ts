@@ -202,6 +202,17 @@ describe("parseRunsBoardEnvelope", () => {
     expect(parseRunDetailEnvelope(detailEnvelopeWithRun(parkedCard))).not.toBeNull();
   });
 
+  it("accepts the second-review-unavailable and base-refresh park reasons", () => {
+    for (const reason of ["second-review-unavailable", "base-refresh-needed", "base-refresh-conflict"]) {
+      const parkedCard = {
+        ...CARD,
+        parked: { reason, qualifier: null, parkedFrom: "accepting", questionId: null, findingCount: null, class: "other" },
+      };
+      expect(parseRunsBoardEnvelope(boardEnvelope([parkedCard]))?.kind).toBe("listed");
+      expect(parseRunDetailEnvelope(detailEnvelopeWithRun(parkedCard))).not.toBeNull();
+    }
+  });
+
   it("refuses an invalid baseBranch", () => {
     for (const baseBranch of ["", "MAIN", "feature/x", "chain//", "chain/A-B", "main ", "chain/a--b"]) {
       const bad = { ...CARD, baseBranch };

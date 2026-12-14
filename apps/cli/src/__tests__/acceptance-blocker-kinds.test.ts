@@ -272,8 +272,8 @@ describe('Fleet CLI acceptance delegate blocker kinds', () => {
     }
   });
 
-  it('declares the unions agreeing and the runtime kind list at length 8', () => {
+  it('declares the unions agreeing and the runtime kind list at length 9', () => {
     expect(unionsAgree).toBe(true);
-    expect(ACCEPTANCE_BLOCKER_KINDS).toHaveLength(8);
+    expect(ACCEPTANCE_BLOCKER_KINDS).toHaveLength(9);
   });
 });
