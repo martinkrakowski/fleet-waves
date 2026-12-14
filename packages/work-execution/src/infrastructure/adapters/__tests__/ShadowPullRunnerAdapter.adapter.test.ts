@@ -251,6 +251,35 @@ describe('ShadowPullRunnerAdapter', () => {
     ).toThrow(TypeError);
   });
 
+  it('refuses a runnerId the ledger identifier validation would refuse', () => {
+    const inner = fakeInner(async () => STARTED);
+    for (const bad of ['runner id', 'runner/id', ' runner-1', 'runner-1 ', '', '  ', 'x'.repeat(129)]) {
+      expect(
+        () =>
+          new ShadowPullRunnerAdapter({
+            mode: 'shadow',
+            inner,
+            ledger: realLedger(),
+            runnerId: bad,
+            runId: 'run-1',
+            repository: 'acme/app',
+          }),
+      ).toThrow(TypeError);
+    }
+    // Ids the ledger accepts stay constructible: identifier characters up to 128.
+    expect(
+      () =>
+        new ShadowPullRunnerAdapter({
+          mode: 'shadow',
+          inner,
+          ledger: realLedger(),
+          runnerId: 'r'.repeat(128),
+          runId: 'run-1',
+          repository: 'acme/app',
+        }),
+    ).not.toThrow();
+  });
+
   it('two concurrent starts for one attempt get distinct job ids', async () => {
     const ledger = realLedger();
     const runner = decorate(fakeInner(async () => STARTED), ledger);

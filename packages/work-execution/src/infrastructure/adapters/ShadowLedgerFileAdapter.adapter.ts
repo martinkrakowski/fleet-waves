@@ -112,8 +112,17 @@ function isBounded(value: unknown, max: number = TEXT_MAX): value is string {
   return typeof value === 'string' && value.length >= 1 && value.length <= max;
 }
 
-function isIdentifier(value: unknown): value is string {
+/**
+ * The identifier grammar every ledger-recorded id must pass. The shadow
+ * runner decorator validates its runnerId against the same grammar at
+ * construction, so an id the ledger would refuse never reaches an append.
+ */
+export function isShadowLedgerIdentifier(value: unknown): value is string {
   return typeof value === 'string' && ID_PATTERN.test(value);
+}
+
+function isIdentifier(value: unknown): value is string {
+  return isShadowLedgerIdentifier(value);
 }
 
 function isJobIdentifier(value: unknown): value is string {

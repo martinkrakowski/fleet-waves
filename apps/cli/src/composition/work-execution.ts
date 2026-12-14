@@ -95,9 +95,8 @@ import {
   type AutoMergeSettingsPort,
   type BriefAuthoringAdapter,
   type ExecutionJournalAdapter,
-  type ExecutionRunnerHost,
   type ExecutionRunnerAdapter,
-  type ExecutionRunnerPort,
+  type ExecutionRunnerHost,
   type ExecutorForHost,
   type ExecutorForRecordedHostResult,
   type ForgeActionAdapter,
@@ -173,8 +172,6 @@ export interface ComposeExecutionInput {
   readonly executorForHost: ExecutorForHost;
   readonly workspace: WorkspaceAdapter;
   readonly runner: ExecutionRunnerAdapter;
-  /** The dispatch runner: the plain runner wrapped in the shadow decorator (SSHR-L5a fix). */
-  readonly shadowRunner: ExecutionRunnerPort;
   readonly runnerForAttempt: RunnerForAttemptAdapter;
   readonly agyRunner?: AgyRunnerAdapter;
   readonly runnerSelector: RunnerSelectorAdapter;
@@ -218,7 +215,6 @@ export function composeExecution(input: ComposeExecutionInput) {
     executorForHost,
     workspace,
     runner,
-    shadowRunner,
     runnerForAttempt,
     agyRunner,
     runnerSelector,
@@ -794,7 +790,6 @@ export function composeExecution(input: ComposeExecutionInput) {
     mergeRecordRepository,
     workspace,
     runner,
-    shadowRunner,
     runnerForAttempt,
     ...(runnerHost !== undefined ? { runnerHost } : {}),
     // The runner entry's lane budget (D4/D6 plan item 4); undefined without a
@@ -878,7 +873,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       attemptRepo: attemptRepository,
       journal: executionJournal,
       workspace,
-      runner: shadowRunner,
+      runner,
       runnerSelector,
       ...(agyRunner !== undefined ? { agyRunner } : {}),
       // G1: a reservation held on a second lane-runner host dispatches

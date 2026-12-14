@@ -25,6 +25,7 @@ import type {
   WorktreeRunState,
 } from '../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { ShadowLedgerPendingInput, ShadowLedgerPort, ShadowSeat } from '../../application/ports/out/ShadowLedgerPort.out-port.js';
+import { isShadowLedgerIdentifier } from './ShadowLedgerFileAdapter.adapter.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 
 export type ShadowPullRunnerResolvedValue = string | null | undefined;
@@ -45,7 +46,7 @@ export interface ShadowPullRunnerAdapterOptions {
   readonly mode: 'shadow';
   readonly inner: ExecutionRunnerPort;
   readonly ledger: ShadowLedgerPort;
-  /** The runner id recorded on every pending entry. */
+  /** The runner id recorded on every pending entry; a ledger identifier. */
   readonly runnerId: string;
   /** The dispatch run id recorded on every pending entry; `request.runId` wins when it is set. */
   readonly runId: ShadowPullRunnerValue;
@@ -122,8 +123,11 @@ export class ShadowPullRunnerAdapter implements ExecutionRunnerPort {
     if (options.ledger === null || typeof options.ledger !== 'object') {
       throw new TypeError('ShadowPullRunnerAdapter requires a shadow ledger');
     }
-    if (!isNonBlank(options.runnerId)) {
-      throw new TypeError('ShadowPullRunnerAdapter requires a non-blank runnerId');
+    if (!isShadowLedgerIdentifier(options.runnerId)) {
+      // The ledger refuses any runnerId outside its identifier grammar, and a
+      // refused pending append is swallowed — so an invalid id has to be
+      // rejected here, at construction, where it can still fail loudly.
+      throw new TypeError('ShadowPullRunnerAdapter requires a runnerId the shadow ledger accepts');
     }
     if (typeof options.runId !== 'function' && !isNonBlank(options.runId)) {
       throw new TypeError('ShadowPullRunnerAdapter requires a non-blank runId or a runId resolver');
