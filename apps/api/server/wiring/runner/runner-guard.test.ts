@@ -123,6 +123,20 @@ describe("runner path classification", () => {
     }
   });
 
+  it("/runner/v1/heartbeat stays unclassified (classifyRunnerPath unchanged, near-miss paths too)", () => {
+    for (const path of [
+      "/runner/v1/heartbeat",
+      "/runner/v1/heartbeat/",
+      "/runner/v1/heartbeats",
+      "/runner/v1/leases/heartbeat",
+      "/Runner/v1/heartbeat",
+      "/runner/v1/heartbeat?x=1",
+    ]) {
+      expect(classifyRunnerPath(path), path).toBe("unknown");
+    }
+    expect(classifyRunnerPath("/v1/heartbeat")).toBe("not-runner");
+  });
+
   it("accepts only an exact case-sensitive single-space Bearer header", () => {
     const token = newToken();
     expect(readBearerToken(`Bearer ${token}`)).toBe(token);

@@ -12,18 +12,23 @@ import guard from "../../middleware/01.runner-guard";
 import security from "../../middleware/security";
 import framesRoute from "../../routes/runner/v1/jobs/[jobId]/frames.post";
 import leasesRoute from "../../routes/runner/v1/leases.post";
+import runnersRoute from "../../routes/v1/runners.get";
 import { configureFleetApiRuntime } from "../runtime";
+import { configurePresentedTokenResolver } from "../presented-token";
 import { setActiveApiToken } from "../token";
 import { configureJobTokenVerifierPort, configureRunnerCredentialPort } from "./runner-credentials";
 import { MAX_SINK_BYTES_PER_JOB, TOKEN_GRACE_MS, resetLeaseStore, type LeaseStore } from "./runner-leases";
-import { handleFrames } from "./runner-routes";
+import { resetRunnerLivenessStore, type RunnerLivenessStore } from "./runner-liveness";
+import { handlePull, handleFrames } from "./runner-routes";
 import { RUNNER_AUTH_MAX_FAILURES, configureTrustedTlsProxies, resetRunnerAuthRateLimiter } from "./runner-limits";
 import { configureRunnerFromEnv } from "./runner-operator-config";
 
 const ID = { runnerId: "runner-1", hostScope: "host-1" };
 let dir: string;
 let runnerToken: string;
+let apiToken: string;
 let store: LeaseStore;
+let liveness: RunnerLivenessStore;
 let clock: number;
 let server: Server;
 let base: string;
@@ -45,6 +50,7 @@ async function start(): Promise<void> {
   const router = createRouter();
   router.post("/runner/v1/leases", leasesRoute);
   router.post("/runner/v1/jobs/:jobId/frames", framesRoute);
+  router.get("/v1/runners", runnersRoute);
   app.use(router);
   server = createServer(toNodeListener(app));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -64,6 +70,7 @@ async function grantJob(jobId = "job-1"): Promise<string> {
 beforeEach(async () => {
   clock = 5_000_000;
   store = resetLeaseStore({ now: () => clock });
+  liveness = resetRunnerLivenessStore({ now: () => clock });
   resetRunnerAuthRateLimiter();
   dir = mkdtempSync(join(tmpdir(), "runner-routes-"));
   runnerToken = newToken();
@@ -71,7 +78,8 @@ beforeEach(async () => {
   writeFileSync(file, `${ID.runnerId} ${ID.hostScope} ${createHash("sha256").update(runnerToken).digest("hex")}\n`, { mode: 0o600 });
   chmodSync(file, 0o600);
   configureFleetApiRuntime({});
-  setActiveApiToken(newToken());
+  apiToken = newToken();
+  setActiveApiToken(apiToken);
   expect(configureRunnerFromEnv({ FLEET_RUNNER_DIGEST_FILE: file })).toEqual({ ok: true });
   await start();
 });
@@ -83,6 +91,8 @@ afterEach(async () => {
   configureTrustedTlsProxies(null);
   configureFleetApiRuntime(null);
   setActiveApiToken(null);
+  configurePresentedTokenResolver(null);
+  resetRunnerLivenessStore();
   resetRunnerAuthRateLimiter();
   rmSync(dir, { recursive: true, force: true });
 });
@@ -125,6 +135,76 @@ describe("POST /runner/v1/leases", () => {
   it("does not hand a lease to a verb set that cannot serve it", async () => {
     store.enqueue(ID, { jobId: "job-1", leaseId: "lease-1", epoch: 1, ttlMs: 60_000, trailing: [{ type: "job", verb: "gate.poll", args: {} }] });
     expect((await post("/runner/v1/leases", runnerToken, PULL_BODY)).status).toBe(204);
+  });
+  it("pull with a valid runner credential records last-seen", async () => {
+    expect((await post("/runner/v1/leases", runnerToken, PULL_BODY)).status).toBe(204);
+    expect(liveness.ageMs(ID.runnerId)).toBe(0);
+    clock += 2_000;
+    expect(liveness.ageMs(ID.runnerId)).toBe(2_000);
+    store.enqueue(ID, { jobId: "job-1", leaseId: "lease-1", epoch: 1, ttlMs: 60_000, trailing: [{ type: "job", verb: "host.probe", args: {} }] });
+    clock += 1_000;
+    expect((await post("/runner/v1/leases", runnerToken, PULL_BODY)).status).toBe(200);
+    expect(liveness.ageMs(ID.runnerId)).toBe(0);
+  });
+  it("a refused or revoked credential does not update last-seen", async () => {
+    expect((await post("/runner/v1/leases", newToken(), PULL_BODY)).status).toBe(401);
+    expect(liveness.ageMs(ID.runnerId)).toBeNull();
+    expect((await post("/runner/v1/leases", newToken(), PULL_BODY)).status).toBe(401);
+    expect(liveness.ageMs(ID.runnerId)).toBeNull();
+    expect(liveness.list()).toEqual([]);
+  });
+  it("a malformed pull body from a valid credential leaves last-seen unchanged", async () => {
+    expect((await post("/runner/v1/leases", runnerToken, "not json")).status).toBe(400);
+    expect((await post("/runner/v1/leases", runnerToken, "")).status).toBe(400);
+    expect(liveness.ageMs(ID.runnerId)).toBeNull();
+    expect(liveness.list()).toEqual([]);
+  });
+  it("a throwing identity getter passed to handlePull records nothing", () => {
+    const hostile = {
+      get runnerId(): string {
+        throw new Error("secret detail");
+      },
+      hostScope: ID.hostScope,
+    };
+    try {
+      handlePull(hostile as unknown as typeof ID, Buffer.from(PULL_BODY));
+    } catch {
+      // the lease store rejects the identity; only the liveness record is under test
+    }
+    expect(liveness.list()).toEqual([]);
+  });
+});
+
+describe("GET /v1/runners", () => {
+  it("lists ids and ages and no token, digest or path", async () => {
+    expect((await post("/runner/v1/leases", runnerToken, PULL_BODY)).status).toBe(204);
+    clock += 1_500;
+    const response = await fetch(`${base}/v1/runners`, { headers: { authorization: `Bearer ${apiToken}` } });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const text = await response.text();
+    const body = JSON.parse(text) as { operationId: unknown; code: unknown; result: unknown };
+    expect(body.code).toBe("OK");
+    expect(typeof body.operationId).toBe("string");
+    expect(body.result).toEqual([{ runnerId: ID.runnerId, ageMs: 1_500 }]);
+    for (const secret of [runnerToken, createHash("sha256").update(runnerToken).digest("hex"), ID.hostScope, dir, "hostScope", "digest", "token", "path"]) {
+      expect(text).not.toContain(secret);
+    }
+    for (const query of ["?runnerId=r1", "?host=h1", "?nowIso=x&runnerId=r1"]) {
+      const refused = await fetch(`${base}/v1/runners${query}`, { headers: { authorization: `Bearer ${apiToken}` } });
+      expect(refused.status, query).toBe(400);
+      expect(refused.headers.get("cache-control"), query).toBe("no-store");
+      expect(await refused.json(), query).toEqual({ error: "Bad Request" });
+    }
+  });
+  it("GET /v1/runners with no read scope is refused", async () => {
+    expect((await fetch(`${base}/v1/runners`)).status).toBe(401);
+    configurePresentedTokenResolver(() => ({ tokenId: "test-session", scopes: ["message"] }));
+    const refused = await fetch(`${base}/v1/runners`, { headers: { authorization: `Bearer ${apiToken}` } });
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toEqual({ error: "Forbidden: scope required" });
+    configurePresentedTokenResolver(() => ({ tokenId: "test-session", scopes: ["read"] }));
+    expect((await fetch(`${base}/v1/runners`, { headers: { authorization: `Bearer ${apiToken}` } })).status).toBe(200);
   });
 });
 
