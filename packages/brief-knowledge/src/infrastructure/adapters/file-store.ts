@@ -1349,10 +1349,12 @@ async function readQuarantineCopyFor(
   }
 }
 
-async function restoreRecordListStore(
+export async function restoreRecordListStore(
   basename: string,
   inspect: (bytes: Buffer) => StateFileInspection,
   request: RestoreStateFileRequest,
+  /** Runs inside the store's lock, before anything is written; a string refuses the restore with that reason. */
+  guardInsideLock?: () => Promise<string | null>,
 ): Promise<RestoreStateFileOutcome> {
   const filePath = path.join(request.stateDir, basename);
   return withFileLock<RestoreStateFileOutcome>(
@@ -1387,6 +1389,10 @@ async function restoreRecordListStore(
           status: 'refused',
           reason: `${basename} has an unsupported schemaVersion; state restore replaces only a missing or unreadable store`,
         };
+      }
+      const guardReason = guardInsideLock === undefined ? null : await guardInsideLock();
+      if (guardReason !== null) {
+        return { status: 'refused', reason: guardReason };
       }
       let previousCopyPath: string | null = null;
       if (current !== null) {
