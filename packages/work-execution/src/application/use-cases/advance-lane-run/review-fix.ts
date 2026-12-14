@@ -23,6 +23,7 @@ import {
   LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS,
   laneRunReviewFact,
   laneRunReviewIntentIgnored,
+  laneRunReviewSeatAvailability,
   laneRunReviewSeatUsage,
 } from '../../../domain/lane-run-review-facts.js';
 import { buildLaneRunStepKey, head12Of, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
@@ -34,8 +35,8 @@ import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-fact
 import type { AbortWorktreeRunResult, WorktreeRunState } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { RunnerForAttemptResult } from '../../../application/ports/out/RunnerForAttemptPort.out-port.js';
 import { partitionFindingsByScope } from '../../../domain/review-finding-scope.js';
-import { historyEntryOf } from '../../../domain/seat-selection.js';
-import { latestSeatPlanOf, laneReviewSeatOf } from '../gather-seat-selection-facts.js';
+import { historyEntryOf, selectReviewSeat } from '../../../domain/seat-selection.js';
+import { implementerModelsOfRecords, latestSeatPlanOf, laneReviewSeatOf } from '../gather-seat-selection-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { AcceptanceSpec } from '../../../domain/value-objects/AcceptanceSpec.vo.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
@@ -52,6 +53,8 @@ type ActDecision = Extract<LaneRunDecision, { kind: 'act' }>;
 
 export interface ReviewFacts {
   readonly reviewSeat: LaneRunSeatFact;
+  /** CB21: in `accepting`, the next eligible seat for a second code review; `{ ok: false }` elsewhere. */
+  readonly secondReviewSeat: LaneRunSeatFact;
   readonly briefCheck: LaneRunReviewFact;
   readonly codeReview: LaneRunReviewFact;
   readonly preMergeReview: LaneRunReviewFact;
@@ -127,7 +130,74 @@ export function reviewFactsOf(
       : state === 'awaiting-premerge' || state === 'merging'
         ? reviewSeatOf(ctx, record, 'pre-merge', entries, attemptRecords, head12)
         : { ok: false };
-  return { reviewSeat, briefCheck, codeReview, preMergeReview };
+  const secondReviewSeat: LaneRunSeatFact =
+    state === 'accepting'
+      ? secondReviewSeatOf(ctx, record, entries, attemptRecords, head12)
+      : { ok: false };
+  return { reviewSeat, secondReviewSeat, briefCheck, codeReview, preMergeReview };
+}
+
+/**
+ * CB21: the seat for the second code review of a head whose acceptance needs
+ * one. A seat is eligible when no code-review was ever requested from it at
+ * this head (so a same-seat re-review is never the second review), it is not
+ * spent or unavailable at this head, it passes the plan's independence rule
+ * against the lane's implementer models, and its model is of a different
+ * family than every reviewer already used at the head. No plan, no family
+ * comparison or no such seat reads `{ ok: false }`.
+ */
+function secondReviewSeatOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
+  attemptRecords: readonly (AttemptRecord | null)[],
+  head12: string | null,
+): LaneRunSeatFact {
+  const plan = latestSeatPlanOf(attemptRecords);
+  const sameFamily = ctx.deps.sameModelFamily;
+  if (plan === null || sameFamily === undefined || head12 === null) {
+    return { ok: false };
+  }
+  const seats = plan.getSeats('review');
+  const excluded = new Set<number>([
+    ...laneRunReviewSeatUsage(entries, record.runId, 'code-review', head12).exhaustedSeatIndexes,
+    ...laneRunReviewSeatAvailability(entries, record.runId, 'code-review', head12).excludedSeatIndexes,
+    ...laneRunReviewSeatAvailability(entries, record.runId, 'code-review', head12).seatNoneSeatIndexes,
+  ]);
+  const usedModels: string[] = [];
+  for (const entry of entries) {
+    if (entry.kind !== 'intent' || entry.runId !== record.runId || entry.key === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed === null || parsed.kind !== 'step' || parsed.step !== 'code-review' || parsed.head12 !== head12) {
+      continue;
+    }
+    excluded.add(parsed.seatIndex);
+    const used = seats[parsed.seatIndex];
+    if (used !== undefined) {
+      usedModels.push(used.model);
+    }
+  }
+  const implementerModels = implementerModelsOfRecords(attemptRecords);
+  for (let attemptNo = 0; attemptNo <= seats.length; attemptNo += 1) {
+    const selected = selectReviewSeat({
+      plan,
+      round: record.round,
+      implementerModels,
+      sameFamily,
+      excludedSeatIndexes: excluded,
+    });
+    if (!selected.ok) {
+      return { ok: false };
+    }
+    const model = seats[selected.seatIndex]?.model;
+    if (model !== undefined && !usedModels.some((used) => sameFamily(model, used))) {
+      return { ok: true, seatIndex: selected.seatIndex };
+    }
+    excluded.add(selected.seatIndex);
+  }
+  return { ok: false };
 }
 
 /** `acceptanceChecks` of a frozen manifest: a non-empty array of non-empty strings, else null. */
@@ -1321,30 +1391,33 @@ async function candidateReceiptOf(
   ctx: AdvanceStepContext,
   prior: AttemptRecord,
   candidate: { readonly key: string; readonly step: ReviewKind },
+  attemptRecords: readonly (AttemptRecord | null)[] = [prior],
 ): Promise<{ readonly findings: readonly ReviewRequestFinding[]; readonly verdict: string } | null> {
   const reviewRequest = ctx.deps.reviewRequest;
   if (reviewRequest === undefined || prior.artifacts === null) {
     return null;
   }
+  const headCommit = prior.artifacts.headCommit;
+  // The exact receipt id first, under every same-head owner, newest first.
   const requestId = await intentMintedIdOf(ctx, candidate.key);
   if (requestId !== null) {
-    try {
-      const found = await reviewRequest.findReviewReceipt({
-        attemptId: prior.id,
-        requestId,
-        candidateHeadSha: prior.artifacts.headCommit,
-      });
-      if (found.outcome === 'found') {
-        return found.receipt;
+    for (const owner of sameHeadAttemptsOf(prior, attemptRecords)) {
+      try {
+        const found = await reviewRequest.findReviewReceipt({ attemptId: owner.id, requestId, candidateHeadSha: headCommit });
+        if (found.outcome === 'found') {
+          return found.receipt;
+        }
+      } catch {
+        // Try the next owner, then the kind lookup at the head.
       }
-    } catch {
-      // Fall through to the kind lookup at the head.
     }
   }
+  // The kind fallback runs for the prior only, as it always did: it can return
+  // a superseded review, which must never be attributed to a newer candidate.
   try {
     const latest = await reviewRequest.findLatestReceiptOfKind({
       attemptId: prior.id,
-      candidateHeadSha: prior.artifacts.headCommit,
+      candidateHeadSha: headCommit,
       kind: candidate.step,
     });
     if (latest.outcome === 'found') {
@@ -1354,6 +1427,37 @@ async function candidateReceiptOf(
     // Skip this candidate; the walk continues.
   }
   return null;
+}
+
+/**
+ * The prior and the contiguous run of attempts before it that collected the
+ * same head, newest first. A fix attempt that adds no commit leaves the head
+ * unchanged, so the review of that head is filed under the attempt that was
+ * latest when it was requested, not under the newest prior. Attempts newer
+ * than the prior, or separated from it by a different head (X, Y, X), are
+ * never owners; an attempt without artifacts has no head and is skipped.
+ */
+function sameHeadAttemptsOf(
+  prior: AttemptRecord,
+  attemptRecords: readonly (AttemptRecord | null)[],
+): readonly AttemptRecord[] {
+  if (prior.artifacts === null) {
+    return [prior];
+  }
+  const head = prior.artifacts.headCommit;
+  const priorIndex = attemptRecords.findIndex((record) => record !== null && record.id === prior.id);
+  const owners: AttemptRecord[] = [prior];
+  for (let index = priorIndex - 1; priorIndex > 0 && index >= 0; index -= 1) {
+    const earlier = attemptRecords[index];
+    if (earlier === null || earlier === undefined || earlier.artifacts === null) {
+      continue;
+    }
+    if (earlier.artifacts.headCommit !== head) {
+      break;
+    }
+    owners.push(earlier);
+  }
+  return owners;
 }
 
 /**
@@ -1672,7 +1776,7 @@ async function acceptHeadReviewFindings(
     if (candidate.reasonCode !== 'review-failed') {
       continue;
     }
-    const found = await candidateReceiptOf(shared.ctx, prior, candidate);
+    const found = await candidateReceiptOf(shared.ctx, prior, candidate, shared.gathered.attemptRecords);
     if (found === null || found.findings.length === 0) {
       continue;
     }
@@ -1712,15 +1816,20 @@ async function keyedReviewFindings(
   if (requestId === null) {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-no-review-request') };
   }
-  let found: FindReviewReceiptResult;
-  try {
-    found = await shared.ports.reviewRequest.findReviewReceipt({
-      attemptId: prior.id,
-      requestId,
-      candidateHeadSha: prior.artifacts.headCommit,
-    });
-  } catch {
-    found = { outcome: 'unavailable', reason: 'unreadable' };
+  let found: FindReviewReceiptResult = { outcome: 'unavailable', reason: 'unreadable' };
+  for (const owner of sameHeadAttemptsOf(prior, shared.gathered.attemptRecords)) {
+    try {
+      found = await shared.ports.reviewRequest.findReviewReceipt({
+        attemptId: owner.id,
+        requestId,
+        candidateHeadSha: prior.artifacts.headCommit,
+      });
+    } catch {
+      found = { outcome: 'unavailable', reason: 'unreadable' };
+    }
+    if (found.outcome === 'found') {
+      break;
+    }
   }
   if (found.outcome !== 'found') {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-review-receipt-unavailable') };
@@ -1992,7 +2101,7 @@ async function fixPrepareGateReviewFindingsStep(
   }
   const changed = await changedPathsOf(shared.ctx, shared.gathered, context.prior, context.prior.artifacts.headCommit);
   for (const candidate of reviewKeysAtHead(context.entries, shared.record.runId, context.head)) {
-    const found = await candidateReceiptOf(shared.ctx, context.prior, candidate);
+    const found = await candidateReceiptOf(shared.ctx, context.prior, candidate, shared.gathered.attemptRecords);
     if (found === null) {
       continue;
     }

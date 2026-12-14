@@ -567,7 +567,11 @@ export interface LaneRunFacts {
    * brief-check or code-review receipt carrying findings at the head; absent reads
    * as `other`.
    */
-  readonly acceptanceRejection?: 'review-findings' | 'other';
+  readonly acceptanceRejection?: 'review-findings' | 'second-review-required' | 'other';
+  /** CB21: the accept retry ordinal for re-assessing a head that needs a second review (see AcceptanceFacts); absent reads as none. */
+  readonly secondReviewReassess?: number | null;
+  /** CB21: in `accepting`, the next eligible reviewer seat for a second code review at this head (an unused seat of another model family); absent or not ok reads as none. */
+  readonly secondReviewSeat?: LaneRunSeatFact;
   /** `CiStatePort` at `head12` (PC/K6). */
   readonly ci: 'pending' | 'passed' | 'failed' | 'unknown';
   /** GB4: a final `ci` result with reason `ci-failed` is already recorded at this head in this round; absent reads as false. */
@@ -1442,6 +1446,39 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
           if (outcome.kind === 'enter') {
             return enter(outcome.to);
           }
+        }
+        // CB21: a clean large diff needs a second review on another reviewer
+        // seat. A review landed (or the run was resumed) since the rejection:
+        // assess the head again under a retry key. Otherwise request the review
+        // from the next eligible reviewer seat, and park only when none exists.
+        if (facts.acceptanceRejection === 'second-review-required') {
+          const reassess = facts.secondReviewReassess;
+          if (typeof reassess === 'number' && Number.isInteger(reassess) && reassess >= 1 && reassess <= LANE_RUN_MAX_RETRY) {
+            const attempt = facts.attempt;
+            if (attempt === null) {
+              return WAIT_FACTS_INCONSISTENT;
+            }
+            return act({
+              step: 'accept',
+              round: attempt.round,
+              seatIndex: attempt.seatIndex,
+              head12: facts.head12,
+              retry: reassess,
+              attemptOrdinal: null,
+            });
+          }
+          const second = facts.secondReviewSeat;
+          if (second !== undefined && second.ok) {
+            return act({
+              step: 'code-review',
+              round: record.round,
+              seatIndex: second.seatIndex,
+              head12: facts.head12,
+              retry: null,
+              attemptOrdinal: null,
+            });
+          }
+          return park('second-review-unavailable', null);
         }
         return park('acceptance-rejected', null);
       }
