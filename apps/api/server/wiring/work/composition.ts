@@ -1,4 +1,5 @@
 import { types } from "node:util";
+import { join, resolve } from "node:path";
 import {
   AcceptanceAssessmentAdapter,
   AcceptanceEvidenceAdapter,
@@ -20,6 +21,7 @@ import {
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   LaneDiffCheckAdapter,
+  LaneStreamTailAdapter,
   LocalExecutor,
   OwnerDecisionAdapter,
   AttemptOwnerDecisionAdapter,
@@ -53,6 +55,7 @@ import {
   type AttemptOwnerDecisionDelegate,
   type AttemptRecord,
   type CommandExecutorPort,
+  type LaneStreamTailPort,
   type OwnerItemsReadDelegate,
   type ConductorHaltPort,
   type RequestLaneRunStopPort,
@@ -88,6 +91,7 @@ import {
   ReadSeatAssignmentsUseCase,
   ReadSeatCatalogUseCase,
   RecordSeatObservationUseCase,
+  WatchLaneRunUseCase,
   ProbeProjectUseCase,
   ReconcileAttemptUseCase,
   RegisterWorkOrderUseCase,
@@ -203,6 +207,8 @@ export interface WorkComposition {
   recordSeatObservation: Pick<RecordSeatObservationUseCase, "execute">;
   // GET /v1/work-orders/:id/seats: the read-only seat assignments; never raises attention
   readSeatAssignments: Pick<ReadSeatAssignmentsUseCase, "execute">;
+  // GET /v1/runs/:id/watch: the read-only cursor-polling watch stream (AW4)
+  watchLaneRun: Pick<WatchLaneRunUseCase, "watchLaneRun" | "execute">;
 }
 
 export interface WorkCompositionOptions {
@@ -219,6 +225,8 @@ export interface WorkCompositionOptions {
   readonly runnerRemoteHost?: string;
   /** SSH host alias holding the worktree when it is not on this host. */
   readonly worktreeSshHost?: string;
+  /** Root of the lane runs' watch logs; defaults to `<stateDir>/watch-logs`. */
+  readonly watchLogRootDir?: string;
 }
 
 export interface ResolvedWorkRunnerSettings {
@@ -418,6 +426,9 @@ function unconfiguredWorkComposition(): WorkComposition {
       },
     },
     readSeatAssignments: new ReadSeatAssignmentsUseCase(),
+    // Unconfigured, the watch read throws Not implemented (501): an API
+    // without a runtime never reports a stream.
+    watchLaneRun: new WatchLaneRunUseCase(),
   };
 }
 
@@ -458,6 +469,20 @@ export function createConfiguredWorkComposition(
   // A durable halt or stop write exists only when the runtime was given a
   // real state directory; in-memory state is disposable by definition.
   const hasDurableStateDir = typeof stateDir === "string" && stateDir.trim().length > 0;
+
+  // AW4: the watch stream's root. Explicit configuration wins; with a durable
+  // state directory the runs' watch logs live beside the other stores. Without
+  // either, the tail port is fail closed: every watch read answers
+  // unavailable/unreadable, never a guessed stream.
+  const watchRoot =
+    options?.watchLogRootDir ??
+    (hasDurableStateDir ? join(stateDir as string, "watch-logs") : undefined);
+  const streamTail: LaneStreamTailPort =
+    watchRoot === undefined
+      ? {
+          tailLaneStream: async () => ({ outcome: "unavailable", reason: "unreadable" }),
+        }
+      : new LaneStreamTailAdapter({ rootDir: resolve(watchRoot) });
 
   const {
     worktreeSshHost,
@@ -806,6 +831,7 @@ export function createConfiguredWorkComposition(
       ...(seatHosts !== undefined ? { hosts: seatHosts } : {}),
       ...(seatCostClasses !== undefined ? { seatCostClasses } : {}),
     }),
+    watchLaneRun: new WatchLaneRunUseCase({ streamTail, isProxy: types.isProxy }),
     prepareBriefPackage: new PrepareBriefPackageUseCase({
       briefAuthoring,
       artifactPort,

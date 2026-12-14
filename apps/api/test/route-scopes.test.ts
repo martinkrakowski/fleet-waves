@@ -159,6 +159,11 @@ describe("requiredScope", () => {
     expect(requiredScope("POST", "/v1/runners")).toBeNull();
   });
 
+  it("maps /v1/runs/:id/watch GET to read and fails closed on POST", () => {
+    expect(requiredScope("GET", "/v1/runs/run-01J00000000000000000000000/watch")).toBe("read");
+    expect(requiredScope("POST", "/v1/runs/run-01J00000000000000000000000/watch")).toBeNull();
+  });
+
   it("maps the brief preview dry run to read", () => {
     expect(requiredScope("POST", "/v1/briefs/preview")).toBe("read");
     expect(requiredScope("GET", "/v1/briefs/preview")).toBeNull();
