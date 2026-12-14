@@ -2699,6 +2699,37 @@ describe('free seats and the first pass (CB17)', () => {
     expect(harness.briefCalls).toHaveLength(0);
   });
 
+  it('a single-tool rotated Tier 1 start with an all-free plan refuses before the reserve, worktree and ticket', async () => {
+    const commit = { commitSeatSelection: vi.fn() };
+    const harness = makeHarness({
+      firstPassRotation: { enabled: true, commit: commit as unknown as NonNullable<StartLaneRunDependencies['firstPassRotation']>['commit'] },
+      freeSeatBar: async () => ['fp-free', 'fp-free-2'],
+    });
+    const result = await harness.useCase.startLaneRun(
+      requestFixture({ tier: 1, brief: briefFixture({ seatPlan: allFreePlan }) }),
+    );
+    expect(result).toMatchObject({ outcome: 'refused', reason: 'free-seats-not-allowed-for-project' });
+    expect(commit.commitSeatSelection).not.toHaveBeenCalled();
+    expect(harness.capacityCalls).toHaveLength(0);
+    expect(harness.worktreeCalls).toHaveLength(0);
+    expect(harness.briefCalls).toHaveLength(0);
+  });
+
+  it('a retry that reuses a recorded free seat is refused at start once the profile bars it', async () => {
+    const open = makeHarness({ freeSeatBar: async () => [] });
+    open.failNextRunCreate();
+    expect((await open.useCase.startLaneRun(requestFixture({ tier: 2, brief: briefFixture({ seatPlan: freePlan }) }))).outcome).toBe('incomplete');
+    const [recorded] = await open.attemptRepoStore.listAllAttempts();
+    expect(recorded?.seatSelection?.seatId).toBe('fp-free');
+    const barred = makeHarness({ freeSeatBar: async () => ['fp-free'] });
+    for (const attempt of await open.attemptRepoStore.listAllAttempts()) {
+      await barred.attemptRepoStore.saveAttempt(attempt);
+    }
+    const retry = await barred.useCase.startLaneRun(requestFixture({ tier: 2, brief: briefFixture({ seatPlan: freePlan }) }));
+    expect(retry).toMatchObject({ outcome: 'refused', reason: 'free-seats-not-allowed-for-project' });
+    expect(barred.worktreeCalls).toHaveLength(0);
+  });
+
   it('a rotated Tier 1 start whose commit answers the free-seat refusal is refused with the fixed reason', async () => {
     const commit = {
       commitSeatSelection: vi.fn(async () => ({

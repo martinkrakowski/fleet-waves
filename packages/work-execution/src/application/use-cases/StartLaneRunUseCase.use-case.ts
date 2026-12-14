@@ -538,19 +538,31 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         attemptId: request.attemptId,
         seatPlan: request.brief.seatPlan,
       });
-      if (committed.outcome === 'exhausted' && committed.reason === FREE_SEATS_NOT_ALLOWED_REASON) {
+      if (
+        (committed.outcome === 'exhausted' && committed.reason === FREE_SEATS_NOT_ALLOWED_REASON) ||
+        (committed.outcome === 'refused' && committed.code === 'free-seats-not-allowed')
+      ) {
         freeBarred = true;
       }
       return committed.outcome === 'selected' && firstPassSeats[committed.seatIndex] !== undefined
         ? committed.seatIndex
         : null;
     };
+    // CB17: free-seat eligibility is settled before any reserve, worktree or ticket, for every path
+    // (a retry's recorded seat included).
+    const ineligibleSeatIds =
+      deps.freeSeatBar === undefined ? [] : await deps.freeSeatBar(request.brief.workOrderId);
+    const eligibleSeats = firstPassSeats.filter((candidate) => !ineligibleSeatIds.includes(candidate.id));
+    if (ineligibleSeatIds.length > 0) {
+      const recordedBarred = recordedIndex !== undefined && ineligibleSeatIds.includes(firstPassSeats[recordedIndex]!.id);
+      if (recordedBarred || eligibleSeats.length === 0) {
+        return { outcome: 'refused', reason: 'free-seats-not-allowed-for-project' };
+      }
+    }
     let seatIndex: number | undefined;
     if (recordedIndex !== undefined) {
       seatIndex = recordedIndex;
     } else if (!rotated) {
-      const ineligibleSeatIds =
-        deps.freeSeatBar === undefined ? [] : await deps.freeSeatBar(request.brief.workOrderId);
       const fixed = firstPassSeatOf(planValue, ineligibleSeatIds);
       if (!fixed.ok) {
         freeBarred = fixed.freeBarred;
@@ -562,7 +574,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       // The reserve needs the seat tool. When every in-rotation seat runs the
       // same tool it is known now and the ticket waits; with mixed tools the
       // ticket is taken here, before the reserve.
-      const inRotation = firstPassSeats.filter((candidate) => candidate.on === undefined);
+      const inRotation = eligibleSeats.filter((candidate) => candidate.on === undefined);
       if (inRotation.length === 0 || inRotation.some((candidate) => typeof candidate.tool !== 'string')) {
         return { outcome: 'refused', reason: 'no-first-pass-seat' };
       }
@@ -577,7 +589,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     const reserveSeat =
       seatIndex !== undefined
         ? firstPassSeats[seatIndex]
-        : firstPassSeats.find((candidate) => candidate.on === undefined);
+        : eligibleSeats.find((candidate) => candidate.on === undefined);
     if (reserveSeat === undefined) {
       return { outcome: 'refused', reason: 'no-first-pass-seat' };
     }

@@ -46,19 +46,27 @@ export class AllowedSeatAdapter implements AllowedSeatPort {
 
   checkDispatchSeat(query: DispatchSeatQuery): AllowedSeatVerdict {
     if (query.projectAllowsFreeSeats === false) {
+      // By tool and model whatever the variant: a variant cannot turn a free model into a paid one.
+      // A model the catalogue does not declare cannot be shown not free, so it is not allowed.
       const model = query.model.trim();
-      const queryVariant = normaliseVariant(query.variant);
       const declared = (this.options?.seats ?? []).filter(
-        (seat) =>
-          seat.tool === query.tool &&
-          seat.model === model &&
-          normaliseVariant(seat.variant) === queryVariant,
+        (seat) => seat.tool === query.tool && seat.model === model,
       );
+      const subject = `Seat (tool ${query.tool}, model ${model}, variant ${query.variant ?? 'none'})`;
+      // An installation that declares no free seat at all (or none: no installation) has nothing to hide.
+      const catalogueDeclaresFree = (this.options?.seats ?? []).some((seat) => seat.costClass === 'free');
+      if (declared.length === 0 && catalogueDeclaresFree) {
+        return {
+          allowed: false,
+          useFreeSeats: false,
+          reason: `${subject} is not in the installation's seat catalogue; the project does not allow free seats, so a seat that cannot be shown not free is refused`,
+        };
+      }
       if (declared.some((seat) => seat.costClass === 'free')) {
         return {
           allowed: false,
           useFreeSeats: false,
-          reason: `Seat (tool ${query.tool}, model ${model}, variant ${query.variant ?? 'none'}) is a free seat (${declared.map((seat) => seat.id).join(', ')}); the project does not allow free seats`,
+          reason: `${subject} is a free seat (${declared.filter((seat) => seat.costClass === 'free').map((seat) => seat.id).join(', ')}); the project does not allow free seats`,
         };
       }
     }

@@ -260,8 +260,13 @@ describe('CommitSeatSelectionUseCase and free seats', () => {
       seatsPolicy: { rotate: options.rotate ?? ['first-pass'], cooldownMinutes: 60, observationCooldownMinutes: 0 },
       ...(options.profile !== undefined ? { profileRead: options.profile } : {}),
     };
-    return new CommitSeatSelectionUseCase(deps as unknown as CommitSeatSelectionDependencies);
+    const useCase = new CommitSeatSelectionUseCase(deps as unknown as CommitSeatSelectionDependencies);
+    savedTickets.set(useCase, deps.seatTicketRepo.saveSeatTicket);
+    return useCase;
   }
+
+  const savedTickets = new WeakMap<object, ReturnType<typeof vi.fn>>();
+  const ticketsOf = (useCase: object): number => savedTickets.get(useCase)!.mock.calls.length;
 
   async function pickSeats(useCase: CommitSeatSelectionUseCase, role: 'first-pass' | 'fix', count: number) {
     const ids: string[] = [];
@@ -302,14 +307,47 @@ describe('CommitSeatSelectionUseCase and free seats', () => {
     expect(new Set(ids)).toEqual(new Set(['free-1', 'paid-1', 'free-2', 'plan-1']));
   });
 
-  it('an all-free chain for a private project is exhausted with the fixed reason', async () => {
+  it('an all-free chain for a private project is refused with the fixed reason', async () => {
     const useCase = makeCommit({ plan: ALL_FREE_PLAN, profile: profileRead(profile(false)) });
     const result = await useCase.commitSeatSelection({
       projectId: PROJECT,
       role: 'first-pass',
       workOrderId: WORK_ORDER_ID,
     } as never);
-    expect(result).toMatchObject({ outcome: 'exhausted', reason: FREE_SEATS_NOT_ALLOWED_REASON });
+    expect(result).toMatchObject({ outcome: 'refused', code: 'free-seats-not-allowed', reason: FREE_SEATS_NOT_ALLOWED_REASON });
+  });
+
+  it('a refused start takes no rotation ticket: an all-free chain for a private project refuses before the swap (CB17)', async () => {
+    const useCase = makeCommit({ plan: ALL_FREE_PLAN, profile: profileRead(profile(false)) });
+    const result = await useCase.commitSeatSelection({
+      projectId: PROJECT,
+      role: 'first-pass',
+      workOrderId: WORK_ORDER_ID,
+    } as never);
+    expect(result).toMatchObject({ outcome: 'refused', code: 'free-seats-not-allowed' });
+    expect(ticketsOf(useCase)).toBe(0);
+  });
+
+  it('a request seat plan must name catalogue seats: an invented seat or a free model under a paid id is refused', async () => {
+    const useCase = makeCommit({ plan: MIXED_PLAN, profile: profileRead(profile(false)) });
+    const invented = {
+      ...MIXED_PLAN,
+      'first-pass': [{ id: 'mine', model: 'model-free-1', tool: 'opencode' }],
+    };
+    const disguised = {
+      ...MIXED_PLAN,
+      'first-pass': [{ id: 'paid-1', model: 'model-free-1', tool: 'opencode' }],
+    };
+    for (const seatPlan of [invented, disguised]) {
+      const result = await useCase.commitSeatSelection({
+        projectId: PROJECT,
+        role: 'first-pass',
+        workOrderId: WORK_ORDER_ID,
+        seatPlan,
+      } as never);
+      expect(result).toMatchObject({ outcome: 'refused', code: 'no-seat-plan' });
+    }
+    expect(ticketsOf(useCase)).toBe(0);
   });
 
   it('an unreadable profile refuses the selection', async () => {

@@ -168,10 +168,27 @@ describe('AllowedSeatAdapter project check (CB17)', () => {
     ).toEqual({ allowed: true, useFreeSeats: true });
   });
 
-  it('does not judge a triple the catalogue does not declare; the installation policy alone applies', () => {
+  it('refuses a model the catalogue does not declare: it cannot be shown not free', () => {
+    const verdict = adapter.checkDispatchSeat({ tool: 'opencode', model: 'unknown/model', projectAllowsFreeSeats: false });
+    expect(verdict.allowed).toBe(false);
+    expect(!verdict.allowed && verdict.reason).toContain('the project does not allow free seats');
+  });
+
+  it('allows an unknown model when the catalogue declares no free seat at all', () => {
+    const paidOnly = new AllowedSeatAdapter({ seats: seats.filter((seat) => seat.costClass !== 'free') });
     expect(
-      adapter.checkDispatchSeat({ tool: 'opencode', model: 'unknown/model', projectAllowsFreeSeats: false }).allowed,
+      paidOnly.checkDispatchSeat({ tool: 'opencode', model: 'unknown/model', projectAllowsFreeSeats: false }).allowed,
     ).toBe(true);
+    expect(new AllowedSeatAdapter().checkDispatchSeat({ tool: 'opencode', model: 'm', projectAllowsFreeSeats: false }).allowed).toBe(true);
+  });
+
+  it('refuses a free model whatever the variant, by tool and model', () => {
+    for (const variant of ['default', 'high', null, undefined]) {
+      expect(
+        adapter.checkDispatchSeat({ tool: 'opencode', model: 'nvidia/z-ai/glm-5.3', variant, projectAllowsFreeSeats: false })
+          .allowed,
+      ).toBe(false);
+    }
   });
 
   it('allows a free seat for a project that allows them, or when the project is not named', () => {
