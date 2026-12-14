@@ -382,10 +382,12 @@ describe('summariseLaneUsage — hostile row elements', () => {
 });
 
 describe('summariseLaneUsage — checked accumulation (overflow contract)', () => {
-  it('refuses a sum whose midpoint exceeds MAX_VALUE (MAX_VALUE plus 2**970)', () => {
+  it('refuses a runnerMinutes sum that leaves the safe-integer range', () => {
+    // Rows are safe integers (the parser refuses anything else); the sum of
+    // two safe integers can still leave the range and must be refused.
     const result = summariseLaneUsage([
-      row({ attemptId: 'attempt-1', runnerMinutes: Number.MAX_VALUE }),
-      row({ attemptId: 'attempt-2', runnerMinutes: 2 ** 970 }),
+      row({ attemptId: 'attempt-1', runnerMinutes: Number.MAX_SAFE_INTEGER }),
+      row({ attemptId: 'attempt-2', runnerMinutes: Number.MAX_SAFE_INTEGER }),
     ]);
     expect(result).toEqual({ ok: false, reason: 'invalid-row' });
   });
@@ -407,10 +409,15 @@ describe('summariseLaneUsage — checked accumulation (overflow contract)', () =
   });
 
   it('refuses non-integer and negative runnerMinutes values with a typed result', () => {
-    const fractional = summariseLaneUsage([row({ runnerMinutes: 1.5 })]);
-    expect(fractional).toEqual({ ok: false, reason: 'invalid-row' });
-    // The parser itself already refuses a negative field; the summariser
-    // returns the same typed refusal rather than summing it.
+    // The parser refuses both upstream, so the malformed rows are built
+    // directly; the summariser keeps the same typed refusal as a second line
+    // of defence rather than summing either value.
+    const fractional = { ...row() } as Record<string, unknown>;
+    fractional.runnerMinutes = 1.5;
+    expect(summariseLaneUsage([fractional as unknown as LaneUsageLogRow])).toEqual({
+      ok: false,
+      reason: 'invalid-row',
+    });
     const negative = { ...row() } as Record<string, unknown>;
     negative.runnerMinutes = -2;
     expect(summariseLaneUsage([negative as unknown as LaneUsageLogRow])).toEqual({
