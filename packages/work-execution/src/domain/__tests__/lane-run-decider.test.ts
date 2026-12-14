@@ -1902,13 +1902,43 @@ describe('accepting, premerge, PR and CI states', () => {
     });
   });
 
-  it('CB21: a second-review-required rejection parks second-review-unavailable, not acceptance-rejected', () => {
+  it('CB21: a second-review-required rejection with no eligible second seat parks second-review-unavailable', () => {
+    for (const secondReviewSeat of [undefined, { ok: false } as const]) {
+      const facts = baseFacts({
+        state: 'accepting', acceptance: 'rejected', acceptanceRejection: 'second-review-required',
+        ...(secondReviewSeat !== undefined ? { secondReviewSeat } : {}),
+      });
+      assertDecision(facts, record({}), decide(record({}), facts), {
+        kind: 'park', reason: 'second-review-unavailable', qualifier: null, parkedFrom: 'accepting',
+      });
+    }
+  });
+
+  it('CB21: a second-review-required rejection requests a code-review on the next eligible seat', () => {
     const facts = baseFacts({
       state: 'accepting', acceptance: 'rejected', acceptanceRejection: 'second-review-required',
+      head12: HEAD, attempt: attemptFact(), secondReviewSeat: { ok: true, seatIndex: 1 },
     });
-    assertDecision(facts, record({}), decide(record({}), facts), {
-      kind: 'park', reason: 'second-review-unavailable', qualifier: null, parkedFrom: 'accepting',
+    const decision = decide(record({}), facts);
+    expect(decision.kind).toBe('act');
+    if (decision.kind === 'act') {
+      expect(decision.step).toBe('code-review');
+      expect(decision.seatIndex).toBe(1);
+      expect(decision.retry).toBeNull();
+    }
+  });
+
+  it('CB21: a review landed or a resume since the rejection re-assesses the head under a retry key first', () => {
+    const facts = baseFacts({
+      state: 'accepting', acceptance: 'rejected', acceptanceRejection: 'second-review-required',
+      head12: HEAD, attempt: attemptFact(), secondReviewReassess: 1, secondReviewSeat: { ok: true, seatIndex: 1 },
     });
+    const decision = decide(record({}), facts);
+    expect(decision.kind).toBe('act');
+    if (decision.kind === 'act') {
+      expect(decision.step).toBe('accept');
+      expect(decision.retry).toBe(1);
+    }
   });
 
   it('AR1: a rejection classified other parks acceptance-rejected', () => {

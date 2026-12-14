@@ -279,7 +279,7 @@ function collectReviewBlockers(
       .map((disposition) => disposition.findingId),
   );
   let passing = false;
-  let needsSecondReview = false;
+  const cleanLargeReviews: ReviewReceiptRecord[] = [];
   for (const receipt of [...selection.latest, ...selection.notAbout]) {
     const decision = decideReviewReceiptOutcome(receipt, outOfScopeResolvedFindingIds, unresolvedFindingIds, diffFacts);
     if (decision.outcome === 'fail') {
@@ -320,9 +320,12 @@ function collectReviewBlockers(
         diffFacts !== REVIEW_DIFF_FACTS_UNREADABLE &&
         diffFacts.files.length > 0 &&
         receipt.result === 'pass' &&
-        receipt.findings.length === 0
+        receipt.findings.length === 0 &&
+        reviewKindOf(receipt) === 'code-review' &&
+        isAttemptReceiptSubject(receipt) &&
+        selection.passable.has(receipt)
       ) {
-        needsSecondReview = true;
+        cleanLargeReviews.push(receipt);
       }
       // A diff with no changed files is likewise never a measured small diff.
       if (
@@ -349,13 +352,30 @@ function collectReviewBlockers(
       passing = true;
     }
   }
-  if (!passing && needsSecondReview) {
-    blockers.push(
-      acceptanceBlocker(
-        'second-review-required',
-        'a review pass with no findings on a large domain or protected diff needs a second review on a different reviewer seat',
+  // CB21: two clean code reviews from reviewers of different model families
+  // (each already independent of the implementer) confirm a large clean diff; a
+  // second review by the same reviewer model never counts, because the latest
+  // receipt per reviewer is the only one considered.
+  if (!passing && cleanLargeReviews.length > 0) {
+    const confirmed = cleanLargeReviews.some((first, index) =>
+      cleanLargeReviews.slice(index + 1).some(
+        (second) =>
+          !isSameModelFamily(
+            underlyingModelFamily(first.reviewerModel),
+            underlyingModelFamily(second.reviewerModel),
+          ),
       ),
     );
+    if (confirmed) {
+      passing = true;
+    } else {
+      blockers.push(
+        acceptanceBlocker(
+          'second-review-required',
+          'a review pass with no findings on a large domain or protected diff needs a second review on a different reviewer seat',
+        ),
+      );
+    }
   }
   if (!passing && blockers.length === 0) {
     return [acceptanceBlocker('review-missing', 'no read-only independent review passed for this candidate head')];

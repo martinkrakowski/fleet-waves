@@ -1066,6 +1066,57 @@ describe('AssessHeadAcceptanceUseCase zero-finding pass and the attempt diff fac
     expect(result.outcome).toBe('accepted');
   });
 
+  it('CB21: two clean reviews from reviewers of different model families accept', async () => {
+    const second = independentReviewReceiptWithFindings([], { id: 'rr-2', reviewerModel: 'vendor/grok-4.7' });
+    const base = sampleRecord();
+    const record = sampleRecord({ reviewReceipts: [...base.reviewReceipts, second] });
+    const result = await assess(portOf({ outcome: 'read', changedLines: 448, files: [DOMAIN_FILE] }), record);
+    expect(result.outcome).toBe('accepted');
+  });
+
+  it('CB21: a same-family or same-reviewer second clean review never counts as the second review', async () => {
+    const sameFamily = independentReviewReceiptWithFindings([], { id: 'rr-2', reviewerModel: 'seat-c/reviewer' });
+    const sameReviewerAgain = independentReviewReceiptWithFindings([], { id: 'rr-3' });
+    const base = sampleRecord();
+    for (const extra of [sameFamily, sameReviewerAgain]) {
+      const record = sampleRecord({ reviewReceipts: [...base.reviewReceipts, extra] });
+      const result = await assess(portOf({ outcome: 'read', changedLines: 448, files: [DOMAIN_FILE] }), record);
+      expect(result.outcome).toBe('blocked');
+      if (result.outcome === 'blocked') {
+        expect(result.blockerDetails.map((blocker) => blocker.kind)).toEqual(['second-review-required']);
+      }
+    }
+  });
+
+  it('CB21: a clean brief-check never counts as the second code review', async () => {
+    const briefCheck = independentReviewReceiptWithFindings([], {
+      id: 'rr-2',
+      reviewerModel: 'vendor/grok-4.7',
+      kind: 'brief-check',
+    });
+    const base = sampleRecord();
+    const record = sampleRecord({ reviewReceipts: [...base.reviewReceipts, briefCheck] });
+    const result = await assess(portOf({ outcome: 'read', changedLines: 448, files: [DOMAIN_FILE] }), record);
+    expect(result.outcome).toBe('blocked');
+  });
+
+  it('CB21: a failed review beside a clean large diff carries both the failure and the second-review kinds', async () => {
+    const failing = independentReviewReceiptWithFindings([finding('f-1')], {
+      id: 'rr-2',
+      reviewerModel: 'vendor/grok-4.7',
+      result: 'fail',
+    });
+    const base = sampleRecord();
+    const record = sampleRecord({ reviewReceipts: [...base.reviewReceipts, failing] });
+    const result = await assess(portOf({ outcome: 'read', changedLines: 448, files: [DOMAIN_FILE] }), record);
+    expect(result.outcome).toBe('blocked');
+    if (result.outcome === 'blocked') {
+      const kinds = result.blockerDetails.map((blocker) => blocker.kind);
+      expect(kinds).toContain('other');
+      expect(kinds).toContain('second-review-required');
+    }
+  });
+
   it('CB21: small diffs keep the generic path and never ask for a second review', async () => {
     const result = await assess(portOf({ outcome: 'read', changedLines: 199, files: [DOMAIN_FILE] }));
     expect(result.outcome).toBe('accepted');
