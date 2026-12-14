@@ -304,6 +304,16 @@ function maxEpoch(entries: readonly ShadowLedgerEntry[]): number {
   return max;
 }
 
+function answersPending(entries: readonly ShadowLedgerEntry[], submitted: Omit<ShadowSubmittedEntry, 'kind'>): boolean {
+  return entries.some(
+    (entry) =>
+      entry.kind === 'shadow-pending' &&
+      entry.jobId === submitted.jobId &&
+      entry.leaseId === submitted.leaseId &&
+      entry.epoch === submitted.epoch,
+  );
+}
+
 function maxSequence(entries: readonly ShadowLedgerEntry[], attemptId: string): number {
   let max = 0;
   for (const entry of entries) {
@@ -397,7 +407,11 @@ export class ShadowLedgerFileAdapter implements ShadowLedgerPort {
   async appendSubmitted(input: unknown): Promise<ShadowLedgerAppendResult<ShadowSubmittedEntry>> {
     const fields = readSubmittedInput(input);
     if (fields === null) return refused('invalid-request');
-    return this.append<ShadowSubmittedEntry>(() => ({ ok: true, value: { kind: 'shadow-submitted', ...fields } }));
+    return this.append<ShadowSubmittedEntry>((entries) =>
+      answersPending(entries, fields)
+        ? { ok: true, value: { kind: 'shadow-submitted', ...fields } }
+        : refused('invalid-request'),
+    );
   }
 
   async appendResult(input: unknown): Promise<ShadowLedgerAppendResult<ShadowResultEntry>> {
@@ -455,9 +469,10 @@ export class ShadowLedgerFileAdapter implements ShadowLedgerPort {
    * Every line must be newline-terminated and parse and validate. A final line
    * without its newline (a truncated or delimiter-less record) is refused as
    * `ledger-malformed` and is never truncated or dropped, so no append can follow
-   * data that was not fully validated. The validated entries are reused while
-   * the file's identity is unchanged, so a writer's own appends never force a
-   * full re-read of the whole ledger.
+   * data that was not fully validated. A submission must answer an earlier
+   * pending entry; one that answers none is malformed too. The validated entries
+   * are reused while the file's identity is unchanged, so a writer's own appends
+   * never force a full re-read of the whole ledger.
    */
   private async loadLocked(): Promise<Locked<readonly ShadowLedgerEntry[]>> {
     let before: Stats;
@@ -486,6 +501,9 @@ export class ShadowLedgerFileAdapter implements ShadowLedgerPort {
     for (const [index, line] of lines.entries()) {
       const entry = parseLine(line);
       if (entry === null) return { ok: false, reason: 'ledger-malformed', line: index + 1 };
+      if (entry.kind === 'shadow-submitted' && !answersPending(entries, entry)) {
+        return { ok: false, reason: 'ledger-malformed', line: index + 1 };
+      }
       entries.push(entry);
     }
     this.cache = { ...fileIdentity(before), entries };

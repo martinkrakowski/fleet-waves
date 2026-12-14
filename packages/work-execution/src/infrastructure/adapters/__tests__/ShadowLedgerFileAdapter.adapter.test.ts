@@ -199,6 +199,32 @@ describe('ShadowLedgerFileAdapter', () => {
     await expect(fs.stat(ledgerPath)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it('refuses a submission that answers no pending entry without exhausting the epoch', async () => {
+    const adapter = new ShadowLedgerFileAdapter({ stateDir });
+    const pending = await adapter.appendPending(pendingInput('attempt-1'));
+    expect(pending.ok).toBe(true);
+    const before = await fs.readFile(ledgerPath, 'utf8');
+    const forged = { jobId: 'attempt-1.s1', leaseId: 'attempt-1.s1.l1', epoch: Number.MAX_SAFE_INTEGER, at: '2026-12-14T10:02:00.000Z' };
+    expect(await adapter.appendSubmitted(forged)).toEqual({ ok: false, reason: 'invalid-request' });
+    expect(await adapter.appendSubmitted({ ...forged, epoch: 2 })).toEqual({ ok: false, reason: 'invalid-request' });
+    expect(await adapter.appendSubmitted({ ...forged, epoch: 1, leaseId: 'attempt-1.s1.l2' })).toEqual({
+      ok: false,
+      reason: 'invalid-request',
+    });
+    expect(await fs.readFile(ledgerPath, 'utf8')).toBe(before);
+    expect(await adapter.appendPending(pendingInput('attempt-2'))).toMatchObject({ ok: true, entry: { epoch: 2 } });
+  });
+
+  it('treats a stored submission that answers no pending entry as malformed', async () => {
+    const adapter = new ShadowLedgerFileAdapter({ stateDir });
+    await adapter.appendPending(pendingInput('attempt-1'));
+    const good = await fs.readFile(ledgerPath, 'utf8');
+    const forged = { kind: 'shadow-submitted', jobId: 'attempt-1.s1', leaseId: 'attempt-1.s1.l1', epoch: Number.MAX_SAFE_INTEGER, at: '2026-12-14T10:02:00.000Z' };
+    await fs.writeFile(ledgerPath, `${good}${JSON.stringify(forged)}\n`);
+    expect(await adapter.readEntries()).toEqual({ ok: false, reason: 'ledger-malformed', line: 2 });
+    expect(await adapter.appendPending(pendingInput('attempt-2'))).toEqual({ ok: false, reason: 'ledger-malformed' });
+  });
+
   it('refuses an exhausted epoch without wrapping', async () => {
     await fs.mkdir(path.dirname(ledgerPath), { recursive: true });
     const exhausted = {
