@@ -644,7 +644,7 @@ describe('conductor run --dry-run (K7-8)', () => {
     expect(passes[0]).toMatchObject({ pass: 1, outcome: 'completed', runs: [] });
   });
 
-  it('a halted state directory parks the run halted before any dispatch', async () => {
+  it('a halted state directory holds the run waiting before any dispatch (CB20)', async () => {
     const dir = tempStateDir();
     const runtime = runtimeOf(dir);
     await seedCompletedStart(runtime);
@@ -659,11 +659,11 @@ describe('conductor run --dry-run (K7-8)', () => {
 
     expect(result.code).toBe(0);
     expect(wouldLines(result.stdout)).toEqual([]);
-    expect(enteredLines(result.stdout).map((line) => line.entered)).toEqual(['parked']);
+    expect(enteredLines(result.stdout).map((line) => line.entered)).toEqual([]);
     const passes = passLines(result.stdout);
     expect(passes).toHaveLength(1);
     const steps = passes[0].runs[0].steps;
-    expect(steps[steps.length - 1]).toEqual({ outcome: 'parked', reason: 'halted', qualifier: null });
+    expect(steps[steps.length - 1]).toEqual({ outcome: 'waiting', reason: 'halted' });
   });
 
   it('--dry-run with enabled absent is allowed; --dry-run --live stays a usage error', async () => {
