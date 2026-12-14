@@ -155,9 +155,23 @@ describe('ShadowLedgerFileAdapter', () => {
       expect(await fs.readFile(ledgerPath, 'utf8')).toBe(before);
     }
 
+    // A torn tail (crash or ENOSPC mid-append, no final newline) is repaired:
+    // truncated to the last complete line, never bricking the ledger.
     await fs.writeFile(ledgerPath, `${good}{"kind":"shadow-skipped"`);
-    expect(await adapter.readEntries()).toEqual({ ok: false, reason: 'ledger-malformed', line: 3 });
-    expect(await adapter.appendPending(pendingInput('attempt-3'))).toEqual({ ok: false, reason: 'ledger-malformed' });
+    const repaired = await adapter.readEntries();
+    expect(repaired.ok).toBe(true);
+    if (!repaired.ok) return;
+    expect(repaired.entries.map((entry) => entry.kind)).toEqual(['shadow-pending', 'shadow-pending']);
+    expect(await fs.readFile(ledgerPath, 'utf8')).toBe(good);
+    expect(await adapter.appendPending(pendingInput('attempt-3'))).toMatchObject({
+      ok: true,
+      entry: { epoch: 3, jobId: 'attempt-3.s1' },
+    });
+
+    // A torn tail with no complete line at all repairs to an empty ledger.
+    await fs.writeFile(ledgerPath, `${good}{"kind":"shadow-pending"`);
+    const emptied = await adapter.appendPending(pendingInput('attempt-4'));
+    expect(emptied).toMatchObject({ ok: true, entry: { epoch: 3, jobId: 'attempt-4.s1' } });
 
     await fs.rm(ledgerPath);
     await fs.mkdir(ledgerPath);

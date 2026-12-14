@@ -2,8 +2,10 @@
  * ShadowLedgerFileAdapter implements ShadowLedgerPort over one append-only JSONL
  * ledger, `<stateDir>/shadow-pull/ledger.jsonl`, guarded by
  * `<stateDir>/shadow-pull/ledger.jsonl.lock`. Every operation takes the lock,
- * validates the whole ledger, and only then appends one fsynced line. A
- * truncated, non-JSON or malformed line makes the ledger refused, never empty,
+ * validates the whole ledger, and only then appends one fsynced line. A torn
+ * tail (a crashed or failed append that left a line without its newline) is
+ * repaired under the lock by truncating back to the last complete line; a
+ * complete non-JSON or malformed line makes the ledger refused, never empty,
  * and a refused operation writes nothing: the epoch and sequence counters are
  * derived from the ledger, so a refusal can never reset them.
  */
@@ -438,9 +440,13 @@ export class ShadowLedgerFileAdapter implements ShadowLedgerPort {
   }
 
   /**
-   * Every line must parse and validate; a truncated tail (no final newline) is malformed.
-   * The validated entries are reused while the file's identity is unchanged, so a
-   * writer's own appends never force a full re-read of the whole ledger.
+   * Every complete line must parse and validate. A torn tail (no final newline)
+   * is a crashed or failed append: under the lock it is repaired by truncating
+   * back to the last complete line before parsing, so one interrupted write
+   * cannot block every later read and append. A complete but malformed line is
+   * still refused as `ledger-malformed`. The validated entries are reused while
+   * the file's identity is unchanged, so a writer's own appends never force a
+   * full re-read of the whole ledger.
    */
   private async loadLocked(): Promise<Locked<readonly ShadowLedgerEntry[]>> {
     let before: Stats;
@@ -462,10 +468,18 @@ export class ShadowLedgerFileAdapter implements ShadowLedgerPort {
     if (bounded.status !== 'ok') return refused('ledger-unreadable');
     const text = bounded.bytes.toString('utf8');
     if (text === '') return { ok: true, value: [] };
-    const lines = text.split('\n');
-    if (lines[lines.length - 1] !== '') {
-      return { ok: false, reason: 'ledger-malformed', line: lines.length };
+    let identity = before;
+    let effective = text;
+    if (!text.endsWith('\n')) {
+      // Torn tail: keep only up to (and including) the last complete line.
+      effective = text.slice(0, text.lastIndexOf('\n') + 1);
+      try {
+        identity = await this.repairTail(Buffer.byteLength(effective, 'utf8'));
+      } catch {
+        return refused('ledger-unreadable');
+      }
     }
+    const lines = effective.split('\n');
     lines.pop();
     const entries: ShadowLedgerEntry[] = [];
     for (const [index, line] of lines.entries()) {
@@ -473,13 +487,26 @@ export class ShadowLedgerFileAdapter implements ShadowLedgerPort {
       if (entry === null) return { ok: false, reason: 'ledger-malformed', line: index + 1 };
       entries.push(entry);
     }
-    this.cache = { ...fileIdentity(before), entries };
+    this.cache = { ...fileIdentity(identity), entries };
     return { ok: true, value: entries };
+  }
+
+  /** Truncates a torn tail back to `size` bytes and fsyncs; returns the new identity. */
+  private async repairTail(size: number): Promise<Stats> {
+    const handle = await fs.open(this.ledgerPath, fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW, 0o600);
+    try {
+      await handle.truncate(size);
+      await handle.sync();
+      return await handle.stat();
+    } finally {
+      await handle.close();
+    }
   }
 
   /** Appends one fsynced line and returns the file's identity after the write. */
   private async writeLine(entry: ShadowLedgerEntry): Promise<Stats> {
     const created = !(await pathExists(this.ledgerPath));
+    const preSize = created ? 0 : (await fs.stat(this.ledgerPath)).size;
     const handle = await fs.open(
       this.ledgerPath,
       fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW,
@@ -487,9 +514,21 @@ export class ShadowLedgerFileAdapter implements ShadowLedgerPort {
     );
     let stat: Stats;
     try {
-      await handle.writeFile(`${JSON.stringify(entry)}\n`, 'utf8');
-      await handle.sync();
-      stat = await handle.stat();
+      try {
+        await handle.writeFile(`${JSON.stringify(entry)}\n`, 'utf8');
+        await handle.sync();
+        stat = await handle.stat();
+      } catch (error: unknown) {
+        // A failed write (for example ENOSPC) may have left a torn partial
+        // line; roll the file back so no truncated tail survives.
+        try {
+          await handle.truncate(preSize);
+          await handle.sync();
+        } catch {
+          // Best effort: loadLocked repairs any remaining torn tail.
+        }
+        throw error;
+      }
     } finally {
       await handle.close();
     }
