@@ -57,6 +57,7 @@ import type {
   StartLaneRunStep,
 } from '../ports/in/StartLaneRunPort.in-port.js';
 import type { CancelPreparedAttemptPort } from '../ports/in/CancelPreparedAttemptPort.in-port.js';
+import type { CommitSeatSelectionPort } from '../ports/in/CommitSeatSelectionPort.in-port.js';
 import type { PrepareBriefPackagePort, PrepareBriefPackageRequest } from '../ports/in/PrepareBriefPackagePort.in-port.js';
 import { applyCiGateParity, isPlatformRepository } from '../../domain/ci-gate-parity.js';
 import type { ProjectHostScope } from '../../domain/project-host-scope.js';
@@ -104,6 +105,16 @@ export interface StartLaneRunDependencies {
   readonly newEntryId?: () => string;
   readonly cancelPreparedAttempt: CancelPreparedAttemptPort;
   readonly computeDigest: (content: string) => string;
+  /**
+   * First-pass seat rotation (installation `policy.seats.rotate` names `first-pass`).
+   * Absent, or `enabled` false: every start takes seat 0, as before. When enabled, a Tier 1
+   * start takes its seat from the commit (one rotation ticket); a Tier 2 start never does and
+   * stays on seat 0 of the plan.
+   */
+  readonly firstPassRotation?: {
+    readonly enabled: boolean;
+    readonly commit: Pick<CommitSeatSelectionPort, 'commitSeatSelection'>;
+  };
 }
 
 /** `attempt-` followed by a short, key-safe id; a ULID in production. */
@@ -445,38 +456,12 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         isAcceptanceSpecShellError(parity.reason) ? 'acceptance-spec-shell' : undefined,
       );
     }
-    const brief: PrepareBriefPackageRequest = {
-      ...request.brief,
-      acceptanceSpec: parity.spec,
-      ...(parity.acceptanceChecks === undefined ? {} : { acceptanceChecks: parity.acceptanceChecks }),
-    };
     // D7: a conducted run refuses a brief without frozen PR notes. They are
     // optional at prepare time (manual prepare works without them) but
     // required to start, exactly like the seat plan and the acceptance spec.
     if (request.brief.prNotes === undefined) {
       return { outcome: 'refused', reason: 'pr-notes-missing' };
     }
-    const seat = firstPassSeatOf(planValue);
-    if (!seat.ok) {
-      return { outcome: 'refused', reason: 'no-first-pass-seat' };
-    }
-    // The model assignment must be the selected first-pass seat (K7-5b fix
-    // round 2): any difference between the brief's frozen assignment (model,
-    // seat tool, variant) and the seat selection chose is refused before any
-    // write, exactly like a malformed request.
-    const selectedSeat = planValue.getSeats('first-pass')[seat.seatIndex];
-    if (
-      selectedSeat === undefined ||
-      !seatMatchesAssignment(selectedSeat, {
-        model: request.brief.modelAssignment.model,
-        tool: request.brief.modelAssignment.seatTool,
-        variant: request.brief.modelAssignment.variant,
-        agent: request.brief.modelAssignment.agent,
-      })
-    ) {
-      return { outcome: 'refused', reason: 'invalid-request' };
-    }
-
     // An attempt that is no longer prepared is never re-reserved (K7-5b fix
     // round 2): a retry with the ids of a spent attempt (not
     // `intent-recorded`, or naming another work order) reports
@@ -491,6 +476,103 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       return await this.recordIncomplete(request, 'attempt', 'attempt-differs');
     }
 
+    // The first-pass seat. Seat 0 unless first-pass rotation applies. Tier 2 is
+    // pinned to seat 0 of the plan (owner decision) and takes no ticket;
+    // rotation is for Tier 1 only. A retry of a recorded attempt keeps the seat
+    // that attempt recorded, whatever the tier or rotation setting now says.
+    // A rotated ticket is taken as late as the reserve allows (after the
+    // worktree, before the brief), so a start that stops earlier (no capacity,
+    // worktree trouble) takes none and a same-id retry sees the same ticket.
+    const rotation = deps.firstPassRotation;
+    const rotated = request.tier !== 2 && rotation !== undefined && rotation.enabled;
+    const firstPassSeats = planValue.getSeats('first-pass');
+    const recordedSelection = attempt?.seatSelection;
+    const recordedIndex =
+      recordedSelection !== undefined &&
+      recordedSelection !== null &&
+      recordedSelection.role === 'first-pass' &&
+      Number.isInteger(recordedSelection.seatIndex) &&
+      firstPassSeats[recordedSelection.seatIndex] !== undefined
+        ? recordedSelection.seatIndex
+        : undefined;
+    const assignmentOf = (chosen: (typeof firstPassSeats)[number]): PrepareBriefPackageRequest['modelAssignment'] => ({
+      model: chosen.model,
+      variant: chosen.variant ?? 'default',
+      fallbackModel: request.brief.modelAssignment.fallbackModel,
+      seatTool: (chosen.tool ?? request.brief.modelAssignment.seatTool) as PrepareBriefPackageRequest['modelAssignment']['seatTool'],
+      ...(chosen.agent !== undefined ? { agent: chosen.agent } : {}),
+    });
+    const takeTicket = async (): Promise<number | null> => {
+      const committed = await rotation!.commit.commitSeatSelection({
+        projectId: request.brief.projectId,
+        role: 'first-pass',
+        workOrderId: request.brief.workOrderId,
+        attemptId: request.attemptId,
+        seatPlan: request.brief.seatPlan,
+      });
+      return committed.outcome === 'selected' && firstPassSeats[committed.seatIndex] !== undefined
+        ? committed.seatIndex
+        : null;
+    };
+    let seatIndex: number | undefined;
+    if (recordedIndex !== undefined) {
+      seatIndex = recordedIndex;
+    } else if (!rotated) {
+      const fixed = firstPassSeatOf(planValue);
+      if (!fixed.ok) {
+        return { outcome: 'refused', reason: 'no-first-pass-seat' };
+      }
+      seatIndex = fixed.seatIndex;
+    } else {
+      // The reserve needs the seat tool. When every in-rotation seat runs the
+      // same tool it is known now and the ticket waits; with mixed tools the
+      // ticket is taken here, before the reserve.
+      const inRotation = firstPassSeats.filter((candidate) => candidate.on === undefined);
+      if (inRotation.length === 0 || inRotation.some((candidate) => typeof candidate.tool !== 'string')) {
+        return { outcome: 'refused', reason: 'no-first-pass-seat' };
+      }
+      if (new Set(inRotation.map((candidate) => candidate.tool)).size > 1) {
+        const early = await takeTicket();
+        if (early === null) {
+          return { outcome: 'refused', reason: 'no-first-pass-seat' };
+        }
+        seatIndex = early;
+      }
+    }
+    const reserveSeat =
+      seatIndex !== undefined
+        ? firstPassSeats[seatIndex]
+        : firstPassSeats.find((candidate) => candidate.on === undefined);
+    if (reserveSeat === undefined) {
+      return { outcome: 'refused', reason: 'no-first-pass-seat' };
+    }
+    // The model assignment must be the selected first-pass seat (K7-5b fix
+    // round 2): any difference between the brief's frozen assignment (model,
+    // seat tool, variant) and the seat selection chose is refused before any
+    // write. A rotated or recorded seat has no caller assignment to compare:
+    // its assignment is built from that seat alone.
+    let modelAssignment =
+      rotated || recordedIndex !== undefined ? assignmentOf(reserveSeat) : request.brief.modelAssignment;
+    if (
+      !seatMatchesAssignment(reserveSeat, {
+        model: modelAssignment.model,
+        tool: modelAssignment.seatTool,
+        variant: modelAssignment.variant,
+        agent: modelAssignment.agent,
+      })
+    ) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const briefWithoutSeatAuto: PrepareBriefPackageRequest = { ...request.brief };
+    // The start path owns the seat: a brief-request file's own auto-commit
+    // would take a second ticket (and one on a Tier 2 lane), so it never passes.
+    delete (briefWithoutSeatAuto as { firstPassSeat?: unknown }).firstPassSeat;
+    const brief: PrepareBriefPackageRequest = {
+      ...briefWithoutSeatAuto,
+      modelAssignment,
+      acceptanceSpec: parity.spec,
+      ...(parity.acceptanceChecks === undefined ? {} : { acceptanceChecks: parity.acceptanceChecks }),
+    };
     // RB4: the brief-step refusals that depend only on the request itself
     // (no worktree, no file read) run before the capacity reserve. A refusal
     // here returns the same `incomplete` shape and reason string the brief
@@ -569,7 +651,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       const reserved = await deps.capacity.reserveFirst({
         attemptId: request.attemptId,
         workOrderId: request.brief.workOrderId,
-        seatTool: request.brief.modelAssignment.seatTool,
+        seatTool: modelAssignment.seatTool,
         project: projectScope,
         nowIso: request.nowIso,
       });
@@ -671,8 +753,19 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     // Step 3: brief (a retry prepares and places again; the files are
     // overwritten and the digest recomputed, which is safe because no
     // attempt names a digest yet).
+    if (seatIndex === undefined) {
+      const late = await takeTicket();
+      const lateSeat = late === null ? undefined : firstPassSeats[late];
+      if (late === null || lateSeat === undefined || lateSeat.tool !== reserveSeat.tool) {
+        // The reservation stays held; a retry takes its ticket afresh.
+        return await this.recordIncomplete(request, 'brief', 'no-first-pass-seat');
+      }
+      seatIndex = late;
+      modelAssignment = assignmentOf(lateSeat);
+    }
     const briefRequest: PrepareBriefPackageUseCaseRequest = {
       ...brief,
+      modelAssignment,
       attemptId: request.attemptId,
       worktreePath,
       // KF-8: the placement goes to the reservation's recorded host, so a
@@ -725,7 +818,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       request,
       baseTip.tip,
       planValue,
-      seat.seatIndex,
+      seatIndex,
       reservation,
       briefDigest,
       briefPackagePath,
