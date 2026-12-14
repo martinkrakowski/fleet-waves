@@ -48,6 +48,7 @@ import {
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
+import { inGatePollSource } from './PassPhaseRecorder.adapter';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
 import { resolveWorktreeTarget, worktreeRootRefusal } from './WorkspaceAdapter.adapter.js';
 import {
@@ -1158,7 +1159,7 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
       worktreePath,
       manifestPath ?? '.lane/brief-manifest.json',
     );
-    return this.readContainedFile(worktreePath, targetPath, recordedHost);
+    return inGatePollSource('brief-manifest-reread', () => this.readContainedFile(worktreePath, targetPath, recordedHost));
   }
 
   async readBriefFile(
@@ -1170,7 +1171,7 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     // here with the same rule as the manifest, so an absolute or escaping
     // path is refused before any `cat` runs.
     const targetPath = resolveWorktreeTarget(worktreePath, relativePath);
-    return this.readContainedFile(worktreePath, targetPath, recordedHost);
+    return inGatePollSource('receipt-reads', () => this.readContainedFile(worktreePath, targetPath, recordedHost));
   }
 
   /**

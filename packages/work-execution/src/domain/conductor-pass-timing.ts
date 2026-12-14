@@ -21,6 +21,16 @@ import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 
 const MAX_COUNT = 1_000_000_000;
 
+export const CONDUCTOR_GATE_POLL_SOURCES = ['brief-manifest-reread', 'batched-status', 'diff-predicate', 'receipt-reads'] as const;
+export type ConductorGatePollSource = (typeof CONDUCTOR_GATE_POLL_SOURCES)[number];
+
+/** Timing for one gate-poll source: remote call count and wall-clock ms. */
+export interface ConductorGatePollSourceTiming {
+  readonly source: ConductorGatePollSource;
+  readonly remoteCalls: number;
+  readonly ms: number;
+}
+
 /** Per-phase remote-call duration summary (milliseconds, rounded). */
 export interface RemoteCallDurationSummary {
   readonly sumMs: number;
@@ -60,6 +70,8 @@ export interface ConductorPassTiming {
   readonly phases: readonly ConductorPassPhaseTiming[];
   /** Whole-file state reads made during the pass, one entry per file read at least once; absent when none or not recorded. */
   readonly stateReads?: readonly ConductorStateReadTiming[];
+  /** Gate-poll source timings, one entry per source in `CONDUCTOR_GATE_POLL_SOURCES` order; omitted when absent or empty. */
+  readonly gatePollSources?: readonly ConductorGatePollSourceTiming[];
 }
 
 function isCount(value: unknown): value is number {
@@ -94,6 +106,46 @@ function roundedRemoteCallMs(value: RemoteCallDurationSummary): RemoteCallDurati
 
 function isStateReadFile(value: unknown): value is ConductorStateReadFile {
   return typeof value === 'string' && (CONDUCTOR_STATE_READ_FILES as readonly string[]).includes(value);
+}
+
+const GATE_POLL_SOURCE_KEYS: readonly string[] = ['source', 'remoteCalls', 'ms'];
+
+function isGatePollSource(value: unknown): value is ConductorGatePollSource {
+  return typeof value === 'string' && (CONDUCTOR_GATE_POLL_SOURCES as readonly string[]).includes(value);
+}
+
+function readGatePollSources(value: unknown, round: boolean): readonly ConductorGatePollSourceTiming[] | undefined {
+  if (!Array.isArray(value) || value.length > CONDUCTOR_GATE_POLL_SOURCES.length) {
+    return undefined;
+  }
+  const seen = new Set<ConductorGatePollSource>();
+  const out: ConductorGatePollSourceTiming[] = [];
+  for (const item of value as unknown[]) {
+    if (!isPlainRecordObject(item)) {
+      return undefined;
+    }
+    const record: Record<string, unknown> = item;
+    const keys = Object.keys(record);
+    if (keys.length !== GATE_POLL_SOURCE_KEYS.length || !keys.every((key) => GATE_POLL_SOURCE_KEYS.includes(key))) {
+      return undefined;
+    }
+    const { source, remoteCalls, ms } = record;
+    if (!isGatePollSource(source) || seen.has(source)) {
+      return undefined;
+    }
+    seen.add(source);
+    const remoteCallsNum = typeof remoteCalls === 'number' ? remoteCalls : undefined;
+    const msNum = typeof ms === 'number' ? ms : undefined;
+    const remoteCallsVal = round ? Math.max(0, Math.round(remoteCallsNum ?? 0)) : remoteCallsNum;
+    const msVal = round ? Math.max(0, Math.round(msNum ?? 0)) : msNum;
+    if (typeof remoteCallsVal !== 'number' || typeof msVal !== 'number' || remoteCallsVal < 0 || msVal < 0) {
+      return undefined;
+    }
+    out.push({ source, remoteCalls: remoteCallsVal, ms: msVal });
+  }
+  // Must have exactly one entry per source (no gaps) when round is true, but for round-trip we only require valid entries.
+  // When round is false, we accept whatever valid entries are present.
+  return out;
 }
 
 const STATE_READ_KEYS: readonly string[] = ['file', 'count', 'totalMs'];
@@ -176,6 +228,7 @@ export function conductorPassTimingOf(
   durationMs: number,
   readings: Readonly<Partial<Record<ConductorPassPhase, PhaseReading>>>,
   stateReads?: readonly ConductorStateReadTiming[],
+  gatePollSources?: readonly ConductorGatePollSourceTiming[],
   isProxy: IsProxy = () => false,
 ): ConductorPassTiming | null {
   try {
@@ -222,6 +275,21 @@ export function conductorPassTimingOf(
       ...decideVerbs,
       ...(decideRemoteCallMs === undefined ? {} : { remoteCallMs: decideRemoteCallMs }),
     };
+    // Snapshot and validate gatePollSources
+    let gatePollSourcesFinal: readonly ConductorGatePollSourceTiming[] | undefined;
+    if (gatePollSources !== undefined) {
+      const gateSnap = snapshotPlainData(gatePollSources, isProxy);
+      if (!gateSnap.ok || !isPlainRecordObject(gateSnap.value)) {
+        gatePollSourcesFinal = undefined;
+      } else {
+        const gateRead = readGatePollSources(gateSnap.value, true);
+        if (gateRead === null) {
+          gatePollSourcesFinal = undefined;
+        } else {
+          gatePollSourcesFinal = gateRead;
+        }
+      }
+    }
     let readStates: readonly ConductorStateReadTiming[] | undefined;
     if (stateReads !== undefined) {
       const stateSnap = snapshotPlainData(stateReads, isProxy);
@@ -237,6 +305,7 @@ export function conductorPassTimingOf(
       durationMs: total,
       phases,
       ...(readStates === undefined || readStates.length === 0 ? {} : { stateReads: readStates }),
+      ...(gatePollSourcesFinal === undefined || gatePollSourcesFinal.length === 0 ? {} : { gatePollSources: gatePollSourcesFinal }),
     };
   } catch {
     return null;
@@ -280,10 +349,22 @@ export function readConductorPassTiming(raw: unknown, isProxy: IsProxy = () => f
     }
     // An unreadable stateReads costs only itself: the phase timing is still valid.
     const stateReads = record.stateReads === undefined ? undefined : readStateReads(record.stateReads, false);
+    // Validate and optionally strip gatePollSources from the stored record.
+    let gatePollSourcesFinal: readonly ConductorGatePollSourceTiming[] | undefined;
+    if (record.gatePollSources !== undefined) {
+      const gateSnap = snapshotPlainData(record.gatePollSources, isProxy);
+      if (gateSnap.ok && isPlainRecordObject(gateSnap.value)) {
+        const gateRead = readGatePollSources(gateSnap.value, false);
+        if (gateRead !== undefined) {
+          gatePollSourcesFinal = gateRead;
+        }
+      }
+    }
     return {
       durationMs: record.durationMs,
       phases,
       ...(stateReads === undefined || stateReads.length === 0 ? {} : { stateReads }),
+      ...(gatePollSourcesFinal === undefined || gatePollSourcesFinal.length === 0 ? {} : { gatePollSources: gatePollSourcesFinal }),
     };
   } catch {
     return null;

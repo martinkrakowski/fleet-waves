@@ -44,7 +44,7 @@ export interface GateSlotConfiguration {
   readonly slots: number;
 }
 import { LaneDiffCheckAdapter } from './LaneDiffCheckAdapter.adapter.js';
-import { inCurrentPhase } from './PassPhaseRecorder.adapter.js';
+import { inCurrentPhase, inGatePollSource } from './PassPhaseRecorder.adapter.js';
 import type {
   LaneDiffCheckPort,
   LaneDiffCheckResult,
@@ -1488,7 +1488,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
    */
   private batchStatusesFor(detached: DetachedGateContext): Promise<BatchJobStatusResult> {
     if (detached.batchStatuses === undefined) {
-      detached.batchStatuses = detached.jobs.readStatuses([detached.keyHash]);
+      detached.batchStatuses = inGatePollSource('batched-status', () => detached.jobs.readStatuses([detached.keyHash]));
     }
     return detached.batchStatuses;
   }
@@ -1810,30 +1810,33 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return null;
     }
     const read = await budget.run(async () => {
-      if (
-        wiring.toolchainVersions === readGateToolchainVersions &&
-        wiring.declaredEnvironmentDigest === readGateDeclaredEnvironmentDigest
-      ) {
-        // PF1: the stock readers are served by one batched round per worktree and one per host on a cache miss.
-        return readGateReceiptInputsBatched(
-          executor,
-          request.worktreePath,
-          request.candidateHeadSha,
-          hostKeyFor(request),
-          this.probeCache,
-          this.nowMs,
-        );
-      }
-      const tree = await this.runGit(executor, request.worktreePath, [
-        'rev-parse',
-        '--verify',
-        '--quiet',
-        request.candidateHeadSha + '^{tree}',
-      ]);
-      const treeHash = gitFailed(tree) || tree.exitCode !== 0 ? undefined : tree.stdout.trim();
-      const toolchainVersions = await wiring.toolchainVersions(executor, request.worktreePath);
-      const declaredEnvironmentDigest = await wiring.declaredEnvironmentDigest(executor, request.worktreePath);
-      return { treeHash, toolchainVersions, declaredEnvironmentDigest };
+      // In-gate-poll source timing for receipt-reads, wrapping the callback body.
+      return inGatePollSource('receipt-reads', async () => {
+        if (
+          wiring.toolchainVersions === readGateToolchainVersions &&
+          wiring.declaredEnvironmentDigest === readGateDeclaredEnvironmentDigest
+        ) {
+          // PF1: the stock readers are served by one batched round per worktree and one per host on a cache miss.
+          return readGateReceiptInputsBatched(
+            executor,
+            request.worktreePath,
+            request.candidateHeadSha,
+            hostKeyFor(request),
+            this.probeCache,
+            this.nowMs,
+          );
+        }
+        const tree = await this.runGit(executor, request.worktreePath, [
+          'rev-parse',
+          '--verify',
+          '--quiet',
+          request.candidateHeadSha + '^{tree}',
+        ]);
+        const treeHash = gitFailed(tree) || tree.exitCode !== 0 ? undefined : tree.stdout.trim();
+        const toolchainVersions = await wiring.toolchainVersions(executor, request.worktreePath);
+        const declaredEnvironmentDigest = await wiring.declaredEnvironmentDigest(executor, request.worktreePath);
+        return { treeHash, toolchainVersions, declaredEnvironmentDigest };
+      });
     });
     return read.ok ? read.value : null;
   }
@@ -2312,14 +2315,16 @@ export class GatePredicateAdapter implements GatePredicatePort {
     const laneDiffCheck = this.laneDiffCheckFor(executor);
     let result: LaneDiffCheckResult;
     try {
-      result = await inCurrentPhase('diff-check', async () =>
-        await laneDiffCheck.checkLaneDiff({
-          worktreePath: request.worktreePath,
-          baseCommit: request.baseCommit,
-          allowedPathPrefixes: request.allowedPathPrefixes,
-          ...(lists.ownedPaths !== undefined ? { ownedPaths: lists.ownedPaths } : {}),
-          ...(lists.expectedArtifacts !== undefined ? { expectedArtifacts: lists.expectedArtifacts } : {}),
-        }),
+      result = await inGatePollSource('diff-predicate', async () =>
+        await inCurrentPhase('diff-check', async () =>
+          await laneDiffCheck.checkLaneDiff({
+            worktreePath: request.worktreePath,
+            baseCommit: request.baseCommit,
+            allowedPathPrefixes: request.allowedPathPrefixes,
+            ...(lists.ownedPaths !== undefined ? { ownedPaths: lists.ownedPaths } : {}),
+            ...(lists.expectedArtifacts !== undefined ? { expectedArtifacts: lists.expectedArtifacts } : {}),
+          }),
+        ),
       );
     } catch {
       return this.diffUnknown(started, 'diff check threw');
