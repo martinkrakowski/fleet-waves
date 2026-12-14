@@ -11,6 +11,12 @@ import { types } from 'node:util';
 import type { IsProxy } from '@fleet/shared';
 import { LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 import {
+  PEER_MESSAGE_BINDINGS,
+  PEER_MESSAGE_KINDS,
+  PEER_MESSAGE_SENDER_ROLES,
+  PEER_MESSAGE_TARGET_ROLES,
+  PEER_MESSAGE_TRIGGERS,
+  PEER_MESSAGE_URGENCIES,
   acceptPeerMessagePost,
   decidePeerIdempotency,
   parsePeerMessageRecord,
@@ -98,6 +104,12 @@ describe('peer-message-records', () => {
     expect(Object.isFrozen(message.sender)).toBe(true);
     expect(Object.isFrozen(message.target)).toBe(true);
     expect(Object.isFrozen(message.subject)).toBe(true);
+    expect(Object.isFrozen(PEER_MESSAGE_KINDS)).toBe(true);
+    expect(Object.isFrozen(PEER_MESSAGE_TRIGGERS)).toBe(true);
+    expect(Object.isFrozen(PEER_MESSAGE_SENDER_ROLES)).toBe(true);
+    expect(Object.isFrozen(PEER_MESSAGE_TARGET_ROLES)).toBe(true);
+    expect(Object.isFrozen(PEER_MESSAGE_URGENCIES)).toBe(true);
+    expect(Object.isFrozen(PEER_MESSAGE_BINDINGS)).toBe(true);
     const long = acceptedMessage(
       acceptPeerMessagePost({ ...ownerNotePost(), summary: 'a'.repeat(4096) }, isProxy),
     );
@@ -245,19 +257,26 @@ describe('peer-message-records', () => {
     const toAll = acceptedMessage(
       acceptPeerMessagePost(orchestratorNotePost({ target: { kind: 'role', role: 'all' } }), isProxy),
     );
-    expect(routePeerMessage(toAll, audience, isProxy)).toEqual({
-      ok: true,
-      reaches: ['primary', 'shadow', 'observer'],
-    });
+    const observer = { orchestratorId: 'm2', role: 'observer' };
+    const shadow = { orchestratorId: 'm3', role: 'shadow' };
+    expect(routePeerMessage(toAll, audience, isProxy)).toEqual({ ok: true, reaches: ['primary'] });
+    expect(routePeerMessage(toAll, shadow, isProxy)).toEqual({ ok: true, reaches: ['shadow'] });
+    expect(routePeerMessage(toAll, observer, isProxy)).toEqual({ ok: true, reaches: ['observer'] });
     const toPrimary = acceptedMessage(acceptPeerMessagePost(orchestratorNotePost(), isProxy));
     expect(routePeerMessage(toPrimary, audience, isProxy)).toEqual({ ok: true, reaches: ['primary'] });
+    expect(routePeerMessage(toPrimary, shadow, isProxy)).toEqual({ ok: true, reaches: [] });
+    expect(routePeerMessage(toPrimary, observer, isProxy)).toEqual({ ok: true, reaches: [] });
     const toSession = acceptedMessage(
       acceptPeerMessagePost(
         orchestratorNotePost({ target: { kind: 'session', orchestratorId: 'peer9' } }),
         isProxy,
       ),
     );
-    expect(routePeerMessage(toSession, audience, isProxy)).toEqual({ ok: true, reaches: ['peer9'] });
+    expect(routePeerMessage(toSession, { orchestratorId: 'peer9', role: 'shadow' }, isProxy)).toEqual({
+      ok: true,
+      reaches: ['peer9'],
+    });
+    expect(routePeerMessage(toSession, audience, isProxy)).toEqual({ ok: true, reaches: [] });
     expect(refusedCode(routePeerMessage(toPrimary, null, isProxy))).toBe('invalid-target');
     expect(refusedCode(routePeerMessage(toPrimary, { role: 'primary' }, isProxy))).toBe('invalid-target');
     expect(

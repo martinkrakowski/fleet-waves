@@ -36,7 +36,7 @@ import {
 
 export const PEER_MESSAGE_SCHEMA_VERSION = 1;
 
-export const PEER_MESSAGE_KINDS = [
+export const PEER_MESSAGE_KINDS = Object.freeze([
   'note',
   'hypothesis',
   'consult-request',
@@ -44,10 +44,10 @@ export const PEER_MESSAGE_KINDS = [
   'hold-advisory',
   'hold-clear',
   'system-trigger',
-] as const;
+] as const);
 export type PeerMessageKind = (typeof PEER_MESSAGE_KINDS)[number];
 
-export const PEER_MESSAGE_TRIGGERS = [
+export const PEER_MESSAGE_TRIGGERS = Object.freeze([
   'gate-failed',
   'review-dissent',
   'run-parked',
@@ -56,19 +56,19 @@ export const PEER_MESSAGE_TRIGGERS = [
   'advisory-open',
   'advisory-escalated',
   'advisory-recovered',
-] as const;
+] as const);
 export type PeerMessageTrigger = (typeof PEER_MESSAGE_TRIGGERS)[number];
 
-export const PEER_MESSAGE_SENDER_ROLES = ['primary', 'shadow', 'observer'] as const;
+export const PEER_MESSAGE_SENDER_ROLES = Object.freeze(['primary', 'shadow', 'observer'] as const);
 export type PeerMessageSenderRole = (typeof PEER_MESSAGE_SENDER_ROLES)[number];
 
-export const PEER_MESSAGE_TARGET_ROLES = ['primary', 'shadow', 'all'] as const;
+export const PEER_MESSAGE_TARGET_ROLES = Object.freeze(['primary', 'shadow', 'all'] as const);
 export type PeerMessageTargetRole = (typeof PEER_MESSAGE_TARGET_ROLES)[number];
 
-export const PEER_MESSAGE_URGENCIES = ['ambient', 'interrupt'] as const;
+export const PEER_MESSAGE_URGENCIES = Object.freeze(['ambient', 'interrupt'] as const);
 export type PeerMessageUrgency = (typeof PEER_MESSAGE_URGENCIES)[number];
 
-export const PEER_MESSAGE_BINDINGS = ['session-token', 'shared-token'] as const;
+export const PEER_MESSAGE_BINDINGS = Object.freeze(['session-token', 'shared-token'] as const);
 export type PeerMessageBinding = (typeof PEER_MESSAGE_BINDINGS)[number];
 
 export const PEER_MESSAGE_SUMMARY_MAX_CHARS = 4096;
@@ -791,10 +791,11 @@ export function decidePeerIdempotency(
  * who is listening, any malformed audience — including a hostile one — is a
  * bad target, so every decode or shape failure is `invalid-target`, never
  * `reaches`. A valid audience is exactly `{ orchestratorId, role }` with the
- * id pattern and a sender role. On success `reaches` names the roles or the
- * one session id the target reaches: `all` reaches every role including
- * `observer`, `primary`/`shadow` reach only that role, and a `session` target
- * reaches only its own `orchestratorId`.
+ * id pattern and a sender role. On success `reaches` names the audience's own
+ * identity when the target reaches it, and is empty when it does not: an
+ * `all` target reaches every role including `observer`, a `primary` or
+ * `shadow` target reaches only that role, and a `session` target reaches only
+ * its own `orchestratorId`.
  */
 export function routePeerMessage(
   message: unknown,
@@ -835,12 +836,11 @@ export function routePeerMessage(
   }
   const target = message.target;
   if (target.kind === 'role') {
-    if (target.role === 'all') {
-      return { ok: true, reaches: ['primary', 'shadow', 'observer'] };
-    }
-    return { ok: true, reaches: [target.role] };
+    const reached = target.role === 'all' || target.role === audienceRole;
+    return { ok: true, reaches: reached ? [audienceRole] : [] };
   }
-  return { ok: true, reaches: [target.orchestratorId] };
+  const reached = target.orchestratorId === audienceId;
+  return { ok: true, reaches: reached ? [audienceId] : [] };
 }
 
 /**
