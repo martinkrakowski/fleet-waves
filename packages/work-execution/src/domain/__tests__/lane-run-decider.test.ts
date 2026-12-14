@@ -587,9 +587,28 @@ describe('global rules', () => {
     }
   });
 
-  it('G6 (CB20): the same run continues once the halt lifts', () => {
-    const facts = baseFacts({ state: 'gating', halted: false, attempt: attemptFact() });
-    expect(decide(record({}), facts)).not.toEqual({ kind: 'wait', reason: 'halted' });
+  it('G6 (CB20): watching-ci, merging and collecting (no intent) wait halted', () => {
+    for (const state of ['watching-ci', 'merging', 'collecting'] as const) {
+      const facts = baseFacts({ state, halted: true, head12: HEAD, acceptedHead12: HEAD, attempt: attemptFact({ phase: 'ended' }) });
+      expect(decide(record({}), facts)).toEqual({ kind: 'wait', reason: 'halted' });
+    }
+  });
+
+  it('G6 (CB20): one run waits under the halt, then takes its normal decision once lifted, with one intent', () => {
+    const base = { state: 'gating' as const, gate: 'none' as const, head12: HEAD, attempt: attemptFact() };
+    expect(decide(record({}), baseFacts({ ...base, halted: true }))).toEqual({ kind: 'wait', reason: 'halted' });
+    const lifted = decide(record({}), baseFacts({ ...base, halted: false }));
+    expect(lifted).toMatchObject({ kind: 'act', step: 'gate' });
+    // The act mints one key; a second decision over the same facts mints the same key (no duplicate intent).
+    expect(decide(record({}), baseFacts({ ...base, halted: false }))).toEqual(lifted);
+  });
+
+  it('G3b (CB20): an ambiguous gate intent under a halt with no stop waits; with a stop it still parks', () => {
+    const intent = { key: `${RUN_ID}/r0/gate/0@${HEAD}`, step: 'gate' as const, reconciliation: 'ambiguous' as const };
+    const common = { state: 'gating' as const, head12: HEAD, attempt: attemptFact(), pendingIntent: intent, halted: true };
+    expect(decide(record({}), baseFacts(common))).toEqual({ kind: 'wait', reason: 'halted' });
+    const stopped = decide(record({}), baseFacts({ ...common, stopMode: 'graceful' }));
+    expect(stopped).toMatchObject({ kind: 'park' });
   });
 
   it('G4b (CB20): an owner stop during a halt still parks halted', () => {
@@ -1184,7 +1203,7 @@ describe('gating state', () => {
     });
   });
 
-  it('T3j: an ambiguous gate pending intent under a halt parks ambiguous gate', () => {
+  it('T3j: an ambiguous gate pending intent under a halt waits halted (CB20)', () => {
     const facts = baseFacts({
       state: 'gating',
       gate: 'pending',
@@ -1193,9 +1212,7 @@ describe('gating state', () => {
       halted: true,
       pendingIntent: { key: `${RUN_ID}/r0/gate/0@${HEAD}`, step: 'gate', reconciliation: 'ambiguous' },
     });
-    assertDecision(facts, record({}), decide(record({}), facts), {
-      kind: 'park', reason: 'ambiguous', qualifier: 'gate', parkedFrom: 'gating',
-    });
+    expect(decide(record({}), facts)).toEqual({ kind: 'wait', reason: 'halted' });
   });
 
   it('T4: passed enters brief-check', () => {

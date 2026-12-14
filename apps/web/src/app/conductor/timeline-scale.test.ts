@@ -5,6 +5,7 @@ import {
   buildReservationStepSegments,
   computeTimelineDomain,
   derivePassOverlaySamples,
+  LANE_RUN_WAIT_REASONS,
   positionSessionMarks,
   scaleCountY,
   scaleTimeX,
@@ -327,5 +328,11 @@ describe("positionSessionMarks", () => {
     expect(laid[0].x).toBeGreaterThan(x(domain[0]));
     expect(laid[0].x).toBeLessThan(x(domain[1]));
     expect(laid[0].x).toBe(0.5);
+  });
+});
+
+describe("LANE_RUN_WAIT_REASONS", () => {
+  it("carries the halted wait reason (CB20)", () => {
+    expect(LANE_RUN_WAIT_REASONS.has("halted")).toBe(true);
   });
 });

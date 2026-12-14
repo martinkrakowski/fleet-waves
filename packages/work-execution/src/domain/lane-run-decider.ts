@@ -1746,6 +1746,9 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         return wait('parked');
       }
       if (facts.pendingIntent.step === 'gate') {
+        if (facts.halted && facts.stopMode === null) {
+          return wait('halted'); // CB20: same rule as G6
+        }
         if (facts.halted || facts.stopMode !== null) {
           return park('ambiguous', 'gate');
         }
