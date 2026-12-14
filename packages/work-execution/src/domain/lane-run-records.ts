@@ -92,6 +92,7 @@ export const LANE_RUN_PARK_REASONS = [
   'gate-unrelated',      // GT2b: a gate whose failing test files are all outside the owned paths (or quarantined) still fails after one targeted rerun
   'base-refresh-needed', // BASE1b: a gate failed only outside the owned paths while main moved; a resume refreshes the branch from main
   'base-refresh-conflict', // BASE1b: the refresh from main conflicted; stays parked for the owner
+  'second-review-unavailable', // CB21: acceptance needs a second review of a clean large diff and no other eligible reviewer seat exists
   'ci-unreadable',       // CB16: the head's CI state read `unknown` on too many consecutive passes; the forge read itself is broken
 ] as const;
 export type LaneRunParkReason = (typeof LANE_RUN_PARK_REASONS)[number];
@@ -120,6 +121,7 @@ export const LANE_RUN_PARK_QUALIFIER = {
   'base-refresh-needed': 'none',
   'base-refresh-conflict': 'none',
   'ci-unreadable': 'none',
+  'second-review-unavailable': 'none',
 } as const satisfies Record<LaneRunParkReason, 'none' | 'step' | 'stop-refusal'>;
 
 export interface LaneRunParkRecord {

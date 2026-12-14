@@ -24,6 +24,7 @@ export type AssessmentBlockerKind =
   | 'threads-unresolved'
   | 'threads-unreadable'
   | 'review-missing'
+  | 'second-review-required'
   | 'door'
   | 'stale'
   | 'other';

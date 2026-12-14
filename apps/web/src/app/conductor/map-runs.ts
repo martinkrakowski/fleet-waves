@@ -145,7 +145,10 @@ const PARK_REASONS: readonly string[] = [
   "gate-infrastructure",
   "no-worktree",
   "gate-unrelated",
+  "base-refresh-needed",
+  "base-refresh-conflict",
   "ci-unreadable",
+  "second-review-unavailable",
 ];
 /** A base branch is `main` or `chain/<name>` of lowercase-dash segments. */
 const BASE_BRANCH_MAIN = /^main$/;

@@ -10,6 +10,8 @@ export const ACCEPTANCE_BLOCKER_KINDS = [
   'threads-unresolved',
   'threads-unreadable',
   'review-missing',
+  // CB21: a zero-finding review pass on a large domain/protected diff needs a second review on another reviewer seat.
+  'second-review-required',
   'door',
   'stale',
   'other',
