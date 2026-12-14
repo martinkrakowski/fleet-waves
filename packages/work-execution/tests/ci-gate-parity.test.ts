@@ -373,7 +373,7 @@ describe('applyCiGateParity — covered-command deduplication and hostile input 
       ['yarn', 'build'],
       ['yarn', 'run', 'build'],
       ['corepack', 'yarn', 'build'],
-      ['turbo', 'build'],
+      ['turbo', 'run', 'build'],
       ['yarn', 'workspace', '@fleet/cli', 'build'],
       ['yarn', 'typecheck'],
       ['corepack', 'yarn', 'run', 'lint'],
