@@ -466,7 +466,7 @@ describe('ProjectProfile', () => {
           },
         }),
       ),
-    ).toThrow('ProjectProfile clone host1 carries only path and worktreeRoot');
+    ).toThrow('ProjectProfile clone host1 carries only path, worktreeRoot and barePath');
     expect(() =>
       ProjectProfile.fromRecord(profileRecord({ gateProcedures: ['verify', 'verify'] })),
     ).toThrow('ProjectProfile requires gateProcedures to be unique non-empty names');
@@ -569,6 +569,134 @@ describe('ProjectProfile', () => {
     expect(second.gateProcedures).toEqual(['verify']);
     expect(second.defaultAllowedPathPrefixes).toEqual(['src']);
     expect(second.lastProbe!.checks[0].detail).toBe('ok');
+  });
+
+  it('a clone barePath round-trips through fromRecord, toRecord and getClones and is omitted when absent', () => {
+    const withBare = ProjectProfile.fromRecord(
+      profileRecord({
+        clones: { host1: { path: '/srv/clone', worktreeRoot: '/srv/wt', barePath: '/srv/relay.git' } },
+      }),
+    );
+    const expected = { path: '/srv/clone', worktreeRoot: '/srv/wt', barePath: '/srv/relay.git' };
+    expect(withBare.toRecord().clones.host1).toEqual(expected);
+    expect(withBare.getClones().host1).toEqual(expected);
+    // Replacing the returned barePath must not change the next copy.
+    (withBare.toRecord().clones.host1 as { barePath?: string }).barePath = '/mutated';
+    (withBare.getClones().host1 as { barePath?: string }).barePath = '/mutated';
+    expect(withBare.toRecord().clones.host1).toEqual(expected);
+    expect(withBare.getClones().host1).toEqual(expected);
+    const withoutBare = ProjectProfile.fromRecord(
+      profileRecord({ clones: { host1: { path: '/srv/clone', worktreeRoot: '/srv/wt' } } }),
+    );
+    expect(withoutBare.toRecord().clones['host1']).toEqual({
+      path: '/srv/clone',
+      worktreeRoot: '/srv/wt',
+    });
+    expect(Object.hasOwn(withoutBare.toRecord().clones['host1'] as object, 'barePath')).toBe(false);
+    expect(Object.hasOwn(withoutBare.getClones()['host1'] as object, 'barePath')).toBe(false);
+  });
+
+  it('a clone refuses a malformed barePath, an unknown clone key, and a bare path inside the clone or the worktree root', () => {
+    const barePathError =
+      'ProjectProfile clone host1 barePath must be a normalised absolute path outside the clone and the worktree root';
+    const unknownKeyError = 'ProjectProfile clone host1 carries only path, worktreeRoot and barePath';
+    const cloneWith = (clone: object): ProjectProfileRecord =>
+      profileRecord({ clones: { host1: clone as unknown as { path: string; worktreeRoot: string } } });
+    // Not a relay path.
+    for (const barePath of [
+      null,
+      undefined,
+      1,
+      true,
+      [],
+      ['/', 'a'],
+      { 0: '/', 1: 'a', length: 2 },
+      '/srv/relay/',
+      '/',
+      '/srv/../relay',
+      '/srv/./relay',
+      '/' + 'a'.repeat(512),
+      'a'.repeat(1000000),
+    ]) {
+      expect(() =>
+        ProjectProfile.fromRecord(
+          cloneWith({ path: '/srv/clone', worktreeRoot: '/srv/wt', barePath } as object),
+        ),
+      ).toThrow(barePathError);
+    }
+    // Inside the clone, the worktree root, or equal to either.
+    for (const barePath of [
+      '/srv/clone',
+      '/srv/wt',
+      '/srv/clone/relay.git',
+      '/srv/wt/relay.git',
+      '/srv',
+    ]) {
+      expect(() =>
+        ProjectProfile.fromRecord(
+          cloneWith({ path: '/srv/clone', worktreeRoot: '/srv/wt', barePath } as object),
+        ),
+      ).toThrow(barePathError);
+    }
+    // Unknown key, four enumerable string keys, an own enumerable
+    // `__proto__` key, and a throwing Object.keys: the unknown-key error,
+    // refused before any value read.
+    expect(() =>
+      ProjectProfile.fromRecord(cloneWith({ path: '/srv/clone', worktreeRoot: '/srv/wt', extra: 'nope' })),
+    ).toThrow(unknownKeyError);
+    expect(() =>
+      ProjectProfile.fromRecord(
+        cloneWith({ path: '/srv/clone', worktreeRoot: '/srv/wt', barePath: '/srv/relay.git', extra: 'nope' }),
+      ),
+    ).toThrow(unknownKeyError);
+    const withProtoKey: Record<string, unknown> = { path: '/srv/clone', worktreeRoot: '/srv/wt' };
+    Object.defineProperty(withProtoKey, '__proto__', { value: '/srv/relay.git', enumerable: true });
+    expect(() => ProjectProfile.fromRecord(cloneWith(withProtoKey))).toThrow(unknownKeyError);
+    const withConstructorKey: Record<string, unknown> = {
+      path: '/srv/clone',
+      worktreeRoot: '/srv/wt',
+    };
+    Object.defineProperty(withConstructorKey, 'constructor', {
+      value: '/srv/relay.git',
+      enumerable: true,
+    });
+    expect(() => ProjectProfile.fromRecord(cloneWith(withConstructorKey))).toThrow(unknownKeyError);
+    const throwingKeys = new Proxy(
+      { path: '/srv/clone', worktreeRoot: '/srv/wt' },
+      { ownKeys(): never { throw new Error('hostile ownKeys'); } },
+    );
+    expect(() => ProjectProfile.fromRecord(cloneWith(throwingKeys))).toThrow(unknownKeyError);
+    // An enumerable throwing getter on barePath, and a Proxy whose get
+    // throws: the barePath error, the getter or trap never runs, and the
+    // message is never the trap's own text.
+    const getterHolder: Record<string, unknown> = { path: '/srv/clone', worktreeRoot: '/srv/wt' };
+    Object.defineProperty(getterHolder, 'barePath', {
+      enumerable: true,
+      get(): never {
+        throw new Error('hostile getter');
+      },
+    });
+    expect(() => ProjectProfile.fromRecord(cloneWith(getterHolder))).toThrow(barePathError);
+    // A Proxy whose `get` trap throws, over a clone whose barePath is an
+    // enumerable accessor: the barePath error, neither the trap nor the
+    // getter runs, and the message is never the trap's text.
+    const throwingGet = new Proxy(
+      getterHolder,
+      { get(): never { throw new Error('hostile get'); } },
+    );
+    expect(() => ProjectProfile.fromRecord(cloneWith(throwingGet))).toThrow(barePathError);
+    expect(() => ProjectProfile.fromRecord(cloneWith(throwingGet))).toThrow(
+      /^ProjectProfile clone host1 barePath/,
+    );
+    // The clones map itself stays refused as today; so is a clone value that is an array.
+    expect(() =>
+      ProjectProfile.fromRecord(profileRecord({ clones: ['nope'] as unknown as ProjectProfileRecord['clones'] })),
+    ).toThrow('ProjectProfile requires a clones map');
+    expect(() =>
+      ProjectProfile.fromRecord(
+        cloneWith(['/srv/clone', '/srv/wt'] as unknown as { path: string; worktreeRoot: string }),
+      ),
+    ).toThrow('ProjectProfile clone host1 requires normalised absolute paths');
   });
 
   it('keeps the generator state of a probe receipt and copies it on toRecord', () => {

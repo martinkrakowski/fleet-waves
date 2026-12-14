@@ -19,11 +19,14 @@ import {
 /**
  * One clone of a project's repository on an installation host. `path` is the
  * clone directory; `worktreeRoot` is the directory holding the clone's
- * worktrees, and must lie outside the clone itself.
+ * worktrees, and must lie outside the clone itself. `barePath`, when
+ * declared, is a normalised absolute path of a bare relay repository on the
+ * same host, outside both the clone directory and the worktree root.
  */
 export interface ProjectCloneRecord {
   readonly path: string;
   readonly worktreeRoot: string;
+  readonly barePath?: string;
 }
 
 /** Outcome of one probe check: verified, failed, or not exercised. */
