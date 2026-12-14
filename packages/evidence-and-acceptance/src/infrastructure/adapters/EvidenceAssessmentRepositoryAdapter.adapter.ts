@@ -59,6 +59,15 @@ export class AssessmentDeltaFullError extends Error {
 /** The fixed code reported when a compaction after an acknowledged save failed. */
 export const ASSESSMENT_DELTA_COMPACTION_FAILED = 'delta-compaction-failed';
 
+/**
+ * The fixed code reported when the snapshot was committed (so the save stands) but removing the delta
+ * afterwards failed. The leftover delta's records are all in the snapshot; the exact-match rule folds or
+ * consumes it later.
+ */
+export const ASSESSMENT_DELTA_CLEANUP_FAILED = 'delta-cleanup-failed';
+
+type AssessmentDeltaWarningCode = typeof ASSESSMENT_DELTA_COMPACTION_FAILED | typeof ASSESSMENT_DELTA_CLEANUP_FAILED;
+
 /** A merged view of the snapshot and its delta. */
 interface MergedAssessments {
   readonly map: Map<string, EvidenceAssessmentRecord>;
@@ -109,7 +118,8 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
   private readonly inMemoryAssessments = new Map<string, EvidenceAssessmentRecord>();
 
   private compactionFailureCount = 0;
-  private lastCompactionFailureCode: typeof ASSESSMENT_DELTA_COMPACTION_FAILED | null = null;
+  private deltaCleanupFailureCount = 0;
+  private lastCompactionFailureCode: AssessmentDeltaWarningCode | null = null;
 
   constructor(private readonly options: EvidenceAssessmentRepositoryOptions = {}) {}
 
@@ -118,9 +128,19 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
     return this.compactionFailureCount;
   }
 
-  /** The fixed code of the latest such failure, or null. */
-  get lastCompactionFailure(): typeof ASSESSMENT_DELTA_COMPACTION_FAILED | null {
+  /** Saves that were committed to the snapshot but whose delta could not be removed afterwards. */
+  get deltaCleanupFailures(): number {
+    return this.deltaCleanupFailureCount;
+  }
+
+  /** The fixed code of the latest such warning, or null. */
+  get lastCompactionFailure(): AssessmentDeltaWarningCode | null {
     return this.lastCompactionFailureCode;
+  }
+
+  private noteCleanupFailed(): void {
+    this.deltaCleanupFailureCount += 1;
+    this.lastCompactionFailureCode = ASSESSMENT_DELTA_CLEANUP_FAILED;
   }
 
   /**
@@ -166,13 +186,10 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
       const liveDelta = view.state === 'applied' ? view.delta : null;
       if (!this.deltaAppendEnabled) {
         // Appends off: the layout never drifts. Fold any delta into the snapshot with this write.
-        try {
-          await writeJsonAtomically(stateFilePath, [...view.map.values()]);
-          if (liveDelta !== null || view.state === 'consumed' || view.delta !== null) {
-            await removeKeyedDelta(stateFilePath);
-          }
-        } finally {
-          retainedSnapshots.delete(stateFilePath);
+        const hadDelta = liveDelta !== null || view.state === 'consumed' || view.delta !== null;
+        const folded = await this.commitSnapshot(stateFilePath, view.map, view.identity, hadDelta);
+        if (folded === 'cleanup-failed') {
+          this.noteCleanupFailed();
         }
         return;
       }
@@ -181,10 +198,15 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
       if (projected > KEYED_DELTA_MAX_BYTES) {
         // A delta that could not be read back is never written: this save goes into the snapshot instead.
         // If that fails the save is refused with a fixed reason and nothing grows past the cap.
+        // Before the snapshot commit any failure is a refusal; after it the save stands (warning only).
+        let committed: 'done' | 'cleanup-failed';
         try {
-          await this.compactLocked(stateFilePath, view.map);
+          committed = await this.commitSnapshot(stateFilePath, view.map, view.identity, true);
         } catch {
           throw new AssessmentDeltaFullError();
+        }
+        if (committed === 'cleanup-failed') {
+          this.noteCleanupFailed();
         }
         return;
       }
@@ -192,10 +214,14 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
       // Acknowledged. A compaction failure from here on never changes the outcome.
       const pendingRecords = (liveDelta?.records.length ?? 0) + 1;
       if (pendingRecords >= KEYED_DELTA_COMPACT_RECORDS || sizeAfter >= KEYED_DELTA_COMPACT_BYTES) {
-        await this.compactLocked(stateFilePath, view.map).catch(() => {
+        try {
+          if ((await this.commitSnapshot(stateFilePath, view.map, view.identity, true)) === 'cleanup-failed') {
+            this.noteCleanupFailed();
+          }
+        } catch {
           this.compactionFailureCount += 1;
           this.lastCompactionFailureCode = ASSESSMENT_DELTA_COMPACTION_FAILED;
-        });
+        }
       }
     });
   }
@@ -204,16 +230,49 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
     return this.options.deltaAppend ?? process.env['FLEET_ASSESSMENT_DELTA'] === '1';
   }
 
-  /** Writes the merged records as the snapshot array, then removes the delta. The caller holds the lock. */
-  private async compactLocked(
+  /**
+   * Writes the merged records as the snapshot array (the commit point: an atomic rename), then removes the
+   * delta. The caller holds the lock. Throws only when the commit did not happen. When the snapshot was
+   * replaced but a later step failed (the directory sync inside the write, or removing the delta), the
+   * records are committed and this answers `cleanup-failed`; the leftover delta holds nothing the snapshot
+   * lacks, so a later read consumes it and a later write or compaction removes it.
+   */
+  private async commitSnapshot(
     target: string,
     merged: ReadonlyMap<string, EvidenceAssessmentRecord>,
-  ): Promise<void> {
+    priorIdentity: KeyedSnapshotIdentity | null,
+    removeDelta: boolean,
+  ): Promise<'done' | 'cleanup-failed'> {
+    let postCommitFailure = false;
     try {
-      await writeJsonAtomically(target, [...merged.values()]);
-      await removeKeyedDelta(target);
+      try {
+        await writeJsonAtomically(target, [...merged.values()]);
+      } catch (error: unknown) {
+        if (!(await this.snapshotReplaced(target, priorIdentity))) {
+          throw error;
+        }
+        postCommitFailure = true;
+      }
+      if (removeDelta) {
+        try {
+          await removeKeyedDelta(target);
+        } catch {
+          postCommitFailure = true;
+        }
+      }
     } finally {
       retainedSnapshots.delete(target);
+    }
+    return postCommitFailure ? 'cleanup-failed' : 'done';
+  }
+
+  /** True when the snapshot file is no longer the one that was read (the rename landed). */
+  private async snapshotReplaced(target: string, prior: KeyedSnapshotIdentity | null): Promise<boolean> {
+    try {
+      const stat = await fs.stat(target);
+      return prior === null || stat.ino !== prior.ino || stat.size !== prior.size || stat.mtimeMs !== prior.mtimeMs;
+    } catch {
+      return false;
     }
   }
 
@@ -242,7 +301,10 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
       await removeKeyedDelta(target);
       return { outcome: 'compacted', folded: 0 };
     }
-    await this.compactLocked(target, view.map);
+    // An explicit fold must leave no delta behind: a failed cleanup is a failure for the operator and the swap.
+    if ((await this.commitSnapshot(target, view.map, view.identity, true)) === 'cleanup-failed') {
+      throw new Error('the assessments snapshot was written but the delta could not be removed');
+    }
     return { outcome: 'compacted', folded: view.delta.records.length };
   }
 
@@ -387,8 +449,7 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
       identity = { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs };
       const retained = this.deltaAppendEnabled ? retainedSnapshots.get(stateFilePath) : undefined;
       if (
-        retained !== undefined &&
-        retained.identity.ino === identity.ino &&
+        retained?.identity.ino === identity.ino &&
         retained.identity.size === identity.size &&
         retained.identity.mtimeMs === identity.mtimeMs
       ) {

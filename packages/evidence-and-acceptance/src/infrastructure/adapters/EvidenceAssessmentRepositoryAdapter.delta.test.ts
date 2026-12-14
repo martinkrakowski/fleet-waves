@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EvidenceAssessmentRecord } from '../../domain/evidence-records.js';
 import { EvidenceAssessmentRevisionConflictError } from '../../application/ports/out/EvidenceAssessmentRepositoryPort.out-port.js';
 import {
+  ASSESSMENT_DELTA_CLEANUP_FAILED,
   ASSESSMENT_DELTA_COMPACTION_FAILED,
   AssessmentDeltaFullError,
   EvidenceAssessmentRepositoryAdapter,
@@ -364,4 +365,38 @@ describe('EvidenceAssessmentRepositoryAdapter delta appends', () => {
     const reader = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true });
     expect((await reader.findAssessmentById('a-0'))?.revision).toBe(6);
   });
+
+  it('a save committed to the snapshot stands when removing the delta then fails, with a warning and exactly one record', async () => {
+    await seed(1);
+    const snap = await fs.stat(snapshot);
+    const header = JSON.stringify({ deltaVersion: 1, base: { ino: snap.ino, size: snap.size, mtimeMs: snap.mtimeMs } });
+    const lines = [header];
+    for (let i = 0; i < 37; i += 1) {
+      lines.push(JSON.stringify({ ...record(`big-${i}`, 1), blockers: ['y'.repeat(900_000)] }));
+    }
+    await fs.writeFile(delta, `${lines.join('\n')}\n`);
+    const adapter = on();
+    const unlink = fs.unlink.bind(fs);
+    vi.spyOn(fs, 'unlink').mockImplementation(((p: string) =>
+      String(p).endsWith('.delta') ? Promise.reject(Object.assign(new Error('EIO'), { code: 'EIO' })) : unlink(p)) as never);
+    // Cap path: the save goes into the snapshot; the delta cleanup fails after the rename.
+    await adapter.saveAssessment({ ...record('a-0', 2), blockers: ['committed'] });
+    expect(adapter.deltaCleanupFailures).toBe(1);
+    expect(adapter.lastCompactionFailure).toBe(ASSESSMENT_DELTA_CLEANUP_FAILED);
+    vi.restoreAllMocks();
+    const stored = JSON.parse(await fs.readFile(snapshot, 'utf8')) as EvidenceAssessmentRecord[];
+    expect(stored.filter((r) => r.id === 'a-0')).toHaveLength(1);
+    expect(stored.find((r) => r.id === 'a-0')?.revision).toBe(2);
+    // The leftover delta holds nothing the snapshot lacks: reads consume it, the record is seen once.
+    const reader = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true });
+    expect((await reader.findAssessmentById('a-0'))?.blockers).toEqual(['committed']);
+    expect((await reader.findAssessmentByHead('head-a-0'))?.revision).toBe(2);
+    // A retry of the same save is a revision conflict (it is already stored), never a second copy.
+    await expect(adapter.saveAssessment({ ...record('a-0', 2), blockers: ['committed'] })).rejects.toBeInstanceOf(
+      EvidenceAssessmentRevisionConflictError,
+    );
+    // The next save removes the leftover delta and appends normally.
+    await adapter.saveAssessment(record('a-0', 3));
+    expect((await new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true }).findAssessmentById('a-0'))?.revision).toBe(3);
+  }, 60_000);
 });

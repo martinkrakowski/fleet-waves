@@ -79,8 +79,8 @@ function parseHeader(line: string): KeyedDeltaHeader | null {
     return null;
   }
   const record = raw as Record<string, unknown>;
-  const keys = Object.keys(record).sort();
-  if (keys.length !== 2 || keys[0] !== 'base' || keys[1] !== 'deltaVersion' || record['deltaVersion'] !== DELTA_VERSION) {
+  const keys = Object.keys(record);
+  if (keys.length !== 2 || !keys.includes('base') || record['deltaVersion'] !== DELTA_VERSION) {
     return null;
   }
   const base = record['base'];
@@ -192,16 +192,9 @@ export function relateKeyedDelta<R>(
   return delta.records.every(isFolded) ? 'consumed' : 'mismatch';
 }
 
-/** Writes every byte or throws; a short write is never reported as success. */
+/** Writes every byte or throws (the handle's own writeFile loops over short writes). */
 async function writeAll(handle: Awaited<ReturnType<typeof fs.open>>, bytes: Buffer): Promise<void> {
-  let written = 0;
-  while (written < bytes.length) {
-    const { bytesWritten } = await handle.write(bytes, written, bytes.length - written);
-    if (bytesWritten <= 0) {
-      throw new Error('short write to the keyed delta');
-    }
-    written += bytesWritten;
-  }
+  await handle.writeFile(bytes);
 }
 
 async function syncDirectoryOf(filePath: string): Promise<void> {
