@@ -236,6 +236,29 @@ Outcome and route:
 
 PB0 writes its result into this plan's decision table. PB10, PB11 and PB12 are briefed from that row.
 
+#### PB0 probe results
+
+Probe metadata:
+
+- Date (UTC): 2026-12-14.
+- Deployed `agy` version observed: none; the `agy` binary was not present on the executing host, so Q1 could not start.
+- Control check (host-side loopback `@fleet/api` `/health`, outside any sandbox): unreachable; no API instance answered, so no probe outcome could be distinguished from an offline API.
+- `<stateDir>/orchestrators.json` baseline: not taken; with no reachable API and no `agy` binary, Q2 was not attempted and no state file was read or written by the probe.
+
+Results table:
+
+| Question | Observed | Result | Implication for PB10-PB12 |
+|---|---|---|---|
+| Q1: headless tick loads MCP servers, and from which configuration? | The `agy` binary was not present on the executing host; `--version` and `--help` could not be run. | unknown | Cannot confirm MCP config propagation; Q2 must not be attempted on an assumption. |
+| Q2: MCP server reaches the loopback API (`fleet_capabilities` -> `GET /v1/capabilities`), session-free? | Not attempted: Q1 is unknown and the `/health` control was unreachable, so a failure could not be attributed to sandbox blocking rather than an offline API. | inconclusive | Session-free registration precondition remains unconfirmed; no probe session was registered. |
+| Q3: allow-listed `BypassSandbox` terminal command reaches the loopback API? | Not attempted: the control check was unreachable, so the result could not be distinguished from an offline API. | inconclusive | Route B cannot be selected on this evidence. |
+| Q4: `PreToolUse` hook sees MCP calls; how would it classify `fleet_peer_send`? | Not attempted: no deployed `agy` to inspect hook behaviour against. | unknown | Hook integration for PB10/PB11 stays unresolved until observed on the operator host. |
+| Q5: `PostToolUse` supported in headless `--print` ticks; can it read a 0600 runtime file? | Not attempted: no deployed `agy` to inspect. | unknown | Route C/D 0600 file relay design remains unvalidated. |
+| Q6: MCP server lifetime within one tick and `orchestrators.json` rewrite cost per tick? | Not attempted: no tick could be run and no state file was measured. | unknown | Per-tick churn mitigation remains unquantified. |
+
+Chosen route (D7): open (blocked: probe-agy-unavailable; secondary refusal reason probe-api-unreachable-control). No route A, B, C or D is selected. PB10, PB11 and PB12 remain unbriefed. PB0 must be re-run on the operator host with the deployed `agy` binary and a running loopback `@fleet/api` before D7 can be decided.
+
+
 ### 3.10 Human surfaces
 
 **TUI (primary surface).**
@@ -257,7 +280,7 @@ Each unit is one lane of about 45 minutes, red-first. Tiers follow the draft; PB
 
 | Unit | What | Paths | Tier | After | Stage |
 |---|---|---|---|---|---|
-| `PB0` | Spike: agy MCP and sandbox reachability probe, results table, chosen route (section 3.9). Read-only plus one probe call; no product code. | this plan (decision table), operator notes | 1 | none | now |
+| `PB0` | Spike: agy MCP and sandbox reachability probe, results table, chosen route (section 3.9). Read-only plus one probe call; no product code. Probe run of 2026-12-14 blocked: probe-agy-unavailable and probe-api-unreachable-control; route table in section 3.9; D7 stays open. | this plan (decision table), operator notes | 1 | none | now |
 | `PB1` | Pure domain: `PeerMessageRecord`, validators, depth cap, target routing, idempotency digest, secret-shape refusal | `packages/operator-coordination/src/domain` | 2 | none | now |
 | `PB2` | Session `role` and `topics` (record, entity, register use case, one-primary rule); manifest ports and use cases (`SendPeerMessage`, `PullPeerMessages`, `ConsultPeer`, `PublishPeerTrigger`); `yarn sync` | `.architecture/manifest.yaml`, `packages/operator-coordination` | 2 | `PB1` | now |
 | `PB3` | Segmented `PeerChannelRepositoryAdapter`: file lock, head file, rotation at 5,000 messages or 4 MiB, archive retention, bounded reads, `cursor-expired`, quarantine | `packages/operator-coordination/src/infrastructure/adapters` | 2 | `PB2` | now |
@@ -298,7 +321,7 @@ Mapping from the draft:
 | D4 | One advisory model: ADV owns invariant conditions; the bus publishes ADV transitions and debounces only the five non-invariant triggers. | locked |
 | D5 | Version 1 is proven on one host over loopback (gate G1) before any cross-machine work (gate G2, explicit owner go). | locked |
 | D6 | Sequencing: `PB1`-`PB4` may start now; API, MCP, TUI and web units start after SSHR-L5b merges. | locked |
-| D7 | Route for the primary agy session (A, B, C or D in section 3.9). | open, set by `PB0` |
+| D7 | Route for the primary agy session (A, B, C or D in section 3.9). | open; blocked by `PB0` (probe-agy-unavailable, probe-api-unreachable-control); PB10-PB12 unbriefed |
 | D8 | Whether a CLI `peer send` may write the log directly on one host (sender recorded as the CLI actor from the composition root) or must always go through the API. Plan assumes through the API. | open |
 
 Gates:
