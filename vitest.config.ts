@@ -64,5 +64,9 @@ export default defineConfig(
           },
         },
       }
-    : { test: { globalSetup: [globalTmpSetup], maxWorkers, ...timeoutConfig } },
+    : {
+        // Vitest 4's default exclude no longer lists dist, so a bare `vitest run` in a
+        // workspace would also run the compiled `dist/**/*.test.js` copies.
+        test: { globalSetup: [globalTmpSetup], maxWorkers, exclude: ['**/node_modules/**', '**/dist/**', '**/.git/**'], ...timeoutConfig },
+      },
 );
