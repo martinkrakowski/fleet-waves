@@ -5,7 +5,12 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import type { FleetInstallationModel, SeatModel } from '../types.js';
-import { validateSeatPolicy, v1FamilyWarnings, underlyingModelFamily } from '../policy.js';
+import {
+  resolveFanOutPolicy,
+  validateSeatPolicy,
+  v1FamilyWarnings,
+  underlyingModelFamily,
+} from '../policy.js';
 import { loadInstallation } from '../load.js';
 
 function seat(overrides: Partial<SeatModel> & { id: string }): SeatModel {
@@ -835,5 +840,500 @@ describe('policy.providerBudgets (CL2)', () => {
       } as unknown as Partial<FleetInstallationModel>),
     );
     expect(proxyEntryErrors).toContain('policy.providerBudgets[0]: must be an object');
+  });
+});
+
+describe('policy.fanOut', () => {
+  let tempDir: string;
+
+  const writeV2 = (policy: unknown): string => {
+    tempDir = mkdtempSync(join(tmpdir(), 'fleet-fan-out-'));
+    const file = join(tempDir, 'fleet.json');
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schemaVersion: 2,
+        forge: { mode: 'none' },
+        ...(policy === undefined ? {} : { policy }),
+        hosts: {
+          host: {
+            transport: 'local',
+            worktreeRoot: '/tmp/wt',
+            roles: ['orchestrator', 'lane-runner', 'verifier'],
+            runner: { kind: 'opencode', port: 4166, maxLanes: 1 },
+          },
+        },
+        seats: [
+          seat({ id: 'impl', model: 'openrouter/z-ai/glm-5.3' }),
+          seat({
+            id: 'reviewer',
+            model: 'provider-b/grok-4.7',
+            roles: ['reviewer'],
+            costClass: 'paid',
+          }),
+        ],
+        chains: {
+          implementer: [{ seatId: 'impl' }],
+          reviewer: [{ seatId: 'reviewer' }],
+        },
+      }),
+    );
+    return file;
+  };
+
+  const cleanup = (): void => {
+    rmSync(tempDir, { recursive: true, force: true });
+  };
+
+  const loadPolicy = (
+    policy: unknown,
+  ): { status: string; errors: readonly string[]; policySection: unknown } => {
+    const file = writeV2(policy);
+    try {
+      const result = loadInstallation({ file, env: {} });
+      if (result.status === 'loaded') {
+        return {
+          status: 'loaded',
+          errors: [],
+          policySection: (result.model as unknown as { policy?: unknown }).policy,
+        };
+      }
+      return {
+        status: result.status,
+        errors: 'errors' in result ? result.errors : [],
+        policySection: undefined,
+      };
+    } finally {
+      cleanup();
+    }
+  };
+
+  const expectResolvedOff = (read: { ok: boolean; policy?: unknown }): void => {
+    expect(read.ok).toBe(true);
+    if (!read.ok) {
+      return;
+    }
+    const resolved = read.policy as {
+      mode: string;
+      bestOfN: { enabled: boolean; n: number; tiers: unknown; budgetUsd?: number };
+      autoSplit: { enabled: boolean; maxSubLanes: number; tiers: unknown };
+    };
+    expect(resolved.mode).toBe('off');
+    expect(resolved.bestOfN.enabled).toBe(false);
+    expect(resolved.bestOfN.n).toBe(2);
+    expect(resolved.bestOfN.tiers).toEqual([1]);
+    expect('budgetUsd' in resolved.bestOfN).toBe(false);
+    expect(resolved.autoSplit.enabled).toBe(false);
+    expect(resolved.autoSplit.maxSubLanes).toBe(3);
+    expect(resolved.autoSplit.tiers).toEqual([1, 2]);
+    expect(Object.isFrozen(resolved)).toBe(true);
+    expect(Object.isFrozen(resolved.bestOfN)).toBe(true);
+    expect(Object.isFrozen(resolved.autoSplit)).toBe(true);
+    expect(Object.isFrozen(resolved.bestOfN.tiers)).toBe(true);
+    expect(Object.isFrozen(resolved.autoSplit.tiers)).toBe(true);
+  };
+
+  const resolveSection = (policySection: unknown): { ok: boolean; policy?: unknown; errors?: readonly string[] } =>
+    resolveFanOutPolicy(policySection as never) as unknown as {
+      ok: boolean;
+      policy?: unknown;
+      errors?: readonly string[];
+    };
+
+  const seatErrors = (policy: unknown): readonly string[] =>
+    validateSeatPolicy(
+      installation({ seats: [], policy } as unknown as Partial<FleetInstallationModel>),
+    );
+
+  it('absent policy.fanOut resolves off and a file without it still loads', () => {
+    for (const policy of [undefined, { useFreeSeats: true }]) {
+      const result = loadPolicy(policy);
+      expect(result.status).toBe('loaded');
+      expect((result.policySection as { fanOut?: unknown } | undefined)?.fanOut).toBeUndefined();
+      const read = resolveSection(result.policySection);
+      expectResolvedOff(read);
+      const second = resolveSection(result.policySection);
+      expect(second.ok).toBe(true);
+      expect(second.policy).not.toBe(read.policy);
+    }
+  });
+
+  it('mode on with no enabled child keeps mode on and both children disabled', () => {
+    for (const fanOut of [
+      { mode: 'on' },
+      { mode: 'on', bestOfN: { enabled: false }, autoSplit: { enabled: false } },
+    ]) {
+      const result = loadPolicy({ fanOut });
+      expect(result.status).toBe('loaded');
+      const read = resolveSection(result.policySection);
+      expect(read.ok).toBe(true);
+      if (!read.ok) {
+        return;
+      }
+      const resolved = read.policy as {
+        mode: string;
+        bestOfN: { enabled: boolean; n: number; tiers: unknown };
+        autoSplit: { enabled: boolean; maxSubLanes: number; tiers: unknown };
+      };
+      expect(resolved.mode).toBe('on');
+      expect(resolved.bestOfN.enabled).toBe(false);
+      expect(resolved.bestOfN.n).toBe(2);
+      expect(resolved.bestOfN.tiers).toEqual([1]);
+      expect(resolved.autoSplit.enabled).toBe(false);
+      expect(resolved.autoSplit.maxSubLanes).toBe(3);
+      expect(resolved.autoSplit.tiers).toEqual([1, 2]);
+    }
+  });
+
+  it('a valid best-of-n or auto-split block loads and resolves', () => {
+    const bestOfN = loadPolicy({
+      fanOut: { mode: 'on', bestOfN: { enabled: true, n: 3, tiers: [2, 1], budgetUsd: 2.5 } },
+    });
+    expect(bestOfN.status).toBe('loaded');
+    const bestOfNStored = (bestOfN.policySection as { fanOut?: Record<string, unknown> }).fanOut;
+    expect(bestOfNStored?.autoSplit).toBeUndefined();
+    const bestOfNRead = resolveSection(bestOfN.policySection);
+    expect(bestOfNRead.ok).toBe(true);
+    if (bestOfNRead.ok) {
+      const resolved = bestOfNRead.policy as {
+        bestOfN: { enabled: boolean; n: number; tiers: unknown; budgetUsd?: number };
+        autoSplit: { enabled: boolean; maxSubLanes: number; tiers: unknown };
+      };
+      expect(resolved.bestOfN).toEqual({ enabled: true, n: 3, tiers: [2, 1], budgetUsd: 2.5 });
+      expect(resolved.autoSplit).toEqual({ enabled: false, maxSubLanes: 3, tiers: [1, 2] });
+    }
+
+    const autoSplit = loadPolicy({
+      fanOut: { mode: 'on', autoSplit: { enabled: true, maxSubLanes: 2, tiers: [2] } },
+    });
+    expect(autoSplit.status).toBe('loaded');
+    const autoSplitStored = (autoSplit.policySection as { fanOut?: Record<string, unknown> })
+      .fanOut;
+    expect(autoSplitStored?.bestOfN).toBeUndefined();
+    const autoSplitRead = resolveSection(autoSplit.policySection);
+    expect(autoSplitRead.ok).toBe(true);
+    if (autoSplitRead.ok) {
+      const resolved = autoSplitRead.policy as {
+        bestOfN: { enabled: boolean; n: number; tiers: unknown; budgetUsd?: number };
+        autoSplit: { enabled: boolean; maxSubLanes: number; tiers: unknown };
+      };
+      expect(resolved.bestOfN).toEqual({ enabled: false, n: 2, tiers: [1] });
+      expect('budgetUsd' in resolved.bestOfN).toBe(false);
+      expect(resolved.autoSplit).toEqual({ enabled: true, maxSubLanes: 2, tiers: [2] });
+    }
+
+    const off = loadPolicy({ fanOut: { mode: 'off' } });
+    expect(off.status).toBe('loaded');
+    expect((off.policySection as { fanOut?: unknown }).fanOut).toEqual({ mode: 'off' });
+    expectResolvedOff(resolveSection(off.policySection));
+  });
+
+  it('best-of-n n outside 2..3 is a load error', () => {
+    for (const n of [0, 1, 4, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '2', null, true]) {
+      const result = loadPolicy({
+        fanOut: { mode: 'on', bestOfN: { enabled: true, n, budgetUsd: 1 } },
+      });
+      expect(result.status).toBe('invalid');
+      expect(result.errors.join('\n')).toContain(
+        'policy.fanOut.bestOfN.n: must be an integer 2..3',
+      );
+    }
+    const omitted = loadPolicy({ fanOut: { mode: 'on', bestOfN: { enabled: true, budgetUsd: 1 } } });
+    expect(omitted.status).toBe('loaded');
+    const read = resolveSection(omitted.policySection);
+    expect(read.ok).toBe(true);
+    if (read.ok) {
+      expect((read.policy as { bestOfN: { n: number } }).bestOfN.n).toBe(2);
+    }
+  });
+
+  it('auto-split maxSubLanes outside 2..3 is a load error', () => {
+    for (const maxSubLanes of [
+      0, 1, 4, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '2', null, true, 50,
+    ]) {
+      const result = loadPolicy({
+        fanOut: { mode: 'on', autoSplit: { enabled: true, maxSubLanes } },
+      });
+      expect(result.status).toBe('invalid');
+      expect(result.errors.join('\n')).toContain(
+        'policy.fanOut.autoSplit.maxSubLanes: must be an integer 2..3',
+      );
+    }
+    const omitted = loadPolicy({ fanOut: { mode: 'on', autoSplit: { enabled: true } } });
+    expect(omitted.status).toBe('loaded');
+    const read = resolveSection(omitted.policySection);
+    expect(read.ok).toBe(true);
+    if (read.ok) {
+      expect((read.policy as { autoSplit: { maxSubLanes: number } }).autoSplit.maxSubLanes).toBe(3);
+    }
+  });
+
+  it('a tier other than 1 or 2 is a load error', () => {
+    for (const tiers of [[3], [0], [1.5], ['1'], [null], [1, 1], [1, 2, 1], [], true, '1', {}]) {
+      const result = loadPolicy({
+        fanOut: { mode: 'on', bestOfN: { enabled: true, tiers, budgetUsd: 1 } },
+      });
+      expect(result.status).toBe('invalid');
+      expect(result.errors.join('\n')).toContain('policy.fanOut.bestOfN.tiers');
+    }
+    // A huge length is refused after one `length` read: no index getter runs.
+    // Checked through the model validator directly — the file path stringifies
+    // the fixture, which would run the getter before the loader ever sees it.
+    const spied: unknown[] = new Array(1_000_000);
+    let indexRead = false;
+    Object.defineProperty(spied, 2, {
+      get() {
+        indexRead = true;
+        return 1;
+      },
+      enumerable: true,
+      configurable: true,
+    });
+    const longErrors = seatErrors({
+      fanOut: { mode: 'on', bestOfN: { enabled: true, tiers: spied, budgetUsd: 1 } },
+    });
+    expect(longErrors).toContain('policy.fanOut.bestOfN.tiers: must be an array of 1 or 2 tiers');
+    expect(indexRead).toBe(false);
+    // A hole between index 0 and the declared length is refused by position.
+    // Checked through the model validator directly: the file path stringifies
+    // the fixture, which fills the hole with `null` before the loader runs.
+    const hole: unknown[] = new Array(2);
+    hole[0] = 1;
+    const holeErrors = seatErrors({
+      fanOut: { mode: 'on', bestOfN: { enabled: true, tiers: hole, budgetUsd: 1 } },
+    });
+    expect(holeErrors).toContain(
+      'policy.fanOut.bestOfN.tiers[1]: must be present (no array hole)',
+    );
+    // The integer 2 alone is valid and keeps its written position.
+    const singleTwo = loadPolicy({
+      fanOut: { mode: 'on', bestOfN: { enabled: true, tiers: [2], budgetUsd: 1 } },
+    });
+    expect(singleTwo.status).toBe('loaded');
+    const read = resolveSection(singleTwo.policySection);
+    expect(read.ok).toBe(true);
+    if (read.ok) {
+      expect((read.policy as { bestOfN: { tiers: unknown } }).bestOfN.tiers).toEqual([2]);
+    }
+  });
+
+  it('best-of-n enabled without a positive budgetUsd is a load error', () => {
+    const absent = loadPolicy({ fanOut: { mode: 'on', bestOfN: { enabled: true, n: 2 } } });
+    expect(absent.status).toBe('invalid');
+    expect(absent.errors.join('\n')).toContain(
+      'policy.fanOut.bestOfN.budgetUsd: must be a positive finite number',
+    );
+    for (const budgetUsd of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, '1', null, true]) {
+      const result = loadPolicy({
+        fanOut: { mode: 'on', bestOfN: { enabled: true, budgetUsd } },
+      });
+      expect(result.status).toBe('invalid');
+      expect(result.errors.join('\n')).toContain(
+        'policy.fanOut.bestOfN.budgetUsd: must be a positive finite number',
+      );
+    }
+    // Disabled with `budgetUsd` absent is valid and resolves without one.
+    const disabled = loadPolicy({ fanOut: { mode: 'on', bestOfN: { enabled: false } } });
+    expect(disabled.status).toBe('loaded');
+    const disabledRead = resolveSection(disabled.policySection);
+    expect(disabledRead.ok).toBe(true);
+    if (disabledRead.ok) {
+      const bestOfN = (disabledRead.policy as {
+        bestOfN: Record<string, unknown>;
+      }).bestOfN;
+      expect('budgetUsd' in bestOfN).toBe(false);
+    }
+    // A positive finite `budgetUsd` while disabled is stored and resolved.
+    const disabledWithBudget = loadPolicy({
+      fanOut: { mode: 'on', bestOfN: { enabled: false, budgetUsd: 2.5 } },
+    });
+    expect(disabledWithBudget.status).toBe('loaded');
+    const withBudgetRead = resolveSection(disabledWithBudget.policySection);
+    expect(withBudgetRead.ok).toBe(true);
+    if (withBudgetRead.ok) {
+      expect(
+        (withBudgetRead.policy as { bestOfN: { budgetUsd?: number } }).bestOfN.budgetUsd,
+      ).toBe(2.5);
+    }
+  });
+
+  it('both children enabled is a load error', () => {
+    const result = loadPolicy({
+      fanOut: {
+        mode: 'on',
+        bestOfN: { enabled: true, n: 3, tiers: [1, 2], budgetUsd: 2 },
+        autoSplit: { enabled: true, maxSubLanes: 2, tiers: [1] },
+      },
+    });
+    expect(result.status).toBe('invalid');
+    expect(result.errors.join('\n')).toContain(
+      'policy.fanOut: best-of-n and auto-split cannot both be enabled',
+    );
+  });
+
+  it('a child enabled while mode is off is a load error', () => {
+    const bestOfN = loadPolicy({
+      fanOut: { mode: 'off', bestOfN: { enabled: true, budgetUsd: 1 } },
+    });
+    expect(bestOfN.status).toBe('invalid');
+    expect(bestOfN.errors.join('\n')).toContain(
+      'policy.fanOut.bestOfN.enabled: allowed only when mode is on',
+    );
+    const autoSplit = loadPolicy({
+      fanOut: { mode: 'off', autoSplit: { enabled: true } },
+    });
+    expect(autoSplit.status).toBe('invalid');
+    expect(autoSplit.errors.join('\n')).toContain(
+      'policy.fanOut.autoSplit.enabled: allowed only when mode is on',
+    );
+  });
+
+  it('malformed or adversarial fanOut is refused and never resolves enabled', () => {
+    // The `policy` argument itself is unreadable.
+    for (const policy of [null, 5, 'x', [1], new Proxy({}, {})]) {
+      const read = resolveSection(policy);
+      expect(read.ok).toBe(false);
+      expect(read.errors).toEqual(['policy: must be a plain object']);
+    }
+    const throwing = new Proxy(
+      {},
+      {
+        get() {
+          throw new Error('trap');
+        },
+        ownKeys() {
+          throw new Error('trap');
+        },
+      },
+    );
+    expect(resolveSection(throwing).errors).toEqual(['policy: must be a plain object']);
+
+    // An own accessor `fanOut`: the getter never runs.
+    let getterRan = false;
+    const getterPolicy = {
+      get fanOut() {
+        getterRan = true;
+        return { mode: 'on' };
+      },
+    };
+    expect(seatErrors(getterPolicy)).toContain('policy.fanOut: must be a plain data property');
+    expect(getterRan).toBe(false);
+    const getterRead = resolveSection(getterPolicy);
+    expect(getterRead.ok).toBe(false);
+    expect(getterRead.errors).toEqual(['policy.fanOut: must be a plain data property']);
+
+    // A present `fanOut` of the wrong shape.
+    for (const fanOut of [null, 'on', 3, true, [1], new Proxy({}, {})]) {
+      expect(seatErrors({ fanOut })).toContain('policy.fanOut: must be a plain object');
+    }
+
+    // Too many own names, and any own symbol.
+    const nine = {
+      mode: 'on',
+      bestOfN: { enabled: false },
+      autoSplit: { enabled: false },
+      a: 1, b: 2, c: 3, d: 4, e: 5, f: 6,
+    };
+    expect(seatErrors({ fanOut: nine })).toContain('policy.fanOut: too many keys');
+    const wideChild = { enabled: false, a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 };
+    expect(seatErrors({ fanOut: { mode: 'on', bestOfN: wideChild } })).toContain(
+      'policy.fanOut.bestOfN: too many keys',
+    );
+    const symbol = Symbol('adversarial');
+    expect(seatErrors({ fanOut: { mode: 'on', [symbol]: 1 } })).toContain(
+      'policy.fanOut: must be a plain object',
+    );
+
+    // A dangerous own key is named only as an unknown key.
+    const protoBlock = JSON.parse('{"mode":"on","__proto__":{"enabled":true}}') as object;
+    expect(seatErrors({ fanOut: protoBlock })).toContain('policy.fanOut: unknown key');
+    expect(
+      (Object.prototype as unknown as Record<string, unknown>).enabled,
+    ).toBeUndefined();
+    const constructorBlock = { mode: 'on', constructor: 1 };
+    expect(seatErrors({ fanOut: constructorBlock })).toContain('policy.fanOut: unknown key');
+
+    // `mode` problems.
+    expect(seatErrors({ fanOut: {} })).toContain('policy.fanOut.mode: required');
+    let modeGetterRan = false;
+    const modeAccessor = {
+      get mode() {
+        modeGetterRan = true;
+        return 'on';
+      },
+    };
+    expect(seatErrors({ fanOut: modeAccessor })).toContain(
+      'policy.fanOut.mode: must be a plain data property',
+    );
+    expect(modeGetterRan).toBe(false);
+    for (const mode of ['OFF', ' off ', '', null, 1, 'sk-secret']) {
+      const errors = seatErrors({ fanOut: { mode } });
+      expect(errors).toContain('policy.fanOut.mode: must be one of off, on');
+      expect(errors.join('\n')).not.toContain('sk-');
+    }
+
+    // Child problems.
+    expect(seatErrors({ fanOut: { mode: 'on', bestOfN: 'x' } })).toContain(
+      'policy.fanOut.bestOfN: must be a plain object',
+    );
+    expect(seatErrors({ fanOut: { mode: 'on', autoSplit: new Proxy({}, {}) } })).toContain(
+      'policy.fanOut.autoSplit: must be a plain object',
+    );
+    let childGetterRan = false;
+    const childAccessorPolicy: Record<string, unknown> = { mode: 'on' };
+    Object.defineProperty(childAccessorPolicy, 'bestOfN', {
+      get() {
+        childGetterRan = true;
+        return { enabled: false };
+      },
+      enumerable: true,
+      configurable: true,
+    });
+    expect(seatErrors({ fanOut: childAccessorPolicy })).toContain(
+      'policy.fanOut.bestOfN: must be a plain data property',
+    );
+    expect(childGetterRan).toBe(false);
+    expect(seatErrors({ fanOut: { mode: 'on', bestOfN: {} } })).toContain(
+      'policy.fanOut.bestOfN.enabled: required',
+    );
+    expect(seatErrors({ fanOut: { mode: 'on', autoSplit: { enabled: 'yes' } } })).toContain(
+      'policy.fanOut.autoSplit.enabled: must be a boolean',
+    );
+
+    // Tiers adversarial shapes.
+    let tiersGetterRan = false;
+    const tiersAccessor = {
+      enabled: false,
+      get tiers() {
+        tiersGetterRan = true;
+        return [1];
+      },
+    };
+    expect(seatErrors({ fanOut: { mode: 'on', bestOfN: tiersAccessor } })).toContain(
+      'policy.fanOut.bestOfN.tiers: must be an array of 1 or 2 tiers',
+    );
+    expect(tiersGetterRan).toBe(false);
+    expect(
+      seatErrors({ fanOut: { mode: 'on', bestOfN: { enabled: false, tiers: new Proxy([], {}) } } }),
+    ).toContain('policy.fanOut.bestOfN.tiers: must be an array of 1 or 2 tiers');
+    const indexAccessor = [1, 2];
+    let indexGetterRan = false;
+    Object.defineProperty(indexAccessor, 0, {
+      get() {
+        indexGetterRan = true;
+        return 1;
+      },
+      enumerable: true,
+      configurable: true,
+    });
+    expect(
+      seatErrors({ fanOut: { mode: 'on', bestOfN: { enabled: false, tiers: indexAccessor } } }),
+    ).toContain('policy.fanOut.bestOfN.tiers[0]: must be a plain data property');
+    expect(indexGetterRan).toBe(false);
+
+    // An absent `fanOut` pushes no fanOut error at all.
+    expect(
+      seatErrors({ useFreeSeats: true }).filter((error) => error.includes('fanOut')),
+    ).toEqual([]);
   });
 });

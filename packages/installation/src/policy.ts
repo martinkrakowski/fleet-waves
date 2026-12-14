@@ -37,6 +37,9 @@ import type {
   ResolvedConductorReaperDiskPolicy,
   ResolvedConductorReaperPolicy,
   ResolvedConductorReaperWorktreePolicy,
+  ResolvedFanOutAutoSplit,
+  ResolvedFanOutBestOfN,
+  ResolvedFanOutPolicy,
   ResolvedMergeDaemonPolicy,
   ResolvedMergeRepositoryPolicy,
   ResolvedSentinelInvariantsPolicy,
@@ -56,6 +59,9 @@ import {
   CONDUCTOR_REAPER_KEYS,
   CONDUCTOR_REAPER_REPAIR_KINDS,
   CONDUCTOR_REAPER_WORKTREE_KEYS,
+  FAN_OUT_AUTO_SPLIT_KEYS,
+  FAN_OUT_BEST_OF_N_KEYS,
+  FAN_OUT_KEYS,
   MERGE_KEYS,
   MERGE_REPO_KEYS,
   MERGE_VETO_KEYS,
@@ -305,6 +311,11 @@ export function validateSeatPolicy(
     errors.push('policy.perLaneCostCeiling: must be a positive number');
   }
 
+  // Fan-out (FANOUT-1): a present block is re-read through the same reader
+  // the parser uses, so a hand-edited object cannot bypass it; absent adds
+  // no error.
+  errors.push(...fanOutPolicyErrors(policy));
+
   // Provider budgets (CL2): every entry is re-read through its own data
   // properties, so a hand-edited object with a getter or an unknown key is
   // refused here too; an error names the field and never echoes a value.
@@ -478,6 +489,461 @@ export function resolveAutoMergePolicy(policy: PolicySection | undefined): AutoM
     allowHighRisk: block.allowHighRisk,
     onBlocked: block.onBlocked,
   });
+}
+
+// ---------------------------------------------------------------------------
+// `policy.fanOut` (FANOUT-1). Absent means off. The block and both children
+// are read only through their own data properties, so a getter never runs and
+// a Proxy — transparent or trap-throwing — is refused, never accepted.
+// ---------------------------------------------------------------------------
+
+/** The read result for a fan-out block: the resolved policy, or the refusals. */
+export type FanOutPolicyRead =
+  | { readonly ok: true; readonly policy: ResolvedFanOutPolicy }
+  | { readonly ok: false; readonly errors: readonly string[] };
+
+/** The largest number of own string names one fan-out block or child may carry. */
+const FAN_OUT_MAX_KEYS = 8;
+
+function freezeFanOutPolicy(
+  mode: 'off' | 'on',
+  bestOfN: ResolvedFanOutBestOfN,
+  autoSplit: ResolvedFanOutAutoSplit,
+): ResolvedFanOutPolicy {
+  return Object.freeze({
+    mode,
+    bestOfN: Object.freeze({
+      enabled: bestOfN.enabled,
+      n: bestOfN.n,
+      tiers: Object.freeze([...bestOfN.tiers]),
+      ...(bestOfN.budgetUsd !== undefined ? { budgetUsd: bestOfN.budgetUsd } : {}),
+    }),
+    autoSplit: Object.freeze({
+      enabled: autoSplit.enabled,
+      maxSubLanes: autoSplit.maxSubLanes,
+      tiers: Object.freeze([...autoSplit.tiers]),
+    }),
+  });
+}
+
+/** Fan-out for an installation without `policy.fanOut`: off (FANOUT-1). */
+export const DEFAULT_FAN_OUT_POLICY: ResolvedFanOutPolicy = freezeFanOutPolicy(
+  'off',
+  { enabled: false, n: 2, tiers: [1] },
+  { enabled: false, maxSubLanes: 3, tiers: [1, 2] },
+);
+
+/** A fresh frozen copy of the default, so callers can never mutate the constant. */
+function defaultFanOutPolicy(): ResolvedFanOutPolicy {
+  return freezeFanOutPolicy(
+    'off',
+    { enabled: false, n: 2, tiers: [1] },
+    { enabled: false, maxSubLanes: 3, tiers: [1, 2] },
+  );
+}
+
+/**
+ * The own string names of one fan-out block or child, bounded: more names
+ * than `FAN_OUT_MAX_KEYS`, or any own symbol, refuses the object before a
+ * single value is read. A Proxy is refused without running a trap.
+ */
+function readFanOutNames(
+  value: object,
+): { readonly ok: true; readonly names: readonly string[] } | { readonly ok: false; readonly tooMany: boolean } {
+  try {
+    if (types.isProxy(value)) {
+      return { ok: false, tooMany: false };
+    }
+    if (Object.getOwnPropertySymbols(value).length > 0) {
+      return { ok: false, tooMany: false };
+    }
+    const names = Object.getOwnPropertyNames(value);
+    if (names.length > FAN_OUT_MAX_KEYS) {
+      return { ok: false, tooMany: true };
+    }
+    return { ok: true, names };
+  } catch {
+    return { ok: false, tooMany: false };
+  }
+}
+
+type FanOutChildRead =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'error'; readonly error: string }
+  | { readonly kind: 'present'; readonly raw: Record<string, unknown> };
+
+/** Read and shape-check one fan-out child block without running any getter. */
+function readFanOutChild(
+  parent: Record<string, unknown>,
+  name: 'bestOfN' | 'autoSplit',
+  allowedKeys: readonly string[],
+): FanOutChildRead {
+  const read = ownDataReadSafe(parent, name);
+  if (read.kind === 'absent') {
+    return { kind: 'absent' };
+  }
+  if (read.kind !== 'value') {
+    return { kind: 'error', error: `policy.fanOut.${name}: must be a plain data property` };
+  }
+  const raw = read.value;
+  if (!isPlainRecordSafe(raw)) {
+    return { kind: 'error', error: `policy.fanOut.${name}: must be a plain object` };
+  }
+  const names = readFanOutNames(raw);
+  if (!names.ok) {
+    return {
+      kind: 'error',
+      error: names.tooMany
+        ? `policy.fanOut.${name}: too many keys`
+        : `policy.fanOut.${name}: must be a plain object`,
+    };
+  }
+  for (const key of names.names) {
+    if (!allowedKeys.includes(key)) {
+      return { kind: 'error', error: `policy.fanOut.${name}: unknown key` };
+    }
+  }
+  return { kind: 'present', raw };
+}
+
+/** Read one own property of a tier array through the descriptor, failing closed. */
+function readArrayField(
+  array: readonly unknown[],
+  key: string,
+):
+  | { kind: 'absent' }
+  | { kind: 'accessor' }
+  | { kind: 'unreadable' }
+  | { kind: 'value'; value: unknown } {
+  try {
+    return ownDataRead(array as unknown as Record<string, unknown>, key);
+  } catch {
+    return { kind: 'unreadable' };
+  }
+}
+
+type FanOutTiersRead =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'value'; readonly tiers: readonly (1 | 2)[] }
+  | { readonly kind: 'error'; readonly error: string };
+
+/**
+ * Read one child's `tiers` array: the `length` is read once and at most two
+ * indexes are read; a length outside 1..2 refuses before any index read.
+ */
+function readFanOutTiers(
+  record: Record<string, unknown>,
+  name: 'bestOfN' | 'autoSplit',
+): FanOutTiersRead {
+  const prefix = `policy.fanOut.${name}.tiers`;
+  const unreadable = (): FanOutTiersRead => ({
+    kind: 'error',
+    error: `${prefix}: must be an array of 1 or 2 tiers`,
+  });
+  const read = ownDataReadSafe(record, 'tiers');
+  if (read.kind === 'absent') {
+    return { kind: 'absent' };
+  }
+  if (read.kind !== 'value') {
+    return unreadable();
+  }
+  const raw = read.value;
+  try {
+    if (types.isProxy(raw)) {
+      return unreadable();
+    }
+  } catch {
+    return unreadable();
+  }
+  if (!Array.isArray(raw)) {
+    return unreadable();
+  }
+  const lengthRead = readArrayField(raw, 'length');
+  if (lengthRead.kind !== 'value') {
+    return unreadable();
+  }
+  const length = lengthRead.value;
+  if (typeof length !== 'number' || !Number.isInteger(length) || length < 1 || length > 2) {
+    return unreadable();
+  }
+  const tiers: (1 | 2)[] = [];
+  for (let index = 0; index < length; index += 1) {
+    const element = readArrayField(raw, String(index));
+    if (element.kind === 'absent') {
+      return { kind: 'error', error: `${prefix}[${index}]: must be present (no array hole)` };
+    }
+    if (element.kind !== 'value') {
+      return { kind: 'error', error: `${prefix}[${index}]: must be a plain data property` };
+    }
+    if (element.value !== 1 && element.value !== 2) {
+      return { kind: 'error', error: `${prefix}[${index}]: must be 1 or 2` };
+    }
+    tiers.push(element.value);
+  }
+  if (tiers.length === 2 && tiers[0] === tiers[1]) {
+    return { kind: 'error', error: `${prefix}: tiers must not repeat` };
+  }
+  return { kind: 'value', tiers };
+}
+
+type FanOutBestOfNRead =
+  | { readonly kind: 'error'; readonly error: string }
+  | {
+      readonly kind: 'value';
+      readonly enabled: boolean;
+      readonly n: 2 | 3;
+      readonly tiers: readonly (1 | 2)[];
+      readonly budgetUsd?: number;
+    };
+
+/** Read one `policy.fanOut.bestOfN` child, filling the omitted fields' defaults. */
+function readFanOutBestOfN(record: Record<string, unknown>): FanOutBestOfNRead {
+  const enabledRead = ownDataReadSafe(record, 'enabled');
+  if (enabledRead.kind === 'absent') {
+    return { kind: 'error', error: 'policy.fanOut.bestOfN.enabled: required' };
+  }
+  if (enabledRead.kind !== 'value') {
+    return { kind: 'error', error: 'policy.fanOut.bestOfN.enabled: must be a plain data property' };
+  }
+  if (typeof enabledRead.value !== 'boolean') {
+    return { kind: 'error', error: 'policy.fanOut.bestOfN.enabled: must be a boolean' };
+  }
+  const enabled = enabledRead.value;
+
+  const nRead = ownDataReadSafe(record, 'n');
+  let n: 2 | 3 = 2;
+  if (nRead.kind === 'value') {
+    if (nRead.value !== 2 && nRead.value !== 3) {
+      return { kind: 'error', error: 'policy.fanOut.bestOfN.n: must be an integer 2..3' };
+    }
+    n = nRead.value;
+  } else if (nRead.kind !== 'absent') {
+    return { kind: 'error', error: 'policy.fanOut.bestOfN.n: must be a plain data property' };
+  }
+
+  const tiersRead = readFanOutTiers(record, 'bestOfN');
+  if (tiersRead.kind === 'error') {
+    return { kind: 'error', error: tiersRead.error };
+  }
+  const tiers: readonly (1 | 2)[] = tiersRead.kind === 'value' ? tiersRead.tiers : [1];
+
+  const budgetRead = ownDataReadSafe(record, 'budgetUsd');
+  let budgetUsd: number | undefined;
+  if (budgetRead.kind === 'value') {
+    const value = budgetRead.value;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+      return {
+        kind: 'error',
+        error: 'policy.fanOut.bestOfN.budgetUsd: must be a positive finite number',
+      };
+    }
+    budgetUsd = value;
+  } else if (budgetRead.kind !== 'absent') {
+    return {
+      kind: 'error',
+      error: 'policy.fanOut.bestOfN.budgetUsd: must be a plain data property',
+    };
+  }
+
+  if (enabled && budgetUsd === undefined) {
+    return {
+      kind: 'error',
+      error: 'policy.fanOut.bestOfN.budgetUsd: must be a positive finite number',
+    };
+  }
+  return { kind: 'value', enabled, n, tiers, budgetUsd };
+}
+
+type FanOutAutoSplitRead =
+  | { readonly kind: 'error'; readonly error: string }
+  | {
+      readonly kind: 'value';
+      readonly enabled: boolean;
+      readonly maxSubLanes: 2 | 3;
+      readonly tiers: readonly (1 | 2)[];
+    };
+
+/** Read one `policy.fanOut.autoSplit` child, filling the omitted fields' defaults. */
+function readFanOutAutoSplit(record: Record<string, unknown>): FanOutAutoSplitRead {
+  const enabledRead = ownDataReadSafe(record, 'enabled');
+  if (enabledRead.kind === 'absent') {
+    return { kind: 'error', error: 'policy.fanOut.autoSplit.enabled: required' };
+  }
+  if (enabledRead.kind !== 'value') {
+    return {
+      kind: 'error',
+      error: 'policy.fanOut.autoSplit.enabled: must be a plain data property',
+    };
+  }
+  if (typeof enabledRead.value !== 'boolean') {
+    return { kind: 'error', error: 'policy.fanOut.autoSplit.enabled: must be a boolean' };
+  }
+  const enabled = enabledRead.value;
+
+  const maxRead = ownDataReadSafe(record, 'maxSubLanes');
+  let maxSubLanes: 2 | 3 = 3;
+  if (maxRead.kind === 'value') {
+    if (maxRead.value !== 2 && maxRead.value !== 3) {
+      return {
+        kind: 'error',
+        error: 'policy.fanOut.autoSplit.maxSubLanes: must be an integer 2..3',
+      };
+    }
+    maxSubLanes = maxRead.value;
+  } else if (maxRead.kind !== 'absent') {
+    return {
+      kind: 'error',
+      error: 'policy.fanOut.autoSplit.maxSubLanes: must be a plain data property',
+    };
+  }
+
+  const tiersRead = readFanOutTiers(record, 'autoSplit');
+  if (tiersRead.kind === 'error') {
+    return { kind: 'error', error: tiersRead.error };
+  }
+  const tiers: readonly (1 | 2)[] = tiersRead.kind === 'value' ? tiersRead.tiers : [1, 2];
+
+  return { kind: 'value', enabled, maxSubLanes, tiers };
+}
+
+/**
+ * Read one present `policy.fanOut` block: shape, key bounds, `mode`, both
+ * children, and the mode/child cross-rules. Every refusal names the field and
+ * never echoes a value; nothing throws and nothing resolves enabled unless a
+ * child's `enabled` was the boolean `true` and every check passed.
+ */
+export function readFanOutBlock(value: unknown): FanOutPolicyRead {
+  if (!isPlainRecordSafe(value)) {
+    return { ok: false, errors: ['policy.fanOut: must be a plain object'] };
+  }
+  const names = readFanOutNames(value);
+  if (!names.ok) {
+    return {
+      ok: false,
+      errors: [
+        names.tooMany ? 'policy.fanOut: too many keys' : 'policy.fanOut: must be a plain object',
+      ],
+    };
+  }
+  for (const key of names.names) {
+    if (!FAN_OUT_KEYS.includes(key)) {
+      return { ok: false, errors: ['policy.fanOut: unknown key'] };
+    }
+  }
+  const modeRead = ownDataReadSafe(value, 'mode');
+  if (modeRead.kind === 'absent') {
+    return { ok: false, errors: ['policy.fanOut.mode: required'] };
+  }
+  if (modeRead.kind !== 'value') {
+    return { ok: false, errors: ['policy.fanOut.mode: must be a plain data property'] };
+  }
+  if (modeRead.value !== 'off' && modeRead.value !== 'on') {
+    return { ok: false, errors: ['policy.fanOut.mode: must be one of off, on'] };
+  }
+  const mode: 'off' | 'on' = modeRead.value;
+
+  const errors: string[] = [];
+  let bestOfN:
+    | { enabled: boolean; n: 2 | 3; tiers: readonly (1 | 2)[]; budgetUsd?: number }
+    | undefined;
+  const bestOfNChild = readFanOutChild(value, 'bestOfN', FAN_OUT_BEST_OF_N_KEYS);
+  if (bestOfNChild.kind === 'error') {
+    errors.push(bestOfNChild.error);
+  } else if (bestOfNChild.kind === 'present') {
+    const read = readFanOutBestOfN(bestOfNChild.raw);
+    if (read.kind === 'error') {
+      errors.push(read.error);
+    } else {
+      bestOfN = {
+        enabled: read.enabled,
+        n: read.n,
+        tiers: read.tiers,
+        ...(read.budgetUsd !== undefined ? { budgetUsd: read.budgetUsd } : {}),
+      };
+    }
+  }
+  let autoSplit: { enabled: boolean; maxSubLanes: 2 | 3; tiers: readonly (1 | 2)[] } | undefined;
+  const autoSplitChild = readFanOutChild(value, 'autoSplit', FAN_OUT_AUTO_SPLIT_KEYS);
+  if (autoSplitChild.kind === 'error') {
+    errors.push(autoSplitChild.error);
+  } else if (autoSplitChild.kind === 'present') {
+    const read = readFanOutAutoSplit(autoSplitChild.raw);
+    if (read.kind === 'error') {
+      errors.push(read.error);
+    } else {
+      autoSplit = { enabled: read.enabled, maxSubLanes: read.maxSubLanes, tiers: read.tiers };
+    }
+  }
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+  const bestOfNEnabled = bestOfN?.enabled ?? false;
+  const autoSplitEnabled = autoSplit?.enabled ?? false;
+  if (bestOfNEnabled && autoSplitEnabled) {
+    return {
+      ok: false,
+      errors: ['policy.fanOut: best-of-n and auto-split cannot both be enabled'],
+    };
+  }
+  if (mode === 'off' && bestOfNEnabled) {
+    return { ok: false, errors: ['policy.fanOut.bestOfN.enabled: allowed only when mode is on'] };
+  }
+  if (mode === 'off' && autoSplitEnabled) {
+    return {
+      ok: false,
+      errors: ['policy.fanOut.autoSplit.enabled: allowed only when mode is on'],
+    };
+  }
+  return {
+    ok: true,
+    policy: freezeFanOutPolicy(
+      mode,
+      bestOfN ?? { enabled: false, n: 2, tiers: [1] },
+      autoSplit ?? { enabled: false, maxSubLanes: 3, tiers: [1, 2] },
+    ),
+  };
+}
+
+/**
+ * The effective fan-out policy: the present block through `readFanOutBlock`,
+ * or the off default when `policy` is absent or carries no own data
+ * `fanOut`. Never throws; an unreadable `policy` is a refusal, not a crash.
+ */
+export function resolveFanOutPolicy(policy: PolicySection | undefined): FanOutPolicyRead {
+  if (policy === undefined) {
+    return { ok: true, policy: defaultFanOutPolicy() };
+  }
+  if (!isPlainRecordSafe(policy)) {
+    return { ok: false, errors: ['policy: must be a plain object'] };
+  }
+  const read = ownDataReadSafe(policy as unknown as Record<string, unknown>, 'fanOut');
+  if (read.kind === 'absent') {
+    return { ok: true, policy: defaultFanOutPolicy() };
+  }
+  if (read.kind !== 'value') {
+    return { ok: false, errors: ['policy.fanOut: must be a plain data property'] };
+  }
+  return readFanOutBlock(read.value);
+}
+
+/**
+ * The `policy.fanOut` part of `validateSeatPolicy`: absent adds no error; an
+ * accessor or unreadable read is refused; a present block contributes
+ * `readFanOutBlock`'s errors.
+ */
+function fanOutPolicyErrors(policy: PolicySection | undefined): readonly string[] {
+  if (policy === undefined) {
+    return [];
+  }
+  const read = ownDataReadSafe(policy as unknown as Record<string, unknown>, 'fanOut');
+  if (read.kind === 'absent') {
+    return [];
+  }
+  if (read.kind !== 'value') {
+    return ['policy.fanOut: must be a plain data property'];
+  }
+  const blockRead = readFanOutBlock(read.value);
+  return blockRead.ok ? [] : blockRead.errors;
 }
 
 /**
