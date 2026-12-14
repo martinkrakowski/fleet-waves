@@ -70,6 +70,7 @@ import {
   CancelPreparedAttemptUseCase,
   CollectAttemptArtifactsUseCase,
   DispatchAttemptUseCase,
+  freeSeatBarResolver,
   ExecuteAuthorizedForgeActionUseCase,
   InspectAttemptUseCase,
   InspectWorkOrderUseCase,
@@ -664,7 +665,12 @@ export function createConfiguredWorkComposition(
       };
 
   const guardedPrepareFixAttempt = withPendingFixLimit(
-    new PrepareFixAttemptUseCase({ attemptRepo, runRepo: laneRunRepo, runJournal: laneRunJournal }),
+    new PrepareFixAttemptUseCase({
+      attemptRepo,
+      runRepo: laneRunRepo,
+      runJournal: laneRunJournal,
+      freeSeatBar: freeSeatBarResolver({ workOrderRepo, profileRead, seatCatalog }),
+    }),
     attemptRepo,
   );
   const executeAuthorizedForgeAction = new ExecuteAuthorizedForgeActionUseCase({
@@ -776,6 +782,7 @@ export function createConfiguredWorkComposition(
       executionJournal: readOnlyExecutionJournal,
       hosts: seatHosts,
       laneRunJournal,
+      profileRead,
       seatsPolicy,
       seatCostClasses,
       sameModelFamily: (left, right) =>
@@ -792,6 +799,7 @@ export function createConfiguredWorkComposition(
       seatObservationRepo: readOnlySeatObservationRepo,
       executionJournal: readOnlyExecutionJournal,
       laneRunJournal,
+      profileRead,
       seatsPolicy,
       isProxy: types.isProxy,
       nowIso: () => new Date().toISOString(),
@@ -816,6 +824,7 @@ export function createConfiguredWorkComposition(
       artifactPort,
       computeDigest: sha256HexDigest,
       allowedSeats,
+      profileRead,
       runRepo: laneRunRepo,
       runJournal: laneRunJournal,
       // G1: a reservation held on a second lane-runner host dispatches

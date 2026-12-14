@@ -2,6 +2,7 @@ export * from './doctor/types.js';
 export * from './doctor/probes.js';
 export * from './doctor/probes-node.js';
 export * from './doctor/run-doctor.js';
+export * from './doctor/free-seat-projects.js';
 export * from './doctor/gh-binary.js';
 export * from './doctor/probes-hostd.js';
 export * from './doctor/runner-registry.js';

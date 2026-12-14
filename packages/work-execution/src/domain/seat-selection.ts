@@ -33,6 +33,13 @@ export type SeatSelectionResult =
   | { readonly ok: true; readonly role: SeatPlanRole; readonly seatIndex: number; readonly seat: SeatPlanSeat }
   | { readonly ok: false; readonly reason: string };
 
+/**
+ * The fixed reason a selection answers when every candidate seat is a free seat and the project does
+ * not allow free seats (the project profile's `allowFreeSeats` is not true). A free seat is a catalogue
+ * seat with `costClass: "free"`; free seats see public repositories only.
+ */
+export const FREE_SEATS_NOT_ALLOWED_REASON = 'free-seats-not-allowed-for-project';
+
 export type SeatUnavailableReason = 'unhealthy' | 'cooling' | 'cooling-observed' | 'busy';
 
 export interface SeatUnavailability {
@@ -119,7 +126,11 @@ function implementerSeatBlock(
   unavailable: ReadonlyMap<string, SeatUnavailability>,
   refusedModels: ReadonlyMap<string, StopReasonValue>,
   seenReasons: ReadonlySet<StopReasonValue>,
+  ineligible: ReadonlySet<string>,
 ): string | null {
+  if (ineligible.has(seat.id)) {
+    return seat.id + ': ' + FREE_SEATS_NOT_ALLOWED_REASON;
+  }
   if (unhealthy.has(seat.id)) {
     return seat.id + ': unhealthy';
   }
@@ -150,12 +161,19 @@ export function selectSeat(input: {
   readonly unhealthySeatIds?: readonly string[];
   readonly unavailable?: ReadonlyMap<string, SeatUnavailability>;
   readonly rotationStart?: number;
+  /**
+   * Seat ids that may never be selected for this lane: the catalogue's free seats when the project
+   * does not allow them. Skipped exactly as an unhealthy seat is, in first-pass rotation and in
+   * the fix and first-pass cursor walks alike.
+   */
+  readonly ineligibleSeatIds?: readonly string[];
 }): SeatSelectionResult {
   const seats = input.plan.getSeats(input.role);
   if (seats.length === 0) {
     return { ok: false, reason: 'Seat plan has no ' + input.role + ' seats' };
   }
   const unhealthy = new Set(input.unhealthySeatIds ?? []);
+  const ineligible = new Set(input.ineligibleSeatIds ?? []);
   const unavailable = input.unavailable ?? new Map<string, SeatUnavailability>();
   const refusedModels = new Map<string, StopReasonValue>();
   const seenReasons = new Set<StopReasonValue>();
@@ -178,7 +196,7 @@ export function selectSeat(input: {
   }
   if (isSafeRotationStart(input.rotationStart) && lastIndex === -1) {
     const eligible = eligibleSeatsForRotation(seats, (seat) =>
-      isImplementerSeatBlocked(seat, unhealthy, refusedModels, unavailable),
+      isImplementerSeatBlocked(seat, unhealthy, refusedModels, unavailable, ineligible),
     );
     if (eligible.length > 0) {
       const chosen = eligible[input.rotationStart % eligible.length];
@@ -190,11 +208,15 @@ export function selectSeat(input: {
   for (let step = 0; step < seats.length; step += 1) {
     const seatIndex = (start + step) % seats.length;
     const seat = seats[seatIndex];
-    const block = implementerSeatBlock(seat, unhealthy, unavailable, refusedModels, seenReasons);
+    const block = implementerSeatBlock(seat, unhealthy, unavailable, refusedModels, seenReasons, ineligible);
     if (block === null) {
       return { ok: true, role: input.role, seatIndex, seat };
     }
     blocks.push(block);
+  }
+  // Every seat is a free seat this project may not use: a fixed reason, never the seats' text.
+  if (seats.every((seat) => ineligible.has(seat.id))) {
+    return { ok: false, reason: FREE_SEATS_NOT_ALLOWED_REASON };
   }
   return {
     ok: false,
@@ -493,8 +515,14 @@ function isImplementerSeatBlocked(
   unhealthy: ReadonlySet<string>,
   refusedModels: ReadonlyMap<string, StopReasonValue>,
   unavailable: ReadonlyMap<string, SeatUnavailability>,
+  ineligible: ReadonlySet<string>,
 ): boolean {
-  return unhealthy.has(seat.id) || refusedModels.has(seat.model.trim()) || unavailable.has(seat.id);
+  return (
+    ineligible.has(seat.id) ||
+    unhealthy.has(seat.id) ||
+    refusedModels.has(seat.model.trim()) ||
+    unavailable.has(seat.id)
+  );
 }
 
 function isReviewSeatBlocked(
@@ -727,6 +755,8 @@ export interface SeatCatalogSeat {
   readonly variant?: string;
   readonly agent?: string;
   readonly health?: string;
+  /** `free`, `plan-quota` or `paid` when the installation declares it; absent for a seat mapped from a v1 file. */
+  readonly costClass?: string;
 }
 
 /** One step of a chain: the seat it names and the installation triggers that open it. */
@@ -823,6 +853,7 @@ function catalogSeatOf(
   const variant = rawSeat['variant'];
   const agent = rawSeat['agent'];
   const health = rawSeat['health'];
+  const costClass = rawSeat['costClass'];
   if (variant !== undefined && typeof variant !== 'string') {
     return { ok: false, reason: where + ' carries a variant that is not a string' };
   }
@@ -831,6 +862,9 @@ function catalogSeatOf(
   }
   if (health !== undefined && !isDeclaredSeatHealth(health)) {
     return { ok: false, reason: where + ' carries a health that is not a declared seat health' };
+  }
+  if (costClass !== undefined && typeof costClass !== 'string') {
+    return { ok: false, reason: where + ' carries a costClass that is not a string' };
   }
   return {
     ok: true,
@@ -841,6 +875,7 @@ function catalogSeatOf(
       ...(variant !== undefined ? { variant } : {}),
       ...(agent !== undefined ? { agent } : {}),
       ...(health !== undefined ? { health } : {}),
+      ...(costClass !== undefined ? { costClass } : {}),
     },
   };
 }
@@ -1093,6 +1128,51 @@ export function unhealthySeatIdsFromCatalog(catalog: unknown): string[] {
     }
     const ids = parsed.seats.filter((seat) => seat.health === 'unhealthy').map((seat) => seat.id);
     return ids;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * CB17: true when every implementer (first-pass and fix) seat of a plan is the catalogue's own seat:
+ * same id, same model and, when the plan names one, the same tool. Against a catalogue that declares seats, a seat it does not
+ * declare carries no cost class the plan can be trusted on, so a plan naming one fails the check.
+ */
+export function seatPlanNamesCatalogueSeats(plan: SeatPlan, catalog: SeatCatalog | null): boolean {
+  const catalogSeats = catalog?.seats ?? [];
+  // A catalogue that declares no seat declares no cost class either: there is nothing to match against.
+  if (catalogSeats.length === 0) {
+    return true;
+  }
+  for (const role of ['first-pass', 'fix'] as const) {
+    for (const planSeat of plan.getSeats(role)) {
+      const declared = catalogSeats.find((candidate) => candidate.id === planSeat.id);
+      if (
+        declared === undefined ||
+        declared.model !== planSeat.model ||
+        (planSeat.tool !== undefined && declared.tool !== planSeat.tool)
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Seat ids of the catalogue that are free (`costClass: "free"`), in file order. A seat with no
+ * declared cost class (mapped from a v1 file) is not free: only a declared free seat is ruled out.
+ */
+export function freeSeatIdsFromCatalog(catalog: unknown): string[] {
+  if (!isPlainObject(catalog)) {
+    return [];
+  }
+  try {
+    const parsed = catalogSeatsOf(catalog);
+    if (!parsed.ok) {
+      return [];
+    }
+    return parsed.seats.filter((seat) => seat.costClass === 'free').map((seat) => seat.id);
   } catch {
     return [];
   }

@@ -630,6 +630,7 @@ function seatAdvanceDetail(
   ctx: AdvanceStepContext,
   failed: AttemptRecord,
   storedStopReason: unknown,
+  freeSeatBar: readonly string[],
 ): string | null {
   const selection = failed.seatSelection ?? null;
   const role: SeatPlanRole | null = selection?.role ?? null;
@@ -664,6 +665,7 @@ function seatAdvanceDetail(
     : null;
   const reviewerModels = plan.getSeats('review').map((seat) => seat.model);
   const chosen = pickNextSeat(plan, role, selection.seatIndex, outcome, (seat) =>
+    freeSeatBar.includes(seat.id) ||
     (refusedModel !== null && seat.model.trim() === refusedModel) ||
     reviewerModels.some((model) => sameFamily(seat.model, model)),
   );
@@ -938,7 +940,7 @@ async function dispatchPastEndpointGate(
   // failure's one move (the next seat, or that no seat is allowed) is
   // recorded on THIS key's final result, so replay of the spent key cannot
   // select or record a second move.
-  const advanceDetail = refusedAdvanceDetailOf(ctx, latest, stored, reasonCode);
+  const advanceDetail = await refusedAdvanceDetailOf(ctx, latest, stored, reasonCode, record.workOrderId);
   const resultRefusal = await appendRunResult(
     ctx, request, decision.key, 'refused', reasonCode,
     advanceDetail ?? dispatchRefusalDetail(dispatched.reason),
@@ -1479,14 +1481,16 @@ export async function dirtyHandoverRequested(
  * on THIS key's final result, so replay of the spent key cannot select or
  * record a second move. Any other refusal carries no advance detail.
  */
-function refusedAdvanceDetailOf(
+async function refusedAdvanceDetailOf(
   ctx: AdvanceStepContext,
   latest: AttemptRecord,
   stored: AttemptRecord | null,
   reasonCode: 'runner-refused' | 'dispatch-refused',
-): string | null {
+  workOrderId: string,
+): Promise<string | null> {
   if (reasonCode === 'runner-refused') {
-    return seatAdvanceDetail(ctx, latest, stored?.stopReason);
+    const freeSeatBar = ctx.deps.freeSeatBar === undefined ? [] : await ctx.deps.freeSeatBar(workOrderId);
+    return seatAdvanceDetail(ctx, latest, stored?.stopReason, freeSeatBar);
   }
   return null;
 }

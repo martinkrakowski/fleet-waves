@@ -57,6 +57,7 @@ import {
   selectReviewSeat,
   selectSeat,
   unhealthySeatIdsFromCatalog,
+  freeSeatIdsFromCatalog,
   type SameModelFamily,
   type SeatCatalog,
   type SeatHistoryEntry,
@@ -70,6 +71,8 @@ import { laneRunReviewSeatAvailability, laneRunReviewSeatUsage, laneRunReviewFac
 import { parseLaneRunKey } from '../../domain/lane-run-keys.js';
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import type { LaneRunSeatFact } from '../../domain/lane-run-decider.js';
+import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
+import { freeSeatsBarredFor } from './free-seat-eligibility.js';
 import type { SeatCatalogPort } from '../ports/out/SeatCatalogPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
@@ -175,6 +178,11 @@ export interface GatherSeatSelectionDependencies {
   readonly attentionPort?: { readonly raise: (request: SeatSelectionAttentionRequest) => Promise<unknown> };
   /** The installation's `policy.seats`; absent fields default. */
   readonly seatsPolicy?: unknown;
+  /**
+   * The project's profile, for its `allowFreeSeats`. Absent bars every free seat of the catalogue
+   * for the implementer roles (fail closed); review roles are unaffected.
+   */
+  readonly profileRead?: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
   /** The owner's cost class per seat id, from the installation's seats (§3.5.8). */
   readonly seatCostClasses?: ReadonlyMap<string, SeatCostClass>;
   /** Fresh clock, read only when the request carries no `nowIso`. */
@@ -198,6 +206,8 @@ export interface SeatSelectionFacts {
   readonly planSource: 'lane-attempt' | 'catalog';
   readonly catalog: SeatCatalog | null;
   readonly unhealthySeatIds: readonly string[];
+  /** Free seats this project may not use (implementer roles only; empty for review). */
+  readonly ineligibleSeatIds: readonly string[];
   readonly policy: SeatRotationPolicy;
   /** The lane's earlier attempts, oldest first, records without a plan included. */
   readonly attempts: readonly AttemptRecord[];
@@ -322,11 +332,13 @@ export function selectImplementerSeatFromLane(input: {
   readonly attemptRecords: readonly (AttemptRecord | null)[];
   readonly entries: readonly LaneRunJournalEntryRecord[];
   readonly runId: string;
+  readonly ineligibleSeatIds?: readonly string[];
 }): ReturnType<typeof selectSeat> {
   return selectSeat({
     plan: input.plan,
     role: input.role,
     history: laneSeatHistoryOf(input.attemptRecords, input.entries, input.runId),
+    ...(input.ineligibleSeatIds !== undefined ? { ineligibleSeatIds: input.ineligibleSeatIds } : {}),
   });
 }
 
@@ -562,6 +574,18 @@ export async function gatherSeatSelectionFacts(
   }
   const catalog = catalogRead.catalog;
   const unhealthySeatIds = unhealthySeatIdsFromCatalog(catalog);
+  let ineligibleSeatIds: readonly string[] = [];
+  if (request.role !== 'review') {
+    const bar = await freeSeatsBarredFor({
+      profileRead: deps.profileRead,
+      projectId: request.projectId,
+      freeSeatIds: freeSeatIdsFromCatalog(catalog),
+    });
+    if (!bar.ok) {
+      return { outcome: 'refused', reason: 'project-profile-unreadable' };
+    }
+    ineligibleSeatIds = bar.ineligibleSeatIds;
+  }
 
   // The lane's attempts (the work order's) and the installation's attempts
   // (cooling and the corruption scan) are separate reads.
@@ -859,6 +883,7 @@ export async function gatherSeatSelectionFacts(
       planSource,
       catalog,
       unhealthySeatIds,
+      ineligibleSeatIds,
       policy,
       attempts: laneAttempts,
       latestAttempt,
