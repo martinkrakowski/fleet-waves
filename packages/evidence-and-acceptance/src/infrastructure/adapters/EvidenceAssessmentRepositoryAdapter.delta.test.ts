@@ -1,0 +1,402 @@
+import { promises as fs } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { EvidenceAssessmentRecord } from '../../domain/evidence-records.js';
+import { EvidenceAssessmentRevisionConflictError } from '../../application/ports/out/EvidenceAssessmentRepositoryPort.out-port.js';
+import {
+  ASSESSMENT_DELTA_CLEANUP_FAILED,
+  ASSESSMENT_DELTA_COMPACTION_FAILED,
+  AssessmentDeltaFullError,
+  EvidenceAssessmentRepositoryAdapter,
+} from './EvidenceAssessmentRepositoryAdapter.adapter.js';
+import { StateFileUnreadableReadOnlyError } from './file-store.js';
+import { KEYED_DELTA_COMPACT_BYTES, keyedDeltaExists, keyedDeltaPath } from './keyed-delta.js';
+import { EVIDENCE_AND_ACCEPTANCE_STATE_FILES } from './state-files.js';
+
+function record(id: string, revision: number, head = `head-${id}`): EvidenceAssessmentRecord {
+  return {
+    id,
+    projectId: 'proj-1',
+    attemptId: `att-${id}`,
+    candidateHeadSha: head,
+    policyRevision: 'pol-1',
+    implementerModel: 'provider-b/model-implementer',
+    requiredChecks: ['test'],
+    state: 'pending',
+    verificationReceipts: [],
+    reviewReceipts: [],
+    findingDispositions: [],
+    acceptanceReceiptId: null,
+    blockers: [],
+    revision,
+    updatedAtIso: `2026-12-13T10:00:${String(revision).padStart(2, '0')}.000Z`,
+  };
+}
+
+describe('EvidenceAssessmentRepositoryAdapter delta appends', () => {
+  let dir: string;
+  let snapshot: string;
+  let delta: string;
+
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-assess-delta-'));
+    snapshot = path.join(dir, 'assessments.json');
+    delta = keyedDeltaPath(snapshot);
+  });
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  const on = (): EvidenceAssessmentRepositoryAdapter =>
+    new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, deltaAppend: true });
+  const off = (): EvidenceAssessmentRepositoryAdapter =>
+    new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, deltaAppend: false });
+
+  async function seed(count: number): Promise<void> {
+    const writer = off();
+    for (let i = 0; i < count; i += 1) {
+      await writer.saveAssessment(record(`a-${i}`, 1));
+    }
+  }
+
+  it('appends one line per save and leaves the snapshot file untouched', async () => {
+    await seed(20);
+    const before = await fs.stat(snapshot);
+    const bytesBefore = await fs.readFile(snapshot);
+    const adapter = on();
+    await adapter.saveAssessment(record('a-5', 2));
+    const sizeAfterOne = (await fs.stat(delta)).size;
+    await adapter.saveAssessment(record('a-new', 1));
+    const after = await fs.stat(snapshot);
+    expect(after.ino).toBe(before.ino);
+    expect(after.mtimeMs).toBe(before.mtimeMs);
+    expect(await fs.readFile(snapshot)).toEqual(bytesBefore);
+    const lines = (await fs.readFile(delta, 'utf8')).trimEnd().split('\n');
+    expect(lines).toHaveLength(3); // header + two records
+    expect((await fs.stat(delta)).size).toBeGreaterThan(sizeAfterOne);
+    expect((await adapter.findAssessmentById('a-5'))?.revision).toBe(2);
+    expect((await adapter.findAssessmentById('a-new'))?.revision).toBe(1);
+    expect((await adapter.findAssessmentByHead('head-a-7'))?.id).toBe('a-7');
+  });
+
+  it('keeps the revision guard across snapshot and delta', async () => {
+    await seed(3);
+    const adapter = on();
+    await adapter.saveAssessment(record('a-1', 2));
+    await expect(adapter.saveAssessment(record('a-1', 2))).rejects.toBeInstanceOf(EvidenceAssessmentRevisionConflictError);
+    await expect(adapter.saveAssessment(record('a-0', 1))).rejects.toBeInstanceOf(EvidenceAssessmentRevisionConflictError);
+  });
+
+  it('a fresh process (cold adapter) sees the same merged view', async () => {
+    await seed(5);
+    await on().saveAssessment(record('a-2', 3));
+    const cold = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true });
+    expect((await cold.findAssessmentById('a-2'))?.revision).toBe(3);
+  });
+
+  it('compacting folds to exactly what the old writer would have produced', async () => {
+    await seed(4);
+    const adapter = on();
+    await adapter.saveAssessment(record('a-1', 2));
+    await adapter.saveAssessment(record('a-9', 1));
+    await adapter.saveAssessment(record('a-1', 3));
+    const result = await adapter.compactDelta();
+    expect(result).toEqual({ outcome: 'compacted', folded: 3 });
+    await expect(fs.stat(delta)).rejects.toThrow();
+    const folded = await fs.readFile(snapshot, 'utf8');
+
+    await fs.rm(snapshot);
+    const reference = off();
+    for (let i = 0; i < 4; i += 1) {
+      await reference.saveAssessment(record(`a-${i}`, 1));
+    }
+    await reference.saveAssessment(record('a-1', 2));
+    await reference.saveAssessment(record('a-9', 1));
+    await reference.saveAssessment(record('a-1', 3));
+    expect(await fs.readFile(snapshot, 'utf8')).toBe(folded);
+    expect(await adapter.compactDelta()).toEqual({ outcome: 'none', folded: 0 });
+  });
+
+  it('compacts by itself past the record threshold and keeps every record', async () => {
+    const adapter = on();
+    for (let i = 0; i < 600; i += 1) {
+      await adapter.saveAssessment(record(`k-${i % 40}`, Math.floor(i / 40) + 1));
+    }
+    const view = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true });
+    for (let k = 0; k < 40; k += 1) {
+      expect((await view.findAssessmentById(`k-${k}`))?.revision).toBe(15);
+    }
+    const lines = (await fs.readFile(delta, 'utf8').catch(() => '')).split('\n').filter((l) => l !== '');
+    expect(lines.length).toBeLessThan(512 + 1);
+  }, 60_000);
+
+  it('a torn final line is ignored and the next save cuts it away', async () => {
+    await seed(2);
+    const adapter = on();
+    await adapter.saveAssessment(record('a-0', 2));
+    await fs.appendFile(delta, '{"id":"a-1","revis');
+    const reader = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true });
+    expect((await reader.findAssessmentById('a-0'))?.revision).toBe(2);
+    expect((await reader.findAssessmentById('a-1'))?.revision).toBe(1);
+    await adapter.saveAssessment(record('a-1', 2));
+    const text = await fs.readFile(delta, 'utf8');
+    expect(text.endsWith('\n')).toBe(true);
+    expect(text).not.toContain('"revis{');
+    expect((await reader.findAssessmentById('a-1'))?.revision).toBe(2);
+  });
+
+  it('garbage inside the delta is unreadable for a read-only reader, and nothing is written', async () => {
+    await seed(2);
+    await on().saveAssessment(record('a-0', 2));
+    const original = await fs.readFile(delta, 'utf8');
+    const lines = original.split('\n');
+    lines.splice(1, 0, 'not json');
+    await fs.writeFile(delta, lines.join('\n'));
+    const reader = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true });
+    await expect(reader.findAssessmentById('a-0')).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    expect(await fs.readFile(delta, 'utf8')).toBe(lines.join('\n'));
+  });
+
+  it('a crash between the compaction rename and the unlink leaves a consumed delta that is ignored then removed', async () => {
+    await seed(3);
+    const adapter = on();
+    await adapter.saveAssessment(record('a-1', 2));
+    const savedDelta = await fs.readFile(delta);
+    await adapter.compactDelta();
+    await fs.writeFile(delta, savedDelta); // the unlink never happened
+    const reader = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true });
+    expect((await reader.findAssessmentById('a-1'))?.revision).toBe(2);
+    await on().saveAssessment(record('a-2', 2));
+    const after = (await fs.readFile(delta, 'utf8')).trimEnd().split('\n');
+    expect(after).toHaveLength(2); // a fresh delta: header + one record
+    expect((await reader.findAssessmentById('a-1'))?.revision).toBe(2);
+    expect((await reader.findAssessmentById('a-2'))?.revision).toBe(2);
+  });
+
+  it('refuses (changes nothing) when an older writer rewrote the snapshot under a live delta', async () => {
+    await seed(3);
+    await on().saveAssessment(record('a-1', 5));
+    const deltaBytes = await fs.readFile(delta);
+    // Older build: reads only the snapshot, saves a record, rewrites the whole array.
+    const old = JSON.parse(await fs.readFile(snapshot, 'utf8')) as EvidenceAssessmentRecord[];
+    old[0] = record('a-0', 2);
+    await fs.writeFile(`${snapshot}.tmp`, JSON.stringify(old, null, 2));
+    await fs.rename(`${snapshot}.tmp`, snapshot);
+    const snapshotBytes = await fs.readFile(snapshot);
+    await expect(on().saveAssessment(record('a-2', 2))).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    await expect(
+      new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true }).findAssessmentById('a-1'),
+    ).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    expect(await fs.readFile(delta)).toEqual(deltaBytes);
+    expect(await fs.readFile(snapshot)).toEqual(snapshotBytes);
+  });
+
+  it('refuses a symlinked delta', async () => {
+    await seed(1);
+    await fs.writeFile(path.join(dir, 'elsewhere'), '');
+    await fs.symlink(path.join(dir, 'elsewhere'), delta);
+    await expect(
+      new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true }).findAssessmentById('a-0'),
+    ).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+  });
+
+  it('a save with appends off folds a pending delta into the snapshot', async () => {
+    await seed(2);
+    await on().saveAssessment(record('a-0', 2));
+    await off().saveAssessment(record('a-1', 2));
+    await expect(fs.stat(delta)).rejects.toThrow();
+    const reader = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true });
+    expect((await reader.findAssessmentById('a-0'))?.revision).toBe(2);
+    expect((await reader.findAssessmentById('a-1'))?.revision).toBe(2);
+  });
+
+  it('withDeltaFolded folds first and runs the work, never running it when the fold fails', async () => {
+    await seed(2);
+    const adapter = on();
+    await adapter.saveAssessment(record('a-0', 2));
+    const ran: string[] = [];
+    const ok = await adapter.withDeltaFolded(async () => {
+      ran.push('work');
+      await expect(fs.stat(delta)).rejects.toThrow();
+      return 7;
+    });
+    expect(ok).toEqual({ ok: true, value: 7 });
+
+    await adapter.saveAssessment(record('a-0', 3));
+    const lines = (await fs.readFile(delta, 'utf8')).split('\n');
+    lines.splice(1, 0, 'not json');
+    await fs.writeFile(delta, lines.join('\n'));
+    const refused = await adapter.withDeltaFolded(async () => {
+      ran.push('must-not-run');
+      return 1;
+    });
+    expect(refused).toEqual({ ok: false });
+    expect(ran).toEqual(['work']);
+  });
+
+  it('a delta-appending adapter serves repeat reads from its retained snapshot', async () => {
+    await seed(50);
+    const adapter = on();
+    await adapter.saveAssessment(record('a-3', 2));
+    const original = await fs.readFile(snapshot);
+    expect((await adapter.findAssessmentById('a-3'))?.revision).toBe(2);
+    expect(await fs.readFile(snapshot)).toEqual(original);
+  });
+
+  it('state restore refuses while a delta is pending', async () => {
+    await seed(2);
+    await on().saveAssessment(record('a-0', 2));
+    const descriptor = EVIDENCE_AND_ACCEPTANCE_STATE_FILES[0] as (typeof EVIDENCE_AND_ACCEPTANCE_STATE_FILES)[number];
+    await fs.writeFile(snapshot, '{ broken');
+    const candidate = Buffer.from(JSON.stringify([record('a-0', 1)]));
+    const current = await fs.readFile(snapshot);
+    const { createHash } = await import('node:crypto');
+    const outcome = await descriptor.restore({
+      stateDir: dir,
+      candidate,
+      expectedCurrentSha256: createHash('sha256').update(current).digest('hex'),
+    } as never);
+    expect(outcome).toMatchObject({ status: 'refused' });
+    expect(JSON.stringify(outcome)).toContain('pending delta');
+    expect(await fs.readFile(snapshot)).toEqual(current);
+  });
+
+  it('keyedDeltaExists treats only ENOENT as absent', async () => {
+    await expect(keyedDeltaExists(snapshot)).resolves.toBe(false);
+    await fs.writeFile(delta, '');
+    await expect(keyedDeltaExists(snapshot)).resolves.toBe(true);
+    // A path below a regular file is ENOTDIR, not "absent".
+    await expect(keyedDeltaExists(path.join(delta, 'child'))).rejects.toMatchObject({ code: 'ENOTDIR' });
+  });
+
+  it('an unreadable delta location is never taken for an absent delta (compaction, release hold, restore)', async () => {
+    await seed(2);
+    await on().saveAssessment(record('a-0', 2));
+    const eio = Object.assign(new Error('EIO'), { code: 'EIO' });
+    const real = fs.lstat.bind(fs);
+    vi.spyOn(fs, 'lstat').mockImplementation(((p: string, ...rest: unknown[]) =>
+      String(p).endsWith('.delta') ? Promise.reject(eio) : (real as (...a: unknown[]) => unknown)(p, ...rest)) as never);
+    await expect(on().compactDelta()).rejects.toMatchObject({ code: 'EIO' });
+    const held = await on().withDeltaFolded(async () => 'must-not-run');
+    expect(held).toEqual({ ok: false });
+    const descriptor = EVIDENCE_AND_ACCEPTANCE_STATE_FILES[0] as (typeof EVIDENCE_AND_ACCEPTANCE_STATE_FILES)[number];
+    await fs.writeFile(snapshot, '{ broken');
+    const current = await fs.readFile(snapshot);
+    const { createHash } = await import('node:crypto');
+    const outcome = await descriptor.restore({
+      stateDir: dir,
+      candidate: Buffer.from(JSON.stringify([record('a-0', 1)])),
+      expectedCurrentSha256: createHash('sha256').update(current).digest('hex'),
+    } as never);
+    expect(outcome).toMatchObject({ status: 'refused' });
+    expect(await fs.readFile(snapshot)).toEqual(current);
+    const check = await descriptor.check(dir);
+    expect(check.result.status).toBe('unreadable');
+  });
+
+  it('compacts on the real bytes appended, so large records never push the delta past its read cap', async () => {
+    await seed(1);
+    const adapter = on();
+    const big = (revision: number): EvidenceAssessmentRecord => ({ ...record('a-0', revision), blockers: ['x'.repeat(900_000)] });
+    let largest = 0;
+    for (let revision = 2; revision <= 14; revision += 1) {
+      await adapter.saveAssessment(big(revision));
+      largest = Math.max(largest, await fs.stat(delta).then((st) => st.size, () => 0));
+    }
+    // Far fewer than 512 records, yet compacted: bounded by bytes (threshold plus at most one line).
+    expect(largest).toBeLessThan(KEYED_DELTA_COMPACT_BYTES + 1024 * 1024 + 4096);
+    const reader = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true });
+    expect((await reader.findAssessmentById('a-0'))?.revision).toBe(14);
+  });
+
+  it('an older build that rewrote the snapshot with different content at the same revision is a mismatch, and the delta is kept', async () => {
+    await seed(2);
+    await on().saveAssessment({ ...record('a-0', 2), blockers: ['from the delta'] });
+    const deltaBytes = await fs.readFile(delta);
+    // Older build: never saw the delta, saved its own a-0 at revision 2 with other content.
+    const old = JSON.parse(await fs.readFile(snapshot, 'utf8')) as EvidenceAssessmentRecord[];
+    old[0] = { ...record('a-0', 2), blockers: ['from the older build'] };
+    await fs.writeFile(`${snapshot}.tmp`, JSON.stringify(old, null, 2));
+    await fs.rename(`${snapshot}.tmp`, snapshot);
+    const reader = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true });
+    await expect(reader.findAssessmentById('a-0')).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    await expect(on().saveAssessment(record('a-1', 2))).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    await expect(on().compactDelta()).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    expect(await fs.readFile(delta)).toEqual(deltaBytes);
+  });
+
+  it('refuses the save with a fixed reason when the delta is full and cannot be folded, and never grows past the cap', async () => {
+    await seed(1);
+    const snap = await fs.stat(snapshot);
+    const header = JSON.stringify({ deltaVersion: 1, base: { ino: snap.ino, size: snap.size, mtimeMs: snap.mtimeMs } });
+    const lines = [header];
+    for (let i = 0; i < 37; i += 1) {
+      lines.push(JSON.stringify({ ...record(`big-${i}`, 1), blockers: ['y'.repeat(900_000)] }));
+    }
+    await fs.writeFile(delta, `${lines.join('\n')}\n`);
+    const full = (await fs.stat(delta)).size;
+    expect(full).toBeLessThan(32 * 1024 * 1024);
+    const adapter = on();
+    const rename = fs.rename.bind(fs);
+    vi.spyOn(fs, 'rename').mockImplementation(((from: string, to: string) =>
+      String(to).endsWith('assessments.json') ? Promise.reject(Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' })) : rename(from, to)) as never);
+    await expect(adapter.saveAssessment({ ...record('a-0', 2), blockers: ['z'.repeat(900_000)] })).rejects.toBeInstanceOf(
+      AssessmentDeltaFullError,
+    );
+    expect((await fs.stat(delta)).size).toBe(full);
+  }, 60_000);
+
+  it('reports a compaction that failed after an acknowledged save, and the save stands', async () => {
+    await seed(1);
+    const adapter = on();
+    const rename = fs.rename.bind(fs);
+    vi.spyOn(fs, 'rename').mockImplementation(((from: string, to: string) =>
+      String(to).endsWith('assessments.json') ? Promise.reject(Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' })) : rename(from, to)) as never);
+    expect(adapter.compactionFailures).toBe(0);
+    for (let revision = 2; revision <= 6; revision += 1) {
+      await adapter.saveAssessment({ ...record('a-0', revision), blockers: ['x'.repeat(900_000)] });
+    }
+    expect(adapter.compactionFailures).toBeGreaterThan(0);
+    expect(adapter.lastCompactionFailure).toBe(ASSESSMENT_DELTA_COMPACTION_FAILED);
+    vi.restoreAllMocks();
+    const reader = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true });
+    expect((await reader.findAssessmentById('a-0'))?.revision).toBe(6);
+  });
+
+  it('a save committed to the snapshot stands when removing the delta then fails, with a warning and exactly one record', async () => {
+    await seed(1);
+    const snap = await fs.stat(snapshot);
+    const header = JSON.stringify({ deltaVersion: 1, base: { ino: snap.ino, size: snap.size, mtimeMs: snap.mtimeMs } });
+    const lines = [header];
+    for (let i = 0; i < 37; i += 1) {
+      lines.push(JSON.stringify({ ...record(`big-${i}`, 1), blockers: ['y'.repeat(900_000)] }));
+    }
+    await fs.writeFile(delta, `${lines.join('\n')}\n`);
+    const adapter = on();
+    const unlink = fs.unlink.bind(fs);
+    vi.spyOn(fs, 'unlink').mockImplementation(((p: string) =>
+      String(p).endsWith('.delta') ? Promise.reject(Object.assign(new Error('EIO'), { code: 'EIO' })) : unlink(p)) as never);
+    // Cap path: the save goes into the snapshot; the delta cleanup fails after the rename.
+    await adapter.saveAssessment({ ...record('a-0', 2), blockers: ['committed'] });
+    expect(adapter.deltaCleanupFailures).toBe(1);
+    expect(adapter.lastCompactionFailure).toBe(ASSESSMENT_DELTA_CLEANUP_FAILED);
+    vi.restoreAllMocks();
+    const stored = JSON.parse(await fs.readFile(snapshot, 'utf8')) as EvidenceAssessmentRecord[];
+    expect(stored.filter((r) => r.id === 'a-0')).toHaveLength(1);
+    expect(stored.find((r) => r.id === 'a-0')?.revision).toBe(2);
+    // The leftover delta holds nothing the snapshot lacks: reads consume it, the record is seen once.
+    const reader = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true });
+    expect((await reader.findAssessmentById('a-0'))?.blockers).toEqual(['committed']);
+    expect((await reader.findAssessmentByHead('head-a-0'))?.revision).toBe(2);
+    // A retry of the same save is a revision conflict (it is already stored), never a second copy.
+    await expect(adapter.saveAssessment({ ...record('a-0', 2), blockers: ['committed'] })).rejects.toBeInstanceOf(
+      EvidenceAssessmentRevisionConflictError,
+    );
+    // The next save removes the leftover delta and appends normally.
+    await adapter.saveAssessment(record('a-0', 3));
+    expect((await new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true }).findAssessmentById('a-0'))?.revision).toBe(3);
+  }, 60_000);
+});
