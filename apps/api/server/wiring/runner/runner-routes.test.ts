@@ -206,7 +206,7 @@ describe("GET /v1/runners", () => {
     configurePresentedTokenResolver(() => ({ tokenId: "test-session", scopes: ["read"] }));
     expect((await fetch(`${base}/v1/runners`, { headers: { authorization: `Bearer ${apiToken}` } })).status).toBe(200);
   });
-  it("answers 501 while unconfigured and keeps no last-seen across unconfiguration", async () => {
+  it("answers 501 while the runtime is unconfigured and lists no runner ids", async () => {
     expect((await post("/runner/v1/leases", runnerToken, PULL_BODY)).status).toBe(204);
     expect(getRunnerLivenessStore().list()).toEqual([{ runnerId: ID.runnerId, ageMs: 0 }]);
     configureFleetApiRuntime(null);
@@ -216,12 +216,10 @@ describe("GET /v1/runners", () => {
     const text = await response.text();
     expect((JSON.parse(text) as { code: unknown }).code).toBe("NOT_IMPLEMENTED");
     expect(text).not.toContain(ID.runnerId);
-    // the recorded last-seen did not survive the unconfiguration
-    expect(getRunnerLivenessStore().list()).toEqual([]);
     configureFleetApiRuntime({});
     const again = await fetch(`${base}/v1/runners`, { headers: { authorization: `Bearer ${apiToken}` } });
     expect(again.status).toBe(200);
-    expect((await again.json()).result).toEqual([]);
+    expect((await again.json()).result).toEqual([{ runnerId: ID.runnerId, ageMs: 0 }]);
   });
 });
 

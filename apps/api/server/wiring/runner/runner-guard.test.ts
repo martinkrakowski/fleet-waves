@@ -137,6 +137,13 @@ describe("runner path classification", () => {
     expect(classifyRunnerPath("/v1/heartbeat")).toBe("not-runner");
   });
 
+  it("answers a fixed 404 through the guard for an unclassified heartbeat path", async () => {
+    expect((await call(PULL, bearer(runnerToken))).status).toBe(200);
+    for (const path of ["/runner/v1/heartbeat", "/runner/v1/heartbeat/", "/runner/v1/heartbeats", "/runner/v1/leases/heartbeat", "/Runner/v1/heartbeat", "/runner/v1/heartbeat?x=1"]) {
+      expect(await call(path, bearer(runnerToken)), path).toEqual({ status: 404, body: { error: "Not Found" }, cache: "no-store" });
+    }
+  });
+
   it("accepts only an exact case-sensitive single-space Bearer header", () => {
     const token = newToken();
     expect(readBearerToken(`Bearer ${token}`)).toBe(token);
