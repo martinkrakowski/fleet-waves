@@ -112,6 +112,10 @@ function isOptionalNonNegativeNumber(value: unknown): value is number | null {
   return value === null || isNonNegativeNumber(value);
 }
 
+function isOptionalNonNegativeSafeInteger(value: unknown): value is number | null {
+  return value === null || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0);
+}
+
 function isCanonicalIso(value: unknown): value is string {
   return typeof value === 'string' && ISO_PATTERN.test(value) && isCalendarDateTime(value);
 }
@@ -275,7 +279,7 @@ export function buildLaneUsageLogRow(input: {
     const runnerMinutes =
       usageRecord?.runnerMinutes === undefined
         ? runnerMinutesOf(wallSeconds)
-        : (isOptionalNonNegativeNumber(usageRecord.runnerMinutes)
+        : (isOptionalNonNegativeSafeInteger(usageRecord.runnerMinutes)
           ? (usageRecord.runnerMinutes as number | null)
           : null);
     const costUsd = isOptionalNonNegativeNumber(usageRecord?.costUsd)
@@ -381,12 +385,15 @@ export function parseLaneUsageLogRow(value: unknown): LaneUsageLogRow | null {
       return null;
     }
     for (const numberValue of [
-      steps, wallSeconds, runnerMinutes, tokensInput, tokensOutput,
+      steps, wallSeconds, tokensInput, tokensOutput,
       tokensReasoning, tokensCacheRead, tokensCacheWrite, costUsd,
     ]) {
       if (!isOptionalNonNegativeNumber(numberValue)) {
         return null;
       }
+    }
+    if (!isOptionalNonNegativeSafeInteger(runnerMinutes)) {
+      return null;
     }
     // The stored costBasis must be the one its billing and cost derive to
     // (plan §3.6): a row claiming `metered` with no cost, or `plan-estimate`
