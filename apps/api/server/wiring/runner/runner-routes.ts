@@ -98,7 +98,10 @@ export function handleFrames(jobId: string, bearer: string | null, raw: Buffer |
       : {
           kind: "chunk",
           frame,
-          chunk: { type: frame.type, name: frame.type === "artifact" ? frame.name : frame.stream, offset: frame.offset, data: Buffer.from(frame.data.b64, "base64") },
+          chunk:
+            frame.type === "artifact"
+              ? { type: "artifact", name: frame.name, offset: frame.offset, final: frame.final, data: Buffer.from(frame.data.b64, "base64") }
+              : { type: "log.chunk", name: frame.stream, offset: frame.offset, data: Buffer.from(frame.data.b64, "base64") },
         },
   );
   const result = getLeaseStore().applyBatch(jobId, bearer, batch);

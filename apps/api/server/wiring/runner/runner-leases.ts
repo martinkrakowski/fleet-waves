@@ -6,6 +6,8 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { CancelReason, JobProtocolFrame, JsonObject, LeaseRenewFrame } from "@fleet/hostd-protocol";
 
+import { MAX_COMPLETED_OUTCOMES, MAX_OUTCOME_BYTES } from "./runner-limits.js";
+
 export const LEASE_MIN_TTL_MS = 1_000;
 export const LEASE_MAX_TTL_MS = 900_000;
 export const LEASE_MAX_LIFE_MS = 3_600_000;
@@ -57,7 +59,19 @@ export interface SinkChunk {
   readonly name: string;
   readonly offset: number;
   readonly data: Uint8Array;
+  /** Artifact frames only: whether this chunk is the artifact's last one. */
+  readonly final?: boolean;
 }
+
+/** The one outcome artifact a job sends; its name is fixed by the host agent. */
+export const OUTCOME_ARTIFACT_NAME = "outcome.json";
+
+/** What `outcomeOf` reports: the captured bytes, a fixed state, or nothing recorded. */
+export type OutcomeRead =
+  | { readonly state: "complete"; readonly bytes: Uint8Array }
+  | { readonly state: "pending" }
+  | { readonly state: "too-large" }
+  | { readonly state: "absent" };
 
 export interface LeaseStoreOptions {
   readonly now?: () => number;
@@ -117,6 +131,11 @@ export class LeaseStore {
   private readonly live = new Map<string, Live>();
   private sinkTotal = 0;
   private readonly epochMarks = new Map<string, number>();
+  /** Bounded completed-outcome capture, insertion-ordered; a captured outcome evicts the oldest past MAX_COMPLETED_OUTCOMES. Never holds a token. */
+  private readonly outcomes = new Map<
+    string,
+    { readonly state: "complete"; readonly bytes: Uint8Array } | { readonly state: "too-large" }
+  >();
   /** Highest epoch of any evicted mark: a job without a mark is held to it, so eviction never re-opens an old epoch. Deliberately fail-closed: once marks have been evicted, a new job at or below the floor is refused too. */
   private epochFloor = -1;
   private readonly sinkPerJob: number;
@@ -354,12 +373,86 @@ export class LeaseStore {
     if (bearerKind === "current") {
       lease.previousDigest = null;
     }
+    // Capture happens strictly before finish() drops the lease and its sink.
+    if (this.captureOutcome(lease) !== "none") {
+      this.finish(jobId);
+    }
     return "ok";
   }
 
   /** Test and operator view: recorded chunks of a live lease. */
   sinkOf(jobId: string): readonly SinkChunk[] {
     return this.live.get(jobId)?.sink ?? [];
+  }
+
+  /**
+   * Read a captured outcome: its bytes (a defensive copy) or a fixed state. Sweeps first so an expired lease
+   * with a complete outcome is captured before the read; a queued job that no runner has taken yet is pending.
+   */
+  outcomeOf(jobId: unknown): OutcomeRead {
+    this.sweep();
+    if (typeof jobId !== "string" || jobId.length === 0) {
+      return { state: "absent" };
+    }
+    const entry = this.outcomes.get(jobId);
+    if (entry !== undefined) {
+      return entry.state === "too-large" ? { state: "too-large" } : { state: "complete", bytes: entry.bytes.slice() };
+    }
+    if (this.live.has(jobId) || this.queue.some((queued) => queued.spec.jobId === jobId)) {
+      return { state: "pending" };
+    }
+    return { state: "absent" };
+  }
+
+  /** Record a captured outcome for the job, deleting any prior entry and evicting the oldest past the entry cap. */
+  private storeOutcome(jobId: string, entry: { readonly state: "complete"; readonly bytes: Uint8Array } | { readonly state: "too-large" }): void {
+    this.outcomes.delete(jobId);
+    this.outcomes.set(jobId, entry);
+    while (this.outcomes.size > MAX_COMPLETED_OUTCOMES) {
+      const oldest = this.outcomes.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      this.outcomes.delete(oldest);
+    }
+  }
+
+  /**
+   * Reassemble the lease's `outcome.json` from its sink chunks and record it bounded: whole, or as
+   * `too-large` — never truncated, never logged. Anything incomplete (no final chunk, missing offset 0,
+   * a gap, an overlap) captures nothing.
+   */
+  private captureOutcome(lease: Live): "none" | "complete" | "too-large" {
+    const chunks = lease.sink
+      .filter((chunk) => chunk.type === "artifact" && chunk.name === OUTCOME_ARTIFACT_NAME)
+      .sort((a, b) => a.offset - b.offset);
+    if (chunks.length === 0 || !chunks.some((chunk) => chunk.final === true)) {
+      return "none";
+    }
+    if (!chunks.every((chunk) => isSafeNonNegative(chunk.offset))) {
+      return "none";
+    }
+    let expectedOffset = 0;
+    for (const chunk of chunks) {
+      if (chunk.offset !== expectedOffset) {
+        return "none";
+      }
+      expectedOffset += chunk.data.byteLength;
+    }
+    // The final chunk must be the one that ends the artifact; a final flag on an earlier chunk is not the end.
+    if (!chunks.some((chunk) => chunk.final === true && chunk.offset + chunk.data.byteLength === expectedOffset)) {
+      return "none";
+    }
+    if (expectedOffset > MAX_OUTCOME_BYTES) {
+      this.storeOutcome(lease.jobId, { state: "too-large" });
+      return "too-large";
+    }
+    const bytes = new Uint8Array(expectedOffset);
+    for (const chunk of chunks) {
+      bytes.set(chunk.data, chunk.offset);
+    }
+    this.storeOutcome(lease.jobId, { state: "complete", bytes });
+    return "complete";
   }
 
   /** Drop the lease now: its token answers unknown from here on. */
@@ -404,6 +497,7 @@ export class LeaseStore {
     this.sinkTotal = 0;
     this.epochMarks.clear();
     this.epochFloor = -1;
+    this.outcomes.clear();
   }
 
   private markEpoch(jobId: string, epoch: number): void {
@@ -426,6 +520,10 @@ export class LeaseStore {
   }
 
   private release(lease: Live): void {
+    // Release and expiry must not lose a complete outcome still sitting in the sink.
+    if (this.outcomes.get(lease.jobId) === undefined) {
+      this.captureOutcome(lease);
+    }
     this.sinkTotal -= lease.sinkBytes;
     this.live.delete(lease.jobId);
   }
