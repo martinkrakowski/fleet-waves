@@ -338,6 +338,17 @@ describe('the check just before removal', () => {
     }
   });
 
+  it('an uncertain probe at removal does not block merged work that already passed the 6 hour window', async () => {
+    const host = fakeHost({ busy: 'uncertain', ancestor: true, idleMs: 7 * 3_600_000 });
+    let probes = 0;
+    const probe = host.isCwdOfLiveProcess;
+    host.isCwdOfLiveProcess = async (path) => { probes += 1; return probe(path); };
+    const summary = completed(await run(host));
+    expect(probes).toBe(2);
+    expect(summary).toMatchObject({ removed: 1, refused: 0, uncertain: 1 });
+    expect(host.removed).toEqual(['/srv/wt/app/one']);
+  });
+
   it('a dry run does not re-check, so it lists the same candidates', async () => {
     const host = fakeHost();
     let probes = 0;
