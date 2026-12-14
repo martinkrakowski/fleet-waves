@@ -303,6 +303,47 @@ describe('LaneRunJournalAdapter tail (CB4)', () => {
     expect(JSON.parse(await fs.readFile(file, 'utf8'))).toHaveLength(3);
   });
 
+  it('withTailFolded holds the lock across the work: an append waits and lands after, never between', async () => {
+    await seed(2);
+    await writer().append(entry(RUN_A));
+    const order: string[] = [];
+    const folded = await writer().withTailFolded(async () => {
+      order.push('work-start');
+      const racing = writer().append(entry(RUN_A)).then(() => order.push('append-done'));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      // Mid-work the journal is the single-file layout: the racing append has not created a tail.
+      order.push(`tail-exists=${await fs.stat(tail).then(() => true, () => false)}`);
+      void racing;
+      return 'done';
+    });
+    expect(folded).toEqual({ ok: true, value: 'done' });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(order).toEqual(['work-start', 'tail-exists=false', 'append-done']);
+    expect(JSON.parse(await fs.readFile(file, 'utf8'))).toHaveLength(3);
+  });
+
+  it('withTailFolded reports a failed fold and does not run the work', async () => {
+    await seed(1);
+    await writer().append(entry(RUN_A));
+    vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('disk'));
+    let ran = false;
+    const result = await writer().withTailFolded(async () => {
+      ran = true;
+      return 1;
+    });
+    vi.restoreAllMocks();
+    expect(result).toEqual({ ok: false });
+    expect(ran).toBe(false);
+  });
+
+  it('a torn, header-less tail is removed under the lock so restore is not refused forever', async () => {
+    await seed(2);
+    await fs.writeFile(tail, '{"tailVersion":1,"baseC');
+    expect(await writer(false).compactTail()).toEqual({ outcome: 'compacted', folded: 0 });
+    await expect(fs.stat(tail)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await reader().listAll()).length).toBe(2);
+  });
+
   it('a base mismatch names the recovery and changes nothing', async () => {
     await seed(2);
     await writer().append(entry(RUN_A));

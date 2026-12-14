@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { ManageReleaseUseCase } from '../src/application/use-cases/ManageReleaseUseCase.use-case.js';
+import { ManageReleaseUseCase, type ManageReleaseDependencies } from '../src/application/use-cases/ManageReleaseUseCase.use-case.js';
 import type {
   ManageReleaseRequest,
   ManageReleaseResult,
@@ -492,7 +492,7 @@ function make(
     authorization?: FakeAuthorization;
     clock?: () => string;
     stateDir?: string;
-    compactRunJournal?: () => Promise<void>;
+    withRunJournalFolded?: ManageReleaseDependencies['withRunJournalFolded'];
   } = {},
 ): Made {
   const store = options.store ?? new FakeStore();
@@ -514,7 +514,7 @@ function make(
       FLEET_NTFY_TOKEN: 'tk_operator',
     }),
     stateDir: options.stateDir ?? STATE_DIR,
-    ...(options.compactRunJournal !== undefined ? { compactRunJournal: options.compactRunJournal } : {}),
+    ...(options.withRunJournalFolded !== undefined ? { withRunJournalFolded: options.withRunJournalFolded } : {}),
   });
   return { useCase, store, executor, lease, authorization };
 }
@@ -2360,46 +2360,55 @@ describe('ManageReleaseUseCase', () => {
   });
 });
 
-describe('run journal compaction before the served build changes (CB4)', () => {
-  it('a swap folds the run journal tail before the repoint', async () => {
+describe('run journal fold held across the repoint (CB4)', () => {
+  /** A stand-in for the journal lock: appends queue behind `work` and see the state it leaves. */
+  function journalLock(log: string[]): ManageReleaseDependencies['withRunJournalFolded'] {
+    return async (work) => {
+      log.push('lock', 'fold');
+      try {
+        return { ok: true, value: await work() };
+      } finally {
+        log.push('unlock');
+      }
+    };
+  }
+
+  it('the repoint runs inside the journal lock, after the fold, so no append lands between them', async () => {
     const store = new FakeStore([build('a', 1), build('b', 2), build('c', 3)], C);
-    const order: string[] = [];
+    const log: string[] = [];
     const repoint = store.repoint.bind(store);
     store.repoint = async (input) => {
-      order.push('repoint');
+      log.push('repoint');
       return repoint(input);
     };
-    const made = granted(SWAP, A, {
-      store,
-      compactRunJournal: async () => {
-        order.push('compact');
-      },
-    });
+    const made = granted(SWAP, A, { store, withRunJournalFolded: journalLock(log) });
     const result = await manage(made.useCase, applyRequest({ action: 'swap', sha: A, source: null }));
     expect(result).toMatchObject({ outcome: 'applied', current: A });
-    expect(order).toEqual(['compact', 'repoint']);
+    expect(log).toEqual(['lock', 'fold', 'repoint', 'unlock']);
   });
 
-  it('a failed compaction refuses the swap and leaves current where it was', async () => {
+  it('a failed fold refuses the swap, never runs the repoint and leaves current where it was', async () => {
     const store = new FakeStore([build('a', 1), build('b', 2), build('c', 3)], C);
-    const made = granted(SWAP, A, {
-      store,
-      compactRunJournal: async () => {
-        throw new Error('lock timeout');
-      },
-    });
+    let repointed = false;
+    const repoint = store.repoint.bind(store);
+    store.repoint = async (input) => {
+      repointed = true;
+      return repoint(input);
+    };
+    const made = granted(SWAP, A, { store, withRunJournalFolded: async () => ({ ok: false }) });
     const result = await manage(made.useCase, applyRequest({ action: 'swap', sha: A, source: null }));
     expect(result).toEqual({ outcome: 'refused', reason: 'run-journal-compaction-failed' });
+    expect(repointed).toBe(false);
     expect(store.current).toBe(C);
   });
 
-  it('a plan-only request and an install never compact', async () => {
+  it('a plan-only request never takes the journal lock', async () => {
     let calls = 0;
-    const compactRunJournal = async (): Promise<void> => {
-      calls += 1;
-    };
     const store = new FakeStore([build('a', 1), build('b', 2)], B);
-    await manage(make({ store, compactRunJournal }).useCase, request({ action: 'swap', sha: A }));
+    await manage(
+      make({ store, withRunJournalFolded: async (work) => { calls += 1; return { ok: true, value: await work() }; } }).useCase,
+      request({ action: 'swap', sha: A }),
+    );
     expect(calls).toBe(0);
   });
 });

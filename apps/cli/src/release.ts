@@ -18,6 +18,7 @@ import {
   ConductorDriverLeaseAdapter,
   LocalExecutor,
   ManageReleaseUseCase,
+  type ManageReleaseDependencies,
   ReleaseStoreAdapter,
   consumptionId,
   releaseActionScope,
@@ -76,8 +77,8 @@ export interface ReleaseCommandDependencies {
    * supplies the same value it already resolved for the lease adapter.
    */
   readonly stateDir: string;
-  /** Folds the run journal's pending tail before a swap or rollback; see ManageReleaseDependencies. */
-  readonly compactRunJournal?: () => Promise<void>;
+  /** Folds the run journal's pending tail and holds its lock across a swap or rollback; see ManageReleaseDependencies. */
+  readonly withRunJournalFolded?: ManageReleaseDependencies['withRunJournalFolded'];
 }
 
 /**
@@ -251,9 +252,7 @@ function releaseHandler(action: ReleaseAction): CommandHandler {
         store,
         stateDir,
         // The outgoing build folds the run journal's pending tail before the served build changes.
-        compactRunJournal: async () => {
-          await new LaneRunJournalAdapter({ stateDir }).compactTail();
-        },
+        withRunJournalFolded: (work) => new LaneRunJournalAdapter({ stateDir }).withTailFolded(work),
       },
     );
   };
@@ -417,7 +416,7 @@ export async function manageReleaseFromPayload(
     nowIso: deps.nowIso,
     env: deps.env,
     stateDir: deps.stateDir,
-    ...(deps.compactRunJournal !== undefined ? { compactRunJournal: deps.compactRunJournal } : {}),
+    ...(deps.withRunJournalFolded !== undefined ? { withRunJournalFolded: deps.withRunJournalFolded } : {}),
   });
   return await useCase.manageRelease(request);
 }

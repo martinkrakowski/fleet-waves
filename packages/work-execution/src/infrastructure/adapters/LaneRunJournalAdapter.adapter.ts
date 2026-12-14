@@ -636,6 +636,12 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
     // `known` is the merged list the caller just made durable: no re-read under the lock.
     const view = known === undefined ? await this.readMerged(target) : null;
     if (view !== null && view.tail === null) {
+      // A tail file that reads as absent holds no complete header: a creation torn before it was ever
+      // acknowledged. It is empty; remove it so nothing (state restore included) trips over it.
+      if (await tailExists(target)) {
+        await removeRunJournalTail(target);
+        return { outcome: 'compacted', folded: 0 };
+      }
       return { outcome: 'none', folded: 0 };
     }
     const entries = known ?? (view as MergedView).entries;
@@ -670,6 +676,31 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
     return withFileLock(`${target}.lock`, async () =>
       (await tailExists(target)) ? this.compactLocked(target) : { outcome: 'none' as const, folded: 0 },
     );
+  }
+
+  /**
+   * Folds the pending tail, then runs `work` with the journal lock still held, so no append can create a
+   * tail in between (release swap and rollback run their repoint inside it). `{ ok: false }` when the fold
+   * failed: `work` is not run. An error from `work` itself propagates.
+   */
+  async withTailFolded<T>(
+    work: () => Promise<T>,
+  ): Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false }> {
+    assertStoreWritable(this.options?.readOnly === true, 'LaneRunJournalAdapter');
+    const target = this.statePath;
+    if (target === null) {
+      return { ok: true, value: await work() };
+    }
+    return withFileLock(`${target}.lock`, async () => {
+      try {
+        if (await tailExists(target)) {
+          await this.compactLocked(target);
+        }
+      } catch {
+        return { ok: false as const };
+      }
+      return { ok: true as const, value: await work() };
+    });
   }
 
   /**

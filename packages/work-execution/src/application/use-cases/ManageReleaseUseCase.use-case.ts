@@ -245,11 +245,13 @@ export interface ManageReleaseDependencies {
    */
   readonly stateDir: string;
   /**
-   * Folds the run journal's pending tail into its snapshot under the store's lock. A swap or a rollback
-   * runs it before the served build changes, so the build that takes over reads the single-file layout;
-   * a rejection refuses the operation. Absent only where no run journal is wired (tests).
+   * Runs `work` while the run journal's lock is held, after folding its pending tail into the snapshot.
+   * A swap or a rollback runs its repoint inside it, so no append can recreate a tail between the fold and
+   * the repoint, and the build that takes over reads the single-file layout. `{ ok: false }` means the fold
+   * failed and `work` never ran (the operation is refused); a throw from `work` propagates. Absent only
+   * where no run journal is wired (tests).
    */
-  readonly compactRunJournal?: () => Promise<void>;
+  readonly withRunJournalFolded?: <T>(work: () => Promise<T>) => Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false }>;
 }
 
 const REQUEST_KEYS = ['action', 'root', 'sha', 'source', 'keep', 'apply', 'projectId'] as const;
@@ -520,14 +522,18 @@ export class ManageReleaseUseCase implements ManageReleasePort {
         rebuilt,
       };
     }
-    if (this.deps.compactRunJournal !== undefined) {
-      try {
-        await this.deps.compactRunJournal();
-      } catch {
+    const repoint = () =>
+      this.fencedRepoint(request, target, plannedCurrent, grant, operation);
+    let repointed: Awaited<ReturnType<typeof repoint>>;
+    if (this.deps.withRunJournalFolded !== undefined) {
+      const held = await this.deps.withRunJournalFolded(repoint);
+      if (!held.ok) {
         return refuse('run-journal-compaction-failed');
       }
+      repointed = held.value;
+    } else {
+      repointed = await repoint();
     }
-    const repointed = await this.fencedRepoint(request, target, plannedCurrent, grant, operation);
     if ('refusal' in repointed) {
       return refuse(repointed.refusal);
     }
