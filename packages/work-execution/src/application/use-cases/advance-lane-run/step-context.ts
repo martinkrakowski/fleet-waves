@@ -614,7 +614,8 @@ export async function trackCiUnreadable(ctx: AdvanceStepContext,
   if (waitingOnUnknownCi && facts.head12 !== null) {
     // The streak's first read time is kept for the same head; the pass clock is the only time source.
     const prior = ciUnreadableCountOf(record, facts.head12);
-    const first = prior > 0 && record.ciUnreadable != null ? record.ciUnreadable.firstUnknownAtIso : request.nowIso;
+    // A counter from the earlier shape has no start: this read sets it, so the window starts now.
+    const first = (prior > 0 ? record.ciUnreadable?.firstUnknownAtIso : undefined) ?? request.nowIso;
     next = {
       ...record,
       ciUnreadable: { head12: facts.head12, count: Math.min(prior + 1, CI_UNREADABLE_COUNT_CAP), firstUnknownAtIso: first },

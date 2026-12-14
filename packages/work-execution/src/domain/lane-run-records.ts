@@ -261,8 +261,8 @@ export interface LaneRunCiUnreadableRecord {
   readonly head12: string;
   /** Saturates at `CI_UNREADABLE_COUNT_CAP`. */
   readonly count: number;
-  /** The pass clock of the first `unknown` read of this streak (injected at the use-case layer). */
-  readonly firstUnknownAtIso: string;
+  /** The pass clock of the first `unknown` read of this streak (injected at the use-case layer); absent on the earlier `{ head12, count }` shape, which reads as an unknown start. */
+  readonly firstUnknownAtIso?: string;
 }
 
 export const CI_UNREADABLE_COUNT_CAP = 1000;

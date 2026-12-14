@@ -2100,6 +2100,16 @@ describe('accepting, premerge, PR and CI states', () => {
       expect(decide(record({ ciUnreadable: null }), unknownFacts())).toEqual({ kind: 'wait', reason: 'ci-unknown' });
     });
 
+    it('the earlier { head12, count } shape still parses and reads as an unknown start: it waits, never parks', () => {
+      const legacy = record({ ciUnreadable: { head12: HEAD, count: 50 } });
+      expect(LaneRun.create({ ...legacy }).success).toBe(true);
+      expect(decide(legacy, unknownFacts())).toEqual({ kind: 'wait', reason: 'ci-unknown' });
+    });
+
+    it('a malformed start time is refused', () => {
+      expect(() => record({ ciUnreadable: { head12: HEAD, count: 1, firstUnknownAtIso: 'yesterday' } })).toThrow();
+    });
+
     it('a known read never parks on a stale count', () => {
       const passed = baseFacts({ state: 'watching-ci', head12: HEAD, acceptedHead12: HEAD, ci: 'passed' });
       expect(decide(counted(50, 60 * MINUTE), passed)).toEqual({ kind: 'enter', to: 'merging' });

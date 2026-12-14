@@ -133,7 +133,8 @@ function proxyDetectorOf(isProxy: unknown): IsProxy {
 }
 const LEASE_KEYS: readonly string[] = ['holderId', 'fence', 'leaseUntilIso'];
 const REVIEW_RETRY_KEYS: readonly string[] = ['step', 'head12', 'count', 'nextRetryAtIso'];
-const CI_UNREADABLE_KEYS: readonly string[] = ['head12', 'count', 'firstUnknownAtIso'];
+const CI_UNREADABLE_REQUIRED_KEYS: readonly string[] = ['head12', 'count'];
+const CI_UNREADABLE_OPTIONAL_KEYS: readonly string[] = ['firstUnknownAtIso'];
 const REVIEW_RETRY_HEAD12_PATTERN = /^[0-9a-f]{12}$/;
 
 export class LaneRun {
@@ -736,7 +737,7 @@ function readOptionalReviewTransportRetry(recordInput: Record<string, unknown>):
   };
 }
 
-/** `ciUnreadable` (CB16) is optional: absent stays absent, `null` is valid, otherwise exactly `{ head12, count, firstUnknownAtIso }`. */
+/** `ciUnreadable` (CB16) is optional: absent stays absent, `null` is valid, otherwise `{ head12, count }` with an optional `firstUnknownAtIso`. */
 function readOptionalCiUnreadable(recordInput: Record<string, unknown>): {
   ok: true;
   ciUnreadable: LaneRunCiUnreadableRecord | null | undefined;
@@ -747,7 +748,7 @@ function readOptionalCiUnreadable(recordInput: Record<string, unknown>): {
   if (recordInput.ciUnreadable === null) {
     return { ok: true, ciUnreadable: null };
   }
-  const snapshot = readExactPlainRecord(recordInput.ciUnreadable, CI_UNREADABLE_KEYS);
+  const snapshot = readPlainRecordWithOptionalKeys(recordInput.ciUnreadable, CI_UNREADABLE_REQUIRED_KEYS, CI_UNREADABLE_OPTIONAL_KEYS);
   const head12: unknown = snapshot?.head12;
   const count: unknown = snapshot?.count;
   const firstUnknownAtIso: unknown = snapshot?.firstUnknownAtIso;
@@ -755,14 +756,20 @@ function readOptionalCiUnreadable(recordInput: Record<string, unknown>): {
     snapshot === null ||
     typeof head12 !== 'string' || !REVIEW_RETRY_HEAD12_PATTERN.test(head12) ||
     typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 || count > CI_UNREADABLE_COUNT_CAP ||
-    typeof firstUnknownAtIso !== 'string' || !LEASE_ISO_PATTERN.test(firstUnknownAtIso) ||
-    !isCalendarDateTime(firstUnknownAtIso) || Number.isNaN(Date.parse(firstUnknownAtIso))
+    (firstUnknownAtIso !== undefined && (
+      typeof firstUnknownAtIso !== 'string' || !LEASE_ISO_PATTERN.test(firstUnknownAtIso) ||
+      !isCalendarDateTime(firstUnknownAtIso) || Number.isNaN(Date.parse(firstUnknownAtIso))
+    ))
   ) {
     return { ok: false, error: 'LaneRun ciUnreadable is invalid' };
   }
   return {
     ok: true,
-    ciUnreadable: Object.freeze({ head12, count, firstUnknownAtIso: new Date(firstUnknownAtIso).toISOString() }),
+    ciUnreadable: Object.freeze({
+      head12,
+      count,
+      ...(firstUnknownAtIso === undefined ? {} : { firstUnknownAtIso: new Date(firstUnknownAtIso as string).toISOString() }),
+    }),
   };
 }
 

@@ -875,6 +875,18 @@ describe('CB16: consecutive unknown CI reads park the run ci-unreadable', () => 
     expect(parked?.ciUnreadable ?? null).toBeNull();
   });
 
+  it('a counter of the earlier shape (no start time) gets its start from the next counted read', async () => {
+    const harness = await unreadable();
+    const current = (await harness.runRepo.get(RUN_ID))!;
+    const saved = await harness.runRepo.save(
+      { ...current, ciUnreadable: { head12: HEAD12, count: 30 }, revision: current.revision + 1 },
+      { holderId: HOLDER, fence: 1, nowIso: LATER },
+    );
+    expect(saved.outcome).toBe('saved');
+    expect(await passAt(harness, 0)).toEqual({ outcome: 'waiting', reason: 'ci-unknown' });
+    expect(await counterOf(harness)).toMatchObject({ count: 31, firstUnknownAtIso: LATER });
+  });
+
   it('a known read in between resets the streak and its start time', async () => {
     const harness = await unreadable();
     for (let read = 0; read < 10; read += 1) {
