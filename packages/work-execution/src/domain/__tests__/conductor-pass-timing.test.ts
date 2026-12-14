@@ -674,6 +674,31 @@ describe('gatePollSources in the pass timing', () => {
     expect(readConductorPassTiming(rootHostile)).toBeNull();
     expect(getterCalls).toBe(0);
   });
+
+  it('never runs a sibling getter when the snapshot refuses inside gatePollSources', () => {
+    // `gatePollSources` is hostile, and a sibling key ordered after it carries
+    // a side-effecting (benign) getter: the snapshot stops at the refusal
+    // before descriptor-checking that sibling, so the stripped-record retry
+    // must refuse it by descriptor instead of reading its value through a
+    // second getter invocation.
+    let siblingGetterCalls = 0;
+    const hostile: Record<string, unknown> = JSON.parse(JSON.stringify(base));
+    Object.defineProperty(hostile, 'gatePollSources', {
+      enumerable: true,
+      get(): unknown {
+        throw new Error('nope');
+      },
+    });
+    Object.defineProperty(hostile, 'zSibling', {
+      enumerable: true,
+      get(): number {
+        siblingGetterCalls += 1;
+        return 1;
+      },
+    });
+    expect(readConductorPassTiming(hostile)).toBeNull();
+    expect(siblingGetterCalls).toBe(0);
+  });
 });
 
 describe('verb transport counts', () => {

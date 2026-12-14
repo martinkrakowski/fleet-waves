@@ -594,6 +594,26 @@ describe('inGatePollSource', () => {
     const timing = recorder.timing();
     expect(timing?.gatePollSources).toEqual([{ source: 'receipt-reads', remoteCalls: 1, ms: 45 }]);
   });
+
+  it('records elapsed time and rethrows when the source callback throws synchronously', async () => {
+    const clock = fakeClock();
+    const recorder = new PassPhaseRecorder(clock.now);
+    const boom = new Error('boom');
+    // A synchronous throw leaves `context.run` before any Promise exists, so
+    // the recording must happen on that path too.
+    const syncThrow = (() => {
+      clock.advance(30);
+      throw boom;
+    }) as () => Promise<never>;
+    let caught: unknown;
+    await recorder.measure(async () => {
+      await recorder.inPhase('gate-poll', async () => {
+        caught = await inGatePollSource('brief-manifest-reread', syncThrow).catch((error) => error);
+      });
+    });
+    expect(caught).toBe(boom);
+    expect(recorder.timing()?.gatePollSources).toEqual([{ source: 'brief-manifest-reread', remoteCalls: 0, ms: 30 }]);
+  });
 });
 
 describe('verb transport counters', () => {

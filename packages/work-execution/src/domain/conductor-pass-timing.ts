@@ -161,37 +161,28 @@ function isGatePollSourcesRefusalPath(path: string | null): boolean {
 
 /**
  * Copies a plain record without its `gatePollSources` key. The caller only
- * gets here after `snapshotPlainData` accepted the root record itself (its
- * refusal path is inside `gatePollSources`), so the key enumeration is over a
- * checked shape, never over a Proxy. Nothing outside that key is read through
- * a getter when the record is plain stored data, and the copy is snapshotted
- * again before any further read. A shape the snapshot would have refused — a
- * symbol key, a hidden (non-enumerable) key — keeps that refusal as null.
+ * gets here after `snapshotPlainData` refused the raw record with a refusal
+ * path inside `gatePollSources` — so the copy is over a shape the snapshot
+ * already walked into, never over a Proxy.
+ *
+ * Every own property (including the hostile `gatePollSources`) is carried
+ * over by descriptor alone: no value is read here, so no getter can run —
+ * not even a sibling getter the first snapshot never descriptor-checked,
+ * because it stopped at the `gatePollSources` refusal before reaching a
+ * later key. The copy is snapshotted again before any further read, and that
+ * retry descriptor-checks and reads every remaining property itself,
+ * refusing an accessor, a symbol key or a hidden key exactly as it would
+ * have on the original record (a null-prototype copy keeps every own key an
+ * own data or accessor descriptor, never an inherited one).
  */
 function recordWithoutGatePollSources(raw: unknown): Record<string, unknown> | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return null;
   }
   try {
-    // Symbol and hidden string keys are invisible to `Object.keys`; the
-    // snapshot refuses both, so the retry refuses them too.
-    if (Object.getOwnPropertySymbols(raw).length > 0 || Object.getOwnPropertyNames(raw).length !== Object.keys(raw).length) {
-      return null;
-    }
-    const copy: Record<string, unknown> = {};
-    for (const key of Object.keys(raw)) {
-      if (key === 'gatePollSources') {
-        continue;
-      }
-      // `defineProperty` keeps a `'__proto__'` key an own data property.
-      Object.defineProperty(copy, key, {
-        value: (raw as Record<string, unknown>)[key],
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-    }
-    return copy;
+    const descriptors = Object.getOwnPropertyDescriptors(raw) as Record<string, PropertyDescriptor>;
+    delete descriptors.gatePollSources;
+    return Object.create(null, descriptors) as Record<string, unknown>;
   } catch {
     return null;
   }

@@ -364,19 +364,31 @@ export function inGatePollSource<T>(source: ConductorGatePollSource, fn: () => P
   } catch {
     startedMs = undefined;
   }
-  // The recording happens in the promise's own `finally`, so it runs after
-  // `fn` settles — a synchronous `finally` here would fire before any awaited
-  // work and record a fixed sliver instead of the real elapsed time. It runs
-  // for a rejection too, and any recorder or clock error is swallowed, so the
-  // telemetry never alters or suppresses `fn`'s result or throw.
-  return context.run({ ...store, gatePollSource: source }, fn).finally(() => {
+  const recordElapsed = (): void => {
     try {
       const elapsed = startedMs === undefined ? 0 : Math.max(0, store.recorder.nowMs() - startedMs);
       store.recorder.addGatePollSourceMs(source, elapsed);
     } catch {
       // Telemetry never affects the caller.
     }
-  });
+  };
+  // `context.run` invokes `fn` synchronously, so a synchronous throw from `fn`
+  // propagates before any Promise exists and a `.finally` handler would never
+  // be installed. That path records the elapsed time here and rethrows through
+  // a rejected Promise, so a throwing callback still records its elapsed ms.
+  let running: Promise<T>;
+  try {
+    running = context.run({ ...store, gatePollSource: source }, fn);
+  } catch (error) {
+    recordElapsed();
+    return Promise.reject(error);
+  }
+  // The recording happens in the promise's own `finally`, so it runs after
+  // `fn` settles — a synchronous `finally` here would fire before any awaited
+  // work and record a fixed sliver instead of the real elapsed time. It runs
+  // for a rejection too, and any recorder or clock error is swallowed, so the
+  // telemetry never alters or suppresses `fn`'s result or throw.
+  return running.finally(recordElapsed);
 }
 
 /**
