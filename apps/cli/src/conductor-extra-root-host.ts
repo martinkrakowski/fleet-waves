@@ -98,21 +98,26 @@ async function anyModifiedSince(root: string, sinceMs: number): Promise<boolean 
   }
 }
 
-async function isCwdOfLiveProcess(path: string): Promise<boolean | null> {
+/** True when a live process stands in `path`; only a process that is gone (ENOENT, ESRCH) is absent; any other read error counts as in use. */
+export async function isCwdOfLiveProcess(path: string, procRoot = '/proc'): Promise<boolean | null> {
   let pids: string[];
   try {
-    pids = (await readdir('/proc')).filter((name) => /^[0-9]+$/.test(name));
+    pids = (await readdir(procRoot)).filter((name) => /^[0-9]+$/.test(name));
   } catch {
     return null;
   }
   for (const pid of pids) {
     try {
-      const cwd = (await readlink(`/proc/${pid}/cwd`)).replace(/ \(deleted\)$/, '');
+      const cwd = (await readlink(`${procRoot}/${pid}/cwd`)).replace(/ \(deleted\)$/, '');
       if (cwd === path || cwd.startsWith(`${path}/`)) {
         return true;
       }
-    } catch {
-      // Another user's process or one that just ended: it cannot be read, so it is not counted.
+    } catch (error) {
+      const code = (error as { readonly code?: unknown }).code;
+      if (code !== 'ENOENT' && code !== 'ESRCH') {
+        // Unreadable (EACCES, EPERM, ...): it may stand in the worktree, so fail closed.
+        return true;
+      }
     }
   }
   return false;

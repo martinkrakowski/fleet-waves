@@ -239,101 +239,156 @@ async function judge(
   return recent ? { keep: 'recent' } : { keep: null };
 }
 
+interface SweepState {
+  rootsSwept: number;
+  registered: number;
+  candidates: number;
+  removed: number;
+  skipped: number;
+  capped: boolean;
+  readonly wouldRemove: string[];
+  readonly refusedByCode: Map<string, number>;
+}
+
+function refuse(state: SweepState, code: string): void {
+  state.refusedByCode.set(code, (state.refusedByCode.get(code) ?? 0) + 1);
+}
+
+/** The direct children of the root registered in the clone; the clone's own checkout is never one. */
+function entriesUnder(listed: readonly ExtraRootWorktree[], rootPath: string, repository: string): readonly ExtraRootWorktree[] {
+  return listed
+    .slice(1)
+    .filter(
+      (worktree) =>
+        worktree.path !== repository &&
+        worktree.path.startsWith(`${rootPath}/`) &&
+        !worktree.path.slice(rootPath.length + 1).includes('/'),
+    );
+}
+
+async function safeJudge(
+  input: ExtraRootsInput,
+  root: ConductorReaperExtraRoot,
+  worktree: ExtraRootWorktree,
+  records: ExtraRootRecords,
+): Promise<Verdict> {
+  try {
+    return await judge(input, root, worktree, records);
+  } catch {
+    return { keep: 'unknown' };
+  }
+}
+
+async function safeRemove(input: ExtraRootsInput, repository: string, path: string): Promise<boolean> {
+  try {
+    return await input.host.removeWorktree(repository, path);
+  } catch {
+    return false;
+  }
+}
+
+/** True when the bound, the deadline or the lease says no further entry may be looked at. */
+async function mustStop(input: ExtraRootsInput, state: SweepState): Promise<boolean> {
+  if (input.deadlineAtMs !== undefined && Date.now() >= input.deadlineAtMs) {
+    return true;
+  }
+  return input.maxRemovals !== undefined && !input.dryRun && state.removed >= input.maxRemovals;
+}
+
+async function sweepEntries(
+  input: ExtraRootsInput,
+  root: ConductorReaperExtraRoot,
+  repository: string,
+  entries: readonly ExtraRootWorktree[],
+  records: ExtraRootRecords,
+  state: SweepState,
+): Promise<void> {
+  for (let index = 0; index < entries.length; index += 1) {
+    const worktree = entries[index] as ExtraRootWorktree;
+    if (await mustStop(input, state)) {
+      state.skipped += entries.length - index;
+      state.capped = true;
+      return;
+    }
+    const verdict = await safeJudge(input, root, worktree, records);
+    if (verdict.keep !== null) {
+      refuse(state, verdict.keep);
+      continue;
+    }
+    state.candidates += 1;
+    if (input.dryRun) {
+      state.wouldRemove.push(nameOf(worktree.path));
+      continue;
+    }
+    if (input.renew !== undefined && !(await input.renew())) {
+      state.skipped += entries.length - index;
+      state.capped = true;
+      return;
+    }
+    if (await safeRemove(input, repository, worktree.path)) {
+      state.removed += 1;
+    } else {
+      refuse(state, 'remove-refused');
+    }
+  }
+}
+
+async function sweepOneRoot(input: ExtraRootsInput, root: ConductorReaperExtraRoot, records: ExtraRootRecords, state: SweepState): Promise<void> {
+  const rootPath = trimSlash(root.path);
+  const repository = trimSlash(root.repository);
+  const why = extraRootRefusal(root, input.homeDir, input.poolRoots);
+  if (why !== null) {
+    refuse(state, `root-${why}`);
+    return;
+  }
+  let listed: readonly ExtraRootWorktree[] | null;
+  try {
+    listed = await input.host.listWorktrees(repository);
+  } catch {
+    listed = null;
+  }
+  if (listed === null) {
+    refuse(state, 'list-unreadable');
+    return;
+  }
+  state.rootsSwept += 1;
+  const entries = entriesUnder(listed, rootPath, repository);
+  state.registered += entries.length;
+  await sweepEntries(input, root, repository, entries, records, state);
+}
+
 /** One sweep over every extra root. Never throws; a refused entry is counted and never removed. */
 export async function sweepExtraRoots(input: ExtraRootsInput): Promise<ExtraRootsSummary> {
   if (input.records === null) {
     return { outcome: 'unknown', reason: 'records-unreadable' };
   }
-  const records = input.records;
-  const refusedByCode = new Map<string, number>();
-  const refuse = (code: string): void => {
-    refusedByCode.set(code, (refusedByCode.get(code) ?? 0) + 1);
-  };
-  let rootsSwept = 0;
-  let registered = 0;
-  let candidates = 0;
-  let removed = 0;
-  let skipped = 0;
-  let capped = false;
-  const wouldRemove: string[] = [];
-  const bound = input.maxRemovals;
-  const expired = (): boolean => input.deadlineAtMs !== undefined && Date.now() >= input.deadlineAtMs;
-
-  for (const root of input.roots) {
-    const rootPath = trimSlash(root.path);
-    const repository = trimSlash(root.repository);
-    const why = extraRootRefusal(root, input.homeDir, input.poolRoots);
-    if (why !== null) {
-      refuse(`root-${why}`);
-      continue;
-    }
-    let listed: readonly ExtraRootWorktree[] | null;
-    try {
-      listed = await input.host.listWorktrees(repository);
-    } catch {
-      listed = null;
-    }
-    if (listed === null) {
-      refuse('list-unreadable');
-      continue;
-    }
-    rootsSwept += 1;
-    // Only direct children of the root; the clone's own checkout (first entry) is never a candidate.
-    const entries = listed
-      .slice(1)
-      .filter((worktree) => worktree.path !== repository && worktree.path.startsWith(`${rootPath}/`) && !worktree.path.slice(rootPath.length + 1).includes('/'));
-    registered += entries.length;
-    for (let index = 0; index < entries.length; index += 1) {
-      const worktree = entries[index] as ExtraRootWorktree;
-      if (expired() || (bound !== undefined && removed >= bound && !input.dryRun)) {
-        skipped += entries.length - index;
-        capped = true;
-        break;
-      }
-      let verdict: Verdict;
-      try {
-        verdict = await judge(input, root, worktree, records);
-      } catch {
-        verdict = { keep: 'unknown' };
-      }
-      if (verdict.keep !== null) {
-        refuse(verdict.keep);
-        continue;
-      }
-      candidates += 1;
-      if (input.dryRun) {
-        wouldRemove.push(nameOf(worktree.path));
-        continue;
-      }
-      if (input.renew !== undefined && !(await input.renew())) {
-        skipped += entries.length - index;
-        capped = true;
-        break;
-      }
-      let ok = false;
-      try {
-        ok = await input.host.removeWorktree(repository, worktree.path);
-      } catch {
-        ok = false;
-      }
-      if (ok) {
-        removed += 1;
-      } else {
-        refuse('remove-refused');
-      }
-    }
+  if (!Number.isFinite(input.nowMs)) {
+    return { outcome: 'unknown', reason: 'invalid-now' };
   }
-  const refused = [...refusedByCode.values()].reduce((sum, n) => sum + n, 0);
+  const state: SweepState = {
+    rootsSwept: 0,
+    registered: 0,
+    candidates: 0,
+    removed: 0,
+    skipped: 0,
+    capped: false,
+    wouldRemove: [],
+    refusedByCode: new Map(),
+  };
+  for (const root of input.roots) {
+    await sweepOneRoot(input, root, input.records, state);
+  }
+  const refused = [...state.refusedByCode.values()].reduce((sum, n) => sum + n, 0);
   return {
     outcome: 'completed',
-    roots: rootsSwept,
-    registered,
-    candidates,
-    removed,
+    roots: state.rootsSwept,
+    registered: state.registered,
+    candidates: state.candidates,
+    removed: state.removed,
     refused,
-    refusedByCode: Object.fromEntries(refusedByCode),
-    skipped,
-    capped,
-    ...(input.dryRun ? { wouldRemove } : {}),
+    refusedByCode: Object.fromEntries(state.refusedByCode),
+    skipped: state.skipped,
+    capped: state.capped,
+    ...(input.dryRun ? { wouldRemove: state.wouldRemove } : {}),
   };
 }

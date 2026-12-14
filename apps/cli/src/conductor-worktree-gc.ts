@@ -750,6 +750,11 @@ async function sweepOrphanWorktrees(
 async function sweepExtraRootsPass(input: WorktreeGcInput, maxRemovals: number | undefined): Promise<ExtraRootsSummary> {
   const { runtime } = input;
   const reaperRoots = input.reaper.worktrees.extraRoots ?? [];
+  const nowMs = Date.parse(input.nowIso);
+  if (!Number.isFinite(nowMs)) {
+    // An invalid timestamp would make every idle check pass: nothing is swept.
+    return { outcome: 'unknown', reason: 'invalid-now' };
+  }
   try {
     const records = await withTimeout(readExtraRootRecords(runtime), WORKTREE_GC_CALL_TIMEOUT_MS * 4, input.hold).catch(() => null);
     const hosts = runtime.installation !== undefined && 'hosts' in runtime.installation ? (runtime.installation.hosts ?? {}) : {};
@@ -762,7 +767,7 @@ async function sweepExtraRootsPass(input: WorktreeGcInput, maxRemovals: number |
       records,
       host: input.extraRootHost ?? createExtraRootHost(),
       ...(forge !== undefined && typeof forge.readPullRequest === 'function' ? { forge } : {}),
-      nowMs: Date.parse(input.nowIso),
+      nowMs,
       dryRun: input.dryRun,
       ...(maxRemovals !== undefined ? { maxRemovals } : {}),
       ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),

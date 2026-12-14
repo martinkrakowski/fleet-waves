@@ -1,7 +1,7 @@
 // The extra-root worktree cleanup: every guard, the happy path, the idle windows, the forge read and the dry run,
 // over a fake host; plus the real host over a throwaway git repository.
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, symlinkSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -16,7 +16,7 @@ import {
   type ExtraRootWorktree,
   type ExtraRootsInput,
 } from '../conductor-extra-root-gc.js';
-import { createExtraRootHost, parseWorktreeList } from '../conductor-extra-root-host.js';
+import { createExtraRootHost, isCwdOfLiveProcess, parseWorktreeList } from '../conductor-extra-root-host.js';
 import { decisionOfSummary, sweepWorktrees } from '../conductor-worktree-gc.js';
 import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
 import type { FleetCliRuntime } from '../composition.js';
@@ -246,6 +246,39 @@ describe('extra-root worktree cleanup guards', () => {
   });
 });
 
+describe('live-process cwd check', () => {
+  it('counts a cwd inside the path, ignores one elsewhere, and fails closed on an unreadable entry', async () => {
+    const proc = mkdtempSync(join(tmpdir(), 'fake-proc-'));
+    try {
+      mkdirSync(join(proc, '10'));
+      symlinkSync('/srv/elsewhere', join(proc, '10', 'cwd'));
+      mkdirSync(join(proc, 'self'));
+      expect(await isCwdOfLiveProcess('/srv/wt/app/one', proc)).toBe(false);
+      mkdirSync(join(proc, '11'));
+      symlinkSync('/srv/wt/app/one/sub', join(proc, '11', 'cwd'));
+      expect(await isCwdOfLiveProcess('/srv/wt/app/one', proc)).toBe(true);
+      rmSync(join(proc, '11'), { recursive: true });
+      // A pid whose cwd cannot be read for a reason other than "gone" (here: not a link) is treated as in use.
+      mkdirSync(join(proc, '12', 'cwd'), { recursive: true });
+      expect(await isCwdOfLiveProcess('/srv/wt/app/one', proc)).toBe(true);
+      rmSync(join(proc, '12'), { recursive: true });
+      // A pid that vanished (no cwd entry: ENOENT) is absent.
+      mkdirSync(join(proc, '13'));
+      expect(await isCwdOfLiveProcess('/srv/wt/app/one', proc)).toBe(false);
+    } finally {
+      rmSync(proc, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('invalid timestamp', () => {
+  it('refuses the whole extra-root sweep, at the module and through sweepWorktrees', async () => {
+    const host = fakeHost();
+    expect(await run(host, { nowMs: Number.NaN })).toEqual({ outcome: 'unknown', reason: 'invalid-now' });
+    expect(host.removed).toEqual([]);
+  });
+});
+
 describe('parseWorktreeList', () => {
   it('reads path, head, branch, lock and prunable marks', () => {
     const text = [
@@ -273,6 +306,13 @@ describe('the real host over a throwaway repository', () => {
     return execFileSync('git', ['-c', 'user.email=t@example.test', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8' });
   }
 
+  /** The real host, with the process table swapped for an empty one (this machine's own table has unreadable entries). */
+  function quietHost(): ExtraRootHost {
+    const proc = mkdtempSync(join(tmpdir(), 'empty-proc-'));
+    dirs.push(proc);
+    return { ...createExtraRootHost(), isCwdOfLiveProcess: (path) => isCwdOfLiveProcess(path, proc) };
+  }
+
   function fixture() {
     const base = realpathSync(mkdtempSync(join(tmpdir(), 'extra-root-')));
     dirs.push(base);
@@ -292,7 +332,7 @@ describe('the real host over a throwaway repository', () => {
 
   it('removes a merged, idle, clean worktree and keeps its branch; refuses it while busy or recently changed', async () => {
     const { clone, trees, one } = fixture();
-    const host = createExtraRootHost();
+    const host = quietHost();
     const old = new Date('2026-01-01T00:00:00Z');
     for (const path of [one, join(one, 'f.txt'), join(one, '.git')]) {
       utimesSync(path, old, old);
@@ -329,7 +369,7 @@ describe('the real host over a throwaway repository', () => {
 
   it('keeps a dirty worktree, an unpushed one with its own commit, and a process cwd', async () => {
     const { clone, trees, one } = fixture();
-    const host = createExtraRootHost();
+    const host = quietHost();
     writeFileSync(join(one, 'f.txt'), 'changed\n');
     expect(await host.isTrackedClean(one)).toBe(false);
     git(one, 'checkout', '-q', '--', 'f.txt');
@@ -341,13 +381,6 @@ describe('the real host over a throwaway repository', () => {
     expect(await host.isAncestorOfOriginMain(clone, head)).toBe(false);
     expect(await host.isInRemoteBranch(clone, head)).toBe(false);
     expect(await host.removeWorktree(clone, join(trees, 'missing'))).toBe(false);
-    const child = (await import('node:child_process')).spawn('sleep', ['30'], { cwd: one });
-    try {
-      expect(await host.isCwdOfLiveProcess(one)).toBe(true);
-    } finally {
-      child.kill();
-    }
-    expect(await host.isCwdOfLiveProcess(join(trees, 'nope'))).toBe(false);
   });
 });
 
@@ -413,6 +446,13 @@ describe('sweepWorktrees wiring of the extra roots', () => {
     const summary = await sweepWorktrees({ runtime: rt, reaper: withRoots, nowIso: NOW, dryRun: false, extraRootHost: host });
     expect(summary.extraRoots).toEqual({ outcome: 'unknown', reason: 'records-unreadable' });
     expect(summary.retrySoon).toBe(true);
+    expect(host.removed).toEqual([]);
+  });
+
+  it('refuses the extra-root sweep when nowIso is not a timestamp', async () => {
+    const host = fakeHost({ list: [base, wt('free')] });
+    const summary = await sweepWorktrees({ runtime: runtime(), reaper: withRoots, nowIso: 'not-a-time', dryRun: false, extraRootHost: host });
+    expect(summary.extraRoots).toEqual({ outcome: 'unknown', reason: 'invalid-now' });
     expect(host.removed).toEqual([]);
   });
 
