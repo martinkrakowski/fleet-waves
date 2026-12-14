@@ -35,7 +35,7 @@ import {
   type StateFileDescriptor,
   type StateFileReadResult,
 } from '@fleet/work-execution';
-import { EVIDENCE_AND_ACCEPTANCE_STATE_FILES } from '@fleet/evidence-and-acceptance';
+import { EVIDENCE_AND_ACCEPTANCE_STATE_FILES, EvidenceAssessmentRepositoryAdapter } from '@fleet/evidence-and-acceptance';
 import { BRIEF_KNOWLEDGE_STATE_FILES } from '@fleet/brief-knowledge';
 import { OPERATOR_COORDINATION_STATE_FILES } from '@fleet/operator-coordination';
 
@@ -60,7 +60,7 @@ export const STATE_FILE_DESCRIPTORS: readonly StateFileDescriptor[] = [
   ...OPERATOR_COORDINATION_STATE_FILES,
 ];
 
-export const STATE_HELP = `Usage: fleet-v2 [--state-dir <path>] state check | state restore <file> --from <quarantine copy> [--yes] | state compact [--yes] | state migrate-journal [--rollback] [--yes] | state compact-run-journal | state lock-clear <lock or guard path> --yes --sole-writer
+export const STATE_HELP = `Usage: fleet-v2 [--state-dir <path>] state check | state restore <file> --from <quarantine copy> [--yes] | state compact [--yes] | state migrate-journal [--rollback] [--yes] | state compact-run-journal | state compact-assessments | state lock-clear <lock or guard path> --yes --sole-writer
 
 Read-only check of every JSON state store under the state directory
 (--state-dir or FLEET_STATE_DIR): one line per store file (ok, missing,
@@ -93,6 +93,11 @@ compact-run-journal folds the run journal's pending tail (run-journal.json.tail)
 the store's lock, leaving the single-file layout that older builds read. Run it before installing an older
 build; the release swap and rollback commands run it for you and refuse if it fails. Exit codes: 0 folded or
 nothing pending; 1 failed.
+
+compact-assessments folds the assessments store's pending delta (assessments.json.delta) into
+assessments.json under the store's lock, leaving the single-file layout that older builds read. Run it before
+installing an older build; the release swap and rollback commands run it for you and refuse if it fails.
+Exit codes: 0 folded or nothing pending; 1 failed.
 
 migrate-journal converts the legacy journal.json array into the segmented
 journal: journal/ holds sealed and active segments and MANIFEST.json, and
@@ -980,6 +985,7 @@ export async function stateCommand(
     subcommand !== 'compact' &&
     subcommand !== 'migrate-journal' &&
     subcommand !== 'compact-run-journal' &&
+    subcommand !== 'compact-assessments' &&
     subcommand !== 'lock-clear'
   ) {
     io.stderr(`Unknown state subcommand: ${subcommand === '' ? '(none)' : subcommand}\n${STATE_HELP}\n`);
@@ -1017,6 +1023,24 @@ export async function stateCommand(
       return 0;
     } catch {
       io.stderr('state compact-run-journal failed; run state check to see the run journal state\n');
+      return 1;
+    }
+  }
+  if (subcommand === 'compact-assessments') {
+    if (argv.length > 1) {
+      io.stderr(`state compact-assessments takes no arguments\n${STATE_HELP}\n`);
+      return 2;
+    }
+    try {
+      const result = await new EvidenceAssessmentRepositoryAdapter({ stateDir: options.stateDir }).compactDelta();
+      io.stdout(
+        result.outcome === 'none'
+          ? 'assessments: no pending delta\n'
+          : `assessments: folded ${result.folded} pending records into assessments.json\n`,
+      );
+      return 0;
+    } catch {
+      io.stderr('state compact-assessments failed; run state check to see the assessments state\n');
       return 1;
     }
   }
