@@ -7,7 +7,7 @@
  * reasons only — never file contents, keys or tokens.
  */
 
-import type { GhAuthObservation } from './gh-binary.js';
+import type { GhAuthObservation, GhPrChecksJsonObservation } from './gh-binary.js';
 import type { GateToolchainProbeResult } from './gate-toolchain.js';
 
 import type { SeatModel } from '@fleet/installation';
@@ -102,6 +102,12 @@ export interface DoctorProbes {
    * `DoctorProbes` fakes stay compatible.
    */
   ghAuth?(binaryPath: string): Promise<GhAuthObservation>;
+  /**
+   * CB16: whether the resolved `gh` documents `pr checks --json`, read from
+   * `gh pr checks --help` and `gh --version` only (no network call). Optional
+   * so existing `DoctorProbes` fakes stay compatible; absent emits no line.
+   */
+  ghPrChecksJson?(binaryPath: string): Promise<GhPrChecksJsonObservation>;
   /**
    * The opencode server on the host's own loopback port: does it answer, and
    * which models does it list? The probe asks the server on the host that

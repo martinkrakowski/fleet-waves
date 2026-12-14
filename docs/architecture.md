@@ -29,7 +29,7 @@ supplier-owned application contracts. The composition root constructs those
 adapters and injects them into use cases. The manifest's `adapter_bindings`
 records the intended delegation; generated stubs do not yet implement it. The
 cross-context invariants these dependencies must hold, each with the test that
-enforces it, are listed in [architecture/seam-register.md](architecture/seam-register.md).
+enforces it, are listed in [architecture/seam-register.md](architecture/seam-register.md). The design intent for the hosted multi-tenant offering is in [architecture/multi-tenant.md](architecture/multi-tenant.md).
 
 ## Behavioural contract
 

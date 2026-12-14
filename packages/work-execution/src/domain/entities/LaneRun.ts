@@ -42,13 +42,14 @@ import type {
   LaneRunParkRecord,
   LaneRunProvenance,
   LaneRunRecord,
+  LaneRunCiUnreadableRecord,
   LaneRunReviewRetryRecord,
   LaneRunReviewRetryStep,
   LaneRunSeatEscalationRecord,
   LaneRunTier,
   RunStopRefusalKind,
 } from '../lane-run-records.js';
-import { copyParkRecord, copySeatEscalation } from '../lane-run-records.js';
+import { CI_UNREADABLE_COUNT_CAP, copyParkRecord, copySeatEscalation } from '../lane-run-records.js';
 import type { LaneRunParkFindingView } from '../park-findings-view.js';
 import { parseParkClass } from '../park-class.js';
 import type { LaneRunParkClass } from '../park-class.js';
@@ -95,6 +96,7 @@ const OPTIONAL_RECORD_KEYS: readonly string[] = [
   'schemaVersion',
   'reviewTransportRetry',
   'seatEscalation',
+  'ciUnreadable',
 ];
 
 const PARKED_REQUIRED_KEYS: readonly string[] = ['reason', 'qualifier', 'parkedFrom', 'questionId'];
@@ -131,6 +133,8 @@ function proxyDetectorOf(isProxy: unknown): IsProxy {
 }
 const LEASE_KEYS: readonly string[] = ['holderId', 'fence', 'leaseUntilIso'];
 const REVIEW_RETRY_KEYS: readonly string[] = ['step', 'head12', 'count', 'nextRetryAtIso'];
+const CI_UNREADABLE_REQUIRED_KEYS: readonly string[] = ['head12', 'count'];
+const CI_UNREADABLE_OPTIONAL_KEYS: readonly string[] = ['firstUnknownAtIso'];
 const REVIEW_RETRY_HEAD12_PATTERN = /^[0-9a-f]{12}$/;
 
 export class LaneRun {
@@ -289,6 +293,9 @@ export class LaneRun {
       ...(this.record.seatEscalation === undefined
         ? {}
         : { seatEscalation: copySeatEscalation(this.record.seatEscalation) }),
+      ...(this.record.ciUnreadable === undefined
+        ? {}
+        : { ciUnreadable: this.record.ciUnreadable === null ? null : { ...this.record.ciUnreadable } }),
       ...(this.record.schemaVersion === undefined ? {} : { schemaVersion: this.record.schemaVersion }),
     };
   }
@@ -565,6 +572,7 @@ function readOptionalBranchFields(recordInput: Record<string, unknown>, isProxy:
   provenance: LaneRunProvenance | undefined;
   reviewTransportRetry: LaneRunReviewRetryRecord | null | undefined;
   seatEscalation: LaneRunSeatEscalationRecord | null | undefined;
+  ciUnreadable: LaneRunCiUnreadableRecord | null | undefined;
 } | { ok: false; error: string } {
   const runPolicyRevisionError = idError('runPolicyRevision', recordInput.runPolicyRevision);
   if (runPolicyRevisionError !== null) {
@@ -590,8 +598,13 @@ function readOptionalBranchFields(recordInput: Record<string, unknown>, isProxy:
   if (!seatEscalation.ok) {
     return { ok: false, error: seatEscalation.error };
   }
+  const ciUnreadable = readOptionalCiUnreadable(recordInput);
+  if (!ciUnreadable.ok) {
+    return { ok: false, error: ciUnreadable.error };
+  }
   return {
     ok: true,
+    ciUnreadable: ciUnreadable.ciUnreadable,
     branchName: branchName.branchName,
     baseBranch: baseBranch.baseBranch,
     provenance: provenance.provenance,
@@ -607,8 +620,10 @@ function optionalRecordFieldsOf(fields: {
   readonly provenance: LaneRunProvenance | undefined;
   readonly reviewTransportRetry: LaneRunReviewRetryRecord | null | undefined;
   readonly seatEscalation: LaneRunSeatEscalationRecord | null | undefined;
+  readonly ciUnreadable: LaneRunCiUnreadableRecord | null | undefined;
 }): Partial<LaneRunRecord> {
   return {
+    ...(fields.ciUnreadable === undefined ? {} : { ciUnreadable: fields.ciUnreadable }),
     ...(fields.branchName === undefined ? {} : { branchName: fields.branchName }),
     ...(fields.baseBranch === undefined ? {} : { baseBranch: fields.baseBranch }),
     ...(fields.provenance === undefined ? {} : { provenance: fields.provenance }),
@@ -718,6 +733,42 @@ function readOptionalReviewTransportRetry(recordInput: Record<string, unknown>):
       head12,
       count,
       nextRetryAtIso: new Date(nextRetryAtIso).toISOString(),
+    }),
+  };
+}
+
+/** `ciUnreadable` (CB16) is optional: absent stays absent, `null` is valid, otherwise `{ head12, count }` with an optional `firstUnknownAtIso`. */
+function readOptionalCiUnreadable(recordInput: Record<string, unknown>): {
+  ok: true;
+  ciUnreadable: LaneRunCiUnreadableRecord | null | undefined;
+} | { ok: false; error: string } {
+  if (!Object.hasOwn(recordInput, 'ciUnreadable')) {
+    return { ok: true, ciUnreadable: undefined };
+  }
+  if (recordInput.ciUnreadable === null) {
+    return { ok: true, ciUnreadable: null };
+  }
+  const snapshot = readPlainRecordWithOptionalKeys(recordInput.ciUnreadable, CI_UNREADABLE_REQUIRED_KEYS, CI_UNREADABLE_OPTIONAL_KEYS);
+  const head12: unknown = snapshot?.head12;
+  const count: unknown = snapshot?.count;
+  const firstUnknownAtIso: unknown = snapshot?.firstUnknownAtIso;
+  if (
+    snapshot === null ||
+    typeof head12 !== 'string' || !REVIEW_RETRY_HEAD12_PATTERN.test(head12) ||
+    typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 || count > CI_UNREADABLE_COUNT_CAP ||
+    (firstUnknownAtIso !== undefined && (
+      typeof firstUnknownAtIso !== 'string' || !LEASE_ISO_PATTERN.test(firstUnknownAtIso) ||
+      !isCalendarDateTime(firstUnknownAtIso) || Number.isNaN(Date.parse(firstUnknownAtIso))
+    ))
+  ) {
+    return { ok: false, error: 'LaneRun ciUnreadable is invalid' };
+  }
+  return {
+    ok: true,
+    ciUnreadable: Object.freeze({
+      head12,
+      count,
+      ...(firstUnknownAtIso === undefined ? {} : { firstUnknownAtIso: new Date(firstUnknownAtIso as string).toISOString() }),
     }),
   };
 }
