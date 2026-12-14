@@ -2753,6 +2753,24 @@ describe('free seats and the first pass (CB17)', () => {
       expect(retry.outcome).not.toBe('refused');
     });
 
+    it('a retry with a changed plan is refused, with the identical plan it passes', async () => {
+      const brief = (seatPlan: typeof invented) =>
+        briefFixture({ seatPlan, modelAssignment: { ...briefFixture().modelAssignment, model: 'model-example-2' } });
+      const open = makeHarness({ freeSeatBar: async () => [] });
+      open.failNextRunCreate();
+      expect((await open.useCase.startLaneRun(requestFixture({ tier: 2, brief: brief(invented) }))).outcome).toBe('incomplete');
+      const guarded = makeHarness({ seatCatalog: catalog, freeSeatBar: async () => [] });
+      for (const saved of await open.attemptRepoStore.listAllAttempts()) {
+        await guarded.attemptRepoStore.saveAttempt(saved);
+      }
+      const swapped = { ...invented, 'first-pass': [{ id: 'other-seat', model: 'model-example-2', tool: 'opencode' }] };
+      expect(await guarded.useCase.startLaneRun(requestFixture({ tier: 2, brief: brief(swapped) }))).toMatchObject({
+        outcome: 'refused',
+        reason: 'no-seat-plan',
+      });
+      expect((await guarded.useCase.startLaneRun(requestFixture({ tier: 2, brief: brief(invented) }))).outcome).not.toBe('refused');
+    });
+
     it('a plan of catalogue seats starts, and an unreadable catalogue refuses', async () => {
       const ok = makeHarness({ seatCatalog: catalog, freeSeatBar: async () => [] });
       expect((await ok.useCase.startLaneRun(requestFixture({ tier: 2, brief: briefFixture({ seatPlan: freePlan }) }))).outcome).toBe('started');

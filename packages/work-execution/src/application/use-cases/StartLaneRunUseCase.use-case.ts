@@ -557,10 +557,18 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         : null;
     };
     // CB17: a request plan cannot name a seat of its own, so its cost class is always the catalogue's.
-    // A retry of a start already under way (a saved attempt or a held reservation) keeps the plan it was
-    // frozen with: the match guards a new start, never an in-flight one. The free-seat bar and the
-    // dispatch check below still apply to it.
-    const startUnderWay = attempt !== null || (await this.heldReservationFor(request.attemptId)) !== null;
+    // A retry of a start whose attempt is saved keeps the plan that attempt was frozen with, and only
+    // that plan: the match guards a new plan, never an in-flight one. A different plan on the retry, or
+    // a start with no saved attempt (a held reservation carries no plan), is matched like a new start.
+    // The free-seat bar and the dispatch check below apply to every retry.
+    let startUnderWay = false;
+    if (attempt !== null && attempt.seatPlan !== null && attempt.seatPlan !== undefined) {
+      const frozen = SeatPlan.create(attempt.seatPlan);
+      startUnderWay =
+        frozen.success &&
+        frozen.value !== undefined &&
+        JSON.stringify(frozen.value.toJSON()) === JSON.stringify(planValue.toJSON());
+    }
     if (deps.seatCatalog !== undefined && !startUnderWay) {
       let catalogRead: ReturnType<SeatCatalogPort['readSeatCatalog']>;
       try {
