@@ -20,7 +20,7 @@ import type { ToolId } from '@fleet/tooling';
 
 import { renderAutoMergeStatus, summariseAutoMerge } from '../policy/auto-merge.js';
 
-import { checkGhAuthNonInteractive } from './gh-binary.js';
+import { checkGhAuthNonInteractive, checkGhPrChecksJson } from './gh-binary.js';
 import { NO_GATE_TOOLCHAIN_PROBE, gateToolchainVerdict } from './gate-toolchain.js';
 import type { DoctorLine, DoctorStatus } from './types.js';
 import type { DoctorProbes, DiskQuotaUsage } from './probes.js';
@@ -1021,10 +1021,24 @@ async function ghBinaryLines(probes: DoctorProbes): Promise<DoctorLine[]> {
   }
   if (gh.resolved !== undefined) {
     const resolved = line('gh-binary', 'gh', 'resolved', 'PASS', gh.resolved);
+    // CB16: the offline `pr checks --json` support line; none when the probe is not configured.
+    const prChecksProbe = probes.ghPrChecksJson;
+    const prChecksLines: DoctorLine[] = [];
+    if (prChecksProbe !== undefined) {
+      const found = await safely(() =>
+        checkGhPrChecksJson(gh.resolved!, gh.candidates, () => prChecksProbe.call(probes, gh.resolved!)),
+      );
+      prChecksLines.push(
+        found === undefined
+          ? line('gh-binary', 'gh', 'gh-pr-checks-json', 'UNKNOWN', 'gh pr checks help probe failed')
+          : line(found.scope, found.subject, found.check, found.status, found.detail),
+      );
+    }
     if (probes.ghAuth === undefined) {
       return [
         resolved,
         line('gh-binary', 'gh', 'auth-non-interactive', 'UNKNOWN', 'gh auth probe not configured'),
+        ...prChecksLines,
       ];
     }
     const authLine = await safely(() =>
@@ -1036,11 +1050,13 @@ async function ghBinaryLines(probes: DoctorProbes): Promise<DoctorLine[]> {
       return [
         resolved,
         line('gh-binary', 'gh', 'auth-non-interactive', 'UNKNOWN', 'gh non-interactive auth probe failed'),
+        ...prChecksLines,
       ];
     }
     return [
       resolved,
       line(authLine.scope, authLine.subject, authLine.check, authLine.status, authLine.detail),
+      ...prChecksLines,
     ];
   }
   return [

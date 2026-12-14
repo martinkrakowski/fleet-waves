@@ -96,6 +96,98 @@ describe('assessConfigHealth chains', () => {
       expect(assessConfigHealth(input)).toEqual({ chains: [], reaper: 'absent', ordering: [] });
     }
   });
+
+  it('warns when an agy seat names an agent or a variant and another seat stays usable', () => {
+    const labels: Record<string, unknown>[] = [{ agent: 'lane' }, { variant: 'low' }, { agent: 'lane', variant: 'low' }, { agent: ' lane ' }];
+    for (const label of labels) {
+      const health = assessConfigHealth(
+        model({ tools: ['opencode', 'agy'], seats: [seat('a', { tool: 'agy', ...label }), seat('b', { tool: 'opencode' })], chains: { fix: [{ seatId: 'a' }, { seatId: 'b' }] } }),
+      );
+      expect(health.chains[0]).toMatchObject({ severity: 'warning', steps: 2, usable: 1, unavailable: [{ seatId: 'a', reason: 'agent-unsupported' }] });
+      const messages = configHealthMessages(health);
+      expect(messages.warnings[0]).toContain('a(agent-unsupported)');
+      expect(messages.errors).toEqual([]);
+      expect(JSON.stringify(messages)).not.toMatch(/lane|low/);
+    }
+  });
+
+  it('is an error when every agy seat of the chain names an agent or variant', () => {
+    const health = assessConfigHealth(
+      model({ tools: ['agy'], seats: [seat('a', { tool: 'agy', agent: 'lane' }), seat('b', { tool: 'agy', variant: 'low' })], chains: { implementer: [{ seatId: 'a' }, { seatId: 'b' }] } }),
+    );
+    expect(health.chains[0]).toMatchObject({ severity: 'error', usable: 0, steps: 2 });
+    expect(configHealthMessages(health).errors).toEqual(['chains.implementer: no usable seat (a(agent-unsupported),b(agent-unsupported))']);
+    const undeclared = assessConfigHealth(model({ tools: undefined, seats: [seat('a', { tool: 'agy', agent: 'lane' })], chains: { implementer: [{ seatId: 'a' }] } }));
+    expect(undeclared.chains[0]?.severity).toBe('error');
+    expect(configHealthMessages(undeclared).errors).toEqual(['chains.implementer: no usable seat (a(agent-unsupported))']);
+  });
+
+  it('keeps an agy seat usable when agent and variant are absent or blank', () => {
+    const labels: Record<string, unknown>[] = [{}, { agent: '' }, { variant: '' }, { agent: ' ' }, { variant: '\t\n' }];
+    for (const label of labels) {
+      const health = assessConfigHealth(model({ tools: ['agy'], seats: [seat('a', { tool: 'agy', ...label })], chains: { implementer: [{ seatId: 'a' }] } }));
+      expect(health.chains[0]?.severity).toBe('ok');
+      expect(health.chains[0]?.unavailable).toEqual([]);
+    }
+    const undeclared = assessConfigHealth(model({ tools: undefined, seats: [seat('a', { tool: 'agy' })], chains: { implementer: [{ seatId: 'a' }] } }));
+    expect(undeclared.chains[0]?.severity).toBe('ok');
+  });
+
+  it('leaves a non-agy seat usable when it names an agent and a variant', () => {
+    const health = assessConfigHealth(model({ tools: ['opencode'], seats: [seat('a', { agent: 'lane', variant: 'low' })], chains: { implementer: [{ seatId: 'a' }] } }));
+    expect(health.chains[0]?.severity).toBe('ok');
+    expect(health.chains[0]?.unavailable).toEqual([]);
+  });
+
+  it('treats a getter and a non-string agent or variant as absent', () => {
+    const getterSeat = {
+      id: 'a',
+      tool: 'agy',
+      model: 'm',
+      roles: ['implementer'],
+      costClass: 'paid',
+      get agent(): string {
+        throw new Error('boom');
+      },
+      get variant(): string {
+        throw new Error('boom');
+      },
+    };
+    const getterHealth = assessConfigHealth(model({ tools: ['agy', 'opencode'], seats: [getterSeat, seat('b')], chains: { implementer: [{ seatId: 'a' }, { seatId: 'b' }] } }));
+    expect(getterHealth.chains[0]).toMatchObject({ severity: 'ok', usable: 2 });
+    expect(configHealthMessages(getterHealth)).toEqual({ warnings: [], errors: [] });
+    for (const value of [1, true, false, null, {}, ['lane']]) {
+      for (const key of ['agent', 'variant']) {
+        const health = assessConfigHealth(model({ tools: ['agy'], seats: [seat('a', { tool: 'agy', [key]: value })], chains: { implementer: [{ seatId: 'a' }] } }));
+        expect(health.chains[0]?.severity).toBe('ok');
+      }
+    }
+  });
+
+  it('keeps the existing reason when the seat is already unavailable or the tool is unreadable', () => {
+    const unhealthy = assessConfigHealth(model({ tools: ['agy'], seats: [seat('a', { tool: 'agy', agent: 'lane', health: 'unhealthy' })], chains: { implementer: [{ seatId: 'a' }] } }));
+    expect(unhealthy.chains[0]?.unavailable).toEqual([{ seatId: 'a', reason: 'unhealthy' }]);
+    const noProvider = assessConfigHealth(model({ tools: ['opencode'], seats: [seat('a', { tool: 'agy', agent: 'lane' })], chains: { implementer: [{ seatId: 'a' }] } }));
+    expect(noProvider.chains[0]?.unavailable).toEqual([{ seatId: 'a', reason: 'no-provider' }]);
+    const unreadableTools = assessConfigHealth(model({ tools: 'invalid', seats: [seat('a', { tool: 'agy', agent: 'lane' })], chains: { implementer: [{ seatId: 'a' }] } }));
+    expect(unreadableTools.chains[0]?.unavailable).toEqual([{ seatId: 'a', reason: 'unreadable' }]);
+    const throwingTool = {
+      id: 'a',
+      get tool(): string {
+        throw new Error('boom');
+      },
+      model: 'm',
+      roles: ['implementer'],
+      costClass: 'paid',
+      agent: 'lane',
+    };
+    const toolGetter = assessConfigHealth(model({ tools: ['agy'], seats: [throwingTool], chains: { implementer: [{ seatId: 'a' }] } }));
+    expect(toolGetter.chains[0]?.unavailable).toEqual([{ seatId: 'a', reason: 'no-provider' }]);
+    const toolNumber = assessConfigHealth(model({ tools: ['agy'], seats: [seat('a', { tool: 1, agent: 'lane' })], chains: { implementer: [{ seatId: 'a' }] } }));
+    expect(toolNumber.chains[0]?.unavailable).toEqual([{ seatId: 'a', reason: 'no-provider' }]);
+    const undeclaredGetter = assessConfigHealth(model({ tools: undefined, seats: [throwingTool], chains: { implementer: [{ seatId: 'a' }] } }));
+    expect(undeclaredGetter.chains[0]?.severity).toBe('ok');
+  });
 });
 
 describe('assessReaper', () => {

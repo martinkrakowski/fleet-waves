@@ -122,6 +122,7 @@ function copy(record: LaneRunRecord): LaneRunRecord {
           record.reviewTransportRetry === null ? null : { ...record.reviewTransportRetry },
       }),
     ...(record.seatEscalation === undefined ? {} : { seatEscalation: copySeatEscalation(record.seatEscalation) }),
+    ...(record.ciUnreadable === undefined ? {} : { ciUnreadable: record.ciUnreadable === null ? null : { ...record.ciUnreadable } }),
     schemaVersion: LANE_RUN_STORE_VERSION_POLICY.writerVersion,
   };
 }

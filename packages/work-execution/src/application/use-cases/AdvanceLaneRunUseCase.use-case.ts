@@ -88,11 +88,13 @@ import { isCalendarDateTime } from '../../domain/plain-record-reads.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../domain/lane-run-decider.js';
 import { nextLaneRunAction } from '../../domain/lane-run-decider.js';
+import { ciUnreadableExhausted } from '../../domain/lane-run-records.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './advance-lane-run/step-context.js';
 import {
   appendConduct,
   performEnter,
   performPark,
+  trackCiUnreadable,
   raiseParkNotice,
   refusedResult,
   saveOrRefuse,
@@ -481,12 +483,29 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
   }
 
   private async performDecision(
-    record: LaneRunRecord,
+    recordIn: LaneRunRecord,
     gathered: GatheredLaneRunFacts,
     decision: LaneRunDecision,
     request: AdvanceLaneRunRequest,
   ): Promise<AdvanceLaneRunResult> {
     const facts = gathered.facts;
+    // CB16: count this pass's `unknown` CI read (or clear the count on a known read) before acting.
+    // A deciding park skips the count: the park itself clears it.
+    // A pending `ci` intent reconciled while CI reads unknown is the same wait and counts (and parks) the same.
+    const reconcilingUnknownCi =
+      decision.kind === 'reconcile' && decision.step === 'ci' && facts.ci === 'unknown' && facts.state === 'watching-ci';
+    if (reconcilingUnknownCi && ciUnreadableExhausted(recordIn, facts.head12, Date.parse(request.nowIso))) {
+      return performPark(this.ctx, recordIn, 'ci-unreadable', null, facts.state, request);
+    }
+    const tracked = decision.kind === 'park'
+      ? { ok: true as const, record: recordIn }
+      : await trackCiUnreadable(
+        this.ctx, recordIn, facts, reconcilingUnknownCi || (decision.kind === 'wait' && decision.reason === 'ci-unknown'), request,
+      );
+    if (!tracked.ok) {
+      return tracked.result;
+    }
+    const record = tracked.record;
     if (decision.kind === 'done') {
       return { outcome: 'done' };
     }
