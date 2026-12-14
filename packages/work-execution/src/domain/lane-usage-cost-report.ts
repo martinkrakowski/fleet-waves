@@ -575,8 +575,13 @@ export function buildLaneUsageCostReport(input: unknown, isProxy: IsProxy): Lane
     const key = laneKey(lane.runId, lane.attemptId);
     const rows = rowsByLane.get(key) ?? [];
     const infraUsdEstimate = infraEstimateOf(lane.runnerMinutes, infraUsdPerHourEstimate, overflow);
+    // A lane's total is known only when none of its components is missing: an
+    // unknown-cost attempt, or unmeasured runner minutes under a declared rate,
+    // would make the sum understate the lane, so it stays `null`.
+    const componentsKnown = lane.cost.unknownCount === 0 &&
+      (infraUsdPerHourEstimate === null || lane.unmeasuredAttempts === 0);
     let laneCostUsd: number | null = null;
-    if (lane.cost.meteredUsd !== null || infraUsdEstimate !== null) {
+    if (componentsKnown && (lane.cost.meteredUsd !== null || infraUsdEstimate !== null)) {
       laneCostUsd = checked((lane.cost.meteredUsd ?? 0) + (infraUsdEstimate ?? 0), overflow);
     }
     let planQuotaAttempts = 0;

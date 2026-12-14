@@ -956,6 +956,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       usage: opencodeUsage,
       processTreeTermination,
       spendLedger,
+      usageLog: laneUsageLog,
       isProxy: types.isProxy,
     }),
     prepareFixAttempt: new PrepareFixAttemptUseCase({

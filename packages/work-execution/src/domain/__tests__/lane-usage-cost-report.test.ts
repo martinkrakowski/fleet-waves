@@ -236,6 +236,31 @@ describe('buildLaneUsageCostReport', () => {
     expect(report.mergedLanes.fullyLoadedCostPerMergedLaneUsd).toBeNull();
   });
 
+  it('leaves laneCostUsd null for a lane mixing a known metered cost with an unknown-cost attempt', () => {
+    const rows = [
+      makeRow({ attemptId: 'a1', runId: 'r1', costUsd: 2 }),
+      makeRow({
+        attemptId: 'a2', runId: 'r1', costUsd: null, costBasis: 'unknown', billing: 'unknown',
+        source: 'unavailable', runnerMinutes: 1, wallSeconds: null, steps: null,
+        tokensInput: null, tokensOutput: null, tokensReasoning: null,
+        tokensCacheRead: null, tokensCacheWrite: null,
+      }),
+      makeRow({ attemptId: 'a3', runId: 'r2', costUsd: 4 }),
+    ];
+    const runMeta = [makeMeta({ runId: 'r1' }), makeMeta({ runId: 'r2' })];
+    const report = okOrThrow(makeInput({ rows, runMeta }));
+
+    const mixed = report.lanes.find((lane) => lane.runId === 'r1');
+    expect(mixed!.cost.meteredUsd).toBe(2);
+    expect(mixed!.laneCostUsd).toBeNull();
+    expect(report.lanes.find((lane) => lane.runId === 'r2')!.laneCostUsd).toBe(4);
+    expect(report.mergedLanes.mergedLaneCount).toBe(2);
+    expect(report.mergedLanes.measuredCostLaneCount).toBe(1);
+    expect(report.mergedLanes.medianCostUsd).toBe(4);
+    expect(report.mergedLanes.p95CostUsd).toBe(4);
+    expect(report.mergedLanes.fullyLoadedCostPerMergedLaneUsd).toBeNull();
+  });
+
   it('separates plan-quota seats from metered spend and records omissions', () => {
     const rows = [
       makeRow({ attemptId: 'a1', billing: 'metered', costUsd: 2, costBasis: 'metered', model: 'model-a' }),
