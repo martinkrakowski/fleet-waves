@@ -90,6 +90,7 @@ export interface LaneRunJournalAdapterOptions {
    * Reading and compacting a tail never depend on it.
    */
   readonly tailAppend?: boolean;
+  /**
    * How long an append waits for the journal lock before `FileLockTimeoutError`; defaults to
    * `RUN_JOURNAL_DEFAULT_LOCK_WAIT_MS`. Reads never take the lock.
    */
