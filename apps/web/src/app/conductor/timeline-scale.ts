@@ -276,7 +276,8 @@ export type LaneRunWaitReason =
   | "facts-inconsistent"
   | "stop-draining"
   | "stop-grace-exceeded"
-  | "gate-congested";
+  | "gate-congested"
+  | "halted";
 
 export const LANE_RUN_WAIT_REASONS: ReadonlySet<string> = new Set([
   "admission",
@@ -296,6 +297,7 @@ export const LANE_RUN_WAIT_REASONS: ReadonlySet<string> = new Set([
   "stop-draining",
   "stop-grace-exceeded",
   "gate-congested",
+  "halted",
 ]);
 
 /** One overlay sample per recorded pass: active runs and wait counts. */

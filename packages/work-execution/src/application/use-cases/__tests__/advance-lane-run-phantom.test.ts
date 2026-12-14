@@ -194,6 +194,6 @@ describe('advance parks a flagged phantom run (PF2)', () => {
     }
     const halted = await harnessFor('running');
     const result = await advance(halted.deps, { worktreePhantom: true, halted: true });
-    expect(result).toMatchObject({ outcome: 'parked', reason: 'halted' });
+    expect(result).toMatchObject({ outcome: 'waiting', reason: 'halted' });
   });
 });

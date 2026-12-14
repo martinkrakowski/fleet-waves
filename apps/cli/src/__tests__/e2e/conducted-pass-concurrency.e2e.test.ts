@@ -198,7 +198,7 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted pass concurrency 2
       expect(state.createdIds).toEqual([firstSession]);
 
       // The run whose attempt holds the created session dispatched; the other
-      // run's attempt never got one and its run is parked `halted`.
+      // run's attempt never got one and its run waits (CB20), not parked.
       const attemptFirst = await fixture.runtime.execution.attemptRepository.findAttemptById(fixture.attemptId);
       const attemptSecond = await fixture.runtime.execution.attemptRepository.findAttemptById(fixture.attemptId2!);
       expect(attemptFirst).not.toBeNull();
@@ -210,8 +210,7 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted pass concurrency 2
       expect(siblingAttempt.sessionId).toBeNull();
       const siblingRun = await runRecordOf(fixture, siblingRunId);
       expect(siblingRun).not.toBeNull();
-      expect(siblingRun!.parked).not.toBeNull();
-      expect(siblingRun!.parked!.reason).toBe('halted');
+      expect(siblingRun!.parked).toBeNull();
     } finally {
       await fixture.runtime.conductor.halt.set({ halted: false, nowIso: new Date().toISOString() });
     }

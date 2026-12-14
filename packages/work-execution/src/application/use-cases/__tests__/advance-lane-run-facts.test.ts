@@ -422,22 +422,15 @@ describe('AdvanceLaneRunUseCase facts (K4-4b)', () => {
     expect(harness.admissionCalls).toHaveLength(1);
   });
 
-  it('test 2: while halted a prepared attempt parks halted and never admits', async () => {
+  it('test 2: while halted a prepared attempt waits halted (CB20) and never admits', async () => {
     const harness = await makeHarness(runRecord(), [attemptFixture()]);
     const result = await advance(harness, { halted: true });
-    expect(result).toEqual({ outcome: 'parked', reason: 'halted', qualifier: null });
+    expect(result).toEqual({ outcome: 'waiting', reason: 'halted' });
     expect(harness.admissionCalls).toEqual([]);
     const after = await harness.runRepo.get(RUN_ID);
-    expect(after?.parked).toEqual({
-      reason: 'halted',
-      qualifier: null,
-      parkedFrom: 'ready',
-      questionId: null,
-      class: 'other',
-    });
-    expect(after?.parkCount).toBe(1);
-    expect(after?.revision).toBe(2);
-    expect(await lastJournalState(harness)).toBe('parked');
+    expect(after?.parked).toBeNull();
+    expect(after?.parkCount).toBe(0);
+    expect(await lastJournalState(harness)).toBeNull();
   });
 
   it('test 3: a running attempt with a session is reconciled; an ended answer enters collecting', async () => {
