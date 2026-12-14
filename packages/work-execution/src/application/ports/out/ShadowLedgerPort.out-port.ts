@@ -37,6 +37,8 @@ export interface ShadowSeat {
 export interface ShadowPendingEntry {
   readonly kind: 'shadow-pending';
   readonly attemptId: string;
+  /** The dispatch run that produced the attempt; the observer joins on it. */
+  readonly runId: string;
   readonly jobId: string;
   readonly leaseId: string;
   readonly epoch: number;

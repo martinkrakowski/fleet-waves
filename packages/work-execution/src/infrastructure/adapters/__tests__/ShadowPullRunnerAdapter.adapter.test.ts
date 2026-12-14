@@ -36,6 +36,7 @@ const REQUEST: StartRunnerSessionRequest = {
   agent: 'build',
   model: 'model-a',
   variant: 'v1',
+  runId: 'run-request-1',
 };
 
 const STARTED: StartRunnerSessionResult = { outcome: 'started', sessionId: 'ssh-1' };
@@ -93,6 +94,7 @@ describe('ShadowPullRunnerAdapter', () => {
       inner,
       ledger,
       runnerId: 'runner-1',
+      runId: 'run-1',
       repository: 'acme/app',
       nowIso: () => NOW,
       ...extra,
@@ -112,6 +114,7 @@ describe('ShadowPullRunnerAdapter', () => {
           inner,
           ledger: realLedger(),
           runnerId: 'runner-1',
+          runId: 'run-1',
           repository: 'acme/app',
         }),
     ).toThrow(new TypeError('ShadowPullRunnerAdapter requires mode "shadow"'));
@@ -170,6 +173,7 @@ describe('ShadowPullRunnerAdapter', () => {
       {
         kind: 'shadow-pending',
         attemptId: 'attempt-1',
+        runId: 'run-request-1',
         jobId: 'attempt-1.s1',
         leaseId: 'attempt-1.s1.l1',
         epoch: 1,
@@ -185,6 +189,23 @@ describe('ShadowPullRunnerAdapter', () => {
       },
     ]);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('records the run id from the request, falling back to the constructor runId', async () => {
+    const ledger = realLedger();
+    const runner = decorate(fakeInner(async () => STARTED), ledger);
+    const withoutRequestRunId = { ...REQUEST, runId: undefined } as StartRunnerSessionRequest;
+    await runner.startSession(withoutRequestRunId);
+    await runner.startSession(REQUEST);
+
+    const read = await ledger.readEntries();
+    expect(read.ok).toBe(true);
+    if (!read.ok) return;
+    const pending = read.entries.filter((entry) => entry.kind === 'shadow-pending');
+    expect(pending.map((entry) => (entry.kind === 'shadow-pending' ? entry.runId : null))).toEqual([
+      'run-1',
+      'run-request-1',
+    ]);
   });
 
   it('two concurrent starts for one attempt get distinct job ids', async () => {

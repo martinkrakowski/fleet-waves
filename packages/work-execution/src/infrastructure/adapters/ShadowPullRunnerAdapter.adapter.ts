@@ -33,6 +33,8 @@ export interface ShadowPullRunnerAdapterOptions {
   readonly ledger: ShadowLedgerPort;
   /** The runner id recorded on every pending entry. */
   readonly runnerId: string;
+  /** The dispatch run id recorded on every pending entry. */
+  readonly runId: string;
   /**
    * The work order's repository. StartRunnerSessionRequest carries none, so the
    * composition root reads it from the run's work order and passes it here.
@@ -76,6 +78,7 @@ export class ShadowPullRunnerAdapter implements ExecutionRunnerPort {
   private readonly inner: ExecutionRunnerPort;
   private readonly ledger: ShadowLedgerPort;
   private readonly runnerId: string;
+  private readonly runId: string;
   private readonly repository: string;
   private readonly timeoutMs: number;
   private readonly nowIso: () => string;
@@ -98,10 +101,14 @@ export class ShadowPullRunnerAdapter implements ExecutionRunnerPort {
     if (!isNonBlank(options.runnerId) || !isNonBlank(options.repository)) {
       throw new TypeError('ShadowPullRunnerAdapter requires a non-blank runnerId and repository');
     }
+    if (!isNonBlank(options.runId)) {
+      throw new TypeError('ShadowPullRunnerAdapter requires a non-blank runId');
+    }
     const inner = options.inner;
     this.inner = inner;
     this.ledger = options.ledger;
     this.runnerId = options.runnerId;
+    this.runId = options.runId;
     this.repository = options.repository;
     this.timeoutMs = clampTimeout(options.lockTimeoutMs);
     this.nowIso = options.nowIso ?? (() => new Date().toISOString());
@@ -145,6 +152,7 @@ export class ShadowPullRunnerAdapter implements ExecutionRunnerPort {
       if (result.outcome !== 'started') return;
       const input: ShadowLedgerPendingInput = {
         attemptId: request.attemptId,
+        runId: isNonBlank(request.runId) ? request.runId : this.runId,
         runnerId: this.runnerId,
         baseCommit: request.baseCommit,
         sshSessionId: result.sessionId,

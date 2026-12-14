@@ -10,6 +10,7 @@ const LEDGER_RELATIVE = path.join('shadow-pull', 'ledger.jsonl');
 function pendingInput(attemptId = 'attempt-1', overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     attemptId,
+    runId: 'run-1',
     runnerId: 'runner-1',
     baseCommit: 'base-sha',
     sshSessionId: 'ssh-1',
@@ -141,6 +142,7 @@ describe('ShadowLedgerFileAdapter', () => {
       '[]',
       '"text"',
       JSON.stringify({ kind: 'shadow-skipped', attemptId: 'attempt-1' }),
+      JSON.stringify({ ...JSON.parse(good.split('\n')[0]), runId: undefined }),
       JSON.stringify({ ...JSON.parse(good.split('\n')[0]), extra: true }),
       JSON.stringify({ ...JSON.parse(good.split('\n')[0]), epoch: 0 }),
       JSON.stringify({ ...JSON.parse(good.split('\n')[0]), epoch: 1.5 }),
@@ -205,6 +207,7 @@ describe('ShadowLedgerFileAdapter', () => {
       jobId: 'attempt-1.s1',
       leaseId: 'attempt-1.s1.l1',
       epoch: Number.MAX_SAFE_INTEGER,
+      runId: 'run-1',
       runnerId: 'runner-1',
       baseCommit: 'base-sha',
       sshSessionId: 'ssh-1',

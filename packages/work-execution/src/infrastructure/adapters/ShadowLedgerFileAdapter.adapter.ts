@@ -66,6 +66,7 @@ const ADMISSION_REASON_CODES: readonly ShadowAdmissionRefusalCode[] = [
 
 const PENDING_INPUT_KEYS = [
   'attemptId',
+  'runId',
   'runnerId',
   'baseCommit',
   'sshSessionId',
@@ -155,6 +156,7 @@ function isJobState(value: unknown): value is ShadowJobState {
 
 interface PendingFields {
   readonly attemptId: string;
+  readonly runId: string;
   readonly runnerId: string;
   readonly baseCommit: string;
   readonly sshSessionId: string;
@@ -167,14 +169,15 @@ interface PendingFields {
 }
 
 function readPendingFields(record: Snapshot): PendingFields | null {
-  const { attemptId, runnerId, baseCommit, sshSessionId, at, repository, worktree, briefRef, seat, timeoutSeconds } =
+  const { attemptId, runId, runnerId, baseCommit, sshSessionId, at, repository, worktree, briefRef, seat, timeoutSeconds } =
     record;
-  if (!isIdentifier(attemptId) || !isIdentifier(runnerId)) return null;
+  if (!isIdentifier(attemptId) || !isIdentifier(runId) || !isIdentifier(runnerId)) return null;
   if (!isBounded(baseCommit) || !isBounded(sshSessionId) || !isTimestamp(at)) return null;
   if (!isBounded(repository) || !isBounded(worktree, PATH_MAX) || !isBounded(briefRef, PATH_MAX)) return null;
   if (!isSeat(seat) || !isSafePositiveInteger(timeoutSeconds)) return null;
   return {
     attemptId,
+    runId,
     runnerId,
     baseCommit,
     sshSessionId,
@@ -266,6 +269,7 @@ function pendingEntry(fields: PendingFields, jobId: string, epoch: number): Shad
   return {
     kind: 'shadow-pending',
     attemptId: fields.attemptId,
+    runId: fields.runId,
     jobId,
     leaseId: `${jobId}.l1`,
     epoch,
