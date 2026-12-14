@@ -156,6 +156,20 @@ describe('ProjectProfileReadAdapter clone barePath', () => {
       readWith({ outcome: 'found', profile: throwingClonesGetter }),
     ).rejects.toThrow('ProjectProfileReadAdapter received a malformed profile for project-atlas');
 
+    // A revoked Proxy as the clones map or as a clone value throws its own
+    // TypeError from `Array.isArray`: the malformed-profile error, never the
+    // raw TypeError.
+    const revokedMap = Proxy.revocable(validClones, {});
+    revokedMap.revoke();
+    await expect(readWith(foundAnswer(revokedMap.proxy))).rejects.toThrow(
+      'ProjectProfileReadAdapter received a malformed profile for project-atlas',
+    );
+    const revokedClone = Proxy.revocable(validClones.host1, {});
+    revokedClone.revoke();
+    await expect(readWith(foundAnswer({ host1: revokedClone.proxy }))).rejects.toThrow(
+      'ProjectProfileReadAdapter received a malformed profile for project-atlas',
+    );
+
     // Outcomes that stay as they are: no delegate, not-found, rejected, other.
     await expect(new ProjectProfileReadAdapter().readProjectProfile('p')).rejects.toThrow(
       'Not implemented: ProjectProfileReadAdapter',

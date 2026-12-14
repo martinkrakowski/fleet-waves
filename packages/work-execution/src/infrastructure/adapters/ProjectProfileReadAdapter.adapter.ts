@@ -29,12 +29,17 @@ function malformed(projectId: string): Error {
   return new Error(`ProjectProfileReadAdapter received a malformed profile for ${projectId}`);
 }
 
-/** True when `value` is a plain object; the prototype read is caught, so a hostile Proxy is not plain rather than an escaping error. */
+/**
+ * True when `value` is a plain object. Every check — including
+ * `Array.isArray`, which throws on a revoked Proxy — runs inside the
+ * try/catch, so a hostile Proxy is reported as not plain instead of letting
+ * its own TypeError escape the caller.
+ */
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return false;
-  }
   try {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      return false;
+    }
     const proto: unknown = Object.getPrototypeOf(value);
     return proto === Object.prototype || proto === null;
   } catch {

@@ -171,28 +171,72 @@ export class ProjectProfile {
   private static readClones(clones: ProjectProfileInput['clones']): Readonly<Record<string, ClonePaths>> {
     const empty = clones === undefined;
     const source = empty ? {} : clones;
-    if (typeof source !== 'object' || source === null || Array.isArray(source)) {
-      throw new Error('ProjectProfile requires a clones map');
+    // Every reflection on the untrusted clones map is wrapped: a revoked
+    // Proxy can make even `Array.isArray` throw, and every such throw is the
+    // required clones-map refusal, never the trap's own error.
+    const mapError = new Error('ProjectProfile requires a clones map');
+    let mapShape = false;
+    try {
+      mapShape = typeof source === 'object' && source !== null && !Array.isArray(source);
+    } catch {
+      mapShape = false;
+    }
+    if (!mapShape) {
+      throw mapError;
+    }
+    // The map's own descriptors are materialized in one guarded call, so a
+    // map getter never runs (`Object.entries` would invoke it and propagate
+    // a Proxy error). Materializing every own descriptor is the accepted
+    // enumeration cost: the whole key set is read before any entry is used,
+    // so the bound is the map's own-key count times a constant.
+    let mapDescriptors: Record<string, PropertyDescriptor>;
+    try {
+      mapDescriptors = Object.getOwnPropertyDescriptors(source);
+    } catch {
+      throw mapError;
     }
     const copy: Record<string, ClonePaths> = {};
-    for (const [key, clone] of Object.entries(source)) {
+    for (const key of Object.keys(mapDescriptors)) {
+      // Object.entries only saw enumerable string keys, so a symbol key or a
+      // non-enumerable property stays ignored, as before.
+      const entry = mapDescriptors[key];
+      if (!entry.enumerable) {
+        continue;
+      }
+      if (entry.get !== undefined || entry.set !== undefined) {
+        throw mapError;
+      }
+      const clone = entry.value;
       if (!isValidHostName(key) || FORBIDDEN_FIELD_PATTERN.test(key)) {
         throw new Error(`ProjectProfile clone host name is invalid: ${key}`);
       }
-      if (typeof clone !== 'object' || clone === null || Array.isArray(clone)) {
+      // The same wrapped shape check as the map itself: a revoked Proxy as a
+      // clone value throws from `Array.isArray` and is refused with the
+      // clone's own error.
+      let cloneShape = false;
+      try {
+        cloneShape = typeof clone === 'object' && clone !== null && !Array.isArray(clone);
+      } catch {
+        cloneShape = false;
+      }
+      if (!cloneShape) {
         throw new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
       }
       const holder = clone as object;
-      // Key enumeration is the accepted cost of clone-key validation:
-      // Object.keys materializes the clone's own enumerable string keys once
-      // per clone (a symbol key is already ignored), and the count is checked
-      // before any value read, so the bound is the clone's own-key count.
-      let cloneKeys: string[];
+      // The clone's own descriptors are materialized in one guarded call, so
+      // no getter or `get` trap ever runs. Enumerating every own descriptor
+      // is the accepted cost of clone-key validation: the whole key set is
+      // read before any value is used, so the bound is the clone's own-key
+      // count times a constant. A symbol key is ignored, as before.
+      let cloneDescriptors: Record<string, PropertyDescriptor>;
       try {
-        cloneKeys = Object.keys(holder);
+        cloneDescriptors = Object.getOwnPropertyDescriptors(holder);
       } catch {
         throw new Error(unknownCloneKeysMessage(key));
       }
+      const cloneKeys = Object.keys(cloneDescriptors).filter(
+        (name) => cloneDescriptors[name].enumerable,
+      );
       if (cloneKeys.length > 3) {
         throw new Error(unknownCloneKeysMessage(key));
       }
@@ -201,22 +245,17 @@ export class ProjectProfile {
           throw new Error(unknownCloneKeysMessage(key));
         }
       }
-      // Reads one clone path through its own property descriptor, so a getter
-      // or setter never runs; a reflection throw is refused with the field's
-      // own error.
+      // Reads one clone path from the already materialized descriptors, so a
+      // getter or setter never runs and no further reflection happens.
       const dataValue = (name: string, error: Error): { present: boolean; value: unknown } => {
-        try {
-          const descriptor = Object.getOwnPropertyDescriptor(holder, name);
-          if (descriptor === undefined) {
-            return { present: false, value: undefined };
-          }
-          if (descriptor.get !== undefined || descriptor.set !== undefined) {
-            throw error;
-          }
-          return { present: true, value: descriptor.value };
-        } catch {
+        const descriptor = cloneDescriptors[name];
+        if (descriptor === undefined) {
+          return { present: false, value: undefined };
+        }
+        if (descriptor.get !== undefined || descriptor.set !== undefined) {
           throw error;
         }
+        return { present: true, value: descriptor.value };
       };
       const pathRead = dataValue(
         'path',

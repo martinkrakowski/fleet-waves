@@ -697,6 +697,44 @@ describe('ProjectProfile', () => {
         cloneWith(['/srv/clone', '/srv/wt'] as unknown as { path: string; worktreeRoot: string }),
       ),
     ).toThrow('ProjectProfile clone host1 requires normalised absolute paths');
+    // A revoked Proxy as the clones map or as a clone value throws from the
+    // shape checks themselves: the required refusals, never a raw TypeError.
+    const revokedMap = Proxy.revocable(
+      { host1: { path: '/srv/clone', worktreeRoot: '/srv/wt' } },
+      {},
+    );
+    revokedMap.revoke();
+    expect(() =>
+      ProjectProfile.fromRecord({
+        ...profileRecord(),
+        clones: revokedMap.proxy as unknown as ProjectProfileRecord['clones'],
+      }),
+    ).toThrow('ProjectProfile requires a clones map');
+    const revokedClone = Proxy.revocable(
+      { path: '/srv/clone', worktreeRoot: '/srv/wt' },
+      {},
+    );
+    revokedClone.revoke();
+    expect(() =>
+      ProjectProfile.fromRecord(profileRecord({
+        clones: { host1: revokedClone.proxy as unknown as { path: string; worktreeRoot: string } },
+      })),
+    ).toThrow('ProjectProfile clone host1 requires normalised absolute paths');
+    // A clone entry carried by a getter on the map: the clones-map refusal,
+    // and the getter never runs.
+    const getterMap: Record<string, unknown> = {};
+    Object.defineProperty(getterMap, 'host1', {
+      enumerable: true,
+      get(): never {
+        throw new Error('hostile map getter');
+      },
+    });
+    expect(() =>
+      ProjectProfile.fromRecord({
+        ...profileRecord(),
+        clones: getterMap as unknown as ProjectProfileRecord['clones'],
+      }),
+    ).toThrow('ProjectProfile requires a clones map');
   });
 
   it('keeps the generator state of a probe receipt and copies it on toRecord', () => {
