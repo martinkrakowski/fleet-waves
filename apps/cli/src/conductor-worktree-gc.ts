@@ -1377,7 +1377,7 @@ export type WorktreeGcDecision =
       readonly refusedByCode?: Readonly<Record<string, number>>;
       readonly skippedByReason?: Readonly<Record<string, number>>;
       readonly memoSkipped?: number;
-      readonly extraRoots?: { readonly removed: number; readonly candidates: number; readonly refused: number; readonly skipped: number; readonly capped: boolean; readonly refusedByCode: Readonly<Record<string, number>> } | { readonly unknown: string };
+      readonly extraRoots?: { readonly removed: number; readonly candidates: number; readonly refused: number; readonly skipped: number; readonly uncertain: number; readonly capped: boolean; readonly refusedByCode: Readonly<Record<string, number>> } | { readonly unknown: string };
       readonly orphans?: { readonly removed: number; readonly eligible: number; readonly refused: number; readonly unknown: number; readonly capped: boolean } | { readonly unknown: string };
     };
 
@@ -1402,7 +1402,7 @@ export function decisionOfSummary(summary: WorktreeGcSummary | null, reaperEnabl
   const extra =
     x === null
       ? {}
-      : { extraRoots: x.outcome === 'unknown' ? { unknown: x.reason } : { removed: x.removed, candidates: x.candidates, refused: x.refused, skipped: x.skipped, capped: x.capped, refusedByCode: x.refusedByCode } };
+      : { extraRoots: x.outcome === 'unknown' ? { unknown: x.reason } : { removed: x.removed, candidates: x.candidates, refused: x.refused, skipped: x.skipped, uncertain: x.uncertain, capped: x.capped, refusedByCode: x.refusedByCode } };
   const g = summary.gateJobs ?? null;
   const gateJobs: Extract<WorktreeGcDecision, { decision: 'ran' }>['gateJobs'] =
     g === null

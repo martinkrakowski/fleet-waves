@@ -41,8 +41,11 @@ export interface ExtraRootHost {
   isInRemoteBranch(repository: string, sha: string): Promise<boolean | null>;
   /** True when any file or directory under `path` was modified at or after `sinceMs`. */
   anyModifiedSince(path: string, sinceMs: number): Promise<boolean | null>;
-  /** True when a live process has `path` (or a directory below it) as its working directory. */
-  isCwdOfLiveProcess(path: string): Promise<boolean | null>;
+  /**
+   * Whether a live process stands in `path` (or below it): `in-use` for a readable cwd inside it, `uncertain` when
+   * some process's cwd could not be read (permission denied) and none was seen inside, `free` otherwise.
+   */
+  isCwdOfLiveProcess(path: string): Promise<CwdProbe | null>;
   /** `git worktree remove` (no force). */
   removeWorktree(repository: string, path: string): Promise<boolean>;
 }
@@ -62,6 +65,8 @@ export interface ExtraRootForge {
   >;
 }
 
+export type CwdProbe = 'in-use' | 'uncertain' | 'free';
+
 /** What the conductor's records say owns worktrees. */
 export interface ExtraRootRecords {
   readonly paths: ReadonlySet<string>;
@@ -70,6 +75,8 @@ export interface ExtraRootRecords {
 
 /** Idle time required of merged or closed work. */
 export const EXTRA_ROOT_MERGED_IDLE_MS = 60 * 60 * 1000;
+/** Idle time required of merged or closed work when some process could not be inspected. */
+export const EXTRA_ROOT_MERGED_UNCERTAIN_IDLE_MS = 6 * 60 * 60 * 1000;
 /** Idle time required of work that is not merged (it must also be pushed). */
 export const EXTRA_ROOT_UNMERGED_IDLE_MS = 24 * 60 * 60 * 1000;
 const FORGE_TIMEOUT_MS = 10_000;
@@ -88,6 +95,8 @@ export type ExtraRootsSummary =
       readonly refusedByCode: Readonly<Record<string, number>>;
       /** Entries not looked at because the bound or the deadline came first. */
       readonly skipped: number;
+      /** Entries judged while some process's cwd was unreadable (they needed the stricter idle window). */
+      readonly uncertain: number;
       readonly capped: boolean;
       /** Dry run only: the directory names that would be removed. */
       readonly wouldRemove?: readonly string[];
@@ -177,7 +186,7 @@ async function forgeSaysDone(
   }
 }
 
-type Verdict = { readonly keep: string } | { readonly keep: null };
+type Verdict = { readonly keep: string | null; readonly uncertain?: boolean };
 
 /** Applies the guards in order, cheapest first; `keep` is the refusal code, null when every guard held. */
 async function judge(
@@ -204,9 +213,10 @@ async function judge(
   if (busy === null) {
     return { keep: 'unknown' };
   }
-  if (busy) {
+  if (busy === 'in-use') {
     return { keep: 'busy' };
   }
+  const uncertain = busy === 'uncertain';
   const clean = await host.isTrackedClean(worktree.path);
   if (clean === null) {
     return { keep: 'unknown' };
@@ -231,12 +241,16 @@ async function judge(
       return { keep: 'unpushed' };
     }
   }
-  const idleMs = merged ? EXTRA_ROOT_MERGED_IDLE_MS : EXTRA_ROOT_UNMERGED_IDLE_MS;
+  const idleMs = merged
+    ? uncertain
+      ? EXTRA_ROOT_MERGED_UNCERTAIN_IDLE_MS
+      : EXTRA_ROOT_MERGED_IDLE_MS
+    : EXTRA_ROOT_UNMERGED_IDLE_MS;
   const recent = await host.anyModifiedSince(worktree.path, nowMs - idleMs);
   if (recent === null) {
-    return { keep: 'unknown' };
+    return { keep: 'unknown', uncertain };
   }
-  return recent ? { keep: 'recent' } : { keep: null };
+  return { keep: recent ? 'recent' : null, uncertain };
 }
 
 interface SweepState {
@@ -245,6 +259,7 @@ interface SweepState {
   candidates: number;
   removed: number;
   skipped: number;
+  uncertain: number;
   capped: boolean;
   readonly wouldRemove: string[];
   readonly refusedByCode: Map<string, number>;
@@ -311,6 +326,9 @@ async function sweepEntries(
       return;
     }
     const verdict = await safeJudge(input, root, worktree, records);
+    if (verdict.uncertain === true) {
+      state.uncertain += 1;
+    }
     if (verdict.keep !== null) {
       refuse(state, verdict.keep);
       continue;
@@ -371,6 +389,7 @@ export async function sweepExtraRoots(input: ExtraRootsInput): Promise<ExtraRoot
     candidates: 0,
     removed: 0,
     skipped: 0,
+    uncertain: 0,
     capped: false,
     wouldRemove: [],
     refusedByCode: new Map(),
@@ -388,6 +407,7 @@ export async function sweepExtraRoots(input: ExtraRootsInput): Promise<ExtraRoot
     refused,
     refusedByCode: Object.fromEntries(state.refusedByCode),
     skipped: state.skipped,
+    uncertain: state.uncertain,
     capped: state.capped,
     ...(input.dryRun ? { wouldRemove: state.wouldRemove } : {}),
   };

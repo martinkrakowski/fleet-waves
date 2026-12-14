@@ -7,7 +7,7 @@
 import { execFile } from 'node:child_process';
 import { opendir, lstat, readdir, readlink } from 'node:fs/promises';
 
-import type { ExtraRootHost, ExtraRootWorktree } from './conductor-extra-root-gc.js';
+import type { CwdProbe, ExtraRootHost, ExtraRootWorktree } from './conductor-extra-root-gc.js';
 
 const GIT_TIMEOUT_MS = 60_000;
 const REMOVE_TIMEOUT_MS = 10 * 60_000;
@@ -98,29 +98,35 @@ async function anyModifiedSince(root: string, sinceMs: number): Promise<boolean 
   }
 }
 
-/** True when a live process stands in `path`; only a process that is gone (ENOENT, ESRCH) is absent; any other read error counts as in use. */
-export async function isCwdOfLiveProcess(path: string, procRoot = '/proc'): Promise<boolean | null> {
+/**
+ * Looks at every process's cwd. A readable cwd inside `path` is `in-use`. A process that is gone (ENOENT, ESRCH) is
+ * ignored; permission denied (EACCES, EPERM) makes the answer `uncertain`; any other read error fails closed as
+ * `in-use`.
+ */
+export async function isCwdOfLiveProcess(path: string, procRoot = '/proc'): Promise<CwdProbe | null> {
   let pids: string[];
   try {
     pids = (await readdir(procRoot)).filter((name) => /^[0-9]+$/.test(name));
   } catch {
     return null;
   }
+  let uncertain = false;
   for (const pid of pids) {
     try {
       const cwd = (await readlink(`${procRoot}/${pid}/cwd`)).replace(/ \(deleted\)$/, '');
       if (cwd === path || cwd.startsWith(`${path}/`)) {
-        return true;
+        return 'in-use';
       }
     } catch (error) {
       const code = (error as { readonly code?: unknown }).code;
-      if (code !== 'ENOENT' && code !== 'ESRCH') {
-        // Unreadable (EACCES, EPERM, ...): it may stand in the worktree, so fail closed.
-        return true;
+      if (code === 'EACCES' || code === 'EPERM') {
+        uncertain = true;
+      } else if (code !== 'ENOENT' && code !== 'ESRCH') {
+        return 'in-use';
       }
     }
   }
-  return false;
+  return uncertain ? 'uncertain' : 'free';
 }
 
 export function createExtraRootHost(): ExtraRootHost {

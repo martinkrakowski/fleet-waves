@@ -1,16 +1,18 @@
 // The extra-root worktree cleanup: every guard, the happy path, the idle windows, the forge read and the dry run,
 // over a fake host; plus the real host over a throwaway git repository.
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, symlinkSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, symlinkSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   EXTRA_ROOT_MERGED_IDLE_MS,
+  EXTRA_ROOT_MERGED_UNCERTAIN_IDLE_MS,
   EXTRA_ROOT_UNMERGED_IDLE_MS,
   extraRootRefusal,
   sweepExtraRoots,
+  type CwdProbe,
   type ExtraRootForge,
   type ExtraRootHost,
   type ExtraRootWorktree,
@@ -36,7 +38,7 @@ interface Knobs {
   pushed?: boolean | null;
   /** Age of the newest file in ms. */
   idleMs?: number | null;
-  busy?: boolean | null;
+  busy?: CwdProbe | null;
   removeOk?: boolean;
 }
 
@@ -57,7 +59,7 @@ function fakeHost(knobs: Knobs = {}): ExtraRootHost & { removed: string[]; calls
       const idle = pick(knobs.idleMs, 10 * 24 * 3_600_000);
       return idle === null ? null : NOW_MS - idle >= sinceMs;
     },
-    async isCwdOfLiveProcess() { return pick(knobs.busy, false); },
+    async isCwdOfLiveProcess() { return pick(knobs.busy, 'free' as CwdProbe | null); },
     async removeWorktree(_repo, path) { removed.push(path); return pick(knobs.removeOk, true); },
   };
 }
@@ -138,7 +140,7 @@ describe('extra-root worktree cleanup guards', () => {
   });
 
   it('refuses an entry that is the cwd of a live process', async () => {
-    const host = fakeHost({ busy: true });
+    const host = fakeHost({ busy: 'in-use' });
     expect(completed(await run(host)).refusedByCode).toEqual({ busy: 1 });
     expect(host.removed).toEqual([]);
   });
@@ -247,27 +249,64 @@ describe('extra-root worktree cleanup guards', () => {
 });
 
 describe('live-process cwd check', () => {
-  it('counts a cwd inside the path, ignores one elsewhere, and fails closed on an unreadable entry', async () => {
+  it('reports in-use for a readable cwd inside the path, free for one elsewhere, and a vanished pid as free', async () => {
     const proc = mkdtempSync(join(tmpdir(), 'fake-proc-'));
     try {
       mkdirSync(join(proc, '10'));
       symlinkSync('/srv/elsewhere', join(proc, '10', 'cwd'));
       mkdirSync(join(proc, 'self'));
-      expect(await isCwdOfLiveProcess('/srv/wt/app/one', proc)).toBe(false);
+      mkdirSync(join(proc, '13'));
+      expect(await isCwdOfLiveProcess('/srv/wt/app/one', proc)).toBe('free');
       mkdirSync(join(proc, '11'));
       symlinkSync('/srv/wt/app/one/sub', join(proc, '11', 'cwd'));
-      expect(await isCwdOfLiveProcess('/srv/wt/app/one', proc)).toBe(true);
+      expect(await isCwdOfLiveProcess('/srv/wt/app/one', proc)).toBe('in-use');
       rmSync(join(proc, '11'), { recursive: true });
-      // A pid whose cwd cannot be read for a reason other than "gone" (here: not a link) is treated as in use.
+      // A cwd that fails for a reason other than gone or denied (here: not a link) fails closed.
       mkdirSync(join(proc, '12', 'cwd'), { recursive: true });
-      expect(await isCwdOfLiveProcess('/srv/wt/app/one', proc)).toBe(true);
-      rmSync(join(proc, '12'), { recursive: true });
-      // A pid that vanished (no cwd entry: ENOENT) is absent.
-      mkdirSync(join(proc, '13'));
-      expect(await isCwdOfLiveProcess('/srv/wt/app/one', proc)).toBe(false);
+      expect(await isCwdOfLiveProcess('/srv/wt/app/one', proc)).toBe('in-use');
     } finally {
       rmSync(proc, { recursive: true, force: true });
     }
+  });
+
+  it('reports uncertain when a process cwd is permission-denied and none is inside the path', async () => {
+    const proc = mkdtempSync(join(tmpdir(), 'fake-proc-'));
+    try {
+      mkdirSync(join(proc, '20'));
+      symlinkSync('/srv/elsewhere', join(proc, '20', 'cwd'));
+      chmodSync(join(proc, '20'), 0o000);
+      const denied = await isCwdOfLiveProcess('/srv/wt/app/one', proc);
+      chmodSync(join(proc, '20'), 0o755);
+      // Running as root nothing is denied, so the probe then simply sees a free process.
+      expect(denied).toBe(process.getuid?.() === 0 ? 'free' : 'uncertain');
+    } finally {
+      chmodSync(join(proc, '20'), 0o755);
+      rmSync(proc, { recursive: true, force: true });
+    }
+  });
+
+  it('an uncertain probe needs 6 hours of quiet for merged work: 2 hours is refused, 7 hours is removed', async () => {
+    const young = fakeHost({ busy: 'uncertain', ancestor: true, idleMs: 2 * 3_600_000 });
+    const refused = completed(await run(young));
+    expect(refused.refusedByCode).toEqual({ recent: 1 });
+    expect(refused.uncertain).toBe(1);
+    expect(young.removed).toEqual([]);
+    const old = fakeHost({ busy: 'uncertain', ancestor: true, idleMs: EXTRA_ROOT_MERGED_UNCERTAIN_IDLE_MS + 3_600_000 });
+    const removed = completed(await run(old));
+    expect(removed).toMatchObject({ removed: 1, uncertain: 1 });
+  });
+
+  it('an uncertain probe keeps the 24 hour rule for unmerged work, and a certain one is not counted', async () => {
+    const unmerged = fakeHost({ busy: 'uncertain', ancestor: false, pushed: true, idleMs: 7 * 3_600_000 });
+    expect(completed(await run(unmerged)).refusedByCode).toEqual({ recent: 1 });
+    const certain = completed(await run(fakeHost({ ancestor: true, idleMs: 2 * 3_600_000 })));
+    expect(certain).toMatchObject({ removed: 1, uncertain: 0 });
+  });
+
+  it('a readable in-use process blocks the entry outright, however long it has been idle', async () => {
+    const host = fakeHost({ busy: 'in-use', ancestor: true, idleMs: 30 * 24 * 3_600_000 });
+    expect(completed(await run(host)).refusedByCode).toEqual({ busy: 1 });
+    expect(host.removed).toEqual([]);
   });
 });
 
@@ -355,7 +394,7 @@ describe('the real host over a throwaway repository', () => {
     rmSync(join(one, 'fresh.txt'));
     utimesSync(one, old, old);
     // A process standing in the worktree keeps it.
-    const stay = completed(await sweepExtraRoots(input({ host: { ...host, isCwdOfLiveProcess: async () => true } })));
+    const stay = completed(await sweepExtraRoots(input({ host: { ...host, isCwdOfLiveProcess: async () => 'in-use' as const } })));
     expect(stay.refusedByCode).toEqual({ busy: 1 });
     // Dry run lists, removes nothing.
     const dry = completed(await sweepExtraRoots(input({ dryRun: true })));
