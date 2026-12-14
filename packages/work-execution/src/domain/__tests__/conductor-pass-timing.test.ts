@@ -465,6 +465,217 @@ describe('conductorPassTimingOf non-finite readings', () => {
   });
 });
 
+describe('gatePollSources in the pass timing', () => {
+  const SOURCES = [
+    { source: 'brief-manifest-reread', remoteCalls: 2, ms: 120 },
+    { source: 'batched-status', remoteCalls: 1, ms: 30 },
+    { source: 'diff-predicate', remoteCalls: 0, ms: 200 },
+    { source: 'receipt-reads', remoteCalls: 4, ms: 45 },
+  ] as const;
+  const base = conductorPassTimingOf(2000, { 'remote-probe': { ms: 500, remoteCalls: 7 } })!;
+  const stored = (gatePollSources: unknown): Record<string, unknown> => ({ ...JSON.parse(JSON.stringify(base)), gatePollSources });
+  const isHostileProxy = (target: unknown) => (value: unknown): boolean => value === target;
+
+  it('carries gatePollSources in CONDUCTOR_GATE_POLL_SOURCES order regardless of the input order', () => {
+    const timing = conductorPassTimingOf(2000, { 'remote-probe': { ms: 500, remoteCalls: 7 } }, undefined, undefined, [
+      SOURCES[3],
+      SOURCES[1],
+      SOURCES[0],
+      SOURCES[2],
+    ]);
+    expect(timing?.gatePollSources).toEqual([...SOURCES]);
+    expect(timing?.phases).toEqual(base.phases);
+    expect(timing?.durationMs).toBe(2000);
+  });
+
+  it('omits gatePollSources when absent or empty', () => {
+    expect('gatePollSources' in conductorPassTimingOf(10, {}, undefined, undefined, undefined)!).toBe(false);
+    expect('gatePollSources' in conductorPassTimingOf(10, {}, undefined, undefined, [])!).toBe(false);
+    expect('gatePollSources' in conductorPassTimingOf(10, {})!).toBe(false);
+  });
+
+  it.each([
+    ['null', null],
+    ['a non-iterable object', { length: 1 }],
+    ['an array-like object with a lying enormous length', { length: 1_000_000_000 }],
+    ['a sparse array', new Array(1)],
+    ['more entries than source tokens', [...SOURCES, { source: 'batched-status', remoteCalls: 1, ms: 1 }]],
+  ])('refuses null, non-array, sparse, and over-length gatePollSources with null: %s', (_name, gatePollSources) => {
+    expect(conductorPassTimingOf(10, {}, undefined, undefined, gatePollSources as never)).toBeNull();
+  });
+
+  it('refuses a Proxy gatePollSources with null without firing its traps', () => {
+    let trapped = false;
+    const proxy = new Proxy([SOURCES[0]], {
+      get(target, key, receiver) {
+        trapped = true;
+        return Reflect.get(target, key, receiver);
+      },
+      getOwnPropertyDescriptor(target, key) {
+        trapped = true;
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    expect(conductorPassTimingOf(10, {}, undefined, isHostileProxy(proxy), proxy as never)).toBeNull();
+    expect(trapped).toBe(false);
+  });
+
+  it('refuses a throwing getter inside gatePollSources with null without invoking it', () => {
+    let calls = 0;
+    const entry = {
+      source: 'batched-status',
+      get remoteCalls(): number {
+        calls += 1;
+        throw new Error('nope');
+      },
+      ms: 1,
+    };
+    expect(conductorPassTimingOf(10, {}, undefined, undefined, [entry] as never)).toBeNull();
+    expect(calls).toBe(0);
+  });
+
+  it.each([
+    ['an unknown source token', [{ source: 'sessions', remoteCalls: 1, ms: 1 }]],
+    ['a duplicate source token', [SOURCES[0], SOURCES[0]]],
+    ['a numeric source (a number where a string is declared)', [{ source: 1, remoteCalls: 1, ms: 1 }]],
+    ['a string remoteCalls (a string where a number is declared)', [{ source: 'batched-status', remoteCalls: '1', ms: 1 }]],
+    ['a string ms (the reverse wrong primitive)', [{ source: 'batched-status', remoteCalls: 1, ms: '1' }]],
+    ['a negative remoteCalls', [{ source: 'batched-status', remoteCalls: -1, ms: 1 }]],
+    ['a negative ms', [{ source: 'batched-status', remoteCalls: 1, ms: -0.5 }]],
+    ['a fractional remoteCalls', [{ source: 'batched-status', remoteCalls: 1.5, ms: 1 }]],
+    ['a fractional ms', [{ source: 'batched-status', remoteCalls: 1, ms: 1.5 }]],
+    ['a non-finite remoteCalls', [{ source: 'batched-status', remoteCalls: Number.POSITIVE_INFINITY, ms: 1 }]],
+    ['a NaN ms', [{ source: 'batched-status', remoteCalls: 1, ms: Number.NaN }]],
+    ['an over-cap remoteCalls', [{ source: 'batched-status', remoteCalls: 1_000_000_001, ms: 1 }]],
+    ['an over-cap ms', [{ source: 'batched-status', remoteCalls: 1, ms: 1_000_000_001 }]],
+    ['an extra key', [{ source: 'batched-status', remoteCalls: 1, ms: 1, extra: true }]],
+    ['a missing ms', [{ source: 'batched-status', remoteCalls: 1 }]],
+    ['a non-record entry', ['batched-status']],
+    ['an own __proto__ key', [JSON.parse('{"source":"batched-status","remoteCalls":1,"ms":1,"__proto__":{"polluted":true}}')]],
+    ['an own constructor key', [JSON.parse('{"source":"batched-status","remoteCalls":1,"ms":1,"constructor":{"prototype":{"polluted":true}}}')]],
+  ])('refuses malformed gatePollSources entries with null: %s', (_name, gatePollSources) => {
+    expect(conductorPassTimingOf(10, {}, undefined, undefined, gatePollSources as never)).toBeNull();
+    expect((Object.prototype as unknown as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  it('round-trips gatePollSources through the reader and the pass trace', () => {
+    const timing = conductorPassTimingOf(2000, { 'remote-probe': { ms: 500, remoteCalls: 7 } }, undefined, undefined, [
+      SOURCES[0],
+      SOURCES[2],
+    ])!;
+    expect(timing.gatePollSources).toEqual([SOURCES[0], SOURCES[2]]);
+    expect(readConductorPassTiming(JSON.parse(JSON.stringify(timing)))).toEqual(timing);
+    const built = conductorPassTraceOf({ ...BASE, timing }, LIMITS);
+    expect(built.ok && built.record.timing).toEqual(timing);
+  });
+
+  it('keeps gatePollSources at the stored cap without allocating more', () => {
+    const read = readConductorPassTiming(
+      stored([
+        { source: 'brief-manifest-reread', remoteCalls: 1_000_000_000, ms: 1_000_000_000 },
+        { source: 'batched-status', remoteCalls: 0, ms: 0 },
+        { source: 'diff-predicate', remoteCalls: 1, ms: 1 },
+        { source: 'receipt-reads', remoteCalls: 2, ms: 2 },
+      ]),
+    );
+    expect(read?.gatePollSources).toHaveLength(4);
+    expect(read?.gatePollSources?.[0]).toEqual({ source: 'brief-manifest-reread', remoteCalls: 1_000_000_000, ms: 1_000_000_000 });
+  });
+
+  it('reads an older record without gatePollSources', () => {
+    const withSources = conductorPassTimingOf(2000, { 'remote-probe': { ms: 500, remoteCalls: 7 } }, undefined, undefined, [SOURCES[0]])!;
+    const older = JSON.parse(JSON.stringify(withSources)) as Record<string, unknown>;
+    delete older.gatePollSources;
+    const read = readConductorPassTiming(older);
+    expect(read).toEqual(base);
+    expect('gatePollSources' in read!).toBe(false);
+    expect(readConductorPassTiming(JSON.parse(JSON.stringify(base)))).toEqual(base);
+  });
+
+  it('drops hostile or malformed gatePollSources without invoking getters or traps', () => {
+    const malformed: Array<[string, unknown]> = [
+      ['null', null],
+      ['a number', 123],
+      ['a plain object', {}],
+      ['an array-like object with a lying enormous length', { length: 1e9 }],
+      ['a sparse array', new Array(2)],
+      ['an unknown source token', [{ source: 'sessions', remoteCalls: 1, ms: 1 }]],
+      ['a duplicate source token', [SOURCES[0], SOURCES[0]]],
+      ['a numeric source', [{ source: 7, remoteCalls: 1, ms: 1 }]],
+      ['a string remoteCalls', [{ source: 'batched-status', remoteCalls: '1', ms: 1 }]],
+      ['a negative ms', [{ source: 'batched-status', remoteCalls: 1, ms: -1 }]],
+      ['a fractional ms', [{ source: 'batched-status', remoteCalls: 1, ms: 1.5 }]],
+      ['an over-cap ms', [{ source: 'batched-status', remoteCalls: 1, ms: 1_000_000_001 }]],
+      ['an entry with an extra key', [{ source: 'batched-status', remoteCalls: 1, ms: 1, extra: true }]],
+      ['an entry missing remoteCalls', [{ source: 'batched-status', ms: 1 }]],
+      ['a non-record entry', ['batched-status']],
+      ['an own __proto__ key', [JSON.parse('{"source":"batched-status","remoteCalls":1,"ms":1,"__proto__":{"polluted":true}}')]],
+      ['an own prototype key', [JSON.parse('{"source":"batched-status","remoteCalls":1,"ms":1,"prototype":{"polluted":true}}')]],
+    ];
+    for (const [name, value] of malformed) {
+      const read = readConductorPassTiming(stored(value));
+      expect(read, name).toEqual(base);
+      expect('gatePollSources' in read!, name).toBe(false);
+    }
+    expect((Object.prototype as unknown as Record<string, unknown>).polluted).toBeUndefined();
+
+    // A throwing getter on an entry's field: dropped, getter never invoked.
+    let getterCalls = 0;
+    const entry = {
+      source: 'batched-status',
+      get remoteCalls(): number {
+        getterCalls += 1;
+        throw new Error('nope');
+      },
+      ms: 1,
+    };
+    expect(readConductorPassTiming({ ...base, gatePollSources: [entry] })).toEqual(base);
+    expect(getterCalls).toBe(0);
+
+    // A throwing getter on the record's own gatePollSources property.
+    const hostileRecord: Record<string, unknown> = JSON.parse(JSON.stringify(base));
+    Object.defineProperty(hostileRecord, 'gatePollSources', {
+      enumerable: true,
+      get(): unknown {
+        getterCalls += 1;
+        throw new Error('nope');
+      },
+    });
+    expect(readConductorPassTiming(hostileRecord)).toEqual(base);
+    expect(getterCalls).toBe(0);
+
+    // A Proxy in the gatePollSources field: dropped, no trap fired.
+    let trapped = false;
+    const proxy = new Proxy([SOURCES[0]], {
+      get(target, key, receiver) {
+        trapped = true;
+        return Reflect.get(target, key, receiver);
+      },
+      getOwnPropertyDescriptor(target, key) {
+        trapped = true;
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    expect(readConductorPassTiming({ ...base, gatePollSources: proxy }, isHostileProxy(proxy))).toEqual(base);
+    expect(trapped).toBe(false);
+
+    // A Proxy or a throwing getter at the root still refuses the whole timing.
+    const rootProxy = new Proxy({ ...base }, {});
+    expect(readConductorPassTiming(rootProxy, (value) => value === rootProxy)).toBeNull();
+    const rootHostile: Record<string, unknown> = {};
+    Object.defineProperty(rootHostile, 'durationMs', {
+      enumerable: true,
+      get(): number {
+        getterCalls += 1;
+        throw new Error('nope');
+      },
+    });
+    rootHostile.phases = base.phases;
+    expect(readConductorPassTiming(rootHostile)).toBeNull();
+    expect(getterCalls).toBe(0);
+  });
+});
+
 describe('verb transport counts', () => {
   const stored = (patch: Record<string, unknown>): unknown => {
     const timing = conductorPassTimingOf(2000, { collect: { ms: 100, remoteCalls: 1 } });

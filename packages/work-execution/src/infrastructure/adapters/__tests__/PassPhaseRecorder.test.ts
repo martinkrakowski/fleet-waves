@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { conductorPassTimingOf } from '../../../domain/conductor-pass-timing.js';
 import { PassMetrics, PASS_METRICS_FILE_NAME } from '../PassMetrics.helper.js';
-import { PassPhaseRecorder, inCurrentPhase, instrumentPort, noteRemoteCall, noteShadowMismatch, noteStateRead, noteVerbCall, noteVerbFallback } from '../PassPhaseRecorder.adapter.js';
+import { PassPhaseRecorder, inCurrentPhase, inGatePollSource, instrumentPort, noteRemoteCall, noteShadowMismatch, noteStateRead, noteVerbCall, noteVerbFallback } from '../PassPhaseRecorder.adapter.js';
 
 function fakeClock(): { now: () => number; advance: (ms: number) => void } {
   let t = 0;
@@ -443,6 +443,156 @@ describe('PassMetrics', () => {
     expect(readFileSync(join(dir, PASS_METRICS_FILE_NAME), 'utf8')).toContain('pass_duration_seconds_count 1');
     expect(await new PassMetrics().record(timing)).toBe(false);
     expect(await new PassMetrics(join(dir, PASS_METRICS_FILE_NAME, 'x')).record(timing)).toBe(false);
+  });
+});
+
+describe('inGatePollSource', () => {
+  it('attributes remote calls and elapsed ms to all four sources in declared order', async () => {
+    const clock = fakeClock();
+    const recorder = new PassPhaseRecorder(clock.now);
+    const { timing } = await recorder.measure(async () => {
+      await recorder.inPhase('gate-poll', async () => {
+        // Called out of declaration order; the record is still in order.
+        await inGatePollSource('receipt-reads', async () => {
+          clock.advance(8);
+        });
+        await inGatePollSource('brief-manifest-reread', async () => {
+          noteRemoteCall();
+          clock.advance(120);
+        });
+        await inGatePollSource('diff-predicate', async () => {
+          clock.advance(200);
+        });
+        await inGatePollSource('batched-status', async () => {
+          noteRemoteCall();
+          noteRemoteCall();
+          clock.advance(30);
+        });
+      });
+    });
+    expect(timing?.gatePollSources).toEqual([
+      { source: 'brief-manifest-reread', remoteCalls: 1, ms: 120 },
+      { source: 'batched-status', remoteCalls: 2, ms: 30 },
+      { source: 'diff-predicate', remoteCalls: 0, ms: 200 },
+      { source: 'receipt-reads', remoteCalls: 0, ms: 8 },
+    ]);
+    const by = Object.fromEntries((timing?.phases ?? []).map((p) => [p.phase, p]));
+    expect(by['gate-poll']).toMatchObject({ remoteCalls: 3 });
+  });
+
+  it('rounds fractional clock ms so the timing still carries the sources', async () => {
+    let t = 0;
+    const recorder = new PassPhaseRecorder(() => t);
+    const { timing } = await recorder.measure(async () => {
+      await recorder.inPhase('gate-poll', async () => {
+        await inGatePollSource('batched-status', async () => {
+          noteRemoteCall();
+          t += 10.4;
+        });
+      });
+    });
+    expect(timing?.gatePollSources).toEqual([{ source: 'batched-status', remoteCalls: 1, ms: 10 }]);
+  });
+
+  it('keeps diff-predicate attribution across a nested inCurrentPhase(diff-check)', async () => {
+    const clock = fakeClock();
+    const recorder = new PassPhaseRecorder(clock.now);
+    const { timing } = await recorder.measure(async () => {
+      await recorder.inPhase('gate-poll', async () => {
+        await inGatePollSource('diff-predicate', async () => {
+          await inCurrentPhase('diff-check', async () => {
+            noteRemoteCall();
+            clock.advance(50);
+          });
+        });
+      });
+    });
+    expect(timing?.gatePollSources).toEqual([{ source: 'diff-predicate', remoteCalls: 1, ms: 50 }]);
+    const by = Object.fromEntries((timing?.phases ?? []).map((p) => [p.phase, p]));
+    expect(by['diff-check']).toMatchObject({ ms: 50, remoteCalls: 1 });
+  });
+
+  it('records zero gate-poll calls and omits gatePollSources on an empty pass', async () => {
+    const recorder = new PassPhaseRecorder(fakeClock().now);
+    const { timing } = await recorder.measure(async () => {});
+    expect(timing).not.toBeNull();
+    expect(timing?.phases.find((p) => p.phase === 'gate-poll')).toMatchObject({ ms: 0, remoteCalls: 0 });
+    expect('gatePollSources' in (timing ?? {})).toBe(false);
+  });
+
+  it('starts every pass from zero gate-poll source accumulation', async () => {
+    const clock = fakeClock();
+    const recorder = new PassPhaseRecorder(clock.now);
+    await recorder.measure(async () => {
+      await recorder.inPhase('gate-poll', async () => {
+        await inGatePollSource('batched-status', async () => {
+          noteRemoteCall();
+          clock.advance(20);
+        });
+      });
+    });
+    const second = await recorder.measure(async () => {});
+    expect(second.timing?.phases.find((p) => p.phase === 'gate-poll')).toMatchObject({ ms: 0, remoteCalls: 0 });
+    expect('gatePollSources' in (second.timing ?? {})).toBe(false);
+  });
+
+  it('is a no-op outside gate-poll and survives a throwing clock', async () => {
+    const clock = fakeClock();
+    const recorder = new PassPhaseRecorder(clock.now);
+    // Outside a pass: fn runs unchanged and nothing is recorded.
+    await expect(inGatePollSource('receipt-reads', async () => 'outside')).resolves.toBe('outside');
+    // Inside a pass but outside the gate-poll phase: fn runs unchanged, its
+    // calls stay out of every source, and nothing is recorded.
+    const { timing } = await recorder.measure(async () => {
+      await recorder.inPhase('collect', async () => {
+        await expect(
+          inGatePollSource('receipt-reads', async () => {
+            noteRemoteCall();
+            clock.advance(10);
+            return 'collect';
+          }),
+        ).resolves.toBe('collect');
+      });
+    });
+    expect(timing?.phases.find((p) => p.phase === 'collect')).toMatchObject({ ms: 10, remoteCalls: 1 });
+    expect('gatePollSources' in (timing ?? {})).toBe(false);
+
+    // A throwing clock on the source's own reads: fn still runs and resolves,
+    // nothing is recorded and nothing throws.
+    const throwing = new PassPhaseRecorder(clock.now);
+    const nowSpy = vi.spyOn(throwing, 'nowMs');
+    await expect(
+      throwing.measure(async () => {
+        await throwing.inPhase('gate-poll', async () => {
+          nowSpy.mockImplementation(() => {
+            throw new Error('clock');
+          });
+          await expect(inGatePollSource('receipt-reads', async () => 'inside')).resolves.toBe('inside');
+        });
+      }),
+    ).resolves.toBeDefined();
+    expect('gatePollSources' in (throwing.timing() ?? {})).toBe(false);
+  });
+
+  it('records elapsed time and rethrows when the source callback fails', async () => {
+    const clock = fakeClock();
+    const recorder = new PassPhaseRecorder(clock.now);
+    const boom = new Error('boom');
+    const run = recorder.measure(async () => {
+      await recorder.inPhase('gate-poll', async () => {
+        await inGatePollSource('receipt-reads', async () => {
+          const finish = noteRemoteCall();
+          clock.advance(45);
+          finish();
+          throw boom;
+        });
+      });
+    });
+    await expect(run).rejects.toBe(boom);
+    // The recorder's accumulators survive the rejected pass, so the timing
+    // still shows the elapsed source time and the started remote call.
+    const timing = recorder.timing();
+    expect(timing?.gatePollSources).toEqual([{ source: 'receipt-reads', remoteCalls: 1, ms: 45 }]);
   });
 });
 

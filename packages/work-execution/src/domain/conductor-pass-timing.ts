@@ -114,7 +114,15 @@ function isGatePollSource(value: unknown): value is ConductorGatePollSource {
   return typeof value === 'string' && (CONDUCTOR_GATE_POLL_SOURCES as readonly string[]).includes(value);
 }
 
-function readGatePollSources(value: unknown, round: boolean): readonly ConductorGatePollSourceTiming[] | undefined {
+/**
+ * Validates a snapshotted gate-poll source list: an array of at most one entry
+ * per source token, each exactly `{ source, remoteCalls, ms }`. Both live and
+ * stored readings must already be non-negative integers within `MAX_COUNT`:
+ * the recorder rounds at accumulation time, so the builder never clamps a
+ * negative into a zero, never rounds a fraction, and never coerces a wrong
+ * type into a zero. Anything invalid is undefined.
+ */
+function readGatePollSources(value: unknown): readonly ConductorGatePollSourceTiming[] | undefined {
   if (!Array.isArray(value) || value.length > CONDUCTOR_GATE_POLL_SOURCES.length) {
     return undefined;
   }
@@ -130,22 +138,63 @@ function readGatePollSources(value: unknown, round: boolean): readonly Conductor
       return undefined;
     }
     const { source, remoteCalls, ms } = record;
-    if (!isGatePollSource(source) || seen.has(source)) {
+    if (!isGatePollSource(source) || seen.has(source) || !isCount(remoteCalls) || !isCount(ms)) {
       return undefined;
     }
     seen.add(source);
-    const remoteCallsNum = typeof remoteCalls === 'number' ? remoteCalls : undefined;
-    const msNum = typeof ms === 'number' ? ms : undefined;
-    const remoteCallsVal = round ? Math.max(0, Math.round(remoteCallsNum ?? 0)) : remoteCallsNum;
-    const msVal = round ? Math.max(0, Math.round(msNum ?? 0)) : msNum;
-    if (typeof remoteCallsVal !== 'number' || typeof msVal !== 'number' || remoteCallsVal < 0 || msVal < 0) {
-      return undefined;
-    }
-    out.push({ source, remoteCalls: remoteCallsVal, ms: msVal });
+    out.push({ source, remoteCalls, ms });
   }
-  // Must have exactly one entry per source (no gaps) when round is true, but for round-trip we only require valid entries.
-  // When round is false, we accept whatever valid entries are present.
   return out;
+}
+
+/**
+ * Whether a snapshot refusal is confined to the record's `gatePollSources`
+ * field. The snapshot builds its paths from the root record, so only that
+ * field's own refusals (`gatePollSources`, `gatePollSources[i]`, deeper) match;
+ * a root-level refusal (a Proxy root, a non-plain root, a hostile root getter)
+ * has a different or null path and never matches.
+ */
+function isGatePollSourcesRefusalPath(path: string | null): boolean {
+  return path !== null
+    && (path === 'gatePollSources' || path.startsWith('gatePollSources.') || path.startsWith('gatePollSources['));
+}
+
+/**
+ * Copies a plain record without its `gatePollSources` key. The caller only
+ * gets here after `snapshotPlainData` accepted the root record itself (its
+ * refusal path is inside `gatePollSources`), so the key enumeration is over a
+ * checked shape, never over a Proxy. Nothing outside that key is read through
+ * a getter when the record is plain stored data, and the copy is snapshotted
+ * again before any further read. A shape the snapshot would have refused — a
+ * symbol key, a hidden (non-enumerable) key — keeps that refusal as null.
+ */
+function recordWithoutGatePollSources(raw: unknown): Record<string, unknown> | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  try {
+    // Symbol and hidden string keys are invisible to `Object.keys`; the
+    // snapshot refuses both, so the retry refuses them too.
+    if (Object.getOwnPropertySymbols(raw).length > 0 || Object.getOwnPropertyNames(raw).length !== Object.keys(raw).length) {
+      return null;
+    }
+    const copy: Record<string, unknown> = {};
+    for (const key of Object.keys(raw)) {
+      if (key === 'gatePollSources') {
+        continue;
+      }
+      // `defineProperty` keeps a `'__proto__'` key an own data property.
+      Object.defineProperty(copy, key, {
+        value: (raw as Record<string, unknown>)[key],
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    return copy;
+  } catch {
+    return null;
+  }
 }
 
 const STATE_READ_KEYS: readonly string[] = ['file', 'count', 'totalMs'];
@@ -228,8 +277,8 @@ export function conductorPassTimingOf(
   durationMs: number,
   readings: Readonly<Partial<Record<ConductorPassPhase, PhaseReading>>>,
   stateReads?: readonly ConductorStateReadTiming[],
-  gatePollSources?: readonly ConductorGatePollSourceTiming[],
   isProxy: IsProxy = () => false,
+  gatePollSources?: readonly ConductorGatePollSourceTiming[],
 ): ConductorPassTiming | null {
   try {
     const snap = snapshotPlainData(readings, isProxy);
@@ -275,20 +324,23 @@ export function conductorPassTimingOf(
       ...decideVerbs,
       ...(decideRemoteCallMs === undefined ? {} : { remoteCallMs: decideRemoteCallMs }),
     };
-    // Snapshot and validate gatePollSources
+    // A gate-poll source list is its own argument, so it is snapshotted on its
+    // own. Any invalid input (non-array, sparse, hostile, malformed entry)
+    // refuses the whole timing with null, exactly like an invalid stateReads
+    // list does; the snapshot value is an array, so it goes straight to
+    // `readGatePollSources` (an array is not a plain record object).
     let gatePollSourcesFinal: readonly ConductorGatePollSourceTiming[] | undefined;
     if (gatePollSources !== undefined) {
       const gateSnap = snapshotPlainData(gatePollSources, isProxy);
-      if (!gateSnap.ok || !isPlainRecordObject(gateSnap.value)) {
-        gatePollSourcesFinal = undefined;
-      } else {
-        const gateRead = readGatePollSources(gateSnap.value, true);
-        if (gateRead === null) {
-          gatePollSourcesFinal = undefined;
-        } else {
-          gatePollSourcesFinal = gateRead;
-        }
+      const gateRead = gateSnap.ok ? readGatePollSources(gateSnap.value) : undefined;
+      if (gateRead === undefined) {
+        return null;
       }
+      // The stored list is always in CONDUCTOR_GATE_POLL_SOURCES order,
+      // whatever order the live readings arrived in.
+      gatePollSourcesFinal = [...gateRead].sort(
+        (a, b) => CONDUCTOR_GATE_POLL_SOURCES.indexOf(a.source) - CONDUCTOR_GATE_POLL_SOURCES.indexOf(b.source),
+      );
     }
     let readStates: readonly ConductorStateReadTiming[] | undefined;
     if (stateReads !== undefined) {
@@ -312,60 +364,76 @@ export function conductorPassTimingOf(
   }
 }
 
+/** Reads a stored timing record (already snapshotted); anything unreadable is null. */
+function readStoredTiming(record: Record<string, unknown>): ConductorPassTiming | null {
+  if (!isCount(record.durationMs) || !Array.isArray(record.phases)) {
+    return null;
+  }
+  if (record.phases.length !== CONDUCTOR_PASS_PHASES.length) {
+    return null;
+  }
+  const phases: ConductorPassPhaseTiming[] = [];
+  for (let i = 0; i < CONDUCTOR_PASS_PHASES.length; i += 1) {
+    const item: unknown = record.phases[i];
+    if (!isPlainRecordObject(item) || item.phase !== CONDUCTOR_PASS_PHASES[i]) {
+      return null;
+    }
+    const phase: Record<string, unknown> = item;
+    if (!isPhase(phase.phase) || !isCount(phase.ms) || !isCount(phase.remoteCalls)) {
+      return null;
+    }
+    const storedVerbs: number[] = [];
+    for (const value of [phase.verbCalls, phase.verbFallbacks, phase.shadowMismatches]) {
+      if (value !== undefined && !isCount(value)) {
+        return null;
+      }
+      storedVerbs.push(value ?? 0);
+    }
+    const [verbCalls = 0, verbFallbacks = 0, shadowMismatches = 0] = storedVerbs;
+    const remoteCallMs = readRemoteCallMs(phase.remoteCallMs);
+    phases.push({ phase: phase.phase, ms: phase.ms, remoteCalls: phase.remoteCalls, verbCalls, verbFallbacks, shadowMismatches, ...(remoteCallMs === undefined ? {} : { remoteCallMs }) });
+  }
+  // An unreadable stateReads costs only itself: the phase timing is still valid.
+  const stateReads = record.stateReads === undefined ? undefined : readStateReads(record.stateReads, false);
+  // An unreadable gatePollSources costs only itself too: the snapshot already
+  // holds a plain array, so it reads straight through `readGatePollSources`
+  // (an array is not a plain record object) with no second snapshot.
+  const gatePollSources = record.gatePollSources === undefined ? undefined : readGatePollSources(record.gatePollSources);
+  return {
+    durationMs: record.durationMs,
+    phases,
+    ...(stateReads === undefined || stateReads.length === 0 ? {} : { stateReads }),
+    ...(gatePollSources === undefined || gatePollSources.length === 0 ? {} : { gatePollSources }),
+  };
+}
+
 /** Reads a stored timing; anything unreadable is null. */
 export function readConductorPassTiming(raw: unknown, isProxy: IsProxy = () => false): ConductorPassTiming | null {
   try {
     const snap = snapshotPlainData(raw, isProxy);
-    if (!snap.ok || !isPlainRecordObject(snap.value)) {
-      return null;
-    }
-    const record: Record<string, unknown> = snap.value;
-    if (!isCount(record.durationMs) || !Array.isArray(record.phases)) {
-      return null;
-    }
-    if (record.phases.length !== CONDUCTOR_PASS_PHASES.length) {
-      return null;
-    }
-    const phases: ConductorPassPhaseTiming[] = [];
-    for (let i = 0; i < CONDUCTOR_PASS_PHASES.length; i += 1) {
-      const item: unknown = record.phases[i];
-      if (!isPlainRecordObject(item) || item.phase !== CONDUCTOR_PASS_PHASES[i]) {
+    if (!snap.ok) {
+      // A hostile gatePollSources (a throwing getter, a Proxy, a hole inside
+      // it) costs only itself: the field is dropped without ever re-reading
+      // it and the valid phases are preserved. The refusal path names the
+      // field, so a root-level refusal (a Proxy or a hostile root getter)
+      // still refuses the whole timing with null.
+      if (!isGatePollSourcesRefusalPath(snap.path)) {
         return null;
       }
-      const phase: Record<string, unknown> = item;
-      if (!isPhase(phase.phase) || !isCount(phase.ms) || !isCount(phase.remoteCalls)) {
+      const stripped = recordWithoutGatePollSources(raw);
+      if (stripped === null) {
         return null;
       }
-      const storedVerbs: number[] = [];
-      for (const value of [phase.verbCalls, phase.verbFallbacks, phase.shadowMismatches]) {
-        if (value !== undefined && !isCount(value)) {
-          return null;
-        }
-        storedVerbs.push(value ?? 0);
+      const retry = snapshotPlainData(stripped, isProxy);
+      if (!retry.ok || !isPlainRecordObject(retry.value)) {
+        return null;
       }
-      const [verbCalls = 0, verbFallbacks = 0, shadowMismatches = 0] = storedVerbs;
-      const remoteCallMs = readRemoteCallMs(phase.remoteCallMs);
-      phases.push({ phase: phase.phase, ms: phase.ms, remoteCalls: phase.remoteCalls, verbCalls, verbFallbacks, shadowMismatches, ...(remoteCallMs === undefined ? {} : { remoteCallMs }) });
+      return readStoredTiming(retry.value);
     }
-    // An unreadable stateReads costs only itself: the phase timing is still valid.
-    const stateReads = record.stateReads === undefined ? undefined : readStateReads(record.stateReads, false);
-    // Validate and optionally strip gatePollSources from the stored record.
-    let gatePollSourcesFinal: readonly ConductorGatePollSourceTiming[] | undefined;
-    if (record.gatePollSources !== undefined) {
-      const gateSnap = snapshotPlainData(record.gatePollSources, isProxy);
-      if (gateSnap.ok && isPlainRecordObject(gateSnap.value)) {
-        const gateRead = readGatePollSources(gateSnap.value, false);
-        if (gateRead !== undefined) {
-          gatePollSourcesFinal = gateRead;
-        }
-      }
+    if (!isPlainRecordObject(snap.value)) {
+      return null;
     }
-    return {
-      durationMs: record.durationMs,
-      phases,
-      ...(stateReads === undefined || stateReads.length === 0 ? {} : { stateReads }),
-      ...(gatePollSourcesFinal === undefined || gatePollSourcesFinal.length === 0 ? {} : { gatePollSources: gatePollSourcesFinal }),
-    };
+    return readStoredTiming(snap.value);
   } catch {
     return null;
   }

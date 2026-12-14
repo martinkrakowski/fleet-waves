@@ -9,6 +9,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { types } from 'node:util';
 
 import {
   CONDUCTOR_GATE_POLL_SOURCES,
@@ -188,6 +189,9 @@ export class PassPhaseRecorder {
   async measure<T>(pass: () => Promise<T>): Promise<{ readonly result: T; readonly timing: ConductorPassTiming | null }> {
     this.phases.clear();
     this.stateReads.clear();
+    // A reused recorder must not carry a previous pass's gate-poll source
+    // calls or timings into this pass's record.
+    this.gatePollSourcesAccumulation.clear();
     this.startedAtMs = this.clockMs();
     const result = await context.run({ recorder: this, phase: 'decide', nested: { ms: 0 } }, pass);
     return { result, timing: this.timing() };
@@ -201,8 +205,15 @@ export class PassPhaseRecorder {
     }
     const started = this.clockMs();
     const nested = { ms: 0 };
+    // A phase nested inside a gate-poll source keeps that source, so calls
+    // inside it (a diff-check inside diff-predicate, for instance) stay
+    // attributed to it.
+    const gatePollSource = store.gatePollSource;
     try {
-      return await context.run({ recorder: this, phase, nested }, fn);
+      return await context.run(
+        { recorder: this, phase, nested, ...(gatePollSource === undefined ? {} : { gatePollSource }) },
+        fn,
+      );
     } finally {
       const elapsed = this.clockMs() - started;
       this.add(phase, Math.max(0, elapsed - nested.ms), 0);
@@ -257,14 +268,10 @@ export class PassPhaseRecorder {
     this.gatePollSourcesAccumulation.set(source, current);
   }
 
-  addGatePollSourceMs(source: ConductorGatePollSource): void {
+  addGatePollSourceMs(source: ConductorGatePollSource, elapsedMs: number): void {
     const current = this.gatePollSourcesAccumulation.get(source) ?? { remoteCalls: 0, ms: 0 };
-    current.ms += 1; // will be corrected by caller with actual elapsed ms
+    current.ms += Math.max(0, elapsedMs);
     this.gatePollSourcesAccumulation.set(source, current);
-  }
-
-  private clearedGatePollSources(): void {
-    this.gatePollSourcesAccumulation.clear();
   }
 
   timing(): ConductorPassTiming | null {
@@ -284,7 +291,10 @@ export class PassPhaseRecorder {
     for (const source of CONDUCTOR_GATE_POLL_SOURCES) {
       const acc = this.gatePollSourcesAccumulation.get(source);
       if (acc !== undefined && (acc.remoteCalls > 0 || acc.ms > 0)) {
-        gatePollSources.push({ source, remoteCalls: acc.remoteCalls, ms: acc.ms });
+        // The clock reads fractional milliseconds; the timing builder takes
+        // exact non-negative integers only, so the rounding happens here,
+        // before the build — the builder never coerces or rounds.
+        gatePollSources.push({ source, remoteCalls: acc.remoteCalls, ms: Math.max(0, Math.round(acc.ms)) });
       }
     }
     const phaseReadings = {
@@ -313,7 +323,7 @@ export class PassPhaseRecorder {
         ]),
       ),
     };
-    return conductorPassTimingOf(this.clockMs() - this.startedAtMs, phaseReadings, stateReads, gatePollSources);
+    return conductorPassTimingOf(this.clockMs() - this.startedAtMs, phaseReadings, stateReads, types.isProxy, gatePollSources);
   }
 
   private bump(phase: ConductorPassPhase, field: 'verbCalls' | 'verbFallbacks' | 'shadowMismatches'): void {
@@ -344,21 +354,29 @@ export async function inCurrentPhase<T>(phase: ConductorPassPhase, fn: () => Pro
 export function inGatePollSource<T>(source: ConductorGatePollSource, fn: () => Promise<T>): Promise<T> {
   // When outside a pass or outside gate-poll phase, fn runs unchanged and nothing is recorded.
   const store = context.getStore();
-  if (store === undefined || store.recorder === undefined || store.phase !== 'gate-poll') {
+  if (store === undefined || store.phase !== 'gate-poll') {
     return fn();
   }
-  const started = store.recorder.nowMs();
+  // A throwing start clock never stops `fn`: the elapsed time just reads as 0.
+  let startedMs: number | undefined;
   try {
-    return context.run({ ...store, gatePollSource: source }, fn);
-  } finally {
-    // Record the gate-poll source call count via addGatePollSourceMs (count-based).
-    // Swallow any error so telemetry never alters or suppresses fn's result or throw.
-    try {
-      store.recorder.addGatePollSourceMs(source);
-    } catch {
-      // best-effort only.
-    }
+    startedMs = store.recorder.nowMs();
+  } catch {
+    startedMs = undefined;
   }
+  // The recording happens in the promise's own `finally`, so it runs after
+  // `fn` settles — a synchronous `finally` here would fire before any awaited
+  // work and record a fixed sliver instead of the real elapsed time. It runs
+  // for a rejection too, and any recorder or clock error is swallowed, so the
+  // telemetry never alters or suppresses `fn`'s result or throw.
+  return context.run({ ...store, gatePollSource: source }, fn).finally(() => {
+    try {
+      const elapsed = startedMs === undefined ? 0 : Math.max(0, store.recorder.nowMs() - startedMs);
+      store.recorder.addGatePollSourceMs(source, elapsed);
+    } catch {
+      // Telemetry never affects the caller.
+    }
+  });
 }
 
 /**
