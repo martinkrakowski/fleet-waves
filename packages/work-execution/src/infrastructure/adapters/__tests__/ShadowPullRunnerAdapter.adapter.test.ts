@@ -208,6 +208,49 @@ describe('ShadowPullRunnerAdapter', () => {
     ]);
   });
 
+  it('resolves the run id and repository per request when the composition root passes resolvers', async () => {
+    const ledger = realLedger();
+    const runner = new ShadowPullRunnerAdapter({
+      mode: 'shadow',
+      inner: fakeInner(async () => STARTED),
+      ledger,
+      runnerId: 'runner-1',
+      runId: (request) => (request.attemptId === 'attempt-1' ? 'run-resolved-1' : null),
+      repository: () => 'acme/resolved',
+      nowIso: () => NOW,
+    });
+    const withoutRequestRunId = { ...REQUEST, runId: undefined } as StartRunnerSessionRequest;
+    await runner.startSession(withoutRequestRunId);
+    // A resolver answering blank records no pending entry; the result stands.
+    const other = { ...REQUEST, attemptId: 'attempt-2', runId: undefined } as StartRunnerSessionRequest;
+    const otherResult = await runner.startSession(other);
+    expect(otherResult).toEqual(STARTED);
+
+    const read = await ledger.readEntries();
+    expect(read.ok).toBe(true);
+    if (!read.ok) return;
+    const pending = read.entries.filter((entry) => entry.kind === 'shadow-pending');
+    expect(pending).toHaveLength(1);
+    if (pending[0]?.kind !== 'shadow-pending') return;
+    expect(pending[0].runId).toBe('run-resolved-1');
+    expect(pending[0].repository).toBe('acme/resolved');
+  });
+
+  it('refuses a blank resolver-provided constructor value', () => {
+    const inner = fakeInner(async () => STARTED);
+    expect(
+      () =>
+        new ShadowPullRunnerAdapter({
+          mode: 'shadow',
+          inner,
+          ledger: realLedger(),
+          runnerId: 'runner-1',
+          runId: '   ',
+          repository: 'acme/app',
+        }),
+    ).toThrow(TypeError);
+  });
+
   it('two concurrent starts for one attempt get distinct job ids', async () => {
     const ledger = realLedger();
     const runner = decorate(fakeInner(async () => STARTED), ledger);

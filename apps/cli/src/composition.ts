@@ -81,6 +81,7 @@ import {
   ExecutionJournalAdapter,
   ExecutionObservationAdapter,
   ExecutionRunnerAdapter,
+  type ExecutionRunnerPort,
   ForgeActionAdapter,
   MergeGrantAdapter,
   MergeRecordRepositoryAdapter,
@@ -1139,6 +1140,8 @@ export interface FleetCliRuntime {
     /** PF2: the batched worktree existence probe the conductor pass's phantom-run guard uses. */
     readonly worktreeExistence: WorktreeExistenceAdapter;
     readonly runner: ExecutionRunnerAdapter;
+    /** The dispatch runner: the plain runner wrapped in the shadow decorator (SSHR-L5a fix). */
+    readonly shadowRunner: ExecutionRunnerPort;
     /** H9b1: resolves the runner for an attempt's recorded host. */
     readonly runnerForAttempt: RunnerForAttemptAdapter;
     /**
@@ -1657,6 +1660,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     executorForHost,
     workspace,
     runner,
+    shadowRunner,
     runnerForAttempt,
     agyRunner,
     runnerSelector,
@@ -1750,6 +1754,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     executorForHost,
     workspace,
     runner,
+    shadowRunner,
     runnerForAttempt,
     agyRunner,
     runnerSelector,

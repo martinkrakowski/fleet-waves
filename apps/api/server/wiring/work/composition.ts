@@ -31,6 +31,8 @@ import {
   SeatCatalogAdapter,
   SeatObservationRepositoryAdapter,
   SeatTicketRepositoryAdapter,
+  ShadowLedgerFileAdapter,
+  ShadowPullRunnerAdapter,
   WorkOrderRepositoryAdapter,
   WorkspaceAdapter,
   ExecutorForHost,
@@ -570,7 +572,7 @@ export function createConfiguredWorkComposition(
   });
   // The worktree locator is resolved from the recorded attempt so a request
   // arriving in a later process addresses the same directory as its dispatch.
-  const runner = new ExecutionRunnerAdapter({
+  const executionRunner = new ExecutionRunnerAdapter({
     ocmRunBin,
     remotePort: runnerRemotePort,
     remoteHost: runnerRemoteHost,
@@ -589,6 +591,34 @@ export function createConfiguredWorkComposition(
     resolveAttempt: async (attemptId) =>
       await attemptRepo.findAttemptById(attemptId),
   });
+  // SSHR-L5a fix: every real dispatch flows through the shadow decorator, so a
+  // started SSH session records one `shadow-pending` entry. Without a durable
+  // state directory there is no ledger file and the plain runner stays. The
+  // decorator returns the SSH result (or rethrows the SSH error) unchanged and
+  // swallows every shadow failure, so dispatch behaviour is unchanged.
+  // The composition root is process-wide while the run id and repository are
+  // per run: the run id resolves from the attempt's lane run, the repository
+  // from the attempt's work order; `request.runId` wins once SSHR-L5b wires it.
+  const runner =
+    !hasDurableStateDir || typeof stateDir !== "string"
+      ? executionRunner
+      : new ShadowPullRunnerAdapter({
+          mode: "shadow",
+          inner: executionRunner,
+          ledger: new ShadowLedgerFileAdapter({ stateDir }),
+          runnerId: runnerHost?.hostName ?? runnerRemoteHost ?? "local",
+          runId: async (request) => {
+            const runs = await laneRunRepo.list();
+            const run = runs.find((candidate) => candidate.attemptIds.includes(request.attemptId));
+            return run?.runId ?? null;
+          },
+          repository: async (request) => {
+            const attempt = await attemptRepo.findAttemptById(request.attemptId);
+            if (attempt === null) return null;
+            const workOrder = await readOnlyWorkOrderRepo.findWorkOrderById(attempt.workOrderId);
+            return workOrder?.repository ?? null;
+          },
+        });
   // H9b1: inspect, reconcile, stop and collect act through the attempt's
   // recorded host. One adapter per host name is built and cached from the
   // installation's hosts with the same options as the single runner above;

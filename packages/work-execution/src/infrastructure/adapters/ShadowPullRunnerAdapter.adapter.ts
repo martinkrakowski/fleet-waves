@@ -27,19 +27,33 @@ import type {
 import type { ShadowLedgerPendingInput, ShadowLedgerPort, ShadowSeat } from '../../application/ports/out/ShadowLedgerPort.out-port.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 
+export type ShadowPullRunnerResolvedValue = string | null | undefined;
+
+/**
+ * A run-scoped value of the pending entry. A composition root is process-wide
+ * while the dispatch run id and the work order's repository are per run, so it
+ * may pass them statically or resolve them from the start request (the
+ * attempt's work order and lane run). A resolver that answers blank, a
+ * non-string or a rejection yields no pending entry for that start; the SSH
+ * result stands.
+ */
+export type ShadowPullRunnerValue =
+  | string
+  | ((request: StartRunnerSessionRequest) => ShadowPullRunnerResolvedValue | Promise<ShadowPullRunnerResolvedValue>);
+
 export interface ShadowPullRunnerAdapterOptions {
   readonly mode: 'shadow';
   readonly inner: ExecutionRunnerPort;
   readonly ledger: ShadowLedgerPort;
   /** The runner id recorded on every pending entry. */
   readonly runnerId: string;
-  /** The dispatch run id recorded on every pending entry. */
-  readonly runId: string;
+  /** The dispatch run id recorded on every pending entry; `request.runId` wins when it is set. */
+  readonly runId: ShadowPullRunnerValue;
   /**
    * The work order's repository. StartRunnerSessionRequest carries none, so the
    * composition root reads it from the run's work order and passes it here.
    */
-  readonly repository: string;
+  readonly repository: ShadowPullRunnerValue;
   /** Bound on the shadow ledger write, clamped to 1..2000; defaults to 250. */
   readonly lockTimeoutMs?: number;
   readonly nowIso?: () => string;
@@ -55,6 +69,16 @@ function clampTimeout(value: unknown): number {
 
 function isNonBlank(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
+}
+
+function resolveValue(
+  value: ShadowPullRunnerValue,
+  request: StartRunnerSessionRequest,
+): Promise<ShadowPullRunnerResolvedValue> {
+  if (typeof value !== 'function') return Promise.resolve(isNonBlank(value) ? value : null);
+  return Promise.resolve()
+    .then(() => value(request))
+    .catch(() => null);
 }
 
 function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
@@ -78,8 +102,8 @@ export class ShadowPullRunnerAdapter implements ExecutionRunnerPort {
   private readonly inner: ExecutionRunnerPort;
   private readonly ledger: ShadowLedgerPort;
   private readonly runnerId: string;
-  private readonly runId: string;
-  private readonly repository: string;
+  private readonly runId: ShadowPullRunnerValue;
+  private readonly repository: ShadowPullRunnerValue;
   private readonly timeoutMs: number;
   private readonly nowIso: () => string;
 
@@ -98,11 +122,16 @@ export class ShadowPullRunnerAdapter implements ExecutionRunnerPort {
     if (options.ledger === null || typeof options.ledger !== 'object') {
       throw new TypeError('ShadowPullRunnerAdapter requires a shadow ledger');
     }
-    if (!isNonBlank(options.runnerId) || !isNonBlank(options.repository)) {
-      throw new TypeError('ShadowPullRunnerAdapter requires a non-blank runnerId and repository');
+    if (!isNonBlank(options.runnerId)) {
+      throw new TypeError('ShadowPullRunnerAdapter requires a non-blank runnerId');
     }
-    if (!isNonBlank(options.runId)) {
-      throw new TypeError('ShadowPullRunnerAdapter requires a non-blank runId');
+    if (typeof options.runId !== 'function' && !isNonBlank(options.runId)) {
+      throw new TypeError('ShadowPullRunnerAdapter requires a non-blank runId or a runId resolver');
+    }
+    if (typeof options.repository !== 'function' && !isNonBlank(options.repository)) {
+      throw new TypeError(
+        'ShadowPullRunnerAdapter requires a non-blank repository or a repository resolver',
+      );
     }
     const inner = options.inner;
     this.inner = inner;
@@ -132,7 +161,13 @@ export class ShadowPullRunnerAdapter implements ExecutionRunnerPort {
 
   async startSession(request: StartRunnerSessionRequest): Promise<StartRunnerSessionResult> {
     const result = await this.inner.startSession(request);
-    await this.recordPending(request, result);
+    try {
+      // The whole shadow record — per-run resolution included — is bounded by
+      // the same lock timeout and swallowed: the SSH result stands unchanged.
+      await withTimeout(this.recordPending(request, result), this.timeoutMs);
+    } catch {
+      // The shadow record is best effort; the SSH result stands unchanged.
+    }
     return result;
   }
 
@@ -150,20 +185,30 @@ export class ShadowPullRunnerAdapter implements ExecutionRunnerPort {
   ): Promise<void> {
     try {
       if (result.outcome !== 'started') return;
+      // `request.runId` wins when the dispatch use case wires it; otherwise the
+      // composition root's static id or per-run resolver answers. A blank
+      // resolution yields no entry: the observer could not associate it anyway.
+      const resolvedRunId = isNonBlank(request.runId)
+        ? request.runId
+        : await resolveValue(this.runId, request);
+      const resolvedRepository = await resolveValue(this.repository, request);
+      if (!isNonBlank(resolvedRunId) || !isNonBlank(resolvedRepository)) return;
+      const runId: string = resolvedRunId;
+      const repository: string = resolvedRepository;
       const input: ShadowLedgerPendingInput = {
         attemptId: request.attemptId,
-        runId: isNonBlank(request.runId) ? request.runId : this.runId,
+        runId,
         runnerId: this.runnerId,
         baseCommit: request.baseCommit,
         sshSessionId: result.sessionId,
         at: this.nowIso(),
-        repository: this.repository,
+        repository,
         worktree: request.worktreePath,
         briefRef: request.briefPackagePath,
         seat: seatOf(request),
         timeoutSeconds: request.timeLimitSeconds,
       };
-      await withTimeout(this.ledger.appendPending(input), this.timeoutMs);
+      await this.ledger.appendPending(input);
     } catch {
       // The shadow record is best effort; the SSH result stands unchanged.
     }
