@@ -18,7 +18,7 @@ import { preserveParkedWorktree } from './park-preserve.js';
 import { classifyPark } from '../../../domain/park-class.js';
 import { decideConductorReviewOutcome, } from '../../../domain/lane-run-decider.js';
 import { buildLaneRunStepKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
-import { ciUnreadableCountOf, resolveLaneRunProvenance } from '../../../domain/lane-run-records.js';
+import { CI_UNREADABLE_COUNT_CAP, ciUnreadableCountOf, resolveLaneRunProvenance } from '../../../domain/lane-run-records.js';
 import { readBoundedDenseArray } from '../../../domain/plain-record-reads.js';
 import { canEnterLaneRunState, checkParkEscalation, workOrderReleaseFor } from '../../../domain/lane-run-transitions.js';
 import { SEAT_ESCALATION_ELIGIBLE_REASONS } from '../../../domain/park-escalation.js';
@@ -590,6 +590,12 @@ export async function saveOrRefuse(ctx: AdvanceStepContext, next: LaneRunRecord,
 }
 
 /**
+ * CB16 (revision note): each counted wait bumps the run revision because the store's CAS requires
+ * stored revision + 1 on every record write, and the counter has to live on the record to reach the
+ * pure decider. An owner stop or resume that carries an older expectedRevision gets `stale-revision`
+ * and re-reads, exactly as for any other pass write; it is never lost, and the driver holds the lease
+ * so no two writers race. Moving the counter to a side store was judged a larger change than this one.
+ *
  * CB16: keep the run record's consecutive-unknown-CI counter in step with this pass's read.
  * An `unknown` read at the head counts one more; any other read in `watching-ci` clears a
  * counter that exists (no write when there is none). Returns the record to carry on with, or a
@@ -606,8 +612,14 @@ export async function trackCiUnreadable(ctx: AdvanceStepContext,
   }
   let next: LaneRunRecord | null = null;
   if (waitingOnUnknownCi && facts.head12 !== null) {
-    const count = ciUnreadableCountOf(record, facts.head12) + 1;
-    next = { ...record, ciUnreadable: { head12: facts.head12, count }, revision: record.revision + 1 };
+    // The streak's first read time is kept for the same head; the pass clock is the only time source.
+    const prior = ciUnreadableCountOf(record, facts.head12);
+    const first = prior > 0 && record.ciUnreadable != null ? record.ciUnreadable.firstUnknownAtIso : request.nowIso;
+    next = {
+      ...record,
+      ciUnreadable: { head12: facts.head12, count: Math.min(prior + 1, CI_UNREADABLE_COUNT_CAP), firstUnknownAtIso: first },
+      revision: record.revision + 1,
+    };
   } else if (facts.ci !== 'unknown' && record.ciUnreadable != null) {
     next = { ...record, ciUnreadable: null, revision: record.revision + 1 };
   }

@@ -259,7 +259,42 @@ export interface LaneRunReviewRetryRecord {
  */
 export interface LaneRunCiUnreadableRecord {
   readonly head12: string;
+  /** Saturates at `CI_UNREADABLE_COUNT_CAP`. */
   readonly count: number;
+  /** The pass clock of the first `unknown` read of this streak (injected at the use-case layer). */
+  readonly firstUnknownAtIso: string;
+}
+
+export const CI_UNREADABLE_COUNT_CAP = 1000;
+/** CB16: unknown CI reads at one head needed before the run may park `ci-unreadable`. */
+export const CI_UNKNOWN_MAX_READS = 10;
+/**
+ * CB16: and the streak must also have lasted this long (a policy constant: no policy home for decider
+ * limits exists). Reads alone are not enough: a wait polls as fast as every 10 s, and transient
+ * `unknown` reads (no checks registered yet, a brief API failure) are normal right after a push.
+ */
+export const CI_UNKNOWN_MIN_WINDOW_MS = 20 * 60 * 1000;
+
+/**
+ * Whether this `unknown` read at `head12` exhausts the allowance: the reads recorded before it plus
+ * this one reach `CI_UNKNOWN_MAX_READS` AND the streak began at least `CI_UNKNOWN_MIN_WINDOW_MS`
+ * before `nowMs`. Pure; never throws; false for any malformed counter.
+ */
+export function ciUnreadableExhausted(record: unknown, head12: string | null, nowMs: number): boolean {
+  try {
+    if (head12 === null || !Number.isFinite(nowMs)) {
+      return false;
+    }
+    if (ciUnreadableCountOf(record, head12) + 1 < CI_UNKNOWN_MAX_READS) {
+      return false;
+    }
+    const recordSnapshot = snapshotPlainDataRecord(record);
+    const counter = snapshotPlainDataRecord(recordSnapshot?.ciUnreadable);
+    const first = typeof counter?.firstUnknownAtIso === 'string' ? Date.parse(counter.firstUnknownAtIso) : Number.NaN;
+    return Number.isFinite(first) && nowMs - first >= CI_UNKNOWN_MIN_WINDOW_MS;
+  } catch {
+    return false;
+  }
 }
 
 /** The recorded consecutive `unknown` CI reads at `head12`; 0 for an absent, null, malformed or other-head counter. Never throws. */
@@ -280,7 +315,7 @@ export function ciUnreadableCountOf(record: unknown, head12: string | null): num
       return 0;
     }
     const count: unknown = counter.count;
-    return typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 && count <= 1000 ? count : 0;
+    return typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 && count <= CI_UNREADABLE_COUNT_CAP ? count : 0;
   } catch {
     return 0;
   }

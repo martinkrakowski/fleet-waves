@@ -845,32 +845,48 @@ describe('CB16: consecutive unknown CI reads park the run ci-unreadable', () => 
     return harness;
   };
   const counterOf = async (harness: Harness) => (await harness.runRepo.get(RUN_ID))?.ciUnreadable;
+  const at = (seconds: number): string => new Date(Date.parse(LATER) + seconds * 1000).toISOString();
+  /** One pass at `seconds` after LATER, with the lease renewed first (a lease lasts at most ten minutes). */
+  const passAt = async (harness: Harness, seconds: number) => {
+    const nowIso = at(seconds);
+    const renewed = await harness.runRepo.renewLease(RUN_ID, {
+      holderId: HOLDER, fence: 1, nowIso, leaseUntilIso: new Date(Date.parse(nowIso) + 5 * 60_000).toISOString(),
+    });
+    expect(renewed.outcome).toBe('saved');
+    return advance(harness, { nowIso });
+  };
 
-  it('waits for nine unknown reads, parks on the tenth and clears the counter', async () => {
+  it('twelve fast reads (10 s apart, about two minutes) wait and never park', async () => {
     const harness = await unreadable();
-    for (let read = 1; read <= 9; read += 1) {
-      expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'ci-unknown' });
-      expect(await counterOf(harness)).toMatchObject({ count: read });
+    for (let read = 0; read < 12; read += 1) {
+      expect(await passAt(harness, read * 10)).toEqual({ outcome: 'waiting', reason: 'ci-unknown' });
     }
-    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ci-unreadable', qualifier: null });
+    expect(await counterOf(harness)).toMatchObject({ count: 12, firstUnknownAtIso: LATER });
+  });
+
+  it('twenty minutes of unknowns (two minutes apart) park on the 11th read and clear the counter', async () => {
+    const harness = await unreadable();
+    for (let read = 0; read < 10; read += 1) {
+      expect(await passAt(harness, read * 120)).toEqual({ outcome: 'waiting', reason: 'ci-unknown' });
+    }
+    expect(await passAt(harness, 20 * 60)).toEqual({ outcome: 'parked', reason: 'ci-unreadable', qualifier: null });
     const parked = await harness.runRepo.get(RUN_ID);
     expect(parked?.parked?.reason).toBe('ci-unreadable');
     expect(parked?.ciUnreadable ?? null).toBeNull();
   });
 
-  it('a known read in between resets the count', async () => {
+  it('a known read in between resets the streak and its start time', async () => {
     const harness = await unreadable();
-    for (let read = 1; read <= 9; read += 1) {
-      expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'ci-unknown' });
+    for (let read = 0; read < 10; read += 1) {
+      expect(await passAt(harness, read * 120)).toEqual({ outcome: 'waiting', reason: 'ci-unknown' });
     }
     harness.setCiAnswer({ headSha: COMMIT, state: 'pending', reason: 'read' });
-    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'ci-pending' });
+    expect(await passAt(harness, 19 * 60)).toEqual({ outcome: 'waiting', reason: 'ci-pending' });
     expect((await counterOf(harness)) ?? null).toBeNull();
     harness.setCiAnswer({ headSha: MOVED_COMMIT, state: 'passed', reason: 'read' });
-    for (let read = 1; read <= 9; read += 1) {
-      expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'ci-unknown' });
-    }
-    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ci-unreadable', qualifier: null });
+    // The next unknown read at 20 minutes starts a new streak; it must not park.
+    expect(await passAt(harness, 20 * 60)).toEqual({ outcome: 'waiting', reason: 'ci-unknown' });
+    expect(await counterOf(harness)).toMatchObject({ count: 1, firstUnknownAtIso: at(20 * 60) });
   });
 });
 
