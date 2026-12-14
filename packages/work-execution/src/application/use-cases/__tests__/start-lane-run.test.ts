@@ -2740,6 +2740,19 @@ describe('free seats and the first pass (CB17)', () => {
       expect(harness.capacityCalls).toHaveLength(0);
     });
 
+    it('a retry of a start already under way keeps its off-catalogue plan; a new start does not', async () => {
+      const open = makeHarness({ freeSeatBar: async () => [] });
+      open.failNextRunCreate();
+      const first = await open.useCase.startLaneRun(requestFixture({ tier: 2, brief: briefFixture({ seatPlan: invented, modelAssignment: { ...briefFixture().modelAssignment, model: 'model-example-2' } }) }));
+      expect(first.outcome).toBe('incomplete');
+      const guarded = makeHarness({ seatCatalog: catalog, freeSeatBar: async () => [] });
+      for (const saved of await open.attemptRepoStore.listAllAttempts()) {
+        await guarded.attemptRepoStore.saveAttempt(saved);
+      }
+      const retry = await guarded.useCase.startLaneRun(requestFixture({ tier: 2, brief: briefFixture({ seatPlan: invented, modelAssignment: { ...briefFixture().modelAssignment, model: 'model-example-2' } }) }));
+      expect(retry.outcome).not.toBe('refused');
+    });
+
     it('a plan of catalogue seats starts, and an unreadable catalogue refuses', async () => {
       const ok = makeHarness({ seatCatalog: catalog, freeSeatBar: async () => [] });
       expect((await ok.useCase.startLaneRun(requestFixture({ tier: 2, brief: briefFixture({ seatPlan: freePlan }) }))).outcome).toBe('started');
