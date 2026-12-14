@@ -22,6 +22,7 @@ import type { LaneRunRepositoryPort } from '../../ports/out/LaneRunRepositoryPor
 import type { WorkOrderRepositoryPort } from '../../ports/out/WorkOrderRepositoryPort.out-port.js';
 import {
   CloseWorkOrderUseCase,
+  type CloseWorkOrderDependencies,
 } from '../CloseWorkOrderUseCase.use-case.js';
 import { RegisterWorkOrderUseCase } from '../RegisterWorkOrderUseCase.use-case.js';
 import { workOrderHoldFacts } from '../work-order-hold-facts.js';
@@ -536,6 +537,122 @@ describe('CloseWorkOrderUseCase', () => {
         throw new Error('disk on fire');
       };
       await expect(close(h, 'stopped')).rejects.toThrow('disk on fire');
+    });
+  });
+
+  describe('pull-request and external-binding refusals (each saves nothing)', () => {
+    const EXTERNAL_REPOSITORY = 'https://github.com/owner/repo-example';
+
+    function externalForge(): NonNullable<CloseWorkOrderDependencies['forgeRead']> {
+      return {
+        readPullRequest: async () => ({
+          outcome: 'found',
+          pullRequest: {
+            number: 7,
+            state: 'merged',
+            mergeState: 'clean',
+            headSha: COMMIT,
+            headRef: 'feature/example-branch',
+            baseRef: 'main',
+            isCrossRepository: false,
+            headRepositoryOwner: 'owner',
+            mergedAtIso: NOW,
+            closedAtIso: NOW,
+            mergeCommitSha: COMMIT,
+          },
+        }),
+        readPullRequestChangedFiles: async () => ({ outcome: 'found', files: ['src/example.ts'] }),
+      };
+    }
+
+    function externalHarness(recordCloseAudit?: CloseWorkOrderDependencies['recordCloseAudit']): Harness {
+      const h = harness({ workOrders: [makeWorkOrder({ repository: EXTERNAL_REPOSITORY })] });
+      const useCase = new CloseWorkOrderUseCase({
+        workOrderRepo: h.workOrderRepo,
+        attemptRepo: h.attemptRepo,
+        runRepo: h.runRepo,
+        runJournal: h.runJournal,
+        executionJournal: h.executionJournal,
+        now: () => NOW,
+        forgeRead: externalForge(),
+        attemptJournal: { listJournalEntriesForAttempt: async () => [] },
+        ...(recordCloseAudit === undefined ? {} : { recordCloseAudit }),
+      });
+      return { ...h, useCase };
+    }
+
+    const EXTERNAL_REQUEST = {
+      workOrderId: WORK_ORDER_ID,
+      state: 'merged',
+      nowIso: NOW,
+      pullRequestNumber: 7,
+      mergeCommitSha: COMMIT,
+      bindExternal: true,
+    };
+
+    it('refuses external binding when intent audit is unavailable', async () => {
+      const h = externalHarness();
+      const before = structuredClone(h.workOrderRepo.workOrders.get(WORK_ORDER_ID)!);
+      expect(await h.useCase.execute(EXTERNAL_REQUEST)).toEqual({
+        outcome: 'refused',
+        workOrderId: WORK_ORDER_ID,
+        reason: 'audit-unavailable',
+      });
+      expect(h.workOrderRepo.workOrders.get(WORK_ORDER_ID)).toEqual(before);
+    });
+
+    it('refuses external binding as run-not-terminal when pre-save hold read fails', async () => {
+      let intentRecorded = false;
+      const h = externalHarness(async (entry) => {
+        if (entry.phase === 'intent') {
+          intentRecorded = true;
+        }
+        return true;
+      });
+      const listAttempts = h.attemptRepo.listAttemptsByWorkOrder.bind(h.attemptRepo);
+      h.attemptRepo.listAttemptsByWorkOrder = async (workOrderId) => {
+        if (intentRecorded) {
+          throw new Error('hold read failed');
+        }
+        return listAttempts(workOrderId);
+      };
+      const before = structuredClone(h.workOrderRepo.workOrders.get(WORK_ORDER_ID)!);
+      expect(await h.useCase.execute(EXTERNAL_REQUEST)).toEqual({
+        outcome: 'refused',
+        workOrderId: WORK_ORDER_ID,
+        reason: 'run-not-terminal',
+        runIds: ['unreadable'],
+      });
+      expect(h.workOrderRepo.workOrders.get(WORK_ORDER_ID)).toEqual(before);
+    });
+
+    it('refuses PR close with parked runs when recordRunStop is missing as needs-lease-wiring', async () => {
+      const h = harness({
+        runs: [runRecord({ runId: RUN_1, workOrderId: WORK_ORDER_ID })],
+        journalStates: new Map([[RUN_1, 'parked']]),
+      });
+      const useCase = new CloseWorkOrderUseCase({
+        workOrderRepo: h.workOrderRepo,
+        attemptRepo: h.attemptRepo,
+        runRepo: h.runRepo,
+        runJournal: h.runJournal,
+        executionJournal: h.executionJournal,
+        now: () => NOW,
+        leaseGuard: async (work) => ({ refused: false as const, result: await work() }),
+      });
+      const before = structuredClone(h.workOrderRepo.workOrders.get(WORK_ORDER_ID)!);
+      expect(await useCase.execute({
+        workOrderId: WORK_ORDER_ID,
+        state: 'merged',
+        nowIso: NOW,
+        pullRequestNumber: 7,
+        mergeCommitSha: COMMIT,
+      })).toEqual({
+        outcome: 'refused',
+        workOrderId: WORK_ORDER_ID,
+        reason: 'needs-lease-wiring',
+      });
+      expect(h.workOrderRepo.workOrders.get(WORK_ORDER_ID)).toEqual(before);
     });
   });
 

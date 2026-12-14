@@ -14,6 +14,7 @@ import {
   AGY_MODEL_PATTERN,
   AGY_RUNNER_ENV_ALLOWLIST,
   AgyRunnerAdapter,
+  agyRefusalDetail,
   agyRunArgv,
   buildAgyRunnerEnv,
   parseAgyRunResult,
@@ -48,6 +49,19 @@ case "$(cat "__DIR__/fake-mode")" in
   hang) sleep 30; exit 0 ;;
   running) echo "agy-run: running in the worktree (pid 4242)"; exit 3 ;;
   abortfail) echo "agy-run: still running after the abort" >&2; exit 1 ;;
+  quota) echo "quota exceeded 429" >&2; echo "agy-run: ended after 3 s with exit 1 (model gemini-3.1-pro, mode edit-only, HEAD before: abc123, out: /tmp/lane-out)" >&2; exit 1 ;;
+  modelmiss) echo "AGY_ERROR: model not found" >&2; echo "agy-run: agy reported a model or agent error (its exit 3); see AGY_ERROR above" >&2; echo "agy-run: ended after 2 s with exit 4 (model gemini-3.1-pro, mode edit-only, HEAD before: deadbeef, out: /tmp/lane-out)" >&2; exit 4 ;;
+  exit4plain) echo "agy-run: agy reported a model or agent error (its exit 3); see AGY_ERROR above" >&2; echo "agy-run: ended after 2 s with exit 4 (model gemini-3.1-pro, mode edit-only, HEAD before: deadbeef, out: /tmp/lane-out)" >&2; exit 4 ;;
+  billing) echo "payment required: billing 402" >&2; echo "agy-run: ended after 3 s with exit 1 (model gemini-3.1-pro, mode edit-only, HEAD before: abc123, out: /tmp/lane-out)" >&2; exit 1 ;;
+  exhausted) echo "resource-exhausted" >&2; echo "agy-run: ended after 3 s with exit 1 (model gemini-3.1-pro, mode edit-only, HEAD before: abc123, out: /tmp/lane-out)" >&2; exit 1 ;;
+  secretline) echo "AGY_ERROR: $(cat "__DIR__/secret.txt")" >&2; echo "quota exceeded 429" >&2; echo "agy-run: ended after 3 s with exit 1 (model gemini-3.1-pro, mode edit-only, HEAD before: abc123, out: /tmp/lane-out)" >&2; exit 1 ;;
+  bigstderr) yes nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn | head -n 1000 >&2; echo "quota exceeded 429" >&2; echo "agy-run: ended after 3 s with exit 1 (model gemini-3.1-pro, mode edit-only, HEAD before: abc123, out: /tmp/lane-out)" >&2; exit 1 ;;
+  crlfctl) printf '\\033[31mquota exceeded 429\\001\\033[0m\\r\\n' >&2; printf 'agy-run: ended after 3 s with exit 1 (model gemini-3.1-pro, mode edit-only, HEAD before: abc123, out: /tmp/lane-out)\\r\\n' >&2; exit 1 ;;
+  emptybill) printf '{"conversation_id":"c1","status":"SUCCESS","response":""}'; echo "payment required: billing 402" >&2; exit 0 ;;
+  nojsonbill) echo "not-json"; echo "payment required: billing 402" >&2; exit 0 ;;
+  exhausted_us) echo "resource_exhausted" >&2; echo "agy-run: ended after 3 s with exit 1 (model gemini-3.1-pro, mode edit-only, HEAD before: abc123, out: /tmp/lane-out)" >&2; exit 1 ;;
+  noroute) echo "404 No endpoints found for example-provider/example-model." >&2; echo "agy-run: ended after 3 s with exit 1 (model gemini-3.1-pro, mode edit-only, HEAD before: abc123, out: /tmp/lane-out)" >&2; exit 1 ;;
+  lateclass) for i in 1 2 3 4 5 6 7 8 9 10; do echo "AGY_ERROR: attempt $i nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn" >&2; done; echo "quota exceeded 429" >&2; echo "agy-run: ended after 3 s with exit 1 (model gemini-3.1-pro, mode edit-only, HEAD before: abc123, out: /tmp/lane-out)" >&2; exit 1 ;;
   *) printf '{"conversation_id":"c-conv-1","status":"SUCCESS","response":"Changed a.ts","duration_seconds":1.0,"num_turns":1,"usage":{"total_tokens":6}}'; exit 0 ;;
 esac
 `;
@@ -554,8 +568,8 @@ describe('AgyRunnerAdapter failed runs', () => {
     const result = await makeAdapter(lane).startSession(makeStartRequest());
     expect(result.outcome).toBe('refused');
     if (result.outcome === 'refused') {
-      expect(result.reason).toContain('agy run failed (exit 1)');
-      expect(result.reason).toContain('agy-run: agy is not on PATH');
+      expect(result.reason).toBe('agy run failed (exit 1)');
+      expect(result).not.toHaveProperty('reasonClass');
     }
   });
 
@@ -620,7 +634,7 @@ describe('AgyRunnerAdapter failed runs', () => {
         model: 'gemini-3.1-pro',
         variant: null,
       });
-      expect(result.reason).toContain('ended without an exit status');
+      expect(result.reason).toContain('timed out without an exit status');
       expect(result.reason).toContain('agy-run --status');
     }
   });
@@ -931,5 +945,271 @@ describe('AgyRunnerAdapter records, inspect and stop', () => {
     });
 
     expect(result.outcome).toBe('still-running');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Refusals carry a bounded provider detail and a typed reason class (AGYSEAT-2)
+// ---------------------------------------------------------------------------
+
+describe('AgyRunnerAdapter refusal reason classes', () => {
+  function scripted(result: CommandRunResult): CommandExecutorPort {
+    return {
+      async run() {
+        return result;
+      },
+    };
+  }
+
+  it('quota text above an exit 1 is the detail and reasonClass is rate-limited', async () => {
+    const lane = await makeFakeLane();
+    await fakeMode(lane, 'quota');
+    const result = await makeAdapter(lane).startSession(makeStartRequest());
+    expect(result).toStrictEqual({
+      outcome: 'refused',
+      reason: 'agy run failed (exit 1): rate-limited',
+      reasonClass: 'rate-limited',
+    });
+  });
+
+  it('a 404 no-endpoints provider line above an exit 1 sets reasonClass no-route', async () => {
+    const lane = await makeFakeLane();
+    await fakeMode(lane, 'noroute');
+    const result = await makeAdapter(lane).startSession(makeStartRequest());
+    expect(result).toStrictEqual({
+      outcome: 'refused',
+      reason: 'agy run failed (exit 1): no-route',
+      reasonClass: 'no-route',
+    });
+  });
+
+  it('AGY_ERROR model text on exit 4 sets reasonClass model-missing', async () => {
+    const lane = await makeFakeLane();
+    await fakeMode(lane, 'modelmiss');
+    const result = await makeAdapter(lane).startSession(makeStartRequest());
+    expect(result).toStrictEqual({
+      outcome: 'refused',
+      reason: 'agy run failed (exit 4): model-missing',
+      reasonClass: 'model-missing',
+    });
+  });
+
+  it('exit 4 with no recognisable provider text omits reasonClass', async () => {
+    const lane = await makeFakeLane();
+    await fakeMode(lane, 'exit4plain');
+    const result = await makeAdapter(lane).startSession(makeStartRequest());
+    expect(result).toStrictEqual({ outcome: 'refused', reason: 'agy run failed (exit 4)' });
+  });
+
+  it('a 402 billing line sets reasonClass payment', async () => {
+    const lane = await makeFakeLane();
+    await fakeMode(lane, 'billing');
+    const result = await makeAdapter(lane).startSession(makeStartRequest());
+    expect(result).toStrictEqual({
+      outcome: 'refused',
+      reason: 'agy run failed (exit 1): payment',
+      reasonClass: 'payment',
+    });
+  });
+
+  it('resource-exhausted text is kept and reasonClass is rate-limited', async () => {
+    const lane = await makeFakeLane();
+    await fakeMode(lane, 'exhausted');
+    const result = await makeAdapter(lane).startSession(makeStartRequest());
+    expect(result).toStrictEqual({
+      outcome: 'refused',
+      reason: 'agy run failed (exit 1): rate-limited',
+      reasonClass: 'rate-limited',
+    });
+  });
+
+  it('resource_exhausted with an underscore is retained and classifies as rate-limited', async () => {
+    const lane = await makeFakeLane();
+    await fakeMode(lane, 'exhausted_us');
+    const result = await makeAdapter(lane).startSession(makeStartRequest());
+    expect(result).toStrictEqual({
+      outcome: 'refused',
+      reason: 'agy run failed (exit 1): rate-limited',
+      reasonClass: 'rate-limited',
+    });
+  });
+
+  it('a class marker beyond the 300-character detail does not set a reasonClass', async () => {
+    const lane = await makeFakeLane();
+    await fakeMode(lane, 'lateclass');
+    const result = await makeAdapter(lane).startSession(makeStartRequest());
+    // The kept AGY_ERROR filler pushes `quota exceeded 429` beyond the detail
+    // limit, so the class marker is absent from what is classified.
+    expect(result).toStrictEqual({ outcome: 'refused', reason: 'agy run failed (exit 1)' });
+    expect(agyRefusalDetail(
+      `${'AGY_ERROR: n'.repeat(60)}quota exceeded 429\n`, '',
+    )).not.toContain('quota');
+  });
+
+  it('a secret-shaped stderr line is replaced by <line-withheld>', async () => {
+    const lane = await makeFakeLane();
+    const secret = ['gh', 'p_', 'A'.repeat(30)].join('');
+    await fs.writeFile(path.join(lane.dir, 'secret.txt'), secret, 'utf8');
+    await fakeMode(lane, 'secretline');
+    const result = await makeAdapter(lane).startSession(makeStartRequest());
+    expect(result).toStrictEqual({
+      outcome: 'refused',
+      reason: 'agy run failed (exit 1): rate-limited',
+      reasonClass: 'rate-limited',
+    });
+    expect(agyRefusalDetail(`AGY_ERROR: ${secret}\nquota exceeded 429\n`, '')).toBe(
+      '<line-withheld> quota exceeded 429',
+    );
+  });
+
+  it('a 10 KB stderr yields a detail of at most 300 characters', async () => {
+    const lane = await makeFakeLane();
+    await fakeMode(lane, 'bigstderr');
+    const result = await makeAdapter(lane).startSession(makeStartRequest());
+    expect(result).toStrictEqual({
+      outcome: 'refused',
+      reason: 'agy run failed (exit 1): rate-limited',
+      reasonClass: 'rate-limited',
+    });
+
+    const noise = `${'n'.repeat(100)}\n`.repeat(100);
+    expect(agyRefusalDetail(`${noise}quota exceeded 429\n`, '')).toBe('quota exceeded 429');
+    expect(agyRefusalDetail(`${'n'.repeat(1_000_000)}\nquota exceeded 429`, '')).toBe(
+      'quota exceeded 429',
+    );
+
+    const many = Array.from({ length: 20 }, (_, index) => `AGY_ERROR: model not found ${index}`);
+    const detail = agyRefusalDetail(many.join('\n'), '');
+    expect(detail).toHaveLength(300);
+    expect(detail).not.toContain('\n');
+  });
+
+  it('CRLF, ANSI and control characters are absent from the detail', async () => {
+    const lane = await makeFakeLane();
+    await fakeMode(lane, 'crlfctl');
+    const result = await makeAdapter(lane).startSession(makeStartRequest());
+    expect(result).toStrictEqual({
+      outcome: 'refused',
+      reason: 'agy run failed (exit 1): rate-limited',
+      reasonClass: 'rate-limited',
+    });
+
+    const detail = agyRefusalDetail(
+      '\u001b[31mquota exceeded 429\u0001\u001b[0m\r\nagy-run: ended after 3 s with exit 1 (model gemini-3.1-pro, mode edit-only, HEAD before: abc123, out: /tmp/lane-out)\r\n',
+      '',
+    );
+    expect(detail).toBe(
+      'quota exceeded 429 agy-run: ended after 3 s with exit 1 (model gemini-3.1-pro, mode edit-only)',
+    );
+    for (const char of detail) {
+      const code = char.codePointAt(0) ?? 0;
+      expect(code >= 32 && code !== 127).toBe(true);
+    }
+  });
+
+  it('an empty or non-JSON response carries the bounded detail and its reasonClass', async () => {
+    const lane = await makeFakeLane();
+    await fakeMode(lane, 'emptybill');
+    expect(await makeAdapter(lane).startSession(makeStartRequest())).toStrictEqual({
+      outcome: 'refused',
+      reason: 'agy run produced no response: payment',
+      reasonClass: 'payment',
+    });
+    await fakeMode(lane, 'nojsonbill');
+    expect(await makeAdapter(lane).startSession(makeStartRequest())).toStrictEqual({
+      outcome: 'refused',
+      reason: 'agy run produced no response: payment',
+      reasonClass: 'payment',
+    });
+  });
+
+  it('non-string stderr and stdout yield an empty detail', () => {
+    const values = [undefined, null, 42, { quota: 'quota exceeded 429' }] as unknown as string[];
+    for (const value of values) {
+      expect(() => agyRefusalDetail(value, '')).not.toThrow();
+      expect(agyRefusalDetail(value, '')).toBe('');
+      expect(agyRefusalDetail('', value)).toBe('');
+    }
+    expect(agyRefusalDetail('', 'quota exceeded 429')).toBe('quota exceeded 429');
+    expect(agyRefusalDetail(undefined as unknown as string, 'quota exceeded 429')).toBe(
+      'quota exceeded 429',
+    );
+    expect(agyRefusalDetail('quota exceeded 429', null as unknown as string)).toBe(
+      'quota exceeded 429',
+    );
+  });
+
+  it('a timeout with no exit status stays blocked and the reason says timed out', async () => {
+    const timedOut = new AgyRunnerAdapter({
+      executor: scripted({
+        exitCode: null,
+        signal: null,
+        stdout: '',
+        stderr: '',
+        errorCode: 'timeout',
+      }),
+      agyRunBin: 'agy-run',
+    });
+    const result = await timedOut.startSession(makeStartRequest());
+    expect(result).toMatchObject({
+      outcome: 'blocked',
+      reason:
+        'agy run timed out without an exit status (timeout); the lane may still be running in the worktree, so inspect it with agy-run --status before retrying',
+    });
+    expect(result).not.toHaveProperty('reasonClass');
+
+    const signalled = new AgyRunnerAdapter({
+      executor: scripted({ exitCode: null, signal: 'SIGTERM', stdout: '', stderr: '' }),
+      agyRunBin: 'agy-run',
+    });
+    const killed = await signalled.startSession(makeStartRequest());
+    expect(killed).toMatchObject({
+      outcome: 'blocked',
+      reason:
+        'agy run ended without an exit status (SIGTERM); the lane may still be running in the worktree, so inspect it with agy-run --status before retrying',
+    });
+    expect(JSON.stringify(killed)).not.toContain('timed out');
+  });
+
+  it('an ended line or stdout text alone never sets a reasonClass', async () => {
+    const endedOnly = new AgyRunnerAdapter({
+      executor: scripted({
+        exitCode: 1,
+        signal: null,
+        stdout: '',
+        stderr: 'agy-run: ended after 429 s\nagy-run: ended after 402 s with exit 1 (model x)\n',
+      }),
+      agyRunBin: 'agy-run',
+    });
+    expect(await endedOnly.startSession(makeStartRequest())).toStrictEqual({
+      outcome: 'refused',
+      reason: 'agy run failed (exit 1)',
+    });
+
+    const stdoutOnly = new AgyRunnerAdapter({
+      executor: scripted({ exitCode: 0, signal: null, stdout: 'quota exceeded 429', stderr: '' }),
+      agyRunBin: 'agy-run',
+    });
+    expect(await stdoutOnly.startSession(makeStartRequest())).toStrictEqual({
+      outcome: 'refused',
+      reason: 'agy run produced no response',
+    });
+  });
+
+  it('a deadline-exceeded diagnostic on an exit 1 is kept and classifies as timeout', async () => {
+    const lane = new AgyRunnerAdapter({
+      executor: scripted({
+        exitCode: 1,
+        signal: null,
+        stdout: '',
+        stderr: 'context deadline exceeded\n',
+      }),
+      agyRunBin: 'agy-run',
+    });
+    expect(await lane.startSession(makeStartRequest())).toStrictEqual({
+      outcome: 'refused',
+      reason: 'agy run failed (exit 1): timeout',
+      reasonClass: 'timeout',
+    });
   });
 });

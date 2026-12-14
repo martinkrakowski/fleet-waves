@@ -278,7 +278,8 @@ function collectReviewBlockers(
       .filter((disposition) => disposition.state === 'out-of-scope')
       .map((disposition) => disposition.findingId),
   );
-  let passing = false;
+  const passingReviews: ReviewReceiptRecord[] = [];
+  const cleanLargeReviews: ReviewReceiptRecord[] = [];
   for (const receipt of [...selection.latest, ...selection.notAbout]) {
     const decision = decideReviewReceiptOutcome(receipt, outOfScopeResolvedFindingIds, unresolvedFindingIds, diffFacts);
     if (decision.outcome === 'fail') {
@@ -311,6 +312,21 @@ function collectReviewBlockers(
           ),
         );
       }
+      // CB21: a readable, non-empty large domain/protected diff with a zero-finding
+      // pass needs a second review on a different reviewer seat; the blocker is
+      // added after the loop, and only when no other receipt passes.
+      if (
+        diffFacts !== undefined &&
+        diffFacts !== REVIEW_DIFF_FACTS_UNREADABLE &&
+        diffFacts.files.length > 0 &&
+        receipt.result === 'pass' &&
+        receipt.findings.length === 0 &&
+        reviewKindOf(receipt) === 'code-review' &&
+        isAttemptReceiptSubject(receipt) &&
+        selection.passable.has(receipt)
+      ) {
+        cleanLargeReviews.push(receipt);
+      }
       // A diff with no changed files is likewise never a measured small diff.
       if (
         diffFacts !== undefined &&
@@ -333,7 +349,32 @@ function collectReviewBlockers(
       isAttemptReceiptSubject(receipt) &&
       selection.passable.has(receipt)
     ) {
-      passing = true;
+      passingReviews.push(receipt);
+    }
+  }
+  let passing = passingReviews.length > 0;
+  // CB21: once a clean code review on a large domain or protected diff applies,
+  // acceptance needs a passing code review of a different model family than that
+  // clean review (each already independent of the implementer); a same-family
+  // review, clean or minor-only, never confirms it. Without a clean large-diff
+  // review the passing rule is unchanged.
+  if (cleanLargeReviews.length > 0) {
+    const confirming = [...passingReviews, ...cleanLargeReviews];
+    const confirmed = cleanLargeReviews.some((clean) =>
+      confirming.some(
+        (other) =>
+          other !== clean &&
+          !isSameModelFamily(underlyingModelFamily(clean.reviewerModel), underlyingModelFamily(other.reviewerModel)),
+      ),
+    );
+    passing = confirmed;
+    if (!confirmed) {
+      blockers.push(
+        acceptanceBlocker(
+          'second-review-required',
+          'a review pass with no findings on a large domain or protected diff needs a second review on a different reviewer seat',
+        ),
+      );
     }
   }
   if (!passing && blockers.length === 0) {

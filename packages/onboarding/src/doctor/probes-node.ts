@@ -19,7 +19,14 @@ import type { SeatModel } from '@fleet/installation';
 import { BUILT_IN_TOOLS, type ToolId } from '@fleet/tooling';
 
 import { probeGateToolchain, type GateToolchainProbeResult } from './gate-toolchain.js';
-import { GH_BINARY_CANDIDATES, hasGhTokenEnv, type GhAuthObservation } from './gh-binary.js';
+import {
+  GH_BINARY_CANDIDATES,
+  hasGhTokenEnv,
+  helpListsJsonFlag,
+  parseGhVersion,
+  type GhAuthObservation,
+  type GhPrChecksJsonObservation,
+} from './gh-binary.js';
 import { sshRemoteArgv } from './ssh-remote.js';
 import type {
   CiRunnerSlotState,
@@ -897,6 +904,28 @@ export function createNodeDoctorProbes(deps: NodeDoctorProbesDeps = {}): DoctorP
         };
       }
       return { tokenPresent, authCheck: { outcome: 'fail', reason: 'gh auth status failed' } };
+    },
+
+    async ghPrChecksJson(binaryPath): Promise<GhPrChecksJsonObservation> {
+      // CB16: offline probes only; `--help` and `--version` never reach the network or the keyring.
+      if (binaryPath.trim() === '' || ghAuthTimeoutMs <= 0) {
+        return { supported: undefined, version: undefined };
+      }
+      const help = await runTrusted(localExecutor, [binaryPath, 'pr', 'checks', '--help'], {
+        timeoutMs: ghAuthTimeoutMs,
+      });
+      if (help.error !== undefined || help.signal !== null || help.exitCode === null) {
+        return { supported: undefined, version: undefined };
+      }
+      const supported = help.exitCode === 0 ? helpListsJsonFlag(`${help.stdout}\n${help.stderr}`) : undefined;
+      const versionRun = await runTrusted(localExecutor, [binaryPath, '--version'], {
+        timeoutMs: ghAuthTimeoutMs,
+      });
+      const version =
+        versionRun.error === undefined && versionRun.exitCode === 0
+          ? parseGhVersion(versionRun.stdout)
+          : undefined;
+      return { supported, version };
     },
 
     async pinnedBuild(): Promise<PinnedBuildProbeResult | undefined> {

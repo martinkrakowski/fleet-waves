@@ -201,8 +201,9 @@ function makeRunner(
 }
 
 /** The agy fake: `describeRunner` reports the agy kind with no port. */
-function makeAgyRunner() {
+function makeAgyRunner(startResult?: StartRunnerSessionResult) {
   return makeRunner({
+    ...(startResult !== undefined ? { startResult } : {}),
     describeRunner: () => ({
       kind: 'agy',
       remotePort: null,
@@ -268,6 +269,7 @@ function makeDispatchSetup(options: {
   manifest?: Record<string, unknown>;
   withAgyRunner?: boolean;
   opencodeDescribeRunner?: () => AttemptRunnerRecord | undefined;
+  agyStartResult?: StartRunnerSessionResult;
 }) {
   const manifest = options.manifest ?? dispatchManifest();
   const manifestRaw = JSON.stringify(manifest);
@@ -289,7 +291,7 @@ function makeDispatchSetup(options: {
   const opencode = makeRunner({
     describeRunner: options.opencodeDescribeRunner,
   });
-  const agy = makeAgyRunner();
+  const agy = makeAgyRunner(options.agyStartResult);
   const workspace = makeWorkspace(manifestRaw);
   const useCase = new DispatchAttemptUseCase({
     workOrderRepo,
@@ -413,5 +415,22 @@ describe('DispatchAttemptUseCase: the reservation seat tool chooses the runner (
     expect(setup.workspace.calls).toHaveLength(1);
     expect(setup.workspace.calls[0]?.recordedHost?.kind).toBe('agy');
     expect(setup.workspace.calls[0]?.recordedHost?.remotePort).toBe(null);
+  });
+
+  it('a rate-limited agy refusal is a model-refusal class', async () => {
+    const setup = makeDispatchSetup({
+      reservationSeatTool: 'agy',
+      agyStartResult: {
+        outcome: 'refused',
+        reason: 'agy run failed (exit 1)',
+        reasonClass: 'rate-limited',
+      },
+    });
+    const result = await setup.useCase.dispatchAttempt(setup.request);
+    expect(result.outcome).toBe('refused');
+    const entry = setup.journal.entries.at(-1);
+    expect(entry?.action).toBe('dispatch');
+    expect(entry?.status).toBe('refused');
+    expect(entry?.stopReason).toBe('rate-limited');
   });
 });

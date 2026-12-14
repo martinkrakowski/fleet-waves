@@ -150,6 +150,7 @@ function stepKey(parts: {
   readonly seatIndex: number;
   readonly attemptOrdinal: number | null;
   readonly head12: string | null;
+  readonly retry?: number;
 }): string {
   const built = buildLaneRunStepKey({
     runId: RUN_ID,
@@ -158,7 +159,7 @@ function stepKey(parts: {
     seatIndex: parts.seatIndex,
     attemptOrdinal: parts.attemptOrdinal,
     head12: parts.head12,
-    retry: null,
+    retry: parts.retry ?? null,
   });
   expect(built.ok).toBe(true);
   if (!built.ok) {
@@ -758,6 +759,102 @@ describe('AdvanceLaneRunUseCase accept act (K6-5)', () => {
     expect(intents).toHaveLength(1);
   });
 
+  it('CB21: a second-review rejection journals its detail even beside another blocker kind', async () => {
+    const harness = await acceptingHarness();
+    harness.setReceiptsAnswer({
+      outcome: 'rejected',
+      reason: BLOCKER_TEXT,
+      blockerDetails: [
+        { kind: 'ci-pending', text: BLOCKER_TEXT },
+        { kind: 'second-review-required', text: 'second blocker text example' },
+      ],
+    });
+    expect(await advance(harness)).toMatchObject({
+      outcome: 'acted',
+      step: 'accept',
+      reasonCode: 'acceptance-rejected',
+      detail: 'second-review-required',
+    });
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries.some((entry) => JSON.stringify(entry).includes(BLOCKER_TEXT))).toBe(false);
+  });
+
+  it('CB21: a failed review beside second-review and review-missing blockers routes to the fix round', async () => {
+    const harness = await acceptingHarness();
+    harness.setReceiptsAnswer({
+      outcome: 'rejected',
+      reason: BLOCKER_TEXT,
+      blockerDetails: [
+        { kind: 'review-missing', text: BLOCKER_TEXT },
+        { kind: 'second-review-required', text: 'second blocker text example' },
+      ],
+    });
+    harness.setReceiptAnswer(FAILED_BRIEF_CHECK_RECEIPT);
+    expect(await advance(harness)).toMatchObject({ detail: 'review-findings' });
+  });
+
+  it('CB21: second-review and review-missing blockers with no failed review record the second-review detail', async () => {
+    const harness = await acceptingHarness();
+    harness.setReceiptsAnswer({
+      outcome: 'rejected',
+      reason: BLOCKER_TEXT,
+      blockerDetails: [
+        { kind: 'review-missing', text: BLOCKER_TEXT },
+        { kind: 'second-review-required', text: 'second blocker text example' },
+      ],
+    });
+    expect(await advance(harness)).toMatchObject({ detail: 'second-review-required' });
+  });
+
+  it('CB21: a failed review beside a second-review blocker still routes to the normal fix round', async () => {
+    const harness = await acceptingHarness();
+    harness.setReceiptsAnswer({
+      outcome: 'rejected',
+      reason: BLOCKER_TEXT,
+      blockerDetails: [
+        { kind: 'other', text: BLOCKER_TEXT },
+        { kind: 'second-review-required', text: 'second blocker text example' },
+      ],
+    });
+    harness.setReceiptAnswer(FAILED_BRIEF_CHECK_RECEIPT);
+    expect(await advance(harness)).toMatchObject({ detail: 'review-findings' });
+  });
+
+  it('CB21: a second-review rejection with no eligible second seat parks second-review-unavailable', async () => {
+    const harness = await acceptingHarness();
+    await appendIntent(harness, acceptKey(), null, NOW);
+    await appendResult(harness, acceptKey(), 'completed', 'acceptance-rejected', NOW, 'second-review-required');
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'second-review-unavailable', qualifier: null });
+  });
+
+  it('CB21: a legacy null-detail park whose blocker is the second-review kind is reclassified, not re-parked generic', async () => {
+    const harness = await acceptingHarness();
+    await appendIntent(harness, acceptKey(), null, NOW);
+    await appendResult(harness, acceptKey(), 'completed', 'acceptance-rejected', NOW);
+    harness.setReceiptsAnswer({
+      outcome: 'rejected',
+      reason: BLOCKER_TEXT,
+      blockerDetails: [{ kind: 'second-review-required', text: BLOCKER_TEXT }],
+    });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'second-review-unavailable', qualifier: null });
+  });
+
+  it('CB21: resuming a second-review park re-assesses the head under a retry key and accepts a now-passing assessment', async () => {
+    const harness = await acceptingHarness();
+    await appendIntent(harness, acceptKey(), null, NOW);
+    await appendResult(harness, acceptKey(), 'completed', 'acceptance-rejected', NOW, 'second-review-required');
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'second-review-unavailable', qualifier: null });
+    await resumeAccepting(harness, LATER);
+    harness.setReceiptsAnswer({ outcome: 'passed', receiptsId: 'rcp-example-1', assessedHeadSha: COMMIT });
+    const retryKey = stepKey({ round: 0, step: 'accept', seatIndex: 0, attemptOrdinal: null, head12: HEAD12, retry: 1 });
+    expect(await advance(harness)).toMatchObject({
+      outcome: 'acted',
+      step: 'accept',
+      key: retryKey,
+      reasonCode: 'accepted',
+    });
+  });
+
   it('AR1: a review-blocked rejection in accepting enters fixing with no new accept intent', async () => {
     const harness = await acceptingHarness();
     await appendIntent(harness, acceptKey(), null, NOW);
@@ -835,6 +932,70 @@ describe('AdvanceLaneRunUseCase accept act (K6-5)', () => {
       reasonCode: 'acceptance-rejected',
     });
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'acceptance-rejected', qualifier: null });
+  });
+});
+
+describe('CB16: consecutive unknown CI reads park the run ci-unreadable', () => {
+  const unreadable = async () => {
+    const harness = await acceptedHarness('watching-ci');
+    harness.setCiAnswer({ headSha: MOVED_COMMIT, state: 'passed', reason: 'read' });
+    return harness;
+  };
+  const counterOf = async (harness: Harness) => (await harness.runRepo.get(RUN_ID))?.ciUnreadable;
+  const at = (seconds: number): string => new Date(Date.parse(LATER) + seconds * 1000).toISOString();
+  /** One pass at `seconds` after LATER, with the lease renewed first (a lease lasts at most ten minutes). */
+  const passAt = async (harness: Harness, seconds: number) => {
+    const nowIso = at(seconds);
+    const renewed = await harness.runRepo.renewLease(RUN_ID, {
+      holderId: HOLDER, fence: 1, nowIso, leaseUntilIso: new Date(Date.parse(nowIso) + 5 * 60_000).toISOString(),
+    });
+    expect(renewed.outcome).toBe('saved');
+    return advance(harness, { nowIso });
+  };
+
+  it('twelve fast reads (10 s apart, about two minutes) wait and never park', async () => {
+    const harness = await unreadable();
+    for (let read = 0; read < 12; read += 1) {
+      expect(await passAt(harness, read * 10)).toEqual({ outcome: 'waiting', reason: 'ci-unknown' });
+    }
+    expect(await counterOf(harness)).toMatchObject({ count: 12, firstUnknownAtIso: LATER });
+  });
+
+  it('twenty minutes of unknowns (two minutes apart) park on the 11th read and clear the counter', async () => {
+    const harness = await unreadable();
+    for (let read = 0; read < 10; read += 1) {
+      expect(await passAt(harness, read * 120)).toEqual({ outcome: 'waiting', reason: 'ci-unknown' });
+    }
+    expect(await passAt(harness, 20 * 60)).toEqual({ outcome: 'parked', reason: 'ci-unreadable', qualifier: null });
+    const parked = await harness.runRepo.get(RUN_ID);
+    expect(parked?.parked?.reason).toBe('ci-unreadable');
+    expect(parked?.ciUnreadable ?? null).toBeNull();
+  });
+
+  it('a counter of the earlier shape (no start time) gets its start from the next counted read', async () => {
+    const harness = await unreadable();
+    const current = (await harness.runRepo.get(RUN_ID))!;
+    const saved = await harness.runRepo.save(
+      { ...current, ciUnreadable: { head12: HEAD12, count: 30 }, revision: current.revision + 1 },
+      { holderId: HOLDER, fence: 1, nowIso: LATER },
+    );
+    expect(saved.outcome).toBe('saved');
+    expect(await passAt(harness, 0)).toEqual({ outcome: 'waiting', reason: 'ci-unknown' });
+    expect(await counterOf(harness)).toMatchObject({ count: 31, firstUnknownAtIso: LATER });
+  });
+
+  it('a known read in between resets the streak and its start time', async () => {
+    const harness = await unreadable();
+    for (let read = 0; read < 10; read += 1) {
+      expect(await passAt(harness, read * 120)).toEqual({ outcome: 'waiting', reason: 'ci-unknown' });
+    }
+    harness.setCiAnswer({ headSha: COMMIT, state: 'pending', reason: 'read' });
+    expect(await passAt(harness, 19 * 60)).toEqual({ outcome: 'waiting', reason: 'ci-pending' });
+    expect((await counterOf(harness)) ?? null).toBeNull();
+    harness.setCiAnswer({ headSha: MOVED_COMMIT, state: 'passed', reason: 'read' });
+    // The next unknown read at 20 minutes starts a new streak; it must not park.
+    expect(await passAt(harness, 20 * 60)).toEqual({ outcome: 'waiting', reason: 'ci-unknown' });
+    expect(await counterOf(harness)).toMatchObject({ count: 1, firstUnknownAtIso: at(20 * 60) });
   });
 });
 
@@ -975,12 +1136,11 @@ describe('AdvanceLaneRunUseCase read-only facts (K6-5)', () => {
     expect(await advance(notFound)).toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
   });
 
-  it('test 15: a halted advance calls no read port and parks halted', async () => {
+  it('test 15: a halted advance calls no read port and waits halted', async () => {
     const harness = await acceptedHarness('awaiting-premerge');
     expect(await advance(harness, { halted: true })).toEqual({
-      outcome: 'parked',
+      outcome: 'waiting',
       reason: 'halted',
-      qualifier: null,
     });
     expect(harness.portCalls).toEqual([]);
   });

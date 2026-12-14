@@ -846,6 +846,52 @@ export interface PolicySection {
   readonly daemon?: MergeDaemonSection;
   /** Absent means every project is off (`DEFAULT_PROJECT_ORDERING_POLICY`); read it through `resolveProjectOrderingPolicy`. */
   readonly ordering?: OrderingPolicySection;
+  /** Absent means off (`DEFAULT_FAN_OUT_POLICY`); read it through `resolveFanOutPolicy`. */
+  readonly fanOut?: FanOutPolicy;
+}
+
+/** The `policy.fanOut.bestOfN` block as written; absent fields resolve to the defaults. */
+export interface FanOutBestOfNPolicy {
+  readonly enabled: boolean;
+  readonly n?: 2 | 3;
+  readonly tiers?: readonly (1 | 2)[];
+  readonly budgetUsd?: number;
+}
+
+/** The `policy.fanOut.autoSplit` block as written; absent fields resolve to the defaults. */
+export interface FanOutAutoSplitPolicy {
+  readonly enabled: boolean;
+  readonly maxSubLanes?: 2 | 3;
+  readonly tiers?: readonly (1 | 2)[];
+}
+
+/** The optional `policy.fanOut` block as written. Absent means off. */
+export interface FanOutPolicy {
+  readonly mode: 'off' | 'on';
+  readonly bestOfN?: FanOutBestOfNPolicy;
+  readonly autoSplit?: FanOutAutoSplitPolicy;
+}
+
+/** The `policy.fanOut.bestOfN` child with every field filled. */
+export interface ResolvedFanOutBestOfN {
+  readonly enabled: boolean;
+  readonly n: 2 | 3;
+  readonly tiers: readonly (1 | 2)[];
+  readonly budgetUsd?: number;
+}
+
+/** The `policy.fanOut.autoSplit` child with every field filled. */
+export interface ResolvedFanOutAutoSplit {
+  readonly enabled: boolean;
+  readonly maxSubLanes: 2 | 3;
+  readonly tiers: readonly (1 | 2)[];
+}
+
+/** The effective fan-out policy: every field present (`resolveFanOutPolicy`). */
+export interface ResolvedFanOutPolicy {
+  readonly mode: 'off' | 'on';
+  readonly bestOfN: ResolvedFanOutBestOfN;
+  readonly autoSplit: ResolvedFanOutAutoSplit;
 }
 
 /** The v2 `shelf` section with the local provider (D1, default). */

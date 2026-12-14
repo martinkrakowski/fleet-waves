@@ -8,6 +8,8 @@ import { LANE_RUN_MAX_RETRY } from '../lane-run-keys.js';
 import {
   GATE_CONGESTION_BACKOFF_MS,
   GATE_CONGESTION_MAX_RETRIES,
+  CI_UNKNOWN_MAX_READS,
+  CI_UNKNOWN_MIN_WINDOW_MS,
   GATE_UNKNOWN_MAX_RETRIES,
   REVIEW_SEAT_UNAVAILABLE_MAX_PASSES,
   REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS,
@@ -578,8 +580,39 @@ describe('global rules', () => {
     expect(decide(rec, facts)).toEqual({ kind: 'enter', to: 'stopped' });
   });
 
-  it('G6: halted parks halted', () => {
-    const facts = baseFacts({ state: 'running', halted: true, attempt: attemptFact() });
+  it('G6 (CB20): a halt with no stop pending waits instead of parking, in every live state', () => {
+    for (const state of ['running', 'gating', 'fixing', 'opening-pr'] as const) {
+      const facts = baseFacts({ state, halted: true, attempt: attemptFact() });
+      expect(decide(record({}), facts)).toEqual({ kind: 'wait', reason: 'halted' });
+    }
+  });
+
+  it('G6 (CB20): watching-ci, merging and collecting (no intent) wait halted', () => {
+    for (const state of ['watching-ci', 'merging', 'collecting'] as const) {
+      const facts = baseFacts({ state, halted: true, head12: HEAD, acceptedHead12: HEAD, attempt: attemptFact({ phase: 'ended' }) });
+      expect(decide(record({}), facts)).toEqual({ kind: 'wait', reason: 'halted' });
+    }
+  });
+
+  it('G6 (CB20): one run waits under the halt, then takes its normal decision once lifted, with one intent', () => {
+    const base = { state: 'gating' as const, gate: 'none' as const, head12: HEAD, attempt: attemptFact() };
+    expect(decide(record({}), baseFacts({ ...base, halted: true }))).toEqual({ kind: 'wait', reason: 'halted' });
+    const lifted = decide(record({}), baseFacts({ ...base, halted: false }));
+    expect(lifted).toMatchObject({ kind: 'act', step: 'gate' });
+    // The act mints one key; a second decision over the same facts mints the same key (no duplicate intent).
+    expect(decide(record({}), baseFacts({ ...base, halted: false }))).toEqual(lifted);
+  });
+
+  it('G3b (CB20): an ambiguous gate intent under a halt with no stop waits; with a stop it still parks', () => {
+    const intent = { key: `${RUN_ID}/r0/gate/0@${HEAD}`, step: 'gate' as const, reconciliation: 'ambiguous' as const };
+    const common = { state: 'gating' as const, head12: HEAD, attempt: attemptFact(), pendingIntent: intent, halted: true };
+    expect(decide(record({}), baseFacts(common))).toEqual({ kind: 'wait', reason: 'halted' });
+    const stopped = decide(record({}), baseFacts({ ...common, stopMode: 'graceful' }));
+    expect(stopped).toMatchObject({ kind: 'park' });
+  });
+
+  it('G4b (CB20): an owner stop during a halt still parks halted', () => {
+    const facts = baseFacts({ state: 'running', halted: true, stopMode: 'force', attempt: attemptFact() });
     assertDecision(facts, record({}), decide(record({}), facts), {
       kind: 'park', reason: 'halted', qualifier: null, parkedFrom: 'running',
     });
@@ -756,11 +789,9 @@ describe('global rules', () => {
     });
   });
 
-  it('halted wins over every state rule', () => {
+  it('halted wins over every state rule (CB20: by waiting)', () => {
     const facts = baseFacts({ state: 'gating', halted: true, gate: 'none', head12: HEAD, attempt: attemptFact() });
-    assertDecision(facts, record({}), decide(record({}), facts), {
-      kind: 'park', reason: 'halted', qualifier: null, parkedFrom: 'gating',
-    });
+    expect(decide(record({}), facts)).toEqual({ kind: 'wait', reason: 'halted' });
   });
 });
 
@@ -1172,7 +1203,7 @@ describe('gating state', () => {
     });
   });
 
-  it('T3j: an ambiguous gate pending intent under a halt parks ambiguous gate', () => {
+  it('T3j: an ambiguous gate pending intent under a halt waits halted (CB20)', () => {
     const facts = baseFacts({
       state: 'gating',
       gate: 'pending',
@@ -1181,9 +1212,7 @@ describe('gating state', () => {
       halted: true,
       pendingIntent: { key: `${RUN_ID}/r0/gate/0@${HEAD}`, step: 'gate', reconciliation: 'ambiguous' },
     });
-    assertDecision(facts, record({}), decide(record({}), facts), {
-      kind: 'park', reason: 'ambiguous', qualifier: 'gate', parkedFrom: 'gating',
-    });
+    expect(decide(record({}), facts)).toEqual({ kind: 'wait', reason: 'halted' });
   });
 
   it('T4: passed enters brief-check', () => {
@@ -1873,6 +1902,45 @@ describe('accepting, premerge, PR and CI states', () => {
     });
   });
 
+  it('CB21: a second-review-required rejection with no eligible second seat parks second-review-unavailable', () => {
+    for (const secondReviewSeat of [undefined, { ok: false } as const]) {
+      const facts = baseFacts({
+        state: 'accepting', acceptance: 'rejected', acceptanceRejection: 'second-review-required',
+        ...(secondReviewSeat !== undefined ? { secondReviewSeat } : {}),
+      });
+      assertDecision(facts, record({}), decide(record({}), facts), {
+        kind: 'park', reason: 'second-review-unavailable', qualifier: null, parkedFrom: 'accepting',
+      });
+    }
+  });
+
+  it('CB21: a second-review-required rejection requests a code-review on the next eligible seat', () => {
+    const facts = baseFacts({
+      state: 'accepting', acceptance: 'rejected', acceptanceRejection: 'second-review-required',
+      head12: HEAD, attempt: attemptFact(), secondReviewSeat: { ok: true, seatIndex: 1 },
+    });
+    const decision = decide(record({}), facts);
+    expect(decision.kind).toBe('act');
+    if (decision.kind === 'act') {
+      expect(decision.step).toBe('code-review');
+      expect(decision.seatIndex).toBe(1);
+      expect(decision.retry).toBeNull();
+    }
+  });
+
+  it('CB21: a review landed or a resume since the rejection re-assesses the head under a retry key first', () => {
+    const facts = baseFacts({
+      state: 'accepting', acceptance: 'rejected', acceptanceRejection: 'second-review-required',
+      head12: HEAD, attempt: attemptFact(), secondReviewReassess: 1, secondReviewSeat: { ok: true, seatIndex: 1 },
+    });
+    const decision = decide(record({}), facts);
+    expect(decision.kind).toBe('act');
+    if (decision.kind === 'act') {
+      expect(decision.step).toBe('accept');
+      expect(decision.retry).toBe(1);
+    }
+  });
+
   it('AR1: a rejection classified other parks acceptance-rejected', () => {
     const facts = baseFacts({
       state: 'accepting', acceptance: 'rejected', acceptanceRejection: 'other',
@@ -2064,6 +2132,58 @@ describe('accepting, premerge, PR and CI states', () => {
     expect(decide(record({}), facts)).toEqual({ kind: 'wait', reason: 'ci-unknown' });
   });
 
+  describe('CB16: consecutive unknown CI reads park ci-unreadable', () => {
+    const unknownFacts = (): LaneRunFacts =>
+      baseFacts({ state: 'watching-ci', head12: HEAD, acceptedHead12: HEAD, ci: 'unknown' });
+    const MINUTE = 60_000;
+    const iso = (offsetMs: number): string => new Date(Date.parse(NOW) + offsetMs).toISOString();
+    // A streak whose first read was `agoMs` before NOW.
+    const counted = (count: number, agoMs: number, head12: string = HEAD) =>
+      record({ ciUnreadable: { head12, count, firstUnknownAtIso: iso(-agoMs) } });
+
+    it('policy: 10 reads and 20 minutes', () => {
+      expect(CI_UNKNOWN_MAX_READS).toBe(10);
+      expect(CI_UNKNOWN_MIN_WINDOW_MS).toBe(20 * MINUTE);
+    });
+
+    it('ten fast reads (about 100 s) never park', () => {
+      expect(decide(counted(9, 100_000), unknownFacts())).toEqual({ kind: 'wait', reason: 'ci-unknown' });
+      expect(decide(counted(500, 19 * MINUTE), unknownFacts())).toEqual({ kind: 'wait', reason: 'ci-unknown' });
+    });
+
+    it('the 9th read waits even after the window', () => {
+      expect(decide(counted(8, 30 * MINUTE), unknownFacts())).toEqual({ kind: 'wait', reason: 'ci-unknown' });
+    });
+
+    it('20 minutes of unknowns with at least 10 reads parks with the fixed reason and no qualifier', () => {
+      expect(decide(counted(9, 20 * MINUTE), unknownFacts())).toEqual({
+        kind: 'park', reason: 'ci-unreadable', qualifier: null, parkedFrom: 'watching-ci',
+      });
+    });
+
+    it('a counter at another head, a null counter or none counts nothing', () => {
+      expect(decide(counted(50, 60 * MINUTE, 'f'.repeat(12)), unknownFacts())).toEqual({ kind: 'wait', reason: 'ci-unknown' });
+      expect(decide(record({ ciUnreadable: null }), unknownFacts())).toEqual({ kind: 'wait', reason: 'ci-unknown' });
+    });
+
+    it('the earlier { head12, count } shape still parses and reads as an unknown start: it waits, never parks', () => {
+      const legacy = record({ ciUnreadable: { head12: HEAD, count: 50 } });
+      expect(LaneRun.create({ ...legacy }).success).toBe(true);
+      expect(decide(legacy, unknownFacts())).toEqual({ kind: 'wait', reason: 'ci-unknown' });
+    });
+
+    it('a malformed start time is refused', () => {
+      expect(() => record({ ciUnreadable: { head12: HEAD, count: 1, firstUnknownAtIso: 'yesterday' } })).toThrow();
+    });
+
+    it('a known read never parks on a stale count', () => {
+      const passed = baseFacts({ state: 'watching-ci', head12: HEAD, acceptedHead12: HEAD, ci: 'passed' });
+      expect(decide(counted(50, 60 * MINUTE), passed)).toEqual({ kind: 'enter', to: 'merging' });
+      const pending = baseFacts({ state: 'watching-ci', head12: HEAD, acceptedHead12: HEAD, ci: 'pending' });
+      expect(decide(counted(50, 60 * MINUTE), pending)).toEqual({ kind: 'wait', reason: 'ci-pending' });
+    });
+  });
+
   it('W3: ci passed enters merging', () => {
     const facts = baseFacts({ state: 'watching-ci', head12: HEAD, acceptedHead12: HEAD, ci: 'passed' });
     assertDecision(facts, record({}), decide(record({}), facts), { kind: 'enter', to: 'merging' });
@@ -2218,7 +2338,7 @@ describe('merging state', () => {
       pendingIntent: { key: `${RUN_ID}/r0/merge-enqueue@${HEAD}`, step: 'merge-enqueue', reconciliation: 'unread' },
     });
     assertDecision(facts, record({}), decide(record({}), facts), {
-      kind: 'park', reason: 'halted', qualifier: null, parkedFrom: 'merging',
+      kind: 'wait', reason: 'halted',
     });
   });
 
@@ -2344,8 +2464,8 @@ describe('merging state', () => {
       it('never spends a review ahead of the stop, halt, head-change, merged/closed PR and one-way-door guards', () => {
         // A stop in flight reconciles as before; it never requests.
         expect(decide(record({}), withIntent({ stopMode: 'graceful', stopRequestedAtIso: NOW })).kind).not.toBe('act');
-        // A halt parks halted.
-        expect(decide(record({}), withIntent({ halted: true }))).toMatchObject({ kind: 'park', reason: 'halted' });
+        // A halt waits (CB20).
+        expect(decide(record({}), withIntent({ halted: true }))).toEqual({ kind: 'wait', reason: 'halted' });
         // A moved head re-enters gating.
         expect(decide(record({}), withIntent({ acceptedHead12: 'f'.repeat(12) }))).toEqual({ kind: 'enter', to: 'gating' });
         // A merged PR carrying the head ends the run; a closed one parks ambiguous merge.
@@ -3194,7 +3314,7 @@ describe('KF-1: halt blocks the collect and gate reconcile (G3a under halt)', ()
       attempt: attemptFact({ phase: 'ended' }),
       pendingIntent: collectIntent,
     });
-    expect(decide(record({}), facts)).toEqual({ kind: 'park', reason: 'halted', qualifier: null, parkedFrom: 'collecting' });
+    expect(decide(record({}), facts)).toEqual({ kind: 'wait', reason: 'halted' });
   });
 
   it('the same pending collect intent without a halt reconciles as today', () => {
@@ -3213,7 +3333,7 @@ describe('KF-1: halt blocks the collect and gate reconcile (G3a under halt)', ()
       attempt: attemptFact({ phase: 'collected', collection: { headUnchanged: false, commits: 1, manifest: 'sealed' } }),
       pendingIntent: { key: `${RUN_ID}/r0/gate/0@${HEAD}`, step: 'gate', reconciliation: 'unread' },
     });
-    expect(decide(record({}), facts)).toEqual({ kind: 'park', reason: 'halted', qualifier: null, parkedFrom: 'gating' });
+    expect(decide(record({}), facts)).toEqual({ kind: 'wait', reason: 'halted' });
   });
 
   it('a pending dispatch intent under a halt is still reconciled', () => {
@@ -3549,7 +3669,7 @@ describe('G3f (R4c): a merged PR carrying the lane head ends the run from any wa
       pr: mergedAtHead,
       pendingIntent: premergeIntent,
     });
-    expect(decide(rec, facts)).toEqual({ kind: 'park', reason: 'halted', qualifier: null, parkedFrom: 'merging' });
+    expect(decide(rec, facts)).toEqual({ kind: 'wait', reason: 'halted' });
   });
 
   it('a parked run with a pending ambiguous intent and a merged PR enters merged', () => {

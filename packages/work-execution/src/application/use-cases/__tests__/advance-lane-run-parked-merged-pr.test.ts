@@ -415,6 +415,8 @@ describe('CX2: a parked run whose PR merged with the lane head goes to merged, f
     'gate-unrelated': { qualifier: null, parkedFrom: 'gating' },
     'base-refresh-needed': { qualifier: null, parkedFrom: 'gating' },
     'base-refresh-conflict': { qualifier: null, parkedFrom: 'gating' },
+    'ci-unreadable': { qualifier: null, parkedFrom: 'watching-ci' },
+    'second-review-unavailable': { qualifier: null, parkedFrom: 'accepting' },
   };
 
   it('REASON_CASES covers exactly LANE_RUN_PARK_REASONS', () => {

@@ -16,7 +16,7 @@ import {
   LANE_RUN_MAX_RETRY,
   parseLaneRunKey,
 } from './lane-run-keys.js';
-import { LANE_RUN_KEY_HEAD_RULE, LANE_RUN_MAX_ROUND } from './lane-run-records.js';
+import { ciUnreadableExhausted, LANE_RUN_KEY_HEAD_RULE, LANE_RUN_MAX_ROUND } from './lane-run-records.js';
 import { LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS } from './lane-run-review-facts.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
 import type { IsProxy } from '@fleet/shared';
@@ -345,6 +345,8 @@ export const GATE_CONGESTION_MAX_RETRIES = 6;
 /** Maximum automatic gate retries for an unknown (neither pass nor fail) read (GU1); below LANE_RUN_MAX_RETRY. */
 export const GATE_UNKNOWN_MAX_RETRIES = 1;
 
+export { CI_UNKNOWN_MAX_READS, CI_UNKNOWN_MIN_WINDOW_MS } from './lane-run-records.js';
+
 /** PT1d: passes with no free review seat before parking `review-seat-unavailable`. */
 export const REVIEW_SEAT_UNAVAILABLE_MAX_PASSES = 6;
 
@@ -565,7 +567,11 @@ export interface LaneRunFacts {
    * brief-check or code-review receipt carrying findings at the head; absent reads
    * as `other`.
    */
-  readonly acceptanceRejection?: 'review-findings' | 'other';
+  readonly acceptanceRejection?: 'review-findings' | 'second-review-required' | 'other';
+  /** CB21: the accept retry ordinal for re-assessing a head that needs a second review (see AcceptanceFacts); absent reads as none. */
+  readonly secondReviewReassess?: number | null;
+  /** CB21: in `accepting`, the next eligible reviewer seat for a second code review at this head (an unused seat of another model family); absent or not ok reads as none. */
+  readonly secondReviewSeat?: LaneRunSeatFact;
   /** `CiStatePort` at `head12` (PC/K6). */
   readonly ci: 'pending' | 'passed' | 'failed' | 'unknown';
   /** GB4: a final `ci` result with reason `ci-failed` is already recorded at this head in this round; absent reads as false. */
@@ -623,7 +629,9 @@ export type LaneRunWaitReason =
   | 'session-stagger'
   | 'stop-unconfirmed' | 'facts-inconsistent' | 'stop-draining' | 'stop-grace-exceeded'
   | 'gate-congested'
-  | 'review-seat-unavailable' | 'manifest-unreadable';
+  | 'review-seat-unavailable' | 'manifest-unreadable'
+  // CB20: a conductor halt is in force and no stop is pending: the run waits, and continues when the halt lifts.
+  | 'halted';
 
 export type LaneRunDecision =
   | { readonly kind: 'act'; readonly step: LaneRunKeyStep; readonly key: string; readonly round: number;
@@ -1439,6 +1447,39 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
             return enter(outcome.to);
           }
         }
+        // CB21: a clean large diff needs a second review on another reviewer
+        // seat. A review landed (or the run was resumed) since the rejection:
+        // assess the head again under a retry key. Otherwise request the review
+        // from the next eligible reviewer seat, and park only when none exists.
+        if (facts.acceptanceRejection === 'second-review-required') {
+          const reassess = facts.secondReviewReassess;
+          if (typeof reassess === 'number' && Number.isInteger(reassess) && reassess >= 1 && reassess <= LANE_RUN_MAX_RETRY) {
+            const attempt = facts.attempt;
+            if (attempt === null) {
+              return WAIT_FACTS_INCONSISTENT;
+            }
+            return act({
+              step: 'accept',
+              round: attempt.round,
+              seatIndex: attempt.seatIndex,
+              head12: facts.head12,
+              retry: reassess,
+              attemptOrdinal: null,
+            });
+          }
+          const second = facts.secondReviewSeat;
+          if (second !== undefined && second.ok) {
+            return act({
+              step: 'code-review',
+              round: record.round,
+              seatIndex: second.seatIndex,
+              head12: facts.head12,
+              retry: null,
+              attemptOrdinal: null,
+            });
+          }
+          return park('second-review-unavailable', null);
+        }
         return park('acceptance-rejected', null);
       }
       return enter(afterLaneRunAcceptance(record.tier, record.prNumber, 'merging'));
@@ -1524,6 +1565,10 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         return wait('ci-pending');
       }
       if (facts.ci === 'unknown') {
+        // CB16: this read is the next one; park only after enough reads AND enough elapsed time.
+        if (ciUnreadableExhausted(record, facts.head12, now)) {
+          return park('ci-unreadable', null);
+        }
         return wait('ci-unknown');
       }
       if (facts.ci === 'passed') {
@@ -1672,7 +1717,8 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         if (facts.state === 'parked') {
           return wait('parked');
         }
-        return park('halted', null);
+        // CB20: without a pending stop the run waits for the lift instead of parking.
+        return facts.stopMode === null ? wait('halted') : park('halted', null);
       }
       // PMR1: a run already holding an unread pending `premerge` post (posted before
       // the request existed) still needs its review. It does NOT act or park from
@@ -1737,6 +1783,9 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         return wait('parked');
       }
       if (facts.pendingIntent.step === 'gate') {
+        if (facts.halted && facts.stopMode === null) {
+          return wait('halted'); // CB20: same rule as G6
+        }
         if (facts.halted || facts.stopMode !== null) {
           return park('ambiguous', 'gate');
         }
@@ -1960,8 +2009,10 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
     }
 
     // G6: the halt allows no external action.
+    // CB20: a routine release records a halt for a few minutes; a park here stranded active runs. No stop
+    // is pending at this point (G4b parks that case), so the run waits and continues when the halt lifts.
     if (facts.halted) {
-      return park('halted', null);
+      return wait('halted');
     }
 
     // G7 / G7b: a head change after acceptance re-enters gating; a missing head is inconsistent.
