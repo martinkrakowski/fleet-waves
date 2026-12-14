@@ -170,6 +170,9 @@ export class LeaseStore {
     if (this.queue.length >= MAX_QUEUED_JOBS || this.queuedBytes + bytes > MAX_QUEUED_BYTES) {
       return { ok: false, reason: "queue-full" };
     }
+    // A re-enqueue at a higher epoch is a new attempt: drop the previous epoch's captured outcome so a
+    // retry that never completes reports absent or pending, never the result it was submitted to replace.
+    this.outcomes.delete(spec.jobId);
     this.queue.push({ runnerId: target.runnerId, hostScope: target.hostScope, spec, bytes, queuedAt: this.now() });
     this.queuedBytes += bytes;
     return { ok: true };
@@ -387,19 +390,20 @@ export class LeaseStore {
 
   /**
    * Read a captured outcome: its bytes (a defensive copy) or a fixed state. Sweeps first so an expired lease
-   * with a complete outcome is captured before the read; a queued job that no runner has taken yet is pending.
+   * with a complete outcome is captured before the read. A queued or live job is pending even when an earlier
+   * epoch's outcome is still recorded: the retry must report on itself, not on the attempt it replaces.
    */
   outcomeOf(jobId: unknown): OutcomeRead {
     this.sweep();
     if (typeof jobId !== "string" || jobId.length === 0) {
       return { state: "absent" };
     }
+    if (this.live.has(jobId) || this.queue.some((queued) => queued.spec.jobId === jobId)) {
+      return { state: "pending" };
+    }
     const entry = this.outcomes.get(jobId);
     if (entry !== undefined) {
       return entry.state === "too-large" ? { state: "too-large" } : { state: "complete", bytes: entry.bytes.slice() };
-    }
-    if (this.live.has(jobId) || this.queue.some((queued) => queued.spec.jobId === jobId)) {
-      return { state: "pending" };
     }
     return { state: "absent" };
   }

@@ -482,6 +482,24 @@ describe("LeaseStore completed outcomes", () => {
     expect(store.revoke("job-1")).toBe(false);
     expect(textOf(completeBytes(store.outcomeOf("job-1")))).toEqual(OUTCOME);
   });
+  it("a higher-epoch retry reports pending, never the previous attempt's outcome", () => {
+    const store = make();
+    const g = grantJob(store);
+    expect(applyOutcome(store, "job-1", g.jobToken, JSON.stringify(OUTCOME))).toBe("ok");
+    expect(store.outcomeOf("job-1").state).toBe("complete");
+    // re-enqueue at a higher epoch: the retry is pending and the stale result no longer answers
+    expect(store.enqueue(A, spec({ epoch: 2, trailing: [], ttlMs: 2_000 })).ok).toBe(true);
+    expect(store.outcomeOf("job-1")).toEqual({ state: "pending" });
+    // a retry that never captures a new outcome leaves no stale result behind
+    expect(store.take(A)).not.toBeNull();
+    clock += 2_000;
+    expect(store.outcomeOf("job-1")).toEqual({ state: "absent" });
+    // a refused re-enqueue (equal epoch) leaves the captured outcome intact
+    const g2 = grantJob(store, { jobId: "job-2" });
+    expect(applyOutcome(store, "job-2", g2.jobToken, JSON.stringify(OUTCOME))).toBe("ok");
+    expect(store.enqueue(A, spec({ jobId: "job-2", epoch: 1, trailing: [] }))).toEqual({ ok: false, reason: "stale-epoch" });
+    expect(store.outcomeOf("job-2").state).toBe("complete");
+  });
   it("stale epoch and duplicate job refusals unchanged", () => {
     clock = 1_000_000;
     counter = 0;
