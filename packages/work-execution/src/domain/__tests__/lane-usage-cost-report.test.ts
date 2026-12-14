@@ -299,6 +299,24 @@ describe('buildLaneUsageCostReport', () => {
     expect(Object.isFrozen(frozen)).toBe(true);
   });
 
+  it('totals one lane identically under any row order even when floating-point rounding would differ', () => {
+    // `1 + 1e-16 + 1e-16 === 1` but `1e-16 + 1e-16 + 1 !== 1`: the same
+    // multiset of costs must produce a bit-identical total in any input order.
+    const costs = [1, 1e-16, 1e-16];
+    const rowsFor = (order: readonly number[]) =>
+      order.map((index) =>
+        makeRow({ attemptId: `a${index}`, runId: 'r1', costUsd: costs[index]!, costBasis: 'metered' }),
+      );
+    const baseline = okOrThrow(makeInput({ rows: rowsFor([0, 1, 2]) }));
+    const reordered = okOrThrow(makeInput({ rows: rowsFor([2, 1, 0]) }));
+    const rotated = okOrThrow(makeInput({ rows: rowsFor([1, 2, 0]) }));
+
+    expect(baseline.lanes[0]!.cost.meteredUsd).toBe(reordered.lanes[0]!.cost.meteredUsd);
+    expect(baseline.lanes[0]!.cost.meteredUsd).toBe(rotated.lanes[0]!.cost.meteredUsd);
+    expect(baseline.totals.meteredUsd).toBe(reordered.totals.meteredUsd);
+    expect(baseline.totals.meteredUsd).toBe(rotated.totals.meteredUsd);
+  });
+
   it('refuses null, undefined, wrong primitives, sparse array holes, lying length, hostile getters, Proxy, prototype-polluting keys, and oversized inputs without invoking getters', () => {
     expect(buildLaneUsageCostReport(null, isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
     expect(buildLaneUsageCostReport(undefined, isProxy)).toEqual({ ok: false, reason: 'invalid-input' });

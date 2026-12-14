@@ -328,6 +328,68 @@ function infraEstimateOf(
   return checked((runnerMinutes / 60) * rate, overflow);
 }
 
+/**
+ * A total order over usage rows that makes every downstream floating-point
+ * accumulation independent of the caller's input order. `summariseLaneUsage`
+ * (and the seat grouping here) accumulate in traversal order, and
+ * floating-point addition is not associative — the same multiset of costs
+ * such as `1, 1e-16, 1e-16` rounds differently when reordered. Sorting the
+ * rows canonically before any accumulation means the sum always runs over the
+ * same sequence of values, so a permutation of the input yields a bit-for-bit
+ * identical report. Rows that tie on every compared field carry identical
+ * numeric values, so any permutation within a tie group sums identically.
+ *
+ * Order: lane identity, then `recordedAtIso`, then the summable numeric
+ * fields (`null` first), then the remaining identifying text fields. All
+ * comparisons are code-unit order, so the sort is a stable total order.
+ */
+function compareCanonicalRows(left: LaneUsageLogRow, right: LaneUsageLogRow): number {
+  const leftLane = laneKey(left.runId, left.attemptId);
+  const rightLane = laneKey(right.runId, right.attemptId);
+  if (leftLane !== rightLane) {
+    return leftLane < rightLane ? -1 : 1;
+  }
+  const textFields: readonly (string | null)[] = [
+    left.attemptId, left.recordedAtIso, left.kind, left.billing, left.costBasis,
+    left.workOrderId, left.worktreeName, left.model, left.agent, left.runnerKind,
+    left.seatRole, left.source, left.outcome, left.stopReason, left.reason,
+  ];
+  const rightText: readonly (string | null)[] = [
+    right.attemptId, right.recordedAtIso, right.kind, right.billing, right.costBasis,
+    right.workOrderId, right.worktreeName, right.model, right.agent, right.runnerKind,
+    right.seatRole, right.source, right.outcome, right.stopReason, right.reason,
+  ];
+  for (let index = 0; index < textFields.length; index += 1) {
+    const a = textFields[index]!;
+    const b = rightText[index]!;
+    if (a !== b) {
+      if (a === null) return -1;
+      if (b === null) return 1;
+      return a < b ? -1 : 1;
+    }
+  }
+  const numberFields: readonly (number | null)[] = [
+    left.runnerMinutes, left.wallSeconds, left.steps, left.fixNumber,
+    left.tokensInput, left.tokensOutput, left.tokensReasoning,
+    left.tokensCacheRead, left.tokensCacheWrite, left.costUsd,
+  ];
+  const rightNumbers: readonly (number | null)[] = [
+    right.runnerMinutes, right.wallSeconds, right.steps, right.fixNumber,
+    right.tokensInput, right.tokensOutput, right.tokensReasoning,
+    right.tokensCacheRead, right.tokensCacheWrite, right.costUsd,
+  ];
+  for (let index = 0; index < numberFields.length; index += 1) {
+    const a = numberFields[index]!;
+    const b = rightNumbers[index]!;
+    if (a !== b) {
+      if (a === null) return -1;
+      if (b === null) return 1;
+      return a < b ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
 /** The grouping key shared with `summariseLaneUsage` (prefixed so a run and an attempt cannot collide). */
 function laneKey(runId: string | null, attemptId: string | null): string {
   return runId === null ? `attempt:${attemptId}` : `run:${runId}`;
@@ -485,6 +547,12 @@ export function buildLaneUsageCostReport(input: unknown, isProxy: IsProxy): Lane
       rowsOutOfWindow += 1;
     }
   }
+  // Canonical row order: every floating-point accumulation below (per-lane
+  // totals in `summariseLaneUsage`, per-seat totals here) must run over the
+  // same value sequence regardless of the caller's input order, because
+  // floating-point addition is not associative. Without this, a valid
+  // permutation of the same rows could produce a different report.
+  inWindowRows.sort(compareCanonicalRows);
 
   const summary = summariseLaneUsage(inWindowRows);
   if (!summary.ok) {
