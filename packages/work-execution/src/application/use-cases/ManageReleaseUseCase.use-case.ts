@@ -225,6 +225,11 @@ import type {
   ReleaseStorePruneResult,
 } from '../ports/out/ReleaseStorePort.out-port.js';
 
+/** Folds the run journal's tail, then runs `work` with its lock held; `{ ok: false }` when the fold failed. */
+export type HoldRunJournal = <T>(
+  work: () => Promise<T>,
+) => Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false }>;
+
 export interface ManageReleaseDependencies {
   readonly store: ReleaseStorePort;
   readonly lease: ConductorDriverLeasePort;
@@ -244,6 +249,14 @@ export interface ManageReleaseDependencies {
    * was ever checked -- a security gap: see `bindRootIfUnbound`.
    */
   readonly stateDir: string;
+  /**
+   * Runs `work` while the run journal's lock is held, after folding its pending tail into the snapshot.
+   * A swap or a rollback runs its repoint inside it, so no append can recreate a tail between the fold and
+   * the repoint, and the build that takes over reads the single-file layout. `{ ok: false }` means the fold
+   * failed and `work` never ran (the operation is refused); a throw from `work` propagates. Absent only
+   * where no run journal is wired (tests).
+   */
+  readonly withRunJournalFolded?: HoldRunJournal;
 }
 
 const REQUEST_KEYS = ['action', 'root', 'sha', 'source', 'keep', 'apply', 'projectId'] as const;
@@ -514,7 +527,14 @@ export class ManageReleaseUseCase implements ManageReleasePort {
         rebuilt,
       };
     }
-    const repointed = await this.fencedRepoint(request, target, plannedCurrent, grant, operation);
+    const repointed = await this.fencedRepoint(
+      request,
+      target,
+      plannedCurrent,
+      grant,
+      operation,
+      this.deps.withRunJournalFolded,
+    );
     if ('refusal' in repointed) {
       return refuse(repointed.refusal);
     }
@@ -765,6 +785,7 @@ export class ManageReleaseUseCase implements ManageReleasePort {
     plannedCurrent: string | null,
     grantId: string,
     operation: OperationContext,
+    holdJournal?: HoldRunJournal,
   ): Promise<
     | { readonly refusal: ManageReleaseRefusal }
     | { readonly pruned: ReleaseStorePruneResult; readonly kept: readonly string[] }
@@ -816,43 +837,62 @@ export class ManageReleaseUseCase implements ManageReleasePort {
       } catch {
         // An unknown root here never blocks the repoint, which re-checks everything itself.
       }
-      operation.consumed = true;
-      const consumed = await this.consumeGrant(request, target, grantId, operation.opId);
-      if (consumed !== null) {
-        return { refusal: consumed };
-      }
-      if (!alreadyAtTarget) {
-        // CO14b fix round 14 (finding 2): write-ahead. The intent is marked
-        // BEFORE the rename, so a process that dies anywhere after it leaves
-        // an intent that says the repoint may have landed. A later adopter
-        // then needs `current` to equal the intent's sha, else retires it
-        // (fail-closed: a fresh plan, never a replay of the spent grant). A
-        // mark that cannot be written refuses before the rename; the grant is
-        // already consumed, so the intent stays for the same operation to
-        // resume.
-        if (request.action === 'rollback') {
-          const marked = await this.deps.store.markRepointed({
+      // The grant is consumed and `current` repointed as one step. With a run journal wired, the journal
+      // lock is held across exactly this step (after folding its tail) and released before the prune below,
+      // which can remove any number of builds and must not stall journal writers.
+      const mutate = async (): Promise<ManageReleaseRefusal | null> => {
+        operation.consumed = true;
+        const consumed = await this.consumeGrant(request, target, grantId, operation.opId);
+        if (consumed !== null) {
+          return consumed;
+        }
+        if (!alreadyAtTarget) {
+          // CO14b fix round 14 (finding 2): write-ahead. The intent is marked
+          // BEFORE the rename, so a process that dies anywhere after it leaves
+          // an intent that says the repoint may have landed. A later adopter
+          // then needs `current` to equal the intent's sha, else retires it
+          // (fail-closed: a fresh plan, never a replay of the spent grant). A
+          // mark that cannot be written refuses before the rename; the grant is
+          // already consumed, so the intent stays for the same operation to
+          // resume.
+          if (request.action === 'rollback') {
+            const marked = await this.deps.store.markRepointed({
+              root: request.root,
+              action: 'rollback',
+              sha: target,
+              opId: operation.opId,
+            });
+            if (marked.outcome !== 'ok') {
+              return 'store-unreadable';
+            }
+          }
+          const repointed = await this.deps.store.repoint({
             root: request.root,
-            action: 'rollback',
             sha: target,
+            // CO14b #4c: record this operation as the one that last wrote
+            // `current`, so a later rollback adopts a marked intent only when
+            // the marker still names exactly this operation.
             opId: operation.opId,
+            fence: () => this.stillHolds(held),
           });
-          if (marked.outcome !== 'ok') {
-            return { refusal: 'store-unreadable' };
+          if (repointed.outcome !== 'ok') {
+            return repointRefusal(repointed.outcome);
           }
         }
-        const repointed = await this.deps.store.repoint({
-          root: request.root,
-          sha: target,
-          // CO14b #4c: record this operation as the one that last wrote
-          // `current`, so a later rollback adopts a marked intent only when
-          // the marker still names exactly this operation.
-          opId: operation.opId,
-          fence: () => this.stillHolds(held),
-        });
-        if (repointed.outcome !== 'ok') {
-          return { refusal: repointRefusal(repointed.outcome) };
+        return null;
+      };
+      let mutateRefusal: ManageReleaseRefusal | null;
+      if (holdJournal !== undefined && !alreadyAtTarget) {
+        const heldJournal = await holdJournal(mutate);
+        if (!heldJournal.ok) {
+          return { refusal: 'run-journal-compaction-failed' };
         }
+        mutateRefusal = heldJournal.value;
+      } else {
+        mutateRefusal = await mutate();
+      }
+      if (mutateRefusal !== null) {
+        return { refusal: mutateRefusal };
       }
       // CO14b fix round 10: `current` is now confirmed to be at `target`,
       // under this same lease -- either this call's own repoint just landed,
