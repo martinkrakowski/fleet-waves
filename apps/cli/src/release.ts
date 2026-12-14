@@ -12,6 +12,7 @@
  * typed result; they never print a path, the root, the source or a grant id.
  */
 
+import { EvidenceAssessmentRepositoryAdapter } from '@fleet/evidence-and-acceptance';
 import {
   LaneRunJournalAdapter,
   ActionAuthorizationAdapter,
@@ -36,6 +37,9 @@ import { realpath } from 'node:fs/promises';
 import { CliUsageError } from './commands/payload.js';
 import type { CommandHandler, Payload } from './commands/payload.js';
 import type { FleetCliRuntime } from './composition.js';
+
+/** Internal: a keyed store's delta could not be folded inside the held run journal lock; the swap is refused. */
+class PendingDeltaFoldFailed extends Error {}
 
 const FLAGS: ReadonlySet<string> = new Set(['action', 'root', 'sha', 'source', 'keep', 'apply', 'project']);
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
@@ -252,7 +256,20 @@ function releaseHandler(action: ReleaseAction): CommandHandler {
         store,
         stateDir,
         // The outgoing build folds the run journal's pending tail before the served build changes.
-        withRunJournalFolded: (work) => new LaneRunJournalAdapter({ stateDir }).withTailFolded(work),
+        // Nested holds, always in this order: run journal lock, then assessments lock.
+        withRunJournalFolded: (work) =>
+          new LaneRunJournalAdapter({ stateDir }).withTailFolded(async () => {
+            const folded = await new EvidenceAssessmentRepositoryAdapter({ stateDir }).withDeltaFolded(work);
+            if (!folded.ok) {
+              throw new PendingDeltaFoldFailed();
+            }
+            return folded.value;
+          }).catch((error: unknown) => {
+            if (error instanceof PendingDeltaFoldFailed) {
+              return { ok: false as const };
+            }
+            throw error;
+          }),
       },
     );
   };
