@@ -33,6 +33,7 @@ import type {
   DecisionConsumers,
   DecisionsSectionV2,
   FallbackSeat,
+  FanOutPolicy,
   FleetInstallation,
   FleetInstallationV2,
   ForgeSection,
@@ -95,6 +96,7 @@ import {
   PREPARE_PARENT_TRAVERSAL_RE,
   isValidGithubLogin,
   parseMergeRepositoryKey,
+  readFanOutBlock,
   readSentinelPolicyBlock,
 } from './policy.js';
 import { hasUnknownKeys, isPlainRecord, readOwnDataProperty } from './policy-read.js';
@@ -2552,6 +2554,7 @@ function parseV2Policy(
       errors.push(...read.errors);
     }
   }
+  const fanOut = parseFanOutPolicy(section, errors);
   return {
     ...(forbiddenRoutes !== undefined ? { forbiddenRoutes } : {}),
     ...(providerBudgets !== undefined ? { providerBudgets } : {}),
@@ -2568,6 +2571,7 @@ function parseV2Policy(
     ...(merge !== undefined ? { merge } : {}),
     ...(daemon !== undefined ? { daemon } : {}),
     ...(ordering !== undefined ? { ordering } : {}),
+    ...(fanOut !== undefined ? { fanOut } : {}),
   };
 }
 
@@ -2723,6 +2727,81 @@ function parseAutoMergePolicy(
     return undefined;
   }
   return { enabled, allowHighRisk, onBlocked };
+}
+
+/**
+ * The optional `policy.fanOut` block (FANOUT-1): read through
+ * `readOptionalDataField` so an accessor is refused rather than mistaken for
+ * an absent field, then validated and mapped by the shared
+ * `readFanOutBlock` reader. Only the block's written fields are stored; a
+ * throwing trap becomes a field refusal and never escapes to
+ * `parseInstallation`'s `'installation: unreadable'`.
+ */
+function parseFanOutPolicy(
+  section: JsonObject,
+  errors: string[],
+): FanOutPolicy | undefined {
+  const field = readOptionalDataField(section, 'fanOut');
+  if (field.kind === 'absent') {
+    return undefined;
+  }
+  if (field.kind === 'accessor') {
+    errors.push('policy.fanOut: must be a plain data property');
+    return undefined;
+  }
+  let read: ReturnType<typeof readFanOutBlock>;
+  try {
+    read = readFanOutBlock(field.value);
+  } catch {
+    errors.push('policy.fanOut: must be a plain object');
+    return undefined;
+  }
+  if (!read.ok) {
+    errors.push(...read.errors);
+    return undefined;
+  }
+  const written = field.value as Record<string, unknown>;
+  const bestOfNField = readOptionalDataField(written, 'bestOfN');
+  const autoSplitField = readOptionalDataField(written, 'autoSplit');
+  let bestOfN: FanOutPolicy['bestOfN'];
+  if (bestOfNField.kind === 'value' && isJsonObject(bestOfNField.value)) {
+    const child = bestOfNField.value as Record<string, unknown>;
+    const nField = readOptionalDataField(child, 'n');
+    const tiersField = readOptionalDataField(child, 'tiers');
+    const budgetField = readOptionalDataField(child, 'budgetUsd');
+    bestOfN = {
+      enabled: read.policy.bestOfN.enabled,
+      ...(nField.kind === 'value'
+        ? { n: read.policy.bestOfN.n }
+        : {}),
+      ...(tiersField.kind === 'value'
+        ? { tiers: [...read.policy.bestOfN.tiers] }
+        : {}),
+      ...(budgetField.kind === 'value'
+        ? { budgetUsd: read.policy.bestOfN.budgetUsd }
+        : {}),
+    };
+  }
+  let autoSplit: FanOutPolicy['autoSplit'];
+  if (autoSplitField.kind === 'value' && isJsonObject(autoSplitField.value)) {
+    const child = autoSplitField.value as Record<string, unknown>;
+    const maxField = readOptionalDataField(child, 'maxSubLanes');
+    const tiersField = readOptionalDataField(child, 'tiers');
+    autoSplit = {
+      enabled: read.policy.autoSplit.enabled,
+      ...(maxField.kind === 'value'
+        ? { maxSubLanes: read.policy.autoSplit.maxSubLanes }
+        : {}),
+      ...(tiersField.kind === 'value'
+        ? { tiers: [...read.policy.autoSplit.tiers] }
+        : {}),
+    };
+  }
+  return {
+    mode: read.policy.mode,
+    ...(bestOfN !== undefined ? { bestOfN } : {}),
+    ...(autoSplit !== undefined ? { autoSplit } : {}),
+  };
 }
 
 function readConductorBoolean(
