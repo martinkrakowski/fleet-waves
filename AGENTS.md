@@ -144,11 +144,6 @@ no installed hooks.
   off: reading and compacting a tail are always on, so enabling it is a separate step one release later. Before
   installing an older build, `fleet-v2 state compact-run-journal` (the release swap and rollback commands run it
   and refuse on failure) folds the tail back into the single-file layout the older build reads.
-- `FLEET_ASSESSMENT_DELTA` — set to `1` on the operator host to make assessment saves append one durable line to
-  `assessments.json.delta` instead of rewriting the whole snapshot. Off by default and shipped off: reading and
-  compacting a delta are always on, and a save with the switch off folds any pending delta back. Before
-  installing an older build, `fleet-v2 state compact-assessments` (the release swap and rollback commands run it
-  and refuse on failure) restores the single-file layout the older build reads.
 
 ## Web UI action rules
 

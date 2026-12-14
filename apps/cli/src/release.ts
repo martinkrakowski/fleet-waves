@@ -38,6 +38,29 @@ import { CliUsageError } from './commands/payload.js';
 import type { CommandHandler, Payload } from './commands/payload.js';
 import type { FleetCliRuntime } from './composition.js';
 
+/**
+ * The release swap's store hold: folds the run journal's pending tail, then the assessments store's pending
+ * delta, and runs `work` with BOTH locks held (nested, always in this order: run journal, then assessments).
+ * `{ ok: false }` when either fold fails: `work` never ran and the swap is refused.
+ */
+export function foldStoresAroundSwap(stateDir: string): NonNullable<ReleaseCommandDependencies['withRunJournalFolded']> {
+  return (work) =>
+    new LaneRunJournalAdapter({ stateDir })
+      .withTailFolded(async () => {
+        const folded = await new EvidenceAssessmentRepositoryAdapter({ stateDir }).withDeltaFolded(work);
+        if (!folded.ok) {
+          throw new PendingDeltaFoldFailed();
+        }
+        return folded.value;
+      })
+      .catch((error: unknown) => {
+        if (error instanceof PendingDeltaFoldFailed) {
+          return { ok: false as const };
+        }
+        throw error;
+      });
+}
+
 /** Internal: a keyed store's delta could not be folded inside the held run journal lock; the swap is refused. */
 class PendingDeltaFoldFailed extends Error {}
 
@@ -255,21 +278,8 @@ function releaseHandler(action: ReleaseAction): CommandHandler {
         env: () => process.env, // the use case passes only a filtered allowlist to the git child
         store,
         stateDir,
-        // The outgoing build folds the run journal's pending tail before the served build changes.
-        // Nested holds, always in this order: run journal lock, then assessments lock.
-        withRunJournalFolded: (work) =>
-          new LaneRunJournalAdapter({ stateDir }).withTailFolded(async () => {
-            const folded = await new EvidenceAssessmentRepositoryAdapter({ stateDir }).withDeltaFolded(work);
-            if (!folded.ok) {
-              throw new PendingDeltaFoldFailed();
-            }
-            return folded.value;
-          }).catch((error: unknown) => {
-            if (error instanceof PendingDeltaFoldFailed) {
-              return { ok: false as const };
-            }
-            throw error;
-          }),
+        // The outgoing build folds the pending tails and deltas before the served build changes.
+        withRunJournalFolded: foldStoresAroundSwap(stateDir),
       },
     );
   };
