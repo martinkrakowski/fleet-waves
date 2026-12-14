@@ -2698,3 +2698,65 @@ describe('runDoctor configuration health (PF4)', () => {
     expect(healthLines(await collect(result, probes))).toEqual([]);
   });
 });
+
+describe('runDoctor gh pr checks --json check', () => {
+  const GH_CANDIDATES = ['/opt/homebrew/bin/gh', '/usr/local/bin/gh', '/usr/bin/gh'];
+  const withObservation = (
+    observation: { supported: boolean | undefined; version: string | undefined },
+  ): Partial<DoctorProbes> => ({
+    ghBinary: async () => ({ resolved: '/usr/bin/gh', candidates: GH_CANDIDATES }),
+    ghPrChecksJson: async () => observation,
+  });
+  const jsonLines = (lines: DoctorLine[]): DoctorLine[] =>
+    lines.filter((line) => line.check === 'gh-pr-checks-json');
+
+  it('PASSes when the help lists --json', async () => {
+    const { probes } = fakeProbes(withObservation({ supported: true, version: '2.40.0' }));
+    const lines = await collect(loadedResult(sampleModel()), probes);
+    expect(jsonLines(lines)).toEqual([
+      { scope: 'gh-binary', subject: 'gh', check: 'gh-pr-checks-json', status: 'PASS', detail: 'gh pr checks supports --json' },
+    ]);
+  });
+
+  it('FAILs with the version, the path and the candidate order when --json is missing', async () => {
+    const { probes } = fakeProbes(withObservation({ supported: false, version: '2.4.0' }));
+    const lines = await collect(loadedResult(sampleModel()), probes);
+    expect(jsonLines(lines)).toEqual([
+      {
+        scope: 'gh-binary',
+        subject: 'gh',
+        check: 'gh-pr-checks-json',
+        status: 'FAIL',
+        detail:
+          'gh version 2.4.0 at /usr/bin/gh lacks pr checks --json; install a newer gh earlier in the candidate order ' +
+          '/opt/homebrew/bin/gh > /usr/local/bin/gh > /usr/bin/gh',
+      },
+    ]);
+    expect(doctorExitCode(lines)).toBe(1);
+  });
+
+  it('names an unparsed version as unknown and never echoes a hostile one', async () => {
+    const { probes } = fakeProbes(withObservation({ supported: false, version: 'x; rm -rf /' }));
+    const lines = await collect(loadedResult(sampleModel()), probes);
+    expect(jsonLines(lines)[0]?.detail).toContain('gh version unknown at /usr/bin/gh');
+  });
+
+  it('reports UNKNOWN when the help could not be read or the probe throws', async () => {
+    const unread = fakeProbes(withObservation({ supported: undefined, version: undefined }));
+    expect(jsonLines(await collect(loadedResult(sampleModel()), unread.probes))[0]?.status).toBe('UNKNOWN');
+    const thrown = fakeProbes({
+      ghBinary: async () => ({ resolved: '/usr/bin/gh', candidates: GH_CANDIDATES }),
+      ghPrChecksJson: async () => {
+        throw new Error('boom');
+      },
+    });
+    expect(jsonLines(await collect(loadedResult(sampleModel()), thrown.probes))[0]?.status).toBe('UNKNOWN');
+  });
+
+  it('adds no line when the probe is not configured', async () => {
+    const { probes } = fakeProbes({
+      ghBinary: async () => ({ resolved: '/usr/bin/gh', candidates: GH_CANDIDATES }),
+    });
+    expect(jsonLines(await collect(loadedResult(sampleModel()), probes))).toEqual([]);
+  });
+});

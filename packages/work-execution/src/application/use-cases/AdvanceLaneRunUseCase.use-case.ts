@@ -92,6 +92,7 @@ import {
   appendConduct,
   performEnter,
   performPark,
+  trackCiUnreadable,
   raiseParkNotice,
   refusedResult,
   saveOrRefuse,
@@ -474,12 +475,23 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
   }
 
   private async performDecision(
-    record: LaneRunRecord,
+    recordIn: LaneRunRecord,
     gathered: GatheredLaneRunFacts,
     decision: LaneRunDecision,
     request: AdvanceLaneRunRequest,
   ): Promise<AdvanceLaneRunResult> {
     const facts = gathered.facts;
+    // CB16: count this pass's `unknown` CI read (or clear the count on a known read) before acting.
+    // A deciding park skips the count: the park itself clears it.
+    const tracked = decision.kind === 'park'
+      ? { ok: true as const, record: recordIn }
+      : await trackCiUnreadable(
+        this.ctx, recordIn, facts, decision.kind === 'wait' && decision.reason === 'ci-unknown', request,
+      );
+    if (!tracked.ok) {
+      return tracked.result;
+    }
+    const record = tracked.record;
     if (decision.kind === 'done') {
       return { outcome: 'done' };
     }

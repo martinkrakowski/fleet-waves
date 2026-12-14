@@ -92,6 +92,7 @@ export const LANE_RUN_PARK_REASONS = [
   'gate-unrelated',      // GT2b: a gate whose failing test files are all outside the owned paths (or quarantined) still fails after one targeted rerun
   'base-refresh-needed', // BASE1b: a gate failed only outside the owned paths while main moved; a resume refreshes the branch from main
   'base-refresh-conflict', // BASE1b: the refresh from main conflicted; stays parked for the owner
+  'ci-unreadable',       // CB16: the head's CI state read `unknown` on too many consecutive passes; the forge read itself is broken
 ] as const;
 export type LaneRunParkReason = (typeof LANE_RUN_PARK_REASONS)[number];
 
@@ -118,6 +119,7 @@ export const LANE_RUN_PARK_QUALIFIER = {
   'gate-unrelated': 'none',
   'base-refresh-needed': 'none',
   'base-refresh-conflict': 'none',
+  'ci-unreadable': 'none',
 } as const satisfies Record<LaneRunParkReason, 'none' | 'step' | 'stop-refusal'>;
 
 export interface LaneRunParkRecord {
@@ -251,6 +253,40 @@ export interface LaneRunReviewRetryRecord {
 }
 
 /**
+ * CB16: the consecutive `unknown` CI reads recorded so far at one head. The counter lives on the run
+ * record (the only durable state the pure decider reads), is reset by any known read and cleared by a
+ * park, so a resumed run starts counting again.
+ */
+export interface LaneRunCiUnreadableRecord {
+  readonly head12: string;
+  readonly count: number;
+}
+
+/** The recorded consecutive `unknown` CI reads at `head12`; 0 for an absent, null, malformed or other-head counter. Never throws. */
+export function ciUnreadableCountOf(record: unknown, head12: string | null): number {
+  try {
+    if (head12 === null || typeof record !== 'object' || record === null || Array.isArray(record)) {
+      return 0;
+    }
+    if (!Object.hasOwn(record, 'ciUnreadable')) {
+      return 0;
+    }
+    const recordSnapshot = snapshotPlainDataRecord(record);
+    if (recordSnapshot === null) {
+      return 0;
+    }
+    const counter = snapshotPlainDataRecord(recordSnapshot.ciUnreadable);
+    if (counter === null || counter.head12 !== head12) {
+      return 0;
+    }
+    const count: unknown = counter.count;
+    return typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 && count <= 1000 ? count : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
  * The run's outstanding review-transport retry, if any (AB-TP4A): `null` reads as
  * "no retry outstanding"; absent reads the same way for records written before
  * this field existed.
@@ -348,4 +384,6 @@ export interface LaneRunRecord {
    * the run re-parks, so a failed escalation round can never carry it into a second escalation.
    */
   readonly seatEscalation?: LaneRunSeatEscalationRecord | null;
+  /** CB16: consecutive `unknown` CI reads at one head; `null` or absent reads as none. Read through `ciUnreadableCountOf`. */
+  readonly ciUnreadable?: LaneRunCiUnreadableRecord | null;
 }

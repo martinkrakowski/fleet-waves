@@ -8,6 +8,7 @@ import { LANE_RUN_MAX_RETRY } from '../lane-run-keys.js';
 import {
   GATE_CONGESTION_BACKOFF_MS,
   GATE_CONGESTION_MAX_RETRIES,
+  CI_UNKNOWN_MAX_READS,
   GATE_UNKNOWN_MAX_RETRIES,
   REVIEW_SEAT_UNAVAILABLE_MAX_PASSES,
   REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS,
@@ -2062,6 +2063,35 @@ describe('accepting, premerge, PR and CI states', () => {
   it('W2: ci unknown waits ci-unknown', () => {
     const facts = baseFacts({ state: 'watching-ci', head12: HEAD, acceptedHead12: HEAD, ci: 'unknown' });
     expect(decide(record({}), facts)).toEqual({ kind: 'wait', reason: 'ci-unknown' });
+  });
+
+  describe('CB16: consecutive unknown CI reads park ci-unreadable', () => {
+    const unknownFacts = (): LaneRunFacts =>
+      baseFacts({ state: 'watching-ci', head12: HEAD, acceptedHead12: HEAD, ci: 'unknown' });
+    const counted = (count: number, head12: string = HEAD) => record({ ciUnreadable: { head12, count } });
+
+    it('the 9th unknown read waits', () => {
+      expect(CI_UNKNOWN_MAX_READS).toBe(10);
+      expect(decide(counted(8), unknownFacts())).toEqual({ kind: 'wait', reason: 'ci-unknown' });
+    });
+
+    it('the 10th unknown read parks with the fixed reason and no qualifier', () => {
+      expect(decide(counted(9), unknownFacts())).toEqual({
+        kind: 'park', reason: 'ci-unreadable', qualifier: null, parkedFrom: 'watching-ci',
+      });
+    });
+
+    it('a counter at another head, a null counter or none counts nothing', () => {
+      expect(decide(counted(9, 'f'.repeat(12)), unknownFacts())).toEqual({ kind: 'wait', reason: 'ci-unknown' });
+      expect(decide(record({ ciUnreadable: null }), unknownFacts())).toEqual({ kind: 'wait', reason: 'ci-unknown' });
+    });
+
+    it('a known read never parks on a stale count', () => {
+      const passed = baseFacts({ state: 'watching-ci', head12: HEAD, acceptedHead12: HEAD, ci: 'passed' });
+      expect(decide(counted(50), passed)).toEqual({ kind: 'enter', to: 'merging' });
+      const pending = baseFacts({ state: 'watching-ci', head12: HEAD, acceptedHead12: HEAD, ci: 'pending' });
+      expect(decide(counted(50), pending)).toEqual({ kind: 'wait', reason: 'ci-pending' });
+    });
   });
 
   it('W3: ci passed enters merging', () => {

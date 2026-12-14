@@ -18,7 +18,7 @@ import { preserveParkedWorktree } from './park-preserve.js';
 import { classifyPark } from '../../../domain/park-class.js';
 import { decideConductorReviewOutcome, } from '../../../domain/lane-run-decider.js';
 import { buildLaneRunStepKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
-import { resolveLaneRunProvenance } from '../../../domain/lane-run-records.js';
+import { ciUnreadableCountOf, resolveLaneRunProvenance } from '../../../domain/lane-run-records.js';
 import { readBoundedDenseArray } from '../../../domain/plain-record-reads.js';
 import { canEnterLaneRunState, checkParkEscalation, workOrderReleaseFor } from '../../../domain/lane-run-transitions.js';
 import { SEAT_ESCALATION_ELIGIBLE_REASONS } from '../../../domain/park-escalation.js';
@@ -476,6 +476,8 @@ export async function performPark(ctx: AdvanceStepContext,
     revision: record.revision + 1,
     // AB-TP4A: a park clears any outstanding review-transport retry.
     ...(record.reviewTransportRetry != null ? { reviewTransportRetry: null } : {}),
+    // CB16: a park clears the unreadable-CI counter, so a resumed run counts afresh.
+    ...(record.ciUnreadable != null ? { ciUnreadable: null } : {}),
     // R7b2a: a re-park never carries an escalation forward; the once-per-run marker in the journal keeps it final.
     ...(record.seatEscalation != null ? { seatEscalation: null } : {}),
   };
@@ -585,6 +587,38 @@ export async function saveOrRefuse(ctx: AdvanceStepContext, next: LaneRunRecord,
     nowIso: request.nowIso,
   });
   return saved.outcome === 'saved' ? { ok: true, record: saved.record } : { ok: false, reason: 'save-refused' };
+}
+
+/**
+ * CB16: keep the run record's consecutive-unknown-CI counter in step with this pass's read.
+ * An `unknown` read at the head counts one more; any other read in `watching-ci` clears a
+ * counter that exists (no write when there is none). Returns the record to carry on with, or a
+ * refusal when the save was refused.
+ */
+export async function trackCiUnreadable(ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  facts: { readonly state: LaneRunStateValue; readonly ci: string; readonly head12: string | null },
+  waitingOnUnknownCi: boolean,
+  request: AdvanceLaneRunRequest,
+): Promise<{ readonly ok: true; readonly record: LaneRunRecord } | { readonly ok: false; readonly result: AdvanceLaneRunResult }> {
+  if (facts.state !== 'watching-ci') {
+    return { ok: true, record };
+  }
+  let next: LaneRunRecord | null = null;
+  if (waitingOnUnknownCi && facts.head12 !== null) {
+    const count = ciUnreadableCountOf(record, facts.head12) + 1;
+    next = { ...record, ciUnreadable: { head12: facts.head12, count }, revision: record.revision + 1 };
+  } else if (facts.ci !== 'unknown' && record.ciUnreadable != null) {
+    next = { ...record, ciUnreadable: null, revision: record.revision + 1 };
+  }
+  if (next === null) {
+    return { ok: true, record };
+  }
+  const saved = await saveOrRefuse(ctx, next, request);
+  if (!saved.ok) {
+    return { ok: false, result: { outcome: 'refused', reason: saved.reason } };
+  }
+  return { ok: true, record: saved.record ?? next };
 }
 
 /**

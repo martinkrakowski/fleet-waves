@@ -838,6 +838,42 @@ describe('AdvanceLaneRunUseCase accept act (K6-5)', () => {
   });
 });
 
+describe('CB16: consecutive unknown CI reads park the run ci-unreadable', () => {
+  const unreadable = async () => {
+    const harness = await acceptedHarness('watching-ci');
+    harness.setCiAnswer({ headSha: MOVED_COMMIT, state: 'passed', reason: 'read' });
+    return harness;
+  };
+  const counterOf = async (harness: Harness) => (await harness.runRepo.get(RUN_ID))?.ciUnreadable;
+
+  it('waits for nine unknown reads, parks on the tenth and clears the counter', async () => {
+    const harness = await unreadable();
+    for (let read = 1; read <= 9; read += 1) {
+      expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'ci-unknown' });
+      expect(await counterOf(harness)).toMatchObject({ count: read });
+    }
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ci-unreadable', qualifier: null });
+    const parked = await harness.runRepo.get(RUN_ID);
+    expect(parked?.parked?.reason).toBe('ci-unreadable');
+    expect(parked?.ciUnreadable ?? null).toBeNull();
+  });
+
+  it('a known read in between resets the count', async () => {
+    const harness = await unreadable();
+    for (let read = 1; read <= 9; read += 1) {
+      expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'ci-unknown' });
+    }
+    harness.setCiAnswer({ headSha: COMMIT, state: 'pending', reason: 'read' });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'ci-pending' });
+    expect((await counterOf(harness)) ?? null).toBeNull();
+    harness.setCiAnswer({ headSha: MOVED_COMMIT, state: 'passed', reason: 'read' });
+    for (let read = 1; read <= 9; read += 1) {
+      expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'ci-unknown' });
+    }
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ci-unreadable', qualifier: null });
+  });
+});
+
 describe('AdvanceLaneRunUseCase read-only facts (K6-5)', () => {
   it('test 9: in accepting no read port is called', async () => {
     const harness = await acceptingHarness();
