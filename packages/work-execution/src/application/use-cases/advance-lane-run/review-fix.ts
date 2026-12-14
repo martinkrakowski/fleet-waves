@@ -1435,7 +1435,8 @@ async function candidateReceiptOf(
  * unchanged, so the review of that head is filed under the attempt that was
  * latest when it was requested, not under the newest prior. Attempts newer
  * than the prior, or separated from it by a different head (X, Y, X), are
- * never owners; an attempt without artifacts has no head and is skipped.
+ * never owners; an attempt without artifacts has no head and is skipped, and an
+ * attempt whose record is missing (unknown head) breaks the chain.
  */
 function sameHeadAttemptsOf(
   prior: AttemptRecord,
@@ -1449,7 +1450,11 @@ function sameHeadAttemptsOf(
   const owners: AttemptRecord[] = [prior];
   for (let index = priorIndex - 1; priorIndex > 0 && index >= 0; index -= 1) {
     const earlier = attemptRecords[index];
-    if (earlier === null || earlier === undefined || earlier.artifacts === null) {
+    if (earlier === null || earlier === undefined) {
+      // An attempt whose record cannot be found has an unknown head: a chain break.
+      break;
+    }
+    if (earlier.artifacts === null) {
       continue;
     }
     if (earlier.artifacts.headCommit !== head) {
