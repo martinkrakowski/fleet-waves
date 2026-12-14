@@ -12,6 +12,7 @@ export * from "./owner-item-records.js";
 export * from "./owner-key.js";
 export * from "./owner-notification.js";
 export * from "./owner-question-records.js";
+export * from "./peer-message-records.js";
 export * from "./policy-grants.js";
 export * from "./record-input.js";
 export * from "./value-objects/index.js";
