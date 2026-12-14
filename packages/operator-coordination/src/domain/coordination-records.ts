@@ -84,6 +84,13 @@ export interface ProjectProfileRecord {
   readonly updatedAtIso: string;
   readonly status: 'active' | 'retired';
   readonly defaultBranch: string | null;
+  /**
+   * Whether seats with `costClass: "free"` may run lanes of this project. Free seats are for public
+   * repositories only. Absent (a record written before this field existed) reads as `false` (fail
+   * closed): an operator opts a public project in explicitly. A profile built through
+   * `ProjectProfile.fromRecord` always carries the resolved boolean.
+   */
+  readonly allowFreeSeats?: boolean;
   readonly clones: Readonly<Record<string, ProjectCloneRecord>>;
   readonly gateProcedures: readonly string[];
   readonly defaultAllowedPathPrefixes: readonly string[];

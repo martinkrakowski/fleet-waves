@@ -164,6 +164,9 @@ interface HarnessOptions {
   readonly cancelRefuses?: boolean;
   /** First-pass seat rotation wiring; absent leaves the start unwired for it. */
   readonly firstPassRotation?: StartLaneRunDependencies['firstPassRotation'];
+  /** CB17: the free seat ids the project may not use. */
+  readonly freeSeatBar?: StartLaneRunDependencies['freeSeatBar'];
+  readonly seatCatalog?: StartLaneRunDependencies['seatCatalog'];
 }
 
 function makeHarness(options: HarnessOptions = {}) {
@@ -348,6 +351,8 @@ function makeHarness(options: HarnessOptions = {}) {
     computeDigest: (content) => DIGEST.slice(0, 8) + String(content.length).padStart(56, '0'),
     isProxy: types.isProxy,
     ...(options.firstPassRotation === undefined ? {} : { firstPassRotation: options.firstPassRotation }),
+    ...(options.freeSeatBar === undefined ? {} : { freeSeatBar: options.freeSeatBar }),
+    ...(options.seatCatalog === undefined ? {} : { seatCatalog: options.seatCatalog }),
   });
 
   return {
@@ -2646,5 +2651,191 @@ describe('first-pass seat rotation at start', () => {
     expect(harness.briefCalls).toHaveLength(0);
     expect((await start(harness, 1)).outcome).toBe('started');
     expect(commit.commitSeatSelection).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('free seats and the first pass (CB17)', () => {
+  const freePlan = {
+    version: 1 as const,
+    'first-pass': [
+      { id: 'fp-free', model: 'model-example-1', tool: 'opencode' },
+      { id: 'fp-paid', model: 'model-example-2', tool: 'opencode' },
+    ],
+    fix: [{ id: 'fx-1', model: 'model-example-1', tool: 'opencode' }],
+    review: [],
+  };
+  const allFreePlan = {
+    ...freePlan,
+    'first-pass': [
+      { id: 'fp-free', model: 'model-example-1', tool: 'opencode' },
+      { id: 'fp-free-2', model: 'model-example-2', tool: 'opencode' },
+    ],
+  };
+
+  it('a project that bars free seats starts a Tier 2 lane on the first seat that is not free', async () => {
+    const harness = makeHarness({ freeSeatBar: async () => ['fp-free'] });
+    const result = await harness.useCase.startLaneRun(
+      requestFixture({ tier: 2, brief: briefFixture({ seatPlan: freePlan }) }),
+    );
+    expect(result.outcome).toBe('started');
+    expect(harness.briefCalls[0]?.modelAssignment.model).toBe('model-example-2');
+    const [attempt] = await harness.attemptRepoStore.listAllAttempts();
+    expect(attempt?.seatSelection?.seatId).toBe('fp-paid');
+  });
+
+  it('a project that allows free seats still starts on seat 0', async () => {
+    const harness = makeHarness({ freeSeatBar: async () => [] });
+    const result = await harness.useCase.startLaneRun(
+      requestFixture({ tier: 2, brief: briefFixture({ seatPlan: freePlan }) }),
+    );
+    expect(result.outcome).toBe('started');
+    expect(harness.briefCalls[0]?.modelAssignment.model).toBe('model-example-1');
+  });
+
+  it('an all-free first-pass chain for a project that bars free seats is refused with the fixed reason', async () => {
+    const harness = makeHarness({ freeSeatBar: async () => ['fp-free', 'fp-free-2'] });
+    const result = await harness.useCase.startLaneRun(
+      requestFixture({ tier: 2, brief: briefFixture({ seatPlan: allFreePlan }) }),
+    );
+    expect(result).toMatchObject({ outcome: 'refused', reason: 'free-seats-not-allowed-for-project' });
+    expect(harness.briefCalls).toHaveLength(0);
+  });
+
+  describe('request plans must name catalogue seats', () => {
+    const catalog = {
+      readSeatCatalog: () => ({
+        outcome: 'ok' as const,
+        catalog: {
+          seats: [
+            { id: 'fp-free', tool: 'opencode', model: 'model-example-1', costClass: 'free' },
+            { id: 'fp-paid', tool: 'opencode', model: 'model-example-2', costClass: 'paid' },
+            { id: 'fx-1', tool: 'opencode', model: 'model-example-1', costClass: 'free' },
+          ],
+        },
+      }),
+    };
+    const invented = {
+      ...freePlan,
+      'first-pass': [{ id: 'my-seat', model: 'model-example-2', tool: 'opencode' }],
+    };
+
+    it('a Tier 2 start with an invented seat id carrying a paid model is refused before any reserve', async () => {
+      const harness = makeHarness({ seatCatalog: catalog, freeSeatBar: async () => [] });
+      const result = await harness.useCase.startLaneRun(
+        requestFixture({ tier: 2, brief: briefFixture({ seatPlan: invented, modelAssignment: { ...briefFixture().modelAssignment, model: 'model-example-2' } }) }),
+      );
+      expect(result).toMatchObject({ outcome: 'refused', reason: 'no-seat-plan' });
+      expect(harness.capacityCalls).toHaveLength(0);
+      expect(harness.worktreeCalls).toHaveLength(0);
+    });
+
+    it('a non-rotated Tier 1 start with an invented seat id is refused too', async () => {
+      const commit = { commitSeatSelection: vi.fn() };
+      const harness = makeHarness({
+        seatCatalog: catalog,
+        firstPassRotation: { enabled: false, commit: commit as unknown as NonNullable<StartLaneRunDependencies['firstPassRotation']>['commit'] },
+      });
+      const result = await harness.useCase.startLaneRun(requestFixture({ tier: 1, brief: briefFixture({ seatPlan: invented }) }));
+      expect(result).toMatchObject({ outcome: 'refused', reason: 'no-seat-plan' });
+      expect(harness.capacityCalls).toHaveLength(0);
+    });
+
+    it('a retry of a start already under way keeps its off-catalogue plan; a new start does not', async () => {
+      const open = makeHarness({ freeSeatBar: async () => [] });
+      open.failNextRunCreate();
+      const first = await open.useCase.startLaneRun(requestFixture({ tier: 2, brief: briefFixture({ seatPlan: invented, modelAssignment: { ...briefFixture().modelAssignment, model: 'model-example-2' } }) }));
+      expect(first.outcome).toBe('incomplete');
+      const guarded = makeHarness({ seatCatalog: catalog, freeSeatBar: async () => [] });
+      for (const saved of await open.attemptRepoStore.listAllAttempts()) {
+        await guarded.attemptRepoStore.saveAttempt(saved);
+      }
+      const retry = await guarded.useCase.startLaneRun(requestFixture({ tier: 2, brief: briefFixture({ seatPlan: invented, modelAssignment: { ...briefFixture().modelAssignment, model: 'model-example-2' } }) }));
+      expect(retry.outcome).not.toBe('refused');
+    });
+
+    it('a retry with a changed plan is refused, with the identical plan it passes', async () => {
+      const brief = (seatPlan: typeof invented) =>
+        briefFixture({ seatPlan, modelAssignment: { ...briefFixture().modelAssignment, model: 'model-example-2' } });
+      const open = makeHarness({ freeSeatBar: async () => [] });
+      open.failNextRunCreate();
+      expect((await open.useCase.startLaneRun(requestFixture({ tier: 2, brief: brief(invented) }))).outcome).toBe('incomplete');
+      const guarded = makeHarness({ seatCatalog: catalog, freeSeatBar: async () => [] });
+      for (const saved of await open.attemptRepoStore.listAllAttempts()) {
+        await guarded.attemptRepoStore.saveAttempt(saved);
+      }
+      const swapped = { ...invented, 'first-pass': [{ id: 'other-seat', model: 'model-example-2', tool: 'opencode' }] };
+      expect(await guarded.useCase.startLaneRun(requestFixture({ tier: 2, brief: brief(swapped) }))).toMatchObject({
+        outcome: 'refused',
+        reason: 'no-seat-plan',
+      });
+      expect((await guarded.useCase.startLaneRun(requestFixture({ tier: 2, brief: brief(invented) }))).outcome).not.toBe('refused');
+    });
+
+    it('a plan of catalogue seats starts, and an unreadable catalogue refuses', async () => {
+      const ok = makeHarness({ seatCatalog: catalog, freeSeatBar: async () => [] });
+      expect((await ok.useCase.startLaneRun(requestFixture({ tier: 2, brief: briefFixture({ seatPlan: freePlan }) }))).outcome).toBe('started');
+      const unknown = makeHarness({ seatCatalog: { readSeatCatalog: () => ({ outcome: 'unknown' as const, reason: 'x' }) } });
+      expect(
+        await unknown.useCase.startLaneRun(requestFixture({ tier: 2, brief: briefFixture({ seatPlan: freePlan }) })),
+      ).toMatchObject({ outcome: 'refused', reason: 'no-seat-plan' });
+    });
+  });
+
+  it('a single-tool rotated Tier 1 start with an all-free plan refuses before the reserve, worktree and ticket', async () => {
+    const commit = { commitSeatSelection: vi.fn() };
+    const harness = makeHarness({
+      firstPassRotation: { enabled: true, commit: commit as unknown as NonNullable<StartLaneRunDependencies['firstPassRotation']>['commit'] },
+      freeSeatBar: async () => ['fp-free', 'fp-free-2'],
+    });
+    const result = await harness.useCase.startLaneRun(
+      requestFixture({ tier: 1, brief: briefFixture({ seatPlan: allFreePlan }) }),
+    );
+    expect(result).toMatchObject({ outcome: 'refused', reason: 'free-seats-not-allowed-for-project' });
+    expect(commit.commitSeatSelection).not.toHaveBeenCalled();
+    expect(harness.capacityCalls).toHaveLength(0);
+    expect(harness.worktreeCalls).toHaveLength(0);
+    expect(harness.briefCalls).toHaveLength(0);
+  });
+
+  it('a retry that reuses a recorded free seat is refused at start once the profile bars it', async () => {
+    const open = makeHarness({ freeSeatBar: async () => [] });
+    open.failNextRunCreate();
+    expect((await open.useCase.startLaneRun(requestFixture({ tier: 2, brief: briefFixture({ seatPlan: freePlan }) }))).outcome).toBe('incomplete');
+    const [recorded] = await open.attemptRepoStore.listAllAttempts();
+    expect(recorded?.seatSelection?.seatId).toBe('fp-free');
+    const barred = makeHarness({ freeSeatBar: async () => ['fp-free'] });
+    for (const attempt of await open.attemptRepoStore.listAllAttempts()) {
+      await barred.attemptRepoStore.saveAttempt(attempt);
+    }
+    const retry = await barred.useCase.startLaneRun(requestFixture({ tier: 2, brief: briefFixture({ seatPlan: freePlan }) }));
+    expect(retry).toMatchObject({ outcome: 'refused', reason: 'free-seats-not-allowed-for-project' });
+    expect(barred.worktreeCalls).toHaveLength(0);
+  });
+
+  it('a rotated Tier 1 start whose commit answers the free-seat refusal is refused with the fixed reason', async () => {
+    const commit = {
+      commitSeatSelection: vi.fn(async () => ({
+        outcome: 'exhausted' as const,
+        role: 'first-pass' as const,
+        ticket: 0,
+        availableCount: 0,
+        reason: 'free-seats-not-allowed-for-project',
+      })),
+    };
+    const harness = makeHarness({
+      firstPassRotation: { enabled: true, commit: commit as unknown as NonNullable<StartLaneRunDependencies['firstPassRotation']>['commit'] },
+    });
+    // Mixed tools take the ticket before the reserve, where the fixed reason surfaces.
+    const mixed = {
+      ...allFreePlan,
+      'first-pass': [
+        { id: 'fp-free', model: 'model-example-1', tool: 'opencode' },
+        { id: 'fp-free-2', model: 'model-example-2', tool: 'agy' },
+      ],
+    };
+    const result = await harness.useCase.startLaneRun(
+      requestFixture({ tier: 1, brief: briefFixture({ seatPlan: mixed }) }),
+    );
+    expect(result).toMatchObject({ outcome: 'refused', reason: 'free-seats-not-allowed-for-project' });
   });
 });

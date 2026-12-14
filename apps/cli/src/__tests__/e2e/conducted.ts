@@ -287,6 +287,7 @@ function buildConductedInstallation(
   laneAuthFile: string,
   maxLanes: number,
   autoMerge = false,
+  fixModel: string = IMPLEMENTER_MODEL,
 ): FleetInstallationV2 {
   return {
     schemaVersion: 2,
@@ -324,6 +325,24 @@ function buildConductedInstallation(
         id: 'implementer',
         tool: 'opencode',
         model: IMPLEMENTER_MODEL,
+        agent: seatAgent,
+        roles: ['implementer'],
+        costClass: 'plan-quota',
+      },
+      // The frozen plan's own seats: a request plan must name catalogue seats (CB17), so the
+      // fixture declares them with the plan-quota cost class its lanes run on.
+      {
+        id: 'fp-1',
+        tool: 'opencode',
+        model: IMPLEMENTER_MODEL,
+        agent: seatAgent,
+        roles: ['implementer'],
+        costClass: 'plan-quota',
+      },
+      {
+        id: 'fx-1',
+        tool: 'opencode',
+        model: fixModel,
         agent: seatAgent,
         roles: ['implementer'],
         costClass: 'plan-quota',
@@ -977,6 +996,7 @@ export async function startConductedFixture(
       laneAuthFile,
       options?.secondRun === true ? 2 : 1,
       options?.autoMerge === true,
+      options?.fixModel ?? IMPLEMENTER_MODEL,
     );
     const written = writeInstallationV2(installation);
     const parsed = parseInstallation(JSON.parse(written));
@@ -1051,6 +1071,8 @@ export async function startConductedFixture(
       designatedDispatcherHost: 'orchestrator-host',
       policyRevision: POLICY_REVISION,
       maxConcurrentLanes: options?.secondRun === true ? 2 : 1,
+      // CB17: explicit; the fixture's seats are plan-quota, so no free seat is in play.
+      allowFreeSeats: false,
       capabilityGrantId: await grantCapabilities(
         { runtime, stateDir: e2e.stateDir, ownerKey: capabilityOwnerKey },
         PROJECT_ID,

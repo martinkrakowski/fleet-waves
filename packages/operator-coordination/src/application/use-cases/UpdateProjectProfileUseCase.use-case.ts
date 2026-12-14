@@ -43,6 +43,7 @@ const ALLOWED_CHANGE_FIELDS = new Set([
   'maxConcurrentLanes',
   'runnerCapabilities',
   'defaultBranch',
+  'allowFreeSeats',
   'clones',
   'gateProcedures',
   'defaultAllowedPathPrefixes',
