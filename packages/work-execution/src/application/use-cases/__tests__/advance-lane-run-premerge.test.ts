@@ -690,13 +690,13 @@ describe('AdvanceLaneRunUseCase premerge act (KS7a-2)', () => {
       expect(requests[0]!.kind).toBe('pre-merge');
     });
 
-    it('a halted run with an unread pending premerge intent parks halted and spends no review', async () => {
+    it('a halted run with an unread pending premerge intent waits halted and spends no review', async () => {
       const { harness, requests } = await requestingHarness(() => ({ outcome: 'unknown', reason: 'delegate-failed' }));
       await appendIntent(harness, premergeKey(), 'forge-example-1', NOW);
       const halted = await new AdvanceLaneRunUseCase(harness.deps).advanceLaneRun({
         runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: true, nowIso: LATER,
       });
-      expect(halted).toMatchObject({ outcome: 'parked', reason: 'halted' });
+      expect(halted).toMatchObject({ outcome: 'waiting', reason: 'halted' });
       expect(requests).toHaveLength(0);
     });
 
@@ -816,11 +816,11 @@ describe('AdvanceLaneRunUseCase premerge act (KS7a-2)', () => {
     expect(entries.some((entry) => entry.kind === 'result' && entry.key === premergeKey() && entry.outcome === 'ambiguous' && entry.reasonCode === 'review-unknown')).toBe(true);
   });
 
-  it('test 5: a halted run with an unread premerge intent parks halted and calls execute zero times', async () => {
+  it('test 5: a halted run with an unread premerge intent waits halted and calls execute zero times', async () => {
     const harness = await mergingHarness();
     await appendIntent(harness, premergeKey(), 'forge-01JB00000000000000000000', NOW);
     const result = await advance(harness, { halted: true });
-    expect(result).toEqual({ outcome: 'parked', reason: 'halted', qualifier: null });
+    expect(result).toEqual({ outcome: 'waiting', reason: 'halted' });
     expect(harness.forgeRequests).toEqual([]);
     expect(harness.grantRequests).toEqual([]);
   });
