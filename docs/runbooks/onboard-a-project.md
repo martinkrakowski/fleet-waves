@@ -32,12 +32,16 @@ This is every project in use before the guard was turned on.
 ```sh
 fleet-v2 projects add --project-id <id> --display-name <name> \
   --repository <url> --dispatcher-host <host> --policy-revision <rev> --max-lanes <n> \
-  [--default-branch <branch>] \
+  [--default-branch <branch>] [--allow-free-seats true|false] \
   [--clones <host>=/abs/clone:/abs/worktree-root,...] \
   [--gate-procedures <name>,...] [--allowed-prefixes <path>,...]
 ```
 
 A repository URL that carries a credential (`https://token@…`, `user:password@…`) is refused: register it without one, and let the lane hosts' own git credentials do the work.
+
+## Free seats (allowFreeSeats)
+
+Seats the installation marks `costClass: free` see public repositories only. A project may run lanes on one only when its profile says `allowFreeSeats: true`; the default is false, so a profile that never declared it (including every profile registered before the field existed) gets paid and plan-quota seats only. Set it for a public project with `fleet-v2 projects edit <projectId> --allow-free-seats true`, and keep it false for a private one. The check applies to first-pass selection, first-pass rotation, fix rounds, the conductor's next-seat move and the dispatch itself. A project that bars free seats whose implementer or fix chain holds only free seats has no eligible seat: selection answers `free-seats-not-allowed-for-project`, and `fleet-v2 doctor --state-dir <dir>` prints a `free-seat-eligibility` FAIL line for it.
 
 ## Check it (probe)
 

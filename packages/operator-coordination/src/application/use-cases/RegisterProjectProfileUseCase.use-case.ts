@@ -191,6 +191,7 @@ export class RegisterProjectProfileUseCase implements RegisterProjectProfilePort
       updatedAtIso: nowIso,
       status: 'active',
       defaultBranch: request.defaultBranch ?? null,
+      allowFreeSeats: request.allowFreeSeats ?? false,
       clones: request.clones ?? {},
       gateProcedures: request.gateProcedures ?? [],
       defaultAllowedPathPrefixes: request.defaultAllowedPathPrefixes ?? [],

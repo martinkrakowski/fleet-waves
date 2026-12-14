@@ -454,6 +454,24 @@ describe('RegisterProjectProfileUseCase', () => {
     expect(result).toEqual({ outcome: 'rejected', reason: 'request must be an object' });
   });
 
+  it('registers allowFreeSeats false when the request says nothing, and true only when it says so (CB17)', async () => {
+    const absent = await new RegisterProjectProfileUseCase({
+      capabilityGuard: permitCapabilities,
+      profileRepo: new StubProfileRepository(),
+    }).execute(validRequest);
+    expect(absent.outcome === 'registered' && absent.profile.allowFreeSeats).toBe(false);
+    const optedIn = await new RegisterProjectProfileUseCase({
+      capabilityGuard: permitCapabilities,
+      profileRepo: new StubProfileRepository(),
+    }).execute({ ...validRequest, allowFreeSeats: true });
+    expect(optedIn.outcome === 'registered' && optedIn.profile.allowFreeSeats).toBe(true);
+    const bad = await new RegisterProjectProfileUseCase({
+      capabilityGuard: permitCapabilities,
+      profileRepo: new StubProfileRepository(),
+    }).execute({ ...validRequest, allowFreeSeats: 'yes' });
+    expect(bad.outcome).toBe('rejected');
+  });
+
   it('stores v2 fields supplied on the request', async () => {
     const repo = new StubProfileRepository();
     const result = await new RegisterProjectProfileUseCase({ capabilityGuard: permitCapabilities, profileRepo: repo }).execute({
@@ -583,6 +601,32 @@ describe('UpdateProjectProfileUseCase', () => {
     expect(result.profile.status).toBe('active');
     expect(repo.saves).toHaveLength(1);
     expect(repo.saves[0].revision).toBe(3);
+  });
+
+  it('changes allowFreeSeats on an update, treats a stored profile without it as false, and refuses a non-boolean (CB17)', async () => {
+    const repo = new StubProfileRepository({ 'project-atlas': profileRecord({ revision: 0 }) });
+    const useCase = new UpdateProjectProfileUseCase({ profileRepo: repo });
+    const on = await useCase.execute({
+      projectId: 'project-atlas',
+      expectedRevision: 0,
+      changes: { allowFreeSeats: true },
+      nowIso: LATER_ISO,
+    });
+    expect(on.outcome === 'updated' && on.profile.allowFreeSeats).toBe(true);
+    const off = await useCase.execute({
+      projectId: 'project-atlas',
+      expectedRevision: 1,
+      changes: { allowFreeSeats: false },
+      nowIso: LATER_ISO,
+    });
+    expect(off.outcome === 'updated' && off.profile.allowFreeSeats).toBe(false);
+    const bad = await useCase.execute({
+      projectId: 'project-atlas',
+      expectedRevision: 2,
+      changes: { allowFreeSeats: 'true' } as never,
+      nowIso: LATER_ISO,
+    });
+    expect(bad.outcome).toBe('rejected');
   });
 
   it('trims string changes as registration does', async () => {
@@ -1141,7 +1185,7 @@ describe('RecordProjectProbeUseCase', () => {
     if (result.outcome !== 'recorded') {
       throw new Error('expected a recorded probe');
     }
-    expect(result.profile).toEqual({ ...seeded, lastProbe: receipt, revision: 5 });
+    expect(result.profile).toEqual({ ...seeded, allowFreeSeats: false, lastProbe: receipt, revision: 5 });
     expect(repo.saves).toEqual([result.profile]);
   });
 

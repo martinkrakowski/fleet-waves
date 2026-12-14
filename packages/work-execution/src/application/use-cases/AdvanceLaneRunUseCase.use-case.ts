@@ -48,6 +48,7 @@ import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-por
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { WorkspacePort } from '../ports/out/WorkspacePort.out-port.js';
+import type { FreeSeatBarResolver } from './free-seat-eligibility.js';
 import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { AttemptArtifactPort } from '../ports/out/AttemptArtifactPort.out-port.js';
 import type { ReconcileAttemptPort } from '../ports/in/ReconcileAttemptPort.in-port.js';
@@ -270,6 +271,12 @@ export interface AdvanceLaneRunDependencies {
   readonly resolveBaseTip?: Pick<WorkspacePort, 'resolveBaseTip'>;
   /** BASE1b: the project profile read that names the clone to resolve the base tip against; absent → no refresh park. */
   readonly profileRead?: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
+  /**
+   * CB17: the free seat ids the run's project may not use (`allowFreeSeats` is not true). The seat
+   * fact, the escalation seat and the next-seat advance skip them as they skip an unhealthy seat.
+   * Absent: nothing is barred here and the dispatch check is the only guard.
+   */
+  readonly freeSeatBar?: FreeSeatBarResolver;
   /**
    * AB-CB17B (fix): the trusted Proxy detector the gate-infrastructure
    * classifier requires (production: `types.isProxy` from `node:util`,

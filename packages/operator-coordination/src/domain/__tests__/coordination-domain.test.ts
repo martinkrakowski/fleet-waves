@@ -342,6 +342,25 @@ describe('ProjectProfile', () => {
     expect(profile.getMaxConcurrentLanes()).toBe(3);
   });
 
+  it('reads allowFreeSeats as false when a stored record never declared it, and refuses a non-boolean (CB17)', () => {
+    const legacy = {
+      projectId: 'project-atlas',
+      displayName: 'Atlas',
+      repository: 'atlas/repo',
+      designatedDispatcherHost: 'dispatcher-01',
+      policyRevision: 'policy-7',
+      maxConcurrentLanes: 3,
+      runnerCapabilities: {},
+      revision: 1,
+      updatedAtIso: '2026-10-15T09:00:00.000Z',
+    };
+    const profile = ProjectProfile.fromRecord(legacy);
+    expect(profile.allowsFreeSeats()).toBe(false);
+    expect(profile.toRecord().allowFreeSeats).toBe(false);
+    expect(ProjectProfile.fromRecord({ ...legacy, allowFreeSeats: true }).allowsFreeSeats()).toBe(true);
+    expect(() => ProjectProfile.fromRecord({ ...legacy, allowFreeSeats: 'true' as never })).toThrow('allowFreeSeats');
+  });
+
   it('reads an old record without v2 fields with all six defaults', () => {
     const oldRecord = {
       projectId: 'project-atlas',

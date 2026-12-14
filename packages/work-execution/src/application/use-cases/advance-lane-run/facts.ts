@@ -313,6 +313,8 @@ export async function gatherFacts(ctx: AdvanceStepContext,
       ? await worktreeCleanOf(ctx, latest)
       : false;
 
+  const freeSeatBar = ctx.deps.freeSeatBar === undefined ? [] : await ctx.deps.freeSeatBar(record.workOrderId);
+
   const facts: LaneRunFacts = {
     state,
     halted: request.halted,
@@ -322,7 +324,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     pendingIntent: laneRunJournalPendingIntent(entries, record.runId),
     admission: admitted ? 'admitted' : 'no-capacity',
     costCeilingReached,
-    implementerSeat: implementerSeatOf(record, state, entries, attemptRecords, ctx.deps.sameModelFamily, ctx.deps.escalationSeat),
+    implementerSeat: implementerSeatOf(record, state, entries, attemptRecords, ctx.deps.sameModelFamily, ctx.deps.escalationSeat, freeSeatBar),
     ...(state === 'fixing' && laneRunSeatEscalated(entries, record.runId) ? { seatEscalated: true } : {}),
     reviewSeat: review.reviewSeat,
     roundSeatIndexes,
@@ -363,7 +365,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     prepareRefusedAtFixRound: prepareRefusedAtFixRoundOf(entries, record),
     merge: acceptance.merge,
   };
-  return { facts, deadlineUnknown, latestAttempt: latest, attemptRecords };
+  return { facts, deadlineUnknown, latestAttempt: latest, attemptRecords, freeSeatBar };
 }
 
 /**
@@ -470,7 +472,7 @@ export function refreshGatheredJournalFacts(
       stopMode: stopFacts.stopMode,
       stopRequestedAtIso: stopFacts.stopRequestedAtIso,
       pendingIntent: laneRunJournalPendingIntent(entries, record.runId),
-      implementerSeat: implementerSeatOf(record, state, entries, gathered.attemptRecords, ctx.deps.sameModelFamily, ctx.deps.escalationSeat),
+      implementerSeat: implementerSeatOf(record, state, entries, gathered.attemptRecords, ctx.deps.sameModelFamily, ctx.deps.escalationSeat, gathered.freeSeatBar ?? []),
       ...(state === 'fixing' && laneRunSeatEscalated(entries, record.runId) ? { seatEscalated: true } : {}),
       reviewSeat: review.reviewSeat,
       attempt,
@@ -521,6 +523,7 @@ export function implementerSeatOf(
   attemptRecords: readonly (AttemptRecord | null)[],
   sameFamily?: SameModelFamily,
   escalationSeat?: string | null,
+  freeSeatBar: readonly string[] = [],
 ): LaneRunSeatFact {
   const first = attemptRecords[0] ?? null;
   if (first === null || first.seatPlan === null || first.seatPlan === undefined) {
@@ -544,7 +547,10 @@ export function implementerSeatOf(
       // The seat the decision recorded wins, but only while it is still the configured one.
       const recorded = record.seatEscalation?.seat;
       const wanted = recorded === undefined || recorded === configured ? configured : '';
-      const seatIndex = wanted === '' ? -1 : planResult.value.getSeats('fix').findIndex((seat) => seat.id === wanted);
+      const seatIndex =
+        wanted === '' || freeSeatBar.includes(wanted)
+          ? -1
+          : planResult.value.getSeats('fix').findIndex((seat) => seat.id === wanted);
       return seatIndex >= 0 ? { ok: true, seatIndex } : { ok: false };
     }
   }
@@ -562,7 +568,10 @@ export function implementerSeatOf(
     const inPlan = Number.isSafeInteger(recorded.seatIndex) &&
       recorded.seatIndex >= 0 &&
       recorded.seatIndex < planResult.value.getSeats(role).length;
-    return inPlan ? { ok: true, seatIndex: recorded.seatIndex } : { ok: false };
+    const recordedSeat = inPlan ? planResult.value.getSeats(role)[recorded.seatIndex] : undefined;
+    return recordedSeat !== undefined && !freeSeatBar.includes(recordedSeat.id)
+      ? { ok: true, seatIndex: recorded.seatIndex }
+      : { ok: false };
   }
   if (planResult.value.getSeats('review').length > 0 && sameFamily === undefined) {
     return { ok: false };
@@ -575,6 +584,7 @@ export function implementerSeatOf(
     attemptRecords,
     entries,
     runId: record.runId,
+    ineligibleSeatIds: freeSeatBar,
   });
   if (selected.ok) {
     return { ok: true, seatIndex: selected.seatIndex };

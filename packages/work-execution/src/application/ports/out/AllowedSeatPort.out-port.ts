@@ -22,6 +22,13 @@ export interface DispatchSeatQuery {
   readonly tool: string;
   readonly model: string;
   readonly variant?: string | null;
+  /**
+   * CB17: whether the lane's project allows free seats (its profile's `allowFreeSeats` is true).
+   * `false` refuses a seat the catalogue declares free (or of mixed cost class) whatever the
+   * installation's `useFreeSeats` says; a seat the catalogue does not declare is not judged here.
+   * Absent: only the installation's policy applies.
+   */
+  readonly projectAllowsFreeSeats?: boolean;
 }
 
 export interface ReviewerModelQuery {
