@@ -265,7 +265,7 @@ const AGY_LINE_WITHHELD = '<line-withheld>';
 const AGY_ANSI_CSI = new RegExp(`${String.fromCharCode(27)}\\[[0-?]*[ -/]*[@-~]`, 'g');
 const AGY_ENDED_LINE = /agy-run: ended after \d+ s with exit \d+/;
 const AGY_PROVIDER_LINE =
-  /quota|\b429\b|\b402\b|\b404\b|rate[- ]?limit|resource[-_ ]exhausted|model[- ]not[- ]found|model not found|unknown model|model[- ]missing|providermodelnotfound|\bbilling\b|payment required|insufficient credits|too many requests|usage exceeded|no endpoints? (?:found|available)|no route(?! to host)|no allowed providers|no providers? (?:are )?available/i;
+  /quota|\b429\b|\b402\b|\b404\b|rate[- ]?limit|resource[-_ ]exhausted|model[- ]not[- ]found|model not found|unknown model|model[- ]missing|providermodelnotfound|\bbilling\b|payment required|insufficient credits|too many requests|usage exceeded|no endpoints? (?:found|available)|no route(?! to host)|no allowed providers|no providers? (?:are )?available|deadline exceeded|etimedout|\btimed? ?out\b/i;
 const AGY_WRAPPER_PREFIX = 'agy-run:';
 /** The registry compiled without its stateful flags, once, so `.test` never carries `lastIndex`. */
 const AGY_SECRET_SCREENS: readonly RegExp[] = LANE_DIFF_SECRET_PATTERNS.map(

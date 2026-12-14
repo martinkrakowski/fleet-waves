@@ -1195,4 +1195,21 @@ describe('AgyRunnerAdapter refusal reason classes', () => {
       reason: 'agy run produced no response',
     });
   });
+
+  it('a deadline-exceeded diagnostic on an exit 1 is kept and classifies as timeout', async () => {
+    const lane = new AgyRunnerAdapter({
+      executor: scripted({
+        exitCode: 1,
+        signal: null,
+        stdout: '',
+        stderr: 'context deadline exceeded\n',
+      }),
+      agyRunBin: 'agy-run',
+    });
+    expect(await lane.startSession(makeStartRequest())).toStrictEqual({
+      outcome: 'refused',
+      reason: 'agy run failed (exit 1): timeout',
+      reasonClass: 'timeout',
+    });
+  });
 });
