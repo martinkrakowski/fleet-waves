@@ -13,6 +13,7 @@ import { LaneRun } from '@fleet/work-execution';
 
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import { runCli, type CliIo } from '../index.js';
+import { seedProfile } from './capability-grant-fixture.js';
 
 const tempStateDirs: string[] = [];
 
@@ -110,11 +111,7 @@ async function cli(
 }
 
 async function registerProfile(runtime: FleetCliRuntime): Promise<void> {
-  const result = await cli(runtime, [
-    'coordination',
-    'register-profile',
-    '--json',
-    JSON.stringify({
+  const result = await seedProfile(runtime, {
       projectId: 'example-project',
       displayName: 'Example Project',
       repository: 'https://example.com/example.git',
@@ -122,9 +119,8 @@ async function registerProfile(runtime: FleetCliRuntime): Promise<void> {
       policyRevision: 'pol-1',
       maxConcurrentLanes: 2,
       runnerCapabilities: { 'scoped-worktree': true, networkEgressRestricted: true },
-    }),
-  ]);
-  expect(result.code).toBe(0);
+    });
+  expect(result.outcome).toBe('registered');
 }
 
 function register(

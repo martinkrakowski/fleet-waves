@@ -48,6 +48,7 @@ import {
 } from '@fleet/work-execution';
 import { assessmentIdForBrief, attemptIdForBrief } from '@fleet/evidence-and-acceptance';
 import type { FleetInstallation } from '@fleet/installation';
+import { seedProfile } from './__tests__/capability-grant-fixture.js';
 
 function makeHeadH(): string {
   return '1111111111111111111111111111111111111111';
@@ -1442,7 +1443,7 @@ describe("conductor reaper merged-worktree repair through production composition
     };
     const runtime = createFleetCliRuntime({ stateDir, installation, runSubprocess });
 
-    const registered = await runtime.coordination.registerProjectProfile.execute({
+    const registered = await seedProfile(runtime, {
       projectId: 'reaper-project',
       displayName: 'Reaper Project',
       repository: 'https://example.com/reaper.git',

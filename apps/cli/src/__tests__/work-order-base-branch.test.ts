@@ -8,6 +8,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 
 import { createFleetCliRuntime } from '../composition.js';
 import { runCli, type CliIo } from '../index.js';
+import { seedProfile } from './capability-grant-fixture.js';
 
 const tempStateDirs: string[] = [];
 
@@ -34,11 +35,7 @@ async function cli(
 async function registerProfile(
   runtime: ReturnType<typeof createFleetCliRuntime>,
 ): Promise<void> {
-  const result = await cli(runtime, [
-    'coordination',
-    'register-profile',
-    '--json',
-    JSON.stringify({
+  const result = await seedProfile(runtime, {
       projectId: 'example-project',
       displayName: 'Example Project',
       repository: 'https://example.com/example.git',
@@ -46,9 +43,8 @@ async function registerProfile(
       policyRevision: 'pol-1',
       maxConcurrentLanes: 2,
       runnerCapabilities: { 'scoped-worktree': true, networkEgressRestricted: true },
-    }),
-  ]);
-  expect(result.code).toBe(0);
+    });
+  expect(result.outcome).toBe('registered');
 }
 
 function registerJsonArg(overrides: Record<string, unknown> = {}): string[] {

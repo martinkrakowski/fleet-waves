@@ -75,7 +75,7 @@ function registerBody(
     designatedDispatcherHost: "orch",
     policyRevision: "policy-1",
     maxConcurrentLanes: 2,
-    runnerCapabilities: { networkEgressRestricted: true },
+    runnerCapabilities: {},
     ...overrides,
   };
 }

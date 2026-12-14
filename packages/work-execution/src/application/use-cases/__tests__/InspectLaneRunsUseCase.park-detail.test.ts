@@ -133,6 +133,11 @@ describe('InspectLaneRunsUseCase parkDetail (GB3c)', () => {
     expect(view.parkDetail).toBe('worktree-untracked');
   });
 
+  it('CB2b 7c. an admission refusal for a project no host serves shows no-project-host', async () => {
+    const view = await inspectView(gb2Record(), [resultPair(0, stepKey('dispatch', 0, 1), 'refused', 'dispatch-refused', 'no-project-host')]);
+    expect(view.parkDetail).toBe('no-project-host');
+  });
+
   it('8. a later dispatch-step result with a next-seat token does not shadow the refusal detail', async () => {
     const view = await inspectView(gb2Record(), [
       ...gb2Pairs('worktree-uncommitted'),

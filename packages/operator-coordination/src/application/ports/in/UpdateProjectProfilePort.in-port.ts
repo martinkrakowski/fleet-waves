@@ -25,6 +25,8 @@ export interface UpdateProjectProfileRequest {
     readonly gateProcedures: readonly string[];
     readonly defaultAllowedPathPrefixes: readonly string[];
   }>;
+  /** The `project:capabilities` grant id; required only when `changes.runnerCapabilities` differs from the stored map. */
+  readonly capabilityGrantId?: string;
   readonly nowIso?: string;
 }
 

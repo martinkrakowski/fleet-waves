@@ -15,6 +15,8 @@ export interface RegisterProjectProfileRequest {
   readonly policyRevision: string;
   readonly maxConcurrentLanes: number;
   readonly runnerCapabilities: Readonly<Record<string, boolean | string>>;
+  /** The `project:capabilities` grant id; required only when `runnerCapabilities` is non-empty. */
+  readonly capabilityGrantId?: string;
   readonly nowIso?: string;
   readonly defaultBranch?: string | null;
   readonly clones?: Readonly<Record<string, ProjectCloneRecord>>;

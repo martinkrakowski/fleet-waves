@@ -90,6 +90,10 @@ export interface LaneRunJournalAdapterOptions {
    * Reading and compacting a tail never depend on it.
    */
   readonly tailAppend?: boolean;
+   * How long an append waits for the journal lock before `FileLockTimeoutError`; defaults to
+   * `RUN_JOURNAL_DEFAULT_LOCK_WAIT_MS`. Reads never take the lock.
+   */
+  readonly lockTimeoutMs?: number;
   /** Test seam: the clock the racy-window rule compares file times against; defaults to `Date.now`. */
   readonly nowMs?: () => number;
 }
@@ -132,6 +136,16 @@ async function tailExists(target: string): Promise<boolean> {
     return true; // anything else: let the locked read report it
   }
 }
+
+/** The adapter's default wait for the journal lock (the file-store default). */
+export const RUN_JOURNAL_DEFAULT_LOCK_WAIT_MS = 10_000;
+
+/**
+ * The wait the conductor driver's wiring passes for its appends. Each append re-reads and rewrites the
+ * whole journal under the lock, so a hold lasts seconds on a large journal and queued appenders can
+ * outwait the default. Only the driver passes this: the daemon's job lease is shorter than this wait.
+ */
+export const RUN_JOURNAL_LOCK_WAIT_MS = 60_000;
 /** The other work-execution stores own their own files; never those. */
 const OTHER_STORE_FILE_NAMES = [
   'work-orders.json',
@@ -314,7 +328,9 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       // In file mode the whole decide-verify-check-update runs under the
       // store's file lock, so it is atomic against every process.
       await this.warmReadCache(target);
-      return withFileLock(`${target}.lock`, async () => this.appendFenced(target, entry, fence));
+      return withFileLock(`${target}.lock`, async () => this.appendFenced(target, entry, fence), {
+        timeoutMs: this.lockTimeoutMs,
+      });
     }
     const target = this.statePath;
     if (target === null) {
@@ -342,7 +358,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       const stamped = copyEntry(decision.entry);
       await this.persistAppend(target, view, stamped);
       return { outcome: 'appended', entry: copyEntry(stamped) };
-    });
+    }, { timeoutMs: this.lockTimeoutMs });
   }
 
   /**
@@ -512,6 +528,15 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
 
   async listAll(): Promise<readonly LaneRunJournalEntryRecord[]> {
     return (await this.entriesForScan()).map(copyEntry);
+  }
+
+  /** How long an append waits for the journal lock (wiring tests read it; nothing else should). */
+  get appendLockWaitMs(): number {
+    return this.lockTimeoutMs;
+  }
+
+  private get lockTimeoutMs(): number {
+    return this.options?.lockTimeoutMs ?? RUN_JOURNAL_DEFAULT_LOCK_WAIT_MS;
   }
 
   private get statePath(): string | null {

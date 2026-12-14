@@ -8,6 +8,7 @@
 
 import type { CoordinationKindValue } from './value-objects/CoordinationKind.vo.js';
 import type { CoordinationStateValue } from './value-objects/CoordinationState.vo.js';
+import { readPlainObjectLoose } from './record-input.js';
 import {
   MERGE_GRANT_FORGE_KINDS,
   POLICY_GRANT_SOURCE_FOR_KIND,
@@ -673,6 +674,94 @@ export function relaunchApplyDigestPayload(input: {
 /** True only for the exact relaunch apply scope; any other scope is not a relaunch apply. */
 export function isRelaunchApplyActionScope(actionScope: string): boolean {
   return actionScope === RELAUNCH_APPLY_ACTION_SCOPE;
+}
+
+/**
+ * The exact scope of a project-capabilities grant: the owner grant that
+ * authorizes one change of a project profile's `runnerCapabilities`. It is
+ * head-free and bound by a digest of the exact proposed capability map AND the
+ * profile revision it is applied on (`create` for a registration), so it
+ * authorizes one change on one revision only: once applied, the revision
+ * moves and the same grant no longer matches. It is short-lived.
+ */
+export const PROJECT_CAPABILITIES_ACTION_SCOPE = 'project:capabilities' as const;
+
+/** The longest time a project-capabilities grant may live from its creation instant. */
+export const PROJECT_CAPABILITIES_GRANT_MAX_TTL_DAYS = 1 as const;
+
+/** The request-id prefix of a project-capabilities grant: `project-capabilities-<sha256 of the digest payload>`. */
+export const PROJECT_CAPABILITIES_DIGEST_PREFIX = 'project-capabilities-' as const;
+
+/** The base-revision marker of a registration (no stored revision exists yet). */
+export const PROJECT_CAPABILITIES_CREATE_MARKER = 'create' as const;
+
+/** True only for the exact project-capabilities scope. */
+export function isProjectCapabilitiesActionScope(actionScope: string): boolean {
+  return actionScope === PROJECT_CAPABILITIES_ACTION_SCOPE;
+}
+
+/**
+ * The canonical payload whose SHA-256 is the grant's `proposalDigest`: the
+ * proposed capability map in code-unit key order plus the base revision (or
+ * the `create` marker). Key order in the request never changes the digest.
+ */
+export function projectCapabilitiesProposalPayload(input: {
+  readonly capabilities: Readonly<Record<string, boolean | string>>;
+  readonly baseRevision: number | typeof PROJECT_CAPABILITIES_CREATE_MARKER;
+}): string {
+  const entries = Object.keys(input.capabilities)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    .map((key) => [key, input.capabilities[key]]);
+  return JSON.stringify({ capabilities: entries, baseRevision: input.baseRevision });
+}
+
+/** The canonical digest payload a project-capabilities grant's request id is bound by. */
+export function projectCapabilitiesDigestPayload(input: {
+  readonly projectId: string;
+  readonly proposalDigest: string;
+  readonly createdAtIso: string;
+}): string {
+  return JSON.stringify({
+    scope: PROJECT_CAPABILITIES_ACTION_SCOPE,
+    projectId: input.projectId,
+    proposalDigest: input.proposalDigest,
+    createdAtIso: input.createdAtIso,
+  });
+}
+
+/**
+ * Reads a capability map once, descriptor-safe: own enumerable data
+ * properties only, boolean or string values, no prototype-polluting key. The
+ * result is a frozen null-prototype copy, so the same snapshot can feed the
+ * digest and the persisted write. Returns null for anything else.
+ */
+export function snapshotRunnerCapabilities(
+  value: unknown,
+): Readonly<Record<string, boolean | string>> | null {
+  let read: Record<string, unknown> | null;
+  try {
+    read = readPlainObjectLoose(value);
+  } catch {
+    return null;
+  }
+  if (read === null) {
+    return null;
+  }
+  const out: Record<string, boolean | string> = Object.create(null) as Record<string, boolean | string>;
+  for (const key of Object.keys(read)) {
+    const entry = read[key];
+    // An accessor reads as `undefined` here (no getter ever runs) and is refused with the rest.
+    if (
+      key === '__proto__' ||
+      key === 'constructor' ||
+      key === 'prototype' ||
+      (typeof entry !== 'boolean' && typeof entry !== 'string')
+    ) {
+      return null;
+    }
+    out[key] = entry;
+  }
+  return Object.freeze(out);
 }
 
 const SHADOW_IMPORT_FORBIDDEN_KEYS = ['__proto__', 'constructor', 'prototype'] as const;

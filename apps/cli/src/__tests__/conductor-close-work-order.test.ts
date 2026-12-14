@@ -7,9 +7,10 @@ import { describe, expect, it } from 'vitest';
 
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import { conductorCommand, type ConductorCliOptions } from '../conductor.js';
-import { recordGracefulStop } from '../conductor-close-work-order.js';
+import { recordCloseAudit, recordGracefulStop } from '../conductor-close-work-order.js';
 import { runCli } from '../index.js';
 import type { CliIo } from '../index.js';
+import { seedProfile } from './capability-grant-fixture.js';
 
 const NOW = '2026-12-12T10:00:00.000Z';
 const SHA = 'c'.repeat(40);
@@ -89,6 +90,35 @@ describe('conductor close-work-order', () => {
     expect(typeof seen.guards?.leaseGuard).toBe('function');
   });
 
+  it('passes --bind-external through, wires the audit recorder and writes a synced line', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fleet-close-audit-'));
+    const { runtime, seen } = fakeRuntime({ outcome: 'closed', workOrderId: 'wo-1', state: 'merged', revision: 2 }, 'stop-recorded');
+    const argv = [...GOOD.slice(0, -1), '--bind-external', '--yes'];
+    const result = await run(argv, runtime, { stateDir: dir, now: () => NOW } as ConductorCliOptions);
+    expect(result.code).toBe(0);
+    expect(seen.request).toEqual({ workOrderId: 'wo-1', state: 'merged', nowIso: NOW, pullRequestNumber: 1753, mergeCommitSha: SHA, bindExternal: true });
+    const record = seen.guards?.recordCloseAudit as (e: unknown) => Promise<boolean>;
+    expect(await record({ phase: 'intent', workOrderId: 'wo-1', pullRequestNumber: 1753, mergeCommitSha: SHA, binding: 'external' })).toBe(true);
+    const lines = readFileSync(join(dir, 'work-order-close-audit.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    expect(lines).toEqual([{ phase: 'intent', workOrderId: 'wo-1', pullRequestNumber: 1753, mergeCommitSha: SHA, binding: 'external', atIso: NOW }]);
+    // An unwritable state directory reports false, never throws.
+    expect(await (seen.guards?.recordCloseAudit as (e: unknown) => Promise<boolean>)({})).toBe(true);
+    expect(await recordCloseAudit(join(dir, 'missing', 'x'), NOW)({} as never)).toBe(false);
+  });
+
+  it('is a usage error for a repeated --bind-external', async () => {
+    const { runtime, seen } = fakeRuntime({ outcome: 'closed' }, 'stop-recorded');
+    expect((await run([...GOOD, '--bind-external', '--bind-external'], runtime, options)).code).toBe(2);
+    expect(seen.request).toBeUndefined();
+  });
+
+  it('exits 1 for closed-late-run and for closed with an audit gap', async () => {
+    const late = fakeRuntime({ outcome: 'closed-late-run', workOrderId: 'wo-1' }, 'stop-recorded');
+    expect((await run([...GOOD, '--bind-external'], late.runtime, options)).code).toBe(1);
+    const gap = fakeRuntime({ outcome: 'closed', workOrderId: 'wo-1', auditGap: true }, 'stop-recorded');
+    expect((await run([...GOOD, '--bind-external'], gap.runtime, options)).code).toBe(1);
+  });
+
   it('exits 1 when the use case refuses or leaves a stop unrecorded', async () => {
     const refused = fakeRuntime({ outcome: 'refused', workOrderId: 'wo-1', reason: 'driver-lease-live' }, 'refused');
     expect((await run(GOOD, refused.runtime, options)).code).toBe(1);
@@ -109,16 +139,11 @@ describe('conductor close-work-order', () => {
     const runtime = createFleetCliRuntime({ stateDir });
     const io: CliIo = { stdout: () => undefined, stderr: () => undefined };
     const cliRun = async (argv: string[]) => runCli(argv, io, runtime);
-    expect(
-      await cliRun([
-        'coordination', 'register-profile', '--json',
-        JSON.stringify({
+    expect((await seedProfile(runtime, {
           projectId: 'example-project', displayName: 'Example Project', repository: 'https://example.com/example.git',
           designatedDispatcherHost: 'host-example', policyRevision: 'pol-1', maxConcurrentLanes: 2,
           runnerCapabilities: { 'scoped-worktree': true, networkEgressRestricted: true },
-        }),
-      ]),
-    ).toBe(0);
+        })).outcome).toBe('registered');
     expect(
       await cliRun([
         'work-order', 'register', '--work-order-id', 'wo-1', '--project-id', 'example-project', '--task-id', 'task-1',

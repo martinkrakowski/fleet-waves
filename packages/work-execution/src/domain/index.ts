@@ -91,6 +91,7 @@ export * from "./park-release.js";
 export * from "./phantom-run-guard.js";
 export * from "./plain-record-reads.js";
 export * from "./plan-backlog.js";
+export * from "./project-host-scope.js";
 export * from "./pull-request-tier-label.js";
 export * from "./reaper-findings.js";
 export * from "./receipt-carry.js";

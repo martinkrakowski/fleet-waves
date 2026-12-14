@@ -205,6 +205,7 @@ export const HOST_RUNNER_KEYS: readonly string[] = freezeKeys<OpencodeHostRunner
   'optional',
   'rank',
   'availability',
+  'projects',
 ]);
 
 /** The agy-only runner fields; unknown keys on an opencode runner (D7). */

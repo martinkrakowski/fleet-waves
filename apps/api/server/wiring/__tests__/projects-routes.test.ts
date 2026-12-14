@@ -6,9 +6,10 @@
 // name checks are exercised.
 import "./nitro-globals.js";
 
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -27,14 +28,31 @@ import {
   vi,
 } from "vitest";
 
+import {
+  PROJECT_CAPABILITIES_ACTION_SCOPE,
+  PROJECT_CAPABILITIES_CREATE_MARKER,
+  PROJECT_CAPABILITIES_DIGEST_PREFIX,
+  canonicalDecisionBytes,
+  projectCapabilitiesDigestPayload,
+  projectCapabilitiesProposalPayload,
+} from "@fleet/operator-coordination";
+
+import { getOperatorComposition } from "../operator/composition.js";
 import securityMiddleware from "../../middleware/security.js";
 import { setActiveApiToken } from "../token.js";
 import { configureFleetApiRuntime } from "../runtime.js";
 
 const VALID_TOKEN = "a".repeat(32);
 
+const OWNER_KEYS = generateKeyPairSync("ed25519");
+const OWNER_PUBLIC_KEY = OWNER_KEYS.publicKey
+  .export({ format: "der", type: "spki" })
+  .subarray(12)
+  .toString("base64");
+
 function v2Installation() {
   return {
+    owner: { publicKey: OWNER_PUBLIC_KEY },
     schemaVersion: 2 as const,
     hosts: {
       orch: {
@@ -64,7 +82,7 @@ function registerBody(
     designatedDispatcherHost: "orch",
     policyRevision: "policy-1",
     maxConcurrentLanes: 2,
-    runnerCapabilities: { networkEgressRestricted: true },
+    runnerCapabilities: {},
     ...overrides,
   };
 }
@@ -147,6 +165,109 @@ describe("project routes", () => {
     });
     return { status: res.status, body: (await res.json()) as EnvelopeResponse };
   }
+
+  const sha256 = (payload: string): string => createHash("sha256").update(payload).digest("hex");
+
+  /** The owner flow: record the scoped decision, then write the owner's signed answer. */
+  async function grantCapabilities(
+    projectId: string,
+    capabilities: Record<string, boolean | string>,
+    baseRevision: number | typeof PROJECT_CAPABILITIES_CREATE_MARKER,
+  ): Promise<string> {
+    const createdAtIso = new Date().toISOString();
+    const proposalDigest = sha256(projectCapabilitiesProposalPayload({ capabilities, baseRevision }));
+    const requestId = `${PROJECT_CAPABILITIES_DIGEST_PREFIX}${sha256(
+      projectCapabilitiesDigestPayload({ projectId, proposalDigest, createdAtIso }),
+    )}`;
+    const requested = await getOperatorComposition().requestScopedDecision.execute({
+      requestId,
+      projectId,
+      kind: "action-decision",
+      actionScope: PROJECT_CAPABILITIES_ACTION_SCOPE,
+      expectedHeadSha: null,
+      proposalDigest,
+      policyRevision: "policy-1",
+      nowIso: createdAtIso,
+    } as never);
+    expect(requested.outcome).toBe("requested");
+    const fields = {
+      requestId,
+      projectId,
+      actionScope: PROJECT_CAPABILITIES_ACTION_SCOPE,
+      expectedHeadSha: null,
+      decisionRevision: "dec-capabilities-r1",
+      grantId: `grant-${requestId}`,
+      state: "approved" as const,
+    };
+    const signature = sign(null, canonicalDecisionBytes(fields), OWNER_KEYS.privateKey).toString("base64");
+    mkdirSync(join(tempDir, "decisions"), { recursive: true });
+    writeFileSync(
+      join(tempDir, "decisions", `${requestId}.json`),
+      `${JSON.stringify({ ...fields, signature }, null, 2)}\n`,
+    );
+    return fields.grantId;
+  }
+
+  async function patchProject(body: Record<string, unknown>): Promise<{ status: number; body: EnvelopeResponse }> {
+    const res = await fetch(`${baseUrl}/v1/projects/proj-a`, {
+      method: "PATCH",
+      headers: { ...authHeaders(), "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, body: (await res.json()) as EnvelopeResponse };
+  }
+
+  const CAPS = { shellTestRunner: true };
+
+  it("refuses POST with runnerCapabilities and no grant, then registers under a grant bound to that map", async () => {
+    const refused = await registerProject(registerBody("proj-a", { runnerCapabilities: CAPS }));
+    expect(refused.status).toBe(422);
+    expect(refused.body.result?.reason ?? JSON.stringify(refused.body)).toContain("owner grant");
+    expect((await fetch(`${baseUrl}/v1/projects/proj-a`, { headers: authHeaders() })).status).not.toBe(200);
+
+    const grantId = await grantCapabilities("proj-a", { shellTestRunner: false }, PROJECT_CAPABILITIES_CREATE_MARKER);
+    const wrongMap = await registerProject(
+      registerBody("proj-a", { runnerCapabilities: CAPS, capabilityGrantId: grantId }),
+    );
+    expect(wrongMap.status).toBe(422);
+
+    const goodGrant = await grantCapabilities("proj-a", CAPS, PROJECT_CAPABILITIES_CREATE_MARKER);
+    const registered = await registerProject(
+      registerBody("proj-a", { runnerCapabilities: CAPS, capabilityGrantId: goodGrant }),
+    );
+    expect(registered.status).toBe(200);
+    expect(registered.body.result!.profile!.runnerCapabilities).toEqual(CAPS);
+  });
+
+  it("refuses PATCH of runnerCapabilities without a grant, applies it under a grant, and refuses the replay", async () => {
+    await registerProject(registerBody());
+    const refused = await patchProject({ expectedRevision: 0, changes: { runnerCapabilities: CAPS } });
+    expect(refused.status).toBe(422);
+
+    const grantId = await grantCapabilities("proj-a", CAPS, 0);
+    const applied = await patchProject({
+      expectedRevision: 0,
+      changes: { runnerCapabilities: CAPS },
+      capabilityGrantId: grantId,
+    });
+    expect(applied.status).toBe(200);
+    expect(applied.body.result!.profile!.revision).toBe(1);
+
+    const replay = await patchProject({
+      expectedRevision: 1,
+      changes: { runnerCapabilities: { shellTestRunner: false } },
+      capabilityGrantId: grantId,
+    });
+    expect(replay.status).toBe(422);
+  });
+
+  it("keeps every other PATCH field free of a grant and leaves reads unchanged", async () => {
+    await registerProject(registerBody());
+    const edited = await patchProject({ expectedRevision: 0, changes: { displayName: "Renamed" } });
+    expect(edited.status).toBe(200);
+    const read = await fetch(`${baseUrl}/v1/projects/proj-a`, { headers: authHeaders() });
+    expect(read.status).toBe(200);
+  });
 
   it("refuses a GET without a bearer token with 401", async () => {
     const res = await fetch(`${baseUrl}/v1/projects/proj-a`);

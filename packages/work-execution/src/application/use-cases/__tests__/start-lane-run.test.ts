@@ -18,6 +18,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { AttemptRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import { CI_PARITY_GATE_ARGV } from '../../../domain/ci-gate-parity.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import { laneRunJournalState } from '../../../domain/lane-run-journal.js';
 import type { PrepareBriefPackagePort, PrepareBriefPackageRequest } from '../../ports/in/PrepareBriefPackagePort.in-port.js';
 import type {
   PrepareLaneWorktreeRequest,
@@ -150,6 +151,14 @@ interface HarnessOptions {
   readonly profileRepository?: string;
   /** The conductor's halt port; defaults to a fresh in-memory ConductorHaltAdapter. */
   readonly halt?: ConductorHaltPort;
+  /** A close of the work order landing right after the run record is written. */
+  readonly closeOrderAfterRunCreate?: boolean;
+  /** The run store saves the record but answers a refusal, as after a crash between write and answer. */
+  readonly createRefusesAfterSaving?: boolean;
+  /** The run journal offers no append, so the run cannot be marked stopped. */
+  readonly withoutRunStop?: boolean;
+  /** The cancel of the prepared attempt answers a refusal, as when a concurrent transition moved it. */
+  readonly cancelRefuses?: boolean;
 }
 
 function makeHarness(options: HarnessOptions = {}) {
@@ -201,15 +210,26 @@ function makeHarness(options: HarnessOptions = {}) {
         failCreateRunOnce = false;
         throw new Error('example run create failure');
       }
-      return runRepoStore.create(record);
+      const saved = await runRepoStore.create(record);
+      if (options.closeOrderAfterRunCreate === true) {
+        const current = workOrders.get(record.workOrderId);
+        if (current !== undefined) workOrders.set(current.id, { ...current, state: 'merged' });
+      }
+      return options.createRefusesAfterSaving === true ? { outcome: 'refused' as const, reason: 'run-exists' as const } : saved;
     },
     acquireLease: (runId: string, request: Parameters<LaneRunRepositoryAdapter['acquireLease']>[1]) =>
       runRepoStore.acquireLease(runId, request),
   };
 
   const capacityCalls: LaneRunFirstReservationRequest[] = [];
+  const hostServesCalls: Array<{ hostName: string; project: { projectId: string; platform: boolean; cloneHosts: readonly string[] } }> = [];
+  let hostServesAnswer: { serves: true } | { serves: false; detail: string } = { serves: true };
   let capacityAnswer: LaneRunFirstReservationResult | null = null;
   const capacity: LaneRunStartCapacityPort = {
+    hostServesProject(hostName, project) {
+      hostServesCalls.push({ hostName, project });
+      return hostServesAnswer;
+    },
     async reserveFirst(request) {
       capacityCalls.push(request);
       const answer =
@@ -299,7 +319,11 @@ function makeHarness(options: HarnessOptions = {}) {
     },
   };
 
-  const cancelPreparedAttempt = new CancelPreparedAttemptUseCase({ attemptRepo, journal: executionJournal });
+  const realCancel = new CancelPreparedAttemptUseCase({ attemptRepo, journal: executionJournal });
+  const cancelPreparedAttempt: CancelPreparedAttemptUseCase | Pick<CancelPreparedAttemptUseCase, 'cancelPreparedAttempt'> =
+    options.cancelRefuses === true
+      ? { cancelPreparedAttempt: async () => ({ outcome: 'refused' as const, reason: 'not-prepared' as never }) }
+      : realCancel;
 
   const halt = options.halt ?? new ConductorHaltAdapter();
 
@@ -313,7 +337,8 @@ function makeHarness(options: HarnessOptions = {}) {
     prepareBrief,
     attemptRepo,
     runRepo,
-    runJournal,
+    runJournal: options.withoutRunStop === true ? { listForRun: (id: string) => runJournal.listForRun(id), listForRuns: (ids: readonly string[]) => runJournal.listForRuns!(ids) } : runJournal,
+    newEntryId: () => '01JB0000000000000000000099',
     cancelPreparedAttempt,
     computeDigest: (content) => DIGEST.slice(0, 8) + String(content.length).padStart(56, '0'),
     isProxy: types.isProxy,
@@ -328,6 +353,10 @@ function makeHarness(options: HarnessOptions = {}) {
     runRepo,
     runJournal,
     capacityCalls,
+    hostServesCalls,
+    setHostServesAnswer: (answer: { serves: true } | { serves: false; detail: string }) => {
+      hostServesAnswer = answer;
+    },
     setCapacityAnswer: (answer: LaneRunFirstReservationResult | null) => {
       capacityAnswer = answer;
     },
@@ -470,6 +499,7 @@ describe('StartLaneRunUseCase', () => {
       attemptId: ATTEMPT_ID,
       workOrderId: 'wo-example-1',
       seatTool: 'opencode',
+      project: { projectId: 'project-example-1', platform: false, cloneHosts: [HOST_NAME] },
       nowIso: NOW,
     });
     expect(harness.worktreeCalls).toHaveLength(1);
@@ -541,6 +571,47 @@ describe('StartLaneRunUseCase', () => {
     // The run record names the worktree branch start gave the workspace (KF-5a).
     expect(run?.branchName).toBe(`fleet/${RUN_ID}`);
     expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(true);
+  });
+
+  it('gives the start up when the work order was closed while the run record was being written', async () => {
+    const harness = makeHarness({ closeOrderAfterRunCreate: true });
+    expect(await harness.useCase.startLaneRun(requestFixture())).toEqual({
+      outcome: 'refused',
+      reason: 'work-order-not-open',
+    });
+    // The slot is released, the attempt is cancelled, and the run reads stopped, so nothing dispatches it.
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
+    expect((await harness.attemptRepoStore.findAttemptById(ATTEMPT_ID))?.state).not.toBe('intent-recorded');
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(laneRunJournalState(entries, RUN_ID)).toBe('stopped');
+  });
+
+  it('fails closed when the cancel is refused: slot still held, run not stopped, start recorded incomplete', async () => {
+    const harness = makeHarness({ closeOrderAfterRunCreate: true, cancelRefuses: true });
+    expect(await harness.useCase.startLaneRun(requestFixture())).toMatchObject({
+      outcome: 'incomplete', runId: RUN_ID, attemptId: ATTEMPT_ID, step: 'run',
+    });
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(true);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries.some((entry) => entry.kind === 'conduct' && entry.state === 'stopped')).toBe(false);
+    expect(laneRunJournalState(entries, RUN_ID)).not.toBe('stopped');
+  });
+
+  it('records the start incomplete, naming the run, when the run cannot be marked stopped', async () => {
+    const harness = makeHarness({ closeOrderAfterRunCreate: true, withoutRunStop: true });
+    expect(await harness.useCase.startLaneRun(requestFixture())).toMatchObject({
+      outcome: 'incomplete', runId: RUN_ID, step: 'run',
+    });
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
+  });
+
+  it('gives the start up on the path where the run record already exists too', async () => {
+    const harness = makeHarness({ closeOrderAfterRunCreate: true, createRefusesAfterSaving: true });
+    expect(await harness.useCase.startLaneRun(requestFixture())).toEqual({
+      outcome: 'refused',
+      reason: 'work-order-not-open',
+    });
+    expect(laneRunJournalState(await harness.runJournal.listForRun(RUN_ID), RUN_ID)).toBe('stopped');
   });
 
   it('test 2: every step-0 refusal writes nothing and calls no fake', async () => {
@@ -732,6 +803,54 @@ describe('StartLaneRunUseCase', () => {
     expect(harness.capacityCalls).toHaveLength(1);
     expect(harness.worktreeCalls).toHaveLength(0);
     expect(harness.briefCalls).toHaveLength(0);
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
+  });
+
+  it('CB2b test 1: a held reservation on a host that does not serve the project is released and refused no-project-host', async () => {
+    const harness = makeHarness();
+    await harness.executionJournal.saveCapacityReservation({
+      id: 'res-example-pre-upgrade',
+      attemptId: ATTEMPT_ID,
+      hostId: HOST_NAME,
+      slotIndex: 0,
+      held: true,
+      seatTool: 'opencode',
+      hostName: HOST_NAME,
+      hostKind: 'opencode',
+      transport: 'local',
+      sshAlias: null,
+      port: 41001,
+      worktreePath: WORKTREE_PATH,
+      reservedAtIso: NOW,
+      releasedAtIso: null,
+    });
+    harness.setHostServesAnswer({ serves: false, detail: 'no lane-runner host serves project' });
+    const result = await harness.useCase.startLaneRun(requestFixture());
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: 'no-project-host',
+      detail: 'no lane-runner host serves project',
+    });
+    expect(harness.hostServesCalls[0]).toMatchObject({
+      hostName: HOST_NAME,
+      project: { projectId: 'project-example-1', platform: false, cloneHosts: [HOST_NAME] },
+    });
+    expect(harness.capacityCalls).toHaveLength(0);
+    expect(harness.worktreeCalls).toHaveLength(0);
+    expect(harness.briefCalls).toHaveLength(0);
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
+  });
+
+  it('CB2b test 2: a no-project-host refusal from the reserve carries its detail and writes nothing', async () => {
+    const harness = makeHarness();
+    harness.setCapacityAnswer({ outcome: 'refused', reason: 'no-project-host', detail: 'hosts.<name>.runner.projects example' });
+    const result = await harness.useCase.startLaneRun(requestFixture());
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: 'no-project-host',
+      detail: 'hosts.<name>.runner.projects example',
+    });
+    expect(harness.worktreeCalls).toHaveLength(0);
     expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
   });
 
