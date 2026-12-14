@@ -208,6 +208,7 @@ import {
   type CutoverJournalPort,
   type DetachedGateJobsOptions,
   type HeldWorkOrderRepositoryAdapter,
+  type LaneUsageLogFileAdapter,
 } from '@fleet/work-execution';
 import { readCurrentReleaseSha } from './shadow-release-sha.js';
 
@@ -1134,6 +1135,8 @@ export interface FleetCliRuntime {
     readonly workOrderRepository: WorkOrderRepositoryAdapter;
     readonly attemptRepository: AttemptRepositoryAdapter;
     readonly executionJournal: ExecutionJournalAdapter;
+    /** P0-5B: the read-only lane usage telemetry log behind the cost report. */
+    readonly laneUsageLog: LaneUsageLogFileAdapter;
     readonly mergeRecordRepository: MergeRecordRepositoryAdapter;
     readonly workspace: WorkspaceAdapter;
     /** PF2: the batched worktree existence probe the conductor pass's phantom-run guard uses. */

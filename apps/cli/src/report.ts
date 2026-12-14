@@ -8,8 +8,19 @@
  * 1 with `outcome: "refused"`.
  */
 
-import { parseLaneRunKey } from '@fleet/work-execution';
-import type { LaneRunJournalEntryRecord } from '@fleet/work-execution';
+import { types } from 'node:util';
+
+import {
+  buildLaneUsageCostReport,
+  isZonedIsoDateTime,
+  parseLaneRunKey,
+} from '@fleet/work-execution';
+import type {
+  LaneRunJournalEntryRecord,
+  LaneRunRecord,
+  LaneUsageCostReportRunMeta,
+  LaneUsageLogRow,
+} from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from './composition.js';
 import type { CliIo } from './index.js';
@@ -20,13 +31,20 @@ export interface ReportCliOptions {
 }
 
 export const REPORT_HELP = `Usage: fleet-v2 report weekly
+       fleet-v2 report lane-usage [--since <ISO>] [--until <ISO>] [--infra-usd-per-hour <n>] [--infra-rate-source <label>] [--infra-usd-measured <n>] [--infra-minutes <n>]
 
 Weekly run-journal service report (read-only): reads the lane runs, the keyed
 run journal and conductor park notices of the selected state directory and
 prints one JSON document with the admission-wait and park-to-notify p95
 latencies of the trailing 7 days. It writes nothing.
 
-Exit codes: 0 completed, 1 a source could not be read (refused), 2 usage error.`;
+Lane usage cost report (read-only): reads the lane usage log, the lane runs
+and the keyed run journal, filters usage rows to the window (default: the
+trailing 7 days) and prints one JSON document with per-lane and report-level
+infrastructure cost estimates, measured-infrastructure comparisons, merged-lane
+percentiles and a seat breakdown. It writes nothing.
+
+Exit codes: 0 completed, 1 a source could not be read or the report was refused, 2 usage error.`;
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -279,6 +297,211 @@ async function weeklyCommand(
   return output.outcome === 'completed' ? 0 : 1;
 }
 
+interface LaneUsageFlags {
+  readonly windowStartIso: string;
+  readonly windowEndIso: string;
+  readonly generatedAtIso: string;
+  readonly infraUsdPerHourEstimate: number | null;
+  readonly infraRateSource: string | null;
+  readonly infraUsdMeasured: number | null;
+  readonly infraMinutes: number | null;
+}
+
+type ParseLaneUsageFlagsResult =
+  | { readonly ok: true; readonly flags: LaneUsageFlags }
+  | { readonly ok: false; readonly message: string };
+
+const LANE_USAGE_FLAG_NAMES = new Set([
+  '--since', '--until', '--infra-usd-per-hour', '--infra-rate-source',
+  '--infra-usd-measured', '--infra-minutes',
+]);
+
+/** A strict non-negative finite number, or `undefined` for a malformed value. */
+function laneUsageNumber(raw: string): number | undefined {
+  if (raw.trim().length === 0) {
+    return undefined;
+  }
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0 || Object.is(value, -0)) {
+    return undefined;
+  }
+  return value;
+}
+
+/**
+ * Strict flag parse: unknown, repeated or valueless flags, non-zoned or
+ * inverted windows, malformed numbers, and a rate source without a rate all
+ * refuse before any store is read. The window defaults to the trailing 7 days.
+ */
+function parseLaneUsageFlags(argv: readonly string[], now: Date): ParseLaneUsageFlagsResult {
+  const values = new Map<string, string>();
+  for (let index = 0; index < argv.length; index += 1) {
+    const flag = argv[index]!;
+    if (!LANE_USAGE_FLAG_NAMES.has(flag)) {
+      return { ok: false, message: `Unknown lane-usage option: ${flag}` };
+    }
+    if (values.has(flag)) {
+      return { ok: false, message: `Repeated lane-usage option: ${flag}` };
+    }
+    const raw = argv[index + 1];
+    if (raw === undefined || LANE_USAGE_FLAG_NAMES.has(raw) || raw.startsWith('--')) {
+      return { ok: false, message: `Missing value for ${flag}` };
+    }
+    values.set(flag, raw);
+    index += 1;
+  }
+
+  const windowEndIso = values.get('--until') ?? now.toISOString();
+  const windowStartIso = values.get('--since') ?? new Date(now.getTime() - WEEK_MS).toISOString();
+  if (!isZonedIsoDateTime(windowStartIso) || !isZonedIsoDateTime(windowEndIso)) {
+    return { ok: false, message: 'Invalid lane-usage window timestamp (expected a zoned ISO instant)' };
+  }
+  if (Date.parse(windowStartIso) > Date.parse(windowEndIso)) {
+    return { ok: false, message: 'Inverted lane-usage window (--since is after --until)' };
+  }
+
+  const numericFlags: readonly (readonly [string, keyof LaneUsageFlags])[] = [
+    ['--infra-usd-per-hour', 'infraUsdPerHourEstimate'],
+    ['--infra-usd-measured', 'infraUsdMeasured'],
+    ['--infra-minutes', 'infraMinutes'],
+  ];
+  const numbers: Record<string, number | null> = {
+    infraUsdPerHourEstimate: null,
+    infraUsdMeasured: null,
+    infraMinutes: null,
+  };
+  for (const [flag, key] of numericFlags) {
+    const raw = values.get(flag);
+    if (raw === undefined) {
+      continue;
+    }
+    const parsed = laneUsageNumber(raw);
+    if (parsed === undefined) {
+      return { ok: false, message: `Invalid non-negative number for ${flag}` };
+    }
+    numbers[key] = parsed;
+  }
+
+  const infraRateSource = values.get('--infra-rate-source') ?? null;
+  if (infraRateSource !== null && numbers.infraUsdPerHourEstimate === null) {
+    return { ok: false, message: '--infra-rate-source requires --infra-usd-per-hour' };
+  }
+  return {
+    ok: true,
+    flags: {
+      windowStartIso,
+      windowEndIso,
+      generatedAtIso: now.toISOString(),
+      infraUsdPerHourEstimate: numbers.infraUsdPerHourEstimate,
+      infraRateSource,
+      infraUsdMeasured: numbers.infraUsdMeasured,
+      infraMinutes: numbers.infraMinutes,
+    },
+  };
+}
+
+/** The last conduct entry by recorded time gives the run's reported final state. */
+function runMetaFromRuns(
+  runs: readonly LaneRunRecord[],
+  entriesByRun: ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]>,
+): LaneUsageCostReportRunMeta[] {
+  return runs.map((run) => {
+    let lastConduct: LaneRunJournalEntryRecord | null = null;
+    for (const entry of entriesByRun.get(run.runId) ?? []) {
+      if (entry.kind !== 'conduct') {
+        continue;
+      }
+      if (
+        lastConduct === null ||
+        Date.parse(entry.recordedAtIso) >= Date.parse(lastConduct.recordedAtIso)
+      ) {
+        lastConduct = entry;
+      }
+    }
+    const state = lastConduct === null ? null : lastConduct.state;
+    const finalState = state === 'merged' || state === 'stopped'
+      ? state
+      : state === null
+        ? 'unknown'
+        : 'active';
+    return {
+      runId: run.runId,
+      tier: run.tier as 1 | 2,
+      finalState,
+      fixRounds: run.round,
+      parkCount: run.parkCount,
+    };
+  });
+}
+
+/** `fleet-v2 report lane-usage`: read all three stores (fail closed) and print one JSON document. */
+async function laneUsageCommand(
+  argv: readonly string[],
+  io: CliIo,
+  runtime: FleetCliRuntime,
+  options: ReportCliOptions,
+): Promise<number> {
+  const parsed = parseLaneUsageFlags(argv, options.now?.() ?? new Date());
+  if (!parsed.ok) {
+    io.stderr(`${parsed.message}\n`);
+    return 2;
+  }
+  const flags = parsed.flags;
+  const sources = { laneUsageLog: 'not-read', laneRuns: 'not-read', runJournal: 'not-read' };
+
+  let rows: readonly LaneUsageLogRow[] | null = null;
+  try {
+    const read = await runtime.execution.laneUsageLog.read();
+    if (read.outcome === 'read') {
+      rows = read.rows;
+      sources.laneUsageLog = 'read';
+    }
+  } catch {
+    // An unreadable store is never reported as an empty store.
+  }
+
+  let runs: readonly LaneRunRecord[] | null = null;
+  try {
+    runs = await runtime.conductor.laneRunRepository.list();
+    sources.laneRuns = 'read';
+  } catch {
+    // Fail closed below.
+  }
+
+  let entriesByRun: ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]> | null = null;
+  try {
+    if (runs !== null) {
+      entriesByRun = await runtime.conductor.laneRunJournal.listForRuns(runs.map((run) => run.runId));
+      sources.runJournal = 'read';
+    }
+  } catch {
+    // Fail closed below.
+  }
+
+  if (rows === null || runs === null || entriesByRun === null) {
+    io.stdout(`${JSON.stringify({ outcome: 'refused', reason: 'stores-unreadable', sources })}\n`);
+    return 1;
+  }
+
+  const result = buildLaneUsageCostReport({
+    rows,
+    runMeta: runMetaFromRuns(runs, entriesByRun),
+    windowStartIso: flags.windowStartIso,
+    windowEndIso: flags.windowEndIso,
+    generatedAtIso: flags.generatedAtIso,
+    infraUsdPerHourEstimate: flags.infraUsdPerHourEstimate,
+    infraRateSource: flags.infraRateSource,
+    infraUsdMeasured: flags.infraUsdMeasured,
+    infraMinutes: flags.infraMinutes,
+  }, types.isProxy);
+  if (!result.ok) {
+    io.stdout(`${JSON.stringify({ outcome: 'refused', reason: result.reason, sources })}\n`);
+    return 1;
+  }
+  io.stdout(`${JSON.stringify({ outcome: 'completed', ...result.report, sources })}\n`);
+  return 0;
+}
+
 /** `fleet-v2 report <subcommand>` dispatch. */
 export async function reportCommand(
   argv: readonly string[],
@@ -299,6 +522,9 @@ export async function reportCommand(
   }
   if (subcommand === 'weekly') {
     return await weeklyCommand(argv.slice(1), io, runtime, options);
+  }
+  if (subcommand === 'lane-usage') {
+    return await laneUsageCommand(argv.slice(1), io, runtime, options);
   }
   io.stderr(`Unknown report subcommand\n`);
   return 2;
