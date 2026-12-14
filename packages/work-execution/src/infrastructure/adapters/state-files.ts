@@ -12,6 +12,9 @@ import {
   describeRecordListStore,
   describeSingleRecordStore,
   describeVersionedRecordListStore,
+  restoreRecordListStore,
+  StateFileUnknownVersionError,
+  StateFileUnreadableReadOnlyError,
   UNKNOWN_SCHEMA_VERSION_REASON,
   type RestoreStateFileOutcome,
   type SingleRecordInspection,
@@ -54,7 +57,8 @@ import {
 } from './ExecutionJournalAdapter.adapter.js';
 import { parseWorkOrderStateRecord } from './WorkOrderRepositoryAdapter.adapter.js';
 import { parseVersionedLaneRunStateRecord } from './LaneRunRepositoryAdapter.adapter.js';
-import { parseVersionedLaneRunJournalStateRecord } from './LaneRunJournalAdapter.adapter.js';
+import { LaneRunJournalAdapter, parseVersionedLaneRunJournalStateRecord } from './LaneRunJournalAdapter.adapter.js';
+import { runJournalTailPath } from './run-journal-tail.js';
 import { parseVersionedLanePlanStateRecord } from './LanePlanRepositoryAdapter.adapter.js';
 import { parseVersionedSeatTicketStateRecord } from './SeatTicketRepositoryAdapter.adapter.js';
 import {
@@ -256,6 +260,46 @@ async function inspectSegmentedJournal(journalDir: string, manifest: JournalMani
   };
 }
 
+const RUN_JOURNAL_TAIL_RESTORE_REFUSAL =
+  'run-journal.json has a pending tail; run state compact-run-journal first, then restore';
+
+/**
+ * The `run-journal.json` descriptor: the snapshot, plus its pending tail. A tail must relate to the snapshot
+ * (the reader's own rule); `restore` refuses while one exists, because a restored snapshot would orphan it.
+ */
+function describeRunJournalStore(): StateFileDescriptor {
+  const base = describeVersionedRecordListStore('run-journal.json', parseVersionedLaneRunJournalStateRecord);
+  const hasTail = async (stateDir: string): Promise<boolean> =>
+    await fs.lstat(runJournalTailPath(join(stateDir, 'run-journal.json'))).then(
+      () => true,
+      () => false,
+    );
+  return {
+    ...base,
+    check: async (stateDir: string): Promise<StateFileCheck> => {
+      const snapshot = await base.check(stateDir);
+      if (snapshot.result.status !== 'ok' || !(await hasTail(stateDir))) {
+        return snapshot;
+      }
+      try {
+        await new LaneRunJournalAdapter({ stateDir, readOnly: true, readCache: false }).listAll();
+        return snapshot;
+      } catch (error: unknown) {
+        if (error instanceof StateFileUnknownVersionError) {
+          return { ...snapshot, result: { status: 'unknown-version', detail: error.detail, recordIndex: error.recordIndex } };
+        }
+        const detail = error instanceof StateFileUnreadableReadOnlyError ? error.detail : 'the tail could not be read';
+        return { ...snapshot, result: { status: 'unreadable', detail: `pending tail: ${detail}`, recordIndex: null } };
+      }
+    },
+    // The no-tail check runs inside the lock restore holds, so no append can create a tail between them.
+    restore: async (request): Promise<RestoreStateFileOutcome> =>
+      restoreRecordListStore('run-journal.json', base.inspect, request, 'run-journal.json', async () =>
+        (await hasTail(request.stateDir)) ? RUN_JOURNAL_TAIL_RESTORE_REFUSAL : null,
+      ),
+  };
+}
+
 /**
  * The `journal.json` descriptor: the legacy record list, plus the segmented layout. Segmented and
  * conflicting journals never report `ok` as a legacy array, and `restore` and `compact` refuse them.
@@ -369,7 +413,7 @@ export const WORK_EXECUTION_STATE_FILES: readonly StateFileDescriptor[] = [
   describeVersionedRecordListStore('lane-runs.json', parseVersionedLaneRunStateRecord),
   describeRecordListStore('conductor-driver-lease.json', parseConductorDriverLeaseStateRecord),
   describeRecordListStore('conductor-halt.json', parseConductorHaltStateRecord),
-  describeVersionedRecordListStore('run-journal.json', parseVersionedLaneRunJournalStateRecord),
+  describeRunJournalStore(),
   describeVersionedRecordListStore('lane-plans.json', parseVersionedLanePlanStateRecord),
   describeRecordListStore('telemetry-dispositions.json', parseTelemetryDispositionStateRecord),
   describeVersionedRecordListStore('conductor-passes.json', parseVersionedConductorPassTraceStateRecord),

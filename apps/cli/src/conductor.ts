@@ -2486,6 +2486,9 @@ const DRY_RUN_STORE_FILES = [
   'journal.json',
   'reservations.json',
   'lane-runs.json',
+  // The pending tail is copied BEFORE the snapshot it extends: a reader that finds a compaction landed in
+  // between sees a tail the snapshot already holds, never a snapshot missing the tail's entries.
+  'run-journal.json.tail',
   'run-journal.json',
   'conductor-driver-lease.json',
   'conductor-halt.json',
