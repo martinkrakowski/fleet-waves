@@ -1193,10 +1193,10 @@ describe('AdvanceLaneRunUseCase merge-enqueue (KS7b)', () => {
     expect(harness.enqueueRequests).toEqual([]);
   });
 
-  it('under a halt nothing is enqueued and a pending hand-off parks halted', async () => {
+  it('under a halt nothing is enqueued and a pending hand-off waits halted', async () => {
     const harness = await queueHarness();
     await advance(harness);
-    expect(await advance(harness, { halted: true })).toMatchObject({ outcome: 'parked', reason: 'halted' });
+    expect(await advance(harness, { halted: true })).toMatchObject({ outcome: 'waiting', reason: 'halted' });
     expect(harness.enqueueRequests).toHaveLength(1);
   });
 

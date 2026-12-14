@@ -625,7 +625,9 @@ export type LaneRunWaitReason =
   | 'session-stagger'
   | 'stop-unconfirmed' | 'facts-inconsistent' | 'stop-draining' | 'stop-grace-exceeded'
   | 'gate-congested'
-  | 'review-seat-unavailable' | 'manifest-unreadable';
+  | 'review-seat-unavailable' | 'manifest-unreadable'
+  // CB20: a conductor halt is in force and no stop is pending: the run waits, and continues when the halt lifts.
+  | 'halted';
 
 export type LaneRunDecision =
   | { readonly kind: 'act'; readonly step: LaneRunKeyStep; readonly key: string; readonly round: number;
@@ -1678,7 +1680,8 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         if (facts.state === 'parked') {
           return wait('parked');
         }
-        return park('halted', null);
+        // CB20: without a pending stop the run waits for the lift instead of parking.
+        return facts.stopMode === null ? wait('halted') : park('halted', null);
       }
       // PMR1: a run already holding an unread pending `premerge` post (posted before
       // the request existed) still needs its review. It does NOT act or park from
@@ -1966,8 +1969,10 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
     }
 
     // G6: the halt allows no external action.
+    // CB20: a routine release records a halt for a few minutes; a park here stranded active runs. No stop
+    // is pending at this point (G4b parks that case), so the run waits and continues when the halt lifts.
     if (facts.halted) {
-      return park('halted', null);
+      return wait('halted');
     }
 
     // G7 / G7b: a head change after acceptance re-enters gating; a missing head is inconsistent.

@@ -580,8 +580,20 @@ describe('global rules', () => {
     expect(decide(rec, facts)).toEqual({ kind: 'enter', to: 'stopped' });
   });
 
-  it('G6: halted parks halted', () => {
-    const facts = baseFacts({ state: 'running', halted: true, attempt: attemptFact() });
+  it('G6 (CB20): a halt with no stop pending waits instead of parking, in every live state', () => {
+    for (const state of ['running', 'gating', 'fixing', 'opening-pr'] as const) {
+      const facts = baseFacts({ state, halted: true, attempt: attemptFact() });
+      expect(decide(record({}), facts)).toEqual({ kind: 'wait', reason: 'halted' });
+    }
+  });
+
+  it('G6 (CB20): the same run continues once the halt lifts', () => {
+    const facts = baseFacts({ state: 'gating', halted: false, attempt: attemptFact() });
+    expect(decide(record({}), facts)).not.toEqual({ kind: 'wait', reason: 'halted' });
+  });
+
+  it('G4b (CB20): an owner stop during a halt still parks halted', () => {
+    const facts = baseFacts({ state: 'running', halted: true, stopMode: 'force', attempt: attemptFact() });
     assertDecision(facts, record({}), decide(record({}), facts), {
       kind: 'park', reason: 'halted', qualifier: null, parkedFrom: 'running',
     });
@@ -758,11 +770,9 @@ describe('global rules', () => {
     });
   });
 
-  it('halted wins over every state rule', () => {
+  it('halted wins over every state rule (CB20: by waiting)', () => {
     const facts = baseFacts({ state: 'gating', halted: true, gate: 'none', head12: HEAD, attempt: attemptFact() });
-    assertDecision(facts, record({}), decide(record({}), facts), {
-      kind: 'park', reason: 'halted', qualifier: null, parkedFrom: 'gating',
-    });
+    expect(decide(record({}), facts)).toEqual({ kind: 'wait', reason: 'halted' });
   });
 });
 
@@ -2272,7 +2282,7 @@ describe('merging state', () => {
       pendingIntent: { key: `${RUN_ID}/r0/merge-enqueue@${HEAD}`, step: 'merge-enqueue', reconciliation: 'unread' },
     });
     assertDecision(facts, record({}), decide(record({}), facts), {
-      kind: 'park', reason: 'halted', qualifier: null, parkedFrom: 'merging',
+      kind: 'wait', reason: 'halted',
     });
   });
 
@@ -2398,8 +2408,8 @@ describe('merging state', () => {
       it('never spends a review ahead of the stop, halt, head-change, merged/closed PR and one-way-door guards', () => {
         // A stop in flight reconciles as before; it never requests.
         expect(decide(record({}), withIntent({ stopMode: 'graceful', stopRequestedAtIso: NOW })).kind).not.toBe('act');
-        // A halt parks halted.
-        expect(decide(record({}), withIntent({ halted: true }))).toMatchObject({ kind: 'park', reason: 'halted' });
+        // A halt waits (CB20).
+        expect(decide(record({}), withIntent({ halted: true }))).toEqual({ kind: 'wait', reason: 'halted' });
         // A moved head re-enters gating.
         expect(decide(record({}), withIntent({ acceptedHead12: 'f'.repeat(12) }))).toEqual({ kind: 'enter', to: 'gating' });
         // A merged PR carrying the head ends the run; a closed one parks ambiguous merge.
@@ -3248,7 +3258,7 @@ describe('KF-1: halt blocks the collect and gate reconcile (G3a under halt)', ()
       attempt: attemptFact({ phase: 'ended' }),
       pendingIntent: collectIntent,
     });
-    expect(decide(record({}), facts)).toEqual({ kind: 'park', reason: 'halted', qualifier: null, parkedFrom: 'collecting' });
+    expect(decide(record({}), facts)).toEqual({ kind: 'wait', reason: 'halted' });
   });
 
   it('the same pending collect intent without a halt reconciles as today', () => {
@@ -3267,7 +3277,7 @@ describe('KF-1: halt blocks the collect and gate reconcile (G3a under halt)', ()
       attempt: attemptFact({ phase: 'collected', collection: { headUnchanged: false, commits: 1, manifest: 'sealed' } }),
       pendingIntent: { key: `${RUN_ID}/r0/gate/0@${HEAD}`, step: 'gate', reconciliation: 'unread' },
     });
-    expect(decide(record({}), facts)).toEqual({ kind: 'park', reason: 'halted', qualifier: null, parkedFrom: 'gating' });
+    expect(decide(record({}), facts)).toEqual({ kind: 'wait', reason: 'halted' });
   });
 
   it('a pending dispatch intent under a halt is still reconciled', () => {
@@ -3603,7 +3613,7 @@ describe('G3f (R4c): a merged PR carrying the lane head ends the run from any wa
       pr: mergedAtHead,
       pendingIntent: premergeIntent,
     });
-    expect(decide(rec, facts)).toEqual({ kind: 'park', reason: 'halted', qualifier: null, parkedFrom: 'merging' });
+    expect(decide(rec, facts)).toEqual({ kind: 'wait', reason: 'halted' });
   });
 
   it('a parked run with a pending ambiguous intent and a merged PR enters merged', () => {

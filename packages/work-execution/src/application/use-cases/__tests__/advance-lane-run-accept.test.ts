@@ -1039,12 +1039,11 @@ describe('AdvanceLaneRunUseCase read-only facts (K6-5)', () => {
     expect(await advance(notFound)).toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
   });
 
-  it('test 15: a halted advance calls no read port and parks halted', async () => {
+  it('test 15: a halted advance calls no read port and waits halted', async () => {
     const harness = await acceptedHarness('awaiting-premerge');
     expect(await advance(harness, { halted: true })).toEqual({
-      outcome: 'parked',
+      outcome: 'waiting',
       reason: 'halted',
-      qualifier: null,
     });
     expect(harness.portCalls).toEqual([]);
   });
