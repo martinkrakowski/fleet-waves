@@ -21,7 +21,7 @@ const MAX_ID_LENGTH = 64;
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 
 /** Why one chain step cannot be used. */
-export type SeatUnavailableReason = 'unknown-seat' | 'unhealthy' | 'no-provider' | 'unreadable';
+export type SeatUnavailableReason = 'unknown-seat' | 'unhealthy' | 'no-provider' | 'unreadable' | 'agent-unsupported';
 
 export interface UnavailableSeat {
   readonly seatId: string;
@@ -80,6 +80,12 @@ function safeId(value: unknown): string | undefined {
 interface SeatFacts {
   readonly unhealthy: boolean;
   readonly tool: string | undefined;
+  readonly agentUnsupported: boolean;
+}
+
+function readLabel(seat: Record<string, unknown>, key: string): boolean {
+  const value = readOwnDataProperty(seat, key);
+  return typeof value === 'string' && value.trim().length > 0;
 }
 
 function readSeats(model: unknown): ReadonlyMap<string, SeatFacts> | undefined {
@@ -105,6 +111,7 @@ function readSeats(model: unknown): ReadonlyMap<string, SeatFacts> | undefined {
     seats.set(id, {
       unhealthy: readOwnDataProperty(seat, 'health') === 'unhealthy',
       tool: typeof tool === 'string' ? tool : undefined,
+      agentUnsupported: tool === 'agy' && (readLabel(seat, 'agent') || readLabel(seat, 'variant')),
     });
   }
   return seats;
@@ -165,6 +172,8 @@ function assessChain(
       unavailable.push({ seatId, reason: 'unreadable' });
     } else if (tools !== undefined && (seat.tool === undefined || !tools.has(seat.tool))) {
       unavailable.push({ seatId, reason: 'no-provider' });
+    } else if (seat.agentUnsupported) {
+      unavailable.push({ seatId, reason: 'agent-unsupported' });
     } else {
       usable += 1;
     }

@@ -159,61 +159,28 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
     reference: { readonly number: number; readonly sha: string } | null,
     bindExternal: boolean,
   ): Promise<CloseWorkOrderResult> {
-    const workOrder = await deps.workOrderRepo.findWorkOrderById(workOrderId);
-    if (workOrder === null) {
-      return { outcome: 'not-found', workOrderId };
+    const loaded = await loadClosableWorkOrder(deps, workOrderId);
+    if ('refusal' in loaded) {
+      return loaded.refusal;
     }
-    if (workOrder.state === 'merged' || workOrder.state === 'stopped') {
-      return { outcome: 'refused', workOrderId, reason: 'already-terminal' };
+    const { workOrder } = loaded;
+    const holds = await checkInitialHolds(deps, workOrderId, reference, bindExternal);
+    if ('refusal' in holds) {
+      return holds.refusal;
     }
-    const attempts = await deps.attemptRepo.listAttemptsByWorkOrder(workOrderId);
-    const holdFacts = await workOrderHoldFacts(deps, workOrderId,
-      attempts.map((attempt) => attempt.id),
-      null,
-    );
-    // Only a verified pull-request close may pass a parked run; every other active run still holds the work order.
-    const blockingRunIds = reference === null || bindExternal
-      ? holdFacts.nonTerminalRunIds
-      : holdFacts.nonTerminalRunIds.filter((runId) => !holdFacts.parkedRunIds.includes(runId));
-    if (blockingRunIds.length > 0) {
-      return {
-        outcome: 'refused',
-        workOrderId,
-        reason: 'run-not-terminal',
-        runIds: blockingRunIds,
-      };
+    const merge = await this.resolveMergeEvidence(deps, {
+      workOrderId,
+      workOrder,
+      state,
+      reference,
+      bindExternal,
+      parkedRunIds: holds.parkedRunIds,
+      hasMergedRun: holds.hasMergedRun,
+    });
+    if ('refusal' in merge) {
+      return merge.refusal;
     }
-    const unfinishedAttemptIds = attempts
-      .filter((attempt) => !(CAPACITY_RELEASE_STATES as readonly string[]).includes(attempt.state))
-      .map((attempt) => attempt.id)
-      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    if (unfinishedAttemptIds.length > 0) {
-      return { outcome: 'refused', workOrderId, reason: 'attempt-not-ended', attemptIds: unfinishedAttemptIds };
-    }
-    // An operator close is stricter than the run-end release: a held slot
-    // blocks `merged` too (the paths' content is on main, but the slot is
-    // still somebody's).
-    if (holdFacts.heldAttemptIds.length > 0) {
-      return { outcome: 'refused', workOrderId, reason: 'slot-held', attemptIds: holdFacts.heldAttemptIds };
-    }
-    // `merged` needs evidence: some run naming the work order reached `merged`.
-    // A hand-carried work order has no run at all and closes as `stopped`.
-    let evidence: WorkOrderMergeEvidence | undefined;
-    const parkedRunIds = reference === null || bindExternal ? [] : holdFacts.parkedRunIds;
-    if (state === 'merged' && reference === null && holdFacts.mergedRunIds.length === 0) {
-      return { outcome: 'refused', workOrderId, reason: 'no-merged-run' };
-    }
-    // A reference is always verified, whether or not a run merged: it is what lets parked runs pass.
-    if (state === 'merged' && reference !== null) {
-      if (parkedRunIds.length > 0 && deps.recordRunStop === undefined) {
-        return { outcome: 'refused', workOrderId, reason: 'needs-lease-wiring' };
-      }
-      const verified = await this.verifyPullRequest(deps, workOrder, reference, bindExternal);
-      if (typeof verified === 'string') {
-        return { outcome: 'refused', workOrderId, reason: verified };
-      }
-      evidence = verified;
-    }
+    const evidence = merge.evidence;
     const answer = workOrderReleaseFor({
       runEnds: state,
       workOrderState: workOrder.state,
@@ -223,118 +190,47 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
     if (answer === null) {
       return { outcome: 'refused', workOrderId, reason: 'already-terminal' };
     }
-    const now = deps.now ?? (() => new Date().toISOString());
-    const revision = workOrder.revision + 1;
-    const audit = (phase: 'intent' | 'result', outcome?: string, reason?: string): Promise<boolean> =>
-      auditEntry(deps, phase, workOrderId, reference as PullRequestReference, outcome, reason);
-    if (bindExternal) {
-      if (!(await audit('intent'))) {
-        return { outcome: 'refused', workOrderId, reason: 'audit-unavailable' };
-      }
-      // Last look before the write: a run that appeared since the first read holds the order again.
-      const late = await this.currentHolds(deps, workOrderId);
-      if (late.runIds.length > 0) {
-        await audit('result', 'refused', 'run-not-terminal');
-        return { outcome: 'refused', workOrderId, reason: 'run-not-terminal', runIds: late.runIds };
-      }
-      if (late.attemptIds.length > 0) {
-        const reason = late.unfinished ? 'attempt-not-ended' : 'slot-held';
-        await audit('result', 'refused', reason);
-        return { outcome: 'refused', workOrderId, reason, attemptIds: late.attemptIds };
-      }
-    }
-    try {
-      await deps.workOrderRepo.saveWorkOrder({
-        ...workOrder,
-        state: answer as WorkOrderStateValue,
-        ...(evidence === undefined ? {} : { mergeEvidence: evidence }),
-        revision,
-        updatedAtIso: request.nowIso ?? now(),
-      });
-    } catch (error) {
-      // Re-read once: a stale revision is a race only when the stored revision
-      // really moved; otherwise the write itself failed, and that failure is
-      // never dressed up as a race.
-      const fresh = await deps.workOrderRepo.findWorkOrderById(workOrderId);
-      if (fresh === null || fresh.revision !== workOrder.revision) {
-        if (bindExternal) await audit('result', 'refused', 'stale-revision');
-        return { outcome: 'refused', workOrderId, reason: 'stale-revision' };
-      }
-      if (bindExternal) await audit('result', 'refused', 'save-failed');
-      throw error;
-    }
-    if (bindExternal) {
-      // A run created between the re-read and the save is reported, never hidden.
-      const late = await this.currentHolds(deps, workOrderId);
-      const held = late.runIds.length > 0 || late.attemptIds.length > 0;
-      const recorded = await audit('result', held ? 'closed-late-run' : 'closed');
-      if (held) {
-        return {
-          outcome: 'closed-late-run', workOrderId, state: 'merged', revision, mergeEvidence: evidence as WorkOrderMergeEvidence,
-          lateRunIds: late.runIds,
-          ...(late.attemptIds.length > 0 ? { lateAttemptIds: late.attemptIds } : {}),
-          ...(recorded ? {} : { auditGap: true as const }),
-        };
-      }
-      return { outcome: 'closed', workOrderId, state: answer, revision, mergeEvidence: evidence as WorkOrderMergeEvidence, ...(recorded ? {} : { auditGap: true as const }) };
-    }
-    if (evidence === undefined) {
-      return { outcome: 'closed', workOrderId, state: answer, revision };
-    }
-    // The work order is merged on record first, so a driver stop that lands later
-    // finds nothing to release and cannot overwrite `merged` with `stopped`.
-    const stopped: string[] = [];
-    const unrecorded: string[] = [];
-    for (const runId of parkedRunIds) {
-      let recorded = false;
-      try {
-        recorded = (await deps.recordRunStop?.(runId)) === true;
-      } catch {
-        recorded = false;
-      }
-      (recorded ? stopped : unrecorded).push(runId);
-    }
-    if (unrecorded.length > 0) {
-      return {
-        outcome: 'closed-stop-unrecorded',
-        workOrderId,
-        state: 'merged',
-        revision,
-        mergeEvidence: evidence,
-        unrecordedRunIds: unrecorded,
-      };
-    }
-    return {
-      outcome: 'closed',
+    return writeClosedWorkOrder(deps, request.nowIso, {
       workOrderId,
-      state: answer,
-      revision,
-      mergeEvidence: evidence,
-      ...(stopped.length > 0 ? { stoppedParkedRunIds: stopped } : {}),
-    };
+      workOrder,
+      answer,
+      evidence,
+      external: bindExternal ? reference as PullRequestReference : null,
+      parkedRunIds: holds.parkedRunIds,
+    });
   }
 
   /**
-   * What holds the work order right now, from fresh reads: non-terminal runs, and attempts that
-   * are unfinished or hold a slot (a start with no run record yet). Unreadable counts as holding.
+   * `merged` needs evidence: some run naming the work order reached `merged`, or a verified pull
+   * request. A hand-carried work order has no run at all and closes as `stopped`.
    */
-  private async currentHolds(deps: CloseWorkOrderDependencies, workOrderId: string): Promise<{
-    readonly runIds: readonly string[];
-    readonly attemptIds: readonly string[];
-    readonly unfinished: boolean;
-  }> {
-    try {
-      const attempts = await deps.attemptRepo.listAttemptsByWorkOrder(workOrderId);
-      const facts = await workOrderHoldFacts(deps, workOrderId, attempts.map((attempt) => attempt.id), null);
-      const unfinished = attempts
-        .filter((attempt) => !(CAPACITY_RELEASE_STATES as readonly string[]).includes(attempt.state))
-        .map((attempt) => attempt.id);
-      const attemptIds = [...new Set([...unfinished, ...facts.heldAttemptIds])]
-        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-      return { runIds: facts.nonTerminalRunIds, attemptIds, unfinished: unfinished.length > 0 };
-    } catch {
-      return { runIds: ['unreadable'], attemptIds: [], unfinished: false };
+  private async resolveMergeEvidence(deps: CloseWorkOrderDependencies,
+    input: {
+      readonly workOrderId: string;
+      readonly workOrder: WorkOrderRecord;
+      readonly state: CloseWorkOrderState;
+      readonly reference: PullRequestReference | null;
+      readonly bindExternal: boolean;
+      readonly parkedRunIds: readonly string[];
+      readonly hasMergedRun: boolean;
+    },
+  ): Promise<{ readonly evidence?: WorkOrderMergeEvidence } | { readonly refusal: CloseWorkOrderResult }> {
+    const { workOrderId, workOrder, state, reference, bindExternal, parkedRunIds, hasMergedRun } = input;
+    if (state === 'merged' && reference === null && !hasMergedRun) {
+      return { refusal: { outcome: 'refused', workOrderId, reason: 'no-merged-run' } };
     }
+    // A reference is always verified, whether or not a run merged: it is what lets parked runs pass.
+    if (state === 'merged' && reference !== null) {
+      if (parkedRunIds.length > 0 && deps.recordRunStop === undefined) {
+        return { refusal: { outcome: 'refused', workOrderId, reason: 'needs-lease-wiring' } };
+      }
+      const verified = await this.verifyPullRequest(deps, workOrder, reference, bindExternal);
+      if (typeof verified === 'string') {
+        return { refusal: { outcome: 'refused', workOrderId, reason: verified } };
+      }
+      return { evidence: verified };
+    }
+    return {};
   }
 
   /**
@@ -386,6 +282,242 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
 type PullRequestReference = { readonly number: number; readonly sha: string };
 type ForgeCoordinates = { readonly owner: string; readonly repo: string };
 type ForgeReader = NonNullable<CloseWorkOrderDependencies['forgeRead']>;
+
+/** The work order to close, unless it is absent or already terminal. */
+async function loadClosableWorkOrder(deps: CloseWorkOrderDependencies, workOrderId: string):
+  Promise<{ readonly workOrder: WorkOrderRecord } | { readonly refusal: CloseWorkOrderResult }> {
+  const workOrder = await deps.workOrderRepo.findWorkOrderById(workOrderId);
+  if (workOrder === null) {
+    return { refusal: { outcome: 'not-found', workOrderId } };
+  }
+  if (workOrder.state === 'merged' || workOrder.state === 'stopped') {
+    return { refusal: { outcome: 'refused', workOrderId, reason: 'already-terminal' } };
+  }
+  return { workOrder };
+}
+
+/**
+ * What holds the work order before any pull-request check: non-terminal runs, unfinished attempts
+ * and held slots. A parked run passes only a verified pull-request close.
+ */
+async function checkInitialHolds(deps: CloseWorkOrderDependencies,
+  workOrderId: string,
+  reference: { readonly number: number; readonly sha: string } | null,
+  bindExternal: boolean,
+): Promise<{ readonly refusal: CloseWorkOrderResult } | { readonly parkedRunIds: readonly string[]; readonly hasMergedRun: boolean }> {
+  const attempts = await deps.attemptRepo.listAttemptsByWorkOrder(workOrderId);
+  const holdFacts = await workOrderHoldFacts(deps, workOrderId,
+    attempts.map((attempt) => attempt.id),
+    null,
+  );
+  // Only a verified pull-request close may pass a parked run; every other active run still holds the work order.
+  const blockingRunIds = reference === null || bindExternal
+    ? holdFacts.nonTerminalRunIds
+    : holdFacts.nonTerminalRunIds.filter((runId) => !holdFacts.parkedRunIds.includes(runId));
+  if (blockingRunIds.length > 0) {
+    return { refusal: { outcome: 'refused', workOrderId, reason: 'run-not-terminal', runIds: blockingRunIds } };
+  }
+  const unfinishedAttemptIds = attempts
+    .filter((attempt) => !(CAPACITY_RELEASE_STATES as readonly string[]).includes(attempt.state))
+    .map((attempt) => attempt.id)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  if (unfinishedAttemptIds.length > 0) {
+    return { refusal: { outcome: 'refused', workOrderId, reason: 'attempt-not-ended', attemptIds: unfinishedAttemptIds } };
+  }
+  // An operator close is stricter than the run-end release: a held slot
+  // blocks `merged` too (the paths' content is on main, but the slot is
+  // still somebody's).
+  if (holdFacts.heldAttemptIds.length > 0) {
+    return { refusal: { outcome: 'refused', workOrderId, reason: 'slot-held', attemptIds: holdFacts.heldAttemptIds } };
+  }
+  return {
+    parkedRunIds: reference === null || bindExternal ? [] : holdFacts.parkedRunIds,
+    hasMergedRun: holdFacts.mergedRunIds.length > 0,
+  };
+}
+
+/** What the close decided: the stored record's next state and the evidence and parked runs it carries. */
+interface ClosePlan {
+  readonly workOrderId: string;
+  readonly workOrder: WorkOrderRecord;
+  readonly answer: 'merged' | 'stopped';
+  readonly evidence: WorkOrderMergeEvidence | undefined;
+  /** The verified pull request of an external binding; `null` for every other close. */
+  readonly external: PullRequestReference | null;
+  readonly parkedRunIds: readonly string[];
+}
+
+/** The last check before the write, the save, and the post-save result of one close. */
+async function writeClosedWorkOrder(deps: CloseWorkOrderDependencies,
+  nowIso: string | undefined,
+  plan: ClosePlan,
+): Promise<CloseWorkOrderResult> {
+  const { workOrderId, workOrder, answer, evidence, external, parkedRunIds } = plan;
+  if (external !== null) {
+    const refusal = await preSaveExternalCheck(deps, workOrderId, external);
+    if (refusal !== null) {
+      return refusal;
+    }
+  }
+  const now = deps.now ?? (() => new Date().toISOString());
+  const revision = workOrder.revision + 1;
+  const failure = await saveClosedWorkOrder(deps, workOrderId, workOrder.revision, external, () => ({
+    ...workOrder,
+    state: answer as WorkOrderStateValue,
+    ...(evidence === undefined ? {} : { mergeEvidence: evidence }),
+    revision,
+    updatedAtIso: nowIso ?? now(),
+  }));
+  if (failure !== null) {
+    return failure;
+  }
+  if (external !== null) {
+    return finishExternalBinding(deps, workOrderId, external, revision, answer, evidence);
+  }
+  if (evidence === undefined) {
+    return { outcome: 'closed', workOrderId, state: answer, revision };
+  }
+  // The work order is merged on record first, so a driver stop that lands later
+  // finds nothing to release and cannot overwrite `merged` with `stopped`.
+  const { stopped, unrecorded } = await recordParkedRunStops(deps, parkedRunIds);
+  if (unrecorded.length > 0) {
+    return {
+      outcome: 'closed-stop-unrecorded',
+      workOrderId,
+      state: 'merged',
+      revision,
+      mergeEvidence: evidence,
+      unrecordedRunIds: unrecorded,
+    };
+  }
+  return {
+    outcome: 'closed',
+    workOrderId,
+    state: answer,
+    revision,
+    mergeEvidence: evidence,
+    ...(stopped.length > 0 ? { stoppedParkedRunIds: stopped } : {}),
+  };
+}
+
+/**
+ * The last look before an external binding's write: the intent audit must be on record, and a run,
+ * unfinished attempt or held slot that appeared since the first read refuses the close.
+ */
+async function preSaveExternalCheck(deps: CloseWorkOrderDependencies,
+  workOrderId: string,
+  external: PullRequestReference,
+): Promise<CloseWorkOrderResult | null> {
+  if (!(await auditEntry(deps, 'intent', workOrderId, external))) {
+    return { outcome: 'refused', workOrderId, reason: 'audit-unavailable' };
+  }
+  // Last look before the write: a run that appeared since the first read holds the order again.
+  const late = await currentHolds(deps, workOrderId);
+  if (late.runIds.length > 0) {
+    await auditEntry(deps, 'result', workOrderId, external, 'refused', 'run-not-terminal');
+    return { outcome: 'refused', workOrderId, reason: 'run-not-terminal', runIds: late.runIds };
+  }
+  if (late.attemptIds.length > 0) {
+    const reason = late.unfinished ? 'attempt-not-ended' : 'slot-held';
+    await auditEntry(deps, 'result', workOrderId, external, 'refused', reason);
+    return { outcome: 'refused', workOrderId, reason, attemptIds: late.attemptIds };
+  }
+  return null;
+}
+
+/**
+ * Saves the closed work order. A failed write is re-read once: a stale revision is a race only when
+ * the stored revision really moved; otherwise the write itself failed, and that failure is never
+ * dressed up as a race (the original error is rethrown).
+ */
+async function saveClosedWorkOrder(deps: CloseWorkOrderDependencies,
+  workOrderId: string,
+  expectedRevision: number,
+  external: PullRequestReference | null,
+  buildRecord: () => WorkOrderRecord,
+): Promise<CloseWorkOrderResult | null> {
+  try {
+    await deps.workOrderRepo.saveWorkOrder(buildRecord());
+    return null;
+  } catch (error) {
+    const fresh = await deps.workOrderRepo.findWorkOrderById(workOrderId);
+    if (fresh === null || fresh.revision !== expectedRevision) {
+      if (external !== null) {
+        await auditEntry(deps, 'result', workOrderId, external, 'refused', 'stale-revision');
+      }
+      return { outcome: 'refused', workOrderId, reason: 'stale-revision' };
+    }
+    if (external !== null) {
+      await auditEntry(deps, 'result', workOrderId, external, 'refused', 'save-failed');
+    }
+    throw error;
+  }
+}
+
+/**
+ * The post-save check of an external binding: a run created between the re-read and the save is
+ * reported as `closed-late-run`, never hidden; the result audit entry is written either way.
+ */
+async function finishExternalBinding(deps: CloseWorkOrderDependencies,
+  workOrderId: string,
+  external: PullRequestReference,
+  revision: number,
+  state: CloseWorkOrderState,
+  evidence: WorkOrderMergeEvidence | undefined,
+): Promise<CloseWorkOrderResult> {
+  const late = await currentHolds(deps, workOrderId);
+  const held = late.runIds.length > 0 || late.attemptIds.length > 0;
+  const recorded = await auditEntry(deps, 'result', workOrderId, external, held ? 'closed-late-run' : 'closed');
+  if (held) {
+    return {
+      outcome: 'closed-late-run', workOrderId, state: 'merged', revision, mergeEvidence: evidence as WorkOrderMergeEvidence,
+      lateRunIds: late.runIds,
+      ...(late.attemptIds.length > 0 ? { lateAttemptIds: late.attemptIds } : {}),
+      ...(recorded ? {} : { auditGap: true as const }),
+    };
+  }
+  return { outcome: 'closed', workOrderId, state, revision, mergeEvidence: evidence as WorkOrderMergeEvidence, ...(recorded ? {} : { auditGap: true as const }) };
+}
+
+/** Records a graceful stop for each parked run; a stop that is not on record (or throws) is unrecorded. */
+async function recordParkedRunStops(deps: CloseWorkOrderDependencies, parkedRunIds: readonly string[]):
+  Promise<{ readonly stopped: readonly string[]; readonly unrecorded: readonly string[] }> {
+  const stopped: string[] = [];
+  const unrecorded: string[] = [];
+  for (const runId of parkedRunIds) {
+    let recorded = false;
+    try {
+      recorded = (await deps.recordRunStop?.(runId)) === true;
+    } catch {
+      recorded = false;
+    }
+    (recorded ? stopped : unrecorded).push(runId);
+  }
+  return { stopped, unrecorded };
+}
+
+/**
+ * What holds the work order right now, from fresh reads: non-terminal runs, and attempts that
+ * are unfinished or hold a slot (a start with no run record yet). Unreadable counts as holding.
+ */
+async function currentHolds(deps: CloseWorkOrderDependencies, workOrderId: string): Promise<{
+  readonly runIds: readonly string[];
+  readonly attemptIds: readonly string[];
+  readonly unfinished: boolean;
+}> {
+  try {
+    const attempts = await deps.attemptRepo.listAttemptsByWorkOrder(workOrderId);
+    const facts = await workOrderHoldFacts(deps, workOrderId, attempts.map((attempt) => attempt.id), null);
+    const unfinished = attempts
+      .filter((attempt) => !(CAPACITY_RELEASE_STATES as readonly string[]).includes(attempt.state))
+      .map((attempt) => attempt.id);
+    const attemptIds = [...new Set([...unfinished, ...facts.heldAttemptIds])]
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    return { runIds: facts.nonTerminalRunIds, attemptIds, unfinished: unfinished.length > 0 };
+  } catch {
+    return { runIds: ['unreadable'], attemptIds: [], unfinished: false };
+  }
+}
 
 async function readSnapshot(forgeRead: ForgeReader, repository: ForgeCoordinates, number: number):
   Promise<PullRequestSnapshot | CloseWorkOrderRefusal> {
@@ -549,6 +681,7 @@ async function externalBindingRefusalFor(forgeRead: ForgeReader,
   return files.files.some(inside) ? null : 'pr-not-bound';
 }
 
+/** One audit line of an external binding; `false` when it is not on record, a write that throws included. */
 async function auditEntry(deps: CloseWorkOrderDependencies,
   phase: 'intent' | 'result',
   workOrderId: string,
