@@ -612,10 +612,29 @@ export class WorktreePoolAdapter implements WorktreePoolPort {
     }
     const anyPrunable = [...slots.values()].some((slot) => slot.prunable);
     if (claims.size === 0 && !anyPrunable) return { slots, claims };
-    await this.git(view, view.config.repositoryPath, ['worktree', 'prune'], deadline);
+    // `git worktree prune` is repository-wide: it would also drop the metadata of any foreign worktree
+    // (a helper's, a lane's) whose directory is briefly unavailable. Prune only when every prunable
+    // entry is a pool slot; an unreadable listing or a foreign prunable entry skips the prune.
+    if (await this.onlyPoolSlotsPrunable(view, deadline)) {
+      await this.git(view, view.config.repositoryPath, ['worktree', 'prune'], deadline);
+    }
     const freshSlots = await this.listSlots(view, deadline);
     const freshClaims = freshSlots === null ? null : await this.readClaims(view, deadline);
     return freshSlots === null || freshClaims === null ? null : { slots: freshSlots, claims: freshClaims };
+  }
+
+  /** True only when git listed every prunable worktree and each one is a slot of this pool. */
+  private async onlyPoolSlotsPrunable(view: PoolView, deadline: number): Promise<boolean> {
+    const listed = await this.git(view, view.config.repositoryPath, ['worktree', 'list', '--porcelain'], deadline);
+    if (listed.kind !== 'ok') return false;
+    const prefix = `${view.poolDir}/w`;
+    for (const block of listed.stdout.split('\n\n')) {
+      const lines = block.split('\n');
+      if (!lines.some((line) => line === 'prunable' || line.startsWith('prunable '))) continue;
+      const path = lines.find((line) => line.startsWith('worktree '))?.slice('worktree '.length) ?? '';
+      if (!path.startsWith(prefix) || !/^[1-9][0-9]{0,2}$/.test(path.slice(prefix.length))) return false;
+    }
+    return true;
   }
 
   /**

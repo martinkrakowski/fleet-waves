@@ -411,6 +411,14 @@ describe('WorktreePoolAdapter resetToBase', () => {
     expect(host.worktrees.get(`${POOL}/w1`)?.prunable).toBeUndefined();
   });
 
+  it('never prunes while a foreign worktree is prunable: an unrecorded helper worktree keeps its metadata', async () => {
+    const host = new FakeHost();
+    host.worktrees.set(`${POOL}/w1`, { head: BASE, dirty: false, prunable: true });
+    host.worktrees.set('/home/u/helpers/cb17', { head: BASE, dirty: false, prunable: true });
+    await make(host, { maxEntries: 1 }).refillAfterMerge({ projectId: 'proj', mergedBaseCommit: BASE, recordedHost: HOST });
+    expect(host.worktrees.get('/home/u/helpers/cb17')?.prunable).toBe(true);
+  });
+
   it('does not rebuild a slot whose claim owner cannot be read', async () => {
     const host = new FakeHost();
     host.add(1);
