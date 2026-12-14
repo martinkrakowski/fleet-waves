@@ -150,6 +150,7 @@ function stepKey(parts: {
   readonly seatIndex: number;
   readonly attemptOrdinal: number | null;
   readonly head12: string | null;
+  readonly retry?: number;
 }): string {
   const built = buildLaneRunStepKey({
     runId: RUN_ID,
@@ -158,7 +159,7 @@ function stepKey(parts: {
     seatIndex: parts.seatIndex,
     attemptOrdinal: parts.attemptOrdinal,
     head12: parts.head12,
-    retry: null,
+    retry: parts.retry ?? null,
   });
   expect(built.ok).toBe(true);
   if (!built.ok) {
@@ -756,6 +757,102 @@ describe('AdvanceLaneRunUseCase accept act (K6-5)', () => {
     const entries = await harness.runJournal.listForRun(RUN_ID);
     const intents = entries.filter((entry) => entry.kind === 'intent' && entry.key === acceptKey());
     expect(intents).toHaveLength(1);
+  });
+
+  it('CB21: a second-review rejection journals its detail even beside another blocker kind', async () => {
+    const harness = await acceptingHarness();
+    harness.setReceiptsAnswer({
+      outcome: 'rejected',
+      reason: BLOCKER_TEXT,
+      blockerDetails: [
+        { kind: 'ci-pending', text: BLOCKER_TEXT },
+        { kind: 'second-review-required', text: 'second blocker text example' },
+      ],
+    });
+    expect(await advance(harness)).toMatchObject({
+      outcome: 'acted',
+      step: 'accept',
+      reasonCode: 'acceptance-rejected',
+      detail: 'second-review-required',
+    });
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries.some((entry) => JSON.stringify(entry).includes(BLOCKER_TEXT))).toBe(false);
+  });
+
+  it('CB21: a failed review beside second-review and review-missing blockers routes to the fix round', async () => {
+    const harness = await acceptingHarness();
+    harness.setReceiptsAnswer({
+      outcome: 'rejected',
+      reason: BLOCKER_TEXT,
+      blockerDetails: [
+        { kind: 'review-missing', text: BLOCKER_TEXT },
+        { kind: 'second-review-required', text: 'second blocker text example' },
+      ],
+    });
+    harness.setReceiptAnswer(FAILED_BRIEF_CHECK_RECEIPT);
+    expect(await advance(harness)).toMatchObject({ detail: 'review-findings' });
+  });
+
+  it('CB21: second-review and review-missing blockers with no failed review record the second-review detail', async () => {
+    const harness = await acceptingHarness();
+    harness.setReceiptsAnswer({
+      outcome: 'rejected',
+      reason: BLOCKER_TEXT,
+      blockerDetails: [
+        { kind: 'review-missing', text: BLOCKER_TEXT },
+        { kind: 'second-review-required', text: 'second blocker text example' },
+      ],
+    });
+    expect(await advance(harness)).toMatchObject({ detail: 'second-review-required' });
+  });
+
+  it('CB21: a failed review beside a second-review blocker still routes to the normal fix round', async () => {
+    const harness = await acceptingHarness();
+    harness.setReceiptsAnswer({
+      outcome: 'rejected',
+      reason: BLOCKER_TEXT,
+      blockerDetails: [
+        { kind: 'other', text: BLOCKER_TEXT },
+        { kind: 'second-review-required', text: 'second blocker text example' },
+      ],
+    });
+    harness.setReceiptAnswer(FAILED_BRIEF_CHECK_RECEIPT);
+    expect(await advance(harness)).toMatchObject({ detail: 'review-findings' });
+  });
+
+  it('CB21: a second-review rejection with no eligible second seat parks second-review-unavailable', async () => {
+    const harness = await acceptingHarness();
+    await appendIntent(harness, acceptKey(), null, NOW);
+    await appendResult(harness, acceptKey(), 'completed', 'acceptance-rejected', NOW, 'second-review-required');
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'second-review-unavailable', qualifier: null });
+  });
+
+  it('CB21: a legacy null-detail park whose blocker is the second-review kind is reclassified, not re-parked generic', async () => {
+    const harness = await acceptingHarness();
+    await appendIntent(harness, acceptKey(), null, NOW);
+    await appendResult(harness, acceptKey(), 'completed', 'acceptance-rejected', NOW);
+    harness.setReceiptsAnswer({
+      outcome: 'rejected',
+      reason: BLOCKER_TEXT,
+      blockerDetails: [{ kind: 'second-review-required', text: BLOCKER_TEXT }],
+    });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'second-review-unavailable', qualifier: null });
+  });
+
+  it('CB21: resuming a second-review park re-assesses the head under a retry key and accepts a now-passing assessment', async () => {
+    const harness = await acceptingHarness();
+    await appendIntent(harness, acceptKey(), null, NOW);
+    await appendResult(harness, acceptKey(), 'completed', 'acceptance-rejected', NOW, 'second-review-required');
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'second-review-unavailable', qualifier: null });
+    await resumeAccepting(harness, LATER);
+    harness.setReceiptsAnswer({ outcome: 'passed', receiptsId: 'rcp-example-1', assessedHeadSha: COMMIT });
+    const retryKey = stepKey({ round: 0, step: 'accept', seatIndex: 0, attemptOrdinal: null, head12: HEAD12, retry: 1 });
+    expect(await advance(harness)).toMatchObject({
+      outcome: 'acted',
+      step: 'accept',
+      key: retryKey,
+      reasonCode: 'accepted',
+    });
   });
 
   it('AR1: a review-blocked rejection in accepting enters fixing with no new accept intent', async () => {
