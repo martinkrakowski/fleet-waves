@@ -29,22 +29,30 @@ function describeAssessmentsStore(): StateFileDescriptor {
     ...base,
     check: async (stateDir: string): Promise<StateFileCheck> => {
       const snapshot = await base.check(stateDir);
-      if ((snapshot.result.status !== 'ok' && snapshot.result.status !== 'missing') || !(await hasDelta(stateDir))) {
+      if (snapshot.result.status !== 'ok' && snapshot.result.status !== 'missing') {
         return snapshot;
       }
       try {
+        if (!(await hasDelta(stateDir))) {
+          return snapshot;
+        }
         await new EvidenceAssessmentRepositoryAdapter({ stateDir, readOnly: true, deltaAppend: false }).findAssessmentById('');
         return snapshot;
       } catch (error: unknown) {
-        const detail = error instanceof StateFileUnreadableReadOnlyError ? error.detail : 'the delta could not be read';
+        const detail = error instanceof StateFileUnreadableReadOnlyError ? error.detail : 'the delta could not be inspected';
         return { ...snapshot, result: { status: 'unreadable', detail: `pending delta: ${detail}`, recordIndex: null } };
       }
     },
     // The no-delta check runs inside the lock restore holds, so no save can create a delta between them.
     restore: async (request): Promise<RestoreStateFileOutcome> =>
-      restoreRecordListStore('assessments.json', base.inspect, request, async () =>
-        (await hasDelta(request.stateDir)) ? ASSESSMENTS_DELTA_RESTORE_REFUSAL : null,
-      ),
+      restoreRecordListStore('assessments.json', base.inspect, request, async () => {
+        try {
+          return (await hasDelta(request.stateDir)) ? ASSESSMENTS_DELTA_RESTORE_REFUSAL : null;
+        } catch {
+          // Only ENOENT is "no delta"; anything else cannot be told apart from a pending one.
+          return 'the assessments delta could not be inspected; nothing was written';
+        }
+      }),
   };
 }
 

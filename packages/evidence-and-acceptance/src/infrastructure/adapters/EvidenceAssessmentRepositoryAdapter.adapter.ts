@@ -22,6 +22,8 @@ import {
   KEYED_DELTA_COMPACT_BYTES,
   KEYED_DELTA_COMPACT_RECORDS,
   keyedDeltaExists,
+  KEYED_DELTA_MAX_BYTES,
+  keyedDeltaLineBytes,
   keyedDeltaPath,
   readKeyedDelta,
   relateKeyedDelta,
@@ -45,6 +47,17 @@ export interface EvidenceAssessmentRepositoryOptions {
    */
   readonly deltaAppend?: boolean;
 }
+
+/** The delta cannot take another line and could not be folded; the save is refused and nothing was written. */
+export class AssessmentDeltaFullError extends Error {
+  constructor() {
+    super('the assessments delta is full and could not be folded into the snapshot; the save was refused; run state compact-assessments');
+    this.name = 'AssessmentDeltaFullError';
+  }
+}
+
+/** The fixed code reported when a compaction after an acknowledged save failed. */
+export const ASSESSMENT_DELTA_COMPACTION_FAILED = 'delta-compaction-failed';
 
 /** A merged view of the snapshot and its delta. */
 interface MergedAssessments {
@@ -95,7 +108,20 @@ export function parseAssessmentStateRecord(raw: unknown): EvidenceAssessmentReco
 export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRepositoryPort {
   private readonly inMemoryAssessments = new Map<string, EvidenceAssessmentRecord>();
 
+  private compactionFailureCount = 0;
+  private lastCompactionFailureCode: typeof ASSESSMENT_DELTA_COMPACTION_FAILED | null = null;
+
   constructor(private readonly options: EvidenceAssessmentRepositoryOptions = {}) {}
+
+  /** Compactions that failed after an acknowledged save (the save itself stood). */
+  get compactionFailures(): number {
+    return this.compactionFailureCount;
+  }
+
+  /** The fixed code of the latest such failure, or null. */
+  get lastCompactionFailure(): typeof ASSESSMENT_DELTA_COMPACTION_FAILED | null {
+    return this.lastCompactionFailureCode;
+  }
 
   /**
    * Revision-aware update: a write only lands when it moves the stored
@@ -150,12 +176,26 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
         }
         return;
       }
-      await appendKeyedDeltaLine(stateFilePath, liveDelta, view.identity, JSON.stringify(stored));
+      const line = JSON.stringify(stored);
+      const projected = (liveDelta?.offset ?? 0) + keyedDeltaLineBytes(line) + (liveDelta === null ? 512 : 0);
+      if (projected > KEYED_DELTA_MAX_BYTES) {
+        // A delta that could not be read back is never written: this save goes into the snapshot instead.
+        // If that fails the save is refused with a fixed reason and nothing grows past the cap.
+        try {
+          await this.compactLocked(stateFilePath, view.map);
+        } catch {
+          throw new AssessmentDeltaFullError();
+        }
+        return;
+      }
+      const sizeAfter = await appendKeyedDeltaLine(stateFilePath, liveDelta, view.identity, line);
       // Acknowledged. A compaction failure from here on never changes the outcome.
       const pendingRecords = (liveDelta?.records.length ?? 0) + 1;
-      const pendingBytes = (liveDelta?.size ?? 0) + 1;
-      if (pendingRecords >= KEYED_DELTA_COMPACT_RECORDS || pendingBytes >= KEYED_DELTA_COMPACT_BYTES) {
-        await this.compactLocked(stateFilePath, view.map).catch(() => undefined);
+      if (pendingRecords >= KEYED_DELTA_COMPACT_RECORDS || sizeAfter >= KEYED_DELTA_COMPACT_BYTES) {
+        await this.compactLocked(stateFilePath, view.map).catch(() => {
+          this.compactionFailureCount += 1;
+          this.lastCompactionFailureCode = ASSESSMENT_DELTA_COMPACTION_FAILED;
+        });
       }
     });
   }
@@ -291,9 +331,18 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
       if (delta === null) {
         return { map: snapshot.map, identity: snapshot.identity, delta: null, state: 'none' };
       }
+      // Only the last line of an id counts, and the snapshot must hold exactly that record: a same-revision
+      // record with other content means another writer rewrote the snapshot, which is a mismatch.
+      const lastLine = new Map<string, EvidenceAssessmentRecord>();
+      for (const record of delta.records) {
+        lastLine.set(record.id, record);
+      }
       const relation = relateKeyedDelta(snapshot.identity, delta, (record) => {
+        if (lastLine.get(record.id) !== record) {
+          return true;
+        }
         const held = snapshot.map.get(record.id);
-        return held !== undefined && held.revision >= record.revision;
+        return held !== undefined && JSON.stringify(held) === JSON.stringify(record);
       });
       if (relation === 'applied') {
         const map = new Map(snapshot.map);

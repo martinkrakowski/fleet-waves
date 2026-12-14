@@ -8,8 +8,8 @@
  *
  * Reading classifies a (delta, snapshot) pair, never a guess:
  *  - `applied`: the snapshot is the one the header names, so the delta overlays it;
- *  - `consumed`: the snapshot is another file but already holds every delta record at its revision or later
- *    (a compaction landed between the rename and the unlink), so the delta adds nothing;
+ *  - `consumed`: the snapshot is another file but already holds every delta record exactly (a compaction
+ *    landed between the rename and the unlink), so the delta adds nothing;
  *  - `mismatch`: neither; the caller retries and then fails closed.
  * One trailing unterminated line is a torn append that was never acknowledged and is ignored.
  */
@@ -178,7 +178,8 @@ export async function readKeyedDelta<R>(
 
 /**
  * Pure: how a delta relates to the snapshot it was read against. `isFolded` says whether the snapshot
- * already holds a delta record (same id, revision at least as new).
+ * already holds a delta record exactly (never merely "a later revision": a snapshot another writer rewrote
+ * must read as a mismatch, and the delta is kept).
  */
 export function relateKeyedDelta<R>(
   snapshotIdentity: KeyedSnapshotIdentity | null,
@@ -222,7 +223,7 @@ export async function appendKeyedDeltaLine(
   existing: KeyedDeltaRead<unknown> | null,
   snapshotIdentity: KeyedSnapshotIdentity | null,
   recordLine: string,
-): Promise<void> {
+): Promise<number> {
   const deltaPath = keyedDeltaPath(target);
   const line = `${recordLine}\n`;
   if (Buffer.byteLength(line, 'utf8') > DELTA_MAX_LINE_BYTES) {
@@ -231,23 +232,28 @@ export async function appendKeyedDeltaLine(
   if (existing === null) {
     // An absent delta, or a creation torn before its header completed (read as absent): start clean.
     await fs.rm(deltaPath, { force: true });
+    let createdBytes = 0;
     const handle = await fs.open(
       deltaPath,
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
       0o600,
     );
+    let created = false;
     try {
-      await writeAll(handle, Buffer.from(encodeKeyedDeltaHeader({ base: snapshotIdentity }) + line, 'utf8'));
+      const bytes = Buffer.from(encodeKeyedDeltaHeader({ base: snapshotIdentity }) + line, 'utf8');
+      await writeAll(handle, bytes);
       await handle.sync();
-    } catch (error: unknown) {
-      // A partial creation is cut away: the record was never acknowledged and nothing may read it later.
+      createdBytes = bytes.length;
+      created = true;
+    } finally {
       await handle.close().catch(() => undefined);
-      await fs.rm(deltaPath, { force: true }).catch(() => undefined);
-      throw error;
+      if (!created) {
+        // A partial creation is cut away: the record was never acknowledged and nothing may read it later.
+        await fs.rm(deltaPath, { force: true }).catch(() => undefined);
+      }
     }
-    await handle.close();
     await syncDirectoryOf(deltaPath);
-    return;
+    return createdBytes;
   }
   const handle = await fs.open(deltaPath, fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_NOFOLLOW);
   try {
@@ -265,6 +271,7 @@ export async function appendKeyedDeltaLine(
   } finally {
     await handle.close();
   }
+  return existing.offset + Buffer.byteLength(line, 'utf8');
 }
 
 /** Removes the delta (after a snapshot that holds its records was written); absent is fine. */
@@ -281,9 +288,20 @@ export async function removeKeyedDelta(target: string): Promise<void> {
   await syncDirectoryOf(deltaPath);
 }
 
+/** True when the delta exists. Only ENOENT means absent; any other error is thrown (fail closed). */
 export async function keyedDeltaExists(target: string): Promise<boolean> {
-  return fs.lstat(keyedDeltaPath(target)).then(
-    () => true,
-    () => false,
-  );
+  try {
+    await fs.lstat(keyedDeltaPath(target));
+    return true;
+  } catch (error: unknown) {
+    if ((error as { code?: string } | null)?.code === 'ENOENT') {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/** The bytes a record line occupies in the delta (the line plus its newline). */
+export function keyedDeltaLineBytes(recordLine: string): number {
+  return Buffer.byteLength(`${recordLine}\n`, 'utf8');
 }
