@@ -5,7 +5,7 @@ import {
   readAttemptRecord,
   readCapacityReservationRecord,
 } from '../execution-record-readers.js';
-import { readJournalPullRequestRef } from '../execution-records.js';
+import { readJournalPullRequestRef, runnerMinutesOf } from '../execution-records.js';
 import type { ActionJournalEntryRecord } from '../execution-records.js';
 import { ActionJournalEntry } from '../entities/ActionJournalEntry.js';
 
@@ -475,7 +475,7 @@ describe('execution-record-readers: attempt tightening (D6)', () => {
   });
 
   it('refuses a malformed runnerMinutes', () => {
-    for (const value of ['2', 1.5, -1, NaN]) {
+    for (const value of ['2', 1.5, -1, NaN, Infinity, true, {}, Number.MAX_SAFE_INTEGER + 1]) {
       const malformedAttempt = clone(validAttempt);
       malformedAttempt.usage = { ...malformedAttempt.usage, runnerMinutes: value } as unknown as typeof validAttempt.usage;
       expect(readAttemptRecord(malformedAttempt)).toEqual({
@@ -483,6 +483,60 @@ describe('execution-record-readers: attempt tightening (D6)', () => {
         reason: 'malformed',
       });
     }
+  });
+
+  it('round-trips an integer runnerMinutes value', () => {
+    for (const value of [0, 1, 6, Number.MAX_SAFE_INTEGER]) {
+      const attempt = clone(validAttempt);
+      attempt.usage = { ...attempt.usage, runnerMinutes: value } as typeof validAttempt.usage;
+      const result = readAttemptRecord(attempt);
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.record.usage?.runnerMinutes).toBe(value);
+      }
+    }
+  });
+});
+
+describe('execution-record-readers: runnerMinutesOf boundaries', () => {
+  it('rounds wall seconds up to whole minutes at the boundaries', () => {
+    expect(runnerMinutesOf(0)).toBe(0);
+    expect(runnerMinutesOf(1)).toBe(1);
+    expect(runnerMinutesOf(60)).toBe(1);
+    expect(runnerMinutesOf(61)).toBe(2);
+  });
+
+  it('normalises negative zero to a positive zero', () => {
+    expect(Object.is(runnerMinutesOf(-0), 0)).toBe(true);
+  });
+
+  it('refuses negative, non-finite, non-number and null wall seconds as null', () => {
+    for (const value of [-1, -120, -5, NaN, Infinity, -Infinity, null]) {
+      expect(runnerMinutesOf(value as number | null)).toBeNull();
+    }
+    expect(runnerMinutesOf('60' as unknown as number)).toBeNull();
+  });
+
+  it('refuses a wall-seconds value whose minute count is not a safe integer', () => {
+    expect(runnerMinutesOf(Number.MAX_VALUE)).toBeNull();
+  });
+});
+
+describe('execution-record-readers: hostile runnerMinutes', () => {
+  it('refuses a throwing runnerMinutes getter without running it', () => {
+    let getterCalls = 0;
+    const attempt = clone(validAttempt);
+    const usage = { ...attempt.usage } as Record<string, unknown>;
+    Object.defineProperty(usage, 'runnerMinutes', {
+      enumerable: true,
+      get() {
+        getterCalls += 1;
+        throw new Error('runnerMinutes getter must never run');
+      },
+    });
+    attempt.usage = usage as typeof validAttempt.usage;
+    expect(readAttemptRecord(attempt)).toEqual({ ok: false, reason: 'malformed' });
+    expect(getterCalls).toBe(0);
   });
 });
 
