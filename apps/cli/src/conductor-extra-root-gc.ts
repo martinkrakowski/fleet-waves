@@ -186,7 +186,8 @@ async function forgeSaysDone(
   }
 }
 
-type Verdict = { readonly keep: string | null; readonly uncertain?: boolean };
+/** `strictOk`: the entry also met the uncertain-probe idle window, so a probe that turns uncertain later may not block it. */
+type Verdict = { readonly keep: string | null; readonly uncertain?: boolean; readonly strictOk?: boolean };
 
 /** Applies the guards in order, cheapest first; `keep` is the refusal code, null when every guard held. */
 /** The refusals that need no outside call. */
@@ -265,14 +266,22 @@ async function judge(
   if (recent === null) {
     return { keep: 'unknown', uncertain };
   }
-  return { keep: recent ? 'recent' : null, uncertain };
+  if (recent) {
+    return { keep: 'recent', uncertain };
+  }
+  let strictOk = true;
+  if (state.merged && !uncertain) {
+    strictOk = (await host.anyModifiedSince(worktree.path, nowMs - EXTRA_ROOT_MERGED_UNCERTAIN_IDLE_MS)) === false;
+  }
+  return { keep: null, uncertain, strictOk };
 }
 
 /** Just before removal: the process table and the tracked tree are looked at once more; a change refuses the entry. */
-async function recheckBeforeRemove(input: ExtraRootsInput, path: string): Promise<string | null> {
+async function recheckBeforeRemove(input: ExtraRootsInput, path: string, strictOk: boolean): Promise<string | null> {
   try {
     const busy = await input.host.isCwdOfLiveProcess(path);
-    if (busy === null || busy === 'in-use') {
+    // An uncertain probe is allowed only for an entry that already met the stricter idle window.
+    if (busy === null || busy === 'in-use' || (busy === 'uncertain' && !strictOk)) {
       return 'busy-at-remove';
     }
     const clean = await input.host.isTrackedClean(path);
@@ -372,7 +381,7 @@ async function sweepEntries(
       state.capped = true;
       return;
     }
-    const changed = await recheckBeforeRemove(input, worktree.path);
+    const changed = await recheckBeforeRemove(input, worktree.path, verdict.strictOk !== false);
     if (changed !== null) {
       refuse(state, changed);
       continue;

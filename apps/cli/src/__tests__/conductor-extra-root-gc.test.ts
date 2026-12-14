@@ -349,6 +349,18 @@ describe('the check just before removal', () => {
     expect(host.removed).toEqual(['/srv/wt/app/one']);
   });
 
+  it('free at judgment with 2 hours idle, then uncertain at removal, is refused; with 7 hours idle it is removed', async () => {
+    for (const [idleMs, removed] of [[2 * 3_600_000, 0], [7 * 3_600_000, 1]] as const) {
+      const host = fakeHost({ ancestor: true, idleMs });
+      let probes = 0;
+      host.isCwdOfLiveProcess = async () => (++probes === 1 ? 'free' : 'uncertain');
+      const summary = completed(await run(host));
+      expect(summary.removed).toBe(removed);
+      expect(summary.refusedByCode).toEqual(removed === 0 ? { 'busy-at-remove': 1 } : {});
+      expect(host.removed).toHaveLength(removed);
+    }
+  });
+
   it('a dry run does not re-check, so it lists the same candidates', async () => {
     const host = fakeHost();
     let probes = 0;
