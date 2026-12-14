@@ -3,8 +3,9 @@
 // Every refusal is a fixed status; nothing in a response echoes request content.
 import { decodeJobProtocolFrame, type JobProtocolFrame } from "@fleet/hostd-protocol";
 
-import type { RunnerIdentity } from "./runner-credentials.js";
+import { RUNNER_ID_PATTERN, type RunnerIdentity } from "./runner-credentials.js";
 import { getLeaseStore, readPullVerbs, type BatchFrame } from "./runner-leases.js";
+import { getRunnerLivenessStore } from "./runner-liveness.js";
 
 export const MAX_FRAME_LINES = 4096;
 
@@ -31,6 +32,16 @@ export function handlePull(identity: RunnerIdentity, raw: Buffer | undefined): R
   const verbs = readPullVerbs(parseJson(raw.toString("utf8")));
   if (verbs === null) {
     return BAD;
+  }
+  try {
+    if (typeof identity === "object" && identity !== null && !Array.isArray(identity)) {
+      const runnerId = identity.runnerId;
+      if (typeof runnerId === "string" && RUNNER_ID_PATTERN.test(runnerId)) {
+        getRunnerLivenessStore().record(runnerId);
+      }
+    }
+  } catch {
+    // an unreadable identity records nothing; the lease store refuses it below
   }
   const frames = getLeaseStore().take(identity, verbs);
   if (frames === null) {

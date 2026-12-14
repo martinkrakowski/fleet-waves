@@ -47,7 +47,7 @@ describe("RunnerLivenessStore", () => {
     expect(store.list()).toEqual([]);
 
     clock = 2_000;
-    expect(store.list()).toEqual([{ runnerId: "runner-1", ageMs: 1_000 }]);
+    expect(store.list()).toEqual([{ runnerId: "runner-1", ageMs: 500 }]);
     expect(Object.keys(store.list()[0] ?? {}).sort()).toEqual(["ageMs", "runnerId"]);
   });
 
