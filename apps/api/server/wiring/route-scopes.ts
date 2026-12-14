@@ -42,6 +42,7 @@ const GET_ROUTE_PATTERNS: readonly string[] = [
   "/v1/orchestrators",
   "/v1/heads/:sha/evidence",
   "/v1/todo",
+  "/v1/runners",
 ];
 
 /** Method and pattern -> scope for every mutation (non-GET) route under /v1. */

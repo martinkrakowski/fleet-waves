@@ -154,6 +154,11 @@ describe("requiredScope", () => {
     expect(requiredScope("GET", "/v1/runs/run-01J00000000000000000000000/stop")).toBeNull();
   });
 
+  it("GET /v1/runners with no read scope is refused", () => {
+    expect(requiredScope("GET", "/v1/runners")).toBe("read");
+    expect(requiredScope("POST", "/v1/runners")).toBeNull();
+  });
+
   it("maps the brief preview dry run to read", () => {
     expect(requiredScope("POST", "/v1/briefs/preview")).toBe("read");
     expect(requiredScope("GET", "/v1/briefs/preview")).toBeNull();

@@ -186,6 +186,22 @@ describe("parseRunsBoardEnvelope", () => {
     expect(parseRunDetailEnvelope(detailEnvelopeWithRun(badReason))).toBeNull();
   });
 
+  it("accepts the ci-unreadable park reason", () => {
+    const parkedCard = {
+      ...CARD,
+      parked: {
+        reason: "ci-unreadable",
+        qualifier: null,
+        parkedFrom: "watching-ci",
+        questionId: null,
+        findingCount: null,
+        class: "blocker",
+      },
+    };
+    expect(parseRunsBoardEnvelope(boardEnvelope([parkedCard]))?.kind).toBe("listed");
+    expect(parseRunDetailEnvelope(detailEnvelopeWithRun(parkedCard))).not.toBeNull();
+  });
+
   it("refuses an invalid baseBranch", () => {
     for (const baseBranch of ["", "MAIN", "feature/x", "chain//", "chain/A-B", "main ", "chain/a--b"]) {
       const bad = { ...CARD, baseBranch };
