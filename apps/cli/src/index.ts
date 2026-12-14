@@ -1096,8 +1096,9 @@ against the shell train's recorded queue for one repository (read-only, ids and
 codes only), and moves the cutover record: 'switch' is the one-way door through
 the shadow criteria evidence, and 'retire' closes the record after the 14-day
 rollback window. Run 'fleet-v2 cutover --help'.
-The report group prints the weekly run-journal service report (read-only, one
-JSON document) for the trailing 7 days. Run 'fleet-v2 report --help'.
+The report group prints read-only JSON reports: 'weekly' is the run-journal
+service report for the trailing 7 days and 'lane-usage' is the lane usage cost
+report over a bounded window. Run 'fleet-v2 report --help'.
 
 The relaunch group reports what a relaunch would find and, under an owner
 grant, applies it. relaunch inventory lists, per lane host, the registered
@@ -1137,6 +1138,7 @@ Commands:
   orchestrator attach|status|pending
   killall [--lift]
   report weekly
+  report lane-usage [--since <ISO>] [--until <ISO>] [--infra-usd-per-hour <n>] [--infra-rate-source <label>] [--infra-usd-measured <n>] [--infra-minutes <n>]
   relaunch inventory [--host <name>]
   relaunch plan [--host <name>] [--max-active-runs <n>] [--dispatch-stagger-ms <ms>] [--deadline <iso>] [--now <iso>]
   relaunch request-grant --plan-digest <64 hex> --policy-revision <revision> [--now <iso>]
