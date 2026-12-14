@@ -54,6 +54,7 @@ export type ManageReleaseRefusal =
      * not land.
      */ 'store-restore-failed'
   | 'store-unreadable'
+  | /** The run journal's pending tail could not be folded into its snapshot before the served build changed. */ 'run-journal-compaction-failed'
   | 'failed';
 
 export interface ManageReleasePlan {
