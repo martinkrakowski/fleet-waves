@@ -772,6 +772,7 @@ export function composeExecution(input: ComposeExecutionInput) {
 
   const execution = {
     freeSeatBar,
+    seatCatalog: seatCatalogForFreeSeats,
     lanePlanRepository,
     declarationRepository,
     briefReadRepository,

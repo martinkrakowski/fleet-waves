@@ -36,11 +36,13 @@ import { laneRunJournalState } from '../../domain/lane-run-journal.js';
 import type { SeatHistoryEntry } from '../../domain/seat-selection.js';
 import {
   FREE_SEATS_NOT_ALLOWED_REASON,
+  seatPlanNamesCatalogueSeats,
   selectSeat,
   seatMatchesAssignment,
   seatSelectionRecord,
 } from '../../domain/seat-selection.js';
 import type { FreeSeatBarResolver } from './free-seat-eligibility.js';
+import type { SeatCatalogPort } from '../ports/out/SeatCatalogPort.out-port.js';
 import { isCalendarDateTime } from '../../domain/plain-record-reads.js';
 import {
   ATTEMPT_ID_PATTERN,
@@ -116,6 +118,12 @@ export interface StartLaneRunDependencies {
    * them. Absent: nothing is barred here (the rotation commit and the dispatch check still guard).
    */
   readonly freeSeatBar?: FreeSeatBarResolver;
+  /**
+   * CB17: the installation's seat catalogue. When wired and it holds seats, every start path checks
+   * that the request plan's implementer seats are the catalogue's own (id, tool, model) before any
+   * reserve; an unreadable catalogue refuses. Absent, or an installation with no catalogue: not checked.
+   */
+  readonly seatCatalog?: Pick<SeatCatalogPort, 'readSeatCatalog'>;
   /**
    * First-pass seat rotation (installation `policy.seats.rotate` names `first-pass`).
    * Absent, or `enabled` false: every start takes seat 0, as before. When enabled, a Tier 1
@@ -548,6 +556,21 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         ? committed.seatIndex
         : null;
     };
+    // CB17: a request plan cannot name a seat of its own, so its cost class is always the catalogue's.
+    if (deps.seatCatalog !== undefined) {
+      let catalogRead: ReturnType<SeatCatalogPort['readSeatCatalog']>;
+      try {
+        catalogRead = deps.seatCatalog.readSeatCatalog();
+      } catch {
+        return { outcome: 'refused', reason: 'no-seat-plan' };
+      }
+      if (catalogRead.outcome === 'unknown') {
+        return { outcome: 'refused', reason: 'no-seat-plan' };
+      }
+      if (catalogRead.outcome === 'ok' && !seatPlanNamesCatalogueSeats(planValue, catalogRead.catalog)) {
+        return { outcome: 'refused', reason: 'no-seat-plan' };
+      }
+    }
     // CB17: free-seat eligibility is settled before any reserve, worktree or ticket, for every path
     // (a retry's recorded seat included).
     const ineligibleSeatIds =

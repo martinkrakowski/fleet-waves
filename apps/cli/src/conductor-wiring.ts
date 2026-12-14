@@ -450,6 +450,7 @@ export function buildLiveConductorDriver(
     computeDigest: sha256HexDigest,
     isProxy: types.isProxy,
     freeSeatBar: execution.freeSeatBar,
+    seatCatalog: execution.seatCatalog,
     // Tier 1 starts rotate the first-pass seat when `policy.seats.rotate` names it; Tier 2 never does.
     firstPassRotation: {
       enabled: resolveSeatsPolicy(runtime.installation?.policy).rotate.includes('first-pass'),

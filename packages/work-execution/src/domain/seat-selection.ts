@@ -1134,6 +1134,32 @@ export function unhealthySeatIdsFromCatalog(catalog: unknown): string[] {
 }
 
 /**
+ * CB17: true when every implementer (first-pass and fix) seat of a plan is the catalogue's own seat:
+ * same id, same model and, when the plan names one, the same tool. Against a catalogue that declares seats, a seat it does not
+ * declare carries no cost class the plan can be trusted on, so a plan naming one fails the check.
+ */
+export function seatPlanNamesCatalogueSeats(plan: SeatPlan, catalog: SeatCatalog | null): boolean {
+  const catalogSeats = catalog?.seats ?? [];
+  // A catalogue that declares no seat declares no cost class either: there is nothing to match against.
+  if (catalogSeats.length === 0) {
+    return true;
+  }
+  for (const role of ['first-pass', 'fix'] as const) {
+    for (const planSeat of plan.getSeats(role)) {
+      const declared = catalogSeats.find((candidate) => candidate.id === planSeat.id);
+      if (
+        declared === undefined ||
+        declared.model !== planSeat.model ||
+        (planSeat.tool !== undefined && declared.tool !== planSeat.tool)
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
  * Seat ids of the catalogue that are free (`costClass: "free"`), in file order. A seat with no
  * declared cost class (mapped from a v1 file) is not free: only a declared free seat is ruled out.
  */

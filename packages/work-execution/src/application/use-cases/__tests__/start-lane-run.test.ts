@@ -166,6 +166,7 @@ interface HarnessOptions {
   readonly firstPassRotation?: StartLaneRunDependencies['firstPassRotation'];
   /** CB17: the free seat ids the project may not use. */
   readonly freeSeatBar?: StartLaneRunDependencies['freeSeatBar'];
+  readonly seatCatalog?: StartLaneRunDependencies['seatCatalog'];
 }
 
 function makeHarness(options: HarnessOptions = {}) {
@@ -351,6 +352,7 @@ function makeHarness(options: HarnessOptions = {}) {
     isProxy: types.isProxy,
     ...(options.firstPassRotation === undefined ? {} : { firstPassRotation: options.firstPassRotation }),
     ...(options.freeSeatBar === undefined ? {} : { freeSeatBar: options.freeSeatBar }),
+    ...(options.seatCatalog === undefined ? {} : { seatCatalog: options.seatCatalog }),
   });
 
   return {
@@ -2697,6 +2699,55 @@ describe('free seats and the first pass (CB17)', () => {
     );
     expect(result).toMatchObject({ outcome: 'refused', reason: 'free-seats-not-allowed-for-project' });
     expect(harness.briefCalls).toHaveLength(0);
+  });
+
+  describe('request plans must name catalogue seats', () => {
+    const catalog = {
+      readSeatCatalog: () => ({
+        outcome: 'ok' as const,
+        catalog: {
+          seats: [
+            { id: 'fp-free', tool: 'opencode', model: 'model-example-1', costClass: 'free' },
+            { id: 'fp-paid', tool: 'opencode', model: 'model-example-2', costClass: 'paid' },
+            { id: 'fx-1', tool: 'opencode', model: 'model-example-1', costClass: 'free' },
+          ],
+        },
+      }),
+    };
+    const invented = {
+      ...freePlan,
+      'first-pass': [{ id: 'my-seat', model: 'model-example-2', tool: 'opencode' }],
+    };
+
+    it('a Tier 2 start with an invented seat id carrying a paid model is refused before any reserve', async () => {
+      const harness = makeHarness({ seatCatalog: catalog, freeSeatBar: async () => [] });
+      const result = await harness.useCase.startLaneRun(
+        requestFixture({ tier: 2, brief: briefFixture({ seatPlan: invented, modelAssignment: { ...briefFixture().modelAssignment, model: 'model-example-2' } }) }),
+      );
+      expect(result).toMatchObject({ outcome: 'refused', reason: 'no-seat-plan' });
+      expect(harness.capacityCalls).toHaveLength(0);
+      expect(harness.worktreeCalls).toHaveLength(0);
+    });
+
+    it('a non-rotated Tier 1 start with an invented seat id is refused too', async () => {
+      const commit = { commitSeatSelection: vi.fn() };
+      const harness = makeHarness({
+        seatCatalog: catalog,
+        firstPassRotation: { enabled: false, commit: commit as unknown as NonNullable<StartLaneRunDependencies['firstPassRotation']>['commit'] },
+      });
+      const result = await harness.useCase.startLaneRun(requestFixture({ tier: 1, brief: briefFixture({ seatPlan: invented }) }));
+      expect(result).toMatchObject({ outcome: 'refused', reason: 'no-seat-plan' });
+      expect(harness.capacityCalls).toHaveLength(0);
+    });
+
+    it('a plan of catalogue seats starts, and an unreadable catalogue refuses', async () => {
+      const ok = makeHarness({ seatCatalog: catalog, freeSeatBar: async () => [] });
+      expect((await ok.useCase.startLaneRun(requestFixture({ tier: 2, brief: briefFixture({ seatPlan: freePlan }) }))).outcome).toBe('started');
+      const unknown = makeHarness({ seatCatalog: { readSeatCatalog: () => ({ outcome: 'unknown' as const, reason: 'x' }) } });
+      expect(
+        await unknown.useCase.startLaneRun(requestFixture({ tier: 2, brief: briefFixture({ seatPlan: freePlan }) })),
+      ).toMatchObject({ outcome: 'refused', reason: 'no-seat-plan' });
+    });
   });
 
   it('a single-tool rotated Tier 1 start with an all-free plan refuses before the reserve, worktree and ticket', async () => {

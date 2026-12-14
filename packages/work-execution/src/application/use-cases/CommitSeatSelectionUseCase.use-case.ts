@@ -23,6 +23,7 @@ import {
   FREE_SEATS_NOT_ALLOWED_REASON,
   selectPreMergeSeat,
   selectReviewSeat,
+  seatPlanNamesCatalogueSeats,
   selectSeat,
   type SameModelFamily,
 } from '../../domain/seat-selection.js';
@@ -323,18 +324,8 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
       facts = { ...facts, plan: planCreated.value };
       // CB17: a request plan cannot name a seat of its own: every implementer seat must be the
       // catalogue's seat (same id, tool and model), so its cost class is the catalogue's.
-      const catalogSeats = facts.catalog?.seats ?? [];
-      for (const planRole of ['first-pass', 'fix'] as const) {
-        for (const planSeat of planCreated.value.getSeats(planRole)) {
-          const declared = catalogSeats.find((candidate) => candidate.id === planSeat.id);
-          if (
-            declared === undefined ||
-            declared.model !== planSeat.model ||
-            (planSeat.tool !== undefined && declared.tool !== planSeat.tool)
-          ) {
-            return refused('no-seat-plan', 'request seat plan names a seat that is not in the catalogue');
-          }
-        }
+      if (!seatPlanNamesCatalogueSeats(planCreated.value, facts.catalog)) {
+        return refused('no-seat-plan', 'request seat plan names a seat that is not in the catalogue');
       }
     }
     // CB17: a start that no seat may serve takes no rotation ticket.
