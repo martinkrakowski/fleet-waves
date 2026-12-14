@@ -439,6 +439,7 @@ describe('acceptance blocker kinds (AM3c-1, A11)', () => {
       'threads-unresolved',
       'threads-unreadable',
       'review-missing',
+      'second-review-required',
       'door',
       'stale',
       'other',
