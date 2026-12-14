@@ -3010,6 +3010,31 @@ describe('AdvanceLaneRunUseCase fix-round prepare refusal details (MX7)', () => 
       expect(seen).toEqual([x2.id]);
     });
 
+    it('an attempt with no record (unknown head) between same-head attempts breaks the chain', async () => {
+      const x1 = collectedAttempt();
+      const x2 = { ...x1, id: 'attempt-example-3' };
+      const harness = await makeHarness(
+        { ...runRecord(), attemptIds: [x1.id, 'attempt-example-missing', x2.id] },
+        [x1, x2],
+      );
+      await conduct(harness, 'accepting', NOW);
+      const briefKey = reviewKey('brief-check', 0, HEAD12_A);
+      await appendIntent(harness, briefKey, 'review-' + harness.deps.newUlid(), NOW);
+      await appendResult(harness, briefKey, 'completed', 'review-failed', NOW);
+      const acceptKey = acceptKeyAt(HEAD12_A);
+      await appendIntent(harness, acceptKey, null, NOW);
+      await appendResult(harness, acceptKey, 'completed', 'acceptance-rejected', NOW, 'review-findings');
+      harness.setChangedPaths(['src/ex.ts']);
+      expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+      const seen: string[] = [];
+      harness.setFindReceiptAnswer(async (request) => {
+        seen.push(request.attemptId);
+        return { outcome: 'not-found' };
+      });
+      await advance(harness);
+      expect(seen).toEqual([x2.id]);
+    });
+
     it('gate walk: the receipt filed under an older same-head attempt is carried beside the gate deltas', async () => {
       const [first, second] = twoAttempts();
       const harness = await makeHarness({ ...runRecord(), attemptIds: [first.id, second.id] }, [first, second]);
