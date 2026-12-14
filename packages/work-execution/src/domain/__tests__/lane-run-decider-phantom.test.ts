@@ -95,6 +95,6 @@ describe('a phantom finding parks an active run', () => {
 
   it('a halt wins over the finding', () => {
     const decision = nextLaneRunAction(record(), facts('running', { worktreePhantom: true, halted: true }), NOW);
-    expect(decision).toEqual({ kind: 'park', reason: 'halted', qualifier: null, parkedFrom: 'running' });
+    expect(decision).toEqual({ kind: 'wait', reason: 'halted' });
   });
 });
