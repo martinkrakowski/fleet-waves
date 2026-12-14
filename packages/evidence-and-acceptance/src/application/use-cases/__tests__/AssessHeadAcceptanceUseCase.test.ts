@@ -1046,6 +1046,35 @@ describe('AssessHeadAcceptanceUseCase zero-finding pass and the attempt diff fac
     }
   });
 
+  it('CB21: a large clean diff blocks with the second-review-required kind, not the generic blocker', async () => {
+    const result = await assess(portOf({ outcome: 'read', changedLines: 448, files: [DOMAIN_FILE] }));
+    expect(result.outcome).toBe('blocked');
+    if (result.outcome === 'blocked') {
+      expect(result.blockerDetails.map((blocker) => blocker.kind)).toEqual(['second-review-required']);
+      expect(result.blockers).not.toContain('no read-only independent review passed for this candidate head');
+    }
+  });
+
+  it('CB21: one second review by another reviewer seat with a finding then accepts', async () => {
+    const second = independentReviewReceiptWithFindings(
+      [finding('f-minor', { severity: 'minor' })],
+      { id: 'rr-2', reviewerModel: 'seat-c/reviewer' },
+    );
+    const base = sampleRecord();
+    const record = sampleRecord({ reviewReceipts: [...base.reviewReceipts, second] });
+    const result = await assess(portOf({ outcome: 'read', changedLines: 448, files: [DOMAIN_FILE] }), record);
+    expect(result.outcome).toBe('accepted');
+  });
+
+  it('CB21: small diffs keep the generic path and never ask for a second review', async () => {
+    const result = await assess(portOf({ outcome: 'read', changedLines: 199, files: [DOMAIN_FILE] }));
+    expect(result.outcome).toBe('accepted');
+    const unread = await assess(portOf({ outcome: 'unavailable', reason: 'unreadable' }));
+    if (unread.outcome === 'blocked') {
+      expect(unread.blockerDetails.map((blocker) => blocker.kind)).not.toContain('second-review-required');
+    }
+  });
+
   it('an empty diff refuses a zero-finding pass with its own fixed blocker', async () => {
     const result = await assess(portOf({ outcome: 'read', changedLines: 0, files: [] }));
     expect(result.outcome).toBe('blocked');

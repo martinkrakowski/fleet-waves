@@ -567,7 +567,7 @@ export interface LaneRunFacts {
    * brief-check or code-review receipt carrying findings at the head; absent reads
    * as `other`.
    */
-  readonly acceptanceRejection?: 'review-findings' | 'other';
+  readonly acceptanceRejection?: 'review-findings' | 'second-review-required' | 'other';
   /** `CiStatePort` at `head12` (PC/K6). */
   readonly ci: 'pending' | 'passed' | 'failed' | 'unknown';
   /** GB4: a final `ci` result with reason `ci-failed` is already recorded at this head in this round; absent reads as false. */
@@ -1442,6 +1442,12 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
           if (outcome.kind === 'enter') {
             return enter(outcome.to);
           }
+        }
+        // CB21: a clean large diff needs a second review on another reviewer
+        // seat; the conductor has no second seat to request it from, so the
+        // park names that instead of the generic rejection.
+        if (facts.acceptanceRejection === 'second-review-required') {
+          return park('second-review-unavailable', null);
         }
         return park('acceptance-rejected', null);
       }

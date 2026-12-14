@@ -279,6 +279,7 @@ function collectReviewBlockers(
       .map((disposition) => disposition.findingId),
   );
   let passing = false;
+  let needsSecondReview = false;
   for (const receipt of [...selection.latest, ...selection.notAbout]) {
     const decision = decideReviewReceiptOutcome(receipt, outOfScopeResolvedFindingIds, unresolvedFindingIds, diffFacts);
     if (decision.outcome === 'fail') {
@@ -311,6 +312,18 @@ function collectReviewBlockers(
           ),
         );
       }
+      // CB21: a readable, non-empty large domain/protected diff with a zero-finding
+      // pass needs a second review on a different reviewer seat; the blocker is
+      // added after the loop, and only when no other receipt passes.
+      if (
+        diffFacts !== undefined &&
+        diffFacts !== REVIEW_DIFF_FACTS_UNREADABLE &&
+        diffFacts.files.length > 0 &&
+        receipt.result === 'pass' &&
+        receipt.findings.length === 0
+      ) {
+        needsSecondReview = true;
+      }
       // A diff with no changed files is likewise never a measured small diff.
       if (
         diffFacts !== undefined &&
@@ -335,6 +348,14 @@ function collectReviewBlockers(
     ) {
       passing = true;
     }
+  }
+  if (!passing && needsSecondReview) {
+    blockers.push(
+      acceptanceBlocker(
+        'second-review-required',
+        'a review pass with no findings on a large domain or protected diff needs a second review on a different reviewer seat',
+      ),
+    );
   }
   if (!passing && blockers.length === 0) {
     return [acceptanceBlocker('review-missing', 'no read-only independent review passed for this candidate head')];

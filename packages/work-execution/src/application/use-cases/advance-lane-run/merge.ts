@@ -45,7 +45,7 @@ export interface AcceptanceFacts {
   /** KF-23: the accept retry ordinal at `head12`, or null when no retry is due. */
   readonly acceptanceRetry: number | null;
   /** AR1: why the head's acceptance was rejected; `review-findings` only for the review-blocked rejection. */
-  readonly acceptanceRejection: 'review-findings' | 'other';
+  readonly acceptanceRejection: 'review-findings' | 'second-review-required' | 'other';
   readonly preMerge: 'none' | 'passed' | 'failed' | 'unknown';
   readonly ci: 'pending' | 'passed' | 'failed' | 'unknown';
   readonly pr: {
@@ -196,7 +196,7 @@ function acceptanceRejectionOf(
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
   head12: string | null,
-): 'none' | 'review-findings' | 'unclassified' {
+): 'none' | 'review-findings' | 'second-review-required' | 'unclassified' {
   if (head12 === null) {
     return 'none';
   }
@@ -217,6 +217,9 @@ function acceptanceRejectionOf(
   const final = finalResultOfKey(entries, latestIntentKey);
   if (final === null || final.reasonCode !== 'acceptance-rejected') {
     return 'none';
+  }
+  if (final.detail === 'second-review-required') {
+    return 'second-review-required';
   }
   return final.detail === 'review-findings' ? 'review-findings' : 'unclassified';
 }
@@ -459,8 +462,8 @@ export async function acceptanceFactsOf(
   // never while halted. Every failed read parks as today (`other`).
   const rejectionRead = acceptanceRejectionOf(entries, record.runId, head12);
   let acceptanceRejection: AcceptanceFacts['acceptanceRejection'] = 'other';
-  if (rejectionRead === 'review-findings') {
-    acceptanceRejection = 'review-findings';
+  if (rejectionRead === 'review-findings' || rejectionRead === 'second-review-required') {
+    acceptanceRejection = rejectionRead;
   } else if (
     rejectionRead === 'unclassified' &&
     state === 'accepting' &&
@@ -566,7 +569,14 @@ async function reviewFindingsDetailOf(
   attemptId: string,
   headSha: string,
   blockers: readonly { readonly kind: string }[] | undefined,
-): Promise<'review-findings' | null> {
+): Promise<'review-findings' | 'second-review-required' | null> {
+  if (
+    blockers !== undefined &&
+    blockers.length > 0 &&
+    blockers.every((blocker) => blocker.kind === 'second-review-required')
+  ) {
+    return 'second-review-required';
+  }
   if (blockers === undefined || blockers.length === 0 || blockers.some((blocker) => blocker.kind !== 'other')) {
     return null;
   }

@@ -1902,6 +1902,15 @@ describe('accepting, premerge, PR and CI states', () => {
     });
   });
 
+  it('CB21: a second-review-required rejection parks second-review-unavailable, not acceptance-rejected', () => {
+    const facts = baseFacts({
+      state: 'accepting', acceptance: 'rejected', acceptanceRejection: 'second-review-required',
+    });
+    assertDecision(facts, record({}), decide(record({}), facts), {
+      kind: 'park', reason: 'second-review-unavailable', qualifier: null, parkedFrom: 'accepting',
+    });
+  });
+
   it('AR1: a rejection classified other parks acceptance-rejected', () => {
     const facts = baseFacts({
       state: 'accepting', acceptance: 'rejected', acceptanceRejection: 'other',
