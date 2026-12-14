@@ -2862,6 +2862,234 @@ describe('AdvanceLaneRunUseCase fix-round prepare refusal details (MX7)', () => 
     expect(await refusedPrepareDetailOf(harness)).toBe('prepare-review-receipt-unavailable');
   });
 
+  it('a fix attempt that added no commit still finds the receipt filed under the attempt that was latest at review time', async () => {
+    const first = collectedAttempt();
+    const second: AttemptRecord = { ...first, id: 'attempt-example-2' };
+    const harness = await makeHarness({ ...runRecord(), attemptIds: [first.id, second.id] }, [first, second]);
+    await seedReviewFailure(harness, [blockerFinding()]);
+    const seen: string[] = [];
+    harness.setFindReceiptAnswer(async (request) => {
+      seen.push(request.attemptId);
+      return request.attemptId === first.id
+        ? {
+            outcome: 'found',
+            receipt: {
+              receiptId: 'rcpt-' + request.requestId,
+              requestId: request.requestId,
+              kind: 'code-review',
+              reviewerModel: 'review-model-1',
+              candidateHeadSha: COMMIT_A,
+              verdict: 'failed',
+              findings: [blockerFinding()],
+            },
+          }
+        : { outcome: 'not-found' };
+    });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+    expect(seen).toEqual(['attempt-example-2', 'attempt-example-1']);
+  });
+
+  it('never takes a receipt from an attempt that collected a different head', async () => {
+    const first = collectedAttempt();
+    const base = collectedAttempt('b'.repeat(40));
+    const second: AttemptRecord = { ...base, id: 'attempt-example-2' };
+    const harness = await makeHarness({ ...runRecord(), attemptIds: [first.id, second.id] }, [first, second]);
+    await seedReviewFailure(harness, [blockerFinding()]);
+    const seen: string[] = [];
+    harness.setFindReceiptAnswer(async (request) => {
+      seen.push(request.attemptId);
+      return { outcome: 'not-found' };
+    });
+    expect(await refusedPrepareDetailOf(harness)).toBe('prepare-review-receipt-unavailable');
+    expect(seen).toEqual(['attempt-example-2']);
+  });
+
+  describe('same-head attempts (receipt owners)', () => {
+    const majorReceipt = (request: FindReviewReceiptRequest, summary: string): FindReviewReceiptResult => ({
+      outcome: 'found',
+      receipt: {
+        receiptId: 'rcpt-' + request.requestId + '-' + request.attemptId,
+        requestId: request.requestId,
+        kind: 'brief-check',
+        reviewerModel: 'review-model-1',
+        candidateHeadSha: COMMIT_A,
+        verdict: 'failed',
+        findings: [{ findingId: 'finding-1', severity: 'major', summary, filePath: 'src/ex.ts', line: 4 }],
+      },
+    });
+
+    async function acceptHeadHarness(attempts: readonly AttemptRecord[]): Promise<Harness> {
+      const harness = await makeHarness({ ...runRecord(), attemptIds: attempts.map((a) => a.id) }, attempts);
+      await conduct(harness, 'accepting', NOW);
+      const briefKey = reviewKey('brief-check', 0, HEAD12_A);
+      await appendIntent(harness, briefKey, 'review-' + harness.deps.newUlid(), NOW);
+      await appendResult(harness, briefKey, 'completed', 'review-failed', NOW);
+      const acceptKey = acceptKeyAt(HEAD12_A);
+      await appendIntent(harness, acceptKey, null, NOW);
+      await appendResult(harness, acceptKey, 'completed', 'acceptance-rejected', NOW, 'review-findings');
+      harness.setChangedPaths(['src/ex.ts']);
+      expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+      return harness;
+    }
+
+    const twoAttempts = (): [AttemptRecord, AttemptRecord] => {
+      const first = collectedAttempt();
+      return [first, { ...first, id: 'attempt-example-2' }];
+    };
+
+    it('accept-head walk: receipts under both attempts, the newest attempt (the prior) wins', async () => {
+      const [first, second] = twoAttempts();
+      const harness = await acceptHeadHarness([first, second]);
+      harness.setFindReceiptAnswer(async (request) =>
+        majorReceipt(request, request.attemptId === second.id ? 'newest owner' : 'older owner'),
+      );
+      expect(await advance(harness)).toMatchObject({ result: 'completed', reasonCode: 'prepared' });
+      expect(harness.fixRequests[0]!.numberedFixes).toEqual(['[major] src/ex.ts:4 — newest owner']);
+    });
+
+    it('accept-head walk: the older owner holds the exact receipt', async () => {
+      const [first, second] = twoAttempts();
+      const harness = await acceptHeadHarness([first, second]);
+      harness.setFindReceiptAnswer(async (request) =>
+        request.attemptId === first.id ? majorReceipt(request, 'older owner') : { outcome: 'not-found' },
+      );
+      expect(await advance(harness)).toMatchObject({ result: 'completed', reasonCode: 'prepared' });
+      expect(harness.fixRequests[0]!.numberedFixes).toEqual(['[major] src/ex.ts:4 — older owner']);
+    });
+
+    it('accept-head walk: a missing exact receipt never falls back to a superseded review of an older owner', async () => {
+      const [first, second] = twoAttempts();
+      const harness = await acceptHeadHarness([first, second]);
+      harness.setFindReceiptAnswer(async () => ({ outcome: 'not-found' }));
+      const kindOwners: string[] = [];
+      harness.setFindLatestReceiptAnswer(async (request) => {
+        kindOwners.push(request.attemptId);
+        return request.attemptId === first.id
+          ? {
+              outcome: 'found' as const,
+              receipt: {
+                receiptId: 'rcpt-old',
+                requestId: null,
+                kind: 'brief-check' as const,
+                reviewerModel: 'review-model-1',
+                candidateHeadSha: COMMIT_A,
+                verdict: 'failed' as const,
+                findings: [{ findingId: 'finding-1', severity: 'major' as const, summary: 'superseded', filePath: 'src/ex.ts', line: 4 }],
+              },
+            }
+          : { outcome: 'not-found' as const };
+      });
+      expect(await advance(harness)).toMatchObject({ result: 'refused', reasonCode: 'prepare-refused', detail: 'prepare-no-review-findings' });
+      expect(kindOwners).toEqual([second.id]);
+      expect(harness.fixRequests).toHaveLength(0);
+    });
+
+    it('accept-head walk: when the prior holds the receipt exactly one lookup happens', async () => {
+      const [first, second] = twoAttempts();
+      const harness = await acceptHeadHarness([first, second]);
+      const seen: string[] = [];
+      harness.setFindReceiptAnswer(async (request) => {
+        seen.push(request.attemptId);
+        return majorReceipt(request, 'newest owner');
+      });
+      expect(await advance(harness)).toMatchObject({ result: 'completed', reasonCode: 'prepared' });
+      expect(seen).toEqual([second.id]);
+    });
+
+    it('a different head between same-head attempts (X, Y, X) is never an owner', async () => {
+      const x1 = collectedAttempt();
+      const y = { ...collectedAttempt('b'.repeat(40)), id: 'attempt-example-2' };
+      const x2 = { ...x1, id: 'attempt-example-3' };
+      const harness = await acceptHeadHarness([x1, y, x2]);
+      const seen: string[] = [];
+      harness.setFindReceiptAnswer(async (request) => {
+        seen.push(request.attemptId);
+        return { outcome: 'not-found' };
+      });
+      await advance(harness);
+      expect(seen).toEqual([x2.id]);
+    });
+
+    it('an attempt with no record (unknown head) between same-head attempts breaks the chain', async () => {
+      const x1 = collectedAttempt();
+      const x2 = { ...x1, id: 'attempt-example-3' };
+      const harness = await makeHarness(
+        { ...runRecord(), attemptIds: [x1.id, 'attempt-example-missing', x2.id] },
+        [x1, x2],
+      );
+      await conduct(harness, 'accepting', NOW);
+      const briefKey = reviewKey('brief-check', 0, HEAD12_A);
+      await appendIntent(harness, briefKey, 'review-' + harness.deps.newUlid(), NOW);
+      await appendResult(harness, briefKey, 'completed', 'review-failed', NOW);
+      const acceptKey = acceptKeyAt(HEAD12_A);
+      await appendIntent(harness, acceptKey, null, NOW);
+      await appendResult(harness, acceptKey, 'completed', 'acceptance-rejected', NOW, 'review-findings');
+      harness.setChangedPaths(['src/ex.ts']);
+      expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+      const seen: string[] = [];
+      harness.setFindReceiptAnswer(async (request) => {
+        seen.push(request.attemptId);
+        return { outcome: 'not-found' };
+      });
+      await advance(harness);
+      expect(seen).toEqual([x2.id]);
+    });
+
+    it('gate walk: the receipt filed under an older same-head attempt is carried beside the gate deltas', async () => {
+      const [first, second] = twoAttempts();
+      const harness = await makeHarness({ ...runRecord(), attemptIds: [first.id, second.id] }, [first, second]);
+      await seedReviewFailure(harness, [blockerFinding()], 'brief-check');
+      const seen: string[] = [];
+      harness.setFindReceiptAnswer(async (request) => {
+        seen.push(request.attemptId);
+        return request.attemptId === first.id ? majorReceipt(request, 'older owner') : { outcome: 'not-found' };
+      });
+      await seedGateFailure(harness);
+      await harness.executionJournal.appendJournalEntry({
+        id: second.id + ':accept:' + COMMIT_A + ':0',
+        attemptId: second.id,
+        workOrderId: 'wo-example-1',
+        action: 'accept',
+        baseCommit: COMMIT_A,
+        recordedAtIso: NOW,
+        status: 'completed',
+        sessionId: null,
+        detail: JSON.stringify({ predicate: 'command 1', kind: 'command', verdict: 'fail', exitCode: 1, durationMs: 10, detail: 'x' }),
+      });
+      expect(await advance(harness)).toMatchObject({ result: 'completed', reasonCode: 'prepared' });
+      expect(seen).toEqual([second.id, first.id]);
+      expect(harness.fixRequests[0]!.numberedFixes).toEqual([
+        '[major] src/ex.ts:4 — older owner',
+        '[gate] command 1 — fail, exit 1',
+      ]);
+    });
+
+    it('gate walk: when the prior holds the receipt exactly one lookup happens', async () => {
+      const [first, second] = twoAttempts();
+      const harness = await makeHarness({ ...runRecord(), attemptIds: [first.id, second.id] }, [first, second]);
+      await seedReviewFailure(harness, [blockerFinding()], 'brief-check');
+      const seen: string[] = [];
+      harness.setFindReceiptAnswer(async (request) => {
+        seen.push(request.attemptId);
+        return majorReceipt(request, 'newest owner');
+      });
+      await seedGateFailure(harness);
+      await harness.executionJournal.appendJournalEntry({
+        id: second.id + ':accept:' + COMMIT_A + ':0',
+        attemptId: second.id,
+        workOrderId: 'wo-example-1',
+        action: 'accept',
+        baseCommit: COMMIT_A,
+        recordedAtIso: NOW,
+        status: 'completed',
+        sessionId: null,
+        detail: JSON.stringify({ predicate: 'command 1', kind: 'command', verdict: 'fail', exitCode: 1, durationMs: 10, detail: 'x' }),
+      });
+      expect(await advance(harness)).toMatchObject({ result: 'completed', reasonCode: 'prepared' });
+      expect(seen).toEqual([second.id]);
+    });
+  });
+
   it('prepare-no-brief-package: a prior without a brief package path refuses with its own token', async () => {
     const harness = await makeHarness(runRecord(), [{ ...collectedAttempt(), briefPackagePath: null }]);
     await seedReviewFailure(harness, [blockerFinding()]);

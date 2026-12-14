@@ -59,6 +59,12 @@ export interface RunnerSessionStatus {
 
 export interface StartRunnerSessionRequest {
   readonly attemptId: string;
+  /**
+   * The dispatch run that produced the attempt. Optional on the runner
+   * contract for callers that predate shadow mode, but the shadow decorator
+   * needs it to link the pending ledger entry to its run.
+   */
+  readonly runId?: string;
   readonly worktreePath: string;
   readonly briefPackagePath: string;
   readonly baseCommit: string;
