@@ -59,6 +59,7 @@ import {
   MergeRecordRepositoryAdapter,
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
+  LaneUsageLogFileAdapter,
   LegacyTrainStateReadAdapter,
   ListMergeQueueUseCase,
   ListUnregisteredProjectsUseCase,
@@ -589,6 +590,9 @@ export function composeExecution(input: ComposeExecutionInput) {
   // CL2: one spend ledger instance records a row per collected attempt.
   const spendLedger = new SpendLedgerFileAdapter(stateDir === undefined ? {} : { stateDir });
 
+  // P0-5B: the lane usage telemetry log behind the read-only cost report.
+  const laneUsageLog = new LaneUsageLogFileAdapter(stateDir === undefined ? {} : { stateDir });
+
   // GP-wire: the frozen gate for auto-merge and the conductor. It runs the predicates on the attempt's recorded
   // host through the same recorded-host executor as artifact reads, journals each predicate, and checks the
   // frozen brief's digest with the same SHA-256 prepare uses. `attempt accept` keeps its own instance.
@@ -776,6 +780,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     lanePlanRepository,
     declarationRepository,
     briefReadRepository,
+    laneUsageLog,
     linkPullRequest,
     declareLaneActivity,
     recordBriefRead,
@@ -951,6 +956,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       usage: opencodeUsage,
       processTreeTermination,
       spendLedger,
+      usageLog: laneUsageLog,
       isProxy: types.isProxy,
     }),
     prepareFixAttempt: new PrepareFixAttemptUseCase({
