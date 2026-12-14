@@ -2540,4 +2540,76 @@ describe('first-pass seat rotation at start', () => {
     expect((await start(unwired, 1)).outcome).toBe('started');
     expect(unwired.briefCalls[0]?.modelAssignment.model).toBe('model-example-1');
   });
+
+  it('no capacity takes no ticket, and the same-id retry then takes exactly one', async () => {
+    const commit = ticketCommit();
+    const harness = makeHarness({ firstPassRotation: { enabled: true, commit } });
+    harness.setCapacityAnswer({ outcome: 'no-capacity' });
+    expect((await start(harness, 1)).outcome).toBe('no-capacity');
+    expect(commit.commitSeatSelection).not.toHaveBeenCalled();
+    harness.setCapacityAnswer(null);
+    expect((await start(harness, 1)).outcome).toBe('started');
+    expect(commit.commitSeatSelection).toHaveBeenCalledTimes(1);
+    expect(harness.briefCalls[0]?.modelAssignment.model).toBe('model-example-1');
+  });
+
+  it('a retry of a recorded attempt reuses its seat and takes no ticket, even with the tier or flag changed', async () => {
+    const commit = ticketCommit();
+    await commit.commitSeatSelection({ seatPlan: rotatingPlan });
+    const harness = makeHarness({ firstPassRotation: { enabled: true, commit } });
+    harness.failNextRunCreate();
+    expect((await start(harness, 1)).outcome).toBe('incomplete');
+    const [first] = await harness.attemptRepoStore.listAllAttempts();
+    expect(first?.seatSelection?.seatIndex).toBe(1);
+    commit.commitSeatSelection.mockClear();
+    const retry = await start(harness, 2);
+    expect(retry.outcome).toBe('started');
+    expect(commit.commitSeatSelection).not.toHaveBeenCalled();
+    expect(harness.briefCalls.at(-1)?.modelAssignment.model).toBe('model-example-2');
+    const [after] = await harness.attemptRepoStore.listAllAttempts();
+    expect(after?.seatSelection?.seatIndex).toBe(1);
+  });
+
+  it('a brief-request firstPassSeat auto never reaches prepare, on either tier', async () => {
+    for (const tier of [1, 2] as const) {
+      const harness = makeHarness({ firstPassRotation: { enabled: true, commit: ticketCommit() } });
+      const result = await harness.useCase.startLaneRun(
+        requestFixture({ tier, brief: briefFixture({ seatPlan: rotatingPlan, firstPassSeat: 'auto' }) }),
+      );
+      expect(result.outcome).toBe('started');
+      expect((harness.briefCalls[0] as { firstPassSeat?: unknown }).firstPassSeat).toBeUndefined();
+    }
+  });
+
+  it('the rotated assignment comes from the chosen seat alone: no agent or variant leaks from seat 0', async () => {
+    const plan = {
+      version: 1 as const,
+      'first-pass': [
+        { id: 'fp-1', model: 'model-example-1', tool: 'opencode', agent: 'lane', variant: 'high' },
+        { id: 'fp-2', model: 'model-example-2', tool: 'opencode' },
+      ],
+      fix: [{ id: 'fx-1', model: 'model-example-1', tool: 'opencode' }],
+      review: [],
+    };
+    const commit = ticketCommit();
+    await commit.commitSeatSelection({ seatPlan: plan });
+    const harness = makeHarness({ firstPassRotation: { enabled: true, commit } });
+    const result = await harness.useCase.startLaneRun(requestFixture({ tier: 1, brief: briefFixture({ seatPlan: plan }) }));
+    expect(result.outcome).toBe('started');
+    const assignment = harness.briefCalls[0]?.modelAssignment;
+    expect(assignment?.model).toBe('model-example-2');
+    expect(assignment?.agent).toBeUndefined();
+    expect(assignment?.variant).toBe('default');
+  });
+
+  it('a refused or exhausted commit refuses the start before any worktree or brief', async () => {
+    const commit = {
+      commitSeatSelection: vi.fn(async () => ({ outcome: 'refused' as const, code: 'ticket-conflict' as const, reason: 'x' })),
+    };
+    const harness = makeHarness({ firstPassRotation: { enabled: true, commit } });
+    const result = await start(harness, 1);
+    expect(result.outcome).toBe('incomplete');
+    expect(harness.briefCalls).toHaveLength(0);
+    expect(await harness.attemptRepoStore.listAllAttempts()).toEqual([]);
+  });
 });
