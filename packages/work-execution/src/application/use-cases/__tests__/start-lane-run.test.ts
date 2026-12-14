@@ -40,6 +40,9 @@ import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-ca
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
 import { CancelPreparedAttemptUseCase } from '../CancelPreparedAttemptUseCase.use-case.js';
 import { StartLaneRunUseCase } from '../StartLaneRunUseCase.use-case.js';
+import type { StartLaneRunDependencies } from '../StartLaneRunUseCase.use-case.js';
+import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
+import { selectSeat } from '../../../domain/seat-selection.js';
 import { ReapOrphanReservationsUseCase } from '../ReapOrphanReservationsUseCase.use-case.js';
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { ConductorHaltAdapter } from '../../../infrastructure/adapters/ConductorHaltAdapter.adapter.js';
@@ -159,6 +162,8 @@ interface HarnessOptions {
   readonly withoutRunStop?: boolean;
   /** The cancel of the prepared attempt answers a refusal, as when a concurrent transition moved it. */
   readonly cancelRefuses?: boolean;
+  /** First-pass seat rotation wiring; absent leaves the start unwired for it. */
+  readonly firstPassRotation?: StartLaneRunDependencies['firstPassRotation'];
 }
 
 function makeHarness(options: HarnessOptions = {}) {
@@ -342,6 +347,7 @@ function makeHarness(options: HarnessOptions = {}) {
     cancelPreparedAttempt,
     computeDigest: (content) => DIGEST.slice(0, 8) + String(content.length).padStart(56, '0'),
     isProxy: types.isProxy,
+    ...(options.firstPassRotation === undefined ? {} : { firstPassRotation: options.firstPassRotation }),
   });
 
   return {
@@ -2446,5 +2452,92 @@ describe('StartLaneRunUseCase CI-parity gate freezing (GATE1)', () => {
     expect(harness.capacityCalls).toHaveLength(0);
     expect(harness.worktreeCalls).toHaveLength(0);
     expect(harness.briefCalls).toHaveLength(0);
+  });
+});
+
+describe('first-pass seat rotation at start', () => {
+  const rotatingPlan = {
+    version: 1 as const,
+    'first-pass': [
+      { id: 'fp-1', model: 'model-example-1', tool: 'opencode' },
+      { id: 'fp-2', model: 'model-example-2', tool: 'opencode' },
+      { id: 'fp-3', model: 'model-example-3', tool: 'opencode' },
+    ],
+    fix: [{ id: 'fx-1', model: 'model-example-1', tool: 'opencode' }],
+    review: [],
+  };
+
+  /** A commit that hands out tickets 0, 1, 2, ... and selects through the real domain selector. */
+  function ticketCommit() {
+    let next = 0;
+    const commitSeatSelection = vi.fn(async (request: { readonly seatPlan?: unknown }) => {
+      const ticket = next;
+      next += 1;
+      const plan = SeatPlan.create(request.seatPlan).value!;
+      const picked = selectSeat({ plan, role: 'first-pass', history: [], rotationStart: ticket });
+      if (!picked.ok) {
+        throw new Error('selection failed');
+      }
+      return {
+        outcome: 'selected' as const,
+        role: 'first-pass' as const,
+        seatIndex: picked.seatIndex,
+        seat: picked.seat,
+        ticket,
+        availableCount: 3,
+      };
+    });
+    return { commitSeatSelection };
+  }
+
+  function start(harness: ReturnType<typeof makeHarness>, tier: 1 | 2) {
+    return harness.useCase.startLaneRun(
+      requestFixture({
+        tier,
+        brief: briefFixture({ seatPlan: rotatingPlan }),
+      }),
+    );
+  }
+
+  it('a Tier 1 start takes seat k mod n for ticket k and freezes that seat in the brief', async () => {
+    for (const ticketsBefore of [0, 1, 2, 3]) {
+      const commit = ticketCommit();
+      for (let burned = 0; burned < ticketsBefore; burned += 1) {
+        await commit.commitSeatSelection({ seatPlan: rotatingPlan });
+      }
+      const harness = makeHarness({ firstPassRotation: { enabled: true, commit } });
+      const result = await start(harness, 1);
+      expect(result.outcome).toBe('started');
+      const expectedIndex = ticketsBefore % 3;
+      expect(harness.briefCalls[0]?.modelAssignment.model).toBe('model-example-' + String(expectedIndex + 1));
+      const [attempt] = await harness.attemptRepoStore.listAllAttempts();
+      expect(attempt?.seatSelection?.seatIndex).toBe(expectedIndex);
+    }
+  });
+
+  it('a Tier 2 start stays on seat 0 and takes no ticket, rotation on', async () => {
+    const commit = ticketCommit();
+    for (let burned = 0; burned < 4; burned += 1) {
+      await commit.commitSeatSelection({ seatPlan: rotatingPlan });
+    }
+    commit.commitSeatSelection.mockClear();
+    const harness = makeHarness({ firstPassRotation: { enabled: true, commit } });
+    const result = await start(harness, 2);
+    expect(result.outcome).toBe('started');
+    expect(commit.commitSeatSelection).not.toHaveBeenCalled();
+    expect(harness.briefCalls[0]?.modelAssignment.model).toBe('model-example-1');
+    const [attempt] = await harness.attemptRepoStore.listAllAttempts();
+    expect(attempt?.seatSelection?.seatIndex).toBe(0);
+  });
+
+  it('with rotation off, or unwired, a Tier 1 start is unchanged: seat 0, assignment checked, no ticket', async () => {
+    const commit = ticketCommit();
+    const off = makeHarness({ firstPassRotation: { enabled: false, commit } });
+    expect((await start(off, 1)).outcome).toBe('started');
+    expect(commit.commitSeatSelection).not.toHaveBeenCalled();
+    expect(off.briefCalls[0]?.modelAssignment.model).toBe('model-example-1');
+    const unwired = makeHarness();
+    expect((await start(unwired, 1)).outcome).toBe('started');
+    expect(unwired.briefCalls[0]?.modelAssignment.model).toBe('model-example-1');
   });
 });
