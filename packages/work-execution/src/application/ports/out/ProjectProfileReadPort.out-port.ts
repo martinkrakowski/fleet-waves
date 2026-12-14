@@ -26,6 +26,19 @@ export interface ProjectProfileView {
    * resolve against it.
    */
   readonly defaultBranch?: string | null;
+
+  /**
+   * True only when the operator-set runner capability `shellTestRunner` is the boolean `true`: the
+   * project's gates may run `sh tests/<name>.test.sh`. Absent means false.
+   */
+  readonly shellTestRunner?: boolean;
+
+  /**
+   * True only when the profile's `allowFreeSeats` is the boolean `true`: seats with
+   * `costClass: "free"` may run this project's lanes (public repositories only).
+   * Absent means false (fail closed): a profile that never declared it allows none.
+   */
+  readonly allowFreeSeats?: boolean;
 }
 
 export interface ProjectProfileReadPort {

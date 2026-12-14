@@ -29,6 +29,8 @@ import { runCli } from '../../index.js';
 import type { TunnelSpawner } from '../../runner-tunnel.js';
 import { buildLiveConductorDriver, type ConductorDriver } from '../../conductor-wiring.js';
 import { processHasArgument, resolveE2eDir, startE2eFixture, type E2eFixture } from './fixture.js';
+import { grantCapabilities } from '../capability-grant-fixture.js';
+import { ephemeralOwnerKey } from '../signed-decision-fixture.js';
 
 /** [0-9A-HJKMNP-TV-Z]: the ULID charset minus I, L, O and U. */
 const ID_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -285,6 +287,7 @@ function buildConductedInstallation(
   laneAuthFile: string,
   maxLanes: number,
   autoMerge = false,
+  fixModel: string = IMPLEMENTER_MODEL,
 ): FleetInstallationV2 {
   return {
     schemaVersion: 2,
@@ -322,6 +325,24 @@ function buildConductedInstallation(
         id: 'implementer',
         tool: 'opencode',
         model: IMPLEMENTER_MODEL,
+        agent: seatAgent,
+        roles: ['implementer'],
+        costClass: 'plan-quota',
+      },
+      // The frozen plan's own seats: a request plan must name catalogue seats (CB17), so the
+      // fixture declares them with the plan-quota cost class its lanes run on.
+      {
+        id: 'fp-1',
+        tool: 'opencode',
+        model: IMPLEMENTER_MODEL,
+        agent: seatAgent,
+        roles: ['implementer'],
+        costClass: 'plan-quota',
+      },
+      {
+        id: 'fx-1',
+        tool: 'opencode',
+        model: fixModel,
         agent: seatAgent,
         roles: ['implementer'],
         costClass: 'plan-quota',
@@ -975,6 +996,7 @@ export async function startConductedFixture(
       laneAuthFile,
       options?.secondRun === true ? 2 : 1,
       options?.autoMerge === true,
+      options?.fixModel ?? IMPLEMENTER_MODEL,
     );
     const written = writeInstallationV2(installation);
     const parsed = parseInstallation(JSON.parse(written));
@@ -1004,9 +1026,12 @@ export async function startConductedFixture(
       openPullRequests,
     });
     const review = makeReviewSpawn(options?.reviewVerdicts ?? []);
+    // The owner's capability grant is signed with an ephemeral key the runtime pins.
+    const capabilityOwnerKey = ephemeralOwnerKey();
     const buildRuntime = (installationForRuntime: FleetInstallationV2): FleetCliRuntime => {
       return createFleetCliRuntime({
         stateDir: e2e.stateDir,
+        ownerPublicKey: capabilityOwnerKey.ownerPublicKey,
         installation: installationForRuntime,
         loadInstallationForAutoMerge: () => ({
           status: 'loaded' as const,
@@ -1033,6 +1058,12 @@ export async function startConductedFixture(
     let currentRuntime: FleetCliRuntime = runtime;
 
     // --- project profile + work order ------------------------------------
+    const CAPABILITIES = {
+      networkEgressRestricted: true,
+      cpuAndMemoryLimited: true,
+      processTreeTermination: true,
+      filesystemScope: 'scoped-worktree',
+    } as const;
     const profileResult = await runtime.coordination.registerProjectProfile.execute({
       projectId: PROJECT_ID,
       displayName: 'Example Project',
@@ -1040,12 +1071,15 @@ export async function startConductedFixture(
       designatedDispatcherHost: 'orchestrator-host',
       policyRevision: POLICY_REVISION,
       maxConcurrentLanes: options?.secondRun === true ? 2 : 1,
-      runnerCapabilities: {
-        networkEgressRestricted: true,
-        cpuAndMemoryLimited: true,
-        processTreeTermination: true,
-        filesystemScope: 'scoped-worktree',
-      },
+      // CB17: explicit; the fixture's seats are plan-quota, so no free seat is in play.
+      allowFreeSeats: false,
+      capabilityGrantId: await grantCapabilities(
+        { runtime, stateDir: e2e.stateDir, ownerKey: capabilityOwnerKey },
+        PROJECT_ID,
+        CAPABILITIES,
+        'create',
+      ),
+      runnerCapabilities: CAPABILITIES,
       clones: { 'lane-host': { path: clonePath, worktreeRoot } },
     });
     if (profileResult.outcome !== 'registered') {
@@ -1133,7 +1167,7 @@ export async function startConductedFixture(
       acceptanceSpec: {
         commitRequired: true,
         diffCheck: true,
-        commands: [{ argv: ['true'] }],
+        commands: [{ argv: ['node', '--eval', 'process.exit(0)'] }],
       },
       stepLimit: 10,
       timeLimitSeconds: 300,

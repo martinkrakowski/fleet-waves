@@ -9,6 +9,7 @@
 import {
   conductorRevision,
   resolveConductorPolicy,
+  resolveSeatsPolicy,
   type FleetInstallation,
   type ResolvedConductorPolicy,
 } from '@fleet/installation';
@@ -35,7 +36,8 @@ import {
   type ConductorHaltAdapter,
   type ConductorPassTracePort,
   type ExecutionJournalAdapter,
-  type LaneRunJournalAdapter,
+  LaneRunJournalAdapter,
+  RUN_JOURNAL_LOCK_WAIT_MS,
   type LaneRunRepositoryAdapter,
   type KillallHaltMarkerPort,
   type ReserveExecutionCapacityCandidateHost,
@@ -88,6 +90,9 @@ export function laneRunnerCandidateHosts(
       reviewRoute,
       // AB-TP3B: rank and availability pass through only when present, so an
       // unranked installation keeps the exact candidate shape it had before.
+      ...(host.runner.kind === 'opencode' && host.runner.projects !== undefined
+        ? { projects: host.runner.projects }
+        : {}),
       ...(host.runner.rank !== undefined ? { rank: host.runner.rank } : {}),
       ...(host.runner.availability !== undefined
         ? { availability: host.runner.availability }
@@ -325,10 +330,22 @@ export function buildLiveConductorDriver(
       .filter((host) => host.transport === 'ssh' && host.kind === 'opencode')
       .map((host) => host.name),
   );
+  // Everything the live driver pass uses to append (the pass, advance and start) waits 60 s for the journal
+  // lock: its appends queue behind each other on a large journal. Every consumer outside the pass, the orphan
+  // reaper and the daemon included, keeps the 10 s default so an abandoned append cannot land after its caller's budget. In memory there is one shared store.
+  const passRunJournal =
+    options.stateDir === undefined || options.stateDir.trim().length === 0
+      ? conductor.laneRunJournal
+      : new LaneRunJournalAdapter({
+          stateDir: options.stateDir,
+          lockTimeoutMs: RUN_JOURNAL_LOCK_WAIT_MS,
+          verifyFence: (token, nowIso, runId) =>
+            runId === null ? Promise.resolve('no-lease') : conductor.laneRunRepository.verifyFence(runId, token, nowIso),
+        });
   const admission = new LaneRunAdmissionAdapter({
     reserve: execution.reserveExecutionCapacity,
     runRepo: conductor.laneRunRepository,
-    runJournal: conductor.laneRunJournal,
+    runJournal: passRunJournal,
     workOrderRepo: execution.workOrderRepository,
     attemptRepo: execution.attemptRepository,
     executionJournal: execution.executionJournal,
@@ -357,7 +374,7 @@ export function buildLiveConductorDriver(
   const passRecorder = new PassPhaseRecorder();
   const advance = new AdvanceLaneRunUseCase({
     runRepo: conductor.laneRunRepository,
-    runJournal: conductor.laneRunJournal,
+    runJournal: passRunJournal,
     attemptRepo: execution.attemptRepository,
     executionJournal: execution.executionJournal,
     artifactPort: execution.attemptArtifact,
@@ -386,8 +403,11 @@ export function buildLiveConductorDriver(
     sameModelFamily: (left, right) =>
       isSameModelFamily(underlyingModelFamily(left), underlyingModelFamily(right)),
     workOrderRepo: execution.workOrderRepository,
+    // The fix round re-resolves the project's shellTestRunner gate opt-in from the stored profile.
+    profileRead: conductor.profileRead,
     workOrderRelease: execution.workOrderRepository,
     prepareFixAttempt: execution.prepareFixAttempt,
+    freeSeatBar: execution.freeSeatBar,
     prepareBrief: execution.prepareBriefPackage,
     // K6-8: the conductor's acceptance, PR, push, merge and park ports.
     acceptanceAssessment: execution.acceptanceAssessment,
@@ -424,10 +444,18 @@ export function buildLiveConductorDriver(
     prepareBrief: execution.prepareBriefPackage,
     attemptRepo: execution.attemptRepository,
     runRepo: conductor.laneRunRepository,
-    runJournal: conductor.laneRunJournal,
+    runJournal: passRunJournal,
+    newEntryId: conductor.newUlid,
     cancelPreparedAttempt,
     computeDigest: sha256HexDigest,
     isProxy: types.isProxy,
+    freeSeatBar: execution.freeSeatBar,
+    seatCatalog: execution.seatCatalog,
+    // Tier 1 starts rotate the first-pass seat when `policy.seats.rotate` names it; Tier 2 never does.
+    firstPassRotation: {
+      enabled: resolveSeatsPolicy(runtime.installation?.policy).rotate.includes('first-pass'),
+      commit: execution.commitSeatSelection,
+    },
   });
   const passTrace = new ConductorPassTraceAdapter({
     stateDir: options.stateDir,
@@ -455,7 +483,7 @@ export function buildLiveConductorDriver(
     ...buildConductorDriver({
       driverLease: conductor.driverLease,
       runRepo: conductor.laneRunRepository,
-      runJournal: conductor.laneRunJournal,
+      runJournal: passRunJournal,
       halt: conductor.halt,
       killallHalt: conductor.killallHalt,
       resume: conductor.resumeLaneRun,

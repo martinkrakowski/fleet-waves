@@ -6,7 +6,11 @@
  * probe because the old probe no longer describes the current checkout.
  */
 
-import type { ProjectProfileRecord } from '../../domain/coordination-records.js';
+import {
+  snapshotRunnerCapabilities,
+  type ProjectProfileRecord,
+} from '../../domain/coordination-records.js';
+import { sameCapabilities, type ProjectCapabilityGuard } from './project-capability-guard.js';
 import type { InstallationReferencePort } from '../ports/out/InstallationReferencePort.out-port.js';
 import type { ProjectProfileRepositoryPort } from '../ports/out/ProjectProfileRepositoryPort.out-port.js';
 import type {
@@ -27,6 +31,8 @@ import {
 export interface UpdateProjectProfileDependencies {
   readonly profileRepo: ProjectProfileRepositoryPort;
   readonly installationRefs?: InstallationReferencePort;
+  /** The owner-grant check for a `runnerCapabilities` change; without it a capability change is refused. */
+  readonly capabilityGuard?: ProjectCapabilityGuard;
 }
 
 const ALLOWED_CHANGE_FIELDS = new Set([
@@ -37,6 +43,7 @@ const ALLOWED_CHANGE_FIELDS = new Set([
   'maxConcurrentLanes',
   'runnerCapabilities',
   'defaultBranch',
+  'allowFreeSeats',
   'clones',
   'gateProcedures',
   'defaultAllowedPathPrefixes',
@@ -80,10 +87,40 @@ export class UpdateProjectProfileUseCase implements UpdateProjectProfilePort {
     if (changesError !== null) {
       return { outcome: 'rejected', reason: changesError };
     }
+    // One descriptor-safe snapshot of the proposed map feeds both the grant
+    // digest and the persisted write.
+    let capabilities: Readonly<Record<string, boolean | string>> | undefined;
+    if (request.changes.runnerCapabilities !== undefined) {
+      const snapshot = snapshotRunnerCapabilities(request.changes.runnerCapabilities);
+      if (snapshot === null) {
+        return { outcome: 'rejected', reason: 'runnerCapabilities must be a map of boolean or string values' };
+      }
+      capabilities = snapshot;
+    }
     // The composition root supplies the clock; no authority depends on it here.
     const nowIso = isFilled(request.nowIso) ? request.nowIso : new Date().toISOString();
-    const merged = this.buildMergedRecord(stored, request.changes, nowIso);
-    return this.persistUpdatedProfile(this.deps, projectId, merged);
+    const merged = this.buildMergedRecord(stored, request.changes, nowIso, capabilities);
+    const grantCheck =
+      capabilities !== undefined && !sameCapabilities(capabilities, stored.runnerCapabilities)
+        ? (persisted: Readonly<Record<string, boolean | string>>) =>
+          this.checkCapabilityGrant(projectId, stored.revision, persisted, request)
+        : undefined;
+    return this.persistUpdatedProfile(this.deps, projectId, merged, grantCheck);
+  }
+
+  private async checkCapabilityGrant(
+    projectId: string,
+    baseRevision: number,
+    capabilities: Readonly<Record<string, boolean | string>>,
+    request: UpdateProjectProfileRequest,
+  ): Promise<string | null> {
+    const guard = this.deps?.capabilityGuard;
+    if (guard === undefined) {
+      return 'runnerCapabilities change needs an owner grant (project:capabilities); no grant check is configured';
+    }
+    const grantId = typeof request.capabilityGrantId === 'string' ? request.capabilityGrantId : undefined;
+    const verdict = await guard({ projectId, capabilities, baseRevision, grantId });
+    return verdict.outcome === 'authorized' ? null : verdict.reason;
   }
 
   private checkEditableProfile(
@@ -127,6 +164,7 @@ export class UpdateProjectProfileUseCase implements UpdateProjectProfilePort {
     stored: ProjectProfileRecord,
     changes: UpdateProjectProfileRequest['changes'],
     nowIso: string,
+    capabilities: Readonly<Record<string, boolean | string>> | undefined,
   ): ProjectProfileRecord {
     return {
       ...stored,
@@ -144,10 +182,7 @@ export class UpdateProjectProfileUseCase implements UpdateProjectProfilePort {
         changes.defaultAllowedPathPrefixes,
         stored.defaultAllowedPathPrefixes,
       ),
-      runnerCapabilities:
-        changes.runnerCapabilities !== undefined
-          ? Object.freeze({ ...changes.runnerCapabilities })
-          : stored.runnerCapabilities,
+      runnerCapabilities: capabilities !== undefined ? capabilities : stored.runnerCapabilities,
       lastProbe:
         changes.repository !== undefined || changes.clones !== undefined ? null : stored.lastProbe,
       revision: stored.revision + 1,
@@ -159,13 +194,17 @@ export class UpdateProjectProfileUseCase implements UpdateProjectProfilePort {
     deps: UpdateProjectProfileDependencies,
     projectId: string,
     merged: ProjectProfileRecord,
+    grantCheck: ((persisted: Readonly<Record<string, boolean | string>>) => Promise<string | null>) | undefined,
   ): Promise<UpdateProjectProfileResult> {
     const parsed = parseProfileRecord(merged, 'profile update was refused');
     if ('reason' in parsed) {
       return { outcome: 'rejected', reason: parsed.reason };
     }
+    // Every other validation answers first; the owner-grant check is the last
+    // gate before the write.
     const refusal =
       checkInstallationNames(deps.installationRefs, parsed.profile) ??
+      (grantCheck !== undefined ? await grantCheck(parsed.profile.runnerCapabilities) : null) ??
       (await saveProfileWithConflictCheck(deps.profileRepo, parsed.profile, projectId));
     if (refusal !== null) {
       return { outcome: 'rejected', reason: refusal };

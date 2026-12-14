@@ -69,6 +69,8 @@ import {
   CollectAttemptArtifactsUseCase,
   CommitEditOnlyAttemptUseCase,
   CommitSeatSelectionUseCase,
+  type FreeSeatBarResolver,
+  type SeatCatalogPort,
   ListHeldWorkOrdersUseCase,
   ListStaleWorkOrdersUseCase,
   ConductorForgeGrantAdapter,
@@ -1183,6 +1185,10 @@ export interface FleetCliRuntime {
     readonly prepareBriefPackage: PrepareBriefPackageUseCase;
     /** SR5a: the seat commit behind `brief prepare --firstPassSeat auto`. */
     readonly commitSeatSelection: CommitSeatSelectionUseCase;
+    /** CB17: the free seat ids a work order's project may not use (its profile's `allowFreeSeats`). */
+    readonly freeSeatBar: FreeSeatBarResolver;
+    /** CB17: the installation's seat catalogue, for the start's request-plan check. */
+    readonly seatCatalog: Pick<SeatCatalogPort, 'readSeatCatalog'>;
     /** CO17c: one brief-author seat session per brief; the CLI never dispatches. */
     readonly authorBrief: AuthorBriefUseCase;
     readonly reserveExecutionCapacity: ReserveExecutionCapacityUseCase;
@@ -2069,6 +2075,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     runJournal: conductor.laneRunJournal,
     cutoverJournal,
     computeDigest: sha256HexDigest,
+    profileRead: conductor.profileRead,
     mintEntryId: daemon.newUlid,
     now: daemon.now,
   });

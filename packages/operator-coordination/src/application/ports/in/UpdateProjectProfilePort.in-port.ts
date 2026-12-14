@@ -21,10 +21,13 @@ export interface UpdateProjectProfileRequest {
     readonly maxConcurrentLanes: number;
     readonly runnerCapabilities: Readonly<Record<string, boolean | string>>;
     readonly defaultBranch: string | null;
+    readonly allowFreeSeats: boolean;
     readonly clones: Readonly<Record<string, ProjectCloneRecord>>;
     readonly gateProcedures: readonly string[];
     readonly defaultAllowedPathPrefixes: readonly string[];
   }>;
+  /** The `project:capabilities` grant id; required only when `changes.runnerCapabilities` differs from the stored map. */
+  readonly capabilityGrantId?: string;
   readonly nowIso?: string;
 }
 

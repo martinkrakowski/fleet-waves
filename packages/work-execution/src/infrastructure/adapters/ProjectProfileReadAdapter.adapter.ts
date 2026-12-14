@@ -74,6 +74,19 @@ function isStringArray(value: unknown): value is readonly string[] {
   return Array.isArray(value) && value.every((item) => typeof item === 'string');
 }
 
+function readShellTestRunner(capabilities: unknown): boolean {
+  if (!isPlainObject(capabilities)) {
+    return false;
+  }
+  const descriptor = Object.getOwnPropertyDescriptor(capabilities, 'shellTestRunner');
+  return descriptor !== undefined && 'value' in descriptor && descriptor.value === true;
+}
+
+function readAllowFreeSeats(profile: Record<string, unknown>): boolean {
+  const descriptor = Object.getOwnPropertyDescriptor(profile, 'allowFreeSeats');
+  return descriptor !== undefined && 'value' in descriptor && descriptor.value === true;
+}
+
 function mapProfile(projectId: string, profile: Record<string, unknown>): ProjectProfileView {
   if (typeof profile.projectId !== 'string' || profile.projectId !== projectId) {
     throw malformed(projectId);
@@ -125,6 +138,8 @@ function mapProfile(projectId: string, profile: Record<string, unknown>): Projec
     gateProcedures: profile.gateProcedures,
     revision: profile.revision as number,
     defaultBranch,
+    ...(readShellTestRunner(profile.runnerCapabilities) ? { shellTestRunner: true } : {}),
+    ...(readAllowFreeSeats(profile) ? { allowFreeSeats: true } : {}),
     ...(laneCap !== undefined && laneCap !== null ? { maxConcurrentLanes: laneCap as number } : {}),
   };
 }

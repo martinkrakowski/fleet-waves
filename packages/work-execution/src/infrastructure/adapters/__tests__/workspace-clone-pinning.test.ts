@@ -278,6 +278,7 @@ describe('StartLaneRunUseCase expected repository', () => {
       },
       halt: new ConductorHaltAdapter(),
       capacity: {
+        hostServesProject: () => ({ serves: true }),
         reserveFirst: async () => ({
           outcome: 'reserved' as const,
           hostName: 'lane-example',

@@ -45,7 +45,12 @@ export type StartLaneRunResult =
    * marker reads halted or unreadable; checked before any write, so nothing
    * was written.
    */
-  | { readonly outcome: 'refused'; readonly reason: StartLaneRunRefusal }
+  | {
+      readonly outcome: 'refused';
+      readonly reason: StartLaneRunRefusal;
+      /** Set with `no-project-host`: names the project and `hosts.<name>.runner.projects`. */
+      readonly detail?: string;
+    }
   | {
       readonly outcome: 'no-capacity';
       /** Closed code for why admission refused; absent when the use case cannot name one. */
@@ -76,9 +81,12 @@ export type StartLaneRunRefusal =
   | 'no-acceptance-spec'
   | 'pr-notes-missing'
   | 'no-first-pass-seat'
+  /** CB17: every first-pass seat is a free seat and the project's profile does not allow free seats. */
+  | 'free-seats-not-allowed-for-project'
   | 'run-exists'
   | 'no-host'
   | 'no-review-route'
+  | 'no-project-host'
   | 'reserve-refused'
   | 'base-branch-missing'
   | 'unsupported-base-branch'

@@ -29,7 +29,7 @@ import {
   laneRunStopsIssued,
   laneRunTimedOut,
 } from '../../../domain/lane-run-step-facts.js';
-import { head12Of } from '../../../domain/lane-run-keys.js';
+import { buildLaneRunStepKey, head12Of } from '../../../domain/lane-run-keys.js';
 import { readBoundedDenseArray, readDataProperty } from '../../../domain/plain-record-reads.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type {
@@ -44,7 +44,7 @@ import { selectImplementerSeatFromLane } from '../gather-seat-selection-facts.js
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
-import { performPark } from './step-context.js';
+import { appendRunIntent, appendRunResult, performPark } from './step-context.js';
 import { conductorTimeLimitSeconds, manifestTimeLimitSeconds, readVerifiedFrozenManifest } from './frozen-manifest.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import { reviewFactsOf } from './review-fix.js';
@@ -313,6 +313,8 @@ export async function gatherFacts(ctx: AdvanceStepContext,
       ? await worktreeCleanOf(ctx, latest)
       : false;
 
+  const freeSeatBar = ctx.deps.freeSeatBar === undefined ? [] : await ctx.deps.freeSeatBar(record.workOrderId);
+
   const facts: LaneRunFacts = {
     state,
     halted: request.halted,
@@ -322,7 +324,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     pendingIntent: laneRunJournalPendingIntent(entries, record.runId),
     admission: admitted ? 'admitted' : 'no-capacity',
     costCeilingReached,
-    implementerSeat: implementerSeatOf(record, state, entries, attemptRecords, ctx.deps.sameModelFamily, ctx.deps.escalationSeat),
+    implementerSeat: implementerSeatOf(record, state, entries, attemptRecords, ctx.deps.sameModelFamily, ctx.deps.escalationSeat, freeSeatBar),
     ...(state === 'fixing' && laneRunSeatEscalated(entries, record.runId) ? { seatEscalated: true } : {}),
     reviewSeat: review.reviewSeat,
     roundSeatIndexes,
@@ -363,7 +365,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     prepareRefusedAtFixRound: prepareRefusedAtFixRoundOf(entries, record),
     merge: acceptance.merge,
   };
-  return { facts, deadlineUnknown, latestAttempt: latest, attemptRecords };
+  return { facts, deadlineUnknown, latestAttempt: latest, attemptRecords, freeSeatBar };
 }
 
 /**
@@ -470,7 +472,7 @@ export function refreshGatheredJournalFacts(
       stopMode: stopFacts.stopMode,
       stopRequestedAtIso: stopFacts.stopRequestedAtIso,
       pendingIntent: laneRunJournalPendingIntent(entries, record.runId),
-      implementerSeat: implementerSeatOf(record, state, entries, gathered.attemptRecords, ctx.deps.sameModelFamily, ctx.deps.escalationSeat),
+      implementerSeat: implementerSeatOf(record, state, entries, gathered.attemptRecords, ctx.deps.sameModelFamily, ctx.deps.escalationSeat, gathered.freeSeatBar ?? []),
       ...(state === 'fixing' && laneRunSeatEscalated(entries, record.runId) ? { seatEscalated: true } : {}),
       reviewSeat: review.reviewSeat,
       attempt,
@@ -521,6 +523,7 @@ export function implementerSeatOf(
   attemptRecords: readonly (AttemptRecord | null)[],
   sameFamily?: SameModelFamily,
   escalationSeat?: string | null,
+  freeSeatBar: readonly string[] = [],
 ): LaneRunSeatFact {
   const first = attemptRecords[0] ?? null;
   if (first === null || first.seatPlan === null || first.seatPlan === undefined) {
@@ -544,7 +547,10 @@ export function implementerSeatOf(
       // The seat the decision recorded wins, but only while it is still the configured one.
       const recorded = record.seatEscalation?.seat;
       const wanted = recorded === undefined || recorded === configured ? configured : '';
-      const seatIndex = wanted === '' ? -1 : planResult.value.getSeats('fix').findIndex((seat) => seat.id === wanted);
+      const seatIndex =
+        wanted === '' || freeSeatBar.includes(wanted)
+          ? -1
+          : planResult.value.getSeats('fix').findIndex((seat) => seat.id === wanted);
       return seatIndex >= 0 ? { ok: true, seatIndex } : { ok: false };
     }
   }
@@ -562,7 +568,10 @@ export function implementerSeatOf(
     const inPlan = Number.isSafeInteger(recorded.seatIndex) &&
       recorded.seatIndex >= 0 &&
       recorded.seatIndex < planResult.value.getSeats(role).length;
-    return inPlan ? { ok: true, seatIndex: recorded.seatIndex } : { ok: false };
+    const recordedSeat = inPlan ? planResult.value.getSeats(role)[recorded.seatIndex] : undefined;
+    return recordedSeat !== undefined && !freeSeatBar.includes(recordedSeat.id)
+      ? { ok: true, seatIndex: recorded.seatIndex }
+      : { ok: false };
   }
   if (planResult.value.getSeats('review').length > 0 && sameFamily === undefined) {
     return { ok: false };
@@ -575,11 +584,53 @@ export function implementerSeatOf(
     attemptRecords,
     entries,
     runId: record.runId,
+    ineligibleSeatIds: freeSeatBar,
   });
   if (selected.ok) {
     return { ok: true, seatIndex: selected.seatIndex };
   }
   return { ok: false };
+}
+
+/**
+ * CB2b: a refused admission for a project no host serves is recorded as a
+ * refused result on the attempt's dispatch key, where the park detail reads
+ * it, so an operator sees `no-project-host` and not only `step-refused
+ * dispatch`. The key is the one the decider mints for this attempt's
+ * dispatch; on resume the refused result takes the same pivot as any refused
+ * dispatch. Any other refusal keeps its shape (nothing is written). Best
+ * effort: a journal that cannot take the entries never blocks the park.
+ */
+async function recordAdmissionRefusal(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  attempt: LaneRunAttemptFact,
+  reason: string,
+  request: AdvanceLaneRunRequest,
+): Promise<void> {
+  if (!reason.startsWith('no-project-host')) {
+    return;
+  }
+  try {
+    const built = buildLaneRunStepKey({
+      runId: record.runId,
+      round: attempt.round,
+      step: 'dispatch',
+      seatIndex: attempt.seatIndex,
+      attemptOrdinal: record.attemptIds.indexOf(attempt.attemptId) + 1,
+      head12: null,
+      retry: null,
+    });
+    if (!built.ok) {
+      return;
+    }
+    if ((await appendRunIntent(ctx, request, built.key, null)) !== null) {
+      return;
+    }
+    await appendRunResult(ctx, request, built.key, 'refused', 'dispatch-refused', 'no-project-host');
+  } catch {
+    // The park below still records the refusal.
+  }
 }
 
 /**
@@ -603,6 +654,7 @@ export async function performAdmissionWait(ctx: AdvanceStepContext,
       nowIso: request.nowIso,
     });
     if (admission.outcome === 'refused') {
+      await recordAdmissionRefusal(ctx, record, attempt, admission.reason, request);
       return performPark(ctx, record, 'step-refused', 'dispatch', facts.state, request);
     }
     if (admission.outcome === 'no-capacity' && admission.blockedBy !== undefined) {

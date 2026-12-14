@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { ManageReleaseUseCase } from '../src/application/use-cases/ManageReleaseUseCase.use-case.js';
+import { ManageReleaseUseCase, type ManageReleaseDependencies } from '../src/application/use-cases/ManageReleaseUseCase.use-case.js';
 import type {
   ManageReleaseRequest,
   ManageReleaseResult,
@@ -492,6 +492,7 @@ function make(
     authorization?: FakeAuthorization;
     clock?: () => string;
     stateDir?: string;
+    withRunJournalFolded?: ManageReleaseDependencies['withRunJournalFolded'];
   } = {},
 ): Made {
   const store = options.store ?? new FakeStore();
@@ -513,6 +514,7 @@ function make(
       FLEET_NTFY_TOKEN: 'tk_operator',
     }),
     stateDir: options.stateDir ?? STATE_DIR,
+    ...(options.withRunJournalFolded !== undefined ? { withRunJournalFolded: options.withRunJournalFolded } : {}),
   });
   return { useCase, store, executor, lease, authorization };
 }
@@ -2355,5 +2357,70 @@ describe('ManageReleaseUseCase', () => {
     const { useCase } = granted(SWAP, B, { store });
     const result = await manage(useCase, applyRequest({ action: 'swap', sha: B, source: null }));
     expect(result).toMatchObject({ outcome: 'applied', action: 'swap', target: B, current: B, pruned: [], pruneOutcome: 'unreadable' });
+  });
+});
+
+describe('run journal fold held across the repoint (CB4)', () => {
+  /** A stand-in for the journal lock: appends queue behind `work` and see the state it leaves. */
+  function journalLock(log: string[]): ManageReleaseDependencies['withRunJournalFolded'] {
+    return async (work) => {
+      log.push('lock', 'fold');
+      try {
+        return { ok: true, value: await work() };
+      } finally {
+        log.push('unlock');
+      }
+    };
+  }
+
+  it('the repoint runs inside the journal lock, after the fold; the prune runs after the lock is released', async () => {
+    const store = new FakeStore([build('a', 1), build('b', 2), build('c', 3)], C);
+    const log: string[] = [];
+    const repoint = store.repoint.bind(store);
+    store.repoint = async (input) => {
+      log.push('repoint');
+      return repoint(input);
+    };
+    const prune = store.prune.bind(store);
+    store.prune = async (input) => {
+      log.push('prune');
+      return prune(input);
+    };
+    const made = granted(SWAP, A, { store, withRunJournalFolded: journalLock(log) });
+    const result = await manage(made.useCase, applyRequest({ action: 'swap', sha: A, source: null }));
+    expect(result).toMatchObject({ outcome: 'applied', current: A });
+    expect(log).toEqual(['lock', 'fold', 'repoint', 'unlock', 'prune']);
+  });
+
+  it('a failed fold refuses the swap, never runs the repoint and leaves current where it was', async () => {
+    const store = new FakeStore([build('a', 1), build('b', 2), build('c', 3)], C);
+    let repointed = false;
+    const repoint = store.repoint.bind(store);
+    store.repoint = async (input) => {
+      repointed = true;
+      return repoint(input);
+    };
+    let consumed = 0;
+    const made = granted(SWAP, A, { store, withRunJournalFolded: async () => ({ ok: false }) });
+    const consume = made.authorization.consumeActionAuthorization.bind(made.authorization);
+    made.authorization.consumeActionAuthorization = async (req) => {
+      consumed += 1;
+      return consume(req);
+    };
+    const result = await manage(made.useCase, applyRequest({ action: 'swap', sha: A, source: null }));
+    expect(result).toEqual({ outcome: 'refused', reason: 'run-journal-compaction-failed' });
+    expect(repointed).toBe(false);
+    expect(consumed).toBe(0);
+    expect(store.current).toBe(C);
+  });
+
+  it('a plan-only request never takes the journal lock', async () => {
+    let calls = 0;
+    const store = new FakeStore([build('a', 1), build('b', 2)], B);
+    await manage(
+      make({ store, withRunJournalFolded: async (work) => { calls += 1; return { ok: true, value: await work() }; } }).useCase,
+      request({ action: 'swap', sha: A }),
+    );
+    expect(calls).toBe(0);
   });
 });

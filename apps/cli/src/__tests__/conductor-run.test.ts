@@ -46,6 +46,7 @@ import {
 import type { ChangeWakeReader } from '../conductor-wake.js';
 import { buildLiveConductorDriver, laneRunnerCandidateHosts, type ConductorDriver } from '../conductor-wiring.js';
 import { RunnerTunnelAdapter, type TunnelChild } from '../runner-tunnel.js';
+import { seedProfile } from './capability-grant-fixture.js';
 
 const NOW = '2026-10-27T10:00:00.000Z';
 const RUN_ID = 'run-01JB0000000000000000000000';
@@ -1426,7 +1427,17 @@ describe('conductor start AcceptanceSpec diagnostics (OG-3)', () => {
     spec: Record<string, unknown>,
   ): Promise<{ readonly dir: string; readonly result: RunResult }> {
     const dir = tempStateDir();
-    const runtime = runtimeOf(dir, makeInstallation({ conductorEnabled: true }));
+    // CB2b: a non-platform project starts only on a host that declares it.
+    const base = makeInstallation({ conductorEnabled: true });
+    const localHost = base.hosts?.['local'];
+    const installation = {
+      ...base,
+      hosts: {
+        ...base.hosts,
+        local: { ...localHost, runner: { ...localHost?.runner, projects: ['project-example-1'] } },
+      },
+    } as unknown as FleetInstallation;
+    const runtime = runtimeOf(dir, installation);
     await runtime.execution.workOrderRepository.saveWorkOrder({
       id: 'wo-example-1',
       projectId: 'project-example-1',
@@ -1757,7 +1768,7 @@ describe('the live wiring reaches no host in tests (K7-7)', () => {
       updatedAtIso: NOW,
     });
     expect(
-      await runtime.coordination.registerProjectProfile.registerProjectProfile({
+      await seedProfile(runtime, {
         projectId: 'project-example-1',
         displayName: 'Example Project',
         repository: 'repo-example-1',

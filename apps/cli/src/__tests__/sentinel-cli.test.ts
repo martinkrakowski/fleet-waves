@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { types } from 'node:util';
@@ -22,7 +22,7 @@ import {
 } from '@fleet/work-execution';
 
 import { runCli } from '../index.js';
-import { SENTINEL_DEADLINE_MS, driverUnitEnv, readPendingRuns, sentinelCommand, sentinelHelpRequested, sentinelThresholds } from '../sentinel.js';
+import { SENTINEL_DEADLINE_MS, driverUnitEnv, readJournalFileEntries, readPendingRuns, sentinelCommand, sentinelHelpRequested, sentinelThresholds } from '../sentinel.js';
 
 const NOW = '2026-12-02T12:00:00.000Z';
 const PROBE_ENV = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' } as const;
@@ -1091,5 +1091,63 @@ describe('sentinel INV17 default-branch required CI', () => {
     expect(again.parsed.doctor).toMatchObject({ status: 'ran', counts: { diagnosed: 0, debounced: 1 } });
     expect(attention).toHaveLength(1);
     expect(notices).toHaveLength(1);
+  });
+});
+
+describe('sentinel run journal read with a pending tail (CB4)', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+  const e = (n: number): { entryId: string } => ({ entryId: `E${String(n).padStart(4, '0')}` });
+  const header = (baseCount: number): string =>
+    `${JSON.stringify({ tailVersion: 1, baseCount, baseLastEntryId: baseCount === 0 ? null : e(baseCount).entryId })}\n`;
+  const lines = (...entries: readonly { entryId: string }[]): string => entries.map((x) => `${JSON.stringify(x)}\n`).join('');
+  function dirWith(snapshot: readonly unknown[] | null, tail: string | null): string {
+    const dir = mkdtempSync(join(tmpdir(), 'sentinel-tail-'));
+    dirs.push(dir);
+    if (snapshot !== null) writeFileSync(join(dir, 'run-journal.json'), JSON.stringify(snapshot));
+    if (tail !== null) writeFileSync(join(dir, 'run-journal.json.tail'), tail);
+    return dir;
+  }
+
+  it('appends the tail to the snapshot it extends', async () => {
+    const dir = dirWith([e(1), e(2)], header(2) + lines(e(3), e(4)));
+    expect(await readJournalFileEntries(dir)).toEqual([e(1), e(2), e(3), e(4)]);
+  });
+
+  it('treats a tail the snapshot already holds as folded, once', async () => {
+    const dir = dirWith([e(1), e(2), e(3), e(4)], header(2) + lines(e(3), e(4)));
+    expect(await readJournalFileEntries(dir)).toEqual([e(1), e(2), e(3), e(4)]);
+  });
+
+  it('refuses a snapshot an older writer extended with other entries, dropping nothing silently', async () => {
+    const dir = dirWith([e(1), e(2), e(9)], header(2) + lines(e(3), e(4)));
+    await expect(readJournalFileEntries(dir)).rejects.toThrow(/does not match/);
+  });
+
+  it('refuses a snapshot whose base entry is not the tail base', async () => {
+    const dir = dirWith([e(1), e(7)], header(2) + lines(e(3)));
+    await expect(readJournalFileEntries(dir)).rejects.toThrow(/does not match/);
+  });
+
+  it('ignores one torn trailing line', async () => {
+    const dir = dirWith([e(1)], header(1) + lines(e(2)) + '{"entryId":"E00');
+    expect(await readJournalFileEntries(dir)).toEqual([e(1), e(2)]);
+  });
+
+  it('refuses a symlinked snapshot or tail with a fixed reason', async () => {
+    const dir = dirWith([e(1)], null);
+    writeFileSync(join(dir, 'elsewhere'), header(1) + lines(e(2)));
+    symlinkSync(join(dir, 'elsewhere'), join(dir, 'run-journal.json.tail'));
+    await expect(readJournalFileEntries(dir)).rejects.toThrow('run journal file is not a plain file');
+    const other = dirWith(null, null);
+    writeFileSync(join(other, 'real.json'), '[]');
+    symlinkSync(join(other, 'real.json'), join(other, 'run-journal.json'));
+    await expect(readJournalFileEntries(other)).rejects.toThrow('run journal file is not a plain file');
+  });
+
+  it('an absent journal is empty', async () => {
+    expect(await readJournalFileEntries(dirWith(null, null))).toEqual([]);
   });
 });

@@ -52,9 +52,11 @@ changed' and exits 1.
   add --project-id <id> --display-name <s> --repository <s>
       --dispatcher-host <h> --policy-revision <s> --max-lanes <n>
       [--default-branch <b>]
+      [--allow-free-seats true|false]
       [--clones h=/path:/worktreeRoot,...]
       [--gate-procedures a,b] [--allowed-prefixes x,y]
       [--runner-capabilities k=true,k2=false]
+      [--capability-grant <grantId>]
       [--yes]
                       register a new project profile (revision 0)
   adopt [<projectId>] [flags as add except --project-id]
@@ -68,6 +70,14 @@ changed' and exits 1.
                       value
   retire <projectId> [--yes]
                       mark a project profile retired (history is kept)
+
+--allow-free-seats true lets seats with costClass free run this project's lanes;
+use it only for a public repository. Absent means false: a profile that never
+declared it allows no free seat.
+
+A non-empty or changed --runner-capabilities map also needs the owner's
+project:capabilities grant, named with --capability-grant; --yes alone does
+not stand in for it. See 'coordination capabilities-grant'.
 
 Exit codes: 0 completed, 1 refused/rejected/not-found (or a declined
 confirmation), 2 usage error.`;
@@ -87,10 +97,12 @@ const SUBCOMMAND_FLAGS: Readonly<Record<ProjectsSubcommand, ReadonlySet<string>>
     'policy-revision',
     'max-lanes',
     'default-branch',
+    'allow-free-seats',
     'clones',
     'gate-procedures',
     'allowed-prefixes',
     'runner-capabilities',
+    'capability-grant',
     'yes',
   ]),
   adopt: new Set([
@@ -100,10 +112,12 @@ const SUBCOMMAND_FLAGS: Readonly<Record<ProjectsSubcommand, ReadonlySet<string>>
     'policy-revision',
     'max-lanes',
     'default-branch',
+    'allow-free-seats',
     'clones',
     'gate-procedures',
     'allowed-prefixes',
     'runner-capabilities',
+    'capability-grant',
     'yes',
   ]),
   edit: new Set([
@@ -113,10 +127,12 @@ const SUBCOMMAND_FLAGS: Readonly<Record<ProjectsSubcommand, ReadonlySet<string>>
     'policy-revision',
     'max-lanes',
     'default-branch',
+    'allow-free-seats',
     'clones',
     'gate-procedures',
     'allowed-prefixes',
     'runner-capabilities',
+    'capability-grant',
     'yes',
   ]),
   retire: new Set(['yes']),
@@ -301,6 +317,9 @@ function renderFieldValue(field: string, value: unknown): string {
   if (field === 'maxConcurrentLanes') {
     return String(value);
   }
+  if (field === 'allowFreeSeats') {
+    return value === true ? 'true' : 'false';
+  }
   if (field === 'defaultBranch') {
     return value === null ? 'none' : String(value);
   }
@@ -333,6 +352,7 @@ const SCALAR_FIELDS: readonly { readonly field: keyof import('@fleet/operator-co
   { field: 'updatedAtIso', label: 'updatedAtIso' },
   { field: 'status', label: 'status' },
   { field: 'defaultBranch', label: 'defaultBranch' },
+  { field: 'allowFreeSeats', label: 'allowFreeSeats' },
 ];
 
 function formatProbeCheckLine(check: {
@@ -514,9 +534,12 @@ interface RegistrationFieldArgs {
   readonly maxConcurrentLanes: number;
   readonly runnerCapabilities: Readonly<Record<string, boolean | string>>;
   readonly defaultBranch?: string;
+  readonly allowFreeSeats?: boolean;
   readonly clones?: Readonly<Record<string, ProjectCloneRecord>>;
   readonly gateProcedures?: readonly string[];
   readonly defaultAllowedPathPrefixes?: readonly string[];
+  /** The owner's `project:capabilities` grant id; only a non-empty capability map needs one. */
+  readonly capabilityGrantId?: string;
   readonly yes: boolean;
 }
 
@@ -536,6 +559,20 @@ function optionalStringFlag(
 ): string | undefined {
   const value = flags[name];
   return typeof value === 'string' ? value : undefined;
+}
+
+/** `true` or `false` only; any other value (or a bare flag) is a usage error. */
+function parseAllowFreeSeatsFlag(
+  flags: Readonly<Record<string, string | true>>,
+): { readonly ok: true; readonly value: boolean | undefined } | { readonly ok: false; readonly error: string } {
+  const raw = flags['allow-free-seats'];
+  if (raw === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (raw === 'true' || raw === 'false') {
+    return { ok: true, value: raw === 'true' };
+  }
+  return { ok: false, error: '--allow-free-seats must be true or false' };
 }
 
 function optionalListFlag(
@@ -589,14 +626,17 @@ function buildRegistrationFields(
     readonly maxConcurrentLanes: number;
     readonly runnerCapabilities: Readonly<Record<string, boolean | string>>;
     readonly clones?: Readonly<Record<string, ProjectCloneRecord>>;
+    readonly allowFreeSeats?: boolean;
   },
 ): RegistrationFieldArgs {
   const repository = optionalStringFlag(flags, 'repository');
   const defaultBranch = optionalStringFlag(flags, 'default-branch');
   const gateProcedures = optionalListFlag(flags, 'gate-procedures');
   const defaultAllowedPathPrefixes = optionalListFlag(flags, 'allowed-prefixes');
+  const capabilityGrantId = optionalStringFlag(flags, 'capability-grant');
   return {
     ...base,
+    ...(capabilityGrantId !== undefined ? { capabilityGrantId } : {}),
     ...(repository !== undefined ? { repository } : {}),
     ...(defaultBranch !== undefined ? { defaultBranch } : {}),
     ...(gateProcedures !== undefined ? { gateProcedures } : {}),
@@ -638,6 +678,10 @@ function parseRegistrationFieldFlags(
   if (!parsedMaps.ok) {
     return parsedMaps;
   }
+  const allowFreeSeats = parseAllowFreeSeatsFlag(flags);
+  if (!allowFreeSeats.ok) {
+    return allowFreeSeats;
+  }
   return {
     ok: true,
     fields: buildRegistrationFields(flags, {
@@ -647,6 +691,7 @@ function parseRegistrationFieldFlags(
       maxConcurrentLanes: maxLanes,
       runnerCapabilities: parsedMaps.runnerCapabilities,
       ...(parsedMaps.clones !== undefined ? { clones: parsedMaps.clones } : {}),
+      ...(allowFreeSeats.value !== undefined ? { allowFreeSeats: allowFreeSeats.value } : {}),
     }),
   };
 }
@@ -704,6 +749,9 @@ function printRegisterCandidate(
   if (args.defaultBranch !== undefined) {
     io.stdout(`  defaultBranch: ${args.defaultBranch}\n`);
   }
+  if (args.allowFreeSeats !== undefined) {
+    io.stdout(`  allowFreeSeats: ${String(args.allowFreeSeats)}\n`);
+  }
   if (args.clones !== undefined) {
     for (const [host, clone] of Object.entries(args.clones)) {
       io.stdout(`  clone ${host}: ${clone.path} (worktrees ${clone.worktreeRoot})\n`);
@@ -730,7 +778,9 @@ async function registerConfirmedCandidate(
     policyRevision: args.policyRevision,
     maxConcurrentLanes: args.maxConcurrentLanes,
     runnerCapabilities: args.runnerCapabilities,
+    ...(args.capabilityGrantId !== undefined ? { capabilityGrantId: args.capabilityGrantId } : {}),
     ...(args.defaultBranch !== undefined ? { defaultBranch: args.defaultBranch } : {}),
+    ...(args.allowFreeSeats !== undefined ? { allowFreeSeats: args.allowFreeSeats } : {}),
     ...(args.clones !== undefined ? { clones: args.clones } : {}),
     ...(args.gateProcedures !== undefined ? { gateProcedures: args.gateProcedures } : {}),
     ...(args.defaultAllowedPathPrefixes !== undefined
@@ -904,6 +954,7 @@ type EditChanges = Partial<{
   maxConcurrentLanes: number;
   runnerCapabilities: Readonly<Record<string, boolean | string>>;
   defaultBranch: string | null;
+  allowFreeSeats: boolean;
   clones: Readonly<Record<string, ProjectCloneRecord>>;
   gateProcedures: readonly string[];
   defaultAllowedPathPrefixes: readonly string[];
@@ -950,6 +1001,13 @@ function parseEditChanges(
     changes.maxConcurrentLanes = maxLanes;
   }
   applyStringEditFlags(flags, changes, [['default-branch', 'defaultBranch']]);
+  const allowFreeSeats = parseAllowFreeSeatsFlag(flags);
+  if (!allowFreeSeats.ok) {
+    return allowFreeSeats;
+  }
+  if (allowFreeSeats.value !== undefined) {
+    changes.allowFreeSeats = allowFreeSeats.value;
+  }
   if (flags.clones !== undefined) {
     const parsedClones = parseClones(String(flags.clones));
     if (!parsedClones.ok) {
@@ -1019,6 +1077,9 @@ async function projectsEdit(
     projectId,
     expectedRevision: profile.revision,
     changes: parsed.changes,
+    ...(optionalStringFlag(flags, 'capability-grant') !== undefined
+      ? { capabilityGrantId: optionalStringFlag(flags, 'capability-grant') }
+      : {}),
   });
   if (result.outcome === 'rejected') {
     io.stderr(`${result.reason}\n`);

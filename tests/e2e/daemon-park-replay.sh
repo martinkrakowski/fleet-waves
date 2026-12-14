@@ -257,6 +257,8 @@ set_attempt() {
 }
 
 # Journal entries whose key contains $1, as a JSON array (run-journal.json).
+# Reads the snapshot only: it does not see a run-journal.json.tail. Run journal tail appends are off unless
+# FLEET_RUN_JOURNAL_TAIL_APPEND=1, which this replay never sets, so the snapshot is complete here.
 journal_entries() {
   if [ ! -f "$STATE_DIR/run-journal.json" ]; then
     echo '[]'

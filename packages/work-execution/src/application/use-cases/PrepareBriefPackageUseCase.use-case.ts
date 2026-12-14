@@ -26,6 +26,9 @@ import { applyCiGateParity } from '../../domain/ci-gate-parity.js';
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { AcceptanceSpec, isAcceptanceSpecShellError } from '../../domain/value-objects/AcceptanceSpec.vo.js';
+import type { AcceptanceSpecOptions } from '../../domain/value-objects/AcceptanceSpec.vo.js';
+import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
+import { resolveShellTestRunner } from './shell-test-runner-opt-in.js';
 import { ExecutionLimits } from '../../domain/value-objects/ExecutionLimits.vo.js';
 import {
   BRIEF_PACKAGE_SCHEMA_VERSION,
@@ -74,6 +77,8 @@ export interface PrepareBriefPackageDependencies {
   readonly worktreePath?: string;
   readonly attemptId?: string;
   readonly handWrittenBriefPath?: string | null;
+  /** Resolves the project's `shellTestRunner` gate opt-in; absent means never opted in. */
+  readonly profileRead?: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
 }
 
 /** The request may carry placement details the composition root knows. */
@@ -427,6 +432,7 @@ function validateBriefFields(
  */
 function validatePathsAndSpec(
   request: PrepareBriefPackageRequest,
+  specOptions?: AcceptanceSpecOptions,
 ): { readonly reason: string; readonly reasonClass?: 'acceptance-spec-shell' } | {
   readonly allowedPathPrefixes: readonly string[];
   readonly acceptanceSpec: AcceptanceSpec;
@@ -455,7 +461,7 @@ function validatePathsAndSpec(
       reason: 'acceptanceSpec is required: commitRequired, diffCheck and at least one command',
     };
   }
-  const acceptanceSpec = AcceptanceSpec.create(request.acceptanceSpec);
+  const acceptanceSpec = AcceptanceSpec.create(request.acceptanceSpec, specOptions);
   if (!acceptanceSpec.success || acceptanceSpec.value === undefined) {
     const message = acceptanceSpec.error?.message ?? 'acceptanceSpec is invalid';
     if (isAcceptanceSpecShellError(message)) {
@@ -635,6 +641,7 @@ function validateReviewerAndPlan(
  */
 export function validateStaticBriefRequest(
   request: PrepareBriefPackageRequest,
+  specOptions?: AcceptanceSpecOptions,
 ): { readonly ok: true } | {
   readonly ok: false;
   readonly reason: string;
@@ -651,7 +658,7 @@ export function validateStaticBriefRequest(
   if (!frozenCheck.ok) {
     return { ok: false, reason: frozenCheck.reason };
   }
-  const pathsCheck = validatePathsAndSpec(request);
+  const pathsCheck = validatePathsAndSpec(request, specOptions);
   if ('reason' in pathsCheck) {
     return {
       ok: false,
@@ -739,11 +746,15 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
     // the conducted gate runs every check CI's required `gate` job runs. The
     // augmentation runs on the private copy before any other validation, and
     // a refusal here is the prepare's own refusal reason.
+    // The shell-test-runner opt-in comes from the stored project profile only, never from the request.
+    const specOptions: AcceptanceSpecOptions = {
+      shellTestRunner: await resolveShellTestRunner(deps.profileRead, request.projectId),
+    };
     if (request.ciGateParity === true) {
       const parity = applyCiGateParity({
         acceptanceSpec: request.acceptanceSpec,
         ...(request.acceptanceChecks === undefined ? {} : { acceptanceChecks: request.acceptanceChecks }),
-      });
+      }, undefined, specOptions);
       if (!parity.ok) {
         return {
           reason: parity.reason,
@@ -767,7 +778,7 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
     if (!frozenCheck.ok) {
       return { reason: frozenCheck.reason };
     }
-    const pathsCheck = validatePathsAndSpec(request);
+    const pathsCheck = validatePathsAndSpec(request, specOptions);
     if ('reason' in pathsCheck) {
       return {
         reason: pathsCheck.reason,

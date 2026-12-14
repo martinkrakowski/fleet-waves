@@ -36,6 +36,7 @@ import { relaunchCommands } from '../relaunch.js';
 import { runCli, type CliIo } from '../index.js';
 import { CliUsageError } from '../commands/payload.js';
 import { ephemeralOwnerKey, type EphemeralOwnerKey } from './signed-decision-fixture.js';
+import { seedProfile } from './capability-grant-fixture.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -144,7 +145,7 @@ async function fixture(): Promise<Fixture> {
     ocmRunBin,
     ownerPublicKey: ownerKey.ownerPublicKey,
   });
-  const registered = await runtime.coordination.registerProjectProfile.execute({
+  const registered = await seedProfile(runtime, {
     projectId: 'proj-1',
     displayName: 'Project One',
     repository: 'https://example.com/example.git',

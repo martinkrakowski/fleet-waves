@@ -66,6 +66,7 @@ import { RegisterProjectProfileUseCase } from '../RegisterProjectProfileUseCase.
 import { RequestScopedDecisionUseCase } from '../RequestScopedDecisionUseCase.use-case.js';
 import { RetireProjectProfileUseCase } from '../RetireProjectProfileUseCase.use-case.js';
 import { UpdateProjectProfileUseCase } from '../UpdateProjectProfileUseCase.use-case.js';
+import type { ProjectCapabilityGuard } from '../project-capability-guard.js';
 import { ResolveActionAuthorizationUseCase } from '../ResolveActionAuthorizationUseCase.use-case.js';
 import { SendFleetRelayUseCase } from '../SendFleetRelayUseCase.use-case.js';
 
@@ -275,6 +276,9 @@ async function withTempDir<T>(run: (directory: string) => Promise<T>): Promise<T
  * Use case 1: RegisterProjectProfileUseCase
  * ------------------------------------------------------------------ */
 
+/** A guard that always authorizes: these tests are about profile validation, not the owner grant. */
+const permitCapabilities: ProjectCapabilityGuard = async () => ({ outcome: 'authorized' });
+
 describe('RegisterProjectProfileUseCase', () => {
   const validRequest: RegisterProjectProfileRequest = {
     projectId: 'project-atlas',
@@ -289,7 +293,7 @@ describe('RegisterProjectProfileUseCase', () => {
 
   it('records a valid installation profile without any credential value', async () => {
     const repo = new StubProfileRepository();
-    const result = await new RegisterProjectProfileUseCase({ profileRepo: repo }).execute(
+    const result = await new RegisterProjectProfileUseCase({ capabilityGuard: permitCapabilities, profileRepo: repo }).execute(
       validRequest,
     );
     expect(result.outcome).toBe('registered');
@@ -313,7 +317,7 @@ describe('RegisterProjectProfileUseCase', () => {
     const repo = new StubProfileRepository({
       'project-atlas': profileRecord({ revision: 4, updatedAtIso: LATER_ISO }),
     });
-    const result = await new RegisterProjectProfileUseCase({ profileRepo: repo }).execute(
+    const result = await new RegisterProjectProfileUseCase({ capabilityGuard: permitCapabilities, profileRepo: repo }).execute(
       validRequest,
     );
     expect(result).toEqual({
@@ -324,7 +328,7 @@ describe('RegisterProjectProfileUseCase', () => {
 
   it('looks up an existing profile with the trimmed projectId and refuses a second registration', async () => {
     const repo = new ProjectProfileRepositoryAdapter();
-    const useCase = new RegisterProjectProfileUseCase({ profileRepo: repo });
+    const useCase = new RegisterProjectProfileUseCase({ capabilityGuard: permitCapabilities, profileRepo: repo });
     const first = await useCase.execute({ ...validRequest, projectId: 'atlas' });
     expect(first.outcome).toBe('registered');
     const second = await useCase.execute({
@@ -341,7 +345,7 @@ describe('RegisterProjectProfileUseCase', () => {
 
   it('turns two concurrent registrations of the same new id into one registered and one rejected', async () => {
     const repo = new ProjectProfileRepositoryAdapter();
-    const useCase = new RegisterProjectProfileUseCase({ profileRepo: repo });
+    const useCase = new RegisterProjectProfileUseCase({ capabilityGuard: permitCapabilities, profileRepo: repo });
     const firstPromise = useCase.execute({ ...validRequest, projectId: 'atlas' });
     const secondPromise = useCase.execute({ ...validRequest, projectId: 'atlas' });
     const outcomes = await Promise.all([firstPromise, secondPromise]);
@@ -368,7 +372,7 @@ describe('RegisterProjectProfileUseCase', () => {
       }
     }
     await expect(
-      new RegisterProjectProfileUseCase({ profileRepo: new FailingProfileRepository() }).execute(
+      new RegisterProjectProfileUseCase({ capabilityGuard: permitCapabilities, profileRepo: new FailingProfileRepository() }).execute(
         validRequest,
       ),
     ).rejects.toThrow('ProjectProfileRepositoryAdapter could not write the store');
@@ -402,7 +406,7 @@ describe('RegisterProjectProfileUseCase', () => {
 
   it('refuses a runner capability or field that would persist a credential', async () => {
     const repo = new StubProfileRepository();
-    const useCase = new RegisterProjectProfileUseCase({ profileRepo: repo });
+    const useCase = new RegisterProjectProfileUseCase({ capabilityGuard: permitCapabilities, profileRepo: repo });
     const capability = await useCase.execute({
       ...validRequest,
       runnerCapabilities: { 'openai/gpt-5': true, providerApiKey: 'never-persisted' },
@@ -430,7 +434,7 @@ describe('RegisterProjectProfileUseCase', () => {
 
   it('refuses a profile that cannot dispatch or bound lanes', async () => {
     const repo = new StubProfileRepository();
-    const useCase = new RegisterProjectProfileUseCase({ profileRepo: repo });
+    const useCase = new RegisterProjectProfileUseCase({ capabilityGuard: permitCapabilities, profileRepo: repo });
     const noHost = await useCase.execute({ ...validRequest, designatedDispatcherHost: '  ' });
     expect(noHost.outcome === 'rejected' && noHost.reason).toContain('designatedDispatcherHost');
     const noLanes = await useCase.execute({ ...validRequest, maxConcurrentLanes: 0 });
@@ -444,15 +448,33 @@ describe('RegisterProjectProfileUseCase', () => {
     await expect(
       new RegisterProjectProfileUseCase().execute(validRequest),
     ).rejects.toThrow('Not implemented: RegisterProjectProfileUseCase');
-    const result = await new RegisterProjectProfileUseCase({
+    const result = await new RegisterProjectProfileUseCase({ capabilityGuard: permitCapabilities,
       profileRepo: new StubProfileRepository(),
     }).execute(undefined);
     expect(result).toEqual({ outcome: 'rejected', reason: 'request must be an object' });
   });
 
+  it('registers allowFreeSeats false when the request says nothing, and true only when it says so (CB17)', async () => {
+    const absent = await new RegisterProjectProfileUseCase({
+      capabilityGuard: permitCapabilities,
+      profileRepo: new StubProfileRepository(),
+    }).execute(validRequest);
+    expect(absent.outcome === 'registered' && absent.profile.allowFreeSeats).toBe(false);
+    const optedIn = await new RegisterProjectProfileUseCase({
+      capabilityGuard: permitCapabilities,
+      profileRepo: new StubProfileRepository(),
+    }).execute({ ...validRequest, allowFreeSeats: true });
+    expect(optedIn.outcome === 'registered' && optedIn.profile.allowFreeSeats).toBe(true);
+    const bad = await new RegisterProjectProfileUseCase({
+      capabilityGuard: permitCapabilities,
+      profileRepo: new StubProfileRepository(),
+    }).execute({ ...validRequest, allowFreeSeats: 'yes' });
+    expect(bad.outcome).toBe('rejected');
+  });
+
   it('stores v2 fields supplied on the request', async () => {
     const repo = new StubProfileRepository();
-    const result = await new RegisterProjectProfileUseCase({ profileRepo: repo }).execute({
+    const result = await new RegisterProjectProfileUseCase({ capabilityGuard: permitCapabilities, profileRepo: repo }).execute({
       ...validRequest,
       defaultBranch: 'main',
       clones: { host1: { path: '/srv/clone', worktreeRoot: '/srv/wt' } },
@@ -475,7 +497,7 @@ describe('RegisterProjectProfileUseCase', () => {
 
   it('refuses a request that tries to set status, lastProbe or revision', async () => {
     const repo = new StubProfileRepository();
-    const useCase = new RegisterProjectProfileUseCase({ profileRepo: repo });
+    const useCase = new RegisterProjectProfileUseCase({ capabilityGuard: permitCapabilities, profileRepo: repo });
     for (const key of ['status', 'lastProbe', 'revision'] as const) {
       const result = await useCase.execute({
         ...validRequest,
@@ -489,7 +511,7 @@ describe('RegisterProjectProfileUseCase', () => {
 
   it('skips installation name checks when no installation references are injected', async () => {
     const repo = new StubProfileRepository();
-    const result = await new RegisterProjectProfileUseCase({ profileRepo: repo }).execute({
+    const result = await new RegisterProjectProfileUseCase({ capabilityGuard: permitCapabilities, profileRepo: repo }).execute({
       ...validRequest,
       designatedDispatcherHost: 'not-in-any-installation',
     });
@@ -498,7 +520,7 @@ describe('RegisterProjectProfileUseCase', () => {
 
   it('refuses when the loaded installation is null', async () => {
     const repo = new StubProfileRepository();
-    const result = await new RegisterProjectProfileUseCase({
+    const result = await new RegisterProjectProfileUseCase({ capabilityGuard: permitCapabilities,
       profileRepo: repo,
       installationRefs: new InstallationReferenceAdapter(null),
     }).execute(validRequest);
@@ -511,7 +533,7 @@ describe('RegisterProjectProfileUseCase', () => {
 
   it('refuses host and procedure names the installation does not have', async () => {
     const repo = new StubProfileRepository();
-    const useCase = new RegisterProjectProfileUseCase({
+    const useCase = new RegisterProjectProfileUseCase({ capabilityGuard: permitCapabilities,
       profileRepo: repo,
       installationRefs: new InstallationReferenceAdapter({
         hostNames: ['dispatcher-01', 'worker-01'],
@@ -579,6 +601,32 @@ describe('UpdateProjectProfileUseCase', () => {
     expect(result.profile.status).toBe('active');
     expect(repo.saves).toHaveLength(1);
     expect(repo.saves[0].revision).toBe(3);
+  });
+
+  it('changes allowFreeSeats on an update, treats a stored profile without it as false, and refuses a non-boolean (CB17)', async () => {
+    const repo = new StubProfileRepository({ 'project-atlas': profileRecord({ revision: 0 }) });
+    const useCase = new UpdateProjectProfileUseCase({ profileRepo: repo });
+    const on = await useCase.execute({
+      projectId: 'project-atlas',
+      expectedRevision: 0,
+      changes: { allowFreeSeats: true },
+      nowIso: LATER_ISO,
+    });
+    expect(on.outcome === 'updated' && on.profile.allowFreeSeats).toBe(true);
+    const off = await useCase.execute({
+      projectId: 'project-atlas',
+      expectedRevision: 1,
+      changes: { allowFreeSeats: false },
+      nowIso: LATER_ISO,
+    });
+    expect(off.outcome === 'updated' && off.profile.allowFreeSeats).toBe(false);
+    const bad = await useCase.execute({
+      projectId: 'project-atlas',
+      expectedRevision: 2,
+      changes: { allowFreeSeats: 'true' } as never,
+      nowIso: LATER_ISO,
+    });
+    expect(bad.outcome).toBe('rejected');
   });
 
   it('trims string changes as registration does', async () => {
@@ -1137,7 +1185,7 @@ describe('RecordProjectProbeUseCase', () => {
     if (result.outcome !== 'recorded') {
       throw new Error('expected a recorded probe');
     }
-    expect(result.profile).toEqual({ ...seeded, lastProbe: receipt, revision: 5 });
+    expect(result.profile).toEqual({ ...seeded, allowFreeSeats: false, lastProbe: receipt, revision: 5 });
     expect(repo.saves).toEqual([result.profile]);
   });
 
@@ -2381,7 +2429,7 @@ describe('use case composition boundary', () => {
   });
 
   it('reports an incomplete request rather than acting on it', async () => {
-    const result = await new RegisterProjectProfileUseCase({
+    const result = await new RegisterProjectProfileUseCase({ capabilityGuard: permitCapabilities,
       profileRepo: new StubProfileRepository(),
     }).execute({});
     expect(result.outcome).toBe('rejected');

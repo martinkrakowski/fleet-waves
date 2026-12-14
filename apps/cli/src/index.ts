@@ -25,6 +25,7 @@ import {
 
 import {
   loadInstallation,
+  type FleetInstallationModel,
   type HostSection,
   type LoadResult,
 } from '@fleet/installation';
@@ -41,6 +42,7 @@ import {
   DISK_QUOTA_MIN_HEADROOM,
   doctorExitCode,
   evaluateDiskQuotaHeadroom,
+  freeSeatProjectLines,
   probeHost,
   probeHostd,
   hostdVerdict,
@@ -52,6 +54,7 @@ import {
   resolveRunnerSettings,
   type FleetCliRuntime,
 } from './composition.js';
+import { ProjectProfileRepositoryAdapter } from '@fleet/operator-coordination';
 import { hostsCommand, type HostsCliOptions } from './hosts.js';
 import { seatsCommand, type SeatsCliOptions } from './seats.js';
 import { policyCommand, type PolicyCliOptions } from './policy.js';
@@ -899,6 +902,27 @@ function isHelpToken(token: string | undefined): boolean {
   return token === 'help' || token === '--help' || token === '-h';
 }
 
+/**
+ * CB17: the free-seat lines for the registered projects (read-only over the state directory). A store
+ * that cannot be read is one UNKNOWN line, never a silent pass.
+ */
+async function freeSeatDoctorLines(stateDir: string, model: FleetInstallationModel): Promise<DoctorLine[]> {
+  try {
+    const profiles = await new ProjectProfileRepositoryAdapter({ stateDir, readOnly: true }).listProfiles();
+    return freeSeatProjectLines(model, profiles);
+  } catch {
+    return [
+      {
+        scope: 'seat',
+        subject: stateDir,
+        check: 'free-seat-eligibility',
+        status: 'UNKNOWN',
+        detail: 'the project profiles could not be read',
+      },
+    ];
+  }
+}
+
 export async function doctorCommand(
   argv: readonly string[],
   io: CliIo,
@@ -952,6 +976,10 @@ export async function doctorCommand(
     const stateLine = await stateDoctorLine(options.stateDir);
     lines.push(stateLine);
     io.stdout(json ? `${JSON.stringify(stateLine)}\n` : `${formatDoctorLine(stateLine)}\n`);
+    for (const projectLine of await freeSeatDoctorLines(options.stateDir, loadResult.model)) {
+      lines.push(projectLine);
+      io.stdout(json ? `${JSON.stringify(projectLine)}\n` : `${formatDoctorLine(projectLine)}\n`);
+    }
   }
   return doctorExitCode(lines);
 }
@@ -1133,7 +1161,7 @@ Commands:
   evidence request-verification|record-verification|request-review|record-review|disposition|assess|inspect
   knowledge capture-notes|check-claim|decide|publish|propose-context|select-context|candidates|record-reuse|supersede
   decisions report --consumer knowledge-ranking
-  coordination register-profile|capabilities|request-decision|resolve-auth|consume-auth|publish-observation|attention|attention-items|attention-dismiss|send-relay|ack-relay|outstanding|sign-decision|owner-key
+  coordination register-profile|capabilities-grant|capabilities|request-decision|resolve-auth|consume-auth|publish-observation|attention|attention-items|attention-dismiss|send-relay|ack-relay|outstanding|sign-decision|owner-key
     (sign-decision --pre-sign --action-scope merge:import-shadow --repository <owner/repo> --project <id> --expires-at <iso> --key <path> --yes pre-signs the standing grant before request-decision)
     (owner-key init --out <path> generates a 0600 Ed25519 owner key file; owner-key public --key <path> derives the public key)
   questions ask|list|show|answer|sync|expire|acknowledge|wait

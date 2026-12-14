@@ -12,11 +12,14 @@
  * typed result; they never print a path, the root, the source or a grant id.
  */
 
+import { EvidenceAssessmentRepositoryAdapter } from '@fleet/evidence-and-acceptance';
 import {
+  LaneRunJournalAdapter,
   ActionAuthorizationAdapter,
   ConductorDriverLeaseAdapter,
   LocalExecutor,
   ManageReleaseUseCase,
+  type ManageReleaseDependencies,
   ReleaseStoreAdapter,
   consumptionId,
   releaseActionScope,
@@ -34,6 +37,32 @@ import { realpath } from 'node:fs/promises';
 import { CliUsageError } from './commands/payload.js';
 import type { CommandHandler, Payload } from './commands/payload.js';
 import type { FleetCliRuntime } from './composition.js';
+
+/**
+ * The release swap's store hold: folds the run journal's pending tail, then the assessments store's pending
+ * delta, and runs `work` with BOTH locks held (nested, always in this order: run journal, then assessments).
+ * `{ ok: false }` when either fold fails: `work` never ran and the swap is refused.
+ */
+export function foldStoresAroundSwap(stateDir: string): NonNullable<ReleaseCommandDependencies['withRunJournalFolded']> {
+  return (work) =>
+    new LaneRunJournalAdapter({ stateDir })
+      .withTailFolded(async () => {
+        const folded = await new EvidenceAssessmentRepositoryAdapter({ stateDir }).withDeltaFolded(work);
+        if (!folded.ok) {
+          throw new PendingDeltaFoldFailed();
+        }
+        return folded.value;
+      })
+      .catch((error: unknown) => {
+        if (error instanceof PendingDeltaFoldFailed) {
+          return { ok: false as const };
+        }
+        throw error;
+      });
+}
+
+/** Internal: a keyed store's delta could not be folded inside the held run journal lock; the swap is refused. */
+class PendingDeltaFoldFailed extends Error {}
 
 const FLAGS: ReadonlySet<string> = new Set(['action', 'root', 'sha', 'source', 'keep', 'apply', 'project']);
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
@@ -75,6 +104,8 @@ export interface ReleaseCommandDependencies {
    * supplies the same value it already resolved for the lease adapter.
    */
   readonly stateDir: string;
+  /** Folds the run journal's pending tail and holds its lock across a swap or rollback; see ManageReleaseDependencies. */
+  readonly withRunJournalFolded?: ManageReleaseDependencies['withRunJournalFolded'];
 }
 
 /**
@@ -247,6 +278,8 @@ function releaseHandler(action: ReleaseAction): CommandHandler {
         env: () => process.env, // the use case passes only a filtered allowlist to the git child
         store,
         stateDir,
+        // The outgoing build folds the pending tails and deltas before the served build changes.
+        withRunJournalFolded: foldStoresAroundSwap(stateDir),
       },
     );
   };
@@ -410,6 +443,7 @@ export async function manageReleaseFromPayload(
     nowIso: deps.nowIso,
     env: deps.env,
     stateDir: deps.stateDir,
+    ...(deps.withRunJournalFolded !== undefined ? { withRunJournalFolded: deps.withRunJournalFolded } : {}),
   });
   return await useCase.manageRelease(request);
 }
