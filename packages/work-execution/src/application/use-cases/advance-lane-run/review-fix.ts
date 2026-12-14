@@ -1393,67 +1393,31 @@ async function candidateReceiptOf(
   candidate: { readonly key: string; readonly step: ReviewKind },
   attemptRecords: readonly (AttemptRecord | null)[] = [prior],
 ): Promise<{ readonly findings: readonly ReviewRequestFinding[]; readonly verdict: string } | null> {
-  for (const owner of sameHeadAttemptsOf(prior, attemptRecords)) {
-    const found = await candidateReceiptOfAttempt(ctx, owner, candidate);
-    if (found !== null) {
-      return found;
-    }
-  }
-  return null;
-}
-
-/**
- * The prior and every earlier attempt that collected the same head, newest
- * first. A fix attempt that adds no commit leaves the head unchanged, so the
- * review of that head is filed under the attempt that was latest when it was
- * requested, not under the newest prior.
- */
-function sameHeadAttemptsOf(
-  prior: AttemptRecord,
-  attemptRecords: readonly (AttemptRecord | null)[],
-): readonly AttemptRecord[] {
-  if (prior.artifacts === null) {
-    return [prior];
-  }
-  const head = prior.artifacts.headCommit;
-  const owners: AttemptRecord[] = [prior];
-  for (let index = attemptRecords.length - 1; index >= 0; index -= 1) {
-    const candidate = attemptRecords[index];
-    if (candidate !== null && candidate.id !== prior.id && candidate.artifacts?.headCommit === head) {
-      owners.push(candidate);
-    }
-  }
-  return owners;
-}
-
-async function candidateReceiptOfAttempt(
-  ctx: AdvanceStepContext,
-  prior: AttemptRecord,
-  candidate: { readonly key: string; readonly step: ReviewKind },
-): Promise<{ readonly findings: readonly ReviewRequestFinding[]; readonly verdict: string } | null> {
   const reviewRequest = ctx.deps.reviewRequest;
   if (reviewRequest === undefined || prior.artifacts === null) {
     return null;
   }
+  const headCommit = prior.artifacts.headCommit;
+  // The exact receipt id first, under every same-head owner, newest first.
   const requestId = await intentMintedIdOf(ctx, candidate.key);
   if (requestId !== null) {
-    try {
-      const found = await reviewRequest.findReviewReceipt({
-        attemptId: prior.id,
-        requestId,
-        candidateHeadSha: prior.artifacts.headCommit,
-      });
-      if (found.outcome === 'found') {
-        return found.receipt;
+    for (const owner of sameHeadAttemptsOf(prior, attemptRecords)) {
+      try {
+        const found = await reviewRequest.findReviewReceipt({ attemptId: owner.id, requestId, candidateHeadSha: headCommit });
+        if (found.outcome === 'found') {
+          return found.receipt;
+        }
+      } catch {
+        // Try the next owner, then the kind lookup at the head.
       }
-    } catch {
-      // Fall through to the kind lookup at the head.
     }
   }
+  // The kind fallback runs for the prior only, as it always did: it can return
+  // a superseded review, which must never be attributed to a newer candidate.
   try {
     const latest = await reviewRequest.findLatestReceiptOfKind({
       attemptId: prior.id,
-      candidateHeadSha: prior.artifacts.headCommit,
+      candidateHeadSha: headCommit,
       kind: candidate.step,
     });
     if (latest.outcome === 'found') {
@@ -1463,6 +1427,37 @@ async function candidateReceiptOfAttempt(
     // Skip this candidate; the walk continues.
   }
   return null;
+}
+
+/**
+ * The prior and the contiguous run of attempts before it that collected the
+ * same head, newest first. A fix attempt that adds no commit leaves the head
+ * unchanged, so the review of that head is filed under the attempt that was
+ * latest when it was requested, not under the newest prior. Attempts newer
+ * than the prior, or separated from it by a different head (X, Y, X), are
+ * never owners; an attempt without artifacts has no head and is skipped.
+ */
+function sameHeadAttemptsOf(
+  prior: AttemptRecord,
+  attemptRecords: readonly (AttemptRecord | null)[],
+): readonly AttemptRecord[] {
+  if (prior.artifacts === null) {
+    return [prior];
+  }
+  const head = prior.artifacts.headCommit;
+  const priorIndex = attemptRecords.findIndex((record) => record !== null && record.id === prior.id);
+  const owners: AttemptRecord[] = [prior];
+  for (let index = priorIndex - 1; priorIndex > 0 && index >= 0; index -= 1) {
+    const earlier = attemptRecords[index];
+    if (earlier === null || earlier === undefined || earlier.artifacts === null) {
+      continue;
+    }
+    if (earlier.artifacts.headCommit !== head) {
+      break;
+    }
+    owners.push(earlier);
+  }
+  return owners;
 }
 
 /**
