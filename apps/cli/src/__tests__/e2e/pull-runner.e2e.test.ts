@@ -270,11 +270,13 @@ describe.skipIf(!ENABLED)('pull runner loopback', () => {
 
   it('renews the lease before it expires, with the grant token in the renewal frame', async () => {
     const jobToken = newToken();
-    const grantedAt = Date.now();
-    const first = grant({ jobToken, expiresAt: grantedAt + 3_000 });
+    let grantedAt = 0;
     let renewedAt = 0;
     const server = new RunnerServer(pullCredential, new Map([['job-1', jobToken]]), (pull, self) => {
-      if (pull === 1) return { status: 200, body: lines([first]) };
+      if (pull === 1) {
+        grantedAt = Date.now();
+        return { status: 200, body: lines([grant({ jobToken, expiresAt: grantedAt + 3_000 })]) };
+      }
       const renewal = self.frames.find((frame) => frame['type'] === 'lease.renew');
       if (renewal === undefined) return undefined;
       renewedAt ||= Date.now();
