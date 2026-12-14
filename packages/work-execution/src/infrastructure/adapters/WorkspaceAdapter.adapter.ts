@@ -41,7 +41,7 @@ import type {
   VerifyArtifactManifestRequest,
 } from '../../application/ports/out/AttemptArtifactPort.out-port.js';
 import { parseBaseBranch } from '../../domain/base-branch.js';
-import { LANE_DIFF_SECRET_PATTERNS, containsSecretShape, isSafeSshHost } from '@fleet/shared';
+import { LANE_DIFF_SECRET_PATTERNS, containsSecretShape, isSafeSshHost, snapshotPlainData, type PlainDataLimits } from '@fleet/shared';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
@@ -101,6 +101,7 @@ import type {
   WorktreeStatusCounts,
 } from '../../application/ports/out/WorkspacePort.out-port.js';
 import { runnerHasHostName } from '../../domain/execution-records.js';
+import { types } from 'node:util';
 import { SEALED_MANIFEST_PATH_PATTERN } from '../../domain/artifact-manifest.js';
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { AttemptArtifactAdapter } from './AttemptArtifactAdapter.adapter.js';
@@ -274,6 +275,52 @@ const LANE_RUN_BRANCH_PATTERN = /^fleet\/run-[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
 
 /** K7-5a: widened pattern for prepare: fleet/<runId> or fleet/<runId>-c1 or -c2. */
 export const LANE_RUN_PREPARE_BRANCH_PATTERN = /^fleet\/run-[0-7][0-9A-HJKMNP-TV-Z]{25}(?:-c[1-2])?$/;
+
+/**
+ * KW3': the fan-out cleanup requests are bounded hostile input: at most 16
+ * own keys and 4096-character strings, snapshotted once with a proxy
+ * detector before any validation or command.
+ */
+const FANOUT_REQUEST_LIMITS: PlainDataLimits = {
+  maxDepth: 4,
+  maxKeys: 16,
+  maxArrayLength: 16,
+  maxNodes: 64,
+  maxStringLength: 4096,
+};
+
+/** The maximum length of one fan-out cleanup request path. */
+const FANOUT_MAX_PATH_LENGTH = 4096;
+
+/**
+ * One bounded snapshot of a fan-out cleanup request: `snapshotPlainData`
+ * with the `types.isProxy` detector and an explicit `maxKeys: 16` bound.
+ * A non-plain object, a Proxy, an accessor, a `__proto__` key, an over-wide
+ * object or an over-long string is a typed refusal (`null`); no getter or
+ * trap ever runs during the snapshot.
+ */
+function boundedFanOutRequestSnapshot(value: unknown): Record<string, unknown> | null {
+  const read = snapshotPlainData(value, types.isProxy, FANOUT_REQUEST_LIMITS);
+  if (!read.ok) {
+    return null;
+  }
+  const snapshot = read.value;
+  if (
+    snapshot === null ||
+    typeof snapshot !== 'object' ||
+    Array.isArray(snapshot) ||
+    !isPlainRequestRecord(snapshot)
+  ) {
+    return null;
+  }
+  return snapshot as Record<string, unknown>;
+}
+
+/** True when `value` is a plain object (Object.prototype or null prototype). */
+function isPlainRequestRecord(value: object): boolean {
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
 
 /** K7-5a: the work order's base commit, 40 lowercase hex. */
 const BASE_COMMIT_PATTERN = /^[0-9a-f]{40}$/;
@@ -1766,6 +1813,22 @@ export class WorkspaceAdapter implements WorkspacePort {
     return result.exitCode === 0;
   }
 
+  /**
+   * The three-valued existence probe for the fan-out cleanup paths: absent
+   * (`false`), present (`true`) or inconclusive (`'unknown'`) — an
+   * unreadable or malformed probe is never read as confirmed absence.
+   */
+  private async probePathExists(
+    targetPath: string,
+    executor: CommandExecutorPort,
+  ): Promise<boolean | 'unknown'> {
+    try {
+      return await this.pathExists(targetPath, targetPath, executor);
+    } catch {
+      return 'unknown';
+    }
+  }
+
   async readWorktreeFile(
     worktreePath: string,
     relativePath: string,
@@ -2844,10 +2907,12 @@ export class WorkspaceAdapter implements WorkspacePort {
   async removeFanOutCandidateWorktree(
     rawRequest: RemoveFanOutCandidateWorktreeRequest,
   ): Promise<RemoveFanOutCandidateWorktreeResult> {
-    // 1. Snapshot the request once with a bounded hostile-input snapshot.
+    // 1. Snapshot the request once with a bounded hostile-input snapshot:
+    //    a proxy detector and an explicit maxKeys: 16 bound, so a hostile
+    //    request can never make the validation work unbounded.
     let snap: Record<string, unknown> | null;
     try {
-      snap = snapshotPlainDataRecord(rawRequest);
+      snap = boundedFanOutRequestSnapshot(rawRequest);
     } catch {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
@@ -2855,7 +2920,8 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
 
-    // Guard: must have a recorded host with a host name.
+    // Guard: must have a recorded host with a host name. A missing recorded
+    // host name is not an invalid request — it is an unanswered executor.
     const recordedHost = snap['recordedHost'] as AttemptRunnerRecord | null | undefined;
     if (!runnerHasHostName(recordedHost)) {
       return { outcome: 'unknown', reason: 'no executor for the recorded host' };
@@ -2868,8 +2934,15 @@ export class WorkspaceAdapter implements WorkspacePort {
       expectedBranch: string;
     };
 
-    // 2. Validate paths: absolute, normalised, worktreePath under worktreeRoot, outside clonePath.
+    // 2. Validate paths: string, absolute, normalised, at most 4096
+    //    characters, worktreePath under worktreeRoot, outside clonePath.
     if (
+      typeof clonePath !== 'string' ||
+      typeof worktreeRoot !== 'string' ||
+      typeof worktreePath !== 'string' ||
+      clonePath.length > FANOUT_MAX_PATH_LENGTH ||
+      worktreeRoot.length > FANOUT_MAX_PATH_LENGTH ||
+      worktreePath.length > FANOUT_MAX_PATH_LENGTH ||
       !isAbsoluteNormalisedPath(clonePath) ||
       !isAbsoluteNormalisedPath(worktreeRoot) ||
       !isAbsoluteNormalisedPath(worktreePath) ||
@@ -2880,9 +2953,9 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
 
-    // 3. Validate expectedBranch against the prepare pattern.
-    const preparePattern = /^fleet\/run-[0-7][0-9A-HJKMNP-TV-Z]{25}(?:-c[1-2])?$/;
-    if (typeof expectedBranch !== 'string' || !preparePattern.test(expectedBranch)) {
+    // 3. Validate expectedBranch against the prepare pattern (the pattern
+    //    itself bounds the branch at well under 256 characters).
+    if (typeof expectedBranch !== 'string' || !LANE_RUN_PREPARE_BRANCH_PATTERN.test(expectedBranch)) {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
 
@@ -2903,10 +2976,7 @@ export class WorkspaceAdapter implements WorkspacePort {
 
     // 6. List worktrees and check if worktreePath is listed.
     const listRun = await runRemovalGitRead(executor, clonePath, ['worktree', 'list', '--porcelain']);
-    if (listRun.exitCode === null || listRun.error !== undefined) {
-      return { outcome: 'unknown', reason: 'git-read-failed' };
-    }
-    if (listRun.exitCode !== 0) {
+    if (listRun.exitCode === null || listRun.error !== undefined || listRun.exitCode !== 0) {
       return { outcome: 'unknown', reason: 'git-list-failed' };
     }
     const listed = parseWorktreeList(listRun.stdout);
@@ -2915,18 +2985,21 @@ export class WorkspaceAdapter implements WorkspacePort {
     }
     const entry = listedWorktreeAt(listed, worktreePath);
     if (entry === null) {
-      // Not listed: check if the path exists at all.
-      const pathExistsResult = await this.pathExists(worktreePath, worktreePath, executor);
-      if (pathExistsResult === undefined) {
+      // Not listed: check if the path exists at all. An inconclusive probe
+      // (unreadable, malformed) is unknown, never already-removed.
+      const pathExistsResult = await this.probePathExists(worktreePath, executor);
+      if (pathExistsResult === 'unknown') {
         return { outcome: 'unknown', reason: 'path-check-unreadable' };
       }
-      if (!pathExistsResult) {
+      if (pathExistsResult === false) {
         return { outcome: 'already-removed' };
       }
       return { outcome: 'refused', reason: 'not-a-worktree' };
     }
 
-    // 7. Verify physical containment and branch match.
+    // 7. Verify physical containment: the physical worktree path must be
+    //    under the physical worktree root and outside the physical clone,
+    //    so a symlinked path can never bypass the containment guard.
     const physicalWorktreeRoot = await resolvePhysicalPath(executor, worktreeRoot, GIT_TIMEOUT_MS);
     const physicalWorktreePath = await resolvePhysicalPath(executor, worktreePath, GIT_TIMEOUT_MS);
     const physicalClonePath = await resolvePhysicalPath(executor, clonePath, GIT_TIMEOUT_MS);
@@ -2939,7 +3012,19 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'unknown', reason: 'physical-path-unresolvable' };
     }
 
-    // Verify branch matches expectedBranch.
+    if (
+      physicalWorktreePath === physicalWorktreeRoot ||
+      !physicalWorktreePath.startsWith(`${physicalWorktreeRoot}/`) ||
+      physicalWorktreePath === physicalClonePath ||
+      physicalWorktreePath.startsWith(`${physicalClonePath}/`)
+    ) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+
+    // Verify branch matches expectedBranch; a detached entry is its own refusal.
+    if (entry.branch === null || entry.branch === undefined) {
+      return { outcome: 'refused', reason: 'detached' };
+    }
     if (entry.branch !== expectedBranch) {
       return { outcome: 'refused', reason: 'branch-mismatch' };
     }
@@ -2961,25 +3046,26 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'refused', reason: 'git-refused' };
     }
 
-    // 9. Verify the path is truly gone after removal.
-    const postListRun = await runRemovalGitRead(executor, clonePath, ['worktree', 'list', '--porcelain']);
-    if (postListRun.exitCode === null || postListRun.error !== undefined) {
+    // 9. Post-removal verification: the path must be physically gone and no
+    //    longer listed. An unreadable or malformed post-check is unknown;
+    //    a path or admin entry still present is partial — never `removed`.
+    const postExists = await this.probePathExists(worktreePath, executor);
+    if (postExists === 'unknown') {
+      return { outcome: 'unknown', reason: 'post-remove-path-check-unreadable' };
+    }
+    if (postExists) {
       return { outcome: 'partial', detail: 'directory-present' };
     }
-    if (postListRun.exitCode !== 0) {
+    const postListRun = await runRemovalGitRead(executor, clonePath, ['worktree', 'list', '--porcelain']);
+    if (postListRun.exitCode === null || postListRun.error !== undefined || postListRun.exitCode !== 0) {
       return { outcome: 'unknown', reason: 'git-list-failed-after-remove' };
     }
     const postListed = parseWorktreeList(postListRun.stdout);
     if (postListed === null) {
-      return { outcome: 'partial', detail: 'directory-present' };
+      return { outcome: 'unknown', reason: 'unparseable-list-after-remove' };
     }
-    const postEntry = listedWorktreeAt(postListed, worktreePath);
-    if (postEntry !== null) {
-      // Path still listed; check physical containment.
-      if (physicalWorktreePath && entry.path !== physicalWorktreePath) {
-        return { outcome: 'partial', detail: 'admin-entry-present' };
-      }
-      return { outcome: 'partial', detail: 'directory-present' };
+    if (listedWorktreeAt(postListed, worktreePath) !== null) {
+      return { outcome: 'partial', detail: 'admin-entry-present' };
     }
 
     return { outcome: 'removed' };
@@ -2993,10 +3079,11 @@ export class WorkspaceAdapter implements WorkspacePort {
   async deleteSiblingBranch(
     rawRequest: DeleteSiblingBranchRequest,
   ): Promise<DeleteSiblingBranchResult> {
-    // 1. Snapshot the request once with a bounded hostile-input snapshot.
+    // 1. Snapshot the request once with a bounded hostile-input snapshot:
+    //    a proxy detector and an explicit maxKeys: 16 bound.
     let snap: Record<string, unknown> | null;
     try {
-      snap = snapshotPlainDataRecord(rawRequest);
+      snap = boundedFanOutRequestSnapshot(rawRequest);
     } catch {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
@@ -3004,12 +3091,12 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
 
-    // Validate clonePath: absolute, normalised, <=4096 chars.
+    // Validate clonePath: string, absolute, normalised, <=4096 chars.
     const clonePath = (snap as { clonePath: string }).clonePath;
     if (
       typeof clonePath !== 'string' ||
       !isAbsoluteNormalisedPath(clonePath) ||
-      clonePath.length > 4096
+      clonePath.length > FANOUT_MAX_PATH_LENGTH
     ) {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
@@ -3150,8 +3237,12 @@ export class WorkspaceAdapter implements WorkspacePort {
     }
     if (found.kind === 'not-listed') {
       // Not listed: gone is `already-removed`; a present path that git
-      // does not list as a worktree of this clone is never touched.
-      const exists = await this.pathExists(worktreePath, worktreePath, executor);
+      // does not list as a worktree of this clone is never touched. An
+      // inconclusive existence probe is unknown, never confirmed absence.
+      const exists = await this.probePathExists(worktreePath, executor);
+      if (exists === 'unknown') {
+        return { outcome: 'unknown' };
+      }
       return exists
         ? { outcome: 'refused', reason: 'not-a-worktree' }
         : { outcome: 'already-removed' };
