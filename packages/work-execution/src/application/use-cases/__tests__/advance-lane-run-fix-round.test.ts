@@ -2862,6 +2862,33 @@ describe('AdvanceLaneRunUseCase fix-round prepare refusal details (MX7)', () => 
     expect(await refusedPrepareDetailOf(harness)).toBe('prepare-review-receipt-unavailable');
   });
 
+  it('a fix attempt that added no commit still finds the receipt filed under the attempt that was latest at review time', async () => {
+    const first = collectedAttempt();
+    const second: AttemptRecord = { ...first, id: 'attempt-example-2' };
+    const harness = await makeHarness({ ...runRecord(), attemptIds: [first.id, second.id] }, [first, second]);
+    await seedReviewFailure(harness, [blockerFinding()]);
+    const seen: string[] = [];
+    harness.setFindReceiptAnswer(async (request) => {
+      seen.push(request.attemptId);
+      return request.attemptId === first.id
+        ? {
+            outcome: 'found',
+            receipt: {
+              receiptId: 'rcpt-' + request.requestId,
+              requestId: request.requestId,
+              kind: 'code-review',
+              reviewerModel: 'review-model-1',
+              candidateHeadSha: COMMIT_A,
+              verdict: 'failed',
+              findings: [blockerFinding()],
+            },
+          }
+        : { outcome: 'not-found' };
+    });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+    expect(seen).toEqual(['attempt-example-2', 'attempt-example-1']);
+  });
+
   it('prepare-no-brief-package: a prior without a brief package path refuses with its own token', async () => {
     const harness = await makeHarness(runRecord(), [{ ...collectedAttempt(), briefPackagePath: null }]);
     await seedReviewFailure(harness, [blockerFinding()]);

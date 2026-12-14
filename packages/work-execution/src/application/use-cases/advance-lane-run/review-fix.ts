@@ -1391,6 +1391,45 @@ async function candidateReceiptOf(
   ctx: AdvanceStepContext,
   prior: AttemptRecord,
   candidate: { readonly key: string; readonly step: ReviewKind },
+  attemptRecords: readonly (AttemptRecord | null)[] = [prior],
+): Promise<{ readonly findings: readonly ReviewRequestFinding[]; readonly verdict: string } | null> {
+  for (const owner of sameHeadAttemptsOf(prior, attemptRecords)) {
+    const found = await candidateReceiptOfAttempt(ctx, owner, candidate);
+    if (found !== null) {
+      return found;
+    }
+  }
+  return null;
+}
+
+/**
+ * The prior and every earlier attempt that collected the same head, newest
+ * first. A fix attempt that adds no commit leaves the head unchanged, so the
+ * review of that head is filed under the attempt that was latest when it was
+ * requested, not under the newest prior.
+ */
+function sameHeadAttemptsOf(
+  prior: AttemptRecord,
+  attemptRecords: readonly (AttemptRecord | null)[],
+): readonly AttemptRecord[] {
+  if (prior.artifacts === null) {
+    return [prior];
+  }
+  const head = prior.artifacts.headCommit;
+  const owners: AttemptRecord[] = [prior];
+  for (let index = attemptRecords.length - 1; index >= 0; index -= 1) {
+    const candidate = attemptRecords[index];
+    if (candidate !== null && candidate.id !== prior.id && candidate.artifacts?.headCommit === head) {
+      owners.push(candidate);
+    }
+  }
+  return owners;
+}
+
+async function candidateReceiptOfAttempt(
+  ctx: AdvanceStepContext,
+  prior: AttemptRecord,
+  candidate: { readonly key: string; readonly step: ReviewKind },
 ): Promise<{ readonly findings: readonly ReviewRequestFinding[]; readonly verdict: string } | null> {
   const reviewRequest = ctx.deps.reviewRequest;
   if (reviewRequest === undefined || prior.artifacts === null) {
@@ -1742,7 +1781,7 @@ async function acceptHeadReviewFindings(
     if (candidate.reasonCode !== 'review-failed') {
       continue;
     }
-    const found = await candidateReceiptOf(shared.ctx, prior, candidate);
+    const found = await candidateReceiptOf(shared.ctx, prior, candidate, shared.gathered.attemptRecords);
     if (found === null || found.findings.length === 0) {
       continue;
     }
@@ -1782,15 +1821,20 @@ async function keyedReviewFindings(
   if (requestId === null) {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-no-review-request') };
   }
-  let found: FindReviewReceiptResult;
-  try {
-    found = await shared.ports.reviewRequest.findReviewReceipt({
-      attemptId: prior.id,
-      requestId,
-      candidateHeadSha: prior.artifacts.headCommit,
-    });
-  } catch {
-    found = { outcome: 'unavailable', reason: 'unreadable' };
+  let found: FindReviewReceiptResult = { outcome: 'unavailable', reason: 'unreadable' };
+  for (const owner of sameHeadAttemptsOf(prior, shared.gathered.attemptRecords)) {
+    try {
+      found = await shared.ports.reviewRequest.findReviewReceipt({
+        attemptId: owner.id,
+        requestId,
+        candidateHeadSha: prior.artifacts.headCommit,
+      });
+    } catch {
+      found = { outcome: 'unavailable', reason: 'unreadable' };
+    }
+    if (found.outcome === 'found') {
+      break;
+    }
   }
   if (found.outcome !== 'found') {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-review-receipt-unavailable') };
@@ -2062,7 +2106,7 @@ async function fixPrepareGateReviewFindingsStep(
   }
   const changed = await changedPathsOf(shared.ctx, shared.gathered, context.prior, context.prior.artifacts.headCommit);
   for (const candidate of reviewKeysAtHead(context.entries, shared.record.runId, context.head)) {
-    const found = await candidateReceiptOf(shared.ctx, context.prior, candidate);
+    const found = await candidateReceiptOf(shared.ctx, context.prior, candidate, shared.gathered.attemptRecords);
     if (found === null) {
       continue;
     }
