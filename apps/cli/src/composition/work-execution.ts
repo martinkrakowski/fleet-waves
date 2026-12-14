@@ -27,6 +27,7 @@ import {
   ConductorHaltAdapter,
   CutoverJournalAdapter,
   DispatchAttemptUseCase,
+  freeSeatBarResolver,
   ExecuteAuthorizedForgeActionUseCase,
   ExplainAttemptUseCase,
   EnqueueMergeUseCase,
@@ -733,10 +734,18 @@ export function composeExecution(input: ComposeExecutionInput) {
   // catalogue is the installation's structural read.
   const seatTicketRepository = new SeatTicketRepositoryAdapter({ stateDir });
   const commitSeatObservationRepository = new SeatObservationRepositoryAdapter({ stateDir });
+  // CB17: free seats see public repositories only; one resolver serves every implementer seat path.
+  const seatCatalogForFreeSeats = new SeatCatalogAdapter(installationModel);
+  const freeSeatBar = freeSeatBarResolver({
+    workOrderRepo: workOrderRepository,
+    profileRead,
+    seatCatalog: seatCatalogForFreeSeats,
+  });
   const commitSeatSelection = new CommitSeatSelectionUseCase({
+    profileRead,
     seatTicketRepo: seatTicketRepository,
     seatObservationRepo: commitSeatObservationRepository,
-    seatCatalog: new SeatCatalogAdapter(installationModel),
+    seatCatalog: seatCatalogForFreeSeats,
     workOrderRepo: workOrderRepository,
     attemptRepo: attemptRepository,
     // The review and pre-merge selection needs the installation's model-family
@@ -762,6 +771,8 @@ export function composeExecution(input: ComposeExecutionInput) {
   });
 
   const execution = {
+    freeSeatBar,
+    seatCatalog: seatCatalogForFreeSeats,
     lanePlanRepository,
     declarationRepository,
     briefReadRepository,
@@ -876,6 +887,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       artifactPort: attemptArtifact,
       computeDigest: sha256HexDigest,
       allowedSeats,
+      profileRead,
       processTreeTermination,
       runRepo: laneRunRepo,
       runJournal: laneRunJournal,
@@ -942,6 +954,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       isProxy: types.isProxy,
     }),
     prepareFixAttempt: new PrepareFixAttemptUseCase({
+      freeSeatBar,
       attemptRepo: attemptRepository,
       runRepo: laneRunRepo,
       runJournal: laneRunJournal,

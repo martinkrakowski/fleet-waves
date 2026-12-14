@@ -51,7 +51,7 @@ export type CommitSeatSelectionResult =
     }
   | {
       readonly outcome: 'refused';
-      readonly code: 'invalid-request' | 'no-seat-plan' | 'corrupt-ticket-store' | 'ticket-conflict';
+      readonly code: 'invalid-request' | 'no-seat-plan' | 'corrupt-ticket-store' | 'ticket-conflict' | 'free-seats-not-allowed';
       readonly reason: string;
     };
 
