@@ -522,7 +522,7 @@ describe('PrepareBriefPackageUseCase rejection reason class', () => {
           diffCheck: true,
           commands: [
             {
-              argv: ['x'],
+              argv: ['yarn', 'test'],
               coverage: { reader: 'jest' as GateCoverageReader, unitKind: 'tests', minUnits: 1 },
             },
           ],

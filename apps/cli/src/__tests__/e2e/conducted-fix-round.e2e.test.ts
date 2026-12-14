@@ -269,7 +269,7 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted fix round over ssh
     const fixBrief = briefs.find((text) => text.includes('[blocker] packages/example/README.md:1'));
     expect(fixBrief).toBeDefined();
     expect(fixBrief).toContain('Proof commands');
-    expect(fixBrief).toContain('true');
+    expect(fixBrief).toContain('process.exit(0)');
     expect(fixBrief).toContain('<!-- fleet:original-brief -->');
   }, TEST_TIMEOUT_MS);
 });
