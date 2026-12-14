@@ -9,6 +9,7 @@
 import {
   conductorRevision,
   resolveConductorPolicy,
+  resolveSeatsPolicy,
   type FleetInstallation,
   type ResolvedConductorPolicy,
 } from '@fleet/installation';
@@ -447,6 +448,11 @@ export function buildLiveConductorDriver(
     cancelPreparedAttempt,
     computeDigest: sha256HexDigest,
     isProxy: types.isProxy,
+    // Tier 1 starts rotate the first-pass seat when `policy.seats.rotate` names it; Tier 2 never does.
+    firstPassRotation: {
+      enabled: resolveSeatsPolicy(runtime.installation?.policy).rotate.includes('first-pass'),
+      commit: execution.commitSeatSelection,
+    },
   });
   const passTrace = new ConductorPassTraceAdapter({
     stateDir: options.stateDir,
