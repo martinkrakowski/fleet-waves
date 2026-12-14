@@ -223,20 +223,17 @@ export class ProjectProfile {
         throw new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
       }
       const holder = clone as object;
-      // The clone's own descriptors are materialized in one guarded call, so
-      // no getter or `get` trap ever runs. Enumerating every own descriptor
-      // is the accepted cost of clone-key validation: the whole key set is
-      // read before any value is used, so the bound is the clone's own-key
-      // count times a constant. A symbol key is ignored, as before.
-      let cloneDescriptors: Record<string, PropertyDescriptor>;
+      // The clone's enumerable string keys are counted and checked before any
+      // descriptor or value is read. Object.keys may materialize every own key
+      // first, so the accepted cost is the clone's own-key count; no getter,
+      // setter or value read happens before the count and name checks pass.
+      // A symbol key is ignored, as before.
+      let cloneKeys: string[];
       try {
-        cloneDescriptors = Object.getOwnPropertyDescriptors(holder);
+        cloneKeys = Object.keys(holder);
       } catch {
         throw new Error(unknownCloneKeysMessage(key));
       }
-      const cloneKeys = Object.keys(cloneDescriptors).filter(
-        (name) => cloneDescriptors[name].enumerable,
-      );
       if (cloneKeys.length > 3) {
         throw new Error(unknownCloneKeysMessage(key));
       }
@@ -245,8 +242,14 @@ export class ProjectProfile {
           throw new Error(unknownCloneKeysMessage(key));
         }
       }
-      // Reads one clone path from the already materialized descriptors, so a
-      // getter or setter never runs and no further reflection happens.
+      let cloneDescriptors: Record<string, PropertyDescriptor>;
+      try {
+        cloneDescriptors = Object.getOwnPropertyDescriptors(holder);
+      } catch {
+        throw new Error(unknownCloneKeysMessage(key));
+      }
+      // Reads one clone path from the descriptors materialized after the key
+      // checks, so a getter or setter never runs.
       const dataValue = (name: string, error: Error): { present: boolean; value: unknown } => {
         const descriptor = cloneDescriptors[name];
         if (descriptor === undefined) {
