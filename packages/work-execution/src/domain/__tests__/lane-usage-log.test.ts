@@ -202,6 +202,14 @@ describe('LaneUsageLogRow building', () => {
     const row = build({ usage: meteredUsage({ model: 'http://host:4097/x#frag' }) });
     expect(row?.model).toBeNull();
   });
+
+  it('redacts a fractional, negative or string usage runnerMinutes to null, never 0', () => {
+    for (const runnerMinutes of [1.5, -1, '2']) {
+      const row = build({ usage: meteredUsage({ runnerMinutes: runnerMinutes as unknown as number }) });
+      expect(row).not.toBeNull();
+      expect(row?.runnerMinutes).toBeNull();
+    }
+  });
 });
 
 describe('worktreeNameFromPath', () => {
@@ -335,6 +343,23 @@ describe('parseLaneUsageLogRow', () => {
     expect(parseLaneUsageLogRow({ ...full, steps: -1 })).toBeNull();
     expect(parseLaneUsageLogRow({ ...full, costUsd: Number.NaN })).toBeNull();
     expect(parseLaneUsageLogRow({ ...full, tokensInput: Number.POSITIVE_INFINITY })).toBeNull();
+  });
+
+  it('refuses a runnerMinutes that is fractional, negative, unsafe, non-finite or a string', () => {
+    const row = build() as LaneUsageLogRow;
+    for (const runnerMinutes of [1.5, -1, Number.MAX_SAFE_INTEGER + 1, Number.NaN, Number.POSITIVE_INFINITY, '2']) {
+      expect(parseLaneUsageLogRow({ ...row, runnerMinutes })).toBeNull();
+    }
+  });
+
+  it('accepts a zero, a positive safe integer or null runnerMinutes and round-trips it', () => {
+    const row = build() as LaneUsageLogRow;
+    for (const runnerMinutes of [0, 6, Number.MAX_SAFE_INTEGER, null]) {
+      const candidate = { ...row, runnerMinutes } as LaneUsageLogRow;
+      const parsed = parseLaneUsageLogRow(JSON.parse(serializeLaneUsageLogRow(candidate) as string));
+      expect(parsed).toEqual(candidate);
+      expect(parsed?.runnerMinutes).toBe(runnerMinutes);
+    }
   });
 
   it('returns null on a wrong primitive type or wrong enum value', () => {

@@ -246,8 +246,13 @@ describe('runnerMinutesOf', () => {
     expect(runnerMinutesOf(Number.MAX_SAFE_INTEGER * 60 + 60)).toBeNull();
   });
 
-  it('returns the ceiling for negative values, including the -0 result for -30 seconds', () => {
-    expect(Object.is(runnerMinutesOf(-30), -0)).toBe(true);
-    expect(runnerMinutesOf(-61)).toBe(-1);
+  it('returns null for negative wallSeconds, never a negative or -0 result', () => {
+    expect(runnerMinutesOf(-30)).toBeNull();
+    expect(runnerMinutesOf(-61)).toBeNull();
+    expect(Object.is(runnerMinutesOf(-30), -0)).toBe(false);
+  });
+
+  it('returns null for an unsafe-integer wallSeconds', () => {
+    expect(runnerMinutesOf(Number.MAX_SAFE_INTEGER + 1)).toBeNull();
   });
 });
