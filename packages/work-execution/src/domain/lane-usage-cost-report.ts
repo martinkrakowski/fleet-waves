@@ -399,6 +399,7 @@ interface SeatGroup {
   readonly model: string | null;
   readonly billing: SeatBilling;
   attemptCount: number;
+  unmeasuredRunnerMinutes: number;
   readonly runnerMinutes: (number | null)[];
   readonly metered: (number | null)[];
   readonly planEstimate: (number | null)[];
@@ -574,7 +575,13 @@ export function buildLaneUsageCostReport(input: unknown, isProxy: IsProxy): Lane
   const lanes: LaneUsageCostReportLane[] = summary.lanes.map((lane) => {
     const key = laneKey(lane.runId, lane.attemptId);
     const rows = rowsByLane.get(key) ?? [];
-    const infraUsdEstimate = infraEstimateOf(lane.runnerMinutes, infraUsdPerHourEstimate, overflow);
+    // A lane whose minutes are only partially measured has no trustworthy
+    // minute total: `lane.runnerMinutes` sums the measured attempts alone, so
+    // pricing it would present a partial figure as the lane's infrastructure
+    // cost. Under a declared rate the estimate stays `null` instead.
+    const infraUsdEstimate = infraUsdPerHourEstimate !== null && lane.unmeasuredAttempts > 0
+      ? null
+      : infraEstimateOf(lane.runnerMinutes, infraUsdPerHourEstimate, overflow);
     // A lane's total is known only when none of its components is missing: an
     // unknown-cost attempt, or unmeasured runner minutes under a declared rate,
     // would make the sum understate the lane, so it stays `null`.
@@ -618,7 +625,15 @@ export function buildLaneUsageCostReport(input: unknown, isProxy: IsProxy): Lane
   });
 
   const totalRunnerMinutes = sumNullable(lanes.map((lane) => lane.runnerMinutes), overflow, true);
-  const totalsInfraEstimate = totalRunnerMinutes !== null && infraUsdPerHourEstimate !== null
+  // The report-level estimate inherits the lane rule: if any lane's minutes
+  // are only partially measured, the summed minutes understate the real host
+  // time, so the estimate (and its comparison against the measured value)
+  // stays `null` instead of a misleading partial figure.
+  const partialMinuteLanes = infraUsdPerHourEstimate !== null &&
+    lanes.some((lane) => lane.unmeasuredAttempts > 0);
+  const totalsInfraEstimate = partialMinuteLanes
+    ? null
+    : totalRunnerMinutes !== null && infraUsdPerHourEstimate !== null
     ? infraEstimateOf(totalRunnerMinutes, infraUsdPerHourEstimate, overflow)
     : sumNullable(lanes.map((lane) => lane.infraUsdEstimate), overflow);
   let infraDeltaUsd: number | null = null;
@@ -684,7 +699,13 @@ export function buildLaneUsageCostReport(input: unknown, isProxy: IsProxy): Lane
       .filter((lane) => lane.finalState === 'merged' && lane.laneCostUsd !== null)
       .map((lane) => lane.laneCostUsd as number);
     const tierRunnerMinutes = sumNullable(tierLanes.map((lane) => lane.runnerMinutes), overflow, true);
-    const tierInfraEstimate = tierRunnerMinutes !== null && infraUsdPerHourEstimate !== null
+    // Same partial-minutes rule as the report totals: a tier holding any
+    // partially measured lane has no trustworthy minute total.
+    const tierHasPartialMinutes = infraUsdPerHourEstimate !== null &&
+      tierLanes.some((lane) => lane.unmeasuredAttempts > 0);
+    const tierInfraEstimate = tierHasPartialMinutes
+      ? null
+      : tierRunnerMinutes !== null && infraUsdPerHourEstimate !== null
       ? infraEstimateOf(tierRunnerMinutes, infraUsdPerHourEstimate, overflow)
       : sumNullable(tierLanes.map((lane) => lane.infraUsdEstimate), overflow);
     return {
@@ -708,6 +729,7 @@ export function buildLaneUsageCostReport(input: unknown, isProxy: IsProxy): Lane
         model: row.model,
         billing: row.billing,
         attemptCount: 0,
+        unmeasuredRunnerMinutes: 0,
         runnerMinutes: [],
         metered: [],
         planEstimate: [],
@@ -715,6 +737,9 @@ export function buildLaneUsageCostReport(input: unknown, isProxy: IsProxy): Lane
       seatGroups.set(key, group);
     }
     group.attemptCount += 1;
+    if (row.runnerMinutes === null) {
+      group.unmeasuredRunnerMinutes += 1;
+    }
     group.runnerMinutes.push(row.runnerMinutes);
     if (row.costBasis === 'metered') {
       group.metered.push(row.costUsd);
@@ -733,7 +758,11 @@ export function buildLaneUsageCostReport(input: unknown, isProxy: IsProxy): Lane
         runnerMinutes: seatRunnerMinutes,
         meteredUsd: sumNullable(group.metered, overflow),
         planEstimateUsd: sumNullable(group.planEstimate, overflow),
-        infraUsdEstimate: infraEstimateOf(seatRunnerMinutes, infraUsdPerHourEstimate, overflow),
+        // Same partial-minutes rule as the lanes: a seat holding any
+        // unmeasured attempt has no trustworthy minute total.
+        infraUsdEstimate: infraUsdPerHourEstimate !== null && group.unmeasuredRunnerMinutes > 0
+          ? null
+          : infraEstimateOf(seatRunnerMinutes, infraUsdPerHourEstimate, overflow),
       };
     })
     .sort((left, right) => {

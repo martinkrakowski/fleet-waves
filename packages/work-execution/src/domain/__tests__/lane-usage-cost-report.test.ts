@@ -181,6 +181,48 @@ describe('buildLaneUsageCostReport', () => {
     expect(zeroMinuteHost.totals.infraUsdEstimate).toBe(1);
   });
 
+  it('keeps the infrastructure estimate null when a lane mixes measured and unmeasured attempts', () => {
+    const rows = [
+      makeRow({ attemptId: 'a1', runnerMinutes: 5, costUsd: 2 }),
+      makeRow({
+        attemptId: 'a2', runnerMinutes: null, wallSeconds: null, costUsd: null,
+        costBasis: 'unknown', source: 'unavailable', billing: 'unknown', steps: null,
+        tokensInput: null, tokensOutput: null, tokensReasoning: null,
+        tokensCacheRead: null, tokensCacheWrite: null,
+      }),
+    ];
+    const report = okOrThrow(makeInput({
+      rows,
+      infraUsdPerHourEstimate: 60,
+      infraRateSource: 'declared-rate',
+      infraUsdMeasured: 100,
+      infraMinutes: 10,
+    }));
+
+    // The lane's 5 measured minutes are partial: pricing them would present
+    // $5 as the lane's infrastructure cost, so the estimate is unknown.
+    expect(report.lanes[0]!.runnerMinutes).toBe(5);
+    expect(report.lanes[0]!.unmeasuredAttempts).toBe(1);
+    expect(report.lanes[0]!.infraUsdEstimate).toBeNull();
+    expect(report.lanes[0]!.laneCostUsd).toBeNull();
+    expect(report.totals.infraUsdEstimate).toBeNull();
+    expect(report.totals.infraDeltaUsd).toBeNull();
+    expect(report.totals.infraRatio).toBeNull();
+    // The measured minutes still count as observed usage, so utilisation of
+    // the known minutes against host time stays a real number.
+    expect(report.utilisation).toBeCloseTo(5 / 10, 12);
+
+    const fullLane = okOrThrow(makeInput({
+      rows: [makeRow({ attemptId: 'a1', runnerMinutes: 5, costUsd: 2 })],
+      infraUsdPerHourEstimate: 60,
+      infraRateSource: 'declared-rate',
+      infraUsdMeasured: 100,
+      infraMinutes: 10,
+    }));
+    expect(fullLane.lanes[0]!.infraUsdEstimate).toBe(5);
+    expect(fullLane.totals.infraUsdEstimate).toBe(5);
+  });
+
   it('computes merged-lane median and p95 ignoring stopped lanes, and includes stopped lanes in fullyLoadedCostPerMergedLaneUsd', () => {
     const rows = [
       makeRow({ attemptId: 'a1', runId: 'r1', costUsd: 10 }),
