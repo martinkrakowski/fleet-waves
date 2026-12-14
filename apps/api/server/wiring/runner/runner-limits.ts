@@ -21,6 +21,9 @@ export const RUNNER_AUTH_MAX_FAILURES = 10;
 export const RUNNER_AUTH_WINDOW_MS = 60_000;
 export const RUNNER_RATE_LIMIT_MAX_KEYS = 4096;
 export const RUNNER_MAX_TRUSTED_PROXIES = 32;
+/** Completed-outcome capture bounds: how many assembled `outcome.json` artifacts the lease store keeps, and the largest one it keeps whole. */
+export const MAX_COMPLETED_OUTCOMES = 64;
+export const MAX_OUTCOME_BYTES = 16 * 1024;
 const MAX_KEY_LENGTH = 256;
 const MAX_ADDRESS_LENGTH = 64;
 export const UNKNOWN_SOURCE = "unknown";
