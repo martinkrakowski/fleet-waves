@@ -70,6 +70,8 @@ export interface GatheredLaneRunFacts {
   readonly latestAttempt: AttemptRecord | null;
   /** The run's attempt records in `attemptIds` order (null where a record is missing), for the prepare act. */
   readonly attemptRecords: readonly (AttemptRecord | null)[];
+  /** CB17: the free seat ids this run's project may not use, read once with the facts. */
+  readonly freeSeatBar?: readonly string[];
 }
 
 export async function performEnter(ctx: AdvanceStepContext,

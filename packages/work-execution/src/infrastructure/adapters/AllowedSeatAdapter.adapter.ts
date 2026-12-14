@@ -45,6 +45,23 @@ export class AllowedSeatAdapter implements AllowedSeatPort {
   constructor(private readonly options?: AllowedSeatAdapterOptions) {}
 
   checkDispatchSeat(query: DispatchSeatQuery): AllowedSeatVerdict {
+    if (query.projectAllowsFreeSeats === false) {
+      const model = query.model.trim();
+      const queryVariant = normaliseVariant(query.variant);
+      const declared = (this.options?.seats ?? []).filter(
+        (seat) =>
+          seat.tool === query.tool &&
+          seat.model === model &&
+          normaliseVariant(seat.variant) === queryVariant,
+      );
+      if (declared.some((seat) => seat.costClass === 'free')) {
+        return {
+          allowed: false,
+          useFreeSeats: false,
+          reason: `Seat (tool ${query.tool}, model ${model}, variant ${query.variant ?? 'none'}) is a free seat (${declared.map((seat) => seat.id).join(', ')}); the project does not allow free seats`,
+        };
+      }
+    }
     if (this.options?.policy?.useFreeSeats !== false) {
       return { allowed: true, useFreeSeats: true };
     }

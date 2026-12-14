@@ -164,6 +164,8 @@ interface HarnessOptions {
   readonly cancelRefuses?: boolean;
   /** First-pass seat rotation wiring; absent leaves the start unwired for it. */
   readonly firstPassRotation?: StartLaneRunDependencies['firstPassRotation'];
+  /** CB17: the free seat ids the project may not use. */
+  readonly freeSeatBar?: StartLaneRunDependencies['freeSeatBar'];
 }
 
 function makeHarness(options: HarnessOptions = {}) {
@@ -348,6 +350,7 @@ function makeHarness(options: HarnessOptions = {}) {
     computeDigest: (content) => DIGEST.slice(0, 8) + String(content.length).padStart(56, '0'),
     isProxy: types.isProxy,
     ...(options.firstPassRotation === undefined ? {} : { firstPassRotation: options.firstPassRotation }),
+    ...(options.freeSeatBar === undefined ? {} : { freeSeatBar: options.freeSeatBar }),
   });
 
   return {
@@ -2646,5 +2649,80 @@ describe('first-pass seat rotation at start', () => {
     expect(harness.briefCalls).toHaveLength(0);
     expect((await start(harness, 1)).outcome).toBe('started');
     expect(commit.commitSeatSelection).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('free seats and the first pass (CB17)', () => {
+  const freePlan = {
+    version: 1 as const,
+    'first-pass': [
+      { id: 'fp-free', model: 'model-example-1', tool: 'opencode' },
+      { id: 'fp-paid', model: 'model-example-2', tool: 'opencode' },
+    ],
+    fix: [{ id: 'fx-1', model: 'model-example-1', tool: 'opencode' }],
+    review: [],
+  };
+  const allFreePlan = {
+    ...freePlan,
+    'first-pass': [
+      { id: 'fp-free', model: 'model-example-1', tool: 'opencode' },
+      { id: 'fp-free-2', model: 'model-example-2', tool: 'opencode' },
+    ],
+  };
+
+  it('a project that bars free seats starts a Tier 2 lane on the first seat that is not free', async () => {
+    const harness = makeHarness({ freeSeatBar: async () => ['fp-free'] });
+    const result = await harness.useCase.startLaneRun(
+      requestFixture({ tier: 2, brief: briefFixture({ seatPlan: freePlan }) }),
+    );
+    expect(result.outcome).toBe('started');
+    expect(harness.briefCalls[0]?.modelAssignment.model).toBe('model-example-2');
+    const [attempt] = await harness.attemptRepoStore.listAllAttempts();
+    expect(attempt?.seatSelection?.seatId).toBe('fp-paid');
+  });
+
+  it('a project that allows free seats still starts on seat 0', async () => {
+    const harness = makeHarness({ freeSeatBar: async () => [] });
+    const result = await harness.useCase.startLaneRun(
+      requestFixture({ tier: 2, brief: briefFixture({ seatPlan: freePlan }) }),
+    );
+    expect(result.outcome).toBe('started');
+    expect(harness.briefCalls[0]?.modelAssignment.model).toBe('model-example-1');
+  });
+
+  it('an all-free first-pass chain for a project that bars free seats is refused with the fixed reason', async () => {
+    const harness = makeHarness({ freeSeatBar: async () => ['fp-free', 'fp-free-2'] });
+    const result = await harness.useCase.startLaneRun(
+      requestFixture({ tier: 2, brief: briefFixture({ seatPlan: allFreePlan }) }),
+    );
+    expect(result).toMatchObject({ outcome: 'refused', reason: 'free-seats-not-allowed-for-project' });
+    expect(harness.briefCalls).toHaveLength(0);
+  });
+
+  it('a rotated Tier 1 start whose commit answers the free-seat refusal is refused with the fixed reason', async () => {
+    const commit = {
+      commitSeatSelection: vi.fn(async () => ({
+        outcome: 'exhausted' as const,
+        role: 'first-pass' as const,
+        ticket: 0,
+        availableCount: 0,
+        reason: 'free-seats-not-allowed-for-project',
+      })),
+    };
+    const harness = makeHarness({
+      firstPassRotation: { enabled: true, commit: commit as unknown as NonNullable<StartLaneRunDependencies['firstPassRotation']>['commit'] },
+    });
+    // Mixed tools take the ticket before the reserve, where the fixed reason surfaces.
+    const mixed = {
+      ...allFreePlan,
+      'first-pass': [
+        { id: 'fp-free', model: 'model-example-1', tool: 'opencode' },
+        { id: 'fp-free-2', model: 'model-example-2', tool: 'agy' },
+      ],
+    };
+    const result = await harness.useCase.startLaneRun(
+      requestFixture({ tier: 1, brief: briefFixture({ seatPlan: mixed }) }),
+    );
+    expect(result).toMatchObject({ outcome: 'refused', reason: 'free-seats-not-allowed-for-project' });
   });
 });

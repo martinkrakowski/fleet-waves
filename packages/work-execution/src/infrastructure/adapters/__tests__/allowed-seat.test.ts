@@ -141,3 +141,50 @@ describe('AllowedSeatAdapter', () => {
     });
   });
 });
+
+describe('AllowedSeatAdapter project check (CB17)', () => {
+  const adapter = new AllowedSeatAdapter({ seats });
+
+  it('refuses a seat the catalogue declares free when the project does not allow free seats', () => {
+    const verdict = adapter.checkDispatchSeat({
+      tool: 'opencode',
+      model: 'nvidia/z-ai/glm-5.3',
+      variant: 'default',
+      projectAllowsFreeSeats: false,
+    });
+    expect(verdict.allowed).toBe(false);
+    expect(!verdict.allowed && verdict.reason).toContain('the project does not allow free seats');
+  });
+
+  it('refuses a triple of mixed cost class for such a project', () => {
+    expect(
+      adapter.checkDispatchSeat({ tool: 'opencode', model: 't/twin', projectAllowsFreeSeats: false }).allowed,
+    ).toBe(false);
+  });
+
+  it('allows a paid seat for such a project', () => {
+    expect(
+      adapter.checkDispatchSeat({ tool: 'opencode', model: 'b/paid-model', variant: 'default', projectAllowsFreeSeats: false }),
+    ).toEqual({ allowed: true, useFreeSeats: true });
+  });
+
+  it('does not judge a triple the catalogue does not declare; the installation policy alone applies', () => {
+    expect(
+      adapter.checkDispatchSeat({ tool: 'opencode', model: 'unknown/model', projectAllowsFreeSeats: false }).allowed,
+    ).toBe(true);
+  });
+
+  it('allows a free seat for a project that allows them, or when the project is not named', () => {
+    const query = { tool: 'opencode', model: 'nvidia/z-ai/glm-5.3', variant: 'default' };
+    expect(adapter.checkDispatchSeat({ ...query, projectAllowsFreeSeats: true }).allowed).toBe(true);
+    expect(adapter.checkDispatchSeat(query).allowed).toBe(true);
+  });
+
+  it('keeps the installation flag: a free seat for a project that allows them is still refused with useFreeSeats off', () => {
+    const off = new AllowedSeatAdapter({ seats, policy: { useFreeSeats: false } });
+    expect(
+      off.checkDispatchSeat({ tool: 'opencode', model: 'nvidia/z-ai/glm-5.3', variant: 'default', projectAllowsFreeSeats: true })
+        .allowed,
+    ).toBe(false);
+  });
+});

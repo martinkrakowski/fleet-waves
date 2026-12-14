@@ -407,6 +407,7 @@ export function buildLiveConductorDriver(
     profileRead: conductor.profileRead,
     workOrderRelease: execution.workOrderRepository,
     prepareFixAttempt: execution.prepareFixAttempt,
+    freeSeatBar: execution.freeSeatBar,
     prepareBrief: execution.prepareBriefPackage,
     // K6-8: the conductor's acceptance, PR, push, merge and park ports.
     acceptanceAssessment: execution.acceptanceAssessment,
@@ -448,6 +449,7 @@ export function buildLiveConductorDriver(
     cancelPreparedAttempt,
     computeDigest: sha256HexDigest,
     isProxy: types.isProxy,
+    freeSeatBar: execution.freeSeatBar,
     // Tier 1 starts rotate the first-pass seat when `policy.seats.rotate` names it; Tier 2 never does.
     firstPassRotation: {
       enabled: resolveSeatsPolicy(runtime.installation?.policy).rotate.includes('first-pass'),

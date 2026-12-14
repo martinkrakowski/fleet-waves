@@ -20,6 +20,7 @@
 import { SEAT_TICKET_ROLES } from '../../domain/execution-records.js';
 import type { AttemptRecord, SeatTicketRecord, SeatTicketRole } from '../../domain/execution-records.js';
 import {
+  FREE_SEATS_NOT_ALLOWED_REASON,
   selectPreMergeSeat,
   selectReviewSeat,
   selectSeat,
@@ -91,6 +92,7 @@ export interface CommitSeatSelectionDependencies {
   readonly laneRunJournal?: GatherSeatSelectionDependencies['laneRunJournal'];
   readonly runId?: GatherSeatSelectionDependencies['runId'];
   readonly seatCostClasses?: GatherSeatSelectionDependencies['seatCostClasses'];
+  readonly profileRead?: GatherSeatSelectionDependencies['profileRead'];
 }
 
 const MAX_CAS_RETRIES = 16;
@@ -148,7 +150,11 @@ function availableCountOf(input: {
     if (seat.on !== undefined) {
       continue;
     }
-    if (input.facts.unhealthySeatIds.includes(seat.id) || input.facts.unavailable.has(seat.id)) {
+    if (
+      input.facts.ineligibleSeatIds.includes(seat.id) ||
+      input.facts.unhealthySeatIds.includes(seat.id) ||
+      input.facts.unavailable.has(seat.id)
+    ) {
       continue;
     }
     if (input.reviewKind) {
@@ -281,6 +287,7 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
         ...(deps.laneRunJournal !== undefined ? { laneRunJournal: deps.laneRunJournal } : {}),
         ...(deps.runId !== undefined ? { runId: deps.runId } : {}),
         ...(deps.seatCostClasses !== undefined ? { seatCostClasses: deps.seatCostClasses } : {}),
+        ...(deps.profileRead !== undefined ? { profileRead: deps.profileRead } : {}),
         seatsPolicy: policy,
       },
       {
@@ -382,7 +389,10 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
         role,
         ticket,
         availableCount: 0,
-        reason: 'no available ' + gatherRole + ' seat',
+        reason:
+          !reviewKind && seats.every((seat) => facts.ineligibleSeatIds.includes(seat.id))
+            ? FREE_SEATS_NOT_ALLOWED_REASON
+            : 'no available ' + gatherRole + ' seat',
       };
     }
     // The journal's seat state, as the preview reads it: a spent (RM2) or
@@ -427,6 +437,7 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
         // re-select the first seat every commit.
         history: facts.history,
         unhealthySeatIds: facts.unhealthySeatIds,
+        ineligibleSeatIds: facts.ineligibleSeatIds,
         unavailable: facts.unavailable,
         ...(rotationStart !== undefined ? { rotationStart } : {}),
       });

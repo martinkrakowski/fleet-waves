@@ -34,6 +34,7 @@ export * from "./EnqueueMergeUseCase.use-case.js";
 export * from "./ExecuteAuthorizedForgeActionUseCase.use-case.js";
 export * from "./ExportLegacyTrainStateUseCase.use-case.js";
 export * from "./ExportRunTelemetryUseCase.use-case.js";
+export * from "./free-seat-eligibility.js";
 export * from "./gate-progress.js";
 export * from "./gather-board-facts.js";
 export * from "./gather-seat-selection-facts.js";

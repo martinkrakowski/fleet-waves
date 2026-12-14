@@ -12,7 +12,8 @@
 
 import type { AttemptRecord } from '../../domain/execution-records.js';
 import { runnerHasHostName } from '../../domain/execution-records.js';
-import { historyEntryOf, seatSelectionRecord, selectSeat } from '../../domain/seat-selection.js';
+import { FREE_SEATS_NOT_ALLOWED_REASON, historyEntryOf, seatSelectionRecord, selectSeat } from '../../domain/seat-selection.js';
+import type { FreeSeatBarResolver } from './free-seat-eligibility.js';
 import { SeatPlan } from '../../domain/value-objects/SeatPlan.vo.js';
 import {
   FIX_READY_PRIOR_STATES,
@@ -35,6 +36,11 @@ import { call as callWithDeadline, recreateReleasedWorktree } from './resume-rec
 import type { ResumeRecreateDependencies } from './resume-recreate-worktree.js';
 
 export interface PrepareFixAttemptDependencies {
+  /**
+   * CB17: the free seat ids the work order's project may not use; the fix seat selection skips them
+   * as it skips an unhealthy seat. Absent: nothing is barred here (the dispatch check still guards).
+   */
+  readonly freeSeatBar?: FreeSeatBarResolver;
   readonly attemptRepo: AttemptRepositoryPort;
   /** Read-only lane run store; with `runJournal`, lets a normalized collect refusal excuse an `ended` sibling. */
   readonly runRepo?: Pick<LaneRunRepositoryPort, 'list'>;
@@ -305,6 +311,9 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       if (unhealthy.includes(wanted)) {
         return { outcome: 'refused', reason: 'No fix seat available: the escalation seat is unhealthy' };
       }
+      if (this.deps?.freeSeatBar !== undefined && (await this.deps.freeSeatBar(request.workOrderId)).includes(wanted)) {
+        return { outcome: 'refused', reason: 'No fix seat available: ' + FREE_SEATS_NOT_ALLOWED_REASON };
+      }
       seatFields = {
         seatPlan: created.value.toJSON(),
         seatSelection: seatSelectionRecord('fix', seatIndex, created.value.getSeats('fix')[seatIndex]),
@@ -327,6 +336,9 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
         role: 'fix',
         history: lane.map(historyEntryOf),
         unhealthySeatIds: unhealthy,
+        ...(this.deps?.freeSeatBar !== undefined
+          ? { ineligibleSeatIds: await this.deps.freeSeatBar(request.workOrderId) }
+          : {}),
       });
       if (!selection.ok) {
         return { outcome: 'refused', reason: 'No fix seat available: ' + selection.reason };
