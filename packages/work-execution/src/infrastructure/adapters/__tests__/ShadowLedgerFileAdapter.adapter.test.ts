@@ -155,23 +155,21 @@ describe('ShadowLedgerFileAdapter', () => {
       expect(await fs.readFile(ledgerPath, 'utf8')).toBe(before);
     }
 
-    // A torn tail (crash or ENOSPC mid-append, no final newline) is repaired:
-    // truncated to the last complete line, never bricking the ledger.
-    await fs.writeFile(ledgerPath, `${good}{"kind":"shadow-skipped"`);
-    const repaired = await adapter.readEntries();
-    expect(repaired.ok).toBe(true);
-    if (!repaired.ok) return;
-    expect(repaired.entries.map((entry) => entry.kind)).toEqual(['shadow-pending', 'shadow-pending']);
-    expect(await fs.readFile(ledgerPath, 'utf8')).toBe(good);
-    expect(await adapter.appendPending(pendingInput('attempt-3'))).toMatchObject({
-      ok: true,
-      entry: { epoch: 3, jobId: 'attempt-3.s1' },
-    });
-
-    // A torn tail with no complete line at all repairs to an empty ledger.
-    await fs.writeFile(ledgerPath, `${good}{"kind":"shadow-pending"`);
-    const emptied = await adapter.appendPending(pendingInput('attempt-4'));
-    expect(emptied).toMatchObject({ ok: true, entry: { epoch: 3, jobId: 'attempt-4.s1' } });
+    // A final line without its newline (crash or ENOSPC mid-append, or valid
+    // JSON missing only the delimiter) is malformed: never truncated, never
+    // dropped, and no append may follow it.
+    const unterminated = [
+      { content: `${good}{"kind":"shadow-skipped"`, line: 3 },
+      { content: good.trimEnd(), line: 2 },
+      { content: `{"kind":"shadow-skipped"`, line: 1 },
+    ];
+    for (const { content, line } of unterminated) {
+      await fs.writeFile(ledgerPath, content);
+      const before = await fs.readFile(ledgerPath, 'utf8');
+      expect(await adapter.readEntries()).toEqual({ ok: false, reason: 'ledger-malformed', line });
+      expect(await adapter.appendPending(pendingInput('attempt-4'))).toEqual({ ok: false, reason: 'ledger-malformed' });
+      expect(await fs.readFile(ledgerPath, 'utf8')).toBe(before);
+    }
 
     await fs.rm(ledgerPath);
     await fs.mkdir(ledgerPath);

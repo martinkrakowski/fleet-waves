@@ -2,12 +2,11 @@
  * ShadowLedgerFileAdapter implements ShadowLedgerPort over one append-only JSONL
  * ledger, `<stateDir>/shadow-pull/ledger.jsonl`, guarded by
  * `<stateDir>/shadow-pull/ledger.jsonl.lock`. Every operation takes the lock,
- * validates the whole ledger, and only then appends one fsynced line. A torn
- * tail (a crashed or failed append that left a line without its newline) is
- * repaired under the lock by truncating back to the last complete line; a
- * complete non-JSON or malformed line makes the ledger refused, never empty,
- * and a refused operation writes nothing: the epoch and sequence counters are
- * derived from the ledger, so a refusal can never reset them.
+ * validates the whole ledger, and only then appends one fsynced line. A line
+ * without its final newline, a non-JSON line or any malformed line makes the
+ * ledger refused as `ledger-malformed`, never empty and never truncated; a
+ * refused operation writes nothing: the epoch and sequence counters are derived
+ * from the ledger, so a refusal can never reset them.
  */
 
 import { constants as fsConstants, promises as fs, type Stats } from 'node:fs';
@@ -440,11 +439,10 @@ export class ShadowLedgerFileAdapter implements ShadowLedgerPort {
   }
 
   /**
-   * Every complete line must parse and validate. A torn tail (no final newline)
-   * is a crashed or failed append: under the lock it is repaired by truncating
-   * back to the last complete line before parsing, so one interrupted write
-   * cannot block every later read and append. A complete but malformed line is
-   * still refused as `ledger-malformed`. The validated entries are reused while
+   * Every line must be newline-terminated and parse and validate. A final line
+   * without its newline (a truncated or delimiter-less record) is refused as
+   * `ledger-malformed` and is never truncated or dropped, so no append can follow
+   * data that was not fully validated. The validated entries are reused while
    * the file's identity is unchanged, so a writer's own appends never force a
    * full re-read of the whole ledger.
    */
@@ -468,39 +466,17 @@ export class ShadowLedgerFileAdapter implements ShadowLedgerPort {
     if (bounded.status !== 'ok') return refused('ledger-unreadable');
     const text = bounded.bytes.toString('utf8');
     if (text === '') return { ok: true, value: [] };
-    let identity = before;
-    let effective = text;
-    if (!text.endsWith('\n')) {
-      // Torn tail: keep only up to (and including) the last complete line.
-      effective = text.slice(0, text.lastIndexOf('\n') + 1);
-      try {
-        identity = await this.repairTail(Buffer.byteLength(effective, 'utf8'));
-      } catch {
-        return refused('ledger-unreadable');
-      }
-    }
-    const lines = effective.split('\n');
-    lines.pop();
+    const lines = text.split('\n');
+    const terminated = lines.pop() === '';
+    if (!terminated) return { ok: false, reason: 'ledger-malformed', line: lines.length + 1 };
     const entries: ShadowLedgerEntry[] = [];
     for (const [index, line] of lines.entries()) {
       const entry = parseLine(line);
       if (entry === null) return { ok: false, reason: 'ledger-malformed', line: index + 1 };
       entries.push(entry);
     }
-    this.cache = { ...fileIdentity(identity), entries };
+    this.cache = { ...fileIdentity(before), entries };
     return { ok: true, value: entries };
-  }
-
-  /** Truncates a torn tail back to `size` bytes and fsyncs; returns the new identity. */
-  private async repairTail(size: number): Promise<Stats> {
-    const handle = await fs.open(this.ledgerPath, fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW, 0o600);
-    try {
-      await handle.truncate(size);
-      await handle.sync();
-      return await handle.stat();
-    } finally {
-      await handle.close();
-    }
   }
 
   /** Appends one fsynced line and returns the file's identity after the write. */
@@ -525,7 +501,7 @@ export class ShadowLedgerFileAdapter implements ShadowLedgerPort {
           await handle.truncate(preSize);
           await handle.sync();
         } catch {
-          // Best effort: loadLocked repairs any remaining torn tail.
+          // Best effort: loadLocked refuses any remaining torn tail as malformed.
         }
         throw error;
       }
