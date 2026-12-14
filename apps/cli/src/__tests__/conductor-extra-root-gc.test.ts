@@ -310,6 +310,43 @@ describe('live-process cwd check', () => {
   });
 });
 
+describe('the check just before removal', () => {
+  it('refuses an entry a process entered between the judgment and the removal', async () => {
+    const host = fakeHost();
+    let probes = 0;
+    host.isCwdOfLiveProcess = async () => (++probes === 1 ? 'free' : 'in-use');
+    const summary = completed(await run(host));
+    expect(probes).toBe(2);
+    expect(summary).toMatchObject({ candidates: 1, removed: 0, refusedByCode: { 'busy-at-remove': 1 } });
+    expect(host.removed).toEqual([]);
+  });
+
+  it('refuses an entry whose tracked tree became dirty, or whose probe or clean check cannot be read, at removal', async () => {
+    for (const [late, code] of [
+      [{ clean: false }, 'dirty-at-remove'],
+      [{ clean: null }, 'dirty-at-remove'],
+      [{ busy: null }, 'busy-at-remove'],
+    ] as const) {
+      const host = fakeHost();
+      let calls = 0;
+      const first = { busy: 'free' as const, clean: true };
+      host.isCwdOfLiveProcess = async () => (++calls === 1 ? first.busy : 'busy' in late ? late.busy : 'free');
+      let cleanCalls = 0;
+      host.isTrackedClean = async () => (++cleanCalls === 1 ? first.clean : 'clean' in late ? late.clean : true);
+      expect(completed(await run(host)).refusedByCode).toEqual({ [code]: 1 });
+      expect(host.removed).toEqual([]);
+    }
+  });
+
+  it('a dry run does not re-check, so it lists the same candidates', async () => {
+    const host = fakeHost();
+    let probes = 0;
+    host.isCwdOfLiveProcess = async () => { probes += 1; return 'free'; };
+    completed(await run(host, { dryRun: true }));
+    expect(probes).toBe(1);
+  });
+});
+
 describe('invalid timestamp', () => {
   it('refuses the whole extra-root sweep, at the module and through sweepWorktrees', async () => {
     const host = fakeHost();

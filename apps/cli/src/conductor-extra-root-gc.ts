@@ -189,6 +189,43 @@ async function forgeSaysDone(
 type Verdict = { readonly keep: string | null; readonly uncertain?: boolean };
 
 /** Applies the guards in order, cheapest first; `keep` is the refusal code, null when every guard held. */
+/** The refusals that need no outside call. */
+function staticRefusal(records: ExtraRootRecords, worktree: ExtraRootWorktree): string | null {
+  if (recordedBy(records, worktree)) {
+    return 'recorded';
+  }
+  if (worktree.locked) {
+    return 'locked';
+  }
+  if (worktree.prunable) {
+    return 'prunable';
+  }
+  return worktree.head === null || !/^[0-9a-f]{40,64}$/.test(worktree.head) ? 'no-head' : null;
+}
+
+/** Whether the work is merged or closed (`merged`), or the refusal code when it is neither merged nor pushed. */
+async function mergedOrPushed(
+  input: ExtraRootsInput,
+  root: ConductorReaperExtraRoot,
+  worktree: ExtraRootWorktree,
+  head: string,
+): Promise<{ readonly merged: boolean } | { readonly keep: string }> {
+  const { host } = input;
+  const ancestor = await host.isAncestorOfOriginMain(root.repository, head);
+  if (ancestor === true || (await forgeSaysDone(input.forge, root, worktree)) === true) {
+    return { merged: true };
+  }
+  if (ancestor === null) {
+    return { keep: 'unknown' };
+  }
+  const pushed = await host.isInRemoteBranch(root.repository, head);
+  if (pushed === null) {
+    return { keep: 'unknown' };
+  }
+  return pushed ? { merged: false } : { keep: 'unpushed' };
+}
+
+/** Applies the guards in order, cheapest first; `keep` is the refusal code, null when every guard held. */
 async function judge(
   input: ExtraRootsInput,
   root: ConductorReaperExtraRoot,
@@ -196,18 +233,9 @@ async function judge(
   records: ExtraRootRecords,
 ): Promise<Verdict> {
   const { host, nowMs } = input;
-  if (recordedBy(records, worktree)) {
-    return { keep: 'recorded' };
-  }
-  if (worktree.locked) {
-    return { keep: 'locked' };
-  }
-  if (worktree.prunable) {
-    return { keep: 'prunable' };
-  }
-  const head = worktree.head;
-  if (head === null || !/^[0-9a-f]{40,64}$/.test(head)) {
-    return { keep: 'no-head' };
+  const fixed = staticRefusal(records, worktree);
+  if (fixed !== null) {
+    return { keep: fixed };
   }
   const busy = await host.isCwdOfLiveProcess(worktree.path);
   if (busy === null) {
@@ -224,33 +252,34 @@ async function judge(
   if (!clean) {
     return { keep: 'dirty' };
   }
-  const ancestor = await host.isAncestorOfOriginMain(root.repository, head);
-  let merged = ancestor === true;
-  if (!merged) {
-    merged = (await forgeSaysDone(input.forge, root, worktree)) === true;
+  const state = await mergedOrPushed(input, root, worktree, worktree.head as string);
+  if ('keep' in state) {
+    return { keep: state.keep };
   }
-  if (!merged) {
-    if (ancestor === null) {
-      return { keep: 'unknown' };
-    }
-    const pushed = await host.isInRemoteBranch(root.repository, head);
-    if (pushed === null) {
-      return { keep: 'unknown' };
-    }
-    if (!pushed) {
-      return { keep: 'unpushed' };
-    }
-  }
-  const idleMs = merged
-    ? uncertain
+  const idleMs = !state.merged
+    ? EXTRA_ROOT_UNMERGED_IDLE_MS
+    : uncertain
       ? EXTRA_ROOT_MERGED_UNCERTAIN_IDLE_MS
-      : EXTRA_ROOT_MERGED_IDLE_MS
-    : EXTRA_ROOT_UNMERGED_IDLE_MS;
+      : EXTRA_ROOT_MERGED_IDLE_MS;
   const recent = await host.anyModifiedSince(worktree.path, nowMs - idleMs);
   if (recent === null) {
     return { keep: 'unknown', uncertain };
   }
   return { keep: recent ? 'recent' : null, uncertain };
+}
+
+/** Just before removal: the process table and the tracked tree are looked at once more; a change refuses the entry. */
+async function recheckBeforeRemove(input: ExtraRootsInput, path: string): Promise<string | null> {
+  try {
+    const busy = await input.host.isCwdOfLiveProcess(path);
+    if (busy === null || busy === 'in-use') {
+      return 'busy-at-remove';
+    }
+    const clean = await input.host.isTrackedClean(path);
+    return clean === true ? null : 'dirty-at-remove';
+  } catch {
+    return 'busy-at-remove';
+  }
 }
 
 interface SweepState {
@@ -342,6 +371,11 @@ async function sweepEntries(
       state.skipped += entries.length - index;
       state.capped = true;
       return;
+    }
+    const changed = await recheckBeforeRemove(input, worktree.path);
+    if (changed !== null) {
+      refuse(state, changed);
+      continue;
     }
     if (await safeRemove(input, repository, worktree.path)) {
       state.removed += 1;
