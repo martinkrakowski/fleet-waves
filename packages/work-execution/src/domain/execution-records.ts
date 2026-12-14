@@ -243,11 +243,21 @@ export interface AttemptUsageRecord {
 
 /** The usage record's runner-minutes value: whole minutes from `wallSeconds`. */
 export function runnerMinutesOf(wallSeconds: number | null): number | null {
-  if (wallSeconds === null) {
+  if (
+    wallSeconds === null ||
+    typeof wallSeconds !== 'number' ||
+    !Number.isFinite(wallSeconds) ||
+    wallSeconds < 0 ||
+    // An unsafe integer input (e.g. `MAX_SAFE_INTEGER + 1`) is refused even
+    // when its ceiling would fit; fractional seconds are kept, since their
+    // ceiling in whole minutes is what the contract measures.
+    (Number.isInteger(wallSeconds) && !Number.isSafeInteger(wallSeconds))
+  ) {
     return null;
   }
   const minutes = Math.ceil(wallSeconds / 60);
-  return Number.isSafeInteger(minutes) ? minutes : null;
+  const whole = minutes === 0 ? 0 : minutes;
+  return Number.isSafeInteger(whole) ? whole : null;
 }
 
 /**
