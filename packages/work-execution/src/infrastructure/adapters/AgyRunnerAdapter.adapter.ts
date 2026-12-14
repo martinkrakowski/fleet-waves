@@ -53,7 +53,12 @@ import { existsSync } from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
+import { LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
+
+import type {
+  CommandExecutorPort,
+  CommandRunErrorCode,
+} from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type {
   AbortWorktreeRunRequest,
   AbortWorktreeRunResult,
@@ -69,6 +74,8 @@ import type {
   WorktreeRunState,
 } from '../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { AttemptRecord, AttemptRunnerRecord } from '../../domain/execution-records.js';
+import { classifyRunnerRefusal } from '../../domain/seat-selection.js';
+import type { StopReasonValue } from '../../domain/value-objects/StopReason.vo.js';
 
 /** The runner mode a lane-runner host declares for agy (D7). */
 export type AgyRunnerMode = 'edit-only' | 'full';
@@ -252,6 +259,84 @@ export function parseAgyRunResult(stdout: string): AgyRunResult | null {
   return null;
 }
 
+/** Bounded provider detail: a refusal never carries more than this many characters. */
+const AGY_REFUSAL_DETAIL_LIMIT = 300;
+const AGY_LINE_WITHHELD = '<line-withheld>';
+const AGY_ANSI_CSI = new RegExp(`${String.fromCharCode(27)}\\[[0-?]*[ -/]*[@-~]`, 'g');
+const AGY_ENDED_LINE = /agy-run: ended after \d+ s with exit \d+/;
+const AGY_PROVIDER_LINE =
+  /quota|\b429\b|\b402\b|\b404\b|rate[- ]?limit|resource[-_ ]exhausted|model[- ]not[- ]found|model not found|unknown model|model[- ]missing|providermodelnotfound|\bbilling\b|payment required|insufficient credits|too many requests|usage exceeded|no endpoints? (?:found|available)|no route(?! to host)|no allowed providers|no providers? (?:are )?available/i;
+const AGY_WRAPPER_PREFIX = 'agy-run:';
+/** The registry compiled without its stateful flags, once, so `.test` never carries `lastIndex`. */
+const AGY_SECRET_SCREENS: readonly RegExp[] = LANE_DIFF_SECRET_PATTERNS.map(
+  (pattern) => new RegExp(pattern.regex.source, pattern.regex.flags.replace(/[gy]/g, '')),
+);
+
+function cleanAgyLine(raw: string): string {
+  let visible = '';
+  for (const char of raw.replace(AGY_ANSI_CSI, '')) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code >= 32 && code !== 127) visible += char;
+  }
+  return visible.trim();
+}
+
+function screenAgyLine(line: string): string {
+  return AGY_SECRET_SCREENS.some((screen) => screen.test(line)) ? AGY_LINE_WITHHELD : line;
+}
+
+/** Screened provider lines of stderr then stdout, then the redacted ended line; not yet bounded. */
+function screenedAgyRefusalText(stderr: unknown, stdout: unknown): string {
+  const sides = [typeof stderr === 'string' ? stderr : '', typeof stdout === 'string' ? stdout : ''];
+  const kept: string[] = [];
+  let endedLine: string | null = null;
+  for (const side of sides) {
+    for (const raw of side.split(/\r?\n/)) {
+      const line = cleanAgyLine(raw);
+      if (line === '') continue;
+      if (AGY_ENDED_LINE.test(line)) {
+        endedLine = screenAgyLine(
+          line.replace(/, HEAD before: [^,)]*/, '').replace(/, out: [^)]*/, ''),
+        );
+      } else if (line.includes('AGY_ERROR') || AGY_PROVIDER_LINE.test(line)) {
+        kept.push(screenAgyLine(line));
+      }
+    }
+  }
+  const lines = [...new Set(kept)];
+  if (endedLine !== null && !lines.includes(endedLine)) lines.push(endedLine);
+  return lines.join(' ');
+}
+
+/**
+ * The bounded, screened provider detail of a refused agy run: never a whole
+ * log, never a `HEAD before:` or `out:` segment, and no line of the text
+ * itself when it matches a lane-diff secret shape.
+ */
+export function agyRefusalDetail(stderr: string, stdout: string): string {
+  const text = screenedAgyRefusalText(stderr, stdout);
+  return text.length > AGY_REFUSAL_DETAIL_LIMIT ? text.slice(0, AGY_REFUSAL_DETAIL_LIMIT) : text;
+}
+
+/**
+ * The model-refusal class of an agy refusal, read from the lane's stderr
+ * provider lines only: agy-run's own wrapper lines and the model's stdout
+ * never classify a refusal.
+ */
+function agyRefusalClass(stderr: unknown): StopReasonValue {
+  const providerStderr = (typeof stderr === 'string' ? stderr : '')
+    .split(/\r?\n/)
+    .filter((raw) => !cleanAgyLine(raw).startsWith(AGY_WRAPPER_PREFIX))
+    .join('\n');
+  // Classify the same at-most-300-character detail the refusal carries, never
+  // the unbounded screened text: a class marker beyond the detail limit must
+  // not cool a seat on text the detail itself does not hold.
+  const detail = agyRefusalDetail(providerStderr, '');
+  const classified = classifyRunnerRefusal(detail);
+  if (classified !== 'runner-refused') return classified;
+  return /resource[-_ ]exhausted/i.test(detail) ? 'rate-limited' : 'runner-refused';
+}
+
 export interface AgyRunnerAdapterOptions {
   /** Executor owning the lane-runner host's subprocesses. Never defaulted: the transport is a root's decision. */
   readonly executor: CommandExecutorPort;
@@ -403,12 +488,17 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     // running in the worktree, so the start is blocked: the reservation is
     // kept and reconcile or stop resolve the worktree.
     if (result.exitCode === null) {
+      const recovery =
+        '; the lane may still be running in the worktree, so inspect it with agy-run --status before retrying';
       return {
         outcome: 'blocked',
         runner: this.runnerRecord(model),
-        reason: `agy run ended without an exit status (${
-          result.error ?? result.signal ?? 'unknown cause'
-        }); the lane may still be running in the worktree, so inspect it with agy-run --status before retrying`,
+        reason:
+          result.errorCode === 'timeout'
+            ? `agy run timed out without an exit status (timeout)${recovery}`
+            : `agy run ended without an exit status (${
+                result.error ?? result.signal ?? 'unknown cause'
+              })${recovery}`,
       };
     }
     if (result.exitCode === AGY_RUN_EXIT_BUSY) {
@@ -419,20 +509,14 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
       };
     }
     if (result.exitCode !== 0) {
-      return {
-        outcome: 'refused',
-        reason: `agy run failed (exit ${String(result.exitCode)})${this.failureDetail(result.stderr, result.stdout)}`,
-      };
+      return this.agyRefusal(`agy run failed (exit ${String(result.exitCode)})`, result.stderr);
     }
 
     const agyResult = parseAgyRunResult(result.stdout);
     if (agyResult === null || agyResult.response === null || agyResult.response.trim() === '') {
       // agy-run already reports an empty response as exit 1; re-checked here so
       // no version of the script can turn one into a clean result.
-      return {
-        outcome: 'refused',
-        reason: `agy run produced no response${this.failureDetail(result.stderr, result.stdout)}`,
-      };
+      return this.agyRefusal('agy run produced no response', result.stderr);
     }
 
     return {
@@ -616,10 +700,14 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     return this.options.agyRunBin ?? (process.env.FLEET_AGY_RUN_BIN?.trim() || DEFAULT_AGY_RUN_PATH);
   }
 
-  /** The lane's own failure text, trimmed to one line; never a whole log. */
-  private failureDetail(stderr: string, stdout: string): string {
-    const text = (stderr.trim() || stdout.trim()).split(/\r?\n/).pop() ?? '';
-    return text === '' ? '' : `: ${text}`;
+  /**
+   * A refused agy run: the fixed prefix, and the provider's class word only
+   * when the stderr text names one. No provider text is ever stored.
+   */
+  private agyRefusal(prefix: string, stderr: unknown): StartRunnerSessionResult {
+    const reasonClass = agyRefusalClass(stderr);
+    if (reasonClass === 'runner-refused') return { outcome: 'refused', reason: prefix };
+    return { outcome: 'refused', reason: `${prefix}: ${reasonClass}`, reasonClass };
   }
 
   /**
@@ -633,7 +721,7 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
   private async run(
     argv: readonly string[],
     options?: { readonly timeoutMs?: number },
-  ): Promise<{ readonly exitCode: number | null; readonly signal: string | null; readonly stdout: string; readonly stderr: string; readonly error?: string }> {
+  ): Promise<{ readonly exitCode: number | null; readonly signal: string | null; readonly stdout: string; readonly stderr: string; readonly error?: string; readonly errorCode?: CommandRunErrorCode }> {
     return this.options.executor.run(argv, {
       env: buildAgyRunnerEnv(undefined, { transport: this.options.transport }),
       ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
