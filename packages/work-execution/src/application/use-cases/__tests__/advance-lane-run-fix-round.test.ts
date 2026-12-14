@@ -3608,6 +3608,32 @@ describe('AdvanceLaneRunUseCase CI-red fix round (GB4)', () => {
     expect(entries.filter((entry) => entry.kind === 'result' && entry.key === ciKey())).toHaveLength(1);
   });
 
+  it('CB16: a pending ci intent reconciled while CI reads unknown counts the read and parks after 10 reads and 20 minutes', async () => {
+    const harness = await makeHarness(runRecord({ prNumber: 7 }), [collectedAttempt()], { wireParkNotice: true });
+    const accept = acceptKeyAt(HEAD12_A);
+    await appendIntent(harness, accept, null, NOW);
+    await appendResult(harness, accept, 'completed', 'accepted', NOW);
+    await appendIntent(harness, ciKey(), null, NOW);
+    harness.setCiAnswer({ headSha: 'e'.repeat(40), state: 'passed', reason: 'read' });
+    await conduct(harness, 'watching-ci', NOW);
+    const passAt = async (minutes: number) => {
+      const nowIso = new Date(Date.parse(LATER) + minutes * 60_000).toISOString();
+      const renewed = await harness.runRepo.renewLease(RUN_ID, {
+        holderId: HOLDER, fence: 1, nowIso, leaseUntilIso: new Date(Date.parse(nowIso) + 5 * 60_000).toISOString(),
+      });
+      expect(renewed.outcome).toBe('saved');
+      return advance(harness, { nowIso });
+    };
+
+    // Eleven reads two minutes apart: the 10th read (18 minutes in) still waits, the 11th (20 minutes) parks.
+    for (let read = 0; read < 10; read += 1) {
+      expect(await passAt(read * 2)).toEqual({ outcome: 'waiting', reason: 'ci-unknown' });
+    }
+    expect((await harness.runRepo.get(RUN_ID))?.ciUnreadable).toMatchObject({ count: 10 });
+    expect(await passAt(20)).toEqual({ outcome: 'parked', reason: 'ci-unreadable', qualifier: null });
+    expect((await harness.runRepo.get(RUN_ID))?.ciUnreadable ?? null).toBeNull();
+  });
+
   it('a crash after the ci intent followed by a CI pass resolves the pending intent and reaches merging', async () => {
     const harness = await makeHarness(runRecord({ prNumber: 7 }), [collectedAttempt()], { wireParkNotice: true });
     const accept = acceptKeyAt(HEAD12_A);

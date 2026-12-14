@@ -16,7 +16,7 @@ import {
   LANE_RUN_MAX_RETRY,
   parseLaneRunKey,
 } from './lane-run-keys.js';
-import { LANE_RUN_KEY_HEAD_RULE, LANE_RUN_MAX_ROUND } from './lane-run-records.js';
+import { ciUnreadableExhausted, LANE_RUN_KEY_HEAD_RULE, LANE_RUN_MAX_ROUND } from './lane-run-records.js';
 import { LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS } from './lane-run-review-facts.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
 import type { IsProxy } from '@fleet/shared';
@@ -344,6 +344,8 @@ export const GATE_CONGESTION_MAX_RETRIES = 6;
 
 /** Maximum automatic gate retries for an unknown (neither pass nor fail) read (GU1); below LANE_RUN_MAX_RETRY. */
 export const GATE_UNKNOWN_MAX_RETRIES = 1;
+
+export { CI_UNKNOWN_MAX_READS, CI_UNKNOWN_MIN_WINDOW_MS } from './lane-run-records.js';
 
 /** PT1d: passes with no free review seat before parking `review-seat-unavailable`. */
 export const REVIEW_SEAT_UNAVAILABLE_MAX_PASSES = 6;
@@ -1524,6 +1526,10 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         return wait('ci-pending');
       }
       if (facts.ci === 'unknown') {
+        // CB16: this read is the next one; park only after enough reads AND enough elapsed time.
+        if (ciUnreadableExhausted(record, facts.head12, now)) {
+          return park('ci-unreadable', null);
+        }
         return wait('ci-unknown');
       }
       if (facts.ci === 'passed') {
