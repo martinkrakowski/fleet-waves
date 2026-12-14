@@ -336,6 +336,20 @@ describe('LaneRunJournalAdapter tail (CB4)', () => {
     expect(ran).toBe(false);
   });
 
+  it('withTailFolded reports {ok:false} when the lock cannot be acquired, and does not run the work', async () => {
+    await seed(1);
+    let ran = false;
+    let result: unknown;
+    await withFileLock(`${file}.lock`, async () => {
+      result = await writer().withTailFolded(async () => {
+        ran = true;
+        return 1;
+      }, { lockTimeoutMs: 100 });
+    });
+    expect(result).toEqual({ ok: false });
+    expect(ran).toBe(false);
+  });
+
   it('a torn, header-less tail is removed under the lock so restore is not refused forever', async () => {
     await seed(2);
     await fs.writeFile(tail, '{"tailVersion":1,"baseC');

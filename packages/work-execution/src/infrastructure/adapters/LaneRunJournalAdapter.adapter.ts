@@ -685,22 +685,33 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
    */
   async withTailFolded<T>(
     work: () => Promise<T>,
+    options?: { readonly lockTimeoutMs?: number },
   ): Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false }> {
     assertStoreWritable(this.options?.readOnly === true, 'LaneRunJournalAdapter');
     const target = this.statePath;
     if (target === null) {
       return { ok: true, value: await work() };
     }
-    return withFileLock(`${target}.lock`, async () => {
-      try {
-        if (await tailExists(target)) {
-          await this.compactLocked(target);
+    let entered = false;
+    try {
+      return await withFileLock(`${target}.lock`, async () => {
+        entered = true;
+        try {
+          if (await tailExists(target)) {
+            await this.compactLocked(target);
+          }
+        } catch {
+          return { ok: false as const };
         }
-      } catch {
-        return { ok: false as const };
+        return { ok: true as const, value: await work() };
+      }, options?.lockTimeoutMs === undefined ? undefined : { timeoutMs: options.lockTimeoutMs });
+    } catch (error: unknown) {
+      if (!entered) {
+        // The lock was never acquired (timeout, unreadable lock): the fold did not happen, `work` never ran.
+        return { ok: false };
       }
-      return { ok: true as const, value: await work() };
-    });
+      throw error;
+    }
   }
 
   /**
