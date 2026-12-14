@@ -2889,6 +2889,21 @@ describe('AdvanceLaneRunUseCase fix-round prepare refusal details (MX7)', () => 
     expect(seen).toEqual(['attempt-example-2', 'attempt-example-1']);
   });
 
+  it('never takes a receipt from an attempt that collected a different head', async () => {
+    const first = collectedAttempt();
+    const base = collectedAttempt('b'.repeat(40));
+    const second: AttemptRecord = { ...base, id: 'attempt-example-2' };
+    const harness = await makeHarness({ ...runRecord(), attemptIds: [first.id, second.id] }, [first, second]);
+    await seedReviewFailure(harness, [blockerFinding()]);
+    const seen: string[] = [];
+    harness.setFindReceiptAnswer(async (request) => {
+      seen.push(request.attemptId);
+      return { outcome: 'not-found' };
+    });
+    expect(await refusedPrepareDetailOf(harness)).toBe('prepare-review-receipt-unavailable');
+    expect(seen).toEqual(['attempt-example-2']);
+  });
+
   it('prepare-no-brief-package: a prior without a brief package path refuses with its own token', async () => {
     const harness = await makeHarness(runRecord(), [{ ...collectedAttempt(), briefPackagePath: null }]);
     await seedReviewFailure(harness, [blockerFinding()]);
