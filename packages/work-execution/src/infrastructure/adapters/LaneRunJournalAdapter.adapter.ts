@@ -661,10 +661,12 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
   async compactTail(): Promise<{ readonly outcome: 'none' | 'compacted'; readonly folded: number }> {
     assertStoreWritable(this.options?.readOnly === true, 'LaneRunJournalAdapter');
     const target = this.statePath;
-    if (target === null || !(await tailExists(target))) {
-      // No tail: the snapshot is not read, validated or quarantined, exactly as before this feature.
+    if (target === null) {
       return { outcome: 'none', folded: 0 };
     }
+    // The answer is taken under the journal lock: a "no tail" seen outside it could be overtaken by an
+    // append that creates one before the caller proceeds. With no tail the snapshot is still never read,
+    // validated or quarantined.
     return withFileLock(`${target}.lock`, async () =>
       (await tailExists(target)) ? this.compactLocked(target) : { outcome: 'none' as const, folded: 0 },
     );

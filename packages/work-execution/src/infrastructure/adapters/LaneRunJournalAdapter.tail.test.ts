@@ -4,11 +4,11 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
-import { StateFileUnreadableReadOnlyError, writeJsonAtomically, type StateFileDescriptor } from './file-store.js';
+import { StateFileUnreadableReadOnlyError, withFileLock, writeJsonAtomically, type StateFileDescriptor } from './file-store.js';
 import { WORK_EXECUTION_STATE_FILES } from './state-files.js';
 import { LaneRunJournalAdapter, resetRunJournalReadCache } from './LaneRunJournalAdapter.adapter.js';
 import { PassPhaseRecorder } from './PassPhaseRecorder.adapter.js';
-import { RUN_JOURNAL_TAIL_COMPACT_ENTRIES } from './run-journal-tail.js';
+import { appendRunJournalTailLine, RUN_JOURNAL_TAIL_COMPACT_ENTRIES } from './run-journal-tail.js';
 
 let counter = 0;
 
@@ -287,6 +287,20 @@ describe('LaneRunJournalAdapter tail (CB4)', () => {
     expect(await writer().compactTail()).toEqual({ outcome: 'none', folded: 0 });
     expect((await fs.readFile(file)).equals(before)).toBe(true);
     expect((await fs.readdir(dir)).sort()).toEqual(['run-journal.json']);
+  });
+
+  it('compactTail answers "no tail" under the lock: a tail created while it waits is folded, not missed', async () => {
+    const seeded = await seed(2);
+    let compaction: Promise<unknown> = Promise.resolve();
+    await withFileLock(`${file}.lock`, async () => {
+      compaction = writer().compactTail();
+      // Give compactTail time to look; it must be waiting on the lock, not already answered.
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      await appendRunJournalTailLine(file, null, seeded, JSON.stringify(entry(RUN_A)));
+    });
+    expect(await compaction).toEqual({ outcome: 'compacted', folded: 1 });
+    await expect(fs.stat(tail)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(JSON.parse(await fs.readFile(file, 'utf8'))).toHaveLength(3);
   });
 
   it('a base mismatch names the recovery and changes nothing', async () => {
