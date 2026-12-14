@@ -1058,7 +1058,7 @@ describe('AssessHeadAcceptanceUseCase zero-finding pass and the attempt diff fac
   it('CB21: one second review by another reviewer seat with a finding then accepts', async () => {
     const second = independentReviewReceiptWithFindings(
       [finding('f-minor', { severity: 'minor' })],
-      { id: 'rr-2', reviewerModel: 'seat-c/reviewer' },
+      { id: 'rr-2', reviewerModel: 'vendor/grok-4.7' },
     );
     const base = sampleRecord();
     const record = sampleRecord({ reviewReceipts: [...base.reviewReceipts, second] });
@@ -1086,6 +1086,29 @@ describe('AssessHeadAcceptanceUseCase zero-finding pass and the attempt diff fac
         expect(result.blockerDetails.map((blocker) => blocker.kind)).toEqual(['second-review-required']);
       }
     }
+  });
+
+  it('CB21: a clean review plus a minor-only review of the same family never confirms a large clean diff', async () => {
+    const minor = independentReviewReceiptWithFindings(
+      [finding('f-minor', { severity: 'minor' })],
+      { id: 'rr-2', reviewerModel: 'seat-c/reviewer' },
+    );
+    const base = sampleRecord();
+    const record = sampleRecord({ reviewReceipts: [...base.reviewReceipts, minor] });
+    const result = await assess(portOf({ outcome: 'read', changedLines: 448, files: [DOMAIN_FILE] }), record);
+    expect(result.outcome).toBe('blocked');
+    if (result.outcome === 'blocked') {
+      expect(result.blockerDetails.map((blocker) => blocker.kind)).toEqual(['second-review-required']);
+    }
+  });
+
+  it('CB21: a minor-only review alone, with no clean large-diff review, passes as before', async () => {
+    const minor = independentReviewReceiptWithFindings([finding('f-minor', { severity: 'minor' })]);
+    const result = await assess(
+      portOf({ outcome: 'read', changedLines: 448, files: [DOMAIN_FILE] }),
+      sampleRecord({ reviewReceipts: [minor] }),
+    );
+    expect(result.outcome).toBe('accepted');
   });
 
   it('CB21: a clean brief-check never counts as the second code review', async () => {

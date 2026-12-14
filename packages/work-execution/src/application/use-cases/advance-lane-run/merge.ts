@@ -159,19 +159,7 @@ function acceptanceRetryOf(
   if (head12 === null) {
     return null;
   }
-  let latestIntentKey: string | null = null;
-  let acceptIntentsAtHead = 0;
-  for (const entry of entries) {
-    if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
-      continue;
-    }
-    const parsed = parseLaneRunKey(entry.key);
-    if (parsed === null || parsed.kind !== 'step' || parsed.step !== 'accept' || parsed.head12 !== head12) {
-      continue;
-    }
-    acceptIntentsAtHead += 1;
-    latestIntentKey = entry.key;
-  }
+  const { latestIntentKey, acceptIntentsAtHead } = acceptIntentsOf(entries, runId, head12);
   if (latestIntentKey === null) {
     return null;
   }
@@ -192,6 +180,28 @@ function acceptanceRetryOf(
   return null;
 }
 
+/** The latest accept intent key at `head12` and how many accept intents the run journalled there. */
+function acceptIntentsOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  head12: string,
+): { readonly latestIntentKey: string | null; readonly acceptIntentsAtHead: number } {
+  let latestIntentKey: string | null = null;
+  let acceptIntentsAtHead = 0;
+  for (const entry of entries) {
+    if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed === null || parsed.kind !== 'step' || parsed.step !== 'accept' || parsed.head12 !== head12) {
+      continue;
+    }
+    acceptIntentsAtHead += 1;
+    latestIntentKey = entry.key;
+  }
+  return { latestIntentKey, acceptIntentsAtHead };
+}
+
 /**
  * CB21: the accept retry ordinal (1..9) for re-assessing a head whose latest
  * accept rejected, or null when none is due. It is due when the run was
@@ -207,19 +217,7 @@ function secondReviewReassessOf(
   if (head12 === null) {
     return null;
   }
-  let latestIntentKey: string | null = null;
-  let acceptIntentsAtHead = 0;
-  for (const entry of entries) {
-    if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
-      continue;
-    }
-    const parsed = parseLaneRunKey(entry.key);
-    if (parsed === null || parsed.kind !== 'step' || parsed.step !== 'accept' || parsed.head12 !== head12) {
-      continue;
-    }
-    acceptIntentsAtHead += 1;
-    latestIntentKey = entry.key;
-  }
+  const { latestIntentKey, acceptIntentsAtHead } = acceptIntentsOf(entries, runId, head12);
   if (latestIntentKey === null || acceptIntentsAtHead > LANE_RUN_MAX_RETRY) {
     return null;
   }
@@ -321,6 +319,23 @@ async function reviewFindingsAtHead(
 }
 
 /**
+ * Whether a rejection's blockers may be routed by the review evidence at the
+ * head: every blocker is `other`, or `second-review-required`, or (only beside
+ * a second-review blocker) `review-missing`. Kinds only; texts are never read.
+ */
+function blockersAllowReviewRouting(
+  blockers: readonly { readonly kind: string }[],
+  needsSecondReview: boolean,
+): boolean {
+  return blockers.every(
+    (blocker) =>
+      blocker.kind === 'other' ||
+      blocker.kind === 'second-review-required' ||
+      (needsSecondReview && blocker.kind === 'review-missing'),
+  );
+}
+
+/**
  * F61: classify a pre-AR1 (null-detail) acceptance rejection from the
  * assessment at the head. The receipts-only assessment is read again at the
  * exact head (it never stores acceptance and never reads the forge); every
@@ -360,7 +375,7 @@ async function classifyRejectionFromAssessment(
   // CB21: a second-review blocker never hides a failed review; the fix round
   // wins when one exists, else the second-review classification is kept.
   const needsSecondReview = blockers.some((blocker) => blocker.kind === 'second-review-required');
-  if (blockers.some((blocker) => blocker.kind !== 'other' && blocker.kind !== 'second-review-required')) {
+  if (!blockersAllowReviewRouting(blockers, needsSecondReview)) {
     return 'other';
   }
   const reviewFindings = await reviewFindingsAtHead(ctx, latest.id, latest.artifacts.headCommit);
@@ -655,21 +670,11 @@ async function reviewFindingsDetailOf(
   // CB21: a second-review blocker is recorded whenever it applies, unless a
   // failed review at the head routes the run to the normal fix round.
   const needsSecondReview = blockers.some((blocker) => blocker.kind === 'second-review-required');
-  if (blockers.some((blocker) => blocker.kind !== 'other' && blocker.kind !== 'second-review-required')) {
+  if (!blockersAllowReviewRouting(blockers, needsSecondReview)) {
     return needsSecondReview ? 'second-review-required' : null;
   }
-  const reviewRequest = ctx.deps.reviewRequest;
-  if (reviewRequest !== undefined) {
-    for (const kind of ['brief-check', 'code-review'] as const) {
-      try {
-        const found = await reviewRequest.findLatestReceiptOfKind({ attemptId, candidateHeadSha: headSha, kind });
-        if (found.outcome === 'found' && decideConductorReviewOutcome(found.receipt).outcome === 'failed') {
-          return 'review-findings';
-        }
-      } catch {
-        // An unreadable receipt lookup skips that kind; it never fails the accept.
-      }
-    }
+  if (await reviewFindingsAtHead(ctx, attemptId, headSha)) {
+    return 'review-findings';
   }
   return needsSecondReview ? 'second-review-required' : null;
 }

@@ -779,6 +779,33 @@ describe('AdvanceLaneRunUseCase accept act (K6-5)', () => {
     expect(entries.some((entry) => JSON.stringify(entry).includes(BLOCKER_TEXT))).toBe(false);
   });
 
+  it('CB21: a failed review beside second-review and review-missing blockers routes to the fix round', async () => {
+    const harness = await acceptingHarness();
+    harness.setReceiptsAnswer({
+      outcome: 'rejected',
+      reason: BLOCKER_TEXT,
+      blockerDetails: [
+        { kind: 'review-missing', text: BLOCKER_TEXT },
+        { kind: 'second-review-required', text: 'second blocker text example' },
+      ],
+    });
+    harness.setReceiptAnswer(FAILED_BRIEF_CHECK_RECEIPT);
+    expect(await advance(harness)).toMatchObject({ detail: 'review-findings' });
+  });
+
+  it('CB21: second-review and review-missing blockers with no failed review record the second-review detail', async () => {
+    const harness = await acceptingHarness();
+    harness.setReceiptsAnswer({
+      outcome: 'rejected',
+      reason: BLOCKER_TEXT,
+      blockerDetails: [
+        { kind: 'review-missing', text: BLOCKER_TEXT },
+        { kind: 'second-review-required', text: 'second blocker text example' },
+      ],
+    });
+    expect(await advance(harness)).toMatchObject({ detail: 'second-review-required' });
+  });
+
   it('CB21: a failed review beside a second-review blocker still routes to the normal fix round', async () => {
     const harness = await acceptingHarness();
     harness.setReceiptsAnswer({

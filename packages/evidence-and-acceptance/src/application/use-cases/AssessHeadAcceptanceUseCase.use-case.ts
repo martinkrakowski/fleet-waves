@@ -278,7 +278,7 @@ function collectReviewBlockers(
       .filter((disposition) => disposition.state === 'out-of-scope')
       .map((disposition) => disposition.findingId),
   );
-  let passing = false;
+  const passingReviews: ReviewReceiptRecord[] = [];
   const cleanLargeReviews: ReviewReceiptRecord[] = [];
   for (const receipt of [...selection.latest, ...selection.notAbout]) {
     const decision = decideReviewReceiptOutcome(receipt, outOfScopeResolvedFindingIds, unresolvedFindingIds, diffFacts);
@@ -349,26 +349,26 @@ function collectReviewBlockers(
       isAttemptReceiptSubject(receipt) &&
       selection.passable.has(receipt)
     ) {
-      passing = true;
+      passingReviews.push(receipt);
     }
   }
-  // CB21: two clean code reviews from reviewers of different model families
-  // (each already independent of the implementer) confirm a large clean diff; a
-  // second review by the same reviewer model never counts, because the latest
-  // receipt per reviewer is the only one considered.
-  if (!passing && cleanLargeReviews.length > 0) {
-    const confirmed = cleanLargeReviews.some((first, index) =>
-      cleanLargeReviews.slice(index + 1).some(
-        (second) =>
-          !isSameModelFamily(
-            underlyingModelFamily(first.reviewerModel),
-            underlyingModelFamily(second.reviewerModel),
-          ),
+  let passing = passingReviews.length > 0;
+  // CB21: once a clean code review on a large domain or protected diff applies,
+  // acceptance needs a passing code review of a different model family than that
+  // clean review (each already independent of the implementer); a same-family
+  // review, clean or minor-only, never confirms it. Without a clean large-diff
+  // review the passing rule is unchanged.
+  if (cleanLargeReviews.length > 0) {
+    const confirming = [...passingReviews, ...cleanLargeReviews];
+    const confirmed = cleanLargeReviews.some((clean) =>
+      confirming.some(
+        (other) =>
+          other !== clean &&
+          !isSameModelFamily(underlyingModelFamily(clean.reviewerModel), underlyingModelFamily(other.reviewerModel)),
       ),
     );
-    if (confirmed) {
-      passing = true;
-    } else {
+    passing = confirmed;
+    if (!confirmed) {
       blockers.push(
         acceptanceBlocker(
           'second-review-required',
