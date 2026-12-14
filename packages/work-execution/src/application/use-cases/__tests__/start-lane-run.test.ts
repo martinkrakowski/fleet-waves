@@ -2612,4 +2612,39 @@ describe('first-pass seat rotation at start', () => {
     expect(harness.briefCalls).toHaveLength(0);
     expect(await harness.attemptRepoStore.listAllAttempts()).toEqual([]);
   });
+
+  it('a retry of a recorded attempt with rotation disabled or unwired reuses the recorded seat and takes no ticket', async () => {
+    for (const wiring of ['disabled', 'unwired'] as const) {
+      const commit = ticketCommit();
+      await commit.commitSeatSelection({ seatPlan: rotatingPlan });
+      const harness = makeHarness({ firstPassRotation: { enabled: true, commit } });
+      harness.failNextRunCreate();
+      expect((await start(harness, 1)).outcome).toBe('incomplete');
+      commit.commitSeatSelection.mockClear();
+      const retryHarness = {
+        ...harness,
+        useCase: new StartLaneRunUseCase({
+          ...(harness.useCase as unknown as { deps: StartLaneRunDependencies }).deps,
+          ...(wiring === 'disabled' ? { firstPassRotation: { enabled: false, commit } } : { firstPassRotation: undefined }),
+        }),
+      };
+      const retry = await start(retryHarness as ReturnType<typeof makeHarness>, 1);
+      expect(retry.outcome).toBe('started');
+      expect(commit.commitSeatSelection).not.toHaveBeenCalled();
+      expect(harness.briefCalls.at(-1)?.modelAssignment.model).toBe('model-example-2');
+      const [after] = await harness.attemptRepoStore.listAllAttempts();
+      expect(after?.seatSelection?.seatIndex).toBe(1);
+    }
+  });
+
+  it('a worktree failure takes no ticket, and the same-attempt retry takes exactly one', async () => {
+    const commit = ticketCommit();
+    const harness = makeHarness({ firstPassRotation: { enabled: true, commit } });
+    harness.setWorktreeAnswers([{ outcome: 'unknown' } as never]);
+    expect((await start(harness, 1)).outcome).toBe('incomplete');
+    expect(commit.commitSeatSelection).not.toHaveBeenCalled();
+    expect(harness.briefCalls).toHaveLength(0);
+    expect((await start(harness, 1)).outcome).toBe('started');
+    expect(commit.commitSeatSelection).toHaveBeenCalledTimes(1);
+  });
 });
