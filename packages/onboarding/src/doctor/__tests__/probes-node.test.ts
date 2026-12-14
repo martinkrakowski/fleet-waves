@@ -1755,3 +1755,43 @@ describe('createNodeDoctorProbes diskQuotaUsage (OPQ1)', () => {
     expect(parseDiskQuotaUsage(42 as unknown as string)).toBeUndefined();
   });
 });
+
+describe('createNodeDoctorProbes ghPrChecksJson', () => {
+  const run = (helpOut: Partial<DoctorCommandRunResult>, versionOut: Partial<DoctorCommandRunResult> = {}) => {
+    const local = fakeExecutor(({ argv }) =>
+      ({
+        exitCode: 0,
+        signal: null,
+        stdout: '',
+        stderr: '',
+        ...(argv.includes('--version') ? versionOut : helpOut),
+      }) as DoctorCommandRunResult,
+    );
+    return { local, probes: createNodeDoctorProbes({ localExecutor: local.executor }) };
+  };
+
+  it('finds --json in the help and parses the version, with offline argv only', async () => {
+    const { local, probes } = run(
+      { stdout: 'FLAGS\n  -q, --jq expression\n      --json fields   Output JSON\n' },
+      { stdout: 'gh version 2.40.1 (2023-12-13)\n' },
+    );
+    await expect(probes.ghPrChecksJson!('/usr/bin/gh')).resolves.toEqual({ supported: true, version: '2.40.1' });
+    expect(local.calls.map((call) => call.argv)).toEqual([
+      ['/usr/bin/gh', 'pr', 'checks', '--help'],
+      ['/usr/bin/gh', '--version'],
+    ]);
+  });
+
+  it('reports unsupported when the help has no --json', async () => {
+    const { probes } = run({ stdout: 'FLAGS\n  -w, --web   Open in browser\n' }, { stdout: 'gh version 2.4.0 (2021-10-01)\n' });
+    await expect(probes.ghPrChecksJson!('/usr/bin/gh')).resolves.toEqual({ supported: false, version: '2.4.0' });
+  });
+
+  it('reports unread when the help run errors or the path is empty', async () => {
+    const failed = run({ exitCode: null, error: 'spawn ENOENT' });
+    await expect(failed.probes.ghPrChecksJson!('/usr/bin/gh')).resolves.toEqual({ supported: undefined, version: undefined });
+    const empty = run({});
+    await expect(empty.probes.ghPrChecksJson!(' ')).resolves.toEqual({ supported: undefined, version: undefined });
+    expect(empty.local.calls).toEqual([]);
+  });
+});

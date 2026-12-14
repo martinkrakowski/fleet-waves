@@ -131,3 +131,69 @@ export async function checkGhAuthNonInteractive(
     detail: 'gh authenticated non-interactively with service environment token',
   };
 }
+
+/**
+ * What the offline `gh pr checks --help` probe found: whether the help text
+ * lists `--json`, and the version line's number when it parsed. `supported`
+ * is `undefined` when the help could not be read either way.
+ */
+export interface GhPrChecksJsonObservation {
+  readonly supported: boolean | undefined;
+  readonly version: string | undefined;
+}
+
+const GH_VERSION_PATTERN = /^\d{1,4}(?:\.\d{1,4}){0,3}$/;
+
+/** The version number out of `gh --version` output, or undefined; never echoes other text. */
+export function parseGhVersion(output: string): string | undefined {
+  const match = /^gh version (\S{1,32})/.exec(output.trimStart());
+  return match !== null && GH_VERSION_PATTERN.test(match[1]!) ? match[1] : undefined;
+}
+
+/** Whether `gh pr checks --help` output documents the `--json` flag. */
+export function helpListsJsonFlag(helpText: string): boolean {
+  return /(^|\s)--json(\s|$|=)/m.test(helpText);
+}
+
+/**
+ * CB16: the conductor reads CI through `gh pr checks <n> --json ...`; a `gh`
+ * without that flag exits non-zero and every CI read is `unknown`. The line
+ * is fixed text: the version, the resolved path and the candidate order only.
+ * Never throws.
+ */
+export async function checkGhPrChecksJson(
+  resolved: string,
+  candidates: readonly string[],
+  readObservation: () => Promise<GhPrChecksJsonObservation>,
+): Promise<DoctorLine> {
+  const base = { scope: 'gh-binary', subject: 'gh', check: 'gh-pr-checks-json' } as const;
+  let observation: GhPrChecksJsonObservation;
+  try {
+    observation = await readObservation();
+  } catch {
+    return { ...base, status: 'UNKNOWN', detail: 'gh pr checks help probe failed' };
+  }
+  if (
+    observation === null || typeof observation !== 'object' ||
+    (observation.supported !== undefined && typeof observation.supported !== 'boolean')
+  ) {
+    return { ...base, status: 'UNKNOWN', detail: 'gh pr checks help probe returned malformed result' };
+  }
+  if (observation.supported === undefined) {
+    return { ...base, status: 'UNKNOWN', detail: 'gh pr checks help could not be read' };
+  }
+  if (observation.supported) {
+    return { ...base, status: 'PASS', detail: 'gh pr checks supports --json' };
+  }
+  const version =
+    typeof observation.version === 'string' && GH_VERSION_PATTERN.test(observation.version)
+      ? observation.version
+      : 'unknown';
+  return {
+    ...base,
+    status: 'FAIL',
+    detail:
+      `gh version ${version} at ${resolved} lacks pr checks --json; ` +
+      `install a newer gh earlier in the candidate order ${candidates.join(' > ')}`,
+  };
+}
