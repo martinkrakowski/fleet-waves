@@ -64,6 +64,7 @@ import {
   type WorkCrossContextDelegates,
 } from "./work/composition";
 import { configureTelemetryReadComposition } from "./telemetry/composition";
+import { resetRunnerLivenessStore } from "./runner/runner-liveness.js";
 import { AttemptDiffFactsAdapter, cloneForAttemptFromProfiles } from "@fleet/work-execution";
 import type { AttemptDiffFactsPort } from "@fleet/evidence-and-acceptance";
 import { readOwnerDecisionReferencesFromAttempt } from "@fleet/work-execution";
@@ -386,6 +387,10 @@ export function configureFleetApiRuntime(options?: FleetApiRuntimeOptions | null
   if (options === null) {
     runtimeConfigured = false;
     snapshotProjectionStore = null;
+    // Last-seen state must not survive runtime unconfiguration: the runner
+    // store is process memory tied to the configured runtime, so unconfiguring
+    // drops every recorded runner instead of keeping stale identities.
+    resetRunnerLivenessStore();
     configureWorkComposition(null);
     configureEvidenceUseCases(null);
     configureKnowledgeComposition(null);

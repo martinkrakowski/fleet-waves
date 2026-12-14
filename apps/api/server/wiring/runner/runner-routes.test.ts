@@ -18,7 +18,7 @@ import { configurePresentedTokenResolver } from "../presented-token";
 import { setActiveApiToken } from "../token";
 import { configureJobTokenVerifierPort, configureRunnerCredentialPort } from "./runner-credentials";
 import { MAX_SINK_BYTES_PER_JOB, TOKEN_GRACE_MS, resetLeaseStore, type LeaseStore } from "./runner-leases";
-import { resetRunnerLivenessStore, type RunnerLivenessStore } from "./runner-liveness";
+import { resetRunnerLivenessStore, getRunnerLivenessStore, type RunnerLivenessStore } from "./runner-liveness";
 import { handlePull, handleFrames } from "./runner-routes";
 import { RUNNER_AUTH_MAX_FAILURES, configureTrustedTlsProxies, resetRunnerAuthRateLimiter } from "./runner-limits";
 import { configureRunnerFromEnv } from "./runner-operator-config";
@@ -205,6 +205,23 @@ describe("GET /v1/runners", () => {
     expect(await refused.json()).toEqual({ error: "Forbidden: scope required" });
     configurePresentedTokenResolver(() => ({ tokenId: "test-session", scopes: ["read"] }));
     expect((await fetch(`${base}/v1/runners`, { headers: { authorization: `Bearer ${apiToken}` } })).status).toBe(200);
+  });
+  it("answers 501 while unconfigured and keeps no last-seen across unconfiguration", async () => {
+    expect((await post("/runner/v1/leases", runnerToken, PULL_BODY)).status).toBe(204);
+    expect(getRunnerLivenessStore().list()).toEqual([{ runnerId: ID.runnerId, ageMs: 0 }]);
+    configureFleetApiRuntime(null);
+    const response = await fetch(`${base}/v1/runners`);
+    expect(response.status).toBe(501);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const text = await response.text();
+    expect((JSON.parse(text) as { code: unknown }).code).toBe("NOT_IMPLEMENTED");
+    expect(text).not.toContain(ID.runnerId);
+    // the recorded last-seen did not survive the unconfiguration
+    expect(getRunnerLivenessStore().list()).toEqual([]);
+    configureFleetApiRuntime({});
+    const again = await fetch(`${base}/v1/runners`, { headers: { authorization: `Bearer ${apiToken}` } });
+    expect(again.status).toBe(200);
+    expect((await again.json()).result).toEqual([]);
   });
 });
 
