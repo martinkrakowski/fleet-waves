@@ -1077,7 +1077,7 @@ describe('collecting state', () => {
         gate: 'passed',
         attempt: attemptFact({ round: 1, collection: { headUnchanged: true, commits: 1, manifest: 'sealed' } }),
         briefCheck: { verdict: 'failed', seatIndex: 0, retries: 0 },
-        freshReview: { kind: 'brief-check', failedCount: 1, issued: false },
+        freshReview: { kind: 'brief-check', failedCount: 1, issued: false, used: false },
         ...overrides,
       });
 
@@ -1091,13 +1091,21 @@ describe('collecting state', () => {
     it('a failing code review is re-reviewed as a code review', () => {
       const facts = noOp({
         codeReview: { verdict: 'failed', seatIndex: 0, retries: 0 },
-        freshReview: { kind: 'code-review', failedCount: 1, issued: false },
+        freshReview: { kind: 'code-review', failedCount: 1, issued: false, used: false },
       });
       expect(decide(record({}), facts)).toMatchObject({ kind: 'act', step: 'code-review' });
     });
 
     it('a second no-op at the same head (a fresh review already failed there) parks fix-no-progress', () => {
-      const facts = noOp({ freshReview: { kind: 'brief-check', failedCount: 2, issued: false } });
+      const facts = noOp({ freshReview: { kind: 'brief-check', failedCount: 2, issued: false, used: false } });
+      expect(decide(record({}), facts)).toMatchObject({ kind: 'park', reason: 'fix-no-progress' });
+    });
+
+    it('a fresh review already used at the head (it passed, a later no-op follows) parks fix-no-progress', () => {
+      const facts = noOp({
+        freshReview: { kind: 'brief-check', failedCount: 1, issued: false, used: true },
+        briefCheck: { verdict: 'passed', seatIndex: 0, retries: 1 },
+      });
       expect(decide(record({}), facts)).toMatchObject({ kind: 'park', reason: 'fix-no-progress' });
     });
 
@@ -1113,7 +1121,7 @@ describe('collecting state', () => {
     });
 
     it('waits while the fresh review is pending and re-gates once it passes', () => {
-      const issued = { kind: 'brief-check', failedCount: 1, issued: true } as const;
+      const issued = { kind: 'brief-check', failedCount: 1, issued: true, used: false } as const;
       expect(decide(record({}), noOp({ freshReview: issued, briefCheck: { verdict: 'pending', seatIndex: 0, retries: 1 } })))
         .toMatchObject({ kind: 'wait', reason: 'review-pending' });
       expect(decide(record({}), noOp({ freshReview: issued, briefCheck: { verdict: 'passed', seatIndex: 0, retries: 1 } })))
@@ -1122,7 +1130,7 @@ describe('collecting state', () => {
 
     it('a fresh review that fails again takes the ordinary failure path, not a second fresh review', () => {
       const facts = noOp({
-        freshReview: { kind: 'brief-check', failedCount: 2, issued: true },
+        freshReview: { kind: 'brief-check', failedCount: 2, issued: true, used: false },
         briefCheck: { verdict: 'failed', seatIndex: 0, retries: 1 },
       });
       expect(decide(record({}), facts)).toEqual({ kind: 'enter', to: 'fixing' });

@@ -529,6 +529,8 @@ export interface LaneRunFacts {
     readonly kind: 'brief-check' | 'code-review';
     readonly failedCount: number;
     readonly issued: boolean;
+    /** The head's one fresh review was requested and the run has since entered `fixing`: spent for good. */
+    readonly used: boolean;
   };
   /** Receipts per (reviewer, kind) at `head12` (RW1) (PC/K5). */
   readonly briefCheck: LaneRunReviewFact;
@@ -1264,7 +1266,7 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         // fresh review of the failing kind; a second no-op at the same head, or a
         // fresh review that fails again, still takes the fix-no-progress park.
         const fresh = facts.freshReview;
-        if (facts.gate === 'passed' && fresh !== undefined && attempt.round >= 1) {
+        if (facts.gate === 'passed' && fresh !== undefined && !fresh.used && attempt.round >= 1) {
           const review = fresh.kind === 'brief-check' ? facts.briefCheck : facts.codeReview;
           if (!fresh.issued) {
             if (fresh.failedCount === 1 && facts.reviewSeat.ok) {

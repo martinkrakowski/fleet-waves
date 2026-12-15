@@ -22,6 +22,7 @@ import {
   isLaneRunReviewUnreachableDetail,
   LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS,
   laneRunFreshReviewFact,
+  laneRunReviewKeyFailed,
   laneRunReviewFact,
   laneRunReviewIntentIgnored,
   laneRunReviewSeatAvailability,
@@ -533,16 +534,12 @@ export async function performReview(
     const existingIntent = entries.find(
       (entry) => entry.kind === 'intent' && entry.key === decision.key,
     );
-    // CB30: a key whose review already ended `review-failed` is spent: a fresh review of the
-    // same head at the same round and seat takes the next free retry key.
-    const spentFailed = entries.some(
-      (entry) =>
-        entry.kind === 'result' && entry.key === decision.key && entry.outcome !== 'ambiguous' &&
-        entry.reasonCode === 'review-failed',
-    );
+    // CB30: a key whose review already ended `review-failed` is spent (the escalation round repeats
+    // the failed review's round), so a fresh review opens the next free retry key.
     if (
       existingIntent !== undefined &&
-      (spentFailed || laneRunReviewIntentIgnored(entries, record.runId, decision.key, existingIntent.recordedAtIso))
+      (laneRunReviewKeyFailed(entries, decision.key) ||
+        laneRunReviewIntentIgnored(entries, record.runId, decision.key, existingIntent.recordedAtIso))
     ) {
       const parsed = parseLaneRunKey(decision.key);
       if (parsed === null || parsed.kind !== 'step') {
