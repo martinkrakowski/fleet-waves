@@ -46,6 +46,25 @@ export async function performCollect(ctx: AdvanceStepContext,
   decision: Extract<LaneRunDecision, { kind: 'act' }>,
   request: AdvanceLaneRunRequest,
 ): Promise<AdvanceLaneRunResult> {
+  const result = await performCollectPass(ctx, record, gathered, decision, request);
+  // CB26: the spent-key streak is structural. Whatever path the pass took (an
+  // early wait, a refusal, a collect), only a duplicate-key refusal of the key
+  // (or the park it ends in) continues the streak; any other outcome resets it.
+  const spent = (result.outcome === 'refused' && result.journalRefusal === 'duplicate-key') ||
+    (result.outcome === 'parked' && result.reason === 'intent-key-spent');
+  const latest = gathered.latestAttempt;
+  if (!spent && latest !== null) {
+    await journalSpentKeyEntry(ctx, record, latest, decision.key, request, 'reset');
+  }
+  return result;
+}
+
+async function performCollectPass(ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  decision: Extract<LaneRunDecision, { kind: 'act' }>,
+  request: AdvanceLaneRunRequest,
+): Promise<AdvanceLaneRunResult> {
   const collect = ctx.deps.collectAttemptArtifacts;
   if (collect === undefined) {
     return { outcome: 'not-wired', step: decision.step };
@@ -80,8 +99,6 @@ export async function performCollect(ctx: AdvanceStepContext,
       if (parked !== null) {
         return parked;
       }
-    } else {
-      await journalSpentKeyEntry(ctx, record, latest, decision.key, request, 'reset');
     }
     return refusedResult(intentRefusal);
   }

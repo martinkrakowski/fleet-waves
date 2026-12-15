@@ -708,6 +708,21 @@ describe('CB26: an ambiguous collect abandoned by a resume takes a fresh key', (
     expect((await harness.runRepo.get(RUN_ID))?.parked?.reason).not.toBe('intent-key-spent');
   });
 
+  it('a manifest-unreadable wait between duplicate-key refusals breaks the streak', async () => {
+    const { harness } = await spentHarness('duplicate-key');
+    const dup = { outcome: 'refused', journalRefusal: 'duplicate-key' };
+    expect(await advance(harness)).toMatchObject(dup);
+    expect(await advance(harness)).toMatchObject(dup);
+    // An early return of the collect path: the manifest cannot be read, so the pass waits.
+    harness.serve = { mode: 'null' };
+    expect(await advance(harness)).toEqual(WAITING_UNREADABLE);
+    harness.serve = GOOD;
+    expect(await advance(harness)).toMatchObject(dup);
+    expect(await advance(harness)).toMatchObject(dup);
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'intent-key-spent', qualifier: null });
+  });
+
   it('non-consecutive refusals do not park: another outcome in between resets the count', async () => {
     const { harness, active } = await spentHarness('duplicate-key');
     const dup = { outcome: 'refused', journalRefusal: 'duplicate-key' };
