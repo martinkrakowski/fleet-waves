@@ -360,6 +360,59 @@ export class CommitEditOnlyAttemptUseCase {
     return null;
   }
 
+  /**
+   * CB27: the head a fix attempt bases on. The prior attempt's recorded head
+   * when it has one; else the nearest recorded head along the prior chain, then
+   * the latest head of any earlier attempt of the same work order; else the
+   * attempt's recorded base commit (the dispatch base). A prior attempt whose
+   * collect was refused never recorded a head, so the base is its lineage.
+   * `null` means nothing at all (park `no-base-head`); `'ambiguous'` means the
+   * lineage could not be read and stays fail-closed.
+   */
+  private async fixLineageHead(
+    deps: CommitEditOnlyAttemptDependencies,
+    attempt: AttemptRecord,
+  ): Promise<string | null | 'ambiguous'> {
+    try {
+      const seen = new Set<string>([attempt.id]);
+      let nextId: string | null = attempt.priorAttemptId;
+      while (nextId !== null && nextId !== undefined && !seen.has(nextId) && seen.size < 64) {
+        seen.add(nextId);
+        const record = await deps.attemptRepo.findAttemptById(nextId);
+        if (record === null || record === undefined) {
+          if (seen.size === 2) {
+            return 'ambiguous';
+          }
+          break;
+        }
+        const head = record.artifacts?.headCommit;
+        if (isNonEmptyString(head)) {
+          return head;
+        }
+        nextId = record.priorAttemptId;
+      }
+      const siblings = await deps.attemptRepo.listAttemptsByWorkOrder(attempt.workOrderId);
+      let latest: { readonly head: string; readonly at: string } | null = null;
+      for (const sibling of siblings) {
+        const head = sibling.artifacts?.headCommit;
+        if (
+          sibling.id !== attempt.id &&
+          isNonEmptyString(head) &&
+          sibling.createdAtIso < attempt.createdAtIso &&
+          (latest === null || sibling.createdAtIso >= latest.at)
+        ) {
+          latest = { head, at: sibling.createdAtIso };
+        }
+      }
+      if (latest !== null) {
+        return latest.head;
+      }
+    } catch {
+      return 'ambiguous';
+    }
+    return isNonEmptyString(attempt.baseCommit) ? attempt.baseCommit : null;
+  }
+
   async commitEditOnlyAttempt(
     request: CommitEditOnlyAttemptRequest,
   ): Promise<CommitEditOnlyAttemptResult> {
@@ -422,12 +475,14 @@ export class CommitEditOnlyAttemptUseCase {
       if (!attempt.priorAttemptId) {
         return journalUnknown({ outcome: 'unknown', reason: 'the fix attempt records no prior attempt', step: 'inspect', code: 'no-prior-attempt' });
       }
-      const prior = await deps.attemptRepo.findAttemptById(attempt.priorAttemptId);
-      const priorHead = prior?.artifacts?.headCommit;
-      if (prior === null || prior === undefined || !isNonEmptyString(priorHead)) {
-        return journalUnknown({ outcome: 'unknown', reason: 'the prior attempt has no recorded head commit', step: 'inspect', code: 'no-prior-head' });
+      const lineageHead = await this.fixLineageHead(deps, attempt);
+      if (lineageHead === 'ambiguous') {
+        return journalUnknown({ outcome: 'unknown', reason: 'the prior attempt lineage could not be read', step: 'inspect', code: 'no-prior-head' });
       }
-      dispatchHead = priorHead;
+      if (lineageHead === null) {
+        return journalUnknown({ outcome: 'unknown', reason: 'no earlier attempt head and no recorded base commit', step: 'inspect', code: 'no-base-head' });
+      }
+      dispatchHead = lineageHead;
     } else {
       dispatchHead = attempt.baseCommit;
     }
