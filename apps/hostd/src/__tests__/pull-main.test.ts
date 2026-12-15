@@ -234,9 +234,13 @@ describe('runPullAgent', () => {
       encodeLeaseGrantFrame({ jobId: id, leaseId: `lease-${id}`, epoch, expiresAt: now + 60_000, jobToken: JOB_TOKEN }),
       encodeJobFrame({ jobId: id, leaseId: `lease-${id}`, epoch, verb: 'host.probe', args: {}, expiresAt: now + 60_000 }),
     ];
-    const { client } = recordingClient((request, n) => {
+    // `n` counts every request, frame posts included, so which request is the second pull depends on how the
+    // transport interleaves pulls and posts. Count the pulls themselves so job-2 is always granted to pull 2.
+    let pulls = 0;
+    const { client } = recordingClient((request) => {
       if (request.url.endsWith('/runner/v1/leases')) {
-        return n === 1 ? reply(200, lines(frames('job-1', 1))) : n === 2 ? reply(200, lines(frames('job-2', 2))) : hang(request);
+        pulls += 1;
+        return pulls === 1 ? reply(200, lines(frames('job-1', 1))) : pulls === 2 ? reply(200, lines(frames('job-2', 2))) : hang(request);
       }
       return request.url.includes('/jobs/job-1/') ? reply(500) : reply(200);
     });
