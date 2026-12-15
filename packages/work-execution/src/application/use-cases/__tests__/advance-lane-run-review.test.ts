@@ -4083,6 +4083,132 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
     expect(recorded).toHaveLength(0);
   });
 
+  describe('every strict fallback keeps the receipt verdict and never runs a disposition (table)', () => {
+    const OUTSIDE: ReviewRequestFinding = {
+      findingId: 'rcpt-1:z-1',
+      severity: 'major',
+      summary: 'elsewhere',
+      filePath: 'src/outside.ts',
+      line: 2,
+    };
+    const priorReceipt = (findings: readonly ReviewRequestFinding[]) => ({
+      outcome: 'found' as const,
+      receipt: {
+        receiptId: 'rcpt-prior',
+        requestId: 'review-prior',
+        kind: 'code-review' as const,
+        reviewerModel: 'review-model-1',
+        candidateHeadSha: COMMIT_A,
+        verdict: 'failed' as const,
+        findings,
+      },
+    });
+    const withPrior = (harness: Harness, answer: () => Promise<unknown>): void => {
+      const reviewRequest = harness.deps.reviewRequest as unknown as Record<string, unknown>;
+      Object.assign(harness.deps, {
+        reviewRequest: { ...reviewRequest, findLatestReceiptOfKind: answer },
+      });
+    };
+    const manyPriors: ReviewRequestFinding[] = Array.from({ length: 51 }, (_unused, index) => ({
+      findingId: 'rcpt-prior:t-' + String(index),
+      severity: 'major' as const,
+      summary: 'old ' + String(index),
+      filePath: 'src/a.ts',
+      line: index + 1,
+    }));
+
+    const cases: ReadonlyArray<{
+      readonly name: string;
+      readonly setup: (harness: Harness) => void;
+      readonly reasonCode: string;
+      readonly detail: string;
+    }> = [
+      {
+        name: 'a readChangedPaths throw for the fix diff',
+        setup: (harness) =>
+          Object.assign(harness.deps, {
+            artifactPort: {
+              ...harness.deps.artifactPort,
+              readChangedPaths: async (_wt: string, base: string) => {
+                if (base === COMMIT_A) {
+                  throw new Error('git exploded');
+                }
+                return ['src/a.ts'];
+              },
+            },
+          }),
+        reasonCode: 'review-failed',
+        detail: 're-review-context-error',
+      },
+      {
+        name: 'an unreadable fix-diff file set',
+        setup: (harness) =>
+          Object.assign(harness.deps, {
+            artifactPort: { ...harness.deps.artifactPort, readChangedPaths: async () => null },
+          }),
+        reasonCode: 'review-failed',
+        detail: 'fix-files-unreadable',
+      },
+      {
+        name: 'a throwing prior receipt lookup',
+        setup: (harness) =>
+          withPrior(harness, async () => {
+            throw new Error('lookup exploded');
+          }),
+        reasonCode: 'review-failed',
+        detail: 're-review-context-error',
+      },
+      {
+        name: 'an unavailable prior receipt',
+        setup: (harness) => withPrior(harness, async () => ({ outcome: 'unavailable', reason: 'unreadable' })),
+        reasonCode: 'review-failed',
+        detail: 'prior-receipt-unreadable',
+      },
+      {
+        name: 'more prior findings than the cap',
+        setup: (harness) => withPrior(harness, async () => priorReceipt(manyPriors)),
+        reasonCode: 'review-failed',
+        detail: 'prior-findings-over-cap',
+      },
+      {
+        name: 'a missing prior verdict',
+        setup: () => undefined,
+        reasonCode: 'review-unknown',
+        detail: 'prior-verdict-missing',
+      },
+    ];
+
+    for (const entry of cases) {
+      it(entry.name, async () => {
+        const { harness, recorded } = await roundOneHarness();
+        entry.setup(harness);
+        answerWith(harness, [OUTSIDE]);
+        const result = await advance(harness);
+        expect(result).toMatchObject({ outcome: 'acted', reasonCode: entry.reasonCode, detail: entry.detail });
+        expect(recorded).toHaveLength(0);
+      });
+    }
+
+    it('a crash-recovered reconcile', async () => {
+      const { harness, recorded } = await roundOneHarness();
+      await appendIntent(harness, roundKey(1, HEAD12_B), 'review-minted-2', NOW);
+      harness.setFindReceiptAnswer(async (request) => ({
+        outcome: 'found',
+        receipt: {
+          receiptId: 'rcpt-2',
+          requestId: request.requestId,
+          kind: 'code-review',
+          reviewerModel: 'review-model-1',
+          candidateHeadSha: COMMIT_B,
+          verdict: 'failed',
+          findings: [OUTSIDE],
+        },
+      }));
+      expect(await advance(harness)).toMatchObject({ result: 'reconciled', reasonCode: 'review-failed' });
+      expect(recorded).toHaveLength(0);
+    });
+  });
+
   it('a crash-recovered reconcile stays strict: no scoping without the prior verdicts', async () => {
     const { harness, recorded } = await roundOneHarness();
     const key = roundKey(1, HEAD12_B);

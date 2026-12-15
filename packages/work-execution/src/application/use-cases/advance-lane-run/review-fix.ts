@@ -399,9 +399,24 @@ async function reviewScopeDispositionOf(
  */
 /** The re-review context sent to the reviewer plus the fix-diff files the conductor read from git. */
 interface ReReviewScope {
+  readonly kind: 'scoped';
   readonly context: ReReviewContext;
   readonly fixFiles: readonly string[];
 }
+
+/**
+ * The closed answer of the re-review scope decision. `none`: round 0, or a
+ * first review with no failed code-review before it (the pre-existing path,
+ * out-of-path disposition included). `scoped`: the re-review. `strict`: any
+ * error, unknown or unreadable fact; the receipt's own verdict stands and no
+ * disposition runs. The reason is a fixed kebab token, journalled as the detail.
+ */
+type ReReviewDecision =
+  | { readonly kind: 'none' }
+  | ReReviewScope
+  | { readonly kind: 'strict'; readonly reason: 'prior-findings-over-cap' | 'fix-files-unreadable' | 'prior-receipt-unreadable' | 're-review-context-error' };
+
+const STRICT = (reason: Extract<ReReviewDecision, { kind: 'strict' }>['reason']): ReReviewDecision => ({ kind: 'strict', reason });
 
 /** At most this many prior findings are scoped; more means the strict verdict. */
 const MAX_RE_REVIEW_PRIOR_FINDINGS = 50;
@@ -412,10 +427,13 @@ async function reReviewContextOf(
   latest: AttemptRecord,
   head: string,
   round: number,
-): Promise<ReReviewScope | 'over-cap' | 'fix-files-unreadable' | undefined> {
+): Promise<ReReviewDecision> {
   const reviewRequest = ctx.deps.reviewRequest;
-  if (reviewRequest === undefined || round < 1) {
-    return undefined;
+  if (round < 1) {
+    return { kind: 'none' };
+  }
+  if (reviewRequest === undefined) {
+    return STRICT('re-review-context-error');
   }
   try {
     const latestIndex = gathered.attemptRecords.findIndex((entry) => entry !== null && entry.id === latest.id);
@@ -423,7 +441,7 @@ async function reReviewContextOf(
     for (let index = latestIndex - 1; index >= 0; index -= 1) {
       const earlier = gathered.attemptRecords[index];
       if (earlier === null || earlier === undefined) {
-        return undefined;
+        return STRICT('re-review-context-error');
       }
       if (earlier.artifacts !== null && earlier.artifacts.headCommit !== head) {
         prior = earlier;
@@ -431,7 +449,7 @@ async function reReviewContextOf(
       }
     }
     if (prior === null || prior.artifacts === null) {
-      return undefined;
+      return { kind: 'none' };
     }
     const priorHead = prior.artifacts.headCommit;
     let receipt: { readonly verdict: string; readonly findings: readonly ReviewRequestFinding[] } | null = null;
@@ -445,9 +463,12 @@ async function reReviewContextOf(
         receipt = found.receipt;
         break;
       }
+      if (found.outcome !== 'not-found') {
+        return STRICT('prior-receipt-unreadable');
+      }
     }
     if (receipt === null || receipt.verdict !== 'failed') {
-      return undefined;
+      return { kind: 'none' };
     }
     const blocking = receipt.findings.filter(
       (finding) => finding.severity === 'blocker' || finding.severity === 'major',
@@ -456,7 +477,7 @@ async function reReviewContextOf(
     const inScope = inScopeFindingsOf(blocking, changed, prior.worktreePath);
     // Never truncate: more prior findings than the cap means no scoping at all.
     if (inScope.length > MAX_RE_REVIEW_PRIOR_FINDINGS) {
-      return 'over-cap';
+      return STRICT('prior-findings-over-cap');
     }
     const priorFindings: ReReviewPriorFinding[] = [];
     for (const finding of inScope) {
@@ -478,11 +499,11 @@ async function reReviewContextOf(
         ? null
         : ((await ctx.deps.artifactPort.readChangedPaths?.(latest.worktreePath, priorHead, head, host)) ?? null);
     if (fixFiles === null) {
-      return 'fix-files-unreadable';
+      return STRICT('fix-files-unreadable');
     }
-    return { context: { fixBaseSha: priorHead, priorFindings }, fixFiles };
+    return { kind: 'scoped', context: { fixBaseSha: priorHead, priorFindings }, fixFiles };
   } catch {
-    return undefined;
+    return STRICT('re-review-context-error');
   }
 }
 
@@ -823,14 +844,14 @@ export async function performReview(
     briefPackageDigest = latest.briefDigest;
   }
   // Owner decision 2026-12-15: a code-review at round >= 1 is scoped.
-  const reReviewRead =
-    decision.step === 'code-review' ? await reReviewContextOf(ctx, gathered, latest, head, decision.round) : undefined;
-  const priorOverCap = reReviewRead === 'over-cap';
-  // A strict fallback of the re-review scope (over the cap, or fix files unreadable) keeps
-  // the receipt's own verdict: no out-of-path disposition may turn a failure into a pass.
-  const strictFallback = priorOverCap || reReviewRead === 'fix-files-unreadable';
-  const reReview: ReReviewScope | undefined =
-    reReviewRead === 'over-cap' || reReviewRead === 'fix-files-unreadable' ? undefined : reReviewRead;
+  const scopeDecision: ReReviewDecision =
+    decision.step === 'code-review'
+      ? await reReviewContextOf(ctx, gathered, latest, head, decision.round)
+      : { kind: 'none' };
+  // Under `strict` the receipt's own verdict stands: no out-of-path disposition may
+  // turn a failure into a pass. The out-of-path disposition runs only under `none`.
+  const strictReason = scopeDecision.kind === 'strict' ? scopeDecision.reason : null;
+  const reReview: ReReviewScope | undefined = scopeDecision.kind === 'scoped' ? scopeDecision : undefined;
   let outcome: ReviewRequestResult;
   try {
     outcome = await ctx.deps.reviewRequest!.requestReview({
@@ -938,11 +959,11 @@ export async function performReview(
     reReview !== undefined &&
     (mapped.reasonCode === 'review-failed' || mapped.reasonCode === 'review-passed')
       ? await reReviewDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped, reReview)
-      : outcome.outcome === 'receipt' && mapped.reasonCode === 'review-failed' && !strictFallback
+      : outcome.outcome === 'receipt' && mapped.reasonCode === 'review-failed' && scopeDecision.kind === 'none'
         ? await reviewScopeDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped)
         : mapped;
   // An unscoped (strict) verdict because the prior findings exceeded the cap says so.
-  const detail = priorOverCap && resolved.detail === null ? 'prior-findings-over-cap' : resolved.detail;
+  const detail = strictReason !== null && resolved.detail === null ? strictReason : resolved.detail;
   return finishReviewCleared(reviewDecision, resolved.result, resolved.reasonCode, detail);
 }
 
