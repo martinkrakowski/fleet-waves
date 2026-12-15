@@ -1268,45 +1268,18 @@ export function planCollectManifestRetry(
       return COLLECT_RETRY_NONE;
     }
     const list = snapshot.value as readonly unknown[];
-    const intents: ParsedLaneRunKey[] = [];
-    for (const entry of list) {
-      if (snapshotField(entry, 'kind') !== 'intent' || snapshotField(entry, 'runId') !== runId) {
-        continue;
-      }
-      const key = snapshotField(entry, 'key');
-      const parsed = typeof key === 'string' ? parseLaneRunKey(key) : null;
-      if (parsed !== null && parsed.kind === 'step' && parsed.runId === runId && parsed.round === round && parsed.step === 'collect') {
-        intents.push(parsed);
-      }
-    }
+    const intents = collectIntentsOf(list, runId, round);
     const last = intents[intents.length - 1];
     if (last === undefined || last.kind !== 'step' || last.attemptOrdinal === null) {
       return COLLECT_RETRY_NONE;
     }
-    const retry0 = last.retry ?? 0;
     const lastKey = buildLaneRunStepKey({
       runId, round, step: 'collect', seatIndex: last.seatIndex, attemptOrdinal: last.attemptOrdinal, head12: null, retry: last.retry,
     });
-    if (!lastKey.ok) {
+    if (!lastKey.ok || !collectResultAllowsRetry(list, runId, lastKey.key)) {
       return COLLECT_RETRY_NONE;
     }
-    let result: unknown = null;
-    for (const entry of list) {
-      if (
-        snapshotField(entry, 'kind') === 'result' && snapshotField(entry, 'runId') === runId &&
-        snapshotField(entry, 'key') === lastKey.key && !isNonFinalLaneRunOutcome(snapshotField(entry, 'outcome') as LaneRunJournalOutcome)
-      ) {
-        result = entry;
-      }
-    }
-    if (
-      result === null || snapshotField(result, 'outcome') !== 'refused' ||
-      snapshotField(result, 'reasonCode') !== 'collect-refused' ||
-      snapshotField(result, 'detail') !== COLLECT_MANIFEST_UNREADABLE_DETAIL
-    ) {
-      return COLLECT_RETRY_NONE;
-    }
-    const next = retry0 + 1;
+    const next = (last.retry ?? 0) + 1;
     if (next < 1 || next > LANE_RUN_MAX_RETRY) {
       return COLLECT_RETRY_NONE;
     }
@@ -1321,4 +1294,46 @@ export function planCollectManifestRetry(
   } catch {
     return COLLECT_RETRY_NONE;
   }
+}
+
+/** The run's collect intents of `round`, in journal order, parsed. */
+function collectIntentsOf(list: readonly unknown[], runId: string, round: number): ParsedLaneRunKey[] {
+  const intents: ParsedLaneRunKey[] = [];
+  for (const entry of list) {
+    if (snapshotField(entry, 'kind') !== 'intent' || snapshotField(entry, 'runId') !== runId) {
+      continue;
+    }
+    const key = snapshotField(entry, 'key');
+    const parsed = typeof key === 'string' ? parseLaneRunKey(key) : null;
+    if (parsed !== null && parsed.kind === 'step' && parsed.runId === runId && parsed.round === round && parsed.step === 'collect') {
+      intents.push(parsed);
+    }
+  }
+  return intents;
+}
+
+/**
+ * Whether the last final result of the collect key `key` lets a resume retry it:
+ * a transient manifest-unreadable refusal, or (CB26) an intent the operator's
+ * resume abandoned (an ambiguous collect, safe to repeat).
+ */
+function collectResultAllowsRetry(list: readonly unknown[], runId: string, key: string): boolean {
+  let result: unknown = null;
+  for (const entry of list) {
+    if (
+      snapshotField(entry, 'kind') === 'result' && snapshotField(entry, 'runId') === runId &&
+      snapshotField(entry, 'key') === key && !isNonFinalLaneRunOutcome(snapshotField(entry, 'outcome') as LaneRunJournalOutcome)
+    ) {
+      result = entry;
+    }
+  }
+  if (result === null) {
+    return false;
+  }
+  if (snapshotField(result, 'outcome') === 'overtaken') {
+    return snapshotField(result, 'reasonCode') === LANE_RUN_INTENT_ABANDONED_REASON_CODE;
+  }
+  return snapshotField(result, 'outcome') === 'refused' &&
+    snapshotField(result, 'reasonCode') === 'collect-refused' &&
+    snapshotField(result, 'detail') === COLLECT_MANIFEST_UNREADABLE_DETAIL;
 }
