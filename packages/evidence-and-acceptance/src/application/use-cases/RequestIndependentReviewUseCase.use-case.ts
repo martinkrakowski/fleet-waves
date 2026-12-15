@@ -712,6 +712,7 @@ export class RequestIndependentReviewUseCase implements RequestIndependentReview
       // transport call carries exactly the five fields it carried before.
       ...(request.kind !== undefined ? { kind: request.kind } : {}),
       ...(request.briefText !== undefined ? { briefText: request.briefText } : {}),
+      ...(request.reReview !== undefined && request.kind === 'code-review' ? { reReview: request.reReview } : {}),
     });
     if (run.outcome === 'unavailable') {
       return unavailableRejection(deps, request, existing, run, nowIso);
