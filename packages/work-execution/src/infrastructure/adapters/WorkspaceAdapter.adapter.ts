@@ -26,15 +26,17 @@ import {
   WorktreePathRefusedError,
   type IsStrictDescendantRequest,
   type IsStrictDescendantResult,
-  type RemoveUntrackedFilesRequest,
-  type RemoveUntrackedFilesResult,
   type ResolveBaseTipRequest,
   type ResolveBaseTipResult,
   type RefreshFromMainRequest,
   type RefreshFromMainResult,
+  type RemoveUntrackedFilesRequest,
+  type RemoveUntrackedFilesResult,
+  type RemoveFanOutCandidateWorktreeResult,
+  type WorkspacePort,
+  type DeleteSiblingBranchResult,
   type WorktreeInspection,
   type WorktreeInspectionRequest,
-  type WorkspacePort,
 } from '../../application/ports/out/WorkspacePort.out-port.js';
 import type {
   ArtifactManifestRemovalCheckResult,
@@ -48,6 +50,7 @@ import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import { isFixedProtectedPath, pathUnderPrefix } from '../../domain/lane-diff-check.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
+import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import { resolvePhysicalPath } from './ResolvePhysicalPath.helper.js';
 import {
   checkCloneConfigTrusted,
@@ -269,6 +272,9 @@ const COMMIT_GIT_CONFIG: readonly string[] = [
  */
 const LANE_RUN_BRANCH_PATTERN = /^fleet\/run-[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
 
+/** K7-5a: the branch a lane run's worktree is created on, allowing -c1 or -c2 siblings. */
+const LANE_RUN_PREPARE_BRANCH_PATTERN = /^fleet\/run-[0-7][0-9A-HJKMNP-TV-Z]{25}(?:-c[1-2])?$/;
+
 /** K7-5a: the work order's base commit, 40 lowercase hex. */
 const BASE_COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 
@@ -303,7 +309,7 @@ export function prepareLaneWorktreeRequestIsValid(request: PrepareLaneWorktreeRe
   if (worktreePath === clonePath || worktreePath.startsWith(`${clonePath}/`)) {
     return false;
   }
-  return LANE_RUN_BRANCH_PATTERN.test(branch) && BASE_COMMIT_PATTERN.test(baseCommit);
+  return LANE_RUN_PREPARE_BRANCH_PATTERN.test(branch) && BASE_COMMIT_PATTERN.test(baseCommit);
 }
 
 /**
@@ -2861,6 +2867,311 @@ export class WorkspaceAdapter implements WorkspacePort {
     } catch {
       return { outcome: 'unknown' };
     }
+  }
+
+  /**
+   * SN1: remove one candidate worktree from a best-of-N run, even when it is
+   * dirty or uncollected. Never deletes the checked-out branch. Runs on the
+   * recorded host's executor.
+   */
+  async removeFanOutCandidateWorktree(
+    rawRequest: unknown,
+  ): Promise<RemoveFanOutCandidateWorktreeResult> {
+    // 1. Snapshot the request once with a bounded hostile-input snapshot.
+    let snap: Record<string, unknown> | null;
+    try {
+      snap = snapshotPlainDataRecord(rawRequest);
+    } catch {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    if (snap === null) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+
+    // 2. Validate recorded host name.
+    const recordedHost = snap['recordedHost'];
+    if (typeof recordedHost !== 'object' || recordedHost === null) {
+      return { outcome: 'unknown', reason: 'no executor for the recorded host' };
+    }
+
+    // 3. Destructure fields with type narrowing.
+    const clonePath = snap['clonePath'];
+    const worktreeRoot = snap['worktreeRoot'];
+    const worktreePath = snap['worktreePath'];
+    const expectedBranch = snap['expectedBranch'];
+
+    // 4. Validate paths are absolute and normalised; worktreePath must be under worktreeRoot;
+    //    all paths must be outside the clone.
+    if (
+      typeof clonePath !== 'string' ||
+      !isAbsoluteNormalisedPath(clonePath) ||
+      typeof worktreeRoot !== 'string' ||
+      !isAbsoluteNormalisedPath(worktreeRoot) ||
+      typeof worktreePath !== 'string' ||
+      !isAbsoluteNormalisedPath(worktreePath) ||
+      worktreePath.startsWith(clonePath) ||
+      worktreePath.startsWith(`${clonePath}/`)
+    ) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    if (!worktreePath.startsWith(worktreeRoot + '/')) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+
+    // 5. Validate expectedBranch matches the prepare-allowed pattern.
+    if (typeof expectedBranch !== 'string' || expectedBranch.length === 0 || expectedBranch.length > 256) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const prepareBranchPattern = /^fleet\/run-[0-7][0-9A-HJKMNP-TV-Z]{25}(?:-c[1-2])?$/;
+    if (!prepareBranchPattern.test(expectedBranch)) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+
+    // 6. Resolve the executor for the recorded host.
+    const executor = this.recordedHostExecutor(recordedHost as AttemptRunnerRecord);
+    if (executor === null) {
+      return { outcome: 'unknown', reason: 'no executor for the recorded host' };
+    }
+
+    // 7. Check clone configuration is trusted.
+    const configCheck = await checkCloneConfigTrusted(
+      executor,
+      clonePath,
+      GIT_TIMEOUT_MS,
+    );
+    if (configCheck.outcome === 'refused') {
+      return { outcome: 'refused', reason: 'git-refused' };
+    }
+    if (configCheck.outcome === 'unknown') {
+      return { outcome: 'unknown', reason: 'clone configuration unreadable' };
+    }
+
+    // 7. List worktrees and verify the target path is listed.
+    const listRun = await executor.run(
+      pinnedLocalGitArgv(clonePath, ['worktree', 'list', '--porcelain']),
+      { timeoutMs: GIT_TIMEOUT_MS },
+    );
+    if (listRun.exitCode === null || listRun.error !== undefined) {
+      return { outcome: 'unknown', reason: 'git command failed' };
+    }
+    if (listRun.exitCode !== 0) {
+      return { outcome: 'refused', reason: 'git-refused' };
+    }
+    const listed = parseWorktreeList(listRun.stdout);
+    if (listed === null) {
+      return { outcome: 'unknown', reason: 'could not read worktree list' };
+    }
+
+    const entry = listedWorktreeAt(listed, worktreePath);
+    if (entry === null) {
+      // The path is not listed as a worktree of this clone.
+      const pathExists = await this.pathExists(worktreePath, worktreePath, executor);
+      if (pathExists) {
+        return { outcome: 'refused', reason: 'not-a-worktree' };
+      }
+      return { outcome: 'already-removed' };
+    }
+
+    // 7. Verify branch match, detachment and lock status.
+    if (entry.branch !== expectedBranch) {
+      if (entry.branch === null) {
+        return { outcome: 'refused', reason: 'detached' };
+      }
+      return { outcome: 'refused', reason: 'branch-mismatch' };
+    }
+
+    // Verify the worktree is not locked
+    if (entry.locked) {
+      return { outcome: 'refused', reason: 'locked' };
+    }
+
+    // 8. Remove the worktree using git worktree remove --force.
+    const removeRun = await executor.run(
+      pinnedLocalGitArgv(clonePath, ['worktree', 'remove', '--force', worktreePath]),
+      { timeoutMs: GIT_TIMEOUT_MS },
+    );
+    if (removeRun.exitCode === null || removeRun.error !== undefined) {
+      return { outcome: 'unknown', reason: 'git-refused' };
+    }
+    if (removeRun.exitCode !== 0) {
+      return { outcome: 'refused', reason: 'git-refused' };
+    }
+
+    // 9. Verify the path no longer exists in the worktree list.
+    const postListRun = await executor.run(
+      pinnedLocalGitArgv(clonePath, ['worktree', 'list', '--porcelain']),
+      { timeoutMs: GIT_TIMEOUT_MS },
+    );
+    if (postListRun.exitCode === null || postListRun.error !== undefined) {
+      return { outcome: 'partial', detail: 'directory-present' };
+    }
+    if (postListRun.exitCode !== 0) {
+      return { outcome: 'partial', detail: 'directory-present' };
+    }
+    const postListed = parseWorktreeList(postListRun.stdout);
+    if (postListed === null) {
+      return { outcome: 'unknown', reason: 'could not read worktree list' };
+    }
+    const stillPresent = listedWorktreeAt(postListed, worktreePath);
+    if (stillPresent !== null) {
+      // Path still listed; return partial if directory still present on filesystem
+      const pathStillExists = await this.pathExists(worktreePath, worktreePath, executor);
+      return pathStillExists
+        ? { outcome: 'partial', detail: 'directory-present' }
+        : { outcome: 'unknown', reason: 'path present but unreadable' };
+    }
+
+    return { outcome: 'removed' };
+  }
+
+  /**
+   * SN1: delete a sibling branch `fleet/<runId>-c<k>` that was created as a
+   * candidate in a best-of-N run. Never deletes the primary run branch
+   * `fleet/<runId>` or `main`. Runs on the recorded host's executor.
+   */
+  async deleteSiblingBranch(
+    rawRequest: unknown,
+  ): Promise<DeleteSiblingBranchResult> {
+    // 1. Snapshot the request once with a bounded hostile-input snapshot.
+    let snap: Record<string, unknown> | null;
+    try {
+      snap = snapshotPlainDataRecord(rawRequest);
+    } catch {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    if (snap === null) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+
+    // 2. Validate clonePath is absolute and normalised, <=4096 chars.
+    const clonePath = snap['clonePath'];
+    const runId = snap['runId'];
+    const branch = snap['branch'];
+    const recordedHost = snap['recordedHost'];
+
+    if (
+      typeof clonePath !== 'string' ||
+      !isAbsoluteNormalisedPath(clonePath) ||
+      clonePath.length > 4096
+    ) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+
+    // 3. Validate runId matches LANE_RUN_ID_PATTERN.
+    if (
+      typeof runId !== 'string' ||
+      !LANE_RUN_ID_PATTERN.test(runId)
+    ) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+
+    // 4. Validate recorded host name.
+    if (
+      typeof recordedHost !== 'object' ||
+      recordedHost === null ||
+      !runnerHasHostName(recordedHost as AttemptRunnerRecord | null | undefined)
+    ) {
+      return { outcome: 'unknown', reason: 'no executor for the recorded host' };
+    }
+
+    // 5. Validate branch strictly matches ^fleet/<runId>-c[1-2]$ and is never 'fleet/<runId>' or 'main'.
+    const expectedBranch = `fleet/${runId}`;
+    if (
+      typeof branch !== 'string' ||
+      branch !== expectedBranch + '-c1' &&
+        branch !== expectedBranch + '-c2'
+    ) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    if (branch === expectedBranch || branch === 'main') {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+
+    // 6. Resolve the executor for the recorded host.
+    const executor = this.recordedHostExecutor(recordedHost as AttemptRunnerRecord);
+    if (executor === null) {
+      return { outcome: 'unknown', reason: 'no executor for the recorded host' };
+    }
+
+    // 7. Check clone configuration is trusted.
+    const configCheck = await checkCloneConfigTrusted(
+      executor,
+      clonePath,
+      GIT_TIMEOUT_MS,
+    );
+    if (configCheck.outcome === 'refused') {
+      return { outcome: 'refused', reason: 'git-refused' };
+    }
+    if (configCheck.outcome === 'unknown') {
+      return { outcome: 'unknown', reason: 'clone configuration unreadable' };
+    }
+
+    // 8. Probe rev-parse --verify --quiet refs/heads/<branch>: exit 1 returns already-deleted.
+    const probeRun = await executor.run(
+      pinnedLocalGitArgv(clonePath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]),
+      { timeoutMs: GIT_TIMEOUT_MS },
+    );
+    if (probeRun.exitCode === null || probeRun.error !== undefined) {
+      return { outcome: 'unknown', reason: 'git command failed' };
+    }
+    if (probeRun.exitCode === 1) {
+      return { outcome: 'already-deleted' };
+    }
+    if (probeRun.exitCode !== 0) {
+      return { outcome: 'refused', reason: 'git-refused' };
+    }
+
+    // 9. List worktrees: if any entry has branch === request.branch, refuse.
+    const listRun = await executor.run(
+      pinnedLocalGitArgv(clonePath, ['worktree', 'list', '--porcelain']),
+      { timeoutMs: GIT_TIMEOUT_MS },
+    );
+    if (listRun.exitCode === null || listRun.error !== undefined) {
+      return { outcome: 'unknown', reason: 'git command failed' };
+    }
+    if (listRun.exitCode !== 0) {
+      return { outcome: 'refused', reason: 'git-refused' };
+    }
+    const listed = parseWorktreeList(listRun.stdout);
+    if (listed === null) {
+      return { outcome: 'unknown', reason: 'could not read worktree list' };
+    }
+    for (const entry of listed) {
+      if (entry.branch === branch) {
+        return { outcome: 'refused', reason: 'branch-in-use' };
+      }
+    }
+
+    // 10. Delete the branch using git branch -D.
+    const deleteRun = await executor.run(
+      pinnedLocalGitArgv(clonePath, ['branch', '-D', '--', branch]),
+      { timeoutMs: GIT_TIMEOUT_MS },
+    );
+    if (deleteRun.exitCode === null || deleteRun.error !== undefined) {
+      return { outcome: 'unknown', reason: 'git command failed' };
+    }
+    if (deleteRun.exitCode !== 0) {
+      return { outcome: 'unknown', reason: 'git branch delete failed' };
+    }
+
+    // 11. Re-probe rev-parse to confirm the branch is deleted.
+    const reProbeRun = await executor.run(
+      pinnedLocalGitArgv(clonePath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]),
+      { timeoutMs: GIT_TIMEOUT_MS },
+    );
+    if (reProbeRun.exitCode === null || reProbeRun.error !== undefined) {
+      return { outcome: 'unknown', reason: 'git re-probe failed' };
+    }
+    if (reProbeRun.exitCode === 0) {
+      // Branch still exists; return unknown.
+      return { outcome: 'unknown', reason: 'branch still exists after delete' };
+    }
+    if (reProbeRun.exitCode === 1) {
+      // Branch is deleted.
+      return { outcome: 'deleted' };
+    }
+    // Other exit code.
+    return { outcome: 'unknown', reason: 'git re-probe unexpected exit' };
   }
 
   /**

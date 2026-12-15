@@ -638,6 +638,81 @@ export type RemoveOrphanWorktreeRequest = Omit<RemoveWorktreeRequest, 'manifest'
 /** The same answers as `removeWorktree`; the manifest refusals cannot occur here. */
 export type RemoveOrphanWorktreeResult = RemoveWorktreeResult;
 
+export type RemoveFanOutCandidateWorktreeResult =
+  | { readonly outcome: 'removed' }
+  | { readonly outcome: 'already-removed' }
+  | {
+      readonly outcome: 'refused';
+      readonly reason:
+        | 'invalid-request'
+        | 'not-a-worktree'
+        | 'branch-mismatch'
+        | 'detached'
+        | 'locked'
+        | 'git-refused';
+    }
+  | {
+      readonly outcome: 'partial';
+      readonly detail: 'directory-present' | 'admin-entry-present';
+    }
+  | {
+      readonly outcome: 'unknown';
+      readonly reason: string;
+
+    };
+
+export interface RemoveFanOutCandidateWorktreeRequest {
+  /** The project profile's clone the worktree belongs to (absolute, normalised). */
+  readonly clonePath: string;
+  /** The worktree root the worktree path must sit under (absolute, normalised). */
+  readonly worktreeRoot: string;
+  /** The worktree to remove (absolute, normalised, under `worktreeRoot`). */
+  readonly worktreePath: string;
+  /** The expected checked-out branch, e.g. `fleet/<runId>-c1`. */
+  readonly expectedBranch: string;
+  /** Routes the executor to the reserved host. */
+  readonly recordedHost: AttemptRunnerRecord;
+}
+
+/**
+ * KW3' (conductor plan §3.10.3): the request to delete a sibling branch
+ * `fleet/<runId>-c<k>` that was created as a candidate in a best-of-N run.
+ * Only the branch is deleted; the primary run branch `fleet/<runId>` is never
+ * touched. The worktree path must not be `main` or the primary run branch.
+ */
+export type DeleteSiblingBranchResult =
+  | { readonly outcome: 'deleted' }
+  | { readonly outcome: 'already-deleted' }
+  | {
+      readonly outcome: 'refused';
+      readonly reason:
+        | 'invalid-request'
+        | 'branch-in-use'
+        | 'git-refused';
+    }
+  | {
+      readonly outcome: 'unknown';
+      readonly reason: string;
+
+    };
+
+export interface DeleteSiblingBranchRequest {
+  /** The project profile's clone the worktree belongs to (absolute, normalised). */
+  readonly clonePath: string;
+  /** The run id the sibling branch was created for. */
+  readonly runId: string;
+  /** The sibling branch name, must match `^fleet/<runId>-c[1-2]$. */
+  readonly branch: string;
+  /** Routes the executor to the reserved host. */
+  readonly recordedHost: AttemptRunnerRecord;
+}
+
+/**
+  * K7-5a: create the run's worktree at the reserved path on a new
+  * branch at the base; never forces, never removes, never resets. A
+  * worktree already prepared exactly this way reads as `already-prepared`,
+  * so a retried start is safe.
+  */
 export interface WorkspacePort {
   /** Inspect the worktree as a typed record; part of readiness, once per prepared environment. */
   inspectWorktree(request: WorktreeInspectionRequest): Promise<WorktreeInspection>;
@@ -712,6 +787,24 @@ export interface WorkspacePort {
    * so a retried start is safe.
    */
   prepareLaneWorktree?(request: PrepareLaneWorktreeRequest): Promise<PrepareLaneWorktreeResult>;
+
+  /**
+   * SN1: remove one candidate worktree from a best-of-N run, even when it is
+   * dirty or uncollected. Never deletes the checked-out branch. Runs on the
+   * recorded host's executor.
+   */
+  removeFanOutCandidateWorktree?(
+    request: RemoveFanOutCandidateWorktreeRequest,
+  ): Promise<RemoveFanOutCandidateWorktreeResult>;
+
+  /**
+   * SN1: delete a sibling branch `fleet/<runId>-c<k>` that was created as a
+   * candidate in a best-of-N run. Never deletes the primary run branch
+   * `fleet/<runId>` or `main`. Runs on the recorded host's executor.
+   */
+  deleteSiblingBranch?(
+    request: DeleteSiblingBranchRequest,
+  ): Promise<DeleteSiblingBranchResult>;
 
   /**
    * CB-D2 (CB2): resolve the tip of the run's base branch on the forge,
