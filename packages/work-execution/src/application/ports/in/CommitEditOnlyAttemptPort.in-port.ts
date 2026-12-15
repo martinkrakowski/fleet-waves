@@ -21,7 +21,16 @@ export type CommitEditOnlyAttemptResult =
   /** Needs the owner: a finding never falls back to another seat. Findings carry path, line, rule only. */
   | { readonly outcome: 'refused'; readonly reason: CommitEditOnlyRefusal; readonly findings: readonly LaneDiffFinding[] }
   /** Nothing is established (an unreadable host, brief or diff); the caller treats it as unknown. */
-  | { readonly outcome: 'unknown'; readonly reason: string };
+  | {
+      readonly outcome: 'unknown';
+      readonly reason: string;
+      /** CB24: the step that could not establish a fact, with a fixed-vocabulary code (never raw error text). */
+      readonly step?: EditOnlyUnknownStep;
+      readonly code?: string;
+    };
+
+/** CB24: where an unknown edit-only outcome arose. */
+export type EditOnlyUnknownStep = 'inspect' | 'diff' | 'commit';
 
 export interface CommitEditOnlyAttemptPort {
   commitEditOnlyAttempt(request: CommitEditOnlyAttemptRequest): Promise<CommitEditOnlyAttemptResult>;
