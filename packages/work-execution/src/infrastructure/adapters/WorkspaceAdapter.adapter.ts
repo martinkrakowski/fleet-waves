@@ -72,6 +72,8 @@ import type {
   InspectWorktreeForRemovalResult,
   ArchiveWorktreeHeadRequest,
   ArchiveWorktreeHeadResult,
+  BundleWorktreeHeadRequest,
+  BundleWorktreeHeadResult,
   ListWorktreesRequest,
   ListWorktreeRootEntriesRequest,
   ListWorktreeRootEntriesResult,
@@ -3372,6 +3374,95 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'unpublished' };
     }
     return await this.writeArchiveRef(executor, repositoryRoot, runId, head);
+  }
+
+  /**
+   * Save `fleet/<runId>` as a git bundle under `bundleDir`: create it under a
+   * temporary name, verify it and check it lists exactly `head`, then move it
+   * into place without clobbering. An existing file at the final name is
+   * verified and reused. Never writes a ref and never touches the worktree.
+   */
+  async bundleWorktreeHead(request: BundleWorktreeHeadRequest): Promise<BundleWorktreeHeadResult> {
+    let snap: Record<string, unknown> | null;
+    try {
+      snap = snapshotPlainDataRecord(request);
+    } catch {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const repositoryRoot = snap?.['repositoryRoot'];
+    const runId = snap?.['runId'];
+    const head = snap?.['head'];
+    const bundleDir = snap?.['bundleDir'];
+    const write = snap?.['write'];
+    if (
+      snap === null ||
+      !isBoundedAbsolutePath(repositoryRoot) ||
+      !isBoundedAbsolutePath(bundleDir) ||
+      bundleDir.split('/').includes('..') ||
+      bundleDir === repositoryRoot ||
+      bundleDir.startsWith(`${repositoryRoot}/`) ||
+      typeof runId !== 'string' ||
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(runId) ||
+      runId.includes('..') ||
+      runId.endsWith('.lock') ||
+      !isCommitSha(head) ||
+      typeof write !== 'boolean'
+    ) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    let executor: CommandExecutorPort;
+    try {
+      executor = this.executorFor(snap['recordedHost'] as AttemptRunnerRecord | null | undefined);
+    } catch {
+      return { outcome: 'unknown', reason: 'no executor for the bundle' };
+    }
+    const branch = `refs/heads/fleet/${runId}`;
+    const tip = await runRemovalGitRead(executor, repositoryRoot, ['rev-parse', '--verify', '--quiet', `${branch}^{commit}`]);
+    if (tip.exitCode === null || tip.error !== undefined || tip.exitCode > 1) {
+      return { outcome: 'unknown', reason: 'git rev-parse never answered' };
+    }
+    if (tip.exitCode !== 0 || tip.stdout.trim() !== head) {
+      return { outcome: 'refused', reason: 'head-mismatch' };
+    }
+    const finalPath = `${bundleDir.replace(/\/+$/, '')}/${runId}.${head.slice(0, 12)}.bundle`;
+    if (!write) {
+      return { outcome: 'bundled', path: finalPath };
+    }
+    const verifies = async (file: string): Promise<boolean> => {
+      const verify = await runRemovalGitRead(executor, repositoryRoot, ['bundle', 'verify', file]);
+      if (verify.exitCode !== 0 || verify.error !== undefined) {
+        return false;
+      }
+      const heads = await runRemovalGitRead(executor, repositoryRoot, ['bundle', 'list-heads', file]);
+      return (
+        heads.exitCode === 0 &&
+        heads.error === undefined &&
+        heads.stdout.split('\n').some((line) => line.trim() === `${head} ${branch}`)
+      );
+    };
+    const existing = await executor.run(['test', '-s', finalPath], { timeoutMs: PROBE_TIMEOUT_MS });
+    if (existing.exitCode === 0) {
+      return (await verifies(finalPath))
+        ? { outcome: 'bundled', path: finalPath }
+        : { outcome: 'unknown', reason: 'an existing bundle did not verify' };
+    }
+    const made = await executor.run(['mkdir', '-p', bundleDir], { timeoutMs: PROBE_TIMEOUT_MS });
+    if (made.exitCode !== 0 || made.error !== undefined) {
+      return { outcome: 'unknown', reason: 'the bundle directory could not be made' };
+    }
+    const tmpPath = `${finalPath}.tmp`;
+    await executor.run(['rm', '-f', tmpPath], { timeoutMs: PROBE_TIMEOUT_MS });
+    const created = await runRemovalGitRead(executor, repositoryRoot, ['bundle', 'create', '--quiet', tmpPath, branch]);
+    if (created.exitCode !== 0 || created.error !== undefined || !(await verifies(tmpPath))) {
+      await executor.run(['rm', '-f', tmpPath], { timeoutMs: PROBE_TIMEOUT_MS });
+      return { outcome: 'unknown', reason: 'git bundle failed or did not verify' };
+    }
+    const moved = await executor.run(['mv', '-n', tmpPath, finalPath], { timeoutMs: PROBE_TIMEOUT_MS });
+    if (moved.exitCode !== 0 || moved.error !== undefined || !(await verifies(finalPath))) {
+      await executor.run(['rm', '-f', tmpPath], { timeoutMs: PROBE_TIMEOUT_MS });
+      return { outcome: 'unknown', reason: 'the bundle could not be moved into place' };
+    }
+    return { outcome: 'bundled', path: finalPath };
   }
 
   /**

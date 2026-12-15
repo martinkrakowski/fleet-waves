@@ -31,6 +31,7 @@ import {
   ListStalledRunsUseCase,
   StallAttentionAdapter,
   ReapLaneWorktreesUseCase,
+  type GraceReapConfig,
   ReapOrphanWorktreesUseCase,
   ReapOrphanReservationsUseCase,
   ReapOrphanSessionsUseCase,
@@ -136,6 +137,33 @@ export interface ComposeConductorInput {
   readonly runner: ExecutionRunnerPort;
   /** Resolves the executor of a project clone's recorded host (the nightly archive bundle). */
   readonly executorForRecordedHost: ConstructorParameters<typeof ArchiveBundleAdapter>[0]['executorForRecordedHost'];
+  /** The grace-period reap of clean, terminal, never-published runs (default 72 h, bundles beside the pool); see `resolveGraceReapConfig`. */
+  readonly graceReap?: GraceReapConfig;
+}
+
+/**
+ * The grace-reap settings from the operator host's environment: `FLEET_GC_GRACE_HOURS` (a positive number;
+ * a missing value is 72, an invalid one turns the rule off) and `FLEET_GC_BUNDLE_DIR` (an absolute directory;
+ * absent means `<pool root>/../worktree-bundles`). Never read from the runner environment.
+ */
+export function resolveGraceReapConfig(env: Record<string, string | undefined>): GraceReapConfig | undefined {
+  const rawHours = env.FLEET_GC_GRACE_HOURS?.trim();
+  let graceMs: number | undefined;
+  if (rawHours !== undefined && rawHours !== '') {
+    const hours = Number(rawHours);
+    if (!Number.isFinite(hours) || hours <= 0 || hours > 24 * 365) {
+      return undefined;
+    }
+    graceMs = Math.round(hours * 3_600_000);
+  }
+  const rawDir = env.FLEET_GC_BUNDLE_DIR?.trim();
+  if (rawDir !== undefined && rawDir !== '' && !/^\/[^\0]*$/.test(rawDir)) {
+    return undefined;
+  }
+  return {
+    ...(graceMs !== undefined ? { graceMs } : {}),
+    ...(rawDir !== undefined && rawDir !== '' ? { bundleDir: rawDir } : {}),
+  };
 }
 
 export function composeConductor(input: ComposeConductorInput) {
@@ -504,6 +532,8 @@ export function composeConductor(input: ComposeConductorInput) {
       actionAuthorization: unsealedRemovalAuthorization,
       runnerForAttempt,
       computeDigest: sha256HexDigest,
+      forgeRead,
+      ...(input.graceReap !== undefined ? { graceReap: input.graceReap } : {}),
     }),
     // GCPARK1d: the operator-opt-in release of parked worktrees (conductor worktrees release --yes).
     releaseParkedWorktrees: buildWorktreeRelease({
