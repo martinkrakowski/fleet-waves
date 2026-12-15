@@ -138,6 +138,7 @@ export const PEER_MESSAGE_ERROR_CODES = Object.freeze({
   missingField: 'missing-field',
   invalidKeys: 'invalid-keys',
   systemTriggerRefused: 'system-trigger-refused',
+  holdAdvisoryRefused: 'hold-advisory-refused',
   summaryTooLarge: 'summary-too-large',
   secretShape: 'secret-shape',
   idempotencyMismatch: 'idempotency-mismatch',
@@ -212,6 +213,7 @@ export type PeerMessageParseErrorCode =
   | 'missing-field'
   | 'invalid-keys'
   | 'system-trigger-refused'
+  | 'hold-advisory-refused'
   | 'summary-too-large'
   | 'secret-shape';
 
@@ -600,6 +602,19 @@ function parsePeerMessage(
   // Cross-rules, still first failure wins.
   if ((kind === 'system-trigger') !== (sender.sender.kind === 'system')) {
     return { ok: false, code: 'system-trigger-refused' };
+  }
+  // A hold-advisory is permitted only from a shadow orchestrator or the
+  // owner: a primary (or observer) orchestrator's post is refused so no
+  // downstream surface shows a hold attributed to a disallowed source.
+  // (A system sender's hold-advisory is already refused above.)
+  if (
+    kind === 'hold-advisory' &&
+    !(
+      (sender.sender.kind === 'orchestrator' && sender.sender.role === 'shadow') ||
+      sender.sender.kind === 'owner'
+    )
+  ) {
+    return { ok: false, code: 'hold-advisory-refused' };
   }
   if ((sender.sender.kind === 'owner' || sender.sender.kind === 'system') && depth !== 0) {
     return { ok: false, code: 'peer-depth-exceeded' };

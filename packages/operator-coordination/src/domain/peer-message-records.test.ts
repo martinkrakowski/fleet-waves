@@ -586,6 +586,40 @@ describe('peer-message-records', () => {
     );
   });
 
+  /**
+   * A hold-advisory is permitted only from a shadow orchestrator or the
+   * owner: a primary (or observer) orchestrator's post is refused so no
+   * downstream surface shows a hold attributed to a disallowed source.
+   */
+  it('a hold-advisory is accepted only from a shadow orchestrator or the owner', () => {
+    const holdAdvisory = (overrides: Record<string, unknown> = {}): Record<string, unknown> =>
+      ownerNotePost({ kind: 'hold-advisory', subject: { invariantId: 'i1', advisoryId: 'a1' }, ...overrides });
+
+    // A shadow orchestrator and the owner are accepted.
+    acceptedMessage(
+      acceptPeerMessagePost(
+        holdAdvisory({ sender: { kind: 'orchestrator', orchestratorId: 'm1', role: 'shadow' } }),
+        isProxy,
+      ),
+    );
+    acceptedMessage(acceptPeerMessagePost(holdAdvisory(), isProxy));
+
+    // A primary orchestrator, an observer, and a system source are refused.
+    for (const sender of [
+      { kind: 'orchestrator', orchestratorId: 'm1', role: 'primary' },
+      { kind: 'orchestrator', orchestratorId: 'm1', role: 'observer' },
+    ]) {
+      const result = acceptPeerMessagePost(holdAdvisory({ sender }), isProxy);
+      expect(refusedCode(result)).toBe('hold-advisory-refused');
+      expect(JSON.stringify(result)).toBe('{"ok":false,"code":"hold-advisory-refused"}');
+    }
+    // A system sender's hold-advisory keeps the system-trigger refusal that
+    // precedes this rule, first failure wins.
+    expect(refusedCode(acceptPeerMessagePost(holdAdvisory({ sender: { kind: 'system', source: 'publisher' } }), isProxy))).toBe(
+      'system-trigger-refused',
+    );
+  });
+
   it('a value that did not come from the parser is invalid-record', () => {
     const handBuilt = ownerNotePost();
     for (const foreign of [handBuilt, null, new Proxy({}, {})]) {
