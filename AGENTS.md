@@ -102,6 +102,13 @@ runner environment allowlist to smuggle a setting through.
   inspected), or pushed and idle 24 h. Paths must be
   absolute and never `/`, the home directory or the pool root.
 
+- `FLEET_GC_GRACE_HOURS` (default 72; a set but empty or invalid value turns the rule off) and `FLEET_GC_BUNDLE_DIR` (an
+  absolute directory, default `<pool root>/../worktree-bundles`) — the operator-host configuration of the conductor
+  worktree gc's grace-period reap. A clean worktree of a terminal run whose HEAD was never published, with no open pull
+  request on its branch, is removed only after that grace: its HEAD is first saved to a git bundle in the bundle
+  directory and the bundle is verified, and only then is `git worktree remove` run. A bundle directory that equals, lies
+  inside or contains the clone, a worktree root, the pool root or a registered worktree (symlinks resolved) is refused.
+
 - `FLEET_API_URL` — the server-side base URL for `@fleet/api`. The web client
   prefers it, falls back to `NEXT_PUBLIC_FLEET_API_URL`, and falls back again to
   the fixture set when neither is configured.

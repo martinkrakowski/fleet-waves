@@ -48,6 +48,8 @@ import {
 import type { ReapLaneWorktreesResult } from '../../ports/in/ReapLaneWorktreesPort.in-port.js';
 
 const NOW = '2026-10-31T00:00:00.000Z';
+/** A bounded, fixed-vocabulary unknown refusal: `unknown:<code>`, never raw text. */
+const UNKNOWN_CODE = /^unknown:[a-z-]+$/;
 /** Run ids must satisfy the run-id pattern or the journal reads them as `ready`. */
 const RUN_1 = 'run-01JB000000000000000000000A';
 const RUN_2 = 'run-01JB000000000000000000000B';
@@ -155,7 +157,7 @@ function makeProfile(): ProjectProfileView {
   return {
     projectId: 'project-a',
     status: 'active',
-    repository: 'https://example.com/example.git',
+    repository: 'https://github.com/acme/example.git',
     clones: {
       'lane-host': { path: '/srv/fleet/clone', worktreeRoot: '/srv/fleet/worktrees' },
     },
@@ -333,6 +335,8 @@ function harness(options: {
   readProjectProfile?: (projectId: string) => Promise<unknown>;
   listActiveReservations?: () => Promise<unknown>;
   listAll?: () => Promise<unknown>;
+  graceReap?: ReapLaneWorktreesDependencies['graceReap'];
+  forgeRead?: unknown;
 } = {}): Harness {  const workOrders = new Map((options.workOrders ?? [makeWorkOrder('wo-a')]).map((r) => [r.id, r]));
   const attempts = options.attempts ?? [];
   const runs = options.runs ?? [];
@@ -430,6 +434,8 @@ function harness(options: {
     ...(options.storeCallTimeoutMs !== undefined
       ? { storeCallTimeoutMs: options.storeCallTimeoutMs }
       : {}),
+    ...(options.graceReap !== undefined ? { graceReap: options.graceReap } : {}),
+    ...(options.forgeRead !== undefined ? { forgeRead: options.forgeRead } : {}),
   } as ReapLaneWorktreesDependencies);
   return {
     useCase,
@@ -987,7 +993,7 @@ describe('ReapLaneWorktreesUseCase', () => {
       remove: () => ({ outcome: 'unknown', reason: 'the remove did not report an exit code' }),
     });
     const result = await reap(h, { dryRun: false });
-    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'unknown' }]);
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: expect.stringMatching(UNKNOWN_CODE) }]);
     expect(h.journal.entries).toHaveLength(0);
   });
 
@@ -1270,7 +1276,7 @@ describe('ReapLaneWorktreesUseCase', () => {
       attemptArtifact: { outcome: 'unknown' },
     });
     const result = await reap(h, { dryRun: false, forceUnsealed: true });
-    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'unknown' }]);
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: expect.stringMatching(UNKNOWN_CODE) }]);
     expect(h.removeCalls()).toHaveLength(0);
     expect(h.authorization!.calls).toHaveLength(0);
   });
@@ -1293,7 +1299,7 @@ describe('ReapLaneWorktreesUseCase', () => {
   it('forceUnsealed without the attempt-artifact dependency refuses unknown for a sealed coordinate', async () => {
     const h = harness({ ...eligibleSeed(), noAttemptArtifact: true });
     const result = await reap(h, { dryRun: false, forceUnsealed: true });
-    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'unknown' }]);
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: expect.stringMatching(UNKNOWN_CODE) }]);
     expect(h.removeCalls()).toHaveLength(0);
   });
 
@@ -1379,7 +1385,7 @@ describe('ReapLaneWorktreesUseCase', () => {
   it('reports per-run unknown when repository or journal reads throw, never treating unreadable state as empty or skipped', async () => {
     const h = harness({ ...eligibleSeed(), listAttemptsThrows: true });
     const result = await reap(h, { dryRun: false });
-    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'unknown' }]);
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: expect.stringMatching(UNKNOWN_CODE) }]);
     expect(result.skipped).toEqual([]);
     expect(h.removeCalls()).toHaveLength(0);
   });
@@ -1568,7 +1574,7 @@ describe('ReapLaneWorktreesUseCase', () => {
     for (const [label, runnerForAttempt] of unprovable) {
       const h = harness({ ...unsealedSeed(), runnerForAttempt });
       const result = await reap(h, { dryRun: false, forceUnsealed: true });
-      expect(result.refused, label).toEqual([{ runId: RUN_1, reason: 'unknown' }]);
+      expect(result.refused, label).toEqual([{ runId: RUN_1, reason: expect.stringMatching(UNKNOWN_CODE) }]);
       expect(result.removed, label).toEqual([]);
       expect(h.authorization!.calls, label).toHaveLength(0);
       expect(h.removeCalls(), label).toHaveLength(0);
@@ -1596,7 +1602,7 @@ describe('ReapLaneWorktreesUseCase', () => {
       ),
     });
     const hungResult = await reap(hung, { dryRun: false, forceUnsealed: true });
-    expect(hungResult.refused).toEqual([{ runId: RUN_1, reason: 'unknown' }]);
+    expect(hungResult.refused).toEqual([{ runId: RUN_1, reason: 'unknown:runner-liveness' }]);
     expect(hung.removeCalls()).toHaveLength(0);
 
     const idle = harness({
@@ -1621,7 +1627,7 @@ describe('ReapLaneWorktreesUseCase', () => {
       throw new Error('crashed after the intent was recorded');
     };
     const crashedResult = await reap(first, { dryRun: false, forceUnsealed: true });
-    expect(crashedResult.refused).toEqual([{ runId: RUN_1, reason: 'unknown' }]);
+    expect(crashedResult.refused).toEqual([{ runId: RUN_1, reason: expect.stringMatching(UNKNOWN_CODE) }]);
     expect(first.journal.entries).toHaveLength(1);
     const intent = first.journal.entries[0]!;
     expect(intent).toMatchObject({ status: 'intent-recorded', action: 'collect' });
@@ -2126,7 +2132,7 @@ describe('ReapLaneWorktreesUseCase', () => {
     });
     const first = await reap(h, { dryRun: false });
     expect(first.removed).toEqual([{ runId: RUN_1, branchTip: COMMIT }]);
-    expect(first.refused).toEqual([{ runId: RUN_2, reason: 'unknown' }]);
+    expect(first.refused).toEqual([{ runId: RUN_2, reason: expect.stringMatching(UNKNOWN_CODE) }]);
     expect(h.removeCalls().map((call) => call.worktreePath)).toEqual([WT_1]);
 
     hang = false;
@@ -2176,7 +2182,7 @@ describe('ReapLaneWorktreesUseCase', () => {
     for (const [label, answer] of badInspect) {
       const h = harness({ ...unsealed(), inspect: () => answer as never });
       const result = await reap(h, { dryRun: false, forceUnsealed: true });
-      expect(result.refused, label).toEqual([{ runId: RUN_1, reason: 'unknown' }]);
+      expect(result.refused, label).toEqual([{ runId: RUN_1, reason: expect.stringMatching(UNKNOWN_CODE) }]);
       expect(result.removed, label).toEqual([]);
       expect(h.authorization!.calls, label).toHaveLength(0);
       expect(h.removeCalls(), label).toHaveLength(0);
@@ -2184,7 +2190,7 @@ describe('ReapLaneWorktreesUseCase', () => {
 
     const bogusVerdict = harness({ ...eligibleSeed(), attemptArtifact: { outcome: 'bogus' } });
     const verdictResult = await reap(bogusVerdict, { dryRun: false, forceUnsealed: true });
-    expect(verdictResult.refused).toEqual([{ runId: RUN_1, reason: 'unknown' }]);
+    expect(verdictResult.refused).toEqual([{ runId: RUN_1, reason: 'unknown:manifest-verify' }]);
     expect(verdictResult.removed).toEqual([]);
     expect(bogusVerdict.authorization!.calls).toHaveLength(0);
     expect(bogusVerdict.removeCalls()).toHaveLength(0);
@@ -2199,7 +2205,7 @@ describe('ReapLaneWorktreesUseCase', () => {
     for (const [label, answer] of badAnswers) {
       const h = harness({ ...unsealed(), authorization: answer as never });
       const result = await reap(h, { dryRun: false, forceUnsealed: true });
-      expect(result.refused, label).toEqual([{ runId: RUN_1, reason: 'unknown' }]);
+      expect(result.refused, label).toEqual([{ runId: RUN_1, reason: 'unknown:authorization' }]);
       expect(h.removeCalls(), label).toHaveLength(0);
     }
 
@@ -2213,7 +2219,7 @@ describe('ReapLaneWorktreesUseCase', () => {
     for (const [label, answer] of badRemovals) {
       const h = harness({ ...eligibleSeed(), remove: () => answer as never });
       const result = await reap(h, { dryRun: false });
-      expect(result.refused, label).toEqual([{ runId: RUN_1, reason: 'unknown' }]);
+      expect(result.refused, label).toEqual([{ runId: RUN_1, reason: 'unknown:remove-answer' }]);
       expect(result.removed, label).toEqual([]);
       expect(h.journal.entries, label).toHaveLength(0);
     }
@@ -2349,7 +2355,7 @@ describe('the clone listing shortcut namespace guard', () => {
       const h = listingHarness(() => listing);
       const result = await reap(h, { dryRun: false });
       expect(result.alreadyRemoved, label).toEqual([]);
-      expect(result.refused, label).toEqual([{ runId: RUN_1, reason: 'unknown' }]);
+      expect(result.refused, label).toEqual([{ runId: RUN_1, reason: expect.stringMatching(UNKNOWN_CODE) }]);
       expect(h.journal.entries, label).toEqual([]);
       expect(h.inspectCalls(), label).toHaveLength(1);
     }
@@ -2820,7 +2826,7 @@ describe('a dry run reports what a real run would remove', () => {
   it('a dry run with --force-unsealed and an unsealed manifest reports refused unknown and consumes no approval', async () => {
     const h = harness({ ...eligibleSeed(), attempts: [attemptFixture('wo-a', 'attempt-1', { artifacts: null })] });
     const result = await reap(h, { dryRun: true, forceUnsealed: true, nowIso: NOW });
-    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'unknown' }]);
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: expect.stringMatching(UNKNOWN_CODE) }]);
     expect(result.removed).toEqual([]);
     expect(h.authorization!.calls).toEqual([]);
     expect(h.removeCalls()).toEqual([]);
@@ -2853,5 +2859,334 @@ describe('a dry run reports what a real run would remove', () => {
     });
     await reap(h, { dryRun: true, nowIso: NOW });
     expect(calls).toBe(1);
+  });
+});
+
+
+describe('the unknown refusal keeps a bounded reason', () => {
+  const seed = () => ({ ...eligibleSeed() });
+  const codes = async (h: Harness): Promise<string[]> =>
+    (await reap(h, { dryRun: false, nowIso: NOW })).refused.map((entry) => entry.reason);
+
+  it('names a throwing inspection unknown:inspect-threw', async () => {
+    const h = harness({ ...seed(), inspect: () => { throw new Error('/secret/path boom'); } });
+    expect(await codes(h)).toEqual(['unknown:inspect-threw']);
+  });
+
+  it.each([
+    ['a null answer', null, 'unknown:inspect-malformed'],
+    ['an unreadable shape', { outcome: 'inspected', facts: 3 }, 'unknown:inspect-malformed'],
+    ['an invalid request', { outcome: 'refused', reason: 'invalid-request' }, 'unknown:inspect-invalid-request'],
+    ['another refusal', { outcome: 'refused', reason: 'weird' }, 'unknown:inspect-refused'],
+    ['an unrecognised outcome', { outcome: 'weird' }, 'unknown:inspect-outcome'],
+    ['an unanswered read', { outcome: 'unknown', reason: 'git status failed' }, 'unknown:inspect-unanswered'],
+    ['a timed-out read', { outcome: 'unknown', reason: 'git status never answered' }, 'unknown:inspect-timeout'],
+    ['an unreachable host', { outcome: 'unknown', reason: 'no executor for the host /home/x' }, 'unknown:host-unreachable'],
+  ])('maps %s to %s without echoing raw text', async (_label, answer, code) => {
+    const h = harness({ ...seed(), inspect: () => answer as never });
+    const result = await reap(h, { dryRun: false, nowIso: NOW });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: code }]);
+    expect(JSON.stringify(result)).not.toContain('/home/x');
+  });
+
+  it('names unreadable stores unknown:store-read and unknown:profile-read', async () => {
+    expect(await codes(harness({ ...seed(), findWorkOrderById: async () => { throw new Error('x'); } }))).toEqual(['unknown:store-read']);
+    expect(await codes(harness({ ...seed(), listAttemptsThrows: true }))).toEqual(['unknown:store-read']);
+    expect(await codes(harness({ ...seed(), listAttemptsByWorkOrder: async () => 'nope' }))).toEqual(['unknown:store-read']);
+    expect(await codes(harness({ ...seed(), readProjectProfile: async () => { throw new Error('x'); } }))).toEqual(['unknown:profile-read']);
+  });
+
+  it('names a throwing removal unknown:remove-threw and an unreadable answer unknown:remove-answer', async () => {
+    expect(await codes(harness({ ...seed(), remove: () => { throw new Error('x'); } }))).toEqual(['unknown:remove-threw']);
+    expect(await codes(harness({ ...seed(), remove: () => ({ outcome: 'unknown', reason: 'x' }) as never }))).toEqual(['unknown:remove-answer']);
+  });
+
+  it('names an unreadable runner state unknown:runner-liveness', async () => {
+    const runnerForAttempt: RunnerForAttemptPort = {
+      runnerForAttempt: () => ({ ok: true, runner: { async inspectWorktreeRun() { return { state: 'unknown', reason: 'r' }; } } as never }),
+    };
+    expect(await codes(harness({ ...seed(), runnerForAttempt }))).toEqual(['unknown:runner-liveness']);
+  });
+
+  it('names an unreadable sealed manifest under force-unsealed unknown:manifest-verify', async () => {
+    const h = harness({ ...seed(), attemptArtifact: { outcome: 'unknown' } });
+    const result = await reap(h, { dryRun: false, nowIso: NOW, forceUnsealed: true });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'unknown:manifest-verify' }]);
+  });
+
+  it('names an unreadable approval unknown:authorization', async () => {
+    const h = harness({
+      ...seed(),
+      attempts: [attemptFixture('wo-a', 'attempt-1')],
+      authorization: { outcome: 'weird' } as never,
+    });
+    const result = await reap(h, { dryRun: false, nowIso: NOW, forceUnsealed: true });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'unknown:authorization' }]);
+  });
+
+  it('names an archive call that throws archive-unknown, exactly', async () => {
+    const h = harness({ ...seed() });
+    h.workspace!.archiveWorktreeHead = () => { throw new Error('x'); };
+    const result = await reap(h, { dryRun: false, nowIso: NOW });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'archive-unknown' }]);
+  });
+
+  it('names a throw that escapes one run unknown:evaluate-threw and keeps scanning the others', async () => {
+    const h = harness({
+      workOrders: [makeWorkOrder('wo-a'), makeWorkOrder('wo-b')],
+      attempts: [
+        attemptFixture('wo-a', 'attempt-1', { artifacts: sealedArtifacts() }),
+        attemptFixture('wo-b', 'attempt-2', { worktreePath: '/srv/fleet/worktrees/other', artifacts: sealedArtifacts() }),
+      ],
+      runs: [runRecord(RUN_1, 'wo-a', { attemptIds: ['attempt-1'] }), runRecord(RUN_2, 'wo-b', { attemptIds: ['attempt-2'] })],
+      journalStates: new Map([[RUN_1, 'merged'], [RUN_2, 'merged']]),
+      inspect: (request) => ({
+        outcome: 'inspected',
+        facts: cleanFacts({ path: request.worktreePath, branch: request.worktreePath.endsWith('other') ? `fleet/${RUN_2}` : `fleet/${RUN_1}` }),
+      }),
+    });
+    let reads = 0;
+    Object.defineProperty(h.workspace!, 'listWorktrees', {
+      get() {
+        reads += 1;
+        if (reads === 1) {
+          throw new Error('/secret/path escaped');
+        }
+        return undefined;
+      },
+    });
+    const result = await reap(h, { dryRun: false, nowIso: NOW });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'unknown:evaluate-threw' }]);
+    expect(result.removed.map((entry) => entry.runId)).toEqual([RUN_2]);
+    expect(JSON.stringify(result)).not.toContain('/secret/path');
+  });
+});
+
+describe('the grace-period reap of a clean, terminal, never-published run', () => {
+  const HOUR = 3_600_000;
+  const at = (hours: number) => new Date(Date.parse(NOW) + hours * HOUR).toISOString();
+  const noPrs = { listOpenPullRequestHeads: async () => ({ outcome: 'listed', pullRequests: [] }) };
+
+  const build = (extra: Partial<Parameters<typeof harness>[0]> = {}, state: 'merged' | 'stopped' = 'stopped') => {
+    const h = harness({
+      workOrders: [makeWorkOrder('wo-a', { state })],
+      attempts: [attemptFixture('wo-a', 'attempt-1', { worktreePath: '/tmp/wt-a', artifacts: sealedArtifacts() })],
+      runs: [runRecord(RUN_1, 'wo-a', { attemptIds: ['attempt-1'] })],
+      journalStates: new Map([[RUN_1, state]]),
+      graceReap: { graceMs: 72 * HOUR, bundleDir: '/pool/worktree-bundles' },
+      forgeRead: noPrs,
+      ...extra,
+    });
+    h.workspace!.archive = () => ({ outcome: 'unpublished' });
+    const bundleCalls: { write: boolean; head: string; bundleDir: string }[] = [];
+    (h.workspace as unknown as Record<string, unknown>)['bundleWorktreeHead'] = async (request: {
+      write: boolean; head: string; bundleDir: string; runId: string;
+    }) => {
+      bundleCalls.push({ write: request.write, head: request.head, bundleDir: request.bundleDir });
+      h.workspace!.order.push('bundle');
+      return { outcome: 'bundled', path: `${request.bundleDir}/${request.runId}.bundle` };
+    };
+    return { h, bundleCalls };
+  };
+
+  it('refuses unpublished-work-recent while the grace has not elapsed', async () => {
+    const { h, bundleCalls } = build();
+    const result = await reap(h, { dryRun: false, nowIso: at(71) });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'unpublished-work-recent' }]);
+    expect(bundleCalls).toEqual([]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('bundles, then removes, and journals the bundle path once the grace has elapsed', async () => {
+    const { h, bundleCalls } = build();
+    const result = await reap(h, { dryRun: false, nowIso: at(73) });
+    expect(result.removed.map((entry) => entry.runId)).toEqual([RUN_1]);
+    expect(bundleCalls).toEqual([{ write: true, head: COMMIT, bundleDir: '/pool/worktree-bundles' }]);
+    expect(h.workspace!.order).toEqual(['archive', 'bundle', 'remove']);
+    expect(JSON.stringify(h.journal)).toContain(`bundled /pool/worktree-bundles/${RUN_1}.bundle`);
+  });
+
+  it('defaults to 72 hours and <pool root>/../worktree-bundles', async () => {
+    const { h, bundleCalls } = build({ graceReap: {} });
+    expect((await reap(h, { dryRun: false, nowIso: at(71) })).refused).toHaveLength(1);
+    await reap(h, { dryRun: false, nowIso: at(73) });
+    expect(bundleCalls).toHaveLength(1);
+    expect(bundleCalls[0]!.bundleDir.endsWith('/worktree-bundles')).toBe(true);
+    expect(bundleCalls[0]!.bundleDir).not.toContain('..');
+  });
+
+  it('a dry run reports it removable and writes no bundle', async () => {
+    const { h, bundleCalls } = build();
+    const result = await reap(h, { dryRun: true, nowIso: at(73) });
+    expect(result.removed.map((entry) => entry.runId)).toEqual([RUN_1]);
+    expect(bundleCalls.every((call) => call.write === false)).toBe(true);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('refuses and removes nothing when the bundle fails, is refused or throws', async () => {
+    for (const [answer, code] of [
+      [{ outcome: 'unknown', reason: 'x' }, 'bundle-failed'],
+      [{ outcome: 'refused', reason: 'head-mismatch' }, 'bundle-refused'],
+      [{ outcome: 'bundled', path: 'relative/escape' }, 'bundle-failed'],
+    ] as const) {
+      const { h } = build();
+      (h.workspace as unknown as Record<string, unknown>)['bundleWorktreeHead'] = async () => answer;
+      const result = await reap(h, { dryRun: false, nowIso: at(73) });
+      expect(result.refused).toEqual([{ runId: RUN_1, reason: code }]);
+      expect(h.removeCalls()).toHaveLength(0);
+    }
+    const { h } = build();
+    (h.workspace as unknown as Record<string, unknown>)['bundleWorktreeHead'] = async () => { throw new Error('x'); };
+    expect((await reap(h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'bundle-failed' }]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('still refuses a dirty worktree and never bundles it', async () => {
+    const { h, bundleCalls } = build({
+      inspect: () => ({ outcome: 'inspected', facts: cleanFacts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) }),
+    });
+    const result = await reap(h, { dryRun: false, nowIso: at(73) });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'dirty' }]);
+    expect(bundleCalls).toEqual([]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('never qualifies an active or parked run', async () => {
+    for (const state of ['running', 'parked']) {
+      const { h, bundleCalls } = build({ journalStates: new Map([[RUN_1, state]]) });
+      const result = await reap(h, { dryRun: false, nowIso: at(500) });
+      expect(result.skipped).toEqual([{ runId: RUN_1, reason: 'run-not-terminal' }]);
+      expect(result.refused).toEqual([]);
+      expect(bundleCalls).toEqual([]);
+      expect(h.removeCalls()).toHaveLength(0);
+    }
+  });
+
+  it('refuses a run with an open pull request, and an unreadable forge', async () => {
+    const open = build({ forgeRead: { listOpenPullRequestHeads: async () => ({ outcome: 'listed', pullRequests: [{ number: 1, headRef: `fleet/${RUN_1}`, baseRef: 'main' }] }) } });
+    expect((await reap(open.h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'open-pull-request' }]);
+    expect(open.bundleCalls).toEqual([]);
+    const down = build({ forgeRead: { listOpenPullRequestHeads: async () => ({ outcome: 'unavailable', reason: 'x' }) } });
+    expect((await reap(down.h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'unknown:forge-read' }]);
+    const unparseable = build({ profiles: [{ ...makeProfile(), repository: 'nonsense' }] });
+    expect((await reap(unparseable.h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'unknown:forge-repository' }]);
+    expect(unparseable.bundleCalls).toEqual([]);
+    const none = build({ forgeRead: undefined });
+    expect((await reap(none.h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'not-configured' }]);
+  });
+
+  it('treats a malformed open-PR row (null, or no headRef) as a possible open pull request and neither bundles nor removes', async () => {
+    for (const row of [null, { number: 3, baseRef: 'main' }, { number: 3, headRef: 7, baseRef: 'main' }, 'text']) {
+      const { h, bundleCalls } = build({
+        forgeRead: { listOpenPullRequestHeads: async () => ({ outcome: 'listed', pullRequests: [{ number: 1, headRef: 'other', baseRef: 'main' }, row] }) },
+      });
+      const result = await reap(h, { dryRun: false, nowIso: at(73) });
+      expect(result.refused, JSON.stringify(row)).toEqual([{ runId: RUN_1, reason: 'unknown:forge-row-malformed' }]);
+      expect(bundleCalls).toEqual([]);
+      expect(h.removeCalls()).toHaveLength(0);
+    }
+  });
+
+  it('reads open pull requests of the run own repository, never the adapter default, one call per repository', async () => {
+    const seen: unknown[] = [];
+    const forgeRead = {
+      listOpenPullRequestHeads: async (request: { repository?: { owner: string; repo: string } }) => {
+        seen.push(request.repository);
+        return {
+          outcome: 'listed',
+          pullRequests: request.repository?.repo === 'repo-b' ? [{ number: 7, headRef: `fleet/${RUN_1}`, baseRef: 'main' }] : [],
+        };
+      },
+    };
+    const profileFor = (repo: string) => ({ ...makeProfile(), repository: `https://github.com/acme/${repo}.git` });
+    const a = build({ forgeRead, profiles: [profileFor('repo-a')] });
+    expect((await reap(a.h, { dryRun: false, nowIso: at(73) })).removed.map((e) => e.runId)).toEqual([RUN_1]);
+    const b = build({ forgeRead, profiles: [profileFor('repo-b')] });
+    expect((await reap(b.h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'open-pull-request' }]);
+    expect(seen).toEqual([{ owner: 'acme', repo: 'repo-a' }, { owner: 'acme', repo: 'repo-b' }]);
+  });
+
+  it('parses the repository strictly: three valid forms accepted, a tree URL or trailing path refused', async () => {
+    const outcome = async (repository: string) => {
+      const seen: unknown[] = [];
+      const forgeRead = { listOpenPullRequestHeads: async (r: { repository?: unknown }) => { seen.push(r.repository); return { outcome: 'listed', pullRequests: [] }; } };
+      const { h } = build({ forgeRead, profiles: [{ ...makeProfile(), repository }] });
+      const result = await reap(h, { dryRun: false, nowIso: at(73) });
+      return { seen, refused: result.refused };
+    };
+    for (const ok of ['acme/app', 'https://github.com/acme/app', 'https://github.com/acme/app.git', 'git@github.com:acme/app', 'git@github.com:acme/app.git']) {
+      expect(await outcome(ok), ok).toEqual({ seen: [{ owner: 'acme', repo: 'app' }], refused: [] });
+    }
+    for (const bad of [
+      'https://github.com/acme/app/tree/team/project',
+      'https://github.com/acme/app/',
+      'https://github.com/acme/app/extra',
+      'https://example.com/acme/app',
+      'git@github.com:acme/app/extra.git',
+      'acme/app/extra',
+      'a/b/c/d',
+      'http://github.com/acme/app',
+      ' acme/app',
+    ]) {
+      expect(await outcome(bad), bad).toEqual({ seen: [], refused: [{ runId: RUN_1, reason: 'unknown:forge-repository' }] });
+    }
+  });
+
+  it('hands the adapter the clone, its worktree root, the pool root and the configured extra roots to protect', async () => {
+    const { h } = build({ graceReap: { graceMs: 72 * HOUR, bundleDir: '/pool/worktree-bundles', protectedRoots: ['/srv/extra-root'] } });
+    const seen: string[][] = [];
+    (h.workspace as unknown as Record<string, unknown>)['bundleWorktreeHead'] = async (request: { protectedRoots: string[] }) => {
+      seen.push(request.protectedRoots);
+      return { outcome: 'bundled', path: '/pool/worktree-bundles/x.bundle' };
+    };
+    await reap(h, { dryRun: false, nowIso: at(73) });
+    expect(seen).toEqual([['/srv/fleet/clone', '/srv/fleet/worktrees', '/srv/fleet', '/srv/extra-root']]);
+  });
+
+  it('refuses a bundle whose directory could not be made as bundle-failed and removes nothing', async () => {
+    const { h } = build();
+    (h.workspace as unknown as Record<string, unknown>)['bundleWorktreeHead'] = async () => ({
+      outcome: 'unknown',
+      reason: 'the bundle directory could not be made',
+    });
+    expect((await reap(h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'bundle-failed' }]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('never bundles when the run\'s terminal time cannot be read: the unreadable entry refuses the run first', async () => {
+    // The journal reader rejects any timestamp Date.parse cannot read, so the grace step's own null-time refusal is
+    // defence in depth; this pins the reachable fail-closed behaviour.
+    const { h, bundleCalls } = build({
+      listForRun: async () => [laneRunConductEntry('01JB0000000000000000000001', RUN_1, 'stopped', '2026-12-31T23:59:60.000Z')],
+    });
+    const result = await reap(h, { dryRun: false, nowIso: at(500) });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'record-malformed' }]);
+    expect(bundleCalls).toEqual([]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('refuses a bundle directory the adapter judges unsafe, with a fixed reason', async () => {
+    const { h } = build();
+    (h.workspace as unknown as Record<string, unknown>)['bundleWorktreeHead'] = async () => ({ outcome: 'refused', reason: 'bundle-dir-unsafe' });
+    expect((await reap(h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'bundle-dir-unsafe' }]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('is off without the graceReap setting', async () => {
+    const off = harness({
+      workOrders: [makeWorkOrder('wo-a', { state: 'stopped' })],
+      attempts: [attemptFixture('wo-a', 'attempt-1', { worktreePath: '/tmp/wt-a', artifacts: sealedArtifacts() })],
+      runs: [runRecord(RUN_1, 'wo-a', { attemptIds: ['attempt-1'] })],
+      journalStates: new Map([[RUN_1, 'stopped']]),
+    });
+    off.workspace!.archive = () => ({ outcome: 'unpublished' });
+    const bundleCalls: unknown[] = [];
+    (off.workspace as unknown as Record<string, unknown>)['bundleWorktreeHead'] = async (request: unknown) => {
+      bundleCalls.push(request);
+      return { outcome: 'bundled', path: '/pool/worktree-bundles/x.bundle' };
+    };
+    expect((await reap(off, { dryRun: false, nowIso: at(500) })).refused).toEqual([{ runId: RUN_1, reason: 'unpublished-work-recent' }]);
+    expect(bundleCalls).toEqual([]);
+    expect(off.removeCalls()).toHaveLength(0);
   });
 });

@@ -72,6 +72,8 @@ import type {
   InspectWorktreeForRemovalResult,
   ArchiveWorktreeHeadRequest,
   ArchiveWorktreeHeadResult,
+  BundleWorktreeHeadRequest,
+  BundleWorktreeHeadResult,
   ListWorktreesRequest,
   ListWorktreeRootEntriesRequest,
   ListWorktreeRootEntriesResult,
@@ -1235,6 +1237,21 @@ export async function writeAndVerifyPatch(
  * A bounded, typed absolute path: a string of at most 4096 characters that is
  * absolute and normalised. Anything else is not a path.
  */
+/** The protected roots of a bundle request: a bounded list of absolute paths, or null. */
+function readBundleProtectedRoots(raw: unknown): readonly string[] | null {
+  if (!Array.isArray(raw) || raw.length > 256) {
+    return null;
+  }
+  const roots: string[] = [];
+  for (const item of raw as unknown[]) {
+    if (typeof item !== 'string' || !isBoundedAbsolutePath(item)) {
+      return null;
+    }
+    roots.push(item);
+  }
+  return roots;
+}
+
 function isBoundedAbsolutePath(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 4096 && isAbsoluteNormalisedPath(value);
 }
@@ -3372,6 +3389,164 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'unpublished' };
     }
     return await this.writeArchiveRef(executor, repositoryRoot, runId, head);
+  }
+
+  /**
+   * Whether the bundle directory, resolved through every symlink (its deepest existing ancestor
+   * plus the rest), equals, lies inside or contains the clone, a protected root or a registered
+   * worktree of the clone.
+   */
+  private async bundleDirUnsafe(
+    executor: CommandExecutorPort,
+    repositoryRoot: string,
+    bundleDir: string,
+    protectedRoots: readonly string[],
+  ): Promise<'safe' | 'unsafe' | 'unknown'> {
+    const physicalOf = async (target: string): Promise<string | null> => {
+      let existing = target.replace(/\/+$/, '') || '/';
+      let rest = '';
+      for (let i = 0; i < 64; i += 1) {
+        const resolved = await resolvePhysicalPath(executor, existing, PROBE_TIMEOUT_MS);
+        if (resolved !== null) {
+          return rest === '' ? resolved : `${resolved === '/' ? '' : resolved}${rest}`;
+        }
+        if (existing === '/') {
+          return null;
+        }
+        const cut = existing.lastIndexOf('/');
+        rest = `${existing.slice(cut)}${rest}`;
+        existing = cut <= 0 ? '/' : existing.slice(0, cut);
+      }
+      return null;
+    };
+    const dir = await physicalOf(bundleDir);
+    if (dir === null) {
+      return 'unknown';
+    }
+    const listed = await runRemovalGitRead(executor, repositoryRoot, ['worktree', 'list', '--porcelain']);
+    if (listed.exitCode !== 0 || listed.error !== undefined) {
+      return 'unknown';
+    }
+    const registered = listed.stdout
+      .split('\n')
+      .filter((line) => line.startsWith('worktree '))
+      .map((line) => line.slice('worktree '.length).trim())
+      .filter((entry) => entry.startsWith('/'));
+    for (const root of [repositoryRoot, ...protectedRoots, ...registered]) {
+      const physical = (await resolvePhysicalPath(executor, root, PROBE_TIMEOUT_MS)) ?? root.replace(/\/+$/, '');
+      const rootPath = physical === '' ? '/' : physical;
+      const prefix = rootPath === '/' ? '/' : `${rootPath}/`;
+      if (dir === rootPath || dir.startsWith(prefix) || rootPath.startsWith(dir === '/' ? '/' : `${dir}/`)) {
+        return 'unsafe';
+      }
+    }
+    return 'safe';
+  }
+
+  /**
+   * Save `fleet/<runId>` as a git bundle under `bundleDir`: create it under a
+   * temporary name, verify it and check it lists exactly `head`, then move it
+   * into place without clobbering. An existing file at the final name is
+   * verified and reused. Never writes a ref and never touches the worktree.
+   */
+  async bundleWorktreeHead(request: BundleWorktreeHeadRequest): Promise<BundleWorktreeHeadResult> {
+    let snap: Record<string, unknown> | null;
+    try {
+      snap = snapshotPlainDataRecord(request);
+    } catch {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const repositoryRoot = snap?.['repositoryRoot'];
+    const runId = snap?.['runId'];
+    const head = snap?.['head'];
+    const bundleDir = snap?.['bundleDir'];
+    const write = snap?.['write'];
+    const protectedRoots = snap === null ? null : readBundleProtectedRoots(snap['protectedRoots']);
+    if (
+      snap === null ||
+      protectedRoots === null ||
+      !isBoundedAbsolutePath(repositoryRoot) ||
+      !isBoundedAbsolutePath(bundleDir) ||
+      bundleDir.split('/').includes('..') ||
+      bundleDir === repositoryRoot ||
+      bundleDir.startsWith(`${repositoryRoot}/`) ||
+      typeof runId !== 'string' ||
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(runId) ||
+      runId.includes('..') ||
+      runId.endsWith('.lock') ||
+      !isCommitSha(head) ||
+      typeof write !== 'boolean'
+    ) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    let executor: CommandExecutorPort;
+    try {
+      executor = this.executorFor(snap['recordedHost'] as AttemptRunnerRecord | null | undefined);
+    } catch {
+      return { outcome: 'unknown', reason: 'no executor for the bundle' };
+    }
+    const branch = `refs/heads/fleet/${runId}`;
+    const tip = await runRemovalGitRead(executor, repositoryRoot, ['rev-parse', '--verify', '--quiet', `${branch}^{commit}`]);
+    if (tip.exitCode === null || tip.error !== undefined || tip.exitCode > 1) {
+      return { outcome: 'unknown', reason: 'git rev-parse never answered' };
+    }
+    if (tip.exitCode !== 0 || tip.stdout.trim() !== head) {
+      return { outcome: 'refused', reason: 'head-mismatch' };
+    }
+    // The directory is judged by its physical path: a symlink alias into the clone or a worktree root is refused.
+    const unsafe = await this.bundleDirUnsafe(executor, repositoryRoot, bundleDir, protectedRoots);
+    if (unsafe === 'unknown') {
+      return { outcome: 'unknown', reason: 'the bundle directory could not be resolved' };
+    }
+    if (unsafe === 'unsafe') {
+      return { outcome: 'refused', reason: 'bundle-dir-unsafe' };
+    }
+    const finalPath = `${bundleDir.replace(/\/+$/, '')}/${runId}.${head.slice(0, 12)}.bundle`;
+    if (!write) {
+      return { outcome: 'bundled', path: finalPath };
+    }
+    const verifies = async (file: string): Promise<boolean> => {
+      const verify = await runRemovalGitRead(executor, repositoryRoot, ['bundle', 'verify', file]);
+      if (verify.exitCode !== 0 || verify.error !== undefined) {
+        return false;
+      }
+      const heads = await runRemovalGitRead(executor, repositoryRoot, ['bundle', 'list-heads', file]);
+      return (
+        heads.exitCode === 0 &&
+        heads.error === undefined &&
+        heads.stdout.split('\n').some((line) => line.trim() === `${head} ${branch}`)
+      );
+    };
+    const existing = await executor.run(['test', '-s', finalPath], { timeoutMs: PROBE_TIMEOUT_MS });
+    if (existing.exitCode === 0) {
+      return (await verifies(finalPath))
+        ? { outcome: 'bundled', path: finalPath }
+        : { outcome: 'unknown', reason: 'an existing bundle did not verify' };
+    }
+    const made = await executor.run(['mkdir', '-p', bundleDir], { timeoutMs: PROBE_TIMEOUT_MS });
+    if (made.exitCode !== 0 || made.error !== undefined) {
+      return { outcome: 'unknown', reason: 'the bundle directory could not be made' };
+    }
+    // Judged again now that it exists, so a link made in between cannot slip past.
+    const unsafeNow = await this.bundleDirUnsafe(executor, repositoryRoot, bundleDir, protectedRoots);
+    if (unsafeNow !== 'safe') {
+      return unsafeNow === 'unsafe'
+        ? { outcome: 'refused', reason: 'bundle-dir-unsafe' }
+        : { outcome: 'unknown', reason: 'the bundle directory could not be resolved' };
+    }
+    const tmpPath = `${finalPath}.tmp`;
+    await executor.run(['rm', '-f', tmpPath], { timeoutMs: PROBE_TIMEOUT_MS });
+    const created = await runRemovalGitRead(executor, repositoryRoot, ['bundle', 'create', '--quiet', tmpPath, branch]);
+    if (created.exitCode !== 0 || created.error !== undefined || !(await verifies(tmpPath))) {
+      await executor.run(['rm', '-f', tmpPath], { timeoutMs: PROBE_TIMEOUT_MS });
+      return { outcome: 'unknown', reason: 'git bundle failed or did not verify' };
+    }
+    const moved = await executor.run(['mv', '-n', tmpPath, finalPath], { timeoutMs: PROBE_TIMEOUT_MS });
+    if (moved.exitCode !== 0 || moved.error !== undefined || !(await verifies(finalPath))) {
+      await executor.run(['rm', '-f', tmpPath], { timeoutMs: PROBE_TIMEOUT_MS });
+      return { outcome: 'unknown', reason: 'the bundle could not be moved into place' };
+    }
+    return { outcome: 'bundled', path: finalPath };
   }
 
   /**

@@ -49,6 +49,10 @@ const EXTENSIONS = new Set([
 // is a review decision: if a task's result can depend on the variable, declare it in turbo.json
 // `env` instead.
 const RUNTIME_ONLY = new Set([
+  // Operator-host settings of the conductor worktree gc's grace-period reap (grace hours, bundle directory), read once when the
+  // conductor is composed (apps/cli/src/composition/conductor.ts); no build or test output depends on them.
+  "FLEET_GC_GRACE_HOURS",
+  "FLEET_GC_BUNDLE_DIR",
   // Operator directory of the premerge receipt files `receipt-<pr>` (one directory per repository), read once at the
   // `conductor land adopt` CLI boundary (apps/cli/src/conductor-land.ts); no build or test output depends on it.
   "FLEET_LAND_RECEIPT_DIR",
