@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +10,8 @@ import { describe, expect, it } from 'vitest';
 import { createAuditLog } from '../audit-log.js';
 import { loadConfig, type ConfigLoadResult } from '../config.js';
 import { createGatePollHandler } from '../handlers/gate-read.js';
-import { createGateStartHandler } from '../handlers/gate-start.js';
+import { createGateStartHandler, worktreeLockFile } from '../handlers/gate-start.js';
+import { listWorktreeJobs, registerWorktreeJob } from '../worktree-index.js';
 import { runSession, type VerbHandlerOutcome } from '../session.js';
 
 const TMP_ROOT = '/tmp/opencode';
@@ -50,7 +51,7 @@ function loaded(fx: Fixture, argv: readonly string[]): ConfigLoadResult {
   };
 }
 
-function handlerFor(fx: Fixture, argv: readonly string[], extra: { metaWaitMs?: number; toolDirs?: readonly string[] } = {}) {
+function handlerFor(fx: Fixture, argv: readonly string[], extra: { metaWaitMs?: number; toolDirs?: readonly string[]; supersedeWaitMs?: number } = {}) {
   return createGateStartHandler({ config: loaded(fx, argv), ptraceScopeFile: fx.ptrace, ...extra });
 }
 
@@ -205,7 +206,7 @@ describe('gate.start handler', () => {
 
     const toolDir = path.join(bare.dir, 'tools');
     await mkdir(toolDir);
-    for (const name of ['timeout']) {
+    for (const name of ['timeout', 'flock']) {
       await copyFile(sourceOf(name), path.join(toolDir, name));
       await chmod(path.join(toolDir, name), 0o755);
     }
@@ -226,6 +227,309 @@ describe('gate.start handler', () => {
     } finally {
       await chmod(locked.stateDir, 0o700);
     }
+  });
+
+  it('a new gate on a worktree writes a superseded marker and the old job ends itself', async () => {
+    const fx = await fixture();
+    const first = handlerFor(fx, ['/bin/sh', '-c', 'sleep 60'], { metaWaitMs: 400 });
+    const firstDir = path.join(fx.stateDir, JOB_REF);
+    expect(resultOf(await first.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await until(() => existsSync(path.join(firstDir, 'pid')));
+    const oldPid = pidFrom(path.join(firstDir, 'pid'));
+    expect(alive(oldPid)).toBe(true);
+
+    const secondRef = `${'b'.repeat(24)}-c1`;
+    const second = handlerFor(fx, ['/bin/sh', '-c', 'sleep 1'], { metaWaitMs: 400 });
+    expect(resultOf(await second.handle(startArgs(fx, { jobRef: secondRef, runId: 'run-2' })))).toMatchObject({ state: 'RUNNING' });
+    expect(existsSync(path.join(firstDir, 'superseded'))).toBe(true);
+    expect(existsSync(path.join(fx.stateDir, secondRef, 'superseded'))).toBe(false);
+    await until(() => existsSync(path.join(firstDir, 'exit')), 15_000);
+    expect(existsSync(path.join(firstDir, 'exit'))).toBe(true);
+    await until(() => !alive(oldPid), 5_000);
+    expect(alive(oldPid)).toBe(false);
+  });
+
+  it('no gate path signals a pid read from disk to supersede a job', () => {
+    const read = readFileSync(fileURLToPath(new URL('../handlers/gate-read.ts', import.meta.url)), 'utf8');
+    const start = readFileSync(fileURLToPath(new URL('../handlers/gate-start.ts', import.meta.url)), 'utf8');
+    const marker = read.slice(read.indexOf('export function markSupersededWorktreeJobs'));
+    expect(marker).not.toContain('process.kill');
+    expect(marker).not.toContain('.kill(');
+    expect(start).not.toContain('markSupersededWorktreeJobs(config.gateStateDir, worktree.realPath, jobDir);\n      process.kill');
+  });
+
+  it('concurrent starts for one worktree serialise and mark exactly the earlier job', async () => {
+    const fx = await fixture();
+    const refs = [`${'d'.repeat(24)}-c1`, `${'e'.repeat(24)}-c1`];
+    const handler = handlerFor(fx, ['/bin/sh', '-c', 'sleep 30'], { metaWaitMs: 400 });
+    const outcomes = await Promise.all(
+      refs.map((jobRef, index) => handler.handle(startArgs(fx, { jobRef, runId: `run-${index}` }))),
+    );
+    for (const outcome of outcomes) expect(resultOf(outcome)).toMatchObject({ state: 'RUNNING' });
+    const marked = refs.filter((ref) => existsSync(path.join(fx.stateDir, ref, 'superseded')));
+    expect(marked).toHaveLength(1);
+  });
+
+  it('a start waits while another process holds the worktree lock and runs only after it is released', async () => {
+    const fx = await fixture();
+    await mkdir(fx.stateDir, { recursive: true, mode: 0o700 });
+    const real = await import('node:fs').then((fs) => fs.realpathSync(fx.worktree));
+    const holder = spawn(sourceOf('flock'), ['-x', worktreeLockFile(fx.stateDir, real), '/bin/sh', '-c', 'echo held; sleep 1.5'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let held = false;
+    holder.stdout.on('data', () => {
+      held = true;
+    });
+    await until(() => held, 5_000);
+    expect(held).toBe(true);
+
+    const handler = handlerFor(fx, ['/bin/sh', '-c', 'sleep 1'], { metaWaitMs: 400 });
+    const jobDir = path.join(fx.stateDir, JOB_REF);
+    const started = handler.handle(startArgs(fx));
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(existsSync(jobDir)).toBe(false);
+    expect(resultOf(await started)).toMatchObject({ state: 'RUNNING' });
+    expect(existsSync(jobDir)).toBe(true);
+    holder.kill();
+  });
+
+  it('a superseded job whose command ignores SIGTERM and has a grandchild loses both after the grace period', async () => {
+    const fx = await fixture();
+    const argv = [
+      '/bin/sh',
+      '-c',
+      'trap "" TERM; echo $$ > "$TMPDIR/../cmd"; sleep 300 & echo $! > "$TMPDIR/../gc"; wait',
+    ];
+    const firstDir = path.join(fx.stateDir, JOB_REF);
+    const first = handlerFor(fx, argv, { metaWaitMs: 400 });
+    expect(resultOf(await first.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await until(() => existsSync(path.join(firstDir, 'gc')) && readFileSync(path.join(firstDir, 'gc'), 'utf8').trim() !== '');
+    const cmd = pidFrom(path.join(firstDir, 'cmd'));
+    const grandchild = pidFrom(path.join(firstDir, 'gc'));
+    expect(alive(cmd)).toBe(true);
+    expect(alive(grandchild)).toBe(true);
+
+    const second = handlerFor(fx, ['/bin/sh', '-c', 'sleep 1'], { metaWaitMs: 400 });
+    await second.handle(startArgs(fx, { jobRef: `${'b'.repeat(24)}-c1`, runId: 'run-2' }));
+    await until(() => !alive(cmd) && !alive(grandchild), 20_000);
+    expect(alive(cmd)).toBe(false);
+    expect(alive(grandchild)).toBe(false);
+  }, 40_000);
+
+  it('a superseded job whose leader exits on TERM still loses a TERM-ignoring command and its grandchild', async () => {
+    const fx = await fixture();
+    const argv = [
+      '/bin/sh',
+      '-c',
+      '(trap "" TERM; sleep 300 & echo $! > "$TMPDIR/../gc"; wait) & echo $! > "$TMPDIR/../sub"; wait',
+    ];
+    const firstDir = path.join(fx.stateDir, JOB_REF);
+    const first = handlerFor(fx, argv, { metaWaitMs: 400 });
+    expect(resultOf(await first.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await until(() => existsSync(path.join(firstDir, 'gc')) && readFileSync(path.join(firstDir, 'gc'), 'utf8').trim() !== '');
+    await until(() => existsSync(path.join(firstDir, 'sub')) && readFileSync(path.join(firstDir, 'sub'), 'utf8').trim() !== '');
+    const sub = pidFrom(path.join(firstDir, 'sub'));
+    const grandchild = pidFrom(path.join(firstDir, 'gc'));
+    expect(alive(sub)).toBe(true);
+    expect(alive(grandchild)).toBe(true);
+
+    const second = handlerFor(fx, ['/bin/sh', '-c', 'sleep 1'], { metaWaitMs: 400 });
+    await second.handle(startArgs(fx, { jobRef: `${'b'.repeat(24)}-c1`, runId: 'run-2' }));
+    await until(() => !alive(sub) && !alive(grandchild), 25_000);
+    expect(alive(sub)).toBe(false);
+    expect(alive(grandchild)).toBe(false);
+    await until(() => existsSync(path.join(firstDir, 'exit')), 10_000);
+    expect(existsSync(path.join(firstDir, 'exit'))).toBe(true);
+  }, 60_000);
+
+  it('with 2000 unrelated job dirs present, the one active job of this worktree is still superseded', async () => {
+    const fx = await fixture();
+    await mkdir(fx.stateDir, { recursive: true, mode: 0o700 });
+    for (let index = 0; index < 2000; index += 1) {
+      await mkdir(path.join(fx.stateDir, `${(index + 4096).toString(16).padStart(24, '0')}-c1`));
+    }
+    const firstDir = path.join(fx.stateDir, JOB_REF);
+    const first = handlerFor(fx, ['/bin/sh', '-c', 'sleep 60'], { metaWaitMs: 400 });
+    expect(resultOf(await first.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    const secondRef = `${'b'.repeat(24)}-c1`;
+    const second = handlerFor(fx, ['/bin/sh', '-c', 'sleep 1'], { metaWaitMs: 400 });
+    expect(resultOf(await second.handle(startArgs(fx, { jobRef: secondRef, runId: 'run-2' })))).toMatchObject({ state: 'RUNNING' });
+    expect(existsSync(path.join(firstDir, 'superseded'))).toBe(true);
+    expect(existsSync(path.join(fx.stateDir, secondRef, 'superseded'))).toBe(false);
+  }, 60_000);
+
+  it('stale index entries (missing dir, ended job, crash before the supervisor removed it) are cleaned on the next start', async () => {
+    const fx = await fixture();
+    const real = realpathSync(fx.worktree);
+    await mkdir(fx.stateDir, { recursive: true, mode: 0o700 });
+    const missing = `${'c'.repeat(24)}-c1`;
+    const ended = `${'d'.repeat(24)}-c1`;
+    await mkdir(path.join(fx.stateDir, ended));
+    await writeFile(path.join(fx.stateDir, ended, 'exit'), '0 1 mac\n');
+    expect(registerWorktreeJob(fx.stateDir, real, missing)).toBe(true);
+    expect(registerWorktreeJob(fx.stateDir, real, ended)).toBe(true);
+
+    const handler = handlerFor(fx, ['/bin/sh', '-c', 'sleep 1'], { metaWaitMs: 400 });
+    expect(resultOf(await handler.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    expect(listWorktreeJobs(fx.stateDir, real)).toEqual([JOB_REF]);
+    expect(existsSync(path.join(fx.stateDir, ended, 'superseded'))).toBe(false);
+  });
+
+  it('the supervisor removes its own index entry when the job ends', async () => {
+    const fx = await fixture();
+    const real = realpathSync(fx.worktree);
+    const handler = handlerFor(fx, ['/bin/sh', '-c', 'exit 0'], { metaWaitMs: 400 });
+    expect(resultOf(await handler.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await until(() => existsSync(path.join(fx.stateDir, JOB_REF, 'exit')));
+    await until(() => (listWorktreeJobs(fx.stateDir, real) ?? ['x']).length === 0, 5_000);
+    expect(listWorktreeJobs(fx.stateDir, real)).toEqual([]);
+  });
+
+  it('a leader that exits right after the supersede marker, before the next poll, still loses a TERM-ignoring grandchild', async () => {
+    const fx = await fixture();
+    const argv = [
+      '/bin/sh',
+      '-c',
+      '(trap "" TERM; sleep 300 & echo $! > "$TMPDIR/../gc"; wait) & while [ ! -e "$TMPDIR/../superseded" ]; do sleep 0.02; done; exit 0',
+    ];
+    const firstDir = path.join(fx.stateDir, JOB_REF);
+    const first = handlerFor(fx, argv, { metaWaitMs: 400 });
+    expect(resultOf(await first.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await until(() => existsSync(path.join(firstDir, 'gc')) && readFileSync(path.join(firstDir, 'gc'), 'utf8').trim() !== '');
+    const grandchild = pidFrom(path.join(firstDir, 'gc'));
+    expect(alive(grandchild)).toBe(true);
+
+    const second = handlerFor(fx, ['/bin/sh', '-c', 'sleep 1'], { metaWaitMs: 400 });
+    await second.handle(startArgs(fx, { jobRef: `${'b'.repeat(24)}-c1`, runId: 'run-2' }));
+    // The record may exist only once the group is gone: the descendant is dead the moment it appears.
+    await until(() => existsSync(path.join(firstDir, 'exit')), 25_000);
+    expect(existsSync(path.join(firstDir, 'exit'))).toBe(true);
+    expect(alive(grandchild)).toBe(false);
+    expect(existsSync(path.join(firstDir, 'group-not-empty'))).toBe(false);
+  }, 60_000);
+
+  it('a start is refused ERROR, launching nothing, when a running prior job cannot be marked superseded', async () => {
+    const fx = await fixture();
+    const firstDir = path.join(fx.stateDir, JOB_REF);
+    const first = handlerFor(fx, ['/bin/sh', '-c', 'sleep 60'], { metaWaitMs: 400 });
+    expect(resultOf(await first.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await chmod(firstDir, 0o500);
+    try {
+      if (process.getuid?.() !== 0) {
+        const secondRef = `${'b'.repeat(24)}-c1`;
+        const second = handlerFor(fx, ['/bin/sh', '-c', 'exit 0'], { metaWaitMs: 400 });
+        expect(resultOf(await second.handle(startArgs(fx, { jobRef: secondRef, runId: 'run-2' })))).toEqual({ state: 'ERROR', ...NULL_SHAPE });
+        expect(existsSync(path.join(fx.stateDir, secondRef))).toBe(false);
+      }
+    } finally {
+      await chmod(firstDir, 0o700);
+    }
+  });
+
+  it('a prior job whose exit record state cannot be read refuses the start', async () => {
+    const fx = await fixture();
+    const firstDir = path.join(fx.stateDir, JOB_REF);
+    const first = handlerFor(fx, ['/bin/sh', '-c', 'sleep 60'], { metaWaitMs: 400 });
+    expect(resultOf(await first.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await chmod(firstDir, 0o600);
+    try {
+      if (process.getuid?.() !== 0) {
+        const secondRef = `${'b'.repeat(24)}-c1`;
+        const second = handlerFor(fx, ['/bin/sh', '-c', 'exit 0'], { metaWaitMs: 400 });
+        expect(resultOf(await second.handle(startArgs(fx, { jobRef: secondRef, runId: 'run-2' })))).toEqual({ state: 'ERROR', ...NULL_SHAPE });
+        expect(existsSync(path.join(fx.stateDir, secondRef))).toBe(false);
+      }
+    } finally {
+      await chmod(firstDir, 0o700);
+    }
+  });
+
+  it('the index entry stays when the supervisor could not write the exit record', async () => {
+    const fx = await fixture();
+    const real = realpathSync(fx.worktree);
+    const firstDir = path.join(fx.stateDir, JOB_REF);
+    // The command makes `exit.tmp` a directory, so the supervisor cannot create its exit record.
+    const handler = handlerFor(fx, ['/bin/sh', '-c', 'mkdir "$TMPDIR/../exit.tmp"'], { metaWaitMs: 400 });
+    expect(resultOf(await handler.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await until(() => existsSync(path.join(firstDir, 'exit.tmp')));
+    const supervisor = pidFrom(path.join(firstDir, 'pid'));
+    await until(() => !alive(supervisor), 10_000);
+    expect(existsSync(path.join(firstDir, 'exit'))).toBe(false);
+    expect(listWorktreeJobs(fx.stateDir, real)).toEqual([JOB_REF]);
+  });
+
+  it('the new gate launches only after a slow-stopping superseded job has a clean exit record', async () => {
+    const fx = await fixture();
+    const firstDir = path.join(fx.stateDir, JOB_REF);
+    const first = handlerFor(fx, ['/bin/sh', '-c', "trap 'sleep 3; exit 0' TERM; sleep 60 & wait"], { metaWaitMs: 400 });
+    expect(resultOf(await first.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await until(() => existsSync(path.join(firstDir, 'pid')));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+
+    const began = Date.now();
+    const second = handlerFor(fx, ['/bin/sh', '-c', 'sleep 1'], { metaWaitMs: 400 });
+    const secondRef = `${'b'.repeat(24)}-c1`;
+    expect(resultOf(await second.handle(startArgs(fx, { jobRef: secondRef, runId: 'run-2' })))).toMatchObject({ state: 'RUNNING' });
+    expect(Date.now() - began).toBeGreaterThanOrEqual(3000);
+    expect(existsSync(path.join(firstDir, 'exit'))).toBe(true);
+    expect(existsSync(path.join(firstDir, 'group-not-empty'))).toBe(false);
+  }, 60_000);
+
+  it('a superseded job that never stops refuses the start, launches nothing and keeps its marker', async () => {
+    const fx = await fixture();
+    const real = realpathSync(fx.worktree);
+    const stuck = `${'c'.repeat(24)}-c1`;
+    await mkdir(path.join(fx.stateDir, stuck), { recursive: true, mode: 0o700 });
+    expect(registerWorktreeJob(fx.stateDir, real, stuck)).toBe(true);
+    const handler = handlerFor(fx, ['/bin/sh', '-c', 'exit 0'], { metaWaitMs: 400, supersedeWaitMs: 800 });
+    expect(resultOf(await handler.handle(startArgs(fx)))).toEqual({ state: 'ERROR', ...NULL_SHAPE });
+    expect(existsSync(path.join(fx.stateDir, JOB_REF))).toBe(false);
+    expect(existsSync(path.join(fx.stateDir, stuck, 'superseded'))).toBe(true);
+  });
+
+  it('an entry whose job ended with group-not-empty stays active: never cleaned up, and it refuses the start', async () => {
+    const fx = await fixture();
+    const real = realpathSync(fx.worktree);
+    const dirty = `${'d'.repeat(24)}-c1`;
+    await mkdir(path.join(fx.stateDir, dirty), { recursive: true, mode: 0o700 });
+    await writeFile(path.join(fx.stateDir, dirty, 'exit'), '0 1 mac\n');
+    await writeFile(path.join(fx.stateDir, dirty, 'group-not-empty'), '');
+    expect(registerWorktreeJob(fx.stateDir, real, dirty)).toBe(true);
+    const handler = handlerFor(fx, ['/bin/sh', '-c', 'exit 0'], { metaWaitMs: 400 });
+    expect(resultOf(await handler.handle(startArgs(fx)))).toEqual({ state: 'ERROR', ...NULL_SHAPE });
+    expect(existsSync(path.join(fx.stateDir, JOB_REF))).toBe(false);
+    expect(listWorktreeJobs(fx.stateDir, real)).toEqual([dirty]);
+  });
+
+  it('an unreadable worktree index refuses the start without creating the job', async () => {
+    const fx = await fixture();
+    const real = realpathSync(fx.worktree);
+    expect(registerWorktreeJob(fx.stateDir, real, `${'c'.repeat(24)}-c1`)).toBe(true);
+    const indexDir = path.join(fx.stateDir, 'worktree-jobs', createHash('sha256').update(real).digest('hex'));
+    await chmod(indexDir, 0o000);
+    try {
+      if (process.getuid?.() !== 0) {
+        const handler = handlerFor(fx, ['/bin/sh', '-c', 'exit 0'], { metaWaitMs: 400 });
+        expect(resultOf(await handler.handle(startArgs(fx)))).toEqual({ state: 'ERROR', ...NULL_SHAPE });
+        expect(existsSync(path.join(fx.stateDir, JOB_REF))).toBe(false);
+      }
+    } finally {
+      await chmod(indexDir, 0o700);
+    }
+  });
+
+  it('each gate attempt runs with its own TMPDIR under its job dir', async () => {
+    const fx = await fixture();
+    const argv = ['/bin/sh', '-c', 'printf %s "$TMPDIR" > "$TMPDIR/../tmpval"'];
+    const refs = [`${'f'.repeat(24)}-c1`, `${'0'.repeat(24)}-c1`];
+    for (const [index, jobRef] of refs.entries()) {
+      const handler = handlerFor(fx, argv, { metaWaitMs: 400 });
+      expect(resultOf(await handler.handle(startArgs(fx, { jobRef, runId: `run-${index}` })))).toMatchObject({ state: 'RUNNING' });
+      await until(() => existsSync(path.join(fx.stateDir, jobRef, 'tmpval')));
+    }
+    const values = refs.map((ref) => readFileSync(path.join(fx.stateDir, ref, 'tmpval'), 'utf8'));
+    expect(values[0]).toBe(path.join(fx.stateDir, refs[0]!, 'tmp'));
+    expect(values[1]).toBe(path.join(fx.stateDir, refs[1]!, 'tmp'));
+    expect(values[0]).not.toBe(values[1]);
   });
 
   it('the gate child receives an allow-listed environment without hostd secret-looking variables', async () => {
@@ -293,7 +597,7 @@ describe('gate.start handler', () => {
     const polled = resultOf(await createGatePollHandler({ config: loaded(fx, EXIT_ARGV) }).handle({ jobRef: JOB_REF }));
     expect(polled).toMatchObject({ state: 'FINISHED', code: 3, mac });
 
-    for (const name of readdirSync(jobDir)) {
+    for (const name of readdirSync(jobDir).filter((entry) => entry !== 'tmp')) {
       expect(readFileSync(path.join(jobDir, name), 'utf8')).not.toContain(FLEET_TEST_CANARY_A);
     }
   });
@@ -539,7 +843,7 @@ describe('gate.start handler', () => {
     expect(readFileSync(`/proc/${supervisor}/cmdline`, 'utf8')).not.toContain(FLEET_TEST_CANARY_A);
     expect(readFileSync(`/proc/${supervisor}/environ`, 'utf8')).not.toContain(FLEET_TEST_CANARY_A);
     await until(() => existsSync(path.join(jobDir, 'exit')));
-    for (const name of readdirSync(jobDir)) {
+    for (const name of readdirSync(jobDir).filter((entry) => entry !== 'tmp')) {
       expect(readFileSync(path.join(jobDir, name), 'utf8')).not.toContain(FLEET_TEST_CANARY_A);
     }
   });
