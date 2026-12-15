@@ -23,6 +23,8 @@ import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal
 import {
   isLaneRunReviewUnreachableDetail,
   LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS,
+  laneRunFreshReviewFact,
+  laneRunReviewKeyFailed,
   laneRunReviewFact,
   laneRunReviewIntentIgnored,
   laneRunReviewSeatAvailability,
@@ -32,7 +34,7 @@ import { buildLaneRunStepKey, head12Of, parseLaneRunKey } from '../../../domain/
 import type { ParsedLaneRunKey } from '../../../domain/lane-run-keys.js';
 import { decideConductorReviewOutcome, reviewTransportBusyBackoffMs } from '../../../domain/lane-run-decider.js';
 import type { LaneRunRecord, LaneRunReviewRetryStep } from '../../../domain/lane-run-records.js';
-import type { LaneRunDecision, LaneRunReviewFact, LaneRunSeatFact } from '../../../domain/lane-run-decider.js';
+import type { LaneRunDecision, LaneRunFacts, LaneRunReviewFact, LaneRunSeatFact } from '../../../domain/lane-run-decider.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { AbortWorktreeRunResult, WorktreeRunState } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { RunnerForAttemptResult } from '../../../application/ports/out/RunnerForAttemptPort.out-port.js';
@@ -61,6 +63,8 @@ export interface ReviewFacts {
   readonly briefCheck: LaneRunReviewFact;
   readonly codeReview: LaneRunReviewFact;
   readonly preMergeReview: LaneRunReviewFact;
+  /** CB30: in `collecting` only, the fresh-review fact of the head; absent elsewhere. */
+  readonly freshReview?: LaneRunFacts['freshReview'];
 }
 
 /**
@@ -127,9 +131,12 @@ export function reviewFactsOf(
   const briefCheck = withSeatUsage(laneRunReviewFact(entries, record.runId, 'brief-check', head12), entries, record.runId, 'brief-check', head12);
   const codeReview = withSeatUsage(laneRunReviewFact(entries, record.runId, 'code-review', head12), entries, record.runId, 'code-review', head12);
   const preMergeReview = laneRunReviewFact(entries, record.runId, 'pre-merge', head12);
+  const freshReview = state === 'collecting' ? laneRunFreshReviewFact(entries, record.runId, head12) : null;
   const reviewSeat: LaneRunSeatFact =
     state === 'brief-check' || state === 'code-review'
       ? reviewSeatOf(ctx, record, state, entries, attemptRecords, head12)
+      : freshReview !== null
+        ? reviewSeatOf(ctx, record, freshReview.kind, entries, attemptRecords, head12)
       : state === 'awaiting-premerge' || state === 'merging'
         ? reviewSeatOf(ctx, record, 'pre-merge', entries, attemptRecords, head12)
         : { ok: false };
@@ -137,7 +144,10 @@ export function reviewFactsOf(
     state === 'accepting'
       ? secondReviewSeatOf(ctx, record, entries, attemptRecords, head12)
       : { ok: false };
-  return { reviewSeat, secondReviewSeat, briefCheck, codeReview, preMergeReview };
+  return {
+    reviewSeat, secondReviewSeat, briefCheck, codeReview, preMergeReview,
+    ...(freshReview === null ? {} : { freshReview }),
+  };
 }
 
 /**
@@ -821,9 +831,12 @@ export async function performReview(
     const existingIntent = entries.find(
       (entry) => entry.kind === 'intent' && entry.key === decision.key,
     );
+    // CB30: a key whose review already ended `review-failed` is spent (the escalation round repeats
+    // the failed review's round), so a fresh review opens the next free retry key.
     if (
       existingIntent !== undefined &&
-      laneRunReviewIntentIgnored(entries, record.runId, decision.key, existingIntent.recordedAtIso)
+      (laneRunReviewKeyFailed(entries, decision.key) ||
+        laneRunReviewIntentIgnored(entries, record.runId, decision.key, existingIntent.recordedAtIso))
     ) {
       const parsed = parseLaneRunKey(decision.key);
       if (parsed === null || parsed.kind !== 'step') {

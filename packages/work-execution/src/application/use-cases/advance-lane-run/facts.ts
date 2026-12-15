@@ -344,6 +344,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     worktreePhantom: worktreePhantomOf(ctx, request),
     briefCheck: review.briefCheck,
     codeReview: review.codeReview,
+    ...(review.freshReview === undefined ? {} : { freshReview: review.freshReview }),
     preMergeReview: review.preMergeReview,
     preMergeReviewWired:
       ctx.deps.sameModelFamily !== undefined &&
@@ -487,6 +488,7 @@ export function refreshGatheredJournalFacts(
       fixRoundGateDriven: laneRunFixRoundGateDriven(entries, record.runId),
       briefCheck: review.briefCheck,
       codeReview: review.codeReview,
+      ...(review.freshReview === undefined ? {} : { freshReview: review.freshReview }),
       preMergeReview: review.preMergeReview,
       premergePost: laneRunPremergePost(
         entries,

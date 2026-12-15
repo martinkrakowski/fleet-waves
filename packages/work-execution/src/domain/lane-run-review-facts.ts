@@ -571,3 +571,102 @@ export function laneRunReviewSeatUsage(
   exhausted.sort((a, b) => a - b);
   return Object.freeze({ latestSeatIntents, exhaustedSeatIndexes: Object.freeze(exhausted) });
 }
+
+type FreshReviewStep = 'brief-check' | 'code-review';
+
+interface CountedReview {
+  readonly index: number;
+  readonly step: FreshReviewStep;
+  readonly failed: boolean;
+}
+
+/** The counted brief-check / code-review intents of `runId` at `head12`, in journal order. */
+function countedReviewsAt(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  head12: string,
+): CountedReview[] {
+  const boundary = latestReviewRetryBoundaryOf(entries, runId);
+  const counted: CountedReview[] = [];
+  for (const [index, entry] of entries.entries()) {
+    if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed === null || parsed.kind !== 'step' || parsed.runId !== runId || parsed.head12 !== head12) {
+      continue;
+    }
+    if ((parsed.step !== 'brief-check' && parsed.step !== 'code-review') || predatesBoundary(boundary, index, entry.recordedAtIso)) {
+      continue;
+    }
+    const finalReason = finalReasonCodeOf(entries, entry.key);
+    if (finalReason === 'review-superseded' || finalReason === 'seat-busy') {
+      continue;
+    }
+    counted.push({ index, step: parsed.step, failed: finalReason === 'review-failed' });
+  }
+  return counted;
+}
+
+/** Whether the run entered `fixing` (a conduct entry) after journal position `index`. */
+function fixingConductAfter(entries: readonly LaneRunJournalEntryRecord[], runId: string, index: number): boolean {
+  return entries.some(
+    (entry, position) =>
+      position > index && entry.kind === 'conduct' && entry.runId === runId && entry.state === 'fixing',
+  );
+}
+
+/**
+ * CB30: the fresh-review fact of a head whose last review failed. `kind` is the
+ * review kind of the latest failed intent at `head12`; `failedCount` how many
+ * counted intents of that kind ended `review-failed` there (1 = only the
+ * original finding). A review of that kind requested after the latest failure
+ * is the head's one fresh review: `issued` while the run has not entered
+ * `fixing` since (the review is the current round's), `used` once it has, so
+ * the allowance is spent for the head's whole life. `null` when no kind has a
+ * failed intent at the head. Pure over the journal; bad input reads `null`.
+ */
+export function laneRunFreshReviewFact(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  head12: string | null,
+): {
+  readonly kind: FreshReviewStep;
+  readonly failedCount: number;
+  readonly issued: boolean;
+  readonly used: boolean;
+} | null {
+  if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId) || head12 === null) {
+    return null;
+  }
+  const counted = countedReviewsAt(entries, runId, head12);
+  const lastFailed = counted.map((item) => item.failed).lastIndexOf(true);
+  if (lastFailed < 0) {
+    return null;
+  }
+  const kind = counted[lastFailed]!.step;
+  const failedCount = counted.filter((item) => item.step === kind && item.failed).length;
+  // A fresh review is any intent, wherever it sits and whatever its own receipt, that follows an
+  // earlier failed intent of its own kind. Scanning every intent keeps a fresh review that itself
+  // failed (and so is the latest failure) from reading as absent.
+  const fresh = counted.filter((item, position) =>
+    counted.slice(0, position).some((earlier) => earlier.step === item.step && earlier.failed),
+  );
+  const freshOfKind = fresh.filter((item) => item.step === kind);
+  const latestFresh = freshOfKind[freshOfKind.length - 1];
+  const issued = latestFresh !== undefined && !fixingConductAfter(entries, runId, latestFresh.index);
+  // The allowance is per head across both kinds: a fresh review of the other kind, or one the run
+  // has since left through `fixing`, spends it.
+  const used = fresh.some((item) => item.step !== kind || fixingConductAfter(entries, runId, item.index));
+  return Object.freeze({ kind, failedCount, issued, used });
+}
+
+/**
+ * CB30: whether a review key's intent already ended `review-failed`. Such a key
+ * is spent: a fresh review of the same head at the same round and seat (the
+ * escalation round repeats the failed review's round) must take the next free
+ * retry key instead of reusing it. Pure; never throws.
+ */
+export function laneRunReviewKeyFailed(entries: readonly LaneRunJournalEntryRecord[], key: string): boolean {
+  return finalReasonCodeOf(entries, key) === 'review-failed';
+}
