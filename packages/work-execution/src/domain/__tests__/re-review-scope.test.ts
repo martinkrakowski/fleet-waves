@@ -5,6 +5,7 @@ import { partitionReReview, resolvedPriorIdsOf } from '../re-review-scope.js';
 
 type Sev = 'blocker' | 'major' | 'minor' | 'nit';
 const f = (severity: Sev, summary: string, filePath: string | null) => ({ severity, summary, filePath });
+const TRACKED = ['src/a.ts', 'src/fix.ts', 'src/other.ts', 'src/x.ts', 'src/untouched.ts'];
 const PRIOR = [{ findingId: 'p-1', filePath: 'src/a.ts' }];
 
 describe('resolvedPriorIdsOf', () => {
@@ -15,7 +16,7 @@ describe('resolvedPriorIdsOf', () => {
 });
 
 describe('partitionReReview', () => {
-  const base = { prior: PRIOR, fixFiles: ['src/fix.ts'] };
+  const base = { prior: PRIOR, fixFiles: ['src/fix.ts'], trackedPaths: TRACKED };
 
   it('an omitted prior id is unresolved', () => {
     expect(partitionReReview({ ...base, findings: [] }).unresolvedPriorIds).toEqual(['p-1']);
@@ -58,11 +59,12 @@ describe('partitionReReview path spellings', () => {
       findings: [f('major', 'x', path)],
       prior: PRIOR,
       fixFiles: ['src/x.ts'],
+      trackedPaths: TRACKED,
       worktreePath: '/wt',
     });
 
-  it.each(['`src/x.ts`', '/wt/src/x.ts', 'src/x.ts:2', 'src/x.ts#L2', './src/x.ts', 'src/x.ts', '/other/src/x.ts', '..//x', ''])(
-    'treats %s as in scope of the fix-diff file (blocking)',
+  it.each(['`src/x.ts`', '/wt/src/x.ts', 'src/x.ts:2', 'src/x.ts#L2', './src/x.ts', 'src/x.ts', '/other/src/x.ts', '..//x', '', 'b/src/x.ts', 'a/src/other.ts', 'Src/other.ts', 'src/other.ts (line 2)', 'src/other.ts#L3', '`src/other.ts:4`', 'see the parser', 'src/not-tracked.ts'])(
+    'an unrecognised, untracked or mismatched spelling %s stays in scope (blocking)',
     (path) => {
       const result = run(path);
       expect(result.blocking).toHaveLength(1);
@@ -72,5 +74,27 @@ describe('partitionReReview path spellings', () => {
 
   it('a clean path outside every file is still a follow-up', () => {
     expect(run('src/untouched.ts').followUps).toHaveLength(1);
+  });
+});
+
+describe('partitionReReview tracked-file requirement', () => {
+  it('an unreadable tracked list makes every finding block', () => {
+    const result = partitionReReview({
+      findings: [f('major', 'x', 'src/untouched.ts')],
+      prior: PRIOR,
+      fixFiles: [],
+      trackedPaths: null,
+    });
+    expect(result.blocking).toHaveLength(1);
+  });
+  it('a tracked file that is neither prior nor fix-diff is the only follow-up', () => {
+    const result = partitionReReview({
+      findings: [f('major', 'x', 'src/untouched.ts'), f('major', 'y', 'src/a.ts')],
+      prior: PRIOR,
+      fixFiles: [],
+      trackedPaths: TRACKED,
+    });
+    expect(result.followUps.map((finding) => finding.filePath)).toEqual(['src/untouched.ts']);
+    expect(result.blocking.map((finding) => finding.filePath)).toEqual(['src/a.ts']);
   });
 });

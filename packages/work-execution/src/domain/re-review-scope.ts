@@ -72,6 +72,11 @@ export function partitionReReview<T extends ReReviewScopedFinding>(input: {
   readonly fixFiles: readonly string[];
   /** Strips this prefix from an absolute finding path. */
   readonly worktreePath?: string | null;
+  /**
+   * The exact tracked file paths at the reviewed head. A finding is a follow-up
+   * only when its path is one of them; null (unreadable) makes every finding block.
+   */
+  readonly trackedPaths: readonly string[] | null;
 }): ReReviewPartition<T> {
   const worktreePath = input.worktreePath ?? null;
   const resolved = resolvedPriorIdsOf(input.findings);
@@ -83,6 +88,7 @@ export function partitionReReview<T extends ReReviewScopedFinding>(input: {
       protectedFiles.add(refPath);
     }
   }
+  const tracked = input.trackedPaths === null ? null : new Set(input.trackedPaths);
   const blocking: T[] = [];
   const followUps: T[] = [];
   for (const finding of input.findings) {
@@ -91,7 +97,7 @@ export function partitionReReview<T extends ReReviewScopedFinding>(input: {
     }
     const file = typeof finding.filePath === 'string' ? findingPathOf(finding.filePath, worktreePath) : null;
     // An unrecognised spelling yields null: in scope, so it blocks.
-    if (finding.severity === 'major' && file !== null && !protectedFiles.has(file)) {
+    if (finding.severity === 'major' && file !== null && tracked !== null && tracked.has(file) && !protectedFiles.has(file)) {
       followUps.push(finding);
     } else {
       blocking.push(finding);

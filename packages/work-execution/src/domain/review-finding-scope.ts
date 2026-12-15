@@ -83,11 +83,16 @@ export function partitionFindingsByScope<T extends ScopedFinding>(
   findings: readonly T[],
   changedPaths: readonly string[] | null,
   worktreePath: string | null = null,
+  trackedPaths?: readonly string[] | null,
 ): { readonly inScope: readonly T[]; readonly outOfScope: readonly T[] } {
   if (changedPaths === null) {
     return { inScope: [...findings], outOfScope: [] };
   }
+  if (trackedPaths === null) {
+    return { inScope: [...findings], outOfScope: [] };
+  }
   const changed = new Set(changedPaths);
+  const tracked = trackedPaths === undefined ? null : new Set(trackedPaths);
   const inScope: T[] = [];
   const outOfScope: T[] = [];
   for (const finding of findings) {
@@ -96,7 +101,13 @@ export function partitionFindingsByScope<T extends ScopedFinding>(
       continue;
     }
     const normalised = normaliseFindingPath(finding.filePath, worktreePath);
-    if (changed.has(normalised) || isUnrecognisedPath(normalised)) {
+    // Structural: out of scope only when the path is an exact tracked file (when the set is given).
+    if (
+      changed.has(normalised) ||
+      isUnrecognisedPath(normalised) ||
+      normalised.includes('#') ||
+      (tracked !== null && !tracked.has(normalised))
+    ) {
       inScope.push(finding);
     } else {
       outOfScope.push(finding);
