@@ -277,6 +277,13 @@ const LANE_RUN_BRANCH_PATTERN = /^fleet\/run-[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
 export const LANE_RUN_PREPARE_BRANCH_PATTERN = /^fleet\/run-[0-7][0-9A-HJKMNP-TV-Z]{25}(?:-c[1-2])?$/;
 
 /**
+ * KW3': candidate-only branch pattern for fan-out cleanup. Unlike the prepare
+ * pattern above it never matches the primary `fleet/<runId>` branch, so a
+ * primary run worktree can never be force-removed as a fan-out candidate.
+ */
+const LANE_RUN_CANDIDATE_BRANCH_PATTERN = /^fleet\/run-[0-7][0-9A-HJKMNP-TV-Z]{25}-c[1-2]$/;
+
+/**
  * KW3': the fan-out cleanup requests are bounded hostile input: at most 16
  * own keys and 4096-character strings, snapshotted once with a proxy
  * detector before any validation or command.
@@ -2961,9 +2968,11 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
 
-    // 3. Validate expectedBranch against the prepare pattern (the pattern
-    //    itself bounds the branch at well under 256 characters).
-    if (typeof expectedBranch !== 'string' || !LANE_RUN_PREPARE_BRANCH_PATTERN.test(expectedBranch)) {
+    // 3. Validate expectedBranch against the candidate-only pattern: the
+    //    primary `fleet/<runId>` branch is never a candidate, so a caller
+    //    cannot point this removal at a primary run worktree. (The pattern
+    //    itself bounds the branch at well under 256 characters.)
+    if (typeof expectedBranch !== 'string' || !LANE_RUN_CANDIDATE_BRANCH_PATTERN.test(expectedBranch)) {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
 

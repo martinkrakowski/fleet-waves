@@ -296,6 +296,7 @@ describe('FANOUT-6: workspace fan-out cleanup', () => {
         makeRequest({ worktreePath: `${CLONE}/wt` }),
         makeRequest({ clonePath: `/${'a'.repeat(4097)}` }),
         makeRequest({ expectedBranch: `fleet/${RUN_ID}-c3` }),
+        makeRequest({ expectedBranch: `fleet/${RUN_ID}` }),
       ];
       for (const request of hostileRequests) {
         const result = await hostileAdapter.removeFanOutCandidateWorktree(request as RemoveFanOutCandidateWorktreeRequest);
