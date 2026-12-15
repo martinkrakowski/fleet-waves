@@ -767,15 +767,18 @@ const REVIEW_FAIL_TEXT =
  * and needs an explicit `[resolved] <id>` verdict for each; a PASS that omits them is unknown.
  * The fake reviewer answers every listed id as resolved, citing the listed file.
  */
-function reviewPassTextFor(args: readonly string[]): string {
-  const listed = [...args.join('\n').matchAll(/^- id (\S+) \((?:blocker|major)\) at (\S+?)(?::\d+)?: /gm)];
+export function reviewPassTextFor(args: readonly string[]): string {
+  // `where` is `no file`, `<path>` or `<path>:<line>`; a path may contain spaces.
+  const listed = [
+    ...args.join('\n').matchAll(/^- id (\S+) \((?:blocker|major)\) at (no file|.+?)(?::(\d+))?: /gm),
+  ];
   if (listed.length === 0) {
     return REVIEW_PASS_TEXT;
   }
   const findings = listed.map((match) => ({
     severity: 'nit',
-    file: match[2],
-    line: 1,
+    // A path-less prior is answered by a path-less verdict.
+    ...(match[2] === 'no file' ? {} : { file: match[2], line: 1 }),
     summary: '[resolved] ' + match[1],
   }));
   return '```json\n' + JSON.stringify({ verdict: 'PASS', findings }) + '\n```';
