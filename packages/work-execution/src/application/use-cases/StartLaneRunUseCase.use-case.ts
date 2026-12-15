@@ -801,6 +801,10 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       recordedHost,
     );
     if (attemptSave !== null) {
+      // A saved attempt that differs leaves nothing to dispatch: the slot taken for it is released.
+      if (attemptSave.outcome === 'incomplete' && attemptSave.reason === 'attempt-differs') {
+        await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
+      }
       return attemptSave;
     }
 
@@ -1099,6 +1103,13 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     seatTool: 'opencode' | 'agy',
     projectScope: ProjectHostScope,
   ): Promise<{ readonly ok: true; readonly host: StartReservedHost } | { readonly ok: false; readonly result: StartLaneRunResult }> {
+    // A saved first attempt is bound to its host's worktree: before ANY reserve, on every retry,
+    // a saved attempt whose host is not eligible refuses without reserving.
+    const savedHost = await this.savedAttemptHost(request);
+    const savedRefusal = await this.refuseIfSavedHostIneligible(request, savedHost, projectScope);
+    if (savedRefusal !== null) {
+      return { ok: false, result: savedRefusal };
+    }
     const refreshed = await this.refreshHeld(request);
     if (!refreshed.ok) {
       return refreshed;
@@ -1121,6 +1132,10 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     // KF-8: a blank alias is no alias, and an ssh reservation without an alias, or an opencode
     // host without a port, can never be confirmed against the installation (H9b2): released.
     const host = chosen.host;
+    if (savedHost !== null && host.hostName !== savedHost) {
+      // An eligible saved host is the only host the attempt can run on: a reserve elsewhere is released.
+      return { ok: false, result: await this.releaseAsDiffers(request) };
+    }
     const sshAlias = host.sshAlias?.trim() || null;
     if ((host.transport === 'ssh' && sshAlias === null) || (host.hostKind === 'opencode' && host.port === null)) {
       return { ok: false, result: await this.releaseAsIncomplete(request) };
@@ -1154,6 +1169,12 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         port: held.port ?? null,
       },
     };
+  }
+
+  /** Releases the attempt's reservation and reports `incomplete attempt attempt-differs`. */
+  private async releaseAsDiffers(request: StartLaneRunRequest): Promise<StartLaneRunResult> {
+    await this.deps!.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
+    return await this.recordIncomplete(request, 'attempt', 'attempt-differs');
   }
 
   /** Releases the attempt's reservation and reports `incomplete reserve` (the retry starts clean). */
@@ -1255,6 +1276,32 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         port: reserved.port,
       },
     };
+  }
+
+  /** The host a saved first attempt for this start is bound to, or null when none or none recorded. */
+  private async savedAttemptHost(request: StartLaneRunRequest): Promise<string | null> {
+    const saved = await this.deps!.attemptRepo.findAttemptById(request.attemptId);
+    const hostName = saved?.runner?.hostName;
+    return typeof hostName === 'string' && hostName.trim() !== '' ? hostName : null;
+  }
+
+  /** CB33: a saved attempt on an ineligible host refuses `no-project-host`, releasing any held slot, reserving none. */
+  private async refuseIfSavedHostIneligible(
+    request: StartLaneRunRequest,
+    savedHost: string | null,
+    projectScope: ProjectHostScope,
+  ): Promise<StartLaneRunResult | null> {
+    if (savedHost === null) {
+      return null;
+    }
+    const serves = this.deps!.capacity.hostServesProject(savedHost, projectScope);
+    if (serves.serves) {
+      return null;
+    }
+    if ((await this.heldReservationFor(request.attemptId)) !== null) {
+      await this.deps!.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
+    }
+    return { outcome: 'refused', reason: 'no-project-host', detail: serves.detail };
   }
 
   /**

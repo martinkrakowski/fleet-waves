@@ -917,6 +917,53 @@ describe('StartLaneRunUseCase', () => {
     });
   });
 
+  const savedAttemptOn = (hostName: string, worktreePath: string) =>
+    ({
+      id: ATTEMPT_ID,
+      workOrderId: 'wo-example-1',
+      kind: 'initial',
+      fixNumber: 0,
+      priorAttemptId: null,
+      worktreePath,
+      baseCommit: COMMIT,
+      state: 'intent-recorded',
+      outcome: null,
+      briefDigest: DIGEST,
+      briefPackagePath: worktreePath + '/.lane/brief.md',
+      sessionId: null,
+      completionReceipt: null,
+      artifacts: null,
+      seatPlan: SEAT_PLAN,
+      seatSelection: { role: 'first-pass', seatIndex: 0, seatId: 'fp-1', model: 'model-example-1', tool: 'opencode', variant: null, agent: null },
+      reviewerSeat: null,
+      runner: { kind: 'opencode', hostName, host: null, remotePort: 41009, agent: null, model: null, variant: null },
+      createdAtIso: NOW,
+      updatedAtIso: NOW,
+    }) as AttemptRecord;
+
+  it('CB33 test 8: three consecutive retries against a saved attempt on a drained host refuse, hold nothing and prepare no worktree', async () => {
+    const harness = makeHarness();
+    await harness.attemptRepoStore.saveAttempt(savedAttemptOn('host-drained', '/tmp/fleet-example/drained/worktree'));
+    harness.setHostServesAnswer({ serves: false, detail: 'drained' });
+    for (let retry = 0; retry < 3; retry += 1) {
+      const result = await harness.useCase.startLaneRun(requestFixture({ nowIso: LATER }));
+      expect(result).toEqual({ outcome: 'refused', reason: 'no-project-host', detail: 'drained' });
+      expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
+    }
+    expect(harness.capacityCalls).toHaveLength(0);
+    expect(harness.worktreeCalls).toHaveLength(0);
+    expect(harness.briefCalls).toHaveLength(0);
+  });
+
+  it('CB33 test 9: a saved attempt that cannot be re-saved (attempt-differs) releases the slot just taken', async () => {
+    const harness = makeHarness();
+    await harness.attemptRepoStore.saveAttempt(savedAttemptOn(HOST_NAME, '/tmp/fleet-example/other/worktree'));
+    const result = await harness.useCase.startLaneRun(requestFixture({ nowIso: LATER }));
+    expect(result).toMatchObject({ outcome: 'incomplete', step: 'attempt', reason: 'attempt-differs' });
+    expect(harness.capacityCalls).toHaveLength(1);
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
+  });
+
   it('CB33 test 6: the held slot is passed to the host check so a reduced lane budget can be detected', async () => {
     const harness = makeHarness();
     await saveStaleHeldReservation(harness);
