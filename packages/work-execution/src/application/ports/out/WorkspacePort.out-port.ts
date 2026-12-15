@@ -99,7 +99,10 @@ export interface PrepareLaneWorktreeRequest {
   readonly clonePath: string;
   /** The reservation's worktree path (absolute, normalised, outside the clone). */
   readonly worktreePath: string;
-  /** 'fleet/' + runId. */
+  /**
+   * 'fleet/' + runId, or the sibling form 'fleet/' + runId + '-c1' or '-c2'
+   * for a best-of-N candidate. Removal documents its own branch form.
+   */
   readonly branch: string;
   /** 40 lowercase hex: the work order's base. */
   readonly baseCommit: string;

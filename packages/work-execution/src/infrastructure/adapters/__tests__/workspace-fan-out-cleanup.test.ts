@@ -58,6 +58,9 @@ function fakeExecutor(
         const joined = argv.join(' ');
         const marker = [...queues.keys()].find((key) => joined.includes(key));
         if (marker === undefined) {
+          if (joined.includes('pwd -P')) {
+            return { signal: null, stdout: `${argv[argv.length - 1]}\n`, stderr: '', exitCode: 0 };
+          }
           return { signal: null, stdout: '', stderr: '', exitCode: 2 };
         }
         const queue = queues.get(marker) ?? [];
@@ -233,6 +236,7 @@ describe('removeFanOutCandidateWorktree removes dirty uncollected sibling worktr
       'config -z': CONFIG_TRUSTED,
       'worktree list': [{ exitCode: 0, stdout: LIST_WITH_C1 }, { exitCode: 0, stdout: CLEAN_LIST }],
       'worktree remove': { exitCode: 0 },
+      'test -e': { exitCode: 1 },
     });
     const adapter = makeAdapter(executor);
     const result = await adapter.removeFanOutCandidateWorktree(makeRemoveFanOutRequest());
@@ -408,6 +412,73 @@ describe('removeFanOutCandidateWorktree refuses locked, branch-mismatch, escapin
 });
 
 // --- Test: deleteSiblingBranch deletes fleet/<runId>-c<k> and returns already-deleted when absent ---
+
+describe('removeFanOutCandidateWorktree never rejects and never reports an unverified removal', () => {
+  it('answers unknown when the worktree list rejects', async () => {
+    const { executor: base } = fakeExecutor({ 'config -z': CONFIG_TRUSTED });
+    const executor: CommandExecutorPort = {
+      run: async (argv, options) => {
+        if (argv.join(' ').includes('worktree list')) {
+          throw new Error('ssh dropped');
+        }
+        return base.run(argv, options);
+      },
+    };
+    const result = await makeAdapter(executor).removeFanOutCandidateWorktree(makeRemoveFanOutRequest());
+    expect(result).toEqual({ outcome: 'unknown', reason: 'git command failed' });
+  });
+
+  it('refuses a worktree path whose physical location escapes the worktree root', async () => {
+    const { executor: base, calls } = fakeExecutor({
+      'config -z': CONFIG_TRUSTED,
+      'worktree list': { exitCode: 0, stdout: LIST_WITH_C1 },
+    });
+    const executor: CommandExecutorPort = {
+      run: async (argv, options) => {
+        if (argv.join(' ').includes('pwd -P') && argv[argv.length - 1] === WORKTREE_C1) {
+          return { signal: null, stdout: '/srv/elsewhere/wt1-c1\n', stderr: '', exitCode: 0 };
+        }
+        return base.run(argv, options);
+      },
+    };
+    const result = await makeAdapter(executor).removeFanOutCandidateWorktree(makeRemoveFanOutRequest());
+    expect(result).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(calls.some((call) => call.argv.join(' ').includes('worktree remove'))).toBe(false);
+  });
+
+  it('reports partial directory-present when the directory survives removal', async () => {
+    const { executor } = fakeExecutor({
+      'config -z': CONFIG_TRUSTED,
+      'worktree list': [{ exitCode: 0, stdout: LIST_WITH_C1 }, { exitCode: 0, stdout: CLEAN_LIST }],
+      'worktree remove': { exitCode: 0 },
+      'test -e': { exitCode: 0 },
+    });
+    const result = await makeAdapter(executor).removeFanOutCandidateWorktree(makeRemoveFanOutRequest());
+    expect(result).toEqual({ outcome: 'partial', detail: 'directory-present' });
+  });
+
+  it('reports partial admin-entry-present when git still lists the worktree', async () => {
+    const { executor } = fakeExecutor({
+      'config -z': CONFIG_TRUSTED,
+      'worktree list': [{ exitCode: 0, stdout: LIST_WITH_C1 }, { exitCode: 0, stdout: LIST_WITH_C1 }],
+      'worktree remove': { exitCode: 0 },
+      'test -e': { exitCode: 1 },
+    });
+    const result = await makeAdapter(executor).removeFanOutCandidateWorktree(makeRemoveFanOutRequest());
+    expect(result).toEqual({ outcome: 'partial', detail: 'admin-entry-present' });
+  });
+
+  it('answers unknown when the post-removal list is unreadable', async () => {
+    const { executor } = fakeExecutor({
+      'config -z': CONFIG_TRUSTED,
+      'worktree list': [{ exitCode: 0, stdout: LIST_WITH_C1 }, { exitCode: 2 }],
+      'worktree remove': { exitCode: 0 },
+      'test -e': { exitCode: 1 },
+    });
+    const result = await makeAdapter(executor).removeFanOutCandidateWorktree(makeRemoveFanOutRequest());
+    expect(result).toEqual({ outcome: 'unknown', reason: 'post-removal check unreadable' });
+  });
+});
 
 describe('deleteSiblingBranch deletes fleet/<runId>-c<k> and returns already-deleted when absent', () => {
   it('deletes a sibling branch with git branch -D -- and confirms the re-probe', async () => {

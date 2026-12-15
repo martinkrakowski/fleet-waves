@@ -2873,7 +2873,7 @@ export class WorkspaceAdapter implements WorkspacePort {
   /**
    * SN1: remove one candidate worktree from a best-of-N run, even when it is
    * dirty or uncollected. Never deletes the checked-out branch. Runs on the
-   * recorded host's executor.
+   * recorded host's executor; nothing runs without a named recorded host.
    */
   async removeFanOutCandidateWorktree(
     rawRequest: unknown,
@@ -2889,20 +2889,22 @@ export class WorkspaceAdapter implements WorkspacePort {
     }
     const snapRecord = snap.value as Record<string, unknown>;
 
-    // 2. Validate recorded host name.
+    // 2. A missing recorded host name runs nothing and never falls back.
     const recordedHost = snapRecord['recordedHost'];
-    if (typeof recordedHost !== 'object' || recordedHost === null) {
+    if (
+      typeof recordedHost !== 'object' ||
+      recordedHost === null ||
+      !runnerHasHostName(recordedHost as AttemptRunnerRecord)
+    ) {
       return { outcome: 'unknown', reason: 'no executor for the recorded host' };
     }
 
-    // 3. Destructure fields with type narrowing.
+    // 3. Validate paths are absolute and normalised; worktreePath must be under worktreeRoot;
+    //    all paths must be outside the clone.
     const clonePath = snapRecord['clonePath'];
     const worktreeRoot = snapRecord['worktreeRoot'];
     const worktreePath = snapRecord['worktreePath'];
     const expectedBranch = snapRecord['expectedBranch'];
-
-    // 4. Validate paths are absolute and normalised; worktreePath must be under worktreeRoot;
-    //    all paths must be outside the clone.
     if (
       typeof clonePath !== 'string' ||
       !isAbsoluteNormalisedPath(clonePath) ||
@@ -2911,35 +2913,51 @@ export class WorkspaceAdapter implements WorkspacePort {
       typeof worktreePath !== 'string' ||
       !isAbsoluteNormalisedPath(worktreePath) ||
       worktreePath.startsWith(clonePath) ||
-      worktreePath.startsWith(`${clonePath}/`)
+      worktreePath.startsWith(`${clonePath}/`) ||
+      !worktreePath.startsWith(`${worktreeRoot}/`)
     ) {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
-    if (!worktreePath.startsWith(worktreeRoot + '/')) {
+
+    // 4. Validate expectedBranch matches the prepare-allowed pattern.
+    if (typeof expectedBranch !== 'string' || expectedBranch.length > 256) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    if (!LANE_RUN_PREPARE_BRANCH_PATTERN.test(expectedBranch)) {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
 
-    // 5. Validate expectedBranch matches the prepare-allowed pattern.
-    if (typeof expectedBranch !== 'string' || expectedBranch.length === 0 || expectedBranch.length > 256) {
-      return { outcome: 'refused', reason: 'invalid-request' };
-    }
-    const prepareBranchPattern = /^fleet\/run-[0-7][0-9A-HJKMNP-TV-Z]{25}(?:-c[1-2])?$/;
-    if (!prepareBranchPattern.test(expectedBranch)) {
-      return { outcome: 'refused', reason: 'invalid-request' };
-    }
-
-    // 6. Resolve the executor for the recorded host.
+    // 5. Resolve the executor for the recorded host.
     const executor = this.recordedHostExecutor(recordedHost as AttemptRunnerRecord);
     if (executor === null) {
       return { outcome: 'unknown', reason: 'no executor for the recorded host' };
     }
 
-    // 7. Check clone configuration is trusted.
-    const configCheck = await checkCloneConfigTrusted(
-      executor,
-      clonePath,
-      GIT_TIMEOUT_MS,
-    );
+    // 6. Any executor rejection or unreadable answer is `unknown`, never an escape.
+    try {
+      return await this.removeFanOutCandidateOnExecutor(
+        { clonePath, worktreeRoot, worktreePath, expectedBranch },
+        executor,
+      );
+    } catch {
+      return { outcome: 'unknown', reason: 'worktree removal did not complete' };
+    }
+  }
+
+  /** Steps 6–11 of `removeFanOutCandidateWorktree` on a resolved executor. */
+  private async removeFanOutCandidateOnExecutor(
+    target: {
+      readonly clonePath: string;
+      readonly worktreeRoot: string;
+      readonly worktreePath: string;
+      readonly expectedBranch: string;
+    },
+    executor: CommandExecutorPort,
+  ): Promise<RemoveFanOutCandidateWorktreeResult> {
+    const { clonePath, worktreeRoot, worktreePath, expectedBranch } = target;
+
+    // 6a. Clone configuration must be trusted before any worktree command.
+    const configCheck = await checkCloneConfigTrusted(executor, clonePath, GIT_TIMEOUT_MS);
     if (configCheck.outcome === 'refused') {
       return { outcome: 'refused', reason: 'git-refused' };
     }
@@ -2947,11 +2965,8 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'unknown', reason: 'clone configuration unreadable' };
     }
 
-    // 7. List worktrees and verify the target path is listed.
-    const listRun = await executor.run(
-      pinnedLocalGitArgv(clonePath, ['worktree', 'list', '--porcelain']),
-      { timeoutMs: GIT_TIMEOUT_MS },
-    );
+    // 7. List worktrees through the bounded read; an unlisted path is gone or refused.
+    const listRun = await runRemovalGitRead(executor, clonePath, ['worktree', 'list', '--porcelain']);
     if (listRun.exitCode === null || listRun.error !== undefined) {
       return { outcome: 'unknown', reason: 'git command failed' };
     }
@@ -2962,66 +2977,68 @@ export class WorkspaceAdapter implements WorkspacePort {
     if (listed === null) {
       return { outcome: 'unknown', reason: 'could not read worktree list' };
     }
-
     const entry = listedWorktreeAt(listed, worktreePath);
     if (entry === null) {
-      // The path is not listed as a worktree of this clone.
-      const pathExists = await this.pathExists(worktreePath, worktreePath, executor);
-      if (pathExists) {
-        return { outcome: 'refused', reason: 'not-a-worktree' };
-      }
-      return { outcome: 'already-removed' };
+      const pathPresent = await this.pathExists(worktreePath, worktreePath, executor);
+      return pathPresent
+        ? { outcome: 'refused', reason: 'not-a-worktree' }
+        : { outcome: 'already-removed' };
     }
 
-    // 7. Verify branch match, detachment and lock status.
+    // 8. Physical containment: a symlinked spelling must not escape the
+    //    worktree root or reach into the clone.
+    const physicalRoot = await resolvePhysicalPath(executor, worktreeRoot, GIT_TIMEOUT_MS);
+    const physicalPath = await resolvePhysicalPath(executor, worktreePath, GIT_TIMEOUT_MS);
+    const physicalClone = await resolvePhysicalPath(executor, clonePath, GIT_TIMEOUT_MS);
+    if (physicalRoot === null || physicalPath === null || physicalClone === null) {
+      return { outcome: 'unknown', reason: 'physical path could not be resolved' };
+    }
+    if (
+      !physicalPath.startsWith(`${physicalRoot}/`) ||
+      physicalPath === physicalClone ||
+      physicalPath.startsWith(`${physicalClone}/`)
+    ) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+
+    // 9. The branch must match, the worktree must not be detached, and it must not be locked.
     if (entry.branch !== expectedBranch) {
       if (entry.branch === null) {
         return { outcome: 'refused', reason: 'detached' };
       }
       return { outcome: 'refused', reason: 'branch-mismatch' };
     }
-
-    // Verify the worktree is not locked
     if (entry.locked) {
       return { outcome: 'refused', reason: 'locked' };
     }
 
-    // 8. Remove the worktree using git worktree remove --force.
+    // 10. Remove the worktree. Dirty state is not checked; the branch is never deleted.
     const removeRun = await executor.run(
       pinnedLocalGitArgv(clonePath, ['worktree', 'remove', '--force', worktreePath]),
       { timeoutMs: GIT_TIMEOUT_MS },
     );
     if (removeRun.exitCode === null || removeRun.error !== undefined) {
-      return { outcome: 'unknown', reason: 'git-refused' };
+      return { outcome: 'unknown', reason: 'git command failed' };
     }
     if (removeRun.exitCode !== 0) {
       return { outcome: 'refused', reason: 'git-refused' };
     }
 
-    // 9. Verify the path no longer exists in the worktree list.
-    const postListRun = await executor.run(
-      pinnedLocalGitArgv(clonePath, ['worktree', 'list', '--porcelain']),
-      { timeoutMs: GIT_TIMEOUT_MS },
-    );
-    if (postListRun.exitCode === null || postListRun.error !== undefined) {
+    // 11. The directory and its admin entry must both be gone; an unreadable check is unknown.
+    if (await this.pathExists(worktreePath, worktreePath, executor)) {
       return { outcome: 'partial', detail: 'directory-present' };
     }
-    if (postListRun.exitCode !== 0) {
-      return { outcome: 'partial', detail: 'directory-present' };
+    const postListRun = await runRemovalGitRead(executor, clonePath, ['worktree', 'list', '--porcelain']);
+    if (postListRun.exitCode !== 0 || postListRun.error !== undefined) {
+      return { outcome: 'unknown', reason: 'post-removal check unreadable' };
     }
     const postListed = parseWorktreeList(postListRun.stdout);
     if (postListed === null) {
-      return { outcome: 'unknown', reason: 'could not read worktree list' };
+      return { outcome: 'unknown', reason: 'post-removal check unreadable' };
     }
-    const stillPresent = listedWorktreeAt(postListed, worktreePath);
-    if (stillPresent !== null) {
-      // Path still listed; return partial if directory still present on filesystem
-      const pathStillExists = await this.pathExists(worktreePath, worktreePath, executor);
-      return pathStillExists
-        ? { outcome: 'partial', detail: 'directory-present' }
-        : { outcome: 'unknown', reason: 'path present but unreadable' };
+    if (listedWorktreeAt(postListed, worktreePath) !== null) {
+      return { outcome: 'partial', detail: 'admin-entry-present' };
     }
-
     return { outcome: 'removed' };
   }
 
@@ -3070,21 +3087,18 @@ export class WorkspaceAdapter implements WorkspacePort {
     if (
       typeof recordedHost !== 'object' ||
       recordedHost === null ||
-      !runnerHasHostName(recordedHost as AttemptRunnerRecord | null | undefined)
+      !runnerHasHostName(recordedHost as AttemptRunnerRecord)
     ) {
       return { outcome: 'unknown', reason: 'no executor for the recorded host' };
     }
 
-    // 5. Validate branch strictly matches ^fleet/<runId>-c[1-2]$ and is never 'fleet/<runId>' or 'main'.
-    const expectedBranch = `fleet/${runId}`;
+    // 5. Only the two sibling forms are deletable: the primary run branch and
+    //    `main` match neither.
+    const primaryBranch = `fleet/${runId}`;
     if (
       typeof branch !== 'string' ||
-      branch !== expectedBranch + '-c1' &&
-        branch !== expectedBranch + '-c2'
+      (branch !== `${primaryBranch}-c1` && branch !== `${primaryBranch}-c2`)
     ) {
-      return { outcome: 'refused', reason: 'invalid-request' };
-    }
-    if (branch === expectedBranch || branch === 'main') {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
 
@@ -3094,12 +3108,22 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'unknown', reason: 'no executor for the recorded host' };
     }
 
-    // 7. Check clone configuration is trusted.
-    const configCheck = await checkCloneConfigTrusted(
-      executor,
-      clonePath,
-      GIT_TIMEOUT_MS,
-    );
+    // 7. Any executor rejection or unreadable answer is `unknown`, never an escape.
+    try {
+      return await this.deleteSiblingBranchOnExecutor(clonePath, branch, executor);
+    } catch {
+      return { outcome: 'unknown', reason: 'branch deletion did not complete' };
+    }
+  }
+
+  /** Steps 7–10 of `deleteSiblingBranch` on a resolved executor. */
+  private async deleteSiblingBranchOnExecutor(
+    clonePath: string,
+    branch: string,
+    executor: CommandExecutorPort,
+  ): Promise<DeleteSiblingBranchResult> {
+    // 7a. Clone configuration must be trusted before any branch command.
+    const configCheck = await checkCloneConfigTrusted(executor, clonePath, GIT_TIMEOUT_MS);
     if (configCheck.outcome === 'refused') {
       return { outcome: 'refused', reason: 'git-refused' };
     }
@@ -3107,11 +3131,10 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'unknown', reason: 'clone configuration unreadable' };
     }
 
-    // 8. Probe rev-parse --verify --quiet refs/heads/<branch>: exit 1 returns already-deleted.
-    const probeRun = await executor.run(
-      pinnedLocalGitArgv(clonePath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]),
-      { timeoutMs: GIT_TIMEOUT_MS },
-    );
+    // 8. A missing branch is already deleted.
+    const probeRun = await runRemovalGitRead(executor, clonePath, [
+      'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`,
+    ]);
     if (probeRun.exitCode === null || probeRun.error !== undefined) {
       return { outcome: 'unknown', reason: 'git command failed' };
     }
@@ -3122,11 +3145,8 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'refused', reason: 'git-refused' };
     }
 
-    // 9. List worktrees: if any entry has branch === request.branch, refuse.
-    const listRun = await executor.run(
-      pinnedLocalGitArgv(clonePath, ['worktree', 'list', '--porcelain']),
-      { timeoutMs: GIT_TIMEOUT_MS },
-    );
+    // 9. A branch checked out in any worktree is never deleted.
+    const listRun = await runRemovalGitRead(executor, clonePath, ['worktree', 'list', '--porcelain']);
     if (listRun.exitCode === null || listRun.error !== undefined) {
       return { outcome: 'unknown', reason: 'git command failed' };
     }
@@ -3137,13 +3157,11 @@ export class WorkspaceAdapter implements WorkspacePort {
     if (listed === null) {
       return { outcome: 'unknown', reason: 'could not read worktree list' };
     }
-    for (const entry of listed) {
-      if (entry.branch === branch) {
-        return { outcome: 'refused', reason: 'branch-in-use' };
-      }
+    if (listed.some((entry) => entry.branch === branch)) {
+      return { outcome: 'refused', reason: 'branch-in-use' };
     }
 
-    // 10. Delete the branch using git branch -D.
+    // 10. Delete the branch; the re-probe must confirm it is gone.
     const deleteRun = await executor.run(
       pinnedLocalGitArgv(clonePath, ['branch', '-D', '--', branch]),
       { timeoutMs: GIT_TIMEOUT_MS },
@@ -3154,25 +3172,16 @@ export class WorkspaceAdapter implements WorkspacePort {
     if (deleteRun.exitCode !== 0) {
       return { outcome: 'unknown', reason: 'git branch delete failed' };
     }
-
-    // 11. Re-probe rev-parse to confirm the branch is deleted.
-    const reProbeRun = await executor.run(
-      pinnedLocalGitArgv(clonePath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]),
-      { timeoutMs: GIT_TIMEOUT_MS },
-    );
+    const reProbeRun = await runRemovalGitRead(executor, clonePath, [
+      'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`,
+    ]);
     if (reProbeRun.exitCode === null || reProbeRun.error !== undefined) {
       return { outcome: 'unknown', reason: 'git re-probe failed' };
     }
-    if (reProbeRun.exitCode === 0) {
-      // Branch still exists; return unknown.
-      return { outcome: 'unknown', reason: 'branch still exists after delete' };
-    }
     if (reProbeRun.exitCode === 1) {
-      // Branch is deleted.
       return { outcome: 'deleted' };
     }
-    // Other exit code.
-    return { outcome: 'unknown', reason: 'git re-probe unexpected exit' };
+    return { outcome: 'unknown', reason: 'branch still exists after delete' };
   }
 
   /**
