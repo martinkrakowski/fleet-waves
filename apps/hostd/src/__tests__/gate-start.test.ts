@@ -425,6 +425,38 @@ describe('gate.start handler', () => {
     }
   });
 
+  it('a prior job whose exit record state cannot be read refuses the start', async () => {
+    const fx = await fixture();
+    const firstDir = path.join(fx.stateDir, JOB_REF);
+    const first = handlerFor(fx, ['/bin/sh', '-c', 'sleep 60'], { metaWaitMs: 400 });
+    expect(resultOf(await first.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await chmod(firstDir, 0o600);
+    try {
+      if (process.getuid?.() !== 0) {
+        const secondRef = `${'b'.repeat(24)}-c1`;
+        const second = handlerFor(fx, ['/bin/sh', '-c', 'exit 0'], { metaWaitMs: 400 });
+        expect(resultOf(await second.handle(startArgs(fx, { jobRef: secondRef, runId: 'run-2' })))).toEqual({ state: 'ERROR', ...NULL_SHAPE });
+        expect(existsSync(path.join(fx.stateDir, secondRef))).toBe(false);
+      }
+    } finally {
+      await chmod(firstDir, 0o700);
+    }
+  });
+
+  it('the index entry stays when the supervisor could not write the exit record', async () => {
+    const fx = await fixture();
+    const real = realpathSync(fx.worktree);
+    const firstDir = path.join(fx.stateDir, JOB_REF);
+    // The command makes `exit.tmp` a directory, so the supervisor cannot create its exit record.
+    const handler = handlerFor(fx, ['/bin/sh', '-c', 'mkdir "$TMPDIR/../exit.tmp"'], { metaWaitMs: 400 });
+    expect(resultOf(await handler.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await until(() => existsSync(path.join(firstDir, 'exit.tmp')));
+    const supervisor = pidFrom(path.join(firstDir, 'pid'));
+    await until(() => !alive(supervisor), 10_000);
+    expect(existsSync(path.join(firstDir, 'exit'))).toBe(false);
+    expect(listWorktreeJobs(fx.stateDir, real)).toEqual([JOB_REF]);
+  });
+
   it('an unreadable worktree index refuses the start without creating the job', async () => {
     const fx = await fixture();
     const real = realpathSync(fx.worktree);

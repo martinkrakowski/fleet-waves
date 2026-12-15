@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHmac } from 'node:crypto';
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import path from 'node:path';
 import { unregisterWorktreeJob } from './worktree-index.js';
@@ -98,10 +98,14 @@ function unregisterSelf(jobDir: string): void {
   }
 }
 
-function writeExitRecord(jobDir: string, code: number, ended: number, mac: string | null): boolean {
+/**
+ * The index entry is removed ONLY after the exit record was written AND the job's group is
+ * empty; if either fails the entry stays, so a later start still sees the job as active.
+ */
+function writeExitRecord(jobDir: string, code: number, ended: number, mac: string | null, groupEmpty = true): boolean {
   const record = mac === null ? `${code} ${ended}\n` : `${code} ${ended} ${mac}\n`;
   const written = writeAtomic(jobDir, 'exit', record);
-  unregisterSelf(jobDir);
+  if (written && groupEmpty) unregisterSelf(jobDir);
   return written;
 }
 
@@ -256,7 +260,15 @@ function runJob(args: SupervisorArgs, key: string): void {
       if (pendingExit !== undefined && !groupHasMembers()) concludeStop();
     }, 100);
   };
-  const supersedeMarked = (): boolean => existsSync(path.join(args.jobDir, 'superseded'));
+  // An unreadable marker (any error but ENOENT) counts as present: stopping the job is the safe side.
+  const supersedeMarked = (): boolean => {
+    try {
+      lstatSync(path.join(args.jobDir, 'superseded'));
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code !== 'ENOENT';
+    }
+  };
   const supersedePoll = setInterval(() => {
     if (finished || stopStarted || !supersedeMarked()) return;
     beginStop();
@@ -292,7 +304,7 @@ function runJob(args: SupervisorArgs, key: string): void {
     const ended = nowSeconds();
     if (rc === 137 && ended >= args.deadline) writeAtomic(args.jobDir, 'timed-out', '');
     const mac = createHmac('sha256', key).update(`${args.jobRef}|${rc}|${ended}`).digest('hex');
-    writeExitRecord(args.jobDir, rc, ended, mac);
+    writeExitRecord(args.jobDir, rc, ended, mac, !groupNotEmpty);
     process.exit(0);
   }
 }

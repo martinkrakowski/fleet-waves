@@ -367,7 +367,9 @@ export function markSupersededWorktreeJobs(stateRoot: string, worktree: string, 
       } catch (error) {
         if (!hasErrorCode(error, 'ENOENT')) return 'unreadable';
       }
-      if (!isDirectory || lstatSyncExists(`${jobDir}/exit`)) {
+      const exitState = isDirectory ? exitRecordState(`${jobDir}/exit`) : 'absent';
+      if (exitState === 'unknown') return 'unreadable';
+      if (!isDirectory || exitState === 'present') {
         unregisterWorktreeJob(stateRoot, worktree, name);
         continue;
       }
@@ -386,11 +388,12 @@ function isEexist(error: unknown): boolean {
   return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'EEXIST';
 }
 
-function lstatSyncExists(file: string): boolean {
+/** `unknown` for any lstat error other than ENOENT: the start is then refused. */
+function exitRecordState(file: string): 'present' | 'absent' | 'unknown' {
   try {
     lstatSync(file);
-    return true;
-  } catch {
-    return false;
+    return 'present';
+  } catch (error) {
+    return hasErrorCode(error, 'ENOENT') ? 'absent' : 'unknown';
   }
 }
