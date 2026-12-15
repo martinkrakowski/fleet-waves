@@ -88,6 +88,7 @@ import {
   CONDUCTOR_REAPER_ARCHIVE_BOUNDS,
   CONDUCTOR_REAPER_DISK_BOUNDS,
   isArchiveDestination,
+  readExtraRoots,
   isArchiveProjectIdList,
   CONDUCTOR_REAPER_WORKTREE_BOUNDS,
   DEFAULT_MERGE_DAEMON_POLICY,
@@ -3024,11 +3025,23 @@ function parseConductorWorktrees(
     CONDUCTOR_REAPER_WORKTREE_BOUNDS.gateJobRetentionDays,
     errors,
   );
+  let extraRoots: ConductorReaperWorktreePolicy['extraRoots'];
+  if (Object.hasOwn(value, 'extraRoots')) {
+    const read = readExtraRoots(readOwnDataProperty(value as Record<string, unknown>, 'extraRoots'));
+    if ('problems' in read) {
+      for (const problem of read.problems) {
+        errors.push(`policy.conductor.reaper.worktrees.extraRoots${problem.startsWith('[') ? '' : ': '}${problem}`);
+      }
+    } else {
+      extraRoots = read.roots;
+    }
+  }
   return {
     ...(retentionHours !== undefined ? { retentionHours } : {}),
     ...(maxRemovalsPerPass !== undefined ? { maxRemovalsPerPass } : {}),
     ...(passBudgetSeconds !== undefined ? { passBudgetSeconds } : {}),
     ...(gateJobRetentionDays !== undefined ? { gateJobRetentionDays } : {}),
+    ...(extraRoots !== undefined ? { extraRoots } : {}),
   };
 }
 
