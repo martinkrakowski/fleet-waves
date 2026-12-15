@@ -48,6 +48,11 @@ interface Recorded {
   readonly at: number;
 }
 
+interface ScriptedResponse {
+  readonly status: number;
+  readonly body?: Buffer | string;
+}
+
 /** A scripted server: each pull answers the next scripted response (then 204), each post is recorded. */
 class RunnerServer {
   readonly records: Recorded[] = [];
@@ -57,8 +62,32 @@ class RunnerServer {
   constructor(
     readonly pullCredential: string,
     readonly jobTokens: ReadonlyMap<string, string>,
-    private readonly script: (pull: number, server: RunnerServer) => { status: number; body?: Buffer | string } | undefined,
+    private readonly script: (
+      pull: number,
+      server: RunnerServer,
+    ) => ScriptedResponse | undefined | Promise<ScriptedResponse | undefined>,
   ) {}
+
+  private readonly frameWaiters: Array<{ type: string; resolve: () => void }> = [];
+
+  /**
+   * Resolves once a frame of `type` has been recorded (immediately when one already was), or after `maxMs` as a
+   * backstop so a missing frame fails the assertions instead of hanging. Waiting on the frame itself replaces a
+   * sleep or a polling cadence: the answer is held until the event happens, however slow the host is.
+   */
+  async frameArrived(type: string, maxMs = 10_000): Promise<boolean> {
+    if (this.frames.some((frame) => frame['type'] === type)) return true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arrived = new Promise<boolean>((resolve) => {
+      this.frameWaiters.push({ type, resolve: () => resolve(true) });
+      timer = setTimeout(() => resolve(false), maxMs);
+    });
+    try {
+      return await arrived;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   async listen(): Promise<string> {
     this.server = createServer((request, response) => void this.handle(request, response));
@@ -95,7 +124,7 @@ class RunnerServer {
         return reply(401);
       }
       this.pulls += 1;
-      const answer = this.script(this.pulls, this) ?? { status: 204 };
+      const answer = (await this.script(this.pulls, this)) ?? { status: 204 };
       record('pull', answer.status);
       return reply(answer.status, answer.body);
     }
@@ -107,6 +136,10 @@ class RunnerServer {
     }
     for (const line of body.toString('utf8').split('\n')) if (line !== '') this.frames.push(JSON.parse(line) as Json);
     record('post', 200);
+    for (const waiter of this.frameWaiters.splice(0)) {
+      if (this.frames.some((frame) => frame['type'] === waiter.type)) waiter.resolve();
+      else this.frameWaiters.push(waiter);
+    }
     return reply(200);
   }
 }
@@ -272,13 +305,14 @@ describe.skipIf(!ENABLED)('pull runner loopback', () => {
     const jobToken = newToken();
     let grantedAt = 0;
     let renewedAt = 0;
-    const server = new RunnerServer(pullCredential, new Map([['job-1', jobToken]]), (pull, self) => {
+    const server = new RunnerServer(pullCredential, new Map([['job-1', jobToken]]), async (pull, self) => {
       if (pull === 1) {
         grantedAt = Date.now();
         return { status: 200, body: lines([grant({ jobToken, expiresAt: grantedAt + 3_000 })]) };
       }
-      const renewal = self.frames.find((frame) => frame['type'] === 'lease.renew');
-      if (renewal === undefined) return undefined;
+      // Hold the next pull until the renewal frame has actually arrived, then answer it at once: no poll cadence or
+      // sleep decides whether the extension reaches the agent before the original lease runs out.
+      if (!(await self.frameArrived('lease.renew'))) return undefined;
       renewedAt ||= Date.now();
       return { status: 200, body: lines([grant({ jobToken, expiresAt: Date.now() + 60_000 }), jobFrame()]) };
     });
