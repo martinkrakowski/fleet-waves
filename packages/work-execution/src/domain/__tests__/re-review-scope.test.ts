@@ -120,3 +120,10 @@ describe('resolved verdicts must cite the prior finding file', () => {
     expect(ids.has('p-1')).toBe(clears);
   });
 });
+
+describe('resolved verdicts with a non-string path', () => {
+  it('a null prior path is not cleared by a verdict whose filePath is the number 0', () => {
+    const verdict = { severity: 'nit' as const, summary: '[resolved] p-1', filePath: 0 as unknown as string };
+    expect(resolvedPriorIdsOf([verdict], [{ findingId: 'p-1', filePath: null }]).has('p-1')).toBe(false);
+  });
+});

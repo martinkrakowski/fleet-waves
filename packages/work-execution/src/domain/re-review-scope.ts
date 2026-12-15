@@ -53,9 +53,12 @@ function findingPathOf(path: string, worktreePath: string | null): string | null
 const UNRESOLVABLE = Symbol('unresolvable');
 
 /** null for a path-less field, UNRESOLVABLE for a non-empty path that cannot be normalised, else the path. */
-function pathKeyOf(raw: string | null | undefined, worktreePath: string | null): string | null | typeof UNRESOLVABLE {
-  if (typeof raw !== 'string' || raw === '') {
+function pathKeyOf(raw: unknown, worktreePath: string | null): string | null | typeof UNRESOLVABLE {
+  if (raw === null || raw === undefined || raw === '') {
     return null;
+  }
+  if (typeof raw !== 'string') {
+    return UNRESOLVABLE;
   }
   return normalisedRepoPathOf(raw, worktreePath) ?? UNRESOLVABLE;
 }
