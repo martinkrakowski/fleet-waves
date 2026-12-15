@@ -1,12 +1,14 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decodeGateStartArgs } from '@fleet/hostd-protocol';
 import type { ConfigLoadResult } from '../config.js';
 import { resolveConfinedGateJobDir, resolveConfinedWorktree } from '../paths.js';
 import type { VerbHandlerOutcome } from '../session.js';
-import { createGatePollHandler } from './gate-read.js';
+import { registerWorktreeJob } from '../worktree-index.js';
+import { createGatePollHandler, jobEndState, markSupersededWorktreeJobs } from './gate-read.js';
 
 export interface GateStartOptions {
   readonly config: ConfigLoadResult;
@@ -14,6 +16,7 @@ export interface GateStartOptions {
   readonly toolDirs?: readonly string[];
   readonly nowMs?: () => number;
   readonly metaWaitMs?: number;
+  readonly supersedeWaitMs?: number;
 }
 
 export interface GateStartHandler {
@@ -28,6 +31,8 @@ interface Tools {
 const DEFAULT_PTRACE_FILE = '/proc/sys/kernel/yama/ptrace_scope';
 const DEFAULT_TOOL_DIRS: readonly string[] = ['/usr/bin', '/bin'];
 const DEFAULT_META_WAIT_MS = 2000;
+const DEFAULT_SUPERSEDE_WAIT_MS = 15_000;
+const SUPERSEDE_POLL_MS = 250;
 const META_STEP_MS = 200;
 const SPAWN_WAIT_MS = 5000;
 const MAX_META_BYTES = 64 * 1024;
@@ -133,14 +138,85 @@ export function gateChildEnv(source: Readonly<Record<string, unknown>>): Record<
   return env;
 }
 
-function launch(setsid: string, argv: readonly string[], cwd: string, key: string): Promise<boolean> {
+/** Waits (bounded) until every job has a clean exit record; false on timeout, a dirty end or an unreadable state. */
+async function waitForSupersededJobs(jobDirs: readonly string[], waitMs: number): Promise<boolean> {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const states = jobDirs.map((jobDir) => jobEndState(jobDir));
+    if (states.some((state) => state === 'dirty' || state === 'unknown')) return false;
+    if (states.every((state) => state === 'clean')) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, SUPERSEDE_POLL_MS));
+  }
+}
+
+const LOCK_WAIT_SECONDS = 10;
+const LOCK_READY_MS = (LOCK_WAIT_SECONDS + 2) * 1000;
+
+/** The lock file of one worktree in the gate state root (never matches a job ref). */
+export function worktreeLockFile(stateRoot: string, worktree: string): string {
+  return path.join(stateRoot, `.lock-${createHash('sha256').update(worktree).digest('hex').slice(0, 32)}`);
+}
+
+interface WorktreeLock {
+  release(): void;
+}
+
+/**
+ * GAR1: a kernel lock (the flock binary gate-slot already needs) held by a small child
+ * process for as long as its stdin stays open. More than one hostd process can serve
+ * gate.start (stdio mode runs one per session), so an in-process mutex would not serialise
+ * them; the kernel releases this lock when the holder or hostd dies, so there is no
+ * staleness logic and no takeover. Null when not taken in time.
+ */
+function acquireWorktreeLock(flock: string, stateRoot: string, worktree: string): Promise<WorktreeLock | null> {
+  return new Promise((resolve) => {
+    let child: ChildProcess;
+    try {
+      child = spawn(
+        flock,
+        ['-x', '-w', String(LOCK_WAIT_SECONDS), worktreeLockFile(stateRoot, worktree), '/bin/sh', '-c', 'echo locked; cat >/dev/null'],
+        { shell: false, stdio: ['pipe', 'pipe', 'ignore'] },
+      );
+    } catch {
+      resolve(null);
+      return;
+    }
+    let settled = false;
+    const settle = (lock: WorktreeLock | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(lock);
+    };
+    const release = (): void => {
+      try {
+        child.stdin?.end();
+      } catch {
+        // The holder is already gone; the kernel has released the lock.
+      }
+    };
+    const timer = setTimeout(() => {
+      settle(null);
+      release();
+    }, LOCK_READY_MS);
+    child.stdin?.on('error', () => undefined);
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (chunk.toString('utf8').includes('locked')) settle({ release });
+    });
+    child.once('error', () => settle(null));
+    child.once('exit', () => settle(null));
+  });
+}
+
+function launch(setsid: string, argv: readonly string[], cwd: string, key: string, tmpDir: string): Promise<boolean> {
   return new Promise((resolve) => {
     let child: ChildProcess;
     try {
       // Not detached: setsid forks when it is already a group leader, which would leave the
       // spawned pid outside the supervisor's group. As a non-leader it starts the new session in
       // place, so the spawned pid is the supervisor's own group and session id.
-      child = spawn(setsid, argv, { cwd, shell: false, stdio: ['pipe', 'ignore', 'ignore'], env: gateChildEnv(process.env) });
+      child = spawn(setsid, argv, { cwd, shell: false, stdio: ['pipe', 'ignore', 'ignore'], env: { ...gateChildEnv(process.env), TMPDIR: tmpDir } });
     } catch {
       resolve(false);
       return;
@@ -245,6 +321,7 @@ export function createGateStartHandler(options: GateStartOptions): GateStartHand
   const toolDirs = options.toolDirs ?? DEFAULT_TOOL_DIRS;
   const nowMs = options.nowMs ?? Date.now;
   const metaWaitMs = options.metaWaitMs ?? DEFAULT_META_WAIT_MS;
+  const supersedeWaitMs = options.supersedeWaitMs ?? DEFAULT_SUPERSEDE_WAIT_MS;
   const poll = createGatePollHandler({ config: options.config });
   return {
     handle: async (args: unknown): Promise<VerbHandlerOutcome> => {
@@ -265,6 +342,25 @@ export function createGateStartHandler(options: GateStartOptions): GateStartHand
       const supervisor = resolveSupervisorPath();
       if (tools === undefined || supervisor === undefined) return answer('NOTOOLS');
       if (!prepareStateRoot(config.gateStateDir)) return answer('ERROR');
+      const toolsChecked = tools;
+      const argvChecked = argv;
+      const supervisorChecked = supervisor;
+      const worktreePath = worktree.realPath;
+      // GAR1: starts for one worktree serialise around the scan for earlier jobs and the launch.
+      const flock = resolveTool('flock', toolDirs);
+      if (flock === undefined) return answer('NOTOOLS');
+      const lock = await acquireWorktreeLock(flock, config.gateStateDir, worktreePath);
+      if (lock === null) return answer('ERROR');
+      try {
+        return await startLocked();
+      } finally {
+        lock.release();
+      }
+      async function startLocked(): Promise<VerbHandlerOutcome> {
+      const tools = toolsChecked;
+      const argv = argvChecked;
+      const supervisor = supervisorChecked;
+      const worktree = { realPath: worktreePath };
       try {
         mkdirSync(jobDir, { mode: 0o700 });
       } catch (error) {
@@ -274,6 +370,30 @@ export function createGateStartHandler(options: GateStartOptions): GateStartHand
       const start = Math.floor(nowMs() / 1000);
       const deadline = start + request.timeoutSeconds;
       if (!writeMeta(jobDir, start, deadline, request.runId)) {
+        removeJobDir(jobDir);
+        return answer('ERROR');
+      }
+      // GAR1: record the worktree so a later gate on it can supersede this job, and supersede
+      // any earlier still-running job of the same worktree (an abandoned gate) first.
+      try {
+        writeFileSync(path.join(jobDir, 'worktree'), `${worktree.realPath}\n`, { flag: 'wx', mode: 0o600 });
+      } catch {
+        removeJobDir(jobDir);
+        return answer('ERROR');
+      }
+      const marked = markSupersededWorktreeJobs(config.gateStateDir, worktreePath, jobDir);
+      if (marked === 'unreadable' || marked === 'blocked') {
+        // Never start a gate without being able to supersede, or beside a job that may still run.
+        removeJobDir(jobDir);
+        return answer('ERROR');
+      }
+      // The old gate keeps running until its supervisor has stopped it: launch only once every
+      // superseded job has a clean exit record. Otherwise refuse and keep the markers for a retry.
+      if (!(await waitForSupersededJobs(marked.waitFor, supersedeWaitMs))) {
+        removeJobDir(jobDir);
+        return answer('ERROR');
+      }
+      if (!registerWorktreeJob(config.gateStateDir, worktreePath, request.jobRef)) {
         removeJobDir(jobDir);
         return answer('ERROR');
       }
@@ -289,12 +409,21 @@ export function createGateStartHandler(options: GateStartOptions): GateStartHand
         '--',
         ...argv,
       ];
-      const started = await launch(tools.setsid, spawnArgs, worktree.realPath, request.key);
+      // GAR1: each gate attempt works in its own TMPDIR under its job dir, so two jobs never share one.
+      const tmpDir = path.join(jobDir, 'tmp');
+      try {
+        mkdirSync(tmpDir, { mode: 0o700 });
+      } catch {
+        removeJobDir(jobDir);
+        return answer('ERROR');
+      }
+      const started = await launch(tools.setsid, spawnArgs, worktree.realPath, request.key, tmpDir);
       if (!started) {
         removeJobDir(jobDir);
         return answer('ERROR');
       }
       return { ok: true, result: { state: 'RUNNING', start, deadline, code: null, ended: null, mac: null } };
+      }
     },
   };
 }
