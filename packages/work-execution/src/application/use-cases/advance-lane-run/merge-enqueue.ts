@@ -153,6 +153,43 @@ function finalAnswerOf(tip: QueueEntryView): {
   return null;
 }
 
+/**
+ * CB25: the head's required checks failed conclusively (`CiStatePort`, head-verified against the
+ * PR's current head) while the run sits in `merging`. A queue park for checks alone is a backoff
+ * retry and never reaches here. A live entry is dropped FIRST and the drop must be confirmed (an
+ * unwired port, a throw or any other answer keeps the run waiting, so a red head's entry is never
+ * left live behind a journalled drop); then the checks drop is journalled. A crash or journal
+ * refusal between the two leaves an `operator-dropped` entry, which the next reconcile reads under
+ * red CI as this same checks drop, so recovery still gets the fix round. A merging entry is the
+ * queue's: it waits.
+ */
+async function settleRedChecks(
+  ctx: AdvanceStepContext,
+  decision: ReconcileDecision,
+  request: AdvanceLaneRunRequest,
+  tip: QueueEntryView | null,
+  deadlineIso: string,
+): Promise<AdvanceLaneRunResult> {
+  if (tip !== null && tip.state === 'merging') {
+    return WAIT;
+  }
+  if (tip !== null && !TERMINAL_STATES.includes(tip.state)) {
+    const mergeQueue = ctx.deps.mergeQueue;
+    if (typeof mergeQueue?.dropMergeEntry !== 'function') {
+      return WAIT;
+    }
+    try {
+      const answer = await mergeQueue.dropMergeEntry({ entryId: tip.entryId, deadlineIso });
+      if (answer.outcome !== 'dropped') {
+        return WAIT;
+      }
+    } catch {
+      return WAIT;
+    }
+  }
+  return appendFinal(ctx, request, decision, 'completed', 'merge-dropped', 'checks');
+}
+
 async function appendFinal(
   ctx: AdvanceStepContext,
   request: AdvanceLaneRunRequest,
@@ -291,6 +328,12 @@ export async function performMergeEnqueue(
   const intentRefusal = await appendRunIntent(ctx, request, decision.key, entryId);
   if (intentRefusal !== null) {
     return refusedResult(intentRefusal);
+  }
+  // CB25: head-verified red CI at the PR's current head: never enqueue the red head; journal the
+  // checks drop under the same intent, which the decider answers with a fix round or a park.
+  const prHead = gathered.facts.pr?.headSha;
+  if (gathered.facts.state === 'merging' && gathered.facts.ci === 'failed' && prHead !== undefined && prHead === inputs.headSha) {
+    return appendFinal(ctx, request, decision, 'completed', 'merge-dropped', 'checks');
   }
   return enqueueEntry(ctx, record, decision, request, inputs, entryId);
 }
@@ -450,11 +493,30 @@ export async function reconcileMergeEnqueue(
   if (forceStop) {
     return settleForceStop(ctx, decision, request, tip, inputs.deadlineIso);
   }
+  // The CI fact is read at the lane head; it counts as red only while the PR's current head is that head.
+  const prHead = gathered.facts.pr?.headSha;
+  const redChecks =
+    gathered.facts.state === 'merging' && gathered.facts.ci === 'failed' &&
+    prHead !== undefined && prHead === inputs.headSha;
   if (tip === null) {
+    if (redChecks) {
+      return settleRedChecks(ctx, decision, request, null, inputs.deadlineIso);
+    }
     return enqueueEntry(ctx, record, decision, request, inputs, mintedId);
   }
   const final = finalAnswerOf(tip);
+  if (redChecks && (final === null || (final.reasonCode === 'merge-dropped' && final.detail === 'operator-dropped'))) {
+    return settleRedChecks(ctx, decision, request, tip, inputs.deadlineIso);
+  }
   if (final === null) {
+    return WAIT;
+  }
+  // CB25: an operator drop may be this run's own red-checks drop whose journal write did not land; while
+  // CI or the PR cannot be read right now, wait rather than journal it as a stuck operator drop.
+  if (
+    final.reasonCode === 'merge-dropped' && final.detail === 'operator-dropped' &&
+    gathered.facts.state === 'merging' && (gathered.facts.ci === 'unknown' || gathered.facts.pr === null)
+  ) {
     return WAIT;
   }
   return appendFinal(ctx, request, decision, 'completed', final.reasonCode, final.detail);
