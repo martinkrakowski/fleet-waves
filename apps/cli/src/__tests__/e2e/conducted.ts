@@ -778,7 +778,7 @@ export function reviewPassTextFor(args: readonly string[]): string {
   const findings = listed.map((match) => ({
     severity: 'nit',
     // A path-less prior is answered by a path-less verdict.
-    ...(match[2] === 'no file' ? {} : { file: match[2], line: 1 }),
+    ...(match[2] === 'no file' ? {} : { file: match[2], line: match[3] === undefined ? 1 : Number(match[3]) }),
     summary: '[resolved] ' + match[1],
   }));
   return '```json\n' + JSON.stringify({ verdict: 'PASS', findings }) + '\n```';
