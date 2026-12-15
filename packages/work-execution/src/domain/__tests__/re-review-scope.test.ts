@@ -98,3 +98,11 @@ describe('partitionReReview tracked-file requirement', () => {
     expect(result.blocking.map((finding) => finding.filePath)).toEqual(['src/a.ts']);
   });
 });
+
+describe('resolved verdicts must cite the prior finding file', () => {
+  it('a verdict on another file does not resolve the id; a normalised same file does', () => {
+    expect([...resolvedPriorIdsOf([f('nit', '[resolved] p-1', 'src/other.ts')], PRIOR)]).toEqual([]);
+    expect([...resolvedPriorIdsOf([f('nit', '[resolved] p-1', './src/a.ts')], PRIOR)]).toEqual(['p-1']);
+    expect([...resolvedPriorIdsOf([f('nit', '[resolved] p-1', null)], PRIOR)]).toEqual([]);
+  });
+});

@@ -4341,6 +4341,7 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
         artifactPort: { ...harness.deps.artifactPort, readChangedPaths: async (_wt: string, base: string) => base === COMMIT_B ? ['src/fix.ts'] : ['src/a.ts', 'src/b.ts', 'src/fix.ts', 'src/reg.ts'] },
         reviewRequest: {
           ...harness.deps.reviewRequest,
+          recordOutOfScope: async (): Promise<RecordOutOfScopeResult> => ({ outcome: 'recorded' }),
           findLatestReceiptOfKind: async (request: { attemptId: string; candidateHeadSha: string; kind: string }) => {
             if (options.noReceiptAtB === true && request.candidateHeadSha === COMMIT_B) {
               return { outcome: 'not-found' as const };
@@ -4392,7 +4393,7 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
 
     it('an unresolved finding of round 0 is still required at round 2', async () => {
       const harness = await roundTwoHarness([B1]);
-      answerWith(harness, [{ ...RES_A, summary: '[resolved] rcpt-b:f-1', findingId: 'x' }]);
+      answerWith(harness, [{ ...RES_A, summary: '[resolved] rcpt-b:f-1', findingId: 'x', filePath: 'src/b.ts' }]);
       const result = await advance(harness);
       expect(priorIds(harness)).toEqual(['rcpt-a:f-1', 'rcpt-b:f-1']);
       expect(result).toMatchObject({ reasonCode: 'review-unknown', detail: 'prior-verdict-missing' });
@@ -4400,7 +4401,7 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
 
     it('a finding resolved at round 1 is not required at round 2; only the still-open one is listed', async () => {
       const harness = await roundTwoHarness([B1, RES_A]);
-      answerWith(harness, [{ ...RES_A, summary: '[resolved] rcpt-b:f-1', findingId: 'x' }]);
+      answerWith(harness, [{ ...RES_A, summary: '[resolved] rcpt-b:f-1', findingId: 'x', filePath: 'src/b.ts' }]);
       const result = await advance(harness);
       expect(priorIds(harness)).toEqual(['rcpt-b:f-1']);
       expect(result).toMatchObject({ reasonCode: 'review-passed' });
@@ -4449,6 +4450,15 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
         }));
         expect(await advance(harness)).toMatchObject({ result: 'reconciled', reasonCode: 'review-failed' });
       });
+    });
+
+    it('a resolved verdict that cites a different file does not clear the id', async () => {
+      const harness = await roundTwoHarness([B1, RES_A]);
+      answerWith(harness, [
+        { ...RES_A, findingId: 'y', summary: '[resolved] rcpt-b:f-1', filePath: 'src/c.ts' },
+      ]);
+      const result = await advance(harness);
+      expect(result).toMatchObject({ reasonCode: 'review-unknown', detail: 'prior-verdict-missing' });
     });
 
     it('is deterministic across a restart: a fresh harness builds the same open set', async () => {

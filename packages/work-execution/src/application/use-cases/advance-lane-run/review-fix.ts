@@ -523,7 +523,7 @@ async function openFindingsOf(
 ): Promise<ReReviewPriorFinding[]> {
   const open = new Map<string, ReReviewPriorFinding>();
   for (const entry of receipts) {
-    for (const id of resolvedPriorIdsOf(entry.receipt.findings)) {
+    for (const id of resolvedPriorIdsOf(entry.receipt.findings, [...open.values()], entry.segment.worktreePath)) {
       open.delete(id);
     }
     if (entry.receipt.verdict !== 'failed' || entry.segment.artifacts === null) {

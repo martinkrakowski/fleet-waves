@@ -51,16 +51,32 @@ function findingPathOf(path: string, worktreePath: string | null): string | null
 }
 
 /** The prior ids the reviewer explicitly marked resolved (minor/nit findings only). */
-export function resolvedPriorIdsOf(findings: readonly ReReviewScopedFinding[]): ReadonlySet<string> {
+export function resolvedPriorIdsOf(
+  findings: readonly ReReviewScopedFinding[],
+  prior: readonly ReReviewPriorRef[] | null = null,
+  worktreePath: string | null = null,
+): ReadonlySet<string> {
+  const priorFile = new Map<string, string | null>((prior ?? []).map((ref) => [ref.findingId, ref.filePath]));
   const ids = new Set<string>();
   for (const finding of findings) {
     if (finding.severity !== 'minor' && finding.severity !== 'nit') {
       continue;
     }
     const match = typeof finding.summary === 'string' ? RESOLVED_PATTERN.exec(finding.summary) : null;
-    if (match !== null) {
-      ids.add(match[1]!);
+    if (match === null) {
+      continue;
     }
+    // A verdict clears a known prior id only when it cites the same (normalised) file.
+    const id = match[1]!;
+    const wanted = priorFile.get(id);
+    if (wanted !== undefined && wanted !== null) {
+      const expected = normalisedRepoPathOf(wanted, worktreePath);
+      const cited = typeof finding.filePath === 'string' ? normalisedRepoPathOf(finding.filePath, worktreePath) : null;
+      if (expected === null || cited === null || expected !== cited) {
+        continue;
+      }
+    }
+    ids.add(id);
   }
   return ids;
 }
@@ -79,7 +95,7 @@ export function partitionReReview<T extends ReReviewScopedFinding>(input: {
   readonly trackedPaths: readonly string[] | null;
 }): ReReviewPartition<T> {
   const worktreePath = input.worktreePath ?? null;
-  const resolved = resolvedPriorIdsOf(input.findings);
+  const resolved = resolvedPriorIdsOf(input.findings, input.prior, worktreePath);
   const unresolvedPriorIds = input.prior.filter((ref) => !resolved.has(ref.findingId)).map((ref) => ref.findingId);
   const protectedFiles = new Set<string>(input.fixFiles.map(normalizedPath));
   for (const ref of input.prior) {
