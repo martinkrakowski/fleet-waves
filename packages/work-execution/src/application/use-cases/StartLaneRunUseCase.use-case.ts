@@ -710,9 +710,15 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       // eligible) is released and the attempt is reserved afresh below on any
       // eligible host under the same capacity rules; only when no host is
       // eligible does the reserve itself refuse `no-project-host`.
-      const heldServes = deps.capacity.hostServesProject(held.hostName, projectScope);
+      const heldServes = deps.capacity.hostServesProject(held.hostName, projectScope, held.slotIndex);
       if (!heldServes.serves) {
         await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
+        // An attempt already saved for this start (a crash between the attempt save and the run
+        // create) is bound to the stale host's worktree, and a saved attempt's worktree path is
+        // immutable: it cannot be re-bound, so the start refuses and holds no new slot.
+        if ((await deps.attemptRepo.findAttemptById(request.attemptId)) !== null) {
+          return { outcome: 'refused', reason: 'no-project-host', detail: heldServes.detail };
+        }
         held = null;
       }
     }
