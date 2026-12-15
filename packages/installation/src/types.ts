@@ -367,6 +367,21 @@ export interface ConductorReaperWorktreePolicy {
   readonly passBudgetSeconds?: number;
   /** Days a finished detached gate job directory is kept on its host before the sweep may remove it. */
   readonly gateJobRetentionDays?: number;
+  /**
+   * Opt-in extra cleanup roots (default: none). Each names a directory of git worktrees that belong to one
+   * repository clone; the worktree sweep may remove an entry there only when every guard holds.
+   */
+  readonly extraRoots?: readonly ConductorReaperExtraRoot[];
+}
+
+/** One `policy.conductor.reaper.worktrees.extraRoots` entry as written. */
+export interface ConductorReaperExtraRoot {
+  /** Absolute directory holding the worktrees; never `/`. Also never the home directory or a host's `worktreeRoot` (checked at sweep time). */
+  readonly path: string;
+  /** Absolute path of the repository clone those worktrees are registered in. */
+  readonly repository: string;
+  /** The forge repository whose pull requests are read for merged or closed branches; absent: ancestry only. */
+  readonly forge?: { readonly owner: string; readonly repo: string };
 }
 
 /** The v2 `policy.conductor.reaper.disk` block as written (§3.10.4, §3.10.6); absent fields default. */
@@ -465,6 +480,8 @@ export interface ResolvedConductorReaperWorktreePolicy {
   readonly maxRemovalsPerPass: number;
   readonly passBudgetSeconds: number;
   readonly gateJobRetentionDays: number;
+  /** Absent when no extra root is configured. */
+  readonly extraRoots?: readonly ConductorReaperExtraRoot[];
 }
 
 /** The effective `policy.conductor.reaper.disk` block: every field present (§3.10.4). */
