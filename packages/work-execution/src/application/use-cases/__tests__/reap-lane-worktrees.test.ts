@@ -2924,11 +2924,41 @@ describe('the unknown refusal keeps a bounded reason', () => {
     expect(result.refused).toEqual([{ runId: RUN_1, reason: 'unknown:authorization' }]);
   });
 
-  it('names a throw inside one run unknown:evaluate-threw and keeps scanning', async () => {
+  it('names an archive call that throws archive-unknown, exactly', async () => {
     const h = harness({ ...seed() });
     h.workspace!.archiveWorktreeHead = () => { throw new Error('x'); };
     const result = await reap(h, { dryRun: false, nowIso: NOW });
-    expect(result.refused.map((entry) => entry.reason)).toEqual(expect.arrayContaining([expect.stringMatching(/^(unknown:evaluate-threw|archive-unknown)$/)]));
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'archive-unknown' }]);
+  });
+
+  it('names a throw that escapes one run unknown:evaluate-threw and keeps scanning the others', async () => {
+    const h = harness({
+      workOrders: [makeWorkOrder('wo-a'), makeWorkOrder('wo-b')],
+      attempts: [
+        attemptFixture('wo-a', 'attempt-1', { artifacts: sealedArtifacts() }),
+        attemptFixture('wo-b', 'attempt-2', { worktreePath: '/srv/fleet/worktrees/other', artifacts: sealedArtifacts() }),
+      ],
+      runs: [runRecord(RUN_1, 'wo-a', { attemptIds: ['attempt-1'] }), runRecord(RUN_2, 'wo-b', { attemptIds: ['attempt-2'] })],
+      journalStates: new Map([[RUN_1, 'merged'], [RUN_2, 'merged']]),
+      inspect: (request) => ({
+        outcome: 'inspected',
+        facts: cleanFacts({ path: request.worktreePath, branch: request.worktreePath.endsWith('other') ? `fleet/${RUN_2}` : `fleet/${RUN_1}` }),
+      }),
+    });
+    let reads = 0;
+    Object.defineProperty(h.workspace!, 'listWorktrees', {
+      get() {
+        reads += 1;
+        if (reads === 1) {
+          throw new Error('/secret/path escaped');
+        }
+        return undefined;
+      },
+    });
+    const result = await reap(h, { dryRun: false, nowIso: NOW });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'unknown:evaluate-threw' }]);
+    expect(result.removed.map((entry) => entry.runId)).toEqual([RUN_2]);
+    expect(JSON.stringify(result)).not.toContain('/secret/path');
   });
 });
 
@@ -3090,6 +3120,39 @@ describe('the grace-period reap of a clean, terminal, never-published run', () =
     }
   });
 
+  it('hands the adapter the clone, its worktree root, the pool root and the configured extra roots to protect', async () => {
+    const { h } = build({ graceReap: { graceMs: 72 * HOUR, bundleDir: '/pool/worktree-bundles', protectedRoots: ['/srv/extra-root'] } });
+    const seen: string[][] = [];
+    (h.workspace as unknown as Record<string, unknown>)['bundleWorktreeHead'] = async (request: { protectedRoots: string[] }) => {
+      seen.push(request.protectedRoots);
+      return { outcome: 'bundled', path: '/pool/worktree-bundles/x.bundle' };
+    };
+    await reap(h, { dryRun: false, nowIso: at(73) });
+    expect(seen).toEqual([['/srv/fleet/clone', '/srv/fleet/worktrees', '/srv/fleet', '/srv/extra-root']]);
+  });
+
+  it('refuses a bundle whose directory could not be made as bundle-failed and removes nothing', async () => {
+    const { h } = build();
+    (h.workspace as unknown as Record<string, unknown>)['bundleWorktreeHead'] = async () => ({
+      outcome: 'unknown',
+      reason: 'the bundle directory could not be made',
+    });
+    expect((await reap(h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'bundle-failed' }]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('never bundles when the run\'s terminal time cannot be read: the unreadable entry refuses the run first', async () => {
+    // The journal reader rejects any timestamp Date.parse cannot read, so the grace step's own null-time refusal is
+    // defence in depth; this pins the reachable fail-closed behaviour.
+    const { h, bundleCalls } = build({
+      listForRun: async () => [laneRunConductEntry('01JB0000000000000000000001', RUN_1, 'stopped', '2026-12-31T23:59:60.000Z')],
+    });
+    const result = await reap(h, { dryRun: false, nowIso: at(500) });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'record-malformed' }]);
+    expect(bundleCalls).toEqual([]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
   it('refuses a bundle directory the adapter judges unsafe, with a fixed reason', async () => {
     const { h } = build();
     (h.workspace as unknown as Record<string, unknown>)['bundleWorktreeHead'] = async () => ({ outcome: 'refused', reason: 'bundle-dir-unsafe' });
@@ -3098,7 +3161,6 @@ describe('the grace-period reap of a clean, terminal, never-published run', () =
   });
 
   it('is off without the graceReap setting', async () => {
-    const { h, bundleCalls } = build({ graceReap: undefined });
     const off = harness({
       workOrders: [makeWorkOrder('wo-a', { state: 'stopped' })],
       attempts: [attemptFixture('wo-a', 'attempt-1', { worktreePath: '/tmp/wt-a', artifacts: sealedArtifacts() })],
@@ -3106,8 +3168,13 @@ describe('the grace-period reap of a clean, terminal, never-published run', () =
       journalStates: new Map([[RUN_1, 'stopped']]),
     });
     off.workspace!.archive = () => ({ outcome: 'unpublished' });
+    const bundleCalls: unknown[] = [];
+    (off.workspace as unknown as Record<string, unknown>)['bundleWorktreeHead'] = async (request: unknown) => {
+      bundleCalls.push(request);
+      return { outcome: 'bundled', path: '/pool/worktree-bundles/x.bundle' };
+    };
     expect((await reap(off, { dryRun: false, nowIso: at(500) })).refused).toEqual([{ runId: RUN_1, reason: 'unpublished-work-recent' }]);
     expect(bundleCalls).toEqual([]);
-    void h;
+    expect(off.removeCalls()).toHaveLength(0);
   });
 });

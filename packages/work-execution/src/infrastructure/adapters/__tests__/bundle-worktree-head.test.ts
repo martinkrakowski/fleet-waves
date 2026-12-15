@@ -73,6 +73,28 @@ describe('bundleWorktreeHead against real git', () => {
     expect(await r.bundleAt(path.join(r.clone, 'inside'))).toEqual({ outcome: 'refused', reason: 'invalid-request' });
   });
 
+  it('refuses the pool root and anything inside it, through a symlink alias too', async () => {
+    const r = await repo();
+    const pool = path.join(r.root, 'pool');
+    const unsafe = { outcome: 'refused', reason: 'bundle-dir-unsafe' };
+    expect(await r.bundleAt(pool, false)).toEqual(unsafe);
+    expect(await r.bundleAt(path.join(pool, 'bundles'))).toEqual(unsafe);
+    await fs.mkdir(pool);
+    const alias = path.join(r.root, 'pool-alias');
+    await fs.symlink(pool, alias);
+    expect(await r.bundleAt(path.join(alias, 'bundles'))).toEqual(unsafe);
+    await expect(fs.stat(path.join(pool, 'bundles'))).rejects.toThrow();
+  });
+
+  it('answers unknown, writes nothing and never bundles when the directory cannot be made', async () => {
+    const r = await repo();
+    const blocker = path.join(r.root, 'blocker');
+    await fs.writeFile(blocker, 'a file, not a directory');
+    const result = await r.bundleAt(path.join(blocker, 'bundles'));
+    expect(result).toEqual({ outcome: 'unknown', reason: 'the bundle directory could not be made' });
+    expect(await fs.readFile(blocker, 'utf8')).toBe('a file, not a directory');
+  });
+
   it('refuses a directory that equals, lies inside or contains the clone, a worktree root or a registered worktree, also through a symlink alias', async () => {
     const r = await repo();
     const unsafe = { outcome: 'refused', reason: 'bundle-dir-unsafe' };
