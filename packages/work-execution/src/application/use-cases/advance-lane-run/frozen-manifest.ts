@@ -252,33 +252,56 @@ export function frozenManifestUnreadableRetryOf(
 
 /** CB26: the detail of a journalled refusal of an already-spent intent key. */
 export const INTENT_KEY_SPENT_DETAIL = 'intent-key-spent';
+/** CB26: the detail of the marker that ends a run of consecutive duplicate-key refusals of one key. */
+export const INTENT_KEY_SPENT_RESET_DETAIL = 'intent-key-spent-reset';
 /** CB26: consecutive duplicate-key refusals of one key after which the run parks. */
 export const INTENT_KEY_SPENT_MAX_REFUSALS = 3;
 
+/** CB26: the journalled refusals of one key: all of them, and those since the last reset marker. */
+export interface IntentKeySpentCount {
+  readonly total: number;
+  readonly sinceReset: number;
+}
+
 /**
- * CB26: how many duplicate-key refusals of the intent key behind `idPrefix` are
- * journalled, read once through `snapshotPlainData`. An unreadable list answers
- * the bound (park rather than loop). Never throws.
+ * CB26: counts the duplicate-key refusals of the intent key behind `idPrefix`
+ * in a journal list read ONCE through `snapshotPlainData`. A refusal id ends in
+ * its ordinal; a reset marker (`<prefix>reset:<total at reset>`) ends the run
+ * of consecutive refusals, so `sinceReset` counts only refusals with an
+ * ordinal above the highest marker. Fails closed: an unreadable list answers
+ * the bound, so the run parks on its first refusal rather than looping.
+ * Never throws.
  */
-export function intentKeySpentCountOf(entries: unknown, isProxy: IsProxy, idPrefix: string): number {
+export function intentKeySpentCountOf(entries: unknown, isProxy: IsProxy, idPrefix: string): IntentKeySpentCount {
+  const closed: IntentKeySpentCount = { total: INTENT_KEY_SPENT_MAX_REFUSALS, sinceReset: INTENT_KEY_SPENT_MAX_REFUSALS };
   try {
     const snapshot = snapshotPlainData(entries, isProxy, RETRY_ENTRIES_LIMITS);
     if (!snapshot.ok || !Array.isArray(snapshot.value)) {
-      return INTENT_KEY_SPENT_MAX_REFUSALS;
+      return closed;
     }
-    let count = 0;
+    let total = 0;
+    let lastReset = 0;
+    const resetPrefix = `${idPrefix}reset:`;
     for (const entry of snapshot.value as readonly unknown[]) {
       if (typeof entry !== 'object' || entry === null) {
         continue;
       }
       const record = entry as Record<string, unknown>;
-      if (record.detail === INTENT_KEY_SPENT_DETAIL && typeof record.id === 'string' && record.id.startsWith(idPrefix)) {
-        count += 1;
+      if (typeof record.id !== 'string' || !record.id.startsWith(idPrefix)) {
+        continue;
+      }
+      if (record.detail === INTENT_KEY_SPENT_DETAIL) {
+        total += 1;
+      } else if (record.detail === INTENT_KEY_SPENT_RESET_DETAIL && record.id.startsWith(resetPrefix)) {
+        const at = Number(record.id.slice(resetPrefix.length));
+        if (Number.isSafeInteger(at) && at > lastReset) {
+          lastReset = at;
+        }
       }
     }
-    return count;
+    return { total, sinceReset: Math.max(0, total - lastReset) };
   } catch {
-    return INTENT_KEY_SPENT_MAX_REFUSALS;
+    return closed;
   }
 }
 

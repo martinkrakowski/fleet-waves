@@ -24,7 +24,7 @@ import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js
 import { appendRunIntent, appendRunResult, performPark, refusedResult } from './step-context.js';
 import {
   classifyCollectManifestRead, FROZEN_MANIFEST_UNREADABLE_DETAIL, frozenManifestUnreadableRetryOf, INTENT_KEY_SPENT_DETAIL,
-  INTENT_KEY_SPENT_MAX_REFUSALS, intentKeySpentCountOf, manifestExpectedArtifacts,
+  INTENT_KEY_SPENT_MAX_REFUSALS, INTENT_KEY_SPENT_RESET_DETAIL, intentKeySpentCountOf, manifestExpectedArtifacts,
   readFrozenManifestVerified,
 } from './frozen-manifest.js';
 import { historyEntryOf } from '../../../domain/seat-selection.js';
@@ -80,6 +80,8 @@ export async function performCollect(ctx: AdvanceStepContext,
       if (parked !== null) {
         return parked;
       }
+    } else {
+      await journalSpentKeyEntry(ctx, record, latest, decision.key, request, 'reset');
     }
     return refusedResult(intentRefusal);
   }
@@ -217,10 +219,52 @@ export async function runCollectBody(ctx: AdvanceStepContext,
 }
 
 /**
+ * CB26: journals one entry of the spent-key count under a deterministic id: a
+ * refusal (`<prefix><n>`) or, when a pass ends in any other outcome, a reset
+ * marker (`<prefix>reset:<total>`) so the count stays consecutive. Never throws.
+ */
+async function journalSpentKeyEntry(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  key: string,
+  request: AdvanceLaneRunRequest,
+  kind: 'refusal' | 'reset',
+): Promise<void> {
+  const journal = ctx.deps.executionJournal;
+  if (journal.appendJournalEntry === undefined) {
+    return;
+  }
+  try {
+    const prefix = `${latest.id}:collect:${key}:${INTENT_KEY_SPENT_DETAIL}:`;
+    const count = intentKeySpentCountOf(await journal.listJournalEntriesForAttempt(latest.id), ctx.deps.isProxy ?? (() => false), prefix);
+    if (kind === 'reset' && count.sinceReset === 0) {
+      return;
+    }
+    await journal.appendJournalEntry({
+      id: kind === 'reset' ? `${prefix}reset:${count.total}` : `${prefix}${count.total + 1}`,
+      attemptId: latest.id,
+      workOrderId: record.workOrderId,
+      action: 'collect',
+      baseCommit: latest.baseCommit,
+      recordedAtIso: request.nowIso,
+      status: 'refused',
+      sessionId: null,
+      detail: kind === 'reset' ? INTENT_KEY_SPENT_RESET_DETAIL : INTENT_KEY_SPENT_DETAIL,
+    });
+  } catch {
+    // The count is advisory: a journal that cannot be written leaves the refusal as it was.
+  }
+}
+
+/**
  * CB26: a collect intent refused `duplicate-key` means its key is spent and the
- * decider rebuilt it. Each such refusal is journalled under a deterministic id;
- * the third parks the run `intent-key-spent` instead of looping silently.
- * Null while under the bound (or when the count cannot be journalled). Never throws.
+ * decider rebuilt it. Each such refusal is journalled; the third consecutive one
+ * (a pass ending in any other outcome resets the count) parks the run
+ * `intent-key-spent` instead of looping silently. An unreadable attempt journal
+ * fails closed: the count reads at the bound and the run parks on the first
+ * refusal. Null while under the bound, or when the journal cannot be read or
+ * written. Never throws.
  */
 async function parkOnSpentCollectKey(
   ctx: AdvanceStepContext,
@@ -235,21 +279,10 @@ async function parkOnSpentCollectKey(
     return null;
   }
   try {
-    const entries: unknown = await journal.listJournalEntriesForAttempt(latest.id);
     const prefix = `${latest.id}:collect:${key}:${INTENT_KEY_SPENT_DETAIL}:`;
-    const count = intentKeySpentCountOf(entries, ctx.deps.isProxy ?? (() => false), prefix);
-    if (count + 1 < INTENT_KEY_SPENT_MAX_REFUSALS) {
-      await journal.appendJournalEntry({
-        id: `${prefix}${count + 1}`,
-        attemptId: latest.id,
-        workOrderId: record.workOrderId,
-        action: 'collect',
-        baseCommit: latest.baseCommit,
-        recordedAtIso: request.nowIso,
-        status: 'refused',
-        sessionId: null,
-        detail: INTENT_KEY_SPENT_DETAIL,
-      });
+    const count = intentKeySpentCountOf(await journal.listJournalEntriesForAttempt(latest.id), ctx.deps.isProxy ?? (() => false), prefix);
+    if (count.sinceReset + 1 < INTENT_KEY_SPENT_MAX_REFUSALS) {
+      await journalSpentKeyEntry(ctx, record, latest, key, request, 'refusal');
       return null;
     }
     return await performPark(ctx, record, 'intent-key-spent', null, gathered.facts.state, request);
