@@ -647,7 +647,15 @@ export function laneRunFreshReviewFact(
   const kind = counted[lastFailed]!.step;
   const failedCount = counted.filter((item) => item.step === kind && item.failed).length;
   const fresh = counted.slice(lastFailed + 1).find((item) => item.step === kind);
-  const used = fresh !== undefined && fixingConductAfter(entries, runId, fresh.index);
+  // The allowance is per head across both kinds: a fresh review is any intent that follows an
+  // earlier failed intent of its own kind, and one of another kind, or one the run has since
+  // left through `fixing`, spends it.
+  const spent = counted.some(
+    (item, position) =>
+      counted.slice(0, position).some((earlier) => earlier.step === item.step && earlier.failed) &&
+      (item.step !== kind || fixingConductAfter(entries, runId, item.index)),
+  );
+  const used = spent;
   return Object.freeze({ kind, failedCount, issued: fresh !== undefined && !used, used });
 }
 

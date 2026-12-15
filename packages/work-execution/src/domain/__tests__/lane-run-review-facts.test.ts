@@ -454,4 +454,17 @@ describe('fresh review allowance across the head (CB30)', () => {
     expect(laneRunReviewKeyFailed(entries, passed)).toBe(false);
     expect(laneRunReviewKeyFailed(entries, reviewKey('code-review', { seatIndex: 2 }))).toBe(false);
   });
+
+  it('a fresh brief-check that passed spends the allowance for a later code-review failure at the same head', () => {
+    const briefFailed = reviewKey('brief-check', { seatIndex: 0 });
+    const briefFresh = reviewKey('brief-check', { seatIndex: 0, retry: 1 });
+    const codeFailed = reviewKey('code-review', { seatIndex: 0 });
+    const entries = [
+      intent(briefFailed), result(briefFailed, 'completed', 'review-failed'),
+      intent(briefFresh), result(briefFresh, 'completed', 'review-passed'),
+      laneRunConductEntry(nextEntryId(), RUN_ID, 'fixing', NOW),
+      intent(codeFailed), result(codeFailed, 'completed', 'review-failed'),
+    ];
+    expect(laneRunFreshReviewFact(entries, RUN_ID, HEAD)).toMatchObject({ kind: 'code-review', failedCount: 1, used: true });
+  });
 });
