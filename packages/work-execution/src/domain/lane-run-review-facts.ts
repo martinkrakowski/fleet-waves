@@ -646,17 +646,19 @@ export function laneRunFreshReviewFact(
   }
   const kind = counted[lastFailed]!.step;
   const failedCount = counted.filter((item) => item.step === kind && item.failed).length;
-  const fresh = counted.slice(lastFailed + 1).find((item) => item.step === kind);
-  // The allowance is per head across both kinds: a fresh review is any intent that follows an
-  // earlier failed intent of its own kind, and one of another kind, or one the run has since
-  // left through `fixing`, spends it.
-  const spent = counted.some(
-    (item, position) =>
-      counted.slice(0, position).some((earlier) => earlier.step === item.step && earlier.failed) &&
-      (item.step !== kind || fixingConductAfter(entries, runId, item.index)),
+  // A fresh review is any intent, wherever it sits and whatever its own receipt, that follows an
+  // earlier failed intent of its own kind. Scanning every intent keeps a fresh review that itself
+  // failed (and so is the latest failure) from reading as absent.
+  const fresh = counted.filter((item, position) =>
+    counted.slice(0, position).some((earlier) => earlier.step === item.step && earlier.failed),
   );
-  const used = spent;
-  return Object.freeze({ kind, failedCount, issued: fresh !== undefined && !used, used });
+  const freshOfKind = fresh.filter((item) => item.step === kind);
+  const latestFresh = freshOfKind[freshOfKind.length - 1];
+  const issued = latestFresh !== undefined && !fixingConductAfter(entries, runId, latestFresh.index);
+  // The allowance is per head across both kinds: a fresh review of the other kind, or one the run
+  // has since left through `fixing`, spends it.
+  const used = fresh.some((item) => item.step !== kind || fixingConductAfter(entries, runId, item.index));
+  return Object.freeze({ kind, failedCount, issued, used });
 }
 
 /**

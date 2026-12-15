@@ -20,7 +20,9 @@ import {
   decideConductorReviewOutcome,
   sanitizeJournalDetail,
 } from '../lane-run-decider.js';
-import { LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS } from '../lane-run-review-facts.js';
+import { LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS, laneRunFreshReviewFact } from '../lane-run-review-facts.js';
+import { buildLaneRunStepKey } from '../lane-run-keys.js';
+import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../lane-run-step-facts.js';
 import type {
   LaneRunAttemptFact,
   LaneRunDecision,
@@ -1070,6 +1072,31 @@ describe('collecting state', () => {
   // CB30: a no-op fix round at a green-gated head goes to one fresh review of the
   // failing kind instead of parking; a second no-op at the same head still parks.
   describe('CB30 fresh review after a no-op fix round', () => {
+    // The fresh-review fact built from a real journal through the journal helper: brief-check
+    // intents at the head in order ('failed' | 'fresh' pending), 'fixing' a conduct entry.
+    const journalFresh = (steps: readonly ('failed' | 'fresh' | 'fixing')[]) => {
+      const runId = 'run-01JB0000000000000000000000';
+      const entries: ReturnType<typeof laneRunIntentEntry>[] = [];
+      let id = 0;
+      const nextId = (): string => '01JB' + String(id++).padStart(22, '0');
+      let retry = 0;
+      for (const step of steps) {
+        if (step === 'fixing') {
+          entries.push(laneRunConductEntry(nextId(), runId, 'fixing', NOW));
+          continue;
+        }
+        const built = buildLaneRunStepKey({
+          runId, round: 1, step: 'brief-check', seatIndex: 0, attemptOrdinal: null, head12: HEAD, retry: retry === 0 ? null : retry,
+        });
+        if (!built.ok) throw new Error('key');
+        retry += 1;
+        entries.push(laneRunIntentEntry(nextId(), runId, built.key, null, NOW));
+        if (step === 'failed') entries.push(laneRunResultEntry(nextId(), runId, built.key, 'completed', 'review-failed', NOW));
+      }
+      const fact = laneRunFreshReviewFact(entries, runId, HEAD);
+      if (fact === null) throw new Error('no fact');
+      return fact;
+    };
     const noOp = (overrides: Partial<LaneRunFacts> = {}): LaneRunFacts =>
       baseFacts({
         state: 'collecting',
@@ -1097,7 +1124,8 @@ describe('collecting state', () => {
     });
 
     it('a second no-op at the same head (a fresh review already failed there) parks fix-no-progress', () => {
-      const facts = noOp({ freshReview: { kind: 'brief-check', failedCount: 2, issued: false, used: false } });
+      const facts = noOp({ freshReview: journalFresh(['failed', 'failed', 'fixing']), briefCheck: { verdict: 'failed', seatIndex: 0, retries: 1 } });
+      expect(facts.freshReview).toMatchObject({ failedCount: 2, used: true });
       expect(decide(record({}), facts)).toMatchObject({ kind: 'park', reason: 'fix-no-progress' });
     });
 
@@ -1121,7 +1149,8 @@ describe('collecting state', () => {
     });
 
     it('waits while the fresh review is pending and re-gates once it passes', () => {
-      const issued = { kind: 'brief-check', failedCount: 1, issued: true, used: false } as const;
+      const issued = journalFresh(['failed', 'fresh']);
+      expect(issued).toMatchObject({ issued: true, used: false });
       expect(decide(record({}), noOp({ freshReview: issued, briefCheck: { verdict: 'pending', seatIndex: 0, retries: 1 } })))
         .toMatchObject({ kind: 'wait', reason: 'review-pending' });
       expect(decide(record({}), noOp({ freshReview: issued, briefCheck: { verdict: 'passed', seatIndex: 0, retries: 1 } })))
@@ -1129,10 +1158,10 @@ describe('collecting state', () => {
     });
 
     it('a fresh review that fails again takes the ordinary failure path, not a second fresh review', () => {
-      const facts = noOp({
-        freshReview: { kind: 'brief-check', failedCount: 2, issued: true, used: false },
-        briefCheck: { verdict: 'failed', seatIndex: 0, retries: 1 },
-      });
+      // The exact journal: the original brief-check failed, the fresh retry failed too.
+      const freshReview = journalFresh(['failed', 'failed']);
+      expect(freshReview).toEqual({ kind: 'brief-check', failedCount: 2, issued: true, used: false });
+      const facts = noOp({ freshReview, briefCheck: { verdict: 'failed', seatIndex: 0, retries: 1 } });
       expect(decide(record({}), facts)).toEqual({ kind: 'enter', to: 'fixing' });
     });
   });

@@ -423,7 +423,7 @@ describe('laneRunFreshReviewFact (CB30)', () => {
     const pending = [...failedReview('brief-check'), intent(reviewKey('brief-check', { seatIndex: 0, retry: 1 }))];
     expect(laneRunFreshReviewFact(pending, RUN_ID, HEAD)).toEqual({ kind: 'brief-check', failedCount: 1, issued: true, used: false });
     const spent = [...failedReview('brief-check'), ...failedReview('brief-check', 1)];
-    expect(laneRunFreshReviewFact(spent, RUN_ID, HEAD)).toEqual({ kind: 'brief-check', failedCount: 2, issued: false, used: false });
+    expect(laneRunFreshReviewFact(spent, RUN_ID, HEAD)).toEqual({ kind: 'brief-check', failedCount: 2, issued: true, used: false });
   });
 
   it('follows the latest failed kind and ignores another run', () => {
@@ -466,5 +466,17 @@ describe('fresh review allowance across the head (CB30)', () => {
       intent(codeFailed), result(codeFailed, 'completed', 'review-failed'),
     ];
     expect(laneRunFreshReviewFact(entries, RUN_ID, HEAD)).toMatchObject({ kind: 'code-review', failedCount: 1, used: true });
+  });
+
+  it('a fresh retry that itself failed still counts as the head\'s fresh review (issued, not used)', () => {
+    const original = reviewKey('brief-check', { seatIndex: 0 });
+    const retry = reviewKey('brief-check', { seatIndex: 0, retry: 1 });
+    const entries = [
+      intent(original), result(original, 'completed', 'review-failed'),
+      intent(retry), result(retry, 'completed', 'review-failed'),
+    ];
+    expect(laneRunFreshReviewFact(entries, RUN_ID, HEAD)).toEqual({ kind: 'brief-check', failedCount: 2, issued: true, used: false });
+    const afterFix = [...entries, laneRunConductEntry(nextEntryId(), RUN_ID, 'fixing', NOW)];
+    expect(laneRunFreshReviewFact(afterFix, RUN_ID, HEAD)).toEqual({ kind: 'brief-check', failedCount: 2, issued: false, used: true });
   });
 });
