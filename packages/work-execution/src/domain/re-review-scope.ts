@@ -1,60 +1,94 @@
 /**
- * The re-review scope (owner decision 2026-12-15). In a conducted run a
- * code-review at round >= 1 (a re-review after a fix round) is asked to tag
- * every finding `[prior]`, `[regression]` or `[new]` (the prompt is rendered
- * by the evidence context). The verdict counts:
+ * The re-review scope (owner decision 2026-12-15, redesigned after review).
+ * Deterministic code, never the reviewer's tags, decides what a re-review
+ * (a code-review at round >= 1 after a failed code-review) may exclude.
  *
- * - `[prior]`  (a previous-round finding still unresolved): blocking;
- * - `[regression]` (introduced by the fix diff): blocking;
- * - `[new]` and severity `major`: a follow-up, recorded and not blocking;
- * - `[new]` and severity `blocker`: blocking. A blocker-severity finding
- *   (security or data loss included) is never excluded, wherever it was found;
- * - no tag, or any other tag: blocking (fail closed: the pre-change rule).
+ * The reviewer answers each previous-round finding with a per-ID verdict: a
+ * `minor`/`nit` finding whose summary starts `[resolved] <findingId>`. Then:
  *
- * `minor`/`nit` findings never block and are not partitioned. Pure: no I/O;
- * the reviewer's summary is untrusted data and only its leading tag is read.
+ * - every prior finding id WITHOUT an explicit resolved verdict is unresolved;
+ * - a returned blocking finding is in scope (blocking) when it is a blocker,
+ *   has no file, names a file of any prior finding, or names a file the fix
+ *   diff touched (the fix files come from git, not from the reviewer);
+ * - only a `major` outside every prior file and every fix-diff file is a
+ *   follow-up: kept with its severity, never failing the verdict.
+ *
+ * Pure: no I/O. Summaries are untrusted data; only the verdict prefix is read.
  */
 
-export type ReReviewTag = 'prior' | 'regression' | 'new';
-
-const TAG_PATTERN = /^\s{0,3}\[(prior|regression|new)\]/i;
-
-/** The tag a finding summary starts with, or null (untagged or unknown). */
-export function reReviewTagOf(summary: unknown): ReReviewTag | null {
-  if (typeof summary !== 'string') {
-    return null;
-  }
-  const match = TAG_PATTERN.exec(summary);
-  return match === null ? null : (match[1]!.toLowerCase() as ReReviewTag);
-}
+const RESOLVED_PATTERN = /^\s{0,3}\[resolved\]\s+(\S{1,200})/i;
 
 export interface ReReviewScopedFinding {
+  readonly findingId?: string;
   readonly severity: 'blocker' | 'major' | 'minor' | 'nit';
   readonly summary: string;
+  readonly filePath?: string | null;
+}
+
+export interface ReReviewPriorRef {
+  readonly findingId: string;
+  readonly filePath: string | null;
 }
 
 export interface ReReviewPartition<T extends ReReviewScopedFinding> {
   /** Blocking-severity findings that still fail the verdict. */
   readonly blocking: readonly T[];
-  /** `[new]` majors: kept with their severity, marked follow-up, never failing the verdict. */
+  /** Majors outside every prior file and fix-diff file: follow-ups, never failing. */
   readonly followUps: readonly T[];
+  /** Prior finding ids with no explicit resolved verdict. */
+  readonly unresolvedPriorIds: readonly string[];
 }
 
-/** Partition the blocking-severity findings of a re-review receipt. Pure; O(findings). */
-export function partitionReReviewFindings<T extends ReReviewScopedFinding>(
-  findings: readonly T[],
-): ReReviewPartition<T> {
+function normalizedPath(path: string): string {
+  return path.startsWith('./') ? path.slice(2) : path;
+}
+
+/** The prior ids the reviewer explicitly marked resolved (minor/nit findings only). */
+export function resolvedPriorIdsOf(findings: readonly ReReviewScopedFinding[]): ReadonlySet<string> {
+  const ids = new Set<string>();
+  for (const finding of findings) {
+    if (finding.severity !== 'minor' && finding.severity !== 'nit') {
+      continue;
+    }
+    const match = typeof finding.summary === 'string' ? RESOLVED_PATTERN.exec(finding.summary) : null;
+    if (match !== null) {
+      ids.add(match[1]!);
+    }
+  }
+  return ids;
+}
+
+/** Partition a re-review receipt's findings. Pure; O(findings + files). */
+export function partitionReReview<T extends ReReviewScopedFinding>(input: {
+  readonly findings: readonly T[];
+  readonly prior: readonly ReReviewPriorRef[];
+  readonly fixFiles: readonly string[];
+}): ReReviewPartition<T> {
+  const resolved = resolvedPriorIdsOf(input.findings);
+  const unresolvedPriorIds = input.prior.filter((ref) => !resolved.has(ref.findingId)).map((ref) => ref.findingId);
+  const protectedFiles = new Set<string>(input.fixFiles.map(normalizedPath));
+  for (const ref of input.prior) {
+    if (ref.filePath !== null) {
+      protectedFiles.add(normalizedPath(ref.filePath));
+    }
+  }
   const blocking: T[] = [];
   const followUps: T[] = [];
-  for (const finding of findings) {
+  for (const finding of input.findings) {
     if (finding.severity !== 'blocker' && finding.severity !== 'major') {
       continue;
     }
-    if (finding.severity === 'major' && reReviewTagOf(finding.summary) === 'new') {
+    const file = finding.filePath;
+    if (
+      finding.severity === 'major' &&
+      typeof file === 'string' &&
+      file !== '' &&
+      !protectedFiles.has(normalizedPath(file))
+    ) {
       followUps.push(finding);
     } else {
       blocking.push(finding);
     }
   }
-  return { blocking, followUps };
+  return { blocking, followUps, unresolvedPriorIds };
 }

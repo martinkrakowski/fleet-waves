@@ -30,16 +30,14 @@ export const MAX_RE_REVIEW_PRIOR_FINDINGS = 50;
 /** The fix diff is embedded only when it is at most this many bytes. */
 export const MAX_RE_REVIEW_FIX_DIFF_BYTES = 16_000;
 
-/** The tags a re-review finding summary starts with. */
-export const RE_REVIEW_TAGS = ['prior', 'regression', 'new'] as const;
-
 export const RE_REVIEW_INSTRUCTIONS = [
   'This is a RE-REVIEW of a head produced by a fix round. Check only two things:',
   '(a) whether each finding listed under "Previous round findings" is now resolved;',
   '(b) regressions the fix diff (the change from the previously reviewed head to this head) introduced.',
-  'Start the summary of EVERY finding with exactly one tag: [prior] for a finding listed under "Previous round findings" that is still unresolved,',
-  '[regression] for a defect the fix diff introduced, or [new] for any other defect you notice that is neither.',
-  'Keep the tagged summary within the length limit. Report a [new] finding with its true severity, including a blocker for a security or data-loss defect; do not hold it back.',
+  'Give a verdict for EVERY listed finding id. For each id that is now resolved, report one finding with severity "nit",',
+  'the listed file and line, and a summary that starts exactly "[resolved] <id>" (the id as listed).',
+  'A listed id with no such "[resolved]" finding counts as UNRESOLVED and fails the review; do not report an unresolved one again.',
+  'Report any other defect you notice with its true severity, including a blocker for a security or data-loss defect; do not hold it back.',
 ].join('\n');
 
 /** One finding line of the previous-round list; the summary is untrusted and goes inside the wrapper. */
@@ -50,7 +48,7 @@ function priorFindingLine(finding: ReReviewPriorFinding): string {
       : finding.line === null
         ? finding.filePath
         : `${finding.filePath}:${String(finding.line)}`;
-  return `- ${finding.severity} at ${where}: ${finding.summary}`;
+  return `- id ${finding.findingId} (${finding.severity}) at ${where}: ${finding.summary}`;
 }
 
 /**

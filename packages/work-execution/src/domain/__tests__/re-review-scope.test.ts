@@ -1,38 +1,53 @@
-/** The re-review partition (owner decision 2026-12-15): pure, tag-driven, fail closed. */
+/** The re-review partition (owner decision 2026-12-15): pure, deterministic, fail closed. */
 import { describe, expect, it } from 'vitest';
 
-import { partitionReReviewFindings, reReviewTagOf } from '../re-review-scope.js';
+import { partitionReReview, resolvedPriorIdsOf } from '../re-review-scope.js';
 
-const finding = (severity: 'blocker' | 'major' | 'minor' | 'nit', summary: string) => ({ severity, summary });
+type Sev = 'blocker' | 'major' | 'minor' | 'nit';
+const f = (severity: Sev, summary: string, filePath: string | null) => ({ severity, summary, filePath });
+const PRIOR = [{ findingId: 'p-1', filePath: 'src/a.ts' }];
 
-describe('reReviewTagOf', () => {
-  it('reads a leading tag in any case and nothing else', () => {
-    expect(reReviewTagOf('[prior] x')).toBe('prior');
-    expect(reReviewTagOf('  [Regression] x')).toBe('regression');
-    expect(reReviewTagOf('[NEW] x')).toBe('new');
-    expect(reReviewTagOf('see [new] later')).toBeNull();
-    expect(reReviewTagOf('[other] x')).toBeNull();
-    expect(reReviewTagOf(42)).toBeNull();
+describe('resolvedPriorIdsOf', () => {
+  it('reads only minor and nit verdict lines', () => {
+    const ids = resolvedPriorIdsOf([f('nit', '[resolved] p-1 fixed', 'src/a.ts'), f('major', '[resolved] p-2', 'src/a.ts')]);
+    expect([...ids]).toEqual(['p-1']);
   });
 });
 
-describe('partitionReReviewFindings', () => {
-  it('makes only [new] majors follow-ups', () => {
-    const result = partitionReReviewFindings([
-      finding('major', '[new] a'),
-      finding('major', '[prior] b'),
-      finding('major', '[regression] c'),
-      finding('major', 'untagged'),
-      finding('blocker', '[new] security d'),
-      finding('minor', '[new] e'),
-      finding('nit', 'f'),
-    ]);
-    expect(result.followUps.map((entry) => entry.summary)).toEqual(['[new] a']);
-    expect(result.blocking.map((entry) => entry.summary)).toEqual([
-      '[prior] b',
-      '[regression] c',
-      'untagged',
-      '[new] security d',
-    ]);
+describe('partitionReReview', () => {
+  const base = { prior: PRIOR, fixFiles: ['src/fix.ts'] };
+
+  it('an omitted prior id is unresolved', () => {
+    expect(partitionReReview({ ...base, findings: [] }).unresolvedPriorIds).toEqual(['p-1']);
+  });
+
+  it('an explicit resolved verdict clears the id', () => {
+    const result = partitionReReview({ ...base, findings: [f('nit', '[resolved] p-1', 'src/a.ts')] });
+    expect(result.unresolvedPriorIds).toEqual([]);
+  });
+
+  it('a prior finding mis-tagged new stays blocking by its file', () => {
+    const result = partitionReReview({ ...base, findings: [f('major', '[new] same defect again', 'src/a.ts')] });
+    expect(result.blocking).toHaveLength(1);
+    expect(result.followUps).toHaveLength(0);
+  });
+
+  it('a major in a fix-diff file is blocking', () => {
+    const result = partitionReReview({ ...base, findings: [f('major', '[new] x', 'src/fix.ts')] });
+    expect(result.blocking).toHaveLength(1);
+  });
+
+  it('a major in an untouched file is a follow-up and keeps its severity', () => {
+    const result = partitionReReview({ ...base, findings: [f('major', 'x', 'src/other.ts')] });
+    expect(result.followUps).toEqual([f('major', 'x', 'src/other.ts')]);
+    expect(result.blocking).toHaveLength(0);
+  });
+
+  it('any blocker and any finding without a file is blocking', () => {
+    const result = partitionReReview({
+      ...base,
+      findings: [f('blocker', 'x', 'src/other.ts'), f('major', 'y', null)],
+    });
+    expect(result.blocking).toHaveLength(2);
   });
 });

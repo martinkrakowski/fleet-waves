@@ -19,11 +19,10 @@ describe('renderReReviewSection', () => {
       fixDiff: 'diff --git a/x b/x',
     });
     expect(text).toContain('RE-REVIEW');
-    expect(text).toContain('[prior]');
-    expect(text).toContain('[regression]');
-    expect(text).toContain('[new]');
+    expect(text).toContain('[resolved] <id>');
+    expect(text).toContain('UNRESOLVED');
     expect(text).toContain(BASE);
-    expect(text).toContain('major at src/a.ts:3: old defect');
+    expect(text).toContain('id f-1 (major) at src/a.ts:3: old defect');
     expect(text).toContain('Fix diff:');
     expect(text.indexOf('UNTRUSTED')).toBeGreaterThan(text.indexOf('Previous round findings:'));
   });

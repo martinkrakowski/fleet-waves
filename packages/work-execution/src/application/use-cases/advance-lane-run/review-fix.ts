@@ -37,7 +37,7 @@ import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-fact
 import type { AbortWorktreeRunResult, WorktreeRunState } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { RunnerForAttemptResult } from '../../../application/ports/out/RunnerForAttemptPort.out-port.js';
 import { partitionFindingsByScope } from '../../../domain/review-finding-scope.js';
-import { partitionReReviewFindings } from '../../../domain/re-review-scope.js';
+import { partitionReReview } from '../../../domain/re-review-scope.js';
 import { historyEntryOf, selectReviewSeat } from '../../../domain/seat-selection.js';
 import { implementerModelsOfRecords, latestSeatPlanOf, laneReviewSeatOf } from '../gather-seat-selection-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
@@ -397,13 +397,19 @@ async function reviewScopeDispositionOf(
  * `undefined`: the review is then unscoped, exactly as at round 0 (fail
  * closed). Never throws.
  */
+/** The re-review context sent to the reviewer plus the fix-diff files the conductor read from git. */
+interface ReReviewScope {
+  readonly context: ReReviewContext;
+  readonly fixFiles: readonly string[];
+}
+
 async function reReviewContextOf(
   ctx: AdvanceStepContext,
   gathered: GatheredLaneRunFacts,
   latest: AttemptRecord,
   head: string,
   round: number,
-): Promise<ReReviewContext | undefined> {
+): Promise<ReReviewScope | undefined> {
   const reviewRequest = ctx.deps.reviewRequest;
   if (reviewRequest === undefined || round < 1) {
     return undefined;
@@ -457,7 +463,17 @@ async function reReviewContextOf(
         });
       }
     }
-    return { fixBaseSha: priorHead, priorFindings: priorFindings.slice(0, 50) };
+    // The fix-diff files come from git through the artifact port, never from
+    // the reviewer. An unreadable set leaves the review unscoped (fail closed).
+    const host = conductedRunnerOf(latest);
+    const fixFiles =
+      host === null
+        ? null
+        : ((await ctx.deps.artifactPort.readChangedPaths?.(latest.worktreePath, priorHead, head, host)) ?? null);
+    if (fixFiles === null) {
+      return undefined;
+    }
+    return { context: { fixBaseSha: priorHead, priorFindings: priorFindings.slice(0, 50) }, fixFiles };
   } catch {
     return undefined;
   }
@@ -484,14 +500,15 @@ async function recordFollowUpFindings(
 }
 
 /**
- * The journal result of a re-review's failed receipt (owner decision
- * 2026-12-15). The findings that stay blocking are the `[prior]` and
- * `[regression]` ones, any untagged one and every blocker; the `[new]` majors
- * are follow-ups, recorded as dispositions through the port (severity kept,
- * marked `followUp` by the fixed detail `follow-up-findings`). With nothing
- * blocking left the receipt journals `review-passed`; a refused recording
- * keeps `review-failed` (fail closed). A blocker-severity finding is never
- * excluded. Without follow-ups this is exactly `reviewScopeDispositionOf`.
+ * The journal result of a re-review receipt (owner decision 2026-12-15).
+ * Deterministic: a prior finding id without an explicit resolved verdict is
+ * unresolved; a blocker, a finding without a file, and a finding in a prior
+ * finding's file or in a fix-diff file stay blocking; only a major outside
+ * all of those is a follow-up (severity kept, recorded as a disposition,
+ * detail `follow-up-findings`). Unresolved ids with nothing to fix journal
+ * `review-unknown` (the reviewer gave no verdict) so the decider retries and
+ * then parks; with blocking findings the receipt fails as usual. A refused
+ * recording keeps the unscoped mapping (fail closed).
  */
 async function reReviewDispositionOf(
   ctx: AdvanceStepContext,
@@ -500,23 +517,36 @@ async function reReviewDispositionOf(
   head: string,
   receipt: { readonly findings: readonly ReviewRequestFinding[] },
   mapped: { readonly result: 'completed' | 'refused'; readonly reasonCode: LaneRunResultReasonCode; readonly detail: string | null },
+  scope: ReReviewScope,
 ): Promise<typeof mapped> {
-  const partition = partitionReReviewFindings(receipt.findings);
+  const partition = partitionReReview({
+    findings: receipt.findings,
+    prior: scope.context.priorFindings,
+    fixFiles: scope.fixFiles,
+  });
+  const failed = { result: 'completed' as const, reasonCode: 'review-failed' as LaneRunResultReasonCode, detail: null };
+  if (partition.unresolvedPriorIds.length > 0) {
+    return partition.blocking.length > 0
+      ? failed
+      : { result: 'completed', reasonCode: 'review-unknown', detail: 'prior-verdict-missing' };
+  }
   if (partition.followUps.length === 0) {
-    return reviewScopeDispositionOf(ctx, gathered, latest, head, receipt, mapped);
+    return mapped.reasonCode === 'review-failed'
+      ? reviewScopeDispositionOf(ctx, gathered, latest, head, receipt, mapped)
+      : mapped;
   }
   const rest = receipt.findings.filter((finding) => !partition.followUps.includes(finding));
   const followUpIds = partition.followUps.map((finding) => finding.findingId);
   if (partition.blocking.length === 0) {
     const recorded = await recordFollowUpFindings(ctx, latest.id, head, followUpIds);
-    return recorded ? { result: 'completed', reasonCode: 'review-passed', detail: 'follow-up-findings' } : mapped;
+    return recorded ? { result: 'completed', reasonCode: 'review-passed', detail: 'follow-up-findings' } : failed;
   }
-  const scoped = await reviewScopeDispositionOf(ctx, gathered, latest, head, { findings: rest }, mapped);
+  const scoped = await reviewScopeDispositionOf(ctx, gathered, latest, head, { findings: rest }, failed);
   if (scoped.reasonCode !== 'review-passed') {
     return scoped;
   }
   const recorded = await recordFollowUpFindings(ctx, latest.id, head, followUpIds);
-  return recorded ? { ...scoped, detail: 'follow-up-findings' } : mapped;
+  return recorded ? { ...scoped, detail: 'follow-up-findings' } : failed;
 }
 
 interface ReviewInputs {
@@ -786,7 +816,7 @@ export async function performReview(
     briefPackageDigest = latest.briefDigest;
   }
   // Owner decision 2026-12-15: a code-review at round >= 1 is scoped.
-  const reReview =
+  const reReview: ReReviewScope | undefined =
     decision.step === 'code-review' ? await reReviewContextOf(ctx, gathered, latest, head, decision.round) : undefined;
   let outcome: ReviewRequestResult;
   try {
@@ -800,7 +830,7 @@ export async function performReview(
       implementerModel,
       reviewerModel,
       ...(briefText !== undefined ? { briefText, briefManifestRaw, briefPackageDigest } : {}),
-      ...(reReview !== undefined ? { reReview } : {}),
+      ...(reReview !== undefined ? { reReview: reReview.context } : {}),
       nowIso: request.nowIso,
     });
   } catch {
@@ -891,11 +921,13 @@ export async function performReview(
     return pendingReview(reviewDecision);
   }
   const resolved =
-    outcome.outcome === 'receipt' && mapped.reasonCode === 'review-failed'
-      ? reReview !== undefined
-        ? await reReviewDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped)
-        : await reviewScopeDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped)
-      : mapped;
+    outcome.outcome === 'receipt' &&
+    reReview !== undefined &&
+    (mapped.reasonCode === 'review-failed' || mapped.reasonCode === 'review-passed')
+      ? await reReviewDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped, reReview)
+      : outcome.outcome === 'receipt' && mapped.reasonCode === 'review-failed'
+        ? await reviewScopeDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped)
+        : mapped;
   return finishReviewCleared(reviewDecision, resolved.result, resolved.reasonCode, resolved.detail);
 }
 
