@@ -148,6 +148,7 @@ const PARK_REASONS: readonly string[] = [
   "base-refresh-needed",
   "base-refresh-conflict",
   "ci-unreadable",
+  "intent-key-spent",
   "second-review-unavailable",
 ];
 /** A base branch is `main` or `chain/<name>` of lowercase-dash segments. */

@@ -614,3 +614,156 @@ describe('planCollectManifestRetry', () => {
     expect(plan(TRANSIENT_JOURNAL())).toEqual(MINT_RETRY1);
   });
 });
+
+describe('CB26: an ambiguous collect abandoned by a resume takes a fresh key', () => {
+  const unknownCommit = async () => ({ outcome: 'unknown', reason: 'host unreadable', step: 'diff', code: 'diff-error' }) as never;
+  const committed = async () => ({ outcome: 'committed', headCommit: COMMIT, alreadyCommitted: false }) as never;
+
+  async function parkedAmbiguous(): Promise<Harness> {
+    const harness = await makeHarness(GOOD);
+    const deps = harness.deps as unknown as { commitEditOnlyAttempt: { commitEditOnlyAttempt: () => Promise<never> } };
+    deps.commitEditOnlyAttempt = { commitEditOnlyAttempt: unknownCommit };
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'collect', key: collectKey(), result: 'ambiguous' });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'collect' });
+    deps.commitEditOnlyAttempt = { commitEditOnlyAttempt: committed };
+    return harness;
+  }
+
+  it('resume then advance collects under the retry key and the run proceeds', async () => {
+    const harness = await parkedAmbiguous();
+    expect(await resumeWith(harness)).toMatchObject({ outcome: 'resumed', to: 'collecting' });
+    expect(await advance(harness, AFTER)).toEqual({
+      outcome: 'acted', step: 'collect', key: collectKey(1), result: 'completed', reasonCode: 'collected',
+    });
+    expect(harness.collectRequests).toHaveLength(1);
+    const next = await advance(harness, AFTER);
+    expect(next).not.toMatchObject({ outcome: 'refused' });
+    expect(next).not.toMatchObject({ step: 'collect' });
+  });
+
+  it('a restart between the abandon and the mint, and one after it, compute the same retry key and collect once', async () => {
+    const harness = await parkedAmbiguous();
+    const retryIntents = async () => (await collectEntries(harness)).filter((entry) => entry.kind === 'intent' && entry.key === collectKey(1));
+    // First apply: the abandon result lands, then the mint of the retry intent fails (a crash window).
+    const crashing: LaneRunJournalPort = Object.create(harness.runJournal) as LaneRunJournalPort;
+    (crashing as { append: LaneRunJournalPort['append'] }).append = async (entry, fence) =>
+      entry.kind === 'intent' && entry.key === collectKey(1)
+        ? ({ outcome: 'refused', reason: 'journal-refused', detail: null } as never)
+        : harness.runJournal.append(entry, fence);
+    expect(await resumeWith(harness, crashing)).toMatchObject({ outcome: 'refused', reason: 'journal-refused' });
+    expect(await retryIntents()).toHaveLength(0);
+    // A fresh resume use case rebuilds its state from the journal and mints the same key.
+    const restarted = new ResumeLaneRunUseCase({
+      runRepo: harness.runRepo, runJournal: harness.runJournal, newUlid: harness.deps.newUlid, isProxy: types.isProxy,
+    });
+    expect(await restarted.applyPendingResume({ runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, nowIso: RESUME_AT }))
+      .toMatchObject({ outcome: 'resumed', to: 'collecting' });
+    expect(await retryIntents()).toHaveLength(1);
+    // A fresh advance instance (a restart after the mint) reconciles that key: one collect, no retry2.
+    expect(await advance(harness, AFTER)).toMatchObject({ key: collectKey(1), result: 'completed' });
+    await advance(harness, AFTER);
+    expect(await retryIntents()).toHaveLength(1);
+    expect((await collectEntries(harness)).some((entry) => entry.key === collectKey(2))).toBe(false);
+    expect(harness.collectRequests).toHaveLength(1);
+    // The planner over the final journal mints nothing more.
+    expect(planCollectManifestRetry(await harness.runJournal.listForRun(RUN_ID), RUN_ID, 0, types.isProxy)).toEqual({ kind: 'none' });
+  });
+
+  /** A harness whose collect intent append is refused with `refusal` while `active.on` holds (for the key `keyOf`). */
+  async function spentHarness(refusal: 'duplicate-key' | 'journal-refused', key: string = collectKey()) {
+    const harness = await makeHarness(GOOD);
+    const active = { on: true };
+    const spent: LaneRunJournalPort = Object.create(harness.runJournal) as LaneRunJournalPort;
+    (spent as { append: LaneRunJournalPort['append'] }).append = async (entry, fence) =>
+      active.on && entry.kind === 'intent' && entry.key === key
+        ? ({ outcome: 'refused', reason: refusal, detail: null } as never)
+        : harness.runJournal.append(entry, fence);
+    (harness.deps as { runJournal: LaneRunJournalPort }).runJournal = spent;
+    return { harness, active };
+  }
+
+  it('a spent collect key refused duplicate-key on three consecutive passes parks intent-key-spent', async () => {
+    const { harness } = await spentHarness('duplicate-key');
+    expect(await advance(harness)).toMatchObject({ outcome: 'refused', journalRefusal: 'duplicate-key' });
+    expect(await advance(harness)).toMatchObject({ outcome: 'refused', journalRefusal: 'duplicate-key' });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'intent-key-spent', qualifier: null });
+    expect((await harness.runRepo.get(RUN_ID))?.parked?.reason).toBe('intent-key-spent');
+    expect(harness.collectRequests).toHaveLength(0);
+  });
+
+  it('refusals with another reason never park', async () => {
+    const { harness } = await spentHarness('journal-refused');
+    for (let pass = 0; pass < 5; pass += 1) {
+      expect(await advance(harness)).toMatchObject({ outcome: 'refused', journalRefusal: 'journal-refused' });
+    }
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+  });
+
+  it('duplicate-key refusals of a key the collect step does not use never park', async () => {
+    const { harness } = await spentHarness('duplicate-key', collectKey(1));
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'collect', key: collectKey() });
+    for (let pass = 0; pass < 3; pass += 1) {
+      await advance(harness);
+    }
+    expect((await harness.runRepo.get(RUN_ID))?.parked?.reason).not.toBe('intent-key-spent');
+  });
+
+  it('a manifest-unreadable wait between duplicate-key refusals breaks the streak', async () => {
+    const { harness } = await spentHarness('duplicate-key');
+    const dup = { outcome: 'refused', journalRefusal: 'duplicate-key' };
+    expect(await advance(harness)).toMatchObject(dup);
+    expect(await advance(harness)).toMatchObject(dup);
+    // An early return of the collect path: the manifest cannot be read, so the pass waits.
+    harness.serve = { mode: 'null' };
+    expect(await advance(harness)).toEqual(WAITING_UNREADABLE);
+    harness.serve = GOOD;
+    expect(await advance(harness)).toMatchObject(dup);
+    expect(await advance(harness)).toMatchObject(dup);
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'intent-key-spent', qualifier: null });
+  });
+
+  async function resetMarkers(harness: Harness): Promise<number> {
+    const entries = (await harness.deps.executionJournal.listJournalEntriesForAttempt('attempt-example-1')) as readonly { detail?: unknown }[];
+    return entries.filter((entry) => entry.detail === 'intent-key-spent-reset').length;
+  }
+
+  it('quiet passes with no prior refusal write no reset marker', async () => {
+    const harness = await makeHarness({ mode: 'null' });
+    for (let pass = 0; pass < 50; pass += 1) {
+      await advance(harness);
+    }
+    expect(await resetMarkers(harness)).toBe(0);
+  });
+
+  it('one refusal followed by fifty quiet passes writes exactly one reset marker', async () => {
+    const { harness, active } = await spentHarness('duplicate-key');
+    expect(await advance(harness)).toMatchObject({ outcome: 'refused', journalRefusal: 'duplicate-key' });
+    active.on = false;
+    harness.serve = { mode: 'null' };
+    for (let pass = 0; pass < 50; pass += 1) {
+      await advance(harness);
+    }
+    expect(await resetMarkers(harness)).toBe(1);
+  });
+
+  it('non-consecutive refusals do not park: another outcome in between resets the count', async () => {
+    const { harness, active } = await spentHarness('duplicate-key');
+    const dup = { outcome: 'refused', journalRefusal: 'duplicate-key' };
+    expect(await advance(harness)).toMatchObject(dup);
+    expect(await advance(harness)).toMatchObject(dup);
+    // A pass ending in a different refusal ends the run of duplicate-key refusals.
+    const original = (harness.deps.runJournal as { append: LaneRunJournalPort['append'] }).append;
+    (harness.deps.runJournal as { append: LaneRunJournalPort['append'] }).append = async (entry, fence) =>
+      entry.kind === 'intent' && entry.key === collectKey()
+        ? ({ outcome: 'refused', reason: 'journal-refused', detail: null } as never)
+        : original(entry, fence);
+    expect(await advance(harness)).toMatchObject({ outcome: 'refused', journalRefusal: 'journal-refused' });
+    (harness.deps.runJournal as { append: LaneRunJournalPort['append'] }).append = original;
+    expect(active.on).toBe(true);
+    expect(await advance(harness)).toMatchObject(dup);
+    expect(await advance(harness)).toMatchObject(dup);
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'intent-key-spent', qualifier: null });
+  });
+});

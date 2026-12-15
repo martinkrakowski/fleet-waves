@@ -1117,7 +1117,7 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     // unreadable frozen manifest) mints the next collect retry intent so the
     // next advance reads the manifest again; a permanent refusal mints nothing.
     if (resumeTo === 'collecting') {
-      const collectRetry = planCollectManifestRetry(facts.entries, record.runId, record.round, this.deps.isProxy);
+      const collectRetry = planCollectManifestRetry(await this.deps.runJournal.listForRun(record.runId), record.runId, record.round, this.deps.isProxy);
       if (collectRetry.kind === 'mint') {
         const minted = await this.deps.runJournal.append(
           laneRunIntentEntry(this.deps.newUlid(), runId, collectRetry.key, null, nowIso),
