@@ -398,6 +398,22 @@ describe('removeFanOutCandidateWorktree refuses locked, branch-mismatch, escapin
     expect(calls).toEqual([]);
   });
 
+  it('refuses absolute normalised paths longer than 4096 characters', async () => {
+    const { executor, calls } = fakeExecutor({ 'config -z': CONFIG_TRUSTED });
+    const adapter = makeAdapter(executor);
+    const longTail = 'a'.repeat(4097);
+    const overlong: readonly unknown[] = [
+      makeRemoveFanOutRequest({ clonePath: `${CLONE}/${longTail}` }),
+      makeRemoveFanOutRequest({ worktreeRoot: `${WORKTREE_ROOT}/${longTail}` }),
+      makeRemoveFanOutRequest({ worktreePath: `${WORKTREE_C1}/${longTail}` }),
+    ];
+    for (const input of overlong) {
+      const result = await adapter.removeFanOutCandidateWorktree(input);
+      expect(result).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    }
+    expect(calls).toEqual([]);
+  });
+
   it('refuses an over-wide request with more than 16 own keys', async () => {
     const { executor, calls } = fakeExecutor({});
     const adapter = makeAdapter(executor);

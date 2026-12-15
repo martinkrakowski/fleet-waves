@@ -2899,18 +2899,21 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'unknown', reason: 'no executor for the recorded host' };
     }
 
-    // 3. Validate paths are absolute and normalised; worktreePath must be under worktreeRoot;
-    //    all paths must be outside the clone.
+    // 3. Validate paths are absolute, normalised and at most 4096 characters;
+    //    worktreePath must be under worktreeRoot; all paths must be outside the clone.
     const clonePath = snapRecord['clonePath'];
     const worktreeRoot = snapRecord['worktreeRoot'];
     const worktreePath = snapRecord['worktreePath'];
     const expectedBranch = snapRecord['expectedBranch'];
     if (
       typeof clonePath !== 'string' ||
+      clonePath.length > 4096 ||
       !isAbsoluteNormalisedPath(clonePath) ||
       typeof worktreeRoot !== 'string' ||
+      worktreeRoot.length > 4096 ||
       !isAbsoluteNormalisedPath(worktreeRoot) ||
       typeof worktreePath !== 'string' ||
+      worktreePath.length > 4096 ||
       !isAbsoluteNormalisedPath(worktreePath) ||
       worktreePath.startsWith(clonePath) ||
       worktreePath.startsWith(`${clonePath}/`) ||
