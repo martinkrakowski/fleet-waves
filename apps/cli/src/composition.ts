@@ -40,7 +40,7 @@ import { composeKnowledge } from './composition/knowledge.js';
 import { composeEvidence } from './composition/evidence.js';
 import { composeExecutionHosts } from './composition/work-execution-hosts.js';
 import { composeExecution } from './composition/work-execution.js';
-import { composeConductor } from './composition/conductor.js';
+import { composeConductor, resolveGraceReapConfig } from './composition/conductor.js';
 import { composeDaemon, type ComposedDaemon } from './composition/daemon.js';
 import { newUlid } from './ulid.js';
 import { composeTelemetry, type TelemetryConfiguredState, type TelemetryPolicyView } from './composition/telemetry.js';
@@ -1780,6 +1780,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
 
   const { conductor } = composeConductor({
     stateDir,
+    graceReap: resolveGraceReapConfig(options?.env ?? process.env, options?.installation),
     laneRunRepository,
     laneRunJournal,
     evidence,
