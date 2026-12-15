@@ -299,6 +299,8 @@ interface Harness {
   setAttentionAnswer(answer: LaneRunParkNoticeResult | 'throw'): void;
   setQuestionAnswer(answer: LaneRunParkNoticeResult | 'throw'): void;
   setForgeReadAnswer(answer: ReadPullRequestResult | 'throw'): void;
+  /** CB25: the CI state the fake CiStatePort reports, and the head it reports it for (undefined: the asked head). */
+  setCiAnswer(state: 'pending' | 'passed' | 'failed' | 'unknown'): void;
   setAncestryAnswer(answer: ContainsCommitResult | 'throw'): void;
   updateAttempt(attempt: AttemptRecord): Promise<void>;
   addWorkOrder(workOrder: WorkOrderRecord): void;
@@ -396,6 +398,7 @@ async function makeHarness(
   const queueQueries: MergeQueueListQuery[] = [];
   const queue: MergeQueueEntryRecord[] = [];
   let enqueueAnswer: MergeEnqueueDecision | 'throw' | undefined;
+  let ciAnswer: 'pending' | 'passed' | 'failed' | 'unknown' = 'passed';
   let listAnswer: readonly MergeQueueEntryRecord[] | 'throw' | undefined | { readonly notAList: true };
   const recordParkAttentionCalls: LaneRunParkRequest[] = [];
   const askParkQuestionCalls: LaneRunParkRequest[] = [];
@@ -533,6 +536,9 @@ async function makeHarness(
         headSha: request.expectedHeadSha,
       }),
     },
+    ciState: {
+      readHeadCiState: async (request: { headSha: string }) => ({ headSha: request.headSha, state: ciAnswer, reason: 'read' }),
+    } as never,
     newUlid: makeUlidMinter(),
     autoMergeEnabled,
     ...(options.wireQueue === false
@@ -562,6 +568,14 @@ async function makeHarness(
             },
           },
           mergeQueue: {
+            dropMergeEntry: async (command: { entryId: string }) => {
+              portCalls.push('queue-drop');
+              const index = queue.findIndex((entry) => entry.entryId === command.entryId);
+              if (index >= 0) {
+                queue[index] = { ...queue[index]!, state: 'dropped', reason: 'operator-dropped' } as MergeQueueEntryRecord;
+              }
+              return { outcome: 'dropped' } as never;
+            },
             listMergeEntries: async (query: MergeQueueListQuery): Promise<readonly MergeQueueEntryRecord[]> => {
               queueQueries.push(query);
               portCalls.push('queue-list');
@@ -683,6 +697,9 @@ async function makeHarness(
     },
     setForgeReadAnswer: (answer) => {
       forgeReadAnswer = answer;
+    },
+    setCiAnswer: (state) => {
+      ciAnswer = state;
     },
     setAncestryAnswer: (answer) => {
       ancestryAnswer = answer;
@@ -1093,6 +1110,45 @@ describe('AdvanceLaneRunUseCase merge-enqueue (KS7b)', () => {
       expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'merge-train' });
     }
     expect(await resultsOf(harness, enqueueKey())).toEqual([]);
+  });
+
+  it('CB25: red CI while merging drops the entry and leaves merging for a fix round, once across a restart', async () => {
+    const harness = await queueHarness();
+    await advance(harness);
+    harness.setCiAnswer('failed');
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'merge-dropped', detail: 'checks' });
+    expect(harness.portCalls).toContain('queue-drop');
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(await resultsOf(harness, enqueueKey())).toHaveLength(1);
+  });
+
+  it('CB25: red CI before any enqueue never enqueues the red head', async () => {
+    const harness = await queueHarness();
+    harness.setCiAnswer('failed');
+    await advance(harness);
+    expect(harness.enqueueRequests).toHaveLength(0);
+    // whatever the first advance did, the run is never left merging with a live entry on a red head
+    for (let i = 0; i < 3; i += 1) {
+      await advance(harness);
+    }
+    expect(harness.queue.every((entry) => entry.state === 'dropped')).toBe(true);
+  });
+
+  it('CB25: pending CI keeps the run waiting on the queue', async () => {
+    const harness = await queueHarness();
+    await advance(harness);
+    harness.setCiAnswer('pending');
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+    expect(harness.portCalls).not.toContain('queue-drop');
+  });
+
+  it('CB25: a crash after the queue drop but before the journal write still gets the fix round', async () => {
+    const harness = await queueHarness();
+    await advance(harness);
+    harness.queue[0] = { ...harness.queue[0]!, state: 'dropped', reason: 'operator-dropped' } as MergeQueueEntryRecord;
+    harness.setCiAnswer('failed');
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'merge-dropped', detail: 'checks' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
   });
 
   it('an unreadable, absent or wrongly shaped queue answer waits and never reaches merged', async () => {

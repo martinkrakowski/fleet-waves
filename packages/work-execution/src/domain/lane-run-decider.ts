@@ -1646,7 +1646,9 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
           // The queue merged the head but the forge read does not say so yet.
           return WAIT_FACTS_INCONSISTENT;
         case 'dropped-fixable':
-          return afterFailure(record.round, 'merge-queue');
+          // CB25: a drop for failed checks with the head's CI read failed is the CI failure: no rounds
+          // left parks `ci-failed-no-rounds`, the clear reason.
+          return afterFailure(record.round, facts.ci === 'failed' ? 'ci' : 'merge-queue');
         case 'held':
           return park('owner-merge', null);
         case 'stuck':
