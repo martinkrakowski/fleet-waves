@@ -412,7 +412,7 @@ async function reReviewContextOf(
   latest: AttemptRecord,
   head: string,
   round: number,
-): Promise<ReReviewScope | 'over-cap' | undefined> {
+): Promise<ReReviewScope | 'over-cap' | 'fix-files-unreadable' | undefined> {
   const reviewRequest = ctx.deps.reviewRequest;
   if (reviewRequest === undefined || round < 1) {
     return undefined;
@@ -478,7 +478,7 @@ async function reReviewContextOf(
         ? null
         : ((await ctx.deps.artifactPort.readChangedPaths?.(latest.worktreePath, priorHead, head, host)) ?? null);
     if (fixFiles === null) {
-      return undefined;
+      return 'fix-files-unreadable';
     }
     return { context: { fixBaseSha: priorHead, priorFindings }, fixFiles };
   } catch {
@@ -826,7 +826,11 @@ export async function performReview(
   const reReviewRead =
     decision.step === 'code-review' ? await reReviewContextOf(ctx, gathered, latest, head, decision.round) : undefined;
   const priorOverCap = reReviewRead === 'over-cap';
-  const reReview: ReReviewScope | undefined = reReviewRead === 'over-cap' ? undefined : reReviewRead;
+  // A strict fallback of the re-review scope (over the cap, or fix files unreadable) keeps
+  // the receipt's own verdict: no out-of-path disposition may turn a failure into a pass.
+  const strictFallback = priorOverCap || reReviewRead === 'fix-files-unreadable';
+  const reReview: ReReviewScope | undefined =
+    reReviewRead === 'over-cap' || reReviewRead === 'fix-files-unreadable' ? undefined : reReviewRead;
   let outcome: ReviewRequestResult;
   try {
     outcome = await ctx.deps.reviewRequest!.requestReview({
@@ -934,7 +938,7 @@ export async function performReview(
     reReview !== undefined &&
     (mapped.reasonCode === 'review-failed' || mapped.reasonCode === 'review-passed')
       ? await reReviewDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped, reReview)
-      : outcome.outcome === 'receipt' && mapped.reasonCode === 'review-failed'
+      : outcome.outcome === 'receipt' && mapped.reasonCode === 'review-failed' && !strictFallback
         ? await reviewScopeDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped)
         : mapped;
   // An unscoped (strict) verdict because the prior findings exceeded the cap says so.
