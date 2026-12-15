@@ -334,13 +334,13 @@ describe('peer-message-records', () => {
     );
     const observer = { orchestratorId: 'm2', role: 'observer' };
     const shadow = { orchestratorId: 'm3', role: 'shadow' };
-    expect(routePeerMessage(toAll, audience, isProxy)).toEqual({ ok: true, reaches: ['primary'] });
-    expect(routePeerMessage(toAll, shadow, isProxy)).toEqual({ ok: true, reaches: ['shadow'] });
-    expect(routePeerMessage(toAll, observer, isProxy)).toEqual({ ok: true, reaches: ['observer'] });
+    expect(routePeerMessage(toAll, audience, isProxy)).toEqual({ ok: true, reaches: true });
+    expect(routePeerMessage(toAll, shadow, isProxy)).toEqual({ ok: true, reaches: true });
+    expect(routePeerMessage(toAll, observer, isProxy)).toEqual({ ok: true, reaches: true });
     const toPrimary = acceptedMessage(acceptPeerMessagePost(orchestratorNotePost(), isProxy));
-    expect(routePeerMessage(toPrimary, audience, isProxy)).toEqual({ ok: true, reaches: ['primary'] });
-    expect(routePeerMessage(toPrimary, shadow, isProxy)).toEqual({ ok: true, reaches: [] });
-    expect(routePeerMessage(toPrimary, observer, isProxy)).toEqual({ ok: true, reaches: [] });
+    expect(routePeerMessage(toPrimary, audience, isProxy)).toEqual({ ok: true, reaches: true });
+    expect(routePeerMessage(toPrimary, shadow, isProxy)).toEqual({ ok: true, reaches: false });
+    expect(routePeerMessage(toPrimary, observer, isProxy)).toEqual({ ok: true, reaches: false });
     const toSession = acceptedMessage(
       acceptPeerMessagePost(
         orchestratorNotePost({ target: { kind: 'session', orchestratorId: 'peer9' } }),
@@ -349,9 +349,9 @@ describe('peer-message-records', () => {
     );
     expect(routePeerMessage(toSession, { orchestratorId: 'peer9', role: 'shadow' }, isProxy)).toEqual({
       ok: true,
-      reaches: ['peer9'],
+      reaches: true,
     });
-    expect(routePeerMessage(toSession, audience, isProxy)).toEqual({ ok: true, reaches: [] });
+    expect(routePeerMessage(toSession, audience, isProxy)).toEqual({ ok: true, reaches: false });
     expect(refusedCode(routePeerMessage(toPrimary, null, isProxy))).toBe('invalid-target');
     expect(refusedCode(routePeerMessage(toPrimary, { role: 'primary' }, isProxy))).toBe('invalid-target');
     expect(

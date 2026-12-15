@@ -812,18 +812,17 @@ export function decidePeerIdempotency(
  * who is listening, any malformed audience — including a hostile one — is a
  * bad target, so every decode or shape failure is `invalid-target`, never
  * `reaches`. A valid audience is exactly `{ orchestratorId, role }` with the
- * id pattern and a sender role. On success `reaches` names the audience's own
- * identity when the target reaches it, and is empty when it does not: an
- * `all` target reaches every role including `observer`, a `primary` or
- * `shadow` target reaches only that role, and a `session` target reaches only
- * its own `orchestratorId`.
+ * id pattern and a sender role. On success `reaches` is `true` when the target
+ * reaches the audience and `false` when it does not: an `all` target reaches
+ * every role including `observer`, a `primary` or `shadow` target reaches only
+ * that role, and a `session` target reaches only its own `orchestratorId`.
  */
 export function routePeerMessage(
   message: unknown,
   audience: unknown,
   isProxy: IsProxy,
 ):
-  | { readonly ok: true; readonly reaches: readonly string[] }
+  | { readonly ok: true; readonly reaches: boolean }
   | { readonly ok: false; readonly code: 'invalid-record' | 'invalid-target' } {
   if (!isParsedRecord(message)) {
     return { ok: false, code: 'invalid-record' };
@@ -857,11 +856,9 @@ export function routePeerMessage(
   }
   const target = message.target;
   if (target.kind === 'role') {
-    const reached = target.role === 'all' || target.role === audienceRole;
-    return { ok: true, reaches: reached ? [audienceRole] : [] };
+    return { ok: true, reaches: target.role === 'all' || target.role === audienceRole };
   }
-  const reached = target.orchestratorId === audienceId;
-  return { ok: true, reaches: reached ? [audienceId] : [] };
+  return { ok: true, reaches: target.orchestratorId === audienceId };
 }
 
 /**
