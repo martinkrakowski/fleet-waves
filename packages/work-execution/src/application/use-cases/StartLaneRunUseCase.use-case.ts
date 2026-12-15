@@ -1099,7 +1099,6 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     seatTool: 'opencode' | 'agy',
     projectScope: ProjectHostScope,
   ): Promise<{ readonly ok: true; readonly host: StartReservedHost } | { readonly ok: false; readonly result: StartLaneRunResult }> {
-    const deps = this.deps!;
     const refreshed = await this.refreshHeld(request);
     if (!refreshed.ok) {
       return refreshed;
