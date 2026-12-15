@@ -105,4 +105,15 @@ describe('resolved verdicts must cite the prior finding file', () => {
     expect([...resolvedPriorIdsOf([f('nit', '[resolved] p-1', './src/a.ts')], PRIOR)]).toEqual(['p-1']);
     expect([...resolvedPriorIdsOf([f('nit', '[resolved] p-1', null)], PRIOR)]).toEqual([]);
   });
+
+  it.each([
+    ['prior with a file, verdict with the same file', 'src/a.ts', 'src/a.ts', true],
+    ['prior with a file, path-less verdict', 'src/a.ts', null, false],
+    ['path-less prior, verdict with a file', null, 'src/a.ts', false],
+    ['path-less prior, path-less verdict', null, null, true],
+    ['unparseable prior path, path-less verdict', '..//x', null, true],
+  ])('%s', (_name, priorPath, verdictPath, clears) => {
+    const ids = resolvedPriorIdsOf([f('nit', '[resolved] p-1', verdictPath)], [{ findingId: 'p-1', filePath: priorPath }]);
+    expect(ids.has('p-1')).toBe(clears);
+  });
 });

@@ -68,11 +68,12 @@ export function resolvedPriorIdsOf(
     }
     // A verdict clears a known prior id only when it cites the same (normalised) file.
     const id = match[1]!;
-    const wanted = priorFile.get(id);
-    if (wanted !== undefined && wanted !== null) {
-      const expected = normalisedRepoPathOf(wanted, worktreePath);
+    if (priorFile.has(id)) {
+      // Path-less matches path-less only; otherwise the normalised files must be equal.
+      const wanted = priorFile.get(id);
+      const expected = typeof wanted === 'string' ? normalisedRepoPathOf(wanted, worktreePath) : null;
       const cited = typeof finding.filePath === 'string' ? normalisedRepoPathOf(finding.filePath, worktreePath) : null;
-      if (expected === null || cited === null || expected !== cited) {
+      if (expected !== cited) {
         continue;
       }
     }
