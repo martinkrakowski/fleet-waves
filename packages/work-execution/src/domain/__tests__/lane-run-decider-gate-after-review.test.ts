@@ -1,0 +1,174 @@
+import { describe, expect, it } from 'vitest';
+
+import { LaneRun } from '../entities/LaneRun.js';
+import type { LaneRunRecord } from '../lane-run-records.js';
+import { nextLaneRunAction } from '../lane-run-decider.js';
+import type { LaneRunDecision, LaneRunFacts } from '../lane-run-decider.js';
+
+const RUN_ID = 'run-01JB0000000000000000000000';
+const NOW = '2026-10-27T10:00:00.000Z';
+const HEAD = '0123456789ab';
+const GATE_KEY = `${RUN_ID}/r0/gate/0@${HEAD}`;
+
+const BASE_RECORD = {
+  version: 1,
+  runId: RUN_ID,
+  workOrderId: 'wo-example-1',
+  tier: 2,
+  seatPlanRef: 'a'.repeat(64),
+  cursors: { 'first-pass': 0, fix: null, review: null },
+  round: 0,
+  attemptIds: ['attempt-example-1'],
+  prNumber: null,
+  parked: null,
+  parkCount: 0,
+  lease: null,
+  revision: 1,
+  runPolicyRevision: 'policy-example-1',
+};
+
+
+function record(overrides: Record<string, unknown> = {}): LaneRunRecord {
+  const result = LaneRun.create({ ...BASE_RECORD, ...overrides });
+  expect(result.success).toBe(true);
+  if (!result.success) {
+    throw new Error('fixture must be a valid LaneRun record');
+  }
+  return result.value.toRecord();
+}
+
+function attemptFact(): NonNullable<LaneRunFacts['attempt']> {
+  return {
+    attemptId: 'attempt-example-1',
+    round: 0,
+    seatIndex: 0,
+    phase: 'ended',
+    stopReason: 'none',
+    deadlineIso: null,
+    stopsIssued: 0,
+    dispatchResult: 'started',
+    collection: null,
+  };
+}
+
+function baseFacts(overrides: Partial<LaneRunFacts> = {}): LaneRunFacts {
+  return {
+    state: 'gating',
+    halted: false,
+    stopMode: null,
+    stopRequestedAtIso: null,
+    stopGraceMinutes: 45,
+    pendingIntent: null,
+    admission: 'admitted',
+    costCeilingReached: false,
+    implementerSeat: { ok: true, seatIndex: 0 },
+    reviewSeat: { ok: true, seatIndex: 0 },
+    roundSeatIndexes: [],
+    attempt: attemptFact(),
+    head12: HEAD,
+    acceptedHead12: null,
+    gate: 'none',
+    gateCongestion: null,
+    gateUnknown: null,
+    briefCheck: { verdict: 'none', seatIndex: null, retries: 0 },
+    codeReview: { verdict: 'none', seatIndex: null, retries: 0 },
+    preMerge: 'none',
+    premergePost: 'none',
+    mergeEnqueue: 'none',
+    acceptance: 'none',
+    acceptanceRetry: null,
+    ci: 'pending',
+    pr: null,
+    refusedStep: null,
+    merge: { oneWayDoor: false, policyGrant: true },
+    ...overrides,
+  };
+}
+
+function gateIntent(
+  reconciliation: 'unread' | 'ambiguous' = 'unread',
+  key: string = GATE_KEY,
+): NonNullable<LaneRunFacts['pendingIntent']> {
+  return { key, step: 'gate', reconciliation };
+}
+
+const ABANDON_ON_REVIEW: LaneRunDecision = { kind: 'abandon-gate', key: GATE_KEY, cause: 'review-failed' };
+const failed = { verdict: 'failed', seatIndex: 0, retries: 0 } as const;
+const passed = { verdict: 'passed', seatIndex: 0, retries: 0 } as const;
+const pending = { verdict: 'pending', seatIndex: 0, retries: 0 } as const;
+const unknown = { verdict: 'unknown', seatIndex: 0, retries: 0 } as const;
+
+describe('lane run decider: a failed review abandons the pending gate (GAR1)', () => {
+  it('review FAIL over an unread gate abandons it', () => {
+    const facts = baseFacts({ pendingIntent: gateIntent(), gate: 'pending', briefCheck: failed });
+    expect(nextLaneRunAction(record(), facts, NOW)).toEqual(ABANDON_ON_REVIEW);
+  });
+
+  it('after the abandon the run enters fixing with no gate retry', () => {
+    const facts = baseFacts({ pendingIntent: null, gate: 'unknown', gateUnknown: { retry: 0, operatorAbandoned: false }, briefCheck: failed });
+    expect(nextLaneRunAction(record(), facts, NOW)).toEqual({ kind: 'enter', to: 'fixing' });
+  });
+
+  it('a restart before the abandon repeats the same decision, and after it the same enter (one fix round)', () => {
+    const rec = record();
+    const before = baseFacts({ pendingIntent: gateIntent(), gate: 'pending', briefCheck: failed });
+    expect(nextLaneRunAction(rec, before, NOW)).toEqual(nextLaneRunAction(rec, before, NOW));
+    const after = baseFacts({ pendingIntent: null, gate: 'unknown', briefCheck: failed });
+    expect(nextLaneRunAction(rec, after, NOW)).toEqual({ kind: 'enter', to: 'fixing' });
+    // Already fixing: the fixing rules, not another enter, decide.
+    const fixing = baseFacts({ state: 'fixing', pendingIntent: null, gate: 'unknown', briefCheck: failed });
+    expect(nextLaneRunAction(rec, fixing, NOW)).not.toEqual({ kind: 'enter', to: 'fixing' });
+  });
+
+  it('review PASS keeps reconciling the gate', () => {
+    const facts = baseFacts({ pendingIntent: gateIntent(), gate: 'pending', briefCheck: passed });
+    expect(nextLaneRunAction(record(), facts, NOW)).toEqual({ kind: 'reconcile', step: 'gate', key: GATE_KEY });
+  });
+
+  it('review pending keeps reconciling the gate', () => {
+    const facts = baseFacts({ pendingIntent: gateIntent(), gate: 'pending', briefCheck: pending });
+    expect(nextLaneRunAction(record(), facts, NOW)).toEqual({ kind: 'reconcile', step: 'gate', key: GATE_KEY });
+  });
+
+  it('review unknown keeps reconciling the gate', () => {
+    const facts = baseFacts({ pendingIntent: gateIntent(), gate: 'pending', briefCheck: unknown });
+    expect(nextLaneRunAction(record(), facts, NOW)).toEqual({ kind: 'reconcile', step: 'gate', key: GATE_KEY });
+  });
+
+  it('a failed review in round 2 keeps today path (no abandon: it would park, not fix)', () => {
+    const facts = baseFacts({ pendingIntent: gateIntent(), gate: 'pending', briefCheck: failed });
+    expect(nextLaneRunAction(record({ round: 2, attemptIds: ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'], cursors: { 'first-pass': 0, fix: 0, review: null } }), facts, NOW)).toEqual({ kind: 'reconcile', step: 'gate', key: GATE_KEY });
+  });
+
+  it('a passed gate with a failed review still goes through the review step to fixing', () => {
+    const facts = baseFacts({ gate: 'passed', briefCheck: failed });
+    expect(nextLaneRunAction(record(), facts, NOW)).toEqual({ kind: 'enter', to: 'brief-check' });
+  });
+
+  it('a failed gate still takes its own path', () => {
+    const facts = baseFacts({ gate: 'failed', gateFailed: { retry: 1, failedCount: 2 }, briefCheck: passed });
+    expect(nextLaneRunAction(record(), facts, NOW)).toEqual({ kind: 'enter', to: 'fixing' });
+  });
+
+  it('a halt or a stop is not overridden by the review abandon', () => {
+    const halted = baseFacts({ halted: true, pendingIntent: gateIntent(), gate: 'pending', briefCheck: failed });
+    expect(nextLaneRunAction(record(), halted, NOW)).not.toEqual(ABANDON_ON_REVIEW);
+    const graceful = baseFacts({ stopMode: 'graceful', pendingIntent: gateIntent(), gate: 'pending', briefCheck: failed });
+    expect(nextLaneRunAction(record(), graceful, NOW)).not.toEqual(ABANDON_ON_REVIEW);
+  });
+
+  it('a gate key of another head is inconsistent, never abandoned', () => {
+    const otherKey = `${RUN_ID}/r0/gate/0@ba9876543210`;
+    const facts = baseFacts({ pendingIntent: gateIntent('unread', otherKey), gate: 'pending', briefCheck: failed });
+    expect(nextLaneRunAction(record(), facts, NOW)).toEqual({ kind: 'wait', reason: 'facts-inconsistent' });
+  });
+
+  it('never enters a merge-bound state from a pending gate', () => {
+    for (const review of [failed, passed, pending, unknown]) {
+      const facts = baseFacts({ pendingIntent: null, gate: 'pending', briefCheck: review, codeReview: review });
+      const decision = nextLaneRunAction(record(), facts, NOW);
+      expect(decision).not.toMatchObject({ kind: 'enter', to: 'accepting' });
+      expect(decision).not.toMatchObject({ kind: 'enter', to: 'merging' });
+    }
+  });
+});

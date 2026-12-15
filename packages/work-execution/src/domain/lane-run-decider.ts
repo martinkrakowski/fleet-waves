@@ -642,7 +642,7 @@ export type LaneRunDecision =
   | { readonly kind: 'enter'; readonly to: LaneRunStateValue }
   | { readonly kind: 'park'; readonly reason: LaneRunParkReason; readonly qualifier: string | null;
       readonly parkedFrom: LaneRunStateValue; readonly reasonCode?: 'uncertain' }
-  | { readonly kind: 'abandon-gate'; readonly key: string }
+  | { readonly kind: 'abandon-gate'; readonly key: string; readonly cause?: 'review-failed' }
   | { readonly kind: 'wait'; readonly reason: LaneRunWaitReason }
   | { readonly kind: 'done' };
 
@@ -1252,7 +1252,25 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       return enter('gating');
     };
 
+    /**
+     * GAR1: a review at the current head has a conclusive `failed` verdict and the
+     * run still has a fix round (round 0 or 1), so the head's gate is no longer worth
+     * waiting for. A failed review at round 2 parks either way, so it keeps today's path.
+     */
+    const reviewFailedLeadsToFix = (): boolean =>
+      (facts.briefCheck.verdict === 'failed' || facts.codeReview.verdict === 'failed') &&
+      afterLaneRunFailure(record.round, 'brief-check').kind === 'enter';
+
     const gatingRules = (): LaneRunDecision => {
+      // GAR1: the gate of a head whose review already failed is abandoned or never
+      // retried: a gate that is pending, unknown (including one abandoned for this reason)
+      // or congested goes straight to the fix round. A decided gate keeps its own rules.
+      if (
+        reviewFailedLeadsToFix() &&
+        (facts.gate === 'pending' || facts.gate === 'unknown' || facts.gate === 'congested')
+      ) {
+        return afterFailure(record.round, 'brief-check');
+      }
       // GD1: a fresh gate acts when there is no gate intent at the head at all,
       // or when the latest gate intent at the head belongs to an earlier round
       // (a re-gate of a clean gate-driven fix round runs this round's own run 0;
@@ -1707,6 +1725,33 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         return WAIT_FACTS_INCONSISTENT;
       }
       return { kind: 'abandon-gate', key: facts.pendingIntent.key };
+    }
+
+    // GAR1: a conclusive failed review at the current head that leads to a fix round
+    // abandons the head's still-unread gate intent instead of waiting for it (the detached
+    // job is not killed; a later gate result for the key is refused by the journal). A
+    // pending, unknown or absent review keeps the gate wait, and a passed review still needs
+    // its green gate: this only ever sends the run to a fix round, never towards a merge.
+    if (
+      facts.state === 'gating' &&
+      facts.stopMode === null &&
+      !facts.halted &&
+      facts.pendingIntent !== null &&
+      facts.pendingIntent.step === 'gate' &&
+      facts.pendingIntent.reconciliation === 'unread' &&
+      reviewFailedLeadsToFix()
+    ) {
+      const parsedGate = parseLaneRunKey(facts.pendingIntent.key);
+      if (
+        parsedGate === null ||
+        parsedGate.kind !== 'step' ||
+        parsedGate.step !== 'gate' ||
+        parsedGate.runId !== record.runId ||
+        parsedGate.head12 !== facts.head12
+      ) {
+        return WAIT_FACTS_INCONSISTENT;
+      }
+      return { kind: 'abandon-gate', key: facts.pendingIntent.key, cause: 'review-failed' };
     }
 
     // G3a: an unread intent without a result is reconciled first, in any state —

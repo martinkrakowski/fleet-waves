@@ -282,11 +282,13 @@ export async function performAbandonGate(ctx: AdvanceStepContext,
   decision: Extract<LaneRunDecision, { kind: 'abandon-gate' }>,
   request: AdvanceLaneRunRequest,
 ): Promise<AdvanceLaneRunResult> {
-  const resultRefusal = await appendRunResult(ctx, request, decision.key, 'overtaken', 'gate-abandoned-on-stop');
+  // GAR1: the same close, for a head whose review already failed (cause `review-failed`).
+  const reasonCode = decision.cause === 'review-failed' ? 'gate-abandoned-on-review-fail' : 'gate-abandoned-on-stop';
+  const resultRefusal = await appendRunResult(ctx, request, decision.key, 'overtaken', reasonCode);
   if (resultRefusal !== null) {
     return refusedResult(resultRefusal);
   }
-  return { outcome: 'acted', step: 'gate', key: decision.key, result: 'overtaken', reasonCode: 'gate-abandoned-on-stop' };
+  return { outcome: 'acted', step: 'gate', key: decision.key, result: 'overtaken', reasonCode };
 }
 
 /**
