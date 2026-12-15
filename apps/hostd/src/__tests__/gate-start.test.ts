@@ -228,6 +228,22 @@ describe('gate.start handler', () => {
     }
   });
 
+  it('a new gate on a worktree supersedes a still-running earlier gate job of the same worktree', async () => {
+    const fx = await fixture();
+    const first = handlerFor(fx, ['/bin/sh', '-c', 'sleep 60'], { metaWaitMs: 400 });
+    const firstDir = path.join(fx.stateDir, JOB_REF);
+    expect(resultOf(await first.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await until(() => existsSync(path.join(firstDir, 'pid')));
+    const oldPid = pidFrom(path.join(firstDir, 'pid'));
+    expect(alive(oldPid)).toBe(true);
+
+    const secondRef = `${'b'.repeat(24)}-c1`;
+    const second = handlerFor(fx, ['/bin/sh', '-c', 'sleep 1'], { metaWaitMs: 400 });
+    expect(resultOf(await second.handle(startArgs(fx, { jobRef: secondRef, runId: 'run-2' })))).toMatchObject({ state: 'RUNNING' });
+    await until(() => !alive(oldPid), 5_000);
+    expect(alive(oldPid)).toBe(false);
+  });
+
   it('the gate child receives an allow-listed environment without hostd secret-looking variables', async () => {
     const fx = await fixture();
     const allowed = ['PATH', 'HOME', 'TMPDIR', 'LANG'];

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { laneRunConductEntry, laneRunResultEntry, laneRunFixRoundGateDriven } from '../lane-run-step-facts.js';
 import { LaneRun } from '../entities/LaneRun.js';
 import type { LaneRunRecord } from '../lane-run-records.js';
 import { nextLaneRunAction } from '../lane-run-decider.js';
@@ -112,12 +113,22 @@ describe('lane run decider: a failed review abandons the pending gate (GAR1)', (
   it('a restart before the abandon repeats the same decision, and after it the same enter (one fix round)', () => {
     const rec = record();
     const before = baseFacts({ pendingIntent: gateIntent(), gate: 'pending', briefCheck: failed });
-    expect(nextLaneRunAction(rec, before, NOW)).toEqual(nextLaneRunAction(rec, before, NOW));
+    expect(nextLaneRunAction(rec, before, NOW)).toEqual(ABANDON_ON_REVIEW);
     const after = baseFacts({ pendingIntent: null, gate: 'unknown', briefCheck: failed });
     expect(nextLaneRunAction(rec, after, NOW)).toEqual({ kind: 'enter', to: 'fixing' });
     // Already fixing: the fixing rules, not another enter, decide.
     const fixing = baseFacts({ state: 'fixing', pendingIntent: null, gate: 'unknown', briefCheck: failed });
     expect(nextLaneRunAction(rec, fixing, NOW)).not.toEqual({ kind: 'enter', to: 'fixing' });
+  });
+
+  it('review FAIL over an ambiguous gate intent abandons it instead of retrying the gate', () => {
+    const facts = baseFacts({ pendingIntent: gateIntent('ambiguous'), gate: 'unknown', briefCheck: failed });
+    expect(nextLaneRunAction(record(), facts, NOW)).toEqual(ABANDON_ON_REVIEW);
+  });
+
+  it('an ambiguous gate intent without a failed review still retries', () => {
+    const facts = baseFacts({ pendingIntent: gateIntent('ambiguous'), gate: 'unknown', briefCheck: pending });
+    expect(nextLaneRunAction(record(), facts, NOW)).toMatchObject({ kind: 'act', step: 'gate' });
   });
 
   it('review PASS keeps reconciling the gate', () => {
@@ -170,5 +181,24 @@ describe('lane run decider: a failed review abandons the pending gate (GAR1)', (
       expect(decision).not.toMatchObject({ kind: 'enter', to: 'accepting' });
       expect(decision).not.toMatchObject({ kind: 'enter', to: 'merging' });
     }
+  });
+});
+
+describe('laneRunFixRoundGateDriven after a review-driven abandon (GAR1)', () => {
+  const gateFail = [
+    laneRunConductEntry('01JB0000000000000000000010', RUN_ID, 'gating', NOW),
+    laneRunResultEntry('01JB0000000000000000000011', RUN_ID, GATE_KEY, 'completed', 'gate-failed', NOW),
+    laneRunConductEntry('01JB0000000000000000000012', RUN_ID, 'fixing', NOW),
+  ];
+  it('a gate failure drives the fix round', () => {
+    expect(laneRunFixRoundGateDriven(gateFail, RUN_ID)).toBe(true);
+  });
+  it('a gate abandoned for a failed review does not', () => {
+    const entries = [
+      gateFail[0]!,
+      laneRunResultEntry('01JB0000000000000000000011', RUN_ID, GATE_KEY, 'overtaken', 'gate-abandoned-on-review-fail', NOW),
+      gateFail[2]!,
+    ];
+    expect(laneRunFixRoundGateDriven(entries, RUN_ID)).toBe(false);
   });
 });

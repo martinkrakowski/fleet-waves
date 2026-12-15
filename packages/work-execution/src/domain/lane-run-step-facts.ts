@@ -761,7 +761,15 @@ export function laneRunFixRoundGateDriven(entries: unknown, runId: unknown): boo
       return false;
     }
     const states: string[] = [];
+    // GAR1: the run's latest result before each conduct; a gate abandoned because a review
+    // failed is a review-driven transition, never a gate-driven one.
+    let lastResultReason: unknown = null;
+    const reasonBefore: unknown[] = [];
     for (const snapshot of snapshots) {
+      if (snapshot !== null && snapshot.kind === 'result' && snapshot.runId === runId) {
+        lastResultReason = snapshot.reasonCode;
+        continue;
+      }
       if (
         snapshot === null || snapshot.kind !== 'conduct' || snapshot.runId !== runId ||
         typeof snapshot.state !== 'string'
@@ -774,13 +782,14 @@ export function laneRunFixRoundGateDriven(entries: unknown, runId: unknown): boo
         continue;
       }
       states.push(snapshot.state);
+      reasonBefore.push(lastResultReason);
     }
     const latestFixing = states.lastIndexOf('fixing');
     if (latestFixing < 1) {
       // No fixing conduct, or none that a preceding conduct could have driven.
       return false;
     }
-    return states[latestFixing - 1] === 'gating';
+    return states[latestFixing - 1] === 'gating' && reasonBefore[latestFixing] !== 'gate-abandoned-on-review-fail';
   } catch {
     return false;
   }

@@ -16,6 +16,7 @@ import {
   laneRunConductEntry,
   laneRunIntentEntry,
   laneRunResultEntry,
+  laneRunFixRoundGateDriven,
 } from '../../../domain/lane-run-step-facts.js';
 import { laneRunJournalState } from '../../../domain/lane-run-journal.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
@@ -283,16 +284,43 @@ describe('AdvanceLaneRunUseCase gate after a failed review (GAR1)', () => {
     expect(harness.gateRequests).toHaveLength(0);
   });
 
-  it('the next advance enters fixing once, and a repeat advance does not enter fixing again', async () => {
+  it('after a restart two more advances give exactly one fix round and one abandon result', async () => {
     const harness = await gatingWithReview('review-failed');
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', reasonCode: 'gate-abandoned-on-review-fail' });
+
+    // A restart is a fresh use case over the same journal: advance twice more.
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
     await advance(harness);
 
-    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
     const entries = await harness.runJournal.listForRun(RUN_ID);
     expect(laneRunJournalState(entries, RUN_ID)).toBe('fixing');
-    const fixingConducts = entries.filter((entry) => entry.kind === 'conduct' && entry.reasonCode === 'fixing');
-    expect(fixingConducts.length).toBeLessThanOrEqual(1);
+    const fixingConducts = entries.filter((entry) => entry.kind === 'conduct' && entry.state === 'fixing');
+    expect(fixingConducts).toHaveLength(1);
+    const gateResults = entries.filter((entry) => entry.kind === 'result' && entry.key === gateKey());
+    expect(gateResults).toHaveLength(1);
+    expect(gateResults[0]).toMatchObject({ outcome: 'overtaken', reasonCode: 'gate-abandoned-on-review-fail' });
+    expect(entries.filter((entry) => entry.kind === 'intent' && entry.key === gateKey())).toHaveLength(1);
     expect(harness.gateRequests).toHaveLength(0);
+  });
+
+  it('an ambiguous gate intent with a failed review is abandoned, never retried', async () => {
+    const harness = await gatingWithReview('review-failed');
+    const amb = await harness.runJournal.append(
+      laneRunResultEntry(harness.deps.newUlid(), RUN_ID, gateKey(), 'ambiguous', 'gate-unknown', NOW),
+    );
+    expect(amb.outcome).toBe('appended');
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'gate', reasonCode: 'gate-abandoned-on-review-fail' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(harness.gateRequests).toHaveLength(0);
+  });
+
+  it('the fix round after an abandon is review-driven, so a no-commit fix still parks fix-no-progress', async () => {
+    const harness = await gatingWithReview('review-failed');
+    await advance(harness);
+    await advance(harness);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(laneRunFixRoundGateDriven(entries, RUN_ID)).toBe(false);
   });
 
   it('a gate result arriving late for the abandoned head is refused', async () => {

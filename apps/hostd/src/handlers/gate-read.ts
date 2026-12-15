@@ -341,3 +341,46 @@ export function createGateListHandler(options: GateReadOptions): { handle(args: 
     },
   };
 }
+
+/**
+ * GAR1: a new gate on a worktree supersedes any still-running earlier gate job of the same
+ * worktree (an abandoned gate keeps running to its own deadline otherwise and overlaps the
+ * next gate in the fix worktree). Best effort and verified: a job is signalled only when
+ * its `worktree` marker equals `worktree` and its recorded pid is a live process whose
+ * command line names that job directory; its whole process group is then killed.
+ * Returns the number of jobs signalled.
+ */
+export function supersedeWorktreeJobs(stateRoot: string, worktree: string, exceptJobDir: string): number {
+  let dir: Dir;
+  try {
+    dir = opendirSync(stateRoot);
+  } catch {
+    return 0;
+  }
+  let signalled = 0;
+  try {
+    let examined = 0;
+    for (let entry = dir.readSync(); entry !== null && examined < GATE_LIST_MAX_ENTRIES; entry = dir.readSync()) {
+      if (!GATE_JOB_REF_PATTERN.test(entry.name)) continue;
+      const jobDir = `${stateRoot}/${entry.name}`;
+      if (jobDir === exceptJobDir) continue;
+      examined += 1;
+      try {
+        if (!lstatSync(jobDir).isDirectory()) continue;
+        const marker = readTextFile(`${jobDir}/worktree`);
+        if (!marker.ok || marker.text.trim() !== worktree) continue;
+        const pidRead = parsePid(jobDir);
+        if (!pidRead.ok || pidRead.pid === null || !isAlive(pidRead.pid, jobDir)) continue;
+        process.kill(-pidRead.pid, 'SIGKILL');
+        signalled += 1;
+      } catch {
+        continue;
+      }
+    }
+  } catch {
+    return signalled;
+  } finally {
+    dir.closeSync();
+  }
+  return signalled;
+}

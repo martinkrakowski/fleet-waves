@@ -6,7 +6,7 @@ import { decodeGateStartArgs } from '@fleet/hostd-protocol';
 import type { ConfigLoadResult } from '../config.js';
 import { resolveConfinedGateJobDir, resolveConfinedWorktree } from '../paths.js';
 import type { VerbHandlerOutcome } from '../session.js';
-import { createGatePollHandler } from './gate-read.js';
+import { createGatePollHandler, supersedeWorktreeJobs } from './gate-read.js';
 
 export interface GateStartOptions {
   readonly config: ConfigLoadResult;
@@ -277,6 +277,15 @@ export function createGateStartHandler(options: GateStartOptions): GateStartHand
         removeJobDir(jobDir);
         return answer('ERROR');
       }
+      // GAR1: record the worktree so a later gate on it can supersede this job, and supersede
+      // any earlier still-running job of the same worktree (an abandoned gate) first.
+      try {
+        writeFileSync(path.join(jobDir, 'worktree'), `${worktree.realPath}\n`, { flag: 'wx', mode: 0o600 });
+      } catch {
+        removeJobDir(jobDir);
+        return answer('ERROR');
+      }
+      supersedeWorktreeJobs(config.gateStateDir, worktree.realPath, jobDir);
       const spawnArgs = [
         process.execPath,
         supervisor,

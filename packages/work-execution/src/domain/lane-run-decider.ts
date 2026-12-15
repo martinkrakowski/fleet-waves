@@ -1728,7 +1728,7 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
     }
 
     // GAR1: a conclusive failed review at the current head that leads to a fix round
-    // abandons the head's still-unread gate intent instead of waiting for it (the detached
+    // abandons the head's still-unread or ambiguous gate intent (never retried) instead of waiting for it (the detached
     // job is not killed; a later gate result for the key is refused by the journal). A
     // pending, unknown or absent review keeps the gate wait, and a passed review still needs
     // its green gate: this only ever sends the run to a fix round, never towards a merge.
@@ -1738,7 +1738,7 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       !facts.halted &&
       facts.pendingIntent !== null &&
       facts.pendingIntent.step === 'gate' &&
-      facts.pendingIntent.reconciliation === 'unread' &&
+      (facts.pendingIntent.reconciliation === 'unread' || facts.pendingIntent.reconciliation === 'ambiguous') &&
       reviewFailedLeadsToFix()
     ) {
       const parsedGate = parseLaneRunKey(facts.pendingIntent.key);
