@@ -21,6 +21,7 @@
 
 import { GIT_CONFIG_ARGS } from './LaneDiffCheckAdapter.adapter.js';
 import * as path from 'node:path';
+import { types } from 'node:util';
 
 import {
   WorktreePathRefusedError,
@@ -43,7 +44,7 @@ import type {
   VerifyArtifactManifestRequest,
 } from '../../application/ports/out/AttemptArtifactPort.out-port.js';
 import { parseBaseBranch } from '../../domain/base-branch.js';
-import { LANE_DIFF_SECRET_PATTERNS, containsSecretShape, isSafeSshHost } from '@fleet/shared';
+import { LANE_DIFF_SECRET_PATTERNS, containsSecretShape, isSafeSshHost, snapshotPlainData } from '@fleet/shared';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
@@ -2877,28 +2878,28 @@ export class WorkspaceAdapter implements WorkspacePort {
   async removeFanOutCandidateWorktree(
     rawRequest: unknown,
   ): Promise<RemoveFanOutCandidateWorktreeResult> {
-    // 1. Snapshot the request once with a bounded hostile-input snapshot.
-    let snap: Record<string, unknown> | null;
-    try {
-      snap = snapshotPlainDataRecord(rawRequest);
-    } catch {
+    // 1. Snapshot the request once with a bounded hostile-input snapshot
+    //    (explicit `maxKeys: 16`; never the unbounded record snapshot) and a
+    //    proxy detector: any refusal is `invalid-request` before any command.
+    const snap = snapshotPlainData(rawRequest, types.isProxy, {
+      maxKeys: 16,
+    });
+    if (!snap.ok || typeof snap.value !== 'object' || snap.value === null || Array.isArray(snap.value)) {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
-    if (snap === null) {
-      return { outcome: 'refused', reason: 'invalid-request' };
-    }
+    const snapRecord = snap.value as Record<string, unknown>;
 
     // 2. Validate recorded host name.
-    const recordedHost = snap['recordedHost'];
+    const recordedHost = snapRecord['recordedHost'];
     if (typeof recordedHost !== 'object' || recordedHost === null) {
       return { outcome: 'unknown', reason: 'no executor for the recorded host' };
     }
 
     // 3. Destructure fields with type narrowing.
-    const clonePath = snap['clonePath'];
-    const worktreeRoot = snap['worktreeRoot'];
-    const worktreePath = snap['worktreePath'];
-    const expectedBranch = snap['expectedBranch'];
+    const clonePath = snapRecord['clonePath'];
+    const worktreeRoot = snapRecord['worktreeRoot'];
+    const worktreePath = snapRecord['worktreePath'];
+    const expectedBranch = snapRecord['expectedBranch'];
 
     // 4. Validate paths are absolute and normalised; worktreePath must be under worktreeRoot;
     //    all paths must be outside the clone.
@@ -3032,22 +3033,22 @@ export class WorkspaceAdapter implements WorkspacePort {
   async deleteSiblingBranch(
     rawRequest: unknown,
   ): Promise<DeleteSiblingBranchResult> {
-    // 1. Snapshot the request once with a bounded hostile-input snapshot.
-    let snap: Record<string, unknown> | null;
-    try {
-      snap = snapshotPlainDataRecord(rawRequest);
-    } catch {
+    // 1. Snapshot the request once with a bounded hostile-input snapshot
+    //    (explicit `maxKeys: 16`; never the unbounded record snapshot) and a
+    //    proxy detector: any refusal is `invalid-request` before any command.
+    const snap = snapshotPlainData(rawRequest, types.isProxy, {
+      maxKeys: 16,
+    });
+    if (!snap.ok || typeof snap.value !== 'object' || snap.value === null || Array.isArray(snap.value)) {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
-    if (snap === null) {
-      return { outcome: 'refused', reason: 'invalid-request' };
-    }
+    const snapRecord = snap.value as Record<string, unknown>;
 
     // 2. Validate clonePath is absolute and normalised, <=4096 chars.
-    const clonePath = snap['clonePath'];
-    const runId = snap['runId'];
-    const branch = snap['branch'];
-    const recordedHost = snap['recordedHost'];
+    const clonePath = snapRecord['clonePath'];
+    const runId = snapRecord['runId'];
+    const branch = snapRecord['branch'];
+    const recordedHost = snapRecord['recordedHost'];
 
     if (
       typeof clonePath !== 'string' ||
