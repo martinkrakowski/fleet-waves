@@ -346,9 +346,11 @@ export function createGateListHandler(options: GateReadOptions): { handle(args: 
  * GAR1: a new gate on a worktree marks every earlier job of the same worktree that has not
  * ended as superseded, by writing a `superseded` marker into that job's own directory. No
  * process is signalled here: each job's own supervisor reads its marker and stops its own
- * child, so a reused pid can never be confused with it. Returns the number of markers written.
+ * child, so a reused pid can never be confused with it. Returns the number of markers written, or
+ * `'truncated'` when the scan hit GATE_LIST_MAX_ENTRIES before seeing every job (the caller refuses
+ * the start rather than risk an overlap with an unseen job).
  */
-export function markSupersededWorktreeJobs(stateRoot: string, worktree: string, exceptJobDir: string): number {
+export function markSupersededWorktreeJobs(stateRoot: string, worktree: string, exceptJobDir: string): number | 'truncated' {
   let dir: Dir;
   try {
     dir = opendirSync(stateRoot);
@@ -358,8 +360,9 @@ export function markSupersededWorktreeJobs(stateRoot: string, worktree: string, 
   let marked = 0;
   try {
     let examined = 0;
-    for (let entry = dir.readSync(); entry !== null && examined < GATE_LIST_MAX_ENTRIES; entry = dir.readSync()) {
+    for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
       if (!GATE_JOB_REF_PATTERN.test(entry.name)) continue;
+      if (examined >= GATE_LIST_MAX_ENTRIES) return 'truncated';
       const jobDir = `${stateRoot}/${entry.name}`;
       if (jobDir === exceptJobDir) continue;
       examined += 1;

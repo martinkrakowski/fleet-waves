@@ -364,7 +364,11 @@ export function createGateStartHandler(options: GateStartOptions): GateStartHand
         removeJobDir(jobDir);
         return answer('ERROR');
       }
-      markSupersededWorktreeJobs(config.gateStateDir, worktree.realPath, jobDir);
+      if (markSupersededWorktreeJobs(config.gateStateDir, worktreePath, jobDir) === 'truncated') {
+        // The scan could not see every job: refuse (retryable) rather than risk overlapping an unseen one.
+        removeJobDir(jobDir);
+        return { ok: false, code: 'busy' };
+      }
       const spawnArgs = [
         process.execPath,
         supervisor,

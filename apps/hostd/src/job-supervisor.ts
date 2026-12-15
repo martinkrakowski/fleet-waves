@@ -187,14 +187,31 @@ function runJob(args: SupervisorArgs, key: string): void {
   // The supervisor owns its child by handle, so it stops that child itself (TERM, then KILL
   // after a grace period); no pid read from disk is ever signalled.
   let supersedeStarted = false;
+  let hardKillDone = false;
+  let pendingExit: { readonly code: number | null; readonly signal: NodeJS.Signals | null } | undefined;
+  // The group id is the pid of our own spawned child (detached: its own group leader).
+  const pgid = child.pid;
+  const groupHasMembers = (): boolean => {
+    if (pgid === undefined) return false;
+    try {
+      process.kill(-pgid, 0);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+    }
+  };
   const supersedePoll = setInterval(() => {
     if (finished || supersedeStarted || !existsSync(path.join(args.jobDir, 'superseded'))) return;
     supersedeStarted = true;
     signalOwnGroup(child, 'SIGTERM');
+    // After the grace period the group is always probed and killed if any member is left: the
+    // leader (`timeout`) exiting on TERM must not cancel the kill of a TERM-ignoring command.
     const hard = setTimeout(() => {
-      if (!finished) killGroup(child);
+      if (groupHasMembers()) killGroup(child);
+      hardKillDone = true;
+      if (pendingExit !== undefined) finalizeExit(pendingExit.code, pendingExit.signal);
     }, SUPERSEDE_GRACE_MS);
-    hard.unref();
+    void hard;
   }, SUPERSEDE_POLL_MS);
   supersedePoll.unref();
   child.once('error', (error: NodeJS.ErrnoException) => {
@@ -206,6 +223,16 @@ function runJob(args: SupervisorArgs, key: string): void {
   });
   child.once('exit', (code, signal) => {
     if (finished) return;
+    // A superseded job whose group still has members keeps the supervisor alive until the
+    // grace-period group kill has run; only then is the exit record written.
+    if (supersedeStarted && !hardKillDone && groupHasMembers()) {
+      pendingExit = { code, signal };
+      return;
+    }
+    finalizeExit(code, signal);
+  });
+  function finalizeExit(code: number | null, signal: NodeJS.Signals | null): void {
+    if (finished) return;
     finished = true;
     clearTimeout(backup);
     clearInterval(supersedePoll);
@@ -215,7 +242,7 @@ function runJob(args: SupervisorArgs, key: string): void {
     const mac = createHmac('sha256', key).update(`${args.jobRef}|${rc}|${ended}`).digest('hex');
     writeExitRecord(args.jobDir, rc, ended, mac);
     process.exit(0);
-  });
+  }
 }
 
 async function main(): Promise<void> {

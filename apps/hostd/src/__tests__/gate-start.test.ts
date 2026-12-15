@@ -313,6 +313,43 @@ describe('gate.start handler', () => {
     expect(alive(grandchild)).toBe(false);
   }, 40_000);
 
+  it('a superseded job whose leader exits on TERM still loses a TERM-ignoring command and its grandchild', async () => {
+    const fx = await fixture();
+    const argv = [
+      '/bin/sh',
+      '-c',
+      '(trap "" TERM; sleep 300 & echo $! > "$TMPDIR/../gc"; wait) & echo $! > "$TMPDIR/../sub"; wait',
+    ];
+    const firstDir = path.join(fx.stateDir, JOB_REF);
+    const first = handlerFor(fx, argv, { metaWaitMs: 400 });
+    expect(resultOf(await first.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await until(() => existsSync(path.join(firstDir, 'gc')) && readFileSync(path.join(firstDir, 'gc'), 'utf8').trim() !== '');
+    await until(() => existsSync(path.join(firstDir, 'sub')) && readFileSync(path.join(firstDir, 'sub'), 'utf8').trim() !== '');
+    const sub = pidFrom(path.join(firstDir, 'sub'));
+    const grandchild = pidFrom(path.join(firstDir, 'gc'));
+    expect(alive(sub)).toBe(true);
+    expect(alive(grandchild)).toBe(true);
+
+    const second = handlerFor(fx, ['/bin/sh', '-c', 'sleep 1'], { metaWaitMs: 400 });
+    await second.handle(startArgs(fx, { jobRef: `${'b'.repeat(24)}-c1`, runId: 'run-2' }));
+    await until(() => !alive(sub) && !alive(grandchild), 25_000);
+    expect(alive(sub)).toBe(false);
+    expect(alive(grandchild)).toBe(false);
+    await until(() => existsSync(path.join(firstDir, 'exit')), 10_000);
+    expect(existsSync(path.join(firstDir, 'exit'))).toBe(true);
+  }, 60_000);
+
+  it('a start is refused busy, writing nothing, when the supersede scan cannot see every job', async () => {
+    const fx = await fixture();
+    await mkdir(fx.stateDir, { recursive: true, mode: 0o700 });
+    for (let index = 0; index < 513; index += 1) {
+      await mkdir(path.join(fx.stateDir, `${index.toString(16).padStart(24, '0')}-c1`));
+    }
+    const handler = handlerFor(fx, ['/bin/sh', '-c', 'exit 0'], { metaWaitMs: 400 });
+    expect(await handler.handle(startArgs(fx))).toEqual({ ok: false, code: 'busy' });
+    expect(existsSync(path.join(fx.stateDir, JOB_REF))).toBe(false);
+  });
+
   it('each gate attempt runs with its own TMPDIR under its job dir', async () => {
     const fx = await fixture();
     const argv = ['/bin/sh', '-c', 'printf %s "$TMPDIR" > "$TMPDIR/../tmpval"'];
