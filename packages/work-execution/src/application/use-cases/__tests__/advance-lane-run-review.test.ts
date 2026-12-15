@@ -4209,6 +4209,32 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
     });
   });
 
+  it('a scoped re-review never runs the out-of-path disposition: a major in a fix-diff file outside the lane paths fails', async () => {
+    const { harness, recorded } = await roundOneHarness();
+    const laneReads: string[] = [];
+    Object.assign(harness.deps, {
+      artifactPort: {
+        ...harness.deps.artifactPort,
+        // The lane's changed set lacks the fix file; the fix diff (base A) has it.
+        readChangedPaths: async (_wt: string, base: string, head: string) => {
+          if (base === COMMIT_A) {
+            return ['src/a.ts', 'src/fix.ts'];
+          }
+          laneReads.push(head);
+          return ['src/a.ts'];
+        },
+      },
+    });
+    answerWith(harness, [
+      RESOLVED,
+      { findingId: 'rcpt-1:f-1', severity: 'major', summary: 'the fix breaks this', filePath: 'src/fix.ts', line: 2 },
+    ]);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', reasonCode: 'review-failed' });
+    // The disposition reads the lane's changed set at the reviewed head; it was never invoked.
+    expect(laneReads).not.toContain(COMMIT_B);
+    expect(recorded).toHaveLength(0);
+  });
+
   it('a crash-recovered reconcile stays strict: no scoping without the prior verdicts', async () => {
     const { harness, recorded } = await roundOneHarness();
     const key = roundKey(1, HEAD12_B);

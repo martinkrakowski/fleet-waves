@@ -540,7 +540,6 @@ async function recordFollowUpFindings(
  */
 async function reReviewDispositionOf(
   ctx: AdvanceStepContext,
-  gathered: GatheredLaneRunFacts,
   latest: AttemptRecord,
   head: string,
   receipt: { readonly findings: readonly ReviewRequestFinding[] },
@@ -558,23 +557,17 @@ async function reReviewDispositionOf(
       ? failed
       : { result: 'completed', reasonCode: 'review-unknown', detail: 'prior-verdict-missing' };
   }
+  // A scoped re-review's verdict comes solely from the deterministic partition:
+  // the out-of-path disposition (`reviewScopeDispositionOf`) never runs here.
   if (partition.followUps.length === 0) {
-    return mapped.reasonCode === 'review-failed'
-      ? reviewScopeDispositionOf(ctx, gathered, latest, head, receipt, mapped)
-      : mapped;
+    return mapped;
   }
-  const rest = receipt.findings.filter((finding) => !partition.followUps.includes(finding));
   const followUpIds = partition.followUps.map((finding) => finding.findingId);
   if (partition.blocking.length === 0) {
     const recorded = await recordFollowUpFindings(ctx, latest.id, head, followUpIds);
     return recorded ? { result: 'completed', reasonCode: 'review-passed', detail: 'follow-up-findings' } : failed;
   }
-  const scoped = await reviewScopeDispositionOf(ctx, gathered, latest, head, { findings: rest }, failed);
-  if (scoped.reasonCode !== 'review-passed') {
-    return scoped;
-  }
-  const recorded = await recordFollowUpFindings(ctx, latest.id, head, followUpIds);
-  return recorded ? { ...scoped, detail: 'follow-up-findings' } : failed;
+  return failed;
 }
 
 interface ReviewInputs {
@@ -958,7 +951,7 @@ export async function performReview(
     outcome.outcome === 'receipt' &&
     reReview !== undefined &&
     (mapped.reasonCode === 'review-failed' || mapped.reasonCode === 'review-passed')
-      ? await reReviewDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped, reReview)
+      ? await reReviewDispositionOf(ctx, latest, head, outcome.receipt, mapped, reReview)
       : outcome.outcome === 'receipt' && mapped.reasonCode === 'review-failed' && scopeDecision.kind === 'none'
         ? await reviewScopeDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped)
         : mapped;
