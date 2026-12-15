@@ -514,7 +514,7 @@ function prefixExplicitlyAllowsProtected(
  * still matches. The shell twin carries the same exemption.
  */
 const DOCUMENTED_EXAMPLE_VALUES: readonly RegExp[] = [
-  /(?<![A-Za-z0-9])AKIAIOSFODNN7EXAMPLE(?![0-9A-Z])/g,
+  /(?<![A-Za-z0-9_])AKIAIOSFODNN7EXAMPLE(?![A-Za-z0-9_])/g,
 ];
 
 function withoutDocumentedExamples(text: string): string {
@@ -566,8 +566,12 @@ function secretFindings(
     (a, b) => a.line - b.line,
   );
   for (const added of lines) {
+    // The example-key exemption applies to the aws-access-key rule only; every
+    // other rule scans the unmodified line.
     const scanned = withoutDocumentedExamples(added.text);
-    const matched = matchers.filter(({ matcher }) => matcher.test(scanned));
+    const matched = matchers.filter(({ name, matcher }) =>
+      matcher.test(name === "aws-access-key" ? scanned : added.text),
+    );
     if (matched.length === 0) continue;
     const remaining = baseCounts.get(added.text) ?? 0;
     if (remaining > 0) {

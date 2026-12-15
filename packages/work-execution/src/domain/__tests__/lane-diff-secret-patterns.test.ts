@@ -333,11 +333,27 @@ describe("documented example key exemption (both twins)", () => {
     "key = " + "Z" + example,
     // One documented example does not hide a second, real-shaped value on the line.
     `${example} ${"AKIA" + "QWERTYUIOP234567"}`,
+    // One-character near-miss of the example (still key-shaped).
+    "key = " + "AKIA" + "IOSFODNN7EXAMPLF",
+    // Lowercase or underscore suffix is not a token boundary.
+    "key = " + example + "a",
+    "key = " + example + "_",
+    "key = " + "_" + example,
+  ];
+  // Other rules must still fire on a line that carries the example.
+  const crossPattern: readonly { rule: string; line: string }[] = [
+    { rule: "password-assignment", line: "password: " + `"${example}"` },
+    {
+      rule: "basic-auth-url",
+      line: "https://" + "alice" + ":" + "supersecret1" + "@" + example + ".example.invalid/x",
+    },
+    { rule: "token-assignment", line: "token: " + `"${example}.abcdefgh"` },
   ];
 
   it("TS: the documented example alone passes, real-shaped values still fail", () => {
     for (const line of fakeLines) expect(tsRules(line)).toEqual([]);
     for (const line of realShaped) expect(tsRules(line)).toEqual(["aws-access-key"]);
+    for (const c of crossPattern) expect(tsRules(c.line)).toContain(c.rule);
   });
 
   it("shell: the documented example alone passes, real-shaped values still fail", { timeout: 60_000 }, () => {
@@ -348,5 +364,9 @@ describe("documented example key exemption (both twins)", () => {
     realShaped.forEach((line, i) => (reals[`real-${i}`] = line));
     const hits = runScript(reals);
     realShaped.forEach((_, i) => expect(hits.has(`real-${i}:aws-access-key`)).toBe(true));
+    const cross: Record<string, string> = {};
+    crossPattern.forEach((c, i) => (cross[`cross-${i}`] = c.line));
+    const crossHits = runScript(cross);
+    crossPattern.forEach((c, i) => expect(crossHits.has(`cross-${i}:${c.rule}`)).toBe(true));
   });
 });
