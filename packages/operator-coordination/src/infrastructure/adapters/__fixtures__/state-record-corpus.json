@@ -1,0 +1,43 @@
+[
+  {
+    "requestId": "01J00000000000000000000AG1",
+    "revision": 1,
+    "kind": "dispatch-attempt",
+    "projectId": "example-project",
+    "target": { "attemptId": "attempt-example-0001" },
+    "requestedBy": { "via": "web", "sessionId": "session-example-0001" },
+    "createdAtIso": "2026-12-01T00:00:00.000Z",
+    "expiresAtIso": "2026-12-01T00:30:00.000Z",
+    "updatedAtIso": "2026-12-01T00:00:00.000Z",
+    "state": "queued",
+    "fence": 0,
+    "claimCount": 0,
+    "claim": null,
+    "deferredUntilIso": null,
+    "reason": null,
+    "linked": null
+  },
+  {
+    "schemaVersion": 1,
+    "requestId": "01J00000000000000000000AG2",
+    "revision": 2,
+    "kind": "start-lane-run",
+    "projectId": "example-project",
+    "target": { "workOrderId": "work-order-example-0002" },
+    "requestedBy": { "via": "web", "sessionId": "session-example-0002" },
+    "createdAtIso": "2026-12-01T00:05:00.000Z",
+    "expiresAtIso": "2026-12-01T00:35:00.000Z",
+    "updatedAtIso": "2026-12-01T00:06:00.000Z",
+    "state": "claimed",
+    "fence": 1,
+    "claimCount": 0,
+    "claim": {
+      "orchestratorId": "orchestrator-example",
+      "fence": 1,
+      "leaseUntilIso": "2026-12-01T00:08:00.000Z"
+    },
+    "deferredUntilIso": null,
+    "reason": null,
+    "linked": null
+  }
+]
