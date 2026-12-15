@@ -522,6 +522,7 @@ async function makeHarness(
     attemptRepo,
     executionJournal,
     artifactPort: {
+      readTrackedPaths: async () => ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/ex-2.ts', 'src/ex.ts', 'src/fix.ts', 'src/other-1.ts', 'src/other-2.ts', 'src/other.ts', 'src/outside.ts'],
       readChangedPaths: async (worktreePath, baseCommit, headCommit, recordedHost) => {
         changedPathReads.push({ worktreePath, baseCommit, headCommit, recordedHost });
         if (changedPathsError !== null) {

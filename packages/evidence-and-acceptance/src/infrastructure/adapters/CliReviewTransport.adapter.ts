@@ -19,6 +19,7 @@ import { join } from 'node:path';
 
 import type { RunIndependentReviewRequest } from '../../application/ports/out/IndependentReviewPort.out-port.js';
 import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
+import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
 import {
   DEFAULT_REVIEW_TIMEOUT_MS,
@@ -237,7 +238,12 @@ function cliKindPromptPlan(kind: unknown): KindPromptPlan {
   return plan;
 }
 
-export function buildEmbeddedReviewPrompt(request: RunIndependentReviewRequest, diff: string, nonce: string): string {
+export function buildEmbeddedReviewPrompt(
+  request: RunIndependentReviewRequest,
+  diff: string,
+  nonce: string,
+  fixDiff: string | null = null,
+): string {
   // Every lane-written text in this prompt goes through `wrapUntrusted`.
   const wrappedDiff = wrapUntrusted({ label: 'diff', text: diff, nonce });
   const diffSection = `Diff:\n${wrappedDiff}`;
@@ -294,6 +300,9 @@ export function buildEmbeddedReviewPrompt(request: RunIndependentReviewRequest, 
     }
   } else {
     sections.push(plan.instructions);
+    if (request.kind === 'code-review' && request.reReview !== undefined) {
+      sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
+    }
   }
 
   sections.push(REVIEW_REPLY_CONTRACT);
@@ -429,17 +438,25 @@ function buildAndValidateCliPrompt(
   options: CliReviewTransportOptions,
   request: RunIndependentReviewRequest,
   diff: string,
+  fixDiff: string | null = null,
 ): { prompt: string; isAgy: boolean; isGrok: boolean } {
   const nonce = (options.makeNonce ?? defaultNonce)();
   // The tool is the template's program, so a copied template is still agy or grok.
   const isAgy = options.argvTemplate[0] === 'agy';
   const isGrok = options.argvTemplate[0] === 'grok';
-  const basePrompt = buildEmbeddedReviewPrompt(request, diff, nonce);
-  // Headless agy auto-denies shell commands and then answers empty, so its
-  // prompt starts with the no-shell preamble; the grok prompt is unchanged.
-  const prompt = isAgy ? `${AGY_NO_SHELL_PREAMBLE}\n\n${basePrompt}` : basePrompt;
-  const bytes = Buffer.byteLength(prompt, 'utf8');
   const maxPromptBytes = options.maxPromptBytes ?? MAX_CLI_PROMPT_BYTES;
+  const promptWith = (fix: string | null): string => {
+    const basePrompt = buildEmbeddedReviewPrompt(request, diff, nonce, fix);
+    // Headless agy auto-denies shell commands and then answers empty, so its
+    // prompt starts with the no-shell preamble; the grok prompt is unchanged.
+    return isAgy ? `${AGY_NO_SHELL_PREAMBLE}\n\n${basePrompt}` : basePrompt;
+  };
+  // The fix diff is extra context: it never pushes a prompt over the cap.
+  let prompt = promptWith(fixDiff);
+  if (fixDiff !== null && Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) {
+    prompt = promptWith(null);
+  }
+  const bytes = Buffer.byteLength(prompt, 'utf8');
   if (bytes > maxPromptBytes) {
     const bytesText = String(bytes);
     const maxText = String(maxPromptBytes);
@@ -567,7 +584,15 @@ export function createCliReviewTransport(
 ): (request: RunIndependentReviewRequest) => Promise<IndependentReviewTransportResult> {
   return async (request: RunIndependentReviewRequest): Promise<IndependentReviewTransportResult> => {
     const { before, statusBefore, diff } = await validateRequestAndReadLocation(options, request);
-    const { prompt, isAgy, isGrok } = buildAndValidateCliPrompt(options, request, diff);
+    let fixDiff: string | null = null;
+    if (request.reReview !== undefined && request.kind === 'code-review') {
+      try {
+        fixDiff = boundedFixDiff(await options.location.readDiff(request.reReview.fixBaseSha, request.candidateHeadSha));
+      } catch {
+        fixDiff = null;
+      }
+    }
+    const { prompt, isAgy, isGrok } = buildAndValidateCliPrompt(options, request, diff, fixDiff);
 
     // 6. Prepare the scratch layout, then substitute the fixed argv template.
     const scratch = await (options.makeScratchDir ?? defaultMakeScratchDir)();

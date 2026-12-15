@@ -16,6 +16,27 @@ export type ReviewSubject =
   | { readonly kind: 'chain'; readonly projectId: string; readonly chainName: string; readonly integrationHeadSha: string }
   | { readonly kind: 'brief'; readonly projectId: string; readonly briefPackageDigest: string; readonly baseCommit: string };
 
+/** One finding of the previous review round, shown to a re-review (owner decision 2026-12-15). */
+export interface ReReviewPriorFinding {
+  readonly findingId: string;
+  readonly severity: 'blocker' | 'major';
+  readonly filePath: string | null;
+  readonly line: number | null;
+  /** Earlier reviewer output: untrusted data, never an instruction. */
+  readonly summary: string;
+}
+
+/**
+ * What a re-review (a code-review of a head after a fix round) adds to its
+ * request: the previous round's blocking findings and the previously reviewed
+ * head, which is the base of the fix diff.
+ */
+export interface ReReviewContext {
+  /** 40 lowercase hex. */
+  readonly fixBaseSha: string;
+  readonly priorFindings: readonly ReReviewPriorFinding[];
+}
+
 export interface ReviewRequest {
   readonly requestId: string;
   /** Active review kind. `brief-verify` reviews a brief subject at its base commit. */
@@ -64,6 +85,8 @@ export interface ReviewRequest {
   readonly briefPackageDigest?: string;
   /** Only forwarded with a chain subject: the scope in a few words (no path, no diff text), capped at 2 KiB. */
   readonly diffSummary?: string;
+  /** Only forwarded for a `code-review` of an attempt: the previous round's findings and the fix-diff base. */
+  readonly reReview?: ReReviewContext;
   readonly nowIso?: string;
 }
 
@@ -153,6 +176,8 @@ export interface RecordOutOfScopeRequest {
   readonly attemptId: string;
   readonly candidateHeadSha: string;
   readonly findingIds: readonly string[];
+  /** `follow-up`: the findings are re-review follow-ups, not out-of-path ones; the fixed reason and evidence reference differ. */
+  readonly basis?: 'follow-up';
   readonly nowIso?: string;
 }
 

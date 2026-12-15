@@ -1201,4 +1201,25 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
       return null;
     }
   }
+
+  /** The exact tracked paths at a commit (`git ls-tree`); any throw or a non-hex commit is null (fail closed). */
+  async readTrackedPaths(
+    worktreePath: string,
+    headCommit: string,
+    recordedHost?: AttemptRunnerRecord | null,
+  ): Promise<readonly string[] | null> {
+    if (!COMMIT_HEX.test(headCommit)) {
+      return null;
+    }
+    try {
+      const stdout = await this.runGit(
+        worktreePath,
+        ['ls-tree', '-r', '-z', '--name-only', '--full-tree', headCommit, '--'],
+        this.executorFor(recordedHost),
+      );
+      return stdout.split('\0').slice(0, -1);
+    } catch {
+      return null;
+    }
+  }
 }
