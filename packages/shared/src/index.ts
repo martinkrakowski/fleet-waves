@@ -111,3 +111,13 @@ export type {
   EnumSchema,
   Validated,
 } from './codec.js';
+
+export {
+  CANONICAL_REPOSITORY_SLUG,
+  LEGACY_REPOSITORY_SLUG,
+  canonicalRepositoryParts,
+  canonicalRepositorySlug,
+  repositorySlugAliases,
+  sameRepository,
+} from './repository-alias.js';
+export type { RepositoryParts } from './repository-alias.js';

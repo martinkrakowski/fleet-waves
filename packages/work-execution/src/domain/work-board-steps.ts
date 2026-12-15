@@ -26,6 +26,7 @@ import type {
 import type { AttemptStateValue } from './value-objects/AttemptState.vo.js';
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 import type { StopReasonValue } from './value-objects/StopReason.vo.js';
+import { canonicalRepositorySlug, sameRepository } from '@fleet/shared';
 
 type LaneRunParkReason = NonNullable<BoardRunFact['parkReason']>;
 
@@ -194,19 +195,19 @@ function forgeStateToBoard(state: BoardForgePullRequestFact['state']): BoardPrSt
 
 /** S1: a linked PR's status with its read time and staleness. */
 export function pullRequestStatus(repository: string, number: number, facts: BoardFacts, nowIso: string, policy: BoardPolicy, readings: readonly SourceReading[] = facts.sources): BoardPrStatus {
-  const merge = facts.merges.find((m) => m.repository === repository && m.number === number);
+  const merge = facts.merges.find((m) => sameRepository(m.repository, repository) && m.number === number);
   if (merge) {
     return { repository, number, state: 'merged', source: 'merge-record', asOfIso: null, ciState: null, title: null, stale: false };
   }
 
-  const reading = readings.find((r) => r.source === 'forge-observation' && r.repository === repository);
+  const reading = readings.find((r) => r.source === 'forge-observation' && r.repository !== null && sameRepository(r.repository, repository));
   if (!reading || reading.status !== 'read') {
     return { repository, number, state: 'not-read', source: 'none', asOfIso: null, ciState: null, title: null, stale: false };
   }
 
   let observation: BoardForgeObservationFact | null = null;
   for (const obs of facts.forgeObservations) {
-    if (obs.repository !== repository || obs.outcome !== 'read') continue;
+    if (!sameRepository(obs.repository, repository) || obs.outcome !== 'read') continue;
     if (observation === null || compareIsoDesc(obs.readAtIso, observation.readAtIso) > 0) observation = obs;
   }
   if (observation === null) {
@@ -613,7 +614,7 @@ function stepUsesPr(step: BoardStep | null, pr: BoardPrStatus): boolean {
     step.kind === 'pr-merged-unrecorded' ||
     step.kind === 'pr-merge-not-observed'
   ) {
-    return step.pr.repository === pr.repository && step.pr.number === pr.number;
+    return sameRepository(step.pr.repository, pr.repository) && step.pr.number === pr.number;
   }
   return false;
 }
@@ -659,10 +660,10 @@ function pushLinkConflict(out: BoardBadge[], input: BoardLaneBadgeInput): void {
 }
 
 function pushMergeIntegrity(out: BoardBadge[], input: BoardLaneBadgeInput): void {
-  const linked = new Set(input.pullRequests.map((pr) => pr.repository + '#' + String(pr.number)));
+  const linked = new Set(input.pullRequests.map((pr) => canonicalRepositorySlug(pr.repository) + '#' + String(pr.number)));
   const items: Extract<BoardBadge, { kind: 'merge-integrity' }>[] = [];
   for (const fact of input.mergeIntegrity) {
-    if (!linked.has(fact.repository + '#' + String(fact.number))) continue;
+    if (!linked.has(canonicalRepositorySlug(fact.repository) + '#' + String(fact.number))) continue;
     items.push({ kind: 'merge-integrity', repository: fact.repository, number: fact.number, readAtIso: fact.readAtIso });
   }
   items.sort((a, b) => {

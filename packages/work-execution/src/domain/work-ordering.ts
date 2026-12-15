@@ -39,7 +39,7 @@
  * units and overlap terms, not quadratic in units.
  */
 
-import { snapshotPlainData, type IsProxy, type PlainDataLimits, type PlainDataRefusalReason } from '@fleet/shared';
+import { canonicalRepositorySlug, snapshotPlainData, type IsProxy, type PlainDataLimits, type PlainDataRefusalReason } from '@fleet/shared';
 import {
   isSharedAppendPath,
   laneRunPackageKeys,
@@ -678,7 +678,7 @@ interface OrderingNode {
 function toOrderingNode(unit: WorkOrderingUnitInput): OrderingNode {
   return {
     id: unit.id,
-    repository: unit.repository,
+    repository: canonicalRepositorySlug(unit.repository),
     state: unit.state,
     tier: unit.tier,
     ownedPaths: unit.ownedPaths,
@@ -694,7 +694,7 @@ function toOrderingNode(unit: WorkOrderingUnitInput): OrderingNode {
 function toOrderingNodeFromLane(lane: WorkOrderingPlannedLaneInput): OrderingNode {
   return {
     id: lane.id,
-    repository: lane.repository,
+    repository: canonicalRepositorySlug(lane.repository),
     state: lane.status,
     tier: lane.tier,
     ownedPaths: lane.ownedPaths,

@@ -5,7 +5,7 @@
  * `readMergeQueueEntryRecord`; a non-ok read refuses without writing.
  */
 
-import { containsSecretShape } from '@fleet/shared';
+import { containsSecretShape, sameRepository } from '@fleet/shared';
 import { DEFAULT_BASE_BRANCH, parseBaseBranch } from './base-branch.js';
 import type { BaseBranchValue } from './base-branch.js';
 import { isZonedIsoDateTime } from './conductor-halt.js';
@@ -223,8 +223,7 @@ export function isSupersedablePredecessor(
       return false;
     }
     return (
-      predecessor.repository.owner === input.repository.owner &&
-      predecessor.repository.repo === input.repository.repo
+      sameRepository(predecessor.repository, input.repository)
     );
   } catch {
     return false;

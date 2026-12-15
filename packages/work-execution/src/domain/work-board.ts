@@ -52,6 +52,7 @@ import type {
   BoardSeat,
   BoardStep,
 } from './work-board-steps.js';
+import { canonicalRepositorySlug, sameRepository } from '@fleet/shared';
 
 export const BOARD_COLUMNS = ['done', 'waiting', 'in-flight', 'queued'] as const;
 export type BoardColumn = (typeof BOARD_COLUMNS)[number];
@@ -390,7 +391,7 @@ function latestMergeForLinks(links: readonly BoardPullRequestLinkFact[], merges:
   let best: BoardMergeFact | null = null;
   for (const link of links) {
     for (const merge of merges) {
-      if (merge.repository !== link.repository || merge.number !== link.number) continue;
+      if (!sameRepository(merge.repository, link.repository) || merge.number !== link.number) continue;
       if (best === null || compareMerge(merge, best) > 0) best = merge;
     }
   }
@@ -569,12 +570,12 @@ function notReadFor(sources: readonly BoardSource[], readings: readonly SourceRe
 /** Rule S8: a card's not-read readings, extended with its linked PRs' forge readings and, In flight, review-evidence. */
 function cardNotRead(card: Card, readings: readonly SourceReading[]): SourceReading[] {
   const bases = CARD_NOT_READ[card.placement];
-  const repos = new Set(card.links.map((link) => link.repository));
+  const repos = new Set(card.links.map((link) => canonicalRepositorySlug(link.repository)));
   const inFlight = card.placement === 'in-flight';
   return readings.filter((reading) => {
     if (reading.status !== 'not-read') return false;
     if (bases.includes(reading.source)) return true;
-    if (reading.source === 'forge-observation' && reading.repository !== null && repos.has(reading.repository)) return true;
+    if (reading.source === 'forge-observation' && reading.repository !== null && repos.has(canonicalRepositorySlug(reading.repository))) return true;
     if (inFlight && reading.source === 'review-evidence') return true;
     return false;
   });
@@ -586,9 +587,9 @@ function gatherReadings(facts: BoardFacts, forgeRepos: readonly string[] = []): 
     if (source === 'forge-observation') {
       const forge = facts.sources.filter((r) => r.source === source);
       const byRepo = new Map<string, SourceReading>();
-      for (const reading of forge) byRepo.set(reading.repository ?? '', reading);
+      for (const reading of forge) byRepo.set(canonicalRepositorySlug(reading.repository ?? ''), reading);
       for (const repository of forgeRepos) {
-        if (!byRepo.has(repository)) {
+        if (!byRepo.has(canonicalRepositorySlug(repository))) {
           byRepo.set(repository, { source, repository, readAtIso: null, status: 'not-read' });
         }
       }
@@ -641,7 +642,12 @@ function waitReasonRank(reason: WaitReason): number {
 }
 
 function readingOf(readings: readonly SourceReading[], source: BoardSource, repository: string | null = null): SourceReading | null {
-  return readings.find((r) => r.source === source && (r.repository ?? null) === repository) ?? null;
+  return readings.find((r) => {
+    if (r.source !== source) return false;
+    const readingRepository = r.repository ?? null;
+    if (readingRepository === null || repository === null) return readingRepository === repository;
+    return sameRepository(readingRepository, repository);
+  }) ?? null;
 }
 
 function unreadBesideOf(sources: readonly SourceReading[]): BoardSource[] {
@@ -738,7 +744,7 @@ function mergeAndWorkOrderSources(ctx: WaitsCardContext, predecessorCard: Card |
   const workOrders = readingOf(ctx.readings, 'work-orders');
   if (merges !== null) sources.push(merges);
   if (workOrders !== null) sources.push(workOrders);
-  const repositories = new Set((predecessorCard?.links ?? []).map((link) => link.repository));
+  const repositories = new Set((predecessorCard?.links ?? []).map((link) => canonicalRepositorySlug(link.repository)));
   for (const repository of repositories) {
     const forge = readingOf(ctx.readings, 'forge-observation', repository);
     if (forge !== null) sources.push(forge);
@@ -1055,13 +1061,13 @@ function buildDoneColumn(
 
   const projectsByRepo = [...facts.projects].sort((a, b) => a.projectId.localeCompare(b.projectId));
   const linked = new Set<string>();
-  for (const link of facts.links) linked.add(link.repository + '#' + String(link.number));
+  for (const link of facts.links) linked.add(canonicalRepositorySlug(link.repository) + '#' + String(link.number));
   for (const merge of facts.merges) {
-    const key = merge.repository + '#' + String(merge.number);
+    const key = canonicalRepositorySlug(merge.repository) + '#' + String(merge.number);
     if (linked.has(key)) continue;
-    const project = projectsByRepo.find((p) => p.repository === merge.repository);
+    const project = projectsByRepo.find((p) => sameRepository(p.repository, merge.repository));
     const integrityBadges: BoardBadge[] = facts.mergeIntegrity
-      .filter((f) => f.repository === merge.repository && f.number === merge.number)
+      .filter((f) => sameRepository(f.repository, merge.repository) && f.number === merge.number)
       .map((f): Extract<BoardBadge, { kind: 'merge-integrity' }> => ({ kind: 'merge-integrity', repository: f.repository, number: f.number, readAtIso: f.readAtIso }))
       .sort((a, b) => a.readAtIso.localeCompare(b.readAtIso));
     const entry: BoardDoneEntry = {
@@ -1163,8 +1169,9 @@ function computeBoard(facts: BoardFacts, readAtIso: string, sinceIso: string | n
     const seen = new Set<string>();
     for (const card of cards) {
       for (const link of card.links) {
-        if (!seen.has(link.repository)) {
-          seen.add(link.repository);
+        const canonical = canonicalRepositorySlug(link.repository);
+        if (!seen.has(canonical)) {
+          seen.add(canonical);
           forgeRepos.push(link.repository);
         }
       }

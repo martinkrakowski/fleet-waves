@@ -3,7 +3,7 @@
  * §3.5, §3.6, §6). No clock, hashing, or id minting.
  */
 
-import { containsSecretShape } from '@fleet/shared';
+import { containsSecretShape, repositorySlugAliases, sameRepository } from '@fleet/shared';
 import { DEFAULT_BASE_BRANCH, parseBaseBranch } from './base-branch.js';
 import type { BaseBranchValue } from './base-branch.js';
 import { isZonedIsoDateTime } from './conductor-halt.js';
@@ -528,8 +528,7 @@ export function sameMergeQueueIdentity(
 ): boolean {
   try {
     return (
-      left.repository.owner === right.repository.owner &&
-      left.repository.repo === right.repository.repo &&
+      sameRepository(left.repository, right.repository) &&
       left.pullRequest === right.pullRequest &&
       left.headOid === right.headOid
     );
@@ -605,7 +604,7 @@ export function orderMergeQueue(
       if (!read.ok || !isMergeQueueEntryLive(read.record)) {
         continue;
       }
-      if (repoDigest !== undefined && read.record.repoDigest !== repoDigest) {
+      if (repoDigest !== undefined && read.record.repoDigest !== repoDigest && !aliasesCarryTwoDigests(read.record.repository)) {
         continue;
       }
       if (selectedBase !== undefined && effectiveEntryBase(read.record) !== selectedBase) {
@@ -636,7 +635,7 @@ export function findMergeQueueHead(
       for (const entry of ordered) {
         if (digest === null) {
           digest = entry.repoDigest;
-        } else if (entry.repoDigest !== digest) {
+        } else if (entry.repoDigest !== digest && !aliasesCarryTwoDigests(entry.repository)) {
           return null;
         }
       }
@@ -737,4 +736,16 @@ export function effectiveVerifiedHeadOid(
   } catch {
     return null;
   }
+}
+
+/**
+ * Whether the repository is the one renamed pair whose stored records
+ * legitimately carry two digests: `repositorySlugAliases` answers with two
+ * slugs only for the canonical and earlier slug, and with the slug alone for
+ * every other repository. The domain cannot re-derive a digest, so this —
+ * not the digest — is what decides whether a digest difference may name one
+ * repository stored under both slugs.
+ */
+function aliasesCarryTwoDigests(repository: MergeQueueRepositoryRef): boolean {
+  return repositorySlugAliases(`${repository.owner}/${repository.repo}`).length > 1;
 }

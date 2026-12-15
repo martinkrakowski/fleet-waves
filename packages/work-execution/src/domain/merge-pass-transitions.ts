@@ -7,7 +7,7 @@
  * `readMergeQueueEntryRecord` and answers a typed refusal otherwise.
  */
 
-import { snapshotPlainData, type IsProxy } from '@fleet/shared';
+import { sameRepository, snapshotPlainData, type IsProxy } from '@fleet/shared';
 import {
   MERGE_DROP_REASONS,
   MERGE_PARK_REASONS,
@@ -462,10 +462,9 @@ const IMMUTABLE_KEYS = [
   'supersedes', 'runId', 'attemptId', 'workOrderId', 'tier',
 ] as const;
 
-function sameRepository(left: MergeQueueEntryRecord, right: MergeQueueEntryRecord): boolean {
+function sameQueueRepository(left: MergeQueueEntryRecord, right: MergeQueueEntryRecord): boolean {
   return (
-    left.repository.owner === right.repository.owner &&
-    left.repository.repo === right.repository.repo &&
+    sameRepository(left.repository, right.repository) &&
     left.repoDigest === right.repoDigest &&
     left.pullRequest === right.pullRequest
   );
@@ -474,7 +473,7 @@ function sameRepository(left: MergeQueueEntryRecord, right: MergeQueueEntryRecor
 /** The next record keeps the stored entry's identity and moves exactly one revision. */
 function validNextRecord(target: MergeQueueEntryRecord, raw: unknown): MergeQueueEntryRecord | null {
   const read = readMergeQueueEntryRecord(raw);
-  if (!read.ok || read.record.revision !== target.revision + 1 || !sameRepository(read.record, target)) {
+  if (!read.ok || read.record.revision !== target.revision + 1 || !sameQueueRepository(read.record, target)) {
     return null;
   }
   return IMMUTABLE_KEYS.every((key) => read.record[key] === target[key]) ? read.record : null;
@@ -493,7 +492,7 @@ function validSuccessor(
     read.record.supersedes !== target.entryId ||
     read.record.revision !== 1 ||
     read.record.headOid === target.headOid ||
-    !sameRepository(read.record, target) ||
+    !sameQueueRepository(read.record, target) ||
     read.record.enqueuedBy !== 'update' ||
     read.record.enqueuedAtIso !== target.enqueuedAtIso ||
     read.record.runId !== target.runId ||
