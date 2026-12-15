@@ -344,44 +344,62 @@ export function createGateListHandler(options: GateReadOptions): { handle(args: 
 }
 
 /**
+ * The job's end as the start path reads it: `clean` (exit record, no `group-not-empty`),
+ * `dirty` (exit record but its group was not emptied: still active), `running` (no exit record) or
+ * `unknown` (a read error other than ENOENT).
+ */
+export function jobEndState(jobDir: string): 'clean' | 'dirty' | 'running' | 'unknown' {
+  const exit = exitRecordState(`${jobDir}/exit`);
+  if (exit === 'unknown') return 'unknown';
+  if (exit === 'absent') return 'running';
+  const dirty = exitRecordState(`${jobDir}/group-not-empty`);
+  if (dirty === 'unknown') return 'unknown';
+  return dirty === 'present' ? 'dirty' : 'clean';
+}
+
+/**
  * GAR1: a new gate on a worktree marks every earlier job of the same worktree that has not
  * ended as superseded, by writing a `superseded` marker into that job's own directory. No
  * process is signalled here: each job's own supervisor reads its marker and stops its own
- * child. Only the worktree's own index directory is read (never the whole jobs root), and an
- * entry whose job dir is missing or already has an exit record is deleted (self-healing, e.g.
- * after a crash before the supervisor removed it). Returns the number of markers written, or
- * `'unreadable'` when the index exists but cannot be read (the caller refuses the start).
+ * child. Only the worktree's own index directory is read (never the whole jobs root). An entry
+ * whose job dir is missing, or which ended cleanly, is deleted (self-healing). Returns the job
+ * dirs the caller must wait for, `'unreadable'` when the index or a job's state cannot be read
+ * or a marker cannot be written, or `'blocked'` when an earlier job ended without emptying its
+ * group (it is still active and is never cleaned up).
  */
-export function markSupersededWorktreeJobs(stateRoot: string, worktree: string, exceptJobDir: string): number | 'unreadable' {
-  let marked = 0;
+export function markSupersededWorktreeJobs(
+  stateRoot: string, worktree: string, exceptJobDir: string,
+): { readonly waitFor: readonly string[] } | 'unreadable' | 'blocked' {
+  const waitFor: string[] = [];
   const names = listWorktreeJobs(stateRoot, worktree);
   if (names === null) return 'unreadable';
   for (const name of names) {
     if (!GATE_JOB_REF_PATTERN.test(name)) continue;
     const jobDir = `${stateRoot}/${name}`;
     if (jobDir === exceptJobDir) continue;
+    let isDirectory = false;
     try {
-      let isDirectory = false;
-      try {
-        isDirectory = lstatSync(jobDir).isDirectory();
-      } catch (error) {
-        if (!hasErrorCode(error, 'ENOENT')) return 'unreadable';
-      }
-      const exitState = isDirectory ? exitRecordState(`${jobDir}/exit`) : 'absent';
-      if (exitState === 'unknown') return 'unreadable';
-      if (!isDirectory || exitState === 'present') {
-        unregisterWorktreeJob(stateRoot, worktree, name);
-        continue;
-      }
+      isDirectory = lstatSync(jobDir).isDirectory();
+    } catch (error) {
+      if (!hasErrorCode(error, 'ENOENT')) return 'unreadable';
+    }
+    const state = isDirectory ? jobEndState(jobDir) : 'clean';
+    if (state === 'unknown') return 'unreadable';
+    if (state === 'dirty') return 'blocked';
+    if (state === 'clean') {
+      unregisterWorktreeJob(stateRoot, worktree, name);
+      continue;
+    }
+    try {
       writeFileSync(`${jobDir}/superseded`, '', { flag: 'wx', mode: 0o600 });
-      marked += 1;
     } catch (error) {
       // An existing marker means it was already superseded. Any other failure (EACCES, ENOSPC, ...)
       // leaves a running job unmarked, so the caller must refuse the start.
       if (!isEexist(error)) return 'unreadable';
     }
+    waitFor.push(jobDir);
   }
-  return marked;
+  return { waitFor };
 }
 
 function isEexist(error: unknown): boolean {

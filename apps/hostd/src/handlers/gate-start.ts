@@ -8,7 +8,7 @@ import type { ConfigLoadResult } from '../config.js';
 import { resolveConfinedGateJobDir, resolveConfinedWorktree } from '../paths.js';
 import type { VerbHandlerOutcome } from '../session.js';
 import { registerWorktreeJob } from '../worktree-index.js';
-import { createGatePollHandler, markSupersededWorktreeJobs } from './gate-read.js';
+import { createGatePollHandler, jobEndState, markSupersededWorktreeJobs } from './gate-read.js';
 
 export interface GateStartOptions {
   readonly config: ConfigLoadResult;
@@ -16,6 +16,7 @@ export interface GateStartOptions {
   readonly toolDirs?: readonly string[];
   readonly nowMs?: () => number;
   readonly metaWaitMs?: number;
+  readonly supersedeWaitMs?: number;
 }
 
 export interface GateStartHandler {
@@ -30,6 +31,8 @@ interface Tools {
 const DEFAULT_PTRACE_FILE = '/proc/sys/kernel/yama/ptrace_scope';
 const DEFAULT_TOOL_DIRS: readonly string[] = ['/usr/bin', '/bin'];
 const DEFAULT_META_WAIT_MS = 2000;
+const DEFAULT_SUPERSEDE_WAIT_MS = 15_000;
+const SUPERSEDE_POLL_MS = 250;
 const META_STEP_MS = 200;
 const SPAWN_WAIT_MS = 5000;
 const MAX_META_BYTES = 64 * 1024;
@@ -133,6 +136,18 @@ export function gateChildEnv(source: Readonly<Record<string, unknown>>): Record<
     }
   }
   return env;
+}
+
+/** Waits (bounded) until every job has a clean exit record; false on timeout, a dirty end or an unreadable state. */
+async function waitForSupersededJobs(jobDirs: readonly string[], waitMs: number): Promise<boolean> {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const states = jobDirs.map((jobDir) => jobEndState(jobDir));
+    if (states.some((state) => state === 'dirty' || state === 'unknown')) return false;
+    if (states.every((state) => state === 'clean')) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, SUPERSEDE_POLL_MS));
+  }
 }
 
 const LOCK_WAIT_SECONDS = 10;
@@ -306,6 +321,7 @@ export function createGateStartHandler(options: GateStartOptions): GateStartHand
   const toolDirs = options.toolDirs ?? DEFAULT_TOOL_DIRS;
   const nowMs = options.nowMs ?? Date.now;
   const metaWaitMs = options.metaWaitMs ?? DEFAULT_META_WAIT_MS;
+  const supersedeWaitMs = options.supersedeWaitMs ?? DEFAULT_SUPERSEDE_WAIT_MS;
   const poll = createGatePollHandler({ config: options.config });
   return {
     handle: async (args: unknown): Promise<VerbHandlerOutcome> => {
@@ -365,8 +381,15 @@ export function createGateStartHandler(options: GateStartOptions): GateStartHand
         removeJobDir(jobDir);
         return answer('ERROR');
       }
-      if (markSupersededWorktreeJobs(config.gateStateDir, worktreePath, jobDir) === 'unreadable') {
-        // Never start a gate without being able to supersede an earlier one.
+      const marked = markSupersededWorktreeJobs(config.gateStateDir, worktreePath, jobDir);
+      if (marked === 'unreadable' || marked === 'blocked') {
+        // Never start a gate without being able to supersede, or beside a job that may still run.
+        removeJobDir(jobDir);
+        return answer('ERROR');
+      }
+      // The old gate keeps running until its supervisor has stopped it: launch only once every
+      // superseded job has a clean exit record. Otherwise refuse and keep the markers for a retry.
+      if (!(await waitForSupersededJobs(marked.waitFor, supersedeWaitMs))) {
         removeJobDir(jobDir);
         return answer('ERROR');
       }
