@@ -33,7 +33,7 @@ import type {
 import { checkLaneDiff, type LaneDiffChangedPath, type LaneDiffFinding } from '../../../domain/lane-diff-check.js';
 import { LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
-import { CommitEditOnlyAttemptUseCase } from '../CommitEditOnlyAttemptUseCase.use-case.js';
+import { CommitEditOnlyAttemptUseCase, editOnlyUnknownDetail } from '../CommitEditOnlyAttemptUseCase.use-case.js';
 import { readBoundedDenseArray } from '../../../domain/plain-record-reads.js';
 
 // ---------------------------------------------------------------------------
@@ -446,9 +446,16 @@ describe('CommitEditOnlyAttemptUseCase', () => {
   it('not-edit-only without a workspace inspectWorktree is unknown and nothing else runs', async () => {
     const lane = makeLane({ editOnlyMode: 'not-edit-only', inspectWorktree: 'missing' });
     const result = await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' });
-    expect(result).toEqual({ outcome: 'unknown', reason: 'the workspace cannot inspect the worktree' });
+    expect(result).toEqual({
+      outcome: 'unknown',
+      reason: 'the workspace cannot inspect the worktree',
+      step: 'inspect',
+      code: 'no-inspect-port',
+    });
     expect(lane.commits).toHaveLength(0);
-    expect(lane.journal.entries).toHaveLength(0);
+    expect(lane.journal.entries.map((entry) => [entry.status, entry.detail])).toEqual([
+      ['refused', 'unknown-inspect-no-inspect-port'],
+    ]);
     expect(lane.diffRequests).toHaveLength(0);
   });
 
@@ -462,7 +469,10 @@ describe('CommitEditOnlyAttemptUseCase', () => {
     expect(await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' })).toEqual({
       outcome: 'unknown',
       reason: 'inspecting the worktree failed',
+      step: 'inspect',
+      code: 'threw',
     });
+    expect(lane.journal.entries.map((entry) => entry.detail)).toEqual(['unknown-inspect-threw']);
     expect(lane.commits).toHaveLength(0);
   });
 
@@ -484,17 +494,19 @@ describe('CommitEditOnlyAttemptUseCase', () => {
     expect(await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' })).toEqual({
       outcome: 'unknown',
       reason: 'worktree inspection was malformed',
+      step: 'inspect',
+      code: 'inspection-malformed',
     });
     expect(lane.commits).toHaveLength(0);
-    expect(lane.journal.entries).toHaveLength(0);
+    expect(lane.journal.entries.map((entry) => entry.detail)).toEqual(['unknown-inspect-inspection-malformed']);
   });
 
   it('an unknown mode is unknown and nothing was called', async () => {
     const lane = makeLane({ editOnlyMode: 'unknown' });
     const result = await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' });
-    expect(result.outcome).toBe('unknown');
+    expect(result).toMatchObject({ outcome: 'unknown', step: 'inspect', code: 'mode-unknown' });
     expect(lane.commits).toHaveLength(0);
-    expect(lane.journal.entries).toHaveLength(0);
+    expect(lane.journal.entries.map((entry) => entry.detail)).toEqual(['unknown-inspect-mode-unknown']);
     expect(lane.diffRequests).toHaveLength(0);
   });
 
@@ -525,15 +537,15 @@ describe('CommitEditOnlyAttemptUseCase', () => {
   it('a missing frozen brief prose file is unknown, never a refusal or a pass', async () => {
     const lane = makeLane({ briefMissing: 'prose' });
     const result = await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' });
-    expect(result.outcome).toBe('unknown');
+    expect(result).toMatchObject({ outcome: 'unknown', step: 'inspect', code: 'brief-missing' });
     expect(lane.commits).toHaveLength(0);
-    expect(lane.journal.entries).toHaveLength(0);
+    expect(lane.journal.entries.map((entry) => entry.detail)).toEqual(['unknown-inspect-brief-missing']);
   });
 
   it('a missing frozen brief manifest is unknown, never a refusal or a pass', async () => {
     const lane = makeLane({ briefMissing: 'manifest' });
     const result = await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' });
-    expect(result.outcome).toBe('unknown');
+    expect(result).toMatchObject({ outcome: 'unknown', step: 'inspect', code: 'brief-missing' });
     expect(lane.commits).toHaveLength(0);
   });
 
@@ -738,11 +750,18 @@ describe('CommitEditOnlyAttemptUseCase', () => {
       initialDiffOutcome: { outcome: 'error', reason: 'git not available' },
     });
     const result = await errored.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' });
-    expect(result).toEqual({ outcome: 'unknown', reason: 'the lane diff check could not run' });
+    expect(result).toEqual({
+      outcome: 'unknown',
+      reason: 'the lane diff check could not run',
+      step: 'diff',
+      code: 'diff-error',
+    });
+    expect(errored.journal.entries.map((entry) => entry.detail)).toEqual(['unknown-diff-diff-error']);
 
     const unreachable = makeLane({ diffCheckAvailable: false });
     const other = await unreachable.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' });
-    expect(other.outcome).toBe('unknown');
+    expect(other).toMatchObject({ outcome: 'unknown', step: 'diff', code: 'no-diff-check' });
+    expect(unreachable.journal.entries.map((entry) => entry.detail)).toEqual(['unknown-diff-no-diff-check']);
   });
 
   it('already-committed maps to committed with alreadyCommitted true', async () => {
@@ -782,7 +801,63 @@ describe('CommitEditOnlyAttemptUseCase', () => {
     expect(await failed.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' })).toEqual({
       outcome: 'unknown',
       reason: 'the edit-only commit could not complete',
+      step: 'commit',
+      code: 'commit-error',
     });
+    expect(failed.journal.entries.map((entry) => entry.detail)).toEqual(['unknown-commit-commit-error']);
+  });
+
+  // CB24: the unknown paths carry a fixed step and code; the underlying error
+  // contributes only its own short code, never its message or path.
+  it('a throwing inspectWorktree adds only the error code, never its message', async () => {
+    const lane = makeLane({
+      editOnlyMode: 'not-edit-only',
+      inspectWorktree: () => {
+        throw Object.assign(new Error('secret /home/x/path stderr'), { code: 'ECONNRESET' });
+      },
+    });
+    const result = await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' });
+    expect(result).toMatchObject({ outcome: 'unknown', step: 'inspect', code: 'threw-econnreset' });
+    expect(lane.journal.entries.map((entry) => entry.detail)).toEqual(['unknown-inspect-threw-econnreset']);
+    expect(JSON.stringify(lane.journal.entries)).not.toContain('secret');
+  });
+
+  it('a hostile error code is ignored', async () => {
+    const lane = makeLane({
+      editOnlyMode: 'not-edit-only',
+      inspectWorktree: () => {
+        throw Object.assign(new Error('x'), { code: '/etc/passwd' });
+      },
+    });
+    const result = await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' });
+    expect(result).toMatchObject({ outcome: 'unknown', code: 'threw' });
+  });
+
+  it('a workspace invalid-request refusal is a commit-step unknown with its own code', async () => {
+    const lane = makeLane({ workspaceOutcome: { outcome: 'refused', reason: 'invalid-request' } as never });
+    const result = await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' });
+    expect(result).toMatchObject({ outcome: 'unknown', step: 'commit', code: 'invalid-request' });
+    expect(lane.journal.entries.map((entry) => [entry.status, entry.detail])).toEqual([
+      ['refused', 'unknown-commit-invalid-request'],
+    ]);
+  });
+
+  it('a journal append failure on an unknown path never changes the outcome', async () => {
+    const lane = makeLane({ editOnlyMode: 'unknown' });
+    lane.journal.appendJournalEntry = async () => {
+      throw new Error('journal down');
+    };
+    expect(await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' })).toMatchObject({
+      outcome: 'unknown',
+      code: 'mode-unknown',
+    });
+  });
+
+  it('editOnlyUnknownDetail keeps fixed lowercase tokens within 64 characters', () => {
+    expect(editOnlyUnknownDetail('diff', 'diff-error')).toBe('unknown-diff-diff-error');
+    expect(editOnlyUnknownDetail(undefined, undefined)).toBe('unknown-unspecified-unspecified');
+    expect(editOnlyUnknownDetail('commit', 'Bad Token/x')).toBe('unknown-commit-unspecified');
+    expect(editOnlyUnknownDetail('inspect', 'a'.repeat(48)).length).toBeLessThanOrEqual(64);
   });
 
   it('the workspace fake received the frozen manifest allowedPathPrefixes', async () => {

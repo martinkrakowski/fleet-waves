@@ -30,6 +30,7 @@ import { historyEntryOf } from '../../../domain/seat-selection.js';
 import { startReviewsInFlight } from './review-fix.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import { worktreeRecoveryPatchInputsValid } from './prepare-dispatch.js';
+import { editOnlyUnknownDetail } from '../CommitEditOnlyAttemptUseCase.use-case.js';
 
 /**
  * The `act collect` decision (K4-6): collect an ended attempt's artifacts
@@ -174,7 +175,14 @@ export async function runCollectBody(ctx: AdvanceStepContext,
       return { outcome: 'acted', step: decision.step, key, result: 'refused', reasonCode };
     }
     if (committed.outcome === 'unknown') {
-      const resultRefusal = await appendRunResult(ctx, request, key, 'ambiguous', 'edit-only-unknown');
+      const resultRefusal = await appendRunResult(
+        ctx,
+        request,
+        key,
+        'ambiguous',
+        'edit-only-unknown',
+        editOnlyUnknownDetail(committed.step, committed.code),
+      );
       if (resultRefusal !== null) {
         return refusedResult(resultRefusal);
       }
