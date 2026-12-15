@@ -91,7 +91,7 @@ describe('merge-enqueue reconcile on red checks (CB25)', () => {
     repository: { owner: 'fleet', repo: 'v2' }, pullRequest: 7, entryId: MINTED, state, reason,
     supersedes: null, headOid: HEAD_SHA, runId: RUN_ID,
   });
-  const setup = (ci: string, entries: Entry[], state = 'merging') => {
+  const setup = (ci: string, entries: Entry[], state = 'merging', prHead: string = HEAD_SHA) => {
     const appended: Record<string, unknown>[] = [];
     const dropped: string[] = [];
     const enqueued: string[] = [];
@@ -114,7 +114,7 @@ describe('merge-enqueue reconcile on red checks (CB25)', () => {
       },
     } as unknown as AdvanceStepContext;
     const gathered = {
-      facts: { head12: HEAD12, ci, state, stopMode: null, halted: false },
+      facts: { head12: HEAD12, ci, state, stopMode: null, halted: false, pr: { state: 'open', head12: HEAD12, headSha: prHead } },
       deadlineUnknown: false,
       latestAttempt: { artifacts: { headCommit: HEAD_SHA } },
       attemptRecords: [],
@@ -141,10 +141,56 @@ describe('merge-enqueue reconcile on red checks (CB25)', () => {
     expect(t.enqueued).toEqual([]);
   });
 
-  it('an entry parked for checks is journalled as the checks drop', async () => {
-    const t = setup('unknown', [entry('parked', 'checks')]);
+  it('an entry parked for checks with non-failed CI keeps waiting (a backoff retry)', async () => {
+    for (const ci of ['pending', 'unknown', 'passed']) {
+      const t = setup(ci, [entry('parked', 'checks')]);
+      const result = await reconcileMergeEnqueue(t.ctx, t.record, t.gathered, t.decision, t.request);
+      expect(JSON.parse(JSON.stringify(result))).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+      expect(t.dropped).toEqual([]);
+      expect(finals(t.appended)).toEqual([]);
+    }
+  });
+
+  it('an entry parked for checks with red CI at the head leaves the wait', async () => {
+    const t = setup('failed', [entry('parked', 'checks')]);
     const result = await reconcileMergeEnqueue(t.ctx, t.record, t.gathered, t.decision, t.request);
     expect(result).toMatchObject({ outcome: 'acted', reasonCode: 'merge-dropped', detail: 'checks' });
+  });
+
+  it('a drop error, a non-dropped answer or an unwired drop keeps waiting and journals nothing', async () => {
+    const variants: Array<(t: ReturnType<typeof setup>) => void> = [
+      (t) => { (t.ctx.deps.mergeQueue as unknown as { dropMergeEntry: unknown }).dropMergeEntry = async () => { throw new Error('x'); }; },
+      (t) => { (t.ctx.deps.mergeQueue as unknown as { dropMergeEntry: unknown }).dropMergeEntry = async () => ({ outcome: 'refused' }); },
+      (t) => { delete (t.ctx.deps.mergeQueue as unknown as { dropMergeEntry?: unknown }).dropMergeEntry; },
+    ];
+    for (const mutate of variants) {
+      const t = setup('failed', [entry('awaiting-checks', null)]);
+      mutate(t);
+      const result = await reconcileMergeEnqueue(t.ctx, t.record, t.gathered, t.decision, t.request);
+      expect(JSON.parse(JSON.stringify(result))).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+      expect(finals(t.appended)).toEqual([]);
+    }
+  });
+
+  it('crash window: an entry dropped by the run (operator-dropped) under red CI still journals the checks drop', async () => {
+    const t = setup('failed', [entry('dropped', 'operator-dropped')]);
+    const result = await reconcileMergeEnqueue(t.ctx, t.record, t.gathered, t.decision, t.request);
+    expect(result).toMatchObject({ outcome: 'acted', reasonCode: 'merge-dropped', detail: 'checks' });
+    expect(t.dropped).toEqual([]);
+  });
+
+  it('the same operator drop without red CI is not read as checks', async () => {
+    const t = setup('passed', [entry('dropped', 'operator-dropped')]);
+    const result = await reconcileMergeEnqueue(t.ctx, t.record, t.gathered, t.decision, t.request);
+    expect(result).toMatchObject({ outcome: 'acted', reasonCode: 'merge-dropped', detail: 'operator-dropped' });
+  });
+
+  it('red CI read for a head the PR has moved off waits (stale head)', async () => {
+    const t = setup('failed', [entry('awaiting-checks', null)], 'merging', 'f'.repeat(40));
+    const result = await reconcileMergeEnqueue(t.ctx, t.record, t.gathered, t.decision, t.request);
+    expect(JSON.parse(JSON.stringify(result))).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+    expect(t.dropped).toEqual([]);
+    expect(finals(t.appended)).toEqual([]);
   });
 
   it('failed checks never touch an entry that is already merging', async () => {

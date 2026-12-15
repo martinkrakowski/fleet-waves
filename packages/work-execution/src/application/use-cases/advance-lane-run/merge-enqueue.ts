@@ -154,19 +154,14 @@ function finalAnswerOf(tip: QueueEntryView): {
 }
 
 /**
- * CB25: the run's entry is parked for failed required checks: a conclusive failure at its head,
- * read by the run like the checks drop.
- */
-function isParkedForChecks(tip: QueueEntryView | null): boolean {
-  return tip !== null && tip.state === 'parked' && tip.reason === 'checks';
-}
-
-/**
- * CB25: the head's required checks failed conclusively while the run sits in `merging`: read
- * either from `CiStatePort` (head-verified) or from the queue entry parked for checks. The entry is
- * dropped best effort (never a merge on a red head; a refused or unwired drop does not hold the
- * run), then the checks drop is journalled, which the decider answers with a fix round or a park.
- * A merging entry is the queue's: it waits. Pending, unknown and passed checks never reach here.
+ * CB25: the head's required checks failed conclusively (`CiStatePort`, head-verified against the
+ * PR's current head) while the run sits in `merging`. A queue park for checks alone is a backoff
+ * retry and never reaches here. A live entry is dropped FIRST and the drop must be confirmed (an
+ * unwired port, a throw or any other answer keeps the run waiting, so a red head's entry is never
+ * left live behind a journalled drop); then the checks drop is journalled. A crash or journal
+ * refusal between the two leaves an `operator-dropped` entry, which the next reconcile reads under
+ * red CI as this same checks drop, so recovery still gets the fix round. A merging entry is the
+ * queue's: it waits.
  */
 async function settleRedChecks(
   ctx: AdvanceStepContext,
@@ -178,12 +173,18 @@ async function settleRedChecks(
   if (tip !== null && tip.state === 'merging') {
     return WAIT;
   }
-  const mergeQueue = ctx.deps.mergeQueue;
-  if (tip !== null && !TERMINAL_STATES.includes(tip.state) && typeof mergeQueue?.dropMergeEntry === 'function') {
+  if (tip !== null && !TERMINAL_STATES.includes(tip.state)) {
+    const mergeQueue = ctx.deps.mergeQueue;
+    if (typeof mergeQueue?.dropMergeEntry !== 'function') {
+      return WAIT;
+    }
     try {
-      await mergeQueue.dropMergeEntry({ entryId: tip.entryId, deadlineIso });
+      const answer = await mergeQueue.dropMergeEntry({ entryId: tip.entryId, deadlineIso });
+      if (answer.outcome !== 'dropped') {
+        return WAIT;
+      }
     } catch {
-      // best effort: the journalled drop below is what the run acts on
+      return WAIT;
     }
   }
   return appendFinal(ctx, request, decision, 'completed', 'merge-dropped', 'checks');
@@ -486,17 +487,21 @@ export async function reconcileMergeEnqueue(
   if (forceStop) {
     return settleForceStop(ctx, decision, request, tip, inputs.deadlineIso);
   }
-  const redChecks = gathered.facts.state === 'merging' && gathered.facts.ci === 'failed';
+  // The CI fact is read at the lane head; it counts as red only while the PR's current head is that head.
+  const prHead = gathered.facts.pr?.headSha;
+  const redChecks =
+    gathered.facts.state === 'merging' && gathered.facts.ci === 'failed' &&
+    prHead !== undefined && prHead === inputs.headSha;
   if (tip === null) {
     if (redChecks) {
       return settleRedChecks(ctx, decision, request, null, inputs.deadlineIso);
     }
     return enqueueEntry(ctx, record, decision, request, inputs, mintedId);
   }
-  if (isParkedForChecks(tip) || (redChecks && finalAnswerOf(tip) === null)) {
+  const final = finalAnswerOf(tip);
+  if (redChecks && (final === null || (final.reasonCode === 'merge-dropped' && final.detail === 'operator-dropped'))) {
     return settleRedChecks(ctx, decision, request, tip, inputs.deadlineIso);
   }
-  const final = finalAnswerOf(tip);
   if (final === null) {
     return WAIT;
   }
