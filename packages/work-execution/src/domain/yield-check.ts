@@ -11,6 +11,11 @@
  * the rejected value. The input is read before the thresholds, so a window that
  * is both hostile and paired with bad thresholds reports the window.
  *
+ * The detector is required and must be a trusted, accurate, side-effect-free
+ * `isProxy` (in production `types.isProxy`). There is no default: a missing or
+ * non-function detector makes `snapshotPlainData` refuse, so the result is a
+ * `hostile-input` refusal and no input is ever read without a detector.
+ *
  * Suggest-only: nothing here mutates state. `suggestedAction` is a fixed name
  * from `DOCTOR_ACTION_MENU` and is always `none`.
  *
@@ -325,7 +330,7 @@ function decide(window: ReadWindow, thresholds: YieldCheckThresholds): YieldChec
 
 export function evaluateYieldCheck(
   input: unknown,
-  isProxy: IsProxy = () => false,
+  isProxy: IsProxy,
   thresholds?: Partial<YieldCheckThresholds>,
 ): YieldCheckResult {
   try {

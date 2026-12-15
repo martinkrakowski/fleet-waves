@@ -172,7 +172,6 @@ describe('yield-check', () => {
   it('refuses null and undefined input as invalid-input', () => {
     expect(evaluate(null)).toEqual(refused('invalid-input'));
     expect(evaluate(undefined)).toEqual(refused('invalid-input'));
-    expect(evaluateYieldCheck(undefined)).toEqual(refused('invalid-input'));
     expect(evaluate(window(4, 0, failingHeads())).verdict).toBe('fail');
   });
 
@@ -374,6 +373,28 @@ describe('yield-check', () => {
     expect(evaluateYieldCheck(input, 'not a function' as never)).toEqual(refused('hostile-input'));
     expect(evaluateYieldCheck(input, () => true)).toEqual(refused('hostile-input'));
     expect(evaluateYieldCheck(input, () => false).verdict).toBe('fail');
-    expect(evaluateYieldCheck(input).verdict).toBe('fail');
+    expect(evaluate(input).verdict).toBe('fail');
+  });
+
+  it('fails closed without running a trap when the detector is missing', () => {
+    let trapRuns = 0;
+    const trap = (): never => {
+      trapRuns += 1;
+      throw new Error('trap ran');
+    };
+    const hostile = new Proxy(window(5, 0, failingHeads()), {
+      get: trap,
+      ownKeys: trap,
+      getOwnPropertyDescriptor: trap,
+      getPrototypeOf: trap,
+      has: trap,
+    });
+    const missing = undefined as never;
+    expect(evaluateYieldCheck(hostile, missing)).toEqual(refused('hostile-input'));
+    expect(evaluateYieldCheck(hostile, missing, { minHeads: 5 })).toEqual(refused('hostile-input'));
+    expect(evaluateYieldCheck(window(5, 0, failingHeads()), missing)).toEqual(refused('hostile-input'));
+    expect(trapRuns).toBe(0);
+    expect(evaluate(hostile)).toEqual(refused('hostile-input'));
+    expect(evaluate(window(5, 0, failingHeads())).verdict).toBe('fail');
   });
 });
