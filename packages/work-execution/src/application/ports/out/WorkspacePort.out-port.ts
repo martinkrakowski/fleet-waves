@@ -432,6 +432,37 @@ export type ArchiveWorktreeHeadResult =
   | { readonly outcome: 'unknown'; readonly reason: string };
 
 /**
+ * The request to save one worktree's HEAD as a git bundle before a clean,
+ * terminal, never-published worktree is removed after its grace period.
+ */
+export interface BundleWorktreeHeadRequest {
+  /** The registered clone the worktree belongs to (absolute, normalised). */
+  readonly repositoryRoot: string;
+  /** The run id; the bundle holds the run's branch `fleet/<runId>`. */
+  readonly runId: string;
+  /** The HEAD the caller read (40+ lowercase hex); the bundle must carry exactly this tip. */
+  readonly head: string;
+  /** Absolute directory the bundle is written into (created when absent). */
+  readonly bundleDir: string;
+  /** False: only check the request; write nothing. */
+  readonly write: boolean;
+  /**
+   * Absolute directories the bundle directory must not equal, lie inside or contain, once every symlink
+   * is resolved: the clone, its worktree root, the pool root and any extra cleanup root. The clone's
+   * registered worktrees are added by the adapter.
+   */
+  readonly protectedRoots: readonly string[];
+  readonly recordedHost?: AttemptRunnerRecord | null;
+}
+
+export type BundleWorktreeHeadResult =
+  /** The bundle exists at `path`, passed `git bundle verify` and lists the head. */
+  | { readonly outcome: 'bundled'; readonly path: string }
+  | { readonly outcome: 'refused'; readonly reason: 'invalid-request' | 'head-mismatch' | 'bundle-dir-unsafe' }
+  /** The executor did not answer, or a command or the verification failed: nothing may be assumed saved. */
+  | { readonly outcome: 'unknown'; readonly reason: string };
+
+/**
  * KW2 (D18): the request to list one registered clone's worktrees. The read
  * runs on the recorded host's executor. A clone that is not registered is
  * never read (D18: no host-wide scan, no unregistered repository).
@@ -730,6 +761,13 @@ export interface WorkspacePort {
    * It only ever creates or re-verifies that one ref.
    */
   archiveWorktreeHead?(request: ArchiveWorktreeHeadRequest): Promise<ArchiveWorktreeHeadResult>;
+
+  /**
+   * Save the run branch's tip as a verified git bundle under `bundleDir`
+   * (written to a temporary name, verified, then moved into place). It never
+   * touches a ref, the worktree or the branch.
+   */
+  bundleWorktreeHead?(request: BundleWorktreeHeadRequest): Promise<BundleWorktreeHeadResult>;
 
   /**
    * KW2 (D18): list one registered clone's worktrees. Read-only: it never

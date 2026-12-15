@@ -235,7 +235,7 @@ export const WORKTREE_GC_PRE_DEADLINE_MS = 5_000;
 function countRefusals(entries: readonly { readonly reason: string }[]): Record<string, number> {
   const counts = new Map<string, number>();
   for (const entry of entries) {
-    const code = /^[A-Za-z0-9 _-]{1,40}$/.test(entry.reason) ? entry.reason : 'other';
+    const code = /^[A-Za-z0-9 _:-]{1,48}$/.test(entry.reason) ? entry.reason : 'other';
     counts.set(code, (counts.get(code) ?? 0) + 1);
   }
   return Object.fromEntries(counts);
@@ -377,7 +377,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
       refusedRunIds = result.refused.map((entry) => entry.runId);
       if (!dryRun) {
         refusedOutcomes = nowIsoInvalid ? [] : result.refused
-          .filter((entry) => WORKTREE_GC_ALERT_CODES.has(entry.reason))
+          .filter((entry) => WORKTREE_GC_ALERT_CODES.has(entry.reason) || entry.reason.startsWith('unknown:'))
           .slice(0, WORKTREE_GC_MAX_MEMO_ENTRIES)
           .map((entry) => ({ runId: entry.runId, reason: entry.reason }));
       }

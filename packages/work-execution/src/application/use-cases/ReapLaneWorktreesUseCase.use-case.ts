@@ -50,6 +50,7 @@ import type { LaneRunStateValue } from '../../domain/value-objects/LaneRunState.
 import type { ActionAuthorizationPort } from '../ports/out/ActionAuthorizationPort.out-port.js';
 import type { AttemptArtifactPort, VerifyArtifactManifestRequest } from '../ports/out/AttemptArtifactPort.out-port.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
+import type { ForgeReadPort } from '../ports/out/ForgeReadPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
@@ -87,7 +88,7 @@ export interface ReapLaneWorktreesDependencies {
     Partial<
       Pick<
         WorkspacePort,
-        'listWorktrees' | 'preserveWorktreeEdits' | 'verifySavedPatch' | 'resetWorktreeToHead' | 'removeUntrackedFiles'
+        'bundleWorktreeHead' | 'listWorktrees' | 'preserveWorktreeEdits' | 'verifySavedPatch' | 'resetWorktreeToHead' | 'removeUntrackedFiles'
       >
     >;
   /** C2': the fail-closed artifact-manifest check for `--force-unsealed`. */
@@ -103,9 +104,29 @@ export interface ReapLaneWorktreesDependencies {
   readonly computeDigest?: (content: string) => string;
   /** Clock override; production uses the system clock. */
   readonly now?: () => string;
+  /**
+   * The grace-period reap of a clean, terminal, never-published run: absent means the
+   * rule is off and such a run keeps being refused `unpublished-work-recent`.
+   */
+  readonly graceReap?: GraceReapConfig;
+  /** The open-PR check the grace reap requires: absent refuses the grace reap `not-configured`. */
+  readonly forgeRead?: Pick<ForgeReadPort, 'listOpenPullRequestHeads'>;
   /** C2': the deadline of one outbound store/journal/workspace call. Default 15 s. */
   readonly storeCallTimeoutMs?: number;
 }
+
+/** The grace-period reap's configuration. */
+export interface GraceReapConfig {
+  /** How long a run must have been terminal before its unpublished HEAD is bundled and removed (default 72 hours). */
+  readonly graceMs?: number;
+  /** Absolute directory the bundles are written to; default `<dirname(clone)>/../worktree-bundles`. */
+  readonly bundleDir?: string;
+  /** Extra absolute directories (the policy's extra cleanup roots) the bundle directory may never equal, lie inside or contain. */
+  readonly protectedRoots?: readonly string[];
+}
+
+/** The default grace since a run became terminal (72 hours). */
+export const DEFAULT_GRACE_REAP_MS = 72 * 60 * 60 * 1000;
 
 /** The default deadline of one outbound call. */
 const DEFAULT_STORE_CALL_TIMEOUT_MS = 15_000;
@@ -557,6 +578,7 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
           clone: evaluation.clone,
           recordedHost: evaluation.recordedHost,
           isMerged: evaluation.isMerged,
+          terminalSinceMs: evaluation.terminalSinceMs,
           dryRun,
           forceUnsealed,
           archiveUncollected,
@@ -571,7 +593,7 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
         });
       } catch {
         // No single run may abort the pass or discard what the others reported.
-        refused.push({ runId: run.runId, reason: 'unknown' });
+        refused.push({ runId: run.runId, reason: 'unknown:evaluate-threw' });
       }
     }
 
@@ -793,7 +815,14 @@ function readProfileClone(rawProfile: unknown, hostName: string): ProfileCloneRe
     ) {
       return { kind: 'malformed' };
     }
-    return { kind: 'clone', clone: { path: cloneSnap['path'], worktreeRoot: cloneSnap['worktreeRoot'] } };
+    return {
+      kind: 'clone',
+      clone: {
+        path: cloneSnap['path'],
+        worktreeRoot: cloneSnap['worktreeRoot'],
+        forgeRepository: parseForgeRepository(profileSnap['repository']),
+      },
+    };
   } catch {
     return { kind: 'malformed' };
   }
@@ -888,7 +917,36 @@ function validateReapRequest(input: unknown): ReapRequestValidation {
 }
 
 /** A project-profile clone: the clone root and the worktree root it manages. */
-type CloneRecord = { readonly path: string; readonly worktreeRoot: string };
+type CloneRecord = {
+  readonly path: string;
+  readonly worktreeRoot: string;
+  /** The forge repository the profile names (owner and name), or null when it cannot be told. */
+  readonly forgeRepository: { readonly owner: string; readonly repo: string } | null;
+};
+
+/**
+ * The `owner/repo` of a profile's repository string, strictly: `owner/repo`, `https://github.com/owner/repo(.git)`
+ * or `git@github.com:owner/repo(.git)`, each with exactly two segments and nothing after; anything else is null.
+ */
+function parseForgeRepository(raw: unknown): { readonly owner: string; readonly repo: string } | null {
+  if (typeof raw !== 'string' || raw.length > 512 || raw !== raw.trim()) {
+    return null;
+  }
+  const name = '[A-Za-z0-9][A-Za-z0-9._-]*';
+  const forms = [
+    new RegExp(`^(${name})/(${name}?)$`),
+    new RegExp(`^https://github\\.com/(${name})/(${name}?)(?:\\.git)?$`),
+    new RegExp(`^git@github\\.com:(${name})/(${name}?)(?:\\.git)?$`),
+  ];
+  for (const form of forms) {
+    const match = form.exec(raw);
+    if (match !== null) {
+      const repo = match[2]!;
+      return repo === '.' || repo === '..' ? null : { owner: match[1]!, repo };
+    }
+  }
+  return null;
+}
 
 /** One run's eligibility decision; a candidate carries what removal needs. */
 type RunCandidateEvaluation =
@@ -900,6 +958,8 @@ type RunCandidateEvaluation =
       readonly recordedHost: AttemptRunnerRecord;
       /** True when the merged bypass applies: journal and work order are both `merged` and the pass allows it. */
       readonly isMerged: boolean;
+      /** The run's newest journal entry in epoch ms (when it became terminal), or null when unreadable. */
+      readonly terminalSinceMs: number | null;
     }
   | { readonly outcome: 'skipped' }
   | { readonly outcome: 'refused' };
@@ -941,7 +1001,7 @@ function readRunJournalState(
   const { run, entriesByRun } = params;
   const rawEntries = entriesByRun.has(run.runId) ? entriesByRun.get(run.runId) : [];
   if (!Array.isArray(rawEntries)) {
-    return { kind: 'verdict', verdict: refuseRun(params, run, 'unknown') };
+    return { kind: 'verdict', verdict: refuseRun(params, run, 'unknown:store-read') };
   }
   const denseEntries = readDenseArray(rawEntries, MAX_RUN_JOURNAL_ENTRIES);
   if (denseEntries.kind !== 'ok') {
@@ -980,7 +1040,7 @@ async function readTerminalWorkOrder(
   try {
     rawWorkOrder = await findWorkOrder(run.workOrderId);
   } catch {
-    return { kind: 'verdict', verdict: refuseRun(params, run, 'unknown') };
+    return { kind: 'verdict', verdict: refuseRun(params, run, 'unknown:store-read') };
   }
   if (rawWorkOrder === null) {
     return { kind: 'verdict', verdict: skipRun(params, run, 'work-order-active') };
@@ -1009,11 +1069,11 @@ async function readRunAttempts(
   try {
     rawAttempts = await listAttempts(run.workOrderId);
   } catch {
-    return { kind: 'verdict', verdict: refuseRun(params, run, 'unknown') };
+    return { kind: 'verdict', verdict: refuseRun(params, run, 'unknown:store-read') };
   }
   const denseAttempts = readDenseArray(rawAttempts, MAX_ATTEMPTS_PER_WORK_ORDER);
   if (denseAttempts.kind !== 'ok') {
-    return { kind: 'verdict', verdict: refuseRun(params, run, denseAttempts.kind === 'not-array' ? 'unknown' : 'record-malformed') };
+    return { kind: 'verdict', verdict: refuseRun(params, run, denseAttempts.kind === 'not-array' ? 'unknown:store-read' : 'record-malformed') };
   }
   const attemptsById = new Map<string, AttemptRecord>();
   for (const item of denseAttempts.items) {
@@ -1092,7 +1152,7 @@ async function readCloneForHost(
   try {
     profile = await withBudget(deps.profileRead.readProjectProfile(workOrder.projectId), budget);
   } catch {
-    return { kind: 'verdict', verdict: refuseRun(params, run, 'unknown') };
+    return { kind: 'verdict', verdict: refuseRun(params, run, 'unknown:profile-read') };
   }
   const cloneRead = readProfileClone(profile, recordedHost.hostName ?? '');
   if (cloneRead.kind === 'no-clone') {
@@ -1166,6 +1226,7 @@ async function evaluateRunCandidate(
     clone: cloneResult.clone,
     recordedHost,
     isMerged,
+    terminalSinceMs: lastRunActivityMs(journal.entries),
   };
 }
 
@@ -1268,6 +1329,8 @@ interface ReapCandidateWorktreeParams {
   readonly recordedHost: AttemptRunnerRecord;
   /** The merged bypass applies to this run (conductor gc, no `forceUnsealed`, journal and work order merged). */
   readonly isMerged: boolean;
+  /** When the run became terminal (its newest journal entry), epoch ms; null when unreadable. */
+  readonly terminalSinceMs: number | null;
   readonly dryRun: boolean;
   readonly forceUnsealed: boolean;
   /** Conductor gc only: an uncollected worktree may go once its archive ref was written. */
@@ -1529,12 +1592,12 @@ async function readPriorJournalEntries(
   try {
     rawPrior = await journalIndex.entriesFor(latestAttempt.id, deps.executionJournal, budget);
   } catch {
-    refused.push({ runId: run.runId, reason: 'unknown' });
+    refused.push({ runId: run.runId, reason: 'unknown:journal-read' });
     return null;
   }
   const densePrior = readDenseArray(rawPrior, MAX_ATTEMPT_JOURNAL_ENTRIES);
   if (densePrior.kind !== 'ok') {
-    refused.push({ runId: run.runId, reason: densePrior.kind === 'not-array' ? 'unknown' : 'record-malformed' });
+    refused.push({ runId: run.runId, reason: densePrior.kind === 'not-array' ? 'unknown:journal-read' : 'record-malformed' });
     return null;
   }
   // A malformed journal entry could be a completed removal or an intent this
@@ -1681,12 +1744,12 @@ async function inspectRemovableWorktree(
       budget,
     );
   } catch {
-    refused.push({ runId: run.runId, reason: 'unknown' });
+    refused.push({ runId: run.runId, reason: 'unknown:inspect-threw' });
     return null;
   }
   const inspect = readInspectResult(rawInspect);
   if (inspect.kind === 'unknown') {
-    refused.push({ runId: run.runId, reason: 'unknown' });
+    refused.push({ runId: run.runId, reason: unknownInspectReason(inspect.why) });
     return null;
   }
   if (inspect.kind === 'not-a-linked-worktree') {
@@ -1723,7 +1786,7 @@ async function runnerIsIdle(params: ReapCandidateWorktreeParams): Promise<boolea
   }
   const liveness = await worktreeRunnerLiveness(resolveRunner, latestAttempt, recordedHost, budget);
   if (liveness !== 'idle') {
-    refused.push({ runId: run.runId, reason: liveness });
+    refused.push({ runId: run.runId, reason: liveness === 'unknown' ? 'unknown:runner-liveness' : liveness });
     return false;
   }
   return true;
@@ -1771,10 +1834,130 @@ async function checkArchiveStep(
   }
   const verdict = archiveVerdict(readOutcomeOf(rawArchive), rawArchive, dryRun, mayArchive);
   if (verdict.kind === 'refuse') {
+    if (verdict.reason === 'unpublished-work-recent') {
+      return graceReapStep(params, workspace, ready);
+    }
     refused.push({ runId: run.runId, reason: verdict.reason });
     return null;
   }
   return verdict.note;
+}
+
+/**
+ * The grace-period reap of a clean, terminal, never-published run. The run is already terminal
+ * (so neither active nor parked) and its worktree clean (a dirty one was refused before this
+ * point). After the grace since it became terminal, with no open pull request on its branch,
+ * the HEAD is saved to a verified git bundle and only then may the worktree go. Returns the
+ * journal note naming the bundle, or null when a refusal was reported. A dry run writes nothing.
+ */
+async function graceReapStep(
+  params: ReapCandidateWorktreeParams,
+  workspace: ConfiguredReapWorkspace,
+  ready: ReadyWorktree,
+): Promise<string | null> {
+  const { deps, run, clone, recordedHost, dryRun, nowIso, budget, refused } = params;
+  const refuse = (reason: string): null => {
+    refused.push({ runId: run.runId, reason });
+    return null;
+  };
+  const config = deps.graceReap;
+  if (config === undefined) {
+    return refuse('unpublished-work-recent');
+  }
+  if (ready.dirty) {
+    return refuse('dirty');
+  }
+  const graceMs = config.graceMs ?? DEFAULT_GRACE_REAP_MS;
+  const sinceMs = params.terminalSinceMs;
+  if (sinceMs === null || !Number.isFinite(Date.parse(nowIso)) || Date.parse(nowIso) - sinceMs < graceMs) {
+    return refuse('unpublished-work-recent');
+  }
+  const forgeRepository = clone.forgeRepository;
+  const forgeRead: unknown = deps.forgeRead;
+  if (
+    typeof forgeRead !== 'object' ||
+    forgeRead === null ||
+    typeof (forgeRead as { listOpenPullRequestHeads?: unknown }).listOpenPullRequestHeads !== 'function' ||
+    workspace.bundleWorktreeHead === undefined
+  ) {
+    return refuse('not-configured');
+  }
+  if (forgeRepository === null) {
+    // The run's own repository cannot be told: never fall back to the adapter's default repository.
+    return refuse('unknown:forge-repository');
+  }
+  let rawPrs: unknown;
+  try {
+    rawPrs = await withBudget(
+      (forgeRead as Pick<ForgeReadPort, 'listOpenPullRequestHeads'>).listOpenPullRequestHeads!({ repository: forgeRepository, timeoutMs: budget }),
+      budget,
+    );
+  } catch {
+    return refuse('unknown:forge-read');
+  }
+  const prs = snapshotPlainDataRecord(rawPrs);
+  const list = prs === null ? null : readDenseArray(prs['pullRequests'], 100_000);
+  if (prs === null || prs['outcome'] !== 'listed' || list === null || list.kind !== 'ok') {
+    return refuse('unknown:forge-read');
+  }
+  const branch = branchForRun(run.runId);
+  for (const item of list.items) {
+    let row: Record<string, unknown> | null = null;
+    try {
+      row = snapshotPlainDataRecord(item);
+    } catch {
+      row = null;
+    }
+    // A row that cannot be read might be this run's open pull request: never bundle or remove past it.
+    if (row === null || typeof row['headRef'] !== 'string') {
+      return refuse('unknown:forge-row-malformed');
+    }
+    if (row['headRef'] === branch) {
+      return refuse('open-pull-request');
+    }
+  }
+  const bundleDir = config.bundleDir ?? defaultBundleDir(clone.path);
+  let rawBundle: unknown;
+  try {
+    rawBundle = await withBudget(
+      workspace.bundleWorktreeHead.call(workspace, {
+        repositoryRoot: clone.path,
+        runId: run.runId,
+        head: ready.head,
+        bundleDir,
+        protectedRoots: [clone.path, clone.worktreeRoot, poolRootOf(clone.path), ...(config.protectedRoots ?? [])],
+        // A dry run only asks whether the request is well-formed.
+        write: !dryRun,
+        recordedHost,
+      }),
+      budget,
+    );
+  } catch {
+    return refuse('bundle-failed');
+  }
+  const answer = snapshotPlainDataRecord(rawBundle);
+  const path = answer?.['path'];
+  if (answer?.['outcome'] !== 'bundled' || typeof path !== 'string' || !isSafeAbsolutePath(path)) {
+    if (answer?.['outcome'] === 'refused') {
+      return refuse(answer['reason'] === 'bundle-dir-unsafe' ? 'bundle-dir-unsafe' : 'bundle-refused');
+    }
+    return refuse('bundle-failed');
+  }
+  return `; bundled ${path}`;
+}
+
+/** The directory holding the clone. */
+function poolRootOf(clonePath: string): string {
+  const trimmed = clonePath.replace(/\/+$/, '');
+  return trimmed.slice(0, Math.max(trimmed.lastIndexOf('/'), 1));
+}
+
+/** `<pool root>/../worktree-bundles`, the pool root being the directory holding the clone. */
+function defaultBundleDir(clonePath: string): string {
+  const trimmed = clonePath.replace(/\/+$/, '');
+  const pool = trimmed.slice(0, Math.max(trimmed.lastIndexOf('/'), 1));
+  const parent = pool.slice(0, Math.max(pool.lastIndexOf('/'), 1));
+  return `${parent === '/' ? '' : parent}/worktree-bundles`;
 }
 
 type ArchiveVerdict =
@@ -1817,7 +2000,7 @@ async function dryRunManifestAccepted(
   }
   const verdict = coords.kind === 'sealed' ? await verifySealedManifest(params, coords) : 'unavailable';
   if (verdict !== 'sealed') {
-    refused.push({ runId: run.runId, reason: 'unknown' });
+    refused.push({ runId: run.runId, reason: 'unknown:manifest-verify' });
     return false;
   }
   return true;
@@ -1880,7 +2063,7 @@ async function resolveRemovalManifest(
     if (
       !forceUnsealed &&
       archiveUncollected &&
-      (archiveNote.startsWith('; archived refs/archive/') || (params.isMerged && archiveNote === ''))
+      (archiveNote.startsWith('; archived refs/archive/') || archiveNote.startsWith('; bundled /') || (params.isMerged && archiveNote === ''))
     ) {
       return { manifest: { kind: 'force-unsealed', attemptId: latestAttempt.id, approvalReference: 'archive-ref' } };
     }
@@ -1901,7 +2084,7 @@ async function resolveRemovalManifest(
     return { manifest: sealed };
   }
   if (verdict === 'unavailable') {
-    refused.push({ runId: run.runId, reason: 'unknown' });
+    refused.push({ runId: run.runId, reason: 'unknown:manifest-verify' });
     return null;
   }
   // Missing or mismatched: fall through to the unsealed authorization.
@@ -1939,7 +2122,7 @@ async function removeWorktreeAndRecord(
   } catch {
     // A call cut short before the removal (or after it, ambiguously) leaves
     // state the next reap pass completes: reported unknown, never a guess.
-    refused.push({ runId: run.runId, reason: 'unknown' });
+    refused.push({ runId: run.runId, reason: 'unknown:remove-threw' });
     return;
   }
   const result = readRemoveResult(rawResult);
@@ -1974,7 +2157,7 @@ async function removeWorktreeAndRecord(
   } else {
     // `partial`, `unknown` or an unrecognised answer: the worktree may or may
     // not be removed. Reported as refused so the exit code says unresolved.
-    refused.push({ runId: run.runId, reason: 'unknown' });
+    refused.push({ runId: run.runId, reason: 'unknown:remove-answer' });
   }
 }
 
@@ -2013,7 +2196,34 @@ type ValidatedRemovalFacts = {
 type InspectRead =
   | { readonly kind: 'inspected'; readonly facts: ValidatedRemovalFacts }
   | { readonly kind: 'not-a-linked-worktree' }
-  | { readonly kind: 'unknown' };
+  | { readonly kind: 'unknown'; readonly why: InspectWhy };
+
+/** The fixed vocabulary of an unreadable inspection; never raw port text, stderr or a path. */
+type InspectWhy =
+  | 'inspect-malformed'
+  | 'inspect-invalid-request'
+  | 'inspect-refused'
+  | 'inspect-outcome'
+  | 'inspect-timeout'
+  | 'inspect-unanswered'
+  | 'host-unreachable';
+
+/** Maps the port's free-text unknown reason to one fixed code by keyword; the text itself is dropped. */
+function inspectUnknownWhy(reason: unknown): InspectWhy {
+  const text = typeof reason === 'string' ? reason.slice(0, 256).toLowerCase() : '';
+  if (/executor|host|ssh|unreachable|connect/.test(text)) {
+    return 'host-unreachable';
+  }
+  if (/time|never answered/.test(text)) {
+    return 'inspect-timeout';
+  }
+  return 'inspect-unanswered';
+}
+
+/** The refusal code of an unreadable inspection. */
+function unknownInspectReason(why: InspectWhy): string {
+  return why === 'host-unreachable' ? 'unknown:host-unreachable' : `unknown:${why}`;
+}
 
 function isNonNegativeSafeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -2028,21 +2238,25 @@ function readInspectResult(raw: unknown): InspectRead {
   try {
     const snap = snapshotPlainDataRecord(raw);
     if (snap === null) {
-      return { kind: 'unknown' };
+      return { kind: 'unknown', why: 'inspect-malformed' };
     }
     if (snap['outcome'] === 'refused') {
-      return snap['reason'] === 'not-a-linked-worktree'
-        ? { kind: 'not-a-linked-worktree' }
-        : { kind: 'unknown' };
+      if (snap['reason'] === 'not-a-linked-worktree') {
+        return { kind: 'not-a-linked-worktree' };
+      }
+      return { kind: 'unknown', why: snap['reason'] === 'invalid-request' ? 'inspect-invalid-request' : 'inspect-refused' };
+    }
+    if (snap['outcome'] === 'unknown') {
+      return { kind: 'unknown', why: inspectUnknownWhy(snap['reason']) };
     }
     if (snap['outcome'] !== 'inspected') {
-      return { kind: 'unknown' };
+      return { kind: 'unknown', why: 'inspect-outcome' };
     }
     const facts = snapshotPlainDataRecord(snap['facts']);
     const status = facts === null ? null : snapshotPlainDataRecord(facts['status']);
     const lastActivity = facts === null ? null : snapshotPlainDataRecord(facts['lastActivity']);
     if (facts === null || status === null || lastActivity === null) {
-      return { kind: 'unknown' };
+      return { kind: 'unknown', why: 'inspect-malformed' };
     }
     const operations = readDenseArray(facts['inProgressOperations'], 4_096);
     const { head, branch, locked } = facts;
@@ -2059,7 +2273,7 @@ function readInspectResult(raw: unknown): InspectRead {
       typeof unknown !== 'boolean' ||
       (iso !== null && typeof iso !== 'string')
     ) {
-      return { kind: 'unknown' };
+      return { kind: 'unknown', why: 'inspect-malformed' };
     }
     return {
       kind: 'inspected',
@@ -2073,7 +2287,7 @@ function readInspectResult(raw: unknown): InspectRead {
       },
     };
   } catch {
-    return { kind: 'unknown' };
+    return { kind: 'unknown', why: 'inspect-malformed' };
   }
 }
 
@@ -2198,7 +2412,7 @@ async function authorizeUnsealedRemoval(
     deps.computeDigest ?? simpleDeterministicHexDigest,
   );
   if (!/^[0-9a-f]{64}$/.test(requestDigest)) {
-    return { outcome: 'refused', reason: 'unknown' };
+    return { outcome: 'refused', reason: 'unknown:authorization' };
   }
   // F129: any prior intent of this attempt must be exactly this request;
   // a retry under a changed id or coordinate is refused before any write.
@@ -2247,7 +2461,7 @@ async function authorizeUnsealedRemoval(
       }
       journalIndex.recordAppended(intentEntry);
     } catch {
-      return { outcome: 'refused', reason: 'unknown' };
+      return { outcome: 'refused', reason: 'unknown:authorization' };
     }
   }
   let rawAnswer: unknown;
@@ -2264,7 +2478,7 @@ async function authorizeUnsealedRemoval(
       budget,
     );
   } catch {
-    return { outcome: 'refused', reason: 'unknown' };
+    return { outcome: 'refused', reason: 'unknown:authorization' };
   }
   let answer: Record<string, unknown> | null;
   try {
@@ -2273,14 +2487,14 @@ async function authorizeUnsealedRemoval(
     answer = null;
   }
   if (answer === null) {
-    return { outcome: 'refused', reason: 'unknown' };
+    return { outcome: 'refused', reason: 'unknown:authorization' };
   }
   if (answer['outcome'] === 'blocked') {
     return { outcome: 'refused', reason: 'unapproved-force-unsealed' };
   }
   const approvalReference = answer['approvalReference'];
   if (answer['outcome'] !== 'approved' || !isSafeIdentifier(approvalReference)) {
-    return { outcome: 'refused', reason: 'unknown' };
+    return { outcome: 'refused', reason: 'unknown:authorization' };
   }
   return {
     outcome: 'authorized',
