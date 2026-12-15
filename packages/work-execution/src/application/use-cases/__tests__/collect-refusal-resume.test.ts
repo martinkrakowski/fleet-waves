@@ -723,6 +723,30 @@ describe('CB26: an ambiguous collect abandoned by a resume takes a fresh key', (
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'intent-key-spent', qualifier: null });
   });
 
+  async function resetMarkers(harness: Harness): Promise<number> {
+    const entries = (await harness.deps.executionJournal.listJournalEntriesForAttempt('attempt-example-1')) as readonly { detail?: unknown }[];
+    return entries.filter((entry) => entry.detail === 'intent-key-spent-reset').length;
+  }
+
+  it('quiet passes with no prior refusal write no reset marker', async () => {
+    const harness = await makeHarness({ mode: 'null' });
+    for (let pass = 0; pass < 50; pass += 1) {
+      await advance(harness);
+    }
+    expect(await resetMarkers(harness)).toBe(0);
+  });
+
+  it('one refusal followed by fifty quiet passes writes exactly one reset marker', async () => {
+    const { harness, active } = await spentHarness('duplicate-key');
+    expect(await advance(harness)).toMatchObject({ outcome: 'refused', journalRefusal: 'duplicate-key' });
+    active.on = false;
+    harness.serve = { mode: 'null' };
+    for (let pass = 0; pass < 50; pass += 1) {
+      await advance(harness);
+    }
+    expect(await resetMarkers(harness)).toBe(1);
+  });
+
   it('non-consecutive refusals do not park: another outcome in between resets the count', async () => {
     const { harness, active } = await spentHarness('duplicate-key');
     const dup = { outcome: 'refused', journalRefusal: 'duplicate-key' };
