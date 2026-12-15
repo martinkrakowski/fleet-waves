@@ -710,16 +710,13 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       // eligible) is released and the attempt is reserved afresh below on any
       // eligible host under the same capacity rules; only when no host is
       // eligible does the reserve itself refuse `no-project-host`.
-      const heldServes = deps.capacity.hostServesProject(held.hostName, projectScope, held.slotIndex);
-      if (!heldServes.serves) {
-        await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
-        // An attempt already saved for this start (a crash between the attempt save and the run
-        // create) is bound to the stale host's worktree, and a saved attempt's worktree path is
-        // immutable: it cannot be re-bound, so the start refuses and holds no new slot.
-        if ((await deps.attemptRepo.findAttemptById(request.attemptId)) !== null) {
-          return { outcome: 'refused', reason: 'no-project-host', detail: heldServes.detail };
-        }
+      const stale = await this.releaseIfStale(request, held, projectScope);
+      if (stale === 'serves') {
+        // reuse below
+      } else if (stale === 'reserve-afresh') {
         held = null;
+      } else {
+        return stale;
       }
     }
     if (held !== null && held.hostName != null && held.worktreePath != null && held.hostKind != null) {
@@ -1208,6 +1205,29 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       outcome: 'refused',
       result: await this.recordIncomplete(request, 'worktree', 'base-tip-unknown'),
     };
+  }
+
+  /**
+   * CB33: a held reservation is reused only on a host that still serves the project. A stale
+   * one is released; the start then reserves afresh, unless an attempt is already saved for it
+   * (a crash between the attempt save and the run create): that attempt is bound to the stale
+   * host's worktree, whose path is immutable, so the start refuses and holds no new slot.
+   */
+  private async releaseIfStale(
+    request: StartLaneRunRequest,
+    held: { readonly hostName?: string | null; readonly slotIndex: number },
+    projectScope: ProjectHostScope,
+  ): Promise<'serves' | 'reserve-afresh' | StartLaneRunResult> {
+    const deps = this.deps!;
+    const heldServes = deps.capacity.hostServesProject(held.hostName ?? '', projectScope, held.slotIndex);
+    if (heldServes.serves) {
+      return 'serves';
+    }
+    await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
+    if ((await deps.attemptRepo.findAttemptById(request.attemptId)) !== null) {
+      return { outcome: 'refused', reason: 'no-project-host', detail: heldServes.detail };
+    }
+    return 'reserve-afresh';
   }
 
   /**
