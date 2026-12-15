@@ -604,7 +604,7 @@ export function orderMergeQueue(
       if (!read.ok || !isMergeQueueEntryLive(read.record)) {
         continue;
       }
-      if (repoDigest !== undefined && read.record.repoDigest !== repoDigest && !aliasesCarryTwoDigests(read.record.repository)) {
+      if (repoDigest !== undefined && read.record.repoDigest !== repoDigest && !aliasDigestNames(read.record.repository, read.record.repoDigest, repoDigest)) {
         continue;
       }
       if (selectedBase !== undefined && effectiveEntryBase(read.record) !== selectedBase) {
@@ -635,7 +635,7 @@ export function findMergeQueueHead(
       for (const entry of ordered) {
         if (digest === null) {
           digest = entry.repoDigest;
-        } else if (entry.repoDigest !== digest && !aliasesCarryTwoDigests(entry.repository)) {
+        } else if (entry.repoDigest !== digest && !aliasDigestNames(entry.repository, entry.repoDigest, digest)) {
           return null;
         }
       }
@@ -748,4 +748,18 @@ export function effectiveVerifiedHeadOid(
  */
 function aliasesCarryTwoDigests(repository: MergeQueueRepositoryRef): boolean {
   return repositorySlugAliases(`${repository.owner}/${repository.repo}`).length > 1;
+}
+
+/**
+ * The 12-hex digests `mergeQueueRepositoryDigest` gives the canonical slug and
+ * the earlier slug of the renamed pair. The domain cannot hash, so they are
+ * fixed here; a test pins them to the adapter's formula.
+ */
+const ALIASED_REPOSITORY_DIGESTS: readonly string[] = ['315c55eafd13', '6c43d8713061'];
+
+/** Whether a digest on an aliased repository's record names that repository: only the two digests of the renamed pair do. */
+function aliasDigestNames(repository: MergeQueueRepositoryRef, recordDigest: string, repoDigest: string): boolean {
+  return aliasesCarryTwoDigests(repository)
+    && ALIASED_REPOSITORY_DIGESTS.includes(recordDigest)
+    && ALIASED_REPOSITORY_DIGESTS.includes(repoDigest);
 }

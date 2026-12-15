@@ -13,6 +13,7 @@ import type {
 } from '../work-board-facts.js';
 import { MERGE_QUEUE_ENTRY_VERSION, findMergeQueueHead, orderMergeQueue } from '../merge-queue-records.js';
 import type { MergeQueueEntryRecord } from '../merge-queue-records.js';
+import { mergeQueueRepositoryDigest } from '../../infrastructure/adapters/MergeQueueRepositoryAdapter.adapter.js';
 
 const NOW = '2026-10-27T10:00:00.000Z';
 const READ_AT = '2026-10-27T09:50:00.000Z';
@@ -218,8 +219,8 @@ describe('work-board forge-observation repository alias (through deriveWorkBoard
 });
 
 const HEAD = '0123456789abcdef0123456789abcdef01234567';
-const DIGEST_CANONICAL = '0123456789ab';
-const DIGEST_LEGACY = '0123456789ac';
+const DIGEST_CANONICAL = '315c55eafd13';
+const DIGEST_LEGACY = '6c43d8713061';
 const DIGEST_OTHER = '0123456789ad';
 
 let entryIdCounter = 0;
@@ -261,6 +262,11 @@ function makeEntry(overrides: Partial<MergeQueueEntryRecord> = {}): MergeQueueEn
 }
 
 describe('merge-queue digest filters accept both slugs of one repository', () => {
+  it('the fixed alias digests are the adapter digests of the canonical and earlier slugs', () => {
+    expect(mergeQueueRepositoryDigest({ owner: 'martinkrakowski', repo: 'fleet-waves' })).toBe(DIGEST_CANONICAL);
+    expect(mergeQueueRepositoryDigest({ owner: 'martinkrakowski', repo: 'fleet-v2' })).toBe(DIGEST_LEGACY);
+  });
+
   it('findMergeQueueHead does not refuse a queue whose entries mix both slugs and digests', () => {
     const older = makeEntry({ enqueuedAtIso: '2026-11-01T09:00:00.000Z', repository: { owner: 'martinkrakowski', repo: 'fleet-v2' }, repoDigest: DIGEST_LEGACY });
     const newer = makeEntry({ enqueuedAtIso: '2026-11-01T10:00:00.000Z' });
@@ -303,8 +309,15 @@ describe('merge-queue digest filters accept both slugs of one repository', () =>
     expect(orderMergeQueue([other], DIGEST_OTHER)).toEqual([]);
   });
 
-  it('the renamed repository cannot be excluded by digest alone: both spellings stay', () => {
+  it('an unrelated digest does not return the renamed repository entries', () => {
     const canonical = makeEntry({});
-    expect(orderMergeQueue([canonical], DIGEST_OTHER)).toEqual([canonical]);
+    const legacy = makeEntry({ repository: { owner: 'martinkrakowski', repo: 'fleet-v2' }, repoDigest: DIGEST_LEGACY, pullRequest: 2 });
+    expect(orderMergeQueue([canonical, legacy], DIGEST_OTHER)).toEqual([]);
+    expect(findMergeQueueHead([canonical, legacy], DIGEST_OTHER)).toBeNull();
+  });
+
+  it('a digest that is not one of the two slugs digests refuses an aliased record stored under a foreign digest', () => {
+    const foreign = makeEntry({ repoDigest: DIGEST_OTHER });
+    expect(orderMergeQueue([foreign], DIGEST_CANONICAL)).toEqual([]);
   });
 });
