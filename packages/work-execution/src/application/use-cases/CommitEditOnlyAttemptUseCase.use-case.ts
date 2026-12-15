@@ -279,6 +279,37 @@ export function diffFindingsDetail(findings: unknown): string {
 }
 
 
+/**
+ * CB24: the journal and run-result detail of an unknown outcome, one lowercase
+ * token `unknown-<inspect|diff|commit>-<code>` of at most 64 characters (the
+ * run journal's reason-token shape); fixed vocabulary only, never raw text.
+ */
+export function editOnlyUnknownDetail(step: string | undefined, code: string | undefined): string {
+  const safe = (token: string | undefined): string =>
+    token !== undefined && /^[a-z][a-z0-9-]{0,47}$/.test(token) ? token : 'unspecified';
+  return ('unknown-' + safe(step) + '-' + safe(code)).slice(0, 64).replace(/-+$/, '');
+}
+
+/**
+ * CB24: the underlying error's own `code` (for example `ENOENT`) as a
+ * `-<code>` suffix (lower-cased), only when it is a short upper-case token; never a
+ * message, path or stderr. Reading a hostile property never throws.
+ */
+function errorCodeSuffix(error: unknown): string {
+  try {
+    if (typeof error === 'object' && error !== null) {
+      const descriptor = Object.getOwnPropertyDescriptor(error, 'code');
+      const code: unknown = descriptor === undefined ? undefined : descriptor.value;
+      if (typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,23}$/.test(code)) {
+        return '-' + code.toLowerCase().replace(/_/g, '-');
+      }
+    }
+  } catch {
+    // a hostile error object reads as no code
+  }
+  return '';
+}
+
 export class CommitEditOnlyAttemptUseCase {
   constructor(private readonly deps?: CommitEditOnlyAttemptDependencies) {}
 
@@ -299,7 +330,7 @@ export class CommitEditOnlyAttemptUseCase {
     // detached (a detached call throws and reads as `unknown`).
     const inspectWorktree = deps.workspace.inspectWorktree?.bind(deps.workspace);
     if (inspectWorktree === undefined) {
-      return { outcome: 'unknown', reason: 'the workspace cannot inspect the worktree' };
+      return { outcome: 'unknown', reason: 'the workspace cannot inspect the worktree', step: 'inspect', code: 'no-inspect-port' };
     }
     let inspection: unknown;
     try {
@@ -309,12 +340,17 @@ export class CommitEditOnlyAttemptUseCase {
         expectedArtifactPaths: [],
         recordedHost: attempt.runner ?? null,
       });
-    } catch {
-      return { outcome: 'unknown', reason: 'inspecting the worktree failed' };
+    } catch (error) {
+      return {
+        outcome: 'unknown',
+        reason: 'inspecting the worktree failed',
+        step: 'inspect',
+        code: 'threw' + errorCodeSuffix(error),
+      };
     }
     const snapshot = safeInspectionSnapshot(inspection);
     if (snapshot === null) {
-      return { outcome: 'unknown', reason: 'worktree inspection was malformed' };
+      return { outcome: 'unknown', reason: 'worktree inspection was malformed', step: 'inspect', code: 'inspection-malformed' };
     }
     if (snapshot.checkedOutCommit !== expectedHead) {
       return { outcome: 'not-applicable' };
@@ -339,13 +375,38 @@ export class CommitEditOnlyAttemptUseCase {
       return { outcome: 'refused', reason: 'attempt-missing', findings: [] };
     }
 
+    // CB24: every unknown outcome journals one bounded `refused` collect entry
+    // (fixed step and code, never raw text) so a parked `ambiguous` run keeps
+    // its cause. A failed append never changes the outcome.
+    const journalUnknown = async (
+      result: CommitEditOnlyAttemptResult,
+    ): Promise<CommitEditOnlyAttemptResult> => {
+      if (result.outcome !== 'unknown') {
+        return result;
+      }
+      try {
+        await appendEditOnlyJournalEntry(
+          deps.journal,
+          attempt,
+          attempt.baseCommit,
+          attempt.sessionId ?? null,
+          request.nowIso ?? new Date().toISOString(),
+          'refused',
+          editOnlyUnknownDetail(result.step, result.code),
+        );
+      } catch {
+        // diagnostics only
+      }
+      return result;
+    };
+
     // Step 2: only an edit-only agy seat commits here — except for SN1: a
     // not-edit-only seat that left its worktree dirty at its dispatch head
     // has its change set committed here too, so collection can refuse the
     // edits outside the owned paths (see `normalizeDirtyWorktree`).
     const editOnly = deps.editOnlyModeOf(attempt);
     if (editOnly === 'unknown') {
-      return { outcome: 'unknown', reason: "the recorded host's agy mode is unknown" };
+      return journalUnknown({ outcome: 'unknown', reason: "the recorded host's agy mode is unknown", step: 'inspect', code: 'mode-unknown' });
     }
 
     // Step 3: the attempt must be ended with an authoritative receipt.
@@ -360,12 +421,12 @@ export class CommitEditOnlyAttemptUseCase {
     let dispatchHead: string | null;
     if (attempt.kind === 'fix') {
       if (!attempt.priorAttemptId) {
-        return { outcome: 'unknown', reason: 'the fix attempt records no prior attempt' };
+        return journalUnknown({ outcome: 'unknown', reason: 'the fix attempt records no prior attempt', step: 'inspect', code: 'no-prior-attempt' });
       }
       const prior = await deps.attemptRepo.findAttemptById(attempt.priorAttemptId);
       const priorHead = prior?.artifacts?.headCommit;
       if (prior === null || prior === undefined || !isNonEmptyString(priorHead)) {
-        return { outcome: 'unknown', reason: 'the prior attempt has no recorded head commit' };
+        return journalUnknown({ outcome: 'unknown', reason: 'the prior attempt has no recorded head commit', step: 'inspect', code: 'no-prior-head' });
       }
       dispatchHead = priorHead;
     } else {
@@ -385,14 +446,14 @@ export class CommitEditOnlyAttemptUseCase {
     if (editOnly === 'not-edit-only') {
       const normalized = await this.normalizeDirtyWorktree(deps, attempt, expectedHead);
       if (normalized !== null) {
-        return normalized;
+        return journalUnknown(normalized);
       }
     }
 
     // Step 5: the frozen brief must be unchanged, and its prefixes present.
     const brief = await this.readFrozenBrief(attempt);
     if (brief.outcome === 'unknown') {
-      return brief;
+      return journalUnknown(brief);
     }
     const digest = (deps.computeDigest ?? simpleDeterministicHexDigest)(
       brief.prose + '\n' + brief.manifestRaw,
@@ -476,7 +537,7 @@ export class CommitEditOnlyAttemptUseCase {
     // Step 6: the lane diff check on the recorded host, with the same prefixes.
     const diffCheck = deps.laneDiffCheckFor(attempt);
     if (diffCheck === null) {
-      return { outcome: 'unknown', reason: 'the recorded host cannot run the lane diff check' };
+      return journalUnknown({ outcome: 'unknown', reason: 'the recorded host cannot run the lane diff check', step: 'diff', code: 'no-diff-check' });
     }
     const diffVerdict = await diffCheck.checkLaneDiff({
       worktreePath: attempt.worktreePath,
@@ -488,7 +549,7 @@ export class CommitEditOnlyAttemptUseCase {
     });
     if (diffVerdict.outcome === 'error') {
       // Fixed text: an adapter reason never reaches the result.
-      return { outcome: 'unknown', reason: 'the lane diff check could not run' };
+      return journalUnknown({ outcome: 'unknown', reason: 'the lane diff check could not run', step: 'diff', code: 'diff-error' });
     }
     if (diffVerdict.outcome === 'findings') {
       // CB8: the detail carries the finding rules and paths only (never a
@@ -516,10 +577,10 @@ export class CommitEditOnlyAttemptUseCase {
     // the diff check and outside them is refused by the commit itself.
     const implementerModel = attempt.runner?.model;
     if (!isNonEmptyString(implementerModel)) {
-      return { outcome: 'unknown', reason: 'the attempt records no runner model' };
+      return journalUnknown({ outcome: 'unknown', reason: 'the attempt records no runner model', step: 'commit', code: 'no-runner-model' });
     }
     if (deps.workspace.commitLaneOutput === undefined) {
-      return { outcome: 'unknown', reason: 'the workspace cannot commit lane output' };
+      return journalUnknown({ outcome: 'unknown', reason: 'the workspace cannot commit lane output', step: 'commit', code: 'no-commit-port' });
     }
     const commitResult = await deps.workspace.commitLaneOutput({
       worktreePath: attempt.worktreePath,
@@ -595,7 +656,7 @@ export class CommitEditOnlyAttemptUseCase {
     if (commitResult.outcome === 'refused') {
       const reason = commitResult.reason;
       if (reason === 'invalid-request') {
-        return { outcome: 'unknown', reason: 'the workspace refused the commit request' };
+        return journalUnknown({ outcome: 'unknown', reason: 'the workspace refused the commit request', step: 'commit', code: 'invalid-request' });
       }
       await appendEditOnlyJournalEntry(
         deps.journal,
@@ -608,7 +669,7 @@ export class CommitEditOnlyAttemptUseCase {
       );
       return { outcome: 'refused', reason, findings: [] };
     }
-    return { outcome: 'unknown', reason: 'the edit-only commit could not complete' };
+    return journalUnknown({ outcome: 'unknown', reason: 'the edit-only commit could not complete', step: 'commit', code: 'commit-error' });
   }
 
   /**
@@ -619,7 +680,7 @@ export class CommitEditOnlyAttemptUseCase {
   private async readFrozenBrief(
     attempt: AttemptRecord,
   ): Promise<
-    | { readonly outcome: 'unknown'; readonly reason: string }
+    | { readonly outcome: 'unknown'; readonly reason: string; readonly step: 'inspect'; readonly code: string }
     | {
         readonly outcome: 'ok';
         readonly prose: string;
@@ -628,11 +689,11 @@ export class CommitEditOnlyAttemptUseCase {
       }
   > {
     if (!isNonEmptyString(attempt.briefPackagePath)) {
-      return { outcome: 'unknown', reason: 'the attempt records no frozen brief package path' };
+      return { outcome: 'unknown', reason: 'the attempt records no frozen brief package path', step: 'inspect', code: 'no-brief-path' };
     }
     const artifactPort = this.deps!.artifactPort;
     if (artifactPort.readBriefFile === undefined || artifactPort.readBriefManifest === undefined) {
-      return { outcome: 'unknown', reason: 'no artifact port can read the frozen brief' };
+      return { outcome: 'unknown', reason: 'no artifact port can read the frozen brief', step: 'inspect', code: 'no-brief-port' };
     }
     let prose: string | null;
     let manifestRaw: string | null;
@@ -647,20 +708,25 @@ export class CommitEditOnlyAttemptUseCase {
         attempt.briefPackagePath.replace(/\.md$/, '-manifest.json'),
         attempt.runner ?? null,
       );
-    } catch {
-      return { outcome: 'unknown', reason: 'reading the frozen brief failed' };
+    } catch (error) {
+      return {
+        outcome: 'unknown',
+        reason: 'reading the frozen brief failed',
+        step: 'inspect',
+        code: 'brief-read-threw' + errorCodeSuffix(error),
+      };
     }
     if (prose === null || manifestRaw === null) {
-      return { outcome: 'unknown', reason: 'the frozen brief is missing' };
+      return { outcome: 'unknown', reason: 'the frozen brief is missing', step: 'inspect', code: 'brief-missing' };
     }
     let parsed: unknown;
     try {
       parsed = JSON.parse(manifestRaw);
     } catch {
-      return { outcome: 'unknown', reason: 'the frozen brief manifest is not JSON' };
+      return { outcome: 'unknown', reason: 'the frozen brief manifest is not JSON', step: 'inspect', code: 'brief-not-json' };
     }
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { outcome: 'unknown', reason: 'the frozen brief manifest is not a JSON object' };
+      return { outcome: 'unknown', reason: 'the frozen brief manifest is not a JSON object', step: 'inspect', code: 'brief-not-object' };
     }
     return {
       outcome: 'ok',
