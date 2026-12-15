@@ -1067,6 +1067,68 @@ describe('collecting state', () => {
     }
   });
 
+  // CB30: a no-op fix round at a green-gated head goes to one fresh review of the
+  // failing kind instead of parking; a second no-op at the same head still parks.
+  describe('CB30 fresh review after a no-op fix round', () => {
+    const noOp = (overrides: Partial<LaneRunFacts> = {}): LaneRunFacts =>
+      baseFacts({
+        state: 'collecting',
+        head12: HEAD,
+        gate: 'passed',
+        attempt: attemptFact({ round: 1, collection: { headUnchanged: true, commits: 1, manifest: 'sealed' } }),
+        briefCheck: { verdict: 'failed', seatIndex: 0, retries: 0 },
+        freshReview: { kind: 'brief-check', failedCount: 1, issued: false },
+        ...overrides,
+      });
+
+    it('a green gate at an unchanged head requests one fresh review of the failing kind', () => {
+      const facts = noOp();
+      expect(decide(record({}), facts)).toMatchObject({
+        kind: 'act', step: 'brief-check', round: 1, seatIndex: 0, head12: HEAD, retry: null,
+      });
+    });
+
+    it('a failing code review is re-reviewed as a code review', () => {
+      const facts = noOp({
+        codeReview: { verdict: 'failed', seatIndex: 0, retries: 0 },
+        freshReview: { kind: 'code-review', failedCount: 1, issued: false },
+      });
+      expect(decide(record({}), facts)).toMatchObject({ kind: 'act', step: 'code-review' });
+    });
+
+    it('a second no-op at the same head (a fresh review already failed there) parks fix-no-progress', () => {
+      const facts = noOp({ freshReview: { kind: 'brief-check', failedCount: 2, issued: false } });
+      expect(decide(record({}), facts)).toMatchObject({ kind: 'park', reason: 'fix-no-progress' });
+    });
+
+    it('a red or missing gate keeps today\'s park', () => {
+      for (const gate of ['failed', 'none', 'pending', 'unknown'] as const) {
+        expect(decide(record({}), noOp({ gate }))).toMatchObject({ kind: 'park', reason: 'fix-no-progress' });
+      }
+    });
+
+    it('a head with no failed review keeps today\'s park', () => {
+      const facts = noOp();
+      expect(decide(record({}), { ...facts, freshReview: undefined })).toMatchObject({ kind: 'park', reason: 'fix-no-progress' });
+    });
+
+    it('waits while the fresh review is pending and re-gates once it passes', () => {
+      const issued = { kind: 'brief-check', failedCount: 1, issued: true } as const;
+      expect(decide(record({}), noOp({ freshReview: issued, briefCheck: { verdict: 'pending', seatIndex: 0, retries: 1 } })))
+        .toMatchObject({ kind: 'wait', reason: 'review-pending' });
+      expect(decide(record({}), noOp({ freshReview: issued, briefCheck: { verdict: 'passed', seatIndex: 0, retries: 1 } })))
+        .toEqual({ kind: 'enter', to: 'gating' });
+    });
+
+    it('a fresh review that fails again takes the ordinary failure path, not a second fresh review', () => {
+      const facts = noOp({
+        freshReview: { kind: 'brief-check', failedCount: 2, issued: true },
+        briefCheck: { verdict: 'failed', seatIndex: 0, retries: 1 },
+      });
+      expect(decide(record({}), facts)).toEqual({ kind: 'enter', to: 'fixing' });
+    });
+  });
+
   it('GD1: an unsealed manifest parks artifacts-unsealed even on an unchanged head', () => {
     for (const manifest of ['missing', 'mismatch'] as const) {
       const facts = baseFacts({

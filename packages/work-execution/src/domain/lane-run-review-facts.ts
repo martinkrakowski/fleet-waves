@@ -571,3 +571,70 @@ export function laneRunReviewSeatUsage(
   exhausted.sort((a, b) => a - b);
   return Object.freeze({ latestSeatIntents, exhaustedSeatIndexes: Object.freeze(exhausted) });
 }
+
+/**
+ * CB30: the fresh-review fact of a head whose last review failed. `kind` is the
+ * review kind whose final `review-failed` intent at `head12` is the latest of
+ * the two kinds (journal order); `failedCount` is how many counted intents of
+ * that kind ended `review-failed` at the head (1 = only the original finding,
+ * so the one fresh review of the head is not yet spent); `issued` is true when
+ * a counted intent of that kind follows the latest failed one, i.e. a fresh
+ * review has been requested after the failure. `null` when no kind has a failed
+ * intent at the head. Pure over the journal; a bad run id or head reads `null`.
+ */
+export function laneRunFreshReviewFact(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  head12: string | null,
+): { readonly kind: 'brief-check' | 'code-review'; readonly failedCount: number; readonly issued: boolean } | null {
+  if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId) || head12 === null) {
+    return null;
+  }
+  const boundary = latestReviewRetryBoundaryOf(entries, runId);
+  const counted: Array<{ readonly step: 'brief-check' | 'code-review'; readonly failed: boolean }> = [];
+  for (const [entryIndex, entry] of entries.entries()) {
+    if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed === null || parsed.kind !== 'step' || parsed.runId !== runId || parsed.head12 !== head12) {
+      continue;
+    }
+    if (parsed.step !== 'brief-check' && parsed.step !== 'code-review') {
+      continue;
+    }
+    if (predatesBoundary(boundary, entryIndex, entry.recordedAtIso)) {
+      continue;
+    }
+    const finalReason = finalReasonCodeOf(entries, entry.key);
+    if (finalReason === 'review-superseded' || finalReason === 'seat-busy') {
+      continue;
+    }
+    counted.push({ step: parsed.step, failed: finalReason === 'review-failed' });
+  }
+  let lastFailed = -1;
+  for (let index = 0; index < counted.length; index += 1) {
+    if (counted[index]!.failed) {
+      lastFailed = index;
+    }
+  }
+  if (lastFailed < 0) {
+    return null;
+  }
+  const kind = counted[lastFailed]!.step;
+  let failedCount = 0;
+  let issued = false;
+  for (let index = 0; index < counted.length; index += 1) {
+    const item = counted[index]!;
+    if (item.step !== kind) {
+      continue;
+    }
+    if (item.failed) {
+      failedCount += 1;
+    }
+    if (index > lastFailed) {
+      issued = true;
+    }
+  }
+  return Object.freeze({ kind, failedCount, issued });
+}

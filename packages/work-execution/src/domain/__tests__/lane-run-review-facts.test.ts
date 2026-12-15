@@ -7,6 +7,7 @@ import { laneRunIntentEntry, laneRunResultEntry } from '../lane-run-step-facts.j
 import type { LaneRunResultReasonCode } from '../lane-run-step-facts.js';
 import {
   LANE_RUN_REVIEW_SEAT_USAGE_MAX_ENTRIES,
+  laneRunFreshReviewFact,
   laneRunReviewFact,
   laneRunReviewSeatAvailability,
   snapshotLaneRunJournalForSeats,
@@ -395,5 +396,38 @@ describe('laneRunReviewFact seat-none (RSF1)', () => {
     expect(laneRunReviewFact(entries, RUN_ID, 'code-review', HEAD)).toEqual({
       verdict: 'no-receipt', seatIndex: 1, retries: 1,
     });
+  });
+});
+
+describe('laneRunFreshReviewFact (CB30)', () => {
+  const failedReview = (step: 'brief-check' | 'code-review', retry: number | null = null): LaneRunJournalEntryRecord[] => {
+    const key = reviewKey(step, { seatIndex: 0, retry });
+    return [intent(key), result(key, 'completed', 'review-failed')];
+  };
+
+  it('is null with no failed review at the head or with no head', () => {
+    expect(laneRunFreshReviewFact([], RUN_ID, HEAD)).toBeNull();
+    expect(laneRunFreshReviewFact(failedReview('code-review'), RUN_ID, null)).toBeNull();
+    expect(laneRunFreshReviewFact(failedReview('code-review'), RUN_ID, OTHER_HEAD)).toBeNull();
+    expect(laneRunFreshReviewFact(failedReview('code-review'), BAD_RUN_ID, HEAD)).toBeNull();
+  });
+
+  it('names the failing kind with one failure and no fresh request', () => {
+    expect(laneRunFreshReviewFact(failedReview('brief-check'), RUN_ID, HEAD)).toEqual({
+      kind: 'brief-check', failedCount: 1, issued: false,
+    });
+  });
+
+  it('reads a request after the failure as issued, and a second failure as spent', () => {
+    const pending = [...failedReview('brief-check'), intent(reviewKey('brief-check', { seatIndex: 0, retry: 1 }))];
+    expect(laneRunFreshReviewFact(pending, RUN_ID, HEAD)).toEqual({ kind: 'brief-check', failedCount: 1, issued: true });
+    const spent = [...failedReview('brief-check'), ...failedReview('brief-check', 1)];
+    expect(laneRunFreshReviewFact(spent, RUN_ID, HEAD)).toEqual({ kind: 'brief-check', failedCount: 2, issued: false });
+  });
+
+  it('follows the latest failed kind and ignores another run', () => {
+    const entries = [...failedReview('brief-check'), ...failedReview('code-review')];
+    expect(laneRunFreshReviewFact(entries, RUN_ID, HEAD)?.kind).toBe('code-review');
+    expect(laneRunFreshReviewFact(entries, OTHER_RUN_ID, HEAD)).toBeNull();
   });
 });
