@@ -37,7 +37,7 @@ import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-fact
 import type { AbortWorktreeRunResult, WorktreeRunState } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { RunnerForAttemptResult } from '../../../application/ports/out/RunnerForAttemptPort.out-port.js';
 import { partitionFindingsByScope } from '../../../domain/review-finding-scope.js';
-import { partitionReReview } from '../../../domain/re-review-scope.js';
+import { partitionReReview, resolvedPriorIdsOf } from '../../../domain/re-review-scope.js';
 import { historyEntryOf, selectReviewSeat } from '../../../domain/seat-selection.js';
 import { implementerModelsOfRecords, latestSeatPlanOf, laneReviewSeatOf } from '../gather-seat-selection-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
@@ -437,59 +437,91 @@ async function reReviewContextOf(
   }
   try {
     const latestIndex = gathered.attemptRecords.findIndex((entry) => entry !== null && entry.id === latest.id);
-    let prior: AttemptRecord | null = null;
+    // Every earlier head of this run, newest first: the newest attempt of each distinct head.
+    const segments: AttemptRecord[] = [];
+    const seenHeads = new Set<string>();
     for (let index = latestIndex - 1; index >= 0; index -= 1) {
       const earlier = gathered.attemptRecords[index];
       if (earlier === null || earlier === undefined) {
         return STRICT('re-review-context-error');
       }
-      if (earlier.artifacts !== null && earlier.artifacts.headCommit !== head) {
-        prior = earlier;
-        break;
+      if (earlier.artifacts !== null && earlier.artifacts.headCommit !== head && !seenHeads.has(earlier.artifacts.headCommit)) {
+        seenHeads.add(earlier.artifacts.headCommit);
+        segments.push(earlier);
       }
     }
-    if (prior === null || prior.artifacts === null) {
+    const prior = segments[0];
+    if (prior === undefined || prior.artifacts === null) {
       return { kind: 'none' };
     }
     const priorHead = prior.artifacts.headCommit;
-    let receipt: { readonly verdict: string; readonly findings: readonly ReviewRequestFinding[] } | null = null;
-    for (const owner of sameHeadAttemptsOf(prior, gathered.attemptRecords)) {
-      const found = await reviewRequest.findLatestReceiptOfKind({
-        attemptId: owner.id,
-        candidateHeadSha: priorHead,
-        kind: 'code-review',
-      });
-      if (found.outcome === 'found') {
-        receipt = found.receipt;
-        break;
+    // Each segment's latest code-review receipt, oldest first.
+    const receipts: { readonly segment: AttemptRecord; readonly receipt: { readonly verdict: string; readonly findings: readonly ReviewRequestFinding[] } }[] = [];
+    for (const segment of segments) {
+      if (segment.artifacts === null) {
+        continue;
       }
-      if (found.outcome !== 'not-found') {
-        return STRICT('prior-receipt-unreadable');
-      }
-    }
-    if (receipt === null || receipt.verdict !== 'failed') {
-      return { kind: 'none' };
-    }
-    const blocking = receipt.findings.filter(
-      (finding) => finding.severity === 'blocker' || finding.severity === 'major',
-    );
-    const changed = await changedPathsOf(ctx, gathered, prior, priorHead);
-    const inScope = inScopeFindingsOf(blocking, changed, prior.worktreePath);
-    // Never truncate: more prior findings than the cap means no scoping at all.
-    if (inScope.length > MAX_RE_REVIEW_PRIOR_FINDINGS) {
-      return STRICT('prior-findings-over-cap');
-    }
-    const priorFindings: ReReviewPriorFinding[] = [];
-    for (const finding of inScope) {
-      if (finding.severity === 'blocker' || finding.severity === 'major') {
-        priorFindings.push({
-          findingId: finding.findingId,
-          severity: finding.severity,
-          filePath: finding.filePath,
-          line: finding.line,
-          summary: finding.summary,
+      let receipt: { readonly verdict: string; readonly findings: readonly ReviewRequestFinding[] } | null = null;
+      for (const owner of sameHeadAttemptsOf(segment, gathered.attemptRecords)) {
+        const found = await reviewRequest.findLatestReceiptOfKind({
+          attemptId: owner.id,
+          candidateHeadSha: segment.artifacts.headCommit,
+          kind: 'code-review',
         });
+        if (found.outcome === 'found') {
+          receipt = found.receipt;
+          break;
+        }
+        if (found.outcome !== 'not-found') {
+          return STRICT('prior-receipt-unreadable');
+        }
       }
+      if (segment === prior && (receipt === null || receipt.verdict !== 'failed')) {
+        return { kind: 'none' };
+      }
+      if (receipt !== null) {
+        receipts.unshift({ segment, receipt });
+      }
+    }
+    // The cumulative open set: every in-scope blocking finding of every failed
+    // earlier receipt, minus the ids a LATER receipt explicitly marked resolved.
+    const priorFindings: ReReviewPriorFinding[] = [];
+    const listed = new Set<string>();
+    for (let index = 0; index < receipts.length; index += 1) {
+      const entry = receipts[index]!;
+      if (entry.receipt.verdict !== 'failed' || entry.segment.artifacts === null) {
+        continue;
+      }
+      const resolved = new Set<string>();
+      for (const later of receipts.slice(index + 1)) {
+        for (const id of resolvedPriorIdsOf(later.receipt.findings)) {
+          resolved.add(id);
+        }
+      }
+      const blocking = entry.receipt.findings.filter(
+        (finding) => finding.severity === 'blocker' || finding.severity === 'major',
+      );
+      const changed = await changedPathsOf(ctx, gathered, entry.segment, entry.segment.artifacts.headCommit);
+      for (const finding of inScopeFindingsOf(blocking, changed, entry.segment.worktreePath)) {
+        if (
+          (finding.severity === 'blocker' || finding.severity === 'major') &&
+          !resolved.has(finding.findingId) &&
+          !listed.has(finding.findingId)
+        ) {
+          listed.add(finding.findingId);
+          priorFindings.push({
+            findingId: finding.findingId,
+            severity: finding.severity,
+            filePath: finding.filePath,
+            line: finding.line,
+            summary: finding.summary,
+          });
+        }
+      }
+    }
+    // Never truncate: more open findings than the cap means no scoping at all.
+    if (priorFindings.length > MAX_RE_REVIEW_PRIOR_FINDINGS) {
+      return STRICT('prior-findings-over-cap');
     }
     // The fix-diff files come from git through the artifact port, never from
     // the reviewer. An unreadable set leaves the review unscoped (fail closed).
@@ -550,6 +582,7 @@ async function reReviewDispositionOf(
     findings: receipt.findings,
     prior: scope.context.priorFindings,
     fixFiles: scope.fixFiles,
+    worktreePath: latest.worktreePath,
   });
   const failed = { result: 'completed' as const, reasonCode: 'review-failed' as LaneRunResultReasonCode, detail: null };
   if (partition.unresolvedPriorIds.length > 0) {

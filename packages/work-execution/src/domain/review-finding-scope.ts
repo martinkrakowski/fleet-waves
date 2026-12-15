@@ -56,6 +56,17 @@ function isUnrecognisedPath(path: string): boolean {
 }
 
 /**
+ * The repository-relative spelling of a finding path, or null when it is an
+ * unrecognised spelling (empty, absolute outside the worktree, `..`, `:line`,
+ * `#L` ranges, `//`, trailing punctuation). Shared by every scope rule so a
+ * spelling that fails closed in one fails closed in all. Pure; never throws.
+ */
+export function normalisedRepoPathOf(filePath: string, worktreePath: string | null = null): string | null {
+  const normalised = normaliseFindingPath(filePath, worktreePath);
+  return isUnrecognisedPath(normalised) || normalised.includes('#') ? null : normalised;
+}
+
+/**
  * Partition findings into in-scope and out-of-scope against the changed-path
  * set, preserving order in both lists. `changedPaths === null` (the set could
  * not be read) puts every finding in scope. Each finding path is normalised

@@ -4255,6 +4255,91 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
     expect(recorded).toHaveLength(0);
   });
 
+  describe('cumulative open findings across rounds', () => {
+    const COMMIT_C = 'c'.repeat(40);
+    const A1: ReviewRequestFinding = { findingId: 'rcpt-a:f-1', severity: 'major', summary: 'defect A', filePath: 'src/a.ts', line: 3 };
+    const B1: ReviewRequestFinding = { findingId: 'rcpt-b:f-1', severity: 'blocker', summary: 'defect B', filePath: 'src/b.ts', line: 4 };
+    const RES_A: ReviewRequestFinding = { findingId: 'rcpt-b:r-1', severity: 'nit', summary: '[resolved] rcpt-a:f-1', filePath: 'src/a.ts', line: 3 };
+
+    async function roundTwoHarness(
+      atB: readonly ReviewRequestFinding[],
+      options: { readonly unreadableAtA?: boolean } = {},
+    ): Promise<Harness> {
+      const attemptC: AttemptRecord = { ...collectedAttempt(COMMIT_C), id: 'attempt-example-3', kind: 'fix', fixNumber: 2, priorAttemptId: FIX_ATTEMPT_ID };
+      const harness = await makeHarness(
+        runRecord({ round: 2, attemptIds: ['attempt-example-1', FIX_ATTEMPT_ID, 'attempt-example-3'] }),
+        [{ ...collectedAttempt(COMMIT_A), baseCommit: 'd'.repeat(40) }, fixAttempt(), attemptC],
+      );
+      await conduct(harness, 'code-review', NOW);
+      const bySha: Record<string, readonly ReviewRequestFinding[]> = { [COMMIT_A]: [A1], [COMMIT_B]: atB };
+      Object.assign(harness.deps, {
+        artifactPort: { ...harness.deps.artifactPort, readChangedPaths: async () => ['src/a.ts', 'src/b.ts', 'src/fix.ts'] },
+        reviewRequest: {
+          ...harness.deps.reviewRequest,
+          findLatestReceiptOfKind: async (request: { attemptId: string; candidateHeadSha: string; kind: string }) => {
+            const findings = bySha[request.candidateHeadSha];
+            const owner = request.candidateHeadSha === COMMIT_A ? 'attempt-example-1' : FIX_ATTEMPT_ID;
+            if (options.unreadableAtA === true && request.candidateHeadSha === COMMIT_A) {
+              return { outcome: 'unavailable' as const };
+            }
+            return findings !== undefined && request.attemptId === owner
+              ? {
+                  outcome: 'found' as const,
+                  receipt: {
+                    receiptId: 'r-' + request.candidateHeadSha.slice(0, 1),
+                    requestId: 'q',
+                    kind: 'code-review' as const,
+                    reviewerModel: 'review-model-1',
+                    candidateHeadSha: request.candidateHeadSha,
+                    verdict: 'failed' as const,
+                    findings,
+                  },
+                }
+              : { outcome: 'not-found' as const };
+          },
+        },
+      });
+      return harness;
+    }
+
+    const priorIds = (harness: Harness): string[] | undefined =>
+      harness.reviewRequests[0]?.reReview?.priorFindings.map((finding) => finding.findingId);
+
+    it('an unresolved finding of round 0 is still required at round 2', async () => {
+      const harness = await roundTwoHarness([B1]);
+      answerWith(harness, [{ ...RES_A, summary: '[resolved] rcpt-b:f-1', findingId: 'x' }]);
+      const result = await advance(harness);
+      expect(priorIds(harness)).toEqual(['rcpt-a:f-1', 'rcpt-b:f-1']);
+      expect(result).toMatchObject({ reasonCode: 'review-unknown', detail: 'prior-verdict-missing' });
+    });
+
+    it('a finding resolved at round 1 is not required at round 2, and is carried again only if listed open', async () => {
+      const harness = await roundTwoHarness([B1, RES_A]);
+      answerWith(harness, [{ ...RES_A, summary: '[resolved] rcpt-b:f-1', findingId: 'x' }]);
+      const result = await advance(harness);
+      expect(priorIds(harness)).toEqual(['rcpt-b:f-1']);
+      expect(result).toMatchObject({ reasonCode: 'review-passed' });
+    });
+
+    it('is deterministic across a restart: a fresh harness builds the same open set', async () => {
+      const first = await roundTwoHarness([B1]);
+      answerWith(first, []);
+      await advance(first);
+      const second = await roundTwoHarness([B1]);
+      answerWith(second, []);
+      await advance(second);
+      expect(priorIds(second)).toEqual(priorIds(first));
+    });
+
+    it('an unreadable earlier receipt is strict', async () => {
+      const harness = await roundTwoHarness([B1], { unreadableAtA: true });
+      answerWith(harness, [NEW_MAJORS[0]!]);
+      const result = await advance(harness);
+      expect(harness.reviewRequests[0]?.reReview).toBeUndefined();
+      expect(result).toMatchObject({ reasonCode: 'review-failed', detail: 'prior-receipt-unreadable' });
+    });
+  });
+
   it('round 0 is unchanged: majors in untouched files still fail and no re-review context is sent', async () => {
     const harness = await makeHarness(runRecord(), [collectedAttempt()]);
     await conduct(harness, 'code-review', NOW);

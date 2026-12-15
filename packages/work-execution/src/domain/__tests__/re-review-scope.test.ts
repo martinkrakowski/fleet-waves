@@ -51,3 +51,26 @@ describe('partitionReReview', () => {
     expect(result.blocking).toHaveLength(2);
   });
 });
+
+describe('partitionReReview path spellings', () => {
+  const run = (path: string | null) =>
+    partitionReReview({
+      findings: [f('major', 'x', path)],
+      prior: PRIOR,
+      fixFiles: ['src/x.ts'],
+      worktreePath: '/wt',
+    });
+
+  it.each(['`src/x.ts`', '/wt/src/x.ts', 'src/x.ts:2', 'src/x.ts#L2', './src/x.ts', 'src/x.ts', '/other/src/x.ts', '..//x', ''])(
+    'treats %s as in scope of the fix-diff file (blocking)',
+    (path) => {
+      const result = run(path);
+      expect(result.blocking).toHaveLength(1);
+      expect(result.followUps).toHaveLength(0);
+    },
+  );
+
+  it('a clean path outside every file is still a follow-up', () => {
+    expect(run('src/untouched.ts').followUps).toHaveLength(1);
+  });
+});

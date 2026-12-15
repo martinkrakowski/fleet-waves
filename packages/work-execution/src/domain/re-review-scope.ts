@@ -16,6 +16,8 @@
  * Pure: no I/O. Summaries are untrusted data; only the verdict prefix is read.
  */
 
+import { normalisedRepoPathOf } from './review-finding-scope.js';
+
 const RESOLVED_PATTERN = /^\s{0,3}\[resolved\]\s+(\S{1,200})/i;
 
 export interface ReReviewScopedFinding {
@@ -43,6 +45,11 @@ function normalizedPath(path: string): string {
   return path.startsWith('./') ? path.slice(2) : path;
 }
 
+/** The comparable path of a finding, or null when its spelling is unrecognised (always in scope). */
+function findingPathOf(path: string, worktreePath: string | null): string | null {
+  return normalisedRepoPathOf(path, worktreePath);
+}
+
 /** The prior ids the reviewer explicitly marked resolved (minor/nit findings only). */
 export function resolvedPriorIdsOf(findings: readonly ReReviewScopedFinding[]): ReadonlySet<string> {
   const ids = new Set<string>();
@@ -63,13 +70,17 @@ export function partitionReReview<T extends ReReviewScopedFinding>(input: {
   readonly findings: readonly T[];
   readonly prior: readonly ReReviewPriorRef[];
   readonly fixFiles: readonly string[];
+  /** Strips this prefix from an absolute finding path. */
+  readonly worktreePath?: string | null;
 }): ReReviewPartition<T> {
+  const worktreePath = input.worktreePath ?? null;
   const resolved = resolvedPriorIdsOf(input.findings);
   const unresolvedPriorIds = input.prior.filter((ref) => !resolved.has(ref.findingId)).map((ref) => ref.findingId);
   const protectedFiles = new Set<string>(input.fixFiles.map(normalizedPath));
   for (const ref of input.prior) {
-    if (ref.filePath !== null) {
-      protectedFiles.add(normalizedPath(ref.filePath));
+    const refPath = ref.filePath === null ? null : findingPathOf(ref.filePath, worktreePath);
+    if (refPath !== null) {
+      protectedFiles.add(refPath);
     }
   }
   const blocking: T[] = [];
@@ -78,13 +89,9 @@ export function partitionReReview<T extends ReReviewScopedFinding>(input: {
     if (finding.severity !== 'blocker' && finding.severity !== 'major') {
       continue;
     }
-    const file = finding.filePath;
-    if (
-      finding.severity === 'major' &&
-      typeof file === 'string' &&
-      file !== '' &&
-      !protectedFiles.has(normalizedPath(file))
-    ) {
+    const file = typeof finding.filePath === 'string' ? findingPathOf(finding.filePath, worktreePath) : null;
+    // An unrecognised spelling yields null: in scope, so it blocks.
+    if (finding.severity === 'major' && file !== null && !protectedFiles.has(file)) {
       followUps.push(finding);
     } else {
       blocking.push(finding);
