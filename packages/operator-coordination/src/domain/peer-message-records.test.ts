@@ -252,6 +252,81 @@ describe('peer-message-records', () => {
     expect(prose.ok).toBe(true);
   });
 
+  it('mutating the shared secret pattern registry does not bypass secret-shape', () => {
+    const registry = LANE_DIFF_SECRET_PATTERNS as unknown as unknown[];
+    const saved = [...LANE_DIFF_SECRET_PATTERNS];
+    const summary = ['AK', 'IA', 'B2C3D4F5G6H7J8K9'].join('');
+    try {
+      // Empty the shared registry after this module has loaded: the domain
+      // scan must still see the snapshot it took at module load.
+      registry.length = 0;
+      expect(registry).toHaveLength(0);
+      expect(acceptPeerMessagePost({ ...ownerNotePost(), summary }, isProxy)).toEqual({
+        ok: false,
+        code: 'secret-shape',
+      });
+      // Replacing every entry with a never-matching rule is refused too.
+      for (let index = 0; index < saved.length; index += 1) {
+        registry[index] = {
+          name: 'noop',
+          regex: /neverMatchesAnythingAtAll/,
+        };
+      }
+      expect(acceptPeerMessagePost({ ...ownerNotePost(), summary }, isProxy)).toEqual({
+        ok: false,
+        code: 'secret-shape',
+      });
+    } finally {
+      const restored = LANE_DIFF_SECRET_PATTERNS as unknown as unknown[];
+      restored.length = saved.length;
+      for (let index = 0; index < saved.length; index += 1) {
+        restored[index] = saved[index];
+      }
+    }
+    expect(LANE_DIFF_SECRET_PATTERNS).toEqual(saved);
+  });
+
+  it('the digest varies with every content field and never with seq', () => {
+    const base = acceptedMessage(acceptPeerMessagePost(orchestratorNotePost(), isProxy));
+    const baseDigest = digestOf(base);
+    // `seq` is storage order, not content: it never changes the digest.
+    expect(
+      digestOf(acceptedMessage(parsePeerMessageRecord(orchestratorNotePost({ seq: 7 }), isProxy))),
+    ).toBe(baseDigest);
+    const variants: readonly Record<string, unknown>[] = [
+      { messageId: 'm9' },
+      { correlationId: 'c1' },
+      { depth: 1 },
+      { sender: { kind: 'orchestrator', orchestratorId: 'm1', role: 'shadow' } },
+      { target: { kind: 'role', role: 'shadow' } },
+      { kind: 'hypothesis' },
+      { urgency: 'interrupt' },
+      { subject: { runId: 'run2' } },
+      { senderBinding: 'shared-token' },
+      { summary: 'another note entirely' },
+    ];
+    for (const overrides of variants) {
+      const variant = acceptedMessage(acceptPeerMessagePost(orchestratorNotePost(overrides), isProxy));
+      expect(digestOf(variant)).not.toBe(baseDigest);
+      // A different messageId is `distinct` by definition, not a mismatch.
+      if (overrides.messageId === undefined) {
+        expect(decidePeerIdempotency(base, variant)).toEqual({ ok: false, code: 'idempotency-mismatch' });
+      }
+    }
+  });
+
+  it('a bad seq is refused before the summary size and secret checks', () => {
+    const secretSummary = ['AK', 'IA', 'B2C3D4F5G6H7J8K9'].join('');
+    expect(
+      refusedCode(parsePeerMessageRecord({ ...ownerNotePost({ summary: secretSummary }), seq: 0 }, isProxy)),
+    ).toBe('invalid-seq');
+    expect(
+      refusedCode(
+        parsePeerMessageRecord({ ...ownerNotePost({ summary: 'é'.repeat(3000) }), seq: 1.5 }, isProxy),
+      ),
+    ).toBe('invalid-seq');
+  });
+
   it('routing is by role or one session id and an unknown audience is refused', () => {
     const audience = { orchestratorId: 'm1', role: 'primary' };
     const toAll = acceptedMessage(

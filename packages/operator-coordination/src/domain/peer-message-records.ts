@@ -34,6 +34,24 @@ import {
   type PlainDataRefusalReason,
 } from '@fleet/shared';
 
+/**
+ * The canonical secret rules, snapshotted at module load into a frozen copy
+ * of the shared registry's `name`/`source`/`flags`. A consumer that empties
+ * or rewrites `LANE_DIFF_SECRET_PATTERNS` at runtime cannot disable secret
+ * detection here: the scan reads only this snapshot.
+ */
+interface SecretPatternSnapshotEntry {
+  readonly name: string;
+  readonly source: string;
+  readonly flags: string;
+}
+
+const SECRET_PATTERN_SNAPSHOT: readonly SecretPatternSnapshotEntry[] = Object.freeze(
+  LANE_DIFF_SECRET_PATTERNS.map((pattern): SecretPatternSnapshotEntry =>
+    Object.freeze({ name: pattern.name, source: pattern.regex.source, flags: pattern.regex.flags }),
+  ),
+);
+
 export const PEER_MESSAGE_SCHEMA_VERSION = 1;
 
 export const PEER_MESSAGE_KINDS = Object.freeze([
@@ -491,8 +509,8 @@ function summaryByteLength(summary: string): number {
  * never the matched text.
  */
 function summaryMatchesSecretShape(summary: string): boolean {
-  for (const pattern of LANE_DIFF_SECRET_PATTERNS) {
-    const probe = new RegExp(pattern.regex.source, pattern.regex.flags);
+  for (const pattern of SECRET_PATTERN_SNAPSHOT) {
+    const probe = new RegExp(pattern.source, pattern.flags);
     if (probe.test(summary)) {
       return true;
     }
@@ -603,6 +621,16 @@ function parsePeerMessage(
     return { ok: false, code: 'invalid-subject' };
   }
 
+  // Record `seq` is validated before the summary size and secret-shape
+  // checks: a storage record with a bad `seq` is `invalid-seq` whatever its
+  // summary contains.
+  if (expectSeq) {
+    const seq = value.seq;
+    if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 1) {
+      return { ok: false, code: 'invalid-seq' };
+    }
+  }
+
   // Summary shape, then size, then the secret-shape scan — each runs only on
   // a value the snapshot already accepted and capped.
   const summary = value.summary;
@@ -621,13 +649,6 @@ function parsePeerMessage(
   }
   if (summary.length > 0 && summaryMatchesSecretShape(summary)) {
     return { ok: false, code: 'secret-shape' };
-  }
-
-  if (expectSeq) {
-    const seq = value.seq;
-    if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 1) {
-      return { ok: false, code: 'invalid-seq' };
-    }
   }
 
   // Build the frozen result with the closed key order and track it.
