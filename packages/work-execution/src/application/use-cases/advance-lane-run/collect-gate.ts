@@ -23,7 +23,8 @@ import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-fact
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, performPark, refusedResult } from './step-context.js';
 import {
-  classifyCollectManifestRead, FROZEN_MANIFEST_UNREADABLE_DETAIL, frozenManifestUnreadableRetryOf, manifestExpectedArtifacts,
+  classifyCollectManifestRead, FROZEN_MANIFEST_UNREADABLE_DETAIL, frozenManifestUnreadableRetryOf, INTENT_KEY_SPENT_DETAIL,
+  INTENT_KEY_SPENT_MAX_REFUSALS, intentKeySpentCountOf, manifestExpectedArtifacts,
   readFrozenManifestVerified,
 } from './frozen-manifest.js';
 import { historyEntryOf } from '../../../domain/seat-selection.js';
@@ -74,6 +75,12 @@ export async function performCollect(ctx: AdvanceStepContext,
   }
   const intentRefusal = await appendRunIntent(ctx, request, decision.key, null);
   if (intentRefusal !== null) {
+    if (intentRefusal.journalRefusal === 'duplicate-key') {
+      const parked = await parkOnSpentCollectKey(ctx, record, gathered, latest, decision.key, request);
+      if (parked !== null) {
+        return parked;
+      }
+    }
     return refusedResult(intentRefusal);
   }
   return runCollectBody(ctx, record, gathered, decision, request, decision.key);
@@ -207,6 +214,48 @@ export async function runCollectBody(ctx: AdvanceStepContext,
     return refusedResult(resultRefusal);
   }
   return { outcome: 'acted', step: decision.step, key, result: 'refused', reasonCode: 'collect-refused' };
+}
+
+/**
+ * CB26: a collect intent refused `duplicate-key` means its key is spent and the
+ * decider rebuilt it. Each such refusal is journalled under a deterministic id;
+ * the third parks the run `intent-key-spent` instead of looping silently.
+ * Null while under the bound (or when the count cannot be journalled). Never throws.
+ */
+async function parkOnSpentCollectKey(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  latest: AttemptRecord,
+  key: string,
+  request: AdvanceLaneRunRequest,
+): Promise<AdvanceLaneRunResult | null> {
+  const journal = ctx.deps.executionJournal;
+  if (journal.appendJournalEntry === undefined) {
+    return null;
+  }
+  try {
+    const entries: unknown = await journal.listJournalEntriesForAttempt(latest.id);
+    const prefix = `${latest.id}:collect:${key}:${INTENT_KEY_SPENT_DETAIL}:`;
+    const count = intentKeySpentCountOf(entries, ctx.deps.isProxy ?? (() => false), prefix);
+    if (count + 1 < INTENT_KEY_SPENT_MAX_REFUSALS) {
+      await journal.appendJournalEntry({
+        id: `${prefix}${count + 1}`,
+        attemptId: latest.id,
+        workOrderId: record.workOrderId,
+        action: 'collect',
+        baseCommit: latest.baseCommit,
+        recordedAtIso: request.nowIso,
+        status: 'refused',
+        sessionId: null,
+        detail: INTENT_KEY_SPENT_DETAIL,
+      });
+      return null;
+    }
+    return await performPark(ctx, record, 'intent-key-spent', null, gathered.facts.state, request);
+  } catch {
+    return null;
+  }
 }
 
 /**

@@ -250,6 +250,38 @@ export function frozenManifestUnreadableRetryOf(
   }
 }
 
+/** CB26: the detail of a journalled refusal of an already-spent intent key. */
+export const INTENT_KEY_SPENT_DETAIL = 'intent-key-spent';
+/** CB26: consecutive duplicate-key refusals of one key after which the run parks. */
+export const INTENT_KEY_SPENT_MAX_REFUSALS = 3;
+
+/**
+ * CB26: how many duplicate-key refusals of the intent key behind `idPrefix` are
+ * journalled, read once through `snapshotPlainData`. An unreadable list answers
+ * the bound (park rather than loop). Never throws.
+ */
+export function intentKeySpentCountOf(entries: unknown, isProxy: IsProxy, idPrefix: string): number {
+  try {
+    const snapshot = snapshotPlainData(entries, isProxy, RETRY_ENTRIES_LIMITS);
+    if (!snapshot.ok || !Array.isArray(snapshot.value)) {
+      return INTENT_KEY_SPENT_MAX_REFUSALS;
+    }
+    let count = 0;
+    for (const entry of snapshot.value as readonly unknown[]) {
+      if (typeof entry !== 'object' || entry === null) {
+        continue;
+      }
+      const record = entry as Record<string, unknown>;
+      if (record.detail === INTENT_KEY_SPENT_DETAIL && typeof record.id === 'string' && record.id.startsWith(idPrefix)) {
+        count += 1;
+      }
+    }
+    return count;
+  } catch {
+    return INTENT_KEY_SPENT_MAX_REFUSALS;
+  }
+}
+
 /**
  * Host-parameterized sibling of `readFrozenManifestVerified` (SEC-5b-3): drops
  * the prose on `verified` and preserves `absent` vs `unverified`.

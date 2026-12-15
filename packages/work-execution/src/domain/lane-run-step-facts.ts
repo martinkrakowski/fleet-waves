@@ -1299,10 +1299,16 @@ export function planCollectManifestRetry(
         result = entry;
       }
     }
+    // CB26: an ambiguous collect (edit-only-unknown) the operator's resume
+    // abandoned is spent too: collect is safe to repeat, so it takes the next
+    // retry key instead of rebuilding the same one forever.
+    const abandoned = result !== null && snapshotField(result, 'outcome') === 'overtaken' &&
+      snapshotField(result, 'reasonCode') === LANE_RUN_INTENT_ABANDONED_REASON_CODE;
     if (
-      result === null || snapshotField(result, 'outcome') !== 'refused' ||
-      snapshotField(result, 'reasonCode') !== 'collect-refused' ||
-      snapshotField(result, 'detail') !== COLLECT_MANIFEST_UNREADABLE_DETAIL
+      !abandoned && (
+        result === null || snapshotField(result, 'outcome') !== 'refused' ||
+        snapshotField(result, 'reasonCode') !== 'collect-refused' ||
+        snapshotField(result, 'detail') !== COLLECT_MANIFEST_UNREADABLE_DETAIL)
     ) {
       return COLLECT_RETRY_NONE;
     }
