@@ -41,6 +41,8 @@ type LaneRunJournalAdapter = InstanceType<typeof LaneRunJournalAdapter>;
 
 const HEAD = 'a'.repeat(40);
 const HEAD12 = 'aaaaaaaaaaaa';
+// The head a landed update-branch leaves on the forge: different from the request's expected head.
+const NEW_HEAD = 'b'.repeat(40);
 const DIGEST = '0123456789ab';
 const PULL_REQUEST = 42;
 const EARLIER_ISO = '2026-11-05T08:59:00.000Z';
@@ -109,7 +111,12 @@ class CountingForgeAction implements MergeForgeActionPort {
 
   async performMergeForgeAction(request: MergeForgeActionRequest): Promise<MergeForgeActionResult> {
     this.requests.push(request);
-    return this.result() as MergeForgeActionResult;
+    const result = this.result() as MergeForgeActionResult;
+    // A landed update-branch leaves the branch at a new head, not the request's expected one.
+    if (request.kind === 'update-branch' && result.outcome === 'executed') {
+      return { outcome: 'executed', headSha: NEW_HEAD };
+    }
+    return result;
   }
 
   async readMergeBranchHead(): Promise<never> {
@@ -121,11 +128,11 @@ class CountingForgeAction implements MergeForgeActionPort {
   }
 }
 
-function openRead(contexts: readonly MergeContextSnapshot[] = []): ReadForgeMergeResult {
+function openRead(contexts: readonly MergeContextSnapshot[] = [], liveHeadSha: string = HEAD): ReadForgeMergeResult {
   return {
     outcome: 'ok',
     prState: 'open',
-    liveHeadSha: HEAD,
+    liveHeadSha,
     mergeState: 'clean',
     contexts: [...contexts],
     unresolvedThreads: 0,
@@ -315,19 +322,25 @@ describe('performMergeLiveAction kill and resume over one journal store', () => 
       expect((await first.store.listForKey(keyFor(action))).map((entry) => entry.kind)).toEqual(['intent']);
 
       const second = startProcess();
+      // The read the forge answers after the action really landed: a merge-pr is merged, a post-status
+      // context is present, and an update-branch leaves the PR open with the branch head moved on.
       forgeRead.result = () =>
         action === 'post-status'
           ? openRead([{ name: 'premerge', state: 'success', isGreen: true, creatorLogin: null }])
-          : mergedRead();
+          : action === 'update-branch'
+            ? openRead([], NEW_HEAD)
+            : mergedRead();
       const resumed = await performMergeLiveAction(second.deps, makeRequest(action, LATER_ISO));
 
-      const expectedReconcile = action === 'post-status' ? 'status-present' : 'merged';
+      const expectedReconcile =
+        action === 'post-status' ? 'status-present' : action === 'update-branch' ? 'head-moved' : 'merged';
+      const expectedJournalOutcome = action === 'update-branch' ? 'overtaken' : 'reconciled';
       expect(resumed).toEqual({ outcome: 'reconciled', journalKey: keyFor(action), reconcile: expectedReconcile });
       expect(forgeRead.calls).toBe(1);
       expect(forgeAction.requests).toHaveLength(1);
       const stored = await second.store.listForKey(keyFor(action));
       expect(stored.map((entry) => entry.kind)).toEqual(['intent', 'result']);
-      expect(stored[1]).toMatchObject({ outcome: 'reconciled', reasonCode: expectedReconcile });
+      expect(stored[1]).toMatchObject({ outcome: expectedJournalOutcome, reasonCode: expectedReconcile });
       await expectNoDuplicateRecords(second.store);
     });
 
