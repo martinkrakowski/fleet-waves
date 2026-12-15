@@ -35,6 +35,7 @@ import type {
   ResolvedConductorPolicy,
   ResolvedConductorReaperArchivePolicy,
   ResolvedConductorReaperDiskPolicy,
+  ConductorReaperExtraRoot,
   ResolvedConductorReaperPolicy,
   ResolvedConductorReaperWorktreePolicy,
   ResolvedFanOutAutoSplit,
@@ -58,6 +59,8 @@ import {
   CONDUCTOR_REAPER_DISK_KEYS,
   CONDUCTOR_REAPER_KEYS,
   CONDUCTOR_REAPER_REPAIR_KINDS,
+  CONDUCTOR_REAPER_EXTRA_ROOT_FORGE_KEYS,
+  CONDUCTOR_REAPER_EXTRA_ROOT_KEYS,
   CONDUCTOR_REAPER_WORKTREE_KEYS,
   FAN_OUT_AUTO_SPLIT_KEYS,
   FAN_OUT_BEST_OF_N_KEYS,
@@ -1170,6 +1173,88 @@ export function isArchiveDestination(value: unknown): value is string {
   );
 }
 
+/** The most extra cleanup roots `worktrees.extraRoots` may list. */
+export const EXTRA_ROOTS_MAX = 16;
+
+/** An absolute path with no empty, `.` or `..` segment, no NUL and no trailing slash. */
+function isCleanAbsolutePath(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= 4096 &&
+    value.startsWith('/') &&
+    !value.includes('\0') &&
+    value.slice(1).split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..')
+  );
+}
+
+/** An extra cleanup root's directory: a clean absolute path that is not `/`. (Home and the pool root are refused at sweep time.) */
+export function isExtraRootPath(value: unknown): value is string {
+  return isCleanAbsolutePath(value);
+}
+
+const FORGE_NAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?$/;
+
+/**
+ * Reads `worktrees.extraRoots`: an array of at most EXTRA_ROOTS_MAX plain `{ path, repository, forge? }` records
+ * with clean absolute paths (path is not `/`; the two paths differ; no path repeats). Returns the problems when
+ * malformed, never a partial list.
+ */
+export function readExtraRoots(
+  raw: unknown,
+): { readonly roots: readonly ConductorReaperExtraRoot[] } | { readonly problems: readonly string[] } {
+  if (!Array.isArray(raw)) {
+    return { problems: ['must be an array'] };
+  }
+  if (raw.length > EXTRA_ROOTS_MAX) {
+    return { problems: [`must list at most ${EXTRA_ROOTS_MAX} roots`] };
+  }
+  const problems: string[] = [];
+  const roots: ConductorReaperExtraRoot[] = [];
+  const seen = new Set<string>();
+  raw.forEach((entry: unknown, index) => {
+    const at = `[${index}]`;
+    if (!isPlainRecord(entry) || hasUnknownKeys(entry, CONDUCTOR_REAPER_EXTRA_ROOT_KEYS)) {
+      problems.push(`${at}: must be an object with only path, repository, forge`);
+      return;
+    }
+    const path = readOwnDataProperty(entry, 'path');
+    const repository = readOwnDataProperty(entry, 'repository');
+    if (!isExtraRootPath(path)) {
+      problems.push(`${at}.path: must be an absolute path (not /) with no empty, "." or ".." segment`);
+      return;
+    }
+    if (!isCleanAbsolutePath(repository) || repository === path) {
+      problems.push(`${at}.repository: must be an absolute clone path, different from path`);
+      return;
+    }
+    if (seen.has(path)) {
+      problems.push(`${at}.path: repeats an earlier root`);
+      return;
+    }
+    seen.add(path);
+    let forge: { readonly owner: string; readonly repo: string } | undefined;
+    if (Object.hasOwn(entry, 'forge')) {
+      const block = readOwnDataProperty(entry, 'forge');
+      const owner = isPlainRecord(block) ? readOwnDataProperty(block, 'owner') : undefined;
+      const repo = isPlainRecord(block) ? readOwnDataProperty(block, 'repo') : undefined;
+      if (
+        !isPlainRecord(block) ||
+        hasUnknownKeys(block, CONDUCTOR_REAPER_EXTRA_ROOT_FORGE_KEYS) ||
+        typeof owner !== 'string' ||
+        typeof repo !== 'string' ||
+        !FORGE_NAME_RE.test(owner) ||
+        !FORGE_NAME_RE.test(repo)
+      ) {
+        problems.push(`${at}.forge: must be { owner, repo }`);
+        return;
+      }
+      forge = Object.freeze({ owner, repo });
+    }
+    roots.push(Object.freeze({ path, repository, ...(forge !== undefined ? { forge } : {}) }));
+  });
+  return problems.length > 0 ? { problems } : { roots: Object.freeze(roots) };
+}
+
 /** The most project ids `excludeProjects` may list (a bound on the setting, far above any real installation). */
 export const ARCHIVE_EXCLUDE_PROJECTS_MAX = 256;
 
@@ -1254,11 +1339,20 @@ function readConductorWorktrees(
   if (Object.hasOwn(value, 'gateJobRetentionDays') && gateJobRetentionDays === undefined) {
     return undefined;
   }
+  let extraRoots: readonly ConductorReaperExtraRoot[] | undefined;
+  if (Object.hasOwn(value, 'extraRoots')) {
+    const read = readExtraRoots(readOwnDataProperty(value, 'extraRoots'));
+    if ('problems' in read) {
+      return undefined;
+    }
+    extraRoots = read.roots;
+  }
   return Object.freeze({
     retentionHours: retentionHours ?? 24,
     maxRemovalsPerPass: maxRemovalsPerPass ?? 10,
     passBudgetSeconds: passBudgetSeconds ?? 120,
     gateJobRetentionDays: gateJobRetentionDays ?? 3,
+    ...(extraRoots !== undefined && extraRoots.length > 0 ? { extraRoots } : {}),
   });
 }
 
