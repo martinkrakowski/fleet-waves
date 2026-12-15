@@ -422,6 +422,133 @@ const STRICT = (reason: Extract<ReReviewDecision, { kind: 'strict' }>['reason'])
 /** At most this many prior findings are scoped; more means the strict verdict. */
 const MAX_RE_REVIEW_PRIOR_FINDINGS = 50;
 
+type EarlierReceipt = {
+  readonly receiptId: string;
+  readonly verdict: string;
+  readonly findings: readonly ReviewRequestFinding[];
+};
+type EarlierReceiptAt = { readonly segment: AttemptRecord; readonly receipt: EarlierReceipt };
+
+/** Every earlier head of this run, newest first: the newest attempt of each distinct head. Null on a missing record. */
+function earlierHeadSegmentsOf(
+  gathered: GatheredLaneRunFacts,
+  latest: AttemptRecord,
+  head: string,
+): AttemptRecord[] | null {
+  const latestIndex = gathered.attemptRecords.findIndex((entry) => entry !== null && entry.id === latest.id);
+  const segments: AttemptRecord[] = [];
+  const seenHeads = new Set<string>();
+  for (let index = latestIndex - 1; index >= 0; index -= 1) {
+    const earlier = gathered.attemptRecords[index];
+    if (earlier === null || earlier === undefined) {
+      return null;
+    }
+    if (earlier.artifacts !== null && earlier.artifacts.headCommit !== head && !seenHeads.has(earlier.artifacts.headCommit)) {
+      seenHeads.add(earlier.artifacts.headCommit);
+      segments.push(earlier);
+    }
+  }
+  return segments;
+}
+
+/** The code-review receipts of one earlier head: journalled requests first, then the head's latest. Null when unreadable. */
+async function receiptsAtHeadOf(
+  ctx: AdvanceStepContext,
+  entries: readonly LaneRunJournalEntryRecord[],
+  gathered: GatheredLaneRunFacts,
+  segment: AttemptRecord,
+  seenMinted: Set<string>,
+): Promise<EarlierReceipt[] | null> {
+  const reviewRequest = ctx.deps.reviewRequest!;
+  if (segment.artifacts === null) {
+    return [];
+  }
+  const segmentHead = segment.artifacts.headCommit;
+  const segmentHead12 = head12Of(segmentHead);
+  const owners = sameHeadAttemptsOf(segment, gathered.attemptRecords);
+  const atHead: EarlierReceipt[] = [];
+  const seenReceipts = new Set<string>();
+  const add = (receipt: EarlierReceipt): void => {
+    if (!seenReceipts.has(receipt.receiptId)) {
+      seenReceipts.add(receipt.receiptId);
+      atHead.push(receipt);
+    }
+  };
+  for (const entry of entries) {
+    if (entry.kind !== 'intent' || entry.key === null || entry.mintedId === null || seenMinted.has(entry.mintedId)) {
+      continue;
+    }
+    const parsedKey = parseLaneRunKey(entry.key);
+    if (parsedKey === null || parsedKey.kind !== 'step' || parsedKey.step !== 'code-review' || parsedKey.head12 !== segmentHead12) {
+      continue;
+    }
+    seenMinted.add(entry.mintedId);
+    for (const owner of owners) {
+      const found = await reviewRequest.findReviewReceipt({
+        attemptId: owner.id,
+        requestId: entry.mintedId,
+        candidateHeadSha: segmentHead,
+      });
+      if (found.outcome === 'found') {
+        add(found.receipt);
+        break;
+      }
+      if (found.outcome !== 'not-found') {
+        return null;
+      }
+    }
+  }
+  for (const owner of owners) {
+    const found = await reviewRequest.findLatestReceiptOfKind({
+      attemptId: owner.id,
+      candidateHeadSha: segmentHead,
+      kind: 'code-review',
+    });
+    if (found.outcome === 'found') {
+      add(found.receipt);
+      break;
+    }
+    if (found.outcome !== 'not-found') {
+      return null;
+    }
+  }
+  return atHead;
+}
+
+/** The cumulative open findings, in receipt order: resolved ids leave, a failed receipt's in-scope blocking findings enter. */
+async function openFindingsOf(
+  ctx: AdvanceStepContext,
+  gathered: GatheredLaneRunFacts,
+  receipts: readonly EarlierReceiptAt[],
+): Promise<ReReviewPriorFinding[]> {
+  const open = new Map<string, ReReviewPriorFinding>();
+  for (const entry of receipts) {
+    for (const id of resolvedPriorIdsOf(entry.receipt.findings)) {
+      open.delete(id);
+    }
+    if (entry.receipt.verdict !== 'failed' || entry.segment.artifacts === null) {
+      continue;
+    }
+    const segmentHead = entry.segment.artifacts.headCommit;
+    const blocking = entry.receipt.findings.filter(
+      (finding) => finding.severity === 'blocker' || finding.severity === 'major',
+    );
+    const changed = await changedPathsOf(ctx, gathered, entry.segment, segmentHead);
+    for (const finding of await inScopeFindingsOf(ctx, entry.segment, segmentHead, blocking, changed)) {
+      if ((finding.severity === 'blocker' || finding.severity === 'major') && !open.has(finding.findingId)) {
+        open.set(finding.findingId, {
+          findingId: finding.findingId,
+          severity: finding.severity,
+          filePath: finding.filePath,
+          line: finding.line,
+          summary: finding.summary,
+        });
+      }
+    }
+  }
+  return [...open.values()];
+}
+
 async function reReviewContextOf(
   ctx: AdvanceStepContext,
   runId: string,
@@ -430,92 +557,25 @@ async function reReviewContextOf(
   head: string,
   round: number,
 ): Promise<ReReviewDecision> {
-  const reviewRequest = ctx.deps.reviewRequest;
   if (round < 1) {
     return { kind: 'none' };
   }
-  if (reviewRequest === undefined) {
+  if (ctx.deps.reviewRequest === undefined) {
     return STRICT('re-review-context-error');
   }
   try {
-    const latestIndex = gathered.attemptRecords.findIndex((entry) => entry !== null && entry.id === latest.id);
-    // Every earlier head of this run, newest first: the newest attempt of each distinct head.
-    const segments: AttemptRecord[] = [];
-    const seenHeads = new Set<string>();
-    for (let index = latestIndex - 1; index >= 0; index -= 1) {
-      const earlier = gathered.attemptRecords[index];
-      if (earlier === null || earlier === undefined) {
-        return STRICT('re-review-context-error');
-      }
-      if (earlier.artifacts !== null && earlier.artifacts.headCommit !== head && !seenHeads.has(earlier.artifacts.headCommit)) {
-        seenHeads.add(earlier.artifacts.headCommit);
-        segments.push(earlier);
-      }
+    const segments = earlierHeadSegmentsOf(gathered, latest, head);
+    if (segments === null) {
+      return STRICT('re-review-context-error');
     }
-    const prior = segments[0];
-    if (prior === undefined || prior.artifacts === null) {
-      return { kind: 'none' };
-    }
-    const priorHead = prior.artifacts.headCommit;
-    // EVERY code-review receipt of the run at an earlier head, in journal order
-    // (per head: the journalled requests first, then the head's latest receipt
-    // when it is not one of them). Heads are walked oldest first.
-    type EarlierReceipt = { readonly receiptId: string; readonly verdict: string; readonly findings: readonly ReviewRequestFinding[] };
+    // EVERY code-review receipt of the run at an earlier head, in journal order; heads oldest first.
     const entries = await ctx.deps.runJournal.listForRun(runId);
-    const receipts: { readonly segment: AttemptRecord; readonly receipt: EarlierReceipt }[] = [];
+    const receipts: EarlierReceiptAt[] = [];
     const seenMinted = new Set<string>();
     for (const segment of [...segments].reverse()) {
-      if (segment.artifacts === null) {
-        continue;
-      }
-      const segmentHead = segment.artifacts.headCommit;
-      const segmentHead12 = head12Of(segmentHead);
-      const owners = sameHeadAttemptsOf(segment, gathered.attemptRecords);
-      const atHead: EarlierReceipt[] = [];
-      const seenReceipts = new Set<string>();
-      for (const entry of entries) {
-        if (entry.kind !== 'intent' || entry.key === null || entry.mintedId === null || seenMinted.has(entry.mintedId)) {
-          continue;
-        }
-        const parsedKey = parseLaneRunKey(entry.key);
-        if (parsedKey === null || parsedKey.kind !== 'step' || parsedKey.step !== 'code-review' || parsedKey.head12 !== segmentHead12) {
-          continue;
-        }
-        seenMinted.add(entry.mintedId);
-        for (const owner of owners) {
-          const found = await reviewRequest.findReviewReceipt({
-            attemptId: owner.id,
-            requestId: entry.mintedId,
-            candidateHeadSha: segmentHead,
-          });
-          if (found.outcome === 'found') {
-            if (!seenReceipts.has(found.receipt.receiptId)) {
-              seenReceipts.add(found.receipt.receiptId);
-              atHead.push(found.receipt);
-            }
-            break;
-          }
-          if (found.outcome !== 'not-found') {
-            return STRICT('prior-receipt-unreadable');
-          }
-        }
-      }
-      for (const owner of owners) {
-        const found = await reviewRequest.findLatestReceiptOfKind({
-          attemptId: owner.id,
-          candidateHeadSha: segmentHead,
-          kind: 'code-review',
-        });
-        if (found.outcome === 'found') {
-          if (!seenReceipts.has(found.receipt.receiptId)) {
-            seenReceipts.add(found.receipt.receiptId);
-            atHead.push(found.receipt);
-          }
-          break;
-        }
-        if (found.outcome !== 'not-found') {
-          return STRICT('prior-receipt-unreadable');
-        }
+      const atHead = await receiptsAtHeadOf(ctx, entries, gathered, segment, seenMinted);
+      if (atHead === null) {
+        return STRICT('prior-receipt-unreadable');
       }
       for (const receipt of atHead) {
         receipts.push({ segment, receipt });
@@ -524,37 +584,16 @@ async function reReviewContextOf(
     if (!receipts.some((entry) => entry.receipt.verdict === 'failed')) {
       return { kind: 'none' };
     }
-    // The cumulative open set, in receipt order: a receipt first removes the ids
-    // it explicitly marked `[resolved]`, then (when it failed) adds its in-scope
-    // blocking findings. A receipt that passed without resolving an id never clears it.
-    const open = new Map<string, ReReviewPriorFinding>();
-    for (const entry of receipts) {
-      for (const id of resolvedPriorIdsOf(entry.receipt.findings)) {
-        open.delete(id);
-      }
-      if (entry.receipt.verdict !== 'failed' || entry.segment.artifacts === null) {
-        continue;
-      }
-      const blocking = entry.receipt.findings.filter(
-        (finding) => finding.severity === 'blocker' || finding.severity === 'major',
-      );
-      const changed = await changedPathsOf(ctx, gathered, entry.segment, entry.segment.artifacts.headCommit);
-      for (const finding of await inScopeFindingsOf(ctx, entry.segment, entry.segment.artifacts.headCommit, blocking, changed)) {
-        if ((finding.severity === 'blocker' || finding.severity === 'major') && !open.has(finding.findingId)) {
-          open.set(finding.findingId, {
-            findingId: finding.findingId,
-            severity: finding.severity,
-            filePath: finding.filePath,
-            line: finding.line,
-            summary: finding.summary,
-          });
-        }
-      }
-    }
-    const priorFindings = [...open.values()];
+    const priorFindings = await openFindingsOf(ctx, gathered, receipts);
     // Never truncate: more open findings than the cap means no scoping at all.
     if (priorFindings.length > MAX_RE_REVIEW_PRIOR_FINDINGS) {
       return STRICT('prior-findings-over-cap');
+    }
+    // The fix-diff base is the most recent head that had a code-review receipt (the head whose
+    // findings are re-checked), so every intermediate fix, gate-failed heads included, is in the diff.
+    const baseHead = receipts[receipts.length - 1]!.segment.artifacts?.headCommit;
+    if (baseHead === undefined) {
+      return STRICT('re-review-context-error');
     }
     // The fix-diff files come from git through the artifact port, never from
     // the reviewer. An unreadable set leaves the review unscoped (fail closed).
@@ -562,11 +601,11 @@ async function reReviewContextOf(
     const fixFiles =
       host === null
         ? null
-        : ((await ctx.deps.artifactPort.readChangedPaths?.(latest.worktreePath, priorHead, head, host)) ?? null);
+        : ((await ctx.deps.artifactPort.readChangedPaths?.(latest.worktreePath, baseHead, head, host)) ?? null);
     if (fixFiles === null) {
       return STRICT('fix-files-unreadable');
     }
-    return { kind: 'scoped', context: { fixBaseSha: priorHead, priorFindings }, fixFiles };
+    return { kind: 'scoped', context: { fixBaseSha: baseHead, priorFindings }, fixFiles };
   } catch {
     return STRICT('re-review-context-error');
   }
@@ -1192,8 +1231,13 @@ export async function reconcileReview(
         if (mappedReceipt.reasonCode === 'review-failed' || mappedReceipt.reasonCode === 'review-passed') {
           resolved = await reReviewDispositionOf(ctx, latest, latest.artifacts.headCommit, found.receipt, mappedReceipt, scope);
         }
-      } else if (scope.kind === 'strict' && mappedReceipt.reasonCode === 'review-passed') {
-        resolved = { result: 'completed', reasonCode: 'review-unknown', detail: scope.reason };
+      } else if (scope.kind === 'strict') {
+        resolved =
+          mappedReceipt.reasonCode === 'review-passed'
+            ? { result: 'completed', reasonCode: 'review-unknown', detail: scope.reason }
+            : mappedReceipt.detail === null
+              ? { ...mappedReceipt, detail: scope.reason }
+              : mappedReceipt;
       }
     }
     // AB-TP4B: a reconciled receipt is a final (non-busy) review result, so

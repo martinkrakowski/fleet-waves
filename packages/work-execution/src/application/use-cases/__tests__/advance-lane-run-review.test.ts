@@ -75,7 +75,7 @@ const NOW = '2026-10-27T10:00:00.000Z';
 const LATER = '2026-10-27T10:01:00.000Z';
 const LEASE_UNTIL = '2026-10-27T10:05:00.000Z';
 const HOLDER = 'driver';
-const TRACKED_UNIVERSE: readonly string[] = ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/ex-2.ts', 'src/ex.ts', 'src/fix.ts', 'src/other-1.ts', 'src/other-2.ts', 'src/other.ts', 'src/outside.ts'];
+const TRACKED_UNIVERSE: readonly string[] = ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/ex-2.ts', 'src/ex.ts', 'src/fix.ts', 'src/other-1.ts', 'src/other-2.ts', 'src/other.ts', 'src/outside.ts', 'src/reg.ts'];
 const COMMIT_A = 'a'.repeat(40);
 const COMMIT_B = 'b'.repeat(40);
 const HEAD12_A = 'a'.repeat(12);
@@ -4301,6 +4301,15 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
       expect(recorded).toHaveLength(1);
     });
 
+    it('a failed receipt reconciled under a strict context keeps the live path strict-reason detail', async () => {
+      const { result } = await reconcileWith('failed', [RESOLVED, ...NEW_MAJORS], (harness) =>
+        Object.assign(harness.deps, {
+          artifactPort: { ...harness.deps.artifactPort, readChangedPaths: async () => null },
+        }),
+      );
+      expect(result).toMatchObject({ result: 'reconciled', reasonCode: 'review-failed', detail: 'fix-files-unreadable' });
+    });
+
     it('a passed receipt whose scope context cannot be built is review-unknown (strict never passes)', async () => {
       const { result } = await reconcileWith('passed', [RESOLVED], (harness) =>
         Object.assign(harness.deps, {
@@ -4319,7 +4328,7 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
 
     async function roundTwoHarness(
       atB: readonly ReviewRequestFinding[],
-      options: { readonly unreadableAtA?: boolean; readonly verdictAtB?: 'failed' | 'passed'; readonly journalledAtB?: readonly ReviewRequestFinding[] } = {},
+      options: { readonly unreadableAtA?: boolean; readonly verdictAtB?: 'failed' | 'passed'; readonly journalledAtB?: readonly ReviewRequestFinding[]; readonly noReceiptAtB?: boolean } = {},
     ): Promise<Harness> {
       const attemptC: AttemptRecord = { ...collectedAttempt(COMMIT_C), id: 'attempt-example-3', kind: 'fix', fixNumber: 2, priorAttemptId: FIX_ATTEMPT_ID };
       const harness = await makeHarness(
@@ -4329,10 +4338,13 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
       await conduct(harness, 'code-review', NOW);
       const bySha: Record<string, readonly ReviewRequestFinding[]> = { [COMMIT_A]: [A1], [COMMIT_B]: atB };
       Object.assign(harness.deps, {
-        artifactPort: { ...harness.deps.artifactPort, readChangedPaths: async () => ['src/a.ts', 'src/b.ts', 'src/fix.ts'] },
+        artifactPort: { ...harness.deps.artifactPort, readChangedPaths: async (_wt: string, base: string) => base === COMMIT_B ? ['src/fix.ts'] : ['src/a.ts', 'src/b.ts', 'src/fix.ts', 'src/reg.ts'] },
         reviewRequest: {
           ...harness.deps.reviewRequest,
           findLatestReceiptOfKind: async (request: { attemptId: string; candidateHeadSha: string; kind: string }) => {
+            if (options.noReceiptAtB === true && request.candidateHeadSha === COMMIT_B) {
+              return { outcome: 'not-found' as const };
+            }
             const findings = bySha[request.candidateHeadSha];
             const owner = request.candidateHeadSha === COMMIT_A ? 'attempt-example-1' : FIX_ATTEMPT_ID;
             if (options.unreadableAtA === true && request.candidateHeadSha === COMMIT_A) {
@@ -4406,6 +4418,37 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
       answerWith(harness, []);
       await advance(harness);
       expect(priorIds(harness)).toEqual(['rcpt-a:f-1', 'rcpt-b:f-1']);
+    });
+
+    describe('a head that was never code-reviewed (gate failed at B) sits between A and C', () => {
+      const REGRESSION: ReviewRequestFinding = { findingId: 'rcpt-c:g-1', severity: 'major', summary: 'regression from the first fix', filePath: 'src/reg.ts', line: 2 };
+      const RES: ReviewRequestFinding = { findingId: 'rcpt-c:r-1', severity: 'nit', summary: '[resolved] rcpt-a:f-1', filePath: 'src/a.ts', line: 3 };
+
+      it('the fix diff base is the last code-reviewed head, so a regression introduced in A..B fails (live)', async () => {
+        const harness = await roundTwoHarness([], { noReceiptAtB: true });
+        answerWith(harness, [RES, REGRESSION]);
+        const result = await advance(harness);
+        expect(harness.reviewRequests[0]?.reReview?.fixBaseSha).toBe(COMMIT_A);
+        expect(result).toMatchObject({ outcome: 'acted', reasonCode: 'review-failed' });
+      });
+
+      it('the same regression fails when the receipt is reconciled after a crash', async () => {
+        const harness = await roundTwoHarness([], { noReceiptAtB: true });
+        await appendIntent(harness, roundKey(2, 'c'.repeat(12)), 'review-minted-c', NOW);
+        harness.setFindReceiptAnswer(async (request) => ({
+          outcome: 'found',
+          receipt: {
+            receiptId: 'rcpt-c',
+            requestId: request.requestId,
+            kind: 'code-review',
+            reviewerModel: 'review-model-1',
+            candidateHeadSha: COMMIT_C,
+            verdict: 'failed',
+            findings: [RES, REGRESSION],
+          },
+        }));
+        expect(await advance(harness)).toMatchObject({ result: 'reconciled', reasonCode: 'review-failed' });
+      });
     });
 
     it('is deterministic across a restart: a fresh harness builds the same open set', async () => {
