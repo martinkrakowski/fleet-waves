@@ -74,6 +74,8 @@ export interface JobLoopOptions {
   readonly maxJobs: number;
   /** How long a killed executor may take to settle before the job ends anyway. */
   readonly killGraceMs?: number;
+  /** Write-class verbs this loop may run. Only `lane.dispatch` is ever honoured here; absent means none. */
+  readonly admittedWriteVerbs?: ReadonlySet<string>;
 }
 
 const DEFAULT_KILL_GRACE_MS = 1_000;
@@ -200,6 +202,7 @@ export function handlerExecutor(handlers: ReadonlyMap<string, VerbHandler>): Job
 export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
   const { transport, executor, registered, audit, group, now, setTimer, clearTimer, maxJobs } = options;
   const killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
+  const admittedWriteVerbs = options.admittedWriteVerbs ?? new Set<string>();
   const ends: JobEnd[] = [];
   let held: Lease | undefined;
   let stop: () => void = () => undefined;
@@ -409,9 +412,10 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
       return 'audit-failed';
     };
 
-    if (definition === undefined || definition.verbClass !== 'read' || !registered.has(frame.verb)) {
-      return concludeResult('refused-verb');
-    }
+    if (definition === undefined || !registered.has(frame.verb)) return concludeResult('refused-verb');
+    const admitted =
+      definition.verbClass === 'read' || (frame.verb === 'lane.dispatch' && admittedWriteVerbs.has('lane.dispatch'));
+    if (!admitted) return concludeResult('refused-verb');
     const args = definition.decodeArgs(frame.args);
     if (!args.ok) return concludeResult('invalid-args');
     if (!(await journal('intent', 'intent'))) {

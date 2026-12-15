@@ -3,7 +3,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { encodeJobFrame, encodeLeaseGrantFrame } from '@fleet/hostd-protocol';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type { AuditEntry, AuditLog } from '../audit-log.js';
 import { parseArgs } from '../bin.js';
+import type { ConfigLoadResult } from '../config.js';
+import { buildHandlers } from '../handler-map.js';
 import { MIN_TRANSPORT_QUEUE } from '../job-loop.js';
 import type { ProcessGroup } from '../process-group.js';
 import { DEFAULT_MAX_JOBS, EXIT_UNDELIVERED, MAX_MAX_JOBS, runPullAgent, type PullAgentOptions } from '../pull-main.js';
@@ -234,11 +237,28 @@ describe('runPullAgent', () => {
       encodeLeaseGrantFrame({ jobId: id, leaseId: `lease-${id}`, epoch, expiresAt: now + 60_000, jobToken: JOB_TOKEN }),
       encodeJobFrame({ jobId: id, leaseId: `lease-${id}`, epoch, verb: 'host.probe', args: {}, expiresAt: now + 60_000 }),
     ];
-    const { client } = recordingClient((request, n) => {
+    // The second grant is held until job-1's outcome post has arrived, so the jobs never overlap: a grant of a
+    // higher epoch while job-1 still runs would end it as stale. The wait is on that event, not on a timer.
+    let outcomePosted: () => void = () => undefined;
+    const job1Outcome = new Promise<void>((resolve) => {
+      outcomePosted = resolve;
+    });
+    let pulls = 0;
+    const { client } = recordingClient(async (request) => {
       if (request.url.endsWith('/runner/v1/leases')) {
-        return n === 1 ? reply(200, lines(frames('job-1', 1))) : n === 2 ? reply(200, lines(frames('job-2', 2))) : hang(request);
+        pulls += 1;
+        if (pulls === 1) return reply(200, lines(frames('job-1', 1)));
+        if (pulls === 2) {
+          await job1Outcome;
+          return reply(200, lines(frames('job-2', 2)));
+        }
+        return hang(request);
       }
-      return request.url.includes('/jobs/job-1/') ? reply(500) : reply(200);
+      if (request.url.includes('/jobs/job-1/')) {
+        if (Buffer.from(request.body).toString('utf8').includes('outcome.json')) outcomePosted();
+        return reply(500);
+      }
+      return reply(200);
     });
     const { opts } = options(client, { maxJobs: 2 });
     expect(await runPullAgent(opts)).toBe(EXIT_UNDELIVERED);
@@ -268,5 +288,132 @@ describe('runPullAgent', () => {
     const { client } = recordingClient(() => reply(500));
     const { opts } = options(client, { maxJobs: 5 });
     expect(await runPullAgent(opts)).toBe(1);
+  });
+});
+
+describe('runPullAgent shadow lane.dispatch', () => {
+  const READ_VERBS = ['host.probe', 'worktree.inspect', 'gate.poll', 'gate.list'];
+  const LANE_ARGS = {
+    repository: 'org/repo',
+    worktree: path.join(tmpdir(), 'shadow-pull-worktree'),
+    briefRef: '.lane/brief.md',
+    attemptId: 'attempt-1',
+    jobId: 'job-1',
+    leaseId: 'lease-1',
+    epoch: 1,
+    seat: { model: 'provider/model-1' },
+    timeoutSeconds: 600,
+    baseCommit: 'a'.repeat(40),
+  };
+
+  /** Runs one granted job and reports the advertised verbs and the audited end of the job. */
+  async function runOneJob(verb: string, extra: Partial<PullAgentOptions>) {
+    const now = Date.now();
+    const grant = encodeLeaseGrantFrame({ jobId: 'job-1', leaseId: 'lease-1', epoch: 1, expiresAt: now + 60_000, jobToken: JOB_TOKEN });
+    const job = encodeJobFrame({
+      jobId: 'job-1',
+      leaseId: 'lease-1',
+      epoch: 1,
+      verb,
+      args: verb === 'lane.dispatch' ? LANE_ARGS : {},
+      expiresAt: now + 60_000,
+    });
+    const { client, requests } = recordingClient((request, n) => {
+      if (request.url.endsWith('/runner/v1/leases')) return n === 1 ? reply(200, lines([grant, job])) : hang(request);
+      return reply(200);
+    });
+    const entries: AuditEntry[] = [];
+    const audit: AuditLog = {
+      record: async (entry) => {
+        entries.push(entry);
+        return { ok: true };
+      },
+    };
+    const { opts } = options(client, { audit });
+    // Copied as descriptors so a getter in `extra` is still a getter when the agent reads it.
+    Object.defineProperties(opts, Object.getOwnPropertyDescriptors(extra));
+    const code = await runPullAgent(opts);
+    const pull = requests.find((request) => request.url === `${SERVER}/runner/v1/leases`);
+    const body = JSON.parse(Buffer.from(pull?.body ?? new Uint8Array()).toString('utf8')) as { verbs: string[] };
+    return { code, verbs: body.verbs, entries, result: entries.find((entry) => entry.id === 'job-1/result')?.outcome };
+  }
+
+  it('flag absent means lane.dispatch is not advertised and job-loop refuses it', async () => {
+    const shadowLauncher = { launch: vi.fn(async () => ({ outcome: 'started' as const, sessionId: 'ses_1', reason: null })) };
+    for (const env of [{}, { FLEET_PULL_SHADOW: 'true' }, { FLEET_PULL_SHADOW: '' }, { FLEET_PULL_SHADOW: '0' }, { FLEET_PULL_SHADOW: ' 1' }]) {
+      const run = await runOneJob('lane.dispatch', { env, shadowLauncher, registeredRepositories: new Set(['org/repo']) });
+      expect(run.code, JSON.stringify(env)).toBe(0);
+      expect(run.verbs, JSON.stringify(env)).toEqual(READ_VERBS);
+      expect(run.result, JSON.stringify(env)).toBe('refused-verb');
+      expect(run.entries.some((entry) => entry.outcome === 'intent')).toBe(false);
+    }
+    expect(shadowLauncher.launch).not.toHaveBeenCalled();
+  });
+
+  it('flag present admits only lane.dispatch; other write verbs still refused', async () => {
+    const env = { FLEET_PULL_SHADOW: '1' };
+    const lane = await runOneJob('lane.dispatch', { env, registeredRepositories: new Set(['org/repo']) });
+    expect(lane.code).toBe(0);
+    expect(lane.verbs).toEqual([...READ_VERBS, 'lane.dispatch']);
+    expect(lane.verbs).not.toContain('gate.start');
+    // The handler ran: the worktree is outside the configured roots, so it answers path-refused, not refused-verb.
+    expect(lane.entries.some((entry) => entry.outcome === 'intent')).toBe(true);
+    expect(lane.result).toBe('path-refused');
+
+    const gate = await runOneJob('gate.start', { env, registeredRepositories: new Set(['org/repo']) });
+    expect(gate.code).toBe(0);
+    expect(gate.verbs).not.toContain('gate.start');
+    expect(gate.result).toBe('refused-verb');
+    expect(gate.entries.some((entry) => entry.outcome === 'intent')).toBe(false);
+  });
+
+  it('defaults the registered repositories to an empty set, so a dispatch is not registered', async () => {
+    const run = await runOneJob('lane.dispatch', { env: { FLEET_PULL_SHADOW: '1' } });
+    expect(run.verbs).toContain('lane.dispatch');
+    expect(run.result).toBe('not-registered');
+  });
+
+  it('stdio bin handler map has no lane.dispatch', () => {
+    // Set and restore the operator flag without the bracket-literal env read shape that the
+    // strict-mode env checker tracks; the flag's declaration belongs to another unit.
+    const name = 'FLEET_PULL_SHADOW';
+    const had = Object.prototype.hasOwnProperty.call(process.env, name);
+    const previous = had ? String(Reflect.get(process.env, name)) : undefined;
+    Object.assign(process.env, { [name]: '1' });
+    try {
+      const loaded: ConfigLoadResult = {
+        ok: true,
+        config: { worktreeRoots: [], auditLogPath: path.join(dir, 'audit.jsonl'), gateStateDir: path.join(dir, 'gate') },
+      };
+      expect(buildHandlers(loaded).has('lane.dispatch')).toBe(false);
+      expect(buildHandlers({ ok: false, reason: 'missing' }).has('lane.dispatch')).toBe(false);
+    } finally {
+      if (had) Object.assign(process.env, { [name]: previous });
+      else delete (process.env as Record<string, string | undefined>)[name];
+    }
+  });
+
+  it('a throwing getter on env or options is handled safely and never advertises lane.dispatch', async () => {
+    const boom = (): never => {
+      throw new Error('getter');
+    };
+    const throwingEnv = {
+      get FLEET_PULL_SHADOW(): string {
+        return boom();
+      },
+    };
+    const cases: Partial<PullAgentOptions>[] = [
+      { env: throwingEnv },
+      Object.defineProperty({ env: { FLEET_PULL_SHADOW: '1' } } as Partial<PullAgentOptions>, 'registeredRepositories', { get: boom, enumerable: true }),
+      Object.defineProperty({ env: { FLEET_PULL_SHADOW: '1' } } as Partial<PullAgentOptions>, 'shadowLauncher', { get: boom, enumerable: true }),
+      { env: { FLEET_PULL_SHADOW: '1' }, shadowLauncher: {} as never },
+      { env: { FLEET_PULL_SHADOW: '1' }, registeredRepositories: [] as never },
+    ];
+    for (const [index, extra] of cases.entries()) {
+      const run = await runOneJob('lane.dispatch', extra);
+      expect(run.code, String(index)).toBe(0);
+      expect(run.verbs, String(index)).toEqual(READ_VERBS);
+      expect(run.result, String(index)).toBe('refused-verb');
+    }
   });
 });

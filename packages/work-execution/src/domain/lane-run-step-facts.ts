@@ -47,6 +47,7 @@ export const LANE_RUN_RESULT_REASON_CODES = [
   'gate-congested', // KF-30c2: a gate run that exhausted the gate-slot wait limit; the conductor may retry it
   'gate-run-refused', // GC2: an explicit gate run was refused before anything ran; not an unknown read, never a retry
   'gate-abandoned-on-stop', // STOP1: a force stop closed an unread gate intent without waiting for the detached job
+  'gate-abandoned-on-review-fail', // GAR1: a failed review at the head closed its unread gate intent without waiting for the detached job
   'gate-unknown-retried', // GU1: the final `overtaken` result written on an ambiguous gate key when a retry key starts
   'premerge-success', 'premerge-failure', 'premerge-overtaken', // KS7a-2: the merge hold's `premerge` commit status
   // KS7b: the `merge-enqueue` step's final results. The detail of `merge-dropped` / `merge-held` names the
@@ -760,7 +761,15 @@ export function laneRunFixRoundGateDriven(entries: unknown, runId: unknown): boo
       return false;
     }
     const states: string[] = [];
+    // GAR1: the run's latest result before each conduct; a gate abandoned because a review
+    // failed is a review-driven transition, never a gate-driven one.
+    let lastResultReason: unknown = null;
+    const reasonBefore: unknown[] = [];
     for (const snapshot of snapshots) {
+      if (snapshot !== null && snapshot.kind === 'result' && snapshot.runId === runId) {
+        lastResultReason = snapshot.reasonCode;
+        continue;
+      }
       if (
         snapshot === null || snapshot.kind !== 'conduct' || snapshot.runId !== runId ||
         typeof snapshot.state !== 'string'
@@ -773,13 +782,14 @@ export function laneRunFixRoundGateDriven(entries: unknown, runId: unknown): boo
         continue;
       }
       states.push(snapshot.state);
+      reasonBefore.push(lastResultReason);
     }
     const latestFixing = states.lastIndexOf('fixing');
     if (latestFixing < 1) {
       // No fixing conduct, or none that a preceding conduct could have driven.
       return false;
     }
-    return states[latestFixing - 1] === 'gating';
+    return states[latestFixing - 1] === 'gating' && reasonBefore[latestFixing] !== 'gate-abandoned-on-review-fail';
   } catch {
     return false;
   }
