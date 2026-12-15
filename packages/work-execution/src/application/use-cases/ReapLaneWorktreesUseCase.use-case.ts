@@ -1902,7 +1902,17 @@ async function graceReapStep(
   }
   const branch = branchForRun(run.runId);
   for (const item of list.items) {
-    if (snapshotPlainDataRecord(item)?.['headRef'] === branch) {
+    let row: Record<string, unknown> | null = null;
+    try {
+      row = snapshotPlainDataRecord(item);
+    } catch {
+      row = null;
+    }
+    // A row that cannot be read might be this run's open pull request: never bundle or remove past it.
+    if (row === null || typeof row['headRef'] !== 'string') {
+      return refuse('unknown:forge-row-malformed');
+    }
+    if (row['headRef'] === branch) {
       return refuse('open-pull-request');
     }
   }

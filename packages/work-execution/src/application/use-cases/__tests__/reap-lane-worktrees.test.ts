@@ -3075,6 +3075,18 @@ describe('the grace-period reap of a clean, terminal, never-published run', () =
     expect((await reap(none.h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'not-configured' }]);
   });
 
+  it('treats a malformed open-PR row (null, or no headRef) as a possible open pull request and neither bundles nor removes', async () => {
+    for (const row of [null, { number: 3, baseRef: 'main' }, { number: 3, headRef: 7, baseRef: 'main' }, 'text']) {
+      const { h, bundleCalls } = build({
+        forgeRead: { listOpenPullRequestHeads: async () => ({ outcome: 'listed', pullRequests: [{ number: 1, headRef: 'other', baseRef: 'main' }, row] }) },
+      });
+      const result = await reap(h, { dryRun: false, nowIso: at(73) });
+      expect(result.refused, JSON.stringify(row)).toEqual([{ runId: RUN_1, reason: 'unknown:forge-row-malformed' }]);
+      expect(bundleCalls).toEqual([]);
+      expect(h.removeCalls()).toHaveLength(0);
+    }
+  });
+
   it('reads open pull requests of the run own repository, never the adapter default, one call per repository', async () => {
     const seen: unknown[] = [];
     const forgeRead = {
