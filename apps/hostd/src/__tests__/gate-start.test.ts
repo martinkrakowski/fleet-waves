@@ -10,7 +10,7 @@ import { describe, expect, it } from 'vitest';
 import { createAuditLog } from '../audit-log.js';
 import { loadConfig, type ConfigLoadResult } from '../config.js';
 import { createGatePollHandler } from '../handlers/gate-read.js';
-import { createGateStartHandler } from '../handlers/gate-start.js';
+import { createGateStartHandler, worktreeLockFile } from '../handlers/gate-start.js';
 import { runSession, type VerbHandlerOutcome } from '../session.js';
 
 const TMP_ROOT = '/tmp/opencode';
@@ -205,7 +205,7 @@ describe('gate.start handler', () => {
 
     const toolDir = path.join(bare.dir, 'tools');
     await mkdir(toolDir);
-    for (const name of ['timeout']) {
+    for (const name of ['timeout', 'flock']) {
       await copyFile(sourceOf(name), path.join(toolDir, name));
       await chmod(path.join(toolDir, name), 0o755);
     }
@@ -266,8 +266,52 @@ describe('gate.start handler', () => {
     for (const outcome of outcomes) expect(resultOf(outcome)).toMatchObject({ state: 'RUNNING' });
     const marked = refs.filter((ref) => existsSync(path.join(fx.stateDir, ref, 'superseded')));
     expect(marked).toHaveLength(1);
-    expect(readdirSync(fx.stateDir).filter((name) => name.startsWith('.lock-'))).toHaveLength(0);
   });
+
+  it('a start waits while another process holds the worktree lock and runs only after it is released', async () => {
+    const fx = await fixture();
+    await mkdir(fx.stateDir, { recursive: true, mode: 0o700 });
+    const real = await import('node:fs').then((fs) => fs.realpathSync(fx.worktree));
+    const holder = spawn(sourceOf('flock'), ['-x', worktreeLockFile(fx.stateDir, real), '/bin/sh', '-c', 'echo held; sleep 1.5'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let held = false;
+    holder.stdout.on('data', () => {
+      held = true;
+    });
+    await until(() => held, 5_000);
+    expect(held).toBe(true);
+
+    const handler = handlerFor(fx, ['/bin/sh', '-c', 'sleep 1'], { metaWaitMs: 400 });
+    const jobDir = path.join(fx.stateDir, JOB_REF);
+    const started = handler.handle(startArgs(fx));
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(existsSync(jobDir)).toBe(false);
+    expect(resultOf(await started)).toMatchObject({ state: 'RUNNING' });
+    expect(existsSync(jobDir)).toBe(true);
+    holder.kill();
+  });
+
+  it('a superseded job whose command ignores SIGTERM and has a grandchild loses both after the grace period', async () => {
+    const fx = await fixture();
+    const argv = [
+      '/bin/sh',
+      '-c',
+      'trap "" TERM; echo $$ > "$TMPDIR/../cmd"; sleep 300 & echo $! > "$TMPDIR/../gc"; wait',
+    ];
+    const firstDir = path.join(fx.stateDir, JOB_REF);
+    const first = handlerFor(fx, argv, { metaWaitMs: 400 });
+    expect(resultOf(await first.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await until(() => existsSync(path.join(firstDir, 'gc')) && readFileSync(path.join(firstDir, 'gc'), 'utf8').trim() !== '');
+    const cmd = pidFrom(path.join(firstDir, 'cmd'));
+    const grandchild = pidFrom(path.join(firstDir, 'gc'));
+    expect(alive(cmd)).toBe(true);
+    expect(alive(grandchild)).toBe(true);
+
+    const second = handlerFor(fx, ['/bin/sh', '-c', 'sleep 1'], { metaWaitMs: 400 });
+    await second.handle(startArgs(fx, { jobRef: `${'b'.repeat(24)}-c1`, runId: 'run-2' }));
+    await until(() => !alive(cmd) && !alive(grandchild), 20_000);
+    expect(alive(cmd)).toBe(false);
+    expect(alive(grandchild)).toBe(false);
+  }, 40_000);
 
   it('each gate attempt runs with its own TMPDIR under its job dir', async () => {
     const fx = await fixture();

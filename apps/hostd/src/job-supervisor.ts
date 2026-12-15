@@ -129,6 +129,9 @@ function spawnTimeout(args: SupervisorArgs): ChildProcess | undefined {
     stderrFd = openSync(path.join(args.jobDir, 'stderr'), 'w', 0o600);
     return spawn(args.timeoutBin, ['-s', 'KILL', String(args.timeoutSeconds), ...args.argv], {
       shell: false,
+      // GAR1: its own process group (PGID = its pid, known from this spawn handle), so the
+      // supervisor can signal the command and its descendants without any pid read from disk.
+      detached: true,
       stdio: ['ignore', stdoutFd, stderrFd],
       env: process.env,
       cwd: process.cwd(),
@@ -154,6 +157,19 @@ function killGroup(child: ChildProcess): void {
   }
 }
 
+function signalOwnGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (child.pid === undefined) return;
+  try {
+    process.kill(-child.pid, signal);
+  } catch {
+    try {
+      child.kill(signal);
+    } catch {
+      // Already gone.
+    }
+  }
+}
+
 function exitCodeOf(code: number | null, signal: NodeJS.Signals | null): number {
   if (code !== null) return code;
   if (signal === null) return 126;
@@ -174,11 +190,7 @@ function runJob(args: SupervisorArgs, key: string): void {
   const supersedePoll = setInterval(() => {
     if (finished || supersedeStarted || !existsSync(path.join(args.jobDir, 'superseded'))) return;
     supersedeStarted = true;
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      // Already gone.
-    }
+    signalOwnGroup(child, 'SIGTERM');
     const hard = setTimeout(() => {
       if (!finished) killGroup(child);
     }, SUPERSEDE_GRACE_MS);

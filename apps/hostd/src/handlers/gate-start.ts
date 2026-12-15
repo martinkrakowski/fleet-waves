@@ -134,28 +134,63 @@ export function gateChildEnv(source: Readonly<Record<string, unknown>>): Record<
   return env;
 }
 
-const LOCK_WAIT_MS = 10_000;
-const LOCK_STALE_MS = 60_000;
-const LOCK_STEP_MS = 25;
+const LOCK_WAIT_SECONDS = 10;
+const LOCK_READY_MS = (LOCK_WAIT_SECONDS + 2) * 1000;
 
-/** A per-worktree lock file (O_EXCL create) in the gate state root; a stale one is replaced. Null when not taken in time. */
-async function acquireWorktreeLock(stateRoot: string, worktree: string): Promise<string | null> {
-  const lockFile = path.join(stateRoot, `.lock-${createHash('sha256').update(worktree).digest('hex').slice(0, 32)}`);
-  for (let waited = 0; waited <= LOCK_WAIT_MS; waited += LOCK_STEP_MS) {
+/** The lock file of one worktree in the gate state root (never matches a job ref). */
+export function worktreeLockFile(stateRoot: string, worktree: string): string {
+  return path.join(stateRoot, `.lock-${createHash('sha256').update(worktree).digest('hex').slice(0, 32)}`);
+}
+
+interface WorktreeLock {
+  release(): void;
+}
+
+/**
+ * GAR1: a kernel lock (the flock binary gate-slot already needs) held by a small child
+ * process for as long as its stdin stays open. More than one hostd process can serve
+ * gate.start (stdio mode runs one per session), so an in-process mutex would not serialise
+ * them; the kernel releases this lock when the holder or hostd dies, so there is no
+ * staleness logic and no takeover. Null when not taken in time.
+ */
+function acquireWorktreeLock(flock: string, stateRoot: string, worktree: string): Promise<WorktreeLock | null> {
+  return new Promise((resolve) => {
+    let child: ChildProcess;
     try {
-      writeFileSync(lockFile, `${process.pid}\n`, { flag: 'wx', mode: 0o600 });
-      return lockFile;
-    } catch (error) {
-      if (!isErrorCode(error, 'EEXIST')) return null;
-      try {
-        if (Date.now() - statSync(lockFile).mtimeMs > LOCK_STALE_MS) rmSync(lockFile, { force: true });
-      } catch {
-        // The holder released it meanwhile; try again.
-      }
+      child = spawn(
+        flock,
+        ['-x', '-w', String(LOCK_WAIT_SECONDS), worktreeLockFile(stateRoot, worktree), '/bin/sh', '-c', 'echo locked; cat >/dev/null'],
+        { shell: false, stdio: ['pipe', 'pipe', 'ignore'] },
+      );
+    } catch {
+      resolve(null);
+      return;
     }
-    await new Promise((resolve) => setTimeout(resolve, LOCK_STEP_MS));
-  }
-  return null;
+    let settled = false;
+    const settle = (lock: WorktreeLock | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(lock);
+    };
+    const release = (): void => {
+      try {
+        child.stdin?.end();
+      } catch {
+        // The holder is already gone; the kernel has released the lock.
+      }
+    };
+    const timer = setTimeout(() => {
+      settle(null);
+      release();
+    }, LOCK_READY_MS);
+    child.stdin?.on('error', () => undefined);
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (chunk.toString('utf8').includes('locked')) settle({ release });
+    });
+    child.once('error', () => settle(null));
+    child.once('exit', () => settle(null));
+  });
 }
 
 function launch(setsid: string, argv: readonly string[], cwd: string, key: string, tmpDir: string): Promise<boolean> {
@@ -295,12 +330,14 @@ export function createGateStartHandler(options: GateStartOptions): GateStartHand
       const supervisorChecked = supervisor;
       const worktreePath = worktree.realPath;
       // GAR1: starts for one worktree serialise around the scan for earlier jobs and the launch.
-      const lockFile = await acquireWorktreeLock(config.gateStateDir, worktree.realPath);
-      if (lockFile === null) return answer('ERROR');
+      const flock = resolveTool('flock', toolDirs);
+      if (flock === undefined) return answer('NOTOOLS');
+      const lock = await acquireWorktreeLock(flock, config.gateStateDir, worktreePath);
+      if (lock === null) return answer('ERROR');
       try {
         return await startLocked();
       } finally {
-        rmSync(lockFile, { force: true });
+        lock.release();
       }
       async function startLocked(): Promise<VerbHandlerOutcome> {
       const tools = toolsChecked;
