@@ -199,7 +199,6 @@ function runJob(args: SupervisorArgs, key: string): void {
   // GAR1: a later gate on the same worktree writes `superseded` into this job's own directory.
   // The supervisor owns its child by handle, so it stops that child itself (TERM, then KILL
   // after a grace period); no pid read from disk is ever signalled.
-  let supersedeStarted = false;
   let hardKillDone = false;
   let pendingExit: { readonly code: number | null; readonly signal: NodeJS.Signals | null } | undefined;
   // The group id is the pid of our own spawned child (detached: its own group leader).
@@ -213,18 +212,31 @@ function runJob(args: SupervisorArgs, key: string): void {
       return (error as NodeJS.ErrnoException).code !== 'ESRCH';
     }
   };
-  const supersedePoll = setInterval(() => {
-    if (finished || supersedeStarted || !existsSync(path.join(args.jobDir, 'superseded'))) return;
-    supersedeStarted = true;
-    signalOwnGroup(child, 'SIGTERM');
+  let stopStarted = false;
+  const beginStop = (): void => {
+    if (stopStarted) return;
+    stopStarted = true;
+    if (groupHasMembers()) signalOwnGroup(child, 'SIGTERM');
     // After the grace period the group is always probed and killed if any member is left: the
     // leader (`timeout`) exiting on TERM must not cancel the kill of a TERM-ignoring command.
-    const hard = setTimeout(() => {
+    const concludeStop = (): void => {
+      clearInterval(early);
+      clearTimeout(hard);
+      if (hardKillDone) return;
       if (groupHasMembers()) killGroup(child);
       hardKillDone = true;
       if (pendingExit !== undefined) finalizeExit(pendingExit.code, pendingExit.signal);
-    }, SUPERSEDE_GRACE_MS);
-    void hard;
+    };
+    const hard = setTimeout(concludeStop, SUPERSEDE_GRACE_MS);
+    // A group that empties by itself ends the wait early; the probe above still decides.
+    const early = setInterval(() => {
+      if (pendingExit !== undefined && !groupHasMembers()) concludeStop();
+    }, 100);
+  };
+  const supersedeMarked = (): boolean => existsSync(path.join(args.jobDir, 'superseded'));
+  const supersedePoll = setInterval(() => {
+    if (finished || stopStarted || !supersedeMarked()) return;
+    beginStop();
   }, SUPERSEDE_POLL_MS);
   supersedePoll.unref();
   child.once('error', (error: NodeJS.ErrnoException) => {
@@ -236,10 +248,12 @@ function runJob(args: SupervisorArgs, key: string): void {
   });
   child.once('exit', (code, signal) => {
     if (finished) return;
-    // A superseded job whose group still has members keeps the supervisor alive until the
-    // grace-period group kill has run; only then is the exit record written.
-    if (supersedeStarted && !hardKillDone && groupHasMembers()) {
+    // The exit record is never written while the group has live members: the marker is checked
+    // synchronously here (not only on the poll), and a group with members, or a marked job whose
+    // stop sequence is still running, waits for the grace-then-SIGKILL sequence first.
+    if (!hardKillDone && (stopStarted || groupHasMembers())) {
       pendingExit = { code, signal };
+      beginStop();
       return;
     }
     finalizeExit(code, signal);

@@ -31,10 +31,11 @@ export function unregisterWorktreeJob(stateRoot: string, worktree: string, jobRe
   }
 }
 
-export function listWorktreeJobs(stateRoot: string, worktree: string): string[] {
+/** The worktree's index entries; `[]` only when the index does not exist (ENOENT), `null` on any other read error. */
+export function listWorktreeJobs(stateRoot: string, worktree: string): string[] | null {
   try {
     return readdirSync(worktreeIndexDir(stateRoot, worktree));
-  } catch {
-    return [];
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? [] : null;
   }
 }

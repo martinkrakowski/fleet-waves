@@ -380,8 +380,47 @@ describe('gate.start handler', () => {
     const handler = handlerFor(fx, ['/bin/sh', '-c', 'exit 0'], { metaWaitMs: 400 });
     expect(resultOf(await handler.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
     await until(() => existsSync(path.join(fx.stateDir, JOB_REF, 'exit')));
-    await until(() => listWorktreeJobs(fx.stateDir, real).length === 0, 5_000);
+    await until(() => (listWorktreeJobs(fx.stateDir, real) ?? ['x']).length === 0, 5_000);
     expect(listWorktreeJobs(fx.stateDir, real)).toEqual([]);
+  });
+
+  it('a leader that exits right after the supersede marker, before the next poll, still loses a TERM-ignoring grandchild', async () => {
+    const fx = await fixture();
+    const argv = [
+      '/bin/sh',
+      '-c',
+      '(trap "" TERM; sleep 300 & echo $! > "$TMPDIR/../gc"; wait) & while [ ! -e "$TMPDIR/../superseded" ]; do sleep 0.02; done; exit 0',
+    ];
+    const firstDir = path.join(fx.stateDir, JOB_REF);
+    const first = handlerFor(fx, argv, { metaWaitMs: 400 });
+    expect(resultOf(await first.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await until(() => existsSync(path.join(firstDir, 'gc')) && readFileSync(path.join(firstDir, 'gc'), 'utf8').trim() !== '');
+    const grandchild = pidFrom(path.join(firstDir, 'gc'));
+    expect(alive(grandchild)).toBe(true);
+
+    const second = handlerFor(fx, ['/bin/sh', '-c', 'sleep 1'], { metaWaitMs: 400 });
+    await second.handle(startArgs(fx, { jobRef: `${'b'.repeat(24)}-c1`, runId: 'run-2' }));
+    await until(() => !alive(grandchild), 25_000);
+    expect(alive(grandchild)).toBe(false);
+    await until(() => existsSync(path.join(firstDir, 'exit')), 10_000);
+    expect(existsSync(path.join(firstDir, 'exit'))).toBe(true);
+  }, 60_000);
+
+  it('an unreadable worktree index refuses the start without creating the job', async () => {
+    const fx = await fixture();
+    const real = realpathSync(fx.worktree);
+    expect(registerWorktreeJob(fx.stateDir, real, `${'c'.repeat(24)}-c1`)).toBe(true);
+    const indexDir = path.join(fx.stateDir, 'worktree-jobs', createHash('sha256').update(real).digest('hex'));
+    await chmod(indexDir, 0o000);
+    try {
+      if (process.getuid?.() !== 0) {
+        const handler = handlerFor(fx, ['/bin/sh', '-c', 'exit 0'], { metaWaitMs: 400 });
+        expect(resultOf(await handler.handle(startArgs(fx)))).toEqual({ state: 'ERROR', ...NULL_SHAPE });
+        expect(existsSync(path.join(fx.stateDir, JOB_REF))).toBe(false);
+      }
+    } finally {
+      await chmod(indexDir, 0o700);
+    }
   });
 
   it('each gate attempt runs with its own TMPDIR under its job dir', async () => {

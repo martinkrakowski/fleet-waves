@@ -349,11 +349,14 @@ export function createGateListHandler(options: GateReadOptions): { handle(args: 
  * process is signalled here: each job's own supervisor reads its marker and stops its own
  * child. Only the worktree's own index directory is read (never the whole jobs root), and an
  * entry whose job dir is missing or already has an exit record is deleted (self-healing, e.g.
- * after a crash before the supervisor removed it). Returns the number of markers written.
+ * after a crash before the supervisor removed it). Returns the number of markers written, or
+ * `'unreadable'` when the index exists but cannot be read (the caller refuses the start).
  */
-export function markSupersededWorktreeJobs(stateRoot: string, worktree: string, exceptJobDir: string): number {
+export function markSupersededWorktreeJobs(stateRoot: string, worktree: string, exceptJobDir: string): number | 'unreadable' {
   let marked = 0;
-  for (const name of listWorktreeJobs(stateRoot, worktree)) {
+  const names = listWorktreeJobs(stateRoot, worktree);
+  if (names === null) return 'unreadable';
+  for (const name of names) {
     if (!GATE_JOB_REF_PATTERN.test(name)) continue;
     const jobDir = `${stateRoot}/${name}`;
     if (jobDir === exceptJobDir) continue;

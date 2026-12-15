@@ -365,7 +365,11 @@ export function createGateStartHandler(options: GateStartOptions): GateStartHand
         removeJobDir(jobDir);
         return answer('ERROR');
       }
-      markSupersededWorktreeJobs(config.gateStateDir, worktreePath, jobDir);
+      if (markSupersededWorktreeJobs(config.gateStateDir, worktreePath, jobDir) === 'unreadable') {
+        // Never start a gate without being able to supersede an earlier one.
+        removeJobDir(jobDir);
+        return answer('ERROR');
+      }
       if (!registerWorktreeJob(config.gateStateDir, worktreePath, request.jobRef)) {
         removeJobDir(jobDir);
         return answer('ERROR');
