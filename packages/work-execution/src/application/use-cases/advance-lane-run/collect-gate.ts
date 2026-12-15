@@ -23,7 +23,8 @@ import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-fact
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, performPark, refusedResult } from './step-context.js';
 import {
-  classifyCollectManifestRead, FROZEN_MANIFEST_UNREADABLE_DETAIL, frozenManifestUnreadableRetryOf, manifestExpectedArtifacts,
+  classifyCollectManifestRead, FROZEN_MANIFEST_UNREADABLE_DETAIL, frozenManifestUnreadableRetryOf, INTENT_KEY_SPENT_DETAIL,
+  INTENT_KEY_SPENT_MAX_REFUSALS, INTENT_KEY_SPENT_RESET_DETAIL, intentKeySpentCountOf, manifestExpectedArtifacts,
   readFrozenManifestVerified,
 } from './frozen-manifest.js';
 import { historyEntryOf } from '../../../domain/seat-selection.js';
@@ -40,6 +41,25 @@ import { editOnlyUnknownDetail } from '../CommitEditOnlyAttemptUseCase.use-case.
  * ambiguous, and a collect refusal journals `collect-refused`.
  */
 export async function performCollect(ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  decision: Extract<LaneRunDecision, { kind: 'act' }>,
+  request: AdvanceLaneRunRequest,
+): Promise<AdvanceLaneRunResult> {
+  const result = await performCollectPass(ctx, record, gathered, decision, request);
+  // CB26: the spent-key streak is structural. Whatever path the pass took (an
+  // early wait, a refusal, a collect), only a duplicate-key refusal of the key
+  // (or the park it ends in) continues the streak; any other outcome resets it.
+  const spent = (result.outcome === 'refused' && result.journalRefusal === 'duplicate-key') ||
+    (result.outcome === 'parked' && result.reason === 'intent-key-spent');
+  const latest = gathered.latestAttempt;
+  if (!spent && latest !== null) {
+    await journalSpentKeyEntry(ctx, record, latest, decision.key, request, 'reset');
+  }
+  return result;
+}
+
+async function performCollectPass(ctx: AdvanceStepContext,
   record: LaneRunRecord,
   gathered: GatheredLaneRunFacts,
   decision: Extract<LaneRunDecision, { kind: 'act' }>,
@@ -74,6 +94,12 @@ export async function performCollect(ctx: AdvanceStepContext,
   }
   const intentRefusal = await appendRunIntent(ctx, request, decision.key, null);
   if (intentRefusal !== null) {
+    if (intentRefusal.journalRefusal === 'duplicate-key') {
+      const parked = await parkOnSpentCollectKey(ctx, record, gathered, latest, decision.key, request);
+      if (parked !== null) {
+        return parked;
+      }
+    }
     return refusedResult(intentRefusal);
   }
   return runCollectBody(ctx, record, gathered, decision, request, decision.key);
@@ -207,6 +233,79 @@ export async function runCollectBody(ctx: AdvanceStepContext,
     return refusedResult(resultRefusal);
   }
   return { outcome: 'acted', step: decision.step, key, result: 'refused', reasonCode: 'collect-refused' };
+}
+
+/**
+ * CB26: journals one entry of the spent-key count under a deterministic id: a
+ * refusal (`<prefix><n>`) or, when a pass ends in any other outcome, a reset
+ * marker (`<prefix>reset:<total>`) so the count stays consecutive. Never throws.
+ */
+async function journalSpentKeyEntry(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  key: string,
+  request: AdvanceLaneRunRequest,
+  kind: 'refusal' | 'reset',
+): Promise<void> {
+  const journal = ctx.deps.executionJournal;
+  if (journal.appendJournalEntry === undefined) {
+    return;
+  }
+  try {
+    const prefix = `${latest.id}:collect:${key}:${INTENT_KEY_SPENT_DETAIL}:`;
+    const count = intentKeySpentCountOf(await journal.listJournalEntriesForAttempt(latest.id), ctx.deps.isProxy ?? (() => false), prefix);
+    if (kind === 'reset' && count.sinceReset === 0) {
+      return;
+    }
+    await journal.appendJournalEntry({
+      id: kind === 'reset' ? `${prefix}reset:${count.total}` : `${prefix}${count.total + 1}`,
+      attemptId: latest.id,
+      workOrderId: record.workOrderId,
+      action: 'collect',
+      baseCommit: latest.baseCommit,
+      recordedAtIso: request.nowIso,
+      status: 'refused',
+      sessionId: null,
+      detail: kind === 'reset' ? INTENT_KEY_SPENT_RESET_DETAIL : INTENT_KEY_SPENT_DETAIL,
+    });
+  } catch {
+    // The count is advisory: a journal that cannot be written leaves the refusal as it was.
+  }
+}
+
+/**
+ * CB26: a collect intent refused `duplicate-key` means its key is spent and the
+ * decider rebuilt it. Each such refusal is journalled; the third consecutive one
+ * (a pass ending in any other outcome resets the count) parks the run
+ * `intent-key-spent` instead of looping silently. An unreadable attempt journal
+ * fails closed: the count reads at the bound and the run parks on the first
+ * refusal. Null while under the bound, or when the journal cannot be read or
+ * written. Never throws.
+ */
+async function parkOnSpentCollectKey(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  latest: AttemptRecord,
+  key: string,
+  request: AdvanceLaneRunRequest,
+): Promise<AdvanceLaneRunResult | null> {
+  const journal = ctx.deps.executionJournal;
+  if (journal.appendJournalEntry === undefined) {
+    return null;
+  }
+  try {
+    const prefix = `${latest.id}:collect:${key}:${INTENT_KEY_SPENT_DETAIL}:`;
+    const count = intentKeySpentCountOf(await journal.listJournalEntriesForAttempt(latest.id), ctx.deps.isProxy ?? (() => false), prefix);
+    if (count.sinceReset + 1 < INTENT_KEY_SPENT_MAX_REFUSALS) {
+      await journalSpentKeyEntry(ctx, record, latest, key, request, 'refusal');
+      return null;
+    }
+    return await performPark(ctx, record, 'intent-key-spent', null, gathered.facts.state, request);
+  } catch {
+    return null;
+  }
 }
 
 /**
