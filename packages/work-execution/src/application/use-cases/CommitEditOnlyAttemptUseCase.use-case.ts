@@ -298,8 +298,7 @@ export function editOnlyUnknownDetail(step: string | undefined, code: string | u
 function errorCodeSuffix(error: unknown): string {
   try {
     if (typeof error === 'object' && error !== null) {
-      const descriptor = Object.getOwnPropertyDescriptor(error, 'code');
-      const code: unknown = descriptor === undefined ? undefined : descriptor.value;
+      const code: unknown = (error as { readonly code?: unknown }).code;
       if (typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,23}$/.test(code)) {
         return '-' + code.toLowerCase().replace(/_/g, '-');
       }
