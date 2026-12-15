@@ -74,7 +74,7 @@ const POSITIVE_FIXTURES: readonly {
   value: string;
   extra?: readonly string[];
 }[] = [
-  { name: "aws-access-key", value: "AKIA" + "IOSFODNN7EXAMPLE" },
+  { name: "aws-access-key", value: "AKIA" + "QWERTYUIOP234567" },
   {
     name: "github-token",
     value: "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789",
@@ -316,4 +316,37 @@ describe("LANE_DIFF_SECRET_PATTERNS (script parity)", () => {
       }
     },
   );
+});
+
+describe("documented example key exemption (both twins)", () => {
+  const example = "AKIA" + "IOSFODNN7EXAMPLE";
+  const fakeLines = [
+    `repository: 'aws_key = ${example}',`,
+    `${example}`,
+    `a ${example} b ${example}`,
+  ];
+  const realShaped = [
+    // Same prefix and length, different body: still a credential shape.
+    "key = " + "AKIA" + "QWERTYUIOP234567",
+    // The example embedded in a longer run of key characters is not the example.
+    "key = " + example + "X",
+    "key = " + "Z" + example,
+    // One documented example does not hide a second, real-shaped value on the line.
+    `${example} ${"AKIA" + "QWERTYUIOP234567"}`,
+  ];
+
+  it("TS: the documented example alone passes, real-shaped values still fail", () => {
+    for (const line of fakeLines) expect(tsRules(line)).toEqual([]);
+    for (const line of realShaped) expect(tsRules(line)).toEqual(["aws-access-key"]);
+  });
+
+  it("shell: the documented example alone passes, real-shaped values still fail", { timeout: 60_000 }, () => {
+    const fakes: Record<string, string> = {};
+    fakeLines.forEach((line, i) => (fakes[`fake-${i}`] = line));
+    expect(runScript(fakes).size).toBe(0);
+    const reals: Record<string, string> = {};
+    realShaped.forEach((line, i) => (reals[`real-${i}`] = line));
+    const hits = runScript(reals);
+    realShaped.forEach((_, i) => expect(hits.has(`real-${i}:aws-access-key`)).toBe(true));
+  });
 });

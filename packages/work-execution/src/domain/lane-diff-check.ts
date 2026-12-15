@@ -507,6 +507,23 @@ function prefixExplicitlyAllowsProtected(
 }
 
 /**
+ * Published documentation example values that match a secret shape but are
+ * not credentials: the access key id from the AWS documentation. Only this
+ * exact 20-character token, standing alone (not inside a longer run of key
+ * characters), is blanked before scanning. Any other value of the same shape
+ * still matches. The shell twin carries the same exemption.
+ */
+const DOCUMENTED_EXAMPLE_VALUES: readonly RegExp[] = [
+  /(?<![A-Za-z0-9])AKIAIOSFODNN7EXAMPLE(?![0-9A-Z])/g,
+];
+
+function withoutDocumentedExamples(text: string): string {
+  let out = text;
+  for (const example of DOCUMENTED_EXAMPLE_VALUES) out = out.replace(example, " ");
+  return out;
+}
+
+/**
  * Scan the scanned content lines (whole file content for non-deleted
  * paths) for secret shapes and report every hit as
  * `secret-pattern:<name>` with its 1-based line. The matched text is never
@@ -549,7 +566,8 @@ function secretFindings(
     (a, b) => a.line - b.line,
   );
   for (const added of lines) {
-    const matched = matchers.filter(({ matcher }) => matcher.test(added.text));
+    const scanned = withoutDocumentedExamples(added.text);
+    const matched = matchers.filter(({ matcher }) => matcher.test(scanned));
     if (matched.length === 0) continue;
     const remaining = baseCounts.get(added.text) ?? 0;
     if (remaining > 0) {

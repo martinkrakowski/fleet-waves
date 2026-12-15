@@ -578,7 +578,12 @@ while IFS= read -r f; do
     esac
     # -a keeps a NUL-containing file scannable instead of skipping it as binary
     # (shell minor 10).
-    grep -naE -e "$re" -- "$scan_target" 2>/dev/null | cut -d: -f1 | sed "s/\$/ $name/" >> "$T/hits"
+    # The AWS documentation's example access key id, standing alone, is not a credential: blank it
+    # (line for line, so numbers hold) before the scan. Any other value of the same shape still hits.
+    # The TypeScript twin carries the same exemption.
+    sed -E -e 's/(^|[^A-Za-z0-9])AKIAIOSFODNN7EXAMPLE([^0-9A-Z]|$)/\1 \2/g' \
+        -e 's/(^|[^A-Za-z0-9])AKIAIOSFODNN7EXAMPLE([^0-9A-Z]|$)/\1 \2/g' -- "$scan_target" 2>/dev/null |
+      grep -naE -e "$re" 2>/dev/null | cut -d: -f1 | sed "s/\$/ $name/" >> "$T/hits"
   done < "$T/patterns"
   [ -s "$T/hits" ] || continue
   : > "$T/excused"
