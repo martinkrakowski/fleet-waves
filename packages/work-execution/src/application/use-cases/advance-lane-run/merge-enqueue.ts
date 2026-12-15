@@ -329,6 +329,12 @@ export async function performMergeEnqueue(
   if (intentRefusal !== null) {
     return refusedResult(intentRefusal);
   }
+  // CB25: head-verified red CI at the PR's current head: never enqueue the red head; journal the
+  // checks drop under the same intent, which the decider answers with a fix round or a park.
+  const prHead = gathered.facts.pr?.headSha;
+  if (gathered.facts.state === 'merging' && gathered.facts.ci === 'failed' && prHead !== undefined && prHead === inputs.headSha) {
+    return appendFinal(ctx, request, decision, 'completed', 'merge-dropped', 'checks');
+  }
   return enqueueEntry(ctx, record, decision, request, inputs, entryId);
 }
 
@@ -503,6 +509,14 @@ export async function reconcileMergeEnqueue(
     return settleRedChecks(ctx, decision, request, tip, inputs.deadlineIso);
   }
   if (final === null) {
+    return WAIT;
+  }
+  // CB25: an operator drop may be this run's own red-checks drop whose journal write did not land; while
+  // CI or the PR cannot be read right now, wait rather than journal it as a stuck operator drop.
+  if (
+    final.reasonCode === 'merge-dropped' && final.detail === 'operator-dropped' &&
+    gathered.facts.state === 'merging' && (gathered.facts.ci === 'unknown' || gathered.facts.pr === null)
+  ) {
     return WAIT;
   }
   return appendFinal(ctx, request, decision, 'completed', final.reasonCode, final.detail);

@@ -398,7 +398,7 @@ async function makeHarness(
   const queueQueries: MergeQueueListQuery[] = [];
   const queue: MergeQueueEntryRecord[] = [];
   let enqueueAnswer: MergeEnqueueDecision | 'throw' | undefined;
-  let ciAnswer: 'pending' | 'passed' | 'failed' | 'unknown' = 'unknown';
+  let ciAnswer: 'pending' | 'passed' | 'failed' | 'unknown' = 'passed';
   let listAnswer: readonly MergeQueueEntryRecord[] | 'throw' | undefined | { readonly notAList: true };
   const recordParkAttentionCalls: LaneRunParkRequest[] = [];
   const askParkQuestionCalls: LaneRunParkRequest[] = [];
@@ -1126,7 +1126,7 @@ describe('AdvanceLaneRunUseCase merge-enqueue (KS7b)', () => {
     const harness = await queueHarness();
     harness.setCiAnswer('failed');
     await advance(harness);
-    expect(harness.enqueueRequests.length).toBeLessThanOrEqual(1);
+    expect(harness.enqueueRequests).toHaveLength(0);
     // whatever the first advance did, the run is never left merging with a live entry on a red head
     for (let i = 0; i < 3; i += 1) {
       await advance(harness);

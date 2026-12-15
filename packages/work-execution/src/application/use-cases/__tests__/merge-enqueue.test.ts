@@ -179,6 +179,17 @@ describe('merge-enqueue reconcile on red checks (CB25)', () => {
     expect(t.dropped).toEqual([]);
   });
 
+  it('an operator drop with unreadable CI or no PR read keeps waiting (post-drop crash window)', async () => {
+    const t = setup('unknown', [entry('dropped', 'operator-dropped')]);
+    const r = await reconcileMergeEnqueue(t.ctx, t.record, t.gathered, t.decision, t.request);
+    expect(JSON.parse(JSON.stringify(r))).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+    const u = setup('passed', [entry('dropped', 'operator-dropped')]);
+    (u.gathered.facts as unknown as { pr: null }).pr = null;
+    const r2 = await reconcileMergeEnqueue(u.ctx, u.record, u.gathered, u.decision, u.request);
+    expect(JSON.parse(JSON.stringify(r2))).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+    expect(finals(t.appended).concat(finals(u.appended))).toEqual([]);
+  });
+
   it('the same operator drop without red CI is not read as checks', async () => {
     const t = setup('passed', [entry('dropped', 'operator-dropped')]);
     const result = await reconcileMergeEnqueue(t.ctx, t.record, t.gathered, t.decision, t.request);
@@ -221,5 +232,39 @@ describe('merge-enqueue reconcile on red checks (CB25)', () => {
     const result = await reconcileMergeEnqueue(t.ctx, t.record, t.gathered, t.decision, t.request);
     expect(JSON.parse(JSON.stringify(result))).toEqual({ outcome: 'waiting', reason: 'merge-train' });
     expect(t.dropped).toEqual([]);
+  });
+});
+
+describe('performMergeEnqueue on red checks (CB25)', () => {
+  it('never enqueues a head whose CI is red at the PR head; journals the checks drop', async () => {
+    const appended: { kind: string }[] = [];
+    const enqueued: string[] = [];
+    const ctx = {
+      deps: {
+        enqueueMerge: { enqueue: async (c: { entryId: string }) => { enqueued.push(c.entryId); return { outcome: 'created' }; } },
+        mergeQueue: { listMergeEntries: async () => [] },
+        forgeRepository: { owner: 'fleet', repo: 'v2' },
+        newUlid: () => '01JB00000000000000000000ZZ',
+        runJournal: {
+          append: async (e: { kind: string }) => { appended.push(e); return { outcome: 'appended', entry: e }; },
+          listForRun: async () => [],
+          listForKey: async () => [],
+        },
+      },
+    } as unknown as AdvanceStepContext;
+    const keyResult = laneRunMergeEnqueueKey(RUN_ID, 0, HEAD12);
+    const key = keyResult.ok ? keyResult.key : '';
+    const gathered = {
+      facts: { ci: 'failed', state: 'merging', pr: { headSha: HEAD_SHA } },
+      deadlineUnknown: false,
+      latestAttempt: { artifacts: { headCommit: HEAD_SHA } },
+      attemptRecords: [],
+    } as unknown as GatheredLaneRunFacts;
+    const record = { runId: RUN_ID, prNumber: 7, tier: 2, round: 0 } as unknown as LaneRunRecord;
+    const decision = { kind: 'act', step: 'merge-enqueue', key, round: 0, seatIndex: 0, head12: HEAD12, retry: null } as const;
+    const result = await performMergeEnqueue(ctx, record, gathered, decision, { runId: RUN_ID, nowIso: '2026-12-15T12:00:00.000Z' } as AdvanceLaneRunRequest);
+    expect(result).toMatchObject({ outcome: 'acted', reasonCode: 'merge-dropped', detail: 'checks' });
+    expect(enqueued).toEqual([]);
+    expect(appended.map((e) => e.kind)).toEqual(['intent', 'result']);
   });
 });
