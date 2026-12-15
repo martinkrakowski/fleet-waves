@@ -5,7 +5,7 @@
  */
 
 import { execFile } from 'node:child_process';
-import { opendir, lstat, readdir, readlink } from 'node:fs/promises';
+import { opendir, lstat, readdir, readlink, realpath } from 'node:fs/promises';
 
 import type { CwdProbe, ExtraRootHost, ExtraRootWorktree } from './conductor-extra-root-gc.js';
 
@@ -110,6 +110,13 @@ export async function isCwdOfLiveProcess(path: string, procRoot = '/proc'): Prom
   } catch {
     return null;
   }
+  let real: string;
+  try {
+    real = await realpath(path);
+  } catch {
+    return null;
+  }
+  path = real;
   let uncertain = false;
   for (const pid of pids) {
     try {
@@ -151,6 +158,18 @@ export function createExtraRootHost(): ExtraRootHost {
       return result.stdout.split('\n').some((line) => line.trim() !== '' && !line.includes(' -> '));
     },
     anyModifiedSince,
+    async realPath(path) {
+      try {
+        return await realpath(path);
+      } catch {
+        return null;
+      }
+    },
+    async readHead(path) {
+      const result = await git(['-C', path, 'rev-parse', 'HEAD']);
+      const head = result.stdout.trim();
+      return result.code === 0 && /^[0-9a-f]{40,64}$/.test(head) ? head : null;
+    },
     isCwdOfLiveProcess,
     async removeWorktree(repository, path) {
       const result = await git(['-C', repository, 'worktree', 'remove', path], REMOVE_TIMEOUT_MS);

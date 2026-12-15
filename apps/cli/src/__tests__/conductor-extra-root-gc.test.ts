@@ -40,6 +40,10 @@ interface Knobs {
   idleMs?: number | null;
   busy?: CwdProbe | null;
   removeOk?: boolean;
+  /** Real path per path; null cannot be resolved; absent: the path itself. */
+  real?: Record<string, string | null>;
+  /** The HEAD read just before removal (default: unchanged). */
+  headAtRemove?: string | null;
 }
 
 function fakeHost(knobs: Knobs = {}): ExtraRootHost & { removed: string[]; calls: string[] } {
@@ -60,6 +64,8 @@ function fakeHost(knobs: Knobs = {}): ExtraRootHost & { removed: string[]; calls
       return idle === null ? null : NOW_MS - idle >= sinceMs;
     },
     async isCwdOfLiveProcess() { return pick(knobs.busy, 'free' as CwdProbe | null); },
+    async realPath(path) { return knobs.real !== undefined && path in knobs.real ? (knobs.real[path] as string | null) : path; },
+    async readHead() { return pick(knobs.headAtRemove, SHA); },
     async removeWorktree(_repo, path) { removed.push(path); return pick(knobs.removeOk, true); },
   };
 }
@@ -251,37 +257,41 @@ describe('extra-root worktree cleanup guards', () => {
 describe('live-process cwd check', () => {
   it('reports in-use for a readable cwd inside the path, free for one elsewhere, and a vanished pid as free', async () => {
     const proc = mkdtempSync(join(tmpdir(), 'fake-proc-'));
+    const target = realpathSync(mkdtempSync(join(tmpdir(), 'cwd-target-')));
     try {
       mkdirSync(join(proc, '10'));
       symlinkSync('/srv/elsewhere', join(proc, '10', 'cwd'));
       mkdirSync(join(proc, 'self'));
       mkdirSync(join(proc, '13'));
-      expect(await isCwdOfLiveProcess('/srv/wt/app/one', proc)).toBe('free');
+      expect(await isCwdOfLiveProcess(target, proc)).toBe('free');
       mkdirSync(join(proc, '11'));
-      symlinkSync('/srv/wt/app/one/sub', join(proc, '11', 'cwd'));
-      expect(await isCwdOfLiveProcess('/srv/wt/app/one', proc)).toBe('in-use');
+      symlinkSync(`${target}/sub`, join(proc, '11', 'cwd'));
+      expect(await isCwdOfLiveProcess(target, proc)).toBe('in-use');
       rmSync(join(proc, '11'), { recursive: true });
       // A cwd that fails for a reason other than gone or denied (here: not a link) fails closed.
       mkdirSync(join(proc, '12', 'cwd'), { recursive: true });
-      expect(await isCwdOfLiveProcess('/srv/wt/app/one', proc)).toBe('in-use');
+      expect(await isCwdOfLiveProcess(target, proc)).toBe('in-use');
     } finally {
       rmSync(proc, { recursive: true, force: true });
+      rmSync(target, { recursive: true, force: true });
     }
   });
 
   it('reports uncertain when a process cwd is permission-denied and none is inside the path', async () => {
     const proc = mkdtempSync(join(tmpdir(), 'fake-proc-'));
+    const target = realpathSync(mkdtempSync(join(tmpdir(), 'cwd-target-')));
     try {
       mkdirSync(join(proc, '20'));
       symlinkSync('/srv/elsewhere', join(proc, '20', 'cwd'));
       chmodSync(join(proc, '20'), 0o000);
-      const denied = await isCwdOfLiveProcess('/srv/wt/app/one', proc);
+      const denied = await isCwdOfLiveProcess(target, proc);
       chmodSync(join(proc, '20'), 0o755);
       // Running as root nothing is denied, so the probe then simply sees a free process.
       expect(denied).toBe(process.getuid?.() === 0 ? 'free' : 'uncertain');
     } finally {
       chmodSync(join(proc, '20'), 0o755);
       rmSync(proc, { recursive: true, force: true });
+      rmSync(target, { recursive: true, force: true });
     }
   });
 
@@ -370,8 +380,47 @@ describe('the check just before removal', () => {
   });
 });
 
+describe('real paths and a moved HEAD', () => {
+  it('refuses an entry whose HEAD moved after the judgment, though the tree is clean and old', async () => {
+    const host = fakeHost({ headAtRemove: 'c'.repeat(40) });
+    const summary = completed(await run(host));
+    expect(summary).toMatchObject({ candidates: 1, removed: 0, refusedByCode: { 'head-moved': 1 } });
+    expect(host.removed).toEqual([]);
+    const unreadable = fakeHost({ headAtRemove: null });
+    expect(completed(await run(unreadable)).refusedByCode).toEqual({ 'head-moved': 1 });
+  });
+
+  it('refuses a root that is an alias into the pool or home, and one that cannot be resolved', async () => {
+    for (const [target, code] of [['/pool/worktrees/inner', 'root-pool-root'], ['/home/op', 'root-home'], ['/', 'root-filesystem-root']] as const) {
+      const host = fakeHost({ real: { [ROOT.path]: target } });
+      const summary = completed(await run(host));
+      expect(summary.refusedByCode).toEqual({ [code]: 1 });
+      expect(host.removed).toEqual([]);
+    }
+    const lost = fakeHost({ real: { [ROOT.path]: null } });
+    expect(completed(await run(lost)).refusedByCode).toEqual({ 'root-unresolved': 1 });
+  });
+
+  it('compares home and pool by real path too', async () => {
+    const host = fakeHost({ real: { '/pool-alias': '/srv/wt/app' } });
+    const summary = completed(await run(host, { poolRoots: ['/pool-alias'] }));
+    expect(summary.refusedByCode).toEqual({ 'root-pool-root': 1 });
+  });
+
+  it('refuses a worktree path that is a symlink to elsewhere, or cannot be resolved', async () => {
+    const base = { path: '/srv/app', head: SHA, branch: 'main', locked: false, prunable: false };
+    const host = fakeHost({
+      list: [base, wt('link'), wt('lost'), wt('plain')],
+      real: { '/srv/wt/app/link': '/srv/other/place', '/srv/wt/app/lost': null },
+    });
+    const summary = completed(await run(host));
+    expect(summary.refusedByCode).toEqual({ symlinked: 1, unresolved: 1 });
+    expect(host.removed).toEqual(['/srv/wt/app/plain']);
+  });
+});
+
 describe('invalid timestamp', () => {
-  it('refuses the whole extra-root sweep, at the module and through sweepWorktrees', async () => {
+  it('refuses the whole extra-root sweep at the module when the clock is not finite', async () => {
     const host = fakeHost();
     expect(await run(host, { nowMs: Number.NaN })).toEqual({ outcome: 'unknown', reason: 'invalid-now' });
     expect(host.removed).toEqual([]);
@@ -466,7 +515,7 @@ describe('the real host over a throwaway repository', () => {
     expect(git(clone, 'branch', '--list', 'helper/one')).toContain('helper/one');
   });
 
-  it('keeps a dirty worktree, an unpushed one with its own commit, and a process cwd', async () => {
+  it('reads a dirty tree, an unpushed commit and a missing worktree through the real host', async () => {
     const { clone, trees, one } = fixture();
     const host = quietHost();
     writeFileSync(join(one, 'f.txt'), 'changed\n');

@@ -46,6 +46,10 @@ export interface ExtraRootHost {
    * some process's cwd could not be read (permission denied) and none was seen inside, `free` otherwise.
    */
   isCwdOfLiveProcess(path: string): Promise<CwdProbe | null>;
+  /** The real path (symlinks resolved); null when it cannot be resolved. */
+  realPath(path: string): Promise<string | null>;
+  /** The commit the worktree's HEAD names now; null when unreadable. */
+  readHead(path: string): Promise<string | null>;
   /** `git worktree remove` (no force). */
   removeWorktree(repository: string, path: string): Promise<boolean>;
 }
@@ -277,8 +281,17 @@ async function judge(
 }
 
 /** Just before removal: the process table and the tracked tree are looked at once more; a change refuses the entry. */
-async function recheckBeforeRemove(input: ExtraRootsInput, path: string, strictOk: boolean): Promise<string | null> {
+async function recheckBeforeRemove(
+  input: ExtraRootsInput,
+  worktree: ExtraRootWorktree,
+  strictOk: boolean,
+): Promise<string | null> {
+  const path = worktree.path;
   try {
+    // A commit made since the judgment changes what is being removed: the entry is not removed.
+    if ((await input.host.readHead(path)) !== worktree.head) {
+      return 'head-moved';
+    }
     const busy = await input.host.isCwdOfLiveProcess(path);
     // An uncertain probe is allowed only for an entry that already met the stricter idle window.
     if (busy === null || busy === 'in-use' || (busy === 'uncertain' && !strictOk)) {
@@ -305,6 +318,14 @@ interface SweepState {
 
 function refuse(state: SweepState, code: string): void {
   state.refusedByCode.set(code, (state.refusedByCode.get(code) ?? 0) + 1);
+}
+
+async function safeRealPath(host: ExtraRootHost, path: string): Promise<string | null> {
+  try {
+    return await host.realPath(path);
+  } catch {
+    return null;
+  }
 }
 
 /** The direct children of the root registered in the clone; the clone's own checkout is never one. */
@@ -381,7 +402,7 @@ async function sweepEntries(
       state.capped = true;
       return;
     }
-    const changed = await recheckBeforeRemove(input, worktree.path, verdict.strictOk !== false);
+    const changed = await recheckBeforeRemove(input, worktree, verdict.strictOk !== false);
     if (changed !== null) {
       refuse(state, changed);
       continue;
@@ -395,9 +416,17 @@ async function sweepEntries(
 }
 
 async function sweepOneRoot(input: ExtraRootsInput, root: ConductorReaperExtraRoot, records: ExtraRootRecords, state: SweepState): Promise<void> {
-  const rootPath = trimSlash(root.path);
   const repository = trimSlash(root.repository);
-  const why = extraRootRefusal(root, input.homeDir, input.poolRoots);
+  // Every comparison is made on real paths, so an alias (symlink) cannot walk a root into home or the pool.
+  const resolvedRoot = await safeRealPath(input.host, trimSlash(root.path));
+  if (resolvedRoot === null) {
+    refuse(state, 'root-unresolved');
+    return;
+  }
+  const rootPath = trimSlash(resolvedRoot);
+  const homeDir = (await safeRealPath(input.host, input.homeDir)) ?? input.homeDir;
+  const poolRoots = await Promise.all(input.poolRoots.map(async (pool) => (await safeRealPath(input.host, pool)) ?? pool));
+  const why = extraRootRefusal({ ...root, path: rootPath }, homeDir, poolRoots);
   if (why !== null) {
     refuse(state, `root-${why}`);
     return;
@@ -415,7 +444,18 @@ async function sweepOneRoot(input: ExtraRootsInput, root: ConductorReaperExtraRo
   state.rootsSwept += 1;
   const entries = entriesUnder(listed, rootPath, repository);
   state.registered += entries.length;
-  await sweepEntries(input, root, repository, entries, records, state);
+  const real: ExtraRootWorktree[] = [];
+  for (const entry of entries) {
+    const resolved = await safeRealPath(input.host, entry.path);
+    if (resolved === null) {
+      refuse(state, 'unresolved');
+    } else if (resolved !== entry.path) {
+      refuse(state, 'symlinked');
+    } else {
+      real.push(entry);
+    }
+  }
+  await sweepEntries(input, root, repository, real, records, state);
 }
 
 /** One sweep over every extra root. Never throws; a refused entry is counted and never removed. */
