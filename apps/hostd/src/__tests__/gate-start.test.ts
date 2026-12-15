@@ -400,11 +400,30 @@ describe('gate.start handler', () => {
 
     const second = handlerFor(fx, ['/bin/sh', '-c', 'sleep 1'], { metaWaitMs: 400 });
     await second.handle(startArgs(fx, { jobRef: `${'b'.repeat(24)}-c1`, runId: 'run-2' }));
-    await until(() => !alive(grandchild), 25_000);
-    expect(alive(grandchild)).toBe(false);
-    await until(() => existsSync(path.join(firstDir, 'exit')), 10_000);
+    // The record may exist only once the group is gone: the descendant is dead the moment it appears.
+    await until(() => existsSync(path.join(firstDir, 'exit')), 25_000);
     expect(existsSync(path.join(firstDir, 'exit'))).toBe(true);
+    expect(alive(grandchild)).toBe(false);
+    expect(existsSync(path.join(firstDir, 'group-not-empty'))).toBe(false);
   }, 60_000);
+
+  it('a start is refused ERROR, launching nothing, when a running prior job cannot be marked superseded', async () => {
+    const fx = await fixture();
+    const firstDir = path.join(fx.stateDir, JOB_REF);
+    const first = handlerFor(fx, ['/bin/sh', '-c', 'sleep 60'], { metaWaitMs: 400 });
+    expect(resultOf(await first.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await chmod(firstDir, 0o500);
+    try {
+      if (process.getuid?.() !== 0) {
+        const secondRef = `${'b'.repeat(24)}-c1`;
+        const second = handlerFor(fx, ['/bin/sh', '-c', 'exit 0'], { metaWaitMs: 400 });
+        expect(resultOf(await second.handle(startArgs(fx, { jobRef: secondRef, runId: 'run-2' })))).toEqual({ state: 'ERROR', ...NULL_SHAPE });
+        expect(existsSync(path.join(fx.stateDir, secondRef))).toBe(false);
+      }
+    } finally {
+      await chmod(firstDir, 0o700);
+    }
+  });
 
   it('an unreadable worktree index refuses the start without creating the job', async () => {
     const fx = await fixture();

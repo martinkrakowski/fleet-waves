@@ -364,8 +364,8 @@ export function markSupersededWorktreeJobs(stateRoot: string, worktree: string, 
       let isDirectory = false;
       try {
         isDirectory = lstatSync(jobDir).isDirectory();
-      } catch {
-        isDirectory = false;
+      } catch (error) {
+        if (!hasErrorCode(error, 'ENOENT')) return 'unreadable';
       }
       if (!isDirectory || lstatSyncExists(`${jobDir}/exit`)) {
         unregisterWorktreeJob(stateRoot, worktree, name);
@@ -374,8 +374,9 @@ export function markSupersededWorktreeJobs(stateRoot: string, worktree: string, 
       writeFileSync(`${jobDir}/superseded`, '', { flag: 'wx', mode: 0o600 });
       marked += 1;
     } catch (error) {
-      // An existing marker means it was already superseded; anything else is skipped.
-      if (!isEexist(error)) continue;
+      // An existing marker means it was already superseded. Any other failure (EACCES, ENOSPC, ...)
+      // leaves a running job unmarked, so the caller must refuse the start.
+      if (!isEexist(error)) return 'unreadable';
     }
   }
   return marked;

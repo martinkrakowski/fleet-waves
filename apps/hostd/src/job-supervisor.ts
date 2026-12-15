@@ -14,6 +14,8 @@ const MAX_COUNT_DIGITS = 15;
 const BACKUP_KILL_GRACE_SECONDS = 5;
 const SUPERSEDE_POLL_MS = 2000;
 const SUPERSEDE_GRACE_MS = 5000;
+const KILL_SETTLE_STEP_MS = 50;
+const KILL_SETTLE_CAP_MS = 5000;
 const ARGS_BEFORE_SEPARATOR = 6;
 const COUNT_PATTERN = new RegExp(`^[0-9]{1,${MAX_COUNT_DIGITS}}$`);
 
@@ -199,7 +201,8 @@ function runJob(args: SupervisorArgs, key: string): void {
   // GAR1: a later gate on the same worktree writes `superseded` into this job's own directory.
   // The supervisor owns its child by handle, so it stops that child itself (TERM, then KILL
   // after a grace period); no pid read from disk is ever signalled.
-  let hardKillDone = false;
+  let stopDone = false;
+  let groupNotEmpty = false;
   let pendingExit: { readonly code: number | null; readonly signal: NodeJS.Signals | null } | undefined;
   // The group id is the pid of our own spawned child (detached: its own group leader).
   const pgid = child.pid;
@@ -219,13 +222,33 @@ function runJob(args: SupervisorArgs, key: string): void {
     if (groupHasMembers()) signalOwnGroup(child, 'SIGTERM');
     // After the grace period the group is always probed and killed if any member is left: the
     // leader (`timeout`) exiting on TERM must not cancel the kill of a TERM-ignoring command.
+    let concluding = false;
     const concludeStop = (): void => {
       clearInterval(early);
       clearTimeout(hard);
-      if (hardKillDone) return;
-      if (groupHasMembers()) killGroup(child);
-      hardKillDone = true;
-      if (pendingExit !== undefined) finalizeExit(pendingExit.code, pendingExit.signal);
+      if (concluding) return;
+      concluding = true;
+      const done = (): void => {
+        stopDone = true;
+        if (pendingExit !== undefined) finalizeExit(pendingExit.code, pendingExit.signal);
+      };
+      if (!groupHasMembers()) {
+        done();
+        return;
+      }
+      killGroup(child);
+      // SIGKILL delivery is asynchronous: keep probing until the group is gone, up to a cap.
+      const startedAt = Date.now();
+      const settle = setInterval(() => {
+        if (!groupHasMembers()) {
+          clearInterval(settle);
+          done();
+        } else if (Date.now() - startedAt >= KILL_SETTLE_CAP_MS) {
+          clearInterval(settle);
+          groupNotEmpty = true;
+          done();
+        }
+      }, KILL_SETTLE_STEP_MS);
     };
     const hard = setTimeout(concludeStop, SUPERSEDE_GRACE_MS);
     // A group that empties by itself ends the wait early; the probe above still decides.
@@ -251,7 +274,7 @@ function runJob(args: SupervisorArgs, key: string): void {
     // The exit record is never written while the group has live members: the marker is checked
     // synchronously here (not only on the poll), and a group with members, or a marked job whose
     // stop sequence is still running, waits for the grace-then-SIGKILL sequence first.
-    if (!hardKillDone && (stopStarted || groupHasMembers())) {
+    if (!stopDone && (stopStarted || groupHasMembers())) {
       pendingExit = { code, signal };
       beginStop();
       return;
@@ -263,6 +286,8 @@ function runJob(args: SupervisorArgs, key: string): void {
     finished = true;
     clearTimeout(backup);
     clearInterval(supersedePoll);
+    // A group that could not be emptied is never reported as a clean finish.
+    if (groupNotEmpty) writeAtomic(args.jobDir, 'group-not-empty', '');
     const rc = exitCodeOf(code, signal);
     const ended = nowSeconds();
     if (rc === 137 && ended >= args.deadline) writeAtomic(args.jobDir, 'timed-out', '');
