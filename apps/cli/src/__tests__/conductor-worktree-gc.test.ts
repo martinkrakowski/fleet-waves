@@ -159,32 +159,47 @@ describe('sweepWorktrees parked-run release (GCPARK1d)', () => {
   });
 
   it('renews the lease on a heartbeat while a slow release runs, and stops renewing once it has settled', async () => {
-    const release = vi.fn(() => new Promise((resolve) => setTimeout(() => resolve(released()), 400)));
-    const renewFor = vi.fn(async (_leaseMs: number) => true);
-    await sweepWorktrees({
-      runtime: fakeRuntime({ release }), reaper: RELEASE_ON, nowIso: NOW, dryRun: false, renewFor, releaseHeartbeatMs: 80,
-    });
-    expect(renewFor.mock.calls.length).toBeGreaterThanOrEqual(4);
-    expect(renewFor.mock.calls.every((call) => call[0] === RELEASE_LEASE_MS)).toBe(true);
-    const settled = renewFor.mock.calls.length;
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    expect(renewFor.mock.calls.length).toBe(settled);
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
+    try {
+      const release = vi.fn(() => new Promise((resolve) => setTimeout(() => resolve(released()), 400)));
+      const renewFor = vi.fn(async (_leaseMs: number) => true);
+      const sweep = sweepWorktrees({
+        runtime: fakeRuntime({ release }), reaper: RELEASE_ON, nowIso: NOW, dryRun: false, renewFor, releaseHeartbeatMs: 80,
+      });
+      await vi.advanceTimersByTimeAsync(400);
+      await sweep;
+      // Renewals fire at 80, 160, 240, 320 and 400 ms of fake time, the last tick before the release settles.
+      expect(renewFor.mock.calls.length).toBeGreaterThanOrEqual(4);
+      expect(renewFor.mock.calls.every((call) => call[0] === RELEASE_LEASE_MS)).toBe(true);
+      const settled = renewFor.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(250);
+      expect(renewFor.mock.calls.length).toBe(settled);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('asks the use case to stop when a renewal fails mid-run, and still reports the run it let finish', async () => {
-    const requestStop = vi.fn();
-    const release = vi.fn(() => new Promise((resolve) => setTimeout(() => resolve(released({ stopped: true })), 400)));
-    let calls = 0;
-    const renewFor = vi.fn(async (_leaseMs: number) => {
-      calls += 1;
-      return calls === 1;
-    });
-    const summary = await sweepWorktrees({
-      runtime: fakeRuntime({ release, requestStop }), reaper: RELEASE_ON, nowIso: NOW, dryRun: false, renewFor, releaseHeartbeatMs: 80,
-    });
-    expect(requestStop).toHaveBeenCalledTimes(1);
-    expect(renewFor).toHaveBeenCalledTimes(2);
-    expect(summary.parkedRelease).toMatchObject({ outcome: 'completed' });
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
+    try {
+      const requestStop = vi.fn();
+      const release = vi.fn(() => new Promise((resolve) => setTimeout(() => resolve(released({ stopped: true })), 400)));
+      let calls = 0;
+      const renewFor = vi.fn(async (_leaseMs: number) => {
+        calls += 1;
+        return calls === 1;
+      });
+      const sweep = sweepWorktrees({
+        runtime: fakeRuntime({ release, requestStop }), reaper: RELEASE_ON, nowIso: NOW, dryRun: false, renewFor, releaseHeartbeatMs: 80,
+      });
+      await vi.advanceTimersByTimeAsync(400);
+      const summary = await sweep;
+      expect(requestStop).toHaveBeenCalledTimes(1);
+      expect(renewFor).toHaveBeenCalledTimes(2);
+      expect(summary.parkedRelease).toMatchObject({ outcome: 'completed' });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('a dry run needs no lease extension', async () => {
