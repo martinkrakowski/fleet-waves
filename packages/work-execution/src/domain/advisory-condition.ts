@@ -8,6 +8,12 @@
  * refusal instead of throwing. No node:fs, no node:child_process, no Date.now(), no
  * Math.random(), no console logging, no getOwnPropertyDescriptor, Reflect.ownKeys,
  * getPrototypeOf, Proxy, structuredClone or JSON.parse.
+ *
+ * Every entry point takes the caller's trusted Proxy detector as a REQUIRED `isProxy`
+ * parameter with no default (domain code cannot import `node:util`, so infrastructure
+ * injects the real `types.isProxy`). A non-function detector is a malformed call and is
+ * refused before any snapshot work; silently defaulting to a lying `() => false` would
+ * let a missed Proxy run its traps inside the snapshot, so there is no such default.
  */
 
 import {
@@ -162,6 +168,15 @@ function isNonNegSafeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
+/**
+ * The trusted Proxy detector is required, never defaulted: anything that is not a
+ * function is a malformed call and is refused before `snapshotPlainData` runs, so no
+ * input is ever snapshotted under a lying detector that could run Proxy traps.
+ */
+function hasUsableDetector(isProxy: IsProxy): boolean {
+  return typeof isProxy === 'function';
+}
+
 function isValidTimestampField(value: unknown): boolean {
   return value === null || (typeof value === 'string' && isZonedIsoDateTime(value));
 }
@@ -253,12 +268,15 @@ function validateCondition(value: unknown): { readonly ok: true; readonly condit
   return { ok: true, condition: record as unknown as AdvisoryCondition };
 }
 
-/** Read and fully validate the optional `condition` field of an entry-point record. */
+/** Read and fully validate the `condition` field of an entry-point record. The key's
+ * presence is decided by the caller's required-key list; a present `null` value is the
+ * valid "no condition yet" state, and anything missing is invalid input, never null. */
 function readConditionField(
   record: Record<string, unknown>,
 ): { readonly ok: true; readonly condition: AdvisoryCondition | null } | { readonly ok: false; readonly reason: AdvisoryRefusalReason } {
   const value = record.condition;
-  if (value === undefined || value === null) return { ok: true, condition: null };
+  if (value === undefined) return { ok: false, reason: 'invalid-input' };
+  if (value === null) return { ok: true, condition: null };
   const read = validateCondition(value);
   if (!read.ok) return read;
   return { ok: true, condition: read.condition };
@@ -454,12 +472,26 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
 });
 
 /**
- * `computeMaterialSignature(input, isProxy?)` projects `{ invariantId, evidence }` onto
+ * `computeEvidenceDigest` buckets every digit run by magnitude. That is right for count
+ * tokens, but wrong for tokens whose digits are labels, not magnitudes: unescaped, it
+ * collapses `branch=release-1` and `branch=release-2` (INV17) and the distinct p50
+ * buckets `121-300s` and `301-600s` (INV11) onto the same digest text, so a material
+ * change between those labels would be missed. For those two invariants each digit is
+ * therefore escaped as `~` + a letter before digesting — an injective mapping, so label
+ * digits keep being compared exactly. The projected tokens themselves stay readable.
+ */
+function escapeDigestLabelDigits(tokens: readonly string[]): readonly string[] {
+  return tokens.map((token) => token.replace(/[0-9]/g, (d) => `~${'abcdefghij'[Number(d)]}`));
+}
+
+/**
+ * `computeMaterialSignature(input, isProxy)` projects `{ invariantId, evidence }` onto
  * fixed per-invariant tokens and digests them. A blind-driven evidence set (the check
  * cannot see) projects to one stable token pair, so a changing unknown count never
  * churns the signature. Never throws; the input is snapshotted once, bounded.
  */
-export function computeMaterialSignature(input: unknown, isProxy: IsProxy = () => false): MaterialSignatureResult {
+export function computeMaterialSignature(input: unknown, isProxy: IsProxy): MaterialSignatureResult {
+  if (!hasUsableDetector(isProxy)) return { ok: false, reason: 'invalid-input' };
   const read = readSnapshotRecord(input, isProxy, ['invariantId', 'evidence'], []);
   if (!read.ok) return read;
   const record = read.record;
@@ -476,14 +508,12 @@ export function computeMaterialSignature(input: unknown, isProxy: IsProxy = () =
   const projectedTokens: readonly string[] = isBlindDrivenEvidence(lines)
     ? ['blind', invariantId]
     : SIGNATURE_PROJECTIONS[invariantId](lines);
-  // `computeEvidenceDigest` buckets every digit run by magnitude, which would collapse
-  // `branch=release-1` and `branch=release-2` onto the same token. For INV17 each digit
-  // is therefore escaped as `~` + a letter before digesting: `~` is forbidden in a git
-  // ref name, so the mapping is injective over branch names and the full name keeps
-  // being compared. The projected tokens themselves stay readable.
+  // INV11 and INV17 tokens carry label digits, not magnitudes, so they are escaped
+  // before digesting (see `escapeDigestLabelDigits`); every other invariant keeps the
+  // magnitude bucketing of its count tokens.
   const digestTokens =
-    invariantId === 'INV17' && !isBlindDrivenEvidence(lines)
-      ? projectedTokens.map((token) => token.replace(/[0-9]/g, (d) => `~${'abcdefghij'[Number(d)]}`))
+    invariantId === 'INV11' || invariantId === 'INV17'
+      ? escapeDigestLabelDigits(projectedTokens)
       : projectedTokens;
   const signature = computeEvidenceDigest(invariantId, digestTokens);
   if (!SIGNATURE_PATTERN.test(signature)) return { ok: false, reason: 'invalid-signature' };
@@ -527,18 +557,24 @@ function isActiveState(state: AdvisoryState): boolean {
 }
 
 /**
- * `applyAdvisoryVerdict(input, isProxy?)` advances one advisory condition by one
+ * `applyAdvisoryVerdict(input, isProxy)` advances one advisory condition by one
  * verdict. Input is `{ condition, projectId, invariantId, verdict, materialSignature,
- * nowIso, priorFailStreak? }`. Opens on the third consecutive fail, recovers on the
- * third consecutive ok, and never opens or fabricates a condition for a null one on an
- * ok or unknown verdict. Never throws.
+ * nowIso, priorFailStreak? }`; the `condition` key is required and its `null` value is
+ * the valid "no condition yet" state. Opens on the third consecutive fail, recovers on
+ * the third consecutive ok, carries a stale or recovered condition's persisted fail
+ * streak into the next fail (`consecutiveFails + 1`), and never opens or fabricates a
+ * condition for a null one on an ok or unknown verdict. Never throws.
  */
-export function applyAdvisoryVerdict(input: unknown, isProxy: IsProxy = () => false): AdvisoryStepResult {
+export function applyAdvisoryVerdict(input: unknown, isProxy: IsProxy): AdvisoryStepResult {
+  if (!hasUsableDetector(isProxy)) return { ok: false, reason: 'invalid-input' };
+  // `condition` is a REQUIRED key (its `null` value is the valid "no condition yet"
+  // state): an omitted condition must be refused as invalid input, never read as null,
+  // or a pre-open fail streak could silently open a condition from a malformed call.
   const read = readSnapshotRecord(
     input,
     isProxy,
-    ['projectId', 'invariantId', 'verdict', 'materialSignature', 'nowIso'],
-    ['condition', 'priorFailStreak'],
+    ['condition', 'projectId', 'invariantId', 'verdict', 'materialSignature', 'nowIso'],
+    ['priorFailStreak'],
   );
   if (!read.ok) return read;
   const record = read.record;
@@ -586,16 +622,11 @@ export function applyAdvisoryVerdict(input: unknown, isProxy: IsProxy = () => fa
       };
     }
     if (!isActiveState(condition.state)) {
-      // A stale or recovered condition never reuses its persisted streak: any count
-      // carried over from before the state change is residue (a fresh streak can
-      // never reach the open threshold while inactive). A fail whose timestamp
-      // predates the stale/recovered transition is residue, whatever the count; a
-      // fail recorded after it is a fresh one and the fresh streak accumulates. The
-      // condition reopens only when fresh failures reach the threshold again.
-      const markerMs = Date.parse(condition.state === 'stale' ? condition.staleAtIso ?? condition.lastVerdictAtIso : condition.recoveredAtIso ?? condition.lastVerdictAtIso);
-      const failMs = condition.lastFailAtIso === null ? -Infinity : Date.parse(condition.lastFailAtIso);
-      const residue = !(failMs > markerMs);
-      const nextFails = residue ? 1 : condition.consecutiveFails + 1;
+      // The specified carry-over behaviour: a stale or recovered condition keeps its
+      // persisted fail streak, and the next fail is `consecutiveFails + 1` whatever
+      // `lastFailAtIso` says. The condition reopens only when the carried streak plus
+      // the fresh failures reaches the open threshold again.
+      const nextFails = condition.consecutiveFails + 1;
       if (nextFails >= OPEN_FAIL_STREAK) {
         return {
           ok: true,
@@ -668,11 +699,12 @@ export function applyAdvisoryVerdict(input: unknown, isProxy: IsProxy = () => fa
 }
 
 /**
- * `evaluateAdvisoryStaleness(input, isProxy?)` marks an active condition stale after
+ * `evaluateAdvisoryStaleness(input, isProxy)` marks an active condition stale after
  * 24 hours with no verdict. Input is `{ condition, nowIso }`; only `open`,
  * `acknowledged` and `acting` conditions may go stale. Never throws.
  */
-export function evaluateAdvisoryStaleness(input: unknown, isProxy: IsProxy = () => false): AdvisoryStepResult {
+export function evaluateAdvisoryStaleness(input: unknown, isProxy: IsProxy): AdvisoryStepResult {
+  if (!hasUsableDetector(isProxy)) return { ok: false, reason: 'invalid-input' };
   const read = readSnapshotRecord(input, isProxy, ['condition', 'nowIso'], []);
   if (!read.ok) return read;
   const record = read.record;
@@ -690,9 +722,9 @@ export function evaluateAdvisoryStaleness(input: unknown, isProxy: IsProxy = () 
   if (isActiveState(condition.state) && Date.parse(nowIso) - Date.parse(condition.lastVerdictAtIso) >= STALE_AFTER_MS) {
     return {
       ok: true,
-      // The verdict streak is reset with the state: a stale condition must reopen
-      // only on fresh failures, never on the streak it went stale with.
-      condition: { ...condition, state: 'stale', staleAtIso: nowIso, consecutiveFails: 0, consecutiveOk: 0 },
+      // Staleness changes only the state: the verdict counters keep their values, so
+      // the specified `consecutiveFails + 1` carry-over applies to the stale condition.
+      condition: { ...condition, state: 'stale', staleAtIso: nowIso },
       notify: null,
     };
   }
@@ -700,10 +732,11 @@ export function evaluateAdvisoryStaleness(input: unknown, isProxy: IsProxy = () 
 }
 
 /**
- * `acknowledgeAdvisory(input, isProxy?)` moves an `open` condition to `acknowledged`.
+ * `acknowledgeAdvisory(input, isProxy)` moves an `open` condition to `acknowledged`.
  * Input is `{ condition, nowIso }`. Never throws.
  */
-export function acknowledgeAdvisory(input: unknown, isProxy: IsProxy = () => false): AdvisoryStepResult {
+export function acknowledgeAdvisory(input: unknown, isProxy: IsProxy): AdvisoryStepResult {
+  if (!hasUsableDetector(isProxy)) return { ok: false, reason: 'invalid-input' };
   const read = readSnapshotRecord(input, isProxy, ['condition', 'nowIso'], []);
   if (!read.ok) return read;
   const record = read.record;
@@ -727,11 +760,12 @@ export function acknowledgeAdvisory(input: unknown, isProxy: IsProxy = () => fal
 }
 
 /**
- * `recordAdvisoryPlaybookResult(input, isProxy?)` records a playbook run and moves an
+ * `recordAdvisoryPlaybookResult(input, isProxy)` records a playbook run and moves an
  * active condition to `acting`. Input is `{ condition, resultCode, nowIso }`. Never
  * throws.
  */
-export function recordAdvisoryPlaybookResult(input: unknown, isProxy: IsProxy = () => false): AdvisoryStepResult {
+export function recordAdvisoryPlaybookResult(input: unknown, isProxy: IsProxy): AdvisoryStepResult {
+  if (!hasUsableDetector(isProxy)) return { ok: false, reason: 'invalid-input' };
   const read = readSnapshotRecord(input, isProxy, ['condition', 'resultCode', 'nowIso'], []);
   if (!read.ok) return read;
   const record = read.record;
@@ -765,10 +799,11 @@ export function recordAdvisoryPlaybookResult(input: unknown, isProxy: IsProxy = 
 }
 
 /**
- * `recordAdvisoryDoctorAsk(input, isProxy?)` records one doctor ask against an active
+ * `recordAdvisoryDoctorAsk(input, isProxy)` records one doctor ask against an active
  * condition. Input is `{ condition, askedSignature, nowIso, escalated? }`. Never throws.
  */
-export function recordAdvisoryDoctorAsk(input: unknown, isProxy: IsProxy = () => false): AdvisoryStepResult {
+export function recordAdvisoryDoctorAsk(input: unknown, isProxy: IsProxy): AdvisoryStepResult {
+  if (!hasUsableDetector(isProxy)) return { ok: false, reason: 'invalid-input' };
   const read = readSnapshotRecord(input, isProxy, ['condition', 'askedSignature', 'nowIso'], ['escalated']);
   if (!read.ok) return read;
   const record = read.record;
@@ -803,12 +838,13 @@ export function recordAdvisoryDoctorAsk(input: unknown, isProxy: IsProxy = () =>
 }
 
 /**
- * `shouldAskDoctorForAdvisory(input, isProxy?)` decides whether a doctor model call is
+ * `shouldAskDoctorForAdvisory(input, isProxy)` decides whether a doctor model call is
  * due: on the initial opening, on a material-signature change, when the 1h / 4h / 24h
  * backoff has elapsed, or when a new playbook result was recorded since the last ask.
  * Input is `{ condition, currentSignature, nowIso }`. Never throws.
  */
-export function shouldAskDoctorForAdvisory(input: unknown, isProxy: IsProxy = () => false): AdvisoryAskDecision {
+export function shouldAskDoctorForAdvisory(input: unknown, isProxy: IsProxy): AdvisoryAskDecision {
+  if (!hasUsableDetector(isProxy)) return { ok: false, reason: 'invalid-input' };
   const read = readSnapshotRecord(input, isProxy, ['condition', 'currentSignature', 'nowIso'], []);
   if (!read.ok) return read;
   const record = read.record;

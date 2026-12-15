@@ -178,6 +178,10 @@ describe('advisory condition state machine', () => {
     expect(stale.condition.staleAtIso).toBe(hour(24));
     expect(stale.notify).toBeNull();
     expect(Date.parse(hour(24)) - Date.parse(open.lastVerdictAtIso)).toBe(STALE_AFTER_MS);
+    // Staleness changes only the state: the verdict counters keep their values, so the
+    // specified `consecutiveFails + 1` carry-over applies to the stale condition.
+    expect(stale.condition.consecutiveFails).toBe(open.consecutiveFails);
+    expect(stale.condition.consecutiveOk).toBe(open.consecutiveOk);
 
     // Only active conditions go stale; recovered and stale ones are returned unchanged.
     const recovered = makeCondition({ state: 'recovered', recoveredAtIso: NOW });
@@ -193,56 +197,53 @@ describe('advisory condition state machine', () => {
     });
   });
 
-  it('a stale condition ignores its persisted fail streak and reopens only after three fresh fails', () => {
-    // A stale condition carrying the pre-stale streak of 3 must not reopen on one fail.
-    const stale = makeCondition({ state: 'stale', staleAtIso: NOW, consecutiveFails: 3 });
-    const oneFail = verdict({ condition: stale, nowIso: hour(1) });
-    expect(oneFail.ok).toBe(true);
-    if (!oneFail.ok || oneFail.condition === null) return;
-    expect(oneFail.condition.state).toBe('stale');
-    expect(oneFail.condition.consecutiveFails).toBe(1);
-    expect(oneFail.notify).toBeNull();
+  it('carries a stale or recovered fail streak into the next fail and reopens at the threshold', () => {
+    // A stale condition carrying consecutiveFails=2 reopens on the first fresh fail:
+    // nextFails = condition.consecutiveFails + 1 = OPEN_FAIL_STREAK.
+    const stale = makeCondition({ state: 'stale', staleAtIso: NOW, consecutiveFails: 2 });
+    const reopen = verdict({ condition: stale, nowIso: hour(1) });
+    expect(reopen.ok).toBe(true);
+    if (!reopen.ok || reopen.condition === null) return;
+    expect(reopen.condition.state).toBe('open');
+    expect(reopen.condition.consecutiveFails).toBe(OPEN_FAIL_STREAK);
+    expect(reopen.condition.openedAtIso).toBe(hour(1));
+    expect(reopen.notify).toBe<AdvisoryNotificationKind | null>('open');
 
-    // Two further fresh fails reach the threshold and reopen a fresh open condition.
-    const secondFail = verdict({ condition: oneFail.condition, nowIso: hour(2) });
+    // A stale condition carrying consecutiveFails=1 stays stale on the first fail
+    // (1 + 1 = 2) and reopens on the second (2 + 1 = 3).
+    const staleLow = makeCondition({ state: 'stale', staleAtIso: NOW, consecutiveFails: 1 });
+    const firstFail = verdict({ condition: staleLow, nowIso: hour(1) });
+    expect(firstFail.ok).toBe(true);
+    if (!firstFail.ok || firstFail.condition === null) return;
+    expect(firstFail.condition.state).toBe('stale');
+    expect(firstFail.condition.consecutiveFails).toBe(2);
+    expect(firstFail.condition.consecutiveOk).toBe(0);
+    expect(firstFail.notify).toBeNull();
+    const secondFail = verdict({ condition: firstFail.condition, nowIso: hour(2) });
     expect(secondFail.ok).toBe(true);
     if (!secondFail.ok || secondFail.condition === null) return;
-    expect(secondFail.condition.state).toBe('stale');
-    expect(secondFail.condition.consecutiveFails).toBe(2);
-    const thirdFail = verdict({ condition: secondFail.condition, nowIso: hour(3) });
-    expect(thirdFail.ok).toBe(true);
-    if (!thirdFail.ok || thirdFail.condition === null) return;
-    expect(thirdFail.condition.state).toBe('open');
-    expect(thirdFail.condition.openedAtIso).toBe(hour(3));
-    expect(thirdFail.notify).toBe<AdvisoryNotificationKind | null>('open');
+    expect(secondFail.condition.state).toBe('open');
+    expect(secondFail.condition.consecutiveFails).toBe(OPEN_FAIL_STREAK);
+    expect(secondFail.notify).toBe<AdvisoryNotificationKind | null>('open');
 
-    // The same reset applies to a recovered condition with residue.
-    const recovered = makeCondition({ state: 'recovered', recoveredAtIso: NOW, consecutiveFails: 3 });
-    const recoveredFail = verdict({ condition: recovered, nowIso: hour(1) });
-    expect(recoveredFail.ok).toBe(true);
-    if (!recoveredFail.ok || recoveredFail.condition === null) return;
-    expect(recoveredFail.condition.state).toBe('recovered');
-    expect(recoveredFail.condition.consecutiveFails).toBe(1);
+    // The same carry-over applies to a recovered condition with a high persisted streak.
+    const recovered = makeCondition({ state: 'recovered', recoveredAtIso: NOW, consecutiveFails: 2 });
+    const recoveredReopen = verdict({ condition: recovered, nowIso: hour(1) });
+    expect(recoveredReopen.ok).toBe(true);
+    if (!recoveredReopen.ok || recoveredReopen.condition === null) return;
+    expect(recoveredReopen.condition.state).toBe('open');
+    expect(recoveredReopen.condition.consecutiveFails).toBe(OPEN_FAIL_STREAK);
+    expect(recoveredReopen.notify).toBe<AdvisoryNotificationKind | null>('open');
 
-    // Any persisted stale streak is ignored, not only one of 3: a stale condition
-    // carrying consecutiveFails=2 does not reopen on a single new fail either.
-    const staleLow = makeCondition({ state: 'stale', staleAtIso: NOW, consecutiveFails: 2 });
-    const lowOneFail = verdict({ condition: staleLow, nowIso: hour(1) });
-    expect(lowOneFail.ok).toBe(true);
-    if (!lowOneFail.ok || lowOneFail.condition === null) return;
-    expect(lowOneFail.condition.state).toBe('stale');
-    expect(lowOneFail.condition.consecutiveFails).toBe(1);
-    expect(lowOneFail.notify).toBeNull();
-    const lowSecondFail = verdict({ condition: lowOneFail.condition, nowIso: hour(2) });
-    expect(lowSecondFail.ok).toBe(true);
-    if (!lowSecondFail.ok || lowSecondFail.condition === null) return;
-    expect(lowSecondFail.condition.state).toBe('stale');
-    expect(lowSecondFail.condition.consecutiveFails).toBe(2);
-    const lowThirdFail = verdict({ condition: lowSecondFail.condition, nowIso: hour(3) });
-    expect(lowThirdFail.ok).toBe(true);
-    if (!lowThirdFail.ok || lowThirdFail.condition === null) return;
-    expect(lowThirdFail.condition.state).toBe('open');
-    expect(lowThirdFail.notify).toBe<AdvisoryNotificationKind | null>('open');
+    // A recovered condition with no persisted streak stays recovered on the first fail.
+    const recoveredLow = makeCondition({ state: 'recovered', recoveredAtIso: NOW, consecutiveFails: 0 });
+    const lowFail = verdict({ condition: recoveredLow, nowIso: hour(1) });
+    expect(lowFail.ok).toBe(true);
+    if (!lowFail.ok || lowFail.condition === null) return;
+    expect(lowFail.condition.state).toBe('recovered');
+    expect(lowFail.condition.consecutiveFails).toBe(1);
+    expect(lowFail.condition.consecutiveOk).toBe(0);
+    expect(lowFail.notify).toBeNull();
   });
 
   it('transitions open to acknowledged to acting and refuses invalid transitions', () => {
@@ -455,6 +456,32 @@ describe('material signature projection', () => {
       expect(otherBucket.projectedTokens).toEqual(['phase=plan', 'p50=121-300s']);
       expect(otherBucket.signature).not.toBe(base.signature);
     }
+
+    // Two buckets whose digest text would collide under digit-run bucketing — `121-300s`
+    // and `301-600s` both consist only of 3-digit runs — stay distinct signatures.
+    const midBucket = computeMaterialSignature(
+      { invariantId: 'INV11', evidence: ['p50s=200', 'slowestPhase=plan'] },
+      isProxy,
+    );
+    const nextBucket = computeMaterialSignature(
+      { invariantId: 'INV11', evidence: ['p50s=400', 'slowestPhase=plan'] },
+      isProxy,
+    );
+    expect(midBucket.ok).toBe(true);
+    expect(nextBucket.ok).toBe(true);
+    if (midBucket.ok && nextBucket.ok) {
+      expect(midBucket.projectedTokens).toEqual(['phase=plan', 'p50=121-300s']);
+      expect(nextBucket.projectedTokens).toEqual(['phase=plan', 'p50=301-600s']);
+      expect(nextBucket.signature).not.toBe(midBucket.signature);
+    }
+
+    // Every distinct p50 bucket keeps its own signature against the same phase.
+    const buckets = ['p50s=90', 'p50s=200', 'p50s=400', 'p50s=700'].map((p50) => {
+      const result = computeMaterialSignature({ invariantId: 'INV11', evidence: [p50, 'slowestPhase=plan'] }, isProxy);
+      expect(result.ok).toBe(true);
+      return result.ok ? result.signature : '';
+    });
+    expect(new Set(buckets).size).toBe(4);
   });
 
   it('computeMaterialSignature produces stable blind signature across changing unknown counts', () => {
@@ -582,6 +609,26 @@ describe('hostile and invalid input', () => {
     for (const bad of [null, undefined, 7, 'nope', true, [], sparse]) {
       expect(applyAdvisoryVerdict(bad, isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
       expect(applyAdvisoryVerdict(bad, isProxy).ok).toBe(false);
+    }
+    // An omitted `condition` key is invalid input even with a full pre-open streak: it
+    // must never be read as a null condition and open a new one from a malformed call.
+    expect(
+      applyAdvisoryVerdict(
+        { projectId: 'proj-1', invariantId: 'INV1', verdict: 'fail', materialSignature: SIG, nowIso: NOW, priorFailStreak: 2 },
+        isProxy,
+      ),
+    ).toEqual({ ok: false, reason: 'invalid-input' });
+    // A detector that is not a function is a malformed call: refused before any
+    // snapshot work, never defaulted to a detector that could run Proxy traps.
+    for (const badDetector of [undefined, null, 42, 'x', {}]) {
+      expect(computeMaterialSignature({ invariantId: 'INV1', evidence: ['stalled=3'] }, badDetector as typeof isProxy)).toEqual({
+        ok: false,
+        reason: 'invalid-input',
+      });
+      expect(applyAdvisoryVerdict({ condition: null, projectId: 'proj-1', invariantId: 'INV1', verdict: 'fail', materialSignature: SIG, nowIso: NOW }, badDetector as typeof isProxy)).toEqual({
+        ok: false,
+        reason: 'invalid-input',
+      });
     }
   });
 
