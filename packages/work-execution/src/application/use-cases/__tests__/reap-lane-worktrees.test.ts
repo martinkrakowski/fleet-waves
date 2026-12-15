@@ -157,7 +157,7 @@ function makeProfile(): ProjectProfileView {
   return {
     projectId: 'project-a',
     status: 'active',
-    repository: 'https://example.com/example.git',
+    repository: 'https://github.com/acme/example.git',
     clones: {
       'lane-host': { path: '/srv/fleet/clone', worktreeRoot: '/srv/fleet/worktrees' },
     },
@@ -3062,6 +3062,32 @@ describe('the grace-period reap of a clean, terminal, never-published run', () =
     const b = build({ forgeRead, profiles: [profileFor('repo-b')] });
     expect((await reap(b.h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'open-pull-request' }]);
     expect(seen).toEqual([{ owner: 'acme', repo: 'repo-a' }, { owner: 'acme', repo: 'repo-b' }]);
+  });
+
+  it('parses the repository strictly: three valid forms accepted, a tree URL or trailing path refused', async () => {
+    const outcome = async (repository: string) => {
+      const seen: unknown[] = [];
+      const forgeRead = { listOpenPullRequestHeads: async (r: { repository?: unknown }) => { seen.push(r.repository); return { outcome: 'listed', pullRequests: [] }; } };
+      const { h } = build({ forgeRead, profiles: [{ ...makeProfile(), repository }] });
+      const result = await reap(h, { dryRun: false, nowIso: at(73) });
+      return { seen, refused: result.refused };
+    };
+    for (const ok of ['acme/app', 'https://github.com/acme/app', 'https://github.com/acme/app.git', 'git@github.com:acme/app', 'git@github.com:acme/app.git']) {
+      expect(await outcome(ok), ok).toEqual({ seen: [{ owner: 'acme', repo: 'app' }], refused: [] });
+    }
+    for (const bad of [
+      'https://github.com/acme/app/tree/team/project',
+      'https://github.com/acme/app/',
+      'https://github.com/acme/app/extra',
+      'https://example.com/acme/app',
+      'git@github.com:acme/app/extra.git',
+      'acme/app/extra',
+      'a/b/c/d',
+      'http://github.com/acme/app',
+      ' acme/app',
+    ]) {
+      expect(await outcome(bad), bad).toEqual({ seen: [], refused: [{ runId: RUN_1, reason: 'unknown:forge-repository' }] });
+    }
   });
 
   it('refuses a bundle directory the adapter judges unsafe, with a fixed reason', async () => {

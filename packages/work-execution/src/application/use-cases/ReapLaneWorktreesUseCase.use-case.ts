@@ -924,13 +924,28 @@ type CloneRecord = {
   readonly forgeRepository: { readonly owner: string; readonly repo: string } | null;
 };
 
-/** The `owner/repo` of a profile's repository string (an https or ssh remote, or `owner/repo`); null when it is not one. */
+/**
+ * The `owner/repo` of a profile's repository string, strictly: `owner/repo`, `https://github.com/owner/repo(.git)`
+ * or `git@github.com:owner/repo(.git)`, each with exactly two segments and nothing after; anything else is null.
+ */
 function parseForgeRepository(raw: unknown): { readonly owner: string; readonly repo: string } | null {
-  if (typeof raw !== 'string' || raw.length > 512) {
+  if (typeof raw !== 'string' || raw.length > 512 || raw !== raw.trim()) {
     return null;
   }
-  const match = /(?:^|[/:])([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9][A-Za-z0-9._-]*?)(?:\.git)?\/?$/.exec(raw.trim());
-  return match === null ? null : { owner: match[1]!, repo: match[2]! };
+  const name = '[A-Za-z0-9][A-Za-z0-9._-]*';
+  const forms = [
+    new RegExp(`^(${name})/(${name}?)$`),
+    new RegExp(`^https://github\\.com/(${name})/(${name}?)(?:\\.git)?$`),
+    new RegExp(`^git@github\\.com:(${name})/(${name}?)(?:\\.git)?$`),
+  ];
+  for (const form of forms) {
+    const match = form.exec(raw);
+    if (match !== null) {
+      const repo = match[2]!;
+      return repo === '.' || repo === '..' ? null : { owner: match[1]!, repo };
+    }
+  }
+  return null;
 }
 
 /** One run's eligibility decision; a candidate carries what removal needs. */
