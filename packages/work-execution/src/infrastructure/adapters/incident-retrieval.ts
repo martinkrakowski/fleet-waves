@@ -224,7 +224,7 @@ function resolveQuery(query: unknown, isProxy: IsProxy): Step<ResolvedQuery> {
   const resolved: Record<string, number> = {};
   for (const [name, ceiling] of bounds) {
     const supplied = record[name];
-    if (supplied === undefined) {
+    if (!keys.includes(name)) {
       resolved[name] = ceiling;
     } else if (isPositiveInteger(supplied) && supplied <= ceiling) {
       resolved[name] = supplied;
