@@ -477,11 +477,15 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
  * collapses `branch=release-1` and `branch=release-2` (INV17) and the distinct p50
  * buckets `121-300s` and `301-600s` (INV11) onto the same digest text, so a material
  * change between those labels would be missed. For those two invariants each digit is
- * therefore escaped as `~` + a letter before digesting — an injective mapping, so label
- * digits keep being compared exactly. The projected tokens themselves stay readable.
+ * therefore escaped as `~` + a letter before digesting. The escape character itself is
+ * doubled (`~` → `~~`) so a literal `~` in a label can never read as an escaped digit:
+ * the mapping is decodable left to right, hence injective, and label digits keep being
+ * compared exactly. The projected tokens themselves stay readable.
  */
 function escapeDigestLabelDigits(tokens: readonly string[]): readonly string[] {
-  return tokens.map((token) => token.replace(/[0-9]/g, (d) => `~${'abcdefghij'[Number(d)]}`));
+  return tokens.map((token) =>
+    token.replace(/[~0-9]/g, (c) => (c === '~' ? '~~' : `~${'abcdefghij'[Number(c)]}`)),
+  );
 }
 
 /**

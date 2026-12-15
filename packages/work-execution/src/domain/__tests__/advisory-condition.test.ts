@@ -576,6 +576,16 @@ describe('material signature projection', () => {
     expect(release2.projectedTokens[0]).toBe('branch=release-2');
     expect(release1.signature).not.toBe(release2.signature);
 
+    // A literal `~` in a branch name must not collide with an escaped digit: `release-1`
+    // and `release-~b` are different branches and must digest differently.
+    const releaseTilde = computeMaterialSignature(
+      { invariantId: 'INV17', evidence: [`branch=release-~b`, 'head=00112233445566778899aabbccddeeff00112233', 'state=red'] },
+      isProxy,
+    );
+    expect(releaseTilde.ok).toBe(true);
+    if (!releaseTilde.ok || !release1.ok) return;
+    expect(releaseTilde.signature).not.toBe(release1.signature);
+
     // Two heads differing only in digit positions are also kept distinct.
     const headA = computeMaterialSignature(
       { invariantId: 'INV17', evidence: ['branch=main', 'head=aaaaaaaaaaaaaaaaaaaaaaaa11111111aaaaaaaaaaaaaaaa', 'state=red'] },
