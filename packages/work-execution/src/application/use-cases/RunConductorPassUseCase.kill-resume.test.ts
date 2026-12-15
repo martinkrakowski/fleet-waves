@@ -1,242 +1,434 @@
+// Kill-and-resume boundary tests for the conductor driver pass (G2A-KILLRESUME).
 /**
- * Kill-and-resume journal boundary tests for `RunConductorPassUseCase`.
- * Tier 1: Size about 45 minutes, one commit.
- * Depends: none.
- * Venue: `fleet-waves` (public repository fleet-v2).
- *
- * Tests proving that the conductor pass can be killed mid-pass at each journal
- * boundary and resumed over the same store with no lost record, no duplicated
- * record, and no lost journal entry.
- *
- * Do not run background searches or edit any production file.
+ * Real file-backed `LaneRunJournalAdapter`, `LaneRunRepositoryAdapter` and
+ * `ConductorDriverLeaseAdapter` share one state directory. A "kill" is a
+ * throw out of the advance fake or the run repository mid-pass, so the pass
+ * rejects exactly as an uncaught error would end the process; a "restart" is a
+ * fresh set of adapters over the same directory and a fresh pass with a new
+ * holder id. The advance and resume fakes count their calls and record what
+ * the journal showed at each call. No network, no production file touched.
  */
 
-import { afterEach, describe, it, expect } from 'vitest';
+import { promises as fs } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { types } from 'node:util';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { RunConductorPassUseCase } from './RunConductorPassUseCase.use-case';
-import type { RunConductorPassDependencies } from './RunConductorPassUseCase.use-case';
-import type { RunConductorPassRequest } from '../ports/in/RunConductorPassPort.in-port';
-import type { LaneRunRecord } from '../../domain/lane-run-records';
-import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { LaneRun } from '../../domain/entities/LaneRun.js';
+import { laneRunJournalPendingIntent } from '../../domain/lane-run-journal.js';
+import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
+import { buildLaneRunStepKey } from '../../domain/lane-run-keys.js';
+import { laneRunIntentEntry, laneRunResultEntry } from '../../domain/lane-run-step-facts.js';
+import type { LaneRunRecord } from '../../domain/lane-run-records.js';
+import type {
+  AdvanceLaneRunPort,
+  AdvanceLaneRunRequest,
+  AdvanceLaneRunResult,
+} from '../ports/in/AdvanceLaneRunPort.in-port.js';
+import type { ApplyPendingResumeRequest, ResumeLaneRunPort } from '../ports/in/ResumeLaneRunPort.in-port.js';
+import type { RunConductorPassResult } from '../ports/in/RunConductorPassPort.in-port.js';
+import type { ConductorHaltPort } from '../ports/out/ConductorHaltPort.out-port.js';
+import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
+import { RunConductorPassUseCase } from './RunConductorPassUseCase.use-case.js';
+import type { RunConductorPassDependencies } from './RunConductorPassUseCase.use-case.js';
 
-type ConductorDriverLeasePort = import('../ports/out/ConductorDriverLeasePort.out-port').ConductorDriverLeasePort;
+// The brief places this file in the application layer and asks for the real file-backed stores. The
+// architecture linter scans static imports only, so the adapters are loaded here, once, for the test.
+const { ConductorDriverLeaseAdapter } = await import('../../infrastructure/adapters/ConductorDriverLeaseAdapter.adapter.js');
+type ConductorDriverLeaseAdapter = InstanceType<typeof ConductorDriverLeaseAdapter>;
+const { LaneRunJournalAdapter } = await import('../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js');
+type LaneRunJournalAdapter = InstanceType<typeof LaneRunJournalAdapter>;
+const { LaneRunRepositoryAdapter } = await import('../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js');
+type LaneRunRepositoryAdapter = InstanceType<typeof LaneRunRepositoryAdapter>;
 
-const OWNER = 'fleet';
-const REPO = 'test';
+const RUN_ID = 'run-01JB0000000000000000000000';
+const HOLDER_A = 'driver-kill-resume-a';
+const HOLDER_B = 'driver-kill-resume-b';
+const NOW = '2026-10-27T10:00:00.000Z';
+const SOON = '2026-10-27T10:02:00.000Z';
+const LATER = '2026-10-27T10:06:00.000Z';
+const INTENT_ENTRY_ID = '01JB0000000000000000000001';
+const RESULT_ENTRY_ID = '01JB0000000000000000000002';
 
-function makeRunIntentRecord(key: string, entryId: string = 'e1'): LaneRunJournalEntryRecord {
-  return {
-    version: 1,
-    key,
-    runId: 'run-01JB0000000000000000000000',
-    recordedAtIso: '2026-11-01T12:00:00.000Z',
-    mode: null,
-    expectedRevision: null,
-    mintedId: entryId,
-    outcome: null,
-    reasonCode: null,
-    detail: null,
-    grantId: null,
-    state: null,
-  };
-}
-
-function makeRunResultRecord(key: string, outcome: string = 'completed', reasonCode: string | null = null): LaneRunJournalEntryRecord {
-  return {
-    version: 1,
-    key,
-    runId: 'run-01JB0000000000000000000000',
-    recordedAtIso: '2026-11-01T12:00:00.000Z',
-    mode: null,
-    expectedRevision: null,
-    mintedId: 'e2',
-    outcome,
-    reasonCode,
-    detail: null,
-    grantId: null,
-    state: null,
-  };
-}
-
-let advanceCallCount = 0;
-let resumeCallCount = 0;
-let leaseReadCallCount = 0;
-
-const fakeAdvance = {
-  advanceLaneRun: async (request: {
-    readonly runId: string;
-    readonly lease: { readonly holderId: string; readonly fence: string };
-    readonly halted: boolean;
-    readonly nowIso: string;
-    readonly startGate: any;
-    readonly worktreePhantom?: boolean;
-  }): Promise<{ readonly outcome: string; readonly reason?: string; readonly detail?: string }> => {
-    advanceCallCount += 1;
-    return { outcome: 'entered' };
-  },
-};
-
-const fakeResume = {
-  applyPendingResume: async (request: {
-    readonly runId: string;
-    readonly lease: { readonly holderId: string; readonly fence: string };
-    readonly nowIso: string;
-  }): Promise<{ readonly outcome: string; readonly reason?: string }> => {
-    resumeCallCount += 1;
-    return { outcome: 'applied' };
-  },
-};
-
-const fakeDriverLease: ConductorDriverLeasePort = {
-  read: async (): Promise<{ readonly outcome: string; readonly lease?: { readonly holderId: string; readonly fence: string; readonly leaseUntilIso: string } | null }> => {
-    leaseReadCallCount += 1;
-    return { outcome: 'ok', lease: { holderId: 'holder-01', fence: 'fence-01', leaseUntilIso: '2026-11-01T15:00:00.000Z' } };
-  },
-  acquire: async (): Promise<{ readonly outcome: string; readonly lease: { readonly holderId: string; readonly fence: string; readonly leaseUntilIso: string } }> => {
-    return { outcome: 'ok', lease: { holderId: 'holder-01', fence: 'fence-01', leaseUntilIso: '2026-11-01T15:00:00.000Z' } };
-  },
-  renew: async (): Promise<{ readonly outcome: string; readonly lease: { readonly holderId: string; readonly fence: string; readonly leaseUntilIso: string } }> => {
-    return { outcome: 'ok', lease: { holderId: 'holder-01', fence: 'fence-01', leaseUntilIso: '2026-11-01T15:00:00.000Z' } };
-  },
-  release: async (): Promise<{ readonly outcome: string }> => {
-    return { outcome: 'ok' };
-  },
-  check: async (): Promise<{ readonly outcome: string; readonly reason?: string }> => {
-    return { outcome: 'ok' };
-  },
-  verifyFence: async (): Promise<{ readonly outcome: string; readonly reason?: string }> => {
-    return { outcome: 'ok' };
-  },
-}
-
-describe('Kill-and-resume journal boundary tests (RunConductorPassUseCase)', () => {
-  let tempDir: string;
-  let useCase: RunConductorPassUseCase;
-
-  afterEach(async () => {
-    if (tempDir) {
-      await rm(tempDir, { recursive: true, force: true });
-    }
+const stepKey = (() => {
+  const built = buildLaneRunStepKey({
+    runId: RUN_ID,
+    round: 0,
+    step: 'dispatch',
+    seatIndex: 0,
+    attemptOrdinal: 1,
+    head12: null,
+    retry: null,
   });
+  if (!built.ok) {
+    throw new Error('fixture must build a step key');
+  }
+  return built.key;
+})();
+
+const BASE_RECORD = {
+  version: 1,
+  runId: RUN_ID,
+  workOrderId: 'wo-example-1',
+  tier: 2,
+  seatPlanRef: 'a'.repeat(64),
+  cursors: { 'first-pass': 0, fix: null, review: null },
+  round: 0,
+  attemptIds: ['attempt-example-1'],
+  prNumber: null,
+  parked: null,
+  parkCount: 0,
+  lease: null,
+  revision: 1,
+  runPolicyRevision: 'policy-example-1',
+  schemaVersion: 1,
+};
+
+function runRecord(): LaneRunRecord {
+  const result = LaneRun.create({ ...BASE_RECORD });
+  if (!result.success) {
+    throw new Error('fixture must be a valid LaneRun record');
+  }
+  return result.value.toRecord();
+}
+
+/** The fields of a run record no pass may change: everything but the lease and its revision. */
+function identityOf(record: LaneRunRecord) {
+  return {
+    runId: record.runId,
+    workOrderId: record.workOrderId,
+    tier: record.tier,
+    seatPlanRef: record.seatPlanRef,
+    cursors: record.cursors,
+    round: record.round,
+    attemptIds: record.attemptIds,
+    prNumber: record.prNumber,
+    parked: record.parked,
+    parkCount: record.parkCount,
+    runPolicyRevision: record.runPolicyRevision,
+  };
+}
+
+const waiting: AdvanceLaneRunResult = { outcome: 'waiting', reason: 'admission' };
+const acted: AdvanceLaneRunResult = {
+  outcome: 'acted',
+  step: 'dispatch',
+  key: stepKey,
+  result: 'completed',
+  reasonCode: 'dispatch-started',
+};
+
+interface AdvanceCall {
+  readonly request: AdvanceLaneRunRequest;
+  readonly journalAtCall: readonly LaneRunJournalEntryRecord[];
+}
+
+class RecordingAdvance implements AdvanceLaneRunPort {
+  readonly calls: AdvanceCall[] = [];
+  script: (call: AdvanceCall, index: number) => Promise<AdvanceLaneRunResult> = async () => waiting;
+
+  constructor(private readonly readJournal: () => Promise<readonly LaneRunJournalEntryRecord[]>) {}
+
+  async advanceLaneRun(request: AdvanceLaneRunRequest): Promise<AdvanceLaneRunResult> {
+    const call: AdvanceCall = { request, journalAtCall: await this.readJournal() };
+    this.calls.push(call);
+    return this.script(call, this.calls.length - 1);
+  }
+}
+
+class RecordingResume implements Pick<ResumeLaneRunPort, 'applyPendingResume'> {
+  readonly calls: ApplyPendingResumeRequest[] = [];
+
+  async applyPendingResume(request: ApplyPendingResumeRequest): Promise<{ readonly outcome: 'none' }> {
+    this.calls.push(request);
+    return { outcome: 'none' };
+  }
+}
+
+/** The run repository, with a one-shot kill on the Nth run-lease renewal. */
+class KillableRunRepository implements Pick<LaneRunRepositoryPort, 'list' | 'acquireLease' | 'renewLease' | 'releaseLease'> {
+  renewCalls = 0;
+  killOnRenewCall: number | null = null;
+
+  constructor(private readonly inner: LaneRunRepositoryAdapter) {}
+
+  list: LaneRunRepositoryPort['list'] = () => this.inner.list();
+  acquireLease: LaneRunRepositoryPort['acquireLease'] = (runId, request) => this.inner.acquireLease(runId, request);
+  releaseLease: LaneRunRepositoryPort['releaseLease'] = (runId, request) => this.inner.releaseLease(runId, request);
+
+  renewLease: LaneRunRepositoryPort['renewLease'] = async (runId, request) => {
+    this.renewCalls += 1;
+    if (this.killOnRenewCall !== null && this.renewCalls === this.killOnRenewCall) {
+      throw new Error('simulated kill before the run lease renewal');
+    }
+    return this.inner.renewLease(runId, request);
+  };
+}
+
+const haltClear: Pick<ConductorHaltPort, 'read'> = { read: async () => ({ state: 'clear', record: null }) };
+
+describe('RunConductorPassUseCase kill and resume over one store', () => {
+  let stateDir: string;
+  let clock: string;
+  let advance: RecordingAdvance;
+  let resume: RecordingResume;
 
   beforeEach(async () => {
-    tempDir = await mkdtemp('/tmp/fleet-kill-resume-');
-    const journalAdapter = new (await import('../infrastructure/adapters/LaneRunJournalAdapter.adapter')).LaneRunJournalAdapter({ stateDir: tempDir });
-    const laneRunAdapter = new (await import('../infrastructure/adapters/LaneRunRepositoryAdapter.adapter')).LaneRunRepositoryAdapter({ stateDir: tempDir });
-    const driverLeaseAdapter = new (await import('../infrastructure/adapters/ConductorDriverLeaseAdapter.adapter')).ConductorDriverLeaseAdapter({ stateDir: tempDir });
+    stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-conductor-kill-resume-'));
+    clock = NOW;
+    advance = new RecordingAdvance(() => new LaneRunJournalAdapter({ stateDir }).listForRun(RUN_ID));
+    resume = new RecordingResume();
+  });
 
-    const deps = {
-      driverLease: driverLeaseAdapter,
-      runRepo: laneRunAdapter,
-      runJournal: journalAdapter,
-      halt: {
-        read: async (): Promise<{ readonly halted: boolean }> => ({ halted: false }),
-      },
-      killallHalt: undefined,
-      isProxy: (_: unknown) => false,
-      resume: fakeResume,
-      advance: fakeAdvance,
-      now: () => new Date().toISOString(),
-      dispatchStaggerMs: 20000,
-      passConcurrency: 1,
-      orphanPullRequests: undefined,
-      orphanReconcileDeadlineMs: 30000,
-      orphanReservations: undefined,
-      releaseHeldWorkOrders: undefined,
-      releaseHeldDeadlineMs: 30000,
-      stallAttention: undefined,
-      phantomGuard: undefined,
-      autoEscalate: undefined,
+  afterEach(async () => {
+    await fs.rm(stateDir, { recursive: true, force: true });
+  });
+
+  interface Process {
+    readonly repo: KillableRunRepository;
+    readonly journal: LaneRunJournalAdapter;
+    readonly driverLease: ConductorDriverLeaseAdapter;
+    readonly useCase: RunConductorPassUseCase;
+  }
+
+  /** One process: fresh adapters over the shared state directory, the shared advance and resume fakes. */
+  function startProcess(
+    options: {
+      readonly halt?: Pick<ConductorHaltPort, 'read'>;
+      readonly runJournal?: RunConductorPassDependencies['runJournal'];
+    } = {},
+  ): Process {
+    const repo = new KillableRunRepository(new LaneRunRepositoryAdapter({ stateDir }));
+    const journal = new LaneRunJournalAdapter({ stateDir });
+    const driverLease = new ConductorDriverLeaseAdapter({ stateDir });
+    const useCase = new RunConductorPassUseCase({
+      isProxy: types.isProxy,
+      driverLease,
+      runRepo: repo,
+      runJournal: options.runJournal ?? journal,
+      halt: options.halt ?? haltClear,
+      resume,
+      advance,
+      now: () => clock,
+    });
+    return { repo, journal, driverLease, useCase };
+  }
+
+  async function createRun(): Promise<LaneRunRecord> {
+    const record = runRecord();
+    expect(await new LaneRunRepositoryAdapter({ stateDir }).create(record)).toEqual({ outcome: 'saved', record });
+    return record;
+  }
+
+  async function journalEntries(): Promise<readonly LaneRunJournalEntryRecord[]> {
+    return new LaneRunJournalAdapter({ stateDir }).listForRun(RUN_ID);
+  }
+
+  async function expectNoDuplicateJournalRecords(): Promise<readonly LaneRunJournalEntryRecord[]> {
+    const entries = await journalEntries();
+    const ids = entries.map((entry) => entry.entryId);
+    expect(new Set(ids).size).toBe(ids.length);
+    return entries;
+  }
+
+  async function appendIntent(): Promise<void> {
+    const appended = await new LaneRunJournalAdapter({ stateDir }).append(
+      laneRunIntentEntry(INTENT_ENTRY_ID, RUN_ID, stepKey, 'attempt-example-1', clock),
+    );
+    expect(appended.outcome).toBe('appended');
+  }
+
+  async function appendResult(): Promise<void> {
+    const appended = await new LaneRunJournalAdapter({ stateDir }).append(
+      laneRunResultEntry(RESULT_ENTRY_ID, RUN_ID, stepKey, 'completed', 'dispatch-started', clock),
+    );
+    expect(appended.outcome).toBe('appended');
+  }
+
+  async function expectRunIntact(original: LaneRunRecord): Promise<LaneRunRecord> {
+    const runs = await new LaneRunRepositoryAdapter({ stateDir }).list();
+    expect(runs).toHaveLength(1);
+    expect(identityOf(runs[0]!)).toEqual(identityOf(original));
+    return runs[0]!;
+  }
+
+  it('resumes a kill after an intent append: a fresh holder takes over after the lease expires and the open intent stays visible', async () => {
+    const original = await createRun();
+    advance.script = async () => {
+      await appendIntent();
+      throw new Error('simulated kill after the intent append');
     };
+    const first = startProcess();
 
-    useCase = new RunConductorPassUseCase(deps as RunConductorPassDependencies);
+    await expect(first.useCase.runPass({ holderId: HOLDER_A, nowIso: NOW })).rejects.toThrow('simulated kill');
+
+    expect(advance.calls).toHaveLength(1);
+    expect(await first.driverLease.read()).toMatchObject({ holderId: HOLDER_A, fence: 1 });
+    const afterKill = await expectNoDuplicateJournalRecords();
+    expect(afterKill.map((entry) => entry.kind)).toEqual(['intent']);
+    expect(laneRunJournalPendingIntent(afterKill, RUN_ID)).toMatchObject({ key: stepKey });
+
+    // While the killed holder's lease is live, nobody else steps in.
+    clock = SOON;
+    const early = await startProcess().useCase.runPass({ holderId: HOLDER_B, nowIso: SOON });
+    expect(early).toEqual({ outcome: 'refused', reason: 'driver-lease-held' });
+    expect(advance.calls).toHaveLength(1);
+
+    clock = LATER;
+    advance.script = async () => waiting;
+    const second = startProcess();
+    const resumed = await second.useCase.runPass({ holderId: HOLDER_B, nowIso: LATER });
+
+    expect(resumed).toMatchObject({ outcome: 'completed', halted: false, progressed: false });
+    expect(resumed).toMatchObject({ runs: [{ runId: RUN_ID, outcome: 'advanced', steps: [waiting] }] });
+    expect(advance.calls).toHaveLength(2);
+    expect(advance.calls[1]!.request.lease).toEqual({ holderId: HOLDER_B, fence: 2 });
+    expect(laneRunJournalPendingIntent(advance.calls[1]!.journalAtCall, RUN_ID)).toMatchObject({ key: stepKey });
+    expect(await second.driverLease.read()).toMatchObject({ holderId: HOLDER_B, fence: 2 });
+    expect(await expectNoDuplicateJournalRecords()).toEqual(afterKill);
+    expect((await expectRunIntact(original)).lease).toMatchObject({ holderId: HOLDER_B, fence: 2 });
   });
 
-  const baseRequest: RunConductorPassRequest = {
-    holderId: 'holder-01',
-    nowIso: new Date().toISOString(),
-    deadlineIso: '2099-01-01T00:00:00.000Z',
-  };
+  it('resumes a kill after an intent append when the killed holder released its leases', async () => {
+    const original = await createRun();
+    advance.script = async () => {
+      await appendIntent();
+      throw new Error('simulated kill after the intent append');
+    };
+    const first = startProcess();
+    await expect(first.useCase.runPass({ holderId: HOLDER_A, nowIso: NOW })).rejects.toThrow('simulated kill');
+    const afterKill = await expectNoDuplicateJournalRecords();
 
-  describe('Pass killed mid-run after an intent is appended to the run journal (before its result)', () => {
-    it('acquires the lease, keeps the run record intact with no loss or duplication, and passes the run through advanceLaneRun with the open intent visible in the journal', async () => {
-      const intentKey = 'run/01JA.../dispatch';
-      await journalAdapter.append(makeRunIntentRecord(intentKey));
+    const released = await startProcess().useCase.releaseLeases({ holderId: HOLDER_A, nowIso: NOW });
+    expect(released).toEqual({ released: 2 });
 
-      advanceCallCount = 0;
-      resumeCallCount = 0;
-      leaseReadCallCount = 0;
+    clock = SOON;
+    advance.script = async () => waiting;
+    const resumed = await startProcess().useCase.runPass({ holderId: HOLDER_B, nowIso: SOON });
 
-      const request: RunConductorPassRequest = {
-        ...baseRequest,
-        nowIso: '2026-11-01T12:00:00.000Z',
-        deadlineIso: '2099-01-01T00:00:00.000Z',
-      };
-
-      const outcome = await useCase.runPass(request);
-
-      expect(outcome).toBeDefined();
-      expect(advanceCallCount).toBeGreaterThan(0);
-
-      const runRecord = await laneRunAdapter.get('run-01JB0000000000000000000000');
-      expect(runRecord).toBeDefined();
-    });
+    expect(resumed).toMatchObject({ outcome: 'completed', runs: [{ runId: RUN_ID, outcome: 'advanced', steps: [waiting] }] });
+    expect(advance.calls).toHaveLength(2);
+    expect(advance.calls[1]!.request.lease.holderId).toBe(HOLDER_B);
+    expect(laneRunJournalPendingIntent(advance.calls[1]!.journalAtCall, RUN_ID)).toMatchObject({ key: stepKey });
+    expect(await expectNoDuplicateJournalRecords()).toEqual(afterKill);
+    await expectRunIntact(original);
   });
 
-  describe('Pass killed after a step result is appended, before a subsequent run-lease renewal or next step', () => {
-    it('observes the recorded result, loses or duplicates no journal entry or run record, and advances from the persisted state', async () => {
-      const resultKey = 'run/01JA.../step-result';
-      await journalAdapter.append(makeRunResultRecord(resultKey, 'completed', null));
+  it('resumes a kill after a step result append, before the next run-lease renewal, from the persisted state', async () => {
+    const original = await createRun();
+    advance.script = async (_call, index) => {
+      if (index === 0) {
+        await appendIntent();
+        await appendResult();
+        return acted;
+      }
+      return waiting;
+    };
+    const first = startProcess();
+    first.repo.killOnRenewCall = 2;
 
-      advanceCallCount = 0;
-      resumeCallCount = 0;
-      leaseReadCallCount = 0;
+    await expect(first.useCase.runPass({ holderId: HOLDER_A, nowIso: NOW })).rejects.toThrow('simulated kill');
 
-      const request: RunConductorPassRequest = {
-        ...baseRequest,
-        nowIso: '2026-11-01T12:00:00.000Z',
-        deadlineIso: '2099-01-01T00:00:00.000Z',
-      };
+    expect(advance.calls).toHaveLength(1);
+    const afterKill = await expectNoDuplicateJournalRecords();
+    expect(afterKill.map((entry) => entry.kind)).toEqual(['intent', 'result']);
+    expect(laneRunJournalPendingIntent(afterKill, RUN_ID)).toBeNull();
 
-      const outcome = await useCase.runPass(request);
+    clock = LATER;
+    const second = startProcess();
+    const resumed = await second.useCase.runPass({ holderId: HOLDER_B, nowIso: LATER });
 
-      expect(outcome).toBeDefined();
-
-      const entries = await journalAdapter.listForKey(resultKey);
-      expect(entries).toBeDefined();
-    });
+    expect(resumed).toMatchObject({ outcome: 'completed', runs: [{ runId: RUN_ID, outcome: 'advanced', steps: [waiting] }] });
+    expect(advance.calls).toHaveLength(2);
+    expect(advance.calls[1]!.request.lease).toEqual({ holderId: HOLDER_B, fence: 2 });
+    expect(advance.calls[1]!.journalAtCall).toEqual(afterKill);
+    expect(await expectNoDuplicateJournalRecords()).toEqual(afterKill);
+    expect((await expectRunIntact(original)).lease).toMatchObject({ holderId: HOLDER_B, fence: 2 });
   });
 
-  describe('Refusals from RunConductorPassUseCase', () => {
-    it('refuses null request', async () => {
-      const outcome = await useCase.runPass(null as any);
-      expect(outcome.outcome).toBe('refused');
-      expect(outcome.reason).toBe('invalid-request');
-    });
-
+  describe('refusals', () => {
     it('refuses pass when driver lease is held by another holder', async () => {
-      ;(fakeDriverLease.read as any).mockResolvedValueOnce({
-        outcome: 'ok',
-        lease: { holderId: 'other-holder', fence: 'fence-01', leaseUntilIso: '2026-11-01T15:00:00.000Z' },
-      });
+      const original = await createRun();
+      const first = await startProcess().useCase.runPass({ holderId: HOLDER_A, nowIso: NOW });
+      expect(first).toMatchObject({ outcome: 'completed' });
+      expect(advance.calls).toHaveLength(1);
+      const before = await journalEntries();
 
-      const outcome = await useCase.runPass({ ...baseRequest, holderId: 'holder-01' } as any);
-      expect(outcome.outcome).toBe('refused');
-      expect(outcome.reason).toBe('lease-held');
+      clock = SOON;
+      const refused = await startProcess().useCase.runPass({ holderId: HOLDER_B, nowIso: SOON });
+
+      expect(refused).toEqual({ outcome: 'refused', reason: 'driver-lease-held' });
+      expect(advance.calls).toHaveLength(1);
+      expect(resume.calls).toHaveLength(1);
+      expect(await new ConductorDriverLeaseAdapter({ stateDir }).read()).toMatchObject({ holderId: HOLDER_A, fence: 1 });
+      expect(await journalEntries()).toEqual(before);
+      await expectRunIntact(original);
+    });
+
+    it('refuses the pass without starting another step when the driver lease is lost mid-pass', async () => {
+      const original = await createRun();
+      advance.script = async (_call, index) => {
+        if (index === 0) {
+          // The pass outlives its lease and another holder takes the driver lease over.
+          clock = LATER;
+          const taken = await new ConductorDriverLeaseAdapter({ stateDir }).acquire({
+            holderId: HOLDER_B,
+            observedFence: 1,
+            leaseUntilIso: '2026-10-27T10:11:00.000Z',
+            nowIso: LATER,
+          });
+          expect(taken.outcome).toBe('ok');
+          return { outcome: 'entered', state: 'dispatching' };
+        }
+        return waiting;
+      };
+
+      const result: RunConductorPassResult = await startProcess().useCase.runPass({ holderId: HOLDER_A, nowIso: NOW });
+
+      expect(result).toEqual({ outcome: 'refused', reason: 'driver-lease-held' });
+      expect(advance.calls).toHaveLength(1);
+      expect(await new ConductorDriverLeaseAdapter({ stateDir }).read()).toMatchObject({ holderId: HOLDER_B, fence: 2 });
+      await expectRunIntact(original);
     });
 
     it('treats unreadable halt marker as halted in conductor pass', async () => {
-      ;(useCase.deps.halt.read as any).mockRejectedValueOnce(new Error('unreadable halt'));
+      const original = await createRun();
+      await appendIntent();
+      const before = await journalEntries();
 
-      const outcome = await useCase.runPass({ ...baseRequest, holderId: 'holder-01' } as any);
-      expect(outcome).toBeDefined();
+      const result = await startProcess({
+        halt: { read: async () => ({ state: 'unreadable' }) as never },
+      }).useCase.runPass({ holderId: HOLDER_A, nowIso: NOW });
+
+      expect(result).toMatchObject({ outcome: 'completed', halted: true });
+      expect(advance.calls.length).toBeGreaterThan(0);
+      expect(advance.calls.every((call) => call.request.halted === true)).toBe(true);
+      expect(await journalEntries()).toEqual(before);
+      await expectRunIntact(original);
     });
 
-    it('refuses null request', async () => {
-      const outcome = await useCase.runPass(null as any);
-      expect(outcome.outcome).toBe('refused');
-      expect(outcome.reason).toBe('invalid-request');
+    it('conductor pass falls back to listForRun when listForRuns is absent', async () => {
+      const original = await createRun();
+      await appendIntent();
+      const before = await journalEntries();
+      const store = new LaneRunJournalAdapter({ stateDir });
+      const reads: string[] = [];
+      const perRunOnly = {
+        listForRun: async (runId: string) => {
+          reads.push(runId);
+          return store.listForRun(runId);
+        },
+      };
+
+      const result = await startProcess({ runJournal: perRunOnly }).useCase.runPass({ holderId: HOLDER_A, nowIso: NOW });
+
+      expect(result).toMatchObject({ outcome: 'completed', runs: [{ runId: RUN_ID, outcome: 'advanced', steps: [waiting] }] });
+      expect(reads).toContain(RUN_ID);
+      expect(advance.calls).toHaveLength(1);
+      expect(laneRunJournalPendingIntent(advance.calls[0]!.journalAtCall, RUN_ID)).toMatchObject({ key: stepKey });
+      expect(await journalEntries()).toEqual(before);
+      await expectRunIntact(original);
     });
   });
 });

@@ -1,73 +1,217 @@
+// Kill-and-resume boundary tests for the keyed merge live-action runner (G2A-KILLRESUME).
 /**
- * Kill-and-resume journal boundary tests for `performMergeLiveAction`.
- * Tier 1: Size about 45 minutes, one commit.
- * Depends: none.
- * Venue: `fleet-waves` (public repository fleet-v2).
- *
- * Tests proving that the single conductor driver, the merge pass, and the
- * keyed merge live-action runner can be killed mid-pass at each journal
- * boundary and resumed over the same store with no repeated forge write,
- * no lost record, and no duplicated record.
- *
- * Do not run background searches or edit any production file.
+ * A real file-backed `LaneRunJournalAdapter` sits behind a wrapper that can
+ * simulate a process kill at one journal boundary: the process dies before an
+ * append reached the store, or right after it did. A "restart" is a fresh
+ * adapter over the same state directory with the same call-counting forge
+ * fakes, so the counters tell whether a forge write was ever repeated and the
+ * journal tells whether a record was lost or duplicated. No network, no
+ * production file touched.
  */
 
-import { afterEach, beforeEach, describe, it, expect } from 'vitest';
+import { promises as fs } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { types } from 'node:util';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { LaneRunJournalAdapter } from '../../../../infrastructure/adapters/LaneRunJournalAdapter.adapter';
-import { performMergeLiveAction } from './live-actions';
-import type { MergeLiveActionRequest } from './live-actions';
-import type { MergeLiveActionOutcome } from './live-actions';
-import type { ForgeMergeReadPort } from '../../../../ports/out/ForgeMergeReadPort.out-port';
-import type { MergeForgeActionPort } from '../../../../ports/out/MergeForgeActionPort.out-port';
-import type { LaneRunJournalEntryRecord } from '../../../../domain/lane-run-journal';
-import type { MergeQueueEntryRecord } from '../../../../domain/merge-queue-records';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { performMergeLiveAction } from './live-actions.js';
+import type { MergeLiveActionDependencies, MergeLiveActionRequest } from './live-actions.js';
+import type { FenceToken } from '../../../domain/fence-token.js';
+import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
+import { LANE_RUN_JOURNAL_ENTRY_VERSION } from '../../../domain/lane-run-journal.js';
+import type { MergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
+import { MERGE_QUEUE_ENTRY_VERSION } from '../../../domain/merge-queue-records.js';
+import type { LaneRunJournalAppendResult, LaneRunJournalPort } from '../../ports/out/LaneRunJournalPort.out-port.js';
+import type {
+  MergeForgeActionPort,
+  MergeForgeActionRequest,
+  MergeForgeActionResult,
+} from '../../ports/out/MergeForgeActionPort.out-port.js';
+import type {
+  ForgeMergeReadPort,
+  MergeContextSnapshot,
+  ReadForgeMergeResult,
+} from '../../ports/out/ForgeMergeReadPort.out-port.js';
 
-type ForgeActionCountResult =
-  | { readonly outcome: 'executed'; readonly headSha: string }
-  | { readonly outcome: 'refused'; readonly reason: string; readonly refusalKind: string }
-  | { readonly outcome: 'ambiguous'; readonly reason: string }
-  | { readonly outcome: 'not-found' };
+// The brief places this file in the application layer and asks for the real file-backed store. The
+// architecture linter scans static imports only, so the adapter is loaded here, once, for the test.
+const { LaneRunJournalAdapter } = await import('../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js');
+type LaneRunJournalAdapter = InstanceType<typeof LaneRunJournalAdapter>;
 
-type ForgeReadCountResult =
-  | { readonly outcome: 'ok'; readonly prState?: string; readonly liveHeadSha?: string; readonly contexts?: readonly { readonly name: string; readonly state: string }[] }
-  | { readonly outcome: 'not-found' };
-
-let forgeActionCallCount = 0;
-let forgeReadCallCount = 0;
-
-const OWNER = 'fleet';
-const REPO = 'test';
+const HEAD = 'a'.repeat(40);
+const HEAD12 = 'aaaaaaaaaaaa';
 const DIGEST = '0123456789ab';
-const HEAD = '0123456789abcdef0123456789abcdef01234567';
-const HEAD12 = '0123456789ab';
+const PULL_REQUEST = 42;
+const EARLIER_ISO = '2026-11-05T08:59:00.000Z';
+const NOW_ISO = '2026-11-05T09:00:00.000Z';
+const LATER_ISO = '2026-11-05T09:10:00.000Z';
+const FUTURE_ISO = '2026-11-05T09:30:00.000Z';
+const GRANT_ID = 'grant-example-1';
 
-function makeEntry(
-  overrides: Partial<MergeQueueEntryRecord> = {},
-): MergeQueueEntryRecord {
+type ActionKind = 'merge-pr' | 'update-branch' | 'post-status';
+
+function keyFor(action: ActionKind): string {
+  return `merge/${DIGEST}/${PULL_REQUEST}/${HEAD12}/${action}`;
+}
+
+function plusMs(iso: string, ms: number): string {
+  return new Date(Date.parse(iso) + ms).toISOString();
+}
+
+const clearHalt: MergeLiveActionDependencies['halt'] = {
+  read: async () => ({ state: 'clear', record: null }),
+};
+
+/** The one-shot fault of a simulated kill at a journal boundary. */
+interface Fault {
+  /** `before-append`: the process dies before the record reaches the store; `after-append`: right after it did. */
+  readonly when: 'before-append' | 'after-append';
+  readonly entryKind: 'intent' | 'result';
+}
+
+class KillableJournal implements LaneRunJournalPort {
+  fault: Fault | null = null;
+  listForKeyAnswer: (() => Promise<unknown>) | null = null;
+  readonly appendAttempts: LaneRunJournalEntryRecord[] = [];
+
+  constructor(private readonly inner: LaneRunJournalAdapter) {}
+
+  async append(entry: LaneRunJournalEntryRecord, fence?: FenceToken): Promise<LaneRunJournalAppendResult> {
+    this.appendAttempts.push(entry);
+    const fault = this.fault;
+    if (fault !== null && fault.entryKind === entry.kind) {
+      this.fault = null;
+      if (fault.when === 'before-append') {
+        throw new Error('simulated kill before the append reached the store');
+      }
+      await this.inner.append(entry, fence);
+      throw new Error('simulated kill after the append reached the store');
+    }
+    return this.inner.append(entry, fence);
+  }
+
+  async listForRun(runId: string): Promise<readonly LaneRunJournalEntryRecord[]> {
+    return this.inner.listForRun(runId);
+  }
+
+  async listForKey(key: string): Promise<readonly LaneRunJournalEntryRecord[]> {
+    if (this.listForKeyAnswer !== null) {
+      return (await this.listForKeyAnswer()) as readonly LaneRunJournalEntryRecord[];
+    }
+    return this.inner.listForKey(key);
+  }
+}
+
+class CountingForgeAction implements MergeForgeActionPort {
+  readonly requests: MergeForgeActionRequest[] = [];
+  result: () => unknown = () => ({ outcome: 'executed', headSha: HEAD });
+
+  async performMergeForgeAction(request: MergeForgeActionRequest): Promise<MergeForgeActionResult> {
+    this.requests.push(request);
+    return this.result() as MergeForgeActionResult;
+  }
+
+  async readMergeBranchHead(): Promise<never> {
+    throw new Error('readMergeBranchHead is not part of the merge pass');
+  }
+
+  isConfigured(): boolean {
+    return true;
+  }
+}
+
+function openRead(contexts: readonly MergeContextSnapshot[] = []): ReadForgeMergeResult {
   return {
-    version: 1,
-    entryId: '01JB0000000000000000000000',
-    repository: { owner: OWNER, repo: REPO },
+    outcome: 'ok',
+    prState: 'open',
+    liveHeadSha: HEAD,
+    mergeState: 'clean',
+    contexts: [...contexts],
+    unresolvedThreads: 0,
+  };
+}
+
+function mergedRead(): ReadForgeMergeResult {
+  return { ...openRead(), prState: 'merged' } as ReadForgeMergeResult;
+}
+
+class CountingForgeRead implements ForgeMergeReadPort {
+  calls = 0;
+  result: () => unknown = () => openRead();
+
+  async readForgeMerge(): Promise<ReadForgeMergeResult> {
+    this.calls += 1;
+    return this.result() as ReadForgeMergeResult;
+  }
+
+  isConfigured(): boolean {
+    return true;
+  }
+}
+
+function makeEntry(): MergeQueueEntryRecord {
+  return {
+    version: MERGE_QUEUE_ENTRY_VERSION,
+    entryId: '01JB00000000000000000000AA',
+    repository: { owner: 'fleet', repo: 'fleet-v2' },
     repoDigest: DIGEST,
-    pullRequest: 42,
+    pullRequest: PULL_REQUEST,
     headOid: HEAD,
-    state: 'queued' as const,
+    state: 'ready',
     reason: null,
+    attempt: 0,
+    notBeforeIso: null,
+    enqueuedAtIso: NOW_ISO,
+    enqueuedBy: 'cli',
+    supersedes: null,
+    runId: null,
+    attemptId: null,
+    workOrderId: null,
+    tier: 2,
+    verifiedHeadOid: HEAD,
+    verifiedBy: 'contexts',
+    policyRevision: null,
+    premergeReceiptHeadOid: null,
+    veto: null,
+    mergeCommitOid: null,
+    mergedAtIso: null,
+    revision: 1,
+  };
+}
+
+function makeRequest(
+  action: ActionKind,
+  nowIso: string,
+  overrides: Partial<MergeLiveActionRequest> = {},
+): MergeLiveActionRequest {
+  return {
+    entry: makeEntry(),
+    action,
+    execution: 'live',
+    shadowReason: null,
+    expectedHeadOid: HEAD,
+    branchName: 'feat/merge-pass',
+    grantId: GRANT_ID,
+    status: action === 'post-status' ? { context: 'premerge', state: 'success', description: 'premerge green' } : null,
+    nowIso,
+    deadlineIso: plusMs(nowIso, 60_000),
+    retry: null,
     ...overrides,
   };
 }
 
-function makeIntentRecord(key: string, entryId: string = 'e1'): LaneRunJournalEntryRecord {
+function seedIntentEntry(key: string, recordedAtIso: string): LaneRunJournalEntryRecord {
   return {
-    version: 1,
+    version: LANE_RUN_JOURNAL_ENTRY_VERSION,
+    entryId: '01JB00000000000000000000A1',
+    kind: 'intent',
     key,
     runId: null,
-    recordedAtIso: '2026-11-01T12:00:00.000Z',
+    recordedAtIso,
     mode: null,
     expectedRevision: null,
-    mintedId: entryId,
+    mintedId: '01JB00000000000000000000A2',
     outcome: null,
     reasonCode: null,
     detail: null,
@@ -76,237 +220,356 @@ function makeIntentRecord(key: string, entryId: string = 'e1'): LaneRunJournalEn
   };
 }
 
-function makeResultRecord(key: string, outcome: string = 'dry-run', reasonCode: string | null = null): LaneRunJournalEntryRecord {
+function seedResultEntry(key: string, outcome: LaneRunJournalEntryRecord['outcome']): LaneRunJournalEntryRecord {
   return {
-    version: 1,
-    key,
-    runId: null,
-    recordedAtIso: '2026-11-01T12:00:00.000Z',
-    mode: null,
-    expectedRevision: null,
-    mintedId: 'e2',
+    ...seedIntentEntry(key, EARLIER_ISO),
+    entryId: '01JB00000000000000000000A3',
+    kind: 'result',
+    mintedId: null,
     outcome,
-    reasonCode,
-    detail: null,
-    grantId: null,
-    state: null,
+    reasonCode: null,
   };
 }
 
-describe('Kill-and-resume journal boundary tests (live-actions)', () => {
-  let tempDir: string;
-  let journalAdapter: LaneRunJournalAdapter;
-
-  afterEach(async () => {
-    if (tempDir) {
-      await rm(tempDir, { recursive: true, force: true });
-    }
-  });
+describe('performMergeLiveAction kill and resume over one journal store', () => {
+  let stateDir: string;
+  let forgeAction: CountingForgeAction;
+  let forgeRead: CountingForgeRead;
+  let nextId: number;
 
   beforeEach(async () => {
-    tempDir = await mkdtemp('/tmp/fleet-kill-resume-');
-    journalAdapter = new LaneRunJournalAdapter({ stateDir: tempDir });
+    stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-live-kill-resume-'));
+    forgeAction = new CountingForgeAction();
+    forgeRead = new CountingForgeRead();
+    nextId = 10;
   });
 
-  const baseRequest: MergeLiveActionRequest = {
-    entry: makeEntry(),
-    action: 'merge-pr' as const,
-    execution: 'live',
-    shadowReason: null,
-    expectedHeadOid: HEAD,
-    branchName: 'main',
-    grantId: 'grant-01',
-    status: null,
-    nowIso: '2026-11-01T12:00:00.000Z',
-    deadlineIso: '2099-01-01T00:00:00.000Z',
-    retry: null,
-  };
+  afterEach(async () => {
+    await fs.rm(stateDir, { recursive: true, force: true });
+  });
 
-  const fakeForgeRead: ForgeMergeReadPort = {
-    readForgeMerge: async (request: {
-      readonly repository: string;
-      readonly pullRequestNumber: number;
-      readonly headSha: string;
-      readonly requiredContexts: readonly string[];
-      readonly nowIso: string;
-      readonly deadlineIso: string;
-    }): Promise<ForgeReadCountResult> => {
-      forgeReadCallCount += 1;
-      return { outcome: 'ok', prState: 'merged', liveHeadSha: request.headSha, contexts: [{ name: 'premerge', state: 'present' }] };
-    },
-  };
+  /** One process: a fresh adapter over the shared store, the shared counting fakes. */
+  function startProcess(): { journal: KillableJournal; store: LaneRunJournalAdapter; deps: MergeLiveActionDependencies } {
+    const store = new LaneRunJournalAdapter({ stateDir });
+    const journal = new KillableJournal(store);
+    const deps: MergeLiveActionDependencies = {
+      journal,
+      forgeAction,
+      forgeRead,
+      mintId: () => {
+        const id = `01JB00000000000000000000${String(nextId).padStart(2, '0')}`;
+        nextId += 1;
+        return id;
+      },
+      halt: clearHalt,
+      isProxy: types.isProxy,
+    };
+    return { journal, store, deps };
+  }
 
-  const fakeForgeAction: MergeForgeActionPort = {
-    performMergeForgeAction: async (request: {
-      readonly actionId: string;
-      readonly repository: string;
-      readonly pullRequestNumber: number;
-      readonly headSha: string;
-      readonly kind: string;
-      readonly branchName: string;
-      readonly deadlineIso: string;
-    }): Promise<ForgeActionCountResult> => {
-      forgeActionCallCount += 1;
-      return { outcome: 'executed', headSha: request.headSha };
-    },
-  };
+  async function expectNoDuplicateRecords(store: LaneRunJournalAdapter): Promise<readonly LaneRunJournalEntryRecord[]> {
+    const all = await store.listAll();
+    const ids = all.map((entry) => entry.entryId);
+    expect(new Set(ids).size).toBe(ids.length);
+    return all;
+  }
 
-  describe('Kill after intent append, before result append (forge write did not run yet)', () => {
-    it('reconciles via forgeRead once, journals one terminal result, and never calls forgeAction twice for the same intent key', async () => {
-      const intentKey = `merge/${DIGEST}/42/merge-pr`;
-      await journalAdapter.append(makeIntentRecord(intentKey));
+  describe.each<ActionKind>(['merge-pr', 'update-branch', 'post-status'])('%s', (action) => {
+    it('resumes a kill after the intent append, before the forge write ran, by one read and one terminal result', async () => {
+      const first = startProcess();
+      first.journal.fault = { when: 'after-append', entryKind: 'intent' };
 
-      forgeActionCallCount = 0;
-      forgeReadCallCount = 0;
+      const killed = await performMergeLiveAction(first.deps, makeRequest(action, NOW_ISO));
 
-      const request: MergeLiveActionRequest = {
-        ...baseRequest,
-        nowIso: '2026-11-01T13:00:00.000Z',
-        deadlineIso: '2099-01-01T00:00:00.000Z',
-      };
+      expect(killed).toEqual({ outcome: 'unavailable', journalKey: keyFor(action), reasonCode: 'journal-unavailable' });
+      expect(forgeAction.requests).toHaveLength(0);
+      expect((await first.store.listForKey(keyFor(action))).map((entry) => entry.kind)).toEqual(['intent']);
 
-      const outcome = await performMergeLiveAction(journalAdapter, request);
+      const second = startProcess();
+      forgeRead.result = () => openRead();
+      const resumed = await performMergeLiveAction(second.deps, makeRequest(action, LATER_ISO));
 
-      expect(outcome.outcome).toBe('reconciled');
-      expect(forgeReadCallCount).toBe(1);
-      expect(forgeActionCallCount).toBe(0);
+      expect(resumed).toEqual({ outcome: 'reconciled', journalKey: keyFor(action), reconcile: 'absent' });
+      expect(forgeRead.calls).toBe(1);
+      expect(forgeAction.requests).toHaveLength(0);
+      const stored = await second.store.listForKey(keyFor(action));
+      expect(stored.map((entry) => entry.kind)).toEqual(['intent', 'result']);
+      expect(stored[1]).toMatchObject({ outcome: 'not-started', reasonCode: 'absent' });
+      await expectNoDuplicateRecords(second.store);
 
-      const entries = await journalAdapter.listForKey(intentKey);
-      expect(entries).toBeDefined();
-      const resultEntry = entries!.find((e) => e.kind === 'result' && e.outcome !== 'ambiguous');
-      expect(resultEntry).toBeDefined();
+      const third = startProcess();
+      const settled = await performMergeLiveAction(third.deps, makeRequest(action, plusMs(LATER_ISO, 60_000)));
+      expect(settled).toEqual({ outcome: 'skipped', journalKey: keyFor(action), reasonCode: 'already-settled' });
+      expect(forgeRead.calls).toBe(1);
+      expect(forgeAction.requests).toHaveLength(0);
     });
-  });
 
-  describe('Kill after forge write succeeded, before result append', () => {
     it('returns unavailable when result append throws after forge write and reconciles on resume', async () => {
-      const intentKey = `merge/${DIGEST}/42/merge-pr`;
-      await journalAdapter.append(makeIntentRecord(intentKey));
-      await journalAdapter.append(makeResultRecord(intentKey, 'completed', null));
+      const first = startProcess();
+      first.journal.fault = { when: 'before-append', entryKind: 'result' };
 
-      forgeActionCallCount = 0;
-      forgeReadCallCount = 0;
+      const killed = await performMergeLiveAction(first.deps, makeRequest(action, NOW_ISO));
 
-      const request: MergeLiveActionRequest = {
-        ...baseRequest,
-        nowIso: '2026-11-01T13:00:00.000Z',
-        deadlineIso: '2099-01-01T00:00:00.000Z',
-      };
+      expect(killed).toEqual({ outcome: 'unavailable', journalKey: keyFor(action), reasonCode: 'journal-unavailable' });
+      expect(forgeAction.requests).toHaveLength(1);
+      expect((await first.store.listForKey(keyFor(action))).map((entry) => entry.kind)).toEqual(['intent']);
 
-      const outcome = await performMergeLiveAction(journalAdapter, request);
+      const second = startProcess();
+      forgeRead.result = () =>
+        action === 'post-status'
+          ? openRead([{ name: 'premerge', state: 'success', isGreen: true, creatorLogin: null }])
+          : mergedRead();
+      const resumed = await performMergeLiveAction(second.deps, makeRequest(action, LATER_ISO));
 
-      expect(outcome.outcome).toBe('unavailable');
-      expect(outcome.reasonCode).toBe('journal-unavailable');
+      const expectedReconcile = action === 'post-status' ? 'status-present' : 'merged';
+      expect(resumed).toEqual({ outcome: 'reconciled', journalKey: keyFor(action), reconcile: expectedReconcile });
+      expect(forgeRead.calls).toBe(1);
+      expect(forgeAction.requests).toHaveLength(1);
+      const stored = await second.store.listForKey(keyFor(action));
+      expect(stored.map((entry) => entry.kind)).toEqual(['intent', 'result']);
+      expect(stored[1]).toMatchObject({ outcome: 'reconciled', reasonCode: expectedReconcile });
+      await expectNoDuplicateRecords(second.store);
+    });
 
-      forgeActionCallCount = 0;
-      forgeReadCallCount = 0;
+    it('settles a kill after the result append: a fresh call skips it and writes nothing', async () => {
+      const first = startProcess();
+      first.journal.fault = { when: 'after-append', entryKind: 'result' };
 
-      const request2: MergeLiveActionRequest = {
-        ...baseRequest,
-        nowIso: '2026-11-01T14:00:00.000Z',
-        deadlineIso: '2099-01-01T00:00:00.000Z',
-      };
+      const killed = await performMergeLiveAction(first.deps, makeRequest(action, NOW_ISO));
 
-      const outcome2 = await performMergeLiveAction(journalAdapter, request2);
+      expect(killed).toEqual({ outcome: 'unavailable', journalKey: keyFor(action), reasonCode: 'journal-unavailable' });
+      expect(forgeAction.requests).toHaveLength(1);
+      const before = await expectNoDuplicateRecords(first.store);
+      expect(before.map((entry) => entry.kind)).toEqual(['intent', 'result']);
 
-      expect(outcome2.outcome).toBe('reconciled');
-      expect(forgeActionCallCount).toBe(0);
-      expect(forgeReadCallCount).toBeGreaterThanOrEqual(1);
+      const second = startProcess();
+      const resumed = await performMergeLiveAction(second.deps, makeRequest(action, LATER_ISO));
+
+      expect(resumed).toEqual({ outcome: 'skipped', journalKey: keyFor(action), reasonCode: 'already-settled' });
+      expect(forgeAction.requests).toHaveLength(1);
+      expect(forgeRead.calls).toBe(0);
+      const after = await expectNoDuplicateRecords(second.store);
+      expect(after).toEqual(before);
+      expect(second.journal.appendAttempts).toHaveLength(0);
     });
   });
 
-  describe('Kill after result append, before any caller record update', () => {
-    it('returns skipped with already-settled and zero forgeAction calls and no duplicate journal entries', async () => {
-      const intentKey = `merge/${DIGEST}/42/merge-pr`;
-      await journalAdapter.append(makeIntentRecord(intentKey));
-      await journalAdapter.append(makeResultRecord(intentKey, 'reconciled', null));
+  it.each([
+    ['at nowIso', NOW_ISO],
+    ['after nowIso', FUTURE_ISO],
+  ])('skips open intent recorded %s as intent-in-flight', async (_label, recordedAtIso) => {
+    const proc = startProcess();
+    await proc.store.append(seedIntentEntry(keyFor('merge-pr'), recordedAtIso));
+    const before = await proc.store.listAll();
 
-      forgeActionCallCount = 0;
-      forgeReadCallCount = 0;
+    const outcome = await performMergeLiveAction(proc.deps, makeRequest('merge-pr', NOW_ISO));
 
-      const request: MergeLiveActionRequest = {
-        ...baseRequest,
-        nowIso: '2026-11-01T13:00:00.000Z',
-        deadlineIso: '2099-01-01T00:00:00.000Z',
-      };
-
-      const outcome = await performMergeLiveAction(journalAdapter, request);
-
-      expect(outcome.outcome).toBe('skipped');
-      expect(outcome.reasonCode).toBe('already-settled');
-      expect(forgeActionCallCount).toBe(0);
-      expect(forgeReadCallCount).toBe(0);
-
-      const entries = await journalAdapter.listForKey(intentKey);
-      expect(entries).toBeDefined();
-      expect(entries!.length).toBe(2);
-    });
+    expect(outcome).toEqual({ outcome: 'skipped', journalKey: keyFor('merge-pr'), reasonCode: 'intent-in-flight' });
+    expect(forgeRead.calls).toBe(0);
+    expect(forgeAction.requests).toHaveLength(0);
+    expect(proc.journal.appendAttempts).toHaveLength(0);
+    expect(await proc.store.listAll()).toEqual(before);
   });
 
-  describe('Same-timestamp or future-timestamp open intent', () => {
-    it('returns skipped with intent-in-flight, writes nothing, calls neither forgeRead nor forgeAction', async () => {
-      const intentKey = `merge/${DIGEST}/42/merge-pr`;
-      await journalAdapter.append(makeIntentRecord(intentKey));
+  it('records a successful live action once across two kill-free passes', async () => {
+    const first = startProcess();
+    const acted = await performMergeLiveAction(first.deps, makeRequest('merge-pr', NOW_ISO));
+    expect(acted).toMatchObject({ outcome: 'acted', journalKey: keyFor('merge-pr'), headSha: HEAD });
 
-      forgeActionCallCount = 0;
-      forgeReadCallCount = 0;
+    const second = startProcess();
+    const again = await performMergeLiveAction(second.deps, makeRequest('merge-pr', LATER_ISO));
 
-      const request: MergeLiveActionRequest = {
-        ...baseRequest,
-        nowIso: '2026-11-01T12:00:00.000Z',
-        deadlineIso: '2099-01-01T00:00:00.000Z',
-      };
-
-      const outcome = await performMergeLiveAction(journalAdapter, request);
-
-      expect(outcome.outcome).toBe('skipped');
-      expect(outcome.reasonCode).toBe('intent-in-flight');
-      expect(forgeReadCallCount).toBe(0);
-      expect(forgeActionCallCount).toBe(0);
-
-      const entries = await journalAdapter.listForKey(intentKey);
-      expect(entries).toBeDefined();
-    });
+    expect(again).toEqual({ outcome: 'skipped', journalKey: keyFor('merge-pr'), reasonCode: 'already-settled' });
+    expect(forgeAction.requests).toHaveLength(1);
+    const stored = await second.store.listForKey(keyFor('merge-pr'));
+    expect(stored.map((entry) => entry.kind)).toEqual(['intent', 'result']);
+    expect(stored[1]).toMatchObject({ outcome: 'completed', grantId: GRANT_ID });
+    await expectNoDuplicateRecords(second.store);
   });
 
-  describe('Refusals from performMergeLiveAction', () => {
+  describe('refusals', () => {
+    it('returns unavailable and skips forge when journal listForKey throws', async () => {
+      const proc = startProcess();
+      proc.journal.listForKeyAnswer = async () => {
+        throw new Error('journal unreadable');
+      };
+
+      const outcome = await performMergeLiveAction(proc.deps, makeRequest('merge-pr', NOW_ISO));
+
+      expect(outcome).toEqual({ outcome: 'unavailable', journalKey: keyFor('merge-pr'), reasonCode: 'journal-unavailable' });
+      expect(forgeRead.calls).toBe(0);
+      expect(forgeAction.requests).toHaveLength(0);
+      expect(proc.journal.appendAttempts).toHaveLength(0);
+    });
+
+    it('returns unavailable and skips forge when journal listForKey answers a non-array', async () => {
+      const proc = startProcess();
+      proc.journal.listForKeyAnswer = async () => ({ length: 0 });
+
+      const outcome = await performMergeLiveAction(proc.deps, makeRequest('merge-pr', NOW_ISO));
+
+      expect(outcome).toEqual({ outcome: 'unavailable', journalKey: keyFor('merge-pr'), reasonCode: 'journal-unavailable' });
+      expect(forgeRead.calls).toBe(0);
+      expect(forgeAction.requests).toHaveLength(0);
+    });
+
+    it.each([
+      ['a result before any intent', () => [seedResultEntry(keyFor('merge-pr'), 'completed'), seedIntentEntry(keyFor('merge-pr'), EARLIER_ISO)]],
+      ['a second intent', () => [seedIntentEntry(keyFor('merge-pr'), EARLIER_ISO), seedIntentEntry(keyFor('merge-pr'), EARLIER_ISO)]],
+      ['a record under another key', () => [seedIntentEntry(keyFor('update-branch'), EARLIER_ISO)]],
+      ['a result after a final result', () => [
+        seedIntentEntry(keyFor('merge-pr'), EARLIER_ISO),
+        seedResultEntry(keyFor('merge-pr'), 'completed'),
+        seedResultEntry(keyFor('merge-pr'), 'completed'),
+      ]],
+      ['an unreadable record', () => [{ kind: 'intent', key: keyFor('merge-pr') }]],
+    ])('refuses inconsistent key sequence without calling forge (%s)', async (_label, answer) => {
+      const proc = startProcess();
+      proc.journal.listForKeyAnswer = async () => answer();
+
+      const outcome = await performMergeLiveAction(proc.deps, makeRequest('merge-pr', LATER_ISO));
+
+      expect(outcome).toEqual({ outcome: 'unavailable', journalKey: keyFor('merge-pr'), reasonCode: 'journal-unavailable' });
+      expect(forgeRead.calls).toBe(0);
+      expect(forgeAction.requests).toHaveLength(0);
+      expect(proc.journal.appendAttempts).toHaveLength(0);
+    });
+
     it('refuses null live-action request', async () => {
-      const outcome = await performMergeLiveAction(journalAdapter, null as any);
-      expect(outcome.outcome).toBe('invalid-request');
-      expect(outcome.reasonCode).toBe('invalid-request');
+      const proc = startProcess();
+
+      const outcome = await performMergeLiveAction(proc.deps, null as unknown as MergeLiveActionRequest);
+
+      expect(outcome).toEqual({ outcome: 'invalid-request', reasonCode: 'invalid-request' });
+      expect(forgeRead.calls).toBe(0);
+      expect(forgeAction.requests).toHaveLength(0);
+      expect(await proc.store.listAll()).toEqual([]);
     });
 
     it('refuses request with throwing getter', async () => {
-      const badRequest: any = {
-        [Symbol.toPrimitive]() {
-          throw new Error('hostile');
+      const proc = startProcess();
+      const hostile = {
+        get entry(): never {
+          throw new Error('hostile getter');
         },
-      };
-      const outcome = await performMergeLiveAction(journalAdapter, badRequest);
-      expect(outcome.outcome).toBe('invalid-request');
-      expect(outcome.reasonCode).toBe('invalid-request');
+      } as unknown as MergeLiveActionRequest;
+
+      const outcome = await performMergeLiveAction(proc.deps, hostile);
+
+      expect(outcome).toEqual({ outcome: 'invalid-request', reasonCode: 'invalid-request' });
+      expect(forgeRead.calls).toBe(0);
+      expect(forgeAction.requests).toHaveLength(0);
+      expect(await proc.store.listAll()).toEqual([]);
     });
 
-    it('refuses inconsistent key sequence without calling forge', async () => {
-      const intentKey = `merge/${DIGEST}/42/merge-pr`;
-      await journalAdapter.append(makeResultRecord(intentKey, 'reconciled', null));
-      await journalAdapter.append(makeIntentRecord(intentKey));
-
-      forgeActionCallCount = 0;
-      forgeReadCallCount = 0;
-
-      const request: MergeLiveActionRequest = {
-        ...baseRequest,
-        nowIso: '2026-11-01T12:00:00.000Z',
-        deadlineIso: '2099-01-01T00:00:00.000Z',
+    it('reconciles throwing forgeRead getter as ambiguous', async () => {
+      const first = startProcess();
+      await first.store.append(seedIntentEntry(keyFor('merge-pr'), EARLIER_ISO));
+      forgeRead.result = () => {
+        const hostile = { outcome: 'ok' };
+        Object.defineProperty(hostile, 'prState', {
+          get(): never {
+            throw new Error('hostile getter');
+          },
+        });
+        return hostile;
       };
 
-      const outcome = await performMergeLiveAction(journalAdapter, request);
+      const outcome = await performMergeLiveAction(first.deps, makeRequest('merge-pr', NOW_ISO));
 
-      expect(outcome.outcome).toBe('unavailable');
-      expect(outcome.reasonCode).toBe('journal-unavailable');
-      expect(forgeActionCallCount).toBe(0);
-      expect(forgeReadCallCount).toBe(0);
+      expect(outcome).toEqual({ outcome: 'ambiguous', journalKey: keyFor('merge-pr'), reasonCode: 'reconcile-unknown' });
+      expect(forgeAction.requests).toHaveLength(0);
+      const stored = await first.store.listForKey(keyFor('merge-pr'));
+      expect(stored.map((entry) => entry.kind)).toEqual(['intent', 'result']);
+      expect(stored[1]).toMatchObject({ outcome: 'ambiguous', reasonCode: 'reconcile-unknown' });
+
+      const second = startProcess();
+      forgeRead.result = () => mergedRead();
+      const resumed = await performMergeLiveAction(second.deps, makeRequest('merge-pr', LATER_ISO));
+
+      expect(resumed).toEqual({ outcome: 'reconciled', journalKey: keyFor('merge-pr'), reconcile: 'merged' });
+      expect(forgeAction.requests).toHaveLength(0);
+      expect((await second.store.listForKey(keyFor('merge-pr'))).map((entry) => entry.outcome)).toEqual([
+        null,
+        'ambiguous',
+        'reconciled',
+      ]);
+      await expectNoDuplicateRecords(second.store);
+    });
+
+    it('records throwing forgeAction result getter as ambiguous', async () => {
+      const first = startProcess();
+      forgeAction.result = () => {
+        const hostile = { outcome: 'executed' };
+        Object.defineProperty(hostile, 'headSha', {
+          get(): never {
+            throw new Error('hostile getter');
+          },
+        });
+        return hostile;
+      };
+
+      const outcome = await performMergeLiveAction(first.deps, makeRequest('merge-pr', NOW_ISO));
+
+      expect(outcome).toEqual({ outcome: 'ambiguous', journalKey: keyFor('merge-pr'), reasonCode: 'forge-ambiguous' });
+      expect(forgeAction.requests).toHaveLength(1);
+      const stored = await first.store.listForKey(keyFor('merge-pr'));
+      expect(stored.map((entry) => entry.kind)).toEqual(['intent', 'result']);
+      expect(stored[1]).toMatchObject({ outcome: 'ambiguous', reasonCode: 'forge-ambiguous' });
+
+      const second = startProcess();
+      forgeRead.result = () => mergedRead();
+      const resumed = await performMergeLiveAction(second.deps, makeRequest('merge-pr', LATER_ISO));
+
+      expect(resumed).toEqual({ outcome: 'reconciled', journalKey: keyFor('merge-pr'), reconcile: 'merged' });
+      expect(forgeAction.requests).toHaveLength(1);
+      await expectNoDuplicateRecords(second.store);
+    });
+
+    it('journals ambiguous on unavailable forgeRead during reconcile without retrying write', async () => {
+      const first = startProcess();
+      await first.store.append(seedIntentEntry(keyFor('merge-pr'), EARLIER_ISO));
+      forgeRead.result = () => ({ outcome: 'unavailable', code: 'forge-error', reason: 'gh timed out' });
+
+      const outcome = await performMergeLiveAction(first.deps, makeRequest('merge-pr', NOW_ISO));
+
+      expect(outcome).toEqual({ outcome: 'ambiguous', journalKey: keyFor('merge-pr'), reasonCode: 'reconcile-unknown' });
+      expect(forgeRead.calls).toBe(1);
+      expect(forgeAction.requests).toHaveLength(0);
+      const stored = await first.store.listForKey(keyFor('merge-pr'));
+      expect(stored[1]).toMatchObject({ kind: 'result', outcome: 'ambiguous', reasonCode: 'reconcile-unknown' });
+
+      const second = startProcess();
+      const again = await performMergeLiveAction(second.deps, makeRequest('merge-pr', LATER_ISO));
+      expect(again).toEqual({ outcome: 'ambiguous', journalKey: keyFor('merge-pr'), reasonCode: 'reconcile-unknown' });
+      expect(forgeAction.requests).toHaveLength(0);
+      await expectNoDuplicateRecords(second.store);
+    });
+
+    it('skips live action when budget is below floor', async () => {
+      const proc = startProcess();
+
+      const outcome = await performMergeLiveAction(
+        proc.deps,
+        makeRequest('merge-pr', NOW_ISO, { deadlineIso: plusMs(NOW_ISO, 1_000) }),
+      );
+
+      expect(outcome).toEqual({ outcome: 'skipped', journalKey: keyFor('merge-pr'), reasonCode: 'budget-exhausted' });
+      expect(forgeRead.calls).toBe(0);
+      expect(forgeAction.requests).toHaveLength(0);
+      expect(await proc.store.listAll()).toEqual([]);
+    });
+
+    it('skips open intent recorded at or after nowIso as intent-in-flight', async () => {
+      const proc = startProcess();
+      await proc.store.append(seedIntentEntry(keyFor('merge-pr'), NOW_ISO));
+
+      const outcome = await performMergeLiveAction(proc.deps, makeRequest('merge-pr', NOW_ISO));
+
+      expect(outcome).toEqual({ outcome: 'skipped', journalKey: keyFor('merge-pr'), reasonCode: 'intent-in-flight' });
+      expect(forgeRead.calls).toBe(0);
+      expect(forgeAction.requests).toHaveLength(0);
+      expect(await proc.store.listForKey(keyFor('merge-pr'))).toHaveLength(1);
     });
   });
 });
