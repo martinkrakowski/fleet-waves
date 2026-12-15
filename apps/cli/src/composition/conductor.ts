@@ -143,26 +143,43 @@ export interface ComposeConductorInput {
 
 /**
  * The grace-reap settings from the operator host's environment: `FLEET_GC_GRACE_HOURS` (a positive number;
- * a missing value is 72, an invalid one turns the rule off) and `FLEET_GC_BUNDLE_DIR` (an absolute directory;
+ * unset is 72; set but empty or invalid turns the rule off) and `FLEET_GC_BUNDLE_DIR` (an absolute directory;
  * absent means `<pool root>/../worktree-bundles`). Never read from the runner environment.
  */
-export function resolveGraceReapConfig(env: Record<string, string | undefined>): GraceReapConfig | undefined {
+/** The extra cleanup roots the installation policy lists; the bundle directory may never touch them. */
+function extraRootPaths(installation: FleetInstallation | undefined): readonly string[] {
+  try {
+    const roots = installation?.policy?.conductor?.reaper?.worktrees?.extraRoots ?? [];
+    return roots.map((root) => root.path).filter((entry) => typeof entry === 'string');
+  } catch {
+    return [];
+  }
+}
+
+export function resolveGraceReapConfig(
+  env: Record<string, string | undefined>,
+  installation?: FleetInstallation,
+): GraceReapConfig | undefined {
   const rawHours = env.FLEET_GC_GRACE_HOURS?.trim();
   let graceMs: number | undefined;
-  if (rawHours !== undefined && rawHours !== '') {
-    const hours = Number(rawHours);
+  // Only a truly unset variable takes the default: a set but empty or blank value is invalid and disables the rule.
+  if (env.FLEET_GC_GRACE_HOURS !== undefined) {
+    const hours = rawHours === '' ? Number.NaN : Number(rawHours);
     if (!Number.isFinite(hours) || hours <= 0 || hours > 24 * 365) {
       return undefined;
     }
     graceMs = Math.round(hours * 3_600_000);
   }
   const rawDir = env.FLEET_GC_BUNDLE_DIR?.trim();
-  if (rawDir !== undefined && rawDir !== '' && !/^\/[^\0]*$/.test(rawDir)) {
+  // A set but empty or relative directory is invalid too: the rule is off, never a guessed directory.
+  if (env.FLEET_GC_BUNDLE_DIR !== undefined && (rawDir === undefined || !/^\/[^\0]*$/.test(rawDir))) {
     return undefined;
   }
+  const protectedRoots = extraRootPaths(installation);
   return {
     ...(graceMs !== undefined ? { graceMs } : {}),
-    ...(rawDir !== undefined && rawDir !== '' ? { bundleDir: rawDir } : {}),
+    ...(rawDir !== undefined ? { bundleDir: rawDir } : {}),
+    ...(protectedRoots.length > 0 ? { protectedRoots } : {}),
   };
 }
 

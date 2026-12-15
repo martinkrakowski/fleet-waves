@@ -3038,8 +3038,37 @@ describe('the grace-period reap of a clean, terminal, never-published run', () =
     expect(open.bundleCalls).toEqual([]);
     const down = build({ forgeRead: { listOpenPullRequestHeads: async () => ({ outcome: 'unavailable', reason: 'x' }) } });
     expect((await reap(down.h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'unknown:forge-read' }]);
+    const unparseable = build({ profiles: [{ ...makeProfile(), repository: 'nonsense' }] });
+    expect((await reap(unparseable.h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'unknown:forge-repository' }]);
+    expect(unparseable.bundleCalls).toEqual([]);
     const none = build({ forgeRead: undefined });
     expect((await reap(none.h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'not-configured' }]);
+  });
+
+  it('reads open pull requests of the run own repository, never the adapter default, one call per repository', async () => {
+    const seen: unknown[] = [];
+    const forgeRead = {
+      listOpenPullRequestHeads: async (request: { repository?: { owner: string; repo: string } }) => {
+        seen.push(request.repository);
+        return {
+          outcome: 'listed',
+          pullRequests: request.repository?.repo === 'repo-b' ? [{ number: 7, headRef: `fleet/${RUN_1}`, baseRef: 'main' }] : [],
+        };
+      },
+    };
+    const profileFor = (repo: string) => ({ ...makeProfile(), repository: `https://github.com/acme/${repo}.git` });
+    const a = build({ forgeRead, profiles: [profileFor('repo-a')] });
+    expect((await reap(a.h, { dryRun: false, nowIso: at(73) })).removed.map((e) => e.runId)).toEqual([RUN_1]);
+    const b = build({ forgeRead, profiles: [profileFor('repo-b')] });
+    expect((await reap(b.h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'open-pull-request' }]);
+    expect(seen).toEqual([{ owner: 'acme', repo: 'repo-a' }, { owner: 'acme', repo: 'repo-b' }]);
+  });
+
+  it('refuses a bundle directory the adapter judges unsafe, with a fixed reason', async () => {
+    const { h } = build();
+    (h.workspace as unknown as Record<string, unknown>)['bundleWorktreeHead'] = async () => ({ outcome: 'refused', reason: 'bundle-dir-unsafe' });
+    expect((await reap(h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'bundle-dir-unsafe' }]);
+    expect(h.removeCalls()).toHaveLength(0);
   });
 
   it('is off without the graceReap setting', async () => {

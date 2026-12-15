@@ -446,13 +446,19 @@ export interface BundleWorktreeHeadRequest {
   readonly bundleDir: string;
   /** False: only check the request; write nothing. */
   readonly write: boolean;
+  /**
+   * Absolute directories the bundle directory must not equal, lie inside or contain, once every symlink
+   * is resolved: the clone, its worktree root, the pool root and any extra cleanup root. The clone's
+   * registered worktrees are added by the adapter.
+   */
+  readonly protectedRoots: readonly string[];
   readonly recordedHost?: AttemptRunnerRecord | null;
 }
 
 export type BundleWorktreeHeadResult =
   /** The bundle exists at `path`, passed `git bundle verify` and lists the head. */
   | { readonly outcome: 'bundled'; readonly path: string }
-  | { readonly outcome: 'refused'; readonly reason: 'invalid-request' | 'head-mismatch' }
+  | { readonly outcome: 'refused'; readonly reason: 'invalid-request' | 'head-mismatch' | 'bundle-dir-unsafe' }
   /** The executor did not answer, or a command or the verification failed: nothing may be assumed saved. */
   | { readonly outcome: 'unknown'; readonly reason: string };
 

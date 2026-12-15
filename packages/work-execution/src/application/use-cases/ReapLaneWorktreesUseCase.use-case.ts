@@ -121,6 +121,8 @@ export interface GraceReapConfig {
   readonly graceMs?: number;
   /** Absolute directory the bundles are written to; default `<dirname(clone)>/../worktree-bundles`. */
   readonly bundleDir?: string;
+  /** Extra absolute directories (the policy's extra cleanup roots) the bundle directory may never equal, lie inside or contain. */
+  readonly protectedRoots?: readonly string[];
 }
 
 /** The default grace since a run became terminal (72 hours). */
@@ -813,7 +815,14 @@ function readProfileClone(rawProfile: unknown, hostName: string): ProfileCloneRe
     ) {
       return { kind: 'malformed' };
     }
-    return { kind: 'clone', clone: { path: cloneSnap['path'], worktreeRoot: cloneSnap['worktreeRoot'] } };
+    return {
+      kind: 'clone',
+      clone: {
+        path: cloneSnap['path'],
+        worktreeRoot: cloneSnap['worktreeRoot'],
+        forgeRepository: parseForgeRepository(profileSnap['repository']),
+      },
+    };
   } catch {
     return { kind: 'malformed' };
   }
@@ -908,7 +917,21 @@ function validateReapRequest(input: unknown): ReapRequestValidation {
 }
 
 /** A project-profile clone: the clone root and the worktree root it manages. */
-type CloneRecord = { readonly path: string; readonly worktreeRoot: string };
+type CloneRecord = {
+  readonly path: string;
+  readonly worktreeRoot: string;
+  /** The forge repository the profile names (owner and name), or null when it cannot be told. */
+  readonly forgeRepository: { readonly owner: string; readonly repo: string } | null;
+};
+
+/** The `owner/repo` of a profile's repository string (an https or ssh remote, or `owner/repo`); null when it is not one. */
+function parseForgeRepository(raw: unknown): { readonly owner: string; readonly repo: string } | null {
+  if (typeof raw !== 'string' || raw.length > 512) {
+    return null;
+  }
+  const match = /(?:^|[/:])([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9][A-Za-z0-9._-]*?)(?:\.git)?\/?$/.exec(raw.trim());
+  return match === null ? null : { owner: match[1]!, repo: match[2]! };
+}
 
 /** One run's eligibility decision; a candidate carries what removal needs. */
 type RunCandidateEvaluation =
@@ -1834,6 +1857,7 @@ async function graceReapStep(
   if (sinceMs === null || !Number.isFinite(Date.parse(nowIso)) || Date.parse(nowIso) - sinceMs < graceMs) {
     return refuse('unpublished-work-recent');
   }
+  const forgeRepository = clone.forgeRepository;
   const forgeRead: unknown = deps.forgeRead;
   if (
     typeof forgeRead !== 'object' ||
@@ -1843,10 +1867,14 @@ async function graceReapStep(
   ) {
     return refuse('not-configured');
   }
+  if (forgeRepository === null) {
+    // The run's own repository cannot be told: never fall back to the adapter's default repository.
+    return refuse('unknown:forge-repository');
+  }
   let rawPrs: unknown;
   try {
     rawPrs = await withBudget(
-      (forgeRead as Pick<ForgeReadPort, 'listOpenPullRequestHeads'>).listOpenPullRequestHeads!({ timeoutMs: budget }),
+      (forgeRead as Pick<ForgeReadPort, 'listOpenPullRequestHeads'>).listOpenPullRequestHeads!({ repository: forgeRepository, timeoutMs: budget }),
       budget,
     );
   } catch {
@@ -1872,6 +1900,7 @@ async function graceReapStep(
         runId: run.runId,
         head: ready.head,
         bundleDir,
+        protectedRoots: [clone.path, clone.worktreeRoot, poolRootOf(clone.path), ...(config.protectedRoots ?? [])],
         // A dry run only asks whether the request is well-formed.
         write: !dryRun,
         recordedHost,
@@ -1884,9 +1913,18 @@ async function graceReapStep(
   const answer = snapshotPlainDataRecord(rawBundle);
   const path = answer?.['path'];
   if (answer?.['outcome'] !== 'bundled' || typeof path !== 'string' || !isSafeAbsolutePath(path)) {
-    return refuse(answer?.['outcome'] === 'refused' ? 'bundle-refused' : 'bundle-failed');
+    if (answer?.['outcome'] === 'refused') {
+      return refuse(answer['reason'] === 'bundle-dir-unsafe' ? 'bundle-dir-unsafe' : 'bundle-refused');
+    }
+    return refuse('bundle-failed');
   }
   return `; bundled ${path}`;
+}
+
+/** The directory holding the clone. */
+function poolRootOf(clonePath: string): string {
+  const trimmed = clonePath.replace(/\/+$/, '');
+  return trimmed.slice(0, Math.max(trimmed.lastIndexOf('/'), 1));
 }
 
 /** `<pool root>/../worktree-bundles`, the pool root being the directory holding the clone. */

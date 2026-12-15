@@ -1237,6 +1237,21 @@ export async function writeAndVerifyPatch(
  * A bounded, typed absolute path: a string of at most 4096 characters that is
  * absolute and normalised. Anything else is not a path.
  */
+/** The protected roots of a bundle request: a bounded list of absolute paths, or null. */
+function readBundleProtectedRoots(raw: unknown): readonly string[] | null {
+  if (!Array.isArray(raw) || raw.length > 256) {
+    return null;
+  }
+  const roots: string[] = [];
+  for (const item of raw as unknown[]) {
+    if (typeof item !== 'string' || !isBoundedAbsolutePath(item)) {
+      return null;
+    }
+    roots.push(item);
+  }
+  return roots;
+}
+
 function isBoundedAbsolutePath(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 4096 && isAbsoluteNormalisedPath(value);
 }
@@ -3377,6 +3392,58 @@ export class WorkspaceAdapter implements WorkspacePort {
   }
 
   /**
+   * Whether the bundle directory, resolved through every symlink (its deepest existing ancestor
+   * plus the rest), equals, lies inside or contains the clone, a protected root or a registered
+   * worktree of the clone.
+   */
+  private async bundleDirUnsafe(
+    executor: CommandExecutorPort,
+    repositoryRoot: string,
+    bundleDir: string,
+    protectedRoots: readonly string[],
+  ): Promise<'safe' | 'unsafe' | 'unknown'> {
+    const physicalOf = async (target: string): Promise<string | null> => {
+      let existing = target.replace(/\/+$/, '') || '/';
+      let rest = '';
+      for (let i = 0; i < 64; i += 1) {
+        const resolved = await resolvePhysicalPath(executor, existing, PROBE_TIMEOUT_MS);
+        if (resolved !== null) {
+          return rest === '' ? resolved : `${resolved === '/' ? '' : resolved}${rest}`;
+        }
+        if (existing === '/') {
+          return null;
+        }
+        const cut = existing.lastIndexOf('/');
+        rest = `${existing.slice(cut)}${rest}`;
+        existing = cut <= 0 ? '/' : existing.slice(0, cut);
+      }
+      return null;
+    };
+    const dir = await physicalOf(bundleDir);
+    if (dir === null) {
+      return 'unknown';
+    }
+    const listed = await runRemovalGitRead(executor, repositoryRoot, ['worktree', 'list', '--porcelain']);
+    if (listed.exitCode !== 0 || listed.error !== undefined) {
+      return 'unknown';
+    }
+    const registered = listed.stdout
+      .split('\n')
+      .filter((line) => line.startsWith('worktree '))
+      .map((line) => line.slice('worktree '.length).trim())
+      .filter((entry) => entry.startsWith('/'));
+    for (const root of [repositoryRoot, ...protectedRoots, ...registered]) {
+      const physical = (await resolvePhysicalPath(executor, root, PROBE_TIMEOUT_MS)) ?? root.replace(/\/+$/, '');
+      const rootPath = physical === '' ? '/' : physical;
+      const prefix = rootPath === '/' ? '/' : `${rootPath}/`;
+      if (dir === rootPath || dir.startsWith(prefix) || rootPath.startsWith(dir === '/' ? '/' : `${dir}/`)) {
+        return 'unsafe';
+      }
+    }
+    return 'safe';
+  }
+
+  /**
    * Save `fleet/<runId>` as a git bundle under `bundleDir`: create it under a
    * temporary name, verify it and check it lists exactly `head`, then move it
    * into place without clobbering. An existing file at the final name is
@@ -3394,8 +3461,10 @@ export class WorkspaceAdapter implements WorkspacePort {
     const head = snap?.['head'];
     const bundleDir = snap?.['bundleDir'];
     const write = snap?.['write'];
+    const protectedRoots = snap === null ? null : readBundleProtectedRoots(snap['protectedRoots']);
     if (
       snap === null ||
+      protectedRoots === null ||
       !isBoundedAbsolutePath(repositoryRoot) ||
       !isBoundedAbsolutePath(bundleDir) ||
       bundleDir.split('/').includes('..') ||
@@ -3424,6 +3493,14 @@ export class WorkspaceAdapter implements WorkspacePort {
     if (tip.exitCode !== 0 || tip.stdout.trim() !== head) {
       return { outcome: 'refused', reason: 'head-mismatch' };
     }
+    // The directory is judged by its physical path: a symlink alias into the clone or a worktree root is refused.
+    const unsafe = await this.bundleDirUnsafe(executor, repositoryRoot, bundleDir, protectedRoots);
+    if (unsafe === 'unknown') {
+      return { outcome: 'unknown', reason: 'the bundle directory could not be resolved' };
+    }
+    if (unsafe === 'unsafe') {
+      return { outcome: 'refused', reason: 'bundle-dir-unsafe' };
+    }
     const finalPath = `${bundleDir.replace(/\/+$/, '')}/${runId}.${head.slice(0, 12)}.bundle`;
     if (!write) {
       return { outcome: 'bundled', path: finalPath };
@@ -3449,6 +3526,13 @@ export class WorkspaceAdapter implements WorkspacePort {
     const made = await executor.run(['mkdir', '-p', bundleDir], { timeoutMs: PROBE_TIMEOUT_MS });
     if (made.exitCode !== 0 || made.error !== undefined) {
       return { outcome: 'unknown', reason: 'the bundle directory could not be made' };
+    }
+    // Judged again now that it exists, so a link made in between cannot slip past.
+    const unsafeNow = await this.bundleDirUnsafe(executor, repositoryRoot, bundleDir, protectedRoots);
+    if (unsafeNow !== 'safe') {
+      return unsafeNow === 'unsafe'
+        ? { outcome: 'refused', reason: 'bundle-dir-unsafe' }
+        : { outcome: 'unknown', reason: 'the bundle directory could not be resolved' };
     }
     const tmpPath = `${finalPath}.tmp`;
     await executor.run(['rm', '-f', tmpPath], { timeoutMs: PROBE_TIMEOUT_MS });

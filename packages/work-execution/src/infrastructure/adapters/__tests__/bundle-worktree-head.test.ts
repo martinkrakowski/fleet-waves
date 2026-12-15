@@ -41,9 +41,14 @@ async function repo() {
   const head = await git(['rev-parse', 'HEAD']);
   const bundleDir = path.join(root, 'worktree-bundles');
   const adapter = new WorkspaceAdapter({ executorForRecordedHost: () => ({ ok: true, executor: new LocalExecutor() }) });
-  const bundle = (write: boolean, h = head) =>
-    adapter.bundleWorktreeHead({ repositoryRoot: clone, runId: RUN, head: h, bundleDir, write, recordedHost: HOST });
-  return { clone, git, head, bundleDir, bundle };
+  const worktreeRoot = path.join(root, 'worktrees');
+  await fs.mkdir(worktreeRoot);
+  const bundleAt = (dir: string, write = true, h = head) =>
+    adapter.bundleWorktreeHead({
+      repositoryRoot: clone, runId: RUN, head: h, bundleDir: dir, write, protectedRoots: [clone, worktreeRoot, root + '/pool'], recordedHost: HOST,
+    });
+  const bundle = (write: boolean, h = head) => bundleAt(bundleDir, write, h);
+  return { root, clone, git, head, bundleDir, bundle, bundleAt, worktreeRoot };
 }
 
 describe('bundleWorktreeHead against real git', () => {
@@ -65,10 +70,29 @@ describe('bundleWorktreeHead against real git', () => {
   it('refuses a head that is not the branch tip, and an unsafe request', async () => {
     const r = await repo();
     expect(await r.bundle(true, 'b'.repeat(40))).toEqual({ outcome: 'refused', reason: 'head-mismatch' });
-    const bad = await new WorkspaceAdapter({ executorForRecordedHost: () => ({ ok: true, executor: new LocalExecutor() }) }).bundleWorktreeHead({
-      repositoryRoot: r.clone, runId: RUN, head: r.head, bundleDir: path.join(r.clone, 'inside'), write: true, recordedHost: HOST,
-    });
-    expect(bad).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(await r.bundleAt(path.join(r.clone, 'inside'))).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+  });
+
+  it('refuses a directory that equals, lies inside or contains the clone, a worktree root or a registered worktree, also through a symlink alias', async () => {
+    const r = await repo();
+    const unsafe = { outcome: 'refused', reason: 'bundle-dir-unsafe' };
+    const link = path.join(r.root, 'alias');
+    await fs.symlink(r.worktreeRoot, link);
+    expect(await r.bundleAt(link)).toEqual(unsafe);
+    expect(await r.bundleAt(path.join(link, 'deeper', 'still'))).toEqual(unsafe);
+    expect(await r.bundleAt(r.worktreeRoot, false)).toEqual(unsafe);
+    const cloneLink = path.join(r.root, 'clone-alias');
+    await fs.symlink(r.clone, cloneLink);
+    expect(await r.bundleAt(path.join(cloneLink, 'x'), false)).toEqual(unsafe);
+    expect(await r.bundleAt(r.root, false)).toEqual(unsafe);
+    const linked = path.join(r.root, 'registered');
+    await r.git(['worktree', 'add', '-q', '-b', 'other', linked]);
+    const registeredAlias = path.join(r.root, 'registered-alias');
+    await fs.symlink(linked, registeredAlias);
+    expect(await r.bundleAt(path.join(registeredAlias, 'b'))).toEqual(unsafe);
+    await expect(fs.stat(path.join(r.worktreeRoot, 'deeper'))).rejects.toThrow();
+    // A directory beside, not inside, all of them is accepted, and made on demand.
+    expect((await r.bundleAt(path.join(r.root, 'elsewhere', 'bundles'))).outcome).toBe('bundled');
   });
 
   it('answers unknown, never bundled, when an existing file at the final name does not verify', async () => {

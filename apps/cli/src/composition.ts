@@ -1780,7 +1780,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
 
   const { conductor } = composeConductor({
     stateDir,
-    graceReap: resolveGraceReapConfig(options?.env ?? process.env),
+    graceReap: resolveGraceReapConfig(options?.env ?? process.env, options?.installation),
     laneRunRepository,
     laneRunJournal,
     evidence,
