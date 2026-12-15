@@ -296,7 +296,6 @@ describe('FANOUT-6: workspace fan-out cleanup', () => {
         makeRequest({ worktreePath: `${CLONE}/wt` }),
         makeRequest({ clonePath: `/${'a'.repeat(4097)}` }),
         makeRequest({ expectedBranch: `fleet/${RUN_ID}-c3` }),
-        makeRequest({ recordedHost: { ...RECORDED_HOST, hostName: undefined } as unknown as AttemptRunnerRecord }),
       ];
       for (const request of hostileRequests) {
         const result = await hostileAdapter.removeFanOutCandidateWorktree(request as RemoveFanOutCandidateWorktreeRequest);
@@ -312,6 +311,55 @@ describe('FANOUT-6: workspace fan-out cleanup', () => {
       );
       expect(unnamedResult.outcome).toBe('unknown');
       expect(unnamed.calls.length).toBe(0);
+
+      const missingName = fakeExecutor();
+      const missingNameAdapter = new WorkspaceAdapter({
+        executorForRecordedHost: executorForRecordedHost(missingName.executor),
+      });
+      const unnamedHost: Record<string, unknown> = { ...RECORDED_HOST };
+      delete unnamedHost['hostName'];
+      const missingNameResult = await missingNameAdapter.removeFanOutCandidateWorktree(
+        makeRequest({ recordedHost: unnamedHost as unknown as AttemptRunnerRecord }),
+      );
+      expect(missingNameResult.outcome).toBe('unknown');
+      expect(missingName.calls.length).toBe(0);
+    });
+
+    it('answers unknown on an inconclusive probe or a rejected removal command', async () => {
+      const inconclusive = fakeExecutor({
+        ...TRUSTED_CONFIG,
+        'worktree list --porcelain': { stdout: listWithoutWorktree() },
+        'test -e': { exitCode: 1, error: 'probe failed' },
+      });
+      const inconclusiveAdapter = new WorkspaceAdapter({
+        executorForRecordedHost: executorForRecordedHost(inconclusive.executor),
+      });
+      expect(await inconclusiveAdapter.removeFanOutCandidateWorktree(makeRequest())).toEqual({
+        outcome: 'unknown',
+        reason: 'path-check-unreadable',
+      });
+
+      let removeAttempted = false;
+      const rejecting: CommandExecutorPort = {
+        run: async (argv: readonly string[]): Promise<CommandRunResult> => {
+          if (argv.join(' ').includes('worktree remove --force')) {
+            removeAttempted = true;
+            throw new Error('executor aborted');
+          }
+          const canned = fakeExecutor({
+            ...TRUSTED_CONFIG,
+            'worktree list --porcelain': { stdout: worktreeList() },
+            'pwd -P': physicalPaths(PHYSICAL),
+          });
+          return canned.executor.run(argv);
+        },
+      };
+      const rejectingAdapter = new WorkspaceAdapter({ executorForRecordedHost: executorForRecordedHost(rejecting) });
+      expect(await rejectingAdapter.removeFanOutCandidateWorktree(makeRequest())).toEqual({
+        outcome: 'unknown',
+        reason: 'remove-command-failed',
+      });
+      expect(removeAttempted).toBe(true);
     });
   });
 

@@ -742,6 +742,14 @@ async function runRemovalGitRead(
   }
 }
 
+async function runFanOutGit(executor: CommandExecutorPort, argv: readonly string[]): Promise<CommandRunResult> {
+  try {
+    return await executor.run(argv, { timeoutMs: GIT_TIMEOUT_MS });
+  } catch {
+    return { signal: null, stdout: '', stderr: '', exitCode: null, error: 'executor-threw' };
+  }
+}
+
 /**
  * C2': the executor the activity and size reads run through: every `git -C`
  * argv is rewritten onto the hardened read prefix, and every other subprocess
@@ -1804,7 +1812,7 @@ export class WorkspaceAdapter implements WorkspacePort {
     const result = await executor.run(['test', '-e', targetPath], {
       timeoutMs: PROBE_TIMEOUT_MS,
     });
-    if (result.exitCode !== 0 && result.exitCode !== 1) {
+    if (result.error !== undefined || (result.exitCode !== 0 && result.exitCode !== 1)) {
       throw new Error(
         `Unable to probe ${targetPath}: exit ${String(result.exitCode)}` +
           (result.error !== undefined ? `: ${result.error}` : ''),
@@ -3035,9 +3043,9 @@ export class WorkspaceAdapter implements WorkspacePort {
     }
 
     // 8. Remove the worktree with --force (never rm, never a branch delete).
-    const removeRun = await executor.run(
+    const removeRun = await runFanOutGit(
+      executor,
       pinnedLocalGitArgv(clonePath, ['worktree', 'remove', '--force', worktreePath]),
-      { timeoutMs: GIT_TIMEOUT_MS },
     );
     if (removeRun.exitCode === null || removeRun.error !== undefined) {
       return { outcome: 'unknown', reason: 'remove-command-failed' };
@@ -3138,9 +3146,9 @@ export class WorkspaceAdapter implements WorkspacePort {
     }
 
     // 3. Probe rev-parse --verify --quiet refs/heads/<branch>: exit 1 returns already-deleted.
-    const probeRun = await executor.run(
+    const probeRun = await runFanOutGit(
+      executor,
       pinnedLocalGitArgv(clonePath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]),
-      { timeoutMs: GIT_TIMEOUT_MS },
     );
     if (probeRun.exitCode === null || probeRun.error !== undefined) {
       return { outcome: 'unknown', reason: 'rev-parse-failed' };
@@ -3172,10 +3180,7 @@ export class WorkspaceAdapter implements WorkspacePort {
     }
 
     // 5. Delete the branch with `git branch -D -- <branch>`.
-    const deleteRun = await executor.run(
-      pinnedLocalGitArgv(clonePath, ['branch', '-D', '--', branch]),
-      { timeoutMs: GIT_TIMEOUT_MS },
-    );
+    const deleteRun = await runFanOutGit(executor, pinnedLocalGitArgv(clonePath, ['branch', '-D', '--', branch]));
     if (deleteRun.exitCode === null || deleteRun.error !== undefined) {
       return { outcome: 'unknown', reason: 'branch-delete-failed' };
     }
@@ -3184,9 +3189,9 @@ export class WorkspaceAdapter implements WorkspacePort {
     }
 
     // 6. Re-probe rev-parse expecting exit 1 (branch should be gone).
-    const reProbeRun = await executor.run(
+    const reProbeRun = await runFanOutGit(
+      executor,
       pinnedLocalGitArgv(clonePath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]),
-      { timeoutMs: GIT_TIMEOUT_MS },
     );
     if (reProbeRun.exitCode === null || reProbeRun.error !== undefined) {
       return { outcome: 'unknown', reason: 're-probe-failed' };
