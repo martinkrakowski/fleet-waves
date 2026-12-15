@@ -817,38 +817,64 @@ describe('StartLaneRunUseCase', () => {
     expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
   });
 
-  it('CB2b test 1: a held reservation on a host that does not serve the project is released and refused no-project-host', async () => {
-    const harness = makeHarness();
-    await harness.executionJournal.saveCapacityReservation({
+  const saveStaleHeldReservation = (harness: ReturnType<typeof makeHarness>) =>
+    harness.executionJournal.saveCapacityReservation({
       id: 'res-example-pre-upgrade',
       attemptId: ATTEMPT_ID,
-      hostId: HOST_NAME,
+      hostId: 'host-drained',
       slotIndex: 0,
       held: true,
       seatTool: 'opencode',
-      hostName: HOST_NAME,
+      hostName: 'host-drained',
       hostKind: 'opencode',
       transport: 'local',
       sshAlias: null,
-      port: 41001,
-      worktreePath: WORKTREE_PATH,
+      port: 41009,
+      worktreePath: '/tmp/fleet-example/drained/worktree',
       reservedAtIso: NOW,
       releasedAtIso: null,
     });
+
+  it('CB33 test 1: a held reservation on a host drained from the project is released and re-reserved on an eligible host', async () => {
+    const harness = makeHarness();
+    await saveStaleHeldReservation(harness);
     harness.setHostServesAnswer({ serves: false, detail: 'no lane-runner host serves project' });
+    const result = await harness.useCase.startLaneRun(requestFixture());
+    expect(result).toMatchObject({ outcome: 'started', hostName: HOST_NAME });
+    expect(harness.hostServesCalls[0]).toMatchObject({
+      hostName: 'host-drained',
+      project: { projectId: 'project-example-1', platform: false, cloneHosts: [HOST_NAME] },
+    });
+    expect(harness.capacityCalls).toHaveLength(1);
+    expect(harness.worktreeCalls[0]).toMatchObject({ worktreePath: WORKTREE_PATH });
+    const active = await harness.executionJournal.listActiveReservations();
+    expect(active.filter((reservation) => reservation.attemptId === ATTEMPT_ID).map((reservation) => reservation.hostName)).toEqual([HOST_NAME]);
+  });
+
+  it('CB33 test 2: a held reservation on a drained host with no eligible host is released and refused no-project-host', async () => {
+    const harness = makeHarness();
+    await saveStaleHeldReservation(harness);
+    harness.setHostServesAnswer({ serves: false, detail: 'no lane-runner host serves project' });
+    harness.setCapacityAnswer({ outcome: 'refused', reason: 'no-project-host', detail: 'no lane-runner host serves project' });
     const result = await harness.useCase.startLaneRun(requestFixture());
     expect(result).toEqual({
       outcome: 'refused',
       reason: 'no-project-host',
       detail: 'no lane-runner host serves project',
     });
-    expect(harness.hostServesCalls[0]).toMatchObject({
-      hostName: HOST_NAME,
-      project: { projectId: 'project-example-1', platform: false, cloneHosts: [HOST_NAME] },
-    });
-    expect(harness.capacityCalls).toHaveLength(0);
+    expect(harness.capacityCalls).toHaveLength(1);
     expect(harness.worktreeCalls).toHaveLength(0);
     expect(harness.briefCalls).toHaveLength(0);
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
+  });
+
+  it('CB33 test 3: a re-reserve with no free capacity on the eligible hosts waits no-capacity with nothing held', async () => {
+    const harness = makeHarness();
+    await saveStaleHeldReservation(harness);
+    harness.setHostServesAnswer({ serves: false, detail: 'no lane-runner host serves project' });
+    harness.setCapacityAnswer({ outcome: 'no-capacity' });
+    const result = await harness.useCase.startLaneRun(requestFixture());
+    expect(result).toMatchObject({ outcome: 'no-capacity' });
     expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
   });
 

@@ -705,13 +705,18 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     let port: number | null;
     if (held !== null && held.hostName != null && held.worktreePath != null && held.hostKind != null) {
       // CB2b: a reservation held from an earlier try (or made before the host
-      // rule existed) is reused only on a host that serves the run's project;
-      // otherwise it is released and the start refused, never run elsewhere.
+      // rule existed) is reused only on a host that serves the run's project.
+      // CB33: a stale one (its host drained from the project, or no longer
+      // eligible) is released and the attempt is reserved afresh below on any
+      // eligible host under the same capacity rules; only when no host is
+      // eligible does the reserve itself refuse `no-project-host`.
       const heldServes = deps.capacity.hostServesProject(held.hostName, projectScope);
       if (!heldServes.serves) {
         await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
-        return { outcome: 'refused', reason: 'no-project-host', detail: heldServes.detail };
+        held = null;
       }
+    }
+    if (held !== null && held.hostName != null && held.worktreePath != null && held.hostKind != null) {
       hostName = held.hostName;
       hostKind = held.hostKind;
       worktreePath = held.worktreePath;
