@@ -36,6 +36,7 @@ import type { EvidenceResultValue } from '../../domain/value-objects/EvidenceRes
 import type { ReviewFindingRecord, ReviewKind, ReviewUnknownReason } from '../../domain/evidence-records.js';
 import { containsReviewSecretShape } from '../../domain/review-answer-schema.js';
 import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
+import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
 import type { RunIndependentReviewRequest } from '../../application/ports/out/IndependentReviewPort.out-port.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
 import {
@@ -665,6 +666,7 @@ function buildPrompt(
   diff: string,
   nonce: string,
   kindPlan: ApiKindPlan | undefined,
+  fixDiff: string | null = null,
 ): string {
   const sections: string[] = [wrapUntrusted({ label: 'diff', text: diff, nonce })];
   if (request.briefText !== undefined && request.briefText.trim() !== '') {
@@ -679,6 +681,9 @@ function buildPrompt(
   }
   if (request.diffSummary !== undefined && request.diffSummary.trim() !== '') {
     sections.push(`Scope: ${request.diffSummary.trim()}`);
+  }
+  if (request.reReview !== undefined && request.kind === 'code-review') {
+    sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
   }
   return sections.join('\n\n');
 }
@@ -763,6 +768,14 @@ export function createApiReviewTransport(
       return createHash('sha256').update('fleet-review-nonce:').update(headSha).digest('hex').slice(0, 32);
     });
     const nonce = makeNonce(request.candidateHeadSha);
+    let fixDiff: string | null = null;
+    if (request.reReview !== undefined && request.kind === 'code-review') {
+      try {
+        fixDiff = boundedFixDiff(await options.location.readDiff(request.reReview.fixBaseSha, request.candidateHeadSha));
+      } catch {
+        fixDiff = null;
+      }
+    }
     const timeoutMs = options.timeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS;
     let answer: ApiReviewGenerateResult;
     const startedMs = Date.now();
@@ -777,7 +790,7 @@ export function createApiReviewTransport(
     try {
       answer = await options.generate({
         system: kindPlan === undefined ? SYSTEM_PROMPT : KIND_SYSTEM_PROMPT,
-        prompt: buildPrompt(request, diff, nonce, kindPlan),
+        prompt: buildPrompt(request, diff, nonce, kindPlan, fixDiff),
         abortSignal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {

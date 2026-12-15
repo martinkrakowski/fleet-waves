@@ -1035,6 +1035,11 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         if (step.outcome === 'acted' && step.detail === 'out-of-scope-findings') {
           attention.push({ runId: record.runId, kind: 'out-of-scope-findings' });
         }
+        // Owner decision 2026-12-15: a re-review that passed with follow-ups
+        // reports them for the owner; severity is kept on the receipt.
+        if (step.outcome === 'acted' && step.detail === 'follow-up-findings') {
+          attention.push({ runId: record.runId, kind: 'follow-up-findings' });
+        }
         if (step.outcome === 'waiting' && step.reason === 'session-stagger') {
           // The start gate denied this run's session start: sleep until the run's
           // reserved turn plus one millisecond, so a timer that fires a millisecond
