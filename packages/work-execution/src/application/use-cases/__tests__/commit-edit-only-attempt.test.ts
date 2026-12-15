@@ -371,29 +371,92 @@ describe('CommitEditOnlyAttemptUseCase', () => {
       expect(lane.commits[0]!.expectedHead).toBe(HEAD);
     });
 
-    it('uses the head of an earlier attempt in the same run when present', async () => {
-      const lane = fixLane();
-      lane.repo.attempts.set('attempt-0', {
-        ...endedAttempt({ id: 'attempt-0', createdAtIso: '2026-10-15T07:00:00.000Z' }),
+    const headless = (id: string, priorAttemptId: string | null, extra: Partial<AttemptRecord> = {}): AttemptRecord => ({
+      ...endedAttempt({ id, priorAttemptId }),
+      state: 'collected',
+      artifacts: null,
+      ...extra,
+    });
+    const withHead = (id: string, priorAttemptId: string | null): AttemptRecord =>
+      headless(id, priorAttemptId, {
         artifacts: { headCommit: EARLIER_HEAD, commitsSinceBase: [], collectedArtifactPaths: [], notes: 'present' },
       });
+
+    it('uses the nearest recorded head along the prior chain (a hop past a headless prior)', async () => {
+      const lane = fixLane();
+      lane.repo.attempts.set('attempt-1', headless('attempt-1', 'attempt-0'));
+      lane.repo.attempts.set('attempt-0', withHead('attempt-0', null));
       const result = await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-2' });
       expect(result.outcome).toBe('committed');
       expect(lane.commits[0]!.expectedHead).toBe(EARLIER_HEAD);
     });
 
-    it('parks with no-base-head when there is no earlier head and no base commit', async () => {
+    it('ignores a same-work-order sibling that is not on the prior chain', async () => {
+      const lane = fixLane();
+      lane.repo.attempts.set('attempt-0', withHead('attempt-0', null));
+      const result = await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-2' });
+      expect(result.outcome).toBe('committed');
+      expect(lane.commits[0]!.expectedHead).toBe(HEAD);
+    });
+
+    it('parks with no-base-head when the unbroken chain has no head and there is no base commit', async () => {
       const lane = fixLane('');
       const result = await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-2' });
       expect(result).toMatchObject({ outcome: 'unknown', code: 'no-base-head' });
       expect(lane.commits).toHaveLength(0);
     });
 
-    it('stays unknown when the prior attempt record is missing', async () => {
+    it('fails closed when the prior attempt record is missing', async () => {
       const lane = fixLane();
       lane.repo.attempts.delete('attempt-1');
       const result = await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-2' });
       expect(result).toMatchObject({ outcome: 'unknown', code: 'no-prior-head' });
+      expect(lane.commits).toHaveLength(0);
+    });
+
+    it('fails closed when a deeper record on the chain is missing', async () => {
+      const lane = fixLane();
+      lane.repo.attempts.set('attempt-1', headless('attempt-1', 'attempt-0'));
+      const result = await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-2' });
+      expect(result).toMatchObject({ outcome: 'unknown', code: 'no-prior-head' });
+      expect(lane.commits).toHaveLength(0);
+    });
+
+    it('fails closed on a foreign work order on the chain', async () => {
+      const lane = fixLane();
+      lane.repo.attempts.set('attempt-1', headless('attempt-1', null, { workOrderId: 'wo-other' }));
+      const result = await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-2' });
+      expect(result).toMatchObject({ outcome: 'unknown', code: 'no-prior-head' });
+      expect(lane.commits).toHaveLength(0);
+    });
+
+    it('fails closed on a foreign worktree on the chain', async () => {
+      const lane = fixLane();
+      lane.repo.attempts.set('attempt-1', headless('attempt-1', null, { worktreePath: '/lanes/other' }));
+      const result = await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-2' });
+      expect(result).toMatchObject({ outcome: 'unknown', code: 'no-prior-head' });
+      expect(lane.commits).toHaveLength(0);
+    });
+
+    it('fails closed on a cycle in the chain', async () => {
+      const lane = fixLane();
+      lane.repo.attempts.set('attempt-1', headless('attempt-1', 'attempt-0'));
+      lane.repo.attempts.set('attempt-0', headless('attempt-0', 'attempt-1'));
+      const result = await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-2' });
+      expect(result).toMatchObject({ outcome: 'unknown', code: 'no-prior-head' });
+      expect(lane.commits).toHaveLength(0);
+    });
+
+    it('fails closed when the repository throws', async () => {
+      const lane = fixLane();
+      const original = lane.repo.findAttemptById.bind(lane.repo);
+      lane.repo.findAttemptById = async (id: string) => {
+        if (id === 'attempt-1') throw new Error('boom');
+        return original(id);
+      };
+      const result = await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-2' });
+      expect(result).toMatchObject({ outcome: 'unknown', code: 'no-prior-head' });
+      expect(lane.commits).toHaveLength(0);
     });
   });
 

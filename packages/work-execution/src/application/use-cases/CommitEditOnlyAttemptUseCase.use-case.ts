@@ -361,13 +361,14 @@ export class CommitEditOnlyAttemptUseCase {
   }
 
   /**
-   * CB27: the head a fix attempt bases on. The prior attempt's recorded head
-   * when it has one; else the nearest recorded head along the prior chain, then
-   * the latest head of any earlier attempt of the same work order; else the
-   * attempt's recorded base commit (the dispatch base). A prior attempt whose
-   * collect was refused never recorded a head, so the base is its lineage.
-   * `null` means nothing at all (park `no-base-head`); `'ambiguous'` means the
-   * lineage could not be read and stays fail-closed.
+   * CB27: the head a fix attempt bases on. Lineage is only the prior-attempt
+   * chain, every record of which must belong to the fix attempt's work order
+   * and worktree. The nearest recorded head wins; the attempt's recorded base
+   * commit is used only when the whole chain was read without a break and
+   * carries no head anywhere (a refused first pass never recorded one).
+   * `null` means no base commit either (park `no-base-head`); `'ambiguous'`
+   * means a missing record, foreign record, cycle, depth cap or read failure
+   * (fail closed, `no-prior-head`).
    */
   private async fixLineageHead(
     deps: CommitEditOnlyAttemptDependencies,
@@ -375,37 +376,26 @@ export class CommitEditOnlyAttemptUseCase {
   ): Promise<string | null | 'ambiguous'> {
     try {
       const seen = new Set<string>([attempt.id]);
-      let nextId: string | null = attempt.priorAttemptId;
-      while (nextId !== null && nextId !== undefined && !seen.has(nextId) && seen.size < 64) {
+      let nextId: string | null | undefined = attempt.priorAttemptId;
+      while (nextId !== null && nextId !== undefined) {
+        if (seen.has(nextId) || seen.size >= 64) {
+          return 'ambiguous';
+        }
         seen.add(nextId);
         const record = await deps.attemptRepo.findAttemptById(nextId);
-        if (record === null || record === undefined) {
-          if (seen.size === 2) {
-            return 'ambiguous';
-          }
-          break;
+        if (
+          record === null ||
+          record === undefined ||
+          record.workOrderId !== attempt.workOrderId ||
+          record.worktreePath !== attempt.worktreePath
+        ) {
+          return 'ambiguous';
         }
         const head = record.artifacts?.headCommit;
         if (isNonEmptyString(head)) {
           return head;
         }
         nextId = record.priorAttemptId;
-      }
-      const siblings = await deps.attemptRepo.listAttemptsByWorkOrder(attempt.workOrderId);
-      let latest: { readonly head: string; readonly at: string } | null = null;
-      for (const sibling of siblings) {
-        const head = sibling.artifacts?.headCommit;
-        if (
-          sibling.id !== attempt.id &&
-          isNonEmptyString(head) &&
-          sibling.createdAtIso < attempt.createdAtIso &&
-          (latest === null || sibling.createdAtIso >= latest.at)
-        ) {
-          latest = { head, at: sibling.createdAtIso };
-        }
-      }
-      if (latest !== null) {
-        return latest.head;
       }
     } catch {
       return 'ambiguous';
