@@ -32,6 +32,9 @@ export const DEFAULT_MAX_ITEM_BYTES = 512;
 export const DEFAULT_MAX_TOTAL_BYTES = 2048;
 export const DEFAULT_MAX_CORPUS_BYTES = 262_144;
 export const DEFAULT_MAX_CORPUS_ENTRIES = 500;
+/** Hard ceilings on the `maxCorpusBytes` and `maxCorpusEntries` overrides: a caller can only go up to these. */
+export const CEILING_MAX_CORPUS_BYTES = 1_048_576;
+export const CEILING_MAX_CORPUS_ENTRIES = 2000;
 
 const MAX_ID_BYTES = 64;
 const REASON_CODE_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -53,8 +56,6 @@ const ENTRY_MAX_STRING_LENGTH = 4096;
 
 const ENCODER = new TextEncoder();
 
-// eslint-disable-next-line no-control-regex -- the cleaner's job is replacing control characters
-const CONTROL_RUN = /[\u0000-\u001f\u007f-\u009f]+/g;
 const DIFF_HEADER = /^(?:diff --git |--- [ab]\/|\+\+\+ [ab]\/|@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)/m;
 const FENCED_CODE_BLOCK = /```|~~~/;
 const WORKTREE_SEGMENT = /(?:^|[^A-Za-z0-9._-])\.worktrees\/|(?:^|[^A-Za-z0-9._-])worktrees\/[A-Za-z0-9._-]+/;
@@ -264,7 +265,7 @@ async function readBounded(target: string, maxBytes: number): Promise<CorpusByte
     if (stat.size > maxBytes) {
       return { kind: 'too-large' };
     }
-    const limit = maxBytes + 1;
+    const limit = Math.min(stat.size, maxBytes) + 1;
     const buffer = Buffer.alloc(limit);
     let filled = 0;
     while (filled < limit) {
@@ -392,8 +393,26 @@ function validateEntries(entries: unknown, isProxy: IsProxy, maxEntries: number)
   return succeed(records);
 }
 
+function isControlCode(code: number): boolean {
+  return code <= 0x1f || (code >= 0x7f && code <= 0x9f);
+}
+
+/** Replaces each run of control characters with `replacement`, then trims. */
 function stripControl(text: string, replacement: string): string {
-  return text.replace(CONTROL_RUN, replacement).trim();
+  let out = '';
+  let inRun = false;
+  for (const char of text) {
+    if (isControlCode(char.codePointAt(0) ?? 0)) {
+      if (!inRun) {
+        out += replacement;
+        inRun = true;
+      }
+    } else {
+      out += char;
+      inRun = false;
+    }
+  }
+  return out.trim();
 }
 
 /** True when `text` matches a secret rule, also once squeezed and once control characters are gone. */
@@ -502,8 +521,8 @@ function select(records: readonly IncidentRecord[], query: ResolvedQuery): Incid
   return { outcome: 'retrieved', incidents: Object.freeze(incidents), totalBytes };
 }
 
-function positiveOr(value: unknown, fallback: number): number {
-  return isPositiveInteger(value) ? value : fallback;
+function boundedOr(value: unknown, fallback: number, ceiling: number): number {
+  return isPositiveInteger(value) ? Math.min(value, ceiling) : fallback;
 }
 
 /**
@@ -520,8 +539,8 @@ export async function retrieveSimilarIncidents(
     if (!resolved.ok) {
       return resolved.result;
     }
-    const maxBytes = positiveOr(options?.maxCorpusBytes, DEFAULT_MAX_CORPUS_BYTES);
-    const maxEntries = positiveOr(options?.maxCorpusEntries, DEFAULT_MAX_CORPUS_ENTRIES);
+    const maxBytes = boundedOr(options?.maxCorpusBytes, DEFAULT_MAX_CORPUS_BYTES, CEILING_MAX_CORPUS_BYTES);
+    const maxEntries = boundedOr(options?.maxCorpusEntries, DEFAULT_MAX_CORPUS_ENTRIES, CEILING_MAX_CORPUS_ENTRIES);
     const loaded = await loadEntries(options ?? {}, maxBytes, maxEntries);
     if (!loaded.ok) {
       return loaded.result;

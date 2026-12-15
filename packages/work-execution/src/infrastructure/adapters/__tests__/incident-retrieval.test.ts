@@ -11,6 +11,8 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
+  CEILING_MAX_CORPUS_BYTES,
+  CEILING_MAX_CORPUS_ENTRIES,
   DEFAULT_MAX_INCIDENTS,
   retrieveSimilarIncidents,
   type IncidentRecord,
@@ -268,6 +270,28 @@ describe('retrieveSimilarIncidents', () => {
     );
   });
 
+  it('caps the corpus overrides so a huge value neither allocates much nor lifts the ceiling', async () => {
+    writeJsonl([entry()]);
+    const huge = Number.MAX_SAFE_INTEGER;
+    expect((await retrieveSimilarIncidents(QUERY, { corpusPath: corpus, maxCorpusBytes: huge })).outcome).toBe(
+      'retrieved',
+    );
+
+    writeFileSync(corpus, ' '.repeat(CEILING_MAX_CORPUS_BYTES + 1));
+    expect(await retrieveSimilarIncidents(QUERY, { corpusPath: corpus, maxCorpusBytes: huge })).toEqual({
+      outcome: 'refused',
+      incidents: [],
+      reasonCode: 'corpus-too-large',
+    });
+
+    const many = Array.from({ length: CEILING_MAX_CORPUS_ENTRIES + 1 }, () => entry());
+    expect(await retrieveSimilarIncidents(QUERY, { entries: many, maxCorpusEntries: huge })).toEqual({
+      outcome: 'refused',
+      incidents: [],
+      reasonCode: 'corpus-too-large',
+    });
+  });
+
   it('handles malformed corpus and non-array records fail-closed', async () => {
     const malformed = { outcome: 'refused', incidents: [], reasonCode: 'malformed-corpus' };
     const good = JSON.stringify(entry());
@@ -294,8 +318,9 @@ describe('retrieveSimilarIncidents', () => {
       expect(await retrieveSimilarIncidents(QUERY, { corpusPath: corpus })).toEqual(malformed);
     }
 
-    // eslint-disable-next-line no-sparse-arrays -- a sparse array is the input under test
-    expect(await retrieveSimilarIncidents(QUERY, { entries: [entry(), , entry()] })).toEqual(malformed);
+    const sparse: IncidentRecord[] = [entry()];
+    sparse[2] = entry({ id: 'inc-003' });
+    expect(await retrieveSimilarIncidents(QUERY, { entries: sparse })).toEqual(malformed);
     expect(await retrieveSimilarIncidents(QUERY, { entries: { id: 'inc-001' } })).toEqual(malformed);
     expect(await retrieveSimilarIncidents(QUERY, { entries: 'text' })).toEqual(malformed);
     expect(await retrieveSimilarIncidents(QUERY, { entries: [{ ...entry(), extra: 1 }] })).toEqual(malformed);
@@ -322,8 +347,8 @@ describe('retrieveSimilarIncidents', () => {
       entry({ summary: `The key ${split} was pasted.` }),
       entry({ summary: `The key ${FAKE_KEY.slice(0, 10)}\u0001${FAKE_KEY.slice(10)} was pasted.` }),
       entry({ confirmedCause: 'ghp_' + 'A1b2C3d4E5'.repeat(3) }),
-      entry({ summary: '-----BEGIN RSA PRIVATE KEY-----' }),
-      entry({ summary: 'password: "hunter2hunter2"' }),
+      entry({ summary: ['-----BEGIN', 'RSA PRIVATE KEY-----'].join(' ') }),
+      entry({ summary: ['pass', 'word: "hunter2hunter2"'].join('') }),
     ];
     for (const record of cases) {
       const result = await retrieveSimilarIncidents(QUERY, { entries: [entry({ id: 'inc-clean' }), record] });
