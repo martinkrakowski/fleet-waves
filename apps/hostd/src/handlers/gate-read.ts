@@ -1,6 +1,7 @@
 import { closeSync, constants, fstatSync, lstatSync, opendirSync, openSync, readFileSync, readSync, statSync, writeFileSync, type Dir } from 'node:fs';
 import { GATE_JOB_REF_PATTERN, GATE_LIST_MAX_ENTRIES, decodeGateListArgs, decodeGatePollArgs, type JsonObject } from '@fleet/hostd-protocol';
 import type { ConfigLoadResult } from '../config.js';
+import { listWorktreeJobs, unregisterWorktreeJob } from '../worktree-index.js';
 import { resolveConfinedGateJobDir } from '../paths.js';
 import type { VerbHandlerOutcome } from '../session.js';
 
@@ -346,43 +347,39 @@ export function createGateListHandler(options: GateReadOptions): { handle(args: 
  * GAR1: a new gate on a worktree marks every earlier job of the same worktree that has not
  * ended as superseded, by writing a `superseded` marker into that job's own directory. No
  * process is signalled here: each job's own supervisor reads its marker and stops its own
- * child, so a reused pid can never be confused with it. Returns the number of markers written, or
- * `'truncated'` when the scan hit GATE_LIST_MAX_ENTRIES before seeing every job (the caller refuses
- * the start rather than risk an overlap with an unseen job).
+ * child. Only the worktree's own index directory is read (never the whole jobs root), and an
+ * entry whose job dir is missing or already has an exit record is deleted (self-healing, e.g.
+ * after a crash before the supervisor removed it). Returns the number of markers written.
  */
-export function markSupersededWorktreeJobs(stateRoot: string, worktree: string, exceptJobDir: string): number | 'truncated' {
-  let dir: Dir;
-  try {
-    dir = opendirSync(stateRoot);
-  } catch {
-    return 0;
-  }
+export function markSupersededWorktreeJobs(stateRoot: string, worktree: string, exceptJobDir: string): number {
   let marked = 0;
-  try {
-    let examined = 0;
-    for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
-      if (!GATE_JOB_REF_PATTERN.test(entry.name)) continue;
-      if (examined >= GATE_LIST_MAX_ENTRIES) return 'truncated';
-      const jobDir = `${stateRoot}/${entry.name}`;
-      if (jobDir === exceptJobDir) continue;
-      examined += 1;
+  for (const name of listWorktreeJobs(stateRoot, worktree)) {
+    if (!GATE_JOB_REF_PATTERN.test(name)) continue;
+    const jobDir = `${stateRoot}/${name}`;
+    if (jobDir === exceptJobDir) continue;
+    try {
+      let isDirectory = false;
       try {
-        if (!lstatSync(jobDir).isDirectory()) continue;
-        const marker = readTextFile(`${jobDir}/worktree`);
-        if (!marker.ok || marker.text.trim() !== worktree) continue;
-        if (lstatSyncExists(`${jobDir}/exit`)) continue;
-        writeFileSync(`${jobDir}/superseded`, '', { flag: 'wx', mode: 0o600 });
-        marked += 1;
+        isDirectory = lstatSync(jobDir).isDirectory();
       } catch {
+        isDirectory = false;
+      }
+      if (!isDirectory || lstatSyncExists(`${jobDir}/exit`)) {
+        unregisterWorktreeJob(stateRoot, worktree, name);
         continue;
       }
+      writeFileSync(`${jobDir}/superseded`, '', { flag: 'wx', mode: 0o600 });
+      marked += 1;
+    } catch (error) {
+      // An existing marker means it was already superseded; anything else is skipped.
+      if (!isEexist(error)) continue;
     }
-  } catch {
-    return marked;
-  } finally {
-    dir.closeSync();
   }
   return marked;
+}
+
+function isEexist(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'EEXIST';
 }
 
 function lstatSyncExists(file: string): boolean {

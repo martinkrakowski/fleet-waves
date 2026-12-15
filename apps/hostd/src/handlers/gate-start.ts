@@ -7,6 +7,7 @@ import { decodeGateStartArgs } from '@fleet/hostd-protocol';
 import type { ConfigLoadResult } from '../config.js';
 import { resolveConfinedGateJobDir, resolveConfinedWorktree } from '../paths.js';
 import type { VerbHandlerOutcome } from '../session.js';
+import { registerWorktreeJob } from '../worktree-index.js';
 import { createGatePollHandler, markSupersededWorktreeJobs } from './gate-read.js';
 
 export interface GateStartOptions {
@@ -364,10 +365,10 @@ export function createGateStartHandler(options: GateStartOptions): GateStartHand
         removeJobDir(jobDir);
         return answer('ERROR');
       }
-      if (markSupersededWorktreeJobs(config.gateStateDir, worktreePath, jobDir) === 'truncated') {
-        // The scan could not see every job: refuse (retryable) rather than risk overlapping an unseen one.
+      markSupersededWorktreeJobs(config.gateStateDir, worktreePath, jobDir);
+      if (!registerWorktreeJob(config.gateStateDir, worktreePath, request.jobRef)) {
         removeJobDir(jobDir);
-        return { ok: false, code: 'busy' };
+        return answer('ERROR');
       }
       const spawnArgs = [
         process.execPath,

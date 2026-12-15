@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,7 @@ import { createAuditLog } from '../audit-log.js';
 import { loadConfig, type ConfigLoadResult } from '../config.js';
 import { createGatePollHandler } from '../handlers/gate-read.js';
 import { createGateStartHandler, worktreeLockFile } from '../handlers/gate-start.js';
+import { listWorktreeJobs, registerWorktreeJob } from '../worktree-index.js';
 import { runSession, type VerbHandlerOutcome } from '../session.js';
 
 const TMP_ROOT = '/tmp/opencode';
@@ -244,6 +245,7 @@ describe('gate.start handler', () => {
     expect(existsSync(path.join(fx.stateDir, secondRef, 'superseded'))).toBe(false);
     await until(() => existsSync(path.join(firstDir, 'exit')), 15_000);
     expect(existsSync(path.join(firstDir, 'exit'))).toBe(true);
+    await until(() => !alive(oldPid), 5_000);
     expect(alive(oldPid)).toBe(false);
   });
 
@@ -339,15 +341,47 @@ describe('gate.start handler', () => {
     expect(existsSync(path.join(firstDir, 'exit'))).toBe(true);
   }, 60_000);
 
-  it('a start is refused busy, writing nothing, when the supersede scan cannot see every job', async () => {
+  it('with 2000 unrelated job dirs present, the one active job of this worktree is still superseded', async () => {
     const fx = await fixture();
     await mkdir(fx.stateDir, { recursive: true, mode: 0o700 });
-    for (let index = 0; index < 513; index += 1) {
-      await mkdir(path.join(fx.stateDir, `${index.toString(16).padStart(24, '0')}-c1`));
+    for (let index = 0; index < 2000; index += 1) {
+      await mkdir(path.join(fx.stateDir, `${(index + 4096).toString(16).padStart(24, '0')}-c1`));
     }
+    const firstDir = path.join(fx.stateDir, JOB_REF);
+    const first = handlerFor(fx, ['/bin/sh', '-c', 'sleep 60'], { metaWaitMs: 400 });
+    expect(resultOf(await first.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    const secondRef = `${'b'.repeat(24)}-c1`;
+    const second = handlerFor(fx, ['/bin/sh', '-c', 'sleep 1'], { metaWaitMs: 400 });
+    expect(resultOf(await second.handle(startArgs(fx, { jobRef: secondRef, runId: 'run-2' })))).toMatchObject({ state: 'RUNNING' });
+    expect(existsSync(path.join(firstDir, 'superseded'))).toBe(true);
+    expect(existsSync(path.join(fx.stateDir, secondRef, 'superseded'))).toBe(false);
+  }, 60_000);
+
+  it('stale index entries (missing dir, ended job, crash before the supervisor removed it) are cleaned on the next start', async () => {
+    const fx = await fixture();
+    const real = realpathSync(fx.worktree);
+    await mkdir(fx.stateDir, { recursive: true, mode: 0o700 });
+    const missing = `${'c'.repeat(24)}-c1`;
+    const ended = `${'d'.repeat(24)}-c1`;
+    await mkdir(path.join(fx.stateDir, ended));
+    await writeFile(path.join(fx.stateDir, ended, 'exit'), '0 1 mac\n');
+    expect(registerWorktreeJob(fx.stateDir, real, missing)).toBe(true);
+    expect(registerWorktreeJob(fx.stateDir, real, ended)).toBe(true);
+
+    const handler = handlerFor(fx, ['/bin/sh', '-c', 'sleep 1'], { metaWaitMs: 400 });
+    expect(resultOf(await handler.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    expect(listWorktreeJobs(fx.stateDir, real)).toEqual([JOB_REF]);
+    expect(existsSync(path.join(fx.stateDir, ended, 'superseded'))).toBe(false);
+  });
+
+  it('the supervisor removes its own index entry when the job ends', async () => {
+    const fx = await fixture();
+    const real = realpathSync(fx.worktree);
     const handler = handlerFor(fx, ['/bin/sh', '-c', 'exit 0'], { metaWaitMs: 400 });
-    expect(await handler.handle(startArgs(fx))).toEqual({ ok: false, code: 'busy' });
-    expect(existsSync(path.join(fx.stateDir, JOB_REF))).toBe(false);
+    expect(resultOf(await handler.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await until(() => existsSync(path.join(fx.stateDir, JOB_REF, 'exit')));
+    await until(() => listWorktreeJobs(fx.stateDir, real).length === 0, 5_000);
+    expect(listWorktreeJobs(fx.stateDir, real)).toEqual([]);
   });
 
   it('each gate attempt runs with its own TMPDIR under its job dir', async () => {

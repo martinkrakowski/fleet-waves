@@ -1,8 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHmac } from 'node:crypto';
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import path from 'node:path';
+import { unregisterWorktreeJob } from './worktree-index.js';
 
 // Detached from the hostd session by setsid, this process outlives the stdio session
 // that started the job, so the exit record is written here and not by hostd.
@@ -85,9 +86,21 @@ function writePid(jobDir: string, pid: number): boolean {
   return writeAtomic(jobDir, 'pid', `${pid}\n`);
 }
 
+/** GAR1: the job removes its own entry from the per-worktree index once its exit record exists. */
+function unregisterSelf(jobDir: string): void {
+  try {
+    const worktree = readFileSync(path.join(jobDir, 'worktree'), 'utf8').trim();
+    if (worktree !== '') unregisterWorktreeJob(path.dirname(jobDir), worktree, path.basename(jobDir));
+  } catch {
+    // No marker or unreadable: the next start for the worktree cleans a leftover entry.
+  }
+}
+
 function writeExitRecord(jobDir: string, code: number, ended: number, mac: string | null): boolean {
   const record = mac === null ? `${code} ${ended}\n` : `${code} ${ended} ${mac}\n`;
-  return writeAtomic(jobDir, 'exit', record);
+  const written = writeAtomic(jobDir, 'exit', record);
+  unregisterSelf(jobDir);
+  return written;
 }
 
 function checkPtraceScope(ptraceFile: string): boolean {
