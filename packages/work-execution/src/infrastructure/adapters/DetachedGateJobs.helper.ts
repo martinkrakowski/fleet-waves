@@ -238,8 +238,12 @@ echo "END $n"
  * The script text is a template literal: it must never contain a dollar-brace sequence.
  */
 const SWEEP_SCRIPT = String.raw`root=$1; keep=$2; max=$3; dry=$4; enforce=$5; shift 5
-runs=
-if [ "$enforce" -eq 1 ]; then runs=$(cat); fi
+rf=
+if [ "$enforce" -eq 1 ]; then
+  rf=$(mktemp) || { echo "SWEEP 0 0 0 0 0 1 0 0"; exit 0; }
+  trap 'rm -f -- "$rf"' EXIT
+  cat > "$rf" || { echo "SWEEP 0 0 0 0 0 1 0 0"; exit 0; }
+fi
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
@@ -306,7 +310,7 @@ for d in "$root"/*; do
       fi
       ;;
     *)
-      if [ "$enforce" -eq 1 ] && ! printf "%s\n" "$runs" | grep -qxF -- "$mrun"; then refused=$((refused + 1)); continue; fi
+      if [ "$enforce" -eq 1 ] && ! grep -qxF -- "$mrun" "$rf"; then refused=$((refused + 1)); continue; fi
       ;;
   esac
   if [ "$rmd" -ge "$max" ]; then capped=1; break; fi
@@ -364,7 +368,7 @@ export type GateJobSweepResult =
 const SWEEP_LINE = /^SWEEP (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) ([01])(?: (\d{1,9}))?$/;
 const SWEEP_MAX_LIVE_HASHES = 4000;
 /** The most known run ids a sweep takes; over it the sweep is refused, never cut short. */
-export const SWEEP_MAX_KNOWN_RUN_IDS = 2000;
+export const SWEEP_MAX_KNOWN_RUN_IDS = 20_000;
 const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 const LIST_LINE = /^JOB ([0-9A-Za-z._-]{1,128}) (running|finished|timed-out|died|lost) (\d{1,12}) (\d{1,12}) ([0-9a-f]{64}|-)$/;

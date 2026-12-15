@@ -333,14 +333,14 @@ describe('DetachedGateJobs.sweepFinished against a real shell', () => {
     const getter = [RUN_OWN];
     Object.defineProperty(getter, 0, { get: () => RUN_OWN });
     const bad: unknown[] = [
-      Array.from({ length: 2001 }, (_, i) => sha(String(i))),
+      Array.from({ length: 20_001 }, (_, i) => sha(String(i))),
       ['-'], [''], ['has space'], ['line\nbreak'], ['semi;colon'], ['x'.repeat(129)], [`.${RUN_OWN}`], [42], sparse, getter, 'not-an-array',
     ];
     for (const knownRunIds of bad) {
       expect(await jobs.sweepFinished({ ...request, knownRunIds: knownRunIds as string[] })).toEqual({ ok: false });
     }
     expect(ran).toBe(false);
-    expect(await jobs.sweepFinished({ ...request, knownRunIds: Array.from({ length: 2000 }, (_, i) => sha(String(i))) })).toEqual({ ok: false });
+    expect(await jobs.sweepFinished({ ...request, knownRunIds: Array.from({ length: 20_000 }, (_, i) => sha(String(i))) })).toEqual({ ok: false });
     expect(ran).toBe(true);
   });
 
