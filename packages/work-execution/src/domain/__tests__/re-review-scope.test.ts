@@ -111,7 +111,10 @@ describe('resolved verdicts must cite the prior finding file', () => {
     ['prior with a file, path-less verdict', 'src/a.ts', null, false],
     ['path-less prior, verdict with a file', null, 'src/a.ts', false],
     ['path-less prior, path-less verdict', null, null, true],
-    ['unparseable prior path, path-less verdict', '..//x', null, true],
+    ['path-less prior (empty string), path-less verdict', '', null, true],
+    ['malformed prior path, path-less verdict', '..//x', null, false],
+    ['path-less prior, malformed verdict path', null, '..//x', false],
+    ['malformed on both sides', '..//x', '..//x', false],
   ])('%s', (_name, priorPath, verdictPath, clears) => {
     const ids = resolvedPriorIdsOf([f('nit', '[resolved] p-1', verdictPath)], [{ findingId: 'p-1', filePath: priorPath }]);
     expect(ids.has('p-1')).toBe(clears);

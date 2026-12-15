@@ -50,6 +50,16 @@ function findingPathOf(path: string, worktreePath: string | null): string | null
   return normalisedRepoPathOf(path, worktreePath);
 }
 
+const UNRESOLVABLE = Symbol('unresolvable');
+
+/** null for a path-less field, UNRESOLVABLE for a non-empty path that cannot be normalised, else the path. */
+function pathKeyOf(raw: string | null | undefined, worktreePath: string | null): string | null | typeof UNRESOLVABLE {
+  if (typeof raw !== 'string' || raw === '') {
+    return null;
+  }
+  return normalisedRepoPathOf(raw, worktreePath) ?? UNRESOLVABLE;
+}
+
 /** The prior ids the reviewer explicitly marked resolved (minor/nit findings only). */
 export function resolvedPriorIdsOf(
   findings: readonly ReReviewScopedFinding[],
@@ -69,11 +79,12 @@ export function resolvedPriorIdsOf(
     // A verdict clears a known prior id only when it cites the same (normalised) file.
     const id = match[1]!;
     if (priorFile.has(id)) {
-      // Path-less matches path-less only; otherwise the normalised files must be equal.
+      // Path-less (raw null, undefined or empty) matches path-less only; an unresolvable
+      // non-empty path on either side never clears; otherwise the normalised files must be equal.
       const wanted = priorFile.get(id);
-      const expected = typeof wanted === 'string' ? normalisedRepoPathOf(wanted, worktreePath) : null;
-      const cited = typeof finding.filePath === 'string' ? normalisedRepoPathOf(finding.filePath, worktreePath) : null;
-      if (expected !== cited) {
+      const expected = pathKeyOf(wanted, worktreePath);
+      const cited = pathKeyOf(finding.filePath, worktreePath);
+      if (expected === UNRESOLVABLE || cited === UNRESOLVABLE || expected !== cited) {
         continue;
       }
     }
