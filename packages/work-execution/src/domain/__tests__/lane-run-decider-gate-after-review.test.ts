@@ -202,3 +202,35 @@ describe('laneRunFixRoundGateDriven after a review-driven abandon (GAR1)', () =>
     expect(laneRunFixRoundGateDriven(entries, RUN_ID)).toBe(false);
   });
 });
+
+describe('a no-commit fix round after a review-driven abandon (GAR1)', () => {
+  const collected = (): NonNullable<LaneRunFacts['attempt']> => ({
+    ...attemptFact(),
+    round: 1,
+    phase: 'collected',
+    collection: { headUnchanged: true, commits: 1, manifest: 'sealed' },
+  } as NonNullable<LaneRunFacts['attempt']>);
+  const journal = (result: 'gate-failed' | 'gate-abandoned-on-review-fail') => [
+    laneRunConductEntry('01JB0000000000000000000020', RUN_ID, 'gating', NOW),
+    laneRunResultEntry('01JB0000000000000000000021', RUN_ID, GATE_KEY, result === 'gate-failed' ? 'completed' : 'overtaken', result, NOW),
+    laneRunConductEntry('01JB0000000000000000000022', RUN_ID, 'fixing', NOW),
+  ];
+  const decideFor = (result: 'gate-failed' | 'gate-abandoned-on-review-fail') => {
+    const facts = baseFacts({
+      state: 'collecting',
+      attempt: collected(),
+      fixRoundGateDriven: laneRunFixRoundGateDriven(journal(result), RUN_ID),
+      worktreeCleanForReGate: true,
+      gateLatestRound: 0,
+    });
+    return nextLaneRunAction(record({}), facts, NOW);
+  };
+
+  it('after a review-driven abandon the unchanged head parks fix-no-progress', () => {
+    expect(decideFor('gate-abandoned-on-review-fail')).toMatchObject({ kind: 'park', reason: 'fix-no-progress' });
+  });
+
+  it('after a real gate failure the same collection still gets its one re-gate', () => {
+    expect(decideFor('gate-failed')).toEqual({ kind: 'enter', to: 'gating' });
+  });
+});

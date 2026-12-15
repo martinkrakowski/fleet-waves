@@ -228,7 +228,7 @@ describe('gate.start handler', () => {
     }
   });
 
-  it('a new gate on a worktree supersedes a still-running earlier gate job of the same worktree', async () => {
+  it('a new gate on a worktree writes a superseded marker and the old job ends itself', async () => {
     const fx = await fixture();
     const first = handlerFor(fx, ['/bin/sh', '-c', 'sleep 60'], { metaWaitMs: 400 });
     const firstDir = path.join(fx.stateDir, JOB_REF);
@@ -240,8 +240,48 @@ describe('gate.start handler', () => {
     const secondRef = `${'b'.repeat(24)}-c1`;
     const second = handlerFor(fx, ['/bin/sh', '-c', 'sleep 1'], { metaWaitMs: 400 });
     expect(resultOf(await second.handle(startArgs(fx, { jobRef: secondRef, runId: 'run-2' })))).toMatchObject({ state: 'RUNNING' });
-    await until(() => !alive(oldPid), 5_000);
+    expect(existsSync(path.join(firstDir, 'superseded'))).toBe(true);
+    expect(existsSync(path.join(fx.stateDir, secondRef, 'superseded'))).toBe(false);
+    await until(() => existsSync(path.join(firstDir, 'exit')), 15_000);
+    expect(existsSync(path.join(firstDir, 'exit'))).toBe(true);
     expect(alive(oldPid)).toBe(false);
+  });
+
+  it('no gate path signals a pid read from disk to supersede a job', () => {
+    const read = readFileSync(fileURLToPath(new URL('../handlers/gate-read.ts', import.meta.url)), 'utf8');
+    const start = readFileSync(fileURLToPath(new URL('../handlers/gate-start.ts', import.meta.url)), 'utf8');
+    const marker = read.slice(read.indexOf('export function markSupersededWorktreeJobs'));
+    expect(marker).not.toContain('process.kill');
+    expect(marker).not.toContain('.kill(');
+    expect(start).not.toContain('markSupersededWorktreeJobs(config.gateStateDir, worktree.realPath, jobDir);\n      process.kill');
+  });
+
+  it('concurrent starts for one worktree serialise and mark exactly the earlier job', async () => {
+    const fx = await fixture();
+    const refs = [`${'d'.repeat(24)}-c1`, `${'e'.repeat(24)}-c1`];
+    const handler = handlerFor(fx, ['/bin/sh', '-c', 'sleep 30'], { metaWaitMs: 400 });
+    const outcomes = await Promise.all(
+      refs.map((jobRef, index) => handler.handle(startArgs(fx, { jobRef, runId: `run-${index}` }))),
+    );
+    for (const outcome of outcomes) expect(resultOf(outcome)).toMatchObject({ state: 'RUNNING' });
+    const marked = refs.filter((ref) => existsSync(path.join(fx.stateDir, ref, 'superseded')));
+    expect(marked).toHaveLength(1);
+    expect(readdirSync(fx.stateDir).filter((name) => name.startsWith('.lock-'))).toHaveLength(0);
+  });
+
+  it('each gate attempt runs with its own TMPDIR under its job dir', async () => {
+    const fx = await fixture();
+    const argv = ['/bin/sh', '-c', 'printf %s "$TMPDIR" > "$TMPDIR/../tmpval"'];
+    const refs = [`${'f'.repeat(24)}-c1`, `${'0'.repeat(24)}-c1`];
+    for (const [index, jobRef] of refs.entries()) {
+      const handler = handlerFor(fx, argv, { metaWaitMs: 400 });
+      expect(resultOf(await handler.handle(startArgs(fx, { jobRef, runId: `run-${index}` })))).toMatchObject({ state: 'RUNNING' });
+      await until(() => existsSync(path.join(fx.stateDir, jobRef, 'tmpval')));
+    }
+    const values = refs.map((ref) => readFileSync(path.join(fx.stateDir, ref, 'tmpval'), 'utf8'));
+    expect(values[0]).toBe(path.join(fx.stateDir, refs[0]!, 'tmp'));
+    expect(values[1]).toBe(path.join(fx.stateDir, refs[1]!, 'tmp'));
+    expect(values[0]).not.toBe(values[1]);
   });
 
   it('the gate child receives an allow-listed environment without hostd secret-looking variables', async () => {
@@ -309,7 +349,7 @@ describe('gate.start handler', () => {
     const polled = resultOf(await createGatePollHandler({ config: loaded(fx, EXIT_ARGV) }).handle({ jobRef: JOB_REF }));
     expect(polled).toMatchObject({ state: 'FINISHED', code: 3, mac });
 
-    for (const name of readdirSync(jobDir)) {
+    for (const name of readdirSync(jobDir).filter((entry) => entry !== 'tmp')) {
       expect(readFileSync(path.join(jobDir, name), 'utf8')).not.toContain(FLEET_TEST_CANARY_A);
     }
   });
@@ -555,7 +595,7 @@ describe('gate.start handler', () => {
     expect(readFileSync(`/proc/${supervisor}/cmdline`, 'utf8')).not.toContain(FLEET_TEST_CANARY_A);
     expect(readFileSync(`/proc/${supervisor}/environ`, 'utf8')).not.toContain(FLEET_TEST_CANARY_A);
     await until(() => existsSync(path.join(jobDir, 'exit')));
-    for (const name of readdirSync(jobDir)) {
+    for (const name of readdirSync(jobDir).filter((entry) => entry !== 'tmp')) {
       expect(readFileSync(path.join(jobDir, name), 'utf8')).not.toContain(FLEET_TEST_CANARY_A);
     }
   });

@@ -343,21 +343,19 @@ export function createGateListHandler(options: GateReadOptions): { handle(args: 
 }
 
 /**
- * GAR1: a new gate on a worktree supersedes any still-running earlier gate job of the same
- * worktree (an abandoned gate keeps running to its own deadline otherwise and overlaps the
- * next gate in the fix worktree). Best effort and verified: a job is signalled only when
- * its `worktree` marker equals `worktree` and its recorded pid is a live process whose
- * command line names that job directory; its whole process group is then killed.
- * Returns the number of jobs signalled.
+ * GAR1: a new gate on a worktree marks every earlier job of the same worktree that has not
+ * ended as superseded, by writing a `superseded` marker into that job's own directory. No
+ * process is signalled here: each job's own supervisor reads its marker and stops its own
+ * child, so a reused pid can never be confused with it. Returns the number of markers written.
  */
-export function supersedeWorktreeJobs(stateRoot: string, worktree: string, exceptJobDir: string): number {
+export function markSupersededWorktreeJobs(stateRoot: string, worktree: string, exceptJobDir: string): number {
   let dir: Dir;
   try {
     dir = opendirSync(stateRoot);
   } catch {
     return 0;
   }
-  let signalled = 0;
+  let marked = 0;
   try {
     let examined = 0;
     for (let entry = dir.readSync(); entry !== null && examined < GATE_LIST_MAX_ENTRIES; entry = dir.readSync()) {
@@ -369,18 +367,26 @@ export function supersedeWorktreeJobs(stateRoot: string, worktree: string, excep
         if (!lstatSync(jobDir).isDirectory()) continue;
         const marker = readTextFile(`${jobDir}/worktree`);
         if (!marker.ok || marker.text.trim() !== worktree) continue;
-        const pidRead = parsePid(jobDir);
-        if (!pidRead.ok || pidRead.pid === null || !isAlive(pidRead.pid, jobDir)) continue;
-        process.kill(-pidRead.pid, 'SIGKILL');
-        signalled += 1;
+        if (lstatSyncExists(`${jobDir}/exit`)) continue;
+        writeFileSync(`${jobDir}/superseded`, '', { flag: 'wx', mode: 0o600 });
+        marked += 1;
       } catch {
         continue;
       }
     }
   } catch {
-    return signalled;
+    return marked;
   } finally {
     dir.closeSync();
   }
-  return signalled;
+  return marked;
+}
+
+function lstatSyncExists(file: string): boolean {
+  try {
+    lstatSync(file);
+    return true;
+  } catch {
+    return false;
+  }
 }

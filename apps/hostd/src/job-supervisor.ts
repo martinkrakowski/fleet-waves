@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHmac } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, renameSync, writeFileSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import path from 'node:path';
 
@@ -11,6 +11,8 @@ const MAX_KEY_BYTES = 4096;
 const MAX_PTRACE_BYTES = 64;
 const MAX_COUNT_DIGITS = 15;
 const BACKUP_KILL_GRACE_SECONDS = 5;
+const SUPERSEDE_POLL_MS = 2000;
+const SUPERSEDE_GRACE_MS = 5000;
 const ARGS_BEFORE_SEPARATOR = 6;
 const COUNT_PATTERN = new RegExp(`^[0-9]{1,${MAX_COUNT_DIGITS}}$`);
 
@@ -165,16 +167,36 @@ function runJob(args: SupervisorArgs, key: string): void {
 
   let finished = false;
   const backup = setTimeout(() => killGroup(child), (args.timeoutSeconds + BACKUP_KILL_GRACE_SECONDS) * 1000);
+  // GAR1: a later gate on the same worktree writes `superseded` into this job's own directory.
+  // The supervisor owns its child by handle, so it stops that child itself (TERM, then KILL
+  // after a grace period); no pid read from disk is ever signalled.
+  let supersedeStarted = false;
+  const supersedePoll = setInterval(() => {
+    if (finished || supersedeStarted || !existsSync(path.join(args.jobDir, 'superseded'))) return;
+    supersedeStarted = true;
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // Already gone.
+    }
+    const hard = setTimeout(() => {
+      if (!finished) killGroup(child);
+    }, SUPERSEDE_GRACE_MS);
+    hard.unref();
+  }, SUPERSEDE_POLL_MS);
+  supersedePoll.unref();
   child.once('error', (error: NodeJS.ErrnoException) => {
     if (finished) return;
     finished = true;
     clearTimeout(backup);
+    clearInterval(supersedePoll);
     exitWithoutMac(args.jobDir, error.code === 'ENOENT' ? 127 : 126);
   });
   child.once('exit', (code, signal) => {
     if (finished) return;
     finished = true;
     clearTimeout(backup);
+    clearInterval(supersedePoll);
     const rc = exitCodeOf(code, signal);
     const ended = nowSeconds();
     if (rc === 137 && ended >= args.deadline) writeAtomic(args.jobDir, 'timed-out', '');
