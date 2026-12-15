@@ -519,6 +519,19 @@ export interface LaneRunFacts {
    * Absent or false reads as no finding: only a decided park ever sets it.
    */
   readonly worktreePhantom?: boolean;
+  /**
+   * CB30: in `collecting` only: the review kind whose failure at `head12` drove
+   * the fix round, how many counted intents of that kind ended `review-failed`
+   * at the head, and whether a review of that kind was requested after the
+   * latest failure. Absent: no failed review at the head.
+   */
+  readonly freshReview?: {
+    readonly kind: 'brief-check' | 'code-review';
+    readonly failedCount: number;
+    readonly issued: boolean;
+    /** The head's one fresh review was requested and the run has since entered `fixing`: spent for good. */
+    readonly used: boolean;
+  };
   /** Receipts per (reviewer, kind) at `head12` (RW1) (PC/K5). */
   readonly briefCheck: LaneRunReviewFact;
   readonly codeReview: LaneRunReviewFact;
@@ -1244,7 +1257,42 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
           facts.fixRoundGateDriven === true &&
           facts.worktreeCleanForReGate === true &&
           (facts.gateLatestRound === undefined || facts.gateLatestRound === null || facts.gateLatestRound < attempt.round);
-        return reGateAllowed ? enter('gating') : park('fix-no-progress', null);
+        if (reGateAllowed) {
+          return enter('gating');
+        }
+        // CB30: a fix round that changed nothing at a head whose gate is green is
+        // not no progress when the review that drove it may have been stale or
+        // false (the finding was already fixed at this head). The head gets one
+        // fresh review of the failing kind; a second no-op at the same head, or a
+        // fresh review that fails again, still takes the fix-no-progress park.
+        const fresh = facts.freshReview;
+        if (facts.gate === 'passed' && fresh !== undefined && !fresh.used && attempt.round >= 1) {
+          const review = fresh.kind === 'brief-check' ? facts.briefCheck : facts.codeReview;
+          if (!fresh.issued) {
+            if (fresh.failedCount === 1 && facts.reviewSeat.ok) {
+              return act({
+                step: fresh.kind,
+                round: attempt.round,
+                seatIndex: facts.reviewSeat.seatIndex,
+                head12: facts.head12,
+                retry: null,
+                attemptOrdinal: null,
+              });
+            }
+          } else {
+            const requested = requestRules(fresh.kind, review, 'review-pending');
+            if (requested !== null) {
+              return requested;
+            }
+            if (review.verdict === 'passed') {
+              return enter('gating');
+            }
+            if (review.verdict === 'failed') {
+              return afterFailure(record.round, fresh.kind);
+            }
+          }
+        }
+        return park('fix-no-progress', null);
       }
       if (attempt.collection.manifest === 'missing' || attempt.collection.manifest === 'mismatch') {
         return park('artifacts-unsealed', null);
