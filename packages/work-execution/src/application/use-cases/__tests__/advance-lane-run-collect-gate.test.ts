@@ -941,7 +941,7 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
     const ended = endedAttempt({ runner: AGY_RUNNER });
     const harness = await makeHarness(runRecord(), [ended]);
     await conduct(harness, 'collecting', NOW);
-    harness.setCommitAnswer({ outcome: 'unknown', reason: 'host unreadable' });
+    harness.setCommitAnswer({ outcome: 'unknown', reason: 'host unreadable', step: 'diff', code: 'diff-error' });
     const result = await advance(harness);
     expect(result).toEqual({
       outcome: 'acted',
@@ -950,6 +950,9 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
       result: 'ambiguous',
       reasonCode: 'edit-only-unknown',
     });
+    // CB24: the ambiguous result carries the step and code, never null.
+    const unknownResults = (await harness.runJournal.listForKey(collectKey())).filter((entry) => entry.kind === 'result');
+    expect(unknownResults.map((entry) => entry.detail)).toEqual(['unknown-diff-diff-error']);
     expect(harness.collectRequests).toHaveLength(0);
     const parked = await advance(harness);
     expect(parked).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'collect' });
