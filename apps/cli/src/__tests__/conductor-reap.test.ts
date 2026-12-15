@@ -1302,7 +1302,7 @@ describe('conductor reap --worktrees through production composition (C2)', () =>
     });
     const { code, doc } = await reapDoc(s);
     expect(code).toBe(1);
-    expect(doc.refused).toEqual([{ runId: RUN_ID, reason: 'unknown' }]);
+    expect(doc.refused).toEqual([{ runId: RUN_ID, reason: 'unknown:runner-liveness' }]);
     expect(await exists(s.worktreePath)).toBe(true);
   });
 
@@ -2204,7 +2204,7 @@ describe('ReapLaneWorktreesUseCase merged runs with a fake workspace (GCMERGE1a)
     const unreadable = fakeWorkspace({
       inspectWorktreeForRemoval: vi.fn().mockResolvedValueOnce(inspected({ tracked: 1 })).mockResolvedValue({ outcome: 'unknown' }),
     });
-    expect(await useCaseWith(await mergedRuntime(), unreadable).reapLaneWorktrees(gc)).toMatchObject({ removed: [], refused: [{ runId: RUN, reason: 'unknown' }] });
+    expect(await useCaseWith(await mergedRuntime(), unreadable).reapLaneWorktrees(gc)).toMatchObject({ removed: [], refused: [{ runId: RUN, reason: 'unknown:inspect-unanswered' }] });
     expect(unreadable.removeWorktree).not.toHaveBeenCalled();
   });
 
