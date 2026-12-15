@@ -234,11 +234,28 @@ describe('runPullAgent', () => {
       encodeLeaseGrantFrame({ jobId: id, leaseId: `lease-${id}`, epoch, expiresAt: now + 60_000, jobToken: JOB_TOKEN }),
       encodeJobFrame({ jobId: id, leaseId: `lease-${id}`, epoch, verb: 'host.probe', args: {}, expiresAt: now + 60_000 }),
     ];
-    const { client } = recordingClient((request, n) => {
+    // The second grant is held until job-1's outcome post has arrived, so the jobs never overlap: a grant of a
+    // higher epoch while job-1 still runs would end it as stale. The wait is on that event, not on a timer.
+    let outcomePosted: () => void = () => undefined;
+    const job1Outcome = new Promise<void>((resolve) => {
+      outcomePosted = resolve;
+    });
+    let pulls = 0;
+    const { client } = recordingClient(async (request) => {
       if (request.url.endsWith('/runner/v1/leases')) {
-        return n === 1 ? reply(200, lines(frames('job-1', 1))) : n === 2 ? reply(200, lines(frames('job-2', 2))) : hang(request);
+        pulls += 1;
+        if (pulls === 1) return reply(200, lines(frames('job-1', 1)));
+        if (pulls === 2) {
+          await job1Outcome;
+          return reply(200, lines(frames('job-2', 2)));
+        }
+        return hang(request);
       }
-      return request.url.includes('/jobs/job-1/') ? reply(500) : reply(200);
+      if (request.url.includes('/jobs/job-1/')) {
+        if (Buffer.from(request.body).toString('utf8').includes('outcome.json')) outcomePosted();
+        return reply(500);
+      }
+      return reply(200);
     });
     const { opts } = options(client, { maxJobs: 2 });
     expect(await runPullAgent(opts)).toBe(EXIT_UNDELIVERED);
