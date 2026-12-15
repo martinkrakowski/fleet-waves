@@ -95,6 +95,13 @@ runner environment allowlist to smuggle a setting through.
   one file per repository, one repo-relative path root per line, `#` comments; opened once per call
   without following links, and any doubt refuses.
 
+- `policy.conductor.reaper.worktrees.extraRoots` (installation config, opt-in, no default) — extra
+  worktree folders the hourly `conductor worktrees gc` also cleans, as `[{path, repository, forge?}]`.
+  An entry is removed with `git worktree remove` only when it is not a conductor run's, is clean, has no
+  live process inside, and is either merged or closed and idle 1 h (6 h when a process could not be
+  inspected), or pushed and idle 24 h. Paths must be
+  absolute and never `/`, the home directory or the pool root.
+
 - `FLEET_API_URL` — the server-side base URL for `@fleet/api`. The web client
   prefers it, falls back to `NEXT_PUBLIC_FLEET_API_URL`, and falls back again to
   the fixture set when neither is configured.

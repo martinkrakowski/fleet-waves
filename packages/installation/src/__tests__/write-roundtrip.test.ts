@@ -225,7 +225,7 @@ const fullV2File = {
           'park-release': true,
           'orphan-session': true,
         },
-        worktrees: { retentionHours: 48, maxRemovalsPerPass: 20, passBudgetSeconds: 300, gateJobRetentionDays: 7 },
+        worktrees: { retentionHours: 48, maxRemovalsPerPass: 20, passBudgetSeconds: 300, gateJobRetentionDays: 7, extraRoots: [{ path: '/srv/extra/trees', repository: '/srv/extra/clone', forge: { owner: 'acme', repo: 'app' } }] },
         disk: { minFreePercent: 5, clearFreePercent: 30 },
         archive: { destination: '/mnt/tank/archive/git-archive/<project>', retentionDays: 30 },
       },

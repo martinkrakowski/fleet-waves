@@ -17,10 +17,19 @@
  */
 
 import { randomBytes } from 'node:crypto';
+import { homedir } from 'node:os';
 
 import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
 import { LANE_RUN_TERMINAL_STATES, type ReaperPolicy } from '@fleet/work-execution';
 import type { FleetCliRuntime } from './composition.js';
+import {
+  sweepExtraRoots,
+  type ExtraRootForge,
+  type ExtraRootHost,
+  type ExtraRootRecords,
+  type ExtraRootsSummary,
+} from './conductor-extra-root-gc.js';
+import { createExtraRootHost } from './conductor-extra-root-host.js';
 import { FileLockTimeoutError } from './file-store.js';
 import { RELEASE_HEARTBEAT_MS, RELEASE_LEASE_MS, startLeaseHeartbeat } from './conductor-lease-heartbeat.js';
 import {
@@ -117,6 +126,12 @@ export interface WorktreeGcSummary {
     readonly capped: boolean;
   } | { readonly outcome: 'unknown'; readonly reason: string } | null;
   /**
+   * The extra-root pass (`policy.conductor.reaper.worktrees.extraRoots`): clean entries of merged, closed or pushed
+   * work under the configured roots. `null` when it did not run (none configured, reaper off, deadline, lease lost).
+   * Counts and codes only; a dry run also lists the directory names that would be removed.
+   */
+  readonly extraRoots?: ExtraRootsSummary | null;
+  /**
    * GCPARK1d: the parked-run release pass, run only when `policy.conductor.reaper.repairs['park-release']` is on
    * (default off). Counts by outcome; a release whose worktree was removed but whose fact could not be journalled
    * is listed (run id, pushed branch, saved patch path) so the owner can recover it. `null` when it did not run.
@@ -197,8 +212,10 @@ export interface WorktreeGcInput {
   readonly renewFor?: (leaseMs: number) => Promise<boolean>;
   /** How often the release pass renews its lease; tests only (production: 5 minutes). */
   readonly releaseHeartbeatMs?: number;
-  /** True for every batch after the first of a manual sweep: the release pass runs once per command. */
+  /** True for every batch after the first of a manual sweep: the release and extra-root passes run once per command. */
   readonly skipParkedRelease?: boolean;
+  /** The extra-root pass's host (git, /proc, filesystem); tests only; production uses the real one. */
+  readonly extraRootHost?: ExtraRootHost;
   /** Epoch ms after which no new project or removal batch starts; absent: no limit. */
   readonly deadlineAtMs?: number;
   /** Resume the terminal-run scan after this run id (the previous sweep's `nextCursor`); absent starts from the beginning. */
@@ -419,6 +436,28 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
   } else if (reaper.enabled && orphanRemaining !== undefined && orphanRemaining === 0) {
     capped = true;
   }
+  // The opt-in extra roots: worktrees outside the conductor pool, removed only when every guard holds.
+  let extraRoots: ExtraRootsSummary | null = null;
+  const extraConfigured = reaper.worktrees.extraRoots ?? [];
+  if (
+    reaper.enabled &&
+    extraConfigured.length > 0 &&
+    input.skipParkedRelease !== true &&
+    !(runWorktrees.outcome === 'unknown' && runWorktrees.reason.startsWith('sweep-threw')) &&
+    (input.deadlineAtMs === undefined || Date.now() < input.deadlineAtMs) &&
+    (input.renew === undefined || (await input.renew()))
+  ) {
+    const spent = removedSoFar + (idleWorktrees?.repaired ?? 0) + (orphanWorktrees?.outcome === 'completed' ? orphanWorktrees.removed : 0);
+    const bound = input.maxRemovals === undefined ? undefined : Math.max(0, input.maxRemovals - spent);
+    if (bound === undefined || bound > 0) {
+      extraRoots = await sweepExtraRootsPass(input, bound);
+      if (extraRoots.outcome === 'completed' && extraRoots.capped) {
+        capped = true;
+      }
+    } else {
+      capped = true;
+    }
+  }
   // GCPARK1d: release the worktrees of long-parked runs, only when the opt-in repair is on.
   let parkedRelease: NonNullable<WorktreeGcSummary['parkedRelease']> | null = null;
   if (
@@ -457,6 +496,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     (runWorktrees.nextCursor !== undefined && runWorktrees.nextCursor !== null) ||
     (idleWorktrees !== null && idleWorktrees.unknown > 0) ||
     (orphanWorktrees !== null && orphanWorktrees.outcome === 'unknown') ||
+    (extraRoots !== null && extraRoots.outcome === 'unknown') ||
     parkedReleaseNeedsRetry(parkedRelease);
   return {
     dryRun,
@@ -464,6 +504,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     idleWorktrees,
     orphanWorktrees,
     gateJobs,
+    ...(extraRoots === null ? {} : { extraRoots }),
     ...(parkedRelease === null ? {} : { parkedRelease }),
     retrySoon,
     refusedRunIds,
@@ -703,6 +744,64 @@ async function sweepOrphanWorktrees(
   } catch (error) {
     return { outcome: 'unknown', reason: `sweep-threw:${sweepErrorCode(error)}` };
   }
+}
+
+/** Reads what the conductor records, then runs the extra-root sweep. Never throws. */
+async function sweepExtraRootsPass(input: WorktreeGcInput, maxRemovals: number | undefined): Promise<ExtraRootsSummary> {
+  const { runtime } = input;
+  const reaperRoots = input.reaper.worktrees.extraRoots ?? [];
+  const nowMs = Date.parse(input.nowIso);
+  if (!Number.isFinite(nowMs)) {
+    // An invalid timestamp would make every idle check pass: nothing is swept.
+    return { outcome: 'unknown', reason: 'invalid-now' };
+  }
+  try {
+    const records = await withTimeout(readExtraRootRecords(runtime), WORKTREE_GC_CALL_TIMEOUT_MS * 4, input.hold).catch(() => null);
+    const hosts = runtime.installation !== undefined && 'hosts' in runtime.installation ? (runtime.installation.hosts ?? {}) : {};
+    const poolRoots = Object.values(hosts).map((host) => host.worktreeRoot);
+    const forge = (runtime.execution as { readonly forgeRead?: ExtraRootForge } | undefined)?.forgeRead;
+    return await sweepExtraRoots({
+      roots: reaperRoots,
+      homeDir: homedir(),
+      poolRoots,
+      records,
+      host: input.extraRootHost ?? createExtraRootHost(),
+      ...(forge !== undefined && typeof forge.readPullRequest === 'function' ? { forge } : {}),
+      nowMs,
+      dryRun: input.dryRun,
+      ...(maxRemovals !== undefined ? { maxRemovals } : {}),
+      ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
+      ...(input.renew !== undefined ? { renew: input.renew } : {}),
+    });
+  } catch (error) {
+    return { outcome: 'unknown', reason: `sweep-threw:${sweepErrorCode(error)}` };
+  }
+}
+
+/** Every worktree path and run id the conductor records; null when any read fails (nothing is then removed). */
+async function readExtraRootRecords(runtime: FleetCliRuntime): Promise<ExtraRootRecords | null> {
+  const runs = (runtime.conductor as { readonly laneRunRepository?: { readonly list?: () => Promise<readonly { readonly runId: string }[]> } }).laneRunRepository;
+  const attempts = (runtime.execution as { readonly attemptRepository?: { readonly listAllAttempts?: () => Promise<readonly { readonly worktreePath?: string | null }[]> } } | undefined)?.attemptRepository;
+  const journal = (runtime.execution as { readonly executionJournal?: { readonly listActiveReservations?: () => Promise<readonly { readonly worktreePath?: string | null }[]> } } | undefined)?.executionJournal;
+  if (typeof runs?.list !== 'function' || typeof attempts?.listAllAttempts !== 'function' || typeof journal?.listActiveReservations !== 'function') {
+    return null;
+  }
+  const paths = new Set<string>();
+  const runIds = new Set<string>();
+  for (const run of await runs.list()) {
+    runIds.add(run.runId);
+  }
+  for (const attempt of await attempts.listAllAttempts()) {
+    if (typeof attempt.worktreePath === 'string' && attempt.worktreePath !== '') {
+      paths.add(attempt.worktreePath.replace(/\/+$/, ''));
+    }
+  }
+  for (const reservation of await journal.listActiveReservations()) {
+    if (typeof reservation.worktreePath === 'string' && reservation.worktreePath !== '') {
+      paths.add(reservation.worktreePath.replace(/\/+$/, ''));
+    }
+  }
+  return { paths, runIds };
 }
 
 async function sweepGateJobDirs(
@@ -1254,7 +1353,9 @@ export function worktreeSweepIsNotable(summary: WorktreeGcSummary): boolean {
     (summary.gateJobs?.outcome === 'unknown') ||
     (idle !== null && (idle.repaired > 0 || idle.unknown > 0)) ||
     (summary.orphanWorktrees?.outcome === 'completed' && (summary.orphanWorktrees.removed > 0 || summary.orphanWorktrees.refused > 0)) ||
-    summary.orphanWorktrees?.outcome === 'unknown'
+    summary.orphanWorktrees?.outcome === 'unknown' ||
+    (summary.extraRoots?.outcome === 'completed' && (summary.extraRoots.removed > 0 || summary.extraRoots.refused > 0)) ||
+    summary.extraRoots?.outcome === 'unknown'
   );
 }
 
@@ -1276,6 +1377,7 @@ export type WorktreeGcDecision =
       readonly refusedByCode?: Readonly<Record<string, number>>;
       readonly skippedByReason?: Readonly<Record<string, number>>;
       readonly memoSkipped?: number;
+      readonly extraRoots?: { readonly removed: number; readonly candidates: number; readonly refused: number; readonly skipped: number; readonly uncertain: number; readonly capped: boolean; readonly refusedByCode: Readonly<Record<string, number>> } | { readonly unknown: string };
       readonly orphans?: { readonly removed: number; readonly eligible: number; readonly refused: number; readonly unknown: number; readonly capped: boolean } | { readonly unknown: string };
     };
 
@@ -1296,6 +1398,11 @@ export function decisionOfSummary(summary: WorktreeGcSummary | null, reaperEnabl
     o === null
       ? {}
       : { orphans: o.outcome === 'unknown' ? { unknown: o.reason } : { removed: o.removed, eligible: o.eligible, refused: o.refused, unknown: o.unknown, capped: o.capped } };
+  const x = summary.extraRoots ?? null;
+  const extra =
+    x === null
+      ? {}
+      : { extraRoots: x.outcome === 'unknown' ? { unknown: x.reason } : { removed: x.removed, candidates: x.candidates, refused: x.refused, skipped: x.skipped, uncertain: x.uncertain, capped: x.capped, refusedByCode: x.refusedByCode } };
   const g = summary.gateJobs ?? null;
   const gateJobs: Extract<WorktreeGcDecision, { decision: 'ran' }>['gateJobs'] =
     g === null
@@ -1313,7 +1420,7 @@ export function decisionOfSummary(summary: WorktreeGcSummary | null, reaperEnabl
     return { decision: 'skipped', reason: r.reason };
   }
   if (r.outcome !== 'reaped') {
-    return { decision: 'ran', removed: 0, skipped: 0, refused: 0, capped: false, idle, gateJobs, problem: r.reason, ...orphans };
+    return { decision: 'ran', removed: 0, skipped: 0, refused: 0, capped: false, idle, gateJobs, problem: r.reason, ...orphans, ...extra };
   }
   return {
     decision: 'ran',
@@ -1327,6 +1434,7 @@ export function decisionOfSummary(summary: WorktreeGcSummary | null, reaperEnabl
     ...(r.skippedByReason !== undefined ? { skippedByReason: r.skippedByReason } : {}),
     ...(r.memoSkipped !== undefined ? { memoSkipped: r.memoSkipped } : {}),
     ...orphans,
+    ...extra,
     gateJobs,
   };
 }
@@ -1374,6 +1482,7 @@ function mergeBatches(total: WorktreeGcSummary | null, next: WorktreeGcSummary):
     runWorktrees,
     idleWorktrees: next.idleWorktrees,
     orphanWorktrees: next.orphanWorktrees ?? total.orphanWorktrees ?? null,
+    ...mergedExtraRoots(total.extraRoots, next.extraRoots),
     gateJobs: next.gateJobs ?? total.gateJobs ?? null,
     ...mergedParkedRelease(total.parkedRelease, next.parkedRelease),
     retrySoon: next.retrySoon || parkedReleaseNeedsRetry(total.parkedRelease),
@@ -1385,6 +1494,12 @@ function mergeBatches(total: WorktreeGcSummary | null, next: WorktreeGcSummary):
         }
       : {}),
   };
+}
+
+/** The extra-root pass runs once per manual command (the first batch); a later batch never erases it. */
+function mergedExtraRoots(a: ExtraRootsSummary | null | undefined, b: ExtraRootsSummary | null | undefined): { readonly extraRoots?: ExtraRootsSummary } {
+  const pick = b ?? a ?? null;
+  return pick === null ? {} : { extraRoots: pick };
 }
 
 /** A release pass that did not complete, or left a journal failure, asks for an early retry. */
