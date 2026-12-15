@@ -762,6 +762,25 @@ const REVIEW_FAIL_TEXT =
   '{"verdict":"FAIL","findings":[{"severity":"blocker","file":"packages/example/README.md","line":1,"summary":"example"}]}' +
   '\n```';
 
+/**
+ * A re-review lists the previous round's findings (`- id <id> (<severity>) at <file>:<line>: ...`)
+ * and needs an explicit `[resolved] <id>` verdict for each; a PASS that omits them is unknown.
+ * The fake reviewer answers every listed id as resolved, citing the listed file.
+ */
+function reviewPassTextFor(args: readonly string[]): string {
+  const listed = [...args.join('\n').matchAll(/^- id (\S+) \((?:blocker|major)\) at (\S+?)(?::\d+)?: /gm)];
+  if (listed.length === 0) {
+    return REVIEW_PASS_TEXT;
+  }
+  const findings = listed.map((match) => ({
+    severity: 'nit',
+    file: match[2],
+    line: 1,
+    summary: '[resolved] ' + match[1],
+  }));
+  return '```json\n' + JSON.stringify({ verdict: 'PASS', findings }) + '\n```';
+}
+
 function makeReviewSpawn(verdicts: readonly ('PASS' | 'FAIL')[]) {
   const calls: Array<{ file: string; args: readonly string[] }> = [];
   let index = 0;
@@ -775,7 +794,7 @@ function makeReviewSpawn(verdicts: readonly ('PASS' | 'FAIL')[]) {
     }
     const verdict = verdicts[index] ?? 'PASS';
     index += 1;
-    const text = verdict === 'FAIL' ? REVIEW_FAIL_TEXT : REVIEW_PASS_TEXT;
+    const text = verdict === 'FAIL' ? REVIEW_FAIL_TEXT : reviewPassTextFor(args);
     return {
       exitCode: 0,
       stdout:
