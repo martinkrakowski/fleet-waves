@@ -2361,6 +2361,16 @@ describe('merging state', () => {
     });
   });
 
+  it('CB25: a checks drop with the head CI failed and no round left parks ci-failed-no-rounds', () => {
+    const round2 = record({ round: 2, attemptIds: ['a1', 'a2', 'a3'] });
+    const facts = { ...queueFacts('dropped-fixable'), ci: 'failed' as const };
+    assertDecision(facts, round2, decide(round2, facts), {
+      kind: 'park', reason: 'ci-failed-no-rounds', qualifier: null, parkedFrom: 'merging',
+    });
+    const round0 = record({});
+    assertDecision(facts, round0, decide(round0, facts), { kind: 'enter', to: 'fixing' });
+  });
+
   it('KS7b: a queue veto-hold parks owner-merge; any other final answer parks step-refused merge-enqueue', () => {
     assertDecision(queueFacts('held'), record({}), decide(record({}), queueFacts('held')), {
       kind: 'park', reason: 'owner-merge', qualifier: null, parkedFrom: 'merging',

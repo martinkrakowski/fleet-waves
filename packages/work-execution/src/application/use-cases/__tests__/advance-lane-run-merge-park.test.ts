@@ -1088,11 +1088,18 @@ describe('AdvanceLaneRunUseCase merge-enqueue (KS7b)', () => {
   it('other queue parks wait for the queue; they never map to the run', async () => {
     const harness = await queueHarness();
     await advance(harness);
-    for (const reason of ['conflict', 'checks', 'threads', 'premerge', 'macos', 'forge-error', 'update-refused', 'owner-merge'] as const) {
+    for (const reason of ['conflict', 'threads', 'premerge', 'macos', 'forge-error', 'update-refused', 'owner-merge'] as const) {
       harness.queue[0] = { ...harness.queue[0]!, state: 'parked', reason };
       expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'merge-train' });
     }
     expect(await resultsOf(harness, enqueueKey())).toEqual([]);
+  });
+
+  it('CB25: a queue entry parked for failed checks is journalled as the checks drop, so the run leaves merging', async () => {
+    const harness = await queueHarness();
+    await advance(harness);
+    harness.queue[0] = { ...harness.queue[0]!, state: 'parked', reason: 'checks' };
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'merge-dropped', detail: 'checks' });
   });
 
   it('an unreadable, absent or wrongly shaped queue answer waits and never reaches merged', async () => {

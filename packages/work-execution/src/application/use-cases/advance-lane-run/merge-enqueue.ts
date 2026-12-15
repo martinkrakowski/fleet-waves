@@ -153,6 +153,42 @@ function finalAnswerOf(tip: QueueEntryView): {
   return null;
 }
 
+/**
+ * CB25: the run's entry is parked for failed required checks: a conclusive failure at its head,
+ * read by the run like the checks drop.
+ */
+function isParkedForChecks(tip: QueueEntryView | null): boolean {
+  return tip !== null && tip.state === 'parked' && tip.reason === 'checks';
+}
+
+/**
+ * CB25: the head's required checks failed conclusively while the run sits in `merging`: read
+ * either from `CiStatePort` (head-verified) or from the queue entry parked for checks. The entry is
+ * dropped best effort (never a merge on a red head; a refused or unwired drop does not hold the
+ * run), then the checks drop is journalled, which the decider answers with a fix round or a park.
+ * A merging entry is the queue's: it waits. Pending, unknown and passed checks never reach here.
+ */
+async function settleRedChecks(
+  ctx: AdvanceStepContext,
+  decision: ReconcileDecision,
+  request: AdvanceLaneRunRequest,
+  tip: QueueEntryView | null,
+  deadlineIso: string,
+): Promise<AdvanceLaneRunResult> {
+  if (tip !== null && tip.state === 'merging') {
+    return WAIT;
+  }
+  const mergeQueue = ctx.deps.mergeQueue;
+  if (tip !== null && !TERMINAL_STATES.includes(tip.state) && typeof mergeQueue?.dropMergeEntry === 'function') {
+    try {
+      await mergeQueue.dropMergeEntry({ entryId: tip.entryId, deadlineIso });
+    } catch {
+      // best effort: the journalled drop below is what the run acts on
+    }
+  }
+  return appendFinal(ctx, request, decision, 'completed', 'merge-dropped', 'checks');
+}
+
 async function appendFinal(
   ctx: AdvanceStepContext,
   request: AdvanceLaneRunRequest,
@@ -450,8 +486,15 @@ export async function reconcileMergeEnqueue(
   if (forceStop) {
     return settleForceStop(ctx, decision, request, tip, inputs.deadlineIso);
   }
+  const redChecks = gathered.facts.state === 'merging' && gathered.facts.ci === 'failed';
   if (tip === null) {
+    if (redChecks) {
+      return settleRedChecks(ctx, decision, request, null, inputs.deadlineIso);
+    }
     return enqueueEntry(ctx, record, decision, request, inputs, mintedId);
+  }
+  if (isParkedForChecks(tip) || (redChecks && finalAnswerOf(tip) === null)) {
+    return settleRedChecks(ctx, decision, request, tip, inputs.deadlineIso);
   }
   const final = finalAnswerOf(tip);
   if (final === null) {

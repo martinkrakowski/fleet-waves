@@ -4,7 +4,7 @@
 // refusal tokens and never appends a final result.
 import { describe, expect, it } from 'vitest';
 
-import { performMergeEnqueue } from '../advance-lane-run/merge-enqueue.js';
+import { performMergeEnqueue, reconcileMergeEnqueue } from '../advance-lane-run/merge-enqueue.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from '../advance-lane-run/step-context.js';
 import type { AdvanceLaneRunRequest } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { EnqueueMergePort } from '../../ports/in/EnqueueMergePort.in-port.js';
@@ -80,5 +80,100 @@ describe('merge-enqueue under a killall halt (KA3-1)', () => {
     expect(JSON.parse(JSON.stringify(result))).toEqual({ outcome: "waiting", reason: "merge-train" });
     // Exactly the intent was journalled — no final `refused` result.
     expect(appended.map((entry) => entry.kind)).toEqual(['intent']);
+  });
+});
+
+// CB25: a run in `merging` whose head has failed required checks leaves the wait.
+describe('merge-enqueue reconcile on red checks (CB25)', () => {
+  const MINTED = '01JB00000000000000000000AA';
+  type Entry = Record<string, unknown>;
+  const entry = (state: string, reason: string | null): Entry => ({
+    repository: { owner: 'fleet', repo: 'v2' }, pullRequest: 7, entryId: MINTED, state, reason,
+    supersedes: null, headOid: HEAD_SHA, runId: RUN_ID,
+  });
+  const setup = (ci: string, entries: Entry[], state = 'merging') => {
+    const appended: Record<string, unknown>[] = [];
+    const dropped: string[] = [];
+    const enqueued: string[] = [];
+    const keyResult = laneRunMergeEnqueueKey(RUN_ID, 0, HEAD12);
+    const key = keyResult.ok ? keyResult.key : '';
+    const ctx = {
+      deps: {
+        enqueueMerge: { enqueue: async (c: { entryId: string }) => { enqueued.push(c.entryId); return { outcome: 'created' }; } },
+        mergeQueue: {
+          listMergeEntries: async () => entries,
+          dropMergeEntry: async (c: { entryId: string }) => { dropped.push(c.entryId); return { outcome: 'dropped' }; },
+        },
+        forgeRepository: { owner: 'fleet', repo: 'v2' },
+        newUlid: () => '01JB00000000000000000000ZZ',
+        runJournal: {
+          append: async (e: Record<string, unknown>) => { appended.push(e); return { outcome: 'appended', entry: e }; },
+          listForRun: async () => [],
+          listForKey: async () => [{ kind: 'intent', mintedId: MINTED }],
+        },
+      },
+    } as unknown as AdvanceStepContext;
+    const gathered = {
+      facts: { head12: HEAD12, ci, state, stopMode: null, halted: false },
+      deadlineUnknown: false,
+      latestAttempt: { artifacts: { headCommit: HEAD_SHA } },
+      attemptRecords: [],
+    } as unknown as GatheredLaneRunFacts;
+    const record = { runId: RUN_ID, prNumber: 7, tier: 2, round: 0 } as unknown as LaneRunRecord;
+    const decision = { kind: 'reconcile', step: 'merge-enqueue', key } as const;
+    const request = { runId: RUN_ID, nowIso: '2026-12-15T12:00:00.000Z' } as AdvanceLaneRunRequest;
+    return { ctx, record, gathered, decision, request, appended, dropped, enqueued };
+  };
+  const finals = (appended: Record<string, unknown>[]) => appended.filter((e) => e.kind === 'result');
+
+  it('failed checks with a waiting entry drop it and journal the checks drop', async () => {
+    const t = setup('failed', [entry('awaiting-checks', null)]);
+    const result = await reconcileMergeEnqueue(t.ctx, t.record, t.gathered, t.decision, t.request);
+    expect(result).toMatchObject({ outcome: 'acted', reasonCode: 'merge-dropped', detail: 'checks' });
+    expect(t.dropped).toEqual([MINTED]);
+    expect(finals(t.appended)).toHaveLength(1);
+  });
+
+  it('failed checks with no queue entry journal the drop and never enqueue the red head', async () => {
+    const t = setup('failed', []);
+    const result = await reconcileMergeEnqueue(t.ctx, t.record, t.gathered, t.decision, t.request);
+    expect(result).toMatchObject({ outcome: 'acted', reasonCode: 'merge-dropped', detail: 'checks' });
+    expect(t.enqueued).toEqual([]);
+  });
+
+  it('an entry parked for checks is journalled as the checks drop', async () => {
+    const t = setup('unknown', [entry('parked', 'checks')]);
+    const result = await reconcileMergeEnqueue(t.ctx, t.record, t.gathered, t.decision, t.request);
+    expect(result).toMatchObject({ outcome: 'acted', reasonCode: 'merge-dropped', detail: 'checks' });
+  });
+
+  it('failed checks never touch an entry that is already merging', async () => {
+    const t = setup('failed', [entry('merging', null)]);
+    const result = await reconcileMergeEnqueue(t.ctx, t.record, t.gathered, t.decision, t.request);
+    expect(JSON.parse(JSON.stringify(result))).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+    expect(t.dropped).toEqual([]);
+    expect(finals(t.appended)).toEqual([]);
+  });
+
+  it.each(['pending', 'unknown'])('%s checks keep waiting with nothing journalled or dropped', async (ci) => {
+    const t = setup(ci, [entry('awaiting-checks', null)]);
+    const result = await reconcileMergeEnqueue(t.ctx, t.record, t.gathered, t.decision, t.request);
+    expect(JSON.parse(JSON.stringify(result))).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+    expect(t.dropped).toEqual([]);
+    expect(finals(t.appended)).toEqual([]);
+  });
+
+  it('green checks still journal the merge once the queue merged the head', async () => {
+    const t = setup('passed', [entry('merged', null)]);
+    const result = await reconcileMergeEnqueue(t.ctx, t.record, t.gathered, t.decision, t.request);
+    expect(result).toMatchObject({ outcome: 'acted', reasonCode: 'merged' });
+    expect(t.dropped).toEqual([]);
+  });
+
+  it('green checks with a queued entry keep waiting', async () => {
+    const t = setup('passed', [entry('ready', null)]);
+    const result = await reconcileMergeEnqueue(t.ctx, t.record, t.gathered, t.decision, t.request);
+    expect(JSON.parse(JSON.stringify(result))).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+    expect(t.dropped).toEqual([]);
   });
 });
