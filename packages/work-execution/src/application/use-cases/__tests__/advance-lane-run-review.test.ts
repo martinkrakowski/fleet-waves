@@ -3996,6 +3996,52 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
     expect(recorded).toHaveLength(0);
   });
 
+  it('more prior findings than the cap are never truncated: the strict verdict runs and journals the reason', async () => {
+    const many: ReviewRequestFinding[] = Array.from({ length: 51 }, (_unused, index) => ({
+      findingId: 'rcpt-prior:m-' + String(index),
+      severity: 'major' as const,
+      summary: 'old defect ' + String(index),
+      filePath: 'src/a.ts',
+      line: index + 1,
+    }));
+    const { harness, recorded } = await roundOneHarness();
+    Object.assign(harness.deps, {
+      reviewRequest: {
+        ...harness.deps.reviewRequest,
+        findLatestReceiptOfKind: async (request: { attemptId: string }) =>
+          request.attemptId === 'attempt-example-1'
+            ? {
+                outcome: 'found' as const,
+                receipt: {
+                  receiptId: 'rcpt-prior',
+                  requestId: 'review-prior',
+                  kind: 'code-review' as const,
+                  reviewerModel: 'review-model-1',
+                  candidateHeadSha: COMMIT_A,
+                  verdict: 'failed' as const,
+                  findings: many,
+                },
+              }
+            : { outcome: 'not-found' as const },
+      },
+    });
+    // 50 resolved, the 51st omitted, and one major in an untouched file.
+    answerWith(harness, [
+      ...many.slice(0, 50).map((prior, index) => ({
+        findingId: 'rcpt-1:r-' + String(index),
+        severity: 'nit' as const,
+        summary: '[resolved] ' + prior.findingId,
+        filePath: 'src/a.ts',
+        line: 1,
+      })),
+      NEW_MAJORS[0]!,
+    ]);
+    const result = await advance(harness);
+    expect(harness.reviewRequests[0]?.reReview).toBeUndefined();
+    expect(result).toMatchObject({ outcome: 'acted', reasonCode: 'review-failed', detail: 'prior-findings-over-cap' });
+    expect(recorded).toHaveLength(0);
+  });
+
   it('a crash-recovered reconcile stays strict: no scoping without the prior verdicts', async () => {
     const { harness, recorded } = await roundOneHarness();
     const key = roundKey(1, HEAD12_B);

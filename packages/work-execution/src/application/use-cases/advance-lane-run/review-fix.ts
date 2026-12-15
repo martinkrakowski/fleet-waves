@@ -403,13 +403,16 @@ interface ReReviewScope {
   readonly fixFiles: readonly string[];
 }
 
+/** At most this many prior findings are scoped; more means the strict verdict. */
+const MAX_RE_REVIEW_PRIOR_FINDINGS = 50;
+
 async function reReviewContextOf(
   ctx: AdvanceStepContext,
   gathered: GatheredLaneRunFacts,
   latest: AttemptRecord,
   head: string,
   round: number,
-): Promise<ReReviewScope | undefined> {
+): Promise<ReReviewScope | 'over-cap' | undefined> {
   const reviewRequest = ctx.deps.reviewRequest;
   if (reviewRequest === undefined || round < 1) {
     return undefined;
@@ -451,6 +454,10 @@ async function reReviewContextOf(
     );
     const changed = await changedPathsOf(ctx, gathered, prior, priorHead);
     const inScope = inScopeFindingsOf(blocking, changed, prior.worktreePath);
+    // Never truncate: more prior findings than the cap means no scoping at all.
+    if (inScope.length > MAX_RE_REVIEW_PRIOR_FINDINGS) {
+      return 'over-cap';
+    }
     const priorFindings: ReReviewPriorFinding[] = [];
     for (const finding of inScope) {
       if (finding.severity === 'blocker' || finding.severity === 'major') {
@@ -473,7 +480,7 @@ async function reReviewContextOf(
     if (fixFiles === null) {
       return undefined;
     }
-    return { context: { fixBaseSha: priorHead, priorFindings: priorFindings.slice(0, 50) }, fixFiles };
+    return { context: { fixBaseSha: priorHead, priorFindings }, fixFiles };
   } catch {
     return undefined;
   }
@@ -816,8 +823,10 @@ export async function performReview(
     briefPackageDigest = latest.briefDigest;
   }
   // Owner decision 2026-12-15: a code-review at round >= 1 is scoped.
-  const reReview: ReReviewScope | undefined =
+  const reReviewRead =
     decision.step === 'code-review' ? await reReviewContextOf(ctx, gathered, latest, head, decision.round) : undefined;
+  const priorOverCap = reReviewRead === 'over-cap';
+  const reReview: ReReviewScope | undefined = reReviewRead === 'over-cap' ? undefined : reReviewRead;
   let outcome: ReviewRequestResult;
   try {
     outcome = await ctx.deps.reviewRequest!.requestReview({
@@ -928,7 +937,9 @@ export async function performReview(
       : outcome.outcome === 'receipt' && mapped.reasonCode === 'review-failed'
         ? await reviewScopeDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped)
         : mapped;
-  return finishReviewCleared(reviewDecision, resolved.result, resolved.reasonCode, resolved.detail);
+  // An unscoped (strict) verdict because the prior findings exceeded the cap says so.
+  const detail = priorOverCap && resolved.detail === null ? 'prior-findings-over-cap' : resolved.detail;
+  return finishReviewCleared(reviewDecision, resolved.result, resolved.reasonCode, detail);
 }
 
 /**
