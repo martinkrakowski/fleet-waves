@@ -74,6 +74,9 @@ const RUNTIME_ONLY = new Set([
   "FLEET_SENTINEL_WORKTREE_CLONE",
   "FLEET_SENTINEL_WORKTREE_FS",
   "FLEET_SENTINEL_WORKTREE_LIMIT",
+  // Operator-host switch read once by the hostd pull agent (apps/hostd/src/pull-main.ts) to admit the non-launching shadow
+  // `lane.dispatch`; tests set it for the code under test. Never a runner allowlist entry, and no build or test output depends on it.
+  "FLEET_PULL_SHADOW",
   // Asserted STRIPPED from a lane child process environment by spawn-run-child-env.test.ts,
   // which sets and restores them on process.env around each case; never read for behaviour.
   "HTTPS_PROXY",
