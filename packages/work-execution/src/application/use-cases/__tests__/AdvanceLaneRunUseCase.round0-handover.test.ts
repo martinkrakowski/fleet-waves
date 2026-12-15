@@ -1055,7 +1055,7 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
       { wireRecovery: true },
     );
     const run = await collectBodyWith(harness, [
-      { outcome: 'unknown', reason: 'the lane diff check could not run' },
+      { outcome: 'unknown', reason: 'the lane diff check could not run', step: 'diff', code: 'diff-error' },
     ]);
     expect(run.result).toMatchObject({ result: 'ambiguous', reasonCode: 'edit-only-unknown' });
     expect(harness.preserveRequests).toEqual([]);
