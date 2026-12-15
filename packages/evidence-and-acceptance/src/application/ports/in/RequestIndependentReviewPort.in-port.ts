@@ -5,6 +5,7 @@
  */
 
 import type { ReceiptSubject, ReviewKind, ReviewReceiptRecord } from '../../../domain/evidence-records.js';
+import type { ReReviewContext } from '../../../domain/review-rereview.js';
 import type { ReviewTransportDiagnostic, ReviewUnavailableCode } from '../out/IndependentReviewPort.out-port.js';
 
 export interface RequestIndependentReviewRequest {
@@ -23,6 +24,8 @@ export interface RequestIndependentReviewRequest {
   readonly requestId?: string;
   /** The frozen brief; only meaningful with `kind` (a brief-check review answers against it). */
   readonly briefText?: string;
+  /** A code-review after a fix round: the previous round's findings and the fix-diff base (owner decision 2026-12-15). */
+  readonly reReview?: ReReviewContext;
   /**
    * What the review is about. Absent reads as the attempt (`attemptId` at
    * `candidateHeadSha`); a `chain` subject is a combined pre-merge review.
