@@ -169,7 +169,7 @@ interface Setup {
 
 function setup(
   executor: JobExecutor,
-  options: { readonly registered?: readonly string[]; readonly refuse?: (entry: AuditEntry) => boolean; readonly events?: string[]; readonly hold?: (entry: AuditEntry) => Promise<void> | undefined; readonly maxJobs?: number } = {},
+  options: { readonly registered?: readonly string[]; readonly refuse?: (entry: AuditEntry) => boolean; readonly events?: string[]; readonly hold?: (entry: AuditEntry) => Promise<void> | undefined; readonly maxJobs?: number; readonly admittedWriteVerbs?: ReadonlySet<string> } = {},
 ): Setup {
   const h = harness();
   const c = clock();
@@ -200,6 +200,7 @@ function setup(
     clearTimer: c.clearTimer,
     maxJobs: options.maxJobs ?? 10,
     killGraceMs: 200,
+    ...(options.admittedWriteVerbs === undefined ? {} : { admittedWriteVerbs: options.admittedWriteVerbs }),
   });
   return { h, c, entries, lines, loop };
 }
@@ -451,6 +452,79 @@ describe('runJobLoop verbs, journal and results', () => {
     ]);
     expect(events).toEqual([]);
     expect(s.entries.some((entry) => entry.outcome === 'intent')).toBe(false);
+  });
+
+  const LANE_ARGS = {
+    repository: 'org/repo',
+    worktree: '/wt/a',
+    briefRef: '.lane/brief.md',
+    attemptId: 'attempt-1',
+    jobId: 'job-1',
+    leaseId: 'lease-1',
+    epoch: 1,
+    seat: { model: 'provider/model-1' },
+    timeoutSeconds: 600,
+    baseCommit: 'a'.repeat(40),
+  };
+  const LANE_RESULT = { outcome: 'refused', sessionId: null, reason: 'shadow-mode-not-launched' };
+
+  async function runVerbJobs(
+    verbs: readonly string[],
+    options: { readonly registered: readonly string[]; readonly admittedWriteVerbs?: ReadonlySet<string> },
+  ) {
+    const calls: string[] = [];
+    const executor: JobExecutor = async (frame) => {
+      calls.push(frame.verb);
+      return { ok: true, result: LANE_RESULT };
+    };
+    const s = setup(executor, options);
+    for (const [index, verb] of verbs.entries()) {
+      const id = `job-${index + 1}`;
+      const epoch = index + 1;
+      s.h.push(grant(s.c.now(), { epoch, jobId: id, leaseId: `lease-${index + 1}` }));
+      s.h.push(
+        job(s.c.now(), {
+          epoch,
+          jobId: id,
+          leaseId: `lease-${index + 1}`,
+          verb,
+          args: verb === 'lane.dispatch' ? { ...LANE_ARGS, jobId: id, leaseId: `lease-${index + 1}`, epoch } : {},
+        }),
+      );
+      await waitUntil(() => s.entries.some((entry) => entry.id === `${id}/result`));
+    }
+    s.h.end();
+    return { ends: await s.loop, calls, s };
+  }
+
+  it('flag absent means lane.dispatch is not advertised and job-loop refuses it', async () => {
+    const { ends, calls, s } = await runVerbJobs(['lane.dispatch'], { registered: ['host.probe', 'lane.dispatch'] });
+    expect(ends).toEqual([{ jobId: 'job-1', epoch: 1, end: 'refused-verb' }]);
+    expect(calls).toEqual([]);
+    expect(s.entries.some((entry) => entry.outcome === 'intent')).toBe(false);
+  });
+
+  it('flag present admits only lane.dispatch; other write verbs still refused', async () => {
+    const admitted = await runVerbJobs(['lane.dispatch', 'gate.start', 'nope.verb'], {
+      registered: ['host.probe', 'gate.start', 'lane.dispatch'],
+      admittedWriteVerbs: new Set(['lane.dispatch']),
+    });
+    expect(admitted.ends).toEqual([
+      { jobId: 'job-1', epoch: 1, end: 'ok' },
+      { jobId: 'job-2', epoch: 2, end: 'refused-verb' },
+      { jobId: 'job-3', epoch: 3, end: 'refused-verb' },
+    ]);
+    expect(admitted.calls).toEqual(['lane.dispatch']);
+    expect(outcomesOf(admitted.s.h.sent)[0]).toEqual({ ok: true, result: LANE_RESULT });
+    expect(admitted.s.entries.filter((entry) => entry.outcome === 'intent').map((entry) => entry.verb)).toEqual(['lane.dispatch']);
+
+    const wrongVerb = await runVerbJobs(['gate.start'], {
+      registered: ['host.probe', 'gate.start'],
+      admittedWriteVerbs: new Set(['gate.start']),
+    });
+    expect(wrongVerb.ends).toEqual([{ jobId: 'job-1', epoch: 1, end: 'refused-verb' }]);
+    expect(wrongVerb.calls).toEqual([]);
+    expect(wrongVerb.s.entries.some((entry) => entry.outcome === 'intent')).toBe(false);
   });
 
   it('invalid args are refused before the intent is audited', async () => {
