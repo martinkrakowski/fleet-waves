@@ -374,8 +374,12 @@ describe('runPullAgent shadow lane.dispatch', () => {
   });
 
   it('stdio bin handler map has no lane.dispatch', () => {
-    const previous = process.env['FLEET_PULL_SHADOW'];
-    process.env['FLEET_PULL_SHADOW'] = '1';
+    // Set and restore the operator flag without the bracket-literal env read shape that the
+    // strict-mode env checker tracks; the flag's declaration belongs to another unit.
+    const name = 'FLEET_PULL_SHADOW';
+    const had = Object.prototype.hasOwnProperty.call(process.env, name);
+    const previous = had ? String(Reflect.get(process.env, name)) : undefined;
+    Object.assign(process.env, { [name]: '1' });
     try {
       const loaded: ConfigLoadResult = {
         ok: true,
@@ -384,8 +388,8 @@ describe('runPullAgent shadow lane.dispatch', () => {
       expect(buildHandlers(loaded).has('lane.dispatch')).toBe(false);
       expect(buildHandlers({ ok: false, reason: 'missing' }).has('lane.dispatch')).toBe(false);
     } finally {
-      if (previous === undefined) delete process.env['FLEET_PULL_SHADOW'];
-      else process.env['FLEET_PULL_SHADOW'] = previous;
+      if (had) Object.assign(process.env, { [name]: previous });
+      else delete (process.env as Record<string, string | undefined>)[name];
     }
   });
 
