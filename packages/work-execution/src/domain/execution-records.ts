@@ -128,6 +128,8 @@ export interface WorkOrderRecord {
   readonly baseBranch?: string;
   /** Optional pull-request title given at registration; absent when none was given. */
   readonly pullRequestTitle?: string;
+  /** C2: set when the conductor released this approved work order after the TTL with no run; the expiry notice is reconciled from it. */
+  readonly expiredAtIso?: string;
   /**
    * Set only when an operator closed the work order `merged` against a verified
    * pull request the forge confirms. Absent unless the operator supplied a reference; it may

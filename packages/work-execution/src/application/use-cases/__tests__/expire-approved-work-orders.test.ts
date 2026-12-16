@@ -207,19 +207,6 @@ describe('ExpireApprovedWorkOrdersUseCase (C2)', () => {
     expect(attention).not.toHaveBeenCalled();
   });
 
-  it('a refused or throwing attention item means no expiry this pass, and the next pass retries', async () => {
-    const s = stores();
-    await s.workOrderRepo.saveWorkOrder(workOrder('wo-1'));
-    const refusing = vi.fn(async () => ({ outcome: 'refused', code: 'store-unreadable' }));
-    expect(await useCase(s, refusing).expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: [] });
-    const throwing = vi.fn(async (): Promise<unknown> => { throw new Error('down'); });
-    expect(await useCase(s, throwing).expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: [] });
-    expect((await s.workOrderRepo.findWorkOrderById('wo-1'))?.state).toBe('approved');
-    expect(await s.executionJournal.listJournalEntriesForAttempt('work-order-expired-wo-1')).toHaveLength(0);
-
-    expect(await useCase(s, vi.fn(raised)).expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: ['wo-1'] });
-  });
-
   it('halted time never counts: a pass right after a halt lifts expires nothing, a full TTL later it does', async () => {
     const s = stores();
     await s.workOrderRepo.saveWorkOrder(workOrder('wo-1'));
@@ -251,6 +238,76 @@ describe('ExpireApprovedWorkOrdersUseCase (C2)', () => {
     expect(await useCase(c, attention, { maxActiveRuns: 1 }).expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: [] });
     expect(attention).not.toHaveBeenCalled();
     expect(await useCase(c, attention, { maxActiveRuns: 2 }).expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: ['wo-cap'] });
+  });
+
+  it('a lost compare-and-set leaves no attention item and no journal entry', async () => {
+    const s = stores();
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-1'));
+    const attention = vi.fn(raised);
+    const losing = {
+      ...s,
+      workOrderRepo: {
+        listWorkOrdersByProject: (id?: string) => s.workOrderRepo.listWorkOrdersByProject(id),
+        findWorkOrderById: (id: string) => s.workOrderRepo.findWorkOrderById(id),
+        saveWorkOrder: async () => { throw new Error('stale revision'); },
+      },
+    };
+
+    expect(await useCase(losing, attention).expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: [] });
+    expect(attention).not.toHaveBeenCalled();
+    expect(await s.executionJournal.listJournalEntriesForAttempt('work-order-expired-wo-1')).toHaveLength(0);
+  });
+
+  it('crash after the save: the next pass emits the missing notice once, keyed by order id', async () => {
+    const s = stores();
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-1'));
+    const refusing = vi.fn(async () => ({ outcome: 'refused', code: 'store-unreadable' }));
+    // The save lands, the notice cannot be recorded (as in a crash right after the save).
+    expect(await useCase(s, refusing).expireApprovedWorkOrders(PAST)).toMatchObject({ outcome: 'completed' });
+    const saved = await s.workOrderRepo.findWorkOrderById('wo-1');
+    expect(saved).toMatchObject({ state: 'stopped', expiredAtIso: PAST });
+    expect(await s.executionJournal.listJournalEntriesForAttempt('work-order-expired-wo-1')).toHaveLength(0);
+
+    const attention = vi.fn(raised);
+    const expiry = useCase(s, attention);
+    await expiry.expireApprovedWorkOrders(PAST);
+    await expiry.expireApprovedWorkOrders(PAST);
+    expect(attention).toHaveBeenCalledTimes(1);
+    expect(await s.executionJournal.listJournalEntriesForAttempt('work-order-expired-wo-1')).toHaveLength(1);
+  });
+
+  it('a stopped order without the expiry marker never gets a notice', async () => {
+    const s = stores();
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-closed', { state: 'stopped' }));
+    const attention = vi.fn(raised);
+    await useCase(s, attention).expireApprovedWorkOrders(PAST);
+    expect(attention).not.toHaveBeenCalled();
+  });
+
+  it('interleaving: a prerequisite, a live overlapping order or the cap that appears after the first read stops the expiry', async () => {
+    for (const appear of ['prerequisite', 'overlap', 'cap'] as const) {
+      const s = stores();
+      await s.workOrderRepo.saveWorkOrder(workOrder('wo-1'));
+      const attention = vi.fn(raised);
+      const exclusive = async <T>(work: () => Promise<T>) => {
+        if (appear === 'prerequisite') {
+          await s.workOrderRepo.saveWorkOrder(workOrder('wo-1', { revision: 1, prerequisiteWorkOrderIds: ['wo-missing'] }));
+        } else if (appear === 'overlap') {
+          await s.workOrderRepo.saveWorkOrder(workOrder('wo-live', { state: 'implementing', updatedAtIso: PAST }));
+          await s.runRepo.create({ ...runFor('wo-live'), runId: 'run-01JB000000000000000000000B' });
+        } else {
+          await s.executionJournal.saveCapacityReservation({
+            id: 'res-1', attemptId: 'attempt-9', hostId: 'host-1', hostName: 'host-1', slotIndex: 0, held: true,
+            workOrderId: 'wo-other', reservedAtIso: PAST, releasedAtIso: null,
+          } as never);
+        }
+        return { outcome: 'ran' as const, value: await work() };
+      };
+
+      expect(await useCase(s, attention, { exclusive, maxActiveRuns: 1 }).expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: [] });
+      expect((await s.workOrderRepo.findWorkOrderById('wo-1'))?.state).toBe('approved');
+      expect(attention).not.toHaveBeenCalled();
+    }
   });
 
   it('is restart safe: a crash after the attention and journal steps replays without a second journal entry', async () => {
