@@ -1,13 +1,21 @@
 import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 
+import { laneRunOwnedPathsOverlap } from './lane-run-packages.js';
+
 /**
  * Keys that must never survive into a fan-out result: an own `__proto__`,
- * `constructor` or `prototype` key on untrusted input is a
+ * `constructor` or `prototype` key anywhere in the untrusted input is a
  * prototype-pollution attempt and is refused, never returned as a seat,
  * winner or part. The snapshot output is a null-prototype frozen record, so
  * these keys survive snapshotting as ordinary own keys and are refused here.
  */
 const POLLUTING_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
+const DEFAULT_SEAT_COUNT = 2;
+const MAX_SEAT_COUNT = 3;
+const MAX_SUB_LANES = 3;
+const MIN_SUB_LANES = 2;
+const SPLIT_REPOSITORY = 'split-parent';
 
 /**
  * proxyDetectorOf – returns the supplied detector if it is a function,
@@ -28,59 +36,133 @@ function isRecordSnapshot(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Checks a record and, bounded by the snapshot limits, every nested plain record. */
-function hasNoPollutingKeysDeep(record: Record<string, unknown>): boolean {
-  for (const key of Object.keys(record)) {
-    if (POLLUTING_KEYS.has(key)) {
-      return false;
-    }
-    const entry = record[key];
-    if (isRecordSnapshot(entry) && !hasNoPollutingKeysDeep(entry)) {
-      return false;
-    }
+/** Checks a snapshotted value and, through records and arrays, every nested value. */
+function hasNoPollutingKeys(value: unknown): boolean {
+  if (Array.isArray(value)) {
+    return value.every((item) => hasNoPollutingKeys(item));
   }
-  return true;
+  if (!isRecordSnapshot(value)) {
+    return true;
+  }
+  return Object.keys(value).every(
+    (key) => !POLLUTING_KEYS.has(key) && hasNoPollutingKeys(value[key]),
+  );
 }
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }
 
+/** A repository-relative path: no surrounding whitespace, no empty, `.` or `..` segment. */
+function isUsablePath(value: unknown): value is string {
+  return typeof value === 'string'
+    && value.trim() === value
+    && value.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..');
+}
+
+function isPathList(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((item) => isUsablePath(item));
+}
+
+function isIdList(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((item) => isNonEmptyString(item));
+}
+
+/** Whether `path` is `parent` itself or lies below it on a `/` boundary. */
+function isWithin(path: string, parent: string): boolean {
+  return path === parent || path.startsWith(`${parent}/`);
+}
+
 /**
- * selectFanOutSeats – pick the seats that are eligible for a best-of-N fan-out.
- * Untrusted input is read ONLY once through snapshotPlainData (the injected
- * isProxy detector stops Proxies before any trap runs).  After snapshotting
- * the shape is validated: the input must be a plain record (not null, not an
- * array, no prototype-polluting keys) and every seat entry must itself be a
- * plain record.  Every refusal is a typed result; never throws.
+ * The underlying model family of a model id. This is a copy of
+ * `underlyingModelFamily` in `@fleet/evidence-and-acceptance` (and of the
+ * installation copy): the domain may not import another context, so the
+ * three bodies are kept identical and must change together.
+ */
+function underlyingModelFamily(model: string): string {
+  let value = model.trim().toLowerCase();
+  const hashIndex = value.indexOf('#');
+  if (hashIndex !== -1) {
+    value = value.slice(0, hashIndex);
+  }
+  const separatorIndex = value.lastIndexOf('/');
+  if (separatorIndex !== -1) {
+    value = value.slice(separatorIndex + 1);
+  }
+  const specialIndex = value.search(/[:@]/);
+  if (specialIndex !== -1) {
+    value = value.slice(0, specialIndex);
+  }
+  const letters = /^[a-z]*/.exec(value);
+  return letters === null ? '' : letters[0];
+}
+
+/**
+ * The underlying model family of a seat entry, or `null` when the entry is not a
+ * seat record with a non-empty string `tool` and `model` whose model yields a
+ * non-empty family.
+ */
+function seatFamilyOf(entry: unknown): string | null {
+  if (!isRecordSnapshot(entry) || !isNonEmptyString(entry.tool) || !isNonEmptyString(entry.model)) {
+    return null;
+  }
+  const family = underlyingModelFamily(entry.model);
+  return family === '' ? null : family;
+}
+
+/**
+ * selectFanOutSeats – pick N seats for a best-of-N fan-out, in plan order, with
+ * pairwise distinct underlying model families. `seatCount` defaults to 2 and
+ * must be an integer from 2 to 3. Untrusted input is read ONLY once through
+ * snapshotPlainData (the injected isProxy detector stops Proxies before any trap
+ * runs). Every seat entry is validated, not only the selected ones. Every
+ * refusal is a typed result; never throws.
  */
 export function selectFanOutSeats(
   input: unknown,
   isProxy?: IsProxy,
-): { kind: 'invalid-input' } | { kind: 'ok'; seats: readonly string[] } {
+  seatCount?: number,
+): { kind: 'invalid-input' } | { kind: 'fan-out-seats-exhausted' } | { kind: 'ok'; seats: readonly string[] } {
+  const wanted = seatCount === undefined ? DEFAULT_SEAT_COUNT : seatCount;
+  if (!Number.isInteger(wanted) || wanted < DEFAULT_SEAT_COUNT || wanted > MAX_SEAT_COUNT) {
+    return { kind: 'invalid-input' };
+  }
   const detector = proxyDetectorOf(isProxy);
   const snap = snapshotPlainData(input, detector);
-  if (!snap.ok || !isRecordSnapshot(snap.value) || !hasNoPollutingKeysDeep(snap.value)) {
+  if (!snap.ok || !isRecordSnapshot(snap.value) || !hasNoPollutingKeys(snap.value)) {
     return { kind: 'invalid-input' };
   }
   const record = snap.value;
-  for (const key of Object.keys(record)) {
-    const entry = record[key];
-    if (!isRecordSnapshot(entry) || !hasNoPollutingKeysDeep(entry)) {
+  const seatIds = Object.keys(record);
+  if (seatIds.length === 0) {
+    return { kind: 'invalid-input' };
+  }
+  const seats: string[] = [];
+  const families = new Set<string>();
+  for (const seatId of seatIds) {
+    const family = seatFamilyOf(record[seatId]);
+    if (family === null) {
       return { kind: 'invalid-input' };
     }
+    if (seats.length < wanted && !families.has(family)) {
+      families.add(family);
+      seats.push(seatId);
+    }
   }
-  const seatIds: readonly string[] = Object.keys(record);
-  return { kind: 'ok', seats: seatIds };
+  if (seats.length < wanted) {
+    return { kind: 'fan-out-seats-exhausted' };
+  }
+  return { kind: 'ok', seats };
 }
 
 /**
  * selectFanOutWinner – choose one winner from the candidate seats.  The
  * candidates must be a plain dense array (an array-like record with a lying
  * `length` is a record and is refused) and every candidate must be a plain
- * record carrying a non-empty string `id`; the winner is the first
- * candidate's `id`.  Untrusted input is read ONLY once through
- * snapshotPlainData.  Every refusal is a typed result; never throws.
+ * record carrying a non-empty string `id` and, when present, a numeric
+ * `weight`; the winner is the first candidate's `id`.  Untrusted input is read
+ * ONLY once through snapshotPlainData.  Every refusal is a typed result; never
+ * throws.
  */
 export function selectFanOutWinner(
   candidates: unknown,
@@ -88,7 +170,7 @@ export function selectFanOutWinner(
 ): { kind: 'invalid'; winner?: string } | { kind: 'ok'; winner: string } {
   const detector = proxyDetectorOf(isProxy);
   const snap = snapshotPlainData(candidates, detector);
-  if (!snap.ok || !Array.isArray(snap.value)) {
+  if (!snap.ok || !Array.isArray(snap.value) || !hasNoPollutingKeys(snap.value)) {
     return { kind: 'invalid' };
   }
   const items: readonly unknown[] = snap.value;
@@ -96,10 +178,10 @@ export function selectFanOutWinner(
     return { kind: 'invalid' };
   }
   for (const item of items) {
-    if (!isRecordSnapshot(item) || !hasNoPollutingKeysDeep(item)) {
+    if (!isRecordSnapshot(item) || !isNonEmptyString(item.id)) {
       return { kind: 'invalid' };
     }
-    if (!isNonEmptyString(item.id)) {
+    if (item.weight !== undefined && typeof item.weight !== 'number') {
       return { kind: 'invalid' };
     }
   }
@@ -107,39 +189,112 @@ export function selectFanOutWinner(
   return { kind: 'ok', winner };
 }
 
+/** One declared part of an auto-split: its owned paths and the parts it lands after. */
+interface DeclaredPart {
+  readonly partId: string;
+  readonly ownedPaths: readonly string[];
+  readonly landsAfter: readonly string[];
+}
+
+function declaredPartOf(value: unknown): DeclaredPart | null {
+  if (!isRecordSnapshot(value)) {
+    return null;
+  }
+  const { partId, ownedPaths, landsAfter } = value;
+  if (!isNonEmptyString(partId) || !isPathList(ownedPaths) || ownedPaths.length === 0 || !isIdList(landsAfter)) {
+    return null;
+  }
+  return { partId, ownedPaths, landsAfter };
+}
+
+/** The merge order of the parts, or `null` when a dependency names a missing part or the graph has a cycle. */
+function mergeOrderOf(parts: readonly DeclaredPart[]): readonly string[] | null {
+  const order: string[] = [];
+  const placed = new Set<string>();
+  let remaining: readonly DeclaredPart[] = parts;
+  while (remaining.length > 0) {
+    const ready = remaining.find((part) => part.landsAfter.every((id) => placed.has(id)));
+    if (ready === undefined) {
+      return null;
+    }
+    order.push(ready.partId);
+    placed.add(ready.partId);
+    remaining = remaining.filter((part) => part !== ready);
+  }
+  return order;
+}
+
 /**
- * planAutoSplit – given the declared split record, return a fan-out plan or a
- * refusal.  The input must be a plain record (not null, not an array, no
- * prototype-polluting keys) with at least one part, and every part's value
- * must itself be a plain record.  Untrusted input is read ONLY once through
- * snapshotPlainData.  Every refusal is a typed result; never throws.
+ * planAutoSplit – check a declared partition of a parent's owned paths. The
+ * input is a plain record with `parentOwnedPaths` (a non-empty list of usable
+ * paths) and `parts` (2 to 3 records, each with a unique non-empty `partId`, a
+ * non-empty `ownedPaths` list and a `landsAfter` list of part ids). Refusals,
+ * in order: `split-invalid` for shape, count, duplicate ids and paths outside
+ * the parent; `split-overlap` when two parts overlap under
+ * `laneRunOwnedPathsOverlap`; `split-incomplete` when a parent path has no part
+ * path under it; `split-cycle` when `landsAfter` names a missing part or the
+ * dependencies form a cycle. On success the merge order is returned. Untrusted
+ * input is read ONLY once through snapshotPlainData. Never throws.
  */
 export function planAutoSplit(
   input: unknown,
   isProxy?: IsProxy,
-): { kind: 'split-invalid'; plan?: readonly { part: readonly string[]; seat: string }[] } | {
-  kind: 'ok';
-  plan: readonly { part: readonly string[]; seat: string }[];
-} {
+):
+  | { kind: 'split-invalid' | 'split-overlap' | 'split-incomplete' | 'split-cycle' }
+  | { kind: 'ok'; mergeOrder: readonly string[] } {
   const detector = proxyDetectorOf(isProxy);
   const snap = snapshotPlainData(input, detector);
-  if (!snap.ok || !isRecordSnapshot(snap.value) || !hasNoPollutingKeysDeep(snap.value)) {
+  if (!snap.ok || !isRecordSnapshot(snap.value) || !hasNoPollutingKeys(snap.value)) {
     return { kind: 'split-invalid' };
   }
-  const record = snap.value;
-  const partNames: readonly string[] = Object.keys(record);
-  if (partNames.length === 0) {
+  const { parentOwnedPaths, parts: partValues } = snap.value;
+  if (
+    !isPathList(parentOwnedPaths)
+    || parentOwnedPaths.length === 0
+    || !Array.isArray(partValues)
+    || partValues.length < MIN_SUB_LANES
+    || partValues.length > MAX_SUB_LANES
+  ) {
     return { kind: 'split-invalid' };
   }
-  for (const key of partNames) {
-    const entry = record[key];
-    if (!isRecordSnapshot(entry) || !hasNoPollutingKeysDeep(entry)) {
+  const parts: DeclaredPart[] = [];
+  for (const value of partValues) {
+    const part = declaredPartOf(value);
+    if (part === null) {
       return { kind: 'split-invalid' };
     }
+    parts.push(part);
   }
-  const seat = partNames[0];
-  const plan: readonly { part: readonly string[]; seat: string }[] = [
-    { part: partNames, seat },
-  ];
-  return { kind: 'ok', plan };
+  if (new Set(parts.map((part) => part.partId)).size !== parts.length) {
+    return { kind: 'split-invalid' };
+  }
+  for (const part of parts) {
+    for (const path of part.ownedPaths) {
+      if (!parentOwnedPaths.some((parent) => isWithin(path, parent))) {
+        return { kind: 'split-invalid' };
+      }
+    }
+  }
+  for (let i = 0; i < parts.length; i += 1) {
+    for (let j = i + 1; j < parts.length; j += 1) {
+      const overlap = laneRunOwnedPathsOverlap(
+        { repository: SPLIT_REPOSITORY, ownedPaths: parts[i].ownedPaths },
+        { repository: SPLIT_REPOSITORY, ownedPaths: parts[j].ownedPaths },
+      );
+      if (overlap) {
+        return { kind: 'split-overlap' };
+      }
+    }
+  }
+  const complete = parentOwnedPaths.every((parent) =>
+    parts.some((part) => part.ownedPaths.some((path) => isWithin(path, parent))),
+  );
+  if (!complete) {
+    return { kind: 'split-incomplete' };
+  }
+  const mergeOrder = mergeOrderOf(parts);
+  if (mergeOrder === null) {
+    return { kind: 'split-cycle' };
+  }
+  return { kind: 'ok', mergeOrder };
 }
