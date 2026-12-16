@@ -34,6 +34,7 @@ const RELAY = "/srv/relay/proj.git";
 const RELAY_TMP = "/var/tmp/relay";
 const CLONE = "/work/agy/clone-1";
 const AGY_TMP = "/work/agy-tmp";
+const PYTHON_CREATE_EXCLUSIVE_SCRIPT = "import sys; open(sys.argv[1], 'x').close()";
 const PYTHON_DECODE_SCRIPT =
   "import base64, pathlib, sys; pathlib.Path(sys.argv[2]).write_bytes(base64.b64decode(pathlib.Path(sys.argv[1]).read_bytes(), validate=True))";
 
@@ -53,6 +54,7 @@ const HARDENED_PREFIX_LENGTH = hardenedGitArgv("/p", []).length;
 
 /** `rev-parse`, `bundle create`, `stat`, ...: the command's name without its request data. */
 function commandKey(argv: readonly string[]): string {
+  if (argv[0] === "python3" && argv[2] === PYTHON_CREATE_EXCLUSIVE_SCRIPT) return "create-exclusive";
   if (argv[0] !== "env") return argv[0] ?? "";
   const gitArgs = argv.slice(HARDENED_PREFIX_LENGTH);
   return gitArgs[0] === "bundle" ? `bundle ${gitArgs[1]}` : (gitArgs[0] ?? "");
@@ -62,6 +64,7 @@ type Reply = Partial<CommandRunResult> | ((argv: readonly string[], count: numbe
 
 class FakeHost implements CommandExecutorPort {
   /** `realpath` resolutions are kept apart so ordered-call assertions stay about the handoff itself. */
+  readonly exclusiveCalls: Array<readonly string[]> = [];
   readonly realpathCalls: Array<readonly string[]> = [];
   readonly calls: Array<{ argv: readonly string[]; options: CommandRunOptions | undefined }> = [];
 
@@ -70,6 +73,7 @@ class FakeHost implements CommandExecutorPort {
   async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
     const key = commandKey(argv);
     if (key === "realpath") this.realpathCalls.push([...argv]);
+    else if (key === "create-exclusive") this.exclusiveCalls.push([...argv]);
     else this.calls.push({ argv: [...argv], options });
     const count = this.calls.filter((call) => commandKey(call.argv) === key).length;
     const reply = this.replies[key] ?? (key === "realpath" ? { stdout: `${argv[argv.length - 1]}\n` } : undefined);
@@ -417,6 +421,34 @@ describe("AgyBranchHandoffAdapter", () => {
     const fetched = fetchHosts();
     await makeAdapter(fetched, { tempId: () => "bad" }).fetchCommitBack(request);
     expect(fetched.agy.realpathCalls).toEqual([]);
+  });
+
+  test("seed and fetch create every bundle path exclusively and never remove one that already exists", async () => {
+    const srcBundle = `${SOURCE_TMP}/fleet-agy-handoff-${ID}.bundle`;
+    const agyB64 = `${AGY_TMP}/fleet-agy-handoff-${ID}.b64`;
+    const agyBundle = `${AGY_TMP}/fleet-agy-handoff-${ID}.bundle`;
+    const ok = seedHosts();
+    expect((await makeAdapter(ok).seedContainerClone(request)).status).toBe("seeded");
+    expect(ok.source.exclusiveCalls).toEqual([["python3", "-c", PYTHON_CREATE_EXCLUSIVE_SCRIPT, srcBundle]]);
+    expect(ok.agy.exclusiveCalls).toEqual([
+      ["python3", "-c", PYTHON_CREATE_EXCLUSIVE_SCRIPT, agyB64],
+      ["python3", "-c", PYTHON_CREATE_EXCLUSIVE_SCRIPT, agyBundle],
+    ]);
+
+    const existsOnSource = seedHosts({ source: { "create-exclusive": { exitCode: 1 } } });
+    expect(await makeAdapter(existsOnSource).seedContainerClone(request)).toEqual({
+      status: "refused",
+      reason: "bundle-rejected",
+    });
+    expect(existsOnSource.source.keys()).toEqual(["rev-parse"]);
+    expect(existsOnSource.source.argvOf("rm")).toEqual([]);
+
+    const existsOnAgy = seedHosts({
+      agy: { "create-exclusive": (argv) => (argv[3] === agyBundle ? { exitCode: 1 } : {}) },
+    });
+    expect((await makeAdapter(existsOnAgy).seedContainerClone(request)).status).toBe("refused");
+    expect(existsOnAgy.agy.argvOf("rm")).toEqual([["rm", "-f", "--", agyB64]]);
+    expect(existsOnAgy.agy.keys()).not.toContain("dd");
   });
 
   test("seed removes the clone it initialised when fetch, checkout or the final head fails", async () => {

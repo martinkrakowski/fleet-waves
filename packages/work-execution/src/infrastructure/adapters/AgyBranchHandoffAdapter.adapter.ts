@@ -55,6 +55,9 @@ const BRANCH_NAME_PATTERN = /^[A-Za-z0-9._/-]{1,200}$/;
 const PYTHON_DECODE_SCRIPT =
   "import base64, pathlib, sys; pathlib.Path(sys.argv[2]).write_bytes(base64.b64decode(pathlib.Path(sys.argv[1]).read_bytes(), validate=True))";
 
+/** Creates the file only when it does not exist (`open(..., "x")`); the path reaches it as argv. */
+const PYTHON_CREATE_EXCLUSIVE_SCRIPT = "import sys; open(sys.argv[1], 'x').close()";
+
 const REGULAR_FILE_MODES: ReadonlySet<string> = new Set(["100644", "100755"]);
 const ABSENT_MODE = "000000";
 const FORBIDDEN_SEGMENTS: ReadonlySet<string> = new Set([".git", ".githooks", ".husky", ".lane"]);
@@ -526,6 +529,16 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     if (head.stdout.trim() !== parent) return refuse("branch-moved");
   }
 
+  /**
+   * Creates `path` exclusively and only then records it for cleanup, so a file that already
+   * existed is never overwritten or removed by this call.
+   */
+  private async createExclusive(host: CommandExecutorPort, path: string, state: CallState): Promise<void> {
+    const created = await this.exec(host, ["python3", "-c", PYTHON_CREATE_EXCLUSIVE_SCRIPT, path]);
+    if (created.exitCode !== 0) return refuse("bundle-rejected");
+    state.track(host, path);
+  }
+
   /** Cuts one bundle on `host`, checks its size and heads, and returns its base64 text. */
   private async bundleToBase64(
     host: CommandExecutorPort,
@@ -537,7 +550,7 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     maxBundleBytes: number,
     state: CallState,
   ): Promise<string> {
-    state.track(host, bundlePath);
+    await this.createExclusive(host, bundlePath, state);
     const create = await this.exec(host, hardenedGitArgv(repoPath, ["bundle", "create", bundlePath, revision]));
     if (create.exitCode !== 0) return refuse("bundle-rejected");
 
@@ -570,7 +583,8 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     base64: string,
     state: CallState,
   ): Promise<void> {
-    state.track(host, b64Path);
+    await this.createExclusive(host, b64Path, state);
+    await this.createExclusive(host, bundlePath, state);
     for (let offset = 0; offset < base64.length; offset += BASE64_CHUNK_CHARS) {
       const argv =
         offset === 0
@@ -579,7 +593,6 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
       const written = await this.exec(host, argv, SMALL_MAX_BUFFER_BYTES, base64.slice(offset, offset + BASE64_CHUNK_CHARS));
       if (written.exitCode !== 0) return unknown("transport");
     }
-    state.track(host, bundlePath);
     const decoded = await this.exec(host, ["python3", "-c", PYTHON_DECODE_SCRIPT, b64Path, bundlePath]);
     if (decoded.exitCode !== 0) return unknown("transport");
   }
