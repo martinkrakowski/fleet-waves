@@ -13,6 +13,8 @@ export const PARK_AUTO_ESCALATION_REASONS = [
   'fix-no-progress',
   'step-refused',
   'ambiguous',
+  // CB43: the reviewer seat stayed busy for the whole window; the resumed review is the recovery probe.
+  'review-seat-unavailable',
 ] as const;
 
 export interface ParkAutoEscalationInput {
