@@ -215,10 +215,19 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   hostServesProject(
     hostName: string,
     project: ProjectHostScope,
+    heldSlotIndex?: number,
   ): { readonly serves: true } | { readonly serves: false; readonly detail: string } {
     const all = this.options.candidateHosts ?? [];
     const host = all.find((candidate) => candidate.name === hostName);
-    if (host !== undefined && hostServesProject(host, project, isSoleOpencodeHost(all))) {
+    // CB33: a host still listed but draining or absent is not eligible, and a held slot at or
+    // past the host's current lane budget is over the cap; the caller releases and re-reserves.
+    if (
+      host !== undefined &&
+      host.availability !== 'draining' &&
+      host.availability !== 'absent' &&
+      (heldSlotIndex === undefined || heldSlotIndex < (host.maxLanes ?? 1)) &&
+      hostServesProject(host, project, isSoleOpencodeHost(all))
+    ) {
       return { serves: true };
     }
     return { serves: false, detail: noProjectHostDetail(project.projectId) };

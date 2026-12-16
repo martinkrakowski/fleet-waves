@@ -68,6 +68,7 @@ import type { CancelPreparedAttemptPort } from '../ports/in/CancelPreparedAttemp
 import type { CommitSeatSelectionPort } from '../ports/in/CommitSeatSelectionPort.in-port.js';
 import type { PrepareBriefPackagePort, PrepareBriefPackageRequest } from '../ports/in/PrepareBriefPackagePort.in-port.js';
 import { applyCiGateParity, isPlatformRepository } from '../../domain/ci-gate-parity.js';
+import type { LaneRunFirstReservationResult } from '../ports/out/LaneRunStartCapacityPort.out-port.js';
 import type { ProjectHostScope } from '../../domain/project-host-scope.js';
 import type { PrepareBriefPackageUseCaseRequest } from './PrepareBriefPackageUseCase.use-case.js';
 import { validateStaticBriefRequest } from './PrepareBriefPackageUseCase.use-case.js';
@@ -669,118 +670,11 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     }
 
     // Step 1: reserve (a retry reuses the held reservation).
-    let held = await this.heldReservationFor(request.attemptId);
-    if (held !== null) {
-      // ORR1: a retry restarts the reaper grace window at the retry's own time,
-      // so a reservation held since an earlier try is not released while this
-      // retry is still preparing its worktree and brief.
-      // The refresh is conditional under the reservations lock: a reservation
-      // reaped or re-granted since it was read is never re-held, and the start
-      // fails closed.
-      const refresh = deps.executionJournal.refreshCapacityReservationIfHeld;
-      if (refresh === undefined) {
-        return await this.recordIncomplete(request, 'reserve', 'reservation-refresh-failed');
-      }
-      let refreshedResult: Awaited<ReturnType<typeof refresh>>;
-      try {
-        refreshedResult = await refresh.call(deps.executionJournal, {
-          attemptId: request.attemptId,
-          reservationId: held.id,
-          observedReservedAtIso: held.reservedAtIso,
-          refreshedAtIso: request.nowIso,
-        });
-      } catch {
-        return await this.recordIncomplete(request, 'reserve', 'reservation-refresh-failed');
-      }
-      if (refreshedResult.outcome !== 'refreshed') {
-        return await this.recordIncomplete(request, 'reserve', 'reservation-refresh-failed');
-      }
-      held = refreshedResult.reservation;
+    const reserved = await this.reserveForStart(request, modelAssignment.seatTool, projectScope);
+    if (!reserved.ok) {
+      return reserved.result;
     }
-    let hostName: string;
-    let hostKind: 'opencode' | 'agy';
-    let worktreePath: string;
-    let transport: 'local' | 'ssh';
-    let sshAlias: string | null;
-    let port: number | null;
-    if (held !== null && held.hostName != null && held.worktreePath != null && held.hostKind != null) {
-      // CB2b: a reservation held from an earlier try (or made before the host
-      // rule existed) is reused only on a host that serves the run's project;
-      // otherwise it is released and the start refused, never run elsewhere.
-      const heldServes = deps.capacity.hostServesProject(held.hostName, projectScope);
-      if (!heldServes.serves) {
-        await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
-        return { outcome: 'refused', reason: 'no-project-host', detail: heldServes.detail };
-      }
-      hostName = held.hostName;
-      hostKind = held.hostKind;
-      worktreePath = held.worktreePath;
-      // KF-8: the reservation record carries the host's transport, alias and
-      // port; a legacy record (fields absent) derives its transport from the
-      // alias it carries.
-      // A blank alias is no alias (the same trim the completeness check applies).
-      transport = held.transport ?? (held.sshAlias?.trim() ? 'ssh' : 'local');
-      sshAlias = held.sshAlias ?? null;
-      port = held.port ?? null;
-    } else if (held !== null) {
-      // A held but incomplete reservation is released, never re-reserved over.
-      // Both release outcomes report `incomplete reserve`: a confirmed release
-      // lets the operator's retry start clean; an unconfirmed one keeps the run
-      // absent and the abandon path can still release it later.
-      await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
-      return await this.recordIncomplete(request, 'reserve', 'reservation-incomplete');
-    } else {
-      const reserved = await deps.capacity.reserveFirst({
-        attemptId: request.attemptId,
-        workOrderId: request.brief.workOrderId,
-        seatTool: modelAssignment.seatTool,
-        project: projectScope,
-        nowIso: request.nowIso,
-      });
-      if (reserved.outcome === 'no-capacity') {
-        const isProxy = this.deps?.isProxy ?? (() => true);
-        const blockedBy = ownDataField(reserved, 'blockedBy', isProxy);
-        const reason = admissionReason(ownDataField(reserved, 'reason', isProxy), isProxy(blockedBy) ? undefined : blockedBy, isProxy);
-        return {
-          outcome: 'no-capacity',
-          ...(reason === undefined ? {} : { reason }),
-          ...(blockedBy === undefined || isProxy(blockedBy) ? {} : { blockedBy: blockedBy as NonNullable<typeof reserved.blockedBy> }),
-        };
-      }
-      if (reserved.outcome === 'refused') {
-        // `reservation-incomplete` never reaches the caller as a start
-        // refusal: the reserve released it, so nothing is held and the
-        // caller may retry or choose another work order.
-        const reason: StartLaneRunRefusal =
-          reserved.reason === 'reservation-incomplete' ? 'reserve-refused' : reserved.reason;
-        const rawDetail =
-          reserved.reason === 'no-project-host'
-            ? ownDataField(reserved, 'detail', this.deps?.isProxy ?? (() => true))
-            : undefined;
-        const detail = typeof rawDetail === 'string' ? rawDetail.slice(0, 400) : undefined;
-        return { outcome: 'refused', reason, ...(detail === undefined ? {} : { detail }) };
-      }
-      hostName = reserved.hostName;
-      hostKind = reserved.hostKind;
-      worktreePath = reserved.worktreePath;
-      transport = reserved.transport;
-      sshAlias = reserved.sshAlias;
-      port = reserved.port;
-    }
-    // KF-8: a blank alias is no alias (matching `confirmRecordedHost`'s
-    // trim), and the incomplete check runs once after both branches: an ssh
-    // reservation without an alias, or an opencode host without a port, can
-    // never be confirmed against the installation (H9b2). Such a reservation
-    // is released like any other incomplete reservation, never a null-host
-    // record.
-    sshAlias = sshAlias?.trim() || null;
-    if (
-      (transport === 'ssh' && sshAlias === null) ||
-      (hostKind === 'opencode' && port === null)
-    ) {
-      await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
-      return await this.recordIncomplete(request, 'reserve', 'reservation-incomplete');
-    }
+    const { hostName, hostKind, worktreePath, transport, sshAlias, port } = reserved.host;
     const reservation = { hostName, hostKind, worktreePath };
     const recordedHost = recordedHostOf({ hostKind, hostName, transport, sshAlias, port });
 
@@ -907,6 +801,10 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       recordedHost,
     );
     if (attemptSave !== null) {
+      // A saved attempt that differs leaves nothing to dispatch: the slot taken for it is released.
+      if (attemptSave.outcome === 'incomplete' && attemptSave.reason === 'attempt-differs') {
+        await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
+      }
       return attemptSave;
     }
 
@@ -1199,6 +1097,236 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     };
   }
 
+  /** Step 1 of a start: a held reservation is refreshed and checked, else reserved afresh. */
+  private async reserveForStart(
+    request: StartLaneRunRequest,
+    seatTool: 'opencode' | 'agy',
+    projectScope: ProjectHostScope,
+  ): Promise<{ readonly ok: true; readonly host: StartReservedHost } | { readonly ok: false; readonly result: StartLaneRunResult }> {
+    // A saved first attempt is bound to its host's worktree: before ANY reserve, on every retry,
+    // a saved attempt whose host is not eligible refuses without reserving.
+    const savedHost = await this.savedAttemptHost(request);
+    const savedRefusal = await this.refuseIfSavedHostIneligible(request, savedHost, projectScope);
+    if (savedRefusal !== null) {
+      return { ok: false, result: savedRefusal };
+    }
+    const refreshed = await this.refreshHeld(request);
+    if (!refreshed.ok) {
+      return refreshed;
+    }
+    let held = refreshed.held;
+    if (held !== null && hasHeldHost(held)) {
+      // CB2b: a reservation held from an earlier try (or made before the host rule existed) is
+      // reused only on a host that serves the run's project. CB33: a stale one is released and the
+      // attempt is reserved afresh on any eligible host under the same capacity rules.
+      const stale = await this.releaseIfStale(request, held, projectScope);
+      if (stale !== 'serves' && stale !== 'reserve-afresh') {
+        return { ok: false, result: stale };
+      }
+      held = stale === 'serves' ? held : null;
+    }
+    const chosen = await this.hostOfHeldOrFresh(request, held, seatTool, projectScope);
+    if (!chosen.ok) {
+      return chosen;
+    }
+    // KF-8: a blank alias is no alias, and an ssh reservation without an alias, or an opencode
+    // host without a port, can never be confirmed against the installation (H9b2): released.
+    const host = chosen.host;
+    if (savedHost !== null && host.hostName !== savedHost) {
+      // An eligible saved host is the only host the attempt can run on: a reserve elsewhere is released.
+      return { ok: false, result: await this.releaseAsDiffers(request) };
+    }
+    const sshAlias = host.sshAlias?.trim() || null;
+    if ((host.transport === 'ssh' && sshAlias === null) || (host.hostKind === 'opencode' && host.port === null)) {
+      return { ok: false, result: await this.releaseAsIncomplete(request) };
+    }
+    return { ok: true, host: { ...host, sshAlias } };
+  }
+
+  /** A held reservation's host, or a fresh reservation when none is held; an incomplete held one is released. */
+  private async hostOfHeldOrFresh(
+    request: StartLaneRunRequest,
+    held: Awaited<ReturnType<StartLaneRunUseCase['heldReservationFor']>>,
+    seatTool: 'opencode' | 'agy',
+    projectScope: ProjectHostScope,
+  ): Promise<{ readonly ok: true; readonly host: StartReservedHost } | { readonly ok: false; readonly result: StartLaneRunResult }> {
+    if (held === null) {
+      return await this.reserveAfresh(request, seatTool, projectScope);
+    }
+    if (!hasHeldHost(held)) {
+      // A held but incomplete reservation is released, never re-reserved over.
+      return { ok: false, result: await this.releaseAsIncomplete(request) };
+    }
+    return {
+      ok: true,
+      host: {
+        hostName: held.hostName,
+        hostKind: held.hostKind,
+        worktreePath: held.worktreePath,
+        // KF-8: a legacy record (fields absent) derives its transport from the alias it carries.
+        transport: held.transport ?? (held.sshAlias?.trim() ? 'ssh' : 'local'),
+        sshAlias: held.sshAlias ?? null,
+        port: held.port ?? null,
+      },
+    };
+  }
+
+  /** Releases the attempt's reservation and reports `incomplete attempt attempt-differs`. */
+  private async releaseAsDiffers(request: StartLaneRunRequest): Promise<StartLaneRunResult> {
+    await this.deps!.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
+    return await this.recordIncomplete(request, 'attempt', 'attempt-differs');
+  }
+
+  /** Releases the attempt's reservation and reports `incomplete reserve` (the retry starts clean). */
+  private async releaseAsIncomplete(request: StartLaneRunRequest): Promise<StartLaneRunResult> {
+    await this.deps!.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
+    return await this.recordIncomplete(request, 'reserve', 'reservation-incomplete');
+  }
+
+  /** ORR1: a retry restarts the reaper grace window; returns the refreshed held reservation, or none held. */
+  private async refreshHeld(
+    request: StartLaneRunRequest,
+  ): Promise<{ readonly ok: true; readonly held: Awaited<ReturnType<StartLaneRunUseCase['heldReservationFor']>> } | { readonly ok: false; readonly result: StartLaneRunResult }> {
+    const deps = this.deps!;
+    const held = await this.heldReservationFor(request.attemptId);
+    if (held === null) {
+      return { ok: true, held };
+    }
+    // The refresh is conditional under the reservations lock: a reservation reaped or re-granted
+    // since it was read is never re-held, and the start fails closed.
+    const refresh = deps.executionJournal.refreshCapacityReservationIfHeld;
+    const failed = async () => ({
+      ok: false as const,
+      result: await this.recordIncomplete(request, 'reserve', 'reservation-refresh-failed'),
+    });
+    if (refresh === undefined) {
+      return await failed();
+    }
+    try {
+      const refreshed = await refresh.call(deps.executionJournal, {
+        attemptId: request.attemptId,
+        reservationId: held.id,
+        observedReservedAtIso: held.reservedAtIso,
+        refreshedAtIso: request.nowIso,
+      });
+      return refreshed.outcome === 'refreshed' ? { ok: true, held: refreshed.reservation } : await failed();
+    } catch {
+      return await failed();
+    }
+  }
+
+  /** The `no-capacity` start result of a reserve that found none, with its decoded reason and blockers. */
+  private noCapacityResult(
+    reserved: Extract<LaneRunFirstReservationResult, { readonly outcome: 'no-capacity' }>,
+    isProxy: (value: unknown) => boolean,
+  ): StartLaneRunResult {
+    const blockedBy = ownDataField(reserved, 'blockedBy', isProxy);
+    const reason = admissionReason(ownDataField(reserved, 'reason', isProxy), isProxy(blockedBy) ? undefined : blockedBy, isProxy);
+    return {
+      outcome: 'no-capacity',
+      ...(reason === undefined ? {} : { reason }),
+      ...(blockedBy === undefined || isProxy(blockedBy) ? {} : { blockedBy: blockedBy as NonNullable<typeof reserved.blockedBy> }),
+    };
+  }
+
+  /**
+   * The refusal of a reserve. `reservation-incomplete` never reaches the caller as a start refusal:
+   * the reserve released it, so nothing is held and the caller may retry or choose another work order.
+   */
+  private reserveRefusalResult(
+    reserved: Extract<LaneRunFirstReservationResult, { readonly outcome: 'refused' }>,
+    isProxy: (value: unknown) => boolean,
+  ): StartLaneRunResult {
+    const reason: StartLaneRunRefusal =
+      reserved.reason === 'reservation-incomplete' ? 'reserve-refused' : reserved.reason;
+    const rawDetail = reserved.reason === 'no-project-host' ? ownDataField(reserved, 'detail', isProxy) : undefined;
+    const detail = typeof rawDetail === 'string' ? rawDetail.slice(0, 400) : undefined;
+    return { outcome: 'refused', reason, ...(detail === undefined ? {} : { detail }) };
+  }
+
+  /** The first reservation of an attempt through the capacity port: reserved, no capacity or refused. */
+  private async reserveAfresh(
+    request: StartLaneRunRequest,
+    seatTool: 'opencode' | 'agy',
+    projectScope: ProjectHostScope,
+  ): Promise<{ readonly ok: true; readonly host: StartReservedHost } | { readonly ok: false; readonly result: StartLaneRunResult }> {
+    const deps = this.deps!;
+    const isProxy = this.deps?.isProxy ?? (() => true);
+    const reserved = await deps.capacity.reserveFirst({
+      attemptId: request.attemptId,
+      workOrderId: request.brief.workOrderId,
+      seatTool,
+      project: projectScope,
+      nowIso: request.nowIso,
+    });
+    if (reserved.outcome === 'no-capacity') {
+      return { ok: false, result: this.noCapacityResult(reserved, isProxy) };
+    }
+    if (reserved.outcome === 'refused') {
+      return { ok: false, result: this.reserveRefusalResult(reserved, isProxy) };
+    }
+    return {
+      ok: true,
+      host: {
+        hostName: reserved.hostName,
+        hostKind: reserved.hostKind,
+        worktreePath: reserved.worktreePath,
+        transport: reserved.transport,
+        sshAlias: reserved.sshAlias,
+        port: reserved.port,
+      },
+    };
+  }
+
+  /** The host a saved first attempt for this start is bound to, or null when none or none recorded. */
+  private async savedAttemptHost(request: StartLaneRunRequest): Promise<string | null> {
+    const saved = await this.deps!.attemptRepo.findAttemptById(request.attemptId);
+    const hostName = saved?.runner?.hostName;
+    return typeof hostName === 'string' && hostName.trim() !== '' ? hostName : null;
+  }
+
+  /** CB33: a saved attempt on an ineligible host refuses `no-project-host`, releasing any held slot, reserving none. */
+  private async refuseIfSavedHostIneligible(
+    request: StartLaneRunRequest,
+    savedHost: string | null,
+    projectScope: ProjectHostScope,
+  ): Promise<StartLaneRunResult | null> {
+    if (savedHost === null) {
+      return null;
+    }
+    const serves = this.deps!.capacity.hostServesProject(savedHost, projectScope);
+    if (serves.serves) {
+      return null;
+    }
+    if ((await this.heldReservationFor(request.attemptId)) !== null) {
+      await this.deps!.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
+    }
+    return { outcome: 'refused', reason: 'no-project-host', detail: serves.detail };
+  }
+
+  /**
+   * CB33: a held reservation is reused only on a host that still serves the project. A stale
+   * one is released; the start then reserves afresh, unless an attempt is already saved for it
+   * (a crash between the attempt save and the run create): that attempt is bound to the stale
+   * host's worktree, whose path is immutable, so the start refuses and holds no new slot.
+   */
+  private async releaseIfStale(
+    request: StartLaneRunRequest,
+    held: { readonly hostName?: string | null; readonly slotIndex: number },
+    projectScope: ProjectHostScope,
+  ): Promise<'serves' | 'reserve-afresh' | StartLaneRunResult> {
+    const deps = this.deps!;
+    const heldServes = deps.capacity.hostServesProject(held.hostName ?? '', projectScope, held.slotIndex);
+    if (heldServes.serves) {
+      return 'serves';
+    }
+    await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
+    if ((await deps.attemptRepo.findAttemptById(request.attemptId)) !== null) {
+      return { outcome: 'refused', reason: 'no-project-host', detail: heldServes.detail };
+    }
+    return 'reserve-afresh';
+  }
+
   /**
    * Save the first attempt: a fresh `intent-recorded` record, or an existing
    * `intent-recorded` record at the same path and work order whose digest
@@ -1299,6 +1427,23 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     }
     return null;
   }
+}
+
+/** The host a start's reservation names. */
+interface StartReservedHost {
+  readonly hostName: string;
+  readonly hostKind: 'opencode' | 'agy';
+  readonly worktreePath: string;
+  readonly transport: 'local' | 'ssh';
+  readonly sshAlias: string | null;
+  readonly port: number | null;
+}
+
+/** Whether a held reservation names its host, kind and worktree. */
+function hasHeldHost<T extends { hostName?: string | null; worktreePath?: string | null; hostKind?: 'opencode' | 'agy' | null }>(
+  held: T,
+): held is T & { hostName: string; worktreePath: string; hostKind: 'opencode' | 'agy' } {
+  return held.hostName != null && held.worktreePath != null && held.hostKind != null;
 }
 
 /** Whether the run `runId` belongs to the work order `workOrderId`. */
