@@ -1143,7 +1143,11 @@ export const CONDUCTOR_MINUTE_BOUNDS = Object.freeze({
   intervalMinutes: Object.freeze({ min: 1, max: 1440 }),
   graceMinutes: Object.freeze({ min: 4, max: 1440 }),
   staleStopMinutes: Object.freeze({ min: 5, max: 1440 }),
+  approvedTtlMinutes: Object.freeze({ min: 5, max: 10080 }),
 });
+
+/** C2: default minutes an approved work order may wait without a run. */
+export const DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES = 120;
 
 /** Inclusive integer bounds for `policy.conductor.reaper.worktrees` (KWp; the plan fixes none). */
 export const CONDUCTOR_REAPER_WORKTREE_BOUNDS: Readonly<
@@ -1478,6 +1482,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     phantomRunGraceMinutes: 15,
     premergeMode: 'human-gate',
     reaper: freshDefaultConductorReaper(),
+    workOrders: Object.freeze({ approvedTtlMinutes: DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
   });
 }
 
@@ -1525,6 +1530,20 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   const premergeMode = readResolvedConductorPremergeMode(block);
   if (premergeMode === undefined) {
     return freshDefaultConductorPolicy();
+  }
+  let approvedTtlMinutes: number | undefined;
+  if (Object.hasOwn(block, 'workOrders')) {
+    const workOrders = readOwnDataProperty(block, 'workOrders');
+    if (!isPlainRecord(workOrders)) {
+      return freshDefaultConductorPolicy();
+    }
+    approvedTtlMinutes = readBoundedInteger(
+      readOwnDataProperty(workOrders, 'approvedTtlMinutes'),
+      CONDUCTOR_MINUTE_BOUNDS.approvedTtlMinutes,
+    );
+    if (Object.hasOwn(workOrders, 'approvedTtlMinutes') && approvedTtlMinutes === undefined) {
+      return freshDefaultConductorPolicy();
+    }
   }
   let reaper: ResolvedConductorReaperPolicy | undefined;
   if (Object.hasOwn(block, 'reaper')) {
@@ -1602,6 +1621,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     phantomRunGraceMinutes: phantomRunGraceMinutes ?? 15,
     premergeMode,
     reaper: reaper ?? freshDefaultConductorReaper(),
+    workOrders: Object.freeze({ approvedTtlMinutes: approvedTtlMinutes ?? DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
   });
 }
 

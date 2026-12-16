@@ -18,6 +18,7 @@ import type {
   ChainsSection,
   ClaimTriageSettings,
   ConductorPolicy,
+  ConductorWorkOrdersPolicy,
   ConductorReaperArchivePolicy,
   ConductorReaperDiskPolicy,
   ConductorReaperPolicy,
@@ -434,6 +435,11 @@ export const CONDUCTOR_KEYS: readonly string[] = freezeKeys<ConductorPolicy>()([
   'premergeMode',
   'escalationSeat',
   'reaper',
+  'workOrders',
+]);
+
+export const CONDUCTOR_WORK_ORDERS_KEYS: readonly string[] = freezeKeys<ConductorWorkOrdersPolicy>()([
+  'approvedTtlMinutes',
 ]);
 
 export const CONDUCTOR_REAPER_KEYS: readonly string[] = freezeKeys<ConductorReaperPolicy>()([
