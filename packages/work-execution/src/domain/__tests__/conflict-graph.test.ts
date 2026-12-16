@@ -136,8 +136,8 @@ describe('unit inventory and conflict graph', () => {
 
   it('allows disjoint paths and shared append paths without reporting a conflict edge', () => {
     const input = [
-      unit('a', { ownedPaths: ['packages/a/src/', 'yarn.lock', 'packages/shared/src/index.ts'] }),
-      unit('b', { ownedPaths: ['packages/b/src/', 'yarn.lock', 'packages/shared/src/index.ts'] }),
+      unit('a', { ownedPaths: ['packages/a/src/', 'yarn.lock', 'packages/work-execution/src/domain/index.ts'] }),
+      unit('b', { ownedPaths: ['packages/b/src/', 'yarn.lock', 'packages/work-execution/src/domain/index.ts'] }),
       unit('c', { ownedPaths: ['packages/c/src/**', '.architecture/manifest.yaml'], status: 'active' }),
       unit('d', { ownedPaths: ['packages/d/src/file.ts', '.architecture/manifest.yaml'], status: 'parked' }),
       unit('e', { ownedPaths: ['packages/a/src/'], repository: 'other-repo' }),
