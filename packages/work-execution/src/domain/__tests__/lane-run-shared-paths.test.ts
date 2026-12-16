@@ -11,8 +11,10 @@ describe('isSharedAppendPath (CG2)', () => {
   it('is true for the shared append files and a barrel', () => {
     expect(isSharedAppendPath('.architecture/manifest.yaml')).toBe(true);
     expect(isSharedAppendPath('yarn.lock')).toBe(true);
-    expect(isSharedAppendPath('packages/a/src/index.ts')).toBe(true);
-    expect(isSharedAppendPath('index.ts')).toBe(true);
+    expect(isSharedAppendPath('packages/work-execution/src/index.ts')).toBe(true);
+    expect(isSharedAppendPath('index.ts')).toBe(false);
+    expect(isSharedAppendPath('packages/a/src/feature/index.ts')).toBe(false);
+    expect(isSharedAppendPath('packages/shared/src/index.ts')).toBe(false);
   });
 
   it('is false for directories, globs, dot segments and non-matching names', () => {
@@ -53,8 +55,8 @@ describe('laneRunOwnedPathsOverlap shared append exemption (CG2)', () => {
   it('two lanes sharing only the same barrel do not overlap', () => {
     expect(
       laneRunOwnedPathsOverlap(
-        repo(['packages/a/src/index.ts']),
-        repo(['packages/a/src/index.ts']),
+        repo(['packages/work-execution/src/index.ts']),
+        repo(['packages/work-execution/src/index.ts']),
       ),
     ).toBe(false);
   });
@@ -101,13 +103,13 @@ describe('sync-generated barrels are non-exclusive (CRI C9)', () => {
   it('identifies the declared barrel locations only', () => {
     expect(isSyncGeneratedBarrelPath(domainBarrel)).toBe(true);
     expect(isSyncGeneratedBarrelPath(adaptersBarrel)).toBe(true);
-    expect(isSyncGeneratedBarrelPath('packages/a/src/application/ports/in/index.ts')).toBe(true);
-    expect(isSyncGeneratedBarrelPath('packages/a/src/application/use-cases/advance-lane-run/index.ts')).toBe(false);
+    expect(isSyncGeneratedBarrelPath('packages/work-execution/src/application/ports/in/index.ts')).toBe(true);
+    expect(isSyncGeneratedBarrelPath('packages/work-execution/src/application/use-cases/advance-lane-run/index.ts')).toBe(false);
     expect(isSyncGeneratedBarrelPath('packages/a/src/domain/foo.ts')).toBe(false);
     expect(isSyncGeneratedBarrelPath('packages/a/eslint.config.js')).toBe(false);
     expect(isSyncGeneratedBarrelPath('packages/a/src/domain/ChangeSet.adapter.ts')).toBe(false);
-    expect(isSyncGeneratedBarrelPath('packages/a/src/domain/index.ts*')).toBe(false);
-    expect(isSyncGeneratedBarrelPath('packages/a/src/domain/../domain/index.ts')).toBe(false);
+    expect(isSyncGeneratedBarrelPath('packages/work-execution/src/domain/index.ts*')).toBe(false);
+    expect(isSyncGeneratedBarrelPath('packages/work-execution/src/domain/../domain/index.ts')).toBe(false);
   });
 
   it('two units overlapping only on a barrel are both admitted', () => {
@@ -140,6 +142,13 @@ describe('sync-generated barrels are non-exclusive (CRI C9)', () => {
         repo(['packages/a/src/infrastructure/adapters/X.adapter.ts']),
       ),
     ).toBe(true);
+  });
+
+  it('hand-written index.ts files are exclusive, nested or at a package root', () => {
+    expect(isSyncGeneratedBarrelPath('packages/shared/src/index.ts')).toBe(false);
+    expect(isSyncGeneratedBarrelPath('apps/cli/src/index.ts')).toBe(false);
+    expect(laneRunOwnedPathsOverlap(repo(['packages/a/src/feature/index.ts']), repo(['packages/a/src/feature/index.ts']))).toBe(true);
+    expect(laneRunOwnedPathsOverlap(repo(['packages/shared/src/index.ts']), repo(['packages/shared/src/index.ts']))).toBe(true);
   });
 
   it('a dot segment still fails closed beside a barrel', () => {
