@@ -141,9 +141,10 @@ function compareFindings(left: StaleFinding, right: StaleFinding): number {
  * - `already-merged` (`close`): a unit that is not `merged` and has merged evidence;
  * - `active-run-of-merged-unit` (`stop`): such a unit whose status is `active` or `parked`, so it carries both
  *   this finding and `already-merged`;
- * - `superseded-by-split` (`close`): a unit that is not `merged` and is the parent of a split whose parts all
- *   exist in `units`.
- * Evidence or a split naming a unit that is not in `units` is ignored. A `merged` unit yields no finding.
+ * - `superseded-by-split` (`close`): the parent of a split whose parts all exist in `units`, whatever the
+ *   parent's own status, a `merged` parent included.
+ * Evidence or a split naming a unit that is not in `units` is ignored. A `merged` unit yields no merged-evidence
+ * finding.
  *
  * `isProxy` is the detector; see `buildUnitInventory` for its contract. Omitted, the call refuses.
  */
@@ -185,7 +186,7 @@ export function detectStaleUnits(input: unknown, isProxy?: IsProxy): StaleResult
   }
   for (const split of splits) {
     const parent = byId.get(split.parent);
-    if (parent !== undefined && parent.status !== 'merged' && split.parts.every((part) => byId.has(part))) {
+    if (parent !== undefined && split.parts.every((part) => byId.has(part))) {
       add(parent.id, 'superseded-by-split', 'close');
     }
   }

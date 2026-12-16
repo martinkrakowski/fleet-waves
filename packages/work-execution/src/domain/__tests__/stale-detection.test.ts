@@ -127,6 +127,18 @@ describe('stale unit detection', () => {
       ),
     ).toEqual({ ok: true, findings: [{ unitId: 'parent', code: 'superseded-by-split', severity: 'close' }] });
 
+    // A parent that is already merged is still superseded when every part exists; its status does not hide the split.
+    expect(
+      detectStaleUnits(
+        envelope(
+          [unit('parent', { status: 'merged' }), unit('part-1'), unit('part-2')],
+          [evidence('parent')],
+          [{ parent: 'parent', parts: ['part-1', 'part-2'] }],
+        ),
+        types.isProxy,
+      ),
+    ).toEqual({ ok: true, findings: [{ unitId: 'parent', code: 'superseded-by-split', severity: 'close' }] });
+
     // A parent may carry several findings, each once, sorted by code.
     expect(
       detectStaleUnits(
