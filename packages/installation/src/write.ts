@@ -8,6 +8,7 @@
 import { copyDecisions } from './decision-consumers.js';
 import {
   AGY_ACKNOWLEDGEMENT_KEYS,
+  AGY_GUARD_KEYS,
   AGY_HOST_RUNNER_KEYS,
   AUTO_MERGE_KEYS,
   BOARD_KEYS,
@@ -61,6 +62,7 @@ import {
 import { isPlainRecord, readOwnDataProperty } from './policy-read.js';
 import type {
   AgyAcknowledgement,
+  AgyGuardSection,
   AutoMergePolicy,
   BoardPolicySection,
   ChainsSection,
@@ -222,6 +224,7 @@ function serializeHostRunner(runner: HostRunnerSection): Record<string, unknown>
     gateSlot: (gateSlot) => serializeByKeys(gateSlot as GateSlotSection, GATE_SLOT_KEYS),
     agyAcknowledgement: (acknowledgement) =>
       serializeByKeys(acknowledgement as AgyAcknowledgement, AGY_ACKNOWLEDGEMENT_KEYS),
+    guard: (guard) => serializeByKeys(guard as AgyGuardSection, AGY_GUARD_KEYS),
   });
 }
 

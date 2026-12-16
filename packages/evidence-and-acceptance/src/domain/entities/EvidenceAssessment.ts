@@ -16,13 +16,14 @@ import type {
   FindingDispositionRecord,
   ReviewFindingRecord,
   ReviewReceiptRecord,
+  SupersededReviewReceiptRecord,
   VerificationReceiptRecord,
 } from '../evidence-records.js';
 import type { AssessmentStateValue } from '../value-objects/AssessmentState.vo.js';
 import { AssessmentState } from '../value-objects/AssessmentState.vo.js';
 import { EvidenceResult } from '../value-objects/EvidenceResult.vo.js';
 import { FindingState } from '../value-objects/FindingState.vo.js';
-import { decideReviewReceiptOutcome, isMinorOrNitSeverity, isReceiptAboutAssessment } from '../review-selection.js';
+import { decideReviewReceiptOutcome, effectiveReviewReceipts, isMinorOrNitSeverity, isReceiptAboutAssessment } from '../review-selection.js';
 import { FindingDisposition } from './FindingDisposition.js';
 import { ReviewReceipt } from './ReviewReceipt.js';
 import { VerificationReceipt } from './VerificationReceipt.js';
@@ -51,6 +52,8 @@ export interface EvidenceAssessmentProps {
   readonly verificationReceipts: readonly VerificationReceiptRecord[];
   readonly reviewReceipts: readonly ReviewReceiptRecord[];
   readonly findingDispositions: readonly FindingDispositionRecord[];
+  /** CRI C7: see `EvidenceAssessmentRecord.supersededReviewReceipts`. */
+  readonly supersededReviewReceipts?: readonly SupersededReviewReceiptRecord[];
   readonly acceptanceReceiptId: string | null;
   readonly blockers: readonly string[];
   readonly revision: number;
@@ -158,6 +161,7 @@ export class EvidenceAssessment {
         verificationReceipts: [...props.verificationReceipts],
         reviewReceipts: [...props.reviewReceipts],
         findingDispositions: [...props.findingDispositions],
+        ...(props.supersededReviewReceipts === undefined ? {} : { supersededReviewReceipts: [...props.supersededReviewReceipts] }),
         blockers: [...props.blockers],
       }),
     };
@@ -231,7 +235,7 @@ export class EvidenceAssessment {
    */
   unresolvedFindingIds(): readonly string[] {
     const receiptHoldCounts = new Map<string, number>();
-    for (const receipt of this.record.reviewReceipts) {
+    for (const receipt of effectiveReviewReceipts(this.record)) {
       for (const finding of receipt.findings) {
         if (isMinorOrNitSeverity(finding.severity)) {
           continue;
@@ -270,7 +274,7 @@ export class EvidenceAssessment {
     );
     const unresolvedFindingIds = new Set(this.unresolvedFindingIds());
     const carried: ReviewFindingRecord[] = [];
-    for (const receipt of this.record.reviewReceipts) {
+    for (const receipt of effectiveReviewReceipts(this.record)) {
       if (
         receipt.candidateHeadSha !== this.record.candidateHeadSha ||
         receipt.readOnlyVerified !== true
@@ -353,6 +357,32 @@ export class EvidenceAssessment {
     this.record = {
       ...this.record,
       reviewReceipts: [...this.record.reviewReceipts, validated.value.toRecord()],
+      revision: this.record.revision + 1,
+      updatedAtIso,
+    };
+  }
+
+  /**
+   * CRI C7: records that a receipt was discarded for an unresolvable citation and its head re-reviewed.
+   * An audit fact only: no receipt and no finding disposition changes; the receipt stops counting only
+   * through `effectiveReviewReceipts`, once a later receipt for the head and kind has passed. Idempotent.
+   */
+  appendReviewSupersession(entry: SupersededReviewReceiptRecord, updatedAtIso: string): void {
+    if (this.isTerminal()) {
+      throw new Error(`Cannot supersede a review receipt on an assessment in terminal state '${this.record.state}'`);
+    }
+    if (!isNonEmptyTrimmedString(entry.receiptId) || !isNonEmptyTrimmedString(entry.supersedingReviewKey)) {
+      throw new Error('A review supersession requires a receipt id and a superseding review key');
+    }
+    if (!this.record.reviewReceipts.some((receipt) => receipt.id === entry.receiptId)) {
+      throw new Error(`No review receipt '${entry.receiptId}' is recorded for this assessment`);
+    }
+    if ((this.record.supersededReviewReceipts ?? []).some((existing) => existing.receiptId === entry.receiptId)) {
+      return;
+    }
+    this.record = {
+      ...this.record,
+      supersededReviewReceipts: [...(this.record.supersededReviewReceipts ?? []), { ...entry }],
       revision: this.record.revision + 1,
       updatedAtIso,
     };
@@ -441,6 +471,7 @@ export class EvidenceAssessment {
       verificationReceipts: [...this.record.verificationReceipts],
       reviewReceipts: [...this.record.reviewReceipts],
       findingDispositions: [...this.record.findingDispositions],
+      ...(this.record.supersededReviewReceipts === undefined ? {} : { supersededReviewReceipts: this.record.supersededReviewReceipts.map((entry) => ({ ...entry })) }),
       blockers: [...this.record.blockers],
     };
   }

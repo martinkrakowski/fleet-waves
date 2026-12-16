@@ -28,6 +28,7 @@ import {
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   ListConductorPassesUseCase,
+  LabelLaneRunParkUseCase,
   ListLaneRunsUseCase,
   ListStalledRunsUseCase,
   StallAttentionAdapter,
@@ -318,6 +319,10 @@ export function composeConductor(input: ComposeConductorInput) {
     recordFindingDisposition: (
       request: Parameters<typeof evidence.recordFindingDisposition.recordFindingDisposition>[0],
     ) => evidence.recordFindingDisposition.recordFindingDisposition(request),
+    // CRI C7: the citation re-review's supersession fact (never a disposition).
+    recordReviewSupersession: (
+      request: Parameters<typeof evidence.recordReviewSupersession.recordReviewSupersession>[0],
+    ) => evidence.recordReviewSupersession.recordReviewSupersession(request),
     // RV4: screen and archive a busy-transport diagnostic under the review
     // request id; an archive miss never changes the review outcome.
     archiveEvidence: (request: Parameters<typeof evidence.evidenceArchive.archiveEvidence>[0]) =>
@@ -522,6 +527,11 @@ export function composeConductor(input: ComposeConductorInput) {
       passTrace: conductorPassTraces,
     }),
     listConductorPasses: new ListConductorPassesUseCase({ passTrace: conductorPassTraces }),
+    labelLaneRunPark: new LabelLaneRunParkUseCase({
+      runRepo: laneRunRepository,
+      runJournal: laneRunJournal,
+      newUlid: conductorNewUlid,
+    }),
     resumeLaneRun: new ResumeLaneRunUseCase({
       runRepo: laneRunRepository,
       runJournal: laneRunJournal,

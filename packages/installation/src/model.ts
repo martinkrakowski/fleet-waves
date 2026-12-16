@@ -193,6 +193,7 @@ function deriveHostRunner(runner: NonNullable<HostSection['runner']>): HostRunne
       ...(runner.agyAcknowledgement !== undefined
         ? { agyAcknowledgement: runner.agyAcknowledgement }
         : {}),
+      ...(runner.guard !== undefined ? { guard: runner.guard } : {}),
     };
   }
   return {

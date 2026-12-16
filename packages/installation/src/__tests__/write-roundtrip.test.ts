@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { AGY_SECURITY_TEXT_VERSION } from '../agy-security.js';
 import {
   AGY_ACKNOWLEDGEMENT_KEYS,
+  AGY_GUARD_KEYS,
   AGY_HOST_RUNNER_KEYS,
   ANSWER_FILE_DECISIONS_KEYS,
   AUTO_MERGE_KEYS,
@@ -149,6 +150,11 @@ const fullV2File = {
         agyAcknowledgement: {
           textVersion: AGY_SECURITY_TEXT_VERSION,
           acceptedAt: '2026-10-16T00:00:00Z',
+        },
+        guard: {
+          sshAlias: 'guard-host',
+          command: 'scripts/agy-lanes-host.sh --check-hashes',
+          settleSeconds: 20,
         },
       },
     },
@@ -467,6 +473,8 @@ describe('writeInstallationV2 round trip (shared key lists)', () => {
       [fullWritten, AGY_HOST_RUNNER_KEYS, ['hosts', 'agyfull', 'runner']],
       [fixtureRoot, AGY_ACKNOWLEDGEMENT_KEYS, ['hosts', 'agyfull', 'runner', 'agyAcknowledgement']],
       [fullWritten, AGY_ACKNOWLEDGEMENT_KEYS, ['hosts', 'agyfull', 'runner', 'agyAcknowledgement']],
+      [fixtureRoot, AGY_GUARD_KEYS, ['hosts', 'agyfull', 'runner', 'guard']],
+      [fullWritten, AGY_GUARD_KEYS, ['hosts', 'agyfull', 'runner', 'guard']],
       [fixtureRoot, CAPABILITY_KEYS, ['hosts', 'sshfull', 'runner', 'capabilities']],
       [fullWritten, CAPABILITY_KEYS, ['hosts', 'sshfull', 'runner', 'capabilities']],
       [fixtureRoot, GATE_SLOT_KEYS, ['hosts', 'sshfull', 'runner', 'gateSlot']],

@@ -6,6 +6,7 @@ export * from "./AcceptanceReceiptReadPort.out-port.js";
 export * from "./ActionAuthorizationPort.out-port.js";
 export * from "./AdvisoryStorePort.out-port.js";
 export * from "./AgyBranchHandoffPort.out-port.js";
+export * from "./AgyGuardPort.out-port.js";
 export * from "./AllowedSeatPort.out-port.js";
 export * from "./ArchiveBundleJournalPort.out-port.js";
 export * from "./ArchiveBundlePort.out-port.js";
