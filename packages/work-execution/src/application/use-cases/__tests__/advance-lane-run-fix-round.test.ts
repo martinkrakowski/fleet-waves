@@ -47,6 +47,7 @@ import type {
 } from '../../ports/out/ReviewRequestPort.out-port.js';
 import type { LaneRunParkRequest } from '../../ports/out/LaneRunParkNoticePort.out-port.js';
 import type { HeadCiStateRead, ReadHeadCiStateRequest } from '../../ports/out/CiStatePort.out-port.js';
+import type { CiFailureDetailsPort, HeadCiFailureDetails } from '../../ports/out/CiFailureDetailsPort.out-port.js';
 import type {
   PrepareFixAttemptRequest,
   PrepareFixAttemptResult,
@@ -4215,5 +4216,123 @@ describe('AdvanceLaneRunUseCase fix-round prepare: seat escalation round (R7b)',
       expect(harness.fixRequests).toHaveLength(0);
       expect(harness.briefRequests).toHaveLength(0);
     }
+  });
+});
+
+describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
+  const ROUND_TWO_ATTEMPTS = ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'];
+  const SONAR_ISSUES: HeadCiFailureDetails = {
+    headSha: COMMIT_A,
+    failureClass: 'quality-only',
+    issues: [
+      { rule: 'typescript:S3776', filePath: 'src/ex.ts', line: 12, message: 'Refactor this function to reduce its Cognitive Complexity from 21 to the 15 allowed.' },
+      { rule: 'Reliability Rating', filePath: null, line: null, message: 'D rating on new code' },
+    ],
+  };
+
+  function ciKeyAtRound(round: number, head12: string = HEAD12_A): string {
+    const built = buildLaneRunStepKey({ runId: RUN_ID, round, step: 'ci', seatIndex: 0, attemptOrdinal: null, head12, retry: null });
+    expect(built.ok).toBe(true);
+    if (!built.ok) {
+      throw new Error('fixture must build a ci key');
+    }
+    return built.key;
+  }
+
+  /** A run at round 2 (both review rounds spent) watching a CI that failed at the collected head. */
+  async function spentRoundsHarness(
+    details: HeadCiFailureDetails | null,
+    wiring: { readonly ciFixRounds?: number } = {},
+  ): Promise<{ readonly harness: Harness; readonly detailReads: string[] }> {
+    const first = collectedAttempt();
+    const harness = await makeHarness(
+      runRecord({ round: 2, prNumber: 7, attemptIds: ROUND_TWO_ATTEMPTS }),
+      [first, { ...first, id: 'attempt-example-2' }, { ...first, id: 'attempt-example-3' }],
+    );
+    const accept = acceptKeyAt(HEAD12_A);
+    await appendIntent(harness, accept, null, NOW);
+    await appendResult(harness, accept, 'completed', 'accepted', NOW);
+    harness.setCiAnswer({ headSha: COMMIT_A, state: 'failed', reason: 'read' });
+    await conduct(harness, 'watching-ci', NOW);
+    const detailReads: string[] = [];
+    const port: CiFailureDetailsPort = {
+      readHeadCiFailureDetails: async (request) => {
+        detailReads.push(request.headSha);
+        return details ?? { headSha: request.headSha, failureClass: 'unknown', issues: [] };
+      },
+    };
+    Object.assign(harness.deps, { ciFailureDetails: port, ...wiring });
+    return { harness, detailReads };
+  }
+
+  it('a quality-only failure with the rounds spent gets one CI-fix round whose brief lists the issues', async () => {
+    const { harness } = await spentRoundsHarness(SONAR_ISSUES);
+
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted', step: 'ci', key: ciKeyAtRound(2), result: 'refused', reasonCode: 'ci-failed',
+    });
+    // The CI-fix round is placed in the last round as a fresh attempt (the fourth of the run), never parked.
+    const prepared = await advance(harness);
+    expect(prepared).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+    expect((prepared as { key: string }).key).toMatch(/\/r2\/prepare\/\d+\/a4$/);
+    expect(harness.fixRequests).toHaveLength(1);
+
+    const prose = harness.briefRequests[0]!.proseMarkdown!;
+    expect(prose).toContain('[major] src/ex.ts:12 — [typescript:S3776] Refactor this function to reduce its Cognitive Complexity');
+    expect(prose).toContain('[major]  — [Reliability Rating] D rating on new code');
+    expect(harness.fixRequests[0]!.numberedFixes.some((fix) => fix.includes('typescript:S3776'))).toBe(true);
+  });
+
+  it('a second CI failure after the CI-fix round parks ci-failed-no-rounds and reads nothing more', async () => {
+    const { harness, detailReads } = await spentRoundsHarness(SONAR_ISSUES);
+    // The CI-fix round already ran for an earlier head of this run.
+    const earlier = ciKeyAtRound(2, 'b'.repeat(12));
+    await appendIntent(harness, earlier, null, NOW);
+    await appendResult(harness, earlier, 'refused', 'ci-failed', NOW);
+
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ci-failed-no-rounds', qualifier: null });
+    expect(harness.fixRequests).toHaveLength(0);
+    expect(detailReads).toEqual([]);
+  });
+
+  it('a test failure (not a quality check) keeps today\'s park with the rounds spent', async () => {
+    const { harness, detailReads } = await spentRoundsHarness({ headSha: COMMIT_A, failureClass: 'other', issues: [] });
+
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ci-failed-no-rounds', qualifier: null });
+    expect(detailReads).toEqual([COMMIT_A]);
+    expect(harness.fixRequests).toHaveLength(0);
+  });
+
+  it('an unwired or unreadable failure read never opens a CI-fix round', async () => {
+    const unreadable = await spentRoundsHarness(null);
+    expect(await advance(unreadable.harness)).toEqual({ outcome: 'parked', reason: 'ci-failed-no-rounds', qualifier: null });
+
+    const unwired = await spentRoundsHarness(SONAR_ISSUES);
+    Object.assign(unwired.harness.deps, { ciFailureDetails: undefined });
+    expect(await advance(unwired.harness)).toEqual({ outcome: 'parked', reason: 'ci-failed-no-rounds', qualifier: null });
+  });
+
+  it('a throwing failure read or an answer for another head never opens a CI-fix round', async () => {
+    const thrown = await spentRoundsHarness(SONAR_ISSUES);
+    Object.assign(thrown.harness.deps, {
+      ciFailureDetails: { readHeadCiFailureDetails: async () => { throw new Error('forge down'); } },
+    });
+    expect(await advance(thrown.harness)).toEqual({ outcome: 'parked', reason: 'ci-failed-no-rounds', qualifier: null });
+
+    const moved = await spentRoundsHarness({ ...SONAR_ISSUES, headSha: 'e'.repeat(40) });
+    expect(await advance(moved.harness)).toEqual({ outcome: 'parked', reason: 'ci-failed-no-rounds', qualifier: null });
+    expect(moved.harness.fixRequests).toHaveLength(0);
+  });
+
+  it('the budget comes from the wiring: 0 turns the round off, 2 allows a second one', async () => {
+    const off = await spentRoundsHarness(SONAR_ISSUES, { ciFixRounds: 0 });
+    expect(await advance(off.harness)).toEqual({ outcome: 'parked', reason: 'ci-failed-no-rounds', qualifier: null });
+    expect(off.detailReads).toEqual([]);
+
+    const two = await spentRoundsHarness(SONAR_ISSUES, { ciFixRounds: 2 });
+    const earlier = ciKeyAtRound(2, 'b'.repeat(12));
+    await appendIntent(two.harness, earlier, null, NOW);
+    await appendResult(two.harness, earlier, 'refused', 'ci-failed', NOW);
+    expect(await advance(two.harness)).toMatchObject({ outcome: 'acted', step: 'ci', result: 'refused', reasonCode: 'ci-failed' });
   });
 });

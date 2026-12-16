@@ -1,0 +1,79 @@
+// CB41: a quality-only CI failure after the review rounds are spent gets one CI-fix round before the park.
+import { describe, expect, it } from 'vitest';
+
+import { LaneRun } from '../entities/LaneRun.js';
+import type { LaneRunRecord } from '../lane-run-records.js';
+import { nextLaneRunAction } from '../lane-run-decider.js';
+import type { LaneRunAttemptFact, LaneRunFacts } from '../lane-run-decider.js';
+
+const RUN_ID = 'run-01JB0000000000000000000000';
+const NOW = '2026-12-16T12:00:00.000Z';
+const HEAD = '0123456789ab';
+
+function record(round: number): LaneRunRecord {
+  const result = LaneRun.create({
+    version: 1, runId: RUN_ID, workOrderId: 'wo-example-1', tier: 2, seatPlanRef: 'a'.repeat(64),
+    cursors: { 'first-pass': 0, fix: null, review: null }, round,
+    attemptIds: ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'].slice(0, round + 1),
+    prNumber: 7, parked: null, parkCount: 0, lease: null, revision: 3, runPolicyRevision: 'policy-example-1',
+  });
+  if (!result.success) throw new Error('fixture must be valid');
+  return result.value.toRecord();
+}
+
+function attemptFact(overrides: Partial<LaneRunAttemptFact> = {}): LaneRunAttemptFact {
+  return {
+    attemptId: 'attempt-example-3', round: 2, seatIndex: 1, phase: 'collected', stopReason: 'none',
+    deadlineIso: null, stopsIssued: 0, dispatchResult: 'started',
+    collection: { commits: 1, manifest: 'sealed', headUnchanged: false },
+    ...overrides,
+  };
+}
+
+function facts(over: Partial<LaneRunFacts> = {}): LaneRunFacts {
+  return {
+    state: 'watching-ci', halted: false, stopMode: null, stopRequestedAtIso: null, stopGraceMinutes: 45, pendingIntent: null,
+    admission: 'admitted', costCeilingReached: false, implementerSeat: { ok: true, seatIndex: 1 },
+    reviewSeat: { ok: true, seatIndex: 0 }, roundSeatIndexes: [], attempt: attemptFact(), head12: HEAD, acceptedHead12: HEAD,
+    gate: 'none', gateCongestion: null, gateUnknown: null,
+    briefCheck: { verdict: 'none', seatIndex: null, retries: 0 },
+    codeReview: { verdict: 'none', seatIndex: null, retries: 0 },
+    preMerge: 'none', premergePost: 'none', mergeEnqueue: 'none', acceptance: 'none', acceptanceRetry: null,
+    ci: 'failed', pr: null, refusedStep: null, merge: { oneWayDoor: false, policyGrant: true },
+    ...over,
+  };
+}
+
+describe('CB41 CI-fix round in the decider', () => {
+  it('a quality-only CI failure at round 2 with a CI-fix round left acts the keyed ci step instead of parking', () => {
+    expect(nextLaneRunAction(record(2), facts({ ciFixAvailable: true }), NOW)).toEqual({
+      kind: 'act', step: 'ci', key: `${RUN_ID}/r2/ci/1@${HEAD}`, round: 2, seatIndex: 1, head12: HEAD, retry: null,
+    });
+  });
+
+  it('the recorded CI failure then enters fixing', () => {
+    expect(nextLaneRunAction(record(2), facts({ ciFixAvailable: true, ciFailureRecorded: true }), NOW)).toEqual({
+      kind: 'enter', to: 'fixing',
+    });
+  });
+
+  it('without a CI-fix round left (a second failure, a test failure, an unreadable class) it parks ci-failed-no-rounds', () => {
+    const parked = { kind: 'park', reason: 'ci-failed-no-rounds', qualifier: null, parkedFrom: 'watching-ci' };
+    expect(nextLaneRunAction(record(2), facts(), NOW)).toEqual(parked);
+    expect(nextLaneRunAction(record(2), facts({ ciFixAvailable: false }), NOW)).toEqual(parked);
+  });
+
+  it('a round left keeps today\'s ordinary fix round, flag or not', () => {
+    const act = { kind: 'act', step: 'ci', round: 1 };
+    expect(nextLaneRunAction(record(1), facts({ attempt: attemptFact({ round: 1 }) }), NOW)).toMatchObject(act);
+    expect(nextLaneRunAction(record(1), facts({ attempt: attemptFact({ round: 1 }), ciFixAvailable: true }), NOW)).toMatchObject(act);
+  });
+
+  it('the CI-fix round in fixing is placed in the last round with a prepare, not parked blocker-after-round-2', () => {
+    const decision = nextLaneRunAction(record(2), facts({ state: 'fixing', ciFixRound: true }), NOW);
+    expect(decision).toMatchObject({ kind: 'act', step: 'prepare', round: 2 });
+    expect(nextLaneRunAction(record(2), facts({ state: 'fixing' }), NOW)).toMatchObject({
+      kind: 'park', reason: 'blocker-after-round-2',
+    });
+  });
+});
