@@ -26,6 +26,7 @@ import {
   OpenEvidenceAssessmentUseCase,
   OwnerDecisionAdapter,
   RecordFindingDispositionUseCase,
+  RecordReviewSupersessionUseCase,
   RecordReviewReceiptUseCase,
   RecordVerificationReceiptUseCase,
   RequestIndependentReviewUseCase,
@@ -293,6 +294,9 @@ export function composeEvidence(input: ComposeEvidenceInput) {
       seatPolicy,
     }),
     recordFindingDisposition: new RecordFindingDispositionUseCase({
+      repo: evidenceAssessmentRepository,
+    }),
+    recordReviewSupersession: new RecordReviewSupersessionUseCase({
       repo: evidenceAssessmentRepository,
     }),
     assessHeadAcceptance: new AssessHeadAcceptanceUseCase({

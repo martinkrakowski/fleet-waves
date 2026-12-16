@@ -6,7 +6,7 @@
  * wins, and agreement between reviewers never strengthens a result.
  */
 
-import type { ReceiptSubject, ReviewKind, ReviewFindingRecord, ReviewReceiptRecord, ReviewUnknownReason } from './evidence-records.js';
+import type { EvidenceAssessmentRecord, ReceiptSubject, ReviewKind, ReviewFindingRecord, ReviewReceiptRecord, ReviewUnknownReason } from './evidence-records.js';
 import { attemptIdForBrief, attemptIdForChain, receiptSubjectOf, REVIEW_UNKNOWN_REASONS } from './evidence-records.js';
 
 export interface ReviewTally {
@@ -599,4 +599,40 @@ export function tallyReviews(latest: readonly ReviewReceiptRecord[]): ReviewTall
     }
   }
   return { pass, fail, unknown, disagreement: pass > 0 && fail > 0 };
+}
+
+/**
+ * CRI C7: the review receipts that count. A receipt recorded as superseded drops out only when a LATER
+ * receipt (recording order, never `completedAtIso`) for the same head and kind exists and has passed: a
+ * read-only `pass`, or a `fail` whose findings are all `minor`/`nit`. Until then it stays, so a head
+ * whose re-review is unavailable, unfinished or failed is still blocked by the discarded receipt. Pure;
+ * the receipts and the dispositions are never altered.
+ */
+export function effectiveReviewReceipts(
+  record: Pick<EvidenceAssessmentRecord, 'reviewReceipts' | 'supersededReviewReceipts'>,
+): readonly ReviewReceiptRecord[] {
+  const superseded = record.supersededReviewReceipts ?? [];
+  if (superseded.length === 0) {
+    return record.reviewReceipts;
+  }
+  const ids = new Set(superseded.map((entry) => entry.receiptId));
+  const passed = (receipt: ReviewReceiptRecord): boolean =>
+    receipt.readOnlyVerified === true &&
+    (receipt.result === 'pass' ||
+      (receipt.result === 'fail' &&
+        receipt.findings.length > 0 &&
+        receipt.findings.every((finding) => isMinorOrNitSeverity(finding.severity))));
+  return record.reviewReceipts.filter((receipt, index) => {
+    if (!ids.has(receipt.id)) {
+      return true;
+    }
+    return !record.reviewReceipts.some(
+      (later, laterIndex) =>
+        laterIndex > index &&
+        !ids.has(later.id) &&
+        later.candidateHeadSha === receipt.candidateHeadSha &&
+        reviewKindOf(later) === reviewKindOf(receipt) &&
+        passed(later),
+    );
+  });
 }

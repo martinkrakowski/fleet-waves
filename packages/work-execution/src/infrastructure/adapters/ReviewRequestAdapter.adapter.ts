@@ -19,6 +19,7 @@ import {
   REVIEW_UNAVAILABLE_CODES,
   REVIEW_UNKNOWN_REASONS,
   type RecordFindingDispositionPort,
+  type RecordReviewSupersessionPort,
   type RequestIndependentReviewPort,
   type RequestIndependentReviewRequest,
   type ReviewKind,
@@ -45,6 +46,7 @@ import type {
   FindReviewReceiptRequest,
   FindReviewReceiptResult,
   RecordOutOfScopeRequest,
+  RecordSupersessionRequest,
   RecordOutOfScopeResult,
   ReReviewContext,
   ReReviewPriorFinding,
@@ -446,6 +448,8 @@ export interface ReviewRequestDelegates {
   readonly inspectAcceptanceEvidence?: InspectAcceptanceEvidencePort['inspectAcceptanceEvidence'];
   /** KF-33b2: the evidence context's disposition recorder, one id per call. */
   readonly recordFindingDisposition?: RecordFindingDispositionPort['recordFindingDisposition'];
+  /** CRI C7: the evidence context's receipt-supersession record. */
+  readonly recordReviewSupersession?: RecordReviewSupersessionPort['recordReviewSupersession'];
   /**
    * RV4: archive a screened transport diagnostic under `review-transport-<requestId>`
    * when a rejected review carried one. Optional: absent skips the archive and the
@@ -2012,5 +2016,32 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
       }
     }
     return { outcome: 'recorded' };
+  }
+
+  /** CRI C7: records the supersession fact through the delegate; any rejection, throw or missing delegate refuses. */
+  async recordSupersession(request: RecordSupersessionRequest): Promise<RecordOutOfScopeResult> {
+    const delegate = this.delegates.recordReviewSupersession;
+    try {
+      if (
+        delegate === undefined ||
+        typeof request !== 'object' || request === null ||
+        typeof request.attemptId !== 'string' || !isNonEmptyTrimmed(request.attemptId) ||
+        typeof request.candidateHeadSha !== 'string' || !HEAD_PATTERN.test(request.candidateHeadSha) ||
+        typeof request.receiptId !== 'string' || !isNonEmptyTrimmed(request.receiptId) ||
+        typeof request.supersedingReviewKey !== 'string' || !isNonEmptyTrimmed(request.supersedingReviewKey)
+      ) {
+        return { outcome: 'refused' };
+      }
+      const answered = await delegate({
+        assessmentId: assessmentIdForAttempt(request.attemptId),
+        receiptId: request.receiptId,
+        candidateHeadSha: request.candidateHeadSha,
+        supersedingReviewKey: request.supersedingReviewKey,
+        ...(request.nowIso === undefined ? {} : { nowIso: request.nowIso }),
+      });
+      return answered.outcome === 'recorded' ? { outcome: 'recorded' } : { outcome: 'refused' };
+    } catch {
+      return { outcome: 'refused' };
+    }
   }
 }
