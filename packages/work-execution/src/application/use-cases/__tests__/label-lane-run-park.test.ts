@@ -67,6 +67,29 @@ describe('LabelLaneRunParkUseCase (CRI C8)', () => {
     expect((await statusOf()).parkCount).toBe(1);
   });
 
+  it('a park that begins between the check and the append refuses park-changed, writing no label', async () => {
+    const { labels, statusOf, journal } = await setup(true);
+    // The new park's conduct entry lands after the use case's read and before its guarded append.
+    let injected = false;
+    const racing = Object.create(journal) as typeof journal;
+    racing.listForRun = async (runId: string) => {
+      const entries = await journal.listForRun(runId);
+      if (!injected) {
+        injected = true;
+        await journal.append(laneRunConductEntry(ULID(91), RUN_ID, 'fixing', NOW));
+        await journal.append(laneRunConductEntry(ULID(92), RUN_ID, 'parked', NOW));
+      }
+      return entries;
+    };
+    const repo = new LaneRunRepositoryAdapter();
+    await repo.create(record(true));
+    const raced = new LabelLaneRunParkUseCase({ runRepo: repo, runJournal: racing, newUlid: () => ULID(55) });
+    expect(await raced.labelPark({ runId: RUN_ID, label: 'no-op', parkCount: 1, labelId: ULID(50), nowIso: NOW })).toEqual({ outcome: 'refused', reason: 'park-changed' });
+    expect((await journal.listForRun(RUN_ID)).some((entry) => entry.reasonCode === 'park-labelled-by-operator')).toBe(false);
+    expect((await statusOf()).parkLabel).toBe('unlabelled');
+    expect(labels).toBeDefined();
+  });
+
   it('an operator label beats a code label for the same park, in either order', async () => {
     const { labels, statusOf, journal } = await setup(true);
     const key = (n: number) => `${RUN_ID}/park-label/${ULID(n)}`;

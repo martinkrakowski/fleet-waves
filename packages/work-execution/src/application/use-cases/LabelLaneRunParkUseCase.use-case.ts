@@ -5,6 +5,7 @@
  */
 
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
+import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import { laneRunParkLabelKey } from '../../domain/lane-run-keys.js';
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import { laneRunIntentEntry, laneRunResultEntry } from '../../domain/lane-run-step-facts.js';
@@ -19,9 +20,20 @@ import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.o
 
 export interface LabelLaneRunParkDependencies {
   readonly runRepo: Pick<LaneRunRepositoryPort, 'get'>;
-  readonly runJournal: Pick<LaneRunJournalPort, 'append'>;
+  readonly runJournal: Pick<LaneRunJournalPort, 'append' | 'listForRun'>;
   /** A fresh ULID per call (the two journal entry ids). */
   readonly newUlid: () => string;
+}
+
+/** The entry id of the run's latest conduct entry when it is a `parked` one, else null. */
+function latestConductParkedId(entries: readonly LaneRunJournalEntryRecord[]): string | null {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]!;
+    if (entry.kind === 'conduct') {
+      return entry.state === 'parked' ? entry.entryId : null;
+    }
+  }
+  return null;
 }
 
 export class LabelLaneRunParkUseCase implements LabelLaneRunParkPort {
@@ -46,23 +58,37 @@ export class LabelLaneRunParkUseCase implements LabelLaneRunParkPort {
     if (record.parkCount !== request.parkCount) {
       return { outcome: 'refused', reason: 'park-changed' };
     }
+    // The park is identified in the journal by its `parked` conduct entry, which must be the run's latest
+    // conduct entry. Both appends re-check that under the journal's guard, so a park that begins after
+    // this read refuses `park-changed` instead of taking a label meant for the one before it.
+    const parkedEntryId = latestConductParkedId(await this.deps.runJournal.listForRun(request.runId));
+    if (parkedEntryId === null) {
+      return { outcome: 'refused', reason: 'park-changed' };
+    }
+    const options = {
+      precondition: (entries: readonly LaneRunJournalEntryRecord[]) => latestConductParkedId(entries.filter((entry) => entry.runId === request.runId)) === parkedEntryId,
+    };
     const intent = await this.deps.runJournal.append(
       laneRunIntentEntry(this.deps.newUlid(), request.runId, key.key, null, request.nowIso),
+      undefined,
+      options,
     );
+    if (intent.outcome === 'refused' && intent.reason === 'precondition-failed') {
+      return { outcome: 'refused', reason: 'park-changed' };
+    }
     if (intent.outcome !== 'appended') {
       return { outcome: 'refused', reason: 'journal-refused' };
     }
     const result = await this.deps.runJournal.append(
       laneRunResultEntry(this.deps.newUlid(), request.runId, key.key, 'completed', 'park-labelled-by-operator', request.nowIso, label),
+      undefined,
+      options,
     );
+    if (result.outcome === 'refused' && result.reason === 'precondition-failed') {
+      return { outcome: 'refused', reason: 'park-changed' };
+    }
     if (result.outcome !== 'appended') {
       return { outcome: 'refused', reason: 'journal-refused' };
-    }
-    // A park that changed between the check and the append leaves the label before the new park's
-    // `parked` entry, where the status ignores it; say so instead of reporting it labelled.
-    const after = await this.deps.runRepo.get(request.runId);
-    if (after === null || after.parked === null || after.parkCount !== request.parkCount) {
-      return { outcome: 'refused', reason: 'park-changed' };
     }
     return { outcome: 'labelled', runId: request.runId, label, key: key.key };
   }

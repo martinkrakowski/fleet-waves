@@ -450,6 +450,7 @@ bounded_contexts:
           - RecordWorkOrderingComparisonUseCase
           - ReportWorkOrderingMetricsUseCase
           - WatchLaneRunUseCase
+          - LabelLaneRunParkUseCase
         ports:
           in:
             - RegisterWorkOrderPort
@@ -540,6 +541,7 @@ bounded_contexts:
             - RecordWorkOrderingComparisonPort
             - ReportWorkOrderingMetricsPort
             - WatchLaneRunPort
+            - LabelLaneRunParkPort
           out:
             - WorkOrderRepositoryPort
             - DrainFactsPort
@@ -916,6 +918,7 @@ bounded_contexts:
       RecordWorkOrderingComparisonPort: "Compare the latest recorded work-ordering suggestion with the lane starts since it and append one comparison entry to WorkOrderingJournalPort; a source that cannot be read marks the comparison incomplete, never zero, and nothing else is written."
       ReportWorkOrderingMetricsPort: "Read-only metrics report over the work-ordering journal, wave-1 agreement and the phase gate; when any source is not read the report is marked incomplete and the gate stays unknown, never eligible."
       WatchLaneRunPort: "One bounded read of a lane run's redacted output stream after a cursor; a missing run, an expired cursor, an unreadable stream and an exhausted call budget are each their own result and never an empty ok, and no input value is echoed into a refusal."
+      LabelLaneRunParkPort: "Record the operator's label of a parked run's current park as a journal append, only while the run's latest conduct entry is still the park the caller named by its parkCount, checked again under the journal's guard; the run record is never written and no run lease is taken; an unknown label, an unparked run, an unknown run and a park that changed are each their own result."
       AdvisoryStorePort: "Load and save the persistent advisory-condition records keyed by project and invariant, with a monotonic revision; an unreadable or unknown-version store is reported as such and never as empty, a stale revision is a conflict, and a record grants and blocks nothing."
       PlaybookProbePort: "Read-only probes for the Lane Doctor's code-defined playbooks (gate slots and pass latency); a probe that cannot be read is reported unavailable and never as a healthy value, and no probe changes run state or takes the conductor driver lock."
     adapter_bindings:
