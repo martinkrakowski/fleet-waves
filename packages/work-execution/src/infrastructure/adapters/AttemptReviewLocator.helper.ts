@@ -46,6 +46,10 @@ export interface AttemptReviewLocation {
   readHead(): Promise<string | null>;
   readStatus(): Promise<string | null>;
   readDiff(fromSha: string, toSha: string): Promise<string | null>;
+  /** CRI C6: true when `baseCommit` is an ancestor of `headSha` in the workspace; null when it cannot be read. */
+  verifyBase(baseCommit: string, headSha: string): Promise<boolean | null>;
+  /** CRI C6: re-reads the run's recorded base sha (a base refresh may have moved it); null when unreadable. */
+  reprepare(): Promise<string | null>;
 }
 
 export interface AttemptReviewLocatorOptions {
@@ -90,6 +94,16 @@ export class AttemptReviewLocator {
       readStatus: () => this.readStatus(executor, worktreePath, timeoutMs),
       readDiff: (fromSha: string, toSha: string) =>
         this.readDiff(executor, worktreePath, timeoutMs, fromSha, toSha),
+      verifyBase: (baseCommit: string, headSha: string) =>
+        this.verifyBase(executor, worktreePath, timeoutMs, baseCommit, headSha),
+      reprepare: async () => {
+        try {
+          const again = await this.options.findAttempt(attemptId);
+          return again === null ? null : again.baseCommit;
+        } catch {
+          return null;
+        }
+      },
     };
   }
 
@@ -185,6 +199,37 @@ export class AttemptReviewLocator {
     timeoutMs: number,
   ): Promise<string | null> {
     return this.runGit(executor, worktreePath, timeoutMs, ['status', '--porcelain=v1']);
+  }
+
+  /**
+   * Exit 0 of `merge-base --is-ancestor` is a workspace built on the recorded
+   * base, exit 1 a stale or foreign base. Any other failure reads as null.
+   */
+  private async verifyBase(
+    executor: CommandExecutorPort,
+    worktreePath: string,
+    timeoutMs: number,
+    baseCommit: string,
+    headSha: string,
+  ): Promise<boolean | null> {
+    if (!DIFF_SHA_PATTERN.test(baseCommit) || !DIFF_SHA_PATTERN.test(headSha)) {
+      return false;
+    }
+    try {
+      const result = await executor.run(
+        ['git', '-C', worktreePath, ...REVIEW_GIT_HARDENING, 'merge-base', '--is-ancestor', baseCommit, headSha],
+        { timeoutMs, maxBufferBytes: MAX_BUFFER_BYTES },
+      );
+      if (result.error !== undefined) {
+        return null;
+      }
+      if (result.exitCode === 0) {
+        return true;
+      }
+      return result.exitCode === 1 ? false : null;
+    } catch {
+      return null;
+    }
   }
 
   private async readDiff(

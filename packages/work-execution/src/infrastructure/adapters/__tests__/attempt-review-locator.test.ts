@@ -443,4 +443,27 @@ describe('AttemptReviewLocator', () => {
     await expect(location.readStatus()).resolves.toBe('');
     expect(calls[0]).toEqual(['git', '-C', WORKTREE, ...REVIEW_GIT_HARDENING, 'status', '--porcelain=v1']);
   });
+
+  it('verifyBase answers true for an ancestor base, false for a stale one and null on a failed read', async () => {
+    const exits = [0, 1, 128];
+    const { executor, calls } = fakeLegacyExecutor((index) => ({ exitCode: exits[index] ?? 0 }));
+    const locator = makeLocator({ attempt: makeAttempt(), legacyExecutor: executor });
+    const location = await locator.locate('att-1');
+
+    await expect(location.verifyBase(B40, A40)).resolves.toBe(true);
+    await expect(location.verifyBase(B40, A40)).resolves.toBe(false);
+    await expect(location.verifyBase(B40, A40)).resolves.toBeNull();
+    await expect(location.verifyBase('main', A40)).resolves.toBe(false);
+    expect(calls).toHaveLength(3);
+    expect(calls[0]).toEqual([
+      'git', '-C', WORKTREE, ...REVIEW_GIT_HARDENING, 'merge-base', '--is-ancestor', B40, A40,
+    ]);
+  });
+
+  it('reprepare re-reads the run\'s recorded base sha', async () => {
+    const { executor } = fakeLegacyExecutor(() => ({}));
+    const locator = makeLocator({ attempt: makeAttempt(), legacyExecutor: executor });
+    const location = await locator.locate('att-1');
+    await expect(location.reprepare()).resolves.toBe(B40);
+  });
 });

@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import type { RunIndependentReviewRequest } from '../../application/ports/out/IndependentReviewPort.out-port.js';
+import { chunkLongLines } from '../../domain/review-input.js';
 import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
@@ -245,7 +246,7 @@ export function buildEmbeddedReviewPrompt(
   fixDiff: string | null = null,
 ): string {
   // Every lane-written text in this prompt goes through `wrapUntrusted`.
-  const wrappedDiff = wrapUntrusted({ label: 'diff', text: diff, nonce });
+  const wrappedDiff = wrapUntrusted({ label: 'diff', text: chunkLongLines(diff), nonce });
   const diffSection = `Diff:\n${wrappedDiff}`;
   const wrappedDiffSummarySection = () => {
     if (typeof request.diffSummary === 'string' && request.diffSummary.trim() !== '') {

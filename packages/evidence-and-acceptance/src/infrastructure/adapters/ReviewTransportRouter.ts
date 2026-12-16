@@ -69,6 +69,10 @@ export interface ReviewLocation {
   readHead(): Promise<string | null>;
   readStatus(): Promise<string | null>;
   readDiff(fromSha: string, toSha: string): Promise<string | null>;
+  /** CRI C6: whether the workspace at `headSha` is based on `baseCommit`; absent: not checked. */
+  verifyBase?(baseCommit: string, headSha: string): Promise<boolean | null>;
+  /** CRI C6: re-prepares the workspace after a base mismatch; returns the run's recorded base sha, or null. */
+  reprepare?(): Promise<string | null>;
 }
 
 /**
@@ -860,6 +864,10 @@ async function runOpencode(
     // base..head diff; an unreadable or over-cap diff refuses the review.
     baseCommit: location.baseCommit,
     readDiff: (fromSha: string, toSha: string) => location.readDiff(fromSha, toSha),
+    ...(location.verifyBase !== undefined
+      ? { verifyBase: (base: string, head: string) => location.verifyBase!(base, head) }
+      : {}),
+    ...(location.reprepare !== undefined ? { reprepare: () => location.reprepare!() } : {}),
   });
 
   return { ...(await transport(request)), transport: 'opencode' };
