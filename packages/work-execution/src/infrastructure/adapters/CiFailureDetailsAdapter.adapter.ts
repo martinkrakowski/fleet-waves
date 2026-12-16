@@ -40,11 +40,12 @@ const MAX_TEXT_CHARS = 300;
 const MAX_RULE_CHARS = 80;
 const MAX_PATH_CHARS = 300;
 const PAGE_SIZE = 100;
-const INVISIBLE_CHARS = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g;
+/** Every Unicode format (Cf) character: bidi controls, zero-width, U+061C, BOM and the rest. */
+const INVISIBLE_CHARS = /\p{Cf}/gu;
 const CONTEXTS_QUERY =
   'query($owner:String!,$repo:String!,$oid:GitObjectID!){repository(owner:$owner,name:$repo){object(oid:$oid){... on Commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename ... on CheckRun{databaseId name status conclusion title summary checkSuite{app{slug}}} ... on StatusContext{context state}}}}}}}}';
-/** A completed check run conclusion that is not a failure of the checked code. */
-const PASSING_CONCLUSIONS: ReadonlySet<string> = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+/** The only completed check run conclusion that counts as passing; skipped and neutral prove nothing. */
+const PASSING_CONCLUSIONS: ReadonlySet<string> = new Set(['SUCCESS']);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -93,6 +94,10 @@ function contextsOf(stdout: string): ContextRead {
   try {
     root = JSON.parse(stdout);
   } catch {
+    return { ok: false };
+  }
+  // A response carrying `errors`, even with partial data, is not a read.
+  if (isRecord(root) && 'errors' in root) {
     return { ok: false };
   }
   const data = isRecord(root) ? root.data : undefined;

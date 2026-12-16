@@ -82,6 +82,26 @@ describe('CiFailureDetailsAdapter', () => {
     }
   });
 
+  it('a skipped or neutral check is not a pass: Sonar failing beside it is not quality-only', async () => {
+    for (const conclusion of ['SKIPPED', 'NEUTRAL']) {
+      const details = await adapterOver(rollup([run('tests', conclusion), sonar()])).readHeadCiFailureDetails({ headSha: HEAD });
+      expect(details.failureClass).not.toBe('quality-only');
+      expect(details.issues).toEqual([]);
+    }
+  });
+
+  it('a GraphQL response with errors, even with partial data, gives unknown', async () => {
+    const ok = JSON.parse(rollup([sonar()]).stdout) as Record<string, unknown>;
+    const partial = { exitCode: 0, stdout: JSON.stringify({ ...ok, errors: [{ message: 'partial' }] }) };
+    expect(await adapterOver(partial).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    expect(await adapterOver({ exitCode: 0, stdout: JSON.stringify({ ...ok, errors: [] }) }).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+  });
+
+  it('strips the whole format class, including U+061C and the BOM', async () => {
+    const adapter = adapterOver(rollup([sonar()]), { exitCode: 0, stdout: JSON.stringify([{ path: 'src/a.ts', start_line: 1, title: 't', message: 'a\u061Cb\uFEFFc\u2066d\u00ADe' }]) });
+    expect((await adapter.readHeadCiFailureDetails({ headSha: HEAD })).issues[0]?.message).toBe('abcde');
+  });
+
   it('bounds the list at 20 issues', async () => {
     const many = Array.from({ length: 50 }, (_, index) => ({ path: `src/f${index}.ts`, start_line: index, title: 't', message: `m${index}` }));
     const adapter = adapterOver(rollup([sonar()]), { exitCode: 0, stdout: JSON.stringify(many) });
