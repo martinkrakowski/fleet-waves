@@ -7,6 +7,7 @@ import { existsSync } from 'node:fs';
 
 import { isValidBriefPackageDigest, isValidBriefProjectId } from '@fleet/evidence-and-acceptance';
 import {
+  AgyGuardAdapter,
   AgyRunnerAdapter,
   AttemptArtifactAdapter,
   AttemptRepositoryAdapter,
@@ -15,6 +16,7 @@ import {
   ExecutionJournalAdapter,
   ExecutionRunnerAdapter,
   ExecutorForHost,
+  LocalExecutor,
   ForgeActionAdapter,
   MergeGrantAdapter,
   OpencodeApiUsageAdapter,
@@ -25,6 +27,7 @@ import {
   isSafeSshHost,
   resolveRunnerCapabilityProfile,
   type AttemptRecord,
+  type CommandExecutorPort,
   type ExecutionRunnerHost,
   type ExecutorForRecordedHostResult,
   type ForgeActionDelegate,
@@ -312,6 +315,31 @@ function buildRunnerProfileFields(
 }
 
 /**
+ * The guard options of an agy host: an `AgyGuardAdapter` over the LOCAL
+ * executor (its argv is itself the ssh invocation, so it never goes through
+ * the agy host's own ssh executor), plus the declared settle seconds. A host
+ * that declares no guard contributes nothing.
+ */
+export function buildAgyGuardOptions(
+  runner: NonNullable<FleetInstallationModel['hosts'][string]>['runner'] | undefined,
+  localExecutor: CommandExecutorPort,
+): { guard: AgyGuardAdapter; settleSeconds?: number } | undefined {
+  if (runner === undefined || runner.kind !== 'agy' || runner.guard === undefined) {
+    return undefined;
+  }
+  return {
+    guard: new AgyGuardAdapter({
+      executor: localExecutor,
+      sshAlias: runner.guard.sshAlias,
+      command: runner.guard.command,
+    }),
+    ...(runner.guard.settleSeconds !== undefined
+      ? { settleSeconds: runner.guard.settleSeconds }
+      : {}),
+  };
+}
+
+/**
  * AG-5: the agy runner of the installation's agy lane-runner host. Its
  * executor runs `bin/agy-run` on that host; its mode is the host's declared
  * agyMode (D7). Absent host or executor: no agy runner, and an agy
@@ -333,8 +361,13 @@ function buildAgyRunner(
   const agyProfile = resolveRunnerCapabilityProfile({
     [agyHost.name]: installationModel!.hosts[agyHost.name],
   });
+  const guardOptions = buildAgyGuardOptions(
+    installationModel?.hosts[agyHost.name]?.runner,
+    new LocalExecutor(),
+  );
   return new AgyRunnerAdapter({
     executor: agyExecutor.executor,
+    ...(guardOptions ?? {}),
     hostName: agyHost.name,
     ...(agyHost.sshAlias !== undefined ? { sshAlias: agyHost.sshAlias } : {}),
     mode: agyHost.mode,
