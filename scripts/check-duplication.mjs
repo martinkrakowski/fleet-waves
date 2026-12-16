@@ -19,8 +19,12 @@
 // plus untracked non-ignored files; a block is reported only when at least one of
 // its lines is one of those added lines.
 //
+// SonarCloud's quality gate does not fail on one block but on the duplicated-lines
+// density of the new code: duplicated new lines over new lines (physical lines), at most --max-percent (default 5; Sonar's gate is 3, see DEFAULT_MAX_PERCENT). Every block is
+// still printed; the exit code is 1 only when the density is over the threshold.
+//
 // Usage:
-//   node scripts/check-duplication.mjs --base <rev> [--root <dir>]
+//   node scripts/check-duplication.mjs --base <rev> [--root <dir>] [--max-percent <n>]
 //   node scripts/check-duplication.mjs -h | --help
 //
 // Exit codes: 0 clean, 1 at least one duplicated block, 2 usage or setup error
@@ -32,6 +36,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { addedLinesByFile } from "./added-lines.mjs";
 
 const NAME = "check-duplication";
 const MIN_TOKENS = 100; // SonarCloud's duplicated-block threshold for JS/TS.
@@ -54,18 +59,23 @@ const SKIP_SEGMENTS = new Set([
   "coverage",
 ]);
 const LITERAL_TEXT = "LITERAL";
+// SonarCloud's gate is 3 % of new lines. This script's own count is not Sonar's (on a PR Sonar
+// put at 3.8 % it reads 6.4 %), so the default sits above the gate: it catches what Sonar would
+// fail by a margin and never fails a lane Sonar passes by a few tenths.
+const DEFAULT_MAX_PERCENT = 5;
 // Bytewise order, the same on every host and locale.
 const byCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
 function usage(message) {
   console.error(
-    `${NAME}: ${message}; usage: node scripts/${NAME}.mjs --base <rev> [--root <dir>]`,
+    `${NAME}: ${message}; usage: node scripts/${NAME}.mjs --base <rev> [--root <dir>] [--max-percent <n>]`,
   );
   process.exit(2);
 }
 
 let rootArg;
 let baseArg;
+let maxPercent = DEFAULT_MAX_PERCENT;
 for (let i = 2; i < process.argv.length; i += 1) {
   const arg = process.argv[i];
   if (arg === "-h" || arg === "--help") {
@@ -81,6 +91,12 @@ for (let i = 2; i < process.argv.length; i += 1) {
     if (i + 1 >= process.argv.length) usage("--root needs a directory");
     i += 1;
     rootArg = process.argv[i];
+  } else if (arg === "--max-percent") {
+    if (i + 1 >= process.argv.length) usage("--max-percent needs a number");
+    i += 1;
+    if (!/^\d{1,3}(\.\d{1,3})?$/.test(process.argv[i]) || Number(process.argv[i]) > 100)
+      usage("--max-percent must be a number from 0 to 100");
+    maxPercent = Number(process.argv[i]);
   } else usage(`unexpected argument ${arg}`);
 }
 if (!baseArg) usage("--base <rev> is required");
@@ -300,21 +316,10 @@ try {
       }
   }
 
-  // Added lines per changed file, from the `+start,count` of the -U0 hunk headers.
+  // Added lines per changed file (rename-aware, one diff for the whole change).
+  const addedByFile = addedLinesByFile(gitOrDie, mergeBase);
   const addedLines = new Map(); // rel -> Set of 1-based line numbers
-  for (const rel of changed) {
-    const lines = new Set();
-    for (const hunk of gitOrDie(["diff", "-U0", mergeBase, "--", rel])
-      .split("\n")
-      .filter((l) => l.startsWith("@@"))) {
-      const m = hunk.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/);
-      if (!m) continue;
-      const start = Number(m[1]);
-      const count = m[2] === undefined ? 1 : Number(m[2]);
-      for (let n = start; n < start + count; n += 1) lines.add(n);
-    }
-    addedLines.set(rel, lines);
-  }
+  for (const rel of changed) addedLines.set(rel, addedByFile.get(rel) ?? new Set());
 
   function equalWindows(a, aStart, b, bStart) {
     for (let i = 0; i < MIN_TOKENS; i += 1)
@@ -360,6 +365,7 @@ try {
     return runs;
   };
   const blocks = [];
+  const duplicatedLines = new Map(); // rel -> added lines inside a reported block
   for (const [rel, windows] of matchesAt) {
     const list = tokens(rel);
     const added = addedLines.get(rel);
@@ -391,6 +397,10 @@ try {
         const addedHere =
           untrackedHere || [...blockLines].some((line) => added.has(line));
         if (!addedHere) continue;
+        const dupHere = duplicatedLines.get(rel) ?? new Set();
+        for (const line of blockLines)
+          if (untrackedHere || added.has(line)) dupHere.add(line);
+        duplicatedLines.set(rel, dupHere);
         blocks.push(
           `${NAME}: ${rel}:${list[lo].line}-${list[hi + MIN_TOKENS - 1].line}` +
             ` duplicates ${otherRel}:` +
@@ -406,8 +416,24 @@ try {
     process.exit(0);
   }
   for (const line of [...blocks].sort(byCodeUnit)) console.log(line);
-  console.log(`${NAME}: ${blocks.length} duplicated block(s)`);
-  process.exit(1);
+  // Duplicated-lines density of the new code, as SonarCloud's gate reads it.
+  // SonarCloud divides by all new lines (physical, in analysed files), blank and comment
+  // lines included: an untracked file counts every line, a tracked one its added lines.
+  let newLines = 0;
+  for (const rel of changed) {
+    if (untracked.has(rel)) {
+      const text = readFileSync(path.join(root, rel), "utf8");
+      newLines += text === "" ? 0 : text.replace(/\n$/, "").split("\n").length;
+    } else newLines += addedLines.get(rel).size;
+  }
+  let dupLines = 0;
+  for (const set of duplicatedLines.values()) dupLines += set.size;
+  const percent = newLines === 0 ? 0 : (dupLines * 100) / newLines;
+  const shown = `${percent.toFixed(1)}% of ${newLines} new lines (limit ${maxPercent}%)`;
+  console.log(`${NAME}: ${blocks.length} duplicated block(s), ${shown}`);
+  if (percent > maxPercent) process.exit(1);
+  console.log(`${NAME}: within the duplication limit`);
+  process.exit(0);
 } catch {
   console.error(`${NAME}: internal error`);
   process.exit(2);
