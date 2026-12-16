@@ -1118,7 +1118,7 @@ describe('LaneRunAdmissionAdapter parked run without a lane slot (CB39)', () => 
   /** A start of another run: its attempt is not one the parked run lists. */
   const otherStart = () => firstReservationRequest({ attemptId: 'attempt-example-9' });
   let counter = 20;
-  const ulid = (): string => '01JB00000000000000000000' + String(counter++).padStart(2, '0');
+  const ulid = (): string => '01JB0000000000000000000' + String(counter++).padStart(3, '0');
 
   /** The parked run's work order owns a tree; the start under test owns a subtree of it. */
   function seedOrders(harness: Harness, parkedPaths = ['packages/work-execution/src']): void {
@@ -1284,12 +1284,23 @@ describe('LaneRunAdmissionAdapter parked run without a lane slot (CB39)', () => 
     });
   });
 
-  it('C1 race: a resume and an overlapping start interleaved under the admission serializer never both win', async () => {
+  it('C1 race: a resume and an overlapping start queued in either order under the admission serializer never both win', async () => {
     for (const startFirst of [false, true]) {
-      const harness = makeHarness({ maxActiveRuns: 4, admissionSerializer: createAdmissionSerializer() });
+      // A gated serializer: every caller queues at the gate; the test releases them in the order they arrived.
+      const inner = createAdmissionSerializer();
+      let requested = 0;
+      let openGate: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        openGate = resolve;
+      });
+      const gated: AdmissionSerializer = async (run) => {
+        requested += 1;
+        await gate;
+        return inner(run);
+      };
+      const harness = makeHarness({ maxActiveRuns: 4, admissionSerializer: gated });
       await parkedAndReaped(harness);
       harness.setReserveAnswer(async (request) => {
-        await new Promise((resolve) => setTimeout(resolve, 5));
         const reservation = reservationFixture(request.attemptId, {
           slotIndex: 3,
           workOrderId: request.workOrderId,
@@ -1300,18 +1311,38 @@ describe('LaneRunAdmissionAdapter parked run without a lane slot (CB39)', () => 
       });
       const resume = resumeCase(harness, true);
       await resume.request();
-      const start = () => harness.adapter.reserveFirst(otherStart());
-      const [resumed, started] = startFirst
-        ? (await Promise.all([start(), resume.apply()])).reverse()
-        : await Promise.all([resume.apply(), start()]);
+      const waitForRequests = async (count: number): Promise<void> => {
+        while (requested < count) {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+        }
+      };
+      requested = 0;
+      let resumeDone: ReturnType<typeof resume.apply>;
+      let startDone: ReturnType<typeof harness.adapter.reserveFirst>;
+      if (startFirst) {
+        startDone = harness.adapter.reserveFirst(otherStart());
+        await waitForRequests(1);
+        resumeDone = resume.apply();
+        await waitForRequests(2);
+      } else {
+        resumeDone = resume.apply();
+        await waitForRequests(1);
+        startDone = harness.adapter.reserveFirst(otherStart());
+        await waitForRequests(2);
+      }
+      openGate();
+      const [resumed, started] = [await resumeDone, await startDone];
 
-      const resumeWon = (resumed as { outcome: string }).outcome === 'resumed';
-      const startWon = (started as { outcome: string }).outcome === 'reserved';
-      expect(resumeWon && startWon).toBe(false);
-      expect(resumeWon || startWon).toBe(true);
-      if (!resumeWon) {
+      if (startFirst) {
+        // The start owns the path first: the resume waits, stays parked and journals nothing.
+        expect(started).toMatchObject({ outcome: 'reserved' });
         expect(resumed).toMatchObject({ outcome: 'refused', reason: 'resume-path-busy' });
         expect((await harness.runRepo.get(RUN_A_ID))?.parked).not.toBeNull();
+      } else {
+        // The resume unparks first: it owns the path again, so the start waits on it.
+        expect(resumed).toMatchObject({ outcome: 'resumed' });
+        expect(started).toMatchObject({ outcome: 'no-capacity', blockedBy: { runIds: [RUN_A_ID] } });
+        expect((await harness.runRepo.get(RUN_A_ID))?.parked).toBeNull();
       }
     }
   });
