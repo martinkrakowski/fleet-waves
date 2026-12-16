@@ -19,8 +19,13 @@
 // plus untracked non-ignored files; a block is reported only when at least one of
 // its lines is one of those added lines.
 //
+// SonarCloud's quality gate does not fail on one block but on the duplicated-lines
+// density of the new code: duplicated added lines over added lines (lines carrying a
+// token), at most --max-percent (default 3, the gate's own threshold). Every block is
+// still printed; the exit code is 1 only when the density is over the threshold.
+//
 // Usage:
-//   node scripts/check-duplication.mjs --base <rev> [--root <dir>]
+//   node scripts/check-duplication.mjs --base <rev> [--root <dir>] [--max-percent <n>]
 //   node scripts/check-duplication.mjs -h | --help
 //
 // Exit codes: 0 clean, 1 at least one duplicated block, 2 usage or setup error
@@ -54,18 +59,20 @@ const SKIP_SEGMENTS = new Set([
   "coverage",
 ]);
 const LITERAL_TEXT = "LITERAL";
+const DEFAULT_MAX_PERCENT = 3; // SonarCloud's new-code duplicated-lines density gate.
 // Bytewise order, the same on every host and locale.
 const byCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
 function usage(message) {
   console.error(
-    `${NAME}: ${message}; usage: node scripts/${NAME}.mjs --base <rev> [--root <dir>]`,
+    `${NAME}: ${message}; usage: node scripts/${NAME}.mjs --base <rev> [--root <dir>] [--max-percent <n>]`,
   );
   process.exit(2);
 }
 
 let rootArg;
 let baseArg;
+let maxPercent = DEFAULT_MAX_PERCENT;
 for (let i = 2; i < process.argv.length; i += 1) {
   const arg = process.argv[i];
   if (arg === "-h" || arg === "--help") {
@@ -81,6 +88,12 @@ for (let i = 2; i < process.argv.length; i += 1) {
     if (i + 1 >= process.argv.length) usage("--root needs a directory");
     i += 1;
     rootArg = process.argv[i];
+  } else if (arg === "--max-percent") {
+    if (i + 1 >= process.argv.length) usage("--max-percent needs a number");
+    i += 1;
+    if (!/^\d{1,3}(\.\d{1,3})?$/.test(process.argv[i]) || Number(process.argv[i]) > 100)
+      usage("--max-percent must be a number from 0 to 100");
+    maxPercent = Number(process.argv[i]);
   } else usage(`unexpected argument ${arg}`);
 }
 if (!baseArg) usage("--base <rev> is required");
@@ -360,6 +373,7 @@ try {
     return runs;
   };
   const blocks = [];
+  const duplicatedLines = new Map(); // rel -> added lines inside a reported block
   for (const [rel, windows] of matchesAt) {
     const list = tokens(rel);
     const added = addedLines.get(rel);
@@ -391,6 +405,10 @@ try {
         const addedHere =
           untrackedHere || [...blockLines].some((line) => added.has(line));
         if (!addedHere) continue;
+        const dupHere = duplicatedLines.get(rel) ?? new Set();
+        for (const line of blockLines)
+          if (untrackedHere || added.has(line)) dupHere.add(line);
+        duplicatedLines.set(rel, dupHere);
         blocks.push(
           `${NAME}: ${rel}:${list[lo].line}-${list[hi + MIN_TOKENS - 1].line}` +
             ` duplicates ${otherRel}:` +
@@ -406,8 +424,23 @@ try {
     process.exit(0);
   }
   for (const line of [...blocks].sort(byCodeUnit)) console.log(line);
-  console.log(`${NAME}: ${blocks.length} duplicated block(s)`);
-  process.exit(1);
+  // Duplicated-lines density of the new code, as SonarCloud's gate reads it.
+  let newLines = 0;
+  for (const rel of changed) {
+    const added = addedLines.get(rel);
+    const lines = new Set(tokens(rel).map((t) => t.line));
+    newLines += untracked.has(rel)
+      ? lines.size
+      : [...lines].filter((line) => added.has(line)).length;
+  }
+  let dupLines = 0;
+  for (const set of duplicatedLines.values()) dupLines += set.size;
+  const percent = newLines === 0 ? 0 : (dupLines * 100) / newLines;
+  const shown = `${percent.toFixed(1)}% of ${newLines} new lines (limit ${maxPercent}%)`;
+  console.log(`${NAME}: ${blocks.length} duplicated block(s), ${shown}`);
+  if (percent > maxPercent) process.exit(1);
+  console.log(`${NAME}: within the duplication limit`);
+  process.exit(0);
 } catch {
   console.error(`${NAME}: internal error`);
   process.exit(2);

@@ -9,6 +9,7 @@ import {
   applyCiGateParity,
   gateArgvEquals,
   invokesPackageScript,
+  isBaseScopedGateCommand,
   isCiOrderedGateCommandList,
   isCoveredByCiParity,
   isFilteredTestCommand,
@@ -25,6 +26,23 @@ function specOf(argvList: readonly (readonly string[])[]): Record<string, unknow
 }
 
 const MINIMAL: readonly (readonly string[])[] = [['node', '--eval', 'process.exit(0)']];
+
+describe('base-scoped Sonar-parity gate commands', () => {
+  it('recognises exactly the argument-free duplication and matcherless-expect scripts', () => {
+    expect(isBaseScopedGateCommand(['node', 'scripts/check-duplication.mjs'])).toBe(true);
+    expect(isBaseScopedGateCommand(['node', 'scripts/check-matcherless-expect.mjs'])).toBe(true);
+    expect(isBaseScopedGateCommand(['node', 'scripts/check-duplication.mjs', '--base', 'x'])).toBe(false);
+    expect(isBaseScopedGateCommand(['node', 'scripts/check-turbo-env.mjs'])).toBe(false);
+    expect(isBaseScopedGateCommand(['yarn', 'build'])).toBe(false);
+  });
+
+  it('the canonical set runs both before the build', () => {
+    const joined = CI_PARITY_GATE_ARGV.map((argv) => argv.join(' '));
+    expect(joined.indexOf('node scripts/check-duplication.mjs')).toBeGreaterThanOrEqual(0);
+    expect(joined.indexOf('node scripts/check-matcherless-expect.mjs')).toBeGreaterThanOrEqual(0);
+    expect(joined.indexOf('node scripts/check-duplication.mjs')).toBeLessThan(joined.indexOf('yarn build'));
+  });
+});
 
 describe('CI parity gate command set (GATE1)', () => {
   it('the canonical set fits the acceptance spec limits and validates as an AcceptanceSpec', () => {
@@ -50,6 +68,9 @@ describe('CI parity gate command set (GATE1)', () => {
     expect(argvList).toContain('yarn check:model-family-fixtures');
     expect(argvList).toContain('node scripts/check-turbo-env.mjs');
     expect(argvList).toContain('node scripts/check-hostile-input-ratchet.mjs');
+    // SonarCloud-gate parity at round 0: duplicated-lines density and matcherless expect calls.
+    expect(argvList).toContain('node scripts/check-duplication.mjs');
+    expect(argvList).toContain('node scripts/check-matcherless-expect.mjs');
     for (const argv of CI_PARITY_GATE_ARGV) {
       expect(isFilteredTestCommand(argv)).toBe(false);
     }
@@ -275,10 +296,10 @@ describe('applyCiGateParity (GATE1)', () => {
     // Receipt recording pairs check names with results by index, so every
     // declared name must sit exactly where its own command sits — including
     // a command shifted behind the inserted parity commands.
-    expect(commands[8]?.argv).toEqual(['yarn', 'test']);
-    expect(checks[8]).toBe('full test');
-    expect(commands[11]?.argv).toEqual(['node', '--eval', 'process.exit(0)']);
-    expect(checks[11]).toBe('smoke');
+    expect(commands[10]?.argv).toEqual(['yarn', 'test']);
+    expect(checks[10]).toBe('full test');
+    expect(commands[13]?.argv).toEqual(['node', '--eval', 'process.exit(0)']);
+    expect(checks[13]).toBe('smoke');
     for (let index = 0; index < commands.length; index += 1) {
       if (checks[index] === 'full test' || checks[index] === 'smoke') {
         continue;
