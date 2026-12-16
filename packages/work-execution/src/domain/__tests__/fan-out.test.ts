@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
+import { types } from 'node:util';
+
 import type { IsProxy } from '@fleet/shared';
 
 import {
@@ -262,7 +264,7 @@ describe('fan-out prototype-polluting keys', () => {
 
 describe('fan-out hostile input', () => {
   it('accepts the valid controls the refusal tests below are measured against', () => {
-    expect(selectFanOutSeats(validSeatPlan, neverProxy).kind).toBe('ok');
+    expect(selectFanOutSeats(validSeatPlan, neverProxy)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_b'] });
     expect(selectFanOutWinner(validCandidateList, neverProxy).kind).toBe('ok');
     expect(planAutoSplit(validSplit, neverProxy).kind).toBe('ok');
   });
@@ -335,6 +337,59 @@ describe('fan-out hostile input', () => {
     }
     expect(selectFanOutSeats(wide, neverProxy)).toEqual({ kind: 'invalid-input' });
     expect(planAutoSplit(wide, neverProxy)).toEqual({ kind: 'split-invalid' });
+  });
+
+  // -------------------------------------------------------------------------
+  // The optional sameFamily callback: refused when not a non-Proxy function,
+  // never invoked before that check, and used in place of the default equality.
+  // -------------------------------------------------------------------------
+
+  it('refuses Proxy-wrapped sameFamily function in selectFanOutSeats without invoking trap', () => {
+    const observed: string[] = [];
+    const hostile = new Proxy(() => false, {
+      apply() {
+        observed.push('apply');
+        throw new Error('boom');
+      },
+    });
+    const result = selectFanOutSeats(validSeatPlan, types.isProxy, 2, hostile);
+    expect(result).toEqual({ ok: false, reason: 'invalid-input', detail: 'sameFamily must be a non-Proxy function' });
+    expect(observed).toEqual([]);
+  });
+
+  it('refuses a null and a non-function sameFamily value with the same typed refusal', () => {
+    for (const bad of [null, 5, 'same', { call: () => false }] as unknown[] ) {
+      expect(selectFanOutSeats(validSeatPlan, neverProxy, 2, bad as never)).toEqual({
+        ok: false,
+        reason: 'invalid-input',
+        detail: 'sameFamily must be a non-Proxy function',
+      });
+    }
+  });
+
+  it('uses the default family equality when sameFamily is undefined', () => {
+    const near = {
+      impl_a: { tool: 'opencode', model: 'acme/mercury-3' },
+      impl_b: { tool: 'opencode', model: 'acme/mercury-4' },
+      impl_c: { tool: 'opencode', model: 'acme/argon-4' },
+    };
+    expect(selectFanOutSeats(near, neverProxy, 2, undefined)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_c'] });
+  });
+
+  it('selects seats with the caller-supplied sameFamily callback instead of the default', () => {
+    const near = {
+      impl_a: { tool: 'opencode', model: 'acme/alpha-1' },
+      impl_b: { tool: 'opencode', model: 'acme/alpine-2' },
+      impl_c: { tool: 'opencode', model: 'acme/argon-4' },
+    };
+    const alPair = (left: string, right: string) =>
+      left === right || (left.startsWith('al') && right.startsWith('al'));
+    // The default equality keeps alpha, alpine and argon distinct; a callback
+    // that merges the two `al-` families skips impl_b, so the selection changes.
+    expect(selectFanOutSeats(near, neverProxy, 2)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_b'] });
+    expect(selectFanOutSeats(near, neverProxy, 2, alPair)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_c'] });
+    const merged = () => true;
+    expect(selectFanOutSeats(near, neverProxy, 2, merged)).toEqual({ kind: 'fan-out-seats-exhausted' });
   });
 });
 
