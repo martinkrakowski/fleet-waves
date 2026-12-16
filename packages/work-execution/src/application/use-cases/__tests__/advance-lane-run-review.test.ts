@@ -2646,6 +2646,23 @@ describe('transport no-receipt budget exemption and unreachable bound (U3 / F189
     expect(after).toMatchObject({ outcome: 'acted', step: 'brief-check', reasonCode: 'review-passed' });
   });
 
+  it('CB43: 30 busy intents on seat A, selection moves to seat B: the generation budget parks before any dispatch', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await conduct(harness, 'brief-check', NOW);
+    let spentIds = 0;
+    const mintSpent = (): string => '01JC0000000000000000000' + String((spentIds += 1)).padStart(3, '0');
+    for (let retry = 0; retry < LANE_RUN_REVIEW_GENERATION_KEY_BUDGET; retry += 1) {
+      const key = reviewKey('brief-check', 0, HEAD12_A, retry === 0 ? null : retry);
+      expect((await harness.runJournal.append(laneRunIntentEntry(mintSpent(), RUN_ID, key, null, NOW))).outcome).toBe('appended');
+      expect(
+        (await harness.runJournal.append(laneRunResultEntry(mintSpent(), RUN_ID, key, 'completed', 'seat-busy', NOW, 'seat-busy'))).outcome,
+      ).toBe('appended');
+    }
+    harness.setReviewAnswer(async (request) => ({ outcome: 'receipt', receipt: receiptFor(request, 'passed') }));
+    expect(await advanceRenewed(harness, { nowIso: LATER })).toEqual({ outcome: 'parked', reason: 'review-seat-unavailable', qualifier: null });
+    expect(harness.reviewRequests).toHaveLength(0);
+  });
+
   it('CB43: with every review key spent the run parks review-seat-unavailable; it never waits review-pending with no timer', async () => {
     const harness = await makeHarness(runRecord(), [oneSeatAttempt()]);
     await conduct(harness, 'brief-check', NOW);

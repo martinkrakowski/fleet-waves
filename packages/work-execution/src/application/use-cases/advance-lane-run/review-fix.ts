@@ -836,6 +836,16 @@ export async function performReview(
   let key = decision.key;
   try {
     const entries = await ctx.deps.runJournal.listForRun(record.runId);
+    // CB43: one generation (since the latest review-retry resume) spends at most a fixed key
+    // budget across every seat and key, checked before any dispatch (a seat moved by the
+    // fall-through gets no fresh budget), so a resume always starts with keys left.
+    if (
+      !inFlight &&
+      laneRunReviewGenerationIntentCount(entries, record.runId, decision.step as LaneRunReviewKind, head12Of(head)) >=
+        LANE_RUN_REVIEW_GENERATION_KEY_BUDGET
+    ) {
+      return performPark(ctx, record, 'review-seat-unavailable', null, gathered.facts.state, request);
+    }
     const existingIntent = entries.find(
       (entry) => entry.kind === 'intent' && entry.key === decision.key,
     );
@@ -849,15 +859,6 @@ export async function performReview(
       const parsed = parseLaneRunKey(decision.key);
       if (parsed === null || parsed.kind !== 'step') {
         return { outcome: 'waiting', reason: 'facts-inconsistent' };
-      }
-      // CB43: one generation (since the latest review-retry resume) spends at most a fixed key
-      // budget, so a resume always starts with keys left and never re-parks at once.
-      if (
-        !inFlight &&
-        laneRunReviewGenerationIntentCount(entries, record.runId, decision.step as LaneRunReviewKind, parsed.head12) >=
-          LANE_RUN_REVIEW_GENERATION_KEY_BUDGET
-      ) {
-        return performPark(ctx, record, 'review-seat-unavailable', null, gathered.facts.state, request);
       }
       const next = nextFreeReviewRetryKey(entries, parsed);
       if (next === null) {
