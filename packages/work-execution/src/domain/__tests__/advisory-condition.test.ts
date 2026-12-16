@@ -369,6 +369,64 @@ describe('advisory condition state machine', () => {
     ).toEqual({ ok: true, ask: false, reason: 'not-open' });
   });
 
+  it('keeps the newer playbook result when an older replay is recorded', () => {
+    // A first playbook run at +6h stores its result.
+    const first = recordAdvisoryPlaybookResult({ condition: makeCondition(), resultCode: 'run-2', nowIso: hour(6) }, isProxy);
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(first.condition?.lastPlaybookResult).toBe('run-2');
+    expect(first.condition?.playbookResultAtIso).toBe(hour(6));
+
+    // An out-of-order replay of an older run at +2h must not erase the newer result,
+    // because shouldAskDoctorForAdvisory keys the playbook-result re-ask on it.
+    const replay = recordAdvisoryPlaybookResult(
+      { condition: first.condition ?? makeCondition(), resultCode: 'run-1', nowIso: hour(2) },
+      isProxy,
+    );
+    expect(replay.ok).toBe(true);
+    if (!replay.ok) return;
+    expect(replay.condition?.state).toBe('acting');
+    expect(replay.condition?.lastPlaybookResult).toBe('run-2');
+    expect(replay.condition?.playbookResultAtIso).toBe(hour(6));
+
+    // A result at or after the stored one still overwrites.
+    const newer = recordAdvisoryPlaybookResult(
+      { condition: replay.condition, resultCode: 'run-3', nowIso: hour(7) },
+      isProxy,
+    );
+    expect(newer.ok).toBe(true);
+    if (!newer.ok) return;
+    expect(newer.condition?.lastPlaybookResult).toBe('run-3');
+    expect(newer.condition?.playbookResultAtIso).toBe(hour(7));
+  });
+
+  it('refuses a doctor ask replay dated before the stored last ask', () => {
+    // An ask recorded at +2h anchors the backoff clock there.
+    const asked = recordAdvisoryDoctorAsk({ condition: makeCondition(), askedSignature: SIG, nowIso: hour(2) }, isProxy);
+    expect(asked.ok).toBe(true);
+    if (!asked.ok) return;
+    expect(asked.condition?.lastAskedAtIso).toBe(hour(2));
+    expect(asked.condition?.askCount).toBe(1);
+
+    // A replay of an older ask at +1h must not rewind the anchor: the 1h hold is
+    // measured from the stored ask at +2h, so the replay is refused outright.
+    const replay = recordAdvisoryDoctorAsk(
+      { condition: asked.condition ?? makeCondition(), askedSignature: SIG, nowIso: hour(1) },
+      isProxy,
+    );
+    expect(replay).toEqual({ ok: false, reason: 'invalid-timestamp' });
+
+    // A later ask still records normally.
+    const later = recordAdvisoryDoctorAsk(
+      { condition: asked.condition ?? makeCondition(), askedSignature: SIG, nowIso: hour(3) },
+      isProxy,
+    );
+    expect(later.ok).toBe(true);
+    if (!later.ok) return;
+    expect(later.condition?.lastAskedAtIso).toBe(hour(3));
+    expect(later.condition?.askCount).toBe(2);
+  });
+
   it('emits notification kinds only for open, escalate, and recover', () => {
     const seen: AdvisoryNotificationKind[] = [];
     const opened = verdict({ priorFailStreak: 2, nowIso: hour(1) });
@@ -482,6 +540,36 @@ describe('material signature projection', () => {
       return result.ok ? result.signature : '';
     });
     expect(new Set(buckets).size).toBe(4);
+  });
+
+  it('computeMaterialSignature treats a missing INV11 field as none, not as a default bucket', () => {
+    // Evidence carrying only the phase must not digest like a full sample with a
+    // small p50: a dropped timing sample has to change the signature.
+    const phaseOnly = computeMaterialSignature({ invariantId: 'INV11', evidence: ['slowestPhase=plan'] }, isProxy);
+    const phaseAndP50 = computeMaterialSignature(
+      { invariantId: 'INV11', evidence: ['p50s=90', 'slowestPhase=plan'] },
+      isProxy,
+    );
+    expect(phaseOnly.ok).toBe(true);
+    expect(phaseAndP50.ok).toBe(true);
+    if (phaseOnly.ok && phaseAndP50.ok) {
+      expect(phaseOnly.projectedTokens).toEqual(['phase=plan', 'p50=none']);
+      expect(phaseOnly.signature).not.toBe(phaseAndP50.signature);
+    }
+
+    // Likewise a p50 without a phase differs from a full sample, and a sample with
+    // neither field is its own signature.
+    const p50Only = computeMaterialSignature({ invariantId: 'INV11', evidence: ['p50s=90'] }, isProxy);
+    const neither = computeMaterialSignature({ invariantId: 'INV11', evidence: ['passes=4'] }, isProxy);
+    expect(p50Only.ok).toBe(true);
+    expect(neither.ok).toBe(true);
+    if (p50Only.ok && neither.ok && phaseAndP50.ok && phaseOnly.ok) {
+      expect(p50Only.projectedTokens).toEqual(['phase=none', 'p50=<=120s']);
+      expect(p50Only.signature).not.toBe(phaseAndP50.signature);
+      expect(neither.projectedTokens).toEqual(['phase=none', 'p50=none']);
+      expect(neither.signature).not.toBe(phaseOnly.signature);
+      expect(neither.signature).not.toBe(p50Only.signature);
+    }
   });
 
   it('computeMaterialSignature produces stable blind signature across changing unknown counts', () => {

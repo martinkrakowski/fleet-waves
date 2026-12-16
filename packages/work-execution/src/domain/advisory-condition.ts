@@ -400,16 +400,21 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
   // `p50s=<sec> max=<sec>`, `maxs=<sec> limit=<sec>`, `passes=<n>`,
   // `slowestPhase=<phase> calls=<n>`: only the slowest phase and the p50 bucket are
   // material, so pass-to-pass timing jitter and call counts never churn the signature.
+  // A missing field projects `none` for it rather than a default bucket, so a dropped
+  // timing sample always changes the signature and re-asks the doctor.
   INV11: (evidence) => {
-    let phase = 'none';
-    let p50 = 0;
+    let phase: string | null = null;
+    let p50: number | null = null;
     for (const line of evidence) {
       const phaseMatch = line.match(/^slowestPhase=(\S+)/);
-      if (phaseMatch) phase = phaseMatch[1] ?? 'none';
+      if (phaseMatch) phase = phaseMatch[1] ?? null;
       const p50Match = line.match(/^p50s=(\d+)/);
       if (p50Match) p50 = Number(p50Match[1]);
     }
-    return [`phase=${phase}`, `p50=${bucketInv11P50Seconds(p50)}`];
+    return [
+      `phase=${phase ?? 'none'}`,
+      `p50=${p50 === null ? 'none' : bucketInv11P50Seconds(p50)}`,
+    ];
   },
   // `<role> usable=<n>/<n>[ error ...]`: one sorted distinct status token per failing
   // chain role — an exhausted role is an error, a partly usable one is degraded.
@@ -789,14 +794,19 @@ export function recordAdvisoryPlaybookResult(input: unknown, isProxy: IsProxy): 
     return { ok: false, reason: 'invalid-timestamp' };
   }
   if (!isActiveState(condition.state)) return { ok: false, reason: 'invalid-transition' };
+  // An out-of-order replay must not erase a newer stored playbook result: keep the
+  // newest result as the re-ask trigger, recording the incoming one only when it is
+  // at or after what is already stored.
+  const newerResultStored =
+    condition.playbookResultAtIso !== null && Date.parse(nowIso) < Date.parse(condition.playbookResultAtIso);
   return {
     ok: true,
     condition: {
       ...condition,
       state: 'acting',
       actingAtIso: condition.actingAtIso ?? nowIso,
-      lastPlaybookResult: resultCode,
-      playbookResultAtIso: nowIso,
+      lastPlaybookResult: newerResultStored ? condition.lastPlaybookResult : resultCode,
+      playbookResultAtIso: newerResultStored ? condition.playbookResultAtIso : nowIso,
     },
     notify: null,
   };
@@ -826,6 +836,11 @@ export function recordAdvisoryDoctorAsk(input: unknown, isProxy: IsProxy): Advis
   const condition = conditionRead.condition;
   if (condition === null) return { ok: false, reason: 'invalid-input' };
   if (Date.parse(nowIso) < Date.parse(condition.lastVerdictAtIso)) {
+    return { ok: false, reason: 'invalid-timestamp' };
+  }
+  // A replay of an older ask must not rewind the backoff anchor: refuse an ask dated
+  // before the stored one so the 1h / 4h / 24h hold keeps its original endpoint.
+  if (condition.lastAskedAtIso !== null && Date.parse(nowIso) < Date.parse(condition.lastAskedAtIso)) {
     return { ok: false, reason: 'invalid-timestamp' };
   }
   if (!isActiveState(condition.state)) return { ok: false, reason: 'invalid-transition' };
