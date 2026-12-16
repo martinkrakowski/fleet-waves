@@ -584,7 +584,11 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     };
   }
 
-  /** Non-terminal runs holding a reservation for one of their attempts, excluding `excludeAttemptId`. */
+  /**
+   * Non-terminal runs holding a reservation for one of their attempts, excluding `excludeAttemptId`.
+   * CB39: a run whose record carries a park is read too, reservation or not: a parked run gives its
+   * lane slot back (the orphan reaper releases it) but keeps its owned-path hold until the resume has unparked the record.
+   */
   private async collectActiveRuns(
     runs: readonly LaneRunRecord[],
     heldByAttempt: ReadonlyMap<string, CapacityReservationRecord>,
@@ -593,7 +597,8 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     const considered = runs.filter(
       (run) =>
         !run.attemptIds.includes(excludeAttemptId) &&
-        run.attemptIds.some((attemptId) => heldByAttempt.has(attemptId)),
+        (run.attemptIds.some((attemptId) => heldByAttempt.has(attemptId)) ||
+          (run.parked !== null && run.parked !== undefined)),
     );
     // One grouped journal read for every run holding a reservation (EX-3a);
     // infrastructure inlines the fallback the application helper implements.
@@ -607,7 +612,11 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     const active: ActiveRun[] = [];
     for (const run of considered) {
       const state = laneRunJournalState(entriesByRun.get(run.runId) ?? [], run.runId);
-      if (!isTerminalRunState(state)) {
+      const holdsReservation = run.attemptIds.some((attemptId) => heldByAttempt.has(attemptId));
+      // A record's park without a reservation holds while the run is not terminal, whatever the journal
+      // says: a resume appends its conduct entry before it unparks the record, so a crash between the two
+      // leaves the journal past `parked` and the record still parked, and the hold must survive that.
+      if (!isTerminalRunState(state) && (holdsReservation || run.parked !== null)) {
         active.push({ run, state });
       }
     }
