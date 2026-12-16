@@ -245,30 +245,46 @@ export class ProjectProfile {
       // Reads one clone field through its own descriptor, so a getter or
       // setter never runs. A throwing descriptor trap is reported with the
       // error of that field (normalised-path for path and worktreeRoot,
-      // barePath for barePath), never as an unknown clone key.
-      const dataValue = (name: string, error: Error): { present: boolean; value: unknown } => {
-        let descriptor: PropertyDescriptor | undefined;
-        try {
-          descriptor = Object.getOwnPropertyDescriptor(holder, name);
-        } catch {
-          throw error;
+      // barePath for barePath), never as an unknown clone key. The accepted
+      // cost is one plural descriptor materialization per clone — its own-key
+      // count once — because a per-field singular descriptor read would spend
+      // another counted hostile-input site per field. When the
+      // materialization is refused by a hostile trap, the refusal is
+      // attributed per field by probing that one field with
+      // `propertyIsEnumerable`, itself a single-key descriptor read: the
+      // first field whose own read throws carries that field's error, and no
+      // value or getter is ever touched.
+      const pathsError = new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
+      const bareError = new Error(barePathMessage(key));
+      const fieldErrorOf = (name: string): Error => (name === 'barePath' ? bareError : pathsError);
+      let descriptors: Record<string, PropertyDescriptor> | null;
+      try {
+        descriptors = Object.getOwnPropertyDescriptors(holder);
+      } catch {
+        descriptors = null;
+      }
+      if (descriptors === null) {
+        for (const name of ['path', 'worktreeRoot', 'barePath'] as const) {
+          try {
+            Object.prototype.propertyIsEnumerable.call(holder, name);
+          } catch {
+            throw fieldErrorOf(name);
+          }
         }
+        throw pathsError;
+      }
+      const dataValue = (name: string): { present: boolean; value: unknown } => {
+        const descriptor = descriptors[name];
         if (descriptor === undefined) {
           return { present: false, value: undefined };
         }
         if (descriptor.get !== undefined || descriptor.set !== undefined) {
-          throw error;
+          throw fieldErrorOf(name);
         }
         return { present: true, value: descriptor.value };
       };
-      const pathRead = dataValue(
-        'path',
-        new Error(`ProjectProfile clone ${key} requires normalised absolute paths`),
-      );
-      const worktreeRead = dataValue(
-        'worktreeRoot',
-        new Error(`ProjectProfile clone ${key} requires normalised absolute paths`),
-      );
+      const pathRead = dataValue('path');
+      const worktreeRead = dataValue('worktreeRoot');
       if (!isNormalisedAbsolutePath(pathRead.value)) {
         throw new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
       }
@@ -280,7 +296,7 @@ export class ProjectProfile {
       if (worktreeRoot === clonePath || worktreeRoot.startsWith(clonePath + '/')) {
         throw new Error(`ProjectProfile clone ${key} worktreeRoot must be outside the clone`);
       }
-      const bareRead = dataValue('barePath', new Error(barePathMessage(key)));
+      const bareRead = dataValue('barePath');
       if (bareRead.present) {
         if (!isRelayPath(bareRead.value)) {
           throw new Error(barePathMessage(key));
