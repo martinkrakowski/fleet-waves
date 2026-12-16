@@ -156,3 +156,4 @@ export * from "./work-order-expiry.js";
 export * from "./work-ordering.js";
 export * from "./worktree-path.js";
 export * from "./worktree-pool-records.js";
+export * from "./yield-check.js";
