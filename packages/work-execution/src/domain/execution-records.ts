@@ -453,7 +453,7 @@ export interface ActionJournalEntryRecord {
   readonly attemptId: string;
   readonly workOrderId: string;
   // The pull-runner lease store records lease intent and result under this action; it never means dispatch, gate, merge or any other action.
-  readonly action: 'dispatch' | 'reconcile' | 'stop' | 'collect' | 'forge' | 'accept' | 'release-held' | 'job-lease';
+  readonly action: 'dispatch' | 'reconcile' | 'stop' | 'collect' | 'forge' | 'accept' | 'release-held' | 'job-lease' | 'work-order-expired';
   readonly baseCommit: string;
   readonly recordedAtIso: string;
   readonly status: 'intent-recorded' | 'completed' | 'ambiguous' | 'uncertain' | 'refused';

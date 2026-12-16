@@ -149,6 +149,7 @@ export * from "./webhook-wake.js";
 export * from "./work-board.js";
 export * from "./work-board-facts.js";
 export * from "./work-board-steps.js";
+export * from "./work-order-expiry.js";
 export * from "./work-ordering.js";
 export * from "./worktree-path.js";
 export * from "./worktree-pool-records.js";

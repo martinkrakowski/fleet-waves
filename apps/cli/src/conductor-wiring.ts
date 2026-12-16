@@ -25,6 +25,7 @@ import {
   PrepareFixAttemptUseCase,
   ResumeLaneRunUseCase,
   RegisterWorkOrderUseCase,
+  ExpireApprovedWorkOrdersUseCase,
   RunConductorPassUseCase,
   StartLaneRunUseCase,
   createHeldReleaseRecorder,
@@ -195,6 +196,8 @@ function buildConductorDriver(parts: {
   readonly orphanReservationsDeadlineMs?: number;
   /** HLD1b3: the held work-order release run on each non-halted pass; absent in the dry-run driver, which releases nothing. */
   readonly releaseHeldWorkOrders?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['releaseHeldWorkOrders'];
+  /** C2: the approved work-order expiry run on each non-halted pass; absent in the dry-run driver. */
+  readonly expireApprovedWorkOrders?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['expireApprovedWorkOrders'];
 }): ConductorDriver {
   const pass = new RunConductorPassUseCase({
     driverLease: parts.driverLease,
@@ -214,6 +217,7 @@ function buildConductorDriver(parts: {
       ? {}
       : { orphanReservationsDeadlineMs: parts.orphanReservationsDeadlineMs }),
     ...(parts.releaseHeldWorkOrders === undefined ? {} : { releaseHeldWorkOrders: parts.releaseHeldWorkOrders }),
+    ...(parts.expireApprovedWorkOrders === undefined ? {} : { expireApprovedWorkOrders: parts.expireApprovedWorkOrders }),
     // B2: one automatic resume per run for an old eligible park, live driver only (the
     // dry-run driver wires no stall port and resumes nothing).
     ...(parts.stall?.stallAfterMinutes === undefined
@@ -509,6 +513,15 @@ export function buildLiveConductorDriver(
       orphanReservations: conductor.reapOrphanReservations,
       // HLD1b3: held work orders whose blocker has ended are released once per pass.
       releaseHeldWorkOrders: (nowIso) => heldRelease.releaseHeldWorkOrders(nowIso),
+      // C2: approved work orders with no run after the TTL are released once per pass.
+      expireApprovedWorkOrders: (nowIso) =>
+        new ExpireApprovedWorkOrdersUseCase({
+          workOrderRepo: execution.workOrderRepository,
+          runRepo: conductor.laneRunRepository,
+          executionJournal: execution.executionJournal,
+          recordAttentionItem: conductor.recordAttentionItem,
+          ttlMinutes: policy.workOrders.approvedTtlMinutes,
+        }).expireApprovedWorkOrders(nowIso),
     }),
     passTrace,
     passRecorder,
