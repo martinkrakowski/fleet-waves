@@ -13,6 +13,7 @@ import type {
   ReviewTransport,
   ReviewUnknownReason,
 } from '../../../domain/evidence-records.js';
+import type { ReReviewContext } from '../../../domain/review-rereview.js';
 
 export interface RunIndependentReviewRequest {
   readonly attemptId: string;
@@ -24,6 +25,8 @@ export interface RunIndependentReviewRequest {
   readonly kind?: ReviewKind;
   /** The frozen brief for a brief-check request; only meaningful with `kind`. */
   readonly briefText?: string;
+  /** A code-review of a head after a fix round: the previous round's findings and the fix-diff base. */
+  readonly reReview?: ReReviewContext;
 }
 
 /**
@@ -38,7 +41,7 @@ export const REVIEW_UNAVAILABLE_CODES = [
   'seat-none', 'seat-ambiguous', 'seat-implementer', 'seat-tool-no-transport', 'seat-variant-unsupported',
   'same-family', 'transport-missing', 'transport-failed',
   'timeout', 'transport',
-  'seat-busy',
+  'seat-busy', 'review-base-mismatch',
 ] as const;
 export type ReviewUnavailableCode = (typeof REVIEW_UNAVAILABLE_CODES)[number];
 

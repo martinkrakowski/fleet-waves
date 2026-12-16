@@ -28,8 +28,16 @@ export type ConductorRunReport =
 
 export interface ConductorAttentionItem {
   readonly runId: string;
-  /** KF-33b2: `out-of-scope-findings` reports a review that passed only through out-of-scope dispositions. */
-  readonly kind: 'stop-grace-exceeded' | 'out-of-scope-findings' | 'park-auto-escalated' | 'worktree-probe-unknown';
+  /**
+   * KF-33b2: `out-of-scope-findings` reports a review that passed only through out-of-scope dispositions.
+   * `follow-up-findings` reports a re-review that passed with new findings recorded as follow-ups (owner decision 2026-12-15).
+   */
+  readonly kind:
+    | 'stop-grace-exceeded'
+    | 'out-of-scope-findings'
+    | 'follow-up-findings'
+    | 'park-auto-escalated'
+    | 'worktree-probe-unknown';
 }
 
 export type RunConductorPassResult =

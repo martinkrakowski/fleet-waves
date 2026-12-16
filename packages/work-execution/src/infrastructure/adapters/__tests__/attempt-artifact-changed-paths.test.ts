@@ -117,3 +117,23 @@ describe('AttemptArtifactAdapter.readChangedPaths (KF-33a)', () => {
     expect(defaultScript.calls).toEqual([]);
   });
 });
+
+describe('AttemptArtifactAdapter.readTrackedPaths', () => {
+  it('runs one hardened NUL-separated ls-tree and parses the paths', async () => {
+    const { executor, calls } = fakeExecutor(() => ({ stdout: 'src/a.ts\0docs/b c.md\0' }));
+    const adapter = new AttemptArtifactAdapter({ executor });
+    expect(await adapter.readTrackedPaths!(WORKTREE, HEAD)).toEqual(['src/a.ts', 'docs/b c.md']);
+    expect(calls[0].argv).toEqual([
+      'git', '-C', WORKTREE, ...HARDENING,
+      'ls-tree', '-r', '-z', '--name-only', '--full-tree', HEAD, '--',
+    ]);
+  });
+
+  it('a non-hex head runs no command and a git failure is null', async () => {
+    const none = fakeExecutor(() => ({}));
+    expect(await new AttemptArtifactAdapter({ executor: none.executor }).readTrackedPaths!(WORKTREE, 'main')).toBeNull();
+    expect(none.calls).toHaveLength(0);
+    const failing = fakeExecutor(() => ({ exitCode: 128, stderr: 'bad object' }));
+    expect(await new AttemptArtifactAdapter({ executor: failing.executor }).readTrackedPaths!(WORKTREE, HEAD)).toBeNull();
+  });
+});

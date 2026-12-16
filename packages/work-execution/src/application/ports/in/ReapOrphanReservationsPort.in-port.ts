@@ -30,7 +30,7 @@ export interface ReapOrphanReservationsRequest {
 export interface ReapOrphanReservationEntry {
   readonly reservationId: string;
   readonly attemptId: string;
-  readonly reason: 'terminal-run' | 'no-run-no-attempt';
+  readonly reason: 'terminal-run' | 'parked-run' | 'no-run-no-attempt';
   readonly workOrderId: string | null;
   readonly hostName: string | null;
   readonly slotIndex: number | null;
