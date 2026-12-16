@@ -4279,6 +4279,16 @@ describe('AB-TP4B: review-transport busy backoff and retry window', () => {
     expect(decide(rec, short, AFTER_RETRY_AT)).toMatchObject({ kind: 'park', reason: 'review-seat-unavailable' });
   });
 
+  it('CB43: an unreadable verdict followed by a busy seat waits behind the backoff and parks at the window like the other verdicts', () => {
+    const FIRST = '2026-10-27T09:40:00.000Z';
+    const rec = briefCheckRecord({
+      reviewTransportRetry: { step: 'brief-check', head12: HEAD, count: 3, nextRetryAtIso: RETRY_AT, firstBusyAtIso: FIRST },
+    });
+    const unknown = briefCheckFacts({ verdict: 'unknown', seatIndex: 0, retries: 1, latestSeatIntents: 2 });
+    expect(decide(rec, unknown, NOW)).toEqual({ kind: 'wait', reason: 'review-seat-unavailable' });
+    expect(decide(rec, { ...unknown, reviewBusyWindowMinutes: 15 }, AFTER_RETRY_AT)).toMatchObject({ kind: 'park', reason: 'review-seat-unavailable' });
+  });
+
   it('CB43: a record without a recorded start never parks by window (restart-safe read)', () => {
     const rec = briefCheckRecord({
       reviewTransportRetry: { step: 'brief-check', head12: HEAD, count: 9, nextRetryAtIso: RETRY_AT },

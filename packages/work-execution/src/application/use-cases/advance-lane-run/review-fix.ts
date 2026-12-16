@@ -20,11 +20,14 @@ import { isRenderableHandoverPath, originalBriefOf, renderHandoverBrief } from '
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
+import type { LaneRunReviewKind } from '../../../domain/lane-run-review-facts.js';
 import {
   isLaneRunReviewUnreachableDetail,
   LANE_RUN_STALE_BASE_MAX_ATTEMPTS,
   laneRunFreshReviewFact,
+  laneRunReviewGenerationIntentCount,
   laneRunReviewKeyFailed,
+  LANE_RUN_REVIEW_GENERATION_KEY_BUDGET,
   laneRunReviewFact,
   laneRunReviewIntentIgnored,
   laneRunReviewSeatAvailability,
@@ -847,10 +850,23 @@ export async function performReview(
       if (parsed === null || parsed.kind !== 'step') {
         return { outcome: 'waiting', reason: 'facts-inconsistent' };
       }
+      // CB43: one generation (since the latest review-retry resume) spends at most a fixed key
+      // budget, so a resume always starts with keys left and never re-parks at once.
+      if (
+        !inFlight &&
+        laneRunReviewGenerationIntentCount(entries, record.runId, decision.step as LaneRunReviewKind, parsed.head12) >=
+          LANE_RUN_REVIEW_GENERATION_KEY_BUDGET
+      ) {
+        return performPark(ctx, record, 'review-seat-unavailable', null, gathered.facts.state, request);
+      }
       const next = nextFreeReviewRetryKey(entries, parsed);
       if (next === null) {
         // CB43: every review key of this step and head is spent. Waiting would never end, so the
         // run parks with the reviewer-unavailable reason; a resume then has a plain, visible cause.
+        // An in-flight start (beside the gate) never parks: it waits and the state's own pass decides.
+        if (inFlight) {
+          return { outcome: 'waiting', reason: 'review-pending' };
+        }
         return performPark(ctx, record, 'review-seat-unavailable', null, gathered.facts.state, request);
       }
       key = next;

@@ -15,6 +15,7 @@ import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
 import {
+  LANE_RUN_REVIEW_GENERATION_KEY_BUDGET,
   laneRunReviewFact,
   laneRunReviewSeatAvailability,
 } from '../../../domain/lane-run-review-facts.js';
@@ -2619,6 +2620,29 @@ describe('transport no-receipt budget exemption and unreachable bound (U3 / F189
     ).toBe('resumed');
     busy = false;
     const after = await advanceRenewed(harness, { nowIso: new Date(Date.parse(resumeAt) + 60_000).toISOString() });
+    expect(after).toMatchObject({ outcome: 'acted', step: 'brief-check', reasonCode: 'review-passed' });
+  });
+
+  it('CB43: one generation spends a bounded key budget; the park resumes into a fresh budget and a new review is issued', async () => {
+    const harness = await makeHarness(runRecord(), [oneSeatAttempt()]);
+    await conduct(harness, 'brief-check', NOW);
+    let spentIds = 0;
+    const mintSpent = (): string => '01JC0000000000000000000' + String((spentIds += 1)).padStart(3, '0');
+    for (let retry = 0; retry < LANE_RUN_REVIEW_GENERATION_KEY_BUDGET; retry += 1) {
+      const key = reviewKey('brief-check', 0, HEAD12_A, retry === 0 ? null : retry);
+      expect((await harness.runJournal.append(laneRunIntentEntry(mintSpent(), RUN_ID, key, null, NOW))).outcome).toBe('appended');
+      expect(
+        (await harness.runJournal.append(laneRunResultEntry(mintSpent(), RUN_ID, key, 'completed', 'seat-busy', NOW, 'transport'))).outcome,
+      ).toBe('appended');
+    }
+    expect(await advanceRenewed(harness, { nowIso: LATER })).toEqual({ outcome: 'parked', reason: 'review-seat-unavailable', qualifier: null });
+    const resumeUseCase = new ResumeLaneRunUseCase({ runRepo: harness.runRepo, runJournal: harness.runJournal, newUlid: harness.deps.newUlid });
+    const resumeAt = '2026-10-27T10:30:00.000Z';
+    expect((await resumeUseCase.requestResume({ runId: RUN_ID, via: 'web', entryId: harness.deps.newUlid(), nowIso: resumeAt })).outcome).toBe('resume-recorded');
+    const fence = await holdLeaseAt(harness, resumeAt);
+    expect((await resumeUseCase.applyPendingResume({ runId: RUN_ID, lease: { holderId: HOLDER, fence }, nowIso: resumeAt })).outcome).toBe('resumed');
+    harness.setReviewAnswer(async (request) => ({ outcome: 'receipt', receipt: receiptFor(request, 'passed') }));
+    const after = await advanceRenewed(harness, { nowIso: '2026-10-27T10:31:00.000Z' });
     expect(after).toMatchObject({ outcome: 'acted', step: 'brief-check', reasonCode: 'review-passed' });
   });
 

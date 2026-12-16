@@ -105,6 +105,41 @@ function predatesBoundary(
 }
 
 /**
+ * CB43: how many review intents of `kind` at `head12` belong to the latest review-retry
+ * generation (those after the latest `resumed` / `review-retry` boundary, every seat). A
+ * generation is given a bounded key budget so one outage never spends the run's whole key
+ * space and a resume always starts with keys left. Pure; never throws.
+ */
+export function laneRunReviewGenerationIntentCount(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  kind: LaneRunReviewKind,
+  head12: string | null,
+): number {
+  if (typeof runId !== 'string' || head12 === null) {
+    return 0;
+  }
+  const boundary = latestReviewRetryBoundaryOf(entries, runId);
+  let count = 0;
+  for (const [entryIndex, entry] of entries.entries()) {
+    if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed === null || parsed.kind !== 'step' || parsed.step !== kind || parsed.head12 !== head12) {
+      continue;
+    }
+    if (!predatesBoundary(boundary, entryIndex, entry.recordedAtIso)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/** CB43: review intents one generation may spend on one step and head before the run parks (about two hours at the capped backoff). */
+export const LANE_RUN_REVIEW_GENERATION_KEY_BUDGET = 30;
+
+/**
  * True when a review intent is ignored by the review fact (RV4): its final
  * reason is `seat-busy` or `review-superseded` (not a second verdict), or it
  * predates the latest `resumed` result with detail `review-retry` (an older

@@ -1084,7 +1084,7 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
             if (reviewBusyWindowElapsed(firstBusy, now, facts.reviewBusyWindowMinutes ?? REVIEW_SEAT_UNAVAILABLE_WINDOW_MINUTES_DEFAULT)) {
               return park('review-seat-unavailable', null);
             }
-            if ((review.verdict === 'none' || review.verdict === 'no-receipt') && now < Date.parse(nextRetryAtIso)) {
+            if ((review.verdict === 'none' || review.verdict === 'no-receipt' || review.verdict === 'unknown') && now < Date.parse(nextRetryAtIso)) {
               return wait('review-seat-unavailable');
             }
           }
