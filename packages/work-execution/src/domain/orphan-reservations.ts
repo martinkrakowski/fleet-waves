@@ -91,6 +91,8 @@ export type OrphanReservationAttemptsById =
 /** The shape of an attempt the classifier reads; any other value is unreadable. */
 export interface AttemptRecordInput {
   readonly state?: AttemptStateValue | string;
+  /** Read for a `parked-run` release: an `ended` attempt counts only with an authoritative receipt. */
+  readonly completionReceipt?: { readonly authoritative?: unknown } | null;
 }
 
 export interface ClassifyOrphanReservationsInput {
@@ -451,6 +453,21 @@ function attemptStateOf(
   return stateOfAttemptValue(lookup.value);
 }
 
+/** True only when the attempt's own data property `completionReceipt.authoritative` is `true`. */
+function hasAuthoritativeReceipt(attemptsById: OrphanReservationAttemptsById, attemptId: string): boolean {
+  const lookup = lookupAttempt(attemptsById, attemptId);
+  if (lookup.kind !== 'value') {
+    return false;
+  }
+  try {
+    const attempt = snapshotPlainDataRecord(lookup.value);
+    const receipt = attempt === null ? null : snapshotPlainDataRecord(attempt['completionReceipt']);
+    return receipt !== null && receipt['authoritative'] === true;
+  } catch {
+    return false;
+  }
+}
+
 function inCapacityReleaseStates(state: string): boolean {
   return (CAPACITY_RELEASE_STATES as readonly string[]).includes(state);
 }
@@ -539,9 +556,15 @@ function classifyListed(
   if (state === null || state === 'unreadable') {
     return entryOf(snapshot, 'unknown', 'attempt-unreadable');
   }
-  return inCapacityReleaseStates(state)
-    ? entryOf(snapshot, 'orphan', parked ? 'parked-run' : 'terminal-run')
-    : entryOf(snapshot, 'skipped', 'attempt-live');
+  if (!inCapacityReleaseStates(state)) {
+    return entryOf(snapshot, 'skipped', 'attempt-live');
+  }
+  // CB39: a parked run may resume on this attempt, so `ended` frees the slot only with an
+  // authoritative completion receipt (as ReconcileAttemptUseCase does); `collected` and `cancelled` always do.
+  if (parked && state === 'ended' && !hasAuthoritativeReceipt(context.attemptsById, snapshot.attemptId)) {
+    return entryOf(snapshot, 'skipped', 'attempt-live');
+  }
+  return entryOf(snapshot, 'orphan', parked ? 'parked-run' : 'terminal-run');
 }
 
 function classifySnapshot(snapshot: ReservationSnapshot, context: ClassifyContext): ClassifiedOrphanReservation {

@@ -587,8 +587,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   /**
    * Non-terminal runs holding a reservation for one of their attempts, excluding `excludeAttemptId`.
    * CB39: a run whose record carries a park is read too, reservation or not: a parked run gives its
-   * lane slot back (the orphan reaper releases it) but keeps its owned-path hold, and the journal
-   * state decides whether it is still parked.
+   * lane slot back (the orphan reaper releases it) but keeps its owned-path hold until the resume has unparked the record.
    */
   private async collectActiveRuns(
     runs: readonly LaneRunRecord[],
@@ -614,8 +613,10 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     for (const run of considered) {
       const state = laneRunJournalState(entriesByRun.get(run.runId) ?? [], run.runId);
       const holdsReservation = run.attemptIds.some((attemptId) => heldByAttempt.has(attemptId));
-      // A record's park without a reservation counts only while the journal still says parked.
-      if (!isTerminalRunState(state) && (holdsReservation || state === 'parked')) {
+      // A record's park without a reservation holds while the run is not terminal, whatever the journal
+      // says: a resume appends its conduct entry before it unparks the record, so a crash between the two
+      // leaves the journal past `parked` and the record still parked, and the hold must survive that.
+      if (!isTerminalRunState(state) && (holdsReservation || run.parked !== null)) {
         active.push({ run, state });
       }
     }

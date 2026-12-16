@@ -427,6 +427,7 @@ describe('ReapOrphanReservationsUseCase', () => {
     const runId = 'run-01JB0000000000000000000001';
     const harness = orphanHarness({
       journalsByRun: new Map([[runId, [conductEntry(runId, 'parked')]]]),
+      attempts: new Map([['att-1', attemptRecord('att-1', { state: 'collected' })]]),
     });
     const result = await run(harness, { dryRun: false, nowIso: NOW });
     expect(result.outcome).toBe('reaped');
@@ -457,6 +458,7 @@ describe('ReapOrphanReservationsUseCase', () => {
     let held = true;
     let crash = true;
     const options: HarnessOptions = {
+      attempts: new Map([['att-1', attemptRecord('att-1', { state: 'collected' })]]),
       journalsByRun: new Map([[runId, [conductEntry(runId, 'parked')]]]),
       reservationsImpl: async () => (held ? [reservation('res-1', 'att-1')] : []),
       releaseImpl: async () => {

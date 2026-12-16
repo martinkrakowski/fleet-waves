@@ -168,14 +168,35 @@ describe('classifyOrphanReservations', () => {
   });
 
   it('CB39: releases the reservation of a parked run whose attempt is finished as parked-run', () => {
-    for (const attemptState of ['ended', 'collected', 'cancelled']) {
+    for (const attempt of [
+      { state: 'ended', completionReceipt: { authoritative: true } },
+      { state: 'collected' },
+      { state: 'cancelled' },
+    ]) {
       const result = classify([reservation({ id: 'res-parked' })], [run('run-1', ['att-1'])], {
         runStates: new Map([['run-1', 'parked']]),
-        attemptsById: new Map([['att-1', { state: attemptState }]]),
+        attemptsById: new Map([['att-1', attempt]]),
       });
       expect(result.orphans.map((entry) => [entry.reservationId, entry.reason])).toEqual([['res-parked', 'parked-run']]);
       expect(result.skipped).toHaveLength(0);
     }
+  });
+
+  it('CB39: an ended attempt frees a parked run\'s slot only with an authoritative completion receipt', () => {
+    for (const completionReceipt of [undefined, null, {}, { authoritative: false }, { authoritative: 'true' }]) {
+      const result = classify([reservation({ id: 'res-parked' })], [run('run-1', ['att-1'])], {
+        runStates: new Map([['run-1', 'parked']]),
+        attemptsById: new Map([['att-1', { state: 'ended', completionReceipt }]]),
+      });
+      expect(result.orphans).toHaveLength(0);
+      expect(result.skipped[0]?.reason).toBe('attempt-live');
+    }
+    // A terminal run keeps the plain rule: ended releases it.
+    const terminal = classify([reservation({ id: 'res-t' })], [run('run-1', ['att-1'])], {
+      runStates: new Map([['run-1', 'stopped']]),
+      attemptsById: new Map([['att-1', { state: 'ended' }]]),
+    });
+    expect(terminal.orphans[0]?.reason).toBe('terminal-run');
   });
 
   it('CB39: keeps the reservation of a parked run whose attempt may still be live', () => {
