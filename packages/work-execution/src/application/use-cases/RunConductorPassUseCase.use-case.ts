@@ -133,6 +133,11 @@ export interface RunConductorPassDependencies {
    * same deadline and swallow rules as the held release. Absent: the pass expires nothing.
    */
   readonly expireApprovedWorkOrders?: (nowIso: string) => Promise<unknown>;
+  /**
+   * C4: the per-(host, runner) preflight, run once at the start of every pass that is not halted, before any
+   * admission, under the same deadline and swallow rules as the held release. Absent: nothing is probed.
+   */
+  readonly preflightRunnerPairs?: (nowIso: string) => Promise<unknown>;
   /** HLD1b3: how long a pass waits for the held release; default 30000, invalid values fall back. */
   readonly releaseHeldDeadlineMs?: number;
   /** PT1a: reads the stalled run's project id for its attention item; a run whose work order is unreadable raises nothing. */
@@ -475,6 +480,9 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       },
       sawKillallHalted: (): boolean => killallHaltedSeen,
     };
+    if (!halted) {
+      await this.runBoundedStep(this.deps.preflightRunnerPairs, passNowIso);
+    }
     const phantomRunIds = halted
       ? new Set<string>()
       : await this.probePhantomRuns(liveRuns, journalEntriesByRun, passNowIso, attention);
