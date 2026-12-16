@@ -33,10 +33,12 @@ async function run(runtime: FleetCliRuntime, stateDir: string | undefined, args:
 describe('conductor park label', () => {
   it.each([
     ['no arguments', []],
-    ['a missing label', ['label', RUN]],
-    ['an extra argument', ['label', RUN, 'no-op', 'x']],
-    ['another verb', ['set', RUN, 'no-op']],
-    ['a flag as the run', ['label', '--yes', 'no-op']],
+    ['a missing label', ['label', RUN, '--park', '1']],
+    ['an extra argument', ['label', RUN, 'no-op', '--park', '1', 'x']],
+    ['another verb', ['set', RUN, 'no-op', '--park', '1']],
+    ['a missing --park', ['label', RUN, 'no-op']],
+    ['a non-numeric --park', ['label', RUN, 'no-op', '--park', 'x']],
+    ['a flag as the run', ['label', '--yes', 'no-op', '--park', '1']],
   ])('%s is a usage error', async (_name, args) => {
     const { runtime, stateDir } = setup();
     expect((await run(runtime, stateDir, args)).code).toBe(2);
@@ -44,15 +46,15 @@ describe('conductor park label', () => {
 
   it('needs a durable state directory', async () => {
     const { runtime } = setup();
-    expect((await run(runtime, undefined, ['label', RUN, 'no-op'])).code).toBe(2);
+    expect((await run(runtime, undefined, ['label', RUN, 'no-op', '--park', '1'])).code).toBe(2);
   });
 
   it('an unknown run exits 1 with not-found and an unknown label exits 1 with invalid-request', async () => {
     const { runtime, stateDir } = setup();
-    const missing = await run(runtime, stateDir, ['label', RUN, 'no-op']);
+    const missing = await run(runtime, stateDir, ['label', RUN, 'no-op', '--park', '1']);
     expect(missing.code).toBe(1);
     expect(JSON.parse(missing.out)).toEqual({ outcome: 'not-found', runId: RUN });
-    const bad = await run(runtime, stateDir, ['label', RUN, 'nonsense']);
+    const bad = await run(runtime, stateDir, ['label', RUN, 'nonsense', '--park', '1']);
     expect(bad.code).toBe(1);
     expect(JSON.parse(bad.out)).toEqual({ outcome: 'refused', reason: 'invalid-request' });
   });

@@ -18,18 +18,19 @@ export function parseParkLabel(value: unknown): ParkLabel | null {
   return typeof value === 'string' && (PARK_LABELS as readonly string[]).includes(value) ? (value as ParkLabel) : null;
 }
 
-/** The journal result outcome of a label entry's key, or null when it has no final result. */
-function labelOfResult(entry: LaneRunJournalEntryRecord): ParkLabel | null {
-  if (entry.kind !== 'result' || entry.reasonCode !== 'park-labelled') {
+/** A label result entry: the label and whether an operator set it. Null for any other entry. */
+function labelOfResult(entry: LaneRunJournalEntryRecord): { readonly label: ParkLabel; readonly operator: boolean } | null {
+  if (entry.kind !== 'result' || (entry.reasonCode !== 'park-labelled' && entry.reasonCode !== 'park-labelled-by-operator')) {
     return null;
   }
-  return parseLaneRunKey(entry.key)?.kind === 'park-label' ? parseParkLabel(entry.detail) : null;
+  const label = parseLaneRunKey(entry.key)?.kind === 'park-label' ? parseParkLabel(entry.detail) : null;
+  return label === null ? null : { label, operator: entry.reasonCode === 'park-labelled-by-operator' };
 }
 
 /**
- * The run's label for its current park: the latest label result after the latest `parked` conduct
- * entry, else `unlabelled`. A run that is not parked still reads its last park's label; callers show
- * it only for a parked run.
+ * The run's label for its current park: among the label results after the latest `parked` conduct
+ * entry, the latest operator label, else the latest code label, else `unlabelled`. An operator label
+ * always beats a code label for the same park, whatever the order they were written in.
  */
 export function parkLabelOf(entries: readonly LaneRunJournalEntryRecord[], runId: string): ParkLabelView {
   let parkedAt = -1;
@@ -38,13 +39,21 @@ export function parkLabelOf(entries: readonly LaneRunJournalEntryRecord[], runId
       parkedAt = index;
     }
   }
-  let label: ParkLabel | null = null;
+  let operator: ParkLabel | null = null;
+  let code: ParkLabel | null = null;
   for (const [index, entry] of entries.entries()) {
     if (index > parkedAt && entry.runId === runId) {
-      label = labelOfResult(entry) ?? label;
+      const read = labelOfResult(entry);
+      if (read !== null) {
+        if (read.operator) {
+          operator = read.label;
+        } else {
+          code = read.label;
+        }
+      }
     }
   }
-  return label ?? 'unlabelled';
+  return operator ?? code ?? 'unlabelled';
 }
 
 /**

@@ -74,9 +74,10 @@ lifted or already clear, and 2 on a usage error.`,
   },
   {
     name: 'park',
-    usage: ['fleet-v2 conductor park label <runId> <true-blocker|false-positive|stale-base|no-op|valid-unfixed>'],
+    usage: ['fleet-v2 conductor park label <runId> <true-blocker|false-positive|stale-base|no-op|valid-unfixed> --park <n>'],
     help: `conductor park label records the label of a parked run's current park by a
-journal append; the run record is not written and no run lease is taken. The
+journal append; --park is the parkCount of conductor status, and a run that has
+parked again since is refused. The run record is not written and no run lease is taken. The
 code sets stale-base, no-op and false-positive itself; every other park reads
 unlabelled until labelled here. conductor status --live shows it as parkLabel. It
 prints one JSON document, exits 0 when labelled, 1 when refused (run not parked,

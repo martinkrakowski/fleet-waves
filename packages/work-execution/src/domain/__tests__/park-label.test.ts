@@ -21,10 +21,10 @@ function review(key: string, reasonCode: 'review-unknown' | 'review-failed' | 'r
   return [laneRunIntentEntry(id(), RUN, key, null, NOW), laneRunResultEntry(id(), RUN, key, 'completed', reasonCode, NOW, detail)];
 }
 
-function label(value: string): LaneRunJournalEntryRecord[] {
+function label(value: string, operator = false): LaneRunJournalEntryRecord[] {
   const key = laneRunParkLabelKey(RUN, ULID(40 + counter++));
   if (!key.ok) throw new Error('fixture key');
-  return [laneRunIntentEntry(id(), RUN, key.key, null, NOW), laneRunResultEntry(id(), RUN, key.key, 'completed', 'park-labelled', NOW, value)];
+  return [laneRunIntentEntry(id(), RUN, key.key, null, NOW), laneRunResultEntry(id(), RUN, key.key, 'completed', operator ? 'park-labelled-by-operator' : 'park-labelled', NOW, value)];
 }
 
 const HEAD = 'abcdef012345';
@@ -46,6 +46,13 @@ describe('parkLabelOf', () => {
       laneRunConductEntry(id(), RUN, 'parked', NOW), ...label('true-blocker'), ...label('valid-unfixed'),
     ];
     expect(parkLabelOf(entries, RUN)).toBe('valid-unfixed');
+  });
+
+  it('an operator label beats a code label for the same park whatever the order', () => {
+    const base = [laneRunConductEntry(id(), RUN, 'parked', NOW)];
+    expect(parkLabelOf([...base, ...label('no-op'), ...label('true-blocker', true)], RUN)).toBe('true-blocker');
+    expect(parkLabelOf([...base, ...label('true-blocker', true), ...label('no-op')], RUN)).toBe('true-blocker');
+    expect(parkLabelOf([...base, ...label('true-blocker', true), ...label('valid-unfixed', true)], RUN)).toBe('valid-unfixed');
   });
 
   it('a label from an earlier park does not carry to the next park', () => {

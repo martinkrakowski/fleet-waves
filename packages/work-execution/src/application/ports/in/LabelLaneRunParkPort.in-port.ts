@@ -11,6 +11,8 @@ export interface LabelLaneRunParkRequest {
   readonly runId: string;
   /** Untrusted CLI text; anything but a declared label is refused. */
   readonly label: string;
+  /** The park's identity: the `parkCount` `conductor status` shows. The label lands only while it is still the run's park. */
+  readonly parkCount: number;
   /** A fresh ULID for the key and one for each journal entry, from the caller. */
   readonly labelId: string;
   readonly nowIso: string;
@@ -19,7 +21,7 @@ export interface LabelLaneRunParkRequest {
 export type LabelLaneRunParkResult =
   | { readonly outcome: 'labelled'; readonly runId: string; readonly label: ParkLabel; readonly key: string }
   | { readonly outcome: 'not-found'; readonly runId: string }
-  | { readonly outcome: 'refused'; readonly reason: 'invalid-request' | 'not-parked' | 'journal-refused' };
+  | { readonly outcome: 'refused'; readonly reason: 'invalid-request' | 'not-parked' | 'park-changed' | 'journal-refused' };
 
 export interface LabelLaneRunParkPort {
   labelPark(request: LabelLaneRunParkRequest): Promise<LabelLaneRunParkResult>;

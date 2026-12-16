@@ -42,6 +42,10 @@ export class LabelLaneRunParkUseCase implements LabelLaneRunParkPort {
     if (record.parked === null) {
       return { outcome: 'refused', reason: 'not-parked' };
     }
+    // CAS on the park's identity: a run that resumed and parked again is a different park.
+    if (record.parkCount !== request.parkCount) {
+      return { outcome: 'refused', reason: 'park-changed' };
+    }
     const intent = await this.deps.runJournal.append(
       laneRunIntentEntry(this.deps.newUlid(), request.runId, key.key, null, request.nowIso),
     );
@@ -49,10 +53,17 @@ export class LabelLaneRunParkUseCase implements LabelLaneRunParkPort {
       return { outcome: 'refused', reason: 'journal-refused' };
     }
     const result = await this.deps.runJournal.append(
-      laneRunResultEntry(this.deps.newUlid(), request.runId, key.key, 'completed', 'park-labelled', request.nowIso, label),
+      laneRunResultEntry(this.deps.newUlid(), request.runId, key.key, 'completed', 'park-labelled-by-operator', request.nowIso, label),
     );
-    return result.outcome === 'appended'
-      ? { outcome: 'labelled', runId: request.runId, label, key: key.key }
-      : { outcome: 'refused', reason: 'journal-refused' };
+    if (result.outcome !== 'appended') {
+      return { outcome: 'refused', reason: 'journal-refused' };
+    }
+    // A park that changed between the check and the append leaves the label before the new park's
+    // `parked` entry, where the status ignores it; say so instead of reporting it labelled.
+    const after = await this.deps.runRepo.get(request.runId);
+    if (after === null || after.parked === null || after.parkCount !== request.parkCount) {
+      return { outcome: 'refused', reason: 'park-changed' };
+    }
+    return { outcome: 'labelled', runId: request.runId, label, key: key.key };
   }
 }
