@@ -3,6 +3,7 @@
 export * from "./adaptive-admission.js";
 export * from "./admission-order.js";
 export * from "./adopted-carry.js";
+export * from "./advisory-gate-reason.js";
 export * from "./artifact-manifest.js";
 export * from "./attempt-environment.js";
 export * from "./attempt-quota-reaper.js";
