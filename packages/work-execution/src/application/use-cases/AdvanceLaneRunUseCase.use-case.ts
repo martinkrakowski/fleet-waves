@@ -163,7 +163,7 @@ export interface AdvanceLaneRunDependencies {
        */
       readonly appendJournalEntry?: ExecutionJournalPort['appendJournalEntry'];
     };
-  readonly artifactPort: Pick<AttemptArtifactPort, 'readBriefManifest' | 'verifyArtifactManifest' | 'readBriefFile' | 'readChangedPaths' | 'readTrackedPaths'>;
+  readonly artifactPort: Pick<AttemptArtifactPort, 'readBriefManifest' | 'verifyArtifactManifest' | 'readBriefFile' | 'readChangedPaths' | 'readTrackedPaths' | 'readFileLineCount'>;
   /**
    * Digest used to verify a prior attempt's frozen brief prose against its
    * manifest when filling a fix handover (KF-21b); default

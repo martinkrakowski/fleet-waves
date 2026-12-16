@@ -46,6 +46,8 @@ import { implementerModelsOfRecords, latestSeatPlanOf, laneReviewSeatOf } from '
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { AcceptanceSpec } from '../../../domain/value-objects/AcceptanceSpec.vo.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
+import { citationCheckOf } from './review-citation.js';
+import { REVIEW_CITATION_INVALID_DETAIL, REVIEW_CITATION_STANDS_DETAIL } from '../../../domain/review-citation.js';
 import { readFrozenBriefVerified } from './frozen-manifest.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
@@ -1073,6 +1075,17 @@ export async function performReview(
   if (mapped === null) {
     return pendingReview(reviewDecision);
   }
+  // CRI C7: a blocking finding that cites a file or line the head does not have gets one automatic
+  // re-review of the head (journalled as an unreadable review, which the decider retries once); a repeat
+  // keeps the finding and the run proceeds as before.
+  let citationStands = false;
+  if (decision.step === 'code-review' && outcome.outcome === 'receipt' && mapped.reasonCode === 'review-failed') {
+    const citation = await citationCheckOf(ctx, record.runId, latest, head, outcome.receipt.findings);
+    if (citation === 'reReview') {
+      return finishReviewCleared(reviewDecision, 'completed', 'review-unknown', REVIEW_CITATION_INVALID_DETAIL);
+    }
+    citationStands = citation === 'stands';
+  }
   const resolved =
     outcome.outcome === 'receipt' &&
     reReview !== undefined &&
@@ -1082,7 +1095,12 @@ export async function performReview(
         ? await reviewScopeDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped)
         : mapped;
   // An unscoped (strict) verdict because the prior findings exceeded the cap says so.
-  const detail = strictReason !== null && resolved.detail === null ? strictReason : resolved.detail;
+  const detail =
+    strictReason !== null && resolved.detail === null
+      ? strictReason
+      : citationStands && resolved.reasonCode === 'review-failed' && resolved.detail === null
+        ? REVIEW_CITATION_STANDS_DETAIL
+        : resolved.detail;
   return finishReviewCleared(reviewDecision, resolved.result, resolved.reasonCode, detail);
 }
 

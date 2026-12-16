@@ -4501,3 +4501,75 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
     expect(harness.reviewRequests[0]?.reReview).toBeUndefined();
   });
 });
+
+describe('CRI C7: a blocking finding with an unresolvable citation gets one re-review of the head', () => {
+  const REAL = { findingId: 'finding-real', severity: 'major', summary: 'a real defect', filePath: 'src/ex.ts', line: 4 } as const;
+  const FABRICATED_FILE = { findingId: 'finding-fake-file', severity: 'blocker', summary: 'invented', filePath: 'src/nowhere.ts', line: 3 } as const;
+  const FABRICATED_LINE = { findingId: 'finding-fake-line', severity: 'major', summary: 'past the end', filePath: 'src/ex.ts', line: 900 } as const;
+
+  async function citationHarness(): Promise<Harness> {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await conduct(harness, 'code-review', NOW);
+    Object.assign(harness.deps, {
+      artifactPort: { ...harness.deps.artifactPort, readFileLineCount: async () => 40 },
+    });
+    return harness;
+  }
+
+  function answerWith(harness: Harness, ...rounds: ReadonlyArray<readonly ReviewRequestFinding[]>): void {
+    let call = 0;
+    harness.setReviewAnswer(async (request) => {
+      const findings = rounds[Math.min(call, rounds.length - 1)]!;
+      call += 1;
+      return { outcome: 'receipt', receipt: receiptFor(request, 'failed', findings) };
+    });
+  }
+
+  it('a fabricated file triggers one re-review, journalled as an unreadable review with the fixed detail', async () => {
+    const harness = await citationHarness();
+    answerWith(harness, [FABRICATED_FILE], []);
+    const first = await advance(harness);
+    expect(first).toMatchObject({ outcome: 'acted', step: 'code-review', reasonCode: 'review-unknown', detail: 'citation-invalid' });
+    const second = await advance(harness);
+    expect(second).toMatchObject({ outcome: 'acted', step: 'code-review', key: reviewKey('code-review', 0, HEAD12_A) + '/retry1' });
+    expect(harness.reviewRequests.filter((request) => request.kind === 'code-review')).toHaveLength(2);
+  });
+
+  it('a line past the end of the cited file triggers the re-review too', async () => {
+    const harness = await citationHarness();
+    answerWith(harness, [FABRICATED_LINE], [REAL]);
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'review-unknown', detail: 'citation-invalid' });
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'review-failed' });
+  });
+
+  it('a real finding keeps today\'s review-failed result with no re-review', async () => {
+    const harness = await citationHarness();
+    answerWith(harness, [REAL]);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'code-review', reasonCode: 'review-failed' });
+    expect(harness.reviewRequests.filter((request) => request.kind === 'code-review')).toHaveLength(1);
+  });
+
+  it('a second invalid citation does not loop: the finding stands and the run proceeds as today', async () => {
+    const harness = await citationHarness();
+    answerWith(harness, [FABRICATED_FILE], [FABRICATED_FILE]);
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'review-unknown', detail: 'citation-invalid' });
+    const second = await advance(harness);
+    expect(second).toMatchObject({ outcome: 'acted', step: 'code-review', reasonCode: 'review-failed', detail: 'citation-stands' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(harness.reviewRequests.filter((request) => request.kind === 'code-review')).toHaveLength(2);
+  });
+
+  it('an unreadable line count never triggers a re-review (fail closed)', async () => {
+    const harness = await citationHarness();
+    Object.assign(harness.deps, { artifactPort: { ...harness.deps.artifactPort, readFileLineCount: async () => null } });
+    answerWith(harness, [FABRICATED_LINE]);
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'review-failed' });
+  });
+
+  it('a minor finding with a fabricated citation does not trigger a re-review', async () => {
+    const harness = await citationHarness();
+    answerWith(harness, [REAL, { ...FABRICATED_FILE, severity: 'minor' }]);
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'review-failed' });
+    expect(harness.reviewRequests.filter((request) => request.kind === 'code-review')).toHaveLength(1);
+  });
+});
