@@ -44,6 +44,34 @@ function agyAttempt(handoff: unknown): Parameters<typeof laneWorktreeOf>[0] {
   } as unknown as Parameters<typeof laneWorktreeOf>[0];
 }
 
+describe('readAttemptHandoff guard timestamps and fetched head', () => {
+  it('round-trips valid non-null timestamps and fetchedHeadCommit exactly', () => {
+    const fetched = 'cd'.repeat(20);
+    const input = validHandoffInput({
+      preGuardVerifiedAtIso: '2026-10-15T09:00:00.000Z',
+      postGuardVerifiedAtIso: '2026-12-31T23:59:59.999Z',
+      fetchedHeadCommit: fetched,
+    });
+    const result = readAttemptHandoff(input);
+    expect(result.kind).toBe('valid');
+    if (result.kind === 'valid') {
+      expect(result.handoff.preGuardVerifiedAtIso).toBe('2026-10-15T09:00:00.000Z');
+      expect(result.handoff.postGuardVerifiedAtIso).toBe('2026-12-31T23:59:59.999Z');
+      expect(result.handoff.fetchedHeadCommit).toBe(fetched);
+    }
+  });
+
+  it('refuses malformed non-null timestamps and fetched heads', () => {
+    for (const bad of ['2026-10-15', 'not a date', 5, '2026-10-15T09:00:00.000+00:00']) {
+      expect(readAttemptHandoff(validHandoffInput({ preGuardVerifiedAtIso: bad }))).toEqual({ kind: 'invalid' });
+      expect(readAttemptHandoff(validHandoffInput({ postGuardVerifiedAtIso: bad }))).toEqual({ kind: 'invalid' });
+    }
+    for (const bad of ['CD'.repeat(20), 'cd'.repeat(19), 'zz'.repeat(20), 5]) {
+      expect(readAttemptHandoff(validHandoffInput({ fetchedHeadCommit: bad }))).toEqual({ kind: 'invalid' });
+    }
+  });
+});
+
 describe('AttemptHandoffRecord', () => {
   it('readAttemptHandoff accepts a complete lane-host handoff and returns absent or empty only for undefined and null', () => {
     const input = validHandoffInput();

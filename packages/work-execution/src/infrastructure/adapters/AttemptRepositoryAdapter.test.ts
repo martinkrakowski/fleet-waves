@@ -333,6 +333,26 @@ describe('AttemptRepositoryAdapter quarantines unreadable state files', () => {
     expect(await fs.readdir(quarantineDir())).toHaveLength(1);
   });
 
+  it('refuses a corrupt stored handoff and keeps a valid one on load', async () => {
+    for (const handoff of ['x', 7, [], { barePath: 1 }]) {
+      await fs.writeFile(attemptsPath(), JSON.stringify([makeAttempt({ handoff } as unknown as Partial<AttemptRecord>)]), 'utf8');
+      const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
+      await expect(adapter.listAllAttempts()).rejects.toBeInstanceOf(StateFileUnreadableError);
+    }
+    const valid = {
+      laneHost: { kind: 'opencode', remotePort: null, host: 'h1', hostName: null, agent: null, model: null, variant: null },
+      laneWorktreePath: '/srv/wt/a',
+      bareClonePath: '/srv/relay.git',
+      expectedParentHead: 'a'.repeat(40),
+      preGuardVerifiedAtIso: null,
+      postGuardVerifiedAtIso: null,
+      fetchedHeadCommit: null,
+    };
+    await fs.writeFile(attemptsPath(), JSON.stringify([makeAttempt({ handoff: valid } as unknown as Partial<AttemptRecord>)]), 'utf8');
+    const loaded = await new AttemptRepositoryAdapter({ stateDir: tempDir }).listAllAttempts();
+    expect(loaded[0]?.handoff).toEqual(valid);
+  });
+
   it('throws and leaves the bytes unchanged when a save reads an unreadable file', async () => {
     const garbage = '{ not valid json';
     await fs.writeFile(attemptsPath(), garbage, 'utf8');

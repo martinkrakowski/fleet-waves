@@ -13,7 +13,7 @@ import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 
 import type { AttemptRecord, AttemptRunnerRecord, RunnerKind } from '../../domain/execution-records.js';
-import { ATTEMPT_RECORD_SCHEMA_VERSION } from '../../domain/execution-records.js';
+import { ATTEMPT_RECORD_SCHEMA_VERSION, readAttemptHandoff } from '../../domain/execution-records.js';
 import {
   AttemptRevisionConflictError,
   type AttemptRepositoryPort,
@@ -142,7 +142,17 @@ export function parseVersionedAttemptStateRecord(raw: unknown): VersionedRecordP
   if (!isAttemptRecord(raw)) {
     return { status: 'invalid' };
   }
-  return { status: 'ok', record: normalizeRecord(raw), schemaVersion: versionCheck.schemaVersion };
+  // A stored handoff goes through the same reader as `readAttemptRecord`; an
+  // invalid value refuses the record rather than being carried through.
+  let record: AttemptRecord = raw;
+  if (raw.handoff !== undefined) {
+    const handoff = readAttemptHandoff(raw.handoff);
+    if (handoff.kind === 'invalid') {
+      return { status: 'invalid' };
+    }
+    record = { ...raw, handoff: handoff.kind === 'valid' ? handoff.handoff : null };
+  }
+  return { status: 'ok', record: normalizeRecord(record), schemaVersion: versionCheck.schemaVersion };
 }
 
 /** The reader's record parser, shared with `fleet-v2 state check`. */
