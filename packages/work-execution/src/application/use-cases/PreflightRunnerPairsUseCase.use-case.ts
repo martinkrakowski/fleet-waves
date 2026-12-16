@@ -53,7 +53,8 @@ export class PreflightRunnerPairsUseCase {
   /**
    * Admission's question about a pair. A pair with no result yet (a fresh process, before its first pass
    * has run the preflight) is unknown, not admitted: it is probed once here, within the probe bound, so a
-   * start never reserves on a broken pair ahead of the first pass. Concurrent asks share one probe.
+   * start never reserves on a broken pair ahead of the first pass. Concurrent asks share one probe. The
+   * notices are fired without being awaited, so admission waits for the probe bound and nothing else.
    */
   async isQuarantinedForAdmission(pair: RunnerPair, nowIso: string): Promise<boolean> {
     const key = pairKey(pair);
@@ -61,7 +62,7 @@ export class PreflightRunnerPairsUseCase {
       let pending = this.firstProbes.get(key);
       if (pending === undefined) {
         pending = this.boundedProbe(pair)
-          .then((verdict) => this.applyVerdict(pair, verdict, nowIso))
+          .then((verdict) => this.applyVerdict(pair, verdict, nowIso, false))
           .then(() => undefined)
           .finally(() => this.firstProbes.delete(key));
         this.firstProbes.set(key, pending);
@@ -91,12 +92,15 @@ export class PreflightRunnerPairsUseCase {
   }
 
   /** Record one verdict; returns the pair key when it was newly quarantined, else null. Notifies each change once. */
-  private async applyVerdict(pair: RunnerPair, verdict: PreflightVerdict, nowIso: string): Promise<string | null> {
+  private async applyVerdict(pair: RunnerPair, verdict: PreflightVerdict, nowIso: string, awaitNotice = true): Promise<string | null> {
     const key = pairKey(pair);
     const next = nextPairHealth(this.health.get(key) ?? ADMITTED, verdict, nowIso);
     this.health.set(key, next.health);
     if (next.transition.kind !== 'none') {
-      await this.notify(pair, next.transition, nowIso);
+      const notice = this.notify(pair, next.transition, nowIso).catch(() => undefined);
+      if (awaitNotice) {
+        await notice;
+      }
     }
     return next.transition.kind === 'quarantined' ? key : null;
   }

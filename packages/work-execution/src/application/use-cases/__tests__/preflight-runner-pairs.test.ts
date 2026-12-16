@@ -127,4 +127,18 @@ describe('PreflightRunnerPairsUseCase first admission after a restart (C4)', () 
     expect(answers).toEqual([true, true]);
     expect(probes).toBe(1);
   });
+
+  it('admission is bounded by the probe, not by a hanging notifier', async () => {
+    const hang = new Promise<never>(() => undefined);
+    const useCase = new PreflightRunnerPairsUseCase({
+      preflight: { pairs: () => [AGY], probe: async () => ({ ok: false, check: 'cli' }) },
+      executionJournal: { appendJournalEntry: () => hang },
+      recordAttentionItem: () => hang,
+      attentionProjectId: () => hang,
+      timeoutMs: 25,
+    });
+    const started = Date.now();
+    expect(await useCase.isQuarantinedForAdmission(AGY, T1)).toBe(true);
+    expect(Date.now() - started).toBeLessThan(500);
+  });
 });
