@@ -282,6 +282,13 @@ function isNullableShortText(value: unknown): boolean {
 const HEAD_PATTERN = /^[0-9a-f]{40}$/;
 const GUARD_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
+/** A guard timestamp is a real instant: it must survive a parse and an ISO round trip. */
+function isRealGuardTimestamp(value: string): boolean {
+  if (value.length !== 24 || !GUARD_TIMESTAMP_PATTERN.test(value)) return false;
+  const parsed = new Date(value);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString() === value;
+}
+
 /**
  * Parses one `handoff` value (plan §2.5). Never throws, never runs an
  * accessor: the two plain-record readers read values through their own
@@ -365,7 +372,7 @@ export function readAttemptHandoff(value: unknown): AttemptHandoffRead {
       const timestamp = snap[field];
       if (
         timestamp !== null &&
-        (typeof timestamp !== 'string' || timestamp.length !== 24 || !GUARD_TIMESTAMP_PATTERN.test(timestamp))
+        (typeof timestamp !== 'string' || !isRealGuardTimestamp(timestamp))
       ) {
         return { kind: 'invalid' };
       }

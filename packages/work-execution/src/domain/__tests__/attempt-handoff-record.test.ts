@@ -193,9 +193,18 @@ describe('AttemptHandoffRecord', () => {
       kind: 'invalid',
     });
     // Timestamp refusals: no milliseconds, and a 25-character string.
-    for (const timestamp of ['2026-10-15T09:00:00Z', '2026-10-15T09:00:00.0000Z']) {
+    for (const timestamp of [
+      '2026-10-15T09:00:00Z',
+      '2026-10-15T09:00:00.0000Z',
+      '2026-99-99T99:99:99.999Z',
+      '2026-02-30T09:00:00.000Z',
+      '2026-10-15T24:00:00.000Z',
+    ]) {
       expect(
         readAttemptHandoff(validHandoffInput({ preGuardVerifiedAtIso: timestamp })),
+      ).toEqual({ kind: 'invalid' });
+      expect(
+        readAttemptHandoff(validHandoffInput({ postGuardVerifiedAtIso: timestamp })),
       ).toEqual({ kind: 'invalid' });
     }
     // Path refusals: not a relay path, or colliding with the other path.
