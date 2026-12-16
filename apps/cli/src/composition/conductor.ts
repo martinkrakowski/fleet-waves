@@ -15,6 +15,7 @@ import {
   AttemptArtifactAdapter,
   ConductorForgeGrantAdapter,
   LaneRunParkNoticeAdapter,
+  CiFailureDetailsAdapter,
   CiStateAdapter,
   ConductorDriverLeaseAdapter,
   ConductorHaltAdapter,
@@ -121,6 +122,8 @@ export interface ComposeConductorInput {
   readonly autoMergeLoad: () => LoadResult;
   /** The parsed installation the conductor revision is resolved from. */
   readonly installation?: FleetInstallation;
+  /** CB41: why a failed CI failed, read over the same reviewed gh subprocess as the other forge reads. */
+  readonly ciFailureDetails: CiFailureDetailsAdapter;
   /** The execution stores the worktree reap reads (EX-2b). */
   readonly workOrderRepository: WorkOrderRepositoryAdapter;
   readonly attemptRepository: AttemptRepositoryAdapter;
@@ -195,6 +198,7 @@ export function composeConductor(input: ComposeConductorInput) {
     issuePolicyForgeGrantUseCase,
     autoMergeLoad,
     installation,
+    ciFailureDetails,
     workOrderRepository,
     attemptRepository,
     forgeRead,
@@ -680,6 +684,7 @@ export function composeConductor(input: ComposeConductorInput) {
         evidence.recordVerificationReceipt.recordVerificationReceipt(request),
       assessmentIdOf: assessmentIdForAttempt,
     }),
+    ciFailureDetails,
     ciState: new CiStateAdapter({
       inspectHeadCiState: (request) => evidence.inspectHeadCiState.inspectHeadCiState(request),
     }),
