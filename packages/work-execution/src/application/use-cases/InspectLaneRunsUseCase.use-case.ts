@@ -6,7 +6,7 @@
  * inspection cannot change anything.
  */
 
-import { parkLabelOf } from '../../domain/park-label.js';
+import { latestParkedConductId, parkLabelOf } from '../../domain/park-label.js';
 import type {
   CrashedStartView,
   InspectLaneRunsPort,
@@ -292,6 +292,7 @@ async function statusViewOf(
     parkCount: record.parkCount,
     // CRI C8: the label rides with a parked run only, derived from the journal.
     ...(record.parked !== null ? { parkLabel: parkLabelOf(entries, record.runId) } : {}),
+    ...(record.parked !== null && latestParkedConductId(entries, record.runId) !== null ? { parkId: latestParkedConductId(entries, record.runId)! } : {}),
     stopMode: stopFacts.stopMode,
     stopRequestedAtIso: stopFacts.stopRequestedAtIso,
     pendingIntent,

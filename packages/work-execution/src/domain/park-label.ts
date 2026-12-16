@@ -112,3 +112,14 @@ export function autoParkLabel(input: {
   }
   return input.citationCleared && REVIEW_CAUSED_PARK_REASONS.includes(input.reason) ? 'false-positive' : null;
 }
+
+/** The entry id of the run's latest conduct entry when it is a `parked` one, else null: the park's identity. */
+export function latestParkedConductId(entries: readonly LaneRunJournalEntryRecord[], runId: string): string | null {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]!;
+    if (entry.runId === runId && entry.kind === 'conduct') {
+      return entry.state === 'parked' ? entry.entryId : null;
+    }
+  }
+  return null;
+}

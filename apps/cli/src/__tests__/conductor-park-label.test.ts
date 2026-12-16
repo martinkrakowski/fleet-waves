@@ -37,7 +37,7 @@ describe('conductor park label', () => {
     ['an extra argument', ['label', RUN, 'no-op', '--park', '1', 'x']],
     ['another verb', ['set', RUN, 'no-op', '--park', '1']],
     ['a missing --park', ['label', RUN, 'no-op']],
-    ['a non-numeric --park', ['label', RUN, 'no-op', '--park', 'x']],
+    ['a malformed --park', ['label', RUN, 'no-op', '--park', 'a/b']],
     ['a flag as the run', ['label', '--yes', 'no-op', '--park', '1']],
   ])('%s is a usage error', async (_name, args) => {
     const { runtime, stateDir } = setup();

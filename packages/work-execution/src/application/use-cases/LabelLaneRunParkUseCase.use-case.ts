@@ -9,7 +9,7 @@ import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js
 import { laneRunParkLabelKey } from '../../domain/lane-run-keys.js';
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import { laneRunIntentEntry, laneRunResultEntry } from '../../domain/lane-run-step-facts.js';
-import { parseParkLabel } from '../../domain/park-label.js';
+import { latestParkedConductId, parseParkLabel } from '../../domain/park-label.js';
 import type {
   LabelLaneRunParkPort,
   LabelLaneRunParkRequest,
@@ -23,17 +23,6 @@ export interface LabelLaneRunParkDependencies {
   readonly runJournal: Pick<LaneRunJournalPort, 'append' | 'listForRun'>;
   /** A fresh ULID per call (the two journal entry ids). */
   readonly newUlid: () => string;
-}
-
-/** The entry id of the run's latest conduct entry when it is a `parked` one, else null. */
-function latestConductParkedId(entries: readonly LaneRunJournalEntryRecord[]): string | null {
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index]!;
-    if (entry.kind === 'conduct') {
-      return entry.state === 'parked' ? entry.entryId : null;
-    }
-  }
-  return null;
 }
 
 export class LabelLaneRunParkUseCase implements LabelLaneRunParkPort {
@@ -54,19 +43,16 @@ export class LabelLaneRunParkUseCase implements LabelLaneRunParkPort {
     if (record.parked === null) {
       return { outcome: 'refused', reason: 'not-parked' };
     }
-    // CAS on the park's identity: a run that resumed and parked again is a different park.
-    if (record.parkCount !== request.parkCount) {
-      return { outcome: 'refused', reason: 'park-changed' };
-    }
-    // The park is identified in the journal by its `parked` conduct entry, which must be the run's latest
-    // conduct entry. Both appends re-check that under the journal's guard, so a park that begins after
-    // this read refuses `park-changed` instead of taking a label meant for the one before it.
-    const parkedEntryId = latestConductParkedId(await this.deps.runJournal.listForRun(request.runId));
-    if (parkedEntryId === null) {
+    // The park is identified by the journal alone: the entry id of its `parked` conduct entry, which must
+    // still be the run's latest conduct entry. The record's parkCount is not consulted, since a new park
+    // is saved before its conduct entry is appended. Both appends re-check the identity under the
+    // journal's guard, so a park that begins after the read refuses `park-changed`.
+    const current = latestParkedConductId(await this.deps.runJournal.listForRun(request.runId), request.runId);
+    if (current === null || current !== request.parkId) {
       return { outcome: 'refused', reason: 'park-changed' };
     }
     const options = {
-      precondition: (entries: readonly LaneRunJournalEntryRecord[]) => latestConductParkedId(entries.filter((entry) => entry.runId === request.runId)) === parkedEntryId,
+      precondition: (entries: readonly LaneRunJournalEntryRecord[]) => latestParkedConductId(entries, request.runId) === request.parkId,
     };
     const intent = await this.deps.runJournal.append(
       laneRunIntentEntry(this.deps.newUlid(), request.runId, key.key, null, request.nowIso),

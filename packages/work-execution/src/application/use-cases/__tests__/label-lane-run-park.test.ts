@@ -51,20 +51,19 @@ describe('LabelLaneRunParkUseCase (CRI C8)', () => {
   it('status shows unlabelled until a label is set, then the latest label', async () => {
     const { labels, statusOf } = await setup(true);
     expect((await statusOf()).parkLabel).toBe('unlabelled');
-    const first = await labels.labelPark({ runId: RUN_ID, label: 'true-blocker', parkCount: 1, labelId: ULID(50), nowIso: NOW });
+    const first = await labels.labelPark({ runId: RUN_ID, label: 'true-blocker', parkId: ULID(90), labelId: ULID(50), nowIso: NOW });
     expect(first).toEqual({ outcome: 'labelled', runId: RUN_ID, label: 'true-blocker', key: `${RUN_ID}/park-label/${ULID(50)}` });
     expect((await statusOf()).parkLabel).toBe('true-blocker');
-    await labels.labelPark({ runId: RUN_ID, label: 'false-positive', parkCount: 1, labelId: ULID(51), nowIso: NOW });
+    await labels.labelPark({ runId: RUN_ID, label: 'false-positive', parkId: ULID(90), labelId: ULID(51), nowIso: NOW });
     expect((await statusOf()).parkLabel).toBe('false-positive');
   });
 
-  it('refuses a label for a park that is no longer the run\'s (CAS on parkCount), writing nothing', async () => {
+  it('refuses a label for a park that is no longer the run\'s (CAS on the journal park id), writing nothing', async () => {
     const { labels, statusOf, journal } = await setup(true);
     const before = (await journal.listForRun(RUN_ID)).length;
-    expect(await labels.labelPark({ runId: RUN_ID, label: 'no-op', parkCount: 0, labelId: ULID(50), nowIso: NOW })).toEqual({ outcome: 'refused', reason: 'park-changed' });
-    expect(await labels.labelPark({ runId: RUN_ID, label: 'no-op', parkCount: 2, labelId: ULID(50), nowIso: NOW })).toEqual({ outcome: 'refused', reason: 'park-changed' });
+    expect(await labels.labelPark({ runId: RUN_ID, label: 'no-op', parkId: ULID(89), labelId: ULID(50), nowIso: NOW })).toEqual({ outcome: 'refused', reason: 'park-changed' });
     expect((await journal.listForRun(RUN_ID)).length).toBe(before);
-    expect((await statusOf()).parkCount).toBe(1);
+    expect((await statusOf()).parkId).toBe(ULID(90));
   });
 
   it('a park that begins between the check and the append refuses park-changed, writing no label', async () => {
@@ -84,10 +83,17 @@ describe('LabelLaneRunParkUseCase (CRI C8)', () => {
     const repo = new LaneRunRepositoryAdapter();
     await repo.create(record(true));
     const raced = new LabelLaneRunParkUseCase({ runRepo: repo, runJournal: racing, newUlid: () => ULID(55) });
-    expect(await raced.labelPark({ runId: RUN_ID, label: 'no-op', parkCount: 1, labelId: ULID(50), nowIso: NOW })).toEqual({ outcome: 'refused', reason: 'park-changed' });
+    expect(await raced.labelPark({ runId: RUN_ID, label: 'no-op', parkId: ULID(90), labelId: ULID(50), nowIso: NOW })).toEqual({ outcome: 'refused', reason: 'park-changed' });
     expect((await journal.listForRun(RUN_ID)).some((entry) => entry.reasonCode === 'park-labelled-by-operator')).toBe(false);
     expect((await statusOf()).parkLabel).toBe('unlabelled');
     expect(labels).toBeDefined();
+  });
+
+  it('a new park saved before its parked conduct entry is appended is not labelled by the old park id', async () => {
+    const { labels, journal } = await setup(true);
+    // The run resumed (latest conduct entry no longer parked); the record may already say parked again.
+    await journal.append(laneRunConductEntry(ULID(91), RUN_ID, 'fixing', NOW));
+    expect(await labels.labelPark({ runId: RUN_ID, label: 'no-op', parkId: ULID(90), labelId: ULID(50), nowIso: NOW })).toEqual({ outcome: 'refused', reason: 'park-changed' });
   });
 
   it('an operator label beats a code label for the same park, in either order', async () => {
@@ -99,7 +105,7 @@ describe('LabelLaneRunParkUseCase (CRI C8)', () => {
     };
     await auto(0);
     expect((await statusOf()).parkLabel).toBe('no-op');
-    await labels.labelPark({ runId: RUN_ID, label: 'true-blocker', parkCount: 1, labelId: ULID(50), nowIso: NOW });
+    await labels.labelPark({ runId: RUN_ID, label: 'true-blocker', parkId: ULID(90), labelId: ULID(50), nowIso: NOW });
     await auto(1);
     expect((await statusOf()).parkLabel).toBe('true-blocker');
   });
@@ -107,12 +113,12 @@ describe('LabelLaneRunParkUseCase (CRI C8)', () => {
   it('refuses an unknown label, an unparked run and an unknown run, and writes nothing', async () => {
     const parked = await setup(true);
     const before = (await parked.journal.listForRun(RUN_ID)).length;
-    expect(await parked.labels.labelPark({ runId: RUN_ID, label: 'unlabelled', parkCount: 1, labelId: ULID(50), nowIso: NOW })).toEqual({ outcome: 'refused', reason: 'invalid-request' });
-    expect(await parked.labels.labelPark({ runId: RUN_ID, label: 'no-op', parkCount: 1, labelId: 'bad', nowIso: NOW })).toEqual({ outcome: 'refused', reason: 'invalid-request' });
-    expect(await parked.labels.labelPark({ runId: 'run-01JB0000000000000000000001', label: 'no-op', parkCount: 1, labelId: ULID(50), nowIso: NOW })).toEqual({ outcome: 'not-found', runId: 'run-01JB0000000000000000000001' });
+    expect(await parked.labels.labelPark({ runId: RUN_ID, label: 'unlabelled', parkId: ULID(90), labelId: ULID(50), nowIso: NOW })).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(await parked.labels.labelPark({ runId: RUN_ID, label: 'no-op', parkId: ULID(90), labelId: 'bad', nowIso: NOW })).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(await parked.labels.labelPark({ runId: 'run-01JB0000000000000000000001', label: 'no-op', parkId: ULID(90), labelId: ULID(50), nowIso: NOW })).toEqual({ outcome: 'not-found', runId: 'run-01JB0000000000000000000001' });
     expect((await parked.journal.listForRun(RUN_ID)).length).toBe(before);
     const running = await setup(false);
-    expect(await running.labels.labelPark({ runId: RUN_ID, label: 'no-op', parkCount: 1, labelId: ULID(50), nowIso: NOW })).toEqual({ outcome: 'refused', reason: 'not-parked' });
+    expect(await running.labels.labelPark({ runId: RUN_ID, label: 'no-op', parkId: ULID(90), labelId: ULID(50), nowIso: NOW })).toEqual({ outcome: 'refused', reason: 'not-parked' });
     expect((await running.statusOf()).parkLabel).toBeUndefined();
   });
 });

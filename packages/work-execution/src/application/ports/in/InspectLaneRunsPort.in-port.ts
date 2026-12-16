@@ -89,6 +89,8 @@ export interface LaneRunStatusView {
   readonly parkCount: number;
   /** CRI C8: the label of the current park (`unlabelled` until the code or the operator sets one); present only while the run is parked. */
   readonly parkLabel?: ParkLabelView;
+  /** CRI C8: the park's identity for `conductor park label --park`: the entry id of the run's latest conduct entry while it is `parked`; present only while parked and journalled. */
+  readonly parkId?: string;
   /** The strongest stop intent's mode (laneRunJournalStopFacts); null when none. */
   readonly stopMode: RunStopMode | null;
   readonly stopRequestedAtIso: string | null;

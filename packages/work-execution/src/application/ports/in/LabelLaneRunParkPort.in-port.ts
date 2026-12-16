@@ -11,8 +11,8 @@ export interface LabelLaneRunParkRequest {
   readonly runId: string;
   /** Untrusted CLI text; anything but a declared label is refused. */
   readonly label: string;
-  /** The park's identity: the `parkCount` `conductor status` shows. The label lands only while it is still the run's park. */
-  readonly parkCount: number;
+  /** The park's identity: the `parkId` `conductor status` shows, the entry id of the park's `parked` conduct entry. The label lands only while that is still the run's latest conduct entry. */
+  readonly parkId: string;
   /** A fresh ULID for the key and one for each journal entry, from the caller. */
   readonly labelId: string;
   readonly nowIso: string;
