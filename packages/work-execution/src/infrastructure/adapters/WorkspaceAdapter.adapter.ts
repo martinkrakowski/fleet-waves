@@ -2928,6 +2928,35 @@ export class WorkspaceAdapter implements WorkspacePort {
    * list` check: git itself lists the path as a worktree of this clone (E6).
    */
   /**
+   * Resolve the recorded host's executor and confirm the clone configuration is
+   * trusted. Returns the executor, or the refusal or unknown result to report.
+   */
+  private async trustedRecordedHostExecutor(
+    recordedHost: unknown,
+    clonePath: string,
+  ): Promise<
+    | { readonly executor: CommandExecutorPort }
+    | {
+        readonly failure:
+          | { readonly outcome: 'refused'; readonly reason: 'git-refused' }
+          | { readonly outcome: 'unknown'; readonly reason: string };
+      }
+  > {
+    const executor = this.recordedHostExecutor(recordedHost as AttemptRunnerRecord | null | undefined);
+    if (executor === null) {
+      return { failure: { outcome: 'unknown', reason: 'no executor for the recorded host' } };
+    }
+    const configCheck = await checkCloneConfigTrusted(executor, clonePath, GIT_TIMEOUT_MS);
+    if (configCheck.outcome === 'refused') {
+      return { failure: { outcome: 'refused', reason: 'git-refused' } };
+    }
+    if (configCheck.outcome === 'unknown') {
+      return { failure: { outcome: 'unknown', reason: 'clone configuration unreadable' } };
+    }
+    return { executor };
+  }
+
+  /**
    * Step 2 of `removeLaneWorktree`: the write runs on the recorded host's
    * executor and nowhere else — never the configured or legacy fallback.
    * No host executor configured, a refusal or a throw yields `null` —
@@ -3032,24 +3061,12 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'unknown', reason: 'no executor for the recorded host' };
     }
 
-    // 2. Resolve executor.
-    const executor = this.recordedHostExecutor(recordedHost as AttemptRunnerRecord | null | undefined);
-    if (executor === null) {
-      return { outcome: 'unknown', reason: 'no executor for the recorded host' };
+    // 2. Resolve executor and 3. check clone configuration is trusted.
+    const trusted = await this.trustedRecordedHostExecutor(recordedHost, clonePath);
+    if ('failure' in trusted) {
+      return trusted.failure;
     }
-
-    // 3. Check clone configuration is trusted.
-    const configCheck = await checkCloneConfigTrusted(
-      executor,
-      clonePath,
-      GIT_TIMEOUT_MS,
-    );
-    if (configCheck.outcome === 'refused') {
-      return { outcome: 'refused', reason: 'git-refused' };
-    }
-    if (configCheck.outcome === 'unknown') {
-      return { outcome: 'unknown', reason: 'clone configuration unreadable' };
-    }
+    const executor = trusted.executor;
 
     // 4. List worktrees through the hardened, bounded, exception-safe read
     //    helper: the output buffer is capped and a thrown executor rejection
@@ -3239,24 +3256,12 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
 
-    // 2. Resolve executor.
-    const executor = this.recordedHostExecutor(recordedHost as AttemptRunnerRecord | null | undefined);
-    if (executor === null) {
-      return { outcome: 'unknown', reason: 'no executor for the recorded host' };
+    // 2. Resolve executor and check clone configuration is trusted.
+    const trusted = await this.trustedRecordedHostExecutor(recordedHost, clonePath);
+    if ('failure' in trusted) {
+      return trusted.failure;
     }
-
-    // Check clone configuration is trusted.
-    const configCheck = await checkCloneConfigTrusted(
-      executor,
-      clonePath,
-      GIT_TIMEOUT_MS,
-    );
-    if (configCheck.outcome === 'refused') {
-      return { outcome: 'refused', reason: 'git-refused' };
-    }
-    if (configCheck.outcome === 'unknown') {
-      return { outcome: 'unknown', reason: 'clone configuration unreadable' };
-    }
+    const executor = trusted.executor;
 
     // 3. Probe the branch ref. Absent is reported only when the ref itself
     //    is confirmed missing; an unanswered probe is unknown, never an escape.
