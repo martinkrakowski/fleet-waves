@@ -265,7 +265,10 @@ async function readBounded(target: string, maxBytes: number): Promise<CorpusByte
     if (stat.size > maxBytes) {
       return { kind: 'too-large' };
     }
-    const limit = Math.min(stat.size, maxBytes) + 1;
+    // The limit is the cap plus one, never the pre-read stat size: a file that grows between
+    // stat and read (a newline and then a secret-bearing row) must be seen, not truncated at
+    // the old size, so the grown corpus is refused instead of silently parsed.
+    const limit = maxBytes + 1;
     const buffer = Buffer.alloc(limit);
     let filled = 0;
     while (filled < limit) {
