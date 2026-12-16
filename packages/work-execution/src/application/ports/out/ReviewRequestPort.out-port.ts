@@ -201,4 +201,19 @@ export interface ReviewRequestPort {
    * port without it never records, and every finding keeps blocking.
    */
   recordOutOfScope?(request: RecordOutOfScopeRequest): Promise<RecordOutOfScopeResult>;
+  /**
+   * CRI C7: record that a failed receipt was discarded for an unresolvable citation and its head
+   * re-reviewed. A separate fact, never a finding disposition: the assessment drops the receipt only once
+   * a later receipt for the head and kind has passed. Optional: a port without it never records.
+   */
+  recordSupersession?(request: RecordSupersessionRequest): Promise<RecordOutOfScopeResult>;
+}
+
+export interface RecordSupersessionRequest {
+  readonly attemptId: string;
+  readonly candidateHeadSha: string;
+  readonly receiptId: string;
+  /** The run-journal key of the re-review expected to supersede the receipt. */
+  readonly supersedingReviewKey: string;
+  readonly nowIso?: string;
 }

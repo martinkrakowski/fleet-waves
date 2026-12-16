@@ -446,6 +446,11 @@ export function buildLiveConductorDriver(
     // K6-8: the conductor's acceptance, PR, push, merge and park ports.
     acceptanceAssessment: execution.acceptanceAssessment,
     ciState: instrumentPort(conductor.ciState, passRecorder, { '*': 'pr-ops' }),
+    // CB41: the CI failure class and quality issues, and the CI-fix round budget (policy.conductor.ciFixRounds).
+    ...(conductor.ciFailureDetails === undefined
+      ? {}
+      : { ciFailureDetails: instrumentPort(conductor.ciFailureDetails, passRecorder, { '*': 'pr-ops' }) }),
+    ciFixRounds: policy.ciFixRounds,
     forgeRead: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),
     // CT-2b: the same adapter answers whether a merged PR head contains the lane head.
     forgeAncestry: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),
