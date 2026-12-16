@@ -135,9 +135,9 @@ describe('advisory condition state machine', () => {
   it('recovers only after three consecutive ok verdicts and notifies on recover', () => {
     const open = makeCondition();
     const ok1 = verdict({ condition: open, verdict: 'ok', nowIso: hour(1) });
-    expect(okdNotRecovered(ok1));
+    okdNotRecovered(ok1);
     const ok2 = verdict({ condition: conditionOf(ok1), verdict: 'ok', nowIso: hour(2) });
-    expect(okdNotRecovered(ok2));
+    okdNotRecovered(ok2);
     const ok3 = verdict({ condition: conditionOf(ok2), verdict: 'ok', nowIso: hour(3) });
     expect(ok3.ok).toBe(true);
     if (!ok3.ok || ok3.condition === null) return;

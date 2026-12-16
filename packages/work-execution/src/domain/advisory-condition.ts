@@ -424,7 +424,7 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
       const match = line.match(/^([a-z][a-z-]{0,31}) usable=(\d+)\/\d+/);
       if (match) tokens.add(`${match[1]}:${Number(match[2]) === 0 ? 'error' : 'degraded'}`);
     }
-    return [...tokens].sort();
+    return [...tokens].sort((a, b) => Number(a > b) - Number(a < b));
   },
   // `reaper=<state>`: the reaper state token itself.
   INV13: (evidence) => {
