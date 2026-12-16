@@ -25,6 +25,7 @@ import {
   PrepareFixAttemptUseCase,
   ResumeLaneRunUseCase,
   RegisterWorkOrderUseCase,
+  ExpireApprovedWorkOrdersUseCase,
   RunConductorPassUseCase,
   StartLaneRunUseCase,
   createHeldReleaseRecorder,
@@ -195,6 +196,8 @@ function buildConductorDriver(parts: {
   readonly orphanReservationsDeadlineMs?: number;
   /** HLD1b3: the held work-order release run on each non-halted pass; absent in the dry-run driver, which releases nothing. */
   readonly releaseHeldWorkOrders?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['releaseHeldWorkOrders'];
+  /** C2: the approved work-order expiry run on each non-halted pass; absent in the dry-run driver. */
+  readonly expireApprovedWorkOrders?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['expireApprovedWorkOrders'];
 }): ConductorDriver {
   const pass = new RunConductorPassUseCase({
     driverLease: parts.driverLease,
@@ -214,6 +217,7 @@ function buildConductorDriver(parts: {
       ? {}
       : { orphanReservationsDeadlineMs: parts.orphanReservationsDeadlineMs }),
     ...(parts.releaseHeldWorkOrders === undefined ? {} : { releaseHeldWorkOrders: parts.releaseHeldWorkOrders }),
+    ...(parts.expireApprovedWorkOrders === undefined ? {} : { expireApprovedWorkOrders: parts.expireApprovedWorkOrders }),
     // B2: one automatic resume per run for an old eligible park, live driver only (the
     // dry-run driver wires no stall port and resumes nothing).
     ...(parts.stall?.stallAfterMinutes === undefined
@@ -342,6 +346,7 @@ export function buildLiveConductorDriver(
           verifyFence: (token, nowIso, runId) =>
             runId === null ? Promise.resolve('no-lease') : conductor.laneRunRepository.verifyFence(runId, token, nowIso),
         });
+  const admissionSerializer = createAdmissionSerializer(options.stateDir === undefined ? {} : { stateDir: options.stateDir });
   const admission = new LaneRunAdmissionAdapter({
     reserve: execution.reserveExecutionCapacity,
     runRepo: conductor.laneRunRepository,
@@ -360,9 +365,8 @@ export function buildLiveConductorDriver(
         tunnelManagedHosts,
         runtime.runnerTunnel.upHosts?.bind(runtime.runnerTunnel),
       ),
-    forgeRead: execution.forgeRead,
     // B3: one admission at a time per state directory, so parallel starts do not race check, reserve and re-check.
-    admissionSerializer: createAdmissionSerializer(options.stateDir === undefined ? {} : { stateDir: options.stateDir }),
+    admissionSerializer,
     newReservationId: () => 'res-' + conductor.newUlid(),
   });
   // One cancel use case serves the advance's G4e cancel and start's abandon.
@@ -384,6 +388,7 @@ export function buildLiveConductorDriver(
     isProxy: types.isProxy,
     newUlid: conductor.newUlid,
     stopGraceMinutes: policy.stopGraceMinutes,
+    reviewSeatUnavailableWindowMinutes: policy.reviewSeatUnavailableWindowMinutes,
     perLaneCostCeiling: runtime.installation?.policy?.perLaneCostCeiling,
     dispatchAttempt: execution.dispatchAttempt,
     cancelPreparedAttempt,
@@ -412,6 +417,11 @@ export function buildLiveConductorDriver(
     // K6-8: the conductor's acceptance, PR, push, merge and park ports.
     acceptanceAssessment: execution.acceptanceAssessment,
     ciState: instrumentPort(conductor.ciState, passRecorder, { '*': 'pr-ops' }),
+    // CB41: the CI failure class and quality issues, and the CI-fix round budget (policy.conductor.ciFixRounds).
+    ...(conductor.ciFailureDetails === undefined
+      ? {}
+      : { ciFailureDetails: instrumentPort(conductor.ciFailureDetails, passRecorder, { '*': 'pr-ops' }) }),
+    ciFixRounds: policy.ciFixRounds,
     forgeRead: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),
     // CT-2b: the same adapter answers whether a merged PR head contains the lane head.
     forgeAncestry: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),
@@ -486,7 +496,7 @@ export function buildLiveConductorDriver(
       runJournal: passRunJournal,
       halt: conductor.halt,
       killallHalt: conductor.killallHalt,
-      resume: conductor.resumeLaneRun,
+      resume: conductor.resumeLaneRun.withResumePaths(admission),
       advance,
       start,
       policy,
@@ -509,6 +519,26 @@ export function buildLiveConductorDriver(
       orphanReservations: conductor.reapOrphanReservations,
       // HLD1b3: held work orders whose blocker has ended are released once per pass.
       releaseHeldWorkOrders: (nowIso) => heldRelease.releaseHeldWorkOrders(nowIso),
+      // C2: approved work orders with no run after the TTL are released once per pass.
+      expireApprovedWorkOrders: async (nowIso) => {
+        // The TTL never counts halted time: it runs from the last halt change at the earliest.
+        const halt = await conductor.halt.read();
+        const windowStartIso = halt.state === 'clear' ? halt.record?.changedAtIso : undefined;
+        return new ExpireApprovedWorkOrdersUseCase({
+          workOrderRepo: execution.workOrderRepository,
+          runRepo: conductor.laneRunRepository,
+          runJournal: passRunJournal,
+          attemptRepo: execution.attemptRepository,
+          executionJournal: execution.executionJournal,
+          recordAttentionItem: conductor.recordAttentionItem,
+          ttlMinutes: policy.workOrders.approvedTtlMinutes,
+          maxActiveRuns: options.maxActiveRuns,
+          exclusive: async (work) => {
+            const serialized = await admissionSerializer(work);
+            return serialized.outcome === 'ran' ? { outcome: 'ran', value: serialized.value } : { outcome: 'busy' };
+          },
+        }).expireApprovedWorkOrders(nowIso, windowStartIso);
+      },
     }),
     passTrace,
     passRecorder,
@@ -566,6 +596,7 @@ export function buildDryRunConductorDriver(
     isProxy: types.isProxy,
     newUlid,
     stopGraceMinutes: policy.stopGraceMinutes,
+    reviewSeatUnavailableWindowMinutes: policy.reviewSeatUnavailableWindowMinutes,
     dispatchAttempt: fakes.dispatchAttempt,
     cancelPreparedAttempt,
     stopAttempt: fakes.stopAttempt,

@@ -57,6 +57,7 @@ import {
   BriefAuthoringAdapter,
   BriefKnowledgeAdapter,
   BuildFactPackUseCase,
+  CiFailureDetailsAdapter,
   CiStateAdapter,
   CloseWorkOrderUseCase,
   ChainRepositoryAdapter,
@@ -153,6 +154,7 @@ import {
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   ListConductorPassesUseCase,
+  LabelLaneRunParkUseCase,
   ListLaneRunsUseCase,
   RecordShadowDayUseCase,
   evaluateShadowGrantCoverage,
@@ -227,6 +229,7 @@ import {
   type OcmReviewTransportSpawn,
   OwnerDecisionAdapter,
   RecordFindingDispositionUseCase,
+  RecordReviewSupersessionUseCase,
   RecordReviewReceiptUseCase,
   RecordVerificationReceiptUseCase,
   RequestIndependentReviewUseCase,
@@ -1124,6 +1127,7 @@ export interface FleetCliRuntime {
     readonly recordVerificationReceipt: RecordVerificationReceiptUseCase;
     readonly recordReviewReceipt: RecordReviewReceiptUseCase;
     readonly recordFindingDisposition: RecordFindingDispositionUseCase;
+    readonly recordReviewSupersession: RecordReviewSupersessionUseCase;
     readonly assessHeadAcceptance: AssessHeadAcceptanceUseCase;
     readonly inspectAcceptanceEvidence: InspectAcceptanceEvidenceUseCase;
     /** CI per exact head (PC); K6 composes it. */
@@ -1271,6 +1275,8 @@ export interface FleetCliRuntime {
     readonly listStalledRuns: ListStalledRunsUseCase;
     /** PT1a (SN2): raises, refreshes and clears one `stall:<runId>` attention item per stalled run. */
     readonly stallAttention: StallAttentionAdapter;
+    /** C2: raises the approved work-order expiry's keyed attention item. */
+    readonly recordAttentionItem: (body: unknown, actor: string) => Promise<unknown>;
     /** H21: flags and labels the open `fleet/run-*` pull requests no live run conducts; absent without a GitHub forge. */
     readonly orphanPullRequests?: ReconcileOrphanPullRequestsUseCaseType;
     /** PT1a: the failing gate file a verification receipt recorded, read to class a gate park. */
@@ -1280,6 +1286,8 @@ export interface FleetCliRuntime {
     readonly listLaneRuns: ListLaneRunsUseCase;
     /** VZ5b: the recorded conductor passes newest first (conductor schedule --passes). */
     readonly listConductorPasses: ListConductorPassesUseCase;
+    /** CRI C8: the operator's park label (conductor park label); a journal append, no run lease. */
+    readonly labelLaneRunPark: LabelLaneRunParkUseCase;
     readonly resumeLaneRun: ResumeLaneRunUseCase;
     /** EX-2b: the operator-opt-in worktree reap (conductor reap --worktrees). */
     readonly reapLaneWorktrees: ReapLaneWorktreesUseCase;
@@ -1313,6 +1321,8 @@ export interface FleetCliRuntime {
     readonly gateReceipts: GateReceiptAdapter;
     /** CI per exact head (PC); K6 composes it. */
     readonly ciState: CiStateAdapter;
+    /** CB41: why a failed CI failed, with the quality issues. */
+    readonly ciFailureDetails?: CiFailureDetailsAdapter;
     /** The conductor's own push grant issuer (K6-2); K6-8 composes it into the advance. */
     readonly conductorForgeGrant: ConductorForgeGrantAdapter;
     /** Raises park attention items and keyed owner questions (K6-3); K6-8 composes it into the advance. */
@@ -1791,6 +1801,20 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     issuePolicyForgeGrantUseCase,
     autoMergeLoad,
     installation: options?.installation,
+    // CB41: the CI failure read shares the reviewed gh subprocess of the other forge reads and is bound in
+    // forge mode `github` only; otherwise a CI failure after the review rounds are spent parks as before.
+    ciFailureDetails: new CiFailureDetailsAdapter(
+      forgeMode === 'github' && forgeGithubSection !== undefined
+        ? {
+            owner: forgeGithubSection.owner,
+            repo: forgeGithubSection.repo,
+            runGh:
+              options?.forgeGhRunner ??
+              ((ghArgs: readonly string[], ghTimeoutMs?: number) =>
+                runGhSubprocess(ghArgs, ghBinaryCandidates, undefined, ghTimeoutMs)),
+          }
+        : {},
+    ),
     workOrderRepository,
     attemptRepository,
     forgeRead,

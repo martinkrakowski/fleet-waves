@@ -102,6 +102,8 @@ runner environment allowlist to smuggle a setting through.
   inspected), or pushed and idle 24 h. Paths must be
   absolute and never `/`, the home directory or the pool root.
 
+- `policy.conductor.ciFixRounds` (installation config, 0 to 2, default 1) — extra fix rounds, independent of the review rounds, for a run whose required CI fails only on allowlisted quality checks (every context complete, every non-success one an exact-name or app-slug quality check); any other failure parks as before. Owner OK 2026-12-16.
+
 - `FLEET_GC_GRACE_HOURS` (default 72; a set but empty or invalid value turns the rule off) and `FLEET_GC_BUNDLE_DIR` (an
   absolute directory, default `<pool root>/../worktree-bundles`) — the operator-host configuration of the conductor
   worktree gc's grace-period reap. A clean worktree of a terminal run whose HEAD was never published, with no open pull

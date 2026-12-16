@@ -19,6 +19,7 @@ import type {
   ChainsSection,
   CiRunnerSlotSection,
   ConductorPolicy,
+  ConductorWorkOrdersPolicy,
   ConductorPremergeMode,
   ConductorReaperArchivePolicy,
   ConductorReaperDiskPolicy,
@@ -38,6 +39,7 @@ import type {
   FleetInstallationV2,
   ForgeSection,
   ForgeSectionV2,
+  AgyGuardSection,
   GateSlotSection,
   HostRole,
   HostdMode,
@@ -84,6 +86,7 @@ import type {
 
 import {
   BOARD_BOUNDS,
+  CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
   CONDUCTOR_MINUTE_BOUNDS,
   CONDUCTOR_REAPER_ARCHIVE_BOUNDS,
   CONDUCTOR_REAPER_DISK_BOUNDS,
@@ -103,6 +106,7 @@ import {
 import { hasUnknownKeys, isPlainRecord, readOwnDataProperty } from './policy-read.js';
 import {
   AGY_ACKNOWLEDGEMENT_KEYS,
+  AGY_GUARD_KEYS,
   AGY_HOST_RUNNER_KEYS,
   AGY_ONLY_RUNNER_KEYS,
   ANSWER_FILE_DECISIONS_KEYS,
@@ -114,6 +118,7 @@ import {
   CI_RUNNER_SLOT_KEYS,
   CLAIM_TRIAGE_CONSUMER_KEYS,
   CONDUCTOR_KEYS,
+  CONDUCTOR_WORK_ORDERS_KEYS,
   CONDUCTOR_REAPER_ARCHIVE_KEYS,
   CONDUCTOR_REAPER_DISK_KEYS,
   CONDUCTOR_REAPER_KEYS,
@@ -1262,6 +1267,122 @@ function parseAgyAcknowledgement(
   return { textVersion, acceptedAt };
 }
 
+/** An ssh alias for the guard host: no leading dash, no whitespace, no slash. */
+const AGY_GUARD_ALIAS = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** The one guard command shape: a plain path, one space, the check flag. */
+const AGY_GUARD_COMMAND = /^[A-Za-z0-9_./-]+ --check-hashes$/;
+const AGY_GUARD_COMMAND_MAX = 512;
+const AGY_GUARD_SETTLE_MAX = 3600;
+
+/** One guard field read without ever echoing a getter's message. */
+function readGuardString(
+  section: JsonObject,
+  key: 'sshAlias' | 'command',
+  fieldPath: string,
+  errors: string[],
+): string | undefined {
+  if (!Object.hasOwn(section, key)) {
+    errors.push(`${fieldPath}: required`);
+    return undefined;
+  }
+  let value: unknown;
+  try {
+    value = section[key];
+  } catch {
+    errors.push(`${fieldPath}: must be a string`);
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    errors.push(`${fieldPath}: must be a string`);
+    return undefined;
+  }
+  return value;
+}
+
+/** The guard alias, validated; undefined (with an error pushed) when absent or refused. */
+function readGuardAlias(section: JsonObject, fieldPath: string, errors: string[]): string | undefined {
+  const sshAlias = readGuardString(section, 'sshAlias', `${fieldPath}.sshAlias`, errors);
+  if (sshAlias === undefined) {
+    return undefined;
+  }
+  if (!AGY_GUARD_ALIAS.test(sshAlias)) {
+    errors.push(`${fieldPath}.sshAlias: must be an ssh alias`);
+    return undefined;
+  }
+  return sshAlias;
+}
+
+/** The guard command, validated; undefined (with an error pushed) when absent or refused. */
+function readGuardCommand(section: JsonObject, fieldPath: string, errors: string[]): string | undefined {
+  const command = readGuardString(section, 'command', `${fieldPath}.command`, errors);
+  if (command === undefined) {
+    return undefined;
+  }
+  if (command.length > AGY_GUARD_COMMAND_MAX || !AGY_GUARD_COMMAND.test(command)) {
+    errors.push(`${fieldPath}.command: must be one single-line command`);
+    return undefined;
+  }
+  return command;
+}
+
+/** The optional settle seconds: `{ value }` when valid or absent, `undefined` (error pushed) when refused. */
+function readGuardSettle(
+  section: JsonObject,
+  fieldPath: string,
+  errors: string[],
+): { readonly value: number | undefined } | undefined {
+  if (!Object.hasOwn(section, 'settleSeconds')) {
+    return { value: undefined };
+  }
+  let raw: unknown;
+  try {
+    raw = section.settleSeconds;
+  } catch {
+    raw = undefined;
+  }
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && raw <= AGY_GUARD_SETTLE_MAX) {
+    return { value: raw };
+  }
+  errors.push(`${fieldPath}.settleSeconds: must be an integer from 0 to ${AGY_GUARD_SETTLE_MAX}`);
+  return undefined;
+}
+
+function parseAgyGuard(
+  runner: JsonObject,
+  runnerPath: string,
+  errors: string[],
+): AgyGuardSection | undefined {
+  if (!Object.hasOwn(runner, 'guard')) {
+    return undefined;
+  }
+  const fieldPath = `${runnerPath}.guard`;
+  let section: unknown;
+  try {
+    section = runner.guard;
+  } catch {
+    errors.push(`${fieldPath}: must be an object`);
+    return undefined;
+  }
+  if (!isJsonObject(section)) {
+    errors.push(`${fieldPath}: must be an object`);
+    return undefined;
+  }
+  if (Reflect.ownKeys(section).some((key) => typeof key === 'symbol' || !AGY_GUARD_KEYS.includes(key))) {
+    errors.push(`${fieldPath}: unknown key`);
+  }
+  const sshAlias = readGuardAlias(section, fieldPath, errors);
+  const command = readGuardCommand(section, fieldPath, errors);
+  const settle = readGuardSettle(section, fieldPath, errors);
+  if (sshAlias === undefined || command === undefined || settle === undefined) {
+    return undefined;
+  }
+  return {
+    sshAlias,
+    command,
+    ...(settle.value !== undefined ? { settleSeconds: settle.value } : {}),
+  };
+}
+
 /** The largest gate slot count `runner.gateSlot.slots` accepts. */
 const MAX_GATE_SLOTS = 4096;
 
@@ -1549,7 +1670,9 @@ function parseHostRunner(
   let agyMode: 'edit-only' | 'full' | undefined;
   let agyAcknowledgement:
     { textVersion: string; acceptedAt: string } | undefined;
+  let guard: AgyGuardSection | undefined;
   if (kind === 'agy') {
+    guard = parseAgyGuard(runner, runnerPath, errors);
     agyMode = readRequiredEnum(
       runner,
       'agyMode',
@@ -1604,6 +1727,7 @@ function parseHostRunner(
       ...common,
       agyMode,
       ...(agyAcknowledgement !== undefined ? { agyAcknowledgement } : {}),
+      ...(guard !== undefined ? { guard } : {}),
     };
   }
   return {
@@ -3219,9 +3343,24 @@ function parseConductorPolicy(
     CONDUCTOR_MINUTE_BOUNDS.phantomRunGraceMinutes,
     errors,
   );
+  const reviewSeatUnavailableWindowMinutes = readConductorMinutes(
+    value,
+    'reviewSeatUnavailableWindowMinutes',
+    'policy.conductor',
+    CONDUCTOR_MINUTE_BOUNDS.reviewSeatUnavailableWindowMinutes,
+    errors,
+  );
   const premergeMode = readConductorPremergeMode(value, errors);
   const escalationSeat = readConductorEscalationSeat(value, errors);
+  const ciFixRounds = readConductorMinutes(
+    value,
+    'ciFixRounds',
+    'policy.conductor',
+    CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
+    errors,
+  );
   const reaper = parseConductorReaper(value, errors);
+  const workOrders = parseConductorWorkOrders(value, errors);
   if (errors.length !== before || enabled === undefined) {
     return undefined;
   }
@@ -3229,10 +3368,33 @@ function parseConductorPolicy(
     enabled,
     ...(stopGraceMinutes !== undefined ? { stopGraceMinutes } : {}),
     ...(phantomRunGraceMinutes !== undefined ? { phantomRunGraceMinutes } : {}),
+    ...(reviewSeatUnavailableWindowMinutes !== undefined ? { reviewSeatUnavailableWindowMinutes } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
     ...(escalationSeat !== undefined ? { escalationSeat } : {}),
+    ...(ciFixRounds !== undefined ? { ciFixRounds } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
+    ...(workOrders !== undefined ? { workOrders } : {}),
   };
+}
+
+function parseConductorWorkOrders(conductor: JsonObject, errors: string[]): ConductorWorkOrdersPolicy | undefined {
+  if (!Object.hasOwn(conductor, 'workOrders')) {
+    return undefined;
+  }
+  const value = conductor.workOrders;
+  if (!isJsonObject(value)) {
+    errors.push('policy.conductor.workOrders: must be an object');
+    return undefined;
+  }
+  collectUnknownKeys(value, CONDUCTOR_WORK_ORDERS_KEYS, 'policy.conductor.workOrders', errors);
+  const approvedTtlMinutes = readConductorMinutes(
+    value,
+    'approvedTtlMinutes',
+    'policy.conductor.workOrders',
+    CONDUCTOR_MINUTE_BOUNDS.approvedTtlMinutes,
+    errors,
+  );
+  return approvedTtlMinutes === undefined ? {} : { approvedTtlMinutes };
 }
 
 function readBoardMinutes(

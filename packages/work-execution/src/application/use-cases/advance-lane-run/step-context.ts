@@ -17,7 +17,8 @@ import { causingParkFindingsView } from '../../../domain/park-findings-view.js';
 import { preserveParkedWorktree } from './park-preserve.js';
 import { classifyPark } from '../../../domain/park-class.js';
 import { decideConductorReviewOutcome, } from '../../../domain/lane-run-decider.js';
-import { buildLaneRunStepKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
+import { buildLaneRunStepKey, laneRunParkLabelKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
+import { autoParkLabel, citationClearedAtLatestReviewHead, parkLabelOf } from '../../../domain/park-label.js';
 import { CI_UNREADABLE_COUNT_CAP, ciUnreadableCountOf, resolveLaneRunProvenance } from '../../../domain/lane-run-records.js';
 import { readBoundedDenseArray } from '../../../domain/plain-record-reads.js';
 import { canEnterLaneRunState, checkParkEscalation, workOrderReleaseFor } from '../../../domain/lane-run-transitions.js';
@@ -436,6 +437,38 @@ async function gateParkEvidence(
   }
 }
 
+/**
+ * CRI C8: the label the code knows for a park (stale-base, a no-op fix round, a citation-invalid review the
+ * re-review cleared), journalled right after the `parked` conduct entry. Every other park stays
+ * `unlabelled` until an operator sets one. Best effort: a refused or throwing write never fails the park.
+ */
+async function recordAutoParkLabel(
+  ctx: AdvanceStepContext,
+  request: AdvanceLaneRunRequest,
+  reason: LaneRunParkReason,
+): Promise<void> {
+  try {
+    const entries = await ctx.deps.runJournal.listForRun(request.runId);
+    // An operator label already on this park wins: the code never writes beside one.
+    if (parkLabelOf(entries, request.runId) !== 'unlabelled') {
+      return;
+    }
+    const label = autoParkLabel({ reason, citationCleared: citationClearedAtLatestReviewHead(entries, request.runId) });
+    if (label === null) {
+      return;
+    }
+    const built = laneRunParkLabelKey(request.runId, ctx.deps.newUlid());
+    if (!built.ok) {
+      return;
+    }
+    if ((await appendRunIntent(ctx, request, built.key, null)) === null) {
+      await appendRunResult(ctx, request, built.key, 'completed', 'park-labelled', label);
+    }
+  } catch {
+    // The label is advisory: the park stands without it.
+  }
+}
+
 export async function performPark(ctx: AdvanceStepContext,
   record: LaneRunRecord,
   reason: LaneRunParkReason,
@@ -491,6 +524,7 @@ export async function performPark(ctx: AdvanceStepContext,
   if (!appended.ok) {
     return refusedResult(appended);
   }
+  await recordAutoParkLabel(ctx, request, reason);
   // F198: preserve and NAME the worktree this run leaves behind, so work no
   // commit carries is discoverable instead of orphaned. Never resets, never
   // throws, and never fails the park.
