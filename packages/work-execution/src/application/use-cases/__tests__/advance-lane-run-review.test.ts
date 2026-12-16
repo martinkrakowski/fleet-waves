@@ -37,6 +37,7 @@ import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJ
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
+import { ResumeLaneRunUseCase } from '../ResumeLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import { sha256HexDigest } from '../../../infrastructure/adapters/AttemptArtifactAdapter.adapter.js';
 import type { EvidenceArchivePort } from '@fleet/evidence-and-acceptance';
@@ -499,26 +500,19 @@ type PerformDecisionFn = (
 ) => Promise<AdvanceLaneRunResult>;
 
 /** CB43: `advance` with the lease re-held at `nowIso`, for tests that walk the clock for hours. */
-async function advanceRenewed(harness: Harness, overrides: { readonly nowIso: string }) {
-  const until = new Date(Date.parse(overrides.nowIso) + 9 * 60_000).toISOString();
+/** CB43: hold the run's lease at `nowIso` (renew, else take it again) and return the fence now held. */
+async function holdLeaseAt(harness: Harness, nowIso: string): Promise<number> {
+  const until = new Date(Date.parse(nowIso) + 9 * 60_000).toISOString();
   const fence = (await harness.runRepo.get(RUN_ID))?.lease?.fence ?? 1;
-  const renewed = await harness.runRepo.renewLease(RUN_ID, {
-    holderId: HOLDER,
-    fence,
-    nowIso: overrides.nowIso,
-    leaseUntilIso: until,
-  });
+  const renewed = await harness.runRepo.renewLease(RUN_ID, { holderId: HOLDER, fence, nowIso, leaseUntilIso: until });
   if (renewed.outcome !== 'saved') {
-    // The lease lapsed during the walk: the same holder takes it again, which keeps fence 1 only
-    // when the store reuses it for an expired same-holder lease.
-    await harness.runRepo.acquireLease(RUN_ID, {
-      holderId: HOLDER,
-      observedFence: fence,
-      leaseUntilIso: until,
-      nowIso: overrides.nowIso,
-    });
+    await harness.runRepo.acquireLease(RUN_ID, { holderId: HOLDER, observedFence: fence, leaseUntilIso: until, nowIso });
   }
-  const held = (await harness.runRepo.get(RUN_ID))?.lease?.fence ?? 1;
+  return (await harness.runRepo.get(RUN_ID))?.lease?.fence ?? 1;
+}
+
+async function advanceRenewed(harness: Harness, overrides: { readonly nowIso: string }) {
+  const held = await holdLeaseAt(harness, overrides.nowIso);
   return advance(harness, { ...overrides, lease: { holderId: HOLDER, fence: held } });
 }
 
@@ -2597,6 +2591,53 @@ describe('transport no-receipt budget exemption and unreachable bound (U3 / F189
     // Busy intents never turn into a verdict by count.
     const entries = await harness.runJournal.listForRun(RUN_ID);
     expect(laneRunReviewFact(entries, RUN_ID, 'brief-check', HEAD12_A)).toEqual({ verdict: 'none', seatIndex: null, retries: 0 });
+  });
+
+  it('CB43: busy until the window park, then a resume (review-retry generation) issues a new review: no stuck review-pending', async () => {
+    const harness = await makeHarness(runRecord(), [oneSeatAttempt()]);
+    await conduct(harness, 'brief-check', NOW);
+    let busy = true;
+    harness.setReviewAnswer(async (request) =>
+      busy
+        ? { outcome: 'no-receipt', reason: 'review-unavailable', detail: 'seat-busy' }
+        : { outcome: 'receipt', receipt: receiptFor(request, 'passed') },
+    );
+    const driven = await driveBusyUntilParked(harness);
+    expect(driven.last).toMatchObject({ outcome: 'parked', reason: 'review-seat-unavailable' });
+    const parkedAt = driven.times[driven.times.length - 1]!;
+    // Every one of the ten original keys is spent, so only the wider review key space lets the resume review.
+    const spent = (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.kind === 'intent').length;
+    expect(spent).toBeGreaterThanOrEqual(10);
+    // The automatic resume: the park is lifted, the retry state is cleared, a review-retry boundary is journalled.
+    const resumeUseCase = new ResumeLaneRunUseCase({ runRepo: harness.runRepo, runJournal: harness.runJournal, newUlid: harness.deps.newUlid });
+    const resumeAt = new Date(Date.parse(parkedAt) + 60_000).toISOString();
+    const requested = await resumeUseCase.requestResume({ runId: RUN_ID, via: 'web', entryId: harness.deps.newUlid(), nowIso: resumeAt });
+    expect(requested.outcome).toBe('resume-recorded');
+    const heldFence = await holdLeaseAt(harness, resumeAt);
+    expect(
+      (await resumeUseCase.applyPendingResume({ runId: RUN_ID, lease: { holderId: HOLDER, fence: heldFence }, nowIso: resumeAt })).outcome,
+    ).toBe('resumed');
+    busy = false;
+    const after = await advanceRenewed(harness, { nowIso: new Date(Date.parse(resumeAt) + 60_000).toISOString() });
+    expect(after).toMatchObject({ outcome: 'acted', step: 'brief-check', reasonCode: 'review-passed' });
+  });
+
+  it('CB43: with every review key spent the run parks review-seat-unavailable; it never waits review-pending with no timer', async () => {
+    const harness = await makeHarness(runRecord(), [oneSeatAttempt()]);
+    await conduct(harness, 'brief-check', NOW);
+    let spentIds = 0;
+    const mintSpent = (): string => '01JC0000000000000000000' + String((spentIds += 1)).padStart(3, '0');
+    for (let retry = 0; retry <= 99; retry += 1) {
+      const key = reviewKey('brief-check', 0, HEAD12_A, retry === 0 ? null : retry);
+      expect((await harness.runJournal.append(laneRunIntentEntry(mintSpent(), RUN_ID, key, null, NOW))).outcome).toBe('appended');
+      const done = await harness.runJournal.append(laneRunResultEntry(mintSpent(), RUN_ID, key, 'completed', 'seat-busy', NOW, 'transport'));
+      expect(JSON.stringify([retry, done])).toContain('appended');
+    }
+    expect(await advanceRenewed(harness, { nowIso: LATER })).toEqual({
+      outcome: 'parked',
+      reason: 'review-seat-unavailable',
+      qualifier: null,
+    });
   });
 
   it('CB43: the review recovers inside the window: the next review passes, the retry state clears, nothing parks', async () => {

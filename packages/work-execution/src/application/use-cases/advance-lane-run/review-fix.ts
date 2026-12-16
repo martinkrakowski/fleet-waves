@@ -30,7 +30,7 @@ import {
   laneRunReviewSeatAvailability,
   laneRunReviewSeatUsage,
 } from '../../../domain/lane-run-review-facts.js';
-import { buildLaneRunStepKey, head12Of, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
+import { buildLaneRunStepKey, head12Of, LANE_RUN_MAX_REVIEW_RETRY, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import type { ParsedLaneRunKey } from '../../../domain/lane-run-keys.js';
 import {
   decideConductorReviewOutcome,
@@ -740,14 +740,14 @@ async function reviewInputsOf(
 
 /**
  * RV4: the lowest free review retry key for a parsed review step — `null`
- * (no `/retry` segment) first, then `/retry1`..`/retry9` — that has no
- * intent in `entries`. `null` when all ten keys are taken. Pure; never throws.
+ * (no `/retry` segment) first, then `/retry1`..`/retry99` — that has no
+ * intent in `entries`. `null` when every key is taken (the caller parks, never waits). Pure; never throws.
  */
 function nextFreeReviewRetryKey(
   entries: readonly LaneRunJournalEntryRecord[],
   parsed: Extract<ParsedLaneRunKey, { readonly kind: 'step' }>,
 ): string | null {
-  const retries: Array<number | null> = [null, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+  const retries: Array<number | null> = [null, ...Array.from({ length: LANE_RUN_MAX_REVIEW_RETRY }, (_, index) => index + 1)];
   for (const retry of retries) {
     const built = buildLaneRunStepKey({
       runId: parsed.runId,
@@ -828,8 +828,8 @@ export async function performReview(
   // facts-inconsistent and writes nothing. If the decider's base key already
   // has an intent this generation must skip (a seat-busy or superseded review,
   // or one predating the latest review-retry resume), open the lowest free
-  // retry key; when all ten keys are taken, wait `review-pending` and write
-  // nothing — never park.
+  // retry key; when every key is taken, park `review-seat-unavailable` (CB43;
+  // a wait with no timer would never end).
   let key = decision.key;
   try {
     const entries = await ctx.deps.runJournal.listForRun(record.runId);
@@ -849,7 +849,9 @@ export async function performReview(
       }
       const next = nextFreeReviewRetryKey(entries, parsed);
       if (next === null) {
-        return { outcome: 'waiting', reason: 'review-pending' };
+        // CB43: every review key of this step and head is spent. Waiting would never end, so the
+        // run parks with the reviewer-unavailable reason; a resume then has a plain, visible cause.
+        return performPark(ctx, record, 'review-seat-unavailable', null, gathered.facts.state, request);
       }
       key = next;
     }
