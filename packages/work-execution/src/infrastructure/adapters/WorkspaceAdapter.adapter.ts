@@ -3151,7 +3151,9 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'unknown', reason: 'post-removal list unreadable' };
     }
     if (postListRun.exitCode !== 0) {
-      return { outcome: 'refused', reason: 'git-refused' };
+      // The removal command has already run: a non-zero post-check is an
+      // unreadable check, unknown — never refused.
+      return { outcome: 'unknown', reason: 'post-removal list unreadable' };
     }
     const postEntries = parseWorktreeList(postListRun.stdout);
     if (postEntries === null) {
@@ -3384,17 +3386,11 @@ export class WorkspaceAdapter implements WorkspacePort {
     }
     if (found.kind === 'not-listed') {
       // Not listed: gone is `already-removed`; a present path that git
-      // does not list as a worktree of this clone is never touched. An
-      // inconclusive probe (an unreadable parent, a dangling symlink) is
-      // unknown — never already-removed.
-      const probe = await this.probePathExists(worktreePath, executor);
-      if (probe === 'absent') {
-        return { outcome: 'already-removed' };
-      }
-      if (probe === 'unknown') {
-        return { outcome: 'unknown' };
-      }
-      return { outcome: 'refused', reason: 'not-a-worktree' };
+      // does not list as a worktree of this clone is never touched.
+      const exists = await this.pathExists(worktreePath, worktreePath, executor);
+      return exists
+        ? { outcome: 'refused', reason: 'not-a-worktree' }
+        : { outcome: 'already-removed' };
     }
 
     // 4. The branch is the record of the run (D17): a detached entry, or
