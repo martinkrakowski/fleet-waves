@@ -64,6 +64,7 @@ import { planCommand, planHelpOnly, type PlanCliOptions } from './plan.js';
 import { stateCommand, stateDoctorLine, type StateCliOptions } from './state.js';
 import { conductorCommand, installationTrustState, type ConductorCliOptions } from './conductor.js';
 import { hostdCommand, hostdHelpRequested, HOSTD_HELP } from './hostd.js';
+import { runnersCommand, runnersHelpRequested, RUNNERS_HELP, type RunnersCliOptions } from './runners.js';
 import { sentinelCommand, sentinelHelpRequested, SENTINEL_HELP, type SentinelCliOptions } from './sentinel.js';
 import { daemonCommand, daemonHelpRequested, DAEMON_HELP, type DaemonCliOptions } from './daemon.js';
 import { telemetryCommand, type TelemetryCliOptions } from './telemetry.js';
@@ -1112,6 +1113,11 @@ it reports what the stored plan would do and mutates nothing; --apply
 --grant <id> applies one wave, with --save-inputs and --adopt-inputs as JSON
 arrays of per-lane facts and --now / --deadline as ISO instants.
 
+The runners group lists the runners of the operator's runner registry with the age of
+their last pull, read from GET /v1/runners (read-only): runners list [--json]. It is
+unknown, and exits 1, when any registered runner has no heartbeat age. Run
+'fleet-v2 runners --help'.
+
 The tui group opens the shared terminal shell: Runs is read in-process from the local state stores; Questions and Permissions read and, after an explicit confirmation, answer two-way questions and give permission verdicts over /v1 when FLEET_API_URL is set. Run 'fleet-v2 tui --help'.
 
 The lane group runs the lane diff check over one worktree (read-only, findings
@@ -1133,6 +1139,7 @@ Commands:
   conductor status|halt|stop|resume|start|run
   daemon tick|status|pause|resume
   sentinel invariants [--json] [--doctor]
+  runners list [--json]
   hostd render-config --host <name>
   telemetry export|status
   orchestrator attach|status|pending
@@ -1236,6 +1243,7 @@ export async function runCli(
   ownerItemsOptions?: OwnerItemsCliOptions,
   orchestratorOptions?: OrchestratorCliOptions,
   sentinelOptions?: SentinelCliOptions,
+  runnersOptions?: RunnersCliOptions,
 ): Promise<number> {
   try {
     const { stateDir, restArgv } = extractStateDirOption(
@@ -1334,6 +1342,14 @@ export async function runCli(
         ...sentinelOptions,
         stateDir: sentinelOptions?.stateDir ?? stateDir,
       });
+    }
+    // The runners group reads the runner registry file and `GET /v1/runners`; it never composes the runtime or loads the installation.
+    if (group === 'runners') {
+      if (runnersHelpRequested(restArgv.slice(1))) {
+        io.stdout(`${RUNNERS_HELP}\n`);
+        return 0;
+      }
+      return await runnersCommand(restArgv.slice(1), io, runnersOptions ?? {});
     }
     // The daemon group answers help before anything is loaded, and resolves its
     // own runtime so an invalid installation file never reaches the generic

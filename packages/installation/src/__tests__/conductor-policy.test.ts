@@ -722,3 +722,28 @@ describe('policy.conductor.phantomRunGraceMinutes (PF2)', () => {
     expect(resolveConductorPolicy({ conductor: { enabled: true, phantomRunGraceMinutes: 0 } } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
   });
 });
+
+describe('policy.conductor.workOrders.approvedTtlMinutes (C2)', () => {
+  const withTtl = (ttl: number) => ({ policy: { conductor: { enabled: true, workOrders: { approvedTtlMinutes: ttl } } } });
+
+  it('defaults to 120 and resolves a configured value', () => {
+    expect(resolveConductorPolicy(undefined).workOrders.approvedTtlMinutes).toBe(120);
+    expect(resolveConductorPolicy({ conductor: { enabled: true } }).workOrders.approvedTtlMinutes).toBe(120);
+    expect(resolveConductorPolicy(withTtl(45).policy).workOrders.approvedTtlMinutes).toBe(45);
+    expect(resolveConductorPolicy(withTtl(0).policy).workOrders.approvedTtlMinutes).toBe(120);
+  });
+
+  it('keeps the revision of an installation that does not set it, and changes it when set', () => {
+    const base = resolveConductorPolicy({ conductor: { enabled: true } });
+    expect(canonicalConductorJson(base)).not.toContain('workOrders');
+    expect(conductorRevision(resolveConductorPolicy(withTtl(45).policy))).not.toBe(conductorRevision(base));
+  });
+
+  it('parses a valid value and rejects an out-of-range one and an unknown key', () => {
+    const parse = (conductor: unknown) =>
+      parseInstallation({ ...validV2, policy: { conductor } } as unknown as Record<string, unknown>);
+    expect(JSON.stringify(parse({ enabled: true, workOrders: { approvedTtlMinutes: 60 } }))).not.toContain('approvedTtlMinutes: must');
+    expect(JSON.stringify(parse({ enabled: true, workOrders: { approvedTtlMinutes: 1 } }))).toContain('policy.conductor.workOrders.approvedTtlMinutes');
+    expect(JSON.stringify(parse({ enabled: true, workOrders: { bogus: 1 } }))).toContain('policy.conductor.workOrders');
+  });
+});

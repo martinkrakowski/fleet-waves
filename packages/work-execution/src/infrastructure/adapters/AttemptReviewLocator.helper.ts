@@ -46,6 +46,13 @@ export interface AttemptReviewLocation {
   readHead(): Promise<string | null>;
   readStatus(): Promise<string | null>;
   readDiff(fromSha: string, toSha: string): Promise<string | null>;
+  /**
+   * CRI C6: true only when `baseCommit` is an ancestor of `headSha` and no merge commit lies between
+   * them, so a head rebased or merged onto newer main never passes; null when it cannot be read.
+   */
+  verifyBase(baseCommit: string, headSha: string): Promise<boolean | null>;
+  /** CRI C6: a fresh read of the run's recorded base sha; never derives or adopts another base. Null when unreadable. */
+  reprepare(): Promise<string | null>;
 }
 
 export interface AttemptReviewLocatorOptions {
@@ -82,14 +89,18 @@ export class AttemptReviewLocator {
     const executor = resolved.executor;
     const worktreePath = attempt.worktreePath;
     const timeoutMs = this.options.gitTimeoutMs ?? GIT_TIMEOUT_MS_DEFAULT;
+    const baseCommit = attempt.baseCommit;
     return {
       worktreePath,
-      baseCommit: attempt.baseCommit,
+      baseCommit,
       route: this.routeFor(attempt.runner ?? null),
       readHead: () => this.readHead(executor, worktreePath, timeoutMs),
       readStatus: () => this.readStatus(executor, worktreePath, timeoutMs),
       readDiff: (fromSha: string, toSha: string) =>
         this.readDiff(executor, worktreePath, timeoutMs, fromSha, toSha),
+      verifyBase: (baseCommit: string, headSha: string) =>
+        this.verifyBase(executor, worktreePath, timeoutMs, baseCommit, headSha),
+      reprepare: () => this.reprepare(attemptId),
     };
   }
 
@@ -187,6 +198,58 @@ export class AttemptReviewLocator {
     return this.runGit(executor, worktreePath, timeoutMs, ['status', '--porcelain=v1']);
   }
 
+  /**
+   * Exit 0 of `merge-base --is-ancestor` is a workspace built on the recorded base, exit 1 a stale or
+   * foreign base. A merge commit between base and head means newer main was merged in: not the lane's
+   * own change, so it reads as a mismatch too.
+   */
+  private async verifyBase(
+    executor: CommandExecutorPort,
+    worktreePath: string,
+    timeoutMs: number,
+    baseCommit: string,
+    headSha: string,
+  ): Promise<boolean | null> {
+    if (!DIFF_SHA_PATTERN.test(baseCommit) || !DIFF_SHA_PATTERN.test(headSha)) {
+      return false;
+    }
+    try {
+      const ancestor = await executor.run(
+        ['git', '-C', worktreePath, ...REVIEW_GIT_HARDENING, 'merge-base', '--is-ancestor', baseCommit, headSha],
+        { timeoutMs, maxBufferBytes: MAX_BUFFER_BYTES },
+      );
+      if (ancestor.error !== undefined) {
+        return null;
+      }
+      if (ancestor.exitCode !== 0) {
+        return ancestor.exitCode === 1 ? false : null;
+      }
+      const merges = await this.runGit(executor, worktreePath, timeoutMs, [
+        'rev-list', '--merges', '--count', `${baseCommit}..${headSha}`,
+      ]);
+      if (merges === null) {
+        return null;
+      }
+      return merges.trim() === '0';
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * A fresh read of the run's recorded base each call, never a cached value. It re-prepares the
+   * workspace to the RECORDED base only and never derives or adopts another one: a head that is not a
+   * clean descendant of the recorded base stays a `review-base-mismatch`.
+   */
+  private async reprepare(attemptId: string): Promise<string | null> {
+    try {
+      const fresh = await this.options.findAttempt(attemptId);
+      return fresh === null ? null : fresh.baseCommit;
+    } catch {
+      return null;
+    }
+  }
+
   private async readDiff(
     executor: CommandExecutorPort,
     worktreePath: string,
@@ -204,8 +267,7 @@ export class AttemptReviewLocator {
       '--no-color',
       '--no-ext-diff',
       '--no-textconv',
-      fromSha,
-      toSha,
+      `${fromSha}...${toSha}`,
       '--',
     ]);
   }
