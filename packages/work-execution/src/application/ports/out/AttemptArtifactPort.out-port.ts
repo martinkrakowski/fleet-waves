@@ -148,6 +148,17 @@ export interface AttemptArtifactPort {
     recordedHost?: AttemptRunnerRecord | null,
   ): Promise<readonly string[] | null>;
 
+  /**
+   * The exact tracked file paths of the repository at `headCommit` (git's own
+   * spelling), read locally or remotely. Returns null when they cannot be
+   * read; callers then treat every finding path as in scope (fail closed).
+   */
+  readTrackedPaths?(
+    worktreePath: string,
+    headCommit: string,
+    recordedHost?: AttemptRunnerRecord | null,
+  ): Promise<readonly string[] | null>;
+
   /** Write the attempt's artifact manifest atomically and read it back (C1). */
   sealArtifactManifest?(request: SealArtifactManifestRequest): Promise<SealArtifactManifestResult>;
 
