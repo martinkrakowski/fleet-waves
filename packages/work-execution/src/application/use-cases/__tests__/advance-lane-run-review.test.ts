@@ -14,6 +14,7 @@ import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
+import { parkLabelOf } from '../../../domain/park-label.js';
 import {
   laneRunReviewFact,
   laneRunReviewSeatAvailability,
@@ -4665,5 +4666,56 @@ describe('CRI C7: a blocking finding with an unresolvable citation gets one re-r
     answerWith(harness, [REAL, { ...FABRICATED_FILE, severity: 'minor' }]);
     expect(await advance(harness)).toMatchObject({ reasonCode: 'review-failed' });
     expect(harness.reviewRequests.filter((request) => request.kind === 'code-review')).toHaveLength(1);
+  });
+});
+
+describe('CRI C8: parks record a label the code knows', () => {
+  async function roundTwoReviewHarness(): Promise<Harness> {
+    const fixOne: AttemptRecord = { ...collectedAttempt('b'.repeat(40)), id: 'attempt-example-2', kind: 'fix', fixNumber: 1, priorAttemptId: 'attempt-example-1' };
+    const fixTwo: AttemptRecord = { ...collectedAttempt('c'.repeat(40)), id: 'attempt-example-3', kind: 'fix', fixNumber: 2, priorAttemptId: 'attempt-example-2' };
+    const harness = await makeHarness(
+      runRecord({ round: 2, attemptIds: ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'] }),
+      [{ ...collectedAttempt(COMMIT_A), baseCommit: 'd'.repeat(40) }, fixOne, fixTwo],
+    );
+    await conduct(harness, 'code-review', NOW);
+    return harness;
+  }
+  const labelOf = async (harness: Harness) => parkLabelOf(await harness.runJournal.listForRun(RUN_ID), RUN_ID);
+
+  it('a stale-base park is labelled stale-base', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await conduct(harness, 'brief-check', NOW);
+    harness.setReviewAnswer(async () => ({ outcome: 'no-receipt', reason: 'review-unavailable', detail: 'review-base-mismatch' }));
+    await advance(harness, { nowIso: '2026-10-27T10:01:01.000Z' });
+    expect(await advance(harness, { nowIso: '2026-10-27T10:01:02.000Z' })).toMatchObject({ outcome: 'parked', reason: 'stale-base' });
+    expect(await labelOf(harness)).toBe('stale-base');
+  });
+
+  it('a round-2 blocker whose citation re-review cleared the fabricated finding is labelled false-positive', async () => {
+    const harness = await roundTwoReviewHarness();
+    Object.assign(harness.deps, { artifactPort: { ...harness.deps.artifactPort, readFileLineCount: async () => 40 } });
+    const fake = { findingId: 'finding-fake', severity: 'blocker', summary: 'invented', filePath: 'src/nowhere.ts', line: 3 } as const;
+    const real = { findingId: 'finding-real', severity: 'major', summary: 'real', filePath: 'src/ex.ts', line: 4 } as const;
+    let call = 0;
+    harness.setReviewAnswer(async (request) => {
+      const findings = call === 0 ? [fake] : [real];
+      call += 1;
+      return { outcome: 'receipt', receipt: receiptFor(request, 'failed', findings) };
+    });
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'review-unknown', detail: 'citation-invalid' });
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'review-failed' });
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'blocker-after-round-2' });
+    expect(await labelOf(harness)).toBe('false-positive');
+  });
+
+  it('a round-2 blocker with a real finding and no citation re-review stays unlabelled', async () => {
+    const harness = await roundTwoReviewHarness();
+    harness.setReviewAnswer(async (request) => ({
+      outcome: 'receipt',
+      receipt: receiptFor(request, 'failed', [{ findingId: 'finding-real', severity: 'major', summary: 'real', filePath: 'src/ex.ts', line: 4 }]),
+    }));
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'review-failed' });
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'blocker-after-round-2' });
+    expect(await labelOf(harness)).toBe('unlabelled');
   });
 });

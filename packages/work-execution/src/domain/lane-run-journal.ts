@@ -448,7 +448,8 @@ function entryRunIdError(
       parsedKey.kind === 'stop' ||
       parsedKey.kind === 'resume' ||
       parsedKey.kind === 'premerge' ||
-      parsedKey.kind === 'merge-enqueue'
+      parsedKey.kind === 'merge-enqueue' ||
+      parsedKey.kind === 'park-label'
     ) {
       if (runId !== parsedKey.runId) {
         return 'LaneRunJournal runId does not match its key';

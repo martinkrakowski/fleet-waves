@@ -27,6 +27,7 @@ import {
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   ListConductorPassesUseCase,
+  LabelLaneRunParkUseCase,
   ListLaneRunsUseCase,
   ListStalledRunsUseCase,
   StallAttentionAdapter,
@@ -522,6 +523,11 @@ export function composeConductor(input: ComposeConductorInput) {
       passTrace: conductorPassTraces,
     }),
     listConductorPasses: new ListConductorPassesUseCase({ passTrace: conductorPassTraces }),
+    labelLaneRunPark: new LabelLaneRunParkUseCase({
+      runRepo: laneRunRepository,
+      runJournal: laneRunJournal,
+      newUlid: conductorNewUlid,
+    }),
     resumeLaneRun: new ResumeLaneRunUseCase({
       runRepo: laneRunRepository,
       runJournal: laneRunJournal,

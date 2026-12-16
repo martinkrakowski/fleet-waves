@@ -30,6 +30,7 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor close-work-order --work-order-id <id> --pr <n> --merge-sha <sha> [--bind-external] --yes
        fleet-v2 conductor drain-check
        fleet-v2 conductor halt --lift --if-changed-at <iso>
+       fleet-v2 conductor park label <runId> <true-blocker|false-positive|stale-base|no-op|valid-unfixed>
        fleet-v2 conductor pass-health [--max-age-minutes <n>]
        fleet-v2 conductor release-due [--checkout <abs>] [--min-interval-minutes <n>]
 
@@ -52,6 +53,13 @@ conductor halt --lift --if-changed-at lifts the halt only while the record still
 carries that stamp (the changedAtIso a halt that changed the record reported);
 it prints halt-not-ours and exits 1 otherwise, exits 0 when the halt is
 lifted or already clear, and 2 on a usage error.
+
+conductor park label records the label of a parked run's current park by a
+journal append; the run record is not written and no run lease is taken. The
+code sets stale-base, no-op and false-positive itself; every other park reads
+unlabelled until labelled here. conductor status --live shows it as parkLabel. It
+prints one JSON document, exits 0 when labelled, 1 when refused (run not parked,
+or not found) and 2 on a usage error.
 
 conductor pass-health is read-only: it reads the recorded pass outcomes and prints
 one JSON document, exits 0 when a pass inside the window (default 30 minutes)

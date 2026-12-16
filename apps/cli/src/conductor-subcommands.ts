@@ -10,6 +10,7 @@ import type { ConductorCliOptions } from './conductor.js';
 import { closeWorkOrderCommand } from './conductor-close-work-order.js';
 import { drainCheckCommand } from './conductor-drain-check.js';
 import { haltLiftIfCommand } from './conductor-halt-lift.js';
+import { parkLabelCommand } from './conductor-park-label.js';
 import { passHealthCommand } from './conductor-pass-health.js';
 import { releaseDueCommand } from './conductor-release-due.js';
 import type { CliIo } from './index.js';
@@ -70,6 +71,17 @@ it prints halt-not-ours and exits 1 otherwise, exits 0 when the halt is
 lifted or already clear, and 2 on a usage error.`,
     claims: (argv) => argv.includes('--if-changed-at'),
     run: (argv, io, runtime, options) => haltLiftIfCommand(argv, io, runtime, options),
+  },
+  {
+    name: 'park',
+    usage: ['fleet-v2 conductor park label <runId> <true-blocker|false-positive|stale-base|no-op|valid-unfixed>'],
+    help: `conductor park label records the label of a parked run's current park by a
+journal append; the run record is not written and no run lease is taken. The
+code sets stale-base, no-op and false-positive itself; every other park reads
+unlabelled until labelled here. conductor status --live shows it as parkLabel. It
+prints one JSON document, exits 0 when labelled, 1 when refused (run not parked,
+or not found) and 2 on a usage error.`,
+    run: (argv, io, runtime, options) => parkLabelCommand(argv, io, runtime, options),
   },
   {
     name: 'pass-health',

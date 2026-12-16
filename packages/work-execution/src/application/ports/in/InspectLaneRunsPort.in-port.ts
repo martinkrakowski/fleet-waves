@@ -8,6 +8,7 @@
 import type { LaneRunKeyStep, LaneRunTier } from '../../../domain/lane-run-records.js';
 import type { LaneRunParkRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunParkFindingView } from '../../../domain/park-findings-view.js';
+import type { ParkLabelView } from '../../../domain/park-label.js';
 import type { RunStopMode } from '../../../domain/lane-run-transitions.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import type { BaseBranchValue } from '../../../domain/base-branch.js';
@@ -86,6 +87,8 @@ export interface LaneRunStatusView {
    */
   readonly parkDetail?: string;
   readonly parkCount: number;
+  /** CRI C8: the label of the current park (`unlabelled` until the code or the operator sets one); present only while the run is parked. */
+  readonly parkLabel?: ParkLabelView;
   /** The strongest stop intent's mode (laneRunJournalStopFacts); null when none. */
   readonly stopMode: RunStopMode | null;
   readonly stopRequestedAtIso: string | null;

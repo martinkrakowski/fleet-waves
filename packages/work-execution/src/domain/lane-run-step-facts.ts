@@ -64,6 +64,7 @@ export const LANE_RUN_RESULT_REASON_CODES = [
   'base-refresh-needed', // BASE1b: the gate key closed without `gate-failed`; the run parks to refresh from main
   'base-refresh-conflict', // BASE1b: the refresh from main conflicted on resume
   'base-refreshed-from-main', // BASE1b: the refresh landed and the run returned to `ready`
+  'park-labelled', // CRI C8: a park label was recorded (the label is the detail)
 ] as const;
 export type LaneRunResultReasonCode = (typeof LANE_RUN_RESULT_REASON_CODES)[number];
 
