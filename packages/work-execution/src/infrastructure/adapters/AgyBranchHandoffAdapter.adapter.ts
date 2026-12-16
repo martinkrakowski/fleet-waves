@@ -1,0 +1,606 @@
+/**
+ * AgyBranchHandoffAdapter implements AgyBranchHandoffPort over three injected
+ * CommandExecutorPort instances: the source host (seed bundle), the agy host
+ * (container clone) and the relay host (bare relay repository). Bytes move as
+ * a git bundle, base64-encoded, so only text crosses the port. Every git argv
+ * is `hardenedGitArgv`; every other command is a fixed argv with no shell.
+ * The adapter is not called by any use case.
+ */
+
+import { randomBytes } from "node:crypto";
+import type {
+  AgyBranchHandoffPort,
+  AgyBranchHandoffRequest,
+  AgyFetchCommitResult,
+  AgyFetchRefusal,
+  AgyHandoffUnknown,
+  AgySeedCloneResult,
+  AgySeedRefusal,
+} from "../../application/ports/out/AgyBranchHandoffPort.out-port.js";
+import type {
+  CommandExecutorPort,
+  CommandRunResult,
+} from "../../application/ports/out/CommandExecutorPort.out-port.js";
+import { hardenedGitArgv } from "./LaneDiffCheckAdapter.adapter.js";
+
+/** Default cap of the seed bundle; a full-history seed of fleet-v2 is about 38 MiB. */
+export const DEFAULT_SEED_MAX_BUNDLE_BYTES = 40 * 1024 * 1024;
+/** Cap of the fetch-back bundle (`<parent>..<ref>`). */
+export const MAX_FETCH_BUNDLE_BYTES = 4 * 1024 * 1024;
+/** Capture limit of the one `base64` call; above the base64 text of the largest allowed seed. */
+export const BASE64_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
+export const SMALL_MAX_BUFFER_BYTES = 64 * 1024;
+export const HANDOFF_TIMEOUT_MS = 120_000;
+/** The base64 text is written in chunks of this many characters (a multiple of 4). */
+export const BASE64_CHUNK_CHARS = 1024 * 1024;
+/** Most commits one fetch-back may carry. */
+export const MAX_FETCH_COMMITS = 50;
+
+const LIST_MAX_BUFFER_BYTES = 1024 * 1024;
+const MAX_OWNED_PATHS = 256;
+const MAX_PATH_LENGTH = 512;
+
+/** The largest bundle whose base64 text (plus its newline) fits the capture limit. */
+const SEED_BUNDLE_BYTES_LIMIT = Math.floor((BASE64_MAX_BUFFER_BYTES - 1) / 4) * 3;
+
+const SHA_PATTERN = /^[0-9a-f]{40}$/;
+const TEMP_ID_PATTERN = /^[0-9a-f]{32}$/;
+const PATH_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/;
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+const DECIMAL_PATTERN = /^[0-9]+$/;
+const RAW_ENTRY_PATTERN = /^:([0-7]{6}) ([0-7]{6}) [0-9a-f]{40,64} [0-9a-f]{40,64} [A-Z]$/;
+const BRANCH_NAME_PATTERN = /^[A-Za-z0-9._/-]{1,200}$/;
+
+/** The decoder is a constant: paths reach it as argv, never inside the script. */
+const PYTHON_DECODE_SCRIPT =
+  "import base64, pathlib, sys; pathlib.Path(sys.argv[2]).write_bytes(base64.b64decode(pathlib.Path(sys.argv[1]).read_bytes(), validate=True))";
+
+const REGULAR_FILE_MODES: ReadonlySet<string> = new Set(["100644", "100755"]);
+const ABSENT_MODE = "000000";
+const FORBIDDEN_SEGMENTS: ReadonlySet<string> = new Set([".git", ".githooks", ".husky", ".lane"]);
+const FORBIDDEN_FILE_NAMES: ReadonlySet<string> = new Set([".gitattributes", ".gitmodules"]);
+
+export interface AgyBranchHandoffAdapterDeps {
+  /** Runs commands on the host holding the seed source repository. */
+  readonly source: CommandExecutorPort;
+  /** Runs commands on the agy host that holds the container clone. */
+  readonly agy: CommandExecutorPort;
+  /** Runs commands on the host holding the bare relay repository. */
+  readonly relay: CommandExecutorPort;
+  /** Absolute path the adapter never lets an agy path equal or sit under; the guard owns it. */
+  readonly guardRoot: string;
+  /** Cap of the seed bundle in bytes; defaults to `DEFAULT_SEED_MAX_BUNDLE_BYTES`. */
+  readonly seedMaxBundleBytes?: number;
+  /** Source of the 32-hex temp file id; defaults to 16 random bytes as hex. */
+  readonly tempId?: () => string;
+}
+
+type Refusal = AgySeedRefusal | AgyFetchRefusal;
+type UnknownOutcome = { readonly status: "unknown"; readonly reason: AgyHandoffUnknown };
+type RefusedOutcome = { readonly status: "refused"; readonly reason: Refusal };
+
+/** Control flow of one call: stops it with the result it must return. */
+class HandoffStop extends Error {
+  constructor(readonly outcome: UnknownOutcome | RefusedOutcome) {
+    super("agy branch handoff stopped");
+  }
+}
+
+function refuse(reason: Refusal): never {
+  throw new HandoffStop({ status: "refused", reason });
+}
+
+function unknown(reason: AgyHandoffUnknown): never {
+  throw new HandoffStop({ status: "unknown", reason });
+}
+
+/** The branch predicate of `ProjectProfile`, copied, plus the exact name `HEAD`. */
+function isValidBranchName(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value !== "HEAD" &&
+    BRANCH_NAME_PATTERN.test(value) &&
+    !value.startsWith("-") &&
+    !value.startsWith("/") &&
+    !value.endsWith("/") &&
+    !value.endsWith(".lock") &&
+    !value.includes("..") &&
+    !value.includes("//")
+  );
+}
+
+function isSafeAbsolutePath(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  if (value.length < 2 || value.length > MAX_PATH_LENGTH) return false;
+  if (!value.startsWith("/") || value.endsWith("/")) return false;
+  return value
+    .slice(1)
+    .split("/")
+    .every((segment) => segment !== "." && segment !== ".." && PATH_SEGMENT_PATTERN.test(segment));
+}
+
+function isWithin(path: string, root: string): boolean {
+  return path === root || path.startsWith(`${root}/`);
+}
+
+function hasControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/** A repository-relative owned entry: a file or directory, no `.`/`..`/empty segment. */
+function normalizeOwnedEntry(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length === 0 || value.length > MAX_PATH_LENGTH) return undefined;
+  if (hasControlCharacter(value) || value.startsWith("/")) return undefined;
+  const entry = value.endsWith("/") ? value.slice(0, -1) : value;
+  const segments = entry.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) return undefined;
+  return entry;
+}
+
+function decodeOwnedPaths(value: unknown): readonly string[] | undefined {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_OWNED_PATHS) return undefined;
+  const entries: string[] = [];
+  for (const raw of value as readonly unknown[]) {
+    const entry = normalizeOwnedEntry(raw);
+    if (entry === undefined) return undefined;
+    entries.push(entry);
+  }
+  return entries;
+}
+
+function isForbiddenPath(path: string): boolean {
+  const segments = path.toLowerCase().split("/");
+  const last = segments[segments.length - 1] ?? "";
+  return segments.some((segment) => FORBIDDEN_SEGMENTS.has(segment)) || FORBIDDEN_FILE_NAMES.has(last);
+}
+
+function isOwned(path: string, ownedPaths: readonly string[]): boolean {
+  // A diff path with `.`/`..`/empty segments can traverse out of an owned
+  // prefix (`docs/foo/../../outside.txt` starts with `docs/`), so it is never
+  // owned.
+  const segments = path.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) return false;
+  return ownedPaths.some((entry) => path === entry || path.startsWith(`${entry}/`));
+}
+
+function defaultTempId(): string {
+  return randomBytes(16).toString("hex");
+}
+
+function stripOneNewline(text: string): string {
+  return text.endsWith("\n") ? text.slice(0, -1) : text;
+}
+
+/** Whether a cleanup command ran and exited 0. */
+function ranClean(result: CommandRunResult): boolean {
+  return result.errorCode === undefined && result.signal === null && result.exitCode === 0;
+}
+
+/** What one call created and must remove, in creation order. */
+class CallState {
+  readonly temps: Array<{ readonly host: CommandExecutorPort; readonly path: string }> = [];
+  cloneInitPath: string | undefined;
+
+  track(host: CommandExecutorPort, path: string): void {
+    this.temps.push({ host, path });
+  }
+}
+
+export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
+  private readonly source: CommandExecutorPort;
+  private readonly agy: CommandExecutorPort;
+  private readonly relay: CommandExecutorPort;
+  private readonly guardRoot: string;
+  private readonly seedMaxBundleBytes: number;
+  private readonly tempId: () => string;
+
+  constructor(deps: AgyBranchHandoffAdapterDeps) {
+    if (!isSafeAbsolutePath(deps.guardRoot)) {
+      throw new RangeError("AgyBranchHandoffAdapter: guardRoot must be a safe absolute path");
+    }
+    const seedMax = deps.seedMaxBundleBytes ?? DEFAULT_SEED_MAX_BUNDLE_BYTES;
+    if (!Number.isInteger(seedMax) || seedMax < 1 || seedMax > SEED_BUNDLE_BYTES_LIMIT) {
+      throw new RangeError("AgyBranchHandoffAdapter: seedMaxBundleBytes is outside the supported range");
+    }
+    this.source = deps.source;
+    this.agy = deps.agy;
+    this.relay = deps.relay;
+    this.guardRoot = deps.guardRoot;
+    this.seedMaxBundleBytes = seedMax;
+    this.tempId = deps.tempId ?? defaultTempId;
+  }
+
+  async seedContainerClone(request: AgyBranchHandoffRequest): Promise<AgySeedCloneResult> {
+    const state = new CallState();
+    let outcome: AgySeedCloneResult;
+    try {
+      outcome = await this.seed(request, state);
+    } catch (error) {
+      outcome = this.outcomeOf(error) as AgySeedCloneResult;
+    }
+    return this.settle(outcome, state, outcome.status === "seeded", outcome.status !== "seeded");
+  }
+
+  async fetchCommitBack(request: AgyBranchHandoffRequest): Promise<AgyFetchCommitResult> {
+    const state = new CallState();
+    let outcome: AgyFetchCommitResult;
+    try {
+      outcome = await this.fetch(request, state);
+    } catch (error) {
+      outcome = this.outcomeOf(error) as AgyFetchCommitResult;
+    }
+    return this.settle(outcome, state, outcome.status === "fetched", false);
+  }
+
+  private outcomeOf(error: unknown): UnknownOutcome | RefusedOutcome {
+    if (error instanceof HandoffStop) return error.outcome;
+    return { status: "unknown", reason: "transport" };
+  }
+
+  /**
+   * Removes everything this call created. A temp file that cannot be removed
+   * turns a success into `unknown`/`transport`, because bundle bytes remain on
+   * a host; a failed or abandoned result already reports a problem. A clone
+   * this call initialised and did not complete is removed, and a failed
+   * removal is `unknown`/`transport` whatever the result was.
+   */
+  private async settle<T extends { readonly status: string }>(
+    outcome: T,
+    state: CallState,
+    isSuccess: boolean,
+    removeClone: boolean,
+  ): Promise<T | UnknownOutcome> {
+    let tempRemoved = true;
+    for (const temp of [...state.temps].reverse()) {
+      if (!(await this.remove(temp.host, ["rm", "-f", "--", temp.path]))) tempRemoved = false;
+    }
+    if (removeClone && state.cloneInitPath !== undefined) {
+      if (!(await this.remove(this.agy, ["rm", "-rf", "--", state.cloneInitPath]))) {
+        return { status: "unknown", reason: "transport" };
+      }
+    }
+    if (isSuccess && !tempRemoved) return { status: "unknown", reason: "transport" };
+    return outcome;
+  }
+
+  private async remove(host: CommandExecutorPort, argv: readonly string[]): Promise<boolean> {
+    try {
+      return ranClean(
+        await host.run(argv, { timeoutMs: HANDOFF_TIMEOUT_MS, maxBufferBytes: SMALL_MAX_BUFFER_BYTES }),
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /** Runs one command; any run that did not report its own exit code stops the call as unknown. */
+  private async exec(
+    host: CommandExecutorPort,
+    argv: readonly string[],
+    maxBufferBytes: number = SMALL_MAX_BUFFER_BYTES,
+    input?: string,
+  ): Promise<CommandRunResult> {
+    let result: CommandRunResult;
+    try {
+      result = await host.run(argv, {
+        timeoutMs: HANDOFF_TIMEOUT_MS,
+        maxBufferBytes,
+        ...(input === undefined ? {} : { input }),
+      });
+    } catch {
+      return unknown("transport");
+    }
+    if (result.errorCode !== undefined) return unknown(result.errorCode);
+    if (result.exitCode === null || result.signal !== null || typeof result.stdout !== "string") {
+      return unknown("transport");
+    }
+    return result;
+  }
+
+  private newTempId(): string {
+    let id: unknown;
+    try {
+      id = this.tempId();
+    } catch {
+      return unknown("transport");
+    }
+    if (typeof id !== "string" || !TEMP_ID_PATTERN.test(id)) return unknown("transport");
+    return id;
+  }
+
+  private async seed(request: AgyBranchHandoffRequest, state: CallState): Promise<AgySeedCloneResult> {
+    const { sourceRepoPath, sourceTempDir, agyClonePath, agyTempDir, branchName, expectedParentHead } = request;
+    if (!isValidBranchName(branchName)) return refuse("invalid-branch");
+    if (typeof expectedParentHead !== "string" || !SHA_PATTERN.test(expectedParentHead)) {
+      return refuse("invalid-parent");
+    }
+    if (
+      !isSafeAbsolutePath(sourceRepoPath) ||
+      !isSafeAbsolutePath(sourceTempDir) ||
+      sourceRepoPath === sourceTempDir ||
+      !this.isSafeAgyPaths(agyClonePath, agyTempDir)
+    ) {
+      return refuse("invalid-path");
+    }
+    const ref = `refs/heads/${branchName}`;
+    const id = this.newTempId();
+
+    const sourceHead = await this.exec(
+      this.source,
+      hardenedGitArgv(sourceRepoPath, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]),
+    );
+    if (sourceHead.exitCode === 1) return refuse("branch-not-at-parent");
+    if (sourceHead.exitCode !== 0) return unknown("transport");
+    if (sourceHead.stdout.trim() !== expectedParentHead) return refuse("branch-not-at-parent");
+
+    const present = await this.exec(this.agy, ["test", "-e", agyClonePath]);
+    if (present.exitCode !== 0 && present.exitCode !== 1) return unknown("transport");
+    if (present.exitCode === 0) {
+      const existing = await this.exec(
+        this.agy,
+        hardenedGitArgv(agyClonePath, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]),
+      );
+      if (existing.exitCode === 0 && existing.stdout.trim() === expectedParentHead) {
+        return { status: "already-seeded", head: expectedParentHead };
+      }
+      if (existing.exitCode === 0 || existing.exitCode === 1) return refuse("destination-differs");
+      return unknown("transport");
+    }
+
+    const base64 = await this.bundleToBase64(
+      this.source,
+      sourceRepoPath,
+      `${sourceTempDir}/fleet-agy-handoff-${id}.bundle`,
+      ref,
+      ref,
+      expectedParentHead,
+      this.seedMaxBundleBytes,
+      state,
+    );
+    const agyBundlePath = `${agyTempDir}/fleet-agy-handoff-${id}.bundle`;
+    await this.materialize(this.agy, `${agyTempDir}/fleet-agy-handoff-${id}.b64`, agyBundlePath, base64, state);
+
+    state.cloneInitPath = agyClonePath;
+    const init = await this.exec(this.agy, hardenedGitArgv(agyTempDir, ["init", "--quiet", agyClonePath]));
+    if (init.exitCode !== 0) return unknown("transport");
+    const fetched = await this.exec(
+      this.agy,
+      hardenedGitArgv(agyClonePath, ["fetch", "--quiet", agyBundlePath, `${ref}:${ref}`]),
+    );
+    if (fetched.exitCode !== 0) return refuse("bundle-rejected");
+    const checkout = await this.exec(
+      this.agy,
+      hardenedGitArgv(agyClonePath, ["checkout", "--quiet", branchName]),
+    );
+    if (checkout.exitCode !== 0) return unknown("transport");
+    const finalHead = await this.exec(
+      this.agy,
+      hardenedGitArgv(agyClonePath, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]),
+    );
+    if (finalHead.exitCode !== 0) return unknown("transport");
+    if (finalHead.stdout.trim() !== expectedParentHead) return refuse("bundle-rejected");
+    return { status: "seeded", head: expectedParentHead };
+  }
+
+  private async fetch(request: AgyBranchHandoffRequest, state: CallState): Promise<AgyFetchCommitResult> {
+    const { relayBarePath, relayTempDir, agyClonePath, agyTempDir, branchName, expectedParentHead } = request;
+    if (!isValidBranchName(branchName)) return refuse("invalid-branch");
+    if (typeof expectedParentHead !== "string" || !SHA_PATTERN.test(expectedParentHead)) {
+      return refuse("invalid-parent");
+    }
+    const ownedPaths = decodeOwnedPaths(request.ownedPaths);
+    if (
+      !isSafeAbsolutePath(relayBarePath) ||
+      !isSafeAbsolutePath(relayTempDir) ||
+      relayBarePath === relayTempDir ||
+      !this.isSafeAgyPaths(agyClonePath, agyTempDir) ||
+      ownedPaths === undefined
+    ) {
+      return refuse("invalid-path");
+    }
+    const ref = `refs/heads/${branchName}`;
+    const id = this.newTempId();
+    const parent = expectedParentHead;
+
+    const agyHead = await this.exec(
+      this.agy,
+      hardenedGitArgv(agyClonePath, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]),
+    );
+    if (agyHead.exitCode === 1) return refuse("missing-branch");
+    if (agyHead.exitCode !== 0) return unknown("transport");
+    const agyHeadSha = agyHead.stdout.trim();
+    if (agyHeadSha === parent) return { status: "nothing-to-fetch" };
+    if (!SHA_PATTERN.test(agyHeadSha)) return refuse("bundle-rejected");
+    const newHead = agyHeadSha;
+
+    const ancestor = await this.exec(
+      this.agy,
+      hardenedGitArgv(agyClonePath, ["merge-base", "--is-ancestor", parent, newHead]),
+    );
+    if (ancestor.exitCode === 1) return refuse("not-descendant");
+    if (ancestor.exitCode !== 0) return unknown("transport");
+
+    await this.requireRelayAt(relayBarePath, ref, parent);
+
+    const base64 = await this.bundleToBase64(
+      this.agy,
+      agyClonePath,
+      `${agyTempDir}/fleet-agy-handoff-${id}.bundle`,
+      `${parent}..${ref}`,
+      ref,
+      newHead,
+      MAX_FETCH_BUNDLE_BYTES,
+      state,
+    );
+    const relayBundlePath = `${relayTempDir}/fleet-agy-handoff-${id}.bundle`;
+    await this.materialize(this.relay, `${relayTempDir}/fleet-agy-handoff-${id}.b64`, relayBundlePath, base64, state);
+
+    const unbundle = await this.exec(this.relay, hardenedGitArgv(relayBarePath, ["bundle", "unbundle", relayBundlePath]));
+    if (unbundle.exitCode !== 0) return refuse("bundle-rejected");
+
+    await this.validateRelayCommits(relayBarePath, parent, newHead, ownedPaths);
+    await this.requireRelayAt(relayBarePath, ref, parent);
+
+    const update = await this.exec(
+      this.relay,
+      hardenedGitArgv(relayBarePath, ["update-ref", "--no-deref", ref, newHead, parent]),
+    );
+    if (update.exitCode !== 0) return refuse("update-rejected");
+    return { status: "fetched", newHead };
+  }
+
+  private isSafeAgyPaths(agyClonePath: unknown, agyTempDir: unknown): boolean {
+    return (
+      isSafeAbsolutePath(agyClonePath) &&
+      isSafeAbsolutePath(agyTempDir) &&
+      agyClonePath !== agyTempDir &&
+      !isWithin(agyTempDir, agyClonePath) &&
+      !isWithin(agyClonePath, this.guardRoot) &&
+      !isWithin(agyTempDir, this.guardRoot)
+    );
+  }
+
+  private async requireRelayAt(relayBarePath: string, ref: string, parent: string): Promise<void> {
+    const head = await this.exec(
+      this.relay,
+      hardenedGitArgv(relayBarePath, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]),
+    );
+    if (head.exitCode === 1) return refuse("branch-moved");
+    if (head.exitCode !== 0) return unknown("transport");
+    if (head.stdout.trim() !== parent) return refuse("branch-moved");
+  }
+
+  /** Cuts one bundle on `host`, checks its size and heads, and returns its base64 text. */
+  private async bundleToBase64(
+    host: CommandExecutorPort,
+    repoPath: string,
+    bundlePath: string,
+    revision: string,
+    ref: string,
+    expectedSha: string,
+    maxBundleBytes: number,
+    state: CallState,
+  ): Promise<string> {
+    state.track(host, bundlePath);
+    const create = await this.exec(host, hardenedGitArgv(repoPath, ["bundle", "create", bundlePath, revision]));
+    if (create.exitCode !== 0) return refuse("bundle-rejected");
+
+    const stat = await this.exec(host, ["stat", "-c", "%s", bundlePath]);
+    const sizeText = stripOneNewline(stat.stdout);
+    if (stat.exitCode !== 0 || !DECIMAL_PATTERN.test(sizeText)) return unknown("transport");
+    const size = Number(sizeText);
+    if (size === 0) return refuse("bundle-empty");
+    if (size > maxBundleBytes) return refuse("bundle-too-large");
+
+    const heads = await this.exec(host, hardenedGitArgv(repoPath, ["bundle", "list-heads", bundlePath, ref]));
+    if (heads.exitCode !== 0 || heads.stdout.trim() !== `${expectedSha} ${ref}`) return refuse("bundle-rejected");
+
+    const encoded = await this.exec(host, ["base64", "-w", "0", bundlePath], BASE64_MAX_BUFFER_BYTES);
+    if (encoded.exitCode !== 0) return unknown("transport");
+    const text = stripOneNewline(encoded.stdout);
+    if (!BASE64_PATTERN.test(text) || text.length % 4 !== 0) return unknown("transport");
+    const padding = text.endsWith("==") ? 2 : text.endsWith("=") ? 1 : 0;
+    const decodedBytes = (text.length / 4) * 3 - padding;
+    if (decodedBytes > maxBundleBytes) return refuse("bundle-too-large");
+    if (decodedBytes !== size) return unknown("transport");
+    return text;
+  }
+
+  /** Writes the base64 text in chunks on `host` and decodes it to `bundlePath`. */
+  private async materialize(
+    host: CommandExecutorPort,
+    b64Path: string,
+    bundlePath: string,
+    base64: string,
+    state: CallState,
+  ): Promise<void> {
+    state.track(host, b64Path);
+    for (let offset = 0; offset < base64.length; offset += BASE64_CHUNK_CHARS) {
+      const argv =
+        offset === 0
+          ? ["dd", `of=${b64Path}`, "status=none", "conv=fsync"]
+          : ["dd", `of=${b64Path}`, "status=none", "oflag=append", "conv=notrunc,fsync"];
+      const written = await this.exec(host, argv, SMALL_MAX_BUFFER_BYTES, base64.slice(offset, offset + BASE64_CHUNK_CHARS));
+      if (written.exitCode !== 0) return unknown("transport");
+    }
+    state.track(host, bundlePath);
+    const decoded = await this.exec(host, ["python3", "-c", PYTHON_DECODE_SCRIPT, b64Path, bundlePath]);
+    if (decoded.exitCode !== 0) return unknown("transport");
+  }
+
+  /** Checks the fetched-back commits inside the relay; refuses before the ref moves. */
+  private async validateRelayCommits(
+    relayBarePath: string,
+    parent: string,
+    newHead: string,
+    ownedPaths: readonly string[],
+  ): Promise<void> {
+    const range = `${parent}..${newHead}`;
+    const ancestor = await this.exec(
+      this.relay,
+      hardenedGitArgv(relayBarePath, ["merge-base", "--is-ancestor", parent, newHead]),
+    );
+    if (ancestor.exitCode === 1) return refuse("not-descendant");
+    if (ancestor.exitCode !== 0) return unknown("transport");
+
+    const counted = await this.exec(this.relay, hardenedGitArgv(relayBarePath, ["rev-list", "--count", range]));
+    const countText = stripOneNewline(counted.stdout);
+    if (counted.exitCode !== 0) return refuse("bundle-rejected");
+    if (!DECIMAL_PATTERN.test(countText)) return unknown("transport");
+    const count = Number(countText);
+    if (count === 0) return refuse("bundle-rejected");
+    if (count > MAX_FETCH_COMMITS) return refuse("too-many-commits");
+
+    const merges = await this.exec(
+      this.relay,
+      hardenedGitArgv(relayBarePath, ["rev-list", "--min-parents=2", range]),
+      LIST_MAX_BUFFER_BYTES,
+    );
+    if (merges.exitCode !== 0) return refuse("bundle-rejected");
+    if (merges.stdout.trim() !== "") return refuse("merge-commit");
+
+    const listed = await this.exec(
+      this.relay,
+      hardenedGitArgv(relayBarePath, ["rev-list", "--reverse", range]),
+      LIST_MAX_BUFFER_BYTES,
+    );
+    if (listed.exitCode !== 0) return refuse("bundle-rejected");
+    const commits = listed.stdout.split("\n").filter((line) => line !== "");
+    if (commits.length !== count || !commits.every((commit) => SHA_PATTERN.test(commit))) {
+      return unknown("transport");
+    }
+
+    for (const commit of commits) {
+      const diff = await this.exec(
+        this.relay,
+        hardenedGitArgv(relayBarePath, ["diff-tree", "-r", "--raw", "--no-renames", "-z", "--no-commit-id", commit]),
+        LIST_MAX_BUFFER_BYTES,
+      );
+      if (diff.exitCode !== 0) return refuse("bundle-rejected");
+      this.checkRawDiff(diff.stdout, ownedPaths);
+    }
+  }
+
+  /** Walks `diff-tree --raw -z` output: one `:mode mode sha sha status` token, then one path token. */
+  private checkRawDiff(raw: string, ownedPaths: readonly string[]): void {
+    const tokens = raw.split("\0");
+    if (tokens[tokens.length - 1] === "") tokens.pop();
+    if (tokens.length % 2 !== 0) return unknown("transport");
+    for (let index = 0; index < tokens.length; index += 2) {
+      const entry = RAW_ENTRY_PATTERN.exec(tokens[index] ?? "");
+      const path = tokens[index + 1];
+      if (entry === null || path === undefined || path === "") return unknown("transport");
+      if (isForbiddenPath(path)) return refuse("forbidden-path");
+      for (const mode of [entry[1], entry[2]]) {
+        if (mode !== undefined && mode !== ABSENT_MODE && !REGULAR_FILE_MODES.has(mode)) {
+          return refuse("forbidden-mode");
+        }
+      }
+      if (!isOwned(path, ownedPaths)) return refuse("outside-owned");
+    }
+  }
+}
