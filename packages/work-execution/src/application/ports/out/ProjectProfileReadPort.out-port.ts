@@ -9,7 +9,7 @@ export interface ProjectProfileView {
   readonly status: 'active' | 'retired';
   readonly repository: string;
   readonly clones: Readonly<
-    Record<string, { readonly path: string; readonly worktreeRoot: string }>
+    Record<string, { readonly path: string; readonly worktreeRoot: string; readonly barePath?: string }>
   >;
   readonly gateProcedures: readonly string[];
   readonly revision: number;
