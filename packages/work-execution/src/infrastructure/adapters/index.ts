@@ -150,6 +150,7 @@ export * from "./ReviewRequestAdapter.adapter.js";
 export * from "./run-journal-tail.js";
 export * from "./RunHealthLogAdapter.adapter.js";
 export * from "./RunnerForAttemptAdapter.adapter.js";
+export * from "./RunnerPreflightAdapter.adapter.js";
 export * from "./RunnerSelectorAdapter.adapter.js";
 export * from "./SandboxRunnerAdapter.adapter.js";
 export * from "./seat-store-bytes.js";
