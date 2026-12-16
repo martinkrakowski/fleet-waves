@@ -16,6 +16,7 @@ import {
   CHAIN_STEP_KEYS,
   CI_RUNNER_SLOT_KEYS,
   CONDUCTOR_KEYS,
+  CONDUCTOR_WORK_ORDERS_KEYS,
   CONDUCTOR_REAPER_ARCHIVE_KEYS,
   CONDUCTOR_REAPER_DISK_KEYS,
   CONDUCTOR_REAPER_KEYS,
@@ -69,6 +70,7 @@ import type {
   ConductorReaperExtraRoot,
   ConductorReaperDiskPolicy,
   ConductorReaperPolicy,
+  ConductorWorkOrdersPolicy,
   ConductorReaperWorktreePolicy,
   DaemonSection,
   DaemonShadowSection,
@@ -317,6 +319,7 @@ function serializeConductorPolicy(
 ): Record<string, unknown> {
   return serializeByKeys(conductor, CONDUCTOR_KEYS, {
     reaper: (reaper) => serializeConductorReaper(reaper as ConductorReaperPolicy),
+    workOrders: (workOrders) => serializeByKeys(workOrders as ConductorWorkOrdersPolicy, CONDUCTOR_WORK_ORDERS_KEYS),
   });
 }
 
