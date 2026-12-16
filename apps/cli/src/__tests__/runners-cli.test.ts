@@ -205,6 +205,17 @@ describe('runners list', () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
+  it('treats 127.0.0.256 as non-loopback when a bearer token is present', async () => {
+    const fetchImpl = fetchReturning(reply(ALL_HEARTBEATS));
+    const result = await run(
+      ['list', '--json'],
+      options({ fetchImpl, token: 'secret-token', env: { FLEET_API_URL: 'http://127.0.0.256:3000' } }),
+    );
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.out)).toMatchObject({ outcome: 'unknown', reason: 'api-url-invalid' });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it('reports unknown with reason unreachable when fetch fails or times out', async () => {
     const rejecting = vi.fn(async () => {
       throw new Error('connect ECONNREFUSED 10.1.2.3:3000 secret');

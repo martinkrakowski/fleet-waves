@@ -125,7 +125,8 @@ export function parseRunnerHeartbeatEnvelope(raw: unknown): RunnerHeartbeatResul
 function isLoopbackHost(hostname: string): boolean {
   const host = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
   if (host === 'localhost' || host === '::1') return true;
-  return /^127(?:\.\d{1,3}){3}$/.test(host);
+  const m = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  return m !== null && m.slice(1).every((octet) => Number(octet) <= 255);
 }
 
 export type ApiUrlCheck =
