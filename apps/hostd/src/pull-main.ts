@@ -58,10 +58,9 @@ interface ShadowSetup {
 
 /** Shadow mode is on only for the exact value `1`; a throwing getter or any unusable input leaves it off. */
 function readShadowSetup(options: PullAgentOptions, config: ConfigLoadResult): ShadowSetup | undefined {
-  const flag = 'FLEET_PULL_SHADOW';
   try {
     const env = options.env ?? process.env;
-    if (env[flag] !== '1') return undefined;
+    if (env['FLEET_PULL_SHADOW'] !== '1') return undefined;
     const declared = options.registeredRepositories;
     const gateCommands = config.ok ? config.config.gateCommands : undefined;
     const registeredRepositories =
