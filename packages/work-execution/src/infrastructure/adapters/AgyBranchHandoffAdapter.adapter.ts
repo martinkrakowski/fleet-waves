@@ -449,7 +449,8 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
       this.relay,
       hardenedGitArgv(relayBarePath, ["update-ref", "--no-deref", ref, newHead, parent]),
     );
-    if (update.exitCode !== 0) return refuse("update-rejected");
+    if (update.exitCode === 1) return refuse("update-rejected");
+    if (update.exitCode !== 0) return unknown("transport");
     return { status: "fetched", newHead };
   }
 

@@ -625,8 +625,11 @@ describe("AgyBranchHandoffAdapter", () => {
       expect(call.argv.some((element) => element.startsWith("+"))).toBe(false);
     }
 
-    const rejected = fetchHosts({ relay: { "update-ref": { exitCode: 128 } } });
+    const rejected = fetchHosts({ relay: { "update-ref": { exitCode: 1 } } });
     expect(await makeAdapter(rejected).fetchCommitBack(request)).toEqual({ status: "refused", reason: "update-rejected" });
+
+    const failedUpdate = fetchHosts({ relay: { "update-ref": { exitCode: 128 } } });
+    expect(await makeAdapter(failedUpdate).fetchCommitBack(request)).toEqual({ status: "unknown", reason: "transport" });
 
     const unknownUpdate = fetchHosts({ relay: { "update-ref": { exitCode: null, errorCode: "timeout" } } });
     expect(await makeAdapter(unknownUpdate).fetchCommitBack(request)).toEqual({ status: "unknown", reason: "timeout" });
