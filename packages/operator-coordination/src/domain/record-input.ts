@@ -29,6 +29,28 @@ export function describeRejectedValue(value: unknown): string {
  * Anything else — a non-object, a prototype outside Object.prototype/null, a
  * missing or extra or non-enumerable key, a symbol key — returns null.
  */
+/**
+ * How one own property read ended: either the key is refused (missing
+ * descriptor or non-enumerable) or it carries the copied value.
+ */
+type EnumerableRead = { readonly refused: true } | { readonly refused: false; readonly value: unknown };
+
+/**
+ * The one descriptor read `readPlainObject` and `readPlainObjectLoose` share:
+ * an own enumerable property yields its value (an accessor's `value` is
+ * `undefined`, so no getter ever runs); a missing descriptor or a
+ * non-enumerable key is a refusal. The readers differ in which keys they
+ * accept, not in how a value is read, so the reflective call site is here
+ * once. Cost: O(1) per key.
+ */
+function ownEnumerableValue(value: object, key: PropertyKey): EnumerableRead {
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+  if (descriptor === undefined || !descriptor.enumerable) {
+    return { refused: true };
+  }
+  return { refused: false, value: descriptor.value };
+}
+
 export function readPlainObject(value: unknown, keys: readonly string[]): Record<string, unknown> | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return null;
@@ -46,11 +68,11 @@ export function readPlainObject(value: unknown, keys: readonly string[]): Record
     if (typeof key !== 'string' || !keys.includes(key)) {
       return null;
     }
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (descriptor === undefined || !descriptor.enumerable) {
+    const read = ownEnumerableValue(value, key);
+    if (read.refused) {
       return null;
     }
-    out[key] = descriptor.value;
+    out[key] = read.value;
   }
   return out;
 }
@@ -80,11 +102,11 @@ export function readPlainObjectLoose(value: unknown): Record<string, unknown> | 
     if (typeof key !== 'string') {
       return null;
     }
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (descriptor === undefined || !descriptor.enumerable) {
+    const read = ownEnumerableValue(value, key);
+    if (read.refused) {
       return null;
     }
-    out[key] = descriptor.value;
+    out[key] = read.value;
   }
   return out;
 }
