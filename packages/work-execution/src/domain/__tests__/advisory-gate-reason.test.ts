@@ -171,6 +171,15 @@ describe('evaluateAdvisoryGateReason', () => {
       expect(result).toMatchObject({ ok: true, verdict: 'ok', flakyShas: [] });
     });
 
+    it('never echoes a secret-shaped sha in flakyShas or evidence', () => {
+      const token = `sk-${'Zq9xW8vR7tY6uI5oP4aS3dF2'}`;
+      const result = evaluate(input([], shaOutcomes([[token, 'pass', 3], [token, 'fail', 3]]), 0));
+      expect(result).toMatchObject({ ok: true, verdict: 'fail', requestedReGate: false });
+      expect(result.ok && result.flakyShas).toHaveLength(1);
+      expect(result.ok && result.flakyShas[0]).toMatchObject({ passCount: 3, failCount: 3 });
+      expect(JSON.stringify(result)).not.toContain(token);
+    });
+
     it('reports two distinct flaky shas and names both in the evidence', () => {
       const result = evaluate(
         input([], shaOutcomes([['sha-one', 'pass', 3], ['sha-one', 'fail', 3], ['sha-two', 'pass', 4], ['sha-two', 'fail', 4]]), 0),
@@ -298,7 +307,7 @@ describe('evaluateAdvisoryGateReason', () => {
           return [];
         },
       });
-      expect(evaluate(throwingGetter())).toEqual({ ok: false, reason: 'hostile-input' });
+      expect(evaluate(obj)).toEqual({ ok: false, reason: 'hostile-input' });
       expect(reads).toBe(0);
     });
   });

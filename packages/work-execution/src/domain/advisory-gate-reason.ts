@@ -208,10 +208,10 @@ function secretRuleName(text: string): string | null {
   return containsSecretShape(text) || containsSecretShape(squeezed) ? 'secret-shape' : null;
 }
 
-/** Redacts a secret-shaped code to a marker naming the rule, never the matched text. */
-function redactCode(code: string): string {
-  const rule = secretRuleName(code);
-  return rule === null ? code : `[withheld: secret-shaped (${rule})]`;
+/** Redacts a secret-shaped identifier (a code or a sha) to a marker naming the rule, never the matched text. */
+function redactIdentifier(identifier: string): string {
+  const rule = secretRuleName(identifier);
+  return rule === null ? identifier : `[withheld: secret-shaped (${rule})]`;
 }
 
 function boundEvidence(entries: readonly string[]): readonly string[] {
@@ -381,7 +381,7 @@ export function evaluateAdvisoryGateReason(input: unknown, isProxy: IsProxy): Ad
     }
     if (best !== null) {
       verdict = 'fail';
-      const code = redactCode(best.code);
+      const code = redactIdentifier(best.code);
       dominantReason = { code, count: best.count };
       evidence.push(`code:${code} count:${best.count}`);
     }
@@ -390,7 +390,7 @@ export function evaluateAdvisoryGateReason(input: unknown, isProxy: IsProxy): Ad
   const flakyShas: AdvisoryFlakySha[] = [];
   for (const [sha, counts] of outcomeCountsBySha) {
     if (counts.passCount >= ADV11_FLAKE_MIN_PASS_FAIL_PAIRS && counts.failCount >= ADV11_FLAKE_MIN_PASS_FAIL_PAIRS) {
-      flakyShas.push({ sha, passCount: counts.passCount, failCount: counts.failCount });
+      flakyShas.push({ sha: redactIdentifier(sha), passCount: counts.passCount, failCount: counts.failCount });
     }
   }
   if (flakyShas.length > 0) {
