@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ReviewFindingRecord } from '../../../domain/evidence-records.js';
 import type { RunIndependentReviewRequest } from '../../../application/ports/out/IndependentReviewPort.out-port.js';
 import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE } from '../../../domain/untrusted-input.js';
+import { LINE_CONTINUES_MARKER, LINE_CONTINUED_MARKER, MAX_REVIEW_LINE_CHARS } from '../../../domain/review-input.js';
 import { REVIEW_KINDS } from '../../../domain/evidence-records.js';
 import { MAX_REVIEW_REPLY_LENGTH, MAX_STRUCTURED_FINDINGS } from '../../../domain/review-answer-schema.js';
 import { MAX_JSON_SCAN_DEPTH } from '../../../domain/json-duplicate-keys.js';
@@ -36,6 +37,7 @@ import {
   PROMPT_TOO_LARGE_REASON,
   MAX_PARSED_FINDINGS,
   requireKindPromptPlan,
+  type OcmReviewTransportOptions,
   type OcmReviewTransportSpawn,
   type OcmReviewTransportSpawnResult,
   MAX_RAW_OUTPUT_LENGTH,
@@ -2134,6 +2136,110 @@ describe('OcmReviewTransport', () => {
       expect(prompts[1]).toContain('<<<UNTRUSTED nonce=0123456789abcdef label="diff">>>');
       expect(prompts[1]).toContain('+added line');
       expect(result.readOnlyVerified).toBe(true);
+    });
+
+    describe('CRI C6: recorded base and long lines', () => {
+      const okStdout =
+        '{"type":"step_start","part":{"type":"step-start"}}\n' +
+        '{"type":"tool","part":{"tool":"read"}}\n' +
+        '{"type":"text","part":{"text":"```json\\n{\\"verdict\\":\\"PASS\\",\\"findings\\":[]}\\n```\\n"}}\n' +
+        '{"type":"step_finish"}';
+
+      function build(overrides: Partial<OcmReviewTransportOptions>, prompts: string[]) {
+        return createOcmReviewTransport({
+          ocmRunBin: '/test/ocm-run',
+          remotePort: 4096,
+          agent: 'reviewer',
+          model: baseRequest.reviewerModel,
+          resolveReviewDir: async () => '/tmp/review-dir',
+          readHead: async () => baseRequest.candidateHeadSha,
+          spawn: async (_file, args) => {
+            prompts.push(args[args.length - 1]);
+            return { exitCode: 0, stdout: okStdout, stderr: '' };
+          },
+          baseCommit: 'base-sha-1',
+          readDiff: async () => 'diff --git a/f b/f\n+added line\n',
+          makeNonce: () => nonce,
+          ...overrides,
+        });
+      }
+
+      it('refuses a stale base after one re-prepare with the typed code, sends no review and yields no findings', async () => {
+        const prompts: string[] = [];
+        let verifies = 0;
+        let reprepares = 0;
+        let diffReads = 0;
+        const transport = build(
+          {
+            verifyBase: async () => {
+              verifies += 1;
+              return false;
+            },
+            reprepare: async () => {
+              reprepares += 1;
+              return 'base-sha-1';
+            },
+            readDiff: async () => {
+              diffReads += 1;
+              return 'diff --git a/f b/f\n+x\n';
+            },
+          },
+          prompts,
+        );
+        await expect(transport(kindRequest)).rejects.toMatchObject({
+          name: 'ReviewTransportError',
+          code: 'review-base-mismatch',
+        });
+        expect(verifies).toBe(2);
+        expect(reprepares).toBe(1);
+        expect(diffReads).toBe(0);
+        // Only the idle `--wait` spawn ran; the review itself never did.
+        expect(prompts).toHaveLength(1);
+      });
+
+      it('retries once after re-preparing and reviews against the re-read recorded base', async () => {
+        const prompts: string[] = [];
+        const diffBases: string[] = [];
+        const transport = build(
+          {
+            verifyBase: async (base) => base === 'base-sha-2',
+            reprepare: async () => 'base-sha-2',
+            readDiff: async (from) => {
+              diffBases.push(from);
+              return 'diff --git a/f b/f\n+x\n';
+            },
+          },
+          prompts,
+        );
+        const result = await transport(kindRequest);
+        expect(result.result).toBe('pass');
+        expect(diffBases).toEqual(['base-sha-2']);
+      });
+
+      it('passes a 3,436-char line whole, in ordered chunks with continuation markers', async () => {
+        const prompts: string[] = [];
+        const long = 'k'.repeat(3436);
+        const transport = build({ readDiff: async () => `diff --git a/m b/m\n+${long}\n` }, prompts);
+        await transport(kindRequest);
+        const prompt = prompts[1];
+        expect(prompt).toContain(LINE_CONTINUES_MARKER);
+        const lines = prompt.split('\n');
+        expect(lines.every((line) => line.length <= MAX_REVIEW_LINE_CHARS + LINE_CONTINUED_MARKER.length)).toBe(true);
+        const rebuilt = lines
+          .filter((line) => /^\+?(\[continued\] )?k+$/.test(line))
+          .map((line) => line.replace('[continued] ', '').replace(/^\+/, ''))
+          .join('');
+        expect(rebuilt).toBe(long);
+      });
+
+      it('leaves a normal diff unchanged', async () => {
+        const prompts: string[] = [];
+        const diff = 'diff --git a/f b/f\n+added line\n';
+        const transport = build({ readDiff: async () => diff }, prompts);
+        await transport(kindRequest);
+        expect(prompts[1]).toContain(diff);
+        expect(prompts[1]).not.toContain('[continue');
+      });
     });
 
     it('the kind prompt carries the diff wrapped untrusted and the new tools sentence', () => {
