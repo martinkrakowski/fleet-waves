@@ -137,3 +137,25 @@ describe('AttemptArtifactAdapter.readTrackedPaths', () => {
     expect(await new AttemptArtifactAdapter({ executor: failing.executor }).readTrackedPaths!(WORKTREE, HEAD)).toBeNull();
   });
 });
+
+describe('AttemptArtifactAdapter.readFileLineCount (CRI C7)', () => {
+  it('runs one hardened cat-file of head:path and counts lines, with or without a final newline', async () => {
+    const withNewline = fakeExecutor(() => ({ stdout: 'a\nb\nc\n' }));
+    expect(await new AttemptArtifactAdapter({ executor: withNewline.executor }).readFileLineCount!(WORKTREE, HEAD, 'src/a.ts')).toBe(3);
+    expect(withNewline.calls[0].argv).toEqual(['git', '-C', WORKTREE, ...HARDENING, 'cat-file', 'blob', `${HEAD}:src/a.ts`]);
+    const without = fakeExecutor(() => ({ stdout: 'a\nb' }));
+    expect(await new AttemptArtifactAdapter({ executor: without.executor }).readFileLineCount!(WORKTREE, HEAD, 'src/a.ts')).toBe(2);
+    const empty = fakeExecutor(() => ({ stdout: '' }));
+    expect(await new AttemptArtifactAdapter({ executor: empty.executor }).readFileLineCount!(WORKTREE, HEAD, 'src/a.ts')).toBe(0);
+  });
+
+  it('a non-hex head or a control character runs no command and a git failure is null', async () => {
+    const none = fakeExecutor(() => ({}));
+    const adapter = new AttemptArtifactAdapter({ executor: none.executor });
+    expect(await adapter.readFileLineCount!(WORKTREE, 'main', 'src/a.ts')).toBeNull();
+    expect(await adapter.readFileLineCount!(WORKTREE, HEAD, 'src/a\nb.ts')).toBeNull();
+    expect(none.calls).toHaveLength(0);
+    const failing = fakeExecutor(() => ({ exitCode: 128, stderr: 'bad object' }));
+    expect(await new AttemptArtifactAdapter({ executor: failing.executor }).readFileLineCount!(WORKTREE, HEAD, 'src/a.ts')).toBeNull();
+  });
+});
