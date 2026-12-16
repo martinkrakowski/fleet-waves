@@ -99,7 +99,7 @@ const LIMITS: PlainDataLimits = {
 
 const STAGE_TOKEN = /^[a-z][a-z0-9-]{0,31}$/;
 const REASON_TOKEN = /^[a-z][a-z0-9-]{0,63}$/;
-const POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+const POLLUTING_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 const INPUT_KEYS: readonly string[] = ['laneHours', 'conductedMerges', 'heads'];
 const HEAD_KEYS: readonly string[] = ['outcome', 'stage', 'reason'];
 const THRESHOLD_KEYS: readonly string[] = [
@@ -144,7 +144,7 @@ function isShare(value: unknown): value is number {
 }
 
 function hasPollutingKey(rec: Rec): boolean {
-  return Object.keys(rec).some((key) => POLLUTING_KEYS.includes(key));
+  return Object.keys(rec).some((key) => POLLUTING_KEYS.has(key));
 }
 
 function hasOnlyKeys(rec: Rec, allowed: readonly string[]): boolean {
@@ -183,30 +183,18 @@ function readThresholds(
     return null;
   }
   const resolved: { -readonly [K in keyof YieldCheckThresholds]: number } = { ...DEFAULT_YIELD_CHECK_THRESHOLDS };
-  const windowHours = own(rec, 'windowHours');
-  if (windowHours !== undefined) {
-    if (typeof windowHours !== 'number' || !Number.isFinite(windowHours) || windowHours <= 0) return null;
-    resolved.windowHours = windowHours;
-  }
-  const minLaneHours = own(rec, 'minLaneHours');
-  if (minLaneHours !== undefined) {
-    if (!isNonNegFinite(minLaneHours)) return null;
-    resolved.minLaneHours = minLaneHours;
-  }
-  const minHeads = own(rec, 'minHeads');
-  if (minHeads !== undefined) {
-    if (!isNonNegInt(minHeads) || minHeads < 1 || minHeads > LIMITS.maxArrayLength) return null;
-    resolved.minHeads = minHeads;
-  }
-  const minReviewFailRate = own(rec, 'minReviewFailRate');
-  if (minReviewFailRate !== undefined) {
-    if (!isShare(minReviewFailRate)) return null;
-    resolved.minReviewFailRate = minReviewFailRate;
-  }
-  const minDominantReasonShare = own(rec, 'minDominantReasonShare');
-  if (minDominantReasonShare !== undefined) {
-    if (!isShare(minDominantReasonShare)) return null;
-    resolved.minDominantReasonShare = minDominantReasonShare;
+  const validators: ReadonlyArray<readonly [keyof YieldCheckThresholds, (value: unknown) => boolean]> = [
+    ['windowHours', (v) => typeof v === 'number' && Number.isFinite(v) && v > 0],
+    ['minLaneHours', isNonNegFinite],
+    ['minHeads', (v) => isNonNegInt(v) && v >= 1 && v <= LIMITS.maxArrayLength],
+    ['minReviewFailRate', isShare],
+    ['minDominantReasonShare', isShare],
+  ];
+  for (const [key, valid] of validators) {
+    const value = own(rec, key);
+    if (value === undefined) continue;
+    if (!valid(value)) return null;
+    resolved[key] = value as number;
   }
   return resolved;
 }
@@ -270,12 +258,18 @@ function ok(): YieldCheckResult {
   return { verdict: 'ok', evidence: ['check=yield-check'], stageHistogram: null, suggestedAction: 'none' };
 }
 
+/** Code-unit order, locale independent. */
+function compareStrings(a: string, b: string): number {
+  if (a < b) return -1;
+  return a > b ? 1 : 0;
+}
+
 function failure(window: ReadWindow, failedHeads: number): YieldCheckResult {
   const counts = new Map<string, number>();
   for (const head of window.heads) {
     counts.set(head.stage, (counts.get(head.stage) ?? 0) + 1);
   }
-  const names = [...counts.keys()].sort();
+  const names = [...counts.keys()].sort(compareStrings);
   const histogram: Record<string, number> = {};
   for (const name of names) {
     // `defineProperty` keeps a stage token such as `constructor` an own data property.
@@ -288,7 +282,7 @@ function failure(window: ReadWindow, failedHeads: number): YieldCheckResult {
   }
   Object.freeze(histogram);
   const stageEvidence = [...names]
-    .sort((a, b) => (counts.get(b) ?? 0) - (counts.get(a) ?? 0) || (a < b ? -1 : a > b ? 1 : 0))
+    .sort((a, b) => (counts.get(b) ?? 0) - (counts.get(a) ?? 0) || compareStrings(a, b))
     .slice(0, INVARIANT_EVIDENCE_MAX_ITEMS - FIXED_EVIDENCE)
     .map((name) => `stage:${name}=${counts.get(name) ?? 0}`);
   const evidence = [
