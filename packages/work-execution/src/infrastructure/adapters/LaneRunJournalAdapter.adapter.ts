@@ -311,7 +311,12 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
 
   constructor(private readonly options?: LaneRunJournalAdapterOptions) {}
 
-  async append(entry: LaneRunJournalEntryRecord, fence?: FenceToken): Promise<LaneRunJournalAppendResult> {
+  async append(
+    entry: LaneRunJournalEntryRecord,
+    fence?: FenceToken,
+    options?: { readonly precondition?: (entries: readonly LaneRunJournalEntryRecord[]) => boolean },
+  ): Promise<LaneRunJournalAppendResult> {
+    const precondition = options?.precondition;
     assertStoreWritable(this.options?.readOnly === true, 'LaneRunJournalAdapter');
     if (fence !== undefined) {
       const target = this.statePath;
@@ -339,6 +344,9 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       // await between reading the held entries and pushing), so two appends
       // racing for one key, or two stops racing for one run, can never both
       // pass within one process.
+      if (precondition !== undefined && !precondition(this.inMemoryEntries)) {
+        return { outcome: 'refused', reason: 'precondition-failed', detail: null };
+      }
       const decision = prepareLaneRunJournalAppend(this.inMemoryEntries, entry);
       if (!decision.ok) {
         return { outcome: 'refused', reason: decision.reason, detail: decision.detail };
@@ -352,6 +360,9 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
     await this.warmReadCache(target);
     return withFileLock(lockPath, async () => {
       const view = await this.readMergedForWrite(target);
+      if (precondition !== undefined && !precondition(view.entries)) {
+        return { outcome: 'refused', reason: 'precondition-failed', detail: null };
+      }
       const decision = prepareLaneRunJournalAppend(view.entries, entry);
       if (!decision.ok) {
         return { outcome: 'refused', reason: decision.reason, detail: decision.detail };
