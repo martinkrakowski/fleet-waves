@@ -525,25 +525,12 @@ function summaryMatchesSecretShape(summary: string): boolean {
   return false;
 }
 
-/**
- * The shared parse core behind `acceptPeerMessagePost` and
- * `parsePeerMessageRecord`: decode, then validate, first failure wins.
- * Returns the frozen, WeakSet-tracked record on success.
- */
-function parsePeerMessage(
-  raw: unknown,
-  isProxy: IsProxy,
-  expectSeq: boolean,
+/** Schema version, message id, correlation id and depth, in that order. */
+function parseIdentityFields(
+  value: Readonly<Record<string, unknown>>,
 ):
-  | { readonly ok: true; readonly record: PeerMessageRecord }
+  | { readonly ok: true; readonly messageId: string; readonly correlationId: string | null; readonly depth: number }
   | { readonly ok: false; readonly code: PeerMessageParseErrorCode } {
-  const frame = decodeRecordFrame(raw, isProxy, expectSeq);
-  if (!frame.ok) {
-    return frame;
-  }
-  const value = frame.value;
-
-  // Field checks, first failure wins.
   const schemaVersion = value.schemaVersion;
   if (typeof schemaVersion !== 'number' || schemaVersion !== PEER_MESSAGE_SCHEMA_VERSION) {
     return { ok: false, code: 'unknown-schema-version' };
@@ -566,23 +553,15 @@ function parsePeerMessage(
   if (depth < 0 || depth > 2) {
     return { ok: false, code: 'peer-depth-exceeded' };
   }
-  const sender = parseSender(value.sender);
-  if (!sender.ok) {
-    return sender;
-  }
-  const senderBinding = value.senderBinding;
-  if (
-    senderBinding !== 'session-token' && senderBinding !== 'shared-token'
-  ) {
-    return { ok: false, code: 'invalid-sender-binding' };
-  }
-  if (senderBinding === 'shared-token' && sender.sender.kind !== 'orchestrator') {
-    return { ok: false, code: 'invalid-sender-binding' };
-  }
-  const target = parseTarget(value.target);
-  if (!target.ok) {
-    return target;
-  }
+  return { ok: true, messageId, correlationId, depth };
+}
+
+/** Kind, urgency and trigger, in that order. */
+function parseClassification(
+  value: Readonly<Record<string, unknown>>,
+):
+  | { readonly ok: true; readonly kind: string; readonly urgency: string; readonly trigger: unknown }
+  | { readonly ok: false; readonly code: PeerMessageParseErrorCode } {
   const kind = value.kind;
   if (typeof kind !== 'string' || !(PEER_MESSAGE_KINDS as readonly string[]).includes(kind)) {
     return { ok: false, code: 'invalid-kind' };
@@ -599,37 +578,46 @@ function parsePeerMessage(
   } else if (trigger !== null) {
     return { ok: false, code: 'invalid-trigger' };
   }
-  const subject = parseSubject(value.subject);
-  if (!subject.ok) {
-    return subject;
-  }
+  return { ok: true, kind, urgency, trigger };
+}
 
-  // Cross-rules, still first failure wins.
-  if ((kind === 'system-trigger') !== (sender.sender.kind === 'system')) {
+/** Cross-field rules, first failure wins; null when none applies. */
+function checkCrossRules(
+  kind: string,
+  trigger: unknown,
+  senderKind: string,
+  depth: number,
+  correlationId: string | null,
+  subject: PeerMessageSubjectRecord,
+): { readonly ok: false; readonly code: PeerMessageParseErrorCode } | null {
+  if ((kind === 'system-trigger') !== (senderKind === 'system')) {
     return { ok: false, code: 'system-trigger-refused' };
   }
-  if ((sender.sender.kind === 'owner' || sender.sender.kind === 'system') && depth !== 0) {
+  if ((senderKind === 'owner' || senderKind === 'system') && depth !== 0) {
     return { ok: false, code: 'peer-depth-exceeded' };
   }
   if (kind === 'consult-reply' && depth === 0) {
     return { ok: false, code: 'peer-depth-exceeded' };
   }
-  if (
-    (kind === 'consult-request' || kind === 'consult-reply') &&
-    correlationId === null
-  ) {
+  if ((kind === 'consult-request' || kind === 'consult-reply') && correlationId === null) {
     return { ok: false, code: 'invalid-correlation' };
   }
   if (
     typeof trigger === 'string' &&
     ADVISORY_TRIGGERS.includes(trigger) &&
-    (subject.subject.invariantId === undefined || subject.subject.advisoryId === undefined)
+    (subject.invariantId === undefined || subject.advisoryId === undefined)
   ) {
     return { ok: false, code: 'invalid-subject' };
   }
+  return null;
+}
 
-  // Summary shape, then size, then the secret-shape scan — each runs only on
-  // a value the snapshot already accepted and capped.
+/** Summary shape, record seq, byte size, then the secret-shape scan. */
+function checkSummaryAndSeq(
+  value: Readonly<Record<string, unknown>>,
+  kind: string,
+  expectSeq: boolean,
+): { readonly ok: false; readonly code: PeerMessageParseErrorCode } | null {
   const summary = value.summary;
   if (typeof summary !== 'string') {
     return { ok: false, code: 'invalid-summary' };
@@ -653,6 +641,72 @@ function parsePeerMessage(
   if (summary.length > 0 && summaryMatchesSecretShape(summary)) {
     return { ok: false, code: 'secret-shape' };
   }
+  return null;
+}
+
+/**
+ * The shared parse core behind `acceptPeerMessagePost` and
+ * `parsePeerMessageRecord`: decode, then validate, first failure wins.
+ * Returns the frozen, WeakSet-tracked record on success.
+ */
+function parsePeerMessage(
+  raw: unknown,
+  isProxy: IsProxy,
+  expectSeq: boolean,
+):
+  | { readonly ok: true; readonly record: PeerMessageRecord }
+  | { readonly ok: false; readonly code: PeerMessageParseErrorCode } {
+  const frame = decodeRecordFrame(raw, isProxy, expectSeq);
+  if (!frame.ok) {
+    return frame;
+  }
+  const value = frame.value;
+
+  // Field checks, first failure wins.
+  const identity = parseIdentityFields(value);
+  if (!identity.ok) {
+    return identity;
+  }
+  const { messageId, correlationId, depth } = identity;
+  const sender = parseSender(value.sender);
+  if (!sender.ok) {
+    return sender;
+  }
+  const senderBinding = value.senderBinding;
+  if (
+    senderBinding !== 'session-token' && senderBinding !== 'shared-token'
+  ) {
+    return { ok: false, code: 'invalid-sender-binding' };
+  }
+  if (senderBinding === 'shared-token' && sender.sender.kind !== 'orchestrator') {
+    return { ok: false, code: 'invalid-sender-binding' };
+  }
+  const target = parseTarget(value.target);
+  if (!target.ok) {
+    return target;
+  }
+  const classification = parseClassification(value);
+  if (!classification.ok) {
+    return classification;
+  }
+  const { kind, urgency, trigger } = classification;
+  const subject = parseSubject(value.subject);
+  if (!subject.ok) {
+    return subject;
+  }
+
+  const crossRefusal = checkCrossRules(kind, trigger, sender.sender.kind, depth, correlationId, subject.subject);
+  if (crossRefusal !== null) {
+    return crossRefusal;
+  }
+
+  // Summary shape, then size, then the secret-shape scan — each runs only on
+  // a value the snapshot already accepted and capped.
+  const summaryRefusal = checkSummaryAndSeq(value, kind, expectSeq);
+  if (summaryRefusal !== null) {
+    return summaryRefusal;
+  }
+  const summary = value.summary as string;
 
   // Build the frozen result with the closed key order and track it.
   const senderOut: Record<string, unknown> = { kind: sender.sender.kind };

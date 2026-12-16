@@ -325,6 +325,9 @@ describe('peer-message-records', () => {
       );
       expect(digestOf(changed), field).not.toBe(baseDigest);
     }
+    const triggerA = acceptedMessage(acceptPeerMessagePost(systemTriggerPost('gate-failed'), isProxy));
+    const triggerB = acceptedMessage(acceptPeerMessagePost(systemTriggerPost('run-parked'), isProxy));
+    expect(digestOf(triggerA), 'trigger').not.toBe(digestOf(triggerB));
     const otherSeq = acceptedMessage(
       parsePeerMessageRecord(orchestratorNotePost({ ...baseFields, seq: 9 }), isProxy),
     );
