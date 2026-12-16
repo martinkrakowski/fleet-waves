@@ -209,6 +209,7 @@ import {
   type DetachedGateJobsOptions,
   type HeldWorkOrderRepositoryAdapter,
   type LaneUsageLogFileAdapter,
+  type ExecutorForRecordedHostResult,
 } from '@fleet/work-execution';
 import { readCurrentReleaseSha } from './shadow-release-sha.js';
 
@@ -1141,6 +1142,8 @@ export interface FleetCliRuntime {
     readonly workspace: WorkspaceAdapter;
     /** PF2: the batched worktree existence probe the conductor pass's phantom-run guard uses. */
     readonly worktreeExistence: WorktreeExistenceAdapter;
+    /** C4: the command executor of a named lane-runner host. */
+    readonly executorForHostName: (name: string) => ExecutorForRecordedHostResult;
     readonly runner: ExecutionRunnerAdapter;
     /** H9b1: resolves the runner for an attempt's recorded host. */
     readonly runnerForAttempt: RunnerForAttemptAdapter;

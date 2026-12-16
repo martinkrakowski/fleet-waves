@@ -125,6 +125,7 @@ export * from "./RunClaimPort.out-port.js";
 export * from "./RunHealthLogPort.out-port.js";
 export * from "./RunnerForAttemptPort.out-port.js";
 export * from "./RunnerForHostNamePort.out-port.js";
+export * from "./RunnerPreflightPort.out-port.js";
 export * from "./RunnerSelectorPort.out-port.js";
 export * from "./RunTelemetryMarkPort.out-port.js";
 export * from "./RunTelemetryPort.out-port.js";

@@ -116,6 +116,7 @@ export * from "./run-telemetry-redaction.js";
 export * from "./run-telemetry-source-scan.js";
 export * from "./run-telemetry-spans.js";
 export * from "./runner-image-window.js";
+export * from "./runner-preflight.js";
 export * from "./scoped-halt.js";
 export * from "./seat-key-mode.js";
 export * from "./seat-probes.js";

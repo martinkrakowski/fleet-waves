@@ -38,6 +38,9 @@ import {
   type ConductorPassTracePort,
   type ExecutionJournalAdapter,
   LaneRunJournalAdapter,
+  PreflightRunnerPairsUseCase,
+  RunnerPreflightAdapter,
+  isPlatformRepository,
   RUN_JOURNAL_LOCK_WAIT_MS,
   type LaneRunRepositoryAdapter,
   type KillallHaltMarkerPort,
@@ -198,6 +201,8 @@ function buildConductorDriver(parts: {
   readonly releaseHeldWorkOrders?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['releaseHeldWorkOrders'];
   /** C2: the approved work-order expiry run on each non-halted pass; absent in the dry-run driver. */
   readonly expireApprovedWorkOrders?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['expireApprovedWorkOrders'];
+  /** C4: the per-(host, runner) preflight run at the start of each non-halted pass; absent in the dry-run driver. */
+  readonly preflightRunnerPairs?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['preflightRunnerPairs'];
 }): ConductorDriver {
   const pass = new RunConductorPassUseCase({
     driverLease: parts.driverLease,
@@ -218,6 +223,7 @@ function buildConductorDriver(parts: {
       : { orphanReservationsDeadlineMs: parts.orphanReservationsDeadlineMs }),
     ...(parts.releaseHeldWorkOrders === undefined ? {} : { releaseHeldWorkOrders: parts.releaseHeldWorkOrders }),
     ...(parts.expireApprovedWorkOrders === undefined ? {} : { expireApprovedWorkOrders: parts.expireApprovedWorkOrders }),
+    ...(parts.preflightRunnerPairs === undefined ? {} : { preflightRunnerPairs: parts.preflightRunnerPairs }),
     // B2: one automatic resume per run for an old eligible park, live driver only (the
     // dry-run driver wires no stall port and resumes nothing).
     ...(parts.stall?.stallAfterMinutes === undefined
@@ -347,6 +353,29 @@ export function buildLiveConductorDriver(
             runId === null ? Promise.resolve('no-lease') : conductor.laneRunRepository.verifyFence(runId, token, nowIso),
         });
   const admissionSerializer = createAdmissionSerializer(options.stateDir === undefined ? {} : { stateDir: options.stateDir });
+  // C4: the zero-slot preflight of every (host, runner) pair; a failing pair is quarantined (that pair only).
+  const tunnelUp = (hostName: string): boolean =>
+    isTunnelHostUp(hostName, tunnelManagedHosts, runtime.runnerTunnel.upHosts?.bind(runtime.runnerTunnel));
+  const preflightPairs = new PreflightRunnerPairsUseCase({
+    preflight: new RunnerPreflightAdapter({
+      hosts: () => candidateHosts ?? [],
+      endpointUp: tunnelUp,
+      executionJournal: execution.executionJournal,
+      executorForHost: (hostName) => {
+        const resolved = execution.executorForHostName(hostName);
+        return resolved.ok ? resolved.executor : null;
+      },
+    }),
+    executionJournal: execution.executionJournal,
+    recordAttentionItem: conductor.recordAttentionItem,
+    attentionProjectId: async () => {
+      const profiles = (await runtime.coordination.projectProfileRepository.listProfiles()).filter(
+        (profile) => profile.status === 'active',
+      );
+      const platform = profiles.find((profile) => isPlatformRepository(profile.repository));
+      return (platform ?? profiles[0])?.projectId ?? null;
+    },
+  });
   const admission = new LaneRunAdmissionAdapter({
     reserve: execution.reserveExecutionCapacity,
     runRepo: conductor.laneRunRepository,
@@ -365,6 +394,7 @@ export function buildLiveConductorDriver(
         tunnelManagedHosts,
         runtime.runnerTunnel.upHosts?.bind(runtime.runnerTunnel),
       ),
+    isPairQuarantined: (pair) => preflightPairs.isQuarantined(pair),
     // B3: one admission at a time per state directory, so parallel starts do not race check, reserve and re-check.
     admissionSerializer,
     newReservationId: () => 'res-' + conductor.newUlid(),
@@ -513,6 +543,8 @@ export function buildLiveConductorDriver(
       orphanReservations: conductor.reapOrphanReservations,
       // HLD1b3: held work orders whose blocker has ended are released once per pass.
       releaseHeldWorkOrders: (nowIso) => heldRelease.releaseHeldWorkOrders(nowIso),
+      // C4: the per-pair preflight runs once at the start of each non-halted pass.
+      preflightRunnerPairs: (nowIso) => preflightPairs.preflightRunnerPairs(nowIso),
       // C2: approved work orders with no run after the TTL are released once per pass.
       expireApprovedWorkOrders: async (nowIso) => {
         // The TTL never counts halted time: it runs from the last halt change at the earliest.
