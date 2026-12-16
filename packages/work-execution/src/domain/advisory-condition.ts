@@ -565,29 +565,20 @@ function isActiveState(state: AdvisoryState): boolean {
   return state === 'open' || state === 'acknowledged' || state === 'acting';
 }
 
-/**
- * `applyAdvisoryVerdict(input, isProxy)` advances one advisory condition by one
- * verdict. Input is `{ condition, projectId, invariantId, verdict, materialSignature,
- * nowIso, priorFailStreak? }`; the `condition` key is required and its `null` value is
- * the valid "no condition yet" state. Opens on the third consecutive fail, recovers on
- * the third consecutive ok, carries a stale or recovered condition's persisted fail
- * streak into the next fail (`consecutiveFails + 1`), and never opens or fabricates a
- * condition for a null one on an ok or unknown verdict. Never throws.
- */
-export function applyAdvisoryVerdict(input: unknown, isProxy: IsProxy): AdvisoryStepResult {
-  if (!hasUsableDetector(isProxy)) return { ok: false, reason: 'invalid-input' };
-  // `condition` is a REQUIRED key (its `null` value is the valid "no condition yet"
-  // state): an omitted condition must be refused as invalid input, never read as null,
-  // or a pre-open fail streak could silently open a condition from a malformed call.
-  const read = readSnapshotRecord(
-    input,
-    isProxy,
-    ['condition', 'projectId', 'invariantId', 'verdict', 'materialSignature', 'nowIso'],
-    ['priorFailStreak'],
-  );
-  if (!read.ok) return read;
-  const record = read.record;
+interface VerdictStep {
+  readonly projectId: string;
+  readonly invariantId: InvariantId;
+  readonly verdict: 'ok' | 'fail' | 'unknown';
+  readonly nowIso: string;
+  readonly materialSignature: string;
+  readonly condition: AdvisoryCondition | null;
+  readonly priorFailStreak: number;
+}
 
+/** Validate and decode the entry-point record of `applyAdvisoryVerdict`. */
+function readVerdictStep(
+  record: Record<string, unknown>,
+): { readonly ok: true; readonly step: VerdictStep } | { readonly ok: false; readonly reason: AdvisoryRefusalReason } {
   const projectId = record.projectId;
   if (typeof projectId !== 'string' || !PROJECT_ID_PATTERN.test(projectId)) {
     return { ok: false, reason: 'invalid-project-id' };
@@ -619,44 +610,34 @@ export function applyAdvisoryVerdict(input: unknown, isProxy: IsProxy): Advisory
   if (condition !== null && Date.parse(nowIso) < Date.parse(condition.lastVerdictAtIso)) {
     return { ok: false, reason: 'invalid-timestamp' };
   }
+  return { ok: true, step: { projectId, invariantId, verdict, nowIso, materialSignature, condition, priorFailStreak } };
+}
 
-  if (verdict === 'fail') {
-    if (condition === null) {
-      const nextFails = priorFailStreak + 1;
-      if (nextFails < OPEN_FAIL_STREAK) return { ok: true, condition: null, notify: null };
+/** The `fail` verdict transition. */
+function applyFailVerdict(step: VerdictStep): AdvisoryStepResult {
+  const { projectId, invariantId, nowIso, materialSignature, condition, priorFailStreak } = step;
+  if (condition === null) {
+    const nextFails = priorFailStreak + 1;
+    if (nextFails < OPEN_FAIL_STREAK) return { ok: true, condition: null, notify: null };
+    return {
+      ok: true,
+      condition: freshOpenCondition(projectId, invariantId, nowIso, materialSignature, nextFails),
+      notify: 'open',
+    };
+  }
+  if (!isActiveState(condition.state)) {
+    // The specified carry-over behaviour: a stale or recovered condition keeps its
+    // persisted fail streak, and the next fail is `consecutiveFails + 1` whatever
+    // `lastFailAtIso` says. The condition reopens only when the carried streak plus
+    // the fresh failures reaches the open threshold again.
+    const nextFails = condition.consecutiveFails + 1;
+    if (nextFails >= OPEN_FAIL_STREAK) {
       return {
         ok: true,
-        condition: freshOpenCondition(projectId, invariantId, nowIso, materialSignature, nextFails),
+        condition: freshOpenCondition(condition.projectId, condition.invariantId, nowIso, materialSignature, nextFails),
         notify: 'open',
       };
     }
-    if (!isActiveState(condition.state)) {
-      // The specified carry-over behaviour: a stale or recovered condition keeps its
-      // persisted fail streak, and the next fail is `consecutiveFails + 1` whatever
-      // `lastFailAtIso` says. The condition reopens only when the carried streak plus
-      // the fresh failures reaches the open threshold again.
-      const nextFails = condition.consecutiveFails + 1;
-      if (nextFails >= OPEN_FAIL_STREAK) {
-        return {
-          ok: true,
-          condition: freshOpenCondition(condition.projectId, condition.invariantId, nowIso, materialSignature, nextFails),
-          notify: 'open',
-        };
-      }
-      return {
-        ok: true,
-        condition: {
-          ...condition,
-          consecutiveFails: nextFails,
-          consecutiveOk: 0,
-          lastVerdictAtIso: nowIso,
-          lastFailAtIso: nowIso,
-          materialSignature,
-        },
-        notify: null,
-      };
-    }
-    const nextFails = condition.consecutiveFails + 1;
     return {
       ok: true,
       condition: {
@@ -670,7 +651,24 @@ export function applyAdvisoryVerdict(input: unknown, isProxy: IsProxy): Advisory
       notify: null,
     };
   }
+  const nextFails = condition.consecutiveFails + 1;
+  return {
+    ok: true,
+    condition: {
+      ...condition,
+      consecutiveFails: nextFails,
+      consecutiveOk: 0,
+      lastVerdictAtIso: nowIso,
+      lastFailAtIso: nowIso,
+      materialSignature,
+    },
+    notify: null,
+  };
+}
 
+/** The `ok` and `unknown` verdict transitions. */
+function applyNonFailVerdict(step: VerdictStep): AdvisoryStepResult {
+  const { verdict, nowIso, condition } = step;
   // verdict 'ok' | 'unknown'
   if (condition === null) {
     // No condition exists and neither an ok nor an unknown verdict may fabricate one.
@@ -705,6 +703,32 @@ export function applyAdvisoryVerdict(input: unknown, isProxy: IsProxy): Advisory
     condition: { ...condition, consecutiveFails: 0, consecutiveOk: nextOk, lastVerdictAtIso: nowIso },
     notify: null,
   };
+}
+
+/**
+ * `applyAdvisoryVerdict(input, isProxy)` advances one advisory condition by one
+ * verdict. Input is `{ condition, projectId, invariantId, verdict, materialSignature,
+ * nowIso, priorFailStreak? }`; the `condition` key is required and its `null` value is
+ * the valid "no condition yet" state. Opens on the third consecutive fail, recovers on
+ * the third consecutive ok, carries a stale or recovered condition's persisted fail
+ * streak into the next fail (`consecutiveFails + 1`), and never opens or fabricates a
+ * condition for a null one on an ok or unknown verdict. Never throws.
+ */
+export function applyAdvisoryVerdict(input: unknown, isProxy: IsProxy): AdvisoryStepResult {
+  if (!hasUsableDetector(isProxy)) return { ok: false, reason: 'invalid-input' };
+  // `condition` is a REQUIRED key (its `null` value is the valid "no condition yet"
+  // state): an omitted condition must be refused as invalid input, never read as null,
+  // or a pre-open fail streak could silently open a condition from a malformed call.
+  const read = readSnapshotRecord(
+    input,
+    isProxy,
+    ['condition', 'projectId', 'invariantId', 'verdict', 'materialSignature', 'nowIso'],
+    ['priorFailStreak'],
+  );
+  if (!read.ok) return read;
+  const decoded = readVerdictStep(read.record);
+  if (!decoded.ok) return decoded;
+  return decoded.step.verdict === 'fail' ? applyFailVerdict(decoded.step) : applyNonFailVerdict(decoded.step);
 }
 
 /**
