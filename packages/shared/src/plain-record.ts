@@ -36,6 +36,44 @@ export type PlainRecordRead =
   | { readonly ok: true; readonly value: Readonly<Record<string, unknown>> }
   | { readonly ok: false; readonly reason: PlainRecordFailureReason; readonly field: string | null };
 
+export type OwnStringDataRead =
+  | {
+    readonly ok: true;
+    readonly properties: Readonly<Record<string, { readonly enumerable: boolean; readonly value: unknown }>>;
+  }
+  | { readonly ok: false; readonly failedKey: string };
+
+/**
+ * Reads the own data descriptors of the given string keys only, one key at a
+ * time. A symbol key is never queried, and no getter or setter ever runs: a
+ * throwing descriptor trap or an accessor property fails with that key. A key
+ * that is not an own property is simply absent from the result.
+ */
+export function readOwnStringDataProperties(holder: object, keys: readonly string[]): OwnStringDataRead {
+  const properties: Record<string, { readonly enumerable: boolean; readonly value: unknown }> = Object.create(null);
+  for (const key of keys) {
+    let descriptor: PropertyDescriptor | undefined;
+    try {
+      descriptor = Object.getOwnPropertyDescriptor(holder, key);
+    } catch {
+      return { ok: false, failedKey: key };
+    }
+    if (descriptor === undefined) {
+      continue;
+    }
+    if (descriptor.get !== undefined || descriptor.set !== undefined) {
+      return { ok: false, failedKey: key };
+    }
+    Object.defineProperty(properties, key, {
+      value: { enumerable: descriptor.enumerable === true, value: descriptor.value },
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return { ok: true, properties };
+}
+
 /** At most this many declared fields in one schema level. */
 export const MAX_SCHEMA_FIELDS = 64;
 /** At most this many nested record/array levels. */

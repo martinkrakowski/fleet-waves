@@ -776,6 +776,32 @@ describe('ProjectProfile', () => {
     ).toThrow('ProjectProfile requires a clones map');
   });
 
+  it('ignores a symbol key whose descriptor trap throws, on a clone and on the clones map', () => {
+    const symbolTrap = <T extends object>(target: T): T => new Proxy(target, {
+      ownKeys(inner): (string | symbol)[] {
+        return [...Reflect.ownKeys(inner), Symbol('extra')];
+      },
+      getOwnPropertyDescriptor(inner, prop): PropertyDescriptor | undefined {
+        if (typeof prop === 'symbol') {
+          throw new Error('hostile symbol descriptor');
+        }
+        return Reflect.getOwnPropertyDescriptor(inner, prop);
+      },
+    });
+    const clone = symbolTrap({ path: '/srv/clone', worktreeRoot: '/srv/wt', barePath: '/srv/relay.git' });
+    const fromClone = ProjectProfile.fromRecord(profileRecord({ clones: { host1: clone } }));
+    expect(fromClone.toRecord().clones).toEqual({
+      host1: { path: '/srv/clone', worktreeRoot: '/srv/wt', barePath: '/srv/relay.git' },
+    });
+    const map = symbolTrap({ host1: { path: '/srv/clone', worktreeRoot: '/srv/wt' } });
+    const fromMap = ProjectProfile.fromRecord(profileRecord({ clones: map }));
+    expect(fromMap.toRecord().clones).toEqual({ host1: { path: '/srv/clone', worktreeRoot: '/srv/wt' } });
+    const both = ProjectProfile.fromRecord(profileRecord({
+      clones: symbolTrap({ host1: symbolTrap({ path: '/srv/clone', worktreeRoot: '/srv/wt' }) }),
+    }));
+    expect(both.toRecord().clones).toEqual({ host1: { path: '/srv/clone', worktreeRoot: '/srv/wt' } });
+  });
+
   it('keeps the generator state of a probe receipt and copies it on toRecord', () => {
     const generatorState = {
       state: 'provisioned-legacy' as const,

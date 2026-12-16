@@ -54,9 +54,6 @@ export type ExpireApprovedWorkOrdersResult =
   | { readonly outcome: 'completed'; readonly expired: readonly string[] }
   | { readonly outcome: 'unreadable' };
 
-/** A missing notice is repaired for a release at most this old. */
-const RECONCILE_WINDOW_MS = 7 * 24 * 60 * 60_000;
-
 const RAISED = new Set(['raised', 'refreshed', 'reopened']);
 
 function isTerminalRun(state: LaneRunStateValue): boolean {
@@ -64,6 +61,9 @@ function isTerminalRun(state: LaneRunStateValue): boolean {
 }
 
 export class ExpireApprovedWorkOrdersUseCase {
+  /** Orders whose notice is confirmed journalled: each stopped order is checked once per instance. */
+  private readonly reconciledIds = new Set<string>();
+
   constructor(private readonly deps: ExpireApprovedWorkOrdersDependencies) {}
 
   /** One fresh read of everything the skip conditions depend on. */
@@ -108,7 +108,7 @@ export class ExpireApprovedWorkOrdersUseCase {
     } catch {
       return { outcome: 'unreadable' };
     }
-    await this.reconcileNotices(first.workOrders, nowIso);
+    await this.reconcileNotices(first.workOrders);
     const withRuns = new Set(first.runs.map((run) => run.workOrderId));
     const candidates = expiredApprovedWorkOrders(first.workOrders, withRuns, nowIso, this.deps.ttlMinutes, windowStartIso);
     const expired: string[] = [];
@@ -233,17 +233,21 @@ export class ExpireApprovedWorkOrdersUseCase {
     }
   }
 
-  /** Crash repair: a stopped order carrying `expiredAtIso` and no journal entry gets its notice now. */
-  private async reconcileNotices(workOrders: readonly WorkOrderRecord[], nowIso: string): Promise<void> {
-    const cutoff = Date.parse(nowIso) - RECONCILE_WINDOW_MS;
+  /** Crash repair, however long ago the release was: a stopped order carrying `expiredAtIso` and no journal entry gets its notice now. */
+  private async reconcileNotices(workOrders: readonly WorkOrderRecord[]): Promise<void> {
     for (const order of workOrders) {
-      if (order.state !== 'stopped' || typeof order.expiredAtIso !== 'string' || !(Date.parse(order.expiredAtIso) >= cutoff)) {
+      if (
+        order.state !== 'stopped'
+        || typeof order.expiredAtIso !== 'string'
+        || !Number.isFinite(Date.parse(order.expiredAtIso))
+        || this.reconciledIds.has(order.id)
+      ) {
         continue;
       }
       try {
         const done = await this.deps.executionJournal.listJournalEntriesForAttempt(`work-order-expired-${order.id}`);
-        if (done.length === 0) {
-          await this.notify(order);
+        if (done.length > 0 || await this.notify(order)) {
+          this.reconciledIds.add(order.id);
         }
       } catch {
         // Advisory: the next pass repeats it.
