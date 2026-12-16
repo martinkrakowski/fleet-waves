@@ -1,0 +1,136 @@
+// CB41: the CI failure class and the bounded, screened quality issue list.
+import { describe, expect, it } from 'vitest';
+
+import { CiFailureDetailsAdapter } from '../CiFailureDetailsAdapter.adapter.js';
+import { ciIssueFindingsOf } from '../../../domain/lane-run-handover.js';
+
+const HEAD = 'a'.repeat(40);
+const SONAR = 'SonarCloud Code Analysis';
+
+type Call = readonly string[];
+type Node = Record<string, unknown>;
+
+const run = (name: string, conclusion: string | null, extra: Node = {}): Node => ({
+  __typename: 'CheckRun', databaseId: name.length + 100, name, status: conclusion === null ? 'IN_PROGRESS' : 'COMPLETED', conclusion,
+  checkSuite: { app: { slug: 'github-actions' } }, ...extra,
+});
+const sonar = (extra: Node = {}): Node => run(SONAR, 'FAILURE', { databaseId: 2, ...extra });
+const rollup = (nodes: readonly Node[], hasNextPage = false) => ({
+  exitCode: 0,
+  stdout: JSON.stringify({ data: { repository: { object: { statusCheckRollup: { contexts: { pageInfo: { hasNextPage }, nodes } } } } } }),
+});
+
+function adapterOver(contexts: { exitCode: number; stdout: string }, annotations: { exitCode: number; stdout: string } = { exitCode: 0, stdout: '[]' }, calls: Call[] = []): CiFailureDetailsAdapter {
+  return new CiFailureDetailsAdapter({
+    owner: 'o',
+    repo: 'r',
+    runGh: async (args) => {
+      calls.push(args);
+      return { ...(args.includes('graphql') ? contexts : annotations), stderr: '' };
+    },
+  });
+}
+
+const unknown = (headSha: string = HEAD) => ({ headSha, failureClass: 'unknown', issues: [] });
+
+describe('CiFailureDetailsAdapter', () => {
+  it('lists the annotated issues of a failing allowlisted quality check as quality-only', async () => {
+    const calls: Call[] = [];
+    const adapter = adapterOver(rollup([run('ci', 'SUCCESS'), sonar()]), {
+      exitCode: 0,
+      stdout: JSON.stringify([
+        { path: 'src/a.ts', start_line: 9, title: 'typescript:S3776', message: 'Reduce\ncomplexity\u0007 of\u202E this\u200B function' },
+        { path: '/etc/passwd', start_line: 1, title: 'x', message: 'absolute path is dropped' },
+      ]),
+    }, calls);
+    expect(await adapter.readHeadCiFailureDetails({ headSha: HEAD })).toEqual({
+      headSha: HEAD,
+      failureClass: 'quality-only',
+      issues: [
+        { rule: 'typescript:S3776', filePath: 'src/a.ts', line: 9, message: 'Reduce complexity of this function' },
+        { rule: 'x', filePath: null, line: 1, message: 'absolute path is dropped' },
+      ],
+    });
+    expect(calls.every((call) => call[0] === 'api' && !call.includes('-X') && !call.includes('--method'))).toBe(true);
+  });
+
+  it('matches the quality check by app slug as well, and names the headline when it has no annotation', async () => {
+    const byApp = run('Quality gate', 'FAILURE', { databaseId: 3, title: 'D Reliability Rating on New Code', checkSuite: { app: { slug: 'sonarqubecloud' } } });
+    const details = await adapterOver(rollup([byApp])).readHeadCiFailureDetails({ headSha: HEAD });
+    expect(details.failureClass).toBe('quality-only');
+    expect(details.issues).toEqual([{ rule: 'Quality gate', filePath: null, line: null, message: 'D Reliability Rating on New Code' }]);
+  });
+
+  it('a failed test check beside the quality check is other, with no annotation read', async () => {
+    const calls: Call[] = [];
+    const adapter = adapterOver(rollup([run('ci', 'FAILURE'), sonar()]), undefined, calls);
+    expect(await adapter.readHeadCiFailureDetails({ headSha: HEAD })).toEqual({ headSha: HEAD, failureClass: 'other', issues: [] });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('a test job merely named like the quality check is not a quality check', async () => {
+    expect((await adapterOver(rollup([run('sonar', 'FAILURE')])).readHeadCiFailureDetails({ headSha: HEAD })).failureClass).toBe('other');
+    expect((await adapterOver(rollup([run('sonar-tests', 'FAILURE'), sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).failureClass).toBe('other');
+  });
+
+  it('an in-progress test check, a failing status context or a cancelled test job gives unknown', async () => {
+    expect(await adapterOver(rollup([run('ci', null), sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    expect(await adapterOver(rollup([{ __typename: 'StatusContext', context: 'legacy/ci', state: 'FAILURE' }, sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    expect(await adapterOver(rollup([{ __typename: 'StatusContext', context: 'legacy/ci', state: 'PENDING' }, sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    for (const conclusion of ['CANCELLED', 'STALE', 'TIMED_OUT', 'ACTION_REQUIRED']) {
+      expect(await adapterOver(rollup([run('ci', conclusion), sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    }
+  });
+
+  it('a skipped or neutral check is not a pass: Sonar failing beside it is not quality-only', async () => {
+    for (const conclusion of ['SKIPPED', 'NEUTRAL']) {
+      const details = await adapterOver(rollup([run('tests', conclusion), sonar()])).readHeadCiFailureDetails({ headSha: HEAD });
+      expect(details.failureClass).not.toBe('quality-only');
+      expect(details.issues).toEqual([]);
+    }
+  });
+
+  it('a GraphQL response with errors, even with partial data, gives unknown', async () => {
+    const ok = JSON.parse(rollup([sonar()]).stdout) as Record<string, unknown>;
+    const partial = { exitCode: 0, stdout: JSON.stringify({ ...ok, errors: [{ message: 'partial' }] }) };
+    expect(await adapterOver(partial).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    expect(await adapterOver({ exitCode: 0, stdout: JSON.stringify({ ...ok, errors: [] }) }).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+  });
+
+  it('strips the whole format class, including U+061C and the BOM', async () => {
+    const adapter = adapterOver(rollup([sonar()]), { exitCode: 0, stdout: JSON.stringify([{ path: 'src/a.ts', start_line: 1, title: 't', message: 'a\u061Cb\uFEFFc\u2066d\u00ADe' }]) });
+    expect((await adapter.readHeadCiFailureDetails({ headSha: HEAD })).issues[0]?.message).toBe('abcde');
+  });
+
+  it('bounds the list at 20 issues', async () => {
+    const many = Array.from({ length: 50 }, (_, index) => ({ path: `src/f${index}.ts`, start_line: index, title: 't', message: `m${index}` }));
+    const adapter = adapterOver(rollup([sonar()]), { exitCode: 0, stdout: JSON.stringify(many) });
+    expect((await adapter.readHeadCiFailureDetails({ headSha: HEAD })).issues).toHaveLength(20);
+  });
+
+  it('fails closed to unknown: bad head, no transport, gh failure, malformed, truncated, no failing run, throw', async () => {
+    expect(await adapterOver(rollup([])).readHeadCiFailureDetails({ headSha: 'nope' })).toEqual(unknown('nope'));
+    expect(await new CiFailureDetailsAdapter().readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    expect(await adapterOver({ exitCode: 1, stdout: '' }).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    expect(await adapterOver({ exitCode: 0, stdout: '{' }).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    expect(await adapterOver(rollup([run('ci', 'SUCCESS')])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    expect(await adapterOver(rollup([sonar()], true)).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    expect(await adapterOver(rollup([{ __typename: 'Other' }])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    const throwing = new CiFailureDetailsAdapter({ owner: 'o', repo: 'r', runGh: async () => { throw new Error('boom'); } });
+    expect(await throwing.readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+  });
+});
+
+describe('ciIssueFindingsOf', () => {
+  it('numbers the issues, drops a secret-shaped one and an unrenderable path, and keeps the rest', () => {
+    const findings = ciIssueFindingsOf([
+      { rule: 'S1', filePath: 'src/a.ts', line: 3, message: 'fine' },
+      { rule: 'S2', filePath: null, line: 4, message: 'token ghp_abcdefghijklmnopqrstuvwxyz0123456789' },
+      { rule: '', filePath: '../escape.ts', line: 5, message: 'bad path' },
+    ]);
+    expect(findings).toEqual([
+      { findingId: 'ci-1', severity: 'major', filePath: 'src/a.ts', line: 3, summary: '[S1] fine' },
+      { findingId: 'ci-2', severity: 'major', filePath: null, line: null, summary: 'bad path' },
+    ]);
+  });
+});

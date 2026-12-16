@@ -722,3 +722,58 @@ describe('policy.conductor.phantomRunGraceMinutes (PF2)', () => {
     expect(resolveConductorPolicy({ conductor: { enabled: true, phantomRunGraceMinutes: 0 } } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
   });
 });
+
+describe('policy.conductor.ciFixRounds (CB41)', () => {
+  it('defaults to 1 and keeps the default conductor revision', () => {
+    expect(DEFAULT_CONDUCTOR_POLICY.ciFixRounds).toBe(1);
+    expect(resolveConductorPolicy({ conductor: { enabled: true } } as never).ciFixRounds).toBe(1);
+    expect(conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, ciFixRounds: 1 } } as never))).toBe(
+      conductorRevision(resolveConductorPolicy({ conductor: { enabled: true } } as never)),
+    );
+  });
+
+  it('accepts an integer from 0 to 2 and changes the revision when it is not the default', () => {
+    for (const rounds of [0, 1, 2]) {
+      const parsed = parseV2Fixture(withConductor({ enabled: true, ciFixRounds: rounds }));
+      expect(resolveConductorPolicy(parsed.policy).ciFixRounds).toBe(rounds);
+    }
+    const base = conductorRevision(resolveConductorPolicy({ conductor: { enabled: true } } as never));
+    expect(conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, ciFixRounds: 0 } } as never))).not.toBe(base);
+  });
+
+  it('refuses a value out of range or of the wrong type, and resolves a malformed one to the default policy', () => {
+    for (const ciFixRounds of [-1, 3, 1.5, '1', null]) {
+      const result = parseInstallation(withConductor({ enabled: true, ciFixRounds }));
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors).toEqual(['policy.conductor.ciFixRounds: must be an integer 0..2']);
+      }
+    }
+    expect(resolveConductorPolicy({ conductor: { enabled: true, ciFixRounds: 3 } } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+  });
+});
+
+describe('policy.conductor.workOrders.approvedTtlMinutes (C2)', () => {
+  const withTtl = (ttl: number) => ({ policy: { conductor: { enabled: true, workOrders: { approvedTtlMinutes: ttl } } } });
+
+  it('defaults to 120 and resolves a configured value', () => {
+    expect(resolveConductorPolicy(undefined).workOrders.approvedTtlMinutes).toBe(120);
+    expect(resolveConductorPolicy({ conductor: { enabled: true } }).workOrders.approvedTtlMinutes).toBe(120);
+    expect(resolveConductorPolicy(withTtl(45).policy).workOrders.approvedTtlMinutes).toBe(45);
+    expect(resolveConductorPolicy(withTtl(0).policy).workOrders.approvedTtlMinutes).toBe(120);
+  });
+
+  it('keeps the revision of an installation that does not set it, and changes it when set', () => {
+    const base = resolveConductorPolicy({ conductor: { enabled: true } });
+    expect(canonicalConductorJson(base)).not.toContain('workOrders');
+    expect(conductorRevision(resolveConductorPolicy(withTtl(45).policy))).not.toBe(conductorRevision(base));
+  });
+
+  it('parses a valid value and rejects an out-of-range one and an unknown key', () => {
+    const parse = (conductor: unknown) =>
+      parseInstallation({ ...validV2, policy: { conductor } } as unknown as Record<string, unknown>);
+    expect(JSON.stringify(parse({ enabled: true, workOrders: { approvedTtlMinutes: 60 } }))).not.toContain('approvedTtlMinutes: must');
+    expect(JSON.stringify(parse({ enabled: true, workOrders: { approvedTtlMinutes: 1 } }))).toContain('policy.conductor.workOrders.approvedTtlMinutes');
+    expect(JSON.stringify(parse({ enabled: true, workOrders: { bogus: 1 } }))).toContain('policy.conductor.workOrders');
+  });
+});

@@ -12,6 +12,7 @@ import {
   CHAIN_STEP_KEYS,
   CLAIM_TRIAGE_CONSUMER_KEYS,
   CONDUCTOR_KEYS,
+  CONDUCTOR_WORK_ORDERS_KEYS,
   CONDUCTOR_REAPER_DISK_KEYS,
   CONDUCTOR_REAPER_KEYS,
   CONDUCTOR_REAPER_REPAIR_KINDS,
@@ -211,6 +212,7 @@ const fullV2File = {
       phantomRunGraceMinutes: 20,
       premergeMode: 'auto-attest',
       escalationSeat: 'escalation',
+      ciFixRounds: 1,
       reaper: {
         enabled: true,
         intervalMinutes: 10,
@@ -229,6 +231,7 @@ const fullV2File = {
         disk: { minFreePercent: 5, clearFreePercent: 30 },
         archive: { destination: '/mnt/tank/archive/git-archive/<project>', retentionDays: 30 },
       },
+      workOrders: { approvedTtlMinutes: 90 },
     },
     board: {
       forgeStaleMinutes: 15,
@@ -487,6 +490,8 @@ describe('writeInstallationV2 round trip (shared key lists)', () => {
       [fullWritten, AUTO_MERGE_KEYS, ['policy', 'autoMerge']],
       [fixtureRoot, CONDUCTOR_KEYS, ['policy', 'conductor']],
       [fullWritten, CONDUCTOR_KEYS, ['policy', 'conductor']],
+      [fixtureRoot, CONDUCTOR_WORK_ORDERS_KEYS, ['policy', 'conductor', 'workOrders']],
+      [fullWritten, CONDUCTOR_WORK_ORDERS_KEYS, ['policy', 'conductor', 'workOrders']],
       [fixtureRoot, CONDUCTOR_REAPER_KEYS, ['policy', 'conductor', 'reaper']],
       [fullWritten, CONDUCTOR_REAPER_KEYS, ['policy', 'conductor', 'reaper']],
       [fixtureRoot, CONDUCTOR_REAPER_REPAIR_KINDS, ['policy', 'conductor', 'reaper', 'repairs']],

@@ -24,6 +24,7 @@ export * from "./ChainAttentionPort.out-port.js";
 export * from "./ChainLandingPort.out-port.js";
 export * from "./ChainRepositoryPort.out-port.js";
 export * from "./ChangeSignalPort.out-port.js";
+export * from "./CiFailureDetailsPort.out-port.js";
 export * from "./CiStatePort.out-port.js";
 export * from "./CloudProviderPort.out-port.js";
 export * from "./CommandExecutorPort.out-port.js";

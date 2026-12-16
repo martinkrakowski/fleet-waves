@@ -30,6 +30,10 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
     // PF2: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.phantomRunGraceMinutes === 15 ? {} : { phantomRunGraceMinutes: policy.phantomRunGraceMinutes }),
     ...(policy.premergeMode === 'auto-attest' ? { premergeMode: 'auto-attest' } : {}),
+    // CB41: hashed only when it differs from the default, so existing installations keep their revision.
+    ...(policy.ciFixRounds === 1 ? {} : { ciFixRounds: policy.ciFixRounds }),
+    // C2: hashed only when it differs from the default, so existing installations keep their revision.
+    ...(policy.workOrders.approvedTtlMinutes === 120 ? {} : { workOrders: { approvedTtlMinutes: policy.workOrders.approvedTtlMinutes } }),
     reaper: {
       enabled: policy.reaper.enabled,
       intervalMinutes: policy.reaper.intervalMinutes,

@@ -452,7 +452,25 @@ export interface ConductorPolicy {
    * feature is off. Its seat's model must differ from every reviewer seat's model.
    */
   readonly escalationSeat?: string;
+  /**
+   * CB41: how many CI-fix rounds a run gets when its required CI fails only on non-test quality
+   * checks after its review rounds are spent; 0..2, default 1, independent of the review rounds.
+   */
+  readonly ciFixRounds?: number;
   readonly reaper?: ConductorReaperPolicy;
+  /** C2: how the conductor treats approved work orders that never get a run. */
+  readonly workOrders?: ConductorWorkOrdersPolicy;
+}
+
+/** The v2 `policy.conductor.workOrders` block as written (C2); absent fields default. */
+export interface ConductorWorkOrdersPolicy {
+  /** Minutes an approved work order may wait without a run before the conductor releases it; 5..10080, default 120. */
+  readonly approvedTtlMinutes?: number;
+}
+
+/** The effective `policy.conductor.workOrders` block: every field present. */
+export interface ResolvedConductorWorkOrdersPolicy {
+  readonly approvedTtlMinutes: number;
 }
 
 /** Where an exported span went (telemetry plan §3.9): recorded in each `exported@<route>` disposition. */
@@ -529,7 +547,10 @@ export interface ResolvedConductorPolicy {
   readonly stopGraceMinutes: number;
   readonly phantomRunGraceMinutes: number;
   readonly premergeMode: ConductorPremergeMode;
+  /** CB41: the CI-fix round budget (0..2, default 1). */
+  readonly ciFixRounds: number;
   readonly reaper: ResolvedConductorReaperPolicy;
+  readonly workOrders: ResolvedConductorWorkOrdersPolicy;
 }
 
 /** A seat role whose starting seat may rotate across a project's lanes (MCP tooling plan §3.5.2, D4). */

@@ -41,7 +41,7 @@ export const REVIEW_UNAVAILABLE_CODES = [
   'seat-none', 'seat-ambiguous', 'seat-implementer', 'seat-tool-no-transport', 'seat-variant-unsupported',
   'same-family', 'transport-missing', 'transport-failed',
   'timeout', 'transport',
-  'seat-busy',
+  'seat-busy', 'review-base-mismatch',
 ] as const;
 export type ReviewUnavailableCode = (typeof REVIEW_UNAVAILABLE_CODES)[number];
 

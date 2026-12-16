@@ -27,10 +27,28 @@ import type { AcceptanceSpecOptions, GateCommand } from './value-objects/Accepta
  * test:bin, and the e2e job's test:e2e. `yarn test` is the full `turbo test`
  * — a filtered `--filter=...` variant is upgraded to it, never kept.
  */
+export const BASE_SCOPED_GATE_SCRIPTS: readonly string[] = [
+  'scripts/check-duplication.mjs',
+  'scripts/check-matcherless-expect.mjs',
+];
+
+/**
+ * Whether one argv is exactly a base-scoped gate script with no arguments: the gate appends
+ * `--base <the lane's base commit>` when it runs it, so the check covers only the lane's own
+ * changes. Any other argv (including one that already carries arguments) is left untouched.
+ */
+export function isBaseScopedGateCommand(argv: readonly string[]): boolean {
+  return argv.length === 2 && argv[0] === 'node' && BASE_SCOPED_GATE_SCRIPTS.includes(argv[1]);
+}
+
 export const CI_PARITY_GATE_ARGV: readonly (readonly string[])[] = [
   ['yarn', 'check:model-family-fixtures'],
   ['node', 'scripts/check-turbo-env.mjs'],
   ['node', 'scripts/check-hostile-input-ratchet.mjs'],
+  // SonarCloud-gate parity at round 0: duplicated-lines density of the new code and
+  // matcherless `expect(x)` calls, both over the lane's own changes since its base commit.
+  ['node', 'scripts/check-duplication.mjs'],
+  ['node', 'scripts/check-matcherless-expect.mjs'],
   ['yarn', 'build'],
   ['yarn', 'typecheck'],
   ['yarn', 'lint'],
@@ -40,6 +58,15 @@ export const CI_PARITY_GATE_ARGV: readonly (readonly string[])[] = [
   ['yarn', 'test:bin'],
   ['yarn', 'test:e2e'],
 ];
+
+/**
+ * The gate set frozen into runs started before the two Sonar-parity commands were added. A run's
+ * frozen spec is never rewritten, so its gate must keep CI-ordered (sequential) treatment; only
+ * runs frozen after the change carry the current set.
+ */
+export const CI_PARITY_GATE_ARGV_V1: readonly (readonly string[])[] = CI_PARITY_GATE_ARGV.filter(
+  (argv) => !isBaseScopedGateCommand(argv),
+);
 
 /** The fixed refusal when the parity set cannot fit under the command cap. */
 export const CI_PARITY_LIMIT_REASON =
@@ -231,10 +258,10 @@ export function isFilteredTestCommand(argv: readonly string[]): boolean {
  * run it sequentially even when the host declares more than one slot.
  */
 export function isCiOrderedGateCommandList(commands: readonly GateCommand[]): boolean {
-  if (commands.length < CI_PARITY_GATE_ARGV.length) {
-    return false;
-  }
-  return CI_PARITY_GATE_ARGV.every((argv, index) => gateArgvEquals(commands[index].argv, argv));
+  return [CI_PARITY_GATE_ARGV, CI_PARITY_GATE_ARGV_V1].some(
+    (set) =>
+      commands.length >= set.length && set.every((argv, index) => gateArgvEquals(commands[index].argv, argv)),
+  );
 }
 
 export interface CiGateParityInput {
