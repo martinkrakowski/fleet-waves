@@ -22,6 +22,7 @@ import { isOwnedPath } from '../../../domain/park-class.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import {
   isLaneRunReviewUnreachableDetail,
+  LANE_RUN_STALE_BASE_MAX_ATTEMPTS,
   LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS,
   laneRunFreshReviewFact,
   laneRunReviewKeyFailed,
@@ -1009,6 +1010,12 @@ export async function performReview(
         ? priorRetry.count
         : 0;
     const nextCount = priorCount + 1;
+    // CRI C6: a workspace base that is not the run's recorded base cannot heal by waiting. Two
+    // consecutive mismatches on the same head park `stale-base`, so the retry-budget exemption
+    // never loops, whichever transport raised it.
+    if (outcome.detail === 'review-base-mismatch' && nextCount >= LANE_RUN_STALE_BASE_MAX_ATTEMPTS && !inFlight) {
+      return performPark(ctx, record, 'stale-base', null, gathered.facts.state, request);
+    }
     if (nextCount >= LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS && !inFlight) {
       return performPark(ctx, record, 'review-seat-unavailable', null, gathered.facts.state, request);
     }

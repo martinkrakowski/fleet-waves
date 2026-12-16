@@ -416,6 +416,7 @@ describe('CX2: a parked run whose PR merged with the lane head goes to merged, f
     'base-refresh-needed': { qualifier: null, parkedFrom: 'gating' },
     'base-refresh-conflict': { qualifier: null, parkedFrom: 'gating' },
     'ci-unreadable': { qualifier: null, parkedFrom: 'watching-ci' },
+    'stale-base': { qualifier: null, parkedFrom: 'code-review' },
     'intent-key-spent': { qualifier: null, parkedFrom: 'collecting' },
     'second-review-unavailable': { qualifier: null, parkedFrom: 'accepting' },
   };

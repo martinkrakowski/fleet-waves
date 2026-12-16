@@ -6,6 +6,7 @@
  * prior findings into a prompt section. Pure: the nonce arrives as an input.
  */
 
+import { chunkLongLines } from './review-input.js';
 import { wrapUntrusted } from './untrusted-input.js';
 
 /** One finding of the previous review round, as the reviewer is shown it. */
@@ -87,5 +88,5 @@ export function boundedFixDiff(text: string | null | undefined): string | null {
   if (typeof text !== 'string' || text.trim() === '') {
     return null;
   }
-  return Buffer.byteLength(text, 'utf8') > MAX_RE_REVIEW_FIX_DIFF_BYTES ? null : text;
+  return Buffer.byteLength(text, 'utf8') > MAX_RE_REVIEW_FIX_DIFF_BYTES ? null : chunkLongLines(text);
 }
