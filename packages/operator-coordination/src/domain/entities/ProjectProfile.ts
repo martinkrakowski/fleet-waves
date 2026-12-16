@@ -210,114 +210,118 @@ export class ProjectProfile {
       if (!isValidHostName(key) || FORBIDDEN_FIELD_PATTERN.test(key)) {
         throw new Error(`ProjectProfile clone host name is invalid: ${key}`);
       }
-      // The same wrapped shape check as the map itself: a revoked Proxy as a
-      // clone value throws from `Array.isArray` and is refused with the
-      // clone's own error.
-      let cloneShape = false;
-      try {
-        cloneShape = typeof clone === 'object' && clone !== null && !Array.isArray(clone);
-      } catch {
-        cloneShape = false;
-      }
-      if (!cloneShape) {
-        throw new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
-      }
-      const holder = clone as object;
-      // The clone's enumerable string keys are counted and checked before any
-      // descriptor or value is read. Object.keys may materialize every own key
-      // first, so the accepted cost is the clone's own-key count; no getter,
-      // setter or value read happens before the count and name checks pass.
-      // A symbol key is ignored, as before.
-      let cloneKeys: string[];
-      try {
-        cloneKeys = Object.keys(holder);
-      } catch {
-        throw new Error(unknownCloneKeysMessage(key));
-      }
-      if (cloneKeys.length > 3) {
-        throw new Error(unknownCloneKeysMessage(key));
-      }
-      for (const cloneKey of cloneKeys) {
-        if (!ALLOWED_CLONE_KEYS.has(cloneKey)) {
-          throw new Error(unknownCloneKeysMessage(key));
-        }
-      }
-      // Reads one clone field through its own descriptor, so a getter or
-      // setter never runs. A throwing descriptor trap is reported with the
-      // error of that field (normalised-path for path and worktreeRoot,
-      // barePath for barePath), never as an unknown clone key. The accepted
-      // cost is one plural descriptor materialization per clone — its own-key
-      // count once — because a per-field singular descriptor read would spend
-      // another counted hostile-input site per field. When the
-      // materialization is refused by a hostile trap, the refusal is
-      // attributed per field by probing that one field with
-      // `propertyIsEnumerable`, itself a single-key descriptor read: the
-      // first field whose own read throws carries that field's error, and no
-      // value or getter is ever touched.
-      const pathsError = new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
-      const bareError = new Error(barePathMessage(key));
-      const fieldErrorOf = (name: string): Error => (name === 'barePath' ? bareError : pathsError);
-      let descriptors: Record<string, PropertyDescriptor> | null;
-      try {
-        descriptors = Object.getOwnPropertyDescriptors(holder);
-      } catch {
-        descriptors = null;
-      }
-      if (descriptors === null) {
-        for (const name of ['path', 'worktreeRoot', 'barePath'] as const) {
-          try {
-            Object.prototype.propertyIsEnumerable.call(holder, name);
-          } catch {
-            throw fieldErrorOf(name);
-          }
-        }
-        throw pathsError;
-      }
-      const dataValue = (name: string): { present: boolean; value: unknown } => {
-        const descriptor = descriptors[name];
-        if (descriptor === undefined) {
-          return { present: false, value: undefined };
-        }
-        if (descriptor.get !== undefined || descriptor.set !== undefined) {
-          throw fieldErrorOf(name);
-        }
-        return { present: true, value: descriptor.value };
-      };
-      const pathRead = dataValue('path');
-      const worktreeRead = dataValue('worktreeRoot');
-      if (!isNormalisedAbsolutePath(pathRead.value)) {
-        throw new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
-      }
-      if (!isNormalisedAbsolutePath(worktreeRead.value)) {
-        throw new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
-      }
-      const clonePath = pathRead.value as string;
-      const worktreeRoot = worktreeRead.value as string;
-      if (worktreeRoot === clonePath || worktreeRoot.startsWith(clonePath + '/')) {
-        throw new Error(`ProjectProfile clone ${key} worktreeRoot must be outside the clone`);
-      }
-      const bareRead = dataValue('barePath');
-      if (bareRead.present) {
-        if (!isRelayPath(bareRead.value)) {
-          throw new Error(barePathMessage(key));
-        }
-        const barePath = bareRead.value as string;
-        if (pathsCollide(barePath, clonePath) || pathsCollide(barePath, worktreeRoot)) {
-          throw new Error(barePathMessage(key));
-        }
-      }
       Object.defineProperty(copy, key, {
-        value: {
-          path: clonePath,
-          worktreeRoot,
-          ...(bareRead.present ? { barePath: bareRead.value } : {}),
-        },
+        value: ProjectProfile.readClone(key, clone),
         enumerable: true,
         writable: true,
         configurable: true,
       });
     }
     return Object.freeze(copy);
+  }
+
+  private static readClone(key: string, clone: unknown): ClonePaths {
+    // The same wrapped shape check as the map itself: a revoked Proxy as a
+    // clone value throws from `Array.isArray` and is refused with the
+    // clone's own error.
+    let cloneShape = false;
+    try {
+      cloneShape = typeof clone === 'object' && clone !== null && !Array.isArray(clone);
+    } catch {
+      cloneShape = false;
+    }
+    if (!cloneShape) {
+      throw new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
+    }
+    const holder = clone as object;
+    // The clone's enumerable string keys are counted and checked before any
+    // descriptor or value is read. Object.keys may materialize every own key
+    // first, so the accepted cost is the clone's own-key count; no getter,
+    // setter or value read happens before the count and name checks pass.
+    // A symbol key is ignored, as before.
+    let cloneKeys: string[];
+    try {
+      cloneKeys = Object.keys(holder);
+    } catch {
+      throw new Error(unknownCloneKeysMessage(key));
+    }
+    if (cloneKeys.length > 3) {
+      throw new Error(unknownCloneKeysMessage(key));
+    }
+    for (const cloneKey of cloneKeys) {
+      if (!ALLOWED_CLONE_KEYS.has(cloneKey)) {
+        throw new Error(unknownCloneKeysMessage(key));
+      }
+    }
+    // Reads one clone field through its own descriptor, so a getter or
+    // setter never runs. A throwing descriptor trap is reported with the
+    // error of that field (normalised-path for path and worktreeRoot,
+    // barePath for barePath), never as an unknown clone key. The accepted
+    // cost is one plural descriptor materialization per clone — its own-key
+    // count once — because a per-field singular descriptor read would spend
+    // another counted hostile-input site per field. When the
+    // materialization is refused by a hostile trap, the refusal is
+    // attributed per field by probing that one field with
+    // `propertyIsEnumerable`, itself a single-key descriptor read: the
+    // first field whose own read throws carries that field's error, and no
+    // value or getter is ever touched.
+    const pathsError = new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
+    const bareError = new Error(barePathMessage(key));
+    const fieldErrorOf = (name: string): Error => (name === 'barePath' ? bareError : pathsError);
+    let descriptors: Record<string, PropertyDescriptor> | null;
+    try {
+      descriptors = Object.getOwnPropertyDescriptors(holder);
+    } catch {
+      descriptors = null;
+    }
+    if (descriptors === null) {
+      for (const name of ['path', 'worktreeRoot', 'barePath'] as const) {
+        try {
+          Object.prototype.propertyIsEnumerable.call(holder, name);
+        } catch {
+          throw fieldErrorOf(name);
+        }
+      }
+      throw pathsError;
+    }
+    const dataValue = (name: string): { present: boolean; value: unknown } => {
+      const descriptor = descriptors[name];
+      if (descriptor === undefined) {
+        return { present: false, value: undefined };
+      }
+      if (descriptor.get !== undefined || descriptor.set !== undefined) {
+        throw fieldErrorOf(name);
+      }
+      return { present: true, value: descriptor.value };
+    };
+    const pathRead = dataValue('path');
+    const worktreeRead = dataValue('worktreeRoot');
+    if (!isNormalisedAbsolutePath(pathRead.value)) {
+      throw new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
+    }
+    if (!isNormalisedAbsolutePath(worktreeRead.value)) {
+      throw new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
+    }
+    const clonePath = pathRead.value as string;
+    const worktreeRoot = worktreeRead.value as string;
+    if (worktreeRoot === clonePath || worktreeRoot.startsWith(clonePath + '/')) {
+      throw new Error(`ProjectProfile clone ${key} worktreeRoot must be outside the clone`);
+    }
+    const bareRead = dataValue('barePath');
+    if (bareRead.present) {
+      if (!isRelayPath(bareRead.value)) {
+        throw new Error(barePathMessage(key));
+      }
+      const barePath = bareRead.value as string;
+      if (pathsCollide(barePath, clonePath) || pathsCollide(barePath, worktreeRoot)) {
+        throw new Error(barePathMessage(key));
+      }
+    }
+    return {
+      path: clonePath,
+      worktreeRoot,
+      ...(bareRead.present ? { barePath: bareRead.value as string } : {}),
+    };
   }
 
   private static readGateProcedures(gateProcedures: ProjectProfileInput['gateProcedures']): readonly string[] {

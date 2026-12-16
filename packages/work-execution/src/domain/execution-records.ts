@@ -289,6 +289,96 @@ function isRealGuardTimestamp(value: string): boolean {
   return !Number.isNaN(parsed.getTime()) && parsed.toISOString() === value;
 }
 
+/** Reads the handoff lane host; `null` is invalid. Fixed-shape input, constant cost. */
+function readHandoffLaneHost(value: unknown): AttemptRunnerRecord | null {
+    const laneHostSnap = readPlainRecordWithOptionalKeys(
+      value,
+      LANE_HOST_REQUIRED_KEYS,
+      LANE_HOST_OPTIONAL_KEYS,
+    );
+    if (laneHostSnap === null) {
+      return null;
+    }
+    // `kind` is never defaulted: a missing, `agy` or wrong-case value is invalid.
+    if (laneHostSnap.kind !== 'opencode') {
+      return null;
+    }
+    const remotePort = laneHostSnap.remotePort;
+    if (
+      remotePort !== null &&
+      (!Number.isInteger(remotePort) ||
+        (remotePort as number) < 1 ||
+        (remotePort as number) > 65535 ||
+        Object.is(remotePort, -0))
+    ) {
+      return null;
+    }
+    const host = laneHostSnap.host;
+    if (
+      host !== null &&
+      (typeof host !== 'string' || host.length < 1 || host.length > 128 || !isSafeSshHost(host))
+    ) {
+      return null;
+    }
+    const hostName = laneHostSnap.hostName;
+    if (hostName !== null && (typeof hostName !== 'string' || !isValidHostName(hostName))) {
+      return null;
+    }
+    for (const field of ['agent', 'model', 'variant'] as const) {
+      if (!isNullableShortText(laneHostSnap[field])) {
+        return null;
+      }
+    }
+    if (Object.hasOwn(laneHostSnap, 'useFreeSeats')) {
+      if (typeof laneHostSnap.useFreeSeats !== 'boolean') {
+        return null;
+      }
+    }
+    return Object.freeze({
+      kind: 'opencode',
+      remotePort: remotePort as number | null,
+      host: host as string | null,
+      hostName: hostName as string | null,
+      agent: laneHostSnap.agent as string | null,
+      model: laneHostSnap.model as string | null,
+      variant: laneHostSnap.variant as string | null,
+      ...(Object.hasOwn(laneHostSnap, 'useFreeSeats')
+        ? { useFreeSeats: laneHostSnap.useFreeSeats as boolean }
+        : {}),
+    });
+}
+
+/** Validates the head and timestamp fields of a handoff snapshot. */
+function handoffHeadsAreValid(snap: Record<string, unknown>): boolean {
+    const expectedParentHead = snap.expectedParentHead;
+    if (
+      typeof expectedParentHead !== 'string' ||
+      expectedParentHead.length !== 40 ||
+      !HEAD_PATTERN.test(expectedParentHead)
+    ) {
+      return false;
+    }
+    for (const field of ['preGuardVerifiedAtIso', 'postGuardVerifiedAtIso'] as const) {
+      const timestamp = snap[field];
+      if (
+        timestamp !== null &&
+        (typeof timestamp !== 'string' || !isRealGuardTimestamp(timestamp))
+      ) {
+        return false;
+      }
+    }
+    const fetchedHeadCommit = snap.fetchedHeadCommit;
+    if (fetchedHeadCommit !== null) {
+      if (typeof fetchedHeadCommit !== 'string' || !HEAD_PATTERN.test(fetchedHeadCommit)) {
+        return false;
+      }
+      if (fetchedHeadCommit === expectedParentHead) {
+        return false;
+      }
+    }
+  return true;
+}
+
 /**
  * Parses one `handoff` value (plan §2.5). Never throws, never runs an
  * accessor: the two plain-record readers read values through their own
@@ -309,48 +399,9 @@ export function readAttemptHandoff(value: unknown): AttemptHandoffRead {
     if (snap === null) {
       return { kind: 'invalid' };
     }
-    const laneHostSnap = readPlainRecordWithOptionalKeys(
-      snap.laneHost,
-      LANE_HOST_REQUIRED_KEYS,
-      LANE_HOST_OPTIONAL_KEYS,
-    );
-    if (laneHostSnap === null) {
+    const laneHost = readHandoffLaneHost(snap.laneHost);
+    if (laneHost === null) {
       return { kind: 'invalid' };
-    }
-    // `kind` is never defaulted: a missing, `agy` or wrong-case value is invalid.
-    if (laneHostSnap.kind !== 'opencode') {
-      return { kind: 'invalid' };
-    }
-    const remotePort = laneHostSnap.remotePort;
-    if (
-      remotePort !== null &&
-      (!Number.isInteger(remotePort) ||
-        (remotePort as number) < 1 ||
-        (remotePort as number) > 65535 ||
-        Object.is(remotePort, -0))
-    ) {
-      return { kind: 'invalid' };
-    }
-    const host = laneHostSnap.host;
-    if (
-      host !== null &&
-      (typeof host !== 'string' || host.length < 1 || host.length > 128 || !isSafeSshHost(host))
-    ) {
-      return { kind: 'invalid' };
-    }
-    const hostName = laneHostSnap.hostName;
-    if (hostName !== null && (typeof hostName !== 'string' || !isValidHostName(hostName))) {
-      return { kind: 'invalid' };
-    }
-    for (const field of ['agent', 'model', 'variant'] as const) {
-      if (!isNullableShortText(laneHostSnap[field])) {
-        return { kind: 'invalid' };
-      }
-    }
-    if (Object.hasOwn(laneHostSnap, 'useFreeSeats')) {
-      if (typeof laneHostSnap.useFreeSeats !== 'boolean') {
-        return { kind: 'invalid' };
-      }
     }
     const laneWorktreePath = snap.laneWorktreePath;
     const bareClonePath = snap.bareClonePath;
@@ -360,54 +411,19 @@ export function readAttemptHandoff(value: unknown): AttemptHandoffRead {
     if (handoffPathsCollide(laneWorktreePath as string, bareClonePath as string)) {
       return { kind: 'invalid' };
     }
-    const expectedParentHead = snap.expectedParentHead;
-    if (
-      typeof expectedParentHead !== 'string' ||
-      expectedParentHead.length !== 40 ||
-      !HEAD_PATTERN.test(expectedParentHead)
-    ) {
+    if (!handoffHeadsAreValid(snap)) {
       return { kind: 'invalid' };
     }
-    for (const field of ['preGuardVerifiedAtIso', 'postGuardVerifiedAtIso'] as const) {
-      const timestamp = snap[field];
-      if (
-        timestamp !== null &&
-        (typeof timestamp !== 'string' || !isRealGuardTimestamp(timestamp))
-      ) {
-        return { kind: 'invalid' };
-      }
-    }
-    const fetchedHeadCommit = snap.fetchedHeadCommit;
-    if (fetchedHeadCommit !== null) {
-      if (typeof fetchedHeadCommit !== 'string' || !HEAD_PATTERN.test(fetchedHeadCommit)) {
-        return { kind: 'invalid' };
-      }
-      if (fetchedHeadCommit === expectedParentHead) {
-        return { kind: 'invalid' };
-      }
-    }
-    const laneHost: AttemptRunnerRecord = Object.freeze({
-      kind: 'opencode',
-      remotePort: remotePort as number | null,
-      host: host as string | null,
-      hostName: hostName as string | null,
-      agent: laneHostSnap.agent as string | null,
-      model: laneHostSnap.model as string | null,
-      variant: laneHostSnap.variant as string | null,
-      ...(Object.hasOwn(laneHostSnap, 'useFreeSeats')
-        ? { useFreeSeats: laneHostSnap.useFreeSeats as boolean }
-        : {}),
-    });
     return {
       kind: 'valid',
       handoff: Object.freeze({
         laneHost,
         laneWorktreePath: laneWorktreePath as string,
         bareClonePath: bareClonePath as string,
-        expectedParentHead,
+        expectedParentHead: snap.expectedParentHead as string,
         preGuardVerifiedAtIso: snap.preGuardVerifiedAtIso as string | null,
         postGuardVerifiedAtIso: snap.postGuardVerifiedAtIso as string | null,
-        fetchedHeadCommit: fetchedHeadCommit as string | null,
+        fetchedHeadCommit: snap.fetchedHeadCommit as string | null,
       }),
     };
   } catch {
