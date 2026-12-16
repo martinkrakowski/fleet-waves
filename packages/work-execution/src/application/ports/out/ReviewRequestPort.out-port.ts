@@ -177,7 +177,8 @@ export interface RecordOutOfScopeRequest {
   readonly candidateHeadSha: string;
   readonly findingIds: readonly string[];
   /** `follow-up`: the findings are re-review follow-ups, not out-of-path ones; the fixed reason and evidence reference differ. */
-  readonly basis?: 'follow-up';
+  readonly basis?: 'follow-up' | 'superseded';
+  /** `superseded` (CRI C7): the receipt was discarded for an unresolvable citation and its head re-reviewed; the later receipt alone decides. */
   readonly nowIso?: string;
 }
 

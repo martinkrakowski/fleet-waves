@@ -379,6 +379,7 @@ function isAttemptSubjectBoundTo(
 /** The fixed out-of-scope reason (KF-33b2): never reviewer text. */
 const OUT_OF_SCOPE_REASON = 'not a file this lane changed (conductor scope rule)';
 /** The fixed follow-up reason (owner decision 2026-12-15): never reviewer text. */
+const SUPERSEDED_REASON = 'receipt discarded for an unresolvable citation; the head was re-reviewed (conductor citation rule)';
 const FOLLOW_UP_REASON = 'new finding outside the re-review scope; recorded as a follow-up (conductor re-review rule)';
 
 const MAX_RE_REVIEW_FINDINGS = 50;
@@ -1987,8 +1988,10 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
     if (!valid) {
       return { outcome: 'refused' };
     }
-    const followUp = ownValue(request, 'basis') === 'follow-up';
-    const evidenceRef = (followUp ? 'followup:' : 'scope:') + request.candidateHeadSha.slice(0, 12);
+    const basis = ownValue(request, 'basis');
+    const followUp = basis === 'follow-up';
+    const superseded = basis === 'superseded';
+    const evidenceRef = (superseded ? 'superseded:' : followUp ? 'followup:' : 'scope:') + request.candidateHeadSha.slice(0, 12);
     const recordedAtIso = request.nowIso ?? new Date().toISOString();
     for (const findingId of request.findingIds) {
       const disposition: FindingDispositionRecord = {
@@ -1997,7 +2000,7 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
         findingId,
         candidateHeadSha: request.candidateHeadSha,
         state: 'out-of-scope',
-        reason: followUp ? FOLLOW_UP_REASON : OUT_OF_SCOPE_REASON,
+        reason: superseded ? SUPERSEDED_REASON : followUp ? FOLLOW_UP_REASON : OUT_OF_SCOPE_REASON,
         evidenceRef,
         recordedBy: 'conductor',
         recordedAtIso,

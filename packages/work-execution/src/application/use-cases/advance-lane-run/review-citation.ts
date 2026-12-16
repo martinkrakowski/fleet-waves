@@ -78,5 +78,35 @@ export async function citationDecisionOf(
     return { reReview: false, stands: false };
   }
   const citation = await citationCheckOf(ctx, runId, prior, head, receipt.findings);
+  if (citation === 'reReview' && !(await supersedeReceipt(ctx, prior, head, receipt.findings))) {
+    // Without the supersede the discarded receipt would keep blocking acceptance after a passing
+    // re-review, so the re-review is not asked for: the receipt stands as it does today.
+    return { reReview: false, stands: false };
+  }
   return { reReview: citation === 'reReview', stands: citation === 'stands' };
+}
+
+/**
+ * Marks the discarded receipt's blocking findings superseded in the evidence assessment, so only the
+ * re-review's receipt for the head decides acceptance. The receipt and its journal result stay for audit.
+ * False when the port cannot record it.
+ */
+async function supersedeReceipt(
+  ctx: AdvanceStepContext,
+  prior: AttemptRecord,
+  head: string,
+  findings: readonly ReviewRequestFinding[],
+): Promise<boolean> {
+  const port = ctx.deps.reviewRequest;
+  const findingIds = findings
+    .filter((finding) => finding.severity === 'blocker' || finding.severity === 'major')
+    .map((finding) => finding.findingId);
+  if (port?.recordOutOfScope === undefined || findingIds.length === 0) {
+    return false;
+  }
+  try {
+    return (await port.recordOutOfScope({ attemptId: prior.id, candidateHeadSha: head, findingIds, basis: 'superseded' })).outcome === 'recorded';
+  } catch {
+    return false;
+  }
 }

@@ -234,4 +234,49 @@ describe('EvidenceAssessment entity', () => {
       expect(EvidenceAssessment.create(props).success).toBe(true);
     });
   });
+
+  describe('a receipt superseded by a citation re-review (CRI C7)', () => {
+    const receiptOf = (id: string, result: 'pass' | 'fail', findingIds: readonly string[]): ReviewReceiptRecord => ({
+      id,
+      assessmentId: 'asm-1',
+      projectId: 'proj-1',
+      attemptId: 'att-1',
+      candidateHeadSha: HEAD,
+      reviewerModel: 'provider-a/other-reviewer',
+      implementerModel: 'provider-b/model-implementer',
+      readOnlyVerified: true,
+      result,
+      evidenceRef: 'n/a',
+      policyRevision: 'pol-1',
+      completedAtIso: '2026-10-15T12:00:00.000Z',
+      findings: findingIds.map((findingId) => ({
+        findingId, severity: 'major' as const, summary: 'x', filePath: 'src/nowhere.ts', line: 3, state: 'unresolved' as const,
+        dispositionReason: null, dispositionEvidenceRef: null,
+      })),
+    } as ReviewReceiptRecord);
+    const superseded = (findingId: string): FindingDispositionRecord => ({
+      id: 'disp-' + findingId, assessmentId: 'asm-1', findingId, candidateHeadSha: HEAD, state: 'out-of-scope',
+      reason: 'receipt discarded for an unresolvable citation; the head was re-reviewed (conductor citation rule)',
+      evidenceRef: 'superseded:111111111111', recordedBy: 'conductor', recordedAtIso: '2026-10-15T12:00:00.000Z',
+    });
+
+    it('the discarded receipt blocks acceptance until it is superseded, then only the re-review decides', () => {
+      const receipts = [receiptOf('rr-1', 'fail', ['rr-1:f-1']), receiptOf('rr-2', 'pass', [])];
+      const unsuperseded = EvidenceAssessment.create(sampleProps({ requiredChecks: [], reviewReceipts: receipts })).value!;
+      expect(unsuperseded.unresolvedFindingIds()).toEqual(['rr-1:f-1']);
+      const withSupersede = EvidenceAssessment.create(
+        sampleProps({ requiredChecks: [], reviewReceipts: receipts, findingDispositions: [superseded('rr-1:f-1')] }),
+      ).value!;
+      expect(withSupersede.unresolvedFindingIds()).toEqual([]);
+      expect(withSupersede.collectBlockers()).toEqual([]);
+    });
+
+    it('a real blocker in the re-review still blocks after the first receipt is superseded', () => {
+      const receipts = [receiptOf('rr-1', 'fail', ['rr-1:f-1']), receiptOf('rr-2', 'fail', ['rr-2:f-1'])];
+      const assessment = EvidenceAssessment.create(
+        sampleProps({ requiredChecks: [], reviewReceipts: receipts, findingDispositions: [superseded('rr-1:f-1')] }),
+      ).value!;
+      expect(assessment.unresolvedFindingIds()).toEqual(['rr-2:f-1']);
+    });
+  });
 });

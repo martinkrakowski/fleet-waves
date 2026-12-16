@@ -1982,6 +1982,21 @@ describe('review cause codes reach the run journal (RV2)', () => {
     ).resolves.toEqual({ outcome: 'refused' });
   });
 
+  it('CRI C7: basis superseded records an out-of-scope disposition with the superseded reference and reason', async () => {
+    const recorded: Array<{ disposition: { state: string; evidenceRef: string; reason: string; findingId: string } }> = [];
+    const adapter = new ReviewRequestAdapter({
+      recordFindingDisposition: async (request) => {
+        recorded.push(request as never);
+        return { outcome: 'recorded' } as never;
+      },
+    });
+    await expect(
+      adapter.recordOutOfScope!({ attemptId: 'a', candidateHeadSha: COMMIT_A, findingIds: ['r1:f-1'], basis: 'superseded' }),
+    ).resolves.toEqual({ outcome: 'recorded' });
+    expect(recorded[0]!.disposition).toMatchObject({ findingId: 'r1:f-1', state: 'out-of-scope', evidenceRef: 'superseded:' + COMMIT_A.slice(0, 12) });
+    expect(recorded[0]!.disposition.reason).toContain('unresolvable citation');
+  });
+
   it('RV2 fix (Luna 1): a findingIds array with a hole is refused before any disposition is recorded', async () => {
     const recorded: unknown[] = [];
     const adapter = new ReviewRequestAdapter({
@@ -4508,13 +4523,22 @@ describe('CRI C7: a blocking finding with an unresolvable citation gets one re-r
   const FABRICATED_LINE = { findingId: 'finding-fake-line', severity: 'major', summary: 'past the end', filePath: 'src/ex.ts', line: 900 } as const;
 
   async function citationHarness(): Promise<Harness> {
+    superseded.length = 0;
     const harness = await makeHarness(runRecord(), [collectedAttempt()]);
     await conduct(harness, 'code-review', NOW);
     Object.assign(harness.deps, {
       artifactPort: { ...harness.deps.artifactPort, readFileLineCount: async () => 40 },
+      reviewRequest: {
+        ...harness.deps.reviewRequest,
+        recordOutOfScope: async (request: RecordOutOfScopeRequest): Promise<RecordOutOfScopeResult> => {
+          superseded.push(request);
+          return { outcome: 'recorded' };
+        },
+      },
     });
     return harness;
   }
+  const superseded: RecordOutOfScopeRequest[] = [];
 
   function answerWith(harness: Harness, ...rounds: ReadonlyArray<readonly ReviewRequestFinding[]>): void {
     let call = 0;
@@ -4527,12 +4551,38 @@ describe('CRI C7: a blocking finding with an unresolvable citation gets one re-r
 
   it('a fabricated file triggers one re-review, journalled as an unreadable review with the fixed detail', async () => {
     const harness = await citationHarness();
-    answerWith(harness, [FABRICATED_FILE], []);
+    let call = 0;
+    harness.setReviewAnswer(async (request) => ({
+      outcome: 'receipt',
+      receipt: call++ === 0 ? receiptFor(request, 'failed', [FABRICATED_FILE]) : receiptFor(request, 'passed'),
+    }));
     const first = await advance(harness);
     expect(first).toMatchObject({ outcome: 'acted', step: 'code-review', reasonCode: 'review-unknown', detail: 'citation-invalid' });
     const second = await advance(harness);
     expect(second).toMatchObject({ outcome: 'acted', step: 'code-review', key: reviewKey('code-review', 0, HEAD12_A) + '/retry1' });
     expect(harness.reviewRequests.filter((request) => request.kind === 'code-review')).toHaveLength(2);
+    // The discarded receipt's blocking finding is superseded (kept in the journal), so only the re-review decides.
+    expect(superseded).toEqual([expect.objectContaining({ findingIds: ['finding-fake-file'], basis: 'superseded', candidateHeadSha: COMMIT_A })]);
+    // The re-review passed: the run goes on to acceptance, with the discarded receipt in the journal as review-unknown.
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'accepting' });
+    expect((await harness.runJournal.listForRun(RUN_ID)).some((entry) => entry.detail === 'citation-invalid')).toBe(true);
+  });
+
+  it('a real blocker in the re-review after a superseded receipt still fails the head', async () => {
+    const harness = await citationHarness();
+    answerWith(harness, [FABRICATED_FILE], [REAL]);
+    await advance(harness);
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'review-failed' });
+    expect(superseded).toHaveLength(1);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+  });
+
+  it('without a way to record the supersede the receipt stands and no re-review is asked for', async () => {
+    const harness = await citationHarness();
+    Object.assign(harness.deps, { reviewRequest: { ...harness.deps.reviewRequest, recordOutOfScope: undefined } });
+    answerWith(harness, [FABRICATED_FILE]);
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'review-failed' });
+    expect(harness.reviewRequests.filter((request) => request.kind === 'code-review')).toHaveLength(1);
   });
 
   it('a line past the end of the cited file triggers the re-review too', async () => {
