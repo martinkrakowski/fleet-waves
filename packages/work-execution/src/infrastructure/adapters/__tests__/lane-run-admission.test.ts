@@ -1173,6 +1173,20 @@ describe('LaneRunAdmissionAdapter project host rule (CB2b)', () => {
     expect(harness.adapter.hostServesProject('gone', PLATFORM_SCOPE)).toMatchObject({ serves: false });
   });
 
+  it.each(['draining', 'absent'] as const)('test CB33-1 (%s): a listed host marked %s does not serve a held reservation', (availability) => {
+    const harness = makeHarness({ candidateHosts: [{ ...CANDIDATE_HOSTS[0], availability }] });
+    expect(harness.adapter.hostServesProject(HOST_NAME, OTHER_SCOPE)).toMatchObject({ serves: false });
+  });
+
+  it('test CB33-2: a held slot at or past the host lane budget does not serve; one inside it does', () => {
+    const harness = makeHarness({ candidateHosts: [{ ...CANDIDATE_HOSTS[0], maxLanes: 2 }] });
+    expect(harness.adapter.hostServesProject(HOST_NAME, OTHER_SCOPE, 1)).toEqual({ serves: true });
+    expect(harness.adapter.hostServesProject(HOST_NAME, OTHER_SCOPE, 2)).toMatchObject({ serves: false });
+    expect(harness.adapter.hostServesProject(HOST_NAME, OTHER_SCOPE)).toEqual({ serves: true });
+    const reduced = makeHarness({ candidateHosts: [{ ...CANDIDATE_HOSTS[0], maxLanes: 1 }] });
+    expect(reduced.adapter.hostServesProject(HOST_NAME, OTHER_SCOPE, 1)).toMatchObject({ serves: false });
+  });
+
   it('test CB2b-6: admit refuses a run pinned to a host that does not serve a non-platform project', async () => {
     const harness = makeHarness({ profile: { repository: OTHER_REPOSITORY }, candidateHosts: [CANDIDATE_HOSTS[0], OTHER_HOST] });
     await harness.createRun(runRecord(RUN_A_ID, ['attempt-example-1', 'attempt-example-2']));
