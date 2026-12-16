@@ -154,6 +154,7 @@ import {
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   ListConductorPassesUseCase,
+  LabelLaneRunParkUseCase,
   ListLaneRunsUseCase,
   RecordShadowDayUseCase,
   evaluateShadowGrantCoverage,
@@ -1285,6 +1286,8 @@ export interface FleetCliRuntime {
     readonly listLaneRuns: ListLaneRunsUseCase;
     /** VZ5b: the recorded conductor passes newest first (conductor schedule --passes). */
     readonly listConductorPasses: ListConductorPassesUseCase;
+    /** CRI C8: the operator's park label (conductor park label); a journal append, no run lease. */
+    readonly labelLaneRunPark: LabelLaneRunParkUseCase;
     readonly resumeLaneRun: ResumeLaneRunUseCase;
     /** EX-2b: the operator-opt-in worktree reap (conductor reap --worktrees). */
     readonly reapLaneWorktrees: ReapLaneWorktreesUseCase;

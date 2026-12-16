@@ -23,7 +23,16 @@ export interface LaneRunJournalPort {
    * unverifiable token is refused as `stale-fence` with nothing written.
    * Without one, the legacy unfenced behaviour is kept exactly.
    */
-  append(entry: LaneRunJournalEntryRecord, fence?: FenceToken): Promise<LaneRunJournalAppendResult>;
+  append(
+    entry: LaneRunJournalEntryRecord,
+    fence?: FenceToken,
+    /**
+     * CRI C8: a check on the run's journal as it stands under the store's guard, immediately before the
+     * append; a false answer refuses `precondition-failed` and writes nothing. Honoured on the unfenced
+     * append only.
+     */
+    options?: { readonly precondition?: (entries: readonly LaneRunJournalEntryRecord[]) => boolean },
+  ): Promise<LaneRunJournalAppendResult>;
   /** Every entry whose runId is `runId`, in append order; [] for an unknown or malformed run id. */
   listForRun(runId: string): Promise<readonly LaneRunJournalEntryRecord[]>;
   /**
