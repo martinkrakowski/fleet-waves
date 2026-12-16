@@ -4,6 +4,7 @@ import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { CommandRunOptions, CommandRunResult, CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { ExecutorForHost } from '../ExecutorForHost.helper.js';
 import type { RunnerForAttemptHostSpec } from '../ConfirmRecordedHost.js';
+import { resolveReviewBase } from '@fleet/evidence-and-acceptance';
 import { AttemptReviewLocator, REVIEW_GIT_HARDENING } from '../AttemptReviewLocator.helper.js';
 
 const WORKTREE = '/srv/fleet/worktrees/att-1';
@@ -418,8 +419,7 @@ describe('AttemptReviewLocator', () => {
       '--no-color',
       '--no-ext-diff',
       '--no-textconv',
-      A40,
-      B40,
+      `${A40}...${B40}`,
       '--',
     ]);
   });
@@ -442,5 +442,66 @@ describe('AttemptReviewLocator', () => {
     const location = await locator.locate('att-1');
     await expect(location.readStatus()).resolves.toBe('');
     expect(calls[0]).toEqual(['git', '-C', WORKTREE, ...REVIEW_GIT_HARDENING, 'status', '--porcelain=v1']);
+  });
+
+  it('verifyBase is true only for an ancestor base with no merge in range, false for stale, rebased or merged heads, null on failure', async () => {
+    const script: Array<Partial<CommandRunResult>> = [
+      { exitCode: 0 }, { exitCode: 0, stdout: '0\n' }, // linear descendant
+      { exitCode: 1 }, // rebased onto newer main: base is no longer an ancestor
+      { exitCode: 0 }, { exitCode: 0, stdout: '2\n' }, // newer main merged in
+      { exitCode: 128 }, // unreadable
+    ];
+    const { executor, calls } = fakeLegacyExecutor((index) => script[index] ?? {});
+    const locator = makeLocator({ attempt: makeAttempt(), legacyExecutor: executor });
+    const location = await locator.locate('att-1');
+
+    await expect(location.verifyBase(B40, A40)).resolves.toBe(true);
+    await expect(location.verifyBase(B40, A40)).resolves.toBe(false);
+    await expect(location.verifyBase(B40, A40)).resolves.toBe(false);
+    await expect(location.verifyBase(B40, A40)).resolves.toBeNull();
+    await expect(location.verifyBase('main', A40)).resolves.toBe(false);
+    expect(calls).toHaveLength(6);
+    expect(calls[0]).toEqual([
+      'git', '-C', WORKTREE, ...REVIEW_GIT_HARDENING, 'merge-base', '--is-ancestor', B40, A40,
+    ]);
+    expect(calls[1]).toEqual([
+      'git', '-C', WORKTREE, ...REVIEW_GIT_HARDENING, 'rev-list', '--merges', '--count', `${B40}..${A40}`,
+    ]);
+  });
+
+  it('reprepare reads the record afresh on every call and never serves a cached base', async () => {
+    const { executor } = fakeLegacyExecutor(() => ({}));
+    let recorded = B40;
+    const locator = new AttemptReviewLocator({
+      findAttempt: async () => makeAttempt({ baseCommit: recorded }),
+      executorForHost: new ExecutorForHost({ hosts, legacyExecutor: executor }),
+      hosts,
+    });
+    const location = await locator.locate('att-1');
+    recorded = 'c'.repeat(40);
+    await expect(location.reprepare()).resolves.toBe('c'.repeat(40));
+    recorded = 'd'.repeat(40);
+    await expect(location.reprepare()).resolves.toBe('d'.repeat(40));
+  });
+
+  it('CRI C6: a head rebased onto newer main is refused; reprepare never adopts the fork point with origin/main', async () => {
+    const M = 'f'.repeat(40);
+    const calls: string[][] = [];
+    // The recorded base B is not an ancestor of the rebased head, and any merge-base query would answer M.
+    const executor: CommandExecutorPort = {
+      run: async (argv: readonly string[]) => {
+        calls.push([...argv]);
+        if (argv.includes('--is-ancestor')) {
+          return { exitCode: 1, stdout: '', stderr: '' } as CommandRunResult;
+        }
+        return { exitCode: 0, stdout: `${M}\n`, stderr: '' } as CommandRunResult;
+      },
+    } as unknown as CommandExecutorPort;
+    const locator = makeLocator({ attempt: makeAttempt(), legacyExecutor: executor });
+    const location = await locator.locate('att-1');
+    const base = await resolveReviewBase(location, A40);
+    expect(base).toBeNull();
+    await expect(location.reprepare()).resolves.toBe(B40);
+    expect(calls.some((argv) => argv.includes('merge-base') && !argv.includes('--is-ancestor'))).toBe(false);
   });
 });

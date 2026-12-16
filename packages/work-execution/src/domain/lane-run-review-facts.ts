@@ -22,16 +22,20 @@ const SKIPPED_REVIEW_FINAL_REASONS: ReadonlySet<string> = new Set(['seat-busy', 
 /**
  * The `no-receipt` detail tokens that prove the reviewer seat was never
  * reached (U3/F189): the worktree was occupied before dispatch
- * (`seat-busy`) or the SSH/HTTP/runner transport failed before reaching a
- * review reply (`transport`). Both are exempt from spending the review-retry
+ * (`seat-busy`), the SSH/HTTP/runner transport failed before reaching a
+ * review reply (`transport`), or the workspace base was not the run's
+ * recorded base so no review ran (`review-base-mismatch`). All are exempt from spending the review-retry
  * budget; `timeout`, `route-no-auth-file` and null are not.
  */
-export const LANE_RUN_REVIEW_UNREACHABLE_DETAILS: ReadonlySet<string> = new Set(['seat-busy', 'transport']);
+export const LANE_RUN_REVIEW_UNREACHABLE_DETAILS: ReadonlySet<string> = new Set(['seat-busy', 'transport', 'review-base-mismatch']);
 
 /** Type guard for `LANE_RUN_REVIEW_UNREACHABLE_DETAILS`. */
-export function isLaneRunReviewUnreachableDetail(detail: string | null | undefined): detail is 'seat-busy' | 'transport' {
+export function isLaneRunReviewUnreachableDetail(detail: string | null | undefined): detail is 'seat-busy' | 'transport' | 'review-base-mismatch' {
   return detail !== null && detail !== undefined && LANE_RUN_REVIEW_UNREACHABLE_DETAILS.has(detail);
 }
+
+/** Consecutive `review-base-mismatch` results on one head after which the run parks `stale-base` (CRI C6). */
+export const LANE_RUN_STALE_BASE_MAX_ATTEMPTS = 2;
 
 /** Consecutive unreachable step intents allowed per generation before the seat is judged unreachable (U3/F189). */
 export const LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS = 4;
