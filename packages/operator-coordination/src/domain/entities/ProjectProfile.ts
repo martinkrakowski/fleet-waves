@@ -242,16 +242,17 @@ export class ProjectProfile {
           throw new Error(unknownCloneKeysMessage(key));
         }
       }
-      let cloneDescriptors: Record<string, PropertyDescriptor>;
-      try {
-        cloneDescriptors = Object.getOwnPropertyDescriptors(holder);
-      } catch {
-        throw new Error(unknownCloneKeysMessage(key));
-      }
-      // Reads one clone path from the descriptors materialized after the key
-      // checks, so a getter or setter never runs.
+      // Reads one clone field through its own descriptor, so a getter or
+      // setter never runs. A throwing descriptor trap is reported with the
+      // error of that field (normalised-path for path and worktreeRoot,
+      // barePath for barePath), never as an unknown clone key.
       const dataValue = (name: string, error: Error): { present: boolean; value: unknown } => {
-        const descriptor = cloneDescriptors[name];
+        let descriptor: PropertyDescriptor | undefined;
+        try {
+          descriptor = Object.getOwnPropertyDescriptor(holder, name);
+        } catch {
+          throw error;
+        }
         if (descriptor === undefined) {
           return { present: false, value: undefined };
         }
@@ -268,7 +269,6 @@ export class ProjectProfile {
         'worktreeRoot',
         new Error(`ProjectProfile clone ${key} requires normalised absolute paths`),
       );
-      const bareRead = dataValue('barePath', new Error(barePathMessage(key)));
       if (!isNormalisedAbsolutePath(pathRead.value)) {
         throw new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
       }
@@ -280,6 +280,7 @@ export class ProjectProfile {
       if (worktreeRoot === clonePath || worktreeRoot.startsWith(clonePath + '/')) {
         throw new Error(`ProjectProfile clone ${key} worktreeRoot must be outside the clone`);
       }
+      const bareRead = dataValue('barePath', new Error(barePathMessage(key)));
       if (bareRead.present) {
         if (!isRelayPath(bareRead.value)) {
           throw new Error(barePathMessage(key));

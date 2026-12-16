@@ -63,6 +63,11 @@ describe('ProjectProfileReadAdapter clone barePath', () => {
       barePath: '/srv/relay.git',
     });
     expect(Object.hasOwn(read.clones.host2, 'barePath')).toBe(false);
+    // A clone nested under its worktreeRoot is allowed, as in the domain.
+    const nested = (await readWith(
+      foundAnswer({ host1: { path: '/srv/clone/sub', worktreeRoot: '/srv' } }),
+    )) as { clones: Record<string, Record<string, unknown>> };
+    expect(nested.clones.host1).toEqual({ path: '/srv/clone/sub', worktreeRoot: '/srv' });
     // listActiveProfiles maps through the same implementation.
     const adapter = new ProjectProfileReadAdapter({
       list: async () => ({
@@ -88,6 +93,10 @@ describe('ProjectProfileReadAdapter clone barePath', () => {
       { host1: { path: '/srv/clone', worktreeRoot: '/srv/wt', barePath: '/srv/clone/relay.git' } },
       // A barePath that is a prefix of `path`.
       { host1: { path: '/srv/clone/inner', worktreeRoot: '/srv/wt', barePath: '/srv/clone' } },
+      // A worktreeRoot equal to, or nested under, the clone path: the domain
+      // rule, enforced here too.
+      { host1: { path: '/srv/clone', worktreeRoot: '/srv/clone' } },
+      { host1: { path: '/srv/clone', worktreeRoot: '/srv/clone/wt' } },
       // An accessor on barePath: the getter is never run.
       (() => {
         const holder: Record<string, unknown> = { path: '/srv/clone', worktreeRoot: '/srv/wt' };

@@ -124,6 +124,11 @@ function readClone(
   }
   const path = pathRead.value as string;
   const worktreeRoot = worktreeRead.value as string;
+  // The domain rule: worktreeRoot is neither the clone nor nested under it.
+  // A clone nested under its worktreeRoot stays allowed, as in the domain.
+  if (worktreeRoot === path || worktreeRoot.startsWith(path + '/')) {
+    throw malformed(projectId);
+  }
   const bareRead = dataValue('barePath');
   if (bareRead.present) {
     if (!isRelayPath(bareRead.value)) {

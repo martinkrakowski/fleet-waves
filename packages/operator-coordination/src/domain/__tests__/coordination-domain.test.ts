@@ -688,6 +688,45 @@ describe('ProjectProfile', () => {
     expect(() => ProjectProfile.fromRecord(cloneWith(throwingGet))).toThrow(
       /^ProjectProfile clone host1 barePath/,
     );
+    // A getOwnPropertyDescriptor trap that answers Object.keys' enumerability
+    // check and then throws on the descriptor read of one named field: the
+    // error of that field (normalised-path for path and worktreeRoot, barePath
+    // for barePath), never the unknown-key error and never the trap's text.
+    const descriptorTrapOn = (field: string): object => {
+      const seen = new Set<string | symbol>();
+      return new Proxy(
+        { path: '/srv/clone', worktreeRoot: '/srv/wt', barePath: '/srv/relay.git' },
+        {
+          getOwnPropertyDescriptor(target, key): PropertyDescriptor | undefined {
+            if (key === field && seen.has(key)) {
+              throw new Error('hostile descriptor');
+            }
+            seen.add(key);
+            return Reflect.getOwnPropertyDescriptor(target, key);
+          },
+        },
+      );
+    };
+    const pathsError = 'ProjectProfile clone host1 requires normalised absolute paths';
+    expect(() => ProjectProfile.fromRecord(cloneWith(descriptorTrapOn('path')))).toThrow(pathsError);
+    expect(() => ProjectProfile.fromRecord(cloneWith(descriptorTrapOn('worktreeRoot')))).toThrow(
+      pathsError,
+    );
+    expect(() => ProjectProfile.fromRecord(cloneWith(descriptorTrapOn('barePath')))).toThrow(
+      barePathError,
+    );
+    // A descriptor trap that throws from the first call is the key-enumeration
+    // failure, the unknown-key error.
+    expect(() =>
+      ProjectProfile.fromRecord(
+        cloneWith(
+          new Proxy(
+            { path: '/srv/clone', worktreeRoot: '/srv/wt' },
+            { getOwnPropertyDescriptor(): never { throw new Error('hostile descriptor'); } },
+          ),
+        ),
+      ),
+    ).toThrow(unknownKeyError);
     // The clones map itself stays refused as today; so is a clone value that is an array.
     expect(() =>
       ProjectProfile.fromRecord(profileRecord({ clones: ['nope'] as unknown as ProjectProfileRecord['clones'] })),
