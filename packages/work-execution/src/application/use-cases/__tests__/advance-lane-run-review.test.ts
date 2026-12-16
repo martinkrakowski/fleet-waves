@@ -2154,6 +2154,18 @@ describe('review cause codes reach the run journal (RV2)', () => {
       expect(models).toHaveLength(LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS);
     });
 
+    it('CRI C6: two consecutive review-base-mismatch results on one head park stale-base and spend no review round', async () => {
+      const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+      await conduct(harness, 'brief-check', NOW);
+      harness.setReviewAnswer(async () => ({ outcome: 'no-receipt', reason: 'review-unavailable', detail: 'review-base-mismatch' }));
+      const first = await advance(harness, { nowIso: '2026-10-27T10:01:01.000Z' });
+      expect(first).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+      expect(await lastResultEntryOf(harness)).toMatchObject({ reasonCode: 'seat-busy', detail: 'review-base-mismatch' });
+      const second = await advance(harness, { nowIso: '2026-10-27T10:01:02.000Z' });
+      expect(second).toMatchObject({ outcome: 'parked', reason: 'stale-base' });
+      expect(harness.reviewRequests).toHaveLength(2);
+    });
+
     it('a seat pinned by a recorded fail stays pinned through an unavailable result (same seat, no fall-through)', () => {
       const ctx = { deps: { sameModelFamily: (left: string, right: string) => left === right } } as unknown as AdvanceStepContext;
       const mint = makeUlidMinter();
