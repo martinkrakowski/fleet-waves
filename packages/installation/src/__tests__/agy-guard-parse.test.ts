@@ -102,6 +102,15 @@ describe('parseInstallation runner.guard', () => {
     ).toEqual([`${GUARD}: unknown key`]);
   });
 
+  it('refuses a symbol key inside runner.guard', () => {
+    const guard: Record<string | symbol, unknown> = {
+      sshAlias: 'guard-host',
+      command: GOOD_COMMAND,
+    };
+    guard[Symbol('extra')] = 'x';
+    expect(failure(withGuard(guard as Record<string, unknown>))).toEqual([`${GUARD}: unknown key`]);
+  });
+
   it('refuses control characters and newlines in the guard alias or command', () => {
     const badAliases = ['', ' ', '-bad', 'a b', 'a\nb', 'a\tb', 'a/b', 'a\u0000b', 'a'.repeat(65)];
     for (const sshAlias of badAliases) {

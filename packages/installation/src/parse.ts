@@ -1299,6 +1299,54 @@ function readGuardString(
   return value;
 }
 
+/** The guard alias, validated; undefined (with an error pushed) when absent or refused. */
+function readGuardAlias(section: JsonObject, fieldPath: string, errors: string[]): string | undefined {
+  const sshAlias = readGuardString(section, 'sshAlias', `${fieldPath}.sshAlias`, errors);
+  if (sshAlias === undefined) {
+    return undefined;
+  }
+  if (!AGY_GUARD_ALIAS.test(sshAlias)) {
+    errors.push(`${fieldPath}.sshAlias: must be an ssh alias`);
+    return undefined;
+  }
+  return sshAlias;
+}
+
+/** The guard command, validated; undefined (with an error pushed) when absent or refused. */
+function readGuardCommand(section: JsonObject, fieldPath: string, errors: string[]): string | undefined {
+  const command = readGuardString(section, 'command', `${fieldPath}.command`, errors);
+  if (command === undefined) {
+    return undefined;
+  }
+  if (command.length > AGY_GUARD_COMMAND_MAX || !AGY_GUARD_COMMAND.test(command)) {
+    errors.push(`${fieldPath}.command: must be one single-line command`);
+    return undefined;
+  }
+  return command;
+}
+
+/** The optional settle seconds: `{ value }` when valid or absent, `undefined` (error pushed) when refused. */
+function readGuardSettle(
+  section: JsonObject,
+  fieldPath: string,
+  errors: string[],
+): { readonly value: number | undefined } | undefined {
+  if (!Object.hasOwn(section, 'settleSeconds')) {
+    return { value: undefined };
+  }
+  let raw: unknown;
+  try {
+    raw = section.settleSeconds;
+  } catch {
+    raw = undefined;
+  }
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && raw <= AGY_GUARD_SETTLE_MAX) {
+    return { value: raw };
+  }
+  errors.push(`${fieldPath}.settleSeconds: must be an integer from 0 to ${AGY_GUARD_SETTLE_MAX}`);
+  return undefined;
+}
+
 function parseAgyGuard(
   runner: JsonObject,
   runnerPath: string,
@@ -1319,53 +1367,19 @@ function parseAgyGuard(
     errors.push(`${fieldPath}: must be an object`);
     return undefined;
   }
-  if (Object.keys(section).some((key) => !AGY_GUARD_KEYS.includes(key))) {
+  if (Reflect.ownKeys(section).some((key) => typeof key === 'symbol' || !AGY_GUARD_KEYS.includes(key))) {
     errors.push(`${fieldPath}: unknown key`);
   }
-  const sshAlias = readGuardString(section, 'sshAlias', `${fieldPath}.sshAlias`, errors);
-  const command = readGuardString(section, 'command', `${fieldPath}.command`, errors);
-  let aliasOk = false;
-  if (sshAlias !== undefined) {
-    aliasOk = AGY_GUARD_ALIAS.test(sshAlias);
-    if (!aliasOk) {
-      errors.push(`${fieldPath}.sshAlias: must be an ssh alias`);
-    }
-  }
-  let commandOk = false;
-  if (command !== undefined) {
-    commandOk = command.length <= AGY_GUARD_COMMAND_MAX && AGY_GUARD_COMMAND.test(command);
-    if (!commandOk) {
-      errors.push(`${fieldPath}.command: must be one single-line command`);
-    }
-  }
-  let settleSeconds: number | undefined;
-  let settleOk = true;
-  if (Object.hasOwn(section, 'settleSeconds')) {
-    let raw: unknown;
-    try {
-      raw = section.settleSeconds;
-    } catch {
-      raw = undefined;
-    }
-    if (
-      typeof raw === 'number' &&
-      Number.isInteger(raw) &&
-      raw >= 0 &&
-      raw <= AGY_GUARD_SETTLE_MAX
-    ) {
-      settleSeconds = raw;
-    } else {
-      settleOk = false;
-      errors.push(`${fieldPath}.settleSeconds: must be an integer from 0 to ${AGY_GUARD_SETTLE_MAX}`);
-    }
-  }
-  if (sshAlias === undefined || command === undefined || !aliasOk || !commandOk || !settleOk) {
+  const sshAlias = readGuardAlias(section, fieldPath, errors);
+  const command = readGuardCommand(section, fieldPath, errors);
+  const settle = readGuardSettle(section, fieldPath, errors);
+  if (sshAlias === undefined || command === undefined || settle === undefined) {
     return undefined;
   }
   return {
     sshAlias,
     command,
-    ...(settleSeconds !== undefined ? { settleSeconds } : {}),
+    ...(settle.value !== undefined ? { settleSeconds: settle.value } : {}),
   };
 }
 
