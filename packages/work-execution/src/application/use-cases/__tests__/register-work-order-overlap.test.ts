@@ -540,10 +540,10 @@ describe('RegisterWorkOrderUseCase active work-order overlap', () => {
   it('the existing exemption (the identical shared-append file) is unchanged', async () => {
     const state = setup();
     expect(
-      await state.useCase.registerWorkOrder(request({ workOrderId: 'wo-a', ownedPaths: ['packages/a/src/index.ts'] })),
+      await state.useCase.registerWorkOrder(request({ workOrderId: 'wo-a', ownedPaths: ['packages/work-execution/src/index.ts'] })),
     ).toMatchObject({ outcome: 'registered' });
     const second = await state.useCase.registerWorkOrder(
-      request({ workOrderId: 'wo-b', ownedPaths: ['packages/a/src/index.ts'] }),
+      request({ workOrderId: 'wo-b', ownedPaths: ['packages/work-execution/src/index.ts'] }),
     );
     expect(second).toMatchObject({
       outcome: 'registered',
