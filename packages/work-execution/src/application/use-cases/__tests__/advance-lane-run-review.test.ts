@@ -4693,7 +4693,10 @@ describe('CRI C8: parks record a label the code knows', () => {
 
   it('a round-2 blocker whose citation re-review cleared the fabricated finding is labelled false-positive', async () => {
     const harness = await roundTwoReviewHarness();
-    Object.assign(harness.deps, { artifactPort: { ...harness.deps.artifactPort, readFileLineCount: async () => 40 } });
+    Object.assign(harness.deps, {
+      artifactPort: { ...harness.deps.artifactPort, readFileLineCount: async () => 40 },
+      reviewRequest: { ...harness.deps.reviewRequest, recordOutOfScope: async (): Promise<RecordOutOfScopeResult> => ({ outcome: 'recorded' }) },
+    });
     const fake = { findingId: 'finding-fake', severity: 'blocker', summary: 'invented', filePath: 'src/nowhere.ts', line: 3 } as const;
     const real = { findingId: 'finding-real', severity: 'major', summary: 'real', filePath: 'src/ex.ts', line: 4 } as const;
     let call = 0;
