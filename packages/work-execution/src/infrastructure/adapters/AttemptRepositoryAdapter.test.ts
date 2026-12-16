@@ -361,3 +361,46 @@ describe('AttemptRepositoryAdapter quarantines unreadable state files', () => {
     expect(await fs.readdir(quarantineDir())).toHaveLength(1);
   });
 });
+
+describe('AttemptRepositoryAdapter in-memory handoff isolation', () => {
+  const base: AttemptRecord = {
+    id: 'att-h',
+    workOrderId: 'wo-h',
+    kind: 'initial',
+    fixNumber: 0,
+    priorAttemptId: null,
+    worktreePath: '/tmp/wt-h',
+    baseCommit: 'c',
+    state: 'running',
+    outcome: null,
+    briefDigest: 'd',
+    briefPackagePath: null,
+    sessionId: 's',
+    completionReceipt: null,
+    artifacts: null,
+    createdAtIso: '2026-10-15T10:00:00.000Z',
+    updatedAtIso: '2026-10-15T10:00:00.000Z',
+  };
+
+  it('does not let a caller mutate a stored handoff after save or after load', async () => {
+    const adapter = new AttemptRepositoryAdapter();
+    const handoff = {
+      laneHost: { kind: 'opencode', remotePort: null, host: 'h1', hostName: null, agent: null, model: null, variant: null },
+      laneWorktreePath: '/srv/wt/a',
+      bareClonePath: '/srv/relay.git',
+      expectedParentHead: 'a'.repeat(40),
+      preGuardVerifiedAtIso: null,
+      postGuardVerifiedAtIso: null,
+      fetchedHeadCommit: null,
+    } as unknown as NonNullable<AttemptRecord['handoff']>;
+    await adapter.saveAttempt({ ...base, handoff });
+    (handoff as { laneWorktreePath: string }).laneWorktreePath = '/mutated';
+    (handoff.laneHost as { host: string | null }).host = 'mutated';
+    const loaded = await adapter.findAttemptById('att-h');
+    expect(loaded?.handoff?.laneWorktreePath).toBe('/srv/wt/a');
+    expect(loaded?.handoff?.laneHost.host).toBe('h1');
+    (loaded!.handoff!.laneHost as { host: string | null }).host = 'mutated-2';
+    const again = (await adapter.listAttemptsByWorkOrder('wo-h'))[0];
+    expect(again?.handoff?.laneHost.host).toBe('h1');
+  });
+});

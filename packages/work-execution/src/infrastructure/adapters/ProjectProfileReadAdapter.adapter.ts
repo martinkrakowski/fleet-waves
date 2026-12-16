@@ -161,7 +161,10 @@ function readClones(
     throw malformed(projectId);
   }
   for (const key of ownKeys) {
-    if (typeof key !== 'string' || !isValidHostName(key)) {
+    if (typeof key !== 'string') {
+      continue;
+    }
+    if (!isValidHostName(key)) {
       throw malformed(projectId);
     }
     let cloneValue: unknown;

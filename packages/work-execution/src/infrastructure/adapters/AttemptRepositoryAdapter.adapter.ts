@@ -97,7 +97,23 @@ function normalizeRunner(runner: AttemptRunnerRecord): AttemptRunnerRecord {
   };
 }
 
+/**
+ * Copies the handoff and its nested lane host so a stored record never shares
+ * a mutable reference with a caller. Cost: one small fixed-shape object.
+ */
+function copyHandoff(record: AttemptRecord): AttemptRecord {
+  const handoff = record.handoff;
+  if (handoff === undefined || handoff === null) {
+    return record;
+  }
+  return { ...record, handoff: { ...handoff, laneHost: { ...handoff.laneHost } } };
+}
+
 function normalizeRecord(record: AttemptRecord): AttemptRecord {
+  return copyHandoff(normalizeRecordBody(record));
+}
+
+function normalizeRecordBody(record: AttemptRecord): AttemptRecord {
   // A missing or non-integer revision reads as 0, so every record coming out
   // of the repository carries an integer revision. Every writer stamps
   // `schemaVersion` (Q5a, D6).
@@ -230,7 +246,8 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
   async findAttemptById(attemptId: string): Promise<AttemptRecord | null> {
     const stateDir = this.options?.stateDir;
     if (stateDir === undefined) {
-      return this.inMemoryRecords.get(attemptId) ?? null;
+      const stored = this.inMemoryRecords.get(attemptId);
+      return stored === undefined ? null : copyHandoff(stored);
     }
     const target = path.join(stateDir, 'attempts.json');
     const records = await this.readRecordsFromDisk(target);
@@ -242,6 +259,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
     if (stateDir === undefined) {
       return [...this.inMemoryRecords.values()]
         .filter((record) => record.workOrderId === workOrderId)
+        .map(copyHandoff)
         .sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso));
     }
     const target = path.join(stateDir, 'attempts.json');
@@ -254,7 +272,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
   async listAllAttempts(): Promise<readonly AttemptRecord[]> {
     const stateDir = this.options?.stateDir;
     if (stateDir === undefined) {
-      return [...this.inMemoryRecords.values()].sort((a, b) =>
+      return [...this.inMemoryRecords.values()].map(copyHandoff).sort((a, b) =>
         b.updatedAtIso.localeCompare(a.updatedAtIso),
       );
     }

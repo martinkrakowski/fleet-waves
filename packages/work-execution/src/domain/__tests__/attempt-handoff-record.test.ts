@@ -126,7 +126,11 @@ describe('AttemptHandoffRecord', () => {
       ).toEqual({ kind: 'invalid' });
     }
     // `remotePort: null` and `host: null` on an otherwise valid object stay valid.
-    expect(readAttemptHandoff(validHandoffInput()).kind).toBe('valid');
+    const nullPort = readAttemptHandoff(
+      validHandoffInput({ laneHost: { ...(validHandoffInput().laneHost as Record<string, unknown>), remotePort: null } }),
+    );
+    expect(nullPort.kind).toBe('valid');
+    expect(nullPort.kind === 'valid' ? nullPort.handoff.laneHost.remotePort : undefined).toBeNull();
     for (const host of [`-o`, 'bad host', `x`.repeat(129)]) {
       expect(
         readAttemptHandoff(
