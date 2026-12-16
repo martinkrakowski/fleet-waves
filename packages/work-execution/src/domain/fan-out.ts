@@ -54,6 +54,38 @@ function defaultSameFamily(left: string, right: string): boolean {
   return left === right;
 }
 
+/**
+ * Whether a candidate is a non-Proxy function. A detector that throws or
+ * answers anything but `false` is an unknown state and counts as a refusal.
+ */
+function isNonProxyFunction(candidate: unknown, detector: IsProxy): boolean {
+  if (typeof candidate !== 'function') {
+    return false;
+  }
+  try {
+    return detector(candidate) === false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether any already selected family is the same as `family` under the
+ * supplied callback. `null` means the callback threw, which is refused rather
+ * than treated as a distinct or a matching family.
+ */
+function matchesSelectedFamily(
+  selected: readonly string[],
+  family: string,
+  sameFamily: FanOutSameFamily,
+): boolean | null {
+  try {
+    return selected.some((candidate) => sameFamily(candidate, family));
+  } catch {
+    return null;
+  }
+}
+
 function isRecordSnapshot(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -162,7 +194,10 @@ function seatFamilyOf(entry: unknown): string | null {
  * and is refused with `{ ok: false, reason: 'invalid-input', detail:
  * 'sameFamily must be a non-Proxy function' }` before it is ever invoked —
  * a `null` or non-function `sameFamily` is refused the same way, and an
- * `undefined` `sameFamily` uses the default. Untrusted input is read ONLY once
+ * `undefined` `sameFamily` uses the default. A detector that throws or answers
+ * anything but `false` for the callback refuses it the same way, and a callback
+ * that throws while comparing families yields `{ kind: 'invalid-input' }`.
+ * Untrusted input is read ONLY once
  * through snapshotPlainData; the injected isProxy detector is required and
  * must be a trusted function — an omitted or non-function detector is refused
  * (`invalid-input`) rather than defaulted to a no-op, so no Proxy's traps ever
@@ -187,10 +222,7 @@ export function selectFanOutSeats(
     return { kind: 'invalid-input' };
   }
   const detector = proxyDetectorOf(isProxy);
-  if (
-    sameFamilyCandidate !== undefined
-    && (typeof sameFamilyCandidate !== 'function' || detector(sameFamilyCandidate))
-  ) {
+  if (sameFamilyCandidate !== undefined && !isNonProxyFunction(sameFamilyCandidate, detector)) {
     return { ok: false, reason: 'invalid-input', detail: 'sameFamily must be a non-Proxy function' };
   }
   const sameFamily = sameFamilyCandidate ?? defaultSameFamily;
@@ -210,9 +242,15 @@ export function selectFanOutSeats(
     if (family === null) {
       return { kind: 'invalid-input' };
     }
-    if (seats.length < wanted && !families.some((selected) => sameFamily(selected, family))) {
-      families.push(family);
-      seats.push(seatId);
+    if (seats.length < wanted) {
+      const matched = matchesSelectedFamily(families, family, sameFamily);
+      if (matched === null) {
+        return { kind: 'invalid-input' };
+      }
+      if (!matched) {
+        families.push(family);
+        seats.push(seatId);
+      }
     }
   }
   if (seats.length < wanted) {

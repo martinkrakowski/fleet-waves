@@ -367,6 +367,34 @@ describe('fan-out hostile input', () => {
     }
   });
 
+  it('refuses a sameFamily callback when the detector throws or answers anything but false', () => {
+    const refusal = { ok: false, reason: 'invalid-input', detail: 'sameFamily must be a non-Proxy function' };
+    let invoked = 0;
+    const callback = () => {
+      invoked += 1;
+      return false;
+    };
+    const throwingDetector = ((value: unknown) => {
+      if (typeof value === 'function') {
+        throw new Error('boom');
+      }
+      return false;
+    }) as IsProxy;
+    const truthyDetector = ((value: unknown) => (typeof value === 'function' ? 'yes' : false)) as unknown as IsProxy;
+    expect(() => selectFanOutSeats(validSeatPlan, throwingDetector, 2, callback)).not.toThrow();
+    expect(selectFanOutSeats(validSeatPlan, throwingDetector, 2, callback)).toEqual(refusal);
+    expect(selectFanOutSeats(validSeatPlan, truthyDetector, 2, callback)).toEqual(refusal);
+    expect(invoked).toBe(0);
+  });
+
+  it('returns a typed invalid-input result when the sameFamily callback throws', () => {
+    const throwing = () => {
+      throw new Error('boom');
+    };
+    expect(() => selectFanOutSeats(validSeatPlan, neverProxy, 2, throwing)).not.toThrow();
+    expect(selectFanOutSeats(validSeatPlan, neverProxy, 2, throwing)).toEqual({ kind: 'invalid-input' });
+  });
+
   it('uses the default family equality when sameFamily is undefined', () => {
     const near = {
       impl_a: { tool: 'opencode', model: 'acme/mercury-3' },
