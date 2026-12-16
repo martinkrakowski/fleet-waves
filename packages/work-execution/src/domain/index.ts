@@ -16,6 +16,7 @@ export * from "./base-branch.js";
 export * from "./base-branch-ci.js";
 export * from "./base-refresh.js";
 export * from "./brief-answer.js";
+export * from "./capacity-change.js";
 export * from "./chain-records.js";
 export * from "./ci-gate-parity.js";
 export * from "./conductor-halt.js";
