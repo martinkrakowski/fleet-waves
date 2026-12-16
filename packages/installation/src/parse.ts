@@ -85,6 +85,7 @@ import type {
 
 import {
   BOARD_BOUNDS,
+  CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
   CONDUCTOR_MINUTE_BOUNDS,
   CONDUCTOR_REAPER_ARCHIVE_BOUNDS,
   CONDUCTOR_REAPER_DISK_BOUNDS,
@@ -3230,6 +3231,13 @@ function parseConductorPolicy(
   );
   const premergeMode = readConductorPremergeMode(value, errors);
   const escalationSeat = readConductorEscalationSeat(value, errors);
+  const ciFixRounds = readConductorMinutes(
+    value,
+    'ciFixRounds',
+    'policy.conductor',
+    CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
+    errors,
+  );
   const reaper = parseConductorReaper(value, errors);
   const workOrders = parseConductorWorkOrders(value, errors);
   if (errors.length !== before || enabled === undefined) {
@@ -3242,6 +3250,7 @@ function parseConductorPolicy(
     ...(fixNoProgressCapMinutes !== undefined ? { fixNoProgressCapMinutes } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
     ...(escalationSeat !== undefined ? { escalationSeat } : {}),
+    ...(ciFixRounds !== undefined ? { ciFixRounds } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
     ...(workOrders !== undefined ? { workOrders } : {}),
   };

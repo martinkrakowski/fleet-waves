@@ -57,6 +57,7 @@ import {
   BriefAuthoringAdapter,
   BriefKnowledgeAdapter,
   BuildFactPackUseCase,
+  CiFailureDetailsAdapter,
   CiStateAdapter,
   CloseWorkOrderUseCase,
   ChainRepositoryAdapter,
@@ -1315,6 +1316,8 @@ export interface FleetCliRuntime {
     readonly gateReceipts: GateReceiptAdapter;
     /** CI per exact head (PC); K6 composes it. */
     readonly ciState: CiStateAdapter;
+    /** CB41: why a failed CI failed, with the quality issues. */
+    readonly ciFailureDetails?: CiFailureDetailsAdapter;
     /** The conductor's own push grant issuer (K6-2); K6-8 composes it into the advance. */
     readonly conductorForgeGrant: ConductorForgeGrantAdapter;
     /** Raises park attention items and keyed owner questions (K6-3); K6-8 composes it into the advance. */
@@ -1793,6 +1796,20 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     issuePolicyForgeGrantUseCase,
     autoMergeLoad,
     installation: options?.installation,
+    // CB41: the CI failure read shares the reviewed gh subprocess of the other forge reads and is bound in
+    // forge mode `github` only; otherwise a CI failure after the review rounds are spent parks as before.
+    ciFailureDetails: new CiFailureDetailsAdapter(
+      forgeMode === 'github' && forgeGithubSection !== undefined
+        ? {
+            owner: forgeGithubSection.owner,
+            repo: forgeGithubSection.repo,
+            runGh:
+              options?.forgeGhRunner ??
+              ((ghArgs: readonly string[], ghTimeoutMs?: number) =>
+                runGhSubprocess(ghArgs, ghBinaryCandidates, undefined, ghTimeoutMs)),
+          }
+        : {},
+    ),
     workOrderRepository,
     attemptRepository,
     forgeRead,

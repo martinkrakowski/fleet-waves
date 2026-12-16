@@ -440,6 +440,11 @@ export interface ConductorPolicy {
    * feature is off. Its seat's model must differ from every reviewer seat's model.
    */
   readonly escalationSeat?: string;
+  /**
+   * CB41: how many CI-fix rounds a run gets when its required CI fails only on non-test quality
+   * checks after its review rounds are spent; 0..2, default 1, independent of the review rounds.
+   */
+  readonly ciFixRounds?: number;
   readonly reaper?: ConductorReaperPolicy;
   /** C2: how the conductor treats approved work orders that never get a run. */
   readonly workOrders?: ConductorWorkOrdersPolicy;
@@ -531,6 +536,8 @@ export interface ResolvedConductorPolicy {
   readonly phantomRunGraceMinutes: number;
   readonly fixNoProgressCapMinutes: number;
   readonly premergeMode: ConductorPremergeMode;
+  /** CB41: the CI-fix round budget (0..2, default 1). */
+  readonly ciFixRounds: number;
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;
 }

@@ -3,6 +3,7 @@
 export * from "./adaptive-admission.js";
 export * from "./admission-order.js";
 export * from "./adopted-carry.js";
+export * from "./advisory-condition.js";
 export * from "./artifact-manifest.js";
 export * from "./attempt-environment.js";
 export * from "./attempt-quota-reaper.js";
@@ -15,6 +16,7 @@ export * from "./base-branch.js";
 export * from "./base-branch-ci.js";
 export * from "./base-refresh.js";
 export * from "./brief-answer.js";
+export * from "./capacity-change.js";
 export * from "./chain-records.js";
 export * from "./ci-gate-parity.js";
 export * from "./conductor-halt.js";

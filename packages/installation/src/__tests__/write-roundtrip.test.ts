@@ -213,6 +213,7 @@ const fullV2File = {
       fixNoProgressCapMinutes: 30,
       premergeMode: 'auto-attest',
       escalationSeat: 'escalation',
+      ciFixRounds: 1,
       reaper: {
         enabled: true,
         intervalMinutes: 10,

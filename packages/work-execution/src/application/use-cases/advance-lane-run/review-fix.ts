@@ -16,7 +16,7 @@ import type {
 } from '../../ports/out/ReviewRequestPort.out-port.js';
 import type { AttemptRecord, AttemptRunnerRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import type { HandoverFinding, RenderHandoverBriefInput } from '../../../domain/lane-run-handover.js';
-import { isRenderableHandoverPath, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
+import { ciIssueFindingsOf, isRenderableHandoverPath, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
@@ -2495,6 +2495,34 @@ async function fixPrepareGateReviewFindingsStep(
 }
 
 /**
+ * CB41: the CI-fix round's brief lists the forge's quality issues (rule, file, line, message) read at the
+ * failed head through `CiFailureDetailsPort`. Bounded, screened text that is rendered as data and never
+ * executed. Only the CI-fix round reads the forge; an unwired port, a throw or an empty list adds nothing,
+ * and the brief keeps its bare `ci-failed` fix.
+ */
+async function fixPrepareCiIssuesStep(
+  shared: FixPrepareWired,
+  context: FixPrepareContext,
+): Promise<readonly HandoverFinding[]> {
+  const port = shared.ctx.deps.ciFailureDetails;
+  if (
+    port === undefined ||
+    shared.gathered.facts.ciFixRound !== true ||
+    context.failure.reasonCode !== 'ci-failed' ||
+    !isArtifactBearing(context.prior)
+  ) {
+    return [];
+  }
+  const headSha = context.prior.artifacts.headCommit;
+  try {
+    const details = await port.readHeadCiFailureDetails({ headSha });
+    return details.headSha === headSha ? ciIssueFindingsOf(details.issues) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Step 14: the frozen acceptance spec's argv, trusted only through the
  * value object; an invalid spec refuses the prepare.
  */
@@ -2825,6 +2853,7 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
   if (gateFindings.status === 'refused') {
     return gateFindings.result;
   }
+  const ciIssues = await fixPrepareCiIssuesStep(wired, context);
   const proof = await fixPrepareProofCommandsStep(wired, verified.value.manifest);
   if (proof.status === 'refused') {
     return proof.result;
@@ -2839,7 +2868,7 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     round: context.round,
     head: context.head,
     failure: context.failure,
-    findings: receiptOrParkFindingsOf(wired, [...review.value, ...gateFindings.value]),
+    findings: receiptOrParkFindingsOf(wired, [...review.value, ...gateFindings.value, ...ciIssues]),
     gate: gate.value,
     proofCommands: proof.value,
     originalBrief: original.value,
