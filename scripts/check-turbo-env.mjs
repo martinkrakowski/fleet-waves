@@ -77,9 +77,6 @@ const RUNTIME_ONLY = new Set([
   // Operator-host path of the runner registry file, read per call by `fleet-v2 runners list` (apps/cli/src/runners.ts);
   // a runtime path, not a build-time turbo input.
   "FLEET_RUNNER_REGISTRY_PATH",
-  // Operator-host pull-shadow flag read per job by the hostd pull agent (apps/hostd/src/pull-main.ts); runtime-only,
-  // changes no build or test output, so it is not a build-time turbo input.
-  "FLEET_PULL_SHADOW",
   // Asserted STRIPPED from a lane child process environment by spawn-run-child-env.test.ts,
   // which sets and restores them on process.env around each case; never read for behaviour.
   "HTTPS_PROXY",
