@@ -172,6 +172,35 @@ const EXPECTED_SUMMARY = {
 };
 
 describe('ReviewRequestAdapter.requestReview', () => {
+  describe('re-review context (owner decision 2026-12-15)', () => {
+    const REREVIEW = {
+      fixBaseSha: 'b'.repeat(40),
+      priorFindings: [{ findingId: 'f-1', severity: 'major' as const, filePath: 'src/a.ts', line: 3, summary: 'old defect' }],
+    };
+
+    it('forwards a valid context to the review of a code-review', async () => {
+      const { calls, requestIndependentReview } = makeRequestReviewFake({ outcome: 'reviewed', receipt: makeReceipt() });
+      const adapter = new ReviewRequestAdapter({ requestIndependentReview });
+      await adapter.requestReview(makeReviewRequest({ reReview: REREVIEW }));
+      expect(calls[0]?.reReview).toEqual(REREVIEW);
+    });
+
+    it('refuses a malformed context before any review runs', async () => {
+      const { calls, requestIndependentReview } = makeRequestReviewFake({ outcome: 'reviewed', receipt: makeReceipt() });
+      const adapter = new ReviewRequestAdapter({ requestIndependentReview });
+      for (const bad of [
+        { fixBaseSha: 'nothex', priorFindings: [] },
+        { fixBaseSha: 'b'.repeat(40), priorFindings: [{ findingId: 'f', severity: 'minor', filePath: null, line: null, summary: 's' }] },
+        { fixBaseSha: 'b'.repeat(40), priorFindings: 'x' },
+        'x',
+      ]) {
+        const result = await adapter.requestReview(makeReviewRequest({ reReview: bad as never }));
+        expect(result).toEqual({ outcome: 'refused', reason: 'invalid-request', detail: null });
+      }
+      expect(calls).toHaveLength(0);
+    });
+  });
+
   it('returns a receipt summary for a passing review and passes the conductor coordinates', async () => {
     const { calls, requestIndependentReview } = makeRequestReviewFake({
       outcome: 'reviewed',

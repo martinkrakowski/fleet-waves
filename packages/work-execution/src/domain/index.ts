@@ -94,6 +94,7 @@ export * from "./plain-record-reads.js";
 export * from "./plan-backlog.js";
 export * from "./project-host-scope.js";
 export * from "./pull-request-tier-label.js";
+export * from "./re-review-scope.js";
 export * from "./reaper-findings.js";
 export * from "./receipt-carry.js";
 export * from "./record-schema-version.js";
