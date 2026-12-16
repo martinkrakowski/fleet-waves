@@ -80,6 +80,81 @@ export async function manifestVerdictOf(
   }
 }
 
+/** CB42: the default no-progress cap for a running fix attempt, in minutes. */
+export const FIX_NO_PROGRESS_CAP_DEFAULT_MINUTES = 25;
+
+const NO_PROGRESS_HEAD_PATTERN = /^[0-9a-f]{40}$/;
+
+/**
+ * CB42: whether a running FIX attempt has run past the no-progress cap with no new
+ * commit. True only when the cap has elapsed since the dispatch anchor AND the worktree's
+ * checked-out commit provably equals the head the fix started from (the prior attempt's
+ * collected head). Every unknown (no anchor, no prior head, an unwired inspect port, a
+ * missing recorded host, a throw, a malformed commit) reads false, so a seat is never
+ * ended on a guess. At most one worktree read, made only once the cap has elapsed.
+ */
+export async function fixAttemptNoProgress(
+  ctx: AdvanceStepContext,
+  latest: AttemptRecord,
+  prior: AttemptRecord | null,
+  anchorMs: number | null,
+  nowIso: string,
+): Promise<boolean> {
+  if (latest.seatSelection?.role !== 'fix' || anchorMs === null || prior === null) {
+    return false;
+  }
+  const capMinutes = ctx.deps.fixNoProgressCapMinutes ?? FIX_NO_PROGRESS_CAP_DEFAULT_MINUTES;
+  const nowMs = Date.parse(nowIso);
+  if (!Number.isFinite(nowMs) || !Number.isFinite(capMinutes) || capMinutes <= 0 || nowMs < anchorMs + capMinutes * 60_000) {
+    return false;
+  }
+  const startHead = prior.artifacts?.headCommit;
+  const port = ctx.deps.worktreeInspect;
+  const recordedHost = conductedRunnerOf(latest);
+  if (typeof startHead !== 'string' || !NO_PROGRESS_HEAD_PATTERN.test(startHead) || port?.inspectWorktree === undefined || recordedHost === null) {
+    return false;
+  }
+  try {
+    const inspection: unknown = await port.inspectWorktree({
+      worktreePath: latest.worktreePath,
+      baseCommit: latest.baseCommit,
+      expectedArtifactPaths: [],
+      recordedHost,
+    });
+    const checkedOut: unknown = typeof inspection === 'object' && inspection !== null
+      ? Object.getOwnPropertyDescriptor(inspection, 'checkedOutCommit')?.value
+      : undefined;
+    return typeof checkedOut === 'string' && NO_PROGRESS_HEAD_PATTERN.test(checkedOut) && checkedOut === startHead;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * CB42: whether a STOPPED fix attempt had made no progress (restart-safe: derived from the
+ * journal and the worktree alone, so a crash between the stop and its result, or a replayed
+ * reconcile, still records `seat-no-progress`). The anchor is the attempt's dispatch time, else
+ * its creation time; the cap read is the same `fixAttemptNoProgress` the running check uses,
+ * evaluated at `nowIso`, which is never earlier than the stop.
+ */
+export async function stoppedFixAttemptNoProgress(
+  ctx: AdvanceStepContext,
+  gathered: GatheredLaneRunFacts,
+  runId: string,
+  nowIso: string,
+): Promise<boolean> {
+  const latest = gathered.latestAttempt;
+  if (latest === null || latest.priorAttemptId === null) {
+    return false;
+  }
+  const entries = await ctx.deps.runJournal.listForRun(runId);
+  const dispatchedAt = laneRunDispatchedAtIso(entries, runId, latest.id);
+  const anchor = dispatchedAt !== null && Number.isFinite(Date.parse(dispatchedAt)) ? dispatchedAt : latest.createdAtIso;
+  const anchorMs = typeof anchor === 'string' && anchor !== '' ? Date.parse(anchor) : Number.NaN;
+  const prior = gathered.attemptRecords.find((candidate) => candidate?.id === latest.priorAttemptId) ?? null;
+  return fixAttemptNoProgress(ctx, latest, prior, Number.isFinite(anchorMs) ? anchorMs : null, nowIso);
+}
+
 /** The collection fact of a collected attempt with artifacts; null before collection. */
 export async function collectionFactOf(
   latest: AttemptRecord,
@@ -185,6 +260,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
   const phase = latest === null ? null : laneRunAttemptPhaseOf(latest.state);
 
   let deadlineIso: string | null = null;
+  let noProgressAnchorMs: number | null = null;
   if (phase === 'running' && latest !== null) {
     const dispatchedAt = laneRunDispatchedAtIso(entries, record.runId, latest.id);
     // SEC-5c: the deadline comes from the limit dispatch recorded on the
@@ -211,13 +287,14 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     const anchor = primary ?? latest.createdAtIso;
     const anchorMs = typeof anchor === 'string' && anchor !== '' ? Date.parse(anchor) : Number.NaN;
     if (Number.isFinite(anchorMs)) {
+      noProgressAnchorMs = anchorMs;
       deadlineIso = new Date(anchorMs + seconds * 1000).toISOString();
     } else {
       deadlineUnknown = true;
     }
   }
 
-  const attempt: LaneRunAttemptFact | null =
+  const baseAttempt: LaneRunAttemptFact | null =
     latestId === null
       ? null
       : await attemptFactOf(
@@ -239,6 +316,20 @@ export async function gatherFacts(ctx: AdvanceStepContext,
             : null,
           deadlineIso,
         );
+
+  // CB42: a running fix attempt past the no-progress cap with no new commit.
+  const noProgress =
+    baseAttempt !== null && baseAttempt.phase === 'running' && latest !== null && latest.priorAttemptId !== null
+      ? await fixAttemptNoProgress(
+          ctx,
+          latest,
+          attemptRecords.find((candidate) => candidate?.id === latest?.priorAttemptId) ?? null,
+          noProgressAnchorMs,
+          request.nowIso,
+        )
+      : false;
+  const attempt: LaneRunAttemptFact | null =
+    baseAttempt !== null && noProgress ? { ...baseAttempt, fixNoProgress: true } : baseAttempt;
 
   const stopFacts = laneRunJournalStopFacts(entries, record.runId);
   // Fix round 2: the lane's full head sha travels with `head12` so the decider
@@ -590,6 +681,7 @@ export function implementerSeatOf(
     entries,
     runId: record.runId,
     ineligibleSeatIds: freeSeatBar,
+    round: record.round,
   });
   if (selected.ok) {
     return { ok: true, seatIndex: selected.seatIndex };

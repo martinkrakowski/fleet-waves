@@ -1,4 +1,4 @@
-// R7b: an escalated run in `fixing` parks `seat-plan-exhausted` when its escalation attempt ended without a result.
+// R7b: an escalated run in `fixing` parks `fix-seats-exhausted` when its escalation attempt ended without a result.
 import { describe, expect, it } from 'vitest';
 
 import { LaneRun } from '../entities/LaneRun.js';
@@ -9,7 +9,7 @@ import type { LaneRunStateValue } from '../value-objects/LaneRunState.vo.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-12-09T12:00:00.000Z';
-const SEAT_PLAN_EXHAUSTED = { kind: 'park', reason: 'seat-plan-exhausted', qualifier: null, parkedFrom: 'fixing' };
+const SEAT_PLAN_EXHAUSTED = { kind: 'park', reason: 'fix-seats-exhausted', qualifier: null, parkedFrom: 'fixing' };
 const PRIOR_NOT_ENDED = { kind: 'wait', reason: 'prior-not-ended' };
 const FACTS_INCONSISTENT = { kind: 'wait', reason: 'facts-inconsistent' };
 
@@ -60,7 +60,7 @@ function facts(over: Partial<LaneRunFacts> = {}): LaneRunFacts {
 }
 
 describe('nextLaneRunAction: a seat-escalated fixing run with an ended attempt', () => {
-  it('parks seat-plan-exhausted when seat-escalated in fixing with an ended attempt', () => {
+  it('parks fix-seats-exhausted when seat-escalated in fixing with an ended attempt', () => {
     expect(nextLaneRunAction(record(), facts({ attempt: ENDED }), NOW)).toEqual(SEAT_PLAN_EXHAUSTED);
   });
 

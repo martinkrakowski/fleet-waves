@@ -210,6 +210,7 @@ const fullV2File = {
       enabled: true,
       stopGraceMinutes: 5,
       phantomRunGraceMinutes: 20,
+      fixNoProgressCapMinutes: 30,
       premergeMode: 'auto-attest',
       escalationSeat: 'escalation',
       reaper: {

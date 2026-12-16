@@ -57,6 +57,7 @@ export const PARK_QUESTION_REASONS: readonly string[] = [
   'owner-merge',
   'blocker-after-round-2',
   'seat-plan-exhausted',
+  'fix-seats-exhausted',
   'fix-no-progress',
   'ambiguous',
 ];
@@ -115,6 +116,11 @@ function questionTexts(
       return {
         title: `Lane run parked: seat plan exhausted (${reason})`,
         body: `The conductor parked ${coordinates} with reason ${reason}. The seat plan has no remaining seat for the run. Choose resume or stop.`,
+      };
+    case 'fix-seats-exhausted':
+      return {
+        title: `Lane run parked: fix seats exhausted (${reason})`,
+        body: `The conductor parked ${coordinates} with reason ${reason}. Every fix seat in the plan has been tried this round (a seat that made no progress is not tried again). A resume would fail at once: rescue the branch or stop the run.`,
       };
     case 'fix-no-progress':
       return {
@@ -506,8 +512,8 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
       askedBy: PARK_ACTOR,
       title: texts.title,
       body: texts.body + findingsBlock,
-      options: request.reason === 'fix-no-progress' ? STOP_ONLY_OPTIONS : PARK_OPTIONS,
-      recommendation: request.reason === 'fix-no-progress' ? STOP_RECOMMENDATION : PARK_RECOMMENDATION,
+      options: request.reason === 'fix-no-progress' || request.reason === 'fix-seats-exhausted' ? STOP_ONLY_OPTIONS : PARK_OPTIONS,
+      recommendation: request.reason === 'fix-no-progress' || request.reason === 'fix-seats-exhausted' ? STOP_RECOMMENDATION : PARK_RECOMMENDATION,
       doorKind: doorKindFor(request.reason),
       linkedRequestId: null,
       blocks,

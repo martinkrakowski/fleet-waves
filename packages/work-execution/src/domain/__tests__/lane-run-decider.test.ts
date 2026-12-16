@@ -1354,7 +1354,7 @@ describe('gating state', () => {
     }
   });
 
-  it('R7b: a seat-escalated fixing run with no escalation seat parks seat-plan-exhausted, never blocker-after-round-2', () => {
+  it('R7b: a seat-escalated fixing run with no escalation seat parks fix-seats-exhausted, never blocker-after-round-2', () => {
     const rec = record({ round: 2, attemptIds: ['a1', 'a2', 'a3'] });
     const facts = baseFacts({
       state: 'fixing',
@@ -1363,7 +1363,7 @@ describe('gating state', () => {
       seatEscalated: true,
     });
     assertDecision(facts, rec, decide(rec, facts), {
-      kind: 'park', reason: 'seat-plan-exhausted', qualifier: null, parkedFrom: 'fixing',
+      kind: 'park', reason: 'fix-seats-exhausted', qualifier: null, parkedFrom: 'fixing',
     });
   });
 
@@ -1923,7 +1923,7 @@ describe('fixing state', () => {
       implementerSeat: { ok: false },
     });
     assertDecision(facts, rec, decide(rec, facts), {
-      kind: 'park', reason: 'seat-plan-exhausted', qualifier: null, parkedFrom: 'fixing',
+      kind: 'park', reason: 'fix-seats-exhausted', qualifier: null, parkedFrom: 'fixing',
     });
   });
 });

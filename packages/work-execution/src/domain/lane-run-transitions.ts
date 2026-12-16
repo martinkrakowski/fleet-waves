@@ -499,7 +499,7 @@ export function laneRunHaltLiftExit(input: {
 
 // GU2: `gate-retry-cap-reached` is never returned by `checkLaneRunResume`; only
 // ResumeLaneRun's bounded gate-retry minting refuses a resume with it.
-export type LaneRunResumeRefusal = 'run-stopped' | 'stale-revision' | 'not-parked' | 'stop-pending' | 'one-way-door' | 'fix-no-progress' | 'gate-retry-cap-reached' | 'base-refresh-conflict' | 'base-refresh-needed';
+export type LaneRunResumeRefusal = 'run-stopped' | 'stale-revision' | 'not-parked' | 'stop-pending' | 'one-way-door' | 'fix-no-progress' | 'fix-seats-exhausted' | 'gate-retry-cap-reached' | 'base-refresh-conflict' | 'base-refresh-needed';
 export type LaneRunResumeCheck =
   | { readonly ok: true; readonly to: LaneRunStateValue }
   | { readonly ok: false; readonly reason: LaneRunResumeRefusal };
@@ -519,6 +519,12 @@ export function checkLaneRunResume(input: {
   /** The strongest stop recorded for the run (strongerStopMode over its stop entries); a fact, supplied by K1b/K7. */
   readonly stopMode: RunStopMode | null;
   readonly expectedRevision: number;
+  /**
+   * CB42: true when the run's journal holds the once-per-run seat escalation marker. A run parked
+   * `seat-plan-exhausted` from `seat-failed` after that escalation has no seat left: the fix chain
+   * is spent and a failed escalation attempt never pivots, so a resume could only fail again.
+   */
+  readonly seatEscalated?: boolean;
 }): LaneRunResumeCheck {
   const { record, state, stopMode, expectedRevision } = input;
   if (state === 'stopped') {
@@ -544,6 +550,14 @@ export function checkLaneRunResume(input: {
   // under a new work order (KF-21c, KF-36a).
   if (record.parked.reason === 'fix-no-progress') {
     return { ok: false, reason: 'fix-no-progress' };
+  }
+  // CB42: no fix seat is left, so a resume fails here once with that reason instead of looping
+  // through `seat-failed` and parking again.
+  if (
+    record.parked.reason === 'fix-seats-exhausted' ||
+    (record.parked.reason === 'seat-plan-exhausted' && record.parked.parkedFrom === 'seat-failed' && input.seatEscalated === true)
+  ) {
+    return { ok: false, reason: 'fix-seats-exhausted' };
   }
   // BASE1b: a failed refresh stays parked until the owner resolves the conflict.
   if (record.parked.reason === 'base-refresh-conflict') {

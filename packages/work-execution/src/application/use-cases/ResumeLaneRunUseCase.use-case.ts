@@ -34,6 +34,7 @@ import {
   planCollectManifestRetry,
   planGateFailedRetry,
 } from '../../domain/lane-run-step-facts.js';
+import { laneRunSeatEscalated } from '../../domain/lane-run-step-facts.js';
 import type { LaneRunResultReasonCode } from '../../domain/lane-run-step-facts.js';
 import { canEnterLaneRunState, checkLaneRunResume, checkParkEscalation } from '../../domain/lane-run-transitions.js';
 import type { ParkEscalationTransitionRefusal, RunStopMode } from '../../domain/lane-run-transitions.js';
@@ -614,6 +615,7 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
       state: facts.state,
       stopMode: facts.stopMode,
       expectedRevision: expected,
+      seatEscalated: laneRunSeatEscalated(facts.entries, record.runId),
     });
     if (!check.ok) {
       // CE1 (this change): a `fix-no-progress` park escalates instead of
@@ -852,6 +854,7 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
       state: facts.state,
       stopMode: facts.stopMode,
       expectedRevision: pending[0].expectedRevision ?? record.revision,
+      seatEscalated: laneRunSeatEscalated(facts.entries, record.runId),
     });
     if (!check.ok) {
       await this.appendResult(runId, firstKey, 'refused', check.reason, nowIso);
@@ -1088,6 +1091,7 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
         state: facts.state,
         stopMode: facts.stopMode,
         expectedRevision: first.expectedRevision ?? record.revision,
+        seatEscalated: laneRunSeatEscalated(facts.entries, record.runId),
       });
       if (!preflight.ok && preflight.reason !== 'fix-no-progress') {
         await this.appendResult(runId, first.key as string, 'refused', preflight.reason, nowIso);
@@ -1119,6 +1123,7 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
         state: facts.state,
         stopMode: facts.stopMode,
         expectedRevision: first.expectedRevision ?? record.revision,
+        seatEscalated: laneRunSeatEscalated(facts.entries, record.runId),
       });
       if (!check.ok) {
         await this.appendResult(runId, first.key as string, 'refused', check.reason, nowIso);

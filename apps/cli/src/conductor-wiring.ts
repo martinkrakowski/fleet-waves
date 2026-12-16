@@ -388,6 +388,7 @@ export function buildLiveConductorDriver(
     isProxy: types.isProxy,
     newUlid: conductor.newUlid,
     stopGraceMinutes: policy.stopGraceMinutes,
+    fixNoProgressCapMinutes: policy.fixNoProgressCapMinutes,
     perLaneCostCeiling: runtime.installation?.policy?.perLaneCostCeiling,
     dispatchAttempt: execution.dispatchAttempt,
     cancelPreparedAttempt,

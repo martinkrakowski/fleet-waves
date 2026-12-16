@@ -40,7 +40,7 @@ export const LANE_RUN_RESULT_REASON_CODES = [
   'review-passed', 'review-failed', 'review-no-receipt', 'review-refused', 'review-unknown',
   'assessment-unavailable', 'review-seat-unavailable',
   'seat-busy', 'review-superseded',
-  'resumed', 'run-stopped', 'stale-revision', 'not-parked', 'stop-pending', 'one-way-door', 'fix-no-progress',
+  'resumed', 'run-stopped', 'stale-revision', 'not-parked', 'stop-pending', 'one-way-door', 'fix-no-progress', 'fix-seats-exhausted',
   'accepted', 'acceptance-rejected', 'acceptance-unknown', 'pr-opened',
   'pushed', 'forge-refused', 'forge-ambiguous', 'grant-refused', 'merged', 'merge-not-merged', 'merge-waiting',
   'merge-off', 'notice-recorded', 'notice-refused', 'no-in-scope-findings',
@@ -209,6 +209,28 @@ export function laneRunStopsIssued(entries: readonly LaneRunJournalEntryRecord[]
     }
   }
   return count;
+}
+
+/** CB42: the detail of a `stop-timeout` result for a fix seat ended at the no-progress cap. */
+export const SEAT_NO_PROGRESS_DETAIL = 'seat-no-progress' as const;
+
+/**
+ * CB42: the seat indexes of `round` whose fix attempt made no progress: a `stop-timeout` stop
+ * result with the `seat-no-progress` detail. A seat in this set is skipped for the rest of the
+ * round, so the round falls through to a seat that has not no-op'd on this finding. Ascending,
+ * without duplicates.
+ */
+export function laneRunNoProgressSeatIndexes(entries: readonly LaneRunJournalEntryRecord[], runId: string, round: number): number[] {
+  const found = new Set<number>();
+  for (const { entry, parsed } of stepIntentsOf(entries, runId)) {
+    if (parsed.step === 'stop' && parsed.round === round && entry.key !== null) {
+      const result = finalResultOf(entries, entry.key);
+      if (result !== null && result.reasonCode === 'stop-timeout' && result.detail === SEAT_NO_PROGRESS_DETAIL) {
+        found.add(parsed.seatIndex);
+      }
+    }
+  }
+  return [...found].sort((left, right) => left - right);
 }
 
 /** True when a stop of (round, seat) has a final result with reason code 'stop-timeout'. */

@@ -65,7 +65,7 @@ export type ParkEscalationDecision =
 export const SEAT_ESCALATION_MODE = 'escalation-seat' as const;
 
 /** The park reasons that may escalate to the escalation seat. `one-way-door` is never among them. */
-export const SEAT_ESCALATION_ELIGIBLE_REASONS = ['blocker-after-round-2', 'fix-no-progress', 'seat-plan-exhausted'] as const;
+export const SEAT_ESCALATION_ELIGIBLE_REASONS = ['blocker-after-round-2', 'fix-no-progress', 'seat-plan-exhausted', 'fix-seats-exhausted'] as const;
 
 /** Why a seat escalation stays parked; separate from `PARK_ESCALATION_STAY_REASONS` so CE1 callers keep compiling. */
 export const SEAT_ESCALATION_STAY_REASONS = [

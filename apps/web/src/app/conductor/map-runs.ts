@@ -128,6 +128,7 @@ const PARK_CLASSES: readonly string[] = [
 const PARK_REASONS: readonly string[] = [
   "one-way-door",
   "seat-plan-exhausted",
+  "fix-seats-exhausted",
   "blocker-after-round-2",
   "ambiguous",
   "artifacts-unsealed",

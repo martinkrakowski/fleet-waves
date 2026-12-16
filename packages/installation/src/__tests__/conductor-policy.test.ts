@@ -723,6 +723,39 @@ describe('policy.conductor.phantomRunGraceMinutes (PF2)', () => {
   });
 });
 
+describe('policy.conductor.fixNoProgressCapMinutes (CB42)', () => {
+  it('defaults to 25 and keeps the default conductor revision', () => {
+    expect(DEFAULT_CONDUCTOR_POLICY.fixNoProgressCapMinutes).toBe(25);
+    expect(resolveConductorPolicy({ conductor: { enabled: true } } as never).fixNoProgressCapMinutes).toBe(25);
+    expect(conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, fixNoProgressCapMinutes: 25 } } as never))).toBe(
+      conductorRevision(resolveConductorPolicy({ conductor: { enabled: true } } as never)),
+    );
+  });
+
+  it('accepts an integer from 5 to 240 and changes the revision when it is not the default', () => {
+    for (const minutes of [5, 40, 240]) {
+      const parsed = parseV2Fixture(withConductor({ enabled: true, fixNoProgressCapMinutes: minutes }));
+      expect(resolveConductorPolicy(parsed.policy).fixNoProgressCapMinutes).toBe(minutes);
+    }
+    const base = conductorRevision(resolveConductorPolicy({ conductor: { enabled: true } } as never));
+    expect(conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, fixNoProgressCapMinutes: 40 } } as never))).not.toBe(base);
+  });
+
+  it('refuses a value out of range or of the wrong type, without echoing it', () => {
+    for (const fixNoProgressCapMinutes of [0, 4, 241, 1.5, '25', null]) {
+      const result = parseInstallation(withConductor({ enabled: true, fixNoProgressCapMinutes }));
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors).toEqual(['policy.conductor.fixNoProgressCapMinutes: must be an integer 5..240']);
+      }
+    }
+  });
+
+  it('resolves a malformed value to the whole default policy', () => {
+    expect(resolveConductorPolicy({ conductor: { enabled: true, fixNoProgressCapMinutes: 0 } } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+  });
+});
+
 describe('policy.conductor.workOrders.approvedTtlMinutes (C2)', () => {
   const withTtl = (ttl: number) => ({ policy: { conductor: { enabled: true, workOrders: { approvedTtlMinutes: ttl } } } });
 

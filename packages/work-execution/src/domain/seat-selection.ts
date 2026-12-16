@@ -167,11 +167,18 @@ export function selectSeat(input: {
    * the fix and first-pass cursor walks alike.
    */
   readonly ineligibleSeatIds?: readonly string[];
+  /**
+   * CB42: seat indexes that already made no progress on the finding this round works (a fix seat that
+   * collected no commit, or was ended at the no-progress cap). They are skipped like an unhealthy
+   * seat, so the walk never wraps back onto a seat that no-op'd.
+   */
+  readonly noOpSeatIndexes?: readonly number[];
 }): SeatSelectionResult {
   const seats = input.plan.getSeats(input.role);
   if (seats.length === 0) {
     return { ok: false, reason: 'Seat plan has no ' + input.role + ' seats' };
   }
+  const noOp: ReadonlySet<number> = new Set(input.noOpSeatIndexes ?? []);
   const unhealthy = new Set(input.unhealthySeatIds ?? []);
   const ineligible = new Set(input.ineligibleSeatIds ?? []);
   const unavailable = input.unavailable ?? new Map<string, SeatUnavailability>();
@@ -208,7 +215,9 @@ export function selectSeat(input: {
   for (let step = 0; step < seats.length; step += 1) {
     const seatIndex = (start + step) % seats.length;
     const seat = seats[seatIndex];
-    const block = implementerSeatBlock(seat, unhealthy, unavailable, refusedModels, seenReasons, ineligible);
+    const block = noOp.has(seatIndex)
+      ? seat.id + ': made no progress on this finding'
+      : implementerSeatBlock(seat, unhealthy, unavailable, refusedModels, seenReasons, ineligible);
     if (block === null) {
       return { ok: true, role: input.role, seatIndex, seat };
     }

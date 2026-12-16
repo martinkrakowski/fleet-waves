@@ -3221,6 +3221,13 @@ function parseConductorPolicy(
     CONDUCTOR_MINUTE_BOUNDS.phantomRunGraceMinutes,
     errors,
   );
+  const fixNoProgressCapMinutes = readConductorMinutes(
+    value,
+    'fixNoProgressCapMinutes',
+    'policy.conductor',
+    CONDUCTOR_MINUTE_BOUNDS.fixNoProgressCapMinutes,
+    errors,
+  );
   const premergeMode = readConductorPremergeMode(value, errors);
   const escalationSeat = readConductorEscalationSeat(value, errors);
   const reaper = parseConductorReaper(value, errors);
@@ -3232,6 +3239,7 @@ function parseConductorPolicy(
     enabled,
     ...(stopGraceMinutes !== undefined ? { stopGraceMinutes } : {}),
     ...(phantomRunGraceMinutes !== undefined ? { phantomRunGraceMinutes } : {}),
+    ...(fixNoProgressCapMinutes !== undefined ? { fixNoProgressCapMinutes } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
     ...(escalationSeat !== undefined ? { escalationSeat } : {}),
     ...(reaper !== undefined ? { reaper } : {}),

@@ -79,7 +79,7 @@ export type RunStopRefusalKind = (typeof RUN_STOP_REFUSAL_KINDS)[number];
 
 /** Plan §3.6 and §3.8, then four K1 additions the §3.2 exits need (each documented on its line). */
 export const LANE_RUN_PARK_REASONS = [
-  'one-way-door', 'seat-plan-exhausted', 'blocker-after-round-2', 'ambiguous', 'artifacts-unsealed',
+  'one-way-door', 'seat-plan-exhausted', 'fix-seats-exhausted', 'blocker-after-round-2', 'ambiguous', 'artifacts-unsealed',
   'cost-ceiling', 'ci-failed-no-rounds', 'branch-behind', 'review-seat-unavailable', 'halted',
   'stop-unconfirmed',
   'stop-refused',        // §3.8 row "refused": the qualifier is the RunStopRefusalKind
@@ -103,6 +103,7 @@ export type LaneRunParkReason = (typeof LANE_RUN_PARK_REASONS)[number];
 export const LANE_RUN_PARK_QUALIFIER = {
   'one-way-door': 'none',
   'seat-plan-exhausted': 'none',
+  'fix-seats-exhausted': 'none',
   'blocker-after-round-2': 'none',
   ambiguous: 'step',
   'artifacts-unsealed': 'none',

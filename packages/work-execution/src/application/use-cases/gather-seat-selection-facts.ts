@@ -52,6 +52,7 @@ import type {
 import {
   coolingSeatIds,
   historyEntryOf,
+  stopReasonOf,
   implementerModelsOf as strictImplementerModelsOf,
   selectPreMergeSeat,
   selectReviewSeat,
@@ -65,6 +66,7 @@ import {
 } from '../../domain/seat-selection.js';
 import {
   laneRunAttemptPlacement,
+  laneRunNoProgressSeatIndexes,
   laneRunTimedOut,
 } from '../../domain/lane-run-step-facts.js';
 import { laneRunReviewSeatAvailability, laneRunReviewSeatUsage, laneRunReviewFact, laneRunReviewLatestIntent, snapshotLaneRunJournalForSeats, type LaneRunReviewKind } from '../../domain/lane-run-review-facts.js';
@@ -326,6 +328,30 @@ export function laneSeatHistoryOf(
  * only the history assembly plus the pure selector, so the conductor's seat
  * fact and the preview derive the same seat from the same records.
  */
+/**
+ * CB42: the fix seat indexes that made no progress in `round`: a seat whose attempt in that round
+ * collected no commit (`no-commit`) or was ended at the no-progress cap (`seat-no-progress`).
+ * Empty for any role but `fix`: a first-pass seat is never skipped for this reason.
+ */
+export function noOpFixSeatIndexesOf(
+  attemptRecords: readonly (AttemptRecord | null)[],
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  round: number,
+): number[] {
+  const found = new Set<number>(laneRunNoProgressSeatIndexes(entries, runId, round));
+  for (const attempt of attemptRecords) {
+    if (attempt === null || attempt.seatSelection?.role !== 'fix' || stopReasonOf(attempt) !== 'no-commit') {
+      continue;
+    }
+    const placement = laneRunAttemptPlacement(entries, runId, attempt.id);
+    if (placement !== null && placement.round === round) {
+      found.add(placement.seatIndex);
+    }
+  }
+  return [...found].sort((left, right) => left - right);
+}
+
 export function selectImplementerSeatFromLane(input: {
   readonly plan: SeatPlan;
   readonly role: ImplementerSeatRole;
@@ -333,11 +359,18 @@ export function selectImplementerSeatFromLane(input: {
   readonly entries: readonly LaneRunJournalEntryRecord[];
   readonly runId: string;
   readonly ineligibleSeatIds?: readonly string[];
+  /** CB42: the run's current round; with a `fix` role the seats that no-op'd in it are skipped. */
+  readonly round?: number;
 }): ReturnType<typeof selectSeat> {
+  const noOpSeatIndexes =
+    input.role === 'fix' && input.round !== undefined
+      ? noOpFixSeatIndexesOf(input.attemptRecords, input.entries, input.runId, input.round)
+      : [];
   return selectSeat({
     plan: input.plan,
     role: input.role,
     history: laneSeatHistoryOf(input.attemptRecords, input.entries, input.runId),
+    ...(noOpSeatIndexes.length > 0 ? { noOpSeatIndexes } : {}),
     ...(input.ineligibleSeatIds !== undefined ? { ineligibleSeatIds: input.ineligibleSeatIds } : {}),
   });
 }

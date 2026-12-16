@@ -458,7 +458,7 @@ function stay(reason: string): { kind: 'stay-parked'; reason: string } {
 describe('decideSeatEscalation', () => {
   it('exposes the closed seat modes and stay reasons and leaves the CE1 sets untouched', () => {
     expect(SEAT_ESCALATION_MODE).toBe('escalation-seat');
-    expect(SEAT_ESCALATION_ELIGIBLE_REASONS).toEqual(['blocker-after-round-2', 'fix-no-progress', 'seat-plan-exhausted']);
+    expect(SEAT_ESCALATION_ELIGIBLE_REASONS).toEqual(['blocker-after-round-2', 'fix-no-progress', 'seat-plan-exhausted', 'fix-seats-exhausted']);
     expect(SEAT_ESCALATION_STAY_REASONS).toEqual([
       'malformed-parked-record',
       'malformed-history',

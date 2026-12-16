@@ -432,6 +432,8 @@ export interface ConductorPolicy {
   readonly stopGraceMinutes?: number;
   /** PF2: minutes an active run may record no worktree before it parks `no-worktree`; default 15. */
   readonly phantomRunGraceMinutes?: number;
+  /** CB42: minutes a running fix attempt may record no new commit before it is ended as `seat-no-progress`; default 25. */
+  readonly fixNoProgressCapMinutes?: number;
   readonly premergeMode?: ConductorPremergeMode;
   /**
    * R7a: the id of the `seats` entry a park may escalate to in a fresh session. Absent: the
@@ -527,6 +529,7 @@ export interface ResolvedConductorPolicy {
   readonly enabled: boolean;
   readonly stopGraceMinutes: number;
   readonly phantomRunGraceMinutes: number;
+  readonly fixNoProgressCapMinutes: number;
   readonly premergeMode: ConductorPremergeMode;
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;

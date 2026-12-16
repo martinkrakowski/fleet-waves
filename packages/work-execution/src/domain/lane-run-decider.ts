@@ -391,6 +391,11 @@ export interface LaneRunAttemptFact {
   readonly stopReason: StopReasonValue;
   /** When a running attempt is past ExecutionLimits; null = no deadline known. */
   readonly deadlineIso: string | null;
+  /**
+   * CB42: true only for a running fix attempt that has run past the no-progress cap with no new
+   * commit on its worktree. Absent otherwise (an unreadable worktree reads absent, never true).
+   */
+  readonly fixNoProgress?: true;
   /** Stop intents already journalled for this attempt (the next stop's retry ordinal). */
   readonly stopsIssued: number;
   /**
@@ -978,10 +983,14 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         return dispatchAct(attempt);
       }
       if (!seat.ok) {
-        return park('seat-plan-exhausted', null);
+        return park(seatsExhaustedReason(round), null);
       }
       return prepareAct(round, seat.seatIndex);
     };
+
+    // CB42: no seat left in a fix round parks `fix-seats-exhausted`; the first pass keeps its own reason.
+    const seatsExhaustedReason = (round: number): 'seat-plan-exhausted' | 'fix-seats-exhausted' =>
+      round >= 1 || facts.state === 'fixing' ? 'fix-seats-exhausted' : 'seat-plan-exhausted';
 
     const stopAct = (attempt: LaneRunAttemptFact, onExhausted: LaneRunDecision): LaneRunDecision => {
       if (attempt.stopsIssued > LANE_RUN_MAX_RETRY) {
@@ -1196,6 +1205,11 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       if (attempt.phase === 'blocked') {
         return park('ambiguous', 'dispatch');
       }
+      // CB42: a fix seat that recorded no commit by the cap is ended now, and the round falls
+      // through to the next fix seat exactly as a timed-out seat does.
+      if (attempt.phase === 'running' && attempt.fixNoProgress === true) {
+        return stopAct(attempt, park('ambiguous', 'stop'));
+      }
       if (attempt.phase === 'running' && attempt.deadlineIso !== null) {
         const deadline = Date.parse(attempt.deadlineIso);
         if (!Number.isNaN(deadline) && now >= deadline) {
@@ -1218,7 +1232,7 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         return dispatchOrPrepare(record.round, attempt, facts.implementerSeat);
       }
       if (!facts.implementerSeat.ok) {
-        return park('seat-plan-exhausted', null);
+        return park(seatsExhaustedReason(record.round), null);
       }
       return prepareAct(record.round, facts.implementerSeat.seatIndex);
     };
@@ -1479,7 +1493,7 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       if (attempt.phase !== 'collected' && attempt.phase !== 'cancelled' && !normalizedRefusalEnded) {
         // An escalation fix attempt that ended without a collected result has no seat left to try.
         if (facts.seatEscalated === true && attempt.phase === 'ended') {
-          return park('seat-plan-exhausted', null);
+          return park('fix-seats-exhausted', null);
         }
         return wait('prior-not-ended');
       }

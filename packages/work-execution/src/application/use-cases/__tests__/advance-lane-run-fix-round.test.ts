@@ -4206,12 +4206,12 @@ describe('AdvanceLaneRunUseCase fix-round prepare: seat escalation round (R7b)',
     expect(harness.fixRequests).toHaveLength(0);
   });
 
-  it('parks seat-plan-exhausted, preparing nothing, when the escalation seat is unset, unknown or not a fix seat', async () => {
+  it('parks fix-seats-exhausted, preparing nothing, when the escalation seat is unset, unknown or not a fix seat', async () => {
     for (const seat of [undefined, null, 'nope', 'rev-1', 'fp-1', '  ']) {
       const harness = await escalatedHarness('escalation-seat');
       Object.assign(harness.deps, seat === undefined ? {} : { escalationSeat: seat });
 
-      expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'seat-plan-exhausted', qualifier: null });
+      expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'fix-seats-exhausted', qualifier: null });
       expect(harness.fixRequests).toHaveLength(0);
       expect(harness.briefRequests).toHaveLength(0);
     }
