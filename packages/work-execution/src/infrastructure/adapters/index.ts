@@ -6,6 +6,7 @@ export * from "./AcceptanceReceiptReadAdapter.adapter.js";
 export * from "./ActionAuthorizationAdapter.adapter.js";
 export * from "./admission-lock.js";
 export * from "./AdvisoryStoreAdapter.adapter.js";
+export * from "./AgyBranchHandoffAdapter.adapter.js";
 export * from "./AgyGuardAdapter.adapter.js";
 export * from "./AgyRunnerAdapter.adapter.js";
 export * from "./AllowedSeatAdapter.adapter.js";

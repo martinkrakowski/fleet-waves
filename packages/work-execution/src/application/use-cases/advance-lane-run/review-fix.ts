@@ -20,20 +20,27 @@ import { ciIssueFindingsOf, isRenderableHandoverPath, originalBriefOf, renderHan
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
+import type { LaneRunReviewKind } from '../../../domain/lane-run-review-facts.js';
 import {
   isLaneRunReviewUnreachableDetail,
   LANE_RUN_STALE_BASE_MAX_ATTEMPTS,
-  LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS,
   laneRunFreshReviewFact,
+  laneRunReviewGenerationIntentCount,
   laneRunReviewKeyFailed,
+  LANE_RUN_REVIEW_GENERATION_KEY_BUDGET,
   laneRunReviewFact,
   laneRunReviewIntentIgnored,
   laneRunReviewSeatAvailability,
   laneRunReviewSeatUsage,
 } from '../../../domain/lane-run-review-facts.js';
-import { buildLaneRunStepKey, head12Of, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
+import { buildLaneRunStepKey, head12Of, LANE_RUN_MAX_REVIEW_RETRY, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import type { ParsedLaneRunKey } from '../../../domain/lane-run-keys.js';
-import { decideConductorReviewOutcome, reviewTransportBusyBackoffMs } from '../../../domain/lane-run-decider.js';
+import {
+  decideConductorReviewOutcome,
+  REVIEW_SEAT_UNAVAILABLE_WINDOW_MINUTES_DEFAULT,
+  reviewBusyWindowElapsed,
+  reviewTransportBusyBackoffMs,
+} from '../../../domain/lane-run-decider.js';
 import type { LaneRunRecord, LaneRunReviewRetryStep } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision, LaneRunFacts, LaneRunReviewFact, LaneRunSeatFact } from '../../../domain/lane-run-decider.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
@@ -738,14 +745,14 @@ async function reviewInputsOf(
 
 /**
  * RV4: the lowest free review retry key for a parsed review step — `null`
- * (no `/retry` segment) first, then `/retry1`..`/retry9` — that has no
- * intent in `entries`. `null` when all ten keys are taken. Pure; never throws.
+ * (no `/retry` segment) first, then `/retry1`..`/retry99` — that has no
+ * intent in `entries`. `null` when every key is taken (the caller parks, never waits). Pure; never throws.
  */
 function nextFreeReviewRetryKey(
   entries: readonly LaneRunJournalEntryRecord[],
   parsed: Extract<ParsedLaneRunKey, { readonly kind: 'step' }>,
 ): string | null {
-  const retries: Array<number | null> = [null, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+  const retries: Array<number | null> = [null, ...Array.from({ length: LANE_RUN_MAX_REVIEW_RETRY }, (_, index) => index + 1)];
   for (const retry of retries) {
     const built = buildLaneRunStepKey({
       runId: parsed.runId,
@@ -826,11 +833,21 @@ export async function performReview(
   // facts-inconsistent and writes nothing. If the decider's base key already
   // has an intent this generation must skip (a seat-busy or superseded review,
   // or one predating the latest review-retry resume), open the lowest free
-  // retry key; when all ten keys are taken, wait `review-pending` and write
-  // nothing — never park.
+  // retry key; when every key is taken, park `review-seat-unavailable` (CB43;
+  // a wait with no timer would never end).
   let key = decision.key;
   try {
     const entries = await ctx.deps.runJournal.listForRun(record.runId);
+    // CB43: one generation (since the latest review-retry resume) spends at most a fixed key
+    // budget across every seat and key, checked before any dispatch (a seat moved by the
+    // fall-through gets no fresh budget), so a resume always starts with keys left.
+    if (
+      !inFlight &&
+      laneRunReviewGenerationIntentCount(entries, record.runId, decision.step as LaneRunReviewKind, head12Of(head)) >=
+        LANE_RUN_REVIEW_GENERATION_KEY_BUDGET
+    ) {
+      return performPark(ctx, record, 'review-seat-unavailable', null, gathered.facts.state, request);
+    }
     const existingIntent = entries.find(
       (entry) => entry.kind === 'intent' && entry.key === decision.key,
     );
@@ -847,7 +864,13 @@ export async function performReview(
       }
       const next = nextFreeReviewRetryKey(entries, parsed);
       if (next === null) {
-        return { outcome: 'waiting', reason: 'review-pending' };
+        // CB43: every review key of this step and head is spent. Waiting would never end, so the
+        // run parks with the reviewer-unavailable reason; a resume then has a plain, visible cause.
+        // An in-flight start (beside the gate) never parks: it waits and the state's own pass decides.
+        if (inFlight) {
+          return { outcome: 'waiting', reason: 'review-pending' };
+        }
+        return performPark(ctx, record, 'review-seat-unavailable', null, gathered.facts.state, request);
       }
       key = next;
     }
@@ -1018,12 +1041,25 @@ export async function performReview(
     if (outcome.detail === 'review-base-mismatch' && nextCount >= LANE_RUN_STALE_BASE_MAX_ATTEMPTS && !inFlight) {
       return performPark(ctx, record, 'stale-base', null, gathered.facts.state, request);
     }
-    if (nextCount >= LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS && !inFlight) {
+    // CB43: the streak starts at the first busy result of this step and head and
+    // is read from the stored record, so a restart resumes the same schedule. An
+    // older record without a start reads as starting now.
+    const firstBusyAtIso =
+      priorCount > 0 && priorRetry?.firstBusyAtIso !== undefined && Number.isFinite(Date.parse(priorRetry.firstBusyAtIso))
+        ? priorRetry.firstBusyAtIso
+        : request.nowIso;
+    if (
+      !inFlight &&
+      reviewBusyWindowElapsed(
+        firstBusyAtIso,
+        Date.parse(request.nowIso),
+        ctx.deps.reviewSeatUnavailableWindowMinutes ?? REVIEW_SEAT_UNAVAILABLE_WINDOW_MINUTES_DEFAULT,
+      )
+    ) {
       return performPark(ctx, record, 'review-seat-unavailable', null, gathered.facts.state, request);
     }
-    // At the cap an in-flight start still records the count (with the capped
-    // delay): the next state-driven pass reads `count >= 4` and parks, so the
-    // cap is never escaped by a start that runs beside the gate.
+    // An in-flight start never parks itself; it records the streak, and the
+    // next state-driven pass applies the window.
     // PF7: when the seat just journalled unavailable has a next chain entry that
     // the seat choice now picks, the fall-through is immediate (no backoff wait);
     // the count still advances, so the run's retry budget is unchanged.
@@ -1041,6 +1077,7 @@ export async function performReview(
           head12: busyHead12,
           count: nextCount,
           nextRetryAtIso,
+          firstBusyAtIso,
         },
         revision: record.revision + 1,
       },
