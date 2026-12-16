@@ -331,9 +331,9 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     ) {
       return refuse("invalid-path");
     }
+    const id = this.newTempId();
     await this.requireUnlinkedAgyPaths(agyClonePath, agyTempDir);
     const ref = `refs/heads/${branchName}`;
-    const id = this.newTempId();
 
     const sourceHead = await this.exec(
       this.source,
@@ -343,20 +343,39 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     if (sourceHead.exitCode !== 0) return unknown("transport");
     if (sourceHead.stdout.trim() !== expectedParentHead) return refuse("branch-not-at-parent");
 
+    const known = await this.checkExistingClone(agyClonePath, ref, expectedParentHead);
+    if (known !== undefined) return known;
+
+    return this.installClone(request, id, ref, state);
+  }
+
+  /** Returns a result when the clone path already exists, or undefined when it is absent. */
+  private async checkExistingClone(
+    agyClonePath: string,
+    ref: string,
+    expectedParentHead: string,
+  ): Promise<AgySeedCloneResult | undefined> {
     const present = await this.exec(this.agy, ["test", "-e", agyClonePath]);
     if (present.exitCode !== 0 && present.exitCode !== 1) return unknown("transport");
-    if (present.exitCode === 0) {
-      const existing = await this.exec(
-        this.agy,
-        hardenedGitArgv(agyClonePath, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]),
-      );
-      if (existing.exitCode === 0 && existing.stdout.trim() === expectedParentHead) {
-        return { status: "already-seeded", head: expectedParentHead };
-      }
-      if (existing.exitCode === 0 || existing.exitCode === 1) return refuse("destination-differs");
-      return unknown("transport");
+    if (present.exitCode !== 0) return undefined;
+    const existing = await this.exec(
+      this.agy,
+      hardenedGitArgv(agyClonePath, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]),
+    );
+    if (existing.exitCode === 0 && existing.stdout.trim() === expectedParentHead) {
+      return { status: "already-seeded", head: expectedParentHead };
     }
+    if (existing.exitCode === 0 || existing.exitCode === 1) return refuse("destination-differs");
+    return unknown("transport");
+  }
 
+  private async installClone(
+    request: AgyBranchHandoffRequest,
+    id: string,
+    ref: string,
+    state: CallState,
+  ): Promise<AgySeedCloneResult> {
+    const { sourceRepoPath, sourceTempDir, agyClonePath, agyTempDir, branchName, expectedParentHead } = request;
     const base64 = await this.bundleToBase64(
       this.source,
       sourceRepoPath,
@@ -396,6 +415,7 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     if (finalHead.exitCode !== 0) return unknown("transport");
     if (finalHead.stdout.trim() !== expectedParentHead) return refuse("bundle-rejected");
     return { status: "seeded", head: expectedParentHead };
+  
   }
 
   private async fetch(request: AgyBranchHandoffRequest, state: CallState): Promise<AgyFetchCommitResult> {
@@ -414,9 +434,9 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     ) {
       return refuse("invalid-path");
     }
+    const id = this.newTempId();
     await this.requireUnlinkedAgyPaths(agyClonePath, agyTempDir);
     const ref = `refs/heads/${branchName}`;
-    const id = this.newTempId();
     const parent = expectedParentHead;
 
     const agyHead = await this.exec(

@@ -407,6 +407,18 @@ describe("AgyBranchHandoffAdapter", () => {
     expect(agy.argvOf("rm").some((argv) => argv.includes("-rf"))).toBe(false);
   });
 
+  test("an invalid temp id is refused before any realpath command", async () => {
+    const seed = seedHosts();
+    await expect(makeAdapter(seed, { tempId: () => "bad" }).seedContainerClone(request)).resolves.toEqual({
+      status: "unknown",
+      reason: "transport",
+    });
+    expect(seed.agy.realpathCalls).toEqual([]);
+    const fetched = fetchHosts();
+    await makeAdapter(fetched, { tempId: () => "bad" }).fetchCommitBack(request);
+    expect(fetched.agy.realpathCalls).toEqual([]);
+  });
+
   test("seed removes the clone it initialised when fetch, checkout or the final head fails", async () => {
     const cases: Array<[Record<string, Reply>, string]> = [
       [{ fetch: { exitCode: 128 } }, "refused"],
