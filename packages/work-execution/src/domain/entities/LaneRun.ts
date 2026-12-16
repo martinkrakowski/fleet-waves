@@ -133,6 +133,7 @@ function proxyDetectorOf(isProxy: unknown): IsProxy {
 }
 const LEASE_KEYS: readonly string[] = ['holderId', 'fence', 'leaseUntilIso'];
 const REVIEW_RETRY_KEYS: readonly string[] = ['step', 'head12', 'count', 'nextRetryAtIso'];
+const REVIEW_RETRY_OPTIONAL_KEYS: readonly string[] = ['firstBusyAtIso'];
 const CI_UNREADABLE_REQUIRED_KEYS: readonly string[] = ['head12', 'count'];
 const CI_UNREADABLE_OPTIONAL_KEYS: readonly string[] = ['firstUnknownAtIso'];
 const REVIEW_RETRY_HEAD12_PATTERN = /^[0-9a-f]{12}$/;
@@ -698,7 +699,7 @@ function readOptionalReviewTransportRetry(recordInput: Record<string, unknown>):
   if (recordInput.reviewTransportRetry === null) {
     return { ok: true, reviewTransportRetry: null };
   }
-  const snapshot = readExactPlainRecord(recordInput.reviewTransportRetry, REVIEW_RETRY_KEYS);
+  const snapshot = readPlainRecordWithOptionalKeys(recordInput.reviewTransportRetry, REVIEW_RETRY_KEYS, REVIEW_RETRY_OPTIONAL_KEYS);
   if (snapshot === null) {
     return { ok: false, error: 'LaneRun reviewTransportRetry is invalid' };
   }
@@ -726,6 +727,14 @@ function readOptionalReviewTransportRetry(recordInput: Record<string, unknown>):
   ) {
     return { ok: false, error: 'LaneRun reviewTransportRetry is invalid' };
   }
+  const firstBusyAtIso: unknown = snapshot.firstBusyAtIso;
+  if (
+    firstBusyAtIso !== undefined &&
+    (typeof firstBusyAtIso !== 'string' || !LEASE_ISO_PATTERN.test(firstBusyAtIso) ||
+      !isCalendarDateTime(firstBusyAtIso) || Number.isNaN(Date.parse(firstBusyAtIso)))
+  ) {
+    return { ok: false, error: 'LaneRun reviewTransportRetry is invalid' };
+  }
   return {
     ok: true,
     reviewTransportRetry: Object.freeze({
@@ -733,6 +742,7 @@ function readOptionalReviewTransportRetry(recordInput: Record<string, unknown>):
       head12,
       count,
       nextRetryAtIso: new Date(nextRetryAtIso).toISOString(),
+      ...(firstBusyAtIso === undefined ? {} : { firstBusyAtIso: new Date(firstBusyAtIso as string).toISOString() }),
     }),
   };
 }
