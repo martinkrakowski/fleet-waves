@@ -1124,6 +1124,98 @@ describe('LaneRunAdmissionAdapter admit (a later attempt of a run)', () => {
   });
 });
 
+describe('LaneRunAdmissionAdapter parked run without a lane slot (CB39)', () => {
+  const PARKED_RUN = 'run-01JB0000000000000000000001';
+  const PARK = {
+    reason: 'ambiguous',
+    qualifier: 'dispatch',
+    parkedFrom: 'dispatching',
+    questionId: null,
+    class: 'other',
+  } as const;
+
+  async function parkedWithoutReservation(harness: ReturnType<typeof makeHarness>, ownedPaths: string[]) {
+    await harness.createRun(
+      runRecord(PARKED_RUN, ['attempt-example-2'], 'wo-example-2', { parked: { ...PARK }, parkCount: 1 }),
+    );
+    harness.workOrders.set('wo-example-2', workOrderFixture({ id: 'wo-example-2', ownedPaths }));
+    harness.attempts.set('attempt-example-2', attemptFixture('attempt-example-2', { state: 'collected' }));
+    await harness.parkRun(PARKED_RUN);
+    // No reservation is held: the park gave the slot back.
+  }
+
+  it('a parked run with no reservation still holds its owned paths against another start', async () => {
+    const harness = makeHarness({ maxActiveRuns: 4 });
+    await parkedWithoutReservation(harness, ['packages/work-execution/src']);
+    harness.workOrders.set(
+      'wo-example-1',
+      workOrderFixture({ id: 'wo-example-1', ownedPaths: ['packages/work-execution/src/adapters'] }),
+    );
+
+    const result = await harness.adapter.reserveFirst(firstReservationRequest());
+
+    expect(result).toMatchObject({ outcome: 'no-capacity', blockedBy: { runIds: [PARKED_RUN] } });
+    expect(harness.reserveCalls).toHaveLength(0);
+  });
+
+  it('a parked run with no reservation counts against no cap: a disjoint start is admitted at maxActiveRuns 1', async () => {
+    const harness = makeHarness({ maxActiveRuns: 1 });
+    await parkedWithoutReservation(harness, ['packages/other/src']);
+
+    const result = await harness.adapter.reserveFirst(firstReservationRequest());
+
+    expect(result).toMatchObject({ outcome: 'reserved' });
+    expect(harness.reserveCalls).toHaveLength(1);
+  });
+
+  it('a record park that the journal no longer shows as parked holds nothing once its reservation is gone', async () => {
+    const harness = makeHarness({ maxActiveRuns: 4 });
+    await harness.createRun(
+      runRecord(PARKED_RUN, ['attempt-example-2'], 'wo-example-2', { parked: { ...PARK }, parkCount: 1 }),
+    );
+    harness.workOrders.set('wo-example-2', workOrderFixture({ id: 'wo-example-2', ownedPaths: ['packages/example/src'] }));
+    await harness.stopRun(PARKED_RUN);
+
+    const result = await harness.adapter.reserveFirst(firstReservationRequest());
+
+    expect(result).toMatchObject({ outcome: 'reserved' });
+  });
+
+  it('a resume re-reserves: the resumed run\'s next attempt is admitted on its pinned host under the normal rules', async () => {
+    const harness = makeHarness({ maxActiveRuns: 1 });
+    await harness.createRun(runRecord(RUN_A_ID, ['attempt-example-1', 'attempt-example-2']));
+    harness.attempts.set('attempt-example-1', attemptFixture('attempt-example-1', { state: 'collected' }));
+    // The park released attempt-example-1's slot; the resume cleared the park.
+    expect(await heldFor(harness.executionJournal, 'attempt-example-1')).toBe(false);
+
+    const result = await harness.adapter.admit(admitRequest());
+
+    expect(result).toEqual({ outcome: 'admitted' });
+    expect(harness.reserveCalls).toHaveLength(1);
+    expect(harness.reserveCalls[0]?.hostId).toBe(HOST_NAME);
+    expect(await heldFor(harness.executionJournal, 'attempt-example-2')).toBe(true);
+  });
+
+  it('a resume waits when no capacity is free, and is admitted once it is', async () => {
+    const harness = makeHarness({ maxActiveRuns: 1 });
+    await harness.createRun(runRecord(RUN_A_ID, ['attempt-example-1', 'attempt-example-2']));
+    harness.attempts.set('attempt-example-1', attemptFixture('attempt-example-1', { state: 'collected' }));
+    await harness.createRun(runRecord(RUN_B_ID, ['attempt-example-3'], 'wo-example-2'));
+    harness.workOrders.set('wo-example-2', workOrderFixture({ id: 'wo-example-2', ownedPaths: ['packages/other/src'] }));
+    await harness.holdReservation('attempt-example-3', { slotIndex: 1 });
+
+    const waiting = await harness.adapter.admit(admitRequest());
+    expect(waiting).toMatchObject({ outcome: 'no-capacity' });
+    expect(harness.reserveCalls).toHaveLength(0);
+    expect(await heldFor(harness.executionJournal, 'attempt-example-2')).toBe(false);
+
+    await harness.stopRun(RUN_B_ID);
+    const admitted = await harness.adapter.admit(admitRequest());
+    expect(admitted).toEqual({ outcome: 'admitted' });
+    expect(harness.reserveCalls).toHaveLength(1);
+  });
+});
+
 describe('LaneRunAdmissionAdapter project host rule (CB2b)', () => {
   const OTHER_HOST = { ...CANDIDATE_HOSTS[0], name: 'lane-other' };
   const OTHER_SCOPE = { projectId: 'project-example-1', platform: false, cloneHosts: ['lane-example', 'lane-other'] };

@@ -16,7 +16,11 @@
  *   reservation is `skipped` (`within-grace`) and neither reported nor
  *   released; a live attempt is `skipped` (`attempt-live`).
  * - One or more runs list the attempt: released only when every listing run
- *   is terminal and the attempt is in a capacity-release state (`terminal-run`).
+ *   is terminal and the attempt is in a capacity-release state (`terminal-run`),
+ *   or when every listing run is terminal or `parked`, at least one is parked and
+ *   the attempt is in a capacity-release state (`parked-run`, CB39: a parked run
+ *   keeps its owned-path hold through its run record, not a lane slot; a resume
+ *   prepares its next attempt, which is admitted under the normal capacity rules).
  *
  * No I/O, no clock, never throws: every hostile input is classified or
  * skipped into a typed bucket, and a malformed reservation is never released.
@@ -38,6 +42,7 @@ export const MAX_RUN_SCAN = 10_000;
 /** Why a reservation landed in its bucket; one token per refusal path. */
 export type OrphanReservationReason =
   | 'terminal-run'
+  | 'parked-run'
   | 'no-run-no-attempt'
   | 'no-run-unstarted'
   | 'live-run'
@@ -523,7 +528,8 @@ function classifyListed(
   if (listingStates.some((state) => state === undefined || state === 'unreadable')) {
     return entryOf(snapshot, 'unknown', 'run-state-unknown');
   }
-  if (listingStates.some((state) => !isTerminalRunState(state as LaneRunStateValue))) {
+  const parked = listingStates.some((state) => state === 'parked');
+  if (listingStates.some((state) => !isTerminalRunState(state as LaneRunStateValue) && state !== 'parked')) {
     return entryOf(snapshot, 'skipped', 'live-run');
   }
   if (context.listings.incomplete) {
@@ -534,7 +540,7 @@ function classifyListed(
     return entryOf(snapshot, 'unknown', 'attempt-unreadable');
   }
   return inCapacityReleaseStates(state)
-    ? entryOf(snapshot, 'orphan', 'terminal-run')
+    ? entryOf(snapshot, 'orphan', parked ? 'parked-run' : 'terminal-run')
     : entryOf(snapshot, 'skipped', 'attempt-live');
 }
 

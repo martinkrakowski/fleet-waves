@@ -584,7 +584,12 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     };
   }
 
-  /** Non-terminal runs holding a reservation for one of their attempts, excluding `excludeAttemptId`. */
+  /**
+   * Non-terminal runs holding a reservation for one of their attempts, excluding `excludeAttemptId`.
+   * CB39: a run whose record carries a park is read too, reservation or not: a parked run gives its
+   * lane slot back (the orphan reaper releases it) but keeps its owned-path hold, and the journal
+   * state decides whether it is still parked.
+   */
   private async collectActiveRuns(
     runs: readonly LaneRunRecord[],
     heldByAttempt: ReadonlyMap<string, CapacityReservationRecord>,
@@ -593,7 +598,8 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     const considered = runs.filter(
       (run) =>
         !run.attemptIds.includes(excludeAttemptId) &&
-        run.attemptIds.some((attemptId) => heldByAttempt.has(attemptId)),
+        (run.attemptIds.some((attemptId) => heldByAttempt.has(attemptId)) ||
+          (run.parked !== null && run.parked !== undefined)),
     );
     // One grouped journal read for every run holding a reservation (EX-3a);
     // infrastructure inlines the fallback the application helper implements.
@@ -607,7 +613,9 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     const active: ActiveRun[] = [];
     for (const run of considered) {
       const state = laneRunJournalState(entriesByRun.get(run.runId) ?? [], run.runId);
-      if (!isTerminalRunState(state)) {
+      const holdsReservation = run.attemptIds.some((attemptId) => heldByAttempt.has(attemptId));
+      // A record's park without a reservation counts only while the journal still says parked.
+      if (!isTerminalRunState(state) && (holdsReservation || state === 'parked')) {
         active.push({ run, state });
       }
     }

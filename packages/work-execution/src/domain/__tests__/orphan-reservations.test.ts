@@ -167,12 +167,41 @@ describe('classifyOrphanReservations', () => {
     expect(result.orphans).toHaveLength(0);
   });
 
-  it('skips reservations for parked runs as live-run', () => {
-    const result = classify([reservation({ id: 'res-parked' })], [run('run-1', ['att-1'])], {
-      runStates: new Map([['run-1', 'parked']]),
-      attemptsById: new Map([['att-1', { state: 'ended' }]]),
+  it('CB39: releases the reservation of a parked run whose attempt is finished as parked-run', () => {
+    for (const attemptState of ['ended', 'collected', 'cancelled']) {
+      const result = classify([reservation({ id: 'res-parked' })], [run('run-1', ['att-1'])], {
+        runStates: new Map([['run-1', 'parked']]),
+        attemptsById: new Map([['att-1', { state: attemptState }]]),
+      });
+      expect(result.orphans.map((entry) => [entry.reservationId, entry.reason])).toEqual([['res-parked', 'parked-run']]);
+      expect(result.skipped).toHaveLength(0);
+    }
+  });
+
+  it('CB39: keeps the reservation of a parked run whose attempt may still be live', () => {
+    for (const attemptState of ['intent-recorded', 'dispatching', 'running', 'reconciling', 'blocked']) {
+      const result = classify([reservation({ id: 'res-parked' })], [run('run-1', ['att-1'])], {
+        runStates: new Map([['run-1', 'parked']]),
+        attemptsById: new Map([['att-1', { state: attemptState }]]),
+      });
+      expect(result.orphans).toHaveLength(0);
+      expect(result.skipped[0]?.reason).toBe('attempt-live');
+    }
+  });
+
+  it('CB39: a parked run and a live run listing one attempt keep the reservation; an unreadable park state is unknown', () => {
+    const mixed = classify([reservation({ id: 'res-mixed' })], [run('run-1', ['att-1']), run('run-2', ['att-1'])], {
+      runStates: new Map([['run-1', 'parked'], ['run-2', 'fixing']]),
+      attemptsById: new Map([['att-1', { state: 'collected' }]]),
     });
-    expect(result.skipped[0]?.reason).toBe('live-run');
+    expect(mixed.orphans).toHaveLength(0);
+    expect(mixed.skipped[0]?.reason).toBe('live-run');
+    const unreadable = classify([reservation({ id: 'res-u' })], [run('run-1', ['att-1'])], {
+      runStates: new Map([['run-1', 'unreadable']]),
+      attemptsById: new Map([['att-1', { state: 'collected' }]]),
+    });
+    expect(unreadable.orphans).toHaveLength(0);
+    expect(unreadable.unknown[0]?.reason).toBe('run-state-unknown');
   });
 
   it('skips a terminal-run reservation whose attempt is not in a capacity-release state as attempt-live', () => {
