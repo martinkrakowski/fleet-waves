@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   CI_PARITY_GATE_ARGV,
+  CI_PARITY_GATE_ARGV_V1,
   CI_PARITY_LIMIT_REASON,
   PROTOTYPE_POLLUTING_REASON,
   applyCiGateParity,
@@ -36,11 +37,21 @@ describe('base-scoped Sonar-parity gate commands', () => {
     expect(isBaseScopedGateCommand(['yarn', 'build'])).toBe(false);
   });
 
-  it('the canonical set runs both before the build', () => {
+  it('the canonical set carries both, each exactly once, before the build', () => {
     const joined = CI_PARITY_GATE_ARGV.map((argv) => argv.join(' '));
-    expect(joined.indexOf('node scripts/check-duplication.mjs')).toBeGreaterThanOrEqual(0);
-    expect(joined.indexOf('node scripts/check-matcherless-expect.mjs')).toBeGreaterThanOrEqual(0);
-    expect(joined.indexOf('node scripts/check-duplication.mjs')).toBeLessThan(joined.indexOf('yarn build'));
+    const build = joined.indexOf('yarn build');
+    for (const script of ['node scripts/check-duplication.mjs', 'node scripts/check-matcherless-expect.mjs']) {
+      expect(joined.filter((entry) => entry === script)).toHaveLength(1);
+      expect(joined.indexOf(script)).toBeLessThan(build);
+    }
+  });
+
+  it('a run frozen with the previous 11-command set keeps its CI-ordered treatment', () => {
+    expect(CI_PARITY_GATE_ARGV_V1).toHaveLength(CI_PARITY_GATE_ARGV.length - 2);
+    const frozen = CI_PARITY_GATE_ARGV_V1.map((argv) => ({ argv }));
+    expect(isCiOrderedGateCommandList(frozen)).toBe(true);
+    expect(isCiOrderedGateCommandList(frozen.slice(1))).toBe(false);
+    expect(isCiOrderedGateCommandList(CI_PARITY_GATE_ARGV.map((argv) => ({ argv })))).toBe(true);
   });
 });
 

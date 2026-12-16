@@ -85,6 +85,27 @@ printf "it('x', () => {\n  expect(1);\n});\nit('y', () => {\n  expect(2).toBe(2)
 node "$SCRIPT" --root "$R" --base "$base_e" >"$T/out" 2>"$T/err"
 [ $? -eq 0 ] && ok 'a pre-existing matcherless call is not reported' || bad 'a pre-existing matcherless call is not reported'
 
+# g. void expect(x) and a .spec.ts file are flagged; a matcher deleted from a multi-line
+# expect is flagged because the statement is judged whole; a moved file reports only its edits.
+R=$T/g
+new_repo "$R"
+printf "it('x', () => {\n  expect(1)\n    .toBe(1);\n});\n" >"$R/src/m.test.ts"
+git -C "$R" add -A >/dev/null && git -C "$R" commit -qm multi
+base_g=$(git -C "$R" rev-parse HEAD)
+printf "it('x', () => {\n  expect(1)\n    ;\n});\n" >"$R/src/m.test.ts"
+node "$SCRIPT" --root "$R" --base "$base_g" >"$T/out" 2>"$T/err"
+[ $? -eq 1 ] && ok 'a matcher deleted from a multi-line expect is flagged' || bad 'a matcher deleted from a multi-line expect is flagged'
+printf "it('x', () => {\n  void expect(1);\n});\n" >"$R/src/v.spec.ts"
+git -C "$R" checkout -q -- src/m.test.ts
+node "$SCRIPT" --root "$R" --base "$base_g" >"$T/out" 2>"$T/err"
+[ $? -eq 1 ] && grep -q 'src/v.spec.ts:2' "$T/out" && ok 'void expect(x) in a .spec.ts file is flagged' || bad 'void expect(x) in a .spec.ts file is flagged'
+rm "$R/src/v.spec.ts"
+git -C "$R" mv src/m.test.ts src/moved.test.ts
+printf "it('x', () => {\n  expect(1)\n    .toBe(1);\n});\n" >"$R/src/moved.test.ts"
+git -C "$R" add -A >/dev/null
+node "$SCRIPT" --root "$R" --base "$base_g" >"$T/out" 2>"$T/err"
+[ $? -eq 0 ] && ok 'a renamed unchanged test file is clean' || bad 'a renamed unchanged test file is clean'
+
 # f. usage errors exit 2; -h exits 0.
 node "$SCRIPT" --root "$R" >/dev/null 2>&1
 [ $? -eq 2 ] && ok 'a missing --base exits 2' || bad 'a missing --base exits 2'

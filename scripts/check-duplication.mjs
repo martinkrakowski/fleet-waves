@@ -20,8 +20,7 @@
 // its lines is one of those added lines.
 //
 // SonarCloud's quality gate does not fail on one block but on the duplicated-lines
-// density of the new code: duplicated added lines over added lines (lines carrying a
-// token), at most --max-percent (default 3, the gate's own threshold). Every block is
+// density of the new code: duplicated new lines over new lines (physical lines), at most --max-percent (default 5; Sonar's gate is 3, see DEFAULT_MAX_PERCENT). Every block is
 // still printed; the exit code is 1 only when the density is over the threshold.
 //
 // Usage:
@@ -37,6 +36,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { addedLinesByFile } from "./added-lines.mjs";
 
 const NAME = "check-duplication";
 const MIN_TOKENS = 100; // SonarCloud's duplicated-block threshold for JS/TS.
@@ -59,7 +59,10 @@ const SKIP_SEGMENTS = new Set([
   "coverage",
 ]);
 const LITERAL_TEXT = "LITERAL";
-const DEFAULT_MAX_PERCENT = 3; // SonarCloud's new-code duplicated-lines density gate.
+// SonarCloud's gate is 3 % of new lines. This script's own count is not Sonar's (on a PR Sonar
+// put at 3.8 % it reads 6.4 %), so the default sits above the gate: it catches what Sonar would
+// fail by a margin and never fails a lane Sonar passes by a few tenths.
+const DEFAULT_MAX_PERCENT = 5;
 // Bytewise order, the same on every host and locale.
 const byCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
@@ -313,21 +316,10 @@ try {
       }
   }
 
-  // Added lines per changed file, from the `+start,count` of the -U0 hunk headers.
+  // Added lines per changed file (rename-aware, one diff for the whole change).
+  const addedByFile = addedLinesByFile(gitOrDie, mergeBase);
   const addedLines = new Map(); // rel -> Set of 1-based line numbers
-  for (const rel of changed) {
-    const lines = new Set();
-    for (const hunk of gitOrDie(["diff", "-U0", mergeBase, "--", rel])
-      .split("\n")
-      .filter((l) => l.startsWith("@@"))) {
-      const m = hunk.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/);
-      if (!m) continue;
-      const start = Number(m[1]);
-      const count = m[2] === undefined ? 1 : Number(m[2]);
-      for (let n = start; n < start + count; n += 1) lines.add(n);
-    }
-    addedLines.set(rel, lines);
-  }
+  for (const rel of changed) addedLines.set(rel, addedByFile.get(rel) ?? new Set());
 
   function equalWindows(a, aStart, b, bStart) {
     for (let i = 0; i < MIN_TOKENS; i += 1)
@@ -425,13 +417,14 @@ try {
   }
   for (const line of [...blocks].sort(byCodeUnit)) console.log(line);
   // Duplicated-lines density of the new code, as SonarCloud's gate reads it.
+  // SonarCloud divides by all new lines (physical, in analysed files), blank and comment
+  // lines included: an untracked file counts every line, a tracked one its added lines.
   let newLines = 0;
   for (const rel of changed) {
-    const added = addedLines.get(rel);
-    const lines = new Set(tokens(rel).map((t) => t.line));
-    newLines += untracked.has(rel)
-      ? lines.size
-      : [...lines].filter((line) => added.has(line)).length;
+    if (untracked.has(rel)) {
+      const text = readFileSync(path.join(root, rel), "utf8");
+      newLines += text === "" ? 0 : text.replace(/\n$/, "").split("\n").length;
+    } else newLines += addedLines.get(rel).size;
   }
   let dupLines = 0;
   for (const set of duplicatedLines.values()) dupLines += set.size;

@@ -4,9 +4,10 @@
 // asserts nothing. SonarCloud blocked a reviewed PR on such a call; this check catches it
 // in the lane gate instead.
 //
-// Test files are `*.test.ts(x)`, `*.test.mts`, `*.test.js(x)`, `*.test.mjs` and anything under
-// a `__tests__` or `tests` directory. A call is reported only when its first line is an added
-// line (or the file is untracked), so existing code never blocks a change. Output is file and
+// Test files are `*.test.*` and `*.spec.*` for ts, tsx, mts, js, jsx, mjs and anything under
+// a `__tests__` or `tests` directory. A call is reported only when some line of its statement is
+// an added line (or the file is untracked), so existing code never blocks a change but a
+// matcher deleted from a multi-line expect is caught. Output is file and
 // line only, never source text. The base handling is the same as scripts/check-duplication.mjs.
 //
 // Usage:
@@ -19,9 +20,10 @@ import { readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { addedLinesByFile } from "./added-lines.mjs";
 
 const NAME = "check-matcherless-expect";
-const TEST_FILE = /(?:\.test\.(?:[cm]?[jt]s|[jt]sx)$)|(?:(?:^|\/)(?:__tests__|tests)\/.+\.(?:[cm]?[jt]s|[jt]sx)$)/;
+const TEST_FILE = /(?:\.(?:test|spec)\.(?:[cm]?[jt]s|[jt]sx)$)|(?:(?:^|\/)(?:__tests__|tests)\/.+\.(?:[cm]?[jt]s|[jt]sx)$)/;
 const byCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
 function usage(message) {
@@ -30,9 +32,9 @@ function usage(message) {
 }
 
 /**
- * The 1-based lines of every matcherless `expect(...)` call in one source text: an `expect`,
+ * The `{ start, end }` 1-based line span of every matcherless `expect(...)` call in one source text: an `expect`,
  * `expect.soft` or `expect.poll` call that is the whole expression of a statement (optionally
- * awaited), so no matcher is ever called on it. Pure over the supplied TypeScript module.
+ * awaited, voided or parenthesised), so no matcher is ever called on it. Pure over the supplied TypeScript module.
  */
 export function matcherlessExpectLines(ts, fileName, text) {
   const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -46,9 +48,12 @@ export function matcherlessExpectLines(ts, fileName, text) {
   const visit = (node) => {
     if (ts.isExpressionStatement(node)) {
       let expr = node.expression;
-      while (ts.isAwaitExpression(expr) || ts.isParenthesizedExpression(expr)) expr = expr.expression;
+      while (ts.isAwaitExpression(expr) || ts.isVoidExpression(expr) || ts.isParenthesizedExpression(expr)) expr = expr.expression;
       if (ts.isCallExpression(expr) && isExpectCallee(expr.expression))
-        lines.push(sf.getLineAndCharacterOfPosition(expr.getStart(sf)).line + 1);
+        lines.push({
+          start: sf.getLineAndCharacterOfPosition(expr.getStart(sf)).line + 1,
+          end: sf.getLineAndCharacterOfPosition(node.getEnd()).line + 1,
+        });
     }
     ts.forEachChild(node, visit);
   };
@@ -117,6 +122,7 @@ function main(argv) {
     process.exit(2);
   }
 
+  const addedByFile = addedLinesByFile(gitOrDie, mergeBase);
   const findings = [];
   for (const rel of changed) {
     let text;
@@ -126,18 +132,12 @@ function main(argv) {
       console.error(`${NAME}: cannot read ${rel} under ${top}`);
       process.exit(2);
     }
-    const added = new Set();
-    if (!untracked.has(rel)) {
-      for (const hunk of gitOrDie(["diff", "-U0", mergeBase, "--", rel]).split("\n").filter((l) => l.startsWith("@@"))) {
-        const m = hunk.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/);
-        if (!m) continue;
-        const start = Number(m[1]);
-        const count = m[2] === undefined ? 1 : Number(m[2]);
-        for (let n = start; n < start + count; n += 1) added.add(n);
-      }
+    const added = addedByFile.get(rel) ?? new Set();
+    for (const { start, end } of matcherlessExpectLines(ts, rel, text)) {
+      let touched = untracked.has(rel);
+      for (let n = start; n <= end && !touched; n += 1) touched = added.has(n);
+      if (touched) findings.push(`${NAME}: ${rel}:${start} expect() without a matcher`);
     }
-    for (const line of matcherlessExpectLines(ts, rel, text))
-      if (untracked.has(rel) || added.has(line)) findings.push(`${NAME}: ${rel}:${line} expect() without a matcher`);
   }
   if (findings.length === 0) {
     console.log(`${NAME}: clean`);
