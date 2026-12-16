@@ -124,7 +124,22 @@ export async function fixAttemptNoProgress(
     const checkedOut: unknown = typeof inspection === 'object' && inspection !== null
       ? Object.getOwnPropertyDescriptor(inspection, 'checkedOutCommit')?.value
       : undefined;
-    return typeof checkedOut === 'string' && NO_PROGRESS_HEAD_PATTERN.test(checkedOut) && checkedOut === startHead;
+    const dirty = (key: string): number | null => {
+      const value: unknown = typeof inspection === 'object' && inspection !== null
+        ? Object.getOwnPropertyDescriptor(inspection, key)?.value
+        : undefined;
+      const list = readBoundedDenseArray(value, 4096);
+      return list === null ? null : list.array.length;
+    };
+    // Progress is a moved HEAD OR any uncommitted work: an edit-only seat never commits (the
+    // conductor commits at collect), so a worktree with tracked or untracked changes is working.
+    // Only a clean tree at the start head reads as no progress; an unreadable list reads unknown.
+    const tracked = dirty('uncommittedPaths');
+    const untracked = dirty('untrackedPaths');
+    return (
+      typeof checkedOut === 'string' && NO_PROGRESS_HEAD_PATTERN.test(checkedOut) && checkedOut === startHead &&
+      tracked === 0 && untracked === 0
+    );
   } catch {
     return false;
   }

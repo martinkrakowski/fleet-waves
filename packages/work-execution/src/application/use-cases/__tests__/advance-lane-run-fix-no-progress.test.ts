@@ -372,14 +372,25 @@ function fixAttempt(n: number, seatIndex: number, overrides: Partial<AttemptReco
   });
 }
 
-function withCap(harness: Harness, checkedOutCommit: string | null, stops: string[], capMinutes: number = CAP_MINUTES): void {
+type Inspect = { readonly uncommittedPaths: readonly string[]; readonly untrackedPaths: readonly string[] };
+const CLEAN: Inspect = { uncommittedPaths: [], untrackedPaths: [] };
+
+function withCap(
+  harness: Harness,
+  checkedOutCommit: string | null,
+  stops: string[],
+  capMinutes: number = CAP_MINUTES,
+  inspectAt: (call: number) => Inspect = () => CLEAN,
+): void {
+  let calls = 0;
   const deps = harness.deps as { -readonly [K in keyof AdvanceLaneRunDependencies]: AdvanceLaneRunDependencies[K] };
   deps.worktreeInspect = {
     inspectWorktree: async () => {
       if (checkedOutCommit === null) {
         throw new Error('unreadable');
       }
-      return { uncommittedPaths: [], checkedOutCommit } as never;
+      calls += 1;
+      return { ...inspectAt(calls), checkedOutCommit } as never;
     },
   };
   deps.stopAttempt = {
@@ -447,6 +458,40 @@ describe('CB42: the no-progress cap on a running fix attempt', () => {
     withCap(unreadable, null, unreadableStops);
     expect(await advance(unreadable, { nowIso: PAST_CAP })).toEqual({ outcome: 'waiting', reason: 'lane-running' });
     expect([...earlyStops, ...progressStops, ...unreadableStops]).toEqual([]);
+  });
+
+  it('never stops an edit-only seat that has uncommitted work, tracked or untracked', async () => {
+    for (const dirty of [
+      { uncommittedPaths: ['src/a.ts'], untrackedPaths: [] },
+      { uncommittedPaths: [], untrackedPaths: ['src/new.ts'] },
+    ]) {
+      const harness = await runningFixHarness(1);
+      const stops: string[] = [];
+      withCap(harness, START_HEAD, stops, CAP_MINUTES, () => dirty);
+      expect(await advance(harness, { nowIso: PAST_CAP })).toEqual({ outcome: 'waiting', reason: 'lane-running' });
+      expect(stops).toEqual([]);
+    }
+  });
+
+  it('re-reads the worktree before stopping: an edit landing after the decision read means no stop and no label', async () => {
+    const harness = await runningFixHarness(1);
+    const stops: string[] = [];
+    // The first read (the decision) is clean; the re-read just before the stop sees an edit.
+    withCap(harness, START_HEAD, stops, CAP_MINUTES, (call) => (call === 1 ? CLEAN : { uncommittedPaths: ['src/a.ts'], untrackedPaths: [] }));
+    expect(await advance(harness, { nowIso: PAST_CAP })).toEqual({ outcome: 'waiting', reason: 'lane-running' });
+    expect(stops).toEqual([]);
+    expect(stopEntries(await harness.runJournal.listForRun(RUN_ID))).toEqual([]);
+  });
+
+  it('does not label a stop seat-no-progress when an edit lands between the stop and the label read', async () => {
+    const harness = await runningFixHarness(1);
+    const stops: string[] = [];
+    withCap(harness, START_HEAD, stops, CAP_MINUTES, (call) => (call <= 2 ? CLEAN : { uncommittedPaths: ['src/a.ts'], untrackedPaths: [] }));
+    expect(await advance(harness, { nowIso: PAST_CAP })).toMatchObject({ outcome: 'acted', step: 'stop' });
+    expect(stops).toEqual(['attempt-example-2']);
+    expect(stopEntries(await harness.runJournal.listForRun(RUN_ID))).toEqual([
+      expect.objectContaining({ reasonCode: 'stop-timeout', detail: null }),
+    ]);
   });
 
   it('honours the policy cap and never applies to a first-pass attempt', async () => {
@@ -532,10 +577,17 @@ describe('CB42: the fix chain walks to the next seat and skips a seat that no-op
   });
 
   it('does not carry a no-op seat into a later round: a new finding gets the full chain', () => {
-    const attempts = [FIRST, fixAttempt(2, 0, { state: 'cancelled' })];
-    const entries = noProgressEntries(1, 0, 2);
-    const round2 = runRecord({ round: 2, attemptIds: ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'] });
-    const seat = implementerSeatOf(round2, 'seat-failed', entries, attempts, same);
-    expect(seat).toEqual({ ok: true, seatIndex: 1 });
+    // Round 1: haiku (2) then glm (1) both collected no commit; round 1 moves on to sonnet (0). The cursor
+    // sits on glm, so the next seat in round 2 is haiku. Haiku no-op'd in round 1, but in round 2 it is a fresh finding: haiku is
+    // chosen. A filter that leaked across rounds would skip it and wrap to sonnet (0).
+    const noCommit = { headCommit: START_HEAD, commitsSinceBase: [], collectedArtifactPaths: [], notes: 'present' as const };
+    const haiku = fixAttempt(2, 2, { state: 'collected', stopReason: 'no-commit', createdAtIso: '2026-12-16T12:00:00.000Z', artifacts: noCommit });
+    const glm = fixAttempt(3, 1, { state: 'collected', stopReason: 'no-commit', createdAtIso: '2026-12-16T12:30:00.000Z', artifacts: noCommit });
+    const entries = [...noProgressEntries(1, 2, 2).slice(0, 2), ...noProgressEntries(1, 1, 3).slice(0, 2)];
+    const ids = ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'];
+    expect(implementerSeatOf(runRecord({ round: 1, attemptIds: ids }), 'seat-failed', entries, [FIRST, haiku, glm], same))
+      .toEqual({ ok: true, seatIndex: 0 });
+    const round2 = runRecord({ round: 2, attemptIds: ids });
+    expect(implementerSeatOf(round2, 'seat-failed', entries, [FIRST, haiku, glm], same)).toEqual({ ok: true, seatIndex: 2 });
   });
 });

@@ -199,6 +199,15 @@ export async function performStop(ctx: AdvanceStepContext,
   if (latest === null) {
     return { outcome: 'waiting', reason: 'facts-inconsistent' };
   }
+  // CB42: a stop ordered only by the no-progress cap re-reads the worktree first. A commit or an
+  // edit that landed since the decision's read means the seat is working: no stop, no intent.
+  if (
+    gathered.facts.attempt?.fixNoProgress === true &&
+    gathered.facts.stopMode === null &&
+    !(await stoppedFixAttemptNoProgress(ctx, gathered, request.runId, request.nowIso))
+  ) {
+    return { outcome: 'waiting', reason: 'lane-running' };
+  }
   const intentRefusal = await appendRunIntent(ctx, request, decision.key, null);
   if (intentRefusal !== null) {
     return refusedResult(intentRefusal);
@@ -213,9 +222,8 @@ export async function performStop(ctx: AdvanceStepContext,
     // CB42: a fix seat ended at the no-progress cap is a `stop-timeout` (so the history, the
     // dirty-worktree handover and the next-seat walk are exactly a timed-out seat's) whose
     // detail names it `seat-no-progress`.
-    const noProgress =
-      gathered.facts.attempt?.fixNoProgress === true ||
-      (await stoppedFixAttemptNoProgress(ctx, gathered, request.runId, request.nowIso));
+    // The label is re-derived from the worktree after the stop, never trusted from the earlier read.
+    const noProgress = await stoppedFixAttemptNoProgress(ctx, gathered, request.runId, request.nowIso);
     const resultRefusal = await appendRunResult(
       ctx, request, decision.key, 'completed', 'stop-timeout', noProgress ? SEAT_NO_PROGRESS_DETAIL : null,
     );
