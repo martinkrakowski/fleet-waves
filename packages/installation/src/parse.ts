@@ -19,6 +19,7 @@ import type {
   ChainsSection,
   CiRunnerSlotSection,
   ConductorPolicy,
+  ConductorWorkOrdersPolicy,
   ConductorPremergeMode,
   ConductorReaperArchivePolicy,
   ConductorReaperDiskPolicy,
@@ -84,6 +85,7 @@ import type {
 
 import {
   BOARD_BOUNDS,
+  CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
   CONDUCTOR_MINUTE_BOUNDS,
   CONDUCTOR_REAPER_ARCHIVE_BOUNDS,
   CONDUCTOR_REAPER_DISK_BOUNDS,
@@ -114,6 +116,7 @@ import {
   CI_RUNNER_SLOT_KEYS,
   CLAIM_TRIAGE_CONSUMER_KEYS,
   CONDUCTOR_KEYS,
+  CONDUCTOR_WORK_ORDERS_KEYS,
   CONDUCTOR_REAPER_ARCHIVE_KEYS,
   CONDUCTOR_REAPER_DISK_KEYS,
   CONDUCTOR_REAPER_KEYS,
@@ -3221,7 +3224,15 @@ function parseConductorPolicy(
   );
   const premergeMode = readConductorPremergeMode(value, errors);
   const escalationSeat = readConductorEscalationSeat(value, errors);
+  const ciFixRounds = readConductorMinutes(
+    value,
+    'ciFixRounds',
+    'policy.conductor',
+    CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
+    errors,
+  );
   const reaper = parseConductorReaper(value, errors);
+  const workOrders = parseConductorWorkOrders(value, errors);
   if (errors.length !== before || enabled === undefined) {
     return undefined;
   }
@@ -3231,8 +3242,30 @@ function parseConductorPolicy(
     ...(phantomRunGraceMinutes !== undefined ? { phantomRunGraceMinutes } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
     ...(escalationSeat !== undefined ? { escalationSeat } : {}),
+    ...(ciFixRounds !== undefined ? { ciFixRounds } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
+    ...(workOrders !== undefined ? { workOrders } : {}),
   };
+}
+
+function parseConductorWorkOrders(conductor: JsonObject, errors: string[]): ConductorWorkOrdersPolicy | undefined {
+  if (!Object.hasOwn(conductor, 'workOrders')) {
+    return undefined;
+  }
+  const value = conductor.workOrders;
+  if (!isJsonObject(value)) {
+    errors.push('policy.conductor.workOrders: must be an object');
+    return undefined;
+  }
+  collectUnknownKeys(value, CONDUCTOR_WORK_ORDERS_KEYS, 'policy.conductor.workOrders', errors);
+  const approvedTtlMinutes = readConductorMinutes(
+    value,
+    'approvedTtlMinutes',
+    'policy.conductor.workOrders',
+    CONDUCTOR_MINUTE_BOUNDS.approvedTtlMinutes,
+    errors,
+  );
+  return approvedTtlMinutes === undefined ? {} : { approvedTtlMinutes };
 }
 
 function readBoardMinutes(

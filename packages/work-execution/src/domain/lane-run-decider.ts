@@ -589,6 +589,14 @@ export interface LaneRunFacts {
   readonly ci: 'pending' | 'passed' | 'failed' | 'unknown';
   /** GB4: a final `ci` result with reason `ci-failed` is already recorded at this head in this round; absent reads as false. */
   readonly ciFailureRecorded?: boolean;
+  /**
+   * CB41: the head's CI failed only on non-test quality checks and the run still has a CI-fix round
+   * (`policy.conductor.ciFixRounds` minus the CI-fix rounds already used). Set only in `watching-ci`;
+   * absent reads as false, so a test failure or an unreadable failure keeps the park.
+   */
+  readonly ciFixAvailable?: boolean;
+  /** CB41: the `fixing` state was entered by a CI-fix round, which is placed in the last round like the escalation round; absent reads as false. */
+  readonly ciFixRound?: boolean;
   /** The run's PR as the forge reports it (K6, AM4b); `containsLaneHead` is true when the PR head is, or contains as an ancestor, the collected lane head (CT-2a). */
   readonly pr: {
     readonly state: 'open' | 'merged' | 'closed';
@@ -1454,7 +1462,11 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         (attempt.phase === 'prepared' ||
           (attempt.phase === 'cancelled' && attempt.dispatchResult !== 'none') ||
           lostDispatchConduct(attempt, record.round));
-      const fixRound = raisedUnrun ? record.round : facts.seatEscalated === true ? LANE_RUN_MAX_ROUND : record.round + 1;
+      const fixRound = raisedUnrun
+        ? record.round
+        : facts.seatEscalated === true || facts.ciFixRound === true
+          ? LANE_RUN_MAX_ROUND
+          : record.round + 1;
       if (fixRound > 2) {
         return park('blocker-after-round-2', null);
       }
@@ -1640,8 +1652,10 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       if (facts.ci === 'passed') {
         return enter('merging');
       }
-      const outcome = afterFailure(record.round, 'ci');
-      if (outcome.kind === 'park') {
+      const outcome = afterLaneRunFailure(record.round, 'ci');
+      // CB41: a quality-only CI failure after the review rounds are spent gets its own bounded CI-fix round
+      // before the park; the `ci` result below is recorded at the last round and sends the run to `fixing`.
+      if (outcome.kind === 'park' && facts.ciFixAvailable !== true) {
         return park(outcome.reason, null);
       }
       const attempt = facts.attempt;
