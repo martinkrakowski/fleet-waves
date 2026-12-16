@@ -212,6 +212,7 @@ const fullV2File = {
       phantomRunGraceMinutes: 20,
       premergeMode: 'auto-attest',
       escalationSeat: 'escalation',
+      ciFixRounds: 1,
       reaper: {
         enabled: true,
         intervalMinutes: 10,
