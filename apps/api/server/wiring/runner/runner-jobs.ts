@@ -94,7 +94,7 @@ function parseRegistryFile(bytes: Buffer): ReadonlyMap<string, RunnerTarget> | n
     return null;
   }
   const lines = text.split("\n");
-  if (lines[lines.length - 1] === "") {
+  if (lines.at(-1) === "") {
     lines.pop();
   }
   if (lines.length > MAX_REGISTRY_LINES) {
@@ -269,7 +269,7 @@ function isOutcomePayload(parsed: unknown): boolean {
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     return false;
   }
-  const keys = Object.keys(parsed).sort().join(",");
+  const keys = Object.keys(parsed).sort((a, b) => Number(a > b) - Number(a < b)).join(",");
   const { ok, result, code } = parsed as { ok?: unknown; result?: unknown; code?: unknown };
   if (ok === true) {
     return keys === "ok,result" && decodeLaneDispatchResult(result).ok;
