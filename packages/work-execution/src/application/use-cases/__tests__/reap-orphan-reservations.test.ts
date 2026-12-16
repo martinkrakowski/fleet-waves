@@ -423,6 +423,71 @@ describe('ReapOrphanReservationsUseCase', () => {
     expect(harness.releaseCallsUnfenced).toHaveLength(0);
   });
 
+  it('CB39: a park releases the slot: a parked run with a finished attempt is released as parked-run, fenced and keyed with intent first', async () => {
+    const runId = 'run-01JB0000000000000000000001';
+    const harness = orphanHarness({
+      journalsByRun: new Map([[runId, [conductEntry(runId, 'parked')]]]),
+      attempts: new Map([['att-1', attemptRecord('att-1', { state: 'collected' })]]),
+    });
+    const result = await run(harness, { dryRun: false, nowIso: NOW });
+    expect(result.outcome).toBe('reaped');
+    if (result.outcome !== 'reaped') return;
+    expect(result.orphans[0]).toMatchObject({ reservationId: 'res-1', reason: 'parked-run' });
+    expect(result.released.map((entry) => entry.reservationId)).toEqual(['res-1']);
+    expect(harness.journalEntries.map((entry) => entry.kind)).toEqual(['intent', 'result']);
+    expect(harness.releaseCalls).toHaveLength(1);
+    expect(harness.releaseCallsUnfenced).toHaveLength(0);
+  });
+
+  it('CB39: a parked run whose attempt may be live keeps its slot', async () => {
+    const runId = 'run-01JB0000000000000000000001';
+    const harness = orphanHarness({
+      journalsByRun: new Map([[runId, [conductEntry(runId, 'parked')]]]),
+      attempts: new Map([['att-1', attemptRecord('att-1', { state: 'running' })]]),
+    });
+    const result = await run(harness, { dryRun: false, nowIso: NOW });
+    expect(result.outcome).toBe('reaped');
+    if (result.outcome !== 'reaped') return;
+    expect(result.released).toHaveLength(0);
+    expect(harness.releaseCalls).toHaveLength(0);
+    expect(result.skipped.map((entry) => entry.reason)).toEqual(['attempt-live']);
+  });
+
+  it('CB39: a restart between the park and the release is safe: the next pass releases once, and a later pass finds nothing held', async () => {
+    const runId = 'run-01JB0000000000000000000001';
+    let held = true;
+    let crash = true;
+    const options: HarnessOptions = {
+      attempts: new Map([['att-1', attemptRecord('att-1', { state: 'collected' })]]),
+      journalsByRun: new Map([[runId, [conductEntry(runId, 'parked')]]]),
+      reservationsImpl: async () => (held ? [reservation('res-1', 'att-1')] : []),
+      releaseImpl: async () => {
+        if (crash) {
+          throw new Error('process died');
+        }
+        held = false;
+        return { outcome: 'released' };
+      },
+    };
+    const first = await run(orphanHarness(options), { dryRun: false, nowIso: NOW });
+    expect(first.outcome).toBe('reaped');
+    if (first.outcome !== 'reaped') return;
+    expect(first.released).toHaveLength(0);
+    expect(held).toBe(true);
+
+    crash = false;
+    const second = await run(orphanHarness(options), { dryRun: false, nowIso: NOW });
+    expect(second.outcome).toBe('reaped');
+    if (second.outcome !== 'reaped') return;
+    expect(second.released.map((entry) => entry.reservationId)).toEqual(['res-1']);
+
+    const third = await run(orphanHarness(options), { dryRun: false, nowIso: NOW });
+    expect(third.outcome).toBe('reaped');
+    if (third.outcome !== 'reaped') return;
+    expect(third.orphans).toHaveLength(0);
+    expect(third.released).toHaveLength(0);
+  });
+
   it('classifies unreadable run journal as unknown run-state-unknown and never releases', async () => {
     const harness = orphanHarness({ listForRunImpl: () => Promise.reject(new Error('down')) });
     const result = await run(harness, { dryRun: false, nowIso: NOW });
