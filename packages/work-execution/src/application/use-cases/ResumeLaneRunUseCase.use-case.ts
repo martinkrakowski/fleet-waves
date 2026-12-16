@@ -60,6 +60,7 @@ import type {
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
+import type { LaneRunResumePathPort } from '../ports/out/LaneRunAdmissionPort.out-port.js';
 import type { ForgeReadPort, PullRequestSnapshot } from '../ports/out/ForgeReadPort.out-port.js';
 
 export interface ResumeLaneRunDependencies {
@@ -92,6 +93,11 @@ export interface ResumeLaneRunDependencies {
    * a resume of a released run proceeds unchanged, as before.
    */
   readonly worktreeRecreate?: ResumeRecreateDependencies;
+  /**
+   * C1: a parked run holds no owned path, so a resume re-checks the overlap and waits (the intent stays
+   * pending, the run stays parked) while another active run owns a path. Absent → no re-check.
+   */
+  readonly resumePaths?: LaneRunResumePathPort;
 }
 
 interface ResumeFacts {
@@ -266,6 +272,11 @@ function sameLaneHeadSha(left: string | null | undefined, right: string | null |
 
 export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
   constructor(private readonly deps: ResumeLaneRunDependencies) {}
+
+  /** C1: the same use case with the resume-time path re-check wired (the admission adapter is built after it). */
+  withResumePaths(resumePaths: LaneRunResumePathPort): ResumeLaneRunUseCase {
+    return new ResumeLaneRunUseCase({ ...this.deps, resumePaths });
+  }
 
   /** The run's journal entries, projected state, strongest stop and last pending step intent: the facts both methods check against. */
   private async resumeFacts(record: LaneRunRecord): Promise<ResumeFacts> {
@@ -682,6 +693,15 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     }
 
     const firstPendingKey = pending[0].key as string;
+
+    // C1: the run is flagged `rebaseOnResume` (journal-derived: parked and not yet conducted). A resume
+    // whose paths another active run now owns waits: nothing is journaled, the intent stays pending.
+    if (facts.state === 'parked' && this.deps.resumePaths !== undefined) {
+      const verdict = await this.deps.resumePaths.resumePathsBusy(runId);
+      if (verdict.busy) {
+        return { outcome: 'refused', key: firstPendingKey, reason: 'resume-path-busy' };
+      }
+    }
 
     // R4a: the open case of an `ambiguous open-pr` park intercepts the
     // crash-finish and the resume check below (both would leave the park

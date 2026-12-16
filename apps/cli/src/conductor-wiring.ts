@@ -486,7 +486,7 @@ export function buildLiveConductorDriver(
       runJournal: passRunJournal,
       halt: conductor.halt,
       killallHalt: conductor.killallHalt,
-      resume: conductor.resumeLaneRun,
+      resume: conductor.resumeLaneRun.withResumePaths(admission),
       advance,
       start,
       policy,

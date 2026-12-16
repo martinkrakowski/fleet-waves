@@ -63,3 +63,8 @@ export type LaneRunAdmissionResult =
 export interface LaneRunAdmissionPort {
   admit(request: LaneRunAdmissionRequest): Promise<LaneRunAdmissionResult>;
 }
+
+/** C1: the resume-time overlap re-check of a parked run, which holds no owned path while parked. */
+export interface LaneRunResumePathPort {
+  resumePathsBusy(runId: string): Promise<{ readonly busy: boolean; readonly blockers: LaneRunAdmissionBlockers }>;
+}

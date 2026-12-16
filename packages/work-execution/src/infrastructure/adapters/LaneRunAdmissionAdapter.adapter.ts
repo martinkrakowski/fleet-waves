@@ -72,7 +72,7 @@ export interface LaneRunAdmissionAdapterOptions {
   readonly profileRead?: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
   /** The installation's lane-runner hosts (K7-D7: the reserve chooses host and path). */
   readonly candidateHosts?: readonly ReserveExecutionCapacityCandidateHost[];
-  /** KS5: read whether a parked run's PR has merged; absent reads fail closed (the run keeps blocking). */
+  /** Retained for wiring compatibility; a parked run no longer holds a path (C1), so admission reads no PR. */
   readonly forgeRead?: Pick<ForgeReadPort, 'readPullRequest'>;
   /**
    * IH1b: whether a candidate host's runner tunnel is up. Absent means
@@ -461,8 +461,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
    * owned-file overlap (K7-D5, KS5). Active runs hold
    * a reservation for one of their attempts and are not terminal; the run
    * that lists `excludeAttemptId` is excluded. A parked run counts against
-   * neither the global nor the project cap; it stays an overlap candidate (it
-   * still holds its files) unless its PR has merged.
+   * neither the global nor the project cap and holds no owned path (C1); its resume re-checks the overlap.
    * Work orders are read with `Promise.all`; an unreadable work order counts
    * as overlapping (fail closed) and names its run or attempt.
    */
@@ -483,8 +482,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     const active = await this.collectActiveRuns(runs, heldByAttempt, excludeAttemptId);
     const inFlight = await this.collectInFlightReservations(heldReservations, runs, excludeAttemptId);
     // A parked run is waiting on something else and runs nothing: it does not
-    // count against either cap. It still holds its worktree and work order, so
-    // it stays in `active` for the overlap check below.
+    // count against either cap and (C1) holds no owned path.
     const counting = active.filter((entry) => entry.state !== 'parked');
     // Prerequisites are checked before any capacity check (check-before-
     // capacity ordering): a full cap must not mask a pending dependency.
@@ -519,13 +517,8 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     if (capVerdict.blocked) {
       return capVerdict;
     }
-    const candidates: ActiveRun[] = [];
-    for (const entry of active) {
-      if (entry.state === 'parked' && (await this.parkedPrMergedOf(entry.run))) {
-        continue;
-      }
-      candidates.push(entry);
-    }
+    // C1: a parked run holds no owned path: its resume re-checks the overlap (`resumePathsBusy`).
+    const candidates = active.filter((entry) => entry.state !== 'parked');
     const blockers = await this.overlapBlockersOf(candidates, inFlight, thisOrder);
     return { blocked: blockers.runIds.length > 0 || blockers.attemptIds.length > 0, blockers };
   }
@@ -587,7 +580,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   /**
    * Non-terminal runs holding a reservation for one of their attempts, excluding `excludeAttemptId`.
    * CB39: a run whose record carries a park is read too, reservation or not: a parked run gives its
-   * lane slot back (the orphan reaper releases it) but keeps its owned-path hold until the resume has unparked the record.
+   * lane slot back (the orphan reaper releases it); a record-parked run whose journal is already past `parked` (a resume mid-crash) still holds.
    */
   private async collectActiveRuns(
     runs: readonly LaneRunRecord[],
@@ -644,17 +637,34 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     return inFlight;
   }
 
-  /** Whether a parked run's PR has merged; fail closed otherwise (the run keeps blocking). */
-  private async parkedPrMergedOf(run: LaneRunRecord): Promise<boolean> {
-    if (run.prNumber === null || this.options.forgeRead === undefined) {
-      return false;
+  /**
+   * C1: whether the owned paths of a parked run's work order are now taken by another run that is not
+   * parked (or by an in-flight start). A parked run holds no path, so its resume checks again; a busy
+   * path makes the resume wait. Fail closed on an unreadable run or work order.
+   */
+  async resumePathsBusy(runId: string): Promise<{ readonly busy: boolean; readonly blockers: LaneRunAdmissionBlockers }> {
+    const [runs, heldReservations] = await Promise.all([
+      this.options.runRepo.list(),
+      this.options.executionJournal.listActiveReservations(),
+    ]);
+    const own = runs.find((run) => run.runId === runId);
+    const thisOrder = own === undefined ? null : await this.options.workOrderRepo.findWorkOrderById(own.workOrderId);
+    if (own === undefined || thisOrder === null) {
+      return { busy: true, blockers: { runIds: [], attemptIds: [] } };
     }
-    try {
-      const read = await this.options.forgeRead.readPullRequest({ ref: { kind: 'number', number: run.prNumber } });
-      return read.outcome === 'found' && read.pullRequest.state === 'merged';
-    } catch {
-      return false;
+    const heldByAttempt = new Map<string, CapacityReservationRecord>();
+    for (const reservation of heldReservations) {
+      if (reservation.held) {
+        heldByAttempt.set(reservation.attemptId, reservation);
+      }
     }
+    const others = runs.filter((run) => run.runId !== runId);
+    const active = (await this.collectActiveRuns(others, heldByAttempt, '')).filter((entry) => entry.state !== 'parked');
+    const inFlight = (await this.collectInFlightReservations(heldReservations, runs, '')).filter(
+      (entry) => !own.attemptIds.includes(entry.attemptId),
+    );
+    const blockers = await this.overlapBlockersOf(active, inFlight, thisOrder);
+    return { busy: blockers.runIds.length > 0 || blockers.attemptIds.length > 0, blockers };
   }
 
   /** The marker recorded when an overlap is package-level or fail closed:

@@ -1213,8 +1213,9 @@ describe('LaneRunAdmissionAdapter parked run without a lane slot (CB39)', () => 
     return result as Extract<typeof result, { outcome: 'reaped' }>;
   }
 
-  function resumeCase(harness: Harness) {
-    const useCase = new ResumeLaneRunUseCase({ runRepo: harness.runRepo, runJournal: harness.runJournal, newUlid: ulid });
+  function resumeCase(harness: Harness, checkPaths = false) {
+    const base = new ResumeLaneRunUseCase({ runRepo: harness.runRepo, runJournal: harness.runJournal, newUlid: ulid });
+    const useCase = checkPaths ? base.withResumePaths(harness.adapter) : base;
     return {
       request: () => useCase.requestResume({ runId: RUN_A_ID, via: 'cli', entryId: ulid(), nowIso: NOW }),
       apply: (lease: { holderId: string; fence: number } = { holderId: HOLDER, fence: 1 }) =>
@@ -1233,15 +1234,86 @@ describe('LaneRunAdmissionAdapter parked run without a lane slot (CB39)', () => 
     expect(await heldFor(harness.executionJournal, 'attempt-example-1')).toBe(false);
   }
 
-  it('a real park frees the slot, and the parked run still holds its owned paths against another start', async () => {
+  it('C1: a real park frees the slot and every owned-path hold: an overlapping start is admitted', async () => {
     const harness = makeHarness({ maxActiveRuns: 4 });
     await parkedAndReaped(harness);
     expect((await harness.runRepo.get(RUN_A_ID))?.parked).not.toBeNull();
 
-    const result = await harness.adapter.reserveFirst(otherStart());
+    expect(await harness.adapter.reserveFirst(otherStart())).toMatchObject({ outcome: 'reserved' });
+  });
 
-    expect(result).toMatchObject({ outcome: 'no-capacity', blockedBy: { runIds: [RUN_A_ID] } });
-    expect(harness.reserveCalls).toHaveLength(0);
+  it('C1: the 12-15 replay shape: a parked run holding manifest.yaml blocks none of the queued units', async () => {
+    const harness = makeHarness({ maxActiveRuns: 20 });
+    await parkedAndReaped(harness);
+    harness.workOrders.set(PARKED_WO, workOrderFixture({ id: PARKED_WO, ownedPaths: ['.architecture/manifest.yaml'] }));
+    harness.workOrders.set('wo-example-1', workOrderFixture({ id: 'wo-example-1', ownedPaths: ['.architecture/manifest.yaml'] }));
+    for (let unit = 0; unit < 8; unit += 1) {
+      const result = await harness.adapter.reserveFirst(firstReservationRequest({ attemptId: 'attempt-example-' + (20 + unit) }));
+      if (result.outcome === 'no-capacity') {
+        expect(result.blockedBy?.runIds ?? []).not.toContain(RUN_A_ID);
+      }
+    }
+    expect(harness.reserveCalls.length).toBeGreaterThan(0);
+  });
+
+  it('C1: a resume whose path another active run now owns waits, stays parked and journals nothing', async () => {
+    const harness = makeHarness({ maxActiveRuns: 4 });
+    await parkedAndReaped(harness);
+    harness.workOrders.set('wo-example-3', workOrderFixture({ id: 'wo-example-3', ownedPaths: ['packages/work-execution/src/adapters'] }));
+    await harness.createRun(runRecord(RUN_B_ID, ['attempt-example-3'], 'wo-example-3'));
+    await harness.holdReservation('attempt-example-3', { slotIndex: 1 });
+    const resume = resumeCase(harness, true);
+    const before = (await harness.runJournal.listForRun(RUN_A_ID)).length;
+
+    expect(await resume.request()).toMatchObject({ outcome: 'resume-recorded' });
+    expect(await resume.apply()).toMatchObject({ outcome: 'refused', reason: 'resume-path-busy' });
+    expect((await harness.runRepo.get(RUN_A_ID))?.parked).not.toBeNull();
+    expect((await harness.runJournal.listForRun(RUN_A_ID)).length).toBe(before + 1);
+
+    await harness.stopRun(RUN_B_ID);
+    expect(await resume.apply()).toMatchObject({ outcome: 'resumed', to: 'gating' });
+    expect((await harness.runRepo.get(RUN_A_ID))?.parked).toBeNull();
+  });
+
+  it('C1: a resume with free paths re-admits, and another parked run never blocks it', async () => {
+    const harness = makeHarness({ maxActiveRuns: 4 });
+    await parkedAndReaped(harness);
+    harness.workOrders.set('wo-example-3', workOrderFixture({ id: 'wo-example-3', ownedPaths: ['packages/work-execution/src/adapters'] }));
+    await harness.createRun(runRecord(RUN_B_ID, ['attempt-example-3'], 'wo-example-3', {
+      parked: { reason: 'halted', qualifier: null, parkedFrom: 'running', questionId: null, class: 'other' },
+      parkCount: 1,
+    }));
+    await harness.parkRun(RUN_B_ID);
+    const resume = resumeCase(harness, true);
+    expect(await harness.adapter.resumePathsBusy(RUN_A_ID)).toMatchObject({ busy: false });
+
+    await resume.request();
+    expect(await resume.apply()).toMatchObject({ outcome: 'resumed', to: 'gating' });
+    expect(await harness.adapter.admit(admitRequest({ workOrderId: PARKED_WO }))).toEqual({ outcome: 'admitted' });
+  });
+
+  it('C1: a busy resume survives a restart and resumes once the path is free', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'c1-'));
+    try {
+      const first = makeHarness({ maxActiveRuns: 4, stateDir: dir });
+      seedOrders(first);
+      await park(first, await startRun(first));
+      await reap(first);
+      first.workOrders.set('wo-example-3', workOrderFixture({ id: 'wo-example-3', ownedPaths: ['packages/work-execution/src'] }));
+      await first.createRun(runRecord(RUN_B_ID, ['attempt-example-3'], 'wo-example-3'));
+      await first.holdReservation('attempt-example-3', { slotIndex: 1 });
+      await resumeCase(first, true).request();
+      expect(await resumeCase(first, true).apply()).toMatchObject({ reason: 'resume-path-busy' });
+
+      const second = makeHarness({ maxActiveRuns: 4, stateDir: dir });
+      seedOrders(second);
+      second.workOrders.set('wo-example-3', workOrderFixture({ id: 'wo-example-3', ownedPaths: ['packages/work-execution/src'] }));
+      expect(await resumeCase(second, true).apply()).toMatchObject({ reason: 'resume-path-busy' });
+      await second.stopRun(RUN_B_ID);
+      expect(await resumeCase(second, true).apply()).toMatchObject({ outcome: 'resumed' });
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('a parked run with no slot counts against no cap: a disjoint start is admitted at maxActiveRuns 1', async () => {
@@ -1346,14 +1418,10 @@ describe('LaneRunAdmissionAdapter parked run without a lane slot (CB39)', () => 
       expect(again.released).toHaveLength(0);
       expect(again.orphans).toHaveLength(0);
       expect(await heldFor(third.executionJournal, 'attempt-example-1')).toBe(false);
-      expect(await third.adapter.reserveFirst(otherStart())).toMatchObject({
-        outcome: 'no-capacity',
-        blockedBy: { runIds: [RUN_A_ID] },
-      });
+      expect(await third.adapter.reserveFirst(otherStart())).toMatchObject({ outcome: 'reserved' });
       const resume = resumeCase(third);
       await resume.request();
       expect(await resume.apply()).toMatchObject({ outcome: 'resumed' });
-      expect(await third.adapter.admit(admitRequest({ workOrderId: PARKED_WO }))).toEqual({ outcome: 'admitted' });
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
@@ -1792,72 +1860,20 @@ describe('LaneRunAdmissionAdapter parked exclusion (KS5)', () => {
     expect(harness.reserveCalls).toHaveLength(1);
   });
 
-  it('new: a parked run with an open PR, unavailable, not-found, throwing or no forge read still blocks (fail closed)', async () => {
-    const scenarios: {
-      readonly name: string;
-      readonly options: AdmissionHarnessOptions;
-      readonly answer?: ReadPullRequestResult;
-    }[] = [
-      { name: 'open PR', options: { maxActiveRuns: 2, wireForgeRead: true }, answer: foundPullRequest('open') },
-      { name: 'unavailable read', options: { maxActiveRuns: 2, wireForgeRead: true }, answer: { outcome: 'unavailable', reason: 'forge down' } },
-      { name: 'not-found read', options: { maxActiveRuns: 2, wireForgeRead: true }, answer: { outcome: 'not-found' } },
-      {
-        name: 'throwing read',
-        options: { maxActiveRuns: 2, forgeRead: { readPullRequest: async () => { throw new Error('forge unreachable'); } } },
-      },
-      { name: 'no forge read wired', options: { maxActiveRuns: 2 } },
-    ];
-    for (const scenario of scenarios) {
-      const harness = makeHarness(scenario.options);
+  it('new: a parked run holds no path whatever its PR state (C1)', async () => {
+    for (const options of [{ maxActiveRuns: 2, wireForgeRead: true }, { maxActiveRuns: 2 }] as AdmissionHarnessOptions[]) {
+      const harness = makeHarness(options);
       await harness.createRun(parkedMergedRun());
       harness.workOrders.set('wo-example-2', workOrderFixture({ id: 'wo-example-2', ownedPaths: ['packages/work-execution/src'] }));
       harness.workOrders.set('wo-example-1', overlappingNewOrder());
       await harness.parkRun(RUN_A_ID);
       await harness.holdReservation(PARKED_ATTEMPT);
-      if (scenario.answer !== undefined) {
-        harness.setForgeReadAnswer(scenario.answer);
+      if (options.wireForgeRead === true) {
+        harness.setForgeReadAnswer(foundPullRequest('open'));
       }
-      const result = await harness.adapter.reserveFirst(
-        firstReservationRequest({ attemptId: NEW_START_ATTEMPT }),
-      );
-      expect(result).toEqual({
-        outcome: 'no-capacity',
-        blockedBy: {
-          runIds: [RUN_A_ID],
-          attemptIds: [],
-          unreadable: [],
-          overlaps: [{ kind: 'run', id: RUN_A_ID, path: 'packages/work-execution/src/adapters' }],
-        },
-      });
-      expect(harness.reserveCalls).toHaveLength(0);
+      const result = await harness.adapter.reserveFirst(firstReservationRequest({ attemptId: NEW_START_ATTEMPT }));
+      expect(result).toMatchObject({ outcome: 'reserved' });
     }
-  });
-
-  it('new: a parked run with prNumber null blocks (fail closed)', async () => {
-    const harness = makeHarness({ maxActiveRuns: 2, wireForgeRead: true });
-    await harness.createRun(runRecord(RUN_A_ID, [PARKED_ATTEMPT], 'wo-example-2', {
-      parked: { reason: 'owner-merge', qualifier: null, parkedFrom: 'running', questionId: null },
-      parkCount: 1,
-    }));
-    harness.workOrders.set('wo-example-2', workOrderFixture({ id: 'wo-example-2', ownedPaths: ['packages/work-execution/src'] }));
-    harness.workOrders.set('wo-example-1', overlappingNewOrder());
-    await harness.parkRun(RUN_A_ID);
-    await harness.holdReservation(PARKED_ATTEMPT);
-    harness.setForgeReadAnswer(foundPullRequest('merged'));
-
-    const result = await harness.adapter.reserveFirst(
-      firstReservationRequest({ attemptId: NEW_START_ATTEMPT }),
-    );
-    expect(result).toEqual({
-      outcome: 'no-capacity',
-      blockedBy: {
-        runIds: [RUN_A_ID],
-        attemptIds: [],
-        unreadable: [],
-        overlaps: [{ kind: 'run', id: RUN_A_ID, path: 'packages/work-execution/src/adapters' }],
-      },
-    });
-    expect(harness.reserveCalls).toHaveLength(0);
   });
 
   it('new: a parked run does not count against the global cap, with its PR merged or open', async () => {
