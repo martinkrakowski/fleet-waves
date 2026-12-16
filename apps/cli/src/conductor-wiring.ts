@@ -346,6 +346,7 @@ export function buildLiveConductorDriver(
           verifyFence: (token, nowIso, runId) =>
             runId === null ? Promise.resolve('no-lease') : conductor.laneRunRepository.verifyFence(runId, token, nowIso),
         });
+  const admissionSerializer = createAdmissionSerializer(options.stateDir === undefined ? {} : { stateDir: options.stateDir });
   const admission = new LaneRunAdmissionAdapter({
     reserve: execution.reserveExecutionCapacity,
     runRepo: conductor.laneRunRepository,
@@ -366,7 +367,7 @@ export function buildLiveConductorDriver(
       ),
     forgeRead: execution.forgeRead,
     // B3: one admission at a time per state directory, so parallel starts do not race check, reserve and re-check.
-    admissionSerializer: createAdmissionSerializer(options.stateDir === undefined ? {} : { stateDir: options.stateDir }),
+    admissionSerializer,
     newReservationId: () => 'res-' + conductor.newUlid(),
   });
   // One cancel use case serves the advance's G4e cancel and start's abandon.
@@ -514,14 +515,25 @@ export function buildLiveConductorDriver(
       // HLD1b3: held work orders whose blocker has ended are released once per pass.
       releaseHeldWorkOrders: (nowIso) => heldRelease.releaseHeldWorkOrders(nowIso),
       // C2: approved work orders with no run after the TTL are released once per pass.
-      expireApprovedWorkOrders: (nowIso) =>
-        new ExpireApprovedWorkOrdersUseCase({
+      expireApprovedWorkOrders: async (nowIso) => {
+        // The TTL never counts halted time: it runs from the last halt change at the earliest.
+        const halt = await conductor.halt.read();
+        const windowStartIso = halt.state === 'clear' ? halt.record?.changedAtIso : undefined;
+        return new ExpireApprovedWorkOrdersUseCase({
           workOrderRepo: execution.workOrderRepository,
           runRepo: conductor.laneRunRepository,
+          runJournal: passRunJournal,
+          attemptRepo: execution.attemptRepository,
           executionJournal: execution.executionJournal,
           recordAttentionItem: conductor.recordAttentionItem,
           ttlMinutes: policy.workOrders.approvedTtlMinutes,
-        }).expireApprovedWorkOrders(nowIso),
+          maxActiveRuns: options.maxActiveRuns,
+          exclusive: async (work) => {
+            const serialized = await admissionSerializer(work);
+            return serialized.outcome === 'ran' ? { outcome: 'ran', value: serialized.value } : { outcome: 'busy' };
+          },
+        }).expireApprovedWorkOrders(nowIso, windowStartIso);
+      },
     }),
     passTrace,
     passRecorder,
