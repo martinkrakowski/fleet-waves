@@ -2164,7 +2164,7 @@ describe('OcmReviewTransport', () => {
         });
       }
 
-      it('refuses a stale base after one re-prepare, sends no review and yields no findings', async () => {
+      it('refuses a stale base after one re-prepare with the typed code, sends no review and yields no findings', async () => {
         const prompts: string[] = [];
         let verifies = 0;
         let reprepares = 0;
@@ -2186,10 +2186,10 @@ describe('OcmReviewTransport', () => {
           },
           prompts,
         );
-        const result = await transport(kindRequest);
-        expect(result.result).toBe('unknown');
-        expect(result.rawOutput).toBe('review-base-mismatch');
-        expect(result.findings).toEqual([]);
+        await expect(transport(kindRequest)).rejects.toMatchObject({
+          name: 'ReviewTransportError',
+          code: 'review-base-mismatch',
+        });
         expect(verifies).toBe(2);
         expect(reprepares).toBe(1);
         expect(diffReads).toBe(0);

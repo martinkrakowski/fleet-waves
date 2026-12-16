@@ -18,7 +18,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import type { RunIndependentReviewRequest } from '../../application/ports/out/IndependentReviewPort.out-port.js';
-import { chunkLongLines } from '../../domain/review-input.js';
+import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
+import { resolveReviewBase } from './ReviewBaseGuard.js';
 import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
@@ -246,8 +247,10 @@ export function buildEmbeddedReviewPrompt(
   fixDiff: string | null = null,
 ): string {
   // Every lane-written text in this prompt goes through `wrapUntrusted`.
-  const wrappedDiff = wrapUntrusted({ label: 'diff', text: chunkLongLines(diff), nonce });
-  const diffSection = `Diff:\n${wrappedDiff}`;
+  const chunkedDiff = chunkLongLines(diff);
+  const wrappedDiff = wrapUntrusted({ label: 'diff', text: chunkedDiff, nonce });
+  const lineNote = longLineNoteFor(diff, chunkedDiff);
+  const diffSection = `Diff:\n${wrappedDiff}` + (lineNote === '' ? '' : `\n${lineNote}`);
   const wrappedDiffSummarySection = () => {
     if (typeof request.diffSummary === 'string' && request.diffSummary.trim() !== '') {
       const wrappedSummary = wrapUntrusted({
@@ -423,7 +426,11 @@ async function validateRequestAndReadLocation(
   }
 
   // 4. Read the diff under review
-  const diff = await options.location.readDiff(options.location.baseCommit, request.candidateHeadSha);
+  const base = await resolveReviewBase(options.location, request.candidateHeadSha);
+  if (base === null) {
+    throw new ReviewTransportError('The workspace base is not the run\'s recorded base', 'review-base-mismatch');
+  }
+  const diff = await options.location.readDiff(base, request.candidateHeadSha);
   if (diff === null) {
     throw new Error('cannot read the diff under review');
   }

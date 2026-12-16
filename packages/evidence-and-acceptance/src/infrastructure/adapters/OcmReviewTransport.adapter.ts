@@ -2,7 +2,8 @@ import { randomBytes } from 'node:crypto';
 
 import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
-import { chunkLongLines, REVIEW_BASE_MISMATCH_REASON } from '../../domain/review-input.js';
+import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
+import { resolveReviewBase } from './ReviewBaseGuard.js';
 import type { FindingSeverity, ReviewFindingRecord, ReviewKind, ReviewUnknownReason } from '../../domain/evidence-records.js';
 import { isWholeValuePlaceholder } from '../../domain/placeholder-evidence.js';
 import {
@@ -237,7 +238,7 @@ export interface OcmReviewTransportOptions {
    */
   readonly verifyBase?: (baseCommit: string, headSha: string) => Promise<boolean | null> | boolean | null;
   /** Re-prepares the workspace after a base mismatch; returns the run's recorded base sha, or null. */
-  readonly reprepare?: () => Promise<string | null> | string | null;
+  readonly reprepare?: (headSha: string) => Promise<string | null> | string | null;
 }
 
 /** Allowed tools for read-only review proof. Any other tool voids read-only verification. */
@@ -1033,7 +1034,8 @@ function buildKindReviewPrompt(
         text: chunkLongLines(offeredDiff),
         nonce,
       });
-      sections.push(`Diff:\n${wrappedDiff}`);
+      const lineNote = longLineNoteFor(offeredDiff, chunkLongLines(offeredDiff));
+      sections.push(`Diff:\n${wrappedDiff}` + (lineNote === '' ? '' : `\n${lineNote}`));
       diffEmbedded = true;
     }
   } else if (plan.diff && diffUnavailable === true) {
@@ -1701,24 +1703,18 @@ async function resolveEmbeddedDiff(
       refusal: await unknownRefusalAfterHeadRead(options, dir, request, before, DIFF_UNAVAILABLE_REASON),
     };
   }
-  // CRI C6: the diff is computed against the run's recorded base, or not at all.
-  let base = options.baseCommit;
-  if (options.verifyBase !== undefined && !(await baseVerified(options.verifyBase, base, request.candidateHeadSha))) {
-    let again: string | null = null;
-    try {
-      again = options.reprepare === undefined ? null : await options.reprepare();
-    } catch {
-      again = null;
-    }
-    if (again !== null && again !== '') {
-      base = again;
-    }
-    if (options.reprepare === undefined || !(await baseVerified(options.verifyBase, base, request.candidateHeadSha))) {
-      return {
-        ok: false,
-        refusal: await unknownRefusalAfterHeadRead(options, dir, request, before, REVIEW_BASE_MISMATCH_REASON),
-      };
-    }
+  // CRI C6: the diff is computed against the run's recorded base, or not at all. The mismatch is
+  // thrown typed so the journal names it; it never becomes a review verdict.
+  const base = await resolveReviewBase(
+    {
+      baseCommit: options.baseCommit,
+      ...(options.verifyBase !== undefined ? { verifyBase: options.verifyBase } : {}),
+      ...(options.reprepare !== undefined ? { reprepare: options.reprepare } : {}),
+    },
+    request.candidateHeadSha,
+  );
+  if (base === null) {
+    throw new ReviewTransportError('The workspace base is not the run\'s recorded base', 'review-base-mismatch');
   }
   // A thrown read is a missing diff: classify the read result uniformly.
   let read: string | null = null;
@@ -1741,18 +1737,6 @@ async function resolveEmbeddedDiff(
   return { ok: true, embeddedDiff: embedding.diff };
 }
 
-/** A base check that throws or answers null is a mismatch. */
-async function baseVerified(
-  verify: NonNullable<OcmReviewTransportOptions['verifyBase']>,
-  base: string,
-  head: string,
-): Promise<boolean> {
-  try {
-    return (await verify(base, head)) === true;
-  } catch {
-    return false;
-  }
-}
 
 /** Step 5: the review spawn argv; the prompt travels as one final element. */
 function buildReviewArgv(options: OcmReviewTransportOptions, dir: string, prompt: string): string[] {

@@ -54,3 +54,15 @@ export function chunkLongLines(text: string, maxChars: number = MAX_REVIEW_LINE_
   }
   return out.join('\n');
 }
+
+/**
+ * The one sentence that tells the reviewer how a split line reads. Empty when no line was split, so
+ * a normal prompt is unchanged.
+ */
+export const LONG_LINE_NOTE =
+  'Lines over 2000 characters are split: a chunk followed by "[continues]" carries on after the next "[continued] " prefix, and the two are one line. Cite original line numbers, not chunk positions.';
+
+/** The note to place after a diff section, or '' when `chunked` is `original` unchanged. */
+export function longLineNoteFor(original: string, chunked: string): string {
+  return chunked === original ? '' : LONG_LINE_NOTE;
+}

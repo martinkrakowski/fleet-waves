@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 
 import {
   chunkLongLines,
+  LONG_LINE_NOTE,
+  longLineNoteFor,
   LINE_CONTINUED_MARKER,
   LINE_CONTINUES_MARKER,
   MAX_REVIEW_LINE_CHARS,
@@ -39,5 +41,12 @@ describe('chunkLongLines (CRI C6)', () => {
 
   it('rejects a non-positive limit', () => {
     expect(() => chunkLongLines('a', 0)).toThrow();
+  });
+
+  it('adds the continuation note only when a line was split', () => {
+    expect(longLineNoteFor('a\nb', chunkLongLines('a\nb'))).toBe('');
+    const long = 'x'.repeat(MAX_REVIEW_LINE_CHARS + 1);
+    expect(longLineNoteFor(long, chunkLongLines(long))).toBe(LONG_LINE_NOTE);
+    expect(LONG_LINE_NOTE).toContain('original line numbers');
   });
 });

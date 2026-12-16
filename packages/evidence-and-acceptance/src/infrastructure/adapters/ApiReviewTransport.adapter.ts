@@ -37,7 +37,8 @@ import type { ReviewFindingRecord, ReviewKind, ReviewUnknownReason } from '../..
 import { containsReviewSecretShape } from '../../domain/review-answer-schema.js';
 import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
-import { chunkLongLines } from '../../domain/review-input.js';
+import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
+import { resolveReviewBase } from './ReviewBaseGuard.js';
 import type { RunIndependentReviewRequest } from '../../application/ports/out/IndependentReviewPort.out-port.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
 import {
@@ -669,7 +670,12 @@ function buildPrompt(
   kindPlan: ApiKindPlan | undefined,
   fixDiff: string | null = null,
 ): string {
-  const sections: string[] = [wrapUntrusted({ label: 'diff', text: chunkLongLines(diff), nonce })];
+  const chunkedDiff = chunkLongLines(diff);
+  const sections: string[] = [wrapUntrusted({ label: 'diff', text: chunkedDiff, nonce })];
+  const lineNote = longLineNoteFor(diff, chunkedDiff);
+  if (lineNote !== '') {
+    sections.push(lineNote);
+  }
   if (request.briefText !== undefined && request.briefText.trim() !== '') {
     sections.push(BRIEF_INPUT_RULE, wrapUntrusted({ label: 'brief', text: request.briefText, nonce }));
   }
@@ -735,30 +741,9 @@ export function createApiReviewTransport(
 
     // CRI C6: the diff is computed against the run's recorded base; a stale workspace base is
     // refused after one re-prepare, so it never produces findings.
-    let base = options.location.baseCommit;
-    const location = options.location;
-    if (location.verifyBase !== undefined) {
-      const verify = async (sha: string): Promise<boolean> => {
-        try {
-          return (await location.verifyBase!(sha, request.candidateHeadSha)) === true;
-        } catch {
-          return false;
-        }
-      };
-      if (!(await verify(base))) {
-        let again: string | null = null;
-        try {
-          again = location.reprepare === undefined ? null : await location.reprepare();
-        } catch {
-          again = null;
-        }
-        if (again !== null && again !== '') {
-          base = again;
-        }
-        if (location.reprepare === undefined || !(await verify(base))) {
-          throw new ReviewTransportError('The workspace base is not the run\'s recorded base', 'review-base-mismatch');
-        }
-      }
+    const base = await resolveReviewBase(options.location, request.candidateHeadSha);
+    if (base === null) {
+      throw new ReviewTransportError('The workspace base is not the run\'s recorded base', 'review-base-mismatch');
     }
     const diff = await options.location.readDiff(base, request.candidateHeadSha);
     if (diff === null) {

@@ -104,10 +104,12 @@ function makeLocator(options: {
   legacyExecutor?: CommandExecutorPort;
   legacyRoute?: { readonly remotePort?: number; readonly remoteHost?: string };
   gitTimeoutMs?: number;
+  findBaseBranch?: (workOrderId: string) => Promise<string | null>;
 }): AttemptReviewLocator {
   const legacyExecutor = options.legacyExecutor ?? fakeLegacyExecutor(() => ({})).executor;
   return new AttemptReviewLocator({
     findAttempt: async () => options.attempt,
+    ...(options.findBaseBranch !== undefined ? { findBaseBranch: options.findBaseBranch } : {}),
     executorForHost: new ExecutorForHost({
       hosts: options.hosts ?? hosts,
       legacyExecutor,
@@ -418,8 +420,7 @@ describe('AttemptReviewLocator', () => {
       '--no-color',
       '--no-ext-diff',
       '--no-textconv',
-      A40,
-      B40,
+      `${A40}...${B40}`,
       '--',
     ]);
   });
@@ -444,26 +445,51 @@ describe('AttemptReviewLocator', () => {
     expect(calls[0]).toEqual(['git', '-C', WORKTREE, ...REVIEW_GIT_HARDENING, 'status', '--porcelain=v1']);
   });
 
-  it('verifyBase answers true for an ancestor base, false for a stale one and null on a failed read', async () => {
-    const exits = [0, 1, 128];
-    const { executor, calls } = fakeLegacyExecutor((index) => ({ exitCode: exits[index] ?? 0 }));
+  it('verifyBase is true only for an ancestor base with no merge in range, false for stale, rebased or merged heads, null on failure', async () => {
+    const script: Array<Partial<CommandRunResult>> = [
+      { exitCode: 0 }, { exitCode: 0, stdout: '0\n' }, // linear descendant
+      { exitCode: 1 }, // rebased onto newer main: base is no longer an ancestor
+      { exitCode: 0 }, { exitCode: 0, stdout: '2\n' }, // newer main merged in
+      { exitCode: 128 }, // unreadable
+    ];
+    const { executor, calls } = fakeLegacyExecutor((index) => script[index] ?? {});
     const locator = makeLocator({ attempt: makeAttempt(), legacyExecutor: executor });
     const location = await locator.locate('att-1');
 
     await expect(location.verifyBase(B40, A40)).resolves.toBe(true);
     await expect(location.verifyBase(B40, A40)).resolves.toBe(false);
+    await expect(location.verifyBase(B40, A40)).resolves.toBe(false);
     await expect(location.verifyBase(B40, A40)).resolves.toBeNull();
     await expect(location.verifyBase('main', A40)).resolves.toBe(false);
-    expect(calls).toHaveLength(3);
+    expect(calls).toHaveLength(6);
     expect(calls[0]).toEqual([
       'git', '-C', WORKTREE, ...REVIEW_GIT_HARDENING, 'merge-base', '--is-ancestor', B40, A40,
     ]);
+    expect(calls[1]).toEqual([
+      'git', '-C', WORKTREE, ...REVIEW_GIT_HARDENING, 'rev-list', '--merges', '--count', `${B40}..${A40}`,
+    ]);
   });
 
-  it('reprepare re-reads the run\'s recorded base sha', async () => {
+  it('reprepare reads the record afresh on every call and never serves a cached base', async () => {
     const { executor } = fakeLegacyExecutor(() => ({}));
-    const locator = makeLocator({ attempt: makeAttempt(), legacyExecutor: executor });
+    let recorded = B40;
+    const locator = new AttemptReviewLocator({
+      findAttempt: async () => makeAttempt({ baseCommit: recorded }),
+      executorForHost: new ExecutorForHost({ hosts, legacyExecutor: executor }),
+      hosts,
+    });
     const location = await locator.locate('att-1');
-    await expect(location.reprepare()).resolves.toBe(B40);
+    recorded = 'c'.repeat(40);
+    await expect(location.reprepare(A40)).resolves.toBe('c'.repeat(40));
+    recorded = 'd'.repeat(40);
+    await expect(location.reprepare(A40)).resolves.toBe('d'.repeat(40));
+  });
+
+  it('reprepare re-derives the fork point from the base branch when the record is unchanged', async () => {
+    const { executor, calls } = fakeLegacyExecutor(() => ({ stdout: `${'e'.repeat(40)}\n` }));
+    const locator = makeLocator({ attempt: makeAttempt(), legacyExecutor: executor, findBaseBranch: async () => 'main' });
+    const location = await locator.locate('att-1');
+    await expect(location.reprepare(A40)).resolves.toBe('e'.repeat(40));
+    expect(calls[0]).toEqual(['git', '-C', WORKTREE, ...REVIEW_GIT_HARDENING, 'merge-base', A40, 'origin/main']);
   });
 });

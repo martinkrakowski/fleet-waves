@@ -115,7 +115,7 @@ interface BriefAttemptStore {
 }
 
 interface BriefWorkOrderStore {
-  findWorkOrderById(workOrderId: string): Promise<{ readonly projectId: string } | null>;
+  findWorkOrderById(workOrderId: string): Promise<{ readonly projectId: string; readonly baseBranch?: string } | null>;
 }
 
 type BriefAttemptIdClass =
@@ -618,6 +618,7 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
   // with findAttemptById.
   reviewLocatorRef.locator = new AttemptReviewLocator({
     findAttempt: (attemptId) => findAttemptForReview(attemptId, attemptRepository, workOrderRepository),
+    findBaseBranch: async (workOrderId) => (await workOrderRepository.findWorkOrderById(workOrderId))?.baseBranch ?? null,
     executorForHost,
     hosts: options?.installation?.hosts,
     legacyRoute: {
