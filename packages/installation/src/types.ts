@@ -180,6 +180,19 @@ export interface GateSlotSection {
 }
 
 /**
+ * The pinned-hash guard of an agy runner host: the ssh alias of the host that
+ * runs the guard and the one single-line command (`<path> --check-hashes`)
+ * it runs there. Exit 0 is clean, 75 busy, 255 or no exit unavailable, any
+ * other exit changed. Neither value ever reaches a subprocess environment.
+ */
+export interface AgyGuardSection {
+  readonly sshAlias: string;
+  readonly command: string;
+  /** Seconds to wait after a run before the post-check; absent means 0. */
+  readonly settleSeconds?: number;
+}
+
+/**
  * The declared availability of a runner (AB-TP3A): `available` takes
  * dispatch, `draining` finishes in-flight work, `absent` is expected down.
  */
@@ -236,6 +249,7 @@ export interface AgyHostRunnerSection extends HostRunnerCommon {
   readonly kind: 'agy';
   readonly agyMode: 'edit-only' | 'full';
   readonly agyAcknowledgement?: AgyAcknowledgement;
+  readonly guard?: AgyGuardSection;
 }
 
 export type HostRunnerSection = OpencodeHostRunnerSection | AgyHostRunnerSection;
@@ -1118,6 +1132,7 @@ export interface AgyHostRunnerModel {
   readonly optional?: boolean;
   readonly agyMode: 'edit-only' | 'full';
   readonly agyAcknowledgement?: AgyAcknowledgement;
+  readonly guard?: AgyGuardSection;
 }
 
 /** The `runner` block of a model host; capabilities are always derived. */

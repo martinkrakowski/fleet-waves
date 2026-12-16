@@ -38,6 +38,7 @@ import type {
   FleetInstallationV2,
   ForgeSection,
   ForgeSectionV2,
+  AgyGuardSection,
   GateSlotSection,
   HostRole,
   HostdMode,
@@ -103,6 +104,7 @@ import {
 import { hasUnknownKeys, isPlainRecord, readOwnDataProperty } from './policy-read.js';
 import {
   AGY_ACKNOWLEDGEMENT_KEYS,
+  AGY_GUARD_KEYS,
   AGY_HOST_RUNNER_KEYS,
   AGY_ONLY_RUNNER_KEYS,
   ANSWER_FILE_DECISIONS_KEYS,
@@ -1262,6 +1264,108 @@ function parseAgyAcknowledgement(
   return { textVersion, acceptedAt };
 }
 
+/** An ssh alias for the guard host: no leading dash, no whitespace, no slash. */
+const AGY_GUARD_ALIAS = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** The one guard command shape: a plain path, one space, the check flag. */
+const AGY_GUARD_COMMAND = /^[A-Za-z0-9_./-]+ --check-hashes$/;
+const AGY_GUARD_COMMAND_MAX = 512;
+const AGY_GUARD_SETTLE_MAX = 3600;
+
+/** One guard field read without ever echoing a getter's message. */
+function readGuardString(
+  section: JsonObject,
+  key: 'sshAlias' | 'command',
+  fieldPath: string,
+  errors: string[],
+): string | undefined {
+  if (!Object.hasOwn(section, key)) {
+    errors.push(`${fieldPath}: required`);
+    return undefined;
+  }
+  let value: unknown;
+  try {
+    value = section[key];
+  } catch {
+    errors.push(`${fieldPath}: must be a string`);
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    errors.push(`${fieldPath}: must be a string`);
+    return undefined;
+  }
+  return value;
+}
+
+function parseAgyGuard(
+  runner: JsonObject,
+  runnerPath: string,
+  errors: string[],
+): AgyGuardSection | undefined {
+  if (!Object.hasOwn(runner, 'guard')) {
+    return undefined;
+  }
+  const fieldPath = `${runnerPath}.guard`;
+  let section: unknown;
+  try {
+    section = runner.guard;
+  } catch {
+    errors.push(`${fieldPath}: must be an object`);
+    return undefined;
+  }
+  if (!isJsonObject(section)) {
+    errors.push(`${fieldPath}: must be an object`);
+    return undefined;
+  }
+  if (Object.keys(section).some((key) => !AGY_GUARD_KEYS.includes(key))) {
+    errors.push(`${fieldPath}: unknown key`);
+  }
+  const sshAlias = readGuardString(section, 'sshAlias', `${fieldPath}.sshAlias`, errors);
+  const command = readGuardString(section, 'command', `${fieldPath}.command`, errors);
+  let aliasOk = false;
+  if (sshAlias !== undefined) {
+    aliasOk = AGY_GUARD_ALIAS.test(sshAlias);
+    if (!aliasOk) {
+      errors.push(`${fieldPath}.sshAlias: must be an ssh alias`);
+    }
+  }
+  let commandOk = false;
+  if (command !== undefined) {
+    commandOk = command.length <= AGY_GUARD_COMMAND_MAX && AGY_GUARD_COMMAND.test(command);
+    if (!commandOk) {
+      errors.push(`${fieldPath}.command: must be one single-line command`);
+    }
+  }
+  let settleSeconds: number | undefined;
+  let settleOk = true;
+  if (Object.hasOwn(section, 'settleSeconds')) {
+    let raw: unknown;
+    try {
+      raw = section.settleSeconds;
+    } catch {
+      raw = undefined;
+    }
+    if (
+      typeof raw === 'number' &&
+      Number.isInteger(raw) &&
+      raw >= 0 &&
+      raw <= AGY_GUARD_SETTLE_MAX
+    ) {
+      settleSeconds = raw;
+    } else {
+      settleOk = false;
+      errors.push(`${fieldPath}.settleSeconds: must be an integer from 0 to ${AGY_GUARD_SETTLE_MAX}`);
+    }
+  }
+  if (sshAlias === undefined || command === undefined || !aliasOk || !commandOk || !settleOk) {
+    return undefined;
+  }
+  return {
+    sshAlias,
+    command,
+    ...(settleSeconds !== undefined ? { settleSeconds } : {}),
+  };
+}
+
 /** The largest gate slot count `runner.gateSlot.slots` accepts. */
 const MAX_GATE_SLOTS = 4096;
 
@@ -1549,7 +1653,9 @@ function parseHostRunner(
   let agyMode: 'edit-only' | 'full' | undefined;
   let agyAcknowledgement:
     { textVersion: string; acceptedAt: string } | undefined;
+  let guard: AgyGuardSection | undefined;
   if (kind === 'agy') {
+    guard = parseAgyGuard(runner, runnerPath, errors);
     agyMode = readRequiredEnum(
       runner,
       'agyMode',
@@ -1604,6 +1710,7 @@ function parseHostRunner(
       ...common,
       agyMode,
       ...(agyAcknowledgement !== undefined ? { agyAcknowledgement } : {}),
+      ...(guard !== undefined ? { guard } : {}),
     };
   }
   return {
