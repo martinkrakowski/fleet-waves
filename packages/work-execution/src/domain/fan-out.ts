@@ -18,12 +18,13 @@ const MIN_SUB_LANES = 2;
 const SPLIT_REPOSITORY = 'split-parent';
 
 /**
- * proxyDetectorOf – returns the supplied detector if it is a function,
- * otherwise returns a no-op detector that never reports a Proxy, so an
- * omitted `isProxy` parameter defaults to `() => false`.
+ * Whether a supplied detector is a trusted function. An omitted or
+ * non-function detector is refused: defaulting to a no-op `() => false`
+ * would snapshot a Proxy while its traps run and could accept
+ * trap-controlled data.
  */
-function proxyDetectorOf(isProxy?: IsProxy): IsProxy {
-  return typeof isProxy === 'function' ? isProxy : () => false;
+function isTrustedDetector(isProxy: unknown): isProxy is IsProxy {
+  return typeof isProxy === 'function';
 }
 
 /**
@@ -68,9 +69,31 @@ function isIdList(value: unknown): value is readonly string[] {
   return Array.isArray(value) && value.every((item) => isNonEmptyString(item));
 }
 
-/** Whether `path` is `parent` itself or lies below it on a `/` boundary. */
+/**
+ * The literal tree root a parent owned path names: a trailing glob segment
+ * (`/**`, `/*` or `*`) and any trailing `/` are stripped, because valid owned
+ * paths include globs and a part path on or below a glob's root is contained
+ * by it. A parent that reduces to nothing (for example a bare `*`) names no
+ * tree and contains nothing.
+ */
+function parentRootOf(parent: string): string | null {
+  let root = parent.replace(/\/+$/u, '');
+  root = root.replace(/\/\*\*$|\/\*$|\*$/u, '');
+  return root === '' ? null : root;
+}
+
+/**
+ * Whether a part path is contained by a parent owned path: equal to the
+ * parent's glob-stripped root or below it on a `/` boundary. A trailing glob
+ * on the parent (`packages/app-a/**`) does not make a literal part path below
+ * that root (`packages/app-a/src`) outside the parent.
+ */
 function isWithin(path: string, parent: string): boolean {
-  return path === parent || path.startsWith(`${parent}/`);
+  const root = parentRootOf(parent);
+  if (root === null) {
+    return false;
+  }
+  return path === root || path.startsWith(`${root}/`);
 }
 
 /**
@@ -114,21 +137,25 @@ function seatFamilyOf(entry: unknown): string | null {
  * selectFanOutSeats – pick N seats for a best-of-N fan-out, in plan order, with
  * pairwise distinct underlying model families. `seatCount` defaults to 2 and
  * must be an integer from 2 to 3. Untrusted input is read ONLY once through
- * snapshotPlainData (the injected isProxy detector stops Proxies before any trap
- * runs). Every seat entry is validated, not only the selected ones. Every
+ * snapshotPlainData; the injected isProxy detector is required and must be a
+ * trusted function — an omitted or non-function detector is refused
+ * (`invalid-input`) rather than defaulted to a no-op, so no Proxy's traps ever
+ * run. Every seat entry is validated, not only the selected ones. Every
  * refusal is a typed result; never throws.
  */
 export function selectFanOutSeats(
   input: unknown,
-  isProxy?: IsProxy,
+  isProxy: IsProxy,
   seatCount?: number,
 ): { kind: 'invalid-input' } | { kind: 'fan-out-seats-exhausted' } | { kind: 'ok'; seats: readonly string[] } {
   const wanted = seatCount === undefined ? DEFAULT_SEAT_COUNT : seatCount;
   if (!Number.isInteger(wanted) || wanted < DEFAULT_SEAT_COUNT || wanted > MAX_SEAT_COUNT) {
     return { kind: 'invalid-input' };
   }
-  const detector = proxyDetectorOf(isProxy);
-  const snap = snapshotPlainData(input, detector);
+  if (!isTrustedDetector(isProxy)) {
+    return { kind: 'invalid-input' };
+  }
+  const snap = snapshotPlainData(input, isProxy);
   if (!snap.ok || !isRecordSnapshot(snap.value) || !hasNoPollutingKeys(snap.value)) {
     return { kind: 'invalid-input' };
   }
@@ -161,15 +188,19 @@ export function selectFanOutSeats(
  * `length` is a record and is refused) and every candidate must be a plain
  * record carrying a non-empty string `id` and, when present, a numeric
  * `weight`; the winner is the first candidate's `id`.  Untrusted input is read
- * ONLY once through snapshotPlainData.  Every refusal is a typed result; never
- * throws.
+ * ONLY once through snapshotPlainData; the injected isProxy detector is
+ * required and must be a trusted function — an omitted or non-function
+ * detector is refused (`invalid`) rather than defaulted to a no-op, so no
+ * Proxy's traps ever run.  Every refusal is a typed result; never throws.
  */
 export function selectFanOutWinner(
   candidates: unknown,
-  isProxy?: IsProxy,
+  isProxy: IsProxy,
 ): { kind: 'invalid'; winner?: string } | { kind: 'ok'; winner: string } {
-  const detector = proxyDetectorOf(isProxy);
-  const snap = snapshotPlainData(candidates, detector);
+  if (!isTrustedDetector(isProxy)) {
+    return { kind: 'invalid' };
+  }
+  const snap = snapshotPlainData(candidates, isProxy);
   if (!snap.ok || !Array.isArray(snap.value) || !hasNoPollutingKeys(snap.value)) {
     return { kind: 'invalid' };
   }
@@ -227,23 +258,36 @@ function mergeOrderOf(parts: readonly DeclaredPart[]): readonly string[] | null 
 /**
  * planAutoSplit – check a declared partition of a parent's owned paths. The
  * input is a plain record with `parentOwnedPaths` (a non-empty list of usable
- * paths) and `parts` (2 to 3 records, each with a unique non-empty `partId`, a
- * non-empty `ownedPaths` list and a `landsAfter` list of part ids). Refusals,
- * in order: `split-invalid` for shape, count, duplicate ids and paths outside
+ * paths, trailing globs allowed) and `parts` (at least 2 records, each with a
+ * unique non-empty `partId`, a non-empty `ownedPaths` list and a `landsAfter`
+ * list of part ids). `maxSubLanes`, when given, is the policy's effective cap:
+ * an integer from 2 to 3 bounds the part count and any cap outside that range
+ * is refused; when omitted the cap is 3. Refusals, in order: `split-invalid`
+ * for shape, count above the effective cap, duplicate ids and paths outside
  * the parent; `split-overlap` when two parts overlap under
  * `laneRunOwnedPathsOverlap`; `split-incomplete` when a parent path has no part
  * path under it; `split-cycle` when `landsAfter` names a missing part or the
  * dependencies form a cycle. On success the merge order is returned. Untrusted
- * input is read ONLY once through snapshotPlainData. Never throws.
+ * input is read ONLY once through snapshotPlainData; the injected isProxy
+ * detector is required and must be a trusted function — an omitted or
+ * non-function detector is refused (`split-invalid`) rather than defaulted to
+ * a no-op, so no Proxy's traps ever run. Never throws.
  */
 export function planAutoSplit(
   input: unknown,
-  isProxy?: IsProxy,
+  isProxy: IsProxy,
+  maxSubLanes?: number,
 ):
   | { kind: 'split-invalid' | 'split-overlap' | 'split-incomplete' | 'split-cycle' }
   | { kind: 'ok'; mergeOrder: readonly string[] } {
-  const detector = proxyDetectorOf(isProxy);
-  const snap = snapshotPlainData(input, detector);
+  const cap = maxSubLanes === undefined ? MAX_SUB_LANES : maxSubLanes;
+  if (!Number.isInteger(cap) || cap < MIN_SUB_LANES || cap > MAX_SUB_LANES) {
+    return { kind: 'split-invalid' };
+  }
+  if (!isTrustedDetector(isProxy)) {
+    return { kind: 'split-invalid' };
+  }
+  const snap = snapshotPlainData(input, isProxy);
   if (!snap.ok || !isRecordSnapshot(snap.value) || !hasNoPollutingKeys(snap.value)) {
     return { kind: 'split-invalid' };
   }
@@ -253,7 +297,7 @@ export function planAutoSplit(
     || parentOwnedPaths.length === 0
     || !Array.isArray(partValues)
     || partValues.length < MIN_SUB_LANES
-    || partValues.length > MAX_SUB_LANES
+    || partValues.length > cap
   ) {
     return { kind: 'split-invalid' };
   }

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
+import type { IsProxy } from '@fleet/shared';
+
 import {
   selectFanOutSeats,
   selectFanOutWinner,
@@ -28,6 +30,12 @@ const validSplit = {
     { partId: 'part_b', ownedPaths: ['packages/beta'], landsAfter: ['part_a'] },
   ],
 };
+
+/** A trusted, side-effect-free detector that never reports a Proxy. */
+const neverProxy = () => false;
+
+/** Casts an untrusted value into the detector position for a refusal test. */
+const asDetector = (value: unknown) => value as IsProxy;
 
 /** An own enumerable `__proto__` key (a literal would set the prototype instead). */
 function withOwnProtoKey(): Record<string, unknown> {
@@ -62,29 +70,50 @@ function sparseCandidates(): unknown[] {
 }
 
 // ---------------------------------------------------------------------------
-// Success and the omitted `isProxy` default.
+// The required trusted detector.
 //
-// The assertions below pin exact outputs, so replacing the implementation
-// with a constant or an identity function would fail them.
+// An omitted or non-function detector is refused: snapshotting with a no-op
+// default would run a Proxy's traps and could accept trap-controlled data.
 // ---------------------------------------------------------------------------
 
-describe('fan-out accepts omitted isProxy parameter', () => {
-  it('accepts omitted isProxy parameter across all fan-out helpers', () => {
-    expect(selectFanOutSeats(validSeatPlan)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_b'] });
-    expect(selectFanOutWinner(validCandidateList)).toEqual({ kind: 'ok', winner: 'impl_a' });
-    expect(planAutoSplit(validSplit)).toEqual({ kind: 'ok', mergeOrder: ['part_a', 'part_b'] });
+describe('fan-out required trusted detector', () => {
+  it('refuses an omitted detector across all fan-out helpers', () => {
+    expect(selectFanOutSeats(validSeatPlan, asDetector(undefined))).toEqual({ kind: 'invalid-input' });
+    expect(selectFanOutWinner(validCandidateList, asDetector(undefined))).toEqual({ kind: 'invalid' });
+    expect(planAutoSplit(validSplit, asDetector(undefined))).toEqual({ kind: 'split-invalid' });
+  });
+
+  it('refuses a non-function detector across all fan-out helpers', () => {
+    for (const bad of [null, 5, 'neverProxy', true]) {
+      expect(selectFanOutSeats(validSeatPlan, asDetector(bad))).toEqual({ kind: 'invalid-input' });
+      expect(selectFanOutWinner(validCandidateList, asDetector(bad))).toEqual({ kind: 'invalid' });
+      expect(planAutoSplit(validSplit, asDetector(bad))).toEqual({ kind: 'split-invalid' });
+    }
+  });
+
+  it('refuses a Proxy with no detector instead of running its traps', () => {
+    const observed: string[] = [];
+    const proxy = new Proxy({ ...validSeatPlan }, {
+      get(target, key) {
+        observed.push(String(key));
+        return Reflect.get(target, key);
+      },
+    });
+    expect(selectFanOutSeats(proxy, asDetector(undefined))).toEqual({ kind: 'invalid-input' });
+    expect(selectFanOutWinner([proxy], asDetector(undefined))).toEqual({ kind: 'invalid' });
+    expect(planAutoSplit(proxy, asDetector(undefined))).toEqual({ kind: 'split-invalid' });
+    expect(observed).toEqual([]);
+  });
+
+  it('accepts valid input through an explicit never-detecting detector', () => {
+    expect(selectFanOutSeats(validSeatPlan, neverProxy)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_b'] });
+    expect(selectFanOutWinner(validCandidateList, neverProxy)).toEqual({ kind: 'ok', winner: 'impl_a' });
+    expect(planAutoSplit(validSplit, neverProxy)).toEqual({ kind: 'ok', mergeOrder: ['part_a', 'part_b'] });
   });
 
   it('selects a different winner when the candidate order changes', () => {
     const reversed = [...validCandidateList].reverse();
-    expect(selectFanOutWinner(reversed)).toEqual({ kind: 'ok', winner: 'impl_b' });
-  });
-
-  it('accepts an explicit never-detecting detector like an omitted one', () => {
-    const neverProxy = () => false;
-    expect(selectFanOutSeats(validSeatPlan, neverProxy)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_b'] });
-    expect(selectFanOutWinner(validCandidateList, neverProxy)).toEqual({ kind: 'ok', winner: 'impl_a' });
-    expect(planAutoSplit(validSplit, neverProxy)).toEqual({ kind: 'ok', mergeOrder: ['part_a', 'part_b'] });
+    expect(selectFanOutWinner(reversed, neverProxy)).toEqual({ kind: 'ok', winner: 'impl_b' });
   });
 });
 
@@ -94,11 +123,11 @@ describe('fan-out accepts omitted isProxy parameter', () => {
 
 describe('fan-out seat selection', () => {
   it('selects the first N seats in plan order when N is given', () => {
-    expect(selectFanOutSeats(validSeatPlan, undefined, 3)).toEqual({
+    expect(selectFanOutSeats(validSeatPlan, neverProxy, 3)).toEqual({
       kind: 'ok',
       seats: ['impl_a', 'impl_b', 'impl_c'],
     });
-    expect(selectFanOutSeats(validSeatPlan, undefined, 2)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_b'] });
+    expect(selectFanOutSeats(validSeatPlan, neverProxy, 2)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_b'] });
   });
 
   it('skips a seat whose model family an earlier selected seat already has', () => {
@@ -107,7 +136,7 @@ describe('fan-out seat selection', () => {
       impl_b: { tool: 'opencode', model: 'acme/mercury-4' },
       impl_c: { tool: 'opencode', model: 'acme/argon-4' },
     };
-    expect(selectFanOutSeats(sameFamily)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_c'] });
+    expect(selectFanOutSeats(sameFamily, neverProxy)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_c'] });
   });
 
   it('treats a provider prefix and a variant suffix as the same family', () => {
@@ -116,7 +145,7 @@ describe('fan-out seat selection', () => {
       impl_b: { tool: 'opencode', model: 'mercury-4#high' },
       impl_c: { tool: 'opencode', model: 'acme/argon-4' },
     };
-    expect(selectFanOutSeats(variants)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_c'] });
+    expect(selectFanOutSeats(variants, neverProxy)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_c'] });
   });
 
   it('refuses when fewer than N distinct families are eligible', () => {
@@ -124,18 +153,18 @@ describe('fan-out seat selection', () => {
       impl_a: { tool: 'opencode', model: 'acme/mercury-3' },
       impl_b: { tool: 'opencode', model: 'acme/mercury-4' },
     };
-    expect(selectFanOutSeats(oneFamily)).toEqual({ kind: 'fan-out-seats-exhausted' });
-    expect(selectFanOutSeats(oneFamily, undefined, 3)).toEqual({ kind: 'fan-out-seats-exhausted' });
+    expect(selectFanOutSeats(oneFamily, neverProxy)).toEqual({ kind: 'fan-out-seats-exhausted' });
+    expect(selectFanOutSeats(oneFamily, neverProxy, 3)).toEqual({ kind: 'fan-out-seats-exhausted' });
   });
 
   it('refuses a seat count outside 2 to 3', () => {
     for (const bad of [0, 1, 4, 2.5, Number.NaN]) {
-      expect(selectFanOutSeats(validSeatPlan, undefined, bad)).toEqual({ kind: 'invalid-input' });
+      expect(selectFanOutSeats(validSeatPlan, neverProxy, bad)).toEqual({ kind: 'invalid-input' });
     }
   });
 
   it('refuses a seat whose model yields an empty family', () => {
-    expect(selectFanOutSeats({ impl_a: { tool: 'opencode', model: '4o-mini' }, impl_b: { tool: 'opencode', model: 'acme/argon-4' } })).toEqual({
+    expect(selectFanOutSeats({ impl_a: { tool: 'opencode', model: '4o-mini' }, impl_b: { tool: 'opencode', model: 'acme/argon-4' } }, neverProxy)).toEqual({
       kind: 'invalid-input',
     });
   });
@@ -147,30 +176,30 @@ describe('fan-out seat selection', () => {
 
 describe('fan-out field types', () => {
   it('refuses seat fields of the wrong primitive type or missing', () => {
-    expect(selectFanOutSeats({ impl_a: { tool: 5, model: 'x' } })).toEqual({ kind: 'invalid-input' });
-    expect(selectFanOutSeats({ impl_a: { tool: 'opencode', model: 7 } })).toEqual({ kind: 'invalid-input' });
-    expect(selectFanOutSeats({ impl_a: { tool: 'opencode' } })).toEqual({ kind: 'invalid-input' });
-    expect(selectFanOutSeats({ impl_a: { tool: '', model: 'acme/x' } })).toEqual({ kind: 'invalid-input' });
+    expect(selectFanOutSeats({ impl_a: { tool: 5, model: 'x' } }, neverProxy)).toEqual({ kind: 'invalid-input' });
+    expect(selectFanOutSeats({ impl_a: { tool: 'opencode', model: 7 } }, neverProxy)).toEqual({ kind: 'invalid-input' });
+    expect(selectFanOutSeats({ impl_a: { tool: 'opencode' } }, neverProxy)).toEqual({ kind: 'invalid-input' });
+    expect(selectFanOutSeats({ impl_a: { tool: '', model: 'acme/x' } }, neverProxy)).toEqual({ kind: 'invalid-input' });
   });
 
   it('refuses a seat entry that is a primitive instead of a seat record', () => {
-    expect(selectFanOutSeats({ impl_a: 1 })).toEqual({ kind: 'invalid-input' });
-    expect(selectFanOutSeats({ impl_a: 'opencode' })).toEqual({ kind: 'invalid-input' });
-    expect(planAutoSplit({ ...validSplit, parts: [{ partId: 1, ownedPaths: ['packages/alpha'], landsAfter: [] }, validSplit.parts[1]] })).toEqual({
+    expect(selectFanOutSeats({ impl_a: 1 }, neverProxy)).toEqual({ kind: 'invalid-input' });
+    expect(selectFanOutSeats({ impl_a: 'opencode' }, neverProxy)).toEqual({ kind: 'invalid-input' });
+    expect(planAutoSplit({ ...validSplit, parts: [{ partId: 1, ownedPaths: ['packages/alpha'], landsAfter: [] }, validSplit.parts[1]] }, neverProxy)).toEqual({
       kind: 'split-invalid',
     });
   });
 
   it('refuses a candidate weight that is not a number', () => {
-    expect(selectFanOutWinner([{ id: 'impl_a', weight: '1' }])).toEqual({ kind: 'invalid' });
-    expect(selectFanOutWinner([{ id: 'impl_a', weight: true }])).toEqual({ kind: 'invalid' });
-    expect(selectFanOutWinner([{ id: 'impl_a', weight: 1 }])).toEqual({ kind: 'ok', winner: 'impl_a' });
+    expect(selectFanOutWinner([{ id: 'impl_a', weight: '1' }], neverProxy)).toEqual({ kind: 'invalid' });
+    expect(selectFanOutWinner([{ id: 'impl_a', weight: true }], neverProxy)).toEqual({ kind: 'invalid' });
+    expect(selectFanOutWinner([{ id: 'impl_a', weight: 1 }], neverProxy)).toEqual({ kind: 'ok', winner: 'impl_a' });
   });
 
   it('refuses a candidate id that is not a non-empty string', () => {
-    expect(selectFanOutWinner([{ id: 5 }])).toEqual({ kind: 'invalid' });
-    expect(selectFanOutWinner([{ id: '' }])).toEqual({ kind: 'invalid' });
-    expect(selectFanOutWinner([{ weight: 1 }])).toEqual({ kind: 'invalid' });
+    expect(selectFanOutWinner([{ id: 5 }], neverProxy)).toEqual({ kind: 'invalid' });
+    expect(selectFanOutWinner([{ id: '' }], neverProxy)).toEqual({ kind: 'invalid' });
+    expect(selectFanOutWinner([{ weight: 1 }], neverProxy)).toEqual({ kind: 'invalid' });
   });
 
   it('refuses split part fields of the wrong type', () => {
@@ -178,17 +207,17 @@ describe('fan-out field types', () => {
       ...validSplit,
       parts: [{ ...validSplit.parts[0], ...patch }, validSplit.parts[1]],
     });
-    expect(planAutoSplit(withPart({ ownedPaths: [5] }))).toEqual({ kind: 'split-invalid' });
-    expect(planAutoSplit(withPart({ ownedPaths: 'packages/alpha' }))).toEqual({ kind: 'split-invalid' });
-    expect(planAutoSplit(withPart({ landsAfter: 'part_b' }))).toEqual({ kind: 'split-invalid' });
-    expect(planAutoSplit(withPart({ partId: '' }))).toEqual({ kind: 'split-invalid' });
-    expect(planAutoSplit(withPart({ ownedPaths: ['packages/alpha'] }))).toEqual({ kind: 'ok', mergeOrder: ['part_a', 'part_b'] });
+    expect(planAutoSplit(withPart({ ownedPaths: [5] }), neverProxy)).toEqual({ kind: 'split-invalid' });
+    expect(planAutoSplit(withPart({ ownedPaths: 'packages/alpha' }), neverProxy)).toEqual({ kind: 'split-invalid' });
+    expect(planAutoSplit(withPart({ landsAfter: 'part_b' }), neverProxy)).toEqual({ kind: 'split-invalid' });
+    expect(planAutoSplit(withPart({ partId: '' }), neverProxy)).toEqual({ kind: 'split-invalid' });
+    expect(planAutoSplit(withPart({ ownedPaths: ['packages/alpha'] }), neverProxy)).toEqual({ kind: 'ok', mergeOrder: ['part_a', 'part_b'] });
   });
 
   it('refuses a candidate that is a primitive or an array instead of a record', () => {
-    expect(selectFanOutWinner([5])).toEqual({ kind: 'invalid' });
-    expect(selectFanOutWinner([['impl_a']])).toEqual({ kind: 'invalid' });
-    expect(selectFanOutWinner([null])).toEqual({ kind: 'invalid' });
+    expect(selectFanOutWinner([5], neverProxy)).toEqual({ kind: 'invalid' });
+    expect(selectFanOutWinner([['impl_a']], neverProxy)).toEqual({ kind: 'invalid' });
+    expect(selectFanOutWinner([null], neverProxy)).toEqual({ kind: 'invalid' });
   });
 });
 
@@ -198,8 +227,8 @@ describe('fan-out field types', () => {
 
 describe('fan-out prototype-polluting keys', () => {
   it('refuses a polluting key nested inside an array and accepts the same shape without it', () => {
-    expect(selectFanOutWinner([{ id: 'impl_a', extra: [{ constructor: 1 }] }])).toEqual({ kind: 'invalid' });
-    expect(selectFanOutWinner([{ id: 'impl_a', extra: [{ id: 'x' }] }])).toEqual({ kind: 'ok', winner: 'impl_a' });
+    expect(selectFanOutWinner([{ id: 'impl_a', extra: [{ constructor: 1 }] }], neverProxy)).toEqual({ kind: 'invalid' });
+    expect(selectFanOutWinner([{ id: 'impl_a', extra: [{ id: 'x' }] }], neverProxy)).toEqual({ kind: 'ok', winner: 'impl_a' });
   });
 
   it('refuses a polluting key inside a split part array and in a seat record', () => {
@@ -207,23 +236,23 @@ describe('fan-out prototype-polluting keys', () => {
       planAutoSplit({
         ...validSplit,
         parts: [{ ...validSplit.parts[0], extra: [{ prototype: {} }] }, validSplit.parts[1]],
-      }),
+      }, neverProxy),
     ).toEqual({ kind: 'split-invalid' });
     expect(
       selectFanOutSeats({
         impl_a: { tool: 'opencode', model: 'acme/mercury-3', extra: [{ constructor: 1 }] },
-      }),
+      }, neverProxy),
     ).toEqual({ kind: 'invalid-input' });
   });
 
   it('refuses polluting keys in every helper input', () => {
-    expect(selectFanOutSeats(withOwnProtoKey())).toEqual({ kind: 'invalid-input' });
-    expect(planAutoSplit(withOwnProtoKey())).toEqual({ kind: 'split-invalid' });
-    expect(selectFanOutWinner([withOwnProtoKey()])).toEqual({ kind: 'invalid' });
-    expect(selectFanOutSeats({ constructor: {} })).toEqual({ kind: 'invalid-input' });
-    expect(selectFanOutSeats({ prototype: {} })).toEqual({ kind: 'invalid-input' });
-    expect(planAutoSplit({ constructor: {} })).toEqual({ kind: 'split-invalid' });
-    expect(selectFanOutSeats({ impl_a: withOwnProtoKey() })).toEqual({ kind: 'invalid-input' });
+    expect(selectFanOutSeats(withOwnProtoKey(), neverProxy)).toEqual({ kind: 'invalid-input' });
+    expect(planAutoSplit(withOwnProtoKey(), neverProxy)).toEqual({ kind: 'split-invalid' });
+    expect(selectFanOutWinner([withOwnProtoKey()], neverProxy)).toEqual({ kind: 'invalid' });
+    expect(selectFanOutSeats({ constructor: {} }, neverProxy)).toEqual({ kind: 'invalid-input' });
+    expect(selectFanOutSeats({ prototype: {} }, neverProxy)).toEqual({ kind: 'invalid-input' });
+    expect(planAutoSplit({ constructor: {} }, neverProxy)).toEqual({ kind: 'split-invalid' });
+    expect(selectFanOutSeats({ impl_a: withOwnProtoKey() }, neverProxy)).toEqual({ kind: 'invalid-input' });
   });
 });
 
@@ -233,50 +262,50 @@ describe('fan-out prototype-polluting keys', () => {
 
 describe('fan-out hostile input', () => {
   it('accepts the valid controls the refusal tests below are measured against', () => {
-    expect(selectFanOutSeats(validSeatPlan).kind).toBe('ok');
-    expect(selectFanOutWinner(validCandidateList).kind).toBe('ok');
-    expect(planAutoSplit(validSplit).kind).toBe('ok');
+    expect(selectFanOutSeats(validSeatPlan, neverProxy).kind).toBe('ok');
+    expect(selectFanOutWinner(validCandidateList, neverProxy).kind).toBe('ok');
+    expect(planAutoSplit(validSplit, neverProxy).kind).toBe('ok');
   });
 
   it('refuses null and undefined input across all helpers with typed refusals', () => {
     for (const bad of [null, undefined]) {
-      expect(selectFanOutSeats(bad)).toEqual({ kind: 'invalid-input' });
-      expect(selectFanOutWinner(bad)).toEqual({ kind: 'invalid' });
-      expect(planAutoSplit(bad)).toEqual({ kind: 'split-invalid' });
+      expect(selectFanOutSeats(bad, neverProxy)).toEqual({ kind: 'invalid-input' });
+      expect(selectFanOutWinner(bad, neverProxy)).toEqual({ kind: 'invalid' });
+      expect(planAutoSplit(bad, neverProxy)).toEqual({ kind: 'split-invalid' });
     }
   });
 
   it('refuses a primitive where a record is declared', () => {
     for (const bad of [5, 'text', true]) {
-      expect(selectFanOutSeats(bad)).toEqual({ kind: 'invalid-input' });
-      expect(planAutoSplit(bad)).toEqual({ kind: 'split-invalid' });
+      expect(selectFanOutSeats(bad, neverProxy)).toEqual({ kind: 'invalid-input' });
+      expect(planAutoSplit(bad, neverProxy)).toEqual({ kind: 'split-invalid' });
     }
   });
 
   it('refuses a non-array where the candidate list is declared', () => {
     for (const bad of [{ id: 'impl_a' }, 5, 'impl_a', true]) {
-      expect(selectFanOutWinner(bad)).toEqual({ kind: 'invalid' });
+      expect(selectFanOutWinner(bad, neverProxy)).toEqual({ kind: 'invalid' });
     }
   });
 
   it('refuses an array where a seat plan record is declared', () => {
-    expect(selectFanOutSeats(['impl_a', 'impl_b'])).toEqual({ kind: 'invalid-input' });
-    expect(planAutoSplit(['impl_a'])).toEqual({ kind: 'split-invalid' });
+    expect(selectFanOutSeats(['impl_a', 'impl_b'], neverProxy)).toEqual({ kind: 'invalid-input' });
+    expect(planAutoSplit(['impl_a'], neverProxy)).toEqual({ kind: 'split-invalid' });
   });
 
   it('refuses an empty candidate list and an empty seat plan', () => {
-    expect(selectFanOutWinner([])).toEqual({ kind: 'invalid' });
-    expect(selectFanOutSeats({})).toEqual({ kind: 'invalid-input' });
+    expect(selectFanOutWinner([], neverProxy)).toEqual({ kind: 'invalid' });
+    expect(selectFanOutSeats({}, neverProxy)).toEqual({ kind: 'invalid-input' });
   });
 
   it('refuses a sparse candidate array with a hole', () => {
-    expect(selectFanOutWinner(sparseCandidates())).toEqual({ kind: 'invalid' });
+    expect(selectFanOutWinner(sparseCandidates(), neverProxy)).toEqual({ kind: 'invalid' });
   });
 
   it('refuses a hostile object with a throwing getter', () => {
-    expect(selectFanOutSeats(withThrowingGetter())).toEqual({ kind: 'invalid-input' });
-    expect(selectFanOutWinner([withThrowingGetter()])).toEqual({ kind: 'invalid' });
-    expect(planAutoSplit(withThrowingGetter())).toEqual({ kind: 'split-invalid' });
+    expect(selectFanOutSeats(withThrowingGetter(), neverProxy)).toEqual({ kind: 'invalid-input' });
+    expect(selectFanOutWinner([withThrowingGetter()], neverProxy)).toEqual({ kind: 'invalid' });
+    expect(planAutoSplit(withThrowingGetter(), neverProxy)).toEqual({ kind: 'split-invalid' });
   });
 
   it('refuses a Proxy when the supplied detector detects it, and reads it when the detector does not', () => {
@@ -285,18 +314,18 @@ describe('fan-out hostile input', () => {
     expect(selectFanOutSeats(proxy, detectsEverything)).toEqual({ kind: 'invalid-input' });
     expect(selectFanOutWinner([proxy], detectsEverything)).toEqual({ kind: 'invalid' });
     expect(planAutoSplit(proxy, detectsEverything)).toEqual({ kind: 'split-invalid' });
-    expect(selectFanOutSeats(proxy, () => false)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_b'] });
+    expect(selectFanOutSeats(proxy, neverProxy)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_b'] });
   });
 
   it('refuses an array-like record with a lying enormous length where an array is declared', () => {
     const lying = { length: 2 ** 53 - 1, 0: { id: 'impl_a' } };
-    expect(selectFanOutWinner(lying)).toEqual({ kind: 'invalid' });
+    expect(selectFanOutWinner(lying, neverProxy)).toEqual({ kind: 'invalid' });
   });
 
   it('refuses a real array longer than the snapshot bound', () => {
     const huge: unknown[] = [];
     huge.length = 1025;
-    expect(selectFanOutWinner(huge)).toEqual({ kind: 'invalid' });
+    expect(selectFanOutWinner(huge, neverProxy)).toEqual({ kind: 'invalid' });
   });
 
   it('refuses input beyond the plain-data key and item bounds', () => {
@@ -304,8 +333,8 @@ describe('fan-out hostile input', () => {
     for (let i = 0; i < 129; i += 1) {
       wide[`seat_${i}`] = { tool: 'opencode', model: `acme/family${i}x` };
     }
-    expect(selectFanOutSeats(wide)).toEqual({ kind: 'invalid-input' });
-    expect(planAutoSplit(wide)).toEqual({ kind: 'split-invalid' });
+    expect(selectFanOutSeats(wide, neverProxy)).toEqual({ kind: 'invalid-input' });
+    expect(planAutoSplit(wide, neverProxy)).toEqual({ kind: 'split-invalid' });
   });
 });
 
@@ -322,17 +351,33 @@ describe('fan-out auto-split plan', () => {
         { partId: 'part_b', ownedPaths: ['packages/beta'], landsAfter: [] },
       ],
     };
-    expect(planAutoSplit(reversed)).toEqual({ kind: 'ok', mergeOrder: ['part_b', 'part_a'] });
+    expect(planAutoSplit(reversed, neverProxy)).toEqual({ kind: 'ok', mergeOrder: ['part_b', 'part_a'] });
   });
 
-  it('refuses a part count outside 2 to 3', () => {
+  it('refuses a part count outside 2 to 3 without an explicit cap', () => {
     const one = { ...validSplit, parts: [validSplit.parts[0]] };
     const four = {
       parentOwnedPaths: ['packages'],
       parts: ['a', 'b', 'c', 'd'].map((id) => ({ partId: id, ownedPaths: [`packages/${id}`], landsAfter: [] })),
     };
-    expect(planAutoSplit(one)).toEqual({ kind: 'split-invalid' });
-    expect(planAutoSplit(four)).toEqual({ kind: 'split-invalid' });
+    expect(planAutoSplit(one, neverProxy)).toEqual({ kind: 'split-invalid' });
+    expect(planAutoSplit(four, neverProxy)).toEqual({ kind: 'split-invalid' });
+  });
+
+  it('refuses more parts than the passed maxSubLanes cap allows', () => {
+    const three = {
+      parentOwnedPaths: ['packages'],
+      parts: ['a', 'b', 'c'].map((id) => ({ partId: id, ownedPaths: [`packages/${id}`], landsAfter: [] })),
+    };
+    expect(planAutoSplit(three, neverProxy, 2)).toEqual({ kind: 'split-invalid' });
+    expect(planAutoSplit(three, neverProxy, 3)).toEqual({ kind: 'ok', mergeOrder: ['a', 'b', 'c'] });
+    expect(planAutoSplit(three, neverProxy)).toEqual({ kind: 'ok', mergeOrder: ['a', 'b', 'c'] });
+  });
+
+  it('refuses a maxSubLanes cap outside 2 to 3', () => {
+    for (const bad of [0, 1, 4, 2.5, Number.NaN]) {
+      expect(planAutoSplit(validSplit, neverProxy, bad)).toEqual({ kind: 'split-invalid' });
+    }
   });
 
   it('refuses duplicate part ids and a part with no owned paths', () => {
@@ -344,8 +389,49 @@ describe('fan-out auto-split plan', () => {
       ...validSplit,
       parts: [{ ...validSplit.parts[0], ownedPaths: [] }, validSplit.parts[1]],
     };
-    expect(planAutoSplit(duplicate)).toEqual({ kind: 'split-invalid' });
-    expect(planAutoSplit(empty)).toEqual({ kind: 'split-invalid' });
+    expect(planAutoSplit(duplicate, neverProxy)).toEqual({ kind: 'split-invalid' });
+    expect(planAutoSplit(empty, neverProxy)).toEqual({ kind: 'split-invalid' });
+  });
+
+  it('accepts a part path contained by a parent path that ends in a glob', () => {
+    const glob = {
+      parentOwnedPaths: ['packages/app-a/**'],
+      parts: [
+        { partId: 'part_a', ownedPaths: ['packages/app-a/src'], landsAfter: [] },
+        { partId: 'part_b', ownedPaths: ['packages/app-a/tests'], landsAfter: ['part_a'] },
+      ],
+    };
+    expect(planAutoSplit(glob, neverProxy)).toEqual({ kind: 'ok', mergeOrder: ['part_a', 'part_b'] });
+  });
+
+  it('accepts a part path contained by a single-star parent glob', () => {
+    const glob = {
+      parentOwnedPaths: ['packages/app-a/*'],
+      parts: [
+        { partId: 'part_a', ownedPaths: ['packages/app-a/src'], landsAfter: [] },
+        { partId: 'part_b', ownedPaths: ['packages/app-a/tests'], landsAfter: ['part_a'] },
+      ],
+    };
+    expect(planAutoSplit(glob, neverProxy)).toEqual({ kind: 'ok', mergeOrder: ['part_a', 'part_b'] });
+  });
+
+  it('refuses a part path outside a glob parent and a bare glob parent that names no tree', () => {
+    const outside = {
+      parentOwnedPaths: ['packages/app-a/**'],
+      parts: [
+        { partId: 'part_a', ownedPaths: ['packages/app-b/src'], landsAfter: [] },
+        { partId: 'part_b', ownedPaths: ['packages/app-a/tests'], landsAfter: ['part_a'] },
+      ],
+    };
+    expect(planAutoSplit(outside, neverProxy)).toEqual({ kind: 'split-invalid' });
+    const bare = {
+      parentOwnedPaths: ['*'],
+      parts: [
+        { partId: 'part_a', ownedPaths: ['packages/app-a'], landsAfter: [] },
+        { partId: 'part_b', ownedPaths: ['packages/app-b'], landsAfter: ['part_a'] },
+      ],
+    };
+    expect(planAutoSplit(bare, neverProxy)).toEqual({ kind: 'split-invalid' });
   });
 
   it('refuses a part path outside every parent path, including a sibling sharing a name prefix', () => {
@@ -357,8 +443,8 @@ describe('fan-out auto-split plan', () => {
       ...validSplit,
       parts: [{ ...validSplit.parts[0], ownedPaths: ['packages/alphabet'] }, validSplit.parts[1]],
     };
-    expect(planAutoSplit(outside)).toEqual({ kind: 'split-invalid' });
-    expect(planAutoSplit(namePrefix)).toEqual({ kind: 'split-invalid' });
+    expect(planAutoSplit(outside, neverProxy)).toEqual({ kind: 'split-invalid' });
+    expect(planAutoSplit(namePrefix, neverProxy)).toEqual({ kind: 'split-invalid' });
   });
 
   it('refuses a path with an empty, dot or dot-dot segment', () => {
@@ -367,7 +453,7 @@ describe('fan-out auto-split plan', () => {
         ...validSplit,
         parts: [{ ...validSplit.parts[0], ownedPaths: [bad] }, validSplit.parts[1]],
       };
-      expect(planAutoSplit(split)).toEqual({ kind: 'split-invalid' });
+      expect(planAutoSplit(split, neverProxy)).toEqual({ kind: 'split-invalid' });
     }
   });
 
@@ -386,8 +472,8 @@ describe('fan-out auto-split plan', () => {
         { partId: 'part_b', ownedPaths: ['packages/alpha/sub'], landsAfter: [] },
       ],
     };
-    expect(planAutoSplit(equal)).toEqual({ kind: 'split-overlap' });
-    expect(planAutoSplit(prefix)).toEqual({ kind: 'split-overlap' });
+    expect(planAutoSplit(equal, neverProxy)).toEqual({ kind: 'split-overlap' });
+    expect(planAutoSplit(prefix, neverProxy)).toEqual({ kind: 'split-overlap' });
   });
 
   it('accepts sibling paths that share a name prefix but not a directory boundary', () => {
@@ -398,13 +484,13 @@ describe('fan-out auto-split plan', () => {
         { partId: 'part_b', ownedPaths: ['packages/alphabet'], landsAfter: [] },
       ],
     };
-    expect(planAutoSplit(siblings)).toEqual({ kind: 'ok', mergeOrder: ['part_a', 'part_b'] });
+    expect(planAutoSplit(siblings, neverProxy)).toEqual({ kind: 'ok', mergeOrder: ['part_a', 'part_b'] });
   });
 
   it('refuses a parent path that no part owns', () => {
     const uncovered = { ...validSplit, parentOwnedPaths: ['packages/alpha', 'packages/beta', 'packages/gamma'] };
-    expect(planAutoSplit(uncovered)).toEqual({ kind: 'split-incomplete' });
-    expect(planAutoSplit(validSplit)).toEqual({ kind: 'ok', mergeOrder: ['part_a', 'part_b'] });
+    expect(planAutoSplit(uncovered, neverProxy)).toEqual({ kind: 'split-incomplete' });
+    expect(planAutoSplit(validSplit, neverProxy)).toEqual({ kind: 'ok', mergeOrder: ['part_a', 'part_b'] });
   });
 
   it('refuses a landsAfter that names a missing part', () => {
@@ -412,7 +498,7 @@ describe('fan-out auto-split plan', () => {
       ...validSplit,
       parts: [validSplit.parts[0], { ...validSplit.parts[1], landsAfter: ['part_missing'] }],
     };
-    expect(planAutoSplit(missing)).toEqual({ kind: 'split-cycle' });
+    expect(planAutoSplit(missing, neverProxy)).toEqual({ kind: 'split-cycle' });
   });
 
   it('refuses a part that lands after itself', () => {
@@ -420,7 +506,7 @@ describe('fan-out auto-split plan', () => {
       ...validSplit,
       parts: [{ ...validSplit.parts[0], landsAfter: ['part_a'] }, validSplit.parts[1]],
     };
-    expect(planAutoSplit(self)).toEqual({ kind: 'split-cycle' });
+    expect(planAutoSplit(self, neverProxy)).toEqual({ kind: 'split-cycle' });
   });
 
   it('refuses a dependency cycle between two parts and among three', () => {
@@ -439,7 +525,7 @@ describe('fan-out auto-split plan', () => {
         { partId: 'part_c', ownedPaths: ['packages/c'], landsAfter: ['part_b'] },
       ],
     };
-    expect(planAutoSplit(two)).toEqual({ kind: 'split-cycle' });
-    expect(planAutoSplit(three)).toEqual({ kind: 'split-cycle' });
+    expect(planAutoSplit(two, neverProxy)).toEqual({ kind: 'split-cycle' });
+    expect(planAutoSplit(three, neverProxy)).toEqual({ kind: 'split-cycle' });
   });
 });
