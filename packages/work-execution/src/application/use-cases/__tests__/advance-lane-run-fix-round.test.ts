@@ -4312,6 +4312,18 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     expect(await advance(unwired.harness)).toEqual({ outcome: 'parked', reason: 'ci-failed-no-rounds', qualifier: null });
   });
 
+  it('a throwing failure read or an answer for another head never opens a CI-fix round', async () => {
+    const thrown = await spentRoundsHarness(SONAR_ISSUES);
+    Object.assign(thrown.harness.deps, {
+      ciFailureDetails: { readHeadCiFailureDetails: async () => { throw new Error('forge down'); } },
+    });
+    expect(await advance(thrown.harness)).toEqual({ outcome: 'parked', reason: 'ci-failed-no-rounds', qualifier: null });
+
+    const moved = await spentRoundsHarness({ ...SONAR_ISSUES, headSha: 'e'.repeat(40) });
+    expect(await advance(moved.harness)).toEqual({ outcome: 'parked', reason: 'ci-failed-no-rounds', qualifier: null });
+    expect(moved.harness.fixRequests).toHaveLength(0);
+  });
+
   it('the budget comes from the wiring: 0 turns the round off, 2 allows a second one', async () => {
     const off = await spentRoundsHarness(SONAR_ISSUES, { ciFixRounds: 0 });
     expect(await advance(off.harness)).toEqual({ outcome: 'parked', reason: 'ci-failed-no-rounds', qualifier: null });
