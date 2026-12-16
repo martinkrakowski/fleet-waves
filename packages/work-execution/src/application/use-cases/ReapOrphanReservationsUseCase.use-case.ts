@@ -267,7 +267,12 @@ const asEntry = (
 ): ReapOrphanReservationEntry => ({
   reservationId: classified.reservationId,
   attemptId: classified.attemptId,
-  reason: classified.reason === 'no-run-no-attempt' ? 'no-run-no-attempt' : 'terminal-run',
+  reason:
+    classified.reason === 'no-run-no-attempt'
+      ? 'no-run-no-attempt'
+      : classified.reason === 'parked-run'
+        ? 'parked-run'
+        : 'terminal-run',
   workOrderId: classified.workOrderId,
   hostName: classified.hostName,
   slotIndex: classified.slotIndex,
