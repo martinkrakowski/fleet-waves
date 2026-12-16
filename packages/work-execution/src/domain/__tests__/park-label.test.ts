@@ -96,5 +96,10 @@ describe('autoParkLabel', () => {
     expect(autoParkLabel({ reason: 'blocker-after-round-2', citationCleared: true })).toBe('false-positive');
     expect(autoParkLabel({ reason: 'blocker-after-round-2', citationCleared: false })).toBeNull();
     expect(autoParkLabel({ reason: 'stale-base', citationCleared: true })).toBe('stale-base');
+    // A citation-cleared review on the head says nothing about a park the review did not cause.
+    for (const reason of ['cost-ceiling', 'halted', 'ci-failed-no-rounds', 'owner-merge', 'review-seat-unavailable', 'gate-unrelated']) {
+      expect(autoParkLabel({ reason, citationCleared: true })).toBeNull();
+    }
+    expect(autoParkLabel({ reason: 'acceptance-rejected', citationCleared: true })).toBe('false-positive');
   });
 });

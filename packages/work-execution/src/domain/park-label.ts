@@ -96,6 +96,9 @@ export function citationClearedAtLatestReviewHead(
   return (last.reasonCode === 'review-passed' || last.reasonCode === 'review-failed') && last.detail !== REVIEW_CITATION_STANDS_DETAIL;
 }
 
+/** The park reasons a review verdict causes: only these can be a citation-cleared false positive. */
+const REVIEW_CAUSED_PARK_REASONS: readonly string[] = ['blocker-after-round-2', 'acceptance-rejected'];
+
 /** The label the code sets for a park, or null when none is known (the park stays `unlabelled`). */
 export function autoParkLabel(input: {
   readonly reason: string;
@@ -107,5 +110,5 @@ export function autoParkLabel(input: {
   if (input.reason === 'fix-no-progress') {
     return 'no-op';
   }
-  return input.citationCleared ? 'false-positive' : null;
+  return input.citationCleared && REVIEW_CAUSED_PARK_REASONS.includes(input.reason) ? 'false-positive' : null;
 }
