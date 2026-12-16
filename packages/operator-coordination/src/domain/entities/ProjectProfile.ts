@@ -9,7 +9,7 @@
  * rejected outright so installation configuration never accumulates secrets.
  */
 
-import { isValidHostName, readOwnStringDataProperties } from '@fleet/shared';
+import { isValidHostName, listOwnStringKeys, readOwnStringDataProperties } from '@fleet/shared';
 import type {
   ProjectCloneRecord,
   ProjectGeneratorStateRecord,
@@ -232,39 +232,42 @@ export class ProjectProfile {
       throw new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
     }
     const holder = clone as object;
-    // The clone's enumerable string keys are counted and checked before any
-    // descriptor or value is read. Object.keys may materialize every own key
-    // first, so the accepted cost is the clone's own-key count; no getter,
-    // setter or value read happens before the count and name checks pass.
-    // A symbol key is ignored, as before.
-    let cloneKeys: string[];
-    try {
-      cloneKeys = Object.keys(holder);
-    } catch {
+    // The clone's own string keys are listed without querying any descriptor,
+    // so a throwing descriptor trap on path, worktreeRoot or barePath cannot
+    // surface here. Only keys outside the allowed set are inspected, one at a
+    // time and before any allowed field is read: an enumerable one, or one
+    // whose descriptor cannot be read, is an unknown clone key. No getter,
+    // setter or value of an allowed field is read before that check passes,
+    // and a symbol key is ignored.
+    const ownKeys = listOwnStringKeys(holder);
+    if (ownKeys === null) {
       throw new Error(unknownCloneKeysMessage(key));
     }
-    if (cloneKeys.length > 3) {
-      throw new Error(unknownCloneKeysMessage(key));
-    }
-    for (const cloneKey of cloneKeys) {
-      if (!ALLOWED_CLONE_KEYS.has(cloneKey)) {
+    const allowedKeys: string[] = [];
+    for (const cloneKey of ownKeys) {
+      if (ALLOWED_CLONE_KEYS.has(cloneKey)) {
+        allowedKeys.push(cloneKey);
+        continue;
+      }
+      const unknownRead = readOwnStringDataProperties(holder, [cloneKey]);
+      if (!unknownRead.ok || unknownRead.properties[cloneKey]?.enumerable === true) {
         throw new Error(unknownCloneKeysMessage(key));
       }
     }
-    // Each clone field is read through its own data descriptor by the shared
-    // boundary helper, so a getter or setter never runs and a symbol key is
-    // never queried. A throwing descriptor trap or an accessor is reported
-    // with the error of that field (normalised-path for path and
-    // worktreeRoot, barePath for barePath), never as an unknown clone key.
+    // Each allowed clone field is read through its own data descriptor by the
+    // shared boundary helper, so a getter or setter never runs. A throwing
+    // descriptor trap or an accessor is reported with the error of that field
+    // (normalised-path for path and worktreeRoot, barePath for barePath),
+    // never as an unknown clone key. A non-enumerable field counts as absent.
     const pathsError = new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
     const bareError = new Error(barePathMessage(key));
-    const cloneRead = readOwnStringDataProperties(holder, cloneKeys);
+    const cloneRead = readOwnStringDataProperties(holder, allowedKeys);
     if (!cloneRead.ok) {
       throw cloneRead.failedKey === 'barePath' ? bareError : pathsError;
     }
     const dataValue = (name: string): { present: boolean; value: unknown } => {
       const property = cloneRead.properties[name];
-      if (property === undefined) {
+      if (property === undefined || !property.enumerable) {
         return { present: false, value: undefined };
       }
       return { present: true, value: property.value };

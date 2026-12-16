@@ -62,7 +62,7 @@ export type { SeatBilling } from './billing.js';
 
 export { isSafeSshHost } from './ssh-host.js';
 
-export { readPlainRecord, readOwnStringDataProperties } from './plain-record.js';
+export { readPlainRecord, readOwnStringDataProperties, listOwnStringKeys } from './plain-record.js';
 export type {
   OwnStringDataRead,
   PlainFieldSchema,

@@ -688,25 +688,22 @@ describe('ProjectProfile', () => {
     expect(() => ProjectProfile.fromRecord(cloneWith(throwingGet))).toThrow(
       /^ProjectProfile clone host1 barePath/,
     );
-    // A getOwnPropertyDescriptor trap that answers Object.keys' enumerability
-    // check and then throws on the descriptor read of one named field: the
-    // error of that field (normalised-path for path and worktreeRoot, barePath
-    // for barePath), never the unknown-key error and never the trap's text.
-    const descriptorTrapOn = (field: string): object => {
-      const seen = new Set<string | symbol>();
-      return new Proxy(
+    // A getOwnPropertyDescriptor trap that throws on the descriptor read of
+    // one named field, on its very first call: the error of that field
+    // (normalised-path for path and worktreeRoot, barePath for barePath),
+    // never the unknown-key error and never the trap's text.
+    const descriptorTrapOn = (field: string): object =>
+      new Proxy(
         { path: '/srv/clone', worktreeRoot: '/srv/wt', barePath: '/srv/relay.git' },
         {
           getOwnPropertyDescriptor(target, key): PropertyDescriptor | undefined {
-            if (key === field && seen.has(key)) {
+            if (key === field) {
               throw new Error('hostile descriptor');
             }
-            seen.add(key);
             return Reflect.getOwnPropertyDescriptor(target, key);
           },
         },
       );
-    };
     const pathsError = 'ProjectProfile clone host1 requires normalised absolute paths';
     expect(() => ProjectProfile.fromRecord(cloneWith(descriptorTrapOn('path')))).toThrow(pathsError);
     expect(() => ProjectProfile.fromRecord(cloneWith(descriptorTrapOn('worktreeRoot')))).toThrow(
@@ -715,14 +712,32 @@ describe('ProjectProfile', () => {
     expect(() => ProjectProfile.fromRecord(cloneWith(descriptorTrapOn('barePath')))).toThrow(
       barePathError,
     );
-    // A descriptor trap that throws from the first call is the key-enumeration
-    // failure, the unknown-key error.
+    // A descriptor trap that throws for every key is attributed to the first
+    // allowed field it hits, never to an unknown key.
     expect(() =>
       ProjectProfile.fromRecord(
         cloneWith(
           new Proxy(
             { path: '/srv/clone', worktreeRoot: '/srv/wt' },
             { getOwnPropertyDescriptor(): never { throw new Error('hostile descriptor'); } },
+          ),
+        ),
+      ),
+    ).toThrow(pathsError);
+    // A descriptor trap that throws on an unknown key is the unknown-key error.
+    expect(() =>
+      ProjectProfile.fromRecord(
+        cloneWith(
+          new Proxy(
+            { path: '/srv/clone', worktreeRoot: '/srv/wt', extra: 'nope' },
+            {
+              getOwnPropertyDescriptor(target, key): PropertyDescriptor | undefined {
+                if (key === 'extra') {
+                  throw new Error('hostile descriptor');
+                }
+                return Reflect.getOwnPropertyDescriptor(target, key);
+              },
+            },
           ),
         ),
       ),

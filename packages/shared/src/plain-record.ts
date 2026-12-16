@@ -44,6 +44,19 @@ export type OwnStringDataRead =
   | { readonly ok: false; readonly failedKey: string };
 
 /**
+ * Lists the own string keys of a holder, enumerable or not, without querying
+ * any property descriptor: only the key listing is read, so a descriptor trap
+ * is never invoked. Returns `null` when the listing itself throws.
+ */
+export function listOwnStringKeys(holder: object): readonly string[] | null {
+  try {
+    return Object.getOwnPropertyNames(holder);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Reads the own data descriptors of the given string keys only, one key at a
  * time. A symbol key is never queried, and no getter or setter ever runs: a
  * throwing descriptor trap or an accessor property fails with that key. A key
