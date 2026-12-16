@@ -279,6 +279,8 @@ describe('unit inventory and conflict graph', () => {
       ['briefFile empty', [unit('a', { briefFile: '' })]],
       ['ownedPaths entry number', [unit('a', { ownedPaths: [5] })]],
       ['ownedPaths entry empty', [unit('a', { ownedPaths: [''] })]],
+      ['ownedPaths entry with trailing space', [unit('a', { ownedPaths: ['packages/a/src/ '] })]],
+      ['ownedPaths entry with leading space', [unit('a', { ownedPaths: [' packages/a/src/'] })]],
       ['ownedPaths dot-dot segment', [unit('a', { ownedPaths: ['packages/../secrets/'] })]],
       ['ownedPaths dot segment', [unit('a', { ownedPaths: ['packages/./a/'] })]],
       ['ownedPaths bare dot-dot', [unit('a', { ownedPaths: ['..'] })]],
@@ -337,6 +339,24 @@ describe('unit inventory and conflict graph', () => {
     };
     expect(buildUnitInventory([unit('a')], throwing)).toEqual(INVALID);
     expect(buildConflictGraph([unit('a')], throwing)).toEqual(INVALID);
+
+    // An omitted detector cannot vouch that the input is not a Proxy, so the one-argument call refuses —
+    // including on a Proxy wrapping a valid-looking record — instead of walking it with a no-op detector.
+    const silentHandler: ProxyHandler<object> = {
+      get: () => {
+        trapCalls += 1;
+        return undefined;
+      },
+      ownKeys: () => {
+        trapCalls += 1;
+        return [];
+      },
+    };
+    expect(buildUnitInventory([unit('a')])).toEqual(INVALID);
+    expect(buildConflictGraph([unit('a')])).toEqual(INVALID);
+    expect(buildUnitInventory(new Proxy([unit('a')], silentHandler))).toEqual(INVALID);
+    expect(buildConflictGraph(new Proxy([unit('a')], silentHandler))).toEqual(INVALID);
+    expect(trapCalls).toBe(0);
 
     // The boundary values are accepted: exactly the maximum paths and dependencies.
     const atLimits = unit('a', {

@@ -88,8 +88,14 @@ function readStringList(value: unknown, cap: number, accept: (item: string) => b
   return Object.freeze(out);
 }
 
+/**
+ * Whether a raw owned-path entry is acceptable as stored. The raw string is what the inventory freezes and what
+ * every downstream comparison sees, so the entry itself must be free of surrounding whitespace: validating the
+ * trimmed form would accept `"packages/shared/src/x.ts "` and store a string that no longer matches the same
+ * file spelled without the space. The entry is also non-empty and has no `.` or `..` segment.
+ */
 function isOwnedPathEntry(path: string): boolean {
-  return path.trim().length > 0 && !hasDotSegment(path.trim());
+  return path.trim() === path && !hasDotSegment(path);
 }
 
 function readUnit(value: unknown): InventoryUnit | null {
@@ -151,18 +157,19 @@ export function compareUnitBytewise(left: string, right: string): number {
  * The inventory of `input`, sorted by `id` bytewise. Refuses with `{ ok: false, reason: 'invalid-input' }`:
  * a non-array, a hostile or oversized value (Proxy, accessor, hole, symbol or hidden key, over-bound size), a
  * unit that is not exactly the nine declared keys with the declared types, a duplicate or reserved `id`, an
- * unknown `status`, `tier` or `venue`, and an owned path that is empty or has a `.` or `..` segment.
+ * unknown `status`, `tier` or `venue`, and an owned path that is empty, has a `.` or `..` segment, or is
+ * padded by surrounding whitespace.
  *
  * `isProxy` is the detector (production: `types.isProxy` from `node:util`, injected because the domain may
- * not import it). Omitted, nothing is reported as a Proxy; a value that is present but not a function, or a
- * detector that throws, is a refusal. The zero-trap guarantee holds only with an accurate detector.
+ * not import it). A Proxy is invalid input, and the zero-trap guarantee holds only with an accurate detector:
+ * omitted, nothing could vouch that the input is not a Proxy, so the one-argument call refuses instead of
+ * walking it; a value that is present but not a function, or a detector that throws, is also a refusal.
  */
 export function buildUnitInventory(input: unknown, isProxy?: IsProxy): UnitInventoryResult {
-  if (isProxy !== undefined && typeof isProxy !== 'function') {
+  if (isProxy === undefined || typeof isProxy !== 'function') {
     return INVALID;
   }
-  const detector: IsProxy = isProxy ?? (() => false);
-  const snapshot = snapshotPlainData(input, detector, UNIT_INVENTORY_SNAPSHOT_LIMITS);
+  const snapshot = snapshotPlainData(input, isProxy, UNIT_INVENTORY_SNAPSHOT_LIMITS);
   if (!snapshot.ok || !Array.isArray(snapshot.value)) {
     return INVALID;
   }
