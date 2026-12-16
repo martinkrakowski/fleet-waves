@@ -18,7 +18,7 @@ import type {
   EvaluateGatePredicatesResult,
 } from '../../../application/ports/out/GatePredicatePort.out-port.js';
 import type { RunnerForAttemptHostSpec } from '../ConfirmRecordedHost.js';
-import { CI_PARITY_GATE_ARGV } from '../../../domain/ci-gate-parity.js';
+import { CI_PARITY_GATE_ARGV, isBaseScopedGateCommand } from '../../../domain/ci-gate-parity.js';
 
 const HEAD = 'a'.repeat(40);
 const BASE = 'b'.repeat(40);
@@ -177,9 +177,15 @@ describe('GatePredicateAdapter CI parity (GATE1)', () => {
       if (joined === 'yarn test:e2e') {
         return '/usr/bin/env CI=true FLEET_E2E_SSH=1 yarn test:e2e';
       }
+      // The base-scoped Sonar-parity scripts run over the lane's own changes since its base commit.
+      if (isBaseScopedGateCommand(argv)) {
+        return joined + ' --base ' + BASE;
+      }
       return joined;
     };
     expect(executor.started).toEqual(CI_PARITY_GATE_ARGV.map(withPrefix));
+    expect(executor.started).toContain('node scripts/check-duplication.mjs --base ' + BASE);
+    expect(executor.started).toContain('node scripts/check-matcherless-expect.mjs --base ' + BASE);
     expect(results.every((result) => result.verdict === 'pass')).toBe(true);
   });
 

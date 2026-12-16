@@ -153,6 +153,7 @@ export type ParsedLaneRunKey =
     }
   | { readonly kind: 'resume'; readonly runId: string; readonly parkOrdinal: number; readonly via: LaneRunKeyVia }
   | { readonly kind: 'request'; readonly requestId: string }
+  | { readonly kind: 'park-label'; readonly runId: string; readonly labelId: string }
   | {
       readonly kind: 'premerge';
       readonly runId: string;
@@ -357,6 +358,17 @@ export function laneRunResumeKey(runId: string, parkOrdinal: number, via: LaneRu
     return { ok: false, error: 'LaneRun key via must be web or cli' };
   }
   return { ok: true, key: runId + '/park/' + String(parkOrdinal) + '/resume@' + via };
+}
+
+/** CRI C8: a park label's key `<runId>/park-label/<ULID>`; one fresh ULID per label entry, so a re-label never collides. */
+export function laneRunParkLabelKey(runId: string, labelId: string): LaneRunKeyResult {
+  if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
+    return { ok: false, error: 'LaneRun key runId must be run- followed by a ULID' };
+  }
+  if (typeof labelId !== 'string' || !REQUEST_ID_PATTERN.test(labelId)) {
+    return { ok: false, error: 'LaneRun key park label id must be a ULID' };
+  }
+  return { ok: true, key: runId + '/park-label/' + labelId };
 }
 
 export function requestKey(requestId: string): LaneRunKeyResult {
@@ -865,6 +877,10 @@ export function parseLaneRunKey(key: unknown): ParsedLaneRunKey | null {
     const mergeEnqueue = parseMergeEnqueueKeySegments(segments, key);
     if (mergeEnqueue !== null) {
       return mergeEnqueue;
+    }
+    if (segments[1] === 'park-label') {
+      const built = laneRunParkLabelKey(segments[0]!, segments[2]!);
+      return built.ok && built.key === key ? { kind: 'park-label', runId: segments[0]!, labelId: segments[2]! } : null;
     }
     return parseReaperKeySegments(segments, key);
   }

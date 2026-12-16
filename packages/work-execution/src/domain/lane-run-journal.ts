@@ -448,7 +448,8 @@ function entryRunIdError(
       parsedKey.kind === 'stop' ||
       parsedKey.kind === 'resume' ||
       parsedKey.kind === 'premerge' ||
-      parsedKey.kind === 'merge-enqueue'
+      parsedKey.kind === 'merge-enqueue' ||
+      parsedKey.kind === 'park-label'
     ) {
       if (runId !== parsedKey.runId) {
         return 'LaneRunJournal runId does not match its key';
@@ -691,6 +692,8 @@ export const LANE_RUN_JOURNAL_REFUSALS = [
   'stop-already-forced', 'duplicate-key', 'result-without-intent', 'result-after-final',
   // FT2: a fenced append whose token is stale, malformed or unverifiable.
   'stale-fence',
+  // CRI C8: an append whose caller-supplied precondition did not hold on the journal under the guard.
+  'precondition-failed',
 ] as const;
 export type LaneRunJournalRefusal = (typeof LANE_RUN_JOURNAL_REFUSALS)[number];
 

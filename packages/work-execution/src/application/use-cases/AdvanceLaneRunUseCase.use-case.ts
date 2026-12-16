@@ -68,6 +68,7 @@ import type { PrepareFixAttemptPort } from '../ports/in/PrepareFixAttemptPort.in
 import type { PrepareBriefPackagePort } from '../ports/in/PrepareBriefPackagePort.in-port.js';
 import type { ReviewAssessmentPort } from '../ports/out/ReviewAssessmentPort.out-port.js';
 import type { AcceptanceAssessmentPort } from '../ports/out/AcceptanceAssessmentPort.out-port.js';
+import type { CiFailureDetailsPort } from '../ports/out/CiFailureDetailsPort.out-port.js';
 import type { CiStatePort } from '../ports/out/CiStatePort.out-port.js';
 import type { ForgeReadPort } from '../ports/out/ForgeReadPort.out-port.js';
 import type { ForgeAncestryPort } from '../ports/out/ForgeAncestryPort.out-port.js';
@@ -163,7 +164,7 @@ export interface AdvanceLaneRunDependencies {
        */
       readonly appendJournalEntry?: ExecutionJournalPort['appendJournalEntry'];
     };
-  readonly artifactPort: Pick<AttemptArtifactPort, 'readBriefManifest' | 'verifyArtifactManifest' | 'readBriefFile' | 'readChangedPaths' | 'readTrackedPaths'>;
+  readonly artifactPort: Pick<AttemptArtifactPort, 'readBriefManifest' | 'verifyArtifactManifest' | 'readBriefFile' | 'readChangedPaths' | 'readTrackedPaths' | 'readFileLineCount'>;
   /**
    * Digest used to verify a prior attempt's frozen brief prose against its
    * manifest when filling a fix handover (KF-21b); default
@@ -317,6 +318,13 @@ export interface AdvanceLaneRunDependencies {
   readonly escalationSeat?: string | null;
   /** R7b: the review model the escalation seat must differ from; absent → no comparison. */
   readonly reviewerModel?: string | null;
+  /**
+   * CB41: why a failed CI failed (quality-only or not) and the quality issues, read from the forge. Absent
+   * → a CI failure after the review rounds are spent parks `ci-failed-no-rounds` as before.
+   */
+  readonly ciFailureDetails?: CiFailureDetailsPort;
+  /** CB41: the CI-fix round budget (`policy.conductor.ciFixRounds`); absent → 1, 0 turns the round off. */
+  readonly ciFixRounds?: number;
 }
 
 /** The request shape the pure readers take for granted; anything else is a usage error. */

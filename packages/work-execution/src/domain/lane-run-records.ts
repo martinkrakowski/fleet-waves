@@ -27,6 +27,9 @@ export type LaneRunTier = (typeof LANE_RUN_TIERS)[number];
 
 /** Round 0 is the first pass; rounds 1 and 2 are the two fix rounds (plan §3.2 "Rounds"). */
 export const LANE_RUN_MAX_ROUND = 2;
+
+/** CB41: the default CI-fix round budget when `policy.conductor.ciFixRounds` is absent. */
+export const DEFAULT_CI_FIX_ROUNDS = 1;
 export const LANE_RUN_MAX_ATTEMPTS = 32;
 
 /** `run-` followed by a ULID: no `/` or `@`, so it can never break a key. */

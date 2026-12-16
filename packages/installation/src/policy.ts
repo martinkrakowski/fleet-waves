@@ -1147,6 +1147,10 @@ export const CONDUCTOR_MINUTE_BOUNDS = Object.freeze({
   approvedTtlMinutes: Object.freeze({ min: 5, max: 10080 }),
 });
 
+/** CB41: inclusive bounds and default of `policy.conductor.ciFixRounds`. */
+export const CONDUCTOR_CI_FIX_ROUNDS_BOUNDS = Object.freeze({ min: 0, max: 2 });
+export const DEFAULT_CONDUCTOR_CI_FIX_ROUNDS = 1;
+
 /** C2: default minutes an approved work order may wait without a run. */
 export const DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES = 120;
 
@@ -1483,6 +1487,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     phantomRunGraceMinutes: 15,
     reviewSeatUnavailableWindowMinutes: 120,
     premergeMode: 'human-gate',
+    ciFixRounds: DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     reaper: freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
   });
@@ -1538,6 +1543,13 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   }
   const premergeMode = readResolvedConductorPremergeMode(block);
   if (premergeMode === undefined) {
+    return freshDefaultConductorPolicy();
+  }
+  const ciFixRounds = readBoundedInteger(
+    readOwnDataProperty(block, 'ciFixRounds'),
+    CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
+  );
+  if (Object.hasOwn(block, 'ciFixRounds') && ciFixRounds === undefined) {
     return freshDefaultConductorPolicy();
   }
   let approvedTtlMinutes: number | undefined;
@@ -1630,6 +1642,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     phantomRunGraceMinutes: phantomRunGraceMinutes ?? 15,
     reviewSeatUnavailableWindowMinutes: reviewSeatUnavailableWindowMinutes ?? 120,
     premergeMode,
+    ciFixRounds: ciFixRounds ?? DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     reaper: reaper ?? freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: approvedTtlMinutes ?? DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
   });
