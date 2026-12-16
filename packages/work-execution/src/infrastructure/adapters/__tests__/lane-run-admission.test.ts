@@ -15,6 +15,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { AttemptRecord, CapacityReservationRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { laneRunConductEntry } from '../../../domain/lane-run-step-facts.js';
+import { laneRunJournalState } from '../../../domain/lane-run-journal.js';
 import { laneRunPackageKeys, laneRunOwnedPathsOverlap, laneRunPackagesOverlap } from '../../../domain/lane-run-packages.js';
 import type { ReserveExecutionCapacityCandidateHost, ReserveExecutionCapacityPort, ReserveExecutionCapacityRequest, ReserveExecutionCapacityResult } from '../../../application/ports/in/ReserveExecutionCapacityPort.in-port.js';
 import type { ForgeReadPort, ReadPullRequestResult } from '../../../application/ports/out/ForgeReadPort.out-port.js';
@@ -24,6 +25,13 @@ import { createAdmissionSerializer, type AdmissionSerializer } from '../admissio
 import { ExecutionJournalAdapter } from '../ExecutionJournalAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../LaneRunJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../LaneRunRepositoryAdapter.adapter.js';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import type { AdvanceLaneRunDependencies } from '../../../application/use-cases/AdvanceLaneRunUseCase.use-case.js';
+import { ReapOrphanReservationsUseCase } from '../../../application/use-cases/ReapOrphanReservationsUseCase.use-case.js';
+import { ResumeLaneRunUseCase } from '../../../application/use-cases/ResumeLaneRunUseCase.use-case.js';
+import { performPark } from '../../../application/use-cases/advance-lane-run/step-context.js';
 
 const NOW = '2026-10-27T10:00:00.000Z';
 const COMMIT = 'a'.repeat(40);
@@ -171,12 +179,15 @@ interface AdmissionHarnessOptions {
   readonly noProfileRead?: boolean;
   /** B3: serialize the check, reserve and re-check sequence of each admission. */
   readonly admissionSerializer?: AdmissionSerializer;
+  /** CB39: persist the run record, run journal and execution journal here, so a second harness over it is a restart. */
+  readonly stateDir?: string;
 }
 
 function makeHarness(options: AdmissionHarnessOptions = {}) {
-  const runRepo = new LaneRunRepositoryAdapter();
-  const runJournal = new LaneRunJournalAdapter();
-  const executionJournal = new ExecutionJournalAdapter();
+  const stateOption = options.stateDir === undefined ? {} : { stateDir: options.stateDir };
+  const runRepo = new LaneRunRepositoryAdapter(stateOption);
+  const runJournal = new LaneRunJournalAdapter({ ...stateOption, verifyFence: async () => null });
+  const executionJournal = new ExecutionJournalAdapter(stateOption);
   const workOrders = new Map<string, WorkOrderRecord>([
     ['wo-example-1', workOrderFixture()],
   ]);
@@ -273,6 +284,7 @@ function makeHarness(options: AdmissionHarnessOptions = {}) {
     executionJournal,
     workOrders,
     attempts,
+    attemptRepo,
     reserveCalls,
     setReserveAnswer: (answer: typeof reserveAnswer) => {
       reserveAnswer = answer;
@@ -1124,6 +1136,230 @@ describe('LaneRunAdmissionAdapter admit (a later attempt of a run)', () => {
   });
 });
 
+describe('LaneRunAdmissionAdapter parked run without a lane slot (CB39)', () => {
+  const HOLDER = 'driver-example-1';
+  const LEASE_UNTIL = '2026-10-27T10:10:00.000Z';
+  const PARKED_WO = 'wo-example-2';
+  type Harness = ReturnType<typeof makeHarness>;
+  /** A start of another run: its attempt is not one the parked run lists. */
+  const otherStart = () => firstReservationRequest({ attemptId: 'attempt-example-9' });
+  let counter = 20;
+  const ulid = (): string => '01JB00000000000000000000' + String(counter++).padStart(2, '0');
+
+  /** The parked run's work order owns a tree; the start under test owns a subtree of it. */
+  function seedOrders(harness: Harness, parkedPaths = ['packages/work-execution/src']): void {
+    harness.workOrders.set(PARKED_WO, workOrderFixture({ id: PARKED_WO, ownedPaths: parkedPaths }));
+    harness.workOrders.set(
+      'wo-example-1',
+      workOrderFixture({ id: 'wo-example-1', ownedPaths: ['packages/work-execution/src/adapters'] }),
+    );
+    harness.attempts.set('attempt-example-1', attemptFixture('attempt-example-1', { state: 'collected', workOrderId: PARKED_WO }));
+  }
+
+  /** A run holding a lease, its first attempt collected and still holding its slot. */
+  async function startRun(harness: Harness): Promise<LaneRunRecord> {
+    const base = runRecord(RUN_A_ID, ['attempt-example-1', 'attempt-example-2'], PARKED_WO);
+    await harness.createRun(base);
+    expect(
+      await harness.runRepo.acquireLease(RUN_A_ID, { holderId: HOLDER, observedFence: 0, leaseUntilIso: LEASE_UNTIL, nowIso: NOW }),
+    ).toMatchObject({ outcome: 'saved' });
+    const leased: LaneRunRecord = { ...base, revision: 2, lease: { holderId: HOLDER, fence: 1, leaseUntilIso: LEASE_UNTIL } };
+    expect(await harness.runRepo.save(leased, { holderId: HOLDER, fence: 1, nowIso: NOW })).toMatchObject({ outcome: 'saved' });
+    await harness.holdReservation('attempt-example-1');
+    return leased;
+  }
+
+  /** The real park: the record and the journal both say parked. */
+  async function park(harness: Harness, record: LaneRunRecord): Promise<void> {
+    const deps = {
+      runRepo: harness.runRepo,
+      runJournal: harness.runJournal,
+      attemptRepo: {
+        findAttemptById: harness.attemptRepo.findAttemptById,
+        saveAttempt: async () => {},
+        listAttemptsByWorkOrder: async () => [],
+        listAllAttempts: async () => [],
+      },
+      executionJournal: {
+        listActiveReservations: () => harness.executionJournal.listActiveReservations(),
+        listJournalEntriesForAttempt: async () => [],
+      },
+      artifactPort: {
+        readBriefManifest: async () => null,
+        verifyArtifactManifest: async () => ({ outcome: 'missing' }),
+      },
+      reconcileAttempt: { reconcileAttempt: async () => ({ outcome: 'not-found', attemptId: '' }) },
+      admission: { admit: async () => ({ outcome: 'admitted' }) },
+      newUlid: ulid,
+    } as unknown as AdvanceLaneRunDependencies;
+    const parked = await performPark({ deps }, record, 'halted', null, 'gating', {
+      runId: RUN_A_ID,
+      lease: { holderId: HOLDER, fence: 1 },
+      halted: false,
+      nowIso: NOW,
+    });
+    expect(parked).toEqual({ outcome: 'parked', reason: 'halted', qualifier: null });
+  }
+
+  async function reap(harness: Harness) {
+    const result = await new ReapOrphanReservationsUseCase({
+      executionJournal: harness.executionJournal,
+      runRepo: harness.runRepo,
+      runJournal: harness.runJournal,
+      attemptRepo: harness.attemptRepo,
+      newUlid: ulid,
+    }).reapOrphanReservations({ dryRun: false, nowIso: NOW });
+    expect(result.outcome).toBe('reaped');
+    return result as Extract<typeof result, { outcome: 'reaped' }>;
+  }
+
+  function resumeCase(harness: Harness) {
+    const useCase = new ResumeLaneRunUseCase({ runRepo: harness.runRepo, runJournal: harness.runJournal, newUlid: ulid });
+    return {
+      request: () => useCase.requestResume({ runId: RUN_A_ID, via: 'cli', entryId: ulid(), nowIso: NOW }),
+      apply: (lease: { holderId: string; fence: number } = { holderId: HOLDER, fence: 1 }) =>
+        useCase.applyPendingResume({ runId: RUN_A_ID, lease, nowIso: NOW }),
+    };
+  }
+
+  async function parkedAndReaped(harness: Harness): Promise<void> {
+    seedOrders(harness);
+    const record = await startRun(harness);
+    await park(harness, record);
+    // The park alone leaves the slot held; the reaper's next pass frees it.
+    expect(await heldFor(harness.executionJournal, 'attempt-example-1')).toBe(true);
+    const reaped = await reap(harness);
+    expect(reaped.released.map((entry) => entry.reason)).toEqual(['parked-run']);
+    expect(await heldFor(harness.executionJournal, 'attempt-example-1')).toBe(false);
+  }
+
+  it('a real park frees the slot, and the parked run still holds its owned paths against another start', async () => {
+    const harness = makeHarness({ maxActiveRuns: 4 });
+    await parkedAndReaped(harness);
+    expect((await harness.runRepo.get(RUN_A_ID))?.parked).not.toBeNull();
+
+    const result = await harness.adapter.reserveFirst(otherStart());
+
+    expect(result).toMatchObject({ outcome: 'no-capacity', blockedBy: { runIds: [RUN_A_ID] } });
+    expect(harness.reserveCalls).toHaveLength(0);
+  });
+
+  it('a parked run with no slot counts against no cap: a disjoint start is admitted at maxActiveRuns 1', async () => {
+    const harness = makeHarness({ maxActiveRuns: 1 });
+    await parkedAndReaped(harness);
+    harness.workOrders.set('wo-example-1', workOrderFixture({ id: 'wo-example-1', ownedPaths: ['packages/other/src'] }));
+
+    expect(await harness.adapter.reserveFirst(otherStart())).toMatchObject({ outcome: 'reserved' });
+  });
+
+  it('a possibly live attempt keeps the slot through a park', async () => {
+    const harness = makeHarness({ maxActiveRuns: 4 });
+    seedOrders(harness);
+    harness.attempts.set('attempt-example-1', attemptFixture('attempt-example-1', { state: 'running', workOrderId: PARKED_WO }));
+    await park(harness, await startRun(harness));
+
+    const reaped = await reap(harness);
+
+    expect(reaped.released).toHaveLength(0);
+    expect(await heldFor(harness.executionJournal, 'attempt-example-1')).toBe(true);
+  });
+
+  it('a resume through the real resume path re-reserves under the normal rules', async () => {
+    const harness = makeHarness({ maxActiveRuns: 1 });
+    await parkedAndReaped(harness);
+    const resume = resumeCase(harness);
+
+    expect(await resume.request()).toMatchObject({ outcome: 'resume-recorded', to: 'gating' });
+    expect(await resume.apply()).toMatchObject({ outcome: 'resumed', to: 'gating' });
+    expect((await harness.runRepo.get(RUN_A_ID))?.parked).toBeNull();
+
+    expect(await harness.adapter.admit(admitRequest({ workOrderId: PARKED_WO }))).toEqual({ outcome: 'admitted' });
+    expect(harness.reserveCalls).toHaveLength(1);
+    expect(await heldFor(harness.executionJournal, 'attempt-example-2')).toBe(true);
+  });
+
+  it('a resumed run waits while no capacity is free, then is admitted', async () => {
+    const harness = makeHarness({ maxActiveRuns: 1 });
+    await parkedAndReaped(harness);
+    const resume = resumeCase(harness);
+    await resume.request();
+    expect(await resume.apply()).toMatchObject({ outcome: 'resumed' });
+    harness.workOrders.set('wo-example-3', workOrderFixture({ id: 'wo-example-3', ownedPaths: ['packages/other/src'] }));
+    await harness.createRun(runRecord(RUN_B_ID, ['attempt-example-3'], 'wo-example-3'));
+    await harness.holdReservation('attempt-example-3', { slotIndex: 1 });
+
+    expect(await harness.adapter.admit(admitRequest({ workOrderId: PARKED_WO }))).toMatchObject({ outcome: 'no-capacity' });
+    expect(harness.reserveCalls).toHaveLength(0);
+    expect(await heldFor(harness.executionJournal, 'attempt-example-2')).toBe(false);
+
+    await harness.stopRun(RUN_B_ID);
+    expect(await harness.adapter.admit(admitRequest({ workOrderId: PARKED_WO }))).toEqual({ outcome: 'admitted' });
+  });
+
+  it('a resume that crashes after its journal step but before unparking keeps the hold until it finishes', async () => {
+    const harness = makeHarness({ maxActiveRuns: 4 });
+    await parkedAndReaped(harness);
+    const resume = resumeCase(harness);
+    await resume.request();
+    // A stale lease: the conduct entry lands, the record save is refused, the record stays parked.
+    expect(await resume.apply({ holderId: 'driver-example-2', fence: 99 })).toMatchObject({ outcome: 'refused', reason: 'save-refused' });
+    expect((await harness.runRepo.get(RUN_A_ID))?.parked).not.toBeNull();
+    expect(laneRunJournalState(await harness.runJournal.listForRun(RUN_A_ID), RUN_A_ID)).toBe('gating');
+
+    expect(await harness.adapter.reserveFirst(otherStart())).toMatchObject({
+      outcome: 'no-capacity',
+      blockedBy: { runIds: [RUN_A_ID] },
+    });
+
+    expect(await resume.apply()).toMatchObject({ outcome: 'resumed' });
+    expect(await harness.adapter.admit(admitRequest({ workOrderId: PARKED_WO }))).toEqual({ outcome: 'admitted' });
+  });
+
+  it('a record park of a terminal run holds nothing', async () => {
+    const harness = makeHarness({ maxActiveRuns: 4 });
+    seedOrders(harness);
+    await harness.createRun(runRecord(RUN_A_ID, ['attempt-example-2'], PARKED_WO, { parked: {
+      reason: 'ambiguous', qualifier: 'dispatch', parkedFrom: 'dispatching', questionId: null, class: 'other',
+    }, parkCount: 1 }));
+    await harness.stopRun(RUN_A_ID);
+
+    expect(await harness.adapter.reserveFirst(otherStart())).toMatchObject({ outcome: 'reserved' });
+  });
+
+  it('a restart between the park and the release, and another after it, are safe', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cb39-'));
+    try {
+      const first = makeHarness({ maxActiveRuns: 4, stateDir: dir });
+      seedOrders(first);
+      await park(first, await startRun(first));
+
+      // Restart 1: a new process over the same state directory frees the slot once.
+      const second = makeHarness({ maxActiveRuns: 4, stateDir: dir });
+      seedOrders(second);
+      expect(await heldFor(second.executionJournal, 'attempt-example-1')).toBe(true);
+      expect((await reap(second)).released.map((entry) => entry.reason)).toEqual(['parked-run']);
+
+      // Restart 2: nothing is left to release, the hold is intact, and the resume is admitted.
+      const third = makeHarness({ maxActiveRuns: 4, stateDir: dir });
+      seedOrders(third);
+      const again = await reap(third);
+      expect(again.released).toHaveLength(0);
+      expect(again.orphans).toHaveLength(0);
+      expect(await heldFor(third.executionJournal, 'attempt-example-1')).toBe(false);
+      expect(await third.adapter.reserveFirst(otherStart())).toMatchObject({
+        outcome: 'no-capacity',
+        blockedBy: { runIds: [RUN_A_ID] },
+      });
+      const resume = resumeCase(third);
+      await resume.request();
+      expect(await resume.apply()).toMatchObject({ outcome: 'resumed' });
+      expect(await third.adapter.admit(admitRequest({ workOrderId: PARKED_WO }))).toEqual({ outcome: 'admitted' });
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('LaneRunAdmissionAdapter project host rule (CB2b)', () => {
   const OTHER_HOST = { ...CANDIDATE_HOSTS[0], name: 'lane-other' };
   const OTHER_SCOPE = { projectId: 'project-example-1', platform: false, cloneHosts: ['lane-example', 'lane-other'] };
@@ -1171,6 +1407,20 @@ describe('LaneRunAdmissionAdapter project host rule (CB2b)', () => {
     expect(harness.adapter.hostServesProject('lane-other', OTHER_SCOPE)).toEqual({ serves: true });
     expect(harness.adapter.hostServesProject('lane-example', OTHER_SCOPE)).toMatchObject({ serves: false });
     expect(harness.adapter.hostServesProject('gone', PLATFORM_SCOPE)).toMatchObject({ serves: false });
+  });
+
+  it.each(['draining', 'absent'] as const)('test CB33-1 (%s): a listed host marked %s does not serve a held reservation', (availability) => {
+    const harness = makeHarness({ candidateHosts: [{ ...CANDIDATE_HOSTS[0], availability }] });
+    expect(harness.adapter.hostServesProject(HOST_NAME, OTHER_SCOPE)).toMatchObject({ serves: false });
+  });
+
+  it('test CB33-2: a held slot at or past the host lane budget does not serve; one inside it does', () => {
+    const harness = makeHarness({ candidateHosts: [{ ...CANDIDATE_HOSTS[0], maxLanes: 2 }] });
+    expect(harness.adapter.hostServesProject(HOST_NAME, OTHER_SCOPE, 1)).toEqual({ serves: true });
+    expect(harness.adapter.hostServesProject(HOST_NAME, OTHER_SCOPE, 2)).toMatchObject({ serves: false });
+    expect(harness.adapter.hostServesProject(HOST_NAME, OTHER_SCOPE)).toEqual({ serves: true });
+    const reduced = makeHarness({ candidateHosts: [{ ...CANDIDATE_HOSTS[0], maxLanes: 1 }] });
+    expect(reduced.adapter.hostServesProject(HOST_NAME, OTHER_SCOPE, 1)).toMatchObject({ serves: false });
   });
 
   it('test CB2b-6: admit refuses a run pinned to a host that does not serve a non-platform project', async () => {
