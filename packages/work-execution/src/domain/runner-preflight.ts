@@ -1,7 +1,8 @@
 /**
  * C4/C5: the pure health rules of one (host, runner kind) pair. A pair whose zero-slot preflight fails is
- * quarantined (no new admissions to that pair only). Each change of status is one transition, which the
- * caller notifies once; a pair already quarantined that fails again raises no second notice.
+ * quarantined (no new admissions to that pair only); a quarantined pair that passes the preflight on
+ * `READMIT_AFTER_PASSES` consecutive passes is re-admitted. A failure resets the count, so a flapping
+ * pair needs two passes in a row. Each change of status is one transition, which the caller notifies once.
  */
 import type { RunnerKind } from './execution-records.js';
 
@@ -16,6 +17,9 @@ export type PreflightCheck = 'endpoint' | 'cli' | 'reserve' | 'timeout';
 
 export type PreflightVerdict = { readonly ok: true } | { readonly ok: false; readonly check: PreflightCheck };
 
+/** A pair is re-admitted after this many consecutive passing preflights. */
+export const READMIT_AFTER_PASSES = 2;
+
 /** The cap on one pair's preflight probe. */
 export const PREFLIGHT_PROBE_TIMEOUT_MS = 5_000;
 
@@ -25,11 +29,14 @@ export type PairHealth =
       readonly status: 'quarantined';
       readonly check: PreflightCheck;
       readonly sinceIso: string;
+      /** Consecutive passing preflights since the last failure. */
+      readonly consecutivePasses: number;
     };
 
 export type PairTransition =
   | { readonly kind: 'none' }
-  | { readonly kind: 'quarantined'; readonly check: PreflightCheck };
+  | { readonly kind: 'quarantined'; readonly check: PreflightCheck }
+  | { readonly kind: 'readmitted'; readonly quarantinedSinceIso: string };
 
 export const ADMITTED: PairHealth = { status: 'admitted' };
 
@@ -48,10 +55,17 @@ export function nextPairHealth(
       return { health: ADMITTED, transition: { kind: 'none' } };
     }
     return {
-      health: { status: 'quarantined', check: verdict.check, sinceIso: nowIso },
+      health: { status: 'quarantined', check: verdict.check, sinceIso: nowIso, consecutivePasses: 0 },
       transition: { kind: 'quarantined', check: verdict.check },
     };
   }
-  // Already quarantined: a repeat failure changes nothing and raises no second notice.
-  return { health: verdict.ok ? previous : { ...previous, check: verdict.check }, transition: { kind: 'none' } };
+  if (!verdict.ok) {
+    // Still quarantined: the pass count restarts, and no second notice is due.
+    return { health: { ...previous, check: verdict.check, consecutivePasses: 0 }, transition: { kind: 'none' } };
+  }
+  const passes = previous.consecutivePasses + 1;
+  if (passes >= READMIT_AFTER_PASSES) {
+    return { health: ADMITTED, transition: { kind: 'readmitted', quarantinedSinceIso: previous.sinceIso } };
+  }
+  return { health: { ...previous, consecutivePasses: passes }, transition: { kind: 'none' } };
 }
