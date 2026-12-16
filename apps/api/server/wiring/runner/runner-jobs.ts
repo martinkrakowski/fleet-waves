@@ -5,7 +5,7 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 
-import { decodeLaneDispatchArgs, decodeLaneDispatchResult, type JsonObject, type LaneDispatchArgs } from "@fleet/hostd-protocol";
+import { decodeLaneDispatchArgs, decodeLaneDispatchResult, HOSTD_ERROR_CODES, type JsonObject, type LaneDispatchArgs } from "@fleet/hostd-protocol";
 
 import { getLeaseStore, type LeaseSpec, type LeaseStore, type OutcomeRead, type RunnerTarget } from "./runner-leases.js";
 
@@ -13,7 +13,23 @@ const JOB_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const MAX_REGISTRY_ID_LENGTH = 128;
 const MAX_REGISTRY_FILE_BYTES = 65536;
 const MAX_REGISTRY_LINES = 256;
-const END_CODE_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
+/**
+ * The closed set of failure codes the hostd job loop can end a job with and so can write into a
+ * captured outcome's `{ ok: false, code }` payload: the protocol's error codes plus the job loop's
+ * own end codes (`JobEndCode` in apps/hostd/src/job-loop.ts, minus the success code `ok`). A code
+ * outside this set is a malformed outcome: the status handler refuses it instead of reporting the
+ * job complete.
+ */
+const FAILURE_CODES: ReadonlySet<string> = new Set([
+  ...HOSTD_ERROR_CODES,
+  "cancelled",
+  "lease-stale",
+  "lease-lost",
+  "refused-verb",
+  "audit-failed",
+  "transport-failed",
+]);
+
 const REPOSITORY_NAME_PATTERN = /^[\x21-\x7e]+$/;
 /** The owner-placed registry file inside the state directory: one `<repository> <runnerId> <hostScope>` per line. */
 export const RUNNER_REGISTRY_FILE_NAME = "runner-registry";
@@ -248,7 +264,7 @@ export function handleSubmitRunnerJob(rawBody: unknown, deps: RunnerJobDeps = {}
 
 type ReadState = { readonly state: "pending" | "too-large" | "absent" } | { readonly state: "complete"; readonly outcome: JsonObject };
 
-/** The captured payload is `{ ok: true, result }` with a lane-dispatch result, or `{ ok: false, code }`; nothing else. */
+/** The captured payload is `{ ok: true, result }` with a lane-dispatch result, or `{ ok: false, code }` with a code from the job loop's closed set; nothing else. */
 function isOutcomePayload(parsed: unknown): boolean {
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     return false;
@@ -258,7 +274,7 @@ function isOutcomePayload(parsed: unknown): boolean {
   if (ok === true) {
     return keys === "ok,result" && decodeLaneDispatchResult(result).ok;
   }
-  return ok === false && keys === "code,ok" && typeof code === "string" && END_CODE_PATTERN.test(code);
+  return ok === false && keys === "code,ok" && typeof code === "string" && FAILURE_CODES.has(code);
 }
 
 /** A malformed or unreadable result is null, never a state. */

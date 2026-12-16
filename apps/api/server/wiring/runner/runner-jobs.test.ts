@@ -258,10 +258,25 @@ describe("runner jobs: status", () => {
   });
 
   it("reports a failed job's outcome code and a refused dispatch result", () => {
-    for (const payload of [
-      { ok: false, code: "timeout" },
-      { ok: true, result: { outcome: "refused", sessionId: null, reason: "not allowed" } },
-    ]) {
+    // Every failure code the hostd job loop can end a job with (`JobEndCode` minus the success code `ok`).
+    const failureCodes = [
+      "unknown-verb",
+      "unsupported-version",
+      "invalid-args",
+      "path-refused",
+      "not-registered",
+      "stale-epoch",
+      "busy",
+      "internal",
+      "cancelled",
+      "lease-stale",
+      "lease-lost",
+      "refused-verb",
+      "audit-failed",
+      "transport-failed",
+    ] as const;
+    for (const code of [...failureCodes, { ok: true, result: { outcome: "refused", sessionId: null, reason: "not allowed" } }]) {
+      const payload = typeof code === "string" ? { ok: false, code } : code;
       const read = () => ({ state: "complete", bytes: Buffer.from(JSON.stringify(payload)) });
       const result = handleGetRunnerJobStatus("job-1", deps({ readOutcome: read as never }));
       expect(result.status).toBe(200);
@@ -319,7 +334,10 @@ describe("runner jobs: status", () => {
       () => complete(Buffer.from('{"ok":false}')),
       () => complete(Buffer.from('{"ok":false,"code":7}')),
       () => complete(Buffer.from('{"ok":false,"code":"has space"}')),
-      () => complete(Buffer.from('{"ok":false,"code":"timeout","extra":1}')),
+      () => complete(Buffer.from('{"ok":false,"code":"made-up"}')),
+      () => complete(Buffer.from('{"ok":false,"code":"MADE-UP"}')),
+      () => complete(Buffer.from('{"ok":false,"code":"timeout"}')),
+      () => complete(Buffer.from('{"ok":false,"code":"busy","extra":1}')),
     ];
     for (const reader of readers) {
       const result = handleGetRunnerJobStatus("job-1", deps({ readOutcome: reader as never }));
