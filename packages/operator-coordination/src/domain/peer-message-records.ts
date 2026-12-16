@@ -1,32 +1,42 @@
 /**
- * Peer message record domain rules are pure: closed fields, a depth cap,
- * role-or-session routing, a canonical idempotency digest, and a refusal when
- * `summary` matches a `LANE_DIFF_SECRET_PATTERNS` rule. The module grants
- * nothing: it does not park, halt, merge, dispatch, or clear an attention item.
- * Storage, session `role` and `topics`, ports, and routes are later units.
+ * PB1: Peer message record, validators, depth cap, routing, and idempotency
+ * digest.
  *
- * Cost bounds: one `snapshotPlainData` call per parse, capped at 32 nodes, 16
- * keys, depth 3, and 4096 characters; array length is refused by the kernel
- * before an index read; the byte walk and the seventeen pattern tests run only
- * on a string of at most 4096 code units; digest, route, idempotency, and raise
- * copy only that already-capped value. No function iterates a caller-supplied
- * length.
+ * One peer message in `@fleet/operator-coordination`: closed fields, a depth
+ * cap, role-or-session routing, a canonical idempotency digest, and a refusal
+ * when `summary` matches a `LANE_DIFF_SECRET_PATTERNS` rule. This module
+ * grants nothing: it does not park, halt, merge, dispatch, or clear an
+ * attention item. Storage, session `role` and `topics`, ports, and routes are
+ * later units.
  *
- * Hostile-input rule: nothing here throws and no getter ever runs — every
- * value is read through its own property descriptor, accessors are refused
- * (the `get`/`set` is never invoked), and every reflective read is wrapped so
- * a trap that throws is a typed refusal.
+ * Cost bound: every caller-supplied value is decoded with ONE
+ * `snapshotPlainData` call capped at 32 nodes, 16 keys, depth 3, and 4096
+ * characters — an array length is refused by the kernel before any index is
+ * read, so no function here ever iterates a caller-supplied length. The UTF-8
+ * byte walk and the seventeen `LANE_DIFF_SECRET_PATTERNS` probes run only on a
+ * string the snapshot already capped at 4096 code units, and the walk stops as
+ * soon as the running total passes 4096 bytes. The digest, idempotency,
+ * routing, and raise operations copy only that already-capped, already-frozen
+ * value: O(1) bounded work per call, no reflection on the original input.
+ *
+ * Hostile-input rule: nothing here throws and no getter or Proxy trap ever
+ * runs — the snapshot kernel refuses accessors, proxies, sparse arrays, and
+ * lying lengths by descriptor without reading them, and every result is a
+ * typed refusal value (`{ ok: false, code }`), never a thrown error. The
+ * refusal never echoes input: only the fixed code comes out.
  */
 
-import type { IsProxy, snapshotPlainData } from '@fleet/shared';
-import type { PlainDataSnapshot } from '@fleet/shared/plain-data-snapshot';
-import { LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared/secret-patterns';
+import {
+  LANE_DIFF_SECRET_PATTERNS,
+  snapshotPlainData,
+  type IsProxy,
+  type PlainDataLimits,
+  type PlainDataRefusalReason,
+} from '@fleet/shared';
 
-/** Frozen constant: schema version number. */
 export const PEER_MESSAGE_SCHEMA_VERSION = 1;
 
-/** Frozen constant: allowed message kinds. */
-export const PEER_MESSAGE_KINDS = [
+export const PEER_MESSAGE_KINDS = Object.freeze([
   'note',
   'hypothesis',
   'consult-request',
@@ -34,11 +44,10 @@ export const PEER_MESSAGE_KINDS = [
   'hold-advisory',
   'hold-clear',
   'system-trigger',
-] as const;
-export type PEER_MESSAGE_KIND = (typeof PEER_MESSAGE_KINDS)[number];
+] as const);
+export type PeerMessageKind = (typeof PEER_MESSAGE_KINDS)[number];
 
-/** Frozen constant: allowed trigger codes. */
-export const PEER_MESSAGE_TRIGGERS = [
+export const PEER_MESSAGE_TRIGGERS = Object.freeze([
   'gate-failed',
   'review-dissent',
   'run-parked',
@@ -47,792 +56,837 @@ export const PEER_MESSAGE_TRIGGERS = [
   'advisory-open',
   'advisory-escalated',
   'advisory-recovered',
-] as const;
-/** Frozen constant: sender role values. */
-export const PEER_MESSAGE_SENDER_ROLES = ['primary', 'shadow', 'observer'] as const;
-/** Frozen constant: target role values. */
-export const PEER_MESSAGE_TARGET_ROLES = ['primary', 'shadow', 'all'] as const;
-/** Frozen constant: urgency values. */
-export const PEER_MESSAGE_URGENCIES = ['ambient', 'interrupt'] as const;
-/** Frozen constant: binding values. */
-export const PEER_MESSAGE_BINDINGS = ['session-token', 'shared-token'] as const;
+] as const);
+export type PeerMessageTrigger = (typeof PEER_MESSAGE_TRIGGERS)[number];
 
-/** Maximum summary characters. */
+export const PEER_MESSAGE_SENDER_ROLES = Object.freeze(['primary', 'shadow', 'observer'] as const);
+export type PeerMessageSenderRole = (typeof PEER_MESSAGE_SENDER_ROLES)[number];
+
+export const PEER_MESSAGE_TARGET_ROLES = Object.freeze(['primary', 'shadow', 'all'] as const);
+export type PeerMessageTargetRole = (typeof PEER_MESSAGE_TARGET_ROLES)[number];
+
+export const PEER_MESSAGE_URGENCIES = Object.freeze(['ambient', 'interrupt'] as const);
+export type PeerMessageUrgency = (typeof PEER_MESSAGE_URGENCIES)[number];
+
+export const PEER_MESSAGE_BINDINGS = Object.freeze(['session-token', 'shared-token'] as const);
+export type PeerMessageBinding = (typeof PEER_MESSAGE_BINDINGS)[number];
+
 export const PEER_MESSAGE_SUMMARY_MAX_CHARS = 4096;
-/** Maximum summary UTF-16 code units. */
 export const PEER_MESSAGE_SUMMARY_MAX_BYTES = 4096;
 
-/** ID pattern: alphanumeric start, then alphanumeric dot hyphen. */
+/** Duplicated from `owner-item-records.ts` per the unit brief; do not import that file here. */
 export const PEER_MESSAGE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-/** Head SHA pattern: 7 to 64 hex characters. */
+
+/** A git head abbreviation or full sha: 7–64 lowercase hex characters. */
 export const PEER_MESSAGE_HEAD_SHA_PATTERN = /^[0-9a-f]{7,64}$/;
 
-/** Snapshot limits for a single `snapshotPlainData` call. */
-export const PEER_MESSAGE_SNAPSHOT_LIMITS = Object.freeze({
+export const PEER_MESSAGE_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 3,
   maxKeys: 16,
   maxArrayLength: 0,
   maxNodes: 32,
   maxStringLength: 4096,
-}) as const;
-/** Snapshot limits for audience decoding. */
-export const PEER_AUDIENCE_SNAPSHOT_LIMITS = Object.freeze({
+});
+
+export const PEER_AUDIENCE_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 2,
   maxKeys: 2,
   maxArrayLength: 0,
   maxNodes: 8,
   maxStringLength: 128,
-}) as const;
+});
 
-/** All error codes returned by the parser and related functions. */
-export const PEER_MESSAGE_ERROR_CODES = [
+/** Every refusal code this module returns; a refusal is exactly `{ ok: false, code }`. */
+export const PEER_MESSAGE_ERROR_CODES = Object.freeze([
   'hostile-input',
   'too-large',
   'not-a-record',
   'prototype-polluting-key',
   'seq-not-caller-assigned',
-  'missing-field',
-  'invalid-keys',
   'unknown-schema-version',
   'invalid-message-id',
   'invalid-correlation',
+  'invalid-depth',
+  'peer-depth-exceeded',
   'invalid-sender',
   'invalid-sender-binding',
   'invalid-target',
   'invalid-kind',
+  'invalid-trigger',
   'invalid-urgency',
   'invalid-subject',
   'invalid-summary',
   'invalid-seq',
-  'peer-depth-exceeded',
+  'missing-field',
+  'invalid-keys',
   'system-trigger-refused',
   'summary-too-large',
   'secret-shape',
-  'invalid-record',
   'idempotency-mismatch',
-] as const;
+  'invalid-record',
+] as const);
+export type PeerMessageErrorCode = (typeof PEER_MESSAGE_ERROR_CODES)[number];
 
-/** WeakSet of frozen message objects returned by the parsers. */
-const parsedMessages = new WeakSet<object>();
+/** One parsed sender: closed shape, exactly one id field per kind. */
+export type PeerMessageSenderRecord =
+  | { readonly kind: 'orchestrator'; readonly orchestratorId: string; readonly role: PeerMessageSenderRole }
+  | { readonly kind: 'owner'; readonly actor: string }
+  | { readonly kind: 'system'; readonly source: string };
 
-/** Own keys that mark prototype pollution on the root or on `subject`. */
-const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+/** One parsed target: a broadcast role or exactly one session id. */
+export type PeerMessageTargetRecord =
+  | { readonly kind: 'role'; readonly role: PeerMessageTargetRole }
+  | { readonly kind: 'session'; readonly orchestratorId: string };
+
+/** One parsed subject; absent keys are omitted, present keys match the id patterns. */
+export interface PeerMessageSubjectRecord {
+  readonly workOrderId?: string;
+  readonly runId?: string;
+  readonly attemptId?: string;
+  readonly headSha?: string;
+  readonly checkCode?: string;
+  readonly invariantId?: string;
+  readonly advisoryId?: string;
+}
+
+/** One parsed peer message record; `seq` exists only on a stored record, never on a fresh post. */
+export interface PeerMessageRecord {
+  readonly schemaVersion: typeof PEER_MESSAGE_SCHEMA_VERSION;
+  readonly messageId: string;
+  readonly correlationId: string | null;
+  readonly depth: number;
+  readonly sender: PeerMessageSenderRecord;
+  readonly senderBinding: PeerMessageBinding;
+  readonly target: PeerMessageTargetRecord;
+  readonly kind: PeerMessageKind;
+  readonly trigger: PeerMessageTrigger | null;
+  readonly urgency: PeerMessageUrgency;
+  readonly subject: PeerMessageSubjectRecord;
+  readonly summary: string;
+  readonly seq?: number;
+}
+
+/** A fresh post is a record without `seq`; `seq` is assigned by storage, never the caller. */
+export type PeerMessagePost = Omit<PeerMessageRecord, 'seq'>;
+
+/** Every refusal code one parse call may return. */
+export type PeerMessageParseErrorCode =
+  | 'hostile-input'
+  | 'too-large'
+  | 'not-a-record'
+  | 'prototype-polluting-key'
+  | 'seq-not-caller-assigned'
+  | 'unknown-schema-version'
+  | 'invalid-message-id'
+  | 'invalid-correlation'
+  | 'invalid-depth'
+  | 'peer-depth-exceeded'
+  | 'invalid-sender'
+  | 'invalid-sender-binding'
+  | 'invalid-target'
+  | 'invalid-kind'
+  | 'invalid-trigger'
+  | 'invalid-urgency'
+  | 'invalid-subject'
+  | 'invalid-summary'
+  | 'invalid-seq'
+  | 'missing-field'
+  | 'invalid-keys'
+  | 'system-trigger-refused'
+  | 'summary-too-large'
+  | 'secret-shape';
+
+export type PeerMessagePostResult =
+  | { readonly ok: true; readonly message: PeerMessagePost }
+  | { readonly ok: false; readonly code: PeerMessageParseErrorCode };
+
+export type PeerMessageRecordResult =
+  | { readonly ok: true; readonly message: PeerMessageRecord }
+  | { readonly ok: false; readonly code: PeerMessageParseErrorCode };
+
+/** The exact post key set, in result key order. */
+const POST_KEYS: readonly string[] = [
+  'schemaVersion',
+  'messageId',
+  'correlationId',
+  'depth',
+  'sender',
+  'target',
+  'kind',
+  'trigger',
+  'urgency',
+  'subject',
+  'summary',
+  'senderBinding',
+];
+
+/** A stored record is a post plus `seq`, assigned by storage. */
+const RECORD_KEYS: readonly string[] = [...POST_KEYS, 'seq'];
+
+/** The seven closed subject keys, in digest and key order. */
+const SUBJECT_KEYS: readonly string[] = [
+  'workOrderId',
+  'runId',
+  'attemptId',
+  'headSha',
+  'checkCode',
+  'invariantId',
+  'advisoryId',
+];
+
+/** The advisory triggers that require both subject ids. */
+const ADVISORY_TRIGGERS: readonly string[] = ['advisory-open', 'advisory-escalated', 'advisory-recovered'];
+
+/** Own keys that mark a value as prototype-polluted. */
+const POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+
+/** Snapshot kernel reasons that mean "the value was too big", not "hostile". */
+const TOO_LARGE_REASONS: readonly PlainDataRefusalReason[] = [
+  'too-long',
+  'too-many-keys',
+  'too-many-items',
+  'too-deep',
+  'too-many-nodes',
+];
 
 /**
- * Decode UTF-8 byte length in pure JavaScript.
- * An unpaired surrogate counts as 3 and does not skip the next unit.
- * A four-byte pair counts as 4. Walking stops once the total passes 4096.
+ * The `WeakSet` of frozen records this module's parsers returned. Digest,
+ * idempotency, routing, and depth raising accept only members, so a
+ * hand-built plain object, a proxy, or a parser-refused value is always
+ * `invalid-record`, never `replay`, `distinct`, or `reaches`.
  */
-function decodeUTF8ByteLength(text: string): number {
-  let bytes = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code < 0x80) {
-      // 1-byte ASCII
-      bytes += 1;
-    } else if (code < 0x800) {
-      // 2-byte
-      bytes += 2;
-    } else if (code < 0xD800 || code > 0xDFFF) {
-      // 3-byte (but not a surrogate)
-      bytes += 3;
-    } else {
-      // surrogate pair
-      const next = text.charCodeAt(i + 1);
-      if (next && (next & 0xFC00) === 0xD800 && (next & 0xFC00) === 0xDC00) {
-        // four-byte pair
-        bytes += 4;
-        i += 1;
-      } else {
-        // lone surrogate — count as 3
-        bytes += 3;
+const parsedRecords: WeakSet<object> = new WeakSet();
+
+/** Maps one snapshot-kernel refusal to this module's two coarse codes. */
+function snapshotRefusalCode(reason: PlainDataRefusalReason): PeerMessageParseErrorCode {
+  return TOO_LARGE_REASONS.includes(reason) ? 'too-large' : 'hostile-input';
+}
+
+/**
+ * Decodes one caller-supplied value with the bounded snapshot kernel and
+ * checks the record frame: not-a-record, prototype pollution, and the closed
+ * key set. Returns the frozen snapshot copy on success.
+ */
+function decodeRecordFrame(
+  raw: unknown,
+  isProxy: IsProxy,
+  expectSeq: boolean,
+):
+  | { readonly ok: true; readonly value: Readonly<Record<string, unknown>> }
+  | { readonly ok: false; readonly code: PeerMessageParseErrorCode } {
+  let snapshot;
+  try {
+    snapshot = snapshotPlainData(raw, isProxy, PEER_MESSAGE_SNAPSHOT_LIMITS);
+  } catch {
+    // The kernel never throws by contract; the wrap only fixes that contract.
+    return { ok: false, code: 'hostile-input' };
+  }
+  if (!snapshot.ok) {
+    return { ok: false, code: snapshotRefusalCode(snapshot.reason) };
+  }
+  const value: unknown = snapshot.value;
+  // `null`, a string, a number, a boolean, or an array that survived the
+  // snapshot (only an empty one can, `maxArrayLength` is 0) is not a record;
+  // `undefined`, a function, a bigint, or a symbol never survives the kernel
+  // (`unsupported-type`) and is already refused as `hostile-input`.
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return { ok: false, code: 'not-a-record' };
+  }
+  const record = value as Readonly<Record<string, unknown>>;
+  const keys = Object.keys(record);
+  // Read only the frozen snapshot copy with `Object.keys`; the original input
+  // is never touched again. A polluting own key is refused before any key-set
+  // check, on the root and on `sender`, `target`, and `subject`.
+  if (keys.some((key) => POLLUTING_KEYS.includes(key))) {
+    return { ok: false, code: 'prototype-polluting-key' };
+  }
+  for (const key of ['sender', 'target', 'subject']) {
+    const nested = record[key];
+    if (nested !== null && typeof nested === 'object' && !Array.isArray(nested)) {
+      const nestedKeys = Object.keys(nested as Record<string, unknown>);
+      if (nestedKeys.some((nestedKey) => POLLUTING_KEYS.includes(nestedKey))) {
+        return { ok: false, code: 'prototype-polluting-key' };
       }
     }
-    if (bytes > 4096) {
-      break;
+  }
+  // A post that carries `seq` is refused before any other key check: `seq`
+  // belongs to storage, never to the caller.
+  if (!expectSeq && keys.includes('seq')) {
+    return { ok: false, code: 'seq-not-caller-assigned' };
+  }
+  const allowed = expectSeq ? RECORD_KEYS : POST_KEYS;
+  for (const key of allowed) {
+    if (!keys.includes(key)) {
+      return { ok: false, code: 'missing-field' };
+    }
+  }
+  for (const key of keys) {
+    if (!allowed.includes(key)) {
+      return { ok: false, code: 'invalid-keys' };
+    }
+  }
+  return { ok: true, value: record };
+}
+
+/** Whether the value is a plain (non-null, non-array) frozen snapshot record. */
+function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Parses and validates `sender`; the snapshot copy is already accessor-free. */
+function parseSender(
+  value: unknown,
+): { readonly ok: true; readonly sender: PeerMessageSenderRecord } | { readonly ok: false; readonly code: 'invalid-sender' } {
+  if (!isPlainRecord(value)) {
+    return { ok: false, code: 'invalid-sender' };
+  }
+  const keys = Object.keys(value);
+  const kind = value.kind;
+  if (typeof kind !== 'string') {
+    return { ok: false, code: 'invalid-sender' };
+  }
+  if (kind === 'orchestrator') {
+    if (keys.length !== 3 || !keys.includes('orchestratorId') || !keys.includes('role')) {
+      return { ok: false, code: 'invalid-sender' };
+    }
+    const orchestratorId = value.orchestratorId;
+    const role = value.role;
+    if (
+      typeof orchestratorId !== 'string' || !PEER_MESSAGE_ID_PATTERN.test(orchestratorId) ||
+      typeof role !== 'string' || !(PEER_MESSAGE_SENDER_ROLES as readonly string[]).includes(role)
+    ) {
+      return { ok: false, code: 'invalid-sender' };
+    }
+    return {
+      ok: true,
+      sender: { kind: 'orchestrator', orchestratorId, role: role as PeerMessageSenderRole },
+    };
+  }
+  if (kind === 'owner') {
+    if (keys.length !== 2 || !keys.includes('actor')) {
+      return { ok: false, code: 'invalid-sender' };
+    }
+    const actor = value.actor;
+    if (typeof actor !== 'string' || !PEER_MESSAGE_ID_PATTERN.test(actor)) {
+      return { ok: false, code: 'invalid-sender' };
+    }
+    return { ok: true, sender: { kind: 'owner', actor } };
+  }
+  if (kind === 'system') {
+    if (keys.length !== 2 || !keys.includes('source')) {
+      return { ok: false, code: 'invalid-sender' };
+    }
+    const source = value.source;
+    if (typeof source !== 'string' || !PEER_MESSAGE_ID_PATTERN.test(source)) {
+      return { ok: false, code: 'invalid-sender' };
+    }
+    return { ok: true, sender: { kind: 'system', source } };
+  }
+  return { ok: false, code: 'invalid-sender' };
+}
+
+/** Parses and validates `target`: a broadcast role or exactly one session id. */
+function parseTarget(
+  value: unknown,
+): { readonly ok: true; readonly target: PeerMessageTargetRecord } | { readonly ok: false; readonly code: 'invalid-target' } {
+  if (!isPlainRecord(value)) {
+    return { ok: false, code: 'invalid-target' };
+  }
+  const keys = Object.keys(value);
+  const kind = value.kind;
+  if (kind === 'role') {
+    if (keys.length !== 2 || !keys.includes('role')) {
+      return { ok: false, code: 'invalid-target' };
+    }
+    const role = value.role;
+    if (typeof role !== 'string' || !(PEER_MESSAGE_TARGET_ROLES as readonly string[]).includes(role)) {
+      return { ok: false, code: 'invalid-target' };
+    }
+    return { ok: true, target: { kind: 'role', role: role as PeerMessageTargetRole } };
+  }
+  if (kind === 'session') {
+    if (keys.length !== 2 || !keys.includes('orchestratorId')) {
+      return { ok: false, code: 'invalid-target' };
+    }
+    const orchestratorId = value.orchestratorId;
+    if (typeof orchestratorId !== 'string' || !PEER_MESSAGE_ID_PATTERN.test(orchestratorId)) {
+      return { ok: false, code: 'invalid-target' };
+    }
+    return { ok: true, target: { kind: 'session', orchestratorId } };
+  }
+  return { ok: false, code: 'invalid-target' };
+}
+
+/** Parses and validates `subject`: closed keys, every present id matching its pattern. */
+function parseSubject(
+  value: unknown,
+): { readonly ok: true; readonly subject: PeerMessageSubjectRecord } | { readonly ok: false; readonly code: 'invalid-subject' } {
+  if (!isPlainRecord(value)) {
+    return { ok: false, code: 'invalid-subject' };
+  }
+  const keys = Object.keys(value);
+  for (const key of keys) {
+    if (!SUBJECT_KEYS.includes(key)) {
+      return { ok: false, code: 'invalid-subject' };
+    }
+    const field = value[key];
+    if (key === 'headSha') {
+      if (typeof field !== 'string' || !PEER_MESSAGE_HEAD_SHA_PATTERN.test(field)) {
+        return { ok: false, code: 'invalid-subject' };
+      }
+    } else if (typeof field !== 'string' || !PEER_MESSAGE_ID_PATTERN.test(field)) {
+      return { ok: false, code: 'invalid-subject' };
+    }
+  }
+  // Absent keys are omitted; present keys keep the closed order below.
+  const subject: Record<string, string> = {};
+  for (const key of SUBJECT_KEYS) {
+    if (keys.includes(key)) {
+      subject[key] = value[key] as string;
+    }
+  }
+  return { ok: true, subject: Object.freeze(subject) };
+}
+
+/**
+ * The UTF-8 byte length of `summary`, walking at most
+ * `PEER_MESSAGE_SUMMARY_MAX_CHARS` code units and stopping as soon as the
+ * running total passes `PEER_MESSAGE_SUMMARY_MAX_BYTES`. An unpaired
+ * surrogate counts as 3 bytes and does not skip the next unit; a four-byte
+ * pair counts as 4. The snapshot already capped the string at 4096 code
+ * units, so the walk is bounded regardless of what a caller supplied.
+ */
+function summaryByteLength(summary: string): number {
+  const units = Math.min(summary.length, PEER_MESSAGE_SUMMARY_MAX_CHARS);
+  let bytes = 0;
+  for (let index = 0; index < units; index += 1) {
+    const unit = summary.charCodeAt(index);
+    if (unit < 0x80) {
+      bytes += 1;
+    } else if (unit < 0x800) {
+      bytes += 2;
+    } else if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = index + 1 < units ? summary.charCodeAt(index + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+    if (bytes > PEER_MESSAGE_SUMMARY_MAX_BYTES) {
+      return bytes;
     }
   }
   return bytes;
 }
 
 /**
- * Encode a single field for the digest.
- * null/absent → `N`
- * string → `S:<utf16Length>:<text>`
- * integer → `D:<base-10 integer with no sign or leading zeros>`
+ * An immutable copy of the `LANE_DIFF_SECRET_PATTERNS` rules (source and flags
+ * only), taken once at module load. The shared registry is a plain array at
+ * runtime, so a consumer that empties or edits it afterwards must not be able
+ * to switch this module's secret refusal off.
  */
-function encodeDigestField(value: unknown): string {
-  if (value === null || value === undefined) {
-    return 'N';
-  }
-  if (typeof value === 'string') {
-    const utf16Length = value.length;
-    return `S:${utf16Length}:${value}`;
-  }
-  if (typeof value === 'number' && Number.isInteger(value) && !Number.isNaN(value)) {
-    // No sign or leading zeros
-    const str = String(value);
-    if (str.startsWith('-') || str.startsWith('+')) {
-      return 'N';
+const SECRET_SHAPE_RULES: readonly Readonly<{ source: string; flags: string }>[] = Object.freeze(
+  LANE_DIFF_SECRET_PATTERNS.map((pattern) =>
+    Object.freeze({ source: pattern.regex.source, flags: pattern.regex.flags }),
+  ),
+);
+
+/**
+ * Whether any canonical `LANE_DIFF_SECRET_PATTERNS` rule matches `summary`.
+ * Each probe is rebuilt from the load-time copy of its source and flags so no
+ * shared `lastIndex` can stick between calls or between rules. Only the
+ * boolean comes out — never the matched text.
+ */
+function summaryMatchesSecretShape(summary: string): boolean {
+  for (const pattern of SECRET_SHAPE_RULES) {
+    const probe = new RegExp(pattern.source, pattern.flags);
+    if (probe.test(summary)) {
+      return true;
     }
-    return `D:${str}`;
   }
-  // Fallback: treat as string
-  return `S:${value.length}:${String(value)}`;
+  return false;
 }
 
 /**
- * Compute the canonical idempotency digest for a frozen message.
- * Fields are encoded in this order:
- *   schemaVersion, messageId, correlationId, depth,
- *   sender kind, sender id, sender role or a null mark,
- *   target kind, target role or session id,
- *   kind, trigger, urgency, the seven subject fields, summary, senderBinding
- * Joined by `\n`. A summary newline stays inside its length prefix.
+ * The shared parse core behind `acceptPeerMessagePost` and
+ * `parsePeerMessageRecord`: decode, then validate, first failure wins.
+ * Returns the frozen, WeakSet-tracked record on success.
  */
-export function peerMessageContentDigest(message: unknown): { ok: false; code: 'invalid-record' } | { ok: true; digest: string } {
-  if (!parsedMessages.has(message)) {
-    return { ok: false, code: 'invalid-record' };
+function parsePeerMessage(
+  raw: unknown,
+  isProxy: IsProxy,
+  expectSeq: boolean,
+):
+  | { readonly ok: true; readonly record: PeerMessageRecord }
+  | { readonly ok: false; readonly code: PeerMessageParseErrorCode } {
+  const frame = decodeRecordFrame(raw, isProxy, expectSeq);
+  if (!frame.ok) {
+    return frame;
   }
+  const value = frame.value;
 
-  const frozen = message; // already frozen by the parser
-
-  // Encode each field in the canonical order
-  const parts: string[] = [];
-
-  // schemaVersion (always 1 for valid messages)
-  parts.push(encodeDigestField((frozen as any).schemaVersion));
-
-  // messageId
-  parts.push(encodeDigestField((frozen as any).messageId));
-
-  // correlationId (null or string)
-  parts.push(encodeDigestField((frozen as any).correlationId));
-
-  // depth (integer 0-2)
-  parts.push(encodeDigestField((frozen as any).depth));
-
-  // sender kind
-  const sender = (frozen as any).sender;
-  if (sender && typeof sender === 'object' && 'kind' in sender) {
-    parts.push(encodeDigestField(sender.kind));
-  } else {
-    parts.push(encodeDigestField(null));
-  }
-
-  // sender id (orchestratorId or actor or source)
-  if (sender && typeof sender === 'object' && 'orchestratorId' in sender) {
-    parts.push(encodeDigestField((sender as any).orchestratorId));
-  } else if (sender && typeof sender === 'object' && 'actor' in sender) {
-    parts.push(encodeDigestField((sender as any).actor));
-  } else if (sender && typeof sender === 'object' && 'source' in sender) {
-    parts.push(encodeDigestField((sender as any).source));
-  } else {
-    parts.push(encodeDigestField(null));
-  }
-
-  // sender role or null mark
-  if (sender && typeof sender === 'object' && 'role' in sender) {
-    parts.push(encodeDigestField((sender as any).role));
-  } else {
-    parts.push(encodeDigestField(null));
-  }
-
-  // target kind
-  const target = (frozen as any).target;
-  if (target && typeof target === 'object' && 'kind' in target) {
-    parts.push(encodeDigestField(target.kind));
-  } else {
-    parts.push(encodeDigestField(null));
-  }
-
-  // target role or session id
-  if (target && typeof target === 'object' && 'role' in target) {
-    parts.push(encodeDigestField((target as any).role));
-  } else if (target && typeof target === 'object' && 'orchestratorId' in target) {
-    parts.push(encodeDigestField((target as any).orchestratorId));
-  } else {
-    parts.push(encodeDigestField(null));
-  }
-
-  // kind
-  parts.push(encodeDigestField((frozen as any).kind));
-
-  // trigger
-  parts.push(encodeDigestField((frozen as any).trigger));
-
-  // urgency
-  parts.push(encodeDigestField((frozen as any).urgency));
-
-  // the seven subject fields
-  const subject = (frozen as any).subject;
-  if (subject && typeof subject === 'object') {
-    const fields = ['workOrderId', 'runId', 'attemptId', 'checkCode', 'invariantId', 'advisoryId'];
-    for (const field of fields) {
-      parts.push(encodeDigestField(subject[field as keyof typeof subject]));
-    }
-  } else {
-    for (let i = 0; i < 7; i += 1) {
-      parts.push(encodeDigestField(null));
-    }
-  }
-
-  // summary
-  parts.push(encodeDigestField((frozen as any).summary));
-
-  // senderBinding
-  parts.push(encodeDigestField((frozen as any).senderBinding));
-
-  const digest = parts.join('\n');
-  return { ok: true, digest };
-}
-
-/** Return `invalid-record` when the argument is not in the WeakSet. */
-function requireInSet(value: unknown): value is object {
-  return parsedMessages.has(value);
-}
-
-/**
- * `acceptPeerMessagePost` accepts a raw post and returns
- * `{ ok: true, message }` with no `seq`. Throws no, echoes no.
- */
-export function acceptPeerMessagePost(raw: unknown, isProxy: IsProxy): {
-  ok: true;
-  message: object;
-} | { ok: false; code: (typeof PEER_MESSAGE_ERROR_CODES)[number] } {
-  // Step 1: snapshot plain data
-  const snapshot = snapshotPlainData(raw, isProxy, PEER_MESSAGE_SNAPSHOT_LIMITS);
-  if (!snapshot.ok) {
-    // Map snapshot refusal codes to our refusal codes
-    const codeMap: Record<PlainDataRefusalReason, (typeof PEER_MESSAGE_ERROR_CODES)[number]> = {
-      'too-long': 'too-large',
-      'too-many-keys': 'too-large',
-      'too-many-items': 'too-large',
-      'too-deep': 'too-large',
-      'too-many-nodes': 'too-large',
-      'proxy': 'hostile-input',
-      'accessor': 'hostile-input',
-      'not-plain': 'hostile-input',
-      'not-enumerable': 'hostile-input',
-      'symbol-key': 'hostile-input',
-      'sparse-array': 'too-large',
-      'too-long': 'too-large',
-      'cycle': 'hostile-input',
-      'unsupported-type': 'hostile-input',
-      'hostile': 'hostile-input',
-      'invalid-limits': 'hostile-input',
-      'non-finite-number': 'hostile-input',
-      'negative-zero': 'hostile-input',
-    };
-    const mappedCode = codeMap[snapshot.reason] ?? 'hostile-input';
-    return { ok: false, code: mappedCode };
-  }
-
-  const frozen = snapshot.value;
-  // Prototype-polluting-key check on the frozen copy using Object.keys
-  const keys = Object.keys(frozen);
-  for (const key of keys) {
-    if (PROTOTYPE_KEYS.has(key)) {
-      return { ok: false, code: 'prototype-polluting-key' };
-    }
-  }
-  // Check own keys of root for __proto__, constructor, prototype
-  for (const key of keys) {
-    if (Object.prototype.hasOwnProperty.call(frozen, key)) {
-      if (PROTOTYPE_KEYS.has(key)) {
-        return { ok: false, code: 'prototype-polluting-key' };
-      }
-    }
-  }
-
-  // Step 2: decode and validate the frozen copy
-  const record = validatePeerMessageRecord(frozen);
-  if (!record.ok) {
-    return record;
-  }
-
-  // Step 3: freeze the result and add to WeakSet
-  const message = Object.freeze(record.value);
-  parsedMessages.add(message);
-
-  return { ok: true, message };
-}
-
-/**
- * Validate a frozen peer message record.
- * First failure wins; every refusal is `{ ok: false, code }`.
- */
-function validatePeerMessageRecord(frozen: object): { ok: true; value: object } | { ok: false; code: (typeof PEER_MESSAGE_ERROR_CODES)[number] } {
-  // --- schemaVersion check ---
-  const sv = (frozen as any).schemaVersion;
-  if (sv === undefined || sv !== 1) {
+  // Field checks, first failure wins.
+  const schemaVersion = value.schemaVersion;
+  if (typeof schemaVersion !== 'number' || schemaVersion !== PEER_MESSAGE_SCHEMA_VERSION) {
     return { ok: false, code: 'unknown-schema-version' };
   }
-
-  // --- messageId check ---
-  const messageId = (frozen as any).messageId;
+  const messageId = value.messageId;
   if (typeof messageId !== 'string' || !PEER_MESSAGE_ID_PATTERN.test(messageId)) {
     return { ok: false, code: 'invalid-message-id' };
   }
-
-  // --- correlationId check ---
-  const correlationId = (frozen as any).correlationId;
-  if (correlationId !== null && typeof correlationId !== 'string') {
+  const correlationId = value.correlationId;
+  if (
+    correlationId !== null &&
+    (typeof correlationId !== 'string' || !PEER_MESSAGE_ID_PATTERN.test(correlationId))
+  ) {
     return { ok: false, code: 'invalid-correlation' };
   }
-  if (correlationId !== null && typeof correlationId === 'string' && !PEER_MESSAGE_ID_PATTERN.test(correlationId)) {
-    return { ok: false, code: 'invalid-correlation' };
-  }
-
-  // --- depth check ---
-  const depth = (frozen as any).depth;
+  const depth = value.depth;
   if (typeof depth !== 'number' || !Number.isInteger(depth)) {
     return { ok: false, code: 'invalid-depth' };
   }
   if (depth < 0 || depth > 2) {
     return { ok: false, code: 'peer-depth-exceeded' };
   }
-  // consult-reply at depth 0 is peer-depth-exceeded (checked later in cross-rules)
-
-  // --- sender check ---
-  const sender = (frozen as any).sender;
-  if (!sender || typeof sender !== 'object') {
-    return { ok: false, code: 'invalid-sender' };
+  const sender = parseSender(value.sender);
+  if (!sender.ok) {
+    return sender;
   }
-  const senderKind = sender.kind;
-  if (senderKind !== 'orchestrator' && senderKind !== 'owner' && senderKind !== 'system') {
-    return { ok: false, code: 'invalid-sender' };
+  const senderBinding = value.senderBinding;
+  if (
+    senderBinding !== 'session-token' && senderBinding !== 'shared-token'
+  ) {
+    return { ok: false, code: 'invalid-sender-binding' };
   }
-  // Validate sender id pattern
-  if (senderKind === 'orchestrator') {
-    if (!('orchestratorId' in sender) || typeof (sender as any).orchestratorId !== 'string' || !PEER_MESSAGE_ID_PATTERN.test((sender as any).orchestratorId)) {
-      return { ok: false, code: 'invalid-sender' };
-    }
-  } else if (senderKind === 'owner') {
-    if (!('actor' in sender) || typeof (sender as any).actor !== 'string' || !PEER_MESSAGE_ID_PATTERN.test((sender as any).actor)) {
-      return { ok: false, code: 'invalid-sender' };
-    }
-  } else if (senderKind === 'system') {
-    if (!('source' in sender) || typeof (sender as any).source !== 'string' || !PEER_MESSAGE_ID_PATTERN.test((sender as any).source)) {
-      return { ok: false, code: 'invalid-sender' };
-    }
+  if (senderBinding === 'shared-token' && sender.sender.kind !== 'orchestrator') {
+    return { ok: false, code: 'invalid-sender-binding' };
   }
-
-  // --- senderBinding check ---
-  const senderBinding = (frozen as any).senderBinding;
-  if (senderBinding !== 'session-token' && senderBinding !== 'shared-token') {
-    // shared-token is legal only when sender.kind is orchestrator
-    if (sender.kind !== 'orchestrator') {
-      return { ok: false, code: 'invalid-sender-binding' };
-    }
-    if (senderBinding !== 'shared-token' && senderBinding !== 'session-token') {
-      return { ok: false, code: 'invalid-sender-binding' };
-    }
+  const target = parseTarget(value.target);
+  if (!target.ok) {
+    return target;
   }
-
-  // --- target check ---
-  const target = (frozen as any).target;
-  if (!target || typeof target !== 'object') {
-    return { ok: false, code: 'invalid-target' };
-  }
-  const targetKind = target.kind;
-  if (targetKind !== 'role' && targetKind !== 'session') {
-    return { ok: false, code: 'invalid-target' };
-  }
-  if (targetKind === 'role') {
-    const role = target.role;
-    if (typeof role !== 'string' || !PEER_MESSAGE_TARGET_ROLES.includes(role as (typeof PEER_MESSAGE_TARGET_ROLES)[number])) {
-      return { ok: false, code: 'invalid-target' };
-    }
-  } else if (targetKind === 'session') {
-    if (!('orchestratorId' in target) || typeof (target as any).orchestratorId !== 'string' || !PEER_MESSAGE_ID_PATTERN.test((target as any).orchestratorId)) {
-      return { ok: false, code: 'invalid-target' };
-    }
-  }
-
-  // --- kind check ---
-  const kind = (frozen as any).kind;
-  if (!PEER_MESSAGE_KINDS.includes(kind as (typeof PEER_MESSAGE_KINDS)[number])) {
+  const kind = value.kind;
+  if (typeof kind !== 'string' || !(PEER_MESSAGE_KINDS as readonly string[]).includes(kind)) {
     return { ok: false, code: 'invalid-kind' };
   }
-
-  // --- urgency check ---
-  const urgency = (frozen as any).urgency;
-  if (!PEER_MESSAGE_URGENCIES.includes(urgency as (typeof PEER_MESSAGE_URGENCIES)[number])) {
+  const urgency = value.urgency;
+  if (typeof urgency !== 'string' || !(PEER_MESSAGE_URGENCIES as readonly string[]).includes(urgency)) {
     return { ok: false, code: 'invalid-urgency' };
   }
+  const trigger = value.trigger;
+  if (kind === 'system-trigger') {
+    if (typeof trigger !== 'string' || !(PEER_MESSAGE_TRIGGERS as readonly string[]).includes(trigger)) {
+      return { ok: false, code: 'invalid-trigger' };
+    }
+  } else if (trigger !== null) {
+    return { ok: false, code: 'invalid-trigger' };
+  }
+  const subject = parseSubject(value.subject);
+  if (!subject.ok) {
+    return subject;
+  }
 
-  // --- subject check ---
-  const subject = (frozen as any).subject;
-  if (!subject || typeof subject !== 'object') {
+  // Cross-rules, still first failure wins.
+  if ((kind === 'system-trigger') !== (sender.sender.kind === 'system')) {
+    return { ok: false, code: 'system-trigger-refused' };
+  }
+  if ((sender.sender.kind === 'owner' || sender.sender.kind === 'system') && depth !== 0) {
+    return { ok: false, code: 'peer-depth-exceeded' };
+  }
+  if (kind === 'consult-reply' && depth === 0) {
+    return { ok: false, code: 'peer-depth-exceeded' };
+  }
+  if (
+    (kind === 'consult-request' || kind === 'consult-reply') &&
+    correlationId === null
+  ) {
+    return { ok: false, code: 'invalid-correlation' };
+  }
+  if (
+    typeof trigger === 'string' &&
+    ADVISORY_TRIGGERS.includes(trigger) &&
+    (subject.subject.invariantId === undefined || subject.subject.advisoryId === undefined)
+  ) {
     return { ok: false, code: 'invalid-subject' };
   }
-  // Subject keys must be only from the allowed set
-  const allowedSubjectKeys = ['workOrderId', 'runId', 'attemptId', 'checkCode', 'invariantId', 'advisoryId'];
-  const subjectKeys = Object.keys(subject);
-  for (const key of subjectKeys) {
-    if (!allowedSubjectKeys.includes(key)) {
-      return { ok: false, code: 'invalid-subject' };
-    }
-  }
-  // Validate headSha pattern if present
-  if ('headSha' in subject) {
-    const headSha = (subject as any).headSha;
-    if (typeof headSha !== 'string' || !PEER_MESSAGE_HEAD_SHA_PATTERN.test(headSha)) {
-      return { ok: false, code: 'invalid-subject' };
-    }
-  }
-  // Validate other ID patterns if present
-  for (const key of subjectKeys) {
-    if (key !== 'headSha') {
-      const val = (subject as any)[key];
-      if (typeof val !== 'string' || !PEER_MESSAGE_ID_PATTERN.test(val)) {
-        return { ok: false, code: 'invalid-subject' };
-      }
-    }
-  }
 
-  // --- summary checks ---
-  const summary = (frozen as any).summary;
+  // Summary shape, then size, then the secret-shape scan — each runs only on
+  // a value the snapshot already accepted and capped.
+  const summary = value.summary;
   if (typeof summary !== 'string') {
     return { ok: false, code: 'invalid-summary' };
   }
-  // Summary length check (code points)
-  if (summary.length > PEER_MESSAGE_SUMMARY_MAX_CHARS) {
-    return { ok: false, code: 'too-large' };
-  }
-  // Summary byte length check
-  const byteLength = decodeUTF8ByteLength(summary);
-  if (byteLength > PEER_MESSAGE_SUMMARY_MAX_BYTES) {
-    return { ok: false, code: 'summary-too-large' };
-  }
-  // LANE_DIFF_SECRET_PATTERNS scan
-  for (const patternEntry of LANE_DIFF_SECRET_PATTERNS) {
-    const regex = patternEntry.regex;
-    // Use test with explicit lastIndex reset to avoid shared lastIndex stick
-    if (regex.test(summary)) {
-      return { ok: false, code: 'secret-shape' };
-    }
-  }
-
-  // --- seq check (optional) ---
-  const seq = (frozen as any).seq;
-  if (seq !== undefined) {
-    if (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 1 || !Number.isSafeInteger(seq)) {
-      return { ok: false, code: 'invalid-seq' };
-    }
-    // seq must be a safe integer >= 1
-    // (invalid-seq covers 0 and 1.5 from the test titles; integer check above handles 1.5)
-    if (seq === 0 || seq === 1) {
-      return { ok: false, code: 'invalid-seq' };
-    }
-  }
-
-  // --- Cross-rules (first failure wins) ---
-  // system-trigger if and only if sender.kind is system
-  const kind = (frozen as any).kind;
   if (kind === 'system-trigger') {
-    if (sender.kind !== 'system') {
-      return { ok: false, code: 'system-trigger-refused' };
-    }
-    // system-trigger summary must be ''
     if (summary !== '') {
       return { ok: false, code: 'invalid-summary' };
     }
-    // trigger must be one of PEER_MESSAGE_TRIGGERS
-    const trigger = (frozen as any).trigger;
-    if (trigger === null || PEER_MESSAGE_TRIGGERS.includes(trigger as (typeof PEER_MESSAGE_TRIGGERS)[number])) {
-      // ok
-    } else {
-      return { ok: false, code: 'invalid-trigger' };
+  } else if (summary.length < 1) {
+    return { ok: false, code: 'invalid-summary' };
+  }
+  if (expectSeq) {
+    const seq = value.seq;
+    if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 1) {
+      return { ok: false, code: 'invalid-seq' };
     }
+  }
+  if (summaryByteLength(summary) > PEER_MESSAGE_SUMMARY_MAX_BYTES) {
+    return { ok: false, code: 'summary-too-large' };
+  }
+  if (summary.length > 0 && summaryMatchesSecretShape(summary)) {
+    return { ok: false, code: 'secret-shape' };
+  }
+
+  // Build the frozen result with the closed key order and track it.
+  const senderOut: Record<string, unknown> = { kind: sender.sender.kind };
+  if (sender.sender.kind === 'orchestrator') {
+    senderOut.orchestratorId = sender.sender.orchestratorId;
+    senderOut.role = sender.sender.role;
+  } else if (sender.sender.kind === 'owner') {
+    senderOut.actor = sender.sender.actor;
   } else {
-    // non-system-trigger: summary must be non-empty
-    if (summary === '') {
-      return { ok: false, code: 'invalid-summary' };
-    }
-    // system-trigger if and only if sender.kind is system, else system-trigger-refused
-    // (already checked above)
+    senderOut.source = sender.sender.source;
   }
-
-  // consult-reply depth must be 1 or 2
-  if (kind === 'consult-reply' && depth !== 1 && depth !== 2) {
-    return { ok: false, code: 'peer-depth-exceeded' };
+  const targetOut: Record<string, unknown> =
+    target.target.kind === 'role'
+      ? { kind: 'role', role: target.target.role }
+      : { kind: 'session', orchestratorId: target.target.orchestratorId };
+  const record: Record<string, unknown> = {
+    schemaVersion: PEER_MESSAGE_SCHEMA_VERSION,
+    messageId,
+    correlationId,
+    depth,
+    sender: Object.freeze(senderOut),
+    target: Object.freeze(targetOut),
+    kind,
+    trigger: kind === 'system-trigger' ? (trigger as PeerMessageTrigger) : null,
+    urgency,
+    subject: subject.subject,
+    summary,
+    senderBinding,
+  };
+  if (expectSeq) {
+    record.seq = value.seq;
   }
-
-  // consult-request and consult-reply require a non-null correlationId
-  if ((kind === 'consult-request' || kind === 'consult-reply') && correlationId === null) {
-    return { ok: false, code: 'invalid-correlation' };
-  }
-
-  // advisory-open, advisory-escalated, advisory-recovered require subject.invariantId and subject.advisoryId
-  if (kind === 'advisory-open' || kind === 'advisory-escalated' || kind === 'advisory-recovered') {
-    const hasInvariantId = 'invariantId' in subject && subject.invariantId !== undefined;
-    const hasAdvisoryId = 'advisoryId' in subject && subject.advisoryId !== undefined;
-    if (!hasInvariantId || !hasAdvisoryId) {
-      return { ok: false, code: 'invalid-subject' };
-    }
-  }
-
-  // Owner or system depth must be 0
-  if ((sender.kind === 'owner' || sender.kind === 'system') && depth !== 0) {
-    return { ok: false, code: 'peer-depth-exceeded' };
-  }
-
-  // Non-integer depth: invalid-depth (already checked above)
-  // Integer depth outside 0..2: peer-depth-exceeded (already checked above)
-
-  // All checks passed
-  return { ok: true, value: frozen };
+  const frozen = Object.freeze(record) as unknown as PeerMessageRecord;
+  parsedRecords.add(frozen);
+  return { ok: true, record: frozen };
 }
 
 /**
- * `parsePeerMessageRecord` accepts a raw post and returns
- * `{ ok: true, message }` with `seq`. Throws no, echoes no.
+ * Parses one fresh peer message post. A post never carries `seq`; the result
+ * message is frozen and has no `seq`. A refusal is exactly
+ * `{ ok: false, code }` — no message, no path, no echoed input — and no call
+ * ever throws or runs a getter or Proxy trap.
  */
-export function parsePeerMessageRecord(raw: unknown, isProxy: IsProxy): {
-  ok: true;
-  message: object;
-  seq: number | undefined;
-} | { ok: false; code: (typeof PEER_MESSAGE_ERROR_CODES)[number] } {
-  // Step 1: snapshot plain data
-  const snapshot = snapshotPlainData(raw, isProxy, PEER_MESSAGE_SNAPSHOT_LIMITS);
-  if (!snapshot.ok) {
-    const codeMap: Record<PlainDataRefusalReason, (typeof PEER_MESSAGE_ERROR_CODES)[number]> = {
-      'too-long': 'too-large',
-      'too-many-keys': 'too-large',
-      'too-many-items': 'too-large',
-      'too-deep': 'too-large',
-      'too-many-nodes': 'too-large',
-      'proxy': 'hostile-input',
-      'accessor': 'hostile-input',
-      'not-plain': 'hostile-input',
-      'not-enumerable': 'hostile-input',
-      'symbol-key': 'hostile-input',
-      'sparse-array': 'too-large',
-      'too-long': 'too-large',
-      'cycle': 'hostile-input',
-      'unsupported-type': 'hostile-input',
-      'hostile': 'hostile-input',
-      'invalid-limits': 'hostile-input',
-      'non-finite-number': 'hostile-input',
-      'negative-zero': 'hostile-input',
-    };
-    const mappedCode = codeMap[snapshot.reason] ?? 'hostile-input';
-    return { ok: false, code: mappedCode };
-  }
-
-  const frozen = snapshot.value;
-  // Prototype-polluting-key check on the frozen copy using Object.keys
-  const keys = Object.keys(frozen);
-  for (const key of keys) {
-    if (PROTOTYPE_KEYS.has(key)) {
-      return { ok: false, code: 'prototype-polluting-key' };
-    }
-  }
-  // Check own keys of root for __proto__, constructor, prototype
-  for (const key of keys) {
-    if (Object.prototype.hasOwnProperty.call(frozen, key)) {
-      if (PROTOTYPE_KEYS.has(key)) {
-        return { ok: false, code: 'prototype-polluting-key' };
-      }
-    }
-  }
-
-  // Step 2: validate the frozen copy
-  const record = validatePeerMessageRecord(frozen);
-  if (!record.ok) {
-    return record;
-  }
-
-  // Step 3: freeze and add to WeakSet
-  const message = Object.freeze(record.value);
-  parsedMessages.add(message);
-
-  // Extract seq if present
-  const seq = (message as any).seq;
-
-  return { ok: true, message, seq };
+export function acceptPeerMessagePost(raw: unknown, isProxy: IsProxy): PeerMessagePostResult {
+  const parsed = parsePeerMessage(raw, isProxy, false);
+  return parsed.ok ? { ok: true, message: parsed.record } : parsed;
 }
 
 /**
- * `decidePeerIdempotency` returns idempotency outcome for two stored records.
+ * Parses one stored peer message record: the post shape plus the
+ * storage-assigned `seq` (a safe integer >= 1). The result message is frozen
+ * and WeakSet-tracked; a refusal is exactly `{ ok: false, code }`.
  */
-export function decidePeerIdempotency(stored: unknown, incoming: unknown): {
-  ok: true;
-  outcome: 'distinct' | 'replay';
-} | { ok: false; code: (typeof PEER_MESSAGE_ERROR_CODES)[number] } {
-  if (!requireInSet(stored) || !requireInSet(incoming)) {
+export function parsePeerMessageRecord(raw: unknown, isProxy: IsProxy): PeerMessageRecordResult {
+  const parsed = parsePeerMessage(raw, isProxy, true);
+  return parsed.ok ? { ok: true, message: parsed.record } : parsed;
+}
+
+/** Whether the value is a frozen record this module's parsers returned. */
+function isParsedRecord(value: unknown): value is PeerMessageRecord {
+  return typeof value === 'object' && value !== null && parsedRecords.has(value);
+}
+
+/**
+ * Encodes one digest field: null or absent as `N`, a string as
+ * `S:<utf16Length>:<text>`, and an integer as `D:<base-10 integer with no
+ * sign or leading zeros>`. A summary newline stays inside its length prefix.
+ */
+function encodeDigestField(value: unknown): string {
+  if (typeof value === 'string') {
+    return `S:${value.length}:${value}`;
+  }
+  if (typeof value === 'number' && Number.isInteger(value)) {
+    return `D:${value.toString(10)}`;
+  }
+  return 'N';
+}
+
+/**
+ * The canonical content digest of one parsed record, excluding `seq`, so two
+ * records differing only in storage order share a digest. Length-prefixes
+ * every field in the fixed order: `schemaVersion`, `messageId`,
+ * `correlationId`, `depth`, sender kind, sender id, sender role or a null
+ * mark, target kind, target role or session id, `kind`, `trigger`,
+ * `urgency`, the seven subject fields, `summary`, `senderBinding`. Anything
+ * that did not come from this module's parsers is `invalid-record`.
+ */
+export function peerMessageContentDigest(
+  message: unknown,
+): { readonly ok: true; readonly digest: string } | { readonly ok: false; readonly code: 'invalid-record' } {
+  if (!isParsedRecord(message)) {
     return { ok: false, code: 'invalid-record' };
   }
+  const sender = message.sender;
+  const senderId =
+    sender.kind === 'orchestrator' ? sender.orchestratorId
+    : sender.kind === 'owner' ? sender.actor
+    : sender.source;
+  const target =
+    message.target.kind === 'role' ? message.target.role : message.target.orchestratorId;
+  const fields: unknown[] = [
+    message.schemaVersion,
+    message.messageId,
+    message.correlationId,
+    message.depth,
+    sender.kind,
+    senderId,
+    sender.kind === 'orchestrator' ? sender.role : null,
+    message.target.kind,
+    target,
+    message.kind,
+    message.trigger,
+    message.urgency,
+    message.subject.workOrderId ?? null,
+    message.subject.runId ?? null,
+    message.subject.attemptId ?? null,
+    message.subject.headSha ?? null,
+    message.subject.checkCode ?? null,
+    message.subject.invariantId ?? null,
+    message.subject.advisoryId ?? null,
+    message.summary,
+    message.senderBinding,
+  ];
+  return { ok: true, digest: fields.map(encodeDigestField).join('\n') };
+}
 
+/**
+ * Idempotency for one stored and one incoming parsed record. Different
+ * `messageId` is `distinct`; the same `messageId` with the same content
+ * digest is `replay`; the same `messageId` with a different digest is
+ * `idempotency-mismatch`, which is a refusal, never a success. Any argument
+ * that did not come from this module's parsers is `invalid-record`.
+ */
+export function decidePeerIdempotency(
+  stored: unknown,
+  incoming: unknown,
+):
+  | { readonly ok: true; readonly outcome: 'replay' | 'distinct' }
+  | { readonly ok: false; readonly code: 'idempotency-mismatch' | 'invalid-record' } {
+  if (!isParsedRecord(stored) || !isParsedRecord(incoming)) {
+    return { ok: false, code: 'invalid-record' };
+  }
+  if (stored.messageId !== incoming.messageId) {
+    return { ok: true, outcome: 'distinct' };
+  }
   const storedDigest = peerMessageContentDigest(stored);
   const incomingDigest = peerMessageContentDigest(incoming);
-
   if (!storedDigest.ok || !incomingDigest.ok) {
     return { ok: false, code: 'invalid-record' };
   }
-
   if (storedDigest.digest === incomingDigest.digest) {
-    // Same messageId check - if messageIds differ, it's distinct
-    const storedMsg = stored as any;
-    const incomingMsg = incoming as any;
-    if (storedMsg.messageId !== incomingMsg.messageId) {
-      return { ok: true, outcome: 'distinct' };
-    }
     return { ok: true, outcome: 'replay' };
   }
-
-  // Same messageId and different digest
   return { ok: false, code: 'idempotency-mismatch' };
 }
 
 /**
- * `routePeerMessage` routes a message to its audience.
+ * Routes one parsed message to one audience. The audience is decoded with the
+ * bounded snapshot kernel; because an audience is the caller's claim about
+ * who is listening, any malformed audience — including a hostile one — is a
+ * bad target, so every decode or shape failure is `invalid-target`, never
+ * `reaches`. A valid audience is exactly `{ orchestratorId, role }` with the
+ * id pattern and a sender role. On success `reaches` is a boolean: an `all`
+ * target reaches every role including `observer`, a `primary` or `shadow`
+ * target reaches only that role, and a `session` target reaches only its own
+ * `orchestratorId`.
  */
-export function routePeerMessage(message: unknown, audience: unknown, isProxy: IsProxy): {
-  ok: true;
-  reaches: boolean;
-} | { ok: false; code: (typeof PEER_MESSAGE_ERROR_CODES)[number] } {
-  if (!requireInSet(message)) {
+export function routePeerMessage(
+  message: unknown,
+  audience: unknown,
+  isProxy: IsProxy,
+):
+  | { readonly ok: true; readonly reaches: boolean }
+  | { readonly ok: false; readonly code: 'invalid-record' | 'invalid-target' } {
+  if (!isParsedRecord(message)) {
     return { ok: false, code: 'invalid-record' };
   }
-
-  // Decode audience with PEER_AUDIENCE_SNAPSHOT_LIMITS
-  const audienceSnapshot = snapshotPlainData(audience, isProxy, PEER_AUDIENCE_SNAPSHOT_LIMITS);
-  if (!audienceSnapshot.ok) {
-    return { ok: false, code: 'hostile-input' };
-  }
-
-  const frozenAudience = audienceSnapshot.value;
-  const audienceKeys = Object.keys(frozenAudience);
-
-  // Audience keys are exactly `orchestratorId` and `role`
-  if (!('orchestratorId' in frozenAudience) || !('role' in frozenAudience)) {
+  let snapshot;
+  try {
+    snapshot = snapshotPlainData(audience, isProxy, PEER_AUDIENCE_SNAPSHOT_LIMITS);
+  } catch {
     return { ok: false, code: 'invalid-target' };
   }
-
-  // Check for extra keys
-  for (const key of audienceKeys) {
-    if (key !== 'orchestratorId' && key !== 'role') {
-      return { ok: false, code: 'invalid-keys' };
-    }
-  }
-
-  // Validate orchestratorId pattern
-  const orchestratorId = (frozenAudience as any).orchestratorId;
-  if (typeof orchestratorId !== 'string' || !PEER_MESSAGE_ID_PATTERN.test(orchestratorId)) {
+  if (!snapshot.ok) {
     return { ok: false, code: 'invalid-target' };
   }
-
-  // Validate role pattern
-  const role = (frozenAudience as any).role;
-  if (typeof role !== 'string' || !PEER_MESSAGE_SENDER_ROLES.includes(role as (typeof PEER_MESSAGE_SENDER_ROLES)[number])) {
+  const decoded: unknown = snapshot.value;
+  if (decoded === null || typeof decoded !== 'object' || Array.isArray(decoded)) {
     return { ok: false, code: 'invalid-target' };
   }
-
-  // Now route based on message kind and target
-  const msg = message as any;
-  const targetKind = msg.target?.kind;
-  const targetValue = msg.target?.role || msg.target?.orchestratorId;
-
-  if (targetKind === 'all') {
-    // all reaches every role including observer
-    return { ok: true, reaches: true };
-  }
-
-  if (targetKind === 'primary' || targetKind === 'shadow') {
-    const allowedRoles = [targetKind];
-    // only that role
-    if (targetValue === role) {
-      return { ok: true, reaches: true };
-    }
+  const audienceRecord = decoded as Readonly<Record<string, unknown>>;
+  const keys = Object.keys(audienceRecord);
+  if (keys.length !== 2 || !keys.includes('orchestratorId') || !keys.includes('role')) {
     return { ok: false, code: 'invalid-target' };
   }
-
-  if (targetKind === 'session') {
-    // session reaches only the same orchestratorId
-    if (targetValue === orchestratorId) {
-      return { ok: true, reaches: true };
-    }
+  const audienceId = audienceRecord.orchestratorId;
+  const audienceRole = audienceRecord.role;
+  if (
+    typeof audienceId !== 'string' || !PEER_MESSAGE_ID_PATTERN.test(audienceId) ||
+    typeof audienceRole !== 'string' ||
+    !(PEER_MESSAGE_SENDER_ROLES as readonly string[]).includes(audienceRole)
+  ) {
     return { ok: false, code: 'invalid-target' };
   }
-
-  return { ok: false, code: 'invalid-target' };
+  const target = message.target;
+  if (target.kind === 'role') {
+    return { ok: true, reaches: target.role === 'all' || target.role === audienceRole };
+  }
+  return { ok: true, reaches: target.orchestratorId === audienceId };
 }
 
 /**
- * `raisePeerReplyDepth` returns a new WeakSet entry with depth + 1.
+ * Raises one parsed peer message's reply depth by one, up to the cap. A
+ * non-orchestrator sender, or a record already at depth 2, is
+ * `peer-depth-exceeded`. Depth 0 or 1 returns a fresh frozen WeakSet-tracked
+ * record with `depth + 1` and every other field copied — the input record is
+ * never mutated, and `seq` is preserved only when the input had one. A value
+ * that did not come from this module's parsers is `invalid-record`.
  */
-export function raisePeerReplyDepth(message: unknown): {
-  ok: true;
-  message: object;
-} | { ok: false; code: (typeof PEER_MESSAGE_ERROR_CODES)[number] } {
-  if (!requireInSet(message)) {
+export function raisePeerReplyDepth(
+  message: unknown,
+):
+  | { readonly ok: true; readonly message: PeerMessageRecord }
+  | { readonly ok: false; readonly code: 'invalid-record' | 'peer-depth-exceeded' } {
+  if (!isParsedRecord(message)) {
     return { ok: false, code: 'invalid-record' };
   }
-
-  const msg = message as any;
-
-  // A non-orchestrator sender, or depth 2, is peer-depth-exceeded
-  if (msg.sender.kind !== 'orchestrator') {
+  if (message.sender.kind !== 'orchestrator' || message.depth === 2) {
     return { ok: false, code: 'peer-depth-exceeded' };
   }
-  if (msg.depth === 2) {
-    return { ok: false, code: 'peer-depth-exceeded' };
-  }
-
-  // Depth 0 or 1 returns a new WeakSet entry with depth + 1
-  const newDepth = msg.depth + 1;
-
-  // Preserve seq only when the input had seq
-  const newSeq = 'seq' in msg ? msg.seq : undefined;
-
-  // Every other field copied
-  const fieldsToCopy = [
-    'schemaVersion',
-    'messageId',
-    'correlationId',
-    'kind',
-    'trigger',
-    'urgency',
-    'subject',
-    'summary',
-    'senderBinding',
-  ];
-
-  const newMessage: Record<string, unknown> = {
-    schemaVersion: msg.schemaVersion,
-    messageId: msg.messageId,
-    correlationId: msg.correlationId,
-    kind: msg.kind,
-    trigger: msg.trigger,
-    urgency: msg.urgency,
-    depth: newDepth,
-    sender: msg.sender,
-    target: msg.target,
-    senderBinding: msg.senderBinding,
+  const raised: Record<string, unknown> = {
+    schemaVersion: message.schemaVersion,
+    messageId: message.messageId,
+    correlationId: message.correlationId,
+    depth: message.depth + 1,
+    sender: message.sender,
+    target: message.target,
+    kind: message.kind,
+    trigger: message.trigger,
+    urgency: message.urgency,
+    subject: message.subject,
+    summary: message.summary,
+    senderBinding: message.senderBinding,
   };
-
-  // Copy subject fields that exist
-  if (msg.subject) {
-    const subjectCopy: Record<string, unknown> = {};
-    const allowedSubjectKeys = ['workOrderId', 'runId', 'attemptId', 'checkCode', 'invariantId', 'advisoryId'];
-    for (const key of allowedSubjectKeys) {
-      if (key in msg.subject) {
-        subjectCopy[key] = msg.subject[key];
-      }
-    }
-    newMessage.subject = subjectCopy;
+  if (message.seq !== undefined) {
+    raised.seq = message.seq;
   }
-
-  // Copy seq if present
-  if (newSeq !== undefined) {
-    newMessage.seq = newSeq;
-  }
-
-  const frozen = Object.freeze(newMessage);
-  parsedMessages.add(frozen);
-
+  const frozen = Object.freeze(raised) as unknown as PeerMessageRecord;
+  parsedRecords.add(frozen);
   return { ok: true, message: frozen };
 }
