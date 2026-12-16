@@ -204,12 +204,32 @@ describe('evaluateAdvisoryGateReason', () => {
     });
 
     it('refuses non-array and array-like inputs without treating them as empty', () => {
-      expect(evaluate(input({ length: 2, 0: 'a', 1: 'b' }))).toEqual({ ok: false, reason: 'invalid-input' });
       expect(evaluate(input({}))).toEqual({ ok: false, reason: 'invalid-input' });
+      expect(evaluate(input({ items: [] }))).toEqual({ ok: false, reason: 'invalid-input' });
       expect(evaluate(input(5))).toEqual({ ok: false, reason: 'invalid-input' });
       expect(evaluate(input('nope'))).toEqual({ ok: false, reason: 'invalid-input' });
       expect(evaluate(input([], 'nope'))).toEqual({ ok: false, reason: 'invalid-input' });
-      expect(evaluate(input([], { length: 9 }))).toEqual({ ok: false, reason: 'invalid-input' });
+      expect(evaluate(input([], null))).toEqual({ ok: false, reason: 'invalid-input' });
+      expect(evaluate(input({ unavailable: false }))).toEqual({ ok: false, reason: 'invalid-input' });
+      expect(evaluate(input([], { unavailable: true, extra: 1 }))).toEqual({ ok: false, reason: 'invalid-input' });
+    });
+
+    it('refuses array-like objects, including a lying or enormous length, as hostile-input in either array field', () => {
+      const arrayLikes: unknown[] = [
+        { length: 2, 0: 'a', 1: 'b' },
+        { length: 9 },
+        { length: 0 },
+        { length: Number.MAX_SAFE_INTEGER },
+        { length: 4_294_967_295 },
+        { length: -1 },
+        { length: 'many' },
+        { 0: failure('secret-pattern') },
+        { length: 1, 0: failure('secret-pattern') },
+      ];
+      for (const arrayLike of arrayLikes) {
+        expect(evaluate(input(arrayLike))).toEqual({ ok: false, reason: 'hostile-input' });
+        expect(evaluate(input([], arrayLike))).toEqual({ ok: false, reason: 'hostile-input' });
+      }
     });
 
     it('refuses malformed failure records, unknown keys, and invalid duration values', () => {
@@ -298,6 +318,35 @@ describe('evaluateAdvisoryGateReason', () => {
           costLines: [{ kind: 'gate-after-review', durationMs: null }],
         });
       }
+    });
+
+    it('returns verdict unknown when an unavailable marker stands in for a probe field', () => {
+      const unknown = {
+        ok: true,
+        verdict: 'unknown',
+        evidence: ['refusal:probe-unavailable'],
+        dominantReason: null,
+        flakyShas: [],
+        requestedReGate: false,
+        action: 'none',
+        costLines: [{ kind: 'gate-after-review', durationMs: null }],
+      };
+      const marker = { unavailable: true };
+      const fails = repeatedFailures([['secret-pattern', 4]]);
+      expect(evaluate(input(marker))).toEqual(unknown);
+      expect(evaluate(input([], marker))).toEqual(unknown);
+      expect(evaluate(input([], [], marker))).toEqual(unknown);
+      expect(evaluate(input(marker, [], 1250))).toEqual(unknown);
+      expect(evaluate(input({ unavailable: true, reason: 'timeout' }, []))).toEqual(unknown);
+      expect(evaluate(input(fails, marker))).toEqual(unknown);
+      expect(evaluate(input(marker, shaOutcomes([['abc', 'pass', 3], ['abc', 'fail', 3]])))).toEqual(unknown);
+    });
+
+    it('lets a refusal in another field win over an unavailable marker', () => {
+      const marker = { unavailable: true };
+      expect(evaluate(input(marker, [{ sha: 'abc' }]))).toEqual({ ok: false, reason: 'invalid-input' });
+      expect(evaluate(input(marker, { length: 9 }))).toEqual({ ok: false, reason: 'hostile-input' });
+      expect(evaluate(input([], marker, -1))).toEqual({ ok: false, reason: 'invalid-input' });
     });
 
     it('refuses a malformed unavailable marker instead of trusting it', () => {

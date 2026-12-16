@@ -142,6 +142,53 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const CANONICAL_INDEX = /^(0|[1-9][0-9]*)$/;
+
+type ProbeField =
+  | { readonly kind: 'value'; readonly value: unknown }
+  | { readonly kind: 'unavailable' }
+  | { readonly kind: 'refused'; readonly reason: 'invalid-input' | 'hostile-input' };
+
+/** Whether `record` is a well-formed unavailable marker: `unavailable: true` and an optional string `reason`. */
+function isUnavailableMarker(record: Record<string, unknown>): boolean {
+  const keys = Object.keys(record);
+  return record.unavailable === true
+    && keys.every((key) => UNAVAILABLE_KEYS.includes(key))
+    && (!keys.includes('reason') || typeof record.reason === 'string');
+}
+
+/**
+ * Whether a non-array record imitates an array: it carries an own `length` or
+ * an own canonical index key. Such a value is never read as a list and its
+ * `length` is never trusted.
+ */
+function isArrayLike(record: Record<string, unknown>): boolean {
+  return Object.keys(record).some((key) => key === 'length' || CANONICAL_INDEX.test(key));
+}
+
+/**
+ * Classifies one probe field of the snapshot: a plain value, an unavailable
+ * marker (`unknown`, never `ok`), or a typed refusal. An array-like object is
+ * hostile; a marker with extra keys is malformed.
+ */
+function classifyProbeField(value: unknown, expectArray: boolean): ProbeField {
+  if (isPlainRecord(value)) {
+    if (hasPollutingKey(value)) {
+      return { kind: 'refused', reason: 'hostile-input' };
+    }
+    if (Object.prototype.hasOwnProperty.call(value, 'unavailable')) {
+      return isUnavailableMarker(value) ? { kind: 'unavailable' } : { kind: 'refused', reason: 'invalid-input' };
+    }
+    if (expectArray) {
+      return { kind: 'refused', reason: isArrayLike(value) ? 'hostile-input' : 'invalid-input' };
+    }
+  }
+  if (expectArray && !Array.isArray(value)) {
+    return { kind: 'refused', reason: 'invalid-input' };
+  }
+  return { kind: 'value', value };
+}
+
 function hasPollutingKey(record: Record<string, unknown>): boolean {
   return POLLUTING_KEYS.some((key) => Object.prototype.hasOwnProperty.call(record, key));
 }
@@ -216,14 +263,7 @@ export function evaluateAdvisoryGateReason(input: unknown, isProxy: IsProxy): Ad
   // An unavailable upstream probe (failed or empty command, unreadable file,
   // timeout, exhausted budget, missing optional port method) is unknown, never ok.
   if (Object.prototype.hasOwnProperty.call(value, 'unavailable')) {
-    const keys = Object.keys(value);
-    if (value.unavailable !== true || keys.some((key) => !UNAVAILABLE_KEYS.includes(key))) {
-      return { ok: false, reason: 'invalid-input' };
-    }
-    if (keys.includes('reason') && typeof value.reason !== 'string') {
-      return { ok: false, reason: 'invalid-input' };
-    }
-    return unknownResult(costLineFor(null));
+    return isUnavailableMarker(value) ? unknownResult(costLineFor(null)) : { ok: false, reason: 'invalid-input' };
   }
 
   for (const key of Object.keys(value)) {
@@ -237,17 +277,29 @@ export function evaluateAdvisoryGateReason(input: unknown, isProxy: IsProxy): Ad
     }
   }
 
-  const rawDuration = value.gateAfterReviewMs;
-  if (rawDuration !== null && (typeof rawDuration !== 'number' || !Number.isFinite(rawDuration) || rawDuration < 0)) {
-    return { ok: false, reason: 'invalid-input' };
+  // The unavailable marker may also stand in for a probe field. Every field is
+  // classified first, so a refusal in any field wins over an unavailable one.
+  const failuresField = classifyProbeField(value.gateFailures, true);
+  const outcomesField = classifyProbeField(value.shaOutcomes, true);
+  const durationField = classifyProbeField(value.gateAfterReviewMs, false);
+  for (const field of [failuresField, outcomesField, durationField]) {
+    if (field.kind === 'refused') {
+      return { ok: false, reason: field.reason };
+    }
   }
-  const costLines = costLineFor(rawDuration);
-
-  const failures = value.gateFailures;
-  const outcomes = value.shaOutcomes;
-  if (!Array.isArray(failures) || !Array.isArray(outcomes)) {
-    return { ok: false, reason: 'invalid-input' };
+  let rawDuration: unknown = null;
+  if (durationField.kind === 'value') {
+    rawDuration = durationField.value;
+    if (rawDuration !== null && (typeof rawDuration !== 'number' || !Number.isFinite(rawDuration) || rawDuration < 0)) {
+      return { ok: false, reason: 'invalid-input' };
+    }
   }
+  const probeUnavailable = failuresField.kind === 'unavailable'
+    || outcomesField.kind === 'unavailable'
+    || durationField.kind === 'unavailable';
+  const costLines = costLineFor(probeUnavailable ? null : (rawDuration as number | null));
+  const failures = failuresField.kind === 'value' ? (failuresField.value as readonly unknown[]) : [];
+  const outcomes = outcomesField.kind === 'value' ? (outcomesField.value as readonly unknown[]) : [];
 
   // One pass over at most 512 items per array: validate and aggregate together.
   const countsByCode = new Map<string, number>();
@@ -306,6 +358,10 @@ export function evaluateAdvisoryGateReason(input: unknown, isProxy: IsProxy): Ad
       counts.failCount += 1;
     }
     outcomeCountsBySha.set(outcome.sha, counts);
+  }
+
+  if (probeUnavailable) {
+    return unknownResult(costLines);
   }
 
   const evidence: string[] = [];
