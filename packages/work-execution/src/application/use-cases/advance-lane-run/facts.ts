@@ -12,6 +12,7 @@ import {
   laneRunAttemptDispatchResult,
   laneRunAttemptPlacement,
   laneRunCiFailureRecorded,
+  laneRunCiFixRoundsUsed,
   laneRunCollectRefusalNormalized,
   laneRunDispatchedAtIso,
   laneRunGateCongestion,
@@ -31,7 +32,7 @@ import {
 } from '../../../domain/lane-run-step-facts.js';
 import { buildLaneRunStepKey, head12Of } from '../../../domain/lane-run-keys.js';
 import { readBoundedDenseArray, readDataProperty } from '../../../domain/plain-record-reads.js';
-import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import { DEFAULT_CI_FIX_ROUNDS, LANE_RUN_MAX_ROUND, type LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type {
   LaneRunAttemptFact,
   LaneRunFacts,
@@ -344,6 +345,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     worktreePhantom: worktreePhantomOf(ctx, request),
     briefCheck: review.briefCheck,
     codeReview: review.codeReview,
+    ...(review.freshReview === undefined ? {} : { freshReview: review.freshReview }),
     preMergeReview: review.preMergeReview,
     preMergeReviewWired:
       ctx.deps.sameModelFamily !== undefined &&
@@ -360,6 +362,8 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     acceptanceRejection: acceptance.acceptanceRejection,
     ci: acceptance.ci,
     ciFailureRecorded: laneRunCiFailureRecorded(entries, record.runId, record.round, head12),
+    ...ciFixFactsOf(record, state, entries),
+    ...(await ciFixAvailableOf(ctx, record, state, entries, acceptance.ci, headSha, head12)),
     pr: acceptance.pr,
     refusedStep: laneRunRefusedStep(entries, record.runId, record.round),
     collectRefusalNormalized,
@@ -383,6 +387,52 @@ function prepareRefusedAtFixRoundOf(
     laneRunPrepareRefusedAtRound(entries, record.runId, record.round + 1) ||
     laneRunPrepareRefusedAtRound(entries, record.runId, record.round)
   );
+}
+
+/** CB41: the `fixing` state of a run that has already recorded a CI-fix round's CI failure is the CI-fix round. */
+function ciFixFactsOf(
+  record: LaneRunRecord,
+  state: LaneRunStateValue,
+  entries: readonly LaneRunJournalEntryRecord[],
+): { readonly ciFixRound?: true } {
+  return state === 'fixing' && laneRunCiFixRoundsUsed(entries, record.runId) > 0 ? { ciFixRound: true } : {};
+}
+
+/**
+ * CB41: whether a quality-only CI failure may take a CI-fix round. The forge is read only when every
+ * other condition already holds: `watching-ci`, a failed head at the last review round, no CI result
+ * recorded for the head yet, and a budget (`policy.conductor.ciFixRounds`, default 1) not yet used.
+ * An unwired port, a throw or an unclear answer reads as unavailable, so the run parks as before.
+ */
+async function ciFixAvailableOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  state: LaneRunStateValue,
+  entries: readonly LaneRunJournalEntryRecord[],
+  ci: LaneRunFacts['ci'],
+  headSha: string | null,
+  head12: string | null,
+): Promise<{ readonly ciFixAvailable?: true }> {
+  const port = ctx.deps.ciFailureDetails;
+  const budget = ctx.deps.ciFixRounds ?? DEFAULT_CI_FIX_ROUNDS;
+  if (
+    port === undefined ||
+    state !== 'watching-ci' ||
+    ci !== 'failed' ||
+    headSha === null ||
+    record.round < LANE_RUN_MAX_ROUND ||
+    !Number.isSafeInteger(budget) ||
+    laneRunCiFixRoundsUsed(entries, record.runId) >= budget ||
+    laneRunCiFailureRecorded(entries, record.runId, record.round, head12)
+  ) {
+    return {};
+  }
+  try {
+    const details = await port.readHeadCiFailureDetails({ headSha });
+    return details.headSha === headSha && details.failureClass === 'quality-only' ? { ciFixAvailable: true } : {};
+  } catch {
+    return {};
+  }
 }
 
 /** PF2: the pass's phantom finding, read as a data property only; anything but `true` is no finding. */
@@ -487,6 +537,7 @@ export function refreshGatheredJournalFacts(
       fixRoundGateDriven: laneRunFixRoundGateDriven(entries, record.runId),
       briefCheck: review.briefCheck,
       codeReview: review.codeReview,
+      ...(review.freshReview === undefined ? {} : { freshReview: review.freshReview }),
       preMergeReview: review.preMergeReview,
       premergePost: laneRunPremergePost(
         entries,
@@ -497,6 +548,7 @@ export function refreshGatheredJournalFacts(
       ),
       mergeEnqueue: laneRunMergeEnqueueFact(entries, record.runId, record.round, head12),
       ciFailureRecorded: laneRunCiFailureRecorded(entries, record.runId, record.round, head12),
+      ...ciFixFactsOf(record, state, entries),
       refusedStep: laneRunRefusedStep(entries, record.runId, record.round),
       collectRefusalNormalized: laneRunCollectRefusalNormalized(entries, record.runId, record.round),
       prepareRefusedAtFixRound: prepareRefusedAtFixRoundOf(entries, record),

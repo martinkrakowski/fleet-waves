@@ -55,7 +55,9 @@ export interface LaneRunStartCapacityPort {
   /**
    * CB2b: whether the named host may run the project's lanes. A start that
    * finds a reservation already held (a retry, or one made before the host
-   * rule existed) asks before it reuses it.
+   * rule existed) asks before it reuses it. A host marked `draining` or `absent`
+   * does not serve; with `heldSlotIndex` (the held reservation's slot) a slot at
+   * or past the host's current `maxLanes` does not serve either (CB33).
    */
-  hostServesProject(hostName: string, project: ProjectHostScope): { readonly serves: true } | { readonly serves: false; readonly detail: string };
+  hostServesProject(hostName: string, project: ProjectHostScope, heldSlotIndex?: number): { readonly serves: true } | { readonly serves: false; readonly detail: string };
 }

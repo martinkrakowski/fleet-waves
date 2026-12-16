@@ -16,13 +16,16 @@ import type {
 } from '../../ports/out/ReviewRequestPort.out-port.js';
 import type { AttemptRecord, AttemptRunnerRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import type { HandoverFinding, RenderHandoverBriefInput } from '../../../domain/lane-run-handover.js';
-import { isRenderableHandoverPath, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
+import { ciIssueFindingsOf, isRenderableHandoverPath, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import {
   isLaneRunReviewUnreachableDetail,
+  LANE_RUN_STALE_BASE_MAX_ATTEMPTS,
   LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS,
+  laneRunFreshReviewFact,
+  laneRunReviewKeyFailed,
   laneRunReviewFact,
   laneRunReviewIntentIgnored,
   laneRunReviewSeatAvailability,
@@ -32,7 +35,7 @@ import { buildLaneRunStepKey, head12Of, parseLaneRunKey } from '../../../domain/
 import type { ParsedLaneRunKey } from '../../../domain/lane-run-keys.js';
 import { decideConductorReviewOutcome, reviewTransportBusyBackoffMs } from '../../../domain/lane-run-decider.js';
 import type { LaneRunRecord, LaneRunReviewRetryStep } from '../../../domain/lane-run-records.js';
-import type { LaneRunDecision, LaneRunReviewFact, LaneRunSeatFact } from '../../../domain/lane-run-decider.js';
+import type { LaneRunDecision, LaneRunFacts, LaneRunReviewFact, LaneRunSeatFact } from '../../../domain/lane-run-decider.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { AbortWorktreeRunResult, WorktreeRunState } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { RunnerForAttemptResult } from '../../../application/ports/out/RunnerForAttemptPort.out-port.js';
@@ -61,6 +64,8 @@ export interface ReviewFacts {
   readonly briefCheck: LaneRunReviewFact;
   readonly codeReview: LaneRunReviewFact;
   readonly preMergeReview: LaneRunReviewFact;
+  /** CB30: in `collecting` only, the fresh-review fact of the head; absent elsewhere. */
+  readonly freshReview?: LaneRunFacts['freshReview'];
 }
 
 /**
@@ -127,9 +132,12 @@ export function reviewFactsOf(
   const briefCheck = withSeatUsage(laneRunReviewFact(entries, record.runId, 'brief-check', head12), entries, record.runId, 'brief-check', head12);
   const codeReview = withSeatUsage(laneRunReviewFact(entries, record.runId, 'code-review', head12), entries, record.runId, 'code-review', head12);
   const preMergeReview = laneRunReviewFact(entries, record.runId, 'pre-merge', head12);
+  const freshReview = state === 'collecting' ? laneRunFreshReviewFact(entries, record.runId, head12) : null;
   const reviewSeat: LaneRunSeatFact =
     state === 'brief-check' || state === 'code-review'
       ? reviewSeatOf(ctx, record, state, entries, attemptRecords, head12)
+      : freshReview !== null
+        ? reviewSeatOf(ctx, record, freshReview.kind, entries, attemptRecords, head12)
       : state === 'awaiting-premerge' || state === 'merging'
         ? reviewSeatOf(ctx, record, 'pre-merge', entries, attemptRecords, head12)
         : { ok: false };
@@ -137,7 +145,10 @@ export function reviewFactsOf(
     state === 'accepting'
       ? secondReviewSeatOf(ctx, record, entries, attemptRecords, head12)
       : { ok: false };
-  return { reviewSeat, secondReviewSeat, briefCheck, codeReview, preMergeReview };
+  return {
+    reviewSeat, secondReviewSeat, briefCheck, codeReview, preMergeReview,
+    ...(freshReview === null ? {} : { freshReview }),
+  };
 }
 
 /**
@@ -821,9 +832,12 @@ export async function performReview(
     const existingIntent = entries.find(
       (entry) => entry.kind === 'intent' && entry.key === decision.key,
     );
+    // CB30: a key whose review already ended `review-failed` is spent (the escalation round repeats
+    // the failed review's round), so a fresh review opens the next free retry key.
     if (
       existingIntent !== undefined &&
-      laneRunReviewIntentIgnored(entries, record.runId, decision.key, existingIntent.recordedAtIso)
+      (laneRunReviewKeyFailed(entries, decision.key) ||
+        laneRunReviewIntentIgnored(entries, record.runId, decision.key, existingIntent.recordedAtIso))
     ) {
       const parsed = parseLaneRunKey(decision.key);
       if (parsed === null || parsed.kind !== 'step') {
@@ -996,6 +1010,12 @@ export async function performReview(
         ? priorRetry.count
         : 0;
     const nextCount = priorCount + 1;
+    // CRI C6: a workspace base that is not the run's recorded base cannot heal by waiting. Two
+    // consecutive mismatches on the same head park `stale-base`, so the retry-budget exemption
+    // never loops, whichever transport raised it.
+    if (outcome.detail === 'review-base-mismatch' && nextCount >= LANE_RUN_STALE_BASE_MAX_ATTEMPTS && !inFlight) {
+      return performPark(ctx, record, 'stale-base', null, gathered.facts.state, request);
+    }
     if (nextCount >= LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS && !inFlight) {
       return performPark(ctx, record, 'review-seat-unavailable', null, gathered.facts.state, request);
     }
@@ -2475,6 +2495,34 @@ async function fixPrepareGateReviewFindingsStep(
 }
 
 /**
+ * CB41: the CI-fix round's brief lists the forge's quality issues (rule, file, line, message) read at the
+ * failed head through `CiFailureDetailsPort`. Bounded, screened text that is rendered as data and never
+ * executed. Only the CI-fix round reads the forge; an unwired port, a throw or an empty list adds nothing,
+ * and the brief keeps its bare `ci-failed` fix.
+ */
+async function fixPrepareCiIssuesStep(
+  shared: FixPrepareWired,
+  context: FixPrepareContext,
+): Promise<readonly HandoverFinding[]> {
+  const port = shared.ctx.deps.ciFailureDetails;
+  if (
+    port === undefined ||
+    shared.gathered.facts.ciFixRound !== true ||
+    context.failure.reasonCode !== 'ci-failed' ||
+    !isArtifactBearing(context.prior)
+  ) {
+    return [];
+  }
+  const headSha = context.prior.artifacts.headCommit;
+  try {
+    const details = await port.readHeadCiFailureDetails({ headSha });
+    return details.headSha === headSha ? ciIssueFindingsOf(details.issues) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Step 14: the frozen acceptance spec's argv, trusted only through the
  * value object; an invalid spec refuses the prepare.
  */
@@ -2805,6 +2853,7 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
   if (gateFindings.status === 'refused') {
     return gateFindings.result;
   }
+  const ciIssues = await fixPrepareCiIssuesStep(wired, context);
   const proof = await fixPrepareProofCommandsStep(wired, verified.value.manifest);
   if (proof.status === 'refused') {
     return proof.result;
@@ -2819,7 +2868,7 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     round: context.round,
     head: context.head,
     failure: context.failure,
-    findings: receiptOrParkFindingsOf(wired, [...review.value, ...gateFindings.value]),
+    findings: receiptOrParkFindingsOf(wired, [...review.value, ...gateFindings.value, ...ciIssues]),
     gate: gate.value,
     proofCommands: proof.value,
     originalBrief: original.value,
