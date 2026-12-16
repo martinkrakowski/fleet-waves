@@ -29,39 +29,148 @@ function malformed(projectId: string): Error {
   return new Error(`ProjectProfileReadAdapter received a malformed profile for ${projectId}`);
 }
 
+/**
+ * True when `value` is a plain object. Every check — including
+ * `Array.isArray`, which throws on a revoked Proxy — runs inside the
+ * try/catch, so a hostile Proxy is reported as not plain instead of letting
+ * its own TypeError escape the caller.
+ */
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+  try {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      return false;
+    }
+    const proto: unknown = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch {
     return false;
   }
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
 }
 
 function isAbsolutePath(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.startsWith('/');
 }
 
-function isClone(value: unknown): value is { path: string; worktreeRoot: string } {
-  if (!isPlainObject(value)) {
+/**
+ * A relay path: a normalised absolute path of bounded length (2..512). The
+ * length gate runs before the segment split, so an enormous string never
+ * pays for one.
+ */
+function isRelayPath(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length < 2 || value.length > 512) {
     return false;
   }
-  return isAbsolutePath(value.path) && isAbsolutePath(value.worktreeRoot);
+  if (!value.startsWith('/')) {
+    return false;
+  }
+  const segments = value.split('/').slice(1);
+  return (
+    segments.length > 0 &&
+    segments.every((segment) => segment.length > 0 && segment !== '.' && segment !== '..')
+  );
+}
+
+/** True when either path equals the other or extends it below a `/` boundary. */
+function pathsCollide(first: string, second: string): boolean {
+  return first === second || first.startsWith(second + '/') || second.startsWith(first + '/');
+}
+
+/**
+ * Reads one clone's paths from an untrusted value. Every reflection on the
+ * clone — the prototype read, the own-key enumeration and each descriptor
+ * read — is wrapped, so any thrown trap becomes a malformed-profile error
+ * and no getter or `get` trap ever runs. Own-key enumeration is the accepted
+ * cost: `Reflect.ownKeys` materializes all own keys before the per-clone
+ * count limit can be applied, so the bound is each clone's own-key count
+ * (refused past 8) times a constant.
+ */
+function readClone(
+  projectId: string,
+  clone: unknown,
+): { path: string; worktreeRoot: string; barePath?: string } {
+  if (!isPlainObject(clone)) {
+    throw malformed(projectId);
+  }
+  const holder = clone as object;
+  let ownKeys: PropertyKey[];
+  try {
+    ownKeys = Reflect.ownKeys(holder);
+  } catch {
+    throw malformed(projectId);
+  }
+  if (ownKeys.length > 8) {
+    throw malformed(projectId);
+  }
+  // Reads one field as a data property: missing omits, an accessor or a
+  // thrown reflection is malformed.
+  const dataValue = (name: string): { present: boolean; value: unknown } => {
+    try {
+      const descriptor = Object.getOwnPropertyDescriptor(holder, name);
+      if (descriptor === undefined) {
+        return { present: false, value: undefined };
+      }
+      if (descriptor.get !== undefined || descriptor.set !== undefined) {
+        throw malformed(projectId);
+      }
+      return { present: true, value: descriptor.value };
+    } catch {
+      throw malformed(projectId);
+    }
+  };
+  const pathRead = dataValue('path');
+  const worktreeRead = dataValue('worktreeRoot');
+  if (!isAbsolutePath(pathRead.value) || !isAbsolutePath(worktreeRead.value)) {
+    throw malformed(projectId);
+  }
+  const path = pathRead.value as string;
+  const worktreeRoot = worktreeRead.value as string;
+  const bareRead = dataValue('barePath');
+  if (bareRead.present) {
+    if (!isRelayPath(bareRead.value)) {
+      throw malformed(projectId);
+    }
+    const barePath = bareRead.value as string;
+    if (pathsCollide(barePath, path) || pathsCollide(barePath, worktreeRoot)) {
+      throw malformed(projectId);
+    }
+  }
+  return {
+    path,
+    worktreeRoot,
+    ...(bareRead.present ? { barePath: bareRead.value as string } : {}),
+  };
 }
 
 function readClones(
   projectId: string,
   value: unknown,
-): Readonly<Record<string, { path: string; worktreeRoot: string }>> {
+): Readonly<Record<string, { path: string; worktreeRoot: string; barePath?: string }>> {
   if (!isPlainObject(value)) {
     throw malformed(projectId);
   }
-  const copy: Record<string, { path: string; worktreeRoot: string }> = {};
-  for (const [key, clone] of Object.entries(value)) {
-    if (!isValidHostName(key) || !isClone(clone)) {
+  const copy: Record<string, { path: string; worktreeRoot: string; barePath?: string }> = {};
+  let ownKeys: PropertyKey[];
+  try {
+    ownKeys = Reflect.ownKeys(value as object);
+  } catch {
+    throw malformed(projectId);
+  }
+  for (const key of ownKeys) {
+    if (typeof key !== 'string' || !isValidHostName(key)) {
+      throw malformed(projectId);
+    }
+    let cloneValue: unknown;
+    try {
+      const descriptor = Object.getOwnPropertyDescriptor(value as object, key);
+      if (descriptor === undefined || descriptor.get !== undefined || descriptor.set !== undefined) {
+        throw malformed(projectId);
+      }
+      cloneValue = descriptor.value;
+    } catch {
       throw malformed(projectId);
     }
     Object.defineProperty(copy, key, {
-      value: { path: clone.path, worktreeRoot: clone.worktreeRoot },
+      value: readClone(projectId, cloneValue),
       enumerable: true,
       writable: true,
       configurable: true,
@@ -97,7 +206,20 @@ function mapProfile(projectId: string, profile: Record<string, unknown>): Projec
   if (typeof profile.repository !== 'string') {
     throw malformed(projectId);
   }
-  const clones = readClones(projectId, profile.clones);
+  // The clones property is read through its own descriptor, wrapped, so a
+  // throwing reflection or an accessor on it becomes a malformed-profile
+  // error and the getter never runs.
+  let clonesValue: unknown;
+  try {
+    const clonesDescriptor = Object.getOwnPropertyDescriptor(profile, 'clones');
+    if (clonesDescriptor === undefined || clonesDescriptor.get !== undefined || clonesDescriptor.set !== undefined) {
+      throw malformed(projectId);
+    }
+    clonesValue = clonesDescriptor.value;
+  } catch {
+    throw malformed(projectId);
+  }
+  const clones = readClones(projectId, clonesValue);
   if (!isStringArray(profile.gateProcedures)) {
     throw malformed(projectId);
   }

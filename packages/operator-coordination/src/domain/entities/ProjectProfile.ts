@@ -11,6 +11,7 @@
 
 import { isValidHostName } from '@fleet/shared';
 import type {
+  ProjectCloneRecord,
   ProjectGeneratorStateRecord,
   ProjectGeneratorStateValue,
   ProjectProfileInput,
@@ -39,7 +40,7 @@ export type {
 const FORBIDDEN_FIELD_PATTERN =
   /(token|secret|credential|password|passphrase|api[-_]?key|private[-_]?key|access[-_]?key|authorization|cookie)/i;
 
-const ALLOWED_CLONE_KEYS = new Set(['path', 'worktreeRoot']);
+const ALLOWED_CLONE_KEYS = new Set(['path', 'worktreeRoot', 'barePath']);
 const ALLOWED_PROBE_KEYS = new Set(['probedAtIso', 'probedFrom', 'checks', 'generatorState']);
 const ALLOWED_PROBE_CHECK_KEYS = new Set(['name', 'host', 'result', 'detail']);
 const ALLOWED_GENERATOR_STATE_KEYS = new Set(['state', 'generatorVersion', 'pinnedVersion']);
@@ -54,6 +55,53 @@ const VERSION_PATTERN = /^[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta|rc|next|canary
 
 /** One configured capability: supported, explicitly unsupported, or not known. */
 export type CapabilityStatus = 'supported' | 'missing' | 'unknown';
+
+/** The clone paths a profile records; `barePath` is copied only when declared. */
+type ClonePaths = {
+  readonly path: string;
+  readonly worktreeRoot: string;
+  readonly barePath?: string;
+};
+
+/** The unknown-key refusal for one clone; no value is echoed. */
+function unknownCloneKeysMessage(key: string): string {
+  return `ProjectProfile clone ${key} carries only path, worktreeRoot and barePath`;
+}
+
+/** The barePath refusal for one clone; no path value is echoed. */
+function barePathMessage(key: string): string {
+  return `ProjectProfile clone ${key} barePath must be a normalised absolute path outside the clone and the worktree root`;
+}
+
+/**
+ * A relay path: a normalised absolute path of bounded length (2..512). The
+ * length gate runs before the segment split, so an enormous string never
+ * pays for one.
+ */
+function isRelayPath(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length < 2 || value.length > 512) {
+    return false;
+  }
+  return isNormalisedAbsolutePath(value);
+}
+
+/** True when either path equals the other or extends it below a `/` boundary. */
+function pathsCollide(first: string, second: string): boolean {
+  return first === second || first.startsWith(second + '/') || second.startsWith(first + '/');
+}
+
+/**
+ * A fresh copy of one clone's paths; `barePath` is copied onto the fresh
+ * object only when declared and the key is omitted when absent, so mutating
+ * a returned holder never changes the aggregate or the next copy.
+ */
+function copyClone(clone: ClonePaths): ProjectCloneRecord {
+  return {
+    path: clone.path,
+    worktreeRoot: clone.worktreeRoot,
+    ...(clone.barePath === undefined ? {} : { barePath: clone.barePath }),
+  };
+}
 
 export class ProjectProfile {
   private constructor(private readonly record: ProjectProfileRecord) {
@@ -120,39 +168,133 @@ export class ProjectProfile {
     });
   }
 
-  private static readClones(
-    clones: ProjectProfileInput['clones'],
-  ): Readonly<Record<string, { readonly path: string; readonly worktreeRoot: string }>> {
+  private static readClones(clones: ProjectProfileInput['clones']): Readonly<Record<string, ClonePaths>> {
     const empty = clones === undefined;
     const source = empty ? {} : clones;
-    if (typeof source !== 'object' || source === null || Array.isArray(source)) {
-      throw new Error('ProjectProfile requires a clones map');
+    // Every reflection on the untrusted clones map is wrapped: a revoked
+    // Proxy can make even `Array.isArray` throw, and every such throw is the
+    // required clones-map refusal, never the trap's own error.
+    const mapError = new Error('ProjectProfile requires a clones map');
+    let mapShape = false;
+    try {
+      mapShape = typeof source === 'object' && source !== null && !Array.isArray(source);
+    } catch {
+      mapShape = false;
     }
-    const copy: Record<string, { readonly path: string; readonly worktreeRoot: string }> = {};
-    for (const [key, clone] of Object.entries(source)) {
+    if (!mapShape) {
+      throw mapError;
+    }
+    // The map's own descriptors are materialized in one guarded call, so a
+    // map getter never runs (`Object.entries` would invoke it and propagate
+    // a Proxy error). Materializing every own descriptor is the accepted
+    // enumeration cost: the whole key set is read before any entry is used,
+    // so the bound is the map's own-key count times a constant.
+    let mapDescriptors: Record<string, PropertyDescriptor>;
+    try {
+      mapDescriptors = Object.getOwnPropertyDescriptors(source);
+    } catch {
+      throw mapError;
+    }
+    const copy: Record<string, ClonePaths> = {};
+    for (const key of Object.keys(mapDescriptors)) {
+      // Object.entries only saw enumerable string keys, so a symbol key or a
+      // non-enumerable property stays ignored, as before.
+      const entry = mapDescriptors[key];
+      if (!entry.enumerable) {
+        continue;
+      }
+      if (entry.get !== undefined || entry.set !== undefined) {
+        throw mapError;
+      }
+      const clone = entry.value;
       if (!isValidHostName(key) || FORBIDDEN_FIELD_PATTERN.test(key)) {
         throw new Error(`ProjectProfile clone host name is invalid: ${key}`);
       }
-      if (typeof clone !== 'object' || clone === null || Array.isArray(clone)) {
+      // The same wrapped shape check as the map itself: a revoked Proxy as a
+      // clone value throws from `Array.isArray` and is refused with the
+      // clone's own error.
+      let cloneShape = false;
+      try {
+        cloneShape = typeof clone === 'object' && clone !== null && !Array.isArray(clone);
+      } catch {
+        cloneShape = false;
+      }
+      if (!cloneShape) {
         throw new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
       }
-      for (const cloneKey of Object.keys(clone)) {
+      const holder = clone as object;
+      // The clone's enumerable string keys are counted and checked before any
+      // descriptor or value is read. Object.keys may materialize every own key
+      // first, so the accepted cost is the clone's own-key count; no getter,
+      // setter or value read happens before the count and name checks pass.
+      // A symbol key is ignored, as before.
+      let cloneKeys: string[];
+      try {
+        cloneKeys = Object.keys(holder);
+      } catch {
+        throw new Error(unknownCloneKeysMessage(key));
+      }
+      if (cloneKeys.length > 3) {
+        throw new Error(unknownCloneKeysMessage(key));
+      }
+      for (const cloneKey of cloneKeys) {
         if (!ALLOWED_CLONE_KEYS.has(cloneKey)) {
-          throw new Error(`ProjectProfile clone ${key} carries only path and worktreeRoot`);
+          throw new Error(unknownCloneKeysMessage(key));
         }
       }
-      const { path: clonePath, worktreeRoot } = clone as {
-        path?: unknown;
-        worktreeRoot?: unknown;
+      let cloneDescriptors: Record<string, PropertyDescriptor>;
+      try {
+        cloneDescriptors = Object.getOwnPropertyDescriptors(holder);
+      } catch {
+        throw new Error(unknownCloneKeysMessage(key));
+      }
+      // Reads one clone path from the descriptors materialized after the key
+      // checks, so a getter or setter never runs.
+      const dataValue = (name: string, error: Error): { present: boolean; value: unknown } => {
+        const descriptor = cloneDescriptors[name];
+        if (descriptor === undefined) {
+          return { present: false, value: undefined };
+        }
+        if (descriptor.get !== undefined || descriptor.set !== undefined) {
+          throw error;
+        }
+        return { present: true, value: descriptor.value };
       };
-      if (!isNormalisedAbsolutePath(clonePath) || !isNormalisedAbsolutePath(worktreeRoot)) {
+      const pathRead = dataValue(
+        'path',
+        new Error(`ProjectProfile clone ${key} requires normalised absolute paths`),
+      );
+      const worktreeRead = dataValue(
+        'worktreeRoot',
+        new Error(`ProjectProfile clone ${key} requires normalised absolute paths`),
+      );
+      const bareRead = dataValue('barePath', new Error(barePathMessage(key)));
+      if (!isNormalisedAbsolutePath(pathRead.value)) {
         throw new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
       }
+      if (!isNormalisedAbsolutePath(worktreeRead.value)) {
+        throw new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
+      }
+      const clonePath = pathRead.value as string;
+      const worktreeRoot = worktreeRead.value as string;
       if (worktreeRoot === clonePath || worktreeRoot.startsWith(clonePath + '/')) {
         throw new Error(`ProjectProfile clone ${key} worktreeRoot must be outside the clone`);
       }
+      if (bareRead.present) {
+        if (!isRelayPath(bareRead.value)) {
+          throw new Error(barePathMessage(key));
+        }
+        const barePath = bareRead.value as string;
+        if (pathsCollide(barePath, clonePath) || pathsCollide(barePath, worktreeRoot)) {
+          throw new Error(barePathMessage(key));
+        }
+      }
       Object.defineProperty(copy, key, {
-        value: { path: clonePath, worktreeRoot },
+        value: {
+          path: clonePath,
+          worktreeRoot,
+          ...(bareRead.present ? { barePath: bareRead.value } : {}),
+        },
         enumerable: true,
         writable: true,
         configurable: true,
@@ -305,10 +447,7 @@ export class ProjectProfile {
       ...this.record,
       runnerCapabilities: { ...this.record.runnerCapabilities },
       clones: Object.fromEntries(
-        Object.entries(this.record.clones).map(([key, clone]) => [
-          key,
-          { path: clone.path, worktreeRoot: clone.worktreeRoot },
-        ]),
+        Object.entries(this.record.clones).map(([key, clone]) => [key, copyClone(clone)]),
       ),
       gateProcedures: [...this.record.gateProcedures],
       defaultAllowedPathPrefixes: [...this.record.defaultAllowedPathPrefixes],
@@ -343,12 +482,9 @@ export class ProjectProfile {
     return this.record.status === 'active';
   }
 
-  getClones(): Readonly<Record<string, { readonly path: string; readonly worktreeRoot: string }>> {
+  getClones(): Readonly<Record<string, ProjectCloneRecord>> {
     return Object.fromEntries(
-      Object.entries(this.record.clones).map(([key, clone]) => [
-        key,
-        { path: clone.path, worktreeRoot: clone.worktreeRoot },
-      ]),
+      Object.entries(this.record.clones).map(([key, clone]) => [key, copyClone(clone)]),
     );
   }
 

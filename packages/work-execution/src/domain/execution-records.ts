@@ -11,6 +11,8 @@ import type { StopReasonValue } from './value-objects/StopReason.vo.js';
 import type { SeatPlanProps, SeatPlanRole } from './value-objects/SeatPlan.vo.js';
 import { INITIAL_RECORD_SCHEMA_VERSION } from './record-schema-version.js';
 import { pullRequestRefError } from './lane-plan-sidecar.js';
+import { readExactPlainRecord, readPlainRecordWithOptionalKeys } from './plain-record-reads.js';
+import { isSafeSshHost, isValidHostName } from '@fleet/shared';
 
 /** Record schema version for stored attempt records on disk (Q5a, D6); absent reads as 1. */
 export const ATTEMPT_RECORD_SCHEMA_VERSION = INITIAL_RECORD_SCHEMA_VERSION;
@@ -202,6 +204,224 @@ export function runnerHasHostName(
   return typeof hostName === "string" && hostName.trim() !== "";
 }
 
+/**
+ * The branch handoff of one agy attempt (plan §2.5): the canonical
+ * `opencode` lane-host coordinates, the lane worktree path, the relay bare
+ * clone path, the expected parent commit, the two guard timestamps and the
+ * fetched head once the lane worktree fast-forwards. Serializable data.
+ */
+export interface AttemptHandoffRecord {
+  readonly laneHost: AttemptRunnerRecord;
+  readonly laneWorktreePath: string;
+  readonly bareClonePath: string;
+  readonly expectedParentHead: string;
+  readonly preGuardVerifiedAtIso: string | null;
+  readonly postGuardVerifiedAtIso: string | null;
+  readonly fetchedHeadCommit: string | null;
+}
+
+/** The outcome of `readAttemptHandoff`: absent, empty, valid (frozen) or invalid. */
+export type AttemptHandoffRead =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'empty' }
+  | { readonly kind: 'valid'; readonly handoff: AttemptHandoffRecord }
+  | { readonly kind: 'invalid' };
+
+const HANDOFF_KEYS = [
+  'laneHost',
+  'laneWorktreePath',
+  'bareClonePath',
+  'expectedParentHead',
+  'preGuardVerifiedAtIso',
+  'postGuardVerifiedAtIso',
+  'fetchedHeadCommit',
+] as const;
+
+const LANE_HOST_REQUIRED_KEYS = ['kind', 'remotePort', 'host', 'hostName', 'agent', 'model', 'variant'] as const;
+const LANE_HOST_OPTIONAL_KEYS = ['useFreeSeats'] as const;
+
+/** A relay path: length 2..512, checked before the segment split, then normalised absolute. */
+function isRelayHandoffPath(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length < 2 || value.length > 512) {
+    return false;
+  }
+  if (!value.startsWith('/')) {
+    return false;
+  }
+  const segments = value.split('/').slice(1);
+  return (
+    segments.length > 0 &&
+    segments.every((segment) => segment.length > 0 && segment !== '.' && segment !== '..')
+  );
+}
+
+/** True when either path equals the other or extends it below a `/` boundary. */
+function handoffPathsCollide(first: string, second: string): boolean {
+  return first === second || first.startsWith(second + '/') || second.startsWith(first + '/');
+}
+
+/** A nullable short free-text field: null, or 1..200 code units with no control code unit. */
+function isNullableShortText(value: unknown): boolean {
+  if (value === null) {
+    return true;
+  }
+  if (typeof value !== 'string' || value.length < 1 || value.length > 200) {
+    return false;
+  }
+  for (let index = 0; index < value.length; index += 1) {
+    const unit = value.charCodeAt(index);
+    if (unit < 32 || unit === 127) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const HEAD_PATTERN = /^[0-9a-f]{40}$/;
+const GUARD_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+/**
+ * Parses one `handoff` value (plan §2.5). Never throws, never runs an
+ * accessor: the two plain-record readers read values through their own
+ * descriptors, and the whole body is caught, so any reflection a hostile
+ * Proxy throws reads as `invalid`. `undefined` is absent, `null` is an
+ * explicitly cleared handoff; both stay valid outcomes, and a present bad
+ * value is `invalid`, never omitted or read as null.
+ */
+export function readAttemptHandoff(value: unknown): AttemptHandoffRead {
+  try {
+    if (value === undefined) {
+      return { kind: 'absent' };
+    }
+    if (value === null) {
+      return { kind: 'empty' };
+    }
+    const snap = readExactPlainRecord(value, HANDOFF_KEYS);
+    if (snap === null) {
+      return { kind: 'invalid' };
+    }
+    const laneHostSnap = readPlainRecordWithOptionalKeys(
+      snap.laneHost,
+      LANE_HOST_REQUIRED_KEYS,
+      LANE_HOST_OPTIONAL_KEYS,
+    );
+    if (laneHostSnap === null) {
+      return { kind: 'invalid' };
+    }
+    // `kind` is never defaulted: a missing, `agy` or wrong-case value is invalid.
+    if (laneHostSnap.kind !== 'opencode') {
+      return { kind: 'invalid' };
+    }
+    const remotePort = laneHostSnap.remotePort;
+    if (
+      remotePort !== null &&
+      (!Number.isInteger(remotePort) ||
+        (remotePort as number) < 1 ||
+        (remotePort as number) > 65535 ||
+        Object.is(remotePort, -0))
+    ) {
+      return { kind: 'invalid' };
+    }
+    const host = laneHostSnap.host;
+    if (
+      host !== null &&
+      (typeof host !== 'string' || host.length < 1 || host.length > 128 || !isSafeSshHost(host))
+    ) {
+      return { kind: 'invalid' };
+    }
+    const hostName = laneHostSnap.hostName;
+    if (hostName !== null && (typeof hostName !== 'string' || !isValidHostName(hostName))) {
+      return { kind: 'invalid' };
+    }
+    for (const field of ['agent', 'model', 'variant'] as const) {
+      if (!isNullableShortText(laneHostSnap[field])) {
+        return { kind: 'invalid' };
+      }
+    }
+    if (Object.hasOwn(laneHostSnap, 'useFreeSeats')) {
+      if (typeof laneHostSnap.useFreeSeats !== 'boolean') {
+        return { kind: 'invalid' };
+      }
+    }
+    const laneWorktreePath = snap.laneWorktreePath;
+    const bareClonePath = snap.bareClonePath;
+    if (!isRelayHandoffPath(laneWorktreePath) || !isRelayHandoffPath(bareClonePath)) {
+      return { kind: 'invalid' };
+    }
+    if (handoffPathsCollide(laneWorktreePath as string, bareClonePath as string)) {
+      return { kind: 'invalid' };
+    }
+    const expectedParentHead = snap.expectedParentHead;
+    if (
+      typeof expectedParentHead !== 'string' ||
+      expectedParentHead.length !== 40 ||
+      !HEAD_PATTERN.test(expectedParentHead)
+    ) {
+      return { kind: 'invalid' };
+    }
+    for (const field of ['preGuardVerifiedAtIso', 'postGuardVerifiedAtIso'] as const) {
+      const timestamp = snap[field];
+      if (
+        timestamp !== null &&
+        (typeof timestamp !== 'string' || timestamp.length !== 24 || !GUARD_TIMESTAMP_PATTERN.test(timestamp))
+      ) {
+        return { kind: 'invalid' };
+      }
+    }
+    const fetchedHeadCommit = snap.fetchedHeadCommit;
+    if (fetchedHeadCommit !== null) {
+      if (typeof fetchedHeadCommit !== 'string' || !HEAD_PATTERN.test(fetchedHeadCommit)) {
+        return { kind: 'invalid' };
+      }
+      if (fetchedHeadCommit === expectedParentHead) {
+        return { kind: 'invalid' };
+      }
+    }
+    const laneHost: AttemptRunnerRecord = Object.freeze({
+      kind: 'opencode',
+      remotePort: remotePort as number | null,
+      host: host as string | null,
+      hostName: hostName as string | null,
+      agent: laneHostSnap.agent as string | null,
+      model: laneHostSnap.model as string | null,
+      variant: laneHostSnap.variant as string | null,
+      ...(Object.hasOwn(laneHostSnap, 'useFreeSeats')
+        ? { useFreeSeats: laneHostSnap.useFreeSeats as boolean }
+        : {}),
+    });
+    return {
+      kind: 'valid',
+      handoff: Object.freeze({
+        laneHost,
+        laneWorktreePath: laneWorktreePath as string,
+        bareClonePath: bareClonePath as string,
+        expectedParentHead,
+        preGuardVerifiedAtIso: snap.preGuardVerifiedAtIso as string | null,
+        postGuardVerifiedAtIso: snap.postGuardVerifiedAtIso as string | null,
+        fetchedHeadCommit: fetchedHeadCommit as string | null,
+      }),
+    };
+  } catch {
+    return { kind: 'invalid' };
+  }
+}
+
+/**
+ * The lane coordinates an attempt's consumers work against (plan §2.5): the
+ * handoff's lane host and worktree path when a handoff is present, and the
+ * attempt's own runner and worktree path otherwise. Pure; not a parser.
+ */
+export function laneWorktreeOf(attempt: {
+  readonly worktreePath: string;
+  readonly runner?: AttemptRunnerRecord | null;
+  readonly handoff?: AttemptHandoffRecord | null;
+}): { readonly runner: AttemptRunnerRecord | null | undefined; readonly worktreePath: string } {
+  return {
+    runner: attempt.handoff?.laneHost ?? attempt.runner,
+    worktreePath: attempt.handoff?.laneWorktreePath ?? attempt.worktreePath,
+  };
+}
+
 /** Scoped operator seat override accepted at dispatch. */
 export interface AttemptSeatOverrideRecord {
   readonly model: string;
@@ -389,6 +609,14 @@ export interface AttemptRecord {
    * list and never a caller-supplied one.
    */
   readonly ownerDecisionReferences?: readonly string[];
+  /**
+   * The branch handoff of one agy attempt (plan §2.5): the canonical
+   * `opencode` lane-host coordinates, the lane worktree path, the relay bare
+   * clone path, the expected parent commit, the two guard timestamps and the
+   * fetched head. `null` on attempts that ran without a handoff; absent on
+   * records written before the field existed. Both stay valid.
+   */
+  readonly handoff?: AttemptHandoffRecord | null;
   readonly createdAtIso: string;
   readonly updatedAtIso: string;
 }
