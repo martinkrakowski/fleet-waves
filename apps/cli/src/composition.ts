@@ -1271,6 +1271,8 @@ export interface FleetCliRuntime {
     readonly listStalledRuns: ListStalledRunsUseCase;
     /** PT1a (SN2): raises, refreshes and clears one `stall:<runId>` attention item per stalled run. */
     readonly stallAttention: StallAttentionAdapter;
+    /** C2: raises the approved work-order expiry's keyed attention item. */
+    readonly recordAttentionItem: (body: unknown, actor: string) => Promise<unknown>;
     /** H21: flags and labels the open `fleet/run-*` pull requests no live run conducts; absent without a GitHub forge. */
     readonly orphanPullRequests?: ReconcileOrphanPullRequestsUseCaseType;
     /** PT1a: the failing gate file a verification receipt recorded, read to class a gate park. */

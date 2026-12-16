@@ -60,6 +60,7 @@ import type {
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
+import type { LaneRunResumePathPort } from '../ports/out/LaneRunAdmissionPort.out-port.js';
 import type { ForgeReadPort, PullRequestSnapshot } from '../ports/out/ForgeReadPort.out-port.js';
 
 export interface ResumeLaneRunDependencies {
@@ -92,6 +93,11 @@ export interface ResumeLaneRunDependencies {
    * a resume of a released run proceeds unchanged, as before.
    */
   readonly worktreeRecreate?: ResumeRecreateDependencies;
+  /**
+   * C1: a parked run holds no owned path, so a resume re-checks the overlap and waits (the intent stays
+   * pending, the run stays parked) while another active run owns a path. Absent → no re-check.
+   */
+  readonly resumePaths?: LaneRunResumePathPort;
 }
 
 interface ResumeFacts {
@@ -266,6 +272,11 @@ function sameLaneHeadSha(left: string | null | undefined, right: string | null |
 
 export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
   constructor(private readonly deps: ResumeLaneRunDependencies) {}
+
+  /** C1: the same use case with the resume-time path re-check wired (the admission adapter is built after it). */
+  withResumePaths(resumePaths: LaneRunResumePathPort): ResumeLaneRunUseCase {
+    return new ResumeLaneRunUseCase({ ...this.deps, resumePaths });
+  }
 
   /** The run's journal entries, projected state, strongest stop and last pending step intent: the facts both methods check against. */
   private async resumeFacts(record: LaneRunRecord): Promise<ResumeFacts> {
@@ -663,6 +674,28 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     if (snapshot === null) {
       return { outcome: 'refused', key: null, reason: 'invalid-request' };
     }
+    // C1: a parked run holds no path, so its resume re-checks the overlap. The re-check and the unpark run
+    // inside one admission critical section shared with starts, so a start cannot take a path between them.
+    // The resume re-reads the run inside the section. A busy path makes it wait: nothing is journaled and
+    // the intent stays pending.
+    const resumePaths = this.deps.resumePaths;
+    if (resumePaths !== undefined) {
+      const record = await this.deps.runRepo.get(snapshot.runId);
+      if (record !== null && record.parked !== null) {
+        const pending = await this.pendingResumeIntents(record);
+        const facts = pending.length === 0 ? null : await this.resumeFacts(record);
+        if (facts !== null && facts.state === 'parked') {
+          const guarded = await resumePaths.runResumeExclusive(snapshot.runId, () => this.applyPendingResumeUnguarded(snapshot));
+          return guarded.outcome === 'ran'
+            ? guarded.value
+            : { outcome: 'refused', key: pending[0].key as string, reason: 'resume-path-busy' };
+        }
+      }
+    }
+    return this.applyPendingResumeUnguarded(snapshot);
+  }
+
+  private async applyPendingResumeUnguarded(snapshot: ApplyPendingResumeRequest): Promise<ApplyPendingResumeResult> {
     const { runId, nowIso } = snapshot;
 
     const record = await this.deps.runRepo.get(runId);

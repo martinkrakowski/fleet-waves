@@ -487,6 +487,8 @@ export function composeConductor(input: ComposeConductorInput) {
       runJournal: laneRunJournal,
       stallAfterMinutes,
     }),
+    // C2: the approved work-order expiry raises its keyed attention item through the same store.
+    recordAttentionItem: (body: unknown, actor: string) => coordination.recordAttentionItem.recordAttentionItem(body, actor),
     // PT1a (SN2): the pass raises, refreshes and clears one `stall:<runId>` item per stalled run.
     stallAttention: new StallAttentionAdapter({
       recordAttentionItem: (body, actor) => coordination.recordAttentionItem.recordAttentionItem(body, actor),

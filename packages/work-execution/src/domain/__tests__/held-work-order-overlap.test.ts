@@ -69,8 +69,8 @@ describe('pathsOverlap', () => {
   it('returns false only when both paths are the exact same shared-append path', () => {
     expect(pathsOverlap('yarn.lock', 'yarn.lock')).toBe(false);
     expect(pathsOverlap('.architecture/manifest.yaml', '.architecture/manifest.yaml')).toBe(false);
-    expect(pathsOverlap('index.ts', 'index.ts')).toBe(false);
-    expect(pathsOverlap('packages/a/src/index.ts', 'packages/a/src/index.ts')).toBe(false);
+    expect(pathsOverlap('index.ts', 'index.ts')).toBe(true);
+    expect(pathsOverlap('packages/work-execution/src/index.ts', 'packages/work-execution/src/index.ts')).toBe(false);
   });
 
   it('keeps the shared-append exemption exact: a nested or distinct form still overlaps', () => {

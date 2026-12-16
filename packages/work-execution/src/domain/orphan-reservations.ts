@@ -16,7 +16,11 @@
  *   reservation is `skipped` (`within-grace`) and neither reported nor
  *   released; a live attempt is `skipped` (`attempt-live`).
  * - One or more runs list the attempt: released only when every listing run
- *   is terminal and the attempt is in a capacity-release state (`terminal-run`).
+ *   is terminal and the attempt is in a capacity-release state (`terminal-run`),
+ *   or when every listing run is terminal or `parked`, at least one is parked and
+ *   the attempt is in a capacity-release state (`parked-run`, CB39: a parked run
+ *   keeps its owned-path hold through its run record, not a lane slot; a resume
+ *   prepares its next attempt, which is admitted under the normal capacity rules).
  *
  * No I/O, no clock, never throws: every hostile input is classified or
  * skipped into a typed bucket, and a malformed reservation is never released.
@@ -38,6 +42,7 @@ export const MAX_RUN_SCAN = 10_000;
 /** Why a reservation landed in its bucket; one token per refusal path. */
 export type OrphanReservationReason =
   | 'terminal-run'
+  | 'parked-run'
   | 'no-run-no-attempt'
   | 'no-run-unstarted'
   | 'live-run'
@@ -86,6 +91,8 @@ export type OrphanReservationAttemptsById =
 /** The shape of an attempt the classifier reads; any other value is unreadable. */
 export interface AttemptRecordInput {
   readonly state?: AttemptStateValue | string;
+  /** Read for a `parked-run` release: an `ended` attempt counts only with an authoritative receipt. */
+  readonly completionReceipt?: { readonly authoritative?: unknown } | null;
 }
 
 export interface ClassifyOrphanReservationsInput {
@@ -446,6 +453,21 @@ function attemptStateOf(
   return stateOfAttemptValue(lookup.value);
 }
 
+/** True only when the attempt's own data property `completionReceipt.authoritative` is `true`. */
+function hasAuthoritativeReceipt(attemptsById: OrphanReservationAttemptsById, attemptId: string): boolean {
+  const lookup = lookupAttempt(attemptsById, attemptId);
+  if (lookup.kind !== 'value') {
+    return false;
+  }
+  try {
+    const attempt = snapshotPlainDataRecord(lookup.value);
+    const receipt = attempt === null ? null : snapshotPlainDataRecord(attempt['completionReceipt']);
+    return receipt !== null && receipt['authoritative'] === true;
+  } catch {
+    return false;
+  }
+}
+
 function inCapacityReleaseStates(state: string): boolean {
   return (CAPACITY_RELEASE_STATES as readonly string[]).includes(state);
 }
@@ -523,7 +545,8 @@ function classifyListed(
   if (listingStates.some((state) => state === undefined || state === 'unreadable')) {
     return entryOf(snapshot, 'unknown', 'run-state-unknown');
   }
-  if (listingStates.some((state) => !isTerminalRunState(state as LaneRunStateValue))) {
+  const parked = listingStates.some((state) => state === 'parked');
+  if (listingStates.some((state) => !isTerminalRunState(state as LaneRunStateValue) && state !== 'parked')) {
     return entryOf(snapshot, 'skipped', 'live-run');
   }
   if (context.listings.incomplete) {
@@ -533,9 +556,15 @@ function classifyListed(
   if (state === null || state === 'unreadable') {
     return entryOf(snapshot, 'unknown', 'attempt-unreadable');
   }
-  return inCapacityReleaseStates(state)
-    ? entryOf(snapshot, 'orphan', 'terminal-run')
-    : entryOf(snapshot, 'skipped', 'attempt-live');
+  if (!inCapacityReleaseStates(state)) {
+    return entryOf(snapshot, 'skipped', 'attempt-live');
+  }
+  // CB39: a parked run may resume on this attempt, so `ended` frees the slot only with an
+  // authoritative completion receipt (as ReconcileAttemptUseCase does); `collected` and `cancelled` always do.
+  if (parked && state === 'ended' && !hasAuthoritativeReceipt(context.attemptsById, snapshot.attemptId)) {
+    return entryOf(snapshot, 'skipped', 'attempt-live');
+  }
+  return entryOf(snapshot, 'orphan', parked ? 'parked-run' : 'terminal-run');
 }
 
 function classifySnapshot(snapshot: ReservationSnapshot, context: ClassifyContext): ClassifiedOrphanReservation {
