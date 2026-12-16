@@ -27,6 +27,9 @@ export type LaneRunTier = (typeof LANE_RUN_TIERS)[number];
 
 /** Round 0 is the first pass; rounds 1 and 2 are the two fix rounds (plan §3.2 "Rounds"). */
 export const LANE_RUN_MAX_ROUND = 2;
+
+/** CB41: the default CI-fix round budget when `policy.conductor.ciFixRounds` is absent. */
+export const DEFAULT_CI_FIX_ROUNDS = 1;
 export const LANE_RUN_MAX_ATTEMPTS = 32;
 
 /** `run-` followed by a ULID: no `/` or `@`, so it can never break a key. */
@@ -256,6 +259,12 @@ export interface LaneRunReviewRetryRecord {
   readonly head12: string;
   readonly count: number;
   readonly nextRetryAtIso: string;
+  /**
+   * CB43: the pass clock of the first busy/transport result of this streak (same step and head).
+   * The run parks `review-seat-unavailable` only once the streak has lasted the policy window.
+   * Absent on a record written before CB43; that reads as an unknown start (never a window park).
+   */
+  readonly firstBusyAtIso?: string;
 }
 
 /**

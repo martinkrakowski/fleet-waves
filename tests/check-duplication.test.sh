@@ -418,5 +418,32 @@ fi
 clean_stderr "$stderr"
 no_zebra "$stdout"
 
+# o. a ~45-line copy inside a new file of 2000 unique lines: the duplicated-lines density
+# (about 2 %) is under the 5 % limit, so it is reported but exits 0; the same copy among
+# only 300 unique lines (over 5 %) exits 1; --max-percent moves the limit.
+unique() { # $1 = number of distinct one-line exports
+  awk -v n="$1" 'BEGIN { for (i = 1; i <= n; i++) printf "export const u%d = %d * 7 + %d;\n", i, i, i % 13 }'
+}
+R=$T/o
+new_repo "$R"
+fixture base >"$R/packages/a/src/one.ts"
+git -C "$R" add -A >/dev/null && git -C "$R" commit -qm base
+base_o=$(git -C "$R" rev-parse HEAD)
+{ fixture copy; unique 2000; } >"$R/packages/b/src/mixed.ts"
+check "$R" "$base_o"
+if [ $rc -eq 0 ] && printf '%s\n' "$stdout" | grep -q 'duplicated block(s), '; then
+  ok 'a copy under 5 percent of the new lines exits 0 and is still reported'
+else
+  bad "a copy under 5 percent of the new lines exits 0 and is still reported (rc $rc: $stdout)"
+fi
+no_zebra "$stdout"
+{ fixture copy; unique 300; } >"$R/packages/b/src/mixed.ts"
+check "$R" "$base_o"
+if [ $rc -eq 1 ]; then ok 'a copy over 5 percent of the new lines exits 1'; else bad "a copy over 5 percent of the new lines exits 1 (rc $rc: $stdout)"; fi
+node "$SCRIPT" --root "$R" --base "$base_o" --max-percent 50 >/dev/null 2>&1
+[ $? -eq 0 ] && ok '--max-percent 50 accepts a copy under 50 percent' || bad '--max-percent 50 accepts a copy under 50 percent'
+node "$SCRIPT" --root "$R" --base "$base_o" --max-percent abc >/dev/null 2>&1
+[ $? -eq 2 ] && ok 'a non-numeric --max-percent exits 2' || bad 'a non-numeric --max-percent exits 2'
+
 [ "$fails" -eq 0 ] && echo 'check-duplication: all tests passed' || echo "check-duplication: $fails failure(s)"
 [ "$fails" -eq 0 ]

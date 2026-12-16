@@ -198,6 +198,39 @@ export function isRenderableHandoverPath(path: string): boolean {
   return findingPathRejectOf(path) === undefined && !containsSecretShape(path);
 }
 
+/** One forge-reported CI quality issue, before screening. */
+export interface CiIssueInput {
+  readonly rule: string;
+  readonly filePath: string | null;
+  readonly line: number | null;
+  readonly message: string;
+}
+
+/** CB41: at most this many CI issues become numbered fixes. */
+export const MAX_CI_ISSUE_FINDINGS = 20;
+
+/**
+ * CB41: the numbered findings of a CI quality failure. Forge text is untrusted data: an issue whose text
+ * or path has a secret shape is dropped (never the whole brief), a path that cannot be named in a handover
+ * becomes no path, and the summary is `[rule] message`. Pure; the renderer caps and fences each summary.
+ */
+export function ciIssueFindingsOf(issues: readonly CiIssueInput[]): readonly HandoverFinding[] {
+  const findings: HandoverFinding[] = [];
+  for (const issue of issues) {
+    if (findings.length >= MAX_CI_ISSUE_FINDINGS) {
+      break;
+    }
+    const summary = issue.rule === '' ? issue.message : `[${issue.rule}] ${issue.message}`;
+    if (summary === '' || containsSecretShape(summary)) {
+      continue;
+    }
+    const filePath = issue.filePath !== null && isRenderableHandoverPath(issue.filePath) ? issue.filePath : null;
+    const line = filePath !== null && issue.line !== null && Number.isInteger(issue.line) && issue.line >= 0 ? issue.line : null;
+    findings.push({ findingId: `ci-${findings.length + 1}`, severity: 'major', filePath, line, summary });
+  }
+  return findings;
+}
+
 /** The reason heading a revert section carries. */
 export const ARCHITECTURE_CONFIG_REVERT_REASON = 'architecture-config-outside-owned';
 

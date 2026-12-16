@@ -91,6 +91,7 @@ import type { GateCommand } from '../../domain/value-objects/AcceptanceSpec.vo.j
 import {
   isCiOrderedGateCommandList,
   invokesPackageScript,
+  isBaseScopedGateCommand,
   gateArgvEquals,
 } from '../../domain/ci-gate-parity.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
@@ -241,6 +242,18 @@ function ciEnvPrefix(command: GateCommand): readonly string[] {
     return CI_TEST_ENV_PREFIX;
   }
   return [];
+}
+
+/**
+ * The arguments a base-scoped gate script (duplication, matcherless expect) is run with: the
+ * request's base commit, so only the lane's own changes are judged. Empty for every other
+ * command, and for a base that is not a full object name (the script then refuses with a
+ * usage error, which fails the gate closed).
+ */
+function baseScopedArgs(command: GateCommand, baseCommit: string): readonly string[] {
+  return isBaseScopedGateCommand(command.argv) && /^[0-9a-f]{40,64}$/.test(baseCommit)
+    ? ['--base', baseCommit]
+    : [];
 }
 
 /** The owned and expected lists of one request, copied once when the request is validated. */
@@ -1881,7 +1894,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
           );
         }
         const run = await budget.run(() =>
-          this.runCommand(executor, request.worktreePath, command, index, gateSlot, ciRunState),
+          this.runCommand(executor, request.worktreePath, command, index, gateSlot, ciRunState, request.baseCommit),
         );
         return run.ok
           ? run.value
@@ -1891,7 +1904,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       // Unit GATE1: a command with CI-declared environment or the e2e
       // prerequisite and budget checks always runs; a reused receipt would
       // return before `runCommand` applies them.
-      const mustRun = ciEnvPrefix(command).length > 0;
+      const mustRun = ciEnvPrefix(command).length > 0 || isBaseScopedGateCommand(command.argv);
       const key = wiring === undefined || mustRun ? null : await this.receiptKeyFor(command, name, contextOnce);
       if (wiring === undefined || key === null) {
         return await execute();
@@ -2375,6 +2388,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     index: number,
     gateSlot: GateSlotConfiguration | undefined,
     ciRunState: CiGateRunState,
+    baseCommit: string,
   ): Promise<GatePredicateResult> {
     let started = this.nowMs();
     const name = commandName(command, index);
@@ -2424,7 +2438,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     const argv = worktreeCommandArgv(
       worktreePath,
       gateSlot,
-      [...ciEnvPrefix(command), ...command.argv],
+      [...ciEnvPrefix(command), ...command.argv, ...baseScopedArgs(command, baseCommit)],
       waitSeconds,
       isShellTestRunnerArgv(command.argv) ? command.argv[1] : undefined,
     );
