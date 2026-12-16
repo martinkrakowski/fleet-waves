@@ -294,6 +294,28 @@ describe('peer-message-records', () => {
     expect(LANE_DIFF_SECRET_PATTERNS.length).toBeGreaterThanOrEqual(17);
   });
 
+  it('a registry with a rule replaced by a non-matching one before load refuses every non-empty summary', async () => {
+    const secret = ['gh', 'p_', 'a1B2c3D4'.repeat(3)].join('');
+    try {
+      vi.resetModules();
+      const freshShared = await import('@fleet/shared');
+      const registry = freshShared.LANE_DIFF_SECRET_PATTERNS as NamedSecretPattern[];
+      const count = registry.length;
+      registry[1] = { name: registry[1]!.name, regex: /^$/ };
+      expect(registry).toHaveLength(count);
+      const fresh = await import('./peer-message-records.js');
+      expect(fresh.acceptPeerMessagePost({ ...ownerNotePost(), summary: secret }, isProxy)).toEqual({
+        ok: false,
+        code: 'secret-shape',
+      });
+      expect(
+        fresh.acceptPeerMessagePost({ ...ownerNotePost(), summary: 'An ordinary note.' }, isProxy),
+      ).toEqual({ ok: false, code: 'secret-shape' });
+    } finally {
+      vi.resetModules();
+    }
+  });
+
   it('the digest changes when any single field changes and ignores seq', () => {
     const baseFields = { seq: 1, correlationId: 'c1', subject: { runId: 'run1' } };
     const base = acceptedMessage(parsePeerMessageRecord(orchestratorNotePost(baseFields), isProxy));

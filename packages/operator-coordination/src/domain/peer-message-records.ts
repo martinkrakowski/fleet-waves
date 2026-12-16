@@ -489,20 +489,39 @@ function summaryByteLength(summary: string): number {
  * runtime, so a consumer that empties or edits it afterwards must not be able
  * to switch this module's secret refusal off.
  */
-const SECRET_SHAPE_RULES: readonly Readonly<{ source: string; flags: string }>[] = Object.freeze(
+const SECRET_SHAPE_RULES: readonly Readonly<{ name: string; source: string; flags: string }>[] = Object.freeze(
   LANE_DIFF_SECRET_PATTERNS.map((pattern) =>
-    Object.freeze({ source: pattern.regex.source, flags: pattern.regex.flags }),
+    Object.freeze({ name: pattern.name, source: pattern.regex.source, flags: pattern.regex.flags }),
   ),
 );
 
-/** The number of canonical rules the shared registry carries today. */
-const SECRET_SHAPE_RULE_MINIMUM = 17;
+/** One 32-bit FNV-1a pass over UTF-16 code units, from the given seed. */
+function fnv1a32(text: string, seed: number): number {
+  let hash = seed >>> 0;
+  for (let index = 0; index < text.length; index += 1) {
+    hash = Math.imul(hash ^ text.charCodeAt(index), 0x01000193) >>> 0;
+  }
+  return hash;
+}
+
+/** Fingerprint of every rule's name, source and flags, in registry order. */
+function secretShapeFingerprint(rules: readonly Readonly<{ name: string; source: string; flags: string }>[]): string {
+  const text = rules.map((rule) => `${rule.name}\n${rule.source}\n${rule.flags}\n`).join('');
+  const first = fnv1a32(text, 0x811c9dc5).toString(16).padStart(8, '0');
+  const second = fnv1a32(text, 0x01000193).toString(16).padStart(8, '0');
+  return `${first}${second}`;
+}
+
+/** The fingerprint of the canonical rule set this module was written against. */
+const SECRET_SHAPE_RULES_FINGERPRINT = '1023052be2721ad9';
 
 /**
- * False when the registry already held fewer rules than the canonical set when
- * this module loaded; every non-empty summary is then refused as secret-shaped.
+ * False when the registry, as it stood when this module loaded, differs in any
+ * rule's name, source or flags from the canonical set (emptied, truncated,
+ * edited or replaced); every non-empty summary is then refused as secret-shaped.
  */
-const SECRET_SHAPE_RULES_INTACT: boolean = SECRET_SHAPE_RULES.length >= SECRET_SHAPE_RULE_MINIMUM;
+const SECRET_SHAPE_RULES_INTACT: boolean =
+  secretShapeFingerprint(SECRET_SHAPE_RULES) === SECRET_SHAPE_RULES_FINGERPRINT;
 
 /**
  * Whether any canonical `LANE_DIFF_SECRET_PATTERNS` rule matches `summary`.
