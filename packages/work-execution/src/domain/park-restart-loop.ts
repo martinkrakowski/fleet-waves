@@ -128,15 +128,9 @@ function readThreshold(
 }
 
 function readThresholds(value: unknown): ParkRestartLoopThresholds | null {
-  if (value === undefined || value === null) {
-    return {
-      minParkCount: DEFAULT_PARK_RESTART_MIN_PARKS,
-      minQualifyingRuns: DEFAULT_PARK_RESTART_MIN_RUNS,
-    };
-  }
   if (!isRec(value)) return null;
-  for (const key of Reflect.ownKeys(value)) {
-    if (typeof key !== "string" || !THRESHOLD_KEYS.includes(key)) return null;
+  for (const key of Object.keys(value)) {
+    if (!THRESHOLD_KEYS.includes(key)) return null;
   }
   const minParkCount = readThreshold(value, "minParkCount", DEFAULT_PARK_RESTART_MIN_PARKS);
   if (minParkCount === null) return null;
@@ -147,8 +141,8 @@ function readThresholds(value: unknown): ParkRestartLoopThresholds | null {
 
 function readRun(value: unknown): ParkRestartLoopRunFact | null {
   if (!isRec(value)) return null;
-  for (const key of Reflect.ownKeys(value)) {
-    if (typeof key !== "string" || !RUN_KEYS.includes(key)) return null;
+  for (const key of Object.keys(value)) {
+    if (!RUN_KEYS.includes(key)) return null;
   }
   const runId = own(value, "runId");
   if (typeof runId !== "string" || runId.length === 0) return null;
@@ -195,8 +189,8 @@ function refusalForSnapshot(
 }
 
 function hasPollutingKeys(record: Rec): boolean {
-  for (const key of Reflect.ownKeys(record)) {
-    if (typeof key === "string" && POLLUTING_KEYS.includes(key)) return true;
+  for (const key of Object.keys(record)) {
+    if (POLLUTING_KEYS.includes(key)) return true;
   }
   return false;
 }
@@ -224,24 +218,25 @@ export function evaluateParkRestartLoop(
     if (!inputSnapshot.ok) return inputSnapshot.result;
     const root = inputSnapshot.value;
 
-    const tsnap = snapshotPlainData(
-      thresholds === undefined ? null : thresholds,
-      isProxy,
-      PARK_RESTART_LOOP_LIMITS,
-    );
-    const thresholdSnapshot = refusalForSnapshot(tsnap, nowIso, observedAt);
-    if (!thresholdSnapshot.ok) return thresholdSnapshot.result;
-
-    const t = readThresholds(thresholdSnapshot.value === null ? undefined : thresholdSnapshot.value);
+    // Only an absent (`undefined`) thresholds argument means defaults; an
+    // explicit `null` or any other non-record is `invalid-thresholds`.
+    let t: ParkRestartLoopThresholds | null = {
+      minParkCount: DEFAULT_PARK_RESTART_MIN_PARKS,
+      minQualifyingRuns: DEFAULT_PARK_RESTART_MIN_RUNS,
+    };
+    if (thresholds !== undefined) {
+      const tsnap = snapshotPlainData(thresholds, isProxy, PARK_RESTART_LOOP_LIMITS);
+      const thresholdSnapshot = refusalForSnapshot(tsnap, nowIso, observedAt);
+      if (!thresholdSnapshot.ok) return thresholdSnapshot.result;
+      t = readThresholds(thresholdSnapshot.value);
+    }
     if (t === null) return refusal("invalid-thresholds", observedAt, nowIso);
 
     if (!isRec(root)) return refusal("invalid-input", observedAt, nowIso);
     if (hasPollutingKeys(root)) {
       return refusal("hostile-input", observedAt, nowIso);
     }
-    const rootKeys = Reflect.ownKeys(root).filter(
-      (key): key is string => typeof key === "string",
-    );
+    const rootKeys = Object.keys(root);
     // `{ unavailable: true, reason?: string }` is an unavailable upstream probe.
     if (
       own(root, "unavailable") === true &&
@@ -269,8 +264,8 @@ export function evaluateParkRestartLoop(
       if (hasPollutingKeys(entry)) {
         return refusal("hostile-input", observedAt, nowIso);
       }
-      for (const key of Reflect.ownKeys(entry)) {
-        if (typeof key !== "string" || !RUN_KEYS.includes(key)) {
+      for (const key of Object.keys(entry)) {
+        if (!RUN_KEYS.includes(key)) {
           return refusal("malformed-field", observedAt, nowIso);
         }
       }

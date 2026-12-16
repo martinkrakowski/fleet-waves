@@ -133,6 +133,7 @@ describe('evaluateParkRestartLoop', () => {
 
   it('returns unknown (invalid-thresholds) on malformed or out-of-range thresholds', () => {
     const bad: unknown[] = [
+      null,
       'nope',
       42,
       [],
