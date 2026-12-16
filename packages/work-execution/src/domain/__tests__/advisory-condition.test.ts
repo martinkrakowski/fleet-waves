@@ -514,6 +514,15 @@ describe('material signature projection', () => {
     if (marginNegative.ok) expect(marginNegative.projectedTokens).toEqual(['margin<=0', 'margin#1-4']);
     if (marginPositive.ok && marginNegative.ok) expect(marginNegative.signature).not.toBe(marginPositive.signature);
 
+    // A fractional negative margin buckets its absolute value, not the floor of the signed value.
+    const marginFraction = computeMaterialSignature({ invariantId: 'INV2', evidence: ['margin=-4.1', 'required=1'] }, isProxy);
+    const marginWhole = computeMaterialSignature({ invariantId: 'INV2', evidence: ['margin=-4', 'required=1'] }, isProxy);
+    const marginFive = computeMaterialSignature({ invariantId: 'INV2', evidence: ['margin=-5', 'required=1'] }, isProxy);
+    expect(marginFraction.ok && marginWhole.ok && marginFive.ok).toBe(true);
+    if (marginFraction.ok) expect(marginFraction.projectedTokens).toEqual(['margin<=0', 'margin#1-4']);
+    if (marginFraction.ok && marginWhole.ok) expect(marginFraction.signature).toBe(marginWhole.signature);
+    if (marginFraction.ok && marginFive.ok) expect(marginFraction.signature).not.toBe(marginFive.signature);
+
     // INV7 keeps all four present/lapsed combinations distinct.
     const combos = ['true,true', 'true,false', 'false,true', 'false,false'].map((pair) => {
       const [present, lapsed] = pair.split(',');

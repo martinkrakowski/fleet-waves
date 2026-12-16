@@ -310,7 +310,7 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
       if (margin) {
         const value = Number(margin[1]);
         tokens.push(value > 0 ? 'margin>0' : 'margin<=0');
-        tokens.push(`margin${bucketDigitRun(String(Math.abs(Math.floor(value))))}`);
+        tokens.push(`margin${bucketDigitRun(String(Math.floor(Math.abs(value))))}`);
       }
     }
     return tokens;
