@@ -177,6 +177,8 @@ export interface AdvanceLaneRunDependencies {
   readonly newUlid: () => string;
   /** policy.conductor.stopGraceMinutes (D12); default 45. */
   readonly stopGraceMinutes?: number;
+  /** policy.conductor.reviewSeatUnavailableWindowMinutes (CB43); default 120. */
+  readonly reviewSeatUnavailableWindowMinutes?: number;
   /** policy.perLaneCostCeiling; absent = no ceiling. */
   readonly perLaneCostCeiling?: number;
   /** Dispatch a prepared attempt (K4-5); absent → `not-wired dispatch`. */

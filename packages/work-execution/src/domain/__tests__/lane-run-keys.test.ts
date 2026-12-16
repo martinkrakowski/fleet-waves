@@ -1053,10 +1053,10 @@ describe('review resume keys (RV4)', () => {
         keys.push(built.key);
       }
       expect(new Set(keys).size).toBe(10);
-      // A tenth retry is refused.
+      // A hundredth retry is refused (a review step runs to 99).
       expect(
         buildLaneRunStepKey({
-          runId: RUN_ID, round: 1, step, seatIndex: 0, attemptOrdinal: null, head12: HEAD12, retry: 10,
+          runId: RUN_ID, round: 1, step, seatIndex: 0, attemptOrdinal: null, head12: HEAD12, retry: 100,
         }).ok,
       ).toBe(false);
     }

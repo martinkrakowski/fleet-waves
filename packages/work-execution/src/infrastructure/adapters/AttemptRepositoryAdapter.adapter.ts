@@ -13,7 +13,7 @@ import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 
 import type { AttemptRecord, AttemptRunnerRecord, RunnerKind } from '../../domain/execution-records.js';
-import { ATTEMPT_RECORD_SCHEMA_VERSION } from '../../domain/execution-records.js';
+import { ATTEMPT_RECORD_SCHEMA_VERSION, readAttemptHandoff } from '../../domain/execution-records.js';
 import {
   AttemptRevisionConflictError,
   type AttemptRepositoryPort,
@@ -97,7 +97,23 @@ function normalizeRunner(runner: AttemptRunnerRecord): AttemptRunnerRecord {
   };
 }
 
+/**
+ * Copies the handoff and its nested lane host so a stored record never shares
+ * a mutable reference with a caller. Cost: one small fixed-shape object.
+ */
+function copyHandoff(record: AttemptRecord): AttemptRecord {
+  const handoff = record.handoff;
+  if (handoff === undefined || handoff === null) {
+    return record;
+  }
+  return { ...record, handoff: { ...handoff, laneHost: { ...handoff.laneHost } } };
+}
+
 function normalizeRecord(record: AttemptRecord): AttemptRecord {
+  return copyHandoff(normalizeRecordBody(record));
+}
+
+function normalizeRecordBody(record: AttemptRecord): AttemptRecord {
   // A missing or non-integer revision reads as 0, so every record coming out
   // of the repository carries an integer revision. Every writer stamps
   // `schemaVersion` (Q5a, D6).
@@ -126,7 +142,17 @@ export function parseVersionedAttemptStateRecord(raw: unknown): VersionedRecordP
   if (!isAttemptRecord(raw)) {
     return { status: 'invalid' };
   }
-  return { status: 'ok', record: normalizeRecord(raw), schemaVersion: versionCheck.schemaVersion };
+  // A stored handoff goes through the same reader as `readAttemptRecord`; an
+  // invalid value refuses the record rather than being carried through.
+  let record: AttemptRecord = raw;
+  if (raw.handoff !== undefined) {
+    const handoff = readAttemptHandoff(raw.handoff);
+    if (handoff.kind === 'invalid') {
+      return { status: 'invalid' };
+    }
+    record = { ...raw, handoff: handoff.kind === 'valid' ? handoff.handoff : null };
+  }
+  return { status: 'ok', record: normalizeRecord(record), schemaVersion: versionCheck.schemaVersion };
 }
 
 /** The reader's record parser, shared with `fleet-v2 state check`. */
@@ -230,7 +256,8 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
   async findAttemptById(attemptId: string): Promise<AttemptRecord | null> {
     const stateDir = this.options?.stateDir;
     if (stateDir === undefined) {
-      return this.inMemoryRecords.get(attemptId) ?? null;
+      const stored = this.inMemoryRecords.get(attemptId);
+      return stored === undefined ? null : copyHandoff(stored);
     }
     const target = path.join(stateDir, 'attempts.json');
     const records = await this.readRecordsFromDisk(target);
@@ -242,6 +269,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
     if (stateDir === undefined) {
       return [...this.inMemoryRecords.values()]
         .filter((record) => record.workOrderId === workOrderId)
+        .map(copyHandoff)
         .sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso));
     }
     const target = path.join(stateDir, 'attempts.json');
@@ -254,7 +282,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
   async listAllAttempts(): Promise<readonly AttemptRecord[]> {
     const stateDir = this.options?.stateDir;
     if (stateDir === undefined) {
-      return [...this.inMemoryRecords.values()].sort((a, b) =>
+      return [...this.inMemoryRecords.values()].map(copyHandoff).sort((a, b) =>
         b.updatedAtIso.localeCompare(a.updatedAtIso),
       );
     }
