@@ -177,8 +177,7 @@ export interface RecordOutOfScopeRequest {
   readonly candidateHeadSha: string;
   readonly findingIds: readonly string[];
   /** `follow-up`: the findings are re-review follow-ups, not out-of-path ones; the fixed reason and evidence reference differ. */
-  readonly basis?: 'follow-up' | 'superseded';
-  /** `superseded` (CRI C7): the receipt was discarded for an unresolvable citation and its head re-reviewed; the later receipt alone decides. */
+  readonly basis?: 'follow-up';
   readonly nowIso?: string;
 }
 
@@ -202,4 +201,19 @@ export interface ReviewRequestPort {
    * port without it never records, and every finding keeps blocking.
    */
   recordOutOfScope?(request: RecordOutOfScopeRequest): Promise<RecordOutOfScopeResult>;
+  /**
+   * CRI C7: record that a failed receipt was discarded for an unresolvable citation and its head
+   * re-reviewed. A separate fact, never a finding disposition: the assessment drops the receipt only once
+   * a later receipt for the head and kind has passed. Optional: a port without it never records.
+   */
+  recordSupersession?(request: RecordSupersessionRequest): Promise<RecordOutOfScopeResult>;
+}
+
+export interface RecordSupersessionRequest {
+  readonly attemptId: string;
+  readonly candidateHeadSha: string;
+  readonly receiptId: string;
+  /** The run-journal key of the re-review expected to supersede the receipt. */
+  readonly supersedingReviewKey: string;
+  readonly nowIso?: string;
 }

@@ -1,6 +1,6 @@
 /** CRI C7: the post-review citation check of a code-review receipt (the journal-derived, once-per-head re-review). */
 
-import { head12Of, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
+import { buildLaneRunStepKey, head12Of, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import { invalidBlockingCitations, REVIEW_CITATION_INVALID_DETAIL } from '../../../domain/review-citation.js';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { ReviewRequestFinding } from '../../ports/out/ReviewRequestPort.out-port.js';
@@ -71,14 +71,16 @@ export async function citationDecisionOf(
   step: string,
   prior: AttemptRecord,
   head: string,
-  receipt: { readonly findings: readonly ReviewRequestFinding[] },
+  receipt: { readonly receiptId: string; readonly findings: readonly ReviewRequestFinding[] },
   mappedReasonCode: string,
+  reviewedKey: string,
 ): Promise<{ readonly reReview: boolean; readonly stands: boolean }> {
   if (step !== 'code-review' || mappedReasonCode !== 'review-failed') {
     return { reReview: false, stands: false };
   }
   const citation = await citationCheckOf(ctx, runId, prior, head, receipt.findings);
-  if (citation === 'reReview' && !(await supersedeReceipt(ctx, prior, head, receipt.findings))) {
+  const nextKey = nextReviewKeyOf(reviewedKey);
+  if (citation === 'reReview' && (nextKey === null || !(await supersedeReceipt(ctx, prior, head, receipt.receiptId, nextKey)))) {
     // Without the supersede the discarded receipt would keep blocking acceptance after a passing
     // re-review, so the re-review is not asked for: the receipt stands as it does today.
     return { reReview: false, stands: false };
@@ -87,26 +89,35 @@ export async function citationDecisionOf(
 }
 
 /**
- * Marks the discarded receipt's blocking findings superseded in the evidence assessment, so only the
- * re-review's receipt for the head decides acceptance. The receipt and its journal result stay for audit.
- * False when the port cannot record it.
+ * Records the supersession fact for the discarded receipt (never a finding disposition): the assessment
+ * drops it only once a later receipt for the head and kind has passed, so a head whose re-review is
+ * unavailable or fails stays blocked by it. The receipt and its journal result stay for audit. False when
+ * the fact cannot be recorded.
  */
 async function supersedeReceipt(
   ctx: AdvanceStepContext,
   prior: AttemptRecord,
   head: string,
-  findings: readonly ReviewRequestFinding[],
+  receiptId: string,
+  supersedingReviewKey: string,
 ): Promise<boolean> {
   const port = ctx.deps.reviewRequest;
-  const findingIds = findings
-    .filter((finding) => finding.severity === 'blocker' || finding.severity === 'major')
-    .map((finding) => finding.findingId);
-  if (port?.recordOutOfScope === undefined || findingIds.length === 0) {
+  if (port?.recordSupersession === undefined) {
     return false;
   }
   try {
-    return (await port.recordOutOfScope({ attemptId: prior.id, candidateHeadSha: head, findingIds, basis: 'superseded' })).outcome === 'recorded';
+    return (await port.recordSupersession({ attemptId: prior.id, candidateHeadSha: head, receiptId, supersedingReviewKey })).outcome === 'recorded';
   } catch {
     return false;
   }
+}
+
+/** The key the decider's one retry will give the re-review: the reviewed key with its retry bumped. */
+function nextReviewKeyOf(reviewedKey: string): string | null {
+  const parsed = parseLaneRunKey(reviewedKey);
+  if (parsed === null || parsed.kind !== 'step') {
+    return null;
+  }
+  const built = buildLaneRunStepKey({ ...parsed, retry: (parsed.retry ?? 0) + 1 });
+  return built.ok ? built.key : null;
 }

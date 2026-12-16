@@ -19,6 +19,7 @@ import {
   REVIEW_UNAVAILABLE_CODES,
   REVIEW_UNKNOWN_REASONS,
   type RecordFindingDispositionPort,
+  type RecordReviewSupersessionPort,
   type RequestIndependentReviewPort,
   type RequestIndependentReviewRequest,
   type ReviewKind,
@@ -45,6 +46,7 @@ import type {
   FindReviewReceiptRequest,
   FindReviewReceiptResult,
   RecordOutOfScopeRequest,
+  RecordSupersessionRequest,
   RecordOutOfScopeResult,
   ReReviewContext,
   ReReviewPriorFinding,
@@ -379,7 +381,6 @@ function isAttemptSubjectBoundTo(
 /** The fixed out-of-scope reason (KF-33b2): never reviewer text. */
 const OUT_OF_SCOPE_REASON = 'not a file this lane changed (conductor scope rule)';
 /** The fixed follow-up reason (owner decision 2026-12-15): never reviewer text. */
-const SUPERSEDED_REASON = 'receipt discarded for an unresolvable citation; the head was re-reviewed (conductor citation rule)';
 const FOLLOW_UP_REASON = 'new finding outside the re-review scope; recorded as a follow-up (conductor re-review rule)';
 
 const MAX_RE_REVIEW_FINDINGS = 50;
@@ -447,6 +448,8 @@ export interface ReviewRequestDelegates {
   readonly inspectAcceptanceEvidence?: InspectAcceptanceEvidencePort['inspectAcceptanceEvidence'];
   /** KF-33b2: the evidence context's disposition recorder, one id per call. */
   readonly recordFindingDisposition?: RecordFindingDispositionPort['recordFindingDisposition'];
+  /** CRI C7: the evidence context's receipt-supersession record. */
+  readonly recordReviewSupersession?: RecordReviewSupersessionPort['recordReviewSupersession'];
   /**
    * RV4: archive a screened transport diagnostic under `review-transport-<requestId>`
    * when a rejected review carried one. Optional: absent skips the archive and the
@@ -1988,10 +1991,8 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
     if (!valid) {
       return { outcome: 'refused' };
     }
-    const basis = ownValue(request, 'basis');
-    const followUp = basis === 'follow-up';
-    const superseded = basis === 'superseded';
-    const evidenceRef = (superseded ? 'superseded:' : followUp ? 'followup:' : 'scope:') + request.candidateHeadSha.slice(0, 12);
+    const followUp = ownValue(request, 'basis') === 'follow-up';
+    const evidenceRef = (followUp ? 'followup:' : 'scope:') + request.candidateHeadSha.slice(0, 12);
     const recordedAtIso = request.nowIso ?? new Date().toISOString();
     for (const findingId of request.findingIds) {
       const disposition: FindingDispositionRecord = {
@@ -2000,7 +2001,7 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
         findingId,
         candidateHeadSha: request.candidateHeadSha,
         state: 'out-of-scope',
-        reason: superseded ? SUPERSEDED_REASON : followUp ? FOLLOW_UP_REASON : OUT_OF_SCOPE_REASON,
+        reason: followUp ? FOLLOW_UP_REASON : OUT_OF_SCOPE_REASON,
         evidenceRef,
         recordedBy: 'conductor',
         recordedAtIso,
@@ -2015,5 +2016,32 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
       }
     }
     return { outcome: 'recorded' };
+  }
+
+  /** CRI C7: records the supersession fact through the delegate; any rejection, throw or missing delegate refuses. */
+  async recordSupersession(request: RecordSupersessionRequest): Promise<RecordOutOfScopeResult> {
+    const delegate = this.delegates.recordReviewSupersession;
+    try {
+      if (
+        delegate === undefined ||
+        typeof request !== 'object' || request === null ||
+        typeof request.attemptId !== 'string' || !isNonEmptyTrimmed(request.attemptId) ||
+        typeof request.candidateHeadSha !== 'string' || !HEAD_PATTERN.test(request.candidateHeadSha) ||
+        typeof request.receiptId !== 'string' || !isNonEmptyTrimmed(request.receiptId) ||
+        typeof request.supersedingReviewKey !== 'string' || !isNonEmptyTrimmed(request.supersedingReviewKey)
+      ) {
+        return { outcome: 'refused' };
+      }
+      const answered = await delegate({
+        assessmentId: assessmentIdForAttempt(request.attemptId),
+        receiptId: request.receiptId,
+        candidateHeadSha: request.candidateHeadSha,
+        supersedingReviewKey: request.supersedingReviewKey,
+        ...(request.nowIso === undefined ? {} : { nowIso: request.nowIso }),
+      });
+      return answered.outcome === 'recorded' ? { outcome: 'recorded' } : { outcome: 'refused' };
+    } catch {
+      return { outcome: 'refused' };
+    }
   }
 }

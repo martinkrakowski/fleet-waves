@@ -227,6 +227,7 @@ import {
   type OcmReviewTransportSpawn,
   OwnerDecisionAdapter,
   RecordFindingDispositionUseCase,
+  RecordReviewSupersessionUseCase,
   RecordReviewReceiptUseCase,
   RecordVerificationReceiptUseCase,
   RequestIndependentReviewUseCase,
@@ -1124,6 +1125,7 @@ export interface FleetCliRuntime {
     readonly recordVerificationReceipt: RecordVerificationReceiptUseCase;
     readonly recordReviewReceipt: RecordReviewReceiptUseCase;
     readonly recordFindingDisposition: RecordFindingDispositionUseCase;
+    readonly recordReviewSupersession: RecordReviewSupersessionUseCase;
     readonly assessHeadAcceptance: AssessHeadAcceptanceUseCase;
     readonly inspectAcceptanceEvidence: InspectAcceptanceEvidenceUseCase;
     /** CI per exact head (PC); K6 composes it. */

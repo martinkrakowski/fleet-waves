@@ -45,6 +45,7 @@ import type {
   FindReviewReceiptRequest,
   FindReviewReceiptResult,
   RecordOutOfScopeRequest,
+  RecordSupersessionRequest,
   RecordOutOfScopeResult,
   ReviewRequest,
   ReviewReceiptSummary,
@@ -1982,19 +1983,26 @@ describe('review cause codes reach the run journal (RV2)', () => {
     ).resolves.toEqual({ outcome: 'refused' });
   });
 
-  it('CRI C7: basis superseded records an out-of-scope disposition with the superseded reference and reason', async () => {
-    const recorded: Array<{ disposition: { state: string; evidenceRef: string; reason: string; findingId: string } }> = [];
+  it('CRI C7: recordSupersession passes the supersession fact to the delegate and never records a disposition', async () => {
+    const supersessions: unknown[] = [];
+    const dispositions: unknown[] = [];
     const adapter = new ReviewRequestAdapter({
       recordFindingDisposition: async (request) => {
-        recorded.push(request as never);
+        dispositions.push(request);
+        return { outcome: 'recorded' } as never;
+      },
+      recordReviewSupersession: async (request) => {
+        supersessions.push(request);
         return { outcome: 'recorded' } as never;
       },
     });
     await expect(
-      adapter.recordOutOfScope!({ attemptId: 'a', candidateHeadSha: COMMIT_A, findingIds: ['r1:f-1'], basis: 'superseded' }),
+      adapter.recordSupersession!({ attemptId: 'a', candidateHeadSha: COMMIT_A, receiptId: 'rcpt-1', supersedingReviewKey: 'k/retry1' }),
     ).resolves.toEqual({ outcome: 'recorded' });
-    expect(recorded[0]!.disposition).toMatchObject({ findingId: 'r1:f-1', state: 'out-of-scope', evidenceRef: 'superseded:' + COMMIT_A.slice(0, 12) });
-    expect(recorded[0]!.disposition.reason).toContain('unresolvable citation');
+    expect(supersessions).toEqual([expect.objectContaining({ receiptId: 'rcpt-1', supersedingReviewKey: 'k/retry1', candidateHeadSha: COMMIT_A })]);
+    expect(dispositions).toEqual([]);
+    await expect(adapter.recordSupersession!({ attemptId: 'a', candidateHeadSha: 'bad', receiptId: 'r', supersedingReviewKey: 'k' })).resolves.toEqual({ outcome: 'refused' });
+    await expect(new ReviewRequestAdapter({}).recordSupersession!({ attemptId: 'a', candidateHeadSha: COMMIT_A, receiptId: 'r', supersedingReviewKey: 'k' })).resolves.toEqual({ outcome: 'refused' });
   });
 
   it('RV2 fix (Luna 1): a findingIds array with a hole is refused before any disposition is recorded', async () => {
@@ -4530,7 +4538,7 @@ describe('CRI C7: a blocking finding with an unresolvable citation gets one re-r
       artifactPort: { ...harness.deps.artifactPort, readFileLineCount: async () => 40 },
       reviewRequest: {
         ...harness.deps.reviewRequest,
-        recordOutOfScope: async (request: RecordOutOfScopeRequest): Promise<RecordOutOfScopeResult> => {
+        recordSupersession: async (request: RecordSupersessionRequest): Promise<RecordOutOfScopeResult> => {
           superseded.push(request);
           return { outcome: 'recorded' };
         },
@@ -4538,7 +4546,7 @@ describe('CRI C7: a blocking finding with an unresolvable citation gets one re-r
     });
     return harness;
   }
-  const superseded: RecordOutOfScopeRequest[] = [];
+  const superseded: RecordSupersessionRequest[] = [];
 
   function answerWith(harness: Harness, ...rounds: ReadonlyArray<readonly ReviewRequestFinding[]>): void {
     let call = 0;
@@ -4562,7 +4570,7 @@ describe('CRI C7: a blocking finding with an unresolvable citation gets one re-r
     expect(second).toMatchObject({ outcome: 'acted', step: 'code-review', key: reviewKey('code-review', 0, HEAD12_A) + '/retry1' });
     expect(harness.reviewRequests.filter((request) => request.kind === 'code-review')).toHaveLength(2);
     // The discarded receipt's blocking finding is superseded (kept in the journal), so only the re-review decides.
-    expect(superseded).toEqual([expect.objectContaining({ findingIds: ['finding-fake-file'], basis: 'superseded', candidateHeadSha: COMMIT_A })]);
+    expect(superseded).toEqual([expect.objectContaining({ receiptId: expect.stringContaining('rcpt-'), supersedingReviewKey: reviewKey('code-review', 0, HEAD12_A) + '/retry1', candidateHeadSha: COMMIT_A })]);
     // The re-review passed: the run goes on to acceptance, with the discarded receipt in the journal as review-unknown.
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'accepting' });
     expect((await harness.runJournal.listForRun(RUN_ID)).some((entry) => entry.detail === 'citation-invalid')).toBe(true);
@@ -4579,7 +4587,7 @@ describe('CRI C7: a blocking finding with an unresolvable citation gets one re-r
 
   it('without a way to record the supersede the receipt stands and no re-review is asked for', async () => {
     const harness = await citationHarness();
-    Object.assign(harness.deps, { reviewRequest: { ...harness.deps.reviewRequest, recordOutOfScope: undefined } });
+    Object.assign(harness.deps, { reviewRequest: { ...harness.deps.reviewRequest, recordSupersession: undefined } });
     answerWith(harness, [FABRICATED_FILE]);
     expect(await advance(harness)).toMatchObject({ reasonCode: 'review-failed' });
     expect(harness.reviewRequests.filter((request) => request.kind === 'code-review')).toHaveLength(1);

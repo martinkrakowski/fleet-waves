@@ -1080,7 +1080,7 @@ export async function performReview(
   // keeps the finding and the run proceeds as before.
   const citationDecision =
     outcome.outcome === 'receipt'
-      ? await citationDecisionOf(ctx, record.runId, decision.step, latest, head, outcome.receipt, mapped.reasonCode)
+      ? await citationDecisionOf(ctx, record.runId, decision.step, latest, head, outcome.receipt, mapped.reasonCode, key)
       : { reReview: false, stands: false };
   if (citationDecision.reReview) {
     return finishReviewCleared(reviewDecision, 'completed', 'review-unknown', REVIEW_CITATION_INVALID_DETAIL);
@@ -1266,7 +1266,7 @@ export async function reconcileReview(
     // CRI C7: the same citation check as the live path, so a crash between the receipt and its journal
     // result never skips the once-per-head re-review.
     const citationDecision = await citationDecisionOf(
-      ctx, record.runId, decision.step, latest, latest.artifacts.headCommit, found.receipt, mappedReceipt.reasonCode,
+      ctx, record.runId, decision.step, latest, latest.artifacts.headCommit, found.receipt, mappedReceipt.reasonCode, decision.key,
     );
     if (citationDecision.reReview) {
       resolved = { result: 'completed', reasonCode: 'review-unknown', detail: REVIEW_CITATION_INVALID_DETAIL };
