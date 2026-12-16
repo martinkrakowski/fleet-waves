@@ -1,6 +1,9 @@
 import { randomBytes } from 'node:crypto';
 
 import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
+import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
+import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
+import { resolveReviewBase } from './ReviewBaseGuard.js';
 import type { FindingSeverity, ReviewFindingRecord, ReviewKind, ReviewUnknownReason } from '../../domain/evidence-records.js';
 import { isWholeValuePlaceholder } from '../../domain/placeholder-evidence.js';
 import {
@@ -227,6 +230,15 @@ export interface OcmReviewTransportOptions {
   readonly baseCommit?: string;
   /** Read-only diff read through the review location; paired with `baseCommit`. */
   readonly readDiff?: (fromSha: string, toSha: string) => Promise<string | null> | string | null;
+  /**
+   * CRI C6: whether the reviewer's workspace is based on `baseCommit` (the run's
+   * recorded base) at the candidate head. `false` or `null` is a stale base: the
+   * review is refused (`review-base-mismatch`) after one `reprepare`, never sent.
+   * Absent: the base is not checked.
+   */
+  readonly verifyBase?: (baseCommit: string, headSha: string) => Promise<boolean | null> | boolean | null;
+  /** Re-prepares the workspace after a base mismatch; returns the run's recorded base sha, or null. */
+  readonly reprepare?: (headSha: string) => Promise<string | null> | string | null;
 }
 
 /** Allowed tools for read-only review proof. Any other tool voids read-only verification. */
@@ -935,11 +947,12 @@ export function buildReviewPrompt(
   nonce: string,
   embeddedDiff?: string | null,
   diffUnavailable?: boolean,
+  fixDiff: string | null = null,
 ): string {
   if (request.kind === undefined) {
     return buildManualReviewPrompt(request, nonce);
   }
-  return buildKindReviewPrompt(request, nonce, embeddedDiff, diffUnavailable);
+  return buildKindReviewPrompt(request, nonce, embeddedDiff, diffUnavailable, fixDiff);
 }
 
 /** The prompt a manual review (no kind) receives; byte-for-byte the pre-kind text. */
@@ -986,6 +999,7 @@ function buildKindReviewPrompt(
   nonce: string,
   embeddedDiff?: string | null,
   diffUnavailable?: boolean,
+  fixDiff: string | null = null,
 ): string {
   const plan = requireKindPromptPlan(request.kind);
   const sections: string[] = [
@@ -1005,6 +1019,9 @@ function buildKindReviewPrompt(
   }
 
   sections.push(plan.brief ? briefInstructions(request, nonce, plan.instructions) : plan.instructions);
+  if (request.kind === 'code-review' && request.reReview !== undefined) {
+    sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
+  }
   const offeredDiff = plan.diff ? embeddedDiff : null;
 
   let diffEmbedded = false;
@@ -1014,10 +1031,11 @@ function buildKindReviewPrompt(
     } else {
       const wrappedDiff = wrapUntrusted({
         label: 'diff',
-        text: offeredDiff,
+        text: chunkLongLines(offeredDiff),
         nonce,
       });
-      sections.push(`Diff:\n${wrappedDiff}`);
+      const lineNote = longLineNoteFor(offeredDiff, chunkLongLines(offeredDiff));
+      sections.push(`Diff:\n${wrappedDiff}` + (lineNote === '' ? '' : `\n${lineNote}`));
       diffEmbedded = true;
     }
   } else if (plan.diff && diffUnavailable === true) {
@@ -1685,10 +1703,23 @@ async function resolveEmbeddedDiff(
       refusal: await unknownRefusalAfterHeadRead(options, dir, request, before, DIFF_UNAVAILABLE_REASON),
     };
   }
+  // CRI C6: the diff is computed against the run's recorded base, or not at all. The mismatch is
+  // thrown typed so the journal names it; it never becomes a review verdict.
+  const base = await resolveReviewBase(
+    {
+      baseCommit: options.baseCommit,
+      ...(options.verifyBase !== undefined ? { verifyBase: options.verifyBase } : {}),
+      ...(options.reprepare !== undefined ? { reprepare: options.reprepare } : {}),
+    },
+    request.candidateHeadSha,
+  );
+  if (base === null) {
+    throw new ReviewTransportError('The workspace base is not the run\'s recorded base', 'review-base-mismatch');
+  }
   // A thrown read is a missing diff: classify the read result uniformly.
   let read: string | null = null;
   try {
-    read = await options.readDiff(options.baseCommit, request.candidateHeadSha);
+    read = await options.readDiff(base, request.candidateHeadSha);
   } catch {
     read = null;
   }
@@ -1705,6 +1736,7 @@ async function resolveEmbeddedDiff(
   }
   return { ok: true, embeddedDiff: embedding.diff };
 }
+
 
 /** Step 5: the review spawn argv; the prompt travels as one final element. */
 function buildReviewArgv(options: OcmReviewTransportOptions, dir: string, prompt: string): string[] {
@@ -1979,7 +2011,19 @@ export function createOcmReviewTransport(
     if (!diffOutcome.ok) {
       return diffOutcome.refusal;
     }
-    const prompt = buildReviewPrompt(request, nonce, diffOutcome.embeddedDiff);
+    let fixDiff: string | null = null;
+    if (request.reReview !== undefined && request.kind === 'code-review' && options.readDiff !== undefined) {
+      try {
+        fixDiff = boundedFixDiff(await options.readDiff(request.reReview.fixBaseSha, request.candidateHeadSha));
+      } catch {
+        fixDiff = null;
+      }
+    }
+    let prompt = buildReviewPrompt(request, nonce, diffOutcome.embeddedDiff, undefined, fixDiff);
+    // The fix diff is extra context: it never pushes a prompt over the cap.
+    if (fixDiff !== null && Buffer.byteLength(prompt, 'utf8') > MAX_OCM_PROMPT_BYTES) {
+      prompt = buildReviewPrompt(request, nonce, diffOutcome.embeddedDiff);
+    }
     // The prompt travels as one argv element; Linux caps a single argument at
     // 131,072 bytes, and a larger prompt makes the spawn report E2BIG as a
     // child `error` event — classified as `transport-failed`, which is
