@@ -6,7 +6,7 @@
  * assembled at runtime from harmless fragments, so this test file itself
  * matches no `LANE_DIFF_SECRET_PATTERNS` rule.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { types } from 'node:util';
 import type { IsProxy } from '@fleet/shared';
 import { LANE_DIFF_SECRET_PATTERNS, type NamedSecretPattern } from '@fleet/shared';
@@ -272,6 +272,26 @@ describe('peer-message-records', () => {
       shared.splice(0, shared.length, ...saved);
     }
     expect(shared).toHaveLength(saved.length);
+  });
+
+  it('a registry emptied before this module loads refuses every non-empty summary', async () => {
+    const secret = ['gh', 'p_', 'a1B2c3D4'.repeat(3)].join('');
+    try {
+      vi.resetModules();
+      const freshShared = await import('@fleet/shared');
+      (freshShared.LANE_DIFF_SECRET_PATTERNS as NamedSecretPattern[]).splice(0);
+      const fresh = await import('./peer-message-records.js');
+      expect(fresh.acceptPeerMessagePost({ ...ownerNotePost(), summary: secret }, isProxy)).toEqual({
+        ok: false,
+        code: 'secret-shape',
+      });
+      expect(
+        fresh.acceptPeerMessagePost({ ...ownerNotePost(), summary: 'An ordinary note.' }, isProxy),
+      ).toEqual({ ok: false, code: 'secret-shape' });
+    } finally {
+      vi.resetModules();
+    }
+    expect(LANE_DIFF_SECRET_PATTERNS.length).toBeGreaterThanOrEqual(17);
   });
 
   it('the digest changes when any single field changes and ignores seq', () => {

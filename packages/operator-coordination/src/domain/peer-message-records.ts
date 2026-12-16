@@ -495,6 +495,15 @@ const SECRET_SHAPE_RULES: readonly Readonly<{ source: string; flags: string }>[]
   ),
 );
 
+/** The number of canonical rules the shared registry carries today. */
+const SECRET_SHAPE_RULE_MINIMUM = 17;
+
+/**
+ * False when the registry already held fewer rules than the canonical set when
+ * this module loaded; every non-empty summary is then refused as secret-shaped.
+ */
+const SECRET_SHAPE_RULES_INTACT: boolean = SECRET_SHAPE_RULES.length >= SECRET_SHAPE_RULE_MINIMUM;
+
 /**
  * Whether any canonical `LANE_DIFF_SECRET_PATTERNS` rule matches `summary`.
  * Each probe is rebuilt from the load-time copy of its source and flags so no
@@ -502,6 +511,11 @@ const SECRET_SHAPE_RULES: readonly Readonly<{ source: string; flags: string }>[]
  * boolean comes out — never the matched text.
  */
 function summaryMatchesSecretShape(summary: string): boolean {
+  if (!SECRET_SHAPE_RULES_INTACT) {
+    // Fail closed: a registry that was emptied or truncated before this module
+    // loaded must not switch the refusal off.
+    return true;
+  }
   for (const pattern of SECRET_SHAPE_RULES) {
     const probe = new RegExp(pattern.source, pattern.flags);
     if (probe.test(summary)) {
