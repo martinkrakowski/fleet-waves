@@ -2,12 +2,21 @@
 // The runner and host scope of a job come only from the owner-placed registry entry resolved by the
 // request's repository, never from the request body. Every refusal is a fixed status with a fixed body;
 // nothing in a response echoes request content, ids or error text, and no handler throws.
-import { decodeLaneDispatchArgs, type JsonObject, type LaneDispatchArgs } from "@fleet/hostd-protocol";
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { join } from "node:path";
+
+import { decodeLaneDispatchArgs, decodeLaneDispatchResult, type JsonObject, type LaneDispatchArgs } from "@fleet/hostd-protocol";
 
 import { getLeaseStore, type LeaseSpec, type LeaseStore, type OutcomeRead, type RunnerTarget } from "./runner-leases.js";
 
 const JOB_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const MAX_REGISTRY_ID_LENGTH = 128;
+const MAX_REGISTRY_FILE_BYTES = 65536;
+const MAX_REGISTRY_LINES = 256;
+const END_CODE_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
+const REPOSITORY_NAME_PATTERN = /^[\x21-\x7e]+$/;
+/** The owner-placed registry file inside the state directory: one `<repository> <runnerId> <hostScope>` per line. */
+export const RUNNER_REGISTRY_FILE_NAME = "runner-registry";
 
 const REFUSAL_BODIES = {
   400: "Bad Request",
@@ -40,7 +49,7 @@ export interface RunnerJobDeps {
 
 let configuredRegistry: RunnerRegistry | null = null;
 
-/** Replace the process registry (startup and tests); null leaves every repository unknown. */
+/** Replace the process registry (startup and tests); null falls back to the owner-placed file registry. */
 export function configureRunnerRegistry(registry: RunnerRegistry | null): void {
   configuredRegistry = registry;
 }
@@ -61,10 +70,102 @@ function isRegistryId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= MAX_REGISTRY_ID_LENGTH && JOB_ID_PATTERN.test(value);
 }
 
+function parseRegistryFile(bytes: Buffer): ReadonlyMap<string, RunnerTarget> | null {
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+  const lines = text.split("\n");
+  if (lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  if (lines.length > MAX_REGISTRY_LINES) {
+    return null;
+  }
+  const entries = new Map<string, RunnerTarget>();
+  for (const line of lines) {
+    if (line === "" || line.startsWith("#")) {
+      continue;
+    }
+    const fields = line.split(" ");
+    if (fields.length !== 3) {
+      return null;
+    }
+    const [repository, runnerId, hostScope] = fields as [string, string, string];
+    if (
+      repository.length > MAX_REGISTRY_ID_LENGTH ||
+      !REPOSITORY_NAME_PATTERN.test(repository) ||
+      !isRegistryId(runnerId) ||
+      !isRegistryId(hostScope) ||
+      entries.has(repository)
+    ) {
+      return null;
+    }
+    entries.set(repository, { runnerId, hostScope });
+  }
+  return entries;
+}
+
+/**
+ * Registry over one owner-placed file. The file is re-read on every lookup, so removing an entry takes
+ * effect at once; a missing, unreadable, foreign-owned, group/world-accessible, oversized or malformed
+ * file knows no repository.
+ */
+export function createRunnerRegistryFile(filePath: string): RunnerRegistry {
+  return {
+    resolveRunnerTarget(repository: string): RunnerTarget | null {
+      let fd: number | null = null;
+      try {
+        fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        const stats = fstatSync(fd);
+        if (!stats.isFile() || stats.size > MAX_REGISTRY_FILE_BYTES || (stats.mode & 0o177) !== 0) {
+          return null;
+        }
+        if (typeof process.getuid === "function" && stats.uid !== process.getuid()) {
+          return null;
+        }
+        const buffer = Buffer.alloc(MAX_REGISTRY_FILE_BYTES + 1);
+        let total = 0;
+        while (total < buffer.length) {
+          const read = readSync(fd, buffer, total, buffer.length - total, null);
+          if (read === 0) {
+            break;
+          }
+          total += read;
+        }
+        if (total > MAX_REGISTRY_FILE_BYTES) {
+          return null;
+        }
+        return parseRegistryFile(buffer.subarray(0, total))?.get(repository) ?? null;
+      } catch {
+        return null;
+      } finally {
+        if (fd !== null) {
+          try {
+            closeSync(fd);
+          } catch {
+            // nothing to report: the result is already decided
+          }
+        }
+      }
+    },
+  };
+}
+
+/** The default registry: the owner-placed file in the state directory, or none when no state directory is set. */
+function defaultRegistry(): RunnerRegistry | null {
+  const stateDir = process.env.FLEET_STATE_DIR?.trim();
+  return stateDir === undefined || stateDir === "" || !stateDir.startsWith("/")
+    ? null
+    : createRunnerRegistryFile(join(stateDir, RUNNER_REGISTRY_FILE_NAME));
+}
+
 /** The registry entry for the repository, or null when it is absent, unreadable or malformed. */
 function resolveTarget(repository: string, deps: RunnerJobDeps): RunnerTarget | null {
   try {
-    const registry = deps.registry ?? configuredRegistry;
+    const registry = deps.registry ?? configuredRegistry ?? defaultRegistry();
     if (registry === null) {
       return null;
     }
@@ -147,6 +248,19 @@ export function handleSubmitRunnerJob(rawBody: unknown, deps: RunnerJobDeps = {}
 
 type ReadState = { readonly state: "pending" | "too-large" | "absent" } | { readonly state: "complete"; readonly outcome: JsonObject };
 
+/** The captured payload is `{ ok: true, result }` with a lane-dispatch result, or `{ ok: false, code }`; nothing else. */
+function isOutcomePayload(parsed: unknown): boolean {
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return false;
+  }
+  const keys = Object.keys(parsed).sort().join(",");
+  const { ok, result, code } = parsed as { ok?: unknown; result?: unknown; code?: unknown };
+  if (ok === true) {
+    return keys === "ok,result" && decodeLaneDispatchResult(result).ok;
+  }
+  return ok === false && keys === "code,ok" && typeof code === "string" && END_CODE_PATTERN.test(code);
+}
+
 /** A malformed or unreadable result is null, never a state. */
 function readState(read: unknown): ReadState | null {
   if (typeof read !== "object" || read === null) {
@@ -165,10 +279,7 @@ function readState(read: unknown): ReadState | null {
   }
   try {
     const parsed: unknown = JSON.parse(Buffer.from(bytes).toString("utf8"));
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      return null;
-    }
-    return { state: "complete", outcome: parsed as JsonObject };
+    return isOutcomePayload(parsed) ? { state: "complete", outcome: parsed as JsonObject } : null;
   } catch {
     return null;
   }

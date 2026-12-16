@@ -1,8 +1,8 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { JobProtocolFrame } from "@fleet/hostd-protocol";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createAuditLog } from "../../../../hostd/src/audit-log.js";
 import { createLaneDispatchHandler, type LaneDispatchLaunchRequest } from "../../../../hostd/src/handlers/lane-dispatch.js";
@@ -23,6 +23,7 @@ import {
   handleCancelRunnerJob,
   handleGetRunnerJobStatus,
   handleSubmitRunnerJob,
+  RUNNER_REGISTRY_FILE_NAME,
   resetRunnerRegistry,
   type RunnerJobAnswer,
   type RunnerJobDeps,
@@ -44,10 +45,12 @@ let store: LeaseStore;
 const deps = (over: Partial<RunnerJobDeps> = {}): RunnerJobDeps => ({ store, registry, ...over });
 
 beforeEach(() => {
+  vi.stubEnv("FLEET_STATE_DIR", "");
   store = resetLeaseStore();
   resetRunnerRegistry();
 });
 afterEach(() => {
+  vi.unstubAllEnvs();
   resetRunnerRegistry();
 });
 
@@ -170,6 +173,46 @@ describe("runner jobs: submit", () => {
     expect(store.take(TARGET)).not.toBeNull();
   });
 
+  it("reads the owner-placed registry file in the state directory by default", () => {
+    const stateDir = realpathSync(mkdtempSync(join(tmpdir(), "runner-registry-")));
+    try {
+      vi.stubEnv("FLEET_STATE_DIR", stateDir);
+      // No file: every repository is unknown.
+      expectRefusal(handleSubmitRunnerJob(body(), { store }), 404);
+
+      const file = join(stateDir, RUNNER_REGISTRY_FILE_NAME);
+      writeFileSync(file, "# owner file\norg/repo runner-1 host-1\norg/other runner-2 host-2\n", { mode: 0o600 });
+      expect(handleSubmitRunnerJob(body(), { store }).status).toBe(202);
+      expect(store.take({ runnerId: "runner-2", hostScope: "host-2" })).toBeNull();
+      expect(store.take(TARGET)).not.toBeNull();
+      expectRefusal(handleSubmitRunnerJob(body({ repository: "org/unlisted", jobId: "job-2", leaseId: "lease-2" }), { store }), 404);
+
+      // Group or world access, a malformed line, a duplicate repository or a bad id each make the whole file unusable.
+      chmodSync(file, 0o644);
+      expectRefusal(handleSubmitRunnerJob(body({ jobId: "job-3", leaseId: "lease-3" }), { store }), 404);
+      for (const content of [
+        "org/repo runner-1\n",
+        "org/repo runner-1 host-1 extra\n",
+        "org/repo runner-1 host-1\norg/repo runner-2 host-1\n",
+        "org/repo ../x host-1\n",
+        "org/repo runner-1 host-1\nbroken\n",
+      ]) {
+        writeFileSync(file, content, { mode: 0o600 });
+        chmodSync(file, 0o600);
+        expectRefusal(handleSubmitRunnerJob(body({ jobId: "job-4", leaseId: "lease-4" }), { store }), 404);
+      }
+
+      // A symlink is never followed.
+      writeFileSync(join(stateDir, "real"), "org/repo runner-1 host-1\n", { mode: 0o600 });
+      rmSync(file);
+      symlinkSync(join(stateDir, "real"), file);
+      expectRefusal(handleSubmitRunnerJob(body({ jobId: "job-5", leaseId: "lease-5" }), { store }), 404);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
   it("replayed epoch is 409 and duplicate job is 409", () => {
     expect(handleSubmitRunnerJob(body(), deps()).status).toBe(202);
     expectRefusal(handleSubmitRunnerJob(body(), deps()), 409);
@@ -214,6 +257,18 @@ describe("runner jobs: status", () => {
     expect(JSON.stringify(done)).not.toContain(grant.jobToken);
   });
 
+  it("reports a failed job's outcome code and a refused dispatch result", () => {
+    for (const payload of [
+      { ok: false, code: "timeout" },
+      { ok: true, result: { outcome: "refused", sessionId: null, reason: "not allowed" } },
+    ]) {
+      const read = () => ({ state: "complete", bytes: Buffer.from(JSON.stringify(payload)) });
+      const result = handleGetRunnerJobStatus("job-1", deps({ readOutcome: read as never }));
+      expect(result.status).toBe(200);
+      expect(result.body).toEqual({ jobId: "job-1", state: "complete", outcome: payload });
+    }
+  });
+
   it("reports an outcome too large to capture without a body", () => {
     handleSubmitRunnerJob(body(), deps());
     const grant = grantOf(store.take(TARGET));
@@ -253,6 +308,18 @@ describe("runner jobs: status", () => {
       () => complete(Buffer.from("not json")),
       () => complete(Buffer.from("[1]")),
       () => complete(Buffer.from("null")),
+      () => complete(Buffer.from("{}")),
+      () => complete(Buffer.from('{"anything":"goes"}')),
+      () => complete(Buffer.from('{"ok":true}')),
+      () => complete(Buffer.from('{"ok":true,"result":{}}')),
+      () => complete(Buffer.from('{"ok":true,"result":{"outcome":"bogus","sessionId":null,"reason":null}}')),
+      () => complete(Buffer.from('{"ok":true,"result":{"outcome":"started","sessionId":null,"reason":null}}')),
+      () => complete(Buffer.from('{"ok":true,"result":{"outcome":"refused","sessionId":null,"reason":null},"extra":1}')),
+      () => complete(Buffer.from('{"ok":"yes","result":{"outcome":"refused","sessionId":null,"reason":null}}')),
+      () => complete(Buffer.from('{"ok":false}')),
+      () => complete(Buffer.from('{"ok":false,"code":7}')),
+      () => complete(Buffer.from('{"ok":false,"code":"has space"}')),
+      () => complete(Buffer.from('{"ok":false,"code":"timeout","extra":1}')),
     ];
     for (const reader of readers) {
       const result = handleGetRunnerJobStatus("job-1", deps({ readOutcome: reader as never }));
