@@ -394,7 +394,7 @@ export function buildLiveConductorDriver(
         tunnelManagedHosts,
         runtime.runnerTunnel.upHosts?.bind(runtime.runnerTunnel),
       ),
-    isPairQuarantined: (pair) => preflightPairs.isQuarantined(pair),
+    isPairQuarantined: (pair, nowIso) => preflightPairs.isQuarantinedForAdmission(pair, nowIso),
     // B3: one admission at a time per state directory, so parallel starts do not race check, reserve and re-check.
     admissionSerializer,
     newReservationId: () => 'res-' + conductor.newUlid(),

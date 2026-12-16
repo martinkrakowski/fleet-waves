@@ -96,3 +96,35 @@ describe('PreflightRunnerPairsUseCase (C4)', () => {
     expect(failing.isQuarantined(AGY)).toBe(true);
   });
 });
+
+describe('PreflightRunnerPairsUseCase first admission after a restart (C4)', () => {
+  it('refuses a start on a failing pair without waiting for a pass, and notifies once', async () => {
+    const { useCase, attention, journal } = harness(agyFails);
+    expect(await useCase.isQuarantinedForAdmission(AGY, T1)).toBe(true);
+    expect(await useCase.isQuarantinedForAdmission(AGY, T2)).toBe(true);
+    expect(attention).toHaveLength(1);
+    expect(journal).toHaveLength(1);
+  });
+
+  it('admits a healthy pair after one probe and does not probe it again', async () => {
+    let probes = 0;
+    const { useCase } = harness(async () => {
+      probes += 1;
+      return { ok: true };
+    });
+    expect(await useCase.isQuarantinedForAdmission(OPENCODE, T1)).toBe(false);
+    expect(await useCase.isQuarantinedForAdmission(OPENCODE, T2)).toBe(false);
+    expect(probes).toBe(1);
+  });
+
+  it('shares one probe between concurrent starts and bounds a hung probe', async () => {
+    let probes = 0;
+    const { useCase } = harness(() => {
+      probes += 1;
+      return new Promise<PreflightVerdict>(() => undefined);
+    }, 25);
+    const answers = await Promise.all([useCase.isQuarantinedForAdmission(AGY, T1), useCase.isQuarantinedForAdmission(AGY, T1)]);
+    expect(answers).toEqual([true, true]);
+    expect(probes).toBe(1);
+  });
+});

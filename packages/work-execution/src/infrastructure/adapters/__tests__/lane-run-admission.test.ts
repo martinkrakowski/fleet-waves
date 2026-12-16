@@ -177,7 +177,7 @@ interface AdmissionHarnessOptions {
   /** CB39: persist the run record, run journal and execution journal here, so a second harness over it is a restart. */
   readonly stateDir?: string;
   /** C4: the preflight's quarantine, by (host, kind) pair. */
-  readonly isPairQuarantined?: (pair: { readonly host: string; readonly kind: 'opencode' | 'agy' }) => boolean;
+  readonly isPairQuarantined?: (pair: { readonly host: string; readonly kind: 'opencode' | 'agy' }, nowIso: string) => boolean | Promise<boolean>;
 }
 
 function makeHarness(options: AdmissionHarnessOptions = {}) {

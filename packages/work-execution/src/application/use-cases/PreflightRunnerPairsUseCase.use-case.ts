@@ -41,12 +41,34 @@ export type PreflightRunnerPairsResult = {
 
 export class PreflightRunnerPairsUseCase {
   private readonly health = new Map<string, PairHealth>();
+  private readonly firstProbes = new Map<string, Promise<void>>();
 
   constructor(private readonly deps: PreflightRunnerPairsDependencies) {}
 
   /** True while the pair is quarantined: admission offers it no new work. */
   isQuarantined(pair: RunnerPair): boolean {
     return (this.health.get(pairKey(pair)) ?? ADMITTED).status === 'quarantined';
+  }
+
+  /**
+   * Admission's question about a pair. A pair with no result yet (a fresh process, before its first pass
+   * has run the preflight) is unknown, not admitted: it is probed once here, within the probe bound, so a
+   * start never reserves on a broken pair ahead of the first pass. Concurrent asks share one probe.
+   */
+  async isQuarantinedForAdmission(pair: RunnerPair, nowIso: string): Promise<boolean> {
+    const key = pairKey(pair);
+    if (!this.health.has(key)) {
+      let pending = this.firstProbes.get(key);
+      if (pending === undefined) {
+        pending = this.boundedProbe(pair)
+          .then((verdict) => this.applyVerdict(pair, verdict, nowIso))
+          .then(() => undefined)
+          .finally(() => this.firstProbes.delete(key));
+        this.firstProbes.set(key, pending);
+      }
+      await pending;
+    }
+    return this.isQuarantined(pair);
   }
 
   /** Probe every pair once, apply the verdicts, and notify each change once. Never throws. */
@@ -60,18 +82,23 @@ export class PreflightRunnerPairsUseCase {
     }
     const verdicts = await Promise.all(pairs.map((pair) => this.boundedProbe(pair)));
     for (let index = 0; index < pairs.length; index += 1) {
-      const pair = pairs[index]!;
-      const key = pairKey(pair);
-      const next = nextPairHealth(this.health.get(key) ?? ADMITTED, verdicts[index]!, nowIso);
-      this.health.set(key, next.health);
-      if (next.transition.kind === 'quarantined') {
+      const key = await this.applyVerdict(pairs[index]!, verdicts[index]!, nowIso);
+      if (key !== null) {
         quarantined.push(key);
-      }
-      if (next.transition.kind !== 'none') {
-        await this.notify(pair, next.transition, nowIso);
       }
     }
     return { quarantined };
+  }
+
+  /** Record one verdict; returns the pair key when it was newly quarantined, else null. Notifies each change once. */
+  private async applyVerdict(pair: RunnerPair, verdict: PreflightVerdict, nowIso: string): Promise<string | null> {
+    const key = pairKey(pair);
+    const next = nextPairHealth(this.health.get(key) ?? ADMITTED, verdict, nowIso);
+    this.health.set(key, next.health);
+    if (next.transition.kind !== 'none') {
+      await this.notify(pair, next.transition, nowIso);
+    }
+    return next.transition.kind === 'quarantined' ? key : null;
   }
 
   private async boundedProbe(pair: RunnerPair): Promise<PreflightVerdict> {

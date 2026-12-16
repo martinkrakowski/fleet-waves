@@ -83,7 +83,7 @@ export interface LaneRunAdmissionAdapterOptions {
    * Consulted by `reserveFirst` only, like `isHostUp`; a later attempt of a run pinned to the pair
    * is unaffected. Absent means no pair is quarantined.
    */
-  readonly isPairQuarantined?: (pair: { readonly host: string; readonly kind: RunnerKind }) => boolean;
+  readonly isPairQuarantined?: (pair: { readonly host: string; readonly kind: RunnerKind }, nowIso: string) => boolean | Promise<boolean>;
   /**
    * B3: serializes the whole check, reserve and re-check sequence of one
    * admission (`createAdmissionSerializer`), so parallel starts do not race it.
@@ -170,9 +170,11 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     const tunnelUpHosts = isHostUp ? routableHosts.filter((host) => isHostUp(host.name)) : routableHosts;
     // C4: a pair the preflight quarantined is never offered, though it may be up; the pair, not the host.
     const isPairQuarantined = this.options.isPairQuarantined;
-    const availableHosts = isPairQuarantined
-      ? tunnelUpHosts.filter((host) => !isPairQuarantined({ host: host.name, kind: host.kind }))
-      : tunnelUpHosts;
+    let availableHosts = tunnelUpHosts;
+    if (isPairQuarantined) {
+      const quarantine = await Promise.all(tunnelUpHosts.map((host) => isPairQuarantined({ host: host.name, kind: host.kind }, request.nowIso)));
+      availableHosts = tunnelUpHosts.filter((_host, index) => !quarantine[index]);
+    }
     if (availableHosts.length === 0) {
       return { outcome: 'no-capacity' };
     }
