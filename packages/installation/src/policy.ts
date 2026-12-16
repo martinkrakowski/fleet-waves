@@ -1140,6 +1140,7 @@ export const CONDUCTOR_DESTRUCTIVE_REPAIR_KINDS: readonly ConductorReaperRepairK
 export const CONDUCTOR_MINUTE_BOUNDS = Object.freeze({
   stopGraceMinutes: Object.freeze({ min: 5, max: 480 }),
   phantomRunGraceMinutes: Object.freeze({ min: 1, max: 1440 }),
+  reviewSeatUnavailableWindowMinutes: Object.freeze({ min: 5, max: 1440 }),
   intervalMinutes: Object.freeze({ min: 1, max: 1440 }),
   graceMinutes: Object.freeze({ min: 4, max: 1440 }),
   staleStopMinutes: Object.freeze({ min: 5, max: 1440 }),
@@ -1480,6 +1481,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     enabled: false,
     stopGraceMinutes: 45,
     phantomRunGraceMinutes: 15,
+    reviewSeatUnavailableWindowMinutes: 120,
     premergeMode: 'human-gate',
     reaper: freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
@@ -1525,6 +1527,13 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     CONDUCTOR_MINUTE_BOUNDS.phantomRunGraceMinutes,
   );
   if (Object.hasOwn(block, 'phantomRunGraceMinutes') && phantomRunGraceMinutes === undefined) {
+    return freshDefaultConductorPolicy();
+  }
+  const reviewSeatUnavailableWindowMinutes = readBoundedInteger(
+    readOwnDataProperty(block, 'reviewSeatUnavailableWindowMinutes'),
+    CONDUCTOR_MINUTE_BOUNDS.reviewSeatUnavailableWindowMinutes,
+  );
+  if (Object.hasOwn(block, 'reviewSeatUnavailableWindowMinutes') && reviewSeatUnavailableWindowMinutes === undefined) {
     return freshDefaultConductorPolicy();
   }
   const premergeMode = readResolvedConductorPremergeMode(block);
@@ -1619,6 +1628,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     enabled,
     stopGraceMinutes: stopGraceMinutes ?? 45,
     phantomRunGraceMinutes: phantomRunGraceMinutes ?? 15,
+    reviewSeatUnavailableWindowMinutes: reviewSeatUnavailableWindowMinutes ?? 120,
     premergeMode,
     reaper: reaper ?? freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: approvedTtlMinutes ?? DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),

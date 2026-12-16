@@ -23,7 +23,6 @@ import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal
 import {
   isLaneRunReviewUnreachableDetail,
   LANE_RUN_STALE_BASE_MAX_ATTEMPTS,
-  LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS,
   laneRunFreshReviewFact,
   laneRunReviewKeyFailed,
   laneRunReviewFact,
@@ -33,7 +32,12 @@ import {
 } from '../../../domain/lane-run-review-facts.js';
 import { buildLaneRunStepKey, head12Of, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import type { ParsedLaneRunKey } from '../../../domain/lane-run-keys.js';
-import { decideConductorReviewOutcome, reviewTransportBusyBackoffMs } from '../../../domain/lane-run-decider.js';
+import {
+  decideConductorReviewOutcome,
+  REVIEW_SEAT_UNAVAILABLE_WINDOW_MINUTES_DEFAULT,
+  reviewBusyWindowElapsed,
+  reviewTransportBusyBackoffMs,
+} from '../../../domain/lane-run-decider.js';
 import type { LaneRunRecord, LaneRunReviewRetryStep } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision, LaneRunFacts, LaneRunReviewFact, LaneRunSeatFact } from '../../../domain/lane-run-decider.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
@@ -1016,12 +1020,25 @@ export async function performReview(
     if (outcome.detail === 'review-base-mismatch' && nextCount >= LANE_RUN_STALE_BASE_MAX_ATTEMPTS && !inFlight) {
       return performPark(ctx, record, 'stale-base', null, gathered.facts.state, request);
     }
-    if (nextCount >= LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS && !inFlight) {
+    // CB43: the streak starts at the first busy result of this step and head and
+    // is read from the stored record, so a restart resumes the same schedule. An
+    // older record without a start reads as starting now.
+    const firstBusyAtIso =
+      priorCount > 0 && priorRetry?.firstBusyAtIso !== undefined && Number.isFinite(Date.parse(priorRetry.firstBusyAtIso))
+        ? priorRetry.firstBusyAtIso
+        : request.nowIso;
+    if (
+      !inFlight &&
+      reviewBusyWindowElapsed(
+        firstBusyAtIso,
+        Date.parse(request.nowIso),
+        ctx.deps.reviewSeatUnavailableWindowMinutes ?? REVIEW_SEAT_UNAVAILABLE_WINDOW_MINUTES_DEFAULT,
+      )
+    ) {
       return performPark(ctx, record, 'review-seat-unavailable', null, gathered.facts.state, request);
     }
-    // At the cap an in-flight start still records the count (with the capped
-    // delay): the next state-driven pass reads `count >= 4` and parks, so the
-    // cap is never escaped by a start that runs beside the gate.
+    // An in-flight start never parks itself; it records the streak, and the
+    // next state-driven pass applies the window.
     // PF7: when the seat just journalled unavailable has a next chain entry that
     // the seat choice now picks, the fall-through is immediate (no backoff wait);
     // the count still advances, so the run's retry budget is unchanged.
@@ -1039,6 +1056,7 @@ export async function performReview(
           head12: busyHead12,
           count: nextCount,
           nextRetryAtIso,
+          firstBusyAtIso,
         },
         revision: record.revision + 1,
       },

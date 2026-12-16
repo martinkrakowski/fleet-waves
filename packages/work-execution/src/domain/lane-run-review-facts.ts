@@ -37,9 +37,6 @@ export function isLaneRunReviewUnreachableDetail(detail: string | null | undefin
 /** Consecutive `review-base-mismatch` results on one head after which the run parks `stale-base` (CRI C6). */
 export const LANE_RUN_STALE_BASE_MAX_ATTEMPTS = 2;
 
-/** Consecutive unreachable step intents allowed per generation before the seat is judged unreachable (U3/F189). */
-export const LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS = 4;
-
 /** The key's final result (any non-ambiguous outcome) reason code; `undefined` when it has none. */
 function finalReasonCodeOf(
   entries: readonly LaneRunJournalEntryRecord[],
@@ -262,13 +259,9 @@ export function laneRunReviewSeatAvailability(
  * intents are not the earliest one, so the first real review of a generation
  * counts as 0 even when its key had to use `/retryN`.
  *
- * U3/F189: `seat-busy` intents are tracked as consecutive unreachable attempts
- * instead of being dropped. While fewer than
- * `LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS`, they stay free (they never reach
- * `matching`); at the bound the latest unreachable seat is reported as
- * `no-receipt` with `retries >= 1`, so the decider stops retrying it. A
- * `review-superseded` intent is ignored without counting; any other intent
- * resets the unreachable streak.
+ * CB43: `seat-busy` and `review-superseded` intents never reach `matching` and are never
+ * counted here: the busy retry schedule and its window live on the run record
+ * (`reviewTransportRetry`), so no count of busy intents turns into a verdict.
  */
 export function laneRunReviewFact(
   entries: readonly LaneRunJournalEntryRecord[],
@@ -283,8 +276,6 @@ export function laneRunReviewFact(
   const boundary = latestReviewRetryBoundaryOf(entries, runId);
 
   const matching: Array<{ readonly key: string; readonly seatIndex: number }> = [];
-  let trailingUnreachable = 0;
-  let latestUnreachableSeatIndex: number | null = null;
 
   for (const [entryIndex, entry] of entries.entries()) {
     if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
@@ -305,26 +296,12 @@ export function laneRunReviewFact(
       continue;
     }
     if (finalReason === 'seat-busy') {
-      trailingUnreachable += 1;
-      latestUnreachableSeatIndex = parsed.seatIndex;
       continue;
     }
-    trailingUnreachable = 0;
-    latestUnreachableSeatIndex = null;
     matching.push({ key: entry.key, seatIndex: parsed.seatIndex });
   }
 
   if (matching.length === 0) {
-    if (
-      trailingUnreachable >= LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS &&
-      latestUnreachableSeatIndex !== null
-    ) {
-      return Object.freeze({
-        verdict: 'no-receipt',
-        seatIndex: latestUnreachableSeatIndex,
-        retries: 1,
-      });
-    }
     return NONE_FACT;
   }
 
@@ -347,18 +324,6 @@ export function laneRunReviewFact(
   }
 
   const retries = matching.length - 1;
-
-  if (
-    (finalReasonCode === 'review-no-receipt' || finalReasonCode === 'review-unknown') &&
-    trailingUnreachable >= LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS &&
-    latestUnreachableSeatIndex !== null
-  ) {
-    return Object.freeze({
-      verdict: 'no-receipt',
-      seatIndex: latestUnreachableSeatIndex,
-      retries: Math.max(1, matching.length),
-    });
-  }
 
   if (finalReasonCode === 'review-no-receipt' && finalDetailOf(entries, latest.key) === 'seat-none') {
     return Object.freeze({ verdict, seatIndex: latest.seatIndex, retries, seatNone: true as const });

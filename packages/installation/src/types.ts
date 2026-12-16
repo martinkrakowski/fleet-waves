@@ -432,6 +432,8 @@ export interface ConductorPolicy {
   readonly stopGraceMinutes?: number;
   /** PF2: minutes an active run may record no worktree before it parks `no-worktree`; default 15. */
   readonly phantomRunGraceMinutes?: number;
+  /** CB43: minutes of continuous reviewer busy/transport results before a run parks `review-seat-unavailable`; default 120. */
+  readonly reviewSeatUnavailableWindowMinutes?: number;
   readonly premergeMode?: ConductorPremergeMode;
   /**
    * R7a: the id of the `seats` entry a park may escalate to in a fresh session. Absent: the
@@ -527,6 +529,7 @@ export interface ResolvedConductorPolicy {
   readonly enabled: boolean;
   readonly stopGraceMinutes: number;
   readonly phantomRunGraceMinutes: number;
+  readonly reviewSeatUnavailableWindowMinutes: number;
   readonly premergeMode: ConductorPremergeMode;
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;
