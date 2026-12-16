@@ -3256,26 +3256,17 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'unknown', reason: 'clone configuration unreadable' };
     }
 
-    // 3. Probe rev-parse --verify --quiet refs/heads/<branch>: exit 1 returns
-    //    { outcome: 'already-deleted' }. A rejected executor run is an
-    //    unanswered probe: unknown, never an escape.
-    let probeRun: CommandRunResult;
-    try {
-      probeRun = await executor.run(
-        pinnedLocalGitArgv(clonePath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]),
-        { timeoutMs: GIT_TIMEOUT_MS },
-      );
-    } catch {
+    // 3. Probe the branch ref. Absent is reported only when the ref itself
+    //    is confirmed missing; an unanswered probe is unknown, never an escape.
+    const probe = await this.probeBranchRef(executor, clonePath, branch);
+    if (probe === 'unknown') {
       return { outcome: 'unknown', reason: 'git probe failed' };
     }
-    if (probeRun.exitCode === null || probeRun.error !== undefined) {
-      return { outcome: 'unknown', reason: 'git probe failed' };
-    }
-    if (probeRun.exitCode === 1) {
-      return { outcome: 'already-deleted' };
-    }
-    if (probeRun.exitCode !== 0) {
+    if (probe === 'refused') {
       return { outcome: 'refused', reason: 'git-refused' };
+    }
+    if (probe === 'absent') {
+      return { outcome: 'already-deleted' };
     }
 
     // 4. List worktrees through the hardened, bounded, exception-safe read
@@ -3318,25 +3309,59 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'unknown', reason: 'branch delete command exited non-zero' };
     }
 
-    // Re-probe rev-verify --quiet expecting exit 1 (branch should be gone).
-    let reProbeRun: CommandRunResult;
-    try {
-      reProbeRun = await executor.run(
-        pinnedLocalGitArgv(clonePath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]),
-        { timeoutMs: GIT_TIMEOUT_MS },
-      );
-    } catch {
-      return { outcome: 'unknown', reason: 're-probe failed' };
-    }
-    if (reProbeRun.exitCode === null || reProbeRun.error !== undefined) {
-      return { outcome: 'unknown', reason: 're-probe failed' };
-    }
-    if (reProbeRun.exitCode === 1) {
-      // Branch is confirmed deleted.
+    // Re-probe: the branch ref must be confirmed gone.
+    const reProbe = await this.probeBranchRef(executor, clonePath, branch);
+    if (reProbe === 'absent') {
       return { outcome: 'deleted' };
     }
-    // If re-probe exitCode === 0, the branch still exists somehow.
-    return { outcome: 'unknown', reason: 'branch still exists after delete' };
+    if (reProbe === 'present') {
+      return { outcome: 'unknown', reason: 'branch still exists after delete' };
+    }
+    return { outcome: 'unknown', reason: 're-probe failed' };
+  }
+
+  /**
+   * Whether `refs/heads/<branch>` exists. `rev-parse --verify` exits 1 both
+   * for a missing ref and for a ref whose object is missing or corrupt, so an
+   * exit 1 is confirmed with `show-ref --exists`, which answers on the ref
+   * alone (exit 2 means the ref is absent).
+   */
+  private async probeBranchRef(
+    executor: CommandExecutorPort,
+    clonePath: string,
+    branch: string,
+  ): Promise<'present' | 'absent' | 'refused' | 'unknown'> {
+    const ref = `refs/heads/${branch}`;
+    const run = async (args: readonly string[]): Promise<CommandRunResult | null> => {
+      try {
+        const result = await executor.run(pinnedLocalGitArgv(clonePath, args), {
+          timeoutMs: GIT_TIMEOUT_MS,
+        });
+        return result.exitCode === null || result.error !== undefined ? null : result;
+      } catch {
+        return null;
+      }
+    };
+
+    const verify = await run(['rev-parse', '--verify', '--quiet', ref]);
+    if (verify === null) {
+      return 'unknown';
+    }
+    if (verify.exitCode === 0) {
+      return 'present';
+    }
+    if (verify.exitCode !== 1) {
+      return 'refused';
+    }
+
+    const exists = await run(['show-ref', '--exists', ref]);
+    if (exists === null) {
+      return 'unknown';
+    }
+    if (exists.exitCode === 2) {
+      return 'absent';
+    }
+    return exists.exitCode === 0 ? 'present' : 'unknown';
   }
 
   /**

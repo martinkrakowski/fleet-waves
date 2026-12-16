@@ -405,7 +405,7 @@ describe('FANOUT-6: deleteSiblingBranch', () => {
     // delete succeeds, the re-probe answers exit 1.
     const { executor, calls } = fakeExecutor({
       [CONFIG_MARKER]: { exitCode: 0 },
-      [ref]: [{ exitCode: 0 }, { exitCode: 1 }],
+      [ref]: [{ exitCode: 0 }, { exitCode: 1 }, { exitCode: 2 }],
       [LIST_MARKER]: { stdout: listCloneOnly() },
       'branch -D': { exitCode: 0 },
     });
@@ -413,16 +413,43 @@ describe('FANOUT-6: deleteSiblingBranch', () => {
     expect(result).toEqual({ outcome: 'deleted' });
     expect(calls.some((call) => call.argv.includes('branch') && call.argv.includes('-D'))).toBe(true);
 
-    // Already deleted: the first probe answers exit 1 and nothing runs.
+    // Already deleted: the verify probe answers exit 1, show-ref confirms the
+    // ref is absent (exit 2) and nothing is deleted.
     const absent = fakeExecutor({
       [CONFIG_MARKER]: { exitCode: 0 },
-      [ref]: { exitCode: 1 },
+      [ref]: [{ exitCode: 1 }, { exitCode: 2 }],
     });
     const absentResult = await adapterWith(absent.executor).deleteSiblingBranch(
       makeSiblingBranchRequest(),
     );
     expect(absentResult).toEqual({ outcome: 'already-deleted' });
     expect(absent.calls.some((call) => call.argv.includes('branch') && call.argv.includes('-D'))).toBe(false);
+  });
+
+  it('does not report already-deleted for a ref whose object is missing', async () => {
+    const ref = `refs/heads/${BRANCH_C1}`;
+    // rev-parse exits 1 for the broken ref, show-ref still finds it, so the
+    // branch is listed, deleted and the re-probe confirms it gone.
+    const broken = fakeExecutor({
+      [CONFIG_MARKER]: { exitCode: 0 },
+      [ref]: [{ exitCode: 1 }, { exitCode: 0 }, { exitCode: 1 }, { exitCode: 2 }],
+      [LIST_MARKER]: { stdout: listCloneOnly() },
+      'branch -D': { exitCode: 0 },
+    });
+    const deleted = await adapterWith(broken.executor).deleteSiblingBranch(makeSiblingBranchRequest());
+    expect(deleted).toEqual({ outcome: 'deleted' });
+    expect(broken.calls.some((call) => call.argv.includes('branch') && call.argv.includes('-D'))).toBe(true);
+
+    // An inconclusive confirmation is unknown and deletes nothing.
+    const unclear = fakeExecutor({
+      [CONFIG_MARKER]: { exitCode: 0 },
+      [ref]: [{ exitCode: 1 }, { exitCode: 128 }],
+    });
+    const unclearResult = await adapterWith(unclear.executor).deleteSiblingBranch(
+      makeSiblingBranchRequest(),
+    );
+    expect(unclearResult).toEqual({ outcome: 'unknown', reason: 'git probe failed' });
+    expect(unclear.calls.some((call) => call.argv.includes('branch') && call.argv.includes('-D'))).toBe(false);
   });
 
   it('refuses fleet/<runId> and main', async () => {
