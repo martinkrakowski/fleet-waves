@@ -277,6 +277,20 @@ describe('evaluateParkRestartLoop', () => {
     expect(DEFAULT_PARK_RESTART_MIN_RUNS).toBe(1);
   });
 
+  it('refuses a missing isProxy detector without running Proxy traps', () => {
+    let trapped = false;
+    const trapping = new Proxy(input([run('a', 0, 3)]) as object, {
+      get(target, key, receiver) {
+        trapped = true;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const missing = undefined as unknown as typeof types.isProxy;
+    expectUnknown(evaluateParkRestartLoop(trapping, undefined, NOW, missing), 'hostile-input');
+    expect(trapped).toBe(false);
+    expectUnknown(evaluateParkRestartLoop(input([run('a', 0, 3)]), undefined, NOW, missing), 'hostile-input');
+  });
+
   it('survives a throwing isProxy detector as hostile-input', () => {
     const throwing = () => {
       throw new Error('detector');

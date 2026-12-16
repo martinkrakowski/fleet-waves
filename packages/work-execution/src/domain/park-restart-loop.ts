@@ -204,11 +204,14 @@ export function evaluateParkRestartLoop(
   input: unknown,
   thresholds: Partial<ParkRestartLoopThresholds> | undefined,
   nowIso: string,
-  isProxy: IsProxy = () => false,
+  isProxy: IsProxy,
 ): ParkRestartLoopResult {
   try {
     const observedAt = isZonedIsoDateTime(nowIso) ? nowIso : "";
     if (!isZonedIsoDateTime(nowIso)) return refusal("invalid-clock", "", nowIso);
+    // `isProxy` is required and never defaulted: a default "not a Proxy"
+    // detector would let a hostile Proxy run its traps during the snapshot.
+    if (typeof isProxy !== "function") return refusal("hostile-input", observedAt, nowIso);
 
     // A null or undefined input is an invalid input, not hostile: nothing to walk.
     if (input === undefined || input === null) return refusal("invalid-input", observedAt, nowIso);
