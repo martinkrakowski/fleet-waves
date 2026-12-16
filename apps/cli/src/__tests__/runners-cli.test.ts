@@ -158,6 +158,14 @@ describe('runners list', () => {
       [writeRegistry('dup.json', { schemaVersion: 1, runners: [entry('runner-a'), entry('runner-a')] }), 'duplicate-runner'],
       [writeRegistry('bad-entry.json', { schemaVersion: 1, runners: [{ runnerId: 'x' }] }), 'invalid-entry'],
       [writeRegistry('big.json', ' '.repeat(262_145)), 'too-large'],
+      [
+        writeRegistry('many.json', {
+          schemaVersion: 1,
+          runners: Array.from({ length: 257 }, (_unused, i) => entry(`runner-${i}`)),
+        }),
+        'too-many-runners',
+      ],
+      [writeRegistry('hostile.json', { schemaVersion: 1, runners: [{ ...entry('runner-a'), host: 'h'.repeat(5000) }] }), 'hostile-input'],
       [dir, 'unreadable'],
     ];
     for (const [file, reason] of cases) {
