@@ -40,7 +40,7 @@ export interface ApplyPendingResumeRequest {
 export type ApplyPendingResumeResult =
   | { readonly outcome: 'none' }
   | { readonly outcome: 'resumed'; readonly to: LaneRunStateValue; readonly key: string }
-  | { readonly outcome: 'refused'; readonly key: string | null; readonly reason: LaneRunResumeRefusal | ParkEscalationTransitionRefusal | 'save-refused' | 'journal-refused' | 'invalid-request' | 'run-not-found' | 'forge-ambiguous' | WorktreeRecreateRefusalReason };
+  | { readonly outcome: 'refused'; readonly key: string | null; readonly reason: LaneRunResumeRefusal | ParkEscalationTransitionRefusal | 'save-refused' | 'journal-refused' | 'invalid-request' | 'run-not-found' | 'forge-ambiguous' | 'resume-path-busy' | WorktreeRecreateRefusalReason };
 
 export interface ResumeLaneRunPort {
   requestResume(request: RequestResumeRequest): Promise<RequestResumeResult>;
