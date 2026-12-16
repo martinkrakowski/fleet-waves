@@ -61,15 +61,18 @@ function commandKey(argv: readonly string[]): string {
 type Reply = Partial<CommandRunResult> | ((argv: readonly string[], count: number) => Partial<CommandRunResult>);
 
 class FakeHost implements CommandExecutorPort {
+  /** `realpath` resolutions are kept apart so ordered-call assertions stay about the handoff itself. */
+  readonly realpathCalls: Array<readonly string[]> = [];
   readonly calls: Array<{ argv: readonly string[]; options: CommandRunOptions | undefined }> = [];
 
   constructor(private readonly replies: Record<string, Reply> = {}) {}
 
   async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
-    this.calls.push({ argv: [...argv], options });
     const key = commandKey(argv);
+    if (key === "realpath") this.realpathCalls.push([...argv]);
+    else this.calls.push({ argv: [...argv], options });
     const count = this.calls.filter((call) => commandKey(call.argv) === key).length;
-    const reply = this.replies[key];
+    const reply = this.replies[key] ?? (key === "realpath" ? { stdout: `${argv[argv.length - 1]}\n` } : undefined);
     const partial = typeof reply === "function" ? reply(argv, count) : (reply ?? {});
     return { exitCode: 0, signal: null, stdout: "", stderr: "", ...partial };
   }
@@ -163,7 +166,7 @@ describe("AgyBranchHandoffAdapter", () => {
 
     expect(result).toEqual({ status: "seeded", head: PARENT });
     expect(source.keys()).toEqual(["rev-parse", "bundle create", "stat", "bundle list-heads", "base64", "rm"]);
-    expect(agy.keys()).toEqual(["test", "dd", "python3", "init", "fetch", "checkout", "rev-parse", "rm", "rm"]);
+    expect(agy.keys()).toEqual(["test", "dd", "python3", "mkdir", "mkdir", "init", "fetch", "checkout", "rev-parse", "rm", "rm"]);
 
     const srcBundle = `${SOURCE_TMP}/fleet-agy-handoff-${ID}.bundle`;
     const agyBundle = `${AGY_TMP}/fleet-agy-handoff-${ID}.bundle`;
@@ -182,10 +185,12 @@ describe("AgyBranchHandoffAdapter", () => {
     expect(agy.calls[1]?.argv).toEqual(["dd", `of=${agyB64}`, "status=none", "conv=fsync"]);
     expect(agy.calls[1]?.options?.input).toBe(base64Of(1234).slice(0, -1));
     expect(agy.calls[2]?.argv).toEqual(["python3", "-c", PYTHON_DECODE_SCRIPT, agyB64, agyBundle]);
-    expect(agy.calls[3]?.argv).toEqual(hardenedGitArgv(AGY_TMP, ["init", "--quiet", CLONE]));
-    expect(agy.calls[4]?.argv).toEqual(hardenedGitArgv(CLONE, ["fetch", "--quiet", agyBundle, `${REF}:${REF}`]));
-    expect(agy.calls[5]?.argv).toEqual(hardenedGitArgv(CLONE, ["checkout", "--quiet", BRANCH]));
-    expect(agy.calls[6]?.argv).toEqual(
+    expect(agy.calls[3]?.argv).toEqual(["mkdir", "-p", "--", "/work/agy"]);
+    expect(agy.calls[4]?.argv).toEqual(["mkdir", "--", CLONE]);
+    expect(agy.calls[5]?.argv).toEqual(hardenedGitArgv(AGY_TMP, ["init", "--quiet", CLONE]));
+    expect(agy.calls[6]?.argv).toEqual(hardenedGitArgv(CLONE, ["fetch", "--quiet", agyBundle, `${REF}:${REF}`]));
+    expect(agy.calls[7]?.argv).toEqual(hardenedGitArgv(CLONE, ["checkout", "--quiet", BRANCH]));
+    expect(agy.calls[8]?.argv).toEqual(
       hardenedGitArgv(CLONE, ["rev-parse", "--verify", "--quiet", `${REF}^{commit}`]),
     );
     expect(agy.argvOf("rm")).toEqual([
@@ -344,7 +349,7 @@ describe("AgyBranchHandoffAdapter", () => {
 
       const initFails = seedHosts({ agy: { init: failure } });
       expect(await makeAdapter(initFails).seedContainerClone(request)).toEqual({ status: "unknown", reason });
-      expect(initFails.agy.keys()).toEqual(["test", "dd", "python3", "init", "rm", "rm", "rm"]);
+      expect(initFails.agy.keys()).toEqual(["test", "dd", "python3", "mkdir", "mkdir", "init", "rm", "rm", "rm"]);
       expect(initFails.agy.argvOf("rm")).toContainEqual(["rm", "-rf", "--", CLONE]);
       expect(initFails.agy.keys()).not.toContain("fetch");
     }
@@ -366,6 +371,40 @@ describe("AgyBranchHandoffAdapter", () => {
       const odd = seedHosts({ agy: { test: { exitCode } } });
       expect(await makeAdapter(odd).seedContainerClone(request)).toEqual({ status: "unknown", reason: "transport" });
     }
+  });
+
+  test("seed refuses a symlinked clone or temp path and a path that resolves into the guard root", async () => {
+    const cases: Array<Record<string, Reply>> = [
+      { realpath: (argv) => ({ stdout: `${argv[argv.length - 1] === CLONE ? `${GUARD}/inner` : argv[argv.length - 1]}\n` }) },
+      { realpath: (argv) => ({ stdout: `${argv[argv.length - 1] === AGY_TMP ? "/elsewhere" : argv[argv.length - 1]}\n` }) },
+      { realpath: (argv) => ({ stdout: `${argv[argv.length - 1] === GUARD ? "/work" : argv[argv.length - 1]}\n` }) },
+    ];
+    for (const agyReplies of cases) {
+      const { source, agy } = seedHosts({ agy: agyReplies });
+      expect(await makeAdapter({ source, agy }).seedContainerClone(request)).toEqual({
+        status: "refused",
+        reason: "invalid-path",
+      });
+      expect(source.calls).toEqual([]);
+      expect(agy.calls).toEqual([]);
+      expect(agy.realpathCalls).toHaveLength(3);
+    }
+    const hosts = fetchHosts({ agy: { realpath: (argv) => ({ stdout: argv[argv.length - 1] === CLONE ? "/x\n" : `${argv[argv.length - 1]}\n` }) } });
+    expect(await makeAdapter(hosts).fetchCommitBack(request)).toEqual({ status: "refused", reason: "invalid-path" });
+    expect(hosts.relay.calls).toEqual([]);
+  });
+
+  test("seed never removes a clone path that another process created after the absence check", async () => {
+    const { source, agy } = seedHosts({
+      agy: { mkdir: (argv) => (argv.includes("-p") ? {} : { exitCode: 1 }) },
+    });
+    expect(await makeAdapter({ source, agy }).seedContainerClone(request)).toEqual({
+      status: "refused",
+      reason: "destination-differs",
+    });
+    expect(agy.keys()).not.toContain("init");
+    expect(agy.argvOf("rm")).not.toContainEqual(["rm", "-rf", "--", CLONE]);
+    expect(agy.argvOf("rm").some((argv) => argv.includes("-rf"))).toBe(false);
   });
 
   test("seed removes the clone it initialised when fetch, checkout or the final head fails", async () => {
@@ -662,6 +701,10 @@ describe("AgyBranchHandoffAdapter", () => {
 
     const calls = [...seed.source.calls, ...seed.agy.calls, ...already.agy.calls, ...fetched.agy.calls, ...fetched.relay.calls];
     expect(calls.length).toBeGreaterThan(30);
+    for (const argv of [...seed.agy.realpathCalls, ...fetched.agy.realpathCalls]) {
+      expect(argv.slice(0, 3)).toEqual(["realpath", "-m", "--"]);
+      expect(argv).toHaveLength(4);
+    }
     for (const { argv, options } of calls) {
       expect(["sh", "bash", "zsh"]).not.toContain(argv[0]);
       expect(options?.timeoutMs).toBe(HANDOFF_TIMEOUT_MS);
@@ -673,7 +716,7 @@ describe("AgyBranchHandoffAdapter", () => {
         expect(argv.slice(HARDENED_PREFIX_LENGTH)).not.toContain("-c");
         continue;
       }
-      expect(["test", "dd", "python3", "stat", "base64", "rm"]).toContain(argv[0]);
+      expect(["test", "dd", "python3", "stat", "base64", "rm", "mkdir"]).toContain(argv[0]);
       for (const element of argv) {
         if (argv[0] === "python3" && element === argv[2]) {
           expect(element).toBe(PYTHON_DECODE_SCRIPT);

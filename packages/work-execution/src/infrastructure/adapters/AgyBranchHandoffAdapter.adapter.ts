@@ -119,6 +119,11 @@ function isSafeAbsolutePath(value: unknown): value is string {
     .every((segment) => segment !== "." && segment !== ".." && PATH_SEGMENT_PATTERN.test(segment));
 }
 
+function parentOf(path: string): string {
+  const index = path.lastIndexOf("/");
+  return index <= 0 ? "/" : path.slice(0, index);
+}
+
 function isWithin(path: string, root: string): boolean {
   return path === root || path.startsWith(`${root}/`);
 }
@@ -326,6 +331,7 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     ) {
       return refuse("invalid-path");
     }
+    await this.requireUnlinkedAgyPaths(agyClonePath, agyTempDir);
     const ref = `refs/heads/${branchName}`;
     const id = this.newTempId();
 
@@ -364,6 +370,12 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     const agyBundlePath = `${agyTempDir}/fleet-agy-handoff-${id}.bundle`;
     await this.materialize(this.agy, `${agyTempDir}/fleet-agy-handoff-${id}.b64`, agyBundlePath, base64, state);
 
+    // Claim the clone path only when this call creates it: `mkdir` fails on an existing path, so a
+    // directory another process made after the absence check is never removed by this call.
+    const parentMade = await this.exec(this.agy, ["mkdir", "-p", "--", parentOf(agyClonePath)]);
+    if (parentMade.exitCode !== 0) return unknown("transport");
+    const claimed = await this.exec(this.agy, ["mkdir", "--", agyClonePath]);
+    if (claimed.exitCode !== 0) return refuse("destination-differs");
     state.cloneInitPath = agyClonePath;
     const init = await this.exec(this.agy, hardenedGitArgv(agyTempDir, ["init", "--quiet", agyClonePath]));
     if (init.exitCode !== 0) return unknown("transport");
@@ -402,6 +414,7 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     ) {
       return refuse("invalid-path");
     }
+    await this.requireUnlinkedAgyPaths(agyClonePath, agyTempDir);
     const ref = `refs/heads/${branchName}`;
     const id = this.newTempId();
     const parent = expectedParentHead;
@@ -452,6 +465,24 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     if (update.exitCode === 1) return refuse("update-rejected");
     if (update.exitCode !== 0) return unknown("transport");
     return { status: "fetched", newHead };
+  }
+
+  /**
+   * The lexical guard check does not see symlinks. Resolve the guard root, the clone path and the
+   * temp directory on the agy host; a path that does not resolve to itself, or that resolves
+   * into the guard root, is refused before anything is written.
+   */
+  private async requireUnlinkedAgyPaths(agyClonePath: string, agyTempDir: string): Promise<void> {
+    const resolve = async (path: string): Promise<string> => {
+      const result = await this.exec(this.agy, ["realpath", "-m", "--", path]);
+      if (result.exitCode !== 0) return unknown("transport");
+      return stripOneNewline(result.stdout);
+    };
+    const guard = await resolve(this.guardRoot);
+    const clone = await resolve(agyClonePath);
+    const temp = await resolve(agyTempDir);
+    if (clone !== agyClonePath || temp !== agyTempDir) return refuse("invalid-path");
+    if (isWithin(clone, guard) || isWithin(temp, guard)) return refuse("invalid-path");
   }
 
   private isSafeAgyPaths(agyClonePath: unknown, agyTempDir: unknown): boolean {
