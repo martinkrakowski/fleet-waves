@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   SHARED_APPEND_PATHS,
   isSharedAppendPath,
+  isSyncGeneratedBarrelPath,
   laneRunOwnedPathsOverlap,
 } from '../lane-run-packages.js';
 
@@ -58,8 +59,8 @@ describe('laneRunOwnedPathsOverlap shared append exemption (CG2)', () => {
     ).toBe(false);
   });
 
-  it('a directory still overlaps its nested barrel', () => {
-    expect(laneRunOwnedPathsOverlap(repo(['packages/a/src']), repo(['packages/a/src/index.ts']))).toBe(true);
+  it('a directory still overlaps a nested hand-written index', () => {
+    expect(laneRunOwnedPathsOverlap(repo(['packages/a/src']), repo(['packages/a/src/feature/index.ts']))).toBe(true);
   });
 
   it('a directory still overlaps a file inside it (the manifest)', () => {
@@ -89,5 +90,59 @@ describe('laneRunOwnedPathsOverlap shared append exemption (CG2)', () => {
         { repository: 'repo-b', ownedPaths: ['.architecture/manifest.yaml'] },
       ),
     ).toBe(false);
+  });
+});
+
+describe('sync-generated barrels are non-exclusive (CRI C9)', () => {
+  const repo = (ownedPaths: readonly string[]) => ({ repository: 'repo-example-1', ownedPaths });
+  const domainBarrel = 'packages/work-execution/src/domain/index.ts';
+  const adaptersBarrel = 'packages/work-execution/src/infrastructure/adapters/index.ts';
+
+  it('identifies the declared barrel locations only', () => {
+    expect(isSyncGeneratedBarrelPath(domainBarrel)).toBe(true);
+    expect(isSyncGeneratedBarrelPath(adaptersBarrel)).toBe(true);
+    expect(isSyncGeneratedBarrelPath('packages/a/src/application/ports/in/index.ts')).toBe(true);
+    expect(isSyncGeneratedBarrelPath('packages/a/src/application/use-cases/advance-lane-run/index.ts')).toBe(false);
+    expect(isSyncGeneratedBarrelPath('packages/a/src/domain/foo.ts')).toBe(false);
+    expect(isSyncGeneratedBarrelPath('packages/a/eslint.config.js')).toBe(false);
+    expect(isSyncGeneratedBarrelPath('packages/a/src/domain/ChangeSet.adapter.ts')).toBe(false);
+    expect(isSyncGeneratedBarrelPath('packages/a/src/domain/index.ts*')).toBe(false);
+    expect(isSyncGeneratedBarrelPath('packages/a/src/domain/../domain/index.ts')).toBe(false);
+  });
+
+  it('two units overlapping only on a barrel are both admitted', () => {
+    expect(
+      laneRunOwnedPathsOverlap(
+        repo([domainBarrel, 'packages/work-execution/src/domain/a.ts', adaptersBarrel]),
+        repo([domainBarrel, 'packages/work-execution/src/domain/b.ts', adaptersBarrel]),
+      ),
+    ).toBe(false);
+  });
+
+  it('a unit owning the barrel as a directory root and another listing only the barrel do not contend', () => {
+    expect(laneRunOwnedPathsOverlap(repo(['packages/work-execution/src/domain']), repo([domainBarrel]))).toBe(false);
+  });
+
+  it('overlap on a barrel plus a real file is refused', () => {
+    expect(
+      laneRunOwnedPathsOverlap(
+        repo([domainBarrel, 'packages/work-execution/src/domain/a.ts']),
+        repo([domainBarrel, 'packages/work-execution/src/domain/a.ts']),
+      ),
+    ).toBe(true);
+  });
+
+  it('a non-barrel generated file is not exempted', () => {
+    expect(laneRunOwnedPathsOverlap(repo(['packages/a/eslint.config.js']), repo(['packages/a/eslint.config.js']))).toBe(true);
+    expect(
+      laneRunOwnedPathsOverlap(
+        repo(['packages/a/src/infrastructure/adapters/X.adapter.ts']),
+        repo(['packages/a/src/infrastructure/adapters/X.adapter.ts']),
+      ),
+    ).toBe(true);
+  });
+
+  it('a dot segment still fails closed beside a barrel', () => {
+    expect(laneRunOwnedPathsOverlap(repo([domainBarrel, './x.ts']), repo([domainBarrel]))).toBe(true);
   });
 });

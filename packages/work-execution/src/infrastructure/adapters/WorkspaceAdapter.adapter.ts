@@ -47,6 +47,7 @@ import type { CommandRunResult } from '../../application/ports/out/CommandExecut
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import { isFixedProtectedPath, pathUnderPrefix } from '../../domain/lane-diff-check.js';
+import { isSyncGeneratedBarrelPath } from '../../domain/lane-run-packages.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
 import { resolvePhysicalPath } from './ResolvePhysicalPath.helper.js';
 import {
@@ -227,6 +228,11 @@ export interface WorkspaceAdapterOptions {
   readonly checkArtifactManifest?: (
     request: VerifyArtifactManifestRequest,
   ) => Promise<ArtifactManifestRemovalCheckResult>;
+  /**
+   * The argv (run inside the worktree on its host) that regenerates the sync-generated barrels
+   * when `refreshFromMain` meets a replay conflict on barrels alone. Defaults to `yarn sync`.
+   */
+  readonly barrelRegenerationArgv?: readonly string[];
 }
 
 /** Residue markers a previous attempt may have left in the worktree. */
@@ -237,6 +243,9 @@ const GIT_TIMEOUT_MS = 60 * 1000;
 
 /** Wall-clock budget for the base-commit fetch when the clone lacks it. */
 const GIT_FETCH_TIMEOUT_MS = 120 * 1000;
+/** `yarn sync` takes minutes on a loaded host; the barrel regeneration of a refresh gets 15 minutes. */
+const BARREL_REGENERATION_TIMEOUT_MS = 15 * 60 * 1000;
+const DEFAULT_BARREL_REGENERATION_ARGV: readonly string[] = ['yarn', 'sync'];
 
 /** Wall-clock budget for one existence probe (`test -e`). */
 const PROBE_TIMEOUT_MS = 60 * 1000;
@@ -2443,6 +2452,47 @@ export class WorkspaceAdapter implements WorkspacePort {
         return false;
       };
       const detachedUnknown = (): RefreshFromMainResult => unknown('branch checkout did not complete');
+      // Resolve a barrel-only replay conflict: take the new base's barrels, regenerate every barrel from
+      // the folder (`yarn sync`), stage the result and continue the pick. False leaves the pick for the caller to abort.
+      const regenerateBarrels = async (barrels: readonly string[]): Promise<boolean> => {
+        for (const barrel of barrels) {
+          const theirs = await git(['checkout', '--ours', '--', barrel]);
+          if (theirs === null || theirs.exitCode !== 0) {
+            return false;
+          }
+        }
+        const argv = [
+          'sh',
+          '-c',
+          'cd -- "$1" && shift && exec "$@"',
+          'fleet-barrel-sync',
+          worktreePath,
+          ...(this.options?.barrelRegenerationArgv ?? DEFAULT_BARREL_REGENERATION_ARGV),
+        ];
+        const regenerated = await executor.run(argv, {
+          cwd: worktreePath,
+          timeoutMs: BARREL_REGENERATION_TIMEOUT_MS,
+        });
+        if (regenerated.exitCode !== 0 || regenerated.error !== undefined) {
+          return false;
+        }
+        const added = await git(['add', '-A']);
+        if (added === null || added.exitCode !== 0) {
+          return false;
+        }
+        const remaining = await git(['diff', '--name-only', '--diff-filter=U']);
+        if (remaining === null || remaining.exitCode !== 0 || remaining.stdout.trim() !== '') {
+          return false;
+        }
+        const nothing = await git(['diff', '--cached', '--quiet']);
+        if (nothing === null) {
+          return false;
+        }
+        const continued = await git(
+          nothing.exitCode === 0 ? ['cherry-pick', '--skip'] : ['-c', 'core.editor=true', 'cherry-pick', '--continue'],
+        );
+        return continued !== null && continued.exitCode === 0;
+      };
       for (const commit of commits) {
         const picked = await git(['cherry-pick', commit]);
         if (picked === null) {
@@ -2452,6 +2502,15 @@ export class WorkspaceAdapter implements WorkspacePort {
         }
         if (picked.exitCode === 0) {
           continue;
+        }
+        // A conflict on sync-generated barrels alone is two concurrent export additions: regenerate
+        // them from the folder instead of parking. Anything else stays a conflict.
+        const barrelProbe = await git(['diff', '--name-only', '--diff-filter=U']);
+        if (barrelProbe !== null && barrelProbe.exitCode === 0 && barrelProbe.stdout.trim() !== '') {
+          const conflicted = barrelProbe.stdout.split('\n').filter((line) => line !== '');
+          if (conflicted.every((file) => isSyncGeneratedBarrelPath(file)) && (await regenerateBarrels(conflicted))) {
+            continue;
+          }
         }
         const unmerged = await git(['diff', '--name-only', '--diff-filter=U']);
         const staged = await git(['diff', '--cached', '--quiet']);
