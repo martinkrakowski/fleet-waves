@@ -34,6 +34,9 @@ export function isLaneRunReviewUnreachableDetail(detail: string | null | undefin
   return detail !== null && detail !== undefined && LANE_RUN_REVIEW_UNREACHABLE_DETAILS.has(detail);
 }
 
+/** Consecutive `review-base-mismatch` results on one head after which the run parks `stale-base` (CRI C6). */
+export const LANE_RUN_STALE_BASE_MAX_ATTEMPTS = 2;
+
 /** Consecutive unreachable step intents allowed per generation before the seat is judged unreachable (U3/F189). */
 export const LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS = 4;
 

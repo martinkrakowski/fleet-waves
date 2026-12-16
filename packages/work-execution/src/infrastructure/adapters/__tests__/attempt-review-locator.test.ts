@@ -4,6 +4,7 @@ import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { CommandRunOptions, CommandRunResult, CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { ExecutorForHost } from '../ExecutorForHost.helper.js';
 import type { RunnerForAttemptHostSpec } from '../ConfirmRecordedHost.js';
+import { resolveReviewBase } from '@fleet/evidence-and-acceptance';
 import { AttemptReviewLocator, REVIEW_GIT_HARDENING } from '../AttemptReviewLocator.helper.js';
 
 const WORKTREE = '/srv/fleet/worktrees/att-1';
@@ -104,12 +105,10 @@ function makeLocator(options: {
   legacyExecutor?: CommandExecutorPort;
   legacyRoute?: { readonly remotePort?: number; readonly remoteHost?: string };
   gitTimeoutMs?: number;
-  findBaseBranch?: (workOrderId: string) => Promise<string | null>;
 }): AttemptReviewLocator {
   const legacyExecutor = options.legacyExecutor ?? fakeLegacyExecutor(() => ({})).executor;
   return new AttemptReviewLocator({
     findAttempt: async () => options.attempt,
-    ...(options.findBaseBranch !== undefined ? { findBaseBranch: options.findBaseBranch } : {}),
     executorForHost: new ExecutorForHost({
       hosts: options.hosts ?? hosts,
       legacyExecutor,
@@ -480,16 +479,29 @@ describe('AttemptReviewLocator', () => {
     });
     const location = await locator.locate('att-1');
     recorded = 'c'.repeat(40);
-    await expect(location.reprepare(A40)).resolves.toBe('c'.repeat(40));
+    await expect(location.reprepare()).resolves.toBe('c'.repeat(40));
     recorded = 'd'.repeat(40);
-    await expect(location.reprepare(A40)).resolves.toBe('d'.repeat(40));
+    await expect(location.reprepare()).resolves.toBe('d'.repeat(40));
   });
 
-  it('reprepare re-derives the fork point from the base branch when the record is unchanged', async () => {
-    const { executor, calls } = fakeLegacyExecutor(() => ({ stdout: `${'e'.repeat(40)}\n` }));
-    const locator = makeLocator({ attempt: makeAttempt(), legacyExecutor: executor, findBaseBranch: async () => 'main' });
+  it('CRI C6: a head rebased onto newer main is refused; reprepare never adopts the fork point with origin/main', async () => {
+    const M = 'f'.repeat(40);
+    const calls: string[][] = [];
+    // The recorded base B is not an ancestor of the rebased head, and any merge-base query would answer M.
+    const executor: CommandExecutorPort = {
+      run: async (argv: readonly string[]) => {
+        calls.push([...argv]);
+        if (argv.includes('--is-ancestor')) {
+          return { exitCode: 1, stdout: '', stderr: '' } as CommandRunResult;
+        }
+        return { exitCode: 0, stdout: `${M}\n`, stderr: '' } as CommandRunResult;
+      },
+    } as unknown as CommandExecutorPort;
+    const locator = makeLocator({ attempt: makeAttempt(), legacyExecutor: executor });
     const location = await locator.locate('att-1');
-    await expect(location.reprepare(A40)).resolves.toBe('e'.repeat(40));
-    expect(calls[0]).toEqual(['git', '-C', WORKTREE, ...REVIEW_GIT_HARDENING, 'merge-base', A40, 'origin/main']);
+    const base = await resolveReviewBase(location, A40);
+    expect(base).toBeNull();
+    await expect(location.reprepare()).resolves.toBe(B40);
+    expect(calls.some((argv) => argv.includes('merge-base') && !argv.includes('--is-ancestor'))).toBe(false);
   });
 });
