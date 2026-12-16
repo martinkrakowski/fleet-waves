@@ -46,7 +46,7 @@ import { implementerModelsOfRecords, latestSeatPlanOf, laneReviewSeatOf } from '
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { AcceptanceSpec } from '../../../domain/value-objects/AcceptanceSpec.vo.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
-import { citationCheckOf } from './review-citation.js';
+import { citationDecisionOf } from './review-citation.js';
 import { REVIEW_CITATION_INVALID_DETAIL, REVIEW_CITATION_STANDS_DETAIL } from '../../../domain/review-citation.js';
 import { readFrozenBriefVerified } from './frozen-manifest.js';
 import { conductedRunnerOf } from './conducted-host.js';
@@ -1078,14 +1078,14 @@ export async function performReview(
   // CRI C7: a blocking finding that cites a file or line the head does not have gets one automatic
   // re-review of the head (journalled as an unreadable review, which the decider retries once); a repeat
   // keeps the finding and the run proceeds as before.
-  let citationStands = false;
-  if (decision.step === 'code-review' && outcome.outcome === 'receipt' && mapped.reasonCode === 'review-failed') {
-    const citation = await citationCheckOf(ctx, record.runId, latest, head, outcome.receipt.findings);
-    if (citation === 'reReview') {
-      return finishReviewCleared(reviewDecision, 'completed', 'review-unknown', REVIEW_CITATION_INVALID_DETAIL);
-    }
-    citationStands = citation === 'stands';
+  const citationDecision =
+    outcome.outcome === 'receipt'
+      ? await citationDecisionOf(ctx, record.runId, decision.step, latest, head, outcome.receipt, mapped.reasonCode)
+      : { reReview: false, stands: false };
+  if (citationDecision.reReview) {
+    return finishReviewCleared(reviewDecision, 'completed', 'review-unknown', REVIEW_CITATION_INVALID_DETAIL);
   }
+  const citationStands = citationDecision.stands;
   const resolved =
     outcome.outcome === 'receipt' &&
     reReview !== undefined &&
@@ -1263,7 +1263,14 @@ export async function reconcileReview(
     // A reconciled code-review at round >= 1 gets the SAME scoped disposition as
     // the live path; a context that cannot be built never lets a pass through.
     let resolved: { readonly result: 'completed' | 'refused'; readonly reasonCode: LaneRunResultReasonCode; readonly detail: string | null } = mappedReceipt;
-    if (decision.step === 'code-review' && parsed.round >= 1) {
+    // CRI C7: the same citation check as the live path, so a crash between the receipt and its journal
+    // result never skips the once-per-head re-review.
+    const citationDecision = await citationDecisionOf(
+      ctx, record.runId, decision.step, latest, latest.artifacts.headCommit, found.receipt, mappedReceipt.reasonCode,
+    );
+    if (citationDecision.reReview) {
+      resolved = { result: 'completed', reasonCode: 'review-unknown', detail: REVIEW_CITATION_INVALID_DETAIL };
+    } else if (decision.step === 'code-review' && parsed.round >= 1) {
       const scope = await reReviewContextOf(ctx, record.runId, gathered, latest, latest.artifacts.headCommit, parsed.round);
       if (scope.kind === 'scoped') {
         if (mappedReceipt.reasonCode === 'review-failed' || mappedReceipt.reasonCode === 'review-passed') {
@@ -1277,6 +1284,9 @@ export async function reconcileReview(
               ? { ...mappedReceipt, detail: scope.reason }
               : mappedReceipt;
       }
+    }
+    if (citationDecision.stands && resolved.reasonCode === 'review-failed' && resolved.detail === null) {
+      resolved = { ...resolved, detail: REVIEW_CITATION_STANDS_DETAIL };
     }
     // AB-TP4B: a reconciled receipt is a final (non-busy) review result, so
     // any outstanding review-transport retry state ends with it. It is cleared before the result is journalled, so a refused

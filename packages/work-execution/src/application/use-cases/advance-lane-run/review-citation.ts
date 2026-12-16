@@ -59,3 +59,24 @@ export async function citationCheckOf(
   }
   return (await citationReReviewAsked(ctx, runId, head12)) ? 'stands' : 'reReview';
 }
+
+/**
+ * The one citation decision the live review and the restart reconcile share, so a receipt found after a
+ * crash is checked exactly as a live one: only a code-review receipt already mapped to `review-failed`
+ * is checked.
+ */
+export async function citationDecisionOf(
+  ctx: AdvanceStepContext,
+  runId: string,
+  step: string,
+  prior: AttemptRecord,
+  head: string,
+  receipt: { readonly findings: readonly ReviewRequestFinding[] },
+  mappedReasonCode: string,
+): Promise<{ readonly reReview: boolean; readonly stands: boolean }> {
+  if (step !== 'code-review' || mappedReasonCode !== 'review-failed') {
+    return { reReview: false, stands: false };
+  }
+  const citation = await citationCheckOf(ctx, runId, prior, head, receipt.findings);
+  return { reReview: citation === 'reReview', stands: citation === 'stands' };
+}

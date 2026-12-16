@@ -4566,6 +4566,42 @@ describe('CRI C7: a blocking finding with an unresolvable citation gets one re-r
     expect(await advance(harness)).toMatchObject({ reasonCode: 'review-failed' });
   });
 
+  it('crash window: a receipt found by the restart reconcile gets the same citation check and re-review', async () => {
+    const harness = await citationHarness();
+    harness.setReviewAnswer(async () => {
+      throw new Error('delegate-failed');
+    });
+    harness.setFindReceiptAnswer(async (request) => ({
+      outcome: 'found',
+      receipt: {
+        receiptId: 'rcpt-1', requestId: request.requestId, kind: 'code-review', reviewerModel: 'review-model-1',
+        candidateHeadSha: COMMIT_A, verdict: 'failed', findings: [FABRICATED_FILE],
+      },
+    }));
+    expect(await advance(harness)).toMatchObject({ result: 'ambiguous', reasonCode: 'review-unknown' });
+    expect(await advance(harness)).toMatchObject({ result: 'reconciled', reasonCode: 'review-unknown', detail: 'citation-invalid' });
+    // The decider's one retry re-reviews the head; the repeat of the invalid citation then stands.
+    harness.setReviewAnswer(async (request) => ({ outcome: 'receipt', receipt: receiptFor(request, 'failed', [FABRICATED_FILE]) }));
+    expect(await advance(harness)).toMatchObject({ step: 'code-review', reasonCode: 'review-failed', detail: 'citation-stands' });
+  });
+
+  it('crash window: a real finding found by the reconcile stays review-failed with no re-review', async () => {
+    const harness = await citationHarness();
+    harness.setReviewAnswer(async () => {
+      throw new Error('delegate-failed');
+    });
+    harness.setFindReceiptAnswer(async (request) => ({
+      outcome: 'found',
+      receipt: {
+        receiptId: 'rcpt-1', requestId: request.requestId, kind: 'code-review', reviewerModel: 'review-model-1',
+        candidateHeadSha: COMMIT_A, verdict: 'failed', findings: [REAL],
+      },
+    }));
+    await advance(harness);
+    expect(await advance(harness)).toMatchObject({ result: 'reconciled', reasonCode: 'review-failed' });
+    expect(harness.reviewRequests.filter((request) => request.kind === 'code-review')).toHaveLength(1);
+  });
+
   it('a minor finding with a fabricated citation does not trigger a re-review', async () => {
     const harness = await citationHarness();
     answerWith(harness, [REAL, { ...FABRICATED_FILE, severity: 'minor' }]);
