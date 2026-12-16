@@ -674,6 +674,28 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     if (snapshot === null) {
       return { outcome: 'refused', key: null, reason: 'invalid-request' };
     }
+    // C1: a parked run holds no path, so its resume re-checks the overlap. The re-check and the unpark run
+    // inside one admission critical section shared with starts, so a start cannot take a path between them.
+    // The resume re-reads the run inside the section. A busy path makes it wait: nothing is journaled and
+    // the intent stays pending.
+    const resumePaths = this.deps.resumePaths;
+    if (resumePaths !== undefined) {
+      const record = await this.deps.runRepo.get(snapshot.runId);
+      if (record !== null && record.parked !== null) {
+        const pending = await this.pendingResumeIntents(record);
+        const facts = pending.length === 0 ? null : await this.resumeFacts(record);
+        if (facts !== null && facts.state === 'parked') {
+          const guarded = await resumePaths.runResumeExclusive(snapshot.runId, () => this.applyPendingResumeUnguarded(snapshot));
+          return guarded.outcome === 'ran'
+            ? guarded.value
+            : { outcome: 'refused', key: pending[0].key as string, reason: 'resume-path-busy' };
+        }
+      }
+    }
+    return this.applyPendingResumeUnguarded(snapshot);
+  }
+
+  private async applyPendingResumeUnguarded(snapshot: ApplyPendingResumeRequest): Promise<ApplyPendingResumeResult> {
     const { runId, nowIso } = snapshot;
 
     const record = await this.deps.runRepo.get(runId);
@@ -693,15 +715,6 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     }
 
     const firstPendingKey = pending[0].key as string;
-
-    // C1: the run is flagged `rebaseOnResume` (journal-derived: parked and not yet conducted). A resume
-    // whose paths another active run now owns waits: nothing is journaled, the intent stays pending.
-    if (facts.state === 'parked' && this.deps.resumePaths !== undefined) {
-      const verdict = await this.deps.resumePaths.resumePathsBusy(runId);
-      if (verdict.busy) {
-        return { outcome: 'refused', key: firstPendingKey, reason: 'resume-path-busy' };
-      }
-    }
 
     // R4a: the open case of an `ambiguous open-pr` park intercepts the
     // crash-finish and the resume check below (both would leave the park

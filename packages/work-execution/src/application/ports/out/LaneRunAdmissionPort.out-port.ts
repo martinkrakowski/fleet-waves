@@ -66,5 +66,10 @@ export interface LaneRunAdmissionPort {
 
 /** C1: the resume-time overlap re-check of a parked run, which holds no owned path while parked. */
 export interface LaneRunResumePathPort {
+  /**
+   * Runs `work` (the resume's conduct and unpark) inside the admission critical section that starts use, after
+   * checking that no other non-parked run or in-flight start owns an overlapping path. `busy` runs nothing.
+   */
+  runResumeExclusive<T>(runId: string, work: () => Promise<T>): Promise<{ readonly outcome: 'busy' } | { readonly outcome: 'ran'; readonly value: T }>;
   resumePathsBusy(runId: string): Promise<{ readonly busy: boolean; readonly blockers: LaneRunAdmissionBlockers }>;
 }

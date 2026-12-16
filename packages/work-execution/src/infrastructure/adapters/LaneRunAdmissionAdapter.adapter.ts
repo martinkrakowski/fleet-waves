@@ -29,7 +29,6 @@ import { laneRunOwnedPathsOverlap } from '../../domain/lane-run-packages.js';
 import { hostServesProject, isSoleOpencodeHost, noProjectHostDetail } from '../../domain/project-host-scope.js';
 import type { ProjectHostScope } from '../../domain/project-host-scope.js';
 import { isPlatformRepository } from '../../domain/ci-gate-parity.js';
-import type { ForgeReadPort } from '../../application/ports/out/ForgeReadPort.out-port.js';
 import type {
   LaneRunAdmissionBlockers,
   LaneRunAdmissionOverlap,
@@ -72,8 +71,6 @@ export interface LaneRunAdmissionAdapterOptions {
   readonly profileRead?: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
   /** The installation's lane-runner hosts (K7-D7: the reserve chooses host and path). */
   readonly candidateHosts?: readonly ReserveExecutionCapacityCandidateHost[];
-  /** Retained for wiring compatibility; a parked run no longer holds a path (C1), so admission reads no PR. */
-  readonly forgeRead?: Pick<ForgeReadPort, 'readPullRequest'>;
   /**
    * IH1b: whether a candidate host's runner tunnel is up. Absent means
    * unrestricted. Consulted by `reserveFirst` only — never by `admit`, whose
@@ -99,6 +96,8 @@ function isTerminalRunState(state: LaneRunStateValue): boolean {
 interface ActiveRun {
   readonly run: LaneRunRecord;
   readonly state: LaneRunStateValue;
+  /** Holds a lane slot (a held reservation, or a record park the journal has moved past): counts against the caps. */
+  readonly holdsSlot: boolean;
 }
 
 interface InFlightReservation {
@@ -483,7 +482,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     const inFlight = await this.collectInFlightReservations(heldReservations, runs, excludeAttemptId);
     // A parked run is waiting on something else and runs nothing: it does not
     // count against either cap and (C1) holds no owned path.
-    const counting = active.filter((entry) => entry.state !== 'parked');
+    const counting = active.filter((entry) => entry.state !== 'parked' && entry.holdsSlot);
     // Prerequisites are checked before any capacity check (check-before-
     // capacity ordering): a full cap must not mask a pending dependency.
     const thisOrder = await this.options.workOrderRepo.findWorkOrderById(workOrderId);
@@ -578,7 +577,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   }
 
   /**
-   * Non-terminal runs holding a reservation for one of their attempts, excluding `excludeAttemptId`.
+   * Non-terminal runs, excluding the one listing `excludeAttemptId`. `holdsSlot` marks the ones that count against the caps.
    * CB39: a run whose record carries a park is read too, reservation or not: a parked run gives its
    * lane slot back (the orphan reaper releases it); a record-parked run whose journal is already past `parked` (a resume mid-crash) still holds.
    */
@@ -590,8 +589,9 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     const considered = runs.filter(
       (run) =>
         !run.attemptIds.includes(excludeAttemptId) &&
-        (run.attemptIds.some((attemptId) => heldByAttempt.has(attemptId)) ||
-          (run.parked !== null && run.parked !== undefined)),
+        // C1: every non-terminal run is an overlap holder, with or without a reservation: a resumed run
+        // has no slot until its next admission, yet it owns its paths again.
+        true,
     );
     // One grouped journal read for every run holding a reservation (EX-3a);
     // infrastructure inlines the fallback the application helper implements.
@@ -609,8 +609,8 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
       // A record's park without a reservation holds while the run is not terminal, whatever the journal
       // says: a resume appends its conduct entry before it unparks the record, so a crash between the two
       // leaves the journal past `parked` and the record still parked, and the hold must survive that.
-      if (!isTerminalRunState(state) && (holdsReservation || run.parked !== null)) {
-        active.push({ run, state });
+      if (!isTerminalRunState(state)) {
+        active.push({ run, state, holdsSlot: holdsReservation || (run.parked !== null && run.parked !== undefined) });
       }
     }
     return active;
@@ -635,6 +635,26 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
       inFlight.push({ attemptId: reservation.attemptId, workOrderId: attempt?.workOrderId ?? reservation.workOrderId ?? null });
     }
     return inFlight;
+  }
+
+  /**
+   * C1: runs `work` (the resume's conduct and unpark) inside the admission critical section starts use, after
+   * re-checking the overlap. Busy (a path owned, or the lock not taken in time) runs nothing.
+   */
+  async runResumeExclusive<T>(
+    runId: string,
+    work: () => Promise<T>,
+  ): Promise<{ readonly outcome: 'busy' } | { readonly outcome: 'ran'; readonly value: T }> {
+    const guarded = async (): Promise<{ readonly outcome: 'busy' } | { readonly outcome: 'ran'; readonly value: T }> => {
+      const verdict = await this.resumePathsBusy(runId);
+      return verdict.busy ? { outcome: 'busy' } : { outcome: 'ran', value: await work() };
+    };
+    const serialize = this.options.admissionSerializer;
+    if (serialize === undefined) {
+      return guarded();
+    }
+    const serialized = await serialize(guarded);
+    return serialized.outcome === 'ran' ? serialized.value : { outcome: 'busy' };
   }
 
   /**
