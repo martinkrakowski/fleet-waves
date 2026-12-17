@@ -38,7 +38,7 @@ import { composeReadOnlyRelaunch } from './composition/relaunch.js';
 import { recordedHostOf } from './relaunch.js';
 import { composeKnowledge } from './composition/knowledge.js';
 import { composeEvidence } from './composition/evidence.js';
-import { composeExecutionHosts } from './composition/work-execution-hosts.js';
+import { composeExecutionHosts, relayTargetFromHandoff } from './composition/work-execution-hosts.js';
 import { composeExecution } from './composition/work-execution.js';
 import { composeConductor, resolveGraceReapConfig } from './composition/conductor.js';
 import { composeDaemon, type ComposedDaemon } from './composition/daemon.js';
@@ -1707,6 +1707,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     runGitCommand,
     issuePolicyForgeGrantUseCase,
     issueMergeGrantUseCase,
+    resolveRelayTarget: relayTargetFromHandoff,
   });
 
   // CO24f: the attempt facts live behind the execution stack's repositories,

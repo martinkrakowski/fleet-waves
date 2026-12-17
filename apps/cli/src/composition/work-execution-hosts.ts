@@ -24,9 +24,12 @@ import {
   RunnerSelectorAdapter,
   WorkOrderRepositoryAdapter,
   WorkspaceAdapter,
+  hardenedGitArgv,
   isSafeSshHost,
   resolveRunnerCapabilityProfile,
+  runnerHasHostName,
   type AttemptRecord,
+  type AttemptRunnerRecord,
   type CommandExecutorPort,
   type ExecutionRunnerHost,
   type ExecutorForRecordedHostResult,
@@ -53,6 +56,29 @@ import type {
   readGitHeadOverSsh,
   RecordedHeadRoute,
 } from '../composition.js';
+
+/** The host-side bare relay an agy attempt's branch is verified and pushed from. */
+export interface RelayPushTarget {
+  readonly barePath: string;
+  readonly relayHost: AttemptRunnerRecord;
+}
+
+/** Resolves the recorded bare relay of an attempt; `null` when none is recorded. */
+export type RelayTargetResolver = (
+  attempt: AttemptRecord,
+) => Promise<RelayPushTarget | null> | RelayPushTarget | null;
+
+/**
+ * The relay recorded in an attempt's branch handoff: the relay bare clone on
+ * the handoff's lane host. An attempt without a handoff has no relay.
+ */
+export function relayTargetFromHandoff(attempt: AttemptRecord): RelayPushTarget | null {
+  const handoff = attempt.handoff;
+  if (handoff === undefined || handoff === null) {
+    return null;
+  }
+  return { barePath: handoff.bareClonePath, relayHost: handoff.laneHost };
+}
 
 export interface ComposeExecutionHostsInput {
   readonly stateDir?: string;
@@ -93,6 +119,8 @@ export interface ComposeExecutionHostsInput {
   readonly issuePolicyForgeGrantUseCase?: IssuePolicyForgeGrantUseCase;
   /** The attempt-less merge grant issuer (DT6b). */
   readonly issueMergeGrantUseCase?: IssueMergeGrantUseCase;
+  /** Where an agy attempt's bare relay is recorded; absent refuses every agy forge head check. */
+  readonly resolveRelayTarget?: RelayTargetResolver;
 }
 
 /**
@@ -413,12 +441,13 @@ function buildOpencodeRouteForAttempt(
 }
 
 /** The ports and configuration the head verification reads through. */
-interface VerifyHeadDeps {
+export interface VerifyHeadDeps {
   readonly worktreeSshHost: string | undefined;
   readonly readGitHeadOverSsh: typeof readGitHeadOverSsh;
   readonly readGitHeadLocally: typeof readGitHeadLocally;
   readonly readGitHead: typeof readGitHead;
   readonly runGitCommand: (args: readonly string[]) => Promise<string>;
+  readonly resolveRelayTarget?: RelayTargetResolver;
 }
 
 /** The recorded route's ssh alias, or null for a local (or absent) route. */
@@ -525,12 +554,178 @@ async function seedOriginIfNeeded(input: {
   }
 }
 
+const HEX_40_PATTERN = /^[0-9a-f]{40}$/;
+const BRANCH_NAME_PATTERN = /^[A-Za-z0-9._/-]+$/;
+const RELAY_PATH_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/;
+
+/** A branch name that is one valid, option-safe git branch ref; the name is never echoed. */
+export function assertSafeBranchName(branchName: unknown): asserts branchName is string {
+  if (
+    typeof branchName !== 'string' ||
+    branchName.length === 0 ||
+    branchName.length > 200 ||
+    branchName === 'HEAD' ||
+    branchName.startsWith('-') ||
+    branchName.startsWith('/') ||
+    branchName.endsWith('/') ||
+    branchName.endsWith('.') ||
+    branchName.endsWith('.lock') ||
+    branchName.includes('..') ||
+    branchName.includes('//') ||
+    !BRANCH_NAME_PATTERN.test(branchName) ||
+    branchName
+      .split('/')
+      .some((part) => part.startsWith('.') || part.endsWith('.') || part.endsWith('.lock'))
+  ) {
+    throw new Error('Refusing forge head check: unsafe branch name');
+  }
+}
+
+/** An absolute, normalised relay path in a narrow alphabet; the path is never echoed. */
+export function assertUsableRelayPath(barePath: unknown): asserts barePath is string {
+  if (
+    typeof barePath !== 'string' ||
+    barePath.length < 2 ||
+    barePath.length > 512 ||
+    !barePath.startsWith('/') ||
+    barePath.endsWith('/') ||
+    barePath.includes('\0')
+  ) {
+    throw new Error('Refusing forge head check: unusable relay path');
+  }
+  try {
+    assertUsableWorktreePath(barePath);
+  } catch {
+    throw new Error('Refusing forge head check: unusable relay path');
+  }
+  const segments = barePath.slice(1).split('/');
+  const usable = segments.every(
+    (segment) =>
+      RELAY_PATH_SEGMENT_PATTERN.test(segment) &&
+      segment !== '.' &&
+      segment !== '..' &&
+      !segment.startsWith('-'),
+  );
+  if (!usable) {
+    throw new Error('Refusing forge head check: unusable relay path');
+  }
+}
+
+/**
+ * Read `refs/heads/<branch>` on a bare relay repository. A bare repository has
+ * no checked-out HEAD to read, so the branch ref itself is verified; command
+ * output is never echoed into a refusal.
+ */
+export async function readRelayBranchHead(
+  executor: CommandExecutorPort,
+  barePath: string,
+  branchName: string,
+): Promise<string> {
+  assertSafeBranchName(branchName);
+  assertUsableRelayPath(barePath);
+  const result = await executor.run(
+    hardenedGitArgv(barePath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branchName}^{commit}`]),
+    { timeoutMs: 60_000 },
+  );
+  if (result.errorCode !== undefined || result.signal !== null || result.exitCode !== 0) {
+    throw new Error(`Relay branch refs/heads/${branchName} could not be read`);
+  }
+  const sha = result.stdout.trim();
+  if (!HEX_40_PATTERN.test(sha)) {
+    throw new Error(`Relay branch refs/heads/${branchName} did not resolve to a 40-hex commit`);
+  }
+  return sha;
+}
+
+/**
+ * Fetch the verified head from the bare relay (over its ssh alias, or from the
+ * local path) and push it to origin. A relay push never depends on
+ * FLEET_FORGE_PUSH_ORIGIN, and nothing runs before every input is validated.
+ */
+export async function fetchAndPushBranchFromRelay(input: {
+  readonly relayRoute: RecordedHeadRoute;
+  readonly barePath: string;
+  readonly branchName: string;
+  readonly headSha: string;
+  readonly pushArgs: readonly string[];
+  readonly runGitCommand: (args: readonly string[]) => Promise<string>;
+}): Promise<void> {
+  const { relayRoute, barePath, branchName, headSha, pushArgs, runGitCommand } = input;
+  assertSafeBranchName(branchName);
+  assertUsableRelayPath(barePath);
+  if (typeof headSha !== 'string' || !HEX_40_PATTERN.test(headSha)) {
+    throw new Error('Refusing to push a relay head that is not a 40-hex commit');
+  }
+  let source = barePath;
+  if (relayRoute.route === 'ssh') {
+    if (!isSafeSshHost(relayRoute.alias)) {
+      throw new Error(`Refusing to fetch from unsafe SSH host: '${relayRoute.alias}'`);
+    }
+    source = `${relayRoute.alias}:${barePath}`;
+  }
+  await runGitCommand(['fetch', '--force', '--', source, `${headSha}:refs/heads/${branchName}`]);
+  await runGitCommand(pushArgs);
+}
+
+/**
+ * An agy attempt's branch lives on the host-side bare relay, never in the
+ * sealed container clone: the head is verified there and, for the pushing
+ * kinds, fetched from there and pushed to origin. Any missing piece throws;
+ * it never falls back to the container clone.
+ */
+async function verifyAndPushAgyRelayHead(
+  attempt: AttemptRecord,
+  branchName: string,
+  request: ForgeActionRequest,
+  deps: Pick<VerifyHeadDeps, 'resolveRelayTarget' | 'runGitCommand'> & {
+    readonly executorForHost: ExecutorForHost;
+    readonly headRouteForExecutor: typeof headRouteForExecutor;
+  },
+): Promise<string> {
+  assertSafeBranchName(branchName);
+  const relayTarget =
+    deps.resolveRelayTarget === undefined ? null : await deps.resolveRelayTarget(attempt);
+  if (relayTarget === null || relayTarget === undefined || typeof relayTarget !== 'object') {
+    throw new Error(`Cannot verify or push agy attempt ${attempt.id}: no bare relay target is recorded`);
+  }
+  assertUsableRelayPath(relayTarget.barePath);
+  if (!runnerHasHostName(relayTarget.relayHost)) {
+    throw new Error(`Refusing relay operation for ${attempt.id}: relay host has no recorded hostName`);
+  }
+  const relayResolution = deps.executorForHost.executorForRecordedHost(relayTarget.relayHost);
+  if (!relayResolution.ok) {
+    throw new Error(relayResolution.reason);
+  }
+  if (relayResolution.hostSpec === undefined) {
+    throw new Error(
+      `Refusing relay operation for ${attempt.id}: relay host must be a confirmed installation host`,
+    );
+  }
+  const relayRoute = deps.headRouteForExecutor(relayResolution.executor);
+  const head = await readRelayBranchHead(relayResolution.executor, relayTarget.barePath, branchName);
+  if (!forgeActionPushesBranch(request.kind) || head !== request.expectedHeadSha) {
+    return head;
+  }
+  const branchRef = `${head}:refs/heads/${branchName}`;
+  const pushArgs =
+    request.kind === 'push-to-pr' ? ['push', 'origin', branchRef] : ['push', '-f', 'origin', branchRef];
+  await fetchAndPushBranchFromRelay({
+    relayRoute,
+    barePath: relayTarget.barePath,
+    branchName,
+    headSha: head,
+    pushArgs,
+    runGitCommand: deps.runGitCommand,
+  });
+  return head;
+}
+
 /**
  * The reviewed GitHub CLI subprocess verifies the live HEAD of the attempt's
  * own worktree before anything is pushed or merged, so a moved branch head is
  * never pushed or merged on stale readiness.
  */
-function createVerifyCurrentHeadSha(deps: {
+export function createVerifyCurrentHeadSha(deps: {
   readonly attemptRepository: BriefAttemptStore;
   readonly executorForHost: ExecutorForHost;
   readonly headRouteForExecutor: typeof headRouteForExecutor;
@@ -539,6 +734,9 @@ function createVerifyCurrentHeadSha(deps: {
     const attempt = await deps.attemptRepository.findAttemptById(request.attemptId);
     if (attempt === null) {
       throw new Error(`No attempt is recorded for ${request.attemptId}`);
+    }
+    if (attempt.runner?.kind === 'agy') {
+      return verifyAndPushAgyRelayHead(attempt, branchName, request, deps);
     }
     // H9b2: the recorded host is the truth. Every recorded runner block is
     // resolved through the ExecutorForHost helper: a record with a hostName
@@ -627,6 +825,7 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
     runGitCommand,
     issuePolicyForgeGrantUseCase,
     issueMergeGrantUseCase,
+    resolveRelayTarget,
   } = input;
 
   // --- work-execution ---------------------------------------------------------
@@ -761,6 +960,7 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
         readGitHeadLocally,
         readGitHead,
         runGitCommand,
+        ...(resolveRelayTarget === undefined ? {} : { resolveRelayTarget }),
       }),
     pullRequestRead: forgeRead,
     ...(forgeGithubSection !== undefined
