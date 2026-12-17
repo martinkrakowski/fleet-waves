@@ -458,6 +458,283 @@ describe('CommitEditOnlyAttemptUseCase', () => {
       expect(result).toMatchObject({ outcome: 'unknown', code: 'no-prior-head' });
       expect(lane.commits).toHaveLength(0);
     });
+
+    // --- lineage depth, cycle and foreign-link pins ----------------------------------
+
+    const DEEP_HEAD = 'd4'.repeat(20);
+    const NO_PRIOR_HEAD_RESULT = {
+      outcome: 'unknown',
+      reason: 'the prior attempt lineage could not be read',
+      step: 'inspect',
+      code: 'no-prior-head',
+    };
+    const NO_PRIOR_HEAD_JOURNAL = [['refused', 'unknown-inspect-no-prior-head']];
+    const chainId = (n: number): string => (n === 1 ? 'attempt-1' : `prior-${n}`);
+    const headed = (id: string, priorAttemptId: string | null, headCommit: string = DEEP_HEAD): AttemptRecord =>
+      headless(id, priorAttemptId, {
+        artifacts: { headCommit, commitsSinceBase: [], collectedArtifactPaths: [], notes: 'present' },
+      });
+    const asId = (value: unknown): string => value as string;
+    const journalOf = (lane: ReturnType<typeof fixLane>) =>
+      lane.journal.entries.map((entry) => [entry.status, entry.detail]);
+    /** Records every id looked up; `calls[0]` is the fix attempt, `calls.slice(1)` the lineage. */
+    const trackLookups = (lane: ReturnType<typeof fixLane>): string[] => {
+      const calls: string[] = [];
+      const original = lane.repo.findAttemptById.bind(lane.repo);
+      lane.repo.findAttemptById = async (id: string) => {
+        calls.push(id);
+        return original(id);
+      };
+      return calls;
+    };
+    const walk = async (lane: ReturnType<typeof fixLane>) =>
+      lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-2' });
+    const expectNoPriorHead = async (lane: ReturnType<typeof fixLane>): Promise<string[]> => {
+      const calls = trackLookups(lane);
+      await expect(walk(lane)).resolves.toEqual(NO_PRIOR_HEAD_RESULT);
+      expect(lane.commits).toHaveLength(0);
+      expect(journalOf(lane)).toEqual(NO_PRIOR_HEAD_JOURNAL);
+      return calls;
+    };
+
+    const assertDeepHead = (): void => {
+      expect(DEEP_HEAD).toHaveLength(40);
+      expect([HEAD, PRIOR_HEAD, EARLIER_HEAD]).not.toContain(DEEP_HEAD);
+    };
+
+    it('the 63rd prior attempt carrying a headCommit is committed as the dispatch head', async () => {
+      assertDeepHead();
+      const lane = fixLane();
+      for (let n = 1; n <= 62; n += 1) {
+        lane.repo.attempts.set(chainId(n), headless(chainId(n), chainId(n + 1)));
+      }
+      lane.repo.attempts.set('prior-63', headed('prior-63', null));
+      const calls = trackLookups(lane);
+      const result = await walk(lane);
+      expect(calls[0]).toBe('attempt-2');
+      expect(calls.slice(1)).toEqual(Array.from({ length: 63 }, (_, index) => chainId(index + 1)));
+      expect(calls.at(-1)).toBe('prior-63');
+      expect(result.outcome).toBe('committed');
+      expect(lane.commits).toHaveLength(1);
+      expect(lane.commits[0]!.expectedHead).toBe(DEEP_HEAD);
+      expect(lane.commits[0]!.expectedHead).not.toBe(HEAD);
+      expect(lane.journal.entries).toHaveLength(1);
+      expect(lane.journal.entries[0]!.status).toBe('completed');
+    });
+
+    it('the 64th prior attempt is beyond the depth cap and is no-prior-head without using the base commit', async () => {
+      assertDeepHead();
+      const lane = fixLane();
+      for (let n = 1; n <= 63; n += 1) {
+        lane.repo.attempts.set(chainId(n), headless(chainId(n), chainId(n + 1)));
+      }
+      // left in place: a walk one hop too far would load this head
+      lane.repo.attempts.set('prior-64', headed('prior-64', null));
+      const calls = await expectNoPriorHead(lane);
+      expect(calls[0]).toBe('attempt-2');
+      expect(calls.slice(1)).toEqual(Array.from({ length: 63 }, (_, index) => chainId(index + 1)));
+      expect(calls).not.toContain('prior-64');
+    });
+
+    it('a priorAttemptId cycle A to B to A, or a prior pointing at the attempt itself, is no-prior-head', async () => {
+      assertDeepHead();
+      const cycle = fixLane();
+      cycle.repo.attempts.set('attempt-1', headless('attempt-1', 'attempt-b'));
+      cycle.repo.attempts.set('attempt-b', headless('attempt-b', 'attempt-1'));
+      const cycleCalls = await expectNoPriorHead(cycle);
+      expect(cycleCalls.slice(1)).toEqual(['attempt-1', 'attempt-b']);
+
+      const self = fixLane();
+      self.repo.attempts.set('attempt-2', { ...self.repo.attempts.get('attempt-2')!, priorAttemptId: 'attempt-2' });
+      const selfCalls = await expectNoPriorHead(self);
+      expect(selfCalls.slice(1)).toEqual([]);
+    });
+
+    it('a foreign work order or foreign worktree link in the lineage chain is no-prior-head', async () => {
+      assertDeepHead();
+      const order = fixLane();
+      order.repo.attempts.set('attempt-1', headless('attempt-1', 'foreign-order'));
+      order.repo.attempts.set(
+        'foreign-order',
+        headless('foreign-order', 'later-order', { workOrderId: 'wo-other' }),
+      );
+      order.repo.attempts.set('later-order', headed('later-order', null));
+      const orderCalls = await expectNoPriorHead(order);
+      expect(orderCalls.slice(1)).toEqual(['attempt-1', 'foreign-order']);
+      expect(orderCalls).not.toContain('later-order');
+
+      const tree = fixLane();
+      tree.repo.attempts.set('attempt-1', headless('attempt-1', 'foreign-tree'));
+      tree.repo.attempts.set(
+        'foreign-tree',
+        headless('foreign-tree', 'later-tree', { worktreePath: '/lanes/other' }),
+      );
+      tree.repo.attempts.set('later-tree', headed('later-tree', null));
+      const treeCalls = await expectNoPriorHead(tree);
+      expect(treeCalls.slice(1)).toEqual(['attempt-1', 'foreign-tree']);
+      expect(treeCalls).not.toContain('later-tree');
+    });
+
+    it('a malformed lineage link is no-prior-head and a non-string headCommit is not a head', async () => {
+      assertDeepHead();
+      // the fix attempt records no prior attempt: never enters the walk
+      for (const prior of [null, undefined, '']) {
+        const lane = fixLane();
+        lane.repo.attempts.set('attempt-2', {
+          ...lane.repo.attempts.get('attempt-2')!,
+          priorAttemptId: prior as unknown as null,
+        });
+        await expect(walk(lane)).resolves.toEqual({
+          outcome: 'unknown',
+          reason: 'the fix attempt records no prior attempt',
+          step: 'inspect',
+          code: 'no-prior-attempt',
+        });
+        expect(lane.commits).toHaveLength(0);
+        expect(journalOf(lane)).toEqual([['refused', 'unknown-inspect-no-prior-attempt']]);
+      }
+
+      // a prior id that is not a usable key misses once
+      const sparse: unknown[] = new Array(2);
+      sparse[1] = 'x';
+      const lied: unknown[] = ['x'];
+      Object.defineProperty(lied, 'length', { value: 2 ** 32 - 2 });
+      for (const prior of [1, '', sparse, lied]) {
+        const lane = fixLane();
+        lane.repo.attempts.set('attempt-1', headless('attempt-1', asId(prior)));
+        const calls = await expectNoPriorHead(lane);
+        expect(calls).toEqual(['attempt-2', 'attempt-1', prior]);
+      }
+      for (const key of ['__proto__', 'constructor', 'prototype']) {
+        const lane = fixLane();
+        lane.repo.attempts.set('attempt-1', headless('attempt-1', key));
+        const calls = await expectNoPriorHead(lane);
+        expect(calls).toEqual(['attempt-2', 'attempt-1', key]);
+      }
+
+      // a very long missing id is one lookup
+      const longId = 'x'.repeat(100000);
+      const long = fixLane();
+      long.repo.attempts.set('attempt-1', headless('attempt-1', longId));
+      expect(await expectNoPriorHead(long)).toEqual(['attempt-2', 'attempt-1', longId]);
+
+      // a throwing getter or Proxy on the prior record is caught
+      const throwingArtifacts = headless('attempt-1', null);
+      Object.defineProperty(throwingArtifacts, 'artifacts', {
+        get() {
+          throw new Error('artifacts getter');
+        },
+      });
+      const throwingPrior = headless('attempt-1', null);
+      Object.defineProperty(throwingPrior, 'priorAttemptId', {
+        get() {
+          throw new Error('priorAttemptId getter');
+        },
+      });
+      const trapped = new Proxy(headless('attempt-1', null), {
+        get() {
+          throw new Error('proxy trap');
+        },
+      });
+      for (const record of [throwingArtifacts, throwingPrior, trapped]) {
+        const lane = fixLane();
+        lane.repo.attempts.set('attempt-1', record);
+        await expectNoPriorHead(lane);
+      }
+
+      // a getter that yields a fresh missing id is read once
+      let reads = 0;
+      const fresh = headless('attempt-1', null);
+      Object.defineProperty(fresh, 'priorAttemptId', {
+        get() {
+          reads += 1;
+          return `missing-${reads}`;
+        },
+      });
+      const freshLane = fixLane();
+      freshLane.repo.attempts.set('attempt-1', fresh);
+      const freshCalls = await expectNoPriorHead(freshLane);
+      expect(reads).toBe(1);
+      expect(freshCalls).toEqual(['attempt-2', 'attempt-1', 'missing-1']);
+
+      // the repository answers undefined for the prior
+      const undef = fixLane();
+      const undefOriginal = undef.repo.findAttemptById.bind(undef.repo);
+      undef.repo.findAttemptById = async (id: string) =>
+        id === 'attempt-1' ? (undefined as unknown as null) : undefOriginal(id);
+      await expectNoPriorHead(undef);
+
+      // (a) a terminal record whose headCommit is not a head bases on the recorded base commit
+      const notHeads: unknown[] = [0, null, ''];
+      for (const headCommit of [...notHeads, undefined]) {
+        const lane = fixLane();
+        const artifacts: Record<string, unknown> = {
+          commitsSinceBase: [],
+          collectedArtifactPaths: [],
+          notes: 'present',
+        };
+        if (headCommit !== undefined) artifacts.headCommit = headCommit;
+        lane.repo.attempts.set(
+          'attempt-1',
+          headless('attempt-1', null, { artifacts: artifacts as unknown as AttemptRecord['artifacts'] }),
+        );
+        expect((await walk(lane)).outcome).toBe('committed');
+        expect(lane.commits).toHaveLength(1);
+        expect(lane.commits[0]!.expectedHead).toBe(HEAD);
+      }
+      // an undefined prior and an empty headCommit end the walk the same way
+      const undefPrior = fixLane();
+      undefPrior.repo.attempts.set(
+        'attempt-1',
+        headed('attempt-1', undefined as unknown as null, ''),
+      );
+      expect((await walk(undefPrior)).outcome).toBe('committed');
+      expect(undefPrior.commits[0]!.expectedHead).toBe(HEAD);
+
+      // (b) the walk continues past intermediate records with a bad headCommit
+      const multi = fixLane();
+      multi.repo.attempts.set('attempt-1', headed('attempt-1', 'hop-b', 0 as unknown as string));
+      multi.repo.attempts.set('hop-b', headed('hop-b', 'hop-c', null as unknown as string));
+      multi.repo.attempts.set('hop-c', headed('hop-c', 'hop-d', ''));
+      multi.repo.attempts.set('hop-d', headed('hop-d', null));
+      const multiCalls = trackLookups(multi);
+      expect((await walk(multi)).outcome).toBe('committed');
+      expect(multiCalls.slice(1)).toEqual(['attempt-1', 'hop-b', 'hop-c', 'hop-d']);
+      expect(multi.commits[0]!.expectedHead).toBe(DEEP_HEAD);
+
+      // wrong primitives on the strict work order and worktree compares
+      const wrongOrder = fixLane();
+      const orderRecord = headed('attempt-1', null);
+      Object.defineProperty(orderRecord, 'workOrderId', { value: 1 });
+      wrongOrder.repo.attempts.set('attempt-1', orderRecord);
+      await expectNoPriorHead(wrongOrder);
+
+      const wrongTree = fixLane();
+      const treeRecord = headed('attempt-1', null);
+      Object.defineProperty(treeRecord, 'worktreePath', { value: null });
+      wrongTree.repo.attempts.set('attempt-1', treeRecord);
+      await expectNoPriorHead(wrongTree);
+
+      // an own enumerable `__proto__` data key is neither read nor a refusal
+      const protoLane = fixLane();
+      const protoRecord = headed('attempt-1', null);
+      Object.defineProperty(protoRecord, '__proto__', {
+        value: { workOrderId: 'wo-evil', artifacts: { headCommit: EARLIER_HEAD } },
+        enumerable: true,
+      });
+      protoLane.repo.attempts.set('attempt-1', protoRecord);
+      expect((await walk(protoLane)).outcome).toBe('committed');
+      expect(protoLane.commits[0]!.expectedHead).toBe(DEEP_HEAD);
+
+      // a non-string base commit on a clean headless chain is not a dispatch head
+      const badBase = fixLane();
+      const fixRecord = badBase.repo.attempts.get('attempt-2')!;
+      Object.defineProperty(fixRecord, 'baseCommit', { value: 1 });
+      badBase.repo.attempts.set('attempt-1', headless('attempt-1', null));
+      const baseResult = await walk(badBase);
+      expect(baseResult).toMatchObject({ outcome: 'unknown', code: 'no-base-head' });
+      expect(badBase.commits).toHaveLength(0);
+    });
   });
 
   it('edit-only commits without ever inspecting the worktree', async () => {
