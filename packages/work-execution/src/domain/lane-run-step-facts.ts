@@ -40,7 +40,7 @@ export const LANE_RUN_RESULT_REASON_CODES = [
   'review-passed', 'review-failed', 'review-no-receipt', 'review-refused', 'review-unknown',
   'assessment-unavailable', 'review-seat-unavailable',
   'seat-busy', 'review-superseded',
-  'resumed', 'run-stopped', 'stale-revision', 'not-parked', 'stop-pending', 'one-way-door', 'fix-no-progress',
+  'resumed', 'run-stopped', 'stale-revision', 'not-parked', 'stop-pending', 'one-way-door', 'fix-no-progress', 'fix-seats-exhausted',
   'accepted', 'acceptance-rejected', 'acceptance-unknown', 'pr-opened',
   'pushed', 'forge-refused', 'forge-ambiguous', 'grant-refused', 'merged', 'merge-not-merged', 'merge-waiting',
   'merge-off', 'notice-recorded', 'notice-refused', 'no-in-scope-findings',
@@ -211,6 +211,28 @@ export function laneRunStopsIssued(entries: readonly LaneRunJournalEntryRecord[]
     }
   }
   return count;
+}
+
+/** CB42: the detail of a `stop-timeout` result for a fix seat ended at the no-progress cap. */
+export const SEAT_NO_PROGRESS_DETAIL = 'seat-no-progress' as const;
+
+/**
+ * CB42: the seat indexes of `round` whose fix attempt made no progress: a `stop-timeout` stop
+ * result with the `seat-no-progress` detail. A seat in this set is skipped for the rest of the
+ * round, so the round falls through to a seat that has not no-op'd on this finding. Ascending,
+ * without duplicates.
+ */
+export function laneRunNoProgressSeatIndexes(entries: readonly LaneRunJournalEntryRecord[], runId: string, round: number): number[] {
+  const found = new Set<number>();
+  for (const { entry, parsed } of stepIntentsOf(entries, runId)) {
+    if (parsed.step === 'stop' && parsed.round === round && entry.key !== null) {
+      const result = finalResultOf(entries, entry.key);
+      if (result !== null && result.reasonCode === 'stop-timeout' && result.detail === SEAT_NO_PROGRESS_DETAIL) {
+        found.add(parsed.seatIndex);
+      }
+    }
+  }
+  return [...found].sort((left, right) => left - right);
 }
 
 /** True when a stop of (round, seat) has a final result with reason code 'stop-timeout'. */
@@ -992,11 +1014,11 @@ function parseSeatAdvanceDetail(detail: string | null): LaneRunRecordedSeatAdvan
 }
 
 /**
- * The latest recorded seat advance for `round` (G11a): the LAST final
- * `refused` result of a step key at that round whose detail is a
- * `next-seat-` token. Journal order decides, so a later failure's advance
- * supersedes an earlier one and no other reader may re-derive the seat
- * independently. A run id that is not a run id, or no token, reads `none`.
+ * The latest unconsumed recorded seat advance for `round` (G11a): the LAST
+ * final `refused` result of a step key at that round whose detail is a
+ * `next-seat-` token, cleared once a later `dispatch` or `stop` completes at
+ * that round (the chosen seat started or ended, so the advance was spent).
+ * A run id that is not a run id, or no unconsumed token, reads `none`.
  */
 export function laneRunRecordedSeatAdvance(
   entries: readonly LaneRunJournalEntryRecord[],
@@ -1008,11 +1030,18 @@ export function laneRunRecordedSeatAdvance(
   }
   let latest: LaneRunRecordedSeatAdvance = { kind: 'none' };
   for (const entry of entries) {
-    if (entry.kind !== 'result' || entry.outcome !== 'refused' || entry.runId !== runId) {
+    if (entry.kind !== 'result' || entry.runId !== runId) {
       continue;
     }
     const parsed = entry.key === null ? null : parseLaneRunKey(entry.key);
     if (parsed === null || parsed.kind !== 'step' || parsed.runId !== runId || parsed.round !== round) {
+      continue;
+    }
+    if (entry.outcome === 'completed' && (parsed.step === 'dispatch' || parsed.step === 'stop')) {
+      latest = { kind: 'none' };
+      continue;
+    }
+    if (entry.outcome !== 'refused') {
       continue;
     }
     const advance = parseSeatAdvanceDetail(entry.detail);

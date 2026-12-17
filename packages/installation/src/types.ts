@@ -446,6 +446,8 @@ export interface ConductorPolicy {
   readonly stopGraceMinutes?: number;
   /** PF2: minutes an active run may record no worktree before it parks `no-worktree`; default 15. */
   readonly phantomRunGraceMinutes?: number;
+  /** CB42: minutes a running fix attempt may record no new commit before it is ended as `seat-no-progress`; default 25. */
+  readonly fixNoProgressCapMinutes?: number;
   /** CB43: minutes of continuous reviewer busy/transport results before a run parks `review-seat-unavailable`; default 120. */
   readonly reviewSeatUnavailableWindowMinutes?: number;
   readonly premergeMode?: ConductorPremergeMode;
@@ -548,6 +550,7 @@ export interface ResolvedConductorPolicy {
   readonly enabled: boolean;
   readonly stopGraceMinutes: number;
   readonly phantomRunGraceMinutes: number;
+  readonly fixNoProgressCapMinutes: number;
   readonly reviewSeatUnavailableWindowMinutes: number;
   readonly premergeMode: ConductorPremergeMode;
   /** CB41: the CI-fix round budget (0..2, default 1). */

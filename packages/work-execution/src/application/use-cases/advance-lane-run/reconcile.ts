@@ -5,7 +5,9 @@ import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import type { LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
 import { parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import { SEAT_NO_PROGRESS_DETAIL } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
+import { stoppedFixAttemptNoProgress } from './facts.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendConduct, appendRunIntent, appendRunResult, intentMintedIdOf, refusedResult, releaseWorkOrderAtEnd, saveOrRefuse } from './step-context.js';
 import { conductDispatching } from './prepare-dispatch.js';
@@ -399,7 +401,12 @@ export async function reconcileStop(ctx: AdvanceStepContext,
     }
     return { outcome: 'acted', step: decision.step, key: decision.key, result: 'completed', reasonCode };
   }
-  const resultRefusal = await appendRunResult(ctx, request, decision.key, 'completed', 'stop-timeout');
+  // CB42: a stopped fix seat with no new commit past the cap is a `seat-no-progress`, whether the
+  // stop result was written by the act or settled here after a crash.
+  const noProgress = await stoppedFixAttemptNoProgress(ctx, gathered, request.runId, request.nowIso);
+  const resultRefusal = await appendRunResult(
+    ctx, request, decision.key, 'completed', 'stop-timeout', noProgress ? SEAT_NO_PROGRESS_DETAIL : null,
+  );
   if (resultRefusal !== null) {
     return refusedResult(resultRefusal);
   }
