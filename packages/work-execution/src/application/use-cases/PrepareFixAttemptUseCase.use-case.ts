@@ -31,6 +31,7 @@ import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-por
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
 import { laneRunJournalState } from '../../domain/lane-run-journal.js';
+import { readBoundedDenseArray } from '../../domain/plain-record-reads.js';
 import { snapshotPlainData } from '@fleet/shared';
 import { call as callWithDeadline, recreateReleasedWorktree } from './resume-recreate-worktree.js';
 import type { ResumeRecreateDependencies } from './resume-recreate-worktree.js';
@@ -330,12 +331,24 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       if (!Array.isArray(unhealthy) || !unhealthy.every((id) => typeof id === 'string')) {
         return { outcome: 'refused', reason: 'unhealthySeatIds must be an array of strings' };
       }
+      let noOpSeatIndexes: readonly number[] | undefined;
+      if (request.noOpSeatIndexes !== undefined) {
+        const boundedNoOp = readBoundedDenseArray(request.noOpSeatIndexes, 64);
+        if (
+          boundedNoOp === null ||
+          !boundedNoOp.array.every((index) => typeof index === 'number' && Number.isSafeInteger(index) && index >= 0)
+        ) {
+          return { outcome: 'refused', reason: 'noOpSeatIndexes must be an array of non-negative integers' };
+        }
+        noOpSeatIndexes = boundedNoOp.array as number[];
+      }
       const lane = [...(await this.deps.attemptRepo.listAttemptsByWorkOrder(request.workOrderId))].sort(byCreatedAt);
       const selection = selectSeat({
         plan: created.value,
         role: 'fix',
         history: lane.map(historyEntryOf),
         unhealthySeatIds: unhealthy,
+        ...(noOpSeatIndexes !== undefined && noOpSeatIndexes.length > 0 ? { noOpSeatIndexes } : {}),
         ...(this.deps?.freeSeatBar !== undefined
           ? { ineligibleSeatIds: await this.deps.freeSeatBar(request.workOrderId) }
           : {}),

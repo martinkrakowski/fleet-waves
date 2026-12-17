@@ -3343,6 +3343,13 @@ function parseConductorPolicy(
     CONDUCTOR_MINUTE_BOUNDS.phantomRunGraceMinutes,
     errors,
   );
+  const fixNoProgressCapMinutes = readConductorMinutes(
+    value,
+    'fixNoProgressCapMinutes',
+    'policy.conductor',
+    CONDUCTOR_MINUTE_BOUNDS.fixNoProgressCapMinutes,
+    errors,
+  );
   const reviewSeatUnavailableWindowMinutes = readConductorMinutes(
     value,
     'reviewSeatUnavailableWindowMinutes',
@@ -3368,6 +3375,7 @@ function parseConductorPolicy(
     enabled,
     ...(stopGraceMinutes !== undefined ? { stopGraceMinutes } : {}),
     ...(phantomRunGraceMinutes !== undefined ? { phantomRunGraceMinutes } : {}),
+    ...(fixNoProgressCapMinutes !== undefined ? { fixNoProgressCapMinutes } : {}),
     ...(reviewSeatUnavailableWindowMinutes !== undefined ? { reviewSeatUnavailableWindowMinutes } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
     ...(escalationSeat !== undefined ? { escalationSeat } : {}),
