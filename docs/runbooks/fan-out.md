@@ -2,33 +2,42 @@
 
 ## What it does
 
-Fleet can run one work order in either of two opt-in fan-out modes:
+Fleet defines two opt-in fan-out modes for a work order:
 
-- **best-of-N** starts `N` candidates on the same work order and keeps the candidate that passes the gate.
-- **auto-split** starts declared sub-lanes for different parts of the work order and lands those parts in dependency order.
+- **best-of-N** would start `N` candidates on the same work order and keep the candidate that passes the gate.
+- **auto-split** would start declared sub-lanes for different parts of the work order and land those parts in dependency order.
 
-Both modes are enabled only when the installation policy enables that mode for the run's tier **and** the frozen brief selects the same mode. The modes are mutually exclusive: an auto-split sub-lane never runs best-of-N, and the installation refuses a policy that enables both children at once.
+Both modes are off unless the installation's `policy.fanOut` enables one for the run's tier. The modes are mutually exclusive: the installation refuses a policy that enables both children at once.
+
+What the platform implements today is the policy and the planning rules, not the run:
+
+| Piece | Where it lives | State |
+|---|---|---|
+| The `policy.fanOut` block | `@fleet/installation` (`resolveFanOutPolicy`) | Read, validated and resolved |
+| Seat selection | `@fleet/work-execution` domain (`selectFanOutSeats`) | Implemented; no start path calls it |
+| Winner selection | `@fleet/work-execution` domain (`selectFanOutWinner`) | Implemented; no start path calls it |
+| Split planning | `@fleet/work-execution` domain (`planAutoSplit`) | Implemented; no start path calls it |
+
+No run is fanned out today. The brief request carries no fan-out field, `brief prepare` neither validates nor freezes one, and no conductor path starts a candidate or a sub-lane, so every run stays on the single-lane path whatever the installation says. The rest of this runbook describes the policy an operator can write, the rules the domain enforces, and where each one refuses.
 
 ## Default off
 
-Fan-out is off unless it is enabled in both places:
+`policy.fanOut` resolves to off unless the installation enables it:
 
-1. the v2 installation's `policy.fanOut` enables the mode for the run's tier; and
-2. the brief's `fanOut` field selects that mode.
+| Installation policy for the run's tier | Fan-out for that tier |
+|---|---|
+| `policy.fanOut` absent | Off |
+| `mode: "off"` | Off |
+| `mode: "on"`, neither child enabled | Off |
+| `mode: "on"`, `bestOfN.enabled`, but the tier is not in `bestOfN.tiers` | Off |
+| `mode: "on"`, `autoSplit.enabled`, but the tier is not in `autoSplit.tiers` | Off |
+| `mode: "on"`, the matching child enabled and the tier listed in that child's `tiers` | That mode is enabled for that tier |
 
-An absent `policy.fanOut` resolves to `off`. A `policy.fanOut` with `mode: "off"` also resolves to off. Even `mode: "on"` with neither child enabled leaves the run on the single-lane path.
+No run path reads the resolved policy yet, so even an enabled mode leaves every run on the single-lane path.
 
-A brief flag alone never turns fan-out on. A brief that says `fanOut: "best-of-n"` while the installation does not enable best-of-N for that tier remains on the single-lane path. The same applies in the other direction: installation policy without a matching brief selection does not fan out the run.
+An absent `policy.fanOut` resolves to the off default (`DEFAULT_FAN_OUT_POLICY`): `mode: "off"`, both children disabled, `bestOfN.n` `2`, `bestOfN.tiers` `[1]`, `autoSplit.maxSubLanes` `3`, `autoSplit.tiers` `[1, 2]`. A `policy.fanOut` with `mode: "off"` resolves to off as well, and `mode: "on"` with neither child enabled leaves the run on the single-lane path.
 
-The effective combinations are:
-
-| Installation for the run's tier | Brief | Result |
-|---|---|---|
-| Fan-out absent or off | Any | Single lane |
-| Mode on, matching child enabled for the tier | Matching mode | The selected fan-out mode |
-| Mode on, matching child enabled for another tier | Matching mode | Single lane |
-| Mode on, no child enabled | Any | Single lane |
-| Mode on, only the other child enabled | Matching mode | Single lane |
+There is no second switch. A brief alone never turns fan-out on: the brief request has no fan-out field, so nothing in a brief can select a mode, declare parts, or enable fan-out for a tier. Installation policy alone decides whether a mode is enabled for a tier.
 
 ## Turn a mode on for a tier
 
@@ -85,36 +94,29 @@ The `policy.fanOut.autoSplit` fields are:
 - `autoSplit.maxSubLanes`: an integer, either `2` or `3`; it defaults to `3`.
 - `autoSplit.tiers`: a non-repeating subset of `[1, 2]`; it defaults to `[1, 2]`.
 
-The installation loader refuses a malformed fan-out policy. This includes an `n` or `maxSubLanes` outside `2..3`, invalid `tiers`, a best-of-N child enabled without a positive finite `budgetUsd`, a child enabled while `mode` is `"off"`, and both children enabled together.
+The installation loader refuses a malformed fan-out policy. This includes an `n` or `maxSubLanes` outside `2..3`, invalid `tiers`, a best-of-N child enabled without a positive finite `budgetUsd`, a child enabled while `mode` is `"off"`, and both children enabled together. A refusal names the field and never echoes a value.
 
-### Frozen brief
+### The brief carries no fan-out opt-in
 
-The brief request carries the per-run opt-in:
+`fleet-v2 brief prepare` writes the brief manifest and its digest. The manifest freezes the brief's acceptance spec, its seat plan and the other declared fields; it has no `fanOut` entry and no `parts` entry, and the prepare use case reads no fan-out field. Therefore:
 
-- `fanOut`: `"off"`, `"best-of-n"`, or `"auto-split"`; omitted means off.
-- `parts`: required for `"auto-split"`; it is not valid for the other modes.
+- A brief cannot select a mode and cannot declare parts.
+- `brief prepare` neither validates a split nor refuses one. There is no prepare-time split refusal and no `split-unspecified` outcome anywhere in the platform.
+- An edit after `brief prepare` still fails the dispatch's frozen-manifest read with `digest-mismatch`. The digest covers the manifest the prepare wrote, and that manifest carries no fan-out fields.
 
-For best-of-N, add the mode to the brief request:
-
-```json
-{
-  "fanOut": "best-of-n"
-}
-```
-
-For auto-split, also declare the parts:
+The split rules live in the domain instead (`planAutoSplit`). A declaration it accepts looks like this:
 
 ```json
 {
-  "fanOut": "auto-split",
+  "parentOwnedPaths": ["packages/example-a", "packages/example-b"],
   "parts": [
     {
-      "id": "part-a",
+      "partId": "part-a",
       "ownedPaths": ["packages/example-a"],
       "landsAfter": []
     },
     {
-      "id": "part-b",
+      "partId": "part-b",
       "ownedPaths": ["packages/example-b"],
       "landsAfter": ["part-a"]
     }
@@ -122,13 +124,13 @@ For auto-split, also declare the parts:
 }
 ```
 
-An auto-split needs at least two parts and may have at most `maxSubLanes` parts. Each part has a stable `id`, a non-empty `ownedPaths` list, and a `landsAfter` list containing part ids. The parts are declared, not generated by a model. `brief prepare` never fills in missing parts and never turns an invalid split into a single-lane run.
-
-The validated `fanOut` and `parts` are frozen into the brief manifest. The brief digest covers the manifest, so an edit after `brief prepare` fails dispatch with a digest mismatch.
+Each part carries a `partId`, a non-empty `ownedPaths` list, and a `landsAfter` list of part ids. A declaration needs at least two parts and may have at most `maxSubLanes` parts. The parts are declared, never generated by a model.
 
 ### Cost ceiling
 
-Best-of-N sums `costUsd` across the run's attempts. When that sum reaches the smaller of the configured `policy.perLaneCostCeiling` and `policy.fanOut.bestOfN.budgetUsd`, the run parks with `cost-ceiling`. An attempt whose cost was not measured remains “not measured”; it does not count as zero.
+`policy.perLaneCostCeiling` is the cost ceiling a run parks on today. The conductor sums the measured `costUsd` of the run's attempts and parks the run `cost-ceiling` when the sum reaches the ceiling. An attempt whose `usage.costUsd` is not a finite number is left out of the sum.
+
+`policy.fanOut.bestOfN.budgetUsd` is a declared policy value. Nothing outside the installation package reads it, so it does not cap a run yet.
 
 ## The `--max-active-runs` interaction
 
@@ -141,51 +143,60 @@ The conductor flags have these defaults and limits:
 
 `conductor start --max-active-runs` sets the active-run cap used by the start's admission check. `conductor run --max-active-runs` uses the same cap while advancing live runs, and `--pass-concurrency` controls how many live runs one pass advances concurrently.
 
+### Admission reserves one slot per attempt
+
+A start reserves capacity through `LaneRunAdmissionAdapter.reserveFirst`. The request names one attempt, and the reservation the adapter writes is one slot on one lane-runner host; the reserve chooses the host and the worktree path among the installation's candidate hosts. The adapter then re-runs the cap and package-busy checks, and when they now block it releases the reservation it wrote and answers `no-capacity`.
+
+The caps the reservation is counted against are `maxActiveRuns` (the `--max-active-runs` value) and the project's `maxConcurrentLanes` from the project profile. With the default `--max-active-runs` of `1`, a start is refused `no-capacity` while another run holds the cap.
+
 ### Best-of-N capacity
 
-A best-of-N start reserves `N` slots on one lane-runner host in one serialized admission call. Slots are reserved sequentially. If a later slot cannot be reserved, or the post-reservation re-check fails, every slot already written is released: the caller gets all `N` slots or none.
+A best-of-N start needs `N` slots, and it would have to take them one reservation at a time: `reserveFirst` reserves one slot, so the caller makes `N` calls.
 
-The `N` slots count against both `--max-active-runs` and the project's `maxConcurrentLanes`. With the default `--max-active-runs` of `1`, best-of-N cannot start and returns `no-capacity`. This is a refusal, not a park. Fleet does not silently reduce `N`, retry with a smaller `N`, or spread the candidates across hosts.
-
-Before starting best-of-N, the operator must provide all of the following:
-
-- `--max-active-runs` at least `N`;
-- a project `maxConcurrentLanes` at least `N`; and
-- one lane-runner host with at least `N` free slots.
+What the platform does not have is an all-or-none multi-slot reservation. No operation reserves `N` slots in one serialized admission call, and no caller releases the slots it already wrote when a later slot fails, so a start that fails on its third slot keeps the first two reservations unless the caller releases them itself. There is no silent reduction to a smaller `N`, and the candidates are never spread across hosts.
 
 ### Auto-split capacity
 
-Each auto-split sub-lane is an ordinary run and consumes one slot, not `N` slots. Its `prerequisiteWorkOrderIds` are empty so independent sub-lanes can run concurrently. To run all `K` parts in parallel, both `--max-active-runs` and the project's `maxConcurrentLanes` must be at least `K`. Set `--pass-concurrency` to at least `K` as well when all `K` runs should advance in the same pass.
+Each auto-split sub-lane would be an ordinary run consuming one slot, not `N` slots, so `K` parts need `--max-active-runs` and a project `maxConcurrentLanes` of at least `K` to run in parallel; `--pass-concurrency` must be at least `K` as well when all `K` runs should advance in the same pass. No sub-lane is created today.
 
 ## What a refused split returns (and related refusals)
 
-A split refusal is all-or-nothing. It writes no `chain/<name>` branch, no child work order, no `FanOutPlanRecord`, and no lane run.
+`planAutoSplit` is a pure planning function: it writes nothing. It reads the parent work order's `ownedPaths` and the declared parts, and it answers with one of four refusal kinds or an `ok` result carrying the merge order.
 
 | Code or path | When it happens | Result |
 |---|---|---|
-| `split-unspecified` | `brief prepare` receives `fanOut: "auto-split"` with `parts` absent or empty | The prepare result is `rejected` with reason `split-unspecified`; no parts are invented and no single-lane fallback occurs. |
-| `split-invalid` | `planAutoSplit` receives an invalid declaration: fewer than two or more than `maxSubLanes` parts, an empty or malformed part, a duplicate part id, or a part path outside the parent work order's `ownedPaths` | `planAutoSplit` returns `{ "kind": "split-invalid" }`; nothing is written. |
-| `split-overlap` | Two parts overlap under `laneRunOwnedPathsOverlap` on the parent repository | `planAutoSplit` returns `{ "kind": "split-overlap" }`; nothing is written. The overlap rule fails closed for empty paths and for `.` or `..` path segments; malformed declarations may be refused earlier as `split-invalid`. |
+| `split-invalid` | `planAutoSplit` receives a declaration it cannot use: fewer than two parts or more than `maxSubLanes` parts, a part without a non-empty `partId` or `ownedPaths`, a malformed `ownedPaths` or `landsAfter` list, a duplicate `partId`, or a part path outside the parent work order's `ownedPaths` | `planAutoSplit` returns `{ "kind": "split-invalid" }`; nothing is written. |
+| `split-overlap` | Two parts overlap under `laneRunOwnedPathsOverlap` on the parent repository | `planAutoSplit` returns `{ "kind": "split-overlap" }`; nothing is written. The overlap rule fails closed for empty paths and for `.` or `..` path segments; a malformed declaration is refused earlier as `split-invalid`. |
 | `split-incomplete` | A parent `ownedPaths` entry is not covered by any part | `planAutoSplit` returns `{ "kind": "split-incomplete" }`; nothing is written. |
-| `split-cycle` | `landsAfter` names a missing part id or introduces a cycle | `planAutoSplit` returns `{ "kind": "split-cycle" }`; nothing is written. |
+| `split-cycle` | `landsAfter` names a `partId` no part carries, or the dependencies form a cycle | `planAutoSplit` returns `{ "kind": "split-cycle" }`; nothing is written. |
+| `fan-out-seats-exhausted` | Fewer than `N` eligible first-pass seats have distinct `underlyingModelFamily` values | `selectFanOutSeats` returns `{ "kind": "fan-out-seats-exhausted" }`. A seat whose model yields an empty family is refused as `invalid-input` rather than counted as a distinct family, and every seat entry is validated, not only the selected ones. No start path calls the function, so no run is created. |
+| `no-capacity` | The global cap, the project's `maxConcurrentLanes`, or the free slots on one host are exhausted | Admission returns `{ "outcome": "no-capacity" }` and releases the reservation it wrote, so the attempt holds nothing. |
+| `no-host`, `no-project-host`, `no-review-route`, `reserve-refused`, `reservation-incomplete` | The reserve finds no candidate host, no host that serves the run's project, no host with a usable review route, refuses the reservation, or returns one without a host, worktree or kind | Admission returns `{ "outcome": "refused", "reason": "…" }`. These are typed refusals, never a fallback to another host. |
+| `dependency-pending` | A work order's `prerequisiteWorkOrderIds` name a work order that has not merged | Admission returns `{ "outcome": "no-capacity", "reason": "dependency-pending" }`. Prerequisites are read before any capacity check, so a full cap never masks a pending dependency. |
+| `cost-ceiling` | The run's measured attempt cost reaches `policy.perLaneCostCeiling` | The run parks `cost-ceiling`. |
+| `review-seat-unavailable` | No free review seat for the review kind due | The run parks `review-seat-unavailable`. When the driver has recorded the number of passes with no free review seat, the run waits until that count reaches `REVIEW_SEAT_UNAVAILABLE_MAX_PASSES` (`6`). |
+| `stop-unconfirmed` | A stop has not been confirmed | The run parks `stop-unconfirmed`; a resume from that park is refused as `stop-pending` until the stop is confirmed. |
 | `chain-too-long` | A base-merge carry chain has more than three links | `qualifyBaseMergeCarryChain` returns `{ "carry": false, "reason": "chain-too-long" }`. |
-| `fan-out-seats-exhausted` | Fewer than `N` eligible first-pass seats have distinct `underlyingModelFamily` values | Start is refused and no run is created. An empty model family fails closed under `isSameModelFamily`. |
-| `no-capacity` | `maxActiveRuns`, `maxConcurrentLanes`, or the free slots on one host are below `N` for best-of-N | Admission returns `{ "outcome": "no-capacity" }` and writes zero reservations. |
-| `cost-ceiling` | The summed best-of-N attempt cost reaches its effective ceiling | The run parks with `cost-ceiling`. |
-| `review-seat-unavailable` | Every eligible review seat shares the winner's model family | The run parks with `review-seat-unavailable`. |
-| `stop-unconfirmed` | A losing candidate's stop has not been confirmed | The run waits before review; an unknown stop never advances to review. |
-| Terminal gate-failed park | Every best-of-N candidate fails the gate | The run parks once through the gate-failed path. There are no per-candidate fix rounds. Review waits until every loser stop is confirmed. |
 
-A best-of-N start that cannot find `N` eligible first-pass seats is refused with `fan-out-seats-exhausted`; it does not fall back to fewer candidates. A best-of-N capacity shortage is `no-capacity`; it does not fall back to a smaller `N`.
+A split refusal is therefore all-or-nothing by construction: `planAutoSplit` writes no chain, no child work order, no plan record and no lane run, because it writes nothing at all.
 
 ### Merge order and the chain limit
 
-Auto-split sub-lane pull requests target `chain/<name>`, as resolved by `resolveLaneRunBaseBranch`. A part whose `landsAfter` predecessor work order is not yet merged waits at merge enqueue, not at admission, and does not open its pull request early. Unreadable or unknown plan or work-order state fails closed and never merges parts out of order.
+`planAutoSplit` computes the merge order of the declared parts and returns it with `{ "kind": "ok", "mergeOrder": [...] }`: the order in which the `landsAfter` dependencies allow the parts to land.
+
+Nothing consumes that order. The merge-enqueue step (`advance-lane-run/merge-enqueue.ts`) enqueues the run's pull-request head on the daemon's merge queue; it reads the run's attempt artifacts, the pull request and the queue entries, and it reads neither a split plan nor a `landsAfter` predecessor. There is no merge-order hold at merge enqueue and no auto-split start that would create one.
+
+The ordering the platform does enforce is the work order's own `prerequisiteWorkOrderIds`: the admission adapter reads every prerequisite work order before any capacity check, and while one of them has not merged the start is refused `no-capacity` with `reason: "dependency-pending"`. A prerequisite that cannot be read counts as pending, so an unreadable prerequisite fails closed.
+
+Auto-split sub-lane pull requests would target `chain/<name>`, the base branch `resolveLaneRunBaseBranch` resolves for a lane run. `StartChainUseCase` creates such a branch from `main`; it is a general chain start and is not driven by a split plan.
 
 `maxSubLanes` is capped at `3` because `qualifyBaseMergeCarryChain` permits at most `RECEIPT_CARRY_MAX_CHAIN_LINKS` (`3`) links and returns `chain-too-long` above that. The separate `LAND_CHAIN_MAX_LINKS` value (`50`) is the broader land-chain limit; it does not raise the auto-split sub-lane cap.
 
 ## What it does not cover
 
-- The v1 fan-out implementation performs no model-generated partition planning. Auto-split parts are explicitly declared in the brief.
+- No run is fanned out today. There is no candidate start, no sub-lane start and no brief-level fan-out opt-in, so every run stays on the single-lane path.
+- `policy.fanOut` is a declaration only. No run path reads the resolved policy, and no code outside the installation package reads `bestOfN.budgetUsd`.
+- The split rules are planning rules. `planAutoSplit` is a pure function, and no start consumes its merge order.
+- The fan-out domain performs no model-generated partition planning. Split parts are declared by a caller, never generated.
 - Best-of-N is never enabled for Tier 2 unless `policy.fanOut.bestOfN.tiers` includes `2`.
-- Fleet never retries best-of-N with a smaller `N`, and it never falls back to a single candidate after a capacity refusal.
+- No path retries a best-of-N start with a smaller `N`, and none falls back to a single candidate.
