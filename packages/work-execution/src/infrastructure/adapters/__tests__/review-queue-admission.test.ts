@@ -244,6 +244,20 @@ describe('LaneRunAdmissionAdapter review queue cap (F4)', () => {
     expect((await uncapped.adapter.reserveFirst(firstStart())).outcome).toBe('reserved');
   });
 
+  it('counts a run in gating, which may hold both review intents in flight', async () => {
+    const harness = makeHarness({ reviewSeatCount: 1 });
+    for (let index = 1; index <= 4; index += 1) {
+      await harness.addRunIn(index, 'gating');
+    }
+    expect((await harness.adapter.reserveFirst(firstStart())).outcome).toBe('no-capacity');
+
+    const atThreshold = makeHarness({ reviewSeatCount: 1 });
+    for (let index = 1; index <= 3; index += 1) {
+      await atThreshold.addRunIn(index, 'gating');
+    }
+    expect((await atThreshold.adapter.reserveFirst(firstStart())).outcome).toBe('reserved');
+  });
+
   it('uses the numeric override option when it is present', async () => {
     const overridden = makeHarness({ reviewSeatCount: 10, reviewQueueDepthOverride: 1 });
     await fillReviews(overridden, 2);

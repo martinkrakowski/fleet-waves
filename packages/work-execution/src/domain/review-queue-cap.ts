@@ -7,8 +7,8 @@
 
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 
-/** The run states in which a review is unfinished. */
-export const LANE_RUN_REVIEW_STATES = ['brief-check', 'code-review'] as const satisfies readonly LaneRunStateValue[];
+/** The run states in which a review is unfinished (`gating` may already hold both review intents in flight). */
+export const LANE_RUN_REVIEW_STATES = ['gating', 'brief-check', 'code-review'] as const satisfies readonly LaneRunStateValue[];
 
 export type ReviewQueueCapVerdict = 'admit' | 'defer';
 
