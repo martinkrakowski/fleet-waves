@@ -521,8 +521,9 @@ export function checkLaneRunResume(input: {
   readonly expectedRevision: number;
   /**
    * CB42: true when the run's journal holds the once-per-run seat escalation marker. A run parked
-   * `seat-plan-exhausted` from `seat-failed` after that escalation has no seat left: the fix chain
-   * is spent and a failed escalation attempt never pivots, so a resume could only fail again.
+   * `seat-plan-exhausted` from `seat-failed` or `fixing` after that escalation has no seat left:
+   * the fix chain is spent and a failed escalation attempt never pivots, so a resume could only
+   * fail again.
    */
   readonly seatEscalated?: boolean;
 }): LaneRunResumeCheck {
@@ -555,7 +556,9 @@ export function checkLaneRunResume(input: {
   // through `seat-failed` and parking again.
   if (
     record.parked.reason === 'fix-seats-exhausted' ||
-    (record.parked.reason === 'seat-plan-exhausted' && record.parked.parkedFrom === 'seat-failed' && input.seatEscalated === true)
+    (record.parked.reason === 'seat-plan-exhausted' &&
+      (record.parked.parkedFrom === 'seat-failed' || record.parked.parkedFrom === 'fixing') &&
+      input.seatEscalated === true)
   ) {
     return { ok: false, reason: 'fix-seats-exhausted' };
   }
