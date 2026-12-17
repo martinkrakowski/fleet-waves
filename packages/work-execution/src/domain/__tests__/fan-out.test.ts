@@ -357,6 +357,14 @@ describe('fan-out hostile input', () => {
     expect(observed).toEqual([]);
   });
 
+  it('refuses a revoked function Proxy as sameFamily with a typed refusal instead of throwing', () => {
+    const { proxy, revoke } = Proxy.revocable(() => false, {});
+    revoke();
+    const refusal = { ok: false, reason: 'invalid-input', detail: 'sameFamily must be a non-Proxy function' };
+    expect(() => selectFanOutSeats(validSeatPlan, types.isProxy, 2, proxy)).not.toThrow();
+    expect(selectFanOutSeats(validSeatPlan, types.isProxy, 2, proxy)).toEqual(refusal);
+  });
+
   it('refuses a null and a non-function sameFamily value with the same typed refusal', () => {
     for (const bad of [null, 5, 'same', { call: () => false }] as unknown[] ) {
       expect(selectFanOutSeats(validSeatPlan, neverProxy, 2, bad as never)).toEqual({

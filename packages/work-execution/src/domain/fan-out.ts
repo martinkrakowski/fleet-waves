@@ -59,10 +59,10 @@ function defaultSameFamily(left: string, right: string): boolean {
  * answers anything but `false` is an unknown state and counts as a refusal.
  */
 function isNonProxyFunction(candidate: unknown, detector: IsProxy): boolean {
-  if (typeof candidate !== 'function') {
-    return false;
-  }
   try {
+    if (typeof candidate !== 'function') {
+      return false;
+    }
     return detector(candidate) === false;
   } catch {
     return false;
