@@ -20,16 +20,16 @@
  * excluded attempt never counts against itself.
  */
 
-import type { CapacityReservationRecord } from '../../domain/execution-records.js';
+import type { CapacityReservationRecord, RunnerKind } from '../../domain/execution-records.js';
 import { laneRunJournalState } from '../../domain/lane-run-journal.js';
 import { LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunState.vo.js';
 import type { LaneRunStateValue } from '../../domain/value-objects/LaneRunState.vo.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
 import { laneRunOwnedPathsOverlap } from '../../domain/lane-run-packages.js';
+import { LANE_RUN_REVIEW_STATES, reviewQueueCap } from '../../domain/review-queue-cap.js';
 import { hostServesProject, isSoleOpencodeHost, noProjectHostDetail } from '../../domain/project-host-scope.js';
 import type { ProjectHostScope } from '../../domain/project-host-scope.js';
 import { isPlatformRepository } from '../../domain/ci-gate-parity.js';
-import type { ForgeReadPort } from '../../application/ports/out/ForgeReadPort.out-port.js';
 import type {
   LaneRunAdmissionBlockers,
   LaneRunAdmissionOverlap,
@@ -72,14 +72,19 @@ export interface LaneRunAdmissionAdapterOptions {
   readonly profileRead?: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
   /** The installation's lane-runner hosts (K7-D7: the reserve chooses host and path). */
   readonly candidateHosts?: readonly ReserveExecutionCapacityCandidateHost[];
-  /** KS5: read whether a parked run's PR has merged; absent reads fail closed (the run keeps blocking). */
-  readonly forgeRead?: Pick<ForgeReadPort, 'readPullRequest'>;
   /**
    * IH1b: whether a candidate host's runner tunnel is up. Absent means
    * unrestricted. Consulted by `reserveFirst` only — never by `admit`, whose
    * attempt is pinned to the run's own host regardless of tunnel state.
    */
   readonly isHostUp?: (hostName: string) => boolean;
+  /**
+   * C4: whether a (host, runner kind) pair is quarantined by the preflight. A quarantined pair is
+   * never offered to the reserve (that pair only: another runner on the same host still admits).
+   * Consulted by `reserveFirst` only, like `isHostUp`; a later attempt of a run pinned to the pair
+   * is unaffected. Absent means no pair is quarantined.
+   */
+  readonly isPairQuarantined?: (pair: { readonly host: string; readonly kind: RunnerKind }, nowIso: string) => boolean | Promise<boolean>;
   /**
    * B3: serializes the whole check, reserve and re-check sequence of one
    * admission (`createAdmissionSerializer`), so parallel starts do not race it.
@@ -88,6 +93,13 @@ export interface LaneRunAdmissionAdapterOptions {
    * `no-capacity`: a wait, never a park.
    */
   readonly admissionSerializer?: AdmissionSerializer;
+  /**
+   * F4: the number of review seats. A first start is deferred (`no-capacity`, a wait) while the
+   * unfinished reviews outnumber this times 3. Absent: no review queue cap. `reserveFirst` only.
+   */
+  readonly reviewSeatCount?: number;
+  /** F4: replaces the seat count times 3 as the review queue threshold. Read only with `reviewSeatCount`. */
+  readonly reviewQueueDepthOverride?: number;
   readonly newReservationId: () => string;
 }
 
@@ -99,7 +111,18 @@ function isTerminalRunState(state: LaneRunStateValue): boolean {
 interface ActiveRun {
   readonly run: LaneRunRecord;
   readonly state: LaneRunStateValue;
+  /** Holds a lane slot (a held reservation, or a record park the journal has moved past): counts against the caps. */
+  readonly holdsSlot: boolean;
 }
+
+type AdmissionVerdict =
+  | { readonly blocked: true; readonly reason?: 'dependency-pending'; readonly blockers: LaneRunAdmissionBlockers }
+  | {
+      readonly blocked: false;
+      readonly blockers: LaneRunAdmissionBlockers;
+      readonly reviewQueueDepth: number;
+      readonly reviewRunIds: readonly string[];
+    };
 
 interface InFlightReservation {
   readonly attemptId: string;
@@ -128,6 +151,13 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
         ...(verdict.reason !== undefined ? { reason: verdict.reason } : {}),
         blockedBy: verdict.blockers,
       };
+    }
+    const reviewSeatCount = this.options.reviewSeatCount;
+    if (
+      reviewSeatCount !== undefined &&
+      reviewQueueCap(verdict.reviewQueueDepth, reviewSeatCount, this.options.reviewQueueDepthOverride) === 'defer'
+    ) {
+      return { outcome: 'no-capacity', blockedBy: { runIds: verdict.reviewRunIds, attemptIds: [] } };
     }
     const candidateHosts = this.options.candidateHosts ?? [];
     if (candidateHosts.length === 0) {
@@ -161,7 +191,14 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     // never refused or parked because its tunnel is down. Every candidate
     // host excluded is `no-capacity`: a wait, never a park.
     const isHostUp = this.options.isHostUp;
-    const availableHosts = isHostUp ? routableHosts.filter((host) => isHostUp(host.name)) : routableHosts;
+    const tunnelUpHosts = isHostUp ? routableHosts.filter((host) => isHostUp(host.name)) : routableHosts;
+    // C4: a pair the preflight quarantined is never offered, though it may be up; the pair, not the host.
+    const isPairQuarantined = this.options.isPairQuarantined;
+    let availableHosts = tunnelUpHosts;
+    if (isPairQuarantined) {
+      const quarantine = await Promise.all(tunnelUpHosts.map((host) => isPairQuarantined({ host: host.name, kind: host.kind }, request.nowIso)));
+      availableHosts = tunnelUpHosts.filter((_host, index) => !quarantine[index]);
+    }
     if (availableHosts.length === 0) {
       return { outcome: 'no-capacity' };
     }
@@ -215,10 +252,19 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   hostServesProject(
     hostName: string,
     project: ProjectHostScope,
+    heldSlotIndex?: number,
   ): { readonly serves: true } | { readonly serves: false; readonly detail: string } {
     const all = this.options.candidateHosts ?? [];
     const host = all.find((candidate) => candidate.name === hostName);
-    if (host !== undefined && hostServesProject(host, project, isSoleOpencodeHost(all))) {
+    // CB33: a host still listed but draining or absent is not eligible, and a held slot at or
+    // past the host's current lane budget is over the cap; the caller releases and re-reserves.
+    if (
+      host !== undefined &&
+      host.availability !== 'draining' &&
+      host.availability !== 'absent' &&
+      (heldSlotIndex === undefined || heldSlotIndex < (host.maxLanes ?? 1)) &&
+      hostServesProject(host, project, isSoleOpencodeHost(all))
+    ) {
       return { serves: true };
     }
     return { serves: false, detail: noProjectHostDetail(project.projectId) };
@@ -452,15 +498,14 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
    * owned-file overlap (K7-D5, KS5). Active runs hold
    * a reservation for one of their attempts and are not terminal; the run
    * that lists `excludeAttemptId` is excluded. A parked run counts against
-   * neither the global nor the project cap; it stays an overlap candidate (it
-   * still holds its files) unless its PR has merged.
+   * neither the global nor the project cap and holds no owned path (C1); its resume re-checks the overlap.
    * Work orders are read with `Promise.all`; an unreadable work order counts
    * as overlapping (fail closed) and names its run or attempt.
    */
   private async admissionVerdict(
     workOrderId: string,
     excludeAttemptId: string,
-  ): Promise<{ blocked: boolean; reason?: 'dependency-pending'; blockers: LaneRunAdmissionBlockers }> {
+  ): Promise<AdmissionVerdict> {
     const [runs, heldReservations] = await Promise.all([
       this.options.runRepo.list(),
       this.options.executionJournal.listActiveReservations(),
@@ -474,9 +519,8 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     const active = await this.collectActiveRuns(runs, heldByAttempt, excludeAttemptId);
     const inFlight = await this.collectInFlightReservations(heldReservations, runs, excludeAttemptId);
     // A parked run is waiting on something else and runs nothing: it does not
-    // count against either cap. It still holds its worktree and work order, so
-    // it stays in `active` for the overlap check below.
-    const counting = active.filter((entry) => entry.state !== 'parked');
+    // count against either cap and (C1) holds no owned path.
+    const counting = active.filter((entry) => entry.state !== 'parked' && entry.holdsSlot);
     // Prerequisites are checked before any capacity check (check-before-
     // capacity ordering): a full cap must not mask a pending dependency.
     const thisOrder = await this.options.workOrderRepo.findWorkOrderById(workOrderId);
@@ -508,17 +552,23 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     }
     const capVerdict = await this.projectCapVerdict(thisOrder, counting, inFlight);
     if (capVerdict.blocked) {
-      return capVerdict;
+      return { blocked: true, blockers: capVerdict.blockers };
     }
-    const candidates: ActiveRun[] = [];
-    for (const entry of active) {
-      if (entry.state === 'parked' && (await this.parkedPrMergedOf(entry.run))) {
-        continue;
-      }
-      candidates.push(entry);
-    }
+    // C1: a parked run holds no owned path: its resume re-checks the overlap (`resumePathsBusy`).
+    const candidates = active.filter((entry) => entry.state !== 'parked');
     const blockers = await this.overlapBlockersOf(candidates, inFlight, thisOrder);
-    return { blocked: blockers.runIds.length > 0 || blockers.attemptIds.length > 0, blockers };
+    if (blockers.runIds.length > 0 || blockers.attemptIds.length > 0) {
+      return { blocked: true, blockers };
+    }
+    // F4: the unfinished reviews, from the same active runs; a parked run is waiting, not reviewing.
+    const reviewRunIds = [
+      ...new Set(
+        candidates
+          .filter((entry) => (LANE_RUN_REVIEW_STATES as readonly LaneRunStateValue[]).includes(entry.state))
+          .map((entry) => entry.run.runId),
+      ),
+    ].sort((left, right) => left.localeCompare(right));
+    return { blocked: false, blockers, reviewQueueDepth: reviewRunIds.length, reviewRunIds };
   }
 
   /**
@@ -575,7 +625,11 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     };
   }
 
-  /** Non-terminal runs holding a reservation for one of their attempts, excluding `excludeAttemptId`. */
+  /**
+   * Non-terminal runs, excluding the one listing `excludeAttemptId`. `holdsSlot` marks the ones that count against the caps.
+   * CB39: a run whose record carries a park is read too, reservation or not: a parked run gives its
+   * lane slot back (the orphan reaper releases it); a record-parked run whose journal is already past `parked` (a resume mid-crash) still holds.
+   */
   private async collectActiveRuns(
     runs: readonly LaneRunRecord[],
     heldByAttempt: ReadonlyMap<string, CapacityReservationRecord>,
@@ -584,7 +638,9 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     const considered = runs.filter(
       (run) =>
         !run.attemptIds.includes(excludeAttemptId) &&
-        run.attemptIds.some((attemptId) => heldByAttempt.has(attemptId)),
+        // C1: every non-terminal run is an overlap holder, with or without a reservation: a resumed run
+        // has no slot until its next admission, yet it owns its paths again.
+        true,
     );
     // One grouped journal read for every run holding a reservation (EX-3a);
     // infrastructure inlines the fallback the application helper implements.
@@ -598,8 +654,12 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     const active: ActiveRun[] = [];
     for (const run of considered) {
       const state = laneRunJournalState(entriesByRun.get(run.runId) ?? [], run.runId);
+      const holdsReservation = run.attemptIds.some((attemptId) => heldByAttempt.has(attemptId));
+      // A record's park without a reservation holds while the run is not terminal, whatever the journal
+      // says: a resume appends its conduct entry before it unparks the record, so a crash between the two
+      // leaves the journal past `parked` and the record still parked, and the hold must survive that.
       if (!isTerminalRunState(state)) {
-        active.push({ run, state });
+        active.push({ run, state, holdsSlot: holdsReservation || (run.parked !== null && run.parked !== undefined) });
       }
     }
     return active;
@@ -626,17 +686,54 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     return inFlight;
   }
 
-  /** Whether a parked run's PR has merged; fail closed otherwise (the run keeps blocking). */
-  private async parkedPrMergedOf(run: LaneRunRecord): Promise<boolean> {
-    if (run.prNumber === null || this.options.forgeRead === undefined) {
-      return false;
+  /**
+   * C1: runs `work` (the resume's conduct and unpark) inside the admission critical section starts use, after
+   * re-checking the overlap. Busy (a path owned, or the lock not taken in time) runs nothing.
+   */
+  async runResumeExclusive<T>(
+    runId: string,
+    work: () => Promise<T>,
+  ): Promise<{ readonly outcome: 'busy' } | { readonly outcome: 'ran'; readonly value: T }> {
+    const guarded = async (): Promise<{ readonly outcome: 'busy' } | { readonly outcome: 'ran'; readonly value: T }> => {
+      const verdict = await this.resumePathsBusy(runId);
+      return verdict.busy ? { outcome: 'busy' } : { outcome: 'ran', value: await work() };
+    };
+    const serialize = this.options.admissionSerializer;
+    if (serialize === undefined) {
+      return guarded();
     }
-    try {
-      const read = await this.options.forgeRead.readPullRequest({ ref: { kind: 'number', number: run.prNumber } });
-      return read.outcome === 'found' && read.pullRequest.state === 'merged';
-    } catch {
-      return false;
+    const serialized = await serialize(guarded);
+    return serialized.outcome === 'ran' ? serialized.value : { outcome: 'busy' };
+  }
+
+  /**
+   * C1: whether the owned paths of a parked run's work order are now taken by another run that is not
+   * parked (or by an in-flight start). A parked run holds no path, so its resume checks again; a busy
+   * path makes the resume wait. Fail closed on an unreadable run or work order.
+   */
+  async resumePathsBusy(runId: string): Promise<{ readonly busy: boolean; readonly blockers: LaneRunAdmissionBlockers }> {
+    const [runs, heldReservations] = await Promise.all([
+      this.options.runRepo.list(),
+      this.options.executionJournal.listActiveReservations(),
+    ]);
+    const own = runs.find((run) => run.runId === runId);
+    const thisOrder = own === undefined ? null : await this.options.workOrderRepo.findWorkOrderById(own.workOrderId);
+    if (own === undefined || thisOrder === null) {
+      return { busy: true, blockers: { runIds: [], attemptIds: [] } };
     }
+    const heldByAttempt = new Map<string, CapacityReservationRecord>();
+    for (const reservation of heldReservations) {
+      if (reservation.held) {
+        heldByAttempt.set(reservation.attemptId, reservation);
+      }
+    }
+    const others = runs.filter((run) => run.runId !== runId);
+    const active = (await this.collectActiveRuns(others, heldByAttempt, '')).filter((entry) => entry.state !== 'parked');
+    const inFlight = (await this.collectInFlightReservations(heldReservations, runs, '')).filter(
+      (entry) => !own.attemptIds.includes(entry.attemptId),
+    );
+    const blockers = await this.overlapBlockersOf(active, inFlight, thisOrder);
+    return { busy: blockers.runIds.length > 0 || blockers.attemptIds.length > 0, blockers };
   }
 
   /** The marker recorded when an overlap is package-level or fail closed:

@@ -19,6 +19,7 @@ import {
   REVIEW_UNAVAILABLE_CODES,
   REVIEW_UNKNOWN_REASONS,
   type RecordFindingDispositionPort,
+  type RecordReviewSupersessionPort,
   type RequestIndependentReviewPort,
   type RequestIndependentReviewRequest,
   type ReviewKind,
@@ -45,7 +46,10 @@ import type {
   FindReviewReceiptRequest,
   FindReviewReceiptResult,
   RecordOutOfScopeRequest,
+  RecordSupersessionRequest,
   RecordOutOfScopeResult,
+  ReReviewContext,
+  ReReviewPriorFinding,
   ReviewRequest,
   ReviewRequestPort,
   ReviewRequestResult,
@@ -376,12 +380,76 @@ function isAttemptSubjectBoundTo(
 
 /** The fixed out-of-scope reason (KF-33b2): never reviewer text. */
 const OUT_OF_SCOPE_REASON = 'not a file this lane changed (conductor scope rule)';
+/** The fixed follow-up reason (owner decision 2026-12-15): never reviewer text. */
+const FOLLOW_UP_REASON = 'new finding outside the re-review scope; recorded as a follow-up (conductor re-review rule)';
+
+const MAX_RE_REVIEW_FINDINGS = 50;
+const MAX_RE_REVIEW_SUMMARY_LENGTH = 2000;
+
+/**
+ * The validated re-review context of a request, copied through own data
+ * properties (a getter never runs). `undefined` when absent; `null` when
+ * present but malformed, so the request is refused rather than sent unscoped.
+ */
+function readReReview(value: unknown): ReReviewContext | undefined | null {
+  if (value === undefined) {
+    return undefined;
+  }
+  try {
+    if (!isPlainObject(value)) {
+      return null;
+    }
+    const base = ownProperty(value, 'fixBaseSha');
+    const list = ownProperty(value, 'priorFindings');
+    if (base === 'unreadable' || base === undefined || list === 'unreadable' || list === undefined) {
+      return null;
+    }
+    if (typeof base.value !== 'string' || !HEAD_PATTERN.test(base.value)) {
+      return null;
+    }
+    const array = list.value;
+    if (!Array.isArray(array) || array.length > MAX_RE_REVIEW_FINDINGS) {
+      return null;
+    }
+    const copied: ReReviewPriorFinding[] = [];
+    for (let index = 0; index < array.length; index += 1) {
+      if (!(index in array) || !isPlainObject(array[index])) {
+        return null;
+      }
+      const fields = readFindingSummaryFields(array[index]);
+      if (
+        fields === null ||
+        typeof fields.findingId !== 'string' ||
+        !isNonEmptyTrimmed(fields.findingId) ||
+        (fields.severity !== 'blocker' && fields.severity !== 'major') ||
+        typeof fields.summary !== 'string' ||
+        fields.summary.length > MAX_RE_REVIEW_SUMMARY_LENGTH ||
+        (fields.filePath !== null && typeof fields.filePath !== 'string') ||
+        (fields.line !== null && !(typeof fields.line === 'number' && Number.isSafeInteger(fields.line)))
+      ) {
+        return null;
+      }
+      copied.push({
+        findingId: fields.findingId,
+        severity: fields.severity,
+        filePath: fields.filePath as string | null,
+        line: fields.line as number | null,
+        summary: fields.summary,
+      });
+    }
+    return { fixBaseSha: base.value, priorFindings: copied };
+  } catch {
+    return null;
+  }
+}
 
 export interface ReviewRequestDelegates {
   readonly requestIndependentReview?: RequestIndependentReviewPort['requestIndependentReview'];
   readonly inspectAcceptanceEvidence?: InspectAcceptanceEvidencePort['inspectAcceptanceEvidence'];
   /** KF-33b2: the evidence context's disposition recorder, one id per call. */
   readonly recordFindingDisposition?: RecordFindingDispositionPort['recordFindingDisposition'];
+  /** CRI C7: the evidence context's receipt-supersession record. */
+  readonly recordReviewSupersession?: RecordReviewSupersessionPort['recordReviewSupersession'];
   /**
    * RV4: archive a screened transport diagnostic under `review-transport-<requestId>`
    * when a rejected review carried one. Optional: absent skips the archive and the
@@ -1576,9 +1644,10 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
     if (subject.kind === 'chain') {
       return this.requestChainReview(request, subject.chain);
     }
-    const optional = snapshotOptionalFields(request, ['briefText', 'briefManifestRaw', 'briefPackageDigest', 'nowIso']);
+    const optional = snapshotOptionalFields(request, ['briefText', 'briefManifestRaw', 'briefPackageDigest', 'reReview', 'nowIso']);
     const briefText = optional?.briefText;
     const nowIso = optional?.nowIso;
+    const reReview = readReReview(optional?.reReview);
     // BL04 (fix round 3): the required request fields are snapshotted once
     // through own data properties before anything re-reads the request; the
     // snapshot is validated in place of the request, so a Proxy that changes
@@ -1588,6 +1657,7 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
     if (
       optional === null ||
       requestSnapshot === null ||
+      reReview === null ||
       !isValidReviewRequest(requestSnapshot as unknown as ReviewRequest) ||
       (nowIso !== undefined && typeof nowIso !== 'string') ||
       (briefText !== undefined &&
@@ -1634,6 +1704,8 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
         // The frozen brief flows through only for a brief-check, so any other
         // kind's transport call carries exactly the fields it carried before.
         ...(kind === 'brief-check' && briefText !== undefined ? { briefText: briefText as string } : {}),
+        // The re-review scope reaches only a code-review's reviewer.
+        ...(kind === 'code-review' && reReview !== undefined ? { reReview } : {}),
         ...(nowIso !== undefined ? { nowIso } : {}),
       },
       { requestId: requestSnapshot.requestId as string, candidateHeadSha },
@@ -1919,7 +1991,8 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
     if (!valid) {
       return { outcome: 'refused' };
     }
-    const evidenceRef = 'scope:' + request.candidateHeadSha.slice(0, 12);
+    const followUp = ownValue(request, 'basis') === 'follow-up';
+    const evidenceRef = (followUp ? 'followup:' : 'scope:') + request.candidateHeadSha.slice(0, 12);
     const recordedAtIso = request.nowIso ?? new Date().toISOString();
     for (const findingId of request.findingIds) {
       const disposition: FindingDispositionRecord = {
@@ -1928,7 +2001,7 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
         findingId,
         candidateHeadSha: request.candidateHeadSha,
         state: 'out-of-scope',
-        reason: OUT_OF_SCOPE_REASON,
+        reason: followUp ? FOLLOW_UP_REASON : OUT_OF_SCOPE_REASON,
         evidenceRef,
         recordedBy: 'conductor',
         recordedAtIso,
@@ -1943,5 +2016,32 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
       }
     }
     return { outcome: 'recorded' };
+  }
+
+  /** CRI C7: records the supersession fact through the delegate; any rejection, throw or missing delegate refuses. */
+  async recordSupersession(request: RecordSupersessionRequest): Promise<RecordOutOfScopeResult> {
+    const delegate = this.delegates.recordReviewSupersession;
+    try {
+      if (
+        delegate === undefined ||
+        typeof request !== 'object' || request === null ||
+        typeof request.attemptId !== 'string' || !isNonEmptyTrimmed(request.attemptId) ||
+        typeof request.candidateHeadSha !== 'string' || !HEAD_PATTERN.test(request.candidateHeadSha) ||
+        typeof request.receiptId !== 'string' || !isNonEmptyTrimmed(request.receiptId) ||
+        typeof request.supersedingReviewKey !== 'string' || !isNonEmptyTrimmed(request.supersedingReviewKey)
+      ) {
+        return { outcome: 'refused' };
+      }
+      const answered = await delegate({
+        assessmentId: assessmentIdForAttempt(request.attemptId),
+        receiptId: request.receiptId,
+        candidateHeadSha: request.candidateHeadSha,
+        supersedingReviewKey: request.supersedingReviewKey,
+        ...(request.nowIso === undefined ? {} : { nowIso: request.nowIso }),
+      });
+      return answered.outcome === 'recorded' ? { outcome: 'recorded' } : { outcome: 'refused' };
+    } catch {
+      return { outcome: 'refused' };
+    }
   }
 }

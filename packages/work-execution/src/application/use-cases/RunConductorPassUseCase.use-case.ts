@@ -128,6 +128,16 @@ export interface RunConductorPassDependencies {
    * throw, a rejection or a timeout never fails the pass. Absent: the pass releases nothing.
    */
   readonly releaseHeldWorkOrders?: (nowIso: string) => Promise<unknown>;
+  /**
+   * C2: the approved work-order expiry, run once on every completed pass that is not halted, under the
+   * same deadline and swallow rules as the held release. Absent: the pass expires nothing.
+   */
+  readonly expireApprovedWorkOrders?: (nowIso: string) => Promise<unknown>;
+  /**
+   * C4: the per-(host, runner) preflight, run once at the start of every pass that is not halted, before any
+   * admission, under the same deadline and swallow rules as the held release. Absent: nothing is probed.
+   */
+  readonly preflightRunnerPairs?: (nowIso: string) => Promise<unknown>;
   /** HLD1b3: how long a pass waits for the held release; default 30000, invalid values fall back. */
   readonly releaseHeldDeadlineMs?: number;
   /** PT1a: reads the stalled run's project id for its attention item; a run whose work order is unreadable raises nothing. */
@@ -470,6 +480,9 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       },
       sawKillallHalted: (): boolean => killallHaltedSeen,
     };
+    if (!halted) {
+      await this.runBoundedStep(this.deps.preflightRunnerPairs, passNowIso);
+    }
     const phantomRunIds = halted
       ? new Set<string>()
       : await this.probePhantomRuns(liveRuns, journalEntriesByRun, passNowIso, attention);
@@ -555,6 +568,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     await this.reapOrphanReservations(this.nowIso());
     if (!control.sawHalted()) {
       await this.runReleaseHeldWorkOrders(this.nowIso());
+      await this.runExpireApprovedWorkOrders(this.nowIso());
     }
     return {
       outcome: 'completed',
@@ -735,7 +749,15 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
    * not), rejection and timeout is swallowed and the next pass repeats it.
    */
   private async runReleaseHeldWorkOrders(nowIso: string): Promise<void> {
-    const release = this.deps.releaseHeldWorkOrders;
+    await this.runBoundedStep(this.deps.releaseHeldWorkOrders, nowIso);
+  }
+
+  /** C2: the approved work-order expiry, bounded and swallowed exactly like the held release. */
+  private async runExpireApprovedWorkOrders(nowIso: string): Promise<void> {
+    await this.runBoundedStep(this.deps.expireApprovedWorkOrders, nowIso);
+  }
+
+  private async runBoundedStep(release: ((nowIso: string) => Promise<unknown>) | undefined, nowIso: string): Promise<void> {
     if (release === undefined) {
       return;
     }
@@ -1034,6 +1056,11 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         // is reported for the owner; the journalled detail is a fixed token.
         if (step.outcome === 'acted' && step.detail === 'out-of-scope-findings') {
           attention.push({ runId: record.runId, kind: 'out-of-scope-findings' });
+        }
+        // Owner decision 2026-12-15: a re-review that passed with follow-ups
+        // reports them for the owner; severity is kept on the receipt.
+        if (step.outcome === 'acted' && step.detail === 'follow-up-findings') {
+          attention.push({ runId: record.runId, kind: 'follow-up-findings' });
         }
         if (step.outcome === 'waiting' && step.reason === 'session-stagger') {
           // The start gate denied this run's session start: sleep until the run's

@@ -1,0 +1,140 @@
+{
+  "work-orders.json": [
+    { "id": "work-order-legacy-0001", "revision": 0 },
+    { "id": "work-order-base-0002", "revision": 1, "baseBranch": "chain/corpus-example" }
+  ],
+  "attempts.json": [
+    {
+      "id": "attempt-legacy-0001",
+      "workOrderId": "work-order-legacy-0001",
+      "runner": { "host": "example-ssh-alias" }
+    },
+    {
+      "schemaVersion": 1,
+      "id": "attempt-explicit-0002",
+      "workOrderId": "work-order-base-0002",
+      "revision": 3,
+      "runner": {
+        "host": "example-agy-alias",
+        "kind": "agy",
+        "hostName": "example-agy-host",
+        "remotePort": 4101
+      }
+    }
+  ],
+  "journal.json": [
+    {
+      "id": "journal-legacy-0001",
+      "attemptId": "attempt-legacy-0001",
+      "action": "dispatch"
+    },
+    {
+      "schemaVersion": 1,
+      "id": "journal-explicit-0002",
+      "attemptId": "attempt-explicit-0002",
+      "action": "dispatch",
+      "observedSessionIds": ["session-example-0001"]
+    }
+  ],
+  "reservations.json": [
+    {
+      "id": "reservation-legacy-0001",
+      "attemptId": "attempt-legacy-0001"
+    },
+    {
+      "schemaVersion": 1,
+      "id": "reservation-explicit-0002",
+      "attemptId": "attempt-explicit-0002",
+      "seatTool": "opencode",
+      "hostName": "example-host",
+      "hostKind": "opencode",
+      "transport": "ssh",
+      "sshAlias": "example-ssh-alias",
+      "port": 4100,
+      "worktreePath": "/example/worktrees/corpus-0002"
+    }
+  ],
+  "merge-queue.json": [
+    {
+      "entryId": "01J00000000000000000000AG1",
+      "repository": { "owner": "example-org", "repo": "example-repo" },
+      "repoDigest": "0123456789ab",
+      "pullRequest": 101,
+      "headOid": "1234567890abcdef1234567890abcdef12345678",
+      "state": "queued",
+      "reason": null,
+      "attempt": 0,
+      "notBeforeIso": null,
+      "enqueuedAtIso": "2026-12-01T00:00:00.000Z",
+      "enqueuedBy": "cli",
+      "supersedes": null,
+      "runId": null,
+      "attemptId": null,
+      "workOrderId": null,
+      "tier": 0,
+      "verifiedHeadOid": null,
+      "verifiedBy": null,
+      "policyRevision": null,
+      "premergeReceiptHeadOid": null,
+      "veto": null,
+      "mergeCommitOid": null,
+      "mergedAtIso": null,
+      "revision": 1
+    },
+    {
+      "version": 1,
+      "entryId": "01J0000000000000000000EXP1",
+      "repository": { "owner": "example-org", "repo": "example-repo" },
+      "repoDigest": "0123456789ab",
+      "pullRequest": 102,
+      "headOid": "1234567890abcdef1234567890abcdef12345679",
+      "state": "queued",
+      "reason": null,
+      "attempt": 0,
+      "notBeforeIso": null,
+      "enqueuedAtIso": "2026-12-01T00:05:00.000Z",
+      "enqueuedBy": "cli",
+      "supersedes": null,
+      "runId": null,
+      "attemptId": null,
+      "workOrderId": null,
+      "tier": 0,
+      "verifiedHeadOid": null,
+      "verifiedBy": null,
+      "policyRevision": null,
+      "premergeReceiptHeadOid": null,
+      "veto": null,
+      "mergeCommitOid": null,
+      "mergedAtIso": null,
+      "revision": 1
+    },
+    {
+      "version": 2,
+      "entryId": "01J0000000000000000000EXP2",
+      "repository": { "owner": "example-org", "repo": "example-repo" },
+      "repoDigest": "0123456789ab",
+      "pullRequest": 103,
+      "headOid": "1234567890abcdef1234567890abcdef12345680",
+      "state": "queued",
+      "reason": null,
+      "attempt": 0,
+      "notBeforeIso": null,
+      "enqueuedAtIso": "2026-12-01T00:10:00.000Z",
+      "enqueuedBy": "cli",
+      "supersedes": null,
+      "runId": null,
+      "attemptId": null,
+      "workOrderId": null,
+      "tier": 0,
+      "verifiedHeadOid": null,
+      "verifiedBy": null,
+      "policyRevision": null,
+      "premergeReceiptHeadOid": null,
+      "veto": null,
+      "mergeCommitOid": null,
+      "mergedAtIso": null,
+      "revision": 1,
+      "baseBranch": "chain/corpus-example"
+    }
+  ]
+}

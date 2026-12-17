@@ -1,0 +1,29 @@
+[
+  {
+    "id": "assessment-empty-0001",
+    "revision": 1,
+    "requiredChecks": [],
+    "verificationReceipts": [],
+    "reviewReceipts": [],
+    "findingDispositions": [],
+    "blockers": []
+  },
+  {
+    "id": "assessment-populated-0002",
+    "revision": 2,
+    "requiredChecks": ["example-unit-tests"],
+    "verificationReceipts": [
+      { "checkId": "example-unit-tests", "outcome": "passed" }
+    ],
+    "reviewReceipts": [
+      {
+        "reviewer": "example-reviewer",
+        "findings": [{ "findingId": "finding-example-0001", "severity": "minor" }]
+      }
+    ],
+    "findingDispositions": [
+      { "findingId": "finding-example-0001", "disposition": "accepted" }
+    ],
+    "blockers": ["example-blocker-0001"]
+  }
+]

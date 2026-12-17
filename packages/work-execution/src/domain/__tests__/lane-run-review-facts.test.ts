@@ -3,11 +3,13 @@ import { describe, expect, it } from 'vitest';
 import { buildLaneRunStepKey } from '../lane-run-keys.js';
 import type { LaneRunKeyResult } from '../lane-run-keys.js';
 import type { LaneRunJournalEntryRecord, LaneRunJournalOutcome } from '../lane-run-journal.js';
-import { laneRunIntentEntry, laneRunResultEntry } from '../lane-run-step-facts.js';
+import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../lane-run-step-facts.js';
 import type { LaneRunResultReasonCode } from '../lane-run-step-facts.js';
 import {
   LANE_RUN_REVIEW_SEAT_USAGE_MAX_ENTRIES,
+  laneRunFreshReviewFact,
   laneRunReviewFact,
+  laneRunReviewKeyFailed,
   laneRunReviewSeatAvailability,
   snapshotLaneRunJournalForSeats,
 } from '../lane-run-review-facts.js';
@@ -395,5 +397,86 @@ describe('laneRunReviewFact seat-none (RSF1)', () => {
     expect(laneRunReviewFact(entries, RUN_ID, 'code-review', HEAD)).toEqual({
       verdict: 'no-receipt', seatIndex: 1, retries: 1,
     });
+  });
+});
+
+describe('laneRunFreshReviewFact (CB30)', () => {
+  const failedReview = (step: 'brief-check' | 'code-review', retry: number | null = null): LaneRunJournalEntryRecord[] => {
+    const key = reviewKey(step, { seatIndex: 0, retry });
+    return [intent(key), result(key, 'completed', 'review-failed')];
+  };
+
+  it('is null with no failed review at the head or with no head', () => {
+    expect(laneRunFreshReviewFact([], RUN_ID, HEAD)).toBeNull();
+    expect(laneRunFreshReviewFact(failedReview('code-review'), RUN_ID, null)).toBeNull();
+    expect(laneRunFreshReviewFact(failedReview('code-review'), RUN_ID, OTHER_HEAD)).toBeNull();
+    expect(laneRunFreshReviewFact(failedReview('code-review'), BAD_RUN_ID, HEAD)).toBeNull();
+  });
+
+  it('names the failing kind with one failure and no fresh request', () => {
+    expect(laneRunFreshReviewFact(failedReview('brief-check'), RUN_ID, HEAD)).toEqual({
+      kind: 'brief-check', failedCount: 1, issued: false, used: false,
+    });
+  });
+
+  it('reads a request after the failure as issued, and a second failure as spent', () => {
+    const pending = [...failedReview('brief-check'), intent(reviewKey('brief-check', { seatIndex: 0, retry: 1 }))];
+    expect(laneRunFreshReviewFact(pending, RUN_ID, HEAD)).toEqual({ kind: 'brief-check', failedCount: 1, issued: true, used: false });
+    const spent = [...failedReview('brief-check'), ...failedReview('brief-check', 1)];
+    expect(laneRunFreshReviewFact(spent, RUN_ID, HEAD)).toEqual({ kind: 'brief-check', failedCount: 2, issued: true, used: false });
+  });
+
+  it('follows the latest failed kind and ignores another run', () => {
+    const entries = [...failedReview('brief-check'), ...failedReview('code-review')];
+    expect(laneRunFreshReviewFact(entries, RUN_ID, HEAD)?.kind).toBe('code-review');
+    expect(laneRunFreshReviewFact(entries, OTHER_RUN_ID, HEAD)).toBeNull();
+  });
+});
+
+describe('fresh review allowance across the head (CB30)', () => {
+  it('is used once a fix round was entered after the fresh review, even when it passed', () => {
+    const failed = reviewKey('brief-check', { seatIndex: 0 });
+    const fresh = reviewKey('brief-check', { seatIndex: 0, retry: 1 });
+    const conductFixing = laneRunConductEntry(nextEntryId(), RUN_ID, 'fixing', NOW);
+    const entries = [
+      intent(failed), result(failed, 'completed', 'review-failed'),
+      intent(fresh), result(fresh, 'completed', 'review-passed'),
+    ];
+    expect(laneRunFreshReviewFact(entries, RUN_ID, HEAD)).toMatchObject({ issued: true, used: false });
+    expect(laneRunFreshReviewFact([...entries, conductFixing], RUN_ID, HEAD)).toMatchObject({ issued: false, used: true });
+  });
+
+  it('laneRunReviewKeyFailed is true only for a key that ended review-failed', () => {
+    const failed = reviewKey('code-review', { seatIndex: 0 });
+    const passed = reviewKey('code-review', { seatIndex: 1 });
+    const entries = [intent(failed), result(failed, 'completed', 'review-failed'), intent(passed), result(passed, 'completed', 'review-passed')];
+    expect(laneRunReviewKeyFailed(entries, failed)).toBe(true);
+    expect(laneRunReviewKeyFailed(entries, passed)).toBe(false);
+    expect(laneRunReviewKeyFailed(entries, reviewKey('code-review', { seatIndex: 2 }))).toBe(false);
+  });
+
+  it('a fresh brief-check that passed spends the allowance for a later code-review failure at the same head', () => {
+    const briefFailed = reviewKey('brief-check', { seatIndex: 0 });
+    const briefFresh = reviewKey('brief-check', { seatIndex: 0, retry: 1 });
+    const codeFailed = reviewKey('code-review', { seatIndex: 0 });
+    const entries = [
+      intent(briefFailed), result(briefFailed, 'completed', 'review-failed'),
+      intent(briefFresh), result(briefFresh, 'completed', 'review-passed'),
+      laneRunConductEntry(nextEntryId(), RUN_ID, 'fixing', NOW),
+      intent(codeFailed), result(codeFailed, 'completed', 'review-failed'),
+    ];
+    expect(laneRunFreshReviewFact(entries, RUN_ID, HEAD)).toMatchObject({ kind: 'code-review', failedCount: 1, used: true });
+  });
+
+  it('a fresh retry that itself failed still counts as the head\'s fresh review (issued, not used)', () => {
+    const original = reviewKey('brief-check', { seatIndex: 0 });
+    const retry = reviewKey('brief-check', { seatIndex: 0, retry: 1 });
+    const entries = [
+      intent(original), result(original, 'completed', 'review-failed'),
+      intent(retry), result(retry, 'completed', 'review-failed'),
+    ];
+    expect(laneRunFreshReviewFact(entries, RUN_ID, HEAD)).toEqual({ kind: 'brief-check', failedCount: 2, issued: true, used: false });
+    const afterFix = [...entries, laneRunConductEntry(nextEntryId(), RUN_ID, 'fixing', NOW)];
+    expect(laneRunFreshReviewFact(afterFix, RUN_ID, HEAD)).toEqual({ kind: 'brief-check', failedCount: 2, issued: false, used: true });
   });
 });

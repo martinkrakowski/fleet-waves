@@ -11,7 +11,7 @@ import type { LaneRunGateFailure, LaneRunJournalEntryRecord, LaneRunJournalOutco
 import { LANE_RUN_JOURNAL_ENTRY_VERSION } from './lane-run-journal.js';
 import { LANE_RUN_MAX_RETRY, buildLaneRunStepKey, parseLaneRunKey } from './lane-run-keys.js';
 import type { ParsedLaneRunKey } from './lane-run-keys.js';
-import { LANE_RUN_ID_PATTERN } from './lane-run-records.js';
+import { LANE_RUN_ID_PATTERN, LANE_RUN_MAX_ROUND } from './lane-run-records.js';
 import type { LaneRunKeyStep } from './lane-run-records.js';
 import { SEAT_ESCALATION_MODE } from './park-escalation.js';
 import type { ParkEscalationMode } from './park-escalation.js';
@@ -47,6 +47,7 @@ export const LANE_RUN_RESULT_REASON_CODES = [
   'gate-congested', // KF-30c2: a gate run that exhausted the gate-slot wait limit; the conductor may retry it
   'gate-run-refused', // GC2: an explicit gate run was refused before anything ran; not an unknown read, never a retry
   'gate-abandoned-on-stop', // STOP1: a force stop closed an unread gate intent without waiting for the detached job
+  'gate-abandoned-on-review-fail', // GAR1: a failed review at the head closed its unread gate intent without waiting for the detached job
   'gate-unknown-retried', // GU1: the final `overtaken` result written on an ambiguous gate key when a retry key starts
   'premerge-success', 'premerge-failure', 'premerge-overtaken', // KS7a-2: the merge hold's `premerge` commit status
   // KS7b: the `merge-enqueue` step's final results. The detail of `merge-dropped` / `merge-held` names the
@@ -63,6 +64,8 @@ export const LANE_RUN_RESULT_REASON_CODES = [
   'base-refresh-needed', // BASE1b: the gate key closed without `gate-failed`; the run parks to refresh from main
   'base-refresh-conflict', // BASE1b: the refresh from main conflicted on resume
   'base-refreshed-from-main', // BASE1b: the refresh landed and the run returned to `ready`
+  'park-labelled', // CRI C8: the code recorded a park label (the label is the detail)
+  'park-labelled-by-operator', // CRI C8: an operator recorded it; it beats a code label for the same park
 ] as const;
 export type LaneRunResultReasonCode = (typeof LANE_RUN_RESULT_REASON_CODES)[number];
 
@@ -760,7 +763,15 @@ export function laneRunFixRoundGateDriven(entries: unknown, runId: unknown): boo
       return false;
     }
     const states: string[] = [];
+    // GAR1: the run's latest result before each conduct; a gate abandoned because a review
+    // failed is a review-driven transition, never a gate-driven one.
+    let lastResultReason: unknown = null;
+    const reasonBefore: unknown[] = [];
     for (const snapshot of snapshots) {
+      if (snapshot !== null && snapshot.kind === 'result' && snapshot.runId === runId) {
+        lastResultReason = snapshot.reasonCode;
+        continue;
+      }
       if (
         snapshot === null || snapshot.kind !== 'conduct' || snapshot.runId !== runId ||
         typeof snapshot.state !== 'string'
@@ -773,13 +784,14 @@ export function laneRunFixRoundGateDriven(entries: unknown, runId: unknown): boo
         continue;
       }
       states.push(snapshot.state);
+      reasonBefore.push(lastResultReason);
     }
     const latestFixing = states.lastIndexOf('fixing');
     if (latestFixing < 1) {
       // No fixing conduct, or none that a preceding conduct could have driven.
       return false;
     }
-    return states[latestFixing - 1] === 'gating';
+    return states[latestFixing - 1] === 'gating' && reasonBefore[latestFixing] !== 'gate-abandoned-on-review-fail';
   } catch {
     return false;
   }
@@ -1191,6 +1203,34 @@ export function laneRunCiFailureRecorded(
     }
   }
   return false;
+}
+
+/**
+ * CB41: how many CI-fix rounds the run has used: the distinct `ci` keys at the last round (round 2 or above)
+ * whose final result is `ci-failed`. A CI failure with a review round left is keyed below round 2 and never
+ * counts. Bounded by the journal read; a malformed run id reads 0.
+ */
+export function laneRunCiFixRoundsUsed(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+): number {
+  if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
+    return 0;
+  }
+  const keys = new Set<string>();
+  for (const entry of entries) {
+    if (entry.kind !== 'result' || isNonFinalLaneRunOutcome(entry.outcome) || entry.key === null || entry.runId !== runId) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (
+      parsed !== null && parsed.kind === 'step' && parsed.runId === runId && parsed.step === 'ci' &&
+      entry.reasonCode === 'ci-failed' && parsed.round >= LANE_RUN_MAX_ROUND
+    ) {
+      keys.add(entry.key);
+    }
+  }
+  return keys.size;
 }
 
 /** The dispatch intent time of an attempt (its recordedAtIso), or null. */

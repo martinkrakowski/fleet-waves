@@ -36,6 +36,9 @@ import type { EvidenceResultValue } from '../../domain/value-objects/EvidenceRes
 import type { ReviewFindingRecord, ReviewKind, ReviewUnknownReason } from '../../domain/evidence-records.js';
 import { containsReviewSecretShape } from '../../domain/review-answer-schema.js';
 import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
+import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
+import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
+import { resolveReviewBase } from './ReviewBaseGuard.js';
 import type { RunIndependentReviewRequest } from '../../application/ports/out/IndependentReviewPort.out-port.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
 import {
@@ -665,8 +668,14 @@ function buildPrompt(
   diff: string,
   nonce: string,
   kindPlan: ApiKindPlan | undefined,
+  fixDiff: string | null = null,
 ): string {
-  const sections: string[] = [wrapUntrusted({ label: 'diff', text: diff, nonce })];
+  const chunkedDiff = chunkLongLines(diff);
+  const sections: string[] = [wrapUntrusted({ label: 'diff', text: chunkedDiff, nonce })];
+  const lineNote = longLineNoteFor(diff, chunkedDiff);
+  if (lineNote !== '') {
+    sections.push(lineNote);
+  }
   if (request.briefText !== undefined && request.briefText.trim() !== '') {
     sections.push(BRIEF_INPUT_RULE, wrapUntrusted({ label: 'brief', text: request.briefText, nonce }));
   }
@@ -679,6 +688,9 @@ function buildPrompt(
   }
   if (request.diffSummary !== undefined && request.diffSummary.trim() !== '') {
     sections.push(`Scope: ${request.diffSummary.trim()}`);
+  }
+  if (request.reReview !== undefined && request.kind === 'code-review') {
+    sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
   }
   return sections.join('\n\n');
 }
@@ -727,7 +739,13 @@ export function createApiReviewTransport(
       throw new ReviewTransportError('The attempt head moved before the review call', 'transport-failed');
     }
 
-    const diff = await options.location.readDiff(options.location.baseCommit, request.candidateHeadSha);
+    // CRI C6: the diff is computed against the run's recorded base; a stale workspace base is
+    // refused after one re-prepare, so it never produces findings.
+    const base = await resolveReviewBase(options.location, request.candidateHeadSha);
+    if (base === null) {
+      throw new ReviewTransportError('The workspace base is not the run\'s recorded base', 'review-base-mismatch');
+    }
+    const diff = await options.location.readDiff(base, request.candidateHeadSha);
     if (diff === null) {
       throw new ReviewTransportError('The diff under review could not be read', 'transport-failed');
     }
@@ -763,6 +781,14 @@ export function createApiReviewTransport(
       return createHash('sha256').update('fleet-review-nonce:').update(headSha).digest('hex').slice(0, 32);
     });
     const nonce = makeNonce(request.candidateHeadSha);
+    let fixDiff: string | null = null;
+    if (request.reReview !== undefined && request.kind === 'code-review') {
+      try {
+        fixDiff = boundedFixDiff(await options.location.readDiff(request.reReview.fixBaseSha, request.candidateHeadSha));
+      } catch {
+        fixDiff = null;
+      }
+    }
     const timeoutMs = options.timeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS;
     let answer: ApiReviewGenerateResult;
     const startedMs = Date.now();
@@ -777,7 +803,7 @@ export function createApiReviewTransport(
     try {
       answer = await options.generate({
         system: kindPlan === undefined ? SYSTEM_PROMPT : KIND_SYSTEM_PROMPT,
-        prompt: buildPrompt(request, diff, nonce, kindPlan),
+        prompt: buildPrompt(request, diff, nonce, kindPlan, fixDiff),
         abortSignal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {

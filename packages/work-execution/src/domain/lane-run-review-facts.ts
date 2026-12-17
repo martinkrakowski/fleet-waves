@@ -22,19 +22,20 @@ const SKIPPED_REVIEW_FINAL_REASONS: ReadonlySet<string> = new Set(['seat-busy', 
 /**
  * The `no-receipt` detail tokens that prove the reviewer seat was never
  * reached (U3/F189): the worktree was occupied before dispatch
- * (`seat-busy`) or the SSH/HTTP/runner transport failed before reaching a
- * review reply (`transport`). Both are exempt from spending the review-retry
+ * (`seat-busy`), the SSH/HTTP/runner transport failed before reaching a
+ * review reply (`transport`), or the workspace base was not the run's
+ * recorded base so no review ran (`review-base-mismatch`). All are exempt from spending the review-retry
  * budget; `timeout`, `route-no-auth-file` and null are not.
  */
-export const LANE_RUN_REVIEW_UNREACHABLE_DETAILS: ReadonlySet<string> = new Set(['seat-busy', 'transport']);
+export const LANE_RUN_REVIEW_UNREACHABLE_DETAILS: ReadonlySet<string> = new Set(['seat-busy', 'transport', 'review-base-mismatch']);
 
 /** Type guard for `LANE_RUN_REVIEW_UNREACHABLE_DETAILS`. */
-export function isLaneRunReviewUnreachableDetail(detail: string | null | undefined): detail is 'seat-busy' | 'transport' {
+export function isLaneRunReviewUnreachableDetail(detail: string | null | undefined): detail is 'seat-busy' | 'transport' | 'review-base-mismatch' {
   return detail !== null && detail !== undefined && LANE_RUN_REVIEW_UNREACHABLE_DETAILS.has(detail);
 }
 
-/** Consecutive unreachable step intents allowed per generation before the seat is judged unreachable (U3/F189). */
-export const LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS = 4;
+/** Consecutive `review-base-mismatch` results on one head after which the run parks `stale-base` (CRI C6). */
+export const LANE_RUN_STALE_BASE_MAX_ATTEMPTS = 2;
 
 /** The key's final result (any non-ambiguous outcome) reason code; `undefined` when it has none. */
 function finalReasonCodeOf(
@@ -102,6 +103,41 @@ function predatesBoundary(
 ): boolean {
   return boundary !== null && (intentIndex < boundary.index || intentIso < boundary.iso);
 }
+
+/**
+ * CB43: how many review intents of `kind` at `head12` belong to the latest review-retry
+ * generation (those after the latest `resumed` / `review-retry` boundary, every seat). A
+ * generation is given a bounded key budget so one outage never spends the run's whole key
+ * space and a resume always starts with keys left. Pure; never throws.
+ */
+export function laneRunReviewGenerationIntentCount(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  kind: LaneRunReviewKind,
+  head12: string | null,
+): number {
+  if (typeof runId !== 'string' || head12 === null) {
+    return 0;
+  }
+  const boundary = latestReviewRetryBoundaryOf(entries, runId);
+  let count = 0;
+  for (const [entryIndex, entry] of entries.entries()) {
+    if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed === null || parsed.kind !== 'step' || parsed.step !== kind || parsed.head12 !== head12) {
+      continue;
+    }
+    if (!predatesBoundary(boundary, entryIndex, entry.recordedAtIso)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/** CB43: review intents one generation may spend on one step and head before the run parks (about two hours at the capped backoff). */
+export const LANE_RUN_REVIEW_GENERATION_KEY_BUDGET = 30;
 
 /**
  * True when a review intent is ignored by the review fact (RV4): its final
@@ -258,13 +294,9 @@ export function laneRunReviewSeatAvailability(
  * intents are not the earliest one, so the first real review of a generation
  * counts as 0 even when its key had to use `/retryN`.
  *
- * U3/F189: `seat-busy` intents are tracked as consecutive unreachable attempts
- * instead of being dropped. While fewer than
- * `LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS`, they stay free (they never reach
- * `matching`); at the bound the latest unreachable seat is reported as
- * `no-receipt` with `retries >= 1`, so the decider stops retrying it. A
- * `review-superseded` intent is ignored without counting; any other intent
- * resets the unreachable streak.
+ * CB43: `seat-busy` and `review-superseded` intents never reach `matching` and are never
+ * counted here: the busy retry schedule and its window live on the run record
+ * (`reviewTransportRetry`), so no count of busy intents turns into a verdict.
  */
 export function laneRunReviewFact(
   entries: readonly LaneRunJournalEntryRecord[],
@@ -279,8 +311,6 @@ export function laneRunReviewFact(
   const boundary = latestReviewRetryBoundaryOf(entries, runId);
 
   const matching: Array<{ readonly key: string; readonly seatIndex: number }> = [];
-  let trailingUnreachable = 0;
-  let latestUnreachableSeatIndex: number | null = null;
 
   for (const [entryIndex, entry] of entries.entries()) {
     if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
@@ -301,26 +331,12 @@ export function laneRunReviewFact(
       continue;
     }
     if (finalReason === 'seat-busy') {
-      trailingUnreachable += 1;
-      latestUnreachableSeatIndex = parsed.seatIndex;
       continue;
     }
-    trailingUnreachable = 0;
-    latestUnreachableSeatIndex = null;
     matching.push({ key: entry.key, seatIndex: parsed.seatIndex });
   }
 
   if (matching.length === 0) {
-    if (
-      trailingUnreachable >= LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS &&
-      latestUnreachableSeatIndex !== null
-    ) {
-      return Object.freeze({
-        verdict: 'no-receipt',
-        seatIndex: latestUnreachableSeatIndex,
-        retries: 1,
-      });
-    }
     return NONE_FACT;
   }
 
@@ -343,18 +359,6 @@ export function laneRunReviewFact(
   }
 
   const retries = matching.length - 1;
-
-  if (
-    (finalReasonCode === 'review-no-receipt' || finalReasonCode === 'review-unknown') &&
-    trailingUnreachable >= LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS &&
-    latestUnreachableSeatIndex !== null
-  ) {
-    return Object.freeze({
-      verdict: 'no-receipt',
-      seatIndex: latestUnreachableSeatIndex,
-      retries: Math.max(1, matching.length),
-    });
-  }
 
   if (finalReasonCode === 'review-no-receipt' && finalDetailOf(entries, latest.key) === 'seat-none') {
     return Object.freeze({ verdict, seatIndex: latest.seatIndex, retries, seatNone: true as const });
@@ -570,4 +574,103 @@ export function laneRunReviewSeatUsage(
   }
   exhausted.sort((a, b) => a - b);
   return Object.freeze({ latestSeatIntents, exhaustedSeatIndexes: Object.freeze(exhausted) });
+}
+
+type FreshReviewStep = 'brief-check' | 'code-review';
+
+interface CountedReview {
+  readonly index: number;
+  readonly step: FreshReviewStep;
+  readonly failed: boolean;
+}
+
+/** The counted brief-check / code-review intents of `runId` at `head12`, in journal order. */
+function countedReviewsAt(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  head12: string,
+): CountedReview[] {
+  const boundary = latestReviewRetryBoundaryOf(entries, runId);
+  const counted: CountedReview[] = [];
+  for (const [index, entry] of entries.entries()) {
+    if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed === null || parsed.kind !== 'step' || parsed.runId !== runId || parsed.head12 !== head12) {
+      continue;
+    }
+    if ((parsed.step !== 'brief-check' && parsed.step !== 'code-review') || predatesBoundary(boundary, index, entry.recordedAtIso)) {
+      continue;
+    }
+    const finalReason = finalReasonCodeOf(entries, entry.key);
+    if (finalReason === 'review-superseded' || finalReason === 'seat-busy') {
+      continue;
+    }
+    counted.push({ index, step: parsed.step, failed: finalReason === 'review-failed' });
+  }
+  return counted;
+}
+
+/** Whether the run entered `fixing` (a conduct entry) after journal position `index`. */
+function fixingConductAfter(entries: readonly LaneRunJournalEntryRecord[], runId: string, index: number): boolean {
+  return entries.some(
+    (entry, position) =>
+      position > index && entry.kind === 'conduct' && entry.runId === runId && entry.state === 'fixing',
+  );
+}
+
+/**
+ * CB30: the fresh-review fact of a head whose last review failed. `kind` is the
+ * review kind of the latest failed intent at `head12`; `failedCount` how many
+ * counted intents of that kind ended `review-failed` there (1 = only the
+ * original finding). A review of that kind requested after the latest failure
+ * is the head's one fresh review: `issued` while the run has not entered
+ * `fixing` since (the review is the current round's), `used` once it has, so
+ * the allowance is spent for the head's whole life. `null` when no kind has a
+ * failed intent at the head. Pure over the journal; bad input reads `null`.
+ */
+export function laneRunFreshReviewFact(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  head12: string | null,
+): {
+  readonly kind: FreshReviewStep;
+  readonly failedCount: number;
+  readonly issued: boolean;
+  readonly used: boolean;
+} | null {
+  if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId) || head12 === null) {
+    return null;
+  }
+  const counted = countedReviewsAt(entries, runId, head12);
+  const lastFailed = counted.map((item) => item.failed).lastIndexOf(true);
+  if (lastFailed < 0) {
+    return null;
+  }
+  const kind = counted[lastFailed]!.step;
+  const failedCount = counted.filter((item) => item.step === kind && item.failed).length;
+  // A fresh review is any intent, wherever it sits and whatever its own receipt, that follows an
+  // earlier failed intent of its own kind. Scanning every intent keeps a fresh review that itself
+  // failed (and so is the latest failure) from reading as absent.
+  const fresh = counted.filter((item, position) =>
+    counted.slice(0, position).some((earlier) => earlier.step === item.step && earlier.failed),
+  );
+  const freshOfKind = fresh.filter((item) => item.step === kind);
+  const latestFresh = freshOfKind[freshOfKind.length - 1];
+  const issued = latestFresh !== undefined && !fixingConductAfter(entries, runId, latestFresh.index);
+  // The allowance is per head across both kinds: a fresh review of the other kind, or one the run
+  // has since left through `fixing`, spends it.
+  const used = fresh.some((item) => item.step !== kind || fixingConductAfter(entries, runId, item.index));
+  return Object.freeze({ kind, failedCount, issued, used });
+}
+
+/**
+ * CB30: whether a review key's intent already ended `review-failed`. Such a key
+ * is spent: a fresh review of the same head at the same round and seat (the
+ * escalation round repeats the failed review's round) must take the next free
+ * retry key instead of reusing it. Pure; never throws.
+ */
+export function laneRunReviewKeyFailed(entries: readonly LaneRunJournalEntryRecord[], key: string): boolean {
+  return finalReasonCodeOf(entries, key) === 'review-failed';
 }

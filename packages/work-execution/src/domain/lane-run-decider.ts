@@ -17,7 +17,6 @@ import {
   parseLaneRunKey,
 } from './lane-run-keys.js';
 import { ciUnreadableExhausted, LANE_RUN_KEY_HEAD_RULE, LANE_RUN_MAX_ROUND } from './lane-run-records.js';
-import { LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS } from './lane-run-review-facts.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
 import type { IsProxy } from '@fleet/shared';
 import type {
@@ -356,6 +355,9 @@ export const REVIEW_TRANSPORT_BUSY_BASE_BACKOFF_MS = 15_000;
 /** AB-TP4B: the cap of the review-transport busy backoff. */
 export const REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS = 300_000;
 
+/** CB43: the default window of continuous unavailability before a review park (120 minutes). */
+export const REVIEW_SEAT_UNAVAILABLE_WINDOW_MINUTES_DEFAULT = 120;
+
 /**
  * AB-TP4B: the deterministic capped exponential backoff before the next
  * `seat-busy`/`transport` review attempt: 15s, 30s, 60s … capped at
@@ -371,6 +373,22 @@ export function reviewTransportBusyBackoffMs(attemptCount: number): number {
     REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS,
     REVIEW_TRANSPORT_BUSY_BASE_BACKOFF_MS * 2 ** (attemptCount - 1),
   );
+}
+
+/**
+ * CB43: whether a busy streak that began at `firstBusyAtIso` has lasted the window.
+ * An absent or unreadable start is never a window park (the next busy result records one).
+ */
+export function reviewBusyWindowElapsed(
+  firstBusyAtIso: string | undefined,
+  nowMs: number,
+  windowMinutes: number,
+): boolean {
+  if (typeof firstBusyAtIso !== 'string') {
+    return false;
+  }
+  const first = Date.parse(firstBusyAtIso);
+  return Number.isFinite(first) && nowMs - first >= windowMinutes * 60_000;
 }
 
 /** A seat the caller chose with selectSeat / selectReviewSeat (S1a), or none eligible. */
@@ -463,6 +481,8 @@ export interface LaneRunFacts {
    * The driver records it. This decider only reads it.
    */
   readonly reviewSeatUnavailablePasses?: number;
+  /** CB43: `policy.conductor.reviewSeatUnavailableWindowMinutes`; absent reads as 120. */
+  readonly reviewBusyWindowMinutes?: number;
   /** Implementer seat indexes already dispatched in `record.round` (K4). */
   readonly roundSeatIndexes: readonly number[];
   /** The run's latest attempt; null before the first prepare (K4). */
@@ -519,6 +539,19 @@ export interface LaneRunFacts {
    * Absent or false reads as no finding: only a decided park ever sets it.
    */
   readonly worktreePhantom?: boolean;
+  /**
+   * CB30: in `collecting` only: the review kind whose failure at `head12` drove
+   * the fix round, how many counted intents of that kind ended `review-failed`
+   * at the head, and whether a review of that kind was requested after the
+   * latest failure. Absent: no failed review at the head.
+   */
+  readonly freshReview?: {
+    readonly kind: 'brief-check' | 'code-review';
+    readonly failedCount: number;
+    readonly issued: boolean;
+    /** The head's one fresh review was requested and the run has since entered `fixing`: spent for good. */
+    readonly used: boolean;
+  };
   /** Receipts per (reviewer, kind) at `head12` (RW1) (PC/K5). */
   readonly briefCheck: LaneRunReviewFact;
   readonly codeReview: LaneRunReviewFact;
@@ -576,6 +609,14 @@ export interface LaneRunFacts {
   readonly ci: 'pending' | 'passed' | 'failed' | 'unknown';
   /** GB4: a final `ci` result with reason `ci-failed` is already recorded at this head in this round; absent reads as false. */
   readonly ciFailureRecorded?: boolean;
+  /**
+   * CB41: the head's CI failed only on non-test quality checks and the run still has a CI-fix round
+   * (`policy.conductor.ciFixRounds` minus the CI-fix rounds already used). Set only in `watching-ci`;
+   * absent reads as false, so a test failure or an unreadable failure keeps the park.
+   */
+  readonly ciFixAvailable?: boolean;
+  /** CB41: the `fixing` state was entered by a CI-fix round, which is placed in the last round like the escalation round; absent reads as false. */
+  readonly ciFixRound?: boolean;
   /** The run's PR as the forge reports it (K6, AM4b); `containsLaneHead` is true when the PR head is, or contains as an ancestor, the collected lane head (CT-2a). */
   readonly pr: {
     readonly state: 'open' | 'merged' | 'closed';
@@ -642,7 +683,7 @@ export type LaneRunDecision =
   | { readonly kind: 'enter'; readonly to: LaneRunStateValue }
   | { readonly kind: 'park'; readonly reason: LaneRunParkReason; readonly qualifier: string | null;
       readonly parkedFrom: LaneRunStateValue; readonly reasonCode?: 'uncertain' }
-  | { readonly kind: 'abandon-gate'; readonly key: string }
+  | { readonly kind: 'abandon-gate'; readonly key: string; readonly cause?: 'review-failed' }
   | { readonly kind: 'wait'; readonly reason: LaneRunWaitReason }
   | { readonly kind: 'done' };
 
@@ -1018,9 +1059,9 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       pendingReason: 'review-pending' | 'premerge-pending',
     ): LaneRunDecision | null => {
       // AB-TP4B: an outstanding review-transport retry for this step at this
-      // head holds the re-request behind its backoff and its cap. Malformed
-      // retry state is facts-inconsistent (fail closed); the cap parks
-      // `review-seat-unavailable` so counts 1..3 are never parked early, and
+      // head holds the re-request behind its backoff and its window. Malformed
+      // retry state is facts-inconsistent (fail closed); the window parks
+      // `review-seat-unavailable` only once the busy window has elapsed (CB43), and
       // before `nextRetryAtIso` the re-request waits. A decided verdict
       // (`passed`/`failed`) falls through to the caller's own rules.
       const retryState = ownProp(record, 'reviewTransportRetry');
@@ -1043,10 +1084,15 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
             return WAIT_FACTS_INCONSISTENT;
           }
           if (review.verdict !== 'passed' && review.verdict !== 'failed') {
-            if (retryCount >= LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS) {
+            // CB43: the park is the window, never a count.
+            const firstBusy = ownProp(retryState, 'firstBusyAtIso');
+            if (firstBusy !== undefined && (typeof firstBusy !== 'string' || Number.isNaN(Date.parse(firstBusy)))) {
+              return WAIT_FACTS_INCONSISTENT;
+            }
+            if (reviewBusyWindowElapsed(firstBusy, now, facts.reviewBusyWindowMinutes ?? REVIEW_SEAT_UNAVAILABLE_WINDOW_MINUTES_DEFAULT)) {
               return park('review-seat-unavailable', null);
             }
-            if ((review.verdict === 'none' || review.verdict === 'no-receipt') && now < Date.parse(nextRetryAtIso)) {
+            if ((review.verdict === 'none' || review.verdict === 'no-receipt' || review.verdict === 'unknown') && now < Date.parse(nextRetryAtIso)) {
               return wait('review-seat-unavailable');
             }
           }
@@ -1244,7 +1290,42 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
           facts.fixRoundGateDriven === true &&
           facts.worktreeCleanForReGate === true &&
           (facts.gateLatestRound === undefined || facts.gateLatestRound === null || facts.gateLatestRound < attempt.round);
-        return reGateAllowed ? enter('gating') : park('fix-no-progress', null);
+        if (reGateAllowed) {
+          return enter('gating');
+        }
+        // CB30: a fix round that changed nothing at a head whose gate is green is
+        // not no progress when the review that drove it may have been stale or
+        // false (the finding was already fixed at this head). The head gets one
+        // fresh review of the failing kind; a second no-op at the same head, or a
+        // fresh review that fails again, still takes the fix-no-progress park.
+        const fresh = facts.freshReview;
+        if (facts.gate === 'passed' && fresh !== undefined && !fresh.used && attempt.round >= 1) {
+          const review = fresh.kind === 'brief-check' ? facts.briefCheck : facts.codeReview;
+          if (!fresh.issued) {
+            if (fresh.failedCount === 1 && facts.reviewSeat.ok) {
+              return act({
+                step: fresh.kind,
+                round: attempt.round,
+                seatIndex: facts.reviewSeat.seatIndex,
+                head12: facts.head12,
+                retry: null,
+                attemptOrdinal: null,
+              });
+            }
+          } else {
+            const requested = requestRules(fresh.kind, review, 'review-pending');
+            if (requested !== null) {
+              return requested;
+            }
+            if (review.verdict === 'passed') {
+              return enter('gating');
+            }
+            if (review.verdict === 'failed') {
+              return afterFailure(record.round, fresh.kind);
+            }
+          }
+        }
+        return park('fix-no-progress', null);
       }
       if (attempt.collection.manifest === 'missing' || attempt.collection.manifest === 'mismatch') {
         return park('artifacts-unsealed', null);
@@ -1252,7 +1333,25 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       return enter('gating');
     };
 
+    /**
+     * GAR1: a review at the current head has a conclusive `failed` verdict and the
+     * run still has a fix round (round 0 or 1), so the head's gate is no longer worth
+     * waiting for. A failed review at round 2 parks either way, so it keeps today's path.
+     */
+    const reviewFailedLeadsToFix = (): boolean =>
+      (facts.briefCheck.verdict === 'failed' || facts.codeReview.verdict === 'failed') &&
+      afterLaneRunFailure(record.round, 'brief-check').kind === 'enter';
+
     const gatingRules = (): LaneRunDecision => {
+      // GAR1: the gate of a head whose review already failed is abandoned or never
+      // retried: a gate that is pending, unknown (including one abandoned for this reason)
+      // or congested goes straight to the fix round. A decided gate keeps its own rules.
+      if (
+        reviewFailedLeadsToFix() &&
+        (facts.gate === 'pending' || facts.gate === 'unknown' || facts.gate === 'congested')
+      ) {
+        return afterFailure(record.round, 'brief-check');
+      }
       // GD1: a fresh gate acts when there is no gate intent at the head at all,
       // or when the latest gate intent at the head belongs to an earlier round
       // (a re-gate of a clean gate-driven fix round runs this round's own run 0;
@@ -1388,7 +1487,11 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         (attempt.phase === 'prepared' ||
           (attempt.phase === 'cancelled' && attempt.dispatchResult !== 'none') ||
           lostDispatchConduct(attempt, record.round));
-      const fixRound = raisedUnrun ? record.round : facts.seatEscalated === true ? LANE_RUN_MAX_ROUND : record.round + 1;
+      const fixRound = raisedUnrun
+        ? record.round
+        : facts.seatEscalated === true || facts.ciFixRound === true
+          ? LANE_RUN_MAX_ROUND
+          : record.round + 1;
       if (fixRound > 2) {
         return park('blocker-after-round-2', null);
       }
@@ -1574,8 +1677,10 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       if (facts.ci === 'passed') {
         return enter('merging');
       }
-      const outcome = afterFailure(record.round, 'ci');
-      if (outcome.kind === 'park') {
+      const outcome = afterLaneRunFailure(record.round, 'ci');
+      // CB41: a quality-only CI failure after the review rounds are spent gets its own bounded CI-fix round
+      // before the park; the `ci` result below is recorded at the last round and sends the run to `fixing`.
+      if (outcome.kind === 'park' && facts.ciFixAvailable !== true) {
         return park(outcome.reason, null);
       }
       const attempt = facts.attempt;
@@ -1707,6 +1812,33 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         return WAIT_FACTS_INCONSISTENT;
       }
       return { kind: 'abandon-gate', key: facts.pendingIntent.key };
+    }
+
+    // GAR1: a conclusive failed review at the current head that leads to a fix round
+    // abandons the head's still-unread or ambiguous gate intent (never retried) instead of waiting for it (the detached
+    // job is not killed; a later gate result for the key is refused by the journal). A
+    // pending, unknown or absent review keeps the gate wait, and a passed review still needs
+    // its green gate: this only ever sends the run to a fix round, never towards a merge.
+    if (
+      facts.state === 'gating' &&
+      facts.stopMode === null &&
+      !facts.halted &&
+      facts.pendingIntent !== null &&
+      facts.pendingIntent.step === 'gate' &&
+      (facts.pendingIntent.reconciliation === 'unread' || facts.pendingIntent.reconciliation === 'ambiguous') &&
+      reviewFailedLeadsToFix()
+    ) {
+      const parsedGate = parseLaneRunKey(facts.pendingIntent.key);
+      if (
+        parsedGate === null ||
+        parsedGate.kind !== 'step' ||
+        parsedGate.step !== 'gate' ||
+        parsedGate.runId !== record.runId ||
+        parsedGate.head12 !== facts.head12
+      ) {
+        return WAIT_FACTS_INCONSISTENT;
+      }
+      return { kind: 'abandon-gate', key: facts.pendingIntent.key, cause: 'review-failed' };
     }
 
     // G3a: an unread intent without a result is reconciled first, in any state —

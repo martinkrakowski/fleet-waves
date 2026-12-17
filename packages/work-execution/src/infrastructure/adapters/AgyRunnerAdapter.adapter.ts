@@ -73,6 +73,7 @@ import type {
   WorktreeRunRef,
   WorktreeRunState,
 } from '../../application/ports/out/ExecutionRunnerPort.out-port.js';
+import type { AgyGuardPort } from '../../application/ports/out/AgyGuardPort.out-port.js';
 import type { AttemptRecord, AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { classifyRunnerRefusal } from '../../domain/seat-selection.js';
 import type { StopReasonValue } from '../../domain/value-objects/StopReason.vo.js';
@@ -362,6 +363,25 @@ export interface AgyRunnerAdapterOptions {
   readonly resolveWorktreePath?: (attemptId: string) => Promise<string | null> | string | null;
   /** Optional resolver for the attempt record, used to confirm the recorded runner kind. */
   readonly resolveAttempt?: (attemptId: string) => Promise<AttemptRecord | null> | AttemptRecord | null;
+  /**
+   * The pinned-hash guard of the agy lane host. When set, a start checks it
+   * before `agy-run` and again after the run settles, and only one start runs
+   * on this adapter at a time. Absent: today's behaviour, no check, no flag.
+   */
+  readonly guard?: AgyGuardPort;
+  /** Seconds to wait after a run before the post-check; integer 0 to 3600, default 0. */
+  readonly settleSeconds?: number;
+  /** Injected wait between the run and the post-check. */
+  readonly sleep?: (milliseconds: number) => Promise<void>;
+}
+
+const GUARD_SETTLE_MAX_SECONDS = 3600;
+
+function defaultSleep(milliseconds: number): Promise<void> {
+  if (milliseconds <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    setTimeout(resolve, milliseconds);
+  });
 }
 
 const defaultCapabilities: RunnerIsolationCapabilities = {
@@ -399,6 +419,8 @@ function unknownStatus(): RunnerSessionStatus {
 export class AgyRunnerAdapter implements ExecutionRunnerPort {
   /** Locator for status/abort calls: the attempt's worktree when known. */
   private readonly worktreeByAttemptId = new Map<string, string>();
+  /** True while a guarded start is running; one agy lane at a time. */
+  private guardedStartInFlight = false;
 
   constructor(private readonly options: AgyRunnerAdapterOptions) {}
 
@@ -468,6 +490,65 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
       return { outcome: 'refused', reason: `agy has no variant flag; the seat's variant '${variant}' cannot be honoured` };
     }
 
+    const guard = this.options.guard;
+    if (guard === undefined) {
+      return this.runAgy(request, model);
+    }
+    if (this.guardedStartInFlight) {
+      return { outcome: 'runner-unavailable', reason: 'one agy lane at a time' };
+    }
+    this.guardedStartInFlight = true;
+    try {
+      return await this.runGuarded(request, model, guard);
+    } finally {
+      this.guardedStartInFlight = false;
+    }
+  }
+
+  /** The guarded start: pre-check, the run, then a post-check only for a started run. */
+  private async runGuarded(
+    request: StartRunnerSessionRequest,
+    model: string,
+    guard: AgyGuardPort,
+  ): Promise<StartRunnerSessionResult> {
+    const settleSeconds = this.options.settleSeconds ?? 0;
+    if (
+      !Number.isInteger(settleSeconds) ||
+      settleSeconds < 0 ||
+      settleSeconds > GUARD_SETTLE_MAX_SECONDS
+    ) {
+      return { outcome: 'runner-unavailable', reason: 'agy guard: unavailable' };
+    }
+    const pre = await guard.check();
+    if (pre.outcome === 'busy') {
+      return { outcome: 'runner-unavailable', reason: 'agy guard: busy, one agy lane at a time' };
+    }
+    if (pre.outcome === 'changed') {
+      return {
+        outcome: 'runner-unavailable',
+        reason: 'agy guard: pinned hashes changed; security stop, do not retry',
+      };
+    }
+    if (pre.outcome !== 'clean') {
+      return { outcome: 'runner-unavailable', reason: 'agy guard: unavailable' };
+    }
+    const started = await this.runAgy(request, model);
+    if (started.outcome !== 'started') {
+      return started;
+    }
+    await (this.options.sleep ?? defaultSleep)(settleSeconds * 1000);
+    const post = await guard.check();
+    if (post.outcome !== 'clean') {
+      this.worktreeByAttemptId.delete(request.attemptId);
+      return { outcome: 'refused', reason: 'agy guard: pinned hashes differ after the run' };
+    }
+    return started;
+  }
+
+  private async runAgy(
+    request: StartRunnerSessionRequest,
+    model: string,
+  ): Promise<StartRunnerSessionResult> {
     this.worktreeByAttemptId.set(request.attemptId, request.worktreePath);
     const mode = this.options.mode ?? 'edit-only';
     const argv = agyRunArgv({

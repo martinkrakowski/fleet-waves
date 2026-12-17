@@ -1201,4 +1201,51 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
       return null;
     }
   }
+
+  /** The exact tracked paths at a commit (`git ls-tree`); any throw or a non-hex commit is null (fail closed). */
+  async readTrackedPaths(
+    worktreePath: string,
+    headCommit: string,
+    recordedHost?: AttemptRunnerRecord | null,
+  ): Promise<readonly string[] | null> {
+    if (!COMMIT_HEX.test(headCommit)) {
+      return null;
+    }
+    try {
+      const stdout = await this.runGit(
+        worktreePath,
+        ['ls-tree', '-r', '-z', '--name-only', '--full-tree', headCommit, '--'],
+        this.executorFor(recordedHost),
+      );
+      return stdout.split('\0').slice(0, -1);
+    } catch {
+      return null;
+    }
+  }
+
+  /** CRI C7: the line count of a tracked file at a commit (`git cat-file blob`); any throw, a non-hex commit or a path with a control character is null. */
+  async readFileLineCount(
+    worktreePath: string,
+    headCommit: string,
+    relativePath: string,
+    recordedHost?: AttemptRunnerRecord | null,
+  ): Promise<number | null> {
+    if (!COMMIT_HEX.test(headCommit) || relativePath === '' || relativePath.includes('\0') || relativePath.includes('\n')) {
+      return null;
+    }
+    try {
+      const stdout = await this.runGit(
+        worktreePath,
+        ['cat-file', 'blob', `${headCommit}:${relativePath}`],
+        this.executorFor(recordedHost),
+      );
+      if (stdout === '') {
+        return 0;
+      }
+      const newlines = stdout.split('\n').length - 1;
+      return stdout.endsWith('\n') ? newlines : newlines + 1;
+    } catch {
+      return null;
+    }
+  }
 }

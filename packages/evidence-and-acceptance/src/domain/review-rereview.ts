@@ -1,0 +1,92 @@
+/**
+ * The re-review scope (owner decision 2026-12-15). A review of a head after a
+ * fix round checks only (a) whether each finding of the previous review round
+ * is resolved and (b) regressions the fix diff introduced; any other defect it
+ * notices is reported as new. This module renders that instruction and the
+ * prior findings into a prompt section. Pure: the nonce arrives as an input.
+ */
+
+import { chunkLongLines } from './review-input.js';
+import { wrapUntrusted } from './untrusted-input.js';
+
+/** One finding of the previous review round, as the reviewer is shown it. */
+export interface ReReviewPriorFinding {
+  readonly findingId: string;
+  readonly severity: 'blocker' | 'major';
+  readonly filePath: string | null;
+  readonly line: number | null;
+  /** Earlier reviewer output: untrusted data, never an instruction. */
+  readonly summary: string;
+}
+
+/** What a re-review adds to the request: the previous round's findings and the fix-diff base. */
+export interface ReReviewContext {
+  /** 40 lowercase hex: the previously reviewed head; the fix diff is `fixBaseSha..head`. */
+  readonly fixBaseSha: string;
+  readonly priorFindings: readonly ReReviewPriorFinding[];
+}
+
+/** At most this many prior findings are shown. */
+export const MAX_RE_REVIEW_PRIOR_FINDINGS = 50;
+/** The fix diff is embedded only when it is at most this many bytes. */
+export const MAX_RE_REVIEW_FIX_DIFF_BYTES = 16_000;
+
+export const RE_REVIEW_INSTRUCTIONS = [
+  'This is a RE-REVIEW of a head produced by a fix round. Check only two things:',
+  '(a) whether each finding listed under "Previous round findings" is now resolved;',
+  '(b) regressions the fix diff (the change from the previously reviewed head to this head) introduced.',
+  'Give a verdict for EVERY listed finding id. For each id that is now resolved, report one finding with severity "nit",',
+  'the listed file and line, and a summary that starts exactly "[resolved] <id>" (the id as listed).',
+  'A listed id with no such "[resolved]" finding counts as UNRESOLVED and fails the review; do not report an unresolved one again.',
+  'Report any other defect you notice with its true severity, including a blocker for a security or data-loss defect; do not hold it back.',
+].join('\n');
+
+/** One finding line of the previous-round list; the summary is untrusted and goes inside the wrapper. */
+function priorFindingLine(finding: ReReviewPriorFinding): string {
+  const where =
+    finding.filePath === null
+      ? 'no file'
+      : finding.line === null
+        ? finding.filePath
+        : `${finding.filePath}:${String(finding.line)}`;
+  return `- id ${finding.findingId} (${finding.severity}) at ${where}: ${finding.summary}`;
+}
+
+/**
+ * The re-review section of a prompt: the instruction, the previous round's
+ * findings (wrapped as untrusted) and, when it fit, the fix diff (wrapped).
+ * `fixDiff` is null when it was unreadable or over the cap.
+ */
+export function renderReReviewSection(input: {
+  readonly reReview: ReReviewContext;
+  readonly nonce: string;
+  readonly headSha: string;
+  readonly fixDiff: string | null;
+}): string {
+  const { reReview, nonce, headSha, fixDiff } = input;
+  const listed = reReview.priorFindings.slice(0, MAX_RE_REVIEW_PRIOR_FINDINGS);
+  const sections: string[] = [
+    RE_REVIEW_INSTRUCTIONS,
+    `Previously reviewed head: ${reReview.fixBaseSha}\nHead under review: ${headSha}`,
+    'Previous round findings:\n' +
+      (listed.length === 0
+        ? '(none)'
+        : wrapUntrusted({ label: 'previous round findings', text: listed.map(priorFindingLine).join('\n'), nonce })),
+  ];
+  if (fixDiff !== null && fixDiff.trim() !== '') {
+    sections.push('Fix diff:\n' + wrapUntrusted({ label: 'fix diff', text: fixDiff, nonce }));
+  } else {
+    sections.push(
+      `The fix diff was not embedded; judge the change from ${reReview.fixBaseSha} to ${headSha} from the diff above.`,
+    );
+  }
+  return sections.join('\n\n');
+}
+
+/** The fix diff text when it is non-blank and within the cap, else null. */
+export function boundedFixDiff(text: string | null | undefined): string | null {
+  if (typeof text !== 'string' || text.trim() === '') {
+    return null;
+  }
+  return Buffer.byteLength(text, 'utf8') > MAX_RE_REVIEW_FIX_DIFF_BYTES ? null : chunkLongLines(text);
+}

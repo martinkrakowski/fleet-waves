@@ -99,7 +99,11 @@ export interface PrepareLaneWorktreeRequest {
   readonly clonePath: string;
   /** The reservation's worktree path (absolute, normalised, outside the clone). */
   readonly worktreePath: string;
-  /** 'fleet/' + runId. */
+  /**
+   * The lane branch: `fleet/` + runId, or the sibling form `fleet/` + runId
+   * + `-c1` or `-c2` for a fan-out candidate (candidate 0 keeps
+   * `fleet/` + runId). Removal still accepts only `fleet/` + runId.
+   */
   readonly branch: string;
   /** 40 lowercase hex: the work order's base. */
   readonly baseCommit: string;
@@ -638,6 +642,55 @@ export type RemoveOrphanWorktreeRequest = Omit<RemoveWorktreeRequest, 'manifest'
 /** The same answers as `removeWorktree`; the manifest refusals cannot occur here. */
 export type RemoveOrphanWorktreeResult = RemoveWorktreeResult;
 
+export interface RemoveFanOutCandidateWorktreeRequest {
+  /** The project profile's clone the worktree belongs to (absolute, normalised). */
+  readonly clonePath: string;
+  /** The worktree root the worktree path must sit under (absolute, normalised). */
+  readonly worktreeRoot: string;
+  /** The worktree to remove (absolute, normalised, under `worktreeRoot`). */
+  readonly worktreePath: string;
+  /** The expected checked-out branch, e.g. `fleet/<runId>-c1`. */
+  readonly expectedBranch: string;
+  /** Routes the executor to the reserved host. */
+  readonly recordedHost: AttemptRunnerRecord;
+}
+
+export type RemoveFanOutCandidateWorktreeResult =
+  | { readonly outcome: 'removed' }
+  | { readonly outcome: 'already-removed' }
+  | {
+      readonly outcome: 'refused';
+      readonly reason:
+        | 'invalid-request'
+        | 'not-a-worktree'
+        | 'branch-mismatch'
+        | 'detached'
+        | 'locked'
+        | 'git-refused';
+    }
+  | { readonly outcome: 'partial'; detail: 'directory-present' | 'admin-entry-present' }
+  | { readonly outcome: 'unknown'; reason: string };
+
+export interface DeleteSiblingBranchRequest {
+  /** The project profile's clone the worktree belongs to (absolute, normalised). */
+  readonly clonePath: string;
+  /** The run id, e.g. `01ARZ3NDEKTSV4RRFFQ69G5FAV`. */
+  readonly runId: string;
+  /** The branch to delete, must match `^fleet/<runId>-c[1-2]$`. */
+  readonly branch: string;
+  /** Routes the executor to the reserved host. */
+  readonly recordedHost: AttemptRunnerRecord;
+}
+
+export type DeleteSiblingBranchResult =
+  | { readonly outcome: 'deleted' }
+  | { readonly outcome: 'already-deleted' }
+  | {
+      readonly outcome: 'refused';
+      readonly reason: 'invalid-request' | 'branch-in-use' | 'git-refused';
+    }
+  | { readonly outcome: 'unknown'; reason: string };
+
 export interface WorkspacePort {
   /** Inspect the worktree as a typed record; part of readiness, once per prepared environment. */
   inspectWorktree(request: WorktreeInspectionRequest): Promise<WorktreeInspection>;
@@ -806,6 +859,23 @@ export interface WorkspacePort {
   readFilesystemSpace?(
     request: ReadFilesystemSpaceRequest,
   ): Promise<ReadFilesystemSpaceResult>;
+
+  /**
+   * SN1: remove one fan-out candidate worktree even when it is dirty or
+   * uncollected, never touches a branch. Runs on the recorded host's
+   * executor.
+   */
+  removeFanOutCandidateWorktree?(
+    request: RemoveFanOutCandidateWorktreeRequest,
+  ): Promise<RemoveFanOutCandidateWorktreeResult>;
+
+  /**
+   * SN1: delete only `fleet/<runId>-c<k>` (k=1 or 2), never `fleet/<runId>`
+   * and never `main`. Runs on the recorded host's executor.
+   */
+  deleteSiblingBranch?(
+    request: DeleteSiblingBranchRequest,
+  ): Promise<DeleteSiblingBranchResult>;
 }
 
 /**
