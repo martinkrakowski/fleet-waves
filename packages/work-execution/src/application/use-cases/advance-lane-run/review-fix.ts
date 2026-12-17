@@ -49,7 +49,12 @@ import type { RunnerForAttemptResult } from '../../../application/ports/out/Runn
 import { partitionFindingsByScope } from '../../../domain/review-finding-scope.js';
 import { partitionReReview, resolvedPriorIdsOf } from '../../../domain/re-review-scope.js';
 import { historyEntryOf, selectReviewSeat } from '../../../domain/seat-selection.js';
-import { implementerModelsOfRecords, latestSeatPlanOf, laneReviewSeatOf } from '../gather-seat-selection-facts.js';
+import {
+  implementerModelsOfRecords,
+  latestSeatPlanOf,
+  laneReviewSeatOf,
+  noOpFixSeatIndexesOf,
+} from '../gather-seat-selection-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { AcceptanceSpec } from '../../../domain/value-objects/AcceptanceSpec.vo.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
@@ -2732,6 +2737,8 @@ function receiptOrParkFindingsOf(
 /** The inputs of the dispatch step. */
 interface FixDispatchInput {
   readonly prior: AttemptRecord;
+  readonly entries: readonly LaneRunJournalEntryRecord[];
+  readonly round: 1 | 2;
   readonly manifest: Record<string, unknown>;
   readonly recordedHost: AttemptRunnerRecord;
   readonly briefText: string;
@@ -2830,15 +2837,21 @@ async function fixDispatchStep(shared: FixPrepareWired, input: FixDispatchInput)
     // journal never has to be parsed to learn why the brief was refused.
     return refusePrepared(prepareBriefRejectionDetail(briefResult.reason));
   }
+  const noOpSeatIndexes = noOpFixSeatIndexesOf(
+    shared.gathered.attemptRecords,
+    input.entries,
+    shared.record.runId,
+    input.round,
+  );
   const fixRequest: PrepareFixAttemptRequest = {
     ...briefFixRequest,
     briefDigest: briefResult.prepared.briefDigest,
     briefPackagePath: briefResult.prepared.prosePath,
+    ...(noOpSeatIndexes.length > 0 ? { noOpSeatIndexes } : {}),
     ...(escalationSeatId === undefined ? {} : { escalationSeatId }),
   };
   let prepared: PrepareFixAttemptResult;
   try {
-    // PrepareFixAttempt selects the fix seat itself; the decider's seat index is advisory until the port takes one (follow-up).
     prepared = await shared.ports.fixPort.prepareFixAttempt(fixRequest);
   } catch {
     prepared = { outcome: 'refused', reason: 'prepare-refused' };
@@ -2943,6 +2956,8 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
   }
   return fixDispatchStep(wired, {
     prior: context.prior,
+    entries: context.entries,
+    round: context.round,
     manifest: verified.value.manifest,
     recordedHost: briefRead.value.recordedHost,
     briefText: rendered.value.briefText,
