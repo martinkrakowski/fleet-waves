@@ -196,13 +196,19 @@ describe('RegisterWorkOrderUseCase unlabelled park redispatch', () => {
     });
   });
 
-  it('does not check when either run repository or run journal is omitted', async () => {
+  it('does not check when no run repository is wired', async () => {
     const neither = setup();
     expect((await neither.useCase.registerWorkOrder(request())).outcome).toBe('registered');
     const journalOnly = setup({ runJournal: { listForRun: async () => parkedEntries(null) } });
     expect((await journalOnly.useCase.registerWorkOrder(request())).outcome).toBe('registered');
     const repoOnly = setup({ runRepo: { list: async () => [run()] } });
     expect((await repoOnly.useCase.registerWorkOrder(request())).outcome).toBe('registered');
+  });
+
+  it('does not read the run repository when the unit has no earlier work orders', async () => {
+    const { useCase, saved } = setup(wired('throw', parkedEntries('true-blocker')));
+    expect((await useCase.registerWorkOrder(request({ workOrderId: 'wo-fresh-1' }))).outcome).toBe('registered');
+    expect(saved.map((record) => record.id)).toEqual(['wo-fresh-1']);
   });
 
   it('refuses a new work order id for the unit of an earlier unlabelled parked run, and allows it when labelled', async () => {

@@ -450,6 +450,51 @@ type BlockerRef =
   | { readonly kind: 'active-work-order'; readonly workOrderId: string }
   | { readonly kind: 'open-pr'; readonly pullRequestNumber: number };
 
+/** The latest (highest run id) run of an earlier work order; `'unreadable'` when a record is malformed. */
+function findLatestEarlierRun(
+  rawRuns: unknown,
+  earlierIds: ReadonlySet<string>,
+): { readonly runId: string; readonly parked: unknown } | 'unreadable' | null {
+  const boundedRuns = readBoundedDenseArray(rawRuns, 50_000);
+  if (boundedRuns === null) {
+    return 'unreadable';
+  }
+  let latest: { readonly runId: string; readonly parked: unknown } | null = null;
+  for (const rawRun of boundedRuns.array) {
+    const snap = safeSnapshotPlainDataRecord(rawRun);
+    if (snap === null) {
+      return 'unreadable';
+    }
+    if (typeof snap.workOrderId !== 'string' || !earlierIds.has(snap.workOrderId)) {
+      continue;
+    }
+    if (typeof snap.runId !== 'string') {
+      return 'unreadable';
+    }
+    if (latest === null || compareCodeUnits(snap.runId, latest.runId) > 0) {
+      latest = { runId: snap.runId, parked: snap.parked };
+    }
+  }
+  return latest;
+}
+
+/** Plain-data snapshots of a run's journal entries; `null` when the list or any entry is unreadable. */
+function snapshotJournalEntries(rawEntries: unknown): LaneRunJournalEntryRecord[] | null {
+  const boundedEntries = readBoundedDenseArray(rawEntries, 100_000);
+  if (boundedEntries === null) {
+    return null;
+  }
+  const entries: LaneRunJournalEntryRecord[] = [];
+  for (const rawEntry of boundedEntries.array) {
+    const entry = safeSnapshotPlainDataRecord(rawEntry);
+    if (entry === null) {
+      return null;
+    }
+    entries.push(entry as unknown as LaneRunJournalEntryRecord);
+  }
+  return entries;
+}
+
 /** What the overlap checks and the hold share for one registration. */
 interface OverlapContext {
   readonly workOrderId: string;
@@ -1396,7 +1441,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     earlierIds: ReadonlySet<string>,
   ): Promise<RegisterWorkOrderResult | null> {
     const deps = this.deps;
-    if (deps?.runRepo === undefined || deps.runJournal === undefined) {
+    if (deps?.runRepo === undefined || deps.runJournal === undefined || earlierIds.size === 0) {
       return null;
     }
     let rawRuns: unknown;
@@ -1405,24 +1450,9 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     } catch {
       return STORE_UNAVAILABLE;
     }
-    const boundedRuns = readBoundedDenseArray(rawRuns, 50_000);
-    if (boundedRuns === null) {
+    const latest = findLatestEarlierRun(rawRuns, earlierIds);
+    if (latest === 'unreadable') {
       return STORE_UNAVAILABLE;
-    }
-    let latest: { readonly runId: string; readonly parked: unknown } | null = null;
-    for (const rawRun of boundedRuns.array) {
-      const snap = safeSnapshotPlainDataRecord(rawRun);
-      if (snap === null) {
-        return STORE_UNAVAILABLE;
-      }
-      if (typeof snap.workOrderId === 'string' && earlierIds.has(snap.workOrderId)) {
-        if (typeof snap.runId !== 'string') {
-          return STORE_UNAVAILABLE;
-        }
-        if (latest === null || compareCodeUnits(snap.runId, latest.runId) > 0) {
-          latest = { runId: snap.runId, parked: snap.parked };
-        }
-      }
     }
     if (latest === null || latest.parked === null || latest.parked === undefined) {
       return null;
@@ -1438,17 +1468,9 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     };
     try {
       const rawEntries: unknown = await deps.runJournal.listForRun(latest.runId);
-      const boundedEntries = readBoundedDenseArray(rawEntries, 100_000);
-      if (boundedEntries === null) {
+      const entries = snapshotJournalEntries(rawEntries);
+      if (entries === null) {
         return refusal;
-      }
-      const entries: LaneRunJournalEntryRecord[] = [];
-      for (const rawEntry of boundedEntries.array) {
-        const entry = safeSnapshotPlainDataRecord(rawEntry);
-        if (entry === null) {
-          return refusal;
-        }
-        entries.push(entry as unknown as LaneRunJournalEntryRecord);
       }
       const label = parkLabelOf(entries, latest.runId);
       return (PARK_LABELS as readonly string[]).includes(label) ? null : refusal;
