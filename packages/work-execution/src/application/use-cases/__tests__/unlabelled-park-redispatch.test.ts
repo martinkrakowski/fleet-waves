@@ -20,7 +20,7 @@ const ULID = (n: number) => '01JB00000000000000000000' + String(n).padStart(2, '
 
 function request(overrides: Partial<RegisterWorkOrderRequest> = {}): RegisterWorkOrderRequest {
   return {
-    workOrderId: 'wo-new',
+    workOrderId: 'wo-unit-2',
     projectId: 'proj-1',
     taskId: 'task-1',
     laneId: 'lane-1',
@@ -36,7 +36,7 @@ function request(overrides: Partial<RegisterWorkOrderRequest> = {}): RegisterWor
 function run(overrides: Partial<LaneRunRecord> = {}): LaneRunRecord {
   return {
     runId: RUN_ID,
-    workOrderId: 'wo-new',
+    workOrderId: 'wo-unit-1',
     prNumber: null,
     parked: {
       reason: 'halted',
@@ -99,6 +99,11 @@ function createMemoryHeldWorkOrderRepo(): HeldWorkOrderRepositoryPort {
 function setup(deps: Partial<RegisterWorkOrderDependencies> = {}) {
   const saved: WorkOrderRecord[] = [];
   const workOrderRepo = createMemoryWorkOrderRepo(saved);
+  // The earlier work order of the same unit: the new id differs, so only the unit identity links them.
+  for (const id of ['wo-unit-1', 'wo-other-1']) {
+    void workOrderRepo.saveWorkOrder({ id, projectId: 'proj-1', state: 'stopped' } as WorkOrderRecord);
+  }
+  saved.length = 0;
   const heldWorkOrderRepo = createMemoryHeldWorkOrderRepo();
   const useCase = new RegisterWorkOrderUseCase({ workOrderRepo, heldWorkOrderRepo, ...deps });
   return { useCase, saved, heldWorkOrderRepo };
@@ -133,20 +138,20 @@ describe('RegisterWorkOrderUseCase unlabelled park redispatch', () => {
     expect(result).toEqual({
       outcome: 'refused',
       reason: 'unlabelled-park-redispatch',
-      workOrderId: 'wo-new',
+      workOrderId: 'wo-unit-2',
       runId: RUN_ID,
     });
     expect(saved).toEqual([]);
-    expect((await heldWorkOrderRepo.findByWorkOrderId('wo-new')).outcome).not.toBe('found');
+    expect((await heldWorkOrderRepo.findByWorkOrderId('wo-unit-2')).outcome).not.toBe('found');
   });
 
   it('the refusal carries the work order id and the run id', async () => {
-    const { useCase } = setup(wired([run({ runId: NEWER_RUN_ID, workOrderId: 'wo-new' })], parkedEntries(null, NEWER_RUN_ID)));
+    const { useCase } = setup(wired([run({ runId: NEWER_RUN_ID })], parkedEntries(null, NEWER_RUN_ID)));
     const result = await useCase.registerWorkOrder(request());
     expect(result).toEqual({
       outcome: 'refused',
       reason: 'unlabelled-park-redispatch',
-      workOrderId: 'wo-new',
+      workOrderId: 'wo-unit-2',
       runId: NEWER_RUN_ID,
     });
     expect(Object.keys(result).sort()).toEqual(['outcome', 'reason', 'runId', 'workOrderId']);
@@ -156,7 +161,7 @@ describe('RegisterWorkOrderUseCase unlabelled park redispatch', () => {
     const { useCase, saved } = setup(wired([run()], parkedEntries('true-blocker')));
     const result = await useCase.registerWorkOrder(request());
     expect(result.outcome).toBe('registered');
-    expect(saved.map((record) => record.id)).toEqual(['wo-new']);
+    expect(saved.map((record) => record.id)).toEqual(['wo-unit-2']);
   });
 
   it('registers a work order when the unit has no parked run', async () => {
@@ -164,7 +169,7 @@ describe('RegisterWorkOrderUseCase unlabelled park redispatch', () => {
     expect((await notParked.useCase.registerWorkOrder(request())).outcome).toBe('registered');
     const noRun = setup(wired([], parkedEntries(null)));
     expect((await noRun.useCase.registerWorkOrder(request())).outcome).toBe('registered');
-    const otherUnit = setup(wired([run({ workOrderId: 'wo-other' })], parkedEntries(null)));
+    const otherUnit = setup(wired([run({ workOrderId: 'wo-other-1' })], parkedEntries(null)));
     expect((await otherUnit.useCase.registerWorkOrder(request())).outcome).toBe('registered');
   });
 
@@ -186,7 +191,7 @@ describe('RegisterWorkOrderUseCase unlabelled park redispatch', () => {
     expect(await olderLiveNewerParked.useCase.registerWorkOrder(request())).toEqual({
       outcome: 'refused',
       reason: 'unlabelled-park-redispatch',
-      workOrderId: 'wo-new',
+      workOrderId: 'wo-unit-2',
       runId: NEWER_RUN_ID,
     });
   });
@@ -198,6 +203,23 @@ describe('RegisterWorkOrderUseCase unlabelled park redispatch', () => {
     expect((await journalOnly.useCase.registerWorkOrder(request())).outcome).toBe('registered');
     const repoOnly = setup({ runRepo: { list: async () => [run()] } });
     expect((await repoOnly.useCase.registerWorkOrder(request())).outcome).toBe('registered');
+  });
+
+  it('refuses a new work order id for the unit of an earlier unlabelled parked run, and allows it when labelled', async () => {
+    const refused = setup(wired([run()], parkedEntries(null)));
+    expect(await refused.useCase.registerWorkOrder(request({ workOrderId: 'wo-unit-3' }))).toMatchObject({
+      outcome: 'refused',
+      reason: 'unlabelled-park-redispatch',
+      workOrderId: 'wo-unit-3',
+      runId: RUN_ID,
+    });
+    expect(refused.saved.map((record) => record.id)).toEqual([]);
+    const viaSupersede = setup(wired([run()], parkedEntries(null)));
+    expect(
+      await viaSupersede.useCase.registerWorkOrder(request({ workOrderId: 'wo-b-1', supersedesWorkOrderId: 'wo-unit-1' })),
+    ).toMatchObject({ outcome: 'refused', reason: 'unlabelled-park-redispatch' });
+    const labelled = setup(wired([run()], parkedEntries('true-blocker')));
+    expect((await labelled.useCase.registerWorkOrder(request({ workOrderId: 'wo-unit-3' }))).outcome).toBe('registered');
   });
 
   it('refuses when the label is unknown or the run journal is unreadable', async () => {
@@ -222,9 +244,9 @@ describe('RegisterWorkOrderUseCase unlabelled park redispatch', () => {
     }
   });
 
-  it('returns store-unavailable without invoking hostile getters or mutating Proxy get traps', async () => {
+  it('returns store-unavailable for a hostile getter or a throwing descriptor trap, and registers past a Proxy whose get trap is never read', async () => {
     let getterCalled = false;
-    const withGetter = Object.defineProperty({ workOrderId: 'wo-new', parked: null }, 'runId', {
+    const withGetter = Object.defineProperty({ workOrderId: 'wo-unit-1', parked: null }, 'runId', {
       enumerable: true,
       get() {
         getterCalled = true;

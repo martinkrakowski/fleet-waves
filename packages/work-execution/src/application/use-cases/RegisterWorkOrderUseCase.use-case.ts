@@ -742,7 +742,21 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       ownedPaths: normalizedOwnedPaths,
     };
 
-    const parkRefusal = await this.checkUnlabelledPark(request.workOrderId);
+    // A redispatch registers a NEW id for the same unit, so earlier runs are found through the
+    // unit prefix shared by sibling work orders and through the named superseded work order.
+    const earlierIds = new Set<string>();
+    const unit = parseUnitPrefixAndSuffix(request.workOrderId);
+    if (unit !== null) {
+      for (const order of existing) {
+        if (parseUnitPrefixAndSuffix(order.id)?.unitPrefix === unit.unitPrefix) {
+          earlierIds.add(order.id);
+        }
+      }
+    }
+    if (typeof request.supersedesWorkOrderId === 'string') {
+      earlierIds.add(request.supersedesWorkOrderId.trim());
+    }
+    const parkRefusal = await this.checkUnlabelledPark(request.workOrderId, earlierIds);
     if (parkRefusal !== null) {
       return parkRefusal;
     }
@@ -1372,12 +1386,15 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
   }
 
   /**
-   * Refuses when the work order's latest run (highest run id) is parked and its journal carries no
+   * Refuses when the latest run (highest run id) of an earlier work order of the same unit is parked and its journal carries no
    * known C8 park label; an unreadable journal counts as unlabelled. Needs both `runRepo` and
    * `runJournal`; absent either, registration is unchanged. Fails closed with `store-unavailable`
    * when `runRepo.list()` fails or returns malformed records. Nothing is written either way.
    */
-  private async checkUnlabelledPark(workOrderId: string): Promise<RegisterWorkOrderResult | null> {
+  private async checkUnlabelledPark(
+    workOrderId: string,
+    earlierIds: ReadonlySet<string>,
+  ): Promise<RegisterWorkOrderResult | null> {
     const deps = this.deps;
     if (deps?.runRepo === undefined || deps.runJournal === undefined) {
       return null;
@@ -1398,7 +1415,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       if (snap === null) {
         return STORE_UNAVAILABLE;
       }
-      if (snap.workOrderId === workOrderId) {
+      if (typeof snap.workOrderId === 'string' && earlierIds.has(snap.workOrderId)) {
         if (typeof snap.runId !== 'string') {
           return STORE_UNAVAILABLE;
         }
