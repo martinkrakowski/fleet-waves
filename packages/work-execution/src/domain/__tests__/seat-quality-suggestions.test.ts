@@ -73,10 +73,12 @@ describe('seat-quality suggestions', () => {
       ],
     });
     const nonCritical = envelope(units, [historyEntry('b', { noOpFixes: [{ seat: 'glm-seat', count: 2 }] })], ['a']);
-    expect(suggestSeatActions(nonCritical, types.isProxy)).toEqual({
+    const nonCriticalResult = suggestSeatActions(nonCritical, types.isProxy);
+    expect(nonCriticalResult).toEqual({
       ok: true,
       suggestions: [{ unitId: 'b', action: 'route-stronger-seat', reason: 'repeated-no-op-fixes', seat: 'glm-seat' }],
     });
+    expect(nonCriticalResult.ok && nonCriticalResult.suggestions[0]).not.toHaveProperty('hint');
   });
 
   it('gives both suggestions for a unit that qualifies for both, split first', () => {

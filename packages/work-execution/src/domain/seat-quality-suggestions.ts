@@ -198,18 +198,17 @@ export function suggestSeatActions(input: unknown, isProxy?: IsProxy): SeatSugge
     if (entry.parkCount >= PARK_LOOP_THRESHOLD) {
       suggestions.push(Object.freeze({ unitId: entry.unitId, action: 'split', reason: 'park-loop' }));
     }
-    const hint: 'sonnet-first' | undefined = onCriticalPath.has(entry.unitId) ? 'sonnet-first' : undefined;
+    const sonnetFirst = onCriticalPath.has(entry.unitId);
     for (const fix of entry.noOpFixes) {
       if (fix.count >= REPEATED_NO_OP_FIX_THRESHOLD) {
-        suggestions.push(
-          Object.freeze({
-            unitId: entry.unitId,
-            action: 'route-stronger-seat',
-            reason: 'repeated-no-op-fixes',
-            seat: fix.seat,
-            hint,
-          }),
-        );
+        const suggestion: SeatSuggestion = {
+          unitId: entry.unitId,
+          action: 'route-stronger-seat',
+          reason: 'repeated-no-op-fixes',
+          seat: fix.seat,
+          ...(sonnetFirst ? { hint: 'sonnet-first' as const } : {}),
+        };
+        suggestions.push(Object.freeze(suggestion));
       }
     }
   }
