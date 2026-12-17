@@ -172,6 +172,7 @@ const PREFIXES = ["packages/x"];
 
 /** The TS verdict's secret rule names for one fixture line. */
 function tsRules(text: string): string[] {
+  if (typeof text !== "string") throw TypeError("tsRules: refused");
   const changed: LaneDiffChangedPath = {
     path: "packages/x/src/fixture.txt",
     status: "untracked",
@@ -241,6 +242,23 @@ function runScript(files: Record<string, string>): Set<string> {
     if (match !== null) hits.add(`${match[1]}:${match[2]}`);
   }
   return hits;
+}
+
+/** Collect cross-pattern rule names from shell hits, returning a sorted array. */
+function shellRulesFor(hits: Set<string>, index: number): string[] {
+  if (!(hits instanceof Set)) throw TypeError("shellRulesFor: refused");
+  if (!Number.isInteger(index) || index < 0) throw TypeError("shellRulesFor: refused");
+  for (const member of hits) {
+    if (typeof member !== "string") throw TypeError("shellRulesFor: refused");
+  }
+  const result: string[] = [];
+  const prefix = `cross-${index}:`;
+  for (const member of hits) {
+    if (member.startsWith(prefix)) {
+      result.push(member.slice(prefix.length));
+    }
+  }
+  return result.sort();
 }
 
 describe("LANE_DIFF_SECRET_PATTERNS (script parity)", () => {
@@ -353,7 +371,10 @@ describe("documented example key exemption (both twins)", () => {
   it("TS: the documented example alone passes, real-shaped values still fail", () => {
     for (const line of fakeLines) expect(tsRules(line)).toEqual([]);
     for (const line of realShaped) expect(tsRules(line)).toEqual(["aws-access-key"]);
-    for (const c of crossPattern) expect(tsRules(c.line)).toContain(c.rule);
+    for (const c of crossPattern) {
+      expect(tsRules(c.line).sort()).toEqual([c.rule]);
+      expect(tsRules(c.line)).not.toContain("aws-access-key");
+    }
   });
 
   it("shell: the documented example alone passes, real-shaped values still fail", { timeout: 60_000 }, () => {
@@ -367,6 +388,72 @@ describe("documented example key exemption (both twins)", () => {
     const cross: Record<string, string> = {};
     crossPattern.forEach((c, i) => (cross[`cross-${i}`] = c.line));
     const crossHits = runScript(cross);
-    crossPattern.forEach((c, i) => expect(crossHits.has(`cross-${i}:${c.rule}`)).toBe(true));
+    crossPattern.forEach((c, i) => {
+      const shellRules = shellRulesFor(crossHits, i);
+      expect(shellRules).toEqual([c.rule]);
+      expect(shellRules).not.toContain("aws-access-key");
+    });
   });
+});
+
+it("malformed lane-diff input is refused and is never a clean rule set", () => {
+  // tsRules throws on non-string input
+  // @ts-expect-error - tested at runtime, tsRules refuses non-string input
+  expect(() => tsRules(null)).toThrow(TypeError("tsRules: refused"));
+  // @ts-expect-error - tested at runtime, tsRules refuses non-string input
+  expect(() => tsRules(undefined)).toThrow(TypeError("tsRules: refused"));
+  // @ts-expect-error - tested at runtime, tsRules refuses non-string input
+  expect(() => tsRules(42)).toThrow(TypeError("tsRules: refused"));
+  // @ts-expect-error - tested at runtime, tsRules refuses non-string input
+  expect(() => tsRules(true)).toThrow(TypeError("tsRules: refused"));
+  // @ts-expect-error - tested at runtime, tsRules refuses non-string input
+  expect(() => tsRules({})).toThrow(TypeError("tsRules: refused"));
+
+  // checkLaneDiff refuses lying length
+  const lyingLength = {
+    path: "packages/x/src/fixture.txt",
+    status: "added" as const,
+    addedLines: [{ line: 1, text: "test" }],
+  };
+  lyingLength.addedLines.length = 100_001;
+  const verdict = checkLaneDiff({
+    allowedPathPrefixes: PREFIXES,
+    secretPatterns: LANE_DIFF_SECRET_PATTERNS,
+    changedPaths: [lyingLength],
+  });
+  expect(verdict.ok).toBe(false);
+  expect(verdict.findings).toHaveLength(1);
+  expect(verdict.findings[0].rule).toBe("outside-allowed-paths");
+
+  // checkLaneDiff refuses too many keys (17 top-level keys, maxKeys is 16)
+  const tooManyKeys: Record<string, string> = {};
+  for (let i = 1; i <= 17; i += 1) {
+    tooManyKeys["key_" + i] = "value_" + i;
+  }
+  const verdict2 = checkLaneDiff({
+    allowedPathPrefixes: PREFIXES,
+    secretPatterns: LANE_DIFF_SECRET_PATTERNS,
+    changedPaths: [
+      {
+        path: "packages/x/src/fixture.txt",
+        status: "added",
+        ...tooManyKeys,
+        addedLines: [{ line: 1, text: "test" }],
+      },
+    ],
+  });
+  expect(verdict2.ok).toBe(false);
+  expect(verdict2.findings).toHaveLength(1);
+  expect(verdict2.findings[0].rule).toBe("outside-allowed-paths");
+
+  // checkLaneDiff refuses proxy (isProxy detector refuses before trap runs)
+  const verdict4 = checkLaneDiff({
+    allowedPathPrefixes: PREFIXES,
+    secretPatterns: LANE_DIFF_SECRET_PATTERNS,
+    changedPaths: [{ path: "packages/x/src/fixture.txt", status: "added", addedLines: [] }],
+    isProxy: () => true,
+  });
+  expect(verdict4.ok).toBe(false);
+  expect(verdict4.findings).toHaveLength(1);
+  expect(verdict4.findings[0].rule).toBe("outside-allowed-paths");
 });
