@@ -90,6 +90,45 @@ describe('CiFailureDetailsAdapter', () => {
     }
   });
 
+  it('parses mixed status contexts and check runs, reading only the failing quality run', async () => {
+    const calls: Call[] = [];
+    const adapter = adapterOver(
+      rollup([
+        { __typename: 'StatusContext', context: 'legacy/ci', state: 'SUCCESS' },
+        run('ci', 'SUCCESS'),
+        run('docs', 'SUCCESS', { databaseId: 7 }),
+        sonar({ title: 'Reliability pulse', summary: 'smell' }),
+      ]),
+      { exitCode: 0, stdout: '[]' },
+      calls,
+    );
+    expect(await adapter.readHeadCiFailureDetails({ headSha: HEAD })).toEqual({
+      headSha: HEAD,
+      failureClass: 'quality-only',
+      issues: [{ rule: SONAR, filePath: null, line: null, message: 'Reliability pulse' }],
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.join(' ')).toContain('/check-runs/2/annotations');
+  });
+
+  it('a failing status context beside a failing quality check is unknown, not other', async () => {
+    const details = await adapterOver(
+      rollup([{ __typename: 'StatusContext', context: 'legacy/ci', state: 'FAILURE' }, sonar()]),
+    ).readHeadCiFailureDetails({ headSha: HEAD });
+    expect(details).toEqual(unknown());
+  });
+
+  it('falls back to the check summary, then to the fixed message, when title and annotations are empty', async () => {
+    const bySummary = run('Quality gate', 'FAILURE', { databaseId: 3, title: '', summary: 'Quality gate failed on new code', checkSuite: { app: { slug: 'sonarcloud' } } });
+    const neither = run('Quality gate 2', 'FAILURE', { databaseId: 4, title: '', summary: '', checkSuite: { app: { slug: 'sonarqubecloud' } } });
+    const details = await adapterOver(rollup([bySummary, neither]), { exitCode: 0, stdout: '[]' }).readHeadCiFailureDetails({ headSha: HEAD });
+    expect(details.failureClass).toBe('quality-only');
+    expect(details.issues).toEqual([
+      { rule: 'Quality gate', filePath: null, line: null, message: 'Quality gate failed on new code' },
+      { rule: 'Quality gate 2', filePath: null, line: null, message: 'the check failed' },
+    ]);
+  });
+
   it('a GraphQL response with errors, even with partial data, gives unknown', async () => {
     const ok = JSON.parse(rollup([sonar()]).stdout) as Record<string, unknown>;
     const partial = { exitCode: 0, stdout: JSON.stringify({ ...ok, errors: [{ message: 'partial' }] }) };
