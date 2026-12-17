@@ -57,10 +57,68 @@ describe('RunConductorPassUseCase driver lease release (CB51)', () => {
     expect(taken).toMatchObject({ outcome: 'ok' });
   });
 
-  it('releases the lease after a successful pass', async () => {
+  it('keeps the lease held after a successful pass, so a second driver is refused between passes', async () => {
     const { driverLease, useCase } = build({});
     expect(await useCase.runPass({ holderId: HOLDER, nowIso: NOW })).toMatchObject({ outcome: 'completed' });
-    expect(await driverLease.read()).toMatchObject({ holderId: HOLDER, fence: 1, leaseUntilIso: NOW });
+    expect(await driverLease.read()).toMatchObject({ holderId: HOLDER, fence: 1, leaseUntilIso: '2026-10-27T10:05:00.000Z' });
+    const SOON = '2026-10-27T10:02:00.000Z';
+    const other = build({ driverLease, now: () => SOON });
+    expect(await other.useCase.runPass({ holderId: HOLDER_2, nowIso: SOON })).toEqual({ outcome: 'refused', reason: 'driver-lease-held' });
+    expect(await driverLease.read()).toMatchObject({ holderId: HOLDER, fence: 1 });
+  });
+
+  it('keeps the lease held after a refused pass of another holder', async () => {
+    const { driverLease, useCase } = build({});
+    await useCase.runPass({ holderId: HOLDER, nowIso: NOW });
+    const SOON = '2026-10-27T10:02:00.000Z';
+    const other = build({ driverLease, now: () => SOON });
+    await other.useCase.runPass({ holderId: HOLDER_2, nowIso: SOON });
+    expect(await driverLease.read()).toMatchObject({ holderId: HOLDER });
+  });
+
+  it('reports a refused release (not only a thrown one) without masking the original error', async () => {
+    const real = new ConductorDriverLeaseAdapter();
+    const wrapped: ConductorDriverLeasePort = {
+      read: () => real.read(),
+      acquire: (request) => real.acquire(request),
+      renew: (request) => real.renew(request),
+      release: async () => ({ outcome: 'refused', reason: 'lease-moved' }),
+      check: (request) => real.check(request),
+      verifyFence: (token, nowIso) => real.verifyFence(token, nowIso),
+    };
+    const original = lockTimeout();
+    const reported = vi.fn();
+    const { useCase } = build({ driverLease: wrapped, list: async () => { throw original; }, onDriverLeaseReleaseFailure: reported });
+    await expect(useCase.runPass({ holderId: HOLDER, nowIso: NOW })).rejects.toBe(original);
+    expect(reported).toHaveBeenCalledTimes(1);
+    expect((reported.mock.calls[0]![0] as Error).message).toContain('lease-moved');
+  });
+
+  it('releases only after a bounded step that outran its deadline has settled', async () => {
+    const events: string[] = [];
+    const real = new ConductorDriverLeaseAdapter();
+    const wrapped: ConductorDriverLeasePort = {
+      read: () => real.read(),
+      acquire: (request) => real.acquire(request),
+      renew: (request) => real.renew(request),
+      release: async (request) => { events.push('release'); return real.release(request); },
+      check: (request) => real.check(request),
+      verifyFence: (token, nowIso) => real.verifyFence(token, nowIso),
+    };
+    const original = lockTimeout();
+    let calls = 0;
+    const { useCase } = build({
+      driverLease: wrapped,
+      // First list (start of pass) works; the straggler is started by a prior pass; here the pass
+      // starts a step that outlives its 5 ms deadline and then the pass throws.
+      list: async () => { throw original; },
+    });
+    // Seed a straggler directly: a step that outran its deadline and settles later.
+    const internal = useCase as unknown as { trackStep: (p: Promise<unknown>) => Promise<unknown> };
+    internal.trackStep(new Promise((resolve) => setTimeout(() => { events.push('step-settled'); calls += 1; resolve(undefined); }, 30)));
+    await expect(useCase.runPass({ holderId: HOLDER, nowIso: NOW })).rejects.toBe(original);
+    expect(calls).toBe(1);
+    expect(events).toEqual(['step-settled', 'release']);
   });
 
   it('does not free a lease another holder took over (fenced release)', async () => {
@@ -110,5 +168,23 @@ describe('RunConductorPassUseCase driver lease release (CB51)', () => {
     await failing.driverLease.acquire({ holderId: HOLDER, observedFence: 0, leaseUntilIso: LATER, nowIso: NOW });
     await expect(failing.useCase.releaseLeases({ holderId: HOLDER, nowIso: NOW })).rejects.toBeInstanceOf(FileLockTimeoutError);
     expect(await failing.driverLease.read()).toMatchObject({ holderId: HOLDER, leaseUntilIso: NOW });
+  });
+
+  it('shutdown release keeps the original error when the driver lease read also throws, and reports the second', async () => {
+    const original = lockTimeout();
+    const readError = new Error('read failed');
+    const real = new ConductorDriverLeaseAdapter();
+    const wrapped: ConductorDriverLeasePort = {
+      read: async () => { throw readError; },
+      acquire: (request) => real.acquire(request),
+      renew: (request) => real.renew(request),
+      release: (request) => real.release(request),
+      check: (request) => real.check(request),
+      verifyFence: (token, nowIso) => real.verifyFence(token, nowIso),
+    };
+    const reported = vi.fn();
+    const { useCase } = build({ driverLease: wrapped, list: async () => { throw original; }, onDriverLeaseReleaseFailure: reported });
+    await expect(useCase.releaseLeases({ holderId: HOLDER, nowIso: NOW })).rejects.toBe(original);
+    expect(reported).toHaveBeenCalledExactlyOnceWith(readError);
   });
 });

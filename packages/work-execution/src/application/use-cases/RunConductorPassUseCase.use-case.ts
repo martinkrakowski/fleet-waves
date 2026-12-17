@@ -141,8 +141,9 @@ export interface RunConductorPassDependencies {
   /** HLD1b3: how long a pass waits for the held release; default 30000, invalid values fall back. */
   readonly releaseHeldDeadlineMs?: number;
   /**
-   * CB51: told when the end-of-pass driver lease release throws. The release failure never
-   * replaces the pass's own outcome or error; this callback is how it is reported. A throw
+   * CB51: told when the driver lease release after a failed pass is refused, throws or is
+   * skipped. The release failure never replaces the pass's own error; this callback is how
+   * it is reported. A throw
    * from the callback is swallowed. Absent: the failure is dropped.
    */
   readonly onDriverLeaseReleaseFailure?: (error: unknown) => void;
@@ -394,21 +395,25 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     });
     try {
       return await this.runPassHolding(request, driverKeeper);
-    } finally {
-      // CB51: every exit path (completion, refusal, a thrown error such as a store lock
-      // timeout) frees the driver lease this pass took, so a failed pass never leaves it
-      // live until its window lapses.
-      await this.releaseDriverLeaseOfPass(request, driverKeeper);
+    } catch (error) {
+      // CB51: a pass that throws (a store lock timeout, an aborted step) frees the driver lease
+      // it took, so it does not stay live until its window lapses. A pass that returns, completed
+      // or refused, keeps the lease held across the pause before the next pass, so a second
+      // driver cannot step in between passes. The original error is always the one rethrown.
+      await this.releaseDriverLeaseAfterFailure(request, driverKeeper);
+      throw error;
     }
   }
 
   /**
-   * CB51: release the driver lease under the fence this pass's keeper held. The port refuses a
-   * stale fence or another holder, so a lease another driver took over is never freed. A
-   * refusal or a throw is reported through `onDriverLeaseReleaseFailure` and never thrown, so
-   * it cannot replace the pass's own result or error.
+   * CB51: release the driver lease under the fence this pass's keeper held, once the pass's
+   * deadline-bounded steps that outran their deadline have settled (they may write, so they
+   * must not run unfenced). If they are still running after the wait, the lease is left to
+   * lapse and that is reported. The port refuses a stale fence or another holder, so a lease
+   * another driver took over is never freed. A refusal or a throw is reported through
+   * `onDriverLeaseReleaseFailure` and never thrown over the pass's error.
    */
-  private async releaseDriverLeaseOfPass(
+  private async releaseDriverLeaseAfterFailure(
     request: RunConductorPassRequest,
     driverKeeper: ConductorDriverLeaseKeeper,
   ): Promise<void> {
@@ -417,12 +422,55 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       return;
     }
     try {
-      await this.deps.driverLease.release({ holderId: request.holderId, fence, nowIso: this.nowIso() });
+      if (!(await this.settleOutrunSteps())) {
+        this.reportDriverLeaseReleaseFailure(new Error('driver lease not released: a bounded step is still running'));
+        return;
+      }
+      const result = await this.deps.driverLease.release({ holderId: request.holderId, fence, nowIso: this.nowIso() });
+      if (result.outcome === 'refused') {
+        this.reportDriverLeaseReleaseFailure(new Error(`driver lease release refused: ${result.reason}`));
+      }
     } catch (error) {
-      try {
-        this.deps.onDriverLeaseReleaseFailure?.(error);
-      } catch {
-        // Swallowed on purpose: reporting must not mask the pass's outcome.
+      this.reportDriverLeaseReleaseFailure(error);
+    }
+  }
+
+  private reportDriverLeaseReleaseFailure(error: unknown): void {
+    try {
+      this.deps.onDriverLeaseReleaseFailure?.(error);
+    } catch {
+      // Swallowed on purpose: reporting must not mask the pass's error.
+    }
+  }
+
+  /** Bounded steps that outran their deadline and are still running; each removes itself on settling. */
+  private readonly outrunSteps = new Set<Promise<unknown>>();
+
+  /** Track a bounded step so the error path can wait for it; returns the same promise. */
+  private trackStep<T>(step: Promise<T>): Promise<T> {
+    const tracked = step.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.outrunSteps.add(tracked);
+    void tracked.then(() => this.outrunSteps.delete(tracked));
+    return step;
+  }
+
+  /** True when every tracked step has settled within the bound (30 s), false when one is still running. */
+  private async settleOutrunSteps(): Promise<boolean> {
+    if (this.outrunSteps.size === 0) {
+      return true;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeout = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), 30_000);
+      });
+      return await Promise.race([Promise.allSettled([...this.outrunSteps]).then(() => true), timeout]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
       }
     }
   }
@@ -779,7 +827,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       const deadline = new Promise<void>((resolve) => {
         timer = setTimeout(resolve, this.deps.orphanReconcileDeadlineMs ?? 30_000);
       });
-      await Promise.race([port.reconcileOrphanPullRequests().then(() => undefined), deadline]);
+      await Promise.race([this.trackStep(port.reconcileOrphanPullRequests()).then(() => undefined), deadline]);
     } catch {
       // Swallowed on purpose: orphan reconciliation is advisory and the next due pass repeats it.
     } finally {
@@ -814,7 +862,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       const deadline = new Promise<void>((resolve) => {
         timer = setTimeout(resolve, deadlineMs);
       });
-      await Promise.race([Promise.resolve(release(nowIso)).then(() => undefined), deadline]);
+      await Promise.race([this.trackStep(Promise.resolve(release(nowIso))).then(() => undefined), deadline]);
     } catch {
       // Swallowed on purpose: the release is advisory and the next pass repeats it.
     } finally {
@@ -841,7 +889,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         timer = setTimeout(resolve, this.deps.orphanReservationsDeadlineMs ?? 30_000);
       });
       await Promise.race([
-        port.reapOrphanReservations({ dryRun: false, nowIso, releaseUnstartedNoAttempt: true }).then(() => undefined),
+        this.trackStep(port.reapOrphanReservations({ dryRun: false, nowIso, releaseUnstartedNoAttempt: true })).then(() => undefined),
         deadline,
       ]);
     } catch {
@@ -910,6 +958,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
 
   async releaseLeases(request: RunConductorPassRequest): Promise<{ readonly released: number }> {
     let released = 0;
+    let primary: { readonly error: unknown } | null = null;
     try {
       const runs = await this.deps.runRepo.list();
       const heldRuns = runs.filter(
@@ -927,8 +976,12 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         }),
       );
       released = releasedCounts.reduce<number>((sum, count) => sum + count, 0);
-    } finally {
-      // CB51: the driver lease is released even when the run listing or a run release throws.
+    } catch (error) {
+      primary = { error };
+    }
+    // CB51: the driver lease is released even when the run listing or a run release threw. A
+    // failure here never replaces that original error: it is reported and the original kept.
+    try {
       const driverLease = await this.deps.driverLease.read();
       if (driverLease !== null && driverLease.holderId === request.holderId) {
         const result = await this.deps.driverLease.release({
@@ -938,8 +991,18 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         });
         if (result.outcome === 'ok') {
           released += 1;
+        } else if (primary !== null) {
+          this.reportDriverLeaseReleaseFailure(new Error(`driver lease release refused: ${result.reason}`));
         }
       }
+    } catch (error) {
+      if (primary === null) {
+        throw error;
+      }
+      this.reportDriverLeaseReleaseFailure(error);
+    }
+    if (primary !== null) {
+      throw primary.error;
     }
     return { released };
   }
