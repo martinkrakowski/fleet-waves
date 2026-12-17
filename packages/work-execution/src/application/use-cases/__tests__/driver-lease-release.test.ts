@@ -7,6 +7,7 @@ import { FileLockTimeoutError } from '../../../infrastructure/adapters/file-stor
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import type { ConductorDriverLeasePort } from '../../ports/out/ConductorDriverLeasePort.out-port.js';
+import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import { RunConductorPassUseCase } from '../RunConductorPassUseCase.use-case.js';
 
 const NOW = '2026-10-27T10:00:00.000Z';
@@ -186,5 +187,50 @@ describe('RunConductorPassUseCase driver lease release (CB51)', () => {
     const { useCase } = build({ driverLease: wrapped, list: async () => { throw original; }, onDriverLeaseReleaseFailure: reported });
     await expect(useCase.releaseLeases({ holderId: HOLDER, nowIso: NOW })).rejects.toBe(original);
     expect(reported).toHaveBeenCalledExactlyOnceWith(readError);
+  });
+
+  it('a refused pass awaits a preflight that outran its deadline before any lease is released', async () => {
+    const events: string[] = [];
+    const real = new ConductorDriverLeaseAdapter();
+    const repo = new LaneRunRepositoryAdapter();
+    const created = LaneRun.create({
+      version: 1, runId: 'run-01JB0000000000000000000000', workOrderId: 'wo-example-1', tier: 2,
+      seatPlanRef: 'a'.repeat(64), cursors: { 'first-pass': 0, fix: null, review: null }, round: 0,
+      attemptIds: ['attempt-example-1'], prNumber: null, parked: null, parkCount: 0, lease: null, revision: 1,
+      runPolicyRevision: 'policy-example-1', schemaVersion: 1,
+    });
+    if (!created.success) {
+      throw new Error('fixture must be a valid LaneRun record');
+    }
+    await repo.create(created.value.toRecord());
+    const useCase = new RunConductorPassUseCase({
+      isProxy: () => false,
+      driverLease: real,
+      runRepo: {
+        list: () => repo.list(),
+        acquireLease: (runId, request) => repo.acquireLease(runId, request),
+        renewLease: (runId, request) => repo.renewLease(runId, request),
+        releaseLease: async (runId, request) => { events.push('release'); return repo.releaseLease(runId, request); },
+      },
+      runJournal: new LaneRunJournalAdapter({ verifyFence: async () => null }),
+      halt: new ConductorHaltAdapter(),
+      resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
+      // The step outlives its 5 ms deadline; meanwhile another driver takes the lease, so the
+      // pass is refused at its first step.
+      advance: { advanceLaneRun: async () => ({ outcome: 'waiting', reason: 'admission' }) },
+      now: () => NOW,
+      releaseHeldDeadlineMs: 5,
+      preflightRunnerPairs: async () => {
+        const current = await real.read();
+        await real.acquire({ holderId: HOLDER_2, observedFence: current?.fence ?? 0, leaseUntilIso: '2026-10-27T10:11:00.000Z', nowIso: LATER });
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        events.push('step-settled');
+      },
+    });
+    const result = await useCase.runPass({ holderId: HOLDER, nowIso: NOW });
+    expect(result).toEqual({ outcome: 'refused', reason: 'driver-lease-held' });
+    expect(events).toEqual(['step-settled']);
+    await useCase.releaseLeases({ holderId: HOLDER, nowIso: NOW });
+    expect(events).toEqual(['step-settled', 'release']);
   });
 });

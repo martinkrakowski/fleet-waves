@@ -394,7 +394,15 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       now: () => this.nowIso(),
     });
     try {
-      return await this.runPassHolding(request, driverKeeper);
+      const result = await this.runPassHolding(request, driverKeeper);
+      if (result.outcome === 'refused') {
+        // A refusal after a step was started (a worker stopped, a lease was lost) returns
+        // without throwing; bounded steps that outran their deadline are awaited before the
+        // pass returns, so no caller releases a lease while one still runs. The wait is
+        // bounded; `releaseLeases` checks again and releases nothing while a step is live.
+        await this.settleOutrunSteps();
+      }
+      return result;
     } catch (error) {
       // CB51: a pass that throws (a store lock timeout, an aborted step) frees the driver lease
       // it took, so it does not stay live until its window lapses. A pass that returns, completed
@@ -957,6 +965,13 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
   }
 
   async releaseLeases(request: RunConductorPassRequest): Promise<{ readonly released: number }> {
+    // CB51: the one place every shutdown release passes through. No lease is released while a
+    // deadline-bounded step that outran its deadline is still running: it could write unfenced.
+    // The leases then lapse on their own and the failure is reported.
+    if (!(await this.settleOutrunSteps())) {
+      this.reportDriverLeaseReleaseFailure(new Error('leases not released: a bounded step is still running'));
+      return { released: 0 };
+    }
     let released = 0;
     let primary: { readonly error: unknown } | null = null;
     try {
