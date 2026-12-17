@@ -161,6 +161,9 @@ function readInput(record: Readonly<Record<string, unknown>>): ReviewerHealthInp
   if (!Array.isArray(seatChain) || !seatChain.every(isSeatName)) {
     return null;
   }
+  if (new Set(seatChain as readonly string[]).size !== seatChain.length) {
+    return null;
+  }
   if (!Array.isArray(seatReceipts)) {
     return null;
   }

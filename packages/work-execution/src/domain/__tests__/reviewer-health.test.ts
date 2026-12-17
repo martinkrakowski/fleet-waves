@@ -374,6 +374,26 @@ describe('evaluateReviewerHealth', () => {
     }
   });
 
+  it('refuses a seat chain that repeats a seat id instead of counting one reviewer as two', () => {
+    const malformed = refusal('malformed-record');
+    const duplicated = healthy({
+      seatChain: ['seat-a', 'seat-a'],
+      seatReceipts: [{ seatId: 'seat-a', receipts: 1 }],
+    });
+    expect(evaluateReviewerHealth(duplicated, isProxy)).toEqual(malformed);
+    expect(
+      evaluateReviewerHealth(
+        healthy({ seatChain: ['seat-a', 'seat-b', 'seat-a'], seatReceipts: [{ seatId: 'seat-b', receipts: 1 }] }),
+        isProxy,
+      ),
+    ).toEqual(malformed);
+    const distinct = evaluateReviewerHealth(
+      healthy({ seatChain: ['seat-a', 'seat-b'], seatReceipts: [{ seatId: 'seat-b', receipts: 1 }] }),
+      isProxy,
+    );
+    expect(distinct).toMatchObject({ ok: true, verdict: 'ok', reasons: [] });
+  });
+
   it('refuses too deeply nested input without throwing', () => {
     let deep: unknown = 1;
     for (let i = 0; i < 8; i += 1) {
