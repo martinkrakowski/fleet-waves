@@ -50,6 +50,7 @@ import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import { inGatePollSource } from './PassPhaseRecorder.adapter.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
+import { artifactMemoHostKey, type PassScopedArtifactMemo } from './PassScopedArtifactMemo.helper.js';
 import { resolveWorktreeTarget, worktreeRootRefusal } from './WorkspaceAdapter.adapter.js';
 import {
   WORKTREE_ROUND_TAGS,
@@ -77,6 +78,13 @@ export interface AttemptArtifactAdapterOptions {
   readonly executorForRecordedHost?: (
     recorded: AttemptRunnerRecord | null | undefined,
   ) => ExecutorForRecordedHostResult;
+  /**
+   * Optional pass-scoped memo of the two frozen-brief reads (`readBriefFile`,
+   * `readBriefManifest`). A hit replaces one `cat` with the stdout of an
+   * earlier successful read in the same pass; the caller still compares the
+   * bytes. Omitted, every read cats.
+   */
+  readonly passScopedMemo?: PassScopedArtifactMemo;
 }
 
 /**
@@ -106,6 +114,9 @@ const CAT_TIMEOUT_MS = 60 * 1000;
 /** Wall-clock budget for one hash/size command (`wc`, `sha256sum`). */
 const HASH_TIMEOUT_MS = 120 * 1000;
 
+/** Most distinct brief reads in flight at once that share a promise. */
+const BRIEF_READ_IN_FLIGHT_MAX = 64;
+
 /** A valid SHA-256 hex digest: 64 lowercase hexadecimal characters. */
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
@@ -132,7 +143,22 @@ export function sha256HexDigest(content: string): string {
   return createHash('sha256').update(content, 'utf8').digest('hex');
 }
 
+function briefFlightKey(key: { readonly host: string; readonly worktreePath: string; readonly relativePath: string }): string {
+  return `${key.host}\0${key.worktreePath}\0${key.relativePath}`;
+}
+
+/** The memo's change counter; a memo without one never reports a change. */
+function memoGeneration(memo: PassScopedArtifactMemo): number | undefined {
+  try {
+    return memo.generation;
+  } catch {
+    return undefined;
+  }
+}
+
 export class AttemptArtifactAdapter implements AttemptArtifactPort {
+  private readonly briefReadsInFlight = new Map<string, Promise<string | null>>();
+
   constructor(private readonly options?: AttemptArtifactAdapterOptions) {}
 
   /**
@@ -215,29 +241,73 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
         reason: `Unable to create lane directory: ${mkdir.error ?? mkdir.stderr.trim()}`,
       };
     }
-    // `tee` overwrites the target with exactly the bytes on stdin, so the
-    // frozen brief stays byte-identical without any shell redirection.
-    const proseWrite = await executor.run(['tee', prosePath], {
-      input: request.proseMarkdown,
-      timeoutMs: TEE_TIMEOUT_MS,
-    });
-    if (proseWrite.exitCode !== 0) {
-      return {
-        outcome: 'refused',
-        reason: `Unable to place brief prose: ${proseWrite.error ?? proseWrite.stderr.trim()}`,
-      };
+    // Any brief bytes a pass memo holds are about to be replaced; drop them
+    // before the first write and again once the writes are over, so a read
+    // that raced a write cannot leave the old bytes behind.
+    this.dropMemoizedBrief(briefTargets, request.worktreePath, request.recordedHost);
+    try {
+      // `tee` overwrites the target with exactly the bytes on stdin, so the
+      // frozen brief stays byte-identical without any shell redirection.
+      const proseWrite = await executor.run(['tee', prosePath], {
+        input: request.proseMarkdown,
+        timeoutMs: TEE_TIMEOUT_MS,
+      });
+      if (proseWrite.exitCode !== 0) {
+        return {
+          outcome: 'refused',
+          reason: `Unable to place brief prose: ${proseWrite.error ?? proseWrite.stderr.trim()}`,
+        };
+      }
+      const manifestWrite = await executor.run(['tee', manifestPath], {
+        input: request.manifestJson,
+        timeoutMs: TEE_TIMEOUT_MS,
+      });
+      if (manifestWrite.exitCode !== 0) {
+        return {
+          outcome: 'refused',
+          reason: `Unable to place brief manifest: ${manifestWrite.error ?? manifestWrite.stderr.trim()}`,
+        };
+      }
+      return { outcome: 'placed', prosePath, manifestPath };
+    } finally {
+      this.dropMemoizedBrief(briefTargets, request.worktreePath, request.recordedHost);
     }
-    const manifestWrite = await executor.run(['tee', manifestPath], {
-      input: request.manifestJson,
-      timeoutMs: TEE_TIMEOUT_MS,
-    });
-    if (manifestWrite.exitCode !== 0) {
-      return {
-        outcome: 'refused',
-        reason: `Unable to place brief manifest: ${manifestWrite.error ?? manifestWrite.stderr.trim()}`,
-      };
+  }
+
+  /** The pass-memo key of one worktree-relative file, or null when the memo is off or the host is not plain data. */
+  private briefMemoKey(
+    worktreePath: string,
+    relativePath: string,
+    recordedHost: AttemptRunnerRecord | null | undefined,
+  ): { readonly host: string; readonly worktreePath: string; readonly relativePath: string } | null {
+    if (this.options?.passScopedMemo === undefined) return null;
+    const host = artifactMemoHostKey(recordedHost);
+    if (host.outcome !== 'ok') return null;
+    return {
+      host: host.host,
+      worktreePath: path.posix.normalize(worktreePath).replace(/\/+$/, ''),
+      relativePath: path.posix.normalize(relativePath),
+    };
+  }
+
+  /** Forget the memoized bytes (and any shared in-flight read) of the given worktree-relative files. */
+  private dropMemoizedBrief(
+    relativePaths: readonly string[],
+    worktreePath: string,
+    recordedHost: AttemptRunnerRecord | null | undefined,
+  ): void {
+    const memo = this.options?.passScopedMemo;
+    if (memo === undefined) return;
+    for (const relativePath of relativePaths) {
+      const memoKey = this.briefMemoKey(worktreePath, relativePath, recordedHost);
+      if (memoKey === null) continue;
+      this.briefReadsInFlight.delete(briefFlightKey(memoKey));
+      try {
+        memo.invalidate(memoKey);
+      } catch {
+        // A memo that throws never changes what placement reports.
+      }
     }
-    return { outcome: 'placed', prosePath, manifestPath };
   }
 
   async collectCompletedAttemptArtifacts(
@@ -1159,7 +1229,9 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
       worktreePath,
       manifestPath ?? '.lane/brief-manifest.json',
     );
-    return inGatePollSource('brief-manifest-reread', () => this.readContainedFile(worktreePath, targetPath, recordedHost));
+    return inGatePollSource('brief-manifest-reread', () =>
+      this.readBriefThroughMemo(worktreePath, manifestPath ?? '.lane/brief-manifest.json', targetPath, recordedHost),
+    );
   }
 
   async readBriefFile(
@@ -1172,7 +1244,64 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     // path is refused before any `cat` runs. Both brief re-reads belong to
     // the `brief-manifest-reread` source.
     const targetPath = resolveWorktreeTarget(worktreePath, relativePath);
-    return inGatePollSource('brief-manifest-reread', () => this.readContainedFile(worktreePath, targetPath, recordedHost));
+    return inGatePollSource('brief-manifest-reread', () =>
+      this.readBriefThroughMemo(worktreePath, relativePath, targetPath, recordedHost),
+    );
+  }
+
+  /**
+   * One brief read, through the pass memo when one is configured. The caller
+   * has already resolved `targetPath`, so a refused path never reaches here.
+   * Only a successful string read is stored; a null, a throw, a non-string or
+   * an oversized read is returned or rethrown as it is and never stored.
+   */
+  private async readBriefThroughMemo(
+    worktreePath: string,
+    callerPath: string,
+    targetPath: string,
+    recordedHost: AttemptRunnerRecord | null | undefined,
+  ): Promise<string | null> {
+    const memo = this.options?.passScopedMemo;
+    const trimmedRoot = worktreePath.replace(/\/+$/, '');
+    const relativePath =
+      callerPath.startsWith('/') && callerPath.startsWith(`${trimmedRoot}/`)
+        ? callerPath.slice(trimmedRoot.length + 1)
+        : callerPath;
+    const memoKey = memo === undefined ? null : this.briefMemoKey(worktreePath, relativePath, recordedHost);
+    if (memo === undefined || memoKey === null) {
+      return this.readContainedFile(worktreePath, targetPath, recordedHost);
+    }
+    let looked: ReturnType<PassScopedArtifactMemo['lookup']>;
+    try {
+      looked = memo.lookup(memoKey);
+    } catch {
+      return this.readContainedFile(worktreePath, targetPath, recordedHost);
+    }
+    if (looked.outcome === 'hit' && typeof looked.text === 'string') return looked.text;
+    if (looked.outcome !== 'miss') {
+      return this.readContainedFile(worktreePath, targetPath, recordedHost);
+    }
+    const readAndStore = async (): Promise<string | null> => {
+      const generation = memoGeneration(memo);
+      const text = await this.readContainedFile(worktreePath, targetPath, recordedHost);
+      if (typeof text === 'string' && memoGeneration(memo) === generation) {
+        try {
+          memo.store(memoKey, text);
+        } catch {
+          // A memo that throws never changes what the read returns.
+        }
+      }
+      return text;
+    };
+    const flightKey = briefFlightKey(memoKey);
+    const running = this.briefReadsInFlight.get(flightKey);
+    if (running !== undefined) return running;
+    if (this.briefReadsInFlight.size >= BRIEF_READ_IN_FLIGHT_MAX) return readAndStore();
+    const started = readAndStore().finally(() => {
+      if (this.briefReadsInFlight.get(flightKey) === started) this.briefReadsInFlight.delete(flightKey);
+    });
+    this.briefReadsInFlight.set(flightKey, started);
+    return started;
   }
 
   /**
