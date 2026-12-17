@@ -88,6 +88,7 @@ export * from "./orphan-pull-requests.js";
 export * from "./orphan-reservations.js";
 export * from "./owner-entries.js";
 export * from "./owner-todo.js";
+export * from "./park-age-policy.js";
 export * from "./park-auto-escalation.js";
 export * from "./park-class.js";
 export * from "./park-escalation.js";
