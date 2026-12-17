@@ -86,19 +86,20 @@ interface ContextFact {
 
 type ContextRead = { readonly ok: true; readonly contexts: readonly ContextFact[] } | { readonly ok: false };
 
-function contextsOf(stdout: string): ContextRead {
+/** The validated `statusCheckRollup.contexts.nodes` of one untruncated, error-free response, or null. */
+function extractRollupContextNodes(stdout: string): readonly unknown[] | null {
   if (stdout.length > MAX_STDOUT_BYTES) {
-    return { ok: false };
+    return null;
   }
   let root: unknown;
   try {
     root = JSON.parse(stdout);
   } catch {
-    return { ok: false };
+    return null;
   }
   // A response carrying `errors`, even with partial data, is not a read.
   if (isRecord(root) && 'errors' in root) {
-    return { ok: false };
+    return null;
   }
   const data = isRecord(root) ? root.data : undefined;
   const repository = isRecord(data) ? data.repository : undefined;
@@ -106,45 +107,70 @@ function contextsOf(stdout: string): ContextRead {
   const rollup = isRecord(object) ? object.statusCheckRollup : undefined;
   const contexts = isRecord(rollup) ? rollup.contexts : undefined;
   if (!isRecord(contexts) || !Array.isArray(contexts.nodes)) {
-    return { ok: false };
+    return null;
   }
   const pageInfo = contexts.pageInfo;
   if (!isRecord(pageInfo) || pageInfo.hasNextPage !== false || contexts.nodes.length >= PAGE_SIZE) {
+    return null;
+  }
+  return contexts.nodes as unknown[];
+}
+
+function parseStatusContext(raw: Record<string, unknown>): ContextFact | null {
+  if (typeof raw.context !== 'string' || typeof raw.state !== 'string') {
+    return null;
+  }
+  const ok = raw.state === 'SUCCESS';
+  return { kind: 'status', id: null, name: raw.context, appSlug: '', complete: ok, passing: ok, failed: false, title: '', summary: '' };
+}
+
+function parseCheckRun(raw: Record<string, unknown>): ContextFact | null {
+  if (typeof raw.name !== 'string' || typeof raw.status !== 'string') {
+    return null;
+  }
+  const complete = raw.status === 'COMPLETED';
+  const conclusion = typeof raw.conclusion === 'string' ? raw.conclusion : '';
+  const suite = isRecord(raw.checkSuite) ? raw.checkSuite : {};
+  const app = isRecord(suite.app) ? suite.app : {};
+  return {
+    kind: 'check-run',
+    id: typeof raw.databaseId === 'number' && Number.isSafeInteger(raw.databaseId) ? raw.databaseId : null,
+    name: raw.name,
+    appSlug: typeof app.slug === 'string' ? app.slug : '',
+    complete,
+    passing: complete && PASSING_CONCLUSIONS.has(conclusion),
+    failed: complete && conclusion === 'FAILURE',
+    title: cleanText(raw.title, MAX_TEXT_CHARS),
+    summary: cleanText(raw.summary, MAX_TEXT_CHARS),
+  };
+}
+
+/** One rollup node as a `ContextFact`, or null when it is not a readable status context or check run. */
+function parseContextNode(raw: unknown): ContextFact | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  if (raw.__typename === 'StatusContext') {
+    return parseStatusContext(raw);
+  }
+  if (raw.__typename === 'CheckRun') {
+    return parseCheckRun(raw);
+  }
+  return null;
+}
+
+function contextsOf(stdout: string): ContextRead {
+  const nodes = extractRollupContextNodes(stdout);
+  if (nodes === null) {
     return { ok: false };
   }
   const facts: ContextFact[] = [];
-  for (const raw of contexts.nodes as unknown[]) {
-    if (!isRecord(raw)) {
+  for (const raw of nodes) {
+    const fact = parseContextNode(raw);
+    if (fact === null) {
       return { ok: false };
     }
-    if (raw.__typename === 'StatusContext') {
-      if (typeof raw.context !== 'string' || typeof raw.state !== 'string') {
-        return { ok: false };
-      }
-      const ok = raw.state === 'SUCCESS';
-      facts.push({ kind: 'status', id: null, name: raw.context, appSlug: '', complete: ok, passing: ok, failed: false, title: '', summary: '' });
-    } else if (raw.__typename === 'CheckRun') {
-      if (typeof raw.name !== 'string' || typeof raw.status !== 'string') {
-        return { ok: false };
-      }
-      const complete = raw.status === 'COMPLETED';
-      const conclusion = typeof raw.conclusion === 'string' ? raw.conclusion : '';
-      const suite = isRecord(raw.checkSuite) ? raw.checkSuite : {};
-      const app = isRecord(suite.app) ? suite.app : {};
-      facts.push({
-        kind: 'check-run',
-        id: typeof raw.databaseId === 'number' && Number.isSafeInteger(raw.databaseId) ? raw.databaseId : null,
-        name: raw.name,
-        appSlug: typeof app.slug === 'string' ? app.slug : '',
-        complete,
-        passing: complete && PASSING_CONCLUSIONS.has(conclusion),
-        failed: complete && conclusion === 'FAILURE',
-        title: cleanText(raw.title, MAX_TEXT_CHARS),
-        summary: cleanText(raw.summary, MAX_TEXT_CHARS),
-      });
-    } else {
-      return { ok: false };
-    }
+    facts.push(fact);
   }
   return { ok: true, contexts: facts };
 }
@@ -180,6 +206,49 @@ function issuesOfAnnotations(stdout: string, room: number): readonly CiQualityIs
   return issues;
 }
 
+/**
+ * Anything not complete, or not a plain success or failure of a check run, is not provable: `unknown`.
+ * A failing non-quality context is `other`; failing quality checks only, `quality-only`.
+ */
+function classifyContexts(contexts: readonly ContextFact[], isQuality: (context: ContextFact) => boolean): 'unknown' | 'other' | 'quality-only' {
+  if (contexts.some((context) => !context.complete)) {
+    return 'unknown';
+  }
+  const notPassing = contexts.filter((context) => !context.passing);
+  if (notPassing.length === 0 || notPassing.some((context) => !context.failed)) {
+    return 'unknown';
+  }
+  return notPassing.every(isQuality) ? 'quality-only' : 'other';
+}
+
+/** Bounded issue list for the failing quality runs, falling back to the check's own headline. */
+async function collectQualityIssues(
+  notPassing: readonly ContextFact[],
+  runGh: (args: readonly string[], timeoutMs?: number) => Promise<GhInvocationResult>,
+  owner: string,
+  repo: string,
+  timeoutMs: number,
+): Promise<readonly CiQualityIssue[]> {
+  const issues: CiQualityIssue[] = [];
+  for (const run of notPassing) {
+    if (issues.length >= MAX_CI_QUALITY_ISSUES) {
+      break;
+    }
+    let found: readonly CiQualityIssue[] = [];
+    if (run.id !== null) {
+      const annotated = await runGh(['api', `repos/${owner}/${repo}/check-runs/${run.id}/annotations?per_page=${PAGE_SIZE}`], timeoutMs);
+      found = annotated.exitCode === 0 ? issuesOfAnnotations(annotated.stdout, MAX_CI_QUALITY_ISSUES - issues.length) : [];
+    }
+    issues.push(...found);
+    if (found.length === 0) {
+      // No annotation: the check's own headline still names what failed.
+      const headline = run.title !== '' ? run.title : run.summary;
+      issues.push({ rule: cleanText(run.name, MAX_RULE_CHARS), filePath: null, line: null, message: headline === '' ? 'the check failed' : headline });
+    }
+  }
+  return issues.slice(0, MAX_CI_QUALITY_ISSUES);
+}
+
 export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
   constructor(private readonly options: CiFailureDetailsAdapterOptions = {}) {}
 
@@ -206,35 +275,12 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
       if (!read.ok) {
         return unknown;
       }
-      // Anything not complete, or not a plain success or failure of a check run, is not provable.
-      if (read.contexts.some((context) => !context.complete)) {
-        return unknown;
+      const classification = classifyContexts(read.contexts, isQuality);
+      if (classification !== 'quality-only') {
+        return classification === 'other' ? { headSha, failureClass: 'other', issues: [] } : unknown;
       }
-      const notPassing = read.contexts.filter((context) => !context.passing);
-      if (notPassing.length === 0 || notPassing.some((context) => !context.failed)) {
-        return unknown;
-      }
-      if (!notPassing.every(isQuality)) {
-        return { headSha, failureClass: 'other', issues: [] };
-      }
-      const issues: CiQualityIssue[] = [];
-      for (const run of notPassing) {
-        if (issues.length >= MAX_CI_QUALITY_ISSUES) {
-          break;
-        }
-        let found: readonly CiQualityIssue[] = [];
-        if (run.id !== null) {
-          const annotated = await runGh(['api', `repos/${owner}/${repo}/check-runs/${run.id}/annotations?per_page=${PAGE_SIZE}`], timeoutMs);
-          found = annotated.exitCode === 0 ? issuesOfAnnotations(annotated.stdout, MAX_CI_QUALITY_ISSUES - issues.length) : [];
-        }
-        issues.push(...found);
-        if (found.length === 0) {
-          // No annotation: the check's own headline still names what failed.
-          const headline = run.title !== '' ? run.title : run.summary;
-          issues.push({ rule: cleanText(run.name, MAX_RULE_CHARS), filePath: null, line: null, message: headline === '' ? 'the check failed' : headline });
-        }
-      }
-      return { headSha, failureClass: 'quality-only', issues: issues.slice(0, MAX_CI_QUALITY_ISSUES) };
+      const issues = await collectQualityIssues(read.contexts.filter((context) => !context.passing), runGh, owner, repo, timeoutMs);
+      return { headSha, failureClass: 'quality-only', issues };
     } catch {
       return unknown;
     }
