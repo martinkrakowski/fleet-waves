@@ -154,6 +154,7 @@ export * from "./train-health-rules.js";
 export * from "./unit-inventory.js";
 export * from "./value-objects/index.js";
 export * from "./watch-stream.js";
+export * from "./wave-planner.js";
 export * from "./webhook-wake.js";
 export * from "./work-board.js";
 export * from "./work-board-facts.js";
