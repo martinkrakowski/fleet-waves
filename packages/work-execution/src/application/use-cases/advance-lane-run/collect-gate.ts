@@ -238,7 +238,8 @@ export async function runCollectBody(ctx: AdvanceStepContext,
 /**
  * CB26: journals one entry of the spent-key count under a deterministic id: a
  * refusal (`<prefix><n>`) or, when a pass ends in any other outcome, a reset
- * marker (`<prefix>reset:<total>`) so the count stays consecutive. Never throws.
+ * marker (`<prefix>reset:<total>`) so the count stays consecutive. A reset never
+ * throws; a refusal that cannot be listed or written propagates to the caller.
  */
 async function journalSpentKeyEntry(
   ctx: AdvanceStepContext,
@@ -269,8 +270,11 @@ async function journalSpentKeyEntry(
       sessionId: null,
       detail: kind === 'reset' ? INTENT_KEY_SPENT_RESET_DETAIL : INTENT_KEY_SPENT_DETAIL,
     });
-  } catch {
-    // The count is advisory: a journal that cannot be written leaves the refusal as it was.
+  } catch (error) {
+    if (kind === 'refusal') {
+      throw error;
+    }
+    // A reset marker is advisory: a journal that cannot be written leaves the collected result as it was.
   }
 }
 
@@ -280,8 +284,9 @@ async function journalSpentKeyEntry(
  * (a pass ending in any other outcome resets the count) parks the run
  * `intent-key-spent` instead of looping silently. An unreadable attempt journal
  * fails closed: the count reads at the bound and the run parks on the first
- * refusal. Null while under the bound, or when the journal cannot be read or
- * written. Never throws.
+ * refusal. Null only under the bound after a recorded refusal; a list or
+ * refusal-write failure parks, and so does a journal without `appendJournalEntry`.
+ * A park that cannot be saved is a typed refusal. Never throws.
  */
 async function parkOnSpentCollectKey(
   ctx: AdvanceStepContext,
@@ -292,20 +297,28 @@ async function parkOnSpentCollectKey(
   request: AdvanceLaneRunRequest,
 ): Promise<AdvanceLaneRunResult | null> {
   const journal = ctx.deps.executionJournal;
+  const park = async (): Promise<AdvanceLaneRunResult> => {
+    try {
+      return await performPark(ctx, record, 'intent-key-spent', null, gathered.facts.state, request);
+    } catch {
+      return { outcome: 'refused', reason: 'journal-refused' };
+    }
+  };
   if (journal.appendJournalEntry === undefined) {
-    return null;
+    return park();
   }
+  let underBound: boolean;
   try {
     const prefix = `${latest.id}:collect:${key}:${INTENT_KEY_SPENT_DETAIL}:`;
     const count = intentKeySpentCountOf(await journal.listJournalEntriesForAttempt(latest.id), ctx.deps.isProxy ?? (() => false), prefix);
-    if (count.sinceReset + 1 < INTENT_KEY_SPENT_MAX_REFUSALS) {
+    underBound = count.sinceReset + 1 < INTENT_KEY_SPENT_MAX_REFUSALS;
+    if (underBound) {
       await journalSpentKeyEntry(ctx, record, latest, key, request, 'refusal');
-      return null;
     }
-    return await performPark(ctx, record, 'intent-key-spent', null, gathered.facts.state, request);
   } catch {
-    return null;
+    return park();
   }
+  return underBound ? null : park();
 }
 
 /**
