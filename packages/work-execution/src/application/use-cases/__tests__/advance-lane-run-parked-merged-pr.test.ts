@@ -396,6 +396,7 @@ describe('CX2: a parked run whose PR merged with the lane head goes to merged, f
   const REASON_CASES: Record<LaneRunParkReason, { qualifier: string | null; parkedFrom: LaneRunStateValue }> = {
     'one-way-door': { qualifier: null, parkedFrom: 'fixing' },
     'seat-plan-exhausted': { qualifier: null, parkedFrom: 'fixing' },
+    'fix-seats-exhausted': { qualifier: null, parkedFrom: 'fixing' },
     'blocker-after-round-2': { qualifier: null, parkedFrom: 'fixing' },
     ambiguous: { qualifier: 'merge', parkedFrom: 'merging' },
     'artifacts-unsealed': { qualifier: null, parkedFrom: 'fixing' },

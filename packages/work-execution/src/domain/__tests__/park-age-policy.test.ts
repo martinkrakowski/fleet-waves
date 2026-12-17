@@ -88,7 +88,7 @@ describe('evaluateParkAgePolicy', () => {
     for (const reason of [
       'one-way-door', 'blocker-after-round-2', 'ambiguous', 'artifacts-unsealed', 'cost-ceiling', 'ci-failed-no-rounds',
       'halted', 'stop-unconfirmed', 'stop-refused', 'acceptance-rejected', 'step-refused', 'owner-merge', 'no-worktree',
-      'gate-unrelated', 'base-refresh-conflict', 'second-review-unavailable', 'stale-base', 'ci-unreadable',
+      'gate-unrelated', 'base-refresh-conflict', 'second-review-unavailable', 'stale-base', 'ci-unreadable', 'fix-seats-exhausted',
     ]) {
       expected[reason] = 'inspect-owner';
     }

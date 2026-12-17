@@ -565,7 +565,7 @@ describe('AdvanceLaneRunUseCase: the round-2 escalation attempt (R7b2a)', () => 
     expect(harness.fixRequests[0]?.numberedFixes).toEqual(['[blocker] src/ex.ts:2 — receipt only']);
   });
 
-  it('parks seat-plan-exhausted, preparing nothing, when the recorded escalation seat is not the configured seat', async () => {
+  it('parks fix-seats-exhausted, preparing nothing, when the recorded escalation seat is not the configured seat', async () => {
     const harness = await parkedAtRoundTwo();
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
     const stored = (await harness.runRepo.get(RUN_ID)) as LaneRunRecord;
@@ -576,7 +576,7 @@ describe('AdvanceLaneRunUseCase: the round-2 escalation attempt (R7b2a)', () => 
     );
     expect(rewritten.outcome).toBe('saved');
 
-    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'seat-plan-exhausted', qualifier: null });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'fix-seats-exhausted', qualifier: null });
     expect(harness.fixRequests).toHaveLength(0);
     expect(harness.briefRequests).toHaveLength(0);
   });
@@ -694,7 +694,7 @@ describe('AdvanceLaneRunUseCase: a failed escalation round is final (R7b2a)', ()
     });
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'seat-failed' });
     // The failed escalation never pivots to another fix seat: the park is final.
-    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'seat-plan-exhausted', qualifier: null });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'fix-seats-exhausted', qualifier: null });
     expect(harness.fixRequests).toHaveLength(1);
     expect((await harness.runRepo.get(RUN_ID))?.seatEscalation).toBeNull();
 
