@@ -65,7 +65,7 @@ export async function preserveParkedWorktree(
   reason: LaneRunParkReason,
   nowIso: string,
 ): Promise<void> {
-  if (reason !== PARK_PRESERVE_REASON) {
+  if (reason !== PARK_PRESERVE_REASON && reason !== 'fix-seats-exhausted') {
     return;
   }
   const preserve = deps.worktreeRecovery?.preserveWorktreeEdits?.bind(deps.worktreeRecovery);
