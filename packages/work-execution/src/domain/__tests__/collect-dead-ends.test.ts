@@ -194,6 +194,8 @@ describe('evaluateCollectDeadEnds', () => {
       attempt({ attemptId: 7 }),
       attempt({ attemptId: '' }),
       attempt({ mode: 99 }),
+      attempt({ mode: 'edit-onyl' }),
+      attempt({ mode: '' }),
       attempt({ refused: 'yes' }),
       attempt({ hasHead: 'no' }),
       attempt({ collectStartedAtIso: 'garbage' }),

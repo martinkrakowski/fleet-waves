@@ -107,6 +107,7 @@ const INPUT_KEYS: readonly string[] = ['attempts'];
 const ATTEMPT_KEYS: readonly string[] = ['attemptId', 'mode', 'refused', 'hasHead', 'collectStartedAtIso'];
 const THRESHOLD_KEYS: readonly string[] = ['editOnlyRefusalMinCount', 'collectMaxAgeMinutes'];
 const POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+const DISPATCH_MODES: readonly string[] = ['edit-only', 'full'];
 
 const EVIDENCE_MAX_ITEMS = 8;
 const EVIDENCE_MAX_CHARS = 200;
@@ -235,7 +236,7 @@ function parseAttempt(
   if (typeof attemptId !== 'string' || attemptId.length === 0) {
     return { ok: false, reason: 'malformed-record' };
   }
-  if (typeof mode !== 'string' || mode.length === 0) {
+  if (typeof mode !== 'string' || !DISPATCH_MODES.includes(mode)) {
     return { ok: false, reason: 'malformed-record' };
   }
   if (typeof refused !== 'boolean' || typeof hasHead !== 'boolean') {
