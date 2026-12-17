@@ -2,17 +2,20 @@
 import { describe, expect, it } from 'vitest';
 
 import type { WorkOrderRecord } from '../../../domain/execution-records.js';
+import type { HeldWorkOrderRecord } from '../../../domain/held-work-order.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import { laneRunParkLabelKey } from '../../../domain/lane-run-keys.js';
-import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
-import { HeldWorkOrderRepositoryAdapter } from '../../../infrastructure/adapters/HeldWorkOrderRepositoryAdapter.adapter.js';
-import { WorkOrderRepositoryAdapter } from '../../../infrastructure/adapters/WorkOrderRepositoryAdapter.adapter.js';
+import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import type { RegisterWorkOrderRequest } from '../../ports/in/RegisterWorkOrderPort.in-port.js';
+import type { HeldWorkOrderRepositoryPort } from '../../ports/out/HeldWorkOrderRepositoryPort.out-port.js';
+import type { WorkOrderRepositoryPort } from '../../ports/out/WorkOrderRepositoryPort.out-port.js';
 import { RegisterWorkOrderUseCase, type RegisterWorkOrderDependencies } from '../RegisterWorkOrderUseCase.use-case.js';
 
 const NOW = '2026-12-17T10:00:00.000Z';
 const RUN_ID = 'run-01JB0000000000000000000000';
+const OLDER_RUN_ID = 'run-01JB0000000000000000000001';
+const NEWER_RUN_ID = 'run-01JB0000000000000000000099';
 const ULID = (n: number) => '01JB00000000000000000000' + String(n).padStart(2, '0');
 
 function request(overrides: Partial<RegisterWorkOrderRequest> = {}): RegisterWorkOrderRequest {
@@ -45,46 +48,82 @@ function run(overrides: Partial<LaneRunRecord> = {}): LaneRunRecord {
   } as LaneRunRecord;
 }
 
-function parkedEntries(label: string | null): LaneRunJournalEntryRecord[] {
-  const entries: LaneRunJournalEntryRecord[] = [laneRunConductEntry(ULID(1), RUN_ID, 'parked', NOW)];
+function parkedEntries(label: string | null, targetRunId: string = RUN_ID): LaneRunJournalEntryRecord[] {
+  const entries: LaneRunJournalEntryRecord[] = [laneRunConductEntry(ULID(1), targetRunId, 'parked', NOW)];
   if (label !== null) {
-    const key = laneRunParkLabelKey(RUN_ID, ULID(2));
+    const key = laneRunParkLabelKey(targetRunId, ULID(2));
     if (!key.ok) throw new Error('fixture key');
     entries.push(
-      laneRunIntentEntry(ULID(3), RUN_ID, key.key, null, NOW),
-      laneRunResultEntry(ULID(4), RUN_ID, key.key, 'completed', 'park-labelled', NOW, label),
+      laneRunIntentEntry(ULID(3), targetRunId, key.key, null, NOW),
+      laneRunResultEntry(ULID(4), targetRunId, key.key, 'completed', 'park-labelled', NOW, label),
     );
   }
   return entries;
 }
 
-function setup(deps: Partial<RegisterWorkOrderDependencies> = {}) {
-  const workOrderRepo = new WorkOrderRepositoryAdapter();
-  const heldWorkOrderRepo = new HeldWorkOrderRepositoryAdapter();
-  const saved: WorkOrderRecord[] = [];
-  const spyRepo = {
-    findWorkOrderById: (id: string) => workOrderRepo.findWorkOrderById(id),
-    listWorkOrdersByProject: (projectId?: string) => workOrderRepo.listWorkOrdersByProject(projectId),
+function createMemoryWorkOrderRepo(saved: WorkOrderRecord[]): WorkOrderRepositoryPort {
+  const orders = new Map<string, WorkOrderRecord>();
+  return {
+    findWorkOrderById: async (id: string) => orders.get(id) ?? null,
+    listWorkOrdersByProject: async (projectId?: string) =>
+      [...orders.values()].filter((order) => projectId === undefined || order.projectId === projectId),
     saveWorkOrder: async (record: WorkOrderRecord) => {
       saved.push(record);
-      await workOrderRepo.saveWorkOrder(record);
+      orders.set(record.id, record);
     },
   };
-  const useCase = new RegisterWorkOrderUseCase({ workOrderRepo: spyRepo, heldWorkOrderRepo, ...deps });
+}
+
+function createMemoryHeldWorkOrderRepo(): HeldWorkOrderRepositoryPort {
+  const held = new Map<string, HeldWorkOrderRecord>();
+  return {
+    listHeldWorkOrders: async () => ({
+      outcome: 'ok',
+      records: [...held.values()],
+      skippedCorruptCount: 0,
+    }),
+    findByWorkOrderId: async (workOrderId: string) => {
+      const record = held.get(workOrderId);
+      return record ? { outcome: 'found', record } : { outcome: 'not-found' };
+    },
+    findByIntentId: async (intentId: string) => {
+      const record = [...held.values()].find((entry) => entry.intentId === intentId);
+      return record ? { outcome: 'found', record } : { outcome: 'not-found' };
+    },
+    recordHoldIntent: async () => ({ outcome: 'refused', reason: 'store-unavailable' }),
+    completeHoldIntent: async () => ({ outcome: 'refused', reason: 'intent-not-found' }),
+    deleteHeldWorkOrder: async () => ({ outcome: 'not-found' }),
+  };
+}
+
+function setup(deps: Partial<RegisterWorkOrderDependencies> = {}) {
+  const saved: WorkOrderRecord[] = [];
+  const workOrderRepo = createMemoryWorkOrderRepo(saved);
+  const heldWorkOrderRepo = createMemoryHeldWorkOrderRepo();
+  const useCase = new RegisterWorkOrderUseCase({ workOrderRepo, heldWorkOrderRepo, ...deps });
   return { useCase, saved, heldWorkOrderRepo };
 }
 
-function wired(runs: readonly LaneRunRecord[], entries: readonly LaneRunJournalEntryRecord[] | 'throw' | 'not-array') {
+function wired(
+  runs: readonly unknown[] | 'throw' | 'not-array',
+  entries: readonly unknown[] | 'throw' | 'not-array',
+): Partial<RegisterWorkOrderDependencies> {
   return {
-    runRepo: { list: async () => runs },
+    runRepo: {
+      list: async () => {
+        if (runs === 'throw') throw new Error('unreadable');
+        if (runs === 'not-array') return {} as never;
+        return runs as readonly LaneRunRecord[];
+      },
+    },
     runJournal: {
       listForRun: async () => {
         if (entries === 'throw') throw new Error('unreadable');
         if (entries === 'not-array') return {} as never;
-        return entries;
+        return entries as readonly LaneRunJournalEntryRecord[];
       },
     },
-  } as Partial<RegisterWorkOrderDependencies>;
+  };
 }
 
 describe('RegisterWorkOrderUseCase unlabelled park redispatch', () => {
@@ -102,14 +141,13 @@ describe('RegisterWorkOrderUseCase unlabelled park redispatch', () => {
   });
 
   it('the refusal carries the work order id and the run id', async () => {
-    const other = 'run-01JB0000000000000000000099';
-    const { useCase } = setup(wired([run({ runId: other, workOrderId: 'wo-new' })], parkedEntries(null)));
+    const { useCase } = setup(wired([run({ runId: NEWER_RUN_ID, workOrderId: 'wo-new' })], parkedEntries(null, NEWER_RUN_ID)));
     const result = await useCase.registerWorkOrder(request());
     expect(result).toEqual({
       outcome: 'refused',
       reason: 'unlabelled-park-redispatch',
       workOrderId: 'wo-new',
-      runId: other,
+      runId: NEWER_RUN_ID,
     });
     expect(Object.keys(result).sort()).toEqual(['outcome', 'reason', 'runId', 'workOrderId']);
   });
@@ -130,28 +168,40 @@ describe('RegisterWorkOrderUseCase unlabelled park redispatch', () => {
     expect((await otherUnit.useCase.registerWorkOrder(request())).outcome).toBe('registered');
   });
 
-  it('does not check when no run repository is wired', async () => {
+  it('selects the highest runId as latest when multiple runs exist', async () => {
+    const olderParkedNewerLive = setup(
+      wired(
+        [run({ runId: OLDER_RUN_ID }), run({ runId: NEWER_RUN_ID, parked: null })],
+        parkedEntries(null, OLDER_RUN_ID),
+      ),
+    );
+    expect((await olderParkedNewerLive.useCase.registerWorkOrder(request())).outcome).toBe('registered');
+
+    const olderLiveNewerParked = setup(
+      wired(
+        [run({ runId: NEWER_RUN_ID }), run({ runId: OLDER_RUN_ID, parked: null })],
+        parkedEntries('true-blocker', OLDER_RUN_ID),
+      ),
+    );
+    expect(await olderLiveNewerParked.useCase.registerWorkOrder(request())).toEqual({
+      outcome: 'refused',
+      reason: 'unlabelled-park-redispatch',
+      workOrderId: 'wo-new',
+      runId: NEWER_RUN_ID,
+    });
+  });
+
+  it('does not check when either run repository or run journal is omitted', async () => {
     const neither = setup();
     expect((await neither.useCase.registerWorkOrder(request())).outcome).toBe('registered');
     const journalOnly = setup({ runJournal: { listForRun: async () => parkedEntries(null) } });
     expect((await journalOnly.useCase.registerWorkOrder(request())).outcome).toBe('registered');
-  });
-
-  it('refuses a parked latest run when a run repository is wired without a run journal', async () => {
-    const { useCase, saved } = setup({ runRepo: { list: async () => [run()] } });
-    expect(await useCase.registerWorkOrder(request())).toEqual({
-      outcome: 'refused',
-      reason: 'unlabelled-park-redispatch',
-      workOrderId: 'wo-new',
-      runId: RUN_ID,
-    });
-    expect(saved).toEqual([]);
-    const notParked = setup({ runRepo: { list: async () => [run({ parked: null })] } });
-    expect((await notParked.useCase.registerWorkOrder(request())).outcome).toBe('registered');
+    const repoOnly = setup({ runRepo: { list: async () => [run()] } });
+    expect((await repoOnly.useCase.registerWorkOrder(request())).outcome).toBe('registered');
   });
 
   it('refuses when the label is unknown or the run journal is unreadable', async () => {
-    for (const entries of [parkedEntries('made-up'), 'throw', 'not-array'] as const) {
+    for (const entries of [parkedEntries('made-up'), 'throw', 'not-array', [null]] as const) {
       const { useCase, saved } = setup(wired([run()], entries));
       expect(await useCase.registerWorkOrder(request())).toMatchObject({
         outcome: 'refused',
@@ -159,5 +209,53 @@ describe('RegisterWorkOrderUseCase unlabelled park redispatch', () => {
       });
       expect(saved).toEqual([]);
     }
+  });
+
+  it('returns store-unavailable when runRepo.list throws, returns a non-array, or has a non-object parked sentinel', async () => {
+    for (const runs of ['throw', 'not-array', [run({ parked: 'yes' as never })], [run({ parked: true as never })]] as const) {
+      const { useCase, saved } = setup(wired(runs, parkedEntries('true-blocker')));
+      expect(await useCase.registerWorkOrder(request())).toEqual({
+        outcome: 'refused',
+        reason: 'store-unavailable',
+      });
+      expect(saved).toEqual([]);
+    }
+  });
+
+  it('returns store-unavailable without invoking hostile getters or mutating Proxy get traps', async () => {
+    let getterCalled = false;
+    const withGetter = Object.defineProperty({ workOrderId: 'wo-new', parked: null }, 'runId', {
+      enumerable: true,
+      get() {
+        getterCalled = true;
+        return RUN_ID;
+      },
+    });
+    const getterCase = setup(wired([withGetter], parkedEntries('true-blocker')));
+    expect(await getterCase.useCase.registerWorkOrder(request())).toEqual({
+      outcome: 'refused',
+      reason: 'store-unavailable',
+    });
+    expect(getterCalled).toBe(false);
+    expect(getterCase.saved).toEqual([]);
+
+    const lyingProxy = new Proxy(run(), {
+      get() {
+        throw new Error('get trap should not run');
+      },
+    });
+    const proxyCase = setup(wired([lyingProxy], parkedEntries('true-blocker')));
+    expect((await proxyCase.useCase.registerWorkOrder(request())).outcome).toBe('registered');
+
+    const throwingTrapProxy = new Proxy(run(), {
+      getOwnPropertyDescriptor() {
+        throw new Error('descriptor trap boom');
+      },
+    });
+    const trapCase = setup(wired([throwingTrapProxy], parkedEntries('true-blocker')));
+    expect(await trapCase.useCase.registerWorkOrder(request())).toEqual({
+      outcome: 'refused',
+      reason: 'store-unavailable',
+    });
   });
 });

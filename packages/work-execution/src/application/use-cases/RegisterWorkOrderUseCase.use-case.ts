@@ -51,6 +51,7 @@ import type {
   HeldWorkOrderRequestSnapshot,
   OverlapBlockerKind,
 } from '../../domain/held-work-order.js';
+import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import { PARK_LABELS, parkLabelOf } from '../../domain/park-label.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
@@ -102,8 +103,7 @@ export interface RegisterWorkOrderDependencies {
   readonly runRepo?: Pick<LaneRunRepositoryPort, 'list'>;
   /**
    * With `runRepo`, enables the park-label gate: a work order whose latest run is parked without a
-   * C8 park label is refused. With `runRepo` wired and this absent, no label can be read, so a
-   * parked latest run counts as unlabelled. Without `runRepo`, registration is unchanged.
+   * C8 park label is refused. Absent either `runRepo` or `runJournal`, registration is unchanged.
    */
   readonly runJournal?: Pick<LaneRunJournalPort, 'listForRun'>;
   readonly attemptRepo?: Pick<AttemptRepositoryPort, 'listAttemptsByWorkOrder'>;
@@ -1373,36 +1373,45 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
 
   /**
    * Refuses when the work order's latest run (highest run id) is parked and its journal carries no
-   * known C8 park label; an unreadable or unwired journal counts as unlabelled. Needs `runRepo` to
-   * link a run to the work order; nothing is written either way.
+   * known C8 park label; an unreadable journal counts as unlabelled. Needs both `runRepo` and
+   * `runJournal`; absent either, registration is unchanged. Fails closed with `store-unavailable`
+   * when `runRepo.list()` fails or returns malformed records. Nothing is written either way.
    */
   private async checkUnlabelledPark(workOrderId: string): Promise<RegisterWorkOrderResult | null> {
     const deps = this.deps;
-    if (deps?.runRepo === undefined) {
+    if (deps?.runRepo === undefined || deps.runJournal === undefined) {
       return null;
     }
-    let latest: { readonly runId: string; readonly parked: unknown } | null = null;
+    let rawRuns: unknown;
     try {
-      const runs: unknown = await deps.runRepo.list();
-      if (!Array.isArray(runs)) {
-        return deps.runJournal === undefined ? null : STORE_UNAVAILABLE;
+      rawRuns = await deps.runRepo.list();
+    } catch {
+      return STORE_UNAVAILABLE;
+    }
+    const boundedRuns = readBoundedDenseArray(rawRuns, 50_000);
+    if (boundedRuns === null) {
+      return STORE_UNAVAILABLE;
+    }
+    let latest: { readonly runId: string; readonly parked: unknown } | null = null;
+    for (const rawRun of boundedRuns.array) {
+      const snap = safeSnapshotPlainDataRecord(rawRun);
+      if (snap === null) {
+        return STORE_UNAVAILABLE;
       }
-      for (const run of runs as readonly { readonly runId?: unknown; readonly workOrderId?: unknown; readonly parked?: unknown }[]) {
-        if (
-          run !== null &&
-          typeof run === 'object' &&
-          run.workOrderId === workOrderId &&
-          typeof run.runId === 'string' &&
-          (latest === null || compareCodeUnits(run.runId, latest.runId) > 0)
-        ) {
-          latest = { runId: run.runId, parked: run.parked };
+      if (snap.workOrderId === workOrderId) {
+        if (typeof snap.runId !== 'string') {
+          return STORE_UNAVAILABLE;
+        }
+        if (latest === null || compareCodeUnits(snap.runId, latest.runId) > 0) {
+          latest = { runId: snap.runId, parked: snap.parked };
         }
       }
-    } catch {
-      return deps.runJournal === undefined ? null : STORE_UNAVAILABLE;
     }
     if (latest === null || latest.parked === null || latest.parked === undefined) {
       return null;
+    }
+    if (!isPlainRecordObject(latest.parked) || safeSnapshotPlainDataRecord(latest.parked) === null) {
+      return STORE_UNAVAILABLE;
     }
     const refusal: RegisterWorkOrderResult = {
       outcome: 'refused',
@@ -1410,13 +1419,19 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       workOrderId,
       runId: latest.runId,
     };
-    if (deps.runJournal === undefined) {
-      return refusal;
-    }
     try {
-      const entries: unknown = await deps.runJournal.listForRun(latest.runId);
-      if (!Array.isArray(entries)) {
+      const rawEntries: unknown = await deps.runJournal.listForRun(latest.runId);
+      const boundedEntries = readBoundedDenseArray(rawEntries, 100_000);
+      if (boundedEntries === null) {
         return refusal;
+      }
+      const entries: LaneRunJournalEntryRecord[] = [];
+      for (const rawEntry of boundedEntries.array) {
+        const entry = safeSnapshotPlainDataRecord(rawEntry);
+        if (entry === null) {
+          return refusal;
+        }
+        entries.push(entry as unknown as LaneRunJournalEntryRecord);
       }
       const label = parkLabelOf(entries, latest.runId);
       return (PARK_LABELS as readonly string[]).includes(label) ? null : refusal;
