@@ -209,7 +209,6 @@ function composedHarness(options: {
   readonly relayExecutor?: ReturnType<typeof makeExecutor>;
   readonly resolveRelayTarget?: RelayTargetResolver;
   readonly pullRequestReads?: readonly unknown[];
-  readonly omitResolver?: boolean;
 }): ComposedHarness {
   const relayExecutor = options.relayExecutor ?? makeExecutor();
   hostMock.resolve = () => ({ ok: true, executor: relayExecutor, hostSpec: {} });
@@ -239,9 +238,7 @@ function composedHarness(options: {
     readGitHead,
     headRouteForExecutor: () => options.route ?? { route: 'ssh', alias: SSH_ALIAS },
     runGitCommand,
-    ...(options.omitResolver === true
-      ? {}
-      : { resolveRelayTarget: options.resolveRelayTarget ?? relayTargetFromHandoff }),
+    ...(options.resolveRelayTarget === undefined ? {} : { resolveRelayTarget: options.resolveRelayTarget }),
   };
   const composed = composeExecutionHosts(input);
   return {
@@ -519,8 +516,8 @@ describe('agy relay head verification and push', () => {
       'No attempt is recorded for att-1',
     );
 
-    const composed = composedHarness({ omitResolver: true });
-    await composed.attemptRepository.saveAttempt(attempt);
+    const composed = composedHarness({});
+    await composed.attemptRepository.saveAttempt(makeAttempt('att-1', AGY_RUNNER, false));
     const result = await composed.forgeAction.performForgeAction(request('push-and-open-pr'));
     expect(result.outcome).toBe('ambiguous');
     expect(composed.runGh).not.toHaveBeenCalled();

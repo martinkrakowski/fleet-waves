@@ -825,8 +825,8 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
     runGitCommand,
     issuePolicyForgeGrantUseCase,
     issueMergeGrantUseCase,
-    resolveRelayTarget,
   } = input;
+  const resolveRelayTarget = input.resolveRelayTarget ?? relayTargetFromHandoff;
 
   // --- work-execution ---------------------------------------------------------
 
@@ -960,7 +960,7 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
         readGitHeadLocally,
         readGitHead,
         runGitCommand,
-        ...(resolveRelayTarget === undefined ? {} : { resolveRelayTarget }),
+        resolveRelayTarget,
       }),
     pullRequestRead: forgeRead,
     ...(forgeGithubSection !== undefined
