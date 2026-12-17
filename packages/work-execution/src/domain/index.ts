@@ -159,6 +159,7 @@ export * from "./status-projection.js";
 export * from "./train-health-announcements.js";
 export * from "./train-health-rules.js";
 export * from "./unit-inventory.js";
+export * from "./unlock-suggestions.js";
 export * from "./value-objects/index.js";
 export * from "./watch-stream.js";
 export * from "./wave-planner.js";
