@@ -5,6 +5,9 @@ export type SendPeerMessageResult = {
   readonly reason: 'not-implemented';
 };
 
+/** No request field is defined yet; a later station refines this contract. */
+export type SendPeerMessageRequest = Readonly<Record<string, never>>;
+
 export interface SendPeerMessagePort {
-  sendPeerMessage(input: unknown): Promise<SendPeerMessageResult>;
+  sendPeerMessage(input: SendPeerMessageRequest): Promise<SendPeerMessageResult>;
 }

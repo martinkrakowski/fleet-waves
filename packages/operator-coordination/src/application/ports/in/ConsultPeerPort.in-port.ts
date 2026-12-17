@@ -5,6 +5,9 @@ export type ConsultPeerResult = {
   readonly reason: 'not-implemented';
 };
 
+/** No request field is defined yet; a later station refines this contract. */
+export type ConsultPeerRequest = Readonly<Record<string, never>>;
+
 export interface ConsultPeerPort {
-  consultPeer(input: unknown): Promise<ConsultPeerResult>;
+  consultPeer(input: ConsultPeerRequest): Promise<ConsultPeerResult>;
 }
