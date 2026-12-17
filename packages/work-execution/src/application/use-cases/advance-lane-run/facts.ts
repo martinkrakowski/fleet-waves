@@ -122,14 +122,18 @@ export async function fixAttemptNoProgress(
       expectedArtifactPaths: [],
       recordedHost,
     });
-    const checkedOut: unknown = typeof inspection === 'object' && inspection !== null
-      ? Object.getOwnPropertyDescriptor(inspection, 'checkedOutCommit')?.value
-      : undefined;
+    if (typeof inspection !== 'object' || inspection === null) {
+      return false;
+    }
+    const isProxy = ctx.deps.isProxy ?? (() => false);
+    const checkedOutRead = readDataProperty(inspection, 'checkedOutCommit', isProxy);
+    const checkedOut = checkedOutRead.ok && checkedOutRead.found ? checkedOutRead.value : undefined;
     const dirty = (key: string): number | null => {
-      const value: unknown = typeof inspection === 'object' && inspection !== null
-        ? Object.getOwnPropertyDescriptor(inspection, key)?.value
-        : undefined;
-      const list = readBoundedDenseArray(value, 4096);
+      const prop = readDataProperty(inspection, key, isProxy);
+      if (!prop.ok || !prop.found) {
+        return null;
+      }
+      const list = readBoundedDenseArray(prop.value, 4096);
       return list === null ? null : list.array.length;
     };
     // Progress is a moved HEAD OR any uncommitted work: an edit-only seat never commits (the
