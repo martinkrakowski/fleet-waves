@@ -1,3 +1,10 @@
-// @generated inbound contract scaffold — refine before implementation.
+// @generated inbound contract scaffold — refined contract, implementation pending.
 /** See this context's contracts registry in manifest.yaml. */
-export interface PullPeerMessagesPort {}
+export type PullPeerMessagesResult = {
+  readonly outcome: 'refused';
+  readonly reason: 'not-implemented';
+};
+
+export interface PullPeerMessagesPort {
+  pullPeerMessages(input: unknown): Promise<PullPeerMessagesResult>;
+}
