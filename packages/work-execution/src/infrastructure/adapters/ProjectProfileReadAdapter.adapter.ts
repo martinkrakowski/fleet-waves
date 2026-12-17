@@ -51,16 +51,27 @@ function isAbsolutePath(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.startsWith('/');
 }
 
+/** True when `value` holds a C0 control character or DEL. */
+function hasControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const charCode = value.charCodeAt(index);
+    if (charCode < 32 || charCode === 127) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * A relay path: a normalised absolute path of bounded length (2..512). The
- * length gate runs before the segment split, so an enormous string never
- * pays for one.
+ * A relay path: a normalised absolute path of bounded length (2..512) with no
+ * control character. The length gate runs before the segment split, so an
+ * enormous string never pays for one.
  */
 function isRelayPath(value: unknown): value is string {
   if (typeof value !== 'string' || value.length < 2 || value.length > 512) {
     return false;
   }
-  if (!value.startsWith('/')) {
+  if (!value.startsWith('/') || hasControlCharacter(value)) {
     return false;
   }
   const segments = value.split('/').slice(1);
@@ -73,6 +84,61 @@ function isRelayPath(value: unknown): value is string {
 /** True when either path equals the other or extends it below a `/` boundary. */
 function pathsCollide(first: string, second: string): boolean {
   return first === second || first.startsWith(second + '/') || second.startsWith(first + '/');
+}
+
+/**
+ * Reads one field of a clone as a data property: missing omits, an accessor or
+ * a thrown reflection is malformed, and no getter ever runs.
+ */
+function readOwnCloneDataProperty(
+  projectId: string,
+  holder: object,
+  name: string,
+): { present: boolean; value: unknown } {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(holder, name);
+    if (descriptor === undefined) {
+      return { present: false, value: undefined };
+    }
+    if (descriptor.get !== undefined || descriptor.set !== undefined) {
+      throw malformed(projectId);
+    }
+    return { present: true, value: descriptor.value };
+  } catch {
+    throw malformed(projectId);
+  }
+}
+
+/** Refuses a clone with more than 8 own keys; a thrown enumeration is malformed. */
+function assertBoundedCloneKeys(projectId: string, holder: object): void {
+  let ownKeys: PropertyKey[];
+  try {
+    ownKeys = Reflect.ownKeys(holder);
+  } catch {
+    throw malformed(projectId);
+  }
+  if (ownKeys.length > 8) {
+    throw malformed(projectId);
+  }
+}
+
+/** Validates an optional `barePath` read: a relay path that collides with neither root. */
+function validateOptionalBarePath(
+  projectId: string,
+  bareRead: { present: boolean; value: unknown },
+  path: string,
+  worktreeRoot: string,
+): void {
+  if (!bareRead.present) {
+    return;
+  }
+  if (!isRelayPath(bareRead.value)) {
+    throw malformed(projectId);
+  }
+  const barePath = bareRead.value;
+  if (pathsCollide(barePath, path) || pathsCollide(barePath, worktreeRoot)) {
+    throw malformed(projectId);
+  }
 }
 
 /**
@@ -92,53 +158,21 @@ function readClone(
     throw malformed(projectId);
   }
   const holder = clone as object;
-  let ownKeys: PropertyKey[];
-  try {
-    ownKeys = Reflect.ownKeys(holder);
-  } catch {
-    throw malformed(projectId);
-  }
-  if (ownKeys.length > 8) {
-    throw malformed(projectId);
-  }
-  // Reads one field as a data property: missing omits, an accessor or a
-  // thrown reflection is malformed.
-  const dataValue = (name: string): { present: boolean; value: unknown } => {
-    try {
-      const descriptor = Object.getOwnPropertyDescriptor(holder, name);
-      if (descriptor === undefined) {
-        return { present: false, value: undefined };
-      }
-      if (descriptor.get !== undefined || descriptor.set !== undefined) {
-        throw malformed(projectId);
-      }
-      return { present: true, value: descriptor.value };
-    } catch {
-      throw malformed(projectId);
-    }
-  };
-  const pathRead = dataValue('path');
-  const worktreeRead = dataValue('worktreeRoot');
+  assertBoundedCloneKeys(projectId, holder);
+  const pathRead = readOwnCloneDataProperty(projectId, holder, 'path');
+  const worktreeRead = readOwnCloneDataProperty(projectId, holder, 'worktreeRoot');
   if (!isAbsolutePath(pathRead.value) || !isAbsolutePath(worktreeRead.value)) {
     throw malformed(projectId);
   }
-  const path = pathRead.value as string;
-  const worktreeRoot = worktreeRead.value as string;
+  const path = pathRead.value;
+  const worktreeRoot = worktreeRead.value;
   // The domain rule: worktreeRoot is neither the clone nor nested under it.
   // A clone nested under its worktreeRoot stays allowed, as in the domain.
   if (worktreeRoot === path || worktreeRoot.startsWith(path + '/')) {
     throw malformed(projectId);
   }
-  const bareRead = dataValue('barePath');
-  if (bareRead.present) {
-    if (!isRelayPath(bareRead.value)) {
-      throw malformed(projectId);
-    }
-    const barePath = bareRead.value as string;
-    if (pathsCollide(barePath, path) || pathsCollide(barePath, worktreeRoot)) {
-      throw malformed(projectId);
-    }
-  }
+  const bareRead = readOwnCloneDataProperty(projectId, holder, 'barePath');
+  validateOptionalBarePath(projectId, bareRead, path, worktreeRoot);
   return {
     path,
     worktreeRoot,
