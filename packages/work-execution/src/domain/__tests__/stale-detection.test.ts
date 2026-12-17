@@ -323,7 +323,7 @@ describe('stale unit detection', () => {
         'too many nodes',
         envelope(
           Array.from({ length: 300 }, (_, index) =>
-            unit(`n${index}`, { ownedPaths: [], dependsOn: Array.from({ length: 30 }, (_, i) => `d${i}`) }),
+            unit(`n${index}`, { dependsOn: Array.from({ length: 60 }, (_, i) => `d${i}`) }),
           ),
         ),
       ],
