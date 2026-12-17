@@ -133,6 +133,8 @@ const DECLARED_JOURNAL_ACTION_KEYS: Record<ActionJournalEntryRecord['action'], t
   'forge': true,
   'accept': true,
   'release-held': true,
+  'work-order-expired': true,
+  'capacity-change': true,
   'job-lease': true,
 };
 const DECLARED_JOURNAL_ACTIONS: ReadonlySet<unknown> = new Set(Object.keys(DECLARED_JOURNAL_ACTION_KEYS));

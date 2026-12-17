@@ -39,6 +39,7 @@
     "cli-truncate@npm:^6.0.0": "6.1.1",
     "es-toolkit@npm:^1.52.0": "1.52.0",
     "cross-spawn@npm:^7.0.5": "7.1.0",
-    "cross-spawn@npm:^7.0.6": "7.1.0"
+    "cross-spawn@npm:^7.0.6": "7.1.0",
+    "vite@npm:^6.0.0 || ^7.0.0 || ^8.0.0": "8.3.7"
   }
 }

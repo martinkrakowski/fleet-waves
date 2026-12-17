@@ -20,9 +20,11 @@ import {
   ATTEMPT_RECORD_SCHEMA_VERSION,
   CAPACITY_RESERVATION_SCHEMA_VERSION,
   parseSeatTool,
+  readAttemptHandoff,
   readJournalPullRequestRef,
   type ActionJournalEntryRecord,
   type ActionJournalPullRequestRef,
+  type AttemptHandoffRecord,
   type AttemptKind,
   type AttemptRecord,
   type AttemptRunnerRecord,
@@ -593,6 +595,7 @@ interface AttemptOptionalFields {
   dispatchedTimeLimitSeconds?: number;
   adoptedHeadCommit?: string;
   ownerDecisionReferences?: readonly string[];
+  handoff?: AttemptHandoffRecord | null;
 }
 
 function readOptionalNonNegativeSafeInt(value: unknown): number | undefined {
@@ -641,6 +644,18 @@ function assignAttemptRecordFields(snap: Record<string, unknown>): AttemptOption
   }
   if (snap.seatPlan !== undefined) {
     out.seatPlan = readAttemptSeatPlan(snap.seatPlan);
+  }
+  if (snap.handoff !== undefined) {
+    const handoffRead = readAttemptHandoff(snap.handoff);
+    if (handoffRead.kind === 'valid') {
+      out.handoff = handoffRead.handoff;
+    } else if (handoffRead.kind === 'empty') {
+      out.handoff = null;
+    } else {
+      // `invalid` (the impossible `absent` cannot occur here too): a present
+      // bad value is a refusal, never omitted and never stored as null.
+      malformed();
+    }
   }
   return out;
 }
@@ -876,6 +891,8 @@ function isDeclaredJournalAction(action: unknown): action is ActionJournalEntryR
     action === 'forge' ||
     action === 'accept' ||
     action === 'release-held' ||
+    action === 'work-order-expired' ||
+    action === 'capacity-change' ||
     action === 'job-lease'
   );
 }

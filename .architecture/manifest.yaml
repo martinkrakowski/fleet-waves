@@ -366,6 +366,7 @@ bounded_contexts:
           - RegisterWorkOrderUseCase
           - ImportLanePlanUseCase
           - PrepareBriefPackageUseCase
+          - PreflightRunnerPairsUseCase
           - ReserveExecutionCapacityUseCase
           - DispatchAttemptUseCase
           - ReconcileAttemptUseCase
@@ -450,6 +451,7 @@ bounded_contexts:
           - RecordWorkOrderingComparisonUseCase
           - ReportWorkOrderingMetricsUseCase
           - WatchLaneRunUseCase
+          - LabelLaneRunParkUseCase
         ports:
           in:
             - RegisterWorkOrderPort
@@ -540,6 +542,7 @@ bounded_contexts:
             - RecordWorkOrderingComparisonPort
             - ReportWorkOrderingMetricsPort
             - WatchLaneRunPort
+            - LabelLaneRunParkPort
           out:
             - WorkOrderRepositoryPort
             - DrainFactsPort
@@ -554,6 +557,7 @@ bounded_contexts:
             - LaneRunStatusIndexPort
             - BriefAuthoringPort
             - ExecutionRunnerPort
+            - AgyBranchHandoffPort
             - CommandExecutorPort
             - ContainerDiskQuotaPort
             - HostPressurePort
@@ -577,7 +581,9 @@ bounded_contexts:
             - RunnerSelectorPort
             - RunnerForAttemptPort
             - RunnerForHostNamePort
+            - RunnerPreflightPort
             - LaneDiffCheckPort
+            - AgyGuardPort
             - AllowedSeatPort
             - UsagePort
             - LaneSessionEventPort
@@ -588,6 +594,7 @@ bounded_contexts:
             - ChangeSignalPort
             - ReviewRequestPort
             - CiStatePort
+            - CiFailureDetailsPort
             - ReviewAssessmentPort
             - AutoMergeSettingsPort
             - PolicyMergeGrantPort
@@ -685,7 +692,7 @@ bounded_contexts:
             - PlaybookProbePort
             - WorkOrderPinRepositoryPort
       infrastructure:
-        adapters: [WorkOrderRepositoryAdapter, AttemptRepositoryAdapter, ExecutionJournalAdapter, BriefAuthoringAdapter, ExecutionRunnerAdapter, AgyRunnerAdapter, SandboxRunnerAdapter, WorkspaceAdapter, AttemptArtifactAdapter, ForgeActionAdapter, ForgeReadAdapter, PullRequestOrphanMarkAdapter, OrphanPullRequestNoticeAdapter, AcceptanceAssessmentAdapter, AcceptanceEvidenceAdapter, OwnerDecisionAdapter, AttemptOwnerDecisionAdapter, AttemptDiffFactsAdapter, BriefKnowledgeAdapter, ActionAuthorizationAdapter, ExecutionObservationAdapter, RunnerSelectorAdapter, AllowedSeatAdapter, RunnerForAttemptAdapter, LaneDiffCheckAdapter, GatePredicateAdapter, OpencodeApiUsageAdapter, OpencodeSessionEventAdapter, ProjectProbeAdapter, ProjectProfileReadAdapter, ProjectProbeRecordAdapter, LocalExecutor, SshExecutor, HostdExecutor, ContainerDiskQuotaAdapter, HostPressureAdapter, NoopChangeSignalAdapter, LaneRunRepositoryAdapter, ConductorDriverLeaseAdapter, LaneRunJournalAdapter, ReviewRequestAdapter, CiStateAdapter, PolicyMergeGrantAdapter, MergeGrantAdapter, AutoMergeOwnerRoutingAdapter, ConductorForgeGrantAdapter, LaneRunParkNoticeAdapter, ReviewAssessmentAdapter, AcceptanceReceiptReadAdapter, TelemetryDispositionAdapter, NoopRunTelemetryMarkAdapter, InMemoryRunTelemetryMarkAdapter, NoopRunTelemetryAdapter, RecordingRunTelemetryAdapter, OtlpHttpRunTelemetryAdapter, ProcessTreeTerminationAdapter, ConductorPassTraceAdapter, DaemonLeaseAdapter, JobLeaseStoreAdapter, ShadowLedgerFileAdapter, ShadowPullRunnerAdapter, DaemonStatusFileAdapter, DaemonEventProjectionAdapter, DaemonPauseAdapter, MergeQueueRepositoryAdapter, GhForgeMergeReadAdapter, GhReviewThreadHelperAdapter, GitMirrorPatchIdentityAdapter, GitMirrorReceiptCarryEvidenceAdapter, MergeVerificationAdapter, JevMergeVetoAdapter, MergeNotificationAdapter, KillallHaltMarkerAdapter, KillallTrainPauseAdapter, KillallStopAgentUnavailableAdapter, KillallDrillRecordAdapter, LanePlanRepositoryAdapter, LegacyTrainStateReadAdapter, SystemdUserSchedulerAdapter, SystemdUserConductorSupervisorAdapter, RepositoryFactsAdapter, GateReceiptReuseAdapter, WorktreePoolAdapter, ArchiveBundleAdapter, ArchiveBundleJournalAdapter, ChainRepositoryAdapter, SeatTicketRepositoryAdapter, SeatObservationRepositoryAdapter, SeatCatalogAdapter, ReaperFindingRepositoryAdapter, InMemoryReaperFindingRepositoryAdapter, InMemoryRunClaimAdapter, MergePolicyAdapter, ReleaseStoreAdapter, ChainAttentionAdapter, LaneScorecardFileAdapter, LaneUsageLogFileAdapter, LaneStreamTailAdapter, SpendLedgerFileAdapter, SpendBudgetAdapter, PullRequestFindingsReadAdapter, LaneEditSaveAdapter, CutoverJournalAdapter, RelaunchPlanRepositoryAdapter, CutoverRecordRepositoryAdapter, ShadowEvidenceAdapter, ShadowAttestationAdapter, LandAdoptionFileRepositoryAdapter, LandAdoptionListAdapter, GhLandPullRequestMetaReadAdapter, MergeRecordRepositoryAdapter, GhMergeVetoStateAdapter, TrainHealthStateReadAdapter, SpdSayHostAudibleAlertAdapter, DeclarationRepositoryAdapter, TrainHealthAttentionAdapter, LunaDoctorDiagnosisAdapter, DoctorAttentionAdapter, DoctorNtfyAdapter, FindingsLogJsonlAdapter, WorkOrderingJournalAdapter, AuthorityEventJournalAdapter, OwnerItemsReadAdapter, InMemoryWakeDeliveryLedgerAdapter, InvariantSnapshotAdapter, InvariantJournalAdapter, GhForgeRulesetReadAdapter, DrainFactsAdapter, GhLandingReviewNoticeAdapter, AdvisoryStoreAdapter, PlaybookProbeAdapter, WorkOrderPinRepositoryAdapter]
+        adapters: [WorkOrderRepositoryAdapter, AttemptRepositoryAdapter, ExecutionJournalAdapter, BriefAuthoringAdapter, ExecutionRunnerAdapter, AgyRunnerAdapter, AgyGuardAdapter, AgyBranchHandoffAdapter, SandboxRunnerAdapter, WorkspaceAdapter, AttemptArtifactAdapter, ForgeActionAdapter, ForgeReadAdapter, PullRequestOrphanMarkAdapter, OrphanPullRequestNoticeAdapter, AcceptanceAssessmentAdapter, AcceptanceEvidenceAdapter, OwnerDecisionAdapter, AttemptOwnerDecisionAdapter, AttemptDiffFactsAdapter, BriefKnowledgeAdapter, ActionAuthorizationAdapter, ExecutionObservationAdapter, RunnerSelectorAdapter, AllowedSeatAdapter, RunnerForAttemptAdapter, RunnerPreflightAdapter, LaneDiffCheckAdapter, GatePredicateAdapter, OpencodeApiUsageAdapter, OpencodeSessionEventAdapter, ProjectProbeAdapter, ProjectProfileReadAdapter, ProjectProbeRecordAdapter, LocalExecutor, SshExecutor, HostdExecutor, ContainerDiskQuotaAdapter, HostPressureAdapter, NoopChangeSignalAdapter, LaneRunRepositoryAdapter, ConductorDriverLeaseAdapter, LaneRunJournalAdapter, ReviewRequestAdapter, CiStateAdapter, CiFailureDetailsAdapter, PolicyMergeGrantAdapter, MergeGrantAdapter, AutoMergeOwnerRoutingAdapter, ConductorForgeGrantAdapter, LaneRunParkNoticeAdapter, ReviewAssessmentAdapter, AcceptanceReceiptReadAdapter, TelemetryDispositionAdapter, NoopRunTelemetryMarkAdapter, InMemoryRunTelemetryMarkAdapter, NoopRunTelemetryAdapter, RecordingRunTelemetryAdapter, OtlpHttpRunTelemetryAdapter, ProcessTreeTerminationAdapter, ConductorPassTraceAdapter, DaemonLeaseAdapter, JobLeaseStoreAdapter, ShadowLedgerFileAdapter, ShadowPullRunnerAdapter, DaemonStatusFileAdapter, DaemonEventProjectionAdapter, DaemonPauseAdapter, MergeQueueRepositoryAdapter, GhForgeMergeReadAdapter, GhReviewThreadHelperAdapter, GitMirrorPatchIdentityAdapter, GitMirrorReceiptCarryEvidenceAdapter, MergeVerificationAdapter, JevMergeVetoAdapter, MergeNotificationAdapter, KillallHaltMarkerAdapter, KillallTrainPauseAdapter, KillallStopAgentUnavailableAdapter, KillallDrillRecordAdapter, LanePlanRepositoryAdapter, LegacyTrainStateReadAdapter, SystemdUserSchedulerAdapter, SystemdUserConductorSupervisorAdapter, RepositoryFactsAdapter, GateReceiptReuseAdapter, WorktreePoolAdapter, ArchiveBundleAdapter, ArchiveBundleJournalAdapter, ChainRepositoryAdapter, SeatTicketRepositoryAdapter, SeatObservationRepositoryAdapter, SeatCatalogAdapter, ReaperFindingRepositoryAdapter, InMemoryReaperFindingRepositoryAdapter, InMemoryRunClaimAdapter, MergePolicyAdapter, ReleaseStoreAdapter, ChainAttentionAdapter, LaneScorecardFileAdapter, LaneUsageLogFileAdapter, LaneStreamTailAdapter, SpendLedgerFileAdapter, SpendBudgetAdapter, PullRequestFindingsReadAdapter, LaneEditSaveAdapter, CutoverJournalAdapter, RelaunchPlanRepositoryAdapter, CutoverRecordRepositoryAdapter, ShadowEvidenceAdapter, ShadowAttestationAdapter, LandAdoptionFileRepositoryAdapter, LandAdoptionListAdapter, GhLandPullRequestMetaReadAdapter, MergeRecordRepositoryAdapter, GhMergeVetoStateAdapter, TrainHealthStateReadAdapter, SpdSayHostAudibleAlertAdapter, DeclarationRepositoryAdapter, TrainHealthAttentionAdapter, LunaDoctorDiagnosisAdapter, DoctorAttentionAdapter, DoctorNtfyAdapter, FindingsLogJsonlAdapter, WorkOrderingJournalAdapter, AuthorityEventJournalAdapter, OwnerItemsReadAdapter, InMemoryWakeDeliveryLedgerAdapter, InvariantSnapshotAdapter, InvariantJournalAdapter, GhForgeRulesetReadAdapter, DrainFactsAdapter, GhLandingReviewNoticeAdapter, AdvisoryStoreAdapter, PlaybookProbeAdapter, WorkOrderPinRepositoryAdapter]
     contracts:
       ReadOwnerTodoPort: "Read the owner's to-do list: open owner items and unreferenced open owner questions gathered through the consumer-side read port, lane sources reported as not read; an unread source gives an incomplete list, never an empty one; it writes nothing."
       ReadWorkBoardPort: "Read the work board in one pass: gather every board source through the read ports, map each store record to its typed board fact or skip the record and mark its source not-read with a reason (quarantined, unavailable, not-configured), then derive the board; a malformed request, clock, policy or slot budget is a typed refusal, and no forge transport is ever invoked."
@@ -732,9 +739,12 @@ bounded_contexts:
       KillallDrillRecordPort: "Read and write the killall drill record (KA3a, plan §6): one file `<stateDir>/killall-drill.json` per state directory; a read answers missing, present or unreadable without throwing, and a write refuses an invalid record or a failed write; no path or file content crosses the port."
       BriefAuthoringPort: "Obtain a project orchestrator's brief or a hand-written file without introducing provider inference into the control plane, or run one session of an installation brief-author seat per brief, read-only in a checkout pinned at the base commit, writing only into the ignored briefs directory and returning the raw answer as untrusted text; a session that ends without an answer is unavailable, never an empty brief."
       ExecutionRunnerPort: "Start, inspect and stop a matching attempt/session with explicit capabilities and strict per-lane directory isolation; a busy-worktree start is blocked and keeps its reservation until reconcile or stop resolves the worktree, and a worktree can be inspected or aborted by directory without a session id."
+      AgyBranchHandoffPort: "Move one branch to an agy container clone as a base64 git bundle (seed) and bring the committed commits back through a bare relay with a compare-and-swap ref update; unwired."
       RunnerSelectorPort: "Given the installation's lane-runner hosts and the attempt's seat tool, return the runner kind and host to use; a kind without an implemented adapter is refused as runner-not-available. A conducted run additionally starts only on a host that serves its project: a host declares `runner.projects`, an undeclared host serves only the platform project (or every project when it is the installation's only opencode host), a declared host also needs a clone entry in the project profile, and no serving host is the typed refusal no-project-host, never a fallback to another host."
+      AgyGuardPort: "Check once, fail closed, that the pinned hashes of the agy lane host still hold: one outcome (clean, busy, changed or unavailable) and a fixed reason word; guard output, the host alias and the command never reach the result, and a changed or failed check is a security stop that is never retried."
       AllowedSeatPort: "Given the installation's seat catalogue and policy.useFreeSeats, decide whether a dispatch seat (tool, model, variant) or a reviewer model may be used; with the flag false only seats that are all not free are allowed, and an unknown or mixed match is refused; a dispatch query that says the project does not allow free seats also refuses any seat the catalogue declares free or of mixed cost class."
       RunnerForAttemptPort: "Given the attempt's recorded runner block, return the runner that addresses the recorded host; a host that changed, was renamed or was removed is refused naming the recorded host, and a legacy attempt keeps the single legacy runner."
+      RunnerPreflightPort: "A zero-slot health probe of one (host, runner kind) pair: the runner endpoint answers, the runner CLI loads where one applies, and the host's held reservations fit its lane budget; it holds no reservation, dispatches nothing and never throws, and the caller bounds it with a time limit."
       RunnerForHostNamePort: "Given the current installation's host by name alone, resolve the runner from that host's own declared port, auth file and capabilities; an unknown, invalid or accessor-carrying host is refused naming the cause, never a fallback to another host, port, auth file or capability profile."
       LaneDiffCheckPort: "Before any edit-only commit, collect a worktree's tracked and untracked changes against the base and run the pure lane diff check: allowed path prefixes from the frozen brief, fixed and policy protected paths, and secret patterns on added lines; findings carry path, line and rule name only, never a matched value."
       GatePredicatePort: "Evaluate a frozen acceptance spec on an attempt's worktree host: the commit since the base at the candidate head with a clean tree and the lane diff check first, then the fixed argv commands with their declared coverage, independent ones run concurrently within the gate slot budget; the verdict is the first predicate in declared order that does not pass, and results after it are discarded; results carry no command output."
@@ -753,6 +763,7 @@ bounded_contexts:
       AcceptanceAssessmentPort: "Consume the evidence context's exact-head assessment without importing its repositories or mutating its aggregates."
       AcceptanceEvidencePort: "Consume the evidence context's exact-head assessment to authorize merge actions."
       ReviewRequestPort: "Request a read-only review of one kind (brief-check, code-review, pre-merge or brief-verify) under the conductor's request id for one receipt subject (an attempt at one exact head, a chain at its integration head, or a brief package digest at its base commit; brief-verify only for a brief), and find the receipt recorded for a request id; a review that recorded nothing is no-receipt, a refusal before any review is refused, anything unestablished is unknown, and read the latest receipt of one kind for a subject; an unknown subject kind is never a pass; reason codes only."
+      CiFailureDetailsPort: "Read why the CI of one exact head failed: the failure class (quality-only, other, unknown) and a bounded, screened list of quality issues; unknown is never a quality failure."
       CiStatePort: "Read the CI state of one exact head (pending, passed, failed, unknown) with a reason code through the evidence context; unknown is never a pass."
       ReviewAssessmentPort: "Open the evidence context's assessment for one attempt at one exact head before a conductor review; opened or existing is open, anything else is unavailable with a reason code."
       AutoMergeAttemptPort: "Merge one accepted attempt at its collected head under policy.autoMerge, or route the exception by the auto-merge plan's fixed and configured rules; off reads nothing else and writes nothing; unknown is never eligible, and a named one-way door or a high-risk lane without the opt-in is never merged by policy."
@@ -918,6 +929,7 @@ bounded_contexts:
       RecordWorkOrderingComparisonPort: "Compare the latest recorded work-ordering suggestion with the lane starts since it and append one comparison entry to WorkOrderingJournalPort; a source that cannot be read marks the comparison incomplete, never zero, and nothing else is written."
       ReportWorkOrderingMetricsPort: "Read-only metrics report over the work-ordering journal, wave-1 agreement and the phase gate; when any source is not read the report is marked incomplete and the gate stays unknown, never eligible."
       WatchLaneRunPort: "One bounded read of a lane run's redacted output stream after a cursor; a missing run, an expired cursor, an unreadable stream and an exhausted call budget are each their own result and never an empty ok, and no input value is echoed into a refusal."
+      LabelLaneRunParkPort: "Record the operator's label of a parked run's current park as a journal append, only while the run's latest conduct entry is still the park the caller named by its parkCount, checked again under the journal's guard; the run record is never written and no run lease is taken; an unknown label, an unparked run, an unknown run and a park that changed are each their own result."
       AdvisoryStorePort: "Load and save the persistent advisory-condition records keyed by project and invariant, with a monotonic revision; an unreadable or unknown-version store is reported as such and never as empty, a stale revision is a conflict, and a record grants and blocks nothing."
       PlaybookProbePort: "Read-only probes for the Lane Doctor's code-defined playbooks (gate slots and pass latency); a probe that cannot be read is reported unavailable and never as a healthy value, and no probe changes run state or takes the conductor driver lock."
     adapter_bindings:
@@ -944,11 +956,14 @@ bounded_contexts:
       - { adapter: BriefAuthoringAdapter, implements: BriefAuthoringPort, integration: reviewed-harness-hand-written-file-or-read-only-brief-author-seat }
       - { adapter: ExecutionRunnerAdapter, implements: ExecutionRunnerPort, integration: reviewed-ocm-run-subprocess }
       - { adapter: AgyRunnerAdapter, implements: ExecutionRunnerPort, integration: reviewed-agy-run-subprocess-behind-runner-mode }
+      - { adapter: AgyGuardAdapter, implements: AgyGuardPort, integration: batch-mode-ssh-guard-command-over-local-executor }
+      - { adapter: AgyBranchHandoffAdapter, implements: AgyBranchHandoffPort, integration: bundle-over-command-executors-source-agy-relay }
       - { adapter: SandboxRunnerAdapter, implements: ExecutionRunnerPort, integration: disposable-sandbox-driver }
       - { adapter: RunnerSelectorAdapter, implements: RunnerSelectorPort, integration: installation-host-structural-selection }
       - { adapter: AllowedSeatAdapter, implements: AllowedSeatPort, integration: installation-seat-catalogue-structural-check }
       - { adapter: RunnerForAttemptAdapter, implements: RunnerForAttemptPort, integration: per-host-cached-ocm-run-adapters-with-confirm-or-unknown }
       - { adapter: RunnerForAttemptAdapter, implements: RunnerForHostNamePort, integration: per-host-cached-ocm-run-adapters-with-confirm-or-unknown }
+      - { adapter: RunnerPreflightAdapter, implements: RunnerPreflightPort, integration: injected-tunnel-state-agy-run-check-and-reservation-count }
       - { adapter: LaneDiffCheckAdapter, implements: LaneDiffCheckPort, integration: injected-command-executor-git-collection }
       - { adapter: GatePredicateAdapter, implements: GatePredicatePort, integration: injected-command-executor-gate-predicates }
       - { adapter: OpencodeApiUsageAdapter, implements: UsagePort, integration: ocm-run-usage-read-over-the-dispatch-route }
@@ -988,6 +1003,9 @@ bounded_contexts:
         implements: ReviewRequestPort
         integration: in-process
         delegates_to: [evidence-and-acceptance/RequestIndependentReviewPort, evidence-and-acceptance/InspectAcceptanceEvidencePort]
+      - adapter: CiFailureDetailsAdapter
+        implements: CiFailureDetailsPort
+        integration: reviewed-github-cli-subprocess
       - adapter: CiStateAdapter
         implements: CiStatePort
         integration: in-process
@@ -1175,9 +1193,9 @@ bounded_contexts:
         entities: [EvidenceAssessment, VerificationReceipt, ReviewReceipt, FindingDisposition]
         value_objects: [AssessmentState, EvidenceResult, FindingState, AcceptanceReceipt, EvidenceScope, ReceiptSubjectKind]
       application:
-        use_cases: [RequestVerificationUseCase, RequestIndependentReviewUseCase, RecordVerificationReceiptUseCase, RecordReviewReceiptUseCase, RecordFindingDispositionUseCase, AssessHeadAcceptanceUseCase, InspectAcceptanceEvidenceUseCase, InspectHeadCiStateUseCase, OpenEvidenceAssessmentUseCase]
+        use_cases: [RequestVerificationUseCase, RequestIndependentReviewUseCase, RecordVerificationReceiptUseCase, RecordReviewReceiptUseCase, RecordFindingDispositionUseCase, RecordReviewSupersessionUseCase, AssessHeadAcceptanceUseCase, InspectAcceptanceEvidenceUseCase, InspectHeadCiStateUseCase, OpenEvidenceAssessmentUseCase]
         ports:
-          in: [RequestVerificationPort, RequestIndependentReviewPort, RecordVerificationReceiptPort, RecordReviewReceiptPort, RecordFindingDispositionPort, AssessHeadAcceptancePort, InspectAcceptanceEvidencePort, InspectHeadCiStatePort, OpenEvidenceAssessmentPort]
+          in: [RequestVerificationPort, RequestIndependentReviewPort, RecordVerificationReceiptPort, RecordReviewReceiptPort, RecordFindingDispositionPort, RecordReviewSupersessionPort, AssessHeadAcceptancePort, InspectAcceptanceEvidencePort, InspectHeadCiStatePort, OpenEvidenceAssessmentPort]
           out: [EvidenceAssessmentRepositoryPort, EvidenceArchivePort, VerificationExecutorPort, ForgeEvidencePort, IndependentReviewPort, OwnerDecisionPort, AttemptOwnerDecisionPort, AttemptDiffFactsPort, CommandExecutorPort, EvidenceSeatPolicyPort]
       infrastructure:
         adapters: [EvidenceAssessmentRepositoryAdapter, EvidenceArchiveAdapter, VerificationExecutorAdapter, ForgeEvidenceAdapter, IndependentReviewAdapter, OwnerDecisionAdapter, AttemptOwnerDecisionAdapter, LocalExecutor, SshExecutor, EvidenceSeatPolicyAdapter]
@@ -1187,6 +1205,7 @@ bounded_contexts:
       RecordVerificationReceiptPort: "Validate and retain a completed check's subject, host, procedure, exit result and evidence reference without treating launch as completion; a receipt subject is attempt (project, attempt, exact head), chain (project, chain name, integration head) or brief (project, brief package digest, base commit), a receipt recorded without a subject reads as attempt, and an unknown subject kind is refused, never a pass."
       RecordReviewReceiptPort: "Retain one subject's reviewer identity, read-only capability, review kind (brief-check, code-review, pre-merge or brief-verify), findings and source evidence; a receipt subject is attempt (project, attempt, exact head), chain (project, chain name, integration head) or brief (project, brief package digest, base commit), brief-verify only on a brief subject; a receipt recorded without a subject reads as attempt, an unknown subject kind is refused, and a purported independent review by the same model is rejected."
       RecordFindingDispositionPort: "Record a fix or evidence-backed refutation of a specific finding while preserving unresolved findings."
+      RecordReviewSupersessionPort: "Record that a failed review receipt was discarded for an unresolvable citation and its head re-reviewed, as its own fact on the assessment and never as a finding disposition; the receipt stops counting only once a later receipt for the same head and kind has passed, and until then it keeps blocking acceptance."
       AssessHeadAcceptancePort: "Evaluate every required check and finding against the current head and policy; issue a scoped acceptance receipt or explicit blockers."
       InspectAcceptanceEvidencePort: "Return assessment revisions and receipt provenance by subject (attempt, chain or brief), including stale, missing and unknown evidence; a receipt recorded without a subject reads as attempt, and an unknown subject kind is reported as unknown, never a pass."
       InspectHeadCiStatePort: "Read the CI state of one exact head through the forge without mutating anything: pending, passed, failed or unknown with a reason code; an unbound forge, an invalid head, an unreadable forge, no checks or an answer for another head is unknown, never a pass."

@@ -8,6 +8,7 @@
 import { copyDecisions } from './decision-consumers.js';
 import {
   AGY_ACKNOWLEDGEMENT_KEYS,
+  AGY_GUARD_KEYS,
   AGY_HOST_RUNNER_KEYS,
   AUTO_MERGE_KEYS,
   BOARD_KEYS,
@@ -16,6 +17,7 @@ import {
   CHAIN_STEP_KEYS,
   CI_RUNNER_SLOT_KEYS,
   CONDUCTOR_KEYS,
+  CONDUCTOR_WORK_ORDERS_KEYS,
   CONDUCTOR_REAPER_ARCHIVE_KEYS,
   CONDUCTOR_REAPER_DISK_KEYS,
   CONDUCTOR_REAPER_KEYS,
@@ -60,6 +62,7 @@ import {
 import { isPlainRecord, readOwnDataProperty } from './policy-read.js';
 import type {
   AgyAcknowledgement,
+  AgyGuardSection,
   AutoMergePolicy,
   BoardPolicySection,
   ChainsSection,
@@ -69,6 +72,7 @@ import type {
   ConductorReaperExtraRoot,
   ConductorReaperDiskPolicy,
   ConductorReaperPolicy,
+  ConductorWorkOrdersPolicy,
   ConductorReaperWorktreePolicy,
   DaemonSection,
   DaemonShadowSection,
@@ -220,6 +224,7 @@ function serializeHostRunner(runner: HostRunnerSection): Record<string, unknown>
     gateSlot: (gateSlot) => serializeByKeys(gateSlot as GateSlotSection, GATE_SLOT_KEYS),
     agyAcknowledgement: (acknowledgement) =>
       serializeByKeys(acknowledgement as AgyAcknowledgement, AGY_ACKNOWLEDGEMENT_KEYS),
+    guard: (guard) => serializeByKeys(guard as AgyGuardSection, AGY_GUARD_KEYS),
   });
 }
 
@@ -317,6 +322,7 @@ function serializeConductorPolicy(
 ): Record<string, unknown> {
   return serializeByKeys(conductor, CONDUCTOR_KEYS, {
     reaper: (reaper) => serializeConductorReaper(reaper as ConductorReaperPolicy),
+    workOrders: (workOrders) => serializeByKeys(workOrders as ConductorWorkOrdersPolicy, CONDUCTOR_WORK_ORDERS_KEYS),
   });
 }
 

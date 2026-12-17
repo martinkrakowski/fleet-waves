@@ -775,6 +775,8 @@ export function composeExecution(input: ComposeExecutionInput) {
   });
 
   const execution = {
+    /** C4: the command executor of a named lane-runner host; the runner preflight's CLI check runs through it. */
+    executorForHostName,
     freeSeatBar,
     seatCatalog: seatCatalogForFreeSeats,
     lanePlanRepository,

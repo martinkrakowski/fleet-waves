@@ -13,6 +13,8 @@ import type { AttemptDiffFactsPort, AttemptDiffFactsResult } from '../../ports/o
 import type { ForgeEvidencePort } from '../../ports/out/ForgeEvidencePort.out-port.js';
 import { AssessHeadAcceptanceUseCase } from '../AssessHeadAcceptanceUseCase.use-case.js';
 import { RecordFindingDispositionUseCase } from '../RecordFindingDispositionUseCase.use-case.js';
+import { RecordReviewSupersessionUseCase } from '../RecordReviewSupersessionUseCase.use-case.js';
+import { isFullyDispositioned } from '../../../domain/review-selection.js';
 
 const HEAD = '1111111111111111111111111111111111111111';
 const OTHER_HEAD = '2222222222222222222222222222222222222222';
@@ -1162,5 +1164,75 @@ describe('AssessHeadAcceptanceUseCase zero-finding pass and the attempt diff fac
     const port = portOf({ outcome: 'unavailable', reason: 'unreadable' });
     await assess(port, sampleRecord({ attemptId: 'chain:proj-1:c1' }));
     expect(port.calls).toEqual([]);
+  });
+});
+
+describe('a receipt superseded by a citation re-review (CRI C7)', () => {
+  const failed = independentReviewReceiptWithFindings([finding('rr-1:f-1')], { id: 'rr-1', result: 'fail' });
+  const secondOf = (result: 'pass' | 'fail', findings: readonly ReviewFindingRecord[]) =>
+    independentReviewReceiptWithFindings(findings, { id: 'rr-2', result });
+  const assessOf = (repo: EvidenceAssessmentRepositoryPort) =>
+    new AssessHeadAcceptanceUseCase({ repo, attemptOwnerDecisionPort: NO_OWNER_DECISIONS }).assessHeadAcceptance({
+      assessmentId: 'asm-1', candidateHeadSha: HEAD, policyRevision: 'pol-1',
+    });
+  const supersede = (repo: EvidenceAssessmentRepositoryPort) =>
+    new RecordReviewSupersessionUseCase({ repo }).recordReviewSupersession({
+      assessmentId: 'asm-1', receiptId: 'rr-1', candidateHeadSha: HEAD, supersedingReviewKey: 'run/r0/code-review/0@aaaaaaaaaaaa/retry1',
+    });
+
+  it('the re-review is unavailable: the superseded receipt keeps blocking, so the head is NOT accepted', async () => {
+    const repo = new InMemoryAssessmentRepo([sampleRecord({ reviewReceipts: [failed] })]);
+    expect((await supersede(repo)).outcome).toBe('recorded');
+    const result = await assessOf(repo);
+    expect(result.outcome).toBe('blocked');
+    const stored = await repo.findAssessmentById('asm-1');
+    expect(stored?.supersededReviewReceipts).toEqual([expect.objectContaining({ receiptId: 'rr-1' })]);
+    expect(stored?.reviewReceipts).toHaveLength(1);
+    expect(stored?.findingDispositions).toEqual([]);
+  });
+
+  it('the re-review passes: the head is accepted, with both receipts kept for audit', async () => {
+    const repo = new InMemoryAssessmentRepo([sampleRecord({ reviewReceipts: [failed, secondOf('pass', [])] })]);
+    await supersede(repo);
+    const result = await assessOf(repo);
+    expect(result.outcome).toBe('accepted');
+    expect((await repo.findAssessmentById('asm-1'))?.reviewReceipts).toHaveLength(2);
+  });
+
+  it('a passing receipt recorded BEFORE the superseded one does not clear it', async () => {
+    const earlierPass = secondOf('pass', []);
+    const repo = new InMemoryAssessmentRepo([sampleRecord({ reviewReceipts: [earlierPass, { ...failed, id: 'rr-1' }] })]);
+    await supersede(repo);
+    expect((await assessOf(repo)).outcome).toBe('blocked');
+  });
+
+  it('the re-review fails: the head is still blocked', async () => {
+    const repo = new InMemoryAssessmentRepo([sampleRecord({ reviewReceipts: [failed, secondOf('fail', [finding('rr-2:f-1')])] })]);
+    await supersede(repo);
+    const result = await assessOf(repo);
+    expect(result.outcome).toBe('blocked');
+    if (result.outcome === 'blocked') {
+      expect(result.blockers.join(' ')).toContain('rr-2:f-1');
+    }
+  });
+
+  it('supersession touches no disposition: a failed receipt is still not fully dispositioned', async () => {
+    const repo = new InMemoryAssessmentRepo([sampleRecord({ reviewReceipts: [failed] })]);
+    await supersede(repo);
+    const stored = (await repo.findAssessmentById('asm-1'))!;
+    expect(stored.findingDispositions).toEqual([]);
+    expect(isFullyDispositioned(stored.reviewReceipts[0]!, new Set(), new Set(['rr-1:f-1']))).toBe(false);
+  });
+
+  it('refuses a receipt the assessment does not hold and is idempotent for one it does', async () => {
+    const repo = new InMemoryAssessmentRepo([sampleRecord({ reviewReceipts: [failed] })]);
+    const unknown = await new RecordReviewSupersessionUseCase({ repo }).recordReviewSupersession({
+      assessmentId: 'asm-1', receiptId: 'nope', candidateHeadSha: HEAD, supersedingReviewKey: 'k',
+    });
+    expect(unknown.outcome).toBe('rejected');
+    await supersede(repo);
+    const again = await supersede(repo);
+    expect(again.outcome).toBe('recorded');
+    expect((await repo.findAssessmentById('asm-1'))?.supersededReviewReceipts).toHaveLength(1);
   });
 });
