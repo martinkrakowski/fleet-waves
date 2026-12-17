@@ -26,6 +26,7 @@ import { LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunStat
 import type { LaneRunStateValue } from '../../domain/value-objects/LaneRunState.vo.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
 import { laneRunOwnedPathsOverlap } from '../../domain/lane-run-packages.js';
+import { LANE_RUN_REVIEW_STATES, reviewQueueCap } from '../../domain/review-queue-cap.js';
 import { hostServesProject, isSoleOpencodeHost, noProjectHostDetail } from '../../domain/project-host-scope.js';
 import type { ProjectHostScope } from '../../domain/project-host-scope.js';
 import { isPlatformRepository } from '../../domain/ci-gate-parity.js';
@@ -92,6 +93,13 @@ export interface LaneRunAdmissionAdapterOptions {
    * `no-capacity`: a wait, never a park.
    */
   readonly admissionSerializer?: AdmissionSerializer;
+  /**
+   * F4: the number of review seats. A first start is deferred (`no-capacity`, a wait) while the
+   * unfinished reviews outnumber this times 3. Absent: no review queue cap. `reserveFirst` only.
+   */
+  readonly reviewSeatCount?: number;
+  /** F4: replaces the seat count times 3 as the review queue threshold. Read only with `reviewSeatCount`. */
+  readonly reviewQueueDepthOverride?: number;
   readonly newReservationId: () => string;
 }
 
@@ -106,6 +114,15 @@ interface ActiveRun {
   /** Holds a lane slot (a held reservation, or a record park the journal has moved past): counts against the caps. */
   readonly holdsSlot: boolean;
 }
+
+type AdmissionVerdict =
+  | { readonly blocked: true; readonly reason?: 'dependency-pending'; readonly blockers: LaneRunAdmissionBlockers }
+  | {
+      readonly blocked: false;
+      readonly blockers: LaneRunAdmissionBlockers;
+      readonly reviewQueueDepth: number;
+      readonly reviewRunIds: readonly string[];
+    };
 
 interface InFlightReservation {
   readonly attemptId: string;
@@ -134,6 +151,13 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
         ...(verdict.reason !== undefined ? { reason: verdict.reason } : {}),
         blockedBy: verdict.blockers,
       };
+    }
+    const reviewSeatCount = this.options.reviewSeatCount;
+    if (
+      reviewSeatCount !== undefined &&
+      reviewQueueCap(verdict.reviewQueueDepth, reviewSeatCount, this.options.reviewQueueDepthOverride) === 'defer'
+    ) {
+      return { outcome: 'no-capacity', blockedBy: { runIds: verdict.reviewRunIds, attemptIds: [] } };
     }
     const candidateHosts = this.options.candidateHosts ?? [];
     if (candidateHosts.length === 0) {
@@ -481,7 +505,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   private async admissionVerdict(
     workOrderId: string,
     excludeAttemptId: string,
-  ): Promise<{ blocked: boolean; reason?: 'dependency-pending'; blockers: LaneRunAdmissionBlockers }> {
+  ): Promise<AdmissionVerdict> {
     const [runs, heldReservations] = await Promise.all([
       this.options.runRepo.list(),
       this.options.executionJournal.listActiveReservations(),
@@ -528,12 +552,23 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     }
     const capVerdict = await this.projectCapVerdict(thisOrder, counting, inFlight);
     if (capVerdict.blocked) {
-      return capVerdict;
+      return { blocked: true, blockers: capVerdict.blockers };
     }
     // C1: a parked run holds no owned path: its resume re-checks the overlap (`resumePathsBusy`).
     const candidates = active.filter((entry) => entry.state !== 'parked');
     const blockers = await this.overlapBlockersOf(candidates, inFlight, thisOrder);
-    return { blocked: blockers.runIds.length > 0 || blockers.attemptIds.length > 0, blockers };
+    if (blockers.runIds.length > 0 || blockers.attemptIds.length > 0) {
+      return { blocked: true, blockers };
+    }
+    // F4: the unfinished reviews, from the same active runs; a parked run is waiting, not reviewing.
+    const reviewRunIds = [
+      ...new Set(
+        candidates
+          .filter((entry) => (LANE_RUN_REVIEW_STATES as readonly LaneRunStateValue[]).includes(entry.state))
+          .map((entry) => entry.run.runId),
+      ),
+    ].sort((left, right) => left.localeCompare(right));
+    return { blocked: false, blockers, reviewQueueDepth: reviewRunIds.length, reviewRunIds };
   }
 
   /**

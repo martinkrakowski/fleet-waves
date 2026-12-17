@@ -29,7 +29,7 @@ import { isPhantomGuardState } from '../../domain/phantom-run-guard.js';
 /** The most live (non-terminal) runs the invariants will assess. */
 export const INVARIANT_RUN_FACTS_MAX_RUNS = 512;
 /** The most runs, finished ones included, the probe will read journals for; beyond it the store is unassessable. */
-export const INVARIANT_RUN_STORE_MAX_RUNS = 4096;
+export const INVARIANT_RUN_STORE_MAX_RUNS = 20_000;
 
 export interface InvariantRunFacts {
   /** Runs in the gating stage, with the time of their latest conduct entry. */
