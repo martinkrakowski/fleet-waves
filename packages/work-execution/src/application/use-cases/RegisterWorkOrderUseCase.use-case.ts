@@ -51,6 +51,7 @@ import type {
   HeldWorkOrderRequestSnapshot,
   OverlapBlockerKind,
 } from '../../domain/held-work-order.js';
+import { PARK_LABELS, parkLabelOf } from '../../domain/park-label.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
 import type {
@@ -69,6 +70,7 @@ import type {
   RecordHoldIntentResult,
 } from '../ports/out/HeldWorkOrderRepositoryPort.out-port.js';
 import type { LanePlanRepositoryPort } from '../ports/out/LanePlanRepositoryPort.out-port.js';
+import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
@@ -98,6 +100,11 @@ export interface RegisterWorkOrderDependencies {
   readonly heldWorkOrderRepo?: HeldWorkOrderRepositoryPort;
   /** Runs, attempts and journal entries bind a pull request to a work order. */
   readonly runRepo?: Pick<LaneRunRepositoryPort, 'list'>;
+  /**
+   * With `runRepo`, enables the park-label gate: a work order whose latest run is parked without a
+   * C8 park label is refused. Either one absent leaves registration unchanged.
+   */
+  readonly runJournal?: Pick<LaneRunJournalPort, 'listForRun'>;
   readonly attemptRepo?: Pick<AttemptRepositoryPort, 'listAttemptsByWorkOrder'>;
   readonly executionJournal?: Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'>;
   /** The request digest function; defaults to the pure SHA-256 of the domain. */
@@ -734,6 +741,11 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       ownedPaths: normalizedOwnedPaths,
     };
 
+    const parkRefusal = await this.checkUnlabelledPark(request.workOrderId);
+    if (parkRefusal !== null) {
+      return parkRefusal;
+    }
+
     // F129: a replayed intent or a held registration with a changed request is
     // refused here, before any forge call and before anything is written. A
     // changed request whose recorded blocker is proven released supersedes the
@@ -1356,6 +1368,57 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       }
     }
     return null;
+  }
+
+  /**
+   * Refuses when the work order's latest run (highest run id) is parked and its journal carries no
+   * known C8 park label; an unreadable journal counts as unlabelled. Needs both `runRepo` and
+   * `runJournal`; nothing is written either way.
+   */
+  private async checkUnlabelledPark(workOrderId: string): Promise<RegisterWorkOrderResult | null> {
+    const deps = this.deps;
+    if (deps?.runRepo === undefined || deps.runJournal === undefined) {
+      return null;
+    }
+    let latest: { readonly runId: string; readonly parked: unknown } | null = null;
+    try {
+      const runs: unknown = await deps.runRepo.list();
+      if (!Array.isArray(runs)) {
+        return { outcome: 'refused', reason: 'store-unavailable' };
+      }
+      for (const run of runs as readonly { readonly runId?: unknown; readonly workOrderId?: unknown; readonly parked?: unknown }[]) {
+        if (
+          run !== null &&
+          typeof run === 'object' &&
+          run.workOrderId === workOrderId &&
+          typeof run.runId === 'string' &&
+          (latest === null || compareCodeUnits(run.runId, latest.runId) > 0)
+        ) {
+          latest = { runId: run.runId, parked: run.parked };
+        }
+      }
+    } catch {
+      return { outcome: 'refused', reason: 'store-unavailable' };
+    }
+    if (latest === null || latest.parked === null || latest.parked === undefined) {
+      return null;
+    }
+    const refusal: RegisterWorkOrderResult = {
+      outcome: 'refused',
+      reason: 'unlabelled-park-redispatch',
+      workOrderId,
+      runId: latest.runId,
+    };
+    try {
+      const entries: unknown = await deps.runJournal.listForRun(latest.runId);
+      if (!Array.isArray(entries)) {
+        return refusal;
+      }
+      const label = parkLabelOf(entries, latest.runId);
+      return (PARK_LABELS as readonly string[]).includes(label) ? null : refusal;
+    } catch {
+      return refusal;
+    }
   }
 
   /**
