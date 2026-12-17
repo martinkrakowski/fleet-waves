@@ -169,6 +169,69 @@ describe('yield-check', () => {
     expect(Object.values(result.stageHistogram ?? {}).every((count) => count === 2)).toBe(true);
   });
 
+  it('stageHistogram keys stay in code-unit ascending order when legal stages are inserted in reverse', () => {
+    // Insertion order is the reverse of code-unit order: at the second character
+    // '-' (U+002D) < '0' (U+0030) < 'a' (U+0061), so compareStrings gives a-, a0, aa.
+    const heads = [
+      ...repeat(4, () => fail('aa', 'type-error')),
+      ...repeat(3, () => fail('a0', 'type-error')),
+      ...repeat(3, () => fail('a-', 'type-error')),
+    ];
+    const result = evaluate(window(4, 0, heads));
+    if (result.verdict !== 'fail') throw new Error('expected fail');
+    expect(Object.keys(result.stageHistogram ?? {})).toEqual(['a-', 'a0', 'aa']);
+    // `toEqual` on the object does not pin key order; compare the key list explicitly.
+    expect(Object.keys(result.stageHistogram ?? {})).not.toEqual(['aa', 'a0', 'a-']);
+    const histogram = result.stageHistogram as Record<string, number>;
+    expect(histogram['a-']).toBe(3);
+    expect(histogram['a0']).toBe(3);
+    expect(histogram['aa']).toBe(4);
+  });
+
+  it('stage evidence sorts by descending count then code-unit name, truncates at the evidence cap by tie-break, and refuses mixed-case stage names', () => {
+    // The three-way tie (count 2) is inserted as c-tie, b-tie, a-tie — the reverse
+    // of compareStrings order — so the tie-break, not insertion order, picks the winners.
+    const heads = [
+      ...repeat(2, () => fail('c-tie', 'type-error')),
+      ...repeat(2, () => fail('b-tie', 'type-error')),
+      ...repeat(2, () => fail('a-tie', 'type-error')),
+      ...repeat(4, () => fail('y-next', 'type-error')),
+      ...repeat(5, () => fail('z-top', 'type-error')),
+    ];
+    const result = evaluate(window(4, 0, heads));
+    if (result.verdict !== 'fail') throw new Error('expected fail');
+    expect(Object.keys(result.stageHistogram ?? {})).toEqual(['a-tie', 'b-tie', 'c-tie', 'y-next', 'z-top']);
+    const histogram = result.stageHistogram as Record<string, number>;
+    expect(histogram['a-tie']).toBe(2);
+    expect(histogram['b-tie']).toBe(2);
+    expect(histogram['c-tie']).toBe(2);
+    expect(histogram['y-next']).toBe(4);
+    expect(histogram['z-top']).toBe(5);
+    // Evidence has exactly INVARIANT_EVIDENCE_MAX_ITEMS entries: count wins over
+    // name (z-top, y-next first), the tie keeps a-tie and b-tie by code-unit order,
+    // and c-tie is dropped by the slice at the evidence cap.
+    expect(result.evidence).toEqual([
+      'check=yield-check',
+      'lane-hours=4',
+      'heads=15',
+      'failed=15',
+      'stage:z-top=5',
+      'stage:y-next=4',
+      'stage:a-tie=2',
+      'stage:b-tie=2',
+    ]);
+    expect(result.evidence).not.toContain('stage:c-tie=2');
+
+    // Mixed-case refusal: one uppercase token turns the whole window into malformed-record.
+    const mixedCase = [
+      ...repeat(10, () => fail('a-stage', 'type-error')),
+      fail('Z-stage', 'type-error'),
+    ];
+    expect(evaluate(window(4, 0, mixedCase))).toEqual(refused('malformed-record'));
+    // Control: the same 10 a-stage heads without Z-stage fail, so the uppercase head is the only refusal cause.
+    expect(evaluate(window(4, 0, repeat(10, () => fail('a-stage', 'type-error')))).verdict).toBe('fail');
+  });
+
   it('refuses null and undefined input as invalid-input', () => {
     expect(evaluate(null)).toEqual(refused('invalid-input'));
     expect(evaluate(undefined)).toEqual(refused('invalid-input'));

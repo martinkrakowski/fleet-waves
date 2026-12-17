@@ -242,12 +242,23 @@ const HANDOFF_KEYS = [
 const LANE_HOST_REQUIRED_KEYS = ['kind', 'remotePort', 'host', 'hostName', 'agent', 'model', 'variant'] as const;
 const LANE_HOST_OPTIONAL_KEYS = ['useFreeSeats'] as const;
 
-/** A relay path: length 2..512, checked before the segment split, then normalised absolute. */
+/** True when `value` holds a control code unit (below 32, or 127). */
+function hasControlCodeUnit(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const unit = value.charCodeAt(index);
+    if (unit < 32 || unit === 127) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** A relay path: length 2..512, checked before the segment split, then normalised absolute, no control code unit. */
 function isRelayHandoffPath(value: unknown): value is string {
   if (typeof value !== 'string' || value.length < 2 || value.length > 512) {
     return false;
   }
-  if (!value.startsWith('/')) {
+  if (!value.startsWith('/') || hasControlCodeUnit(value)) {
     return false;
   }
   const segments = value.split('/').slice(1);
@@ -270,13 +281,7 @@ function isNullableShortText(value: unknown): boolean {
   if (typeof value !== 'string' || value.length < 1 || value.length > 200) {
     return false;
   }
-  for (let index = 0; index < value.length; index += 1) {
-    const unit = value.charCodeAt(index);
-    if (unit < 32 || unit === 127) {
-      return false;
-    }
-  }
-  return true;
+  return !hasControlCodeUnit(value);
 }
 
 const HEAD_PATTERN = /^[0-9a-f]{40}$/;
@@ -289,63 +294,73 @@ function isRealGuardTimestamp(value: string): boolean {
   return !Number.isNaN(parsed.getTime()) && parsed.toISOString() === value;
 }
 
+/** A null remote port, or an integer in 1..65535 that is not `-0`. */
+function isValidOptionalRemotePort(value: unknown): boolean {
+  if (value === null) {
+    return true;
+  }
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= 1 &&
+    value <= 65535 &&
+    !Object.is(value, -0)
+  );
+}
+
+/** A null host, or a 1..128 code unit string that is a safe ssh host. */
+function isValidOptionalSshHost(value: unknown): boolean {
+  if (value === null) {
+    return true;
+  }
+  return typeof value === 'string' && value.length >= 1 && value.length <= 128 && isSafeSshHost(value);
+}
+
+/** A null host name, or a valid host name string. */
+function isValidOptionalHostName(value: unknown): boolean {
+  return value === null || (typeof value === 'string' && isValidHostName(value));
+}
+
+/** The `agent`, `model` and `variant` fields are each null or short control-free text. */
+function areValidSeatStrings(snap: Record<string, unknown>): boolean {
+  return (
+    isNullableShortText(snap.agent) &&
+    isNullableShortText(snap.model) &&
+    isNullableShortText(snap.variant)
+  );
+}
+
 /** Reads the handoff lane host; `null` is invalid. Fixed-shape input, constant cost. */
 function readHandoffLaneHost(value: unknown): AttemptRunnerRecord | null {
-    const laneHostSnap = readPlainRecordWithOptionalKeys(
-      value,
-      LANE_HOST_REQUIRED_KEYS,
-      LANE_HOST_OPTIONAL_KEYS,
-    );
-    if (laneHostSnap === null) {
-      return null;
-    }
-    // `kind` is never defaulted: a missing, `agy` or wrong-case value is invalid.
-    if (laneHostSnap.kind !== 'opencode') {
-      return null;
-    }
-    const remotePort = laneHostSnap.remotePort;
-    if (
-      remotePort !== null &&
-      (!Number.isInteger(remotePort) ||
-        (remotePort as number) < 1 ||
-        (remotePort as number) > 65535 ||
-        Object.is(remotePort, -0))
-    ) {
-      return null;
-    }
-    const host = laneHostSnap.host;
-    if (
-      host !== null &&
-      (typeof host !== 'string' || host.length < 1 || host.length > 128 || !isSafeSshHost(host))
-    ) {
-      return null;
-    }
-    const hostName = laneHostSnap.hostName;
-    if (hostName !== null && (typeof hostName !== 'string' || !isValidHostName(hostName))) {
-      return null;
-    }
-    for (const field of ['agent', 'model', 'variant'] as const) {
-      if (!isNullableShortText(laneHostSnap[field])) {
-        return null;
-      }
-    }
-    if (Object.hasOwn(laneHostSnap, 'useFreeSeats')) {
-      if (typeof laneHostSnap.useFreeSeats !== 'boolean') {
-        return null;
-      }
-    }
-    return Object.freeze({
-      kind: 'opencode',
-      remotePort: remotePort as number | null,
-      host: host as string | null,
-      hostName: hostName as string | null,
-      agent: laneHostSnap.agent as string | null,
-      model: laneHostSnap.model as string | null,
-      variant: laneHostSnap.variant as string | null,
-      ...(Object.hasOwn(laneHostSnap, 'useFreeSeats')
-        ? { useFreeSeats: laneHostSnap.useFreeSeats as boolean }
-        : {}),
-    });
+  const laneHostSnap = readPlainRecordWithOptionalKeys(
+    value,
+    LANE_HOST_REQUIRED_KEYS,
+    LANE_HOST_OPTIONAL_KEYS,
+  );
+  // `kind` is never defaulted: a missing, `agy` or wrong-case value is invalid.
+  if (laneHostSnap === null || laneHostSnap.kind !== 'opencode') {
+    return null;
+  }
+  const hasFreeSeats = Object.hasOwn(laneHostSnap, 'useFreeSeats');
+  if (
+    !isValidOptionalRemotePort(laneHostSnap.remotePort) ||
+    !isValidOptionalSshHost(laneHostSnap.host) ||
+    !isValidOptionalHostName(laneHostSnap.hostName) ||
+    !areValidSeatStrings(laneHostSnap) ||
+    (hasFreeSeats && typeof laneHostSnap.useFreeSeats !== 'boolean')
+  ) {
+    return null;
+  }
+  return Object.freeze({
+    kind: 'opencode',
+    remotePort: laneHostSnap.remotePort as number | null,
+    host: laneHostSnap.host as string | null,
+    hostName: laneHostSnap.hostName as string | null,
+    agent: laneHostSnap.agent as string | null,
+    model: laneHostSnap.model as string | null,
+    variant: laneHostSnap.variant as string | null,
+    ...(hasFreeSeats ? { useFreeSeats: laneHostSnap.useFreeSeats as boolean } : {}),
+  });
 }
 
 /** Validates the head and timestamp fields of a handoff snapshot. */
