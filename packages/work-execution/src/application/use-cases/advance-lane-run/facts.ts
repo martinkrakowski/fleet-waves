@@ -41,7 +41,7 @@ import type {
 import { laneRunAttemptPhaseOf } from '../../../domain/lane-run-decider.js';
 import { implementerRoleFor } from '../../../domain/lane-run-transitions.js';
 import { stopReasonOf, type SameModelFamily } from '../../../domain/seat-selection.js';
-import { selectImplementerSeatFromLane } from '../gather-seat-selection-facts.js';
+import { noOpFixSeatIndexesOf, selectImplementerSeatFromLane } from '../gather-seat-selection-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
@@ -766,11 +766,17 @@ export function implementerSeatOf(
     const inPlan = Number.isSafeInteger(recorded.seatIndex) &&
       recorded.seatIndex >= 0 &&
       recorded.seatIndex < planResult.value.getSeats(role).length;
-    const recordedSeat = inPlan ? planResult.value.getSeats(role)[recorded.seatIndex] : undefined;
-    if (recordedSeat !== undefined && !freeSeatBar.includes(recordedSeat.id)) {
-      return { ok: true, seatIndex: recorded.seatIndex };
+    const alreadyNoOp =
+      inPlan &&
+      role === 'fix' &&
+      noOpFixSeatIndexesOf(attemptRecords, entries, record.runId, selectionRound).includes(recorded.seatIndex);
+    if (!alreadyNoOp) {
+      const recordedSeat = inPlan ? planResult.value.getSeats(role)[recorded.seatIndex] : undefined;
+      if (recordedSeat !== undefined && !freeSeatBar.includes(recordedSeat.id)) {
+        return { ok: true, seatIndex: recorded.seatIndex };
+      }
+      return recordedSeat !== undefined ? { ok: false, transient: true } : { ok: false };
     }
-    return recordedSeat !== undefined ? { ok: false, transient: true } : { ok: false };
   }
   if (planResult.value.getSeats('review').length > 0 && sameFamily === undefined) {
     return { ok: false, transient: true };

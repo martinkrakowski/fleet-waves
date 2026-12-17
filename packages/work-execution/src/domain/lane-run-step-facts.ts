@@ -1014,11 +1014,11 @@ function parseSeatAdvanceDetail(detail: string | null): LaneRunRecordedSeatAdvan
 }
 
 /**
- * The latest recorded seat advance for `round` (G11a): the LAST final
- * `refused` result of a step key at that round whose detail is a
- * `next-seat-` token. Journal order decides, so a later failure's advance
- * supersedes an earlier one and no other reader may re-derive the seat
- * independently. A run id that is not a run id, or no token, reads `none`.
+ * The latest unconsumed recorded seat advance for `round` (G11a): the LAST
+ * final `refused` result of a step key at that round whose detail is a
+ * `next-seat-` token, cleared once a later `dispatch` or `stop` completes at
+ * that round (the chosen seat started or ended, so the advance was spent).
+ * A run id that is not a run id, or no unconsumed token, reads `none`.
  */
 export function laneRunRecordedSeatAdvance(
   entries: readonly LaneRunJournalEntryRecord[],
@@ -1030,11 +1030,18 @@ export function laneRunRecordedSeatAdvance(
   }
   let latest: LaneRunRecordedSeatAdvance = { kind: 'none' };
   for (const entry of entries) {
-    if (entry.kind !== 'result' || entry.outcome !== 'refused' || entry.runId !== runId) {
+    if (entry.kind !== 'result' || entry.runId !== runId) {
       continue;
     }
     const parsed = entry.key === null ? null : parseLaneRunKey(entry.key);
     if (parsed === null || parsed.kind !== 'step' || parsed.runId !== runId || parsed.round !== round) {
+      continue;
+    }
+    if (entry.outcome === 'completed' && (parsed.step === 'dispatch' || parsed.step === 'stop')) {
+      latest = { kind: 'none' };
+      continue;
+    }
+    if (entry.outcome !== 'refused') {
       continue;
     }
     const advance = parseSeatAdvanceDetail(entry.detail);
