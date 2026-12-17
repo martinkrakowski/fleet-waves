@@ -1012,13 +1012,13 @@ describe('SR4a2 — implementerSeatOf over the shared seat gathering', () => {
       ok: true,
       seatIndex: 1,
     });
-    // A plan with review seats fails closed without a family comparator.
+    // A plan with review seats fails closed without a family comparator (transient: resumable once wired).
     const withReview = {
       ...twoSeatsPlan,
       review: [{ id: 'rv-1', model: 'review-model-1', tool: 'review-cli' }],
     };
     const reviewing = attemptFixture({ seatPlan: withReview });
-    expect(implementerSeatOf(runRecord(), 'running', [], [reviewing])).toEqual({ ok: false });
+    expect(implementerSeatOf(runRecord(), 'running', [], [reviewing])).toEqual({ ok: false, transient: true });
     expect(implementerSeatOf(runRecord(), 'running', [], [reviewing], (l, r) => l === r)).toEqual({
       ok: true,
       seatIndex: 1,

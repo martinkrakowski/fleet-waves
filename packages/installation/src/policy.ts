@@ -1140,6 +1140,7 @@ export const CONDUCTOR_DESTRUCTIVE_REPAIR_KINDS: readonly ConductorReaperRepairK
 export const CONDUCTOR_MINUTE_BOUNDS = Object.freeze({
   stopGraceMinutes: Object.freeze({ min: 5, max: 480 }),
   phantomRunGraceMinutes: Object.freeze({ min: 1, max: 1440 }),
+  fixNoProgressCapMinutes: Object.freeze({ min: 5, max: 240 }),
   reviewSeatUnavailableWindowMinutes: Object.freeze({ min: 5, max: 1440 }),
   intervalMinutes: Object.freeze({ min: 1, max: 1440 }),
   graceMinutes: Object.freeze({ min: 4, max: 1440 }),
@@ -1485,6 +1486,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     enabled: false,
     stopGraceMinutes: 45,
     phantomRunGraceMinutes: 15,
+    fixNoProgressCapMinutes: 25,
     reviewSeatUnavailableWindowMinutes: 120,
     premergeMode: 'human-gate',
     ciFixRounds: DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
@@ -1532,6 +1534,13 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     CONDUCTOR_MINUTE_BOUNDS.phantomRunGraceMinutes,
   );
   if (Object.hasOwn(block, 'phantomRunGraceMinutes') && phantomRunGraceMinutes === undefined) {
+    return freshDefaultConductorPolicy();
+  }
+  const fixNoProgressCapMinutes = readBoundedInteger(
+    readOwnDataProperty(block, 'fixNoProgressCapMinutes'),
+    CONDUCTOR_MINUTE_BOUNDS.fixNoProgressCapMinutes,
+  );
+  if (Object.hasOwn(block, 'fixNoProgressCapMinutes') && fixNoProgressCapMinutes === undefined) {
     return freshDefaultConductorPolicy();
   }
   const reviewSeatUnavailableWindowMinutes = readBoundedInteger(
@@ -1640,6 +1649,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     enabled,
     stopGraceMinutes: stopGraceMinutes ?? 45,
     phantomRunGraceMinutes: phantomRunGraceMinutes ?? 15,
+    fixNoProgressCapMinutes: fixNoProgressCapMinutes ?? 25,
     reviewSeatUnavailableWindowMinutes: reviewSeatUnavailableWindowMinutes ?? 120,
     premergeMode,
     ciFixRounds: ciFixRounds ?? DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,

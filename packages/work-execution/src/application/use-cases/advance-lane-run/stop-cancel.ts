@@ -3,7 +3,7 @@ import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in
 import type { StopAttemptResult } from '../../ports/in/StopAttemptPort.in-port.js';
 import type { AttemptRepositoryPort } from '../../ports/out/AttemptRepositoryPort.out-port.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
-import { LANE_RUN_INTENT_ABANDONED_REASON_CODE } from '../../../domain/lane-run-step-facts.js';
+import { LANE_RUN_INTENT_ABANDONED_REASON_CODE, SEAT_NO_PROGRESS_DETAIL } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import { isNonFinalLaneRunOutcome } from '../../../domain/lane-run-journal.js';
 import type { LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
@@ -11,7 +11,7 @@ import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { laneRunStopEffect } from '../../../domain/lane-run-transitions.js';
 import type { RunStopEffect, RunStopOutcome } from '../../../domain/lane-run-transitions.js';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
-import { refreshGatheredJournalFacts } from './facts.js';
+import { refreshGatheredJournalFacts, stoppedFixAttemptNoProgress } from './facts.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendConduct, appendRunIntent, appendRunResult, performPark, refusedResult, releaseWorkOrderAtEnd } from './step-context.js';
 import { conductedRunnerOf } from './conducted-host.js';
@@ -199,6 +199,15 @@ export async function performStop(ctx: AdvanceStepContext,
   if (latest === null) {
     return { outcome: 'waiting', reason: 'facts-inconsistent' };
   }
+  // CB42: a stop ordered only by the no-progress cap re-reads the worktree first. A commit or an
+  // edit that landed since the decision's read means the seat is working: no stop, no intent.
+  if (
+    gathered.facts.attempt?.fixNoProgress === true &&
+    gathered.facts.stopMode === null &&
+    !(await stoppedFixAttemptNoProgress(ctx, gathered, request.runId, request.nowIso))
+  ) {
+    return { outcome: 'waiting', reason: 'lane-running' };
+  }
   const intentRefusal = await appendRunIntent(ctx, request, decision.key, null);
   if (intentRefusal !== null) {
     return refusedResult(intentRefusal);
@@ -210,7 +219,14 @@ export async function performStop(ctx: AdvanceStepContext,
     return finishForceStop(ctx, record, gathered, decision, effect, request);
   }
   if (mapped.outcome === 'terminated' || mapped.outcome === 'cancelled') {
-    const resultRefusal = await appendRunResult(ctx, request, decision.key, 'completed', 'stop-timeout');
+    // CB42: a fix seat ended at the no-progress cap is a `stop-timeout` (so the history, the
+    // dirty-worktree handover and the next-seat walk are exactly a timed-out seat's) whose
+    // detail names it `seat-no-progress`.
+    // The label is re-derived from the worktree after the stop, never trusted from the earlier read.
+    const noProgress = await stoppedFixAttemptNoProgress(ctx, gathered, request.runId, request.nowIso);
+    const resultRefusal = await appendRunResult(
+      ctx, request, decision.key, 'completed', 'stop-timeout', noProgress ? SEAT_NO_PROGRESS_DETAIL : null,
+    );
     if (resultRefusal !== null) {
       return refusedResult(resultRefusal);
     }
