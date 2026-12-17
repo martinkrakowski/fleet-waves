@@ -2,7 +2,8 @@
  * PreflightRunnerPairsUseCase (C4, C5): once per driver pass, a zero-slot preflight of every (host, runner)
  * pair. A failing pair is quarantined, that pair only, so admission offers no new work to it while other
  * runners on the same host carry on; the change raises one attention item and one `capacity-change` journal
- * entry.
+ * entry. A quarantined pair that passes `READMIT_AFTER_PASSES` preflights in a row is re-admitted with the
+ * same pair of notices; a failure in between restarts the count.
  *
  * Each probe is bounded by `timeoutMs` (5 s by default) and all probes of a pass run together, so a hung
  * probe costs one bound, never the pass; a probe that times out or throws counts as a failed preflight.
@@ -37,6 +38,7 @@ export interface PreflightRunnerPairsDependencies {
 
 export type PreflightRunnerPairsResult = {
   readonly quarantined: readonly string[];
+  readonly readmitted: readonly string[];
 };
 
 export class PreflightRunnerPairsUseCase {
@@ -75,24 +77,28 @@ export class PreflightRunnerPairsUseCase {
   /** Probe every pair once, apply the verdicts, and notify each change once. Never throws. */
   async preflightRunnerPairs(nowIso: string): Promise<PreflightRunnerPairsResult> {
     const quarantined: string[] = [];
+    const readmitted: string[] = [];
     let pairs: readonly RunnerPair[];
     try {
       pairs = this.deps.preflight.pairs();
     } catch {
-      return { quarantined };
+      return { quarantined, readmitted };
     }
     const verdicts = await Promise.all(pairs.map((pair) => this.boundedProbe(pair)));
     for (let index = 0; index < pairs.length; index += 1) {
-      const key = await this.applyVerdict(pairs[index]!, verdicts[index]!, nowIso);
-      if (key !== null) {
-        quarantined.push(key);
+      const pair = pairs[index]!;
+      const change = await this.applyVerdict(pair, verdicts[index]!, nowIso);
+      if (change === 'quarantined') {
+        quarantined.push(pairKey(pair));
+      } else if (change === 'readmitted') {
+        readmitted.push(pairKey(pair));
       }
     }
-    return { quarantined };
+    return { quarantined, readmitted };
   }
 
-  /** Record one verdict; returns the pair key when it was newly quarantined, else null. Notifies each change once. */
-  private async applyVerdict(pair: RunnerPair, verdict: PreflightVerdict, nowIso: string, awaitNotice = true): Promise<string | null> {
+  /** Record one verdict; returns the transition (notified once) it caused. */
+  private async applyVerdict(pair: RunnerPair, verdict: PreflightVerdict, nowIso: string, awaitNotice = true): Promise<PairTransition['kind']> {
     const key = pairKey(pair);
     const next = nextPairHealth(this.health.get(key) ?? ADMITTED, verdict, nowIso);
     this.health.set(key, next.health);
@@ -102,7 +108,7 @@ export class PreflightRunnerPairsUseCase {
         await notice;
       }
     }
-    return next.transition.kind === 'quarantined' ? key : null;
+    return next.transition.kind;
   }
 
   private async boundedProbe(pair: RunnerPair): Promise<PreflightVerdict> {
@@ -123,9 +129,12 @@ export class PreflightRunnerPairsUseCase {
     }
   }
 
-  private async notify(pair: RunnerPair, transition: Extract<PairTransition, { kind: 'quarantined' }>, nowIso: string): Promise<void> {
+  private async notify(pair: RunnerPair, transition: Exclude<PairTransition, { kind: 'none' }>, nowIso: string): Promise<void> {
     const key = pairKey(pair);
-    const summary = `runner ${key} quarantined: preflight check ${transition.check} failed; no new admissions to this pair`;
+    const quarantine = transition.kind === 'quarantined';
+    const summary = quarantine
+      ? `runner ${key} quarantined: preflight check ${transition.check} failed; no new admissions to this pair`
+      : `runner ${key} re-admitted: preflight passed on consecutive passes; admissions resume`;
     try {
       const entry: ActionJournalEntryRecord = {
         id: `capacity-change:${key}:${nowIso}`,
@@ -136,7 +145,7 @@ export class PreflightRunnerPairsUseCase {
         recordedAtIso: nowIso,
         status: 'completed',
         sessionId: null,
-        detail: `pair=${key} change=quarantined check=${transition.check}`,
+        detail: quarantine ? `pair=${key} change=quarantined check=${transition.check}` : `pair=${key} change=readmitted`,
       };
       await this.deps.executionJournal.appendJournalEntry(entry);
     } catch {
@@ -148,7 +157,7 @@ export class PreflightRunnerPairsUseCase {
         await this.deps.recordAttentionItem(
           {
             projectId,
-            kind: 'runner-quarantined',
+            kind: quarantine ? 'runner-quarantined' : 'capacity-change',
             subject: { kind: 'runner-pair', ref: key },
             workOrderId: null,
             summary,
