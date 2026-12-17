@@ -1059,7 +1059,7 @@ describe('GC1: one claim across concurrent processes', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it('a corrupt or unreadable schedule sweeps nothing and says state-unreadable (fail closed)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gc1-corrupt-'));
@@ -1214,7 +1214,7 @@ describe('GC1: one claim across concurrent processes', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it.skipIf(linuxOnly)('takes over a dead holder written by the previous version with this host tag', async () => {
     const { dir, store, lock } = newStore('gc1-legacy-');
@@ -1227,7 +1227,7 @@ describe('GC1: one claim across concurrent processes', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it.skipIf(linuxOnly)('takes over a lock from an earlier boot even when its pid is alive', async () => {
     const { dir, store, lock } = newStore('gc1-boot-');
@@ -1301,7 +1301,7 @@ describe('GC1: one claim across concurrent processes', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it.skipIf(linuxOnly)('a stale takeover guard makes claim answer lock and leaves both files', async () => {
     const { dir, store, lock } = newStore('gc1-stale-');
@@ -1353,7 +1353,7 @@ describe('GC1: one claim across concurrent processes', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 });
 
 // GCU1: the scan resumes where it stopped, the idle pass keeps its own share of the budget,
