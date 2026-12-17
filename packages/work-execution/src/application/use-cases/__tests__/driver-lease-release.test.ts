@@ -189,6 +189,24 @@ describe('RunConductorPassUseCase driver lease release (CB51)', () => {
     expect(reported).toHaveBeenCalledExactlyOnceWith(readError);
   });
 
+  it('shutdown release reports a refused driver lease release even when nothing else failed', async () => {
+    const real = new ConductorDriverLeaseAdapter();
+    await real.acquire({ holderId: HOLDER, observedFence: 0, leaseUntilIso: '2026-10-27T10:05:00.000Z', nowIso: NOW });
+    const wrapped: ConductorDriverLeasePort = {
+      read: () => real.read(),
+      acquire: (request) => real.acquire(request),
+      renew: (request) => real.renew(request),
+      release: async () => ({ outcome: 'refused', reason: 'lease-moved' }),
+      check: (request) => real.check(request),
+      verifyFence: (token, nowIso) => real.verifyFence(token, nowIso),
+    };
+    const reported = vi.fn();
+    const { useCase } = build({ driverLease: wrapped, onDriverLeaseReleaseFailure: reported });
+    expect(await useCase.releaseLeases({ holderId: HOLDER, nowIso: NOW })).toEqual({ released: 0 });
+    expect(reported).toHaveBeenCalledTimes(1);
+    expect((reported.mock.calls[0]![0] as Error).message).toContain('lease-moved');
+  });
+
   it('a refused pass awaits a preflight that outran its deadline before any lease is released', async () => {
     const events: string[] = [];
     const real = new ConductorDriverLeaseAdapter();

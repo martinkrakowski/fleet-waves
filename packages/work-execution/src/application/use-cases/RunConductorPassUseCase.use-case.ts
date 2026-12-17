@@ -1006,15 +1006,15 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         });
         if (result.outcome === 'ok') {
           released += 1;
-        } else if (primary !== null) {
+        } else {
           this.reportDriverLeaseReleaseFailure(new Error(`driver lease release refused: ${result.reason}`));
         }
       }
     } catch (error) {
+      this.reportDriverLeaseReleaseFailure(error);
       if (primary === null) {
         throw error;
       }
-      this.reportDriverLeaseReleaseFailure(error);
     }
     if (primary !== null) {
       throw primary.error;
