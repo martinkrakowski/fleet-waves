@@ -66,6 +66,7 @@ export * from "./MarkLandingReviewStaleUseCase.use-case.js";
 export * from "./merge-pass/index.js";
 export * from "./PinWorkOrderUseCase.use-case.js";
 export * from "./PlanRelaunchUseCase.use-case.js";
+export * from "./PreflightRunnerPairsUseCase.use-case.js";
 export * from "./PrepareBriefPackageUseCase.use-case.js";
 export * from "./PrepareFixAttemptUseCase.use-case.js";
 export * from "./PreparePullRequestFeedbackFixUseCase.use-case.js";
