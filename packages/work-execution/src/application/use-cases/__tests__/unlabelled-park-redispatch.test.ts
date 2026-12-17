@@ -135,8 +135,19 @@ describe('RegisterWorkOrderUseCase unlabelled park redispatch', () => {
     expect((await neither.useCase.registerWorkOrder(request())).outcome).toBe('registered');
     const journalOnly = setup({ runJournal: { listForRun: async () => parkedEntries(null) } });
     expect((await journalOnly.useCase.registerWorkOrder(request())).outcome).toBe('registered');
-    const repoOnly = setup({ runRepo: { list: async () => [run()] } });
-    expect((await repoOnly.useCase.registerWorkOrder(request())).outcome).toBe('registered');
+  });
+
+  it('refuses a parked latest run when a run repository is wired without a run journal', async () => {
+    const { useCase, saved } = setup({ runRepo: { list: async () => [run()] } });
+    expect(await useCase.registerWorkOrder(request())).toEqual({
+      outcome: 'refused',
+      reason: 'unlabelled-park-redispatch',
+      workOrderId: 'wo-new',
+      runId: RUN_ID,
+    });
+    expect(saved).toEqual([]);
+    const notParked = setup({ runRepo: { list: async () => [run({ parked: null })] } });
+    expect((await notParked.useCase.registerWorkOrder(request())).outcome).toBe('registered');
   });
 
   it('refuses when the label is unknown or the run journal is unreadable', async () => {

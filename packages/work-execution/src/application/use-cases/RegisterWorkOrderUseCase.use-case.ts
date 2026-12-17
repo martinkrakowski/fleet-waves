@@ -102,7 +102,8 @@ export interface RegisterWorkOrderDependencies {
   readonly runRepo?: Pick<LaneRunRepositoryPort, 'list'>;
   /**
    * With `runRepo`, enables the park-label gate: a work order whose latest run is parked without a
-   * C8 park label is refused. Either one absent leaves registration unchanged.
+   * C8 park label is refused. With `runRepo` wired and this absent, no label can be read, so a
+   * parked latest run counts as unlabelled. Without `runRepo`, registration is unchanged.
    */
   readonly runJournal?: Pick<LaneRunJournalPort, 'listForRun'>;
   readonly attemptRepo?: Pick<AttemptRepositoryPort, 'listAttemptsByWorkOrder'>;
@@ -1372,19 +1373,19 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
 
   /**
    * Refuses when the work order's latest run (highest run id) is parked and its journal carries no
-   * known C8 park label; an unreadable journal counts as unlabelled. Needs both `runRepo` and
-   * `runJournal`; nothing is written either way.
+   * known C8 park label; an unreadable or unwired journal counts as unlabelled. Needs `runRepo` to
+   * link a run to the work order; nothing is written either way.
    */
   private async checkUnlabelledPark(workOrderId: string): Promise<RegisterWorkOrderResult | null> {
     const deps = this.deps;
-    if (deps?.runRepo === undefined || deps.runJournal === undefined) {
+    if (deps?.runRepo === undefined) {
       return null;
     }
     let latest: { readonly runId: string; readonly parked: unknown } | null = null;
     try {
       const runs: unknown = await deps.runRepo.list();
       if (!Array.isArray(runs)) {
-        return { outcome: 'refused', reason: 'store-unavailable' };
+        return deps.runJournal === undefined ? null : STORE_UNAVAILABLE;
       }
       for (const run of runs as readonly { readonly runId?: unknown; readonly workOrderId?: unknown; readonly parked?: unknown }[]) {
         if (
@@ -1398,7 +1399,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
         }
       }
     } catch {
-      return { outcome: 'refused', reason: 'store-unavailable' };
+      return deps.runJournal === undefined ? null : STORE_UNAVAILABLE;
     }
     if (latest === null || latest.parked === null || latest.parked === undefined) {
       return null;
@@ -1409,6 +1410,9 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       workOrderId,
       runId: latest.runId,
     };
+    if (deps.runJournal === undefined) {
+      return refusal;
+    }
     try {
       const entries: unknown = await deps.runJournal.listForRun(latest.runId);
       if (!Array.isArray(entries)) {
