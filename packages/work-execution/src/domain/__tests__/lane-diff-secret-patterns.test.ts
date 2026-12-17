@@ -232,6 +232,12 @@ function runScript(files: Record<string, string>): Set<string> {
       encoding: "utf8",
     },
   );
+  if (
+    typeof run.stdout !== "string" ||
+    (run.status !== 0 && run.status !== 1)
+  ) {
+    throw new Error("lane-diff-check: unexpected status");
+  }
   const stdout = run.stdout;
   const hits = new Set<string>();
   for (const line of stdout.split("\n")) {
@@ -390,70 +396,194 @@ describe("documented example key exemption (both twins)", () => {
     const crossHits = runScript(cross);
     crossPattern.forEach((c, i) => {
       const shellRules = shellRulesFor(crossHits, i);
+      const tsSorted = tsRules(c.line).sort();
+      expect(shellRules).toEqual(tsSorted);
+      expect(tsSorted).toEqual([c.rule]);
       expect(shellRules).toEqual([c.rule]);
       expect(shellRules).not.toContain("aws-access-key");
+      expect(tsSorted).not.toContain("aws-access-key");
     });
   });
 });
 
 it("malformed lane-diff input is refused and is never a clean rule set", () => {
-  // tsRules throws on non-string input
-  // @ts-expect-error - tested at runtime, tsRules refuses non-string input
-  expect(() => tsRules(null)).toThrow(TypeError("tsRules: refused"));
-  // @ts-expect-error - tested at runtime, tsRules refuses non-string input
-  expect(() => tsRules(undefined)).toThrow(TypeError("tsRules: refused"));
-  // @ts-expect-error - tested at runtime, tsRules refuses non-string input
-  expect(() => tsRules(42)).toThrow(TypeError("tsRules: refused"));
-  // @ts-expect-error - tested at runtime, tsRules refuses non-string input
-  expect(() => tsRules(true)).toThrow(TypeError("tsRules: refused"));
-  // @ts-expect-error - tested at runtime, tsRules refuses non-string input
-  expect(() => tsRules({})).toThrow(TypeError("tsRules: refused"));
-
-  // checkLaneDiff refuses lying length
-  const lyingLength = {
-    path: "packages/x/src/fixture.txt",
-    status: "added" as const,
+  const validPath = "packages/x/src/fixture.txt";
+  const validRecord = (): Record<string, unknown> => ({
+    path: validPath,
+    status: "added",
     addedLines: [{ line: 1, text: "test" }],
+  });
+  const verdictFor = (changedPaths: unknown, isProxy?: () => boolean) =>
+    checkLaneDiff({
+      allowedPathPrefixes: PREFIXES,
+      secretPatterns: LANE_DIFF_SECRET_PATTERNS,
+      changedPaths: changedPaths as readonly LaneDiffChangedPath[],
+      ...(isProxy === undefined ? {} : { isProxy }),
+    });
+  // A refusal is the typed verdict: not ok, at least one finding, every
+  // finding outside-allowed-paths, and never a secret-pattern finding.
+  const expectRefused = (verdict: ReturnType<typeof verdictFor>) => {
+    expect(verdict.ok).toBe(false);
+    expect(verdict.findings.length).toBeGreaterThan(0);
+    expect(verdict.findings.map((f) => f.rule)).toEqual(
+      verdict.findings.map(() => "outside-allowed-paths"),
+    );
+    expect(
+      verdict.findings.some((f) => f.rule.startsWith("secret-pattern:")),
+    ).toBe(false);
   };
-  lyingLength.addedLines.length = 100_001;
-  const verdict = checkLaneDiff({
-    allowedPathPrefixes: PREFIXES,
-    secretPatterns: LANE_DIFF_SECRET_PATTERNS,
-    changedPaths: [lyingLength],
-  });
-  expect(verdict.ok).toBe(false);
-  expect(verdict.findings).toHaveLength(1);
-  expect(verdict.findings[0].rule).toBe("outside-allowed-paths");
 
-  // checkLaneDiff refuses too many keys (17 top-level keys, maxKeys is 16)
-  const tooManyKeys: Record<string, string> = {};
-  for (let i = 1; i <= 17; i += 1) {
-    tooManyKeys["key_" + i] = "value_" + i;
+  // Controls: a refusal that was a constant would fail here.
+  const clean = verdictFor([validRecord()]);
+  expect(clean.ok).toBe(true);
+  expect(clean.findings).toEqual([]);
+  const secretRecord = validRecord();
+  secretRecord["addedLines"] = [
+    { line: 1, text: "password: " + '"hunter2hunter2"' },
+  ];
+  const flagged = verdictFor([secretRecord]);
+  expect(flagged.ok).toBe(false);
+  expect(flagged.findings.map((f) => f.rule)).toEqual([
+    "secret-pattern:password-assignment",
+  ]);
+
+  // tsRules: throws TypeError for a non-string, never an empty rule set.
+  for (const bad of [null, undefined, 42, true, {}]) {
+    expect(() => tsRules(bad as unknown as string)).toThrow(
+      TypeError("tsRules: refused"),
+    );
   }
-  const verdict2 = checkLaneDiff({
-    allowedPathPrefixes: PREFIXES,
-    secretPatterns: LANE_DIFF_SECRET_PATTERNS,
-    changedPaths: [
-      {
-        path: "packages/x/src/fixture.txt",
-        status: "added",
-        ...tooManyKeys,
-        addedLines: [{ line: 1, text: "test" }],
-      },
-    ],
-  });
-  expect(verdict2.ok).toBe(false);
-  expect(verdict2.findings).toHaveLength(1);
-  expect(verdict2.findings[0].rule).toBe("outside-allowed-paths");
 
-  // checkLaneDiff refuses proxy (isProxy detector refuses before trap runs)
-  const verdict4 = checkLaneDiff({
-    allowedPathPrefixes: PREFIXES,
-    secretPatterns: LANE_DIFF_SECRET_PATTERNS,
-    changedPaths: [{ path: "packages/x/src/fixture.txt", status: "added", addedLines: [] }],
-    isProxy: () => true,
+  // shellRulesFor: throws TypeError for a non-Set, a bad index or a non-string member.
+  const refusedShell = TypeError("shellRulesFor: refused");
+  expect(() => shellRulesFor([] as unknown as Set<string>, 0)).toThrow(
+    refusedShell,
+  );
+  expect(() => shellRulesFor(null as unknown as Set<string>, 0)).toThrow(
+    refusedShell,
+  );
+  expect(() => shellRulesFor(new Set<string>(), -1)).toThrow(refusedShell);
+  expect(() => shellRulesFor(new Set<string>(), 1.5)).toThrow(refusedShell);
+  expect(() => shellRulesFor(new Set<string>(), Number.NaN)).toThrow(
+    refusedShell,
+  );
+  expect(() =>
+    shellRulesFor(new Set<string>(), "0" as unknown as number),
+  ).toThrow(refusedShell);
+  expect(() =>
+    shellRulesFor(new Set<unknown>(["cross-0:a", 7]) as Set<string>, 0),
+  ).toThrow(refusedShell);
+  // A well-formed Set without the key is an empty list; names stay array members.
+  expect(shellRulesFor(new Set(["cross-1:b"]), 0)).toEqual([]);
+  expect(
+    shellRulesFor(new Set(["cross-0:z", "cross-0:__proto__", "cross-0:a"]), 0),
+  ).toEqual(["__proto__", "a", "z"]);
+
+  // checkLaneDiff: a null or undefined input, or a changedPaths that is not
+  // iterable, throws. It is never rewritten into ok: true.
+  type Input = Parameters<typeof checkLaneDiff>[0];
+  expect(() => checkLaneDiff(null as unknown as Input)).toThrow();
+  expect(() => checkLaneDiff(undefined as unknown as Input)).toThrow();
+  expect(() => verdictFor(null)).toThrow();
+  expect(() => verdictFor(undefined)).toThrow();
+  expect(() => verdictFor(42)).toThrow();
+
+  // A changedPaths entry that is not a record is a typed refusal: null,
+  // undefined, a number, a boolean, a short string, an array.
+  // Cost: one snapshot call per entry, each a handful of primitives.
+  for (const entry of [null, undefined, 42, true, "ab", [], [validRecord()]]) {
+    expectRefused(verdictFor([entry]));
+  }
+  // A hole in changedPaths reads as undefined and is refused the same way.
+  const holey = new Array<unknown>(1);
+  expect(0 in holey).toBe(false);
+  expectRefused(verdictFor(holey));
+
+  // A string changedPaths value is walked per character and never throws:
+  // each character is a short string entry and is refused on its own.
+  const perChar = verdictFor("abc");
+  expectRefused(perChar);
+  expect(perChar.findings).toHaveLength(3);
+
+  // An addedLines hole: length 2 with index 0 missing refuses the record.
+  const holeLines = validRecord();
+  const sparse = new Array<unknown>(2);
+  sparse[1] = { line: 2, text: "test" };
+  expect(0 in sparse).toBe(false);
+  holeLines["addedLines"] = sparse;
+  expectRefused(verdictFor([holeLines]));
+
+  // A hostile own accessor for path is refused without being invoked.
+  let getterRan = false;
+  const accessorRecord = validRecord();
+  delete accessorRecord["path"];
+  Object.defineProperty(accessorRecord, "path", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      getterRan = true;
+      return validPath;
+    },
   });
-  expect(verdict4.ok).toBe(false);
-  expect(verdict4.findings).toHaveLength(1);
-  expect(verdict4.findings[0].rule).toBe("outside-allowed-paths");
+  expectRefused(verdictFor([accessorRecord]));
+  expect(getterRan).toBe(false);
+
+  // An enumerable own data property named constructor, prototype or __proto__
+  // fails validation. defineProperty keeps __proto__ an own key.
+  for (const key of ["constructor", "prototype", "__proto__"]) {
+    const polluted = validRecord();
+    Object.defineProperty(polluted, key, {
+      value: "x",
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    expect(Object.keys(polluted)).toContain(key);
+    expectRefused(verdictFor([polluted]));
+  }
+
+  // A lying length (maxArrayLength is 100_000) is refused before key
+  // enumeration. Cost: one descriptor read, no 100_001-slot fill.
+  const lying = validRecord();
+  const lyingLines: unknown[] = [{ line: 1, text: "test" }];
+  lyingLines.length = 100_001;
+  lying["addedLines"] = lyingLines;
+  expectRefused(verdictFor([lying]));
+
+  // Too many keys (17 own enumerable keys, maxKeys is 16). Cost: the walk
+  // stops at maxKeys + 1.
+  const manyKeys = validRecord();
+  for (let i = 0; i < 14; i += 1) manyKeys[`extra_${i}`] = i;
+  expect(Object.keys(manyKeys)).toHaveLength(17);
+  expectRefused(verdictFor([manyKeys]));
+
+  // A large line (maxStringLength is 1_048_576) is refused. Cost: one string,
+  // one call, no pattern scan and no loop.
+  const largeLine = validRecord();
+  largeLine["addedLines"] = [{ line: 1, text: "x".repeat(1_048_577) }];
+  const largeVerdict = verdictFor([largeLine]);
+  expectRefused(largeVerdict);
+  expect(
+    largeVerdict.findings.some(
+      (f) => f.rule === "secret-pattern:password-assignment",
+    ),
+  ).toBe(false);
+
+  // isProxy: () => true refuses before any trap runs, and does not throw.
+  expectRefused(verdictFor([validRecord()], () => true));
+
+  // A Proxy whose traps throw, with the default detector, is a typed refusal
+  // (hostile), not a thrown error.
+  const thrower = (): never => {
+    throw new Error("trap");
+  };
+  const trapped = new Proxy(validRecord(), {
+    get: thrower,
+    has: thrower,
+    ownKeys: thrower,
+    getOwnPropertyDescriptor: thrower,
+    getPrototypeOf: thrower,
+  });
+  expect(() => verdictFor([trapped])).not.toThrow();
+  expectRefused(verdictFor([trapped]));
 });
