@@ -817,6 +817,25 @@ describe('ProjectProfile', () => {
     expect(both.toRecord().clones).toEqual({ host1: { path: '/srv/clone', worktreeRoot: '/srv/wt' } });
   });
 
+  it('refuses a clones map entry whose descriptor disappears after key enumeration', () => {
+    const seen = new Set<string | symbol>();
+    const vanishing = new Proxy(
+      { host1: { path: '/srv/clone', worktreeRoot: '/srv/wt' } },
+      {
+        getOwnPropertyDescriptor(inner, prop): PropertyDescriptor | undefined {
+          if (seen.has(prop)) {
+            return undefined;
+          }
+          seen.add(prop);
+          return Reflect.getOwnPropertyDescriptor(inner, prop);
+        },
+      },
+    );
+    expect(() => ProjectProfile.fromRecord(profileRecord({ clones: vanishing }))).toThrow(
+      'ProjectProfile requires a clones map',
+    );
+  });
+
   it('keeps the generator state of a probe receipt and copies it on toRecord', () => {
     const generatorState = {
       state: 'provisioned-legacy' as const,

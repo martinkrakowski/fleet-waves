@@ -202,7 +202,7 @@ export class ProjectProfile {
     for (const key of mapKeys) {
       const entry = mapRead.properties[key];
       if (entry === undefined || !entry.enumerable) {
-        continue;
+        throw mapError;
       }
       const clone = entry.value;
       if (!isValidHostName(key) || FORBIDDEN_FIELD_PATTERN.test(key)) {
