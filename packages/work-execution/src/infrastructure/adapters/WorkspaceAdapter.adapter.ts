@@ -2651,14 +2651,19 @@ export class WorkspaceAdapter implements WorkspacePort {
       // conflicted barrel must carry the generated header on both sides; sync may change nothing
       // but those barrels; only those barrels are staged. Any failure restores the pre-sync state
       // and returns false, leaving the pick for the caller to abort.
-      const hasGeneratedHeader = (firstLine: string): boolean =>
-        firstLine === GENERATED_BARREL_HEADER || firstLine.startsWith(GENERATED_BARREL_HEADER + ' \u2014 ');
+      const hasGeneratedHeader = (firstLine: string): boolean => {
+        const describedPrefix = GENERATED_BARREL_HEADER + ' \u2014 ';
+        return (
+          firstLine === GENERATED_BARREL_HEADER ||
+          (firstLine.startsWith(describedPrefix) && firstLine.slice(describedPrefix.length).trim() !== '')
+        );
+      };
       const statusLines = async (): Promise<Set<string> | null> => {
         const run = await git(['status', '--porcelain', '-z', '--untracked-files=all']);
         return run === null || run.exitCode !== 0 ? null : new Set(run.stdout.split('\0').filter((line) => line !== ''));
       };
       // Both sides of every conflicted barrel must carry the generated header (exact marker, or the marker
-      // followed by hexagen's descriptive suffix).
+      // followed by a non-empty hexagen descriptive suffix).
       const barrelsAreGenerated = async (barrels: readonly string[]): Promise<boolean> => {
         for (const barrel of barrels) {
           for (const stage of [':2:', ':3:']) {
