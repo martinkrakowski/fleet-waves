@@ -155,6 +155,43 @@ describe('validateIncidentRecord', () => {
     });
   });
 
+  it('validated record is deeply frozen so screened text cannot be replaced', () => {
+    const result = validate(recordInput(), laneDiffScreen);
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    const { record } = result;
+    expect(Object.isFrozen(result)).toBe(true);
+    expect(Object.isFrozen(record)).toBe(true);
+    expect(Object.isFrozen(record.diagnosis)).toBe(true);
+    expect(Object.isFrozen(record.label)).toBe(true);
+    expect(Object.isFrozen(record.playbook)).toBe(true);
+    expect(Object.isFrozen(record.probeCounts)).toBe(true);
+    expect(Object.isFrozen(record.evidence)).toBe(true);
+    expect(Object.isFrozen(record.transitions)).toBe(true);
+    expect(Object.isFrozen(record.transitions[0])).toBe(true);
+    expect(Object.isFrozen(record.diagnosis?.retrievedIncidentIds)).toBe(true);
+
+    const writable = record as unknown as {
+      diagnosis: { text: string };
+      label: { note: string | null };
+      incidentId: string;
+    };
+    expect(() => {
+      writable.diagnosis.text = FAKE_KEY;
+    }).toThrow(TypeError);
+    expect(() => {
+      writable.label.note = FAKE_KEY;
+    }).toThrow(TypeError);
+    expect(() => {
+      writable.incidentId = FAKE_KEY;
+    }).toThrow(TypeError);
+    expect(record.diagnosis?.text).toBe('Disk below minimum; build artefacts filled the volume.');
+    expect(record.label?.note).toBe('Confirmed after reaping.');
+    expect(record.incidentId).toBe('INC-2026-0007');
+  });
+
   it('refuses null, undefined, and non-object inputs as malformed', () => {
     expect(validate(null)).toEqual({ ok: false, reason: 'malformed' });
     expect(validate(undefined)).toEqual({ ok: false, reason: 'malformed' });

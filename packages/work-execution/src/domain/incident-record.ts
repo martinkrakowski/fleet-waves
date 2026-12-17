@@ -339,7 +339,7 @@ function validateTransition(
   if (typeof value.at !== 'string') {
     return { ok: false, reason: 'malformed' };
   }
-  return { ok: true, transition: { state: state.value, at: value.at } };
+  return { ok: true, transition: Object.freeze({ state: state.value, at: value.at }) };
 }
 
 function validateDiagnosis(
@@ -387,13 +387,13 @@ function validateDiagnosis(
   }
   return {
     ok: true,
-    diagnosis: {
+    diagnosis: Object.freeze({
       modelId: value.modelId,
       promptTemplateVersion: value.promptTemplateVersion,
       retrievedIncidentIds: Object.freeze([...value.retrievedIncidentIds]),
       text: screened.text,
       suggestedAction: value.suggestedAction,
-    },
+    }),
   };
 }
 
@@ -423,7 +423,7 @@ function validatePlaybook(
   if (!counts.ok) {
     return counts;
   }
-  return { ok: true, playbook: { id: value.id, resultCode: resultCode.value, counts: counts.counts } };
+  return { ok: true, playbook: Object.freeze({ id: value.id, resultCode: resultCode.value, counts: counts.counts }) };
 }
 
 function validateLabel(
@@ -472,13 +472,13 @@ function validateLabel(
   }
   return {
     ok: true,
-    label: {
+    label: Object.freeze({
       confirmedCause: confirmedCause.value,
       labelSource: labelSource.value,
       linkedBug: value.linkedBug,
       diagnosisCorrect: diagnosisCorrect.value,
       note,
-    },
+    }),
   };
 }
 
@@ -576,22 +576,20 @@ export function validateIncidentRecord(
     }
     label = checked.label;
   }
-  return {
-    ok: true,
-    record: {
-      incidentId: record.incidentId,
-      schemaVersion: 1,
-      projectId: record.projectId,
-      invariantId: record.invariantId,
-      reasonCode: reasonCode.value,
-      probeCounts: probeCounts.counts,
-      openedAt: record.openedAt,
-      closedAt: record.closedAt,
-      transitions: Object.freeze(transitions),
-      evidence: evidence.counts,
-      diagnosis,
-      playbook,
-      label,
-    },
-  };
+  const frozenRecord: IncidentRecord = Object.freeze({
+    incidentId: record.incidentId,
+    schemaVersion: 1,
+    projectId: record.projectId,
+    invariantId: record.invariantId,
+    reasonCode: reasonCode.value,
+    probeCounts: probeCounts.counts,
+    openedAt: record.openedAt,
+    closedAt: record.closedAt,
+    transitions: Object.freeze(transitions),
+    evidence: evidence.counts,
+    diagnosis,
+    playbook,
+    label,
+  });
+  return Object.freeze({ ok: true, record: frozenRecord });
 }
