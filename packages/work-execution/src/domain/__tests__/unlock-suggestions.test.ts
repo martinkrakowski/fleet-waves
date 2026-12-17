@@ -172,6 +172,50 @@ describe('unlock suggestions', () => {
     ]);
   });
 
+  it('chains the amendments of a unit holding several hot files so they compose in order', () => {
+    const input = envelope(
+      [
+        unit('b', { ownedPaths: ['z-barrel.ts', 'keep.ts', 'a-file.mjs'] }),
+        unit('a', { ownedPaths: ['z-barrel.ts', 'a-file.mjs'] }),
+      ],
+      [
+        { path: 'z-barrel.ts', kind: 'barrel' },
+        { path: 'a-file.mjs', kind: 'file' },
+      ],
+    );
+
+    const result = suggestUnlocks(input, types.isProxy);
+    expect(result).toEqual({
+      ok: true,
+      amendments: [
+        {
+          unitId: 'b',
+          field: 'ownedPaths',
+          oldValue: ['z-barrel.ts', 'keep.ts', 'a-file.mjs'],
+          newValue: ['z-barrel.ts', 'keep.ts'],
+          reason: 'assign-hot-file-to-one-unit',
+          note: 'lowest-id-keeps-file',
+        },
+        {
+          unitId: 'b',
+          field: 'ownedPaths',
+          oldValue: ['z-barrel.ts', 'keep.ts'],
+          newValue: ['keep.ts'],
+          reason: 'barrel-remove-owned',
+        },
+      ],
+      batches: [],
+    });
+    if (result.ok) {
+      let owned: readonly string[] = ['z-barrel.ts', 'keep.ts', 'a-file.mjs'];
+      for (const amendment of result.amendments) {
+        expect(amendment.oldValue).toEqual(owned);
+        owned = amendment.newValue;
+      }
+      expect(owned).toEqual(['keep.ts']);
+    }
+  });
+
   it('matches hot files against trimmed owned paths exactly', () => {
     const input = envelope(
       [

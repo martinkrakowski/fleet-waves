@@ -144,7 +144,9 @@ function amendment(unitId: string, oldValue: readonly string[], path: string, re
  * id (`barrel-remove-owned`); a `file` held by exactly two yields one amendment for the higher id
  * (`assign-hot-file-to-one-unit`, note `lowest-id-keeps-file`); a `file` held by three or more yields one batch
  * (`batch-hot-file-unit`) and no amendment. Amendments are sorted by `unitId` then path, batches by `hotFile`;
- * `oldValue` and `newValue` are fresh frozen copies and the input is never reordered.
+ * `oldValue` and `newValue` are fresh frozen copies and the input is never reordered. The amendments of one unit
+ * form a chain in that order: each `oldValue` is the previous amendment's `newValue` (the first is the unit's
+ * original `ownedPaths`), so applying them in order never reintroduces a removed path.
  */
 export function suggestUnlocks(input: unknown, isProxy?: IsProxy): UnlockResult {
   if (isProxy === undefined || typeof isProxy !== 'function') {
@@ -173,18 +175,21 @@ export function suggestUnlocks(input: unknown, isProxy?: IsProxy): UnlockResult 
   const live = (unit: InventoryUnit): boolean => unit.status !== 'merged';
   const amendments: Array<{ readonly path: string; readonly amendment: UnlockAmendment }> = [];
   const batches: UnlockBatch[] = [];
+  const currentPaths = new Map<string, readonly string[]>();
+  const propose = (unit: InventoryUnit, path: string, reason: UnlockReason, note?: UnlockNote): void => {
+    const next = amendment(unit.id, currentPaths.get(unit.id) ?? unit.ownedPaths, path, reason, note);
+    currentPaths.set(unit.id, next.newValue);
+    amendments.push({ path, amendment: next });
+  };
   for (const path of [...hot.keys()].sort(compareUnitBytewise)) {
     const kind = hot.get(path) as HotFileKind;
     const holders = holdersOf(built.units, path, live);
     if (kind === 'barrel') {
       for (const holder of holders.slice(1)) {
-        amendments.push({ path, amendment: amendment(holder.id, holder.ownedPaths, path, 'barrel-remove-owned') });
+        propose(holder, path, 'barrel-remove-owned');
       }
     } else if (holders.length === 2) {
-      amendments.push({
-        path,
-        amendment: amendment(holders[1].id, holders[1].ownedPaths, path, 'assign-hot-file-to-one-unit', 'lowest-id-keeps-file'),
-      });
+      propose(holders[1], path, 'assign-hot-file-to-one-unit', 'lowest-id-keeps-file');
     } else if (holders.length >= 3) {
       batches.push(
         Object.freeze({
