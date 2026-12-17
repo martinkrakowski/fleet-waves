@@ -192,3 +192,36 @@ describe('ProjectProfileReadAdapter clone barePath', () => {
     );
   });
 });
+
+describe('ProjectProfileReadAdapter clone barePath control characters', () => {
+  it('refuses a control character or DEL in barePath and keeps a plain one', async () => {
+    for (const barePath of ['/srv/relay\n.git', '/srv/relay\u0000.git', '/srv/relay\u001f.git', '/srv/relay\u007f.git']) {
+      await expect(
+        readWith(foundAnswer({ host1: { path: '/srv/clone', worktreeRoot: '/srv/wt', barePath } })),
+      ).rejects.toThrow('ProjectProfileReadAdapter received a malformed profile for project-atlas');
+    }
+    await expect(
+      readWith(foundAnswer({ host1: { path: '/srv/clone', worktreeRoot: '/srv/wt', barePath: '/srv/relay.git' } })),
+    ).resolves.toBeTruthy();
+  });
+
+  it('refuses a clone with an accessor path, a relative root, a missing path or a barePath inside the worktree root', async () => {
+    const accessor: Record<string, unknown> = { worktreeRoot: '/srv/wt' };
+    Object.defineProperty(accessor, 'path', {
+      enumerable: true,
+      get(): never {
+        throw new Error('hostile getter');
+      },
+    });
+    for (const host1 of [
+      accessor,
+      { path: '/srv/clone', worktreeRoot: '/srv/wt', barePath: '/srv/wt/relay.git' },
+      { path: '/srv/clone', worktreeRoot: 'relative' },
+      { worktreeRoot: '/srv/wt' },
+    ]) {
+      await expect(readWith(foundAnswer({ host1 }))).rejects.toThrow(
+        'ProjectProfileReadAdapter received a malformed profile for project-atlas',
+      );
+    }
+  });
+});
