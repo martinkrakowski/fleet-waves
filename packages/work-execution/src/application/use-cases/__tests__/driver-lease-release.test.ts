@@ -189,6 +189,41 @@ describe('RunConductorPassUseCase driver lease release (CB51)', () => {
     expect(reported).toHaveBeenCalledExactlyOnceWith(readError);
   });
 
+  it('shutdown release reports a driver lease read failure without throwing when nothing else failed', async () => {
+    const readError = new Error('read failed');
+    const real = new ConductorDriverLeaseAdapter();
+    const wrapped: ConductorDriverLeasePort = {
+      read: async () => { throw readError; },
+      acquire: (request) => real.acquire(request),
+      renew: (request) => real.renew(request),
+      release: (request) => real.release(request),
+      check: (request) => real.check(request),
+      verifyFence: (token, nowIso) => real.verifyFence(token, nowIso),
+    };
+    const reported = vi.fn();
+    const { useCase } = build({ driverLease: wrapped, onDriverLeaseReleaseFailure: reported });
+    expect(await useCase.releaseLeases({ holderId: HOLDER, nowIso: NOW })).toEqual({ released: 0 });
+    expect(reported).toHaveBeenCalledExactlyOnceWith(readError);
+  });
+
+  it('a pass error is surfaced and a driver release throw is reported when the pass is followed by the shutdown release', async () => {
+    const real = new ConductorDriverLeaseAdapter();
+    const releaseError = new Error('release failed');
+    const wrapped: ConductorDriverLeasePort = {
+      read: () => real.read(),
+      acquire: (request) => real.acquire(request),
+      renew: (request) => real.renew(request),
+      release: async () => { throw releaseError; },
+      check: (request) => real.check(request),
+      verifyFence: (token, nowIso) => real.verifyFence(token, nowIso),
+    };
+    const original = lockTimeout();
+    const reported = vi.fn();
+    const { useCase } = build({ driverLease: wrapped, list: async () => { throw original; }, onDriverLeaseReleaseFailure: reported });
+    await expect(useCase.runPass({ holderId: HOLDER, nowIso: NOW })).rejects.toBe(original);
+    expect(reported).toHaveBeenCalledWith(releaseError);
+  });
+
   it('shutdown release reports a refused driver lease release even when nothing else failed', async () => {
     const real = new ConductorDriverLeaseAdapter();
     await real.acquire({ holderId: HOLDER, observedFence: 0, leaseUntilIso: '2026-10-27T10:05:00.000Z', nowIso: NOW });

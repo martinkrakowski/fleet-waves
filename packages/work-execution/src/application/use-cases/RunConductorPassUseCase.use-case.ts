@@ -1012,9 +1012,6 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       }
     } catch (error) {
       this.reportDriverLeaseReleaseFailure(error);
-      if (primary === null) {
-        throw error;
-      }
     }
     if (primary !== null) {
       throw primary.error;
