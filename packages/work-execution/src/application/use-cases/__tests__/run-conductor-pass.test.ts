@@ -641,7 +641,7 @@ describe('RunConductorPassUseCase releaseLeases', () => {
     await runPass(fx, HOLDER, NOW, advance);
 
     const released = await useCase(fx, advance).releaseLeases({ holderId: HOLDER, nowIso: SOON });
-    expect(released).toEqual({ released: 2 });
+    expect(released).toEqual({ released: 2, releaseFailed: false });
     expect(await fx.driverLease.read()).toMatchObject({ holderId: HOLDER, fence: 1 });
     expect((await fx.driverLease.read())?.leaseUntilIso).toBe(SOON);
     expect((await fx.repo.get(RUN_ID))?.lease).toMatchObject({ holderId: HOLDER, fence: 1 });
@@ -2195,7 +2195,7 @@ describe('RunConductorPassUseCase pass pool (KF-34b)', () => {
     expect(advance.trace).toContain(`out:${RUN_ID}`);
     // No lease was released before (or by) the pass: they are still held.
     expect(releases).toEqual([]);
-    expect(await pass.releaseLeases({ holderId: HOLDER, nowIso: SOON })).toEqual({ released: 3 });
+    expect(await pass.releaseLeases({ holderId: HOLDER, nowIso: SOON })).toEqual({ released: 3, releaseFailed: false });
   });
 
   it('a driver-lease loss while a sibling sleeps on the start gate: the pass joins it, it never advances again and no further run is leased', async () => {

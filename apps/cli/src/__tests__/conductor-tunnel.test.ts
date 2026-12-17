@@ -89,7 +89,7 @@ function makeFakeDriver(
       releaseLeases: async () => {
         order?.push('releaseLeases');
         releaseCalls.push(1);
-        return { released: 0 };
+        return { released: 0, releaseFailed: false };
       },
     },
     start: null,

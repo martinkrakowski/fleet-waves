@@ -95,6 +95,47 @@ describe('RunConductorPassUseCase driver lease release (CB51)', () => {
     expect((reported.mock.calls[0]![0] as Error).message).toContain('lease-moved');
   });
 
+  it('releaseLeases reports releaseFailed for a throwing driver release, once, without throwing', async () => {
+    const real = new ConductorDriverLeaseAdapter();
+    const wrapped: ConductorDriverLeasePort = {
+      read: () => real.read(),
+      acquire: (request) => real.acquire(request),
+      renew: (request) => real.renew(request),
+      release: async () => { throw new Error('release-io'); },
+      check: (request) => real.check(request),
+      verifyFence: (token, nowIso) => real.verifyFence(token, nowIso),
+    };
+    const reported = vi.fn();
+    const { useCase } = build({ driverLease: wrapped, onDriverLeaseReleaseFailure: reported });
+    await useCase.runPass({ holderId: HOLDER, nowIso: NOW });
+    await expect(useCase.releaseLeases({ holderId: HOLDER, nowIso: NOW })).resolves.toEqual({ released: 0, releaseFailed: true });
+    expect(reported).toHaveBeenCalledTimes(1);
+  });
+
+  it('releaseLeases reports releaseFailed for a refused driver release and a throwing read', async () => {
+    const real = new ConductorDriverLeaseAdapter();
+    const refused: ConductorDriverLeasePort = {
+      read: () => real.read(),
+      acquire: (request) => real.acquire(request),
+      renew: (request) => real.renew(request),
+      release: async () => ({ outcome: 'refused', reason: 'lease-moved' }),
+      check: (request) => real.check(request),
+      verifyFence: (token, nowIso) => real.verifyFence(token, nowIso),
+    };
+    const first = build({ driverLease: refused });
+    await first.useCase.runPass({ holderId: HOLDER, nowIso: NOW });
+    await expect(first.useCase.releaseLeases({ holderId: HOLDER, nowIso: NOW })).resolves.toEqual({ released: 0, releaseFailed: true });
+    const unreadable: ConductorDriverLeasePort = { ...refused, read: async () => { throw new Error('read-io'); } };
+    const second = build({ driverLease: unreadable });
+    await expect(second.useCase.releaseLeases({ holderId: HOLDER, nowIso: NOW })).resolves.toEqual({ released: 0, releaseFailed: true });
+  });
+
+  it('releaseLeases reports releaseFailed false after a clean release', async () => {
+    const { useCase } = build({});
+    await useCase.runPass({ holderId: HOLDER, nowIso: NOW });
+    await expect(useCase.releaseLeases({ holderId: HOLDER, nowIso: NOW })).resolves.toEqual({ released: 1, releaseFailed: false });
+  });
+
   it('releases only after a bounded step that outran its deadline has settled', async () => {
     const events: string[] = [];
     const real = new ConductorDriverLeaseAdapter();
@@ -202,7 +243,7 @@ describe('RunConductorPassUseCase driver lease release (CB51)', () => {
     };
     const reported = vi.fn();
     const { useCase } = build({ driverLease: wrapped, onDriverLeaseReleaseFailure: reported });
-    expect(await useCase.releaseLeases({ holderId: HOLDER, nowIso: NOW })).toEqual({ released: 0 });
+    expect(await useCase.releaseLeases({ holderId: HOLDER, nowIso: NOW })).toEqual({ released: 0, releaseFailed: true });
     expect(reported).toHaveBeenCalledExactlyOnceWith(readError);
   });
 
@@ -237,7 +278,7 @@ describe('RunConductorPassUseCase driver lease release (CB51)', () => {
     };
     const reported = vi.fn();
     const { useCase } = build({ driverLease: wrapped, onDriverLeaseReleaseFailure: reported });
-    expect(await useCase.releaseLeases({ holderId: HOLDER, nowIso: NOW })).toEqual({ released: 0 });
+    expect(await useCase.releaseLeases({ holderId: HOLDER, nowIso: NOW })).toEqual({ released: 0, releaseFailed: true });
     expect(reported).toHaveBeenCalledTimes(1);
     expect((reported.mock.calls[0]![0] as Error).message).toContain('lease-moved');
   });

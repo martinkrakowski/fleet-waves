@@ -2428,10 +2428,15 @@ async function pollConductorPasses(options: {
   let loopFailed = false;
   const releaseAfterLoop = async (): Promise<void> => {
     try {
-      await options.driver.pass.releaseLeases({
+      const released = await options.driver.pass.releaseLeases({
         holderId: options.holderId,
         nowIso: options.nowIso(),
       });
+      // The use case already reported the failure once on stderr. After a clean loop the process
+      // must not exit 0 with a lease still held; after a failed loop the original error stands.
+      if (released.releaseFailed && !loopFailed) {
+        exitCode = 1;
+      }
     } catch (releaseError) {
       // A release failure never replaces the pass's own error: it is one stderr line. After a
       // clean loop it still propagates, as before.

@@ -964,15 +964,16 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     }
   }
 
-  async releaseLeases(request: RunConductorPassRequest): Promise<{ readonly released: number }> {
+  async releaseLeases(request: RunConductorPassRequest): Promise<{ readonly released: number; readonly releaseFailed: boolean }> {
     // CB51: the one place every shutdown release passes through. No lease is released while a
     // deadline-bounded step that outran its deadline is still running: it could write unfenced.
     // The leases then lapse on their own and the failure is reported.
     if (!(await this.settleOutrunSteps())) {
       this.reportDriverLeaseReleaseFailure(new Error('leases not released: a bounded step is still running'));
-      return { released: 0 };
+      return { released: 0, releaseFailed: true };
     }
     let released = 0;
+    let releaseFailed = false;
     let primary: { readonly error: unknown } | null = null;
     try {
       const runs = await this.deps.runRepo.list();
@@ -993,6 +994,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       released = releasedCounts.reduce<number>((sum, count) => sum + count, 0);
     } catch (error) {
       primary = { error };
+      releaseFailed = true;
     }
     // CB51: the driver lease is released even when the run listing or a run release threw. A
     // failure here never replaces that original error: it is reported and the original kept.
@@ -1007,16 +1009,18 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         if (result.outcome === 'ok') {
           released += 1;
         } else {
+          releaseFailed = true;
           this.reportDriverLeaseReleaseFailure(new Error(`driver lease release refused: ${result.reason}`));
         }
       }
     } catch (error) {
+      releaseFailed = true;
       this.reportDriverLeaseReleaseFailure(error);
     }
     if (primary !== null) {
       throw primary.error;
     }
-    return { released };
+    return { released, releaseFailed };
   }
 
   /** The pass clock, read fresh before each step; production real time, tests a fake. */

@@ -311,7 +311,7 @@ describe('RunConductorPassUseCase kill and resume over one store', () => {
     const afterKill = await expectNoDuplicateJournalRecords();
 
     const released = await startProcess().useCase.releaseLeases({ holderId: HOLDER_A, nowIso: NOW });
-    expect(released).toEqual({ released: 2 });
+    expect(released).toEqual({ released: 2, releaseFailed: false });
 
     clock = SOON;
     advance.script = async () => waiting;
