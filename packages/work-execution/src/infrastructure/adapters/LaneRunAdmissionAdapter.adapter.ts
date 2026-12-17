@@ -20,7 +20,7 @@
  * excluded attempt never counts against itself.
  */
 
-import type { CapacityReservationRecord } from '../../domain/execution-records.js';
+import type { CapacityReservationRecord, RunnerKind } from '../../domain/execution-records.js';
 import { laneRunJournalState } from '../../domain/lane-run-journal.js';
 import { LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunState.vo.js';
 import type { LaneRunStateValue } from '../../domain/value-objects/LaneRunState.vo.js';
@@ -77,6 +77,13 @@ export interface LaneRunAdmissionAdapterOptions {
    * attempt is pinned to the run's own host regardless of tunnel state.
    */
   readonly isHostUp?: (hostName: string) => boolean;
+  /**
+   * C4: whether a (host, runner kind) pair is quarantined by the preflight. A quarantined pair is
+   * never offered to the reserve (that pair only: another runner on the same host still admits).
+   * Consulted by `reserveFirst` only, like `isHostUp`; a later attempt of a run pinned to the pair
+   * is unaffected. Absent means no pair is quarantined.
+   */
+  readonly isPairQuarantined?: (pair: { readonly host: string; readonly kind: RunnerKind }, nowIso: string) => boolean | Promise<boolean>;
   /**
    * B3: serializes the whole check, reserve and re-check sequence of one
    * admission (`createAdmissionSerializer`), so parallel starts do not race it.
@@ -160,7 +167,14 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     // never refused or parked because its tunnel is down. Every candidate
     // host excluded is `no-capacity`: a wait, never a park.
     const isHostUp = this.options.isHostUp;
-    const availableHosts = isHostUp ? routableHosts.filter((host) => isHostUp(host.name)) : routableHosts;
+    const tunnelUpHosts = isHostUp ? routableHosts.filter((host) => isHostUp(host.name)) : routableHosts;
+    // C4: a pair the preflight quarantined is never offered, though it may be up; the pair, not the host.
+    const isPairQuarantined = this.options.isPairQuarantined;
+    let availableHosts = tunnelUpHosts;
+    if (isPairQuarantined) {
+      const quarantine = await Promise.all(tunnelUpHosts.map((host) => isPairQuarantined({ host: host.name, kind: host.kind }, request.nowIso)));
+      availableHosts = tunnelUpHosts.filter((_host, index) => !quarantine[index]);
+    }
     if (availableHosts.length === 0) {
       return { outcome: 'no-capacity' };
     }

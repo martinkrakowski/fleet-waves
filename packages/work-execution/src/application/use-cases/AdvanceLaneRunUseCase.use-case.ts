@@ -164,7 +164,7 @@ export interface AdvanceLaneRunDependencies {
        */
       readonly appendJournalEntry?: ExecutionJournalPort['appendJournalEntry'];
     };
-  readonly artifactPort: Pick<AttemptArtifactPort, 'readBriefManifest' | 'verifyArtifactManifest' | 'readBriefFile' | 'readChangedPaths' | 'readTrackedPaths'>;
+  readonly artifactPort: Pick<AttemptArtifactPort, 'readBriefManifest' | 'verifyArtifactManifest' | 'readBriefFile' | 'readChangedPaths' | 'readTrackedPaths' | 'readFileLineCount'>;
   /**
    * Digest used to verify a prior attempt's frozen brief prose against its
    * manifest when filling a fix handover (KF-21b); default
@@ -179,6 +179,8 @@ export interface AdvanceLaneRunDependencies {
   readonly stopGraceMinutes?: number;
   /** CB42: policy.conductor.fixNoProgressCapMinutes; default 25. */
   readonly fixNoProgressCapMinutes?: number;
+  /** policy.conductor.reviewSeatUnavailableWindowMinutes (CB43); default 120. */
+  readonly reviewSeatUnavailableWindowMinutes?: number;
   /** policy.perLaneCostCeiling; absent = no ceiling. */
   readonly perLaneCostCeiling?: number;
   /** Dispatch a prepared attempt (K4-5); absent → `not-wired dispatch`. */

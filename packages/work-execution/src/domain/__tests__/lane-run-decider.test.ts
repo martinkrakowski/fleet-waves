@@ -20,7 +20,7 @@ import {
   decideConductorReviewOutcome,
   sanitizeJournalDetail,
 } from '../lane-run-decider.js';
-import { LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS, laneRunFreshReviewFact } from '../lane-run-review-facts.js';
+import { laneRunFreshReviewFact } from '../lane-run-review-facts.js';
 import { buildLaneRunStepKey } from '../lane-run-keys.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../lane-run-step-facts.js';
 import type {
@@ -4234,7 +4234,7 @@ describe('AB-TP4B: review-transport busy backoff and retry window', () => {
   });
 
   it('after nextRetryAtIso the SAME review step retries with round unchanged while count is below the cap', () => {
-    for (const count of [1, 2, LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS - 1]) {
+    for (const count of [1, 2, 3, 4, 9]) {
       const rec = briefCheckRecord({
         reviewTransportRetry: { step: 'brief-check', head12: HEAD, count, nextRetryAtIso: RETRY_AT },
       });
@@ -4255,22 +4255,45 @@ describe('AB-TP4B: review-transport busy backoff and retry window', () => {
     }
   });
 
-  it('count at LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS parks review-seat-unavailable with no early park before it', () => {
-    const atCap = briefCheckRecord({
-      reviewTransportRetry: { step: 'brief-check', head12: HEAD, count: LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS, nextRetryAtIso: RETRY_AT },
+  it('CB43: a high count never parks; only the busy window does (default 2 h)', () => {
+    const FIRST = '2026-10-27T08:30:00.000Z'; // 90 min before NOW: Luna busy for 90 min
+    const rec = briefCheckRecord({
+      reviewTransportRetry: { step: 'brief-check', head12: HEAD, count: 12, nextRetryAtIso: RETRY_AT, firstBusyAtIso: FIRST },
     });
-    expect(decide(atCap, briefCheckFacts(), AFTER_RETRY_AT)).toEqual({
+    expect(decide(rec, briefCheckFacts(), AFTER_RETRY_AT)).toMatchObject({ kind: 'act', step: 'brief-check', round: 0 });
+    const past = briefCheckRecord({
+      reviewTransportRetry: { step: 'brief-check', head12: HEAD, count: 2, nextRetryAtIso: RETRY_AT, firstBusyAtIso: '2026-10-27T08:00:00.000Z' },
+    });
+    expect(decide(past, briefCheckFacts(), AFTER_RETRY_AT)).toEqual({
       kind: 'park', reason: 'review-seat-unavailable', qualifier: null, parkedFrom: 'brief-check',
     });
-    // Counts 1..3 are never parked early, even before the retry time.
-    for (const count of [1, 2, LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS - 1]) {
-      const rec = briefCheckRecord({
-        reviewTransportRetry: { step: 'brief-check', head12: HEAD, count, nextRetryAtIso: RETRY_AT },
-      });
-      expect(decide(rec, briefCheckFacts(), NOW)).not.toEqual(
-        expect.objectContaining({ kind: 'park' }) as unknown as LaneRunDecision,
-      );
-    }
+  });
+
+  it('CB43: the window is the policy key; 20 minutes of busy parks nothing at the default, and parks at a 15 minute window', () => {
+    const twenty = '2026-10-27T09:40:00.000Z';
+    const rec = briefCheckRecord({
+      reviewTransportRetry: { step: 'brief-check', head12: HEAD, count: 6, nextRetryAtIso: RETRY_AT, firstBusyAtIso: twenty },
+    });
+    expect(decide(rec, briefCheckFacts(), AFTER_RETRY_AT)).toMatchObject({ kind: 'act' });
+    const short = { ...briefCheckFacts(), reviewBusyWindowMinutes: 15 };
+    expect(decide(rec, short, AFTER_RETRY_AT)).toMatchObject({ kind: 'park', reason: 'review-seat-unavailable' });
+  });
+
+  it('CB43: an unreadable verdict followed by a busy seat waits behind the backoff and parks at the window like the other verdicts', () => {
+    const FIRST = '2026-10-27T09:40:00.000Z';
+    const rec = briefCheckRecord({
+      reviewTransportRetry: { step: 'brief-check', head12: HEAD, count: 3, nextRetryAtIso: RETRY_AT, firstBusyAtIso: FIRST },
+    });
+    const unknown = briefCheckFacts({ verdict: 'unknown', seatIndex: 0, retries: 1, latestSeatIntents: 2 });
+    expect(decide(rec, unknown, NOW)).toEqual({ kind: 'wait', reason: 'review-seat-unavailable' });
+    expect(decide(rec, { ...unknown, reviewBusyWindowMinutes: 15 }, AFTER_RETRY_AT)).toMatchObject({ kind: 'park', reason: 'review-seat-unavailable' });
+  });
+
+  it('CB43: a record without a recorded start never parks by window (restart-safe read)', () => {
+    const rec = briefCheckRecord({
+      reviewTransportRetry: { step: 'brief-check', head12: HEAD, count: 9, nextRetryAtIso: RETRY_AT },
+    });
+    expect(decide(rec, briefCheckFacts(), AFTER_RETRY_AT)).toMatchObject({ kind: 'act' });
   });
 
   it('a retry recorded for another step or another head does not hold this step', () => {

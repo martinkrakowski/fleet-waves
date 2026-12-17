@@ -1141,6 +1141,7 @@ export const CONDUCTOR_MINUTE_BOUNDS = Object.freeze({
   stopGraceMinutes: Object.freeze({ min: 5, max: 480 }),
   phantomRunGraceMinutes: Object.freeze({ min: 1, max: 1440 }),
   fixNoProgressCapMinutes: Object.freeze({ min: 5, max: 240 }),
+  reviewSeatUnavailableWindowMinutes: Object.freeze({ min: 5, max: 1440 }),
   intervalMinutes: Object.freeze({ min: 1, max: 1440 }),
   graceMinutes: Object.freeze({ min: 4, max: 1440 }),
   staleStopMinutes: Object.freeze({ min: 5, max: 1440 }),
@@ -1486,6 +1487,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     stopGraceMinutes: 45,
     phantomRunGraceMinutes: 15,
     fixNoProgressCapMinutes: 25,
+    reviewSeatUnavailableWindowMinutes: 120,
     premergeMode: 'human-gate',
     ciFixRounds: DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     reaper: freshDefaultConductorReaper(),
@@ -1539,6 +1541,13 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     CONDUCTOR_MINUTE_BOUNDS.fixNoProgressCapMinutes,
   );
   if (Object.hasOwn(block, 'fixNoProgressCapMinutes') && fixNoProgressCapMinutes === undefined) {
+    return freshDefaultConductorPolicy();
+  }
+  const reviewSeatUnavailableWindowMinutes = readBoundedInteger(
+    readOwnDataProperty(block, 'reviewSeatUnavailableWindowMinutes'),
+    CONDUCTOR_MINUTE_BOUNDS.reviewSeatUnavailableWindowMinutes,
+  );
+  if (Object.hasOwn(block, 'reviewSeatUnavailableWindowMinutes') && reviewSeatUnavailableWindowMinutes === undefined) {
     return freshDefaultConductorPolicy();
   }
   const premergeMode = readResolvedConductorPremergeMode(block);
@@ -1641,6 +1650,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     stopGraceMinutes: stopGraceMinutes ?? 45,
     phantomRunGraceMinutes: phantomRunGraceMinutes ?? 15,
     fixNoProgressCapMinutes: fixNoProgressCapMinutes ?? 25,
+    reviewSeatUnavailableWindowMinutes: reviewSeatUnavailableWindowMinutes ?? 120,
     premergeMode,
     ciFixRounds: ciFixRounds ?? DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     reaper: reaper ?? freshDefaultConductorReaper(),

@@ -154,6 +154,7 @@ import {
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   ListConductorPassesUseCase,
+  LabelLaneRunParkUseCase,
   ListLaneRunsUseCase,
   RecordShadowDayUseCase,
   evaluateShadowGrantCoverage,
@@ -210,6 +211,7 @@ import {
   type DetachedGateJobsOptions,
   type HeldWorkOrderRepositoryAdapter,
   type LaneUsageLogFileAdapter,
+  type ExecutorForRecordedHostResult,
 } from '@fleet/work-execution';
 import { readCurrentReleaseSha } from './shadow-release-sha.js';
 
@@ -228,6 +230,7 @@ import {
   type OcmReviewTransportSpawn,
   OwnerDecisionAdapter,
   RecordFindingDispositionUseCase,
+  RecordReviewSupersessionUseCase,
   RecordReviewReceiptUseCase,
   RecordVerificationReceiptUseCase,
   RequestIndependentReviewUseCase,
@@ -1125,6 +1128,7 @@ export interface FleetCliRuntime {
     readonly recordVerificationReceipt: RecordVerificationReceiptUseCase;
     readonly recordReviewReceipt: RecordReviewReceiptUseCase;
     readonly recordFindingDisposition: RecordFindingDispositionUseCase;
+    readonly recordReviewSupersession: RecordReviewSupersessionUseCase;
     readonly assessHeadAcceptance: AssessHeadAcceptanceUseCase;
     readonly inspectAcceptanceEvidence: InspectAcceptanceEvidenceUseCase;
     /** CI per exact head (PC); K6 composes it. */
@@ -1142,6 +1146,8 @@ export interface FleetCliRuntime {
     readonly workspace: WorkspaceAdapter;
     /** PF2: the batched worktree existence probe the conductor pass's phantom-run guard uses. */
     readonly worktreeExistence: WorktreeExistenceAdapter;
+    /** C4: the command executor of a named lane-runner host. */
+    readonly executorForHostName: (name: string) => ExecutorForRecordedHostResult;
     readonly runner: ExecutionRunnerAdapter;
     /** H9b1: resolves the runner for an attempt's recorded host. */
     readonly runnerForAttempt: RunnerForAttemptAdapter;
@@ -1283,6 +1289,8 @@ export interface FleetCliRuntime {
     readonly listLaneRuns: ListLaneRunsUseCase;
     /** VZ5b: the recorded conductor passes newest first (conductor schedule --passes). */
     readonly listConductorPasses: ListConductorPassesUseCase;
+    /** CRI C8: the operator's park label (conductor park label); a journal append, no run lease. */
+    readonly labelLaneRunPark: LabelLaneRunParkUseCase;
     readonly resumeLaneRun: ResumeLaneRunUseCase;
     /** EX-2b: the operator-opt-in worktree reap (conductor reap --worktrees). */
     readonly reapLaneWorktrees: ReapLaneWorktreesUseCase;

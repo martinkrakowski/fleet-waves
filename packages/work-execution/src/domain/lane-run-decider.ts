@@ -17,7 +17,6 @@ import {
   parseLaneRunKey,
 } from './lane-run-keys.js';
 import { ciUnreadableExhausted, LANE_RUN_KEY_HEAD_RULE, LANE_RUN_MAX_ROUND } from './lane-run-records.js';
-import { LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS } from './lane-run-review-facts.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
 import type { IsProxy } from '@fleet/shared';
 import type {
@@ -356,6 +355,9 @@ export const REVIEW_TRANSPORT_BUSY_BASE_BACKOFF_MS = 15_000;
 /** AB-TP4B: the cap of the review-transport busy backoff. */
 export const REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS = 300_000;
 
+/** CB43: the default window of continuous unavailability before a review park (120 minutes). */
+export const REVIEW_SEAT_UNAVAILABLE_WINDOW_MINUTES_DEFAULT = 120;
+
 /**
  * AB-TP4B: the deterministic capped exponential backoff before the next
  * `seat-busy`/`transport` review attempt: 15s, 30s, 60s … capped at
@@ -371,6 +373,22 @@ export function reviewTransportBusyBackoffMs(attemptCount: number): number {
     REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS,
     REVIEW_TRANSPORT_BUSY_BASE_BACKOFF_MS * 2 ** (attemptCount - 1),
   );
+}
+
+/**
+ * CB43: whether a busy streak that began at `firstBusyAtIso` has lasted the window.
+ * An absent or unreadable start is never a window park (the next busy result records one).
+ */
+export function reviewBusyWindowElapsed(
+  firstBusyAtIso: string | undefined,
+  nowMs: number,
+  windowMinutes: number,
+): boolean {
+  if (typeof firstBusyAtIso !== 'string') {
+    return false;
+  }
+  const first = Date.parse(firstBusyAtIso);
+  return Number.isFinite(first) && nowMs - first >= windowMinutes * 60_000;
 }
 
 /** A seat the caller chose with selectSeat / selectReviewSeat (S1a), or none eligible. */
@@ -468,6 +486,8 @@ export interface LaneRunFacts {
    * The driver records it. This decider only reads it.
    */
   readonly reviewSeatUnavailablePasses?: number;
+  /** CB43: `policy.conductor.reviewSeatUnavailableWindowMinutes`; absent reads as 120. */
+  readonly reviewBusyWindowMinutes?: number;
   /** Implementer seat indexes already dispatched in `record.round` (K4). */
   readonly roundSeatIndexes: readonly number[];
   /** The run's latest attempt; null before the first prepare (K4). */
@@ -1048,9 +1068,9 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       pendingReason: 'review-pending' | 'premerge-pending',
     ): LaneRunDecision | null => {
       // AB-TP4B: an outstanding review-transport retry for this step at this
-      // head holds the re-request behind its backoff and its cap. Malformed
-      // retry state is facts-inconsistent (fail closed); the cap parks
-      // `review-seat-unavailable` so counts 1..3 are never parked early, and
+      // head holds the re-request behind its backoff and its window. Malformed
+      // retry state is facts-inconsistent (fail closed); the window parks
+      // `review-seat-unavailable` only once the busy window has elapsed (CB43), and
       // before `nextRetryAtIso` the re-request waits. A decided verdict
       // (`passed`/`failed`) falls through to the caller's own rules.
       const retryState = ownProp(record, 'reviewTransportRetry');
@@ -1073,10 +1093,15 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
             return WAIT_FACTS_INCONSISTENT;
           }
           if (review.verdict !== 'passed' && review.verdict !== 'failed') {
-            if (retryCount >= LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS) {
+            // CB43: the park is the window, never a count.
+            const firstBusy = ownProp(retryState, 'firstBusyAtIso');
+            if (firstBusy !== undefined && (typeof firstBusy !== 'string' || Number.isNaN(Date.parse(firstBusy)))) {
+              return WAIT_FACTS_INCONSISTENT;
+            }
+            if (reviewBusyWindowElapsed(firstBusy, now, facts.reviewBusyWindowMinutes ?? REVIEW_SEAT_UNAVAILABLE_WINDOW_MINUTES_DEFAULT)) {
               return park('review-seat-unavailable', null);
             }
-            if ((review.verdict === 'none' || review.verdict === 'no-receipt') && now < Date.parse(nextRetryAtIso)) {
+            if ((review.verdict === 'none' || review.verdict === 'no-receipt' || review.verdict === 'unknown') && now < Date.parse(nextRetryAtIso)) {
               return wait('review-seat-unavailable');
             }
           }

@@ -260,6 +260,12 @@ export interface LaneRunReviewRetryRecord {
   readonly head12: string;
   readonly count: number;
   readonly nextRetryAtIso: string;
+  /**
+   * CB43: the pass clock of the first busy/transport result of this streak (same step and head).
+   * The run parks `review-seat-unavailable` only once the streak has lasted the policy window.
+   * Absent on a record written before CB43; that reads as an unknown start (never a window park).
+   */
+  readonly firstBusyAtIso?: string;
 }
 
 /**

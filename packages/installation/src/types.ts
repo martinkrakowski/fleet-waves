@@ -180,6 +180,19 @@ export interface GateSlotSection {
 }
 
 /**
+ * The pinned-hash guard of an agy runner host: the ssh alias of the host that
+ * runs the guard and the one single-line command (`<path> --check-hashes`)
+ * it runs there. Exit 0 is clean, 75 busy, 255 or no exit unavailable, any
+ * other exit changed. Neither value ever reaches a subprocess environment.
+ */
+export interface AgyGuardSection {
+  readonly sshAlias: string;
+  readonly command: string;
+  /** Seconds to wait after a run before the post-check; absent means 0. */
+  readonly settleSeconds?: number;
+}
+
+/**
  * The declared availability of a runner (AB-TP3A): `available` takes
  * dispatch, `draining` finishes in-flight work, `absent` is expected down.
  */
@@ -236,6 +249,7 @@ export interface AgyHostRunnerSection extends HostRunnerCommon {
   readonly kind: 'agy';
   readonly agyMode: 'edit-only' | 'full';
   readonly agyAcknowledgement?: AgyAcknowledgement;
+  readonly guard?: AgyGuardSection;
 }
 
 export type HostRunnerSection = OpencodeHostRunnerSection | AgyHostRunnerSection;
@@ -434,6 +448,8 @@ export interface ConductorPolicy {
   readonly phantomRunGraceMinutes?: number;
   /** CB42: minutes a running fix attempt may record no new commit before it is ended as `seat-no-progress`; default 25. */
   readonly fixNoProgressCapMinutes?: number;
+  /** CB43: minutes of continuous reviewer busy/transport results before a run parks `review-seat-unavailable`; default 120. */
+  readonly reviewSeatUnavailableWindowMinutes?: number;
   readonly premergeMode?: ConductorPremergeMode;
   /**
    * R7a: the id of the `seats` entry a park may escalate to in a fresh session. Absent: the
@@ -535,6 +551,7 @@ export interface ResolvedConductorPolicy {
   readonly stopGraceMinutes: number;
   readonly phantomRunGraceMinutes: number;
   readonly fixNoProgressCapMinutes: number;
+  readonly reviewSeatUnavailableWindowMinutes: number;
   readonly premergeMode: ConductorPremergeMode;
   /** CB41: the CI-fix round budget (0..2, default 1). */
   readonly ciFixRounds: number;
@@ -1142,6 +1159,7 @@ export interface AgyHostRunnerModel {
   readonly optional?: boolean;
   readonly agyMode: 'edit-only' | 'full';
   readonly agyAcknowledgement?: AgyAcknowledgement;
+  readonly guard?: AgyGuardSection;
 }
 
 /** The `runner` block of a model host; capabilities are always derived. */

@@ -175,6 +175,14 @@ export interface FindingDispositionRecord {
  * Serializable aggregate record of one acceptance assessment with its child
  * receipts, dispositions and derived blockers.
  */
+/** One receipt superseded by a citation re-review (CRI C7); an audit fact, never a disposition. */
+export interface SupersededReviewReceiptRecord {
+  readonly receiptId: string;
+  /** The run-journal key of the re-review expected to supersede the receipt. */
+  readonly supersedingReviewKey: string;
+  readonly recordedAtIso: string;
+}
+
 export interface EvidenceAssessmentRecord {
   readonly id: string;
   readonly projectId: string;
@@ -203,6 +211,12 @@ export interface EvidenceAssessmentRecord {
   readonly verificationReceipts: readonly VerificationReceiptRecord[];
   readonly reviewReceipts: readonly ReviewReceiptRecord[];
   readonly findingDispositions: readonly FindingDispositionRecord[];
+  /**
+   * CRI C7: failed review receipts discarded for an unresolvable citation, each with the re-review expected
+   * to replace it. Not a disposition: a superseded receipt keeps blocking until a later receipt for the
+   * same head and kind has passed (`effectiveReviewReceipts`). Absent on records written before C7.
+   */
+  readonly supersededReviewReceipts?: readonly SupersededReviewReceiptRecord[];
   readonly acceptanceReceiptId: string | null;
   readonly blockers: readonly string[];
   readonly revision: number;
