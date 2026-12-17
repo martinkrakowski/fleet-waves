@@ -392,7 +392,7 @@ export function reviewBusyWindowElapsed(
 }
 
 /** A seat the caller chose with selectSeat / selectReviewSeat (S1a), or none eligible. */
-export type LaneRunSeatFact = { readonly ok: true; readonly seatIndex: number } | { readonly ok: false };
+export type LaneRunSeatFact = { readonly ok: true; readonly seatIndex: number } | { readonly ok: false; readonly transient?: true };
 
 /** The run's latest attempt as the decider reads it; `laneRunAttemptPhaseOf` maps AttemptState. */
 export type LaneRunAttemptPhase =
@@ -1011,14 +1011,17 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         return dispatchAct(attempt);
       }
       if (!seat.ok) {
-        return park(seatsExhaustedReason(round), null);
+        return park(seatsExhaustedReason(round, seat), null);
       }
       return prepareAct(round, seat.seatIndex);
     };
 
-    // CB42: no seat left in a fix round parks `fix-seats-exhausted`; the first pass keeps its own reason.
-    const seatsExhaustedReason = (round: number): 'seat-plan-exhausted' | 'fix-seats-exhausted' =>
-      round >= 1 || facts.state === 'fixing' ? 'fix-seats-exhausted' : 'seat-plan-exhausted';
+    // CB42: no seat left in a fix round parks `fix-seats-exhausted` unless the block is transient
+    // (policy bar or missing family comparator); the first pass keeps its own reason.
+    const seatsExhaustedReason = (round: number, seat: LaneRunSeatFact): 'seat-plan-exhausted' | 'fix-seats-exhausted' =>
+      (round >= 1 || facts.state === 'fixing') && (seat.ok || seat.transient !== true)
+        ? 'fix-seats-exhausted'
+        : 'seat-plan-exhausted';
 
     const stopAct = (attempt: LaneRunAttemptFact, onExhausted: LaneRunDecision): LaneRunDecision => {
       if (attempt.stopsIssued > LANE_RUN_MAX_RETRY) {
@@ -1265,7 +1268,7 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         return dispatchOrPrepare(record.round, attempt, facts.implementerSeat);
       }
       if (!facts.implementerSeat.ok) {
-        return park(seatsExhaustedReason(record.round), null);
+        return park(seatsExhaustedReason(record.round, facts.implementerSeat), null);
       }
       return prepareAct(record.round, facts.implementerSeat.seatIndex);
     };

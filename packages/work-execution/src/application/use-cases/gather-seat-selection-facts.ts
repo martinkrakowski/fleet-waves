@@ -315,7 +315,11 @@ export function laneSeatHistoryOf(
     .map((attempt) => {
       const entry = historyEntryOf(attempt);
       const placement = laneRunAttemptPlacement(entries, runId, attempt.id);
-      if (placement !== null && laneRunTimedOut(entries, runId, placement.round, placement.seatIndex)) {
+      if (
+        placement !== null &&
+        laneRunTimedOut(entries, runId, placement.round, placement.seatIndex) &&
+        !laneRunNoProgressSeatIndexes(entries, runId, placement.round).includes(placement.seatIndex)
+      ) {
         return { ...entry, stopReason: 'timeout' as const };
       }
       return entry;

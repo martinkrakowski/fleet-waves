@@ -17,8 +17,12 @@ import {
   laneRunResultEntry,
   type LaneRunResultReasonCode,
 } from '../../../domain/lane-run-step-facts.js';
+import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
+import { selectSeat } from '../../../domain/seat-selection.js';
 import type { ReconcileAttemptResult } from '../../ports/in/ReconcileAttemptPort.in-port.js';
 import { FIX_NO_PROGRESS_CAP_DEFAULT_MINUTES, implementerSeatOf } from '../advance-lane-run/facts.js';
+import { laneSeatHistoryOf } from '../gather-seat-selection-facts.js';
+import { PrepareFixAttemptUseCase } from '../PrepareFixAttemptUseCase.use-case.js';
 import type { LaneRunAdmissionResult } from '../../ports/out/LaneRunAdmissionPort.out-port.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
@@ -589,5 +593,121 @@ describe('CB42: the fix chain walks to the next seat and skips a seat that no-op
       .toEqual({ ok: true, seatIndex: 0 });
     const round2 = runRecord({ round: 2, attemptIds: ids });
     expect(implementerSeatOf(round2, 'seat-failed', entries, [FIRST, haiku, glm], same)).toEqual({ ok: true, seatIndex: 2 });
+  });
+
+  it('does not leak round 1 no-op exclusions into round 2 while state is still fixing (pre-dispatch round increment)', () => {
+    const noCommit = { headCommit: START_HEAD, commitsSinceBase: [], collectedArtifactPaths: [], notes: 'present' as const };
+    const sonnetNoProgress = fixAttempt(2, 0, { state: 'cancelled', createdAtIso: '2026-12-16T12:00:00.000Z' });
+    const glmDoneR1 = fixAttempt(3, 1, { state: 'collected', createdAtIso: '2026-12-16T12:30:00.000Z', artifacts: noCommit });
+    // cursor is at haiku (2) on entering R2, or simulate wrap: sonnet (0) was stopped with seat-no-progress in R1
+    // and glm (1) was stopped with no-commit in R1; R1 attempt 3 collected a commit on haiku (2) -> cursor on 2 -> next is 0 (sonnet).
+    const r1HaikuSuccess = fixAttempt(4, 2, {
+      state: 'collected',
+      createdAtIso: '2026-12-16T13:00:00.000Z',
+      artifacts: { headCommit: 'c'.repeat(40), commitsSinceBase: ['c'.repeat(40)], collectedArtifactPaths: [], notes: 'present' },
+    });
+    const entries = [...noProgressEntries(1, 0, 2), ...noProgressEntries(1, 1, 3).slice(0, 2), ...noProgressEntries(1, 2, 4).slice(0, 2)];
+    const enteringR2 = runRecord({ round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2', 'attempt-example-3', 'attempt-example-4'] });
+    expect(implementerSeatOf(enteringR2, 'fixing', entries, [FIRST, sonnetNoProgress, glmDoneR1, r1HaikuSuccess], same)).toEqual({
+      ok: true,
+      seatIndex: 0,
+    });
+  });
+
+  it('does not permanently ban a model stopped at seat-no-progress from later rounds', () => {
+    const sonnetCapStopped = fixAttempt(2, 0, { state: 'cancelled', createdAtIso: '2026-12-16T12:00:00.000Z' });
+    const glmFix = fixAttempt(3, 1, {
+      state: 'collected',
+      createdAtIso: '2026-12-16T12:30:00.000Z',
+      artifacts: { headCommit: 'c'.repeat(40), commitsSinceBase: ['c'.repeat(40)], collectedArtifactPaths: [], notes: 'present' },
+    });
+    const entries = [...noProgressEntries(1, 0, 2), ...noProgressEntries(1, 1, 3).slice(0, 2)];
+    const history = laneSeatHistoryOf([FIRST, sonnetCapStopped, glmFix], entries, RUN_ID);
+    expect(history[1]?.stopReason).not.toBe('timeout');
+    const plan = SeatPlan.create(FIX_PLAN).value!;
+    // Cursor is at glm (1), next is haiku (2); after haiku no-ops in R2, sonnet (0) must still be eligible in R2.
+    const haikuR2 = fixAttempt(4, 2, { state: 'collected', stopReason: 'no-commit', createdAtIso: '2026-12-16T13:00:00.000Z', artifacts: { headCommit: 'c'.repeat(40), commitsSinceBase: [], collectedArtifactPaths: [], notes: 'present' } });
+    const selected = selectSeat({
+      plan,
+      role: 'fix',
+      history: laneSeatHistoryOf([FIRST, sonnetCapStopped, glmFix, haikuR2], [...entries, ...noProgressEntries(2, 2, 4).slice(0, 2)], RUN_ID),
+      noOpSeatIndexes: [2],
+    });
+    expect(selected).toMatchObject({ ok: true, seatIndex: 0 });
+  });
+
+  it('forwards noOpSeatIndexes through PrepareFixAttemptUseCase so a cap-stopped seat is skipped', async () => {
+    const plan = {
+      version: 1 as const,
+      'first-pass': FIX_PLAN['first-pass'],
+      fix: FIX_PLAN.fix,
+      review: [],
+    };
+    const sonnetAttempt = fixAttempt(2, 0, { seatPlan: plan, state: 'cancelled', createdAtIso: '2026-12-16T12:00:00.000Z' });
+    const haikuAttempt = fixAttempt(3, 2, {
+      seatPlan: plan,
+      state: 'collected',
+      stopReason: 'no-commit',
+      createdAtIso: '2026-12-16T12:30:00.000Z',
+      artifacts: { headCommit: START_HEAD, commitsSinceBase: [], collectedArtifactPaths: [], notes: 'present' },
+    });
+    const repo = new AttemptRepositoryAdapter();
+    await repo.saveAttempt({ ...FIRST, seatPlan: plan });
+    await repo.saveAttempt(sonnetAttempt);
+    await repo.saveAttempt(haikuAttempt);
+    const useCase = new PrepareFixAttemptUseCase({ attemptRepo: repo });
+    // Cursor sits after haiku (2) -> wraps to sonnet (0); skipping sonnet via noOpSeatIndexes chooses glm (1).
+    const prepared = await useCase.prepareFixAttempt({
+      fixAttemptId: 'attempt-example-4',
+      workOrderId: 'wo-example-1',
+      priorAttemptId: 'attempt-example-3',
+      numberedFixes: ['1. Address finding'],
+      noOpSeatIndexes: [0],
+      nowIso: PAST_CAP,
+    });
+    expect(prepared.outcome).toBe('prepared');
+    if (prepared.outcome === 'prepared') {
+      expect(prepared.attempt.seatSelection?.seatIndex).toBe(1);
+    }
+    const invalid = await useCase.prepareFixAttempt({
+      fixAttemptId: 'attempt-example-5',
+      workOrderId: 'wo-example-1',
+      priorAttemptId: 'attempt-example-3',
+      numberedFixes: ['1. Address finding'],
+      noOpSeatIndexes: [-1] as unknown as readonly number[],
+      nowIso: PAST_CAP,
+    });
+    expect(invalid).toEqual({ outcome: 'refused', reason: 'noOpSeatIndexes must be an array of non-negative integers' });
+  });
+
+  it('marks free-seat-barred fix blocks as transient while genuinely spent fix chains stay non-transient', () => {
+    const entries = [...noProgressEntries(1, 0, 2).slice(0, 2)];
+    const onlySonnetUsed = [FIRST, fixAttempt(2, 0, { state: 'cancelled', createdAtIso: '2026-12-16T12:00:00.000Z' })];
+    const barBlocked = implementerSeatOf(
+      runRecord({ round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2'] }),
+      'seat-failed',
+      entries,
+      onlySonnetUsed,
+      same,
+      null,
+      ['fp-sonnet', 'fp-glm', 'fp-haiku'],
+    );
+    expect(barBlocked).toEqual({ ok: false, transient: true });
+
+    const allSpent = [
+      FIRST,
+      fixAttempt(2, 0, { state: 'cancelled', createdAtIso: '2026-12-16T12:00:00.000Z' }),
+      fixAttempt(3, 1, { state: 'cancelled', createdAtIso: '2026-12-16T12:30:00.000Z' }),
+      fixAttempt(4, 2, { state: 'cancelled', createdAtIso: '2026-12-16T13:00:00.000Z' }),
+    ];
+    const allEntries = [...noProgressEntries(1, 0, 2), ...noProgressEntries(1, 1, 3), ...noProgressEntries(1, 2, 4)];
+    const spentResult = implementerSeatOf(
+      runRecord({ round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2', 'attempt-example-3', 'attempt-example-4'] }),
+      'seat-failed',
+      allEntries,
+      allSpent,
+      same,
+    );
+    expect(spentResult).toEqual({ ok: false });
   });
 });

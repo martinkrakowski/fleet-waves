@@ -125,4 +125,29 @@ describe('CB42: a resume with no seat left fails once with a clear reason', () =
     expect(checkLaneRunResume({ record: parked, state: 'parked', stopMode: null, expectedRevision: 3 }))
       .toEqual({ ok: true, to: 'seat-failed' });
   });
+
+  it('parks seat-plan-exhausted (resumable) when the fix seat block is transient rather than genuinely exhausted', () => {
+    const decision = nextLaneRunAction(
+      record(1),
+      facts('seat-failed', {
+        attempt: attemptFact('cancelled'),
+        implementerSeat: { ok: false, transient: true },
+      }),
+      NOW,
+    );
+    expect(decision).toEqual({
+      kind: 'park',
+      reason: 'seat-plan-exhausted',
+      qualifier: null,
+      parkedFrom: 'seat-failed',
+    });
+    expect(
+      checkLaneRunResume({
+        record: record(1, parkedFrom('seat-plan-exhausted', 'seat-failed')),
+        state: 'parked',
+        stopMode: null,
+        expectedRevision: 3,
+      }),
+    ).toEqual({ ok: true, to: 'seat-failed' });
+  });
 });

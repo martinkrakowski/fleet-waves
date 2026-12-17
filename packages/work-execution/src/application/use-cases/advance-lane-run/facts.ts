@@ -677,6 +677,37 @@ export async function reconcileLatest(ctx: AdvanceStepContext, latest: AttemptRe
   }
 }
 
+function fixSelectionRound(
+  record: LaneRunRecord,
+  state: LaneRunStateValue,
+  entries: readonly LaneRunJournalEntryRecord[],
+  attemptRecords: readonly (AttemptRecord | null)[],
+): number {
+  if (state !== 'fixing') {
+    return record.round;
+  }
+  const latest = attemptRecords.length > 0 ? attemptRecords[attemptRecords.length - 1] : null;
+  if (latest !== null && record.round >= 1) {
+    const placement = laneRunAttemptPlacement(entries, record.runId, latest.id);
+    const latestRound = placement?.round ?? record.round;
+    const dispatchResult = laneRunAttemptDispatchResult(entries, record.runId, latest.id);
+    const phase = laneRunAttemptPhaseOf(latest.state);
+    const raisedUnrun =
+      latestRound === record.round &&
+      (phase === 'prepared' ||
+        (phase === 'cancelled' && dispatchResult !== 'none') ||
+        (dispatchResult === 'started' &&
+          (phase === 'dispatching' || phase === 'running' || phase === 'blocked')));
+    if (raisedUnrun) {
+      return record.round;
+    }
+  }
+  if (laneRunSeatEscalated(entries, record.runId) || ciFixFactsOf(record, state, entries).ciFixRound === true) {
+    return LANE_RUN_MAX_ROUND;
+  }
+  return record.round + 1;
+}
+
 /** The implementer seat (K4): the run's first attempt's plan, selected over its history. */
 export function implementerSeatOf(
   record: LaneRunRecord,
@@ -716,27 +747,29 @@ export function implementerSeatOf(
       return seatIndex >= 0 ? { ok: true, seatIndex } : { ok: false };
     }
   }
+  const selectionRound = fixSelectionRound(record, state, entries, attemptRecords);
   // G11a: a recorded advance for this round IS the next seat — the decider
   // never re-derives a second choice over the history. An exhausted advance
   // (a `next-seat-<outcome>-none` token, recorded for a plan with no allowed
   // seat or fail closed without a family comparator) reads as no seat, which
   // parks below.
-  const recorded = laneRunRecordedSeatAdvance(entries, record.runId, record.round);
+  const recorded = laneRunRecordedSeatAdvance(entries, record.runId, selectionRound);
   if (recorded.kind === 'exhausted') {
     return { ok: false };
   }
-  const role = implementerRoleFor(record.round, state);
+  const role = implementerRoleFor(selectionRound, state);
   if (recorded.kind === 'seat') {
     const inPlan = Number.isSafeInteger(recorded.seatIndex) &&
       recorded.seatIndex >= 0 &&
       recorded.seatIndex < planResult.value.getSeats(role).length;
     const recordedSeat = inPlan ? planResult.value.getSeats(role)[recorded.seatIndex] : undefined;
-    return recordedSeat !== undefined && !freeSeatBar.includes(recordedSeat.id)
-      ? { ok: true, seatIndex: recorded.seatIndex }
-      : { ok: false };
+    if (recordedSeat !== undefined && !freeSeatBar.includes(recordedSeat.id)) {
+      return { ok: true, seatIndex: recorded.seatIndex };
+    }
+    return recordedSeat !== undefined ? { ok: false, transient: true } : { ok: false };
   }
   if (planResult.value.getSeats('review').length > 0 && sameFamily === undefined) {
-    return { ok: false };
+    return { ok: false, transient: true };
   }
   // The history assembly and the pure selection are the shared gathering's
   // (SR4a2): the preview derives the same seat from the same records.
@@ -747,10 +780,23 @@ export function implementerSeatOf(
     entries,
     runId: record.runId,
     ineligibleSeatIds: freeSeatBar,
-    round: record.round,
+    round: selectionRound,
   });
   if (selected.ok) {
     return { ok: true, seatIndex: selected.seatIndex };
+  }
+  if (freeSeatBar.length > 0) {
+    const withoutFreeBar = selectImplementerSeatFromLane({
+      plan: planResult.value,
+      role,
+      attemptRecords,
+      entries,
+      runId: record.runId,
+      round: selectionRound,
+    });
+    if (withoutFreeBar.ok) {
+      return { ok: false, transient: true };
+    }
   }
   return { ok: false };
 }

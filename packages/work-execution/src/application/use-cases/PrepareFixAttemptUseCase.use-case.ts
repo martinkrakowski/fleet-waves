@@ -330,12 +330,21 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       if (!Array.isArray(unhealthy) || !unhealthy.every((id) => typeof id === 'string')) {
         return { outcome: 'refused', reason: 'unhealthySeatIds must be an array of strings' };
       }
+      const noOpSeatIndexes = request.noOpSeatIndexes;
+      if (
+        noOpSeatIndexes !== undefined &&
+        (!Array.isArray(noOpSeatIndexes) ||
+          !noOpSeatIndexes.every((index) => typeof index === 'number' && Number.isSafeInteger(index) && index >= 0))
+      ) {
+        return { outcome: 'refused', reason: 'noOpSeatIndexes must be an array of non-negative integers' };
+      }
       const lane = [...(await this.deps.attemptRepo.listAttemptsByWorkOrder(request.workOrderId))].sort(byCreatedAt);
       const selection = selectSeat({
         plan: created.value,
         role: 'fix',
         history: lane.map(historyEntryOf),
         unhealthySeatIds: unhealthy,
+        ...(noOpSeatIndexes !== undefined && noOpSeatIndexes.length > 0 ? { noOpSeatIndexes } : {}),
         ...(this.deps?.freeSeatBar !== undefined
           ? { ineligibleSeatIds: await this.deps.freeSeatBar(request.workOrderId) }
           : {}),

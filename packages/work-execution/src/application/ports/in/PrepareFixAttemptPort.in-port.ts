@@ -36,6 +36,11 @@ export interface PrepareFixAttemptRequest {
    * and never resumes the prior session.
    */
   readonly escalationSeatId?: string;
+  /**
+   * CB42: fix seat indexes that already made no progress in the current round
+   * (`no-commit` or ended with `seat-no-progress`) and must be skipped.
+   */
+  readonly noOpSeatIndexes?: readonly number[];
   readonly nowIso?: string;
 }
 
