@@ -580,3 +580,218 @@ describe('FANOUT-6: lane run branch shape (handover verification)', () => {
     expect(prepareLaneWorktreeRequestIsValid(request(`fleet/${ulid}`))).toBe(false);
   });
 });
+
+describe('FANOUT-6B: clone config list on the fan-out paths', () => {
+  const CONFIG_OPTIONS = { timeoutMs: 60_000, maxBufferBytes: 1_048_576 };
+  const UNKNOWN_UNREADABLE = { outcome: 'unknown', reason: 'clone configuration unreadable' };
+  const GIT_REFUSED = { outcome: 'refused', reason: 'git-refused' };
+  const DELETE_REF = `refs/heads/${BRANCH_C1}`;
+
+  function deleteCanned(config: Partial<CommandRunResult>): Record<string, CannedEntry> {
+    return {
+      [CONFIG_MARKER]: config,
+      [DELETE_REF]: [{ exitCode: 0 }, { exitCode: 1 }, { exitCode: 2 }],
+      [LIST_MARKER]: { stdout: listCloneOnly() },
+      'branch -D': { exitCode: 0 },
+    };
+  }
+
+  function isMutation(argv: readonly string[]): boolean {
+    return (
+      (argv.includes('worktree') && argv.includes('add')) ||
+      (argv.includes('worktree') && argv.includes('remove')) ||
+      (argv.includes('branch') && argv.includes('-D'))
+    );
+  }
+
+  type MethodName = 'prepare' | 'remove' | 'delete';
+
+  /** One method against a scripted config result; returns the result and the recorded calls. */
+  async function runMethod(
+    method: MethodName,
+    config: Partial<CommandRunResult>,
+  ): Promise<{ result: unknown; calls: RunCall[] }> {
+    const canned =
+      method === 'prepare'
+        ? prepareCanned({ [CONFIG_MARKER]: config })
+        : method === 'remove'
+          ? removalCanned({ [CONFIG_MARKER]: config })
+          : deleteCanned(config);
+    const { executor, calls } = fakeExecutor(canned);
+    const adapter = adapterWith(executor);
+    const result =
+      method === 'prepare'
+        ? await adapter.prepareLaneWorktree(makePrepareRequest())
+        : method === 'remove'
+          ? await adapter.removeFanOutCandidateWorktree(makeFanOutRequest())
+          : await adapter.deleteSiblingBranch(makeSiblingBranchRequest());
+    return { result, calls };
+  }
+
+  function expectOneConfigCallNoMutation(calls: RunCall[]): void {
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.argv.join(' ')).toContain(CONFIG_MARKER);
+    expect(calls[0]!.options).toEqual(CONFIG_OPTIONS);
+    expect(calls.some((call) => isMutation(call.argv))).toBe(false);
+  }
+
+  const seventeenNames = [
+    'core.fsmonitor',
+    'core.hooksPath',
+    'core.sshCommand',
+    'core.pager',
+    'core.editor',
+    'core.askpass',
+    'core.gitproxy',
+    'core.alternateRefsCommand',
+    'credential.helper',
+    'diff.external',
+    'gpg.program',
+    'sequence.editor',
+    'include.path',
+    'filter.lfs.clean',
+    'filter.lfs.smudge',
+    'filter.lfs.process',
+    'http.proxy',
+  ];
+
+  it('failing clone config list fails closed before worktree add, worktree remove and branch delete', async () => {
+    const failures: Array<Partial<CommandRunResult>> = [
+      { exitCode: 1 },
+      { exitCode: 2 },
+      { exitCode: 128 },
+      { exitCode: null, signal: 'SIGTERM', errorCode: 'timeout', error: 'timed out' },
+      { exitCode: null, signal: 'SIGKILL' },
+      { exitCode: 0, error: '' },
+    ];
+    for (const failure of failures) {
+      const prepared = await runMethod('prepare', failure);
+      expect(prepared.result).toEqual({ outcome: 'unknown' });
+      expectOneConfigCallNoMutation(prepared.calls);
+
+      const removed = await runMethod('remove', failure);
+      expect(removed.result).toEqual(UNKNOWN_UNREADABLE);
+      expectOneConfigCallNoMutation(removed.calls);
+
+      const deleted = await runMethod('delete', failure);
+      expect(deleted.result).toEqual(UNKNOWN_UNREADABLE);
+      expectOneConfigCallNoMutation(deleted.calls);
+    }
+  });
+
+  it('untrusted clone config keys and an overrun are refused before worktree add, worktree remove and branch delete', async () => {
+    const check = async (
+      config: Partial<CommandRunResult>,
+      expectedPrepare: (result: unknown) => void,
+    ): Promise<void> => {
+      const prepared = await runMethod('prepare', config);
+      expectedPrepare(prepared.result);
+      expectOneConfigCallNoMutation(prepared.calls);
+      for (const method of ['remove', 'delete'] as const) {
+        const other = await runMethod(method, config);
+        expect(other.result).toEqual(GIT_REFUSED);
+        expectOneConfigCallNoMutation(other.calls);
+      }
+    };
+
+    await check(
+      { exitCode: 0, stdout: ['filter.lfs.clean', 'credential.helper', 'core.fsmonitor', 'core.sshCommand', 'core.hooksPath'].join('\0') },
+      (result) =>
+        expect(result).toEqual({
+          outcome: 'refused',
+          reason: 'clone-config-untrusted',
+          keys: ['filter.<sub>.clean', 'credential.helper', 'core.fsmonitor', 'core.sshcommand', 'core.hookspath'],
+        }),
+    );
+
+    await check({ exitCode: 0, stdout: seventeenNames.join('\0') }, (result) => {
+      const refusal = result as { outcome: string; reason: string; keys: string[] };
+      expect(refusal.outcome).toBe('refused');
+      expect(refusal.reason).toBe('clone-config-untrusted');
+      expect(refusal.keys).toHaveLength(16);
+      expect(refusal.keys).toContain('core.fsmonitor');
+      expect(refusal.keys).toContain('filter.<sub>.process');
+      expect(refusal.keys).not.toContain('http.proxy');
+    });
+
+    await check({ exitCode: 0, stdout: '__proto__\0constructor.prototype\0core.fsmonitor' }, (result) =>
+      expect(result).toEqual({ outcome: 'refused', reason: 'clone-config-untrusted', keys: ['core.fsmonitor'] }),
+    );
+
+    await check(
+      { exitCode: null, errorCode: 'max-buffer', error: 'overrun', stdout: 'user.name' },
+      (result) =>
+        expect(result).toEqual({ outcome: 'refused', reason: 'clone-config-untrusted', keys: ['unknown'] }),
+    );
+  });
+
+  it('a non-matching clone config list still reaches the mutation command', async () => {
+    const stdouts = ['core.bare\0user.name\0remote.origin.url', '\0\0', '__proto__\0constructor.prototype'];
+    for (const stdout of stdouts) {
+      const config = { exitCode: 0, stdout };
+
+      const prepared = await runMethod('prepare', config);
+      expect(prepared.result).toEqual({ outcome: 'prepared' });
+      expect(prepared.calls.some((call) => call.argv.includes('worktree') && call.argv.includes('add'))).toBe(true);
+
+      const removed = await runMethod('remove', config);
+      expect(removed.result).toEqual({ outcome: 'removed' });
+      expect(removed.calls.some((call) => call.argv.includes('worktree') && call.argv.includes('remove'))).toBe(true);
+
+      const deleted = await runMethod('delete', config);
+      expect(deleted.result).toEqual({ outcome: 'deleted' });
+      expect(deleted.calls.some((call) => call.argv.includes('branch') && call.argv.includes('-D'))).toBe(true);
+    }
+  });
+
+  it('a hostile clone config result fails closed without a mutation command', async () => {
+    const throwing = (name: 'errorCode' | 'stdout'): CommandRunResult => {
+      const base: Record<string, unknown> = { signal: null, stderr: '', exitCode: 0 };
+      if (name === 'errorCode') {
+        base.stdout = '';
+      }
+      Object.defineProperty(base, name, {
+        enumerable: true,
+        get(): never {
+          throw new Error('never read');
+        },
+      });
+      return base as unknown as CommandRunResult;
+    };
+    const plain = (stdout: unknown): CommandRunResult =>
+      ({ signal: null, stderr: '', exitCode: 0, stdout }) as unknown as CommandRunResult;
+
+    const hostile: Array<() => Promise<CommandRunResult>> = [
+      () => Promise.reject(new Error('executor failed')),
+      () => Promise.resolve(throwing('errorCode')),
+      () => Promise.resolve(throwing('stdout')),
+      () => Promise.resolve(plain(null)),
+      () => Promise.resolve(plain(1)),
+      () => Promise.resolve(plain(['core.fsmonitor'])),
+    ];
+
+    for (const respond of hostile) {
+      for (const method of ['prepare', 'remove', 'delete'] as const) {
+        const calls: RunCall[] = [];
+        const executor: CommandExecutorPort = {
+          run: (argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> => {
+            calls.push({ argv, options });
+            return argv.join(' ').includes(CONFIG_MARKER)
+              ? respond()
+              : Promise.resolve({ signal: null, stdout: '', stderr: '', exitCode: 0 });
+          },
+        };
+        const adapter = adapterWith(executor);
+        const result =
+          method === 'prepare'
+            ? await adapter.prepareLaneWorktree(makePrepareRequest())
+            : method === 'remove'
+              ? await adapter.removeFanOutCandidateWorktree(makeFanOutRequest())
+              : await adapter.deleteSiblingBranch(makeSiblingBranchRequest());
+        expect(result).toEqual(method === 'prepare' ? { outcome: 'unknown' } : UNKNOWN_UNREADABLE);
+        expect(calls.length).toBeLessThanOrEqual(1);
+        expect(calls.some((call) => isMutation(call.argv))).toBe(false);
+      }
+    }
+  });
+});
