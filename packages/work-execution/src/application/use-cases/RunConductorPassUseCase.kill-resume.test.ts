@@ -269,8 +269,18 @@ describe('RunConductorPassUseCase kill and resume over one store', () => {
     expect(afterKill.map((entry) => entry.kind)).toEqual(['intent']);
     expect(laneRunJournalPendingIntent(afterKill, RUN_ID)).toMatchObject({ key: stepKey });
 
-    // While the killed holder's lease is live, nobody else steps in.
+    // The thrown pass released its driver lease (CB51). A killed process cannot, so model one by
+    // taking a live lease for the killed holder again.
     clock = SOON;
+    expect(
+      await new ConductorDriverLeaseAdapter({ stateDir }).acquire({
+        holderId: HOLDER_A,
+        observedFence: 1,
+        leaseUntilIso: '2026-10-27T10:05:00.000Z',
+        nowIso: SOON,
+      }),
+    ).toMatchObject({ outcome: 'ok' });
+    // While the killed holder's lease is live, nobody else steps in.
     const early = await startProcess().useCase.runPass({ holderId: HOLDER_B, nowIso: SOON });
     expect(early).toEqual({ outcome: 'refused', reason: 'driver-lease-held' });
     expect(advance.calls).toHaveLength(1);
@@ -285,7 +295,7 @@ describe('RunConductorPassUseCase kill and resume over one store', () => {
     expect(advance.calls).toHaveLength(2);
     expect(advance.calls[1]!.request.lease).toEqual({ holderId: HOLDER_B, fence: 2 });
     expect(laneRunJournalPendingIntent(advance.calls[1]!.journalAtCall, RUN_ID)).toMatchObject({ key: stepKey });
-    expect(await second.driverLease.read()).toMatchObject({ holderId: HOLDER_B, fence: 2 });
+    expect(await second.driverLease.read()).toMatchObject({ holderId: HOLDER_B, fence: 3 });
     expect(await expectNoDuplicateJournalRecords()).toEqual(afterKill);
     expect((await expectRunIntact(original)).lease).toMatchObject({ holderId: HOLDER_B, fence: 2 });
   });
@@ -353,6 +363,15 @@ describe('RunConductorPassUseCase kill and resume over one store', () => {
       const first = await startProcess().useCase.runPass({ holderId: HOLDER_A, nowIso: NOW });
       expect(first).toMatchObject({ outcome: 'completed' });
       expect(advance.calls).toHaveLength(1);
+      // A completed pass releases its driver lease (CB51); model a holder still live by taking it again.
+      expect(
+        await new ConductorDriverLeaseAdapter({ stateDir }).acquire({
+          holderId: HOLDER_A,
+          observedFence: 1,
+          leaseUntilIso: '2026-10-27T10:05:00.000Z',
+          nowIso: NOW,
+        }),
+      ).toMatchObject({ outcome: 'ok' });
       const before = await journalEntries();
 
       clock = SOON;
@@ -361,7 +380,7 @@ describe('RunConductorPassUseCase kill and resume over one store', () => {
       expect(refused).toEqual({ outcome: 'refused', reason: 'driver-lease-held' });
       expect(advance.calls).toHaveLength(1);
       expect(resume.calls).toHaveLength(1);
-      expect(await new ConductorDriverLeaseAdapter({ stateDir }).read()).toMatchObject({ holderId: HOLDER_A, fence: 1 });
+      expect(await new ConductorDriverLeaseAdapter({ stateDir }).read()).toMatchObject({ holderId: HOLDER_A, fence: 2 });
       expect(await journalEntries()).toEqual(before);
       await expectRunIntact(original);
     });

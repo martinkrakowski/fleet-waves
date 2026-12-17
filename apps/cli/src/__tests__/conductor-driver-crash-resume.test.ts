@@ -480,7 +480,9 @@ describe('conductor driver crash and resume at every step boundary', () => {
       const lease = await scenario.runtime.conductor.driverLease.read();
       expect(lease?.holderId).toBe(HOLDER_RESUME);
       expect(lease!.fence).toBeGreaterThan(1);
-      expect(lease!.leaseUntilIso).toBe(new Date(Date.parse(resumeAt) + CONDUCTOR_LEASE_MS).toISOString());
+      // CB51: the completed pass released its lease, so it ended at the pass clock read, not a window ahead.
+      expect(Date.parse(lease!.leaseUntilIso)).toBeLessThanOrEqual(Date.parse(resumeAt) + CONDUCTOR_LEASE_MS);
+      expect(Date.parse(lease!.leaseUntilIso)).toBeGreaterThanOrEqual(Date.parse(resumeAt));
     } finally {
       rmSync(scenario.dir, { recursive: true, force: true });
     }

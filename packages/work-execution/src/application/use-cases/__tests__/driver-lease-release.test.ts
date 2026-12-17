@@ -1,0 +1,114 @@
+// CB51: a pass frees the driver lease it took on every exit path, fenced by its own holder.
+import { describe, expect, it, vi } from 'vitest';
+
+import { ConductorDriverLeaseAdapter } from '../../../infrastructure/adapters/ConductorDriverLeaseAdapter.adapter.js';
+import { ConductorHaltAdapter } from '../../../infrastructure/adapters/ConductorHaltAdapter.adapter.js';
+import { FileLockTimeoutError } from '../../../infrastructure/adapters/file-store.js';
+import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
+import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
+import type { ConductorDriverLeasePort } from '../../ports/out/ConductorDriverLeasePort.out-port.js';
+import { RunConductorPassUseCase } from '../RunConductorPassUseCase.use-case.js';
+
+const NOW = '2026-10-27T10:00:00.000Z';
+const LATER = '2026-10-27T10:06:00.000Z';
+const HOLDER = 'driver-example-1';
+const HOLDER_2 = 'driver-example-2';
+
+function build(options: {
+  readonly driverLease?: ConductorDriverLeasePort;
+  readonly list?: () => Promise<never>;
+  readonly now?: () => string;
+  readonly onDriverLeaseReleaseFailure?: (error: unknown) => void;
+}) {
+  const driverLease = new ConductorDriverLeaseAdapter();
+  const repo = new LaneRunRepositoryAdapter();
+  const useCase = new RunConductorPassUseCase({
+    isProxy: () => false,
+    driverLease: options.driverLease ?? driverLease,
+    runRepo: {
+      list: options.list ?? (() => repo.list()),
+      acquireLease: (runId, request) => repo.acquireLease(runId, request),
+      renewLease: (runId, request) => repo.renewLease(runId, request),
+      releaseLease: (runId, request) => repo.releaseLease(runId, request),
+    },
+    runJournal: new LaneRunJournalAdapter({ verifyFence: async () => null }),
+    halt: new ConductorHaltAdapter(),
+    resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
+    advance: { advanceLaneRun: async () => ({ outcome: 'waiting', reason: 'admission' }) },
+    now: options.now ?? (() => NOW),
+    ...(options.onDriverLeaseReleaseFailure === undefined
+      ? {}
+      : { onDriverLeaseReleaseFailure: options.onDriverLeaseReleaseFailure }),
+  });
+  return { driverLease, useCase };
+}
+
+const lockTimeout = (): FileLockTimeoutError => new FileLockTimeoutError('/state/lane-runs.json.lock', 123, 5000, 'live-holder');
+
+describe('RunConductorPassUseCase driver lease release (CB51)', () => {
+  it('releases the lease when the pass throws a FileLockTimeoutError, and surfaces that error', async () => {
+    const error = lockTimeout();
+    const { driverLease, useCase } = build({ list: async () => { throw error; } });
+    await expect(useCase.runPass({ holderId: HOLDER, nowIso: NOW })).rejects.toBe(error);
+    const lease = await driverLease.read();
+    expect(lease).toMatchObject({ holderId: HOLDER, fence: 1, leaseUntilIso: NOW });
+    // Another driver may take it at once, not after the window.
+    const taken = await driverLease.acquire({ holderId: HOLDER_2, observedFence: 1, leaseUntilIso: LATER, nowIso: NOW });
+    expect(taken).toMatchObject({ outcome: 'ok' });
+  });
+
+  it('releases the lease after a successful pass', async () => {
+    const { driverLease, useCase } = build({});
+    expect(await useCase.runPass({ holderId: HOLDER, nowIso: NOW })).toMatchObject({ outcome: 'completed' });
+    expect(await driverLease.read()).toMatchObject({ holderId: HOLDER, fence: 1, leaseUntilIso: NOW });
+  });
+
+  it('does not free a lease another holder took over (fenced release)', async () => {
+    const real = new ConductorDriverLeaseAdapter();
+    const wrapped: ConductorDriverLeasePort = {
+      read: () => real.read(),
+      acquire: (request) => real.acquire(request),
+      renew: (request) => real.renew(request),
+      release: (request) => real.release(request),
+      check: (request) => real.check(request),
+      verifyFence: (token, nowIso) => real.verifyFence(token, nowIso),
+    };
+    const { useCase } = build({
+      driverLease: wrapped,
+      list: async () => {
+        // The window lapses mid-pass and a second driver takes the lease.
+        const current = await real.read();
+        const taken = await real.acquire({ holderId: HOLDER_2, observedFence: current?.fence ?? 0, leaseUntilIso: '2026-10-27T10:11:00.000Z', nowIso: LATER });
+        expect(taken).toMatchObject({ outcome: 'ok' });
+        throw lockTimeout();
+      },
+    });
+    await expect(useCase.runPass({ holderId: HOLDER, nowIso: NOW })).rejects.toBeInstanceOf(FileLockTimeoutError);
+    expect(await real.read()).toMatchObject({ holderId: HOLDER_2, fence: 2, leaseUntilIso: '2026-10-27T10:11:00.000Z' });
+  });
+
+  it('reports a release failure without replacing the original error', async () => {
+    const real = new ConductorDriverLeaseAdapter();
+    const releaseError = new Error('release failed');
+    const wrapped: ConductorDriverLeasePort = {
+      read: () => real.read(),
+      acquire: (request) => real.acquire(request),
+      renew: (request) => real.renew(request),
+      release: async () => { throw releaseError; },
+      check: (request) => real.check(request),
+      verifyFence: (token, nowIso) => real.verifyFence(token, nowIso),
+    };
+    const original = lockTimeout();
+    const reported = vi.fn();
+    const { useCase } = build({ driverLease: wrapped, list: async () => { throw original; }, onDriverLeaseReleaseFailure: reported });
+    await expect(useCase.runPass({ holderId: HOLDER, nowIso: NOW })).rejects.toBe(original);
+    expect(reported).toHaveBeenCalledExactlyOnceWith(releaseError);
+  });
+
+  it('shutdown release still frees the driver lease when listing the runs throws', async () => {
+    const failing = build({ list: async () => { throw lockTimeout(); } });
+    await failing.driverLease.acquire({ holderId: HOLDER, observedFence: 0, leaseUntilIso: LATER, nowIso: NOW });
+    await expect(failing.useCase.releaseLeases({ holderId: HOLDER, nowIso: NOW })).rejects.toBeInstanceOf(FileLockTimeoutError);
+    expect(await failing.driverLease.read()).toMatchObject({ holderId: HOLDER, leaseUntilIso: NOW });
+  });
+});

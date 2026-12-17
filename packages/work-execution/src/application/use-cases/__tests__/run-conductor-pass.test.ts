@@ -163,19 +163,18 @@ describe('RunConductorPassUseCase driver lease', () => {
     const advance = new ScriptedAdvance(new Map());
     const first = await runPass(fx, HOLDER, NOW, advance);
     expect(first).toMatchObject({ outcome: 'completed', halted: false, progressed: false });
-    expect(await fx.driverLease.read()).toMatchObject({ holderId: HOLDER, fence: 1 });
-    expect((await fx.driverLease.read())?.leaseUntilIso).toBe('2026-10-27T10:05:00.000Z');
+    // CB51: the pass releases the lease on completion: same holder and fence, ended at the pass time.
+    expect(await fx.driverLease.read()).toMatchObject({ holderId: HOLDER, fence: 1, leaseUntilIso: NOW });
 
     const second = await runPass(fx, HOLDER, SOON, advance);
     expect(second).toMatchObject({ outcome: 'completed' });
-    expect(await fx.driverLease.read()).toMatchObject({ holderId: HOLDER, fence: 1 });
-    expect((await fx.driverLease.read())?.leaseUntilIso).toBe('2026-10-27T10:07:00.000Z');
+    expect(await fx.driverLease.read()).toMatchObject({ holderId: HOLDER, fence: 2, leaseUntilIso: SOON });
   });
 
   it('another holder while the lease is live is refused driver-lease-held and the advance fake is never called', async () => {
     const fx = stores();
     const advance = new ScriptedAdvance(new Map());
-    await runPass(fx, HOLDER, NOW, advance);
+    await fx.driverLease.acquire({ holderId: HOLDER, observedFence: 0, leaseUntilIso: '2026-10-27T10:05:00.000Z', nowIso: NOW });
     expect(await runPass(fx, HOLDER_2, SOON, advance)).toEqual({
       outcome: 'refused',
       reason: 'driver-lease-held',
@@ -640,10 +639,11 @@ describe('RunConductorPassUseCase releaseLeases', () => {
     const advance = new ScriptedAdvance(new Map([[RUN_ID, [{ outcome: 'waiting', reason: 'admission' }]]]));
     await runPass(fx, HOLDER, NOW, advance);
 
+    // The pass already released the driver lease (CB51); shutdown releases the run lease.
     const released = await useCase(fx, advance).releaseLeases({ holderId: HOLDER, nowIso: SOON });
     expect(released).toEqual({ released: 2 });
     expect(await fx.driverLease.read()).toMatchObject({ holderId: HOLDER, fence: 1 });
-    expect((await fx.driverLease.read())?.leaseUntilIso).toBe(SOON);
+    expect((await fx.driverLease.read())?.leaseUntilIso).toBe(NOW);
     expect((await fx.repo.get(RUN_ID))?.lease).toMatchObject({ holderId: HOLDER, fence: 1 });
     expect((await fx.repo.get(RUN_ID))?.lease?.leaseUntilIso).toBe(SOON);
     expect((await fx.repo.get(RUN_ID_2))?.lease).toMatchObject({ holderId: HOLDER_2, fence: 1 });
@@ -2808,6 +2808,7 @@ describe('RunConductorPassUseCase orphan capacity reservations (ORR1)', () => {
     expect(reap).toHaveBeenLastCalledWith(REAP_REQUEST_AT(NOW));
 
     // Another holder while the driver lease is live: the pass is refused and reaps nothing.
+    await fx.driverLease.acquire({ holderId: HOLDER, observedFence: 1, leaseUntilIso: '2026-10-27T10:05:00.000Z', nowIso: NOW });
     expect(await pass.runPass({ holderId: HOLDER_2, nowIso: SOON })).toEqual({ outcome: 'refused', reason: 'driver-lease-held' });
     expect(reap).toHaveBeenCalledTimes(1);
   });

@@ -140,6 +140,12 @@ export interface RunConductorPassDependencies {
   readonly preflightRunnerPairs?: (nowIso: string) => Promise<unknown>;
   /** HLD1b3: how long a pass waits for the held release; default 30000, invalid values fall back. */
   readonly releaseHeldDeadlineMs?: number;
+  /**
+   * CB51: told when the end-of-pass driver lease release throws. The release failure never
+   * replaces the pass's own outcome or error; this callback is how it is reported. A throw
+   * from the callback is swallowed. Absent: the failure is dropped.
+   */
+  readonly onDriverLeaseReleaseFailure?: (error: unknown) => void;
   /** PT1a: reads the stalled run's project id for its attention item; a run whose work order is unreadable raises nothing. */
   readonly workOrderRepo?: Pick<WorkOrderRepositoryPort, 'findWorkOrderById'>;
   /** PT1a: `policy.daemon.stallAfterMinutes`; absent reads as the default (30). */
@@ -386,6 +392,45 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       holderId: request.holderId,
       now: () => this.nowIso(),
     });
+    try {
+      return await this.runPassHolding(request, driverKeeper);
+    } finally {
+      // CB51: every exit path (completion, refusal, a thrown error such as a store lock
+      // timeout) frees the driver lease this pass took, so a failed pass never leaves it
+      // live until its window lapses.
+      await this.releaseDriverLeaseOfPass(request, driverKeeper);
+    }
+  }
+
+  /**
+   * CB51: release the driver lease under the fence this pass's keeper held. The port refuses a
+   * stale fence or another holder, so a lease another driver took over is never freed. A
+   * refusal or a throw is reported through `onDriverLeaseReleaseFailure` and never thrown, so
+   * it cannot replace the pass's own result or error.
+   */
+  private async releaseDriverLeaseOfPass(
+    request: RunConductorPassRequest,
+    driverKeeper: ConductorDriverLeaseKeeper,
+  ): Promise<void> {
+    const fence = driverKeeper.heldFence();
+    if (fence === null) {
+      return;
+    }
+    try {
+      await this.deps.driverLease.release({ holderId: request.holderId, fence, nowIso: this.nowIso() });
+    } catch (error) {
+      try {
+        this.deps.onDriverLeaseReleaseFailure?.(error);
+      } catch {
+        // Swallowed on purpose: reporting must not mask the pass's outcome.
+      }
+    }
+  }
+
+  private async runPassHolding(
+    request: RunConductorPassRequest,
+    driverKeeper: ConductorDriverLeaseKeeper,
+  ): Promise<RunConductorPassResult> {
     const initial = await driverKeeper.renew();
     if (initial.outcome === 'invalid-clock') {
       return { outcome: 'refused', reason: 'invalid-request' };
@@ -864,32 +909,36 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
   }
 
   async releaseLeases(request: RunConductorPassRequest): Promise<{ readonly released: number }> {
-    const runs = await this.deps.runRepo.list();
-    const heldRuns = runs.filter(
-      (record): record is LaneRunRecord & { lease: LaneRunLeaseRecord } =>
-        record.lease !== null && record.lease.holderId === request.holderId,
-    );
-    const releasedCounts = await Promise.all(
-      heldRuns.map(async (record) => {
-        const result = await this.deps.runRepo.releaseLease(record.runId, {
+    let released = 0;
+    try {
+      const runs = await this.deps.runRepo.list();
+      const heldRuns = runs.filter(
+        (record): record is LaneRunRecord & { lease: LaneRunLeaseRecord } =>
+          record.lease !== null && record.lease.holderId === request.holderId,
+      );
+      const releasedCounts = await Promise.all(
+        heldRuns.map(async (record) => {
+          const result = await this.deps.runRepo.releaseLease(record.runId, {
+            holderId: request.holderId,
+            fence: record.lease.fence,
+            nowIso: request.nowIso,
+          });
+          return result.outcome === 'saved' ? 1 : 0;
+        }),
+      );
+      released = releasedCounts.reduce<number>((sum, count) => sum + count, 0);
+    } finally {
+      // CB51: the driver lease is released even when the run listing or a run release throws.
+      const driverLease = await this.deps.driverLease.read();
+      if (driverLease !== null && driverLease.holderId === request.holderId) {
+        const result = await this.deps.driverLease.release({
           holderId: request.holderId,
-          fence: record.lease.fence,
+          fence: driverLease.fence,
           nowIso: request.nowIso,
         });
-        return result.outcome === 'saved' ? 1 : 0;
-      }),
-    );
-    let released = releasedCounts.reduce<number>((sum, count) => sum + count, 0);
-
-    const driverLease = await this.deps.driverLease.read();
-    if (driverLease !== null && driverLease.holderId === request.holderId) {
-      const result = await this.deps.driverLease.release({
-        holderId: request.holderId,
-        fence: driverLease.fence,
-        nowIso: request.nowIso,
-      });
-      if (result.outcome === 'ok') {
-        released += 1;
+        if (result.outcome === 'ok') {
+          released += 1;
+        }
       }
     }
     return { released };
