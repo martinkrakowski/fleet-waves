@@ -261,13 +261,14 @@ export function artifactMemoHostKey(recordedHost: unknown): ArtifactMemoHostKeyR
   if (typeof recordedHost !== 'object') return bypass;
   try {
     if (types.isProxy(recordedHost) || Array.isArray(recordedHost)) return bypass;
-    for (const [field, prefix] of [
-      ['hostName', 'name:'],
-      ['host', 'alias:'],
-    ] as const) {
-      const read = ownDataString(recordedHost, field);
-      if (read.kind === 'bypass') return bypass;
-      if (read.kind === 'absent') continue;
+    const reads = [
+      { prefix: 'name:', read: ownDataString(recordedHost, 'hostName') },
+      { prefix: 'alias:', read: ownDataString(recordedHost, 'host') },
+    ] as const;
+    // Both fields are checked before either one may decide the key.
+    if (reads.some((entry) => entry.read.kind === 'bypass')) return bypass;
+    for (const { prefix, read } of reads) {
+      if (read.kind !== 'string') continue;
       const usable = usableHostString(read.value);
       if (usable === 'bad') return bypass;
       if (usable === 'ok') return { outcome: 'ok', host: prefix + read.value };

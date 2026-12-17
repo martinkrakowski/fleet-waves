@@ -526,6 +526,9 @@ describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
         },
       },
       { get host(): string { return 'alpha'; }, hostName: null },
+      { hostName: 'alpha', get host(): string { return 'beta'; } },
+      { hostName: '  ', get host(): string { return 'beta'; } },
+      { hostName: 'alpha', host: 5 },
       runner({ hostName: 5 as unknown as string }),
       runner({ host: 5 as unknown as string }),
       runner({ hostName: undefined as unknown as string }),
@@ -584,6 +587,38 @@ describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
     pending[2]({ exitCode: 0, signal: null, stdout: 'prose', stderr: '' });
     expect(await later).toBe('prose');
     expect(passScopedMemo.lookup(key('.lane/brief.md'))).toEqual({ outcome: 'hit', text: 'prose' });
+  });
+
+  it('a read begun after a new pass or clear does not join an older pass read', async () => {
+    const pending: Array<(result: CommandRunResult) => void> = [];
+    const calls: RunCall[] = [];
+    const executor: CommandExecutorPort = {
+      run: (argv, options) => {
+        calls.push({ argv, options });
+        return new Promise<CommandRunResult>((resolve) => {
+          pending.push(resolve);
+        });
+      },
+    };
+    const passScopedMemo = new PassScopedArtifactMemo();
+    const adapter = new AttemptArtifactAdapter({ executor, passScopedMemo });
+    passScopedMemo.beginPass('pass-1');
+    const old = adapter.readBriefFile('/wt', '.lane/brief.md');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    passScopedMemo.beginPass('pass-2');
+    const fresh = adapter.readBriefFile('/wt', '.lane/brief.md');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    passScopedMemo.clear();
+    passScopedMemo.beginPass('pass-2');
+    const afterClear = adapter.readBriefFile('/wt', '.lane/brief.md');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(calls).toHaveLength(3);
+    pending[0]({ exitCode: 0, signal: null, stdout: 'old', stderr: '' });
+    pending[1]({ exitCode: 0, signal: null, stdout: 'fresh', stderr: '' });
+    pending[2]({ exitCode: 0, signal: null, stdout: 'cleared', stderr: '' });
+    expect(await old).toBe('old');
+    expect(await fresh).toBe('fresh');
+    expect(await afterClear).toBe('cleared');
   });
 
   it('a read that overlaps a new pass does not store into the new pass', async () => {

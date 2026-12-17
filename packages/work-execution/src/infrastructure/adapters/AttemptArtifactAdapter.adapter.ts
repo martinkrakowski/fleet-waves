@@ -143,8 +143,12 @@ export function sha256HexDigest(content: string): string {
   return createHash('sha256').update(content, 'utf8').digest('hex');
 }
 
-function briefFlightKey(key: { readonly host: string; readonly worktreePath: string; readonly relativePath: string }): string {
-  return `${key.host}\0${key.worktreePath}\0${key.relativePath}`;
+/** The in-flight map key: the memo generation first, so a read never joins a read begun in an earlier pass. */
+function briefFlightKey(
+  key: { readonly host: string; readonly worktreePath: string; readonly relativePath: string },
+  generation: number | undefined,
+): string {
+  return `${generation ?? 'none'}\0${key.host}\0${key.worktreePath}\0${key.relativePath}`;
 }
 
 /** The memo's change counter; a memo without one never reports a change. */
@@ -290,6 +294,18 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     };
   }
 
+  /** Drop the shared in-flight reads of one key, whichever pass generation started them. */
+  private dropBriefFlights(memoKey: {
+    readonly host: string;
+    readonly worktreePath: string;
+    readonly relativePath: string;
+  }): void {
+    const tail = briefFlightKey(memoKey, undefined).slice('none'.length);
+    for (const flightKey of [...this.briefReadsInFlight.keys()]) {
+      if (flightKey.endsWith(tail)) this.briefReadsInFlight.delete(flightKey);
+    }
+  }
+
   /** Forget the memoized bytes (and any shared in-flight read) of the given worktree-relative files. */
   private dropMemoizedBrief(
     relativePaths: readonly string[],
@@ -301,7 +317,7 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     for (const relativePath of relativePaths) {
       const memoKey = this.briefMemoKey(worktreePath, relativePath, recordedHost);
       if (memoKey === null) continue;
-      this.briefReadsInFlight.delete(briefFlightKey(memoKey));
+      this.dropBriefFlights(memoKey);
       try {
         memo.invalidate(memoKey);
       } catch {
@@ -1281,8 +1297,8 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     if (looked.outcome !== 'miss') {
       return this.readContainedFile(worktreePath, targetPath, recordedHost);
     }
+    const generation = memoGeneration(memo);
     const readAndStore = async (): Promise<string | null> => {
-      const generation = memoGeneration(memo);
       const text = await this.readContainedFile(worktreePath, targetPath, recordedHost);
       if (typeof text === 'string' && memoGeneration(memo) === generation) {
         try {
@@ -1293,7 +1309,7 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
       }
       return text;
     };
-    const flightKey = briefFlightKey(memoKey);
+    const flightKey = briefFlightKey(memoKey, generation);
     const running = this.briefReadsInFlight.get(flightKey);
     if (running !== undefined) return running;
     if (this.briefReadsInFlight.size >= BRIEF_READ_IN_FLIGHT_MAX) return readAndStore();
