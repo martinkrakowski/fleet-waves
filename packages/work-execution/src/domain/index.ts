@@ -102,6 +102,7 @@ export * from "./park-restart-loop.js";
 export * from "./phantom-run-guard.js";
 export * from "./plain-record-reads.js";
 export * from "./plan-backlog.js";
+export * from "./premerge-carry.js";
 export * from "./project-host-scope.js";
 export * from "./pull-request-tier-label.js";
 export * from "./re-review-scope.js";
