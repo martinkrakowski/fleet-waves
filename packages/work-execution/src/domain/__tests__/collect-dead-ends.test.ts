@@ -251,8 +251,12 @@ describe('evaluateCollectDeadEnds', () => {
   });
 
   it('keeps suggestedAction within DOCTOR_ACTION_MENU and leaves input unmutated', () => {
-    const openInput = batch([attempt(), attempt(), attempt()]);
-    const clearInput = batch([attempt(), attempt()]);
+    const openInput = batch([
+      attempt({ attemptId: 'a1' }),
+      attempt({ attemptId: 'a2' }),
+      attempt({ attemptId: 'a3' }),
+    ]);
+    const clearInput = batch([attempt({ attemptId: 'a1' }), attempt({ attemptId: 'a2' })]);
     for (const [input, expected] of [
       [openInput, 'DA-inspect-host'],
       [clearInput, 'none'],
@@ -266,6 +270,40 @@ describe('evaluateCollectDeadEnds', () => {
     const refused = evaluateCollectDeadEnds(null, DEFAULTS, NOW, isProxy);
     expect(DOCTOR_ACTION_MENU).toContain(refused.suggestedAction);
     expect(refused.suggestedAction).toBe('none');
+  });
+
+  it('refuses duplicate attemptIds as malformed-record instead of counting them as separate refusals', () => {
+    const repeated = batch([attempt(), attempt(), attempt()]);
+    const result = evaluateCollectDeadEnds(repeated, DEFAULTS, NOW, isProxy);
+    expect(result.ok).toBe(false);
+    expect(result.status).toBe('unknown');
+    expect(result.open).toBe(false);
+    expect(result.editOnlyNoHeadRefusalCount).toBe(0);
+    expect(result.stopEligibleAttemptIds).toEqual([]);
+    if (!result.ok) {
+      expect(result.reason).toBe('malformed-record');
+    }
+
+    const stale = batch([
+      attempt({ attemptId: 'dup', collectStartedAtIso: OVER_BOUND }),
+      attempt({ attemptId: 'dup', collectStartedAtIso: OVER_BOUND }),
+    ]);
+    const staleResult = evaluateCollectDeadEnds(stale, DEFAULTS, NOW, isProxy);
+    expect(staleResult.ok).toBe(false);
+    expect(staleResult.stopEligibleAttemptIds).toEqual([]);
+
+    const distinct = evaluateCollectDeadEnds(
+      batch([
+        attempt({ attemptId: 'x1', collectStartedAtIso: OVER_BOUND }),
+        attempt({ attemptId: 'x2', collectStartedAtIso: OVER_BOUND }),
+      ]),
+      DEFAULTS,
+      NOW,
+      isProxy,
+    );
+    expect(distinct.ok).toBe(true);
+    expect(distinct.stopEligibleAttemptIds).toEqual(['x1', 'x2']);
+    expect(new Set(distinct.stopEligibleAttemptIds).size).toBe(distinct.stopEligibleAttemptIds.length);
   });
 
   it('is clear at 2 and open at 3 edit-only no-head refusals', () => {

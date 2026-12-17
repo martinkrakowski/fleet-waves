@@ -335,6 +335,7 @@ function parseCollectDeadEndInput(
     return refusalAt('invalid-input', nowIso);
   }
   const attempts: ParsedAttempt[] = [];
+  const seenAttemptIds = new Set<string>();
   for (const raw of rawAttempts) {
     if (kind === 'attempt' && !isPlainRecord(raw)) {
       return refusalAt('invalid-input', nowIso);
@@ -343,6 +344,10 @@ function parseCollectDeadEndInput(
     if (!parsed.ok) {
       return refusalAt(parsed.reason, nowIso);
     }
+    if (seenAttemptIds.has(parsed.attempt.attemptId)) {
+      return refusalAt('malformed-record', nowIso);
+    }
+    seenAttemptIds.add(parsed.attempt.attemptId);
     attempts.push(parsed.attempt);
   }
   return { ok: true, attempts, thresholds: resolvedThresholds, nowMs };
