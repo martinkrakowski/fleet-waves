@@ -688,25 +688,22 @@ describe('ProjectProfile', () => {
     expect(() => ProjectProfile.fromRecord(cloneWith(throwingGet))).toThrow(
       /^ProjectProfile clone host1 barePath/,
     );
-    // A getOwnPropertyDescriptor trap that answers Object.keys' enumerability
-    // check and then throws on the descriptor read of one named field: the
-    // error of that field (normalised-path for path and worktreeRoot, barePath
-    // for barePath), never the unknown-key error and never the trap's text.
-    const descriptorTrapOn = (field: string): object => {
-      const seen = new Set<string | symbol>();
-      return new Proxy(
+    // A getOwnPropertyDescriptor trap that throws on the descriptor read of
+    // one named field, on its very first call: the error of that field
+    // (normalised-path for path and worktreeRoot, barePath for barePath),
+    // never the unknown-key error and never the trap's text.
+    const descriptorTrapOn = (field: string): object =>
+      new Proxy(
         { path: '/srv/clone', worktreeRoot: '/srv/wt', barePath: '/srv/relay.git' },
         {
           getOwnPropertyDescriptor(target, key): PropertyDescriptor | undefined {
-            if (key === field && seen.has(key)) {
+            if (key === field) {
               throw new Error('hostile descriptor');
             }
-            seen.add(key);
             return Reflect.getOwnPropertyDescriptor(target, key);
           },
         },
       );
-    };
     const pathsError = 'ProjectProfile clone host1 requires normalised absolute paths';
     expect(() => ProjectProfile.fromRecord(cloneWith(descriptorTrapOn('path')))).toThrow(pathsError);
     expect(() => ProjectProfile.fromRecord(cloneWith(descriptorTrapOn('worktreeRoot')))).toThrow(
@@ -715,14 +712,32 @@ describe('ProjectProfile', () => {
     expect(() => ProjectProfile.fromRecord(cloneWith(descriptorTrapOn('barePath')))).toThrow(
       barePathError,
     );
-    // A descriptor trap that throws from the first call is the key-enumeration
-    // failure, the unknown-key error.
+    // A descriptor trap that throws for every key is attributed to the first
+    // allowed field it hits, never to an unknown key.
     expect(() =>
       ProjectProfile.fromRecord(
         cloneWith(
           new Proxy(
             { path: '/srv/clone', worktreeRoot: '/srv/wt' },
             { getOwnPropertyDescriptor(): never { throw new Error('hostile descriptor'); } },
+          ),
+        ),
+      ),
+    ).toThrow(pathsError);
+    // A descriptor trap that throws on an unknown key is the unknown-key error.
+    expect(() =>
+      ProjectProfile.fromRecord(
+        cloneWith(
+          new Proxy(
+            { path: '/srv/clone', worktreeRoot: '/srv/wt', extra: 'nope' },
+            {
+              getOwnPropertyDescriptor(target, key): PropertyDescriptor | undefined {
+                if (key === 'extra') {
+                  throw new Error('hostile descriptor');
+                }
+                return Reflect.getOwnPropertyDescriptor(target, key);
+              },
+            },
           ),
         ),
       ),
@@ -774,6 +789,51 @@ describe('ProjectProfile', () => {
         clones: getterMap as unknown as ProjectProfileRecord['clones'],
       }),
     ).toThrow('ProjectProfile requires a clones map');
+  });
+
+  it('ignores a symbol key whose descriptor trap throws, on a clone and on the clones map', () => {
+    const symbolTrap = <T extends object>(target: T): T => new Proxy(target, {
+      ownKeys(inner): (string | symbol)[] {
+        return [...Reflect.ownKeys(inner), Symbol('extra')];
+      },
+      getOwnPropertyDescriptor(inner, prop): PropertyDescriptor | undefined {
+        if (typeof prop === 'symbol') {
+          throw new Error('hostile symbol descriptor');
+        }
+        return Reflect.getOwnPropertyDescriptor(inner, prop);
+      },
+    });
+    const clone = symbolTrap({ path: '/srv/clone', worktreeRoot: '/srv/wt', barePath: '/srv/relay.git' });
+    const fromClone = ProjectProfile.fromRecord(profileRecord({ clones: { host1: clone } }));
+    expect(fromClone.toRecord().clones).toEqual({
+      host1: { path: '/srv/clone', worktreeRoot: '/srv/wt', barePath: '/srv/relay.git' },
+    });
+    const map = symbolTrap({ host1: { path: '/srv/clone', worktreeRoot: '/srv/wt' } });
+    const fromMap = ProjectProfile.fromRecord(profileRecord({ clones: map }));
+    expect(fromMap.toRecord().clones).toEqual({ host1: { path: '/srv/clone', worktreeRoot: '/srv/wt' } });
+    const both = ProjectProfile.fromRecord(profileRecord({
+      clones: symbolTrap({ host1: symbolTrap({ path: '/srv/clone', worktreeRoot: '/srv/wt' }) }),
+    }));
+    expect(both.toRecord().clones).toEqual({ host1: { path: '/srv/clone', worktreeRoot: '/srv/wt' } });
+  });
+
+  it('refuses a clones map entry whose descriptor disappears after key enumeration', () => {
+    const seen = new Set<string | symbol>();
+    const vanishing = new Proxy(
+      { host1: { path: '/srv/clone', worktreeRoot: '/srv/wt' } },
+      {
+        getOwnPropertyDescriptor(inner, prop): PropertyDescriptor | undefined {
+          if (seen.has(prop)) {
+            return undefined;
+          }
+          seen.add(prop);
+          return Reflect.getOwnPropertyDescriptor(inner, prop);
+        },
+      },
+    );
+    expect(() => ProjectProfile.fromRecord(profileRecord({ clones: vanishing }))).toThrow(
+      'ProjectProfile requires a clones map',
+    );
   });
 
   it('keeps the generator state of a probe receipt and copies it on toRecord', () => {

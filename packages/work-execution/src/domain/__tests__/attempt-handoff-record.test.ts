@@ -301,3 +301,47 @@ describe('AttemptHandoffRecord', () => {
     expect(absentHandoff.runner?.kind).toBe('agy');
   });
 });
+
+describe('readAttemptHandoff control characters and lane host fields', () => {
+  const laneHostWith = (overrides: Record<string, unknown>): Record<string, unknown> =>
+    validHandoffInput({ laneHost: { ...(validHandoffInput().laneHost as Record<string, unknown>), ...overrides } });
+
+  it('refuses a control character or DEL in bareClonePath and laneWorktreePath', () => {
+    for (const bad of ['/srv/relay\n.git', '/srv/relay\u0000.git', '/srv/relay\u001f.git', '/srv/relay\u007f.git']) {
+      expect(readAttemptHandoff(validHandoffInput({ bareClonePath: bad }))).toEqual({ kind: 'invalid' });
+      expect(readAttemptHandoff(validHandoffInput({ laneWorktreePath: bad }))).toEqual({ kind: 'invalid' });
+    }
+    expect(readAttemptHandoff(validHandoffInput({ bareClonePath: '/srv/relay.git' })).kind).toBe('valid');
+  });
+
+  it('refuses a -0, fractional or out-of-range remotePort and keeps the bounds valid', () => {
+    for (const remotePort of [-0, 0, 65536, 1.5, '80', undefined]) {
+      expect(readAttemptHandoff(laneHostWith({ remotePort }))).toEqual({ kind: 'invalid' });
+    }
+    for (const remotePort of [1, 65535, null]) {
+      expect(readAttemptHandoff(laneHostWith({ remotePort })).kind).toBe('valid');
+    }
+  });
+
+  it('refuses control characters in agent, model and variant and a non-boolean useFreeSeats', () => {
+    for (const field of ['agent', 'model', 'variant']) {
+      for (const bad of ['a\nb', 'a\u007fb', '\u0000']) {
+        expect(readAttemptHandoff(laneHostWith({ [field]: bad }))).toEqual({ kind: 'invalid' });
+      }
+      expect(readAttemptHandoff(laneHostWith({ [field]: 'plain-seat' })).kind).toBe('valid');
+    }
+    for (const useFreeSeats of ['yes', 1, null]) {
+      expect(readAttemptHandoff(laneHostWith({ useFreeSeats }))).toEqual({ kind: 'invalid' });
+    }
+    expect(readAttemptHandoff(laneHostWith({ useFreeSeats: false })).kind).toBe('valid');
+  });
+
+  it('refuses an invalid host or hostName and a non-string host', () => {
+    for (const host of ['-o', 'bad host', 5, '']) {
+      expect(readAttemptHandoff(laneHostWith({ host }))).toEqual({ kind: 'invalid' });
+    }
+    for (const hostName of ['', 'bad host', 5]) {
+      expect(readAttemptHandoff(laneHostWith({ hostName }))).toEqual({ kind: 'invalid' });
+    }
+  });
+});
