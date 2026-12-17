@@ -29,6 +29,7 @@ import {
 } from '../../../domain/lane-run-step-facts.js';
 import { laneRunGateUnknown } from '../../../domain/lane-run-step-facts.js';
 import { laneRunJournalPendingIntent, laneRunJournalState } from '../../../domain/lane-run-journal.js';
+import { parkLabelOf } from '../../../domain/park-label.js';
 import type { LaneRunJournalEntryRecord, LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
 import type { ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
 import type { ReconcileAttemptResult } from '../../ports/in/ReconcileAttemptPort.in-port.js';
@@ -2947,6 +2948,8 @@ describe('GD1: gate retries and the clean fix-round re-gate', () => {
     expect(await advance(dirty)).toEqual({
       outcome: 'parked', reason: 'fix-no-progress', qualifier: null,
     });
+    // CRI C8: a no-op fix round is labelled `no-op` by the code.
+    expect(parkLabelOf(await dirty.runJournal.listForRun(RUN_ID), RUN_ID)).toBe('no-op');
 
     const untracked = await fixRoundHarness({
       inspectAnswer: () => ({ uncommittedPaths: [], untrackedPaths: ['notes.txt'] }),

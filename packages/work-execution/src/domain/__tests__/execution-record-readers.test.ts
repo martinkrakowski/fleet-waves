@@ -385,6 +385,7 @@ describe('execution-record-readers: attempt tightening (D6)', () => {
       stopReason: undefined,
       reviewerSeat: undefined,
       ownerDecisionReferences: undefined,
+      handoff: undefined,
     };
     const result = readAttemptRecord(inputWithUndefined);
     expect(result.ok).toBe(true);
@@ -400,6 +401,62 @@ describe('execution-record-readers: attempt tightening (D6)', () => {
     expect(Object.hasOwn(result.record, 'stopReason')).toBe(false);
     expect(Object.hasOwn(result.record, 'reviewerSeat')).toBe(false);
     expect(Object.hasOwn(result.record, 'ownerDecisionReferences')).toBe(false);
+    expect(Object.hasOwn(result.record, 'handoff')).toBe(false);
+  });
+
+  it('readAttemptRecord keeps a valid handoff and refuses an invalid one', () => {
+    const validHandoff = {
+      laneHost: {
+        kind: 'opencode',
+        remotePort: 65535,
+        host: null,
+        hostName: 'solstice',
+        agent: null,
+        model: null,
+        variant: null,
+      },
+      laneWorktreePath: '/srv/wt/run-1',
+      bareClonePath: '/srv/relay.git',
+      expectedParentHead: 'ab'.repeat(20),
+      preGuardVerifiedAtIso: null,
+      postGuardVerifiedAtIso: null,
+      fetchedHeadCommit: null,
+    };
+    // A valid handoff round-trips as a different reference, and mutating the
+    // input does not change the stored one.
+    const withHandoff = readAttemptRecord({ ...clone(validAttempt), handoff: validHandoff });
+    expect(withHandoff).toMatchObject({ ok: true });
+    if (withHandoff.ok) {
+      expect(withHandoff.record.handoff).toEqual(validHandoff);
+      expect(withHandoff.record.handoff).not.toBe(validHandoff);
+      expect(withHandoff.record.handoff?.laneHost).not.toBe(validHandoff.laneHost);
+      validHandoff.laneHost.hostName = 'mutated';
+      expect(withHandoff.record.handoff?.laneHost.hostName).toBe('solstice');
+    }
+    // An explicit `handoff: null` stores null.
+    const withNull = readAttemptRecord({ ...clone(validAttempt), handoff: null });
+    expect(withNull.ok).toBe(true);
+    if (withNull.ok) {
+      expect(withNull.record.handoff).toBeNull();
+    }
+    // A present bad value is a refusal, never omitted or null.
+    expect(readAttemptRecord({ ...clone(validAttempt), handoff: { barePath: 1 } })).toEqual({
+      ok: false,
+      reason: 'malformed',
+    });
+    const throwingGetter: Record<string, unknown> = { ...clone(validAttempt) };
+    Object.defineProperty(throwingGetter, 'handoff', {
+      enumerable: true,
+      get(): never {
+        throw new Error('hostile getter');
+      },
+    });
+    expect(readAttemptRecord(throwingGetter)).toEqual({ ok: false, reason: 'malformed' });
+    // The schema-version check stays first.
+    expect(readAttemptRecord({ ...clone(validAttempt), handoff: validHandoff, schemaVersion: 2 })).toEqual({
+      ok: false,
+      reason: 'unknown-schema-version',
+    });
   });
 
   it('refuses a missing key on usage sessionId, model, agent, and reason', () => {

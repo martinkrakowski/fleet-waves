@@ -159,6 +159,18 @@ export interface AttemptArtifactPort {
     recordedHost?: AttemptRunnerRecord | null,
   ): Promise<readonly string[] | null>;
 
+  /**
+   * CRI C7: the number of lines of one tracked file at `headCommit` (a final line without a newline
+   * counts; an empty file has 0). `relativePath` must already be a tracked repository path. Null when it
+   * cannot be read, and callers then treat the citation as valid (fail closed toward no re-review).
+   */
+  readFileLineCount?(
+    worktreePath: string,
+    headCommit: string,
+    relativePath: string,
+    recordedHost?: AttemptRunnerRecord | null,
+  ): Promise<number | null>;
+
   /** Write the attempt's artifact manifest atomically and read it back (C1). */
   sealArtifactManifest?(request: SealArtifactManifestRequest): Promise<SealArtifactManifestResult>;
 

@@ -23,6 +23,7 @@ import type { EvidenceAssessmentRecord, ReviewReceiptRecord } from '../../domain
 import type { ReviewDiffFacts, ReviewTally } from '../../domain/review-selection.js';
 import {
   REVIEW_DIFF_FACTS_UNREADABLE,
+  effectiveReviewReceipts,
   decideReviewReceiptOutcome,
   isAttemptReceiptSubject,
   isReceiptAboutAssessment,
@@ -181,7 +182,7 @@ function selectReviewEvidence(assessment: EvidenceAssessmentRecord): {
   readonly notAbout: readonly ReviewReceiptRecord[];
   readonly passable: ReadonlySet<ReviewReceiptRecord>;
 } {
-  const reviews: readonly ReviewReceiptRecord[] = assessment.reviewReceipts.filter(
+  const reviews: readonly ReviewReceiptRecord[] = effectiveReviewReceipts(assessment).filter(
     (receipt) => receipt.candidateHeadSha === assessment.candidateHeadSha,
   );
   const blockers: string[] = [];

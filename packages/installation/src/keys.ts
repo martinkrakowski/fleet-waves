@@ -10,6 +10,7 @@
 
 import type {
   AgyAcknowledgement,
+  AgyGuardSection,
   AgyHostRunnerSection,
   AnswerFileDecisionsSection,
   AutoMergePolicy,
@@ -213,8 +214,8 @@ export const HOST_RUNNER_KEYS: readonly string[] = freezeKeys<OpencodeHostRunner
 ]);
 
 /** The agy-only runner fields; unknown keys on an opencode runner (D7). */
-export const AGY_ONLY_RUNNER_KEYS: readonly ['agyMode', 'agyAcknowledgement'] =
-  Object.freeze(['agyMode', 'agyAcknowledgement']);
+export const AGY_ONLY_RUNNER_KEYS: readonly ['agyMode', 'agyAcknowledgement', 'guard'] =
+  Object.freeze(['agyMode', 'agyAcknowledgement', 'guard']);
 
 export const AGY_HOST_RUNNER_KEYS: readonly string[] = freezeKeys<AgyHostRunnerSection>()([
   'kind',
@@ -229,6 +230,13 @@ export const AGY_HOST_RUNNER_KEYS: readonly string[] = freezeKeys<AgyHostRunnerS
   'availability',
   'agyMode',
   'agyAcknowledgement',
+  'guard',
+]);
+
+export const AGY_GUARD_KEYS: readonly string[] = freezeKeys<AgyGuardSection>()([
+  'sshAlias',
+  'command',
+  'settleSeconds',
 ]);
 
 export const AGY_ACKNOWLEDGEMENT_KEYS: readonly string[] = freezeKeys<AgyAcknowledgement>()([
@@ -432,8 +440,10 @@ export const CONDUCTOR_KEYS: readonly string[] = freezeKeys<ConductorPolicy>()([
   'enabled',
   'stopGraceMinutes',
   'phantomRunGraceMinutes',
+  'reviewSeatUnavailableWindowMinutes',
   'premergeMode',
   'escalationSeat',
+  'ciFixRounds',
   'reaper',
   'workOrders',
 ]);

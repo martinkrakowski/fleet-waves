@@ -2506,6 +2506,8 @@ describe('StartLaneRunUseCase CI-parity gate freezing (GATE1)', () => {
       'yarn check:model-family-fixtures',
       'node scripts/check-turbo-env.mjs',
       'node scripts/check-hostile-input-ratchet.mjs',
+      'node scripts/check-duplication.mjs',
+      'node scripts/check-matcherless-expect.mjs',
       'yarn build',
       'yarn typecheck',
       'yarn lint',

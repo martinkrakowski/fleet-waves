@@ -33,6 +33,11 @@ describe('parkAutoEscalationDue', () => {
     expect(due({ record: recordWith(reason) })).toBe(true);
   });
 
+  it('CB43: a review-seat-unavailable park is eligible for the one automatic resume, once', () => {
+    expect(PARK_AUTO_ESCALATION_REASONS).toContain('review-seat-unavailable');
+    expect(due({ record: recordWith('review-seat-unavailable'), webResumeRecorded: true })).toBe(false);
+  });
+
   it('is not due one second before the threshold', () => {
     expect(due({ nowIso: '2026-12-01T10:29:59.000Z' })).toBe(false);
   });

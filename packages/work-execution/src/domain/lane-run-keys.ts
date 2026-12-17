@@ -39,6 +39,12 @@ import type { LaneRunKeyStep } from './lane-run-records.js';
 export const LANE_RUN_KEY_MAX_LENGTH = 256;
 export const LANE_RUN_MAX_SEAT_INDEX = 999;
 export const LANE_RUN_MAX_RETRY = 9;
+/** CB43: a review step's retry segment runs to 99, so a long reviewer outage spends no more keys than the run has. */
+export const LANE_RUN_MAX_REVIEW_RETRY = 99;
+const REVIEW_KEY_STEPS: readonly string[] = ['brief-check', 'code-review', 'pre-merge'];
+function maxRetryOf(step: string): number {
+  return REVIEW_KEY_STEPS.includes(step) ? LANE_RUN_MAX_REVIEW_RETRY : LANE_RUN_MAX_RETRY;
+}
 export const LANE_RUN_MAX_PARK_ORDINAL = 9999;
 export const REQUEST_ID_PATTERN = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/; // the O1b-1 ULID
 
@@ -92,7 +98,7 @@ const COMMIT_HEX_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const ROUND_SEGMENT_PATTERN = /^r[0-2]$/;
 const SEAT_INDEX_TEXT_PATTERN = /^(?:0|[1-9][0-9]{0,2})$/;
 const ATTEMPT_SEGMENT_PATTERN = /^a[1-9][0-9]*$/;
-const RETRY_SEGMENT_PATTERN = /^retry[1-9]$/;
+const RETRY_SEGMENT_PATTERN = /^retry[1-9][0-9]?$/;
 const PARK_ORDINAL_TEXT_PATTERN = /^[1-9][0-9]*$/;
 const MERGE_RETRY_SEGMENT_PATTERN = /^r[1-9]$/;
 const MERGE_REASON_CODE_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
@@ -147,6 +153,7 @@ export type ParsedLaneRunKey =
     }
   | { readonly kind: 'resume'; readonly runId: string; readonly parkOrdinal: number; readonly via: LaneRunKeyVia }
   | { readonly kind: 'request'; readonly requestId: string }
+  | { readonly kind: 'park-label'; readonly runId: string; readonly labelId: string }
   | {
       readonly kind: 'premerge';
       readonly runId: string;
@@ -212,8 +219,10 @@ function stepKeyError(parts: LaneRunStepKeyParts): string | null {
   if ((headRule === 'absent' && hasHead) || (headRule === 'required' && !hasHead)) {
     return 'LaneRun key head does not match its step';
   }
-  if (retry !== null && (!Number.isInteger(retry) || retry < 1 || retry > LANE_RUN_MAX_RETRY)) {
-    return 'LaneRun key retry must be an integer from 1 to 9';
+  if (retry !== null && (!Number.isInteger(retry) || retry < 1 || retry > maxRetryOf(step))) {
+    return REVIEW_KEY_STEPS.includes(step)
+      ? 'LaneRun key retry must be an integer from 1 to 99'
+      : 'LaneRun key retry must be an integer from 1 to 9';
   }
   if (retry !== null && (LANE_RUN_ONE_WAY_STEPS as readonly LaneRunKeyStep[]).includes(step)) {
     return 'LaneRun key retry is not allowed for a one-way step';
@@ -349,6 +358,17 @@ export function laneRunResumeKey(runId: string, parkOrdinal: number, via: LaneRu
     return { ok: false, error: 'LaneRun key via must be web or cli' };
   }
   return { ok: true, key: runId + '/park/' + String(parkOrdinal) + '/resume@' + via };
+}
+
+/** CRI C8: a park label's key `<runId>/park-label/<ULID>`; one fresh ULID per label entry, so a re-label never collides. */
+export function laneRunParkLabelKey(runId: string, labelId: string): LaneRunKeyResult {
+  if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
+    return { ok: false, error: 'LaneRun key runId must be run- followed by a ULID' };
+  }
+  if (typeof labelId !== 'string' || !REQUEST_ID_PATTERN.test(labelId)) {
+    return { ok: false, error: 'LaneRun key park label id must be a ULID' };
+  }
+  return { ok: true, key: runId + '/park-label/' + labelId };
 }
 
 export function requestKey(requestId: string): LaneRunKeyResult {
@@ -633,6 +653,9 @@ function parseStepKeySegments(segments: string[], key: string): ParsedLaneRunKey
       retry = Number(segments[4].slice(5));
     }
   }
+  if (retry !== null && retry > maxRetryOf(step)) {
+    return null;
+  }
   if (step === 'collect' && attemptOrdinal === null) {
     // A legacy ordinal-less collect key cannot go through the builder (F87 refuses
     // building one), so validate it by reconstructing the exact string instead.
@@ -854,6 +877,10 @@ export function parseLaneRunKey(key: unknown): ParsedLaneRunKey | null {
     const mergeEnqueue = parseMergeEnqueueKeySegments(segments, key);
     if (mergeEnqueue !== null) {
       return mergeEnqueue;
+    }
+    if (segments[1] === 'park-label') {
+      const built = laneRunParkLabelKey(segments[0]!, segments[2]!);
+      return built.ok && built.key === key ? { kind: 'park-label', runId: segments[0]!, labelId: segments[2]! } : null;
     }
     return parseReaperKeySegments(segments, key);
   }
