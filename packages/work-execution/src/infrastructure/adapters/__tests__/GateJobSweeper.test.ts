@@ -319,6 +319,23 @@ describe('GateJobSweeper', () => {
     expect(existsSync(own)).toBe(false);
   });
 
+  it('sweeps past the former 4096-run store cap: 5000 stored runs still remove an old own job and keep a foreign one', async () => {
+    const ownKey = gateJobKey('att-5k-0', HEAD, 0);
+    const own = makeDir(`${gateJobKeyHash(ownKey)}-c1`, { run: gateRunId(ownKey) });
+    const foreign = makeDir(`${gateJobKeyHash('foreign-5k')}-c1`, { run: FOREIGN_RUN });
+    const many: Record<string, { attempts: string[]; state: string }> = {
+      'run-own': { attempts: ['att-5k-0'], state: 'merged' },
+    };
+    for (let i = 1; i < 5000; i += 1) {
+      many[`run-s${i}`] = { attempts: [], state: 'merged' };
+    }
+    const journals: Record<string, unknown[]> = { 'att-5k-0': [acceptEntry('att-5k-0', 0)] };
+    const out = await sweeper({ runs: many, journals }).sweep(request);
+    expect(out).toMatchObject({ outcome: 'swept', removed: 1, refused: 1 });
+    expect(existsSync(foreign)).toBe(true);
+    expect(existsSync(own)).toBe(false);
+  });
+
   it('refuses non-array, null, or throwing getter in runRepo.list', async () => {
     const dir = makeDir(`${gateJobKeyHash('x')}-c1`);
     const getterRecord = {};

@@ -2880,10 +2880,11 @@ describe('the unknown refusal keeps a bounded reason', () => {
     ['another refusal', { outcome: 'refused', reason: 'weird' }, 'unknown:inspect-refused'],
     ['an unrecognised outcome', { outcome: 'weird' }, 'unknown:inspect-outcome'],
     ['an unanswered read', { outcome: 'unknown', reason: 'git status failed' }, 'unknown:inspect-unanswered'],
+    ['a read without an exit code', { outcome: 'unknown', reason: 'git worktree list did not report an exit code' }, 'unknown:inspect-unanswered'],
     ['a timed-out read', { outcome: 'unknown', reason: 'git status never answered' }, 'unknown:inspect-timeout'],
     ['a host with no executor', { outcome: 'unknown', reason: 'no executor for the read' }, 'unknown:host-unresolved'],
     ['a host that could not be resolved', { outcome: 'unknown', reason: 'worktree host could not be resolved' }, 'unknown:host-unresolved'],
-    ['an unreachable host', { outcome: 'unknown', reason: 'git worktree list did not report an exit code' }, 'unknown:host-unreachable'],
+    ['an unreachable host', { outcome: 'unknown', reason: 'ssh transport unreachable' }, 'unknown:host-unreachable'],
     ['an ssh failure', { outcome: 'unknown', reason: 'ssh connect failed' }, 'unknown:host-unreachable'],
   ])('maps %s to %s without echoing raw text', async (_label, answer, code) => {
     const h = harness({ ...seed(), inspect: () => answer as never });

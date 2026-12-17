@@ -2218,7 +2218,7 @@ function inspectUnknownWhy(reason: unknown): InspectWhy {
     return 'host-unresolved';
   }
   // The host was asked and the transport never answered.
-  if (/executor|host|ssh|unreachable|connect|exit code/.test(text)) {
+  if (/executor|host|ssh|unreachable|connect/.test(text)) {
     return 'host-unreachable';
   }
   if (/time|never answered/.test(text)) {

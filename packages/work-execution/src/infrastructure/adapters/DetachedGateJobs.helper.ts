@@ -242,6 +242,7 @@ rf=
 if [ "$enforce" -eq 1 ]; then
   rf=$(mktemp) || { echo "SWEEP 0 0 0 0 0 1 0 0"; exit 0; }
   trap 'rm -f -- "$rf"' EXIT
+  trap 'rm -f -- "$rf"; exit 1' INT TERM HUP
   cat > "$rf" || { echo "SWEEP 0 0 0 0 0 1 0 0"; exit 0; }
 fi
 if [ -z "$root" ]; then

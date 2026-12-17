@@ -4294,8 +4294,14 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'unknown', reason: 'no executor for the read' };
     }
     const run = await runRemovalGitRead(executor, repositoryRoot, ['worktree', 'list', '--porcelain']);
+    if (run.errorCode === 'timeout') {
+      return { outcome: 'unknown', reason: 'git worktree list never answered' };
+    }
     if (run.exitCode === null || run.error !== undefined) {
       return { outcome: 'unknown', reason: 'git worktree list did not report an exit code' };
+    }
+    if (run.exitCode === 255) {
+      return { outcome: 'unknown', reason: 'ssh transport unreachable' };
     }
     if (run.exitCode !== 0) {
       return { outcome: 'unknown', reason: 'git worktree list failed' };
@@ -4354,8 +4360,14 @@ export class WorkspaceAdapter implements WorkspacePort {
   ): Promise<InspectWorktreeForRemovalResult> {
     // 3. List the clone's worktrees.
     const listRun = await runRemovalGitRead(executor, repositoryRoot, ['worktree', 'list', '--porcelain']);
+    if (listRun.errorCode === 'timeout') {
+      return { outcome: 'unknown', reason: 'git worktree list never answered' };
+    }
     if (listRun.exitCode === null || listRun.error !== undefined) {
       return { outcome: 'unknown', reason: 'git worktree list did not report an exit code' };
+    }
+    if (listRun.exitCode === 255) {
+      return { outcome: 'unknown', reason: 'ssh transport unreachable' };
     }
     if (listRun.exitCode !== 0) {
       return { outcome: 'unknown', reason: 'git worktree list failed' };
