@@ -172,6 +172,8 @@ interface HarnessOptions {
 }
 
 function makeHarness(options: HarnessOptions = {}) {
+  /** The write steps in the order the start reached them (a step that throws is logged too). */
+  const stepLog: string[] = [];
   const workOrders = new Map<string, WorkOrderRecord>();
   if (options.workOrder !== null) {
     const order = options.workOrder ?? storedWorkOrder();
@@ -196,6 +198,7 @@ function makeHarness(options: HarnessOptions = {}) {
   let failSaveAttemptOnce = false;
   const attemptRepo: AttemptRepositoryPort = {
     saveAttempt: async (record) => {
+      stepLog.push('attempt');
       if (failSaveAttemptOnce) {
         failSaveAttemptOnce = false;
         throw new Error('example attempt save failure');
@@ -216,6 +219,7 @@ function makeHarness(options: HarnessOptions = {}) {
     get: (runId: string) => runRepoStore.get(runId),
     list: () => runRepoStore.list(),
     create: async (record: LaneRunRecord) => {
+      stepLog.push('run');
       if (failCreateRunOnce) {
         failCreateRunOnce = false;
         throw new Error('example run create failure');
@@ -241,6 +245,7 @@ function makeHarness(options: HarnessOptions = {}) {
       return hostServesAnswer;
     },
     async reserveFirst(request) {
+      stepLog.push('reserve');
       capacityCalls.push(request);
       const answer =
         capacityAnswer ?? {
@@ -280,6 +285,7 @@ function makeHarness(options: HarnessOptions = {}) {
   let resolveTipAnswer: ResolveBaseTipResult | null = null;
   const workspace: Pick<WorkspacePort, 'prepareLaneWorktree' | 'resolveBaseTip'> = {
     prepareLaneWorktree: async (request) => {
+      stepLog.push('worktree');
       worktreeCalls.push(request);
       if (worktreeAnswers.length > 0) {
         return worktreeAnswers.shift() as PrepareLaneWorktreeResult;
@@ -300,6 +306,7 @@ function makeHarness(options: HarnessOptions = {}) {
   let briefAnswers: BriefAnswer[] = [];
   const prepareBrief: PrepareBriefPackagePort = {
     async prepareBriefPackage(request) {
+      stepLog.push('brief');
       briefCalls.push(request);
       const answer = briefAnswers.length > 0 ? (briefAnswers.shift() as BriefAnswer) : 'prepared';
       const placed = request as PrepareBriefPackageUseCaseRequest;
@@ -359,6 +366,7 @@ function makeHarness(options: HarnessOptions = {}) {
 
   return {
     useCase,
+    stepLog,
     attemptRepoStore,
     executionJournal,
     halt,
@@ -1372,6 +1380,44 @@ describe('StartLaneRunUseCase', () => {
     const attempts = await harness.attemptRepoStore.listAllAttempts();
     expect(attempts).toHaveLength(1);
     expect(attempts[0]?.state).toBe('intent-recorded');
+  });
+
+  it('writes the steps in the order reserve, worktree, brief, attempt, run', async () => {
+    const harness = makeHarness();
+    expect((await harness.useCase.startLaneRun(requestFixture())).outcome).toBe('started');
+    expect(harness.stepLog).toEqual(['reserve', 'worktree', 'brief', 'attempt', 'run']);
+  });
+
+  it('retries a start that stopped after the worktree step: no second reserve, the later steps run once in order', async () => {
+    const harness = makeHarness();
+    harness.setWorktreeAnswers([{ outcome: 'unknown' }]);
+    expect(await harness.useCase.startLaneRun(requestFixture())).toEqual({
+      outcome: 'incomplete',
+      runId: RUN_ID,
+      attemptId: ATTEMPT_ID,
+      step: 'worktree',
+      reason: 'worktree-unknown',
+    });
+    expect(harness.stepLog).toEqual(['reserve', 'worktree']);
+    expect(await harness.attemptRepoStore.findAttemptById(ATTEMPT_ID)).toBeNull();
+    expect(await harness.runRepoStore.get(RUN_ID)).toBeNull();
+
+    const retry = await harness.useCase.startLaneRun(requestFixture({ nowIso: LATER }));
+    expect(retry).toEqual({
+      outcome: 'started',
+      runId: RUN_ID,
+      attemptId: ATTEMPT_ID,
+      hostName: HOST_NAME,
+      worktreePath: WORKTREE_PATH,
+    });
+    expect(harness.stepLog).toEqual(['reserve', 'worktree', 'worktree', 'brief', 'attempt', 'run']);
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(true);
+    expect(await harness.attemptRepoStore.listAllAttempts()).toHaveLength(1);
+    expect((await harness.runRepoStore.get(RUN_ID))?.attemptIds).toEqual([ATTEMPT_ID]);
+
+    // A third call with the same ids is a completed start: nothing is written again.
+    expect((await harness.useCase.startLaneRun(requestFixture({ nowIso: LATER }))).outcome).toBe('started');
+    expect(harness.stepLog).toHaveLength(6);
   });
 
   it('test ORR1: a retry that reuses the held reservation restarts its grace window at the retry time', async () => {
