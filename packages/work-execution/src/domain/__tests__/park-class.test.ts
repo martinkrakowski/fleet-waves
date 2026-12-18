@@ -31,6 +31,7 @@ const BASE_RUN = {
 describe('classifyPark (PT1a)', () => {
   it('transport-busy: the review seat was unavailable, or a review step is ambiguous', () => {
     expect(classifyPark({ reason: 'review-seat-unavailable', qualifier: null, parkedFrom: 'code-review' })).toBe('transport-busy');
+    expect(classifyPark({ reason: 'second-review-unavailable', qualifier: null, parkedFrom: 'accepting' })).toBe('transport-busy');
     expect(classifyPark({ reason: 'ambiguous', qualifier: 'code-review', parkedFrom: 'code-review' })).toBe('transport-busy');
     expect(classifyPark({ reason: 'ambiguous', qualifier: 'brief-check', parkedFrom: 'brief-check' })).toBe('transport-busy');
   });

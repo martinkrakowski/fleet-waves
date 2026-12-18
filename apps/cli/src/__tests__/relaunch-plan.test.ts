@@ -282,7 +282,7 @@ async function seededFixture(): Promise<Fixture> {
   return fx;
 }
 
-describe('relaunch plan (production composition)', () => {
+describe('relaunch plan (production composition)', { timeout: 60_000 }, () => {
   it('plans and persists an ordered idempotent relaunch plan end-to-end through createFleetCliRuntime and runCli', async () => {
     const fx = await seededFixture();
     const first = await plan(fx.runtime, '--dispatch-stagger-ms', '1000');

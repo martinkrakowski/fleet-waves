@@ -37,6 +37,8 @@ export interface ConductorAttentionItem {
     | 'out-of-scope-findings'
     | 'follow-up-findings'
     | 'park-auto-escalated'
+    /** A seat-unavailable park at its cap, or one whose count is unknown (fail closed): never auto-resumed. */
+    | 'seat-park-capped'
     | 'worktree-probe-unknown';
 }
 
@@ -56,5 +58,5 @@ export type RunConductorPassResult =
 export interface RunConductorPassPort {
   runPass(request: RunConductorPassRequest): Promise<RunConductorPassResult>;
   /** Release the driver lease and every run lease `holderId` holds; never throws for a lease it does not hold. */
-  releaseLeases(request: RunConductorPassRequest): Promise<{ readonly released: number }>;
+  releaseLeases(request: RunConductorPassRequest): Promise<{ readonly released: number; readonly releaseFailed: boolean }>;
 }
