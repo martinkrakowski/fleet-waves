@@ -644,42 +644,6 @@
     ]
   },
   {
-    "method": "GET",
-    "path": "/v1/tokens",
-    "envelope": [
-      "operationId",
-      "code",
-      "result"
-    ]
-  },
-  {
-    "method": "POST",
-    "path": "/v1/tokens",
-    "envelope": [
-      "operationId",
-      "code",
-      "result"
-    ]
-  },
-  {
-    "method": "POST",
-    "path": "/v1/tokens/[id]/revoke",
-    "envelope": [
-      "operationId",
-      "code",
-      "result"
-    ]
-  },
-  {
-    "method": "POST",
-    "path": "/v1/tokens/[id]/rotate",
-    "envelope": [
-      "operationId",
-      "code",
-      "result"
-    ]
-  },
-  {
     "method": "POST",
     "path": "/v1/verifications",
     "envelope": [

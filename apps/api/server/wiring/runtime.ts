@@ -64,7 +64,6 @@ import {
   type WorkCrossContextDelegates,
 } from "./work/composition";
 import { configureTelemetryReadComposition } from "./telemetry/composition";
-import { configureTokenComposition } from "./tokens/token-composition";
 import { AttemptDiffFactsAdapter, cloneForAttemptFromProfiles } from "@fleet/work-execution";
 import type { AttemptDiffFactsPort } from "@fleet/evidence-and-acceptance";
 import { readOwnerDecisionReferencesFromAttempt } from "@fleet/work-execution";
@@ -392,7 +391,6 @@ export function configureFleetApiRuntime(options?: FleetApiRuntimeOptions | null
     configureKnowledgeComposition(null);
     configureOperatorComposition(null);
     configureTelemetryReadComposition(null);
-    configureTokenComposition(null);
     return;
   }
 
@@ -405,11 +403,6 @@ export function configureFleetApiRuntime(options?: FleetApiRuntimeOptions | null
   if (stateDir !== undefined) {
     changeFeed = new ChangeFeed();
   }
-
-  // The organisation token routes keep their store and their authority trail
-  // in the state directory. Without one they stay unconfigured and refuse
-  // with the not-implemented answer, never with an empty token list.
-  configureTokenComposition(stateDir === undefined ? null : { stateDir });
 
   const operator = createConfiguredOperatorComposition({
     stateDir,
