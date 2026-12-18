@@ -396,7 +396,7 @@ describe('dead waits (prerequisite missing or stopped without a successor)', () 
     const s = stores();
     await s.workOrderRepo.saveWorkOrder(workOrder('wo-missing', { prerequisiteWorkOrderIds: ['wo-gone'], ownedPaths: ['a.ts'] }));
     await s.workOrderRepo.saveWorkOrder(workOrder('wo-stopped', { prerequisiteWorkOrderIds: ['wo-pre'], ownedPaths: ['b.ts'] }));
-    await s.workOrderRepo.saveWorkOrder(workOrder('wo-pre', { state: 'stopped', ownedPaths: ['c.ts'], updatedAtIso: PAST, taskId: 'task-2' }));
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-pre', { state: 'stopped', ownedPaths: ['c.ts'], updatedAtIso: CREATED, taskId: 'task-2' }));
     const attention = vi.fn(raised);
 
     const result = await useCase(s, attention).expireApprovedWorkOrders(PAST);
@@ -420,6 +420,7 @@ describe('dead waits (prerequisite missing or stopped without a successor)', () 
     await s.workOrderRepo.saveWorkOrder(workOrder('wo-dead', { prerequisiteWorkOrderIds: ['wo-gone'] }));
     await s.workOrderRepo.saveWorkOrder(workOrder('wo-live-wait', { prerequisiteWorkOrderIds: ['wo-pre'], ownedPaths: ['z.ts'] }));
     await s.workOrderRepo.saveWorkOrder(workOrder('wo-pre', { state: 'implementing', ownedPaths: ['y.ts'], updatedAtIso: PAST }));
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-other', { state: 'implementing', updatedAtIso: PAST }));
     await s.executionJournal.saveCapacityReservation(capReservation('wo-other'));
 
     expect(await useCase(s, vi.fn(raised), { maxActiveRuns: 1 }).expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: ['wo-dead'] });
@@ -492,5 +493,25 @@ describe('long-wait attention (waitAttentionHours)', () => {
     await useCase(s, attention, { waitAttentionHours: 24 }).expireApprovedWorkOrders(DAY_LATER);
     expect(attention).toHaveBeenCalledTimes(1);
     expect(attention.mock.calls[0]?.[0]).toMatchObject({ workOrderId: 'wo-wait' });
+  });
+});
+
+describe('dead-wait grace and successors', () => {
+  it('counts the TTL from the prerequisite stop, so a dependent is not released on the first pass after it', async () => {
+    const s = stores();
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-dep', { prerequisiteWorkOrderIds: ['wo-pre'], ownedPaths: ['a.ts'] }));
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-pre', { state: 'stopped', ownedPaths: ['c.ts'], updatedAtIso: '2026-12-15T11:30:00.000Z', taskId: 'task-2' }));
+    const expiry = useCase(s, vi.fn(raised));
+
+    expect(await expiry.expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: [] });
+    expect(await expiry.expireApprovedWorkOrders('2026-12-15T13:30:00.000Z')).toEqual({ outcome: 'completed', expired: ['wo-dep'] });
+  });
+
+  it('a non-terminal order of the same plan, lane and task is a successor whatever its timestamp', () => {
+    const dep = workOrder('wo-dep', { prerequisiteWorkOrderIds: ['wo-pre'], taskId: 'task-d' });
+    const pre = workOrder('wo-pre', { state: 'stopped', createdAtIso: LATER });
+    const skewed = workOrder('wo-pre-2', { createdAtIso: CREATED });
+    expect(hasDeadPrerequisite(dep, [dep, pre, skewed])).toBe(false);
+    expect(hasDeadPrerequisite(dep, [dep, pre, { ...skewed, state: 'stopped' }])).toBe(true);
   });
 });

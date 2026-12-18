@@ -331,7 +331,8 @@ export function buildLiveConductorDriver(
   const policy = resolveConductorPolicy(runtime.installation?.policy);
   const execution = runtime.execution;
   const conductor = runtime.conductor;
-  // Orders already noticed as long-waiting, kept across passes of this driver.
+  // Orders already noticed as long-waiting, kept across passes of this driver. It is in memory only: after a
+  // restart the keyed item is raised again, and an item the operator had cleared is reopened once.
   const waitNoticed = new Set<string>();
   // One admission object serves both directions (K7-5b): `admit` for a later
   // attempt of a run and `reserveFirst` for `conductor start`. A v1
