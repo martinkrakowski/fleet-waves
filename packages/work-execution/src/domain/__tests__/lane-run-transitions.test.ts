@@ -644,6 +644,98 @@ describe('park escalation (CE1)', () => {
     ).toEqual({ ok: true, to: 'fixing', mode: 'commit-pending', journalReasonCode: 'park-escalated', journalDetail: 'commit-pending' });
   });
 
+  it('checkParkEscalation forwards and validates the three new keys', () => {
+    const rec = record({
+      parked: PARKED_BLOCKER,
+      parkCount: 1,
+      round: 2,
+      attemptIds: ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'],
+    });
+    const base = {
+      record: rec,
+      state: 'parked' as const,
+      stopMode: null,
+      expectedRevision: rec.revision,
+      history: [],
+      escalationSeat: 'seat-b',
+      reviewerModel: 'model-a',
+    };
+    const escalated = {
+      ok: true,
+      to: 'fixing',
+      mode: 'escalation-seat',
+      journalReasonCode: 'park-escalated',
+      journalDetail: 'escalation-seat',
+      seat: 'seat-b',
+      freshSession: true,
+      findings: [],
+    };
+    expect(
+      checkParkEscalation({ ...base, costUsd: 1, costCapUsd: 10, gateFileOwned: true }),
+    ).toEqual(escalated);
+    expect(
+      checkParkEscalation({ ...base, costUsd: 10, costCapUsd: 10, gateFileOwned: true }),
+    ).toEqual({ ok: false, reason: 'escalation-cost-cap' });
+    expect(
+      checkParkEscalation({ ...base, costUsd: 1, costCapUsd: 10, gateFileOwned: false }),
+    ).toEqual({ ok: false, reason: 'gate-file-not-owned' });
+    expect(
+      checkParkEscalation({ ...base, costUsd: null, costCapUsd: 10, gateFileOwned: true }),
+    ).toEqual({ ok: false, reason: 'escalation-cost-cap' });
+    expect(
+      checkParkEscalation({ ...base, costUsd: Number.NaN, costCapUsd: 10, gateFileOwned: true }),
+    ).toEqual({ ok: false, reason: 'escalation-cost-cap' });
+
+    for (const malformed of [
+      { costUsd: '1' },
+      { costUsd: undefined },
+      { costCapUsd: '10' },
+      { costCapUsd: 0 },
+      { costCapUsd: -1 },
+      { costCapUsd: Number.NaN },
+      { costCapUsd: Number.POSITIVE_INFINITY },
+      { gateFileOwned: 'yes' },
+      { gateFileOwned: undefined },
+    ]) {
+      expect(
+        checkParkEscalation({ ...base, ...malformed } as never),
+      ).toEqual({ ok: false, reason: 'malformed-input' });
+    }
+    expect(checkParkEscalation({ ...base, extra: 1 } as never)).toEqual({
+      ok: false,
+      reason: 'malformed-input',
+    });
+
+    let getterRuns = 0;
+    for (const key of ['costUsd', 'costCapUsd', 'gateFileOwned']) {
+      const input = { ...base };
+      Object.defineProperty(input, key, {
+        enumerable: true,
+        get() {
+          getterRuns += 1;
+          return null;
+        },
+      });
+      expect(checkParkEscalation(input as never)).toEqual({ ok: false, reason: 'malformed-input' });
+    }
+    expect(getterRuns).toBe(0);
+
+    for (const key of ['costUsd', 'costCapUsd', 'gateFileOwned']) {
+      const traps: string[] = [];
+      const value = new Proxy({}, {
+        get(t, k) { traps.push('get'); return Reflect.get(t, k); },
+        ownKeys(t) { traps.push('ownKeys'); return Reflect.ownKeys(t); },
+        getOwnPropertyDescriptor(t, k) { traps.push('gopd'); return Reflect.getOwnPropertyDescriptor(t, k); },
+        getPrototypeOf(t) { traps.push('getPrototypeOf'); return Reflect.getPrototypeOf(t); },
+      });
+      expect(checkParkEscalation({ ...base, [key]: value } as never)).toEqual({
+        ok: false,
+        reason: 'malformed-input',
+      });
+      expect(traps).toEqual([]);
+    }
+  });
+
   it('returns malformed-input for hostile or malformed transition inputs', () => {
     const rec = record({ parked: PARKED_FIX_NO_PROGRESS, parkCount: 1 });
     const base: Record<string, unknown> = {

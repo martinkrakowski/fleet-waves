@@ -220,6 +220,41 @@ describe('checkParkEscalation: seat escalation', () => {
     });
   });
 
+  it('keeps a capped seat escalation parked when the run cost or gate file is not eligible', () => {
+    const gating = { ...PARKED, parkedFrom: 'gating' as const };
+    expect(
+      check(seatInput({
+        record: parkedRun(gating),
+        costUsd: 1,
+        costCapUsd: 2,
+        gateFileOwned: true,
+      })),
+    ).toEqual(ESCALATED);
+    expect(
+      check(seatInput({
+        record: parkedRun(gating),
+        costUsd: 2,
+        costCapUsd: 2,
+        gateFileOwned: true,
+      })),
+    ).toEqual({ ok: false, reason: 'escalation-cost-cap' });
+    expect(
+      check(seatInput({
+        record: parkedRun(gating),
+        costUsd: 1,
+        costCapUsd: 2,
+        gateFileOwned: false,
+      })),
+    ).toEqual({ ok: false, reason: 'gate-file-not-owned' });
+    expect(
+      check(seatInput({
+        record: parkedRun(gating),
+        costUsd: 100,
+        gateFileOwned: false,
+      })),
+    ).toEqual(ESCALATED);
+  });
+
   it('does not use the seat path below round 2: a fix-no-progress park keeps the dirty-worktree decision', () => {
     const fixNoProgress = { ...PARKED, reason: 'fix-no-progress' };
     const round1 = parkedRun(fixNoProgress, 1);
