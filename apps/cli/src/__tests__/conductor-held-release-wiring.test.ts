@@ -44,3 +44,22 @@ describe('conductor held release wiring (HLD1b3)', () => {
     expect((driver.pass as unknown as PassInternals).deps.releaseHeldWorkOrders).toBeUndefined();
   });
 });
+
+describe('park-label gate wiring (P2E)', () => {
+  it('the composed registerWorkOrder use case receives the run journal beside the run repository', () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'fleet-v2-p2e-wiring-'));
+    tempDirs.push(stateDir);
+    const runtime = createFleetCliRuntime({
+      stateDir,
+      runSubprocess: () => {
+        throw new Error('the conductor must never dispatch a subprocess');
+      },
+      env: {},
+    });
+    const deps = (runtime.execution.registerWorkOrder as unknown as { deps: { runRepo?: unknown; runJournal?: unknown } }).deps;
+    expect(deps.runRepo).toBeDefined();
+    expect(deps.runJournal).toBeDefined();
+    const driver = buildLiveConductorDriver(runtime, { maxActiveRuns: 1 });
+    expect(driver).toBeDefined();
+  });
+});

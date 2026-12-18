@@ -1877,6 +1877,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     lanePlanRepo: execution.lanePlanRepository,
     heldWorkOrderRepo: execution.heldWorkOrderRepository,
     runRepo: conductor.laneRunRepository,
+    runJournal: conductor.laneRunJournal,
     attemptRepo: attemptRepository,
     executionJournal,
     computeDigest: sha256HexDigest,

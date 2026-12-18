@@ -519,6 +519,7 @@ export function buildLiveConductorDriver(
     heldWorkOrderRepo: execution.heldWorkOrderRepository,
     forgeRead: execution.forgeRead,
     runRepo: conductor.laneRunRepository,
+    runJournal: passRunJournal,
     attemptRepo: execution.attemptRepository,
     executionJournal: execution.executionJournal,
     computeDigest: sha256HexDigest,
