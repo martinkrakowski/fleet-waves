@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type { ReceiptSubject, ReviewReceiptRecord } from '../evidence-records.js';
+import type { FindingDispositionRecord, ReceiptSubject, ReviewReceiptRecord } from '../evidence-records.js';
 import { REVIEW_KINDS, assessmentIdForBrief, attemptIdForBrief, isValidBriefPackageDigest } from '../evidence-records.js';
 import { assessmentIdForAttempt } from '../assessment-id.js';
 import { ReviewReceipt } from '../entities/ReviewReceipt.js';
 import {
   decideReviewReceiptOutcome,
+  effectiveReviewReceipts,
   isAttemptReceiptSubject,
   isFullyDispositioned,
   latestReceiptPerReviewer,
@@ -832,5 +833,230 @@ describe('ReviewReceipt brief-verify invariants', () => {
     expect(isValidBriefPackageDigest(`${DIGEST}\r`)).toBe(false);
     expect(isValidBriefPackageDigest(DIGEST.slice(0, 63))).toBe(false);
     expect(isValidBriefPackageDigest(null)).toBe(false);
+  });
+});
+
+describe('effectiveReviewReceipts supersession clearing (CRI C7b)', () => {
+  const HEAD = '1111111111111111111111111111111111111111';
+
+  const blocking = (findingId: string) => ({
+    findingId,
+    severity: 'blocker' as const,
+    summary: `summary for ${findingId}`,
+    filePath: 'src/a.ts',
+    line: 3,
+    state: 'unresolved' as const,
+    dispositionReason: null,
+    dispositionEvidenceRef: null,
+  });
+
+  const outOfScope = (
+    findingId: string,
+    candidateHeadSha = HEAD,
+  ): FindingDispositionRecord => ({
+    id: `disp-${findingId}`,
+    assessmentId: 'assessment-att-1',
+    findingId,
+    candidateHeadSha,
+    state: 'out-of-scope',
+    reason: 'not part of this lane',
+    evidenceRef: `scope:${candidateHeadSha.slice(0, 12)}`,
+    recordedBy: 'orchestrator',
+    recordedAtIso: '2026-10-15T10:05:00Z',
+  });
+
+  const superseded = [{
+    receiptId: 'review-1',
+    supersedingReviewKey: 'run/key',
+    recordedAtIso: '2026-10-15T10:01:00Z',
+  }];
+  const first = (): ReviewReceiptRecord => receipt({
+    id: 'review-1',
+    result: 'fail',
+    findings: [blocking('review-1:f-1')],
+  });
+  const dispositioned = (): ReviewReceiptRecord => receipt({
+    id: 'review-2',
+    result: 'fail',
+    findings: [blocking('review-2:f-1')],
+  });
+  const ids = (records: readonly ReviewReceiptRecord[]): readonly string[] =>
+    records.map((entry) => entry.id);
+  const record = {
+    id: 'assessment-att-1',
+    projectId: 'proj-1',
+    attemptId: 'att-1',
+    implementerModel: 'implementer-model',
+    reviewReceipts: [first(), dispositioned()],
+    supersededReviewReceipts: superseded,
+    findingDispositions: [outOfScope('review-2:f-1')],
+  };
+
+  it('clears a superseded receipt when a later independent receipt for the head has every blocking finding dispositioned', () => {
+    expect(ids(effectiveReviewReceipts(record))).toEqual(['review-2']);
+    expect(ids(effectiveReviewReceipts({ ...record, findingDispositions: [] }))).toEqual([
+      'review-1',
+      'review-2',
+    ]);
+
+    const fixed = { ...outOfScope('review-2:f-1'), state: 'fixed' as const };
+    expect(ids(effectiveReviewReceipts({ ...record, findingDispositions: [fixed] }))).toEqual([
+      'review-1',
+      'review-2',
+    ]);
+
+    const otherHead = outOfScope('review-2:f-1', 'f'.repeat(40));
+    expect(ids(effectiveReviewReceipts({ ...record, findingDispositions: [otherHead] }))).toEqual([
+      'review-1',
+      'review-2',
+    ]);
+
+    const missingHead = {
+      ...outOfScope('review-2:f-1'),
+      candidateHeadSha: undefined,
+    } as unknown as FindingDispositionRecord;
+    expect(ids(effectiveReviewReceipts({ ...record, findingDispositions: [missingHead] }))).toEqual([
+      'review-1',
+      'review-2',
+    ]);
+
+    const unverified = { ...dispositioned(), readOnlyVerified: false };
+    expect(ids(effectiveReviewReceipts({ ...record, reviewReceipts: [first(), unverified] }))).toEqual([
+      'review-1',
+      'review-2',
+    ]);
+
+    const partly = receipt({
+      id: 'review-2',
+      result: 'fail',
+      findings: [blocking('review-2:f-1'), blocking('review-2:f-2')],
+    });
+    expect(ids(effectiveReviewReceipts({ ...record, reviewReceipts: [first(), partly] }))).toEqual([
+      'review-1',
+      'review-2',
+    ]);
+
+    const followUp = {
+      ...outOfScope('review-2:f-1'),
+      state: 'follow-up',
+      reason: 'follow-up finding',
+      evidenceRef: `followup:${HEAD.slice(0, 12)}`,
+    } as unknown as FindingDispositionRecord;
+    // `follow-up` is not a finding state, so it never resolves a blocker.
+    expect(ids(effectiveReviewReceipts({ ...record, findingDispositions: [followUp] }))).toEqual([
+      'review-1',
+      'review-2',
+    ]);
+
+    const locallyNamed = receipt({
+      id: 'review-2',
+      result: 'fail',
+      findings: [blocking('f-1')],
+    });
+    const explicitlyBound = {
+      ...outOfScope('f-1'),
+      receiptId: 'review-2',
+    } as unknown as FindingDispositionRecord;
+    const explicitlyBoundRecord = {
+      ...record,
+      reviewReceipts: [first(), locallyNamed],
+      findingDispositions: [explicitlyBound],
+    };
+    expect(ids(effectiveReviewReceipts(explicitlyBoundRecord))).toEqual(['review-2']);
+    const minimalBinding = {
+      receiptId: 'review-2',
+      findingId: 'f-1',
+      state: 'out-of-scope',
+    } as unknown as FindingDispositionRecord;
+    expect(ids(effectiveReviewReceipts({
+      ...explicitlyBoundRecord,
+      findingDispositions: [minimalBinding],
+    }))).toEqual(['review-1', 'review-2']);
+    const wrongAssessment = {
+      ...outOfScope('review-2:f-1'),
+      assessmentId: 'assessment-att-2',
+    };
+    expect(ids(effectiveReviewReceipts({
+      ...record,
+      id: undefined,
+      projectId: undefined,
+      attemptId: undefined,
+      findingDispositions: [wrongAssessment],
+    }))).toEqual(['review-1', 'review-2']);
+    const wrongReceipt = {
+      ...explicitlyBound,
+      receiptId: 'review-1',
+    } as unknown as FindingDispositionRecord;
+    expect(ids(effectiveReviewReceipts({
+      ...explicitlyBoundRecord,
+      findingDispositions: [wrongReceipt],
+    }))).toEqual(['review-1', 'review-2']);
+  });
+
+  it('keeps a superseded receipt when the later receipt has a mismatched subject or shares the implementer model family', () => {
+    const keeps = (
+      later: ReviewReceiptRecord,
+      assessment: typeof record = record,
+    ): boolean => ids(effectiveReviewReceipts({
+      ...assessment,
+      reviewReceipts: [first(), later],
+    })).includes('review-1');
+
+    expect(keeps(dispositioned())).toBe(false);
+    expect(keeps({ ...dispositioned(), assessmentId: 'assessment-att-2' })).toBe(true);
+    expect(keeps({ ...dispositioned(), projectId: 'proj-2' })).toBe(true);
+    expect(keeps({ ...dispositioned(), attemptId: 'att-2' })).toBe(true);
+
+    const chainSubject: ReceiptSubject = {
+      kind: 'chain',
+      projectId: 'proj-1',
+      attemptId: null,
+      chainName: 'main',
+      integrationHeadSha: null,
+      briefPackageDigest: null,
+      baseCommit: null,
+    };
+    expect(keeps({ ...dispositioned(), subject: chainSubject })).toBe(true);
+
+    const sameFamilyRecord = { ...record, implementerModel: 'glm-5.3' };
+    const sameFamily = { ...dispositioned(), reviewerModel: 'openrouter/z-ai/glm-5.3-flash' };
+    expect(keeps(sameFamily, sameFamilyRecord)).toBe(true);
+
+    const differentFamily = { ...dispositioned(), reviewerModel: 'claude-sonnet-5' };
+    expect(keeps(differentFamily, sameFamilyRecord)).toBe(false);
+  });
+
+  it('keeps a superseded receipt when the assessment subject fields are incomplete', () => {
+    const otherProjectPass = receipt({
+      id: 'review-2',
+      assessmentId: 'assessment-att-2',
+      projectId: 'proj-2',
+      attemptId: 'att-2',
+      result: 'pass',
+    });
+    const incompleteSubjects = [
+      { ...record, id: null },
+      { ...record, projectId: null },
+      { ...record, attemptId: null },
+    ];
+    for (const incomplete of incompleteSubjects) {
+      const candidate = {
+        ...incomplete,
+        reviewReceipts: [first(), otherProjectPass],
+      } as unknown as typeof record;
+      expect(ids(effectiveReviewReceipts(candidate))).toEqual(['review-1', 'review-2']);
+    }
+  });
+
+  it('keeps the two-field caller contract unchanged', () => {
+    const pass = receipt({ id: 'review-2' });
+    expect(ids(effectiveReviewReceipts({
+      reviewReceipts: [first(), pass],
+      supersededReviewReceipts: superseded,
+    }))).toEqual(['review-2']);
+    expect(ids(effectiveReviewReceipts({
+      reviewReceipts: [first()],
+      supersededReviewReceipts: superseded,
+    }))).toEqual(['review-1']);
   });
 });
