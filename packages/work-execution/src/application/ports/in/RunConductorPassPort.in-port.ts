@@ -37,6 +37,8 @@ export interface ConductorAttentionItem {
     | 'out-of-scope-findings'
     | 'follow-up-findings'
     | 'park-auto-escalated'
+    /** A seat-unavailable park at its cap, or one whose count is unknown (fail closed): never auto-resumed. */
+    | 'seat-park-capped'
     | 'worktree-probe-unknown';
 }
 

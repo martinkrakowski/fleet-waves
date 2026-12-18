@@ -620,6 +620,11 @@ export interface LaneRunFacts {
    * absent reads as false, so a test failure or an unreadable failure keeps the park.
    */
   readonly ciFixAvailable?: boolean;
+  /**
+   * CB49: the retry ordinal of the next `push` at `head12` when the previous push intent was abandoned by an
+   * operator resume while the PR still shows another head; absent or null keeps the plain, once-only push key.
+   */
+  readonly pushRetry?: number | null;
   /** CB41: the `fixing` state was entered by a CI-fix round, which is placed in the last round like the escalation round; absent reads as false. */
   readonly ciFixRound?: boolean;
   /** The run's PR as the forge reports it (K6, AM4b); `containsLaneHead` is true when the PR head is, or contains as an ancestor, the collected lane head (CT-2a). */
@@ -1669,7 +1674,7 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         round: attempt.round,
         seatIndex: attempt.seatIndex,
         head12: facts.head12,
-        retry: null,
+        retry: facts.pushRetry ?? null,
         attemptOrdinal: null,
       });
     };
