@@ -40,6 +40,7 @@ const GET_ROUTE_PATTERNS: readonly string[] = [
   "/v1/projects/unregistered",
   "/v1/projects/:id",
   "/v1/orchestrators",
+  "/v1/tokens",
   "/v1/heads/:sha/evidence",
   "/v1/todo",
   "/v1/runners",
@@ -79,6 +80,10 @@ const MUTATION_ROUTE_RULES: ReadonlyArray<readonly [string, string, string]> = [
   ["POST", "/v1/attempts/:id/notes", "operate"],
   ["POST", "/v1/owner-items", "operate"],
   ["POST", "/v1/owner-items/:id/resolution", "operate"],
+  // Organisation tokens: the list is read, every change needs operate.
+  ["POST", "/v1/tokens", "operate"],
+  ["POST", "/v1/tokens/:id/rotate", "operate"],
+  ["POST", "/v1/tokens/:id/revoke", "operate"],
   ["POST", "/v1/verifications", "operate"],
   ["POST", "/v1/verifications/:id/receipt", "operate"],
   ["POST", "/v1/observations", "operate"],
