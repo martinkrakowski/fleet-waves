@@ -14,7 +14,7 @@ import type { ForgeEvidencePort } from '../../ports/out/ForgeEvidencePort.out-po
 import { AssessHeadAcceptanceUseCase } from '../AssessHeadAcceptanceUseCase.use-case.js';
 import { RecordFindingDispositionUseCase } from '../RecordFindingDispositionUseCase.use-case.js';
 import { RecordReviewSupersessionUseCase } from '../RecordReviewSupersessionUseCase.use-case.js';
-import { isFullyDispositioned } from '../../../domain/review-selection.js';
+import { effectiveReviewReceipts, isFullyDispositioned } from '../../../domain/review-selection.js';
 
 const HEAD = '1111111111111111111111111111111111111111';
 const OTHER_HEAD = '2222222222222222222222222222222222222222';
@@ -1221,7 +1221,7 @@ describe('a receipt superseded by a citation re-review (CRI C7)', () => {
     expect((await assessOf(repo)).outcome).toBe('accepted');
   });
 
-  it('a re-review failing on a finding resolved as fixed does not clear the superseded receipt', async () => {
+  it('a re-review failing on a finding resolved as fixed keeps the superseded receipt blocking and names its finding', async () => {
     const repo = new InMemoryAssessmentRepo([
       sampleRecord({
         reviewReceipts: [failed, secondOf('fail', [finding('rr-2:f-1')])],
@@ -1229,7 +1229,17 @@ describe('a receipt superseded by a citation re-review (CRI C7)', () => {
       }),
     ]);
     await supersede(repo);
-    expect((await assessOf(repo)).outcome).toBe('blocked');
+    const result = await assessOf(repo);
+    expect(result.outcome).toBe('blocked');
+    if (result.outcome === 'blocked') {
+      // The superseded receipt keeps blocking, so the blockers name its own
+      // finding: a `fixed` disposition never clears a re-review that failed.
+      expect(result.blockers.join(' ')).toContain('rr-1:f-1');
+    }
+    const stored = (await repo.findAssessmentById('asm-1'))!;
+    // Both receipts stay in effect for the head: the re-review did not clear
+    // the superseded one, so the head is still held by the discarded receipt.
+    expect(effectiveReviewReceipts(stored).map((entry) => entry.id)).toEqual(['rr-1', 'rr-2']);
   });
 
   it('the re-review fails: the head is still blocked', async () => {
