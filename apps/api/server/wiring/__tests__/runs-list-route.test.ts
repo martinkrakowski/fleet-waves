@@ -381,7 +381,6 @@ describe("GET /v1/runs", () => {
     // the value may appear, but never the secret-shaped or path-bearing ones.
     for (const secret of [
       "alias-secret",
-      "4166",
       "/srv/wt/att-1",
       "sshAlias",
       "transport",
@@ -389,6 +388,9 @@ describe("GET /v1/runs", () => {
     ]) {
       expect(response.text).not.toContain(secret);
     }
+    // The transport port is checked as a port-valued field, not a bare
+    // substring: generated ids may contain those digits by chance.
+    expect(response.text).not.toMatch(/"(?:remoteP|p)ort"\s*:\s*4166/);
 
     // e. Fixture: record it once, then compare against the committed file.
     const body = normalise(response.payload);
