@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
@@ -17,6 +17,14 @@ import {
   HANDOFF_TIMEOUT_MS,
   MAX_FETCH_BUNDLE_BYTES,
   MAX_FETCH_COMMITS,
+  PYTHON_CREATE_EXCLUSIVE_SCRIPT,
+  PYTHON_BASE64_SCRIPT,
+  PYTHON_DECODE_SCRIPT,
+  PYTHON_MKDIR_SCRIPT,
+  PYTHON_RENAME_SCRIPT,
+  PYTHON_RMTREE_SCRIPT,
+  PYTHON_STAT_SCRIPT,
+  PYTHON_WRITE_CHUNK_SCRIPT,
   SMALL_MAX_BUFFER_BYTES,
 } from "./AgyBranchHandoffAdapter.adapter.js";
 import { hardenedGitArgv } from "./LaneDiffCheckAdapter.adapter.js";
@@ -34,9 +42,22 @@ const RELAY = "/srv/relay/proj.git";
 const RELAY_TMP = "/var/tmp/relay";
 const CLONE = "/work/agy/clone-1";
 const AGY_TMP = "/work/agy-tmp";
-const PYTHON_CREATE_EXCLUSIVE_SCRIPT = "import sys; open(sys.argv[1], 'x').close()";
-const PYTHON_DECODE_SCRIPT =
-  "import base64, pathlib, sys; pathlib.Path(sys.argv[2]).write_bytes(base64.b64decode(pathlib.Path(sys.argv[1]).read_bytes(), validate=True))";
+
+const ALL_SCRIPTS = [
+  PYTHON_BASE64_SCRIPT,
+  PYTHON_CREATE_EXCLUSIVE_SCRIPT,
+  PYTHON_DECODE_SCRIPT,
+  PYTHON_MKDIR_SCRIPT,
+  PYTHON_RENAME_SCRIPT,
+  PYTHON_RMTREE_SCRIPT,
+  PYTHON_STAT_SCRIPT,
+  PYTHON_WRITE_CHUNK_SCRIPT,
+];
+const SRC_DIR = `${SOURCE_TMP}/fleet-agy-handoff-${ID}.d`;
+const AGY_DIR = `${AGY_TMP}/fleet-agy-handoff-${ID}.d`;
+const RELAY_DIR = `${RELAY_TMP}/fleet-agy-handoff-${ID}.d`;
+const tree = (dir: string): string[] => ["python3", "-c", PYTHON_RMTREE_SCRIPT, dir];
+const privateMkdir = (dir: string): string[] => ["python3", "-c", PYTHON_MKDIR_SCRIPT, dir, "private", "exclusive"];
 
 const request: AgyBranchHandoffRequest = {
   sourceRepoPath: SOURCE_REPO,
@@ -55,6 +76,12 @@ const HARDENED_PREFIX_LENGTH = hardenedGitArgv("/p", []).length;
 /** `rev-parse`, `bundle create`, `stat`, ...: the command's name without its request data. */
 function commandKey(argv: readonly string[]): string {
   if (argv[0] === "python3" && argv[2] === PYTHON_CREATE_EXCLUSIVE_SCRIPT) return "create-exclusive";
+  if (argv[0] === "python3" && argv[2] === PYTHON_WRITE_CHUNK_SCRIPT) return "write-chunk";
+  if (argv[0] === "python3" && argv[2] === PYTHON_MKDIR_SCRIPT) return "mkdir";
+  if (argv[0] === "python3" && argv[2] === PYTHON_RMTREE_SCRIPT) return "rm";
+  if (argv[0] === "python3" && argv[2] === PYTHON_RENAME_SCRIPT) return "rename";
+  if (argv[0] === "python3" && argv[2] === PYTHON_STAT_SCRIPT) return "stat";
+  if (argv[0] === "python3" && argv[2] === PYTHON_BASE64_SCRIPT) return "base64";
   if (argv[0] !== "env") return argv[0] ?? "";
   const gitArgs = argv.slice(HARDENED_PREFIX_LENGTH);
   return gitArgs[0] === "bundle" ? `bundle ${gitArgs[1]}` : (gitArgs[0] ?? "");
@@ -169,45 +196,46 @@ describe("AgyBranchHandoffAdapter", () => {
     const result = await makeAdapter({ source, agy }).seedContainerClone(request);
 
     expect(result).toEqual({ status: "seeded", head: PARENT });
-    expect(source.keys()).toEqual(["rev-parse", "bundle create", "stat", "bundle list-heads", "base64", "rm"]);
-    expect(agy.keys()).toEqual(["test", "dd", "python3", "mkdir", "mkdir", "init", "fetch", "checkout", "rev-parse", "rm", "rm"]);
+    expect(source.keys()).toEqual(["rev-parse", "mkdir", "bundle create", "stat", "bundle list-heads", "base64", "rm"]);
+    expect(agy.keys()).toEqual(["test", "mkdir", "write-chunk", "python3", "mkdir", "mkdir", "mkdir", "init", "fetch", "checkout", "rev-parse", "rename", "rm"]);
 
-    const srcBundle = `${SOURCE_TMP}/fleet-agy-handoff-${ID}.bundle`;
-    const agyBundle = `${AGY_TMP}/fleet-agy-handoff-${ID}.bundle`;
-    const agyB64 = `${AGY_TMP}/fleet-agy-handoff-${ID}.b64`;
+    const srcBundle = `${SRC_DIR}/handoff.bundle`;
+    const agyBundle = `${AGY_DIR}/handoff.bundle`;
+    const agyB64 = `${AGY_DIR}/handoff.b64`;
     expect(source.calls[0]?.argv).toEqual(
       hardenedGitArgv(SOURCE_REPO, ["rev-parse", "--verify", "--quiet", `${REF}^{commit}`]),
     );
-    expect(source.calls[1]?.argv).toEqual(hardenedGitArgv(SOURCE_REPO, ["bundle", "create", srcBundle, REF]));
-    expect(source.calls[2]?.argv).toEqual(["stat", "-c", "%s", srcBundle]);
-    expect(source.calls[3]?.argv).toEqual(hardenedGitArgv(SOURCE_REPO, ["bundle", "list-heads", srcBundle, REF]));
-    expect(source.calls[4]?.argv).toEqual(["base64", "-w", "0", srcBundle]);
-    expect(source.calls[4]?.options?.maxBufferBytes).toBe(BASE64_MAX_BUFFER_BYTES);
-    expect(source.calls[5]?.argv).toEqual(["rm", "-f", "--", srcBundle]);
+    expect(source.calls[1]?.argv).toEqual(privateMkdir(SRC_DIR));
+    expect(source.calls[2]?.argv).toEqual(hardenedGitArgv(SOURCE_REPO, ["bundle", "create", srcBundle, REF]));
+    expect(source.calls[3]?.argv).toEqual(["python3", "-c", PYTHON_STAT_SCRIPT, srcBundle]);
+    expect(source.calls[4]?.argv).toEqual(hardenedGitArgv(SOURCE_REPO, ["bundle", "list-heads", srcBundle, REF]));
+    expect(source.calls[5]?.argv).toEqual(["python3", "-c", PYTHON_BASE64_SCRIPT, srcBundle]);
+    expect(source.calls[5]?.options?.maxBufferBytes).toBe(BASE64_MAX_BUFFER_BYTES);
+    expect(source.calls[6]?.argv).toEqual(tree(SRC_DIR));
 
     expect(agy.calls[0]?.argv).toEqual(["test", "-e", CLONE]);
-    expect(agy.calls[1]?.argv).toEqual(["dd", `of=${agyB64}`, "status=none", "conv=fsync"]);
-    expect(agy.calls[1]?.options?.input).toBe(base64Of(1234).slice(0, -1));
-    expect(agy.calls[2]?.argv).toEqual(["python3", "-c", PYTHON_DECODE_SCRIPT, agyB64, agyBundle]);
-    expect(agy.calls[3]?.argv).toEqual(["mkdir", "-p", "--", "/work/agy"]);
-    expect(agy.calls[4]?.argv).toEqual(["mkdir", "--", CLONE]);
-    expect(agy.calls[5]?.argv).toEqual(hardenedGitArgv(AGY_TMP, ["init", "--quiet", CLONE]));
-    expect(agy.calls[6]?.argv).toEqual(hardenedGitArgv(CLONE, ["fetch", "--quiet", agyBundle, `${REF}:${REF}`]));
-    expect(agy.calls[7]?.argv).toEqual(hardenedGitArgv(CLONE, ["checkout", "--quiet", BRANCH]));
-    expect(agy.calls[8]?.argv).toEqual(
-      hardenedGitArgv(CLONE, ["rev-parse", "--verify", "--quiet", `${REF}^{commit}`]),
+    expect(agy.calls[1]?.argv).toEqual(privateMkdir(AGY_DIR));
+    expect(agy.calls[2]?.argv).toEqual(["python3", "-c", PYTHON_WRITE_CHUNK_SCRIPT, agyB64, "first"]);
+    expect(agy.calls[2]?.options?.input).toBe(base64Of(1234).slice(0, -1));
+    expect(agy.calls[3]?.argv).toEqual(["python3", "-c", PYTHON_DECODE_SCRIPT, agyB64, agyBundle]);
+    expect(agy.calls[4]?.argv).toEqual(["python3", "-c", PYTHON_MKDIR_SCRIPT, "/work/agy", "public", "parents"]);
+    expect(agy.calls[5]?.argv).toEqual(["python3", "-c", PYTHON_MKDIR_SCRIPT, CLONE, "public", "exclusive"]);
+    expect(agy.calls[6]?.argv).toEqual(["python3", "-c", PYTHON_MKDIR_SCRIPT, `${AGY_DIR}/clone`, "public", "exclusive"]);
+    expect(agy.calls[7]?.argv).toEqual(hardenedGitArgv(AGY_DIR, ["init", "--quiet", `${AGY_DIR}/clone`]));
+    expect(agy.calls[8]?.argv).toEqual(hardenedGitArgv(`${AGY_DIR}/clone`, ["fetch", "--quiet", agyBundle, `${REF}:${REF}`]));
+    expect(agy.calls[9]?.argv).toEqual(hardenedGitArgv(`${AGY_DIR}/clone`, ["checkout", "--quiet", BRANCH]));
+    expect(agy.calls[10]?.argv).toEqual(
+      hardenedGitArgv(`${AGY_DIR}/clone`, ["rev-parse", "--verify", "--quiet", `${REF}^{commit}`]),
     );
-    expect(agy.argvOf("rm")).toEqual([
-      ["rm", "-f", "--", agyBundle],
-      ["rm", "-f", "--", agyB64],
-    ]);
+    expect(agy.calls[11]?.argv).toEqual(["python3", "-c", PYTHON_RENAME_SCRIPT, `${AGY_DIR}/clone`, CLONE]);
+    expect(agy.argvOf("rm")).toEqual([tree(AGY_DIR)]);
     for (const call of [...source.calls, ...agy.calls]) {
       expect(call.options?.timeoutMs).toBe(HANDOFF_TIMEOUT_MS);
       expect(call.options).not.toHaveProperty("env");
       expect(call.options).not.toHaveProperty("cwd");
     }
     expect(BASE64_MAX_BUFFER_BYTES).toBeGreaterThan(50.7 * 1024 * 1024);
-    expect(source.calls[2]?.options?.maxBufferBytes).toBe(SMALL_MAX_BUFFER_BYTES);
+    expect(source.calls[3]?.options?.maxBufferBytes).toBe(SMALL_MAX_BUFFER_BYTES);
   });
 
   test("seed writes a large base64 text in fixed chunks", async () => {
@@ -216,17 +244,13 @@ describe("AgyBranchHandoffAdapter", () => {
     const result = await makeAdapter({ source, agy }).seedContainerClone(request);
 
     expect(result.status).toBe("seeded");
-    const writes = agy.calls.filter((call) => call.argv[0] === "dd");
+    const writes = agy.calls.filter((call) => commandKey(call.argv) === "write-chunk");
     const text = base64Of(bytes).slice(0, -1);
     expect(writes.length).toBe(Math.ceil(text.length / BASE64_CHUNK_CHARS));
     expect(writes.length).toBeGreaterThan(1);
     expect(writes.map((call) => call.options?.input).join("")).toBe(text);
-    expect(writes[0]?.argv).toContain("conv=fsync");
-    expect(writes[0]?.argv).not.toContain("oflag=append");
-    for (const call of writes.slice(1)) {
-      expect(call.argv).toContain("oflag=append");
-      expect(call.argv).toContain("conv=notrunc,fsync");
-    }
+    expect(writes[0]?.argv.slice(3)).toEqual([`${AGY_DIR}/handoff.b64`, "first"]);
+    for (const call of writes.slice(1)) expect(call.argv[4]).toBe("append");
     for (const call of writes) expect(call.options?.input?.length).toBeLessThanOrEqual(BASE64_CHUNK_CHARS);
   });
 
@@ -303,7 +327,7 @@ describe("AgyBranchHandoffAdapter", () => {
       expect(result).toEqual({ status: "refused", reason });
       expect(source.keys()).not.toContain("base64");
       expect(agy.keys()).toEqual(["test"]);
-      expect(source.argvOf("rm")).toEqual([["rm", "-f", "--", `${SOURCE_TMP}/fleet-agy-handoff-${ID}.bundle`]]);
+      expect(source.argvOf("rm")).toEqual([tree(SRC_DIR)]);
     }
 
     const atLimit = seedHosts({ bundleBytes: 1000 });
@@ -348,13 +372,13 @@ describe("AgyBranchHandoffAdapter", () => {
 
       const afterBundle = seedHosts({ source: { stat: failure } });
       expect(await makeAdapter(afterBundle).seedContainerClone(request)).toEqual({ status: "unknown", reason });
-      expect(afterBundle.source.keys()).toEqual(["rev-parse", "bundle create", "stat", "rm"]);
-      expect(afterBundle.source.argvOf("rm")).toEqual([["rm", "-f", "--", `${SOURCE_TMP}/fleet-agy-handoff-${ID}.bundle`]]);
+      expect(afterBundle.source.keys()).toEqual(["rev-parse", "mkdir", "bundle create", "stat", "rm"]);
+      expect(afterBundle.source.argvOf("rm")).toEqual([tree(SRC_DIR)]);
 
       const initFails = seedHosts({ agy: { init: failure } });
       expect(await makeAdapter(initFails).seedContainerClone(request)).toEqual({ status: "unknown", reason });
-      expect(initFails.agy.keys()).toEqual(["test", "dd", "python3", "mkdir", "mkdir", "init", "rm", "rm", "rm"]);
-      expect(initFails.agy.argvOf("rm")).toContainEqual(["rm", "-rf", "--", CLONE]);
+      expect(initFails.agy.keys()).toEqual(["test", "mkdir", "write-chunk", "python3", "mkdir", "mkdir", "mkdir", "init", "rm", "rm"]);
+      expect(initFails.agy.argvOf("rm")).toContainEqual(tree(CLONE));
       expect(initFails.agy.keys()).not.toContain("fetch");
     }
 
@@ -400,16 +424,77 @@ describe("AgyBranchHandoffAdapter", () => {
 
   test("seed never removes a clone path that another process created after the absence check", async () => {
     const { source, agy } = seedHosts({
-      agy: { mkdir: (argv) => (argv.includes("-p") ? {} : { exitCode: 1 }) },
+      agy: { mkdir: (argv) => (argv[3] === CLONE ? { exitCode: 1 } : {}) },
     });
     expect(await makeAdapter({ source, agy }).seedContainerClone(request)).toEqual({
       status: "refused",
       reason: "destination-differs",
     });
     expect(agy.keys()).not.toContain("init");
-    expect(agy.argvOf("rm")).not.toContainEqual(["rm", "-rf", "--", CLONE]);
-    expect(agy.argvOf("rm").some((argv) => argv.includes("-rf"))).toBe(false);
+    expect(agy.argvOf("rm")).not.toContainEqual(tree(CLONE));
+    expect(agy.argvOf("rm").some((argv) => argv[4] === CLONE)).toBe(false);
   });
+
+  test("a private directory that already exists is refused and never removed", async () => {
+    const { source, agy } = seedHosts({
+      agy: { mkdir: (argv) => (argv[4] === "private" ? { exitCode: 1 } : {}) },
+    });
+    expect(await makeAdapter({ source, agy }).seedContainerClone(request)).toEqual({
+      status: "refused",
+      reason: "bundle-rejected",
+    });
+    expect(agy.argvOf("rm")).toEqual([]);
+    expect(agy.keys()).not.toContain("init");
+
+    const root = mkdtempSync(path.join(tmpdir(), "agy-private-"));
+    try {
+      const planted = path.join(root, "planted.d");
+      mkdirSync(planted);
+      writeFileSync(path.join(planted, "keep.txt"), "k");
+      const code = await new Promise<number>((resolve) => {
+        const child = spawn("python3", ["-c", PYTHON_MKDIR_SCRIPT, planted, "private", "exclusive"]);
+        child.on("close", (status) => resolve(status ?? -1));
+      });
+      expect(code).not.toBe(0);
+      expect(readdirSync(planted)).toEqual(["keep.txt"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("the clone is built inside the private directory and a swapped parent is refused by the rename", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "agy-rename-"));
+    try {
+      const run = (...args: string[]) =>
+        new Promise<number>((resolve) => {
+          const child = spawn("python3", ["-c", PYTHON_RENAME_SCRIPT, ...args]);
+          child.on("close", (status) => resolve(status ?? -1));
+        });
+      const work = path.join(root, "work");
+      mkdirSync(work);
+      mkdirSync(path.join(work, "clone"));
+      writeFileSync(path.join(work, "clone", "f"), "x");
+      const dest = path.join(root, "dest");
+      mkdirSync(dest);
+      // A link as the destination's parent, or as the source's parent, is never followed.
+      const other = path.join(root, "other");
+      mkdirSync(other);
+      mkdirSync(path.join(other, "dest"));
+      const linked = path.join(root, "linked");
+      symlinkSync(other, linked);
+      expect(await run(path.join(work, "clone"), path.join(linked, "dest"))).not.toBe(0);
+      expect(await run(path.join(linked, "clone"), dest)).not.toBe(0);
+      expect(readdirSync(path.join(other, "dest"))).toEqual([]);
+      // A non-empty destination is refused; an empty one the caller created takes the clone.
+      writeFileSync(path.join(dest, "squatter"), "s");
+      expect(await run(path.join(work, "clone"), dest)).not.toBe(0);
+      rmSync(path.join(dest, "squatter"));
+      expect(await run(path.join(work, "clone"), dest)).toBe(0);
+      expect(readFileSync(path.join(dest, "f"), "utf8")).toBe("x");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   test("an invalid temp id is refused before any realpath command", async () => {
     const seed = seedHosts();
@@ -424,9 +509,9 @@ describe("AgyBranchHandoffAdapter", () => {
   });
 
   test("seed and fetch create every bundle path exclusively and never remove one that already exists", async () => {
-    const srcBundle = `${SOURCE_TMP}/fleet-agy-handoff-${ID}.bundle`;
-    const agyB64 = `${AGY_TMP}/fleet-agy-handoff-${ID}.b64`;
-    const agyBundle = `${AGY_TMP}/fleet-agy-handoff-${ID}.bundle`;
+    const srcBundle = `${SRC_DIR}/handoff.bundle`;
+    const agyB64 = `${AGY_DIR}/handoff.b64`;
+    const agyBundle = `${AGY_DIR}/handoff.bundle`;
     const ok = seedHosts();
     expect((await makeAdapter(ok).seedContainerClone(request)).status).toBe("seeded");
     expect(ok.source.exclusiveCalls).toEqual([["python3", "-c", PYTHON_CREATE_EXCLUSIVE_SCRIPT, srcBundle]]);
@@ -440,15 +525,15 @@ describe("AgyBranchHandoffAdapter", () => {
       status: "refused",
       reason: "bundle-rejected",
     });
-    expect(existsOnSource.source.keys()).toEqual(["rev-parse"]);
-    expect(existsOnSource.source.argvOf("rm")).toEqual([]);
+    expect(existsOnSource.source.keys()).toEqual(["rev-parse", "mkdir", "rm"]);
+    expect(existsOnSource.source.argvOf("rm")).toEqual([tree(SRC_DIR)]);
 
     const existsOnAgy = seedHosts({
       agy: { "create-exclusive": (argv) => (argv[3] === agyBundle ? { exitCode: 1 } : {}) },
     });
     expect((await makeAdapter(existsOnAgy).seedContainerClone(request)).status).toBe("refused");
-    expect(existsOnAgy.agy.argvOf("rm")).toEqual([["rm", "-f", "--", agyB64]]);
-    expect(existsOnAgy.agy.keys()).not.toContain("dd");
+    expect(existsOnAgy.agy.argvOf("rm")).toEqual([tree(AGY_DIR)]);
+    expect(existsOnAgy.agy.keys()).not.toContain("write-chunk");
   });
 
   test("seed removes the clone it initialised when fetch, checkout or the final head fails", async () => {
@@ -461,11 +546,11 @@ describe("AgyBranchHandoffAdapter", () => {
       const { source, agy } = seedHosts({ agy: agyReplies });
       const result = await makeAdapter({ source, agy }).seedContainerClone(request);
       expect(result.status).toBe(status);
-      expect(agy.argvOf("rm")).toContainEqual(["rm", "-rf", "--", CLONE]);
+      expect(agy.argvOf("rm")).toContainEqual(tree(CLONE));
     }
 
     const stuck = seedHosts({
-      agy: { fetch: { exitCode: 128 }, rm: (argv) => (argv.includes("-rf") ? { exitCode: 1 } : {}) },
+      agy: { fetch: { exitCode: 128 }, rm: (argv) => (argv[3] === CLONE ? { exitCode: 1 } : {}) },
     });
     expect(await makeAdapter(stuck).seedContainerClone(request)).toEqual({ status: "unknown", reason: "transport" });
   });
@@ -479,7 +564,7 @@ describe("AgyBranchHandoffAdapter", () => {
     for (const failure of removalFailures) {
       const seeded = seedHosts({ agy: { rm: failure } });
       expect(await makeAdapter(seeded).seedContainerClone(request)).toEqual({ status: "unknown", reason: "transport" });
-      expect(seeded.agy.argvOf("rm")).toHaveLength(2);
+      expect(seeded.agy.argvOf("rm")).toHaveLength(1);
 
       const sourceSide = seedHosts({ source: { rm: failure } });
       expect(await makeAdapter(sourceSide).seedContainerClone(request)).toEqual({ status: "unknown", reason: "transport" });
@@ -489,7 +574,7 @@ describe("AgyBranchHandoffAdapter", () => {
 
       const relaySide = fetchHosts({ relay: { rm: failure } });
       expect(await makeAdapter(relaySide).fetchCommitBack(request)).toEqual({ status: "unknown", reason: "transport" });
-      expect(relaySide.relay.argvOf("rm")).toHaveLength(2);
+      expect(relaySide.relay.argvOf("rm")).toHaveLength(1);
     }
     const throwingRm = seedHosts({
       source: {
@@ -533,7 +618,7 @@ describe("AgyBranchHandoffAdapter", () => {
     expect(relay.calls).toEqual([]);
   });
 
-  test("fetch refuses a non-descendant, a dirty checked-out worktree, and a moved source branch", async () => {
+  test("fetch refuses a non-descendant and a moved source branch", async () => {
     const missing = fetchHosts({ agy: { "rev-parse": { exitCode: 1 } } });
     expect(await makeAdapter(missing).fetchCommitBack(request)).toEqual({ status: "refused", reason: "missing-branch" });
 
@@ -688,21 +773,18 @@ describe("AgyBranchHandoffAdapter", () => {
     expect(relay.keys()).not.toContain("symbolic-ref");
     expect(relay.keys()).not.toContain("restore");
 
-    const agyBundle = `${AGY_TMP}/fleet-agy-handoff-${ID}.bundle`;
-    const relayBundle = `${RELAY_TMP}/fleet-agy-handoff-${ID}.bundle`;
-    const relayB64 = `${RELAY_TMP}/fleet-agy-handoff-${ID}.b64`;
+    const agyBundle = `${AGY_DIR}/handoff.bundle`;
+    const relayBundle = `${RELAY_DIR}/handoff.bundle`;
+    const relayB64 = `${RELAY_DIR}/handoff.b64`;
     expect(agy.argvOf("bundle create")).toEqual([
       hardenedGitArgv(CLONE, ["bundle", "create", agyBundle, `${PARENT}..${REF}`]),
     ]);
     expect(agy.argvOf("bundle list-heads")).toEqual([hardenedGitArgv(CLONE, ["bundle", "list-heads", agyBundle, REF])]);
     expect(relay.argvOf("bundle unbundle")).toEqual([hardenedGitArgv(RELAY, ["bundle", "unbundle", relayBundle])]);
-    expect(relay.argvOf("dd")).toEqual([["dd", `of=${relayB64}`, "status=none", "conv=fsync"]]);
+    expect(relay.argvOf("write-chunk")).toEqual([["python3", "-c", PYTHON_WRITE_CHUNK_SCRIPT, relayB64, "first"]]);
     expect(relay.argvOf("python3")).toEqual([["python3", "-c", PYTHON_DECODE_SCRIPT, relayB64, relayBundle]]);
-    expect(agy.argvOf("rm")).toEqual([["rm", "-f", "--", agyBundle]]);
-    expect(relay.argvOf("rm")).toEqual([
-      ["rm", "-f", "--", relayBundle],
-      ["rm", "-f", "--", relayB64],
-    ]);
+    expect(agy.argvOf("rm")).toEqual([tree(AGY_DIR)]);
+    expect(relay.argvOf("rm")).toEqual([tree(RELAY_DIR)]);
     for (const call of [...agy.calls, ...relay.calls]) {
       expect(call.argv).not.toContain("--force");
       expect(call.argv.some((element) => element.startsWith("+"))).toBe(false);
@@ -726,11 +808,11 @@ describe("AgyBranchHandoffAdapter", () => {
 
       const afterBundle = fetchHosts({ agy: { stat: failure } });
       expect(await makeAdapter(afterBundle).fetchCommitBack(request)).toEqual({ status: "unknown", reason });
-      expect(afterBundle.agy.argvOf("rm")).toEqual([["rm", "-f", "--", `${AGY_TMP}/fleet-agy-handoff-${ID}.bundle`]]);
+      expect(afterBundle.agy.argvOf("rm")).toEqual([tree(AGY_DIR)]);
 
       const unbundle = fetchHosts({ relay: { "bundle unbundle": failure } });
       expect(await makeAdapter(unbundle).fetchCommitBack(request)).toEqual({ status: "unknown", reason });
-      expect(unbundle.relay.argvOf("rm")).toHaveLength(2);
+      expect(unbundle.relay.argvOf("rm")).toHaveLength(1);
       expect(unbundle.relay.keys()).not.toContain("update-ref");
     }
   });
@@ -760,10 +842,10 @@ describe("AgyBranchHandoffAdapter", () => {
         expect(argv.slice(HARDENED_PREFIX_LENGTH)).not.toContain("-c");
         continue;
       }
-      expect(["test", "dd", "python3", "stat", "base64", "rm", "mkdir"]).toContain(argv[0]);
+      expect(["test", "write-chunk", "python3", "stat", "base64", "rm", "mkdir"]).toContain(argv[0]);
       for (const element of argv) {
         if (argv[0] === "python3" && element === argv[2]) {
-          expect(element).toBe(PYTHON_DECODE_SCRIPT);
+          expect(ALL_SCRIPTS).toContain(element);
           continue;
         }
         expect(element).not.toMatch(/[|;`$><]/);
@@ -780,6 +862,74 @@ describe("AgyBranchHandoffAdapter", () => {
     }
     expect(() => new AgyBranchHandoffAdapter({ ...deps, seedMaxBundleBytes: 40 * 1024 * 1024 })).not.toThrow();
   });
+
+  test("the write scripts never follow a link swapped in after the path was checked", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "agy-nofollow-"));
+    try {
+      const real = path.join(root, "real");
+      const victim = path.join(root, "victim.txt");
+      mkdirSync(real);
+      writeFileSync(victim, "keep\n");
+      const target = path.join(real, "out.b64");
+      const run = async (script: string, ...args: string[]) => {
+        try {
+          await promisify(execFile)("python3", ["-c", script, ...args], { encoding: "utf8" });
+          return 0;
+        } catch (error) {
+          return (error as { code?: number }).code ?? 1;
+        }
+      };
+      // A link as the last component: neither create, write nor decode may follow it.
+      symlinkSync(victim, target);
+      expect(await run(PYTHON_CREATE_EXCLUSIVE_SCRIPT, target)).not.toBe(0);
+      expect(await run(PYTHON_WRITE_CHUNK_SCRIPT, target, "first")).not.toBe(0);
+      expect(await run(PYTHON_DECODE_SCRIPT, target, path.join(real, "bundle"))).not.toBe(0);
+      expect(readFileSync(victim, "utf8")).toBe("keep\n");
+      // A link as a parent directory: the walk refuses it as well.
+      const linked = path.join(root, "linked");
+      symlinkSync(real, linked);
+      expect(await run(PYTHON_CREATE_EXCLUSIVE_SCRIPT, path.join(linked, "new.b64"))).not.toBe(0);
+      expect(readdirSync(real)).toEqual(["out.b64"]);
+      const linkedBefore = readdirSync(real).length;
+      expect(linkedBefore).toBe(1);
+      // A link at decode's destination, and parent-directory links for write and decode.
+      const src = path.join(real, "src.b64");
+      writeFileSync(src, Buffer.from("hi").toString("base64"));
+      const dest = path.join(real, "dest.bundle");
+      symlinkSync(victim, dest);
+      expect(await run(PYTHON_DECODE_SCRIPT, src, dest)).not.toBe(0);
+      expect(readFileSync(victim, "utf8")).toBe("keep\n");
+      expect(await run(PYTHON_WRITE_CHUNK_SCRIPT, path.join(linked, "src.b64"), "first")).not.toBe(0);
+      expect(await run(PYTHON_DECODE_SCRIPT, path.join(linked, "src.b64"), path.join(real, "x.bundle"))).not.toBe(0);
+      expect(await run(PYTHON_DECODE_SCRIPT, src, path.join(linked, "x.bundle"))).not.toBe(0);
+      expect(await run(PYTHON_STAT_SCRIPT, target)).not.toBe(0);
+      expect(await run(PYTHON_BASE64_SCRIPT, path.join(linked, "src.b64"))).not.toBe(0);
+      // The bundle-path swap: a private directory replaced by a link is never entered, made over or removed through.
+      const privateDirectory = path.join(real, "priv.d");
+      expect(await run(PYTHON_MKDIR_SCRIPT, privateDirectory, "private", "exclusive")).toBe(0);
+      expect(await run(PYTHON_MKDIR_SCRIPT, privateDirectory, "private", "exclusive")).not.toBe(0);
+      rmSync(privateDirectory, { recursive: true });
+      const elsewhere = path.join(root, "elsewhere");
+      mkdirSync(elsewhere);
+      writeFileSync(path.join(elsewhere, "keep.txt"), "k");
+      symlinkSync(elsewhere, privateDirectory);
+      expect(await run(PYTHON_MKDIR_SCRIPT, privateDirectory, "private", "exclusive")).not.toBe(0);
+      expect(await run(PYTHON_CREATE_EXCLUSIVE_SCRIPT, path.join(privateDirectory, "handoff.bundle"))).not.toBe(0);
+      expect(await run(PYTHON_MKDIR_SCRIPT, path.join(linked, "sub"), "public", "exclusive")).not.toBe(0);
+      expect(await run(PYTHON_RMTREE_SCRIPT, path.join(linked, "priv.d"))).not.toBe(0);
+      expect(await run(PYTHON_RMTREE_SCRIPT, privateDirectory)).toBe(0);
+      expect(readdirSync(elsewhere)).toEqual(["keep.txt"]);
+      rmSync(privateDirectory, { force: true });
+      rmSync(dest);
+      rmSync(src);
+      // The same scripts work on a plain path.
+      const plain = path.join(real, "plain.b64");
+      expect(await run(PYTHON_CREATE_EXCLUSIVE_SCRIPT, plain)).toBe(0);
+      expect(readFileSync(plain, "utf8")).toBe("");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+   }, 60_000);
 
   test("a real git round trip seeds a clone and moves the relay ref only for owned commits", async () => {
     const execFileAsync = (file: string, args: readonly string[]) =>
@@ -851,7 +1001,16 @@ describe("AgyBranchHandoffAdapter", () => {
       expect(readdirSync(srcTmp)).toEqual([]);
       expect(readdirSync(agyTmp)).toEqual([]);
 
+      // A dirty checked-out worktree: uncommitted edits and untracked files are not part of the
+      // branch, so fetch sees nothing to move and the relay ref stays put.
       const clone = real.agyClonePath;
+      writeFileSync(path.join(clone, "a.txt"), "dirty\n");
+      writeFileSync(path.join(clone, "untracked.txt"), "u\n");
+      expect(await adapter.fetchCommitBack(real)).toEqual({ status: "nothing-to-fetch" });
+      expect(await git(relay, "rev-parse", REF)).toBe(parent);
+      await git(clone, "checkout", "-q", "--", "a.txt");
+      rmSync(path.join(clone, "untracked.txt"));
+
       mkdirSync(path.join(clone, "docs"));
       writeFileSync(path.join(clone, "docs", "x.md"), "x\n");
       await git(clone, "add", "docs/x.md");
