@@ -6,7 +6,7 @@
  * inspection cannot change anything.
  */
 
-import { latestParkedConductId, parkLabelOf } from '../../domain/park-label.js';
+import { escalationRefusalOf, latestParkedConductId, parkLabelOf } from '../../domain/park-label.js';
 import type {
   CrashedStartView,
   InspectLaneRunsPort,
@@ -44,7 +44,7 @@ import { laneRunSeatEscalated } from '../../domain/lane-run-step-facts.js';
 import { parseLaneRunKey } from '../../domain/lane-run-keys.js';
 import { resolveLaneRunBaseBranch } from '../../domain/base-branch.js';
 import { isLeaseLapsed } from '../../domain/lane-run-lease.js';
-import { SEAT_ESCALATION_MODE } from '../../domain/park-escalation.js';
+import { SEAT_ESCALATION_ELIGIBLE_REASONS, SEAT_ESCALATION_MODE } from '../../domain/park-escalation.js';
 import { aggregateStageTimings, runStageTimings } from '../../domain/stage-timings.js';
 import type { RunStageTimings } from '../../domain/stage-timings.js';
 
@@ -272,6 +272,9 @@ function parkRefusalDetailOf(record: LaneRunRecord, entries: readonly LaneRunJou
   const parked = record.parked;
   if (parked !== null && parked.reason === 'ambiguous' && parked.qualifier === 'gate') {
     return ambiguousGateParkDetail(record.runId, entries);
+  }
+  if (parked !== null && (SEAT_ESCALATION_ELIGIBLE_REASONS as readonly string[]).includes(parked.reason)) {
+    return escalationRefusalOf(entries, record.runId);
   }
   if (parked === null || parked.reason !== 'step-refused' || parked.qualifier === null) {
     return null;

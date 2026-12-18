@@ -208,6 +208,35 @@ export function autoParkLabel(input: {
   return input.citationCleared && REVIEW_CAUSED_PARK_REASONS.includes(input.reason) ? 'false-positive' : null;
 }
 
+/**
+ * The reason the run's seat escalation was refused for its current park, or null. It is the detail of
+ * the latest `escalation-refused` result on a park-label key after the latest `parked` conduct entry,
+ * when that detail is a bounded lowercase token. Pure: no I/O, never throws.
+ */
+export function escalationRefusalOf(entries: readonly LaneRunJournalEntryRecord[], runId: string): string | null {
+  let parkedAt = -1;
+  for (const [index, entry] of entries.entries()) {
+    if (entry.runId === runId && entry.kind === 'conduct' && entry.state === 'parked') {
+      parkedAt = index;
+    }
+  }
+  let refusal: string | null = null;
+  for (const [index, entry] of entries.entries()) {
+    if (
+      index > parkedAt &&
+      entry.runId === runId &&
+      entry.kind === 'result' &&
+      entry.reasonCode === 'escalation-refused' &&
+      parseLaneRunKey(entry.key)?.kind === 'park-label' &&
+      typeof entry.detail === 'string' &&
+      /^[a-z][a-z0-9-]{0,63}$/u.test(entry.detail)
+    ) {
+      refusal = entry.detail;
+    }
+  }
+  return refusal;
+}
+
 /** The entry id of the run's latest conduct entry when it is a `parked` one, else null: the park's identity. */
 export function latestParkedConductId(entries: readonly LaneRunJournalEntryRecord[], runId: string): string | null {
   for (let index = entries.length - 1; index >= 0; index -= 1) {
