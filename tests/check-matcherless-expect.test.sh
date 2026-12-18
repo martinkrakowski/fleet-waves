@@ -106,6 +106,14 @@ git -C "$R" add -A >/dev/null
 node "$SCRIPT" --root "$R" --base "$base_g" >"$T/out" 2>"$T/err"
 [ $? -eq 0 ] && ok 'a renamed unchanged test file is clean' || bad 'a renamed unchanged test file is clean'
 
+# h. a bare expect wrapped in a type assertion, non-null or satisfies is still matcherless.
+R=$T/h
+new_repo "$R"
+base_h=$(git -C "$R" rev-parse HEAD)
+printf "it('x', async () => {\n  expect(1) as unknown;\n  await (expect(2) as unknown);\n  expect(3)!;\n  expect(4) satisfies unknown;\n  expect(5).toBe(5);\n});\n" >"$R/src/h.test.ts"
+node "$SCRIPT" --root "$R" --base "$base_h" >"$T/out" 2>"$T/err"
+[ $? -eq 1 ] && [ "$(grep -c 'without a matcher' "$T/out")" = 4 ] && ok 'expect(x) as unknown, non-null and satisfies are flagged' || bad "type-asserted expect flagged ($(cat "$T/out"))"
+
 # f. usage errors exit 2; -h exits 0.
 node "$SCRIPT" --root "$R" >/dev/null 2>&1
 [ $? -eq 2 ] && ok 'a missing --base exits 2' || bad 'a missing --base exits 2'

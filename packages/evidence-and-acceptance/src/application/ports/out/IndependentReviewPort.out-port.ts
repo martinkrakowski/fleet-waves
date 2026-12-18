@@ -69,6 +69,9 @@ export type RunIndependentReviewResult =
       readonly completedAtIso: string;
       /** Fixed cause code when `result === 'unknown'`; absent otherwise. */
       readonly unknownReason?: ReviewUnknownReason;
+      /** CB35: length and sha256 of an unreadable answer; metadata only, never text. */
+      readonly unreadableLength?: number;
+      readonly unreadableSha256?: string;
       /** Which transport produced the review; absent when the transport did not say (for example a cli seat). */
       readonly transport?: ReviewTransport;
       /** Set with `fallbackCode` only on an opencode review reached after an api failure. */

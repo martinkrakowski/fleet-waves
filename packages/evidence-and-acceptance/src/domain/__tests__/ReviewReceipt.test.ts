@@ -332,3 +332,30 @@ describe('ReviewReceipt transport and fallback fields', () => {
     });
   });
 });
+
+describe('ReviewReceipt unreadable-answer metadata (CB35)', () => {
+  const sha = 'a'.repeat(64);
+  const unknown = (extra: Record<string, unknown>): ReviewReceiptRecord =>
+    withRaw({ result: 'unknown', findings: [], unknownReason: 'unparseable-verdict-no-json', ...extra });
+
+  it('accepts a length and a 64-hex digest on an unknown receipt', () => {
+    const created = ReviewReceipt.create(unknown({ unreadableLength: 120, unreadableSha256: sha }));
+    expect(created.success).toBe(true);
+  });
+
+  it.each([
+    ['a free-text excerpt', { unreadableExcerpt: 'Bearer abc BRIEF ECHO' }],
+    ['a legacy terminalError', { terminalError: 'text' }],
+    ['a non-hex digest', { unreadableSha256: 'not-hex' }],
+    ['a short digest', { unreadableSha256: 'abc123' }],
+    ['a negative length', { unreadableLength: -1 }],
+    ['a fractional length', { unreadableLength: 1.5 }],
+    ['a string length', { unreadableLength: '12' }],
+  ])('refuses %s', (_name, extra) => {
+    expect(ReviewReceipt.create(unknown(extra)).success).toBe(false);
+  });
+
+  it('refuses the digest on a pass or fail receipt', () => {
+    expect(ReviewReceipt.create(withRaw({ unreadableSha256: sha })).success).toBe(false);
+  });
+});
