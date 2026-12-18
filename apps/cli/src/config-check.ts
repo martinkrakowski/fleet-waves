@@ -12,7 +12,7 @@ import type { CliIo } from './index.js';
 
 export const CONFIG_CHECK_HELP = `Usage: fleet-v2 config check <file>
   config check <file>   validate one candidate installation file through the conductor's own load path; read-only: prints the verdict and the loader's own error lines, never the file contents
-Drain: the supported drain is the existing runner 'projects' restriction: hosts.<name>.runner.projects is accepted only on an opencode runner, as a non-empty array of at most 64 project ids, each lowercase letters, digits or hyphen, without duplicates; it is refused on an agy runner.
+Drain: the supported drain is the existing runner 'projects' restriction: hosts.<name>.runner.projects is accepted only on an opencode runner, as a non-empty array of at most 64 project ids; each id starts with a lowercase letter or digit, contains only lowercase letters, digits or hyphens, is at most 31 characters long, and appears only once; it is refused on an agy runner.
 Exit codes: 0 valid (warnings printed), 1 invalid, unreadable or untrusted file, 2 usage error.`;
 
 export interface ConfigCheckCliOptions {
@@ -22,15 +22,11 @@ export interface ConfigCheckCliOptions {
   readonly loadInstallation?: typeof loadInstallation;
 }
 
-const HELP_TOKENS: readonly string[] = ['help', '--help', '-h'];
-
 /** True when argv asks for help; never throws. */
 export function configCheckHelpRequested(argv: readonly string[]): boolean {
   try {
-    if (!Array.isArray(argv) || argv.length === 0) return false;
-    const first: unknown = argv[0];
-    if (typeof first !== 'string') return false;
-    if (HELP_TOKENS.includes(first)) return true;
+    const first = argv[0];
+    if (first === 'help' || first === '--help' || first === '-h') return true;
     return first === 'check' && argv.length === 2 && (argv[1] === '--help' || argv[1] === '-h');
   } catch {
     return false;
