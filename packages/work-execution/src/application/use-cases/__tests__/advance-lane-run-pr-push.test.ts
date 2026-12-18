@@ -1029,60 +1029,6 @@ describe('AdvanceLaneRunUseCase push act (K6-6)', () => {
     expect(entries.filter((entry) => entry.kind === 'intent' && entry.key === pushKey())).toHaveLength(1);
   });
 
-  it('CB49: a push intent abandoned by an operator resume while the PR shows another head pushes once more under a retry key', async () => {
-    const harness = await pushingHarness();
-    harness.setForgeReadAnswer({
-      outcome: 'found',
-      pullRequest: {
-        number: 7,
-        state: 'open',
-        mergeState: 'clean',
-        headSha: MOVED_COMMIT,
-        headRef: 'wt-example-1',
-        isCrossRepository: false,
-        headRepositoryOwner: 'example-owner',
-        baseRef: 'main',
-        mergedAtIso: null,
-        closedAtIso: null,
-        mergeCommitSha: null,
-      },
-    });
-    await appendIntent(harness, pushKey(), null, NOW);
-    await appendResult(harness, pushKey(), 'overtaken', 'intent-abandoned-by-operator', NOW);
-    const retryKey = stepKey({ round: 0, step: 'push', seatIndex: 0, attemptOrdinal: null, head12: HEAD12, retry: 1 });
-    expect(parseLaneRunKey(retryKey)).not.toBeNull();
-    const result = await advance(harness);
-    expect(result).toMatchObject({ outcome: 'acted', step: 'push', key: retryKey });
-    expect(harness.forgeRequests).toHaveLength(1);
-    const entries = await harness.runJournal.listForRun(RUN_ID);
-    expect(entries.filter((entry) => entry.kind === 'intent' && entry.key === pushKey())).toHaveLength(1);
-    expect(entries.filter((entry) => entry.kind === 'intent' && entry.key === retryKey)).toHaveLength(1);
-  });
-
-  it('CB49: a push key closed by anything but an operator abandonment gets no retry key', async () => {
-    const harness = await pushingHarness();
-    harness.setForgeReadAnswer({
-      outcome: 'found',
-      pullRequest: {
-        number: 7,
-        state: 'open',
-        mergeState: 'clean',
-        headSha: MOVED_COMMIT,
-        headRef: 'wt-example-1',
-        isCrossRepository: false,
-        headRepositoryOwner: 'example-owner',
-        baseRef: 'main',
-        mergedAtIso: null,
-        closedAtIso: null,
-        mergeCommitSha: null,
-      },
-    });
-    await appendIntent(harness, pushKey(), null, NOW);
-    await appendResult(harness, pushKey(), 'refused', 'forge-refused', NOW);
-    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'push' });
-    expect(harness.forgeRequests).toEqual([]);
-  });
-
   it('test 13b: a push key whose latest result is uncertain parks ambiguous with no new intent, grant or forge call', async () => {
     const harness = await pushingHarness();
     await appendIntent(harness, pushKey(), null, NOW);
@@ -1833,5 +1779,118 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     expect(body).toContain(CHALLENGE_THIS);
     expect(body).not.toContain('app/[id]/page.tsx');
     expect(body).not.toContain('- [minor]');
+  });
+});
+
+describe('CB49: one operator-gated retry of a push', () => {
+  const RETRY1 = (): string => stepKey({ round: 0, step: 'push', seatIndex: 0, attemptOrdinal: null, head12: HEAD12, retry: 1 });
+  const entryIds = ['01JB0000000000000000000091', '01JB0000000000000000000092'];
+
+  function movedHeadPr(): ReadPullRequestResult {
+    const found = openPullRequestAtHead(7);
+    if (found.outcome !== 'found') {
+      throw new Error('fixture');
+    }
+    return { outcome: 'found', pullRequest: { ...found.pullRequest, headSha: MOVED_COMMIT } };
+  }
+
+  async function parkedPushHarness(parkCount: number): Promise<Harness> {
+    const harness = await pushingHarness({ wireForgeRead: true }, runRecord({
+      parked: { reason: 'ambiguous', qualifier: 'push', parkedFrom: 'pushing', questionId: null },
+      parkCount,
+    }));
+    await conduct(harness, 'parked', NOW);
+    return harness;
+  }
+
+  function resumeUseCase(harness: Harness): ResumeLaneRunUseCase {
+    return new ResumeLaneRunUseCase({
+      runRepo: harness.runRepo,
+      runJournal: harness.runJournal,
+      newUlid: harness.deps.newUlid,
+      forgeRead: harness.deps.forgeRead,
+      attemptRepo: harness.attemptRepo,
+    });
+  }
+
+  async function operatorResume(harness: Harness, ordinal: number): Promise<void> {
+    const resume = resumeUseCase(harness);
+    const requested = await resume.requestResume({ runId: RUN_ID, via: 'cli', entryId: entryIds[ordinal - 1]!, nowIso: NOW });
+    expect(requested.outcome).toBe('resume-recorded');
+    const applied = await resume.applyPendingResume({ runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, nowIso: NOW });
+    expect(applied.outcome).toBe('resumed');
+  }
+
+  async function pushIntentCount(harness: Harness, key: string): Promise<number> {
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    return entries.filter((entry) => entry.kind === 'intent' && entry.key === key).length;
+  }
+
+  it('a push left uncertain (observed-not-done) is abandoned by the real resume and pushes once under /retry1', async () => {
+    const harness = await parkedPushHarness(1);
+    harness.setForgeReadAnswer(movedHeadPr());
+    await appendIntent(harness, pushKey(), null, NOW);
+    await appendResult(harness, pushKey(), 'uncertain', 'observed-not-done', NOW);
+    await operatorResume(harness, 1);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries.some((e) => e.kind === 'result' && e.key === pushKey() && e.outcome === 'overtaken' && e.reasonCode === 'intent-abandoned-by-operator')).toBe(true);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'push', key: RETRY1() });
+    expect(harness.forgeRequests).toHaveLength(1);
+    expect(await pushIntentCount(harness, pushKey())).toBe(1);
+    expect(await pushIntentCount(harness, RETRY1())).toBe(1);
+  });
+
+  it('an ambiguous-only push key is abandoned and retried the same way', async () => {
+    const harness = await parkedPushHarness(1);
+    harness.setForgeReadAnswer(movedHeadPr());
+    await appendIntent(harness, pushKey(), null, NOW);
+    await appendResult(harness, pushKey(), 'ambiguous', 'forge-ambiguous', NOW);
+    await operatorResume(harness, 1);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'push', key: RETRY1() });
+  });
+
+  it('a push whose reconcile proved it done is never abandoned, and nothing is pushed', async () => {
+    const harness = await parkedPushHarness(1);
+    harness.setForgeReadAnswer(openPullRequestAtHead(7));
+    await appendIntent(harness, pushKey(), null, NOW);
+    await appendResult(harness, pushKey(), 'ambiguous', 'forge-ambiguous', NOW);
+    await appendResult(harness, pushKey(), 'reconciled', 'observed-done', NOW);
+    await operatorResume(harness, 1);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries.some((e) => e.kind === 'result' && e.reasonCode === 'intent-abandoned-by-operator')).toBe(false);
+    await advance(harness);
+    expect(harness.forgeRequests).toEqual([]);
+    expect(await pushIntentCount(harness, RETRY1())).toBe(0);
+  });
+
+  it('an abandoned push whose PR is already at our head gets no retry and no push', async () => {
+    const harness = await parkedPushHarness(1);
+    harness.setForgeReadAnswer(openPullRequestAtHead(7));
+    await appendIntent(harness, pushKey(), null, NOW);
+    await appendResult(harness, pushKey(), 'uncertain', 'unobservable', NOW);
+    await operatorResume(harness, 1);
+    await advance(harness);
+    expect(harness.forgeRequests).toEqual([]);
+    expect(harness.grantRequests).toEqual([]);
+    expect(await pushIntentCount(harness, RETRY1())).toBe(0);
+  });
+
+  it('a second ambiguity after /retry1 parks and a later resume mints no /retry2', async () => {
+    const harness = await parkedPushHarness(1);
+    harness.setForgeReadAnswer(movedHeadPr());
+    await appendIntent(harness, pushKey(), null, NOW);
+    await appendResult(harness, pushKey(), 'uncertain', 'observed-not-done', NOW);
+    await operatorResume(harness, 1);
+    harness.setForgeAnswer({ outcome: 'refused', reason: FORGE_REASON, forgeAmbiguous: true });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'push', key: RETRY1() });
+    await advance(harness); // reconcile: PR still at the moved head
+    await advance(harness); // parks
+    expect((await harness.runRepo.get(RUN_ID))?.parked?.qualifier).toBe('push');
+    await operatorResume(harness, 2);
+    await advance(harness);
+    await advance(harness);
+    expect(harness.forgeRequests).toHaveLength(1);
+    const retry2 = stepKey({ round: 0, step: 'push', seatIndex: 0, attemptOrdinal: null, head12: HEAD12, retry: 2 });
+    expect(await pushIntentCount(harness, retry2)).toBe(0);
   });
 });
