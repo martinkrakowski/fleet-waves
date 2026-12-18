@@ -519,7 +519,8 @@ function receiptCandidateOf(
     run.result === 'unknown' && run.unknownReason !== undefined
       ? {
           unknownReason: run.unknownReason,
-          ...(run.unreadableExcerpt !== undefined ? { unreadableExcerpt: run.unreadableExcerpt } : {}),
+          ...(run.unreadableLength !== undefined ? { unreadableLength: run.unreadableLength } : {}),
+          ...(run.unreadableSha256 !== undefined ? { unreadableSha256: run.unreadableSha256 } : {}),
         }
       : {};
   // APIRV1a: the transport that produced the review, and the typed api

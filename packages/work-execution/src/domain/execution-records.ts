@@ -478,6 +478,43 @@ export interface AttemptSeatOverrideRecord {
  * `null`, never 0. When `source` is `'unavailable'`, every measurement field
  * is `null` and `reason` names why.
  */
+/** CB34: the closed set of session-ending error classes. */
+export const TERMINAL_ERROR_CLASSES = [
+  'provider-auth', 'rate-limit', 'context-length', 'output-length', 'content-filter', 'network', 'aborted', 'unknown',
+] as const;
+export type TerminalErrorClass = (typeof TERMINAL_ERROR_CLASSES)[number];
+
+/** CB34: the closed set of assistant finish reasons. */
+export const SESSION_FINISH_REASONS = ['stop', 'tool-calls', 'length', 'content-filter', 'error', 'other'] as const;
+export type SessionFinishReason = (typeof SESSION_FINISH_REASONS)[number];
+
+/**
+ * CB34: maps a provider error NAME and numeric status to the closed class. Only the name (an
+ * identifier such as `ProviderAuthError`) and the number are read, never a message.
+ */
+export function classifyTerminalError(name: unknown, status: unknown): TerminalErrorClass {
+  const n = typeof name === 'string' ? name.toLowerCase() : '';
+  const code = typeof status === 'number' && Number.isInteger(status) ? status : null;
+  if (n.includes('auth') || code === 401 || code === 403) return 'provider-auth';
+  if (n.includes('ratelimit') || n.includes('rate_limit') || n.includes('quota') || code === 429) return 'rate-limit';
+  if (n.includes('context') || n.includes('overflow') || code === 413) return 'context-length';
+  if (n.includes('outputlength') || n.includes('output_length')) return 'output-length';
+  if (n.includes('contentfilter') || n.includes('content_filter') || n.includes('safety')) return 'content-filter';
+  if (n.includes('abort')) return 'aborted';
+  if (n.includes('network') || n.includes('timeout') || n.includes('connect') || n.includes('fetch') || (code !== null && code >= 502 && code <= 504)) return 'network';
+  return 'unknown';
+}
+
+/** CB34: maps a finish reason string to the closed set. */
+export function classifyFinishReason(finish: unknown): SessionFinishReason | null {
+  if (typeof finish !== 'string' || finish === '') return null;
+  const f = finish.toLowerCase();
+  if (f === 'stop' || f === 'tool-calls' || f === 'length' || f === 'content-filter' || f === 'error') return f;
+  if (f === 'tool_calls') return 'tool-calls';
+  if (f === 'content_filter') return 'content-filter';
+  return 'other';
+}
+
 export interface AttemptUsageRecord {
   readonly source: 'opencode-db' | 'opencode-api' | 'unavailable';
   readonly readAtIso: string;
@@ -500,11 +537,13 @@ export interface AttemptUsageRecord {
   readonly agent: string | null;
   readonly reason: string | null;
   /**
-   * CB34: the opencode session's terminal error or finish reason, as one bounded, redacted
-   * string (never prompt content). Absent on records written before the field existed;
-   * `null` when the session recorded none.
+   * CB34: why the opencode session ended, as closed vocabularies only; no provider or model text is
+   * ever stored. Absent on records written before the fields existed.
    */
-  readonly terminalError?: string | null;
+  readonly terminalErrorClass?: TerminalErrorClass | null;
+  readonly finishReason?: SessionFinishReason | null;
+  /** The provider's numeric HTTP status (100 to 599) when the error carried one. */
+  readonly terminalStatusCode?: number | null;
 }
 
 /** The usage record's runner-minutes value: whole minutes from `wallSeconds`. */

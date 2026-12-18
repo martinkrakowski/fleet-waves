@@ -9,7 +9,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import type { AttemptRecord } from '../../../domain/execution-records.js';
+import { classifyFinishReason, classifyTerminalError, type AttemptRecord } from '../../../domain/execution-records.js';
 import {
   RunnerSubprocessError,
   runViaExecFile,
@@ -387,16 +387,13 @@ describe('OpencodeApiUsageAdapter', () => {
     }
   });
 
-  it('records a bounded, redacted terminal error from the last assistant message (CB34)', async () => {
-    const longTail = 'x'.repeat(2000);
+  it('records only closed-vocabulary terminal fields and never any provider text (CB34)', async () => {
+    const pem = '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----';
+    const hostile = `401 Bearer abc.def api_key=hunter2 sk-or-v1-${'a1b2c3d4'.repeat(8)} ${pem} BRIEF-ECHO: do the secret task`;
     const messages = JSON.stringify({
       data: [
-        { info: { role: 'assistant', finish: 'tool-calls' }, parts: [{ type: 'text', text: 'PROMPT-TEXT-MUST-NOT-APPEAR' }] },
         {
-          info: {
-            role: 'assistant',
-            error: { name: 'APIError', data: { message: `401 token sk-or-v1-${'a1b2c3d4'.repeat(8)} ${longTail}` } },
-          },
+          info: { role: 'assistant', finish: 'error', error: { name: 'ProviderAuthError', data: { message: hostile, statusCode: 401 } } },
           parts: [{ type: 'text', text: 'PROMPT-TEXT-MUST-NOT-APPEAR' }],
         },
       ],
@@ -406,37 +403,27 @@ describe('OpencodeApiUsageAdapter', () => {
 
     const result = await adapter.readUsage({ attempt: attempt() });
 
-    expect(result.outcome).toBe('read');
-    const text = result.usage.terminalError ?? '';
-    expect(text.startsWith('APIError: 401 token ')).toBe(true);
-    expect(text.length).toBeLessThanOrEqual(300);
-    expect(text).not.toContain('sk-or-v1-a1b2');
-    expect(text).not.toContain('PROMPT-TEXT');
-  });
-
-  it('records a non-normal finish reason and omits the field for a clean stop (CB34)', async () => {
-    const finishLength = JSON.stringify({ data: [{ type: 'assistant', finish: 'length' }] });
-    const clean = JSON.stringify({ data: [{ type: 'assistant', finish: 'stop' }] });
-    const fake = fakeRun((_call, index) => ({ exitCode: 0, stdout: `${SESSION_BODY}\n${index === 0 ? finishLength : clean}\n` }));
-    const adapter = new OpencodeApiUsageAdapter({ routeForAttempt: () => route(), run: fake.run });
-
-    const first = await adapter.readUsage({ attempt: attempt() });
-    const second = await adapter.readUsage({ attempt: attempt() });
-
-    expect(first.usage.terminalError).toBe('finish: length');
-    expect(second.usage.terminalError).toBeUndefined();
-  });
-
-  it('redacts before cutting, so a token across the 300-character mark is never stored (CB35)', async () => {
-    const token = 'ghp_' + 'Ab1Cd2Ef3G'.repeat(3);
-    for (const offset of [270, 285, 295, 298, 299, 300, 305]) {
-      const message = 'e'.repeat(0) + 'note '.repeat(Math.ceil(offset / 5)).slice(0, offset) + token + ' tail ' + 'q'.repeat(400);
-      const stdout = `${SESSION_BODY}\n${JSON.stringify({ data: [{ type: 'assistant', error: { name: 'E', data: { message } } }] })}\n`;
-      const fake = fakeRun(() => ({ exitCode: 0, stdout }));
-      const adapter = new OpencodeApiUsageAdapter({ routeForAttempt: () => route(), run: fake.run });
-      const text = (await adapter.readUsage({ attempt: attempt() })).usage.terminalError ?? '';
-      expect(text).not.toMatch(/ghp_|Ab1Cd2|Ef3G/);
-      expect(text.length).toBeLessThanOrEqual(300);
+    expect(result.usage).toMatchObject({ terminalErrorClass: 'provider-auth', finishReason: 'error', terminalStatusCode: 401 });
+    const stored = JSON.stringify(result);
+    for (const forbidden of ['hunter2', 'sk-or-v1', 'PRIVATE KEY', 'BRIEF-ECHO', 'PROMPT-TEXT', 'Bearer', 'MIIEvQ']) {
+      expect(stored).not.toContain(forbidden);
     }
+  });
+
+  it('maps error names and statuses onto the closed set (CB34)', () => {
+    expect(classifyTerminalError('ProviderAuthError', null)).toBe('provider-auth');
+    expect(classifyTerminalError('APIError', 429)).toBe('rate-limit');
+    expect(classifyTerminalError('APIError', 413)).toBe('context-length');
+    expect(classifyTerminalError('ContextOverflowError', null)).toBe('context-length');
+    expect(classifyTerminalError('MessageOutputLengthError', null)).toBe('output-length');
+    expect(classifyTerminalError('ContentFilterError', null)).toBe('content-filter');
+    expect(classifyTerminalError('MessageAbortedError', null)).toBe('aborted');
+    expect(classifyTerminalError('FetchError', 503)).toBe('network');
+    expect(classifyTerminalError('Whatever', null)).toBe('unknown');
+    expect(classifyTerminalError({ not: 'a string' }, 'x')).toBe('unknown');
+    expect(classifyFinishReason('tool_calls')).toBe('tool-calls');
+    expect(classifyFinishReason('length')).toBe('length');
+    expect(classifyFinishReason('weird')).toBe('other');
+    expect(classifyFinishReason(7)).toBeNull();
   });
 });

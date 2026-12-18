@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 
 import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
@@ -12,7 +12,6 @@ import {
   MAX_FINDING_SUMMARY_LENGTH,
   containsReviewSecretShape,
   classifyUnreadableReviewAnswer,
-  unreadableAnswerExcerpt,
   extractSingleTrailingJsonFence,
   isSafeRelativeFilePath,
   scanUntrustedEchoBlocks,
@@ -1060,8 +1059,6 @@ export interface ParsedReviewReply {
   readonly findings: ReviewFindingRecord[];
   /** Fixed cause code when `result === 'unknown'`; absent otherwise. */
   readonly unknownReason?: ReviewUnknownReason;
-  /** CB35: bounded, redacted head of an unreadable answer; set only with an `unparseable-verdict-*` reason. */
-  readonly unreadableExcerpt?: string;
 }
 
 /** Bound on how many findings one reply may contribute. */
@@ -1275,23 +1272,32 @@ function boundedFallbackFindings(parsed: ParsedFindingLines): ReviewFindingRecor
  * second parameter (`_ignoredVerdictText`) has no effect on the parse; it is
  * kept only so existing callers compile.
  */
+/**
+ * CB35: metadata only of an answer that could not be read: its length and a sha256 of its text,
+ * set only for an `unparseable-verdict-*` result. No text of the answer is ever kept, so nothing
+ * a model or a brief echo said can reach a stored record. The reason code itself is the parser's
+ * own closed `unknownReason`.
+ */
+export function unreadableMetadata(
+  text: string,
+  result: string,
+  unknownReason: string | undefined,
+): { unreadableLength?: number; unreadableSha256?: string } {
+  if (result !== 'unknown' || typeof unknownReason !== 'string' || !unknownReason.startsWith('unparseable-verdict') || typeof text !== 'string' || text.length === 0) {
+    return {};
+  }
+  return { unreadableLength: text.length, unreadableSha256: createHash('sha256').update(text, 'utf8').digest('hex') };
+}
+
 function parseStructuredReviewReply(text: string, _ignoredVerdictText?: string): ParsedReviewReply {
   // CB7: every non-empty refusal carries a per-label cause token
   // (`unparseable-verdict-<label>`); the label is computed by the pure
   // classifier from the same reply text and is a fixed token, never review
   // text. The plain `empty` and `no-findings-on-fail` codes are unchanged.
-  // The excerpt is taken only from the text the parser itself reads, with echoed untrusted and
-  // diff blocks stripped, never from the raw reply (which may echo the brief or client content).
-  const sanitised: { text?: string } = {};
-  const excerptFields = (): { unreadableExcerpt?: string } => {
-    const excerpt = unreadableAnswerExcerpt(sanitised.text);
-    return excerpt === undefined ? {} : { unreadableExcerpt: excerpt };
-  };
   const unparseable = (label: UnreadableReviewAnswerLabel): ParsedReviewReply => ({
     result: 'unknown',
     findings: [],
     unknownReason: `unparseable-verdict-${label}` as ReviewUnknownReason,
-    ...excerptFields(),
   });
   if (
     typeof text !== 'string' ||
@@ -1307,7 +1313,6 @@ function parseStructuredReviewReply(text: string, _ignoredVerdictText?: string):
   // is data, so any ```json block inside it is stripped before fence extraction
   // and therefore ignored. An unclosed block anywhere is a malformed answer.
   const scanned = scanUntrustedEchoBlocks(text);
-  sanitised.text = scanned.stripped;
   if (scanned.unclosed) {
     return unparseable(classifyUnreadableReviewAnswer(text));
   }
@@ -1320,8 +1325,7 @@ function parseStructuredReviewReply(text: string, _ignoredVerdictText?: string):
       result: 'unknown',
       findings: boundedFallbackFindings(parseFindingLines(scanned.stripped)),
       unknownReason: `unparseable-verdict-${classifyUnreadableReviewAnswer(text)}` as ReviewUnknownReason,
-      ...excerptFields(),
-    };
+      };
   }
   if (fence.kind === 'invalid') {
     return unparseable(classifyUnreadableReviewAnswer(text));
@@ -1978,7 +1982,7 @@ function buildReviewOutcome(
   // The grammar joins every text event of the stream with a newline.
   const finalText = grammar.verdictText;
   // A conductor request (a kind) is validated strictly; a manual request keeps today's parse.
-  const { result, findings, unknownReason, unreadableExcerpt } =
+  const { result, findings, unknownReason } =
     request.kind !== undefined
       ? parseReviewReplyStrict(finalText)
       : parseReviewReply(finalText);
@@ -1993,7 +1997,7 @@ function buildReviewOutcome(
     findings,
     completedAtIso: new Date().toISOString(),
     ...(unknownReason !== undefined ? { unknownReason } : {}),
-    ...(unreadableExcerpt !== undefined ? { unreadableExcerpt } : {}),
+    ...unreadableMetadata(finalText, result, unknownReason),
   };
 }
 

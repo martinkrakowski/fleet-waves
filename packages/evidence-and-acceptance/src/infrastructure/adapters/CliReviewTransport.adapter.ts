@@ -32,6 +32,7 @@ import {
   REVIEW_REPLY_CONTRACT,
   ReviewTransportError,
   requireKindPromptPlan,
+  unreadableMetadata,
 } from './OcmReviewTransport.adapter.js';
 import type { KindPromptPlan } from './OcmReviewTransport.adapter.js';
 import type { ReviewLocation } from './ReviewTransportRouter.js';
@@ -584,7 +585,7 @@ function buildCompletedReviewResult(
     findings: parsed.findings,
     completedAtIso: new Date().toISOString(),
     ...(parsed.unknownReason !== undefined ? { unknownReason: parsed.unknownReason } : {}),
-    ...(parsed.unreadableExcerpt !== undefined ? { unreadableExcerpt: parsed.unreadableExcerpt } : {}),
+    ...unreadableMetadata(text, parsed.result, parsed.unknownReason),
   };
 }
 

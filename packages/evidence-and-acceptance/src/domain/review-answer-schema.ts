@@ -104,52 +104,6 @@ export function containsReviewSecretShape(text: unknown): boolean {
   );
 }
 
-/** CB35: the longest unreadable-answer excerpt kept on a receipt. */
-export const MAX_UNREADABLE_EXCERPT_LENGTH = 500;
-
-/**
- * A trailing token that could be the cut-off start of a credential: a known credential prefix, or a
- * run of 8 or more base64 or hex characters, at the very end of a truncated text.
- */
-const TRAILING_PARTIAL_TOKEN =
-  /(?:\b(?:sk-?[A-Za-z0-9_-]*|gh[pousr]_?[A-Za-z0-9]*|github_pat_?[A-Za-z0-9_]*|xox[abprs]?-?[A-Za-z0-9-]*|AKIA[0-9A-Z]*|AIza[0-9A-Za-z_-]*|ya29\.?[A-Za-z0-9_-]*|eyJ[A-Za-z0-9_.-]*|ssh-[a-z0-9]*)|[A-Za-z0-9+/_=-]{8,})$/;
-
-/** Cuts `text` to `max` characters, then drops a trailing partial credential-like token. */
-export function truncateWithoutPartialToken(text: string, max: number): string {
-  if (text.length <= max) {
-    return text;
-  }
-  return text.slice(0, max).replace(TRAILING_PARTIAL_TOKEN, '');
-}
-
-/**
- * CB35: a bounded, redacted excerpt of reviewer answer text that could not be read, for diagnosis.
- * The caller passes text with echoed untrusted blocks already stripped. The WHOLE text is redacted
- * first (every mirrored secret shape becomes `[REDACTED]`; a text that still reads as holding one,
- * for example a whitespace-split token, is withheld whole), control characters become spaces, and
- * only then is it cut to `MAX_UNREADABLE_EXCERPT_LENGTH` with any trailing partial token dropped.
- * A non-string or blank text gives `undefined`. Never throws.
- */
-export function unreadableAnswerExcerpt(text: unknown): string | undefined {
-  if (typeof text !== 'string' || text.trim() === '' || text.length > MAX_REVIEW_REPLY_LENGTH) {
-    return undefined;
-  }
-  let redacted = text;
-  for (const pattern of REVIEW_SECRET_PATTERNS) {
-    redacted = redacted.replace(
-      new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : pattern.flags + 'g'),
-      '[REDACTED]',
-    );
-  }
-  // eslint-disable-next-line no-control-regex
-  redacted = redacted.replace(/[\u0000-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, ' ');
-  if (containsReviewSecretShape(redacted)) {
-    return '[excerpt withheld]';
-  }
-  const cut = truncateWithoutPartialToken(redacted, MAX_UNREADABLE_EXCERPT_LENGTH);
-  return cut.trim() === '' ? undefined : cut;
-}
-
 /**
  * C0 controls (U+0000–U+001F), DEL (U+007F), C1 controls (U+0080–U+009F), and
  * Unicode bidirectional controls (U+200E, U+200F, U+202A–U+202E, U+2066–U+2069).

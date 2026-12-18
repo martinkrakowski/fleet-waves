@@ -56,8 +56,10 @@ export interface ReviewReceiptProps {
   readonly subject?: ReceiptSubject;
   /** Fixed cause code when `result === 'unknown'`; absent on pass/fail and pre-RV2 receipts. */
   readonly unknownReason?: ReviewUnknownReason;
-  /** CB35: bounded, redacted head of an unreadable answer; set only on an unknown receipt. */
-  readonly unreadableExcerpt?: string;
+  /** CB35: character length of an unreadable answer; metadata only, set on an unknown receipt. */
+  readonly unreadableLength?: number;
+  /** CB35: sha256 (64 hex) of the unreadable answer text; metadata only, set on an unknown receipt. */
+  readonly unreadableSha256?: string;
   /** The transport that produced the review; absent on receipts recorded before APIRV1a. */
   readonly transport?: ReviewTransport;
   /** Set only on a fell-back receipt: the transport it fell back from. */
@@ -332,16 +334,23 @@ export class ReviewReceipt {
           error: new Error('ReviewReceipt has an invalid unknownReason'),
         };
       }
+      // CB35: no free text of a model may be stored. A caller-supplied excerpt (or any legacy
+      // free-text diagnostic key) is refused; only a length and a digest are accepted.
+      for (const forbidden of ['unreadableExcerpt', 'terminalError', 'excerpt']) {
+        if (Object.prototype.hasOwnProperty.call(props, forbidden)) {
+          return { success: false, error: new Error(`ReviewReceipt does not accept ${forbidden}`) };
+        }
+      }
+      const unreadableLength: unknown = props.unreadableLength;
+      const unreadableSha256: unknown = props.unreadableSha256;
       if (
-        props.unreadableExcerpt !== undefined &&
-        (typeof props.unreadableExcerpt !== 'string' ||
-          props.unreadableExcerpt.length > 500 ||
-          props.result !== 'unknown')
+        (unreadableLength !== undefined &&
+          (typeof unreadableLength !== 'number' || !Number.isSafeInteger(unreadableLength) || unreadableLength < 0)) ||
+        (unreadableSha256 !== undefined &&
+          (typeof unreadableSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(unreadableSha256))) ||
+        ((unreadableLength !== undefined || unreadableSha256 !== undefined) && props.result !== 'unknown')
       ) {
-        return {
-          success: false,
-          error: new Error('ReviewReceipt has an invalid unreadableExcerpt'),
-        };
+        return { success: false, error: new Error('ReviewReceipt has an invalid unreadable digest') };
       }
       const optionalFieldsError = checkOptionalFields(props, transport, fallbackFrom, fallbackCode);
       if (optionalFieldsError !== null) {

@@ -607,3 +607,15 @@ describe('RecordReviewReceiptUseCase finding anchors', () => {
     expect((await record([])).result.outcome).toBe('recorded');
   });
 });
+
+describe('RecordReviewReceiptUseCase free-text diagnostics (CB35)', () => {
+  it.each([['unreadableExcerpt'], ['terminalError']])('rejects a caller-supplied %s, as the API and CLI path would send it', async (key) => {
+    const repo = new InMemoryAssessmentRepo([sampleRecord()]);
+    const useCase = new RecordReviewReceiptUseCase({ repo });
+    const receipt = { ...sampleReceipt(), [key]: 'Bearer abc BRIEF ECHO' } as unknown as ReviewReceiptRecord;
+
+    const result = await useCase.recordReviewReceipt({ assessmentId: 'asm-1', receipt });
+
+    expect(result.outcome).toBe('rejected');
+  });
+});
