@@ -39,8 +39,8 @@ import type {
 } from '../../domain/lane-run-records.js';
 import { LANE_RUN_STOP_KEY_MODES, parseLaneRunKey } from '../../domain/lane-run-keys.js';
 import type { LaneRunStopKeyMode, ParsedLaneRunKey } from '../../domain/lane-run-keys.js';
-import { PARK_ESCALATION_MODES, SEAT_ESCALATION_ELIGIBLE_REASONS, SEAT_ESCALATION_MODE } from '../../domain/park-escalation.js';
-import { escalationRefusalOf } from '../../domain/park-label.js';
+import { PARK_ESCALATION_MODES, SEAT_ESCALATION_MODE } from '../../domain/park-escalation.js';
+import { ESCALATION_REFUSAL_PARK_REASONS, escalationRefusalOf } from '../../domain/park-label.js';
 import type { ParkEscalationMode } from '../../domain/park-escalation.js';
 import { LANE_RUN_STATES } from '../../domain/value-objects/LaneRunState.vo.js';
 import type { LaneRunStateValue } from '../../domain/value-objects/LaneRunState.vo.js';
@@ -681,7 +681,7 @@ function parkRefusalDetailOf(record: LaneRunRecord, entries: readonly LaneRunJou
   if (parked?.reason === 'ambiguous' && parked.qualifier === 'gate') {
     return ambiguousGateParkDetail(record.runId, entries);
   }
-  if (parked !== null && parked !== undefined && (SEAT_ESCALATION_ELIGIBLE_REASONS as readonly string[]).includes(parked.reason)) {
+  if (parked !== null && parked !== undefined && ESCALATION_REFUSAL_PARK_REASONS.includes(parked.reason)) {
     return escalationRefusalOf(entries, record.runId);
   }
   if (parked?.reason !== 'step-refused' || parked.qualifier === null) {

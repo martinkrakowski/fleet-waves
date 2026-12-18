@@ -208,6 +208,11 @@ export function autoParkLabel(input: {
   return input.citationCleared && REVIEW_CAUSED_PARK_REASONS.includes(input.reason) ? 'false-positive' : null;
 }
 
+/** The park reasons whose status detail may carry a refused seat escalation: the escalatable ones, and the park an already-escalated run takes when its seat is gone. */
+export const ESCALATION_REFUSAL_PARK_REASONS: readonly string[] = [
+  'blocker-after-round-2', 'fix-no-progress', 'seat-plan-exhausted', 'fix-seats-exhausted', 'escalation-seat-unavailable',
+];
+
 /**
  * The reason the run's seat escalation was refused for its current park, or null. It is the detail of
  * the latest `escalation-refused` result on a park-label key after the latest `parked` conduct entry,

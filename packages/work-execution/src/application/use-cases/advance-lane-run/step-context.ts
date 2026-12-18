@@ -501,6 +501,23 @@ export async function recordEscalationRefusal(
   }
 }
 
+/** Why an already-escalated run has no escalation seat: unconfigured, free-barred, else not in the plan's fix seats. */
+async function escalationUnavailableCauseOf(ctx: AdvanceStepContext, record: LaneRunRecord): Promise<string> {
+  const configured = typeof ctx.deps.escalationSeat === 'string' ? ctx.deps.escalationSeat.trim() : '';
+  if (configured === '') {
+    return 'escalation-seat-unconfigured';
+  }
+  try {
+    const barred = ctx.deps.freeSeatBar === undefined ? [] : await ctx.deps.freeSeatBar(record.workOrderId);
+    if (barred.includes(configured)) {
+      return 'escalation-seat-free-barred';
+    }
+  } catch {
+    // An unreadable bar reads as not barred.
+  }
+  return 'escalation-seat-not-in-plan';
+}
+
 export async function performPark(ctx: AdvanceStepContext,
   record: LaneRunRecord,
   reason: LaneRunParkReason,
@@ -559,6 +576,9 @@ export async function performPark(ctx: AdvanceStepContext,
     return refusedResult(appended);
   }
   await recordAutoParkLabel(ctx, request, reason);
+  if (reason === 'escalation-seat-unavailable') {
+    await recordEscalationRefusal(ctx, request, await escalationUnavailableCauseOf(ctx, record));
+  }
   // F198: preserve and NAME the worktree this run leaves behind, so work no
   // commit carries is discoverable instead of orphaned. Never resets, never
   // throws, and never fails the park.
