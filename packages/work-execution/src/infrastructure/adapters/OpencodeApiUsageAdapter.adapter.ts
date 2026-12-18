@@ -12,6 +12,7 @@
  */
 
 import { runnerMinutesOf, type AttemptRecord, type AttemptUsageRecord } from '../../domain/execution-records.js';
+import { redactWatchLine } from '../../domain/watch-stream.js';
 import type {
   ReadUsageRequest,
   ReadUsageResult,
@@ -133,6 +134,59 @@ function stepsFrom(stdout: string): number | null {
   return null;
 }
 
+/** CB34: the longest terminal-error string kept on an attempt record. */
+const TERMINAL_ERROR_MAX_CHARS = 300;
+
+/** One error value as short text: a string, or `name: data.message` of an opencode error object. */
+function errorText(value: unknown): string | null {
+  if (typeof value === 'string') return value.trim() === '' ? null : value;
+  if (!isPlainRecord(value)) return null;
+  const name = stringOrNull(value.name);
+  const data = isPlainRecord(value.data) ? value.data : {};
+  const message = stringOrNull(data.message) ?? stringOrNull(value.message);
+  const text = [name, message].filter((part): part is string => part !== null && part !== '').join(': ');
+  return text === '' ? null : text;
+}
+
+/**
+ * CB34: why the session ended, from the session body's `error` or, failing that, the last
+ * assistant message's `error` (flat or under `info`) or a `finish` reason other than a normal
+ * stop. Only error names, error messages and finish reasons are read, never message parts or
+ * prompt text. The result is cut to a bound and passed through the watch redactor.
+ */
+function terminalErrorFrom(data: Record<string, unknown>, stdout: string): string | null {
+  let text = errorText(data.error);
+  if (text === null) {
+    const lines = stdout.split('\n').map((line) => line.trim()).filter((line) => line !== '');
+    if (lines.length >= 2) {
+      try {
+        const parsed: unknown = JSON.parse(lines[1]!);
+        const list = isPlainRecord(parsed) ? parsed.data : parsed;
+        if (Array.isArray(list)) {
+          for (let i = list.length - 1; i >= 0 && text === null; i -= 1) {
+            const entry: unknown = list[i];
+            if (!isPlainRecord(entry)) continue;
+            const info = isPlainRecord(entry.info) ? entry.info : entry;
+            if (info.role !== 'assistant' && info.type !== 'assistant' && entry.type !== 'assistant') continue;
+            text = errorText(info.error);
+            const finish = stringOrNull(info.finish);
+            if (text === null && finish !== null && finish !== 'stop' && finish !== 'tool-calls') {
+              text = `finish: ${finish}`;
+            }
+            break;
+          }
+        }
+      } catch {
+        // An unreadable message list leaves the terminal error null.
+      }
+    }
+  }
+  if (text === null) return null;
+  const redacted = redactWatchLine(text.slice(0, TERMINAL_ERROR_MAX_CHARS));
+  if (!redacted.ok) return null;
+  return redacted.line.replace(/\s+/g, ' ').slice(0, TERMINAL_ERROR_MAX_CHARS);
+}
+
 export class OpencodeApiUsageAdapter implements UsagePort {
   constructor(private readonly options: OpencodeApiUsageAdapterOptions) {}
 
@@ -221,6 +275,7 @@ export class OpencodeApiUsageAdapter implements UsagePort {
     }
     const tokens = isPlainRecord(data.tokens) ? data.tokens : {};
     const cache = isPlainRecord(tokens.cache) ? tokens.cache : {};
+    const terminalError = terminalErrorFrom(data, stdout);
     return {
       source: 'opencode-api',
       readAtIso: this.now().toISOString(),
@@ -237,6 +292,7 @@ export class OpencodeApiUsageAdapter implements UsagePort {
       model: modelOf(data),
       agent: stringOrNull(data.agent),
       reason: null,
+      ...(terminalError === null ? {} : { terminalError }),
     };
   }
 

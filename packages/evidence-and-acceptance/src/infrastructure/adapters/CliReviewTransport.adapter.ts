@@ -584,6 +584,7 @@ function buildCompletedReviewResult(
     findings: parsed.findings,
     completedAtIso: new Date().toISOString(),
     ...(parsed.unknownReason !== undefined ? { unknownReason: parsed.unknownReason } : {}),
+    ...(parsed.unreadableExcerpt !== undefined ? { unreadableExcerpt: parsed.unreadableExcerpt } : {}),
   };
 }
 

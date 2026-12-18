@@ -56,6 +56,8 @@ export interface ReviewReceiptProps {
   readonly subject?: ReceiptSubject;
   /** Fixed cause code when `result === 'unknown'`; absent on pass/fail and pre-RV2 receipts. */
   readonly unknownReason?: ReviewUnknownReason;
+  /** CB35: bounded, redacted head of an unreadable answer; set only on an unknown receipt. */
+  readonly unreadableExcerpt?: string;
   /** The transport that produced the review; absent on receipts recorded before APIRV1a. */
   readonly transport?: ReviewTransport;
   /** Set only on a fell-back receipt: the transport it fell back from. */
@@ -328,6 +330,17 @@ export class ReviewReceipt {
         return {
           success: false,
           error: new Error('ReviewReceipt has an invalid unknownReason'),
+        };
+      }
+      if (
+        props.unreadableExcerpt !== undefined &&
+        (typeof props.unreadableExcerpt !== 'string' ||
+          props.unreadableExcerpt.length > 500 ||
+          props.result !== 'unknown')
+      ) {
+        return {
+          success: false,
+          error: new Error('ReviewReceipt has an invalid unreadableExcerpt'),
         };
       }
       const optionalFieldsError = checkOptionalFields(props, transport, fallbackFrom, fallbackCode);

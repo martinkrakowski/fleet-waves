@@ -12,6 +12,7 @@ import {
   MAX_FINDING_SUMMARY_LENGTH,
   containsReviewSecretShape,
   classifyUnreadableReviewAnswer,
+  unreadableAnswerExcerpt,
   extractSingleTrailingJsonFence,
   isSafeRelativeFilePath,
   scanUntrustedEchoBlocks,
@@ -1059,6 +1060,8 @@ export interface ParsedReviewReply {
   readonly findings: ReviewFindingRecord[];
   /** Fixed cause code when `result === 'unknown'`; absent otherwise. */
   readonly unknownReason?: ReviewUnknownReason;
+  /** CB35: bounded, redacted head of an unreadable answer; set only with an `unparseable-verdict-*` reason. */
+  readonly unreadableExcerpt?: string;
 }
 
 /** Bound on how many findings one reply may contribute. */
@@ -1277,10 +1280,15 @@ function parseStructuredReviewReply(text: string, _ignoredVerdictText?: string):
   // (`unparseable-verdict-<label>`); the label is computed by the pure
   // classifier from the same reply text and is a fixed token, never review
   // text. The plain `empty` and `no-findings-on-fail` codes are unchanged.
+  const excerptFields = (): { unreadableExcerpt?: string } => {
+    const excerpt = unreadableAnswerExcerpt(text);
+    return excerpt === undefined ? {} : { unreadableExcerpt: excerpt };
+  };
   const unparseable = (label: UnreadableReviewAnswerLabel): ParsedReviewReply => ({
     result: 'unknown',
     findings: [],
     unknownReason: `unparseable-verdict-${label}` as ReviewUnknownReason,
+    ...excerptFields(),
   });
   if (
     typeof text !== 'string' ||
@@ -1308,6 +1316,7 @@ function parseStructuredReviewReply(text: string, _ignoredVerdictText?: string):
       result: 'unknown',
       findings: boundedFallbackFindings(parseFindingLines(scanned.stripped)),
       unknownReason: `unparseable-verdict-${classifyUnreadableReviewAnswer(text)}` as ReviewUnknownReason,
+      ...excerptFields(),
     };
   }
   if (fence.kind === 'invalid') {
@@ -1965,7 +1974,7 @@ function buildReviewOutcome(
   // The grammar joins every text event of the stream with a newline.
   const finalText = grammar.verdictText;
   // A conductor request (a kind) is validated strictly; a manual request keeps today's parse.
-  const { result, findings, unknownReason } =
+  const { result, findings, unknownReason, unreadableExcerpt } =
     request.kind !== undefined
       ? parseReviewReplyStrict(finalText)
       : parseReviewReply(finalText);
@@ -1980,6 +1989,7 @@ function buildReviewOutcome(
     findings,
     completedAtIso: new Date().toISOString(),
     ...(unknownReason !== undefined ? { unknownReason } : {}),
+    ...(unreadableExcerpt !== undefined ? { unreadableExcerpt } : {}),
   };
 }
 

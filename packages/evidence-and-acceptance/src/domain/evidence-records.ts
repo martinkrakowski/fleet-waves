@@ -150,6 +150,8 @@ export interface ReviewReceiptRecord {
   readonly subject?: ReceiptSubject;
   /** Fixed cause code when `result === 'unknown'`; absent on pass/fail and pre-RV2 receipts. */
   readonly unknownReason?: ReviewUnknownReason;
+  /** CB35: bounded, redacted head of an unreadable answer; set only on an unknown receipt. */
+  readonly unreadableExcerpt?: string;
   /** The transport that produced the review; absent on receipts recorded before APIRV1a. */
   readonly transport?: ReviewTransport;
   /** Set only on a fell-back receipt: the transport it fell back from. */

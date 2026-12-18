@@ -499,6 +499,12 @@ export interface AttemptUsageRecord {
   readonly model: string | null;
   readonly agent: string | null;
   readonly reason: string | null;
+  /**
+   * CB34: the opencode session's terminal error or finish reason, as one bounded, redacted
+   * string (never prompt content). Absent on records written before the field existed;
+   * `null` when the session recorded none.
+   */
+  readonly terminalError?: string | null;
 }
 
 /** The usage record's runner-minutes value: whole minutes from `wallSeconds`. */

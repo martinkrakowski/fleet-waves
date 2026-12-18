@@ -104,6 +104,32 @@ export function containsReviewSecretShape(text: unknown): boolean {
   );
 }
 
+/** CB35: the longest unreadable-answer excerpt kept on a receipt. */
+export const MAX_UNREADABLE_EXCERPT_LENGTH = 500;
+
+/**
+ * CB35: a bounded, redacted excerpt of a reviewer answer that could not be read, for diagnosis.
+ * The head of the text is cut first, every mirrored secret shape is replaced by `[REDACTED]`
+ * (a text that still reads as holding one after that, for example a whitespace-split token, is
+ * withheld whole), control characters become spaces, and the result is cut to
+ * `MAX_UNREADABLE_EXCERPT_LENGTH`. A non-string or blank text gives `undefined`. Never throws.
+ */
+export function unreadableAnswerExcerpt(text: unknown): string | undefined {
+  if (typeof text !== 'string' || text.trim() === '') {
+    return undefined;
+  }
+  let head = text.slice(0, MAX_UNREADABLE_EXCERPT_LENGTH * 4);
+  for (const pattern of REVIEW_SECRET_PATTERNS) {
+    head = head.replace(new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : pattern.flags + 'g'), '[REDACTED]');
+  }
+  // eslint-disable-next-line no-control-regex
+  head = head.replace(/[\u0000-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, ' ');
+  if (containsReviewSecretShape(head)) {
+    return '[excerpt withheld]';
+  }
+  return head.slice(0, MAX_UNREADABLE_EXCERPT_LENGTH);
+}
+
 /**
  * C0 controls (U+0000–U+001F), DEL (U+007F), C1 controls (U+0080–U+009F), and
  * Unicode bidirectional controls (U+200E, U+200F, U+202A–U+202E, U+2066–U+2069).

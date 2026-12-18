@@ -478,6 +478,7 @@ function readAttemptUsage(value: unknown): AttemptUsageRecord | null {
     model: requireNullableString(snap, 'model'),
     agent: requireNullableString(snap, 'agent'),
     reason: requireNullableString(snap, 'reason'),
+    ...(snap.terminalError === undefined ? {} : { terminalError: requireNullableString(snap, 'terminalError') }),
   };
 }
 

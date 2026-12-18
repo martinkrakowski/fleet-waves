@@ -18,6 +18,7 @@ import {
   REVIEW_TRANSPORTS,
   REVIEW_UNKNOWN_REASONS,
 } from '../../domain/evidence-records.js';
+import { unreadableAnswerExcerpt } from '../../domain/review-answer-schema.js';
 import { isSameModelFamily, underlyingModelFamily } from '../../domain/entities/ReviewReceipt.js';
 import type {
   IndependentReviewPort,
@@ -37,6 +38,8 @@ export interface IndependentReviewTransportResult {
   readonly completedAtIso?: string;
   /** Fixed cause code when `result === 'unknown'`; absent otherwise. */
   readonly unknownReason?: ReviewUnknownReason;
+  /** CB35: bounded, redacted head of an unreadable answer; absent otherwise. */
+  readonly unreadableExcerpt?: string;
   /** Which transport produced the review (APIRV1a); an unknown value is dropped. */
   readonly transport?: ReviewTransport;
   readonly fallbackFrom?: ReviewFallbackSource;
@@ -229,6 +232,11 @@ export class IndependentReviewAdapter implements IndependentReviewPort {
         typeof unknownReason === 'string' &&
         (REVIEW_UNKNOWN_REASONS as readonly string[]).includes(unknownReason)
           ? { unknownReason: unknownReason as ReviewUnknownReason }
+          : {}),
+        // CB35: kept only on an unknown answer, re-bounded and re-screened here.
+        ...(result === 'unknown' && typeof review.unreadableExcerpt === 'string' &&
+        unreadableAnswerExcerpt(review.unreadableExcerpt) !== undefined
+          ? { unreadableExcerpt: unreadableAnswerExcerpt(review.unreadableExcerpt) as string }
           : {}),
         ...(transport !== undefined ? { transport } : {}),
         ...(fallback !== undefined ? fallback : {}),

@@ -386,4 +386,44 @@ describe('OpencodeApiUsageAdapter', () => {
       expect(result.usage.reason).toBe('unparseable');
     }
   });
+
+  it('records a bounded, redacted terminal error from the last assistant message (CB34)', async () => {
+    const longTail = 'x'.repeat(2000);
+    const messages = JSON.stringify({
+      data: [
+        { info: { role: 'assistant', finish: 'tool-calls' }, parts: [{ type: 'text', text: 'PROMPT-TEXT-MUST-NOT-APPEAR' }] },
+        {
+          info: {
+            role: 'assistant',
+            error: { name: 'APIError', data: { message: `401 token sk-or-v1-${'a1b2c3d4'.repeat(8)} ${longTail}` } },
+          },
+          parts: [{ type: 'text', text: 'PROMPT-TEXT-MUST-NOT-APPEAR' }],
+        },
+      ],
+    });
+    const fake = fakeRun(() => ({ exitCode: 0, stdout: `${SESSION_BODY}\n${messages}\n` }));
+    const adapter = new OpencodeApiUsageAdapter({ routeForAttempt: () => route(), run: fake.run });
+
+    const result = await adapter.readUsage({ attempt: attempt() });
+
+    expect(result.outcome).toBe('read');
+    const text = result.usage.terminalError ?? '';
+    expect(text.startsWith('APIError: 401 token ')).toBe(true);
+    expect(text.length).toBeLessThanOrEqual(300);
+    expect(text).not.toContain('sk-or-v1-a1b2');
+    expect(text).not.toContain('PROMPT-TEXT');
+  });
+
+  it('records a non-normal finish reason and omits the field for a clean stop (CB34)', async () => {
+    const finishLength = JSON.stringify({ data: [{ type: 'assistant', finish: 'length' }] });
+    const clean = JSON.stringify({ data: [{ type: 'assistant', finish: 'stop' }] });
+    const fake = fakeRun((_call, index) => ({ exitCode: 0, stdout: `${SESSION_BODY}\n${index === 0 ? finishLength : clean}\n` }));
+    const adapter = new OpencodeApiUsageAdapter({ routeForAttempt: () => route(), run: fake.run });
+
+    const first = await adapter.readUsage({ attempt: attempt() });
+    const second = await adapter.readUsage({ attempt: attempt() });
+
+    expect(first.usage.terminalError).toBe('finish: length');
+    expect(second.usage.terminalError).toBeUndefined();
+  });
 });
