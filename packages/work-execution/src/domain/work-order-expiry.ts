@@ -34,3 +34,45 @@ export function expiredApprovedWorkOrders(
   }
   return expired.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
 }
+
+/** CB52: how long an approved work order may sit with no run before it stops claiming its owned paths. */
+export const DEFAULT_RUNLESS_APPROVED_GRACE_MINUTES = 360;
+
+/** The ids of the work orders any run names. */
+export function workOrderIdsNamedByRuns(runs: readonly { readonly workOrderId: string }[]): ReadonlySet<string> {
+  return new Set(runs.map((run) => run.workOrderId));
+}
+
+/**
+ * CB52: approved work orders with no run that are older than the grace (measured from the last
+ * update). Such an order no longer counts toward owned-path overlap and is reported as stale so it
+ * can be closed. Pure; an unreadable timestamp or a non-positive grace never marks an order stale.
+ */
+export function staleRunlessApprovedWorkOrders(
+  workOrders: readonly WorkOrderRecord[],
+  workOrderIdsWithRuns: ReadonlySet<string>,
+  nowIso: string,
+  graceMinutes: number = DEFAULT_RUNLESS_APPROVED_GRACE_MINUTES,
+): readonly WorkOrderRecord[] {
+  return expiredApprovedWorkOrders(workOrders, workOrderIdsWithRuns, nowIso, graceMinutes);
+}
+
+/** CB52: the least age, in minutes, of a run-less approved order a same-lane registration may supersede. */
+export const MIN_SUPERSEDABLE_AGE_MINUTES = 10;
+
+/**
+ * CB52: an approved order no run names whose last update is at least `minAgeMinutes` before `nowMs`.
+ * A missing, unparseable or future timestamp is never supersedable (fail closed).
+ */
+export function isSupersedableRunlessOrder(
+  order: WorkOrderRecord,
+  workOrderIdsWithRuns: ReadonlySet<string>,
+  nowMs: number,
+  minAgeMinutes: number,
+): boolean {
+  if (order.state !== 'approved' || workOrderIdsWithRuns.has(order.id) || !Number.isFinite(nowMs)) {
+    return false;
+  }
+  const updated = Date.parse(order.updatedAtIso);
+  return Number.isFinite(updated) && updated <= nowMs && nowMs - updated >= minAgeMinutes * 60_000;
+}
