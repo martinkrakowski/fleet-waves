@@ -66,6 +66,7 @@ export const LANE_RUN_RESULT_REASON_CODES = [
   'base-refreshed-from-main', // BASE1b: the refresh landed and the run returned to `ready`
   'park-labelled', // CRI C8: the code recorded a park label (the label is the detail)
   'park-labelled-by-operator', // CRI C8: an operator recorded it; it beats a code label for the same park
+  'escalation-refused', // a park's seat escalation was refused before it started (the refusal reason is the detail)
 ] as const;
 export type LaneRunResultReasonCode = (typeof LANE_RUN_RESULT_REASON_CODES)[number];
 
