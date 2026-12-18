@@ -179,7 +179,7 @@ describe('RequestAttemptAcceptanceUseCase independence', () => {
     const acceptancePort = new FakeAcceptanceAssessment();
     const useCase = new RequestAttemptAcceptanceUseCase({
       attemptRepo: new InMemoryAttemptRepository([
-        makeAttempt({ runner: { kind: 'opencode', remotePort: 4166, host: null, agent: null, model: 'openrouter/inception/mercury-3', variant: null } }),
+        makeAttempt({ runner: { kind: 'opencode', remotePort: 4166, host: null, agent: null, model: 'openrouter/minimax/minimax-m3.1-flash', variant: null } }),
       ]),
       acceptancePort,
     });
@@ -199,7 +199,7 @@ describe('RequestAttemptAcceptanceUseCase independence', () => {
     const acceptancePort = new FakeAcceptanceAssessment();
     const useCase = new RequestAttemptAcceptanceUseCase({
       attemptRepo: new InMemoryAttemptRepository([
-        makeAttempt({ runner: { kind: 'opencode', remotePort: 4166, host: null, agent: null, model: 'openrouter/inception/mercury-3', variant: null } }),
+        makeAttempt({ runner: { kind: 'opencode', remotePort: 4166, host: null, agent: null, model: 'openrouter/minimax/minimax-m3.1-flash', variant: null } }),
       ]),
       acceptancePort,
     });

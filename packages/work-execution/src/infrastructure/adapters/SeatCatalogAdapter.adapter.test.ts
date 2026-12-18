@@ -14,7 +14,7 @@ import { SeatCatalogAdapter } from './SeatCatalogAdapter.adapter.js';
 
 const CATALOG: SeatCatalog = {
   seats: [
-    { id: 'impl-a', tool: 'opencode', model: 'acme/mercury-3', agent: 'lane' },
+    { id: 'impl-a', tool: 'opencode', model: 'acme/minimax-m3.1-flash', agent: 'lane' },
     { id: 'rev-a', tool: 'opencode', model: 'acme/grok-4.7' },
   ],
   chains: {
@@ -87,7 +87,7 @@ describe('SeatCatalogAdapter', () => {
 
   it('reports unknown for a seat missing its model, never ok', () => {
     const malformed = {
-      seats: [{ id: 'impl-a', tool: 'opencode', model: 'acme/mercury-3' }, { id: 'impl-b', tool: 'opencode' }],
+      seats: [{ id: 'impl-a', tool: 'opencode', model: 'acme/minimax-m3.1-flash' }, { id: 'impl-b', tool: 'opencode' }],
     };
     const read = new SeatCatalogAdapter(malformed).readSeatCatalog();
     expect(read.outcome).toBe('unknown');
@@ -97,7 +97,7 @@ describe('SeatCatalogAdapter', () => {
 
   it('reports unknown for a seat with an undeclared health value', () => {
     const read = new SeatCatalogAdapter({
-      seats: [{ id: 'impl-a', tool: 'opencode', model: 'acme/mercury-3', health: 'sick' }],
+      seats: [{ id: 'impl-a', tool: 'opencode', model: 'acme/minimax-m3.1-flash', health: 'sick' }],
     }).readSeatCatalog();
     expect(read.outcome).toBe('unknown');
   });
