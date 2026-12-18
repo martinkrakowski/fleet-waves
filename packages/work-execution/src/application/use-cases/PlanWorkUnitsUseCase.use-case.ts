@@ -3,8 +3,10 @@
  * PlanWorkUnitsUseCase composes the optimizer's pure domain results into one
  * suggest-only plan. It reads the facts once, writes only the plan, and never
  * edits a brief, a run or configuration, dispatches work, reads a clock or
- * touches the environment. Every runtime failure is a typed refusal with a
- * fixed reason code; no path or stored value is echoed into a refusal.
+ * touches the environment. Every domain result is composed into the plan as it
+ * is: a suggestion the domain made is advice, and dropping one would hide it.
+ * Every runtime failure is a typed refusal with a fixed reason code; no path
+ * or stored value is echoed into a refusal.
  */
 
 import type { IsProxy } from '@fleet/shared';
@@ -148,7 +150,10 @@ export class PlanWorkUnitsUseCase {
         stale: stale.findings,
         briefLint: briefLint.findings,
         capacityNotices: capacityChange.change.notices,
-        seatSuggestions: seatActions.suggestions.filter((suggestion) => suggestion.action !== 'split'),
+        // Every seat suggestion is composed, the park-loop split included: a
+        // suggestion the domain made is advice, and dropping it would hide the
+        // answer to a repeated park loop.
+        seatSuggestions: seatActions.suggestions,
       };
     } catch {
       return INVALID_FACTS;

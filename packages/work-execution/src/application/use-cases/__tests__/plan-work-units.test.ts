@@ -151,6 +151,7 @@ const EXPECTED_PLAN: OptimizerPlan = {
   ],
   capacityNotices: [{ host: 'host-b', code: 'host-added', from: null, to: 1 }],
   seatSuggestions: [
+    { unitId: 'unit-b', action: 'split', reason: 'park-loop' },
     {
       unitId: 'unit-b',
       action: 'route-stronger-seat',
@@ -222,6 +223,21 @@ describe('PlanWorkUnitsUseCase', () => {
     expect(harness.writePlan).toHaveBeenCalledWith(EXPECTED_PLAN, NOW);
     expect(harness.writeFacts).not.toHaveBeenCalled();
     expect(harness.writeBrief).not.toHaveBeenCalled();
+  });
+
+  it('writes the park-loop split suggestion into the plan', async () => {
+    const harness = makeHarness();
+
+    const result = await harness.useCase.execute(REQUEST);
+
+    expect(result).toMatchObject({ ok: true });
+    const written = harness.writePlan.mock.calls[0]?.[0];
+    expect(written?.seatSuggestions).toContainEqual({
+      unitId: 'unit-b',
+      action: 'split',
+      reason: 'park-loop',
+    });
+    expect(written?.seatSuggestions).toHaveLength(2);
   });
 
   it('records the assumed capacity and the generation time from the request', async () => {
