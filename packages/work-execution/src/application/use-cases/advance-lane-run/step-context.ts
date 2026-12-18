@@ -519,7 +519,9 @@ export async function performPark(ctx: AdvanceStepContext,
     // CB16: a park clears the unreadable-CI counter, so a resumed run counts afresh.
     ...(record.ciUnreadable != null ? { ciUnreadable: null } : {}),
     // R7b2a: a re-park never carries an escalation forward; the once-per-run marker in the journal keeps it final.
-    ...(record.seatEscalation != null ? { seatEscalation: null } : {}),
+    // The resumable `escalation-seat-unavailable` park is the exception: its resume returns to fixing, and the
+    // escalation round needs the recorded seat and park findings to prepare on the same findings.
+    ...(record.seatEscalation != null && reason !== 'escalation-seat-unavailable' ? { seatEscalation: null } : {}),
   };
   const saved = await saveOrRefuse(ctx, parkedRecord, request);
   if (!saved.ok) {
