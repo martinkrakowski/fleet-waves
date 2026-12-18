@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { LaneRunJournalEntryRecord } from '../lane-run-journal.js';
 import { laneRunConductEntry } from '../lane-run-step-facts.js';
+import { LANE_RUN_EXITS } from '../lane-run-transitions.js';
 import { aggregateStageTimings, runStageTimings, stageOfState } from '../stage-timings.js';
 import type { LaneRunStateValue } from '../value-objects/LaneRunState.vo.js';
 
@@ -10,6 +11,27 @@ let n = 0;
 function conduct(state: LaneRunStateValue, iso: string, runId = RUN): LaneRunJournalEntryRecord {
   n += 1;
   return laneRunConductEntry('01JB' + String(n).padStart(22, '0'), runId, state, iso);
+}
+/**
+ * A conduct path whose every step is a legal transition (`LANE_RUN_EXITS`; a park may come from any
+ * state and returns to the state it left), so a fixture cannot drift from the real state machine.
+ */
+function legalPath(steps: ReadonlyArray<readonly [LaneRunStateValue, number]>): LaneRunJournalEntryRecord[] {
+  let parkedFrom: LaneRunStateValue | null = null;
+  for (let i = 1; i < steps.length; i += 1) {
+    const from = steps[i - 1]![0];
+    const to = steps[i]![0];
+    const exits: readonly LaneRunStateValue[] = LANE_RUN_EXITS[from];
+    if (to === 'parked') {
+      parkedFrom = from;
+      continue;
+    }
+    const legal = from === 'parked' ? to === parkedFrom : exits.includes(to);
+    if (!legal) {
+      throw new Error(`illegal transition ${from} -> ${to} in a timing fixture`);
+    }
+  }
+  return steps.map(([state, minute]) => conduct(state, at(minute)));
 }
 const at = (m: number) => new Date(Date.UTC(2026, 11, 1, 10, 0, 0) + m * 60_000).toISOString();
 
@@ -33,46 +55,58 @@ describe('stageOfState', () => {
 
 describe('runStageTimings', () => {
   it('attributes a fix round\'s implementation to fix and every state to a stage, parked time to none', () => {
-    const entries = [
-      conduct('ready', at(0)),
-      conduct('running', at(1)),       // implement 10 min
-      conduct('collecting', at(11)),   // implement 1 min
-      conduct('gating', at(12)),       // gate 2 min
-      conduct('code-review', at(14)),  // review 5 min
-      conduct('parked', at(19)),       // parked 60 min: in no stage
-      conduct('code-review', at(79)),  // review 2 min more
-      conduct('fixing', at(81)),       // fix 3 min
-      conduct('dispatching', at(84)),  // fix round: 1 min
-      conduct('running', at(85)),      // fix round: 15 min
-      conduct('collecting', at(100)),  // fix round: 1 min
-      conduct('gating', at(101)),      // gate 1 min more
-      conduct('accepting', at(102)),   // accept 1 min
-      conduct('opening-pr', at(103)),  // accept 2 min
-      conduct('watching-ci', at(105)), // ci 6 min
-      conduct('merging', at(111)),     // merge train 3 min
-      conduct('merged', at(114)),
-    ];
+    const entries = legalPath([
+      ['ready', 0],
+      ['dispatching', 1],    // implement 1 min
+      ['running', 2],        // implement 8 min
+      ['collecting', 10],    // implement 1 min
+      ['gating', 11],        // gate 2 min
+      ['brief-check', 13],   // review 1 min
+      ['code-review', 14],   // review 4 min
+      ['parked', 18],        // parked 60 min: in no stage
+      ['code-review', 78],   // review 2 min more
+      ['fixing', 80],        // fix 3 min
+      ['dispatching', 83],   // fix round: 1 min
+      ['running', 84],       // fix round: 15 min
+      ['collecting', 99],    // fix round: 1 min
+      ['gating', 100],       // gate 1 min more
+      ['brief-check', 101],  // review 1 min more
+      ['code-review', 102],  // review 1 min more
+      ['accepting', 103],    // accept 1 min
+      ['opening-pr', 104],   // accept 2 min
+      ['watching-ci', 106],  // ci 6 min
+      ['merging', 112],      // merge train 3 min
+      ['merged', 115],
+    ]);
     const result = runStageTimings(entries, RUN, at(500));
     expect(result.stageSeconds).toEqual({
-      implement: 660, gate: 180, review: 420, fix: 1200, accept: 180, ci: 360, mergeTrain: 180,
+      implement: 600, gate: 180, review: 540, fix: 1200, accept: 180, ci: 360, mergeTrain: 180,
     });
-    expect(result.mergedAtIso).toBe(at(114));
+    expect(result.mergedAtIso).toBe(at(115));
   });
 
   it('keeps a later fix round separate from the first implementation across a resume', () => {
-    const entries = [
-      conduct('running', at(0)),      // implement 5
-      conduct('gating', at(5)),       // gate 1
-      conduct('fixing', at(6)),       // fix 1
-      conduct('parked', at(7)),
-      conduct('fixing', at(17)),      // fix 1 (resume)
-      conduct('seat-failed', at(18)), // fix round 2
-      conduct('dispatching', at(20)), // fix round 2
-      conduct('gating', at(21)),
-    ];
-    const result = runStageTimings(entries, RUN, at(22));
-    expect(result.stageSeconds.implement).toBe(300);
-    expect(result.stageSeconds.fix).toBe(60 + 60 + 120 + 60);
+    const entries = legalPath([
+      ['running', 0],       // implement 5 min
+      ['collecting', 5],    // implement 1 min
+      ['gating', 6],        // gate 1 min
+      ['fixing', 7],        // fix 1 min
+      ['parked', 8],
+      ['fixing', 18],       // fix 1 min (resume)
+      ['dispatching', 19],  // fix round 2 min
+      ['running', 21],      // fix round 1 min
+      ['collecting', 22],   // fix round 1 min
+      ['gating', 23],       // gate 1 min more
+    ]);
+    const result = runStageTimings(entries, RUN, at(24));
+    expect(result.stageSeconds.implement).toBe(360);
+    expect(result.stageSeconds.fix).toBe(360);
+    expect(result.stageSeconds.gate).toBe(120);
+  });
+
+  it('refuses an illegal path in a fixture', () => {
+    expect(() => legalPath([['running', 0], ['gating', 1]])).toThrow(/illegal transition/);
+    expect(() => legalPath([['fixing', 0], ['seat-failed', 1]])).toThrow(/illegal transition/);
   });
 
   it('counts the open visit of a live run up to now and reports stages never entered as null', () => {
