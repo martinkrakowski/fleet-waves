@@ -844,6 +844,28 @@ describe('AdvanceLaneRunUseCase accept act (K6-5)', () => {
     expect(await labelsOf(capped)).toEqual(['seat-park-cap-second']);
   });
 
+  it('an operator resume of a capped park continues the run, the count survives, and the next park is capped again', async () => {
+    const labelsOf = async (harness: Harness) =>
+      (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.reasonCode === 'park-labelled').map((entry) => entry.detail);
+    const harness = await acceptingHarness();
+    Object.assign(harness.deps, { maxSeatParks: 1 });
+    await appendIntent(harness, acceptKey(), null, NOW);
+    await appendResult(harness, acceptKey(), 'completed', 'acceptance-rejected', NOW, 'second-review-required');
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'second-review-unavailable' });
+    expect(await labelsOf(harness)).toEqual(['seat-park-cap-second']);
+    // The operator resumes: the run continues (a retry accept is attempted), nothing was reset.
+    await resumeAccepting(harness, LATER);
+    harness.setReceiptsAnswer({
+      outcome: 'rejected',
+      reason: BLOCKER_TEXT,
+      blockerDetails: [{ kind: 'second-review-required', text: BLOCKER_TEXT }],
+    });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept' });
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'second-review-unavailable' });
+    // The count survived the resume: the second park is capped at once.
+    expect(await labelsOf(harness)).toEqual(['seat-park-cap-second', 'seat-park-cap-second']);
+  });
+
   it('CB21: a legacy null-detail park whose blocker is the second-review kind is reclassified, not re-parked generic', async () => {
     const harness = await acceptingHarness();
     await appendIntent(harness, acceptKey(), null, NOW);

@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { buildLaneRunStepKey, laneRunParkLabelKey, parseLaneRunKey } from '../lane-run-keys.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../lane-run-step-facts.js';
 import type { LaneRunJournalEntryRecord } from '../lane-run-journal.js';
-import { autoParkLabel, citationClearedAtLatestReviewHead, isSeatParkCapLabel, parkLabelOf, parseParkLabel, seatParkCountOf } from '../park-label.js';
+import { autoParkLabel, citationClearedAtLatestReviewHead, isSeatParkCapLabel, parkLabelOf, parseOperatorParkLabel, parseParkLabel, seatParkCountOf, seatParkStateOf } from '../park-label.js';
 
 const RUN = 'run-01JB0000000000000000000000';
 const NOW = '2026-12-16T10:00:00.000Z';
@@ -154,5 +154,23 @@ describe('seat-unavailable park cap labels', () => {
     expect(parkLabelOf([...capped, parked(2)], RUN)).toBe('unlabelled');
     expect(isSeatParkCapLabel('seat-park-review')).toBe(false);
     expect(parseParkLabel('seat-park-cap-second')).toBe('seat-park-cap-second');
+  });
+
+  it('reads the seat-park state from the code labels only: an operator relabel never hides a cap, a missing label is unknown', () => {
+    const parked = (n: number) => laneRunConductEntry('01JF' + String(n).padStart(22, '0'), RUN, 'parked', NOW);
+    expect(seatParkStateOf([parked(1)], RUN)).toBe('unknown');
+    expect(seatParkStateOf([parked(1), ...label('seat-park-review')], RUN)).toBe('counted');
+    expect(seatParkStateOf([parked(1), ...label('seat-park-cap-second'), ...label('true-blocker', true)], RUN)).toBe('capped');
+    expect(parkLabelOf([parked(1), ...label('seat-park-cap-second'), ...label('true-blocker', true)], RUN)).toBe('true-blocker');
+    // An operator seat label is not the code's, and a label of an earlier park does not carry over.
+    expect(seatParkStateOf([parked(1), ...label('seat-park-review', true)], RUN)).toBe('unknown');
+    expect(seatParkStateOf([parked(1), ...label('seat-park-cap-review'), parked(2)], RUN)).toBe('unknown');
+  });
+
+  it('lets an operator set only the original labels', () => {
+    expect(parseOperatorParkLabel('true-blocker')).toBe('true-blocker');
+    for (const code of ['seat-park-review', 'seat-park-second', 'seat-park-cap-review', 'seat-park-cap-second', 'x', 3]) {
+      expect(parseOperatorParkLabel(code)).toBeNull();
+    }
   });
 });

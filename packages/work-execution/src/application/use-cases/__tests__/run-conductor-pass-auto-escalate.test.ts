@@ -171,6 +171,33 @@ describe('RunConductorPassUseCase automatic park resume (B2)', () => {
     expect(f.calls.map((c) => c.runId)).toEqual([runId(1)]);
   });
 
+  it('fails closed: a seat-unavailable park with no code label (a failed write or read) is never auto-resumed and is surfaced', async () => {
+    const f = await setup([
+      { id: runId(0), reason: 'review-seat-unavailable' },
+      { id: runId(1), reason: 'second-review-unavailable' },
+      { id: runId(2), reason: 'ambiguous' },
+    ]);
+    const result = await f.pass(OLD);
+    expect(f.calls.map((c) => c.runId)).toEqual([runId(2)]);
+    expect(result).toMatchObject({
+      attention: expect.arrayContaining([
+        { runId: runId(0), kind: 'seat-park-capped' },
+        { runId: runId(1), kind: 'seat-park-capped' },
+      ]),
+    });
+  });
+
+  it('keeps a capped park blocked after an operator relabels it', async () => {
+    const f = await setup([{ id: runId(0), reason: 'review-seat-unavailable', label: 'seat-park-cap-review', parkCount: 3 }]);
+    // The operator label lands after the code's.
+    const key = laneRunParkLabelKey(runId(0), '01M64PT1PX2MAZVQDYAYMZCW01');
+    if (!key.ok) throw new Error('key');
+    await f.journal.append(laneRunIntentEntry('01M64PT1PX2MAZVQDYAYMZDW01', runId(0), key.key, null, PARKED_AT));
+    await f.journal.append(laneRunResultEntry('01M64PT1PX2MAZVQDYAYMZEW01', runId(0), key.key, 'completed', 'park-labelled-by-operator', PARKED_AT, 'false-positive'));
+    await f.pass(OLD);
+    expect(f.calls).toHaveLength(0);
+  });
+
   it('requests nothing while the conductor is halted', async () => {
     const f = await setup([{ id: runId(0), reason: 'seat-plan-exhausted' }]);
     await f.halt.set({ halted: true, nowIso: OLD });

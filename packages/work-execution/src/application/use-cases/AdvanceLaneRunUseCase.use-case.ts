@@ -97,6 +97,7 @@ import {
   performPark,
   trackCiUnreadable,
   raiseParkNotice,
+  recordAutoParkLabel,
   refusedResult,
   saveOrRefuse,
   tryEscalatePark,
@@ -429,6 +430,8 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
         if (!appended.ok) {
           return refusedResult(appended);
         }
+        // A crash before the park's label landed is repaired the same way (it never rewrites an existing label).
+        await recordAutoParkLabel(this.ctx, request, record.parked.reason);
         // A crash before the notice landed is repaired here too: re-raise the
         // saved park's notice under its key before returning `repaired`.
         await raiseParkNotice(this.ctx,

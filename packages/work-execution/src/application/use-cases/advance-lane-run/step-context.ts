@@ -442,7 +442,7 @@ async function gateParkEvidence(
  * re-review cleared), journalled right after the `parked` conduct entry. Every other park stays
  * `unlabelled` until an operator sets one. Best effort: a refused or throwing write never fails the park.
  */
-async function recordAutoParkLabel(
+export async function recordAutoParkLabel(
   ctx: AdvanceStepContext,
   request: AdvanceLaneRunRequest,
   reason: LaneRunParkReason,

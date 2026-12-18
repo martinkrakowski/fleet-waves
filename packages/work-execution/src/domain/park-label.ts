@@ -20,6 +20,13 @@ export const PARK_LABELS = [
 export type ParkLabel = (typeof PARK_LABELS)[number];
 export type ParkLabelView = ParkLabel | 'unlabelled';
 
+/** The labels an operator may set, and the only ones that release a park for a same-unit redispatch. The seat-park labels are the code's own. */
+export const OPERATOR_PARK_LABELS = PARK_LABELS.filter((label) => !label.startsWith('seat-park-'));
+
+export function parseOperatorParkLabel(value: unknown): ParkLabel | null {
+  return typeof value === 'string' && (OPERATOR_PARK_LABELS as readonly string[]).includes(value) ? (value as ParkLabel) : null;
+}
+
 export function parseParkLabel(value: unknown): ParkLabel | null {
   return typeof value === 'string' && (PARK_LABELS as readonly string[]).includes(value) ? (value as ParkLabel) : null;
 }
@@ -145,6 +152,36 @@ export function seatParkCountOf(entries: readonly LaneRunJournalEntryRecord[], r
     }
   }
   return count;
+}
+
+/**
+ * What the journal says about the current park of a seat-unavailable reason, read from the code's own
+ * labels only (an operator relabel never hides them): `capped` (a cap label), `counted` (a seat-park
+ * label), `unknown` (neither: the label write or the journal read failed, or the park predates the cap).
+ * Anything but `counted` must never be auto-resumed: a park whose count is unknown fails closed.
+ */
+export function seatParkStateOf(entries: readonly LaneRunJournalEntryRecord[], runId: string): 'capped' | 'counted' | 'unknown' {
+  let parkedAt = -1;
+  for (const [index, entry] of entries.entries()) {
+    if (entry.runId === runId && entry.kind === 'conduct' && entry.state === 'parked') {
+      parkedAt = index;
+    }
+  }
+  let state: 'capped' | 'counted' | 'unknown' = 'unknown';
+  for (const [index, entry] of entries.entries()) {
+    if (index > parkedAt && entry.runId === runId) {
+      const read = labelOfResult(entry);
+      if (read !== null && !read.operator) {
+        if (isSeatParkCapLabel(read.label)) {
+          return 'capped';
+        }
+        if (read.label === 'seat-park-review' || read.label === 'seat-park-second') {
+          state = 'counted';
+        }
+      }
+    }
+  }
+  return state;
 }
 
 /** The label the code sets for a park, or null when none is known (the park stays `unlabelled`). */
