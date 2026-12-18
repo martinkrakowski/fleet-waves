@@ -1,0 +1,206 @@
+// `conductor review-job run` (PASSTIME-A): the verb body of one detached review job, over a real temporary job
+// directory and a stubbed review request. It records the outcome KIND and fixed codes only; the exit is never a
+// review result.
+
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import type { ReviewRequest, ReviewRequestResult } from '@fleet/work-execution';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
+import { exitOfResult, reviewJobRunCommand } from '../conductor-review-job.js';
+import { findConductorSubcommand } from '../conductor-subcommands.js';
+import type { CliIo } from '../index.js';
+
+const ID = 'review-01JB0000000000000000000000';
+const HEAD = 'a'.repeat(40);
+const REPLY_TEXT = 'Reply text: the diff leaks the key and finding F-1 must be fixed';
+
+function requestOf(over: Partial<ReviewRequest> = {}): ReviewRequest {
+  return {
+    requestId: ID, kind: 'code-review', attemptId: 'attempt-1', projectId: 'p', candidateHeadSha: HEAD,
+    policyRevision: 'r1', implementerModel: 'm-a', reviewerModel: 'm-b', ...over,
+  };
+}
+
+describe('conductor review-job run', () => {
+  let base: string;
+  let job: string;
+
+  beforeEach(() => {
+    base = mkdtempSync(join(tmpdir(), 'review-job-verb-'));
+    job = join(base, ID);
+    mkdirSync(job, { mode: 0o700 });
+    chmodSync(job, 0o700);
+    writeMeta(job);
+  });
+  afterEach(() => rmSync(base, { recursive: true, force: true }));
+
+  function writeMeta(dir: string, over: { id?: string; attempt?: string; head?: string; kind?: string } = {}): void {
+    writeFileSync(
+      join(dir, 'meta'),
+      `100 160 ${over.id ?? ID} ${over.attempt ?? 'attempt-1'} ${over.head ?? HEAD} ${over.kind ?? 'code-review'}\n`,
+    );
+  }
+
+  const argvOf = (over: Partial<Record<string, string>> = {}): string[] => {
+    const values = { '--job': job, '--request-id': ID, '--attempt': 'attempt-1', '--head': HEAD, '--kind': 'code-review', ...over };
+    return ['run', ...Object.entries(values).flatMap(([flag, value]) => [flag, value as string])];
+  };
+
+  async function run(
+    result: ReviewRequestResult | 'throw',
+    options: { argv?: string[]; stdin?: string | null } = {},
+  ) {
+    const requestReview = vi.fn(async (_request: ReviewRequest): Promise<ReviewRequestResult> => {
+      if (result === 'throw') throw new Error(REPLY_TEXT);
+      return result;
+    });
+    const runtime = { conductor: { reviewRequest: { requestReview } } } as unknown as FleetCliRuntime;
+    const out: string[] = [];
+    const err: string[] = [];
+    const io: CliIo = { stdout: (t) => void out.push(t), stderr: (t) => void err.push(t) };
+    const stdin = options.stdin === undefined ? JSON.stringify(requestOf()) : options.stdin;
+    const code = await reviewJobRunCommand(options.argv ?? argvOf(), io, runtime, {}, { readStdin: async () => stdin });
+    return { code, out: out.join(''), err: err.join(''), requestReview };
+  }
+
+  const exitText = (): string => readFileSync(join(job, 'exit'), 'utf8');
+
+  it('writes the outcome kind only and never the reply text', async () => {
+    const result: ReviewRequestResult = {
+      outcome: 'receipt',
+      receipt: {
+        receiptId: 'rc-1', requestId: ID, kind: 'code-review', reviewerModel: 'm-b', candidateHeadSha: HEAD, verdict: 'failed',
+        findings: [{ findingId: 'F-1', severity: 'blocker', summary: REPLY_TEXT, filePath: 'a.ts', line: 1 }],
+      },
+    };
+    const { code, out, err, requestReview } = await run(result);
+    expect(code).toBe(0);
+    expect(exitText()).toBe('receipt - -\n');
+    expect(`${out}${err}${exitText()}`).not.toContain('Reply text');
+    expect(`${out}${err}${exitText()}`).not.toContain('F-1');
+    expect(JSON.parse(out)).toEqual({ kind: 'receipt', reason: null, detail: null });
+    expect(requestReview).toHaveBeenCalledTimes(1);
+    expect(requestReview.mock.calls[0]?.[0]).toEqual(requestOf());
+    expect(statSync(join(job, 'exit')).mode & 0o777).toBe(0o600);
+    expect(readdirSync(job).sort()).toEqual(['exit', 'meta']);
+  });
+
+  it('records a no-receipt with its fixed reason and detail, and drops a free-text detail', async () => {
+    expect((await run({ outcome: 'no-receipt', reason: 'review-unavailable', detail: 'seat-busy' })).code).toBe(0);
+    expect(exitText()).toBe('no-receipt review-unavailable seat-busy\n');
+    rmSync(join(job, 'exit'));
+    await run({ outcome: 'no-receipt', reason: 'invalid-receipt', detail: REPLY_TEXT });
+    expect(exitText()).toBe('no-receipt invalid-receipt -\n');
+  });
+
+  it('records a refusal with its fixed reason', async () => {
+    await run({ outcome: 'refused', reason: 'not-independent', detail: null });
+    expect(exitText()).toBe('refused not-independent -\n');
+  });
+
+  it('records an unknown outcome and a throw as an error with a fixed reason, never the message', async () => {
+    const unknown = await run({ outcome: 'unknown', reason: 'delegate-failed' });
+    expect(unknown.code).toBe(0);
+    expect(exitText()).toBe('error delegate-failed -\n');
+    rmSync(join(job, 'exit'));
+    const thrown = await run('throw');
+    expect(thrown.code).toBe(0);
+    expect(exitText()).toBe('error threw -\n');
+    expect(`${thrown.out}${thrown.err}`).not.toContain('Reply text');
+  });
+
+  it('maps a result outside the closed sets to a fixed error', () => {
+    expect(exitOfResult({ outcome: 'no-receipt', reason: 'made-up' as never, detail: null })).toEqual({ kind: 'error', reason: 'threw', detail: null });
+    expect(exitOfResult({ outcome: 'refused', reason: REPLY_TEXT as never, detail: null })).toEqual({ kind: 'error', reason: 'threw', detail: null });
+    expect(exitOfResult({ outcome: 'unknown', reason: 'x' as never })).toEqual({ kind: 'error', reason: 'threw', detail: null });
+    expect(exitOfResult({ outcome: 'other' } as never)).toEqual({ kind: 'error', reason: 'threw', detail: null });
+  });
+
+  it.each([
+    ['another head', requestOf({ candidateHeadSha: 'b'.repeat(40) })],
+    ['another attempt', requestOf({ attemptId: 'attempt-2' })],
+    ['another request id', requestOf({ requestId: 'review-01JB0000000000000000000009' })],
+    ['another kind', requestOf({ kind: 'pre-merge' })],
+  ])('refuses a request naming %s than its argv and never reviews', async (_name, request) => {
+    const { code, requestReview } = await run({ outcome: 'receipt' } as never, { stdin: JSON.stringify(request) });
+    expect(code).toBe(1);
+    expect(requestReview).not.toHaveBeenCalled();
+    expect(exitText()).toBe('error invalid-job -\n');
+  });
+
+  it.each([['not JSON', 'not json'], ['an array', '[]'], ['no input', null], ['a string', '"x"']])(
+    'refuses a request that is %s and never reviews',
+    async (_name, stdin) => {
+      const { code, requestReview } = await run({ outcome: 'receipt' } as never, { stdin });
+      expect(code).toBe(1);
+      expect(requestReview).not.toHaveBeenCalled();
+      expect(exitText()).toBe('error invalid-job -\n');
+    },
+  );
+
+  it('refuses a job directory whose record names another job and writes nothing', async () => {
+    for (const over of [{ head: 'c'.repeat(40) }, { attempt: 'attempt-9' }, { kind: 'pre-merge' }, { id: 'review-01JB0000000000000000000008' }]) {
+      writeMeta(job, over);
+      const { code, requestReview } = await run({ outcome: 'receipt' } as never);
+      expect(code).toBe(1);
+      expect(requestReview).not.toHaveBeenCalled();
+      expect(existsSync(join(job, 'exit'))).toBe(false);
+    }
+  });
+
+  it('refuses a job directory that already ended, is open to others, is a symlink or has no record', async () => {
+    writeFileSync(join(job, 'exit'), 'receipt - -\n');
+    expect((await run({ outcome: 'receipt' } as never)).code).toBe(1);
+    expect(exitText()).toBe('receipt - -\n');
+    rmSync(join(job, 'exit'));
+    chmodSync(job, 0o755);
+    expect((await run({ outcome: 'receipt' } as never)).code).toBe(1);
+    chmodSync(job, 0o700);
+    rmSync(join(job, 'meta'));
+    expect((await run({ outcome: 'receipt' } as never)).code).toBe(1);
+    const link = join(base, 'review-01JB0000000000000000000006');
+    symlinkSync(job, link);
+    writeMeta(job, { id: 'review-01JB0000000000000000000006' });
+    expect((await run({ outcome: 'receipt' } as never, { argv: argvOf({ '--job': link, '--request-id': 'review-01JB0000000000000000000006' }) })).code).toBe(1);
+    expect(existsSync(join(job, 'exit'))).toBe(false);
+  });
+
+  it.each([
+    ['no arguments', () => []],
+    ['another verb', () => ['go']],
+    ['a job directory that is not named for the request', () => argvOf({ '--job': join(base, 'other') })],
+    ['a relative job directory', () => argvOf({ '--job': 'rel' })],
+    ['a bad request id', () => argvOf({ '--request-id': 'review-1' })],
+    ['a bad head', () => argvOf({ '--head': 'abc' })],
+    ['a bad kind', () => argvOf({ '--kind': 'nope' })],
+    ['a flag as a value', () => argvOf({ '--attempt': '--head' })],
+    ['an extra argument', () => [...argvOf(), 'x']],
+    ['a repeated flag', () => ['run', '--job', job, '--job', job, '--request-id', ID, '--attempt', 'a', '--head', HEAD, '--kind', 'code-review', '--kind', 'code-review']],
+  ])('is a usage error for %s', async (_name, makeArgv) => {
+    const { code, requestReview } = await run({ outcome: 'receipt' } as never, { argv: makeArgv() });
+    expect(code).toBe(2);
+    expect(requestReview).not.toHaveBeenCalled();
+    expect(existsSync(join(job, 'exit'))).toBe(false);
+  });
+
+  it('composes the runtime the verb uses without taking a lock or writing to the state directory', () => {
+    const stateDir = join(base, 'state');
+    mkdirSync(stateDir);
+    const runtime = createFleetCliRuntime({
+      stateDir,
+      runSubprocess: () => {
+        throw new Error('no subprocess expected');
+      },
+    });
+    expect(typeof runtime.conductor.reviewRequest.requestReview).toBe('function');
+    expect(readdirSync(stateDir, { recursive: true })).toEqual([]);
+  });
+
+  it('is a registered conductor subcommand, in alphabetical order', () => {
+    expect(findConductorSubcommand('review-job')?.name).toBe('review-job');
+  });
+});
