@@ -2468,6 +2468,25 @@ describe('merging state', () => {
     assertDecision(facts, round0, decide(round0, facts), { kind: 'enter', to: 'fixing' });
   });
 
+  it('CB25 / CB41 follow-on: a round-2 failed-CI head in watching-ci takes the park the code gives and a round-0 head enters fixing', () => {
+    const round2 = record({ round: 2, attemptIds: ['a1', 'a2', 'a3'] });
+    const round0 = record({});
+    const facts = { ...queueFacts('dropped-fixable'), ci: 'failed' as const };
+    // The round-2 head left `merging` for `watching-ci`; there the CI failure
+    // is judged, and with no round left it parks `ci-failed-no-rounds`.
+    const watching = { ...facts, state: 'watching-ci' as const };
+    assertDecision(watching, round2, decide(round2, watching), {
+      kind: 'park', reason: 'ci-failed-no-rounds', qualifier: null, parkedFrom: 'watching-ci',
+    });
+    // The park is round-bound: the same head judged in `watching-ci` at round 0
+    // has a round left, so the branch acts the `ci` step and never parks.
+    assertDecision(watching, round0, decide(round0, watching), {
+      kind: 'act', step: 'ci', key: `${RUN_ID}/r0/ci/0@${HEAD}`, round: 0, seatIndex: 0, head12: HEAD, retry: null,
+    });
+    // With a round left the failed-CI head takes the fix round from `merging`.
+    assertDecision(facts, round0, decide(round0, facts), { kind: 'enter', to: 'fixing' });
+  });
+
   it('KS7b: a queue veto-hold parks owner-merge; any other final answer parks step-refused merge-enqueue', () => {
     assertDecision(queueFacts('held'), record({}), decide(record({}), queueFacts('held')), {
       kind: 'park', reason: 'owner-merge', qualifier: null, parkedFrom: 'merging',
