@@ -2425,6 +2425,32 @@ async function pollConductorPasses(options: {
   }
   let exitCode = 0;
   let previousDelay: number | null = null;
+  let loopFailed = false;
+  const releaseAfterLoop = async (): Promise<void> => {
+    try {
+      const released = await options.driver.pass.releaseLeases({
+        holderId: options.holderId,
+        nowIso: options.nowIso(),
+      });
+      // The use case already reported the failure once on stderr. After a clean loop the process
+      // must not exit 0 with a lease still held; after a failed loop the original error stands.
+      if (released.releaseFailed && !loopFailed) {
+        exitCode = 1;
+      }
+    } catch (releaseError) {
+      // A release failure never replaces the pass's own error: it is one stderr line. After a
+      // clean loop it still propagates, as before.
+      if (!loopFailed) {
+        throw releaseError;
+      }
+      const detail = releaseError instanceof Error ? releaseError.message.split('\n')[0]!.slice(0, 200) : 'unknown error';
+      process.stderr.write(`conductor: lease release failed: ${detail}\n`);
+    } finally {
+      // The tunnel is released (never killed) after the leases it outlived, even
+      // when releasing them throws: detached lanes keep using the forward.
+      await options.releaseTunnel?.();
+    }
+  };
   try {
     for (let pass = 1; ; pass += 1) {
       const passNowIso = options.nowIso();
@@ -2460,17 +2486,11 @@ async function pollConductorPasses(options: {
         break;
       }
     }
+  } catch (error) {
+    loopFailed = true;
+    throw error;
   } finally {
-    try {
-      await options.driver.pass.releaseLeases({
-        holderId: options.holderId,
-        nowIso: options.nowIso(),
-      });
-    } finally {
-      // The tunnel is released (never killed) after the leases it outlived, even
-      // when releasing them throws: detached lanes keep using the forward.
-      await options.releaseTunnel?.();
-    }
+    await releaseAfterLoop();
     if (signalHandlersBound) {
       process.removeListener('SIGINT', onSignal);
       process.removeListener('SIGTERM', onSignal);

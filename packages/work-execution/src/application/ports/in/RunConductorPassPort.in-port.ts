@@ -56,5 +56,5 @@ export type RunConductorPassResult =
 export interface RunConductorPassPort {
   runPass(request: RunConductorPassRequest): Promise<RunConductorPassResult>;
   /** Release the driver lease and every run lease `holderId` holds; never throws for a lease it does not hold. */
-  releaseLeases(request: RunConductorPassRequest): Promise<{ readonly released: number }>;
+  releaseLeases(request: RunConductorPassRequest): Promise<{ readonly released: number; readonly releaseFailed: boolean }>;
 }

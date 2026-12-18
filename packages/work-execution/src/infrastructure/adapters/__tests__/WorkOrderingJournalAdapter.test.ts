@@ -94,6 +94,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // Every mock is restored even when an assertion failed first: a leaked `fsPromises.open` spy
+  // would otherwise make the tests after it fail for the wrong reason.
+  vi.restoreAllMocks();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -195,6 +198,56 @@ describe('WorkOrderingJournalAdapter', () => {
     const keptFirst = total - WORK_ORDERING_JOURNAL_MAX_GENERATIONS;
     const expected = Array.from({ length: WORK_ORDERING_JOURNAL_MAX_GENERATIONS + 1 }, (_, index) => `m-${keptFirst + index}`);
     expect(listed.outcome === 'listed' && listed.entries.map((entry) => entry.recordId)).toEqual(expected);
+  });
+
+  it('keeps the same bounded generation history in memory mode', async () => {
+    const log = new WorkOrderingJournalAdapter({ maxLines: 1 });
+    const total = WORK_ORDERING_JOURNAL_MAX_GENERATIONS + 3;
+    for (let index = 1; index <= total; index += 1) {
+      expect(await log.append(modeChange({ recordId: `m-${index}` }))).toEqual({ outcome: 'appended' });
+    }
+    // The same history the file keeps: the cap generations plus the current journal.
+    const kept = WORK_ORDERING_JOURNAL_MAX_GENERATIONS + 1;
+    const keptFirst = total - kept + 1;
+    const listed = await log.listRecent({ projectId: 'proj-a' });
+    expect(listed.outcome === 'listed' && listed.entries.map((entry) => entry.recordId)).toEqual(
+      Array.from({ length: kept }, (_, index) => `m-${keptFirst + index}`),
+    );
+  });
+
+  it('honours a configured generation cap and evicts the generation beyond it', async () => {
+    const log = new WorkOrderingJournalAdapter({ stateDir: dir, maxLines: 1, maxGenerations: 2 });
+    for (let index = 1; index <= 6; index += 1) {
+      expect(await log.append(modeChange({ recordId: `m-${index}` }))).toEqual({ outcome: 'appended' });
+    }
+    expect(existsSync(`${file}.1`)).toBe(true);
+    expect(existsSync(`${file}.2`)).toBe(true);
+    expect(existsSync(`${file}.3`)).toBe(false);
+    const listed = await log.listRecent({ projectId: 'proj-a' });
+    expect(listed.outcome === 'listed' && listed.entries.map((entry) => entry.recordId)).toEqual(['m-4', 'm-5', 'm-6']);
+  });
+
+  it('bounds listRecent to the newest entries within the allowed max', async () => {
+    const log = new WorkOrderingJournalAdapter();
+    for (let index = 1; index <= 120; index += 1) {
+      expect(await log.append(modeChange({ recordId: `m-${index}` }))).toEqual({ outcome: 'appended' });
+    }
+    const defaulted = await log.listRecent({ projectId: 'proj-a' });
+    expect(defaulted.outcome === 'listed' && defaulted.entries).toHaveLength(100);
+    expect(defaulted.outcome === 'listed' && defaulted.entries[0].recordId).toBe('m-21');
+    const widest = await log.listRecent({ projectId: 'proj-a', max: 500 });
+    expect(widest.outcome === 'listed' && widest.entries).toHaveLength(120);
+  });
+
+  it('reports store-too-large when a kept generation exceeds maxFileBytes', async () => {
+    mkdirSync(join(dir, 'work-ordering'));
+    writeFileSync(file, `${JSON.stringify(modeChange())}\n`);
+    writeFileSync(`${file}.1`, 'x'.repeat(300));
+    const log = new WorkOrderingJournalAdapter({ stateDir: dir, maxFileBytes: 200 });
+    expect(await log.listRecent({ projectId: 'proj-a' })).toEqual({ outcome: 'unreadable', reasonCode: 'store-too-large' });
+    expect(await log.readLatestSuggestion('proj-a')).toEqual({ outcome: 'unreadable', reasonCode: 'store-too-large' });
+    expect(await log.append(modeChange())).toEqual({ outcome: 'refused', reasonCode: 'store-unreadable' });
+    expect(readFileSync(`${file}.1`, 'utf8')).toBe('x'.repeat(300));
   });
 
   it('returns lock-timeout on listRecent and readLatestSuggestion when the journal lock is held', async () => {
