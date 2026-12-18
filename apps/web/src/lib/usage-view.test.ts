@@ -568,6 +568,8 @@ describe("fan-out cost line", () => {
     const oversizedSum = sumUsage(oversized);
     expect(oversizedSum.attempts).toBe(MAX_USAGE_ITEMS + 1);
     expect(oversizedSum.measured).toBe(MAX_USAGE_ITEMS);
+    // A partial sum is never shown without its not-measured remainder.
+    expect(usageSumText(oversizedSum)).toContain("1 not measured");
     expect(oversizedSum.notMeasured).toBe(1);
     const lying = new Proxy([] as UsageInput[], {
       get: (target, key) =>
