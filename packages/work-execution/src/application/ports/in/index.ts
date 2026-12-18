@@ -54,6 +54,7 @@ export * from "./ManageReleasePort.in-port.js";
 export * from "./MarkLandingReviewStalePort.in-port.js";
 export * from "./PinWorkOrderPort.in-port.js";
 export * from "./PlanRelaunchPort.in-port.js";
+export * from "./PlanWorkUnitsPort.in-port.js";
 export * from "./PrepareBriefPackagePort.in-port.js";
 export * from "./PrepareFixAttemptPort.in-port.js";
 export * from "./PreparePullRequestFeedbackFixPort.in-port.js";

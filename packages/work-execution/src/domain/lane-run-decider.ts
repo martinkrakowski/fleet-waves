@@ -392,7 +392,13 @@ export function reviewBusyWindowElapsed(
 }
 
 /** A seat the caller chose with selectSeat / selectReviewSeat (S1a), or none eligible. */
-export type LaneRunSeatFact = { readonly ok: true; readonly seatIndex: number } | { readonly ok: false; readonly transient?: true };
+/**
+ * `escalation: true` marks a missing seat as the escalation seat's own problem (free-barred, no longer
+ * configured, or not a fix seat of the plan): the park that follows is resumable once it is fixed.
+ */
+export type LaneRunSeatFact =
+  | { readonly ok: true; readonly seatIndex: number; readonly retry?: number }
+  | { readonly ok: false; readonly transient?: true; readonly escalation?: true };
 
 /** The run's latest attempt as the decider reads it; `laneRunAttemptPhaseOf` maps AttemptState. */
 export type LaneRunAttemptPhase =
@@ -605,7 +611,7 @@ export interface LaneRunFacts {
    * brief-check or code-review receipt carrying findings at the head; absent reads
    * as `other`.
    */
-  readonly acceptanceRejection?: 'review-findings' | 'second-review-required' | 'other';
+  readonly acceptanceRejection?: 'review-findings' | 'second-review-required' | 'slow-gate' | 'other';
   /** CB21: the accept retry ordinal for re-assessing a head that needs a second review (see AcceptanceFacts); absent reads as none. */
   readonly secondReviewReassess?: number | null;
   /** CB21: in `accepting`, the next eligible reviewer seat for a second code review at this head (an unused seat of another model family); absent or not ok reads as none. */
@@ -1023,10 +1029,16 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
 
     // CB42: no seat left in a fix round parks `fix-seats-exhausted` unless the block is transient
     // (policy bar or missing family comparator); the first pass keeps its own reason.
-    const seatsExhaustedReason = (round: number, seat: LaneRunSeatFact): 'seat-plan-exhausted' | 'fix-seats-exhausted' =>
-      (round >= 1 || facts.state === 'fixing') && (seat.ok || seat.transient !== true)
-        ? 'fix-seats-exhausted'
-        : 'seat-plan-exhausted';
+    // An escalation seat that is barred or unconfigured parks the resumable `escalation-seat-unavailable`.
+    const seatsExhaustedReason = (
+      round: number,
+      seat: LaneRunSeatFact,
+    ): 'seat-plan-exhausted' | 'fix-seats-exhausted' | 'escalation-seat-unavailable' =>
+      !seat.ok && seat.escalation === true && facts.state === 'fixing'
+        ? 'escalation-seat-unavailable'
+        : (round >= 1 || facts.state === 'fixing') && (seat.ok || seat.transient !== true)
+          ? 'fix-seats-exhausted'
+          : 'seat-plan-exhausted';
 
     const stopAct = (attempt: LaneRunAttemptFact, onExhausted: LaneRunDecision): LaneRunDecision => {
       if (attempt.stopsIssued > LANE_RUN_MAX_RETRY) {
@@ -1572,6 +1584,11 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
             return enter(outcome.to);
           }
         }
+        // GATEPHASE: the slow half of a two-phase gate failed after the reviews passed. It is a gate failure
+        // at this head, so it takes the gate's own failure path: a fix round, or the park the gate would take.
+        if (facts.acceptanceRejection === 'slow-gate') {
+          return afterFailure(record.round, 'gate');
+        }
         // CB21: a clean large diff needs a second review on another reviewer
         // seat. A review landed (or the run was resumed) since the rejection:
         // assess the head again under a retry key. Otherwise request the review
@@ -1599,7 +1616,7 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
               round: record.round,
               seatIndex: second.seatIndex,
               head12: facts.head12,
-              retry: null,
+              retry: second.retry ?? null,
               attemptOrdinal: null,
             });
           }
@@ -1775,6 +1792,11 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         case 'dropped-fixable':
           // CB25: a drop for failed checks with the head's CI read failed is the CI failure: no rounds
           // left parks `ci-failed-no-rounds`, the clear reason.
+          // With the review rounds spent the CI failure is judged in `watching-ci`, where a quality-only
+          // failure may still take its bounded CI-fix round (CB41) and anything else parks as before.
+          if (facts.ci === 'failed' && record.round >= LANE_RUN_MAX_ROUND) {
+            return enter('watching-ci');
+          }
           return afterFailure(record.round, facts.ci === 'failed' ? 'ci' : 'merge-queue');
         case 'held':
           return park('owner-merge', null);

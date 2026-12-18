@@ -59,6 +59,9 @@ import {
 import type { EvidenceArchivePort } from '@fleet/evidence-and-acceptance';
 import type { AllowedSeatPort } from '../ports/out/AllowedSeatPort.out-port.js';
 import { AcceptanceSpec, gateCommandPredicateName } from '../../domain/value-objects/AcceptanceSpec.vo.js';
+import type { GateCommand } from '../../domain/value-objects/AcceptanceSpec.vo.js';
+import { SINGLE_GATE_PHASE_PLAN, gatePhaseIndexes, planGatePhases } from '../../domain/gate-phases.js';
+import type { GatePhaseRequest } from '../../domain/gate-phases.js';
 import { simpleDeterministicHexDigest } from './PrepareBriefPackageUseCase.use-case.js';
 import { readFrozenManifestAtHostVerified } from './advance-lane-run/frozen-manifest.js';
 import type {
@@ -137,6 +140,12 @@ const GATE_RESULTS_MISMATCH_REASON =
 const GATE_RUN_MAX = 9;
 
 /**
+ * The slow phase of a two-phase gate journals its runs 10..19 (run `n` of the phase is journal run
+ * `GATE_SLOW_RUN_BASE + n`), so it never collides with, or seals, the fast phase's runs 0..9 at the same head.
+ */
+const GATE_SLOW_RUN_BASE = 10;
+
+/**
  * The journal id prefix for one gate run of a head. Run 0 is exactly the
  * original `${attemptId}:accept:${headSha}:`; run `n >= 1` adds `/g${n}`
  * so retried runs never collide with or seal the earlier run.
@@ -173,9 +182,10 @@ function highestStoredGateRun(
   attemptId: string,
   candidateHeadSha: string,
   expected: readonly ExpectedGatePredicate[],
+  runBase = 0,
 ): number {
   for (let run = GATE_RUN_MAX; run >= 0; run -= 1) {
-    if (readStoredGateOutcome(entries, attemptId, candidateHeadSha, expected, run).kind !== 'none') {
+    if (readStoredGateOutcome(entries, attemptId, candidateHeadSha, expected, run + runBase).kind !== 'none') {
       return run;
     }
   }
@@ -255,11 +265,11 @@ interface ExpectedGatePredicate {
   readonly kind: GatePredicateKind;
 }
 
-function expectedGatePredicates(spec: AcceptanceSpec): readonly ExpectedGatePredicate[] {
+function expectedGatePredicates(commands: readonly GateCommand[]): readonly ExpectedGatePredicate[] {
   return [
     { name: 'commit', kind: 'commit' },
     { name: 'diff-check', kind: 'diff-check' },
-    ...spec.getCommands().map((command, index) => ({
+    ...commands.map((command, index) => ({
       name: gateCommandPredicateName(command.argv, index),
       kind: 'command' as const,
     })),
@@ -473,7 +483,7 @@ export function nonPassingGatePredicatesOf(
   failingFiles?: readonly string[];
   detail?: string;
 }> {
-  for (let run = GATE_RUN_MAX; run >= 0; run -= 1) {
+  for (let run = GATE_SLOW_RUN_BASE + GATE_RUN_MAX; run >= 0; run -= 1) {
     const prefix = gateRunPrefix(attemptId, headSha, run);
     const collected: Array<{
       readonly order: number;
@@ -639,7 +649,8 @@ function promoteConsecutiveEnvironmentFailure(
   candidateHeadSha: string,
   effectiveRun: number,
 ): readonly GatePredicateResult[] {
-  if (effectiveRun < 1) {
+  // The first run of the slow phase has no earlier run of its own (run 9 belongs to the fast phase).
+  if (effectiveRun < 1 || effectiveRun === GATE_SLOW_RUN_BASE) {
     return results;
   }
   let priorCause: GatePredicateCause | undefined;
@@ -684,7 +695,7 @@ export function firstNonPassingGatePredicateOf(
   attemptId: string,
   headSha: string,
 ): NonPassingGatePredicateDetail | null {
-  for (let run = GATE_RUN_MAX; run >= 0; run -= 1) {
+  for (let run = GATE_SLOW_RUN_BASE + GATE_RUN_MAX; run >= 0; run -= 1) {
     const prefix = gateRunPrefix(attemptId, headSha, run);
     let stored = false;
     let first: NonPassingGatePredicateDetail | null = null;
@@ -741,7 +752,7 @@ function readStoredGateOutcome(
           entry.status === 'intent-recorded' &&
           typeof entry.detail === 'string' &&
           entry.detail.endsWith(headSuffix) &&
-          !/\/g[1-9]:/.test(entry.id))),
+          !/\/g(?:[1-9]|1[0-9]):/.test(entry.id))),
   );
   if (matching.length === 0) {
     return { kind: 'none' };
@@ -899,6 +910,12 @@ export interface RequestAttemptAcceptanceDependencies {
    * Absent → failed tails are never archived and no reference is journalled.
    */
   readonly evidenceArchive?: EvidenceArchivePort;
+  /**
+   * Two-phase gate (GATEPHASE): when `true`, a gate whose command list splits into a fast part and a slow part
+   * (see `planGatePhases`) is evaluated in two journalled halves: `phase: 'fast'` before review and `phase:
+   * 'slow'` after it. Absent or `false`: every phase request evaluates the whole gate, as before.
+   */
+  readonly gatePhases?: boolean;
 }
 
 function validateCollectedHead(
@@ -1131,6 +1148,7 @@ export class RequestAttemptAcceptanceUseCase
       request.candidateHeadSha,
       gateRun,
       request.allowPending === true,
+      request.phase ?? 'all',
     );
   }
 
@@ -1172,6 +1190,26 @@ export class RequestAttemptAcceptanceUseCase
     candidateHeadSha: string,
     requestedRun: number | 'latest',
     allowPending = false,
+    phase: GatePhaseRequest = 'all',
+  ): Promise<GateVerdict> {
+    const scope: { commandIndexes?: readonly number[] } = {};
+    const verdict = await this.runGateCore(
+      deps, gatePort, attempt, candidateHeadSha, requestedRun, allowPending, phase, scope,
+    );
+    return scope.commandIndexes !== undefined && (verdict.verdict === 'passed' || verdict.verdict === 'failed')
+      ? { ...verdict, commandIndexes: scope.commandIndexes }
+      : verdict;
+  }
+
+  private async runGateCore(
+    deps: RequestAttemptAcceptanceDependencies,
+    gatePort: GatePredicatePort,
+    attempt: AttemptRecord,
+    candidateHeadSha: string,
+    requestedRun: number | 'latest',
+    allowPending: boolean,
+    phase: GatePhaseRequest,
+    scope: { commandIndexes?: readonly number[] },
   ): Promise<GateVerdict> {
     const id = attempt.id;
     if (deps.journal === undefined) {
@@ -1264,7 +1302,30 @@ export class RequestAttemptAcceptanceUseCase
         ? (rawPrefixes as string[])
         : [];
 
-    const expected = expectedGatePredicates(spec);
+    // GATEPHASE: a two-phase gate evaluates one half per call; `all` runs the fast half and then the slow half.
+    const allCommands = spec.getCommands();
+    const plan = deps.gatePhases === true ? planGatePhases(allCommands) : SINGLE_GATE_PHASE_PLAN;
+    if (plan.kind === 'single' && phase === 'slow') {
+      // Nothing was deferred: the whole gate ran as the fast phase.
+      return { verdict: 'passed', results: [], commandIndexes: [] };
+    }
+    if (plan.kind === 'two-phase' && phase === 'all') {
+      const fast = await this.runGate(deps, gatePort, attempt, candidateHeadSha, requestedRun, allowPending, 'fast');
+      if (fast.verdict !== 'passed') {
+        return fast;
+      }
+      const slow = await this.runGate(deps, gatePort, attempt, candidateHeadSha, 'latest', allowPending, 'slow');
+      return slow.verdict === 'passed'
+        ? gatePassed([...(fast.results ?? []), ...(slow.results ?? [])])
+        : slow;
+    }
+    const phaseIndexes = gatePhaseIndexes(plan, allCommands.length, phase);
+    const phaseCommands = phaseIndexes.map((index) => allCommands[index]);
+    const runBase = plan.kind === 'two-phase' && phase === 'slow' ? GATE_SLOW_RUN_BASE : 0;
+    if (plan.kind === 'two-phase') {
+      scope.commandIndexes = phaseIndexes;
+    }
+    const expected = expectedGatePredicates(phaseCommands);
 
     // The effective run is resolved before anything is run (KF-30c2): the
     // omitted run reads the highest stored run; an explicit run n >= 1 needs a
@@ -1272,7 +1333,7 @@ export class RequestAttemptAcceptanceUseCase
     const resolutionEntries = await journal.listJournalEntriesForAttempt(id);
     let effectiveRun: number;
     if (requestedRun === 'latest') {
-      effectiveRun = highestStoredGateRun(resolutionEntries, id, candidateHeadSha, expected);
+      effectiveRun = highestStoredGateRun(resolutionEntries, id, candidateHeadSha, expected, runBase);
     } else {
       // GC2: the run granted is the highest STORED run + 1, never the caller's
       // lane retry index. A lane retry whose earlier gate runs were refused (so
@@ -1282,12 +1343,12 @@ export class RequestAttemptAcceptanceUseCase
       let continuingInFlight = false;
       if (
         requestedRun >= 1 &&
-        readStoredGateOutcome(resolutionEntries, id, candidateHeadSha, expected, requestedRun).kind === 'none'
+        readStoredGateOutcome(resolutionEntries, id, candidateHeadSha, expected, requestedRun + runBase).kind === 'none'
       ) {
         let highestStored = -1;
         let highestStoredIncomplete = false;
         for (let run = Math.min(requestedRun - 1, GATE_RUN_MAX); run >= 0; run -= 1) {
-          const stored = readStoredGateOutcome(resolutionEntries, id, candidateHeadSha, expected, run);
+          const stored = readStoredGateOutcome(resolutionEntries, id, candidateHeadSha, expected, run + runBase);
           if (stored.kind !== 'none') {
             highestStored = run;
             highestStoredIncomplete = stored.kind === 'incomplete';
@@ -1310,7 +1371,7 @@ export class RequestAttemptAcceptanceUseCase
           id,
           candidateHeadSha,
           expected,
-          grantedRun - 1,
+          grantedRun - 1 + runBase,
         );
         // H30: an `unknown` prior run (congested or not: a diff-check I/O
         // error, a no-exit-code timeout, an ssh failure) is transient
@@ -1329,7 +1390,7 @@ export class RequestAttemptAcceptanceUseCase
         // running anything.
         let failedRuns = 0;
         for (let run = 0; run < grantedRun; run += 1) {
-          const stored = readStoredGateOutcome(resolutionEntries, id, candidateHeadSha, expected, run);
+          const stored = readStoredGateOutcome(resolutionEntries, id, candidateHeadSha, expected, run + runBase);
           if (stored.kind === 'completed' && stored.verdict.verdict === 'failed') {
             failedRuns += 1;
           }
@@ -1365,7 +1426,9 @@ export class RequestAttemptAcceptanceUseCase
       effectiveRun = grantedRun;
     }
 
-    const gateKey = gateJobKey(id, candidateHeadSha, effectiveRun);
+    // The journal's run number: the phase's own run offset by its base.
+    const runNumber = effectiveRun + runBase;
+    const gateKey = gateJobKey(id, candidateHeadSha, runNumber);
     let journalInFlight = inFlightGateRuns.get(journal);
     if (journalInFlight === undefined) {
       journalInFlight = new Map<string, Promise<void>>();
@@ -1378,7 +1441,7 @@ export class RequestAttemptAcceptanceUseCase
     }
 
     const priorEntries = await journal.listJournalEntriesForAttempt(id);
-    const storedBefore = readStoredGateOutcome(priorEntries, id, candidateHeadSha, expected, effectiveRun);
+    const storedBefore = readStoredGateOutcome(priorEntries, id, candidateHeadSha, expected, runNumber);
     if (storedBefore.kind === 'completed') {
       return storedBefore.verdict;
     }
@@ -1389,7 +1452,7 @@ export class RequestAttemptAcceptanceUseCase
     // idempotent (an existing job is polled, never started twice), so this is
     // safe whether or not the jobs were journalled before a restart; the
     // journalled records only add the lost-job and unreachable-host handling.
-    const knownJobs = allowPending ? readJournalledGateJobs(priorEntries, gateRunPrefix(id, candidateHeadSha, effectiveRun)) : null;
+    const knownJobs = allowPending ? readJournalledGateJobs(priorEntries, gateRunPrefix(id, candidateHeadSha, runNumber)) : null;
     const resuming = storedBefore.kind === 'incomplete' && allowPending;
     if (storedBefore.kind === 'incomplete' && !resuming) {
       return gateUnknown(storedBefore.reason);
@@ -1408,7 +1471,7 @@ export class RequestAttemptAcceptanceUseCase
       try {
         if (!resuming) {
           await journal.appendJournalEntry({
-            id: gateRunPrefix(id, candidateHeadSha, effectiveRun) + '0',
+            id: gateRunPrefix(id, candidateHeadSha, runNumber) + '0',
             attemptId: id,
             workOrderId: attempt.workOrderId,
             action: 'accept',
@@ -1432,7 +1495,7 @@ export class RequestAttemptAcceptanceUseCase
           id,
           candidateHeadSha,
           expected,
-          effectiveRun,
+          runNumber,
         );
       }
 
@@ -1445,7 +1508,7 @@ export class RequestAttemptAcceptanceUseCase
           id,
           candidateHeadSha,
           expected,
-          effectiveRun,
+          runNumber,
         );
       }
 
@@ -1470,7 +1533,7 @@ export class RequestAttemptAcceptanceUseCase
         const beganMs = recordNowMs();
         try {
           await journal.appendJournalEntry({
-            id: gateRunPrefix(id, candidateHeadSha, effectiveRun) + 'job:' + job.jobRef,
+            id: gateRunPrefix(id, candidateHeadSha, runNumber) + 'job:' + job.jobRef,
             attemptId: id,
             workOrderId: attempt.workOrderId,
             action: 'accept',
@@ -1501,12 +1564,12 @@ export class RequestAttemptAcceptanceUseCase
         allowedPathPrefixes,
         ...(ownedPaths !== undefined ? { ownedPaths } : {}),
         ...(expectedArtifacts !== undefined ? { expectedArtifacts } : {}),
-        spec: spec.toJSON(),
+        spec: plan.kind === 'two-phase' ? { ...spec.toJSON(), commands: phaseCommands } : spec.toJSON(),
       });
       if (gateResult.outcome === 'pending') {
         // The jobs are journalled once each (a repeat collides and is ignored);
         // no predicate result and no verdict is journalled until they end.
-        const prefix = gateRunPrefix(id, candidateHeadSha, effectiveRun);
+        const prefix = gateRunPrefix(id, candidateHeadSha, runNumber);
         const records: { ref: string; detail: string }[] = [];
         for (const job of gateResult.jobs) {
           const detail = encodeGateJobRecord(job);
@@ -1517,7 +1580,7 @@ export class RequestAttemptAcceptanceUseCase
           records.push({ ref: job.jobRef, detail });
         }
         if (recordFailed) {
-          return await this.recordNotWritten(journal, attempt, candidateHeadSha, effectiveRun);
+          return await this.recordNotWritten(journal, attempt, candidateHeadSha, runNumber);
         }
         const nowMs = deps.nowMs ?? (() => performance.now());
         let lastMs = nowMs();
@@ -1530,7 +1593,7 @@ export class RequestAttemptAcceptanceUseCase
           const remainingMs = GATE_JOB_RECORD_APPEND_BUDGET_MS - elapsedMs;
           if (remainingMs <= 0) {
             // The whole batch shares one budget inside the conductor lease: stop; the next pass re-polls.
-            return await this.recordNotWritten(journal, attempt, candidateHeadSha, effectiveRun);
+            return await this.recordNotWritten(journal, attempt, candidateHeadSha, runNumber);
           }
           try {
             await journal.appendJournalEntry({
@@ -1549,7 +1612,7 @@ export class RequestAttemptAcceptanceUseCase
             // lock timeout) is not success, and must not end the pass for every run: this gate stays
             // pending, the remaining records are not appended, and the next pass re-polls.
             if (!(error instanceof DuplicateJournalEntryError)) {
-              return await this.recordNotWritten(journal, attempt, candidateHeadSha, effectiveRun);
+              return await this.recordNotWritten(journal, attempt, candidateHeadSha, runNumber);
             }
           }
         }
@@ -1583,7 +1646,7 @@ export class RequestAttemptAcceptanceUseCase
       if (gateResult.outcome === 'unavailable') {
         try {
           await journal.appendJournalEntry({
-            id: gateRunPrefix(id, candidateHeadSha, effectiveRun) + '1',
+            id: gateRunPrefix(id, candidateHeadSha, runNumber) + '1',
             attemptId: id,
             workOrderId: attempt.workOrderId,
             action: 'accept',
@@ -1602,7 +1665,7 @@ export class RequestAttemptAcceptanceUseCase
             id,
             candidateHeadSha,
             expected,
-            effectiveRun,
+            runNumber,
           );
         }
         return gateUnknown('Unknown: gate predicates unavailable: ' + gateResult.reason);
@@ -1611,7 +1674,7 @@ export class RequestAttemptAcceptanceUseCase
       if (!resultsMatchExpectedPredicates(gateResult.results, expected)) {
         try {
           await journal.appendJournalEntry({
-            id: gateRunPrefix(id, candidateHeadSha, effectiveRun) + '1',
+            id: gateRunPrefix(id, candidateHeadSha, runNumber) + '1',
             attemptId: id,
             workOrderId: attempt.workOrderId,
             action: 'accept',
@@ -1630,7 +1693,7 @@ export class RequestAttemptAcceptanceUseCase
             id,
             candidateHeadSha,
             expected,
-            effectiveRun,
+            runNumber,
           );
         }
         return gateUnknown(GATE_RESULTS_MISMATCH_REASON);
@@ -1646,7 +1709,7 @@ export class RequestAttemptAcceptanceUseCase
         resolutionEntries,
         id,
         candidateHeadSha,
-        effectiveRun,
+        runNumber,
       );
 
       // GD2: a failing command's bounded output tail is archived before the
@@ -1666,7 +1729,7 @@ export class RequestAttemptAcceptanceUseCase
         }
         try {
           const archived = await deps.evidenceArchive.archiveEvidence({
-            artifactId: `${gateRunPrefix(id, candidateHeadSha, effectiveRun)}${offset + 1}:output-tail`,
+            artifactId: `${gateRunPrefix(id, candidateHeadSha, runNumber)}${offset + 1}:output-tail`,
             candidateHeadSha,
             content: result.outputTail,
           });
@@ -1682,7 +1745,7 @@ export class RequestAttemptAcceptanceUseCase
         }
       }
       const entries = results.map((result, offset) =>
-        this.gateJournalEntry(deps, attempt, id, candidateHeadSha, offset + 1, result, effectiveRun, evidenceRefs.get(offset)),
+        this.gateJournalEntry(deps, attempt, id, candidateHeadSha, offset + 1, result, runNumber, evidenceRefs.get(offset)),
       );
       try {
         await entries.reduce(
@@ -1698,7 +1761,7 @@ export class RequestAttemptAcceptanceUseCase
           id,
           candidateHeadSha,
           expected,
-          effectiveRun,
+          runNumber,
         );
       }
 

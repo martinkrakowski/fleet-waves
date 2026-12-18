@@ -404,6 +404,7 @@ describe('CX2: a parked run whose PR merged with the lane head goes to merged, f
     'ci-failed-no-rounds': { qualifier: null, parkedFrom: 'fixing' },
     'branch-behind': { qualifier: null, parkedFrom: 'merging' },
     'review-seat-unavailable': { qualifier: null, parkedFrom: 'fixing' },
+    'escalation-seat-unavailable': { qualifier: null, parkedFrom: 'fixing' },
     halted: { qualifier: null, parkedFrom: 'fixing' },
     'stop-unconfirmed': { qualifier: null, parkedFrom: 'fixing' },
     'stop-refused': { qualifier: 'runner-refused', parkedFrom: 'fixing' },

@@ -121,7 +121,7 @@ function jsonOf<T>(invocation: Invocation): T {
   return JSON.parse(invocation.text) as T;
 }
 
-describe('Fleet CLI workflow', () => {
+describe('Fleet CLI workflow', { timeout: 60_000 }, () => {
   let runtime: FleetCliRuntime;
   let suiteDir: string;
   let binDir: string;

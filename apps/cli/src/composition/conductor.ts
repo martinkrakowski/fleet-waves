@@ -489,6 +489,7 @@ export function composeConductor(input: ComposeConductorInput) {
       attemptRepo: attemptRepository,
       reviewReceipts: reviewRequest,
       executionJournal,
+      workOrderRepo: workOrderRepository,
     }),
     // PT1a (SN3): `conductor status --stalled`, over the same stores and threshold as the pass.
     listStalledRuns: new ListStalledRunsUseCase({
