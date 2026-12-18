@@ -33,6 +33,10 @@ import {
   LANE_RUN_TIERS,
   LANE_RUN_REVIEW_RETRY_STEPS,
   RUN_STOP_REFUSAL_KINDS,
+  FAN_OUT_MAX_N,
+  FAN_OUT_MIN_N,
+  isSafeLaneRunBranchName,
+  parseLaneRunFanOutMode,
   parseLaneRunProvenance,
 } from '../lane-run-records.js';
 import type {
@@ -43,6 +47,7 @@ import type {
   LaneRunProvenance,
   LaneRunRecord,
   LaneRunCiUnreadableRecord,
+  LaneRunFanOutMode,
   LaneRunReviewRetryRecord,
   LaneRunReviewRetryStep,
   LaneRunSeatEscalationRecord,
@@ -97,6 +102,10 @@ const OPTIONAL_RECORD_KEYS: readonly string[] = [
   'reviewTransportRetry',
   'seatEscalation',
   'ciUnreadable',
+  'fanOut',
+  'fanOutN',
+  'fanOutBudgetUsd',
+  'fanOutWinnerAttemptId',
 ];
 
 const PARKED_REQUIRED_KEYS: readonly string[] = ['reason', 'qualifier', 'parkedFrom', 'questionId'];
@@ -206,7 +215,7 @@ export class LaneRun {
     if (!parkAndLease.ok) {
       return invalid(parkAndLease.error);
     }
-    const branchFields = readOptionalBranchFields(recordInput, detector);
+    const branchFields = readOptionalBranchFields(recordInput, detector, attempts.attemptIds);
     if (!branchFields.ok) {
       return invalid(branchFields.error);
     }
@@ -283,6 +292,14 @@ export class LaneRun {
       ...(this.record.branchName === undefined ? {} : { branchName: this.record.branchName }),
       ...(this.record.baseBranch === undefined ? {} : { baseBranch: this.record.baseBranch }),
       ...(this.record.provenance === undefined ? {} : { provenance: this.record.provenance }),
+      ...(this.record.fanOut === undefined ? {} : { fanOut: this.record.fanOut }),
+      ...(this.record.fanOutN === undefined ? {} : { fanOutN: this.record.fanOutN }),
+      ...(this.record.fanOutBudgetUsd === undefined
+        ? {}
+        : { fanOutBudgetUsd: this.record.fanOutBudgetUsd }),
+      ...(this.record.fanOutWinnerAttemptId === undefined
+        ? {}
+        : { fanOutWinnerAttemptId: this.record.fanOutWinnerAttemptId }),
       ...(this.record.reviewTransportRetry === undefined
         ? {}
         : {
@@ -483,28 +500,7 @@ function readValidatedLease(recordInput: Record<string, unknown>): {
   return { ok: true, lease };
 }
 
-/**
- * The same rule as ForgeActionAdapter's `isSafeBranchName`, with ForgeReadAdapter's
- * all-digit refusal; the domain copies it rather than importing an adapter (KF-5a).
- */
-function isSafeBranchName(branch: unknown): boolean {
-  if (typeof branch !== 'string') {
-    return false;
-  }
-  const allDigits = /^\d+$/;
-  return (
-    branch.length <= 200 &&
-    branch.length > 0 &&
-    !branch.includes('..') &&
-    !branch.endsWith('/') &&
-    !branch.endsWith('.') &&
-    !branch.endsWith('.lock') &&
-    /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(branch) &&
-    !allDigits.test(branch) &&
-    !containsSecretShape(branch)
-  );
-}
-
+// Fan-out branch validation is shared with lane-run-records.ts.
 /** `branchName` is optional; when the key is present the value must be a safe branch name. */
 function readOptionalBranchName(recordInput: Record<string, unknown>): {
   ok: true;
@@ -517,7 +513,7 @@ function readOptionalBranchName(recordInput: Record<string, unknown>): {
   // hostile workOrderId: an enumerable getter is never run, and its descriptor value
   // (undefined) arrives here as present-but-not-a-string (fix round 1).
   const branch = recordInput.branchName;
-  if (!isSafeBranchName(branch)) {
+  if (!isSafeLaneRunBranchName(branch)) {
     return { ok: false, error: 'LaneRun branchName must be a safe branch name' };
   }
   return { ok: true, branchName: branch as string };
@@ -560,13 +556,108 @@ function readOptionalProvenance(recordInput: Record<string, unknown>): {
   return { ok: true, provenance: parsed };
 }
 
+/** Read an optional winner attempt id and require it to belong to the run. */
+function readOptionalFanOutWinnerAttemptId(
+  recordInput: Record<string, unknown>,
+  attemptIds: readonly string[],
+): { ok: true; winnerAttemptId: string | null | undefined } | { ok: false; error: string } {
+  if (!Object.hasOwn(recordInput, 'fanOutWinnerAttemptId')) {
+    return { ok: true, winnerAttemptId: undefined };
+  }
+  const value = recordInput.fanOutWinnerAttemptId;
+  if (value === null) {
+    return { ok: true, winnerAttemptId: null };
+  }
+  const idFailure = idError('fanOutWinnerAttemptId', value);
+  if (idFailure !== null) {
+    return { ok: false, error: idFailure };
+  }
+  if (!attemptIds.includes(value as string)) {
+    return { ok: false, error: 'LaneRun fanOutWinnerAttemptId must belong to attemptIds' };
+  }
+  return { ok: true, winnerAttemptId: value as string };
+}
+
+/**
+ * Read the additive fan-out fields. They are all optional and default off:
+ * dependent fields exist only with `best-of-n`. Presence is decided by own
+ * keys, so an explicit undefined or an enumerable getter is refused rather
+ * than skipped. Cost: O(attemptIds) for the winner-membership check, bounded by
+ * LANE_RUN_MAX_ATTEMPTS (32).
+ */
+function readOptionalFanOutFields(
+  recordInput: Record<string, unknown>,
+  attemptIds: readonly string[],
+): {
+  ok: true;
+  fanOut: LaneRunFanOutMode | undefined;
+  fanOutN: number | undefined;
+  fanOutBudgetUsd: number | undefined;
+  fanOutWinnerAttemptId: string | null | undefined;
+} | { ok: false; error: string } {
+  const hasMode = Object.hasOwn(recordInput, 'fanOut');
+  const hasN = Object.hasOwn(recordInput, 'fanOutN');
+  const hasBudget = Object.hasOwn(recordInput, 'fanOutBudgetUsd');
+  const hasWinner = Object.hasOwn(recordInput, 'fanOutWinnerAttemptId');
+  const hasDependent = hasN || hasBudget || hasWinner;
+
+  if (!hasMode) {
+    if (hasDependent) {
+      return { ok: false, error: 'LaneRun fanOut fields require fanOut: best-of-n' };
+    }
+    return { ok: true, fanOut: undefined, fanOutN: undefined, fanOutBudgetUsd: undefined, fanOutWinnerAttemptId: undefined };
+  }
+
+  const fanOut = parseLaneRunFanOutMode(recordInput.fanOut);
+  if (fanOut === undefined) {
+    return { ok: false, error: 'LaneRun fanOut must be off or best-of-n' };
+  }
+  if (fanOut === 'off') {
+    if (hasDependent) {
+      return { ok: false, error: 'LaneRun fanOut fields require fanOut: best-of-n' };
+    }
+    return { ok: true, fanOut, fanOutN: undefined, fanOutBudgetUsd: undefined, fanOutWinnerAttemptId: undefined };
+  }
+
+  if (!hasN) {
+    return { ok: false, error: 'LaneRun fanOutN must be 2 or 3' };
+  }
+  const fanOutN = recordInput.fanOutN;
+  if (!Number.isSafeInteger(fanOutN) || (fanOutN as number) < FAN_OUT_MIN_N || (fanOutN as number) > FAN_OUT_MAX_N) {
+    return { ok: false, error: 'LaneRun fanOutN must be 2 or 3' };
+  }
+  if (!hasBudget) {
+    return { ok: false, error: 'LaneRun fanOutBudgetUsd must be a positive finite number' };
+  }
+  const fanOutBudgetUsd = recordInput.fanOutBudgetUsd;
+  if (typeof fanOutBudgetUsd !== 'number' || !Number.isFinite(fanOutBudgetUsd) || fanOutBudgetUsd <= 0) {
+    return { ok: false, error: 'LaneRun fanOutBudgetUsd must be a positive finite number' };
+  }
+  const winner = readOptionalFanOutWinnerAttemptId(recordInput, attemptIds);
+  if (!winner.ok) {
+    return { ok: false, error: winner.error };
+  }
+  return {
+    ok: true,
+    fanOut,
+    fanOutN: fanOutN as number,
+    fanOutBudgetUsd,
+    fanOutWinnerAttemptId: winner.winnerAttemptId,
+  };
+}
+
 /**
  * runPolicyRevision, branchName (KF-5a), baseBranch (CB1), provenance (CO28),
- * reviewTransportRetry (AB-TP4A) and seatEscalation (R7b2a): the last field checks of the body,
- * moved here (fix round 1) so createUnchecked stays under the file's complexity cap of 12.
- * Returns the first refusal, with the same messages as the inline checks it replaced.
+ * reviewTransportRetry (AB-TP4A), seatEscalation (R7b2a) and the additive
+ * fan-out fields: the last field checks of the body, moved here so
+ * createUnchecked stays under the file's complexity cap of 12. Returns the
+ * first refusal, with the same messages as the inline checks it replaced.
  */
-function readOptionalBranchFields(recordInput: Record<string, unknown>, isProxy: IsProxy): {
+function readOptionalBranchFields(
+  recordInput: Record<string, unknown>,
+  isProxy: IsProxy,
+  attemptIds: readonly string[],
+): {
   ok: true;
   branchName: string | undefined;
   baseBranch: BaseBranchValue | undefined;
@@ -574,6 +665,10 @@ function readOptionalBranchFields(recordInput: Record<string, unknown>, isProxy:
   reviewTransportRetry: LaneRunReviewRetryRecord | null | undefined;
   seatEscalation: LaneRunSeatEscalationRecord | null | undefined;
   ciUnreadable: LaneRunCiUnreadableRecord | null | undefined;
+  fanOut: LaneRunFanOutMode | undefined;
+  fanOutN: number | undefined;
+  fanOutBudgetUsd: number | undefined;
+  fanOutWinnerAttemptId: string | null | undefined;
 } | { ok: false; error: string } {
   const runPolicyRevisionError = idError('runPolicyRevision', recordInput.runPolicyRevision);
   if (runPolicyRevisionError !== null) {
@@ -603,6 +698,10 @@ function readOptionalBranchFields(recordInput: Record<string, unknown>, isProxy:
   if (!ciUnreadable.ok) {
     return { ok: false, error: ciUnreadable.error };
   }
+  const fanOutFields = readOptionalFanOutFields(recordInput, attemptIds);
+  if (!fanOutFields.ok) {
+    return { ok: false, error: fanOutFields.error };
+  }
   return {
     ok: true,
     ciUnreadable: ciUnreadable.ciUnreadable,
@@ -611,6 +710,10 @@ function readOptionalBranchFields(recordInput: Record<string, unknown>, isProxy:
     provenance: provenance.provenance,
     reviewTransportRetry: reviewTransportRetry.reviewTransportRetry,
     seatEscalation: seatEscalation.seatEscalation,
+    fanOut: fanOutFields.fanOut,
+    fanOutN: fanOutFields.fanOutN,
+    fanOutBudgetUsd: fanOutFields.fanOutBudgetUsd,
+    fanOutWinnerAttemptId: fanOutFields.fanOutWinnerAttemptId,
   };
 }
 
@@ -622,6 +725,10 @@ function optionalRecordFieldsOf(fields: {
   readonly reviewTransportRetry: LaneRunReviewRetryRecord | null | undefined;
   readonly seatEscalation: LaneRunSeatEscalationRecord | null | undefined;
   readonly ciUnreadable: LaneRunCiUnreadableRecord | null | undefined;
+  readonly fanOut: LaneRunFanOutMode | undefined;
+  readonly fanOutN: number | undefined;
+  readonly fanOutBudgetUsd: number | undefined;
+  readonly fanOutWinnerAttemptId: string | null | undefined;
 }): Partial<LaneRunRecord> {
   return {
     ...(fields.ciUnreadable === undefined ? {} : { ciUnreadable: fields.ciUnreadable }),
@@ -630,6 +737,12 @@ function optionalRecordFieldsOf(fields: {
     ...(fields.provenance === undefined ? {} : { provenance: fields.provenance }),
     ...(fields.reviewTransportRetry === undefined ? {} : { reviewTransportRetry: fields.reviewTransportRetry }),
     ...(fields.seatEscalation === undefined ? {} : { seatEscalation: fields.seatEscalation }),
+    ...(fields.fanOut === undefined ? {} : { fanOut: fields.fanOut }),
+    ...(fields.fanOutN === undefined ? {} : { fanOutN: fields.fanOutN }),
+    ...(fields.fanOutBudgetUsd === undefined ? {} : { fanOutBudgetUsd: fields.fanOutBudgetUsd }),
+    ...(fields.fanOutWinnerAttemptId === undefined
+      ? {}
+      : { fanOutWinnerAttemptId: fields.fanOutWinnerAttemptId }),
   };
 }
 
