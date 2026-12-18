@@ -1175,6 +1175,10 @@ describe('a receipt superseded by a citation re-review (CRI C7)', () => {
     new AssessHeadAcceptanceUseCase({ repo, attemptOwnerDecisionPort: NO_OWNER_DECISIONS }).assessHeadAcceptance({
       assessmentId: 'asm-1', candidateHeadSha: HEAD, policyRevision: 'pol-1',
     });
+  const disposition = (findingId: string, state: FindingDispositionRecord['state']): FindingDispositionRecord => ({
+    id: `fd-${findingId}`, assessmentId: 'asm-1', findingId, candidateHeadSha: HEAD, state, reason: 'r',
+    evidenceRef: 'evidence://r', recordedBy: 'orchestrator', recordedAtIso: '2026-10-16T00:00:00.000Z',
+  });
   const supersede = (repo: EvidenceAssessmentRepositoryPort) =>
     new RecordReviewSupersessionUseCase({ repo }).recordReviewSupersession({
       assessmentId: 'asm-1', receiptId: 'rr-1', candidateHeadSha: HEAD, supersedingReviewKey: 'run/r0/code-review/0@aaaaaaaaaaaa/retry1',
@@ -1202,6 +1206,28 @@ describe('a receipt superseded by a citation re-review (CRI C7)', () => {
   it('a passing receipt recorded BEFORE the superseded one does not clear it', async () => {
     const earlierPass = secondOf('pass', []);
     const repo = new InMemoryAssessmentRepo([sampleRecord({ reviewReceipts: [earlierPass, { ...failed, id: 'rr-1' }] })]);
+    await supersede(repo);
+    expect((await assessOf(repo)).outcome).toBe('blocked');
+  });
+
+  it('the re-review fails only on findings all resolved out-of-scope: the superseded receipt clears and the head is accepted', async () => {
+    const repo = new InMemoryAssessmentRepo([
+      sampleRecord({
+        reviewReceipts: [failed, secondOf('fail', [finding('rr-2:f-1')])],
+        findingDispositions: [disposition('rr-2:f-1', 'out-of-scope')],
+      }),
+    ]);
+    await supersede(repo);
+    expect((await assessOf(repo)).outcome).toBe('accepted');
+  });
+
+  it('a re-review failing on a finding resolved as fixed does not clear the superseded receipt', async () => {
+    const repo = new InMemoryAssessmentRepo([
+      sampleRecord({
+        reviewReceipts: [failed, secondOf('fail', [finding('rr-2:f-1')])],
+        findingDispositions: [disposition('rr-2:f-1', 'fixed')],
+      }),
+    ]);
     await supersede(repo);
     expect((await assessOf(repo)).outcome).toBe('blocked');
   });

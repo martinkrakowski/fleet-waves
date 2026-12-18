@@ -71,8 +71,8 @@ export function parkLabelOf(entries: readonly LaneRunJournalEntryRecord[], runId
 
 /**
  * C7: true when the run's latest code-review head had a citation re-review and the re-review's
- * citations resolved (the fabricated finding is gone). A re-review that repeated an invalid citation
- * (`citation-stands`) never clears it.
+ * citations resolved and it passed (the fabricated finding is gone). A re-review that failed on valid
+ * blockers, or repeated an invalid citation (`citation-stands`), never clears it.
  */
 export function citationClearedAtLatestReviewHead(
   entries: readonly LaneRunJournalEntryRecord[],
@@ -106,7 +106,8 @@ export function citationClearedAtLatestReviewHead(
     return false;
   }
   const last = results[results.length - 1]!;
-  return (last.reasonCode === 'review-passed' || last.reasonCode === 'review-failed') && last.detail !== REVIEW_CITATION_STANDS_DETAIL;
+  // A re-review that fails on valid blockers did not clear anything: only a passing one does.
+  return last.reasonCode === 'review-passed' && last.detail !== REVIEW_CITATION_STANDS_DETAIL;
 }
 
 /** The park reasons a review verdict causes: only these can be a citation-cleared false positive. */
