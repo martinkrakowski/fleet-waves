@@ -1,17 +1,29 @@
 /**
- * Capacity-change notices: the capacity the last plan assumed (`previous`) against the capacity now
- * (`current`), reduced to one fixed-code notice per host that differs and the assumed free slots
- * before and after. Pure and deterministic: no I/O, no clock, no input mutation, never throws. Untrusted
- * input is read once through the shared snapshot, and every refusal is the fixed `invalid-input` code;
- * no input string or key is echoed. Cost: `O(H log H)` for `H <= 64` hosts per snapshot, the bound being
- * enforced by the snapshot limits before any scan.
+ * WUO8: the pure detector of a capacity change — the capacity the last plan assumed against the
+ * capacity now. On 2026-12-15 solstice returned at 15:04 and the orchestrator still believed it was
+ * drained at 17:20; this unit is the detector for that. It notices and it does nothing else: no
+ * attention item is raised here, no file is written, no installation is read.
+ *
+ * Pure: no I/O, no clock, no randomness, never throws, never mutates its input. The untrusted input
+ * is read exactly once, through `snapshotPlainData`; every later read is of that frozen snapshot, so
+ * no getter and no Proxy trap runs. Every refusal is the fixed typed result
+ * `{ ok: false, reason: 'invalid-input' }`: no input string, key or value is ever echoed.
+ *
+ * Cost: `O(H log H)` for `H <= 64` hosts per snapshot, the bound being enforced by the snapshot limits
+ * before any scan.
  */
 
-import { snapshotPlainData, type IsProxy, type PlainDataLimits } from '@fleet/shared';
+import { snapshotPlainData } from '@fleet/shared';
+import type { IsProxy, PlainDataLimits } from '@fleet/shared';
+import { readBoundedDenseArray, readExactPlainRecord } from './plain-record-reads.js';
 
+/** The hosts one capacity snapshot may name. */
 export const CAPACITY_MAX_HOSTS = 64;
+
+/** The lanes one host may offer. */
 export const CAPACITY_MAX_LANES = 64;
 
+/** The fixed codes a capacity notice carries; no notice carries free text. */
 export type CapacityNoticeCode =
   | 'host-added'
   | 'host-drained'
@@ -20,8 +32,9 @@ export type CapacityNoticeCode =
   | 'lanes-changed';
 
 /**
- * One changed host. `from` and `to` are the eligibility for `host-drained` and `host-undrained`, and the
- * `maxLanes` for `lanes-changed`; `host-added` is `null` to `maxLanes` and `host-removed` `maxLanes` to `null`.
+ * One changed host. `from` and `to` are the eligibility for `host-drained` and `host-undrained`, and
+ * the `maxLanes` for `lanes-changed`, `host-added` and `host-removed`; the side a host is absent from
+ * is null.
  */
 export interface CapacityNotice {
   readonly host: string;
@@ -30,92 +43,101 @@ export interface CapacityNotice {
   readonly to: boolean | number | null;
 }
 
+/** The notices of one capacity change and the free slots before and after it. */
 export interface CapacityChange {
   readonly notices: readonly CapacityNotice[];
-  /** Sum of `maxLanes` over the eligible hosts of `previous`. */
+  /** The free slots the last plan assumed: the `maxLanes` of the eligible hosts of `previous`. */
   readonly slotsBefore: number;
-  /** Sum of `maxLanes` over the eligible hosts of `current`. */
+  /** The free slots now: the `maxLanes` of the eligible hosts of `current`. */
   readonly slotsAfter: number;
 }
 
+/** The typed outcome: the change, or the one refusal code. */
 export type CapacityChangeResult =
   | { readonly ok: true; readonly change: CapacityChange }
   | { readonly ok: false; readonly reason: 'invalid-input' };
 
+/** What one host of one capacity snapshot declares. */
 interface HostCapacity {
+  readonly name: string;
   readonly eligible: boolean;
   readonly maxLanes: number;
 }
 
-type HostTable = ReadonlyMap<string, HostCapacity>;
-
-const CAPACITY_LIMITS: PlainDataLimits = {
+/**
+ * The bounds of the one snapshot: an envelope of two snapshots of at most 64 hosts each, every host
+ * three keys, a host name no longer than 256 characters, and a shape no deeper than the envelope,
+ * the snapshot, the host array and the host record.
+ */
+const CAPACITY_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 5,
   maxKeys: 12,
   maxArrayLength: CAPACITY_MAX_HOSTS,
   maxNodes: 4096,
   maxStringLength: 256,
-};
+});
 
-const INVALID_INPUT: CapacityChangeResult = Object.freeze({ ok: false, reason: 'invalid-input' });
+/** The one refusal: a fixed code, never an echo of the input. */
+const INVALID: CapacityChangeResult = Object.freeze({ ok: false, reason: 'invalid-input' });
+
 const ENVELOPE_KEYS: readonly string[] = ['previous', 'current'];
 const SNAPSHOT_KEYS: readonly string[] = ['hosts'];
 const HOST_KEYS: readonly string[] = ['name', 'eligible', 'maxLanes'];
 
-function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/** True when `record` has exactly the own keys in `keys`. */
-function hasExactKeys(record: Readonly<Record<string, unknown>>, keys: readonly string[]): boolean {
-  const own = Object.keys(record);
-  return own.length === keys.length && keys.every((key) => own.includes(key));
-}
-
-/** The hosts of one snapshot keyed by name, or null when anything about it is malformed or duplicated. */
-function readHostTable(value: unknown): HostTable | null {
-  if (!isRecord(value) || !hasExactKeys(value, SNAPSHOT_KEYS)) {
+/**
+ * What one host declares, or null when the host is malformed: a name that is not a non-empty string,
+ * an eligibility that is not a boolean, or a lane count that is not an integer in `0..64`.
+ */
+function readHostCapacity(value: unknown): HostCapacity | null {
+  const record = readExactPlainRecord(value, HOST_KEYS);
+  if (record === null) {
     return null;
   }
-  const hosts = value.hosts;
-  if (!Array.isArray(hosts) || hosts.length > CAPACITY_MAX_HOSTS) {
+  const { name, eligible, maxLanes } = record;
+  if (typeof name !== 'string' || name.length === 0 || typeof eligible !== 'boolean') {
+    return null;
+  }
+  if (
+    typeof maxLanes !== 'number'
+    || !Number.isInteger(maxLanes)
+    || maxLanes < 0
+    || maxLanes > CAPACITY_MAX_LANES
+  ) {
+    return null;
+  }
+  return { name, eligible, maxLanes };
+}
+
+/**
+ * The hosts of one capacity snapshot keyed by name, or null when the snapshot is malformed: a host
+ * that does not declare exactly the three fields, or a name two hosts of one snapshot share.
+ */
+function readHostTable(value: unknown): ReadonlyMap<string, HostCapacity> | null {
+  const snapshot = readExactPlainRecord(value, SNAPSHOT_KEYS);
+  if (snapshot === null) {
+    return null;
+  }
+  const hosts = readBoundedDenseArray(snapshot.hosts, CAPACITY_MAX_HOSTS);
+  if (hosts === null) {
     return null;
   }
   const table = new Map<string, HostCapacity>();
-  for (const host of hosts as readonly unknown[]) {
-    if (!isRecord(host) || !hasExactKeys(host, HOST_KEYS)) {
+  for (const item of hosts.array) {
+    const capacity = readHostCapacity(item);
+    if (capacity === null || table.has(capacity.name)) {
       return null;
     }
-    const { name, eligible, maxLanes } = host;
-    if (
-      typeof name !== 'string' ||
-      name.length === 0 ||
-      typeof eligible !== 'boolean' ||
-      typeof maxLanes !== 'number' ||
-      !Number.isInteger(maxLanes) ||
-      maxLanes < 0 ||
-      maxLanes > CAPACITY_MAX_LANES ||
-      table.has(name)
-    ) {
-      return null;
-    }
-    table.set(name, { eligible, maxLanes });
+    table.set(capacity.name, capacity);
   }
   return table;
 }
 
-function eligibleSlots(table: HostTable): number {
-  let slots = 0;
-  for (const host of table.values()) {
-    if (host.eligible) {
-      slots += host.maxLanes;
-    }
-  }
-  return slots;
-}
-
-/** The one notice for a host present in both snapshots, or null when nothing changed. */
-function noticeForPair(host: string, before: HostCapacity, after: HostCapacity): CapacityNotice | null {
+/**
+ * The notice for a host both snapshots name, or null when its capacity did not change. An eligibility
+ * change is the notice: a host that was drained and is eligible again is one undrain, not a drain and
+ * a lane change.
+ */
+function noticeForChangedHost(host: string, before: HostCapacity, after: HostCapacity): CapacityNotice | null {
   if (before.eligible !== after.eligible) {
     return {
       host,
@@ -130,73 +152,84 @@ function noticeForPair(host: string, before: HostCapacity, after: HostCapacity):
   return null;
 }
 
-function compareText(left: string, right: string): number {
-  if (left < right) return -1;
-  return left > right ? 1 : 0;
-}
-
+/** Notices are ordered by host name and then by code, both in code-unit order. */
 function compareNotices(left: CapacityNotice, right: CapacityNotice): number {
-  return compareText(left.host, right.host) || compareText(left.code, right.code);
+  if (left.host !== right.host) {
+    return left.host < right.host ? -1 : 1;
+  }
+  if (left.code !== right.code) {
+    return left.code < right.code ? -1 : 1;
+  }
+  return 0;
 }
 
-function buildNotices(previous: HostTable, current: HostTable): CapacityNotice[] {
-  const notices: CapacityNotice[] = [];
-  for (const [host, before] of previous) {
-    const after = current.get(host);
-    if (after === undefined) {
-      notices.push({ host, code: 'host-removed', from: before.maxLanes, to: null });
-      continue;
-    }
-    const notice = noticeForPair(host, before, after);
-    if (notice !== null) {
-      notices.push(notice);
+/** The free slots a snapshot assumes: the `maxLanes` of every eligible host. */
+function assumedFreeSlots(table: ReadonlyMap<string, HostCapacity>): number {
+  let slots = 0;
+  for (const host of table.values()) {
+    if (host.eligible) {
+      slots += host.maxLanes;
     }
   }
-  for (const [host, after] of current) {
-    if (!previous.has(host)) {
-      notices.push({ host, code: 'host-added', from: null, to: after.maxLanes });
-    }
-  }
-  return notices.sort(compareNotices);
+  return slots;
 }
 
 /**
- * Compares the capacity the last plan assumed with the capacity now. Input is `{ previous, current }`, each
- * `{ hosts: [{ name, eligible, maxLanes }] }` (`eligible` a boolean, `maxLanes` an integer 0..64, at most 64
- * uniquely named hosts per snapshot). An empty `previous.hosts` is not a refusal: every current host is
- * `host-added`. Refuses with `{ ok: false, reason: 'invalid-input' }` and never throws: `null`, `undefined`,
- * a non-record, a wrong type, an extra or missing or prototype-polluting key, an array hole, a Proxy, an
+ * The notices of the change from the capacity the last plan assumed to the capacity now, and the free
+ * slots before and after it. The input is `{ previous, current }`, each `{ hosts }` where `hosts` is an
+ * array of `{ name, eligible, maxLanes }` (`eligible` a boolean, `maxLanes` an integer in `0..64`, at
+ * most 64 uniquely named hosts per snapshot). An empty `previous.hosts` is no earlier plan, not a
+ * refusal: every current host is reported as `host-added`.
+ *
+ * Refuses with `{ ok: false, reason: 'invalid-input' }` and never throws: `null`, `undefined`, a
+ * non-record, a wrong type, an extra, missing or prototype-polluting key, an array hole, a Proxy, an
  * accessor, an enormous array, a duplicate host name, more than 64 hosts, or no `isProxy` detector.
- * `isProxy` is the detector (production: `types.isProxy` from `node:util`, injected because the domain may
- * not import it); without one the input cannot be shown to hold no Proxy, so it is refused.
+ * `isProxy` is the detector (production: `types.isProxy` from `node:util`, injected because the domain
+ * may not import it); without one the input cannot be shown to hold no Proxy, so it is refused.
  */
 export function detectCapacityChange(input: unknown, isProxy?: IsProxy): CapacityChangeResult {
   try {
     if (typeof isProxy !== 'function') {
-      return INVALID_INPUT;
+      return INVALID;
     }
     const snapshot = snapshotPlainData(input, isProxy, CAPACITY_LIMITS);
     if (!snapshot.ok) {
-      return INVALID_INPUT;
+      return INVALID;
     }
-    const envelope = snapshot.value;
-    if (!isRecord(envelope) || !hasExactKeys(envelope, ENVELOPE_KEYS)) {
-      return INVALID_INPUT;
+    const envelope = readExactPlainRecord(snapshot.value, ENVELOPE_KEYS);
+    if (envelope === null) {
+      return INVALID;
     }
     const previous = readHostTable(envelope.previous);
     const current = readHostTable(envelope.current);
     if (previous === null || current === null) {
-      return INVALID_INPUT;
+      return INVALID;
     }
-    return {
-      ok: true,
-      change: {
-        notices: buildNotices(previous, current),
-        slotsBefore: eligibleSlots(previous),
-        slotsAfter: eligibleSlots(current),
-      },
-    };
+    const notices: CapacityNotice[] = [];
+    for (const [name, before] of previous) {
+      const after = current.get(name);
+      if (after === undefined) {
+        notices.push(Object.freeze({ host: name, code: 'host-removed', from: before.maxLanes, to: null }));
+        continue;
+      }
+      const notice = noticeForChangedHost(name, before, after);
+      if (notice !== null) {
+        notices.push(Object.freeze(notice));
+      }
+    }
+    for (const [name, after] of current) {
+      if (!previous.has(name)) {
+        notices.push(Object.freeze({ host: name, code: 'host-added', from: null, to: after.maxLanes }));
+      }
+    }
+    notices.sort(compareNotices);
+    const change: CapacityChange = Object.freeze({
+      notices: Object.freeze(notices),
+      slotsBefore: assumedFreeSlots(previous),
+      slotsAfter: assumedFreeSlots(current),
+    });
+    return Object.freeze({ ok: true, change });
   } catch {
-    return INVALID_INPUT;
+    return INVALID;
   }
 }
