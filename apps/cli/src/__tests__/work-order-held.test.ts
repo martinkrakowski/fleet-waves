@@ -237,7 +237,11 @@ describe('work-order held (PT1ca)', () => {
     const forge = newForge();
     const { runtime } = makeRuntime(forge);
     await registerProfile(runtime);
-    expect((await register(runtime, 'wo-active-1', 'packages/example-active', ['--now-iso', T0])).code).toBe(0);
+    // The blocker is a live order: registered moments ago by the server clock (under 10 minutes), so
+    // the same-lane supersede rule (CB52) does not apply; a fixed old timestamp would make it idle.
+    expect(
+      (await register(runtime, 'wo-active-1', 'packages/example-active', ['--now-iso', new Date().toISOString()])).code,
+    ).toBe(0);
     const refused = await register(runtime, 'wo-active-2', 'packages/example-active/src', ['--now-iso', T0]);
     expect(refused.code).toBe(1);
     expect(JSON.parse(refused.out)).toMatchObject({
