@@ -23,6 +23,12 @@ import {
   parseWorkOrderRisk,
 } from '../../domain/execution-records.js';
 import type { ActionJournalEntryRecord, PlanRef, WorkOrderRecord } from '../../domain/execution-records.js';
+import {
+  DEFAULT_RUNLESS_APPROVED_GRACE_MINUTES,
+  isRunlessApproved,
+  staleRunlessApprovedWorkOrders,
+  workOrderIdsNamedByRuns,
+} from '../../domain/work-order-expiry.js';
 import { parseBriefDepends, resolveBriefDependsWorkOrderIds } from '../../domain/brief-answer.js';
 import {
   DEFAULT_BASE_BRANCH,
@@ -115,6 +121,12 @@ export interface RegisterWorkOrderDependencies {
   /** Budget of the whole open-pull-request check (default 30000, clamped to 1..120000). */
   readonly overlapCheckBudgetMs?: number;
   readonly maxOpenPullRequestsChecked?: number;
+  /**
+   * CB52: minutes an approved work order may have no run before it stops counting toward path
+   * overlap (default 360). Needs `runRepo`; without it, or when the run list cannot be read, no
+   * run-less order is released from the check (fail closed).
+   */
+  readonly runlessApprovedGraceMinutes?: number;
   /** Optional sink for attention codes recorded during registration (ids and codes only). */
   readonly recordAttentionCode?: (code: string) => Promise<void> | void;
   readonly recordAttention?: (code: string) => Promise<void> | void;
@@ -816,8 +828,9 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     }
     const context: OverlapContext = { ...baseContext, staleRecord: heldCheck.staleRecord };
 
+    const runlessReleased = await this.runlessOrdersNoLongerBlocking(existing, request.workOrderId, nowIso);
     const activeOrders = existing
-      .filter((order) => isActiveWorkOrder(order.state))
+      .filter((order) => isActiveWorkOrder(order.state) && !runlessReleased.has(order.id))
       .sort((left, right) => compareCodeUnits(left.id, right.id));
     for (const order of activeOrders) {
       const orderPaths: string[] = [];
@@ -1428,6 +1441,45 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       }
     }
     return null;
+  }
+
+  /**
+   * CB52: the approved work orders with no run that no longer hold their paths against this
+   * registration: one of the same unit (the new registration supersedes it), or one older than the
+   * grace. A live order, one any run names, and every order when the runs cannot be read, still block.
+   */
+  private async runlessOrdersNoLongerBlocking(
+    existing: readonly WorkOrderRecord[],
+    workOrderId: string,
+    nowIso: string,
+  ): Promise<ReadonlySet<string>> {
+    const released = new Set<string>();
+    const deps = this.deps;
+    if (deps?.runRepo === undefined) {
+      return released;
+    }
+    let withRuns: ReadonlySet<string>;
+    try {
+      withRuns = workOrderIdsNamedByRuns(await deps.runRepo.list());
+    } catch {
+      return released;
+    }
+    const unit = parseUnitPrefixAndSuffix(workOrderId);
+    for (const order of existing) {
+      if (
+        unit !== null &&
+        order.id !== workOrderId &&
+        isRunlessApproved(order, withRuns) &&
+        parseUnitPrefixAndSuffix(order.id)?.unitPrefix === unit.unitPrefix
+      ) {
+        released.add(order.id);
+      }
+    }
+    const grace = deps.runlessApprovedGraceMinutes ?? DEFAULT_RUNLESS_APPROVED_GRACE_MINUTES;
+    for (const order of staleRunlessApprovedWorkOrders(existing, withRuns, nowIso, grace)) {
+      released.add(order.id);
+    }
+    return released;
   }
 
   /**

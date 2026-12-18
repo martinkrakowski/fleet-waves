@@ -14,7 +14,14 @@ import type {
   InspectLaneRunsResult,
   LaneRunSeatEscalationView,
   LaneRunStatusView,
+  StaleApprovedWorkOrderView,
 } from '../ports/in/InspectLaneRunsPort.in-port.js';
+import {
+  DEFAULT_RUNLESS_APPROVED_GRACE_MINUTES,
+  staleRunlessApprovedWorkOrders,
+  workOrderIdsNamedByRuns,
+} from '../../domain/work-order-expiry.js';
+import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import { CRASHED_START_GRACE_MINUTES } from '../ports/in/InspectLaneRunsPort.in-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
@@ -85,6 +92,36 @@ export interface InspectLaneRunsDependencies {
   /** Read the held capacity reservations (AD-2); optional so unwired callers keep today's shape. */
   readonly executionJournal?: Pick<ExecutionJournalPort, 'listActiveReservations'> &
     Partial<Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'>>;
+  /** CB52: lists approved work orders to report the stale run-less ones; optional so unwired callers keep today's shape. */
+  readonly workOrderRepo?: Pick<WorkOrderRepositoryPort, 'listWorkOrdersByProject'>;
+  /** CB52: grace in minutes before a run-less approved order is reported stale (default 360). */
+  readonly staleApprovedGraceMinutes?: number;
+}
+
+/** CB52: the stale run-less approved work orders; empty when unwired or unreadable (status stays read-only). */
+async function staleApprovedOf(
+  deps: InspectLaneRunsDependencies,
+  allRuns: readonly LaneRunRecord[],
+  nowIso: string,
+): Promise<readonly StaleApprovedWorkOrderView[]> {
+  if (deps.workOrderRepo === undefined) {
+    return [];
+  }
+  try {
+    const orders = await deps.workOrderRepo.listWorkOrdersByProject();
+    const nowMs = Date.parse(nowIso);
+    return staleRunlessApprovedWorkOrders(
+      orders,
+      workOrderIdsNamedByRuns(allRuns),
+      nowIso,
+      deps.staleApprovedGraceMinutes ?? DEFAULT_RUNLESS_APPROVED_GRACE_MINUTES,
+    ).map((order) => ({
+      workOrderId: order.id,
+      ageMinutes: Math.floor((nowMs - Date.parse(order.updatedAtIso)) / 60_000),
+    }));
+  } catch {
+    return [];
+  }
 }
 
 /** A run lease record with its lapsed flag; null stays null. */
@@ -461,6 +498,12 @@ export class InspectLaneRunsUseCase implements InspectLaneRunsPort {
       request.nowIso,
     );
 
+    const stale = await staleApprovedOf(
+      this.deps,
+      request.runId === undefined ? known : await this.deps.runRepo.list(),
+      request.nowIso,
+    );
+
     return {
       outcome: 'listed',
       halt: halt.state,
@@ -468,6 +511,7 @@ export class InspectLaneRunsUseCase implements InspectLaneRunsPort {
       runs,
       crashedStarts: crashed.views,
       ...(crashed.incomplete ? { crashedStartsIncomplete: true } : {}),
+      ...(stale.length > 0 ? { staleApprovedWorkOrders: stale } : {}),
     };
   }
 }

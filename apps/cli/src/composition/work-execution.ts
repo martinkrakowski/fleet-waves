@@ -838,6 +838,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       profileRead,
       lanePlanRepo: lanePlanRepository,
       heldWorkOrderRepo: heldWorkOrderRepository,
+      runRepo: laneRunRepo,
       computeDigest: sha256HexDigest,
       isProxy: types.isProxy,
     }),
