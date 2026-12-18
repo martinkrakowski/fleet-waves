@@ -201,6 +201,7 @@ function stepKey(parts: {
   readonly seatIndex: number;
   readonly attemptOrdinal: number | null;
   readonly head12: string | null;
+  readonly retry?: number;
 }): string {
   const built = buildLaneRunStepKey({
     runId: RUN_ID,
@@ -209,7 +210,7 @@ function stepKey(parts: {
     seatIndex: parts.seatIndex,
     attemptOrdinal: parts.attemptOrdinal,
     head12: parts.head12,
-    retry: null,
+    retry: parts.retry ?? null,
   });
   expect(built.ok).toBe(true);
   if (!built.ok) {
@@ -1026,6 +1027,60 @@ describe('AdvanceLaneRunUseCase push act (K6-6)', () => {
     expect(harness.forgeRequests).toEqual([]);
     const entries = await harness.runJournal.listForRun(RUN_ID);
     expect(entries.filter((entry) => entry.kind === 'intent' && entry.key === pushKey())).toHaveLength(1);
+  });
+
+  it('CB49: a push intent abandoned by an operator resume while the PR shows another head pushes once more under a retry key', async () => {
+    const harness = await pushingHarness();
+    harness.setForgeReadAnswer({
+      outcome: 'found',
+      pullRequest: {
+        number: 7,
+        state: 'open',
+        mergeState: 'clean',
+        headSha: MOVED_COMMIT,
+        headRef: 'wt-example-1',
+        isCrossRepository: false,
+        headRepositoryOwner: 'example-owner',
+        baseRef: 'main',
+        mergedAtIso: null,
+        closedAtIso: null,
+        mergeCommitSha: null,
+      },
+    });
+    await appendIntent(harness, pushKey(), null, NOW);
+    await appendResult(harness, pushKey(), 'overtaken', 'intent-abandoned-by-operator', NOW);
+    const retryKey = stepKey({ round: 0, step: 'push', seatIndex: 0, attemptOrdinal: null, head12: HEAD12, retry: 1 });
+    expect(parseLaneRunKey(retryKey)).not.toBeNull();
+    const result = await advance(harness);
+    expect(result).toMatchObject({ outcome: 'acted', step: 'push', key: retryKey });
+    expect(harness.forgeRequests).toHaveLength(1);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries.filter((entry) => entry.kind === 'intent' && entry.key === pushKey())).toHaveLength(1);
+    expect(entries.filter((entry) => entry.kind === 'intent' && entry.key === retryKey)).toHaveLength(1);
+  });
+
+  it('CB49: a push key closed by anything but an operator abandonment gets no retry key', async () => {
+    const harness = await pushingHarness();
+    harness.setForgeReadAnswer({
+      outcome: 'found',
+      pullRequest: {
+        number: 7,
+        state: 'open',
+        mergeState: 'clean',
+        headSha: MOVED_COMMIT,
+        headRef: 'wt-example-1',
+        isCrossRepository: false,
+        headRepositoryOwner: 'example-owner',
+        baseRef: 'main',
+        mergedAtIso: null,
+        closedAtIso: null,
+        mergeCommitSha: null,
+      },
+    });
+    await appendIntent(harness, pushKey(), null, NOW);
+    await appendResult(harness, pushKey(), 'refused', 'forge-refused', NOW);
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'push' });
+    expect(harness.forgeRequests).toEqual([]);
   });
 
   it('test 13b: a push key whose latest result is uncertain parks ambiguous with no new intent, grant or forge call', async () => {
