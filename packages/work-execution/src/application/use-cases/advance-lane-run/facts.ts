@@ -752,7 +752,7 @@ export function implementerSeatOf(
   }
   // R7b: the escalation fix round runs on the configured escalation seat and
   // on no other. A seat that is not in the plan's fix seats (or a key that is
-  // no longer configured) is no seat, which parks `seat-plan-exhausted`.
+  // no longer configured) is no seat, which parks the resumable `escalation-seat-unavailable`.
   if (laneRunSeatEscalated(entries, record.runId)) {
     // R7b2a: a failed escalation attempt never pivots to another fix seat: the
     // park that follows is final (`seat-plan-exhausted`).
