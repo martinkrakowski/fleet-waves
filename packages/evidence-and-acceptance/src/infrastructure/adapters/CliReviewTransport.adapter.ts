@@ -17,7 +17,10 @@ import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { RunIndependentReviewRequest } from '../../application/ports/out/IndependentReviewPort.out-port.js';
+import type {
+  ReviewTransportDiagnostic,
+  RunIndependentReviewRequest,
+} from '../../application/ports/out/IndependentReviewPort.out-port.js';
 import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
 import { resolveReviewBase } from './ReviewBaseGuard.js';
 import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
@@ -26,6 +29,7 @@ import type { IndependentReviewTransportResult } from './IndependentReviewAdapte
 import {
   DEFAULT_REVIEW_TIMEOUT_MS,
   MAX_RAW_OUTPUT_LENGTH,
+  MAX_TRANSPORT_STDERR_BYTES,
   parseReviewReply,
   parseReviewReplyStrict,
   REVIEW_KNOWN_FALSE_POSITIVES,
@@ -509,6 +513,89 @@ function unwrapCliStdout(stdout: string, isAgy: boolean, isGrok: boolean): strin
   return stdout;
 }
 
+const SIGNAL_NAME_PATTERN = /^SIG[A-Z0-9]{1,12}$/;
+const SPAWN_ERROR_CODE_PATTERN = /^[A-Z0-9_]{1,32}$/;
+const TIMEOUT_ERROR_PATTERN = /timed?\s*out|timeout/i;
+
+interface CliSpawnOutcomeSnapshot {
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly stdout: string | null;
+  readonly stderr: string | null;
+  readonly error: string | null;
+  readonly errorCode: string | null;
+  readonly timedOut: boolean;
+}
+
+/** Read one outcome field without letting a hostile getter escape. */
+function safeOutcomeRead<T>(read: () => T): T | null {
+  try {
+    const value = read();
+    return value === undefined ? null : value;
+  } catch {
+    return null;
+  }
+}
+
+/** Snapshot the spawn outcome so every later read uses the same safe value. */
+function snapshotSpawnOutcome(outcome: SpawnRunOutcome): CliSpawnOutcomeSnapshot {
+  const exitCode = safeOutcomeRead(() => outcome.exitCode);
+  const signal = safeOutcomeRead(() => outcome.signal);
+  const stdout = safeOutcomeRead(() => outcome.stdout);
+  const stderr = safeOutcomeRead(() => outcome.stderr);
+  const error = safeOutcomeRead(() => outcome.error);
+  const errorCode = safeOutcomeRead(() => outcome.errorCode);
+  return {
+    exitCode: typeof exitCode === 'number' && Number.isFinite(exitCode) ? exitCode : null,
+    signal: typeof signal === 'string' ? signal : null,
+    stdout: typeof stdout === 'string' ? stdout : null,
+    stderr: typeof stderr === 'string' ? stderr : null,
+    error: typeof error === 'string' ? error : null,
+    errorCode: typeof errorCode === 'string' ? errorCode : null,
+    timedOut: typeof error === 'string' && TIMEOUT_ERROR_PATTERN.test(error),
+  };
+}
+
+/** Cap stderr at the transport boundary without trusting its UTF-8 bytes. */
+function capTransportStderr(stderr: string): string {
+  try {
+    if (Buffer.byteLength(stderr, 'utf8') <= MAX_TRANSPORT_STDERR_BYTES) {
+      return stderr;
+    }
+    return Buffer.from(stderr, 'utf8').subarray(0, MAX_TRANSPORT_STDERR_BYTES).toString('utf8');
+  } catch {
+    return stderr.slice(0, MAX_TRANSPORT_STDERR_BYTES);
+  }
+}
+
+/** The bounded stderr, or a fixed token made only from closed metadata. */
+function diagnosticStderr(snapshot: CliSpawnOutcomeSnapshot): string | null {
+  if (snapshot.stderr === null) {
+    return null;
+  }
+  if (snapshot.stderr !== '') {
+    return capTransportStderr(snapshot.stderr);
+  }
+  if (snapshot.signal !== null && SIGNAL_NAME_PATTERN.test(snapshot.signal)) {
+    return `signal:${snapshot.signal}`;
+  }
+  if (snapshot.errorCode !== null && SPAWN_ERROR_CODE_PATTERN.test(snapshot.errorCode)) {
+    return `spawn-error:${snapshot.errorCode}`;
+  }
+  return null;
+}
+
+/** The bounded transport diagnostic of one CLI spawn outcome. */
+function cliTransportDiagnostic(snapshot: CliSpawnOutcomeSnapshot): ReviewTransportDiagnostic {
+  const stdoutEmpty = snapshot.stdout === null ? null : snapshot.stdout.trim() === '';
+  return {
+    exitCode: snapshot.exitCode,
+    timedOut: snapshot.timedOut,
+    stderr: diagnosticStderr(snapshot),
+    stdoutEmpty,
+  };
+}
+
 /** Steps 7 and 8: a failed command, an empty answer or a one-line manual answer is a failed review, never a pass. */
 function parseAndValidateOutcomeText(
   outcome: SpawnRunOutcome,
@@ -516,19 +603,20 @@ function parseAndValidateOutcomeText(
   isGrok: boolean,
   kind: RunIndependentReviewRequest['kind'],
 ): string {
+  const snapshot = snapshotSpawnOutcome(outcome);
   // A non-zero exit is a failed review; a timeout-shaped failure is a
   // `timeout`, anything else a `transport` failure.
-  if (outcome.exitCode !== 0) {
-    const code = String(outcome.exitCode);
-    const detail = outcome.stderr || outcome.error || '';
-    const timedOut = outcome.error !== undefined && /timed?\s*out|timeout/i.test(outcome.error);
+  if (snapshot.exitCode !== 0) {
+    const code = String(snapshot.exitCode);
+    const detail = snapshot.stderr || snapshot.error || '';
     throw new ReviewTransportError(
       `reviewer CLI failed with exit code ${code}: ${detail}`,
-      timedOut ? 'timeout' : 'transport',
+      snapshot.timedOut ? 'timeout' : 'transport',
+      cliTransportDiagnostic(snapshot),
     );
   }
 
-  const text = unwrapCliStdout(outcome.stdout, isAgy, isGrok);
+  const text = unwrapCliStdout(snapshot.stdout ?? '', isAgy, isGrok);
   const nonBlankLines = text.split(/\r?\n/).filter((line) => line.trim() !== '');
   if (nonBlankLines.length === 0) {
     throw new Error('reviewer CLI returned an empty response');

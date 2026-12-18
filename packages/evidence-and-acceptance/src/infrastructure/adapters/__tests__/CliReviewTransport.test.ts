@@ -23,13 +23,15 @@ import {
 } from '../CliReviewTransport.adapter.js';
 import {
   DEFAULT_REVIEW_TIMEOUT_MS,
+  MAX_TRANSPORT_STDERR_BYTES,
   REVIEW_CHECKLIST,
   REVIEW_KNOWN_FALSE_POSITIVES,
   REVIEW_REPLY_CONTRACT,
+  ReviewTransportError,
   UNSUPPORTED_REVIEW_KIND_REASON,
 } from '../OcmReviewTransport.adapter.js';
 import type { ReviewLocation } from '../ReviewTransportRouter.js';
-import type { SpawnRunOptions } from '../spawn-run.js';
+import type { SpawnRunOptions, SpawnRunOutcome } from '../spawn-run.js';
 
 // CB7: a non-empty refusal carries the per-label cause token
 // `unparseable-verdict-<label>`; the bare token stays only on receipts
@@ -114,6 +116,19 @@ function buildHarness(overrides: Partial<CliReviewTransportOptions> = {}): Harne
   });
 
   return { transport, spawnCalls, capturedPrompts, scratchDirs };
+}
+
+async function captureReviewTransportError(
+  transport: Harness['transport'],
+): Promise<ReviewTransportError> {
+  let failure: unknown;
+  try {
+    await transport(BASE_REQUEST);
+  } catch (error) {
+    failure = error;
+  }
+  expect(failure).toBeInstanceOf(ReviewTransportError);
+  return failure as ReviewTransportError;
 }
 
 describe('CliReviewTransport', () => {
@@ -430,6 +445,178 @@ describe('CliReviewTransport', () => {
       const { transport, scratchDirs } = buildHarness({ spawn });
       await expect(transport(BASE_REQUEST)).rejects.toThrow(/one-line response/);
       await expect(access(scratchDirs[0])).rejects.toThrow();
+    });
+  });
+
+  describe('transport diagnostics', () => {
+    it('a non-zero exit carries its exit code and capped stderr in the diagnostic', async () => {
+      const stderr = `boom${'x'.repeat(MAX_TRANSPORT_STDERR_BYTES)}`;
+      const spawn: CliReviewSpawn = async () => ({
+        exitCode: 2,
+        signal: null,
+        stdout: 'partial output',
+        stderr,
+      });
+      const { transport } = buildHarness({ spawn });
+
+      const failure = await captureReviewTransportError(transport);
+
+      expect(failure.code).toBe('transport');
+      expect(failure.message).toContain('reviewer CLI failed with exit code 2:');
+      expect(failure.diagnostic).toEqual({
+        exitCode: 2,
+        timedOut: false,
+        stderr: stderr.slice(0, MAX_TRANSPORT_STDERR_BYTES),
+        stdoutEmpty: false,
+      });
+    });
+
+    it('a signal kill with empty stderr names the signal as a fixed token', async () => {
+      const spawn: CliReviewSpawn = async () => ({
+        exitCode: null,
+        signal: 'SIGKILL',
+        stdout: '',
+        stderr: '',
+      });
+      const { transport } = buildHarness({ spawn });
+
+      const failure = await captureReviewTransportError(transport);
+
+      expect(failure.code).toBe('transport');
+      expect(failure.diagnostic).toEqual({
+        exitCode: null,
+        timedOut: false,
+        stderr: 'signal:SIGKILL',
+        stdoutEmpty: true,
+      });
+
+      const malformedSignalSpawn: CliReviewSpawn = async () => ({
+        exitCode: null,
+        signal: 'not-a-signal',
+        stdout: '',
+        stderr: '',
+      });
+      const malformedTransport = buildHarness({ spawn: malformedSignalSpawn }).transport;
+      const malformedFailure = await captureReviewTransportError(malformedTransport);
+
+      expect(malformedFailure.diagnostic?.stderr).toBeNull();
+    });
+
+    it('a spawn error names its errno as a fixed token', async () => {
+      const spawn: CliReviewSpawn = async () => ({
+        exitCode: null,
+        signal: null,
+        stdout: '',
+        stderr: '',
+        error: 'spawn grok ENOENT',
+        errorCode: 'ENOENT',
+      });
+      const { transport } = buildHarness({ spawn });
+
+      const failure = await captureReviewTransportError(transport);
+
+      expect(failure.code).toBe('transport');
+      expect(failure.diagnostic).toEqual({
+        exitCode: null,
+        timedOut: false,
+        stderr: 'spawn-error:ENOENT',
+        stdoutEmpty: true,
+      });
+
+      const malformedCodeSpawn: CliReviewSpawn = async () => ({
+        exitCode: null,
+        signal: null,
+        stdout: '',
+        stderr: '',
+        errorCode: 'not-an-errno',
+      });
+      const malformedTransport = buildHarness({ spawn: malformedCodeSpawn }).transport;
+      const malformedFailure = await captureReviewTransportError(malformedTransport);
+
+      expect(malformedFailure.diagnostic?.stderr).toBeNull();
+    });
+
+    it('a timeout sets timedOut in the diagnostic', async () => {
+      const spawn: CliReviewSpawn = async () => ({
+        exitCode: null,
+        signal: 'SIGTERM',
+        stdout: '',
+        stderr: '',
+        error: 'command exceeded its 1ms timeout and its process tree was killed',
+      });
+      const { transport } = buildHarness({ spawn });
+
+      const failure = await captureReviewTransportError(transport);
+
+      expect(failure.code).toBe('timeout');
+      expect(failure.diagnostic).toEqual({
+        exitCode: null,
+        timedOut: true,
+        stderr: 'signal:SIGTERM',
+        stdoutEmpty: true,
+      });
+    });
+
+    it('a malformed spawn outcome still yields a diagnostic and never throws', async () => {
+      const malformedOutcome = {
+        exitCode: 2,
+        signal: null,
+        stdout: 42,
+        stderr: { text: 'not-a-string' },
+        error: 'review failed',
+      } as unknown as SpawnRunOutcome;
+      const malformedSpawn: CliReviewSpawn = async () => malformedOutcome;
+      const malformedTransport = buildHarness({ spawn: malformedSpawn }).transport;
+
+      const malformedFailure = await captureReviewTransportError(malformedTransport);
+
+      expect(malformedFailure.code).toBe('transport');
+      expect(malformedFailure.diagnostic).toEqual({
+        exitCode: 2,
+        timedOut: false,
+        stderr: null,
+        stdoutEmpty: null,
+      });
+
+      const hostileOutcome = {
+        exitCode: 2,
+        signal: null,
+        stdout: '',
+        get stderr(): string {
+          throw new Error('stderr getter failed');
+        },
+        error: 'review failed',
+      } as unknown as SpawnRunOutcome;
+      const hostileSpawn: CliReviewSpawn = async () => hostileOutcome;
+      const hostileTransport = buildHarness({ spawn: hostileSpawn }).transport;
+
+      const hostileFailure = await captureReviewTransportError(hostileTransport);
+
+      expect(hostileFailure.code).toBe('transport');
+      expect(hostileFailure.diagnostic).toEqual({
+        exitCode: 2,
+        timedOut: false,
+        stderr: null,
+        stdoutEmpty: true,
+      });
+    });
+
+    it('the diagnostic never carries the outcome error text', async () => {
+      const errorText = 'spawn failed ENOENT at /private/client/path';
+      const spawn: CliReviewSpawn = async () => ({
+        exitCode: null,
+        signal: null,
+        stdout: '',
+        stderr: '',
+        error: errorText,
+        errorCode: 'ENOENT',
+      });
+      const { transport } = buildHarness({ spawn });
+
+      const failure = await captureReviewTransportError(transport);
+
+      expect(failure.diagnostic?.stderr ?? '').not.toContain(errorText);
+      expect(JSON.stringify(failure.diagnostic) ?? '').not.toContain('/private/client/path');
     });
   });
 
