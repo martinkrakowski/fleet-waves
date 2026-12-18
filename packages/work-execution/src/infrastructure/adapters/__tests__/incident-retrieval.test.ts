@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { IncidentRetrieval, type IncidentEntry } from '../incident-retrieval.js';
 
 const KEY_BODY = 'a1B2c3D4'.repeat(4);
+const NEW_INVISIBLE_CHARACTERS = ['\u200E', '\u200F', '\u061C', '\u2061', '\u2062', '\u2063', '\u2064'] as const;
 
 function entry(over: Partial<IncidentEntry> = {}): IncidentEntry {
   return {
@@ -182,6 +183,44 @@ describe('incident retrieval', () => {
       ok: false,
       reason: 'malformed-corpus',
     });
+  });
+
+  it('screens a secret shape split by each new invisible character', async () => {
+    for (const character of NEW_INVISIBLE_CHARACTERS) {
+      const retrieval = new IncidentRetrieval();
+      const result = retrieval.append(entry({ summary: `sk-${character}${KEY_BODY}` }));
+      expect(result).toEqual({ ok: false, reason: 'secret-detected' });
+      expect(JSON.stringify(result)).not.toContain(KEY_BODY);
+      expect(await retrieval.retrieve({ text: 'stalled gate' })).toEqual({ ok: false, reason: 'no-match' });
+    }
+  });
+
+  it('rejects a field made only of the new invisible characters', () => {
+    expect(new IncidentRetrieval().append(entry({ summary: NEW_INVISIBLE_CHARACTERS.join('') }))).toEqual({
+      ok: false,
+      reason: 'malformed-corpus',
+    });
+  });
+
+  it('strips the new invisible characters from a shaped entry and collapses the spaces', async () => {
+    const retrieval = loaded([
+      entry({ summary: `Gate${NEW_INVISIBLE_CHARACTERS.join('')}stalled  hard.` }),
+    ]);
+    const result = await retrieval.retrieve({ text: 'gate stalled hard' });
+
+    expect(result).toMatchObject({ ok: true, items: [{ text: 'stalled-gate: Gate stalled hard.' }] });
+    const output = result.ok ? result.items[0]?.text : '';
+    expect(output).not.toMatch(/ {2}/);
+    for (const character of NEW_INVISIBLE_CHARACTERS) {
+      expect(output).not.toContain(character);
+    }
+  });
+
+  it('turns a soft hyphen into a space in the shaped output', async () => {
+    const retrieval = loaded([entry({ summary: 'Gate\u00ADstalled hard.' })]);
+    const result = await retrieval.retrieve({ text: 'gate stalled hard' });
+
+    expect(result).toMatchObject({ ok: true, items: [{ text: 'stalled-gate: Gate stalled hard.' }] });
   });
 
   it('refuses non-positive limit overrides adversarial inputs and oversized JSON arrays', async () => {

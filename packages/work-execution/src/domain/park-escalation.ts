@@ -75,6 +75,8 @@ export const SEAT_ESCALATION_STAY_REASONS = [
   'park-reason-not-escalatable',
   'already-escalated',
   'escalation-seat-equals-reviewer',
+  'escalation-cost-cap',
+  'gate-file-not-owned',
 ] as const;
 export type SeatEscalationStayReason = (typeof SEAT_ESCALATION_STAY_REASONS)[number];
 
@@ -257,7 +259,16 @@ const SEAT_ESCALATION_SNAPSHOT_LIMITS = Object.freeze({
   maxNodes: 8192,
 });
 
-const SEAT_INPUT_KEYS: readonly string[] = ['parked', 'history', 'round', 'escalationSeat', 'reviewerModel'];
+const SEAT_INPUT_KEYS: readonly string[] = [
+  'parked',
+  'history',
+  'round',
+  'escalationSeat',
+  'reviewerModel',
+  'costUsd',
+  'costCapUsd',
+  'gateFileOwned',
+];
 const SEAT_PARKED_REQUIRED_KEYS: readonly string[] = ['reason', 'qualifier', 'parkedFrom', 'questionId'];
 const SEAT_PARKED_OPTIONAL_KEYS: readonly string[] = ['findings', 'class'];
 const PROTOTYPE_POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
@@ -417,6 +428,39 @@ function projectSeatHistory(history: unknown, isProxy: IsProxy): SeatHistoryRead
   }
 }
 
+/**
+ * The cost fact prepared for the final plain-data snapshot. An absent,
+ * unknown or otherwise unusable cost is represented as `null` so it reaches
+ * the cap rule as an unknown cost instead of being mistaken for a missing
+ * fact. A Proxy is left untouched so the snapshot refuses it without running
+ * a trap.
+ */
+function normalizeSeatCostForSnapshot(value: unknown, isProxy: IsProxy): unknown {
+  if (value === null) {
+    return null;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value < 0) {
+      return null;
+    }
+    return Object.is(value, -0) ? 0 : value;
+  }
+  if ((typeof value === 'object' && value !== null) || typeof value === 'function') {
+    if (isProxy(value)) {
+      return value;
+    }
+  }
+  return null;
+}
+
+/** Projects the optional run-cost fact without adding another branch to the root reader. */
+function projectSeatCostValue(key: string, value: unknown, isProxy: IsProxy): unknown {
+  if (key !== 'costUsd') {
+    return value;
+  }
+  return normalizeSeatCostForSnapshot(value, isProxy);
+}
+
 type SeatInputPreparation =
   | { readonly kind: 'ready'; readonly input: Record<string, unknown> }
   | { readonly kind: 'refused'; readonly decision: SeatEscalationDecision };
@@ -466,9 +510,110 @@ function prepareSeatInput(input: unknown, isProxy: IsProxy): SeatInputPreparatio
       }
       value = history.entries;
     }
+    value = projectSeatCostValue(key, value, isProxy);
     root[key] = value;
   }
   return { kind: 'ready', input: root };
+}
+
+type SeatEscalationCostCap =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'invalid' }
+  | { readonly kind: 'cap'; readonly value: number };
+
+/** The configured cost cap, when present; a present but invalid cap is malformed. */
+function readSeatEscalationCostCap(root: SnapshotRecord): SeatEscalationCostCap {
+  if (!Object.hasOwn(root, 'costCapUsd')) {
+    return { kind: 'absent' };
+  }
+  const value = root.costCapUsd;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return { kind: 'invalid' };
+  }
+  return { kind: 'cap', value };
+}
+
+/** The cost refusal for a configured cap; an unknown cost fails closed. */
+function seatEscalationCostRefusal(
+  root: SnapshotRecord,
+  costCapUsd: number,
+): 'escalation-cost-cap' | null {
+  const costUsd = root.costUsd;
+  if (costUsd === null || costUsd === undefined) {
+    return 'escalation-cost-cap';
+  }
+  if (typeof costUsd !== 'number' || !Number.isFinite(costUsd) || costUsd < 0) {
+    return 'escalation-cost-cap';
+  }
+  if (costUsd >= costCapUsd) {
+    return 'escalation-cost-cap';
+  }
+  return null;
+}
+
+/** Whether the optional gate-file ownership fact has its declared type. */
+function seatEscalationGateTypeRefusal(root: SnapshotRecord): 'malformed-parked-record' | null {
+  const gateFileOwned = root.gateFileOwned;
+  if (gateFileOwned !== undefined && gateFileOwned !== null && typeof gateFileOwned !== 'boolean') {
+    return 'malformed-parked-record';
+  }
+  return null;
+}
+
+/** The gate-file ownership refusal; only a park raised by the gate reads this fact. */
+function seatEscalationGateRefusal(
+  root: SnapshotRecord,
+  parked: SnapshotRecord,
+): 'gate-file-not-owned' | null {
+  if (parked.parkedFrom !== 'gating') {
+    return null;
+  }
+  if (root.gateFileOwned !== true) {
+    return 'gate-file-not-owned';
+  }
+  return null;
+}
+
+/** The cap and gate-ownership refusals, applied only when a cost cap is present. */
+function seatEscalationRuleRefusal(
+  root: SnapshotRecord,
+  parked: SnapshotRecord,
+): SeatEscalationStayReason | null {
+  const costCap = readSeatEscalationCostCap(root);
+  if (costCap.kind === 'absent') {
+    return null;
+  }
+  if (costCap.kind === 'invalid') {
+    return 'malformed-parked-record';
+  }
+  const gateTypeRefusal = seatEscalationGateTypeRefusal(root);
+  if (gateTypeRefusal !== null) {
+    return gateTypeRefusal;
+  }
+  const costRefusal = seatEscalationCostRefusal(root, costCap.value);
+  if (costRefusal !== null) {
+    return costRefusal;
+  }
+  return seatEscalationGateRefusal(root, parked);
+}
+
+/** The cap, ownership and history refusals in their required order. */
+function seatEscalationPreHistoryRefusal(
+  root: SnapshotRecord,
+  parked: SnapshotRecord,
+): SeatEscalationStayReason | null {
+  const ruleRefusal = seatEscalationRuleRefusal(root, parked);
+  if (ruleRefusal !== null) {
+    return ruleRefusal;
+  }
+  const history = root.history;
+  if (!Array.isArray(history)) {
+    return 'malformed-history';
+  }
+  if ((history as readonly SnapshotRecord[]).some(isParkEscalationMarker)) {
+    return 'already-escalated';
+  }
+  return null;
 }
 
 /**
@@ -478,7 +623,8 @@ function prepareSeatInput(input: unknown, isProxy: IsProxy): SeatInputPreparatio
  * NOT prove the stop, stale-revision or one-way-door guard: R7b must route
  * every seat escalation through `checkParkEscalation`.
  *
- * `input` is `{ parked, history, round, escalationSeat?, reviewerModel? }`.
+ * `input` is `{ parked, history, round, escalationSeat?, reviewerModel?,
+ * costUsd?, costCapUsd?, gateFileOwned? }`.
  * It is decoded at the boundary through the shared plain-record readers —
  * no getter or Proxy trap ever runs — and `history` is projected to
  * `{ reasonCode, mode }` per entry; the
@@ -492,12 +638,15 @@ function prepareSeatInput(input: unknown, isProxy: IsProxy): SeatInputPreparatio
  *   `malformed-parked-record`;
  * - checks run in order: parked shape, feature off (`escalationSeat` absent
  *   or `null`: `park-reason-not-escalatable`), seat and reviewer model types,
- *   seat equals reviewer, `round >= 2`, eligible reason, then `history`
- *   (the projected entries are searched for the escalation marker).
+ *   seat equals reviewer, `round >= 2`, eligible reason, then the cost-cap and
+ *   gate-file ownership rules when a cap is present, then `history` (the
+ *   projected entries are searched for the escalation marker).
  *
  * Cost: `O(N * K)` for the history projection (`N <= 256` entries, `K <= 32`
  * keys each), then `O(maxNodes)` for the snapshot, bounded by the snapshot
- * limits (depth 8, 32 keys, 8192 nodes).
+ * limits (depth 8, 32 keys, 8192 nodes). The cap and ownership checks are
+ * `O(1)`; findings are copied in `O(findings)` with at most
+ * `PARK_FINDINGS_MAX_COUNT` entries.
  */
 export function decideSeatEscalation(input: unknown, isProxy: IsProxy): SeatEscalationDecision {
   try {
@@ -548,12 +697,9 @@ export function decideSeatEscalation(input: unknown, isProxy: IsProxy): SeatEsca
     if (!(SEAT_ESCALATION_ELIGIBLE_REASONS as readonly unknown[]).includes(parked.reason)) {
       return STAY_SEAT_NOT_ESCALATABLE;
     }
-    const history = root.history;
-    if (!Array.isArray(history)) {
-      return STAY_SEAT_MALFORMED_HISTORY;
-    }
-    if ((history as readonly SnapshotRecord[]).some(isParkEscalationMarker)) {
-      return { kind: 'stay-parked', reason: 'already-escalated' };
+    const preHistoryRefusal = seatEscalationPreHistoryRefusal(root, parked);
+    if (preHistoryRefusal !== null) {
+      return { kind: 'stay-parked', reason: preHistoryRefusal };
     }
     const findings = Object.freeze(
       copyParkFindings(

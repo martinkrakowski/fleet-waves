@@ -3,6 +3,7 @@ import { getEvidenceUseCases } from "../../../../wiring/evidence/composition.js"
 import { evidenceResponse, isNotImplemented } from "../../../../wiring/evidence/errors.js";
 import { isPlainObject, readObjectBody, routeParam } from "../../../../wiring/http-input";
 import { workComposition } from "../../../../wiring/work/composition.js";
+import { dropUnknownReceiptKeys } from "@fleet/evidence-and-acceptance";
 
 type ReceiptRequestBody = Record<string, unknown>;
 
@@ -53,6 +54,12 @@ export default defineEventHandler(async (event) => {
   const receiptId = routeParam(event, "id");
   // `body.assessmentId` is forwarded untouched; the route parameter is the
   // receipt identity and is merged into `receipt.id`.
+  //
+  // The forwarded receipt carries only the fields the receipt record declares:
+  // an unlisted key is dropped here, at the boundary, so the use case judges
+  // the receipt on its listed fields and no response ever names a stripped
+  // key. The strip runs before `receipt.id` is set, so the route parameter
+  // still wins and `id` is always a listed field.
   const useCase = getEvidenceUseCases().recordReviewReceipt;
   const body = await readObjectBody(event);
   let bound: ReceiptRequestBody | { outcome: "rejected"; reason: string };
@@ -69,7 +76,7 @@ export default defineEventHandler(async (event) => {
         {
           ...body,
           receipt: isPlainObject(body.receipt)
-            ? { ...body.receipt, id: receiptId }
+            ? { ...dropUnknownReceiptKeys(body.receipt), id: receiptId }
             : body.receipt,
         },
       );
@@ -83,6 +90,6 @@ export default defineEventHandler(async (event) => {
   const receipt = isPlainObject(bound.receipt) ? bound.receipt : {};
   return evidenceResponse(event, useCase, "RecordReviewReceipt", {
     ...bound,
-    receipt: { ...receipt, id: receiptId },
+    receipt: { ...dropUnknownReceiptKeys(receipt), id: receiptId },
   });
 });

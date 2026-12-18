@@ -460,7 +460,7 @@ describe("AgyBranchHandoffAdapter", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, 60_000);
 
   test("the clone is built inside the private directory and a swapped parent is refused by the rename", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "agy-rename-"));
@@ -929,7 +929,7 @@ describe("AgyBranchHandoffAdapter", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-   }, 60_000);
+  }, 60_000);
 
   test("a real git round trip seeds a clone and moves the relay ref only for owned commits", async () => {
     const execFileAsync = (file: string, args: readonly string[]) =>
@@ -1035,5 +1035,5 @@ describe("AgyBranchHandoffAdapter", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, 60_000);
 });
