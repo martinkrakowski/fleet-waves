@@ -240,10 +240,10 @@ echo "END $n"
 const SWEEP_SCRIPT = String.raw`root=$1; keep=$2; max=$3; dry=$4; enforce=$5; shift 5
 rf=
 if [ "$enforce" -eq 1 ]; then
-  rf=$(mktemp) || { echo "SWEEP 0 0 0 0 0 1 0 0"; exit 0; }
+  rf=$(mktemp) || exit 1
   trap 'rm -f -- "$rf"' EXIT
-  trap 'rm -f -- "$rf"; exit 1' INT TERM HUP
-  cat > "$rf" || { echo "SWEEP 0 0 0 0 0 1 0 0"; exit 0; }
+  trap 'rm -f -- "$rf"; exit 1' INT TERM HUP PIPE
+  cat > "$rf" || exit 1
 fi
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
