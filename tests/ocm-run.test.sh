@@ -443,7 +443,10 @@ echo "\$*" >> "\$T/ssh.log"
 python3 "\$T/server.py" "\$T" "$((Q + 1))" > /dev/null 2>&1 &
 echo \$! > "\$T/racepid"
 echo \$! > "\$T/lsof-pid"
-sleep 0.3
+# Fail only once the forward is really listening (readiness, not a fixed sleep): the script's
+# one nc -z re-check must see it, however slowly python3 starts on a loaded host.
+i=0
+while [ "\$i" -lt 100 ] && ! nc -z 127.0.0.1 "$((Q + 1))" 2>/dev/null; do sleep 0.1; i=\$((i + 1)); done
 exit 255
 SSH
 chmod +x "$T/bin/ssh"

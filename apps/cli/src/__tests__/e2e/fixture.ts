@@ -221,6 +221,32 @@ function spawnFakeOpencodeServer(e2eDir: string, port: number): Promise<FakeServ
   });
 }
 
+/** Server ports claimed by fixtures of this process, so concurrent starts never pick the same pair. */
+const claimedServerPorts = new Set<number>();
+const SPAWN_ATTEMPTS = 5;
+
+/**
+ * The free-pair check and the server's bind are two steps: another fixture of this process, or
+ * any other process, can take the pair between them (the server then exits at once on
+ * EADDRINUSE). Claim each picked port in-process and retry with a fresh pair on that early exit.
+ */
+async function spawnFakeOpencodeServerOnFreePair(e2eDir: string): Promise<FakeServer> {
+  let lastFailure: unknown;
+  for (let attempt = 0; attempt < SPAWN_ATTEMPTS; attempt += 1) {
+    let port = await pickDialablePortPair();
+    while (claimedServerPorts.has(port)) port = await pickDialablePortPair();
+    claimedServerPorts.add(port);
+    try {
+      return await spawnFakeOpencodeServer(e2eDir, port);
+    } catch (failure) {
+      claimedServerPorts.delete(port);
+      lastFailure = failure;
+      if (!(failure instanceof Error) || !failure.message.includes('exited early')) throw failure;
+    }
+  }
+  throw lastFailure;
+}
+
 /** The minimal valid v2 shape from `v2-write.test.ts`, with two hosts. */
 function buildInstallation(
   fakePort: number,
@@ -422,7 +448,7 @@ export async function startE2eFixture(): Promise<E2eFixture> {
     await fs.mkdir(path.join(stateDir, 'installation'), { recursive: true });
 
     // KF-35b: a port pair below the ephemeral range, both free (port-pair.ts).
-    fake = await spawnFakeOpencodeServer(e2eDir, await pickDialablePortPair());
+    fake = await spawnFakeOpencodeServerOnFreePair(e2eDir);
     const fakePort = Number(new URL(fake.url).port);
     const installation = buildInstallation(
       fakePort,
