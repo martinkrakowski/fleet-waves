@@ -64,6 +64,15 @@ describe('nextLaneRunAction: a seat-escalated fixing run with an ended attempt',
     expect(nextLaneRunAction(record(), facts({ attempt: ENDED }), NOW)).toEqual(SEAT_PLAN_EXHAUSTED);
   });
 
+  it('parks the resumable escalation-seat-unavailable when the escalation seat is barred or unconfigured', () => {
+    const collected = attemptFact('collected', { collection: { commits: 1, manifest: 'sealed', headUnchanged: true } });
+    expect(nextLaneRunAction(record(), facts({ attempt: collected, implementerSeat: { ok: false, escalation: true } }), NOW)).toEqual({
+      kind: 'park', reason: 'escalation-seat-unavailable', qualifier: null, parkedFrom: 'fixing',
+    });
+    // A plain missing seat still parks stop-only.
+    expect(nextLaneRunAction(record(), facts({ attempt: collected, implementerSeat: { ok: false } }), NOW)).toEqual(SEAT_PLAN_EXHAUSTED);
+  });
+
   it('keeps the non-park decision for collected and cancelled attempts', () => {
     const collected = nextLaneRunAction(record(), facts({
       attempt: attemptFact('collected', { collection: { commits: 1, manifest: 'sealed', headUnchanged: true } }),

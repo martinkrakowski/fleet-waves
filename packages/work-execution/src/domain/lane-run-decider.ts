@@ -392,7 +392,13 @@ export function reviewBusyWindowElapsed(
 }
 
 /** A seat the caller chose with selectSeat / selectReviewSeat (S1a), or none eligible. */
-export type LaneRunSeatFact = { readonly ok: true; readonly seatIndex: number } | { readonly ok: false; readonly transient?: true };
+/**
+ * `escalation: true` marks a missing seat as the escalation seat's own problem (free-barred, no longer
+ * configured, or not a fix seat of the plan): the park that follows is resumable once it is fixed.
+ */
+export type LaneRunSeatFact =
+  | { readonly ok: true; readonly seatIndex: number }
+  | { readonly ok: false; readonly transient?: true; readonly escalation?: true };
 
 /** The run's latest attempt as the decider reads it; `laneRunAttemptPhaseOf` maps AttemptState. */
 export type LaneRunAttemptPhase =
@@ -1023,10 +1029,16 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
 
     // CB42: no seat left in a fix round parks `fix-seats-exhausted` unless the block is transient
     // (policy bar or missing family comparator); the first pass keeps its own reason.
-    const seatsExhaustedReason = (round: number, seat: LaneRunSeatFact): 'seat-plan-exhausted' | 'fix-seats-exhausted' =>
-      (round >= 1 || facts.state === 'fixing') && (seat.ok || seat.transient !== true)
-        ? 'fix-seats-exhausted'
-        : 'seat-plan-exhausted';
+    // An escalation seat that is barred or unconfigured parks the resumable `escalation-seat-unavailable`.
+    const seatsExhaustedReason = (
+      round: number,
+      seat: LaneRunSeatFact,
+    ): 'seat-plan-exhausted' | 'fix-seats-exhausted' | 'escalation-seat-unavailable' =>
+      !seat.ok && seat.escalation === true && facts.state === 'fixing'
+        ? 'escalation-seat-unavailable'
+        : (round >= 1 || facts.state === 'fixing') && (seat.ok || seat.transient !== true)
+          ? 'fix-seats-exhausted'
+          : 'seat-plan-exhausted';
 
     const stopAct = (attempt: LaneRunAttemptFact, onExhausted: LaneRunDecision): LaneRunDecision => {
       if (attempt.stopsIssued > LANE_RUN_MAX_RETRY) {
