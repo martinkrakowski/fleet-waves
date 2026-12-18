@@ -21,14 +21,22 @@ import { LanesToolbar } from "./components/lanes-toolbar";
 import { LaneRow } from "./components/lane-row";
 import { CapacityCard } from "./components/capacity-card";
 import { AttentionCard } from "./components/attention-card";
+import { OptimizerView } from "./components/optimizer-view";
+import type { OptimizerPlanView } from "./map-optimizer";
 import styles from "./lanes.module.css";
 
 export function LanesClient({
   data,
   questions,
+  plan,
 }: {
   data: LanesData;
   questions: QuestionSummary;
+  /**
+   * The optimizer plan, when a source serves one. An absent plan is not an
+   * empty plan: the panel says that no plan is available.
+   */
+  plan?: OptimizerPlanView | null;
 }) {
   useAutoRefresh(data.source, data.fallbackReason);
   useChangeSignals();
@@ -180,6 +188,7 @@ export function LanesClient({
             pendingAttempts={pendingAttempts}
             capacity={data.capacity}
           />
+          <OptimizerView plan={plan} />
           <AttentionCard attempts={data.attempts} questions={questions} />
         </div>
       </div>
