@@ -35,4 +35,14 @@ describe('classifyHeldSupersession', () => {
     expect(classifyHeldSupersession(held, [null as never])).toBe('unknown');
     expect(classifyHeldSupersession(held, [order({ updatedAtIso: 'x' }), order({ id: 'wo-n', createdAtIso: '2026-11-07T11:00:00.000Z' })])).toBe('newer-lane-order');
   });
+  it('supersedes by a later held request of the lane; ties pick the later id; other lanes and unreadable times behave', () => {
+    const h = (id: string, at: unknown, lane = 'l') => ({ workOrderId: id, heldAtIso: at, projectId: 'p', laneId: lane });
+    expect(classifyHeldSupersession(held, [], [h('wo-n', '2026-11-07T10:00:00.001Z')])).toBe('newer-held-request');
+    expect(classifyHeldSupersession(held, [], [h('wo-n', '2026-11-07T09:00:00.000Z'), h('wo-o', HELD_AT, 'other'), h('wo-b', '2026-11-07T11:00:00.000Z')])).toBe('none');
+    expect(classifyHeldSupersession(held, [], [h('wo-c', HELD_AT)])).toBe('newer-held-request');
+    expect(classifyHeldSupersession(held, [], [h('wo-a', HELD_AT)])).toBe('none');
+    expect(classifyHeldSupersession({ ...held, workOrderId: 'wo-c' }, [], [h('wo-b', HELD_AT)])).toBe('none');
+    expect(classifyHeldSupersession(held, [], [h('wo-n', 'x')])).toBe('unknown');
+    expect(classifyHeldSupersession(held, [], [h('wo-n', 'x'), h('wo-m', '2026-11-07T11:00:00.000Z')])).toBe('newer-held-request');
+  });
 });

@@ -751,18 +751,36 @@ export function computeHeldAgeMinutes(heldAtIso: string, nowMs: number): number 
 }
 
 /** Why a held record must stay held although its blocker ended: its lane has moved on since the hold. */
-export type HeldSupersession = 'none' | 'lane-merged-since-hold' | 'newer-lane-order' | 'unknown';
+export type HeldSupersession =
+  | 'none'
+  | 'lane-merged-since-hold'
+  | 'newer-lane-order'
+  | 'newer-held-request'
+  | 'unknown';
+
+/** The fields of a held record that decide supersession. */
+export interface HeldSupersessionKey {
+  readonly workOrderId: string;
+  readonly heldAtIso: unknown;
+  readonly projectId: unknown;
+  readonly laneId: unknown;
+}
 
 /**
  * Decides, from times only (ids are never parsed), whether the lane of a held request has moved on since
- * `heldAtIso`: another order of the same project and lane merged after it (`updatedAtIso` later), or was registered
- * after it (`createdAtIso` later, any state). Equal times are not later. Orders of other projects or lanes are
- * ignored. Every doubt, an unreadable hold time or a same-lane order whose times are not canonical, answers
- * `unknown`, unless another order already proves the lane moved on. Pure; reads plain fields only.
+ * `heldAtIso`. For one project and lane only the LATEST held request, or a newer registered order, counts:
+ * - another order of the lane merged after the hold (`updatedAtIso` later), or was registered after it (`createdAtIso`
+ *   later, any state): `lane-merged-since-hold` / `newer-lane-order`;
+ * - another held request of the lane was held later: `newer-held-request`. Two held at the same instant: the one whose
+ *   work order id sorts later (plain string comparison, not parsing) is the latest, so exactly one of them is not superseded.
+ * Orders and held requests of other projects or lanes are ignored; equal times do not count as later. Every doubt (an
+ * unreadable hold time, or a same-lane order or held request whose times are not canonical) answers `unknown`, unless
+ * another entry already proves the lane moved on. Pure; reads plain fields only.
  */
 export function classifyHeldSupersession(
-  held: { readonly workOrderId: string; readonly heldAtIso: unknown; readonly projectId: unknown; readonly laneId: unknown },
+  held: HeldSupersessionKey,
   orders: readonly WorkOrderRecord[],
+  otherHeld: readonly HeldSupersessionKey[] = [],
 ): HeldSupersession {
   if (!isCanonicalIso(held.heldAtIso) || typeof held.projectId !== 'string' || typeof held.laneId !== 'string') {
     return 'unknown';
@@ -770,6 +788,7 @@ export function classifyHeldSupersession(
   const heldAt = Date.parse(held.heldAtIso);
   let doubt = false;
   let merged = false;
+  let newerHeld = false;
   for (const order of orders) {
     if (order === null || typeof order !== 'object') {
       doubt = true;
@@ -788,6 +807,26 @@ export function classifyHeldSupersession(
     if (order.state === 'merged' && Date.parse(order.updatedAtIso) > heldAt) {
       merged = true;
     }
+  }
+  for (const other of otherHeld) {
+    if (other === null || typeof other !== 'object') {
+      doubt = true;
+      continue;
+    }
+    if (other.workOrderId === held.workOrderId || other.projectId !== held.projectId || other.laneId !== held.laneId) {
+      continue;
+    }
+    if (!isCanonicalIso(other.heldAtIso) || typeof other.workOrderId !== 'string') {
+      doubt = true;
+      continue;
+    }
+    const otherAt = Date.parse(other.heldAtIso);
+    if (otherAt > heldAt || (otherAt === heldAt && other.workOrderId > held.workOrderId)) {
+      newerHeld = true;
+    }
+  }
+  if (newerHeld) {
+    return 'newer-held-request';
   }
   if (merged) {
     return 'lane-merged-since-hold';

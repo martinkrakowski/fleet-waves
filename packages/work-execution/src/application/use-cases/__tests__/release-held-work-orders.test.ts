@@ -434,10 +434,11 @@ describe('releaseHeldWorkOrders', () => {
       7,
       'text',
       [],
-      { ...real, workOrderId: 'wo-bad', request: { ...real.request, ownedPaths: 'nope' } },
-      { ...real, workOrderId: 'wo-bad2', request: null },
+      { ...real, workOrderId: 'wo-a-bad', request: { ...real.request, ownedPaths: 'nope' } },
+      { ...real, workOrderId: 'wo-a-bad2', request: null },
     ];
-    expect(await state.useCase.releaseHeldWorkOrders(NOW)).toEqual({ outcome: 'completed', released: ['wo-b'], reheld: [] });
+    // The malformed lookalike of the same lane and instant sorts before wo-b, so it is the superseded one.
+    expect(await state.useCase.releaseHeldWorkOrders(NOW)).toEqual({ outcome: 'completed', released: ['wo-b'], reheld: [], superseded: ['wo-a-bad'] });
     expect(await heldRecord(state)).toBeNull();
   });
 
@@ -518,7 +519,7 @@ describe('releaseHeldWorkOrders forge-backed records', () => {
     let now = 0;
     const state = setup({ forgeRead: world.forge, clock: () => now });
     await holdBehindPr(state, 'wo-b', 42, world);
-    await holdBehindPr(state, 'wo-c', 43, world);
+    await holdBehindPr(state, 'wo-c', 43, world, 'lane-3'); // own lane: held requests of one lane supersede each other
     world.prs.get(42)!.state = 'merged';
     world.prs.get(43)!.state = 'merged';
     expect(await state.useCase.releaseHeldWorkOrders(NOW)).toEqual({
@@ -609,7 +610,7 @@ describe('releaseHeldWorkOrders forge-backed records', () => {
     let now = 0;
     const state = setup({ forgeRead: world.forge, clock: () => now, releaseForgeDeadlineMs: 1_000 });
     await holdBehindPr(state, 'wo-b', 42, world);
-    await holdBehindPr(state, 'wo-c', 43, world);
+    await holdBehindPr(state, 'wo-c', 43, world, 'lane-3'); // own lane: held requests of one lane supersede each other
     world.prs.get(42)!.state = 'merged';
     world.prs.get(43)!.state = 'merged';
     // The clock jumps past the deadline as soon as the first read is made.
