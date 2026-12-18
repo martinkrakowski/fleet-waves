@@ -90,14 +90,14 @@ function refusal(reason: string): UsageRouteRefusal {
 const SESSION_LINE = JSON.stringify({
   data: {
     id: 'ses_test_123',
-    model: { id: 'inception/mercury-3', providerID: 'openrouter' },
+    model: { id: 'minimax/minimax-m3.1-flash', providerID: 'openrouter' },
     time: { created: 1793313007225, updated: 1793313077884, idle: 0 },
   },
 });
 
 const MESSAGE_ENTRIES = [
   { id: 'tool-1', type: 'tool', tool: 'bash', path: 'src/x.ts', exit: 0, elapsedMs: 12 },
-  { id: 'asst-1', type: 'assistant', model: 'inception/mercury-3', tokens: { output: 120 } },
+  { id: 'asst-1', type: 'assistant', model: 'minimax/minimax-m3.1-flash', tokens: { output: 120 } },
   { id: 'user-1', type: 'user' },
 ];
 
@@ -134,8 +134,8 @@ describe('OpencodeSessionEventAdapter', () => {
     }
     expect(result.events.map((event) => event.seq)).toEqual([1, 2, 3]);
     expect(result.events.map((event) => event.kind)).toEqual(['tool-call', 'message', 'message']);
-    expect(result.events[0]?.summary).toEqual({ tool: 'bash', path: 'src/x.ts', exit: 0, elapsedMs: 12, model: 'inception/mercury-3' });
-    expect(result.events[1]?.summary).toEqual({ model: 'inception/mercury-3', bytes: 120 });
+    expect(result.events[0]?.summary).toEqual({ tool: 'bash', path: 'src/x.ts', exit: 0, elapsedMs: 12, model: 'minimax/minimax-m3.1-flash' });
+    expect(result.events[1]?.summary).toEqual({ model: 'minimax/minimax-m3.1-flash', bytes: 120 });
     expect(result.events.every((event) => event.redaction === 'none')).toBe(true);
     expect(result.events.every((event) => event.text === undefined)).toBe(true);
     expect(result.events.map((event) => event.source)).toEqual([
@@ -158,7 +158,7 @@ describe('OpencodeSessionEventAdapter', () => {
     expect(withReceipt.cursor).toBe('runner:4');
 
     const idleSession = JSON.stringify({
-      data: { id: 'ses_test_123', model: 'inception/mercury-3', time: { idle: 45_000 } },
+      data: { id: 'ses_test_123', model: 'minimax/minimax-m3.1-flash', time: { idle: 45_000 } },
     });
     const idleRun = fakeRun(() => ({ stdout: stdoutOf(MESSAGE_ENTRIES, idleSession) }));
     const idle = await adapter({ run: idleRun.run }).readEvents({ attempt: attempt() });
@@ -257,7 +257,7 @@ describe('OpencodeSessionEventAdapter', () => {
     const entries = [
       {
         id: 'msg-1',
-        info: { role: 'assistant', modelID: 'inception/mercury-3' },
+        info: { role: 'assistant', modelID: 'minimax/minimax-m3.1-flash' },
         parts: [
           { type: 'tool', tool: 'bash', path: 'src/y.ts', exit: 0, elapsedMs: 7 },
           { type: 'text', text: 'hello there' },
@@ -275,9 +275,9 @@ describe('OpencodeSessionEventAdapter', () => {
       path: 'src/y.ts',
       exit: 0,
       elapsedMs: 7,
-      model: 'inception/mercury-3',
+      model: 'minimax/minimax-m3.1-flash',
     });
-    expect(result.events[1]?.summary).toEqual({ model: 'inception/mercury-3' });
+    expect(result.events[1]?.summary).toEqual({ model: 'minimax/minimax-m3.1-flash' });
     expect(result.events.every((event) => event.text === undefined)).toBe(true);
 
     // Full mode maps part text.

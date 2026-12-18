@@ -4086,7 +4086,7 @@ function makeUsagePort(
         tokensCacheRead: 20,
         tokensCacheWrite: 5,
         costUsd: 0.02,
-        model: 'inception/mercury-3',
+        model: 'minimax/minimax-m3.1-flash',
         agent: 'opencode',
         reason: null,
       };

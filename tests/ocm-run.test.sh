@@ -1038,7 +1038,7 @@ check "D5: the refused active id launched no client and was not interrupted" '[ 
 
 # --- 9. KF-15: --usage <id> prints the session body and its message list, one JSON line each
 clear_all; touch "$T/v2"; : > "$T/http.log"
-printf '{"data":{"id":"ses_U1","cost":0.0079,\n  "tokens":{"input":25563,"output":3775,"reasoning":4494,"cache":{"read":246651,"write":0}},\n  "time":{"created":1793313007225,"updated":1793313077884},"agent":"lane","model":{"id":"inception/mercury-3","providerID":"openrouter"}}}\n' > "$T/usage/ses_U1"
+printf '{"data":{"id":"ses_U1","cost":0.0079,\n  "tokens":{"input":25563,"output":3775,"reasoning":4494,"cache":{"read":246651,"write":0}},\n  "time":{"created":1793313007225,"updated":1793313077884},"agent":"lane","model":{"id":"minimax/minimax-m3.1-flash","providerID":"openrouter"}}}\n' > "$T/usage/ses_U1"
 printf '{"data":[{"id":"m1","type":"user"},\n{"id":"m2","type":"assistant"},{"id":"m3","type":"assistant"}]}\n' > "$T/usage/ses_U1.messages"
 out=$(run -- --usage ses_U1 2>"$T/err"); rc=$?
 check "--usage: exit 0; line 1 is the session body on one line, line 2 the message list" '[ "$rc" = 0 ] && [ "$(printf "%s\n" "$out" | wc -l | tr -d " ")" = 2 ] && [ "$(printf "%s\n" "$out" | sed -n 1p)" = "$(tr -d "\n" < "$T/usage/ses_U1")" ] && [ "$(printf "%s\n" "$out" | sed -n 2p)" = "$(tr -d "\n" < "$T/usage/ses_U1.messages")" ]'
