@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { parseInstallation, writeInstallationV2 } from '@fleet/installation';
 import type { FleetInstallationV2 } from '@fleet/installation';
 import type { RunnerForAttemptHostSpec } from '@fleet/work-execution';
-import { pickDialablePortPair } from './port-pair.js';
+import { claimPortPair, isPortCollisionFailure, releasePortPair } from './port-pair.js';
 
 /** Settle sleep the e2e fixture gives the conductor's gate after it starts a detached job. */
 export const E2E_GATE_SETTLE_MS = 500;
@@ -163,6 +163,7 @@ function parseFixtureOutput(stdout: string): FixtureLines {
 interface FakeServer {
   readonly child: ChildProcess;
   readonly url: string;
+  readonly port: number;
   readonly exited: Promise<void>;
 }
 
@@ -179,6 +180,7 @@ function spawnFakeOpencodeServer(e2eDir: string, port: number): Promise<FakeServ
     });
     child.on('exit', () => releaseExit());
     let buffer = '';
+    let stderrText = '';
     let settled = false;
     const fail = (message: string): void => {
       if (settled) return;
@@ -209,39 +211,44 @@ function spawnFakeOpencodeServer(e2eDir: string, port: number): Promise<FakeServ
         return;
       }
       const url = `http://127.0.0.1:${port}`;
-      resolve({ child, url, exited });
+      resolve({ child, url, port, exited });
     });
-    child.stderr?.on('data', () => {
-      // The fake server writes nothing to stderr; discard if it ever does.
+    child.stderr?.on('data', (chunk: Buffer) => {
+      // Kept (bounded) so an early exit reports why, and a bind collision can be told apart.
+      stderrText = (stderrText + chunk.toString('utf8')).slice(-2000);
     });
     child.on('error', (failure: Error) => fail(failure.message));
     child.on('exit', (code) => {
-      if (!settled) fail(`fake opencode server exited early (code ${String(code)})`);
+      if (!settled) {
+        fail(`fake opencode server exited early (code ${String(code)}): ${stderrText.trim()}`);
+      }
     });
   });
 }
 
-/** Server ports claimed by fixtures of this process, so concurrent starts never pick the same pair. */
-const claimedServerPorts = new Set<number>();
 const SPAWN_ATTEMPTS = 5;
 
 /**
- * The free-pair check and the server's bind are two steps: another fixture of this process, or
- * any other process, can take the pair between them (the server then exits at once on
- * EADDRINUSE). Claim each picked port in-process and retry with a fresh pair on that early exit.
+ * The free-pair check and the server's bind are two steps: another process can take the pair
+ * between them. Claim each picked port in-process; retry with a fresh pair only when the server
+ * exits on its own address-in-use failure. Any other failure surfaces at once, with its output.
  */
 async function spawnFakeOpencodeServerOnFreePair(e2eDir: string): Promise<FakeServer> {
   let lastFailure: unknown;
   for (let attempt = 0; attempt < SPAWN_ATTEMPTS; attempt += 1) {
-    let port = await pickDialablePortPair();
-    while (claimedServerPorts.has(port)) port = await pickDialablePortPair();
-    claimedServerPorts.add(port);
+    const port = await claimPortPair();
     try {
       return await spawnFakeOpencodeServer(e2eDir, port);
     } catch (failure) {
-      claimedServerPorts.delete(port);
+      releasePortPair(port);
       lastFailure = failure;
-      if (!(failure instanceof Error) || !failure.message.includes('exited early')) throw failure;
+      if (
+        !(failure instanceof Error) ||
+        !failure.message.includes('exited early') ||
+        !isPortCollisionFailure(failure.message)
+      ) {
+        throw failure;
+      }
     }
   }
   throw lastFailure;
@@ -478,6 +485,7 @@ export async function startE2eFixture(): Promise<E2eFixture> {
           await terminateChild(fake.child);
         }
       } finally {
+        if (fake !== undefined) releasePortPair(fake.port);
         await stopSshFixtureAndForwarders();
       }
     };
@@ -497,6 +505,7 @@ export async function startE2eFixture(): Promise<E2eFixture> {
     };
   } catch (error) {
     if (fake !== undefined) {
+      releasePortPair(fake.port);
       try {
         await terminateChild(fake.child);
       } catch {
