@@ -418,4 +418,40 @@ describe('FanOutPlanRecord', () => {
     };
     expect(pendingLandsAfterWorkOrderIds(hostilePlan as never, 'wo-a')).toEqual([]);
   });
+
+  it('reads pendingLandsAfterWorkOrderIds as own data only: no inherited property and no getter is honoured', () => {
+    const plan = {
+      parts: [
+        { partId: 'part-a', workOrderId: 'wo-a', landsAfter: [] },
+        { partId: 'part-b', workOrderId: 'wo-b' },
+      ],
+    };
+    const proto = Object.prototype as unknown as Record<string, unknown>;
+    proto.landsAfter = ['part-a'];
+    try {
+      expect(pendingLandsAfterWorkOrderIds(plan as never, 'wo-b')).toEqual([]);
+    } finally {
+      delete proto.landsAfter;
+    }
+
+    let getterRuns = 0;
+    const getterPart: Record<string, unknown> = { partId: 'part-b', workOrderId: 'wo-b' };
+    Object.defineProperty(getterPart, 'landsAfter', {
+      enumerable: true,
+      get: () => {
+        getterRuns += 1;
+        return ['part-a'];
+      },
+    });
+    const getterPlan = { parts: [{ partId: 'part-a', workOrderId: 'wo-a', landsAfter: [] }, getterPart] };
+    expect(pendingLandsAfterWorkOrderIds(getterPlan as never, 'wo-b')).toEqual([]);
+    const throwingParts = {
+      get parts(): unknown {
+        getterRuns += 1;
+        throw new Error('getter ran');
+      },
+    };
+    expect(pendingLandsAfterWorkOrderIds(throwingParts as never, 'wo-b')).toEqual([]);
+    expect(getterRuns).toBe(0);
+  });
 });
