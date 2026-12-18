@@ -1151,6 +1151,7 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
 
   function wireGate(harness: Harness, answer: GateAnswer | 'throw') {
     const requests: unknown[] = [];
+    (harness.deps as { gatePhases?: boolean }).gatePhases = true;
     (harness.deps as { evaluateAttemptGate?: unknown }).evaluateAttemptGate = {
       evaluateAttemptGate: async (request: unknown) => {
         requests.push(request);
@@ -1212,5 +1213,49 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
   it('keeps today path when no gate port is wired', async () => {
     const harness = await acceptingHarness();
     expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'completed', reasonCode: 'accepted' });
+  });
+
+  it('with the switch off the gate is never asked for a second phase', async () => {
+    const harness = await acceptingHarness();
+    const requests = wireGate(harness, { verdict: 'failed', reason: 'must not be asked' });
+    (harness.deps as { gatePhases?: boolean }).gatePhases = false;
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'completed', reasonCode: 'accepted' });
+    expect(requests).toEqual([]);
+  });
+
+  async function phasedGatePassed(harness: Harness): Promise<void> {
+    const key = stepKey({ round: 0, step: 'gate' as never, seatIndex: 0, attemptOrdinal: null, head12: HEAD12 });
+    await appendIntent(harness, key, null, NOW);
+    await appendResult(harness, key, 'completed', 'gate-passed', NOW, 'phased');
+  }
+
+  it('fails closed when the switch went off after a gate that passed only its fast phase', async () => {
+    const harness = await acceptingHarness();
+    await phasedGatePassed(harness);
+    const requests = wireGate(harness, { verdict: 'passed', results: [], commandIndexes: [] });
+    (harness.deps as { gatePhases?: boolean }).gatePhases = false;
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'ambiguous', reasonCode: 'acceptance-unknown' });
+    expect(requests).toEqual([]);
+    expect(harness.receiptsRequests).toEqual([]);
+  });
+
+  it('end to end from a phase-one pass: the slow phase runs, the accept passes and the run opens the pull request', async () => {
+    const harness = await acceptingHarness();
+    await phasedGatePassed(harness);
+    const requests = wireGate(harness, { verdict: 'passed', results: [], commandIndexes: [1] });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'completed', reasonCode: 'accepted' });
+    expect(requests).toHaveLength(1);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'opening-pr' });
+  });
+
+  it('parks a slow-gate failure at round 2 instead of starting another fix round', async () => {
+    const harness = await makeHarness(
+      runRecord({ round: 2, attemptIds: ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'], cursors: { 'first-pass': 0, fix: 0, review: null } }),
+      [collectedAttempt({ id: 'attempt-example-3', kind: 'fix', fixNumber: 2 })],
+    );
+    await conduct(harness, 'accepting', NOW);
+    wireGate(harness, { verdict: 'failed', reason: 'slow failed', results: [], commandIndexes: [1] });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', reasonCode: 'acceptance-rejected', detail: 'slow-gate' });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'blocker-after-round-2', qualifier: null });
   });
 });

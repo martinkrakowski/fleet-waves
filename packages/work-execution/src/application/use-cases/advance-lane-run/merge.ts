@@ -23,7 +23,7 @@ import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunSta
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { readVerifiedFrozenManifest } from './frozen-manifest.js';
-import { recordGateReceipts } from './collect-gate.js';
+import { PHASED_GATE_PASS_DETAIL, recordGateReceipts } from './collect-gate.js';
 
 /** The `acceptance-rejected` detail of a head whose slow gate phase failed (GATEPHASE). */
 export const SLOW_GATE_REJECTION_DETAIL = 'slow-gate';
@@ -765,6 +765,23 @@ async function runAcceptBody(
   return { outcome: 'acted', step: decision.step, key, result, reasonCode, ...(detail !== null ? { detail } : {}) };
 }
 
+/** Whether the run's gate at this head passed with only its fast phase (the `phased` gate-passed detail). */
+async function gatePassedFastOnly(ctx: AdvanceStepContext, record: LaneRunRecord, headSha: string): Promise<boolean> {
+  try {
+    const head12 = head12Of(headSha);
+    const entries = await ctx.deps.runJournal.listForRun(record.runId);
+    return entries.some((entry) => {
+      if (entry.kind !== 'result' || entry.reasonCode !== 'gate-passed' || entry.detail !== PHASED_GATE_PASS_DETAIL) {
+        return false;
+      }
+      const parsed = entry.key === null ? null : parseLaneRunKey(entry.key);
+      return parsed !== null && parsed.kind === 'step' && parsed.step === 'gate' && parsed.head12 === head12;
+    });
+  } catch {
+    return true;
+  }
+}
+
 /**
  * GATEPHASE: evaluate the slow half of the frozen gate at the accepted head, under the accept key's retry.
  * `passed` also covers a gate that is not two-phase (nothing deferred) and an unwired gate port (today's
@@ -780,7 +797,15 @@ async function runSlowGatePhase(
   key: string,
 ): Promise<'passed' | 'failed' | 'pending' | 'unknown'> {
   const gate = ctx.deps.evaluateAttemptGate;
-  if (gate === undefined || latest.artifacts === null) {
+  if (latest.artifacts === null) {
+    return 'passed';
+  }
+  if (ctx.deps.gatePhases !== true) {
+    // Switched off: no second phase is asked for, as before. A gate that passed only its fast phase while the
+    // switch was on still owes the slow phase, so it fails closed instead of reading as a full pass.
+    return (await gatePassedFastOnly(ctx, record, latest.artifacts.headCommit)) ? 'unknown' : 'passed';
+  }
+  if (gate === undefined) {
     return 'passed';
   }
   const parsedKey = parseLaneRunKey(key);

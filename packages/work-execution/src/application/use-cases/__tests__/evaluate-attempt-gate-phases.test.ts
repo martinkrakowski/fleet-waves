@@ -222,4 +222,26 @@ describe('two-phase gate (GATEPHASE)', () => {
     expect((await useCase.evaluateAttemptGate(request('slow'))).verdict).toBe('passed');
     expect(gate.requests).toHaveLength(1);
   });
+
+  it('does not accept a slow pass at head A for head B', async () => {
+    const { useCase, gate } = setup([BUILD, TEST], true);
+    await useCase.evaluateAttemptGate(request('fast'));
+    expect((await useCase.evaluateAttemptGate(request('slow'))).verdict).toBe('passed');
+    const other = await useCase.evaluateAttemptGate({ ...request('slow'), candidateHeadSha: 'f'.repeat(40) });
+    expect(other.verdict).toBe('unknown');
+    expect(gate.requests).toHaveLength(2);
+  });
+
+  it('replays the stored slow pass for an accept retry at the same head', async () => {
+    const { useCase, gate } = setup([BUILD, TEST], true);
+    await useCase.evaluateAttemptGate(request('fast'));
+    await useCase.evaluateAttemptGate(request('slow'));
+    const retry = await useCase.evaluateAttemptGate({ ...request('slow'), allowPending: true });
+    expect(retry.verdict).toBe('passed');
+    expect(gate.requests).toHaveLength(2);
+  });
+
+  it('keeps the slow phase journal entries out of the whole-gate run regex', () => {
+    expect(/\/g(?:[1-9]|1[0-9]):/.test('a:accept:' + HEAD + '/g10:1')).toBe(true);
+  });
 });

@@ -202,6 +202,11 @@ export interface AdvanceLaneRunDependencies {
   readonly commitEditOnlyAttempt?: CommitEditOnlyAttemptPort;
   /** The frozen gate verdict (K4-2, K4-6); absent → `not-wired gate`. */
   readonly evaluateAttemptGate?: EvaluateAttemptGatePort;
+  /**
+   * Two-phase gate (GATEPHASE): when `true` the gate step asks for the fast phase and the accept step runs the
+   * slow phase. Absent or `false`: the gate runs whole and the accept step never asks for a second phase.
+   */
+  readonly gatePhases?: boolean;
   /** The conductor's review request (K5); absent → `not-wired`. */
   readonly reviewRequest?: ReviewRequestPort;
   /** Open the evidence assessment before a review (K5); absent → `not-wired`. */

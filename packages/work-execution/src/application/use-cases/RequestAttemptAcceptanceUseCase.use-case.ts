@@ -752,7 +752,7 @@ function readStoredGateOutcome(
           entry.status === 'intent-recorded' &&
           typeof entry.detail === 'string' &&
           entry.detail.endsWith(headSuffix) &&
-          !/\/g[1-9]:/.test(entry.id))),
+          !/\/g(?:[1-9]|1[0-9]):/.test(entry.id))),
   );
   if (matching.length === 0) {
     return { kind: 'none' };

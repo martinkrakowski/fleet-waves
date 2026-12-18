@@ -441,6 +441,9 @@ function manifestAcceptanceChecks(manifest: Record<string, unknown> | null): rea
  * `ambiguous` / `gate-unknown`, never a throw: acceptance is never attempted
  * without the gate's evidence.
  */
+/** The `gate-passed` detail of a gate that covered only its fast phase (GATEPHASE). */
+export const PHASED_GATE_PASS_DETAIL = 'phased';
+
 export async function recordGateReceipts(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
@@ -681,7 +684,7 @@ export async function runGateBody(ctx: AdvanceStepContext,
     candidateHeadSha: latest.artifacts.headCommit,
     ...(gateRun === undefined ? {} : { gateRun }),
     // GATEPHASE: the gate before review is the fast phase; the slow phase runs in the accept step.
-    phase: 'fast',
+    ...(ctx.deps.gatePhases === true ? { phase: 'fast' as const } : {}),
     // ASYNC-GATE: the gate's commands run as detached host jobs, so this call
     // answers `pending` instead of holding the pass while they run.
     allowPending: true,
@@ -753,7 +756,10 @@ export async function runGateBody(ctx: AdvanceStepContext,
     }
   }
   if (verdict.verdict === 'passed') {
-    const resultRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-passed');
+    // GATEPHASE: a pass that covered only the fast phase says so, so the accept step can tell that the slow
+    // phase is still owed whatever the switch reads by then.
+    const phasedDetail = verdict.commandIndexes !== undefined ? PHASED_GATE_PASS_DETAIL : null;
+    const resultRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-passed', phasedDetail);
     if (resultRefusal !== null) {
       return refusedResult(resultRefusal);
     }
