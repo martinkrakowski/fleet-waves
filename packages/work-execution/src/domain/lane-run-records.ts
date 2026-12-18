@@ -83,7 +83,7 @@ export type RunStopRefusalKind = (typeof RUN_STOP_REFUSAL_KINDS)[number];
 /** Plan §3.6 and §3.8, then four K1 additions the §3.2 exits need (each documented on its line). */
 export const LANE_RUN_PARK_REASONS = [
   'one-way-door', 'seat-plan-exhausted', 'fix-seats-exhausted', 'blocker-after-round-2', 'ambiguous', 'artifacts-unsealed',
-  'cost-ceiling', 'ci-failed-no-rounds', 'branch-behind', 'review-seat-unavailable', 'halted',
+  'cost-ceiling', 'ci-failed-no-rounds', 'branch-behind', 'review-seat-unavailable', 'escalation-seat-unavailable', 'halted',
   'stop-unconfirmed',
   'stop-refused',        // §3.8 row "refused": the qualifier is the RunStopRefusalKind
   'acceptance-rejected', // §3.2 accepting → parked: AssessHeadAcceptance rejected at the head
@@ -114,6 +114,7 @@ export const LANE_RUN_PARK_QUALIFIER = {
   'ci-failed-no-rounds': 'none',
   'branch-behind': 'none',
   'review-seat-unavailable': 'none',
+  'escalation-seat-unavailable': 'none',
   halted: 'none',
   'stop-unconfirmed': 'none',
   'stop-refused': 'stop-refusal',

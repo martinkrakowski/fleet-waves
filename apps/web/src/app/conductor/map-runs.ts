@@ -136,6 +136,7 @@ const PARK_REASONS: readonly string[] = [
   "ci-failed-no-rounds",
   "branch-behind",
   "review-seat-unavailable",
+  "escalation-seat-unavailable",
   "halted",
   "stop-unconfirmed",
   "stop-refused",
