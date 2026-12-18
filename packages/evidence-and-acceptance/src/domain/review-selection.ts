@@ -613,17 +613,24 @@ export type EffectiveReviewReceiptsInput =
     'id' | 'projectId' | 'attemptId' | 'implementerModel' | 'findingDispositions'
   >>;
 
-/** Whether the later receipt is about the assessment; unchecked when the record carries no subject fields. */
+/** Whether the later receipt is about the assessment; unchecked only when the record carries no subject fields. */
 function isLaterReceiptAboutRecord(
   later: ReviewReceiptRecord,
   record: EffectiveReviewReceiptsInput,
 ): boolean {
+  const hasSubject =
+    record.id !== undefined ||
+    record.projectId !== undefined ||
+    record.attemptId !== undefined;
+  if (!hasSubject) {
+    return true;
+  }
   if (
     typeof record.id !== 'string' ||
     typeof record.projectId !== 'string' ||
     typeof record.attemptId !== 'string'
   ) {
-    return true;
+    return false;
   }
   return isReceiptAboutAssessment(later, record);
 }
@@ -643,21 +650,27 @@ function isLaterReviewerIndependent(
   );
 }
 
-/** Whether the disposition belongs to the later receipt's assessment and head. */
+/** Whether the disposition names the later receipt's exact assessment and head. */
 function dispositionMatchesLater(
   disposition: unknown,
   later: ReviewReceiptRecord,
   record: EffectiveReviewReceiptsInput,
 ): boolean {
   const candidateHeadSha = ownProp(disposition, 'candidateHeadSha');
-  if (candidateHeadSha !== undefined && candidateHeadSha !== later.candidateHeadSha) {
+  if (
+    typeof candidateHeadSha !== 'string' ||
+    candidateHeadSha !== later.candidateHeadSha
+  ) {
     return false;
   }
   const assessmentId = ownProp(disposition, 'assessmentId');
+  const recordAssessmentId = ownProp(record, 'id');
+  const expectedAssessmentId =
+    recordAssessmentId === undefined ? later.assessmentId : recordAssessmentId;
   if (
-    assessmentId !== undefined &&
-    typeof record.id === 'string' &&
-    assessmentId !== record.id
+    typeof assessmentId !== 'string' ||
+    typeof expectedAssessmentId !== 'string' ||
+    assessmentId !== expectedAssessmentId
   ) {
     return false;
   }

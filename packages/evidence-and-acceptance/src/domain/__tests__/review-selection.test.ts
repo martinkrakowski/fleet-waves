@@ -911,6 +911,15 @@ describe('effectiveReviewReceipts supersession clearing (CRI C7b)', () => {
       'review-2',
     ]);
 
+    const missingHead = {
+      ...outOfScope('review-2:f-1'),
+      candidateHeadSha: undefined,
+    } as unknown as FindingDispositionRecord;
+    expect(ids(effectiveReviewReceipts({ ...record, findingDispositions: [missingHead] }))).toEqual([
+      'review-1',
+      'review-2',
+    ]);
+
     const unverified = { ...dispositioned(), readOnlyVerified: false };
     expect(ids(effectiveReviewReceipts({ ...record, reviewReceipts: [first(), unverified] }))).toEqual([
       'review-1',
@@ -960,7 +969,18 @@ describe('effectiveReviewReceipts supersession clearing (CRI C7b)', () => {
     expect(ids(effectiveReviewReceipts({
       ...explicitlyBoundRecord,
       findingDispositions: [minimalBinding],
-    }))).toEqual(['review-2']);
+    }))).toEqual(['review-1', 'review-2']);
+    const wrongAssessment = {
+      ...outOfScope('review-2:f-1'),
+      assessmentId: 'assessment-att-2',
+    };
+    expect(ids(effectiveReviewReceipts({
+      ...record,
+      id: undefined,
+      projectId: undefined,
+      attemptId: undefined,
+      findingDispositions: [wrongAssessment],
+    }))).toEqual(['review-1', 'review-2']);
     const wrongReceipt = {
       ...explicitlyBound,
       receiptId: 'review-1',
@@ -1002,6 +1022,28 @@ describe('effectiveReviewReceipts supersession clearing (CRI C7b)', () => {
 
     const differentFamily = { ...dispositioned(), reviewerModel: 'claude-sonnet-5' };
     expect(keeps(differentFamily, sameFamilyRecord)).toBe(false);
+  });
+
+  it('keeps a superseded receipt when the assessment subject fields are incomplete', () => {
+    const otherProjectPass = receipt({
+      id: 'review-2',
+      assessmentId: 'assessment-att-2',
+      projectId: 'proj-2',
+      attemptId: 'att-2',
+      result: 'pass',
+    });
+    const incompleteSubjects = [
+      { ...record, id: null },
+      { ...record, projectId: null },
+      { ...record, attemptId: null },
+    ];
+    for (const incomplete of incompleteSubjects) {
+      const candidate = {
+        ...incomplete,
+        reviewReceipts: [first(), otherProjectPass],
+      } as unknown as typeof record;
+      expect(ids(effectiveReviewReceipts(candidate))).toEqual(['review-1', 'review-2']);
+    }
   });
 
   it('keeps the two-field caller contract unchanged', () => {
