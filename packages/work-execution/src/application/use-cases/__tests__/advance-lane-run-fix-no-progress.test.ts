@@ -711,3 +711,53 @@ describe('CB42: the fix chain walks to the next seat and skips a seat that no-op
     expect(spentResult).toEqual({ ok: false });
   });
 });
+
+describe('CB53: a fix chain cancelled runner-unavailable advances and never wraps', () => {
+  const same = (l: string, r: string): boolean => l === r;
+  const unavailable = (n: number, seatIndex: number, plan: typeof FIX_PLAN = FIX_PLAN): AttemptRecord =>
+    fixAttempt(n, seatIndex, {
+      seatPlan: plan,
+      state: 'cancelled',
+      stopReason: 'runner-unavailable',
+      createdAtIso: '2026-12-16T12:' + String(10 + n) + ':00.000Z',
+    });
+  /** The dispatch intent and result that place attempt `n` in `round` on `seatIndex`. */
+  function placed(round: number, seatIndex: number, n: number) {
+    const mint = makeUlidMinter();
+    const key = stepKey({ round, step: 'dispatch', seatIndex, attemptOrdinal: n, head12: null });
+    return [
+      laneRunIntentEntry(mint(), RUN_ID, key, 'attempt-example-' + n, START),
+      laneRunResultEntry(mint(), RUN_ID, key, 'refused', 'runner-refused', START),
+    ];
+  }
+  const ids = (count: number): string[] => Array.from({ length: count }, (_, i) => 'attempt-example-' + String(i + 1));
+
+  it('moves the fix cursor to the next seat after a runner-unavailable cancellation', () => {
+    const entries = placed(1, 0, 2);
+    expect(implementerSeatOf(runRecord({ round: 1, attemptIds: ids(2) }), 'seat-failed', entries, [FIRST, unavailable(2, 0)], same))
+      .toEqual({ ok: true, seatIndex: 1 });
+  });
+
+  it('reads no seat once every fix seat was cancelled runner-unavailable (the DC8 pattern: no wrap to the first seat)', () => {
+    const entries = [...placed(1, 0, 2), ...placed(1, 1, 3), ...placed(1, 2, 4)];
+    const attempts = [FIRST, unavailable(2, 0), unavailable(3, 1), unavailable(4, 2)];
+    expect(implementerSeatOf(runRecord({ round: 1, attemptIds: ids(4) }), 'seat-failed', entries, attempts, same)).toEqual({ ok: false });
+  });
+
+  it('does not re-pick a lone fix seat that keeps cancelling runner-unavailable (the PB2B1A pattern)', () => {
+    const single = { ...FIX_PLAN, fix: [FIX_PLAN.fix[0]] };
+    const first = { ...FIRST, seatPlan: single };
+    const entries = [...placed(1, 0, 2)];
+    expect(implementerSeatOf(runRecord({ round: 1, attemptIds: ids(2) }), 'seat-failed', entries, [first, unavailable(2, 0, single)], same))
+      .toEqual({ ok: false });
+    expect(implementerSeatOf(runRecord({ round: 1, attemptIds: ids(2) }), 'fixing', entries, [first, unavailable(2, 0, single)], same))
+      .toEqual({ ok: false });
+  });
+
+  it('gives a later round the full chain again', () => {
+    const single = { ...FIX_PLAN, fix: [FIX_PLAN.fix[0]] };
+    const first = { ...FIRST, seatPlan: single };
+    expect(implementerSeatOf(runRecord({ round: 2, attemptIds: ids(3) }), 'seat-failed', placed(1, 0, 2), [first, unavailable(2, 0, single)], same))
+      .toEqual({ ok: true, seatIndex: 0 });
+  });
+});

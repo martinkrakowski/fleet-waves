@@ -333,8 +333,16 @@ export function laneSeatHistoryOf(
  * fact and the preview derive the same seat from the same records.
  */
 /**
+ * CB53: stop reasons that leave a fix seat spent for the round. `runner-unavailable` and
+ * `runner-refused` cancel the attempt before any work ran, so the walk must move on and never wrap
+ * back onto that seat (a one-seat chain would otherwise loop on it forever).
+ */
+const NO_PROGRESS_FIX_STOP_REASONS: readonly string[] = ['no-commit', 'runner-unavailable', 'runner-refused'];
+
+/**
  * CB42: the fix seat indexes that made no progress in `round`: a seat whose attempt in that round
  * collected no commit (`no-commit`) or was ended at the no-progress cap (`seat-no-progress`).
+ * CB53: a fix attempt cancelled `runner-unavailable` or `runner-refused` counts too.
  * Empty for any role but `fix`: a first-pass seat is never skipped for this reason.
  */
 export function noOpFixSeatIndexesOf(
@@ -345,7 +353,7 @@ export function noOpFixSeatIndexesOf(
 ): number[] {
   const found = new Set<number>(laneRunNoProgressSeatIndexes(entries, runId, round));
   for (const attempt of attemptRecords) {
-    if (attempt === null || attempt.seatSelection?.role !== 'fix' || stopReasonOf(attempt) !== 'no-commit') {
+    if (attempt === null || attempt.seatSelection?.role !== 'fix' || !NO_PROGRESS_FIX_STOP_REASONS.includes(stopReasonOf(attempt))) {
       continue;
     }
     const placement = laneRunAttemptPlacement(entries, runId, attempt.id);

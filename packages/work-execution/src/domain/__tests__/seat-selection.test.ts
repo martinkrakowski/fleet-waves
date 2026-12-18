@@ -358,6 +358,22 @@ describe("pickNextSeat", () => {
 
   const neverBlocked = () => false;
 
+  it("walks a fix chain forward only: past the last seat it reads no seat (CB53)", () => {
+    const p = SeatPlan.create({
+      version: 1,
+      "first-pass": [seat("fp1", "alpha-1")],
+      fix: [seat("A", "alpha-1"), seat("B", "beta-1"), seat("C", "gamma-1")],
+      review: [],
+    }).value!;
+    expect(pickNextSeat(p, "fix", 0, "provider-error", neverBlocked)).toMatchObject({ ok: true, seatIndex: 1 });
+    expect(pickNextSeat(p, "fix", 1, "provider-error", neverBlocked)).toMatchObject({ ok: true, seatIndex: 2 });
+    expect(pickNextSeat(p, "fix", 2, "provider-error", neverBlocked)).toEqual({ ok: false, reason: "no-seat-allowed" });
+    expect(pickNextSeat(p, "fix", 1, "provider-error", (s) => s.id === "C")).toEqual({
+      ok: false,
+      reason: "no-seat-allowed",
+    });
+  });
+
   it("rotates to the next seat after the failed index, cyclically", () => {
     const p = nextPlan([seat("A", "alpha-1"), seat("B", "beta-1"), seat("C", "gamma-1")]);
     const picked = pickNextSeat(p, "first-pass", 1, "provider-error", neverBlocked);

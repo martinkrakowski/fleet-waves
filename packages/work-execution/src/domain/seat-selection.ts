@@ -300,6 +300,11 @@ export function pickNextSeat(
   }
   const triggers = SEAT_OUTCOME_TRIGGER_CLASSES[outcome];
   for (let step = 1; step < seats.length; step += 1) {
+    // CB53: a fix round walks the frozen plan forward only. Wrapping past its end would re-pick a
+    // seat the round already tried, so an exhausted chain reads no-seat-allowed and the run parks.
+    if (role === 'fix' && failedIndex + step >= seats.length) {
+      break;
+    }
     const seatIndex = (failedIndex + step) % seats.length;
     if (seatIndex === failedIndex) {
       // The failed seat itself is never eligible: no wrap-around re-pick.
