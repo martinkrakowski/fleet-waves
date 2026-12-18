@@ -117,7 +117,7 @@ export class LeaseStore {
   private readonly live = new Map<string, Live>();
   private sinkTotal = 0;
   private readonly epochMarks = new Map<string, number>();
-  /** Jobs that were cancelled: a lease of one is never queued afterwards. Bounded; the oldest is forgotten first. */
+  /** Jobs that were cancelled: a lease of one is never queued afterwards. Never evicted. */
   private readonly cancelled = new Set<string>();
   /** Highest epoch of any evicted mark: a job without a mark is held to it, so eviction never re-opens an old epoch. Deliberately fail-closed: once marks have been evicted, a new job at or below the floor is refused too. */
   private epochFloor = -1;
@@ -406,15 +406,9 @@ export class LeaseStore {
     return true;
   }
 
+  /** Permanent for the store's lifetime (only `clear` forgets): never evicted by count, or a cancelled job could be granted later. */
   private tombstone(jobId: string): void {
-    this.cancelled.delete(jobId);
     this.cancelled.add(jobId);
-    if (this.cancelled.size > MAX_EPOCH_MARKS) {
-      const oldest = this.cancelled.values().next().value;
-      if (oldest !== undefined) {
-        this.cancelled.delete(oldest);
-      }
-    }
   }
 
   /** Queue further job or cancel frames for the next pull of the lease's runner (the lease stays as it is). */

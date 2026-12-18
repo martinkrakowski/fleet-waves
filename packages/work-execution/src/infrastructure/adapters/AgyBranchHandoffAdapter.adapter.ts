@@ -96,6 +96,7 @@ export const PYTHON_MKDIR_SCRIPT = [
   "import stat",
   "parts = [s for s in sys.argv[1].split('/') if s]",
   "mode = 0o700 if sys.argv[2] == 'private' else 0o777",
+  "pfd = None",
   "fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)",
   "for i, s in enumerate(parts):",
   "    last = i == len(parts) - 1",
@@ -107,12 +108,39 @@ export const PYTHON_MKDIR_SCRIPT = [
   "        except FileExistsError:",
   "            pass",
   "    nxt = os.open(s, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)",
-  "    os.close(fd)",
+  "    if pfd is not None:",
+  "        os.close(pfd)",
+  "    pfd = fd",
   "    fd = nxt",
   "st = os.fstat(fd)",
   "if not stat.S_ISDIR(st.st_mode) or (sys.argv[2] == 'private' and (st.st_uid != os.geteuid() or st.st_mode & 0o077)):",
+  "    if sys.argv[3] == 'exclusive' and pfd is not None:",
+  "        try:",
+  "            os.rmdir(parts[-1], dir_fd=pfd)",
+  "        except OSError:",
+  "            pass",
   "    sys.exit(3)",
   "os.close(fd)",
+].join("\n");
+
+/**
+ * Renames `argv[1]` to `argv[2]` through directory descriptors opened without following links.
+ * The destination must already be an empty directory this call's caller created: a rename onto
+ * anything else (a file, a non-empty directory) fails.
+ */
+export const PYTHON_RENAME_SCRIPT = [
+  PYTHON_NOFOLLOW_PRELUDE,
+  "def parent(path):",
+  "    parts = [s for s in path.split('/') if s]",
+  "    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)",
+  "    for s in parts[:-1]:",
+  "        nxt = os.open(s, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)",
+  "        os.close(fd)",
+  "        fd = nxt",
+  "    return fd, parts[-1]",
+  "sfd, sname = parent(sys.argv[1])",
+  "dfd, dname = parent(sys.argv[2])",
+  "os.rename(sname, dname, src_dir_fd=sfd, dst_dir_fd=dfd)",
 ].join("\n");
 
 /** Removes a tree without following links (a link at the end is unlinked, never entered); a missing path is fine. */
@@ -513,24 +541,32 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     ]);
     if (claimed.exitCode !== 0) return refuse("destination-differs");
     state.cloneInitPath = agyClonePath;
-    const init = await this.exec(this.agy, hardenedGitArgv(agyTempDir, ["init", "--quiet", agyClonePath]));
+    // The clone is built inside this call's private directory (owner-only, verified when made), so
+    // no other user can swap a component of the path git works on; it is moved into the claimed
+    // destination, an empty directory this call created, only after its head is verified.
+    const workClone = `${agyDir}/clone`;
+    const workMade = await this.exec(this.agy, ["python3", "-c", PYTHON_MKDIR_SCRIPT, workClone, "public", "exclusive"]);
+    if (workMade.exitCode !== 0) return unknown("transport");
+    const init = await this.exec(this.agy, hardenedGitArgv(agyDir, ["init", "--quiet", workClone]));
     if (init.exitCode !== 0) return unknown("transport");
     const fetched = await this.exec(
       this.agy,
-      hardenedGitArgv(agyClonePath, ["fetch", "--quiet", agyBundlePath, `${ref}:${ref}`]),
+      hardenedGitArgv(workClone, ["fetch", "--quiet", agyBundlePath, `${ref}:${ref}`]),
     );
     if (fetched.exitCode !== 0) return refuse("bundle-rejected");
     const checkout = await this.exec(
       this.agy,
-      hardenedGitArgv(agyClonePath, ["checkout", "--quiet", branchName]),
+      hardenedGitArgv(workClone, ["checkout", "--quiet", branchName]),
     );
     if (checkout.exitCode !== 0) return unknown("transport");
     const finalHead = await this.exec(
       this.agy,
-      hardenedGitArgv(agyClonePath, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]),
+      hardenedGitArgv(workClone, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]),
     );
     if (finalHead.exitCode !== 0) return unknown("transport");
     if (finalHead.stdout.trim() !== expectedParentHead) return refuse("bundle-rejected");
+    const moved = await this.exec(this.agy, ["python3", "-c", PYTHON_RENAME_SCRIPT, workClone, agyClonePath]);
+    if (moved.exitCode !== 0) return refuse("destination-differs");
     return { status: "seeded", head: expectedParentHead };
   
   }
@@ -663,10 +699,11 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     const dir = `${tempDir}/fleet-agy-handoff-${id}.d`;
     const key = `${host === this.source ? "source" : host === this.agy ? "agy" : "relay"}:${dir}`;
     if (state.privateDirs.has(key)) return dir;
-    // Tracked first: a half-made directory is still removed.
-    state.track(host, dir);
+    // Tracked only once the exclusive mkdir succeeded, so only a directory this call created is ever
+    // removed; the script itself removes a directory it made but could not verify as owner-only.
     const made = await this.exec(host, ["python3", "-c", PYTHON_MKDIR_SCRIPT, dir, "private", "exclusive"]);
     if (made.exitCode !== 0) return refuse("bundle-rejected");
+    state.track(host, dir);
     state.privateDirs.add(key);
     return dir;
   }

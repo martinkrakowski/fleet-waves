@@ -67,6 +67,19 @@ describe("LeaseStore cancel tombstone", () => {
     expect(store.take(A)!.map((f) => f.type)).toEqual(["cancel"]);
     expect(store.take(A)).toBeNull();
   });
+  it("keeps every tombstone, however many jobs were cancelled", () => {
+    const store = make();
+    for (let i = 0; i < 4200; i += 1) {
+      const jobId = `job-${i}`;
+      expect(store.enqueue(A, spec({ jobId, leaseId: `lease-${i}`, epoch: i + 1 })).ok).toBe(true);
+      store.take(A);
+      expect(store.cancel(jobId, "operator")).toBe(true);
+      store.finish(jobId);
+    }
+    for (const i of [0, 1, 4199]) {
+      expect(store.enqueue(A, spec({ jobId: `job-${i}`, leaseId: "later", epoch: 9_999_999 }))).toEqual({ ok: false, reason: "cancelled" });
+    }
+  });
   it("applies a cancel completely or not at all", () => {
     const store = make();
     store.enqueue(A, spec({ epoch: 1 }));
