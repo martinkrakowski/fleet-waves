@@ -34,7 +34,7 @@ function usage(message) {
 /**
  * The `{ start, end }` 1-based line span of every matcherless `expect(...)` call in one source text: an `expect`,
  * `expect.soft` or `expect.poll` call that is the whole expression of a statement (optionally
- * awaited, voided or parenthesised), so no matcher is ever called on it. Pure over the supplied TypeScript module.
+ * awaited, voided, parenthesised or wrapped in a type assertion such as `as unknown`, `!` or `satisfies`), so no matcher is ever called on it. Pure over the supplied TypeScript module.
  */
 export function matcherlessExpectLines(ts, fileName, text) {
   const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -48,7 +48,16 @@ export function matcherlessExpectLines(ts, fileName, text) {
   const visit = (node) => {
     if (ts.isExpressionStatement(node)) {
       let expr = node.expression;
-      while (ts.isAwaitExpression(expr) || ts.isVoidExpression(expr) || ts.isParenthesizedExpression(expr)) expr = expr.expression;
+      while (
+        ts.isAwaitExpression(expr) ||
+        ts.isVoidExpression(expr) ||
+        ts.isParenthesizedExpression(expr) ||
+        ts.isAsExpression(expr) ||
+        ts.isTypeAssertionExpression(expr) ||
+        ts.isNonNullExpression(expr) ||
+        ts.isSatisfiesExpression(expr)
+      )
+        expr = expr.expression;
       if (ts.isCallExpression(expr) && isExpectCallee(expr.expression))
         lines.push({
           start: sf.getLineAndCharacterOfPosition(expr.getStart(sf)).line + 1,

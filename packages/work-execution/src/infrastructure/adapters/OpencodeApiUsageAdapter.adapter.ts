@@ -11,7 +11,13 @@
  * stderr line. It never throws.
  */
 
-import { runnerMinutesOf, type AttemptRecord, type AttemptUsageRecord } from '../../domain/execution-records.js';
+import {
+  classifyFinishReason,
+  classifyTerminalError,
+  runnerMinutesOf,
+  type AttemptRecord,
+  type AttemptUsageRecord,
+} from '../../domain/execution-records.js';
 import type {
   ReadUsageRequest,
   ReadUsageResult,
@@ -133,6 +139,60 @@ function stepsFrom(stdout: string): number | null {
   return null;
 }
 
+/** The numeric status of an opencode error object (`data.statusCode`, `statusCode` or `status`), 100 to 599, else null. */
+function statusOf(error: Record<string, unknown>): number | null {
+  const data = isPlainRecord(error.data) ? error.data : {};
+  for (const candidate of [data.statusCode, error.statusCode, data.status, error.status]) {
+    if (typeof candidate === 'number' && Number.isSafeInteger(candidate) && candidate >= 100 && candidate <= 599) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * CB34: why the session ended, as closed vocabularies only. The session body's `error`, else the
+ * last assistant message's `error` (flat or under `info`), gives an error class from its NAME and
+ * numeric status; the last assistant message's `finish` gives a finish reason. No message text,
+ * message part or prompt text is read into the result, so none can be stored.
+ */
+function terminalFieldsFrom(
+  data: Record<string, unknown>,
+  stdout: string,
+): Partial<Pick<AttemptUsageRecord, 'terminalErrorClass' | 'finishReason' | 'terminalStatusCode'>> {
+  let error: Record<string, unknown> | null = isPlainRecord(data.error) ? data.error : null;
+  let finish: unknown = null;
+  const lines = stdout.split('\n').map((line) => line.trim()).filter((line) => line !== '');
+  if (lines.length >= 2) {
+    try {
+      const parsed: unknown = JSON.parse(lines[1]!);
+      const list = isPlainRecord(parsed) ? parsed.data : parsed;
+      if (Array.isArray(list)) {
+        for (let i = list.length - 1; i >= 0; i -= 1) {
+          const entry: unknown = list[i];
+          if (!isPlainRecord(entry)) continue;
+          const info = isPlainRecord(entry.info) ? entry.info : entry;
+          if (info.role !== 'assistant' && info.type !== 'assistant' && entry.type !== 'assistant') continue;
+          if (error === null && isPlainRecord(info.error)) error = info.error;
+          finish = info.finish;
+          break;
+        }
+      }
+    } catch {
+      // An unreadable message list leaves the fields absent.
+    }
+  }
+  const out: { -readonly [K in keyof AttemptUsageRecord]?: AttemptUsageRecord[K] } = {};
+  if (error !== null) {
+    const status = statusOf(error);
+    out.terminalErrorClass = classifyTerminalError(error.name, status);
+    if (status !== null) out.terminalStatusCode = status;
+  }
+  const reason = classifyFinishReason(finish);
+  if (reason !== null) out.finishReason = reason;
+  return out;
+}
+
 export class OpencodeApiUsageAdapter implements UsagePort {
   constructor(private readonly options: OpencodeApiUsageAdapterOptions) {}
 
@@ -237,6 +297,7 @@ export class OpencodeApiUsageAdapter implements UsagePort {
       model: modelOf(data),
       agent: stringOrNull(data.agent),
       reason: null,
+      ...terminalFieldsFrom(data, stdout),
     };
   }
 

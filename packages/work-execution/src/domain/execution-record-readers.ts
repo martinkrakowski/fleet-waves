@@ -31,6 +31,10 @@ import {
   type AttemptSeatOverrideRecord,
   type AttemptSeatSelectionRecord,
   type AttemptUsageRecord,
+  type SessionFinishReason,
+  type TerminalErrorClass,
+  SESSION_FINISH_REASONS,
+  TERMINAL_ERROR_CLASSES,
   type CapacityReservationRecord,
   type CollectedAttemptArtifacts,
   type CommandCompletionReceipt,
@@ -448,6 +452,28 @@ function readAttemptArtifacts(value: unknown): CollectedAttemptArtifacts | null 
   };
 }
 
+/**
+ * CB34: the terminal-error fields of a usage block. Each is kept only when it is a member of its
+ * closed set (or a status number 100 to 599); anything else, including a legacy free-text
+ * `terminalError` string, is dropped, never copied.
+ */
+function readTerminalFields(snap: Record<string, unknown>): Partial<AttemptUsageRecord> {
+  const out: { -readonly [K in keyof AttemptUsageRecord]?: AttemptUsageRecord[K] } = {};
+  const cls = snap.terminalErrorClass;
+  if (typeof cls === 'string' && (TERMINAL_ERROR_CLASSES as readonly string[]).includes(cls)) {
+    out.terminalErrorClass = cls as TerminalErrorClass;
+  }
+  const finish = snap.finishReason;
+  if (typeof finish === 'string' && (SESSION_FINISH_REASONS as readonly string[]).includes(finish)) {
+    out.finishReason = finish as SessionFinishReason;
+  }
+  const code = snap.terminalStatusCode;
+  if (typeof code === 'number' && Number.isSafeInteger(code) && code >= 100 && code <= 599) {
+    out.terminalStatusCode = code;
+  }
+  return out;
+}
+
 /** The usage block: null, or a plain data record matching `AttemptUsageRecord`. */
 function readAttemptUsage(value: unknown): AttemptUsageRecord | null {
   if (value === null) {
@@ -478,6 +504,7 @@ function readAttemptUsage(value: unknown): AttemptUsageRecord | null {
     model: requireNullableString(snap, 'model'),
     agent: requireNullableString(snap, 'agent'),
     reason: requireNullableString(snap, 'reason'),
+    ...readTerminalFields(snap),
   };
 }
 

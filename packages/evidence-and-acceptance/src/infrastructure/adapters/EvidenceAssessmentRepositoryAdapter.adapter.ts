@@ -16,6 +16,7 @@ import {
   EvidenceAssessmentRevisionConflictError,
   type EvidenceAssessmentRepositoryPort,
 } from '../../application/ports/out/EvidenceAssessmentRepositoryPort.out-port.js';
+import { dropUnknownReceiptKeys } from '../../domain/entities/ReviewReceipt.js';
 import { assertStoreWritable, inspectRecordListBytes, rejectUnreadableStateFile, StateFileUnreadableReadOnlyError, withFileLock, writeJsonAtomically } from './file-store.js';
 import {
   appendKeyedDeltaLine,
@@ -92,7 +93,7 @@ function copyRecord(record: EvidenceAssessmentRecord): EvidenceAssessmentRecord 
     requiredChecks: [...record.requiredChecks],
     verificationReceipts: record.verificationReceipts.map((receipt) => ({ ...receipt })),
     reviewReceipts: record.reviewReceipts.map((receipt) => ({
-      ...receipt,
+      ...dropUnknownReceiptKeys(receipt),
       findings: receipt.findings.map((finding) => ({ ...finding })),
     })),
     findingDispositions: record.findingDispositions.map((disposition) => ({ ...disposition })),
