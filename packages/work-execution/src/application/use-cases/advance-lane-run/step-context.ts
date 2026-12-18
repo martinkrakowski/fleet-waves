@@ -121,7 +121,7 @@ export async function performEnter(ctx: AdvanceStepContext,
 
 /** The park reasons that also ask one keyed owner question (K6 header). */
 const OWNER_QUESTION_REASONS: readonly LaneRunParkReason[] = [
-  'one-way-door', 'owner-merge', 'blocker-after-round-2', 'seat-plan-exhausted', 'fix-seats-exhausted', 'fix-no-progress',
+  'one-way-door', 'owner-merge', 'blocker-after-round-2', 'seat-plan-exhausted', 'fix-seats-exhausted', 'escalation-seat-unavailable', 'fix-no-progress',
 ];
 
 /** An unreadable review outcome also asks the owner, whichever review step it came from. */
@@ -519,7 +519,9 @@ export async function performPark(ctx: AdvanceStepContext,
     // CB16: a park clears the unreadable-CI counter, so a resumed run counts afresh.
     ...(record.ciUnreadable != null ? { ciUnreadable: null } : {}),
     // R7b2a: a re-park never carries an escalation forward; the once-per-run marker in the journal keeps it final.
-    ...(record.seatEscalation != null ? { seatEscalation: null } : {}),
+    // The resumable `escalation-seat-unavailable` park is the exception: its resume returns to fixing, and the
+    // escalation round needs the recorded seat and park findings to prepare on the same findings.
+    ...(record.seatEscalation != null && reason !== 'escalation-seat-unavailable' ? { seatEscalation: null } : {}),
   };
   const saved = await saveOrRefuse(ctx, parkedRecord, request);
   if (!saved.ok) {

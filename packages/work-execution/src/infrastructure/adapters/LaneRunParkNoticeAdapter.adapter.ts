@@ -58,6 +58,7 @@ export const PARK_QUESTION_REASONS: readonly string[] = [
   'blocker-after-round-2',
   'seat-plan-exhausted',
   'fix-seats-exhausted',
+  'escalation-seat-unavailable',
   'fix-no-progress',
   'ambiguous',
 ];
@@ -121,6 +122,11 @@ function questionTexts(
       return {
         title: `Lane run parked: fix seats exhausted (${reason})`,
         body: `The conductor parked ${coordinates} with reason ${reason}. Every fix seat in the plan has been tried this round (a seat that made no progress is not tried again). A resume would fail at once: rescue the branch or stop the run.`,
+      };
+    case 'escalation-seat-unavailable':
+      return {
+        title: `Lane run parked: escalation seat unavailable (${reason})`,
+        body: `The conductor parked ${coordinates} with reason ${reason}. The escalation seat is free-barred, unconfigured or not in the seat plan. Fix the seat configuration, then resume: a resume returns the run to fixing. Or stop the run.`,
       };
     case 'fix-no-progress':
       return {
