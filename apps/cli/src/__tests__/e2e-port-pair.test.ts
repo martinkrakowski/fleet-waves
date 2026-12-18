@@ -4,6 +4,9 @@ import { describe, expect, it } from 'vitest';
 
 import {
   PORT_PAIR_MAX,
+  claimPortPair,
+  isPortCollisionFailure,
+  releasePortPair,
   PORT_PAIR_MIN,
   loopbackPortIsFree,
   pickDialablePortPair,
@@ -42,5 +45,27 @@ describe('pickDialablePortPair (KF-35b)', () => {
     const port = await pickDialablePortPair();
     expect(await loopbackPortIsFree(port)).toBe(true);
     expect(await loopbackPortIsFree(port + 1)).toBe(true);
+  });
+});
+
+describe('claimPortPair and failure classification', () => {
+  it('skips a claimed port, frees it on release, and throws once candidates run out', async () => {
+    const claimed = new Set<number>();
+    const picks = [20000, 20000, 20002];
+    let i = 0;
+    const pick = async () => picks[Math.min(i++, picks.length - 1)]!;
+    expect(await claimPortPair(pick, claimed)).toBe(20000);
+    expect(await claimPortPair(pick, claimed)).toBe(20002);
+    releasePortPair(20000, claimed);
+    expect(claimed.has(20000)).toBe(false);
+    expect(await claimPortPair(async () => 20002, claimed).catch((e: Error) => e.message)).toMatch(
+      /no unclaimed free port pair/,
+    );
+  });
+
+  it('retries only an address-in-use failure', () => {
+    expect(isPortCollisionFailure('could not listen: listen EADDRINUSE: address already in use 127.0.0.1:20000')).toBe(true);
+    expect(isPortCollisionFailure('Cannot find module fake-opencode-server.mjs')).toBe(false);
+    expect(isPortCollisionFailure('')).toBe(false);
   });
 });
