@@ -4745,6 +4745,59 @@ describe('CRI C7: a blocking finding with an unresolvable citation gets one re-r
     expect((await harness.runJournal.listForRun(RUN_ID)).some((entry) => entry.detail === 'citation-invalid')).toBe(true);
   });
 
+  async function busyThenInvalidCitation(): Promise<Harness> {
+    superseded.length = 0;
+    const oneSeatAttempt = { ...collectedAttempt(), seatPlan: { ...REVIEW_SEAT_PLAN, review: [REVIEW_SEAT_PLAN.review[0]!] } };
+    const harness = await makeHarness(runRecord(), [oneSeatAttempt]);
+    await conduct(harness, 'code-review', NOW);
+    Object.assign(harness.deps, {
+      artifactPort: { ...harness.deps.artifactPort, readFileLineCount: async () => 40 },
+      reviewRequest: {
+        ...harness.deps.reviewRequest,
+        recordSupersession: async (request: RecordSupersessionRequest): Promise<RecordOutOfScopeResult> => {
+          superseded.push(request);
+          return { outcome: 'recorded' };
+        },
+      },
+    });
+    let call = 0;
+    harness.setReviewAnswer(async (request) => {
+      call += 1;
+      if (call === 1) {
+        return { outcome: 'no-receipt', reason: 'review-unavailable', detail: 'seat-busy' };
+      }
+      return { outcome: 'receipt', receipt: receiptFor(request, call === 2 ? 'failed' : 'passed', call === 2 ? [FABRICATED_FILE] : []) };
+    });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+    // The first real verdict of the seat sits under /retry1 and carries a fabricated citation.
+    expect(await advance(harness, { nowIso: '2026-10-27T10:01:30.000Z' })).toMatchObject({
+      reasonCode: 'review-unknown',
+      detail: 'citation-invalid',
+      key: reviewKey('code-review', 0, HEAD12_A, 1),
+    });
+    return harness;
+  }
+
+  it('a first verdict under /retry1 after a busy reopen gets its citation re-review under a fresh key', async () => {
+    const harness = await busyThenInvalidCitation();
+    const second = await advance(harness, { nowIso: '2026-10-27T10:02:30.000Z' });
+    expect(second).toMatchObject({ outcome: 'acted', step: 'code-review', key: reviewKey('code-review', 0, HEAD12_A, 2), reasonCode: 'review-passed' });
+    const intents = (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.kind === 'intent' && entry.key?.includes('code-review'));
+    expect(new Set(intents.map((entry) => entry.key)).size).toBe(intents.length);
+    expect(superseded).toHaveLength(1);
+  });
+
+  it('parks with the reviewer-unavailable reason when no retry key is left for the citation re-review', async () => {
+    const harness = await busyThenInvalidCitation();
+    for (let retry = 2; retry <= 99; retry += 1) {
+      const key = reviewKey('code-review', 0, HEAD12_A, retry);
+      await harness.runJournal.append(laneRunIntentEntry(`01JZ${String(retry).padStart(22, '0')}`, RUN_ID, key, null, NOW));
+      await harness.runJournal.append(laneRunResultEntry(`01JY${String(retry).padStart(22, '0')}`, RUN_ID, key, 'completed', 'seat-busy', NOW, 'seat-busy'));
+    }
+    const parked = await advance(harness, { nowIso: '2026-10-27T10:02:30.000Z' });
+    expect(parked).toMatchObject({ outcome: 'parked', reason: 'review-seat-unavailable' });
+  });
+
   it('a real blocker in the re-review after a superseded receipt still fails the head', async () => {
     const harness = await citationHarness();
     answerWith(harness, [FABRICATED_FILE], [REAL]);

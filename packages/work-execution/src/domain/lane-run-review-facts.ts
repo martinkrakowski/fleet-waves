@@ -407,6 +407,54 @@ export function laneRunReviewLatestIntent(
   return latest;
 }
 
+/**
+ * CRI C7b: whether `key` is the seat's first counted review intent at `head12` and the latest counted
+ * intent of `kind`, i.e. its verdict is the seat's first one. A `seat-busy`/`review-superseded` intent
+ * (a busy reopen under `/retryN`, or a second-review seat's own retry keys) is never counted, so the
+ * key's retry suffix says nothing; the intent order and results decide. Fail closed: a key that is not
+ * the latest counted intent, or an unreadable input, reads false. Pure; never throws.
+ */
+export function laneRunReviewKeyIsSeatFirstVerdict(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  kind: LaneRunReviewKind,
+  head12: string | null,
+  key: string,
+): boolean {
+  try {
+    const latest = laneRunReviewLatestIntent(entries, runId, kind, head12);
+    if (latest === null || latest.key !== key) {
+      return false;
+    }
+    const parsed = parseLaneRunKey(key);
+    if (parsed === null || parsed.kind !== 'step') {
+      return false;
+    }
+    const boundary = latestReviewRetryBoundaryOf(entries, runId);
+    let sameSeat = 0;
+    for (const [entryIndex, entry] of entries.entries()) {
+      if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
+        continue;
+      }
+      const other = parseLaneRunKey(entry.key);
+      if (other === null || other.kind !== 'step' || other.runId !== runId || other.step !== kind || other.head12 !== head12) {
+        continue;
+      }
+      if (other.seatIndex !== parsed.seatIndex || predatesBoundary(boundary, entryIndex, entry.recordedAtIso)) {
+        continue;
+      }
+      const finalReason = finalReasonCodeOf(entries, entry.key);
+      if (finalReason === 'review-superseded' || finalReason === 'seat-busy') {
+        continue;
+      }
+      sameSeat += 1;
+    }
+    return sameSeat === 1;
+  } catch {
+    return false;
+  }
+}
+
 /** The longest journal the seat-usage reader accepts; a longer one reads as no usage (O(1) refusal). */
 export const LANE_RUN_REVIEW_SEAT_USAGE_MAX_ENTRIES = 100_000;
 
@@ -673,4 +721,14 @@ export function laneRunFreshReviewFact(
  */
 export function laneRunReviewKeyFailed(entries: readonly LaneRunJournalEntryRecord[], key: string): boolean {
   return finalReasonCodeOf(entries, key) === 'review-failed';
+}
+
+/**
+ * CRI C7b: whether a review key's intent already ended as the citation re-review request
+ * (`review-unknown` with detail `citation-invalid`). Such a key is spent for the decider's one retry,
+ * which names the same key whenever the asking verdict itself sat under a retry key, so the re-review
+ * must open the next free retry key instead. Pure; never throws.
+ */
+export function laneRunReviewKeyCitationRequested(entries: readonly LaneRunJournalEntryRecord[], key: string): boolean {
+  return finalReasonCodeOf(entries, key) === 'review-unknown' && finalDetailOf(entries, key) === 'citation-invalid';
 }

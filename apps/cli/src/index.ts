@@ -64,6 +64,7 @@ import { planCommand, planHelpOnly, type PlanCliOptions } from './plan.js';
 import { stateCommand, stateDoctorLine, type StateCliOptions } from './state.js';
 import { conductorCommand, installationTrustState, type ConductorCliOptions } from './conductor.js';
 import { hostdCommand, hostdHelpRequested, HOSTD_HELP } from './hostd.js';
+import { configCheckCommand, configCheckHelpRequested, CONFIG_CHECK_HELP } from './config-check.js';
 import { runnersCommand, runnersHelpRequested, RUNNERS_HELP, type RunnersCliOptions } from './runners.js';
 import { sentinelCommand, sentinelHelpRequested, SENTINEL_HELP, type SentinelCliOptions } from './sentinel.js';
 import { daemonCommand, daemonHelpRequested, DAEMON_HELP, type DaemonCliOptions } from './daemon.js';
@@ -1115,8 +1116,10 @@ arrays of per-lane facts and --now / --deadline as ISO instants.
 
 The runners group lists the runners of the operator's runner registry with the age of
 their last pull, read from GET /v1/runners (read-only): runners list [--json]. It is
-unknown, and exits 1, when any registered runner has no heartbeat age. Run
-'fleet-v2 runners --help'.
+unknown, and exits 1, when any registered runner has no heartbeat age. runners doctor
+[--json] runs the registry health checks and prints one doctor line per check; the
+credential-mode line is never probed there, stays UNKNOWN and does not change the
+verdict. Run 'fleet-v2 runners --help'.
 
 The tui group opens the shared terminal shell: Runs is read in-process from the local state stores; Questions and Permissions read and, after an explicit confirmation, answer two-way questions and give permission verdicts over /v1 when FLEET_API_URL is set. Run 'fleet-v2 tui --help'.
 
@@ -1139,8 +1142,9 @@ Commands:
   conductor status|halt|stop|resume|start|run
   daemon tick|status|pause|resume
   sentinel invariants [--json] [--doctor]
-  runners list [--json]
+  runners list|doctor [--json]
   hostd render-config --host <name>
+  config check <file>
   telemetry export|status
   orchestrator attach|status|pending
   killall [--lift]
@@ -1331,6 +1335,16 @@ export async function runCli(
         io,
         doctorOptions?.loadResult !== undefined ? { loadResult: doctorOptions.loadResult } : {},
       );
+    }
+    // The config group validates one candidate installation file through the
+    // loader; it composes no runtime, takes no conductor lock and writes
+    // nothing. Help is answered before anything is loaded.
+    if (group === 'config') {
+      if (configCheckHelpRequested(restArgv.slice(1))) {
+        io.stdout(`${CONFIG_CHECK_HELP}\n`);
+        return 0;
+      }
+      return await configCheckCommand(restArgv.slice(1), io, {});
     }
     // The sentinel group never composes the runtime or takes the conductor driver lock; the invariant pass is read-only, and only the opt-in --doctor step records a finding and an attention item.
     if (group === 'sentinel') {
