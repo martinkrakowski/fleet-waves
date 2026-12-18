@@ -43,3 +43,35 @@ export async function pickDialablePortPair(
   }
   throw new Error(`no free port pair below ${PORT_PAIR_MAX + 1} after ${ATTEMPTS} attempts`);
 }
+
+/** Server ports claimed by fixtures of this process and not yet released. */
+const claimedServerPorts = new Set<number>();
+const CLAIM_CANDIDATES = 32;
+
+/**
+ * Picks a free pair whose server port no live fixture of this process holds and claims it, so
+ * concurrent starts never pick the same pair. Throws once CLAIM_CANDIDATES picks were all claimed.
+ */
+export async function claimPortPair(
+  pick: () => Promise<number> = pickDialablePortPair,
+  claimed: Set<number> = claimedServerPorts,
+): Promise<number> {
+  for (let candidate = 0; candidate < CLAIM_CANDIDATES; candidate += 1) {
+    const port = await pick();
+    if (!claimed.has(port)) {
+      claimed.add(port);
+      return port;
+    }
+  }
+  throw new Error(`no unclaimed free port pair after ${CLAIM_CANDIDATES} candidates`);
+}
+
+/** Gives a claimed server port back; releasing an unclaimed port is a no-op. */
+export function releasePortPair(port: number, claimed: Set<number> = claimedServerPorts): void {
+  claimed.delete(port);
+}
+
+/** Whether a failure text is the server's own address-in-use bind failure (the only retried one). */
+export function isPortCollisionFailure(text: string): boolean {
+  return /EADDRINUSE|address already in use/i.test(text);
+}
