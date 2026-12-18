@@ -73,7 +73,7 @@ function makeFakeDriver(passes: readonly RunConductorPassResult[]): { readonly d
         }
         return scripted;
       },
-      releaseLeases: async () => ({ released: 0 }),
+      releaseLeases: async () => ({ released: 0, releaseFailed: false }),
     },
     start: null,
     policy: resolveConductorPolicy({ conductor: { enabled: true } }),
