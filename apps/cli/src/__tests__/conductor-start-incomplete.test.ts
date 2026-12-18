@@ -114,7 +114,7 @@ function fakeDriver(startResult: StartLaneRunResult): ConductorDriver {
       runPass: async () => {
         throw new Error('no pass is scripted');
       },
-      releaseLeases: async () => ({ released: 0 }),
+      releaseLeases: async () => ({ released: 0, releaseFailed: false }),
     },
     start: {
       startLaneRun: async () => startResult,
