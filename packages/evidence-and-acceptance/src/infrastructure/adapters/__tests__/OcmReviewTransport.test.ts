@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -43,6 +44,7 @@ import {
   MAX_RAW_OUTPUT_LENGTH,
   parseReviewReply,
   parseReviewReplyStrict,
+  unreadableMetadata,
   READ_ONLY_REVIEW_SHELL_COMMANDS,
   REVIEW_CHECKLIST,
   REVIEW_KNOWN_FALSE_POSITIVES,
@@ -4307,5 +4309,29 @@ describe('OcmReviewTransport: duplicate JSON keys in the fenced answer (RV2)', (
     const parsed = parseReviewReply(reply);
     expect(parsed.result).toBe('pass');
     expect(parsed.findings).toHaveLength(1);
+  });
+
+  it('keeps only a length and a sha256 of an unreadable answer, never any of its text (CB35)', () => {
+    const secret = 'sk-or-v1-' + 'ab12cd34'.repeat(8);
+    const pem = '-----BEGIN PRIVATE KEY-----\nMIIEvQIBAD\n-----END PRIVATE KEY-----';
+    const open = '<<<UNTRUSTED nonce=0123456789abcdef label="brief">>>';
+    const reply = `${open}\nCLIENT-BRIEF-ECHO\n<<<END UNTRUSTED nonce=0123456789abcdef>>>\n${secret} api_key=hunter2 Bearer abc ${pem} s\u200bk-x`;
+    const parsed = parseReviewReplyStrict(reply);
+    const meta = unreadableMetadata(reply, parsed.result, parsed.unknownReason);
+    expect(parsed.unknownReason).toBe('unparseable-verdict-no-json');
+    expect(meta).toEqual({
+      unreadableLength: reply.length,
+      unreadableSha256: createHash('sha256').update(reply, 'utf8').digest('hex'),
+    });
+    const stored = JSON.stringify({ ...parsed, ...meta });
+    for (const forbidden of ['sk-or-v1', 'PRIVATE KEY', 'CLIENT-BRIEF-ECHO', 'hunter2', 'Bearer', 'MIIEvQ']) {
+      expect(stored).not.toContain(forbidden);
+    }
+  });
+
+  it('gives no metadata for a blank, readable or non-verdict result (CB35)', () => {
+    expect(unreadableMetadata('', 'unknown', 'empty')).toEqual({});
+    expect(unreadableMetadata('x', 'unknown', 'no-findings-on-fail')).toEqual({});
+    expect(unreadableMetadata('x', 'pass', undefined)).toEqual({});
   });
 });

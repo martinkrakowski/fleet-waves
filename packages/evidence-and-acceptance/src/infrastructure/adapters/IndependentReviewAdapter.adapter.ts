@@ -37,6 +37,9 @@ export interface IndependentReviewTransportResult {
   readonly completedAtIso?: string;
   /** Fixed cause code when `result === 'unknown'`; absent otherwise. */
   readonly unknownReason?: ReviewUnknownReason;
+  /** CB35: length and sha256 of an unreadable answer; metadata only. */
+  readonly unreadableLength?: number;
+  readonly unreadableSha256?: string;
   /** Which transport produced the review (APIRV1a); an unknown value is dropped. */
   readonly transport?: ReviewTransport;
   readonly fallbackFrom?: ReviewFallbackSource;
@@ -229,6 +232,13 @@ export class IndependentReviewAdapter implements IndependentReviewPort {
         typeof unknownReason === 'string' &&
         (REVIEW_UNKNOWN_REASONS as readonly string[]).includes(unknownReason)
           ? { unknownReason: unknownReason as ReviewUnknownReason }
+          : {}),
+        // CB35: metadata only, kept on an unknown answer when well formed.
+        ...(result === 'unknown' && Number.isSafeInteger(review.unreadableLength) && (review.unreadableLength as number) >= 0
+          ? { unreadableLength: review.unreadableLength as number }
+          : {}),
+        ...(result === 'unknown' && typeof review.unreadableSha256 === 'string' && /^[0-9a-f]{64}$/.test(review.unreadableSha256)
+          ? { unreadableSha256: review.unreadableSha256 }
           : {}),
         ...(transport !== undefined ? { transport } : {}),
         ...(fallback !== undefined ? fallback : {}),

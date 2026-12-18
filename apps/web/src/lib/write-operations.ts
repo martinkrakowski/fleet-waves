@@ -106,6 +106,26 @@ export const WRITE_OPERATIONS: Readonly<Record<string, WriteOperationSpec>> = Ob
     buildPath: (params) =>
       isSafePathParam(params["id"]) ? `/v1/owner-items/${params["id"]}/resolution` : null,
   },
+  createApiToken: {
+    id: "createApiToken",
+    method: "POST",
+    scope: "operate",
+    buildPath: () => "/v1/tokens",
+  },
+  rotateApiToken: {
+    id: "rotateApiToken",
+    method: "POST",
+    scope: "operate",
+    buildPath: (params) =>
+      isSafePathParam(params["id"]) ? `/v1/tokens/${params["id"]}/rotate` : null,
+  },
+  revokeApiToken: {
+    id: "revokeApiToken",
+    method: "POST",
+    scope: "operate",
+    buildPath: (params) =>
+      isSafePathParam(params["id"]) ? `/v1/tokens/${params["id"]}/revoke` : null,
+  },
 });
 
 /** Keys that must never be looked up on a registry or params record. */

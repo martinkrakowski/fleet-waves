@@ -507,6 +507,34 @@ describe("configured compositions execute real operations", () => {
     expect(calls).toEqual([{ attemptId: "att-api-1", headCommit: "def5678" }]);
   });
 
+  it("evidence composition refuses a review receipt carrying an unlisted field and stores nothing of it", async () => {
+    const stateDir = await makeTempDir();
+    const evidence = createConfiguredEvidenceUseCases({ stateDir });
+    await evidence.requestVerification.execute(VERIFICATION_REQUEST);
+    const refused = await evidence.recordReviewReceipt.execute({
+      assessmentId: VERIFICATION_REQUEST.assessmentId,
+      receipt: {
+        id: "rr-planted-1",
+        assessmentId: VERIFICATION_REQUEST.assessmentId,
+        projectId: VERIFICATION_REQUEST.projectId,
+        attemptId: VERIFICATION_REQUEST.attemptId,
+        candidateHeadSha: VERIFICATION_REQUEST.candidateHeadSha,
+        reviewerModel: "other-vendor/reviewer-model",
+        implementerModel: VERIFICATION_REQUEST.implementerModel,
+        readOnlyVerified: true,
+        result: "pass",
+        findings: [],
+        evidenceRef: "review@def5678",
+        policyRevision: VERIFICATION_REQUEST.policyRevision,
+        completedAtIso: "2026-10-15T10:00:00.000Z",
+        unreadableText: "PLANTED-SECRET-TEXT",
+      },
+    });
+    expect(refused.outcome).toBe("rejected");
+    const stored = await readFile(path.join(stateDir, "assessments.json"), "utf8");
+    expect(stored).not.toContain("PLANTED-SECRET-TEXT");
+  });
+
   it("knowledge composition captures, checks, accepts, publishes and supersedes keepers", async () => {
     const stateDir = await makeTempDir();
     const knowledge = createConfiguredKnowledgeComposition({ stateDir });

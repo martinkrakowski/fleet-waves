@@ -17,7 +17,7 @@
     ],
     "reviewReceipts": [
       {
-        "reviewer": "example-reviewer",
+        "reviewerModel": "example-reviewer",
         "findings": [{ "findingId": "finding-example-0001", "severity": "minor" }]
       }
     ],
