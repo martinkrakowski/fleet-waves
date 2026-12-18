@@ -17,6 +17,9 @@ function request(overrides: Partial<RegisterWorkOrderRequest> = {}): RegisterWor
     projectId: 'proj-1',
     taskId: 'task-1',
     laneId: 'lane-dc8',
+    planProjectId: 'proj-1',
+    planId: 'plan-a',
+    planLaneId: 'lane-dc8',
     repository: 'acme/fleet',
     baseCommit: '1111111111111111111111111111111111111111',
     ownedPaths: ['packages/a/src/x.ts'],
@@ -70,6 +73,27 @@ describe('RegisterWorkOrderUseCase supersede of run-less approved orders (CB52)'
     expect(old).toMatchObject({ state: 'stopped', revision: 2 });
   });
 
+  it.each([
+    ['a different plan with the same lane id', { planId: 'plan-b' }],
+    ['a different task', { taskId: 'task-2' }],
+    ['no plan ref on the new registration', { planProjectId: undefined, planId: undefined, planLaneId: undefined }],
+  ] as const)('does not supersede across %s', async (_name, overrides) => {
+    const s = setup();
+    await s.useCase.registerWorkOrder(request());
+    s.advance(minutes(60));
+    const other = await s.useCase.registerWorkOrder(request({ workOrderId: 'dc8-1217b', ...overrides }));
+    expect(other).toMatchObject({ outcome: 'refused', reason: 'active-work-order-overlap', blockerId: 'dc8-1217a' });
+    expect(await s.workOrderRepo.findWorkOrderById('dc8-1217a')).toMatchObject({ state: 'approved' });
+  });
+
+  it('does not supersede an order recorded without a plan ref', async () => {
+    const s = setup();
+    await s.useCase.registerWorkOrder(request({ planProjectId: undefined, planId: undefined, planLaneId: undefined }));
+    s.advance(minutes(60));
+    const other = await s.useCase.registerWorkOrder(request({ workOrderId: 'dc8-1217b' }));
+    expect(other).toMatchObject({ outcome: 'refused', reason: 'active-work-order-overlap' });
+  });
+
   it('keeps blocking an order under 10 minutes old', async () => {
     const s = setup();
     await s.useCase.registerWorkOrder(request());
@@ -83,15 +107,15 @@ describe('RegisterWorkOrderUseCase supersede of run-less approved orders (CB52)'
     const s = setup();
     await s.useCase.registerWorkOrder(request());
     s.advance(minutes(24 * 60));
-    const other = await s.useCase.registerWorkOrder(request({ workOrderId: 'dc9-1217a', laneId: 'lane-dc9' }));
+    const other = await s.useCase.registerWorkOrder(request({ workOrderId: 'dc9-1217a', laneId: 'lane-dc9', planLaneId: 'lane-dc9' }));
     expect(other).toMatchObject({ outcome: 'refused', reason: 'active-work-order-overlap', blockerId: 'dc8-1217a' });
   });
 
   it('does not match lanes by a shared id prefix (fix-login vs fix-logout)', async () => {
     const s = setup();
-    await s.useCase.registerWorkOrder(request({ workOrderId: 'fix-login', laneId: 'fix-login' }));
+    await s.useCase.registerWorkOrder(request({ workOrderId: 'fix-login', laneId: 'fix-login', planLaneId: 'fix-login' }));
     s.advance(minutes(60));
-    const other = await s.useCase.registerWorkOrder(request({ workOrderId: 'fix-logout', laneId: 'fix-logout' }));
+    const other = await s.useCase.registerWorkOrder(request({ workOrderId: 'fix-logout', laneId: 'fix-logout', planLaneId: 'fix-logout' }));
     expect(other).toMatchObject({ outcome: 'refused', reason: 'active-work-order-overlap', blockerId: 'fix-login' });
     expect(await s.workOrderRepo.findWorkOrderById('fix-login')).toMatchObject({ state: 'approved' });
   });

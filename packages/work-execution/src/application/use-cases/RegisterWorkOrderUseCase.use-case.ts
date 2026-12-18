@@ -28,6 +28,7 @@ import {
   isSupersedableRunlessOrder,
   workOrderIdsNamedByRuns,
 } from '../../domain/work-order-expiry.js';
+import { sameLaneRef } from '../../domain/work-board-facts.js';
 import { parseBriefDepends, resolveBriefDependsWorkOrderIds } from '../../domain/brief-answer.js';
 import {
   DEFAULT_BASE_BRANCH,
@@ -823,7 +824,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     const context: OverlapContext = { ...baseContext, staleRecord: heldCheck.staleRecord };
 
     // CB52: the server clock alone decides the release; `request.nowIso` never does.
-    const superseded = await this.supersedableOrders(existing, request);
+    const superseded = await this.supersedableOrders(existing, request, planLink.planRef);
     const supersededIds = new Set(superseded.map((order) => order.id));
     const activeOrders = existing
       .filter((order) => isActiveWorkOrder(order.state) && !supersededIds.has(order.id))
@@ -1452,16 +1453,17 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
 
   /**
    * CB52: the approved work orders the new registration supersedes: the same project, repository
-   * and lane (exact match), no run, no attempt and no held reservation, no unmerged prerequisite,
+   * and lane (exact plan lane ref and task), no run, no attempt and no held reservation, no unmerged prerequisite,
    * and at least `MIN_SUPERSEDABLE_AGE_MINUTES` old by the injected clock. Every doubt (an
    * unwired store, an unreadable read, a bad or future timestamp) leaves the order blocking.
    */
   private async supersedableOrders(
     existing: readonly WorkOrderRecord[],
     request: RegisterWorkOrderRequest,
+    planRef: PlanRef | undefined,
   ): Promise<readonly WorkOrderRecord[]> {
     const deps = this.deps;
-    if (deps?.runRepo === undefined || deps.attemptRepo === undefined || deps.executionJournal?.listActiveReservations === undefined) {
+    if (planRef === undefined || deps?.runRepo === undefined || deps.attemptRepo === undefined || deps.executionJournal?.listActiveReservations === undefined) {
       return [];
     }
     const candidates = existing.filter(
@@ -1470,7 +1472,9 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
         order.id !== request.workOrderId &&
         order.projectId === request.projectId &&
         order.repository === request.repository &&
-        order.laneId === request.laneId,
+        order.taskId === request.taskId &&
+        order.planRef !== undefined &&
+        sameLaneRef({ kind: 'plan', ...order.planRef }, { kind: 'plan', ...planRef }),
     );
     if (candidates.length === 0) {
       return [];
