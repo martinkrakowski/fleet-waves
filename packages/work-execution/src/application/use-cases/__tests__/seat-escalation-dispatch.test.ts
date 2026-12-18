@@ -588,8 +588,8 @@ describe('AdvanceLaneRunUseCase: the round-2 escalation attempt (R7b2a)', () => 
     const attention: string[] = [];
     Object.assign(harness.deps, {
       parkNotice: {
-        recordParkAttention: async (request: { reason: string }) => { attention.push(request.reason); return { outcome: 'recorded', item: {}, revision: 1 }; },
-        askParkQuestion: async (request: { reason: string }) => { asked.push(request.reason); return { outcome: 'recorded', question: { questionId: 'q-park' } }; },
+        recordParkAttention: async (request: { reason: string; key: string }) => { attention.push(`${request.reason}|${request.key}`); return { outcome: 'recorded', item: {}, revision: 1 }; },
+        askParkQuestion: async (request: { reason: string; key: string }) => { asked.push(`${request.reason}|${request.key}`); return { outcome: 'recorded', question: { questionId: 'q-park' } }; },
         findParkQuestion: async () => ({ outcome: 'not-found' }),
       },
     });
@@ -601,11 +601,10 @@ describe('AdvanceLaneRunUseCase: the round-2 escalation attempt (R7b2a)', () => 
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'escalation-seat-unavailable', qualifier: null });
     const parked = await harness.runRepo.get(RUN_ID);
     expect(parked?.seatEscalation).toMatchObject({ seat: ESCALATION_SEAT, findings: [PARK_FINDING] });
-    const escalationOnly = (reasons: readonly string[]) => reasons.filter((reason) => reason === 'escalation-seat-unavailable');
-    expect({ asked: escalationOnly(asked), attention: escalationOnly(attention) }).toEqual({
-      asked: ['escalation-seat-unavailable'],
-      attention: ['escalation-seat-unavailable'],
-    });
+    // The adapter dedupes on the key, so the owner sees one question per distinct key.
+    const escalationOnly = (entries: readonly string[]) => [...new Set(entries.filter((entry) => entry.startsWith('escalation-seat-unavailable|')))];
+    expect(escalationOnly(asked)).toHaveLength(1);
+    expect(escalationOnly(attention)).toHaveLength(1);
 
     // Still parked: another tick re-asks nothing new.
     expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'parked' });
