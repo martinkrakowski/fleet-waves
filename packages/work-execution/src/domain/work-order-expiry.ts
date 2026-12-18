@@ -57,7 +57,22 @@ export function staleRunlessApprovedWorkOrders(
   return expiredApprovedWorkOrders(workOrders, workOrderIdsWithRuns, nowIso, graceMinutes);
 }
 
-/** CB52: an approved work order no run names. */
-export function isRunlessApproved(order: WorkOrderRecord, workOrderIdsWithRuns: ReadonlySet<string>): boolean {
-  return order.state === 'approved' && !workOrderIdsWithRuns.has(order.id);
+/** CB52: the least age, in minutes, of a run-less approved order a same-lane registration may supersede. */
+export const MIN_SUPERSEDABLE_AGE_MINUTES = 10;
+
+/**
+ * CB52: an approved order no run names whose last update is at least `minAgeMinutes` before `nowMs`.
+ * A missing, unparseable or future timestamp is never supersedable (fail closed).
+ */
+export function isSupersedableRunlessOrder(
+  order: WorkOrderRecord,
+  workOrderIdsWithRuns: ReadonlySet<string>,
+  nowMs: number,
+  minAgeMinutes: number,
+): boolean {
+  if (order.state !== 'approved' || workOrderIdsWithRuns.has(order.id) || !Number.isFinite(nowMs)) {
+    return false;
+  }
+  const updated = Date.parse(order.updatedAtIso);
+  return Number.isFinite(updated) && updated <= nowMs && nowMs - updated >= minAgeMinutes * 60_000;
 }

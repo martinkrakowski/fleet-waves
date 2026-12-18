@@ -94,7 +94,7 @@ export interface InspectLaneRunsDependencies {
     Partial<Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'>>;
   /** CB52: lists approved work orders to report the stale run-less ones; optional so unwired callers keep today's shape. */
   readonly workOrderRepo?: Pick<WorkOrderRepositoryPort, 'listWorkOrdersByProject'>;
-  /** CB52: grace in minutes before a run-less approved order is reported stale (default 360). */
+  /** CB52: minutes before a run-less approved order is reported stale, for information only (default 360). */
   readonly staleApprovedGraceMinutes?: number;
 }
 
@@ -498,11 +498,17 @@ export class InspectLaneRunsUseCase implements InspectLaneRunsPort {
       request.nowIso,
     );
 
-    const stale = await staleApprovedOf(
-      this.deps,
-      request.runId === undefined ? known : await this.deps.runRepo.list(),
-      request.nowIso,
-    );
+    // CB52: informational only; a failing read here degrades the stale list, never the status.
+    let stale: readonly StaleApprovedWorkOrderView[] = [];
+    try {
+      stale = await staleApprovedOf(
+        this.deps,
+        request.runId === undefined ? known : await this.deps.runRepo.list(),
+        request.nowIso,
+      );
+    } catch {
+      stale = [];
+    }
 
     return {
       outcome: 'listed',

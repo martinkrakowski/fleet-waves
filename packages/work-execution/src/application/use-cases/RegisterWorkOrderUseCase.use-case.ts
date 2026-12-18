@@ -24,9 +24,8 @@ import {
 } from '../../domain/execution-records.js';
 import type { ActionJournalEntryRecord, PlanRef, WorkOrderRecord } from '../../domain/execution-records.js';
 import {
-  DEFAULT_RUNLESS_APPROVED_GRACE_MINUTES,
-  isRunlessApproved,
-  staleRunlessApprovedWorkOrders,
+  MIN_SUPERSEDABLE_AGE_MINUTES,
+  isSupersedableRunlessOrder,
   workOrderIdsNamedByRuns,
 } from '../../domain/work-order-expiry.js';
 import { parseBriefDepends, resolveBriefDependsWorkOrderIds } from '../../domain/brief-answer.js';
@@ -113,7 +112,8 @@ export interface RegisterWorkOrderDependencies {
    */
   readonly runJournal?: Pick<LaneRunJournalPort, 'listForRun'>;
   readonly attemptRepo?: Pick<AttemptRepositoryPort, 'listAttemptsByWorkOrder'>;
-  readonly executionJournal?: Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'>;
+  readonly executionJournal?: Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'> &
+    Partial<Pick<ExecutionJournalPort, 'listActiveReservations'>>;
   /** The request digest function; defaults to the pure SHA-256 of the domain. */
   readonly computeDigest?: (text: string) => string;
   /** Milliseconds clock for the overlap-check budget; defaults to `Date.now`. */
@@ -121,12 +121,6 @@ export interface RegisterWorkOrderDependencies {
   /** Budget of the whole open-pull-request check (default 30000, clamped to 1..120000). */
   readonly overlapCheckBudgetMs?: number;
   readonly maxOpenPullRequestsChecked?: number;
-  /**
-   * CB52: minutes an approved work order may have no run before it stops counting toward path
-   * overlap (default 360). Needs `runRepo`; without it, or when the run list cannot be read, no
-   * run-less order is released from the check (fail closed).
-   */
-  readonly runlessApprovedGraceMinutes?: number;
   /** Optional sink for attention codes recorded during registration (ids and codes only). */
   readonly recordAttentionCode?: (code: string) => Promise<void> | void;
   readonly recordAttention?: (code: string) => Promise<void> | void;
@@ -828,9 +822,11 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     }
     const context: OverlapContext = { ...baseContext, staleRecord: heldCheck.staleRecord };
 
-    const runlessReleased = await this.runlessOrdersNoLongerBlocking(existing, request.workOrderId, nowIso);
+    // CB52: the server clock alone decides the release; `request.nowIso` never does.
+    const superseded = await this.supersedableOrders(existing, request);
+    const supersededIds = new Set(superseded.map((order) => order.id));
     const activeOrders = existing
-      .filter((order) => isActiveWorkOrder(order.state) && !runlessReleased.has(order.id))
+      .filter((order) => isActiveWorkOrder(order.state) && !supersededIds.has(order.id))
       .sort((left, right) => compareCodeUnits(left.id, right.id));
     for (const order of activeOrders) {
       const orderPaths: string[] = [];
@@ -883,6 +879,17 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       updatedAtIso: nowIso,
     };
     try {
+      // CB52: close each superseded order (stopped, so it can no longer be started) before the
+      // new one is saved; a stale revision or an unwritable store refuses with nothing registered.
+      const closedAtIso = new Date((deps.clock ?? Date.now)()).toISOString();
+      for (const old of superseded) {
+        await deps.workOrderRepo.saveWorkOrder({
+          ...old,
+          state: 'stopped',
+          revision: old.revision + 1,
+          updatedAtIso: closedAtIso,
+        });
+      }
       await deps.workOrderRepo.saveWorkOrder(record);
     } catch {
       return STORE_UNAVAILABLE;
@@ -1444,42 +1451,56 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
   }
 
   /**
-   * CB52: the approved work orders with no run that no longer hold their paths against this
-   * registration: one of the same unit (the new registration supersedes it), or one older than the
-   * grace. A live order, one any run names, and every order when the runs cannot be read, still block.
+   * CB52: the approved work orders the new registration supersedes: the same project, repository
+   * and lane (exact match), no run, no attempt and no held reservation, no unmerged prerequisite,
+   * and at least `MIN_SUPERSEDABLE_AGE_MINUTES` old by the injected clock. Every doubt (an
+   * unwired store, an unreadable read, a bad or future timestamp) leaves the order blocking.
    */
-  private async runlessOrdersNoLongerBlocking(
+  private async supersedableOrders(
     existing: readonly WorkOrderRecord[],
-    workOrderId: string,
-    nowIso: string,
-  ): Promise<ReadonlySet<string>> {
-    const released = new Set<string>();
+    request: RegisterWorkOrderRequest,
+  ): Promise<readonly WorkOrderRecord[]> {
     const deps = this.deps;
-    if (deps?.runRepo === undefined) {
-      return released;
+    if (deps?.runRepo === undefined || deps.attemptRepo === undefined || deps.executionJournal?.listActiveReservations === undefined) {
+      return [];
     }
-    let withRuns: ReadonlySet<string>;
+    const candidates = existing.filter(
+      (order) =>
+        order.state === 'approved' &&
+        order.id !== request.workOrderId &&
+        order.projectId === request.projectId &&
+        order.repository === request.repository &&
+        order.laneId === request.laneId,
+    );
+    if (candidates.length === 0) {
+      return [];
+    }
+    const nowMs = (deps.clock ?? Date.now)();
+    const byId = new Map(existing.map((order) => [order.id, order]));
     try {
-      withRuns = workOrderIdsNamedByRuns(await deps.runRepo.list());
-    } catch {
-      return released;
-    }
-    const unit = parseUnitPrefixAndSuffix(workOrderId);
-    for (const order of existing) {
-      if (
-        unit !== null &&
-        order.id !== workOrderId &&
-        isRunlessApproved(order, withRuns) &&
-        parseUnitPrefixAndSuffix(order.id)?.unitPrefix === unit.unitPrefix
-      ) {
-        released.add(order.id);
+      const withRuns = workOrderIdsNamedByRuns(await deps.runRepo.list());
+      const reserved = new Set<string>();
+      for (const reservation of await deps.executionJournal.listActiveReservations()) {
+        if (typeof reservation.workOrderId === 'string') {
+          reserved.add(reservation.workOrderId);
+        }
       }
+      const result: WorkOrderRecord[] = [];
+      for (const order of candidates) {
+        if (
+          !isSupersedableRunlessOrder(order, withRuns, nowMs, MIN_SUPERSEDABLE_AGE_MINUTES) ||
+          reserved.has(order.id) ||
+          (order.prerequisiteWorkOrderIds ?? []).some((id) => byId.get(id)?.state !== 'merged') ||
+          (await deps.attemptRepo.listAttemptsByWorkOrder(order.id)).length > 0
+        ) {
+          continue;
+        }
+        result.push(order);
+      }
+      return result;
+    } catch {
+      return [];
     }
-    const grace = deps.runlessApprovedGraceMinutes ?? DEFAULT_RUNLESS_APPROVED_GRACE_MINUTES;
-    for (const order of staleRunlessApprovedWorkOrders(existing, withRuns, nowIso, grace)) {
-      released.add(order.id);
-    }
-    return released;
   }
 
   /**
