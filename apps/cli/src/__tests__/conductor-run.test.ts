@@ -211,7 +211,7 @@ function makeFakeDriver(options: {
       },
       releaseLeases: async (request) => {
         releaseCalls.push(request);
-        return { released: 0 };
+        return { released: 0, releaseFailed: false };
       },
     },
     start: {
@@ -1800,7 +1800,7 @@ describe('the live wiring reaches no host in tests (K7-7)', () => {
     const pass = await driver.pass.runPass({ holderId: HOLDER, nowIso: NOW });
     expect(pass).toMatchObject({ outcome: 'completed', halted: false, progressed: false, runs: [] });
     // The pass took the driver lease, so releasing releases exactly it.
-    expect(await driver.pass.releaseLeases({ holderId: HOLDER, nowIso: NOW })).toEqual({ released: 1 });
+    expect(await driver.pass.releaseLeases({ holderId: HOLDER, nowIso: NOW })).toEqual({ released: 1, releaseFailed: false });
     expect(driver.policy.enabled).toBe(false);
   });
 });

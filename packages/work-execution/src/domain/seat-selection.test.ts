@@ -19,7 +19,7 @@ import {
 
 const CATALOG: SeatCatalog = {
   seats: [
-    { id: 'impl-a', tool: 'opencode', model: 'acme/mercury-3', agent: 'lane' },
+    { id: 'impl-a', tool: 'opencode', model: 'acme/minimax-m3.1-flash', agent: 'lane' },
     { id: 'impl-b', tool: 'opencode', model: 'acme/argon-4' },
     { id: 'impl-c', tool: 'opencode', model: 'acme/glm-5.3', variant: 'low' },
     { id: 'rev-a', tool: 'opencode', model: 'acme/grok-4.7' },
@@ -32,7 +32,7 @@ const CATALOG: SeatCatalog = {
 };
 
 // Frozen expectations, byte-identical to today's CLI output.
-const FIRST_PASS = [{ id: 'impl-a', model: 'acme/mercury-3', tool: 'opencode', agent: 'lane' }];
+const FIRST_PASS = [{ id: 'impl-a', model: 'acme/minimax-m3.1-flash', tool: 'opencode', agent: 'lane' }];
 const FIX = [
   { id: 'impl-b', model: 'acme/argon-4', tool: 'opencode' },
   { id: 'impl-c', model: 'acme/glm-5.3', tool: 'opencode', variant: 'low', on: ['rate-limited'] },
@@ -83,7 +83,7 @@ describe('seatPlanFromCatalog', () => {
   it('lists unhealthy seats in file order', () => {
     const ids = unhealthySeatIdsFromCatalog({
       seats: [
-        { id: 'seat-one', tool: 'opencode', model: 'acme/mercury-3' },
+        { id: 'seat-one', tool: 'opencode', model: 'acme/minimax-m3.1-flash' },
         { id: 'seat-two', tool: 'opencode', model: 'acme/argon-4', health: 'unhealthy' },
         { id: 'seat-three', tool: 'opencode', model: 'acme/glm-5.3', health: 'unhealthy' },
       ],
@@ -118,9 +118,9 @@ describe('seatPlanFromCatalog refusals', () => {
 
   it('returns a reason for a wrong-typed optional field on a seat', () => {
     for (const seat of [
-      { id: 'impl-a', tool: 'opencode', model: 'acme/mercury-3', variant: 7 },
-      { id: 'impl-a', tool: 'opencode', model: 'acme/mercury-3', agent: 7 },
-      { id: 'impl-a', tool: 'opencode', model: 'acme/mercury-3', health: 7 },
+      { id: 'impl-a', tool: 'opencode', model: 'acme/minimax-m3.1-flash', variant: 7 },
+      { id: 'impl-a', tool: 'opencode', model: 'acme/minimax-m3.1-flash', agent: 7 },
+      { id: 'impl-a', tool: 'opencode', model: 'acme/minimax-m3.1-flash', health: 7 },
     ]) {
       const result = seatPlanFromCatalog({ seats: [seat], chains: { implementer: [{ seatId: 'impl-a' }] } });
       expect('reason' in result).toBe(true);
@@ -129,7 +129,7 @@ describe('seatPlanFromCatalog refusals', () => {
 
   it('returns a reason for an unknown seat health value', () => {
     const result = seatPlanFromCatalog({
-      seats: [{ id: 'impl-a', tool: 'opencode', model: 'acme/mercury-3', health: 'sick' }],
+      seats: [{ id: 'impl-a', tool: 'opencode', model: 'acme/minimax-m3.1-flash', health: 'sick' }],
       chains: { implementer: [{ seatId: 'impl-a' }] },
     });
     expect('reason' in result).toBe(true);
@@ -137,7 +137,7 @@ describe('seatPlanFromCatalog refusals', () => {
 
   it('returns a reason for a null seat in the seats list', () => {
     const result = seatPlanFromCatalog({
-      seats: [{ id: 'impl-a', tool: 'opencode', model: 'acme/mercury-3' }, null],
+      seats: [{ id: 'impl-a', tool: 'opencode', model: 'acme/minimax-m3.1-flash' }, null],
       chains: { implementer: [{ seatId: 'impl-a' }] },
     });
     expect('reason' in result).toBe(true);
@@ -166,7 +166,7 @@ describe('seatPlanFromCatalog refusals', () => {
     const seats = Array.from({ length: 257 }, (_, index) => ({
       id: 'seat-' + index,
       tool: 'opencode',
-      model: 'acme/mercury-3',
+      model: 'acme/minimax-m3.1-flash',
     }));
     const result = seatPlanFromCatalog({ seats, chains: { implementer: [{ seatId: 'seat-0' }] } });
     expect('reason' in result).toBe(true);

@@ -125,6 +125,10 @@ describe('incident retrieval', () => {
       `sk-\u200B${KEY_BODY}`,
       `sk-${KEY_BODY.slice(0, 16)}\u200D${KEY_BODY.slice(16)}`,
       `sk-\uFEFF${KEY_BODY}`,
+      `sk-\u2060${KEY_BODY}`,
+      `sk-\u00AD${KEY_BODY}`,
+      `sk-\u202E${KEY_BODY}`,
+      `sk-\u2066${KEY_BODY}`,
       `sk-\u0000${KEY_BODY}`,
       `ghp_\u200C${'A1b2C3d4E5'.repeat(3)}`,
       '-----BEGIN\u0000PRIVATE KEY-----',
@@ -155,6 +159,7 @@ describe('incident retrieval', () => {
       { summary: '\u200B\uFEFF \u009F' },
       { category: '\u0007' },
       { resolution: '\u200D' },
+      { summary: '\u2060\u00AD\u202A\u202E\u2066\u2069' },
       { id: '\u0000' },
     ];
     for (const over of controlOnly) {

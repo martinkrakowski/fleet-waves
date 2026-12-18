@@ -19,7 +19,7 @@ import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
 
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
-import { laneRunJournalPendingIntent, laneRunJournalState, laneRunJournalStopFacts } from '../../domain/lane-run-journal.js';
+import { isNonFinalLaneRunOutcome, laneRunJournalPendingIntent, laneRunJournalState, laneRunJournalStopFacts } from '../../domain/lane-run-journal.js';
 import type { LaneRunJournalEntryRecord, LaneRunJournalOutcome, LaneRunJournalPendingIntent } from '../../domain/lane-run-journal.js';
 import { LANE_RUN_KEY_VIAS, head12Of, laneRunResumeKey, parseLaneRunKey } from '../../domain/lane-run-keys.js';
 import type { LaneRunKeyVia } from '../../domain/lane-run-keys.js';
@@ -556,7 +556,11 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
       return true;
     }
     const keyEntries = await this.deps.runJournal.listForKey(pendingIntent.key);
-    if (keyEntries.some((entry) => entry.kind === 'result' && entry.outcome !== 'ambiguous')) {
+    // CB49: a push whose reconcile left it `uncertain` (observed not done or unobservable) is abandoned too,
+    // so the one proof-gated retry key can follow; a done, succeeded or refused result still blocks it.
+    const blocks = (outcome: unknown): boolean =>
+      pendingIntent.step === 'push' ? !isNonFinalLaneRunOutcome(outcome) : outcome !== 'ambiguous';
+    if (keyEntries.some((entry) => entry.kind === 'result' && blocks(entry.outcome))) {
       return true;
     }
     return this.appendResult(runId, pendingIntent.key, 'overtaken', LANE_RUN_INTENT_ABANDONED_REASON_CODE, nowIso);

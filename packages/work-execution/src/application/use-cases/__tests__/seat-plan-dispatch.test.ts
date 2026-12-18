@@ -397,7 +397,7 @@ function briefFiles(manifest: Record<string, unknown>) {
 const PLAN = {
   version: 1 as const,
   'first-pass': [
-    { id: 'fp-1', model: 'acme/mercury-3', tool: 'opencode', agent: 'lane' },
+    { id: 'fp-1', model: 'acme/minimax-m3.1-flash', tool: 'opencode', agent: 'lane' },
   ],
   fix: [
     { id: 'fx-1', model: 'acme/argon-4', tool: 'opencode' },
@@ -409,7 +409,7 @@ const PLAN = {
 function dispatchManifest(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     modelAssignment: {
-      model: 'acme/mercury-3',
+      model: 'acme/minimax-m3.1-flash',
       agent: 'lane',
       seatTool: 'opencode',
     },
@@ -631,7 +631,7 @@ describe('DispatchAttemptUseCase seat binding (S1b)', () => {
       role: 'first-pass',
       seatIndex: 0,
       seatId: 'fp-1',
-      model: 'acme/mercury-3',
+      model: 'acme/minimax-m3.1-flash',
       tool: 'opencode',
       variant: null,
       agent: 'lane',

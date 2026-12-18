@@ -41,7 +41,7 @@ function createPriorAttempt(overrides: Partial<AttemptRecord> = {}): AttemptReco
       host: null,
       hostName: 'host-opencode-alpha',
       agent: null,
-      model: 'openrouter/inception/mercury-3',
+      model: 'openrouter/minimax/minimax-m3.1-flash',
       variant: 'default',
     },
     createdAtIso: '2026-11-02T09:00:00.000Z',

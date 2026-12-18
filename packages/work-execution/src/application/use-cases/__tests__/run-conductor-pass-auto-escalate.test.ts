@@ -2,9 +2,9 @@
 import { describe, expect, it } from 'vitest';
 
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
-import { laneRunResumeKey } from '../../../domain/lane-run-keys.js';
+import { laneRunParkLabelKey, laneRunResumeKey } from '../../../domain/lane-run-keys.js';
 import type { LaneRunParkRecord, LaneRunRecord } from '../../../domain/lane-run-records.js';
-import { laneRunConductEntry, laneRunIntentEntry } from '../../../domain/lane-run-step-facts.js';
+import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import { ConductorDriverLeaseAdapter } from '../../../infrastructure/adapters/ConductorDriverLeaseAdapter.adapter.js';
 import { ConductorHaltAdapter } from '../../../infrastructure/adapters/ConductorHaltAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
@@ -56,7 +56,7 @@ const idleAdvance: AdvanceLaneRunPort = {
   advanceLaneRun: async () => ({ outcome: 'waiting', reason: 'parked' }),
 };
 
-async function setup(runs: ReadonlyArray<{ id: string; reason: string; spent?: boolean; parkCount?: number }>) {
+async function setup(runs: ReadonlyArray<{ id: string; reason: string; spent?: boolean; parkCount?: number; label?: string }>) {
   const repo = new LaneRunRepositoryAdapter();
   const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const driverLease = new ConductorDriverLeaseAdapter();
@@ -66,6 +66,14 @@ async function setup(runs: ReadonlyArray<{ id: string; reason: string; spent?: b
     await repo.create(record(run.id, run.reason, run.parkCount ?? 1));
     n += 1;
     await journal.append(laneRunConductEntry('01M64PT1PX2MAZVQDYAYMZ7W' + String(n).padStart(2, '0'), run.id, 'parked', PARKED_AT));
+    if (run.label !== undefined) {
+      const labelKey = laneRunParkLabelKey(run.id, '01M64PT1PX2MAZVQDYAYMZ9W' + String(n).padStart(2, '0'));
+      if (!labelKey.ok) {
+        throw new Error('key');
+      }
+      await journal.append(laneRunIntentEntry('01M64PT1PX2MAZVQDYAYMZAW' + String(n).padStart(2, '0'), run.id, labelKey.key, null, PARKED_AT));
+      await journal.append(laneRunResultEntry('01M64PT1PX2MAZVQDYAYMZBW' + String(n).padStart(2, '0'), run.id, labelKey.key, 'completed', 'park-labelled', PARKED_AT, run.label));
+    }
     if (run.spent === true) {
       const key = laneRunResumeKey(run.id, 1, 'web');
       if (!key.ok) {
@@ -152,6 +160,42 @@ describe('RunConductorPassUseCase automatic park resume (B2)', () => {
     expect(f.calls).toHaveLength(0);
     await f.pass(OLD);
     expect(f.calls.map((c) => c.runId)).toEqual([runId(1)]);
+  });
+
+  it('never auto-resumes a park carrying a seat-park cap label, and still resumes one below it', async () => {
+    const f = await setup([
+      { id: runId(0), reason: 'review-seat-unavailable', label: 'seat-park-cap-review', parkCount: 3 },
+      { id: runId(1), reason: 'review-seat-unavailable', label: 'seat-park-review', parkCount: 2 },
+    ]);
+    await f.pass(OLD);
+    expect(f.calls.map((c) => c.runId)).toEqual([runId(1)]);
+  });
+
+  it('fails closed: a seat-unavailable park with no code label (a failed write or read) is never auto-resumed and is surfaced', async () => {
+    const f = await setup([
+      { id: runId(0), reason: 'review-seat-unavailable' },
+      { id: runId(1), reason: 'second-review-unavailable' },
+      { id: runId(2), reason: 'ambiguous' },
+    ]);
+    const result = await f.pass(OLD);
+    expect(f.calls.map((c) => c.runId)).toEqual([runId(2)]);
+    expect(result).toMatchObject({
+      attention: expect.arrayContaining([
+        { runId: runId(0), kind: 'seat-park-capped' },
+        { runId: runId(1), kind: 'seat-park-capped' },
+      ]),
+    });
+  });
+
+  it('keeps a capped park blocked after an operator relabels it', async () => {
+    const f = await setup([{ id: runId(0), reason: 'review-seat-unavailable', label: 'seat-park-cap-review', parkCount: 3 }]);
+    // The operator label lands after the code's.
+    const key = laneRunParkLabelKey(runId(0), '01M64PT1PX2MAZVQDYAYMZCW01');
+    if (!key.ok) throw new Error('key');
+    await f.journal.append(laneRunIntentEntry('01M64PT1PX2MAZVQDYAYMZDW01', runId(0), key.key, null, PARKED_AT));
+    await f.journal.append(laneRunResultEntry('01M64PT1PX2MAZVQDYAYMZEW01', runId(0), key.key, 'completed', 'park-labelled-by-operator', PARKED_AT, 'false-positive'));
+    await f.pass(OLD);
+    expect(f.calls).toHaveLength(0);
   });
 
   it('requests nothing while the conductor is halted', async () => {
