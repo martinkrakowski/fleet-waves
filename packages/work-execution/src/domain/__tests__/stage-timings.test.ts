@@ -2,33 +2,33 @@ import { describe, expect, it } from 'vitest';
 
 import type { LaneRunJournalEntryRecord } from '../lane-run-journal.js';
 import { laneRunConductEntry } from '../lane-run-step-facts.js';
-import { LANE_RUN_EXITS } from '../lane-run-transitions.js';
+import { canEnterLaneRunState, LANE_RUN_EXITS } from '../lane-run-transitions.js';
 import { aggregateStageTimings, runStageTimings, stageOfState } from '../stage-timings.js';
 import type { LaneRunStateValue } from '../value-objects/LaneRunState.vo.js';
 
 const RUN = 'run-01JB0000000000000000000000';
+const LANE_STATES = Object.keys(LANE_RUN_EXITS) as LaneRunStateValue[];
 let n = 0;
 function conduct(state: LaneRunStateValue, iso: string, runId = RUN): LaneRunJournalEntryRecord {
   n += 1;
   return laneRunConductEntry('01JB' + String(n).padStart(22, '0'), runId, state, iso);
 }
 /**
- * A conduct path whose every step is a legal transition (`LANE_RUN_EXITS`; a park may come from any
- * state and returns to the state it left), so a fixture cannot drift from the real state machine.
+ * A conduct path whose every step is legal under the lane-run transition rules, so a fixture cannot
+ * drift from the real state machine.
  */
 function legalPath(steps: ReadonlyArray<readonly [LaneRunStateValue, number]>): LaneRunJournalEntryRecord[] {
   let parkedFrom: LaneRunStateValue | null = null;
   for (let i = 1; i < steps.length; i += 1) {
     const from = steps[i - 1]![0];
     const to = steps[i]![0];
-    const exits: readonly LaneRunStateValue[] = LANE_RUN_EXITS[from];
+    if (!canEnterLaneRunState(from, to, parkedFrom)) {
+      throw new Error(`illegal transition ${from} -> ${to} in a timing fixture`);
+    }
     if (to === 'parked') {
       parkedFrom = from;
-      continue;
-    }
-    const legal = from === 'parked' ? to === parkedFrom : exits.includes(to);
-    if (!legal) {
-      throw new Error(`illegal transition ${from} -> ${to} in a timing fixture`);
+    } else if (from === 'parked') {
+      parkedFrom = null;
     }
   }
   return steps.map(([state, minute]) => conduct(state, at(minute)));
@@ -107,6 +107,30 @@ describe('runStageTimings', () => {
   it('refuses an illegal path in a fixture', () => {
     expect(() => legalPath([['running', 0], ['gating', 1]])).toThrow(/illegal transition/);
     expect(() => legalPath([['fixing', 0], ['seat-failed', 1]])).toThrow(/illegal transition/);
+  });
+
+  it('legalPath refuses a park from a state that may not park', () => {
+    const illegalFrom = LANE_STATES.find((state) => !canEnterLaneRunState(state, 'parked'));
+    if (illegalFrom === undefined) throw new Error('no state that may not park was found');
+    expect(() => legalPath([[illegalFrom, 0], ['parked', 1]])).toThrow(
+      `illegal transition ${illegalFrom} -> parked in a timing fixture`,
+    );
+  });
+
+  it('legalPath refuses a return from parked to a different state', () => {
+    const parkedFrom = LANE_STATES.find((state) => canEnterLaneRunState(state, 'parked'));
+    if (parkedFrom === undefined) throw new Error('no state that may park was found');
+    const differentReturn = LANE_STATES.find((state) => !canEnterLaneRunState('parked', state, parkedFrom));
+    if (differentReturn === undefined) throw new Error('no illegal return from parked was found');
+    expect(() => legalPath([[parkedFrom, 0], ['parked', 1], [differentReturn, 2]])).toThrow(
+      `illegal transition parked -> ${differentReturn} in a timing fixture`,
+    );
+    expect(() => legalPath([['parked', 0], [differentReturn, 1]])).toThrow(
+      `illegal transition parked -> ${differentReturn} in a timing fixture`,
+    );
+    for (const unknown of ['', 'unknown']) {
+      expect(() => legalPath([[unknown as LaneRunStateValue, 0], [parkedFrom, 1]])).toThrow(/illegal transition/);
+    }
   });
 
   it('counts the open visit of a live run up to now and reports stages never entered as null', () => {
