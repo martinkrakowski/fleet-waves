@@ -112,7 +112,15 @@ export function partitionReReview<T extends ReReviewScopedFinding>(input: {
   const worktreePath = input.worktreePath ?? null;
   const resolved = resolvedPriorIdsOf(input.findings, input.prior, worktreePath);
   const unresolvedPriorIds = input.prior.filter((ref) => !resolved.has(ref.findingId)).map((ref) => ref.findingId);
-  const protectedFiles = new Set<string>(input.fixFiles.map(normalizedPath));
+  const protectedFiles = new Set<string>();
+  for (const path of input.fixFiles) {
+    protectedFiles.add(normalizedPath(path));
+    // The same normalisation a finding's path gets, so a spelling that differs only there still matches.
+    const comparable = findingPathOf(path, worktreePath);
+    if (comparable !== null) {
+      protectedFiles.add(comparable);
+    }
+  }
   for (const ref of input.prior) {
     const refPath = ref.filePath === null ? null : findingPathOf(ref.filePath, worktreePath);
     if (refPath !== null) {
