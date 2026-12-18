@@ -53,7 +53,7 @@ export const LANE_RUN_STOP_KEY_MODES = ['graceful', 'force'] as const;
 export type LaneRunStopKeyMode = (typeof LANE_RUN_STOP_KEY_MODES)[number];
 
 /** Where a control key came from: the web request channel or the CLI. */
-export const LANE_RUN_KEY_VIAS = ['web', 'cli'] as const;
+export const LANE_RUN_KEY_VIAS = ['web', 'cli', 'orchestrator'] as const;
 export type LaneRunKeyVia = (typeof LANE_RUN_KEY_VIAS)[number];
 
 /** The reaper's finding kinds (plan §3.9.2). Stored data from K1b on; K10 imports this tuple, it does not redeclare it. */
