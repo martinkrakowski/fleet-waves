@@ -17,5 +17,6 @@ export * from "./review-input.js";
 export * from "./review-rereview.js";
 export * from "./review-selection.js";
 export * from "./review-stream-grammar.js";
+export * from "./review-verdict-diagnostics.js";
 export * from "./untrusted-input.js";
 export * from "./value-objects/index.js";
