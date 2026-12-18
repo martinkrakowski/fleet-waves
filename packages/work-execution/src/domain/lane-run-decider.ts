@@ -397,7 +397,7 @@ export function reviewBusyWindowElapsed(
  * configured, or not a fix seat of the plan): the park that follows is resumable once it is fixed.
  */
 export type LaneRunSeatFact =
-  | { readonly ok: true; readonly seatIndex: number }
+  | { readonly ok: true; readonly seatIndex: number; readonly retry?: number }
   | { readonly ok: false; readonly transient?: true; readonly escalation?: true };
 
 /** The run's latest attempt as the decider reads it; `laneRunAttemptPhaseOf` maps AttemptState. */
@@ -1611,7 +1611,7 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
               round: record.round,
               seatIndex: second.seatIndex,
               head12: facts.head12,
-              retry: null,
+              retry: second.retry ?? null,
               attemptOrdinal: null,
             });
           }

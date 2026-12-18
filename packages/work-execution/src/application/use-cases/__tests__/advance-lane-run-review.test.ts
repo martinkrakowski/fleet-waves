@@ -1721,6 +1721,65 @@ describe('AdvanceLaneRunUseCase second review of a clean large diff (CB21)', () 
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'second-review-unavailable', qualifier: null });
     expect(harness.reviewRequests).toEqual([]);
   });
+
+  async function seatOutcome(harness: Harness, seat: number, retry: number | null, outcome: LaneRunJournalOutcome, reasonCode: LaneRunResultReasonCode): Promise<void> {
+    const key = reviewKey('code-review', seat, HEAD12_A, retry);
+    await appendIntent(harness, key, null, NOW);
+    await appendResult(harness, key, outcome, reasonCode, NOW);
+  }
+
+  it('a first seat that was busy is asked again under a retry key after the other seat passed', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await conduct(harness, 'accepting', NOW);
+    wireAssessment(harness, [SECOND_REVIEW_REJECTION]);
+    await seatOutcome(harness, 0, null, 'refused', 'seat-busy');
+    await seatOutcome(harness, 1, null, 'completed', 'review-passed');
+    expect(await advance(harness)).toMatchObject({ detail: 'second-review-required' });
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted',
+      step: 'code-review',
+      key: reviewKey('code-review', 0, HEAD12_A, 1),
+      result: 'completed',
+      reasonCode: 'review-passed',
+    });
+    expect(harness.reviewRequests.map((request) => request.reviewerModel)).toEqual(['review-model-1']);
+  });
+
+  it('a first seat that was unparseable twice is asked again under the next retry key after the other seat passed', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await conduct(harness, 'accepting', NOW);
+    wireAssessment(harness, [SECOND_REVIEW_REJECTION]);
+    await seatOutcome(harness, 0, null, 'completed', 'review-unknown');
+    await seatOutcome(harness, 0, 1, 'completed', 'review-unknown');
+    await seatOutcome(harness, 1, null, 'completed', 'review-passed');
+    expect(await advance(harness)).toMatchObject({ detail: 'second-review-required' });
+    expect(await advance(harness)).toMatchObject({ step: 'code-review', key: reviewKey('code-review', 0, HEAD12_A, 2) });
+    expect(harness.reviewRequests.map((request) => request.reviewerModel)).toEqual(['review-model-1']);
+  });
+
+  it('a seat that returned a verdict is never asked again, and the retry is bounded', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await conduct(harness, 'accepting', NOW);
+    wireAssessment(harness, [SECOND_REVIEW_REJECTION]);
+    await seatOutcome(harness, 0, null, 'completed', 'review-failed');
+    await seatOutcome(harness, 1, null, 'completed', 'review-passed');
+    expect(await advance(harness)).toMatchObject({ detail: 'second-review-required' });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'second-review-unavailable', qualifier: null });
+    expect(harness.reviewRequests).toEqual([]);
+  });
+
+  it('parks second-review-unavailable once the busy seat has spent its retry keys', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await conduct(harness, 'accepting', NOW);
+    wireAssessment(harness, [SECOND_REVIEW_REJECTION]);
+    for (const retry of [null, 1, 2, 3]) {
+      await seatOutcome(harness, 0, retry, 'refused', 'seat-busy');
+    }
+    await seatOutcome(harness, 1, null, 'completed', 'review-passed');
+    expect(await advance(harness)).toMatchObject({ detail: 'second-review-required' });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'second-review-unavailable', qualifier: null });
+    expect(harness.reviewRequests).toEqual([]);
+  });
 });
 
 describe('review cause codes reach the run journal (RV2)', () => {
