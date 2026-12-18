@@ -151,6 +151,7 @@ export * from "./snapshot-publishers.js";
 export * from "./snapshot-sections.js";
 export * from "./spend-cap-admission.js";
 export * from "./spend-ledger.js";
+export * from "./stage-timings.js";
 export * from "./stale-detection.js";
 export * from "./stall-attention.js";
 export * from "./stall-rules.js";
