@@ -107,8 +107,8 @@ describe('assertSeatAllowedForKeyMode', () => {
         { id: 'grok-cli', tool: 'opencode', model: 'acme/grok-4.7' },
         { id: 'agy', tool: 'opencode', model: 'acme/glm-5.3' },
         { id: 'claude-code', tool: 'opencode', model: 'acme/argon-4' },
-        { id: 'opencode-a', tool: 'opencode', model: 'acme/mercury-3' },
-        { id: 'opencode-b', tool: 'opencode', model: 'acme/mercury-3', variant: 'low' },
+        { id: 'opencode-a', tool: 'opencode', model: 'acme/minimax-m3.1-flash' },
+        { id: 'opencode-b', tool: 'opencode', model: 'acme/minimax-m3.1-flash', variant: 'low' },
       ],
       chains: {
         implementer: [{ seatId: 'grok-cli' }, { seatId: 'opencode-a' }],

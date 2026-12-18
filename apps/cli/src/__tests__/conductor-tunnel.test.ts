@@ -11,7 +11,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { RunConductorPassResult } from '@fleet/work-execution';
 import { resolveConductorPolicy, type FleetInstallation } from '@fleet/installation';
@@ -89,7 +89,7 @@ function makeFakeDriver(
       releaseLeases: async () => {
         order?.push('releaseLeases');
         releaseCalls.push(1);
-        return { released: 0 };
+        return { released: 0, releaseFailed: false };
       },
     },
     start: null,
@@ -585,6 +585,49 @@ describe('conductor run --live holds one runner tunnel (KF-35)', () => {
     expect(order).toEqual(['ensure', 'runPass', 'releaseLeases', 'release']);
     expect(tunnel.releaseCalls).toHaveLength(1);
     expect(tunnel.stopCalls).toHaveLength(0);
+  });
+
+  it('surfaces the pass error, not the release error, when both throw, and still releases the tunnel', async () => {
+    const dir = tempStateDir();
+    const order: string[] = [];
+    const fake = makeFakeDriver([completedPass()], order);
+    const passError = new Error('pass failed');
+    const throwing: ConductorDriver = {
+      ...fake.driver,
+      pass: {
+        ...fake.driver.pass,
+        runPass: async () => {
+          order.push('runPass');
+          throw passError;
+        },
+        releaseLeases: async () => {
+          order.push('releaseLeases');
+          throw new Error('run listing failed');
+        },
+      },
+    };
+    const tunnel = fakeTunnel('opened', order);
+    const written: string[] = [];
+    const spy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => {
+      written.push(String(chunk));
+      return true;
+    });
+    let result: Awaited<ReturnType<typeof runConductor>>;
+    try {
+      result = await runConductor(runtimeOf(dir), ['run', '--live', '--once'], {
+        stateDir: dir,
+        buildDriver: () => throwing,
+        tunnel,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(result.code).not.toBe(0);
+    expect(result.stderr.join('')).toContain('pass failed');
+    expect(result.stderr.join('')).not.toContain('run listing failed');
+    expect(written.filter((line) => line.includes('lease release failed: run listing failed'))).toHaveLength(1);
+    expect(order).toEqual(['ensure', 'runPass', 'releaseLeases', 'release']);
+    expect(tunnel.releaseCalls).toHaveLength(1);
   });
 
   it('releases the tunnel once in finally after a multi-pass loop ends on the stop signal', async () => {

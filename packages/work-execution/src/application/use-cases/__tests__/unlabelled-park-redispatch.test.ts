@@ -228,6 +228,28 @@ describe('RegisterWorkOrderUseCase unlabelled park redispatch', () => {
     expect((await labelled.useCase.registerWorkOrder(request({ workOrderId: 'wo-unit-3' }))).outcome).toBe('registered');
   });
 
+  it('does not treat the automatic seat-park labels as a release, but still honours an operator label on a capped park', async () => {
+    for (const code of ['seat-park-review', 'seat-park-second', 'seat-park-cap-review', 'seat-park-cap-second']) {
+      const { useCase, saved } = setup(wired([run()], parkedEntries(code)));
+      expect(await useCase.registerWorkOrder(request())).toMatchObject({
+        outcome: 'refused',
+        reason: 'unlabelled-park-redispatch',
+        runId: RUN_ID,
+      });
+      expect(saved).toEqual([]);
+    }
+    // The operator's own label on the same park releases it.
+    const key = laneRunParkLabelKey(RUN_ID, ULID(7));
+    if (!key.ok) throw new Error('fixture key');
+    const relabelled = [
+      ...parkedEntries('seat-park-cap-review'),
+      laneRunIntentEntry(ULID(8), RUN_ID, key.key, null, NOW),
+      laneRunResultEntry(ULID(9), RUN_ID, key.key, 'completed', 'park-labelled-by-operator', NOW, 'true-blocker'),
+    ];
+    const released = setup(wired([run()], relabelled));
+    expect((await released.useCase.registerWorkOrder(request())).outcome).toBe('registered');
+  });
+
   it('refuses when the label is unknown or the run journal is unreadable', async () => {
     for (const entries of [parkedEntries('made-up'), 'throw', 'not-array', [null]] as const) {
       const { useCase, saved } = setup(wired([run()], entries));
