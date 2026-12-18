@@ -54,6 +54,17 @@ export interface WorkUnitFactsBrief {
   readonly dependsOn: readonly string[];
 }
 
+/** One raw generated-file companion: `{ source, companion }`. */
+export interface WorkUnitFactsGeneratedCompanion {
+  readonly source: string;
+  readonly companion: string;
+}
+
+/** The raw limits the brief lint applies: `{ maxOwnedFiles }`. */
+export interface WorkUnitFactsLimits {
+  readonly maxOwnedFiles: number;
+}
+
 /** One raw host of a capacity snapshot: `{ name, eligible, maxLanes }`. */
 export interface WorkUnitFactsHost {
   readonly name: string;
@@ -100,6 +111,10 @@ export interface WorkUnitFacts {
   readonly knownUnitIds: readonly string[];
   /** The ids of the merged units. */
   readonly mergedUnitIds: readonly string[];
+  /** The source-to-companion paths the brief lint checks. */
+  readonly generatedCompanions: readonly WorkUnitFactsGeneratedCompanion[];
+  /** The limits the brief lint applies. */
+  readonly limits: WorkUnitFactsLimits;
   /** The capacity the last plan assumed. */
   readonly previousCapacity: WorkUnitFactsCapacity;
   /** The capacity now. */
