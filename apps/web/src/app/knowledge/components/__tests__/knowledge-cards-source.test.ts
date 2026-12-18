@@ -41,6 +41,8 @@ type ViolationCode =
   | "button-onclick-missing-set-pending-kind"
   | "button-onclick-calls-on-disposition"
   | "missing-alert-box"
+  | "alert-box-missing-open-prop"
+  | "alert-box-open-not-bound-to-pending-kind"
   | "alert-box-on-confirm-missing-on-disposition"
   | "missing-confirmation-does-clause"
   | "missing-confirmation-does-not-clause"
@@ -72,6 +74,8 @@ interface ButtonChecks {
 
 interface AlertBoxChecks {
   present: boolean;
+  openPropPresent: boolean;
+  openBoundToPendingKind: boolean;
   onConfirmCallsOnDisposition: boolean;
   bodyStartLine?: number;
   bodyEndLine?: number;
@@ -282,6 +286,27 @@ function attributeExpression(
     return undefined;
   }
   return attribute.initializer.expression;
+}
+
+function isPendingKindOpenExpression(expression: ts.Expression): boolean {
+  if (
+    !ts.isBinaryExpression(expression) ||
+    expression.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsEqualsToken
+  ) {
+    return false;
+  }
+
+  const pendingKindOnLeft =
+    ts.isIdentifier(expression.left) && expression.left.text === "pendingKind";
+  const nullOnRight = expression.right.kind === ts.SyntaxKind.NullKeyword;
+  const nullOnLeft = expression.left.kind === ts.SyntaxKind.NullKeyword;
+  const pendingKindOnRight =
+    ts.isIdentifier(expression.right) && expression.right.text === "pendingKind";
+
+  return (
+    (pendingKindOnLeft && nullOnRight) ||
+    (nullOnLeft && pendingKindOnRight)
+  );
 }
 
 function hasCall(
@@ -558,6 +583,8 @@ function analyzeKnowledgeCardSource(
     doesNot: alertBoxOpenings.length > 0,
     liveRouteStatus: alertBoxOpenings.length > 0,
   };
+  let alertBoxOpenPropPresent = alertBoxOpenings.length > 0;
+  let alertBoxOpenBoundToPendingKind = alertBoxOpenings.length > 0;
   let alertBoxOnConfirmCallsOnDisposition = alertBoxOpenings.length > 0;
   let firstAlertBoxBody: TextRange | undefined;
 
@@ -569,6 +596,26 @@ function analyzeKnowledgeCardSource(
   } else {
     const alertBoxElements = collectAlertBoxElements(sourceFile);
     for (const alertBoxOpening of alertBoxOpenings) {
+      const openAttribute = findAttribute(alertBoxOpening, "open");
+      const openExpression = attributeExpression(openAttribute);
+      const openPropPresent = openAttribute !== undefined;
+      const openBoundToPendingKind =
+        openExpression !== undefined && isPendingKindOpenExpression(openExpression);
+      alertBoxOpenPropPresent &&= openPropPresent;
+      alertBoxOpenBoundToPendingKind &&= openBoundToPendingKind;
+      if (!openPropPresent) {
+        violations.push({
+          code: "alert-box-missing-open-prop",
+          message: "AlertBox must declare an open prop.",
+        });
+      } else if (!openBoundToPendingKind) {
+        violations.push({
+          code: "alert-box-open-not-bound-to-pending-kind",
+          message:
+            "AlertBox open must be pendingKind !== null so a disposition button opens the confirmation.",
+        });
+      }
+
       const onConfirm = attributeExpression(
         findAttribute(alertBoxOpening, "onConfirm"),
       );
@@ -636,6 +683,8 @@ function analyzeKnowledgeCardSource(
 
   const alertBoxChecks: AlertBoxChecks = {
     present: alertBoxOpenings.length > 0,
+    openPropPresent: alertBoxOpenPropPresent,
+    openBoundToPendingKind: alertBoxOpenBoundToPendingKind,
     onConfirmCallsOnDisposition: alertBoxOnConfirmCallsOnDisposition,
     bodyStartLine: firstAlertBoxBody?.startLine,
     bodyEndLine: firstAlertBoxBody?.endLine,
@@ -821,6 +870,17 @@ function inspectReadOnlyCardSource(input: unknown): ReadOnlyCardResult {
   }
 }
 
+function inspectSuccessfulKnowledgeCardSource(
+  source: string,
+): KnowledgeCardInspection {
+  const result = inspectKnowledgeCardSource(source);
+  expect(result.ok).toBe(true);
+  if (!result.ok) {
+    throw new Error("fixture could not be inspected");
+  }
+  return result;
+}
+
 const COMPLIANT_FIXTURE = `
 export function Example({ cand }: { cand: Candidate }) {
   return (
@@ -837,6 +897,21 @@ export function Example({ cand }: { cand: Candidate }) {
   );
 }
 `;
+
+const MISSING_ALERT_BOX_OPEN_FIXTURE = COMPLIANT_FIXTURE.replace(
+  "        open={pendingKind !== null}\n",
+  "",
+);
+
+const PERMANENTLY_CLOSED_ALERT_BOX_FIXTURE = COMPLIANT_FIXTURE.replace(
+  "open={pendingKind !== null}",
+  "open={false}",
+);
+
+const UNRELATED_ALERT_BOX_OPEN_FIXTURE = COMPLIANT_FIXTURE.replace(
+  "open={pendingKind !== null}",
+  "open={dialogOpen}",
+);
 
 const DIRECT_DISPOSITION_FIXTURE = `
 export function Example({ cand }: { cand: Candidate }) {
@@ -1159,11 +1234,48 @@ describe("knowledge card source inspection", () => {
     }
     expect(result.compliant).toBe(true);
     expect(result.violations).toEqual([]);
+    expect(result.alertBox.openPropPresent).toBe(true);
+    expect(result.alertBox.openBoundToPendingKind).toBe(true);
     expect(result.clauses).toEqual({
       does: true,
       doesNot: true,
       liveRouteStatus: true,
     });
+  });
+
+  it("detects a missing AlertBox open prop on a non-compliant TSX fixture", () => {
+    const compliantResult =
+      inspectSuccessfulKnowledgeCardSource(COMPLIANT_FIXTURE);
+    expect(compliantResult.alertBox.openBoundToPendingKind).toBe(true);
+
+    const result = inspectSuccessfulKnowledgeCardSource(
+      MISSING_ALERT_BOX_OPEN_FIXTURE,
+    );
+    expect(result.compliant).toBe(false);
+    expect(result.alertBox.openPropPresent).toBe(false);
+    expect(result.alertBox.openBoundToPendingKind).toBe(false);
+    expect(result.violations.map((violation) => violation.code)).toEqual([
+      "alert-box-missing-open-prop",
+    ]);
+  });
+
+  it("detects permanently closed and unrelated AlertBox open props on non-compliant TSX fixtures", () => {
+    const compliantResult =
+      inspectSuccessfulKnowledgeCardSource(COMPLIANT_FIXTURE);
+    expect(compliantResult.alertBox.openBoundToPendingKind).toBe(true);
+
+    for (const source of [
+      PERMANENTLY_CLOSED_ALERT_BOX_FIXTURE,
+      UNRELATED_ALERT_BOX_OPEN_FIXTURE,
+    ]) {
+      const result = inspectSuccessfulKnowledgeCardSource(source);
+      expect(result.compliant).toBe(false);
+      expect(result.alertBox.openPropPresent).toBe(true);
+      expect(result.alertBox.openBoundToPendingKind).toBe(false);
+      expect(result.violations.map((violation) => violation.code)).toEqual([
+        "alert-box-open-not-bound-to-pending-kind",
+      ]);
+    }
   });
 
   it("detects direct onDisposition call in Button onClick on a non-compliant TSX fixture", () => {
@@ -1278,6 +1390,8 @@ describe("knowledge card source inspection", () => {
     expect(result.buttons.allSetPendingKind).toBe(true);
     expect(result.buttons.callsOnDispositionDirectly).toBe(false);
     expect(result.alertBox.present).toBe(true);
+    expect(result.alertBox.openPropPresent).toBe(true);
+    expect(result.alertBox.openBoundToPendingKind).toBe(true);
     expect(result.alertBox.onConfirmCallsOnDisposition).toBe(true);
     expect(result.violations.map((violation) => violation.code)).not.toContain(
       "button-onclick-calls-on-disposition",
