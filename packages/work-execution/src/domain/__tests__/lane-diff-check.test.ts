@@ -30,6 +30,7 @@ import {
   pathUnderPrefix,
   validateAllowedPathPrefix,
   PROTECTED_PATH_RULES,
+  PROTECTED_ALLOW_RULES,
   BUILD_EXEMPT_PATTERNS,
   BUILD_EXEMPT_TREES,
   type LaneDiffChangedPath,
@@ -335,6 +336,24 @@ describe("checkLaneDiff (allowed prefixes)", () => {
       secretPatterns: SCRIPT_PATTERNS,
     });
     expect(exact).toEqual({ ok: true, findings: [] });
+  });
+
+  it("scripts/check-turbo-env.mjs alone is allowed; every other scripts/ path stays protected", () => {
+    const only = checkLaneDiff({
+      changedPaths: [{ path: "scripts/check-turbo-env.mjs", status: "modified" }],
+      allowedPathPrefixes: ["scripts"],
+      secretPatterns: SCRIPT_PATTERNS,
+    });
+    expect(only).toEqual({ ok: true, findings: [] });
+    expect(isFixedProtectedPath("scripts/check-turbo-env.mjs")).toBe(false);
+    for (const other of [
+      "scripts/lane-diff-check.sh",
+      "scripts/lane-diff-check.protected",
+      "scripts/other.mjs",
+      "scripts/bin/x.sh",
+    ]) {
+      expect(isFixedProtectedPath(other), other).toBe(true);
+    }
   });
 
   it("an absent or empty prefixes list refuses every path (fail closed)", () => {
@@ -1160,6 +1179,15 @@ describe("isFixedProtectedPath (script parity, O14d1)", () => {
     [".lane/brief.md", true],
     ["bin/tool.sh", true],
     ["scripts/tool.sh", true],
+    ["scripts/check-turbo-env.mjs", false],
+    ["scripts/Check-Turbo-Env.MJS", false],
+    ["scripts/check-turbo-env.mjs.bak", true],
+    ["scripts/other.mjs", true],
+    ["scripts/lane-diff-check.sh", true],
+    ["scripts/lane-diff-check.protected", true],
+    ["scripts/bin/x.sh", true],
+    ["scripts/sub/check-turbo-env.mjs", true],
+    ["packages/x/scripts/check-turbo-env.mjs", false],
     [".architecture/manifest.yaml", true],
     ["deploy/x.yaml", true],
     ["installation/config.yaml", true],
@@ -1271,12 +1299,27 @@ describe("isFixedProtectedPath (script parity, O14d1)", () => {
       "scripts",
       "lane-diff-check.protected",
     );
-    const rows = readFileSync(ruleFile, "utf8")
+    const allRows = readFileSync(ruleFile, "utf8")
       .split("\n")
       .filter((line) => {
         const trimmed = line.trim();
         return trimmed !== "" && !trimmed.startsWith("#");
-      })
+      });
+    const allowRows = allRows
+      .filter((line) => line.startsWith("!"))
+      .map((line) => {
+        const [pattern, anyDepth, caseInsensitive] = line.slice(1).split("\t");
+        return [pattern, Number(anyDepth), Number(caseInsensitive)];
+      });
+    expect(
+      PROTECTED_ALLOW_RULES.map((rule) => [
+        rule.pattern,
+        rule.anyDepth ? 1 : 0,
+        rule.caseInsensitive ? 1 : 0,
+      ]),
+    ).toEqual(allowRows);
+    const rows = allRows
+      .filter((line) => !line.startsWith("!"))
       .map((line) => {
         const fields = line.split("\t");
         expect(fields).toHaveLength(3);

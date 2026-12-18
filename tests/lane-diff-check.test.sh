@@ -58,6 +58,17 @@ echo '{}' > packages/x/turbo.json
 run "$R" --base base; check 'a root or workspace turbo.json is a finding (speed plan D27)' '[ "$(rc)" = 1 ] && grep -q "^protected: turbo.json$" "$T/o" && grep -q "^protected: packages/x/turbo.json$" "$T/o"'
 rm -f turbo.json packages/x/turbo.json
 
+# Allow row: exactly scripts/check-turbo-env.mjs is lifted; nothing else under scripts/.
+mkdir -p scripts
+echo 'x' > scripts/check-turbo-env.mjs
+run "$R" --base base; check 'a diff touching only scripts/check-turbo-env.mjs is clean (0)' '[ "$(rc)" = 0 ] && ! grep -q "^protected:" "$T/o"'
+echo 'x' > scripts/lane-diff-check.sh
+run "$R" --base base; check 'scripts/lane-diff-check.sh beside it is flagged, the allowed file is not' '[ "$(rc)" = 1 ] && grep -q "^protected: scripts/lane-diff-check.sh$" "$T/o" && ! grep -q "^protected: scripts/check-turbo-env.mjs" "$T/o"'
+rm -f scripts/lane-diff-check.sh
+echo 'x' > scripts/other.mjs; echo 'x' > scripts/lane-diff-check.protected; mkdir -p scripts/bin; echo 'x' > scripts/bin/t.sh; echo 'x' > scripts/check-turbo-env.mjs.bak
+run "$R" --base base; check 'other scripts/ paths stay flagged' '[ "$(rc)" = 1 ] && grep -q "^protected: scripts/other.mjs$" "$T/o" && grep -q "^protected: scripts/lane-diff-check.protected$" "$T/o" && grep -q "^protected: scripts/bin/t.sh$" "$T/o" && grep -q "^protected: scripts/check-turbo-env.mjs.bak$" "$T/o"'
+rm -rf scripts
+
 echo '# secret patterns'
 tok="ghp_"; tok="${tok}abcdefghijklmnopqrstuvwxyz0123456789"
 printf 'const t = "%s";\n' "$tok" > packages/x/src/b.ts
