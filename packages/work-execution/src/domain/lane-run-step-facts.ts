@@ -190,6 +190,39 @@ export function laneRunAttemptPlacement(
   return null;
 }
 
+/**
+ * CB53: true when the attempt's placing intent precedes the run's latest resume intent. A resume
+ * clears the spent set a transient (runner-unavailable / runner-refused) failure left in its round.
+ */
+export function laneRunAttemptPlacedBeforeLastResume(
+  entries: readonly LaneRunJournalEntryRecord[], runId: string, attemptId: string,
+): boolean {
+  let placedAt = -1;
+  let resumedAt = -1;
+  if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
+    return false;
+  }
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index]!;
+    if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed === null) {
+      continue;
+    }
+    if (parsed.kind === 'resume') {
+      resumedAt = index;
+    } else if (
+      placedAt < 0 && parsed.kind === 'step' && entry.mintedId === attemptId &&
+      (parsed.step === 'prepare' || parsed.step === 'dispatch')
+    ) {
+      placedAt = index;
+    }
+  }
+  return placedAt >= 0 && placedAt < resumedAt;
+}
+
 /** The dispatch result of an attempt: its dispatch intent's key read by laneRunJournalDispatchResult; 'none' without one. */
 export function laneRunAttemptDispatchResult(
   entries: readonly LaneRunJournalEntryRecord[], runId: string, attemptId: string,
@@ -1030,6 +1063,13 @@ export function laneRunRecordedSeatAdvance(
   }
   let latest: LaneRunRecordedSeatAdvance = { kind: 'none' };
   for (const entry of entries) {
+    // CB53: a resume of a fix round clears an exhausted advance, so the resumed round selects again.
+    if (round >= 1 && latest.kind === 'exhausted' && entry.kind === 'intent' && entry.runId === runId && entry.key !== null) {
+      if (parseLaneRunKey(entry.key)?.kind === 'resume') {
+        latest = { kind: 'none' };
+        continue;
+      }
+    }
     if (entry.kind !== 'result' || entry.runId !== runId) {
       continue;
     }

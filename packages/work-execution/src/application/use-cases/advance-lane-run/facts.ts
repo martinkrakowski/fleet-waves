@@ -41,7 +41,7 @@ import type {
 import { laneRunAttemptPhaseOf } from '../../../domain/lane-run-decider.js';
 import { implementerRoleFor } from '../../../domain/lane-run-transitions.js';
 import { stopReasonOf, type SameModelFamily } from '../../../domain/seat-selection.js';
-import { noOpFixSeatIndexesOf, selectImplementerSeatFromLane } from '../gather-seat-selection-facts.js';
+import { fixRoundSpentOf, noOpFixSeatIndexesOf, selectImplementerSeatFromLane } from '../gather-seat-selection-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
@@ -758,10 +758,16 @@ export function implementerSeatOf(
   // seat or fail closed without a family comparator) reads as no seat, which
   // parks below.
   const recorded = laneRunRecordedSeatAdvance(entries, record.runId, selectionRound);
-  if (recorded.kind === 'exhausted') {
-    return { ok: false };
-  }
   const role = implementerRoleFor(selectionRound, state);
+  // CB53: a fix round spent only by transient runner failures (agy busy, runner unavailable) is not
+  // final: it parks `seat-plan-exhausted`, which a resume or the one automatic retry can recover.
+  const exhausted: LaneRunSeatFact =
+    role === 'fix' && fixRoundSpentOf(attemptRecords, entries, record.runId, selectionRound).transientOnly
+      ? { ok: false, transient: true }
+      : { ok: false };
+  if (recorded.kind === 'exhausted') {
+    return exhausted;
+  }
   if (recorded.kind === 'seat') {
     const inPlan = Number.isSafeInteger(recorded.seatIndex) &&
       recorded.seatIndex >= 0 &&
@@ -808,7 +814,7 @@ export function implementerSeatOf(
       return { ok: false, transient: true };
     }
   }
-  return { ok: false };
+  return exhausted;
 }
 
 /**
