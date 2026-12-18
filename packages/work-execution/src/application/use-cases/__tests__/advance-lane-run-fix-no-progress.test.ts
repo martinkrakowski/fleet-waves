@@ -464,6 +464,47 @@ describe('CB42: the no-progress cap on a running fix attempt', () => {
     expect([...earlyStops, ...progressStops, ...unreadableStops]).toEqual([]);
   });
 
+  describe('SHA-256 commit ids', () => {
+    const HEAD_256 = 'b'.repeat(64);
+
+    async function sha256Harness(startHead: string): Promise<Harness> {
+      const first = { ...FIRST, artifacts: { ...FIRST.artifacts!, headCommit: startHead, commitsSinceBase: [startHead] } };
+      const harness = await makeHarness(
+        runRecord({ round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2'], cursors: { 'first-pass': 0, fix: 1, review: null } }),
+        [first, fixAttempt(2, 1)],
+      );
+      await conduct(harness, 'running', START);
+      await dispatchIntentAndResult(harness, 1, 1, 2, START);
+      return harness;
+    }
+
+    it('stops a clean fix attempt still at a 64-hex start head', async () => {
+      const harness = await sha256Harness(HEAD_256);
+      const stops: string[] = [];
+      withCap(harness, HEAD_256, stops);
+      expect(await advance(harness, { nowIso: PAST_CAP })).toMatchObject({ outcome: 'acted', step: 'stop', reasonCode: 'stop-timeout' });
+      expect(stops).toEqual(['attempt-example-2']);
+    });
+
+    it('reads progress, or any doubt, as no stop: moved head, mixed id lengths, malformed ids', async () => {
+      const cases: ReadonlyArray<readonly [string, string]> = [
+        [HEAD_256, 'c'.repeat(64)],
+        [HEAD_256, 'b'.repeat(40)],
+        ['b'.repeat(40), HEAD_256],
+        ['b'.repeat(63), 'b'.repeat(63)],
+        ['b'.repeat(65), 'b'.repeat(65)],
+        ['B'.repeat(64), 'B'.repeat(64)],
+      ];
+      const stops: string[] = [];
+      for (const [startHead, checkedOut] of cases) {
+        const harness = await sha256Harness(startHead);
+        withCap(harness, checkedOut, stops);
+        expect(await advance(harness, { nowIso: PAST_CAP }), startHead.length + '/' + checkedOut.length).toEqual({ outcome: 'waiting', reason: 'lane-running' });
+      }
+      expect(stops).toEqual([]);
+    });
+  });
+
   it('never stops an edit-only seat that has uncommitted work, tracked or untracked', async () => {
     for (const dirty of [
       { uncommittedPaths: ['src/a.ts'], untrackedPaths: [] },
