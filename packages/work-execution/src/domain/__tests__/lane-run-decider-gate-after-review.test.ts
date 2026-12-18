@@ -234,3 +234,24 @@ describe('a no-commit fix round after a review-driven abandon (GAR1)', () => {
     expect(decideFor('gate-failed')).toEqual({ kind: 'enter', to: 'gating' });
   });
 });
+
+describe('lane run decider: a failed slow gate phase after the reviews passed (GATEPHASE)', () => {
+  const rejected = (overrides: Partial<LaneRunFacts> = {}) =>
+    baseFacts({ state: 'accepting', gate: 'passed', briefCheck: passed, codeReview: passed, acceptance: 'rejected', acceptanceRejection: 'slow-gate', ...overrides });
+  const round2 = () =>
+    record({ round: 2, attemptIds: ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'], cursors: { 'first-pass': 0, fix: 0, review: null } });
+
+  it('sends the run to a fix round, never towards the pull request or the merge', () => {
+    const decision = nextLaneRunAction(record(), rejected(), NOW);
+    expect(decision).toEqual({ kind: 'enter', to: 'fixing' });
+  });
+
+  it('parks at round 2, like any other gate failure', () => {
+    expect(nextLaneRunAction(round2(), rejected(), NOW)).toMatchObject({ kind: 'park' });
+  });
+
+  it('is not a pass: a passed phase-one gate alone never enters opening-pr or merging', () => {
+    const decision = nextLaneRunAction(record(), rejected({ acceptance: 'none', acceptanceRejection: undefined }), NOW);
+    expect(decision).toMatchObject({ kind: 'act', step: 'accept' });
+  });
+});

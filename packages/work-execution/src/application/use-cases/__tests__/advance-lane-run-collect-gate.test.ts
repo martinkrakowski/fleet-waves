@@ -1009,6 +1009,18 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
     expect(harness.collectRequests).toHaveLength(1);
   });
 
+  it('GATEPHASE: with the switch on the gate act asks for the fast phase and journals a phased pass', async () => {
+    const h = await makeHarness(runRecord(), [attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS })]);
+    h.setManifestVerdict('sealed');
+    (h.deps as { gatePhases?: boolean }).gatePhases = true;
+    h.setGateAnswer({ verdict: 'passed', results: [], commandIndexes: [] });
+    await conduct(h, 'gating', NOW);
+    expect(await advance(h)).toMatchObject({ outcome: 'acted', step: 'gate', reasonCode: 'gate-passed' });
+    expect(h.gateRequests).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, allowPending: true, phase: 'fast' }]);
+    const journal = await h.runJournal.listForRun(RUN_ID);
+    expect(journal.some((entry) => entry.reasonCode === 'gate-passed' && entry.detail === 'phased')).toBe(true);
+  });
+
   it('test 8: the gate act journals the typed verdict at the collected head and the next advance follows it', async () => {
     const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
 
