@@ -1925,6 +1925,11 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         facts.stopMode === 'force' &&
         (facts.pendingIntent.step === 'premerge' ||
           (facts.pendingIntent.step === 'merge-enqueue' && facts.pr !== null && facts.pr.state === 'closed'));
+      // A parked run is never advanced by the pass that would settle its unread `premerge` hold, so a
+      // graceful stop over it would wait for ever: it is closed like a force stop's (a running
+      // run's graceful stop still reconciles and waits).
+      const parkedGracefulStopOverPremerge =
+        facts.stopMode === 'graceful' && facts.state === 'parked' && facts.pendingIntent.step === 'premerge';
       // U6: a pending `premerge` post whose PR head moved by something the carry
       // evidence refused parks `branch-behind` instead of reconciling forever.
       const refusedMove =
@@ -1941,7 +1946,7 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       if (refusedMove !== null) {
         return refusedMove;
       }
-      if (!premergeNeedsReview && !forceStopOverPremerge) {
+      if (!premergeNeedsReview && !forceStopOverPremerge && !parkedGracefulStopOverPremerge) {
         return { kind: 'reconcile', step: facts.pendingIntent.step, key: facts.pendingIntent.key };
       }
     }
