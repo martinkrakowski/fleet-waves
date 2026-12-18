@@ -9,11 +9,11 @@ import { ConductorDriverLeaseAdapter } from '../../../infrastructure/adapters/Co
 import { ConductorHaltAdapter } from '../../../infrastructure/adapters/ConductorHaltAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
-import { InspectLaneRunsUseCase } from '../InspectLaneRunsUseCase.use-case.js';
+import { InspectLaneRunsUseCase, STAGE_AGGREGATE_MAX_RUNS } from '../InspectLaneRunsUseCase.use-case.js';
 
 const NOW = '2026-12-02T12:00:00.000Z';
 const at = (minutesBeforeNow: number) => new Date(Date.parse(NOW) - minutesBeforeNow * 60_000).toISOString();
-const runIdOf = (n: number) => 'run-01JB00000000000000000000' + String(n).padStart(2, '0');
+const runIdOf = (n: number) => 'run-01JB0000000000000000000' + String(n).padStart(3, '0');
 
 function record(n: number, overrides: Partial<LaneRunRecord> = {}): LaneRunRecord {
   const created = LaneRun.create({
@@ -79,7 +79,7 @@ describe('status: per-stage timings', () => {
     if (all.outcome !== 'listed') {
       throw new Error('expected listed');
     }
-    expect(all.runs[0]!.stageSeconds).toEqual({ implement: 600, gate: 120, review: 240, fix: null, ci: null, mergeTrain: 60 });
+    expect(all.runs[0]!.stageSeconds).toEqual({ implement: 600, gate: 120, review: 240, fix: null, accept: null, ci: null, mergeTrain: 60 });
     expect(all.runs[2]!.stageSeconds.gate).toBe(300);
     expect(all.stageTimings).toMatchObject({
       windowHours: 24,
@@ -98,5 +98,27 @@ describe('status: per-stage timings', () => {
     // One run asked for: its seconds, no aggregate.
     const one = await f.useCase.inspectLaneRuns({ nowIso: NOW, runId: runIdOf(1) });
     expect(one.outcome === 'listed' && one.stageTimings).toBeUndefined();
+  });
+});
+
+describe('status: aggregate bound', () => {
+  it('aggregates only the newest STAGE_AGGREGATE_MAX_RUNS runs and still lists every run', async () => {
+    const f = await setup();
+    const total = STAGE_AGGREGATE_MAX_RUNS + 2;
+    for (let n = 1; n <= total; n += 1) {
+      await f.runRepo.create(record(n));
+      await f.conduct(n, 'gating', at(60));
+      await f.conduct(n, 'merged', at(50));
+    }
+    const result = await f.useCase.inspectLaneRuns({ nowIso: NOW });
+    if (result.outcome !== 'listed') {
+      throw new Error('expected listed');
+    }
+    expect(result.runs).toHaveLength(total);
+    expect(result.stageTimings?.mergedRuns).toBe(STAGE_AGGREGATE_MAX_RUNS);
+    // The two oldest runs (lowest ids) are outside the aggregate; under --live none are listed but the bound holds.
+    const live = await f.useCase.inspectLaneRuns({ nowIso: NOW, live: true });
+    expect(live.outcome === 'listed' && live.runs).toHaveLength(0);
+    expect(live.outcome === 'listed' && live.stageTimings?.mergedRuns).toBe(STAGE_AGGREGATE_MAX_RUNS);
   });
 });

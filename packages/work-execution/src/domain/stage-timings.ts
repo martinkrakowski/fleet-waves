@@ -4,13 +4,19 @@
  * the first entered. No new writes. A stage's seconds are the sum over every visit (a fix round or
  * a resume enters a state again); time spent parked is in no stage. The open visit of a live run
  * counts up to `nowIso`. Pure: no I/O, no clock, total (never throws).
+ *
+ * Mapping (every state a live run is in is covered, so the stages sum to its non-parked wall time):
+ * implement = dispatching, running, seat-failed, collecting of the first pass; gate = gating;
+ * review = brief-check, code-review; fix = fixing plus every dispatching, running, seat-failed and
+ * collecting after a `fixing` entry until the next `gating` (a fix round's own implementation);
+ * accept = accepting, awaiting-premerge, opening-pr, pushing; ci = watching-ci; mergeTrain = merging.
  */
 
 import { medianOf } from './conductor-pass-timing.js';
 import type { LaneRunJournalEntryRecord } from './lane-run-journal.js';
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 
-export const TIMING_STAGES = ['implement', 'gate', 'review', 'fix', 'ci', 'mergeTrain'] as const;
+export const TIMING_STAGES = ['implement', 'gate', 'review', 'fix', 'accept', 'ci', 'mergeTrain'] as const;
 export type TimingStage = (typeof TIMING_STAGES)[number];
 
 /** Whole seconds per stage; null for a stage the run never entered. */
@@ -25,6 +31,10 @@ const STAGE_OF_STATE: Readonly<Partial<Record<LaneRunStateValue, TimingStage>>> 
   'brief-check': 'review',
   'code-review': 'review',
   fixing: 'fix',
+  accepting: 'accept',
+  'awaiting-premerge': 'accept',
+  'opening-pr': 'accept',
+  pushing: 'accept',
   'watching-ci': 'ci',
   merging: 'mergeTrain',
 };
@@ -41,7 +51,7 @@ export interface RunStageTimings {
 }
 
 function emptySeconds(): { -readonly [stage in TimingStage]: number | null } {
-  return { implement: null, gate: null, review: null, fix: null, ci: null, mergeTrain: null };
+  return { implement: null, gate: null, review: null, fix: null, accept: null, ci: null, mergeTrain: null };
 }
 
 /** The run's per-stage seconds and merge time from its conduct entries, in journal order. */
@@ -55,12 +65,20 @@ export function runStageTimings(
   try {
     const conducts = entries.filter((entry) => entry.kind === 'conduct' && entry.runId === runId && entry.state !== null);
     const totalsMs = new Map<TimingStage, number>();
+    // After a `fixing` entry the implementation states belong to the fix round, until the next gating.
+    let inFixRound = false;
     for (let i = 0; i < conducts.length; i += 1) {
       const entry = conducts[i]!;
       if (entry.state === 'merged') {
         mergedAtIso = entry.recordedAtIso;
       }
-      const stage = stageOfState(entry.state);
+      if (entry.state === 'fixing') {
+        inFixRound = true;
+      } else if (entry.state === 'gating') {
+        inFixRound = false;
+      }
+      const base = stageOfState(entry.state);
+      const stage = inFixRound && base === 'implement' ? 'fix' : base;
       if (stage === null) {
         continue;
       }
@@ -133,6 +151,7 @@ export function aggregateStageTimings(
       gate: stat('gate'),
       review: stat('review'),
       fix: stat('fix'),
+      accept: stat('accept'),
       ci: stat('ci'),
       mergeTrain: stat('mergeTrain'),
     },

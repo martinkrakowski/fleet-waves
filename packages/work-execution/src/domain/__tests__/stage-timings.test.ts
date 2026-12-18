@@ -22,38 +22,63 @@ describe('stageOfState', () => {
     expect(stageOfState('fixing')).toBe('fix');
     expect(stageOfState('watching-ci')).toBe('ci');
     expect(stageOfState('merging')).toBe('mergeTrain');
-    for (const none of ['parked', 'ready', 'merged', 'stopped', 'accepting', 'bogus', 3]) {
+    for (const accept of ['accepting', 'awaiting-premerge', 'opening-pr', 'pushing']) {
+      expect(stageOfState(accept)).toBe('accept');
+    }
+    for (const none of ['parked', 'ready', 'merged', 'stopped', 'bogus', 3]) {
       expect(stageOfState(none)).toBeNull();
     }
   });
 });
 
 describe('runStageTimings', () => {
-  it('sums every visit of a stage, excludes parked time and reads the merge time', () => {
+  it('attributes a fix round\'s implementation to fix and every state to a stage, parked time to none', () => {
     const entries = [
       conduct('ready', at(0)),
-      conduct('running', at(1)),      // implement 10 min
-      conduct('gating', at(11)),      // gate 2 min
-      conduct('code-review', at(13)), // review 5 min
-      conduct('parked', at(18)),      // parked 60 min: in no stage
-      conduct('code-review', at(78)), // review 2 min more
-      conduct('fixing', at(80)),      // fix 20 min
-      conduct('gating', at(100)),     // gate 1 min more
-      conduct('watching-ci', at(101)), // ci 9 min
-      conduct('merging', at(110)),    // merge train 3 min
-      conduct('merged', at(113)),
+      conduct('running', at(1)),       // implement 10 min
+      conduct('collecting', at(11)),   // implement 1 min
+      conduct('gating', at(12)),       // gate 2 min
+      conduct('code-review', at(14)),  // review 5 min
+      conduct('parked', at(19)),       // parked 60 min: in no stage
+      conduct('code-review', at(79)),  // review 2 min more
+      conduct('fixing', at(81)),       // fix 3 min
+      conduct('dispatching', at(84)),  // fix round: 1 min
+      conduct('running', at(85)),      // fix round: 15 min
+      conduct('collecting', at(100)),  // fix round: 1 min
+      conduct('gating', at(101)),      // gate 1 min more
+      conduct('accepting', at(102)),   // accept 1 min
+      conduct('opening-pr', at(103)),  // accept 2 min
+      conduct('watching-ci', at(105)), // ci 6 min
+      conduct('merging', at(111)),     // merge train 3 min
+      conduct('merged', at(114)),
     ];
     const result = runStageTimings(entries, RUN, at(500));
     expect(result.stageSeconds).toEqual({
-      implement: 600, gate: 180, review: 420, fix: 1200, ci: 540, mergeTrain: 180,
+      implement: 660, gate: 180, review: 420, fix: 1200, accept: 180, ci: 360, mergeTrain: 180,
     });
-    expect(result.mergedAtIso).toBe(at(113));
+    expect(result.mergedAtIso).toBe(at(114));
+  });
+
+  it('keeps a later fix round separate from the first implementation across a resume', () => {
+    const entries = [
+      conduct('running', at(0)),      // implement 5
+      conduct('gating', at(5)),       // gate 1
+      conduct('fixing', at(6)),       // fix 1
+      conduct('parked', at(7)),
+      conduct('fixing', at(17)),      // fix 1 (resume)
+      conduct('seat-failed', at(18)), // fix round 2
+      conduct('dispatching', at(20)), // fix round 2
+      conduct('gating', at(21)),
+    ];
+    const result = runStageTimings(entries, RUN, at(22));
+    expect(result.stageSeconds.implement).toBe(300);
+    expect(result.stageSeconds.fix).toBe(60 + 60 + 120 + 60);
   });
 
   it('counts the open visit of a live run up to now and reports stages never entered as null', () => {
     const entries = [conduct('running', at(0)), conduct('gating', at(4))];
     const result = runStageTimings(entries, RUN, at(10));
-    expect(result.stageSeconds).toEqual({ implement: 240, gate: 360, review: null, fix: null, ci: null, mergeTrain: null });
+    expect(result.stageSeconds).toEqual({ implement: 240, gate: 360, review: null, fix: null, accept: null, ci: null, mergeTrain: null });
     expect(result.mergedAtIso).toBeNull();
   });
 
@@ -73,7 +98,7 @@ describe('runStageTimings', () => {
 describe('aggregateStageTimings', () => {
   const run = (mergedAtIso: string | null, review: number | null, ci: number | null = null) => ({
     mergedAtIso,
-    stageSeconds: { implement: null, gate: null, review, fix: null, ci, mergeTrain: null },
+    stageSeconds: { implement: null, gate: null, review, fix: null, accept: null, ci, mergeTrain: null },
   });
 
   it('takes median and nearest-rank p90 over runs merged in the last 24 hours only', () => {
