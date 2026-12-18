@@ -307,9 +307,13 @@ describe("cancel-prepared route", () => {
     const attemptsBefore = readFileSync(join(tempDir, "attempts.json"));
     writeFileSync(join(tempDir, "lane-runs.json"), "{ not json");
     const filesBefore = readdirSync(tempDir).sort();
+    // The refusal is a deliberate 500 that the server framework logs as an
+    // unhandled error; capture that log so it is asserted, not printed.
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
 
     const response = await call("/v1/attempts/att-bad-runs-1/cancel-prepared");
     expect(response.status).toBe(500);
+    expect(logged).toHaveBeenCalled();
     expect(readFileSync(join(tempDir, "attempts.json"))).toEqual(attemptsBefore);
     expect(readdirSync(tempDir).sort()).toEqual(filesBefore);
   });
