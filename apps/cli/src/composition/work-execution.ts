@@ -620,6 +620,8 @@ export function composeExecution(input: ComposeExecutionInput) {
     }),
     journal: executionJournal,
     computeDigest: sha256HexDigest,
+    // GATEPHASE: two-phase conducted gate, off unless the operator host sets `FLEET_GATE_PHASES=1`.
+    gatePhases: process.env['FLEET_GATE_PHASES'] === '1',
     // GD2: the CLI evidence archive — failed gate output tails are archived
     // and the journal carries only their evidence references.
     evidenceArchive: evidence.evidenceArchive,
@@ -838,6 +840,9 @@ export function composeExecution(input: ComposeExecutionInput) {
       profileRead,
       lanePlanRepo: lanePlanRepository,
       heldWorkOrderRepo: heldWorkOrderRepository,
+      runRepo: laneRunRepo,
+      attemptRepo: attemptRepository,
+      executionJournal,
       computeDigest: sha256HexDigest,
       isProxy: types.isProxy,
     }),

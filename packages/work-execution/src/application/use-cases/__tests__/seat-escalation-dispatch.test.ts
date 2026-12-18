@@ -565,7 +565,7 @@ describe('AdvanceLaneRunUseCase: the round-2 escalation attempt (R7b2a)', () => 
     expect(harness.fixRequests[0]?.numberedFixes).toEqual(['[blocker] src/ex.ts:2 — receipt only']);
   });
 
-  it('parks fix-seats-exhausted, preparing nothing, when the recorded escalation seat is not the configured seat', async () => {
+  it('parks the resumable escalation-seat-unavailable, preparing nothing, when the recorded escalation seat is not the configured seat', async () => {
     const harness = await parkedAtRoundTwo();
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
     const stored = (await harness.runRepo.get(RUN_ID)) as LaneRunRecord;
@@ -576,7 +576,7 @@ describe('AdvanceLaneRunUseCase: the round-2 escalation attempt (R7b2a)', () => 
     );
     expect(rewritten.outcome).toBe('saved');
 
-    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'fix-seats-exhausted', qualifier: null });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'escalation-seat-unavailable', qualifier: null });
     expect(harness.fixRequests).toHaveLength(0);
     expect(harness.briefRequests).toHaveLength(0);
   });

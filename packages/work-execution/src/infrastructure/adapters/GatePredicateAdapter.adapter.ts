@@ -88,8 +88,8 @@ import type {
 } from '@fleet/evidence-and-acceptance';
 import { MAX_GATE_ARGV_ENTRIES, MAX_GATE_ARG_CHARACTERS, MAX_GATE_COMMANDS, gateCommandPredicateName, isShellTestRunnerArgv } from '../../domain/value-objects/AcceptanceSpec.vo.js';
 import type { GateCommand } from '../../domain/value-objects/AcceptanceSpec.vo.js';
+import { isCiOrderedGatePhaseCommandList } from '../../domain/gate-phases.js';
 import {
-  isCiOrderedGateCommandList,
   invokesPackageScript,
   isBaseScopedGateCommand,
   gateArgvEquals,
@@ -1309,7 +1309,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // H52: an ordered (sequential) command set starts its jobs one at a time, so "all started" is
     // rarely true mid-gate. In that mode a still-running journalled job blocks every later command, so
     // the poll alone decides pending; the predicates run once no job runs.
-    const sequentialSet = budget.capacity === 1 || isCiOrderedGateCommandList(request.spec.commands);
+    const sequentialSet = budget.capacity === 1 || isCiOrderedGatePhaseCommandList(request.spec.commands);
     let allStarted = false;
     if (early !== undefined && request.spec.commands.length > 0) {
       allStarted = true;
@@ -1762,7 +1762,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // test:e2e start, because those commands race on the shared generated
     // outputs (`dist/**`, `.next/**`, `.output/**`, `.nitro/**`) that CI runs
     // as ordered steps.
-    const sequential = budget.capacity === 1 || isCiOrderedGateCommandList(commands);
+    const sequential = budget.capacity === 1 || isCiOrderedGatePhaseCommandList(commands);
     const runOne = async (
       command: GateCommand,
       index: number,
