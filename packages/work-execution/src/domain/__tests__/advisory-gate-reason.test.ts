@@ -365,6 +365,111 @@ describe('evaluateAdvisoryGateReason', () => {
     });
   });
 
+  describe('input budget, token validation, and deterministic output', () => {
+    // A stack trace longer than the old 512-character string budget, still
+    // inside the current one.
+    const LONG_DETAIL = 'at run (/app/packages/work-execution/src/domain/advisory-gate-reason.ts:120:5)\n'.repeat(30);
+    const LONG_MATCHED = 'matched rule lane-diff-secret-pattern at line 12 of 30\n'.repeat(20);
+
+    it('accepts 512 failure items with long detail stack traces without false hostile-input', () => {
+      expect(LONG_DETAIL.length).toBeGreaterThan(512);
+      expect(LONG_MATCHED.length).toBeGreaterThan(512);
+      const failures = Array.from({ length: 512 }, () =>
+        failure('secret-pattern', { detail: LONG_DETAIL, matchedText: LONG_MATCHED }),
+      );
+      const outcomes = Array.from({ length: 512 }, (_, index) => ({
+        sha: `sha-${index.toString(16).padStart(4, '0')}`,
+        verdict: 'pass',
+      }));
+      const result = evaluate(input(failures, outcomes, 0));
+      expect(result).toMatchObject({
+        ok: true,
+        verdict: 'fail',
+        dominantReason: { code: 'secret-pattern', count: 512 },
+        flakyShas: [],
+      });
+      expect(result.ok && result.evidence).toContain('code:secret-pattern count:512');
+    });
+
+    it('rejects empty or control-character failure codes and sha tokens', () => {
+      const badCodes = [
+        '',
+        '   ',
+        'code\nwith-newline',
+        'code\rwith-carriage-return',
+        'code\u0000with-null',
+        'code\u000bwith-vertical-tab',
+        'code\u007fwith-delete',
+        'code with a space',
+        'c\u00f6de-with-non-ascii',
+        `c${'x'.repeat(200)}`,
+      ];
+      for (const code of badCodes) {
+        expect(evaluate(input([failure(code)]))).toEqual({ ok: false, reason: 'invalid-input' });
+      }
+      const badShas = [
+        '',
+        '   ',
+        'sha\nwith-newline',
+        'sha\rwith-carriage-return',
+        'sha\u0000with-null',
+        'sha\u007fwith-delete',
+        'sha with a space',
+        `s${'x'.repeat(200)}`,
+      ];
+      for (const sha of badShas) {
+        expect(evaluate(input([], [{ sha, verdict: 'pass' }]))).toEqual({ ok: false, reason: 'invalid-input' });
+      }
+      // A valid token is still accepted, and no evidence line can be split.
+      const accepted = evaluate(input([failure('outside-owned-paths'), failure('outside-owned-paths')]));
+      expect(accepted).toMatchObject({ ok: true });
+      expect(accepted.ok && accepted.evidence.every((line) => !line.includes('\n') && !line.includes('\r'))).toBe(true);
+    });
+
+    it('produces identical dominantReason and sorted flakyShas across input permutations', () => {
+      const failures = repeatedFailures([['zeta-code', 2], ['alpha-code', 2]]);
+      const outcomes = shaOutcomes([
+        ['sha-b', 'pass', 3],
+        ['sha-b', 'fail', 3],
+        ['sha-a', 'pass', 3],
+        ['sha-a', 'fail', 3],
+      ]);
+      const first = evaluate(input(failures, outcomes, 0));
+      const second = evaluate(input([...failures].reverse(), [...outcomes].reverse(), 0));
+      // The equal-count tie breaks on the lexicographically smaller code.
+      expect(first).toMatchObject({ ok: true, verdict: 'fail', dominantReason: { code: 'alpha-code', count: 2 } });
+      expect(first.ok && first.flakyShas.map((flaky) => flaky.sha)).toEqual(['sha-a', 'sha-b']);
+      expect(second).toEqual(first);
+      expect(JSON.stringify(second)).toBe(JSON.stringify(first));
+    });
+
+    it('rejects trap-counting Proxy without invoking any handler trap', () => {
+      let traps = 0;
+      const counted = (): never => {
+        traps += 1;
+        throw new Error('trap invoked');
+      };
+      const handler: ProxyHandler<Record<string, unknown>> = {
+        get: counted,
+        set: counted,
+        has: counted,
+        deleteProperty: counted,
+        ownKeys: counted,
+        defineProperty: counted,
+        getOwnPropertyDescriptor: counted,
+        getPrototypeOf: counted,
+        setPrototypeOf: counted,
+        preventExtensions: counted,
+        isExtensible: counted,
+        apply: counted,
+        construct: counted,
+      };
+      const proxied = new Proxy(input([], [], 0) as Record<string, unknown>, handler);
+      expect(evaluate(proxied)).toEqual({ ok: false, reason: 'hostile-input' });
+      expect(traps).toBe(0);
+    });
+  });
+
   describe('guards against vacuous tests', () => {
     it('is not an identity function: it distinguishes failing inputs from the input itself', () => {
       const value = input(repeatedFailures([['secret-pattern', 4]]));
