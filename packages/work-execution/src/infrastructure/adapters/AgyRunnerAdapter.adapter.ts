@@ -505,7 +505,7 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     }
   }
 
-  /** The guarded start: pre-check, the run, then a post-check only for a started run. */
+  /** The guarded start: pre-check, the run, then a post-check on every exit path. */
   private async runGuarded(
     request: StartRunnerSessionRequest,
     model: string,
@@ -532,17 +532,42 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     if (pre.outcome !== 'clean') {
       return { outcome: 'runner-unavailable', reason: 'agy guard: unavailable' };
     }
-    const started = await this.runAgy(request, model);
-    if (started.outcome !== 'started') {
-      return started;
+    let result: StartRunnerSessionResult;
+    try {
+      result = await this.runAgy(request, model);
+    } catch (error) {
+      // The run may have touched the pinned files before it threw: verify, then fail closed.
+      await this.postRunCheck(guard, settleSeconds);
+      throw error;
     }
-    await (this.options.sleep ?? defaultSleep)(settleSeconds * 1000);
-    const post = await guard.check();
-    if (post.outcome !== 'clean') {
+    // The post-check runs on every exit path (started, blocked, refused, no exit status), not
+    // only for a started run: a run that never reported an exit code can still have changed pins.
+    const post = await this.postRunCheck(guard, settleSeconds);
+    if (post === 'clean') {
+      return result;
+    }
+    // A live lane (busy) is not a pin change; a result that already refuses stays as it is.
+    if (post === 'busy' && result.outcome !== 'started') {
+      return result;
+    }
+    if (result.outcome === 'started') {
       this.worktreeByAttemptId.delete(request.attemptId);
-      return { outcome: 'refused', reason: 'agy guard: pinned hashes differ after the run' };
     }
-    return started;
+    return { outcome: 'refused', reason: 'agy guard: pinned hashes differ after the run' };
+  }
+
+  /** Settles, then re-checks the guard; an unreadable or throwing guard is `unavailable`. */
+  private async postRunCheck(
+    guard: AgyGuardPort,
+    settleSeconds: number,
+  ): Promise<'clean' | 'busy' | 'unavailable'> {
+    try {
+      await (this.options.sleep ?? defaultSleep)(settleSeconds * 1000);
+      const post = await guard.check();
+      return post.outcome === 'clean' ? 'clean' : post.outcome === 'busy' ? 'busy' : 'unavailable';
+    } catch {
+      return 'unavailable';
+    }
   }
 
   private async runAgy(

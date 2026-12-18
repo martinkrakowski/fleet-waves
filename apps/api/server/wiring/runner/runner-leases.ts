@@ -377,11 +377,25 @@ export class LeaseStore {
     return this.revoke(jobId);
   }
 
-  /** Queue a cancel frame for the next pull of the lease's runner; the lease stays live so outcome frames land. */
+  /**
+   * Cancel a job: drop every still-queued lease of it (a later epoch must not be granted after the
+   * cancel) and queue a cancel frame for the live lease, which stays live so outcome frames land.
+   * True when anything was cancelled; false only when the job is neither queued nor live, or the
+   * live lease's frame queue is full and nothing was queued.
+   */
   cancel(jobId: string, reason: CancelReason, scripted: { leaseId?: string; epoch?: number } = {}): boolean {
+    const before = this.queue.length;
+    this.queue = this.queue.filter((entry) => {
+      if (entry.spec.jobId !== jobId) {
+        return true;
+      }
+      this.queuedBytes -= entry.bytes;
+      return false;
+    });
+    const dequeued = this.queue.length !== before;
     const lease = this.live.get(jobId);
     if (lease === undefined || lease.pending.length >= MAX_FRAMES_PER_PULL) {
-      return false;
+      return dequeued;
     }
     lease.pending.push({ type: "cancel", reason, ...scripted });
     return true;

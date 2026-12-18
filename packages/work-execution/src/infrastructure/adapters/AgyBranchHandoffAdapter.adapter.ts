@@ -51,12 +51,51 @@ const DECIMAL_PATTERN = /^[0-9]+$/;
 const RAW_ENTRY_PATTERN = /^:([0-7]{6}) ([0-7]{6}) [0-9a-f]{40,64} [0-9a-f]{40,64} [A-Z]$/;
 const BRANCH_NAME_PATTERN = /^[A-Za-z0-9._/-]{1,200}$/;
 
-/** The decoder is a constant: paths reach it as argv, never inside the script. */
-const PYTHON_DECODE_SCRIPT =
-  "import base64, pathlib, sys; pathlib.Path(sys.argv[2]).write_bytes(base64.b64decode(pathlib.Path(sys.argv[1]).read_bytes(), validate=True))";
+/**
+ * Every file the handoff writes is opened by these constant scripts, never by `dd` or a path-based
+ * call. Each walks the path one component at a time with `O_NOFOLLOW` (directories) and opens the
+ * last component with `O_NOFOLLOW`, so a symlink put in place after the earlier path check cannot
+ * redirect the open: there is no gap between resolving and using. Paths reach them as argv.
+ */
+const PYTHON_NOFOLLOW_PRELUDE = [
+  "import os, sys",
+  "def opn(path, flags):",
+  "    parts = [s for s in path.split('/') if s]",
+  "    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)",
+  "    try:",
+  "        for s in parts[:-1]:",
+  "            nxt = os.open(s, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)",
+  "            os.close(fd)",
+  "            fd = nxt",
+  "        return os.open(parts[-1], flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)",
+  "    finally:",
+  "        os.close(fd)",
+].join("\n");
 
-/** Creates the file only when it does not exist (`open(..., "x")`); the path reaches it as argv. */
-const PYTHON_CREATE_EXCLUSIVE_SCRIPT = "import sys; open(sys.argv[1], 'x').close()";
+/** The decoder reads and writes through descriptors opened without following links. */
+export const PYTHON_DECODE_SCRIPT = [
+  PYTHON_NOFOLLOW_PRELUDE,
+  "import base64",
+  "with os.fdopen(opn(sys.argv[1], os.O_RDONLY), 'rb') as src: raw = src.read()",
+  "with os.fdopen(opn(sys.argv[2], os.O_WRONLY | os.O_TRUNC), 'wb') as dst: dst.write(base64.b64decode(raw, validate=True))",
+].join("\n");
+
+/** Creates the file only when it does not exist (`O_EXCL`), without following links. */
+export const PYTHON_CREATE_EXCLUSIVE_SCRIPT = [
+  PYTHON_NOFOLLOW_PRELUDE,
+  "os.close(opn(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL))",
+].join("\n");
+
+/** Writes stdin to an existing file: `first` truncates, `append` appends; synced before it exits. */
+export const PYTHON_WRITE_CHUNK_SCRIPT = [
+  PYTHON_NOFOLLOW_PRELUDE,
+  "fd = opn(sys.argv[1], os.O_WRONLY | (os.O_APPEND if sys.argv[2] == 'append' else os.O_TRUNC))",
+  "view = memoryview(sys.stdin.buffer.read())",
+  "while view:",
+  "    view = view[os.write(fd, view):]",
+  "os.fsync(fd)",
+  "os.close(fd)",
+].join("\n");
 
 const REGULAR_FILE_MODES: ReadonlySet<string> = new Set(["100644", "100755"]);
 const ABSENT_MODE = "000000";
@@ -586,10 +625,7 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     await this.createExclusive(host, b64Path, state);
     await this.createExclusive(host, bundlePath, state);
     for (let offset = 0; offset < base64.length; offset += BASE64_CHUNK_CHARS) {
-      const argv =
-        offset === 0
-          ? ["dd", `of=${b64Path}`, "status=none", "conv=fsync"]
-          : ["dd", `of=${b64Path}`, "status=none", "oflag=append", "conv=notrunc,fsync"];
+      const argv = ["python3", "-c", PYTHON_WRITE_CHUNK_SCRIPT, b64Path, offset === 0 ? "first" : "append"];
       const written = await this.exec(host, argv, SMALL_MAX_BUFFER_BYTES, base64.slice(offset, offset + BASE64_CHUNK_CHARS));
       if (written.exitCode !== 0) return unknown("transport");
     }

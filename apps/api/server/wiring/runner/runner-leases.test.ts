@@ -37,6 +37,26 @@ const grantOf = (frames: ReturnType<LeaseStore["take"]>) => {
   return grant;
 };
 
+describe("LeaseStore cancel", () => {
+  it("drops a queued job so it is never granted, and says so", () => {
+    const store = make();
+    store.enqueue(A, spec({ jobId: "job-q" }));
+    expect(store.cancel("job-q", "operator")).toBe(true);
+    expect(store.take(A)).toBeNull();
+    expect(store.cancel("job-q", "operator")).toBe(false);
+  });
+  it("cancelling a live epoch also drops a queued later epoch of the same job", () => {
+    const store = make();
+    store.enqueue(A, spec({ epoch: 1 }));
+    store.take(A);
+    store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 }));
+    expect(store.cancel("job-1", "operator")).toBe(true);
+    const frames = store.take(A)!;
+    expect(frames.map((f) => f.type)).toEqual(["cancel"]);
+    expect(store.take(A)).toBeNull();
+  });
+});
+
 describe("LeaseStore queue", () => {
   it("hands a lease only to its runner, FIFO, and mints the token at take", () => {
     const store = make();

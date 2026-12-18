@@ -275,14 +275,44 @@ describe('AgyRunnerAdapter with a guard', () => {
     }
   });
 
-  it('an agy-run that does not start skips the post-check', async () => {
+  it('an agy-run that does not start still gets the post-check', async () => {
     const agy = new FakeExecutor([exit(75)]);
-    const guard = new ScriptedGuard([{ outcome: 'clean' }]);
+    const guard = new ScriptedGuard([{ outcome: 'clean' }, { outcome: 'clean' }]);
     const adapter = new AgyRunnerAdapter({ executor: agy, guard });
     const result = await adapter.startSession(START_REQUEST);
     expect(result.outcome).toBe('blocked');
-    expect(guard.checks).toBe(1);
+    expect(guard.checks).toBe(2);
   });
+
+  it('a run with no exit status is checked afterwards and fails closed when the pins differ', async () => {
+    for (const post of [
+      changed,
+      { outcome: 'unavailable', reason: 'unavailable' } as const,
+    ]) {
+      const agy = new FakeExecutor([exit(null)]);
+      const guard = new ScriptedGuard([{ outcome: 'clean' }, post]);
+      const adapter = new AgyRunnerAdapter({ executor: agy, guard });
+      expect(await adapter.startSession(START_REQUEST)).toEqual({
+        outcome: 'refused',
+        reason: 'agy guard: pinned hashes differ after the run',
+      });
+      expect(guard.checks).toBe(2);
+    }
+    const agy = new FakeExecutor([exit(null)]);
+    const guard = new ScriptedGuard([{ outcome: 'clean' }, { outcome: 'clean' }]);
+    const result = await new AgyRunnerAdapter({ executor: agy, guard }).startSession(START_REQUEST);
+    expect(result.outcome).toBe('blocked');
+    expect(guard.checks).toBe(2);
+  });
+
+  it('a run that throws is checked afterwards and the error still propagates', async () => {
+    const agy = new FakeExecutor([{ kind: 'throw', message: 'boom' }]);
+    const guard = new ScriptedGuard([{ outcome: 'clean' }, { outcome: 'clean' }]);
+    const adapter = new AgyRunnerAdapter({ executor: agy, guard });
+    await adapter.startSession(START_REQUEST).catch(() => undefined);
+    expect(guard.checks).toBe(2);
+  });
+
 
   it('a second start while the first is in flight is refused without running anything', async () => {
     let release: (() => void) | undefined;
@@ -302,7 +332,7 @@ describe('AgyRunnerAdapter with a guard', () => {
     expect((await first).outcome).toBe('started');
   });
 
-  it('the in-flight flag is cleared when start throws', async () => {
+  it('the in-flight flag is cleared when the settle step fails, which refuses', async () => {
     const agy = new FakeExecutor([exit(0, SUCCESS_JSON), exit(0, SUCCESS_JSON)]);
     const guard = new ScriptedGuard([]);
     let calls = 0;
@@ -314,7 +344,7 @@ describe('AgyRunnerAdapter with a guard', () => {
         return calls === 1 ? Promise.reject(new Error('settle-failed')) : Promise.resolve();
       },
     });
-    await expect(adapter.startSession(START_REQUEST)).rejects.toThrow('settle-failed');
+    expect((await adapter.startSession(START_REQUEST)).outcome).toBe('refused');
     expect((await adapter.startSession(START_REQUEST)).outcome).toBe('started');
   });
 
