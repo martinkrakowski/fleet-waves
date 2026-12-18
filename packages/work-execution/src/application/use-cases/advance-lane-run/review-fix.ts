@@ -1520,6 +1520,11 @@ function fixingSourceOfEntry(
   if (parsed.step === 'pre-merge' && entry.reasonCode !== null) {
     return { kind: 'source', source: { key: entry.key, acceptHead12: null, source: 'gate', reasonCode: entry.reasonCode } };
   }
+  if (parsed.step === 'accept' && entry.reasonCode === 'acceptance-rejected' && entry.detail === 'slow-gate') {
+    // GATEPHASE: the slow half of the gate failed after the reviews passed. The failing commands are
+    // journalled with the gate's predicates, so this is a gate source and the fix round names them.
+    return { kind: 'source', source: { key: entry.key, acceptHead12: null, source: 'gate', reasonCode: entry.reasonCode } };
+  }
   if (
     parsed.step === 'accept' &&
     entry.reasonCode === 'acceptance-rejected' &&

@@ -1036,7 +1036,7 @@ async function gateFlow(options: {
   const results = options.results ?? failedGate();
   Object.assign(harness.deps, {
     evaluateAttemptGate: {
-      evaluateAttemptGate: async () => ({ verdict: 'failed', results }) as never,
+      evaluateAttemptGate: async (request: { phase?: string }) => (request.phase === 'slow' ? { verdict: 'passed', results: [], commandIndexes: [] } : { verdict: 'failed', results }) as never,
     },
     ...(options.ownedPaths === 'absent'
       ? {}

@@ -605,7 +605,7 @@ export interface LaneRunFacts {
    * brief-check or code-review receipt carrying findings at the head; absent reads
    * as `other`.
    */
-  readonly acceptanceRejection?: 'review-findings' | 'second-review-required' | 'other';
+  readonly acceptanceRejection?: 'review-findings' | 'second-review-required' | 'slow-gate' | 'other';
   /** CB21: the accept retry ordinal for re-assessing a head that needs a second review (see AcceptanceFacts); absent reads as none. */
   readonly secondReviewReassess?: number | null;
   /** CB21: in `accepting`, the next eligible reviewer seat for a second code review at this head (an unused seat of another model family); absent or not ok reads as none. */
@@ -1566,6 +1566,11 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
           if (outcome.kind === 'enter') {
             return enter(outcome.to);
           }
+        }
+        // GATEPHASE: the slow half of a two-phase gate failed after the reviews passed. It is a gate failure
+        // at this head, so it takes the gate's own failure path: a fix round, or the park the gate would take.
+        if (facts.acceptanceRejection === 'slow-gate') {
+          return afterFailure(record.round, 'gate');
         }
         // CB21: a clean large diff needs a second review on another reviewer
         // seat. A review landed (or the run was resumed) since the rejection:

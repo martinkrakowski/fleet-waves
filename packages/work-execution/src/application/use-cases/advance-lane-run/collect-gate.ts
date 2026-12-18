@@ -441,13 +441,14 @@ function manifestAcceptanceChecks(manifest: Record<string, unknown> | null): rea
  * `ambiguous` / `gate-unknown`, never a throw: acceptance is never attempted
  * without the gate's evidence.
  */
-async function recordGateReceipts(
+export async function recordGateReceipts(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
   latest: AttemptRecord,
   key: string,
   request: AdvanceLaneRunRequest,
   results: readonly GatePredicateResult[],
+  commandIndexes?: readonly number[],
 ): Promise<string | null> {
   const gateReceipts = ctx.deps.gateReceipts;
   if (gateReceipts === undefined) {
@@ -456,7 +457,7 @@ async function recordGateReceipts(
   // Every read and write below is guarded: a throw is a fixed detail code (gate-unknown),
   // never an exception out of the gate step.
   try {
-    return await recordGateReceiptsGuarded(ctx, record, latest, key, request, results, gateReceipts);
+    return await recordGateReceiptsGuarded(ctx, record, latest, key, request, results, gateReceipts, commandIndexes);
   } catch {
     return 'receipt-store-error';
   }
@@ -470,6 +471,7 @@ async function recordGateReceiptsGuarded(
   request: AdvanceLaneRunRequest,
   results: readonly GatePredicateResult[],
   gateReceipts: NonNullable<AdvanceStepContext['deps']['gateReceipts']>,
+  commandIndexes?: readonly number[],
 ): Promise<string | null> {
   // The manifest read verifies the digest itself (SEC-5b): the gate receipts
   // never depend on a check made in another step. An absent manifest (nothing
@@ -517,7 +519,14 @@ async function recordGateReceiptsGuarded(
   const commandResults = results.filter((result) => result.kind === 'command');
   // One result per check, and distinct names: a repeated name would let one
   // recorded receipt stand for two checks in the assessment.
-  if (commandResults.length !== checks.length || new Set(checks).size !== checks.length) {
+  // A phase of a two-phase gate covers only its own commands: the receipts of those checks are recorded here,
+  // while the assessment below still requires every check.
+  const covered = commandIndexes ?? checks.map((_, index) => index);
+  if (
+    commandResults.length !== covered.length ||
+    new Set(checks).size !== checks.length ||
+    covered.some((index) => !Number.isInteger(index) || index < 0 || index >= checks.length)
+  ) {
     return 'receipt-checks-mismatch';
   }
   const opened = await reviewAssessment.openReviewAssessment({
@@ -545,22 +554,22 @@ async function recordGateReceiptsGuarded(
       evidenceRef: hasDiffCheckSkip
         ? 'run-journal:' + key + '#skipped-diff-check:' + diffRefusal.code
         : 'run-journal:' + key,
-      receipts: checks.map((check, index) => ({
-        procedureName: check,
-        result: commandResults[index]!.verdict,
-        exitCode: commandResults[index]!.exitCode,
-        ...(commandResults[index]!.coverage !== undefined
-          ? { coverage: commandResults[index]!.coverage }
+      receipts: covered.map((checkIndex, position) => ({
+        procedureName: checks[checkIndex]!,
+        result: commandResults[position]!.verdict,
+        exitCode: commandResults[position]!.exitCode,
+        ...(commandResults[position]!.coverage !== undefined
+          ? { coverage: commandResults[position]!.coverage }
           : {}),
-        ...(diffRefusal !== null && commandResults[index]!.detail === 'skipped (diff-check)'
+        ...(diffRefusal !== null && commandResults[position]!.detail === 'skipped (diff-check)'
           ? { failingFile: screenFailingFile(diffRefusal.findings[0]!.path) }
-          : commandResults[index]!.failingFile !== undefined
-            ? { failingFile: commandResults[index]!.failingFile }
+          : commandResults[position]!.failingFile !== undefined
+            ? { failingFile: commandResults[position]!.failingFile }
             : {}),
       })),
     });
   // A recorded answer counts only when every check got its receipt.
-  return outcome.outcome === 'recorded' && outcome.count === checks.length ? null : 'receipt-unrecorded';
+  return outcome.outcome === 'recorded' && outcome.count === covered.length ? null : 'receipt-unrecorded';
 }
 
 /**
@@ -671,6 +680,8 @@ export async function runGateBody(ctx: AdvanceStepContext,
     attemptId: latest.id,
     candidateHeadSha: latest.artifacts.headCommit,
     ...(gateRun === undefined ? {} : { gateRun }),
+    // GATEPHASE: the gate before review is the fast phase; the slow phase runs in the accept step.
+    phase: 'fast',
     // ASYNC-GATE: the gate's commands run as detached host jobs, so this call
     // answers `pending` instead of holding the pass while they run.
     allowPending: true,
@@ -726,7 +737,7 @@ export async function runGateBody(ctx: AdvanceStepContext,
     }
     // KF-13a: record one verification receipt per acceptance check before the
     // run-result is appended; any failure fails closed to `gate-unknown`.
-    const recorded = await recordGateReceipts(ctx, record, latest, key, request, verdict.results ?? []);
+    const recorded = await recordGateReceipts(ctx, record, latest, key, request, verdict.results ?? [], verdict.commandIndexes);
     if (recorded !== null) {
       const resultRefusal = await appendRunResult(ctx, request, key, 'ambiguous', 'gate-unknown', recorded);
       if (resultRefusal !== null) {
