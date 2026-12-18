@@ -71,11 +71,11 @@ describe('parkLabelOf', () => {
 });
 
 describe('citationClearedAtLatestReviewHead', () => {
-  it('is true when the citation re-review passed or failed on other grounds', () => {
+  it('is true when the citation re-review passed, false when it failed on valid blockers', () => {
     const passed = [...review(reviewKey(HEAD), 'review-unknown', 'citation-invalid'), ...review(reviewKey(HEAD, 1), 'review-passed', null)];
     expect(citationClearedAtLatestReviewHead(passed, RUN)).toBe(true);
     const failed = [...review(reviewKey(HEAD), 'review-unknown', 'citation-invalid'), ...review(reviewKey(HEAD, 1), 'review-failed', null)];
-    expect(citationClearedAtLatestReviewHead(failed, RUN)).toBe(true);
+    expect(citationClearedAtLatestReviewHead(failed, RUN)).toBe(false);
   });
 
   it('is false when the invalid citation repeated, when no re-review ran, or on a later head', () => {

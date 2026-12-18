@@ -4800,7 +4800,7 @@ describe('CRI C8: parks record a label the code knows', () => {
     expect(await labelOf(harness)).toBe('stale-base');
   });
 
-  it('a round-2 blocker whose citation re-review cleared the fabricated finding is labelled false-positive', async () => {
+  it('a round-2 blocker whose citation re-review failed on a valid finding is not labelled false-positive', async () => {
     const harness = await roundTwoReviewHarness();
     Object.assign(harness.deps, {
       artifactPort: { ...harness.deps.artifactPort, readFileLineCount: async () => 40 },
@@ -4817,7 +4817,7 @@ describe('CRI C8: parks record a label the code knows', () => {
     expect(await advance(harness)).toMatchObject({ reasonCode: 'review-unknown', detail: 'citation-invalid' });
     expect(await advance(harness)).toMatchObject({ reasonCode: 'review-failed' });
     expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'blocker-after-round-2' });
-    expect(await labelOf(harness)).toBe('false-positive');
+    expect(await labelOf(harness)).toBe('unlabelled');
   });
 
   it('a round-2 blocker with a real finding and no citation re-review stays unlabelled', async () => {
