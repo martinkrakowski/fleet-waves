@@ -18,7 +18,7 @@ import { preserveParkedWorktree } from './park-preserve.js';
 import { classifyPark } from '../../../domain/park-class.js';
 import { decideConductorReviewOutcome, } from '../../../domain/lane-run-decider.js';
 import { buildLaneRunStepKey, laneRunParkLabelKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
-import { autoParkLabel, citationClearedAtLatestReviewHead, parkLabelOf, seatParkCountOf } from '../../../domain/park-label.js';
+import { autoParkLabel, citationClearedAtLatestReviewHead, escalationRefusalOf, parkLabelOf, seatParkCountOf } from '../../../domain/park-label.js';
 import { CI_UNREADABLE_COUNT_CAP, ciUnreadableCountOf, resolveLaneRunProvenance } from '../../../domain/lane-run-records.js';
 import { readBoundedDenseArray } from '../../../domain/plain-record-reads.js';
 import { canEnterLaneRunState, checkParkEscalation, workOrderReleaseFor } from '../../../domain/lane-run-transitions.js';
@@ -474,6 +474,51 @@ export async function recordAutoParkLabel(
   }
 }
 
+/**
+ * Journal why a seat escalation was refused (once per park and reason) so `conductor status` can show it
+ * instead of a silent park. The park itself is unchanged. Best effort: a refused or throwing write never
+ * fails the pass.
+ */
+export async function recordEscalationRefusal(
+  ctx: AdvanceStepContext,
+  request: AdvanceLaneRunRequest,
+  reason: string,
+): Promise<void> {
+  try {
+    const entries = await ctx.deps.runJournal.listForRun(request.runId);
+    if (escalationRefusalOf(entries, request.runId) === reason) {
+      return;
+    }
+    const built = laneRunParkLabelKey(request.runId, ctx.deps.newUlid());
+    if (!built.ok) {
+      return;
+    }
+    if ((await appendRunIntent(ctx, request, built.key, null)) === null) {
+      await appendRunResult(ctx, request, built.key, 'completed', 'escalation-refused', reason);
+    }
+  } catch {
+    // The record is advisory: the park stands without it.
+  }
+}
+
+/** Why an already-escalated run has no escalation seat: unconfigured, free-barred, unknown (the bar is unreadable), else not in the plan's fix seats. */
+async function escalationUnavailableCauseOf(ctx: AdvanceStepContext, record: LaneRunRecord): Promise<string> {
+  const configured = typeof ctx.deps.escalationSeat === 'string' ? ctx.deps.escalationSeat.trim() : '';
+  if (configured === '') {
+    return 'escalation-seat-unconfigured';
+  }
+  try {
+    const barred = ctx.deps.freeSeatBar === undefined ? [] : await ctx.deps.freeSeatBar(record.workOrderId);
+    if (barred.includes(configured)) {
+      return 'escalation-seat-free-barred';
+    }
+  } catch {
+    // An unreadable bar cannot name the cause.
+    return 'escalation-seat-unknown';
+  }
+  return 'escalation-seat-not-in-plan';
+}
+
 export async function performPark(ctx: AdvanceStepContext,
   record: LaneRunRecord,
   reason: LaneRunParkReason,
@@ -532,6 +577,9 @@ export async function performPark(ctx: AdvanceStepContext,
     return refusedResult(appended);
   }
   await recordAutoParkLabel(ctx, request, reason);
+  if (reason === 'escalation-seat-unavailable') {
+    await recordEscalationRefusal(ctx, request, await escalationUnavailableCauseOf(ctx, record));
+  }
   // F198: preserve and NAME the worktree this run leaves behind, so work no
   // commit carries is discoverable instead of orphaned. Never resets, never
   // throws, and never fails the park.
@@ -851,8 +899,12 @@ export async function tryEscalatePark(
       return STAY_PARKED;
     }
   }
-  if (seatEscalation && !seatEscalationPrecheck(gathered, escalationSeat).ok) {
-    return STAY_PARKED;
+  if (seatEscalation) {
+    const precheck = seatEscalationPrecheck(gathered, escalationSeat);
+    if (!precheck.ok) {
+      await recordEscalationRefusal(ctx, request, precheck.reason);
+      return STAY_PARKED;
+    }
   }
   const dirtyWorktree = seatEscalation ? undefined : await dirtyWorktreeFactOf(ctx, gathered.latestAttempt);
   // The escalation history is a fresh journal read. The value is untrusted:
@@ -886,6 +938,9 @@ export async function tryEscalatePark(
     return STAY_PARKED;
   }
   if (!check.ok) {
+    if (seatEscalation && check.reason === 'escalation-seat-equals-reviewer') {
+      await recordEscalationRefusal(ctx, request, check.reason);
+    }
     return STAY_PARKED;
   }
   const built = buildLaneRunStepKey({
