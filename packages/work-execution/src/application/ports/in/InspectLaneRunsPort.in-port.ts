@@ -13,6 +13,7 @@ import type { RunStopMode } from '../../../domain/lane-run-transitions.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import type { BaseBranchValue } from '../../../domain/base-branch.js';
 import type { SEAT_ESCALATION_MODE } from '../../../domain/park-escalation.js';
+import type { StageSeconds, StageTimingAggregate } from '../../../domain/stage-timings.js';
 
 /**
  * The grace, in minutes, before a held reservation is reported as a crashed
@@ -111,6 +112,8 @@ export interface LaneRunStatusView {
   } | null;
   /** The run's seat escalation; null when none is recorded or the recorded one is unreadable. */
   readonly escalation: LaneRunSeatEscalationView | null;
+  /** Whole seconds the run spent in each stage (journal conduct entries; parked time excluded); null for a stage never entered. */
+  readonly stageSeconds: StageSeconds;
   /** Absent unless the run is gating and the gate has recorded a running-command progress entry. */
   readonly gating?: LaneRunGatingView;
 }
@@ -141,6 +144,8 @@ export type InspectLaneRunsResult =
       readonly runs: readonly LaneRunStatusView[];
       /** Held reservations left by crashed starts; an empty array when there are none. */
       readonly crashedStarts: readonly CrashedStartView[];
+      /** Median and p90 seconds per stage over the runs merged in the last 24 hours (a whole-run listing only; the newest runs, bounded). */
+      readonly stageTimings?: StageTimingAggregate;
       /**
        * Present only when a crashed-start read failed: the reservations store
        * or an attempt read threw, so the array may be missing crashed starts
