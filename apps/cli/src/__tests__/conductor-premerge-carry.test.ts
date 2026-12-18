@@ -211,7 +211,7 @@ describe('readPremergeCarryFlags', () => {
   });
 });
 
-describe('premergeCarryCommand against throwaway git repositories', () => {
+describe('premergeCarryCommand against throwaway git repositories', { timeout: 60_000 }, () => {
   it('carries a pure single merge with exact keys', async () => {
     const { runtime } = makeRuntime({ headSha: fixture.heads.n1 as string });
     const run = await runCarry(runtime, gitArgs(fixture.heads.reviewed as string));

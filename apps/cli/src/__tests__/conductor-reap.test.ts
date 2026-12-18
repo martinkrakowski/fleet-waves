@@ -483,7 +483,7 @@ describe('conductor reap --force-unsealed (C2\')', () => {
   });
 });
 
-describe('conductor reap --worktrees against real git (C2\')', () => {
+describe('conductor reap --worktrees against real git (C2\')', { timeout: 60_000 }, () => {
   const tempRoots: string[] = [];
   const tempStateDirs2: string[] = [];
 
