@@ -37,7 +37,7 @@ const QUERY_LIMITS = { maxDepth: 2, maxKeys: 8, maxArrayLength: 0, maxNodes: 8, 
 const OPTION_LIMITS = { maxDepth: 2, maxKeys: 8, maxArrayLength: 0, maxNodes: 8, maxStringLength: 4096 } as const;
 
 // eslint-disable-next-line no-control-regex -- the point is matching C0/C1 controls and zero-width format characters
-const CONTROL_OR_ZERO_WIDTH = /[\u0000-\u001F\u007F-\u009F\u00AD\u200B-\u200D\u2060\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+const CONTROL_OR_ZERO_WIDTH = /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u200B-\u200D\u200E\u200F\u202A-\u202E\u2060\u2061-\u2064\u2066-\u2069\uFEFF]/g;
 const CLIENT_CONTENT_PATTERNS: readonly RegExp[] = [
   /\b(?:proxy-)?authorization[ \t]*:/i,
   /\b(?:set-)?cookie[ \t]*:/i,
@@ -125,9 +125,11 @@ function positiveInteger(value: unknown, ceiling: number): number | null {
 }
 
 /**
- * Replaces C0/C1 controls and zero-width and bidi format characters (U+00AD, U+200B..U+200D, U+2060, U+202A..U+202E, U+2066..U+2069, U+FEFF). With a
- * non-empty replacement the result is also whitespace-collapsed and trimmed; that exact string is
- * what `shapeItem` emits and what screening checks.
+ * Replaces C0/C1 controls, zero-width and bidi format characters, directional marks, the Arabic
+ * letter mark, and invisible math operators (U+00AD, U+061C, U+200B..U+200D, U+200E..U+200F,
+ * U+202A..U+202E, U+2060, U+2061..U+2064, U+2066..U+2069, U+FEFF). With a non-empty replacement
+ * the result is also whitespace-collapsed and trimmed; that exact string is what `shapeItem` emits
+ * and what screening checks.
  */
 function stripControl(text: string, replacement: string): string {
   const replaced = text.replace(CONTROL_OR_ZERO_WIDTH, replacement);
