@@ -35,6 +35,7 @@ import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneR
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
+import { ResumeLaneRunUseCase } from '../ResumeLaneRunUseCase.use-case.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
 import { PrepareFixAttemptUseCase } from '../PrepareFixAttemptUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
@@ -579,6 +580,47 @@ describe('AdvanceLaneRunUseCase: the round-2 escalation attempt (R7b2a)', () => 
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'escalation-seat-unavailable', qualifier: null });
     expect(harness.fixRequests).toHaveLength(0);
     expect(harness.briefRequests).toHaveLength(0);
+  });
+
+  it('keeps the escalation context across an escalation-seat-unavailable park: a resume prepares on the park findings with no receipt findings, and the owner is asked once', async () => {
+    const harness = await parkedAtRoundTwo();
+    const asked: string[] = [];
+    const attention: string[] = [];
+    Object.assign(harness.deps, {
+      parkNotice: {
+        recordParkAttention: async (request: { reason: string; key: string }) => { attention.push(`${request.reason}|${request.key}`); return { outcome: 'recorded', item: {}, revision: 1 }; },
+        askParkQuestion: async (request: { reason: string; key: string }) => { asked.push(`${request.reason}|${request.key}`); return { outcome: 'recorded', question: { questionId: 'q-park' } }; },
+        findParkQuestion: async () => ({ outcome: 'not-found' }),
+      },
+    });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    harness.setReceiptFindings([]);
+
+    // The escalation seat becomes unconfigured: the run parks, resumable.
+    Object.assign(harness.deps, { escalationSeat: undefined });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'escalation-seat-unavailable', qualifier: null });
+    const parked = await harness.runRepo.get(RUN_ID);
+    expect(parked?.seatEscalation).toMatchObject({ seat: ESCALATION_SEAT, findings: [PARK_FINDING] });
+    // The adapter dedupes on the key, so the owner sees one question per distinct key.
+    const escalationOnly = (entries: readonly string[]) => [...new Set(entries.filter((entry) => entry.startsWith('escalation-seat-unavailable|')))];
+    expect(escalationOnly(asked)).toHaveLength(1);
+    expect(escalationOnly(attention)).toHaveLength(1);
+
+    // Still parked: another tick re-asks nothing new.
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'parked' });
+    expect(escalationOnly(asked)).toHaveLength(1);
+
+    const resume = new ResumeLaneRunUseCase({ runRepo: harness.runRepo, runJournal: harness.runJournal, newUlid: harness.deps.newUlid });
+    expect(await resume.requestResume({ runId: RUN_ID, via: 'cli', entryId: '01JB0000000000000000000777', nowIso: LATER }))
+      .toMatchObject({ outcome: 'resume-recorded', to: 'fixing' });
+    expect(await resume.applyPendingResume({ runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, nowIso: LATER }))
+      .toMatchObject({ outcome: 'resumed', to: 'fixing' });
+
+    Object.assign(harness.deps, { escalationSeat: ESCALATION_SEAT });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', reasonCode: 'prepared' });
+    expect(harness.fixRequests).toHaveLength(1);
+    expect(harness.fixRequests[0]?.numberedFixes).toEqual(['[blocker] src/ex.ts:4 — the park finding the escalation seat must fix']);
+    expect(escalationOnly(asked)).toHaveLength(1);
   });
 
   it('refuses dispatch of escalated round when escalationSeat is unconfigured or mismatched', async () => {
