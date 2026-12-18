@@ -211,6 +211,11 @@ function buildConductorDriver(parts: {
     halt: parts.halt,
     ...(parts.killallHalt === undefined ? {} : { killallHalt: parts.killallHalt }),
     isProxy: types.isProxy,
+    // CB51: a failed driver lease release is one line on stderr; it never changes the pass's error.
+    onDriverLeaseReleaseFailure: (error) => {
+      const detail = error instanceof Error ? error.message.split('\n')[0]!.slice(0, 200) : 'unknown error';
+      process.stderr.write(`conductor: driver lease release failed: ${detail}\n`);
+    },
     resume: parts.resume,
     advance: parts.advance,
     ...(parts.dispatchStaggerMs === undefined ? {} : { dispatchStaggerMs: parts.dispatchStaggerMs }),
@@ -453,6 +458,7 @@ export function buildLiveConductorDriver(
       ? {}
       : { ciFailureDetails: instrumentPort(conductor.ciFailureDetails, passRecorder, { '*': 'pr-ops' }) }),
     ciFixRounds: policy.ciFixRounds,
+    maxSeatParks: policy.maxSeatParks,
     forgeRead: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),
     // CT-2b: the same adapter answers whether a merged PR head contains the lane head.
     forgeAncestry: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),

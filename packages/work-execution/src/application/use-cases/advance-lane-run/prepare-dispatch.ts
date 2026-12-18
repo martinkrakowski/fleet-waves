@@ -12,6 +12,7 @@ import type { LaneRunDecision, LaneRunFacts } from '../../../domain/lane-run-dec
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunCursorsRecord, LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { implementerRoleFor } from '../../../domain/lane-run-transitions.js';
+import { fixRoundSpentOf } from '../gather-seat-selection-facts.js';
 import { seatMatchesAssignment, seatSelectionRecord, pickNextSeat, seatOutcomeOfStopReason } from '../../../domain/seat-selection.js';
 import type { SeatFailureOutcome, NextSeatResult } from '../../../domain/seat-selection.js';
 import type { SeatPlanRole } from '../../../domain/value-objects/SeatPlan.vo.js';
@@ -631,6 +632,7 @@ function seatAdvanceDetail(
   failed: AttemptRecord,
   storedStopReason: unknown,
   freeSeatBar: readonly string[],
+  triedSeatIndexes: readonly number[] = [],
 ): string | null {
   const selection = failed.seatSelection ?? null;
   const role: SeatPlanRole | null = selection?.role ?? null;
@@ -668,7 +670,7 @@ function seatAdvanceDetail(
     freeSeatBar.includes(seat.id) ||
     (refusedModel !== null && seat.model.trim() === refusedModel) ||
     reviewerModels.some((model) => sameFamily(seat.model, model)),
-  );
+  triedSeatIndexes);
   return seatAdvanceTokenOf(chosen, outcome);
 }
 
@@ -940,7 +942,7 @@ async function dispatchPastEndpointGate(
   // failure's one move (the next seat, or that no seat is allowed) is
   // recorded on THIS key's final result, so replay of the spent key cannot
   // select or record a second move.
-  const advanceDetail = await refusedAdvanceDetailOf(ctx, latest, stored, reasonCode, record.workOrderId);
+  const advanceDetail = await refusedAdvanceDetailOf(ctx, latest, stored, reasonCode, record, decision.round);
   const resultRefusal = await appendRunResult(
     ctx, request, decision.key, 'refused', reasonCode,
     advanceDetail ?? dispatchRefusalDetail(dispatched.reason),
@@ -1486,11 +1488,21 @@ async function refusedAdvanceDetailOf(
   latest: AttemptRecord,
   stored: AttemptRecord | null,
   reasonCode: 'runner-refused' | 'dispatch-refused',
-  workOrderId: string,
+  record: LaneRunRecord,
+  round: number,
 ): Promise<string | null> {
   if (reasonCode === 'runner-refused') {
-    const freeSeatBar = ctx.deps.freeSeatBar === undefined ? [] : await ctx.deps.freeSeatBar(workOrderId);
-    return seatAdvanceDetail(ctx, latest, stored?.stopReason, freeSeatBar);
+    const freeSeatBar = ctx.deps.freeSeatBar === undefined ? [] : await ctx.deps.freeSeatBar(record.workOrderId);
+    // CB53: a fix round tries each seat at most once; the walk skips every seat the round already tried.
+    let tried: readonly number[] = [];
+    if (latest.seatSelection?.role === 'fix') {
+      const entries = await ctx.deps.runJournal.listForRun(record.runId);
+      const attempts = await Promise.all(
+        record.attemptIds.map((id) => (id === latest.id ? Promise.resolve(stored ?? latest) : ctx.deps.attemptRepo.findAttemptById(id))),
+      );
+      tried = fixRoundSpentOf(attempts, entries, record.runId, round).triedSeatIndexes;
+    }
+    return seatAdvanceDetail(ctx, latest, stored?.stopReason, freeSeatBar, tried);
   }
   return null;
 }

@@ -69,18 +69,24 @@ function kindRequest(kind: (typeof OCM_KINDS)[number], text: { brief: string; su
 }
 
 describe('REVIEW_KNOWN_FALSE_POSITIVES (RVP1)', () => {
-  it('is exactly the three fixed lines', () => {
+  it('is exactly the four fixed lines', () => {
     expect(REVIEW_KNOWN_FALSE_POSITIVES).toBe(
       'Known false positive (a fixed reviewer rule, not part of the change under review):\n' +
         'In JavaScript, `$` without the `m` flag matches only at the very end of the input. It does not match before a final newline: /^a$/.test("a\\n") is false. (Python and PCRE differ; with the `m` flag `$` does match before a newline.)\n' +
-        'So never report that an exact end-anchored literal pattern, such as /^a$/ or /^foo$/, accepts a trailing newline merely for lacking the `m` flag: that one claim is false. Do report a pattern whose own quantifier or character class consumes the newline before `$`, such as /^[^/]+$/.test("name\\n") or /^[\\s\\S]+$/.test("a\\n") (both true without `m`): state the exact input string and the flags that prove it.',
+        'So never report that an exact end-anchored literal pattern, such as /^a$/ or /^foo$/, accepts a trailing newline merely for lacking the `m` flag: that one claim is false. Do report a pattern whose own quantifier or character class consumes the newline before `$`, such as /^[^/]+$/.test("name\\n") or /^[\\s\\S]+$/.test("a\\n") (both true without `m`): state the exact input string and the flags that prove it.\n' +
+        'A generated barrel (`src/domain/index.ts`) outside the owned files of the brief is wired by the orchestrator: never report a missing re-export there. Report an edit to it only if the brief did not own it.',
     );
   });
 
-  it('is 719 bytes of ASCII and holds no untrusted marker opener', () => {
-    expect(Buffer.byteLength(REVIEW_KNOWN_FALSE_POSITIVES, 'utf8')).toBe(719);
+  it('is 924 bytes of ASCII and holds no untrusted marker opener', () => {
+    expect(Buffer.byteLength(REVIEW_KNOWN_FALSE_POSITIVES, 'utf8')).toBe(924);
     expect([...REVIEW_KNOWN_FALSE_POSITIVES].every((c) => c === '\n' || (c >= ' ' && c <= '~'))).toBe(true);
     expect(REVIEW_KNOWN_FALSE_POSITIVES).not.toContain('<<<');
+  });
+
+  it('tells the reviewer a barrel outside the owned files is not the change\'s to wire (CB50)', () => {
+    expect(REVIEW_KNOWN_FALSE_POSITIVES).toContain('never report a missing re-export there');
+    expect(REVIEW_KNOWN_FALSE_POSITIVES).toContain('Report an edit to it only if the brief did not own it.');
   });
 
   it('states a proof that holds in this runtime', () => {

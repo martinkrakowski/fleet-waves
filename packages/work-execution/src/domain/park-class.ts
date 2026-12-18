@@ -75,7 +75,7 @@ export function classifyPark(input: ParkClassInput): LaneRunParkClass {
     if (reason === 'step-refused') {
       return qualifier === 'prepare' || qualifier === 'dispatch' ? 'step-refused' : 'other';
     }
-    if (reason === 'review-seat-unavailable') {
+    if (reason === 'review-seat-unavailable' || reason === 'second-review-unavailable') {
       return 'transport-busy';
     }
     if (reason === 'ambiguous' && qualifier !== null && REVIEW_STEPS.includes(qualifier)) {

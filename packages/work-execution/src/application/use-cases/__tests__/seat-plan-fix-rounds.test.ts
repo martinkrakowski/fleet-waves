@@ -37,7 +37,7 @@ import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
 /** The seat plan used across these tests (S1c brief). */
 const PLAN_RAW = {
   version: 1,
-  'first-pass': [{ id: 'fp-1', model: 'acme/mercury-3', tool: 'opencode' }],
+  'first-pass': [{ id: 'fp-1', model: 'acme/minimax-m3.1-flash', tool: 'opencode' }],
   fix: [
     { id: 'fx-1', model: 'acme/argon-4', tool: 'opencode' },
     { id: 'fx-2', model: 'acme/glm-5.3', tool: 'opencode', variant: 'low' },
@@ -51,7 +51,7 @@ const fpSelection = {
   role: 'first-pass',
   seatIndex: 0,
   seatId: 'fp-1',
-  model: 'acme/mercury-3',
+  model: 'acme/minimax-m3.1-flash',
   tool: 'opencode',
   variant: null,
   agent: null,
@@ -70,7 +70,7 @@ function runnerModel(model: string, variant: string | null = null): AttemptRunne
   return { kind: 'opencode', remotePort: 4166, host: null, agent: null, model, variant };
 }
 
-const RUNNER_MERCURY = runnerModel('acme/mercury-3');
+const RUNNER_FIRST_PASS = runnerModel('acme/minimax-m3.1-flash');
 
 function makeAttemptRepo(): AttemptRepositoryPort & { attempts: Map<string, AttemptRecord> } {
   const attempts = new Map<string, AttemptRecord>();
@@ -347,7 +347,7 @@ describe('PrepareFixAttemptUseCase seat plan', () => {
         stopReason: 'gate-failed',
         seatPlan: planJson,
         seatSelection: fpSelection,
-        runner: RUNNER_MERCURY,
+        runner: RUNNER_FIRST_PASS,
       },
     });
 
@@ -374,7 +374,7 @@ describe('PrepareFixAttemptUseCase seat plan', () => {
         stopReason: 'gate-failed',
         seatPlan: planJson,
         seatSelection: fpSelection,
-        runner: RUNNER_MERCURY,
+        runner: RUNNER_FIRST_PASS,
         createdAtIso: '2026-10-15T08:00:00.000Z',
       },
     });
@@ -444,7 +444,7 @@ describe('PrepareFixAttemptUseCase seat plan', () => {
         stopReason: 'rate-limited',
         seatPlan: planJson,
         seatSelection: fpSelection,
-        runner: RUNNER_MERCURY,
+        runner: RUNNER_FIRST_PASS,
         createdAtIso: '2026-10-15T08:00:00.000Z',
       },
     });
@@ -537,7 +537,7 @@ describe('PrepareFixAttemptUseCase seat plan', () => {
         stopReason: 'none',
         seatPlan: planJson,
         seatSelection: fpSelection,
-        runner: RUNNER_MERCURY,
+        runner: RUNNER_FIRST_PASS,
       },
     });
 
@@ -558,7 +558,7 @@ describe('PrepareFixAttemptUseCase seat plan', () => {
         stopReason: 'gate-failed',
         seatPlan: planJson,
         seatSelection: fpSelection,
-        runner: RUNNER_MERCURY,
+        runner: RUNNER_FIRST_PASS,
       },
     });
 
@@ -581,7 +581,7 @@ describe('PrepareFixAttemptUseCase seat plan', () => {
         stopReason: 'none',
         seatPlan: planJson,
         seatSelection: fpSelection,
-        runner: RUNNER_MERCURY,
+        runner: RUNNER_FIRST_PASS,
       },
     });
 
@@ -599,7 +599,7 @@ describe('PrepareFixAttemptUseCase seat plan', () => {
       stopReason: 'none' as const,
       seatPlan: planJson,
       seatSelection: fpSelection,
-      runner: RUNNER_MERCURY,
+      runner: RUNNER_FIRST_PASS,
     };
 
     it('binds the named fix seat instead of the round-robin seat, in a fresh attempt', async () => {
@@ -743,7 +743,7 @@ describe('PrepareFixAttemptUseCase seat plan', () => {
       stopReason: 'none',
       seatPlan: planJson,
       seatSelection: fpSelection,
-      runner: RUNNER_MERCURY,
+      runner: RUNNER_FIRST_PASS,
       createdAtIso: '2026-10-15T08:00:00.000Z',
       updatedAtIso: '2026-10-15T08:00:00.000Z',
     });

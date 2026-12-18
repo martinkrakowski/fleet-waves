@@ -125,7 +125,7 @@ function makeFakeDriver(options: {
         }
         return scripted;
       },
-      releaseLeases: async () => ({ released: 0 }),
+      releaseLeases: async () => ({ released: 0, releaseFailed: false }),
     },
     start: {
       startLaneRun: async (request): Promise<StartLaneRunResult> => ({

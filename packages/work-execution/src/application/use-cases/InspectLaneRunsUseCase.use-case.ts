@@ -38,6 +38,8 @@ import { parseLaneRunKey } from '../../domain/lane-run-keys.js';
 import { resolveLaneRunBaseBranch } from '../../domain/base-branch.js';
 import { isLeaseLapsed } from '../../domain/lane-run-lease.js';
 import { SEAT_ESCALATION_MODE } from '../../domain/park-escalation.js';
+import { aggregateStageTimings, runStageTimings } from '../../domain/stage-timings.js';
+import type { RunStageTimings } from '../../domain/stage-timings.js';
 
 /** Code-unit string order (a deterministic sort for ids). */
 const byCodeUnit = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0);
@@ -263,12 +265,23 @@ function seatEscalationViewOf(
   return { mode: SEAT_ESCALATION_MODE, seat: seat.trim(), spent: false };
 }
 
+/** Most runs the 24-hour aggregate reads: the newest by run id (ULIDs sort by time), so the cost stays bounded. */
+export const STAGE_AGGREGATE_MAX_RUNS = 256;
+
+/** The ids of the newest `STAGE_AGGREGATE_MAX_RUNS` runs (ULIDs sort by time). */
+function newestRunIds(records: readonly LaneRunRecord[]): Set<string> {
+  return new Set(
+    records.map((record) => record.runId).sort((a, b) => byCodeUnit(b, a)).slice(0, STAGE_AGGREGATE_MAX_RUNS),
+  );
+}
+
 /** The status view of one run from its record and journal. */
 async function statusViewOf(
   deps: InspectLaneRunsDependencies,
   record: LaneRunRecord,
   entries: readonly LaneRunJournalEntryRecord[],
   nowIso: string,
+  timings: RunStageTimings,
 ): Promise<LaneRunStatusView> {
   const stopFacts = laneRunJournalStopFacts(entries, record.runId);
   const pendingIntent = laneRunJournalPendingIntent(entries, record.runId);
@@ -301,6 +314,7 @@ async function statusViewOf(
     prNumber: record.prNumber,
     lease: leaseView(record.lease, nowIso),
     escalation: seatEscalationViewOf(record, entries),
+    stageSeconds: timings.stageSeconds,
     ...(gating !== null ? { gating } : {}),
   };
 }
@@ -409,6 +423,10 @@ export class InspectLaneRunsUseCase implements InspectLaneRunsPort {
       ? new Map(await this.deps.runJournal.listForRuns(known.map((record) => record.runId)))
       : null;
     const runs: LaneRunStatusView[] = [];
+    // Per-run stage timings, kept for the 24-hour aggregate (a whole listing only; terminal runs included even under --live).
+    // Computed only for runs that are listed or aggregated; a single-run request has no aggregate.
+    const aggregateIds = request.runId === undefined ? newestRunIds(known) : new Set<string>();
+    const timingsByRun = new Map<string, RunStageTimings>();
     for (let start = 0; start < known.length; start += DEFAULT_JOURNAL_READ_CONCURRENCY) {
       const batch = known.slice(start, start + DEFAULT_JOURNAL_READ_CONCURRENCY);
       const grouped = allGrouped;
@@ -424,6 +442,13 @@ export class InspectLaneRunsUseCase implements InspectLaneRunsPort {
       const entriesOf = (record: LaneRunRecord, index: number): readonly LaneRunJournalEntryRecord[] =>
         grouped !== null ? (grouped.get(record.runId) ?? []) : fallback![index]!;
 
+      for (const [index, record] of batch.entries()) {
+        const entries = entriesOf(record, index);
+        const listed = !liveOnly || !isTerminalLaneRunState(laneRunJournalState(entries, record.runId));
+        if (listed || aggregateIds.has(record.runId)) {
+          timingsByRun.set(record.runId, runStageTimings(entries, record.runId, request.nowIso));
+        }
+      }
       if (liveOnly) {
         // Project first, drop the terminal runs' journals, and build status
         // views only for the projected-live runs.
@@ -433,14 +458,14 @@ export class InspectLaneRunsUseCase implements InspectLaneRunsPort {
         const views = await mapWithConcurrency(
           live,
           DEFAULT_JOURNAL_READ_CONCURRENCY,
-          ({ record, entries }) => statusViewOf(this.deps, record, entries, request.nowIso),
+          ({ record, entries }) => statusViewOf(this.deps, record, entries, request.nowIso, timingsByRun.get(record.runId)!),
         );
         runs.push(...views);
       } else {
         const views = await mapWithConcurrency(
           batch,
           DEFAULT_JOURNAL_READ_CONCURRENCY,
-          (record, index) => statusViewOf(this.deps, record, entriesOf(record, index), request.nowIso),
+          (record, index) => statusViewOf(this.deps, record, entriesOf(record, index), request.nowIso, timingsByRun.get(record.runId)!),
         );
         runs.push(...views);
       }
@@ -467,6 +492,7 @@ export class InspectLaneRunsUseCase implements InspectLaneRunsPort {
       driver: driverLease,
       runs,
       crashedStarts: crashed.views,
+      ...(request.runId === undefined ? { stageTimings: aggregateStageTimings([...timingsByRun.entries()].filter(([id]) => aggregateIds.has(id)).map(([, timings]) => timings), request.nowIso) } : {}),
       ...(crashed.incomplete ? { crashedStartsIncomplete: true } : {}),
     };
   }

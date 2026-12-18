@@ -786,6 +786,36 @@ describe('policy.conductor.ciFixRounds (CB41)', () => {
   });
 });
 
+describe('policy.conductor.maxSeatParks', () => {
+  it('defaults to 3 and keeps the default conductor revision', () => {
+    expect(DEFAULT_CONDUCTOR_POLICY.maxSeatParks).toBe(3);
+    expect(resolveConductorPolicy({ conductor: { enabled: true } } as never).maxSeatParks).toBe(3);
+    expect(conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, maxSeatParks: 3 } } as never))).toBe(
+      conductorRevision(resolveConductorPolicy({ conductor: { enabled: true } } as never)),
+    );
+  });
+
+  it('accepts an integer from 1 to 20 and changes the revision when it is not the default', () => {
+    for (const cap of [1, 3, 20]) {
+      const parsed = parseV2Fixture(withConductor({ enabled: true, maxSeatParks: cap }));
+      expect(resolveConductorPolicy(parsed.policy).maxSeatParks).toBe(cap);
+    }
+    const base = conductorRevision(resolveConductorPolicy({ conductor: { enabled: true } } as never));
+    expect(conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, maxSeatParks: 5 } } as never))).not.toBe(base);
+  });
+
+  it('refuses a value out of range or of the wrong type, and resolves a malformed one to the default policy', () => {
+    for (const maxSeatParks of [0, 21, -1, 1.5, '3', null]) {
+      const result = parseInstallation(withConductor({ enabled: true, maxSeatParks }));
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors).toEqual(['policy.conductor.maxSeatParks: must be an integer 1..20']);
+      }
+    }
+    expect(resolveConductorPolicy({ conductor: { enabled: true, maxSeatParks: 21 } } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+  });
+});
+
 describe('policy.conductor.reviewSeatUnavailableWindowMinutes (CB43)', () => {
   it('defaults to 120 and keeps the default conductor revision', () => {
     expect(DEFAULT_CONDUCTOR_POLICY.reviewSeatUnavailableWindowMinutes).toBe(120);
