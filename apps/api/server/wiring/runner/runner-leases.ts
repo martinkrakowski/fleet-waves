@@ -43,7 +43,7 @@ export interface LeaseSpec {
 
 export type EnqueueResult =
   | { readonly ok: true }
-  | { readonly ok: false; readonly reason: "invalid" | "queue-full" | "duplicate" | "stale-epoch" };
+  | { readonly ok: false; readonly reason: "invalid" | "queue-full" | "duplicate" | "stale-epoch" | "cancelled" };
 
 export type BatchFrame =
   | { readonly kind: "renew"; readonly frame: LeaseRenewFrame }
@@ -117,6 +117,8 @@ export class LeaseStore {
   private readonly live = new Map<string, Live>();
   private sinkTotal = 0;
   private readonly epochMarks = new Map<string, number>();
+  /** Jobs that were cancelled: a lease of one is never queued afterwards. Bounded; the oldest is forgotten first. */
+  private readonly cancelled = new Set<string>();
   /** Highest epoch of any evicted mark: a job without a mark is held to it, so eviction never re-opens an old epoch. Deliberately fail-closed: once marks have been evicted, a new job at or below the floor is refused too. */
   private epochFloor = -1;
   private readonly sinkPerJob: number;
@@ -141,6 +143,9 @@ export class LeaseStore {
     }
     if (this.queue.some((entry) => entry.spec.jobId === spec.jobId)) {
       return { ok: false, reason: "duplicate" };
+    }
+    if (this.cancelled.has(spec.jobId)) {
+      return { ok: false, reason: "cancelled" };
     }
     const live = this.live.get(spec.jobId);
     const mark = Math.max(live?.epoch ?? -1, this.epochMarks.get(spec.jobId) ?? this.epochFloor);
@@ -378,13 +383,17 @@ export class LeaseStore {
   }
 
   /**
-   * Cancel a job: drop every still-queued lease of it (a later epoch must not be granted after the
-   * cancel) and queue a cancel frame for the live lease, which stays live so outcome frames land.
-   * True when anything was cancelled; false only when the job is neither queued nor live, or the
-   * live lease's frame queue is full and nothing was queued.
+   * Cancel a job: drop every still-queued lease of it, remember the cancel so a later epoch of the
+   * same job is never queued or granted, and queue a cancel frame for the live lease, which stays
+   * live so outcome frames land. Nothing changes and false is returned when the job is neither
+   * queued nor live, or when the live lease's frame queue is full (so a cancel never half-applies).
    */
   cancel(jobId: string, reason: CancelReason, scripted: { leaseId?: string; epoch?: number } = {}): boolean {
-    const before = this.queue.length;
+    const lease = this.live.get(jobId);
+    const queued = this.queue.some((entry) => entry.spec.jobId === jobId);
+    if ((lease === undefined && !queued) || (lease !== undefined && lease.pending.length >= MAX_FRAMES_PER_PULL)) {
+      return false;
+    }
     this.queue = this.queue.filter((entry) => {
       if (entry.spec.jobId !== jobId) {
         return true;
@@ -392,13 +401,20 @@ export class LeaseStore {
       this.queuedBytes -= entry.bytes;
       return false;
     });
-    const dequeued = this.queue.length !== before;
-    const lease = this.live.get(jobId);
-    if (lease === undefined || lease.pending.length >= MAX_FRAMES_PER_PULL) {
-      return dequeued;
-    }
-    lease.pending.push({ type: "cancel", reason, ...scripted });
+    this.tombstone(jobId);
+    lease?.pending.push({ type: "cancel", reason, ...scripted });
     return true;
+  }
+
+  private tombstone(jobId: string): void {
+    this.cancelled.delete(jobId);
+    this.cancelled.add(jobId);
+    if (this.cancelled.size > MAX_EPOCH_MARKS) {
+      const oldest = this.cancelled.values().next().value;
+      if (oldest !== undefined) {
+        this.cancelled.delete(oldest);
+      }
+    }
   }
 
   /** Queue further job or cancel frames for the next pull of the lease's runner (the lease stays as it is). */
@@ -417,6 +433,7 @@ export class LeaseStore {
     this.live.clear();
     this.sinkTotal = 0;
     this.epochMarks.clear();
+    this.cancelled.clear();
     this.epochFloor = -1;
   }
 

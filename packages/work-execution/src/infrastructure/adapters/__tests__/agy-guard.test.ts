@@ -284,34 +284,63 @@ describe('AgyRunnerAdapter with a guard', () => {
     expect(guard.checks).toBe(2);
   });
 
-  it('a run with no exit status is checked afterwards and fails closed when the pins differ', async () => {
-    for (const post of [
-      changed,
-      { outcome: 'unavailable', reason: 'unavailable' } as const,
-    ]) {
-      const agy = new FakeExecutor([exit(null)]);
-      const guard = new ScriptedGuard([{ outcome: 'clean' }, post]);
-      const adapter = new AgyRunnerAdapter({ executor: agy, guard });
-      expect(await adapter.startSession(START_REQUEST)).toEqual({
-        outcome: 'refused',
-        reason: 'agy guard: pinned hashes differ after the run',
-      });
-      expect(guard.checks).toBe(2);
+  it('a blocked run stays blocked, with its reservation, whatever the post-check says', async () => {
+    for (const first of [exit(null), exit(75)]) {
+      for (const post of [
+        changed,
+        { outcome: 'unavailable', reason: 'unavailable' } as const,
+        { outcome: 'busy', reason: 'busy' } as const,
+        { outcome: 'clean' } as const,
+      ]) {
+        const guard = new ScriptedGuard([{ outcome: 'clean' }, post]);
+        const adapter = new AgyRunnerAdapter({ executor: new FakeExecutor([first]), guard });
+        const result = await adapter.startSession(START_REQUEST);
+        expect(result.outcome).toBe('blocked');
+        expect(guard.checks).toBe(2);
+        // The reservation (worktree by attempt) is kept so reconcile or stop can resolve it.
+        expect(
+          (adapter as unknown as { worktreeByAttemptId: Map<string, string> }).worktreeByAttemptId.has('att-1'),
+        ).toBe(true);
+      }
     }
-    const agy = new FakeExecutor([exit(null)]);
-    const guard = new ScriptedGuard([{ outcome: 'clean' }, { outcome: 'clean' }]);
-    const result = await new AgyRunnerAdapter({ executor: agy, guard }).startSession(START_REQUEST);
-    expect(result.outcome).toBe('blocked');
-    expect(guard.checks).toBe(2);
   });
 
-  it('a run that throws is checked afterwards and the error still propagates', async () => {
+  it('a non-started refusal is refused when the pins changed and kept otherwise', async () => {
+    const failing = exit(1);
+    const changedGuard = new ScriptedGuard([{ outcome: 'clean' }, changed]);
+    expect(
+      await new AgyRunnerAdapter({ executor: new FakeExecutor([failing]), guard: changedGuard }).startSession(
+        START_REQUEST,
+      ),
+    ).toEqual({ outcome: 'refused', reason: 'agy guard: pinned hashes differ after the run' });
+    const down = new ScriptedGuard([{ outcome: 'clean' }, { outcome: 'unavailable', reason: 'x' }]);
+    const kept = await new AgyRunnerAdapter({ executor: new FakeExecutor([failing]), guard: down }).startSession(
+      START_REQUEST,
+    );
+    expect(kept.outcome).toBe('refused');
+    expect(kept.outcome === 'refused' && kept.reason).not.toBe('agy guard: pinned hashes differ after the run');
+  });
+
+  it('a post-check that throws propagates so the caller reconciles', async () => {
+    const guard = {
+      checks: 0,
+      check(): Promise<AgyGuardCheckResult> {
+        this.checks += 1;
+        return this.checks === 1 ? Promise.resolve({ outcome: 'clean' }) : Promise.reject(new Error('ssh down'));
+      },
+    };
+    const adapter = new AgyRunnerAdapter({ executor: new FakeExecutor([exit(null)]), guard });
+    await expect(adapter.startSession(START_REQUEST)).rejects.toThrow('ssh down');
+  });
+
+  it('a run that throws is checked afterwards and the error propagates', async () => {
     const agy = new FakeExecutor([{ kind: 'throw', message: 'boom' }]);
     const guard = new ScriptedGuard([{ outcome: 'clean' }, { outcome: 'clean' }]);
     const adapter = new AgyRunnerAdapter({ executor: agy, guard });
-    await adapter.startSession(START_REQUEST).catch(() => undefined);
+    await expect(adapter.startSession(START_REQUEST)).rejects.toThrow('boom');
     expect(guard.checks).toBe(2);
   });
+
 
 
   it('a second start while the first is in flight is refused without running anything', async () => {
@@ -332,7 +361,7 @@ describe('AgyRunnerAdapter with a guard', () => {
     expect((await first).outcome).toBe('started');
   });
 
-  it('the in-flight flag is cleared when the settle step fails, which refuses', async () => {
+  it('the in-flight flag is cleared when start throws', async () => {
     const agy = new FakeExecutor([exit(0, SUCCESS_JSON), exit(0, SUCCESS_JSON)]);
     const guard = new ScriptedGuard([]);
     let calls = 0;
@@ -344,7 +373,7 @@ describe('AgyRunnerAdapter with a guard', () => {
         return calls === 1 ? Promise.reject(new Error('settle-failed')) : Promise.resolve();
       },
     });
-    expect((await adapter.startSession(START_REQUEST)).outcome).toBe('refused');
+    await expect(adapter.startSession(START_REQUEST)).rejects.toThrow('settle-failed');
     expect((await adapter.startSession(START_REQUEST)).outcome).toBe('started');
   });
 

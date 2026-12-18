@@ -86,6 +86,73 @@ export const PYTHON_CREATE_EXCLUSIVE_SCRIPT = [
   "os.close(opn(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL))",
 ].join("\n");
 
+/**
+ * Makes a directory without following links: every existing component is opened with
+ * `O_NOFOLLOW`; `parents` creates missing components, `exclusive` creates only the last one and
+ * fails when it exists; the made directory must be ours (`private` also forces mode 0700).
+ */
+export const PYTHON_MKDIR_SCRIPT = [
+  PYTHON_NOFOLLOW_PRELUDE,
+  "import stat",
+  "parts = [s for s in sys.argv[1].split('/') if s]",
+  "mode = 0o700 if sys.argv[2] == 'private' else 0o777",
+  "fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)",
+  "for i, s in enumerate(parts):",
+  "    last = i == len(parts) - 1",
+  "    if last and sys.argv[3] == 'exclusive':",
+  "        os.mkdir(s, mode, dir_fd=fd)",
+  "    else:",
+  "        try:",
+  "            os.mkdir(s, mode, dir_fd=fd)",
+  "        except FileExistsError:",
+  "            pass",
+  "    nxt = os.open(s, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)",
+  "    os.close(fd)",
+  "    fd = nxt",
+  "st = os.fstat(fd)",
+  "if not stat.S_ISDIR(st.st_mode) or (sys.argv[2] == 'private' and (st.st_uid != os.geteuid() or st.st_mode & 0o077)):",
+  "    sys.exit(3)",
+  "os.close(fd)",
+].join("\n");
+
+/** Removes a tree without following links (a link at the end is unlinked, never entered); a missing path is fine. */
+export const PYTHON_RMTREE_SCRIPT = [
+  PYTHON_NOFOLLOW_PRELUDE,
+  "import shutil, stat",
+  "parts = [s for s in sys.argv[1].split('/') if s]",
+  "fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)",
+  "try:",
+  "    for s in parts[:-1]:",
+  "        nxt = os.open(s, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)",
+  "        os.close(fd)",
+  "        fd = nxt",
+  "    name = parts[-1]",
+  "    try:",
+  "        st = os.lstat(name, dir_fd=fd)",
+  "    except FileNotFoundError:",
+  "        sys.exit(0)",
+  "    if stat.S_ISDIR(st.st_mode):",
+  "        shutil.rmtree(name, dir_fd=fd)",
+  "    else:",
+  "        os.unlink(name, dir_fd=fd)",
+  "finally:",
+  "    os.close(fd)",
+].join("\n");
+
+/** Prints the size of a regular file opened without following links. */
+export const PYTHON_STAT_SCRIPT = [
+  PYTHON_NOFOLLOW_PRELUDE,
+  "fd = opn(sys.argv[1], os.O_RDONLY)",
+  "print(os.fstat(fd).st_size)",
+].join("\n");
+
+/** Prints the file's base64 text on one line, reading a descriptor opened without following links. */
+export const PYTHON_BASE64_SCRIPT = [
+  PYTHON_NOFOLLOW_PRELUDE,
+  "import base64",
+  "with os.fdopen(opn(sys.argv[1], os.O_RDONLY), 'rb') as src: print(base64.b64encode(src.read()).decode('ascii'))",
+].join("\n");
+
 /** Writes stdin to an existing file: `first` truncates, `append` appends; synced before it exits. */
 export const PYTHON_WRITE_CHUNK_SCRIPT = [
   PYTHON_NOFOLLOW_PRELUDE,
@@ -231,6 +298,8 @@ function ranClean(result: CommandRunResult): boolean {
 class CallState {
   readonly temps: Array<{ readonly host: CommandExecutorPort; readonly path: string }> = [];
   cloneInitPath: string | undefined;
+  /** Private directories already made, keyed by host index and path, so each is made once. */
+  readonly privateDirs = new Set<string>();
 
   track(host: CommandExecutorPort, path: string): void {
     this.temps.push({ host, path });
@@ -303,10 +372,10 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
   ): Promise<T | UnknownOutcome> {
     let tempRemoved = true;
     for (const temp of [...state.temps].reverse()) {
-      if (!(await this.remove(temp.host, ["rm", "-f", "--", temp.path]))) tempRemoved = false;
+      if (!(await this.remove(temp.host, ["python3", "-c", PYTHON_RMTREE_SCRIPT, temp.path]))) tempRemoved = false;
     }
     if (removeClone && state.cloneInitPath !== undefined) {
-      if (!(await this.remove(this.agy, ["rm", "-rf", "--", state.cloneInitPath]))) {
+      if (!(await this.remove(this.agy, ["python3", "-c", PYTHON_RMTREE_SCRIPT, state.cloneInitPath]))) {
         return { status: "unknown", reason: "transport" };
       }
     }
@@ -418,24 +487,30 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     state: CallState,
   ): Promise<AgySeedCloneResult> {
     const { sourceRepoPath, sourceTempDir, agyClonePath, agyTempDir, branchName, expectedParentHead } = request;
+    const sourceBundlePath = `${await this.privateDir(this.source, sourceTempDir, id, state)}/handoff.bundle`;
     const base64 = await this.bundleToBase64(
       this.source,
       sourceRepoPath,
-      `${sourceTempDir}/fleet-agy-handoff-${id}.bundle`,
+      sourceBundlePath,
       ref,
       ref,
       expectedParentHead,
       this.seedMaxBundleBytes,
       state,
     );
-    const agyBundlePath = `${agyTempDir}/fleet-agy-handoff-${id}.bundle`;
-    await this.materialize(this.agy, `${agyTempDir}/fleet-agy-handoff-${id}.b64`, agyBundlePath, base64, state);
+    const agyDir = await this.privateDir(this.agy, agyTempDir, id, state);
+    const agyBundlePath = `${agyDir}/handoff.bundle`;
+    await this.materialize(this.agy, `${agyDir}/handoff.b64`, agyBundlePath, base64, state);
 
     // Claim the clone path only when this call creates it: `mkdir` fails on an existing path, so a
     // directory another process made after the absence check is never removed by this call.
-    const parentMade = await this.exec(this.agy, ["mkdir", "-p", "--", parentOf(agyClonePath)]);
+    const parentMade = await this.exec(this.agy, [
+      "python3", "-c", PYTHON_MKDIR_SCRIPT, parentOf(agyClonePath), "public", "parents",
+    ]);
     if (parentMade.exitCode !== 0) return unknown("transport");
-    const claimed = await this.exec(this.agy, ["mkdir", "--", agyClonePath]);
+    const claimed = await this.exec(this.agy, [
+      "python3", "-c", PYTHON_MKDIR_SCRIPT, agyClonePath, "public", "exclusive",
+    ]);
     if (claimed.exitCode !== 0) return refuse("destination-differs");
     state.cloneInitPath = agyClonePath;
     const init = await this.exec(this.agy, hardenedGitArgv(agyTempDir, ["init", "--quiet", agyClonePath]));
@@ -501,18 +576,20 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
 
     await this.requireRelayAt(relayBarePath, ref, parent);
 
+    const agyBundlePath = `${await this.privateDir(this.agy, agyTempDir, id, state)}/handoff.bundle`;
     const base64 = await this.bundleToBase64(
       this.agy,
       agyClonePath,
-      `${agyTempDir}/fleet-agy-handoff-${id}.bundle`,
+      agyBundlePath,
       `${parent}..${ref}`,
       ref,
       newHead,
       MAX_FETCH_BUNDLE_BYTES,
       state,
     );
-    const relayBundlePath = `${relayTempDir}/fleet-agy-handoff-${id}.bundle`;
-    await this.materialize(this.relay, `${relayTempDir}/fleet-agy-handoff-${id}.b64`, relayBundlePath, base64, state);
+    const relayDir = await this.privateDir(this.relay, relayTempDir, id, state);
+    const relayBundlePath = `${relayDir}/handoff.bundle`;
+    await this.materialize(this.relay, `${relayDir}/handoff.b64`, relayBundlePath, base64, state);
 
     const unbundle = await this.exec(this.relay, hardenedGitArgv(relayBarePath, ["bundle", "unbundle", relayBundlePath]));
     if (unbundle.exitCode !== 0) return refuse("bundle-rejected");
@@ -572,10 +649,26 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
    * Creates `path` exclusively and only then records it for cleanup, so a file that already
    * existed is never overwritten or removed by this call.
    */
-  private async createExclusive(host: CommandExecutorPort, path: string, state: CallState): Promise<void> {
+  private async createExclusive(host: CommandExecutorPort, path: string, _state: CallState): Promise<void> {
     const created = await this.exec(host, ["python3", "-c", PYTHON_CREATE_EXCLUSIVE_SCRIPT, path]);
     if (created.exitCode !== 0) return refuse("bundle-rejected");
-    state.track(host, path);
+  }
+
+  /**
+   * Makes (once per host and temp directory) a fresh private directory, owner-only, named by the
+   * call's id, without following links. Every bundle and base64 file of the call lives inside it,
+   * and it is removed as one tree, so no later step opens a path anyone else can write to.
+   */
+  private async privateDir(host: CommandExecutorPort, tempDir: string, id: string, state: CallState): Promise<string> {
+    const dir = `${tempDir}/fleet-agy-handoff-${id}.d`;
+    const key = `${host === this.source ? "source" : host === this.agy ? "agy" : "relay"}:${dir}`;
+    if (state.privateDirs.has(key)) return dir;
+    // Tracked first: a half-made directory is still removed.
+    state.track(host, dir);
+    const made = await this.exec(host, ["python3", "-c", PYTHON_MKDIR_SCRIPT, dir, "private", "exclusive"]);
+    if (made.exitCode !== 0) return refuse("bundle-rejected");
+    state.privateDirs.add(key);
+    return dir;
   }
 
   /** Cuts one bundle on `host`, checks its size and heads, and returns its base64 text. */
@@ -593,7 +686,7 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     const create = await this.exec(host, hardenedGitArgv(repoPath, ["bundle", "create", bundlePath, revision]));
     if (create.exitCode !== 0) return refuse("bundle-rejected");
 
-    const stat = await this.exec(host, ["stat", "-c", "%s", bundlePath]);
+    const stat = await this.exec(host, ["python3", "-c", PYTHON_STAT_SCRIPT, bundlePath]);
     const sizeText = stripOneNewline(stat.stdout);
     if (stat.exitCode !== 0 || !DECIMAL_PATTERN.test(sizeText)) return unknown("transport");
     const size = Number(sizeText);
@@ -603,7 +696,7 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     const heads = await this.exec(host, hardenedGitArgv(repoPath, ["bundle", "list-heads", bundlePath, ref]));
     if (heads.exitCode !== 0 || heads.stdout.trim() !== `${expectedSha} ${ref}`) return refuse("bundle-rejected");
 
-    const encoded = await this.exec(host, ["base64", "-w", "0", bundlePath], BASE64_MAX_BUFFER_BYTES);
+    const encoded = await this.exec(host, ["python3", "-c", PYTHON_BASE64_SCRIPT, bundlePath], BASE64_MAX_BUFFER_BYTES);
     if (encoded.exitCode !== 0) return unknown("transport");
     const text = stripOneNewline(encoded.stdout);
     if (!BASE64_PATTERN.test(text) || text.length % 4 !== 0) return unknown("transport");

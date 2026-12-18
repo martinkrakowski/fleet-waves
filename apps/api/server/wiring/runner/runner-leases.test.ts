@@ -57,6 +57,27 @@ describe("LeaseStore cancel", () => {
   });
 });
 
+describe("LeaseStore cancel tombstone", () => {
+  it("never grants a later epoch of a cancelled job, queued or enqueued after the cancel", () => {
+    const store = make();
+    store.enqueue(A, spec({ epoch: 1 }));
+    store.take(A);
+    expect(store.cancel("job-1", "operator")).toBe(true);
+    expect(store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 }))).toEqual({ ok: false, reason: "cancelled" });
+    expect(store.take(A)!.map((f) => f.type)).toEqual(["cancel"]);
+    expect(store.take(A)).toBeNull();
+  });
+  it("applies a cancel completely or not at all", () => {
+    const store = make();
+    store.enqueue(A, spec({ epoch: 1 }));
+    store.take(A);
+    store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 }));
+    for (let i = 0; i < MAX_FRAMES_PER_PULL; i += 1) store.cancel("job-1", "operator");
+    // The frame queue is full: the cancel is refused whole.
+    expect(store.cancel("job-1", "operator")).toBe(false);
+  });
+});
+
 describe("LeaseStore queue", () => {
   it("hands a lease only to its runner, FIFO, and mints the token at take", () => {
     const store = make();
