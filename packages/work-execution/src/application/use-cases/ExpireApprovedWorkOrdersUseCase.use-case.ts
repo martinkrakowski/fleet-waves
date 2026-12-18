@@ -9,8 +9,12 @@
  * last, is the idempotency marker keyed by order id).
  *
  * The TTL is measured only across non-halted time (`windowStartIso`), and only an order that was
- * admissible but never started expires: an order waiting on a prerequisite, an owned-path overlap or
- * the global cap is left alone. The release itself runs inside the admission critical section that
+ * admissible but never started expires: an order waiting on a live prerequisite, an owned-path overlap or
+ * the global cap is left alone. A dead wait (a prerequisite that is missing, or stopped with no newer work
+ * order for the same plan, lane and task) can never end, so that order expires even while the cap is full.
+ * An approved order still waiting past `waitAttentionHours` gets one keyed attention item per order (a
+ * per-process set suppresses repeats; the item is keyed, so a restart refreshes rather than duplicates) and
+ * is not released. Those hours run from the last halt change, so halted time never counts. The release itself runs inside the admission critical section that
  * starts use, re-evaluates every skip condition (prerequisites, overlap, cap, runs, attempts, reservations)
  * from fresh reads, and saves with the order's revision as a compare-and-set: anything found, or a moved
  * revision, means no expiry this pass. The attention item is keyed and the journal entry id deterministic,
@@ -18,7 +22,7 @@
  */
 import { laneRunJournalState } from '../../domain/lane-run-journal.js';
 import { laneRunOwnedPathsOverlap } from '../../domain/lane-run-packages.js';
-import { expiredApprovedWorkOrders } from '../../domain/work-order-expiry.js';
+import { expiredApprovedWorkOrders, hasDeadPrerequisite } from '../../domain/work-order-expiry.js';
 import { LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunState.vo.js';
 import type { LaneRunStateValue } from '../../domain/value-objects/LaneRunState.vo.js';
 import type { ActionJournalEntryRecord, WorkOrderRecord } from '../../domain/execution-records.js';
@@ -43,6 +47,10 @@ export interface ExpireApprovedWorkOrdersDependencies {
   readonly ttlMinutes: number;
   /** The global active-run cap; absent: capacity never blocks an expiry. */
   readonly maxActiveRuns?: number;
+  /** `policy.conductor.waitAttentionHours`; absent: 24. */
+  readonly waitAttentionHours?: number;
+  /** Order ids already noticed as waiting; share one set across passes to keep the notice once per order. */
+  readonly waitNoticed?: Set<string>;
   /**
    * The critical section starts use (the admission serializer). Absent: the work runs directly.
    * `busy` (the lock was not taken) means no expiry this pass.
@@ -63,8 +71,11 @@ function isTerminalRun(state: LaneRunStateValue): boolean {
 export class ExpireApprovedWorkOrdersUseCase {
   /** Orders whose notice is confirmed journalled: each stopped order is checked once per instance. */
   private readonly reconciledIds = new Set<string>();
+  private readonly waitNoticed: Set<string>;
 
-  constructor(private readonly deps: ExpireApprovedWorkOrdersDependencies) {}
+  constructor(private readonly deps: ExpireApprovedWorkOrdersDependencies) {
+    this.waitNoticed = deps.waitNoticed ?? new Set<string>();
+  }
 
   /** One fresh read of everything the skip conditions depend on. */
   private async snapshot(): Promise<{
@@ -113,14 +124,53 @@ export class ExpireApprovedWorkOrdersUseCase {
     const candidates = expiredApprovedWorkOrders(first.workOrders, withRuns, nowIso, this.deps.ttlMinutes, windowStartIso);
     const expired: string[] = [];
     for (const order of candidates) {
-      if (first.capacityFull || this.isBlocked(order, first.byId, first.liveOrderIds)) {
+      // A dead wait expires whatever the cap or an overlap says; any other wait is left alone.
+      if (!hasDeadPrerequisite(order, first.workOrders) && (first.capacityFull || this.isBlocked(order, first.byId, first.liveOrderIds))) {
         continue;
       }
       if (await this.expireOne(order, nowIso, windowStartIso)) {
         expired.push(order.id);
       }
     }
+    await this.noticeLongWaits(first.workOrders, withRuns, new Set(expired), nowIso, windowStartIso);
     return { outcome: 'completed', expired };
+  }
+
+  /** One keyed attention item per approved order that waited past `waitAttentionHours` without a run; nothing is released. */
+  private async noticeLongWaits(
+    workOrders: readonly WorkOrderRecord[],
+    withRuns: ReadonlySet<string>,
+    expiredIds: ReadonlySet<string>,
+    nowIso: string,
+    windowStartIso: string | undefined,
+  ): Promise<void> {
+    const hours = this.deps.waitAttentionHours ?? 24;
+    if (!Number.isFinite(hours) || hours <= 0) {
+      return;
+    }
+    for (const order of expiredApprovedWorkOrders(workOrders, withRuns, nowIso, hours * 60, windowStartIso)) {
+      if (expiredIds.has(order.id) || this.waitNoticed.has(order.id)) {
+        continue;
+      }
+      try {
+        const raised = await this.deps.recordAttentionItem(
+          {
+            projectId: order.projectId,
+            kind: 'work-order-waiting',
+            subject: { kind: 'work-order', ref: order.id },
+            workOrderId: order.id,
+            summary: `approved work order has waited over ${hours} hours without a run; it is not released`,
+          },
+          'work-execution',
+        );
+        const outcome = (raised as { readonly outcome?: unknown } | null)?.outcome;
+        if (typeof outcome === 'string' && RAISED.has(outcome)) {
+          this.waitNoticed.add(order.id);
+        }
+      } catch {
+        // Advisory: the next pass repeats it.
+      }
+    }
   }
 
   /** Waiting on a prerequisite that has not merged, or on an owned-path overlap with live work: not an expiry. */
@@ -174,7 +224,7 @@ export class ExpireApprovedWorkOrdersUseCase {
     if (expiredApprovedWorkOrders([fresh], new Set(), nowIso, this.deps.ttlMinutes, windowStartIso).length === 0) {
       return null;
     }
-    if (now.capacityFull || this.isBlocked(fresh, now.byId, now.liveOrderIds)) {
+    if (!hasDeadPrerequisite(fresh, now.workOrders) && (now.capacityFull || this.isBlocked(fresh, now.byId, now.liveOrderIds))) {
       return null;
     }
     const attempts = await this.deps.attemptRepo.listAttemptsByWorkOrder(order.id);

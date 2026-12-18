@@ -222,6 +222,7 @@ const fullV2File = {
       escalationSeat: 'escalation',
       ciFixRounds: 1,
       maxSeatParks: 3,
+      waitAttentionHours: 24,
       reaper: {
         enabled: true,
         intervalMinutes: 10,

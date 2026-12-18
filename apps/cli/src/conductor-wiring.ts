@@ -331,6 +331,8 @@ export function buildLiveConductorDriver(
   const policy = resolveConductorPolicy(runtime.installation?.policy);
   const execution = runtime.execution;
   const conductor = runtime.conductor;
+  // Orders already noticed as long-waiting, kept across passes of this driver.
+  const waitNoticed = new Set<string>();
   // One admission object serves both directions (K7-5b): `admit` for a later
   // attempt of a run and `reserveFirst` for `conductor start`. A v1
   // installation has no candidate hosts, so `reserveFirst` refuses `no-host`:
@@ -575,6 +577,8 @@ export function buildLiveConductorDriver(
           recordAttentionItem: conductor.recordAttentionItem,
           ttlMinutes: policy.workOrders.approvedTtlMinutes,
           maxActiveRuns: options.maxActiveRuns,
+          waitAttentionHours: policy.waitAttentionHours,
+          waitNoticed,
           exclusive: async (work) => {
             const serialized = await admissionSerializer(work);
             return serialized.outcome === 'ran' ? { outcome: 'ran', value: serialized.value } : { outcome: 'busy' };
