@@ -596,6 +596,21 @@ function cliTransportDiagnostic(snapshot: CliSpawnOutcomeSnapshot): ReviewTransp
   };
 }
 
+/**
+ * The failure message of a failed CLI review: metadata only. The stderr and
+ * the spawn error text never travel here — a failed CLI may put a path or a
+ * secret in either — and this message becomes the unavailable reason of the
+ * review (RV4). The bounded diagnostic carries the stderr instead, and the
+ * downstream screen scrubs it before it is archived.
+ */
+function cliFailureMessage(snapshot: CliSpawnOutcomeSnapshot): string {
+  const code = String(snapshot.exitCode);
+  if (snapshot.timedOut) {
+    return `reviewer CLI failed with exit code ${code} after a timeout`;
+  }
+  return `reviewer CLI failed with exit code ${code}`;
+}
+
 /** Steps 7 and 8: a failed command, an empty answer or a one-line manual answer is a failed review, never a pass. */
 function parseAndValidateOutcomeText(
   outcome: SpawnRunOutcome,
@@ -607,10 +622,8 @@ function parseAndValidateOutcomeText(
   // A non-zero exit is a failed review; a timeout-shaped failure is a
   // `timeout`, anything else a `transport` failure.
   if (snapshot.exitCode !== 0) {
-    const code = String(snapshot.exitCode);
-    const detail = snapshot.stderr || snapshot.error || '';
     throw new ReviewTransportError(
-      `reviewer CLI failed with exit code ${code}: ${detail}`,
+      cliFailureMessage(snapshot),
       snapshot.timedOut ? 'timeout' : 'transport',
       cliTransportDiagnostic(snapshot),
     );

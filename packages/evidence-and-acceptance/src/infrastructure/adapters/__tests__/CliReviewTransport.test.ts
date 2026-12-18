@@ -416,7 +416,7 @@ describe('CliReviewTransport', () => {
     it('non-zero exit rejects and removes the scratch dir', async () => {
       const spawn: CliReviewSpawn = async () => ({ exitCode: 2, signal: null, stdout: '', stderr: 'boom' });
       const { transport, scratchDirs } = buildHarness({ spawn });
-      await expect(transport(BASE_REQUEST)).rejects.toThrow(/exit code 2: boom/);
+      await expect(transport(BASE_REQUEST)).rejects.toThrow(/exit code 2/);
       await expect(access(scratchDirs[0])).rejects.toThrow();
     });
 
@@ -462,7 +462,8 @@ describe('CliReviewTransport', () => {
       const failure = await captureReviewTransportError(transport);
 
       expect(failure.code).toBe('transport');
-      expect(failure.message).toContain('reviewer CLI failed with exit code 2:');
+      expect(failure.message).toContain('reviewer CLI failed with exit code 2');
+      expect(failure.message).not.toContain('boom');
       expect(failure.diagnostic).toEqual({
         exitCode: 2,
         timedOut: false,
@@ -617,6 +618,61 @@ describe('CliReviewTransport', () => {
 
       expect(failure.diagnostic?.stderr ?? '').not.toContain(errorText);
       expect(JSON.stringify(failure.diagnostic) ?? '').not.toContain('/private/client/path');
+    });
+
+    it('the failure message never carries stderr, a path or the outcome error text', async () => {
+      const stderr = 'cannot read /private/client/secret.txt';
+      const spawn: CliReviewSpawn = async () => ({
+        exitCode: 3,
+        signal: null,
+        stdout: '',
+        stderr,
+      });
+      const { transport } = buildHarness({ spawn });
+
+      const failure = await captureReviewTransportError(transport);
+
+      expect(failure.message).toContain('reviewer CLI failed with exit code 3');
+      expect(failure.message).not.toContain('secret');
+      expect(failure.message).not.toContain('/private/client');
+      // The bounded diagnostic still carries the stderr for the screened archive.
+      expect(failure.diagnostic?.stderr).toBe(stderr);
+
+      const errorSpawn: CliReviewSpawn = async () => ({
+        exitCode: null,
+        signal: null,
+        stdout: '',
+        stderr: '',
+        error: 'spawn grok ENOENT at /private/client/path',
+        errorCode: 'ENOENT',
+      });
+      const errorTransport = buildHarness({ spawn: errorSpawn }).transport;
+
+      const errorFailure = await captureReviewTransportError(errorTransport);
+
+      expect(errorFailure.message).toContain('reviewer CLI failed with exit code null');
+      expect(errorFailure.message).not.toContain('/private/client');
+      expect(errorFailure.message).not.toContain('ENOENT');
+    });
+
+    it('the unavailable reason of a failed CLI review carries no stderr and no path', async () => {
+      const spawn: CliReviewSpawn = async () => ({
+        exitCode: 2,
+        signal: null,
+        stdout: '',
+        stderr: 'cannot read /private/client/secret.txt',
+      });
+      const { transport } = buildHarness({ spawn });
+      const adapter = new IndependentReviewAdapter({ runReview: transport });
+
+      const result = await adapter.runIndependentReview(BASE_REQUEST);
+
+      expect(result.outcome).toBe('unavailable');
+      if (result.outcome === 'unavailable') {
+        expect(result.reason).toContain('reviewer CLI failed with exit code 2');
+        expect(result.reason).not.toContain('secret');
+        expect(result.reason).not.toContain('/private/client');
+      }
     });
   });
 
