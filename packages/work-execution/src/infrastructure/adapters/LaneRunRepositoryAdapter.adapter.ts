@@ -191,6 +191,13 @@ export function parseLaneRunStateRecord(raw: unknown): LaneRunRecord | undefined
 
 export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
   private readonly inMemoryRuns = new Map<string, LaneRunRecord>();
+  /**
+   * The parsed store as of one file identity. Every write replaces the file by
+   * an atomic rename, so a changed identity means changed content; a match
+   * skips the full-file parse that otherwise runs inside every locked write
+   * and makes concurrent writers queue past the lock timeout.
+   */
+  private diskCache: { readonly signature: string; readonly records: Map<string, LaneRunRecord> } | null = null;
 
   constructor(private readonly options: LaneRunRepositoryAdapterOptions = {}) {
     const { fileName } = options;
@@ -369,6 +376,7 @@ export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
           .sort((left, right) => left.runId.localeCompare(right.runId))
           .map(copy);
         await writeJsonAtomically(target, list);
+        await this.rememberDisk(target, records);
         return { outcome: 'saved', record: copy(saved) };
       }
       return result;
@@ -392,14 +400,35 @@ export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
     return join(stateDir, name);
   }
 
+  private async fileSignature(target: string): Promise<string | null> {
+    try {
+      const stat = await fs.stat(target, { bigint: true });
+      return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Remember the records just written (the caller holds the store lock). */
+  private async rememberDisk(target: string, records: Map<string, LaneRunRecord>): Promise<void> {
+    const signature = await this.fileSignature(target);
+    this.diskCache = signature === null ? null : { signature, records: new Map(records) };
+  }
+
   private async readRecordsFromDisk(
     target: string,
     mode: 'store' | 'peek' = 'store',
   ): Promise<Map<string, LaneRunRecord>> {
     const records = new Map<string, LaneRunRecord>();
     const noWrite = mode === 'peek' || this.options.readOnly === true;
+    // The signature is taken before the read: a file replaced in between only
+    // makes the next lookup miss, never serve stale records.
+    const signature = !noWrite ? await this.fileSignature(target) : null;
     const finishRead = noteStateRead('lane-runs');
     try {
+      if (signature !== null && this.diskCache?.signature === signature) {
+        return new Map(this.diskCache.records);
+      }
       let buffer: Buffer;
       if (noWrite) {
         // One bounded, no-follow read: a symlink, a non-regular file or an
@@ -438,6 +467,9 @@ export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
       }
       for (const item of inspection.records) {
         records.set(item.runId, item);
+      }
+      if (signature !== null) {
+        this.diskCache = { signature, records: new Map(records) };
       }
       return records;
     } finally {
