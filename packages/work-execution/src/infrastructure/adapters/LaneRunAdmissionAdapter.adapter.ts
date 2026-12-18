@@ -95,7 +95,7 @@ export interface LaneRunAdmissionAdapterOptions {
   readonly admissionSerializer?: AdmissionSerializer;
   /**
    * F4: the number of review seats. A first start is deferred (`no-capacity`, a wait) while the
-   * unfinished reviews outnumber this times 3. Absent: no review queue cap. `reserveFirst` only.
+   * unfinished reviews outnumber this times 3. Absent, or `0`: no review queue cap. `reserveFirst` only.
    */
   readonly reviewSeatCount?: number;
   /** F4: replaces the seat count times 3 as the review queue threshold. Read only with `reviewSeatCount`. */
@@ -560,10 +560,12 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     if (blockers.runIds.length > 0 || blockers.attemptIds.length > 0) {
       return { blocked: true, blockers };
     }
-    // F4: the unfinished reviews, from the same active runs; a parked run is waiting, not reviewing.
+    // F4: the unfinished reviews; F4b: only slot-holding runs — an orphaned
+    // review-state record without a held reservation runs nothing and neither
+    // inflates the depth nor blocks a first start. A parked run is waiting, not reviewing.
     const reviewRunIds = [
       ...new Set(
-        candidates
+        counting
           .filter((entry) => (LANE_RUN_REVIEW_STATES as readonly LaneRunStateValue[]).includes(entry.state))
           .map((entry) => entry.run.runId),
       ),

@@ -23,6 +23,10 @@ export function reviewQueueCap(depth: number, seatCount: number, override: numbe
   if (!isCount(depth) || !isCount(seatCount) || (override !== undefined && !isCount(override))) {
     return 'defer';
   }
+  // F4b: `seatCount` 0 means no review-seat cap is configured, never "block all".
+  if (seatCount === 0) {
+    return 'admit';
+  }
   const threshold = override ?? seatCount * REVIEWS_PER_SEAT;
   return depth > threshold ? 'defer' : 'admit';
 }
