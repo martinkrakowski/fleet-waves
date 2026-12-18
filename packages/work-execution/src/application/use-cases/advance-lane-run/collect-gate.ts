@@ -286,7 +286,7 @@ async function journalSpentKeyEntry(
  * fails closed: the count reads at the bound and the run parks on the first
  * refusal. Null only under the bound after a recorded refusal; a list or
  * refusal-write failure parks, and so does a journal without `appendJournalEntry`.
- * A park that cannot be saved is a typed refusal. Never throws.
+ * A park that cannot be saved, or whose save throws, is a typed `save-refused` refusal (never `journal-refused`). Never throws.
  */
 async function parkOnSpentCollectKey(
   ctx: AdvanceStepContext,
@@ -301,7 +301,7 @@ async function parkOnSpentCollectKey(
     try {
       return await performPark(ctx, record, 'intent-key-spent', null, gathered.facts.state, request);
     } catch {
-      return { outcome: 'refused', reason: 'journal-refused' };
+      return { outcome: 'refused', reason: 'save-refused' };
     }
   };
   if (journal.appendJournalEntry === undefined) {
