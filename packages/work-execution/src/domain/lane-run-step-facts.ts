@@ -395,6 +395,36 @@ export function laneRunGateUnknown(
   return { retry: latest.retry, operatorAbandoned: result.reasonCode === LANE_RUN_INTENT_ABANDONED_REASON_CODE };
 }
 
+/**
+ * CB49: the retry ordinal a `push` may take at `head12` in `round`. Non-null only when the push intent with the
+ * highest retry there was closed by an operator (`intent-abandoned-by-operator`, the resume of an ambiguous or
+ * uncertain push park); any other final result keeps the key spent. The caller's PR read (the PR still shows another
+ * head) is the proof the push did not land. Null once `/retry1` exists: exactly one retry.
+ */
+export function laneRunPushRetry(
+  entries: readonly LaneRunJournalEntryRecord[], runId: string, round: number, head12: string | null,
+): number | null {
+  if (head12 === null) {
+    return null;
+  }
+  let latest: { readonly key: string; readonly retry: number } | null = null;
+  for (const { entry, parsed } of stepIntentsOf(entries, runId)) {
+    if (parsed.step !== 'push' || parsed.round !== round || parsed.head12 !== head12 || entry.key === null) {
+      continue;
+    }
+    const retry = parsed.retry ?? 0;
+    if (latest === null || retry > latest.retry) {
+      latest = { key: entry.key, retry };
+    }
+  }
+  // Exactly one retry: after `/retry1` the key family is spent for good.
+  if (latest === null || latest.retry !== 0) {
+    return null;
+  }
+  const result = finalResultOf(entries, latest.key);
+  return result !== null && result.reasonCode === LANE_RUN_INTENT_ABANDONED_REASON_CODE ? 1 : null;
+}
+
 /** GU2: the bounded operator-driven gate retry a resume of a run parked from `gating` may mint. */
 export type GateFailedRetryPlan =
   | { readonly kind: 'none' }

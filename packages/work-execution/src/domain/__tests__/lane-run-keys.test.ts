@@ -269,11 +269,18 @@ describe('key builders', () => {
     [{ ...BASE_PARTS, step: 'gate', head12: null }, 'LaneRun key head does not match its step'],
     [{ ...BASE_PARTS, retry: 0 }, 'LaneRun key retry must be an integer from 1 to 9'],
     [{ ...BASE_PARTS, step: 'merge', retry: 1 }, 'LaneRun key retry is not allowed for a one-way step'],
+    [{ ...BASE_PARTS, step: 'push', attemptOrdinal: null, head12: HEAD12, retry: 2 }, 'LaneRun key retry for a push must be exactly 1'],
+    [{ ...BASE_PARTS, step: 'push', attemptOrdinal: null, head12: HEAD12, retry: 9 }, 'LaneRun key retry for a push must be exactly 1'],
   ];
 
   it.each(refusalRows)('refuses step parts %j with %s', (parts, message) => {
     const result = buildLaneRunStepKey(parts as LaneRunStepKeyParts);
     expect(result).toEqual({ ok: false, error: message });
+  });
+
+  it('builds a push key with retry 1 only', () => {
+    const result = buildLaneRunStepKey({ ...BASE_PARTS, step: 'push', attemptOrdinal: null, head12: HEAD12, retry: 1 } as LaneRunStepKeyParts);
+    expect(result.ok).toBe(true);
   });
 
   it('returns the invalid result without throwing for non-object input', () => {

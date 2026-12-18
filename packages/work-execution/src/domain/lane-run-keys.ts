@@ -224,7 +224,12 @@ function stepKeyError(parts: LaneRunStepKeyParts): string | null {
       ? 'LaneRun key retry must be an integer from 1 to 99'
       : 'LaneRun key retry must be an integer from 1 to 9';
   }
-  if (retry !== null && (LANE_RUN_ONE_WAY_STEPS as readonly LaneRunKeyStep[]).includes(step)) {
+  // A `push` publishes an already collected head and is idempotent for it; an operator-abandoned push intent
+  // whose PR still shows another head may take exactly one proof-gated retry key (`/retry1`). Every other one-way step stays retry-free.
+  if (retry !== null && step === 'push' && retry !== 1) {
+    return 'LaneRun key retry for a push must be exactly 1';
+  }
+  if (retry !== null && step !== 'push' && (LANE_RUN_ONE_WAY_STEPS as readonly LaneRunKeyStep[]).includes(step)) {
     return 'LaneRun key retry is not allowed for a one-way step';
   }
   return null;
