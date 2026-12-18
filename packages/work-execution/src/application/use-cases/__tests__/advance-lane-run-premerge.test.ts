@@ -1247,6 +1247,38 @@ describe('force stop over an unread premerge wait intent (FS, BL08p)', () => {
     expect(laneRunJournalState(entries, RUN_ID)).toBe('merging');
   });
 
+  it('graceful stop on a parked run over an unread premerge intent reaches stopped in one pass and records the intent abandoned', async () => {
+    const harness = await mergingHarness(
+      runRecord({ parkCount: 1, parked: { reason: 'step-refused', qualifier: 'merge', parkedFrom: 'merging', questionId: null } }),
+    );
+    await conduct(harness, 'parked', NOW);
+    await appendIntent(harness, premergeKey(), null, NOW);
+    await appendStopIntent(harness, 'graceful', LATER);
+
+    expect(await advance(harness, { nowIso: LATER })).toEqual({ outcome: 'entered', state: 'stopped' });
+
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    const finals = finalResultsOn(entries, premergeKey());
+    expect(finals).toHaveLength(1);
+    expect(finals[0]).toMatchObject({ outcome: 'overtaken', reasonCode: 'intent-abandoned-by-operator' });
+    expect(laneRunJournalPendingIntent(entries, RUN_ID)).toBeNull();
+    expect(laneRunJournalState(entries, RUN_ID)).toBe('stopped');
+  });
+
+  it('graceful stop on a halted-reason park closes the intent, leaves the halt park, and stops on the next pass', async () => {
+    const harness = await mergingHarness(
+      runRecord({ parkCount: 1, parked: { reason: 'halted', qualifier: null, parkedFrom: 'merging', questionId: null } }),
+    );
+    await conduct(harness, 'parked', NOW);
+    await appendIntent(harness, premergeKey(), null, NOW);
+    await appendStopIntent(harness, 'graceful', LATER);
+
+    expect(await advance(harness, { nowIso: LATER })).toEqual({ outcome: 'entered', state: 'merging' });
+    expect(await advance(harness, { nowIso: LATER })).toEqual({ outcome: 'entered', state: 'stopped' });
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(finalResultsOn(entries, premergeKey())[0]).toMatchObject({ outcome: 'overtaken', reasonCode: 'intent-abandoned-by-operator' });
+  });
+
   it('force stop over an unread premerge wait intent returns journal-refused when closing the intent fails', async () => {
     const harness = await mergingHarness();
     expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });

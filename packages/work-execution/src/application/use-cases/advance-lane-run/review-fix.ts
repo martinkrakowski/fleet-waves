@@ -26,6 +26,7 @@ import {
   LANE_RUN_STALE_BASE_MAX_ATTEMPTS,
   laneRunFreshReviewFact,
   laneRunReviewGenerationIntentCount,
+  laneRunReviewKeyCitationRequested,
   laneRunReviewKeyFailed,
   LANE_RUN_REVIEW_GENERATION_KEY_BUDGET,
   laneRunReviewFact,
@@ -908,6 +909,7 @@ export async function performReview(
     if (
       existingIntent !== undefined &&
       (laneRunReviewKeyFailed(entries, decision.key) ||
+        laneRunReviewKeyCitationRequested(entries, decision.key) ||
         laneRunReviewIntentIgnored(entries, record.runId, decision.key, existingIntent.recordedAtIso))
     ) {
       const parsed = parseLaneRunKey(decision.key);

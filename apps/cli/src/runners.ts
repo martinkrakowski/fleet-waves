@@ -1,7 +1,10 @@
 /**
- * `fleet-v2 runners list [--json]`: the registered pull runners next to the age of
- * their last authenticated pull, read from `GET /v1/runners`. Read-only: it writes
- * nothing, and every failure is a fixed reason code, never a path, URL, token or
+ * `fleet-v2 runners list [--json]` and `fleet-v2 runners doctor [--json]`:
+ * `list` shows the registered pull runners next to the age of their last
+ * authenticated pull, read from `GET /v1/runners`; `doctor` runs the runner
+ * registry health checks and prints one line per check. Both are read-only:
+ * they write nothing, take no driver lock, open no connection to a runner
+ * host, and every failure is a fixed reason code, never a path, URL, token or
  * raw error message. Anything short of a complete answer is `unknown` or
  * `refused` and exits 1.
  */
@@ -9,14 +12,23 @@
 import { Buffer } from 'node:buffer';
 import { types } from 'node:util';
 
-import { readRunnerRegistryFile, type RunnerRegistryEntry } from '@fleet/onboarding';
+import {
+  checkRunnerRegistry,
+  readRunnerRegistryFile,
+  type DoctorLine,
+  type RunnerDoctorProbes,
+  type RunnerRegistryEntry,
+  type RunnerRegistryResult,
+} from '@fleet/onboarding';
 
-import type { CliIo } from './index.js';
+import { formatDoctorLine, type CliIo } from './index.js';
 
-export const RUNNERS_HELP = `Usage: fleet-v2 runners list [--json]
-  runners list [--json]   list the registered runners with the age of their last pull (read-only)
+export const RUNNERS_HELP = `Usage: fleet-v2 runners list [--json] | fleet-v2 runners doctor [--json]
+  runners list [--json]     list the registered runners with the age of their last pull (read-only)
+  runners doctor [--json]   run the runner registry health checks, one line per check (read-only)
 Environment: FLEET_RUNNER_REGISTRY_PATH (absolute registry file), FLEET_API_URL (http or https base URL).
-Exit codes: 0 every registered runner has a heartbeat age, 1 refused or unknown, 2 usage error.`;
+Exit codes: 0 every check passed, 1 refused, unknown or failed check, 2 usage error. The credential-mode
+check is never probed here, stays UNKNOWN and is excluded from the verdict.`;
 
 export const RUNNERS_FETCH_TIMEOUT_MS = 5000;
 export const RUNNERS_MAX_RESPONSE_BYTES = 262_144;
@@ -69,7 +81,10 @@ export function runnersHelpRequested(argv: readonly string[]): boolean {
     const first: unknown = argv[0];
     if (typeof first !== 'string') return false;
     if (HELP_TOKENS.includes(first)) return true;
-    return first === 'list' && argv.length === 2 && (argv[1] === '--help' || argv[1] === '-h');
+    if (first === 'list' || first === 'doctor') {
+      return argv.length === 2 && (argv[1] === '--help' || argv[1] === '-h');
+    }
+    return false;
   } catch {
     return false;
   }
@@ -307,6 +322,89 @@ async function buildReport(options: RunnersCliOptions): Promise<ListReport> {
   return { outcome: 'ok', runners };
 }
 
+interface DoctorReport {
+  readonly lines: readonly DoctorLine[];
+  readonly exitCode: 0 | 1;
+}
+
+const FALLBACK_CREDENTIAL_SUBJECT = 'runner';
+
+/**
+ * A credential path never leaves this command: the subject of every
+ * `credential` line is replaced by the owning runner's id, or the fixed text
+ * `runner` when no registry entry matches.
+ */
+function credentialSubjectReplaced(doctorLine: DoctorLine, entries: readonly RunnerRegistryEntry[]): DoctorLine {
+  if (doctorLine.scope !== 'credential') return doctorLine;
+  const owner = entries.find((entry) => entry.credentialFile === doctorLine.subject);
+  return { ...doctorLine, subject: owner === undefined ? FALLBACK_CREDENTIAL_SUBJECT : owner.runnerId };
+}
+
+// The credential file lives on a runner host this read-only command never
+// contacts, so the probe always rejects and the line stays UNKNOWN.
+const rejectFileMode = async (): Promise<never> => {
+  throw new Error('credential file mode is not probed by a read-only command');
+};
+
+function doctorExit(lines: readonly DoctorLine[]): 0 | 1 {
+  return lines.every((doctorLine) => doctorLine.scope === 'credential' || doctorLine.status === 'PASS') ? 0 : 1;
+}
+
+async function buildDoctorReport(options: RunnersCliOptions): Promise<DoctorReport> {
+  const env = options.env ?? process.env;
+  const registryPath = env.FLEET_RUNNER_REGISTRY_PATH;
+  let registryResult: RunnerRegistryResult = { ok: false, reason: 'missing' };
+  let entries: readonly RunnerRegistryEntry[] = [];
+  if (typeof registryPath === 'string' && registryPath.trim().length > 0) {
+    const registry = await readRunnerRegistryFile(registryPath);
+    if (registry.ok) {
+      registryResult = { ok: true, registry: registry.registry };
+      entries = registry.registry.runners;
+    } else {
+      registryResult = { ok: false, reason: registry.reason };
+    }
+  }
+
+  // One fetch, one clock reading taken after it; when it fails, or
+  // FLEET_API_URL is missing or invalid, no heartbeat probe is offered and
+  // every heartbeat line is UNKNOWN.
+  let heartbeatMs: RunnerDoctorProbes['runnerHeartbeatMs'] | undefined;
+  let doctorOptions: { readonly nowMs: () => number } | undefined;
+  if (registryResult.ok) {
+    const token = typeof options.token === 'string' && options.token.length > 0 ? options.token : undefined;
+    const endpoint = resolveRunnersEndpoint(env.FLEET_API_URL, token !== undefined);
+    if (endpoint.ok) {
+      const fetched = await fetchRunnerHeartbeats((env.FLEET_API_URL as string).trim(), {
+        ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
+        ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+        ...(token === undefined ? {} : { token }),
+      });
+      if (fetched.ok) {
+        const nowMs = Date.now();
+        const ages = new Map(fetched.heartbeats.map((heartbeat) => [heartbeat.runnerId, heartbeat.ageMs] as const));
+        heartbeatMs = async (runnerId) => {
+          const age = ages.get(runnerId);
+          return age === undefined ? undefined : nowMs - age;
+        };
+        doctorOptions = { nowMs: () => nowMs };
+      }
+    }
+  }
+
+  const probes: RunnerDoctorProbes = {
+    fileMode: rejectFileMode,
+    ...(heartbeatMs === undefined ? {} : { runnerHeartbeatMs: heartbeatMs }),
+  };
+  const lines = (await checkRunnerRegistry(registryResult, probes, doctorOptions)).map((doctorLine) =>
+    credentialSubjectReplaced(doctorLine, entries),
+  );
+  return { lines, exitCode: doctorExit(lines) };
+}
+
+function renderDoctor(lines: readonly DoctorLine[], json: boolean): string {
+  return `${lines.map((doctorLine) => (json ? JSON.stringify(doctorLine) : formatDoctorLine(doctorLine))).join('\n')}\n`;
+}
+
 export async function runnersCommand(
   argv: readonly string[],
   io: CliIo,
@@ -316,10 +414,16 @@ export async function runnersCommand(
     io.stdout(`${RUNNERS_HELP}\n`);
     return 0;
   }
-  if (argv[0] !== 'list') return usage(io);
+  if (argv[0] !== 'list' && argv[0] !== 'doctor') return usage(io);
   const flags = argv.slice(1);
   if (flags.length > 1 || (flags.length === 1 && flags[0] !== '--json')) return usage(io);
+  const json = flags.length === 1;
+  if (argv[0] === 'doctor') {
+    const report = await buildDoctorReport(options);
+    io.stdout(renderDoctor(report.lines, json));
+    return report.exitCode;
+  }
   const report = await buildReport(options);
-  io.stdout(render(report, flags.length === 1));
+  io.stdout(render(report, json));
   return report.outcome === 'ok' ? 0 : 1;
 }
