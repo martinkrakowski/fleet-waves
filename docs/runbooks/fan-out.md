@@ -45,9 +45,9 @@ There is no second switch. A brief alone never turns fan-out on: the brief reque
 
 Edit the operator's v2 installation file directly. The file may be at an installation path such as `installation/fleet.json`, or be the file named by `FLEET_INSTALLATION_FILE`. The `fleet-v2 policy` command currently manages `auto-merge` only; it has no fan-out subcommand.
 
-For best-of-N, the installation block can be:
+For best-of-N, the installation block can use this template. The angle-bracketed budget is a placeholder, so the example is intentionally outside valid JSON:
 
-```json
+```text
 {
   "policy": {
     "fanOut": {
@@ -56,14 +56,14 @@ For best-of-N, the installation block can be:
         "enabled": true,
         "n": 2,
         "tiers": [1],
-        "budgetUsd": 25
+        "budgetUsd": <operator-approved-positive-finite-number>
       }
     }
   }
 }
 ```
 
-Replace the illustrative budget with the operator-approved threshold. The `policy.fanOut` fields are:
+Replace the placeholder with the operator-approved positive finite threshold before using the example. The `policy.fanOut` fields are:
 
 - `mode`: required within a present block; exactly `"off"` or `"on"`. Its default is off when the whole block is absent.
 - `bestOfN.enabled`: required when the `bestOfN` child is present; it must be a boolean. A child with `enabled: true` is allowed only when `mode` is `"on"`.
