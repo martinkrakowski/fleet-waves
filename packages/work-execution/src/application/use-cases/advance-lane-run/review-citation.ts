@@ -79,6 +79,15 @@ export async function citationDecisionOf(
     return { reReview: false, stands: false };
   }
   const citation = await citationCheckOf(ctx, runId, prior, head, receipt.findings);
+  const parsed = parseLaneRunKey(reviewedKey);
+  if (
+    citation === 'reReview' &&
+    (parsed === null || parsed.kind !== 'step' || (parsed.retry !== null && parsed.retry >= 1))
+  ) {
+    // A retry key is the seat's last intent: another review-unknown there would park the run as
+    // ambiguous instead of sending the valid blockers to a fix round.
+    return { reReview: false, stands: false };
+  }
   const nextKey = nextReviewKeyOf(reviewedKey);
   if (citation === 'reReview' && (nextKey === null || !(await supersedeReceipt(ctx, prior, head, receipt.receiptId, nextKey)))) {
     // Without the supersede the discarded receipt would keep blocking acceptance after a passing
@@ -112,10 +121,17 @@ async function supersedeReceipt(
   }
 }
 
-/** The key the decider's one retry will give the re-review: the reviewed key with its retry bumped. */
+/**
+ * The key the decider's one retry will give the re-review: the reviewed key with its retry bumped.
+ * Null when the key is not a step key or is itself a retry; the seat's one retry is already spent.
+ */
 function nextReviewKeyOf(reviewedKey: string): string | null {
   const parsed = parseLaneRunKey(reviewedKey);
-  if (parsed === null || parsed.kind !== 'step') {
+  if (
+    parsed === null ||
+    parsed.kind !== 'step' ||
+    (parsed.retry !== null && parsed.retry >= 1)
+  ) {
     return null;
   }
   const built = buildLaneRunStepKey({ ...parsed, retry: (parsed.retry ?? 0) + 1 });
