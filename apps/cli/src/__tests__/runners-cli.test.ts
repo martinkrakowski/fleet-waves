@@ -1,7 +1,9 @@
 /**
- * `fleet-v2 runners list`: the registry file, the heartbeat fetch and the exit-code
- * contract (0 only when every registered runner has a heartbeat age; 1 for refused
- * or unknown; 2 for usage) against a real registry file and an injected fetch.
+ * `fleet-v2 runners list` and `fleet-v2 runners doctor`: the registry file, the
+ * heartbeat fetch and the exit-code contract (0 only when every registered
+ * runner has a heartbeat age, respectively every non-credential check passes;
+ * 1 for refused or unknown; 2 for usage) against a real registry file and an
+ * injected fetch.
  */
 
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -10,7 +12,9 @@ import * as path from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { runCli, type CliIo } from '../index.js';
+import type { DoctorLine } from '@fleet/onboarding';
+
+import { formatDoctorLine, runCli, type CliIo } from '../index.js';
 import {
   fetchRunnerHeartbeats,
   parseRunnerHeartbeatEnvelope,
@@ -374,9 +378,136 @@ describe('runners list', () => {
   });
 });
 
+describe('runners doctor', () => {
+  it('doctor: missing registry file reports unknown and exits 1', async () => {
+    const fetchImpl = fetchReturning(reply(ALL_HEARTBEATS));
+    const absent = await run(
+      ['doctor'],
+      options({ fetchImpl, env: { FLEET_RUNNER_REGISTRY_PATH: path.join(dir, 'absent.json') } }),
+    );
+    expect(absent.code).toBe(1);
+    expect(absent.out).toContain('UNKNOWN installation runner-registry runner-registry — runner registry unreadable: missing');
+    for (const blank of [undefined, '', '   ']) {
+      const result = await run(['doctor'], options({ fetchImpl, env: { FLEET_RUNNER_REGISTRY_PATH: blank } }));
+      expect(result.code).toBe(1);
+      expect(result.out).toContain('runner registry unreadable: missing');
+    }
+    expect(absent.out).not.toContain('PASS');
+  });
+
+  it('doctor: malformed registry file is refused and exits 1', async () => {
+    const fetchImpl = fetchReturning(reply(ALL_HEARTBEATS));
+    const result = await run(
+      ['doctor'],
+      options({ fetchImpl, env: { FLEET_RUNNER_REGISTRY_PATH: writeRegistry('doctor-bad.json', '{not json') } }),
+    );
+    expect(result.code).toBe(1);
+    expect(result.out).toContain('UNKNOWN installation runner-registry runner-registry — runner registry unreadable: invalid-json');
+    expect(result.out).not.toContain('PASS');
+  });
+
+  it('doctor: stale heartbeat reports failed and exits 1', async () => {
+    const fetchImpl = fetchReturning(
+      reply(envelope([
+        { runnerId: 'runner-a', ageMs: 300_000 },
+        { runnerId: 'runner-b', ageMs: 30 },
+      ])),
+    );
+    const result = await run(['doctor'], options({ fetchImpl }));
+    expect(result.code).toBe(1);
+    expect(result.out).toContain('FAIL host runner-a heartbeat-age');
+    expect(result.out).toContain('PASS host runner-b heartbeat-age');
+    expect(result.out).not.toContain('UNKNOWN host');
+  });
+
+  it('doctor: unreachable API reports unknown, never ok, and exits 1', async () => {
+    const rejecting = vi.fn(async () => {
+      throw new Error('connect ECONNREFUSED 10.1.2.3:3000 secret');
+    }) as unknown as RunnersFetch;
+    for (const env of [{ FLEET_API_URL: API }, { FLEET_API_URL: undefined }]) {
+      const result = await run(['doctor'], options({ fetchImpl: rejecting, env }));
+      expect(result.code).toBe(1);
+      expect(result.out).toContain('UNKNOWN host runner-a heartbeat-age');
+      expect(result.out).toContain('UNKNOWN host runner-b heartbeat-age');
+      expect(result.out).not.toContain('PASS host runner-a heartbeat-age');
+      expect(result.out).not.toContain('PASS host runner-b heartbeat-age');
+      expect(result.out).not.toContain('ECONNREFUSED');
+    }
+  });
+
+  it('doctor: a runner omitted from the heartbeat response reports unknown and exits 1', async () => {
+    const fetchImpl = fetchReturning(reply(envelope([{ runnerId: 'runner-a', ageMs: 10 }])));
+    const result = await run(['doctor'], options({ fetchImpl }));
+    expect(result.code).toBe(1);
+    expect(result.out).toContain('PASS host runner-a heartbeat-age');
+    expect(result.out).toContain('UNKNOWN host runner-b heartbeat-age');
+  });
+
+  it('doctor: exits 0 on a healthy registry with valid heartbeats although the credential line is UNKNOWN', async () => {
+    const fetchImpl = fetchReturning(reply(ALL_HEARTBEATS));
+    const result = await run(['doctor'], options({ fetchImpl }));
+    expect(result.code).toBe(0);
+    expect(result.out).toContain('PASS host runner-a heartbeat-age');
+    expect(result.out).toContain('PASS host runner-b heartbeat-age');
+    expect(result.out).toContain('UNKNOWN credential runner-a credential-mode');
+    expect(result.out).toContain('UNKNOWN credential runner-b credential-mode');
+  });
+
+  it('doctor: no credential path or token appears in any output, text or json', async () => {
+    for (const argv of [['doctor'], ['doctor', '--json']]) {
+      const fetchImpl = fetchReturning(reply(ALL_HEARTBEATS));
+      const result = await run(argv, options({ fetchImpl, token: 'tok-doctor' }));
+      expect(result.out).not.toContain('/secret/credentials');
+      expect(result.out).not.toContain('.token');
+      expect(result.out).not.toContain('tok-doctor');
+      expect(result.err).not.toContain('/secret/credentials');
+      expect(result.err).not.toContain('tok-doctor');
+    }
+  });
+
+  it('doctor --json prints one JSON document per line with the credential subject replaced by the runner id', async () => {
+    const fetchImpl = fetchReturning(reply(ALL_HEARTBEATS));
+    const result = await run(['doctor', '--json'], options({ fetchImpl }));
+    expect(result.code).toBe(0);
+    const lines = result.out
+      .split('\n')
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as DoctorLine);
+    expect(lines).toHaveLength(6);
+    for (const line of lines) {
+      expect(Object.keys(line).sort()).toEqual(['check', 'detail', 'scope', 'status', 'subject']);
+    }
+    const credentials = lines.filter((line) => line.scope === 'credential');
+    expect(credentials.map((line) => [line.subject, line.check, line.status])).toEqual([
+      ['runner-a', 'credential-mode', 'UNKNOWN'],
+      ['runner-b', 'credential-mode', 'UNKNOWN'],
+    ]);
+    expect(result.out).not.toContain('/secret/credentials');
+    expect(result.out).toBe(
+      `${lines
+        .map((line) => JSON.stringify(line))
+        .join('\n')}\n`,
+    );
+    const text = await run(['doctor'], options({ fetchImpl: fetchReturning(reply(ALL_HEARTBEATS)) }));
+    expect(text.out).toBe(`${lines.map((line) => formatDoctorLine(line)).join('\n')}\n`);
+  });
+
+  it('doctor: exits 2 on an unknown flag or a duplicate --json', async () => {
+    for (const argv of [['doctor', 'extra'], ['doctor', '--yes'], ['doctor', '--json', '--json'], ['doctor', '--json', '-h']]) {
+      const fetchImpl = fetchReturning(reply(ALL_HEARTBEATS));
+      const result = await run(argv, options({ fetchImpl }));
+      expect(result.code).toBe(2);
+      expect(result.out).toBe('');
+      expect(result.err).toContain('Invalid runners arguments');
+      expect(result.err).toContain(RUNNERS_HELP);
+      expect(fetchImpl).not.toHaveBeenCalled();
+    }
+  });
+});
+
 describe('runners help and usage', () => {
   it('answers help tokens with exit 0 on stdout', async () => {
-    for (const argv of [['help'], ['--help'], ['-h'], ['list', '--help'], ['list', '-h']]) {
+    for (const argv of [['help'], ['--help'], ['-h'], ['list', '--help'], ['list', '-h'], ['doctor', '--help'], ['doctor', '-h']]) {
       expect(runnersHelpRequested(argv)).toBe(true);
       const result = await run(argv, {});
       expect(result.code).toBe(0);
@@ -388,7 +519,7 @@ describe('runners help and usage', () => {
   });
 
   it('exits 2 on unknown subcommands or invalid flags', async () => {
-    const cases = [[], ['doctor'], ['list', 'extra'], ['list', '--json', '--json'], ['list', '--yes'], ['list', '--json', 'x'], ['--json']];
+    const cases = [[], ['bogus'], ['doctor', 'extra'], ['list', 'extra'], ['list', '--json', '--json'], ['list', '--yes'], ['list', '--json', 'x'], ['--json']];
     for (const argv of cases) {
       const fetchImpl = fetchReturning(reply(ALL_HEARTBEATS));
       const result = await run(argv, options({ fetchImpl }));
