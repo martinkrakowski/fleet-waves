@@ -489,7 +489,7 @@ describe('CB26B: a spent collect key that cannot be journalled parks', () => {
       throw new Error('save failed');
     });
     const thrownResult = await advance(throwing, thrown.deps);
-    expect(thrownResult).toEqual({ outcome: 'refused', reason: 'journal-refused' });
+    expect(thrownResult).toEqual({ outcome: 'refused', reason: 'save-refused' });
     expect(thrown.parkSaves()).toBe(1);
     expect((await throwing.runRepo.get(RUN_ID))?.parked).toBeNull();
 

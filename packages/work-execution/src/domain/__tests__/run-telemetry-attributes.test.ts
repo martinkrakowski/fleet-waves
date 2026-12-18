@@ -125,7 +125,7 @@ describe('validators', () => {
 
   it.each([
     ['openrouter/z-ai/glm-5.3-flash', true],
-    ['inception/mercury-3', true],
+    ['minimax/minimax-m3.1-flash', true],
     ['a b', false],
     ['', false],
     ['/x', false],

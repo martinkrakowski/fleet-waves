@@ -20,6 +20,7 @@ import {
   laneRunGateFact,
   laneRunGateLatestRound,
   laneRunGateUnknown,
+  laneRunPushRetry,
   laneRunFixRoundGateDriven,
   laneRunMergeEnqueueFact,
   laneRunPremergePost,
@@ -41,7 +42,7 @@ import type {
 import { laneRunAttemptPhaseOf } from '../../../domain/lane-run-decider.js';
 import { implementerRoleFor } from '../../../domain/lane-run-transitions.js';
 import { stopReasonOf, type SameModelFamily } from '../../../domain/seat-selection.js';
-import { noOpFixSeatIndexesOf, selectImplementerSeatFromLane } from '../gather-seat-selection-facts.js';
+import { fixRoundSpentOf, noOpFixSeatIndexesOf, selectImplementerSeatFromLane } from '../gather-seat-selection-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
@@ -84,7 +85,9 @@ export async function manifestVerdictOf(
 /** CB42: the default no-progress cap for a running fix attempt, in minutes. */
 export const FIX_NO_PROGRESS_CAP_DEFAULT_MINUTES = 25;
 
-const NO_PROGRESS_HEAD_PATTERN = /^[0-9a-f]{40}$/;
+// A commit id is 40 lowercase hex (SHA-1) or 64 (SHA-256); the start head and the checked-out head must be
+// equal strings, so ids of different lengths never read as the same commit.
+const NO_PROGRESS_HEAD_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 /**
  * CB42: whether a running FIX attempt has run past the no-progress cap with no new
@@ -475,6 +478,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     ciFailureRecorded: laneRunCiFailureRecorded(entries, record.runId, record.round, head12),
     ...ciFixFactsOf(record, state, entries),
     ...(await ciFixAvailableOf(ctx, record, state, entries, acceptance.ci, headSha, head12)),
+    ...pushRetryFactOf(entries, record.runId, state, attempt, head12),
     pr: acceptance.pr,
     refusedStep: laneRunRefusedStep(entries, record.runId, record.round),
     collectRefusalNormalized,
@@ -483,6 +487,21 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     merge: acceptance.merge,
   };
   return { facts, deadlineUnknown, latestAttempt: latest, attemptRecords, freeSeatBar };
+}
+
+/** CB49: the push retry ordinal, read only in `pushing` (see `laneRunPushRetry`); absent otherwise. */
+function pushRetryFactOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  state: LaneRunStateValue,
+  attempt: { readonly round: number } | null,
+  head12: string | null,
+): { readonly pushRetry?: number } {
+  if (state !== 'pushing' || attempt === null) {
+    return {};
+  }
+  const retry = laneRunPushRetry(entries, runId, attempt.round, head12);
+  return retry === null ? {} : { pushRetry: retry };
 }
 
 /**
@@ -658,6 +677,7 @@ export function refreshGatheredJournalFacts(
           : head12Of(gathered.facts.premergeCarry.toHeadSha),
       ),
       mergeEnqueue: laneRunMergeEnqueueFact(entries, record.runId, record.round, head12),
+      ...pushRetryFactOf(entries, record.runId, state, attempt, head12),
       ciFailureRecorded: laneRunCiFailureRecorded(entries, record.runId, record.round, head12),
       ...ciFixFactsOf(record, state, entries),
       refusedStep: laneRunRefusedStep(entries, record.runId, record.round),
@@ -748,7 +768,7 @@ export function implementerSeatOf(
         wanted === '' || freeSeatBar.includes(wanted)
           ? -1
           : planResult.value.getSeats('fix').findIndex((seat) => seat.id === wanted);
-      return seatIndex >= 0 ? { ok: true, seatIndex } : { ok: false };
+      return seatIndex >= 0 ? { ok: true, seatIndex } : { ok: false, escalation: true };
     }
   }
   const selectionRound = fixSelectionRound(record, state, entries, attemptRecords);
@@ -758,10 +778,16 @@ export function implementerSeatOf(
   // seat or fail closed without a family comparator) reads as no seat, which
   // parks below.
   const recorded = laneRunRecordedSeatAdvance(entries, record.runId, selectionRound);
-  if (recorded.kind === 'exhausted') {
-    return { ok: false };
-  }
   const role = implementerRoleFor(selectionRound, state);
+  // CB53: a fix round spent only by transient runner failures (agy busy, runner unavailable) is not
+  // final: it parks `seat-plan-exhausted`, which a resume or the one automatic retry can recover.
+  const exhausted: LaneRunSeatFact =
+    role === 'fix' && fixRoundSpentOf(attemptRecords, entries, record.runId, selectionRound).transientOnly
+      ? { ok: false, transient: true }
+      : { ok: false };
+  if (recorded.kind === 'exhausted') {
+    return exhausted;
+  }
   if (recorded.kind === 'seat') {
     const inPlan = Number.isSafeInteger(recorded.seatIndex) &&
       recorded.seatIndex >= 0 &&
@@ -808,7 +834,7 @@ export function implementerSeatOf(
       return { ok: false, transient: true };
     }
   }
-  return { ok: false };
+  return exhausted;
 }
 
 /**

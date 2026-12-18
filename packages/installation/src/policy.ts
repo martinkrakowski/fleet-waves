@@ -1152,6 +1152,10 @@ export const CONDUCTOR_MINUTE_BOUNDS = Object.freeze({
 export const CONDUCTOR_CI_FIX_ROUNDS_BOUNDS = Object.freeze({ min: 0, max: 2 });
 export const DEFAULT_CONDUCTOR_CI_FIX_ROUNDS = 1;
 
+/** Inclusive bounds and default of `policy.conductor.maxSeatParks`: seat-unavailable parks of one run before it escalates. */
+export const CONDUCTOR_MAX_SEAT_PARKS_BOUNDS = Object.freeze({ min: 1, max: 20 });
+export const DEFAULT_CONDUCTOR_MAX_SEAT_PARKS = 3;
+
 /** C2: default minutes an approved work order may wait without a run. */
 export const DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES = 120;
 
@@ -1490,6 +1494,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     reviewSeatUnavailableWindowMinutes: 120,
     premergeMode: 'human-gate',
     ciFixRounds: DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
+    maxSeatParks: DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
     reaper: freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
   });
@@ -1559,6 +1564,13 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
   );
   if (Object.hasOwn(block, 'ciFixRounds') && ciFixRounds === undefined) {
+    return freshDefaultConductorPolicy();
+  }
+  const maxSeatParks = readBoundedInteger(
+    readOwnDataProperty(block, 'maxSeatParks'),
+    CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
+  );
+  if (Object.hasOwn(block, 'maxSeatParks') && maxSeatParks === undefined) {
     return freshDefaultConductorPolicy();
   }
   let approvedTtlMinutes: number | undefined;
@@ -1653,6 +1665,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     reviewSeatUnavailableWindowMinutes: reviewSeatUnavailableWindowMinutes ?? 120,
     premergeMode,
     ciFixRounds: ciFixRounds ?? DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
+    maxSeatParks: maxSeatParks ?? DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
     reaper: reaper ?? freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: approvedTtlMinutes ?? DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
   });

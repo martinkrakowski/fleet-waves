@@ -37,7 +37,7 @@ function location(overrides: Partial<ReviewLocation> = {}): ReviewLocation {
 function transport(generate: ApiReviewGenerate, locationOverrides: Partial<ReviewLocation> = {}) {
   return createApiReviewTransport({
     baseURL: 'http://10.0.0.1:4176/inception/v1',
-    model: 'mercury-3',
+    model: 'minimax-m3.1-flash',
     schemaEnforcement: 'native-json-schema',
     location: location(locationOverrides),
     makeNonce: () => '0123456789abcdef',
@@ -48,7 +48,7 @@ function transport(generate: ApiReviewGenerate, locationOverrides: Partial<Revie
 const request = {
   attemptId: 'att-1',
   candidateHeadSha: HEAD,
-  implementerModel: 'inception/mercury-3',
+  implementerModel: 'minimax/minimax-m3.1-flash',
   reviewerModel: 'openai/gpt-6-luna',
 };
 
@@ -175,7 +175,7 @@ describe('createApiReviewTransport: configuration is declared, never inferred', 
   it('refuses an unrecognised schemaEnforcement rather than guessing one', async () => {
     const run = createApiReviewTransport({
       baseURL: 'http://10.0.0.1:4176/inception/v1',
-      model: 'mercury-3',
+      model: 'minimax-m3.1-flash',
       // A value no operator declared: the point is that this refuses.
       schemaEnforcement: 'whatever' as never,
       location: location(),
@@ -187,7 +187,7 @@ describe('createApiReviewTransport: configuration is declared, never inferred', 
   it('refuses a missing base URL', async () => {
     const run = createApiReviewTransport({
       baseURL: '   ',
-      model: 'mercury-3',
+      model: 'minimax-m3.1-flash',
       schemaEnforcement: 'native-json-schema',
       location: location(),
       generate: answers({ result: 'pass', findings: [] }),
@@ -198,7 +198,7 @@ describe('createApiReviewTransport: configuration is declared, never inferred', 
   it('refuses when no provider call is bound', async () => {
     const run = createApiReviewTransport({
       baseURL: 'http://10.0.0.1:4176/inception/v1',
-      model: 'mercury-3',
+      model: 'minimax-m3.1-flash',
       schemaEnforcement: 'native-json-schema',
       location: location(),
     });
@@ -489,7 +489,7 @@ describe('review round 1: the defects both reviewers found', () => {
   it('the same warning is not a refusal for a seat that declared json-object', async () => {
     const run = createApiReviewTransport({
       baseURL: 'http://10.0.0.1:4176/inception/v1',
-      model: 'mercury-3',
+      model: 'minimax-m3.1-flash',
       schemaEnforcement: 'json-object',
       location: location(),
       makeNonce: () => '0123456789abcdef',
@@ -560,7 +560,7 @@ describe('review round 2: the remaining findings', () => {
   it('read-only is reported by the call, not assumed of an arbitrary callback', async () => {
     const silent = createApiReviewTransport({
       baseURL: 'http://10.0.0.1:4176/inception/v1',
-      model: 'mercury-3',
+      model: 'minimax-m3.1-flash',
       schemaEnforcement: 'native-json-schema',
       location: location(),
       makeNonce: () => '0123456789abcdef',
@@ -652,7 +652,7 @@ describe('nonce derivation from candidate head sha', () => {
     let seenPrompt = '';
     const run = createApiReviewTransport({
       baseURL: 'http://10.0.0.1:4176/inception/v1',
-      model: 'mercury-3',
+      model: 'minimax-m3.1-flash',
       schemaEnforcement: 'native-json-schema',
       location: location({ readDiff: async () => DIFF, readHead: async () => headSha }),
       makeNonce: overrides.makeNonce,
@@ -721,7 +721,7 @@ describe('nonce derivation from candidate head sha', () => {
     let seenPrompt = '';
     const run = createApiReviewTransport({
       baseURL: 'http://10.0.0.1:4176/inception/v1',
-      model: 'mercury-3',
+      model: 'minimax-m3.1-flash',
       schemaEnforcement: 'native-json-schema',
       location: location({ readDiff: async () => DIFF, readHead: async () => HEAD }),
       makeNonce: () => 'ffffffffffffffffffffffffffffffff',
@@ -949,7 +949,7 @@ describe('CO18a4: explicit review kinds, brief-verify refused', () => {
   const NONCE = '0123456789abcdef';
   const DIFF = 'diff --git a/x b/x\n+one line\n';
   const DIFF_BLOCK = wrapUntrusted({ label: 'diff', text: DIFF, nonce: NONCE });
-  const METADATA = ['Implementer model: inception/mercury-3', `Head under review: ${HEAD}`];
+  const METADATA = ['Implementer model: minimax/minimax-m3.1-flash', `Head under review: ${HEAD}`];
   const SERVED = [
     ['brief-check', 'Review kind: brief-check'],
     ['code-review', 'Review kind: code-review'],
@@ -1122,7 +1122,7 @@ describe('CO18a4: explicit review kinds, brief-verify refused', () => {
   it('a configuration refusal still comes before the kind refusal', async () => {
     const refusing = createApiReviewTransport({
       baseURL: '   ',
-      model: 'mercury-3',
+      model: 'minimax-m3.1-flash',
       schemaEnforcement: 'native-json-schema',
       location: location(),
       generate: answers({ result: 'pass', findings: [] }),
@@ -1149,7 +1149,7 @@ describe('api review usage: the token counts reach the usage callback', () => {
   ) {
     return createApiReviewTransport({
       baseURL: 'http://10.0.0.1:4176/inception/v1',
-      model: 'mercury-3',
+      model: 'minimax-m3.1-flash',
       schemaEnforcement: 'native-json-schema',
       location: location(),
       makeNonce: () => '0123456789abcdef',
@@ -1213,7 +1213,7 @@ describe('createApiReviewTransport: the telemetry event of one api review call',
     const events: ApiReviewTelemetryEvent[] = [];
     const run = createApiReviewTransport({
       baseURL: 'http://10.0.0.1:4176/inception/v1',
-      model: 'mercury-3',
+      model: 'minimax-m3.1-flash',
       schemaEnforcement: 'native-json-schema',
       location: location(extra.locationOverrides),
       makeNonce: () => '0123456789abcdef',
@@ -1239,7 +1239,7 @@ describe('createApiReviewTransport: the telemetry event of one api review call',
     );
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({
-      model: 'mercury-3', attemptId: 'att-1', kind: 'code-review', outcome: 'ok', result: 'pass', inputTokens: 11, outputTokens: 7,
+      model: 'minimax-m3.1-flash', attemptId: 'att-1', kind: 'code-review', outcome: 'ok', result: 'pass', inputTokens: 11, outputTokens: 7,
     });
     expect(events[0]!.wallSeconds).toBeGreaterThanOrEqual(0);
     expect(Number.isNaN(Date.parse(events[0]!.nowIso))).toBe(false);
@@ -1376,7 +1376,7 @@ describe('createApiReviewTransport: a failing or slow telemetry hook never chang
   const build = (onTelemetry?: (event: ApiReviewTelemetryEvent) => void | Promise<void>) =>
     createApiReviewTransport({
       baseURL: 'http://10.0.0.1:4176/inception/v1',
-      model: 'mercury-3',
+      model: 'minimax-m3.1-flash',
       schemaEnforcement: 'native-json-schema',
       location: location(),
       makeNonce: () => '0123456789abcdef',

@@ -1,7 +1,7 @@
 /**
  * UN2: the single-executor guard for the interrupted one-way forge steps
  * (`push`, `merge-enqueue`, `premerge`). One-way step keys carry no retry
- * suffix, so a key's family is the key itself: when the key's latest result is
+ * suffix (except a `push`'s single operator-gated `/retry1`), so a key's family is the key itself: when the key's latest result is
  * `uncertain`, the executor refuses to run the step again — the decider may
  * ask, but the uncertainty forbids the retry. Application-level; ports only.
  */
