@@ -3017,7 +3017,7 @@ function readConductorEscalationSeat(
 }
 
 /**
- * Refuses an escalation seat that names no declared seat, or whose model is a reviewer's model:
+ * Refuses an escalation seat that names no declared seat, is not a member of `chains.fix`, or whose model is a reviewer's model:
  * a reviewer seat is one holding a reviewer role or listed in the reviewer chains. The seat id is
  * never echoed.
  */
@@ -3030,6 +3030,11 @@ function checkEscalationSeat(
   const seat = (seats ?? []).find((candidate) => candidate.id === escalationSeat);
   if (seat === undefined) {
     errors.push('policy.conductor.escalationSeat: unknown-escalation-seat');
+    return;
+  }
+  // The conductor escalates only to a fix seat of the run's plan, which is built from `chains.fix`.
+  if (!(chains?.fix ?? []).some((step) => step.seatId === escalationSeat)) {
+    errors.push('policy.conductor.escalationSeat: escalation-seat-not-in-fix-chain');
     return;
   }
   const chainSeatIds = new Set<string>(
