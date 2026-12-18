@@ -319,6 +319,20 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
     expect(calls).toHaveLength(1);
   });
 
+  it('listWorktrees and inspectWorktreeForRemoval answer unknown for a timed-out read and for ssh exit 255', async () => {
+    const cases: Array<[Partial<CommandRunResult>, string]> = [
+      [{ exitCode: null, error: 'timeout', errorCode: 'timeout' }, 'git worktree list never answered'],
+      [{ exitCode: 255, stderr: 'ssh: connect to host lane-host: Connection refused' }, 'ssh transport unreachable'],
+    ];
+    for (const [canned, reason] of cases) {
+      const { executor, calls } = fakeExecutor({ [LIST_MARKER]: canned });
+      const adapter = new WorkspaceAdapter({ executorForRecordedHost: executorForRecordedHost(executor) });
+      expect(await adapter.listWorktrees(listRequest())).toEqual({ outcome: 'unknown', reason });
+      expect(await adapter.inspectWorktreeForRemoval(inspectRequest())).toEqual({ outcome: 'unknown', reason });
+      expect(calls).toHaveLength(2);
+    }
+  });
+
   it('listWorktrees answers unknown when git worktree list exits 0 with empty or malformed output', async () => {
     const { executor: emptyExecutor } = fakeExecutor({
       [LIST_MARKER]: { stdout: '' },
@@ -394,6 +408,33 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
     expect(joined).not.toContain(STATUS_MARKER);
     expect(joined).not.toContain(GIT_DIR_MARKER);
     expect(joined).not.toContain(DU_MARKER);
+  });
+
+  it('inspectWorktreeForRemoval reads on the recorded host\'s own executor and never on another host\'s', async () => {
+    const lane = fakeExecutor({ [LIST_MARKER]: { stdout: listWithoutWorktree() } });
+    const solstice = fakeExecutor({ [LIST_MARKER]: { stdout: listWithoutWorktree() } });
+    const adapter = new WorkspaceAdapter({
+      executorForRecordedHost: (recorded) =>
+        recorded?.hostName === 'solstice'
+          ? { ok: true, executor: solstice.executor }
+          : { ok: true, executor: lane.executor },
+    });
+    const result = await adapter.inspectWorktreeForRemoval(
+      inspectRequest({ recordedHost: { ...RECORDED_HOST, hostName: 'solstice', host: 'sol' } }),
+    );
+    expect(result).toEqual({ outcome: 'refused', reason: 'not-a-linked-worktree' });
+    expect(solstice.calls.length).toBeGreaterThan(0);
+    expect(lane.calls).toEqual([]);
+  });
+
+  it('inspectWorktreeForRemoval answers unknown and runs nothing when the recorded host does not resolve', async () => {
+    const { executor, calls } = fakeExecutor({ [LIST_MARKER]: { stdout: worktreeListWith() } });
+    const adapter = new WorkspaceAdapter({ executorForRecordedHost: executorForRecordedHost(executor) });
+    const result = await adapter.inspectWorktreeForRemoval(
+      inspectRequest({ recordedHost: { ...RECORDED_HOST, hostName: 'solstice', host: 'sol' } }),
+    );
+    expect(result).toEqual({ outcome: 'unknown', reason: 'no executor for the read' });
+    expect(calls).toEqual([]);
   });
 
   it('inspectWorktreeForRemoval refuses invalid-request for a relative worktreePath and runs no command', async () => {

@@ -10,7 +10,8 @@ import type { LaneRunGatingView } from '../ports/in/InspectLaneRunsPort.in-port.
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 
-const GATE_RUN_SCAN_MAX = 9;
+// Runs 0..9 are the whole gate or its fast phase; 10..19 are the slow phase of a two-phase gate.
+const GATE_RUN_SCAN_MAX = 19;
 const NAME_MAX_CHARS = 200;
 const WITHHELD_NAME = 'name withheld';
 

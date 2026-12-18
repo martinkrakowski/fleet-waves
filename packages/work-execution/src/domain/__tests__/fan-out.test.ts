@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
+import { types } from 'node:util';
+
 import type { IsProxy } from '@fleet/shared';
 
 import {
@@ -13,7 +15,7 @@ import {
 // ---------------------------------------------------------------------------
 
 const validSeatPlan = {
-  impl_a: { tool: 'opencode', model: 'acme/mercury-3' },
+  impl_a: { tool: 'opencode', model: 'acme/minimax-m3.1-flash' },
   impl_b: { tool: 'opencode', model: 'acme/argon-4' },
   impl_c: { tool: 'opencode', model: 'acme/glm-5.3' },
 };
@@ -132,8 +134,8 @@ describe('fan-out seat selection', () => {
 
   it('skips a seat whose model family an earlier selected seat already has', () => {
     const sameFamily = {
-      impl_a: { tool: 'opencode', model: 'acme/mercury-3' },
-      impl_b: { tool: 'opencode', model: 'acme/mercury-4' },
+      impl_a: { tool: 'opencode', model: 'acme/minimax-m3.1-flash' },
+      impl_b: { tool: 'opencode', model: 'acme/minimax-m3.1-pro' },
       impl_c: { tool: 'opencode', model: 'acme/argon-4' },
     };
     expect(selectFanOutSeats(sameFamily, neverProxy)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_c'] });
@@ -141,8 +143,8 @@ describe('fan-out seat selection', () => {
 
   it('treats a provider prefix and a variant suffix as the same family', () => {
     const variants = {
-      impl_a: { tool: 'opencode', model: 'openrouter/mercury-3:free' },
-      impl_b: { tool: 'opencode', model: 'mercury-4#high' },
+      impl_a: { tool: 'opencode', model: 'openrouter/minimax-m3.1-flash:free' },
+      impl_b: { tool: 'opencode', model: 'minimax-m3.1-pro#high' },
       impl_c: { tool: 'opencode', model: 'acme/argon-4' },
     };
     expect(selectFanOutSeats(variants, neverProxy)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_c'] });
@@ -150,8 +152,8 @@ describe('fan-out seat selection', () => {
 
   it('refuses when fewer than N distinct families are eligible', () => {
     const oneFamily = {
-      impl_a: { tool: 'opencode', model: 'acme/mercury-3' },
-      impl_b: { tool: 'opencode', model: 'acme/mercury-4' },
+      impl_a: { tool: 'opencode', model: 'acme/minimax-m3.1-flash' },
+      impl_b: { tool: 'opencode', model: 'acme/minimax-m3.1-pro' },
     };
     expect(selectFanOutSeats(oneFamily, neverProxy)).toEqual({ kind: 'fan-out-seats-exhausted' });
     expect(selectFanOutSeats(oneFamily, neverProxy, 3)).toEqual({ kind: 'fan-out-seats-exhausted' });
@@ -240,7 +242,7 @@ describe('fan-out prototype-polluting keys', () => {
     ).toEqual({ kind: 'split-invalid' });
     expect(
       selectFanOutSeats({
-        impl_a: { tool: 'opencode', model: 'acme/mercury-3', extra: [{ constructor: 1 }] },
+        impl_a: { tool: 'opencode', model: 'acme/minimax-m3.1-flash', extra: [{ constructor: 1 }] },
       }, neverProxy),
     ).toEqual({ kind: 'invalid-input' });
   });
@@ -262,7 +264,7 @@ describe('fan-out prototype-polluting keys', () => {
 
 describe('fan-out hostile input', () => {
   it('accepts the valid controls the refusal tests below are measured against', () => {
-    expect(selectFanOutSeats(validSeatPlan, neverProxy).kind).toBe('ok');
+    expect(selectFanOutSeats(validSeatPlan, neverProxy)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_b'] });
     expect(selectFanOutWinner(validCandidateList, neverProxy).kind).toBe('ok');
     expect(planAutoSplit(validSplit, neverProxy).kind).toBe('ok');
   });
@@ -335,6 +337,95 @@ describe('fan-out hostile input', () => {
     }
     expect(selectFanOutSeats(wide, neverProxy)).toEqual({ kind: 'invalid-input' });
     expect(planAutoSplit(wide, neverProxy)).toEqual({ kind: 'split-invalid' });
+  });
+
+  // -------------------------------------------------------------------------
+  // The optional sameFamily callback: refused when not a non-Proxy function,
+  // never invoked before that check, and used in place of the default equality.
+  // -------------------------------------------------------------------------
+
+  it('refuses Proxy-wrapped sameFamily function in selectFanOutSeats without invoking trap', () => {
+    const observed: string[] = [];
+    const hostile = new Proxy(() => false, {
+      apply() {
+        observed.push('apply');
+        throw new Error('boom');
+      },
+    });
+    const result = selectFanOutSeats(validSeatPlan, types.isProxy, 2, hostile);
+    expect(result).toEqual({ ok: false, reason: 'invalid-input', detail: 'sameFamily must be a non-Proxy function' });
+    expect(observed).toEqual([]);
+  });
+
+  it('refuses a revoked function Proxy as sameFamily with a typed refusal instead of throwing', () => {
+    const { proxy, revoke } = Proxy.revocable(() => false, {});
+    revoke();
+    const refusal = { ok: false, reason: 'invalid-input', detail: 'sameFamily must be a non-Proxy function' };
+    expect(() => selectFanOutSeats(validSeatPlan, types.isProxy, 2, proxy)).not.toThrow();
+    expect(selectFanOutSeats(validSeatPlan, types.isProxy, 2, proxy)).toEqual(refusal);
+  });
+
+  it('refuses a null and a non-function sameFamily value with the same typed refusal', () => {
+    for (const bad of [null, 5, 'same', { call: () => false }] as unknown[] ) {
+      expect(selectFanOutSeats(validSeatPlan, neverProxy, 2, bad as never)).toEqual({
+        ok: false,
+        reason: 'invalid-input',
+        detail: 'sameFamily must be a non-Proxy function',
+      });
+    }
+  });
+
+  it('refuses a sameFamily callback when the detector throws or answers anything but false', () => {
+    const refusal = { ok: false, reason: 'invalid-input', detail: 'sameFamily must be a non-Proxy function' };
+    let invoked = 0;
+    const callback = () => {
+      invoked += 1;
+      return false;
+    };
+    const throwingDetector = ((value: unknown) => {
+      if (typeof value === 'function') {
+        throw new Error('boom');
+      }
+      return false;
+    }) as IsProxy;
+    const truthyDetector = ((value: unknown) => (typeof value === 'function' ? 'yes' : false)) as unknown as IsProxy;
+    expect(() => selectFanOutSeats(validSeatPlan, throwingDetector, 2, callback)).not.toThrow();
+    expect(selectFanOutSeats(validSeatPlan, throwingDetector, 2, callback)).toEqual(refusal);
+    expect(selectFanOutSeats(validSeatPlan, truthyDetector, 2, callback)).toEqual(refusal);
+    expect(invoked).toBe(0);
+  });
+
+  it('returns a typed invalid-input result when the sameFamily callback throws', () => {
+    const throwing = () => {
+      throw new Error('boom');
+    };
+    expect(() => selectFanOutSeats(validSeatPlan, neverProxy, 2, throwing)).not.toThrow();
+    expect(selectFanOutSeats(validSeatPlan, neverProxy, 2, throwing)).toEqual({ kind: 'invalid-input' });
+  });
+
+  it('uses the default family equality when sameFamily is undefined', () => {
+    const near = {
+      impl_a: { tool: 'opencode', model: 'acme/minimax-m3.1-flash' },
+      impl_b: { tool: 'opencode', model: 'acme/minimax-m3.1-pro' },
+      impl_c: { tool: 'opencode', model: 'acme/argon-4' },
+    };
+    expect(selectFanOutSeats(near, neverProxy, 2, undefined)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_c'] });
+  });
+
+  it('selects seats with the caller-supplied sameFamily callback instead of the default', () => {
+    const near = {
+      impl_a: { tool: 'opencode', model: 'acme/alpha-1' },
+      impl_b: { tool: 'opencode', model: 'acme/alpine-2' },
+      impl_c: { tool: 'opencode', model: 'acme/argon-4' },
+    };
+    const alPair = (left: string, right: string) =>
+      left === right || (left.startsWith('al') && right.startsWith('al'));
+    // The default equality keeps alpha, alpine and argon distinct; a callback
+    // that merges the two `al-` families skips impl_b, so the selection changes.
+    expect(selectFanOutSeats(near, neverProxy, 2)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_b'] });
+    expect(selectFanOutSeats(near, neverProxy, 2, alPair)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_c'] });
+    const merged = () => true;
+    expect(selectFanOutSeats(near, neverProxy, 2, merged)).toEqual({ kind: 'fan-out-seats-exhausted' });
   });
 });
 

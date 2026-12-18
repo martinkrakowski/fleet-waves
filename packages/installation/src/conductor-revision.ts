@@ -29,11 +29,15 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
     stopGraceMinutes: policy.stopGraceMinutes,
     // PF2: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.phantomRunGraceMinutes === 15 ? {} : { phantomRunGraceMinutes: policy.phantomRunGraceMinutes }),
+    // CB42: hashed only when it differs from the default, so existing installations keep their revision.
+    ...(policy.fixNoProgressCapMinutes === 25 ? {} : { fixNoProgressCapMinutes: policy.fixNoProgressCapMinutes }),
     // CB43: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.reviewSeatUnavailableWindowMinutes === 120 ? {} : { reviewSeatUnavailableWindowMinutes: policy.reviewSeatUnavailableWindowMinutes }),
     ...(policy.premergeMode === 'auto-attest' ? { premergeMode: 'auto-attest' } : {}),
     // CB41: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.ciFixRounds === 1 ? {} : { ciFixRounds: policy.ciFixRounds }),
+    // Hashed only when it differs from the default, so existing installations keep their revision.
+    ...(policy.maxSeatParks === 3 ? {} : { maxSeatParks: policy.maxSeatParks }),
     // C2: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.workOrders.approvedTtlMinutes === 120 ? {} : { workOrders: { approvedTtlMinutes: policy.workOrders.approvedTtlMinutes } }),
     reaper: {

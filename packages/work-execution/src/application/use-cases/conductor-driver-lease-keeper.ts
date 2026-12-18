@@ -79,8 +79,15 @@ export class ConductorDriverLeaseKeeper {
   private latched: Extract<ConductorDriverLeaseRenewResult, { readonly outcome: 'lost' }> | null = null;
   /** The last `until` this keeper sent, so a renewal never sends an older expiry. */
   private lastSentUntilMs: number | null = null;
+  /** The fence of the lease this keeper last held (acquired or renewed); null until it held one. */
+  private heldFenceValue: number | null = null;
 
   constructor(private readonly deps: ConductorDriverLeaseKeeperDependencies) {}
+
+  /** The fence under which this keeper holds the driver lease, or null when it never held it. */
+  heldFence(): number | null {
+    return this.heldFenceValue;
+  }
 
   /** Run one driver-lease take or renewal, strictly one at a time; latches on loss. */
   renew(): Promise<ConductorDriverLeaseRenewResult> {
@@ -142,6 +149,7 @@ export class ConductorDriverLeaseKeeper {
       this.latched = { outcome: 'lost', reason: 'driver-lease-refused' };
       return this.latched;
     }
+    this.heldFenceValue = held.lease.fence;
     return { outcome: 'held', nowIso };
   }
 }

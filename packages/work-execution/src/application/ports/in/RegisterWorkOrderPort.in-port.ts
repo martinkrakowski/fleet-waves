@@ -116,6 +116,16 @@ export type RegisterWorkOrderResult =
         | 'unsupported-profile-base';
     }
   | {
+      /**
+       * The work order's latest run is parked with no C8 park label (or the label could not be read).
+       * Nothing is written. Resuming that run is a separate entry point and is not gated here.
+       */
+      readonly outcome: 'refused';
+      readonly reason: 'unlabelled-park-redispatch';
+      readonly workOrderId: string;
+      readonly runId: string;
+    }
+  | {
       readonly outcome: 'refused';
       readonly reason: 'held-request-mismatch';
       readonly suggestion: HeldWorkOrderIdSuggestion;

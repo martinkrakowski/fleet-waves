@@ -1,3 +1,6 @@
+import { existsSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -110,6 +113,25 @@ describe('sync-generated barrels are non-exclusive (CRI C9)', () => {
     expect(isSyncGeneratedBarrelPath('packages/a/src/domain/ChangeSet.adapter.ts')).toBe(false);
     expect(isSyncGeneratedBarrelPath('packages/work-execution/src/domain/index.ts*')).toBe(false);
     expect(isSyncGeneratedBarrelPath('packages/work-execution/src/domain/../domain/index.ts')).toBe(false);
+  });
+
+  it('recognizes the value-objects barrel of work-execution and of every bounded context on disk', () => {
+    const valueObjectsBarrel = 'packages/work-execution/src/domain/value-objects/index.ts';
+    expect(isSyncGeneratedBarrelPath(valueObjectsBarrel)).toBe(true);
+    expect(laneRunOwnedPathsOverlap(repo([valueObjectsBarrel]), repo([valueObjectsBarrel]))).toBe(false);
+    expect(
+      laneRunOwnedPathsOverlap(repo(['packages/work-execution/src/domain/value-objects']), repo([valueObjectsBarrel])),
+    ).toBe(false);
+
+    const packagesDir = fileURLToPath(new URL('../../../../', import.meta.url));
+    const onDisk = readdirSync(packagesDir)
+      .filter((name) => existsSync(join(packagesDir, name, 'src/domain/value-objects/index.ts')))
+      .map((name) => `packages/${name}/src/domain/value-objects/index.ts`);
+    expect(onDisk).toContain(valueObjectsBarrel);
+    for (const barrel of onDisk) {
+      expect(isSyncGeneratedBarrelPath(barrel), barrel).toBe(true);
+      expect(laneRunOwnedPathsOverlap(repo([barrel]), repo([barrel])), barrel).toBe(false);
+    }
   });
 
   it('two units overlapping only on a barrel are both admitted', () => {

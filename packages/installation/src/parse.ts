@@ -87,6 +87,7 @@ import type {
 import {
   BOARD_BOUNDS,
   CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
+  CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
   CONDUCTOR_MINUTE_BOUNDS,
   CONDUCTOR_REAPER_ARCHIVE_BOUNDS,
   CONDUCTOR_REAPER_DISK_BOUNDS,
@@ -3343,6 +3344,13 @@ function parseConductorPolicy(
     CONDUCTOR_MINUTE_BOUNDS.phantomRunGraceMinutes,
     errors,
   );
+  const fixNoProgressCapMinutes = readConductorMinutes(
+    value,
+    'fixNoProgressCapMinutes',
+    'policy.conductor',
+    CONDUCTOR_MINUTE_BOUNDS.fixNoProgressCapMinutes,
+    errors,
+  );
   const reviewSeatUnavailableWindowMinutes = readConductorMinutes(
     value,
     'reviewSeatUnavailableWindowMinutes',
@@ -3359,6 +3367,13 @@ function parseConductorPolicy(
     CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
     errors,
   );
+  const maxSeatParks = readConductorMinutes(
+    value,
+    'maxSeatParks',
+    'policy.conductor',
+    CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
+    errors,
+  );
   const reaper = parseConductorReaper(value, errors);
   const workOrders = parseConductorWorkOrders(value, errors);
   if (errors.length !== before || enabled === undefined) {
@@ -3368,10 +3383,12 @@ function parseConductorPolicy(
     enabled,
     ...(stopGraceMinutes !== undefined ? { stopGraceMinutes } : {}),
     ...(phantomRunGraceMinutes !== undefined ? { phantomRunGraceMinutes } : {}),
+    ...(fixNoProgressCapMinutes !== undefined ? { fixNoProgressCapMinutes } : {}),
     ...(reviewSeatUnavailableWindowMinutes !== undefined ? { reviewSeatUnavailableWindowMinutes } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
     ...(escalationSeat !== undefined ? { escalationSeat } : {}),
     ...(ciFixRounds !== undefined ? { ciFixRounds } : {}),
+    ...(maxSeatParks !== undefined ? { maxSeatParks } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
     ...(workOrders !== undefined ? { workOrders } : {}),
   };

@@ -20,6 +20,7 @@ import {
   laneRunGateFact,
   laneRunGateLatestRound,
   laneRunGateUnknown,
+  laneRunPushRetry,
   laneRunFixRoundGateDriven,
   laneRunMergeEnqueueFact,
   laneRunPremergePost,
@@ -41,7 +42,7 @@ import type {
 import { laneRunAttemptPhaseOf } from '../../../domain/lane-run-decider.js';
 import { implementerRoleFor } from '../../../domain/lane-run-transitions.js';
 import { stopReasonOf, type SameModelFamily } from '../../../domain/seat-selection.js';
-import { selectImplementerSeatFromLane } from '../gather-seat-selection-facts.js';
+import { fixRoundSpentOf, noOpFixSeatIndexesOf, selectImplementerSeatFromLane } from '../gather-seat-selection-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
@@ -79,6 +80,102 @@ export async function manifestVerdictOf(
   } catch {
     return 'missing';
   }
+}
+
+/** CB42: the default no-progress cap for a running fix attempt, in minutes. */
+export const FIX_NO_PROGRESS_CAP_DEFAULT_MINUTES = 25;
+
+// A commit id is 40 lowercase hex (SHA-1) or 64 (SHA-256); the start head and the checked-out head must be
+// equal strings, so ids of different lengths never read as the same commit.
+const NO_PROGRESS_HEAD_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/**
+ * CB42: whether a running FIX attempt has run past the no-progress cap with no new
+ * commit. True only when the cap has elapsed since the dispatch anchor AND the worktree's
+ * checked-out commit provably equals the head the fix started from (the prior attempt's
+ * collected head). Every unknown (no anchor, no prior head, an unwired inspect port, a
+ * missing recorded host, a throw, a malformed commit) reads false, so a seat is never
+ * ended on a guess. At most one worktree read, made only once the cap has elapsed.
+ */
+export async function fixAttemptNoProgress(
+  ctx: AdvanceStepContext,
+  latest: AttemptRecord,
+  prior: AttemptRecord | null,
+  anchorMs: number | null,
+  nowIso: string,
+): Promise<boolean> {
+  if (latest.seatSelection?.role !== 'fix' || anchorMs === null || prior === null) {
+    return false;
+  }
+  const capMinutes = ctx.deps.fixNoProgressCapMinutes ?? FIX_NO_PROGRESS_CAP_DEFAULT_MINUTES;
+  const nowMs = Date.parse(nowIso);
+  if (!Number.isFinite(nowMs) || !Number.isFinite(capMinutes) || capMinutes <= 0 || nowMs < anchorMs + capMinutes * 60_000) {
+    return false;
+  }
+  const startHead = prior.artifacts?.headCommit;
+  const port = ctx.deps.worktreeInspect;
+  const recordedHost = conductedRunnerOf(latest);
+  if (typeof startHead !== 'string' || !NO_PROGRESS_HEAD_PATTERN.test(startHead) || port?.inspectWorktree === undefined || recordedHost === null) {
+    return false;
+  }
+  try {
+    const inspection: unknown = await port.inspectWorktree({
+      worktreePath: latest.worktreePath,
+      baseCommit: latest.baseCommit,
+      expectedArtifactPaths: [],
+      recordedHost,
+    });
+    if (typeof inspection !== 'object' || inspection === null) {
+      return false;
+    }
+    const isProxy = ctx.deps.isProxy ?? (() => false);
+    const checkedOutRead = readDataProperty(inspection, 'checkedOutCommit', isProxy);
+    const checkedOut = checkedOutRead.ok && checkedOutRead.found ? checkedOutRead.value : undefined;
+    const dirty = (key: string): number | null => {
+      const prop = readDataProperty(inspection, key, isProxy);
+      if (!prop.ok || !prop.found) {
+        return null;
+      }
+      const list = readBoundedDenseArray(prop.value, 4096);
+      return list === null ? null : list.array.length;
+    };
+    // Progress is a moved HEAD OR any uncommitted work: an edit-only seat never commits (the
+    // conductor commits at collect), so a worktree with tracked or untracked changes is working.
+    // Only a clean tree at the start head reads as no progress; an unreadable list reads unknown.
+    const tracked = dirty('uncommittedPaths');
+    const untracked = dirty('untrackedPaths');
+    return (
+      typeof checkedOut === 'string' && NO_PROGRESS_HEAD_PATTERN.test(checkedOut) && checkedOut === startHead &&
+      tracked === 0 && untracked === 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * CB42: whether a STOPPED fix attempt had made no progress (restart-safe: derived from the
+ * journal and the worktree alone, so a crash between the stop and its result, or a replayed
+ * reconcile, still records `seat-no-progress`). The anchor is the attempt's dispatch time, else
+ * its creation time; the cap read is the same `fixAttemptNoProgress` the running check uses,
+ * evaluated at `nowIso`, which is never earlier than the stop.
+ */
+export async function stoppedFixAttemptNoProgress(
+  ctx: AdvanceStepContext,
+  gathered: GatheredLaneRunFacts,
+  runId: string,
+  nowIso: string,
+): Promise<boolean> {
+  const latest = gathered.latestAttempt;
+  if (latest === null || latest.priorAttemptId === null) {
+    return false;
+  }
+  const entries = await ctx.deps.runJournal.listForRun(runId);
+  const dispatchedAt = laneRunDispatchedAtIso(entries, runId, latest.id);
+  const anchor = dispatchedAt !== null && Number.isFinite(Date.parse(dispatchedAt)) ? dispatchedAt : latest.createdAtIso;
+  const anchorMs = typeof anchor === 'string' && anchor !== '' ? Date.parse(anchor) : Number.NaN;
+  const prior = gathered.attemptRecords.find((candidate) => candidate?.id === latest.priorAttemptId) ?? null;
+  return fixAttemptNoProgress(ctx, latest, prior, Number.isFinite(anchorMs) ? anchorMs : null, nowIso);
 }
 
 /** The collection fact of a collected attempt with artifacts; null before collection. */
@@ -186,6 +283,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
   const phase = latest === null ? null : laneRunAttemptPhaseOf(latest.state);
 
   let deadlineIso: string | null = null;
+  let noProgressAnchorMs: number | null = null;
   if (phase === 'running' && latest !== null) {
     const dispatchedAt = laneRunDispatchedAtIso(entries, record.runId, latest.id);
     // SEC-5c: the deadline comes from the limit dispatch recorded on the
@@ -212,13 +310,14 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     const anchor = primary ?? latest.createdAtIso;
     const anchorMs = typeof anchor === 'string' && anchor !== '' ? Date.parse(anchor) : Number.NaN;
     if (Number.isFinite(anchorMs)) {
+      noProgressAnchorMs = anchorMs;
       deadlineIso = new Date(anchorMs + seconds * 1000).toISOString();
     } else {
       deadlineUnknown = true;
     }
   }
 
-  const attempt: LaneRunAttemptFact | null =
+  const baseAttempt: LaneRunAttemptFact | null =
     latestId === null
       ? null
       : await attemptFactOf(
@@ -240,6 +339,20 @@ export async function gatherFacts(ctx: AdvanceStepContext,
             : null,
           deadlineIso,
         );
+
+  // CB42: a running fix attempt past the no-progress cap with no new commit.
+  const noProgress =
+    baseAttempt !== null && baseAttempt.phase === 'running' && latest !== null && latest.priorAttemptId !== null
+      ? await fixAttemptNoProgress(
+          ctx,
+          latest,
+          attemptRecords.find((candidate) => candidate?.id === latest?.priorAttemptId) ?? null,
+          noProgressAnchorMs,
+          request.nowIso,
+        )
+      : false;
+  const attempt: LaneRunAttemptFact | null =
+    baseAttempt !== null && noProgress ? { ...baseAttempt, fixNoProgress: true } : baseAttempt;
 
   const stopFacts = laneRunJournalStopFacts(entries, record.runId);
   // Fix round 2: the lane's full head sha travels with `head12` so the decider
@@ -365,6 +478,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     ciFailureRecorded: laneRunCiFailureRecorded(entries, record.runId, record.round, head12),
     ...ciFixFactsOf(record, state, entries),
     ...(await ciFixAvailableOf(ctx, record, state, entries, acceptance.ci, headSha, head12)),
+    ...pushRetryFactOf(entries, record.runId, state, attempt, head12),
     pr: acceptance.pr,
     refusedStep: laneRunRefusedStep(entries, record.runId, record.round),
     collectRefusalNormalized,
@@ -373,6 +487,21 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     merge: acceptance.merge,
   };
   return { facts, deadlineUnknown, latestAttempt: latest, attemptRecords, freeSeatBar };
+}
+
+/** CB49: the push retry ordinal, read only in `pushing` (see `laneRunPushRetry`); absent otherwise. */
+function pushRetryFactOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  state: LaneRunStateValue,
+  attempt: { readonly round: number } | null,
+  head12: string | null,
+): { readonly pushRetry?: number } {
+  if (state !== 'pushing' || attempt === null) {
+    return {};
+  }
+  const retry = laneRunPushRetry(entries, runId, attempt.round, head12);
+  return retry === null ? {} : { pushRetry: retry };
 }
 
 /**
@@ -548,6 +677,7 @@ export function refreshGatheredJournalFacts(
           : head12Of(gathered.facts.premergeCarry.toHeadSha),
       ),
       mergeEnqueue: laneRunMergeEnqueueFact(entries, record.runId, record.round, head12),
+      ...pushRetryFactOf(entries, record.runId, state, attempt, head12),
       ciFailureRecorded: laneRunCiFailureRecorded(entries, record.runId, record.round, head12),
       ...ciFixFactsOf(record, state, entries),
       refusedStep: laneRunRefusedStep(entries, record.runId, record.round),
@@ -569,6 +699,37 @@ export async function reconcileLatest(ctx: AdvanceStepContext, latest: AttemptRe
     default:
       return null;
   }
+}
+
+function fixSelectionRound(
+  record: LaneRunRecord,
+  state: LaneRunStateValue,
+  entries: readonly LaneRunJournalEntryRecord[],
+  attemptRecords: readonly (AttemptRecord | null)[],
+): number {
+  if (state !== 'fixing') {
+    return record.round;
+  }
+  const latest = attemptRecords.length > 0 ? attemptRecords[attemptRecords.length - 1] : null;
+  if (latest !== null && record.round >= 1) {
+    const placement = laneRunAttemptPlacement(entries, record.runId, latest.id);
+    const latestRound = placement?.round ?? record.round;
+    const dispatchResult = laneRunAttemptDispatchResult(entries, record.runId, latest.id);
+    const phase = laneRunAttemptPhaseOf(latest.state);
+    const raisedUnrun =
+      latestRound === record.round &&
+      (phase === 'prepared' ||
+        (phase === 'cancelled' && dispatchResult !== 'none') ||
+        (dispatchResult === 'started' &&
+          (phase === 'dispatching' || phase === 'running' || phase === 'blocked')));
+    if (raisedUnrun) {
+      return record.round;
+    }
+  }
+  if (laneRunSeatEscalated(entries, record.runId) || ciFixFactsOf(record, state, entries).ciFixRound === true) {
+    return LANE_RUN_MAX_ROUND;
+  }
+  return record.round + 1;
 }
 
 /** The implementer seat (K4): the run's first attempt's plan, selected over its history. */
@@ -607,30 +768,44 @@ export function implementerSeatOf(
         wanted === '' || freeSeatBar.includes(wanted)
           ? -1
           : planResult.value.getSeats('fix').findIndex((seat) => seat.id === wanted);
-      return seatIndex >= 0 ? { ok: true, seatIndex } : { ok: false };
+      return seatIndex >= 0 ? { ok: true, seatIndex } : { ok: false, escalation: true };
     }
   }
+  const selectionRound = fixSelectionRound(record, state, entries, attemptRecords);
   // G11a: a recorded advance for this round IS the next seat — the decider
   // never re-derives a second choice over the history. An exhausted advance
   // (a `next-seat-<outcome>-none` token, recorded for a plan with no allowed
   // seat or fail closed without a family comparator) reads as no seat, which
   // parks below.
-  const recorded = laneRunRecordedSeatAdvance(entries, record.runId, record.round);
+  const recorded = laneRunRecordedSeatAdvance(entries, record.runId, selectionRound);
+  const role = implementerRoleFor(selectionRound, state);
+  // CB53: a fix round spent only by transient runner failures (agy busy, runner unavailable) is not
+  // final: it parks `seat-plan-exhausted`, which a resume or the one automatic retry can recover.
+  const exhausted: LaneRunSeatFact =
+    role === 'fix' && fixRoundSpentOf(attemptRecords, entries, record.runId, selectionRound).transientOnly
+      ? { ok: false, transient: true }
+      : { ok: false };
   if (recorded.kind === 'exhausted') {
-    return { ok: false };
+    return exhausted;
   }
-  const role = implementerRoleFor(record.round, state);
   if (recorded.kind === 'seat') {
     const inPlan = Number.isSafeInteger(recorded.seatIndex) &&
       recorded.seatIndex >= 0 &&
       recorded.seatIndex < planResult.value.getSeats(role).length;
-    const recordedSeat = inPlan ? planResult.value.getSeats(role)[recorded.seatIndex] : undefined;
-    return recordedSeat !== undefined && !freeSeatBar.includes(recordedSeat.id)
-      ? { ok: true, seatIndex: recorded.seatIndex }
-      : { ok: false };
+    const alreadyNoOp =
+      inPlan &&
+      role === 'fix' &&
+      noOpFixSeatIndexesOf(attemptRecords, entries, record.runId, selectionRound).includes(recorded.seatIndex);
+    if (!alreadyNoOp) {
+      const recordedSeat = inPlan ? planResult.value.getSeats(role)[recorded.seatIndex] : undefined;
+      if (recordedSeat !== undefined && !freeSeatBar.includes(recordedSeat.id)) {
+        return { ok: true, seatIndex: recorded.seatIndex };
+      }
+      return recordedSeat !== undefined ? { ok: false, transient: true } : { ok: false };
+    }
   }
   if (planResult.value.getSeats('review').length > 0 && sameFamily === undefined) {
-    return { ok: false };
+    return { ok: false, transient: true };
   }
   // The history assembly and the pure selection are the shared gathering's
   // (SR4a2): the preview derives the same seat from the same records.
@@ -641,11 +816,25 @@ export function implementerSeatOf(
     entries,
     runId: record.runId,
     ineligibleSeatIds: freeSeatBar,
+    round: selectionRound,
   });
   if (selected.ok) {
     return { ok: true, seatIndex: selected.seatIndex };
   }
-  return { ok: false };
+  if (freeSeatBar.length > 0) {
+    const withoutFreeBar = selectImplementerSeatFromLane({
+      plan: planResult.value,
+      role,
+      attemptRecords,
+      entries,
+      runId: record.runId,
+      round: selectionRound,
+    });
+    if (withoutFreeBar.ok) {
+      return { ok: false, transient: true };
+    }
+  }
+  return exhausted;
 }
 
 /**

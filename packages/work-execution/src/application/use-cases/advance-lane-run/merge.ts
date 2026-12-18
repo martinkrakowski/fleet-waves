@@ -23,6 +23,10 @@ import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunSta
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { readVerifiedFrozenManifest } from './frozen-manifest.js';
+import { PHASED_GATE_PASS_DETAIL, recordGateReceipts } from './collect-gate.js';
+
+/** The `acceptance-rejected` detail of a head whose slow gate phase failed (GATEPHASE). */
+export const SLOW_GATE_REJECTION_DETAIL = 'slow-gate';
 
 type ActDecision = Extract<LaneRunDecision, { kind: 'act' }>;
 type ReconcileDecision = Extract<LaneRunDecision, { kind: 'reconcile' }>;
@@ -45,7 +49,7 @@ export interface AcceptanceFacts {
   /** KF-23: the accept retry ordinal at `head12`, or null when no retry is due. */
   readonly acceptanceRetry: number | null;
   /** AR1: why the head's acceptance was rejected; `review-findings` only for the review-blocked rejection. */
-  readonly acceptanceRejection: 'review-findings' | 'second-review-required' | 'other';
+  readonly acceptanceRejection: 'review-findings' | 'second-review-required' | 'slow-gate' | 'other';
   /**
    * CB21: the accept retry ordinal for a re-assessment of a head rejected only
    * because it needs a second review, or null when none is due. It is due when
@@ -260,7 +264,7 @@ function acceptanceRejectionOf(
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
   head12: string | null,
-): 'none' | 'review-findings' | 'second-review-required' | 'unclassified' {
+): 'none' | 'review-findings' | 'second-review-required' | 'slow-gate' | 'unclassified' {
   if (head12 === null) {
     return 'none';
   }
@@ -284,6 +288,9 @@ function acceptanceRejectionOf(
   }
   if (final.detail === 'second-review-required') {
     return 'second-review-required';
+  }
+  if (final.detail === SLOW_GATE_REJECTION_DETAIL) {
+    return 'slow-gate';
   }
   return final.detail === 'review-findings' ? 'review-findings' : 'unclassified';
 }
@@ -552,7 +559,7 @@ export async function acceptanceFactsOf(
   // never while halted. Every failed read parks as today (`other`).
   const rejectionRead = acceptanceRejectionOf(entries, record.runId, head12);
   let acceptanceRejection: AcceptanceFacts['acceptanceRejection'] = 'other';
-  if (rejectionRead === 'review-findings' || rejectionRead === 'second-review-required') {
+  if (rejectionRead === 'review-findings' || rejectionRead === 'second-review-required' || rejectionRead === 'slow-gate') {
     acceptanceRejection = rejectionRead;
   } else if (
     rejectionRead === 'unclassified' &&
@@ -700,6 +707,25 @@ async function runAcceptBody(
   let result: 'completed' | 'ambiguous';
   let reasonCode: LaneRunResultReasonCode;
   let detail: string | null = null;
+  // GATEPHASE: the slow half of a two-phase gate runs here, after the reviews passed and before the
+  // assessment. A gate that is not two-phase has nothing left to run and passes at once.
+  const slow = await runSlowGatePhase(ctx, record, latest, request, key);
+  if (slow === 'pending') {
+    return { outcome: 'waiting', reason: 'gate-pending' };
+  }
+  if (slow !== 'passed') {
+    const slowReason: LaneRunResultReasonCode = slow === 'failed' ? 'acceptance-rejected' : 'acceptance-unknown';
+    const slowDetail = slow === 'failed' ? SLOW_GATE_REJECTION_DETAIL : null;
+    const slowResult = slow === 'failed' ? 'completed' : 'ambiguous';
+    const slowRefusal = await appendRunResult(ctx, request, key, slowResult, slowReason, slowDetail);
+    if (slowRefusal !== null) {
+      return refusedResult(slowRefusal);
+    }
+    return {
+      outcome: 'acted', step: decision.step, key, result: slowResult, reasonCode: slowReason,
+      ...(slowDetail !== null ? { detail: slowDetail } : {}),
+    };
+  }
   try {
     // The conductor's pre-PR accept uses the receipts-only assessment: no
     // acceptance is stored, but a `passed` answer at the exact head accepts.
@@ -737,6 +763,82 @@ async function runAcceptBody(
     return refusedResult(resultRefusal);
   }
   return { outcome: 'acted', step: decision.step, key, result, reasonCode, ...(detail !== null ? { detail } : {}) };
+}
+
+/** Whether the run's gate at this head passed with only its fast phase (the `phased` gate-passed detail). */
+async function gatePassedFastOnly(ctx: AdvanceStepContext, record: LaneRunRecord, headSha: string): Promise<boolean> {
+  try {
+    const head12 = head12Of(headSha);
+    const entries = await ctx.deps.runJournal.listForRun(record.runId);
+    return entries.some((entry) => {
+      if (entry.kind !== 'result' || entry.reasonCode !== 'gate-passed' || entry.detail !== PHASED_GATE_PASS_DETAIL) {
+        return false;
+      }
+      const parsed = entry.key === null ? null : parseLaneRunKey(entry.key);
+      return parsed !== null && parsed.kind === 'step' && parsed.step === 'gate' && parsed.head12 === head12;
+    });
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * GATEPHASE: evaluate the slow half of the frozen gate at the accepted head, under the accept key's retry.
+ * `passed` also covers a gate that is not two-phase (nothing deferred) and an unwired gate port (today's
+ * path); `pending` leaves the accept intent unread, so the next pass polls the same jobs again; a failure of
+ * the slow commands is `failed`; every other answer, a throw and a receipt that cannot be recorded are
+ * `unknown`, never a pass.
+ */
+async function runSlowGatePhase(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  request: AdvanceLaneRunRequest,
+  key: string,
+): Promise<'passed' | 'failed' | 'pending' | 'unknown'> {
+  const gate = ctx.deps.evaluateAttemptGate;
+  if (latest.artifacts === null) {
+    return 'passed';
+  }
+  if (ctx.deps.gatePhases !== true) {
+    // Switched off: no second phase is asked for, as before. A gate that passed only its fast phase while the
+    // switch was on still owes the slow phase, so it fails closed instead of reading as a full pass.
+    return (await gatePassedFastOnly(ctx, record, latest.artifacts.headCommit)) ? 'unknown' : 'passed';
+  }
+  if (gate === undefined) {
+    return 'passed';
+  }
+  const parsedKey = parseLaneRunKey(key);
+  const gateRun = parsedKey !== null && parsedKey.kind === 'step' ? (parsedKey.retry ?? undefined) : undefined;
+  try {
+    const verdict = await gate.evaluateAttemptGate({
+      attemptId: latest.id,
+      candidateHeadSha: latest.artifacts.headCommit,
+      ...(gateRun === undefined ? {} : { gateRun }),
+      phase: 'slow',
+      allowPending: true,
+    });
+    if (verdict.verdict === 'pending') {
+      return 'pending';
+    }
+    if (verdict.verdict === 'failed') {
+      return 'failed';
+    }
+    if (verdict.verdict !== 'passed') {
+      return 'unknown';
+    }
+    if (verdict.commandIndexes !== undefined && verdict.commandIndexes.length > 0) {
+      const recorded = await recordGateReceipts(
+        ctx, record, latest, key, request, verdict.results ?? [], verdict.commandIndexes,
+      );
+      if (recorded !== null) {
+        return 'unknown';
+      }
+    }
+    return 'passed';
+  } catch {
+    return 'unknown';
+  }
 }
 
 /**

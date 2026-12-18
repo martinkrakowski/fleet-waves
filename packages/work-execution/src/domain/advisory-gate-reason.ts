@@ -6,12 +6,16 @@
  * unavailable upstream probe is `verdict: 'unknown'` with a code-only refusal
  * in the evidence, malformed input is a typed refusal (`invalid-input` or
  * `hostile-input`), and `detail` / `matchedText` are never copied or echoed.
- * Secret-shaped codes are redacted to a marker that names the matched rule
- * only. No I/O, no clock read, never an exception.
+ * A `code` and a `sha` must be plain ASCII tokens, so an evidence line can
+ * never be split by an injected newline. Secret-shaped codes are redacted to a
+ * marker that names the matched rule only. The dominant reason and the flaky
+ * shas are ordered deterministically, so a permuted observation list yields
+ * the same result and the same digest. No I/O, no clock read, never an
+ * exception.
  *
  * Cost bound: O(own keys) during the single `snapshotPlainData` enumeration
  * with the tight `ADV11_LIMITS`, followed by an O(N) single-pass aggregation
- * over at most 512 items.
+ * over at most 512 items per array and an O(N log N) sort of the results.
  */
 
 import {
@@ -90,13 +94,20 @@ export type AdvisoryGateReasonResult =
       readonly reason: 'invalid-input' | 'hostile-input';
     };
 
-/** Tight limits: the snapshot itself is the cost bound. */
+/**
+ * The snapshot limits. The snapshot reads every field of every item BEFORE
+ * `detail` and `matchedText` are dropped, so the node budget must cover the
+ * worst case of two full arrays: 512 failures of three fields plus 512
+ * outcomes of two fields is 3588 nodes, and the string budget must cover a
+ * stack trace in `detail`. The per-field caps on `code` and `sha` below keep
+ * the evidence bounded whatever these budgets allow.
+ */
 const ADV11_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 4,
   maxKeys: 16,
   maxArrayLength: 512,
-  maxNodes: 2048,
-  maxStringLength: 512,
+  maxNodes: 8192,
+  maxStringLength: 4096,
 });
 
 const POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
@@ -195,6 +206,29 @@ function hasPollutingKey(record: Record<string, unknown>): boolean {
 
 function isTestReasonCode(code: string): boolean {
   return (TEST_GATE_REASON_CODES as readonly string[]).includes(code);
+}
+
+/** The longest `code` or `sha` token that may reach the evidence. */
+const MAX_TOKEN_LENGTH = 128;
+
+/**
+ * Whether `value` is a plain ASCII token: non-empty, free of whitespace and
+ * of every control character, and short enough to bound the evidence line. A
+ * token never carries a newline, so an evidence line can never be split, and
+ * an empty token can never produce an empty `code:` field.
+ */
+function isToken(value: string): boolean {
+  if (value.length === 0 || value.length > MAX_TOKEN_LENGTH) {
+    return false;
+  }
+  for (let index = 0; index < value.length; index += 1) {
+    const point = value.charCodeAt(index);
+    // Printable ASCII without the space: no C0 control, no DEL, no non-ASCII.
+    if (point < 0x21 || point > 0x7e) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** The name of the first secret rule matching `text`, or null. Never returns matched text. */
@@ -316,7 +350,11 @@ export function evaluateAdvisoryGateReason(input: unknown, isProxy: IsProxy): Ad
         return { ok: false, reason: 'invalid-input' };
       }
     }
-    if (!Object.prototype.hasOwnProperty.call(failure, 'code') || typeof failure.code !== 'string') {
+    if (
+      !Object.prototype.hasOwnProperty.call(failure, 'code')
+      || typeof failure.code !== 'string'
+      || !isToken(failure.code)
+    ) {
       return { ok: false, reason: 'invalid-input' };
     }
     if (
@@ -344,7 +382,7 @@ export function evaluateAdvisoryGateReason(input: unknown, isProxy: IsProxy): Ad
     if (
       !Object.prototype.hasOwnProperty.call(outcome, 'sha')
       || typeof outcome.sha !== 'string'
-      || outcome.sha.length === 0
+      || !isToken(outcome.sha)
     ) {
       return { ok: false, reason: 'invalid-input' };
     }
@@ -375,7 +413,12 @@ export function evaluateAdvisoryGateReason(input: unknown, isProxy: IsProxy): Ad
       if (isTestReasonCode(code)) {
         continue;
       }
-      if (count >= totalFailures * ADV11_MIN_DOMINANT_SHARE && (best === null || count > best.count)) {
+      // An equal count breaks on the lexicographically smaller code, so a
+      // permuted observation list always yields the same dominant reason.
+      const wins = best === null
+        || count > best.count
+        || (count === best.count && code < best.code);
+      if (count >= totalFailures * ADV11_MIN_DOMINANT_SHARE && wins) {
         best = { code, count };
       }
     }
@@ -387,12 +430,31 @@ export function evaluateAdvisoryGateReason(input: unknown, isProxy: IsProxy): Ad
     }
   }
 
-  const flakyShas: AdvisoryFlakySha[] = [];
-  for (const [sha, counts] of outcomeCountsBySha) {
-    if (counts.passCount >= ADV11_FLAKE_MIN_PASS_FAIL_PAIRS && counts.failCount >= ADV11_FLAKE_MIN_PASS_FAIL_PAIRS) {
-      flakyShas.push({ sha: redactIdentifier(sha), passCount: counts.passCount, failCount: counts.failCount });
-    }
-  }
+  // The flaky shas are sorted, so a permuted observation list produces the
+  // same order, the same evidence, and the same digest.
+  const flakyCandidates = [...outcomeCountsBySha.entries()]
+    .filter(([, counts]) =>
+      counts.passCount >= ADV11_FLAKE_MIN_PASS_FAIL_PAIRS && counts.failCount >= ADV11_FLAKE_MIN_PASS_FAIL_PAIRS)
+    .map(([sha, counts]) => ({
+      rawSha: sha,
+      sha: redactIdentifier(sha),
+      passCount: counts.passCount,
+      failCount: counts.failCount,
+    }))
+    .sort((left, right) => {
+      if (left.sha !== right.sha) {
+        return left.sha < right.sha ? -1 : 1;
+      }
+      if (left.rawSha !== right.rawSha) {
+        return left.rawSha < right.rawSha ? -1 : 1;
+      }
+      return left.passCount - right.passCount;
+    });
+  const flakyShas: AdvisoryFlakySha[] = flakyCandidates.map((flaky) => ({
+    sha: flaky.sha,
+    passCount: flaky.passCount,
+    failCount: flaky.failCount,
+  }));
   if (flakyShas.length > 0) {
     verdict = 'fail';
     for (const flaky of flakyShas) {

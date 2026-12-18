@@ -364,6 +364,26 @@ describe('execution-record-readers: attempt tightening (D6)', () => {
     });
   });
 
+  it('keeps valid terminal fields and drops legacy or invalid ones (CB34)', () => {
+    const input = clone(validAttempt) as unknown as Record<string, unknown>;
+    input.usage = {
+      ...(input.usage as Record<string, unknown>),
+      terminalError: 'LEGACY FREE TEXT sk-or-v1-secret',
+      terminalErrorClass: 'rate-limit',
+      finishReason: 'not-a-reason',
+      terminalStatusCode: 429,
+    };
+    const result = readAttemptRecord(input);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const usage = result.record.usage as unknown as Record<string, unknown>;
+    expect(usage.terminalErrorClass).toBe('rate-limit');
+    expect(usage.terminalStatusCode).toBe(429);
+    expect(usage.finishReason).toBeUndefined();
+    expect(JSON.stringify(result.record)).not.toContain('LEGACY');
+    expect(Object.hasOwn(usage, 'terminalError')).toBe(false);
+  });
+
   it('keeps float usage values', () => {
     const result = readAttemptRecord(clone(validAttempt));
     expect(result.ok).toBe(true);

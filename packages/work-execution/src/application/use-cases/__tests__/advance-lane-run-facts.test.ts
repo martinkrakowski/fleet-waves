@@ -984,6 +984,23 @@ describe('SR4a2 — implementerSeatOf over the shared seat gathering', () => {
     });
   });
 
+  it('marks a barred, unconfigured or non-plan escalation seat as the escalation seat problem', () => {
+    const attempt = attemptFixture();
+    const entries = [laneRunConductEntry(ENTRY_MINT(), RUN_ID, 'fixing', NOW, 'escalation-seat')];
+    const record = runRecord();
+    const seat = (configured: string | null, bar: readonly string[]) =>
+      implementerSeatOf(record, 'fixing', entries, [attempt], (l, r) => l === r, configured, bar);
+    // A configured, free seat of the plan resolves.
+    expect(seat('fx-1', [])).toEqual({ ok: true, seatIndex: 0 });
+    // Free-barred, unconfigured, blank and not-in-plan are the escalation seat's own problem.
+    expect(seat('fx-1', ['fx-1'])).toEqual({ ok: false, escalation: true });
+    expect(seat(null, [])).toEqual({ ok: false, escalation: true });
+    expect(seat('  ', [])).toEqual({ ok: false, escalation: true });
+    expect(seat('fx-9', [])).toEqual({ ok: false, escalation: true });
+    // A failed escalation attempt (seat-failed) stays final, with no escalation marker.
+    expect(implementerSeatOf(record, 'seat-failed', entries, [attempt], (l, r) => l === r, 'fx-1', [])).toEqual({ ok: false });
+  });
+
   it('keeps the journal timeout override and the review-seat family guard', () => {
     // Both first-pass seats share a model: a timed-out turn refuses that model
     // for the rest of the lane, so the next seat is none. The override comes
@@ -1012,13 +1029,13 @@ describe('SR4a2 — implementerSeatOf over the shared seat gathering', () => {
       ok: true,
       seatIndex: 1,
     });
-    // A plan with review seats fails closed without a family comparator.
+    // A plan with review seats fails closed without a family comparator (transient: resumable once wired).
     const withReview = {
       ...twoSeatsPlan,
       review: [{ id: 'rv-1', model: 'review-model-1', tool: 'review-cli' }],
     };
     const reviewing = attemptFixture({ seatPlan: withReview });
-    expect(implementerSeatOf(runRecord(), 'running', [], [reviewing])).toEqual({ ok: false });
+    expect(implementerSeatOf(runRecord(), 'running', [], [reviewing])).toEqual({ ok: false, transient: true });
     expect(implementerSeatOf(runRecord(), 'running', [], [reviewing], (l, r) => l === r)).toEqual({
       ok: true,
       seatIndex: 1,

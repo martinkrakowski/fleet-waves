@@ -1354,7 +1354,7 @@ describe('gating state', () => {
     }
   });
 
-  it('R7b: a seat-escalated fixing run with no escalation seat parks seat-plan-exhausted, never blocker-after-round-2', () => {
+  it('R7b: a seat-escalated fixing run with no escalation seat parks fix-seats-exhausted, never blocker-after-round-2', () => {
     const rec = record({ round: 2, attemptIds: ['a1', 'a2', 'a3'] });
     const facts = baseFacts({
       state: 'fixing',
@@ -1363,7 +1363,7 @@ describe('gating state', () => {
       seatEscalated: true,
     });
     assertDecision(facts, rec, decide(rec, facts), {
-      kind: 'park', reason: 'seat-plan-exhausted', qualifier: null, parkedFrom: 'fixing',
+      kind: 'park', reason: 'fix-seats-exhausted', qualifier: null, parkedFrom: 'fixing',
     });
   });
 
@@ -1923,7 +1923,7 @@ describe('fixing state', () => {
       implementerSeat: { ok: false },
     });
     assertDecision(facts, rec, decide(rec, facts), {
-      kind: 'park', reason: 'seat-plan-exhausted', qualifier: null, parkedFrom: 'fixing',
+      kind: 'park', reason: 'fix-seats-exhausted', qualifier: null, parkedFrom: 'fixing',
     });
   });
 });
@@ -2460,12 +2460,10 @@ describe('merging state', () => {
     });
   });
 
-  it('CB25: a checks drop with the head CI failed enters fixing at round 0 and parks ci-failed-no-rounds at round 2', () => {
+  it('CB25 / CB41: a checks drop with the head CI failed enters fixing at round 0 and at round 2 is judged in watching-ci, where the CI-fix round or the ci-failed-no-rounds park follows', () => {
     const round2 = record({ round: 2, attemptIds: ['a1', 'a2', 'a3'] });
     const facts = { ...queueFacts('dropped-fixable'), ci: 'failed' as const };
-    assertDecision(facts, round2, decide(round2, facts), {
-      kind: 'park', reason: 'ci-failed-no-rounds', qualifier: null, parkedFrom: 'merging',
-    });
+    assertDecision(facts, round2, decide(round2, facts), { kind: 'enter', to: 'watching-ci' });
     const round0 = record({});
     assertDecision(facts, round0, decide(round0, facts), { kind: 'enter', to: 'fixing' });
   });

@@ -9,7 +9,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import type { AttemptRecord } from '../../../domain/execution-records.js';
+import { classifyFinishReason, classifyTerminalError, type AttemptRecord } from '../../../domain/execution-records.js';
 import {
   RunnerSubprocessError,
   runViaExecFile,
@@ -100,7 +100,7 @@ const SESSION_BODY = JSON.stringify({
     },
     time: { created: 1793313007225, updated: 1793313077884, idle: 0 },
     agent: 'lane',
-    model: { id: 'inception/mercury-3', providerID: 'openrouter', variant: 'cnt' },
+    model: { id: 'minimax/minimax-m3.1-flash', providerID: 'openrouter', variant: 'cnt' },
     title: 'Fleet work order wo-1',
     location: 'local',
   },
@@ -146,7 +146,7 @@ describe('OpencodeApiUsageAdapter', () => {
         tokensCacheRead: 246651,
         tokensCacheWrite: 0,
         costUsd: 0.00791861,
-        model: 'inception/mercury-3',
+        model: 'minimax/minimax-m3.1-flash',
         agent: 'lane',
         reason: null,
       },
@@ -385,5 +385,45 @@ describe('OpencodeApiUsageAdapter', () => {
     if (result.outcome === 'unavailable') {
       expect(result.usage.reason).toBe('unparseable');
     }
+  });
+
+  it('records only closed-vocabulary terminal fields and never any provider text (CB34)', async () => {
+    const pem = '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----';
+    const hostile = `401 Bearer abc.def api_key=hunter2 sk-or-v1-${'a1b2c3d4'.repeat(8)} ${pem} BRIEF-ECHO: do the secret task`;
+    const messages = JSON.stringify({
+      data: [
+        {
+          info: { role: 'assistant', finish: 'error', error: { name: 'ProviderAuthError', data: { message: hostile, statusCode: 401 } } },
+          parts: [{ type: 'text', text: 'PROMPT-TEXT-MUST-NOT-APPEAR' }],
+        },
+      ],
+    });
+    const fake = fakeRun(() => ({ exitCode: 0, stdout: `${SESSION_BODY}\n${messages}\n` }));
+    const adapter = new OpencodeApiUsageAdapter({ routeForAttempt: () => route(), run: fake.run });
+
+    const result = await adapter.readUsage({ attempt: attempt() });
+
+    expect(result.usage).toMatchObject({ terminalErrorClass: 'provider-auth', finishReason: 'error', terminalStatusCode: 401 });
+    const stored = JSON.stringify(result);
+    for (const forbidden of ['hunter2', 'sk-or-v1', 'PRIVATE KEY', 'BRIEF-ECHO', 'PROMPT-TEXT', 'Bearer', 'MIIEvQ']) {
+      expect(stored).not.toContain(forbidden);
+    }
+  });
+
+  it('maps error names and statuses onto the closed set (CB34)', () => {
+    expect(classifyTerminalError('ProviderAuthError', null)).toBe('provider-auth');
+    expect(classifyTerminalError('APIError', 429)).toBe('rate-limit');
+    expect(classifyTerminalError('APIError', 413)).toBe('context-length');
+    expect(classifyTerminalError('ContextOverflowError', null)).toBe('context-length');
+    expect(classifyTerminalError('MessageOutputLengthError', null)).toBe('output-length');
+    expect(classifyTerminalError('ContentFilterError', null)).toBe('content-filter');
+    expect(classifyTerminalError('MessageAbortedError', null)).toBe('aborted');
+    expect(classifyTerminalError('FetchError', 503)).toBe('network');
+    expect(classifyTerminalError('Whatever', null)).toBe('unknown');
+    expect(classifyTerminalError({ not: 'a string' }, 'x')).toBe('unknown');
+    expect(classifyFinishReason('tool_calls')).toBe('tool-calls');
+    expect(classifyFinishReason('length')).toBe('length');
+    expect(classifyFinishReason('weird')).toBe('other');
+    expect(classifyFinishReason(7)).toBeNull();
   });
 });

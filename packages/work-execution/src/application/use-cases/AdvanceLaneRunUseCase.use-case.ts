@@ -97,6 +97,7 @@ import {
   performPark,
   trackCiUnreadable,
   raiseParkNotice,
+  recordAutoParkLabel,
   refusedResult,
   saveOrRefuse,
   tryEscalatePark,
@@ -177,6 +178,8 @@ export interface AdvanceLaneRunDependencies {
   readonly newUlid: () => string;
   /** policy.conductor.stopGraceMinutes (D12); default 45. */
   readonly stopGraceMinutes?: number;
+  /** CB42: policy.conductor.fixNoProgressCapMinutes; default 25. */
+  readonly fixNoProgressCapMinutes?: number;
   /** policy.conductor.reviewSeatUnavailableWindowMinutes (CB43); default 120. */
   readonly reviewSeatUnavailableWindowMinutes?: number;
   /** policy.perLaneCostCeiling; absent = no ceiling. */
@@ -200,6 +203,11 @@ export interface AdvanceLaneRunDependencies {
   readonly commitEditOnlyAttempt?: CommitEditOnlyAttemptPort;
   /** The frozen gate verdict (K4-2, K4-6); absent → `not-wired gate`. */
   readonly evaluateAttemptGate?: EvaluateAttemptGatePort;
+  /**
+   * Two-phase gate (GATEPHASE): when `true` the gate step asks for the fast phase and the accept step runs the
+   * slow phase. Absent or `false`: the gate runs whole and the accept step never asks for a second phase.
+   */
+  readonly gatePhases?: boolean;
   /** The conductor's review request (K5); absent → `not-wired`. */
   readonly reviewRequest?: ReviewRequestPort;
   /** Open the evidence assessment before a review (K5); absent → `not-wired`. */
@@ -325,6 +333,8 @@ export interface AdvanceLaneRunDependencies {
   readonly ciFailureDetails?: CiFailureDetailsPort;
   /** CB41: the CI-fix round budget (`policy.conductor.ciFixRounds`); absent → 1, 0 turns the round off. */
   readonly ciFixRounds?: number;
+  /** `policy.conductor.maxSeatParks`: after this many seat-unavailable parks a run escalates (owner question, no automatic resume); absent → 3. */
+  readonly maxSeatParks?: number;
 }
 
 /** The request shape the pure readers take for granted; anything else is a usage error. */
@@ -425,6 +435,8 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
         if (!appended.ok) {
           return refusedResult(appended);
         }
+        // A crash before the park's label landed is repaired the same way (it never rewrites an existing label).
+        await recordAutoParkLabel(this.ctx, request, record.parked.reason);
         // A crash before the notice landed is repaired here too: re-raise the
         // saved park's notice under its key before returning `repaired`.
         await raiseParkNotice(this.ctx,

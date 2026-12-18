@@ -40,7 +40,7 @@ export const LANE_RUN_RESULT_REASON_CODES = [
   'review-passed', 'review-failed', 'review-no-receipt', 'review-refused', 'review-unknown',
   'assessment-unavailable', 'review-seat-unavailable',
   'seat-busy', 'review-superseded',
-  'resumed', 'run-stopped', 'stale-revision', 'not-parked', 'stop-pending', 'one-way-door', 'fix-no-progress',
+  'resumed', 'run-stopped', 'stale-revision', 'not-parked', 'stop-pending', 'one-way-door', 'fix-no-progress', 'fix-seats-exhausted',
   'accepted', 'acceptance-rejected', 'acceptance-unknown', 'pr-opened',
   'pushed', 'forge-refused', 'forge-ambiguous', 'grant-refused', 'merged', 'merge-not-merged', 'merge-waiting',
   'merge-off', 'notice-recorded', 'notice-refused', 'no-in-scope-findings',
@@ -190,6 +190,39 @@ export function laneRunAttemptPlacement(
   return null;
 }
 
+/**
+ * CB53: true when the attempt's placing intent precedes the run's latest resume intent. A resume
+ * clears the spent set a transient (runner-unavailable / runner-refused) failure left in its round.
+ */
+export function laneRunAttemptPlacedBeforeLastResume(
+  entries: readonly LaneRunJournalEntryRecord[], runId: string, attemptId: string,
+): boolean {
+  let placedAt = -1;
+  let resumedAt = -1;
+  if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
+    return false;
+  }
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index]!;
+    if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed === null) {
+      continue;
+    }
+    if (parsed.kind === 'resume') {
+      resumedAt = index;
+    } else if (
+      placedAt < 0 && parsed.kind === 'step' && entry.mintedId === attemptId &&
+      (parsed.step === 'prepare' || parsed.step === 'dispatch')
+    ) {
+      placedAt = index;
+    }
+  }
+  return placedAt >= 0 && placedAt < resumedAt;
+}
+
 /** The dispatch result of an attempt: its dispatch intent's key read by laneRunJournalDispatchResult; 'none' without one. */
 export function laneRunAttemptDispatchResult(
   entries: readonly LaneRunJournalEntryRecord[], runId: string, attemptId: string,
@@ -211,6 +244,28 @@ export function laneRunStopsIssued(entries: readonly LaneRunJournalEntryRecord[]
     }
   }
   return count;
+}
+
+/** CB42: the detail of a `stop-timeout` result for a fix seat ended at the no-progress cap. */
+export const SEAT_NO_PROGRESS_DETAIL = 'seat-no-progress' as const;
+
+/**
+ * CB42: the seat indexes of `round` whose fix attempt made no progress: a `stop-timeout` stop
+ * result with the `seat-no-progress` detail. A seat in this set is skipped for the rest of the
+ * round, so the round falls through to a seat that has not no-op'd on this finding. Ascending,
+ * without duplicates.
+ */
+export function laneRunNoProgressSeatIndexes(entries: readonly LaneRunJournalEntryRecord[], runId: string, round: number): number[] {
+  const found = new Set<number>();
+  for (const { entry, parsed } of stepIntentsOf(entries, runId)) {
+    if (parsed.step === 'stop' && parsed.round === round && entry.key !== null) {
+      const result = finalResultOf(entries, entry.key);
+      if (result !== null && result.reasonCode === 'stop-timeout' && result.detail === SEAT_NO_PROGRESS_DETAIL) {
+        found.add(parsed.seatIndex);
+      }
+    }
+  }
+  return [...found].sort((left, right) => left - right);
 }
 
 /** True when a stop of (round, seat) has a final result with reason code 'stop-timeout'. */
@@ -338,6 +393,36 @@ export function laneRunGateUnknown(
       : { retry: latest.retry, operatorAbandoned: false, refused: true };
   }
   return { retry: latest.retry, operatorAbandoned: result.reasonCode === LANE_RUN_INTENT_ABANDONED_REASON_CODE };
+}
+
+/**
+ * CB49: the retry ordinal a `push` may take at `head12` in `round`. Non-null only when the push intent with the
+ * highest retry there was closed by an operator (`intent-abandoned-by-operator`, the resume of an ambiguous or
+ * uncertain push park); any other final result keeps the key spent. The caller's PR read (the PR still shows another
+ * head) is the proof the push did not land. Null once `/retry1` exists: exactly one retry.
+ */
+export function laneRunPushRetry(
+  entries: readonly LaneRunJournalEntryRecord[], runId: string, round: number, head12: string | null,
+): number | null {
+  if (head12 === null) {
+    return null;
+  }
+  let latest: { readonly key: string; readonly retry: number } | null = null;
+  for (const { entry, parsed } of stepIntentsOf(entries, runId)) {
+    if (parsed.step !== 'push' || parsed.round !== round || parsed.head12 !== head12 || entry.key === null) {
+      continue;
+    }
+    const retry = parsed.retry ?? 0;
+    if (latest === null || retry > latest.retry) {
+      latest = { key: entry.key, retry };
+    }
+  }
+  // Exactly one retry: after `/retry1` the key family is spent for good.
+  if (latest === null || latest.retry !== 0) {
+    return null;
+  }
+  const result = finalResultOf(entries, latest.key);
+  return result !== null && result.reasonCode === LANE_RUN_INTENT_ABANDONED_REASON_CODE ? 1 : null;
 }
 
 /** GU2: the bounded operator-driven gate retry a resume of a run parked from `gating` may mint. */
@@ -992,11 +1077,11 @@ function parseSeatAdvanceDetail(detail: string | null): LaneRunRecordedSeatAdvan
 }
 
 /**
- * The latest recorded seat advance for `round` (G11a): the LAST final
- * `refused` result of a step key at that round whose detail is a
- * `next-seat-` token. Journal order decides, so a later failure's advance
- * supersedes an earlier one and no other reader may re-derive the seat
- * independently. A run id that is not a run id, or no token, reads `none`.
+ * The latest unconsumed recorded seat advance for `round` (G11a): the LAST
+ * final `refused` result of a step key at that round whose detail is a
+ * `next-seat-` token, cleared once a later `dispatch` or `stop` completes at
+ * that round (the chosen seat started or ended, so the advance was spent).
+ * A run id that is not a run id, or no unconsumed token, reads `none`.
  */
 export function laneRunRecordedSeatAdvance(
   entries: readonly LaneRunJournalEntryRecord[],
@@ -1008,11 +1093,25 @@ export function laneRunRecordedSeatAdvance(
   }
   let latest: LaneRunRecordedSeatAdvance = { kind: 'none' };
   for (const entry of entries) {
-    if (entry.kind !== 'result' || entry.outcome !== 'refused' || entry.runId !== runId) {
+    // CB53: a resume of a fix round clears an exhausted advance, so the resumed round selects again.
+    if (round >= 1 && latest.kind === 'exhausted' && entry.kind === 'intent' && entry.runId === runId && entry.key !== null) {
+      if (parseLaneRunKey(entry.key)?.kind === 'resume') {
+        latest = { kind: 'none' };
+        continue;
+      }
+    }
+    if (entry.kind !== 'result' || entry.runId !== runId) {
       continue;
     }
     const parsed = entry.key === null ? null : parseLaneRunKey(entry.key);
     if (parsed === null || parsed.kind !== 'step' || parsed.runId !== runId || parsed.round !== round) {
+      continue;
+    }
+    if (entry.outcome === 'completed' && (parsed.step === 'dispatch' || parsed.step === 'stop')) {
+      latest = { kind: 'none' };
+      continue;
+    }
+    if (entry.outcome !== 'refused') {
       continue;
     }
     const advance = parseSeatAdvanceDetail(entry.detail);

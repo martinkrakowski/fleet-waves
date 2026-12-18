@@ -286,20 +286,62 @@ describe('GateJobSweeper', () => {
 
   it('refuses when knownRunIds exceeds the cap', async () => {
     const dir = makeDir(`${gateJobKeyHash('x')}-c1`);
+    // Under the store cap (19999 runs) the known-run-id cap is what trips: two journal-derived ids make 20001.
     const runs: Record<string, { attempts: string[]; state: string }> = {};
-    for (let i = 0; i < 2001; i += 1) runs[`run-${i}`] = { attempts: [], state: 'merged' };
-    expect(await sweeper({ runs, journals: {} }).sweep(request)).toEqual({ outcome: 'unknown', reason: 'live-set-unreadable' });
+    for (let i = 0; i < 19_998; i += 1) runs[`run-${i}`] = { attempts: [], state: 'merged' };
+    runs['run-last'] = { attempts: ['att-a', 'att-b'], state: 'merged' };
+    const capJournals: Record<string, unknown[]> = { 'att-a': [acceptEntry('att-a', 0)], 'att-b': [acceptEntry('att-b', 0)] };
+    expect(await sweeper({ runs, journals: capJournals }).sweep(request)).toEqual({ outcome: 'unknown', reason: 'live-set-unreadable' });
     expect(existsSync(dir)).toBe(true);
-    // Journal-derived ids count too: 10 runs of 201 attempts, one gate evaluation each.
+    // One id fewer (20000) stays under the known-run-id cap and the sweep removes the old job.
+    delete capJournals['att-b'];
+    expect(await sweeper({ runs, journals: capJournals }).sweep(request)).toMatchObject({ outcome: 'swept' });
+    expect(existsSync(dir)).toBe(false);
+    makeDir(`${gateJobKeyHash('x')}-c1`);
+    // Journal-derived ids count too: 80 runs of 251 attempts, one gate evaluation each.
     const many: Record<string, { attempts: string[]; state: string }> = {};
     const journals: Record<string, unknown[]> = {};
-    for (let run = 0; run < 10; run += 1) {
-      const attempts = Array.from({ length: 201 }, (_, j) => `att-${run}-${j}`);
+    for (let run = 0; run < 80; run += 1) {
+      const attempts = Array.from({ length: 251 }, (_, j) => `att-${run}-${j}`);
       many[`run-m${run}`] = { attempts, state: 'merged' };
       for (const attempt of attempts) journals[attempt] = [acceptEntry(attempt, 0)];
     }
     expect(await sweeper({ runs: many, journals }).sweep(request)).toEqual({ outcome: 'unknown', reason: 'live-set-unreadable' });
     expect(existsSync(dir)).toBe(true);
+  });
+
+  it('sweeps past the former 2000-run-id cap: a known set of 4000 ids still removes an old own job and keeps a foreign one', async () => {
+    const ownKey = gateJobKey('att-0-0', HEAD, 0);
+    const own = makeDir(`${gateJobKeyHash(ownKey)}-c1`, { run: gateRunId(ownKey) });
+    const foreign = makeDir(`${gateJobKeyHash('foreign')}-c1`, { run: FOREIGN_RUN });
+    const many: Record<string, { attempts: string[]; state: string }> = {};
+    const journals: Record<string, unknown[]> = {};
+    for (let run = 0; run < 16; run += 1) {
+      const attempts = Array.from({ length: 250 }, (_, j) => `att-${run}-${j}`);
+      many[`run-m${run}`] = { attempts, state: 'merged' };
+      for (const attempt of attempts) journals[attempt] = [acceptEntry(attempt, 0)];
+    }
+    const out = await sweeper({ runs: many, journals }).sweep(request);
+    expect(out).toMatchObject({ outcome: 'swept', removed: 1, refused: 1 });
+    expect(existsSync(foreign)).toBe(true);
+    expect(existsSync(own)).toBe(false);
+  });
+
+  it('sweeps past the former 4096-run store cap: 5000 stored runs still remove an old own job and keep a foreign one', async () => {
+    const ownKey = gateJobKey('att-5k-0', HEAD, 0);
+    const own = makeDir(`${gateJobKeyHash(ownKey)}-c1`, { run: gateRunId(ownKey) });
+    const foreign = makeDir(`${gateJobKeyHash('foreign-5k')}-c1`, { run: FOREIGN_RUN });
+    const many: Record<string, { attempts: string[]; state: string }> = {
+      'run-own': { attempts: ['att-5k-0'], state: 'merged' },
+    };
+    for (let i = 1; i < 5000; i += 1) {
+      many[`run-s${i}`] = { attempts: [], state: 'merged' };
+    }
+    const journals: Record<string, unknown[]> = { 'att-5k-0': [acceptEntry('att-5k-0', 0)] };
+    const out = await sweeper({ runs: many, journals }).sweep(request);
+    expect(out).toMatchObject({ outcome: 'swept', removed: 1, refused: 1 });
+    expect(existsSync(foreign)).toBe(true);
+    expect(existsSync(own)).toBe(false);
   });
 
   it('refuses non-array, null, or throwing getter in runRepo.list', async () => {

@@ -83,7 +83,7 @@ async function both(repo: string, trusted = true): Promise<{ batched: LaneDiffCh
 
 afterAll(() => {
   for (const repo of dirs) rmSync(repo, { recursive: true, force: true });
-});
+}, 60_000);
 
 type Mutation = (repo: string) => void;
 
@@ -308,7 +308,7 @@ describe("a broken remote encoder never yields clean (H53)", () => {
   }
   afterAll(() => {
     for (const dir of shadowDirs) rmSync(dir, { recursive: true, force: true });
-  });
+  }, 60_000);
   const encoders: [string, string | null][] = [
     ["an encoder that fails at once", "exit 1"],
     ["an encoder that dies with no output", "cat >/dev/null; exit 141"],

@@ -276,6 +276,30 @@ describe('ExpireApprovedWorkOrdersUseCase (C2)', () => {
     expect(await s.executionJournal.listJournalEntriesForAttempt('work-order-expired-wo-1')).toHaveLength(1);
   });
 
+  it('repairs a missing notice for a release older than seven days, once per instance', async () => {
+    const s = stores();
+    const now = '2026-12-16T12:00:00.000Z';
+    const tenDaysEarlier = new Date(Date.parse(now) - 10 * 24 * 60 * 60_000).toISOString();
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-old-stop', { state: 'stopped', expiredAtIso: tenDaysEarlier, updatedAtIso: tenDaysEarlier }));
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-bad-stop', { state: 'stopped', expiredAtIso: 'not-a-date' }));
+    const attention = vi.fn(raised);
+    const expiry = useCase(s, attention);
+
+    expect(await expiry.expireApprovedWorkOrders(now)).toEqual({ outcome: 'completed', expired: [] });
+    expect(attention).toHaveBeenCalledTimes(1);
+    expect(attention).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'work-order-expired', subject: { kind: 'work-order', ref: 'wo-old-stop' } }),
+      'work-execution',
+    );
+    expect(await s.executionJournal.listJournalEntriesForAttempt('work-order-expired-wo-old-stop')).toHaveLength(1);
+    expect(await s.executionJournal.listJournalEntriesForAttempt('work-order-expired-wo-bad-stop')).toHaveLength(0);
+
+    const reads = vi.spyOn(s.executionJournal, 'listJournalEntriesForAttempt');
+    await expiry.expireApprovedWorkOrders(now);
+    expect(reads).not.toHaveBeenCalledWith('work-order-expired-wo-old-stop');
+    expect(attention).toHaveBeenCalledTimes(1);
+  });
+
   it('a stopped order without the expiry marker never gets a notice', async () => {
     const s = stores();
     await s.workOrderRepo.saveWorkOrder(workOrder('wo-closed', { state: 'stopped' }));

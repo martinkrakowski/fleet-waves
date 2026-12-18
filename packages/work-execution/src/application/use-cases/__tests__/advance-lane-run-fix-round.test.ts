@@ -7,7 +7,7 @@
  * network.
  */
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import type { AttemptRecord, AttemptRunnerRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
@@ -19,7 +19,8 @@ import type { AdvanceStepContext, GatheredLaneRunFacts } from '../advance-lane-r
 import type { AdvanceLaneRunRequest } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
-import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
+import { buildLaneRunStepKey, laneRunResumeKey } from "../../../domain/lane-run-keys.js";
+import { checkLaneRunResume } from "../../../domain/lane-run-transitions.js";
 import {
   laneRunConductEntry,
   laneRunIntentEntry,
@@ -223,6 +224,9 @@ function collectedAttempt(headCommit: string = COMMIT_A): AttemptRecord {
   };
 }
 
+/** CB53: the frozen plan the prepared fix attempts carry, when a test freezes a different one. */
+let fixPlanOverride: typeof SEAT_PLAN | null = null;
+
 /** The fix attempt the prepare port returns: a full attempt bound to the fix seat at `seatIndex`. */
 function buildFixAttempt(request: PrepareFixAttemptRequest, seatIndex: number): AttemptRecord {
   const seatId = seatIndex === 0 ? 'fx-1' : 'fx-2';
@@ -245,7 +249,7 @@ function buildFixAttempt(request: PrepareFixAttemptRequest, seatIndex: number): 
     // Q2a-1: the fix attempt inherits its prior's host block; the conductor
     // only reads and dispatches through it (Q2a-2).
     runner: CONDUCTED_RUNNER,
-    seatPlan: SEAT_PLAN,
+    seatPlan: fixPlanOverride ?? SEAT_PLAN,
     seatSelection: {
       role: 'fix',
       seatIndex,
@@ -4207,12 +4211,12 @@ describe('AdvanceLaneRunUseCase fix-round prepare: seat escalation round (R7b)',
     expect(harness.fixRequests).toHaveLength(0);
   });
 
-  it('parks seat-plan-exhausted, preparing nothing, when the escalation seat is unset, unknown or not a fix seat', async () => {
+  it('parks the resumable escalation-seat-unavailable, preparing nothing, when the escalation seat is unset, unknown or not a fix seat', async () => {
     for (const seat of [undefined, null, 'nope', 'rev-1', 'fp-1', '  ']) {
       const harness = await escalatedHarness('escalation-seat');
       Object.assign(harness.deps, seat === undefined ? {} : { escalationSeat: seat });
 
-      expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'seat-plan-exhausted', qualifier: null });
+      expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'escalation-seat-unavailable', qualifier: null });
       expect(harness.fixRequests).toHaveLength(0);
       expect(harness.briefRequests).toHaveLength(0);
     }
@@ -4334,5 +4338,89 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     await appendIntent(two.harness, earlier, null, NOW);
     await appendResult(two.harness, earlier, 'refused', 'ci-failed', NOW);
     expect(await advance(two.harness)).toMatchObject({ outcome: 'acted', step: 'ci', result: 'refused', reasonCode: 'ci-failed' });
+  });
+});
+
+describe('CB53: each fix seat is tried at most once per round, and transient exhaustion is resumable', () => {
+  const ONE_FIX_SEAT_PLAN = { ...SEAT_PLAN, fix: [SEAT_PLAN.fix[0]!] };
+
+  /** Prepare the fix attempt `ordinal`, admit it and have the runner refuse it with `stopReason`. */
+  async function refuseNextFix(harness: Harness, ordinal: number, stopReason: AttemptRecord['stopReason'], seatIndex: number): Promise<void> {
+    expect(await advance(harness)).toMatchObject({
+      outcome: 'acted', step: 'prepare', key: prepareKey(1, seatIndex, ordinal), reasonCode: 'prepared',
+    });
+    const attemptId = (await harness.runRepo.get(RUN_ID))?.attemptIds[ordinal - 1] as string;
+    await admit(harness, attemptId);
+    harness.setDispatchAnswer(async (request) => {
+      await harness.markAttemptCancelled(request.attemptId, stopReason);
+      return { outcome: 'refused', reason: stopReason === 'runner-unavailable' ? 'runner-not-available' : 'no new commit' };
+    });
+    expect(await advance(harness)).toMatchObject({
+      outcome: 'acted', step: 'dispatch', key: dispatchKey(1, seatIndex, ordinal), result: 'refused', reasonCode: 'runner-refused',
+    });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'seat-failed' });
+  }
+
+  async function tokens(harness: Harness): Promise<string[]> {
+    return (await harness.runJournal.listForRun(RUN_ID))
+      .filter((entry) => entry.kind === 'result' && entry.detail?.startsWith('next-seat-'))
+      .map((entry) => entry.detail as string);
+  }
+
+  afterEach(() => {
+    fixPlanOverride = null;
+  });
+
+  async function seedFixRound(plan: typeof SEAT_PLAN): Promise<Harness> {
+    fixPlanOverride = plan;
+    const harness = await makeHarness(runRecord(), [{ ...collectedAttempt(), seatPlan: plan }]);
+    await seedReviewFailure(harness, [blockerFinding()]);
+    return harness;
+  }
+
+  it('the DC8 wrap: seat 0 then seat 1 refused runner-unavailable never wraps back to seat 0; the run parks seat-plan-exhausted', async () => {
+    const harness = await seedFixRound(SEAT_PLAN);
+    await refuseNextFix(harness, 2, 'runner-unavailable', 0);
+    await refuseNextFix(harness, 3, 'runner-unavailable', 1);
+    expect(await tokens(harness)).toEqual(['next-seat-provider-error-1', 'next-seat-provider-error-none']);
+    // Before the fix the walk wrapped to seat 0 and prepared a fourth attempt, round after round.
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'seat-plan-exhausted' });
+    expect((await harness.runRepo.get(RUN_ID))?.attemptIds).toHaveLength(3);
+  });
+
+  it('a one-seat plan refused runner-unavailable parks seat-plan-exhausted, and a resume tries the seat again', async () => {
+    const harness = await seedFixRound(ONE_FIX_SEAT_PLAN);
+    await refuseNextFix(harness, 2, 'runner-unavailable', 0);
+    expect(await tokens(harness)).toEqual(['next-seat-provider-error-none']);
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'seat-plan-exhausted' });
+
+    const parked = (await harness.runRepo.get(RUN_ID))!;
+    const check = checkLaneRunResume({ record: parked, state: 'parked', stopMode: null, expectedRevision: parked.revision, seatEscalated: false });
+    expect(check).toEqual({ ok: true, to: 'seat-failed' });
+    // Resume: the intent clears the round's transient spent set and its exhausted advance.
+    const resumeKey = laneRunResumeKey(RUN_ID, parked.parkCount, 'web');
+    expect(resumeKey.ok).toBe(true);
+    const resumed = await harness.runJournal.append({
+      ...laneRunIntentEntry(harness.deps.newUlid(), RUN_ID, resumeKey.ok ? resumeKey.key : '', null, LATER),
+      expectedRevision: parked.revision,
+    });
+    expect(resumed.outcome).toBe('appended');
+    const saved = await harness.deps.runRepo.save(
+      { ...parked, parked: null, revision: parked.revision + 1 },
+      { holderId: HOLDER, fence: 1, nowIso: LATER },
+    );
+    expect(saved.outcome).toBe('saved');
+    await conduct(harness, 'seat-failed', LATER);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', key: prepareKey(1, 0, 3), reasonCode: 'prepared' });
+  });
+
+  it('an exhaustion that includes a no-commit attempt stays fix-seats-exhausted and is not resumable', async () => {
+    const harness = await seedFixRound(SEAT_PLAN);
+    await refuseNextFix(harness, 2, 'runner-unavailable', 0);
+    await refuseNextFix(harness, 3, 'no-commit', 1);
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'fix-seats-exhausted' });
+    const parked = (await harness.runRepo.get(RUN_ID))!;
+    expect(checkLaneRunResume({ record: parked, state: 'parked', stopMode: null, expectedRevision: parked.revision, seatEscalated: false }))
+      .toEqual({ ok: false, reason: 'fix-seats-exhausted' });
   });
 });

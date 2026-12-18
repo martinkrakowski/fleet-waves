@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 
 import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
@@ -844,6 +844,7 @@ export const REVIEW_KNOWN_FALSE_POSITIVES: string = [
   'Known false positive (a fixed reviewer rule, not part of the change under review):',
   'In JavaScript, `$` without the `m` flag matches only at the very end of the input. It does not match before a final newline: /^a$/.test("a\\n") is false. (Python and PCRE differ; with the `m` flag `$` does match before a newline.)',
   'So never report that an exact end-anchored literal pattern, such as /^a$/ or /^foo$/, accepts a trailing newline merely for lacking the `m` flag: that one claim is false. Do report a pattern whose own quantifier or character class consumes the newline before `$`, such as /^[^/]+$/.test("name\\n") or /^[\\s\\S]+$/.test("a\\n") (both true without `m`): state the exact input string and the flags that prove it.',
+  'A generated barrel (`src/domain/index.ts`) outside the owned files of the brief is wired by the orchestrator: never report a missing re-export there. Report an edit to it only if the brief did not own it.',
 ].join('\n');
 
 /** The fixed reason a kind with no prompt plan is refused; it never carries the kind value. */
@@ -905,7 +906,7 @@ export function requireKindPromptPlan(kind: unknown): KindPromptPlan {
 }
 
 /** Byte cap for the diff embedded in a kind review prompt. */
-export const MAX_OCM_EMBEDDED_DIFF_BYTES = 120_000;
+export const MAX_OCM_EMBEDDED_DIFF_BYTES = 119_000;
 
 /** The fixed reason a review is refused because the diff under review could not be read. */
 export const DIFF_UNAVAILABLE_REASON = 'diff-unavailable';
@@ -1259,6 +1260,23 @@ function boundedFallbackFindings(parsed: ParsedFindingLines): ReviewFindingRecor
     findings.push({ ...finding, findingId: `review-${findings.length + 1}` });
   }
   return findings;
+}
+
+/**
+ * CB35: metadata only of an answer that could not be read: its length and a sha256 of its text,
+ * set only for an `unparseable-verdict-*` result. No text of the answer is ever kept, so nothing
+ * a model or a brief echo said can reach a stored record. The reason code itself is the parser's
+ * own closed `unknownReason`.
+ */
+export function unreadableMetadata(
+  text: string,
+  result: string,
+  unknownReason: string | undefined,
+): { unreadableLength?: number; unreadableSha256?: string } {
+  if (result !== 'unknown' || typeof unknownReason !== 'string' || !unknownReason.startsWith('unparseable-verdict') || typeof text !== 'string' || text.length === 0) {
+    return {};
+  }
+  return { unreadableLength: text.length, unreadableSha256: createHash('sha256').update(text, 'utf8').digest('hex') };
 }
 
 /**
@@ -1979,6 +1997,7 @@ function buildReviewOutcome(
     findings,
     completedAtIso: new Date().toISOString(),
     ...(unknownReason !== undefined ? { unknownReason } : {}),
+    ...unreadableMetadata(finalText, result, unknownReason),
   };
 }
 

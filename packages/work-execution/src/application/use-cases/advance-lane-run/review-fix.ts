@@ -49,7 +49,12 @@ import type { RunnerForAttemptResult } from '../../../application/ports/out/Runn
 import { partitionFindingsByScope } from '../../../domain/review-finding-scope.js';
 import { partitionReReview, resolvedPriorIdsOf } from '../../../domain/re-review-scope.js';
 import { historyEntryOf, selectReviewSeat } from '../../../domain/seat-selection.js';
-import { implementerModelsOfRecords, latestSeatPlanOf, laneReviewSeatOf } from '../gather-seat-selection-facts.js';
+import {
+  implementerModelsOfRecords,
+  latestSeatPlanOf,
+  laneReviewSeatOf,
+  noOpFixSeatIndexesOf,
+} from '../gather-seat-selection-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { AcceptanceSpec } from '../../../domain/value-objects/AcceptanceSpec.vo.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
@@ -160,14 +165,25 @@ export function reviewFactsOf(
   };
 }
 
+/** Re-requests one seat may take at a head after a busy or unparseable result (keys `/retry1`..); past it the seat is spent. */
+export const SECOND_REVIEW_SEAT_RETRY_LIMIT = 3;
+
+/** Final results that leave a review seat without a verdict: the seat may be asked again under the next key. */
+const SECOND_REVIEW_INCONCLUSIVE_FINALS: ReadonlySet<string> = new Set([
+  'seat-busy', 'review-unknown', 'review-no-receipt', 'review-superseded',
+]);
+
 /**
  * CB21: the seat for the second code review of a head whose acceptance needs
- * one. A seat is eligible when no code-review was ever requested from it at
- * this head (so a same-seat re-review is never the second review), it is not
- * spent or unavailable at this head, it passes the plan's independence rule
- * against the lane's implementer models, and its model is of a different
- * family than every reviewer already used at the head. No plan, no family
- * comparison or no such seat reads `{ ok: false }`.
+ * one. Only a seat that returned a verdict (or whose review is still in
+ * flight or was refused), or whose seat no longer exists, is used up at this
+ * head. A seat whose reviews were busy, unparseable or without a receipt may
+ * be asked again under the next free retry key, up to
+ * `SECOND_REVIEW_SEAT_RETRY_LIMIT` re-requests; past it the seat is spent.
+ * The seat passes the plan's independence rule against the lane's
+ * implementer models, and its model is of a different family than every
+ * reviewer that gave a verdict at the head. No plan, no family comparison or
+ * no such seat reads `{ ok: false }`.
  */
 function secondReviewSeatOf(
   ctx: AdvanceStepContext,
@@ -182,11 +198,15 @@ function secondReviewSeatOf(
     return { ok: false };
   }
   const seats = plan.getSeats('review');
-  const excluded = new Set<number>([
-    ...laneRunReviewSeatUsage(entries, record.runId, 'code-review', head12).exhaustedSeatIndexes,
-    ...laneRunReviewSeatAvailability(entries, record.runId, 'code-review', head12).excludedSeatIndexes,
-    ...laneRunReviewSeatAvailability(entries, record.runId, 'code-review', head12).seatNoneSeatIndexes,
-  ]);
+  const excluded = new Set<number>(
+    laneRunReviewSeatAvailability(entries, record.runId, 'code-review', head12).seatNoneSeatIndexes,
+  );
+  const finalReasonByKey = new Map<string, string | null>();
+  for (const entry of entries) {
+    if (entry.kind === 'result' && entry.key !== null && entry.outcome !== 'ambiguous') {
+      finalReasonByKey.set(entry.key, entry.reasonCode);
+    }
+  }
   const usedModels: string[] = [];
   for (const entry of entries) {
     if (entry.kind !== 'intent' || entry.runId !== record.runId || entry.key === null) {
@@ -194,6 +214,10 @@ function secondReviewSeatOf(
     }
     const parsed = parseLaneRunKey(entry.key);
     if (parsed === null || parsed.kind !== 'step' || parsed.step !== 'code-review' || parsed.head12 !== head12) {
+      continue;
+    }
+    const final = finalReasonByKey.get(entry.key);
+    if (final !== undefined && final !== null && SECOND_REVIEW_INCONCLUSIVE_FINALS.has(final)) {
       continue;
     }
     excluded.add(parsed.seatIndex);
@@ -216,11 +240,39 @@ function secondReviewSeatOf(
     }
     const model = seats[selected.seatIndex]?.model;
     if (model !== undefined && !usedModels.some((used) => sameFamily(model, used))) {
-      return { ok: true, seatIndex: selected.seatIndex };
+      const retry = nextSecondReviewRetryOf(entries, record, selected.seatIndex, head12);
+      if (retry !== undefined) {
+        return retry === null ? { ok: true, seatIndex: selected.seatIndex } : { ok: true, seatIndex: selected.seatIndex, retry };
+      }
     }
     excluded.add(selected.seatIndex);
   }
   return { ok: false };
+}
+
+/**
+ * The lowest free code-review key of `seatIndex` at `head12` for a second review: `null` (no
+ * `/retry` segment) when the base key has no intent, else `1..SECOND_REVIEW_SEAT_RETRY_LIMIT`;
+ * `undefined` when every key up to the limit is taken (the seat is spent).
+ */
+function nextSecondReviewRetryOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  record: LaneRunRecord,
+  seatIndex: number,
+  head12: string,
+): number | null | undefined {
+  for (let retry: number | null = null; retry === null || retry <= SECOND_REVIEW_SEAT_RETRY_LIMIT; retry = (retry ?? 0) + 1) {
+    const built = buildLaneRunStepKey({
+      runId: record.runId, round: record.round, step: 'code-review', seatIndex, attemptOrdinal: null, head12, retry,
+    });
+    if (!built.ok) {
+      return undefined;
+    }
+    if (!entries.some((entry) => entry.kind === 'intent' && entry.key === built.key)) {
+      return retry;
+    }
+  }
+  return undefined;
 }
 
 /** `acceptanceChecks` of a frozen manifest: a non-empty array of non-empty strings, else null. */
@@ -1515,6 +1567,11 @@ function fixingSourceOfEntry(
   if (parsed.step === 'pre-merge' && entry.reasonCode !== null) {
     return { kind: 'source', source: { key: entry.key, acceptHead12: null, source: 'gate', reasonCode: entry.reasonCode } };
   }
+  if (parsed.step === 'accept' && entry.reasonCode === 'acceptance-rejected' && entry.detail === 'slow-gate') {
+    // GATEPHASE: the slow half of the gate failed after the reviews passed. The failing commands are
+    // journalled with the gate's predicates, so this is a gate source and the fix round names them.
+    return { kind: 'source', source: { key: entry.key, acceptHead12: null, source: 'gate', reasonCode: entry.reasonCode } };
+  }
   if (
     parsed.step === 'accept' &&
     entry.reasonCode === 'acceptance-rejected' &&
@@ -2732,6 +2789,8 @@ function receiptOrParkFindingsOf(
 /** The inputs of the dispatch step. */
 interface FixDispatchInput {
   readonly prior: AttemptRecord;
+  readonly entries: readonly LaneRunJournalEntryRecord[];
+  readonly round: 1 | 2;
   readonly manifest: Record<string, unknown>;
   readonly recordedHost: AttemptRunnerRecord;
   readonly briefText: string;
@@ -2830,15 +2889,21 @@ async function fixDispatchStep(shared: FixPrepareWired, input: FixDispatchInput)
     // journal never has to be parsed to learn why the brief was refused.
     return refusePrepared(prepareBriefRejectionDetail(briefResult.reason));
   }
+  const noOpSeatIndexes = noOpFixSeatIndexesOf(
+    shared.gathered.attemptRecords,
+    input.entries,
+    shared.record.runId,
+    input.round,
+  );
   const fixRequest: PrepareFixAttemptRequest = {
     ...briefFixRequest,
     briefDigest: briefResult.prepared.briefDigest,
     briefPackagePath: briefResult.prepared.prosePath,
+    ...(noOpSeatIndexes.length > 0 ? { noOpSeatIndexes } : {}),
     ...(escalationSeatId === undefined ? {} : { escalationSeatId }),
   };
   let prepared: PrepareFixAttemptResult;
   try {
-    // PrepareFixAttempt selects the fix seat itself; the decider's seat index is advisory until the port takes one (follow-up).
     prepared = await shared.ports.fixPort.prepareFixAttempt(fixRequest);
   } catch {
     prepared = { outcome: 'refused', reason: 'prepare-refused' };
@@ -2943,6 +3008,8 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
   }
   return fixDispatchStep(wired, {
     prior: context.prior,
+    entries: context.entries,
+    round: context.round,
     manifest: verified.value.manifest,
     recordedHost: briefRead.value.recordedHost,
     briefText: rendered.value.briefText,

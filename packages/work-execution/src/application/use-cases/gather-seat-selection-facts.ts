@@ -52,6 +52,7 @@ import type {
 import {
   coolingSeatIds,
   historyEntryOf,
+  stopReasonOf,
   implementerModelsOf as strictImplementerModelsOf,
   selectPreMergeSeat,
   selectReviewSeat,
@@ -65,6 +66,8 @@ import {
 } from '../../domain/seat-selection.js';
 import {
   laneRunAttemptPlacement,
+  laneRunAttemptPlacedBeforeLastResume,
+  laneRunNoProgressSeatIndexes,
   laneRunTimedOut,
 } from '../../domain/lane-run-step-facts.js';
 import { laneRunReviewSeatAvailability, laneRunReviewSeatUsage, laneRunReviewFact, laneRunReviewLatestIntent, snapshotLaneRunJournalForSeats, type LaneRunReviewKind } from '../../domain/lane-run-review-facts.js';
@@ -313,7 +316,11 @@ export function laneSeatHistoryOf(
     .map((attempt) => {
       const entry = historyEntryOf(attempt);
       const placement = laneRunAttemptPlacement(entries, runId, attempt.id);
-      if (placement !== null && laneRunTimedOut(entries, runId, placement.round, placement.seatIndex)) {
+      if (
+        placement !== null &&
+        laneRunTimedOut(entries, runId, placement.round, placement.seatIndex) &&
+        !laneRunNoProgressSeatIndexes(entries, runId, placement.round).includes(placement.seatIndex)
+      ) {
         return { ...entry, stopReason: 'timeout' as const };
       }
       return entry;
@@ -326,6 +333,77 @@ export function laneSeatHistoryOf(
  * only the history assembly plus the pure selector, so the conductor's seat
  * fact and the preview derive the same seat from the same records.
  */
+/**
+ * CB53: stop reasons of a fix attempt cancelled before any work ran (a runner that could not take
+ * it). They spend the seat for the round, but only until a resume: the cause may have passed.
+ */
+const TRANSIENT_FIX_STOP_REASONS: readonly string[] = ['runner-unavailable', 'runner-refused'];
+
+/** CB53: what a fix round has spent: seats tried, seats that made no progress, and why. */
+export interface FixRoundSpent {
+  /** Every fix seat tried in the round (a transient failure before the latest resume is cleared). */
+  readonly triedSeatIndexes: number[];
+  /** The tried seats that no new attempt may re-pick: no progress, or a transient failure. */
+  readonly spentSeatIndexes: number[];
+  /** True when the round was spent by transient failures only (a resume may recover). */
+  readonly transientOnly: boolean;
+}
+
+/**
+ * CB42/CB53: the fix seats of `round` that are spent. A seat is spent when its attempt in that round
+ * collected no commit (`no-commit`), was ended at the no-progress cap (`seat-no-progress`), or was
+ * cancelled `runner-unavailable` / `runner-refused`. A transient failure placed before the run's
+ * latest resume no longer counts. Each seat is tried at most once per round.
+ * Empty for any role but `fix`: a first-pass seat is never skipped for this reason.
+ */
+export function fixRoundSpentOf(
+  attemptRecords: readonly (AttemptRecord | null)[],
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  round: number,
+): FixRoundSpent {
+  const noProgress = laneRunNoProgressSeatIndexes(entries, runId, round);
+  const spent = new Set<number>(noProgress);
+  const tried = new Set<number>(noProgress);
+  let hard = noProgress.length > 0;
+  let transient = 0;
+  for (const attempt of attemptRecords) {
+    if (attempt === null || attempt.seatSelection?.role !== 'fix') {
+      continue;
+    }
+    const placement = laneRunAttemptPlacement(entries, runId, attempt.id);
+    if (placement === null || placement.round !== round) {
+      continue;
+    }
+    const reason = stopReasonOf(attempt);
+    if (TRANSIENT_FIX_STOP_REASONS.includes(reason)) {
+      if (laneRunAttemptPlacedBeforeLastResume(entries, runId, attempt.id)) {
+        continue;
+      }
+      transient += 1;
+      spent.add(placement.seatIndex);
+      tried.add(placement.seatIndex);
+    } else {
+      tried.add(placement.seatIndex);
+      if (reason === 'no-commit') {
+        hard = true;
+        spent.add(placement.seatIndex);
+      }
+    }
+  }
+  const sorted = (set: Set<number>): number[] => [...set].sort((left, right) => left - right);
+  return { triedSeatIndexes: sorted(tried), spentSeatIndexes: sorted(spent), transientOnly: transient > 0 && !hard };
+}
+
+export function noOpFixSeatIndexesOf(
+  attemptRecords: readonly (AttemptRecord | null)[],
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  round: number,
+): number[] {
+  return fixRoundSpentOf(attemptRecords, entries, runId, round).spentSeatIndexes;
+}
+
 export function selectImplementerSeatFromLane(input: {
   readonly plan: SeatPlan;
   readonly role: ImplementerSeatRole;
@@ -333,11 +411,18 @@ export function selectImplementerSeatFromLane(input: {
   readonly entries: readonly LaneRunJournalEntryRecord[];
   readonly runId: string;
   readonly ineligibleSeatIds?: readonly string[];
+  /** CB42: the run's current round; with a `fix` role the seats that no-op'd in it are skipped. */
+  readonly round?: number;
 }): ReturnType<typeof selectSeat> {
+  const noOpSeatIndexes =
+    input.role === 'fix' && input.round !== undefined
+      ? noOpFixSeatIndexesOf(input.attemptRecords, input.entries, input.runId, input.round)
+      : [];
   return selectSeat({
     plan: input.plan,
     role: input.role,
     history: laneSeatHistoryOf(input.attemptRecords, input.entries, input.runId),
+    ...(noOpSeatIndexes.length > 0 ? { noOpSeatIndexes } : {}),
     ...(input.ineligibleSeatIds !== undefined ? { ineligibleSeatIds: input.ineligibleSeatIds } : {}),
   });
 }

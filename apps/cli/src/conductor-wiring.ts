@@ -211,6 +211,11 @@ function buildConductorDriver(parts: {
     halt: parts.halt,
     ...(parts.killallHalt === undefined ? {} : { killallHalt: parts.killallHalt }),
     isProxy: types.isProxy,
+    // CB51: a failed driver lease release is one line on stderr; it never changes the pass's error.
+    onDriverLeaseReleaseFailure: (error) => {
+      const detail = error instanceof Error ? error.message.split('\n')[0]!.slice(0, 200) : 'unknown error';
+      process.stderr.write(`conductor: driver lease release failed: ${detail}\n`);
+    },
     resume: parts.resume,
     advance: parts.advance,
     ...(parts.dispatchStaggerMs === undefined ? {} : { dispatchStaggerMs: parts.dispatchStaggerMs }),
@@ -418,6 +423,7 @@ export function buildLiveConductorDriver(
     isProxy: types.isProxy,
     newUlid: conductor.newUlid,
     stopGraceMinutes: policy.stopGraceMinutes,
+    fixNoProgressCapMinutes: policy.fixNoProgressCapMinutes,
     reviewSeatUnavailableWindowMinutes: policy.reviewSeatUnavailableWindowMinutes,
     perLaneCostCeiling: runtime.installation?.policy?.perLaneCostCeiling,
     dispatchAttempt: execution.dispatchAttempt,
@@ -430,6 +436,8 @@ export function buildLiveConductorDriver(
     collectAttemptArtifacts: instrumentPort(execution.collectAttemptArtifacts, passRecorder, { '*': 'collect' }),
     commitEditOnlyAttempt: execution.commitEditOnlyAttempt,
     evaluateAttemptGate: instrumentPort(conductorGateOf(runtime), passRecorder, { '*': 'gate-poll' }),
+    // GATEPHASE: two-phase conducted gate, off unless the operator host sets `FLEET_GATE_PHASES=1`.
+    gatePhases: process.env['FLEET_GATE_PHASES'] === '1',
     runnerForAttempt: execution.runnerForAttempt,
     reviewRequest: conductor.reviewRequest,
     reviewAssessment: conductor.reviewAssessment,
@@ -452,6 +460,7 @@ export function buildLiveConductorDriver(
       ? {}
       : { ciFailureDetails: instrumentPort(conductor.ciFailureDetails, passRecorder, { '*': 'pr-ops' }) }),
     ciFixRounds: policy.ciFixRounds,
+    maxSeatParks: policy.maxSeatParks,
     forgeRead: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),
     // CT-2b: the same adapter answers whether a merged PR head contains the lane head.
     forgeAncestry: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),
@@ -513,6 +522,7 @@ export function buildLiveConductorDriver(
     heldWorkOrderRepo: execution.heldWorkOrderRepository,
     forgeRead: execution.forgeRead,
     runRepo: conductor.laneRunRepository,
+    runJournal: passRunJournal,
     attemptRepo: execution.attemptRepository,
     executionJournal: execution.executionJournal,
     computeDigest: sha256HexDigest,

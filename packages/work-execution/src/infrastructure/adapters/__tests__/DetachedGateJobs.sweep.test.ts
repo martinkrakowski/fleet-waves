@@ -3,7 +3,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -323,6 +323,26 @@ describe('DetachedGateJobs.sweepFinished against a real shell', () => {
     expect(existsSync(finished)).toBe(true);
   });
 
+  it('a failed temp-file creation or stdin copy reports ok:false instead of an all-zero refusal count', async () => {
+    const local = new LocalExecutor();
+    const failing = (prefix: string): CommandExecutorPort => ({
+      run: (argv, options) => local.run(argv[0] === 'sh' && argv[1] === '-c' ? ['sh', '-c', prefix + argv[2], ...argv.slice(3)] : argv, options),
+    });
+    job(root, `${HASH_A}-c1`);
+    for (const prefix of ['mktemp() { return 1; }\n', 'cat() { return 1; }\n']) {
+      const jobs = new DetachedGateJobs(failing(prefix), { root });
+      expect(
+        await jobs.sweepFinished({ retentionSeconds: 3 * DAY, maxRemovals: 10, dryRun: false, liveKeyHashes: [], knownRunIds: [RUN_OWN] }),
+      ).toEqual({ ok: false });
+    }
+    expect(existsSync(join(root, `${HASH_A}-c1`))).toBe(true);
+  });
+
+  it('the sweep script removes its temp file on a PIPE signal as well as INT, TERM and HUP', () => {
+    const source = readFileSync(new URL('../DetachedGateJobs.helper.ts', import.meta.url), 'utf8');
+    expect(source).toContain(`trap 'rm -f -- "$rf"; exit 1' INT TERM HUP PIPE`);
+  });
+
   it('rejects knownRunIds over the cap or with invalid characters without running anything', async () => {
     let ran = false;
     const executor: CommandExecutorPort = { run: async () => { ran = true; return {} as CommandRunResult; } };
@@ -333,14 +353,14 @@ describe('DetachedGateJobs.sweepFinished against a real shell', () => {
     const getter = [RUN_OWN];
     Object.defineProperty(getter, 0, { get: () => RUN_OWN });
     const bad: unknown[] = [
-      Array.from({ length: 2001 }, (_, i) => sha(String(i))),
+      Array.from({ length: 20_001 }, (_, i) => sha(String(i))),
       ['-'], [''], ['has space'], ['line\nbreak'], ['semi;colon'], ['x'.repeat(129)], [`.${RUN_OWN}`], [42], sparse, getter, 'not-an-array',
     ];
     for (const knownRunIds of bad) {
       expect(await jobs.sweepFinished({ ...request, knownRunIds: knownRunIds as string[] })).toEqual({ ok: false });
     }
     expect(ran).toBe(false);
-    expect(await jobs.sweepFinished({ ...request, knownRunIds: Array.from({ length: 2000 }, (_, i) => sha(String(i))) })).toEqual({ ok: false });
+    expect(await jobs.sweepFinished({ ...request, knownRunIds: Array.from({ length: 20_000 }, (_, i) => sha(String(i))) })).toEqual({ ok: false });
     expect(ran).toBe(true);
   });
 

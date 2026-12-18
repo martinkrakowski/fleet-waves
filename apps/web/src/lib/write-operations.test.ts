@@ -16,7 +16,7 @@ import {
 } from "./write-operations";
 
 describe("WRITE_OPERATIONS", () => {
-  it("is a frozen map whose entries are the W5a attempt actions, the W8b disposition action, and W5b's acceptance action", () => {
+  it("is a frozen map whose entries are the existing operate actions plus createApiToken, rotateApiToken and revokeApiToken", () => {
     expect(Object.keys(WRITE_OPERATIONS)).toEqual([
       "reconcile",
       "stop",
@@ -26,11 +26,33 @@ describe("WRITE_OPERATIONS", () => {
       "conductorHalt",
       "runStop",
       "resolveOwnerItem",
+      "createApiToken",
+      "rotateApiToken",
+      "revokeApiToken",
     ]);
     expect(Object.isFrozen(WRITE_OPERATIONS)).toBe(true);
     for (const spec of Object.values(WRITE_OPERATIONS)) {
       expect(spec.method).toBe("POST");
       expect(spec.scope).toBe("operate");
+    }
+  });
+
+  it("createApiToken, rotateApiToken and revokeApiToken map to fixed /v1/tokens paths", () => {
+    const create = WRITE_OPERATIONS["createApiToken"];
+    const rotate = WRITE_OPERATIONS["rotateApiToken"];
+    const revoke = WRITE_OPERATIONS["revokeApiToken"];
+
+    expect(create.buildPath({})).toBe("/v1/tokens");
+    expect(create.buildPath({ id: "tok-1" })).toBe("/v1/tokens");
+    expect(rotate.buildPath({ id: "tok-1" })).toBe("/v1/tokens/tok-1/rotate");
+    expect(revoke.buildPath({ id: "tok-1" })).toBe("/v1/tokens/tok-1/revoke");
+
+    for (const buildPath of [rotate.buildPath, revoke.buildPath]) {
+      expect(buildPath({})).toBeNull();
+      expect(buildPath({ id: "" })).toBeNull();
+      expect(buildPath({ id: ".." })).toBeNull();
+      expect(buildPath({ id: "a/b" })).toBeNull();
+      expect(buildPath({ id: null as unknown as string })).toBeNull();
     }
   });
 
