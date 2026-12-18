@@ -28,6 +28,7 @@
  * no quarantine copy, and every create, save and lease write is refused.
  */
 
+import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 
@@ -61,7 +62,7 @@ import {
   StateFileUnknownVersionError,
   StateFileUnreadableReadOnlyError,
   withFileLock,
-  writeJsonAtomically,
+  writeBytesAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
 import { noteStateRead } from './PassPhaseRecorder.adapter.js';
@@ -97,6 +98,10 @@ const OTHER_STORE_FILE_NAMES = [
 const SAFE_FILE_NAME = /^[A-Za-z0-9._-]{1,128}$/;
 
 /** Fresh copies: nested objects are copied so callers cannot mutate the store. */
+function digestOf(bytes: Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
 function copy(record: LaneRunRecord): LaneRunRecord {
   return {
     version: record.version,
@@ -192,12 +197,13 @@ export function parseLaneRunStateRecord(raw: unknown): LaneRunRecord | undefined
 export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
   private readonly inMemoryRuns = new Map<string, LaneRunRecord>();
   /**
-   * The parsed store as of one file identity. Every write replaces the file by
-   * an atomic rename, so a changed identity means changed content; a match
-   * skips the full-file parse that otherwise runs inside every locked write
-   * and makes concurrent writers queue past the lock timeout.
+   * The parsed store keyed by the SHA-256 of the exact file bytes it was parsed
+   * from. Reading and hashing the file is cheap; the full-file parse and schema
+   * validation that otherwise run inside every locked write are what made
+   * concurrent writers queue past the lock timeout. A hit means the bytes are
+   * identical, so no other writer's change can be missed.
    */
-  private diskCache: { readonly signature: string; readonly records: Map<string, LaneRunRecord> } | null = null;
+  private diskCache: { readonly hash: string; readonly records: Map<string, LaneRunRecord> } | null = null;
 
   constructor(private readonly options: LaneRunRepositoryAdapterOptions = {}) {
     const { fileName } = options;
@@ -375,8 +381,9 @@ export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
         const list = [...records.values()]
           .sort((left, right) => left.runId.localeCompare(right.runId))
           .map(copy);
-        await writeJsonAtomically(target, list);
-        await this.rememberDisk(target, records);
+        const bytes = Buffer.from(`${JSON.stringify(list, null, 2)}\n`, 'utf8');
+        await writeBytesAtomically(target, bytes);
+        this.diskCache = { hash: digestOf(bytes), records: new Map(records) };
         return { outcome: 'saved', record: copy(saved) };
       }
       return result;
@@ -400,35 +407,14 @@ export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
     return join(stateDir, name);
   }
 
-  private async fileSignature(target: string): Promise<string | null> {
-    try {
-      const stat = await fs.stat(target, { bigint: true });
-      return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
-    } catch {
-      return null;
-    }
-  }
-
-  /** Remember the records just written (the caller holds the store lock). */
-  private async rememberDisk(target: string, records: Map<string, LaneRunRecord>): Promise<void> {
-    const signature = await this.fileSignature(target);
-    this.diskCache = signature === null ? null : { signature, records: new Map(records) };
-  }
-
   private async readRecordsFromDisk(
     target: string,
     mode: 'store' | 'peek' = 'store',
   ): Promise<Map<string, LaneRunRecord>> {
     const records = new Map<string, LaneRunRecord>();
     const noWrite = mode === 'peek' || this.options.readOnly === true;
-    // The signature is taken before the read: a file replaced in between only
-    // makes the next lookup miss, never serve stale records.
-    const signature = !noWrite ? await this.fileSignature(target) : null;
     const finishRead = noteStateRead('lane-runs');
     try {
-      if (signature !== null && this.diskCache?.signature === signature) {
-        return new Map(this.diskCache.records);
-      }
       let buffer: Buffer;
       if (noWrite) {
         // One bounded, no-follow read: a symlink, a non-regular file or an
@@ -455,6 +441,10 @@ export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
           throw error;
         }
       }
+      const hash = noWrite ? null : digestOf(buffer);
+      if (hash !== null && this.diskCache?.hash === hash) {
+        return new Map(this.diskCache.records);
+      }
       const inspection = inspectVersionedRecordListBytes(buffer, parseVersionedLaneRunStateRecord);
       if (inspection.status === 'unknown-version') {
         throw new StateFileUnknownVersionError(target, inspection.recordIndex);
@@ -468,8 +458,8 @@ export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
       for (const item of inspection.records) {
         records.set(item.runId, item);
       }
-      if (signature !== null) {
-        this.diskCache = { signature, records: new Map(records) };
+      if (hash !== null) {
+        this.diskCache = { hash, records: new Map(records) };
       }
       return records;
     } finally {

@@ -152,6 +152,36 @@ describe('LaneRunRepositoryAdapter parsed-store reuse', () => {
     expect((await adapter.create(runRecord(3))).outcome).toBe('refused');
   });
 
+  it('loses no update when another instance writes between cached writes', async () => {
+    const first = new LaneRunRepositoryAdapter({ stateDir });
+    const second = new LaneRunRepositoryAdapter({ stateDir });
+    await first.create(runRecord(1));
+    await first.create(runRecord(2));
+    await second.create(runRecord(3));
+    await first.create(runRecord(4));
+    await second.create(runRecord(5));
+    await first.create(runRecord(6));
+    const ids = (await new LaneRunRepositoryAdapter({ stateDir }).list()).map((r) => r.runId);
+    expect(ids).toEqual([1, 2, 3, 4, 5, 6].map((i) => runRecord(i).runId));
+  });
+
+  it('sees a same-size, same-timestamp rewrite by a foreign writer', async () => {
+    const adapter = new LaneRunRepositoryAdapter({ stateDir });
+    await adapter.create(runRecord(1));
+    expect((await adapter.get(runRecord(1).runId))?.workOrderId).toBe('wo-example-1');
+    const file = path.join(stateDir, 'lane-runs.json');
+    const before = await fs.stat(file);
+    const text = await fs.readFile(file, 'utf8');
+    const rewritten = text.replace('wo-example-1', 'wo-example-9');
+    expect(rewritten.length).toBe(text.length);
+    await fs.writeFile(file, rewritten);
+    await fs.utimes(file, before.atime, before.mtime);
+    expect((await adapter.get(runRecord(1).runId))?.workOrderId).toBe('wo-example-9');
+    // A write that follows builds on the foreign bytes, not on the cached copy.
+    await adapter.create(runRecord(2));
+    expect((await adapter.get(runRecord(1).runId))?.workOrderId).toBe('wo-example-9');
+  });
+
   it('serialises many concurrent writers without losing one', async () => {
     const adapter = new LaneRunRepositoryAdapter({ stateDir });
     const records = Array.from({ length: 40 }, (_, i) => runRecord(i + 1));
