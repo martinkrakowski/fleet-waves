@@ -28,6 +28,7 @@ import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/Execut
 import { sha256HexDigest } from '../../../infrastructure/adapters/AttemptArtifactAdapter.adapter.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
+import { SECOND_REVIEW_SEAT_RETRY_LIMIT } from '../advance-lane-run/review-fix.js';
 import type { AcceptanceReceiptsResult } from '../../ports/out/AcceptanceAssessmentPort.out-port.js';
 import type { ReviewRequest } from '../../ports/out/ReviewRequestPort.out-port.js';
 
@@ -90,6 +91,15 @@ const BUSY_REVIEW = {
   reason: 'review-unavailable',
   detail: 'seat-busy',
 } as const;
+
+/**
+ * The free keys of a second-review seat are its base key and
+ * `SECOND_REVIEW_SEAT_RETRY_LIMIT` retry keys. That many busy results leave
+ * the seat one key short of being spent: the next request uses the seat's
+ * last key, and the busy result there spends the seat, so the seat choice
+ * names another seat of the plan.
+ */
+const BUSY_UNTIL_LAST_RETRY = SECOND_REVIEW_SEAT_RETRY_LIMIT;
 
 function reviewSeats(count: number): { id: string; model: string; tool: 'opencode' }[] {
   return Array.from({ length: count }, (_value, index) => ({
@@ -363,6 +373,11 @@ async function expectBusyJournalResult(harness: Harness, key: string): Promise<v
   });
 }
 
+/** The reviewer models of the review requests the run made, in order: one per seat asked. */
+function reviewerModelsOf(harness: Harness): readonly string[] {
+  return harness.reviewRequests.map((request) => request.reviewerModel);
+}
+
 async function expectRetryAfterNow(harness: Harness): Promise<void> {
   const saved = await harness.runRepo.get(RUN_ID);
   expect(saved?.reviewTransportRetry).toMatchObject({
@@ -396,12 +411,18 @@ describe('second-review busy backoff', () => {
   });
 
   it('second review busy: a different second seat available falls through with no delay', async () => {
-    const harness = await acceptingSecondReviewHarness(3, { seededBusyKeys: 3 });
-    const key = reviewKey(1, 3);
+    // The busy seat is asked under its last retry key, so the busy result
+    // spends it: the seat choice then names the other second-review seat,
+    // which has not been busy, and the run is not delayed.
+    const harness = await acceptingSecondReviewHarness(3, { seededBusyKeys: BUSY_UNTIL_LAST_RETRY });
+    const key = reviewKey(1, SECOND_REVIEW_SEAT_RETRY_LIMIT);
 
     expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
     await expectBusyJournalResult(harness, key);
     await expectRetryWithoutDelay(harness);
+    expect(reviewerModelsOf(harness)).toEqual(['review-model-2']);
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+    expect(reviewerModelsOf(harness)).toEqual(['review-model-2', 'review-model-3']);
   });
 
   it('second review busy: an unreadable journal keeps the backoff', async () => {
@@ -414,8 +435,10 @@ describe('second-review busy backoff', () => {
   });
 
   it('second review busy: no other second seat keeps the backoff', async () => {
-    const harness = await acceptingSecondReviewHarness(2, { seededBusyKeys: 3 });
-    const key = reviewKey(1, 3);
+    // The same busy seat, but the plan has no other second-review seat to
+    // take over: the seat choice names no seat and the backoff applies.
+    const harness = await acceptingSecondReviewHarness(2, { seededBusyKeys: BUSY_UNTIL_LAST_RETRY });
+    const key = reviewKey(1, SECOND_REVIEW_SEAT_RETRY_LIMIT);
 
     expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
     await expectBusyJournalResult(harness, key);
