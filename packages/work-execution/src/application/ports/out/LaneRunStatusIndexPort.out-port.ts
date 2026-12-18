@@ -142,7 +142,12 @@ export function parseLaneRunStatusRunId(raw: unknown, isProxy: IsProxy): ParseLa
 /**
  * Parses an untrusted event batch; one refused element refuses the whole batch,
  * so no partial batch is ever returned. The detector is checked before `raw` is
- * touched, and the result never echoes an input value. Cost is O(E) for
+ * touched, and the result never echoes an input value. A hostile element
+ * refuses the whole batch as `hostile-input` before any element-level refusal
+ * is reported, so a hostile batch is never answered with an earlier element's
+ * refusal, and an element field that is not a primitive is `malformed`, never
+ * `too-large`: the batch snapshot already bounded every element, so the only
+ * size failure left is a field shape. Cost is O(E) for
  * E <= STATUS_REDUCE_MAX_EVENTS_PER_CHUNK, at most 16_384 nodes of at most 256
  * characters.
  */
@@ -172,12 +177,25 @@ export function parseStatusEventBatch(raw: unknown, isProxy: IsProxy): ParseStat
     return Object.freeze({ ok: false as const, reason: 'malformed' as const });
   }
   const parsed: StatusEventRecord[] = [];
+  let refusal: StatusValidationReason | undefined;
   for (const element of list as readonly unknown[]) {
     const read = readStatusEvent(element, isProxy);
     if (!read.ok) {
-      return Object.freeze({ ok: false as const, reason: read.reason });
+      // A hostile element answers the whole batch, never an earlier element's
+      // refusal: the batch is hostile whatever order its elements arrive in.
+      if (read.reason === 'hostile-input') {
+        return Object.freeze({ ok: false as const, reason: 'hostile-input' as const });
+      }
+      // The batch snapshot already bounded the element, so a `too-large`
+      // refusal from the element reader can only be a field that is not a
+      // primitive: that is a shape error, not a size error.
+      refusal ??= read.reason === 'too-large' ? 'malformed' : read.reason;
+      continue;
     }
     parsed.push(read.value);
+  }
+  if (refusal !== undefined) {
+    return Object.freeze({ ok: false as const, reason: refusal });
   }
   return Object.freeze({ ok: true as const, events: Object.freeze(parsed) });
 }
