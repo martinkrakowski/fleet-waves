@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AttemptRecord } from '../../domain/execution-records.js';
 import {
@@ -422,5 +422,115 @@ describe('AttemptRepositoryAdapter in-memory handoff isolation', () => {
     (loaded!.handoff!.laneHost as { host: string | null }).host = 'mutated-2';
     const again = (await adapter.listAttemptsByWorkOrder('wo-h'))[0];
     expect(again?.handoff?.laneHost.host).toBe('h1');
+  });
+});
+
+describe('AttemptRepositoryAdapter parsed-snapshot reuse', () => {
+  let tempDir: string;
+  const base: AttemptRecord = {
+    id: 'att-c1',
+    workOrderId: 'wo-c',
+    kind: 'initial',
+    fixNumber: 0,
+    priorAttemptId: null,
+    worktreePath: '/tmp/wt-c',
+    baseCommit: 'commit-c',
+    state: 'running',
+    outcome: null,
+    briefDigest: 'digest-c',
+    briefPackagePath: null,
+    sessionId: 'ses-c',
+    completionReceipt: null,
+    artifacts: null,
+    createdAtIso: '2026-10-15T10:00:00.000Z',
+    updatedAtIso: '2026-10-15T10:00:00.000Z',
+  };
+
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-attempt-cache-test-'));
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  it('parses an unchanged file once across many reads', async () => {
+    const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
+    await adapter.saveAttempt(base);
+    await adapter.findAttemptById('att-c1');
+    const parse = vi.spyOn(JSON, 'parse');
+    for (let i = 0; i < 5; i += 1) {
+      await adapter.findAttemptById('att-c1');
+      await adapter.listAttemptsByWorkOrder('wo-c');
+      await adapter.listAllAttempts();
+    }
+    const wholeFileParses = parse.mock.calls.filter(([text]) => typeof text === 'string' && text.startsWith('['));
+    expect(wholeFileParses).toHaveLength(0);
+  });
+
+  it('sees an external write between two reads, even one of the same size', async () => {
+    const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
+    const other = new AttemptRepositoryAdapter({ stateDir: tempDir });
+    await adapter.saveAttempt(base);
+    expect((await adapter.findAttemptById('att-c1'))?.state).toBe('running');
+    await other.saveAttempt({ ...base, revision: 1, state: 'ended', updatedAtIso: '2026-10-15T10:00:01.000Z' });
+    expect((await adapter.findAttemptById('att-c1'))?.state).toBe('ended');
+    const file = path.join(tempDir, 'attempts.json');
+    const text = await fs.readFile(file, 'utf8');
+    const sameSize = text.replace('"ended"', '"enxed"');
+    await fs.writeFile(file, sameSize, 'utf8');
+    expect((await fs.stat(file)).size).toBe(Buffer.byteLength(text, 'utf8'));
+    expect((await adapter.findAttemptById('att-c1'))?.state).toBe('enxed');
+    await fs.writeFile(file, text.replace('"ended"', '"cancelled"'), 'utf8');
+    expect((await adapter.findAttemptById('att-c1'))?.state).toBe('cancelled');
+  });
+
+  it('a caller mutating a returned record never changes what the next read returns', async () => {
+    const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
+    await adapter.saveAttempt({ ...base, artifacts: { a: 1 } as unknown as AttemptRecord['artifacts'] });
+    const first = (await adapter.findAttemptById('att-c1'))!;
+    (first as { state: string }).state = 'mutated';
+    (first.artifacts as unknown as { a: number }).a = 99;
+    const listed = (await adapter.listAllAttempts())[0]!;
+    (listed as { state: string }).state = 'mutated-2';
+    const again = (await adapter.findAttemptById('att-c1'))!;
+    expect(again.state).toBe('running');
+    expect((again.artifacts as unknown as { a: number }).a).toBe(1);
+    expect((await adapter.listAttemptsByWorkOrder('wo-c'))[0]!.state).toBe('running');
+  });
+
+  it('a failed write leaves the prior content readable and the next write builds on it', async () => {
+    const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
+    await adapter.saveAttempt(base);
+    await adapter.findAttemptById('att-c1');
+    await fs.chmod(tempDir, 0o555);
+    try {
+      let refused = false;
+      try {
+        await adapter.saveAttempt({ ...base, revision: 1, state: 'ended' });
+      } catch {
+        refused = true;
+      }
+      if (!refused) {
+        return; // privileged runner: directory mode is not enforced
+      }
+    } finally {
+      await fs.chmod(tempDir, 0o755);
+    }
+    expect((await adapter.findAttemptById('att-c1'))?.state).toBe('running');
+    await adapter.saveAttempt({ ...base, revision: 1, state: 'ended' });
+    expect((await adapter.findAttemptById('att-c1'))?.state).toBe('ended');
+  });
+
+  it('a save builds on a record another process wrote after this process last read', async () => {
+    const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
+    const other = new AttemptRepositoryAdapter({ stateDir: tempDir });
+    await adapter.saveAttempt(base);
+    await adapter.findAttemptById('att-c1');
+    await other.saveAttempt({ ...base, id: 'att-c2', baseCommit: 'commit-c2' });
+    await adapter.saveAttempt({ ...base, revision: 1, state: 'ended' });
+    expect((await other.findAttemptById('att-c2'))?.id).toBe('att-c2');
+    expect((await other.findAttemptById('att-c1'))?.state).toBe('ended');
   });
 });
