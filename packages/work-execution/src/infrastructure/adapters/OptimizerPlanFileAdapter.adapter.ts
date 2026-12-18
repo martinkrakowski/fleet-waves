@@ -32,10 +32,13 @@ export interface OptimizerPlanFileAdapterOptions {
  * state and writes no plan store other than these two files.
  *
  * The two files are one write: when the rendering cannot be installed, the
- * versioned plan this write installed is rolled back, so the store is never
- * left holding a plan without its rendering. A plan already stored under the
+ * versioned plan this write installed is rolled back, so an ordinary failed
+ * write leaves the store as it was found. A plan already stored under the
  * same name is kept aside while the new one is installed and put back when the
- * write fails.
+ * write fails. A kept-aside plan that cannot be put back is never thrown
+ * away: it stays in the optimizer directory as the last copy of the plan the
+ * store held, and the plan this write installed stays under its name as well,
+ * so a failed write never loses either version.
  */
 export class OptimizerPlanFileAdapter implements OptimizerPlanPort {
   readonly #stateDir: string;
@@ -109,9 +112,15 @@ export class OptimizerPlanFileAdapter implements OptimizerPlanPort {
 
       return { ok: true };
     } catch {
-      await restorePlan(versionedPlan, keptAsidePlan, installedPlan);
+      const restored = await restorePlan(versionedPlan, keptAsidePlan, installedPlan);
       await Promise.all(
         [...temporaryPaths].map(async (temporaryPath) => {
+          if (!restored && temporaryPath === keptAsidePlan) {
+            // The kept-aside plan could not be put back under its name, so it
+            // stays where it is: it is the last copy of the plan the store
+            // held, and removing it would lose that plan for good.
+            return;
+          }
           await fs.rm(temporaryPath, { force: true }).catch(() => {});
         }),
       );
@@ -145,24 +154,34 @@ async function keepPlanAside(
  * Puts the versioned plan back the way the write found it: the plan kept
  * aside goes back under its name, and a plan this write installed is removed
  * when there is none to put back.
+ *
+ * Returns `false` when the kept-aside plan could not be put back under its
+ * name. It then stays where it is and the plan this write installed stays
+ * under its name as well, so that neither version of the plan is lost.
  */
 async function restorePlan(
   versionedPlan: string,
   keptAsidePlan: string | undefined,
   installedPlan: boolean,
-): Promise<void> {
-  if (keptAsidePlan !== undefined) {
-    try {
-      await fs.rename(keptAsidePlan, versionedPlan);
-      return;
-    } catch {
-      // The kept-aside plan cannot be put back; the plan this write
-      // installed goes instead, so the store never holds a plan without its
-      // rendering.
+): Promise<boolean> {
+  if (keptAsidePlan === undefined) {
+    if (installedPlan) {
+      // No plan was stored under that name before this write, so the plan
+      // this write installed goes instead: the store is left as it was
+      // found, without a plan whose rendering was never written.
+      await fs.rm(versionedPlan, { force: true }).catch(() => {});
     }
+    return true;
   }
-  if (installedPlan) {
-    await fs.rm(versionedPlan, { force: true }).catch(() => {});
+
+  try {
+    await fs.rename(keptAsidePlan, versionedPlan);
+    return true;
+  } catch {
+    // The kept-aside plan cannot be put back under its name. It stays where
+    // it is, and the plan this write installed stays under its name, so that
+    // neither version is lost.
+    return false;
   }
 }
 

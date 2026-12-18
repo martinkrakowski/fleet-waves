@@ -231,6 +231,75 @@ describe('OptimizerPlanFileAdapter', () => {
     expect(JSON.parse(await fs.readFile(planPath, 'utf8'))).toEqual(previousPlan);
   });
 
+  it('keeps the previous plan when the rollback cannot put it back', async () => {
+    const optimizerDir = path.join(tempDir, 'optimizer');
+    await fs.mkdir(optimizerDir);
+    const planPath = path.join(optimizerDir, PLAN_FILE_NAME);
+    const previousPlan: OptimizerPlan = { ...PLAN, generatedAt: '2026-10-26T09:00:00.000Z' };
+    await fs.writeFile(planPath, JSON.stringify(previousPlan), 'utf8');
+    const latestPath = path.join(optimizerDir, LATEST_FILE_NAME);
+    await fs.writeFile(latestPath, 'previous plan', 'utf8');
+
+    const realRename = fs.rename.bind(fs);
+    vi.spyOn(fs, 'rename').mockImplementation(async (oldPath, newPath) => {
+      const source = String(oldPath);
+      // The rendering cannot be installed, and the kept-aside plan cannot be
+      // put back under its name either.
+      if (String(newPath) === latestPath || source.includes('plan-json-previous')) {
+        throw new Error('rename refused');
+      }
+      return realRename(oldPath, newPath);
+    });
+
+    const adapter = new OptimizerPlanFileAdapter({ stateDir: tempDir });
+    expect(await adapter.writePlan(PLAN, NOW)).toEqual({
+      ok: false,
+      reason: 'plan-not-written',
+    });
+
+    expect(await fs.readFile(latestPath, 'utf8')).toBe('previous plan');
+    // Neither version of the plan is lost: the plan this write installed
+    // stays under its name, and the plan the store held stays in the
+    // optimizer directory.
+    expect(JSON.parse(await fs.readFile(planPath, 'utf8'))).toEqual(PLAN);
+    const storedFiles = await fs.readdir(optimizerDir);
+    expect(storedFiles).toContain(LATEST_FILE_NAME);
+    const keptAside = storedFiles.find((name) => name.startsWith('.plan-json-previous-')) ?? '';
+    expect(keptAside).not.toBe('');
+    expect(JSON.parse(await fs.readFile(path.join(optimizerDir, keptAside), 'utf8'))).toEqual(previousPlan);
+  });
+
+  it('puts the previous plan back when installing the new one fails', async () => {
+    const optimizerDir = path.join(tempDir, 'optimizer');
+    await fs.mkdir(optimizerDir);
+    const planPath = path.join(optimizerDir, PLAN_FILE_NAME);
+    const previousPlan: OptimizerPlan = { ...PLAN, generatedAt: '2026-10-26T09:00:00.000Z' };
+    await fs.writeFile(planPath, JSON.stringify(previousPlan), 'utf8');
+    const latestPath = path.join(optimizerDir, LATEST_FILE_NAME);
+    await fs.writeFile(latestPath, 'previous plan', 'utf8');
+
+    const realRename = fs.rename.bind(fs);
+    vi.spyOn(fs, 'rename').mockImplementation(async (oldPath, newPath) => {
+      const source = String(oldPath);
+      // Only the rename that installs the new plan is refused; the one that
+      // puts the kept-aside plan back is not.
+      if (source.includes('.plan-json-') && !source.includes('plan-json-previous')) {
+        throw new Error('rename refused');
+      }
+      return realRename(oldPath, newPath);
+    });
+
+    const adapter = new OptimizerPlanFileAdapter({ stateDir: tempDir });
+    expect(await adapter.writePlan(PLAN, NOW)).toEqual({
+      ok: false,
+      reason: 'plan-not-written',
+    });
+
+    expect(await fs.readFile(latestPath, 'utf8')).toBe('previous plan');
+    expect((await fs.readdir(optimizerDir)).sort()).toEqual([PLAN_FILE_NAME, LATEST_FILE_NAME].sort());
+    expect(JSON.parse(await fs.readFile(planPath, 'utf8'))).toEqual(previousPlan);
+  });
+
   it('replaces a plan stored under the same timestamp', async () => {
     const optimizerDir = path.join(tempDir, 'optimizer');
     await fs.mkdir(optimizerDir);
