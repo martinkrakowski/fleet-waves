@@ -501,7 +501,7 @@ export async function recordEscalationRefusal(
   }
 }
 
-/** Why an already-escalated run has no escalation seat: unconfigured, free-barred, else not in the plan's fix seats. */
+/** Why an already-escalated run has no escalation seat: unconfigured, free-barred, unknown (the bar is unreadable), else not in the plan's fix seats. */
 async function escalationUnavailableCauseOf(ctx: AdvanceStepContext, record: LaneRunRecord): Promise<string> {
   const configured = typeof ctx.deps.escalationSeat === 'string' ? ctx.deps.escalationSeat.trim() : '';
   if (configured === '') {
@@ -513,7 +513,8 @@ async function escalationUnavailableCauseOf(ctx: AdvanceStepContext, record: Lan
       return 'escalation-seat-free-barred';
     }
   } catch {
-    // An unreadable bar reads as not barred.
+    // An unreadable bar cannot name the cause.
+    return 'escalation-seat-unknown';
   }
   return 'escalation-seat-not-in-plan';
 }

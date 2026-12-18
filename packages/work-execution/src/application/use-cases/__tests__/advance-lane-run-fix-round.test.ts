@@ -4267,7 +4267,17 @@ describe('AdvanceLaneRunUseCase fix-round prepare: seat escalation round (R7b)',
   });
 
   it('journals why an already-escalated run parked escalation-seat-unavailable, and shows it in the status view', async () => {
+    // The bar is read when the facts are gathered and again for the cause: the second read throws.
+    let barReads = 0;
+    const barThrowingOnSecondRead = async (): Promise<string[]> => {
+      barReads += 1;
+      if (barReads > 1) {
+        throw new Error('bar unreadable');
+      }
+      return ['fx-2'];
+    };
     for (const [label, deps, expected] of [
+      ['bar unreadable', { escalationSeat: 'fx-2', freeSeatBar: barThrowingOnSecondRead }, 'escalation-seat-unknown'],
       ['unconfigured', {}, 'escalation-seat-unconfigured'],
       ['free-barred', { escalationSeat: 'fx-2', freeSeatBar: async () => ['fx-2'] }, 'escalation-seat-free-barred'],
     ] as const) {
