@@ -1280,8 +1280,11 @@ function parseStructuredReviewReply(text: string, _ignoredVerdictText?: string):
   // (`unparseable-verdict-<label>`); the label is computed by the pure
   // classifier from the same reply text and is a fixed token, never review
   // text. The plain `empty` and `no-findings-on-fail` codes are unchanged.
+  // The excerpt is taken only from the text the parser itself reads, with echoed untrusted and
+  // diff blocks stripped, never from the raw reply (which may echo the brief or client content).
+  const sanitised: { text?: string } = {};
   const excerptFields = (): { unreadableExcerpt?: string } => {
-    const excerpt = unreadableAnswerExcerpt(text);
+    const excerpt = unreadableAnswerExcerpt(sanitised.text);
     return excerpt === undefined ? {} : { unreadableExcerpt: excerpt };
   };
   const unparseable = (label: UnreadableReviewAnswerLabel): ParsedReviewReply => ({
@@ -1304,6 +1307,7 @@ function parseStructuredReviewReply(text: string, _ignoredVerdictText?: string):
   // is data, so any ```json block inside it is stripped before fence extraction
   // and therefore ignored. An unclosed block anywhere is a malformed answer.
   const scanned = scanUntrustedEchoBlocks(text);
+  sanitised.text = scanned.stripped;
   if (scanned.unclosed) {
     return unparseable(classifyUnreadableReviewAnswer(text));
   }

@@ -426,4 +426,17 @@ describe('OpencodeApiUsageAdapter', () => {
     expect(first.usage.terminalError).toBe('finish: length');
     expect(second.usage.terminalError).toBeUndefined();
   });
+
+  it('redacts before cutting, so a token across the 300-character mark is never stored (CB35)', async () => {
+    const token = 'ghp_' + 'Ab1Cd2Ef3G'.repeat(3);
+    for (const offset of [270, 285, 295, 298, 299, 300, 305]) {
+      const message = 'e'.repeat(0) + 'note '.repeat(Math.ceil(offset / 5)).slice(0, offset) + token + ' tail ' + 'q'.repeat(400);
+      const stdout = `${SESSION_BODY}\n${JSON.stringify({ data: [{ type: 'assistant', error: { name: 'E', data: { message } } }] })}\n`;
+      const fake = fakeRun(() => ({ exitCode: 0, stdout }));
+      const adapter = new OpencodeApiUsageAdapter({ routeForAttempt: () => route(), run: fake.run });
+      const text = (await adapter.readUsage({ attempt: attempt() })).usage.terminalError ?? '';
+      expect(text).not.toMatch(/ghp_|Ab1Cd2|Ef3G/);
+      expect(text.length).toBeLessThanOrEqual(300);
+    }
+  });
 });

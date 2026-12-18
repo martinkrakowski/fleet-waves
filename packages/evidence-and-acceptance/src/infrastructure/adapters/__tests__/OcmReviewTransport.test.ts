@@ -4327,4 +4327,30 @@ describe('OcmReviewTransport: duplicate JSON keys in the fenced answer (RV2)', (
     const ok = 'All good.\n```json\n{"verdict":"PASS","findings":[]}\n```\n';
     expect(parseReviewReplyStrict(ok).unreadableExcerpt).toBeUndefined();
   });
+
+  it('redacts the whole text before cutting, so a token across the cutoff is never stored (CB35)', () => {
+    const token = 'ghp_' + 'Ab1Cd2Ef3G'.repeat(3);
+    for (const offset of [480, 490, 495, 498, 499, 500, 505]) {
+      const reply = 'w'.repeat(0) + 'note '.repeat(Math.ceil(offset / 5)).slice(0, offset) + token + ' tail text ' + 'q'.repeat(600);
+      const excerpt = parseReviewReplyStrict(reply).unreadableExcerpt ?? '';
+      expect(excerpt).not.toMatch(/ghp_|Ab1Cd2|Ef3G/);
+      expect(excerpt.length).toBeLessThanOrEqual(500);
+    }
+    // A long unmatched hex-like run across the cut loses its partial tail.
+    const run = 'deadbeef0123456789abcdef'.repeat(3);
+    const cutReply = 'note '.repeat(98) + run + ' ' + 'q'.repeat(300);
+    const cutExcerpt = parseReviewReplyStrict(cutReply).unreadableExcerpt ?? '';
+    expect(cutExcerpt).not.toContain('deadbeef');
+  });
+
+  it('never stores an echoed untrusted block or the brief it carries (CB35)', () => {
+    const open = '<<<UNTRUSTED nonce=0123456789abcdef label="brief">>>';
+    const close = '<<<END UNTRUSTED nonce=0123456789abcdef>>>';
+    const reply = `${open}\nCLIENT-SECRET-CONTENT brief text\n${close}\nI could not decide.`;
+    const excerpt = parseReviewReplyStrict(reply).unreadableExcerpt ?? '';
+    expect(excerpt).not.toContain('CLIENT-SECRET-CONTENT');
+    expect(excerpt).toContain('I could not decide.');
+    const unclosed = parseReviewReplyStrict(`${open}\nCLIENT-SECRET-CONTENT\nmore`);
+    expect(unclosed.unreadableExcerpt ?? '').not.toContain('CLIENT-SECRET-CONTENT');
+  });
 });

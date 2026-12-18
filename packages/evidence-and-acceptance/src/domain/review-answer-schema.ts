@@ -108,26 +108,46 @@ export function containsReviewSecretShape(text: unknown): boolean {
 export const MAX_UNREADABLE_EXCERPT_LENGTH = 500;
 
 /**
- * CB35: a bounded, redacted excerpt of a reviewer answer that could not be read, for diagnosis.
- * The head of the text is cut first, every mirrored secret shape is replaced by `[REDACTED]`
- * (a text that still reads as holding one after that, for example a whitespace-split token, is
- * withheld whole), control characters become spaces, and the result is cut to
- * `MAX_UNREADABLE_EXCERPT_LENGTH`. A non-string or blank text gives `undefined`. Never throws.
+ * A trailing token that could be the cut-off start of a credential: a known credential prefix, or a
+ * run of 8 or more base64 or hex characters, at the very end of a truncated text.
+ */
+const TRAILING_PARTIAL_TOKEN =
+  /(?:\b(?:sk-?[A-Za-z0-9_-]*|gh[pousr]_?[A-Za-z0-9]*|github_pat_?[A-Za-z0-9_]*|xox[abprs]?-?[A-Za-z0-9-]*|AKIA[0-9A-Z]*|AIza[0-9A-Za-z_-]*|ya29\.?[A-Za-z0-9_-]*|eyJ[A-Za-z0-9_.-]*|ssh-[a-z0-9]*)|[A-Za-z0-9+/_=-]{8,})$/;
+
+/** Cuts `text` to `max` characters, then drops a trailing partial credential-like token. */
+export function truncateWithoutPartialToken(text: string, max: number): string {
+  if (text.length <= max) {
+    return text;
+  }
+  return text.slice(0, max).replace(TRAILING_PARTIAL_TOKEN, '');
+}
+
+/**
+ * CB35: a bounded, redacted excerpt of reviewer answer text that could not be read, for diagnosis.
+ * The caller passes text with echoed untrusted blocks already stripped. The WHOLE text is redacted
+ * first (every mirrored secret shape becomes `[REDACTED]`; a text that still reads as holding one,
+ * for example a whitespace-split token, is withheld whole), control characters become spaces, and
+ * only then is it cut to `MAX_UNREADABLE_EXCERPT_LENGTH` with any trailing partial token dropped.
+ * A non-string or blank text gives `undefined`. Never throws.
  */
 export function unreadableAnswerExcerpt(text: unknown): string | undefined {
-  if (typeof text !== 'string' || text.trim() === '') {
+  if (typeof text !== 'string' || text.trim() === '' || text.length > MAX_REVIEW_REPLY_LENGTH) {
     return undefined;
   }
-  let head = text.slice(0, MAX_UNREADABLE_EXCERPT_LENGTH * 4);
+  let redacted = text;
   for (const pattern of REVIEW_SECRET_PATTERNS) {
-    head = head.replace(new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : pattern.flags + 'g'), '[REDACTED]');
+    redacted = redacted.replace(
+      new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : pattern.flags + 'g'),
+      '[REDACTED]',
+    );
   }
   // eslint-disable-next-line no-control-regex
-  head = head.replace(/[\u0000-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, ' ');
-  if (containsReviewSecretShape(head)) {
+  redacted = redacted.replace(/[\u0000-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, ' ');
+  if (containsReviewSecretShape(redacted)) {
     return '[excerpt withheld]';
   }
-  return head.slice(0, MAX_UNREADABLE_EXCERPT_LENGTH);
+  const cut = truncateWithoutPartialToken(redacted, MAX_UNREADABLE_EXCERPT_LENGTH);
+  return cut.trim() === '' ? undefined : cut;
 }
 
 /**

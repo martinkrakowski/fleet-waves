@@ -137,6 +137,10 @@ function stepsFrom(stdout: string): number | null {
 /** CB34: the longest terminal-error string kept on an attempt record. */
 const TERMINAL_ERROR_MAX_CHARS = 300;
 
+/** A trailing run that could be the cut-off start of a credential (known prefix, or 8+ base64/hex characters). */
+const TRAILING_PARTIAL_TOKEN =
+  /(?:\b(?:sk-?[A-Za-z0-9_-]*|gh[pousr]_?[A-Za-z0-9]*|github_pat_?[A-Za-z0-9_]*|xox[abprs]?-?[A-Za-z0-9-]*|AKIA[0-9A-Z]*|AIza[0-9A-Za-z_-]*|ya29\.?[A-Za-z0-9_-]*|eyJ[A-Za-z0-9_.-]*|ssh-[a-z0-9]*)|[A-Za-z0-9+/_=-]{8,})$/;
+
 /** One error value as short text: a string, or `name: data.message` of an opencode error object. */
 function errorText(value: unknown): string | null {
   if (typeof value === 'string') return value.trim() === '' ? null : value;
@@ -182,9 +186,14 @@ function terminalErrorFrom(data: Record<string, unknown>, stdout: string): strin
     }
   }
   if (text === null) return null;
-  const redacted = redactWatchLine(text.slice(0, TERMINAL_ERROR_MAX_CHARS));
+  // Redact the whole text first; the redactor's own line bound is far above this cut, so a
+  // credential straddling the 300-character mark is replaced before anything is truncated.
+  const redacted = redactWatchLine(text);
   if (!redacted.ok) return null;
-  return redacted.line.replace(/\s+/g, ' ').slice(0, TERMINAL_ERROR_MAX_CHARS);
+  const flat = redacted.line.replace(/\s+/g, ' ').trim();
+  if (flat.length <= TERMINAL_ERROR_MAX_CHARS) return flat === '' ? null : flat;
+  const cut = flat.slice(0, TERMINAL_ERROR_MAX_CHARS).replace(TRAILING_PARTIAL_TOKEN, '');
+  return cut === '' ? null : cut;
 }
 
 export class OpencodeApiUsageAdapter implements UsagePort {
