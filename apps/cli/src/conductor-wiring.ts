@@ -211,6 +211,11 @@ function buildConductorDriver(parts: {
     halt: parts.halt,
     ...(parts.killallHalt === undefined ? {} : { killallHalt: parts.killallHalt }),
     isProxy: types.isProxy,
+    // CB51: a failed driver lease release is one line on stderr; it never changes the pass's error.
+    onDriverLeaseReleaseFailure: (error) => {
+      const detail = error instanceof Error ? error.message.split('\n')[0]!.slice(0, 200) : 'unknown error';
+      process.stderr.write(`conductor: driver lease release failed: ${detail}\n`);
+    },
     resume: parts.resume,
     advance: parts.advance,
     ...(parts.dispatchStaggerMs === undefined ? {} : { dispatchStaggerMs: parts.dispatchStaggerMs }),

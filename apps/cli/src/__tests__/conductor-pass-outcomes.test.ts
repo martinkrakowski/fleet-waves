@@ -114,6 +114,7 @@ interface FakeLiveOptions {
   readonly passOutcomes?: Pick<ConductorPassOutcomeStore, 'append'> | null;
   readonly passTrace?: Pick<ConductorPassTracePort, 'append'>;
   readonly throwOnRelease?: string;
+  readonly releaseFailed?: boolean;
 }
 
 /** A live-shaped driver with scripted passes; `passOutcomes: null` omits the store seam. */
@@ -139,7 +140,7 @@ function fakeLive(dir: string, options: FakeLiveOptions = {}): ConductorDriver {
         if (options.throwOnRelease !== undefined) {
           throw new Error(options.throwOnRelease);
         }
-        return { released: 0 };
+        return { released: 0, releaseFailed: options.releaseFailed ?? false };
       },
     },
     start: null,
@@ -561,6 +562,28 @@ describe('conductor run --live pass outcomes (F281c1)', () => {
     expect(result.stderr.join('\n')).toContain('post-record-boom');
     expect(readOutcomesFile(dir)).toMatchObject([{ outcome: 'ok', reasonCode: 'completed' }]);
     expect(readOutcomesFile(dir)).toHaveLength(1);
+  });
+
+  it('a clean pass whose shutdown lease release failed exits non-zero, reported by the use case only', async () => {
+    const dir = tempDir();
+    const result = await runConductor(runtimeOf(dir), ['run', '--live', '--once'], {
+      stateDir: dir,
+      buildDriver: () => fakeLive(dir, { passes: [completedPass()], releaseFailed: true }),
+    });
+    expect(result.code).toBe(1);
+    expect(result.stderr.filter((line) => line.includes('lease release failed'))).toHaveLength(0);
+  });
+
+  it('a failed pass plus a failed lease release surfaces the original error', async () => {
+    const dir = tempDir();
+    const result = await runConductor(runtimeOf(dir), ['run', '--live', '--once'], {
+      stateDir: dir,
+      buildDriver: () => fakeLive(dir, { throwOnPass: 'pass-boom', throwOnRelease: 'release-boom', releaseFailed: true }),
+    });
+    expect(result.code).toBe(1);
+    const err = result.stderr.join('\n');
+    expect(err).toContain('pass-boom');
+    expect(err).not.toContain('release-boom');
   });
 
   it('the 2026-12-11 pattern: pass traces may exist while failed passes are recorded as failed', async () => {
