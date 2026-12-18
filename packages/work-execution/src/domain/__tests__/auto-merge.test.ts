@@ -360,6 +360,12 @@ describe('autoMergeIneligibility decision-machinery and protected-path doors', (
     }
   });
 
+  it('keeps the lane-editable turbo env check an owner door, in any spelling', () => {
+    for (const path of ['scripts/check-turbo-env.mjs', 'Scripts/Check-Turbo-Env.mjs']) {
+      expect(autoMergeIneligibility(withTouched([path]))).toBe('door-named');
+    }
+  });
+
   it('refuses lane-diff-check protected paths but exempts package.json under node_modules', () => {
     for (const path of ['AGENTS.md', '.github/workflows/ci.yml', 'package.json', 'scripts/lane-diff-check.sh', 'turbo.json']) {
       expect(autoMergeIneligibility(withTouched([path]))).toBe('door-named');
