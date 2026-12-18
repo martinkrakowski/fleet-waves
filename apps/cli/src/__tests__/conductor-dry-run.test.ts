@@ -830,6 +830,13 @@ describe('conductor run --dry-run (K7-8)', () => {
       const beforeHashes = hashStateFiles(dir);
       const beforeScratch = dryRunScratchDirs();
       const exit = mockExit();
+      // The mocked exit throws and the pass unwinds (releasing its lease into the scratch path); a real
+      // exit ends the process there. So the scratch directory is checked when exit is called.
+      let scratchAtExit: string[] | null = null;
+      exit.mockImplementation(((code?: number) => {
+        scratchAtExit ??= dryRunScratchDirs();
+        throw new ExitCalled(code);
+      }) as never);
       const original = LaneRunJournalAdapter.prototype.listForRuns;
       let reads = 0;
       // Read 1 is the setup scan; read 2 is the pass's own grouped read, inside runPass.
@@ -845,7 +852,7 @@ describe('conductor run --dry-run (K7-8)', () => {
 
       expect(reads).toBe(2);
       expect(exit).toHaveBeenCalledWith(143);
-      expect(dryRunScratchDirs()).toEqual(beforeScratch);
+      expect(scratchAtExit).toEqual(beforeScratch);
       expect(hashStateFiles(dir)).toEqual(beforeHashes);
     });
 

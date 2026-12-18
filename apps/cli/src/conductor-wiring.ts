@@ -211,6 +211,11 @@ function buildConductorDriver(parts: {
     halt: parts.halt,
     ...(parts.killallHalt === undefined ? {} : { killallHalt: parts.killallHalt }),
     isProxy: types.isProxy,
+    // CB51: a failed driver lease release is one line on stderr; it never changes the pass's error.
+    onDriverLeaseReleaseFailure: (error) => {
+      const detail = error instanceof Error ? error.message.split('\n')[0]!.slice(0, 200) : 'unknown error';
+      process.stderr.write(`conductor: driver lease release failed: ${detail}\n`);
+    },
     resume: parts.resume,
     advance: parts.advance,
     ...(parts.dispatchStaggerMs === undefined ? {} : { dispatchStaggerMs: parts.dispatchStaggerMs }),
@@ -418,6 +423,7 @@ export function buildLiveConductorDriver(
     isProxy: types.isProxy,
     newUlid: conductor.newUlid,
     stopGraceMinutes: policy.stopGraceMinutes,
+    fixNoProgressCapMinutes: policy.fixNoProgressCapMinutes,
     reviewSeatUnavailableWindowMinutes: policy.reviewSeatUnavailableWindowMinutes,
     perLaneCostCeiling: runtime.installation?.policy?.perLaneCostCeiling,
     dispatchAttempt: execution.dispatchAttempt,
@@ -513,6 +519,7 @@ export function buildLiveConductorDriver(
     heldWorkOrderRepo: execution.heldWorkOrderRepository,
     forgeRead: execution.forgeRead,
     runRepo: conductor.laneRunRepository,
+    runJournal: passRunJournal,
     attemptRepo: execution.attemptRepository,
     executionJournal: execution.executionJournal,
     computeDigest: sha256HexDigest,

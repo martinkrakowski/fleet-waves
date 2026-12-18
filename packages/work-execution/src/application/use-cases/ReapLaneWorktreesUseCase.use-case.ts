@@ -2206,11 +2206,18 @@ type InspectWhy =
   | 'inspect-outcome'
   | 'inspect-timeout'
   | 'inspect-unanswered'
+  | 'host-unresolved'
   | 'host-unreachable';
 
 /** Maps the port's free-text unknown reason to one fixed code by keyword; the text itself is dropped. */
 function inspectUnknownWhy(reason: unknown): InspectWhy {
   const text = typeof reason === 'string' ? reason.slice(0, 256).toLowerCase() : '';
+  // The recorded host could not be turned into an executor (the installation is absent, invalid or no longer
+  // names it): nothing was ever asked of the host, so it is not an unreachable host.
+  if (/no executor|could not be resolved|changed or was removed/.test(text)) {
+    return 'host-unresolved';
+  }
+  // The host was asked and the transport never answered.
   if (/executor|host|ssh|unreachable|connect/.test(text)) {
     return 'host-unreachable';
   }

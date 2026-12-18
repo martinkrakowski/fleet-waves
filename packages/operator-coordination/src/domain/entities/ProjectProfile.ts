@@ -9,7 +9,7 @@
  * rejected outright so installation configuration never accumulates secrets.
  */
 
-import { isValidHostName } from '@fleet/shared';
+import { isValidHostName, listOwnStringKeys, readOwnStringDataProperties } from '@fleet/shared';
 import type {
   ProjectCloneRecord,
   ProjectGeneratorStateRecord,
@@ -184,26 +184,24 @@ export class ProjectProfile {
     if (!mapShape) {
       throw mapError;
     }
-    // The map's own descriptors are materialized in one guarded call, so a
-    // map getter never runs (`Object.entries` would invoke it and propagate
-    // a Proxy error). Materializing every own descriptor is the accepted
-    // enumeration cost: the whole key set is read before any entry is used,
-    // so the bound is the map's own-key count times a constant.
-    let mapDescriptors: Record<string, PropertyDescriptor>;
+    // The map's enumerable string keys are read first, then each key's own
+    // data descriptor through the shared boundary helper, so a map getter
+    // never runs and a symbol key is never queried. Any throw or accessor is
+    // the clones-map refusal, never the trap's own error.
+    let mapKeys: string[];
     try {
-      mapDescriptors = Object.getOwnPropertyDescriptors(source);
+      mapKeys = Object.keys(source);
     } catch {
       throw mapError;
     }
+    const mapRead = readOwnStringDataProperties(source, mapKeys);
+    if (!mapRead.ok) {
+      throw mapError;
+    }
     const copy: Record<string, ClonePaths> = {};
-    for (const key of Object.keys(mapDescriptors)) {
-      // Object.entries only saw enumerable string keys, so a symbol key or a
-      // non-enumerable property stays ignored, as before.
-      const entry = mapDescriptors[key];
-      if (!entry.enumerable) {
-        continue;
-      }
-      if (entry.get !== undefined || entry.set !== undefined) {
+    for (const key of mapKeys) {
+      const entry = mapRead.properties[key];
+      if (entry === undefined || !entry.enumerable) {
         throw mapError;
       }
       const clone = entry.value;
@@ -234,65 +232,45 @@ export class ProjectProfile {
       throw new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
     }
     const holder = clone as object;
-    // The clone's enumerable string keys are counted and checked before any
-    // descriptor or value is read. Object.keys may materialize every own key
-    // first, so the accepted cost is the clone's own-key count; no getter,
-    // setter or value read happens before the count and name checks pass.
-    // A symbol key is ignored, as before.
-    let cloneKeys: string[];
-    try {
-      cloneKeys = Object.keys(holder);
-    } catch {
+    // The clone's own string keys are listed without querying any descriptor,
+    // so a throwing descriptor trap on path, worktreeRoot or barePath cannot
+    // surface here. Only keys outside the allowed set are inspected, one at a
+    // time and before any allowed field is read: an enumerable one, or one
+    // whose descriptor cannot be read, is an unknown clone key. No getter,
+    // setter or value of an allowed field is read before that check passes,
+    // and a symbol key is ignored.
+    const ownKeys = listOwnStringKeys(holder);
+    if (ownKeys === null) {
       throw new Error(unknownCloneKeysMessage(key));
     }
-    if (cloneKeys.length > 3) {
-      throw new Error(unknownCloneKeysMessage(key));
-    }
-    for (const cloneKey of cloneKeys) {
-      if (!ALLOWED_CLONE_KEYS.has(cloneKey)) {
+    const allowedKeys: string[] = [];
+    for (const cloneKey of ownKeys) {
+      if (ALLOWED_CLONE_KEYS.has(cloneKey)) {
+        allowedKeys.push(cloneKey);
+        continue;
+      }
+      const unknownRead = readOwnStringDataProperties(holder, [cloneKey]);
+      if (!unknownRead.ok || unknownRead.properties[cloneKey]?.enumerable === true) {
         throw new Error(unknownCloneKeysMessage(key));
       }
     }
-    // Reads one clone field through its own descriptor, so a getter or
-    // setter never runs. A throwing descriptor trap is reported with the
-    // error of that field (normalised-path for path and worktreeRoot,
-    // barePath for barePath), never as an unknown clone key. The accepted
-    // cost is one plural descriptor materialization per clone — its own-key
-    // count once — because a per-field singular descriptor read would spend
-    // another counted hostile-input site per field. When the
-    // materialization is refused by a hostile trap, the refusal is
-    // attributed per field by probing that one field with
-    // `propertyIsEnumerable`, itself a single-key descriptor read: the
-    // first field whose own read throws carries that field's error, and no
-    // value or getter is ever touched.
+    // Each allowed clone field is read through its own data descriptor by the
+    // shared boundary helper, so a getter or setter never runs. A throwing
+    // descriptor trap or an accessor is reported with the error of that field
+    // (normalised-path for path and worktreeRoot, barePath for barePath),
+    // never as an unknown clone key. A non-enumerable field counts as absent.
     const pathsError = new Error(`ProjectProfile clone ${key} requires normalised absolute paths`);
     const bareError = new Error(barePathMessage(key));
-    const fieldErrorOf = (name: string): Error => (name === 'barePath' ? bareError : pathsError);
-    let descriptors: Record<string, PropertyDescriptor> | null;
-    try {
-      descriptors = Object.getOwnPropertyDescriptors(holder);
-    } catch {
-      descriptors = null;
-    }
-    if (descriptors === null) {
-      for (const name of ['path', 'worktreeRoot', 'barePath'] as const) {
-        try {
-          Object.prototype.propertyIsEnumerable.call(holder, name);
-        } catch {
-          throw fieldErrorOf(name);
-        }
-      }
-      throw pathsError;
+    const cloneRead = readOwnStringDataProperties(holder, allowedKeys);
+    if (!cloneRead.ok) {
+      throw cloneRead.failedKey === 'barePath' ? bareError : pathsError;
     }
     const dataValue = (name: string): { present: boolean; value: unknown } => {
-      const descriptor = descriptors[name];
-      if (descriptor === undefined) {
+      const property = cloneRead.properties[name];
+      if (property === undefined || !property.enumerable) {
         return { present: false, value: undefined };
       }
-      if (descriptor.get !== undefined || descriptor.set !== undefined) {
-        throw fieldErrorOf(name);
-      }
-      return { present: true, value: descriptor.value };
+      return { present: true, value: property.value };
     };
     const pathRead = dataValue('path');
     const worktreeRead = dataValue('worktreeRoot');
