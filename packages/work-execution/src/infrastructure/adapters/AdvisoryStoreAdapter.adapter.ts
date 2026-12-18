@@ -1,13 +1,351 @@
-// @generated adapter stub — edit freely
 /**
- * AdvisoryStoreAdapter implements AdvisoryStorePort
+ * AdvisoryStoreAdapter implements AdvisoryStorePort with one versioned JSON file at
+ * `<stateDir>/sentinel/advisories.json`. The file is read through the bounded, no-follow store
+ * reader, validated through ADV1's advisory-condition domain rules and written atomically with a
+ * monotonic revision under `<stateDir>/sentinel/doctor.lock`.
  *
- * This adapter was generated from the port interface.
- * Replace TODO implementations with actual logic.
+ * With no state directory the adapter is an in-memory store with the same validation and
+ * compare-and-swap behaviour. `lockHeld` is for a caller that already owns the doctor's lock;
+ * it never acquires the lock a second time. Reads never create a directory or a lock file, and
+ * no refusal carries file bytes, a path or an input value.
  */
 
-import type { AdvisoryStorePort } from '../../application/ports/out/AdvisoryStorePort.out-port.js';
+import { chmod, lstat, mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { types } from 'node:util';
+
+import { snapshotPlainData, type IsProxy } from '@fleet/shared';
+
+import {
+  applyAdvisoryVerdict,
+  type AdvisoryCondition,
+} from '../../domain/advisory-condition.js';
+import type {
+  AdvisoryConditionRecord,
+  AdvisoryStoreLoadResult,
+  AdvisoryStorePort,
+  AdvisoryStoreSaveResult,
+} from '../../application/ports/out/AdvisoryStorePort.out-port.js';
+import {
+  FileLockTimeoutError,
+  readBoundedStoreBytes,
+  withFileLock,
+  writeJsonAtomically,
+} from './file-store.js';
+
+export const ADVISORY_STORE_SCHEMA_VERSION = 1;
+
+const DEFAULT_MAX_BYTES = 1_048_576;
+const DEFAULT_MAX_RECORDS = 512;
+const DEFAULT_LOCK_TIMEOUT_MS = 2_000;
+const MAX_RECORDS_LIMIT = 10_000;
+const POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+const HOSTILE_SNAPSHOT_REASONS: readonly string[] = [
+  'proxy',
+  'accessor',
+  'hostile',
+  'detector-threw',
+  'symbol-key',
+  'not-enumerable',
+  'cycle',
+];
+
+export interface AdvisoryStoreAdapterOptions {
+  /** Omitted or blank selects the disposable in-memory store. */
+  readonly stateDir?: string;
+  /** The caller already owns `sentinel/doctor.lock`; do not acquire it again. */
+  readonly lockHeld?: boolean;
+  readonly lockTimeoutMs?: number;
+  readonly maxBytes?: number;
+  readonly maxRecords?: number;
+  readonly readOnly?: boolean;
+  /** The runtime's Proxy detector; injected so domain validation never defaults to a lying detector. */
+  readonly isProxy?: IsProxy;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function boundedPositive(value: number | undefined, fallback: number, maximum = Number.MAX_SAFE_INTEGER): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= maximum ? value : fallback;
+}
+
+/** Freeze a bounded, already-snapshotted plain value. */
+function deepFreeze(value: unknown): void {
+  if (Array.isArray(value)) {
+    for (const item of value) deepFreeze(item);
+    Object.freeze(value);
+    return;
+  }
+  if (isRecord(value)) {
+    for (const item of Object.values(value)) deepFreeze(item);
+    Object.freeze(value);
+  }
+}
+
+/**
+ * Validate one condition through ADV1's pure state-machine validator. Using the domain
+ * transition with the record's own values keeps the store's field rules out of infrastructure:
+ * the domain owns the record shape, its state tokens, its signature shape and its timestamps.
+ */
+function validCondition(value: unknown, isProxy: IsProxy): value is AdvisoryCondition {
+  if (!isRecord(value)) return false;
+  const checked = applyAdvisoryVerdict(
+    {
+      condition: value,
+      projectId: value.projectId,
+      invariantId: value.invariantId,
+      verdict: 'unknown',
+      materialSignature: value.materialSignature,
+      nowIso: value.lastVerdictAtIso,
+    },
+    isProxy,
+  );
+  return checked.ok;
+}
+
+function duplicateKey(records: readonly AdvisoryConditionRecord[]): boolean {
+  const keys = new Set<string>();
+  for (const record of records) {
+    const key = `${record.projectId}\u0000${record.invariantId}`;
+    if (keys.has(key)) return true;
+    keys.add(key);
+  }
+  return false;
+}
 
 export class AdvisoryStoreAdapter implements AdvisoryStorePort {
+  private readonly stateDir: string | undefined;
+  private readonly lockHeld: boolean;
+  private readonly lockTimeoutMs: number;
+  private readonly maxBytes: number;
+  private readonly maxRecords: number;
+  private readonly readOnly: boolean;
+  private readonly isProxy: IsProxy;
+  private memoryRecords: readonly AdvisoryConditionRecord[] = [];
+  private memoryRevision = 0;
 
+  constructor(options: AdvisoryStoreAdapterOptions = {}) {
+    this.stateDir = typeof options.stateDir === 'string' && options.stateDir.trim().length > 0 ? options.stateDir : undefined;
+    this.lockHeld = options.lockHeld === true;
+    this.lockTimeoutMs = boundedPositive(options.lockTimeoutMs, DEFAULT_LOCK_TIMEOUT_MS);
+    this.maxBytes = boundedPositive(options.maxBytes, DEFAULT_MAX_BYTES);
+    this.maxRecords = boundedPositive(options.maxRecords, DEFAULT_MAX_RECORDS, MAX_RECORDS_LIMIT);
+    this.readOnly = options.readOnly === true;
+    this.isProxy = options.isProxy ?? types.isProxy;
+  }
+
+  async load(): Promise<AdvisoryStoreLoadResult> {
+    if (this.stateDir === undefined) {
+      return { outcome: 'loaded', records: this.memoryRecords, revision: this.memoryRevision };
+    }
+    return this.loadFromDisk();
+  }
+
+  async save(
+    records: readonly AdvisoryConditionRecord[],
+    expectedRevision?: number,
+  ): Promise<AdvisoryStoreSaveResult> {
+    if (this.readOnly) {
+      return { outcome: 'refused', reasonCode: 'read-only' };
+    }
+    // The records are snapshotted and validated before any lock is taken and before any byte
+    // is written: a hostile or malformed batch never reaches the disk.
+    const snapshot = this.snapshotRecords(records);
+    if ('outcome' in snapshot) {
+      return snapshot;
+    }
+    if (this.stateDir === undefined) {
+      if (expectedRevision !== undefined && expectedRevision !== this.memoryRevision) {
+        return { outcome: 'conflict' };
+      }
+      if (this.memoryRevision >= Number.MAX_SAFE_INTEGER) {
+        return { outcome: 'refused', reasonCode: 'revision-exhausted' };
+      }
+      this.memoryRecords = snapshot.records;
+      this.memoryRevision += 1;
+      return { outcome: 'saved', revision: this.memoryRevision };
+    }
+
+    const write = async (): Promise<AdvisoryStoreSaveResult> => {
+      const current = await this.loadFromDisk();
+      if (current.outcome === 'unreadable') {
+        return { outcome: 'refused', reasonCode: current.reasonCode };
+      }
+      if (current.outcome === 'unknown-version') {
+        return { outcome: 'refused', reasonCode: current.reasonCode };
+      }
+      if (expectedRevision !== undefined && expectedRevision !== current.revision) {
+        return { outcome: 'conflict' };
+      }
+      if (current.revision >= Number.MAX_SAFE_INTEGER) {
+        return { outcome: 'refused', reasonCode: 'revision-exhausted' };
+      }
+      try {
+        await this.ensureDirectory();
+      } catch {
+        return { outcome: 'refused', reasonCode: 'write-failed' };
+      }
+      const target = this.targetPath();
+      if (!(await this.safeTarget(target))) {
+        return { outcome: 'refused', reasonCode: 'unsafe-target' };
+      }
+      try {
+        await writeJsonAtomically(target, {
+          schemaVersion: ADVISORY_STORE_SCHEMA_VERSION,
+          revision: current.revision + 1,
+          records: snapshot.records,
+        });
+      } catch {
+        return { outcome: 'refused', reasonCode: 'write-failed' };
+      }
+      return { outcome: 'saved', revision: current.revision + 1 };
+    };
+
+    try {
+      if (this.lockHeld) {
+        return await write();
+      }
+      return await withFileLock(this.lockPath(), write, { timeoutMs: this.lockTimeoutMs });
+    } catch (error: unknown) {
+      if (error instanceof FileLockTimeoutError) {
+        return { outcome: 'refused', reasonCode: 'lock-timeout' };
+      }
+      return { outcome: 'refused', reasonCode: 'write-failed' };
+    }
+  }
+
+  private async loadFromDisk(): Promise<AdvisoryStoreLoadResult> {
+    let bytes: Buffer;
+    try {
+      const read = await readBoundedStoreBytes(this.targetPath(), this.maxBytes);
+      if (read.status === 'missing') {
+        return { outcome: 'loaded', records: [], revision: 0 };
+      }
+      if (read.status === 'not-regular-file') {
+        return { outcome: 'unreadable', reasonCode: 'not-regular-file' };
+      }
+      if (read.status === 'too-large') {
+        return { outcome: 'unreadable', reasonCode: 'file-too-large' };
+      }
+      bytes = read.bytes;
+    } catch {
+      return { outcome: 'unreadable', reasonCode: 'read-failed' };
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(bytes.toString('utf8')) as unknown;
+    } catch {
+      return { outcome: 'unreadable', reasonCode: 'malformed-json' };
+    }
+    if (!isRecord(parsed)) {
+      return { outcome: 'unreadable', reasonCode: 'invalid-envelope' };
+    }
+    const keys = Object.keys(parsed);
+    if (!['schemaVersion', 'revision', 'records'].every((key) => keys.includes(key))) {
+      return { outcome: 'unreadable', reasonCode: 'invalid-envelope' };
+    }
+    if (typeof parsed.schemaVersion !== 'number') {
+      return { outcome: 'unreadable', reasonCode: 'invalid-envelope' };
+    }
+    if (parsed.schemaVersion !== ADVISORY_STORE_SCHEMA_VERSION) {
+      return { outcome: 'unknown-version', reasonCode: 'unknown-schema-version' };
+    }
+    if (keys.length !== 3) {
+      return { outcome: 'unreadable', reasonCode: 'invalid-envelope' };
+    }
+    if (!Number.isSafeInteger(parsed.revision) || (parsed.revision as number) < 0) {
+      return { outcome: 'unreadable', reasonCode: 'invalid-revision' };
+    }
+    if (!Array.isArray(parsed.records) || parsed.records.length > this.maxRecords) {
+      return { outcome: 'unreadable', reasonCode: 'invalid-records' };
+    }
+    const records: AdvisoryConditionRecord[] = [];
+    for (let index = 0; index < parsed.records.length; index += 1) {
+      if (!Object.hasOwn(parsed.records, index)) {
+        return { outcome: 'unreadable', reasonCode: 'invalid-records' };
+      }
+      const record = parsed.records[index];
+      if (!validCondition(record, this.isProxy)) {
+        return { outcome: 'unreadable', reasonCode: 'invalid-records' };
+      }
+      records.push(record);
+    }
+    if (duplicateKey(records)) {
+      return { outcome: 'unreadable', reasonCode: 'duplicate-record' };
+    }
+    deepFreeze(records);
+    return { outcome: 'loaded', records, revision: parsed.revision as number };
+  }
+
+  private snapshotRecords(records: readonly AdvisoryConditionRecord[]):
+    | { readonly records: readonly AdvisoryConditionRecord[] }
+    | { readonly outcome: 'refused'; readonly reasonCode: string } {
+    if (!Array.isArray(records) || records.length > this.maxRecords) {
+      return { outcome: 'refused', reasonCode: 'invalid-records' };
+    }
+    const limits = {
+      maxDepth: 4,
+      maxKeys: 24,
+      maxArrayLength: this.maxRecords,
+      maxNodes: Math.min(100_000, Math.max(256, this.maxRecords * 24)),
+      maxStringLength: 4096,
+    } as const;
+    const snapshot = snapshotPlainData(records, this.isProxy, limits);
+    if (!snapshot.ok) {
+      return {
+        outcome: 'refused',
+        reasonCode: HOSTILE_SNAPSHOT_REASONS.includes(snapshot.reason) ? 'hostile-input' : 'invalid-records',
+      };
+    }
+    if (!Array.isArray(snapshot.value) || snapshot.value.length > this.maxRecords) {
+      return { outcome: 'refused', reasonCode: 'invalid-records' };
+    }
+    const copied: AdvisoryConditionRecord[] = [];
+    for (let index = 0; index < snapshot.value.length; index += 1) {
+      if (!Object.hasOwn(snapshot.value, index)) {
+        return { outcome: 'refused', reasonCode: 'hostile-input' };
+      }
+      const record = snapshot.value[index];
+      if (!isRecord(record) || Object.keys(record).some((key) => POLLUTING_KEYS.includes(key))) {
+        return { outcome: 'refused', reasonCode: 'hostile-input' };
+      }
+      if (!validCondition(record, this.isProxy)) {
+        return { outcome: 'refused', reasonCode: 'invalid-records' };
+      }
+      copied.push(record);
+    }
+    if (duplicateKey(copied)) {
+      return { outcome: 'refused', reasonCode: 'invalid-records' };
+    }
+    deepFreeze(copied);
+    return { records: copied };
+  }
+
+  private targetPath(): string {
+    return join(this.stateDir as string, 'sentinel', 'advisories.json');
+  }
+
+  private lockPath(): string {
+    return join(this.stateDir as string, 'sentinel', 'doctor.lock');
+  }
+
+  private async ensureDirectory(): Promise<void> {
+    const directory = join(this.stateDir as string, 'sentinel');
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    await chmod(directory, 0o700);
+  }
+
+  /** False when the target exists as a symlink or any other non-regular file. */
+  private async safeTarget(target: string): Promise<boolean> {
+    try {
+      const stat = await lstat(target);
+      return stat.isFile() && !stat.isSymbolicLink();
+    } catch (error: unknown) {
+      const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
+      return code === 'ENOENT';
+    }
+  }
 }

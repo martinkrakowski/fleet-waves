@@ -1,3 +1,27 @@
-// @generated outbound contract scaffold — refine before implementation.
-/** See this context's contracts registry in manifest.yaml. */
-export interface AdvisoryStorePort {}
+/**
+ * AdvisoryStorePort: the persistent Lane Doctor advisory-condition store, keyed by
+ * `(projectId, invariantId)`. Reads never turn an unreadable or unknown-version store into an
+ * empty list. Writes use a monotonic revision as an optimistic-concurrency guard.
+ */
+import type { AdvisoryCondition } from '../../../domain/advisory-condition.js';
+
+/** One persisted advisory condition. The domain owns the shape and its validation rules. */
+export type AdvisoryConditionRecord = AdvisoryCondition;
+
+export type AdvisoryStoreLoadResult =
+  | { readonly outcome: 'loaded'; readonly records: readonly AdvisoryConditionRecord[]; readonly revision: number }
+  | { readonly outcome: 'unreadable'; readonly reasonCode: string }
+  | { readonly outcome: 'unknown-version'; readonly reasonCode: string };
+
+export type AdvisoryStoreSaveResult =
+  | { readonly outcome: 'saved'; readonly revision: number }
+  | { readonly outcome: 'conflict' }
+  | { readonly outcome: 'refused'; readonly reasonCode: string };
+
+export interface AdvisoryStorePort {
+  load(): Promise<AdvisoryStoreLoadResult>;
+  save(
+    records: readonly AdvisoryConditionRecord[],
+    expectedRevision?: number,
+  ): Promise<AdvisoryStoreSaveResult>;
+}
