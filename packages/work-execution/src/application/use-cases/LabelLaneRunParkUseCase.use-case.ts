@@ -9,7 +9,7 @@ import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js
 import { laneRunParkLabelKey } from '../../domain/lane-run-keys.js';
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import { laneRunIntentEntry, laneRunResultEntry } from '../../domain/lane-run-step-facts.js';
-import { latestParkedConductId, parseParkLabel } from '../../domain/park-label.js';
+import { latestParkedConductId, parseOperatorParkLabel } from '../../domain/park-label.js';
 import type {
   LabelLaneRunParkPort,
   LabelLaneRunParkRequest,
@@ -29,7 +29,7 @@ export class LabelLaneRunParkUseCase implements LabelLaneRunParkPort {
   constructor(private readonly deps: LabelLaneRunParkDependencies) {}
 
   async labelPark(request: LabelLaneRunParkRequest): Promise<LabelLaneRunParkResult> {
-    const label = parseParkLabel(request.label);
+    const label = parseOperatorParkLabel(request.label);
     const key = typeof request.runId === 'string' && LANE_RUN_ID_PATTERN.test(request.runId)
       ? laneRunParkLabelKey(request.runId, request.labelId)
       : null;

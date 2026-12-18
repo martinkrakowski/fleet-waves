@@ -6,7 +6,7 @@
  * labelled, 1 when refused or the run is unknown, 2 on a usage error.
  */
 
-import { PARK_LABELS } from '@fleet/work-execution';
+import { OPERATOR_PARK_LABELS } from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from './composition.js';
 import { CONDUCTOR_HELP, type ConductorCliOptions } from './conductor.js';
@@ -25,7 +25,7 @@ export async function parkLabelCommand(
     verb !== 'label' || runId === undefined || label === undefined || parkFlag !== '--park' || parkId === null ||
     rest.length > 0 || runId.startsWith('-') || label.startsWith('-')
   ) {
-    io.stderr(`conductor park label takes <runId>, one of ${PARK_LABELS.join(', ')} and --park <parkId> (the parkId of conductor status)\n${CONDUCTOR_HELP}\n`);
+    io.stderr(`conductor park label takes <runId>, one of ${OPERATOR_PARK_LABELS.join(', ')} and --park <parkId> (the parkId of conductor status)\n${CONDUCTOR_HELP}\n`);
     return 2;
   }
   if (options.stateDir === undefined) {

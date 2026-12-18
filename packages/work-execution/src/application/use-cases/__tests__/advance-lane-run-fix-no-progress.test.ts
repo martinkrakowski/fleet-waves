@@ -10,7 +10,7 @@ import type { AttemptRecord } from '../../../domain/execution-records.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
-import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
+import { buildLaneRunStepKey, laneRunResumeKey } from '../../../domain/lane-run-keys.js';
 import {
   laneRunConductEntry,
   laneRunIntentEntry,
@@ -709,5 +709,98 @@ describe('CB42: the fix chain walks to the next seat and skips a seat that no-op
       same,
     );
     expect(spentResult).toEqual({ ok: false });
+  });
+});
+
+describe('CB53: a fix chain tries each seat at most once per round', () => {
+  const same = (l: string, r: string): boolean => l === r;
+  const unavailable = (n: number, seatIndex: number, plan: typeof FIX_PLAN = FIX_PLAN): AttemptRecord =>
+    fixAttempt(n, seatIndex, {
+      seatPlan: plan,
+      state: 'cancelled',
+      stopReason: 'runner-unavailable',
+      createdAtIso: '2026-12-16T12:' + String(10 + n) + ':00.000Z',
+    });
+  /**
+   * The dispatch intent of attempt `n` and its refused result carrying `token`, the detail the
+   * production advance journals for a runner refusal (`next-seat-<outcome>-<index|none>`).
+   */
+  function placed(round: number, seatIndex: number, n: number, token: string | null = null) {
+    const mint = makeUlidMinter();
+    const key = stepKey({ round, step: 'dispatch', seatIndex, attemptOrdinal: n, head12: null });
+    return [
+      laneRunIntentEntry(mint(), RUN_ID, key, 'attempt-example-' + n, START),
+      laneRunResultEntry(mint(), RUN_ID, key, 'refused', 'runner-refused', START, token),
+    ];
+  }
+  const ids = (count: number): string[] => Array.from({ length: Math.max(count, round2Ids) }, (_, i) => 'attempt-example-' + String(i + 1));
+  const round2Ids = 3;
+  const single = { ...FIX_PLAN, fix: [FIX_PLAN.fix[0]] };
+
+  it('follows the recorded advance to the next seat after a runner-unavailable cancellation', () => {
+    const entries = placed(1, 0, 2, 'next-seat-provider-error-1');
+    expect(implementerSeatOf(runRecord({ round: 1, attemptIds: ids(2) }), 'seat-failed', entries, [FIRST, unavailable(2, 0)], same))
+      .toEqual({ ok: true, seatIndex: 1 });
+  });
+
+  it('the cursor starts at seat 1: with seats 1 and 2 refused, seat 0 is tried once, then the round is spent', () => {
+    // Round 1 used seat 0, so the round-2 cursor starts at seat 1.
+    const round1 = fixAttempt(2, 0, { state: 'collected', createdAtIso: '2026-12-16T12:00:00.000Z' });
+    const a3 = unavailable(3, 1);
+    const a4 = unavailable(4, 2);
+    const a5 = unavailable(5, 0);
+    const base = [...placed(1, 0, 2), ...placed(2, 1, 3, 'next-seat-provider-error-2')];
+    const record = (count: number) => runRecord({ round: 2, attemptIds: ids(count) });
+    expect(implementerSeatOf(record(3), 'seat-failed', base, [FIRST, round1, a3], same)).toEqual({ ok: true, seatIndex: 2 });
+    // Seat 2 refused: the walk wraps to seat 0, which this round has not tried.
+    const afterTwo = [...base, ...placed(2, 2, 4, 'next-seat-provider-error-0')];
+    expect(implementerSeatOf(record(4), 'seat-failed', afterTwo, [FIRST, round1, a3, a4], same)).toEqual({ ok: true, seatIndex: 0 });
+    // Seat 0 refused too: every seat is spent, by transient failures only.
+    const afterThree = [...afterTwo, ...placed(2, 0, 5, 'next-seat-provider-error-none')];
+    expect(implementerSeatOf(record(5), 'seat-failed', afterThree, [FIRST, round1, a3, a4, a5], same))
+      .toEqual({ ok: false, transient: true });
+  });
+
+  it('without a recorded advance, the history walk also skips every seat the round spent', () => {
+    const entries = [...placed(1, 0, 2), ...placed(1, 1, 3), ...placed(1, 2, 4)];
+    const attempts = [FIRST, unavailable(2, 0), unavailable(3, 1), unavailable(4, 2)];
+    expect(implementerSeatOf(runRecord({ round: 1, attemptIds: ids(4) }), 'seat-failed', entries, attempts, same))
+      .toEqual({ ok: false, transient: true });
+  });
+
+  it('a lone fix seat refused runner-unavailable is not re-picked (the PB2B1A pattern), and is transient', () => {
+    const first = { ...FIRST, seatPlan: single };
+    const attempts = [first, unavailable(2, 0, single)];
+    for (const state of ['seat-failed', 'fixing'] as const) {
+      expect(implementerSeatOf(runRecord({ round: 1, attemptIds: ids(2) }), state, placed(1, 0, 2), attempts, same))
+        .toEqual({ ok: false, transient: true });
+    }
+  });
+
+  it('a resume clears the round\'s transient spent set and its exhausted advance; a later round starts afresh', () => {
+    const first = { ...FIRST, seatPlan: single };
+    const attempts = [first, unavailable(2, 0, single)];
+    const exhausted = placed(1, 0, 2, 'next-seat-provider-error-none');
+    const resumeKey = laneRunResumeKey(RUN_ID, 1, 'web');
+    if (!resumeKey.ok) {
+      throw new Error('fixture must build a resume key');
+    }
+    const resumed = [...exhausted, laneRunIntentEntry('01JB00000000000000000000ff', RUN_ID, resumeKey.key, null, PAST_CAP)];
+    expect(implementerSeatOf(runRecord({ round: 1, attemptIds: ids(2) }), 'seat-failed', exhausted, attempts, same))
+      .toEqual({ ok: false, transient: true });
+    expect(implementerSeatOf(runRecord({ round: 1, attemptIds: ids(2) }), 'seat-failed', resumed, attempts, same))
+      .toEqual({ ok: true, seatIndex: 0 });
+    expect(implementerSeatOf(runRecord({ round: 2, attemptIds: ids(3) }), 'seat-failed', exhausted, attempts, same))
+      .toEqual({ ok: true, seatIndex: 0 });
+  });
+
+  it('an exhaustion that includes a no-commit attempt is not transient (fix-seats-exhausted)', () => {
+    const noCommit = fixAttempt(3, 1, {
+      state: 'collected', stopReason: 'no-commit', createdAtIso: '2026-12-16T12:40:00.000Z',
+      artifacts: { headCommit: START_HEAD, commitsSinceBase: [], collectedArtifactPaths: [], notes: 'present' },
+    });
+    const entries = [...placed(1, 0, 2), ...placed(1, 1, 3, 'next-seat-provider-error-none')];
+    expect(implementerSeatOf(runRecord({ round: 1, attemptIds: ids(3) }), 'seat-failed', entries,
+      [FIRST, unavailable(2, 0, FIX_PLAN), noCommit], same)).toEqual({ ok: false });
   });
 });
