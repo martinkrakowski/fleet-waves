@@ -1116,8 +1116,10 @@ arrays of per-lane facts and --now / --deadline as ISO instants.
 
 The runners group lists the runners of the operator's runner registry with the age of
 their last pull, read from GET /v1/runners (read-only): runners list [--json]. It is
-unknown, and exits 1, when any registered runner has no heartbeat age. Run
-'fleet-v2 runners --help'.
+unknown, and exits 1, when any registered runner has no heartbeat age. runners doctor
+[--json] runs the registry health checks and prints one doctor line per check; the
+credential-mode line is never probed there, stays UNKNOWN and does not change the
+verdict. Run 'fleet-v2 runners --help'.
 
 The tui group opens the shared terminal shell: Runs is read in-process from the local state stores; Questions and Permissions read and, after an explicit confirmation, answer two-way questions and give permission verdicts over /v1 when FLEET_API_URL is set. Run 'fleet-v2 tui --help'.
 
@@ -1140,7 +1142,7 @@ Commands:
   conductor status|halt|stop|resume|start|run
   daemon tick|status|pause|resume
   sentinel invariants [--json] [--doctor]
-  runners list [--json]
+  runners list|doctor [--json]
   hostd render-config --host <name>
   config check <file>
   telemetry export|status
