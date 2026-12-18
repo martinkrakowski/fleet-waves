@@ -517,7 +517,11 @@ function receiptCandidateOf(
   // receipt; the key is omitted on pass/fail so stored receipts stay identical.
   const unknownReasonFields: Partial<ReviewReceiptRecord> =
     run.result === 'unknown' && run.unknownReason !== undefined
-      ? { unknownReason: run.unknownReason }
+      ? {
+          unknownReason: run.unknownReason,
+          ...(run.unreadableLength !== undefined ? { unreadableLength: run.unreadableLength } : {}),
+          ...(run.unreadableSha256 !== undefined ? { unreadableSha256: run.unreadableSha256 } : {}),
+        }
       : {};
   // APIRV1a: the transport that produced the review, and the typed api
   // failure when it fell back; keys are omitted when absent so stored

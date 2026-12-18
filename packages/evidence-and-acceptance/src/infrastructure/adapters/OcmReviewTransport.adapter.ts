@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 
 import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
@@ -1263,6 +1263,23 @@ function boundedFallbackFindings(parsed: ParsedFindingLines): ReviewFindingRecor
 }
 
 /**
+ * CB35: metadata only of an answer that could not be read: its length and a sha256 of its text,
+ * set only for an `unparseable-verdict-*` result. No text of the answer is ever kept, so nothing
+ * a model or a brief echo said can reach a stored record. The reason code itself is the parser's
+ * own closed `unknownReason`.
+ */
+export function unreadableMetadata(
+  text: string,
+  result: string,
+  unknownReason: string | undefined,
+): { unreadableLength?: number; unreadableSha256?: string } {
+  if (result !== 'unknown' || typeof unknownReason !== 'string' || !unknownReason.startsWith('unparseable-verdict') || typeof text !== 'string' || text.length === 0) {
+    return {};
+  }
+  return { unreadableLength: text.length, unreadableSha256: createHash('sha256').update(text, 'utf8').digest('hex') };
+}
+
+/**
  * The one shared structured parser (RV5, F153): the outcome comes only from a
  * single schema-valid trailing ```json block outside every echoed untrusted
  * / diff block. Blank replies are `empty`; free text, several json blocks,
@@ -1980,6 +1997,7 @@ function buildReviewOutcome(
     findings,
     completedAtIso: new Date().toISOString(),
     ...(unknownReason !== undefined ? { unknownReason } : {}),
+    ...unreadableMetadata(finalText, result, unknownReason),
   };
 }
 

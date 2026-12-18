@@ -34,6 +34,19 @@ import type { EvidenceResultValue } from '../value-objects/EvidenceResult.vo.js'
 import { EVIDENCE_RESULTS } from '../value-objects/EvidenceResult.vo.js';
 import { FINDING_STATES } from '../value-objects/FindingState.vo.js';
 
+/** Every field a stored or submitted review receipt may carry; nothing else is persisted. */
+export const REVIEW_RECEIPT_FIELDS: ReadonlySet<string> = new Set([
+  'id', 'assessmentId', 'projectId', 'attemptId', 'candidateHeadSha', 'reviewerModel', 'implementerModel',
+  'readOnlyVerified', 'result', 'findings', 'evidenceRef', 'policyRevision', 'completedAtIso', 'kind',
+  'requestId', 'subject', 'unknownReason', 'unreadableLength', 'unreadableSha256', 'transport', 'fallbackFrom',
+  'fallbackCode',
+]);
+
+/** A copy of a stored receipt without any key outside the allowlist (read-time cleaning of old or planted keys). */
+export function dropUnknownReceiptKeys<T extends object>(receipt: T): T {
+  return Object.fromEntries(Object.entries(receipt).filter(([key]) => REVIEW_RECEIPT_FIELDS.has(key))) as T;
+}
+
 export interface ReviewReceiptProps {
   readonly id: string;
   readonly assessmentId: string;
@@ -56,6 +69,10 @@ export interface ReviewReceiptProps {
   readonly subject?: ReceiptSubject;
   /** Fixed cause code when `result === 'unknown'`; absent on pass/fail and pre-RV2 receipts. */
   readonly unknownReason?: ReviewUnknownReason;
+  /** CB35: character length of an unreadable answer; metadata only, set on an unknown receipt. */
+  readonly unreadableLength?: number;
+  /** CB35: sha256 (64 hex) of the unreadable answer text; metadata only, set on an unknown receipt. */
+  readonly unreadableSha256?: string;
   /** The transport that produced the review; absent on receipts recorded before APIRV1a. */
   readonly transport?: ReviewTransport;
   /** Set only on a fell-back receipt: the transport it fell back from. */
@@ -329,6 +346,29 @@ export class ReviewReceipt {
           success: false,
           error: new Error('ReviewReceipt has an invalid unknownReason'),
         };
+      }
+      // CB35: an explicit allowlist of receipt fields. Any other key, free text above all, is refused
+      // rather than stored, so a caller cannot persist data under a name the record does not declare.
+      for (const key of Object.keys(props)) {
+        if (!REVIEW_RECEIPT_FIELDS.has(key)) {
+          return {
+            success: false,
+            error: new Error(
+              `ReviewReceipt does not accept the field '${/^[A-Za-z0-9_]{1,40}$/.test(key) ? key : 'unnamed'}'`,
+            ),
+          };
+        }
+      }
+      const unreadableLength: unknown = props.unreadableLength;
+      const unreadableSha256: unknown = props.unreadableSha256;
+      if (
+        (unreadableLength !== undefined &&
+          (typeof unreadableLength !== 'number' || !Number.isSafeInteger(unreadableLength) || unreadableLength < 0)) ||
+        (unreadableSha256 !== undefined &&
+          (typeof unreadableSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(unreadableSha256))) ||
+        ((unreadableLength !== undefined || unreadableSha256 !== undefined) && props.result !== 'unknown')
+      ) {
+        return { success: false, error: new Error('ReviewReceipt has an invalid unreadable digest') };
       }
       const optionalFieldsError = checkOptionalFields(props, transport, fallbackFrom, fallbackCode);
       if (optionalFieldsError !== null) {
