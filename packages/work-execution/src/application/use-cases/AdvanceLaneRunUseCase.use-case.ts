@@ -327,6 +327,8 @@ export interface AdvanceLaneRunDependencies {
   readonly ciFailureDetails?: CiFailureDetailsPort;
   /** CB41: the CI-fix round budget (`policy.conductor.ciFixRounds`); absent → 1, 0 turns the round off. */
   readonly ciFixRounds?: number;
+  /** `policy.conductor.maxSeatParks`: after this many seat-unavailable parks a run escalates (owner question, no automatic resume); absent → 3. */
+  readonly maxSeatParks?: number;
 }
 
 /** The request shape the pure readers take for granted; anything else is a usage error. */

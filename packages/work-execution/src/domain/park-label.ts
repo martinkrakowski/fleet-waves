@@ -10,7 +10,13 @@ import type { LaneRunJournalEntryRecord } from './lane-run-journal.js';
 import { parseLaneRunKey } from './lane-run-keys.js';
 import { REVIEW_CITATION_INVALID_DETAIL, REVIEW_CITATION_STANDS_DETAIL } from './review-citation.js';
 
-export const PARK_LABELS = ['true-blocker', 'false-positive', 'stale-base', 'no-op', 'valid-unfixed'] as const;
+export const PARK_LABELS = [
+  'true-blocker', 'false-positive', 'stale-base', 'no-op', 'valid-unfixed',
+  // Seat-unavailable parks, one label per park the code writes: the journal evidence the cap counts.
+  'seat-park-review', 'seat-park-second',
+  // The park that reached `policy.conductor.maxSeatParks` for its reason: blocks any further automatic resume.
+  'seat-park-cap-review', 'seat-park-cap-second',
+] as const;
 export type ParkLabel = (typeof PARK_LABELS)[number];
 export type ParkLabelView = ParkLabel | 'unlabelled';
 
@@ -99,11 +105,62 @@ export function citationClearedAtLatestReviewHead(
 /** The park reasons a review verdict causes: only these can be a citation-cleared false positive. */
 const REVIEW_CAUSED_PARK_REASONS: readonly string[] = ['blocker-after-round-2', 'acceptance-rejected'];
 
+/** The park reasons the cap counts, each with its own label. */
+export const SEAT_PARK_DEFAULT_CAP = 3;
+const SEAT_PARK_LABEL = { review: 'seat-park-review', second: 'seat-park-second' } as const;
+const SEAT_PARK_CAP_LABEL = { review: 'seat-park-cap-review', second: 'seat-park-cap-second' } as const;
+type SeatParkKind = keyof typeof SEAT_PARK_LABEL;
+
+function seatParkKindOf(reason: unknown): SeatParkKind | null {
+  return reason === 'review-seat-unavailable' ? 'review' : reason === 'second-review-unavailable' ? 'second' : null;
+}
+
+/** A cap that is not an integer 1..20 reads as the default. */
+function capOf(max: unknown): number {
+  return typeof max === 'number' && Number.isSafeInteger(max) && max >= 1 && max <= 20 ? max : SEAT_PARK_DEFAULT_CAP;
+}
+
+/** Whether a label is the cap label of a seat-unavailable park. */
+export function isSeatParkCapLabel(label: unknown): boolean {
+  return label === 'seat-park-cap-review' || label === 'seat-park-cap-second';
+}
+
+/**
+ * How many parks of `reason` the run's journal records: the code-written seat-park labels (and cap
+ * labels) of that reason, over the whole run. Operator resumes never reset it.
+ */
+export function seatParkCountOf(entries: readonly LaneRunJournalEntryRecord[], runId: string, reason: string): number {
+  const kind = seatParkKindOf(reason);
+  if (kind === null) {
+    return 0;
+  }
+  let count = 0;
+  for (const entry of entries) {
+    if (entry.runId !== runId) {
+      continue;
+    }
+    const read = labelOfResult(entry);
+    if (read !== null && !read.operator && (read.label === SEAT_PARK_LABEL[kind] || read.label === SEAT_PARK_CAP_LABEL[kind])) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 /** The label the code sets for a park, or null when none is known (the park stays `unlabelled`). */
 export function autoParkLabel(input: {
   readonly reason: string;
   readonly citationCleared: boolean;
+  /** Seat-unavailable parks of this reason already in the journal (see `seatParkCountOf`); absent reads as 0. */
+  readonly priorSeatParks?: number;
+  /** `policy.conductor.maxSeatParks`; absent reads as the default. */
+  readonly maxSeatParks?: number;
 }): ParkLabel | null {
+  const seat = seatParkKindOf(input.reason);
+  if (seat !== null) {
+    const count = (input.priorSeatParks ?? 0) + 1;
+    return count >= capOf(input.maxSeatParks) ? SEAT_PARK_CAP_LABEL[seat] : SEAT_PARK_LABEL[seat];
+  }
   if (input.reason === 'stale-base') {
     return 'stale-base';
   }

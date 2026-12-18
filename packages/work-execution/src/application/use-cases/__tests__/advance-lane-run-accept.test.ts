@@ -827,6 +827,23 @@ describe('AdvanceLaneRunUseCase accept act (K6-5)', () => {
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'second-review-unavailable', qualifier: null });
   });
 
+  it('journals a seat-park label on a second-review park and the cap label once the cap is reached', async () => {
+    const labelsOf = async (harness: Harness) =>
+      (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.reasonCode === 'park-labelled').map((entry) => entry.detail);
+    const first = await acceptingHarness();
+    await appendIntent(first, acceptKey(), null, NOW);
+    await appendResult(first, acceptKey(), 'completed', 'acceptance-rejected', NOW, 'second-review-required');
+    expect(await advance(first)).toMatchObject({ outcome: 'parked', reason: 'second-review-unavailable' });
+    expect(await labelsOf(first)).toEqual(['seat-park-second']);
+
+    const capped = await acceptingHarness();
+    Object.assign(capped.deps, { maxSeatParks: 1 });
+    await appendIntent(capped, acceptKey(), null, NOW);
+    await appendResult(capped, acceptKey(), 'completed', 'acceptance-rejected', NOW, 'second-review-required');
+    expect(await advance(capped)).toMatchObject({ outcome: 'parked', reason: 'second-review-unavailable' });
+    expect(await labelsOf(capped)).toEqual(['seat-park-cap-second']);
+  });
+
   it('CB21: a legacy null-detail park whose blocker is the second-review kind is reclassified, not re-parked generic', async () => {
     const harness = await acceptingHarness();
     await appendIntent(harness, acceptKey(), null, NOW);

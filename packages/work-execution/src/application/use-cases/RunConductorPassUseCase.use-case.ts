@@ -19,6 +19,7 @@
 import { isConductorHalted, isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import { laneRunJournalPendingIntent, laneRunJournalState } from '../../domain/lane-run-journal.js';
 import { parkAutoEscalationDue } from '../../domain/park-auto-escalation.js';
+import { isSeatParkCapLabel, parkLabelOf } from '../../domain/park-label.js';
 import { parkedAtIsoOf } from '../../domain/stall-attention.js';
 import {
   PHANTOM_GRACE_MINUTES_DEFAULT,
@@ -705,6 +706,10 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       }
       try {
         const entries = journals.get(record.runId) ?? [];
+        // A park that reached the seat-park cap is retried by an operator only: the pass resumes nothing.
+        if (isSeatParkCapLabel(parkLabelOf(entries, record.runId))) {
+          continue;
+        }
         // The bound is per RUN, by design (owner: one automatic retry per run): any
         // `web` resume intent in the run journal, for any park ordinal, spends it.
         const spent = entries.some((entry) => {

@@ -18,7 +18,7 @@ import { preserveParkedWorktree } from './park-preserve.js';
 import { classifyPark } from '../../../domain/park-class.js';
 import { decideConductorReviewOutcome, } from '../../../domain/lane-run-decider.js';
 import { buildLaneRunStepKey, laneRunParkLabelKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
-import { autoParkLabel, citationClearedAtLatestReviewHead, parkLabelOf } from '../../../domain/park-label.js';
+import { autoParkLabel, citationClearedAtLatestReviewHead, parkLabelOf, seatParkCountOf } from '../../../domain/park-label.js';
 import { CI_UNREADABLE_COUNT_CAP, ciUnreadableCountOf, resolveLaneRunProvenance } from '../../../domain/lane-run-records.js';
 import { readBoundedDenseArray } from '../../../domain/plain-record-reads.js';
 import { canEnterLaneRunState, checkParkEscalation, workOrderReleaseFor } from '../../../domain/lane-run-transitions.js';
@@ -453,7 +453,12 @@ async function recordAutoParkLabel(
     if (parkLabelOf(entries, request.runId) !== 'unlabelled') {
       return;
     }
-    const label = autoParkLabel({ reason, citationCleared: citationClearedAtLatestReviewHead(entries, request.runId) });
+    const label = autoParkLabel({
+      reason,
+      citationCleared: citationClearedAtLatestReviewHead(entries, request.runId),
+      priorSeatParks: seatParkCountOf(entries, request.runId, reason),
+      ...(ctx.deps.maxSeatParks === undefined ? {} : { maxSeatParks: ctx.deps.maxSeatParks }),
+    });
     if (label === null) {
       return;
     }

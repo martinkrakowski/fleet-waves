@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { buildLaneRunStepKey, laneRunParkLabelKey, parseLaneRunKey } from '../lane-run-keys.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../lane-run-step-facts.js';
 import type { LaneRunJournalEntryRecord } from '../lane-run-journal.js';
-import { autoParkLabel, citationClearedAtLatestReviewHead, parkLabelOf, parseParkLabel } from '../park-label.js';
+import { autoParkLabel, citationClearedAtLatestReviewHead, isSeatParkCapLabel, parkLabelOf, parseParkLabel, seatParkCountOf } from '../park-label.js';
 
 const RUN = 'run-01JB0000000000000000000000';
 const NOW = '2026-12-16T10:00:00.000Z';
@@ -97,9 +97,62 @@ describe('autoParkLabel', () => {
     expect(autoParkLabel({ reason: 'blocker-after-round-2', citationCleared: false })).toBeNull();
     expect(autoParkLabel({ reason: 'stale-base', citationCleared: true })).toBe('stale-base');
     // A citation-cleared review on the head says nothing about a park the review did not cause.
-    for (const reason of ['cost-ceiling', 'halted', 'ci-failed-no-rounds', 'owner-merge', 'review-seat-unavailable', 'gate-unrelated']) {
+    for (const reason of ['cost-ceiling', 'halted', 'ci-failed-no-rounds', 'owner-merge', 'gate-unrelated']) {
       expect(autoParkLabel({ reason, citationCleared: true })).toBeNull();
     }
     expect(autoParkLabel({ reason: 'acceptance-rejected', citationCleared: true })).toBe('false-positive');
+  });
+});
+
+describe('seat-unavailable park cap labels', () => {
+  let seq = 0;
+  function label(value: string, operator = false): LaneRunJournalEntryRecord[] {
+    seq += 1;
+    const key = laneRunParkLabelKey(RUN, '01JC' + String(seq).padStart(22, '0'));
+    if (!key.ok) throw new Error('fixture key');
+    const ids = ['01JD' + String(seq).padStart(22, '0'), '01JE' + String(seq).padStart(22, '0')];
+    return [laneRunIntentEntry(ids[0]!, RUN, key.key, null, NOW), laneRunResultEntry(ids[1]!, RUN, key.key, 'completed', operator ? 'park-labelled-by-operator' : 'park-labelled', NOW, value)];
+  }
+  it('labels each park of a seat reason and the park that reaches the cap, per reason, default cap 3', () => {
+    expect(autoParkLabel({ reason: 'review-seat-unavailable', citationCleared: false })).toBe('seat-park-review');
+    expect(autoParkLabel({ reason: 'review-seat-unavailable', citationCleared: false, priorSeatParks: 1 })).toBe('seat-park-review');
+    expect(autoParkLabel({ reason: 'review-seat-unavailable', citationCleared: false, priorSeatParks: 2 })).toBe('seat-park-cap-review');
+    expect(autoParkLabel({ reason: 'second-review-unavailable', citationCleared: false, priorSeatParks: 0 })).toBe('seat-park-second');
+    expect(autoParkLabel({ reason: 'second-review-unavailable', citationCleared: false, priorSeatParks: 7 })).toBe('seat-park-cap-second');
+  });
+
+  it('honours a configured cap and reads an invalid one as the default', () => {
+    expect(autoParkLabel({ reason: 'review-seat-unavailable', citationCleared: false, priorSeatParks: 1, maxSeatParks: 2 })).toBe('seat-park-cap-review');
+    expect(autoParkLabel({ reason: 'review-seat-unavailable', citationCleared: false, priorSeatParks: 1, maxSeatParks: 0 })).toBe('seat-park-review');
+    expect(autoParkLabel({ reason: 'review-seat-unavailable', citationCleared: false, priorSeatParks: 2, maxSeatParks: 21 })).toBe('seat-park-cap-review');
+  });
+
+  it('leaves every other park reason as before', () => {
+    expect(autoParkLabel({ reason: 'ambiguous', citationCleared: false, priorSeatParks: 9 })).toBeNull();
+    expect(autoParkLabel({ reason: 'fix-no-progress', citationCleared: false, priorSeatParks: 9 })).toBe('no-op');
+  });
+
+  it('counts code-written parks of one reason over the whole run, never an operator label or another reason', () => {
+    const entries = [
+      ...label('seat-park-review'),
+      ...label('seat-park-second'),
+      ...label('seat-park-review'),
+      ...label('seat-park-cap-review'),
+      ...label('seat-park-review', true),
+    ];
+    expect(seatParkCountOf(entries, RUN, 'review-seat-unavailable')).toBe(3);
+    expect(seatParkCountOf(entries, RUN, 'second-review-unavailable')).toBe(1);
+    expect(seatParkCountOf(entries, RUN, 'ambiguous')).toBe(0);
+    expect(seatParkCountOf(entries, 'run-01JB0000000000000000000009', 'review-seat-unavailable')).toBe(0);
+  });
+
+  it('shows the cap label on the current park only: a later park without one reads unlabelled again', () => {
+    const parked = (n: number) => laneRunConductEntry('01JF' + String(n).padStart(22, '0'), RUN, 'parked', NOW);
+    const capped = [parked(1), ...label('seat-park-cap-review')];
+    expect(parkLabelOf(capped, RUN)).toBe('seat-park-cap-review');
+    expect(isSeatParkCapLabel(parkLabelOf(capped, RUN))).toBe(true);
+    expect(parkLabelOf([...capped, parked(2)], RUN)).toBe('unlabelled');
+    expect(isSeatParkCapLabel('seat-park-review')).toBe(false);
+    expect(parseParkLabel('seat-park-cap-second')).toBe('seat-park-cap-second');
   });
 });
