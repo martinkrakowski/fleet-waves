@@ -128,7 +128,8 @@ export async function abandonAmbiguousIntentForStop(ctx: AdvanceStepContext,
     pending !== null &&
     pending.reconciliation === 'unread' &&
     pending.step === 'premerge' &&
-    gathered.facts.stopMode === 'force' &&
+    (gathered.facts.stopMode === 'force' ||
+      (gathered.facts.stopMode === 'graceful' && gathered.facts.state === 'parked')) &&
     !gathered.facts.halted;
   if (
     gathered.facts.stopMode === null ||
