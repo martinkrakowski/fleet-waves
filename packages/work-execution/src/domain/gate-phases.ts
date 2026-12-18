@@ -1,0 +1,142 @@
+// Unit GATEPHASE1: the pure two-phase split of a conducted gate command list.
+/**
+ * A conducted gate runs the frozen acceptance commands. Most of the wall
+ * time is the slow tail (the full test suites, the shell tests, the e2e
+ * scenarios and the duplication scan), and a review that fails makes that
+ * time wasted. This module owns the typed classification of one command
+ * argv into a phase and the plan that splits a command list:
+ *
+ * - `fast`: build, typecheck, lint, lint:arch and the cheap repository
+ *   checks. They run before review, exactly as the single gate did.
+ * - `slow`: `yarn test`, `yarn test:bin`, `yarn test:e2e` and the duplication
+ *   scan. They run only after the reviews pass, before the pull request.
+ *
+ * Fail safe: an argv with no classification is `fast` (it keeps running
+ * before review, as it always did), and a list with no `slow` command, or
+ * with nothing left for phase one, keeps today's single phase. Everything
+ * here is pure: no I/O, no process access, no environment reads.
+ */
+
+import {
+  CI_PARITY_GATE_ARGV,
+  gateArgvEquals,
+  invokesPackageScript,
+  isCiOrderedGateCommandList,
+} from './ci-gate-parity.js';
+import type { GateCommand } from './value-objects/AcceptanceSpec.vo.js';
+
+export type GatePhase = 'fast' | 'slow';
+
+/** The phase a gate request asks for: one phase, or the whole gate (`all`). */
+export type GatePhaseRequest = GatePhase | 'all';
+
+/** Root package scripts that are slow: the full suites and the e2e scenarios. */
+const SLOW_PACKAGE_SCRIPTS: readonly string[] = ['test', 'test:bin', 'test:e2e'];
+
+/** Repository check scripts that are slow: the duplication scan over the lane's own changes. */
+const SLOW_NODE_SCRIPTS: readonly string[] = ['scripts/check-duplication.mjs'];
+
+/** Root package scripts that are fast. */
+const FAST_PACKAGE_SCRIPTS: readonly string[] = [
+  'build',
+  'typecheck',
+  'lint',
+  'lint:arch',
+  'sync:check',
+  'check:model-family-fixtures',
+];
+
+/** Repository check scripts that are fast. */
+const FAST_NODE_SCRIPTS: readonly string[] = [
+  'scripts/check-turbo-env.mjs',
+  'scripts/check-hostile-input-ratchet.mjs',
+  'scripts/check-matcherless-expect.mjs',
+];
+
+/**
+ * The phase of one command argv, or `undefined` when it has no
+ * classification. A `yarn test` with a `--filter` narrowing is still `test`.
+ * A `node` script is matched by its script path (argument 1); extra
+ * arguments (such as the gate's `--base`) do not change the class.
+ */
+export function classifyGateCommandPhase(argv: readonly string[]): GatePhase | undefined {
+  if (argv[0] === 'node' && typeof argv[1] === 'string') {
+    if (SLOW_NODE_SCRIPTS.includes(argv[1])) return 'slow';
+    if (FAST_NODE_SCRIPTS.includes(argv[1])) return 'fast';
+    return undefined;
+  }
+  // The slow scripts are tested first: `test:bin` must never be read as another script.
+  if (SLOW_PACKAGE_SCRIPTS.some((script) => invokesPackageScript(argv, script))) return 'slow';
+  if (FAST_PACKAGE_SCRIPTS.some((script) => invokesPackageScript(argv, script))) return 'fast';
+  return undefined;
+}
+
+export type GatePhasePlan =
+  | { readonly kind: 'single' }
+  | {
+      readonly kind: 'two-phase';
+      /** Indexes into the command list, ascending: run before review. */
+      readonly fast: readonly number[];
+      /** Indexes into the command list, ascending: run after the reviews pass. */
+      readonly slow: readonly number[];
+    };
+
+export const SINGLE_GATE_PHASE_PLAN: GatePhasePlan = Object.freeze({ kind: 'single' });
+
+/**
+ * The plan for one command list. Two-phase only when at least one command is
+ * classified `slow` and at least one command stays in phase one; an
+ * unclassified command stays in phase one. Any other list is single-phase.
+ */
+export function planGatePhases(commands: readonly GateCommand[]): GatePhasePlan {
+  const fast: number[] = [];
+  const slow: number[] = [];
+  commands.forEach((command, index) => {
+    if (classifyGateCommandPhase(command.argv) === 'slow') {
+      slow.push(index);
+    } else {
+      fast.push(index);
+    }
+  });
+  if (slow.length === 0 || fast.length === 0) {
+    return SINGLE_GATE_PHASE_PLAN;
+  }
+  return { kind: 'two-phase', fast, slow };
+}
+
+/** The command indexes one phase covers; every index when the plan is single or the request is `all`. */
+export function gatePhaseIndexes(
+  plan: GatePhasePlan,
+  commandCount: number,
+  phase: GatePhaseRequest,
+): readonly number[] {
+  if (plan.kind === 'single' || phase === 'all') {
+    return Array.from({ length: commandCount }, (_, index) => index);
+  }
+  return phase === 'fast' ? plan.fast : plan.slow;
+}
+
+/**
+ * The CI-parity commands of each phase, in CI's own order. A phase request
+ * carries only its own commands, so the ordered (sequential) treatment of the
+ * whole parity set must also apply to each half: `yarn build` still completes
+ * before typecheck, lint and lint:arch start.
+ */
+export const CI_PARITY_FAST_ARGV: readonly (readonly string[])[] = CI_PARITY_GATE_ARGV.filter(
+  (argv) => classifyGateCommandPhase(argv) !== 'slow',
+);
+export const CI_PARITY_SLOW_ARGV: readonly (readonly string[])[] = CI_PARITY_GATE_ARGV.filter(
+  (argv) => classifyGateCommandPhase(argv) === 'slow',
+);
+
+/** Whether a command list is CI-ordered as a whole or as one phase of the parity set. */
+export function isCiOrderedGatePhaseCommandList(commands: readonly GateCommand[]): boolean {
+  return (
+    isCiOrderedGateCommandList(commands) ||
+    [CI_PARITY_FAST_ARGV, CI_PARITY_SLOW_ARGV].some(
+      (set) =>
+        commands.length >= set.length &&
+        set.every((argv, index) => gateArgvEquals(commands[index].argv, argv)),
+    )
+  );
+}
