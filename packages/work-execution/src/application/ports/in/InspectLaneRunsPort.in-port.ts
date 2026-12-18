@@ -118,6 +118,12 @@ export interface LaneRunStatusView {
   readonly gating?: LaneRunGatingView;
 }
 
+/** CB52: a stale run-less approved work order, by id and age only. */
+export interface StaleApprovedWorkOrderView {
+  readonly workOrderId: string;
+  readonly ageMinutes: number;
+}
+
 export interface InspectLaneRunsRequest {
   readonly runId?: string;
   readonly nowIso: string;
@@ -153,6 +159,11 @@ export type InspectLaneRunsResult =
        * read cleanly, and an unwired one, carry no flag.
        */
       readonly crashedStartsIncomplete?: true;
+      /**
+       * CB52: approved work orders with no run past the grace. They no longer block owned-path
+       * overlap and can be closed. Absent when there are none.
+       */
+      readonly staleApprovedWorkOrders?: readonly StaleApprovedWorkOrderView[];
     }
   | { readonly outcome: 'not-found'; readonly runId: string };
 
