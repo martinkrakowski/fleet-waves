@@ -23,6 +23,12 @@ import {
   parseWorkOrderRisk,
 } from '../../domain/execution-records.js';
 import type { ActionJournalEntryRecord, PlanRef, WorkOrderRecord } from '../../domain/execution-records.js';
+import {
+  MIN_SUPERSEDABLE_AGE_MINUTES,
+  isSupersedableRunlessOrder,
+  workOrderIdsNamedByRuns,
+} from '../../domain/work-order-expiry.js';
+import { sameLaneRef } from '../../domain/work-board-facts.js';
 import { parseBriefDepends, resolveBriefDependsWorkOrderIds } from '../../domain/brief-answer.js';
 import {
   DEFAULT_BASE_BRANCH,
@@ -52,7 +58,7 @@ import type {
   OverlapBlockerKind,
 } from '../../domain/held-work-order.js';
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
-import { PARK_LABELS, parkLabelOf } from '../../domain/park-label.js';
+import { OPERATOR_PARK_LABELS, parkLabelOf } from '../../domain/park-label.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
 import type {
@@ -107,7 +113,8 @@ export interface RegisterWorkOrderDependencies {
    */
   readonly runJournal?: Pick<LaneRunJournalPort, 'listForRun'>;
   readonly attemptRepo?: Pick<AttemptRepositoryPort, 'listAttemptsByWorkOrder'>;
-  readonly executionJournal?: Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'>;
+  readonly executionJournal?: Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'> &
+    Partial<Pick<ExecutionJournalPort, 'listActiveReservations'>>;
   /** The request digest function; defaults to the pure SHA-256 of the domain. */
   readonly computeDigest?: (text: string) => string;
   /** Milliseconds clock for the overlap-check budget; defaults to `Date.now`. */
@@ -816,8 +823,11 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     }
     const context: OverlapContext = { ...baseContext, staleRecord: heldCheck.staleRecord };
 
+    // CB52: the server clock alone decides the release; `request.nowIso` never does.
+    const superseded = await this.supersedableOrders(existing, request, planLink.planRef);
+    const supersededIds = new Set(superseded.map((order) => order.id));
     const activeOrders = existing
-      .filter((order) => isActiveWorkOrder(order.state))
+      .filter((order) => isActiveWorkOrder(order.state) && !supersededIds.has(order.id))
       .sort((left, right) => compareCodeUnits(left.id, right.id));
     for (const order of activeOrders) {
       const orderPaths: string[] = [];
@@ -870,6 +880,17 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       updatedAtIso: nowIso,
     };
     try {
+      // CB52: close each superseded order (stopped, so it can no longer be started) before the
+      // new one is saved; a stale revision or an unwritable store refuses with nothing registered.
+      const closedAtIso = new Date((deps.clock ?? Date.now)()).toISOString();
+      for (const old of superseded) {
+        await deps.workOrderRepo.saveWorkOrder({
+          ...old,
+          state: 'stopped',
+          revision: old.revision + 1,
+          updatedAtIso: closedAtIso,
+        });
+      }
       await deps.workOrderRepo.saveWorkOrder(record);
     } catch {
       return STORE_UNAVAILABLE;
@@ -1431,6 +1452,62 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
   }
 
   /**
+   * CB52: the approved work orders the new registration supersedes: the same project, repository
+   * and lane (exact plan lane ref and task), no run, no attempt and no held reservation, no unmerged prerequisite,
+   * and at least `MIN_SUPERSEDABLE_AGE_MINUTES` old by the injected clock. Every doubt (an
+   * unwired store, an unreadable read, a bad or future timestamp) leaves the order blocking.
+   */
+  private async supersedableOrders(
+    existing: readonly WorkOrderRecord[],
+    request: RegisterWorkOrderRequest,
+    planRef: PlanRef | undefined,
+  ): Promise<readonly WorkOrderRecord[]> {
+    const deps = this.deps;
+    if (planRef === undefined || deps?.runRepo === undefined || deps.attemptRepo === undefined || deps.executionJournal?.listActiveReservations === undefined) {
+      return [];
+    }
+    const candidates = existing.filter(
+      (order) =>
+        order.state === 'approved' &&
+        order.id !== request.workOrderId &&
+        order.projectId === request.projectId &&
+        order.repository === request.repository &&
+        order.taskId === request.taskId &&
+        order.planRef !== undefined &&
+        sameLaneRef({ kind: 'plan', ...order.planRef }, { kind: 'plan', ...planRef }),
+    );
+    if (candidates.length === 0) {
+      return [];
+    }
+    const nowMs = (deps.clock ?? Date.now)();
+    const byId = new Map(existing.map((order) => [order.id, order]));
+    try {
+      const withRuns = workOrderIdsNamedByRuns(await deps.runRepo.list());
+      const reserved = new Set<string>();
+      for (const reservation of await deps.executionJournal.listActiveReservations()) {
+        if (typeof reservation.workOrderId === 'string') {
+          reserved.add(reservation.workOrderId);
+        }
+      }
+      const result: WorkOrderRecord[] = [];
+      for (const order of candidates) {
+        if (
+          !isSupersedableRunlessOrder(order, withRuns, nowMs, MIN_SUPERSEDABLE_AGE_MINUTES) ||
+          reserved.has(order.id) ||
+          (order.prerequisiteWorkOrderIds ?? []).some((id) => byId.get(id)?.state !== 'merged') ||
+          (await deps.attemptRepo.listAttemptsByWorkOrder(order.id)).length > 0
+        ) {
+          continue;
+        }
+        result.push(order);
+      }
+      return result;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
    * Refuses when the latest run (highest run id) of an earlier work order of the same unit is parked and its journal carries no
    * known C8 park label; an unreadable journal counts as unlabelled. Needs both `runRepo` and
    * `runJournal`; absent either, registration is unchanged. Fails closed with `store-unavailable`
@@ -1473,7 +1550,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
         return refusal;
       }
       const label = parkLabelOf(entries, latest.runId);
-      return (PARK_LABELS as readonly string[]).includes(label) ? null : refusal;
+      return (OPERATOR_PARK_LABELS as readonly string[]).includes(label) ? null : refusal;
     } catch {
       return refusal;
     }

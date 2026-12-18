@@ -15,7 +15,7 @@ import {
 // ---------------------------------------------------------------------------
 
 const validSeatPlan = {
-  impl_a: { tool: 'opencode', model: 'acme/mercury-3' },
+  impl_a: { tool: 'opencode', model: 'acme/minimax-m3.1-flash' },
   impl_b: { tool: 'opencode', model: 'acme/argon-4' },
   impl_c: { tool: 'opencode', model: 'acme/glm-5.3' },
 };
@@ -134,8 +134,8 @@ describe('fan-out seat selection', () => {
 
   it('skips a seat whose model family an earlier selected seat already has', () => {
     const sameFamily = {
-      impl_a: { tool: 'opencode', model: 'acme/mercury-3' },
-      impl_b: { tool: 'opencode', model: 'acme/mercury-4' },
+      impl_a: { tool: 'opencode', model: 'acme/minimax-m3.1-flash' },
+      impl_b: { tool: 'opencode', model: 'acme/minimax-m3.1-pro' },
       impl_c: { tool: 'opencode', model: 'acme/argon-4' },
     };
     expect(selectFanOutSeats(sameFamily, neverProxy)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_c'] });
@@ -143,8 +143,8 @@ describe('fan-out seat selection', () => {
 
   it('treats a provider prefix and a variant suffix as the same family', () => {
     const variants = {
-      impl_a: { tool: 'opencode', model: 'openrouter/mercury-3:free' },
-      impl_b: { tool: 'opencode', model: 'mercury-4#high' },
+      impl_a: { tool: 'opencode', model: 'openrouter/minimax-m3.1-flash:free' },
+      impl_b: { tool: 'opencode', model: 'minimax-m3.1-pro#high' },
       impl_c: { tool: 'opencode', model: 'acme/argon-4' },
     };
     expect(selectFanOutSeats(variants, neverProxy)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_c'] });
@@ -152,8 +152,8 @@ describe('fan-out seat selection', () => {
 
   it('refuses when fewer than N distinct families are eligible', () => {
     const oneFamily = {
-      impl_a: { tool: 'opencode', model: 'acme/mercury-3' },
-      impl_b: { tool: 'opencode', model: 'acme/mercury-4' },
+      impl_a: { tool: 'opencode', model: 'acme/minimax-m3.1-flash' },
+      impl_b: { tool: 'opencode', model: 'acme/minimax-m3.1-pro' },
     };
     expect(selectFanOutSeats(oneFamily, neverProxy)).toEqual({ kind: 'fan-out-seats-exhausted' });
     expect(selectFanOutSeats(oneFamily, neverProxy, 3)).toEqual({ kind: 'fan-out-seats-exhausted' });
@@ -242,7 +242,7 @@ describe('fan-out prototype-polluting keys', () => {
     ).toEqual({ kind: 'split-invalid' });
     expect(
       selectFanOutSeats({
-        impl_a: { tool: 'opencode', model: 'acme/mercury-3', extra: [{ constructor: 1 }] },
+        impl_a: { tool: 'opencode', model: 'acme/minimax-m3.1-flash', extra: [{ constructor: 1 }] },
       }, neverProxy),
     ).toEqual({ kind: 'invalid-input' });
   });
@@ -405,8 +405,8 @@ describe('fan-out hostile input', () => {
 
   it('uses the default family equality when sameFamily is undefined', () => {
     const near = {
-      impl_a: { tool: 'opencode', model: 'acme/mercury-3' },
-      impl_b: { tool: 'opencode', model: 'acme/mercury-4' },
+      impl_a: { tool: 'opencode', model: 'acme/minimax-m3.1-flash' },
+      impl_b: { tool: 'opencode', model: 'acme/minimax-m3.1-pro' },
       impl_c: { tool: 'opencode', model: 'acme/argon-4' },
     };
     expect(selectFanOutSeats(near, neverProxy, 2, undefined)).toEqual({ kind: 'ok', seats: ['impl_a', 'impl_c'] });

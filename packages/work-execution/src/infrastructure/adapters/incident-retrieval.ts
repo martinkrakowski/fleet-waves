@@ -37,7 +37,7 @@ const QUERY_LIMITS = { maxDepth: 2, maxKeys: 8, maxArrayLength: 0, maxNodes: 8, 
 const OPTION_LIMITS = { maxDepth: 2, maxKeys: 8, maxArrayLength: 0, maxNodes: 8, maxStringLength: 4096 } as const;
 
 // eslint-disable-next-line no-control-regex -- the point is matching C0/C1 controls and zero-width format characters
-const CONTROL_OR_ZERO_WIDTH = /[\u0000-\u001F\u007F-\u009F\u200B-\u200D\uFEFF]/g;
+const CONTROL_OR_ZERO_WIDTH = /[\u0000-\u001F\u007F-\u009F\u00AD\u200B-\u200D\u2060\u202A-\u202E\u2066-\u2069\uFEFF]/g;
 const CLIENT_CONTENT_PATTERNS: readonly RegExp[] = [
   /\b(?:proxy-)?authorization[ \t]*:/i,
   /\b(?:set-)?cookie[ \t]*:/i,
@@ -125,7 +125,7 @@ function positiveInteger(value: unknown, ceiling: number): number | null {
 }
 
 /**
- * Replaces C0/C1 controls and zero-width format characters (U+200B..U+200D, U+FEFF). With a
+ * Replaces C0/C1 controls and zero-width and bidi format characters (U+00AD, U+200B..U+200D, U+2060, U+202A..U+202E, U+2066..U+2069, U+FEFF). With a
  * non-empty replacement the result is also whitespace-collapsed and trimmed; that exact string is
  * what `shapeItem` emits and what screening checks.
  */

@@ -445,6 +445,7 @@ export const CONDUCTOR_KEYS: readonly string[] = freezeKeys<ConductorPolicy>()([
   'premergeMode',
   'escalationSeat',
   'ciFixRounds',
+  'maxSeatParks',
   'reaper',
   'workOrders',
 ]);

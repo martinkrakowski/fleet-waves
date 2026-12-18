@@ -36,7 +36,7 @@ function makeInstallation(overrides: Partial<FleetInstallation> = {}): FleetInst
     schemaVersion: 2,
     forge: { mode: 'none' },
     seats: [
-      { id: 'impl-a', tool: 'opencode', model: 'acme/mercury-3', agent: 'lane', roles: ['implementer'], costClass: 'paid' },
+      { id: 'impl-a', tool: 'opencode', model: 'acme/minimax-m3.1-flash', agent: 'lane', roles: ['implementer'], costClass: 'paid' },
       { id: 'impl-b', tool: 'opencode', model: 'acme/argon-4', roles: ['implementer'], costClass: 'paid' },
       { id: 'impl-c', tool: 'opencode', model: 'acme/glm-5.3', variant: 'low', roles: ['implementer'], costClass: 'paid' },
       { id: 'rev-a', tool: 'opencode', model: 'acme/grok-4.7', roles: ['reviewer'], costClass: 'paid' },
@@ -127,14 +127,14 @@ describe('brief prepare seat-plan flags', () => {
     const { captured } = stubPrepare(rt);
     const { io, stdout } = capturingIo();
 
-    const exitCode = await runCli(briefArgs(['--model', 'acme/mercury-3']), io, rt);
+    const exitCode = await runCli(briefArgs(['--model', 'acme/minimax-m3.1-flash']), io, rt);
 
     expect(exitCode).toBe(0);
     expect(stdout).toHaveLength(1);
     const req = captured();
     expect(req).toBeDefined();
     expect('seatPlan' in (req ?? {})).toBe(false);
-    expect(req?.modelAssignment?.model).toBe('acme/mercury-3');
+    expect(req?.modelAssignment?.model).toBe('acme/minimax-m3.1-flash');
   });
 
   it('refuses both flags together (exit 2)', async () => {
@@ -219,7 +219,7 @@ describe('brief prepare seat-plan flags', () => {
 
     expect(exitCode).toBe(0);
     const req = captured();
-    expect(req?.modelAssignment?.model).toBe('acme/mercury-3');
+    expect(req?.modelAssignment?.model).toBe('acme/minimax-m3.1-flash');
     expect(req?.modelAssignment?.seatTool).toBe('opencode');
     expect(req?.modelAssignment?.agent).toBe('lane');
     const plan = req?.seatPlan as { 'first-pass'?: { id: string }[] } | undefined;
@@ -230,7 +230,7 @@ describe('brief prepare seat-plan flags', () => {
     const rt = createFleetCliRuntime({
       installation: makeInstallation({
         seats: [
-          { id: 'impl-a', tool: 'opencode', model: 'acme/mercury-3', agent: 'lane', roles: ['implementer'], costClass: 'paid', health: 'unhealthy' },
+          { id: 'impl-a', tool: 'opencode', model: 'acme/minimax-m3.1-flash', agent: 'lane', roles: ['implementer'], costClass: 'paid', health: 'unhealthy' },
           { id: 'impl-b', tool: 'opencode', model: 'acme/argon-4', roles: ['implementer'], costClass: 'paid' },
           { id: 'impl-c', tool: 'opencode', model: 'acme/glm-5.3', variant: 'low', roles: ['implementer'], costClass: 'paid' },
           { id: 'rev-a', tool: 'opencode', model: 'acme/grok-4.7', roles: ['reviewer'], costClass: 'paid' },
@@ -269,7 +269,7 @@ describe('attempt next-seat', () => {
         role: 'first-pass',
         seatIndex: 0,
         seatId: 'impl-a',
-        model: 'acme/mercury-3',
+        model: 'acme/minimax-m3.1-flash',
         tool: 'opencode',
         variant: null,
         agent: 'lane',
@@ -279,7 +279,7 @@ describe('attempt next-seat', () => {
         remotePort: null,
         host: null,
         agent: 'lane',
-        model: 'acme/mercury-3',
+        model: 'acme/minimax-m3.1-flash',
         variant: 'default',
       },
       stopReason: 'none',
@@ -311,7 +311,7 @@ describe('attempt next-seat', () => {
     const rt = createFleetCliRuntime({
       installation: makeInstallation({
         seats: [
-          { id: 'impl-a', tool: 'opencode', model: 'acme/mercury-3', agent: 'lane', roles: ['implementer'], costClass: 'paid' },
+          { id: 'impl-a', tool: 'opencode', model: 'acme/minimax-m3.1-flash', agent: 'lane', roles: ['implementer'], costClass: 'paid' },
           { id: 'impl-b', tool: 'opencode', model: 'acme/argon-4', roles: ['implementer'], costClass: 'paid', health: 'unhealthy' },
           { id: 'impl-c', tool: 'opencode', model: 'acme/glm-5.3', variant: 'low', roles: ['implementer'], costClass: 'paid' },
           { id: 'rev-a', tool: 'opencode', model: 'acme/grok-4.7', roles: ['reviewer'], costClass: 'paid' },
@@ -383,7 +383,7 @@ describe('attempt fix', () => {
         role: 'first-pass',
         seatIndex: 0,
         seatId: 'impl-a',
-        model: 'acme/mercury-3',
+        model: 'acme/minimax-m3.1-flash',
         tool: 'opencode',
         variant: null,
         agent: 'lane',
@@ -393,7 +393,7 @@ describe('attempt fix', () => {
         remotePort: null,
         host: null,
         agent: 'lane',
-        model: 'acme/mercury-3',
+        model: 'acme/minimax-m3.1-flash',
         variant: 'default',
       },
       stopReason: 'none',
@@ -406,7 +406,7 @@ describe('attempt fix', () => {
   function installationWithUnhealthyImplB(): FleetInstallation {
     return makeInstallation({
       seats: [
-        { id: 'impl-a', tool: 'opencode', model: 'acme/mercury-3', agent: 'lane', roles: ['implementer'], costClass: 'paid' },
+        { id: 'impl-a', tool: 'opencode', model: 'acme/minimax-m3.1-flash', agent: 'lane', roles: ['implementer'], costClass: 'paid' },
         { id: 'impl-b', tool: 'opencode', model: 'acme/argon-4', roles: ['implementer'], costClass: 'paid', health: 'unhealthy' },
         { id: 'impl-c', tool: 'opencode', model: 'acme/glm-5.3', variant: 'low', roles: ['implementer'], costClass: 'paid' },
         { id: 'rev-a', tool: 'opencode', model: 'acme/grok-4.7', roles: ['reviewer'], costClass: 'paid' },

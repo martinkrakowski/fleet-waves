@@ -77,6 +77,20 @@ describe('partitionReReview path spellings', () => {
   });
 });
 
+describe('partitionReReview fix-diff path spellings', () => {
+  it.each(['./src/other.ts', '/wt/src/other.ts', 'src/other.ts/'])('a fix-diff path spelled %s still protects its file', (fixPath) => {
+    const result = partitionReReview({
+      findings: [f('major', 'x', 'src/other.ts')],
+      prior: PRIOR,
+      fixFiles: [fixPath],
+      trackedPaths: TRACKED,
+      worktreePath: '/wt',
+    });
+    expect(result.blocking).toHaveLength(1);
+    expect(result.followUps).toHaveLength(0);
+  });
+});
+
 describe('partitionReReview tracked-file requirement', () => {
   it('an unreadable tracked list makes every finding block', () => {
     const result = partitionReReview({

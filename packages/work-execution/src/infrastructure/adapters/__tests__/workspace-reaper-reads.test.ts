@@ -319,6 +319,20 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
     expect(calls).toHaveLength(1);
   });
 
+  it('listWorktrees and inspectWorktreeForRemoval answer unknown for a timed-out read and for ssh exit 255', async () => {
+    const cases: Array<[Partial<CommandRunResult>, string]> = [
+      [{ exitCode: null, error: 'timeout', errorCode: 'timeout' }, 'git worktree list never answered'],
+      [{ exitCode: 255, stderr: 'ssh: connect to host lane-host: Connection refused' }, 'ssh transport unreachable'],
+    ];
+    for (const [canned, reason] of cases) {
+      const { executor, calls } = fakeExecutor({ [LIST_MARKER]: canned });
+      const adapter = new WorkspaceAdapter({ executorForRecordedHost: executorForRecordedHost(executor) });
+      expect(await adapter.listWorktrees(listRequest())).toEqual({ outcome: 'unknown', reason });
+      expect(await adapter.inspectWorktreeForRemoval(inspectRequest())).toEqual({ outcome: 'unknown', reason });
+      expect(calls).toHaveLength(2);
+    }
+  });
+
   it('listWorktrees answers unknown when git worktree list exits 0 with empty or malformed output', async () => {
     const { executor: emptyExecutor } = fakeExecutor({
       [LIST_MARKER]: { stdout: '' },
