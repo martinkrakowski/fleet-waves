@@ -80,6 +80,25 @@ export const REQUIRED_CONNECT_PHRASES: readonly string[] = [
   "Forbidden: scope required",
   "StdioServerTransport",
   "OS keychain",
+  // Where the bearer of this tree really lives: the API reads its server
+  // bearer from a plaintext file and holds it in memory as it is, and an
+  // interactive session keeps its token under its own value.
+  "This tree's own bearers are plaintext",
+  "holds it in memory as it is",
+  "kept in memory under its own value",
+  // The scope check is not blanket: the configured shared bearer is exempt
+  // from it, and a path with no scope mapping has its own refusal.
+  "The configured shared bearer is exempt",
+  "Forbidden: unmapped route",
+  // This tree serves no MCP endpoint; the URL example names a hosted one.
+  "registers no MCP route",
+  // A CI job authenticates an in-tree client through a file, not through the
+  // environment variable the example above exports.
+  "to a file it creates inside the job",
+  // The webhook verifier is a helper; no inbound route receives a delivery.
+  "registers no inbound webhook route",
+  // One replay cache for the receiver's lifetime, not one per delivery.
+  "Create the replay cache once",
 ];
 
 /**
@@ -239,6 +258,17 @@ describe("the connect-in-five-minutes runbook", () => {
     expect(runbook).toContain(
       "read, message, hook, verdict, operate, orchestrate, tail",
     );
+    // The bearer of this tree is not kept only as a hash: the API reads its
+    // server bearer from a plaintext file and holds it in memory as it is,
+    // and an interactive session keeps its token under its own value.
+    expect(runbook).toContain("This tree's own bearers are plaintext");
+    expect(runbook).toContain("holds it in memory as it is");
+    expect(runbook).toContain("kept in memory under its own value");
+    // The 403 above is not blanket: the configured shared bearer is exempt
+    // from the scope check, and a path with no scope mapping is refused with
+    // its own body.
+    expect(runbook).toContain("The configured shared bearer is exempt");
+    expect(runbook).toContain("Forbidden: unmapped route");
   });
 
   it("the Claude Code example is a URL and has no inline token", () => {
@@ -267,6 +297,11 @@ describe("the connect-in-five-minutes runbook", () => {
         "The HTTP transport is not in apps/mcp/src/server.ts.",
       );
     }
+    // The URL names a hosted deployment's MCP endpoint. This tree registers no
+    // MCP route, so the runbook says so and never presents the URL as an
+    // endpoint of this repository's API.
+    expect(runbook).toContain("registers no MCP route");
+    expect(runbook).toContain("serves no MCP endpoint");
   });
 
   it("the Cursor example is a URL and has no inline token", () => {
@@ -293,6 +328,10 @@ describe("the connect-in-five-minutes runbook", () => {
     expect(runbook).toContain("FLEET_API_TOKEN_FILE");
     expect(runbook).toContain("readApiTokenFromFile");
     expect(runbook).toContain("never committed");
+    // The exported variable authenticates no in-tree client, so the runbook
+    // names the file the bearer has to reach instead.
+    expect(runbook).toContain("to a file it creates inside the job");
+    expect(runbook).toContain("`FLEET_API_TOKEN_FILE`");
   });
 
   it("the webhook sample follows verifyWebhookSignature and has no secret-shaped literal", () => {
@@ -314,6 +353,14 @@ describe("the connect-in-five-minutes runbook", () => {
       expect(runbook).toContain(phrase);
     }
     expect(assessConnectRunbook(runbook)).toEqual({ outcome: "ok" });
+    // The verifier is a helper, not a route: this tree receives no inbound
+    // delivery, so the runbook never presents the helper as an endpoint.
+    expect(runbook).toContain("registers no inbound webhook route");
+    expect(runbook).toContain("is a helper, not a route");
+    // One cache for the receiver's lifetime: a cache built per delivery
+    // forgets the earlier delivery ids and reads a repeat as fresh.
+    expect(runbook).toContain("Create the replay cache once");
+    expect(runbook).toContain("builds an empty cache");
     // No shaped literal survives anywhere in the runbook.
     expect(runbook.match(/[A-Za-z0-9_-]{32,}/g)).toBeNull();
     expect(runbook.match(/Bearer [A-Za-z0-9_-]{8,}/g)).toBeNull();

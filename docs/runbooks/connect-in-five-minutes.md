@@ -5,9 +5,15 @@ a signed-in CLI, a Claude Code session, a Cursor session, a CI job and an
 inbound webhook. Each one names where the bearer comes from and where it
 never goes.
 
-Nothing in this runbook carries a credential. A token is shown once, at its
-creation, and is kept only as a hash. Every example below names a variable or
-a file, never a value.
+Nothing in this runbook carries a credential. Every example below names a
+variable or a file, never a value.
+
+Where the bearer is kept depends on which bearer it is. A hosted API token
+record keeps a digest of its secret and not the secret itself.
+
+This tree's own bearers are plaintext: the API reads its server bearer from
+the file named by `FLEET_API_TOKEN_FILE` and holds it in memory as it is. A
+token minted for an interactive session is kept in memory under its own value.
 
 ## CLI
 
@@ -25,14 +31,19 @@ fleet-v2 login, fleet-v2 logout and fleet-v2 whoami are not registered in this t
 
 ### Scopes
 
-Every `/v1` route and every MCP tool checks its scope on the server, so the
-client never decides authority. The frozen scopes are:
+Every `/v1` route checks its scope on the server, so the client never decides
+authority. The frozen scopes are:
 
 read, message, hook, verdict, operate, orchestrate, tail
 
 - A call that lacks the scope its route needs is HTTP 403 with the body
   `{ error: "Forbidden: scope required" }`. The body does not name the scope
   and never echoes the bearer.
+- That refusal belongs to a token minted for an interactive session.
+  The configured shared bearer is exempt: `scopeFailure` skips it, so a
+  request presenting that bearer reaches a route without holding that route's
+  scope. For every other token a `/v1` path with no scope mapping is refused
+  with `Forbidden: unmapped route`.
 - A call without a usable `Authorization` header is HTTP 401 from
   `authenticationFailure`, with one of these bodies:
   - `Unauthorized: missing Authorization header`
@@ -59,7 +70,10 @@ fields and no credential:
 The server builds one transport, `StdioServerTransport`, and nothing else.
 The HTTP transport is not in apps/mcp/src/server.ts.
 
-A hosted API answers over HTTP instead, so a hosted client takes a URL:
+The API in this tree registers no MCP route: its routes are `/v1`,
+`/sessions`, `/runner`, `/setup` and `/health`. The URL below therefore names
+a hosted deployment's MCP endpoint; this repository serves no MCP endpoint to
+connect to. A hosted client takes that URL:
 
 ```json
 {
@@ -77,7 +91,7 @@ the bearer when it connects.
 
 ## Cursor
 
-Cursor takes the same hosted URL. The operator pastes this into Cursor's MCP settings:
+Cursor takes the same hosted URL, the hosted deployment's MCP endpoint. The operator pastes this into Cursor's MCP settings:
 
 ```json
 {
@@ -105,14 +119,25 @@ env:
 The bearer stays in the CI environment and is never committed; a workflow file
 carries the variable, never the value.
 
-The API and the MCP client read a token from a file, named by
+The variable above is the shape a hosted deployment's workflow uses.
+No module in this tree reads FLEET_API_TOKEN.
+
+The API and the MCP client in this tree read a token from a file, named by
 `FLEET_API_TOKEN_FILE`, and never from an environment variable that holds the
 value. `readApiTokenFromFile` reads `FLEET_API_TOKEN_FILE` and does not read
-`FLEET_API_TOKEN`. No module in this tree reads FLEET_API_TOKEN.
+`FLEET_API_TOKEN`. A CI job that drives this tree's own API writes the
+bearer to a file it creates inside the job and points `FLEET_API_TOKEN_FILE`
+at that file: a regular file, not a symlink, with no group or other
+permission bits, whose first line is the token.
 
 ## Webhooks
 
-An inbound webhook is verified with
+`verifyWebhookSignature` is a helper, not a route. This tree
+registers no inbound webhook route, so a provider has no endpoint here to post
+a delivery to; the steps below are what a receiver does with the bytes it
+already holds.
+
+The helper verifies a delivery with
 `verifyWebhookSignature({ secret, body, signatureHeader })`:
 
 - `secret` — a `string` or `Uint8Array` of 16 to `MAX_SECRET_BYTES` (4096)
@@ -133,8 +158,11 @@ A verified body answers `{ ok: true }`. A refused one answers
 - `body-too-large`
 - `mismatch`
 
-A refused verification is never a success. Call `createReplayCache` only
-after `{ ok: true }`, so an unauthenticated sender cannot fill the cache. Its
+A refused verification is never a success. Create the replay cache once, when
+the receiver starts, and keep that one cache: `createReplayCache`
+builds an empty cache, so a cache built per delivery holds no earlier
+delivery id and a repeated delivery reads as `fresh`. Call `check` only after
+`{ ok: true }`, so an unauthenticated sender cannot fill the cache. Its
 `check(deliveryId, nowMs)` answers `fresh`, `replay` or `invalid`; a rejected
 delivery id or `nowMs` is `invalid`, never `fresh`. A `capacity` or `ttlMs`
 outside its accepted range throws `RangeError`, so a cache that never started
