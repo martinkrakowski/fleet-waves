@@ -1775,6 +1775,11 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         case 'dropped-fixable':
           // CB25: a drop for failed checks with the head's CI read failed is the CI failure: no rounds
           // left parks `ci-failed-no-rounds`, the clear reason.
+          // With the review rounds spent the CI failure is judged in `watching-ci`, where a quality-only
+          // failure may still take its bounded CI-fix round (CB41) and anything else parks as before.
+          if (facts.ci === 'failed' && record.round >= LANE_RUN_MAX_ROUND) {
+            return enter('watching-ci');
+          }
           return afterFailure(record.round, facts.ci === 'failed' ? 'ci' : 'merge-queue');
         case 'held':
           return park('owner-merge', null);

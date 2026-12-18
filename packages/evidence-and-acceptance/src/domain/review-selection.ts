@@ -609,19 +609,37 @@ export function tallyReviews(latest: readonly ReviewReceiptRecord[]): ReviewTall
  * the receipts and the dispositions are never altered.
  */
 export function effectiveReviewReceipts(
-  record: Pick<EvidenceAssessmentRecord, 'reviewReceipts' | 'supersededReviewReceipts'>,
+  record: Pick<EvidenceAssessmentRecord, 'reviewReceipts' | 'supersededReviewReceipts'> &
+    Partial<Pick<EvidenceAssessmentRecord, 'findingDispositions'>>,
 ): readonly ReviewReceiptRecord[] {
   const superseded = record.supersededReviewReceipts ?? [];
   if (superseded.length === 0) {
     return record.reviewReceipts;
   }
   const ids = new Set(superseded.map((entry) => entry.receiptId));
+  // A blocking finding resolved out-of-scope counts like a minor one (as in the acceptance gate), provided
+  // exactly one receipt holds its id, since a disposition resolves an id only then.
+  const outOfScope = new Set(
+    (record.findingDispositions ?? [])
+      .filter((disposition) => disposition.state === 'out-of-scope')
+      .map((disposition) => disposition.findingId),
+  );
+  const holdCounts = new Map<string, number>();
+  for (const held of record.reviewReceipts) {
+    for (const finding of held.findings) {
+      holdCounts.set(finding.findingId, (holdCounts.get(finding.findingId) ?? 0) + 1);
+    }
+  }
   const passed = (receipt: ReviewReceiptRecord): boolean =>
     receipt.readOnlyVerified === true &&
     (receipt.result === 'pass' ||
       (receipt.result === 'fail' &&
         receipt.findings.length > 0 &&
-        receipt.findings.every((finding) => isMinorOrNitSeverity(finding.severity))));
+        receipt.findings.every(
+          (finding) =>
+            isMinorOrNitSeverity(finding.severity) ||
+            (outOfScope.has(finding.findingId) && holdCounts.get(finding.findingId) === 1),
+        )));
   return record.reviewReceipts.filter((receipt, index) => {
     if (!ids.has(receipt.id)) {
       return true;
