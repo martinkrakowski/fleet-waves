@@ -185,7 +185,7 @@ describe('LaneRunParkNoticeAdapter', () => {
       expect(askOwnerQuestion).not.toHaveBeenCalled();
     });
 
-    it.each(['one-way-door', 'owner-merge', 'blocker-after-round-2', 'seat-plan-exhausted', 'fix-no-progress', 'ambiguous'] as const)(
+    it.each(['one-way-door', 'owner-merge', 'blocker-after-round-2', 'seat-plan-exhausted', 'escalation-seat-unavailable', 'fix-no-progress', 'ambiguous'] as const)(
       'asks the fixed question for %s with the keyed idempotency key',
       async (reason) => {
         const askOwnerQuestion = vi.fn(async (_request: unknown) => ({ outcome: 'asked', question: { questionId: 'q-1' } }));
@@ -243,6 +243,11 @@ describe('LaneRunParkNoticeAdapter', () => {
             title: 'Lane run parked: seat plan exhausted (seat-plan-exhausted)',
             body:
               'The conductor parked run run-42 of work order wo-7 in project proj-1 with reason seat-plan-exhausted. The seat plan has no remaining seat for the run. Choose resume or stop.',
+          },
+          'escalation-seat-unavailable': {
+            title: 'Lane run parked: escalation seat unavailable (escalation-seat-unavailable)',
+            body:
+              'The conductor parked run run-42 of work order wo-7 in project proj-1 with reason escalation-seat-unavailable. The escalation seat is free-barred, unconfigured or not in the seat plan. Fix the seat configuration, then resume: a resume returns the run to fixing. Or stop the run.',
           },
           'fix-no-progress': {
             title: 'Lane run parked: fix made no progress (fix-no-progress)',
