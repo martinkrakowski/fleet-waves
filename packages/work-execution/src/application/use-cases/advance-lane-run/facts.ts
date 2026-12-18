@@ -85,7 +85,9 @@ export async function manifestVerdictOf(
 /** CB42: the default no-progress cap for a running fix attempt, in minutes. */
 export const FIX_NO_PROGRESS_CAP_DEFAULT_MINUTES = 25;
 
-const NO_PROGRESS_HEAD_PATTERN = /^[0-9a-f]{40}$/;
+// A commit id is 40 lowercase hex (SHA-1) or 64 (SHA-256); the start head and the checked-out head must be
+// equal strings, so ids of different lengths never read as the same commit.
+const NO_PROGRESS_HEAD_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 /**
  * CB42: whether a running FIX attempt has run past the no-progress cap with no new
@@ -766,7 +768,7 @@ export function implementerSeatOf(
         wanted === '' || freeSeatBar.includes(wanted)
           ? -1
           : planResult.value.getSeats('fix').findIndex((seat) => seat.id === wanted);
-      return seatIndex >= 0 ? { ok: true, seatIndex } : { ok: false };
+      return seatIndex >= 0 ? { ok: true, seatIndex } : { ok: false, escalation: true };
     }
   }
   const selectionRound = fixSelectionRound(record, state, entries, attemptRecords);

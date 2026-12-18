@@ -126,6 +126,12 @@ describe('CB42: a resume with no seat left fails once with a clear reason', () =
       .toEqual({ ok: false, reason: 'fix-seats-exhausted' });
   });
 
+  it('resumes an escalation-seat-unavailable park back to fixing even though the run escalated', () => {
+    const parked = record(2, parkedFrom('escalation-seat-unavailable', 'fixing'));
+    expect(checkLaneRunResume({ record: parked, state: 'parked', stopMode: null, expectedRevision: 3, seatEscalated: true }))
+      .toEqual({ ok: true, to: 'fixing' });
+  });
+
   it('still resumes a seat-plan-exhausted park that has not escalated', () => {
     const parked = record(2, parkedFrom('seat-plan-exhausted', 'seat-failed'));
     expect(checkLaneRunResume({ record: parked, state: 'parked', stopMode: null, expectedRevision: 3 }))
