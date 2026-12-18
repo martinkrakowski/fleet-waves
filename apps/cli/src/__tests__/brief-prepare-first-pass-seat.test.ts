@@ -23,7 +23,7 @@ function makeInstallation(): FleetInstallation {
     schemaVersion: 2,
     forge: { mode: 'none' },
     seats: [
-      { id: 'impl-a', tool: 'opencode', model: 'acme/mercury-3', roles: ['implementer'], costClass: 'paid' },
+      { id: 'impl-a', tool: 'opencode', model: 'acme/minimax-m3.1-flash', roles: ['implementer'], costClass: 'paid' },
       { id: 'impl-b', tool: 'opencode', model: 'acme/argon-4', roles: ['implementer'], costClass: 'paid' },
       { id: 'rev-a', tool: 'opencode', model: 'acme/grok-4.7', roles: ['reviewer'], costClass: 'paid' },
     ],
