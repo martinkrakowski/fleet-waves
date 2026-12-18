@@ -11,7 +11,7 @@
 
 import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS, snapshotPlainData } from '@fleet/shared';
 
-import { WORK_ORDER_RISKS, type PlanRef, type WorkOrderRisk } from './execution-records.js';
+import { WORK_ORDER_RISKS, type PlanRef, type WorkOrderRecord, type WorkOrderRisk } from './execution-records.js';
 import { isCanonicalIso } from './lane-activity-records.js';
 import { isSharedAppendPath } from './lane-run-packages.js';
 import { validateWorktreeRelativePath } from './worktree-path.js';
@@ -748,4 +748,49 @@ export function computeHeldAgeMinutes(heldAtIso: string, nowMs: number): number 
   }
   const heldMs = Date.parse(heldAtIso);
   return Math.max(0, Math.floor((nowMs - heldMs) / 60_000));
+}
+
+/** Why a held record must stay held although its blocker ended: its lane has moved on since the hold. */
+export type HeldSupersession = 'none' | 'lane-merged-since-hold' | 'newer-lane-order' | 'unknown';
+
+/**
+ * Decides, from times only (ids are never parsed), whether the lane of a held request has moved on since
+ * `heldAtIso`: another order of the same project and lane merged after it (`updatedAtIso` later), or was registered
+ * after it (`createdAtIso` later, any state). Equal times are not later. Orders of other projects or lanes are
+ * ignored. Every doubt, an unreadable hold time or a same-lane order whose times are not canonical, answers
+ * `unknown`, unless another order already proves the lane moved on. Pure; reads plain fields only.
+ */
+export function classifyHeldSupersession(
+  held: { readonly workOrderId: string; readonly heldAtIso: unknown; readonly projectId: unknown; readonly laneId: unknown },
+  orders: readonly WorkOrderRecord[],
+): HeldSupersession {
+  if (!isCanonicalIso(held.heldAtIso) || typeof held.projectId !== 'string' || typeof held.laneId !== 'string') {
+    return 'unknown';
+  }
+  const heldAt = Date.parse(held.heldAtIso);
+  let doubt = false;
+  let merged = false;
+  for (const order of orders) {
+    if (order === null || typeof order !== 'object') {
+      doubt = true;
+      continue;
+    }
+    if (order.id === held.workOrderId || order.projectId !== held.projectId || order.laneId !== held.laneId) {
+      continue;
+    }
+    if (!isCanonicalIso(order.createdAtIso) || !isCanonicalIso(order.updatedAtIso)) {
+      doubt = true;
+      continue;
+    }
+    if (Date.parse(order.createdAtIso) > heldAt) {
+      return 'newer-lane-order';
+    }
+    if (order.state === 'merged' && Date.parse(order.updatedAtIso) > heldAt) {
+      merged = true;
+    }
+  }
+  if (merged) {
+    return 'lane-merged-since-hold';
+  }
+  return doubt ? 'unknown' : 'none';
 }

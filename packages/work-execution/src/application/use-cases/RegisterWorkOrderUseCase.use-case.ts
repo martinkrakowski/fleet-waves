@@ -42,6 +42,7 @@ import {
   MAX_OPEN_PRS_FOR_OVERLAP_CHECK,
   MAX_OWNED_PATHS,
   MAX_PREREQUISITE_WORK_ORDER_IDS,
+  classifyHeldSupersession,
   computeRegisterWorkOrderRequestDigest,
   containsAnySecretPattern,
   findFirstOverlappingOwnedPathCode,
@@ -53,6 +54,7 @@ import {
   screenRepoRelativePath,
 } from '../../domain/held-work-order.js';
 import type {
+  HeldSupersession,
   HeldWorkOrderRecord,
   HeldWorkOrderRequestSnapshot,
   OverlapBlockerKind,
@@ -177,7 +179,13 @@ export function createHeldReleaseRecorder(
 }
 
 export type ReleaseHeldWorkOrdersResult =
-  | { readonly outcome: 'completed'; readonly released: readonly string[]; readonly reheld: readonly string[] }
+  | {
+      readonly outcome: 'completed';
+      readonly released: readonly string[];
+      readonly reheld: readonly string[];
+      /** Records kept held because their lane merged or registered a newer order since the hold; present only when non-empty. */
+      readonly superseded?: readonly string[];
+    }
   | { readonly outcome: 'unreadable' };
 
 const DEFAULT_RELEASE_FORGE_INTERVAL_MS = 60_000;
@@ -520,6 +528,8 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
   private releaseInFlight = false;
   /** Set only while a release pass runs: the pass deadline that caps journal lock waits. */
   private releasePassDeadlineMs: number | null = null;
+  /** Per release pass: the project's orders as they stood when first read, so every record of a pass is judged against the same list and one pass reads each project once. */
+  private releaseOrderLists: Map<string, Promise<readonly WorkOrderRecord[]>> | null = null;
 
   constructor(private readonly deps?: RegisterWorkOrderDependencies) {}
 
@@ -956,11 +966,15 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       this.releasePassDeadlineMs = gate.passDeadline;
       const released: string[] = [];
       const reheld: string[] = [];
+      const superseded: string[] = [];
+      this.releaseOrderLists = new Map();
       for (const element of records) {
         try {
           const outcome = await this.releaseOneHeldRecord(element, nowIso, gate, heldRepo, clock);
           if (outcome === 'released' && isPlainRecordObject(element)) {
             released.push((element as unknown as HeldWorkOrderRecord).workOrderId);
+          } else if (outcome === 'superseded' && isPlainRecordObject(element)) {
+            superseded.push((element as unknown as HeldWorkOrderRecord).workOrderId);
           } else if (outcome === 'reheld' && isPlainRecordObject(element)) {
             reheld.push((element as unknown as HeldWorkOrderRecord).workOrderId);
           }
@@ -968,8 +982,9 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
           // This record stays held; the loop continues.
         }
       }
-      return { outcome: 'completed', released, reheld };
+      return { outcome: 'completed', released, reheld, ...(superseded.length > 0 ? { superseded } : {}) };
     } finally {
+      this.releaseOrderLists = null;
       this.releasePassDeadlineMs = null;
       this.releaseInFlight = false;
     }
@@ -1034,7 +1049,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     gate: { allowed: boolean; stamped: boolean; passDeadline: number },
     heldRepo: HeldWorkOrderRepositoryPort,
     clock: () => number,
-  ): Promise<'released' | 'reheld' | 'held'> {
+  ): Promise<'released' | 'reheld' | 'held' | 'superseded'> {
     if (!isPlainRecordObject(element)) {
       return 'held';
     }
@@ -1056,6 +1071,12 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     if (!(await this.heldBlockerReleased(record, snapshot.repository))) {
       return 'held';
     }
+    // The blocker ended, but the lane may have moved on since the hold (it merged, or has a newer order): then the
+    // record stays held and the typed outcome is reported. The store has no journalled clear that fits, so nothing is deleted.
+    const supersession = await this.heldSupersession(record, snapshot);
+    if (supersession !== 'none') {
+      return supersession === 'unknown' ? 'held' : 'superseded';
+    }
     const result = await this.registerWorkOrder(this.rebuildHeldRequest(record, nowIso));
     if (result.outcome === 'registered') {
       return (await this.heldRecordGone(heldRepo, record.workOrderId)) ? 'released' : 'held';
@@ -1068,6 +1089,32 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       return 'reheld';
     }
     return 'held';
+  }
+
+  /** Reads the project's orders once per release pass; any failure is `unknown`, which keeps the record held. */
+  private async heldSupersession(record: HeldWorkOrderRecord, snapshot: HeldWorkOrderRequestSnapshot): Promise<HeldSupersession> {
+    const repo = this.deps?.workOrderRepo;
+    if (repo === undefined || typeof repo.listWorkOrdersByProject !== 'function') {
+      return 'unknown';
+    }
+    try {
+      let pending = this.releaseOrderLists?.get(snapshot.projectId);
+      if (pending === undefined) {
+        pending = repo.listWorkOrdersByProject(snapshot.projectId).then((listed) => (Array.isArray(listed) ? [...listed] : listed));
+        this.releaseOrderLists?.set(snapshot.projectId, pending);
+      }
+      const orders = await pending;
+      if (!Array.isArray(orders)) {
+        return 'unknown';
+      }
+      return classifyHeldSupersession(
+        { workOrderId: record.workOrderId, heldAtIso: record.heldAtIso, projectId: snapshot.projectId, laneId: snapshot.laneId },
+        orders,
+      );
+    } catch {
+      this.releaseOrderLists?.delete(snapshot.projectId);
+      return 'unknown';
+    }
   }
 
   /** The work order is already registered: journal, then delete. `not-found` counts as already released. */

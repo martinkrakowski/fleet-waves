@@ -507,9 +507,9 @@ function prWorld() {
 describe('releaseHeldWorkOrders forge-backed records', () => {
   const pathFor = (id: string) => `packages/${id}/src`;
 
-  async function holdBehindPr(state: State, id: string, number: number, world: ReturnType<typeof prWorld>) {
+  async function holdBehindPr(state: State, id: string, number: number, world: ReturnType<typeof prWorld>, laneId?: string) {
     world.prs.set(number, { state: 'open', files: [`${pathFor(id)}/x.ts`] });
-    await holdB(state, { workOrderId: id, ownedPaths: [pathFor(id)] });
+    await holdB(state, { workOrderId: id, ownedPaths: [pathFor(id)], ...(laneId !== undefined ? { laneId } : {}) });
     expect(await heldRecord(state, id)).toMatchObject({ blockerKind: 'open-pr', blockerId: String(number) });
   }
 
@@ -531,7 +531,7 @@ describe('releaseHeldWorkOrders forge-backed records', () => {
 
     // A third record, seeded after pass one, is held back by the interval and then released.
     now = 1_000;
-    await holdBehindPr(state, 'wo-d', 44, world);
+    await holdBehindPr(state, 'wo-d', 44, world, 'lane-4'); // its own lane: a record is not released behind a newer order of its lane
     world.prs.get(44)!.state = 'merged';
     const callsAfterFirstPass = world.calls.total;
     expect(await state.useCase.releaseHeldWorkOrders(NOW)).toEqual({ outcome: 'completed', released: [], reheld: [] });
