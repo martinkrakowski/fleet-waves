@@ -721,6 +721,9 @@ describe('AdvanceLaneRunUseCase review acts (K5-4a)', () => {
     expect(fifth).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
     const sixth = await advance(harness);
     expect(sixth).toEqual({ outcome: 'parked', reason: 'review-seat-unavailable', qualifier: null });
+    // performPark journals the seat-park label of the review reason, the count source of the cap.
+    const labels = (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.reasonCode === 'park-labelled');
+    expect(labels.map((entry) => entry.detail)).toEqual(['seat-park-review']);
   });
 
   it('journals the fixed detail of a no-receipt result end to end', async () => {
