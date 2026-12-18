@@ -36,6 +36,8 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
     ...(policy.premergeMode === 'auto-attest' ? { premergeMode: 'auto-attest' } : {}),
     // CB41: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.ciFixRounds === 1 ? {} : { ciFixRounds: policy.ciFixRounds }),
+    // Hashed only when it differs from the default, so existing installations keep their revision.
+    ...(policy.maxSeatParks === 3 ? {} : { maxSeatParks: policy.maxSeatParks }),
     // C2: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.workOrders.approvedTtlMinutes === 120 ? {} : { workOrders: { approvedTtlMinutes: policy.workOrders.approvedTtlMinutes } }),
     reaper: {

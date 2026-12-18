@@ -458,6 +458,7 @@ export function buildLiveConductorDriver(
       ? {}
       : { ciFailureDetails: instrumentPort(conductor.ciFailureDetails, passRecorder, { '*': 'pr-ops' }) }),
     ciFixRounds: policy.ciFixRounds,
+    maxSeatParks: policy.maxSeatParks,
     forgeRead: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),
     // CT-2b: the same adapter answers whether a merged PR head contains the lane head.
     forgeAncestry: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),

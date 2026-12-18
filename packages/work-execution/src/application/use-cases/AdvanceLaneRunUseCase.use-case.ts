@@ -97,6 +97,7 @@ import {
   performPark,
   trackCiUnreadable,
   raiseParkNotice,
+  recordAutoParkLabel,
   refusedResult,
   saveOrRefuse,
   tryEscalatePark,
@@ -327,6 +328,8 @@ export interface AdvanceLaneRunDependencies {
   readonly ciFailureDetails?: CiFailureDetailsPort;
   /** CB41: the CI-fix round budget (`policy.conductor.ciFixRounds`); absent → 1, 0 turns the round off. */
   readonly ciFixRounds?: number;
+  /** `policy.conductor.maxSeatParks`: after this many seat-unavailable parks a run escalates (owner question, no automatic resume); absent → 3. */
+  readonly maxSeatParks?: number;
 }
 
 /** The request shape the pure readers take for granted; anything else is a usage error. */
@@ -427,6 +430,8 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
         if (!appended.ok) {
           return refusedResult(appended);
         }
+        // A crash before the park's label landed is repaired the same way (it never rewrites an existing label).
+        await recordAutoParkLabel(this.ctx, request, record.parked.reason);
         // A crash before the notice landed is repaired here too: re-raise the
         // saved park's notice under its key before returning `repaired`.
         await raiseParkNotice(this.ctx,

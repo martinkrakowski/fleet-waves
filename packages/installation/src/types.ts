@@ -461,6 +461,8 @@ export interface ConductorPolicy {
    * checks after its review rounds are spent; 0..2, default 1, independent of the review rounds.
    */
   readonly ciFixRounds?: number;
+  /** After this many seat-unavailable parks (review or second review) a run escalates instead of re-parking quietly; 1..20, default 3. */
+  readonly maxSeatParks?: number;
   readonly reaper?: ConductorReaperPolicy;
   /** C2: how the conductor treats approved work orders that never get a run. */
   readonly workOrders?: ConductorWorkOrdersPolicy;
@@ -555,6 +557,8 @@ export interface ResolvedConductorPolicy {
   readonly premergeMode: ConductorPremergeMode;
   /** CB41: the CI-fix round budget (0..2, default 1). */
   readonly ciFixRounds: number;
+  /** The seat-unavailable park cap (1..20, default 3). */
+  readonly maxSeatParks: number;
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;
 }

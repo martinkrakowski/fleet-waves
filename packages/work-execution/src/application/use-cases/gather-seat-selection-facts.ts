@@ -66,6 +66,7 @@ import {
 } from '../../domain/seat-selection.js';
 import {
   laneRunAttemptPlacement,
+  laneRunAttemptPlacedBeforeLastResume,
   laneRunNoProgressSeatIndexes,
   laneRunTimedOut,
 } from '../../domain/lane-run-step-facts.js';
@@ -333,27 +334,74 @@ export function laneSeatHistoryOf(
  * fact and the preview derive the same seat from the same records.
  */
 /**
- * CB42: the fix seat indexes that made no progress in `round`: a seat whose attempt in that round
- * collected no commit (`no-commit`) or was ended at the no-progress cap (`seat-no-progress`).
+ * CB53: stop reasons of a fix attempt cancelled before any work ran (a runner that could not take
+ * it). They spend the seat for the round, but only until a resume: the cause may have passed.
+ */
+const TRANSIENT_FIX_STOP_REASONS: readonly string[] = ['runner-unavailable', 'runner-refused'];
+
+/** CB53: what a fix round has spent: seats tried, seats that made no progress, and why. */
+export interface FixRoundSpent {
+  /** Every fix seat tried in the round (a transient failure before the latest resume is cleared). */
+  readonly triedSeatIndexes: number[];
+  /** The tried seats that no new attempt may re-pick: no progress, or a transient failure. */
+  readonly spentSeatIndexes: number[];
+  /** True when the round was spent by transient failures only (a resume may recover). */
+  readonly transientOnly: boolean;
+}
+
+/**
+ * CB42/CB53: the fix seats of `round` that are spent. A seat is spent when its attempt in that round
+ * collected no commit (`no-commit`), was ended at the no-progress cap (`seat-no-progress`), or was
+ * cancelled `runner-unavailable` / `runner-refused`. A transient failure placed before the run's
+ * latest resume no longer counts. Each seat is tried at most once per round.
  * Empty for any role but `fix`: a first-pass seat is never skipped for this reason.
  */
+export function fixRoundSpentOf(
+  attemptRecords: readonly (AttemptRecord | null)[],
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  round: number,
+): FixRoundSpent {
+  const noProgress = laneRunNoProgressSeatIndexes(entries, runId, round);
+  const spent = new Set<number>(noProgress);
+  const tried = new Set<number>(noProgress);
+  let hard = noProgress.length > 0;
+  let transient = 0;
+  for (const attempt of attemptRecords) {
+    if (attempt === null || attempt.seatSelection?.role !== 'fix') {
+      continue;
+    }
+    const placement = laneRunAttemptPlacement(entries, runId, attempt.id);
+    if (placement === null || placement.round !== round) {
+      continue;
+    }
+    const reason = stopReasonOf(attempt);
+    if (TRANSIENT_FIX_STOP_REASONS.includes(reason)) {
+      if (laneRunAttemptPlacedBeforeLastResume(entries, runId, attempt.id)) {
+        continue;
+      }
+      transient += 1;
+      spent.add(placement.seatIndex);
+      tried.add(placement.seatIndex);
+    } else {
+      tried.add(placement.seatIndex);
+      if (reason === 'no-commit') {
+        hard = true;
+        spent.add(placement.seatIndex);
+      }
+    }
+  }
+  const sorted = (set: Set<number>): number[] => [...set].sort((left, right) => left - right);
+  return { triedSeatIndexes: sorted(tried), spentSeatIndexes: sorted(spent), transientOnly: transient > 0 && !hard };
+}
+
 export function noOpFixSeatIndexesOf(
   attemptRecords: readonly (AttemptRecord | null)[],
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
   round: number,
 ): number[] {
-  const found = new Set<number>(laneRunNoProgressSeatIndexes(entries, runId, round));
-  for (const attempt of attemptRecords) {
-    if (attempt === null || attempt.seatSelection?.role !== 'fix' || stopReasonOf(attempt) !== 'no-commit') {
-      continue;
-    }
-    const placement = laneRunAttemptPlacement(entries, runId, attempt.id);
-    if (placement !== null && placement.round === round) {
-      found.add(placement.seatIndex);
-    }
-  }
-  return [...found].sort((left, right) => left - right);
+  return fixRoundSpentOf(attemptRecords, entries, runId, round).spentSeatIndexes;
 }
 
 export function selectImplementerSeatFromLane(input: {

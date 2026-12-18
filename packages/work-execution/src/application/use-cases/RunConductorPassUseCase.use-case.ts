@@ -19,6 +19,7 @@
 import { isConductorHalted, isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import { laneRunJournalPendingIntent, laneRunJournalState } from '../../domain/lane-run-journal.js';
 import { parkAutoEscalationDue } from '../../domain/park-auto-escalation.js';
+import { seatParkStateOf } from '../../domain/park-label.js';
 import { parkedAtIsoOf } from '../../domain/stall-attention.js';
 import {
   PHANTOM_GRACE_MINUTES_DEFAULT,
@@ -705,6 +706,15 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       }
       try {
         const entries = journals.get(record.runId) ?? [];
+        // A seat-unavailable park at its cap, or one the journal cannot count (a failed label write or read), is
+        // retried by an operator only, whatever label an operator put on it: the pass resumes nothing and says so.
+        if (
+          (record.parked?.reason === 'review-seat-unavailable' || record.parked?.reason === 'second-review-unavailable') &&
+          seatParkStateOf(entries, record.runId) !== 'counted'
+        ) {
+          attention.push({ runId: record.runId, kind: 'seat-park-capped' });
+          continue;
+        }
         // The bound is per RUN, by design (owner: one automatic retry per run): any
         // `web` resume intent in the run journal, for any park ordinal, spends it.
         const spent = entries.some((entry) => {
