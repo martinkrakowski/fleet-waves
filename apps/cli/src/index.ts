@@ -64,6 +64,7 @@ import { planCommand, planHelpOnly, type PlanCliOptions } from './plan.js';
 import { stateCommand, stateDoctorLine, type StateCliOptions } from './state.js';
 import { conductorCommand, installationTrustState, type ConductorCliOptions } from './conductor.js';
 import { hostdCommand, hostdHelpRequested, HOSTD_HELP } from './hostd.js';
+import { configCheckCommand, configCheckHelpRequested, CONFIG_CHECK_HELP } from './config-check.js';
 import { runnersCommand, runnersHelpRequested, RUNNERS_HELP, type RunnersCliOptions } from './runners.js';
 import { sentinelCommand, sentinelHelpRequested, SENTINEL_HELP, type SentinelCliOptions } from './sentinel.js';
 import { daemonCommand, daemonHelpRequested, DAEMON_HELP, type DaemonCliOptions } from './daemon.js';
@@ -1141,6 +1142,7 @@ Commands:
   sentinel invariants [--json] [--doctor]
   runners list [--json]
   hostd render-config --host <name>
+  config check <file>
   telemetry export|status
   orchestrator attach|status|pending
   killall [--lift]
@@ -1331,6 +1333,16 @@ export async function runCli(
         io,
         doctorOptions?.loadResult !== undefined ? { loadResult: doctorOptions.loadResult } : {},
       );
+    }
+    // The config group validates one candidate installation file through the
+    // loader; it composes no runtime, takes no conductor lock and writes
+    // nothing. Help is answered before anything is loaded.
+    if (group === 'config') {
+      if (configCheckHelpRequested(restArgv.slice(1))) {
+        io.stdout(`${CONFIG_CHECK_HELP}\n`);
+        return 0;
+      }
+      return await configCheckCommand(restArgv.slice(1), io, {});
     }
     // The sentinel group never composes the runtime or takes the conductor driver lock; the invariant pass is read-only, and only the opt-in --doctor step records a finding and an attention item.
     if (group === 'sentinel') {
