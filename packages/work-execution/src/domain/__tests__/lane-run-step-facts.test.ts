@@ -944,8 +944,11 @@ describe('laneRunRecordedSeatAdvance', () => {
       laneRunResultEntry(nextEntryId(), RUN_ID, nextDispatchKey, 'completed', 'dispatch-started', NOW, null),
     ];
     expect(laneRunRecordedSeatAdvance(dispatched, RUN_ID, 0)).toEqual({ kind: 'none' });
+    // The stop arm alone (no completed dispatch before it) must clear the advance too.
+    const advance = laneRunResultEntry(nextEntryId(), RUN_ID, dispatchKey, 'refused', 'runner-refused', NOW, 'next-seat-rate-limited-1');
+    expect(laneRunRecordedSeatAdvance([advance], RUN_ID, 0)).toEqual({ kind: 'seat', seatIndex: 1, outcome: 'rate-limited' });
     const stopped = [
-      ...dispatched,
+      advance,
       laneRunResultEntry(nextEntryId(), RUN_ID, nextStopKey, 'completed', 'stop-timeout', NOW, 'seat-no-progress'),
     ];
     expect(laneRunRecordedSeatAdvance(stopped, RUN_ID, 0)).toEqual({ kind: 'none' });

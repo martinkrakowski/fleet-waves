@@ -3,7 +3,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -321,6 +321,26 @@ describe('DetachedGateJobs.sweepFinished against a real shell', () => {
     expect(await sweep({ dryRun: true, knownRunIds: [RUN_OWN] })).toMatchObject({ ok: true, removed: 2, removedNoExit: 1 });
     expect(existsSync(dead)).toBe(true);
     expect(existsSync(finished)).toBe(true);
+  });
+
+  it('a failed temp-file creation or stdin copy reports ok:false instead of an all-zero refusal count', async () => {
+    const local = new LocalExecutor();
+    const failing = (prefix: string): CommandExecutorPort => ({
+      run: (argv, options) => local.run(argv[0] === 'sh' && argv[1] === '-c' ? ['sh', '-c', prefix + argv[2], ...argv.slice(3)] : argv, options),
+    });
+    job(root, `${HASH_A}-c1`);
+    for (const prefix of ['mktemp() { return 1; }\n', 'cat() { return 1; }\n']) {
+      const jobs = new DetachedGateJobs(failing(prefix), { root });
+      expect(
+        await jobs.sweepFinished({ retentionSeconds: 3 * DAY, maxRemovals: 10, dryRun: false, liveKeyHashes: [], knownRunIds: [RUN_OWN] }),
+      ).toEqual({ ok: false });
+    }
+    expect(existsSync(join(root, `${HASH_A}-c1`))).toBe(true);
+  });
+
+  it('the sweep script removes its temp file on a PIPE signal as well as INT, TERM and HUP', () => {
+    const source = readFileSync(new URL('../DetachedGateJobs.helper.ts', import.meta.url), 'utf8');
+    expect(source).toContain(`trap 'rm -f -- "$rf"; exit 1' INT TERM HUP PIPE`);
   });
 
   it('rejects knownRunIds over the cap or with invalid characters without running anything', async () => {
