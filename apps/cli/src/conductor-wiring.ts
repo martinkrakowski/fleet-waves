@@ -436,6 +436,8 @@ export function buildLiveConductorDriver(
     collectAttemptArtifacts: instrumentPort(execution.collectAttemptArtifacts, passRecorder, { '*': 'collect' }),
     commitEditOnlyAttempt: execution.commitEditOnlyAttempt,
     evaluateAttemptGate: instrumentPort(conductorGateOf(runtime), passRecorder, { '*': 'gate-poll' }),
+    // GATEPHASE: two-phase conducted gate, off unless the operator host sets `FLEET_GATE_PHASES=1`.
+    gatePhases: process.env['FLEET_GATE_PHASES'] === '1',
     runnerForAttempt: execution.runnerForAttempt,
     reviewRequest: conductor.reviewRequest,
     reviewAssessment: conductor.reviewAssessment,

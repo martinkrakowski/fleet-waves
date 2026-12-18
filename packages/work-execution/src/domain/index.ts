@@ -44,6 +44,7 @@ export * from "./fence-token.js";
 export * from "./forge-credential.js";
 export * from "./gate-flake-quarantine.js";
 export * from "./gate-host-census.js";
+export * from "./gate-phases.js";
 export * from "./gate-receipt-key.js";
 export * from "./held-work-order.js";
 export * from "./host-lifecycle.js";
