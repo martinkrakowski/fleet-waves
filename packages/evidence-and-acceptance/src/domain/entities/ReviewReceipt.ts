@@ -34,6 +34,19 @@ import type { EvidenceResultValue } from '../value-objects/EvidenceResult.vo.js'
 import { EVIDENCE_RESULTS } from '../value-objects/EvidenceResult.vo.js';
 import { FINDING_STATES } from '../value-objects/FindingState.vo.js';
 
+/** Every field a stored or submitted review receipt may carry; nothing else is persisted. */
+export const REVIEW_RECEIPT_FIELDS: ReadonlySet<string> = new Set([
+  'id', 'assessmentId', 'projectId', 'attemptId', 'candidateHeadSha', 'reviewerModel', 'implementerModel',
+  'readOnlyVerified', 'result', 'findings', 'evidenceRef', 'policyRevision', 'completedAtIso', 'kind',
+  'requestId', 'subject', 'unknownReason', 'unreadableLength', 'unreadableSha256', 'transport', 'fallbackFrom',
+  'fallbackCode',
+]);
+
+/** A copy of a stored receipt without any key outside the allowlist (read-time cleaning of old or planted keys). */
+export function dropUnknownReceiptKeys<T extends object>(receipt: T): T {
+  return Object.fromEntries(Object.entries(receipt).filter(([key]) => REVIEW_RECEIPT_FIELDS.has(key))) as T;
+}
+
 export interface ReviewReceiptProps {
   readonly id: string;
   readonly assessmentId: string;
@@ -334,11 +347,16 @@ export class ReviewReceipt {
           error: new Error('ReviewReceipt has an invalid unknownReason'),
         };
       }
-      // CB35: no free text of a model may be stored. A caller-supplied excerpt (or any legacy
-      // free-text diagnostic key) is refused; only a length and a digest are accepted.
-      for (const forbidden of ['unreadableExcerpt', 'terminalError', 'excerpt']) {
-        if (Object.prototype.hasOwnProperty.call(props, forbidden)) {
-          return { success: false, error: new Error(`ReviewReceipt does not accept ${forbidden}`) };
+      // CB35: an explicit allowlist of receipt fields. Any other key, free text above all, is refused
+      // rather than stored, so a caller cannot persist data under a name the record does not declare.
+      for (const key of Object.keys(props)) {
+        if (!REVIEW_RECEIPT_FIELDS.has(key)) {
+          return {
+            success: false,
+            error: new Error(
+              `ReviewReceipt does not accept the field '${/^[A-Za-z0-9_]{1,40}$/.test(key) ? key : 'unnamed'}'`,
+            ),
+          };
         }
       }
       const unreadableLength: unknown = props.unreadableLength;

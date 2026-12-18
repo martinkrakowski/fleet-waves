@@ -608,14 +608,35 @@ describe('RecordReviewReceiptUseCase finding anchors', () => {
   });
 });
 
-describe('RecordReviewReceiptUseCase free-text diagnostics (CB35)', () => {
-  it.each([['unreadableExcerpt'], ['terminalError']])('rejects a caller-supplied %s, as the API and CLI path would send it', async (key) => {
+describe('RecordReviewReceiptUseCase unlisted receipt fields (CB35)', () => {
+  it.each([['unreadableExcerpt'], ['terminalError'], ['unreadableText'], ['notes']])(
+    'refuses a caller-supplied %s with a named reason and leaves the repository unchanged',
+    async (key) => {
+      const repo = new InMemoryAssessmentRepo([sampleRecord()]);
+      const before = JSON.stringify(await repo.findAssessmentById('asm-1'));
+      const useCase = new RecordReviewReceiptUseCase({ repo });
+      const receipt = { ...sampleReceipt(), [key]: 'Bearer abc BRIEF ECHO' } as unknown as ReviewReceiptRecord;
+
+      const result = await useCase.recordReviewReceipt({ assessmentId: 'asm-1', receipt });
+
+      expect(result.outcome).toBe('rejected');
+      if (result.outcome === 'rejected') {
+        expect(result.reason).toBe(`ReviewReceipt does not accept the field '${key}'`);
+      }
+      expect(JSON.stringify(await repo.findAssessmentById('asm-1'))).toBe(before);
+    },
+  );
+
+  it('still records a receipt with every declared field, digest metadata included', async () => {
     const repo = new InMemoryAssessmentRepo([sampleRecord()]);
     const useCase = new RecordReviewReceiptUseCase({ repo });
-    const receipt = { ...sampleReceipt(), [key]: 'Bearer abc BRIEF ECHO' } as unknown as ReviewReceiptRecord;
-
+    const receipt = sampleReceipt({
+      result: 'unknown',
+      unknownReason: 'unparseable-verdict-no-json',
+      unreadableLength: 10,
+      unreadableSha256: 'b'.repeat(64),
+    });
     const result = await useCase.recordReviewReceipt({ assessmentId: 'asm-1', receipt });
-
-    expect(result.outcome).toBe('rejected');
+    expect(result.outcome).toBe('recorded');
   });
 });

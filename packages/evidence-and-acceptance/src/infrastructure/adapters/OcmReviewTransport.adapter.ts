@@ -1263,16 +1263,6 @@ function boundedFallbackFindings(parsed: ParsedFindingLines): ReviewFindingRecor
 }
 
 /**
- * The one shared structured parser (RV5, F153): the outcome comes only from a
- * single schema-valid trailing ```json block outside every echoed untrusted
- * / diff block. Blank replies are `empty`; free text, several json blocks,
- * schema violations, oversized replies and malformed json all refuse to
- * `unparseable-verdict` — free text never parses to `pass` or `fail`, it only
- * contributes bounded diagnostic findings onto the `unknown` result. The
- * second parameter (`_ignoredVerdictText`) has no effect on the parse; it is
- * kept only so existing callers compile.
- */
-/**
  * CB35: metadata only of an answer that could not be read: its length and a sha256 of its text,
  * set only for an `unparseable-verdict-*` result. No text of the answer is ever kept, so nothing
  * a model or a brief echo said can reach a stored record. The reason code itself is the parser's
@@ -1289,6 +1279,16 @@ export function unreadableMetadata(
   return { unreadableLength: text.length, unreadableSha256: createHash('sha256').update(text, 'utf8').digest('hex') };
 }
 
+/**
+ * The one shared structured parser (RV5, F153): the outcome comes only from a
+ * single schema-valid trailing ```json block outside every echoed untrusted
+ * / diff block. Blank replies are `empty`; free text, several json blocks,
+ * schema violations, oversized replies and malformed json all refuse to
+ * `unparseable-verdict` — free text never parses to `pass` or `fail`, it only
+ * contributes bounded diagnostic findings onto the `unknown` result. The
+ * second parameter (`_ignoredVerdictText`) has no effect on the parse; it is
+ * kept only so existing callers compile.
+ */
 function parseStructuredReviewReply(text: string, _ignoredVerdictText?: string): ParsedReviewReply {
   // CB7: every non-empty refusal carries a per-label cause token
   // (`unparseable-verdict-<label>`); the label is computed by the pure
@@ -1325,7 +1325,7 @@ function parseStructuredReviewReply(text: string, _ignoredVerdictText?: string):
       result: 'unknown',
       findings: boundedFallbackFindings(parseFindingLines(scanned.stripped)),
       unknownReason: `unparseable-verdict-${classifyUnreadableReviewAnswer(text)}` as ReviewUnknownReason,
-      };
+    };
   }
   if (fence.kind === 'invalid') {
     return unparseable(classifyUnreadableReviewAnswer(text));

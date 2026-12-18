@@ -472,12 +472,6 @@ export interface AttemptSeatOverrideRecord {
   readonly expiresAtIso: string;
 }
 
-/**
- * Usage measurement for one attempt's opencode session (S3). `costUsd` is
- * what opencode recorded: a free seat records 0 and an unreadable value is
- * `null`, never 0. When `source` is `'unavailable'`, every measurement field
- * is `null` and `reason` names why.
- */
 /** CB34: the closed set of session-ending error classes. */
 export const TERMINAL_ERROR_CLASSES = [
   'provider-auth', 'rate-limit', 'context-length', 'output-length', 'content-filter', 'network', 'aborted', 'unknown',
@@ -515,6 +509,12 @@ export function classifyFinishReason(finish: unknown): SessionFinishReason | nul
   return 'other';
 }
 
+/**
+ * Usage measurement for one attempt's opencode session (S3). `costUsd` is
+ * what opencode recorded: a free seat records 0 and an unreadable value is
+ * `null`, never 0. When `source` is `'unavailable'`, every measurement field
+ * is `null` and `reason` names why.
+ */
 export interface AttemptUsageRecord {
   readonly source: 'opencode-db' | 'opencode-api' | 'unavailable';
   readonly readAtIso: string;
