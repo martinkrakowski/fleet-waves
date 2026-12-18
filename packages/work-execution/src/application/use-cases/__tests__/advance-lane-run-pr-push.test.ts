@@ -1890,7 +1890,7 @@ describe('CB49: one operator-gated retry of a push', () => {
     await advance(harness);
     await advance(harness);
     expect(harness.forgeRequests).toHaveLength(1);
-    const retry2 = stepKey({ round: 0, step: 'push', seatIndex: 0, attemptOrdinal: null, head12: HEAD12, retry: 2 });
+    const retry2 = `${pushKey()}/retry2`;
     expect(await pushIntentCount(harness, retry2)).toBe(0);
   });
 });
