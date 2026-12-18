@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import type { AttemptRecord, AttemptRunnerRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
+import { ResumeLaneRunUseCase } from '../ResumeLaneRunUseCase.use-case.js';
 import { LANE_RUN_JOURNAL_REASON_CODE_PATTERN } from '../../../domain/lane-run-journal.js';
 import { dispatchRefusalDetail, fixSeatForDispatch } from '../advance-lane-run/prepare-dispatch.js';
 import { performFixPrepare } from '../advance-lane-run/review-fix.js';
@@ -4153,8 +4154,8 @@ describe('AdvanceLaneRunUseCase fix-round prepare: seat escalation round (R7b)',
   const ESCALATED_ATTEMPTS = ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'];
 
   /** A run parked at round 2 and escalated into fixing: the review failure, then the escalation-seat conduct. */
-  async function escalatedHarness(markerMode: 'escalation-seat' | null): Promise<Harness> {
-    const harness = await makeHarness(runRecord({ round: 2, attemptIds: ESCALATED_ATTEMPTS }), [collectedAttempt()]);
+  async function escalatedHarness(markerMode: 'escalation-seat' | null, options: Parameters<typeof makeHarness>[2] = {}): Promise<Harness> {
+    const harness = await makeHarness(runRecord({ round: 2, attemptIds: ESCALATED_ATTEMPTS }), [collectedAttempt()], options);
     await seedReviewFailure(harness, [blockerFinding()]);
     if (markerMode !== null) {
       const appended = await harness.runJournal.append(
@@ -4220,6 +4221,43 @@ describe('AdvanceLaneRunUseCase fix-round prepare: seat escalation round (R7b)',
       expect(harness.fixRequests).toHaveLength(0);
       expect(harness.briefRequests).toHaveLength(0);
     }
+  });
+
+  it('an escalation-seat-unavailable park raises exactly one owner question and one notice', async () => {
+    const harness = await escalatedHarness('escalation-seat', { wireParkNotice: true });
+    const notice = harness.deps.parkNotice as NonNullable<typeof harness.deps.parkNotice>;
+    const calls = { attention: 0, question: 0 };
+    const attention = notice.recordParkAttention.bind(notice);
+    const question = notice.askParkQuestion.bind(notice);
+    Object.assign(notice, {
+      recordParkAttention: async (request: LaneRunParkRequest) => { calls.attention += 1; return attention(request); },
+      askParkQuestion: async (request: LaneRunParkRequest) => { calls.question += 1; return question(request); },
+    });
+
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'escalation-seat-unavailable', qualifier: null });
+    expect(calls).toEqual({ attention: 1, question: 1 });
+    expect(harness.parkNoticeRequests.every((request) => request.reason === 'escalation-seat-unavailable')).toBe(true);
+  });
+
+  it('park, then resume, then prepare on the restored escalation seat', async () => {
+    const harness = await escalatedHarness('escalation-seat');
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'escalation-seat-unavailable', qualifier: null });
+    expect(harness.fixRequests).toHaveLength(0);
+
+    const resume = new ResumeLaneRunUseCase({ runRepo: harness.runRepo, runJournal: harness.runJournal, newUlid: harness.deps.newUlid });
+    const requested = await resume.requestResume({ runId: RUN_ID, via: 'cli', entryId: '01JB0000000000000000000777', nowIso: LATER });
+    expect(requested).toMatchObject({ outcome: 'resume-recorded', to: 'fixing' });
+    expect(
+      await resume.applyPendingResume({ runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, nowIso: LATER }),
+    ).toMatchObject({ outcome: 'resumed', to: 'fixing' });
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+
+    // The operator has fixed the seat configuration; the next tick prepares on it.
+    Object.assign(harness.deps, { escalationSeat: 'fx-2' });
+    const prepared = await advance(harness);
+    expect(prepared).toMatchObject({ outcome: 'acted', step: 'prepare', reasonCode: 'prepared' });
+    expect(harness.fixRequests).toHaveLength(1);
+    expect(harness.fixRequests[0]!.escalationSeatId).toBe('fx-2');
   });
 });
 
