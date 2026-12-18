@@ -200,6 +200,48 @@ describe('OptimizerPlanFileAdapter', () => {
       reason: 'plan-not-written',
     });
     expect(await fs.readFile(latestPath, 'utf8')).toBe('previous plan');
+    expect((await fs.readdir(optimizerDir)).sort()).toEqual([LATEST_FILE_NAME]);
+  });
+
+  it('rolls the versioned plan back when the write fails', async () => {
+    const optimizerDir = path.join(tempDir, 'optimizer');
+    await fs.mkdir(optimizerDir);
+    const planPath = path.join(optimizerDir, PLAN_FILE_NAME);
+    const previousPlan: OptimizerPlan = { ...PLAN, generatedAt: '2026-10-26T09:00:00.000Z' };
+    await fs.writeFile(planPath, JSON.stringify(previousPlan), 'utf8');
+    const latestPath = path.join(optimizerDir, LATEST_FILE_NAME);
+    await fs.writeFile(latestPath, 'previous plan', 'utf8');
+
+    const realRename = fs.rename.bind(fs);
+    vi.spyOn(fs, 'rename').mockImplementation(async (oldPath, newPath) => {
+      if (newPath === latestPath) {
+        throw new Error('rename refused');
+      }
+      return realRename(oldPath, newPath);
+    });
+
+    const adapter = new OptimizerPlanFileAdapter({ stateDir: tempDir });
+    expect(await adapter.writePlan(PLAN, NOW)).toEqual({
+      ok: false,
+      reason: 'plan-not-written',
+    });
+
+    expect(await fs.readFile(latestPath, 'utf8')).toBe('previous plan');
     expect((await fs.readdir(optimizerDir)).sort()).toEqual([PLAN_FILE_NAME, LATEST_FILE_NAME].sort());
+    expect(JSON.parse(await fs.readFile(planPath, 'utf8'))).toEqual(previousPlan);
+  });
+
+  it('replaces a plan stored under the same timestamp', async () => {
+    const optimizerDir = path.join(tempDir, 'optimizer');
+    await fs.mkdir(optimizerDir);
+    const planPath = path.join(optimizerDir, PLAN_FILE_NAME);
+    const previousPlan: OptimizerPlan = { ...PLAN, generatedAt: '2026-10-26T09:00:00.000Z' };
+    await fs.writeFile(planPath, JSON.stringify(previousPlan), 'utf8');
+
+    const adapter = new OptimizerPlanFileAdapter({ stateDir: tempDir });
+    expect(await adapter.writePlan(PLAN, NOW)).toEqual({ ok: true });
+
+    expect((await fs.readdir(optimizerDir)).sort()).toEqual([PLAN_FILE_NAME, LATEST_FILE_NAME].sort());
+    expect(JSON.parse(await fs.readFile(planPath, 'utf8'))).toEqual(PLAN);
   });
 });

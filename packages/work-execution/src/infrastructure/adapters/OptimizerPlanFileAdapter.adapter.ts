@@ -30,6 +30,12 @@ export interface OptimizerPlanFileAdapterOptions {
  * The versioned JSON plan and the latest Markdown rendering are staged in
  * temporary files and installed with atomic renames. The adapter reads no
  * state and writes no plan store other than these two files.
+ *
+ * The two files are one write: when the rendering cannot be installed, the
+ * versioned plan this write installed is rolled back, so the store is never
+ * left holding a plan without its rendering. A plan already stored under the
+ * same name is kept aside while the new one is installed and put back when the
+ * write fails.
  */
 export class OptimizerPlanFileAdapter implements OptimizerPlanPort {
   readonly #stateDir: string;
@@ -61,6 +67,8 @@ export class OptimizerPlanFileAdapter implements OptimizerPlanPort {
     const versionedPlan = join(optimizerDirectory, `plan-${timestamp}.json`);
     const latestPlan = join(optimizerDirectory, PLAN_LATEST_FILE);
     const temporaryPaths = new Set<string>();
+    let keptAsidePlan: string | undefined;
+    let installedPlan = false;
 
     try {
       await fs.mkdir(optimizerDirectory, { recursive: true });
@@ -81,13 +89,27 @@ export class OptimizerPlanFileAdapter implements OptimizerPlanPort {
         mode: 0o600,
       });
 
+      keptAsidePlan = await keepPlanAside(versionedPlan, optimizerDirectory);
+      if (keptAsidePlan !== undefined) {
+        temporaryPaths.add(keptAsidePlan);
+      }
+
       await fs.rename(planTemporaryPath, versionedPlan);
       temporaryPaths.delete(planTemporaryPath);
+      installedPlan = true;
+
       await fs.rename(markdownTemporaryPath, latestPlan);
       temporaryPaths.delete(markdownTemporaryPath);
 
+      if (keptAsidePlan !== undefined) {
+        // The new plan is installed; the plan it replaced is no longer stored.
+        await fs.rm(keptAsidePlan, { force: true }).catch(() => {});
+        keptAsidePlan = undefined;
+      }
+
       return { ok: true };
     } catch {
+      await restorePlan(versionedPlan, keptAsidePlan, installedPlan);
       await Promise.all(
         [...temporaryPaths].map(async (temporaryPath) => {
           await fs.rm(temporaryPath, { force: true }).catch(() => {});
@@ -96,6 +118,60 @@ export class OptimizerPlanFileAdapter implements OptimizerPlanPort {
       return PLAN_NOT_WRITTEN;
     }
   }
+}
+
+/**
+ * Moves a plan already stored under that name aside, so that a failed write
+ * can put it back instead of dropping it. `undefined` when the store holds no
+ * plan under that name yet.
+ */
+async function keepPlanAside(
+  versionedPlan: string,
+  directory: string,
+): Promise<string | undefined> {
+  const keptAsidePath = temporaryPath(directory, 'plan-json-previous');
+  try {
+    await fs.rename(versionedPlan, keptAsidePath);
+    return keptAsidePath;
+  } catch (error: unknown) {
+    if (isMissingFile(error)) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Puts the versioned plan back the way the write found it: the plan kept
+ * aside goes back under its name, and a plan this write installed is removed
+ * when there is none to put back.
+ */
+async function restorePlan(
+  versionedPlan: string,
+  keptAsidePlan: string | undefined,
+  installedPlan: boolean,
+): Promise<void> {
+  if (keptAsidePlan !== undefined) {
+    try {
+      await fs.rename(keptAsidePlan, versionedPlan);
+      return;
+    } catch {
+      // The kept-aside plan cannot be put back; the plan this write
+      // installed goes instead, so the store never holds a plan without its
+      // rendering.
+    }
+  }
+  if (installedPlan) {
+    await fs.rm(versionedPlan, { force: true }).catch(() => {});
+  }
+}
+
+function isMissingFile(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { code?: string }).code === 'ENOENT'
+  );
 }
 
 function optimizerTimestamp(nowIso: string): string | null {
