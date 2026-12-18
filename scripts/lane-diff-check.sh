@@ -129,7 +129,9 @@ while IFS='	' read -r pat any _ci; do
     # An allow row names one exact file (never a directory or a prefix) that no rule reports.
     '!'*)
       body=${pat#!}
-      case "$body" in '' | */ | *\* | '!'*) echo "lane-diff-check: malformed allow row in $RULE_FILE" >&2; exit 2 ;; esac
+      # Only letters, digits, "_", "-", "/" and an escaped dot; root-only (any-depth 0); never a directory.
+      printf '%s\n' "$body" | grep -Eq '^([A-Za-z0-9_/-]|\\\.)+$' && [ "$any" = 0 ] && case "$body" in */) false ;; *) true ;; esac ||
+        { echo "lane-diff-check: malformed allow row in $RULE_FILE" >&2; exit 2; }
       [ "$any" = 1 ] && a="(^|/)$body\$" || a="^$body\$"
       ALLOW_CI="${ALLOW_CI:+$ALLOW_CI|}$a"
       continue

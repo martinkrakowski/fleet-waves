@@ -68,6 +68,11 @@ rm -f scripts/lane-diff-check.sh
 echo 'x' > scripts/other.mjs; echo 'x' > scripts/lane-diff-check.protected; mkdir -p scripts/bin; echo 'x' > scripts/bin/t.sh; echo 'x' > scripts/check-turbo-env.mjs.bak
 run "$R" --base base; check 'other scripts/ paths stay flagged' '[ "$(rc)" = 1 ] && grep -q "^protected: scripts/other.mjs$" "$T/o" && grep -q "^protected: scripts/lane-diff-check.protected$" "$T/o" && grep -q "^protected: scripts/bin/t.sh$" "$T/o" && grep -q "^protected: scripts/check-turbo-env.mjs.bak$" "$T/o"'
 rm -rf scripts
+# Malformed allow rows fail closed (exit 2): a directory, a prefix, a metacharacter, any-depth.
+for bad in '!scripts/	0	1' '!scripts/*	0	1' '!scripts/.*	0	1' '!scripts/a|b	0	1' '!scripts/check-turbo-env\.mjs	1	1'; do
+  { cat "$here/scripts/lane-diff-check.protected"; printf '%s\n' "$bad"; } > "$T/bad.protected"
+  run "$R" --base base --rules "$T/bad.protected"; check "a malformed allow row is refused (2): $bad" '[ "$(rc)" = 2 ] && grep -q "malformed allow row" "$T/e"'
+done
 
 echo '# secret patterns'
 tok="ghp_"; tok="${tok}abcdefghijklmnopqrstuvwxyz0123456789"

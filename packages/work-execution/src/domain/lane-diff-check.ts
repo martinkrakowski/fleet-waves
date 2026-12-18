@@ -218,6 +218,21 @@ export const PROTECTED_ALLOW_RULES: readonly LaneDiffProtectedRule[] = [
   { pattern: String.raw`scripts/check-turbo-env\.mjs`, anyDepth: false, caseInsensitive: true },
 ];
 
+/**
+ * An allow row names one exact repository-root file: letters, digits, "_", "-", "/" and an
+ * escaped dot only (no other regex metacharacter), never a directory or prefix, never any-depth.
+ * `scripts/lane-diff-check.sh` applies the same test to every "!" row.
+ */
+export function isValidProtectedAllowRule(rule: LaneDiffProtectedRule): boolean {
+  return !rule.anyDepth && /^(?:[A-Za-z0-9_/-]|\\\.)+$/.test(rule.pattern) && !rule.pattern.endsWith("/");
+}
+
+for (const rule of PROTECTED_ALLOW_RULES) {
+  if (!isValidProtectedAllowRule(rule)) {
+    throw new Error("lane-diff-check: malformed allow rule");
+  }
+}
+
 const ALLOW_REGEXES: readonly RegExp[] = PROTECTED_ALLOW_RULES.map(
   (rule) =>
     new RegExp(asciiLower(`${rule.anyDepth ? "(^|/)" : "^"}${rule.pattern}$`)),

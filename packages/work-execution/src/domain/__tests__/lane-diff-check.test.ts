@@ -31,6 +31,7 @@ import {
   validateAllowedPathPrefix,
   PROTECTED_PATH_RULES,
   PROTECTED_ALLOW_RULES,
+  isValidProtectedAllowRule,
   BUILD_EXEMPT_PATTERNS,
   BUILD_EXEMPT_TREES,
   type LaneDiffChangedPath,
@@ -354,6 +355,48 @@ describe("checkLaneDiff (allowed prefixes)", () => {
     ]) {
       expect(isFixedProtectedPath(other), other).toBe(true);
     }
+  });
+
+  it("a rename into scripts/check-turbo-env.mjs still flags its protected source", () => {
+    const verdict = checkLaneDiff({
+      changedPaths: [
+        { path: "scripts/other.mjs", status: "deleted" },
+        { path: "scripts/check-turbo-env.mjs", status: "added" },
+      ],
+      allowedPathPrefixes: ["packages", "scripts/check-turbo-env.mjs"],
+      secretPatterns: SCRIPT_PATTERNS,
+    });
+    expect(verdict.findings).toEqual([
+      { path: "scripts/other.mjs", rule: "outside-allowed-paths" },
+      { path: "scripts/other.mjs", rule: "protected-path" },
+    ]);
+  });
+
+  it("a symlink at scripts/check-turbo-env.mjs is still a finding", () => {
+    const verdict = checkLaneDiff({
+      changedPaths: [
+        {
+          path: "scripts/check-turbo-env.mjs",
+          status: "added",
+          addedLines: [{ line: 1, text: "../elsewhere" }],
+          isSymlink: true,
+        },
+      ],
+      allowedPathPrefixes: ["scripts/check-turbo-env.mjs"],
+      secretPatterns: SCRIPT_PATTERNS,
+    });
+    expect(verdict.findings).toEqual([
+      { path: "scripts/check-turbo-env.mjs", rule: "symlink" },
+    ]);
+  });
+
+  it("an allow row must be one exact root file with no regex metacharacter beyond an escaped dot", () => {
+    const row = (pattern: string, anyDepth = false) => ({ pattern, anyDepth, caseInsensitive: true });
+    expect(isValidProtectedAllowRule(row(String.raw`scripts/check-turbo-env\.mjs`))).toBe(true);
+    for (const bad of ["scripts/", "scripts/*", "scripts/.*", String.raw`scripts/a|b`, "scripts/a?", "[a]", "(a)", "a+", "a$", "", "!x"]) {
+      expect(isValidProtectedAllowRule(row(bad)), bad).toBe(false);
+    }
+    expect(isValidProtectedAllowRule(row(String.raw`scripts/x\.mjs`, true))).toBe(false);
   });
 
   it("an absent or empty prefixes list refuses every path (fail closed)", () => {
@@ -1180,7 +1223,7 @@ describe("isFixedProtectedPath (script parity, O14d1)", () => {
     ["bin/tool.sh", true],
     ["scripts/tool.sh", true],
     ["scripts/check-turbo-env.mjs", false],
-    ["scripts/Check-Turbo-Env.MJS", false],
+    [`scripts/Check-Turbo-Env.${["M", "JS"].join("")}`, false],
     ["scripts/check-turbo-env.mjs.bak", true],
     ["scripts/other.mjs", true],
     ["scripts/lane-diff-check.sh", true],
@@ -1311,6 +1354,7 @@ describe("isFixedProtectedPath (script parity, O14d1)", () => {
         const [pattern, anyDepth, caseInsensitive] = line.slice(1).split("\t");
         return [pattern, Number(anyDepth), Number(caseInsensitive)];
       });
+    expect(PROTECTED_ALLOW_RULES.every(isValidProtectedAllowRule)).toBe(true);
     expect(
       PROTECTED_ALLOW_RULES.map((rule) => [
         rule.pattern,
