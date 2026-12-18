@@ -1,5 +1,6 @@
 // In-port — the conductor's gate step evaluates the frozen gate alone.
 
+import type { GatePhaseRequest } from '../../../domain/gate-phases.js';
 import type { GatePredicateResult } from '../out/GatePredicatePort.out-port.js';
 
 /**
@@ -24,6 +25,13 @@ export interface EvaluateAttemptGateRequest {
    * returns only a decided verdict, as before.
    */
   readonly allowPending?: true;
+  /**
+   * Which part of a two-phase gate to evaluate: `fast` (the commands that run before review), `slow` (the
+   * commands that run after the reviews pass) or `all` (both, in that order). Absent reads as `all`. When the
+   * gate is not two-phase (the split is not enabled, or the command list does not split), `fast` and `all`
+   * evaluate every command and `slow` has nothing left to run and answers `passed` with no results.
+   */
+  readonly phase?: GatePhaseRequest;
 }
 
 /**
@@ -35,11 +43,18 @@ export interface EvaluateAttemptGateRequest {
 export type EvaluateAttemptGateResult =
   /** Only when the request set `allowPending`: a detached gate job is still running; nothing is journalled as a result. */
   | { readonly verdict: 'pending'; readonly reason: string }
-  | { readonly verdict: 'passed'; readonly results?: readonly GatePredicateResult[] }
+  | {
+      readonly verdict: 'passed';
+      readonly results?: readonly GatePredicateResult[];
+      /** The frozen-command indexes the command results cover, when a phase narrowed them; absent means every command. */
+      readonly commandIndexes?: readonly number[];
+    }
   | {
       readonly verdict: 'failed';
       readonly reason: string;
       readonly results?: readonly GatePredicateResult[];
+      /** The frozen-command indexes the command results cover, when a phase narrowed them; absent means every command. */
+      readonly commandIndexes?: readonly number[];
     }
   | {
       readonly verdict: 'unknown';
