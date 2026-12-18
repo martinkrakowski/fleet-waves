@@ -722,3 +722,13 @@ export function laneRunFreshReviewFact(
 export function laneRunReviewKeyFailed(entries: readonly LaneRunJournalEntryRecord[], key: string): boolean {
   return finalReasonCodeOf(entries, key) === 'review-failed';
 }
+
+/**
+ * CRI C7b: whether a review key's intent already ended as the citation re-review request
+ * (`review-unknown` with detail `citation-invalid`). Such a key is spent for the decider's one retry,
+ * which names the same key whenever the asking verdict itself sat under a retry key, so the re-review
+ * must open the next free retry key instead. Pure; never throws.
+ */
+export function laneRunReviewKeyCitationRequested(entries: readonly LaneRunJournalEntryRecord[], key: string): boolean {
+  return finalReasonCodeOf(entries, key) === 'review-unknown' && finalDetailOf(entries, key) === 'citation-invalid';
+}
