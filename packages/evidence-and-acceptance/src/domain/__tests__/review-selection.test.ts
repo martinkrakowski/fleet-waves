@@ -942,7 +942,9 @@ describe('effectiveReviewReceipts supersession clearing (CRI C7b)', () => {
       reason: 'follow-up finding',
       evidenceRef: `followup:${HEAD.slice(0, 12)}`,
     } as unknown as FindingDispositionRecord;
+    // `follow-up` is not a finding state, so it never resolves a blocker.
     expect(ids(effectiveReviewReceipts({ ...record, findingDispositions: [followUp] }))).toEqual([
+      'review-1',
       'review-2',
     ]);
 

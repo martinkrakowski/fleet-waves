@@ -675,7 +675,7 @@ function dispositionMatchesLater(
     return false;
   }
   const state = ownProp(disposition, 'state');
-  return state === 'out-of-scope' || state === 'follow-up';
+  return state === 'out-of-scope';
 }
 
 /** Whether the disposition names the later receipt and its finding. */
@@ -699,7 +699,7 @@ function dispositionMatchesFinding(
 }
 
 /**
- * Whether the finding is resolved out-of-scope (or as a follow-up) for the later receipt's head by a
+ * Whether the finding is resolved out-of-scope for the later receipt's head by a
  * disposition bound to that receipt and finding. Receipt-scoped finding ids resolve only while exactly
  * one receipt holds them; an explicit disposition receipt id must agree as well.
  */
@@ -752,7 +752,7 @@ function clearsSupersededReceipt(
  * CRI C7: the review receipts that count. A receipt recorded as superseded drops out only when a LATER
  * receipt (recording order, never `completedAtIso`) for the same head and kind exists and has passed: a
  * read-only `pass`, a `fail` whose findings are all `minor`/`nit`, or a read-only `fail` whose every
- * blocking finding is resolved `out-of-scope` or as a follow-up. When the record carries the assessment's
+ * blocking finding is resolved `out-of-scope`. When the record carries the assessment's
  * subject fields (`id`, `projectId`, `attemptId`) the later receipt must be about that assessment, and when
  * it carries the `implementerModel` the later reviewer must be outside that model family. Until then the
  * receipt stays, so a head whose re-review is unavailable, unfinished or failed is still blocked by the
