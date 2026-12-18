@@ -71,11 +71,16 @@ describe('parkLabelOf', () => {
 });
 
 describe('citationClearedAtLatestReviewHead', () => {
-  it('is true when the citation re-review passed, false when it failed on valid blockers', () => {
+  it('is true when the citation re-review passed', () => {
     const passed = [...review(reviewKey(HEAD), 'review-unknown', 'citation-invalid'), ...review(reviewKey(HEAD, 1), 'review-passed', null)];
     expect(citationClearedAtLatestReviewHead(passed, RUN)).toBe(true);
+  });
+
+  it('does not auto-label false-positive when the citation re-review fails on valid blockers', () => {
     const failed = [...review(reviewKey(HEAD), 'review-unknown', 'citation-invalid'), ...review(reviewKey(HEAD, 1), 'review-failed', null)];
-    expect(citationClearedAtLatestReviewHead(failed, RUN)).toBe(false);
+    const citationCleared = citationClearedAtLatestReviewHead(failed, RUN);
+    expect(citationCleared).toBe(false);
+    expect(autoParkLabel({ reason: 'blocker-after-round-2', citationCleared })).toBeNull();
   });
 
   it('is false when the invalid citation repeated, when no re-review ran, or on a later head', () => {

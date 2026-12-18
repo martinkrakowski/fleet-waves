@@ -8,6 +8,7 @@
 
 import type { EvidenceAssessmentRecord, ReceiptSubject, ReviewKind, ReviewFindingRecord, ReviewReceiptRecord, ReviewUnknownReason } from './evidence-records.js';
 import { attemptIdForBrief, attemptIdForChain, receiptSubjectOf, REVIEW_UNKNOWN_REASONS } from './evidence-records.js';
+import { isSameModelFamily, underlyingModelFamily } from './entities/ReviewReceipt.js';
 
 export interface ReviewTally {
   readonly pass: number;
@@ -602,44 +603,156 @@ export function tallyReviews(latest: readonly ReviewReceiptRecord[]): ReviewTall
 }
 
 /**
+ * The assessment fields `effectiveReviewReceipts` reads. Only the two receipt lists are required; the
+ * subject, independence and disposition checks apply whenever the optional fields are present.
+ */
+export type EffectiveReviewReceiptsInput =
+  Pick<EvidenceAssessmentRecord, 'reviewReceipts' | 'supersededReviewReceipts'> &
+  Partial<Pick<
+    EvidenceAssessmentRecord,
+    'id' | 'projectId' | 'attemptId' | 'implementerModel' | 'findingDispositions'
+  >>;
+
+/** Whether the later receipt is about the assessment; unchecked when the record carries no subject fields. */
+function isLaterReceiptAboutRecord(
+  later: ReviewReceiptRecord,
+  record: EffectiveReviewReceiptsInput,
+): boolean {
+  if (
+    typeof record.id !== 'string' ||
+    typeof record.projectId !== 'string' ||
+    typeof record.attemptId !== 'string'
+  ) {
+    return true;
+  }
+  return isReceiptAboutAssessment(later, record);
+}
+
+/** Whether the later reviewer is outside the implementer's model family; unchecked without an implementer. */
+function isLaterReviewerIndependent(
+  later: ReviewReceiptRecord,
+  record: EffectiveReviewReceiptsInput,
+): boolean {
+  const implementer = record.implementerModel;
+  if (typeof implementer !== 'string' || implementer.trim() === '') {
+    return true;
+  }
+  return !isSameModelFamily(
+    underlyingModelFamily(later.reviewerModel),
+    underlyingModelFamily(implementer),
+  );
+}
+
+/** Whether the disposition belongs to the later receipt's assessment and head. */
+function dispositionMatchesLater(
+  disposition: unknown,
+  later: ReviewReceiptRecord,
+  record: EffectiveReviewReceiptsInput,
+): boolean {
+  const candidateHeadSha = ownProp(disposition, 'candidateHeadSha');
+  if (candidateHeadSha !== undefined && candidateHeadSha !== later.candidateHeadSha) {
+    return false;
+  }
+  const assessmentId = ownProp(disposition, 'assessmentId');
+  if (
+    assessmentId !== undefined &&
+    typeof record.id === 'string' &&
+    assessmentId !== record.id
+  ) {
+    return false;
+  }
+  const state = ownProp(disposition, 'state');
+  return state === 'out-of-scope' || state === 'follow-up';
+}
+
+/** Whether the disposition names the later receipt and its finding. */
+function dispositionMatchesFinding(
+  disposition: unknown,
+  later: ReviewReceiptRecord,
+  finding: ReviewFindingRecord,
+  record: EffectiveReviewReceiptsInput,
+): boolean {
+  if (ownProp(disposition, 'findingId') !== finding.findingId) {
+    return false;
+  }
+  const explicitReceiptId = ownProp(disposition, 'receiptId');
+  if (explicitReceiptId !== undefined && explicitReceiptId !== later.id) {
+    return false;
+  }
+  const holders = record.reviewReceipts.filter((receipt) =>
+    receipt.findings.some((held) => held.findingId === finding.findingId),
+  );
+  return holders.length === 1 && holders[0]?.id === later.id;
+}
+
+/**
+ * Whether the finding is resolved out-of-scope (or as a follow-up) for the later receipt's head by a
+ * disposition bound to that receipt and finding. Receipt-scoped finding ids resolve only while exactly
+ * one receipt holds them; an explicit disposition receipt id must agree as well.
+ */
+function isFindingDispositionedOutOfScope(
+  finding: ReviewFindingRecord,
+  later: ReviewReceiptRecord,
+  record: EffectiveReviewReceiptsInput,
+): boolean {
+  return (record.findingDispositions ?? []).some(
+    (disposition) =>
+      dispositionMatchesLater(disposition, later, record) &&
+      dispositionMatchesFinding(disposition, later, finding, record),
+  );
+}
+
+/** Whether a read-only fail has every blocking finding dispositioned out-of-scope. */
+function isFailFullyDispositioned(
+  later: ReviewReceiptRecord,
+  record: EffectiveReviewReceiptsInput,
+): boolean {
+  if (later.readOnlyVerified !== true || later.result !== 'fail' || later.findings.length === 0) {
+    return false;
+  }
+  return later.findings.every((finding) => {
+    if (isMinorOrNitSeverity(finding.severity)) {
+      return true;
+    }
+    if (finding.severity !== 'blocker' && finding.severity !== 'major') {
+      return false;
+    }
+    return isFindingDispositionedOutOfScope(finding, later, record);
+  });
+}
+
+/** Whether a later receipt clears an earlier superseded one: about the assessment, independent, and passed. */
+function clearsSupersededReceipt(
+  later: ReviewReceiptRecord,
+  record: EffectiveReviewReceiptsInput,
+): boolean {
+  if (!isLaterReceiptAboutRecord(later, record) || !isLaterReviewerIndependent(later, record)) {
+    return false;
+  }
+  return (
+    decideReviewReceiptOutcome(later).outcome === 'pass' ||
+    isFailFullyDispositioned(later, record)
+  );
+}
+
+/**
  * CRI C7: the review receipts that count. A receipt recorded as superseded drops out only when a LATER
  * receipt (recording order, never `completedAtIso`) for the same head and kind exists and has passed: a
- * read-only `pass`, or a `fail` whose findings are all `minor`/`nit`. Until then it stays, so a head
- * whose re-review is unavailable, unfinished or failed is still blocked by the discarded receipt. Pure;
- * the receipts and the dispositions are never altered.
+ * read-only `pass`, a `fail` whose findings are all `minor`/`nit`, or a read-only `fail` whose every
+ * blocking finding is resolved `out-of-scope` or as a follow-up. When the record carries the assessment's
+ * subject fields (`id`, `projectId`, `attemptId`) the later receipt must be about that assessment, and when
+ * it carries the `implementerModel` the later reviewer must be outside that model family. Until then the
+ * receipt stays, so a head whose re-review is unavailable, unfinished or failed is still blocked by the
+ * discarded receipt. Pure; the receipts and the dispositions are never altered.
  */
 export function effectiveReviewReceipts(
-  record: Pick<EvidenceAssessmentRecord, 'reviewReceipts' | 'supersededReviewReceipts'> &
-    Partial<Pick<EvidenceAssessmentRecord, 'findingDispositions'>>,
+  record: EffectiveReviewReceiptsInput,
 ): readonly ReviewReceiptRecord[] {
   const superseded = record.supersededReviewReceipts ?? [];
   if (superseded.length === 0) {
     return record.reviewReceipts;
   }
   const ids = new Set(superseded.map((entry) => entry.receiptId));
-  // A blocking finding resolved out-of-scope counts like a minor one (as in the acceptance gate), provided
-  // exactly one receipt holds its id, since a disposition resolves an id only then.
-  const outOfScope = new Set(
-    (record.findingDispositions ?? [])
-      .filter((disposition) => disposition.state === 'out-of-scope')
-      .map((disposition) => disposition.findingId),
-  );
-  const holdCounts = new Map<string, number>();
-  for (const held of record.reviewReceipts) {
-    for (const finding of held.findings) {
-      holdCounts.set(finding.findingId, (holdCounts.get(finding.findingId) ?? 0) + 1);
-    }
-  }
-  const passed = (receipt: ReviewReceiptRecord): boolean =>
-    receipt.readOnlyVerified === true &&
-    (receipt.result === 'pass' ||
-      (receipt.result === 'fail' &&
-        receipt.findings.length > 0 &&
-        receipt.findings.every(
-          (finding) =>
-            isMinorOrNitSeverity(finding.severity) ||
-            (outOfScope.has(finding.findingId) && holdCounts.get(finding.findingId) === 1),
-        )));
   return record.reviewReceipts.filter((receipt, index) => {
     if (!ids.has(receipt.id)) {
       return true;
@@ -650,7 +763,7 @@ export function effectiveReviewReceipts(
         !ids.has(later.id) &&
         later.candidateHeadSha === receipt.candidateHeadSha &&
         reviewKindOf(later) === reviewKindOf(receipt) &&
-        passed(later),
+        clearsSupersededReceipt(later, record),
     );
   });
 }
