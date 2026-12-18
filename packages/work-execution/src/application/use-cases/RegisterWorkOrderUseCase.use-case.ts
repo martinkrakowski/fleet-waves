@@ -52,7 +52,7 @@ import type {
   OverlapBlockerKind,
 } from '../../domain/held-work-order.js';
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
-import { PARK_LABELS, parkLabelOf } from '../../domain/park-label.js';
+import { OPERATOR_PARK_LABELS, parkLabelOf } from '../../domain/park-label.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
 import type {
@@ -1473,7 +1473,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
         return refusal;
       }
       const label = parkLabelOf(entries, latest.runId);
-      return (PARK_LABELS as readonly string[]).includes(label) ? null : refusal;
+      return (OPERATOR_PARK_LABELS as readonly string[]).includes(label) ? null : refusal;
     } catch {
       return refusal;
     }

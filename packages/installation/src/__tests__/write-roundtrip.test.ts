@@ -221,6 +221,7 @@ const fullV2File = {
       premergeMode: 'auto-attest',
       escalationSeat: 'escalation',
       ciFixRounds: 1,
+      maxSeatParks: 3,
       reaper: {
         enabled: true,
         intervalMinutes: 10,
