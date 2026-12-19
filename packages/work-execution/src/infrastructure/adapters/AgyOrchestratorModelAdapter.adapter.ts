@@ -433,6 +433,7 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
     if (budget < AGY_TICK_MIN_BUDGET_MS + AGY_ABORT_TIMEOUT_MS) return this.unavailable('timeout');
     const deadline = Date.now() + budget;
     // The run ends at the end time minus the abort's reserve, so run plus abort end within the deadline.
+    // The writer shares that earlier end on purpose: a brief written after it leaves no time to run on.
     const runEnd = deadline - AGY_ABORT_TIMEOUT_MS;
     const written = await this.writeWithinDeadline(request, runEnd);
     if (written !== null) return written;

@@ -21,6 +21,23 @@ import { OpencodeOrchestratorModelAdapter } from './OpencodeOrchestratorModelAda
 
 type Writer = (dir: string, text: string) => Promise<void>;
 
+/** How often each injected dependency other than the executor was used; agy has no agent list or sleep. */
+interface Counts {
+  writer: number;
+  readAgents: number;
+  sleep: number;
+}
+
+function newCounts(): Counts {
+  return { writer: 0, readAgents: 0, sleep: 0 };
+}
+
+/** Nothing was started: no writer, agent-list read, sleep or executor call, on either port. */
+function expectNothingStarted(counts: Counts, executor: RecordingExecutor): void {
+  expect(counts).toEqual({ writer: 0, readAgents: 0, sleep: 0 });
+  expect(executor.calls).toHaveLength(0);
+}
+
 interface Reply {
   readonly exitCode: number | null;
   readonly stdout?: string;
@@ -50,7 +67,7 @@ class RecordingExecutor implements CommandExecutorPort {
 /** What differs between the ports: how each one is built and how its answers look on the wire. */
 interface Harness {
   readonly name: string;
-  readonly make: (executor: CommandExecutorPort, seatTimeoutMs: number, writer: Writer) => OrchestratorModelPort;
+  readonly make: (executor: CommandExecutorPort, seatTimeoutMs: number, writer: Writer, counts: Counts) => OrchestratorModelPort;
   /** A failed run whose stderr carries quota text next to what would otherwise be an empty answer. */
   readonly quotaBesideEmpty: Reply;
   readonly answered: (text: string) => Reply;
@@ -87,7 +104,7 @@ const READ_ONLY = [
 
 const OPENCODE: Harness = {
   name: 'opencode',
-  make: (executor, seatTimeoutMs, writer) =>
+  make: (executor, seatTimeoutMs, writer, counts) =>
     new OpencodeOrchestratorModelAdapter({
       seatId: 'seat',
       model: 'openrouter/minimax/minimax-m3.1-flash',
@@ -97,8 +114,13 @@ const OPENCODE: Harness = {
       executor,
       writeSnapshot: writer,
       timeoutMs: seatTimeoutMs,
-      readAgents: async () => ({ data: [{ id: 'orchestrator-tick', permissions: READ_ONLY }] }),
-      sleep: async () => undefined,
+      readAgents: async () => {
+        counts.readAgents += 1;
+        return { data: [{ id: 'orchestrator-tick', permissions: READ_ONLY }] };
+      },
+      sleep: async () => {
+        counts.sleep += 1;
+      },
     }),
   answered: (text) => ({
     exitCode: 0,
@@ -118,21 +140,23 @@ function request(timeoutMs: number = SEAT_BUDGET_MS) {
   return { tickId: 'tick-1', prompt: 'Propose the next actions.', snapshotText: '{"runs":[]}', timeoutMs };
 }
 
-const NO_WRITER_CALLS: Writer = async () => undefined;
-
 async function ask(
   harness: Harness,
   reply: Reply,
   timeoutMs?: unknown,
-  writer: Writer = NO_WRITER_CALLS,
 ): Promise<{
   readonly result: OrchestratorModelResult;
   readonly executor: RecordingExecutor;
+  readonly counts: Counts;
 }> {
   const executor = new RecordingExecutor(reply);
+  const counts = newCounts();
+  const writer: Writer = async () => {
+    counts.writer += 1;
+  };
   const asked = timeoutMs === undefined ? { ...request(), timeoutMs: undefined } : request(timeoutMs as number);
-  const result = await harness.make(executor, SEAT_BUDGET_MS, writer).ask(asked as ReturnType<typeof request>);
-  return { result, executor };
+  const result = await harness.make(executor, SEAT_BUDGET_MS, writer, counts).ask(asked as ReturnType<typeof request>);
+  return { result, executor, counts };
 }
 
 function reasonOf(result: OrchestratorModelResult): string {
@@ -169,10 +193,11 @@ describe.each([AGY, OPENCODE])('the $name orchestrator model port', (harness) =>
 
   test('never runs longer than the caller bound and never raises it', async () => {
     for (const bound of [90_000, 30_000]) {
-      const { result, executor } = await ask(harness, harness.answered('a proposal'), bound);
+      const { result, executor, counts } = await ask(harness, harness.answered('a proposal'), bound);
       if (executor.calls.length === 0) {
         // One answer for "too little time", whatever the port: timeout, nothing started.
         expect(reasonOf(result)).toBe('timeout');
+        expect(counts.sleep).toBe(0);
       } else {
         expect(executor.calls[0]?.options?.timeoutMs ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(bound);
       }
@@ -188,13 +213,10 @@ describe.each([AGY, OPENCODE])('the $name orchestrator model port', (harness) =>
   test.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, '5000', null])(
     'answers timeout at once and starts nothing for the unusable bound %s',
     async (bound) => {
-      let writes = 0;
-      const { result, executor } = await ask(harness, harness.answered('a proposal'), bound, async () => {
-        writes += 1;
-      });
+      const { result, executor, counts } = await ask(harness, harness.answered('a proposal'), bound);
       expect(reasonOf(result)).toBe('timeout');
-      expect(executor.calls).toHaveLength(0);
-      expect(writes).toBe(0);
+      // Every injected dependency, on both ports: the writer, the agent list, the sleep and the executor.
+      expectNothingStarted(counts, executor);
     },
   );
 
@@ -202,9 +224,11 @@ describe.each([AGY, OPENCODE])('the $name orchestrator model port', (harness) =>
     vi.useFakeTimers();
     const executor = new RecordingExecutor(harness.answered('a proposal'));
     const hung: Writer = () => new Promise<void>(() => undefined);
-    const pending = harness.make(executor, SEAT_BUDGET_MS, hung).ask(request());
+    const counts = newCounts();
+    const pending = harness.make(executor, SEAT_BUDGET_MS, hung, counts).ask(request());
     await vi.advanceTimersByTimeAsync(SEAT_BUDGET_MS + 1_000);
     expect(reasonOf(await pending)).toBe('timeout');
+    expect(counts.sleep).toBe(0);
     expect(executor.calls).toHaveLength(0);
   });
 
@@ -214,7 +238,7 @@ describe.each([AGY, OPENCODE])('the $name orchestrator model port', (harness) =>
     const slow: Writer = async () => {
       await vi.advanceTimersByTimeAsync(120_000);
     };
-    const result = await harness.make(executor, SEAT_BUDGET_MS, slow).ask(request());
+    const result = await harness.make(executor, SEAT_BUDGET_MS, slow, newCounts()).ask(request());
     expect(result.kind).toBe('answered');
     expect(executor.calls[0]?.options?.timeoutMs ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(
       SEAT_BUDGET_MS - 120_000,
