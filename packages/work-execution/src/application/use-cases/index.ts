@@ -15,6 +15,7 @@ export * from "./board-fact-mappers.js";
 export * from "./BuildFactPackUseCase.use-case.js";
 export * from "./BundleArchiveRefsUseCase.use-case.js";
 export * from "./cancel-prepared-run-active.js";
+export * from "./CancelFanOutCandidateUseCase.use-case.js";
 export * from "./CancelPreparedAttemptUseCase.use-case.js";
 export * from "./chain-pass-halt.js";
 export * from "./CheckDrainUseCase.use-case.js";
