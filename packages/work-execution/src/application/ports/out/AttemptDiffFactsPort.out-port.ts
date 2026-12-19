@@ -27,6 +27,17 @@ export type AttemptDiffFactsResult =
       readonly changedLines: number;
       /** Repository-relative POSIX paths, each once, in diff order. */
       readonly files: readonly string[];
+      /**
+       * UTF-8 bytes of exactly the diff a review embeds (`diff --no-color --no-ext-diff
+       * --no-textconv <base>...<head> --`). The adapter always sets it; a diff whose byte
+       * count cannot be taken is `unavailable`, never zero. Optional only so other
+       * implementations of this port keep compiling.
+       */
+      readonly patchBytes?: number;
+      /** UTF-8 bytes of the part of that diff that belongs to generated barrels (a subset of `patchBytes`). */
+      readonly generatedPatchBytes?: number;
+      /** Paths of the generated barrels: an `index.ts` whose every changed line is an export line (or the generated marker). */
+      readonly generatedFiles?: readonly string[];
     }
   | { readonly outcome: 'unavailable'; readonly reason: AttemptDiffFactsUnavailableReason };
 
