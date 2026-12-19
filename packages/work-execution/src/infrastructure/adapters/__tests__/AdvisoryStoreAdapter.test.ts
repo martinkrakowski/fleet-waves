@@ -75,9 +75,18 @@ describe('AdvisoryStoreAdapter', () => {
     const adapter = new AdvisoryStoreAdapter();
     const record = condition();
 
-    expect(await adapter.load()).toEqual({ outcome: 'loaded', records: [], revision: 0 });
+    const initial = await adapter.load();
+    expect(initial).toEqual({ outcome: 'loaded', records: [], revision: 0 });
+    if (initial.outcome !== 'loaded') throw new Error('advisory store did not load');
+    expect(Object.isFrozen(initial.records)).toBe(true);
+
     expect(await adapter.save([record], 0)).toEqual({ outcome: 'saved', revision: 1 });
-    expect(await adapter.load()).toEqual({ outcome: 'loaded', records: [record], revision: 1 });
+    const loaded = await adapter.load();
+    expect(loaded).toEqual({ outcome: 'loaded', records: [record], revision: 1 });
+    if (loaded.outcome !== 'loaded') throw new Error('advisory store did not load');
+    expect(Object.isFrozen(loaded.records)).toBe(true);
+    expect(Object.isFrozen(loaded.records[0])).toBe(true);
+
     expect(await adapter.save([record], 0)).toEqual({ outcome: 'conflict' });
   });
 

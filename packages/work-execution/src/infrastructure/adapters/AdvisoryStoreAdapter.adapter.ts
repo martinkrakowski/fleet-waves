@@ -123,7 +123,7 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
   private readonly maxRecords: number;
   private readonly readOnly: boolean;
   private readonly isProxy: IsProxy;
-  private memoryRecords: readonly AdvisoryConditionRecord[] = [];
+  private memoryRecords: readonly AdvisoryConditionRecord[] = Object.freeze([]);
   private memoryRevision = 0;
 
   constructor(options: AdvisoryStoreAdapterOptions = {}) {
@@ -221,7 +221,7 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
     try {
       const read = await readBoundedStoreBytes(this.targetPath(), this.maxBytes);
       if (read.status === 'missing') {
-        return { outcome: 'loaded', records: [], revision: 0 };
+        return { outcome: 'loaded', records: Object.freeze([]) as readonly AdvisoryConditionRecord[], revision: 0 };
       }
       if (read.status === 'not-regular-file') {
         return { outcome: 'unreadable', reasonCode: 'not-regular-file' };
