@@ -1,7 +1,8 @@
 /**
  * The pure boundary between an orchestrator model's answer text and the six
  * typed proposal values the conductor can later judge. The parser reads one
- * final `SHADOW-PROPOSALS ` line, decodes its JSON, and validates every item
+ * final `SHADOW-PROPOSALS ` line, decodes its JSON object (one list per
+ * proposal kind plus an optional `watch_next` line) and validates every item
  * before returning a typed proposal. It performs no I/O and never throws.
  */
 
@@ -33,6 +34,9 @@ export const MAX_ORCHESTRATOR_ESCALATION_TEXT_LENGTH = 200;
 
 /** Reasoning returned to the caller is capped at 64 KiB. */
 export const MAX_ORCHESTRATOR_REASONING_LENGTH = 64 * 1024;
+
+/** The `watch_next` hint is one bounded line. */
+export const MAX_ORCHESTRATOR_WATCH_NEXT_LENGTH = 300;
 
 /** The whole answer is bounded before it is split or scanned. */
 export const MAX_ORCHESTRATOR_PROPOSAL_INPUT_LENGTH = 1024 * 1024;
@@ -71,7 +75,7 @@ export type OrchestratorProposalRefusalReason =
 
 /** The result of parsing an orchestrator model answer. */
 export type OrchestratorProposalParseResult =
-  | { readonly ok: true; readonly proposals: readonly OrchestratorProposal[]; readonly reasoning: string }
+  | { readonly ok: true; readonly proposals: readonly OrchestratorProposal[]; readonly reasoning: string; readonly watchNext: string | null }
   | { readonly ok: false; readonly reason: OrchestratorProposalRefusalReason };
 
 type Refusal = { readonly ok: false; readonly reason: OrchestratorProposalRefusalReason };
@@ -91,13 +95,16 @@ export type OrchestratorProposalJsonDecoder = (payload: string) => unknown;
 const WIRE_KINDS = ['dispatch', 'stop', 'resume', 'close', 'acks', 'escalate_to_owner'] as const;
 type WireKind = (typeof WIRE_KINDS)[number];
 
+const WATCH_NEXT_KEY = 'watch_next';
+
+/** The item keys each wire kind carries; the kind itself is the list's key. */
 const ALLOWED_KEYS: Readonly<Record<WireKind, readonly string[]>> = Object.freeze({
-  dispatch: Object.freeze(['kind', 'lane', 'reason']),
-  stop: Object.freeze(['kind', 'runId', 'reason']),
-  resume: Object.freeze(['kind', 'runId', 'reason']),
-  close: Object.freeze(['kind', 'workOrderId', 'as', 'reason']),
-  acks: Object.freeze(['kind', 'id', 'reason']),
-  escalate_to_owner: Object.freeze(['kind', 'text', 'reason']),
+  dispatch: Object.freeze(['lane', 'reason']),
+  stop: Object.freeze(['runId', 'reason']),
+  resume: Object.freeze(['runId', 'reason']),
+  close: Object.freeze(['workOrderId', 'as', 'reason']),
+  acks: Object.freeze(['id', 'reason']),
+  escalate_to_owner: Object.freeze(['text', 'reason']),
 });
 
 /**
@@ -134,7 +141,7 @@ interface ProposalLocation {
 function locateProposal(text: string): Success<ProposalLocation> | Refusal {
   const lines = text.split('\n');
   let finalIndex = lines.length - 1;
-  if (lines[finalIndex] === '') {
+  while (finalIndex >= 0 && lines[finalIndex].trim() === '') {
     finalIndex -= 1;
   }
 
@@ -188,7 +195,10 @@ function snapshotDecoded(value: unknown, isProxy: IsProxy): Success<unknown> | R
   if (snapshot.ok) {
     return { ok: true, value: snapshot.value };
   }
-  if (snapshot.reason === 'too-long') {
+  if (snapshot.reason === 'proxy' || snapshot.reason === 'detector-threw') {
+    return refuse('malformed-input');
+  }
+  if (snapshot.reason === 'too-long' || snapshot.reason === 'too-many-items') {
     return refuse('too-long');
   }
   if (snapshot.reason === 'too-many-keys') {
@@ -197,21 +207,11 @@ function snapshotDecoded(value: unknown, isProxy: IsProxy): Success<unknown> | R
   return refuse('malformed-item');
 }
 
-function proposalItems(value: unknown): readonly unknown[] | null {
-  if (Array.isArray(value)) {
-    return value;
-  }
-  if (typeof value === 'object' && value !== null) {
-    return [value];
-  }
-  return null;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isWireKind(value: unknown): value is WireKind {
-  return typeof value === 'string' && (WIRE_KINDS as readonly string[]).includes(value);
-}
-
-/** Refuse an extra or reserved own key before reading any proposal field. */
+/** Refuse an extra key before reading any field; a missing key is malformed. */
 function validateKeys(item: Record<string, unknown>, kind: WireKind): OrchestratorProposalRefusalReason | null {
   const allowed = ALLOWED_KEYS[kind];
   const keys = Object.keys(item);
@@ -226,6 +226,18 @@ function validateKeys(item: Record<string, unknown>, kind: WireKind): Orchestrat
 
 type StringCheck = Success<string> | Refusal;
 
+/** Bidirectional controls and zero-width characters, which hide or reorder text. */
+function isInvisibleFormatting(codePoint: number): boolean {
+  return (
+    codePoint === 0x061c
+    || (codePoint >= 0x200b && codePoint <= 0x200f)
+    || (codePoint >= 0x202a && codePoint <= 0x202e)
+    || codePoint === 0x2060
+    || (codePoint >= 0x2066 && codePoint <= 0x2069)
+    || codePoint === 0xfeff
+  );
+}
+
 /** Whether text contains a C0/C1 control character or a Unicode line separator. */
 function containsControlCharacter(value: string): boolean {
   for (const character of value) {
@@ -235,6 +247,7 @@ function containsControlCharacter(value: string): boolean {
       || (codePoint >= 0x7f && codePoint <= 0x9f)
       || codePoint === 0x2028
       || codePoint === 0x2029
+      || isInvisibleFormatting(codePoint)
     ) {
       return true;
     }
@@ -342,44 +355,91 @@ function parseEscalation(item: Record<string, unknown>): Success<OrchestratorPro
   return { ok: true, value: { kind: 'escalateToOwner', text: text.value, reason: reason.value } };
 }
 
-/** Validate and map one wire item to the pre-seeded typed proposal shape. */
-function parseProposalItem(item: unknown): Success<OrchestratorProposal> | Refusal {
-  if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+/** Validate and map one wire item of the list keyed by `kind`. */
+function parseProposalItem(kind: WireKind, item: unknown): Success<OrchestratorProposal> | Refusal {
+  if (!isRecord(item)) {
     return refuse('malformed-item');
   }
-  const record = item as Record<string, unknown>;
-  const kind = record['kind'];
-  if (typeof kind !== 'string') {
-    return refuse('malformed-item');
-  }
-  if (!isWireKind(kind)) {
-    return refuse('unknown-key');
-  }
-  const keyFailure = validateKeys(record, kind);
+  const keyFailure = validateKeys(item, kind);
   if (keyFailure !== null) {
     return refuse(keyFailure);
   }
 
   switch (kind) {
     case 'dispatch':
-      return parseDispatch(record);
+      return parseDispatch(item);
     case 'stop':
     case 'resume':
-      return parseRunAction(record, kind);
+      return parseRunAction(item, kind);
     case 'close':
-      return parseClose(record);
+      return parseClose(item);
     case 'acks':
-      return parseAckFinding(record);
+      return parseAckFinding(item);
     case 'escalate_to_owner':
-      return parseEscalation(record);
+      return parseEscalation(item);
   }
+}
+
+function checkWatchNext(value: unknown): Success<string | null> | Refusal {
+  if (value === undefined) {
+    return { ok: true, value: null };
+  }
+  if (typeof value !== 'string' || value.length === 0 || containsControlCharacter(value)) {
+    return refuse('malformed-item');
+  }
+  if (value.length > MAX_ORCHESTRATOR_WATCH_NEXT_LENGTH) {
+    return refuse('too-long');
+  }
+  return { ok: true, value };
+}
+
+/** Map the decoded object, keyed by kind, to typed proposals; every list key is required. */
+function parseKeyedProposals(
+  decoded: unknown,
+): Success<{ proposals: OrchestratorProposal[]; watchNext: string | null }> | Refusal {
+  if (!isRecord(decoded)) {
+    return refuse('malformed-item');
+  }
+  const keys = Object.keys(decoded);
+  if (keys.some((key) => key !== WATCH_NEXT_KEY && !isWireKind(key))) {
+    return refuse('unknown-key');
+  }
+  const proposals: OrchestratorProposal[] = [];
+  for (const kind of WIRE_KINDS) {
+    const list = decoded[kind];
+    if (!Array.isArray(list)) {
+      return refuse('malformed-item');
+    }
+    for (const item of list) {
+      const parsed = parseProposalItem(kind, item);
+      if (!parsed.ok) {
+        return parsed;
+      }
+      proposals.push(parsed.value);
+    }
+  }
+  if (proposals.length > MAX_ORCHESTRATOR_PROPOSAL_ITEMS) {
+    return refuse('too-long');
+  }
+  const watchNext = checkWatchNext(decoded[WATCH_NEXT_KEY]);
+  if (!watchNext.ok) {
+    return watchNext;
+  }
+  return { ok: true, value: { proposals, watchNext: watchNext.value } };
+}
+
+function isWireKind(value: string): value is WireKind {
+  return (WIRE_KINDS as readonly string[]).includes(value);
 }
 
 /**
  * Parse the model's answer text into typed OrchestratorProposal values.
  *
- * Exactly one final line beginning `SHADOW-PROPOSALS ` is accepted. The JSON
- * payload may be one proposal object or an array of at most fifty proposals.
+ * Exactly one final line beginning `SHADOW-PROPOSALS ` is accepted (trailing
+ * blank lines and spaces are skipped). The JSON payload is one object with the
+ * list keys `dispatch`, `stop`, `resume`, `close`, `acks` and `escalate_to_owner`
+ * (all required, `[]` for nothing) and an optional one-line `watch_next`; at
+ * most fifty proposals in total.
  * The payload's JSON decode happens through `decodeJson`, injected by the
  * boundary so this pure function never performs the parse itself (the domain
  * ESLint ban and hostile-input ratchet therefore correctly see no `JSON.parse`
@@ -413,23 +473,15 @@ export function parseOrchestratorProposals(
     if (!snapshot.ok) {
       return snapshot;
     }
-    const items = proposalItems(snapshot.value);
-    if (items === null) {
-      return refuse('malformed-item');
-    }
-
-    const proposals: OrchestratorProposal[] = [];
-    for (const item of items) {
-      const parsed = parseProposalItem(item);
-      if (!parsed.ok) {
-        return parsed;
-      }
-      proposals.push(parsed.value);
+    const keyed = parseKeyedProposals(snapshot.value);
+    if (!keyed.ok) {
+      return keyed;
     }
     return {
       ok: true,
-      proposals: Object.freeze(proposals),
+      proposals: Object.freeze(keyed.value.proposals),
       reasoning: location.value.reasoning,
+      watchNext: keyed.value.watchNext,
     };
   } catch {
     return refuse('malformed-input');
