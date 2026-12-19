@@ -1455,10 +1455,14 @@ export class GatePredicateAdapter implements GatePredicatePort {
       if (
         batch.ok &&
         status !== undefined &&
-        status.state === 'RUNNING' &&
+        (status.state === 'RUNNING' || status.state === 'QUEUED') &&
         this.nowMs() <= status.deadlineSec * 1000
       ) {
         detached.running.push(known);
+        continue;
+      }
+      // A command of a gate sequence that will never run: nothing to poll, nothing to wait for.
+      if (batch.ok && status?.state === 'NOTRUN') {
         continue;
       }
       // The first hold of a pass (before any command is evaluated) has nothing to learn from a job the
@@ -1656,6 +1660,18 @@ export class GatePredicateAdapter implements GatePredicatePort {
         detached.active += 1;
         detached.running.push(known);
         return JOB_PENDING;
+      }
+      // A queued command of a gate sequence waits without a per-job poll and without holding a start slot.
+      if (batch.ok && status?.state === 'QUEUED' && this.nowMs() <= status.deadlineSec * 1000) {
+        detached.running.push(known);
+        return JOB_PENDING;
+      }
+      // A command that will never run is read as a failed run (unknown), never polled and never a pass.
+      if (batch.ok && status?.state === 'NOTRUN') {
+        return {
+          run: { exitCode: null, signal: null, stdout: '', stderr: '', error: 'gate sequence command did not run', errorCode: 'spawn-error' },
+          elapsedMs: 0,
+        };
       }
     }
     const key = known?.key ?? randomBytes(32).toString('hex');

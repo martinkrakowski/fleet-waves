@@ -127,26 +127,32 @@ if [ "$mode" = start ]; then
   fi
   [ -n "$runid" ] && [ "$mrun" = "$runid" ] || { echo "EXISTS"; exit 0; }
 fi
+reg() { [ -f "$1" ] && [ ! -L "$1" ]; }
 if [ ! -d "$dir" ]; then
   # A command of a gate sequence has no directory until its supervisor reaches it (read only; the supervisor
-  # directory is the reserved role c900 of the same key hash).
+  # directory is the reserved role c900 of the same key hash). Symlinks and non-regular files are refused.
   hash=$(printf %s "$id" | cut -c1-24)
   idx=$(printf %s "$id" | sed -n 's/^[0-9a-f]\{24\}-c\([0-9]\{1,3\}\)$/\1/p')
   sup=$root/$hash-c900
   if [ -n "$idx" ] && [ -d "$sup" ]; then
+    [ ! -L "$sup" ] && reg "$sup/meta" && reg "$sup/plan" || { echo "ERROR"; exit 0; }
     if ! { read sstart sdead _srun < "$sup/meta" 2>/dev/null; } || ! { read sn _swt < "$sup/plan" 2>/dev/null; }; then echo "ERROR"; exit 0; fi
     case "$sstart$sdead$sn$idx" in ''|*[!0-9]*) echo "ERROR"; exit 0;; esac
     [ -n "$sstart" ] && [ -n "$sdead" ] && [ -n "$sn" ] || { echo "ERROR"; exit 0; }
-    [ "$idx" -lt "$sn" ] || { echo "ERROR"; exit 0; }
-    if [ -f "$sup/ended" ]; then echo "NOTRUN $sstart $sdead"; exit 0; fi
-    spid=$(cat "$sup/pid" 2>/dev/null)
-    salive=0
-    if [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null && [ -r "/proc/$spid/cmdline" ] && tr "\000" "\n" < "/proc/$spid/cmdline" | grep -qxF -- "$sup"; then salive=1; fi
-    if [ -z "$spid" ] && [ "$now" -lt $((sstart + 10)) ]; then salive=1; fi
-    if [ "$salive" -eq 1 ]; then echo "QUEUED $sstart $sdead"; else echo "NOTRUN $sstart $sdead"; fi
-    exit 0
+    [ "$sn" -le 20 ] && [ "$idx" -lt "$sn" ] || { echo "ERROR"; exit 0; }
+    if reg "$sup/ended" || [ -e "$sup/stop" ]; then ans="NOTRUN $sstart $sdead"
+    else
+      salive=0; spid=
+      if reg "$sup/pid"; then spid=$(cat "$sup/pid" 2>/dev/null); fi
+      if [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null && [ -r "/proc/$spid/cmdline" ] && tr "\000" "\n" < "/proc/$spid/cmdline" | grep -qxF -- "$sup"; then salive=1; fi
+      if [ -z "$spid" ] && [ "$now" -lt $((sstart + 10)) ]; then salive=1; fi
+      if [ "$salive" -eq 1 ]; then ans="QUEUED $sstart $sdead"; else ans="NOTRUN $sstart $sdead"; fi
+    fi
+    # The command may have started while the supervisor was read: read its own directory then.
+    [ ! -d "$dir" ] && { echo "$ans"; exit 0; }
+  else
+    echo "LOST"; exit 0
   fi
-  echo "LOST"; exit 0
 fi
 read start deadline _run < "$dir/meta" || { echo "ERROR"; exit 0; }
 pid=$(cat "$dir/pid" 2>/dev/null)
@@ -244,20 +250,27 @@ for dir in "$root"/$prefix-*/; do
   n=$((n + 1))
   case $id in
     *-c900)
-      # The supervisor of a gate sequence: report every command that has no directory yet (read only).
-      if { read sstart sdead _srun < "$dir/meta" 2>/dev/null; } && { read sn _swt < "$dir/plan" 2>/dev/null; }; then
+      # The supervisor of a gate sequence: report every command that has no directory yet (read only). Symlinks and
+      # non-regular files are refused; the same 10 s grace for a pid file that is not written yet as the per-job read.
+      if [ ! -L "$dir" ] && [ -f "$dir/meta" ] && [ ! -L "$dir/meta" ] && [ -f "$dir/plan" ] && [ ! -L "$dir/plan" ] &&
+         { read sstart sdead _srun < "$dir/meta" 2>/dev/null; } && { read sn _swt < "$dir/plan" 2>/dev/null; }; then
         case "$sstart$sdead$sn" in ''|*[!0-9]*) ;; *)
-          pid=$(cat "$dir/pid" 2>/dev/null)
-          if [ -f "$dir/ended" ]; then sword=NOTRUN; elif alive; then sword=QUEUED; else sword=NOTRUN; fi
-          sh=$(printf %s "$id" | cut -c1-24)
-          si=0
-          while [ "$si" -lt "$sn" ]; do
-            if [ ! -d "$root/$sh-c$si" ]; then
-              if [ "$n" -ge 1024 ]; then echo "J 0 0 0 0"; exit 0; fi
-              echo "J $sh-c$si $sword $sstart $sdead"; n=$((n + 1))
-            fi
-            si=$((si + 1))
-          done;;
+          if [ "$sn" -le 20 ]; then
+            pid=; if [ -f "$dir/pid" ] && [ ! -L "$dir/pid" ]; then pid=$(cat "$dir/pid" 2>/dev/null); fi
+            if [ -f "$dir/ended" ] && [ ! -L "$dir/ended" ] || [ -e "$dir/stop" ]; then sword=NOTRUN
+            elif alive; then sword=QUEUED
+            elif [ -z "$pid" ] && [ "$now" -lt $((sstart + 10)) ]; then sword=QUEUED
+            else sword=NOTRUN; fi
+            sh=$(printf %s "$id" | cut -c1-24)
+            si=0
+            while [ "$si" -lt "$sn" ]; do
+              if [ ! -d "$root/$sh-c$si" ]; then
+                if [ "$n" -ge 1024 ]; then echo "J 0 0 0 0"; exit 0; fi
+                echo "J $sh-c$si $sword $sstart $sdead"; n=$((n + 1))
+              fi
+              si=$((si + 1))
+            done
+          fi;;
         esac
       fi;;
   esac
@@ -486,6 +499,11 @@ export interface DetachedPollRequest {
   readonly maxOutputBytes: number;
   /** What the `gate.start` verb needs beyond the request: the worktree and the registered command name. */
   readonly verbStart?: { readonly worktree: string; readonly command: string };
+  /**
+   * The job is a command of a gate sequence: read it over the script path only, never over the host verbs, which do
+   * not know the queued and not-run answers and would answer a lost job.
+   */
+  readonly sequence?: boolean;
 }
 
 export type DetachedPollResult =
@@ -975,7 +993,8 @@ export class DetachedGateJobs {
         }
       }
     }
-    const verbs = request.mode === 'read' && this.options.root === undefined ? hostVerbsOf(this.executor) : undefined;
+    const verbs =
+      request.mode === 'read' && request.sequence !== true && this.options.root === undefined ? hostVerbsOf(this.executor) : undefined;
     if (verbs === undefined) return this.pollOverSsh(request);
     try {
       if (verbs.mode === 'on') return await this.answerPollFromVerb(request, await pollGateJobOverVerb(verbs, request.jobRef));
