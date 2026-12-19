@@ -1104,9 +1104,15 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
       };
     }
     const requestedSlots = countingSlots + inFlight.length + (slotCount - 1);
+    // FANOUT-5b: a non-finite or non-positive global cap is refused only on the
+    // group path. Single-attempt `reserveFirst` / `admit` / resume keep the
+    // prior `requestedSlots >= maxActiveRuns` comparison unchanged, so a NaN or
+    // Infinity cap never becomes a new refusal for them.
+    const nonFiniteCap =
+      scope === 'attempt' &&
+      (!Number.isFinite(this.options.maxActiveRuns) || this.options.maxActiveRuns <= 0);
     if (
-      !Number.isFinite(this.options.maxActiveRuns) ||
-      this.options.maxActiveRuns <= 0 ||
+      nonFiniteCap ||
       requestedSlots >= this.options.maxActiveRuns
     ) {
       return {
