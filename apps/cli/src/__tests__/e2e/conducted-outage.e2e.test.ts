@@ -16,6 +16,7 @@ import {
   runForgeReadOf,
   startConductedFixture,
   type ConductedFixture,
+  type JournalNow,
   type OutageKind,
   type RunForgeRead,
 } from './conducted.js';
@@ -147,18 +148,21 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted outage over ssh (G
     expect((await current.start(1)).code, 'the conductor start exited non-zero').toBe(0);
     const observed = await drivePasses(current, (all) => lastOf(all).enqueueIntents > 0);
     expect(current.forgeOutagesServed()).toBe(1);
-    const servedAt = observed.find((entry) => entry.forgeOutagesServed > 0) as PassObservation;
-    expect(servedAt, 'the scripted forge outage was never served').toBeDefined();
-    const atOutage = bareCodes(servedAt.codes);
-    // The outage hit a read the hand-off waits on: the pull request was open, the step after it was not taken.
-    expect(atOutage).toContain('pr-opened');
-    expect(atOutage).not.toContain('premerge-success');
-    expect(servedAt.enqueueIntents).toBe(0);
-    // The run asked again: a read of the same kind follows the failed one.
+    // The order: the failed read, then a read of the same kind that still sees no success and no
+    // hand-off (the re-read), then the success, then the hand-off. The forge stub recorded the
+    // journal as it was when each read arrived.
     const reads = current.forgeReadCalls();
-    const outageIndex = reads.findIndex((args) => runForgeReadOf(args) === read);
-    expect(outageIndex).toBeGreaterThanOrEqual(0);
-    expect(reads.slice(outageIndex + 1).some((args) => runForgeReadOf(args) === read), 'no re-read followed').toBe(true);
+    const journals = current.forgeReadJournals();
+    const failedIndex = reads.findIndex((args) => runForgeReadOf(args) === read);
+    expect(failedIndex).toBeGreaterThanOrEqual(0);
+    const failedJournal = journals[failedIndex] as JournalNow;
+    expect(bareCodes(failedJournal.codes)).not.toContain('premerge-success');
+    expect(failedJournal.handedOff).toBe(false);
+    const rereadIndex = reads.findIndex((args, index) => index > failedIndex && runForgeReadOf(args) === read);
+    expect(rereadIndex, 'no re-read followed the failed read').toBeGreaterThan(failedIndex);
+    const reread = journals[rereadIndex] as JournalNow;
+    expect(bareCodes(reread.codes), 'the re-read came after the success').not.toContain('premerge-success');
+    expect(reread.handedOff, 'the re-read came after the hand-off').toBe(false);
     // Then the walk completes once: every code once, no merge code, one hand-off.
     const codes = bareCodes(lastOf(observed).codes);
     expect(codes.filter((code) => code === 'review-passed')).toHaveLength(2);

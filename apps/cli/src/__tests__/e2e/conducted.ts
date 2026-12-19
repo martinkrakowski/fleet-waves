@@ -141,6 +141,12 @@ export interface ConductedFixtureOptions {
  */
 export type OutageKind = 'timeout' | 'http-429' | 'http-5xx' | 'malformed';
 
+/** The run's journal at one moment: its result reason codes so far and whether it handed off to the merge queue. */
+export interface JournalNow {
+  readonly codes: readonly string[];
+  readonly handedOff: boolean;
+}
+
 /** The run's own forge reads an outage can be aimed at. */
 export type RunForgeRead = 'view' | 'checks' | 'status' | 'threads';
 
@@ -273,6 +279,12 @@ export interface ConductedFixture extends E2eFixture {
    * count of review dispatches, the `--wait` probe excluded.
    */
   readonly forgeReadCalls: () => readonly (readonly string[])[];
+  /**
+   * For each forge read, parallel to `forgeReadCalls`: the run's journal at the moment the read arrived
+   * (the reason codes so far and whether the merge hand-off was journalled), or null for a read that is
+   * not the run's own. It orders the failed read, the re-read, the success and the hand-off.
+   */
+  readonly forgeReadJournals: () => ReadonlyArray<JournalNow | null>;
   readonly reviewDispatchCount: () => number;
   /** How many scripted forge and review outages have been answered so far. */
   readonly forgeOutagesServed: () => number;
@@ -722,9 +734,12 @@ function makeForgeGhRunner(
     readonly forgeOutages?: readonly OutageKind[];
     /** The one kind of the run's own reads the outages answer; any of them when absent. */
     readonly forgeOutageRead?: RunForgeRead;
+    /** The run's journal as it is when a read of its own arrives, recorded beside that read. */
+    readonly journalNow?: () => Promise<JournalNow>;
   } = {},
 ) {
   const calls: string[][] = [];
+  const callJournals: Array<JournalNow | null> = [];
   const openPullRequests = options.openPullRequests ?? new Map<number, readonly string[]>();
   const flipToOpen = options.prViewOpenAfterCreate === true && options.prCreateMarkerFile !== undefined;
   let postCreateReads = 0;
@@ -733,6 +748,7 @@ function makeForgeGhRunner(
   const outageRead = options.forgeOutageRead;
   const forgeGhRunner = async (args: readonly string[]) => {
     calls.push([...args]);
+    callJournals.push(runForgeReadOf(args) === null || options.journalNow === undefined ? null : await options.journalNow());
     // A scripted outage answers one of the run's own forge reads in order: the
     // pull request view and checks, the commit status and the review-thread
     // read. The registration reads of the open pull requests and the
@@ -832,7 +848,7 @@ function makeForgeGhRunner(
     }
     return { exitCode: 0, stdout: '[]', stderr: '' };
   };
-  return { calls, forgeGhRunner, outagesServed: () => forgeOutageIndex };
+  return { calls, callJournals, forgeGhRunner, outagesServed: () => forgeOutageIndex };
 }
 
 /**
@@ -1153,6 +1169,7 @@ export async function startConductedFixture(
       openPullRequests,
       forgeOutages: options?.forgeOutages,
       forgeOutageRead: options?.forgeOutageRead,
+      journalNow: async () => journalNowOf(),
     });
     const review = makeReviewSpawn(options?.reviewVerdicts ?? [], options?.reviewOutages);
     // The owner's capability grant is signed with an ephemeral key the runtime pins.
@@ -1185,6 +1202,17 @@ export async function startConductedFixture(
     // `runtime` stays readable as the CURRENT runtime: scenario 3 swaps it
     // through rebuildRuntime() without touching the returned fixture shape.
     let currentRuntime: FleetCliRuntime = runtime;
+    const journalNowOf = async (): Promise<JournalNow> => {
+      const entries = await currentRuntime.conductor.laneRunJournal.listForRun(runId);
+      return {
+        codes: entries
+          .filter((entry) => entry.kind === 'result' && entry.reasonCode !== null)
+          .map((entry) => entry.reasonCode as string),
+        handedOff: entries.some(
+          (entry) => entry.kind === 'intent' && entry.key !== null && entry.key.includes('/merge-enqueue@'),
+        ),
+      };
+    };
 
     // --- project profile + work order ------------------------------------
     const CAPABILITIES = {
@@ -1581,6 +1609,7 @@ export async function startConductedFixture(
       markPullRequestMerged,
       setOpenPullRequests,
       forgeReadCalls: () => gh.calls.map((call) => [...call]),
+      forgeReadJournals: () => [...gh.callJournals],
       reviewDispatchCount: () => review.calls.filter((call) => call.args[0] !== '--wait').length,
       forgeOutagesServed: () => gh.outagesServed(),
       reviewOutagesServed: () => review.outagesServed(),
