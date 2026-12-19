@@ -529,6 +529,16 @@ describe('policy.conductor (K2)', () => {
     expect(conductorRevision(resolveConductorPolicy(reversed.policy))).toBe('ed656a35e15c');
   });
 
+  it('does not change the revision with the order of autoLandClasses, and a one-class list still differs from the default', () => {
+    const revisionOf = (autoLandClasses: readonly string[]): string =>
+      conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, autoLandClasses } } as never));
+    expect(revisionOf(['tier-2', 'tier-1'])).toBe(revisionOf(['tier-1', 'tier-2']));
+    expect(revisionOf(['tier-1', 'tier-2'])).not.toBe('ed656a35e15c');
+    expect(revisionOf(['tier-1'])).not.toBe(revisionOf(['tier-1', 'tier-2']));
+    // The default (no class) keeps today's revision.
+    expect(revisionOf([])).toBe('ed656a35e15c');
+  });
+
   it('changes the revision when any field changes', () => {
     const base = 'ed656a35e15c';
     expect(

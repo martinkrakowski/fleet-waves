@@ -89,7 +89,7 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
       : { escalationCostCapUsd: policy.escalationCostCapUsd }),
     ...(policy.autoLandClasses.length === DEFAULT_CONDUCTOR_AUTO_LAND_CLASSES.length
       ? {}
-      : { autoLandClasses: [...policy.autoLandClasses] }),
+      : { autoLandClasses: [...policy.autoLandClasses].sort() }),
     // CB41: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.ciFixRounds === 1 ? {} : { ciFixRounds: policy.ciFixRounds }),
     // Hashed only when it differs from the default, so existing installations keep their revision.
