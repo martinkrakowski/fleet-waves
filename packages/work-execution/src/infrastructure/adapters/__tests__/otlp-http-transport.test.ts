@@ -1041,8 +1041,11 @@ describe('review round 2: the deadline bounds the in-flight request', () => {
   // The receiver would answer after RECEIVER_DELAY_MS; the deadline falls DEADLINE_MS after the start. The
   // proof is that the call ends as a timeout, before that answer: the margin between the two is wide (9 s), so
   // a slow host cannot reorder them, and no assertion bounds the wall time of the call itself.
+  // The request's own timeout is longer than the receiver's delay, so only the deadline can end the call as a
+  // timeout: without it the receiver would answer and the outcome would not be a timeout.
   const DEADLINE_MS = 1_000;
   const RECEIVER_DELAY_MS = 10_000;
+  const REQUEST_TIMEOUT_MS = 60_000;
 
   it('aborts a pending post when the deadline expires before the receiver answers', async () => {
     const base = await startReceiver([{ status: 200, marker: MARKERS.slow, delayMs: RECEIVER_DELAY_MS }]);
@@ -1050,7 +1053,7 @@ describe('review round 2: the deadline bounds the in-flight request', () => {
     const post = createFetchOtlpPost({
       url: endpointUrl(base),
       tokenReader: staticTokenReader,
-      timeoutMs: 5000,
+      timeoutMs: REQUEST_TIMEOUT_MS,
       deadlineMs: () => started + DEADLINE_MS,
     });
     const outcome = await post(new Uint8Array([1]));
@@ -1080,7 +1083,7 @@ describe('review round 2: the deadline bounds the in-flight request', () => {
       tokenFile: tokenPath,
       route: 'collector',
       resource: RESOURCE,
-      timeoutMs: 5000,
+      timeoutMs: REQUEST_TIMEOUT_MS,
     });
     expect(built.ok).toBe(true);
     const adapter = (built as { ok: true; adapter: OtlpHttpRunTelemetryAdapter }).adapter;

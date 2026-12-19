@@ -317,11 +317,20 @@ describe('LaneRunJournalAdapter tail (CB4)', () => {
       return 'done';
     });
     expect(folded).toEqual({ ok: true, value: 'done' });
-    // The append lands once the lock is released; wait for it itself, not for a fixed time.
-    await racing;
+    // The append lands once the lock is released; wait for it itself, not for a fixed time. The wait is bounded, so
+    // a lock that is never released fails the test instead of hanging it.
+    let bound: ReturnType<typeof setTimeout> | undefined;
+    const outcome = await Promise.race([
+      racing.then(() => 'landed' as const),
+      new Promise<'never-released'>((resolve) => {
+        bound = setTimeout(() => resolve('never-released'), 20_000);
+      }),
+    ]);
+    clearTimeout(bound);
+    expect(outcome).toBe('landed');
     expect(order).toEqual(['work-start', 'tail-exists=false', 'append-done']);
     expect(JSON.parse(await fs.readFile(file, 'utf8'))).toHaveLength(3);
-  });
+  }, 30_000);
 
   it('withTailFolded reports a failed fold and does not run the work', async () => {
     await seed(1);
