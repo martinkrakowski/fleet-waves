@@ -19,6 +19,47 @@ export function callBudgetMs(requestTimeoutMs: unknown, seatTimeoutMs: number): 
   return Math.min(requestTimeoutMs, seatTimeoutMs);
 }
 
+/**
+ * The hold on one scratch directory for the length of one call AND of every step the call started in it. A
+ * step that outlives the call's answer (a writer, an agent-list read, a sleep, a run or an abort that is still
+ * unsettled) keeps the directory held, so a second call for it is refused at once instead of starting beside
+ * the late step and having its brief overwritten. The hold ends when the call has finished and every tracked
+ * step has settled; a step that never settles holds the directory until the process ends.
+ */
+export interface ScratchLease {
+  /** Count one started step: the hold lasts until it has settled, however it settles. */
+  track(work: Promise<unknown>): void;
+  /** The call has answered: the hold ends as soon as no tracked step is unsettled. */
+  finish(): void;
+}
+
+const heldScratchDirectories = new Set<string>();
+
+/** Take the hold on a scratch directory, or null when a call or a late step of one still holds it. */
+export function leaseScratchDirectory(scratchDir: string): ScratchLease | null {
+  if (heldScratchDirectories.has(scratchDir)) return null;
+  heldScratchDirectories.add(scratchDir);
+  let pending = 0;
+  let finished = false;
+  const releaseWhenIdle = (): void => {
+    if (finished && pending === 0) heldScratchDirectories.delete(scratchDir);
+  };
+  return {
+    track(work) {
+      pending += 1;
+      const settled = (): void => {
+        pending -= 1;
+        releaseWhenIdle();
+      };
+      work.then(settled, settled);
+    },
+    finish() {
+      finished = true;
+      releaseWhenIdle();
+    },
+  };
+}
+
 /** The outcome of one step run against the deadline. */
 export type DeadlineWait<T> = { readonly kind: 'done'; readonly value: T } | { readonly kind: 'expired' };
 
@@ -30,7 +71,11 @@ export type DeadlineWait<T> = { readonly kind: 'done'; readonly value: T } | { r
  * time left. The step may throw or reject; that is passed on unchanged. The timer is always cleared and
  * work that outlives the end time is abandoned (its result is never read).
  */
-export async function runWithinDeadline<T>(endAtMs: number, step: () => Promise<T> | T): Promise<DeadlineWait<T>> {
+export async function runWithinDeadline<T>(
+  endAtMs: number,
+  step: () => Promise<T> | T,
+  lease?: ScratchLease | null,
+): Promise<DeadlineWait<T>> {
   if (endAtMs - Date.now() <= 0) return { kind: 'expired' };
   let work: Promise<T>;
   try {
@@ -39,6 +84,7 @@ export async function runWithinDeadline<T>(endAtMs: number, step: () => Promise<
     work = Promise.reject(error);
   }
   work.catch(() => undefined);
+  lease?.track(work);
   const remainingMs = endAtMs - Date.now();
   if (remainingMs <= 0) return { kind: 'expired' };
   let timer: ReturnType<typeof setTimeout> | undefined;

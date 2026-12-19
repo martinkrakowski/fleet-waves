@@ -29,7 +29,7 @@ import type {
   OrchestratorModelUnavailableReason,
 } from '../../application/ports/out/OrchestratorModelPort.out-port.js';
 import { buildRunnerEnv, defaultOcmRunPath } from './ExecutionRunnerAdapter.adapter.js';
-import { callBudgetMs, runWithinDeadline } from './OrchestratorModelDeadline.helper.js';
+import { callBudgetMs, leaseScratchDirectory, runWithinDeadline, type ScratchLease } from './OrchestratorModelDeadline.helper.js';
 
 /** The only opencode agent names an orchestrator tick may ask. */
 export const ORCHESTRATOR_OPENCODE_AGENTS = ['orchestrator-tick'] as const;
@@ -73,8 +73,6 @@ const MAX_ANSWER_BYTES = 1024 * 1024;
 /** Event lines one run may hold. */
 const MAX_EVENT_LINES = 100_000;
 
-/** Scratch directories with an ask in flight. */
-const activeScratchDirectories = new Set<string>();
 
 /** The lane-runner host fields used to address an orchestrator tick. */
 export interface OpencodeOrchestratorHost {
@@ -599,6 +597,8 @@ function unavailable(
 export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
   readonly seatId: string;
   private readonly options: ResolvedOptions;
+  /** The hold of the call in flight; at most one call per scratch directory runs, so there is one. */
+  private lease: ScratchLease | null = null;
 
   constructor(options: OpencodeOrchestratorModelAdapterOptions) {
     this.options = resolveOptions(options);
@@ -611,18 +611,20 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
     snapshotText: string;
     timeoutMs: number;
   }): Promise<OrchestratorModelResult> {
-    const scratchDir = this.options.scratchDir;
-    if (activeScratchDirectories.has(scratchDir)) {
+    // Held until the call has answered AND every step it started has settled: a late writer or run must
+    // never overlap a second call in the same scratch directory. Refused at once, nothing started.
+    const lease = leaseScratchDirectory(this.options.scratchDir);
+    if (lease === null) {
       return unavailable(this.seatId, 'transport');
     }
-    activeScratchDirectories.add(scratchDir);
+    this.lease = lease;
     try {
       return await this.askGuarded(request);
     } catch {
       // An unexpected failure before a result is a transport failure, as on the agy port.
       return unavailable(this.seatId, 'transport');
     } finally {
-      activeScratchDirectories.delete(scratchDir);
+      lease.finish();
     }
   }
 
@@ -649,8 +651,10 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
     const startedAt = Date.now();
     let result: CommandRunResult;
     try {
-      const ran = await runWithinDeadline(deadline, () =>
-        this.options.executor.run(this.argv(), this.runOptions(deadline - Date.now())),
+      const ran = await runWithinDeadline(
+        deadline,
+        () => this.options.executor.run(this.argv(), this.runOptions(deadline - Date.now())),
+        this.lease,
       );
       // An executor that ignores its own timeout is still bound by the deadline.
       result =
@@ -678,7 +682,7 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
       const rows = agentRowsOf(body);
       if (rows !== null && rows.length === 0 && attempt < AGENT_LIST_RETRIES) {
         if (deadline - Date.now() <= AGENT_LIST_RETRY_SLEEP_MS) return unavailable(this.seatId, 'timeout');
-        const slept = await runWithinDeadline(deadline, () => this.options.sleep(AGENT_LIST_RETRY_SLEEP_MS));
+        const slept = await runWithinDeadline(deadline, () => this.options.sleep(AGENT_LIST_RETRY_SLEEP_MS), this.lease);
         if (slept.kind === 'expired') return unavailable(this.seatId, 'timeout');
         continue;
       }
@@ -691,7 +695,7 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
     { readonly kind: 'read'; readonly body: unknown } | { readonly kind: 'failed'; readonly reason: 'timeout' | 'transport' }
   > {
     try {
-      const read = await runWithinDeadline(deadline, () => this.options.readAgents(this.options.scratchDir));
+      const read = await runWithinDeadline(deadline, () => this.options.readAgents(this.options.scratchDir), this.lease);
       return read.kind === 'expired' ? { kind: 'failed', reason: 'timeout' } : { kind: 'read', body: read.value };
     } catch {
       return { kind: 'failed', reason: 'transport' };
@@ -719,8 +723,10 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
     deadline: number,
   ): Promise<OrchestratorModelResult | null> {
     try {
-      const written = await runWithinDeadline(deadline, () =>
-        this.options.writeSnapshot(this.options.scratchDir, `${request.prompt}\n\n${request.snapshotText}`),
+      const written = await runWithinDeadline(
+        deadline,
+        () => this.options.writeSnapshot(this.options.scratchDir, `${request.prompt}\n\n${request.snapshotText}`),
+        this.lease,
       );
       return written.kind === 'expired' ? unavailable(this.seatId, 'timeout') : null;
     } catch {

@@ -99,7 +99,7 @@ import {
   isValidAgyModel,
   resolveBundledAgyRunPath,
 } from './AgyRunnerAdapter.adapter.js';
-import { callBudgetMs, runWithinDeadline } from './OrchestratorModelDeadline.helper.js';
+import { callBudgetMs, leaseScratchDirectory, runWithinDeadline, type ScratchLease } from './OrchestratorModelDeadline.helper.js';
 
 /** agy's read-only mode: the tick's model never edits a file and never runs a command. */
 const AGY_TICK_MODE = 'plan';
@@ -383,6 +383,8 @@ function unreportedReason(run: CommandRunResult): OrchestratorModelUnavailableRe
 
 export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
   private readonly options: AgyOrchestratorModelAdapterOptions;
+  /** The hold of the call in flight; at most one call per scratch directory runs, so there is one. */
+  private lease: ScratchLease | null = null;
 
   constructor(options: AgyOrchestratorModelAdapterOptions) {
     const refusal =
@@ -407,11 +409,20 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
     snapshotText: string;
     timeoutMs: number;
   }): Promise<OrchestratorModelResult> {
+    // Held until the call has answered AND every step it started (brief writer, run, abort) has settled:
+    // a late writer must never overwrite the brief of a second call. Refused at once, nothing started.
+    const lease = leaseScratchDirectory(this.options.scratchDir);
+    if (lease === null) {
+      return this.unavailable('transport');
+    }
+    this.lease = lease;
     try {
       return await this.askSeat(request);
     } catch {
       // The port never throws: a tick that cannot run is an unavailability.
       return this.unavailable('transport');
+    } finally {
+      lease.finish();
     }
   }
 
@@ -453,8 +464,10 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
     endAtMs: number,
   ): Promise<OrchestratorModelResult | null> {
     try {
-      const written = await runWithinDeadline(endAtMs, () =>
-        this.options.writeBrief(this.options.scratchDir, `${request.prompt}\n\n${request.snapshotText}`),
+      const written = await runWithinDeadline(
+        endAtMs,
+        () => this.options.writeBrief(this.options.scratchDir, `${request.prompt}\n\n${request.snapshotText}`),
+        this.lease,
       );
       // A writer that outlives the deadline is a timeout: the model has nothing to read.
       return written.kind === 'expired' ? this.unavailable('timeout') : null;
@@ -467,19 +480,23 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
   /** Run the pinned argv on the lane host with the agy environment allow-list. */
   private async run(runEnd: number): Promise<CommandRunResult> {
     try {
-      const ran = await runWithinDeadline(runEnd, () => {
-        // Computed when the step starts, from the end time: what is left right now.
-        const limitMs = runEnd - Date.now();
-        return this.options.executor.run(
-          agyTickArgv({ scratchDir: this.options.scratchDir, model: this.options.model, timeoutMs: limitMs }),
-          {
-            env: buildAgyRunnerEnv(undefined, { transport: this.options.transport }),
-            timeoutMs: limitMs,
-            killProcessTree: true,
-            maxBufferBytes: AGY_TICK_MAX_BUFFER_BYTES,
-          },
-        );
-      });
+      const ran = await runWithinDeadline(
+        runEnd,
+        () => {
+          // Computed when the step starts, from the end time: what is left right now.
+          const limitMs = runEnd - Date.now();
+          return this.options.executor.run(
+            agyTickArgv({ scratchDir: this.options.scratchDir, model: this.options.model, timeoutMs: limitMs }),
+            {
+              env: buildAgyRunnerEnv(undefined, { transport: this.options.transport }),
+              timeoutMs: limitMs,
+              killProcessTree: true,
+              maxBufferBytes: AGY_TICK_MAX_BUFFER_BYTES,
+            },
+          );
+        },
+        this.lease,
+      );
       // An executor that ignores its own timeout is still bound by the deadline.
       return ran.kind === 'done'
         ? ran.value
@@ -505,13 +522,16 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
    */
   private async abortRemote(endAtMs: number): Promise<void> {
     try {
-      await runWithinDeadline(endAtMs, () =>
-        this.options.executor.run([AGY_RUN_COMMAND, '--abort', '--dir', this.options.scratchDir], {
-          env: buildAgyRunnerEnv(undefined, { transport: this.options.transport }),
-          timeoutMs: Math.max(1, Math.min(AGY_ABORT_TIMEOUT_MS, endAtMs - Date.now())),
-          killProcessTree: true,
-          maxBufferBytes: AGY_ABORT_MAX_BUFFER_BYTES,
-        }),
+      await runWithinDeadline(
+        endAtMs,
+        () =>
+          this.options.executor.run([AGY_RUN_COMMAND, '--abort', '--dir', this.options.scratchDir], {
+            env: buildAgyRunnerEnv(undefined, { transport: this.options.transport }),
+            timeoutMs: Math.max(1, Math.min(AGY_ABORT_TIMEOUT_MS, endAtMs - Date.now())),
+            killProcessTree: true,
+            maxBufferBytes: AGY_ABORT_MAX_BUFFER_BYTES,
+          }),
+        this.lease,
       );
     } catch {
       // Best effort: the remote run ends at its own print timeout at the latest.

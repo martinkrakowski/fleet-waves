@@ -373,6 +373,8 @@ describe('AgyOrchestratorModelAdapter', () => {
   });
 
   test('ends the remote run when the budget is spent and keeps agy-run inside the budget', async () => {
+    // A frozen clock: the print timeout is whole minutes of what is left, so no time may pass.
+    vi.useFakeTimers({ toFake: ['Date'] });
     const executor = new FakeExecutor({ exitCode: null, errorCode: 'timeout' });
     const adapter = adapterOver(executor, new FakeWriter(), { timeoutMs: 150_000 });
 
@@ -451,7 +453,7 @@ describe('AgyOrchestratorModelAdapter', () => {
   test('bounds an executor that ignores its own timeout', async () => {
     vi.useFakeTimers();
     const hung: CommandExecutorPort = { run: () => new Promise<CommandRunResult>(() => undefined) };
-    const adapter = adapterOver(hung, new FakeWriter(), { timeoutMs: 120_000 });
+    const adapter = adapterOver(hung, new FakeWriter(), { timeoutMs: 120_000, scratchDir: '/srv/fleet/agy-scratch/hung-1' });
     const pending = adapter.ask(request({ timeoutMs: 120_000 }));
     await vi.advanceTimersByTimeAsync(121_000 + 31_000);
     expect(reasonOf(await pending)).toBe('timeout');
@@ -467,7 +469,7 @@ describe('AgyOrchestratorModelAdapter', () => {
       },
     };
     const bound = 150_000;
-    const adapter = adapterOver(hung, new FakeWriter(), { timeoutMs: bound });
+    const adapter = adapterOver(hung, new FakeWriter(), { timeoutMs: bound, scratchDir: '/srv/fleet/agy-scratch/hung-2' });
     const startedAt = Date.now();
     let settledAt: number | null = null;
     const pending = adapter.ask(request({ timeoutMs: bound })).then((result) => {
@@ -480,7 +482,11 @@ describe('AgyOrchestratorModelAdapter', () => {
     expect(reasonOf(await pending)).toBe('timeout');
     // The run, then exactly one abort, and the abort names the remote session (the scratch worktree).
     expect(calls).toHaveLength(2);
-    expect(calls[1]).toEqual([resolveBundledAgyRunPath(), '--abort', '--dir', SCRATCH]);
+    expect(calls[1]).toEqual([resolveBundledAgyRunPath(), '--abort', '--dir', '/srv/fleet/agy-scratch/hung-2']);
+    // The run and the abort never settled: the scratch directory stays held, a second call is refused at once.
+    const again = await adapter.ask(request({ timeoutMs: bound }));
+    expect(reasonOf(again)).toBe('transport');
+    expect(calls).toHaveLength(2);
     expect(settledAt).not.toBeNull();
     expect((settledAt ?? Number.POSITIVE_INFINITY) - startedAt).toBeLessThanOrEqual(bound);
   });

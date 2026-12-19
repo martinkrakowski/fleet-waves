@@ -501,7 +501,7 @@ describe('OpencodeOrchestratorModelAdapter agent permissions', () => {
     const failed = await failing.ask(REQUEST);
     expect(failed).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'transport' });
     expect(JSON.stringify(failed)).not.toContain('abc123');
-    const hanging = makeAdapter({ executor, timeoutMs: 20, readAgents: () => new Promise<unknown>(() => undefined) });
+    const hanging = makeAdapter({ executor, scratchDir: '/lane-host/scratch/hanging-read', timeoutMs: 20, readAgents: () => new Promise<unknown>(() => undefined) });
     expect(await hanging.ask(REQUEST)).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'timeout' });
     expect(executor.calls).toHaveLength(0);
   });
@@ -653,6 +653,7 @@ describe('OpencodeOrchestratorModelAdapter bounds', () => {
     vi.useFakeTimers();
     try {
       const stuckSleep = makeAdapter({
+        scratchDir: '/lane-host/scratch/stuck-sleep',
         timeoutMs: 10_000,
         readAgents: async () => ({ data: [] }),
         sleep: () => new Promise<void>(() => undefined),
@@ -661,7 +662,7 @@ describe('OpencodeOrchestratorModelAdapter bounds', () => {
       expect(await stuckSleep).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'timeout' });
 
       const hungExecutor: CommandExecutorPort = { run: () => new Promise<CommandRunResult>(() => undefined) };
-      const stuckRun = makeAdapter({ executor: hungExecutor, timeoutMs: 10_000 }).ask({ ...REQUEST, timeoutMs: 10_000 });
+      const stuckRun = makeAdapter({ executor: hungExecutor, timeoutMs: 10_000, scratchDir: '/lane-host/scratch/stuck-run' }).ask({ ...REQUEST, timeoutMs: 10_000 });
       await vi.advanceTimersByTimeAsync(11_000);
       expect(await stuckRun).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'timeout' });
     } finally {

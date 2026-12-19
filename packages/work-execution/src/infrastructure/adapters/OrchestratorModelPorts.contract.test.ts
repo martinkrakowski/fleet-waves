@@ -67,7 +67,13 @@ class RecordingExecutor implements CommandExecutorPort {
 /** What differs between the ports: how each one is built and how its answers look on the wire. */
 interface Harness {
   readonly name: string;
-  readonly make: (executor: CommandExecutorPort, seatTimeoutMs: number, writer: Writer, counts: Counts) => OrchestratorModelPort;
+  readonly make: (
+    executor: CommandExecutorPort,
+    seatTimeoutMs: number,
+    writer: Writer,
+    counts: Counts,
+    scratchDir: string,
+  ) => OrchestratorModelPort;
   /** A failed run whose stderr carries quota text next to what would otherwise be an empty answer. */
   readonly quotaBesideEmpty: Reply;
   readonly answered: (text: string) => Reply;
@@ -79,11 +85,11 @@ const AGY_EMPTY_LINE = 'agy-run: agy returned an EMPTY response; that is a faile
 
 const AGY: Harness = {
   name: 'agy',
-  make: (executor, seatTimeoutMs, writer) =>
+  make: (executor, seatTimeoutMs, writer, _counts, scratchDir) =>
     new AgyOrchestratorModelAdapter({
       seatId: 'seat',
       model: 'claude-sonnet-5-5-high',
-      scratchDir: '/lane/scratch',
+      scratchDir,
       executor,
       writeBrief: writer,
       timeoutMs: seatTimeoutMs,
@@ -104,12 +110,12 @@ const READ_ONLY = [
 
 const OPENCODE: Harness = {
   name: 'opencode',
-  make: (executor, seatTimeoutMs, writer, counts) =>
+  make: (executor, seatTimeoutMs, writer, counts, scratchDir) =>
     new OpencodeOrchestratorModelAdapter({
       seatId: 'seat',
       model: 'openrouter/minimax/minimax-m3.1-flash',
       agent: 'orchestrator-tick',
-      scratchDir: '/lane/scratch',
+      scratchDir,
       host: { transport: 'ssh', sshAlias: 'lane-host', remotePort: 4_096, authFile: '/run/auth.env' },
       executor,
       writeSnapshot: writer,
@@ -136,6 +142,16 @@ const OPENCODE: Harness = {
 
 const SEAT_BUDGET_MS = 10 * 60 * 1000;
 
+/**
+ * A scratch directory of its own for every call under test: a step that never settles holds its directory
+ * until the process ends, so cases must not share one.
+ */
+let scratchCounter = 0;
+function freshScratchDir(): string {
+  scratchCounter += 1;
+  return `/lane/scratch/${String(scratchCounter)}`;
+}
+
 function request(timeoutMs: number = SEAT_BUDGET_MS) {
   return { tickId: 'tick-1', prompt: 'Propose the next actions.', snapshotText: '{"runs":[]}', timeoutMs };
 }
@@ -155,7 +171,7 @@ async function ask(
     counts.writer += 1;
   };
   const asked = timeoutMs === undefined ? { ...request(), timeoutMs: undefined } : request(timeoutMs as number);
-  const result = await harness.make(executor, SEAT_BUDGET_MS, writer, counts).ask(asked as ReturnType<typeof request>);
+  const result = await harness.make(executor, SEAT_BUDGET_MS, writer, counts, freshScratchDir()).ask(asked as ReturnType<typeof request>);
   return { result, executor, counts };
 }
 
@@ -197,7 +213,7 @@ describe.each([AGY, OPENCODE])('the $name orchestrator model port', (harness) =>
       if (executor.calls.length === 0) {
         // One answer for "too little time", whatever the port: timeout, nothing started.
         expect(reasonOf(result)).toBe('timeout');
-        expect(counts.sleep).toBe(0);
+        expectNothingStarted(counts, executor);
       } else {
         expect(executor.calls[0]?.options?.timeoutMs ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(bound);
       }
@@ -225,7 +241,7 @@ describe.each([AGY, OPENCODE])('the $name orchestrator model port', (harness) =>
     const executor = new RecordingExecutor(harness.answered('a proposal'));
     const hung: Writer = () => new Promise<void>(() => undefined);
     const counts = newCounts();
-    const pending = harness.make(executor, SEAT_BUDGET_MS, hung, counts).ask(request());
+    const pending = harness.make(executor, SEAT_BUDGET_MS, hung, counts, freshScratchDir()).ask(request());
     await vi.advanceTimersByTimeAsync(SEAT_BUDGET_MS + 1_000);
     expect(reasonOf(await pending)).toBe('timeout');
     expect(counts.sleep).toBe(0);
@@ -238,11 +254,70 @@ describe.each([AGY, OPENCODE])('the $name orchestrator model port', (harness) =>
     const slow: Writer = async () => {
       await vi.advanceTimersByTimeAsync(120_000);
     };
-    const result = await harness.make(executor, SEAT_BUDGET_MS, slow, newCounts()).ask(request());
+    const result = await harness.make(executor, SEAT_BUDGET_MS, slow, newCounts(), freshScratchDir()).ask(request());
     expect(result.kind).toBe('answered');
     expect(executor.calls[0]?.options?.timeoutMs ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(
       SEAT_BUDGET_MS - 120_000,
     );
+  });
+});
+
+describe.each([AGY, OPENCODE])('the $name port holds its scratch directory until every step has settled', (harness) => {
+  function lateWriterCase() {
+    vi.useFakeTimers();
+    const executor = new RecordingExecutor(harness.answered('a proposal'));
+    const counts = newCounts();
+    const scratchDir = freshScratchDir();
+    let release: () => void = () => undefined;
+    const lateWrites: string[] = [];
+    const lateWriter: Writer = (_dir, text) =>
+      new Promise<void>((resolve) => {
+        release = () => {
+          lateWrites.push(text);
+          resolve();
+        };
+      });
+    const writes: string[] = [];
+    const ownWriter: Writer = async (_dir, text) => {
+      writes.push(text);
+    };
+    const first = harness.make(executor, SEAT_BUDGET_MS, lateWriter, counts, scratchDir);
+    const second = harness.make(executor, SEAT_BUDGET_MS, ownWriter, newCounts(), scratchDir);
+    return { executor, first, second, release: () => release(), writes, lateWrites };
+  }
+
+  test('refuses a second call while a timed-out writer is unsettled and runs it once the writer has settled', async () => {
+    const { executor, first, second, release, writes } = lateWriterCase();
+    const timedOut = first.ask(request());
+    await vi.advanceTimersByTimeAsync(SEAT_BUDGET_MS + 1_000);
+    expect(reasonOf(await timedOut)).toBe('timeout');
+
+    // The writer is still running: a second call is refused at once and starts nothing.
+    const refused = await second.ask({ ...request(), prompt: 'second' });
+    expect(reasonOf(refused)).toBe('transport');
+    expect(writes).toHaveLength(0);
+    expect(executor.calls).toHaveLength(0);
+
+    // The late writer settles; only then may a second call write its own brief and run.
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    const answered = await second.ask({ ...request(), prompt: 'third' });
+    expect(answered.kind).toBe('answered');
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toContain('third');
+  });
+
+  test('keeps refusing while a writer never settles', async () => {
+    const { executor, first, second, writes } = lateWriterCase();
+    const timedOut = first.ask(request());
+    await vi.advanceTimersByTimeAsync(SEAT_BUDGET_MS + 1_000);
+    expect(reasonOf(await timedOut)).toBe('timeout');
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+      expect(reasonOf(await second.ask(request()))).toBe('transport');
+    }
+    expect(writes).toHaveLength(0);
+    expect(executor.calls).toHaveLength(0);
   });
 });
 
