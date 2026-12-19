@@ -137,6 +137,8 @@ export interface RunDaemonTickDependencies {
   readonly chainAttention?: Pick<ChainAttentionPort, 'raiseChainAttention'>;
   /** The chain-sweep use case; absent registers no chain-sweep job (lane CO11). */
   readonly chainSweep?: SweepChainsPort;
+  /** The replan-digest job; absent registers no replan-digest job (lane DT13). */
+  readonly replanDigest?: DaemonJobPort;
   /** The tick clock; production real time, tests a fake. Absent means the system clock. */
   readonly now?: () => string;
   /** The tick sleep, awaited for the wake settle delay. Absent means a `setTimeout` promise. */
@@ -159,6 +161,8 @@ export interface DaemonJobRegistryDependencies {
   readonly chainAttention?: Pick<ChainAttentionPort, 'raiseChainAttention'>;
   /** The chain-sweep use case; absent registers no chain-sweep job (lane CO11). */
   readonly chainSweep?: SweepChainsPort;
+  /** The replan-digest job; absent registers no replan-digest job (lane DT13). */
+  readonly replanDigest?: DaemonJobPort;
   /** Confirms an operator halt before a halted chain-refresh refusal is recorded as skipped; absent = never skipped. */
   readonly halt?: Pick<ConductorHaltPort, 'read'>;
 }
@@ -601,7 +605,8 @@ export class DaemonJobRegistry {
    * digest keeps the first. When the chain-refresh mode is `invalid`, one skipped
    * chain-refresh job instance (CO8a) per valid repository follows the merge-pass
    * jobs; otherwise, when the chain-refresh use case is present, one real
-   * chain-refresh job instance per valid repository follows them.
+   * chain-refresh job instance per valid repository follows them. A chain-sweep
+   * job follows when configured, and the replan-digest singleton is always last.
    */
   instances(repositories: readonly DaemonRepositoryRef[]): readonly DaemonJobPort[] {
     const instances: DaemonJobPort[] = [];
@@ -661,6 +666,9 @@ export class DaemonJobRegistry {
         sweepSeen.add(repository.repoDigest);
         instances.push(new ChainSweepJob(repository, this.deps.chainSweep, parsed.jobId, parsed.leaseScope));
       }
+    }
+    if (this.deps.replanDigest !== undefined) {
+      instances.push(this.deps.replanDigest);
     }
     return instances;
   }
@@ -901,6 +909,7 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
       ...(this.deps.chainRefreshMode !== undefined ? { chainRefreshMode: this.deps.chainRefreshMode } : {}),
       ...(this.deps.chainAttention !== undefined ? { chainAttention: this.deps.chainAttention } : {}),
       ...(this.deps.chainSweep !== undefined ? { chainSweep: this.deps.chainSweep } : {}),
+      ...(this.deps.replanDigest !== undefined ? { replanDigest: this.deps.replanDigest } : {}),
       halt: this.deps.halt,
     }).instances(request.repositories);
     const plan = await this.plan(ctx, jobs);

@@ -84,6 +84,12 @@ describe('ShadowPullRunnerAdapter', () => {
     await fs.rm(stateDir, { recursive: true, force: true });
   });
 
+  // The adapter and the file ledger both give up on a slow write (the shadow path is fail-open: a ledger that
+  // does not answer in time just loses its entry). The defaults (250 ms) measure how busy the host is, not the
+  // behaviour under test, so every test that expects an entry uses the largest limit the adapters accept.
+  // The tests that pin a timeout pass their own 1 ms.
+  const PATIENT_LOCK_TIMEOUT_MS = 2_000;
+
   function decorate(
     inner: ExecutionRunnerPort,
     ledger: ShadowLedgerPort,
@@ -97,12 +103,13 @@ describe('ShadowPullRunnerAdapter', () => {
       runId: 'run-1',
       repository: 'acme/app',
       nowIso: () => NOW,
+      lockTimeoutMs: PATIENT_LOCK_TIMEOUT_MS,
       ...extra,
     });
   }
 
   function realLedger(extra: { lockTimeoutMs?: number } = {}): ShadowLedgerFileAdapter {
-    return new ShadowLedgerFileAdapter({ stateDir, ...extra });
+    return new ShadowLedgerFileAdapter({ stateDir, lockTimeoutMs: PATIENT_LOCK_TIMEOUT_MS, ...extra });
   }
 
   it('refuses mode other than shadow', () => {
@@ -218,6 +225,7 @@ describe('ShadowPullRunnerAdapter', () => {
       runId: (request) => (request.attemptId === 'attempt-1' ? 'run-resolved-1' : null),
       repository: () => 'acme/resolved',
       nowIso: () => NOW,
+      lockTimeoutMs: PATIENT_LOCK_TIMEOUT_MS,
     });
     const withoutRequestRunId = { ...REQUEST, runId: undefined } as StartRunnerSessionRequest;
     await runner.startSession(withoutRequestRunId);

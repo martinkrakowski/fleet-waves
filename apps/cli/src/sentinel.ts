@@ -634,6 +634,7 @@ export function composeSentinelRun(
   const halt = stateDir === undefined ? undefined : new ConductorHaltAdapter({ stateDir, readOnly: true });
   const lease = stateDir === undefined ? undefined : new ConductorDriverLeaseAdapter({ stateDir, readOnly: true });
   const nowMs = (): number => Date.now();
+  const passNowMs = (): number => (options.now === undefined ? Date.now() : Date.parse(options.now()));
   const unavailable = { unavailable: true } as const;
   const existence = composeWorktreeExistence(options, executor);
 
@@ -708,7 +709,8 @@ export function composeSentinelRun(
         return unavailable;
       }
       return readInvariantActiveRunWorktrees(
-        { runRepo, runJournal, attemptRepo, worktreeExistence: existence },
+        // The pass's own clock decides how old an open intent is; the wall clock is only the fallback of callers without a pass.
+        { runRepo, runJournal, attemptRepo, worktreeExistence: existence, nowMs: passNowMs },
         ms,
       );
     },

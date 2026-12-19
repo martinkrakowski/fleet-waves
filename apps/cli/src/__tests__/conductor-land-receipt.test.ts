@@ -1,12 +1,48 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AdoptLandingUseCase } from '@fleet/work-execution';
 
 import { createLandReceiptHeadPort, LAND_RECEIPT_MAX_BYTES, readReceiptFile } from '../conductor-land-receipt.js';
+
+/**
+ * The fs seam for the receipt read: `open` is wrapped so one failure can be
+ * armed for the next call — an open that rejects with a code of its own, or a
+ * handle whose `stat` throws. Every other call is the real
+ * `node:fs/promises` open, so the rest of this file keeps the real
+ * filesystem behaviour.
+ */
+const armedOpenFailure = vi.hoisted(() => ({ kind: 'none' as 'none' | 'open-error' | 'stat-throws' }));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    async open(...args: Parameters<typeof actual.open>) {
+      if (armedOpenFailure.kind === 'open-error') {
+        armedOpenFailure.kind = 'none';
+        throw Object.assign(new Error('injected open failure'), { code: 'EIO' });
+      }
+      const handle = await actual.open(...args);
+      if (armedOpenFailure.kind !== 'stat-throws') return handle;
+      armedOpenFailure.kind = 'none';
+      return {
+        stat: async () => {
+          throw new Error('injected stat failure');
+        },
+        read: handle.read.bind(handle),
+        close: handle.close.bind(handle),
+      } as unknown as Awaited<ReturnType<typeof actual.open>>;
+    },
+  };
+});
+
+/** Whether the host's own permissions can refuse an open (a root host reads everything). */
+const uid = process.getuid?.();
+const canRefuseByMode = uid !== undefined && uid !== 0;
 
 const HEAD = 'a'.repeat(40);
 const OTHER = 'b'.repeat(40);
@@ -99,6 +135,25 @@ describe('receipt head port', () => {
     const dir = tempDir();
     execFileSync('mkfifo', [join(dir, 'receipt-7')]);
     expect(await reasonOf(dir)).toBe('receipt-not-regular');
+  });
+
+  it('the receipt read reports receipt-io-error when the open or the read fails for another reason', async () => {
+    const dir = tempDir();
+    // The open fails with a code that is neither ENOENT, ELOOP nor EMLINK.
+    armedOpenFailure.kind = 'open-error';
+    expect(await readReceiptFile(dir, 7)).toEqual({ ok: false, reason: 'receipt-io-error' });
+    // A stat that throws after the open is the same refusal.
+    writeFileSync(join(dir, 'receipt-7'), `Head: ${HEAD}\n`);
+    armedOpenFailure.kind = 'stat-throws';
+    expect(await readReceiptFile(dir, 7)).toEqual({ ok: false, reason: 'receipt-io-error' });
+  });
+
+  it.skipIf(!canRefuseByMode)('the receipt read reports receipt-io-error for a file the process may not open', async () => {
+    const dir = tempDir();
+    const file = join(dir, 'receipt-7');
+    writeFileSync(file, `Head: ${HEAD}\n`);
+    chmodSync(file, 0o000);
+    expect(await readReceiptFile(dir, 7)).toEqual({ ok: false, reason: 'receipt-io-error' });
   });
 
   it('answers unavailable when the installation does not name exactly one repository', async () => {
