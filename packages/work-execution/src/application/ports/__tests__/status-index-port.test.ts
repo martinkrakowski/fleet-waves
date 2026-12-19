@@ -13,6 +13,8 @@
 //   too-large when an event field is an array'.
 // - the batch-wide hostile-input precedence in parseStatusEventBatch: 'prioritizes batch-wide
 //   hostile-input over earlier unknown-version elements with zero proxy traps'.
+// - the position independence of that precedence: 'answers hostile-input for a hostile element in any
+//   position of the batch'.
 import { types } from 'node:util';
 
 import { describe, expect, it, vi } from 'vitest';
@@ -309,6 +311,37 @@ describe('parseStatusEventBatch', () => {
     const traps = { count: 0 };
     const counted = trapCountingProxy(validEvent(), traps);
     expect(parseStatusEventBatch([validEvent({ version: 2 }), counted], isProxy)).toEqual({
+      ok: false,
+      reason: 'hostile-input',
+    });
+    expect(traps.count).toBe(0);
+  });
+
+  it('answers hostile-input for a hostile element in any position of the batch', () => {
+    const ownKey = (key: string): Rec =>
+      Object.defineProperty(validEvent(), key, {
+        value: { polluted: true },
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    const hostile = ownKey('__proto__');
+    for (const batch of [
+      [hostile, validEvent()],
+      [validEvent(), hostile],
+      [validEvent(), hostile, validEvent()],
+    ]) {
+      expect(parseStatusEventBatch(batch, isProxy)).toEqual({ ok: false, reason: 'hostile-input' });
+    }
+    // Beside an element refused for another reason, the batch is still hostile.
+    expect(parseStatusEventBatch([validEvent({ version: 2 }), hostile], isProxy)).toEqual({
+      ok: false,
+      reason: 'hostile-input',
+    });
+    // A Proxy anywhere in the batch is refused as hostile without one trap.
+    const traps = { count: 0 };
+    const counted = trapCountingProxy(validEvent(), traps);
+    expect(parseStatusEventBatch([counted, validEvent()], isProxy)).toEqual({
       ok: false,
       reason: 'hostile-input',
     });

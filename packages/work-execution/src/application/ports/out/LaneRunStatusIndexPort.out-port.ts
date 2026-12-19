@@ -140,16 +140,29 @@ export function parseLaneRunStatusRunId(raw: unknown, isProxy: IsProxy): ParseLa
 }
 
 /**
+ * The element reader's `too-large` refusal can only be a field that is not a
+ * primitive: the batch snapshot already bounded every element, so a size
+ * failure that is left is the shape of a field, not the size of the batch.
+ */
+function elementRefusalReason(reason: StatusValidationReason): StatusValidationReason {
+  return reason === 'too-large' ? 'malformed' : reason;
+}
+
+/**
  * Parses an untrusted event batch; one refused element refuses the whole batch,
  * so no partial batch is ever returned. The detector is checked before `raw` is
- * touched, and the result never echoes an input value. A hostile element
- * refuses the whole batch as `hostile-input` before any element-level refusal
- * is reported, so a hostile batch is never answered with an earlier element's
- * refusal, and an element field that is not a primitive is `malformed`, never
- * `too-large`: the batch snapshot already bounded every element, so the only
- * size failure left is a field shape. Cost is O(E) for
- * E <= STATUS_REDUCE_MAX_EVENTS_PER_CHUNK, at most 16_384 nodes of at most 256
- * characters.
+ * touched, and the result never echoes an input value.
+ *
+ * The refusal precedence of the hostile class does not depend on the order the
+ * elements arrive in: a hostile element answers the whole batch as
+ * `hostile-input`, whatever the other elements carry, so a batch that carries
+ * a prototype-polluting key or a Proxy is never answered with another
+ * element's refusal. An element field that is not a primitive is `malformed`,
+ * never `too-large`.
+ *
+ * Cost: the one batch snapshot (at most 16_384 nodes of at most 256
+ * characters) plus one bounded element read (at most 64 nodes) per element,
+ * for E <= STATUS_REDUCE_MAX_EVENTS_PER_CHUNK elements.
  */
 export function parseStatusEventBatch(raw: unknown, isProxy: IsProxy): ParseStatusEventBatchResult {
   if (typeof isProxy !== 'function') {
@@ -180,19 +193,16 @@ export function parseStatusEventBatch(raw: unknown, isProxy: IsProxy): ParseStat
   let refusal: StatusValidationReason | undefined;
   for (const element of list as readonly unknown[]) {
     const read = readStatusEvent(element, isProxy);
-    if (!read.ok) {
-      // A hostile element answers the whole batch, never an earlier element's
-      // refusal: the batch is hostile whatever order its elements arrive in.
-      if (read.reason === 'hostile-input') {
-        return Object.freeze({ ok: false as const, reason: 'hostile-input' as const });
-      }
-      // The batch snapshot already bounded the element, so a `too-large`
-      // refusal from the element reader can only be a field that is not a
-      // primitive: that is a shape error, not a size error.
-      refusal ??= read.reason === 'too-large' ? 'malformed' : read.reason;
+    if (read.ok) {
+      parsed.push(read.value);
       continue;
     }
-    parsed.push(read.value);
+    // A hostile element answers the whole batch, never another element's
+    // refusal: the batch is hostile in every order its elements arrive in.
+    if (read.reason === 'hostile-input') {
+      return Object.freeze({ ok: false as const, reason: 'hostile-input' as const });
+    }
+    refusal ??= elementRefusalReason(read.reason);
   }
   if (refusal !== undefined) {
     return Object.freeze({ ok: false as const, reason: refusal });
