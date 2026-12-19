@@ -26,6 +26,7 @@ import { manifestExpectedArtifacts, manifestPositiveInteger, manifestTimeLimitSe
 import { performFixPrepare } from './review-fix.js';
 import { parkSpentOneWayKey } from './merge.js';
 import { isDirtyWorktreeDetail, lastDispatchLeftDirtyWorktree, lastStopLeftTimedOutSeat } from './dirty-handover.js';
+import { fixSeatExpressible } from '../../../domain/fix-seat-expressibility.js';
 
 function latestAttemptRecordOf(gathered: GatheredLaneRunFacts): AttemptRecord | null {
   for (let index = gathered.attemptRecords.length - 1; index >= 0; index -= 1) {
@@ -306,6 +307,7 @@ function fixSeatPlanCheck(
 export function fixSeatForDispatch(
   latest: AttemptRecord,
   manifest: Record<string, unknown> | null,
+  isProxy: AdvanceStepContext['deps']['isProxy'] = undefined,
 ): FixSeatForDispatch {
   const planned = fixSeatPlanCheck(latest);
   if (planned.kind !== 'seat') {
@@ -324,11 +326,12 @@ export function fixSeatForDispatch(
     : 'opencode';
   const assignmentAgent = typeof assignment['agent'] === 'string' ? assignment['agent'].trim() : '';
   const assignmentVariant = typeof assignment['variant'] === 'string' ? assignment['variant'] : null;
-  const seatTool = (selection.tool ?? '').trim() === '' ? 'opencode' : (selection.tool as string).trim();
-  if (
-    seatTool !== assignmentTool ||
-    ((selection.agent ?? '').trim() === '' && assignmentAgent !== '')
-  ) {
+  const expressibility = fixSeatExpressible(
+    { tool: assignmentTool, agent: assignmentAgent },
+    { tool: selection.tool ?? null, agent: selection.agent ?? null },
+    isProxy ?? (() => false),
+  );
+  if (expressibility.kind === 'refused') {
     return { kind: 'refused', detail: 'seat-not-expressible' };
   }
   // KF-26: a fix seat whose variant is unset while the assignment sets one is
@@ -777,7 +780,7 @@ export async function performDispatch(ctx: AdvanceStepContext,
   // tool, and the park after the budget is `dispatch-inputs-unreadable`, never `seat-not-expressible`.
   const fixSeat = escalationGuardedSeat(
     ctx, record, facts, latest,
-    classified.kind === 'manifest-unreadable' ? fixSeatPlanCheck(latest) : fixSeatForDispatch(latest, manifest),
+    classified.kind === 'manifest-unreadable' ? fixSeatPlanCheck(latest) : fixSeatForDispatch(latest, manifest, ctx.deps.isProxy),
   );
   // RSTPARK1a: a read that threw or returned null (an ssh exit 255 does) is
   // transient. Wait up to FROZEN_MANIFEST_UNREADABLE_MAX_RETRIES passes,
