@@ -61,6 +61,8 @@ export interface OrchestratorSessionRepositoryAdapterOptions {
   readonly fileName?: string;
   /** Emitter for post-save change signals; defaults to a no-op adapter. */
   readonly changeSignal?: ChangeSignalPort;
+  /** The clock that judges which other sessions are live at a save; defaults to the system clock. */
+  readonly now?: () => string;
 }
 
 const DEFAULT_FILE_NAME = "orchestrators.json";
@@ -90,18 +92,21 @@ function copy(stored: StoredOrchestratorSession): StoredOrchestratorSession {
 /**
  * The row written to `orchestrators.json`. A default role (`observer`) and an empty topic list are
  * left out, so a row that sets neither stays readable by an older build; the reader stores
- * `observer` and `[]` for an absent value. A primary, a shadow or a non-empty topic list is
- * written, and an older build refuses such a row as invalid store data.
+ * `observer` and `[]` for an absent value. A live primary, shadow or non-empty topic list is
+ * written, and an older build refuses such a row as invalid store data; a retired row never has them.
  */
 function toStoredRow(stored: StoredOrchestratorSession): StoredOrchestratorSession {
   const { session, revision } = copy(stored);
   const { role, topics, ...rest } = session;
+  // A retired row never carries the two keys: it no longer holds a role, and a store whose
+  // sessions are all retired is readable by an older build.
+  const live = session.status !== 'retired';
   return {
     revision,
     session: {
       ...rest,
-      ...(role !== undefined && role !== 'observer' ? { role } : {}),
-      ...(topics !== undefined && topics.length > 0 ? { topics } : {}),
+      ...(live && role !== undefined && role !== 'observer' ? { role } : {}),
+      ...(live && topics !== undefined && topics.length > 0 ? { topics } : {}),
     },
   };
 }
@@ -559,6 +564,10 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
     this.changeSignal = options.changeSignal ?? new NoopChangeSignalAdapter();
   }
 
+  private nowIso(): string {
+    return (this.options.now ?? (() => new Date().toISOString()))();
+  }
+
   get signalEmitFailures(): number {
     return this.signalEmitFailuresCount;
   }
@@ -603,10 +612,10 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
         );
       }
       assertNoActiveIdentityConflict(this.inMemorySessions, validated);
-      const admission = assessPeerRoleAdmission(
+      const admission = validated.status === 'retired' ? { ok: true as const } : assessPeerRoleAdmission(
         validated,
         [...this.inMemorySessions.values()].map((s) => s.session),
-        validated.lastHeartbeatIso,
+        this.nowIso(),
       );
       if (!admission.ok) {
         if (admission.reason === 'role-taken') {
@@ -653,10 +662,10 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
         );
       }
       assertNoActiveIdentityConflict(records, validated);
-      const admission = assessPeerRoleAdmission(
+      const admission = validated.status === 'retired' ? { ok: true as const } : assessPeerRoleAdmission(
         validated,
         [...records.values()].map((s) => s.session),
-        validated.lastHeartbeatIso,
+        this.nowIso(),
       );
       if (!admission.ok) {
         if (admission.reason === 'role-taken') {

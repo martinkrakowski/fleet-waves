@@ -16,7 +16,10 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { HeartbeatOrchestratorSessionUseCase } from '../../application/use-cases/HeartbeatOrchestratorSessionUseCase.use-case.js';
+import { RetireOrchestratorSessionUseCase } from '../../application/use-cases/RetireOrchestratorSessionUseCase.use-case.js';
 import { OrchestratorSession } from '../../domain/entities/OrchestratorSession.js';
+import { ORCHESTRATOR_SESSION_REQUIRED_KEYS } from '../../domain/orchestrator-session-records.js';
 import type { OrchestratorSessionRecord } from '../../domain/orchestrator-session-records.js';
 import {
   OrchestratorSessionIdentityAlreadyActiveError,
@@ -36,7 +39,7 @@ function tempDir(): string {
 }
 
 function fileAdapter(dir: string): OrchestratorSessionRepositoryAdapter {
-  return new OrchestratorSessionRepositoryAdapter({ stateDir: dir });
+  return new OrchestratorSessionRepositoryAdapter({ stateDir: dir, now: () => NOW });
 }
 
 function identityFor(
@@ -459,5 +462,91 @@ describe('one active session per conductor identity (real adapter, temp dir)', (
       (entry) => entry.session.orchestratorId,
     );
     expect(retired).toEqual(['orch-legacy-lapsed']);
+  });
+});
+
+describe('role admission across retire, heartbeat and rollback (real adapter, temp dir)', () => {
+  const LATER = '2026-10-27T10:05:00.000Z';
+
+  /** One adapter whose clock the test moves; the use cases read the same clock. */
+  function movableStore(dir: string) {
+    let nowIso = NOW;
+    const adapter = new OrchestratorSessionRepositoryAdapter({ stateDir: dir, now: () => nowIso });
+    const clock = { nowIso: () => nowIso };
+    return {
+      adapter,
+      setNow: (value: string) => {
+        nowIso = value;
+      },
+      heartbeat: new HeartbeatOrchestratorSessionUseCase({ sessionRepo: adapter, clock }),
+      retire: new RetireOrchestratorSessionUseCase({ sessionRepo: adapter, clock }),
+    };
+  }
+
+  it('a lapsed primary whose slot was taken can still be retired, and its retiring save is never refused', async () => {
+    const store = movableStore(tempDir());
+    await store.adapter.save(roleRecord('orch-primary-1', 'primary', ['proj-a']), 0);
+    store.setNow(LATER); // the first primary's lease has lapsed
+    await store.adapter.save(
+      { ...roleRecord('orch-primary-2', 'primary', ['proj-a']), lastHeartbeatIso: LATER, leaseUntilIso: '2026-10-27T10:06:30.000Z' },
+      0,
+    );
+    const result = await store.retire.retireOrchestratorSession({ orchestratorId: 'orch-primary-1' }, 'role-token');
+    expect(result).toMatchObject({ outcome: 'retired' });
+    expect(await activeIds(store.adapter)).toEqual(['orch-primary-2']);
+  });
+
+  it('a heartbeat of a lapsed primary or shadow whose slot was taken answers a typed refusal and takes nothing back', async () => {
+    const store = movableStore(tempDir());
+    await store.adapter.save(roleRecord('orch-primary-1', 'primary', ['proj-a']), 0);
+    for (let index = 0; index < 4; index += 1) {
+      await store.adapter.save(roleRecord(`orch-shadow-${index}`, 'shadow', ['proj-s']), 0);
+    }
+    store.setNow(LATER);
+    const live = (id: string, role: 'primary' | 'shadow', project: string): OrchestratorSessionRecord => ({
+      ...roleRecord(id, role, [project]),
+      lastHeartbeatIso: LATER,
+      leaseUntilIso: '2026-10-27T10:06:30.000Z',
+    });
+    await store.adapter.save(live('orch-primary-2', 'primary', 'proj-a'), 0);
+    // The four original shadows are lapsed; four new live shadows fill the project again.
+    for (let index = 0; index < 4; index += 1) {
+      await store.adapter.save(live(`orch-shadow-new-${index}`, 'shadow', 'proj-s'), 0);
+    }
+    expect(await store.heartbeat.heartbeatOrchestratorSession({ orchestratorId: 'orch-primary-1' }, 'role-token')).toEqual({
+      outcome: 'refused',
+      reason: 'role-taken',
+    });
+    expect(await store.heartbeat.heartbeatOrchestratorSession({ orchestratorId: 'orch-shadow-0' }, 'role-token')).toEqual({
+      outcome: 'refused',
+      reason: 'shadow-cap',
+    });
+    expect(await activeIds(store.adapter)).not.toContain('orch-primary-1-renewed');
+    const stored = await store.adapter.get('orch-primary-1');
+    expect(stored?.session.leaseUntilIso).toBe('2026-10-27T10:01:00.000Z');
+  });
+
+  it('retired rows carry neither role nor topics, so a store of retired sessions reads with the thirteen original keys', async () => {
+    const dir = tempDir();
+    const store = movableStore(dir);
+    await store.adapter.save({ ...roleRecord('orch-shadow-1', 'shadow', ['proj-a']), topics: ['gate-failed'] }, 0);
+    await store.adapter.save(roleRecord('orch-primary-1', 'primary', ['proj-b']), 0);
+    const live = JSON.parse(await fs.readFile(join(dir, 'orchestrators.json'), 'utf8')) as { session: Record<string, unknown> }[];
+    expect(live.some((row) => 'role' in row.session)).toBe(true);
+    await store.retire.retireOrchestratorSession({ orchestratorId: 'orch-shadow-1' }, 'role-token');
+    await store.retire.retireOrchestratorSession({ orchestratorId: 'orch-primary-1' }, 'role-token');
+    const rows = JSON.parse(await fs.readFile(join(dir, 'orchestrators.json'), 'utf8')) as { session: Record<string, unknown> }[];
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      // What an older reader accepts: exactly the original keys, nothing else.
+      expect(Object.keys(row.session).sort()).toEqual([...ORCHESTRATOR_SESSION_REQUIRED_KEYS].sort());
+      expect(row.session.status).toBe('retired');
+    }
+    // The new build still reads them, as observers with no topics.
+    const reread = await new OrchestratorSessionRepositoryAdapter({ stateDir: dir, now: () => NOW }).list();
+    expect(reread.map((entry) => [entry.session.role, entry.session.topics])).toEqual([
+      ['observer', []],
+      ['observer', []],
+    ]);
   });
 });
