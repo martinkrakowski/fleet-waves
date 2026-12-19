@@ -158,10 +158,18 @@ describe('GateSequence start', () => {
   }, 20_000);
 
   it('keeps every key off argv, the environment, the files and the process listing', async () => {
-    const commands = [command(0, 'sleep 2'), command(1, 'true')];
+    const seen = join(base, 'seen');
+    const capture = `mkdir "${seen}"; tr '\\000' '\\n' < /proc/$$/environ > "${seen}/environ"; cat /proc/[0-9]*/cmdline > "${seen}/argv" 2>/dev/null; sleep 2`;
+    const commands = [command(0, capture), command(1, 'true')];
     await jobs.startSequence(request(commands));
-    await sleep(700);
+    await sleep(900);
     const keys = commands.map((c) => c.key);
+    for (const name of ['environ', 'argv']) {
+      const text = readFileSync(join(seen, name), 'utf8');
+      for (const key of keys) {
+        expect(text.includes(key), name).toBe(false);
+      }
+    }
     const processes = readdirSync('/proc').filter((name) => /^\d+$/.test(name));
     for (const pid of processes) {
       let cmdline = '';
@@ -193,16 +201,33 @@ describe('GateSequence start', () => {
     }
   }, 20_000);
 
-  it('writes n and the worktree as the last field of meta and reads a worktree path with spaces whole', async () => {
+  it('keeps meta at the three fields every job has and writes n and the worktree to the plan file, worktree last', async () => {
     await jobs.startSequence(request([command(0, 'sleep 1'), command(1, 'true'), command(2, 'true')]));
     const meta = readFileSync(join(supervisorDir(), 'meta'), 'utf8').trim();
-    const match = /^(\d+) (\d+) ([0-9a-f]{64}) (\d+) (.*)$/.exec(meta);
-    expect(match).not.toBeNull();
-    expect(match?.[3]).toBe(RUN_ID);
-    expect(match?.[4]).toBe('3');
-    expect(match?.[5]).toBe(worktree);
+    expect(meta).toMatch(/^\d+ \d+ [0-9a-f]{64}$/);
+    expect(meta.split(' ')[2]).toBe(RUN_ID);
+    const plan = readFileSync(join(supervisorDir(), 'plan'), 'utf8').trim();
+    expect(plan).toBe('3 ' + worktree);
     expect(worktree).toContain(' ');
     await waitEnded();
+  }, 20_000);
+
+  it('is listed by the unchanged job listing together with its commands', async () => {
+    await jobs.startSequence(request([command(0, 'true'), command(1, 'sleep 1'), command(2, 'true')]));
+    await sleep(500);
+    const listing = await jobs.listJobs();
+    expect(listing.ok).toBe(true);
+    if (listing.ok) {
+      const refs = listing.jobs.map((job) => job.jobRef).sort();
+      expect(refs).toContain(sequenceSupervisorRef(HASH));
+      expect(refs).toContain(`${HASH}-c0`);
+    }
+    await waitEnded();
+  }, 20_000);
+
+  it('reads a command that exits 71 as failed, never as refused', async () => {
+    await jobs.startSequence(request([command(0, 'exit 71'), command(1, 'true')]));
+    expect(await waitEnded()).toMatch(/^failed \d+ 0 71$/);
   }, 20_000);
 
   it('re-attaches the same run id after a lost start answer without starting twice', async () => {
@@ -218,7 +243,14 @@ describe('GateSequence start', () => {
     expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
   }, 20_000);
 
-  it('refuses with a typed word and writes nothing on a low ptrace scope, an unwritable root, a foreign directory or a bad request', async () => {
+  it('refuses with a typed word and writes nothing on a missing tool, a low ptrace scope, an unwritable root or a foreign directory', async () => {
+    const toolless = new DetachedGateJobs(new LocalExecutor(), { root, ptraceScopeFile: ptrace, sequenceToolDirs: [join(base, 'no-tools')] });
+    expect(await toolless.startSequence(request([command(0, 'true'), command(1, 'true')]))).toEqual({
+      ok: false,
+      reason: 'no-trusted-tools',
+    });
+    expect(existsSync(root)).toBe(false);
+
     writeFileSync(ptrace, '0\n');
     expect(await jobs.startSequence(request([command(0, 'true'), command(1, 'true')]))).toEqual({
       ok: false,

@@ -461,6 +461,8 @@ export interface DetachedGateJobsOptions {
   readonly root?: string;
   /** The ptrace-scope file the wrapper requires to read 1 or more; default the kernel's Yama file. */
   readonly ptraceScopeFile?: string;
+  /** The directories gate sequences look their trusted tools up in; default `/usr/bin` and `/bin`. Tests only. */
+  readonly sequenceToolDirs?: readonly string[];
   /** The clock for the overdue check of a verb answer; default `Date.now`. */
   readonly nowMs?: () => number;
   /** The repository name the host agent knows; a start goes over the `gate.start` verb only when it is set. */
@@ -940,7 +942,12 @@ export class DetachedGateJobs {
     if (!isValidSequenceStart(request)) {
       return { ok: false, reason: 'sequence-invalid' };
     }
-    const { argv, input } = sequenceStartArgs(request, this.options.root ?? '', this.options.ptraceScopeFile ?? DEFAULT_PTRACE_FILE);
+    const { argv, input } = sequenceStartArgs(
+      request,
+      this.options.root ?? '',
+      this.options.ptraceScopeFile ?? DEFAULT_PTRACE_FILE,
+      this.options.sequenceToolDirs,
+    );
     let status: CommandRunResult;
     try {
       status = await this.executor.run(argv, { timeoutMs: 60_000, maxBufferBytes: 64 * 1024, input });
