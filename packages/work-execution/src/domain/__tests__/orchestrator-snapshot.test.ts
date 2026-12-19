@@ -109,6 +109,20 @@ describe('orchestrator snapshot', () => {
     expect(result.snapshot.dropped).toBe(4);
   });
 
+  it('keeps a tier or path label and does not count it as dropped', () => {
+    const result = buildOrchestratorSnapshot(
+      input({ openPrs: [pullRequest({ labels: ['tier:2', 'chain/name', 'not valid!'] })] }),
+      types.isProxy,
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    expect(result.snapshot.openPrs[0]?.labels).toEqual(['tier:2', 'chain/name']);
+    expect(result.snapshot.dropped).toBe(1);
+  });
+
   it('cuts lists at their caps and flags the snapshot truncated', () => {
     expect([
       ORCHESTRATOR_SNAPSHOT_RUNS_MAX,

@@ -107,6 +107,8 @@ const MALFORMED_INPUT: OrchestratorSnapshotBuildResult = Object.freeze({
 
 const RUN_ID_PATTERN = /^run-[0-9A-Z]{26}$/;
 const GENERIC_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/** A repository label: the id characters plus `:` and `/`, so `tier:2` and `chain/name` stay readable. */
+const LABEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const LANE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{0,31}$/;
 const SHA_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -551,7 +553,7 @@ function projectPullRequestLabels(labels: readonly unknown[]): { readonly labels
       dropped += 1;
       continue;
     }
-    const redacted = redactedIdentifier(label, GENERIC_ID_PATTERN);
+    const redacted = redactedIdentifier(label, LABEL_PATTERN);
     if (redacted === null) {
       dropped += 1;
       continue;
