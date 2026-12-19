@@ -5,7 +5,7 @@
  * removes its worktree, and deletes its sibling branch. Never deletes
  * `fleet/<runId>`, never touches the winner or a non-fan-out run, and
  * refuses without side effects when `run.fanOut !== 'best-of-n'`.
- * It records no run-journal row (FANOUT-7b adds the stop intent and result rows).
+ * It records the stop intent and its result in the run journal when one is wired.
  */
 
 import { snapshotPlainData, type IsProxy } from '@fleet/shared';
@@ -13,6 +13,7 @@ import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 import type {
   AttemptFanOutRole,
   AttemptRecord,
+  AttemptRunnerRecord,
 } from '../../domain/execution-records.js';
 import {
   resolveAttemptFanOutRole,
@@ -23,6 +24,14 @@ import {
   LANE_RUN_ID_PATTERN,
   resolveLaneRunFanOutMode,
 } from '../../domain/lane-run-records.js';
+import { isNonFinalLaneRunOutcome } from '../../domain/lane-run-journal.js';
+import type { LaneRunJournalOutcome } from '../../domain/lane-run-journal.js';
+import { buildLaneRunStepKey } from '../../domain/lane-run-keys.js';
+import {
+  laneRunIntentEntry,
+  laneRunResultEntry,
+} from '../../domain/lane-run-step-facts.js';
+import type { LaneRunResultReasonCode } from '../../domain/lane-run-step-facts.js';
 import { isCalendarDateTime } from '../../domain/plain-record-reads.js';
 import { ATTEMPT_ID_PATTERN } from '../../domain/start-incomplete-fact.js';
 import type { CancelPreparedAttemptPort } from '../ports/in/CancelPreparedAttemptPort.in-port.js';
@@ -34,6 +43,7 @@ import type {
 } from '../ports/in/CancelFanOutCandidatePort.in-port.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
+import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
@@ -52,8 +62,14 @@ export interface CancelFanOutCandidateDependencies {
   readonly cancelPreparedAttempt: CancelPreparedAttemptPort;
   readonly workspace: Pick<
     WorkspacePort,
-    'removeFanOutCandidateWorktree' | 'deleteSiblingBranch' | 'inspectWorktree'
+    | 'removeFanOutCandidateWorktree'
+    | 'deleteSiblingBranch'
+    | 'inspectWorktree'
+    | 'inspectWorktreeForRemoval'
+    | 'archiveWorktreeHead'
   >;
+  readonly runJournal?: Pick<LaneRunJournalPort, 'append' | 'listForKey'>;
+  readonly newUlid?: () => string;
   readonly isProxy: IsProxy;
 }
 
@@ -81,6 +97,59 @@ interface DecodedRequest {
   readonly round: number | undefined;
   readonly seatIndex: number | undefined;
   readonly gracePeriodSeconds: number;
+}
+
+interface StopJournalContext {
+  readonly key: string;
+  readonly hasFinalResult: boolean;
+  readonly newUlid: () => string;
+}
+
+interface JournalContext {
+  readonly runJournal: Pick<LaneRunJournalPort, 'append' | 'listForKey'>;
+  readonly newUlid: () => string;
+}
+
+type KeepSiblingHeadResult =
+  | { readonly ok: true; readonly detail: string }
+  | {
+      readonly ok: false;
+      readonly reason:
+        | 'not-configured'
+        | 'worktree-has-unsaved-work'
+        | 'worktree-state-unreadable'
+        | 'head-not-kept';
+    };
+
+function defaultRefForProfile(profile: { readonly defaultBranch?: string | null }): string {
+  const branch =
+    typeof profile.defaultBranch === 'string' && profile.defaultBranch !== ''
+      ? profile.defaultBranch
+      : 'main';
+  return branch === 'main'
+    ? 'refs/remotes/origin/main'
+    : `refs/remotes/origin/${branch}`;
+}
+
+/** The journal detail names both the kept head and the ref the workspace returned. */
+function keptHeadDetail(head: string, ref: string): string {
+  const head12 = head.slice(0, 12);
+  const normalizedRef = ref
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  const prefix = `head-${head12}-`;
+  const available = 64 - prefix.length;
+  const withoutArchivePrefix = normalizedRef.startsWith('refs-archive-')
+    ? normalizedRef.slice('refs-archive-'.length)
+    : normalizedRef;
+  const detailRef =
+    normalizedRef.length <= available
+      ? normalizedRef
+      : withoutArchivePrefix.length <= available
+        ? withoutArchivePrefix
+        : normalizedRef.slice(0, available);
+  return `${prefix}${detailRef}`;
 }
 
 /** A recorded path: a non-empty string without a NUL byte. */
@@ -223,7 +292,48 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
     if (siblingBranch !== null && typeof deleteBranch !== 'function') {
       return { outcome: 'refused', reason: 'not-configured' };
     }
+    const inspectForRemoval = this.deps.workspace.inspectWorktreeForRemoval;
+    const archiveHead = this.deps.workspace.archiveWorktreeHead;
+    if (siblingBranch !== null && typeof inspectForRemoval !== 'function') {
+      return { outcome: 'refused', reason: 'not-configured' };
+    }
+    if (siblingBranch !== null && typeof archiveHead !== 'function') {
+      return { outcome: 'refused', reason: 'not-configured' };
+    }
 
+    let stopJournal: StopJournalContext | null = null;
+    const journalContext = this.journalContext();
+    if (journalContext !== null) {
+      const stopKeyResult = buildLaneRunStepKey({
+        runId: decoded.runId,
+        round: decoded.round ?? 0,
+        step: 'stop',
+        seatIndex: decoded.seatIndex ?? attempt.seatSelection?.seatIndex ?? 0,
+        attemptOrdinal: null,
+        head12: null,
+        retry: null,
+      });
+      if (!stopKeyResult.ok) {
+        return { outcome: 'refused', reason: 'invalid-request' };
+      }
+      const begun = await this.beginStopJournal(
+        journalContext,
+        decoded.runId,
+        stopKeyResult.key,
+        decoded.attemptId,
+        decoded.nowIso,
+      );
+      if (!begun.ok) {
+        return { outcome: 'refused', reason: 'journal-refused' };
+      }
+      stopJournal = {
+        key: stopKeyResult.key,
+        hasFinalResult: begun.hasFinalResult,
+        newUlid: journalContext.newUlid,
+      };
+    }
+
+    const stopNeeded = !isTerminalAttempt(attempt);
     if (attempt.state === 'intent-recorded') {
       const cancelResult = await this.deps.cancelPreparedAttempt.cancelPreparedAttempt({
         attemptId: decoded.attemptId,
@@ -232,9 +342,23 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
       if (cancelResult.outcome === 'refused') {
         const reread = await this.deps.attemptRepo.findAttemptById(decoded.attemptId);
         if (reread === null || !isTerminalAttempt(reread)) {
+          await this.appendStopResult(
+            stopJournal,
+            decoded.runId,
+            'refused',
+            'cancel-refused',
+            decoded.nowIso,
+          );
           return { outcome: 'refused', reason: 'stop-refused' };
         }
       } else if (cancelResult.outcome !== 'cancelled') {
+        await this.appendStopResult(
+          stopJournal,
+          decoded.runId,
+          'ambiguous',
+          'stop-unconfirmed',
+          decoded.nowIso,
+        );
         return {
           outcome: 'unknown',
           attemptId: decoded.attemptId,
@@ -249,6 +373,13 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
       });
 
       if (stopResult.outcome === 'still-running') {
+        await this.appendStopResult(
+          stopJournal,
+          decoded.runId,
+          'ambiguous',
+          'stop-unconfirmed',
+          decoded.nowIso,
+        );
         return {
           outcome: 'still-running',
           attemptId: decoded.attemptId,
@@ -256,6 +387,13 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
         };
       }
       if (stopResult.outcome === 'unknown') {
+        await this.appendStopResult(
+          stopJournal,
+          decoded.runId,
+          'ambiguous',
+          'stop-unconfirmed',
+          decoded.nowIso,
+        );
         return {
           outcome: 'unknown',
           attemptId: decoded.attemptId,
@@ -265,12 +403,26 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
       if (stopResult.outcome === 'refused') {
         const reread = await this.deps.attemptRepo.findAttemptById(decoded.attemptId);
         if (reread === null || !isTerminalAttempt(reread)) {
+          await this.appendStopResult(
+            stopJournal,
+            decoded.runId,
+            'refused',
+            'cancel-refused',
+            decoded.nowIso,
+          );
           return { outcome: 'refused', reason: 'stop-refused' };
         }
       } else if (
         stopResult.outcome !== 'terminated' &&
         stopResult.outcome !== 'cancelled'
       ) {
+        await this.appendStopResult(
+          stopJournal,
+          decoded.runId,
+          'ambiguous',
+          'stop-unconfirmed',
+          decoded.nowIso,
+        );
         return {
           outcome: 'unknown',
           attemptId: decoded.attemptId,
@@ -285,6 +437,13 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
         'reason' in stopResult &&
         stopResult.reason === 'attempt re-dispatched concurrently'
       ) {
+        await this.appendStopResult(
+          stopJournal,
+          decoded.runId,
+          'refused',
+          'cancel-refused',
+          decoded.nowIso,
+        );
         return { outcome: 'refused', reason: 'attempt-redispatched' };
       }
     }
@@ -321,6 +480,32 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
       if (unsaved !== null) {
         return unsaved;
       }
+    }
+
+    let keptHead: string | null = null;
+    if (siblingBranch !== null) {
+      const siblingNumber = siblingBranch === `fleet/${run.runId}-c1` ? 1 : 2;
+      const kept = await this.keepSiblingHead({
+        repositoryRoot: clone.path,
+        worktreePath: attempt.worktreePath,
+        runId: `${run.runId}-c${siblingNumber}`,
+        defaultRef: defaultRefForProfile(profile),
+        recordedHost,
+      });
+      if (!kept.ok) {
+        if (
+          kept.reason === 'not-configured' ||
+          kept.reason === 'worktree-has-unsaved-work'
+        ) {
+          return { outcome: 'refused', reason: kept.reason };
+        }
+        return {
+          outcome: 'unknown',
+          attemptId: decoded.attemptId,
+          reason: kept.reason,
+        };
+      }
+      keptHead = kept.detail;
     }
 
     const worktreeResult = await removeWorktree.call(this.deps.workspace, {
@@ -366,6 +551,15 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
       }
     }
 
+    await this.appendStopResult(
+      stopJournal,
+      decoded.runId,
+      'completed',
+      stopNeeded ? 'stop-confirmed' : 'capacity-released',
+      decoded.nowIso,
+      keptHead,
+    );
+
     return {
       outcome: 'cancelled',
       attemptId: decoded.attemptId,
@@ -374,6 +568,168 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
       branchDeleted: siblingBranch !== null,
       deletedBranch: siblingBranch,
     };
+  }
+
+  private journalContext(): JournalContext | null {
+    const runJournal = this.deps.runJournal;
+    const newUlid = this.deps.newUlid;
+    if (runJournal === undefined || newUlid === undefined) {
+      return null;
+    }
+    return { runJournal, newUlid };
+  }
+
+  /**
+   * Record the stop intent before the stop. An existing intent is reused; a
+   * missing intent is appended even when the key already has a final result.
+   * The final result suppresses every later result row for the key.
+   */
+  private async beginStopJournal(
+    context: JournalContext,
+    runId: string,
+    key: string,
+    attemptId: string,
+    nowIso: string,
+  ): Promise<{ readonly ok: true; readonly hasFinalResult: boolean } | { readonly ok: false }> {
+    try {
+      const entries = await context.runJournal.listForKey(key);
+      const hasFinalResult = entries.some(
+        (entry) =>
+          entry.kind === 'result' &&
+          entry.key === key &&
+          !isNonFinalLaneRunOutcome(entry.outcome),
+      );
+      const hasIntent = entries.some(
+        (entry) => entry.kind === 'intent' && entry.key === key,
+      );
+      if (!hasIntent) {
+        const intent = laneRunIntentEntry(
+          context.newUlid(),
+          runId,
+          key,
+          attemptId,
+          nowIso,
+        );
+        const appended = await context.runJournal.append(intent);
+        if (appended.outcome !== 'appended') {
+          return { ok: false };
+        }
+      }
+      return { ok: true, hasFinalResult };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  /** A failed result append never changes the cleanup answer. */
+  private async appendStopResult(
+    context: StopJournalContext | null,
+    runId: string,
+    outcome: LaneRunJournalOutcome,
+    reasonCode: LaneRunResultReasonCode,
+    nowIso: string,
+    detail: string | null = null,
+  ): Promise<void> {
+    if (context === null || context.hasFinalResult) {
+      return;
+    }
+    try {
+      const result = laneRunResultEntry(
+        context.newUlid(),
+        runId,
+        context.key,
+        outcome,
+        reasonCode,
+        nowIso,
+        detail,
+      );
+      await this.deps.runJournal?.append(result);
+    } catch {
+      // The cleanup answer is independent of the result row.
+    }
+  }
+
+  /** Keep a losing sibling's HEAD before its worktree and branch are removed. */
+  private async keepSiblingHead(params: {
+    readonly repositoryRoot: string;
+    readonly worktreePath: string;
+    readonly runId: string;
+    readonly defaultRef: string;
+    readonly recordedHost: AttemptRunnerRecord;
+  }): Promise<KeepSiblingHeadResult> {
+    const inspect = this.deps.workspace.inspectWorktreeForRemoval;
+    if (typeof inspect !== 'function') {
+      return { ok: false, reason: 'not-configured' };
+    }
+
+    let inspection;
+    try {
+      inspection = await inspect.call(this.deps.workspace, {
+        repositoryRoot: params.repositoryRoot,
+        worktreePath: params.worktreePath,
+        defaultRef: params.defaultRef,
+        recordedHost: params.recordedHost,
+      });
+    } catch {
+      return { ok: false, reason: 'worktree-state-unreadable' };
+    }
+    if (inspection.outcome !== 'inspected') {
+      return { ok: false, reason: 'head-not-kept' };
+    }
+
+    let head: string | null;
+    let dirty = false;
+    try {
+      const status = inspection.facts.status;
+      if (
+        !Number.isInteger(status.tracked) ||
+        !Number.isInteger(status.untracked) ||
+        !Number.isInteger(status.unmerged) ||
+        status.tracked < 0 ||
+        status.untracked < 0 ||
+        status.unmerged < 0
+      ) {
+        return { ok: false, reason: 'worktree-state-unreadable' };
+      }
+      dirty = status.tracked > 0 || status.untracked > 0 || status.unmerged > 0;
+      head = inspection.facts.head;
+    } catch {
+      return { ok: false, reason: 'worktree-state-unreadable' };
+    }
+    if (dirty) {
+      return { ok: false, reason: 'worktree-has-unsaved-work' };
+    }
+    if (head === null || !/^[0-9a-f]{40,64}$/.test(head)) {
+      return { ok: false, reason: 'head-not-kept' };
+    }
+
+    const archive = this.deps.workspace.archiveWorktreeHead;
+    if (typeof archive !== 'function') {
+      return { ok: false, reason: 'not-configured' };
+    }
+    let archived;
+    try {
+      archived = await archive.call(this.deps.workspace, {
+        repositoryRoot: params.repositoryRoot,
+        runId: params.runId,
+        head,
+        defaultRef: params.defaultRef,
+        writeRef: true,
+        recordedHost: params.recordedHost,
+      });
+    } catch {
+      return { ok: false, reason: 'head-not-kept' };
+    }
+    if (archived.outcome === 'published') {
+      return { ok: true, detail: keptHeadDetail(head, 'published') };
+    }
+    if (archived.outcome === 'patch-equivalent') {
+      return { ok: true, detail: keptHeadDetail(head, 'patch-equivalent') };
+    }
+    if (archived.outcome === 'archived' && typeof archived.ref === 'string' && archived.ref !== '') {
+      return { ok: true, detail: keptHeadDetail(head, archived.ref) };
+    }
+    return { ok: false, reason: 'head-not-kept' };
   }
 
   /** Null when the worktree holds no uncommitted or untracked path; else the answer that leaves it in place. */

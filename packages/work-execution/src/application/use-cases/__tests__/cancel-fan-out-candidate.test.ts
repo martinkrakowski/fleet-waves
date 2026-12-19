@@ -13,6 +13,8 @@ import type {
   WorkOrderRecord,
 } from '../../../domain/execution-records.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
+import { laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import type { CancelPreparedAttemptPort } from '../../ports/in/CancelPreparedAttemptPort.in-port.js';
 import type {
   CancelPreparedAttemptRequest,
@@ -29,6 +31,7 @@ import type {
 } from '../../ports/in/StopAttemptPort.in-port.js';
 import type { AttemptRepositoryPort } from '../../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../../ports/out/ExecutionJournalPort.out-port.js';
+import type { LaneRunJournalPort } from '../../ports/out/LaneRunJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../../ports/out/LaneRunRepositoryPort.out-port.js';
 import type {
   ProjectProfileReadPort,
@@ -36,13 +39,18 @@ import type {
 } from '../../ports/out/ProjectProfileReadPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type {
+  ArchiveWorktreeHeadRequest,
+  ArchiveWorktreeHeadResult,
   DeleteSiblingBranchRequest,
   DeleteSiblingBranchResult,
+  InspectWorktreeForRemovalRequest,
+  InspectWorktreeForRemovalResult,
   RemoveFanOutCandidateWorktreeRequest,
   RemoveFanOutCandidateWorktreeResult,
   WorkspacePort,
   WorktreeInspection,
   WorktreeInspectionRequest,
+  WorktreeRemovalFacts,
 } from '../../ports/out/WorkspacePort.out-port.js';
 import {
   CancelFanOutCandidateUseCase,
@@ -53,6 +61,7 @@ const FAKE_RUN_ID = 'run-01ARZ3NDEKTSV4RRFFQ69G5FAV';
 const FAKE_ATTEMPT_ID = 'attempt-1';
 const FAKE_WINNER_ATTEMPT_ID = 'attempt-winner';
 const NOW_ISO = '2026-10-15T08:00:00.000Z';
+const STOP_KEY = `${FAKE_RUN_ID}/r0/stop/0`;
 
 interface RunRepositoryFake extends Pick<LaneRunRepositoryPort, 'get'> {
   readonly runs: Map<string, LaneRunRecord>;
@@ -78,6 +87,12 @@ interface JournalFake extends Pick<
   readonly releaseCalls: Array<{ attemptId: string; releasedAtIso: string }>;
 }
 
+interface RunJournalFake extends Pick<LaneRunJournalPort, 'append' | 'listForKey'> {
+  readonly entries: LaneRunJournalEntryRecord[];
+  readonly listCalls: string[];
+  readonly appendCalls: LaneRunJournalEntryRecord[];
+}
+
 interface ProfileReadFake extends Pick<ProjectProfileReadPort, 'readProjectProfile'> {
   readonly profiles: Map<string, ProjectProfileView>;
   readonly readCalls: string[];
@@ -93,9 +108,15 @@ interface CancelPreparedAttemptFake extends CancelPreparedAttemptPort {
 
 interface WorkspaceFake extends Pick<
   WorkspacePort,
-  'removeFanOutCandidateWorktree' | 'deleteSiblingBranch' | 'inspectWorktree'
+  | 'removeFanOutCandidateWorktree'
+  | 'deleteSiblingBranch'
+  | 'inspectWorktree'
+  | 'inspectWorktreeForRemoval'
+  | 'archiveWorktreeHead'
 > {
   readonly inspectCalls: WorktreeInspectionRequest[];
+  readonly inspectForRemovalCalls: InspectWorktreeForRemovalRequest[];
+  readonly archiveCalls: ArchiveWorktreeHeadRequest[];
   readonly removeCalls: RemoveFanOutCandidateWorktreeRequest[];
   readonly deleteCalls: DeleteSiblingBranchRequest[];
 }
@@ -106,10 +127,12 @@ interface Fixture {
   readonly attemptRepo: AttemptRepositoryFake;
   readonly workOrderRepo: WorkOrderRepositoryFake;
   readonly journal: JournalFake;
+  readonly runJournal: RunJournalFake | null;
   readonly profileRead: ProfileReadFake;
   readonly stopAttempt: StopAttemptFake;
   readonly cancelPreparedAttempt: CancelPreparedAttemptFake;
   readonly workspace: WorkspaceFake;
+  readonly events: string[];
 }
 
 interface FixtureOptions {
@@ -117,6 +140,8 @@ interface FixtureOptions {
   readonly attempt?: Partial<AttemptRecord>;
   readonly winner?: Partial<AttemptRecord> | null;
   readonly inspection?: Partial<WorktreeInspection> | 'throws' | 'unwired';
+  readonly removalInspection?: InspectWorktreeForRemovalResult | 'throws';
+  readonly archiveResult?: ArchiveWorktreeHeadResult | 'throws';
   readonly clone?: { readonly path: string; readonly worktreeRoot: string };
   readonly stopResult?: StopAttemptResult;
   readonly cancelResult?: CancelPreparedAttemptResult;
@@ -124,8 +149,16 @@ interface FixtureOptions {
   readonly deleteResult?: DeleteSiblingBranchResult;
   readonly omitRemoveWorktree?: boolean;
   readonly omitDeleteBranch?: boolean;
+  readonly omitInspectForRemoval?: boolean;
+  readonly omitArchiveHead?: boolean;
   readonly holdCapacity?: boolean;
   readonly releaseSucceeds?: boolean;
+  readonly omitRunJournal?: boolean;
+  readonly omitNewUlid?: boolean;
+  readonly journalEntries?: readonly LaneRunJournalEntryRecord[];
+  readonly listForKeyThrows?: boolean;
+  readonly intentAppendRefused?: boolean;
+  readonly resultAppendRefused?: boolean;
 }
 
 function storedRunner(overrides: Partial<AttemptRunnerRecord> = {}): AttemptRunnerRecord {
@@ -229,7 +262,26 @@ function storedProfile(overrides: Partial<ProjectProfileView> = {}): ProjectProf
   };
 }
 
+function storedRemovalFacts(
+  overrides: Partial<WorktreeRemovalFacts> = {},
+): WorktreeRemovalFacts {
+  return {
+    path: '/lanes/attempt-1',
+    head: 'a'.repeat(40),
+    branch: `fleet/${FAKE_RUN_ID}-c1`,
+    detached: false,
+    headOnDefault: false,
+    status: { tracked: 0, untracked: 0, unmerged: 0 },
+    locked: false,
+    inProgressOperations: [],
+    lastActivity: { iso: NOW_ISO, unknown: false },
+    sizeBytes: 1,
+    ...overrides,
+  };
+}
+
 function makeFixture(options: FixtureOptions = {}): Fixture {
+  const events: string[] = [];
   const run = storedLaneRun(options.run);
   const attempt = storedAttempt(options.attempt);
 
@@ -334,11 +386,40 @@ function makeFixture(options: FixtureOptions = {}): Fixture {
     },
   };
 
+  const runJournalEntries: LaneRunJournalEntryRecord[] = [...(options.journalEntries ?? [])];
+  const runJournalListCalls: string[] = [];
+  const runJournalAppendCalls: LaneRunJournalEntryRecord[] = [];
+  const runJournal: RunJournalFake = {
+    entries: runJournalEntries,
+    listCalls: runJournalListCalls,
+    appendCalls: runJournalAppendCalls,
+    async listForKey(key) {
+      runJournalListCalls.push(key);
+      if (options.listForKeyThrows) {
+        throw new Error('journal read failed');
+      }
+      return runJournalEntries.filter((entry) => entry.key === key);
+    },
+    async append(entry) {
+      runJournalAppendCalls.push(entry);
+      const refused =
+        (entry.kind === 'intent' && options.intentAppendRefused) ||
+        (entry.kind === 'result' && options.resultAppendRefused);
+      if (refused) {
+        return { outcome: 'refused', reason: 'invalid-entry', detail: null };
+      }
+      runJournalEntries.push(entry);
+      events.push(`journal:${entry.kind}`);
+      return { outcome: 'appended', entry };
+    },
+  };
+
   const stopCalls: StopAttemptRequest[] = [];
   const stopAttempt: StopAttemptFake = {
     calls: stopCalls,
     async stopAttempt(request) {
       stopCalls.push(request);
+      events.push('stop');
       return (
         options.stopResult ?? {
           outcome: 'cancelled',
@@ -354,6 +435,7 @@ function makeFixture(options: FixtureOptions = {}): Fixture {
     calls: cancelCalls,
     async cancelPreparedAttempt(request) {
       cancelCalls.push(request);
+      events.push('cancel');
       return (
         options.cancelResult ?? {
           outcome: 'cancelled',
@@ -367,8 +449,12 @@ function makeFixture(options: FixtureOptions = {}): Fixture {
   const removeCalls: RemoveFanOutCandidateWorktreeRequest[] = [];
   const deleteCalls: DeleteSiblingBranchRequest[] = [];
   const inspectCalls: WorktreeInspectionRequest[] = [];
+  const inspectForRemovalCalls: InspectWorktreeForRemovalRequest[] = [];
+  const archiveCalls: ArchiveWorktreeHeadRequest[] = [];
   const workspace = {
     inspectCalls,
+    inspectForRemovalCalls,
+    archiveCalls,
     removeCalls,
     deleteCalls,
   } as unknown as WorkspaceFake;
@@ -390,19 +476,67 @@ function makeFixture(options: FixtureOptions = {}): Fixture {
       };
     };
   }
+  if (options.omitInspectForRemoval !== true) {
+    workspace.inspectWorktreeForRemoval = async (request) => {
+      inspectForRemovalCalls.push(request);
+      events.push('inspect-head');
+      if (options.removalInspection === 'throws') {
+        throw new Error('removal inspection failed');
+      }
+      return (
+        options.removalInspection ?? {
+          outcome: 'inspected',
+          facts: {
+            path: request.worktreePath,
+            head: 'a'.repeat(40),
+            branch: attempt.fanOutBranch ?? null,
+            detached: false,
+            headOnDefault: false,
+            status: { tracked: 0, untracked: 0, unmerged: 0 },
+            locked: false,
+            inProgressOperations: [],
+            lastActivity: { iso: NOW_ISO, unknown: false },
+            sizeBytes: 1,
+          },
+        }
+      );
+    };
+  }
+  if (options.omitArchiveHead !== true) {
+    workspace.archiveWorktreeHead = async (request) => {
+      archiveCalls.push(request);
+      events.push('archive-head');
+      if (options.archiveResult === 'throws') {
+        throw new Error('archive failed');
+      }
+      return (
+        options.archiveResult ?? {
+          outcome: 'archived',
+          ref: `refs/archive/${request.runId}`,
+        }
+      );
+    };
+  }
   if (options.omitRemoveWorktree !== true) {
     workspace.removeFanOutCandidateWorktree = async (request) => {
       removeCalls.push(request);
+      events.push('remove-worktree');
       return options.removeResult ?? { outcome: 'removed' };
     };
   }
   if (options.omitDeleteBranch !== true) {
     workspace.deleteSiblingBranch = async (request) => {
       deleteCalls.push(request);
+      events.push('delete-branch');
       return options.deleteResult ?? { outcome: 'deleted' };
     };
   }
 
+  let ulidCounter = 0;
+  const newUlid = (): string => {
+    ulidCounter += 1;
+    return `01JC${String(ulidCounter).padStart(22, '0')}`;
+  };
   const dependencies: CancelFanOutCandidateDependencies = {
     runRepo,
     attemptRepo,
@@ -413,6 +547,8 @@ function makeFixture(options: FixtureOptions = {}): Fixture {
     cancelPreparedAttempt,
     workspace,
     isProxy: types.isProxy,
+    ...(options.omitRunJournal ? {} : { runJournal }),
+    ...(options.omitNewUlid ? {} : { newUlid }),
   };
 
   return {
@@ -421,10 +557,12 @@ function makeFixture(options: FixtureOptions = {}): Fixture {
     attemptRepo,
     workOrderRepo,
     journal,
+    runJournal: options.omitRunJournal ? null : runJournal,
     profileRead,
     stopAttempt,
     cancelPreparedAttempt,
     workspace,
+    events,
   };
 }
 
@@ -447,6 +585,8 @@ function totalPortCalls(fixture: Fixture): number {
     fixture.profileRead.readCalls.length +
     fixture.journal.listCalls.length +
     fixture.journal.releaseCalls.length +
+    (fixture.runJournal?.listCalls.length ?? 0) +
+    (fixture.runJournal?.appendCalls.length ?? 0) +
     fixture.stopAttempt.calls.length +
     fixture.cancelPreparedAttempt.calls.length +
     fixture.workspace.removeCalls.length +
@@ -486,6 +626,7 @@ function expectNothingTouched(fixture: Fixture): void {
   expect(fixture.stopAttempt.calls).toHaveLength(0);
   expect(fixture.cancelPreparedAttempt.calls).toHaveLength(0);
   expect(fixture.journal.releaseCalls).toHaveLength(0);
+  expect(fixture.runJournal?.appendCalls ?? []).toHaveLength(0);
   expect(fixture.workspace.removeCalls).toHaveLength(0);
   expect(fixture.workspace.deleteCalls).toHaveLength(0);
 }
@@ -984,5 +1125,317 @@ describe('CancelFanOutCandidateUseCase', () => {
       outcome: 'unknown',
       reason: 'branch-delete-unconfirmed',
     });
+  });
+
+  it('records the stop intent before the first stop and a final completed row after a full cleanup', async () => {
+    const fixture = makeFixture();
+
+    const result = await fixture.useCase.cancelFanOutCandidate(request());
+
+    expect(result).toMatchObject({ outcome: 'cancelled', branchDeleted: true });
+    const entries = fixture.runJournal?.entries ?? [];
+    expect(entries).toHaveLength(2);
+    expect(entries[0]).toMatchObject({
+      kind: 'intent',
+      key: STOP_KEY,
+      runId: FAKE_RUN_ID,
+      mintedId: FAKE_ATTEMPT_ID,
+    });
+    expect(entries[1]).toMatchObject({
+      kind: 'result',
+      key: STOP_KEY,
+      outcome: 'completed',
+      reasonCode: 'stop-confirmed',
+    });
+    expect(fixture.events.indexOf('journal:intent')).toBeLessThan(fixture.events.indexOf('stop'));
+    expect(fixture.events.indexOf('journal:result')).toBeGreaterThan(
+      fixture.events.indexOf('delete-branch'),
+    );
+  });
+
+  it('records a non-final ambiguous row when the stop is still-running or unknown', async () => {
+    for (const outcome of ['still-running', 'unknown'] as const) {
+      const fixture = makeFixture({
+        stopResult: {
+          outcome,
+          attempt: storedAttempt(),
+          reason: 'runner did not answer',
+        },
+      });
+
+      const result = await fixture.useCase.cancelFanOutCandidate(request());
+
+      expect(result.outcome).toBe(outcome);
+      expect(fixture.runJournal?.entries).toEqual([
+        expect.objectContaining({ kind: 'intent', key: STOP_KEY }),
+        expect.objectContaining({
+          kind: 'result',
+          key: STOP_KEY,
+          outcome: 'ambiguous',
+          reasonCode: 'stop-unconfirmed',
+        }),
+      ]);
+      expect(fixture.workspace.removeCalls).toHaveLength(0);
+      expect(fixture.workspace.deleteCalls).toHaveLength(0);
+    }
+  });
+
+  it('records a final refused row when the stop is refused on a live attempt', async () => {
+    const fixture = makeFixture({
+      stopResult: { outcome: 'refused', reason: 'attempt-terminal' } as unknown as StopAttemptResult,
+    });
+
+    const result = await fixture.useCase.cancelFanOutCandidate(request());
+
+    expectRefused(result, 'stop-refused');
+    expect(fixture.runJournal?.entries[1]).toMatchObject({
+      kind: 'result',
+      key: STOP_KEY,
+      outcome: 'refused',
+      reasonCode: 'cancel-refused',
+    });
+  });
+
+  it('leaves the intent open when the worktree removal is unknown', async () => {
+    const fixture = makeFixture({
+      removeResult: { outcome: 'partial', detail: 'directory-present' },
+    });
+
+    const result = await fixture.useCase.cancelFanOutCandidate(request());
+
+    expect(result).toMatchObject({
+      outcome: 'unknown',
+      reason: 'worktree-removal-unconfirmed',
+    });
+    expect(fixture.runJournal?.entries).toEqual([
+      expect.objectContaining({ kind: 'intent', key: STOP_KEY }),
+    ]);
+  });
+
+  it('a repeat cancel after a final row appends no second row', async () => {
+    const fixture = makeFixture();
+
+    const first = await fixture.useCase.cancelFanOutCandidate(request());
+    fixture.attemptRepo.attempts.set(
+      FAKE_ATTEMPT_ID,
+      storedAttempt({ state: 'cancelled', outcome: 'stopped' }),
+    );
+    const second = await fixture.useCase.cancelFanOutCandidate(request());
+
+    expect(first.outcome).toBe('cancelled');
+    expect(second.outcome).toBe('cancelled');
+    expect(fixture.runJournal?.entries.filter((entry) => entry.kind === 'result')).toHaveLength(1);
+    expect(fixture.runJournal?.appendCalls).toHaveLength(2);
+    expect(fixture.workspace.removeCalls).toHaveLength(2);
+    expect(fixture.workspace.deleteCalls).toHaveLength(2);
+  });
+
+  it('appends a missing intent when the key already has a final result', async () => {
+    const fixture = makeFixture({
+      journalEntries: [
+        laneRunResultEntry(
+          'existing-result',
+          FAKE_RUN_ID,
+          STOP_KEY,
+          'completed',
+          'stop-confirmed',
+          NOW_ISO,
+        ),
+      ],
+    });
+
+    const result = await fixture.useCase.cancelFanOutCandidate(request());
+
+    expect(result).toMatchObject({ outcome: 'cancelled', branchDeleted: true });
+    expect(fixture.runJournal?.appendCalls).toHaveLength(1);
+    expect(fixture.runJournal?.appendCalls[0]).toMatchObject({
+      kind: 'intent',
+      key: STOP_KEY,
+    });
+    expect(
+      fixture.runJournal?.entries.filter((entry) => entry.kind === 'result'),
+    ).toHaveLength(1);
+    expect(fixture.events.indexOf('journal:intent')).toBeLessThan(
+      fixture.events.indexOf('stop'),
+    );
+  });
+
+  it('keeps a losing sibling\'s head before its branch is deleted', async () => {
+    const fixture = makeFixture({
+      archiveResult: {
+        outcome: 'archived',
+        ref: `refs/archive/${FAKE_RUN_ID}-c1`,
+      },
+    });
+
+    const result = await fixture.useCase.cancelFanOutCandidate(request());
+
+    expect(result).toMatchObject({ outcome: 'cancelled', branchDeleted: true });
+    expect(fixture.workspace.inspectForRemovalCalls).toEqual([
+      {
+        repositoryRoot: '/clones/proj-1',
+        worktreePath: '/lanes/attempt-1',
+        defaultRef: 'refs/remotes/origin/main',
+        recordedHost: storedRunner(),
+      },
+    ]);
+    expect(fixture.workspace.archiveCalls).toEqual([
+      {
+        repositoryRoot: '/clones/proj-1',
+        runId: `${FAKE_RUN_ID}-c1`,
+        head: 'a'.repeat(40),
+        defaultRef: 'refs/remotes/origin/main',
+        writeRef: true,
+        recordedHost: storedRunner(),
+      },
+    ]);
+    expect(fixture.events.indexOf('inspect-head')).toBeLessThan(
+      fixture.events.indexOf('archive-head'),
+    );
+    expect(fixture.events.indexOf('archive-head')).toBeLessThan(
+      fixture.events.indexOf('remove-worktree'),
+    );
+    expect(fixture.events.indexOf('remove-worktree')).toBeLessThan(
+      fixture.events.indexOf('delete-branch'),
+    );
+    expect(fixture.runJournal?.entries[1]).toMatchObject({
+      kind: 'result',
+      outcome: 'completed',
+      reasonCode: 'stop-confirmed',
+      detail: `head-${'a'.repeat(12)}-refs-archive-${FAKE_RUN_ID.toLowerCase()}-c1`,
+    });
+  });
+
+  it('does not delete the branch when the head could not be kept', async () => {
+    for (const archiveResult of [
+      { outcome: 'refused', reason: 'unknown-commit' },
+      { outcome: 'unknown', reason: 'host unreachable' },
+    ] as const) {
+      const fixture = makeFixture({ archiveResult });
+
+      const result = await fixture.useCase.cancelFanOutCandidate(request());
+
+      expect(result).toEqual({
+        outcome: 'unknown',
+        attemptId: FAKE_ATTEMPT_ID,
+        reason: 'head-not-kept',
+      });
+      expect(fixture.workspace.removeCalls).toHaveLength(0);
+      expect(fixture.workspace.deleteCalls).toHaveLength(0);
+      expect(fixture.runJournal?.entries).toEqual([
+        expect.objectContaining({ kind: 'intent', key: STOP_KEY }),
+      ]);
+    }
+
+    const missingMethod = makeFixture({ omitArchiveHead: true });
+    expectRefused(
+      await missingMethod.useCase.cancelFanOutCandidate(request()),
+      'not-configured',
+    );
+    expect(missingMethod.stopAttempt.calls).toHaveLength(0);
+    expect(missingMethod.runJournal?.appendCalls).toHaveLength(0);
+  });
+
+  it('leaves a dirty or unreadable sibling in place with no final row', async () => {
+    const dirty = makeFixture({
+      removalInspection: {
+        outcome: 'inspected',
+        facts: storedRemovalFacts({
+          status: { tracked: 1, untracked: 0, unmerged: 0 },
+        }),
+      },
+    });
+    expectRefused(await dirty.useCase.cancelFanOutCandidate(request()), 'worktree-has-unsaved-work');
+    expect(dirty.workspace.archiveCalls).toHaveLength(0);
+    expect(dirty.workspace.removeCalls).toHaveLength(0);
+    expect(dirty.workspace.deleteCalls).toHaveLength(0);
+    expect(dirty.runJournal?.entries).toEqual([
+      expect.objectContaining({ kind: 'intent', key: STOP_KEY }),
+    ]);
+
+    const unreadable = makeFixture({ removalInspection: 'throws' });
+    expect(await unreadable.useCase.cancelFanOutCandidate(request())).toEqual({
+      outcome: 'unknown',
+      attemptId: FAKE_ATTEMPT_ID,
+      reason: 'worktree-state-unreadable',
+    });
+    expect(unreadable.workspace.archiveCalls).toHaveLength(0);
+    expect(unreadable.workspace.removeCalls).toHaveLength(0);
+    expect(unreadable.workspace.deleteCalls).toHaveLength(0);
+    expect(unreadable.runJournal?.entries).toEqual([
+      expect.objectContaining({ kind: 'intent', key: STOP_KEY }),
+    ]);
+  });
+
+  it('a refused intent append returns journal-refused before any stop, and an invalid step key is invalid-request before any write', async () => {
+    const refusedIntent = makeFixture({ intentAppendRefused: true });
+    expectRefused(
+      await refusedIntent.useCase.cancelFanOutCandidate(request()),
+      'journal-refused',
+    );
+    expect(refusedIntent.stopAttempt.calls).toHaveLength(0);
+    expect(refusedIntent.cancelPreparedAttempt.calls).toHaveLength(0);
+    expect(refusedIntent.journal.releaseCalls).toHaveLength(0);
+    expect(refusedIntent.workspace.removeCalls).toHaveLength(0);
+    expect(refusedIntent.workspace.deleteCalls).toHaveLength(0);
+    expect(refusedIntent.runJournal?.entries).toHaveLength(0);
+
+    const invalidKey = makeFixture({
+      attempt: {
+        seatSelection: {
+          seatIndex: 1000,
+        } as unknown as NonNullable<AttemptRecord['seatSelection']>,
+      },
+    });
+    expectRefused(
+      await invalidKey.useCase.cancelFanOutCandidate(request()),
+      'invalid-request',
+    );
+    expect(invalidKey.runJournal?.listCalls).toHaveLength(0);
+    expect(invalidKey.runJournal?.appendCalls).toHaveLength(0);
+    expect(invalidKey.stopAttempt.calls).toHaveLength(0);
+  });
+
+  it('keeps the cleanup answer when a result append fails', async () => {
+    const fixture = makeFixture({ resultAppendRefused: true });
+
+    const result = await fixture.useCase.cancelFanOutCandidate(request());
+
+    expect(result).toMatchObject({ outcome: 'cancelled', branchDeleted: true });
+    expect(fixture.runJournal?.entries).toEqual([
+      expect.objectContaining({ kind: 'intent', key: STOP_KEY }),
+    ]);
+  });
+
+  it('records capacity-released when the candidate was already terminal', async () => {
+    const fixture = makeFixture({
+      attempt: { state: 'cancelled', outcome: 'stopped' },
+    });
+
+    const result = await fixture.useCase.cancelFanOutCandidate(request());
+
+    expect(result.outcome).toBe('cancelled');
+    expect(fixture.stopAttempt.calls).toHaveLength(0);
+    expect(fixture.runJournal?.entries[1]).toMatchObject({
+      kind: 'result',
+      outcome: 'completed',
+      reasonCode: 'capacity-released',
+    });
+  });
+
+  it('refuses a journal read before any stop and keeps the old behaviour when the journal is not wired', async () => {
+    const unreadable = makeFixture({ listForKeyThrows: true });
+    expectRefused(
+      await unreadable.useCase.cancelFanOutCandidate(request()),
+      'journal-refused',
+    );
+    expect(unreadable.stopAttempt.calls).toHaveLength(0);
+
+    const unwired = makeFixture({ omitRunJournal: true });
+    expect(await unwired.useCase.cancelFanOutCandidate(request())).toMatchObject({
+      outcome: 'cancelled',
+      branchDeleted: true,
+    });
+    expect(unwired.runJournal).toBeNull();
   });
 });
