@@ -89,6 +89,9 @@ lastarg() { _n=$1; shift; _i=0
   while [ "$_i" -lt "$_n" ]; do _c=$3; shift 3; while [ "$_c" -gt 0 ]; do shift; _c=$((_c - 1)); done; _i=$((_i + 1)); done
   WT=$1; }
 METAFAIL=0; CMDPID=
+# launch REF SECS KEY ARGC then the remaining arguments of this and every later command: the first ARGC are this
+# command's own. They are rotated to the end and the rest is shifted away, so exactly the command's own ARGC
+# arguments remain (whatever the later commands' counts are).
 launch() { _ref=$1; _secs=$2; _key=$3; _argc=$4; shift 4
   _cnt=$#; _k=0
   while [ "$_k" -lt "$_argc" ]; do set -- "$@" "$1"; shift; _k=$((_k + 1)); done
@@ -245,7 +248,13 @@ function validArgvEntry(entry: unknown): boolean {
 
 /** Whether a start request is well formed; every value is checked before it reaches a command line. */
 export function isValidSequenceStart(request: SequenceStartRequest): boolean {
+  if (typeof request !== 'object' || request === null || !Array.isArray(request.commands)) {
+    return false;
+  }
   if (
+    typeof request.keyHash !== 'string' ||
+    typeof request.runId !== 'string' ||
+    typeof request.headSha !== 'string' ||
     !/^[0-9a-f]{24}$/.test(request.keyHash) ||
     !/^[0-9a-f]{64}$/.test(request.runId) ||
     !/^[0-9a-f]{40}$/.test(request.headSha) ||
@@ -261,6 +270,10 @@ export function isValidSequenceStart(request: SequenceStartRequest): boolean {
   }
   return request.commands.every(
     (command, index) =>
+      typeof command === 'object' &&
+      command !== null &&
+      typeof command.ref === 'string' &&
+      typeof command.key === 'string' &&
       JOB_REF.test(command.ref) &&
       command.ref === request.keyHash + '-c' + String(index) &&
       Number.isInteger(command.timeoutSeconds) &&

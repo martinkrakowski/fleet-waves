@@ -896,7 +896,13 @@ export class DetachedGateJobs {
    * (a repeated start with the same run id re-attaches). Never throws.
    */
   async startSequence(request: SequenceStartRequest): Promise<SequenceStartResult> {
-    if (!isValidSequenceStart(request)) {
+    let valid = false;
+    try {
+      valid = isValidSequenceStart(request);
+    } catch {
+      valid = false;
+    }
+    if (!valid) {
       return { ok: false, reason: 'sequence-invalid' };
     }
     const { argv, input } = sequenceStartArgs(
