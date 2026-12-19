@@ -67,6 +67,7 @@ export const LANE_RUN_RESULT_REASON_CODES = [
   'park-labelled', // CRI C8: the code recorded a park label (the label is the detail)
   'park-labelled-by-operator', // CRI C8: an operator recorded it; it beats a code label for the same park
   'escalation-refused', // a park's seat escalation was refused before it started (the refusal reason is the detail)
+  'provider-refused', // a runner start was refused by the provider on a park-label key (the detail is the closed provider code)
   'diff-too-large', // the collected head's review prompt exceeds what every seat of a required reviewer role can take (the detail names the sizes)
   'seat-plan-refreshed', // an operator refreshed a parked run's remaining seats (the detail names the old and new plan digests)
 ] as const;
