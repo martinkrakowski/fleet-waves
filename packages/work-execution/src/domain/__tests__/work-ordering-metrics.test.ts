@@ -1021,6 +1021,32 @@ describe('deriveWorkOrderingMetricsReport', () => {
       });
     });
 
+    it('accepts two runs with different run ids and the same work order id (a retry) and counts both', () => {
+      const result = deriveWorkOrderingMetricsReport(
+        goodInput({
+          runs: [
+            metricRun({ runId: 'run-1', workOrderId: 'wo-a', terminalState: 'stopped', parkCount: 1 }),
+            metricRun({
+              runId: 'run-2',
+              workOrderId: 'wo-a',
+              createdAtIso: '2026-12-03T00:00:00.000Z',
+              endedAtIso: '2026-12-03T06:00:00.000Z',
+              terminalState: 'merged',
+              fixRounds: 1,
+            }),
+          ],
+        }),
+        isProxy,
+      );
+      expect(result).toMatchObject({
+        ok: true,
+        report: {
+          primary: { mergedCount: 1, mergesPerDay: 1 / 7, baselineMergedCount: 0 },
+          guardRails: { laneCount: 2, parkRate: 0.5, fixRoundsPerLane: 0.5, baselineParkRate: null, anyWorse: null },
+        },
+      });
+    });
+
     it('accepts suggestion wave and position at the cap and refuses one above it', () => {
       const withWave = (wave: number, position: number): unknown =>
         deriveWorkOrderingComparison(
