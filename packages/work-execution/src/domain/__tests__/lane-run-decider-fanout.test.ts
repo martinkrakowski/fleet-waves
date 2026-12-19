@@ -1,0 +1,683 @@
+import { describe, expect, it } from 'vitest';
+import { types } from 'node:util';
+
+import {
+  FANOUT_CANDIDATE_SNAPSHOT_LIMITS,
+  FANOUT_DECIDER_MAX_CANDIDATES,
+  decideFanOutProgress,
+  type FanOutCandidateFact,
+} from '../lane-run-decider-fanout.js';
+
+const detector = (value: unknown): boolean => types.isProxy(value);
+
+type FanOutInput = Record<string, unknown>;
+
+function candidate(overrides: Partial<FanOutCandidateFact> = {}): FanOutCandidateFact {
+  return {
+    attemptId: 'attempt-0',
+    round: 0,
+    seatIndex: 0,
+    phase: 'prepared',
+    dispatchResult: 'none',
+    head12: null,
+    gate: 'none',
+    gatePassedAtIso: null,
+    gateTerminalFailed: false,
+    cancellationCleanup: 'pending',
+    ...overrides,
+  };
+}
+
+function input(overrides: Partial<FanOutInput> = {}): FanOutInput {
+  return {
+    state: 'ready',
+    tier: 1,
+    round: 0,
+    costCeilingReached: false,
+    fanOut: 'best-of-n',
+    fanOutN: 2,
+    fanOutBudgetUsd: 10,
+    fanOutWinnerAttemptId: null,
+    fanOutCandidates: [
+      candidate({ attemptId: 'attempt-0', seatIndex: 0 }),
+      candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+    ],
+    ...overrides,
+  };
+}
+
+describe('decideFanOutProgress', () => {
+  it('fan-out-progress batches up to 3 prepared attempts into dispatchAttemptIds', () => {
+    const result = decideFanOutProgress(
+      input({
+        fanOutN: 3,
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt-0', seatIndex: 0 }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+          candidate({ attemptId: 'attempt-2', seatIndex: 2 }),
+        ],
+      }),
+      detector,
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      decision: {
+        kind: 'fan-out-progress',
+        dispatchAttemptIds: ['attempt-0', 'attempt-1', 'attempt-2'],
+        collectAttemptIds: [],
+        gateAttemptIds: [],
+        cancelAttemptIds: [],
+        winnerAttemptId: null,
+      },
+    });
+  });
+
+  it('fan-out-progress returns an ended candidate in collectAttemptIds and never stalls it as facts-inconsistent', () => {
+    const result = decideFanOutProgress(
+      input({
+        state: 'collecting',
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt-ended', seatIndex: 0, phase: 'ended', dispatchResult: 'started' }),
+          candidate({ attemptId: 'attempt-running', seatIndex: 1, phase: 'running', dispatchResult: 'started' }),
+        ],
+      }),
+      detector,
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      decision: {
+        kind: 'fan-out-progress',
+        dispatchAttemptIds: [],
+        collectAttemptIds: ['attempt-ended'],
+        gateAttemptIds: [],
+        cancelAttemptIds: [],
+        winnerAttemptId: null,
+      },
+    });
+  });
+
+  it('fan-out-progress batches collected un-gated attempts into gateAttemptIds', () => {
+    const result = decideFanOutProgress(
+      input({
+        state: 'gating',
+        fanOutCandidates: [
+          candidate({
+            attemptId: 'attempt-collected',
+            seatIndex: 0,
+            phase: 'collected',
+            dispatchResult: 'started',
+          }),
+          candidate({ attemptId: 'attempt-running', seatIndex: 1, phase: 'running', dispatchResult: 'started' }),
+        ],
+      }),
+      detector,
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      decision: {
+        kind: 'fan-out-progress',
+        dispatchAttemptIds: [],
+        collectAttemptIds: [],
+        gateAttemptIds: ['attempt-collected'],
+        cancelAttemptIds: [],
+        winnerAttemptId: null,
+      },
+    });
+  });
+
+  it('winner tie-break picks earliest gatePassedAtIso then bytewise-smaller attemptId', () => {
+    const result = decideFanOutProgress(
+      input({
+        fanOutN: 3,
+        fanOutCandidates: [
+          candidate({
+            attemptId: 'attempt-later',
+            seatIndex: 0,
+            phase: 'collected',
+            dispatchResult: 'started',
+            gate: 'passed',
+            gatePassedAtIso: '2026-12-19T10:01:00.000Z',
+          }),
+          candidate({
+            attemptId: 'attempt-b',
+            seatIndex: 1,
+            phase: 'collected',
+            dispatchResult: 'started',
+            gate: 'passed',
+            gatePassedAtIso: '2026-12-19T10:00:00.000Z',
+          }),
+          candidate({
+            attemptId: 'attempt-c',
+            seatIndex: 2,
+            phase: 'collected',
+            dispatchResult: 'started',
+            gate: 'passed',
+            gatePassedAtIso: '2026-12-19T10:00:00.000Z',
+          }),
+        ],
+      }),
+      detector,
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      decision: {
+        kind: 'fan-out-progress',
+        dispatchAttemptIds: [],
+        collectAttemptIds: [],
+        gateAttemptIds: [],
+        cancelAttemptIds: [],
+        winnerAttemptId: 'attempt-b',
+      },
+    });
+  });
+
+  it('a stored winner whose candidate did not pass the gate is invalid-input', () => {
+    const result = decideFanOutProgress(
+      input({
+        fanOutWinnerAttemptId: 'attempt-0',
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt-0', seatIndex: 0 }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+        ],
+      }),
+      detector,
+    );
+
+    expect(result).toEqual({ ok: false, reason: 'invalid-input' });
+  });
+
+  it('fan-out-progress keeps a cancelled loser in cancelAttemptIds until its cleanup is complete', () => {
+    const winner = candidate({
+      attemptId: 'attempt-winner',
+      seatIndex: 0,
+      phase: 'collected',
+      dispatchResult: 'started',
+      gate: 'passed',
+      gatePassedAtIso: '2026-12-19T10:00:00.000Z',
+    });
+    const pendingCleanup = candidate({
+      attemptId: 'attempt-loser',
+      seatIndex: 1,
+      phase: 'cancelled',
+      dispatchResult: 'started',
+      cancellationCleanup: 'pending',
+    });
+
+    expect(
+      decideFanOutProgress(
+        input({
+          state: 'gating',
+          fanOutWinnerAttemptId: 'attempt-winner',
+          fanOutCandidates: [winner, pendingCleanup],
+        }),
+        detector,
+      ),
+    ).toEqual({
+      ok: true,
+      decision: {
+        kind: 'fan-out-progress',
+        dispatchAttemptIds: [],
+        collectAttemptIds: [],
+        gateAttemptIds: [],
+        cancelAttemptIds: ['attempt-loser'],
+        winnerAttemptId: 'attempt-winner',
+      },
+    });
+
+    expect(
+      decideFanOutProgress(
+        input({
+          state: 'gating',
+          fanOutWinnerAttemptId: 'attempt-winner',
+          fanOutCandidates: [
+            winner,
+            { ...pendingCleanup, cancellationCleanup: 'complete' },
+          ],
+        }),
+        detector,
+      ),
+    ).toEqual({ ok: true, decision: { kind: 'enter', to: 'brief-check' } });
+  });
+
+  it('committed winner with all losers cancelled and cleaned enters brief-check from gating', () => {
+    const result = decideFanOutProgress(
+      input({
+        state: 'gating',
+        fanOutWinnerAttemptId: 'attempt-winner',
+        fanOutCandidates: [
+          candidate({
+            attemptId: 'attempt-winner',
+            seatIndex: 0,
+            phase: 'collected',
+            dispatchResult: 'started',
+            gate: 'passed',
+            gatePassedAtIso: '2026-12-19T10:00:00.000Z',
+          }),
+          candidate({
+            attemptId: 'attempt-loser',
+            seatIndex: 1,
+            phase: 'cancelled',
+            dispatchResult: 'started',
+            cancellationCleanup: 'complete',
+          }),
+        ],
+      }),
+      detector,
+    );
+
+    expect(result).toEqual({ ok: true, decision: { kind: 'enter', to: 'brief-check' } });
+  });
+
+  it('all candidates terminally failed parks once with blocker-after-round-2 and a blocked phase alone is not terminal', () => {
+    const terminal = input({
+      state: 'gating',
+      fanOutCandidates: [
+        candidate({
+          attemptId: 'attempt-terminal',
+          seatIndex: 0,
+          phase: 'ended',
+          dispatchResult: 'started',
+          gateTerminalFailed: true,
+        }),
+        candidate({
+          attemptId: 'attempt-failed-gate',
+          seatIndex: 1,
+          phase: 'collected',
+          dispatchResult: 'started',
+          gate: 'failed',
+        }),
+      ],
+    });
+    const expectedPark = {
+      ok: true,
+      decision: {
+        kind: 'park',
+        reason: 'blocker-after-round-2',
+        qualifier: null,
+        parkedFrom: 'gating',
+      },
+    };
+
+    expect(decideFanOutProgress(terminal, detector)).toEqual(expectedPark);
+    expect(decideFanOutProgress(terminal, detector)).toEqual(expectedPark);
+
+    expect(
+      decideFanOutProgress(
+        input({
+          state: 'gating',
+          fanOutCandidates: [
+            candidate({ attemptId: 'attempt-blocked-0', seatIndex: 0, phase: 'blocked', dispatchResult: 'started' }),
+            candidate({ attemptId: 'attempt-blocked-1', seatIndex: 1, phase: 'blocked', dispatchResult: 'started' }),
+          ],
+        }),
+        detector,
+      ),
+    ).toEqual({ ok: true, decision: { kind: 'wait', reason: 'facts-inconsistent' } });
+  });
+
+  it('costCeilingReached parks cost-ceiling with no winner and after loser cleanup with a winner, never dispatching or gating', () => {
+    const noWinner = decideFanOutProgress(input({ costCeilingReached: true }), detector);
+    expect(noWinner).toEqual({
+      ok: true,
+      decision: {
+        kind: 'park',
+        reason: 'cost-ceiling',
+        qualifier: null,
+        parkedFrom: 'ready',
+      },
+    });
+
+    const winner = candidate({
+      attemptId: 'attempt-winner',
+      seatIndex: 0,
+      phase: 'collected',
+      dispatchResult: 'started',
+      gate: 'passed',
+      gatePassedAtIso: '2026-12-19T10:00:00.000Z',
+    });
+    const loser = candidate({
+      attemptId: 'attempt-loser',
+      seatIndex: 1,
+      phase: 'cancelled',
+      dispatchResult: 'started',
+      cancellationCleanup: 'pending',
+    });
+
+    expect(
+      decideFanOutProgress(
+        input({
+          state: 'gating',
+          costCeilingReached: true,
+          fanOutWinnerAttemptId: 'attempt-winner',
+          fanOutCandidates: [winner, loser],
+        }),
+        detector,
+      ),
+    ).toEqual({
+      ok: true,
+      decision: {
+        kind: 'fan-out-progress',
+        dispatchAttemptIds: [],
+        collectAttemptIds: [],
+        gateAttemptIds: [],
+        cancelAttemptIds: ['attempt-loser'],
+        winnerAttemptId: 'attempt-winner',
+      },
+    });
+
+    expect(
+      decideFanOutProgress(
+        input({
+          state: 'gating',
+          costCeilingReached: true,
+          fanOutWinnerAttemptId: 'attempt-winner',
+          fanOutCandidates: [winner, { ...loser, cancellationCleanup: 'complete' }],
+        }),
+        detector,
+      ),
+    ).toEqual({
+      ok: true,
+      decision: {
+        kind: 'park',
+        reason: 'cost-ceiling',
+        qualifier: null,
+        parkedFrom: 'gating',
+      },
+    });
+  });
+
+  it('malformed and adversarial inputs (null, undefined, wrong primitive, array holes, getters, Proxy, lying length, prototype pollution, more than 3 candidates) refuse with typed result and bounded cost', () => {
+    expect(decideFanOutProgress(null, detector)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(decideFanOutProgress(undefined, detector)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(decideFanOutProgress(7, detector)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(decideFanOutProgress('bad', detector)).toEqual({ ok: false, reason: 'invalid-input' });
+
+    const holes = new Array(2);
+    expect(decideFanOutProgress(holes, detector)).toEqual({ ok: false, reason: 'hostile-input' });
+
+    let getterCalls = 0;
+    const getter = {
+      get state(): string {
+        getterCalls += 1;
+        return 'ready';
+      },
+    };
+    expect(decideFanOutProgress(getter, detector)).toEqual({ ok: false, reason: 'hostile-input' });
+    expect(getterCalls).toBe(0);
+
+    let proxyTraps = 0;
+    const trapped = new Proxy(candidate(), {
+      get(): never {
+        proxyTraps += 1;
+        throw new Error('proxy trap');
+      },
+      getOwnPropertyDescriptor(): never {
+        proxyTraps += 1;
+        throw new Error('proxy trap');
+      },
+      ownKeys(): never {
+        proxyTraps += 1;
+        throw new Error('proxy trap');
+      },
+    });
+    expect(
+      decideFanOutProgress(
+        input({
+          fanOutCandidates: [candidate({ attemptId: 'attempt-0', seatIndex: 0 }), trapped],
+        }),
+        detector,
+      ),
+    ).toEqual({ ok: false, reason: 'hostile-input' });
+    expect(proxyTraps).toBe(0);
+
+    expect(
+      decideFanOutProgress(
+        input({
+          fanOutCandidates: { 0: candidate(), length: 2 ** 32 },
+        }),
+        detector,
+      ),
+    ).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(decideFanOutProgress(input({ fanOutCandidates: 7 }), detector)).toEqual({
+      ok: false,
+      reason: 'invalid-input',
+    });
+
+    const pollutingRoot = input();
+    Object.defineProperty(pollutingRoot, 'constructor', {
+      value: 'polluted',
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    expect(decideFanOutProgress(pollutingRoot, detector)).toEqual({ ok: false, reason: 'hostile-input' });
+
+    const pollutingCandidate = candidate({ attemptId: 'attempt-0', seatIndex: 0 });
+    Object.defineProperty(pollutingCandidate, '__proto__', {
+      value: { polluted: true },
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    expect(
+      decideFanOutProgress(
+        input({
+          fanOutCandidates: [pollutingCandidate, candidate({ attemptId: 'attempt-1', seatIndex: 1 })],
+        }),
+        detector,
+      ),
+    ).toEqual({ ok: false, reason: 'hostile-input' });
+
+    let oversizedGetterCalls = 0;
+    const oversizedCandidates = Array.from({ length: FANOUT_DECIDER_MAX_CANDIDATES + 1 }, (_, index) => {
+      const value = candidate({ attemptId: `attempt-${index}`, seatIndex: index });
+      Object.defineProperty(value, 'attemptId', {
+        get(): string {
+          oversizedGetterCalls += 1;
+          return `attempt-${index}`;
+        },
+        enumerable: true,
+        configurable: true,
+      });
+      return value;
+    });
+    expect(decideFanOutProgress(input({ fanOutN: 4, fanOutCandidates: oversizedCandidates }), detector)).toEqual({
+      ok: false,
+      reason: 'hostile-input',
+    });
+    expect(oversizedGetterCalls).toBe(0);
+
+    const wide = (): Record<string, unknown> => {
+      const value: Record<string, unknown> = {};
+      for (let index = 0; index < 20; index += 1) {
+        value[`key-${index}`] = { first: 1, second: 2, third: 3 };
+      }
+      return value;
+    };
+    let detectorCalls = 0;
+    const countingDetector = (value: unknown): boolean => {
+      detectorCalls += 1;
+      return types.isProxy(value);
+    };
+    const overNodeBound = decideFanOutProgress(
+      input({
+        fanOutN: 3,
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt-0', seatIndex: 0, extraA: wide(), extraB: wide(), extraC: wide() } as never),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1, extraA: wide(), extraB: wide(), extraC: wide() } as never),
+          candidate({ attemptId: 'attempt-2', seatIndex: 2, extraA: wide(), extraB: wide(), extraC: wide() } as never),
+        ],
+      }),
+      countingDetector,
+    );
+    expect(overNodeBound).toEqual({ ok: false, reason: 'hostile-input' });
+    expect(detectorCalls).toBeLessThanOrEqual(FANOUT_CANDIDATE_SNAPSHOT_LIMITS.maxNodes);
+
+    expect(decideFanOutProgress(input(), 7 as never)).toEqual({ ok: false, reason: 'hostile-input' });
+    expect(
+      decideFanOutProgress(input(), () => {
+        throw new Error('detector failed');
+      }),
+    ).toEqual({ ok: false, reason: 'invalid-input' });
+
+    expect(decideFanOutProgress(input())).toEqual({
+      ok: true,
+      decision: {
+        kind: 'fan-out-progress',
+        dispatchAttemptIds: ['attempt-0', 'attempt-1'],
+        collectAttemptIds: [],
+        gateAttemptIds: [],
+        cancelAttemptIds: [],
+        winnerAttemptId: null,
+      },
+    });
+  });
+
+  it('unknown phase, dispatch result or gate verdict and duplicate attempt or seat ids are invalid-input', () => {
+    const invalidInputs: unknown[] = [
+      input({ state: 'fixing' }),
+      input({ fanOut: 'off' }),
+      input({ tier: 2 }),
+      input({ round: 1 }),
+      input({ fanOutN: 1 }),
+      input({ fanOutN: 4 }),
+      input({ fanOutN: 3 }),
+      input({ fanOutWinnerAttemptId: 7 }),
+      input({
+        fanOutCandidates: [
+          candidate({ attemptId: 'duplicate', seatIndex: 0 }),
+          candidate({ attemptId: 'duplicate', seatIndex: 1 }),
+        ],
+      }),
+      input({
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt-0', seatIndex: 0 }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 0 }),
+        ],
+      }),
+      input({
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt-0', seatIndex: 0, phase: 'mystery' as never }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+        ],
+      }),
+      input({
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt-0', seatIndex: 0, dispatchResult: 'mystery' as never }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+        ],
+      }),
+      input({
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt-0', seatIndex: 0, gate: 'mystery' as never }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+        ],
+      }),
+      input({
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt-0', seatIndex: 0, gate: 'passed' }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+        ],
+      }),
+      input({
+        fanOutCandidates: [
+          candidate({
+            attemptId: 'attempt-0',
+            seatIndex: 0,
+            gate: 'passed',
+            gatePassedAtIso: 'not-a-date',
+          }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+        ],
+      }),
+      input({
+        fanOutWinnerAttemptId: 'missing',
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt-0', seatIndex: 0 }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+        ],
+      }),
+      input({
+        fanOutWinnerAttemptId: 'attempt-0',
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt-0', seatIndex: 0, gate: 'failed' }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+        ],
+      }),
+      input({
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt-0', seatIndex: 0, phase: 'prepared', gateTerminalFailed: true }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+        ],
+      }),
+      input({
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt-0', seatIndex: 0, phase: 'dispatching', gateTerminalFailed: true }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+        ],
+      }),
+      input({
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt-0', seatIndex: 0, phase: 'running', gateTerminalFailed: true }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+        ],
+      }),
+      input({
+        fanOutCandidates: [
+          candidate({ attemptId: '', seatIndex: 0 }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+        ],
+      }),
+      input({
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt\n0', seatIndex: 0 }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+        ],
+      }),
+      input({
+        fanOutCandidates: [
+          candidate({ attemptId: 'a'.repeat(257), seatIndex: 0 }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+        ],
+      }),
+      input({
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt-0', seatIndex: 0, round: -1 }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+        ],
+      }),
+      input({
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt-0', seatIndex: 0, round: 3 }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+        ],
+      }),
+      input({
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt-0', seatIndex: -1 }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+        ],
+      }),
+      input({
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt-0', seatIndex: 0, head12: 7 as never }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+        ],
+      }),
+      input({
+        fanOutCandidates: [
+          candidate({ attemptId: 'attempt-0', seatIndex: 0, cancellationCleanup: 'mystery' as never }),
+          candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+        ],
+      }),
+    ];
+
+    for (const value of invalidInputs) {
+      expect(decideFanOutProgress(value, detector)).toEqual({ ok: false, reason: 'invalid-input' });
+    }
+  });
+});
