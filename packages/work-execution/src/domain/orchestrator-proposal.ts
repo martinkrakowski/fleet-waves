@@ -1,3 +1,12 @@
+/**
+ * The pure boundary between an orchestrator model's answer text and the six
+ * typed proposal values the conductor can later judge. The parser reads one
+ * final `SHADOW-PROPOSALS ` line, decodes its JSON, and validates every item
+ * before returning a typed proposal. It performs no I/O and never throws.
+ */
+
+import { snapshotPlainData, type PlainDataLimits } from '@fleet/shared';
+
 /** Orchestrator proposal (pre-seeded type shape; the OT-POLICY-PARSER unit adds parseOrchestratorProposals). */
 export type OrchestratorProposal =
   | { kind: 'dispatch'; lane: string; reason: string }
@@ -6,3 +15,401 @@ export type OrchestratorProposal =
   | { kind: 'close'; workOrderId: string; as: 'stopped'; reason: string }
   | { kind: 'ackFinding'; id: string; reason: string }
   | { kind: 'escalateToOwner'; text: string; reason: string };
+
+/** The exact prefix of the model's final proposal line. */
+const PROPOSAL_PREFIX = 'SHADOW-PROPOSALS ';
+
+/** At most fifty proposals may be carried by one model answer. */
+export const MAX_ORCHESTRATOR_PROPOSAL_ITEMS = 50;
+
+/** A proposal reason is one non-empty line of at most 200 characters. */
+export const MAX_ORCHESTRATOR_REASON_LENGTH = 200;
+
+/** A finding id is a bounded, non-empty, one-line string. */
+export const MAX_ORCHESTRATOR_FINDING_ID_LENGTH = 256;
+
+/** Owner-facing escalation text is bounded like a reason. */
+export const MAX_ORCHESTRATOR_ESCALATION_TEXT_LENGTH = 200;
+
+/** Reasoning returned to the caller is capped at 64 KiB. */
+export const MAX_ORCHESTRATOR_REASONING_LENGTH = 64 * 1024;
+
+/** The whole answer is bounded before it is split or scanned. */
+export const MAX_ORCHESTRATOR_PROPOSAL_INPUT_LENGTH = 1024 * 1024;
+
+const LANE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{0,31}$/;
+const RUN_ID_PATTERN = /^run-[0-9A-Z]{26}$/;
+const WORK_ORDER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const WORK_ORDER_PREFIX = 'wo-fleet-v2-';
+const ADMIN_SUFFIX = '--admin';
+
+const INPUT_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 1,
+  maxKeys: 1,
+  maxArrayLength: 1,
+  maxNodes: 1,
+  maxStringLength: MAX_ORCHESTRATOR_PROPOSAL_INPUT_LENGTH,
+});
+
+const DECODED_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 4,
+  maxKeys: 8,
+  maxArrayLength: MAX_ORCHESTRATOR_PROPOSAL_ITEMS,
+  maxNodes: 512,
+  maxStringLength: 1024,
+});
+
+/** A named reason for every refusal; no input value is ever echoed. */
+export type OrchestratorProposalRefusalReason =
+  | 'no-proposal-line'
+  | 'multiple-proposal-lines'
+  | 'malformed-json'
+  | 'unknown-key'
+  | 'too-long'
+  | 'malformed-item'
+  | 'malformed-input';
+
+/** The result of parsing an orchestrator model answer. */
+export type OrchestratorProposalParseResult =
+  | { readonly ok: true; readonly proposals: readonly OrchestratorProposal[]; readonly reasoning: string }
+  | { readonly ok: false; readonly reason: OrchestratorProposalRefusalReason };
+
+type Refusal = { readonly ok: false; readonly reason: OrchestratorProposalRefusalReason };
+type Success<T> = { readonly ok: true; readonly value: T };
+
+const WIRE_KINDS = ['dispatch', 'stop', 'resume', 'close', 'acks', 'escalate_to_owner'] as const;
+type WireKind = (typeof WIRE_KINDS)[number];
+
+const ALLOWED_KEYS: Readonly<Record<WireKind, readonly string[]>> = Object.freeze({
+  dispatch: Object.freeze(['kind', 'lane', 'reason']),
+  stop: Object.freeze(['kind', 'runId', 'reason']),
+  resume: Object.freeze(['kind', 'runId', 'reason']),
+  close: Object.freeze(['kind', 'workOrderId', 'as', 'reason']),
+  acks: Object.freeze(['kind', 'id', 'reason']),
+  escalate_to_owner: Object.freeze(['kind', 'text', 'reason']),
+});
+
+/**
+ * The input detector rejects every object before reflection can observe it.
+ * The expected input is a string, so every object is malformed anyway. The
+ * limits object is the one known safe exception used while normalising the
+ * snapshot bounds.
+ */
+function inputDetector(value: unknown): boolean {
+  return value !== INPUT_LIMITS;
+}
+
+/** JSON output produced by the platform parser is plain data, never a Proxy. */
+function decodedDetector(_value: unknown): boolean {
+  return false;
+}
+
+function refuse(reason: OrchestratorProposalRefusalReason): Refusal {
+  return { ok: false, reason };
+}
+
+function snapshotInput(text: unknown): Success<string> | Refusal {
+  const snapshot = snapshotPlainData(text, inputDetector, INPUT_LIMITS);
+  if (!snapshot.ok) {
+    return refuse(snapshot.reason === 'too-long' ? 'too-long' : 'malformed-input');
+  }
+  if (typeof snapshot.value !== 'string') {
+    return refuse('malformed-input');
+  }
+  return { ok: true, value: snapshot.value };
+}
+
+interface ProposalLocation {
+  readonly payload: string;
+  readonly reasoning: string;
+}
+
+/** Locate the one proposal line and require it to be the final non-empty line. */
+function locateProposal(text: string): Success<ProposalLocation> | Refusal {
+  const lines = text.split('\n');
+  let finalIndex = lines.length - 1;
+  if (lines[finalIndex] === '') {
+    finalIndex -= 1;
+  }
+
+  let proposalCount = 0;
+  let proposalIndex = -1;
+  let proposalStart = 0;
+  let offset = 0;
+  for (let index = 0; index <= finalIndex; index += 1) {
+    const line = lines[index];
+    if (line.startsWith(PROPOSAL_PREFIX)) {
+      proposalCount += 1;
+      if (proposalCount === 1) {
+        proposalIndex = index;
+        proposalStart = offset;
+      }
+    }
+    offset += line.length + 1;
+  }
+
+  if (proposalCount === 0) {
+    return refuse('no-proposal-line');
+  }
+  if (proposalCount > 1) {
+    return refuse('multiple-proposal-lines');
+  }
+  if (proposalIndex !== finalIndex) {
+    return refuse('no-proposal-line');
+  }
+
+  const payload = lines[proposalIndex].slice(PROPOSAL_PREFIX.length).trim();
+  const reasoning = text.slice(0, proposalStart).slice(0, MAX_ORCHESTRATOR_REASONING_LENGTH);
+  return { ok: true, value: { payload, reasoning } };
+}
+
+/** Decode the bounded payload. JSON's own syntax rules decide malformed JSON. */
+function decodeProposalJson(payload: string): Success<unknown> | Refusal {
+  try {
+    const value = JSON['parse'](payload) as unknown;
+    return { ok: true, value };
+  } catch {
+    return refuse('malformed-json');
+  }
+}
+
+/** Snapshot decoded JSON so every later read is from frozen plain data. */
+function snapshotDecoded(value: unknown): Success<unknown> | Refusal {
+  const snapshot = snapshotPlainData(value, decodedDetector, DECODED_LIMITS);
+  if (snapshot.ok) {
+    return { ok: true, value: snapshot.value };
+  }
+  if (snapshot.reason === 'too-long') {
+    return refuse('too-long');
+  }
+  if (snapshot.reason === 'too-many-keys') {
+    return refuse('unknown-key');
+  }
+  return refuse('malformed-item');
+}
+
+function proposalItems(value: unknown): readonly unknown[] | null {
+  if (Array.isArray(value)) {
+    return value;
+  }
+  if (typeof value === 'object' && value !== null) {
+    return [value];
+  }
+  return null;
+}
+
+function isWireKind(value: unknown): value is WireKind {
+  return typeof value === 'string' && (WIRE_KINDS as readonly string[]).includes(value);
+}
+
+/** Refuse an extra or reserved own key before reading any proposal field. */
+function validateKeys(item: Record<string, unknown>, kind: WireKind): OrchestratorProposalRefusalReason | null {
+  const allowed = ALLOWED_KEYS[kind];
+  const keys = Object.keys(item);
+  if (keys.some((key) => !allowed.includes(key))) {
+    return 'unknown-key';
+  }
+  if (keys.length !== allowed.length) {
+    return 'malformed-item';
+  }
+  return null;
+}
+
+type StringCheck = Success<string> | Refusal;
+
+/** Whether text contains a C0/C1 control character or a Unicode line separator. */
+function containsControlCharacter(value: string): boolean {
+  for (const character of value) {
+    const codePoint = character.codePointAt(0) ?? 0;
+    if (
+      codePoint <= 0x1f
+      || (codePoint >= 0x7f && codePoint <= 0x9f)
+      || codePoint === 0x2028
+      || codePoint === 0x2029
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function checkReason(value: unknown): StringCheck {
+  if (typeof value !== 'string' || value.length === 0 || containsControlCharacter(value)) {
+    return refuse('malformed-item');
+  }
+  if (value.length > MAX_ORCHESTRATOR_REASON_LENGTH) {
+    return refuse('too-long');
+  }
+  return { ok: true, value };
+}
+
+function checkFindingId(value: unknown): StringCheck {
+  if (typeof value !== 'string' || value.length === 0 || containsControlCharacter(value)) {
+    return refuse('malformed-item');
+  }
+  if (value.length > MAX_ORCHESTRATOR_FINDING_ID_LENGTH) {
+    return refuse('too-long');
+  }
+  return { ok: true, value };
+}
+
+function checkEscalationText(value: unknown): StringCheck {
+  if (typeof value !== 'string' || value.length === 0 || containsControlCharacter(value)) {
+    return refuse('malformed-item');
+  }
+  if (value.length > MAX_ORCHESTRATOR_ESCALATION_TEXT_LENGTH) {
+    return refuse('too-long');
+  }
+  return { ok: true, value };
+}
+
+function parseDispatch(item: Record<string, unknown>): Success<OrchestratorProposal> | Refusal {
+  const lane = item['lane'];
+  if (typeof lane !== 'string' || !LANE_PATTERN.test(lane) || lane.endsWith(ADMIN_SUFFIX)) {
+    return refuse('malformed-item');
+  }
+  const reason = checkReason(item['reason']);
+  if (!reason.ok) {
+    return reason;
+  }
+  return { ok: true, value: { kind: 'dispatch', lane, reason: reason.value } };
+}
+
+function parseRunAction(
+  item: Record<string, unknown>,
+  kind: 'stop' | 'resume',
+): Success<OrchestratorProposal> | Refusal {
+  const runId = item['runId'];
+  if (typeof runId !== 'string' || !RUN_ID_PATTERN.test(runId)) {
+    return refuse('malformed-item');
+  }
+  const reason = checkReason(item['reason']);
+  if (!reason.ok) {
+    return reason;
+  }
+  return { ok: true, value: { kind, runId, reason: reason.value } };
+}
+
+function parseClose(item: Record<string, unknown>): Success<OrchestratorProposal> | Refusal {
+  const workOrderId = item['workOrderId'];
+  if (
+    typeof workOrderId !== 'string'
+    || !WORK_ORDER_PATTERN.test(workOrderId)
+    || !workOrderId.startsWith(WORK_ORDER_PREFIX)
+  ) {
+    return refuse('malformed-item');
+  }
+  if (item['as'] !== 'stopped') {
+    return refuse('malformed-item');
+  }
+  const reason = checkReason(item['reason']);
+  if (!reason.ok) {
+    return reason;
+  }
+  return { ok: true, value: { kind: 'close', workOrderId, as: 'stopped', reason: reason.value } };
+}
+
+function parseAckFinding(item: Record<string, unknown>): Success<OrchestratorProposal> | Refusal {
+  const id = checkFindingId(item['id']);
+  if (!id.ok) {
+    return id;
+  }
+  const reason = checkReason(item['reason']);
+  if (!reason.ok) {
+    return reason;
+  }
+  return { ok: true, value: { kind: 'ackFinding', id: id.value, reason: reason.value } };
+}
+
+function parseEscalation(item: Record<string, unknown>): Success<OrchestratorProposal> | Refusal {
+  const text = checkEscalationText(item['text']);
+  if (!text.ok) {
+    return text;
+  }
+  const reason = checkReason(item['reason']);
+  if (!reason.ok) {
+    return reason;
+  }
+  return { ok: true, value: { kind: 'escalateToOwner', text: text.value, reason: reason.value } };
+}
+
+/** Validate and map one wire item to the pre-seeded typed proposal shape. */
+function parseProposalItem(item: unknown): Success<OrchestratorProposal> | Refusal {
+  if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+    return refuse('malformed-item');
+  }
+  const record = item as Record<string, unknown>;
+  const kind = record['kind'];
+  if (typeof kind !== 'string') {
+    return refuse('malformed-item');
+  }
+  if (!isWireKind(kind)) {
+    return refuse('unknown-key');
+  }
+  const keyFailure = validateKeys(record, kind);
+  if (keyFailure !== null) {
+    return refuse(keyFailure);
+  }
+
+  switch (kind) {
+    case 'dispatch':
+      return parseDispatch(record);
+    case 'stop':
+    case 'resume':
+      return parseRunAction(record, kind);
+    case 'close':
+      return parseClose(record);
+    case 'acks':
+      return parseAckFinding(record);
+    case 'escalate_to_owner':
+      return parseEscalation(record);
+  }
+}
+
+/**
+ * Parse the model's answer text into typed OrchestratorProposal values.
+ *
+ * Exactly one final line beginning `SHADOW-PROPOSALS ` is accepted. The JSON
+ * payload may be one proposal object or an array of at most fifty proposals.
+ * Every refusal is a named value and no input value is thrown or echoed.
+ */
+export function parseOrchestratorProposals(text: unknown): OrchestratorProposalParseResult {
+  try {
+    const input = snapshotInput(text);
+    if (!input.ok) {
+      return input;
+    }
+    const location = locateProposal(input.value);
+    if (!location.ok) {
+      return location;
+    }
+    const decoded = decodeProposalJson(location.value.payload);
+    if (!decoded.ok) {
+      return decoded;
+    }
+    const snapshot = snapshotDecoded(decoded.value);
+    if (!snapshot.ok) {
+      return snapshot;
+    }
+    const items = proposalItems(snapshot.value);
+    if (items === null) {
+      return refuse('malformed-item');
+    }
+
+    const proposals: OrchestratorProposal[] = [];
+    for (const item of items) {
+      const parsed = parseProposalItem(item);
+      if (!parsed.ok) {
+        return parsed;
+      }
+      proposals.push(parsed.value);
+    }
+    return {
+      ok: true,
+      proposals: Object.freeze(proposals),
+      reasoning: location.value.reasoning,
+    };
+  } catch {
+    return refuse('malformed-input');
+  }
+}
