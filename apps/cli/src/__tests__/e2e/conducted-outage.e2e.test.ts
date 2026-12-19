@@ -7,7 +7,6 @@ import { afterEach, describe, it, expect } from 'vitest';
 
 import { startConductedFixture, type ConductedFixture } from './conducted.js';
 
-const TEST_TIMEOUT_MS = 120000;
 const DRIVE_BUDGET_MS = 90000;
 const PASS_PAUSE_MS = 500;
 
