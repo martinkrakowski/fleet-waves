@@ -77,11 +77,53 @@ import type {
 const DEFAULT_PTRACE_FILE = '/proc/sys/kernel/yama/ptrace_scope';
 
 /**
+ * Every variable name the single job script and its wrapper assign (the key included). Both start from a clean set
+ * of variables: each of these names is unset before it is assigned, so an export attribute inherited from the
+ * caller's environment cannot carry a stored value on to a command. A test collects the assigned names from the
+ * script text and compares them with this list.
+ */
+export const SINGLE_JOB_CLEANED_NAMES: readonly string[] = [
+  '_run',
+  'base',
+  'code',
+  'd',
+  'deadline',
+  'dir',
+  'dl',
+  'ended',
+  'id',
+  'key',
+  'mac',
+  'mdead',
+  'mode',
+  'mrun',
+  'mstart',
+  'n',
+  'now',
+  'pf',
+  'pfile',
+  'pid',
+  'ps',
+  'py',
+  'py3',
+  'rc',
+  'root',
+  'runid',
+  'secs',
+  'start',
+  't',
+  'tmo',
+  'wrapper',
+];
+
+const CLEAN_SINGLE_JOB = `unset ${SINGLE_JOB_CLEANED_NAMES.join(' ')}\n`;
+
+/**
  * The remote POSIX script. Arguments: state root (empty: default), job ref,
  * mode (`start` | `read`), timeout seconds, ptrace-scope file, run id (empty: none), then the job's
  * own argv. The key arrives on stdin in `start` mode. Prints one status line.
  */
-const POLL_SCRIPT = String.raw`root=$1; id=$2; mode=$3; secs=$4; pfile=$5; runid=$6; shift 6
+export const POLL_SCRIPT = CLEAN_SINGLE_JOB + String.raw`root=$1; id=$2; mode=$3; secs=$4; pfile=$5; runid=$6; shift 6
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
@@ -95,7 +137,7 @@ alive() {
   return 0
 }
 py='import sys,hmac,hashlib;k,m=sys.stdin.read().split("\n",1);print(hmac.new(k.encode(),m.encode(),hashlib.sha256).hexdigest())'
-wrapper='d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
+wrapper='${CLEAN_SINGLE_JOB}d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
 read key
 exec </dev/null
 fin() { echo "$1 $(date +%s) $2" >"$d/exit.tmp" && mv "$d/exit.tmp" "$d/exit"; }
