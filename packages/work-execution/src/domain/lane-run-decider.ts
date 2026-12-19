@@ -1972,8 +1972,6 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       facts.pendingIntent !== null &&
       facts.pendingIntent.step === 'gate' &&
       (facts.pendingIntent.reconciliation === 'unread' || facts.pendingIntent.reconciliation === 'ambiguous') &&
-      facts.attempt !== null &&
-      facts.attempt.round === record.round &&
       reviewFailedAtHead()
     ) {
       const parsedGate = parseLaneRunKey(facts.pendingIntent.key);

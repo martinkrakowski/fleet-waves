@@ -127,7 +127,44 @@ describe('lane run decider: a conclusive failed review makes a gate fail fast at
     });
   });
 
-  it('enters the fix round at round 2 through afterFailure when a seat escalation or a CI fix round allows it', () => {
+  it('from gating, a failure at round 2 always parks, with or without a seat escalation or a CI fix round', () => {
+    const rec = record(2);
+    const flagSets: readonly Partial<LaneRunFacts>[] = [
+      {},
+      { seatEscalated: true },
+      { ciFixRound: true },
+      { seatEscalated: true, ciFixRound: true },
+    ];
+    for (const flags of flagSets) {
+      const failed = baseFacts({
+        attempt: attemptFact(2),
+        gate: 'unknown',
+        gateUnknown: { retry: 0, operatorAbandoned: false },
+        briefCheck: failedReview,
+        ...flags,
+      });
+      expect(nextLaneRunAction(rec, failed, NOW), JSON.stringify(flags)).toEqual({
+        kind: 'park',
+        reason: 'blocker-after-round-2',
+        qualifier: null,
+        parkedFrom: 'gating',
+      });
+      // The same failed review at round 2 abandons a still-pending gate first.
+      const pending = baseFacts({
+        attempt: attemptFact(2),
+        pendingIntent: gateIntent(2),
+        briefCheck: failedReview,
+        ...flags,
+      });
+      expect(nextLaneRunAction(rec, pending, NOW), JSON.stringify(flags)).toEqual({
+        kind: 'abandon-gate',
+        key: gateKey(2),
+        cause: 'review-failed',
+      });
+    }
+  });
+
+  it('a round-1 run in the fixing state prepares a round-2 attempt only on a seat escalation or a CI fix round', () => {
     for (const specialRound of ['seatEscalated', 'ciFixRound'] as const) {
       const rec = record(1);
       const failed = baseFacts({
