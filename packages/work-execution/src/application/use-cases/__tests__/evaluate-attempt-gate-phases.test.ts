@@ -249,7 +249,7 @@ describe('two-phase gate (GATEPHASE)', () => {
 
 describe('slow phase retry (SLOWGATE)', () => {
   const TEST_BIN = ['yarn', 'test:bin'];
-  const retryRequest = (gateRun: number) => ({ ...request('slow'), gateRun, allowPending: true });
+  const retryRequest = (gateRun: number) => ({ ...request('slow'), gateRun, allowPending: true as const });
 
   it('re-runs only the commands that did not pass, carries the passed ones, and keeps both runs recorded', async () => {
     const { useCase, gate, journal } = setup([BUILD, TEST, TEST_BIN], true);
@@ -267,7 +267,7 @@ describe('slow phase retry (SLOWGATE)', () => {
     const runOf = (run: number) => journal.entries.filter((entry) => entry.id.includes(`/g${run}:`) && /:\d+$/.test(entry.id));
     expect(runOf(11)).toHaveLength(5);
     expect(runOf(10)).toHaveLength(5);
-    const names = (retry.results ?? []).map((result) => result.name);
+    const names = ((retry as { results?: readonly { name: string }[] }).results ?? []).map((result) => result.name);
     expect(names).toEqual(['commit', 'diff-check', 'command 1: yarn test', 'command 2: yarn test:bin']);
   });
 
