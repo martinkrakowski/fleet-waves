@@ -192,7 +192,10 @@ export async function runCollectBody(ctx: AdvanceStepContext,
       // cleaned. If the append fails, the worktree is untouched, so a re-run
       // reads the same refusal and parks; it can never see a clean tree and
       // collect over a refusal that was never recorded.
-      const resultRefusal = await appendRunResult(ctx, request, key, 'refused', reasonCode);
+      // The commit's own closed refusal (never a finding text) is the detail of a result that has no code of its own.
+      const resultRefusal = await appendRunResult(
+        ctx, request, key, 'refused', reasonCode, reasonCode === 'edit-only-refused' ? committed.reason : null,
+      );
       if (resultRefusal !== null) {
         return refusedResult(resultRefusal);
       }
