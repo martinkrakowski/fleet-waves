@@ -52,6 +52,14 @@ function runnerEnvelope(ageMs = 10): unknown {
   };
 }
 
+function runnerJobEnvelope(result: unknown): unknown {
+  return { operationId: 'op-1', code: 'OK', result };
+}
+
+function runnerJobOutcomeEnvelope(result: unknown): unknown {
+  return { ok: true, result };
+}
+
 describe('ShadowPullClient', () => {
   const dirs: string[] = [];
 
@@ -152,7 +160,7 @@ describe('ShadowPullClient', () => {
     const fetchImpl: ShadowPullFetch = async (input, init) => {
       capturedUrl = String(input);
       capturedInit = init;
-      return response({ jobId: 'attempt-1.s1', status: 'queued' }, 202);
+      return response(runnerJobOutcomeEnvelope({ jobId: 'attempt-1.s1', status: 'queued' }), 202);
     };
     const api = client({ fetchImpl });
 
@@ -173,6 +181,25 @@ describe('ShadowPullClient', () => {
       seat: { agent: 'opencode', model: 'model-1' },
     });
     expect(JSON.stringify(body)).not.toContain(TOKEN);
+  });
+
+  it('reads job state from the successful runner-job result envelope', async () => {
+    const api = client({
+      fetchImpl: async () =>
+        response(
+          runnerJobOutcomeEnvelope({
+            jobId: 'attempt-1.s1',
+            state: 'pending',
+            outcome: null,
+          }),
+        ),
+    });
+
+    await expect(api.status('attempt-1.s1')).resolves.toEqual({
+      ok: true,
+      state: 'pending',
+      outcome: 'pending',
+    });
   });
 
   it('maps cancel 200, 404 and 409 without treating them as request failures', async () => {
@@ -252,7 +279,7 @@ describe('ShadowPullClient', () => {
 
   it('malformed response record is refused, never treated as ok', async () => {
     const api = client({
-      fetchImpl: async () => response({ jobId: 42, state: 'pending' }),
+      fetchImpl: async () => response(runnerJobEnvelope({ jobId: 42, state: 'pending' })),
     });
     await expect(api.status('attempt-1.s1')).resolves.toEqual({
       ok: false,
@@ -418,7 +445,7 @@ describe('ShadowPullClient', () => {
   it('runner with unfinished shadow job refuses admission', async () => {
     const fetchImpl: ShadowPullFetch = async (input) => {
       if (String(input).endsWith('/v1/runner-jobs')) {
-        return response({ jobId: 'attempt-1.s1', status: 'queued' }, 202);
+        return response(runnerJobEnvelope({ jobId: 'attempt-1.s1', status: 'queued' }), 202);
       }
       return response(runnerEnvelope());
     };
@@ -438,7 +465,7 @@ describe('ShadowPullClient', () => {
     const fetchImpl: ShadowPullFetch = async (input, init) => {
       capturedUrl = String(input);
       capturedBody = String(init?.body ?? '');
-      return response({ jobId: 'attempt-1.s1', status: 'queued' }, 202);
+      return response(runnerJobEnvelope({ jobId: 'attempt-1.s1', status: 'queued' }), 202);
     };
     const api = client({ fetchImpl });
     const result = await api.submit(pending());

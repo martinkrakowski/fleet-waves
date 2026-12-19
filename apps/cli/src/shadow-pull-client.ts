@@ -132,6 +132,23 @@ function nonBlank(value: unknown): value is string {
 }
 
 /**
+ * Unwrap one successful runner-job response. The API carries the job record in
+ * the envelope's `result`; the outer object is only the success marker.
+ */
+function successfulRunnerJobResult(body: unknown): Record<string, unknown> | null {
+  if (!isRecord(body)) return null;
+  const result = ownData(body, 'result');
+  if (!result.ok || !isRecord(result.value)) return null;
+
+  const ok = ownData(body, 'ok');
+  if (ok.ok) return ok.value === true ? result.value : null;
+
+  const code = ownData(body, 'code');
+  if (!code.ok || code.value !== 'OK') return null;
+  return result.value;
+}
+
+/**
  * Read one scope's token from an absolute, regular, non-symlink 0600 file.
  * The first line is trimmed and must contain at least 32 identifier characters.
  * Every failure is null; no path or file content is returned.
@@ -367,8 +384,9 @@ export class ShadowPullClient implements ShadowJobProducerPort {
       if (response.status !== undefined) return { outcome: 'refused', reason: 'unavailable' };
       return { outcome: 'unknown', reason: 'submit-unconfirmed' };
     }
-    if (!isRecord(response.body)) return { outcome: 'unknown', reason: 'submit-unconfirmed' };
-    const jobId = ownData(response.body, 'jobId');
+    const result = successfulRunnerJobResult(response.body);
+    if (result === null) return { outcome: 'unknown', reason: 'submit-unconfirmed' };
+    const jobId = ownData(result, 'jobId');
     if (!jobId.ok || !nonBlank(jobId.value)) return { outcome: 'unknown', reason: 'submit-unconfirmed' };
     this.liveJobs.set(jobId.value, pending.runnerId);
     return { outcome: 'submitted', jobId: jobId.value };
@@ -391,9 +409,10 @@ export class ShadowPullClient implements ShadowJobProducerPort {
       }
       return { ok: false, reason: response.reason };
     }
-    if (!isRecord(response.body)) return { ok: false, reason: 'malformed-response' };
-    const answeredJobId = ownData(response.body, 'jobId');
-    const state = ownData(response.body, 'state');
+    const job = successfulRunnerJobResult(response.body);
+    if (job === null) return { ok: false, reason: 'malformed-response' };
+    const answeredJobId = ownData(job, 'jobId');
+    const state = ownData(job, 'state');
     if (!answeredJobId.ok || answeredJobId.value !== jobId || !state.ok || typeof state.value !== 'string') {
       return { ok: false, reason: 'malformed-response' };
     }
@@ -405,7 +424,7 @@ export class ShadowPullClient implements ShadowJobProducerPort {
       return { ok: true, state: 'pending', outcome: 'pending' };
     }
     if (state.value === 'complete') {
-      const outcome = ownData(response.body, 'outcome');
+      const outcome = ownData(job, 'outcome');
       if (!outcome.ok || !isRecord(outcome.value)) return { ok: false, reason: 'malformed-response' };
       const ok = ownData(outcome.value, 'ok');
       if (!ok.ok || typeof ok.value !== 'boolean') return { ok: false, reason: 'malformed-response' };
