@@ -103,6 +103,37 @@ describe('ReportSeatPassRatesUseCase', () => {
     expect(row).toBeUndefined();
   });
 
+  it('does not credit verdicts after a dispatch intent with null mintedId to the previous attempt', () => {
+    const missingMinted = {
+      kind: 'intent',
+      key: key('dispatch', 2),
+      mintedId: null,
+    } as LaneRunJournalEntryRecord;
+    const [row] = seatPassRates({
+      runs: [{ runId: RUN, tier: 1 }] as never,
+      journals: new Map([
+        [
+          RUN,
+          [
+            intent('one', 1),
+            verdict('gate', 'gate-failed'),
+            missingMinted,
+            verdict('gate', 'gate-passed'),
+            verdict('code-review', 'review-passed'),
+          ],
+        ],
+      ]),
+      attempts: [{ id: 'one', seatSelection: { seatId: 'seat-a', role: 'fix' } }] as never,
+      minSample: 1,
+    });
+    expect(row).toMatchObject({
+      gate: { passed: 0, total: 1, rate: 0 },
+      review: { passed: 0, total: 0, rate: null },
+      sampleSufficient: false,
+      proposal: 'insufficient-sample',
+    });
+  });
+
   it('shows no rate below the minimum sample and refuses a bad minimum', async () => {
     const result = await report(2);
     expect(result).toMatchObject({ seats: [{ gate: { rate: 0.5 }, review: { rate: null }, sampleSufficient: false }] });

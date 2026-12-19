@@ -47,7 +47,7 @@ function verdictsByAttempt(entries: readonly LaneRunJournalEntryRecord[]): Map<s
   for (const entry of entries) {
     const parsed = entry.key === null ? null : parseLaneRunKey(entry.key);
     if (entry.kind === 'intent' && parsed?.kind === 'step' && parsed.step === 'dispatch') {
-      current = entry.mintedId ?? current;
+      current = typeof entry.mintedId === 'string' && entry.mintedId.length > 0 ? entry.mintedId : null;
       continue;
     }
     if (entry.kind !== 'result' || entry.outcome !== 'completed' || current === null) {
@@ -74,6 +74,54 @@ function verdictsByAttempt(entries: readonly LaneRunJournalEntryRecord[]): Map<s
   return verdicts;
 }
 
+interface SeatTally {
+  readonly seatId: string;
+  readonly role: string;
+  readonly tier: number;
+  readonly gate: [number, number];
+  readonly review: [number, number];
+}
+
+function addVerdict(counter: [number, number], passed: boolean | undefined): void {
+  if (passed === undefined) {
+    return;
+  }
+  counter[0] += passed ? 1 : 0;
+  counter[1] += 1;
+}
+
+function tallyRunVerdicts(
+  run: LaneRunRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
+  attempts: ReadonlyMap<string, AttemptRecord>,
+  counts: Map<string, SeatTally>,
+): void {
+  for (const [attemptId, verdict] of verdictsByAttempt(entries)) {
+    const selection = attempts.get(attemptId)?.seatSelection;
+    if (!selection) {
+      continue;
+    }
+    const key = JSON.stringify([selection.seatId, selection.role, run.tier]);
+    const row = counts.get(key) ?? {
+      seatId: selection.seatId,
+      role: selection.role,
+      tier: run.tier,
+      gate: [0, 0],
+      review: [0, 0],
+    };
+    addVerdict(row.gate, verdict.gate);
+    addVerdict(row.review, verdict.review);
+    counts.set(key, row);
+  }
+}
+
+function proposalOf(sampleSufficient: boolean, meetsBar: boolean): SeatProposal {
+  if (!sampleSufficient) {
+    return 'insufficient-sample';
+  }
+  return meetsBar ? 'propose-promotion' : 'keep';
+}
+
 export function seatPassRates(input: {
   readonly runs: readonly LaneRunRecord[];
   readonly journals: ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]>;
@@ -81,48 +129,31 @@ export function seatPassRates(input: {
   readonly minSample: number;
 }): SeatPassRateRow[] {
   const attempts = new Map(input.attempts.map((attempt) => [attempt.id, attempt] as const));
-  const counts = new Map<
-    string,
-    { seatId: string; role: string; tier: number; gate: [number, number]; review: [number, number] }
-  >();
+  const counts = new Map<string, SeatTally>();
   for (const run of input.runs) {
-    for (const [attemptId, verdict] of verdictsByAttempt(input.journals.get(run.runId) ?? [])) {
-      const selection = attempts.get(attemptId)?.seatSelection;
-      if (!selection) {
-        continue;
-      }
-      const key = JSON.stringify([selection.seatId, selection.role, run.tier]);
-      const row = counts.get(key) ?? {
-        seatId: selection.seatId, role: selection.role, tier: run.tier, gate: [0, 0], review: [0, 0],
-      };
-      for (const kind of ['gate', 'review'] as const) {
-        if (verdict[kind] !== undefined) {
-          row[kind][0] += verdict[kind] ? 1 : 0;
-          row[kind][1] += 1;
-        }
-      }
-      counts.set(key, row);
-    }
+    tallyRunVerdicts(run, input.journals.get(run.runId) ?? [], attempts, counts);
   }
   const countOf = ([passed, total]: [number, number]): PassCount => ({
     passed,
     total,
     rate: total >= input.minSample && total > 0 ? passed / total : null,
   });
-  return [...counts.keys()].sort().map((key) => {
-    const row = counts.get(key)!;
-    const gate = countOf(row.gate);
-    const review = countOf(row.review);
-    const sampleSufficient = gate.rate !== null && review.rate !== null;
-    const meetsBar = (gate.rate ?? 0) >= PROMOTION_MIN_GATE_RATE && (review.rate ?? 0) >= PROMOTION_MIN_REVIEW_RATE;
-    return {
-      seatId: row.seatId,
-      role: row.role,
-      tier: row.tier,
-      gate,
-      review,
-      sampleSufficient,
-      proposal: !sampleSufficient ? 'insufficient-sample' : meetsBar ? 'propose-promotion' : 'keep',
-    };
-  });
+  return [...counts.keys()]
+    .sort((left, right) => left.localeCompare(right))
+    .map((key) => {
+      const row = counts.get(key)!;
+      const gate = countOf(row.gate);
+      const review = countOf(row.review);
+      const sampleSufficient = gate.rate !== null && review.rate !== null;
+      const meetsBar = (gate.rate ?? 0) >= PROMOTION_MIN_GATE_RATE && (review.rate ?? 0) >= PROMOTION_MIN_REVIEW_RATE;
+      return {
+        seatId: row.seatId,
+        role: row.role,
+        tier: row.tier,
+        gate,
+        review,
+        sampleSufficient,
+        proposal: proposalOf(sampleSufficient, meetsBar),
+      };
+    });
 }

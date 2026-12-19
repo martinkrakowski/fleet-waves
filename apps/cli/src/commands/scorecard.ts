@@ -76,12 +76,15 @@ const compare: CommandHandler = async (payload, runtime) => {
 const seats: CommandHandler = async (payload, runtime) => {
   rejectUnknownKeys(payload, 'seats', SEATS_ALLOWED_KEYS);
   const value = payload['minSample'];
-  if (value !== undefined && !(INTEGER_TEXT.test(String(value)) && Number(value) >= 1)) {
+  if (value === undefined) {
+    return await runtime.execution.reportSeatPassRates.reportSeatPassRates({});
+  }
+  const isValidText = typeof value === 'string' && INTEGER_TEXT.test(value);
+  const isValidNumber = typeof value === 'number' && Number.isSafeInteger(value);
+  if ((!isValidText && !isValidNumber) || Number(value) < 1) {
     throw new CliUsageError('--min-sample requires a positive integer');
   }
-  return await runtime.execution.reportSeatPassRates.reportSeatPassRates(
-    value === undefined ? {} : { minSample: Number(value) },
-  );
+  return await runtime.execution.reportSeatPassRates.reportSeatPassRates({ minSample: Number(value) });
 };
 
 export const scorecardCommands: Readonly<Record<string, CommandHandler>> = { append, compare, seats };
