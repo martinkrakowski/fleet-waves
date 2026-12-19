@@ -28,10 +28,7 @@
  * no boundary (CLI, API) can state an implementer model of its own.
  */
 
-import type {
-  ProjectProfileReadPort,
-  ProjectProfileView,
-} from '../ports/out/ProjectProfileReadPort.out-port.js';
+import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import { resolveShellTestRunner } from './shell-test-runner-opt-in.js';
 import type {
   RequestAttemptAcceptancePort,
@@ -74,7 +71,6 @@ import type {
   GateJobRecord,
   GatePredicateResult,
   GatePredicateVerdict,
-  GateRelayTarget,
 } from '../ports/out/GatePredicatePort.out-port.js';
 import {
   DuplicateJournalEntryError,
@@ -87,79 +83,6 @@ import { readBoundedDenseArray } from '../../domain/plain-record-reads.js';
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
-}
-
-/**
- * The relay gate target of one agy attempt. The sealed handoff names the
- * opencode relay host and the bare repository used by the attempt; the active
- * project profile independently authorizes that repository and its worktree
- * root. A disagreement never falls back to either side alone.
- */
-export function gateRelayTargetForAttempt(
-  attempt: AttemptRecord,
-  profile: ProjectProfileView,
-): GateRelayTarget | null {
-  if (attempt.runner?.kind !== 'agy') {
-    return null;
-  }
-  const handoff = attempt.handoff;
-  if (
-    handoff === undefined ||
-    handoff === null ||
-    handoff.laneHost.kind !== 'opencode' ||
-    typeof handoff.laneHost.hostName !== 'string' ||
-    handoff.laneHost.hostName.length === 0 ||
-    profile.status !== 'active'
-  ) {
-    return null;
-  }
-  const hostName = handoff.laneHost.hostName;
-  if (!Object.hasOwn(profile.clones, hostName)) {
-    return null;
-  }
-  const clone = profile.clones[hostName];
-  if (
-    clone === undefined ||
-    typeof clone.barePath !== 'string' ||
-    clone.barePath !== handoff.bareClonePath
-  ) {
-    return null;
-  }
-  return {
-    runner: handoff.laneHost,
-    barePath: clone.barePath,
-    worktreeRoot: clone.worktreeRoot,
-  };
-}
-
-/**
- * Reads the operator-controlled profile for an agy attempt and derives its
- * relay target. An absent, unreadable, retired or incomplete profile leaves
- * the relay absent; the gate adapter then fails closed before resolving a
- * host executor.
- */
-async function readGateRelayTarget(
-  profileRead: Pick<ProjectProfileReadPort, 'readProjectProfile'> | undefined,
-  projectId: string | undefined,
-  attempt: AttemptRecord,
-): Promise<GateRelayTarget | undefined> {
-  if (
-    profileRead === undefined ||
-    projectId === undefined ||
-    projectId.length === 0 ||
-    attempt.runner?.kind !== 'agy'
-  ) {
-    return undefined;
-  }
-  try {
-    const profile = await profileRead.readProjectProfile(projectId);
-    if (profile === null) {
-      return undefined;
-    }
-    return gateRelayTargetForAttempt(attempt, profile) ?? undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 /** The most owned or expected entries the gate reads from a frozen manifest. */
@@ -1363,11 +1286,6 @@ export class RequestAttemptAcceptanceUseCase
     // The opt-in is re-resolved from the stored profile of the attempt's work order at every gate, never from the
     // frozen manifest, so an edited brief cannot widen it.
     const gateWorkOrder = deps.workOrderRepo ? await deps.workOrderRepo.findWorkOrderById(attempt.workOrderId) : null;
-    const relay = await readGateRelayTarget(
-      deps.profileRead,
-      gateWorkOrder?.projectId,
-      attempt,
-    );
     const created = AcceptanceSpec.create(manifest.acceptanceSpec, {
       shellTestRunner: await resolveShellTestRunner(deps.profileRead, gateWorkOrder?.projectId),
     });
@@ -1641,7 +1559,6 @@ export class RequestAttemptAcceptanceUseCase
         attemptId: id,
         worktreePath: attempt.worktreePath,
         runner: attempt.runner ?? null,
-        ...(relay !== undefined ? { relay } : {}),
         baseCommit: attempt.baseCommit,
         candidateHeadSha,
         allowedPathPrefixes,

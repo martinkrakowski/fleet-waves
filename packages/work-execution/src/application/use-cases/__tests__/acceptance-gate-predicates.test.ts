@@ -20,7 +20,6 @@ import type {
 import type { AttemptRepositoryPort } from '../../ports/out/AttemptRepositoryPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type { GatePredicatePort } from '../../ports/out/GatePredicatePort.out-port.js';
-import type { ProjectProfileView } from '../../ports/out/ProjectProfileReadPort.out-port.js';
 import type {
   EvaluateGatePredicatesRequest,
   EvaluateGatePredicatesResult,
@@ -138,54 +137,6 @@ const ATTEMPT = makeAttempt({
   briefPackagePath: '.lane/brief.md',
   briefDigest: simpleDeterministicHexDigest(PROSE + '\n' + MANIFEST),
 });
-
-const RELAY_RUNNER: AttemptRunnerRecord = {
-  kind: 'opencode',
-  remotePort: 4166,
-  host: 'solstice-ssh',
-  hostName: 'solstice',
-  agent: null,
-  model: null,
-  variant: null,
-};
-
-const AGY_ATTEMPT = makeAttempt({
-  briefPackagePath: '.lane/brief.md',
-  briefDigest: simpleDeterministicHexDigest(PROSE + '\n' + MANIFEST),
-  runner: {
-    kind: 'agy',
-    remotePort: null,
-    host: 'agy-container',
-    hostName: 'agy',
-    agent: null,
-    model: 'vendor/implementer',
-    variant: null,
-  },
-  handoff: {
-    laneHost: RELAY_RUNNER,
-    laneWorktreePath: '/srv/worktrees/lane-1',
-    bareClonePath: '/srv/repos/fleet.git',
-    expectedParentHead: BASE_COMMIT,
-    preGuardVerifiedAtIso: null,
-    postGuardVerifiedAtIso: null,
-    fetchedHeadCommit: HEAD_SHA,
-  },
-});
-
-const RELAY_PROFILE: ProjectProfileView = {
-  projectId: 'project-1',
-  status: 'active',
-  repository: 'repo',
-  clones: {
-    solstice: {
-      path: '/srv/clone',
-      worktreeRoot: '/srv/worktrees',
-      barePath: '/srv/repos/fleet.git',
-    },
-  },
-  gateProcedures: [],
-  revision: 1,
-};
 
 const WORK_ORDER: WorkOrderRecord = {
   id: 'wo-1',
@@ -324,7 +275,6 @@ describe('RequestAttemptAcceptanceUseCase with the gate wired', () => {
     expect(gate.requests[0].allowedPathPrefixes).toEqual(['src']);
     expect(gate.requests[0].baseCommit).toBe(BASE_COMMIT);
     expect(gate.requests[0].candidateHeadSha).toBe(HEAD_SHA);
-    expect(gate.requests[0]).not.toHaveProperty('relay');
 
     const acceptEntries = journal.entries.filter((entry) => entry.action === 'accept');
     expect(acceptEntries.map((entry) => entry.status)).toEqual([
@@ -341,52 +291,6 @@ describe('RequestAttemptAcceptanceUseCase with the gate wired', () => {
     ]);
     expect(acceptancePort.requests).toHaveLength(1);
     expect(artifact.readBriefFileCalls).toBe(1);
-  });
-
-  it('includes the relay target derived from the sealed handoff and active profile in an agy acceptance request', async () => {
-    const gate = new FakeGatePredicatePort(EVALUATED_ALL_PASS);
-    const { deps } = makeDeps({ gate, attempt: AGY_ATTEMPT });
-    const profileRead = {
-      async readProjectProfile(projectId: string): Promise<ProjectProfileView> {
-        expect(projectId).toBe('project-1');
-        return RELAY_PROFILE;
-      },
-    };
-
-    const result = await new RequestAttemptAcceptanceUseCase({ ...deps, profileRead })
-      .requestAttemptAcceptance(acceptanceRequest());
-
-    expect(result.outcome).toBe('accepted');
-    expect(gate.requests).toHaveLength(1);
-    expect(gate.requests[0]?.relay).toEqual({
-      runner: RELAY_RUNNER,
-      barePath: '/srv/repos/fleet.git',
-      worktreeRoot: '/srv/worktrees',
-    });
-  });
-
-  it('omits the relay when the active profile does not confirm the handoff bare path', async () => {
-    const gate = new FakeGatePredicatePort(EVALUATED_ALL_PASS);
-    const { deps } = makeDeps({ gate, attempt: AGY_ATTEMPT });
-    const profileRead = {
-      async readProjectProfile(): Promise<ProjectProfileView> {
-        return {
-          ...RELAY_PROFILE,
-          clones: {
-            solstice: {
-              ...RELAY_PROFILE.clones.solstice,
-              barePath: '/srv/repos/other.git',
-            },
-          },
-        };
-      },
-    };
-
-    await new RequestAttemptAcceptanceUseCase({ ...deps, profileRead })
-      .requestAttemptAcceptance(acceptanceRequest());
-
-    expect(gate.requests).toHaveLength(1);
-    expect(gate.requests[0]).not.toHaveProperty('relay');
   });
 
   it('rejects on a failing command, journals refused, and skips the assessment', async () => {

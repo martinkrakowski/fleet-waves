@@ -109,18 +109,7 @@ import type { GateJobRecord } from '../../application/ports/out/GatePredicatePor
 export interface GateRelayTrustedRoots {
   readonly bareRoots: readonly string[];
   readonly worktreeRoots: readonly string[];
-  /** Logical installation host names authorized for these roots; absent keeps the legacy path-only contract. */
-  readonly hostNames?: readonly string[];
 }
-
-/**
- * Resolves the operator-authorized roots for one stored attempt. The resolver
- * reads trusted configuration itself; it never receives the request's relay
- * paths, which remain untrusted candidates.
- */
-export type GateRelayTrustedRootsResolver = (
-  attemptId: string,
-) => Promise<GateRelayTrustedRoots | undefined>;
 
 export interface GatePredicateAdapterOptions {
   /** The composition root passes ExecutorForHost.executorForRecordedHost. */
@@ -144,7 +133,7 @@ export interface GatePredicateAdapterOptions {
   /** KS2 receipt reuse; absent means every command runs, exactly as before. */
   readonly receiptReuse?: GateReceiptReuseWiring;
   /** Operator-configured roots that authorize relay gate paths; absent refuses every relay. */
-  readonly trustedRelayRoots?: GateRelayTrustedRoots | GateRelayTrustedRootsResolver;
+  readonly trustedRelayRoots?: GateRelayTrustedRoots;
   /**
    * ASYNC-GATE: a request carrying a `jobKey` runs its commands (and the
    * dependency install) as detached host jobs and answers `pending` while
@@ -677,16 +666,6 @@ function relayTargetIsTrusted(
 ): boolean {
   if (roots === undefined) {
     return false;
-  }
-  if (roots.hostNames !== undefined) {
-    const hostName = relay.runner.hostName;
-    if (
-      typeof hostName !== 'string' ||
-      hostName.length === 0 ||
-      !roots.hostNames.includes(hostName)
-    ) {
-      return false;
-    }
   }
   const bareRoot = roots.bareRoots.some(
     (root) => isSafeRelayPath(root) && isPathWithinRoot(relay.barePath, root),
@@ -1526,10 +1505,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
   private readonly maxOutputBytes: number;
   private readonly receiptReuse: GateReceiptReuseWiring | undefined;
   /** The operator-authorized roots; a relay outside them is refused. */
-  private readonly trustedRelayRoots:
-    | GateRelayTrustedRoots
-    | GateRelayTrustedRootsResolver
-    | undefined;
+  private readonly trustedRelayRoots: GateRelayTrustedRoots | undefined;
   private readonly detachedGateJobs: boolean;
   private readonly detachedGateJobOptions: DetachedGateJobsOptions;
   private readonly gateSettleMs: number;
@@ -1586,25 +1562,6 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return await this.evaluateGuarded(request);
     } catch {
       return { outcome: 'unavailable', reason: 'gate predicate evaluation did not complete' };
-    }
-  }
-
-  /** The operator's roots for one stored attempt; an unreadable resolver authorizes nothing. */
-  private async trustedRootsFor(
-    attemptId: string,
-  ): Promise<GateRelayTrustedRoots | undefined> {
-    const configured = this.trustedRelayRoots;
-    if (configured === undefined) {
-      return undefined;
-    }
-    try {
-      const roots =
-        typeof configured === 'function'
-          ? await configured(attemptId)
-          : configured;
-      return roots ?? undefined;
-    } catch {
-      return undefined;
     }
   }
 
@@ -1766,12 +1723,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     ) {
       return this.invalidRelayCommitResults(request);
     }
-    const attemptId = stringField(request, "attemptId");
-    if (attemptId === undefined || attemptId.length === 0) {
-      return { outcome: "unavailable", reason: "gate predicate request is malformed" };
-    }
-    const trustedRoots = await this.trustedRootsFor(attemptId);
-    if (!relayTargetIsTrusted(relay, trustedRoots)) {
+    if (!relayTargetIsTrusted(relay, this.trustedRelayRoots)) {
       return { outcome: "unavailable", reason: "relay target is not trusted" };
     }
     const resolved = this.executorForRecordedHost(relay.runner);
@@ -1952,9 +1904,6 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return { outcome: 'unavailable', reason: 'gate predicate request is malformed' };
     }
     if (relayField.state === 'present') {
-      if (requestRunner.kind !== 'agy') {
-        return { outcome: 'unavailable', reason: 'gate predicate request is malformed' };
-      }
       const relay = readRelayTarget(relayField.value);
       if (relay === null) {
         return { outcome: 'unavailable', reason: 'gate predicate request is malformed' };
