@@ -1363,20 +1363,16 @@ function readKnownJob(entry: unknown): GateJobRecord | null {
   const startedAtIso = stringField(entry, 'startedAtIso');
   const deadlineIso = stringField(entry, 'deadlineIso');
   const key = stringField(entry, 'key');
-  const sequence = stringField(entry, 'sequence');
   if (
     key === undefined || !/^[0-9a-f]{64}$/.test(key) ||
     jobRef === undefined || !/^[0-9a-f]{24}-(c\d{1,3}|install)$/.test(jobRef) ||
     host === undefined || host.length === 0 || host.length > 256 ||
     startedAtIso === undefined || Number.isNaN(Date.parse(startedAtIso)) ||
-    deadlineIso === undefined || Number.isNaN(Date.parse(deadlineIso)) ||
-    (sequence !== undefined && sequence !== 'seq')
+    deadlineIso === undefined || Number.isNaN(Date.parse(deadlineIso))
   ) {
     return null;
   }
-  return sequence === 'seq'
-    ? { jobRef, host, startedAtIso, deadlineIso, key, sequence }
-    : { jobRef, host, startedAtIso, deadlineIso, key };
+  return { jobRef, host, startedAtIso, deadlineIso, key };
 }
 
 function usableRequestLists(request: unknown): OptionalPathLists | null {

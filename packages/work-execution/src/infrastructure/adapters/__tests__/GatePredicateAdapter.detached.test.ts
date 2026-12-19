@@ -169,20 +169,6 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     await expectCounterLines(counter, 1);
   }, 20_000);
 
-  it('keeps the sequence marker when a journalled job is read on a later poll', async () => {
-    const subject = adapter();
-    const command = ['sh', '-c', 'sleep 2; exit 0'];
-    const first = jobsOf(await subject.evaluateGatePredicates(request([command], { jobKey: 'run-sequence-marker' })));
-    const marked = first.map((job) => ({ ...job, sequence: 'seq' as const }));
-
-    const second = await subject.evaluateGatePredicates(
-      request([command], { jobKey: 'run-sequence-marker', knownJobs: marked }),
-    );
-
-    expect(jobsOf(second)).toEqual(marked);
-    await sleep(2200);
-  }, 20_000);
-
   const jobRefFor = (jobKey: string): string => createHash('sha256').update(jobKey).digest('hex').slice(0, 24) + '-c0';
 
   it('a job directory that already exists without this run id gets EXISTS, which decides unknown and runs nothing (H30)', async () => {
