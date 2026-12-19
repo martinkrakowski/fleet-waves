@@ -828,7 +828,7 @@ describe('WorkUnitFactsAdapter', () => {
       expect(reader.lastReadReport()?.skippedBriefs).toEqual([{ reason: 'duplicate-id', count: 2 }]);
       expect(reader.lastReadReport()?.skippedRuns).toEqual([{ reason: 'no-brief', count: 1 }]);
     });
-    it('never drops a merged unit another unit depends on, drops old merged leaves first, and lints only planable units in id order', async () => {
+    it('never drops a unit that a remaining unit depends on, drops merged leaves in id order, and lints only planable units in id order', async () => {
       const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-work-unit-deps-'));
       try {
         for (let index = 0; index < 520; index += 1) {
@@ -860,6 +860,40 @@ describe('WorkUnitFactsAdapter', () => {
         expect(lintedIds).not.toContain('u0');
         expect(lintedIds).toEqual([...lintedIds].sort());
         expect(facts.knownUnitIds[0]).toBe('u0');
+      } finally {
+        await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
+      }
+    }, 30_000);
+
+    it('may drop a merged pair b on a together, and then no remaining unit has an unknown dependency', async () => {
+      const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-work-unit-pair-'));
+      try {
+        for (let index = 0; index < 512; index += 1) {
+          await writeBrief(directory, `u${index}`, { id: `u${index}`, tier: 1, ownedPaths: [`packages/u${index}`], dependsOn: index === 511 ? ['u0'] : [] });
+        }
+        await writeBrief(directory, 'pa', { id: 'm-a', tier: 1, ownedPaths: ['packages/ma'] });
+        await writeBrief(directory, 'pb', { id: 'm-b', tier: 1, ownedPaths: ['packages/mb'], dependsOn: ['m-a'] });
+        const runs = [
+          { runId: 'run-01ARZ3NDEKTSV4RRFFQ69G0001', workOrderId: 'm-a' },
+          { runId: 'run-01ARZ3NDEKTSV4RRFFQ69G0002', workOrderId: 'm-b' },
+        ];
+        const reader = new WorkUnitFactsAdapter({
+          briefsDirectory: directory,
+          repositoryDirectory: directory,
+          repository: 'fleet-v2',
+          laneRuns: { list: async () => runs.map((run) => runRecord(run)) },
+          runJournal: { listForRun: async (runId: string) => [journalConduct(runId, '01ARZ3NDEKTSV4RRFFQ69G5FAV', 'merged')] },
+          hosts: { readHosts: async () => [] },
+          previousCapacity: { hosts: [] },
+          commandExecutor: { run: async () => ({ exitCode: 0, signal: null, stdout: '', stderr: '' }) },
+        });
+        const facts = factsOf(await reader.readFacts());
+        const ids = new Set(facts.units.map((unit) => unit.id));
+        expect(ids.has('m-a') || ids.has('m-b')).toBe(false);
+        expect(reader.lastReadReport()?.mergedUnitsLeftOut).toBe(2);
+        for (const unit of facts.units) {
+          expect(unit.dependsOn.every((dependency) => ids.has(dependency))).toBe(true);
+        }
       } finally {
         await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
       }

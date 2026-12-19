@@ -73,16 +73,16 @@ const MERGED_UNIT_TOKEN_PATTERN = /wo-fleet-v2-([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-
 const WORK_ORDER_PREFIX = 'wo-fleet-v2-';
 /** `helper/<ID>` branch names and a trailing `(<ID>)` in a subject name a unit; `(#123)` does not. */
 const BRANCH_UNIT_PATTERN = /\bhelper\/([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)/g;
-const TRAILING_UNIT_PATTERN = /\(([A-Za-z][A-Za-z0-9._-]*)\)(?:\s*\(#[0-9]+\))?\s*$/;
+const TRAILING_UNIT_PATTERN = /\(([A-Za-z][A-Za-z0-9._-]*)\)(?:\s*\(#\d+\))?\s*$/;
 const RUN_BRANCH_PATTERN = /\bfleet\/(run-[0-9A-Z]{26})\b/g;
 /** A squash-merged subject ends with its pull request number; its other subjects are plain commits. */
-const PR_TITLE_SUFFIX_PATTERN = /\(#[0-9]+\)\s*$/;
+const PR_TITLE_SUFFIX_PATTERN = /\(#\d+\)\s*$/;
 /**
  * What follows a unit id in a work-order token: exactly a dispatch suffix, four digits with an optional letter
  * (`wuo6-1218u`, `pr3c-1211`) or a date (`2026-12-07`). A bare number or a label first (`ot-domain-2-1218u`) could
  * name a longer unit whose brief is missing, so it matches nothing and is counted.
  */
-const TOKEN_SUFFIX_PATTERN = /^(?:[0-9]{4}[a-z]?|[0-9]{4}-[0-9]{2}-[0-9]{2})$/;
+const TOKEN_SUFFIX_PATTERN = /^(?:\d{4}[a-z]?|\d{4}-\d{2}-\d{2})$/;
 
 export type WorkUnitFactsLaneRunSource = Pick<LaneRunRepositoryPort, 'list'>;
 
@@ -545,7 +545,7 @@ function noOpFixCounts(
       segments[0] !== entry.runId ||
       !/^r[0-2]$/.test(segments[1] ?? '') ||
       segments[2] !== 'collect' ||
-      !/^(?:0|[1-9][0-9]{0,2})$/.test(segments[3] ?? '')
+      !/^(?:0|[1-9]\d{0,2})$/.test(segments[3] ?? '')
     ) {
       // Not a collect key, so it names no seat: it is not counted, and it
       // does not make the whole read unreadable.
@@ -963,8 +963,9 @@ export class WorkUnitFactsAdapter implements WorkUnitFactsPort {
 
 /**
  * The units the inventory takes (at most 512). Over the bound, merged units that no remaining unit depends on are
- * dropped, in id order (the directory carries no age), repeating as dropping one frees its own dependencies; a unit
- * another one depends on is never dropped. What is still over the bound is returned whole for the caller to refuse.
+ * dropped, in id order (the directory carries no age), repeating as dropping one frees its own dependencies. A unit
+ * a remaining unit depends on is never dropped; a merged pair `b` on `a` may both go, one after the other, because
+ * once both are gone nothing that remains depends on either, so no remaining dependency becomes unknown. What is still over the bound is returned whole for the caller to refuse.
  */
 function trimmedUnits(units: readonly WorkUnitFactsUnit[]): readonly WorkUnitFactsUnit[] {
   const kept = new Map(units.map((unit) => [unit.id, unit]));
@@ -977,7 +978,7 @@ function trimmedUnits(units: readonly WorkUnitFactsUnit[]): readonly WorkUnitFac
   const leaves = units
     .filter((unit) => unit.status === 'merged' && (dependents.get(unit.id) ?? 0) === 0)
     .map((unit) => unit.id)
-    .sort();
+    .sort(compareIds);
   while (kept.size > UNIT_INVENTORY_MAX_UNITS && leaves.length > 0) {
     const id = leaves.shift() as string;
     const dropped = kept.get(id);
@@ -986,9 +987,9 @@ function trimmedUnits(units: readonly WorkUnitFactsUnit[]): readonly WorkUnitFac
       const left = (dependents.get(dependency) ?? 1) - 1;
       dependents.set(dependency, left);
       const freed = kept.get(dependency);
-      if (left === 0 && freed !== undefined && freed.status === 'merged') {
+      if (left === 0 && freed?.status === 'merged') {
         leaves.push(dependency);
-        leaves.sort();
+        leaves.sort(compareIds);
       }
     }
   }
