@@ -407,6 +407,11 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     let outcome: DiagnoseInvariantFailureResult | null = null;
     try {
       for (const result of validated.results) {
+        // The store rule for the whole pass, in this one place: once the store is unavailable nothing
+        // more is judged (no model call, no new item), and the pass goes straight to its closing step.
+        if (pass.counters.advisoryStoreUnavailable) {
+          break;
+        }
         outcome = await this.handleAdvisoryResult(pass, result);
         if (outcome !== null) {
           break;

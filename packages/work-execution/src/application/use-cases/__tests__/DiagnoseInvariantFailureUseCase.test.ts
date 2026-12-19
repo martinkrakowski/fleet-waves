@@ -1137,6 +1137,48 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
       expect(states).toContain(kind === 'recovered' ? 'INV1:recovered' : 'INV1:');
     });
 
+    it.each(KINDS)('%s: once the store is unavailable a later failed result is not judged', async (kind) => {
+      const inner = new AdvisoryStoreAdapter();
+      let conflict = false;
+      const store: AdvisoryStorePort = {
+        load: () => inner.load(),
+        // Only the first save conflicts: a later one would work, so only the pass rule keeps the second
+        // result from the model.
+        save: async (records, revision) => {
+          if (conflict) {
+            conflict = false;
+            return { outcome: 'conflict' };
+          }
+          return inner.save(records, revision);
+        },
+      };
+      const badAnswer = { outcome: 'answered', answer: { category: 'x' } } as never;
+      const h = advisoryHarness({
+        store,
+        notifier: 'ok',
+        answer: kind === 'escalated' ? badAnswer : { outcome: 'answered', answer: GOOD_ANSWER },
+      });
+      const secondFails = result('INV2', 'fail', ['stalled=5']);
+      const history = { INV1: ['fail', 'fail', 'fail'], INV2: ['fail', 'fail', 'fail'] };
+      if (kind === 'recovered') {
+        await h.useCase.diagnoseInvariantFailures(openRequest());
+        await h.useCase.diagnoseInvariantFailures(okRequest());
+        await h.useCase.diagnoseInvariantFailures(okRequest());
+      }
+      conflict = true;
+      const modelCalls = () => h.calls.filter((call) => call === 'diagnose').length;
+      const before = modelCalls();
+      const out = await h.useCase.diagnoseInvariantFailures(
+        advisoryRequest(
+          [kind === 'recovered' ? result('INV1', 'ok', ['stalled=0']) : result('INV1', 'fail', ['stalled=5']), secondFails],
+          { verdictHistoryByInvariant: history },
+        ),
+      );
+      expect(modelCalls() - before).toBe(0);
+      expect(out).toMatchObject({ exitCode: 1, advisoryStoreUnavailable: true });
+      expect(h.cleared).toHaveLength(0);
+    });
+
     describe('the closing save of a dirty record, by outcome', () => {
       type Mode = 'saved' | 'conflict' | 'refused' | 'stop by deadline' | 'stop by clock' | 'throw';
       const MODES: Mode[] = ['saved', 'conflict', 'refused', 'stop by deadline', 'stop by clock', 'throw'];
