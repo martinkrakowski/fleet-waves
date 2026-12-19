@@ -114,5 +114,35 @@ if [ $rc -eq 75 ] && [ "$waited" -lt 5 ]; then ok 'a wait limit below the poll i
 kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
 holder=''
 
+# Metrics: off by default, one line per acquisition or timeout, never an argument, never fatal.
+M=$T/metrics.jsonl
+run sh "$SCRIPT" true >/dev/null 2>&1
+[ ! -e "$M" ] && ok 'writes nothing when the metrics file is not set' || bad 'writes nothing when the metrics file is not set'
+run env FLEET_V2_GATE_METRICS_FILE="$M" sh "$SCRIPT" sh -c 'exit 3' secret-argument >/dev/null 2>&1
+rc=$?
+if [ $rc -eq 3 ] && [ "$(wc -l < "$M")" -eq 1 ] && grep -q '"outcome":"acquired","waitedSeconds":[0-9]*,"slot":[1-9],"slots":8,' "$M"; then
+  ok 'records one line with the wait and the slot'
+else bad "records one line with the wait and the slot (rc $rc)"; fi
+if grep -q 'secret-argument' "$M" || ! grep -q '"command":"sh"}' "$M"; then bad 'never records arguments beyond the command name'; else ok 'never records arguments beyond the command name'; fi
+: > "$M"
+flock "$T/fleet-v2-gate-slot.1" sleep 4 &
+holder=$!
+sleep 0.5 2>/dev/null || sleep 1
+run env FLEET_V2_GATE_METRICS_FILE="$M" FLEET_V2_GATE_SLOTS=1 FLEET_V2_GATE_WAIT_MAX_SECONDS=1 sh "$SCRIPT" true >/dev/null 2>&1
+rc=$?
+if [ $rc -eq 75 ] && grep -q '"outcome":"timeout","waitedSeconds":[1-9][0-9]*,"slot":null' "$M"; then
+  ok 'records a timeout line and still exits 75'
+else bad "records a timeout line and still exits 75 (rc $rc)"; fi
+wait "$holder" 2>/dev/null
+holder=''
+: > "$T/target"
+ln -s "$T/target" "$T/link"
+rm -f "$T/ran"
+run env FLEET_V2_GATE_METRICS_FILE="$T/link" sh "$SCRIPT" touch "$T/ran" >/dev/null 2>&1
+if [ -e "$T/ran" ] && [ ! -s "$T/target" ]; then ok 'skips a link and still runs the command'; else bad 'skips a link and still runs the command'; fi
+rm -f "$T/ran"
+run env FLEET_V2_GATE_METRICS_FILE="$T/no/such/file" sh "$SCRIPT" touch "$T/ran" >/dev/null 2>"$T/err"
+if [ $? -eq 0 ] && [ -e "$T/ran" ] && [ ! -s "$T/err" ]; then ok 'an unwritable target is silent'; else bad 'an unwritable target is silent'; fi
+
 [ "$fails" -eq 0 ] && echo 'gate-slot: all tests passed' || echo "gate-slot: $fails failure(s)"
 [ "$fails" -eq 0 ]

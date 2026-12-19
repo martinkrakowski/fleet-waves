@@ -15,6 +15,9 @@
 # 'gate-slot: no slot within the wait limit' and exits 75. A command may exit 75 itself
 # (EX_TEMPFAIL), so a caller treats 75 as "host full" only when that exact line is the last line
 # on stderr, and caps its retries. The command's exit code is returned unchanged; a usage or setup error exits 2.
+# FLEET_V2_GATE_METRICS_FILE, when set, gets one JSON line when a slot is taken and one when the
+# wait limit is hit (wait, load, free memory, command name only). It is off when unset or empty,
+# never changes the exit code, and a target that is not a plain file is skipped.
 # Needs flock(1).
 set -u
 
@@ -45,6 +48,32 @@ if [ ! -d "$dir" ]; then
   exit 2
 fi
 
+metrics=${FLEET_V2_GATE_METRICS_FILE:-}
+started=0
+[ -n "$metrics" ] && started=$(date +%s)
+
+# record <outcome> <slot-or-null> <command>: best effort, silent, never fatal.
+record() {
+  [ -n "$metrics" ] || return 0
+  [ -L "$metrics" ] && return 0
+  if [ -e "$metrics" ] && [ ! -f "$metrics" ]; then return 0; fi
+  name=${3##*/}
+  case $name in
+    '' | *[!A-Za-z0-9._+-]*) name=unprintable ;;
+  esac
+  load=''
+  { read -r load _ < /proc/loadavg; } 2>/dev/null
+  case $load in '' | *[!0-9.]*) load=null ;; esac
+  mem=$(awk '/^MemAvailable:/ { printf "%d", $2 / 1024 }' /proc/meminfo 2>/dev/null)
+  case $mem in '' | *[!0-9]*) mem=null ;; esac
+  (
+    umask 077
+    printf '{"at":"%s","outcome":"%s","waitedSeconds":%s,"slot":%s,"slots":%s,"load1":%s,"memAvailableMiB":%s,"command":"%s"}\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$(($(date +%s) - started))" "$2" "$slots" "$load" "$mem" "$name" >> "$metrics"
+  ) 2>/dev/null
+  return 0
+}
+
 waited=0
 while :; do
   i=1
@@ -60,12 +89,14 @@ while :; do
       fi
       FLEET_V2_GATE_SLOT=$i
       export FLEET_V2_GATE_SLOT
+      record acquired "$i" "$1"
       exec "$@"
     fi
     exec 9>&-
     i=$((i + 1))
   done
   if [ "$waited" -ge "$wait_max" ]; then
+    record timeout null "$1"
     echo 'gate-slot: no slot within the wait limit' >&2
     exit 75
   fi
