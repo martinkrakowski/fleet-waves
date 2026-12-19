@@ -2092,6 +2092,161 @@ describe('LaneRunAdmissionAdapter project lane cap (AD-1)', () => {
   });
 });
 
+describe('LaneRunAdmissionAdapter slot-weighted counts (FANOUT-5a)', () => {
+  const FAN_RUN_ID = 'run-01JB0000000000000000000002';
+  const FAN_ATTEMPTS = ['attempt-fan-1', 'attempt-fan-2', 'attempt-fan-3'];
+  const OTHER_HOST = { ...CANDIDATE_HOSTS[0]!, name: 'lane-other' };
+  const OTHER_SCOPE = { projectId: 'project-example-1', platform: false, cloneHosts: ['lane-example', 'lane-other'] };
+
+  /**
+   * A fan-out run holding one reservation per attempt: three held slots, on
+   * its own work order (a disjoint package, so only the caps can block).
+   */
+  async function seedFanOutRun(
+    harness: ReturnType<typeof makeHarness>,
+    attemptIds: readonly string[] = FAN_ATTEMPTS,
+  ): Promise<void> {
+    await harness.createRun(runRecord(FAN_RUN_ID, attemptIds, 'wo-example-2'));
+    harness.workOrders.set('wo-example-2', workOrderFixture({ id: 'wo-example-2', ownedPaths: ['packages/other/src'] }));
+    for (const attemptId of attemptIds) {
+      await harness.holdReservation(attemptId);
+    }
+  }
+
+  it('an active multi-slot fan-out run counts all held slots against both maxActiveRuns and maxConcurrentLanes', async () => {
+    // The global cap: three held slots fill a cap of three.
+    const capped = makeHarness({ maxActiveRuns: 3 });
+    await seedFanOutRun(capped);
+    const blocked = await capped.adapter.reserveFirst(firstReservationRequest({ attemptId: 'attempt-example-9' }));
+    expect(blocked).toStrictEqual({
+      outcome: 'no-capacity',
+      blockedBy: { runIds: [FAN_RUN_ID], attemptIds: [] },
+    });
+    expect(capped.reserveCalls).toHaveLength(0);
+
+    const roomier = makeHarness({ maxActiveRuns: 4 });
+    await seedFanOutRun(roomier);
+    const admitted = await roomier.adapter.reserveFirst(firstReservationRequest({ attemptId: 'attempt-example-9' }));
+    expect(admitted).toMatchObject({ outcome: 'reserved' });
+    expect(roomier.reserveCalls).toHaveLength(1);
+
+    // The project lane cap: the same pair of answers.
+    const projectCapped = makeHarness({ maxActiveRuns: 5, profileRead: { maxConcurrentLanes: 3 } });
+    await seedFanOutRun(projectCapped);
+    const blockedByProject = await projectCapped.adapter.reserveFirst(firstReservationRequest({ attemptId: 'attempt-example-9' }));
+    expect(blockedByProject).toStrictEqual({
+      outcome: 'no-capacity',
+      blockedBy: { runIds: [FAN_RUN_ID], attemptIds: [] },
+    });
+    expect(projectCapped.reserveCalls).toHaveLength(0);
+
+    const projectRoomier = makeHarness({ maxActiveRuns: 5, profileRead: { maxConcurrentLanes: 4 } });
+    await seedFanOutRun(projectRoomier);
+    const admittedByProject = await projectRoomier.adapter.reserveFirst(firstReservationRequest({ attemptId: 'attempt-example-9' }));
+    expect(admittedByProject).toMatchObject({ outcome: 'reserved' });
+    expect(projectRoomier.reserveCalls).toHaveLength(1);
+  });
+
+  it('reserveFirst single-attempt behaviour and no-host/no-project-host/no-review-route refusals stay unchanged', async () => {
+    // A run holding one slot counts one.
+    const singleCapped = makeHarness({ maxActiveRuns: 1 });
+    await singleCapped.createRun(runRecord(RUN_A_ID, ['attempt-example-2'], 'wo-example-2'));
+    singleCapped.workOrders.set('wo-example-2', workOrderFixture({ id: 'wo-example-2', ownedPaths: ['packages/other/src'] }));
+    await singleCapped.holdReservation('attempt-example-2');
+    expect(await singleCapped.adapter.reserveFirst(firstReservationRequest({ attemptId: 'attempt-example-9' }))).toStrictEqual({
+      outcome: 'no-capacity',
+      blockedBy: { runIds: [RUN_A_ID], attemptIds: [] },
+    });
+    expect(singleCapped.reserveCalls).toHaveLength(0);
+
+    const singleRoomier = makeHarness({ maxActiveRuns: 2 });
+    await singleRoomier.createRun(runRecord(RUN_A_ID, ['attempt-example-2'], 'wo-example-2'));
+    singleRoomier.workOrders.set('wo-example-2', workOrderFixture({ id: 'wo-example-2', ownedPaths: ['packages/other/src'] }));
+    await singleRoomier.holdReservation('attempt-example-2');
+    expect(await singleRoomier.adapter.reserveFirst(firstReservationRequest({ attemptId: 'attempt-example-9' }))).toMatchObject({
+      outcome: 'reserved',
+    });
+
+    // A record-parked run the journal has moved past holds one slot without a reservation.
+    const parkedCapped = makeHarness({ maxActiveRuns: 1 });
+    await parkedCapped.createRun(
+      runRecord(RUN_B_ID, ['attempt-example-2'], 'wo-example-2', {
+        parked: { reason: 'halted', qualifier: null, parkedFrom: 'gating', questionId: null },
+        parkCount: 1,
+      }),
+    );
+    parkedCapped.workOrders.set('wo-example-2', workOrderFixture({ id: 'wo-example-2', ownedPaths: ['packages/other/src'] }));
+    expect(await parkedCapped.adapter.reserveFirst(firstReservationRequest({ attemptId: 'attempt-example-9' }))).toStrictEqual({
+      outcome: 'no-capacity',
+      blockedBy: { runIds: [RUN_B_ID], attemptIds: [] },
+    });
+    expect(parkedCapped.reserveCalls).toHaveLength(0);
+
+    const parkedRoomier = makeHarness({ maxActiveRuns: 2 });
+    await parkedRoomier.createRun(
+      runRecord(RUN_B_ID, ['attempt-example-2'], 'wo-example-2', {
+        parked: { reason: 'halted', qualifier: null, parkedFrom: 'gating', questionId: null },
+        parkCount: 1,
+      }),
+    );
+    parkedRoomier.workOrders.set('wo-example-2', workOrderFixture({ id: 'wo-example-2', ownedPaths: ['packages/other/src'] }));
+    expect(await parkedRoomier.adapter.reserveFirst(firstReservationRequest({ attemptId: 'attempt-example-9' }))).toMatchObject({
+      outcome: 'reserved',
+    });
+
+    // An in-flight reservation counts one.
+    const inFlightCapped = makeHarness({ maxActiveRuns: 1 });
+    await inFlightCapped.holdReservation('attempt-example-9');
+    expect(await inFlightCapped.adapter.reserveFirst(firstReservationRequest())).toStrictEqual({
+      outcome: 'no-capacity',
+      blockedBy: { runIds: [], attemptIds: ['attempt-example-9'] },
+    });
+    expect(inFlightCapped.reserveCalls).toHaveLength(0);
+
+    const inFlightRoomier = makeHarness({ maxActiveRuns: 2 });
+    await inFlightRoomier.holdReservation('attempt-example-9');
+    inFlightRoomier.attempts.set('attempt-example-9', attemptFixture('attempt-example-9', { workOrderId: 'wo-example-2' }));
+    inFlightRoomier.workOrders.set('wo-example-2', workOrderFixture({ id: 'wo-example-2', ownedPaths: ['packages/other/src'] }));
+    expect(await inFlightRoomier.adapter.reserveFirst(firstReservationRequest())).toMatchObject({ outcome: 'reserved' });
+
+    // The three typed refusals of a first start stay unchanged.
+    const noHost = makeHarness({ candidateHosts: [] });
+    expect(await noHost.adapter.reserveFirst(firstReservationRequest())).toEqual({
+      outcome: 'refused',
+      reason: 'no-host',
+    });
+    expect(noHost.reserveCalls).toHaveLength(0);
+
+    const noProjectHost = makeHarness({ candidateHosts: [CANDIDATE_HOSTS[0], OTHER_HOST] });
+    expect(await noProjectHost.adapter.reserveFirst(firstReservationRequest({ project: OTHER_SCOPE }))).toMatchObject({
+      outcome: 'refused',
+      reason: 'no-project-host',
+    });
+    expect(noProjectHost.reserveCalls).toHaveLength(0);
+
+    const noReviewRoute = makeHarness({ candidateHosts: [SSH_NO_AUTH_HOST] });
+    expect(await noReviewRoute.adapter.reserveFirst(firstReservationRequest())).toEqual({
+      outcome: 'refused',
+      reason: 'no-review-route',
+    });
+    expect(noReviewRoute.reserveCalls).toHaveLength(0);
+  });
+
+  it('admit for one attempt of a multi-slot run ignores its sibling slots', async () => {
+    const harness = makeHarness({ maxActiveRuns: 1 });
+    await seedFanOutRun(harness, [...FAN_ATTEMPTS, 'attempt-fan-4']);
+    harness.attempts.set('attempt-fan-1', attemptFixture('attempt-fan-1'));
+
+    // The fourth attempt of the run: the three slots its siblings hold are the
+    // run's own, and the whole run is excluded from the caps.
+    const admitted = await harness.adapter.admit(admitRequest({ attemptId: 'attempt-fan-4' }));
+    expect(admitted).toEqual({ outcome: 'admitted' });
+
+    const reserved = await harness.adapter.reserveFirst(firstReservationRequest({ attemptId: 'attempt-fan-4' }));
+    expect(reserved).toMatchObject({ outcome: 'reserved' });
+  });
+});
+
 describe('LaneRunAdmissionAdapter shared files and in-flight work order (CG2)', () => {
   it('an in-flight reservation carrying its work order id does not block a disjoint start', async () => {
     const harness = makeHarness({ maxActiveRuns: 2 });

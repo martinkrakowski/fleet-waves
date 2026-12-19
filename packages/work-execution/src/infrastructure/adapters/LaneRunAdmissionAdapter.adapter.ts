@@ -108,11 +108,32 @@ function isTerminalRunState(state: LaneRunStateValue): boolean {
   return (LANE_RUN_TERMINAL_STATES as readonly LaneRunStateValue[]).includes(state);
 }
 
+/**
+ * FANOUT-5a: the capacity slots a run holds: one per held reservation of its
+ * attempts, and never less than one. A run that holds no reservation (a
+ * record-parked run the journal has moved past, or a run mid-resume) still
+ * holds one lane slot, exactly as before.
+ */
+function heldSlotCount(
+  run: LaneRunRecord,
+  heldByAttempt: ReadonlyMap<string, CapacityReservationRecord>,
+): number {
+  const held = new Set<string>();
+  for (const attemptId of run.attemptIds) {
+    if (heldByAttempt.has(attemptId)) {
+      held.add(attemptId);
+    }
+  }
+  return Math.max(1, held.size);
+}
+
 interface ActiveRun {
   readonly run: LaneRunRecord;
   readonly state: LaneRunStateValue;
   /** Holds a lane slot (a held reservation, or a record park the journal has moved past): counts against the caps. */
   readonly holdsSlot: boolean;
+  /** FANOUT-5a: the capacity slots the run holds: one per held reservation of its attempts, at least one. */
+  readonly slots: number;
 }
 
 type AdmissionVerdict =
@@ -144,7 +165,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   private async reserveFirstUnserialized(
     request: LaneRunFirstReservationRequest,
   ): Promise<LaneRunFirstReservationResult> {
-    const verdict = await this.admissionVerdict(request.workOrderId, request.attemptId);
+    const verdict = await this.admissionVerdict(request.workOrderId, new Set([request.attemptId]));
     if (verdict.blocked) {
       return {
         outcome: 'no-capacity',
@@ -226,7 +247,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
         blockers: LaneRunAdmissionBlockers;
       };
       try {
-        stillBlocked = await this.admissionVerdict(request.workOrderId, request.attemptId);
+        stillBlocked = await this.admissionVerdict(request.workOrderId, new Set([request.attemptId]));
       } catch (error) {
         await this.options.executionJournal.releaseCapacityReservation(
           request.attemptId,
@@ -310,7 +331,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     if (run === undefined) {
       return { outcome: 'refused', reason: 'run-missing' };
     }
-    const verdict = await this.admissionVerdict(request.workOrderId, request.attemptId);
+    const verdict = await this.admissionVerdict(request.workOrderId, new Set([request.attemptId]));
     if (verdict.blocked) {
       return {
         outcome: 'no-capacity',
@@ -402,7 +423,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
         blockers: LaneRunAdmissionBlockers;
       };
       try {
-        stillBlocked = await this.admissionVerdict(request.workOrderId, request.attemptId);
+        stillBlocked = await this.admissionVerdict(request.workOrderId, new Set([request.attemptId]));
       } catch (error) {
         await this.options.executionJournal.releaseCapacityReservation(
           request.attemptId,
@@ -496,15 +517,22 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   /**
    * Prerequisites first (check-before-capacity), then the global cap, then
    * owned-file overlap (K7-D5, KS5). Active runs hold
-   * a reservation for one of their attempts and are not terminal; the run
-   * that lists `excludeAttemptId` is excluded. A parked run counts against
+   * a reservation for one of their attempts and are not terminal; every run
+   * that lists one of `excludeAttemptIds` is excluded, whole run and not just
+   * the attempt (FANOUT-5a: a fan-out run's sibling slots must not count
+   * against its own later attempt). A parked run counts against
    * neither the global nor the project cap and holds no owned path (C1); its resume re-checks the overlap.
    * Work orders are read with `Promise.all`; an unreadable work order counts
    * as overlapping (fail closed) and names its run or attempt.
+   *
+   * `slotCount` is the capacity the request itself holds (FANOUT-5a): one for
+   * every caller today. The caps count the slots a run holds, so a fan-out run
+   * holding three slots counts three against the global cap.
    */
   private async admissionVerdict(
     workOrderId: string,
-    excludeAttemptId: string,
+    excludeAttemptIds: ReadonlySet<string>,
+    slotCount = 1,
   ): Promise<AdmissionVerdict> {
     const [runs, heldReservations] = await Promise.all([
       this.options.runRepo.list(),
@@ -516,11 +544,13 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
         heldByAttempt.set(reservation.attemptId, reservation);
       }
     }
-    const active = await this.collectActiveRuns(runs, heldByAttempt, excludeAttemptId);
-    const inFlight = await this.collectInFlightReservations(heldReservations, runs, excludeAttemptId);
+    const active = await this.collectActiveRuns(runs, heldByAttempt, excludeAttemptIds);
+    const inFlight = await this.collectInFlightReservations(heldReservations, runs, excludeAttemptIds);
     // A parked run is waiting on something else and runs nothing: it does not
     // count against either cap and (C1) holds no owned path.
     const counting = active.filter((entry) => entry.state !== 'parked' && entry.holdsSlot);
+    // FANOUT-5a: the caps count the capacity slots the runs hold, not the runs.
+    const countingSlots = counting.reduce((total, entry) => total + entry.slots, 0);
     // Prerequisites are checked before any capacity check (check-before-
     // capacity ordering): a full cap must not mask a pending dependency.
     const thisOrder = await this.options.workOrderRepo.findWorkOrderById(workOrderId);
@@ -541,7 +571,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
         blockers: { runIds: [], attemptIds: [], pendingDependencies },
       };
     }
-    if (counting.length + inFlight.length >= this.options.maxActiveRuns) {
+    if (countingSlots + inFlight.length + (slotCount - 1) >= this.options.maxActiveRuns) {
       return {
         blocked: true,
         blockers: {
@@ -550,7 +580,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
         },
       };
     }
-    const capVerdict = await this.projectCapVerdict(thisOrder, counting, inFlight);
+    const capVerdict = await this.projectCapVerdict(thisOrder, counting, inFlight, slotCount);
     if (capVerdict.blocked) {
       return { blocked: true, blockers: capVerdict.blockers };
     }
@@ -579,11 +609,16 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
    * like the owned-path overlap check. The request's own attempt is already
    * excluded from `active` and `inFlight`, so a run's later attempt never
    * counts against itself.
+   *
+   * FANOUT-5a: the count is the capacity slots the project's runs hold (a
+   * fan-out run holding three slots counts three) plus the project's
+   * in-flight attempts, and the request's own slots are added to it.
    */
   private async projectCapVerdict(
     thisOrder: { readonly projectId: string },
     active: readonly ActiveRun[],
     inFlight: readonly InFlightReservation[],
+    slotCount = 1,
   ): Promise<{ blocked: boolean; blockers: LaneRunAdmissionBlockers }> {
     const notBlocked = { blocked: false, blockers: { runIds: [], attemptIds: [] } };
     const profileRead = this.options.profileRead;
@@ -596,24 +631,28 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
       return notBlocked;
     }
     const runIds: string[] = [];
+    let used = 0;
     for (const entry of active) {
       const order = await this.options.workOrderRepo.findWorkOrderById(entry.run.workOrderId);
       if (order === null || order.projectId === thisOrder.projectId) {
         runIds.push(entry.run.runId);
+        used += entry.slots;
       }
     }
     const attemptIds: string[] = [];
     for (const entry of inFlight) {
       if (entry.workOrderId === null) {
         attemptIds.push(entry.attemptId);
+        used += 1;
         continue;
       }
       const order = await this.options.workOrderRepo.findWorkOrderById(entry.workOrderId);
       if (order === null || order.projectId === thisOrder.projectId) {
         attemptIds.push(entry.attemptId);
+        used += 1;
       }
     }
-    if (runIds.length + attemptIds.length < cap) {
+    if (used + (slotCount - 1) < cap) {
       return notBlocked;
     }
     return {
@@ -626,18 +665,21 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   }
 
   /**
-   * Non-terminal runs, excluding the one listing `excludeAttemptId`. `holdsSlot` marks the ones that count against the caps.
+   * Non-terminal runs, excluding every run listing one of `excludeAttemptIds`
+   * (the whole run is excluded, not just the attempt: FANOUT-5a, a fan-out
+   * run's sibling slots must not count against its own later attempt).
+   * `holdsSlot` marks the ones that count against the caps.
    * CB39: a run whose record carries a park is read too, reservation or not: a parked run gives its
    * lane slot back (the orphan reaper releases it); a record-parked run whose journal is already past `parked` (a resume mid-crash) still holds.
    */
   private async collectActiveRuns(
     runs: readonly LaneRunRecord[],
     heldByAttempt: ReadonlyMap<string, CapacityReservationRecord>,
-    excludeAttemptId: string,
+    excludeAttemptIds: ReadonlySet<string>,
   ): Promise<ActiveRun[]> {
     const considered = runs.filter(
       (run) =>
-        !run.attemptIds.includes(excludeAttemptId) &&
+        !run.attemptIds.some((attemptId) => excludeAttemptIds.has(attemptId)) &&
         // C1: every non-terminal run is an overlap holder, with or without a reservation: a resumed run
         // has no slot until its next admission, yet it owns its paths again.
         true,
@@ -659,7 +701,12 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
       // says: a resume appends its conduct entry before it unparks the record, so a crash between the two
       // leaves the journal past `parked` and the record still parked, and the hold must survive that.
       if (!isTerminalRunState(state)) {
-        active.push({ run, state, holdsSlot: holdsReservation || (run.parked !== null && run.parked !== undefined) });
+        active.push({
+          run,
+          state,
+          holdsSlot: holdsReservation || (run.parked !== null && run.parked !== undefined),
+          slots: heldSlotCount(run, heldByAttempt),
+        });
       }
     }
     return active;
@@ -669,11 +716,11 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   private async collectInFlightReservations(
     heldReservations: readonly CapacityReservationRecord[],
     runs: readonly LaneRunRecord[],
-    excludeAttemptId: string,
+    excludeAttemptIds: ReadonlySet<string>,
   ): Promise<InFlightReservation[]> {
     const inFlight: InFlightReservation[] = [];
     for (const reservation of heldReservations) {
-      if (reservation.attemptId === excludeAttemptId) {
+      if (excludeAttemptIds.has(reservation.attemptId)) {
         continue;
       }
       const referenced = runs.some((run) => run.attemptIds.includes(reservation.attemptId));
@@ -728,8 +775,8 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
       }
     }
     const others = runs.filter((run) => run.runId !== runId);
-    const active = (await this.collectActiveRuns(others, heldByAttempt, '')).filter((entry) => entry.state !== 'parked');
-    const inFlight = (await this.collectInFlightReservations(heldReservations, runs, '')).filter(
+    const active = (await this.collectActiveRuns(others, heldByAttempt, new Set())).filter((entry) => entry.state !== 'parked');
+    const inFlight = (await this.collectInFlightReservations(heldReservations, runs, new Set())).filter(
       (entry) => !own.attemptIds.includes(entry.attemptId),
     );
     const blockers = await this.overlapBlockersOf(active, inFlight, thisOrder);
