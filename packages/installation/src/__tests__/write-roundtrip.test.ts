@@ -239,6 +239,7 @@ const fullV2File = {
           opencode: { host: 'here', cloneDir: '/srv/fleet/scratch-clone' },
           agy: { host: 'agyfull', cloneDir: '/srv/fleet/agy-scratch-clone' },
         },
+        operatorDir: '/srv/fleet/operator-facts',
       },
       reaper: {
         enabled: true,
