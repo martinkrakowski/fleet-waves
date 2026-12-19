@@ -46,6 +46,9 @@ export const ORCHESTRATOR_STOPPABLE_STATES = [
   'brief-check',
   'code-review',
   'fixing',
+  'accepting',
+  'opening-pr',
+  'merging',
 ] as const;
 
 /** One state in which a run may be stopped for being stuck. */

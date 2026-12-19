@@ -600,6 +600,9 @@ describe('orchestrator snapshot', () => {
       'brief-check',
       'code-review',
       'fixing',
+      'accepting',
+      'opening-pr',
+      'merging',
     ]);
   });
 
