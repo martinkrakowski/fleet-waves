@@ -137,24 +137,42 @@ const KIB_PER_GIB = 1024 * 1024;
 
 /**
  * Reads how many host gate-slot lock files are currently held. The lock directory and slot count are
- * positional parameters only. An absent lock directory answers `held=0` (no slot mechanism to read);
- * a directory that exists but cannot be searched, an unreadable `/proc/locks`, or a lock file whose
- * inode cannot be read answers `held=unknown`, never `held=0` — an unreadable slot state is never an
- * idle host. The probe never opens a lock file for writing, never takes a slot, reads only
- * `/proc/locks` and lock-file inodes, and writes nothing.
+ * positional parameters only (an optional third one names the lock table and is never passed in
+ * production; it lets a test supply a fixture). An absent lock directory answers `held=0` (no slot
+ * mechanism to read); a directory that exists but cannot be searched, an unreadable lock table, or a
+ * lock file whose device or inode cannot be read answers `held=unknown`, never `held=0` — an unreadable
+ * slot state is never an idle host.
+ *
+ * A lock counts as held only when its table row names the lock file's own device and inode: the table
+ * writes the device as hex `MAJ:MIN:INODE`, `stat` gives it as one number, which is split with the
+ * kernel's own rule. A row with the file's inode on another device could be a different file (a
+ * foreign filesystem) or the same file seen through a layer whose device number differs (btrfs, overlay,
+ * a bind mount): the two cannot be told apart, so that answers `held=unknown`, never held. The probe
+ * never opens a lock file for writing, never takes a slot, reads only the lock table and lock-file
+ * device and inode numbers, and writes nothing.
  */
-const GATE_SLOT_SCRIPT = String.raw`dir=$1; n=$2
+const GATE_SLOT_SCRIPT = String.raw`dir=$1; n=$2; locks=$3
+if [ -z "$locks" ]; then locks=/proc/locks; fi
 if [ ! -d "$dir" ]; then echo 'held=0'; exit 0; fi
 if [ ! -x "$dir" ]; then echo 'held=unknown'; exit 0; fi
-if [ ! -r /proc/locks ]; then echo 'held=unknown'; exit 0; fi
+if [ ! -r "$locks" ]; then echo 'held=unknown'; exit 0; fi
 held=0; i=1
 while [ "$i" -le "$n" ]; do
   f="$dir/fleet-v2-gate-slot.$i"
   if [ -e "$f" ]; then
     ino=$(stat -c %i -- "$f" 2>/dev/null)
+    dev=$(stat -c %d -- "$f" 2>/dev/null)
     case $ino in ''|*[!0-9]*) ino= ;; esac
-    if [ -z "$ino" ]; then echo 'held=unknown'; exit 0; fi
-    if grep -Eq "^[0-9]+: (FLOCK|POSIX) .*:$ino " /proc/locks; then held=$((held + 1)); fi
+    case $dev in ''|*[!0-9]*) dev= ;; esac
+    if [ -z "$ino" ] || [ -z "$dev" ]; then echo 'held=unknown'; exit 0; fi
+    major=$(( ((dev >> 8) & 4095) | ((dev >> 32) & ~4095) ))
+    minor=$(( (dev & 255) | ((dev >> 12) & ~255) ))
+    key=$(printf '%02x:%02x:%s' "$major" "$minor" "$ino")
+    if grep -Eq "^[0-9]+: (FLOCK|POSIX) .* $key " "$locks"; then
+      held=$((held + 1))
+    elif grep -Eq "^[0-9]+: (FLOCK|POSIX) .* [0-9a-f]+:[0-9a-f]+:$ino " "$locks"; then
+      echo 'held=unknown'; exit 0
+    fi
   fi
   i=$((i + 1))
 done

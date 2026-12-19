@@ -1,4 +1,5 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -725,3 +726,78 @@ describe('InvariantSnapshotAdapter gate jobs located by key hash', () => {
   });
 });
 
+describe('INV1S gate-slot probe script: a lock counts as held by device and inode', () => {
+  /** The probe's own script text, taken from the argv the adapter sends. */
+  async function probeScript(): Promise<string> {
+    const gate = new FakeExecutor(gateScript(''));
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gate },
+      readers: { gatingRuns: async () => gating(1) },
+    });
+    await read(adapter);
+    const probe = gate.calls.find((argv) => argv[3] === 'fleet-gate-slots');
+    expect(probe).toBeDefined();
+    return (probe as readonly string[])[2] as string;
+  }
+
+  /** The kernel's major and minor of a `stat` device number, in the table's hex spelling. */
+  function deviceKey(dev: number): { major: string; minor: string } {
+    const big = BigInt(dev);
+    const major = ((big >> 8n) & 0xfffn) | ((big >> 32n) & ~0xfffn);
+    const minor = (big & 0xffn) | ((big >> 12n) & ~0xffn);
+    return { major: major.toString(16).padStart(2, '0'), minor: minor.toString(16).padStart(2, '0') };
+  }
+
+  function runProbe(script: string, lockDir: string, slots: number, table: string): string {
+    const tableFile = join(lockDir, 'locks.fixture');
+    writeFileSync(tableFile, table);
+    return execFileSync('sh', ['-c', script, 'fleet-gate-slots', lockDir, String(slots), tableFile], { encoding: 'utf8' }).trim();
+  }
+
+  const row = (device: string, ino: number): string => `1: FLOCK  ADVISORY  WRITE 4242 ${device}:${ino} 0 EOF\n`;
+
+  it('counts a row of the file\'s own device and inode as held, and a row of another inode as not held', async () => {
+    const script = await probeScript();
+    const lockDir = mkdtempSync(join(tmpdir(), 'inv1s-probe-'));
+    try {
+      const file = join(lockDir, 'fleet-v2-gate-slot.1');
+      writeFileSync(file, '');
+      const { dev, ino } = statSync(file);
+      const { major, minor } = deviceKey(dev);
+      expect(runProbe(script, lockDir, 1, row(`${major}:${minor}`, ino))).toBe('held=1');
+      expect(runProbe(script, lockDir, 1, row(`${major}:${minor}`, ino + 1))).toBe('held=0');
+      expect(runProbe(script, lockDir, 1, '')).toBe('held=0');
+    } finally {
+      rmSync(lockDir, { recursive: true, force: true });
+    }
+  });
+
+  it('answers unknown, never held, for a row of the same inode on another device', async () => {
+    const script = await probeScript();
+    const lockDir = mkdtempSync(join(tmpdir(), 'inv1s-probe-'));
+    try {
+      const file = join(lockDir, 'fleet-v2-gate-slot.1');
+      writeFileSync(file, '');
+      const { dev, ino } = statSync(file);
+      const { major, minor } = deviceKey(dev);
+      const foreign = `${(Number.parseInt(major, 16) + 1).toString(16).padStart(2, '0')}:${minor}`;
+      // A foreign file with the same inode must not count as a held slot, and cannot be ruled out as the same file.
+      expect(runProbe(script, lockDir, 1, row(foreign, ino))).toBe('held=unknown');
+      // The file's own row still wins over a foreign row of the same inode.
+      expect(runProbe(script, lockDir, 1, row(foreign, ino) + row(`${major}:${minor}`, ino))).toBe('held=1');
+      // A foreign device row of an inode that is not the file's is no evidence of anything.
+      expect(runProbe(script, lockDir, 1, row(foreign, ino + 1))).toBe('held=0');
+    } finally {
+      rmSync(lockDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the whole-pass meaning: the adapter reads held=unknown as an unavailable gating reading', async () => {
+    const gate = new FakeExecutor((argv) => (argv[3] === 'fleet-gate-slots' ? ok('held=unknown') : ok('')));
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gate },
+      readers: { gatingRuns: async () => gating(1) },
+    });
+    expect((await read(adapter)).gatingStalls).toEqual(UNAVAILABLE);
+  });
+});

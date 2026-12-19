@@ -411,20 +411,42 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
   describe('INV1S gate-slot settings of the composed pass', () => {
     const slotLine = (c: ReturnType<typeof capture>): string => c.out.join('').split('\n')[0];
 
-    /** Holds the slot lock files `fleet-v2-gate-slot.<i>` with real flocks until the returned stop is called. */
+    /** The lock table's own spelling of a file: hex `MAJ:MIN:INODE`, the device split as the kernel does. */
+    function tableKey(file: string): { readonly key: string; readonly ino: number } {
+      const { dev, ino } = statSync(file);
+      const big = BigInt(dev);
+      const major = ((big >> 8n) & 0xfffn) | ((big >> 32n) & ~0xfffn);
+      const minor = (big & 0xffn) | ((big >> 12n) & ~0xffn);
+      return { key: `${major.toString(16).padStart(2, '0')}:${minor.toString(16).padStart(2, '0')}:${ino}`, ino };
+    }
+
+    /** The lock table lists the file under another device number than `stat` gives (btrfs, overlay, a bind mount). */
+    class SlotDeviceMismatch extends Error {}
+
+    /**
+     * Holds the slot lock files `fleet-v2-gate-slot.<i>` with real flocks until the returned stop is called.
+     * Fails unless the lock table shows every wanted lock held; a table that lists the files only under another
+     * device number is a `SlotDeviceMismatch`, so the caller can skip instead of asserting on a state it cannot see.
+     */
     async function holdSlots(lockDir: string, indexes: readonly number[]): Promise<() => void> {
-      for (const index of indexes) writeFileSync(join(lockDir, `fleet-v2-gate-slot.${index}`), '', { flag: 'a' });
-      const children = indexes.map((index) =>
-        spawn('flock', ['-n', join(lockDir, `fleet-v2-gate-slot.${index}`), 'sleep', '120'], { stdio: 'ignore' }),
-      );
-      const inodes = indexes.map((index) => statSync(join(lockDir, `fleet-v2-gate-slot.${index}`)).ino);
-      // The lock files exist once flock has opened them; wait until /proc/locks lists every one as held.
+      const files = indexes.map((index) => join(lockDir, `fleet-v2-gate-slot.${index}`));
+      for (const file of files) writeFileSync(file, '', { flag: 'a' });
+      const children = files.map((file) => spawn('flock', ['-n', file, 'sleep', '120'], { stdio: 'ignore' }));
+      const stop = (): void => children.forEach((child) => child.kill());
+      const keys = files.map(tableKey);
+      let table = '';
+      let held = 0;
       for (let attempt = 0; attempt < 200; attempt += 1) {
-        const table = readFileSync('/proc/locks', 'utf8');
-        if (inodes.every((ino) => new RegExp(`^[0-9]+: (FLOCK|POSIX) .*:${ino} `, 'm').test(table))) break;
+        table = readFileSync('/proc/locks', 'utf8');
+        held = keys.filter(({ key }) => table.includes(` ${key} `)).length;
+        if (held === keys.length) return stop;
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
-      return () => children.forEach((child) => child.kill());
+      stop();
+      if (keys.filter(({ ino }) => new RegExp(`:${ino} `).test(table)).length > held) {
+        throw new SlotDeviceMismatch('the lock table names the lock files under another device');
+      }
+      throw new Error(`only ${held} of ${keys.length} slot locks are held`);
     }
 
     async function pass(env: Record<string, string>, runAge = 10): Promise<ReturnType<typeof capture>> {
@@ -460,10 +482,15 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
 
     it.skipIf(!existsSync('/proc/locks'))(
       'reads the slot count and lock directory from the gate-slot variables: 16 slots, a custom directory, a non-empty state',
-      async () => {
+      async (context) => {
         const lockDir = newDir();
         // All sixteen slots are held: the run without a job is queued for a slot, not stalled.
-        const stopAll = await holdSlots(lockDir, Array.from({ length: 16 }, (_, index) => index + 1));
+        const stopAll = await holdSlots(lockDir, Array.from({ length: 16 }, (_, index) => index + 1)).catch(
+          (error: unknown) => {
+            if (error instanceof SlotDeviceMismatch) return context.skip(error.message);
+            throw error;
+          },
+        );
         try {
           const queued = await pass({ FLEET_V2_GATE_SLOTS: '16', FLEET_V2_GATE_LOCK_DIR: lockDir });
           expect(slotLine(queued)).toMatch(/^INV1 \w+ .*stalled=0 .*waitingForSlot=1/);
