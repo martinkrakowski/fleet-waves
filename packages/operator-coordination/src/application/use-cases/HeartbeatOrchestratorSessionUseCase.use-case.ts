@@ -8,6 +8,8 @@ import { OrchestratorSession, isOrchestratorTokenId, isRegisteredByToken } from 
 import type { OrchestratorSessionRecord } from '../../domain/orchestrator-session-records.js';
 import {
   OrchestratorSessionRevisionConflictError,
+  OrchestratorSessionRoleTakenError,
+  OrchestratorSessionShadowCapError,
   type OrchestratorSessionRepositoryPort,
 } from '../ports/out/OrchestratorSessionRepositoryPort.out-port.js';
 import type {
@@ -63,6 +65,10 @@ export class HeartbeatOrchestratorSessionUseCase implements HeartbeatOrchestrato
       return { outcome: 'renewed', session: saved.session, revision: saved.revision };
     } catch (error) {
       if (!(error instanceof OrchestratorSessionRevisionConflictError)) {
+        const typed = roleRefusal(error);
+        if (typed !== null) {
+          return typed;
+        }
         throw error;
       }
     }
@@ -89,6 +95,10 @@ export class HeartbeatOrchestratorSessionUseCase implements HeartbeatOrchestrato
           reason: 'another writer moved this session first; heartbeat again',
         };
       }
+      const typed = roleRefusal(secondError);
+      if (typed !== null) {
+        return typed;
+      }
       throw secondError;
     }
   }
@@ -112,4 +122,15 @@ function orchestratorIdFrom(input: unknown): string | null {
   }
   const value = (input as { orchestratorId?: unknown }).orchestratorId;
   return typeof value === 'string' && value.trim().length > 0 ? value : null;
+}
+
+/** The two role-admission errors the store may raise, answered as typed refusals. */
+function roleRefusal(error: unknown): { readonly outcome: 'refused'; readonly reason: string } | null {
+  if (error instanceof OrchestratorSessionRoleTakenError) {
+    return { outcome: 'refused', reason: 'role-taken' };
+  }
+  if (error instanceof OrchestratorSessionShadowCapError) {
+    return { outcome: 'refused', reason: 'shadow-cap' };
+  }
+  return null;
 }

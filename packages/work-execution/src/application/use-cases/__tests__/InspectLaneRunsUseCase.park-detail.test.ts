@@ -7,17 +7,23 @@
  * `src/application/use-cases/__tests__/lane-run-stop-and-status.test.ts`.
  */
 
+import { types } from 'node:util';
+
 import { describe, expect, it } from 'vitest';
 
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
-import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
+import { buildLaneRunStepKey, laneRunParkLabelKey } from '../../../domain/lane-run-keys.js';
 import { laneRunIntentEntry, laneRunResultEntry, type LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { ConductorHaltAdapter } from '../../../infrastructure/adapters/ConductorHaltAdapter.adapter.js';
 import { ConductorDriverLeaseAdapter } from '../../../infrastructure/adapters/ConductorDriverLeaseAdapter.adapter.js';
+import { PARK_CAUSES_ENTRIES_CAP, parkCausesOf, UNREADABLE_CAUSES } from '../../../domain/park-causes.js';
+import type { ParkCausesReader } from '../../../domain/park-causes.js';
+import { LaneRunParkNoticeAdapter } from '../../../infrastructure/adapters/LaneRunParkNoticeAdapter.adapter.js';
+import { raiseParkNotice } from '../advance-lane-run/step-context.js';
 import { InspectLaneRunsUseCase } from '../InspectLaneRunsUseCase.use-case.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
@@ -255,5 +261,236 @@ describe('InspectLaneRunsUseCase parkDetail: ambiguous gate (GATERETRY1)', () =>
       ],
     ]);
     expect(view.parkDetail ?? null).toBeNull();
+  });
+});
+
+/** The causes of a park (REM-PARKREASON): derived from the journal, shown in the inspect view and in the notice. */
+describe('InspectLaneRunsUseCase parkCauses', () => {
+  type Pair = [LaneRunJournalEntryRecord, LaneRunJournalEntryRecord];
+
+  function roundKey(round: number, step: 'collect' | 'dispatch' | 'accept' | 'gate'): string {
+    const built = buildLaneRunStepKey({
+      runId: RUN_ID,
+      round,
+      step,
+      seatIndex: 0,
+      attemptOrdinal: step === 'collect' || step === 'dispatch' ? 1 : null,
+      head12: step === 'accept' || step === 'gate' ? 'abcdef012345' : null,
+      retry: null,
+    });
+    if (!built.ok) {
+      throw new Error('fixture must build a step key');
+    }
+    return built.key;
+  }
+
+  let labelCounter = 0;
+  function labelPair(index: number, reasonCode: LaneRunResultReasonCode, detail: string): Pair {
+    labelCounter += 1;
+    const key = laneRunParkLabelKey(RUN_ID, '01JB00000000000000000000' + String(50 + labelCounter));
+    if (!key.ok) {
+      throw new Error('fixture must build a park-label key');
+    }
+    return resultPair(index, key.key, 'completed', reasonCode, detail);
+  }
+
+  function parkedRecord(reason: 'blocker-after-round-2' | 'step-refused' | 'owner-merge', extra: Partial<LaneRunRecord> = {}): LaneRunRecord {
+    return runRecord({
+      round: 2,
+      attemptIds: ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'],
+      parked: { reason, qualifier: reason === 'step-refused' ? 'dispatch' : null, parkedFrom: 'fixing', questionId: 'question-example-1' },
+      parkCount: 1,
+      ...extra,
+    });
+  }
+
+  const reader: ParkCausesReader = (entries, runId, round) => parkCausesOf(entries, runId, round, types.isProxy);
+
+  async function harness(record: LaneRunRecord, pairs: readonly Pair[], unwired = false, read: ParkCausesReader = reader) {
+    const repo = new LaneRunRepositoryAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
+    expect((await repo.create(record)).outcome).toBe('saved');
+    for (const [intent, result] of pairs) {
+      expect((await journal.append(intent)).outcome).toBe('appended');
+      expect((await journal.append(result)).outcome).toBe('appended');
+    }
+    const inspect = async () => {
+      const listed = await new InspectLaneRunsUseCase({
+        runRepo: repo, runJournal: journal, halt: new ConductorHaltAdapter(), driverLease: new ConductorDriverLeaseAdapter(),
+        ...(unwired ? {} : { parkCauses: read }),
+      }).inspectLaneRuns({ nowIso: NOW });
+      if (listed.outcome !== 'listed') {
+        throw new Error('expected listed');
+      }
+      return listed.runs[0];
+    };
+    return { journal, inspect };
+  }
+
+  it('names a refused collect as the cause of a round-2 park with no findings, and the inspect view adds the later escalation refusal', async () => {
+    const atPark: Pair[] = [resultPair(0, roundKey(2, 'collect'), 'refused', 'edit-only-diff-findings')];
+    const parked = await harness(parkedRecord('blocker-after-round-2'), atPark);
+    expect((await parked.inspect()).parkCauses).toEqual({
+      state: 'listed',
+      readable: true,
+      causes: [{ step: 'collect', reasonCode: 'edit-only-diff-findings', detail: null, resumeHelps: false }],
+      escalation: null,
+    });
+    const later = await harness(parkedRecord('blocker-after-round-2'), [
+      ...atPark,
+      labelPair(1, 'escalation-refused', 'prior-not-collected-or-cancelled'),
+    ]);
+    expect((await later.inspect()).parkCauses?.escalation).toBe('prior-not-collected-or-cancelled');
+    expect((await later.inspect()).parkCauses?.causes).toHaveLength(1);
+  });
+
+  it('keeps the review findings for a finding-caused park and adds only its refusals', async () => {
+    const findings = [{ findingId: 'f-1', severity: 'blocker' as const, summary: 'Missing check', filePath: 'src/a.ts', line: 3 }];
+    const view = await (await harness(
+      parkedRecord('blocker-after-round-2', { parked: { reason: 'blocker-after-round-2', qualifier: null, parkedFrom: 'fixing', questionId: 'question-example-1', findings } }),
+      [resultPair(0, roundKey(2, 'gate'), 'completed', 'gate-failed', 'command-not-found')],
+    )).inspect();
+    expect(view.reviewFindings).toEqual(findings);
+    expect(view.parkCauses?.causes).toEqual([
+      { step: 'gate', reasonCode: 'gate-failed', detail: 'command-not-found', resumeHelps: true },
+    ]);
+  });
+
+  it('shows a slow-gate rejection and the refused provider start that followed, in the inspect view', async () => {
+    const view = await (await harness(parkedRecord('step-refused'), [
+      resultPair(0, roundKey(2, 'accept'), 'completed', 'acceptance-rejected', 'slow-gate'),
+      resultPair(1, roundKey(2, 'dispatch'), 'refused', 'runner-refused', 'next-seat-provider-error-none'),
+      labelPair(2, 'provider-refused', 'provider-billing'),
+    ])).inspect();
+    expect(view.parkCauses?.causes.map((cause) => `${cause.step}/${cause.reasonCode}/${cause.detail}`)).toEqual([
+      'dispatch/runner-refused/provider-billing',
+      'accept/acceptance-rejected/slow-gate',
+    ]);
+  });
+
+  it('adds no causes to a park of a reason that does not carry them, or to a run that is not parked', async () => {
+    const pairs: Pair[] = [resultPair(0, roundKey(2, 'collect'), 'refused', 'collect-refused')];
+    expect((await (await harness(parkedRecord('owner-merge'), pairs)).inspect()).parkCauses).toBeUndefined();
+    expect((await (await harness(runRecord({ round: 2, attemptIds: ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'] }), pairs)).inspect()).parkCauses).toBeUndefined();
+  });
+
+  it('says none recorded for a covered park whose journal names no cause', async () => {
+    const view = await (await harness(parkedRecord('step-refused'), [])).inspect();
+    expect(view.parkCauses).toEqual({ state: 'none', readable: true, causes: [], escalation: null });
+  });
+
+  it('says unreadable when the reader reports an unreadable journal or throws, never none', async () => {
+    const pairs: Pair[] = [resultPair(0, roundKey(2, 'collect'), 'refused', 'collect-refused')];
+    const unreadable = await (await harness(parkedRecord('step-refused'), pairs, false, () => UNREADABLE_CAUSES)).inspect();
+    expect(unreadable.parkCauses).toMatchObject({ state: 'unreadable', readable: false, causes: [] });
+    const throwing = await (await harness(parkedRecord('step-refused'), pairs, false, () => { throw new Error('boom'); })).inspect();
+    expect(throwing.parkCauses).toMatchObject({ state: 'unreadable', causes: [] });
+  });
+
+  it('says unreadable for a journal list over the limit', async () => {
+    const huge = await (await harness(parkedRecord('step-refused'), [], false, (_entries, runId, round) => parkCausesOf(new Array(PARK_CAUSES_ENTRIES_CAP + 1).fill(null), runId, round, types.isProxy))).inspect();
+    expect(huge.parkCauses?.state).toBe('unreadable');
+  });
+
+  it('says unwired, with no cause, when the reader is not wired', async () => {
+    const pairs: Pair[] = [resultPair(0, roundKey(2, 'collect'), 'refused', 'collect-refused')];
+    const wired = await (await harness(parkedRecord('step-refused'), pairs)).inspect();
+    const unwired = await (await harness(parkedRecord('step-refused'), pairs, true)).inspect();
+    expect(wired.parkCauses?.causes).toHaveLength(1);
+    expect(unwired.parkCauses).toEqual({ state: 'unwired', readable: true, causes: [], escalation: null });
+  });
+
+  it('names a recorded escalation refusal on a re-raised notice and says none only when both are empty', async () => {
+    const record = parkedRecord('blocker-after-round-2');
+    const run = await harness(record, [labelPair(0, 'escalation-refused', 'prior-not-collected-or-cancelled')]);
+    const attention: Record<string, unknown>[] = [];
+    const questions: Record<string, unknown>[] = [];
+    const adapter = new LaneRunParkNoticeAdapter({
+      recordAttentionItem: async (body) => {
+        attention.push(body as Record<string, unknown>);
+        return { outcome: 'raised' };
+      },
+      askOwnerQuestion: async (body) => {
+        questions.push(body as Record<string, unknown>);
+        return { outcome: 'asked', question: { questionId: 'q-1' } };
+      },
+    });
+    const ctx = {
+      deps: { parkNotice: adapter, workOrderRepo: { findWorkOrderById: async () => ({ projectId: 'proj-1' }) }, runJournal: run.journal, parkCauses: reader },
+    } as unknown as Parameters<typeof raiseParkNotice>[0];
+    await raiseParkNotice(ctx, record, 'blocker-after-round-2', null, { runId: RUN_ID, nowIso: NOW } as never);
+    expect(String(questions[0]!['body'])).toContain('- escalation refused: prior-not-collected-or-cancelled');
+    expect(String(questions[0]!['body'])).not.toContain('none recorded');
+    expect(String(attention[0]!['summary'])).toContain('escalation refused: prior-not-collected-or-cancelled');
+    expect((await run.inspect()).parkCauses?.escalation).toBe('prior-not-collected-or-cancelled');
+    // Nothing recorded at all still says none.
+    const empty = await harness(record, []);
+    await raiseParkNotice({ deps: { ...(ctx.deps as unknown as Record<string, unknown>), runJournal: empty.journal } } as unknown as typeof ctx, record, 'blocker-after-round-2', null, { runId: RUN_ID, nowIso: NOW } as never);
+    expect(String(questions[questions.length - 1]!['body'])).toContain('causes: none recorded');
+  });
+
+  it('shows the park-time causes in the owner question and every cause in the inspect view', async () => {
+    const pairs: Pair[] = [
+      resultPair(0, roundKey(2, 'accept'), 'completed', 'acceptance-rejected', 'slow-gate'),
+      resultPair(1, roundKey(2, 'dispatch'), 'refused', 'runner-refused', 'next-seat-provider-error-none'),
+      labelPair(2, 'provider-refused', 'provider-billing'),
+    ];
+    const record = parkedRecord('blocker-after-round-2');
+    const run = await harness(record, pairs);
+    const attention: Record<string, unknown>[] = [];
+    const questions: Record<string, unknown>[] = [];
+    const adapter = new LaneRunParkNoticeAdapter({
+      recordAttentionItem: async (body) => {
+        attention.push(body as Record<string, unknown>);
+        return { outcome: 'raised' };
+      },
+      askOwnerQuestion: async (body) => {
+        questions.push(body as Record<string, unknown>);
+        return { outcome: 'asked', question: { questionId: 'q-1' } };
+      },
+    });
+    const ctx = {
+      deps: {
+        parkNotice: adapter,
+        workOrderRepo: { findWorkOrderById: async () => ({ projectId: 'proj-1' }) },
+        runJournal: run.journal,
+        parkCauses: reader,
+      },
+    } as unknown as Parameters<typeof raiseParkNotice>[0];
+    await raiseParkNotice(ctx, record, 'blocker-after-round-2', null, { runId: RUN_ID, nowIso: NOW } as never);
+    expect(questions).toHaveLength(1);
+    const body = String(questions[0]!['body']);
+    expect(body).toContain('no review findings; last refusals:');
+    expect(body).toContain('- cause: dispatch/runner-refused (provider-billing), resume does not help');
+    expect(body).toContain('- cause: accept/acceptance-rejected (slow-gate), resume does not help');
+    expect(String(attention[0]!['summary'])).toMatch(/causes: dispatch\/runner-refused \(provider-billing\), resume does not help; .*accept\/acceptance-rejected \(slow-gate\).* \(park 1\)\.$/);
+    // The four ways of having no cause to list read differently, each as a fixed line and never a cause.
+    const withReader = async (parkCauses: ParkCausesReader | undefined, journal: unknown = run.journal) => {
+      questions.length = 0;
+      attention.length = 0;
+      const other = { deps: { ...(ctx.deps as unknown as Record<string, unknown>), parkCauses, runJournal: journal } } as unknown as typeof ctx;
+      await raiseParkNotice(other, record, 'blocker-after-round-2', null, { runId: RUN_ID, nowIso: NOW } as never);
+      return { body: String(questions[0]!['body']), summary: String(attention[0]!['summary']) };
+    };
+    const empty = await harness(record, []);
+    const none = await withReader(reader, empty.journal);
+    expect(none.body).toContain('no review findings; causes: none recorded');
+    expect(none.summary).toContain('; causes: none recorded (park 1).');
+    const unreadable = await withReader(() => UNREADABLE_CAUSES);
+    expect(unreadable.body).toContain('causes: could not be read');
+    const throwingJournal = { listForRun: async () => { throw new Error('boom'); } };
+    const thrown = await withReader(reader, throwingJournal);
+    expect(thrown.body).toContain('causes: could not be read');
+    const overLimit = await withReader(() => parkCausesOf(new Array(PARK_CAUSES_ENTRIES_CAP + 1).fill(null), RUN_ID, 2, types.isProxy));
+    expect(overLimit.body).toContain('causes: could not be read');
+    const unwired = await withReader(undefined);
+    expect(unwired.body).toContain('causes: not available');
+    for (const text of [none, unreadable, thrown, overLimit, unwired]) {
+      expect(text.body).not.toContain('- cause:');
+    }
+    expect(new Set([none.body, unreadable.body, unwired.body]).size).toBe(3);
+    // The inspect view names the same causes.
+    const view = await run.inspect();
+    expect(view.parkCauses?.causes).toHaveLength(2);
   });
 });
