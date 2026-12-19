@@ -100,6 +100,18 @@ describe('a confirmed merged pull request in any acting state', () => {
     }
   });
 
+  it('keeps stopping through the last allowed stop attempt and parks visibly on the next', () => {
+    for (const state of ['fixing', 'gating'] as const) {
+      const last = decide(state, { attempt: attemptFact({ phase: 'running', stopsIssued: LANE_RUN_MAX_RETRY }) });
+      expect(last).toMatchObject({ kind: 'act', step: 'stop', retry: LANE_RUN_MAX_RETRY });
+      const next = decide(state, { attempt: attemptFact({ phase: 'running', stopsIssued: LANE_RUN_MAX_RETRY + 1 }) });
+      expect(next).toMatchObject({ kind: 'park', reason: 'stop-unconfirmed' });
+    }
+    const rec = record({ parked: { reason: 'step-refused', qualifier: 'gate', parkedFrom: 'gating', questionId: null }, parkCount: 1 });
+    const parkedLast = nextLaneRunAction(rec, facts('parked', { attempt: attemptFact({ phase: 'running', stopsIssued: LANE_RUN_MAX_RETRY }) }), NOW);
+    expect(parkedLast).toMatchObject({ kind: 'act', step: 'stop' });
+  });
+
   it('waits visibly, not by parking again, when a parked run\'s stop attempts are used up', () => {
     const rec = record({ parked: { reason: 'step-refused', qualifier: 'gate', parkedFrom: 'gating', questionId: null }, parkCount: 1 });
     const out = nextLaneRunAction(rec, facts('parked', { attempt: attemptFact({ phase: 'running', stopsIssued: LANE_RUN_MAX_RETRY + 1 }) }), NOW);

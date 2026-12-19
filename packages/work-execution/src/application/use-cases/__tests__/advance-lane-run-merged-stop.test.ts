@@ -15,8 +15,10 @@ import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneR
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
+import { HeldWorkOrderRepositoryAdapter } from '../../../infrastructure/adapters/HeldWorkOrderRepositoryAdapter.adapter.js';
+import { WorkOrderRepositoryAdapter } from '../../../infrastructure/adapters/WorkOrderRepositoryAdapter.adapter.js';
+import { RegisterWorkOrderUseCase } from '../RegisterWorkOrderUseCase.use-case.js';
 import { ForgeReadAdapter } from '../../../infrastructure/adapters/ForgeReadAdapter.adapter.js';
-import type { WorkOrderRecord } from '../../../domain/execution-records.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 
@@ -323,35 +325,45 @@ describe('a run whose pull request merged while it was working (REM-MERGEDRUN)',
     expect(world.stats.lists).toBe(3);
   });
 
-  it('releases the work order, the reservation and ends merged once, with the work-order release wired', async () => {
+  it('releases the work order, the reservation and a held dependant exactly once when the run ends merged', async () => {
     const world = await makeWorld();
-    const orders = new Map<string, WorkOrderRecord>();
-    const saves: string[] = [];
+    const workOrderRepo = new WorkOrderRepositoryAdapter();
+    const journalled: string[] = [];
+    const register = new RegisterWorkOrderUseCase({
+      workOrderRepo,
+      heldWorkOrderRepo: new HeldWorkOrderRepositoryAdapter(),
+      recordHeldRelease: async (entry) => void journalled.push(entry.workOrderId),
+    });
+    const order = (workOrderId: string) => ({
+      workOrderId, projectId: 'proj-1', taskId: `task-${workOrderId}`, laneId: `lane-${workOrderId}`, repository: 'acme/fleet',
+      baseCommit: '1'.repeat(40), ownedPaths: ['packages/a/src'], policyRevision: 'rev-1', nowIso: NOW,
+    });
+    expect(await register.registerWorkOrder(order('wo-example-1'))).toMatchObject({ outcome: 'registered' });
+    expect(await register.registerWorkOrder(order('wo-dependant'))).toMatchObject({ outcome: 'refused', held: true });
     const reservations: { attemptId: string }[] = [{ attemptId: SECOND + 1 }];
-    const base = { ...world.deps.stopAttempt } as { stopAttempt: NonNullable<AdvanceLaneRunDependencies['stopAttempt']>['stopAttempt'] };
+    const base = world.deps.stopAttempt;
     world.deps = {
       ...world.deps,
       executionJournal: Object.assign(new ExecutionJournalAdapter(), { listActiveReservations: async () => reservations as never }),
       stopAttempt: {
         stopAttempt: async (request) => {
           reservations.length = 0;
-          return base.stopAttempt(request);
+          return (base as NonNullable<typeof base>).stopAttempt(request);
         },
       },
-      workOrderRelease: {
-        findWorkOrderById: async (id) => orders.get(id) ?? null,
-        saveWorkOrder: async (record) => {
-          orders.set(record.id, record);
-          saves.push(record.state);
-        },
-      },
+      workOrderRelease: workOrderRepo,
     };
-    orders.set('wo-example-1', { id: 'wo-example-1', state: 'approved', revision: 1, updatedAtIso: NOW } as unknown as WorkOrderRecord);
     const runId = await addRun(world, 1, 'fixing', true);
     expect(await advance(world, runId)).toMatchObject({ outcome: 'acted', step: 'stop' });
     expect(reservations).toEqual([]);
+    expect((await workOrderRepo.findWorkOrderById('wo-example-1'))?.state).toBe('approved');
     expect(await advance(world, runId)).toMatchObject({ outcome: 'entered', state: 'merged' });
-    expect(orders.get('wo-example-1')?.state).toBe('merged');
-    expect(saves).toEqual(['merged']);
+    expect((await workOrderRepo.findWorkOrderById('wo-example-1'))?.state).toBe('merged');
+    expect(await register.releaseHeldWorkOrders('2026-10-27T12:00:00.000Z')).toEqual({ outcome: 'completed', released: ['wo-dependant'], reheld: [] });
+    expect((await workOrderRepo.findWorkOrderById('wo-dependant'))?.state).toBe('approved');
+    // Advancing the ended run again changes nothing and releases nothing a second time.
+    expect(await advance(world, runId)).toMatchObject({ outcome: 'done' });
+    expect(await register.releaseHeldWorkOrders('2026-10-27T12:00:00.000Z')).toEqual({ outcome: 'completed', released: [], reheld: [] });
+    expect(journalled).toEqual(['wo-dependant']);
   });
 });
