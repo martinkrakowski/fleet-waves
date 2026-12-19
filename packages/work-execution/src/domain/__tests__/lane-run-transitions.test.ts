@@ -81,18 +81,18 @@ const PARKED_HALTED = { reason: 'halted', qualifier: null, parkedFrom: 'gating',
 
 const EXPECTED_EXITS: Record<LaneRunStateValue, readonly LaneRunStateValue[]> = {
   ready: ['dispatching', 'collecting'],
-  dispatching: ['running', 'seat-failed'],
-  running: ['collecting', 'seat-failed'],
-  'seat-failed': ['dispatching'],
-  collecting: ['gating', 'seat-failed', 'fixing'],
-  gating: ['brief-check', 'fixing'],
-  'brief-check': ['code-review', 'fixing'],
-  'code-review': ['accepting', 'fixing'],
-  fixing: ['dispatching'],
-  accepting: ['awaiting-premerge', 'opening-pr', 'pushing', 'fixing'],
+  dispatching: ['running', 'seat-failed', 'merged'],
+  running: ['collecting', 'seat-failed', 'merged'],
+  'seat-failed': ['dispatching', 'merged'],
+  collecting: ['gating', 'seat-failed', 'fixing', 'merged'],
+  gating: ['brief-check', 'fixing', 'merged'],
+  'brief-check': ['code-review', 'fixing', 'merged'],
+  'code-review': ['accepting', 'fixing', 'merged'],
+  fixing: ['dispatching', 'merged'],
+  accepting: ['awaiting-premerge', 'opening-pr', 'pushing', 'fixing', 'merged'],
   'awaiting-premerge': ['opening-pr', 'pushing', 'fixing', 'gating', 'merged'],
-  'opening-pr': ['watching-ci', 'gating'],
-  pushing: ['watching-ci', 'gating'],
+  'opening-pr': ['watching-ci', 'gating', 'merged'],
+  pushing: ['watching-ci', 'gating', 'merged'],
   'watching-ci': ['merging', 'fixing', 'gating', 'merged'],
   merging: ['merged', 'fixing', 'watching-ci', 'gating'],
   merged: [],
@@ -122,6 +122,13 @@ const FALSE_EXIT: Record<LaneRunStateValue, LaneRunStateValue> = {
 };
 
 describe('LaneRun exits', () => {
+  it('accepts merged as an exit of the acting states in the transitions table', () => {
+    for (const state of ['dispatching', 'running', 'seat-failed', 'collecting', 'gating', 'brief-check', 'code-review', 'fixing', 'accepting', 'opening-pr', 'pushing'] as const) {
+      expect(canEnterLaneRunState(state, 'merged')).toBe(true);
+    }
+    expect(canEnterLaneRunState('ready', 'merged')).toBe(false);
+  });
+
   it.each(LANE_RUN_STATES)('%s exits match the table and each listed exit is legal', (state) => {
     expect(LANE_RUN_EXITS[state]).toEqual(EXPECTED_EXITS[state]);
     for (const exit of LANE_RUN_EXITS[state]) {
@@ -616,7 +623,7 @@ describe('speed-plan rows (KS1: D19, D20, D22, D24)', () => {
 
   it('gating row: reviews in flight are the two review steps, and a graceful drain never starts one', () => {
     expect(LANE_RUN_REVIEWS_IN_FLIGHT).toEqual({ from: 'gating', steps: ['brief-check', 'code-review'] });
-    expect(LANE_RUN_EXITS.gating).toEqual(['brief-check', 'fixing']);
+    expect(LANE_RUN_EXITS.gating).toEqual(['brief-check', 'fixing', 'merged']);
     for (const step of LANE_RUN_REVIEWS_IN_FLIGHT.steps) {
       expect(LANE_RUN_DRAIN_STEPS).not.toContain(step);
     }
