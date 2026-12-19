@@ -41,7 +41,8 @@ import type { AuthorityEventSinkPort } from '../ports/out/AuthorityEventSinkPort
 import {
   authorityEventForStop,
 } from '../../domain/authority-event-mapping.js';
-import { laneRunStopForceKey, laneRunStopKey } from '../../domain/lane-run-keys.js';
+import { LANE_RUN_KEY_VIAS, laneRunStopForceKey, laneRunStopKey } from '../../domain/lane-run-keys.js';
+import type { LaneRunKeyVia } from '../../domain/lane-run-keys.js';
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 
 /** Who the audit trail names as the stop's actor, frozen at composition. */
@@ -178,11 +179,17 @@ function stopKeyForRequest(request: unknown): string | null {
   const runId = readOwnText(request, 'runId');
   const mode = readOwnText(request, 'mode');
   const via = readOwnText(request, 'via');
-  if (runId === null || (mode !== 'graceful' && mode !== 'force') || (via !== 'web' && via !== 'cli')) {
+  if (
+    runId === null ||
+    (mode !== 'graceful' && mode !== 'force') ||
+    via === null ||
+    !(LANE_RUN_KEY_VIAS as readonly string[]).includes(via)
+  ) {
     return null;
   }
   try {
-    const built = mode === 'force' ? laneRunStopForceKey(runId, via) : laneRunStopKey(runId, via);
+    const keyVia = via as LaneRunKeyVia;
+    const built = mode === 'force' ? laneRunStopForceKey(runId, keyVia) : laneRunStopKey(runId, keyVia);
     return built.ok ? built.key : null;
   } catch {
     return null;

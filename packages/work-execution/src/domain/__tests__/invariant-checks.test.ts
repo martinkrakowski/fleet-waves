@@ -596,6 +596,14 @@ describe("INV10 active run without a worktree", () => {
     expect(r.evidence[0]).toBe("phantoms=1");
   });
 
+  it("counts one absent reading as a phantom: the sentinel keeps no streak, the pass's debounce does not apply", () => {
+    const r = run10([placed("absent")]);
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence[0]).toBe("phantoms=1");
+    // Even when the reading carries an unrelated prior-absent field, a single snapshot is judged alone.
+    expect(run10([placed("absent", { priorAbsents: 0, minAbsents: 5 })]).verdict).toBe("fail");
+  });
+
   it("judges a run with no recorded worktree by the grace window", () => {
     expect(run10([unplaced(14)]).verdict).toBe("ok");
     expect(run10([unplaced(15)]).verdict).toBe("fail");

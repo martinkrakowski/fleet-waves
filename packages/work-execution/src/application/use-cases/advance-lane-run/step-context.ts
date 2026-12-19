@@ -26,8 +26,8 @@ import { SEAT_ESCALATION_ELIGIBLE_REASONS } from '../../../domain/park-escalatio
 import type { ParkEscalationMode, SEAT_ESCALATION_MODE } from '../../../domain/park-escalation.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
-import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
 import { workOrderHoldFacts } from '../work-order-hold-facts.js';
+import { runSeatPlanOf } from '../gather-seat-selection-facts.js';
 
 /** What every advance step reads: the use case's dependencies. Per call, never per run. */
 export interface AdvanceStepContext {
@@ -838,12 +838,12 @@ export function seatEscalationPrecheck(
   if (attempt === null || (attempt.phase !== 'collected' && attempt.phase !== 'cancelled')) {
     return { ok: false, reason: 'prior-not-collected-or-cancelled' };
   }
-  const planResult = SeatPlan.create(gathered.attemptRecords[0]?.seatPlan);
-  if (!planResult.success || planResult.value === undefined) {
+  const runPlan = runSeatPlanOf(gathered.attemptRecords);
+  if (runPlan === null) {
     return { ok: false, reason: 'missing-seat-plan' };
   }
   const wanted = typeof escalationSeat === 'string' ? escalationSeat.trim() : '';
-  if (!planResult.value.getSeats('fix').some((seat) => seat.id === wanted)) {
+  if (!runPlan.getSeats('fix').some((seat) => seat.id === wanted)) {
     return { ok: false, reason: 'escalation-seat-not-in-plan' };
   }
   return { ok: true };

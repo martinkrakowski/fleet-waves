@@ -28,11 +28,11 @@ export interface PlanWorkUnitsRequest {
 }
 
 /**
- * Why no plan was produced. `facts-unavailable` is a failed read of the
+ * Why no plan was produced. `invalid-request` is a request that is not a plain object with a zoned `nowIso`, refused before anything is read or stored; `facts-unavailable` is a failed read of the
  * facts, `invalid-facts` facts the domain refuses, `plan-not-written` a plan
  * the plan store would not take.
  */
-export type PlanWorkUnitsRefusal = 'facts-unavailable' | 'invalid-facts' | 'plan-not-written';
+export type PlanWorkUnitsRefusal = 'invalid-request' | 'facts-unavailable' | 'invalid-facts' | 'plan-not-written';
 
 export type PlanWorkUnitsResult =
   | { readonly ok: true; readonly plan: OptimizerPlan }
