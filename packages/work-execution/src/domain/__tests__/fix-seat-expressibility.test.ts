@@ -74,6 +74,7 @@ describe('fixSeatExpressible', () => {
       7,
       'opencode',
       [],
+      // eslint-disable-next-line no-sparse-arrays
       [ , 'opencode'],
       { 0: 'opencode', length: Number.MAX_SAFE_INTEGER },
       { tool: 7, agent: null },
