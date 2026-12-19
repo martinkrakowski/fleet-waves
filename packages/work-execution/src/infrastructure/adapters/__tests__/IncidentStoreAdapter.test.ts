@@ -1,4 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -45,7 +47,7 @@ describe('IncidentStoreAdapter', () => {
   let indexPath: string;
 
   beforeEach(async () => {
-    stateDir = await fs.mkdtemp('/tmp/opencode/fleet-incident-store-');
+    stateDir = await fs.mkdtemp(join(tmpdir(), 'fleet-incident-store-'));
     sentinelDir = join(stateDir, 'sentinel');
     activePath = join(sentinelDir, 'incidents.jsonl');
     indexPath = join(sentinelDir, 'incidents.index.json');
@@ -97,6 +99,121 @@ describe('IncidentStoreAdapter', () => {
     for (const line of lines) {
       expect(() => JSON.parse(line) as unknown).not.toThrow();
     }
+  });
+
+  it('lists under doctor.lock: a held lock makes the listing unavailable, never a partial list', async () => {
+    const adapter = new IncidentStoreAdapter({ stateDir, lockTimeoutMs: 20 });
+    await adapter.appendIncident(makeRecord({ summary: 'one' }));
+    const lockPath = join(sentinelDir, 'doctor.lock');
+    let release: (() => void) | undefined;
+    const held = withFileLock(
+      lockPath,
+      async () =>
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+      { timeoutMs: 2_000 },
+    );
+    await waitForFile(lockPath);
+    await expect(adapter.listIncidents({})).resolves.toEqual({ outcome: 'unreadable', reasonCode: 'store-unreadable' });
+    release?.();
+    await held;
+    const after = await adapter.listIncidents({});
+    expect(after.outcome === 'listed' && after.incidents.length).toBe(1);
+  });
+
+  it('a rotation between the directory read and the active read cannot produce an incomplete list', async () => {
+    const probe = JSON.stringify(makeRecord({ summary: 'row-0' })).length + 1;
+    const adapter = new IncidentStoreAdapter({ stateDir, maxFileBytes: probe * 2 + 8, lockTimeoutMs: 2_000 });
+    await adapter.appendIncident(makeRecord({ summary: 'row-0' }));
+    await adapter.appendIncident(makeRecord({ summary: 'row-1' }));
+    const original = fs.readdir.bind(fs);
+    let armed = true;
+    let rotation: Promise<unknown> = Promise.resolve();
+    const spy = vi.spyOn(fs, 'readdir').mockImplementation((async (...args: Parameters<typeof fs.readdir>) => {
+      const result = await (original as (...a: unknown[]) => Promise<unknown>)(...args);
+      if (armed) {
+        armed = false;
+        // the third row rotates the full active file right after this listing read the directory
+        rotation = adapter.appendIncident(makeRecord({ summary: 'row-2' }));
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      return result;
+    }) as unknown as typeof fs.readdir);
+    const listed = await adapter.listIncidents({});
+    spy.mockRestore();
+    await rotation;
+    expect(listed.outcome).toBe('listed');
+    if (listed.outcome === 'listed') {
+      expect(listed.incidents.map((row) => row.summary)).toEqual(['row-0', 'row-1']);
+    }
+    const final = await adapter.listIncidents({});
+    expect(final.outcome === 'listed' && final.incidents.map((row) => row.summary)).toEqual(['row-0', 'row-1', 'row-2']);
+  });
+
+  it('a FIFO, an unreadable file or a wrong-length file in place of a sealed segment is refused by list and append', async () => {
+    const make = async (kind: 'fifo' | 'eacces' | 'length'): Promise<string> => {
+      const dir = await fs.mkdtemp(join(tmpdir(), 'fleet-incident-sealed-kind-'));
+      const sentinel = join(dir, 'sentinel');
+      await fs.mkdir(sentinel, { recursive: true });
+      const row = `${JSON.stringify(makeRecord())}\n`;
+      await fs.writeFile(
+        join(sentinel, 'incidents.index.json'),
+        JSON.stringify({ schemaVersion: 1, segments: [{ sequence: 1, fileName: 'incidents.jsonl.1', bytes: Buffer.byteLength(row) }] }),
+      );
+      const segment = join(sentinel, 'incidents.jsonl.1');
+      if (kind === 'fifo') {
+        execFileSync('mkfifo', [segment]);
+      } else {
+        await fs.writeFile(segment, kind === 'length' ? `${row}${row}` : row);
+        if (kind === 'eacces') {
+          await fs.chmod(segment, 0o000);
+        }
+      }
+      return dir;
+    };
+    for (const kind of ['fifo', 'eacces', 'length'] as const) {
+      const dir = await make(kind);
+      try {
+        const sealed = new IncidentStoreAdapter({ stateDir: dir });
+        const listed = await sealed.listIncidents({});
+        expect(listed.outcome).toBe('unreadable');
+        await expect(sealed.appendIncident(makeRecord())).resolves.toEqual({ outcome: 'refused', reasonCode: 'store-unreadable' });
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('run counts codes pass the same screening as the other text fields', async () => {
+    const adapter = new IncidentStoreAdapter({ stateDir });
+    const token = ['ghp', '_', 'abcdefghij0123456789'].join('');
+    await expect(adapter.appendIncident(makeRecord({ counts: [{ code: token, count: 2 }] }))).resolves.toEqual({ outcome: 'appended' });
+    const raw = await fs.readFile(activePath, 'utf8');
+    expect(raw).not.toContain(token);
+    const listed = await adapter.listIncidents({});
+    expect(listed.outcome === 'listed' && listed.incidents[0]?.counts).toEqual([{ code: 'redacted:github-token', count: 2 }]);
+    // a hand-written row left by an older writer is screened on read too
+    await fs.appendFile(activePath, `${JSON.stringify({ ...makeRecord(), counts: [{ code: token, count: 1 }] })}\n`);
+    const again = await adapter.listIncidents({});
+    expect(again.outcome === 'listed' && again.incidents[1]?.counts).toEqual([{ code: 'redacted:github-token', count: 1 }]);
+  });
+
+  it('appends re-check sealed segments by size without re-reading them', async () => {
+    const probe = JSON.stringify(makeRecord()).length + 1;
+    const adapter = new IncidentStoreAdapter({ stateDir, maxFileBytes: probe + 8 });
+    for (let index = 0; index < 4; index += 1) {
+      await expect(adapter.appendIncident(makeRecord({ summary: `s-${index}` }))).resolves.toEqual({ outcome: 'appended' });
+    }
+    const opened: string[] = [];
+    const original = fs.open.bind(fs);
+    const spy = vi.spyOn(fs, 'open').mockImplementation((async (...args: Parameters<typeof fs.open>) => {
+      opened.push(String(args[0]));
+      return await (original as (...a: unknown[]) => Promise<unknown>)(...args);
+    }) as unknown as typeof fs.open);
+    await adapter.appendIncident(makeRecord({ summary: 's-4' }));
+    spy.mockRestore();
+    expect(opened.filter((path) => /incidents\.jsonl\.\d+$/.test(path))).toEqual([]);
   });
 
   it('crash mid-write ignores the partial trailing line and truncates it before the next append', async () => {
@@ -431,7 +548,7 @@ describe('IncidentStoreAdapter', () => {
       reasonCode: 'store-unreadable',
     });
 
-    const directoryState = await fs.mkdtemp('/tmp/opencode/fleet-incident-directory-');
+    const directoryState = await fs.mkdtemp(join(tmpdir(), 'fleet-incident-directory-'));
     try {
       const directorySentinel = join(directoryState, 'sentinel');
       await fs.mkdir(directorySentinel, { recursive: true });
@@ -449,7 +566,7 @@ describe('IncidentStoreAdapter', () => {
       await fs.rm(directoryState, { recursive: true, force: true });
     }
 
-    const indexState = await fs.mkdtemp('/tmp/opencode/fleet-incident-index-');
+    const indexState = await fs.mkdtemp(join(tmpdir(), 'fleet-incident-index-'));
     try {
       const indexSentinel = join(indexState, 'sentinel');
       await fs.mkdir(indexSentinel, { recursive: true });
@@ -469,7 +586,7 @@ describe('IncidentStoreAdapter', () => {
   });
 
   it('refuses an unreadable sealed segment and a non-regular segment index', async () => {
-    const sealedState = await fs.mkdtemp('/tmp/opencode/fleet-incident-sealed-');
+    const sealedState = await fs.mkdtemp(join(tmpdir(), 'fleet-incident-sealed-'));
     try {
       const sealedSentinel = join(sealedState, 'sentinel');
       await fs.mkdir(sealedSentinel, { recursive: true });
@@ -494,7 +611,7 @@ describe('IncidentStoreAdapter', () => {
       await fs.rm(sealedState, { recursive: true, force: true });
     }
 
-    const directoryIndexState = await fs.mkdtemp('/tmp/opencode/fleet-incident-index-directory-');
+    const directoryIndexState = await fs.mkdtemp(join(tmpdir(), 'fleet-incident-index-directory-'));
     try {
       const directoryIndexSentinel = join(directoryIndexState, 'sentinel');
       await fs.mkdir(directoryIndexSentinel, { recursive: true });
@@ -578,7 +695,7 @@ describe('IncidentStoreAdapter', () => {
       reasonCode: 'store-too-large',
     });
 
-    const sealedState = await fs.mkdtemp('/tmp/opencode/fleet-incident-oversized-sealed-');
+    const sealedState = await fs.mkdtemp(join(tmpdir(), 'fleet-incident-oversized-sealed-'));
     try {
       const sealedSentinel = join(sealedState, 'sentinel');
       await fs.mkdir(sealedSentinel, { recursive: true });

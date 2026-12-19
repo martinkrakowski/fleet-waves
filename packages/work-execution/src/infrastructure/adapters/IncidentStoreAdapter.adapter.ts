@@ -79,6 +79,7 @@ const INDEX_FILE_NAME = 'incidents.index.json';
 const LOCK_FILE_NAME = 'doctor.lock';
 const SEGMENT_NAME = /^incidents\.jsonl\.([1-9][0-9]*)$/;
 const COUNT_CODE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const REDACTED_CODE = /^redacted:[a-z0-9-]{1,48}$/;
 const WHITESPACE = /\s+/g;
 const RECORD_LIMITS = {
   maxDepth: 4,
@@ -150,6 +151,21 @@ function hasExactKeys(value: object, expected: readonly string[]): boolean {
   return true;
 }
 
+/**
+ * A count code is validated for shape, then screened like the other text fields: a code that trips a pattern is stored as
+ * `redacted:<pattern-name>`, and a redacted form already stored is accepted back on read.
+ */
+function screenCountCode(code: string): string | null {
+  if (REDACTED_CODE.test(code)) {
+    return code;
+  }
+  if (!COUNT_CODE.test(code)) {
+    return null;
+  }
+  const screened = screenFreeText(code, 64);
+  return screened === code || REDACTED_CODE.test(screened) ? screened : null;
+}
+
 function parseCount(value: unknown): IncidentCount | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return null;
@@ -158,7 +174,11 @@ function parseCount(value: unknown): IncidentCount | null {
     return null;
   }
   const record = value as Record<string, unknown>;
-  if (typeof record.code !== 'string' || !COUNT_CODE.test(record.code)) {
+  if (typeof record.code !== 'string') {
+    return null;
+  }
+  const code = screenCountCode(record.code);
+  if (code === null) {
     return null;
   }
   if (
@@ -168,7 +188,7 @@ function parseCount(value: unknown): IncidentCount | null {
   ) {
     return null;
   }
-  return { code: record.code, count: record.count };
+  return { code, count: record.count };
 }
 
 function parseIncidentRecord(value: unknown): IncidentRecord | null {
@@ -426,7 +446,32 @@ export class IncidentStoreAdapter implements IncidentStorePort {
         incidents: [...this.memoryPrevious, ...this.memory],
       };
     }
-    return this.listFromFile();
+    return this.listLocked();
+  }
+
+  /**
+   * A listing reads the index, the directory, every sealed segment and the active file; a rotation between those reads would
+   * return an incomplete list as `listed`. So a file-backed listing holds the same lock as an append. A held lock past the
+   * timeout is an unreadable store, never a partial list. With no state directory yet there is nothing to rotate.
+   */
+  private async listLocked(): Promise<ListIncidentsResult> {
+    const lockPath = this.lockPath;
+    const target = this.target;
+    if (lockPath === null || target === null) {
+      return { outcome: 'unreadable', reasonCode: 'store-unreadable' };
+    }
+    try {
+      await fs.stat(dirname(target));
+    } catch (error: unknown) {
+      return errorCode(error) === 'ENOENT'
+        ? { outcome: 'listed', incidents: [] }
+        : { outcome: 'unreadable', reasonCode: 'store-unreadable' };
+    }
+    try {
+      return await withFileLock(lockPath, async () => await this.listFromFile(), { timeoutMs: this.lockTimeoutMs });
+    } catch {
+      return { outcome: 'unreadable', reasonCode: 'store-unreadable' };
+    }
   }
 
   private appendInMemory(record: IncidentRecord, line: Buffer): AppendIncidentResult {
@@ -464,13 +509,17 @@ export class IncidentStoreAdapter implements IncidentStorePort {
             indexState.recoveredSegment === null
               ? indexState.segments
               : [...indexState.segments, indexState.recoveredSegment];
-          for (const segment of segments) {
-            const file = await this.readBounded(join(dirname(target), segment.fileName));
-            if (file.kind !== 'bytes' || file.bytes.length !== segment.bytes) {
+          // Sealed segments were validated when they were sealed (or, for a recovered one, just below): an append checks
+          // that each is still a readable regular file of its indexed length, and re-reads none of them.
+          for (const segment of indexState.segments) {
+            if (!(await this.sealedSegmentIntact(join(dirname(target), segment.fileName), segment.bytes))) {
               return { outcome: 'refused', reasonCode: 'store-unreadable' };
             }
-            const parsed = this.parseJsonl(file.bytes);
-            if (!parsed.ok || parsed.trailingBytes > 0) {
+          }
+          if (indexState.recoveredSegment !== null) {
+            const recovered = await this.readBounded(join(dirname(target), indexState.recoveredSegment.fileName));
+            const parsedRecovered = recovered.kind === 'bytes' ? this.parseJsonl(recovered.bytes) : null;
+            if (parsedRecovered === null || !parsedRecovered.ok || parsedRecovered.trailingBytes > 0) {
               return { outcome: 'refused', reasonCode: 'store-unreadable' };
             }
           }
@@ -618,6 +667,19 @@ export class IncidentStoreAdapter implements IncidentStorePort {
     }
   }
 
+  private async sealedSegmentIntact(path: string, expectedBytes: number): Promise<boolean> {
+    try {
+      const stat = await fs.lstat(path);
+      if (!stat.isFile() || stat.size !== expectedBytes || stat.size > this.maxFileBytes) {
+        return false;
+      }
+      await fs.access(path, fsConstants.R_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private async truncateActive(completeBytes: number, expectedBytes: number): Promise<boolean> {
     if (this.target === null) {
       return false;
@@ -630,7 +692,7 @@ export class IncidentStoreAdapter implements IncidentStorePort {
     }
     try {
       const stat = await handle.stat();
-      if (!stat.isFile() || stat.size !== expectedBytes) {
+      if (!stat.isFile() || stat.size !== expectedBytes || stat.size > this.maxFileBytes) {
         return false;
       }
       await handle.truncate(completeBytes);
