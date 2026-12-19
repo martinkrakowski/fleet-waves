@@ -36,21 +36,22 @@ export const LANE_RUN_EXITS = {
   // decides on the collected commit. `lane-run-decider.ts` still decides only `dispatching` from `ready`;
   // the `collecting` entry is the adopter's own conduct entry (`canEnterInitialLaneRunState`).
   ready: ['dispatching', 'collecting'],
-  dispatching: ['running', 'seat-failed'],
-  running: ['collecting', 'seat-failed'],
-  'seat-failed': ['dispatching'],
-  collecting: ['gating', 'seat-failed', 'fixing'],
-  gating: ['brief-check', 'fixing'],
-  'brief-check': ['code-review', 'fixing'],
-  'code-review': ['accepting', 'fixing'],
-  fixing: ['dispatching'],
+  // REM-MERGEDRUN: a PR the forge confirmed merged ends the run from any acting state (not `ready`).
+  dispatching: ['running', 'seat-failed', 'merged'],
+  running: ['collecting', 'seat-failed', 'merged'],
+  'seat-failed': ['dispatching', 'merged'],
+  collecting: ['gating', 'seat-failed', 'fixing', 'merged'],
+  gating: ['brief-check', 'fixing', 'merged'],
+  'brief-check': ['code-review', 'fixing', 'merged'],
+  'code-review': ['accepting', 'fixing', 'merged'],
+  fixing: ['dispatching', 'merged'],
   // AR1: the review-blocked acceptance rejection goes to a fix round.
-  accepting: ['awaiting-premerge', 'opening-pr', 'pushing', 'fixing'],
+  accepting: ['awaiting-premerge', 'opening-pr', 'pushing', 'fixing', 'merged'],
   // R4c: a merged PR carrying the lane head ends the run from `awaiting-premerge`
   // by itself (the decider's G3f), even though the pre-merge pass never ran.
   'awaiting-premerge': ['opening-pr', 'pushing', 'fixing', 'gating', 'merged'],
-  'opening-pr': ['watching-ci', 'gating'],
-  pushing: ['watching-ci', 'gating'],
+  'opening-pr': ['watching-ci', 'gating', 'merged'],
+  pushing: ['watching-ci', 'gating', 'merged'],
   // R4c: a merged PR carrying the lane head ends the run from `watching-ci`
   // by itself (the decider's G3f) without passing through `merging`.
   'watching-ci': ['merging', 'fixing', 'gating', 'merged'],
