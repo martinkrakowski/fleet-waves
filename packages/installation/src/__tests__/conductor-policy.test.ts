@@ -539,6 +539,23 @@ describe('policy.conductor (K2)', () => {
     expect(revisionOf([])).toBe('ed656a35e15c');
   });
 
+  it('hashes the auto-landing classes from a copy: the policy and the array it holds keep the order as written', () => {
+    const resolved = resolveConductorPolicy({ conductor: { enabled: true, autoLandClasses: ['tier-1', 'tier-2'] } } as never);
+    const sortedRevision = conductorRevision(resolved);
+    for (const frozen of [true, false]) {
+      const classes: ('tier-1' | 'tier-2')[] = ['tier-2', 'tier-1'];
+      if (frozen) {
+        Object.freeze(classes);
+      }
+      const policy = { ...resolved, autoLandClasses: classes };
+      expect(conductorRevision(policy), frozen ? 'frozen array' : 'plain array').toBe(sortedRevision);
+      // The array was neither sorted in place nor replaced.
+      expect(policy.autoLandClasses).toBe(classes);
+      expect([...classes]).toEqual(['tier-2', 'tier-1']);
+      expect(Object.isFrozen(classes)).toBe(frozen);
+    }
+  });
+
   it('changes the revision when any field changes', () => {
     const base = 'ed656a35e15c';
     expect(
