@@ -1298,7 +1298,7 @@ describe('Hostile input handling', () => {
         timeLimitSeconds: 3600,
         requiredCapabilities: null,
         model: 'gemini-3.1-pro',
-      }),
+      } as unknown as StartRunnerSessionRequest),
     ).toEqual({
       outcome: 'refused',
       reason: 'Runner does not satisfy required isolation capabilities',
@@ -1322,7 +1322,7 @@ describe('Hostile input handling', () => {
         timeLimitSeconds: 3600,
         requiredCapabilities: proxyCaps,
         model: 'gemini-3.1-pro',
-      }),
+      } as unknown as StartRunnerSessionRequest),
     ).toEqual({
       outcome: 'refused',
       reason: 'Runner does not satisfy required isolation capabilities',
@@ -1354,7 +1354,7 @@ describe('Hostile input handling', () => {
           artifactPersistence: true,
         },
         model: 123,
-      }),
+      } as unknown as StartRunnerSessionRequest),
     ).toEqual({
       outcome: 'refused',
       reason: expect.any(String),
@@ -1380,7 +1380,7 @@ describe('Hostile input handling', () => {
           artifactPersistence: true,
         },
         model: { value: 'gemini-3.1-pro' },
-      }),
+      } as unknown as StartRunnerSessionRequest),
     ).toEqual({
       outcome: 'refused',
       reason: expect.any(String),
@@ -1407,7 +1407,7 @@ describe('Hostile input handling', () => {
         },
         model: 'gemini-3.1-pro',
         agent: 42,
-      }),
+      } as unknown as StartRunnerSessionRequest),
     ).toEqual({
       outcome: 'refused',
       reason: expect.any(String),
@@ -1434,7 +1434,7 @@ describe('Hostile input handling', () => {
         },
         model: 'gemini-3.1-pro',
         variant: true,
-      }),
+      } as unknown as StartRunnerSessionRequest),
     ).toEqual({
       outcome: 'refused',
       reason: expect.any(String),
@@ -1553,12 +1553,9 @@ describe('Hostile input handling', () => {
     const adapter = makeAdapter(lane);
 
     // inspectSession with Proxy session ref
-    const proxyRef = new Proxy(
-      { attemptId: 'att-1', sessionId: 'conv-1', worktreePath: '/lanes/att-1', runner: { kind: 'agy' } },
-      {
-        get: () => 'trap',
-      },
-    );
+    const proxyRef = new Proxy(agyRecord(), {
+      get: () => 'trap',
+    });
     // @ts-ignore - Proxy ref handled at runtime
     expect(await adapter.inspectSession(proxyRef as unknown as RunnerSessionRef)).toEqual(
       expect.objectContaining({ runnerReachable: 'unknown' }),
@@ -1571,7 +1568,7 @@ describe('Hostile input handling', () => {
         sessionId: 'conv-1',
         gracePeriodSeconds: 10,
         worktreePath: '/lanes/att-1',
-        runner: proxyRef as unknown as RunnerSessionRef,
+        runner: proxyRef,
       }),
     ).toEqual(
       expect.objectContaining({ outcome: 'refused' }),
@@ -1582,7 +1579,7 @@ describe('Hostile input handling', () => {
       await adapter.inspectWorktreeRun({
         attemptId: 'att-1',
         worktreePath: '/lanes/att-1',
-        runner: proxyRef as unknown as WorktreeRunRef,
+        runner: proxyRef,
         // @ts-ignore - Proxy ref handled at runtime
       }),
     ).toEqual(
@@ -1594,7 +1591,7 @@ describe('Hostile input handling', () => {
       await adapter.abortWorktreeRun({
         attemptId: 'att-1',
         worktreePath: '/lanes/att-1',
-        runner: proxyRef as unknown as WorktreeRunRef,
+        runner: proxyRef,
         gracePeriodSeconds: 10,
         // @ts-ignore - Proxy ref handled at runtime
       }),
