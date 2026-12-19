@@ -24,7 +24,7 @@ import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { readVerifiedFrozenManifest } from './frozen-manifest.js';
 import { PHASED_GATE_PASS_DETAIL, recordGateReceipts } from './collect-gate.js';
-import { nonPassingGatePredicatesOf } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import { nonPassingGatePredicatesOf, nonPassingSlowGatePredicatesOfRun } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
 
 /** The `acceptance-rejected` detail of a head whose slow gate phase failed (GATEPHASE). */
@@ -74,6 +74,12 @@ export interface AcceptanceFacts {
    * gets at most `SLOW_GATE_INFRA_RETRIES`.
    */
   readonly slowGateRetry: number | null;
+  /**
+   * An accept that ended `acceptance-unknown` (no verdict) at this head gets a new acceptance under the next accept key,
+   * the old result staying in the journal: once automatically before the first park, and once more for each operator
+   * resume since. Null when none is due.
+   */
+  readonly acceptUnknownRetry: number | null;
   readonly preMerge: 'none' | 'passed' | 'failed' | 'unknown';
   readonly ci: 'pending' | 'passed' | 'failed' | 'unknown';
   readonly pr: {
@@ -707,6 +713,52 @@ async function confirmedMergedPrOf(
  * run reads its PR — by number when one is recorded, else by branch — keeping
  * only a merged PR, for the merged-PR rule only.
  */
+/**
+ * The accept retry ordinal for an acceptance that ended `acceptance-unknown` at `head12`, or null. The latest accept
+ * intent at the head must hold an ambiguous `acceptance-unknown` result and no final one. Due when it is the only
+ * accept at the head that ended unknown (one automatic retry before the first park), or when the run was resumed
+ * since that result (a `parked` conduct entry follows it: one more per resume); never past `LANE_RUN_MAX_RETRY`.
+ */
+function acceptUnknownRetryOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  head12: string | null,
+): number | null {
+  if (head12 === null) {
+    return null;
+  }
+  const { latestIntentKey, acceptIntentsAtHead } = acceptIntentsOf(entries, runId, head12);
+  if (latestIntentKey === null || acceptIntentsAtHead > LANE_RUN_MAX_RETRY || finalResultOfKey(entries, latestIntentKey) !== null) {
+    return null;
+  }
+  const unknownIndex = entries.findIndex(
+    (entry) => entry.kind === 'result' && entry.key === latestIntentKey && entry.outcome === 'ambiguous' && entry.reasonCode === 'acceptance-unknown',
+  );
+  if (unknownIndex === -1) {
+    return null;
+  }
+  let unknownIntents = 0;
+  for (const entry of entries) {
+    if (entry.kind !== 'result' || entry.runId !== runId || entry.key === null || entry.outcome !== 'ambiguous' || entry.reasonCode !== 'acceptance-unknown') {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed !== null && parsed.kind === 'step' && parsed.step === 'accept' && parsed.head12 === head12) {
+      unknownIntents += 1;
+    }
+  }
+  if (unknownIntents === 1) {
+    return acceptIntentsAtHead;
+  }
+  for (let index = unknownIndex + 1; index < entries.length; index += 1) {
+    const entry = entries[index];
+    if (entry.kind === 'conduct' && entry.runId === runId && entry.state === 'parked') {
+      return acceptIntentsAtHead;
+    }
+  }
+  return null;
+}
+
 /** The package root of a path (`packages/x`, `apps/x`), or the path itself: a failure inside the lane's own package is the lane's. */
 function packageRootOf(path: string): string {
   const parts = path.split('/');
@@ -827,6 +879,8 @@ export async function acceptanceFactsOf(
     acceptance === 'rejected' && (acceptanceRejection === 'slow-gate' || acceptanceRejection === 'slow-gate-infra')
       ? await slowGateRetryOf(ctx, record, entries, latest, head12)
       : null;
+  const acceptUnknownRetry =
+    state === 'accepting' && !halted && acceptance === 'unknown' ? acceptUnknownRetryOf(entries, record.runId, head12) : null;
   const acceptedHead12 = acceptedHead12Of(entries, record.runId);
   let preMerge: AcceptanceFacts['preMerge'] = 'none';
   let ci: AcceptanceFacts['ci'] = 'unknown';
@@ -900,7 +954,7 @@ export async function acceptanceFactsOf(
     pr = await confirmedMergedPrOf(ctx, record, latest, ctx.deps.forgeRead);
   }
   const merge = mergeFactsOf(acceptance, ctx.deps.autoMergeEnabled);
-  return { acceptance, acceptanceRetry, acceptanceRejection, secondReviewReassess, slowGateRetry, acceptedHead12, preMerge, ci, pr, merge };
+  return { acceptance, acceptanceRetry, acceptanceRejection, secondReviewReassess, slowGateRetry, acceptUnknownRetry, acceptedHead12, preMerge, ci, pr, merge };
 }
 
 /**
@@ -1040,6 +1094,23 @@ async function gatePassedFastOnly(ctx: AdvanceStepContext, record: LaneRunRecord
 }
 
 /**
+ * Whether the slow gate run just evaluated (journal run `gateRun`, 0 for the first accept key) holds a command that
+ * definitely failed (`fail`). Only that run is read: an `unknown` that stored no rows must not re-read an earlier failed
+ * run and spend the retry again. Unreadable reads as no.
+ */
+async function slowRunHasDefiniteFailure(ctx: AdvanceStepContext, latest: AttemptRecord, gateRun: number): Promise<boolean> {
+  if (ctx.deps.executionJournal === undefined || latest.artifacts === null) {
+    return false;
+  }
+  try {
+    const entries = await ctx.deps.executionJournal.listJournalEntriesForAttempt(latest.id);
+    return nonPassingSlowGatePredicatesOfRun(entries, latest.id, latest.artifacts.headCommit, gateRun).some((predicate) => predicate.verdict === 'fail');
+  } catch {
+    return false;
+  }
+}
+
+/**
  * GATEPHASE: evaluate the slow half of the frozen gate at the accepted head, under the accept key's retry.
  * `passed` also covers a gate that is not two-phase (nothing deferred) and an unwired gate port (today's
  * path); `pending` leaves the accept intent unread, so the next pass polls the same jobs again; a failure of
@@ -1082,8 +1153,11 @@ async function runSlowGatePhase(
       return 'failed';
     }
     if (verdict.verdict === 'unknown' && (verdict as { refused?: unknown }).refused === undefined) {
-      // The gate answered but gave no verdict (no slot, a killed command, an unreachable host): infrastructure.
-      return 'infra';
+      // The gate answered but gave no verdict (no slot, a killed command, an unreachable host): infrastructure,
+      // unless a command of the same run definitely failed. The gate's verdict is decided by the FIRST non-pass in
+      // declared order, so a killed command before a failed one hides the failure behind `unknown`; the definite
+      // failure wins here, so it takes the failure path with its ownership check and its fix round.
+      return (await slowRunHasDefiniteFailure(ctx, latest, gateRun ?? 0)) ? 'failed' : 'infra';
     }
     if (verdict.verdict !== 'passed') {
       return 'unknown';

@@ -195,6 +195,7 @@ export const LANE_RUN_PARK_REASONS = [
   'intent-key-spent',    // CB26: a step's intent key was refused duplicate-key on several consecutive passes; the key can never be re-appended
   'stale-base',          // CRI C6: the reviewer's workspace base is not the run's recorded base on two consecutive reviews of one head
   'ci-unreadable',       // CB16: the head's CI state read `unknown` on too many consecutive passes; the forge read itself is broken
+  'diff-too-large',      // a required reviewer role has no seat that can take the collected head's review prompt; parked right after collect
 ] as const;
 export type LaneRunParkReason = (typeof LANE_RUN_PARK_REASONS)[number];
 
@@ -227,6 +228,7 @@ export const LANE_RUN_PARK_QUALIFIER = {
   'stale-base': 'none',
   'intent-key-spent': 'none',
   'second-review-unavailable': 'none',
+  'diff-too-large': 'none',
 } as const satisfies Record<LaneRunParkReason, 'none' | 'step' | 'stop-refusal'>;
 
 export interface LaneRunParkRecord {

@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
 import { canonicalConductorJson, conductorRevision } from '../conductor-revision.js';
+import {
+  CONDUCTOR_ORCHESTRATOR_TICK_CAPS_KEYS,
+  CONDUCTOR_ORCHESTRATOR_TICK_KEYS,
+  CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_ENTRY_KEYS,
+  CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS,
+} from '../keys.js';
 import { parseInstallation } from '../parse.js';
 import { DEFAULT_CONDUCTOR_POLICY, resolveConductorPolicy } from '../policy.js';
 
@@ -89,6 +95,7 @@ const defaultTick = {
   timeoutMinutes: 20,
   keepDays: 7,
   scratch: {},
+  operatorDir: null,
 };
 
 function withTick(tick: unknown): unknown {
@@ -128,6 +135,132 @@ describe('policy.conductor.orchestratorTick', () => {
     expect(resolveConductorPolicy(undefined).orchestratorTick).toEqual(defaultTick);
     expect(resolveTick({})).toEqual(defaultTick);
     expect(resolveTick({ mode: 'off', actEnabled: false })).toEqual(defaultTick);
+  });
+
+  it('defaults operatorDir to null', () => {
+    expect(DEFAULT_CONDUCTOR_POLICY.orchestratorTick.operatorDir).toBeNull();
+    expect(resolveConductorPolicy(undefined).orchestratorTick.operatorDir).toBeNull();
+    expect(resolveTick({}).operatorDir).toBeNull();
+  });
+
+  it('accepts an absolute normalised operatorDir', () => {
+    const operatorDir = '/srv/fleet/operator';
+    expect(resolveTick({ operatorDir })).toEqual({ ...defaultTick, operatorDir });
+  });
+
+  it('refuses a relative, dotted or oversized operatorDir naming only the key path', () => {
+    const operatorDirError =
+      `${TICK_PATH}.operatorDir: must be an absolute normalised path (not /) with no empty, "." or ".." segment and at most 512 characters`;
+    const badValues = [
+      'relative/operator',
+      '/srv/./operator',
+      '/srv/../operator',
+      '/srv//operator',
+      '/',
+      '/srv/operator/',
+      `/${'a'.repeat(512)}`,
+      '/srv/operator\u0000',
+      42,
+    ];
+
+    for (const operatorDir of badValues) {
+      expect(parseErrors({ operatorDir })).toEqual([operatorDirError]);
+    }
+  });
+
+  it('leaves the conductor revision unchanged when operatorDir is absent', () => {
+    const base = resolveConductorPolicy({ conductor: { enabled: true } });
+    const tickWithoutOperatorDir = resolveConductorPolicy({
+      conductor: { enabled: true, orchestratorTick: {} },
+    } as never);
+    expect(conductorRevision(tickWithoutOperatorDir)).toBe(conductorRevision(base));
+  });
+
+  it('changes the conductor revision when any single orchestratorTick key changes, enumerated from the key list', () => {
+    const revisionOf = (tick: unknown): string => {
+      const fixture = withTick(tick) as typeof validV2;
+      // A second opencode lane host, so the scratch host can change on its own.
+      const withSecondHost = {
+        ...fixture,
+        hosts: {
+          ...fixture.hosts,
+          'lane-host-2': {
+            transport: 'local',
+            worktreeRoot: '/srv/fleet/worktrees-2',
+            roles: ['lane-runner'],
+            runner: { kind: 'opencode', port: 46100 },
+          },
+        },
+      };
+      const result = parseInstallation(withSecondHost);
+      if (!result.ok) {
+        throw new Error(`the tick fixture must parse: ${result.errors.join('; ')}`);
+      }
+      return conductorRevision(resolveConductorPolicy(result.installation.policy));
+    };
+    // A non-empty chain is allowed with mode off, so a mode change can be tested alone.
+    const base = { chain: ['seat-a'] };
+    const baseline = revisionOf(base);
+    const defaults = DEFAULT_CONDUCTOR_POLICY.orchestratorTick;
+    const otherNumber = (current: number): number => (current === 1 ? 2 : 1);
+    const capVariants = Object.fromEntries(
+      CONDUCTOR_ORCHESTRATOR_TICK_CAPS_KEYS.map((key) => [
+        key,
+        { [key]: otherNumber((defaults.caps as unknown as Record<string, number>)[key]) },
+      ]),
+    );
+
+    // One changed value per key. A new key in the list fails the next assertion until a variant is added here.
+    const variants: Record<string, unknown> = {
+      mode: 'shadow',
+      actEnabled: true,
+      everyPasses: otherNumber(defaults.everyPasses),
+      chain: ['seat-b'],
+      caps: { dispatch: otherNumber(defaults.caps.dispatch) },
+      timeoutMinutes: otherNumber(defaults.timeoutMinutes),
+      keepDays: otherNumber(defaults.keepDays),
+      scratch: { opencode: { host: 'lane-host', cloneDir: '/srv/fleet/scratch-clone' } },
+      operatorDir: '/srv/fleet/operator',
+    };
+    expect(Object.keys(variants).sort()).toEqual([...CONDUCTOR_ORCHESTRATOR_TICK_KEYS].sort());
+
+    for (const key of CONDUCTOR_ORCHESTRATOR_TICK_KEYS) {
+      expect(revisionOf({ ...base, [key]: variants[key] }), `key ${key}`).not.toBe(baseline);
+    }
+    for (const key of CONDUCTOR_ORCHESTRATOR_TICK_CAPS_KEYS) {
+      expect(revisionOf({ ...base, caps: capVariants[key] }), `caps.${key}`).not.toBe(baseline);
+    }
+    const scratchBase = { host: 'lane-host', cloneDir: '/srv/fleet/scratch-clone' };
+    for (const tool of CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS) {
+      const host = tool === 'agy' ? 'agy-host' : 'lane-host';
+      expect(revisionOf({ ...base, scratch: { [tool]: { ...scratchBase, host } } }), `scratch.${tool}`).not.toBe(baseline);
+    }
+    const entryVariants: Record<string, string> = { host: 'lane-host-2', cloneDir: '/srv/fleet/other-clone' };
+    expect(Object.keys(entryVariants).sort()).toEqual([...CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_ENTRY_KEYS].sort());
+    const scratchRevision = revisionOf({ ...base, scratch: { opencode: scratchBase } });
+    for (const key of CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_ENTRY_KEYS) {
+      expect(
+        revisionOf({ ...base, scratch: { opencode: { ...scratchBase, [key]: entryVariants[key] } } }),
+        `scratch entry ${key}`,
+      ).not.toBe(scratchRevision);
+    }
+  });
+
+  it('hashes operatorDir into the canonical form only when it is set', () => {
+    const without = resolveConductorPolicy({ conductor: { enabled: true } });
+    expect(canonicalConductorJson(without)).not.toContain('operatorDir');
+    const withDir = resolveTick({ operatorDir: '/srv/fleet/operator' });
+    expect(withDir.operatorDir).toBe('/srv/fleet/operator');
+    const policy = parseInstallation(withTick({ operatorDir: '/srv/fleet/operator' }));
+    expect(policy.ok).toBe(true);
+    if (policy.ok) {
+      const resolved = resolveConductorPolicy(policy.installation.policy);
+      expect(canonicalConductorJson(resolved)).toContain('"operatorDir":"/srv/fleet/operator"');
+      const other = parseInstallation(withTick({ operatorDir: '/srv/fleet/other' }));
+      expect(other.ok && conductorRevision(resolveConductorPolicy(other.installation.policy))).not.toBe(
+        conductorRevision(resolved),
+      );
+    }
   });
 
   it('resolves act only when mode is act and actEnabled is true', () => {

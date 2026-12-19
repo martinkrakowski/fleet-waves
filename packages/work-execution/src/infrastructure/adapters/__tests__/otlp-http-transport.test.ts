@@ -83,16 +83,28 @@ type ScriptedResponse = {
 
 let server: Server | null = null;
 let serverRequests: RecordedRequest[] = [];
+/** Connections the client closed before the receiver had ended its answer. */
+let closedBeforeAnswer = 0;
+/** When the receiver first saw such a close (wall-clock ms); null until then. */
+let closedAtMs: number | null = null;
 let serverScript: ScriptedResponse[] = [];
 
 /** Starts the fake receiver with the given per-request script. */
 async function startReceiver(script: ScriptedResponse[]): Promise<string> {
   serverRequests = [];
+  closedBeforeAnswer = 0;
+  closedAtMs = null;
   serverScript = script;
   server = createServer((req, res) => {
     // Clients cancel unread bodies; never let that surface as an uncaught error.
     req.on('error', () => {});
     res.on('error', () => {});
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        closedBeforeAnswer += 1;
+        closedAtMs ??= Date.now();
+      }
+    });
     const chunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
     req.on('end', () => {
@@ -124,7 +136,8 @@ async function startReceiver(script: ScriptedResponse[]): Promise<string> {
         res.end(body);
       };
       if (scripted.delayMs !== undefined) {
-        setTimeout(finish, scripted.delayMs);
+        // Unref'd: a long scripted delay must never keep the test process alive after the client gave up.
+        setTimeout(finish, scripted.delayMs).unref();
         return;
       }
       finish();
@@ -1037,19 +1050,43 @@ describe('review round 2: an oversized 2xx never exports', () => {
 });
 
 describe('review round 2: the deadline bounds the in-flight request', () => {
+  // The receiver would answer after RECEIVER_DELAY_MS; the deadline falls DEADLINE_MS after the start. The
+  // proof is that the call ends as a timeout, before that answer: the margin between the two is wide (9 s), so
+  // a slow host cannot reorder them, and no assertion bounds the wall time of the call itself.
+  // The request's own timeout is longer than the receiver's delay, so only the deadline can end the call as a
+  // timeout: without it the receiver would answer and the outcome would not be a timeout.
+  const DEADLINE_MS = 1_000;
+  const RECEIVER_DELAY_MS = 30_000;
+  // The close must reach the receiver within this long of the start: far above the 1 s deadline (a slow host is
+  // not asked to be quick) and far below the 30 s answer (a connection that was left open and closed at the end
+  // of the receiver's delay, or never, fails).
+  const CLOSE_BOUND_MS = 10_000;
+  const REQUEST_TIMEOUT_MS = 60_000;
+
+  /** Waits (bounded) until the receiver saw the client close the connection, and requires it within CLOSE_BOUND_MS of the start. */
+  async function expectClientClosedBeforeAnswer(started: number): Promise<void> {
+    while (closedBeforeAnswer === 0 && Date.now() - started < CLOSE_BOUND_MS) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
+    expect(closedBeforeAnswer).toBe(1);
+    expect((closedAtMs ?? Number.POSITIVE_INFINITY) - started).toBeLessThan(CLOSE_BOUND_MS);
+  }
+
   it('aborts a pending post when the deadline expires before the receiver answers', async () => {
-    const base = await startReceiver([{ status: 200, marker: MARKERS.slow, delayMs: 300 }]);
+    const base = await startReceiver([{ status: 200, marker: MARKERS.slow, delayMs: RECEIVER_DELAY_MS }]);
     const started = Date.now();
     const post = createFetchOtlpPost({
       url: endpointUrl(base),
       tokenReader: staticTokenReader,
-      timeoutMs: 5000,
-      deadlineMs: () => started + 100,
+      timeoutMs: REQUEST_TIMEOUT_MS,
+      deadlineMs: () => started + DEADLINE_MS,
     });
     const outcome = await post(new Uint8Array([1]));
-    expect(Date.now() - started).toBeLessThan(300);
+    expect(Date.now() - started).toBeLessThan(RECEIVER_DELAY_MS);
     expect(outcome).toEqual({ kind: 'timeout' });
-  });
+    // Aborted, not merely reported: the receiver saw the connection close before it answered.
+    await expectClientClosedBeforeAnswer(started);
+  }, 60_000);
 
   it('does not post when the remaining time is already zero or negative', async () => {
     const base = await startReceiver([]);
@@ -1065,7 +1102,7 @@ describe('review round 2: the deadline bounds the in-flight request', () => {
   });
 
   it('bounds an in-flight send by the send deadline: timeout with spans pending, before the answer', async () => {
-    const base = await startReceiver([{ status: 200, marker: MARKERS.slow, delayMs: 300 }]);
+    const base = await startReceiver([{ status: 200, marker: MARKERS.slow, delayMs: RECEIVER_DELAY_MS }]);
     // A real clock: the deadline is computed against wall time here.
     const tokenPath = writeTokenFile(`${TOKEN_FRAGMENTS.join('-')}\n`);
     const built = createOtlpHttpRunTelemetryAdapter({
@@ -1073,19 +1110,20 @@ describe('review round 2: the deadline bounds the in-flight request', () => {
       tokenFile: tokenPath,
       route: 'collector',
       resource: RESOURCE,
-      timeoutMs: 5000,
+      timeoutMs: REQUEST_TIMEOUT_MS,
     });
     expect(built.ok).toBe(true);
     const adapter = (built as { ok: true; adapter: OtlpHttpRunTelemetryAdapter }).adapter;
     const span = makeSpan();
     const started = Date.now();
-    const result = await adapter.send([span], { atMs: started + 100 });
-    expect(Date.now() - started).toBeLessThan(300);
+    const result = await adapter.send([span], { atMs: started + DEADLINE_MS });
+    expect(Date.now() - started).toBeLessThan(RECEIVER_DELAY_MS);
     expect(result.errorKind).toBe('timeout');
     expect(spanDispositionText(result.dispositions[0].disposition)).toBe('pending');
     expect(serverRequests).toHaveLength(1);
+    await expectClientClosedBeforeAnswer(started);
     expectRedacted(JSON.stringify(result), base, [MARKERS.slow]);
-  });
+  }, 60_000);
 });
 
 describe('review round 2: the token is read per send', () => {
