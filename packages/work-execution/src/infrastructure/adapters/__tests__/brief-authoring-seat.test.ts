@@ -329,10 +329,20 @@ describe('BriefAuthoringAdapter seat session', () => {
     await fs.mkdir(s.briefsDir, { recursive: true });
     await fs.writeFile(path.join(s.briefsDir, `${STEM}.intent.json`), '{"sessionKey":"x","startedAt":"t"}\n', 'utf8');
     const adapter = adapterFor(s.executor);
-    const results = await Promise.all([
-      adapter.authorBriefSession(s.request),
-      adapter.authorBriefSession(s.request),
-    ]);
+    // The call that wins the claim is held inside its first executor call until the other call has been
+    // answered, so the other call always meets a live claim. Without the hold, the winner could finish and
+    // record its answer first, and the other call would replay that answer: a correct outcome, but then the
+    // refusal this test pins would depend on scheduling.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    s.executor.onCall = () => held;
+    const first = adapter.authorBriefSession(s.request);
+    const second = adapter.authorBriefSession(s.request);
+    expect(await Promise.race([first, second])).toEqual({ outcome: 'unavailable', reason: 'session-failed' });
+    release();
+    const results = await Promise.all([first, second]);
     expect(results.filter((r) => r.outcome === 'answered')).toEqual([
       { outcome: 'answered', answer: s.executor.seat.stdout },
     ]);

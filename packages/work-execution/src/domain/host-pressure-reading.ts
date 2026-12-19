@@ -8,10 +8,18 @@
 /** A measured value, or `'unknown'` when the read failed or was malformed. */
 export type PressureValue<T> = T | 'unknown';
 
-/** Kernel pressure-stall averages (percent, 0..100) for one resource. */
+/**
+ * Kernel pressure-stall averages (percent, 0..100) for one resource: the
+ * ten-second average (`avg10`) and the five-minute average (`avg300`) of the
+ * `some` and of the `full` line. The five-minute average spans the minutes
+ * before the sample, so it describes a host over a stretch of time and not
+ * over the last ten seconds.
+ */
 export interface PsiSignalReading {
   readonly someAvg10: PressureValue<number>;
   readonly fullAvg10: PressureValue<number>;
+  readonly someAvg300: PressureValue<number>;
+  readonly fullAvg300: PressureValue<number>;
 }
 
 /** Btrfs commit statistics, maximum across the host's filesystems. */

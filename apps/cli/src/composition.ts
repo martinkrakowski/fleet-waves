@@ -227,7 +227,10 @@ import {
   OpenEvidenceAssessmentUseCase,
   type ApiReviewGenerate,
   type ApiReviewTelemetryEvent,
+  type AttemptDiffFactsPort,
   type OcmReviewTransportSpawn,
+  type ReviewEmbedLimits,
+  resolveApiReviewSettings,
   OwnerDecisionAdapter,
   RecordFindingDispositionUseCase,
   RecordReviewSupersessionUseCase,
@@ -1216,6 +1219,8 @@ export interface FleetCliRuntime {
     readonly attemptGate: RequestAttemptAcceptanceUseCase;
     readonly executeAuthorizedForgeAction: ExecuteAuthorizedForgeActionUseCase;
     readonly autoMergeAttempt: AutoMergeAttemptUseCase;
+    /** The read-only diff facts of an attempt's head (the conductor's collect step sizes the review diff with it). */
+    readonly attemptDiffFacts: AttemptDiffFactsPort;
     readonly probeProject: ProbeProjectUseCase;
     readonly listUnregisteredProjects: ListUnregisteredProjectsUseCase;
     readonly mergeQueueRepository: MergeQueueRepositoryAdapter;
@@ -1332,6 +1337,8 @@ export interface FleetCliRuntime {
     readonly parkNotice: LaneRunParkNoticeAdapter;
     /** The auto-merge setting read once at composition; a toggle takes a restart (K6-8). */
     readonly autoMergeEnabled: boolean;
+    /** What each required reviewer role's seats can embed in a review prompt (the collect step's early oversize park). */
+    readonly reviewEmbedLimits: ReviewEmbedLimits;
   };
   /**
    * KF-35: the runner tunnel the conductor driver holds for its lifetime,
@@ -1791,6 +1798,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     prepareBriefPackage: execution.prepareBriefPackage,
   });
 
+  const reviewApiSettings = resolveApiReviewSettings(options?.env ?? process.env);
   const { conductor } = composeConductor({
     stateDir,
     graceReap: resolveGraceReapConfig(options?.env ?? process.env, options?.installation),
@@ -1828,6 +1836,14 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     mergeRecordRepository: execution.mergeRecordRepository,
     runner,
     executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
+    // The same api review settings the review router is built from.
+    reviewApiRoute: {
+      ...(reviewApiSettings.apiBaseURL !== undefined ? { apiBaseURL: reviewApiSettings.apiBaseURL } : {}),
+      ...(reviewApiSettings.apiSchemaEnforcement !== undefined
+        ? { apiSchemaEnforcement: reviewApiSettings.apiSchemaEnforcement }
+        : {}),
+      ...(reviewApiSettings.problemCode !== undefined ? { apiConfigProblemCode: reviewApiSettings.problemCode } : {}),
+    },
   });
 
   // H21: the orphan pull request reconciliation. Only with forge mode github, over the same
