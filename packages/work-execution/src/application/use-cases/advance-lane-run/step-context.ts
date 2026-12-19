@@ -158,24 +158,26 @@ async function parkCausesFor(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
   reason: LaneRunParkReason,
-): Promise<{ readonly causes: readonly ParkCause[]; readonly state: ParkCausesState } | null> {
+): Promise<{ readonly causes: readonly ParkCause[]; readonly escalation: string | null; readonly state: ParkCausesState } | null> {
   if (!parkReasonHasCauses(reason)) {
     return null;
   }
   const reader = ctx.deps.parkCauses;
   if (reader === undefined) {
-    return { causes: [], state: 'unwired' };
+    return { causes: [], escalation: null, state: 'unwired' };
   }
   try {
     const entries = await ctx.deps.runJournal.listForRun(record.runId);
     const read = reader(entries, record.runId, record.round);
-    // The notice names the causes known at park time; an escalation refusal is journalled later.
     if (!read.readable) {
-      return { causes: [], state: 'unreadable' };
+      return { causes: [], escalation: null, state: 'unreadable' };
     }
-    return { causes: read.causes, state: read.causes.length > 0 ? 'listed' : 'none' };
+    // The first notice has no escalation refusal (it is journalled later); a re-raise for an already parked record
+    // does, and then it is named: "none" is said only when the causes and the escalation are both empty.
+    const listed = read.causes.length > 0 || read.escalation !== null;
+    return { causes: read.causes, escalation: read.escalation, state: listed ? 'listed' : 'none' };
   } catch {
-    return { causes: [], state: 'unreadable' };
+    return { causes: [], escalation: null, state: 'unreadable' };
   }
 }
 
@@ -215,7 +217,7 @@ export async function raiseParkNotice(
       ...(reason === 'blocker-after-round-2' && parkedFindings !== undefined && parkedFindings !== null && parkedFindings.length > 0
         ? { findings: parkedFindings }
         : {}),
-      ...(causes === null ? {} : { causes: causes.causes, causesState: causes.state }),
+      ...(causes === null ? {} : { causes: causes.causes, causesState: causes.state, ...(causes.escalation === null ? {} : { escalation: causes.escalation }) }),
     };
     await parkNotice.recordParkAttention(parkRequest);
     if (parkNeedsOwnerQuestion(reason, qualifier)) {

@@ -21,7 +21,7 @@ import type {
 import { types } from 'node:util';
 
 import { LANE_RUN_PARK_REASONS } from '../../domain/lane-run-records.js';
-import { boundedParkCauses, PARK_CAUSES_STATES, parkCauseLine, parkCausesStateText, parkCauseText, parkReasonHasCauses } from '../../domain/park-causes.js';
+import { boundedParkCauses, PARK_CAUSE_ESCALATION_TOKENS, PARK_CAUSES_STATES, parkCauseLine, parkCausesStateText, parkCauseText, parkReasonHasCauses } from '../../domain/park-causes.js';
 import type { ParkCause, ParkCausesState } from '../../domain/park-causes.js';
 import { boundedFindingsView, PARK_FINDINGS_MAX_COUNT } from '../../domain/park-findings-view.js';
 import type { LaneRunParkFindingView } from '../../domain/park-findings-view.js';
@@ -308,8 +308,12 @@ function findingsBodyBlock(findings: readonly LaneRunParkFindingView[] | undefin
   return '\n' + lines.join('\n');
 }
 
-/** The re-checked causes of a request for a covered reason: a state and its lines (empty unless listed). */
-function causesOfRequest(request: LaneRunParkRequest): { readonly state: ParkCausesState; readonly causes: readonly ParkCause[] } | null {
+/** The re-checked causes of a request for a covered reason: a state, its causes and an allow-listed escalation code. */
+function causesOfRequest(request: LaneRunParkRequest): {
+  readonly state: ParkCausesState;
+  readonly causes: readonly ParkCause[];
+  readonly escalation: string | null;
+} | null {
   if (!parkReasonHasCauses(request.reason)) {
     return null;
   }
@@ -319,19 +323,25 @@ function causesOfRequest(request: LaneRunParkRequest): { readonly state: ParkCau
     return null;
   }
   const stated = request.causesState ?? 'listed';
-  const state = stated !== undefined && (PARK_CAUSES_STATES as readonly string[]).includes(stated) ? stated : 'unreadable';
+  const state = (PARK_CAUSES_STATES as readonly string[]).includes(stated) ? stated : 'unreadable';
   if (state !== 'listed') {
-    return { state, causes: [] };
+    return { state, causes: [], escalation: null };
   }
   const causes = boundedParkCauses(request.causes, types.isProxy);
-  // A listed state whose causes do not survive the re-check is never shown as none.
-  return causes.length === 0 ? { state: 'unreadable', causes } : { state, causes };
+  const escalation = typeof request.escalation === 'string' && PARK_CAUSE_ESCALATION_TOKENS.includes(request.escalation)
+    ? request.escalation
+    : null;
+  // A listed state with nothing that survives the re-check is never shown as none.
+  return causes.length === 0 && escalation === null
+    ? { state: 'unreadable', causes, escalation }
+    : { state, causes, escalation };
 }
 
 /**
  * The causes block appended to a park's owner question body: one fixed line per re-bounded cause
- * (`- cause: <text>`), or one fixed line naming why there is none (none recorded, could not be read, not
- * available). A blocker park with no findings says so first. Empty for a reason that carries no causes.
+ * (`- cause: <text>`) and one for a refused escalation, or one fixed line naming why there is none (none
+ * recorded, could not be read, not available). A blocker park with no findings says so first. Empty for a
+ * reason that carries no causes.
  */
 function causesBodyBlock(request: LaneRunParkRequest, hasFindings: boolean): string {
   const read = causesOfRequest(request);
@@ -342,7 +352,11 @@ function causesBodyBlock(request: LaneRunParkRequest, hasFindings: boolean): str
   if (read.state !== 'listed') {
     return `\n${lead}${parkCausesStateText(read.state)}`;
   }
-  return `\n${lead}last refusals:\n` + read.causes.map(parkCauseLine).join('\n');
+  const lines = read.causes.map(parkCauseLine);
+  if (read.escalation !== null) {
+    lines.push(`- escalation refused: ${read.escalation}`);
+  }
+  return `\n${lead}last refusals:\n` + lines.join('\n');
 }
 
 /** The attention summary's causes part, placed before the occurrence suffix. */
@@ -351,7 +365,14 @@ function causesSummaryPart(request: LaneRunParkRequest): string {
   if (read === null) {
     return '';
   }
-  return read.state === 'listed' ? '; causes: ' + read.causes.map(parkCauseText).join('; ') : '; ' + parkCausesStateText(read.state);
+  if (read.state !== 'listed') {
+    return '; ' + parkCausesStateText(read.state);
+  }
+  const parts = read.causes.map(parkCauseText);
+  if (read.escalation !== null) {
+    parts.push(`escalation refused: ${read.escalation}`);
+  }
+  return '; causes: ' + parts.join('; ');
 }
 
 /** The wait ordinals this instance assigned to one run, per full head sha in first-seen order. */

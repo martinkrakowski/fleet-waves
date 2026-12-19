@@ -84,12 +84,15 @@ describe('parkCausesOf', () => {
       parked(),
     ];
     const read = parkCausesOf(entries, RUN, 2, isProxy);
+    // The provider code is the detail of the refused start, not a cause of its own.
     expect(read.causes.map((cause) => `${cause.step}/${cause.reasonCode}/${cause.detail}/${cause.resumeHelps}`)).toEqual([
-      'dispatch/provider-refused/provider-billing/false',
-      'dispatch/runner-refused/next-seat-provider-error-none/false',
+      'dispatch/runner-refused/provider-billing/false',
       'accept/acceptance-rejected/slow-gate/false',
     ]);
-    expect(parkCauseLine(read.causes[0]!)).toBe('- cause: dispatch/provider-refused (provider-billing), resume does not help');
+    expect(parkCauseLine(read.causes[0]!)).toBe('- cause: dispatch/runner-refused (provider-billing), resume does not help');
+    // A provider record that follows no refused start names nothing.
+    const orphan = [...result(stepKey(2, 'collect'), 'completed', 'collected'), ...result(labelKey(), 'completed', 'provider-refused', 'provider-billing')];
+    expect(parkCausesOf(orphan, RUN, 2, isProxy).causes).toEqual([]);
   });
 
   it('keeps the three newest causes and maps an unknown code to other', () => {
@@ -140,14 +143,37 @@ describe('parkCausesOf', () => {
     ]);
   });
 
-  it('ignores a provider refusal of an earlier park', () => {
-    const entries = [
-      ...result(labelKey(), 'completed', 'provider-refused', 'provider-billing'),
-      parked(),
-      parked(),
-    ];
-    expect(parkCausesOf(entries, RUN, 2, isProxy).causes).toEqual([]);
-    expect(parkCausesOf([...entries.slice(0, 3)], RUN, 2, isProxy).causes).toHaveLength(1);
+  // Each kind of cause goes through the same window (round-1 to round) and the same cure filter.
+  const kinds: readonly { readonly name: string; readonly failure: (round: number, ordinal: number) => LaneRunJournalEntryRecord[]; readonly success: (round: number, ordinal: number) => LaneRunJournalEntryRecord[]; readonly step: string }[] = [
+    {
+      name: 'a refused collect',
+      step: 'collect',
+      failure: (round, ordinal) => result(stepKey(round, 'collect', ordinal), 'refused', 'collect-refused'),
+      success: (round, ordinal) => result(stepKey(round, 'collect', ordinal), 'completed', 'collected'),
+    },
+    {
+      name: 'a refused start with a provider code',
+      step: 'dispatch',
+      failure: (round, ordinal) => [
+        ...result(stepKey(round, 'dispatch', ordinal), 'refused', 'runner-refused', 'next-seat-provider-error-none'),
+        ...result(labelKey(), 'completed', 'provider-refused', 'provider-billing'),
+      ],
+      success: (round, ordinal) => result(stepKey(round, 'dispatch', ordinal), 'completed', 'dispatch-started'),
+    },
+  ];
+
+  it.each(kinds)('leaves out $name from before the two-round window, with no cure involved', ({ failure, step }) => {
+    expect(parkCausesOf(failure(0, 1), RUN, 2, isProxy).causes).toEqual([]);
+    expect(parkCausesOf(failure(1, 1), RUN, 2, isProxy).causes.map((cause) => cause.step)).toEqual([step]);
+    expect(parkCausesOf(failure(2, 1), RUN, 2, isProxy).causes.map((cause) => cause.step)).toEqual([step]);
+  });
+
+  it.each(kinds)('leaves out $name inside the window when a later success of the same step cured it', ({ failure, success, step }) => {
+    const cured = [...failure(1, 1), ...success(2, 2)];
+    expect(parkCausesOf(cured, RUN, 2, isProxy).causes).toEqual([]);
+    // A success that came before the failure cures nothing.
+    const notCured = [...success(1, 1), ...failure(2, 2)];
+    expect(parkCausesOf(notCured, RUN, 2, isProxy).causes.map((cause) => cause.step)).toEqual([step]);
   });
 
   it('drops an escalation detail that is not in the allow-list', () => {

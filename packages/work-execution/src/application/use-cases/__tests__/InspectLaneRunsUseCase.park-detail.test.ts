@@ -363,8 +363,7 @@ describe('InspectLaneRunsUseCase parkCauses', () => {
       labelPair(2, 'provider-refused', 'provider-billing'),
     ])).inspect();
     expect(view.parkCauses?.causes.map((cause) => `${cause.step}/${cause.reasonCode}/${cause.detail}`)).toEqual([
-      'dispatch/provider-refused/provider-billing',
-      'dispatch/runner-refused/next-seat-provider-error-none',
+      'dispatch/runner-refused/provider-billing',
       'accept/acceptance-rejected/slow-gate',
     ]);
   });
@@ -401,6 +400,35 @@ describe('InspectLaneRunsUseCase parkCauses', () => {
     expect(unwired.parkCauses).toEqual({ state: 'unwired', readable: true, causes: [], escalation: null });
   });
 
+  it('names a recorded escalation refusal on a re-raised notice and says none only when both are empty', async () => {
+    const record = parkedRecord('blocker-after-round-2');
+    const run = await harness(record, [labelPair(0, 'escalation-refused', 'prior-not-collected-or-cancelled')]);
+    const attention: Record<string, unknown>[] = [];
+    const questions: Record<string, unknown>[] = [];
+    const adapter = new LaneRunParkNoticeAdapter({
+      recordAttentionItem: async (body) => {
+        attention.push(body as Record<string, unknown>);
+        return { outcome: 'raised' };
+      },
+      askOwnerQuestion: async (body) => {
+        questions.push(body as Record<string, unknown>);
+        return { outcome: 'asked', question: { questionId: 'q-1' } };
+      },
+    });
+    const ctx = {
+      deps: { parkNotice: adapter, workOrderRepo: { findWorkOrderById: async () => ({ projectId: 'proj-1' }) }, runJournal: run.journal, parkCauses: reader },
+    } as unknown as Parameters<typeof raiseParkNotice>[0];
+    await raiseParkNotice(ctx, record, 'blocker-after-round-2', null, { runId: RUN_ID, nowIso: NOW } as never);
+    expect(String(questions[0]!['body'])).toContain('- escalation refused: prior-not-collected-or-cancelled');
+    expect(String(questions[0]!['body'])).not.toContain('none recorded');
+    expect(String(attention[0]!['summary'])).toContain('escalation refused: prior-not-collected-or-cancelled');
+    expect((await run.inspect()).parkCauses?.escalation).toBe('prior-not-collected-or-cancelled');
+    // Nothing recorded at all still says none.
+    const empty = await harness(record, []);
+    await raiseParkNotice({ deps: { ...(ctx.deps as unknown as Record<string, unknown>), runJournal: empty.journal } } as unknown as typeof ctx, record, 'blocker-after-round-2', null, { runId: RUN_ID, nowIso: NOW } as never);
+    expect(String(questions[questions.length - 1]!['body'])).toContain('causes: none recorded');
+  });
+
   it('shows the park-time causes in the owner question and every cause in the inspect view', async () => {
     const pairs: Pair[] = [
       resultPair(0, roundKey(2, 'accept'), 'completed', 'acceptance-rejected', 'slow-gate'),
@@ -433,9 +461,9 @@ describe('InspectLaneRunsUseCase parkCauses', () => {
     expect(questions).toHaveLength(1);
     const body = String(questions[0]!['body']);
     expect(body).toContain('no review findings; last refusals:');
-    expect(body).toContain('- cause: dispatch/provider-refused (provider-billing), resume does not help');
+    expect(body).toContain('- cause: dispatch/runner-refused (provider-billing), resume does not help');
     expect(body).toContain('- cause: accept/acceptance-rejected (slow-gate), resume does not help');
-    expect(String(attention[0]!['summary'])).toMatch(/causes: dispatch\/provider-refused \(provider-billing\), resume does not help; .*accept\/acceptance-rejected \(slow-gate\).* \(park 1\)\.$/);
+    expect(String(attention[0]!['summary'])).toMatch(/causes: dispatch\/runner-refused \(provider-billing\), resume does not help; .*accept\/acceptance-rejected \(slow-gate\).* \(park 1\)\.$/);
     // The four ways of having no cause to list read differently, each as a fixed line and never a cause.
     const withReader = async (parkCauses: ParkCausesReader | undefined, journal: unknown = run.journal) => {
       questions.length = 0;
@@ -463,6 +491,6 @@ describe('InspectLaneRunsUseCase parkCauses', () => {
     expect(new Set([none.body, unreadable.body, unwired.body]).size).toBe(3);
     // The inspect view names the same causes.
     const view = await run.inspect();
-    expect(view.parkCauses?.causes).toHaveLength(3);
+    expect(view.parkCauses?.causes).toHaveLength(2);
   });
 });

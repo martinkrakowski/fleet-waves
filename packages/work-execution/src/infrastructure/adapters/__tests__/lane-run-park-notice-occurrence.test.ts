@@ -136,6 +136,17 @@ describe('LaneRunParkNoticeAdapter park causes', () => {
     }
   });
 
+  it('names only an allow-listed escalation code and drops any other text', async () => {
+    const { adapter, questions } = adapterOf();
+    await adapter.askParkQuestion({ ...BLOCKER, causes: [], causesState: 'listed', escalation: 'prior-not-collected-or-cancelled' });
+    expect(String(questions[0]!['body'])).toContain('- escalation refused: prior-not-collected-or-cancelled');
+    const other = adapterOf();
+    await other.adapter.askParkQuestion({ ...BLOCKER, causes: [], causesState: 'listed', escalation: 'free text /home/x' });
+    const body = String(other.questions[0]!['body']);
+    expect(body).not.toContain('free text');
+    expect(body).toContain('causes: could not be read');
+  });
+
   it('adds no causes to a park reason that does not carry them', async () => {
     const { adapter, attention } = adapterOf();
     await adapter.recordParkAttention({ ...REQUEST, causes: [CAUSE], causesState: 'listed' });

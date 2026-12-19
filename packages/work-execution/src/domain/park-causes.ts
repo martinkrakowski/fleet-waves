@@ -47,7 +47,7 @@ export const PARK_CAUSE_REASON_CODES: readonly string[] = [
   'dispatch-refused', 'runner-refused', 'dispatch-inputs-unreadable', 'prepare-refused',
   'review-failed', 'review-refused', 'review-no-receipt', 'review-unknown',
   'gate-failed', 'gate-unknown', 'acceptance-rejected', 'acceptance-unknown',
-  'diff-too-large', 'ci-failed', 'provider-refused',
+  'diff-too-large', 'ci-failed',
 ];
 
 /** `completed` results that still name a failure; every other `completed` result is a success and is never a cause. */
@@ -213,19 +213,7 @@ function stepOf(key: string | null, runId: string, minRound: number, round: numb
   return parsed.step;
 }
 
-/** The index of the park before the latest one (-1 when there is none): provider refusals older than it belong to an earlier park. */
-function previousParkIndexOf(entries: readonly Entry[], runId: string): number {
-  let latest = -1;
-  let previous = -1;
-  for (const [index, entry] of entries.entries()) {
-    if (entry.runId === runId && entry.kind === 'conduct' && entry.state === 'parked') {
-      previous = latest;
-      latest = index;
-    }
-  }
-  return previous;
-}
-
+/** A provider refusal record: the closed provider code a refused runner start journalled on its own park-label key. */
 function isProviderRefusal(entry: Entry, runId: string): boolean {
   if (entry.kind !== 'result' || entry.runId !== runId || entry.reasonCode !== 'provider-refused' || entry.detail === null) {
     return false;
@@ -257,6 +245,17 @@ function latestSuccessByStepHead(entries: readonly Entry[], runId: string): Map<
   return latest;
 }
 
+/** The provider code journalled by the next result of the run, when that result is a provider refusal record. */
+function providerDetailAfter(entries: readonly Entry[], index: number, runId: string): string | null {
+  for (let next = index + 1; next < entries.length; next += 1) {
+    const candidate = entries[next]!;
+    if (candidate.kind === 'result' && candidate.runId === runId) {
+      return isProviderRefusal(candidate, runId) ? candidate.detail : null;
+    }
+  }
+  return null;
+}
+
 function causesOf(entries: readonly Entry[], runId: string, round: number): ParkCause[] {
   const lastResultOfKey = new Map<string, number>();
   for (const [index, entry] of entries.entries()) {
@@ -264,7 +263,6 @@ function causesOf(entries: readonly Entry[], runId: string, round: number): Park
       lastResultOfKey.set(entry.key, index);
     }
   }
-  const providerFrom = previousParkIndexOf(entries, runId);
   const cured = latestSuccessByStepHead(entries, runId);
   const minRound = Math.max(0, round - 1);
   const newest: ParkCause[] = [];
@@ -273,16 +271,16 @@ function causesOf(entries: readonly Entry[], runId: string, round: number): Park
       continue;
     }
     let cause: ParkCause | null = null;
-    if (index > providerFrom && isProviderRefusal(entry, runId)) {
-      cause = causeOf('dispatch', entry.reasonCode, entry.detail);
-    } else if (isFailureResult(entry) && entry.key !== null && entry.reasonCode !== 'escalation-refused') {
+    // One path for every cause: collect, window, cure filter, order, cap. A provider refusal is not a cause of its
+    // own; its closed code is the detail of the refused dispatch result it was journalled right after.
+    if (isFailureResult(entry) && entry.key !== null && entry.reasonCode !== 'escalation-refused') {
       const step = stepOf(entry.key, runId, minRound, round);
       // An ambiguous result is open only until a later result closes its key.
       const closed = entry.outcome === 'ambiguous' && lastResultOfKey.get(entry.key) !== index;
       const identity = stepHeadOf(entry.key);
       const curedLater = identity !== null && (cured.get(identity) ?? -1) > index;
       if (step !== null && !closed && !curedLater) {
-        cause = causeOf(step, entry.reasonCode, entry.detail);
+        cause = causeOf(step, entry.reasonCode, providerDetailAfter(entries, index, runId) ?? entry.detail);
       }
     }
     if (cause !== null) {

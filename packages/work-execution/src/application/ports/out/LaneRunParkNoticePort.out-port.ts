@@ -26,6 +26,8 @@ export interface LaneRunParkRequest {
   readonly causes?: readonly ParkCause[];
   /** How the causes read; a value outside the closed set is shown as unreadable, never as none. Absent with no causes: today's text. */
   readonly causesState?: ParkCausesState;
+  /** The closed code of a refused seat escalation journalled for this park (present on a re-raise); the adapter re-checks it. */
+  readonly escalation?: string;
 }
 
 /**
