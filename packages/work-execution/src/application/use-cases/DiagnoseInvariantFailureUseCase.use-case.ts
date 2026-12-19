@@ -438,8 +438,16 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
   ): Promise<DiagnoseInvariantFailureResult> {
     const closing = reserveDeadline(pass.validated.deadlineIso);
     let closingSaved = !pass.dirty && !pass.finalSaveRequired;
+    let closingStop: DiagnoseInvariantFailureResult | null = null;
     if (!closingSaved && !pass.counters.advisoryStoreUnavailable) {
-      closingSaved = (await this.saveAdvisoryRecords(pass, closing)).kind === 'ok';
+      const saved = await this.saveAdvisoryRecords(pass, closing);
+      closingSaved = saved.kind === 'ok';
+      if (saved.kind === 'stop') {
+        // The reserve ran out or the clock was unreadable: a dirty record was not saved, which is
+        // the same unavailable store as a refused save, with its own reason in the answer.
+        pass.counters.advisoryStoreUnavailable = true;
+        closingStop = saved.result;
+      }
     }
     for (const notice of pass.pendingNotifications) {
       // Each notice goes when ITS record was saved at the state it belongs to: already saved when it
@@ -458,6 +466,11 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       }
     }
     pass.pendingNotifications.length = 0;
+    if (closingStop !== null && (outcome === null || outcome.outcome === 'completed')) {
+      return closingStop.outcome === 'refused'
+        ? closingStop
+        : { outcome: 'budget-exhausted', exitCode: 1, ...pass.counters.snapshot() };
+    }
     if (outcome === null || outcome.outcome === 'completed') {
       return this.finish(pass.counters);
     }

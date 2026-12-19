@@ -1137,6 +1137,81 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
       expect(states).toContain(kind === 'recovered' ? 'INV1:recovered' : 'INV1:');
     });
 
+    describe('the closing save of a dirty record, by outcome', () => {
+      type Mode = 'saved' | 'conflict' | 'refused' | 'stop by deadline' | 'stop by clock' | 'throw';
+      const MODES: Mode[] = ['saved', 'conflict', 'refused', 'stop by deadline', 'stop by clock', 'throw'];
+      const FAR = new Date(Date.parse(DEADLINE) + 6_000).toISOString();
+
+      /** Opens INV1, then runs one ok pass over `ids`; the closing save behaves as `mode` says. */
+      async function closing(mode: Mode, ids: ('INV1' | 'INV2')[], closingReadIndex: number) {
+        const inner = new AdvisoryStoreAdapter();
+        let reads = 0;
+        let armed = false;
+        let saveCalls = 0;
+        let readsAtSave = 0;
+        const store: AdvisoryStorePort = {
+          load: () => inner.load(),
+          save: async (records, revision) => {
+            if (!armed) return inner.save(records, revision);
+            saveCalls += 1;
+            readsAtSave = reads;
+            if (mode === 'conflict') return { outcome: 'conflict' };
+            if (mode === 'refused') return { outcome: 'refused', reasonCode: 'read-only' };
+            if (mode === 'throw') throw new Error('boom');
+            return inner.save(records, revision);
+          },
+        };
+        const h = advisoryHarness({
+          store,
+          notifier: 'ok',
+          clock: () => {
+            reads += 1;
+            if (armed && closingReadIndex > 0 && reads >= closingReadIndex) {
+              return mode === 'stop by clock' ? 'not a clock' : FAR;
+            }
+            return NOW;
+          },
+        });
+        await h.useCase.diagnoseInvariantFailures(openRequest());
+        armed = true;
+        reads = 0;
+        const out = await h.useCase.diagnoseInvariantFailures(
+          advisoryRequest(ids.map((id) => result(id, 'ok', ['stalled=0']))),
+        );
+        return { out, saveCalls, readsAtSave, inner };
+      }
+
+      it.each(MODES)('with a dirty record and the closing save: %s', async (mode) => {
+        // A dry run (the closing save always works) finds the clock read that opens the closing save.
+        const dry = await closing('saved', ['INV1'], 0);
+        expect(dry.saveCalls).toBe(1);
+        const real = await closing(mode, ['INV1'], mode.startsWith('stop') ? dry.readsAtSave : 0);
+        if (mode === 'saved') {
+          expect(real.out).toMatchObject({ outcome: 'completed', exitCode: 0 });
+          expect(await statesOf(real.inner)).toContain('INV1:open');
+          return;
+        }
+        if (mode === 'stop by clock') {
+          expect(real.out).toEqual({ outcome: 'refused', exitCode: 1, reasonCode: 'invalid-clock' });
+          return;
+        }
+        if (mode === 'stop by deadline') {
+          expect(real.out).toMatchObject({ outcome: 'budget-exhausted', exitCode: 1, advisoryStoreUnavailable: true });
+          return;
+        }
+        expect(real.out).toMatchObject({ outcome: 'completed', exitCode: 1, advisoryStoreUnavailable: true });
+      });
+
+      it('tries no save when nothing is dirty and answers as before', async () => {
+        const dry = await closing('saved', ['INV2'], 0);
+        expect(dry.saveCalls).toBe(0);
+        expect(dry.out).toMatchObject({ outcome: 'completed', exitCode: 0 });
+        const thrower = await closing('throw', ['INV2'], 0);
+        expect(thrower.saveCalls).toBe(0);
+        expect(thrower.out).toMatchObject({ outcome: 'completed', exitCode: 0 });
+      });
+    });
+
     async function advisoryHarnessReplay(h: AdvisoryHarness, kind: Kind): Promise<number> {
       const sentBefore = h.notified.length;
       await h.useCase.diagnoseInvariantFailures(kind === 'recovered' ? okRequest() : openRequest());
