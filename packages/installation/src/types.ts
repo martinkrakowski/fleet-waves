@@ -474,6 +474,8 @@ export interface ConductorOrchestratorTickPolicy {
   readonly timeoutMinutes?: number;
   readonly keepDays?: number;
   readonly scratch?: ConductorOrchestratorTickScratch;
+  /** Absolute normalised directory holding operator-owned tick facts; absent means none. */
+  readonly operatorDir?: string;
 }
 
 /**
@@ -611,6 +613,8 @@ export interface ResolvedConductorOrchestratorTickPolicy {
   readonly timeoutMinutes: number;
   readonly keepDays: number;
   readonly scratch: Readonly<Partial<Record<ConductorOrchestratorTickTool, ConductorOrchestratorTickScratchEntry>>>;
+  /** Null when no operator-owned tick directory is configured. */
+  readonly operatorDir: string | null;
 }
 
 /** The effective conductor policy: every field present (`resolveConductorPolicy`). */
