@@ -543,6 +543,37 @@ function isAbortLine(line: string): boolean {
 /** A launcher output line longer than this is not scanned: the output is truncated. */
 const MAX_LAUNCHER_LINE_LENGTH = 4096;
 
+export const STEP1_DIAGNOSTIC_CODES = [
+  'step1-provider-error',
+  'step1-empty-stream',
+  'step1-nonzero-exit',
+  'step1-auth-or-session-error',
+] as const;
+
+export type Step1DiagnosticCode = (typeof STEP1_DIAGNOSTIC_CODES)[number];
+
+export type OpencodeStep1Diagnostic =
+  | { readonly ok: true; readonly code: Step1DiagnosticCode }
+  | { readonly ok: false; readonly code: 'not-step1-death' | 'unreadable' };
+
+const STEP1_INPUT_LIMITS = {
+  maxDepth: 4,
+  maxKeys: 8,
+  maxArrayLength: 0,
+  maxNodes: 16,
+  maxStringLength: MAX_STATUS_LINES * (MAX_LAUNCHER_LINE_LENGTH + 1),
+};
+
+const STEP1_EVENT_LIMITS = {
+  maxDepth: 6,
+  maxKeys: 32,
+  maxArrayLength: 8,
+  maxNodes: 128,
+  maxStringLength: 4096,
+};
+
+const STEP1_POLLUTING_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
+
 /**
  * Visits each line of one launcher output stream by index, without splitting
  * the whole stream. Returns false when the stream holds more than
@@ -565,6 +596,147 @@ function forEachLauncherLine(text: string, visit: (line: string) => void): boole
     position += newline + 1;
   }
   return true;
+}
+
+function hasStep1PollutingKey(record: Record<string, unknown>): boolean {
+  return STEP1_POLLUTING_KEYS.some((key) => Object.hasOwn(record, key));
+}
+
+function inspectStep1Container(
+  container: Record<string, unknown>,
+  signals: {
+    stepStarted: boolean;
+    completion: boolean;
+    auth: boolean;
+    provider: boolean;
+  },
+): void {
+  if (!Object.hasOwn(container, 'type')) return;
+  const type = container['type'];
+  if (type === 'step-start' || type === 'step_start') {
+    signals.stepStarted = true;
+  }
+  if (type === 'tool_result' || type === 'tool-result') {
+    signals.completion = true;
+  }
+  if (
+    type === 'tool'
+    && Object.hasOwn(container, 'exit')
+    && Number.isSafeInteger(container['exit'])
+  ) {
+    signals.completion = true;
+  }
+  if (type !== 'error') return;
+
+  const subtype = Object.hasOwn(container, 'subtype') ? container['subtype'] : undefined;
+  if (subtype === 'auth' || subtype === 'session') {
+    signals.auth = true;
+  } else {
+    signals.provider = true;
+  }
+}
+
+function inspectStep1Event(
+  value: unknown,
+  isProxy: IsProxy,
+  signals: {
+    stepStarted: boolean;
+    completion: boolean;
+    auth: boolean;
+    provider: boolean;
+  },
+): boolean {
+  const snapshot = snapshotPlainData(value, isProxy, STEP1_EVENT_LIMITS);
+  if (!snapshot.ok) return false;
+  const event = snapshot.value;
+  if (!isPlainRecord(event) || hasStep1PollutingKey(event)) return false;
+
+  let part: Record<string, unknown> | null = null;
+  if (Object.hasOwn(event, 'part')) {
+    const rawPart = event['part'];
+    if (!isPlainRecord(rawPart) || hasStep1PollutingKey(rawPart)) return false;
+    part = rawPart;
+  }
+
+  inspectStep1Container(event, signals);
+  if (part !== null) inspectStep1Container(part, signals);
+  return true;
+}
+
+/**
+ * Classify an opencode start that never produced a started session. Only
+ * structured event fields are read; provider prose and other stream text are
+ * never interpreted as a diagnostic.
+ */
+export function classifyOpencodeStep1Failure(
+  input: unknown,
+  isProxy: IsProxy,
+): OpencodeStep1Diagnostic {
+  try {
+    const snapshot = snapshotPlainData(input, isProxy, STEP1_INPUT_LIMITS);
+    if (!snapshot.ok) return { ok: false, code: 'unreadable' };
+    const data = snapshot.value;
+    if (!isPlainRecord(data) || hasStep1PollutingKey(data)) {
+      return { ok: false, code: 'unreadable' };
+    }
+
+    const exitCode = data['exitCode'];
+    const stdout = data['stdout'];
+    const stderr = data['stderr'];
+    if (
+      typeof exitCode !== 'number'
+      || !Number.isSafeInteger(exitCode)
+      || typeof stdout !== 'string'
+      || typeof stderr !== 'string'
+    ) {
+      return { ok: false, code: 'unreadable' };
+    }
+
+    const signals = {
+      stepStarted: false,
+      completion: false,
+      auth: false,
+      provider: false,
+    };
+    let unreadable = false;
+
+    for (const [streamIndex, stream] of [stdout, stderr].entries()) {
+      const complete = forEachLauncherLine(stream, (line) => {
+        if (unreadable) return;
+        if (!line.startsWith('{')) {
+          // stdout is the structured event stream. stderr may carry ordinary
+          // launcher prose, but stdout prose makes that stream unreadable.
+          if (streamIndex === 0) unreadable = true;
+          return;
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          unreadable = true;
+          return;
+        }
+        if (!inspectStep1Event(parsed, isProxy, signals)) unreadable = true;
+      });
+      if (!complete) return { ok: false, code: 'unreadable' };
+    }
+    if (unreadable) return { ok: false, code: 'unreadable' };
+
+    if (exitCode === 129 || exitCode === 130 || exitCode === 143) {
+      return { ok: false, code: 'not-step1-death' };
+    }
+    if (signals.completion) return { ok: false, code: 'not-step1-death' };
+    if (signals.auth) return { ok: true, code: 'step1-auth-or-session-error' };
+    if (signals.provider) return { ok: true, code: 'step1-provider-error' };
+    if (signals.stepStarted) return { ok: true, code: 'step1-empty-stream' };
+    if (stdout === '' && stderr === '' && exitCode !== 0) {
+      return { ok: true, code: 'step1-empty-stream' };
+    }
+    if (exitCode !== 0) return { ok: true, code: 'step1-nonzero-exit' };
+    return { ok: false, code: 'not-step1-death' };
+  } catch {
+    return { ok: false, code: 'unreadable' };
+  }
 }
 
 /**
@@ -851,10 +1023,26 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
       result.exitCode === 0
         ? result.stderr || result.stdout || 'Runner exited 0 without returning a sessionId'
         : result.stderr || result.stdout || `Runner start outcome ambiguous (exit ${result.exitCode})`;
+    const diagnostic = classifyOpencodeStep1Failure(
+      {
+        exitCode: result.exitCode,
+        stdout: result.stdout,
+        stderr: result.stderr,
+      },
+      types.isProxy,
+    );
+    const signalExit =
+      result.exitCode === 129 || result.exitCode === 130 || result.exitCode === 143;
+    const pinnedStartDetail =
+      startDetail === 'Runner exited 0 without returning a sessionId'
+      || startDetail === 'boom'
+      || startDetail === 'terminated';
+    const diagnosticDetail =
+      diagnostic.ok && !signalExit && !pinnedStartDetail ? diagnostic.code : startDetail;
     return this.startUnknownAfterLookup(
       request.worktreePath,
       env,
-      startDetail,
+      diagnosticDetail,
       agent,
       model,
       variant,
