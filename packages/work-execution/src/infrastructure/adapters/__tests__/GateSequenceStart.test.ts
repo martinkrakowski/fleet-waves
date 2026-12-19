@@ -549,6 +549,32 @@ describe('GateSequence start', () => {
     expect(await jobs.startSequence(request(commands))).toEqual({ ok: false, reason: 'sequence-not-running' });
   }, 30_000);
 
+  it('gives no grace to a start time in the future, and one second ahead is still inside the clock tolerance', async () => {
+    const commands = [command(0, 'true'), command(1, 'true')];
+    const dir = supervisorDir();
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'plan'), `2 ${head} ${RUN_ID} ${worktree}\n`);
+    const now = Math.floor(Date.now() / 1000);
+    writeFileSync(join(dir, 'meta'), `${String(now + 3600)} ${String(now + 4200)} ${RUN_ID}\n`);
+    expect(await jobs.startSequence(request(commands)), 'far ahead').toEqual({ ok: false, reason: 'sequence-not-running' });
+    writeFileSync(join(dir, 'meta'), `${String(now + 30)} ${String(now + 630)} ${RUN_ID}\n`);
+    expect(await jobs.startSequence(request(commands)), '30 s ahead').toEqual({ ok: false, reason: 'sequence-not-running' });
+    writeFileSync(join(dir, 'meta'), `${String(now + 1)} ${String(now + 601)} ${RUN_ID}\n`);
+    expect(await jobs.startSequence(request(commands)), '1 s ahead').toMatchObject({ ok: true });
+  }, 30_000);
+
+  it('reads a marker only as one line with one newline: extra newlines in the plan or the pid are not a match', async () => {
+    const commands = [command(0, 'true'), command(1, 'true')];
+    const dir = supervisorDir();
+    mkdirSync(dir, { recursive: true });
+    const fresh = Math.floor(Date.now() / 1000) - 2;
+    writeFileSync(join(dir, 'meta'), `${String(fresh)} ${String(fresh + 600)} ${RUN_ID}\n`);
+    writeFileSync(join(dir, 'plan'), `2 ${head} ${RUN_ID} ${worktree}\n`);
+    expect(await jobs.startSequence(request(commands))).toMatchObject({ ok: true });
+    writeFileSync(join(dir, 'meta'), `${String(fresh)} ${String(fresh + 600)} ${RUN_ID}\n\n`);
+    expect(await jobs.startSequence(request(commands)), 'meta').toEqual({ ok: false, reason: 'sequence-exists-other-run' });
+  }, 30_000);
+
   it('does not answer running when the key stream is held open past the grace of a fresh directory', async () => {
     const commands = [command(0, 'true'), command(1, 'true')];
     const dir = supervisorDir();

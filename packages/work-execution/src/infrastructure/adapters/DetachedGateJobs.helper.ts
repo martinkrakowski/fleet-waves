@@ -161,9 +161,9 @@ if ! job_ok "$id"; then
     else
       salive=0; spid=
       if has "$sup/pid"; then spid=$(marker "$sup/pid") || { echo "ERROR"; exit 0; }; fi
-      if [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null && [ -r "/proc/$spid/cmdline" ] && tr "\000" "\n" < "/proc/$spid/cmdline" | grep -qxF -- "$sup"; then salive=1; fi
       now=$(date +%s)
-      if [ -z "$spid" ] && [ "$now" -lt $((sstart + 10)) ]; then salive=1; fi
+      if start_ok "$sstart" "$now" && [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null && [ -r "/proc/$spid/cmdline" ] && tr "\000" "\n" < "/proc/$spid/cmdline" | grep -qxF -- "$sup"; then salive=1; fi
+      if [ -z "$spid" ] && in_grace "$sstart" "$now"; then salive=1; fi
       if [ "$salive" -eq 1 ]; then ans="QUEUED $sstart $sdead"; else ans="NOTRUN $sstart $sdead"; fi
     fi
     # The command may have started while the supervisor was read: read its own directory then.
@@ -298,8 +298,8 @@ for dir in "$root"/$prefix-*/; do
       [ "$sn" -le 20 ] || continue
       pid=; if has "$dir/pid"; then pid=$(marker "$dir/pid") || continue; fi
       if has "$dir/ended" || any "$dir/stop"; then sword=NOTRUN
-      elif alive; then sword=QUEUED
-      elif [ -z "$pid" ] && [ "$now" -lt $((sstart + 10)) ]; then sword=QUEUED
+      elif start_ok "$sstart" "$now" && alive; then sword=QUEUED
+      elif [ -z "$pid" ] && in_grace "$sstart" "$now"; then sword=QUEUED
       else sword=NOTRUN; fi
       sh=$(printf %s "$id" | cut -c1-24)
       si=0

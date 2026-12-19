@@ -387,6 +387,30 @@ describe('GateSequence read states', () => {
     expect(stale.ok && stale.statuses.get(ref(1))?.state).toBe('NOTRUN');
   });
 
+  it('gives no grace to a start time in the future in the per-job and the batched read', async () => {
+    for (const [ago, state, word] of [
+      [-3600, 'notrun', 'NOTRUN'],
+      [-30, 'notrun', 'NOTRUN'],
+      [-1, 'queued', 'QUEUED'],
+    ] as const) {
+      handWritten({ startedAgo: ago });
+      expect((await jobs.poll(readRequest(ref(1)))).state, String(ago)).toBe(state);
+      const batch = await jobs.readStatuses([HASH]);
+      expect(batch.ok && batch.statuses.get(ref(1))?.state, String(ago)).toBe(word);
+      rmSync(sdir(), { recursive: true });
+    }
+  });
+
+  it('reads a plan or a pid only as one line with one newline: extra newlines are unknown', async () => {
+    handWritten({ startedAgo: 2 });
+    expect((await jobs.poll(readRequest(ref(1)))).state).toBe('queued');
+    writeFileSync(join(sdir(), 'plan'), `2 ${PLAN_TAIL}\n\n\n`);
+    expect((await jobs.poll(readRequest(ref(1)))).state, 'plan').toBe('unreachable');
+    writeFileSync(join(sdir(), 'plan'), `2 ${PLAN_TAIL}\n`);
+    writeFileSync(join(sdir(), 'pid'), '999999\n\n');
+    expect((await jobs.poll(readRequest(ref(1)))).state, 'pid').toBe('unreachable');
+  });
+
   it('reports queued and notrun in the batched status read without writing or signalling', async () => {
     await startReal([command(0, 'sleep 62.05'), command(1, 'true'), command(2, 'true')]);
     const snapshot = (): string =>
