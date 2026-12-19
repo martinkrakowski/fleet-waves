@@ -39,8 +39,17 @@ marker() {
   [ -f "$1" ] && [ ! -L "$1" ] || return 1
   _ms=$(wc -c < "$1" 2>/dev/null) || return 1
   [ "$_ms" -le 4096 ] 2>/dev/null || return 1
-  cat "$1" 2>/dev/null
+  _mc=$(cat "$1" 2>/dev/null) || return 1
+  # Exactly one line with exactly one newline at its end: the substitution above strips trailing newlines, so the
+  # byte count of the file is compared with the content and one newline.
+  [ "$(printf '%s\n' "$_mc" | wc -c)" = "$_ms" ] && [ "$(printf %s "$_mc" | wc -l)" -eq 0 ] || return 1
+  printf '%s\n' "$_mc"
 }
+# start_ok START NOW: a stored start time is a number that is not in the future (2 s of clock difference allowed). A
+# start in the future never counts as running and never as a grace.
+start_ok() { case $1$2 in ''|*[!0-9]*) return 1;; esac; [ "$1" -le $(($2 + 2)) ]; }
+# in_grace START NOW: the 10 s after a start that is not in the future.
+in_grace() { start_ok "$1" "$2" && [ "$2" -lt $(($1 + 10)) ]; }
 odd() { [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; }
 has() { [ -f "$1" ] && [ ! -L "$1" ]; }
 # marker_is FILE TEXT: the file is a real file whose bytes are exactly TEXT and one newline (no substitution, so no
@@ -82,6 +91,7 @@ export const CLEANED_NAMES: readonly string[] = [
   '_i',
   '_k',
   '_key',
+  '_mc',
   '_ms',
   '_mw',
   '_mz',
@@ -331,11 +341,13 @@ if has "$sdir/pid"; then sp=$(marker "$sdir/pid") || sp=; fi
 if [ -n "$sp" ]; then
   case $sp in *[!0-9]*) sp=;; esac
 fi
+now=$(date +%s)
+start_ok "$mstart" "$now" || { echo "NOTRUNNING $mstart $mdead"; exit 0; }
 if [ -n "$sp" ] && kill -0 "$sp" 2>/dev/null && [ -r "/proc/$sp/cmdline" ] && tr "\000" "\n" < "/proc/$sp/cmdline" | grep -qxF -- "$sdir"; then
   echo "RUNNING $mstart $mdead"; exit 0
 fi
 now=$(date +%s)
-if [ -z "$sp" ] && ! has "$sdir/pid" && [ "$now" -lt $((mstart + 10)) ]; then echo "RUNNING $mstart $mdead"; exit 0; fi
+if [ -z "$sp" ] && ! has "$sdir/pid" && in_grace "$mstart" "$now"; then echo "RUNNING $mstart $mdead"; exit 0; fi
 echo "NOTRUNNING $mstart $mdead"`;
 
 const JOB_REF = /^[0-9a-f]{24}-c(0|[1-9][0-9]{0,2})$/;
