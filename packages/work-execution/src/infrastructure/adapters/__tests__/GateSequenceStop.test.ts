@@ -370,6 +370,31 @@ describe('GateSequence stop', () => {
     expect(existsSync(join(target, 'stop'))).toBe(false);
   }, 30_000);
 
+  it('refuses a malformed stop request without reading it through a getter', async () => {
+    let calls = 0;
+    const bad: unknown[] = [
+      {},
+      null,
+      { keyHash: 7 },
+      { keyHash: '../../x' },
+      { keyHash: HASH_A, extra: 1 },
+      {
+        get keyHash(): string {
+          calls += 1;
+          return HASH_A;
+        },
+      },
+    ];
+    for (const [position, input] of bad.entries()) {
+      expect(await jobs.stopByKeyHash(input as { keyHash: string }), `case ${String(position)}`).toEqual({
+        ok: false,
+        reason: 'sequence-invalid',
+        killed: 0,
+      });
+    }
+    expect(calls).toBe(0);
+  });
+
   it('stops plain per-command jobs of the key hash by the same call', async () => {
     const plain = marker();
     usedHashes.add(HASH_A);

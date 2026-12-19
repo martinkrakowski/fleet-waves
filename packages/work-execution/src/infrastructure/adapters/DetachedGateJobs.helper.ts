@@ -1000,11 +1000,13 @@ export class DetachedGateJobs {
    * and read-free of keys and output; answers a closed result. Never throws.
    */
   async stopByKeyHash(request: { readonly keyHash: string }): Promise<SequenceStopResult> {
-    if (typeof request.keyHash !== 'string' || !/^[0-9a-f]{24}$/.test(request.keyHash)) {
-      return { ok: false, reason: 'sequence-invalid', killed: 0 };
-    }
     try {
-      const status = await this.executor.run(sequenceStopArgs(this.options.root ?? '', request.keyHash), {
+      // The request is read once, into a frozen copy.
+      const keyHash = snapshotKeyHashRequest(request, this.options.isProxy ?? types.isProxy);
+      if (keyHash === null) {
+        return { ok: false, reason: 'sequence-invalid', killed: 0 };
+      }
+      const status = await this.executor.run(sequenceStopArgs(this.options.root ?? '', keyHash), {
         timeoutMs: 30_000,
         maxBufferBytes: 4096,
       });
