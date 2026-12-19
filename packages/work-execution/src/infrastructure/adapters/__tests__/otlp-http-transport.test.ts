@@ -124,7 +124,8 @@ async function startReceiver(script: ScriptedResponse[]): Promise<string> {
         res.end(body);
       };
       if (scripted.delayMs !== undefined) {
-        setTimeout(finish, scripted.delayMs);
+        // Unref'd: a long scripted delay must never keep the test process alive after the client gave up.
+        setTimeout(finish, scripted.delayMs).unref();
         return;
       }
       finish();
@@ -1037,17 +1038,23 @@ describe('review round 2: an oversized 2xx never exports', () => {
 });
 
 describe('review round 2: the deadline bounds the in-flight request', () => {
+  // The receiver would answer after RECEIVER_DELAY_MS; the deadline falls DEADLINE_MS after the start. The
+  // proof is that the call ends as a timeout, before that answer: the margin between the two is wide (9 s), so
+  // a slow host cannot reorder them, and no assertion bounds the wall time of the call itself.
+  const DEADLINE_MS = 1_000;
+  const RECEIVER_DELAY_MS = 10_000;
+
   it('aborts a pending post when the deadline expires before the receiver answers', async () => {
-    const base = await startReceiver([{ status: 200, marker: MARKERS.slow, delayMs: 300 }]);
+    const base = await startReceiver([{ status: 200, marker: MARKERS.slow, delayMs: RECEIVER_DELAY_MS }]);
     const started = Date.now();
     const post = createFetchOtlpPost({
       url: endpointUrl(base),
       tokenReader: staticTokenReader,
       timeoutMs: 5000,
-      deadlineMs: () => started + 100,
+      deadlineMs: () => started + DEADLINE_MS,
     });
     const outcome = await post(new Uint8Array([1]));
-    expect(Date.now() - started).toBeLessThan(300);
+    expect(Date.now() - started).toBeLessThan(RECEIVER_DELAY_MS);
     expect(outcome).toEqual({ kind: 'timeout' });
   });
 
@@ -1065,7 +1072,7 @@ describe('review round 2: the deadline bounds the in-flight request', () => {
   });
 
   it('bounds an in-flight send by the send deadline: timeout with spans pending, before the answer', async () => {
-    const base = await startReceiver([{ status: 200, marker: MARKERS.slow, delayMs: 300 }]);
+    const base = await startReceiver([{ status: 200, marker: MARKERS.slow, delayMs: RECEIVER_DELAY_MS }]);
     // A real clock: the deadline is computed against wall time here.
     const tokenPath = writeTokenFile(`${TOKEN_FRAGMENTS.join('-')}\n`);
     const built = createOtlpHttpRunTelemetryAdapter({
@@ -1079,8 +1086,8 @@ describe('review round 2: the deadline bounds the in-flight request', () => {
     const adapter = (built as { ok: true; adapter: OtlpHttpRunTelemetryAdapter }).adapter;
     const span = makeSpan();
     const started = Date.now();
-    const result = await adapter.send([span], { atMs: started + 100 });
-    expect(Date.now() - started).toBeLessThan(300);
+    const result = await adapter.send([span], { atMs: started + DEADLINE_MS });
+    expect(Date.now() - started).toBeLessThan(RECEIVER_DELAY_MS);
     expect(result.errorKind).toBe('timeout');
     expect(spanDispositionText(result.dispositions[0].disposition)).toBe('pending');
     expect(serverRequests).toHaveLength(1);

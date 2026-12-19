@@ -307,17 +307,18 @@ describe('LaneRunJournalAdapter tail (CB4)', () => {
     await seed(2);
     await writer().append(entry(RUN_A));
     const order: string[] = [];
+    let racing: Promise<unknown> = Promise.resolve();
     const folded = await writer().withTailFolded(async () => {
       order.push('work-start');
-      const racing = writer().append(entry(RUN_A)).then(() => order.push('append-done'));
+      racing = writer().append(entry(RUN_A)).then(() => order.push('append-done'));
       await new Promise((resolve) => setTimeout(resolve, 200));
       // Mid-work the journal is the single-file layout: the racing append has not created a tail.
       order.push(`tail-exists=${await fs.stat(tail).then(() => true, () => false)}`);
-      void racing;
       return 'done';
     });
     expect(folded).toEqual({ ok: true, value: 'done' });
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    // The append lands once the lock is released; wait for it itself, not for a fixed time.
+    await racing;
     expect(order).toEqual(['work-start', 'tail-exists=false', 'append-done']);
     expect(JSON.parse(await fs.readFile(file, 'utf8'))).toHaveLength(3);
   });
