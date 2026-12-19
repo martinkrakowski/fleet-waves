@@ -319,7 +319,8 @@ const OPERATIONS_FIELDS: readonly string[] = [
   'dayState',
   'notes',
 ];
-const DAY_STATE_MAX_BYTES = 8 * 1024;
+/** The most bytes of the operator day state a snapshot carries. */
+export const ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES = 8 * 1024;
 const SUMMARY_MAX_CHARS = 600;
 const TITLE_MAX_CHARS = 512;
 const OPTIONAL_FACT_FIELDS: readonly string[] = [
@@ -1337,10 +1338,10 @@ function projectDayState(record: SnapshotRecord): OptionalFact<string | null> {
     return { value: null, dropped: 0 };
   }
   const value = record.dayState;
-  if (typeof value !== 'string' || utf8ByteLength(value) > DAY_STATE_MAX_BYTES) {
+  if (typeof value !== 'string' || utf8ByteLength(value) > ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES) {
     return { value: null, dropped: 1 };
   }
-  const redacted = redactOrchestratorText(value, DAY_STATE_MAX_BYTES);
+  const redacted = redactOrchestratorText(value, ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES);
   if (redacted.truncated) {
     return { value: null, dropped: 1 };
   }
