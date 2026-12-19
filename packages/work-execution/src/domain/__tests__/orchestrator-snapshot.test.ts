@@ -857,7 +857,7 @@ describe('orchestrator snapshot', () => {
   it('answers unknown for a run it was not given a detector for or did not validate', () => {
     expect(stuck(null)).toBe('unknown');
     expect(stuck({ state: 'running', minutesInState: 61, stageLimitMinutes: 60, minutesSinceActivity: 15 })).toBe('over');
-    expect(orchestratorRunStuck.length).toBe(2);
+    expect(orchestratorRunStuck).toHaveLength(2);
   });
 
   it('bounds the rendered text and cuts whole units, then pull requests, with a sign', () => {
@@ -1005,7 +1005,7 @@ describe('orchestrator snapshot', () => {
         findings: findings as never,
       }));
       expect(bytes(text)).toBeGreaterThan(ORCHESTRATOR_SNAPSHOT_TEXT_MAX_BYTES);
-      expect(text.split('\n').filter((line) => line.startsWith('run id=')).length).toBe(150);
+      expect(text.split('\n').filter((line) => line.startsWith('run id='))).toHaveLength(150);
       expect(text).toContain('finding id=finding-1');
       expect(text).toContain('finding id=finding-2');
       expect(text).not.toContain('unit lane=');

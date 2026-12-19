@@ -1784,7 +1784,7 @@ export function orchestratorRunStuck(
   }
 }
 
-const STUCK_VALUES: readonly string[] = ['well-over', 'over', 'over-but-active', 'within', 'waiting', 'unknown'];
+const STUCK_VALUES: ReadonlySet<string> = new Set(['well-over', 'over', 'over-but-active', 'within', 'waiting', 'unknown']);
 
 /**
  * The stuck decision for a run of a snapshot. A run this module built is decided
@@ -1797,7 +1797,7 @@ function stuckOfBuiltRun(run: OrchestratorSnapshotRun): OrchestratorRunStuck {
       return stuckOfRecord(run as unknown as SnapshotRecord);
     }
     const stored = run.stuck;
-    return typeof stored === 'string' && STUCK_VALUES.includes(stored) ? stored : 'unknown';
+    return typeof stored === 'string' && STUCK_VALUES.has(stored) ? stored : 'unknown';
   } catch {
     return 'unknown';
   }
@@ -1964,9 +1964,8 @@ function renderOperationsNotes(value: readonly string[] | null | undefined): str
 function renderOperations(operations: OrchestratorSnapshotOperations | null | undefined, forHash: boolean): readonly string[] {
   const facts = operations ?? {};
   // How long the host has been halted grows each minute: the hash keeps only whether it is known.
-  const haltSince = forHash
-    ? (facts.haltSinceMinutes === null || facts.haltSinceMinutes === undefined ? 'UNKNOWN' : 'known')
-    : operationsNumber(facts.haltSinceMinutes);
+  const haltKnown = facts.haltSinceMinutes === null || facts.haltSinceMinutes === undefined ? 'UNKNOWN' : 'known';
+  const haltSince = forHash ? haltKnown : operationsNumber(facts.haltSinceMinutes);
   return [
     `operations halt-since-minutes: ${haltSince}`,
     `operations release-running: ${facts.releaseRunning === false ? 'false' : 'UNKNOWN'}`,
