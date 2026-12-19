@@ -5,7 +5,7 @@
  * before returning a typed proposal. It performs no I/O and never throws.
  */
 
-import { snapshotPlainData, type PlainDataLimits } from '@fleet/shared';
+import { snapshotPlainData, type IsProxy, type PlainDataLimits } from '@fleet/shared';
 
 /** Orchestrator proposal (pre-seeded type shape; the OT-POLICY-PARSER unit adds parseOrchestratorProposals). */
 export type OrchestratorProposal =
@@ -110,11 +110,6 @@ function inputDetector(value: unknown): boolean {
   return value !== INPUT_LIMITS;
 }
 
-/** JSON output produced by the platform parser is plain data, never a Proxy. */
-function decodedDetector(_value: unknown): boolean {
-  return false;
-}
-
 function refuse(reason: OrchestratorProposalRefusalReason): Refusal {
   return { ok: false, reason };
 }
@@ -188,8 +183,8 @@ function decodeProposalJson(
 }
 
 /** Snapshot decoded JSON so every later read is from frozen plain data. */
-function snapshotDecoded(value: unknown): Success<unknown> | Refusal {
-  const snapshot = snapshotPlainData(value, decodedDetector, DECODED_LIMITS);
+function snapshotDecoded(value: unknown, isProxy: IsProxy): Success<unknown> | Refusal {
+  const snapshot = snapshotPlainData(value, isProxy, DECODED_LIMITS);
   if (snapshot.ok) {
     return { ok: true, value: snapshot.value };
   }
@@ -388,13 +383,20 @@ function parseProposalItem(item: unknown): Success<OrchestratorProposal> | Refus
  * The payload's JSON decode happens through `decodeJson`, injected by the
  * boundary so this pure function never performs the parse itself (the domain
  * ESLint ban and hostile-input ratchet therefore correctly see no `JSON.parse`
- * here). Every refusal is a named value and no input value is thrown or echoed.
+ * here). The decoded value is `unknown`, so the boundary also injects the
+ * runtime's real `isProxy` detector, which is required: it runs on every
+ * decoded object before any other operation on it, so a Proxy returned by the
+ * decoder is refused with its traps never invoked. Every refusal is a named value and no input value is thrown or echoed.
  */
 export function parseOrchestratorProposals(
   text: unknown,
   decodeJson: OrchestratorProposalJsonDecoder,
+  isProxy: IsProxy,
 ): OrchestratorProposalParseResult {
   try {
+    if (typeof isProxy !== 'function' || typeof decodeJson !== 'function') {
+      return refuse('malformed-input');
+    }
     const input = snapshotInput(text);
     if (!input.ok) {
       return input;
@@ -407,7 +409,7 @@ export function parseOrchestratorProposals(
     if (!decoded.ok) {
       return decoded;
     }
-    const snapshot = snapshotDecoded(decoded.value);
+    const snapshot = snapshotDecoded(decoded.value, isProxy);
     if (!snapshot.ok) {
       return snapshot;
     }

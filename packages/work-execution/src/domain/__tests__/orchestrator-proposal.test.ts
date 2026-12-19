@@ -1,3 +1,5 @@
+import { types } from 'node:util';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -19,6 +21,7 @@ const WORK_ORDER_ID = 'wo-fleet-v2-parser-test';
  * is performed here at the boundary, never inside the pure parser under test.
  */
 const decodeJson: OrchestratorProposalJsonDecoder = (payload: string): unknown => JSON.parse(payload);
+const isProxy = (value: unknown): boolean => types.isProxy(value);
 
 function proposalLine(value: unknown): string {
   return PREFIX + JSON.stringify(value);
@@ -37,7 +40,7 @@ describe('parseOrchestratorProposals', () => {
       { kind: 'close', workOrderId: WORK_ORDER_ID, as: 'stopped', reason: 'close the work order' },
       { kind: 'acks', id: 'finding-17', reason: 'acknowledge the finding' },
       { kind: 'escalate_to_owner', text: 'owner decision required', reason: 'escalate safely' },
-    ]), decodeJson);
+    ]), decodeJson, isProxy);
 
     const expected: readonly OrchestratorProposal[] = [
       { kind: 'dispatch', lane: 'lane-1', reason: 'dispatch the next unit' },
@@ -55,13 +58,14 @@ describe('parseOrchestratorProposals', () => {
   });
 
   it('parser refuses a missing, repeated, misplaced or malformed proposal line', () => {
-    expect(parseOrchestratorProposals('reasoning only', decodeJson)).toEqual({
+    expect(parseOrchestratorProposals('reasoning only', decodeJson, isProxy)).toEqual({
       ok: false,
       reason: 'no-proposal-line',
     });
     expect(parseOrchestratorProposals(
       `${proposalLine({ kind: 'dispatch', lane: 'lane-1', reason: 'first' })}\n${proposalLine({ kind: 'stop', runId: RUN_ID, reason: 'second' })}`,
       decodeJson,
+      isProxy,
     )).toEqual({
       ok: false,
       reason: 'multiple-proposal-lines',
@@ -69,11 +73,12 @@ describe('parseOrchestratorProposals', () => {
     expect(parseOrchestratorProposals(
       `${proposalLine({ kind: 'dispatch', lane: 'lane-1', reason: 'not final' })}\nnot the final line`,
       decodeJson,
+      isProxy,
     )).toEqual({
       ok: false,
       reason: 'no-proposal-line',
     });
-    expect(parseOrchestratorProposals(`${PREFIX}{not-json`, decodeJson)).toEqual({
+    expect(parseOrchestratorProposals(`${PREFIX}{not-json`, decodeJson, isProxy)).toEqual({
       ok: false,
       reason: 'malformed-json',
     });
@@ -83,7 +88,7 @@ describe('parseOrchestratorProposals', () => {
     expect(parseOrchestratorProposals(proposalLine({
       kind: 'merge',
       reason: 'not an allowed verb',
-    }), decodeJson)).toEqual({
+    }), decodeJson, isProxy)).toEqual({
       ok: false,
       reason: 'unknown-key',
     });
@@ -92,13 +97,14 @@ describe('parseOrchestratorProposals', () => {
       lane: 'lane-1',
       reason: 'has an extra field',
       admin: true,
-    }), decodeJson)).toEqual({
+    }), decodeJson, isProxy)).toEqual({
       ok: false,
       reason: 'unknown-key',
     });
     expect(parseOrchestratorProposals(
       `${PREFIX}{"kind":"dispatch","lane":"lane-1","reason":"safe","__proto__":{"polluted":true}}`,
       decodeJson,
+      isProxy,
     )).toEqual({
       ok: false,
       reason: 'unknown-key',
@@ -110,7 +116,7 @@ describe('parseOrchestratorProposals', () => {
       kind: 'dispatch',
       lane: 'not a lane!',
       reason: 'bad lane',
-    }), decodeJson)).toEqual({
+    }), decodeJson, isProxy)).toEqual({
       ok: false,
       reason: 'malformed-item',
     });
@@ -118,7 +124,7 @@ describe('parseOrchestratorProposals', () => {
       kind: 'dispatch',
       lane: 'lane-1',
       reason: 17,
-    }), decodeJson)).toEqual({
+    }), decodeJson, isProxy)).toEqual({
       ok: false,
       reason: 'malformed-item',
     });
@@ -126,7 +132,7 @@ describe('parseOrchestratorProposals', () => {
       kind: 'stop',
       runId: 'run-not-the-right-shape',
       reason: 'bad run id',
-    }), decodeJson)).toEqual({
+    }), decodeJson, isProxy)).toEqual({
       ok: false,
       reason: 'malformed-item',
     });
@@ -135,7 +141,7 @@ describe('parseOrchestratorProposals', () => {
       workOrderId: 'wo-other-parser-test',
       as: 'stopped',
       reason: 'bad work order id',
-    }), decodeJson)).toEqual({
+    }), decodeJson, isProxy)).toEqual({
       ok: false,
       reason: 'malformed-item',
     });
@@ -144,7 +150,7 @@ describe('parseOrchestratorProposals', () => {
       workOrderId: WORK_ORDER_ID,
       as: 'merged',
       reason: 'merge is not a proposal',
-    }), decodeJson)).toEqual({
+    }), decodeJson, isProxy)).toEqual({
       ok: false,
       reason: 'malformed-item',
     });
@@ -152,7 +158,7 @@ describe('parseOrchestratorProposals', () => {
       kind: 'dispatch',
       lane: 'lane-1',
       reason: 'first line\nsecond line',
-    }), decodeJson)).toEqual({
+    }), decodeJson, isProxy)).toEqual({
       ok: false,
       reason: 'malformed-item',
     });
@@ -160,7 +166,7 @@ describe('parseOrchestratorProposals', () => {
       kind: 'dispatch',
       lane: 'lane-1',
       reason: 'x'.repeat(201),
-    }), decodeJson)).toEqual({
+    }), decodeJson, isProxy)).toEqual({
       ok: false,
       reason: 'too-long',
     });
@@ -170,7 +176,7 @@ describe('parseOrchestratorProposals', () => {
       lane: 'lane-1',
       reason: 'one too many',
     }));
-    expect(parseOrchestratorProposals(proposalLine(tooMany), decodeJson)).toEqual({
+    expect(parseOrchestratorProposals(proposalLine(tooMany), decodeJson, isProxy)).toEqual({
       ok: false,
       reason: 'malformed-item',
     });
@@ -185,7 +191,7 @@ describe('parseOrchestratorProposals', () => {
         return proposalLine({ kind: 'dispatch', lane: 'lane-1', reason: 'must not run' });
       },
     });
-    expect(parseOrchestratorProposals(withGetter, decodeJson)).toEqual({
+    expect(parseOrchestratorProposals(withGetter, decodeJson, isProxy)).toEqual({
       ok: false,
       reason: 'malformed-input',
     });
@@ -206,20 +212,20 @@ describe('parseOrchestratorProposals', () => {
         return [];
       },
     });
-    expect(parseOrchestratorProposals(proxied, decodeJson)).toEqual({
+    expect(parseOrchestratorProposals(proxied, decodeJson, isProxy)).toEqual({
       ok: false,
       reason: 'malformed-input',
     });
     expect(proxyTraps).toBe(0);
 
     for (const wrongInput of [null, undefined, 7, true, [], { length: 1, 0: 'array-like' }, new Date(0)]) {
-      expect(parseOrchestratorProposals(wrongInput, decodeJson)).toEqual({
+      expect(parseOrchestratorProposals(wrongInput, decodeJson, isProxy)).toEqual({
         ok: false,
         reason: 'malformed-input',
       });
     }
 
-    expect(parseOrchestratorProposals('x'.repeat(MAX_ORCHESTRATOR_PROPOSAL_INPUT_LENGTH + 1), decodeJson)).toEqual({
+    expect(parseOrchestratorProposals('x'.repeat(MAX_ORCHESTRATOR_PROPOSAL_INPUT_LENGTH + 1), decodeJson, isProxy)).toEqual({
       ok: false,
       reason: 'too-long',
     });
@@ -230,6 +236,7 @@ describe('parseOrchestratorProposals', () => {
     const result = parseOrchestratorProposals(
       `${longReasoning}\n${proposalLine({ kind: 'dispatch', lane: 'lane-1', reason: 'bounded' })}`,
       decodeJson,
+      isProxy,
     );
     expect(result.ok).toBe(true);
     if (result.ok) {
@@ -237,7 +244,7 @@ describe('parseOrchestratorProposals', () => {
       expect(result.proposals).toHaveLength(1);
     }
 
-    expect(parseOrchestratorProposals(proposalLine([]), decodeJson)).toEqual({
+    expect(parseOrchestratorProposals(proposalLine([]), decodeJson, isProxy)).toEqual({
       ok: true,
       proposals: [],
       reasoning: '',
@@ -253,6 +260,7 @@ describe('parseOrchestratorProposals', () => {
     expect(parseOrchestratorProposals(
       proposalLine({ kind: 'dispatch', lane: 'lane-1', reason: 'will be decoded' }),
       throwingDecoder,
+      isProxy,
     )).toEqual({
       ok: false,
       reason: 'malformed-json',
@@ -260,5 +268,48 @@ describe('parseOrchestratorProposals', () => {
     // The pure parser invokes the injected decoder exactly once and never calls
     // into the runtime JSON parser itself (it has no reachable JSON.parse).
     expect(decodeCalls).toBe(1);
+  });
+
+  it('refuses a Proxy returned by the decoder without running any trap', () => {
+    let traps = 0;
+    const count = (): never => {
+      traps += 1;
+      throw new Error('trap ran');
+    };
+    const hostile = (target: object): object => new Proxy(target, {
+      get: count,
+      has: count,
+      ownKeys: count,
+      getPrototypeOf: count,
+      getOwnPropertyDescriptor: count,
+      set: count,
+      defineProperty: count,
+      deleteProperty: count,
+      isExtensible: count,
+      preventExtensions: count,
+      setPrototypeOf: count,
+    });
+    const line = proposalLine({ kind: 'dispatch', lane: 'lane-1', reason: 'proxy' });
+    for (const decoded of [hostile({}), hostile([]), [hostile({})], { nested: hostile({}) }]) {
+      expect(parseOrchestratorProposals(line, () => decoded, isProxy)).toEqual({
+        ok: false,
+        reason: 'malformed-item',
+      });
+    }
+    expect(traps).toBe(0);
+  });
+
+  it('requires a real detector and a decoder, and maps a throwing detector to a refusal', () => {
+    const line = proposalLine({ kind: 'dispatch', lane: 'lane-1', reason: 'x' });
+    const missing = undefined as unknown as typeof isProxy;
+    expect(parseOrchestratorProposals(line, decodeJson, missing)).toEqual({
+      ok: false,
+      reason: 'malformed-input',
+    });
+    const throwing = (): boolean => {
+      throw new Error('detector failed');
+    };
+    const result = parseOrchestratorProposals(line, decodeJson, throwing);
+    expect(result.ok).toBe(false);
   });
 });
