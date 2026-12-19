@@ -83,16 +83,24 @@ type ScriptedResponse = {
 
 let server: Server | null = null;
 let serverRequests: RecordedRequest[] = [];
+/** Connections the client closed before the receiver had ended its answer. */
+let closedBeforeAnswer = 0;
 let serverScript: ScriptedResponse[] = [];
 
 /** Starts the fake receiver with the given per-request script. */
 async function startReceiver(script: ScriptedResponse[]): Promise<string> {
   serverRequests = [];
+  closedBeforeAnswer = 0;
   serverScript = script;
   server = createServer((req, res) => {
     // Clients cancel unread bodies; never let that surface as an uncaught error.
     req.on('error', () => {});
     res.on('error', () => {});
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        closedBeforeAnswer += 1;
+      }
+    });
     const chunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
     req.on('end', () => {
@@ -1047,6 +1055,15 @@ describe('review round 2: the deadline bounds the in-flight request', () => {
   const RECEIVER_DELAY_MS = 10_000;
   const REQUEST_TIMEOUT_MS = 60_000;
 
+  /** Waits (bounded, below the receiver's delay) until the receiver saw the client close the connection. */
+  async function expectClientClosedBeforeAnswer(): Promise<void> {
+    const waitStarted = Date.now();
+    while (closedBeforeAnswer === 0 && Date.now() - waitStarted < RECEIVER_DELAY_MS - 2_000) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
+    expect(closedBeforeAnswer).toBe(1);
+  }
+
   it('aborts a pending post when the deadline expires before the receiver answers', async () => {
     const base = await startReceiver([{ status: 200, marker: MARKERS.slow, delayMs: RECEIVER_DELAY_MS }]);
     const started = Date.now();
@@ -1059,6 +1076,8 @@ describe('review round 2: the deadline bounds the in-flight request', () => {
     const outcome = await post(new Uint8Array([1]));
     expect(Date.now() - started).toBeLessThan(RECEIVER_DELAY_MS);
     expect(outcome).toEqual({ kind: 'timeout' });
+    // Aborted, not merely reported: the receiver saw the connection close before it answered.
+    await expectClientClosedBeforeAnswer();
   });
 
   it('does not post when the remaining time is already zero or negative', async () => {
@@ -1094,6 +1113,7 @@ describe('review round 2: the deadline bounds the in-flight request', () => {
     expect(result.errorKind).toBe('timeout');
     expect(spanDispositionText(result.dispositions[0].disposition)).toBe('pending');
     expect(serverRequests).toHaveLength(1);
+    await expectClientClosedBeforeAnswer();
     expectRedacted(JSON.stringify(result), base, [MARKERS.slow]);
   });
 });
