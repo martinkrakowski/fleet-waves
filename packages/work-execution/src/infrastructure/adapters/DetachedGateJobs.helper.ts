@@ -134,7 +134,7 @@ if [ ! -d "$dir" ]; then
   idx=$(printf %s "$id" | sed -n 's/^[0-9a-f]\{24\}-c\([0-9]\{1,3\}\)$/\1/p')
   sup=$root/$hash-c900
   if [ -n "$idx" ] && [ -d "$sup" ]; then
-    if ! { read sstart sdead _srun sn _swt < "$sup/meta" 2>/dev/null; }; then echo "ERROR"; exit 0; fi
+    if ! { read sstart sdead _srun < "$sup/meta" 2>/dev/null; } || ! { read sn _swt < "$sup/plan" 2>/dev/null; }; then echo "ERROR"; exit 0; fi
     case "$sstart$sdead$sn$idx" in ''|*[!0-9]*) echo "ERROR"; exit 0;; esac
     [ -n "$sstart" ] && [ -n "$sdead" ] && [ -n "$sn" ] || { echo "ERROR"; exit 0; }
     [ "$idx" -lt "$sn" ] || { echo "ERROR"; exit 0; }
@@ -245,7 +245,7 @@ for dir in "$root"/$prefix-*/; do
   case $id in
     *-c900)
       # The supervisor of a gate sequence: report every command that has no directory yet (read only).
-      if read sstart sdead _srun sn _swt < "$dir/meta" 2>/dev/null; then
+      if { read sstart sdead _srun < "$dir/meta" 2>/dev/null; } && { read sn _swt < "$dir/plan" 2>/dev/null; }; then
         case "$sstart$sdead$sn" in ''|*[!0-9]*) ;; *)
           pid=$(cat "$dir/pid" 2>/dev/null)
           if [ -f "$dir/ended" ]; then sword=NOTRUN; elif alive; then sword=QUEUED; else sword=NOTRUN; fi

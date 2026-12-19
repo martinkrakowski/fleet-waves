@@ -56,7 +56,8 @@ describe('GateSequence read states', () => {
   /** A supervisor directory with a meta of `n` commands and a live process whose command line holds the directory. */
   async function liveSupervisor(n: number): Promise<ChildProcess> {
     mkdirSync(sdir(), { mode: 0o700 });
-    writeFileSync(join(sdir(), 'meta'), `${nowSec() - 5} ${nowSec() + 600} ${RUN} ${String(n)} /work tree\n`);
+    writeFileSync(join(sdir(), 'meta'), `${nowSec() - 5} ${nowSec() + 600} ${RUN}\n`);
+    writeFileSync(join(sdir(), 'plan'), `${String(n)} /work tree\n`);
     const child = spawn('sh', ['-c', 'sleep 60', 'fleet-gate-seq', sdir()], { stdio: 'ignore' });
     children.push(child);
     writeFileSync(join(sdir(), 'pid'), `${String(child.pid)}\n`);
@@ -100,6 +101,9 @@ describe('GateSequence read states', () => {
     writeFileSync(join(sdir(), 'meta'), 'garbage\n');
     expect((await jobs.poll(readRequest(ref(1)))).state).toBe('unreachable');
     writeFileSync(join(sdir(), 'meta'), `${nowSec()} ${nowSec() + 9} ${RUN}\n`);
+    writeFileSync(join(sdir(), 'plan'), 'garbage\n');
+    expect((await jobs.poll(readRequest(ref(1)))).state).toBe('unreachable');
+    rmSync(join(sdir(), 'plan'));
     expect((await jobs.poll(readRequest(ref(1)))).state).toBe('unreachable');
   });
 
