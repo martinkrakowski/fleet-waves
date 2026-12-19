@@ -27,6 +27,7 @@ import {
   OrchestratorTickJournalLimitError,
   OrchestratorTickJournalUnreadableError,
   ORCHESTRATOR_TICK_REDACTION_MARKER,
+  ORCHESTRATOR_TICK_SCAN_MAX_FILES,
 } from './FileOrchestratorTickJournalAdapter.adapter.js';
 
 const JOURNAL_DIRECTORY = 'orchestrator-ticks';
@@ -82,6 +83,25 @@ async function exists(path: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+const MINIMUM_BUDGET = ORCHESTRATOR_TICK_RECORD_MAX_BYTES + 1;
+
+/** A valid record of about 6.5 MB (fifty proposals of two 64 KB texts), so a few of them reach a 32 MiB budget. */
+function largeTick(last: string, startedAt: string): OrchestratorTickRecord {
+  return tick({
+    tickId: tickId(last),
+    startedAt,
+    proposals: Array.from({ length: 50 }, () => ({
+      kind: 'dispatch',
+      lane: 'l'.repeat(65_535),
+      reason: 'r'.repeat(65_535),
+    })),
+  });
+}
+
+function line(record: OrchestratorTickRecord): string {
+  return `${JSON.stringify(record)}\n`;
 }
 
 describe('FileOrchestratorTickJournalAdapter', () => {
@@ -147,16 +167,140 @@ describe('FileOrchestratorTickJournalAdapter', () => {
     ).toBe('limit-too-large');
   });
 
-  it('refuses a page above the byte budget instead of returning fewer records', async () => {
+  it('counts the byte budget over the chosen page only: old large records do not reject a page of newer small ones', async () => {
     const stateDir = await tempDirectory();
-    const oneRecordBytes = Buffer.byteLength(JSON.stringify(tick({ tickId: tickId('A') })), 'utf8');
-    const adapter = new FileOrchestratorTickJournalAdapter({ stateDir, listOutputMaxBytes: oneRecordBytes + 10 });
-    expect(await adapter.append(tick({ tickId: tickId('A') }))).toEqual({ ok: true });
-    expect(await adapter.list({ limit: 1 })).toHaveLength(1);
-    expect(await adapter.append(tick({ tickId: tickId('B'), startedAt: '2026-12-18T11:00:00.000Z' }))).toEqual({ ok: true });
-    const error = await adapter.list({ limit: 10 }).catch((caught: unknown) => caught);
+    const journalDirectory = join(stateDir, JOURNAL_DIRECTORY);
+    await mkdir(journalDirectory, { mode: 0o700 });
+    const largeOld = Array.from({ length: 6 }, (_, index) =>
+      largeTick(String.fromCharCode(65 + index), `2026-12-18T08:0${index}:00.000Z`),
+    );
+    const small = Array.from({ length: 3 }, (_, index) =>
+      tick({ tickId: tickId(String.fromCharCode(80 + index)), startedAt: `2026-12-18T10:0${index}:00.000Z` }),
+    );
+    // One file: six large old records, then three small new ones.
+    await writeFile(join(journalDirectory, DAY_FILE), [...largeOld, ...small].map(line).join(''), 'utf8');
+    const adapter = new FileOrchestratorTickJournalAdapter({ stateDir, listOutputMaxBytes: MINIMUM_BUDGET });
+
+    const newest = await adapter.list({ limit: 3 });
+    expect(newest.map((record) => record.tickId)).toEqual([small[2], small[1], small[0]].map((record) => record.tickId));
+    // The page that does include the large records is too big, and says so.
+    const error = await adapter.list({ limit: 9 }).catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(OrchestratorTickJournalLimitError);
     expect((error as OrchestratorTickJournalLimitError).reason).toBe('output-too-large');
+    // limit 1 always makes progress, even for a large record.
+    await writeFile(join(journalDirectory, DAY_FILE), line(largeOld[0]), 'utf8');
+    expect(await adapter.list({ limit: 1 })).toHaveLength(1);
+  });
+
+  it('chooses the page newest file first: a full page never reads an older file', async () => {
+    const stateDir = await tempDirectory();
+    const journalDirectory = join(stateDir, JOURNAL_DIRECTORY);
+    await mkdir(journalDirectory, { mode: 0o700 });
+    const largeOld = Array.from({ length: 6 }, (_, index) =>
+      largeTick(String.fromCharCode(65 + index), `2026-12-17T08:0${index}:00.000Z`),
+    );
+    const small = Array.from({ length: 3 }, (_, index) =>
+      tick({ tickId: tickId(String.fromCharCode(80 + index)), startedAt: `2026-12-18T10:0${index}:00.000Z` }),
+    );
+    await writeFile(join(journalDirectory, 'ticks-2026-12-17.jsonl'), largeOld.map(line).join(''), 'utf8');
+    await writeFile(join(journalDirectory, DAY_FILE), small.map(line).join(''), 'utf8');
+    const adapter = new FileOrchestratorTickJournalAdapter({ stateDir, listOutputMaxBytes: MINIMUM_BUDGET });
+
+    expect((await adapter.list({ limit: 3 })).map((record) => record.tickId)).toEqual(
+      [small[2], small[1], small[0]].map((record) => record.tickId),
+    );
+    // `since` ends the scan at the first file older than it.
+    expect(await adapter.list({ since: '2026-12-18T00:00:00.000Z', limit: 100 })).toHaveLength(3);
+    // The older file is not read while the page is full, so even foreign content there cannot break the page.
+    await writeFile(join(journalDirectory, 'ticks-2026-12-17.jsonl'), 'foreign\n', 'utf8');
+    expect(await adapter.list({ limit: 3 })).toHaveLength(3);
+    expect(await adapter.get(small[0].tickId)).toEqual(small[0]);
+    await expect(adapter.list({ limit: 4 })).rejects.toBeInstanceOf(OrchestratorTickJournalUnreadableError);
+    // Across two files the large records still count once the page reaches them.
+    await writeFile(join(journalDirectory, 'ticks-2026-12-17.jsonl'), largeOld.map(line).join(''), 'utf8');
+    const error = await adapter.list({ limit: 9 }).catch((caught: unknown) => caught);
+    expect((error as OrchestratorTickJournalLimitError).reason).toBe('output-too-large');
+  });
+
+  it('counts the stored bytes of a line, whitespace included, not those of its re-serialisation', async () => {
+    const stateDir = await tempDirectory();
+    const journalDirectory = join(stateDir, JOURNAL_DIRECTORY);
+    await mkdir(journalDirectory, { mode: 0o700 });
+    const padded = (record: OrchestratorTickRecord): string =>
+      `${JSON.stringify(record).replace('{', `{${' '.repeat(20_000_000)}`)}\n`;
+    const first = tick({ tickId: tickId('A'), startedAt: '2026-12-18T09:00:00.000Z' });
+    const second = tick({ tickId: tickId('B'), startedAt: '2026-12-18T10:00:00.000Z' });
+    await writeFile(join(journalDirectory, DAY_FILE), padded(first) + padded(second), 'utf8');
+    const adapter = new FileOrchestratorTickJournalAdapter({ stateDir, listOutputMaxBytes: MINIMUM_BUDGET });
+
+    // Two re-serialised records are a few hundred bytes; two stored lines are 40 MB.
+    expect(await adapter.list({ limit: 1 })).toHaveLength(1);
+    const error = await adapter.list({ limit: 2 }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(OrchestratorTickJournalLimitError);
+    expect((error as OrchestratorTickJournalLimitError).reason).toBe('output-too-large');
+  });
+
+  it('refuses a numeric option that is not whole, finite and large enough, when the adapter is built', () => {
+    const bad: ReadonlyArray<Record<string, number>> = [
+      { listOutputMaxBytes: 0 },
+      { listOutputMaxBytes: Number.NaN },
+      { listOutputMaxBytes: Number.POSITIVE_INFINITY },
+      { listOutputMaxBytes: 1.5 },
+      { listOutputMaxBytes: -1 },
+      { listOutputMaxBytes: ORCHESTRATOR_TICK_RECORD_MAX_BYTES },
+      { dayFileMaxBytes: 0 },
+      { dayFileMaxBytes: Number.NaN },
+      { dayFileMaxBytes: Number.POSITIVE_INFINITY },
+      { dayFileMaxBytes: 1_000 },
+      { dayFileMaxBytes: ORCHESTRATOR_TICK_DAY_FILE_MAX_BYTES + 1 },
+      { lockTimeoutMs: 0 },
+      { lockTimeoutMs: Number.NaN },
+      { lockTimeoutMs: Number.POSITIVE_INFINITY },
+      { lockTimeoutMs: 2.5 },
+    ];
+    for (const options of bad) {
+      expect(() => new FileOrchestratorTickJournalAdapter(options), JSON.stringify(options)).toThrow(RangeError);
+    }
+    expect(
+      () =>
+        new FileOrchestratorTickJournalAdapter({
+          listOutputMaxBytes: MINIMUM_BUDGET,
+          dayFileMaxBytes: MINIMUM_BUDGET,
+          lockTimeoutMs: 1,
+        }),
+    ).not.toThrow();
+  });
+
+  it('rejects a record whose UTC day is not that of its file name', async () => {
+    const stateDir = await tempDirectory();
+    const journalDirectory = join(stateDir, JOURNAL_DIRECTORY);
+    await mkdir(journalDirectory, { mode: 0o700 });
+    const misplaced = tick({ tickId: tickId('M'), startedAt: '2026-12-19T00:00:01.000Z' });
+    await writeFile(join(journalDirectory, DAY_FILE), line(misplaced), 'utf8');
+    const adapter = new FileOrchestratorTickJournalAdapter({ stateDir });
+    await expect(adapter.list({ limit: 10 })).rejects.toBeInstanceOf(OrchestratorTickJournalUnreadableError);
+    await expect(adapter.get(misplaced.tickId)).rejects.toBeInstanceOf(OrchestratorTickJournalUnreadableError);
+  });
+
+  it('refuses a scan over more day files than it will read, with its own typed answer', async () => {
+    const stateDir = await tempDirectory();
+    const journalDirectory = join(stateDir, JOURNAL_DIRECTORY);
+    await mkdir(journalDirectory, { mode: 0o700 });
+    const start = Date.parse('2024-01-01T00:00:00.000Z');
+    await Promise.all(
+      Array.from({ length: ORCHESTRATOR_TICK_SCAN_MAX_FILES + 1 }, (_, index) =>
+        writeFile(
+          join(journalDirectory, `ticks-${new Date(start + index * 86_400_000).toISOString().slice(0, 10)}.jsonl`),
+          '',
+          'utf8',
+        ),
+      ),
+    );
+    const adapter = new FileOrchestratorTickJournalAdapter({ stateDir });
+    const error = await adapter.list({ limit: 1 }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(OrchestratorTickJournalLimitError);
+    expect((error as OrchestratorTickJournalLimitError).reason).toBe('scan-too-large');
+    expect(await adapter.prune('2026-12-18T00:00:00.000Z', 7)).toBeGreaterThan(0);
   });
 
   it('returns frozen copies from the in-memory store, so a caller cannot change or alias stored records', async () => {
@@ -415,8 +559,9 @@ describe('FileOrchestratorTickJournalAdapter', () => {
 
   it('serialises appends of two adapter instances: every line intact, none lost', async () => {
     const stateDir = await tempDirectory();
-    const first = new FileOrchestratorTickJournalAdapter({ stateDir });
-    const second = new FileOrchestratorTickJournalAdapter({ stateDir });
+    // A generous lock wait: twenty queued appends must not time out on a loaded host.
+    const first = new FileOrchestratorTickJournalAdapter({ stateDir, lockTimeoutMs: 60_000 });
+    const second = new FileOrchestratorTickJournalAdapter({ stateDir, lockTimeoutMs: 60_000 });
     const letters = 'ABCDEFGHIJKLMNOPQRST'.split('');
     const results = await Promise.all(
       letters.map((letter, index) =>
@@ -442,20 +587,26 @@ describe('FileOrchestratorTickJournalAdapter', () => {
 
   it('keeps the day byte budget under a race: exactly one of two writers fits the last slot', async () => {
     const stateDir = await tempDirectory();
-    const sample = tick({ tickId: tickId('A') });
-    const lineBytes = Buffer.byteLength(JSON.stringify(sample), 'utf8') + 1;
-    const first = new FileOrchestratorTickJournalAdapter({ stateDir, dayFileMaxBytes: lineBytes * 2 });
-    const second = new FileOrchestratorTickJournalAdapter({ stateDir, dayFileMaxBytes: lineBytes * 2 });
-    expect(await first.append(sample)).toEqual({ ok: true });
-    const results = await Promise.all([
-      first.append(tick({ tickId: tickId('B') })),
-      second.append(tick({ tickId: tickId('C') })),
-    ]);
+    const journalDirectory = join(stateDir, JOURNAL_DIRECTORY);
+    await mkdir(journalDirectory, { mode: 0o700 });
+    const contender = (last: string): OrchestratorTickRecord => largeTick(last, '2026-12-18T12:00:00.000Z');
+    const lineBytes = Buffer.byteLength(line(contender('B')), 'utf8');
+    const budget = MINIMUM_BUDGET;
+    // Fill the file so that exactly one more contender fits: the remaining space is in [one line, two lines).
+    const prefill = Math.floor(budget / lineBytes) - 1;
+    const filler = Array.from({ length: prefill }, (_, index) =>
+      largeTick(String.fromCharCode(67 + index), `2026-12-18T0${index}:00:00.000Z`),
+    );
+    await writeFile(join(journalDirectory, DAY_FILE), filler.map(line).join(''), 'utf8');
+    const remaining = budget - (await stat(join(journalDirectory, DAY_FILE))).size;
+    expect(remaining).toBeGreaterThanOrEqual(lineBytes);
+    expect(remaining).toBeLessThan(lineBytes * 2);
+    const first = new FileOrchestratorTickJournalAdapter({ stateDir, dayFileMaxBytes: budget, lockTimeoutMs: 60_000 });
+    const second = new FileOrchestratorTickJournalAdapter({ stateDir, dayFileMaxBytes: budget, lockTimeoutMs: 60_000 });
+    const results = await Promise.all([first.append(contender('B')), second.append(contender('A'))]);
     expect(results.filter((result) => result.ok)).toHaveLength(1);
     expect(results.filter((result) => !result.ok)).toEqual([{ ok: false, reason: 'io' }]);
-    const size = (await stat(join(stateDir, JOURNAL_DIRECTORY, DAY_FILE))).size;
-    expect(size).toBeLessThanOrEqual(lineBytes * 2);
-    expect(await first.list({ limit: 10 })).toHaveLength(2);
+    expect((await stat(join(journalDirectory, DAY_FILE))).size).toBeLessThanOrEqual(budget);
   });
 
   describe('append recovers from a crash at each point', () => {

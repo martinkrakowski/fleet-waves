@@ -68,6 +68,9 @@ const MIN_JOURNAL_YEAR = 1_000;
 const MAX_JOURNAL_YEAR = 9_999;
 export const ORCHESTRATOR_TICK_RECORD_MAX_BYTES = 33_554_432;
 export const ORCHESTRATOR_TICK_LIST_OUTPUT_MAX_BYTES = 67_108_864;
+/** A scan reads at most this many day files; more is refused, not partly read. */
+export const ORCHESTRATOR_TICK_SCAN_MAX_FILES = 400;
+const MAX_LOCK_TIMEOUT_MS = 600_000;
 const PROCESS_FILE_DESCRIPTOR_DIRECTORY = '/proc/self/fd';
 const DESCRIPTOR_PATHS_SUPPORTED =
   process.platform === 'linux' && existsSync(PROCESS_FILE_DESCRIPTOR_DIRECTORY);
@@ -106,12 +109,20 @@ type UnknownRecord = Record<string, unknown>;
 
 interface JournalEntry {
   readonly record: OrchestratorTickRecord;
-  readonly serializedBytes: number;
+  /** The bytes the record occupies in the journal: its stored line plus the terminating line feed. */
+  readonly storedBytes: number;
   /** True when a stored text was replaced by the marker on read. */
   readonly redacted?: boolean;
 }
 
-type JournalVisitor = (entry: JournalEntry) => void | Promise<void>;
+/** Receives the entries of one day file at a time, newest file first. */
+interface JournalSink {
+  entry(entry: JournalEntry): void;
+  /** Called after the last entry of a day file (once for the in-memory store). */
+  fileEnd(): void;
+  /** Whether the file of this UTC day (null for memory) need not be read. */
+  skipsDay(day: string | null): boolean;
+}
 
 type ValidatedRecord =
   | {
@@ -164,10 +175,16 @@ export class OrchestratorTickJournalUnreadableError extends Error {
   }
 }
 
+export type OrchestratorTickJournalLimitReason =
+  | 'limit-invalid'
+  | 'limit-too-large'
+  | 'output-too-large'
+  | 'scan-too-large';
+
 /** Raised when a list limit or page size is outside what the journal returns without cutting. */
 export class OrchestratorTickJournalLimitError extends Error {
-  readonly reason: 'limit-invalid' | 'limit-too-large' | 'output-too-large';
-  constructor(reason: 'limit-invalid' | 'limit-too-large' | 'output-too-large') {
+  readonly reason: OrchestratorTickJournalLimitReason;
+  constructor(reason: OrchestratorTickJournalLimitReason) {
     super(`The orchestrator tick journal refused the list: ${reason}.`);
     this.name = 'OrchestratorTickJournalLimitError';
     this.reason = reason;
@@ -544,6 +561,14 @@ function checkedLimit(limit: unknown): number {
   return limit;
 }
 
+/** A numeric option must be finite and whole, within `min`..`max`; anything else refuses construction. */
+function wholeOption(name: string, value: unknown, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
+    throw new RangeError(`The tick journal option ${name} must be a whole number from ${min} to ${max}.`);
+  }
+  return value;
+}
+
 function deepFreeze<T>(value: T): T {
   if (typeof value === 'object' && value !== null && !Object.isFrozen(value)) {
     for (const child of Object.values(value as Record<string, unknown>)) {
@@ -605,14 +630,25 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
         ? null
         : join(stateDir, ORCHESTRATOR_TICK_DIRECTORY_NAME);
     this.isProxy = options.isProxy ?? types.isProxy;
-    this.lockTimeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
+    this.lockTimeoutMs = wholeOption(
+      'lockTimeoutMs',
+      options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS,
+      1,
+      MAX_LOCK_TIMEOUT_MS,
+    );
     this.lockProbes = options.lockProbes;
-    this.dayFileMaxBytes = Math.min(
+    // A day file must hold one maximal record and its line feed, or a valid record could never be appended.
+    this.dayFileMaxBytes = wholeOption(
+      'dayFileMaxBytes',
       options.dayFileMaxBytes ?? ORCHESTRATOR_TICK_DAY_FILE_MAX_BYTES,
+      ORCHESTRATOR_TICK_RECORD_MAX_BYTES + 1,
       ORCHESTRATOR_TICK_DAY_FILE_MAX_BYTES,
     );
-    this.listOutputMaxBytes = Math.min(
+    // A page must hold one maximal record, so `limit: 1` always makes progress.
+    this.listOutputMaxBytes = wholeOption(
+      'listOutputMaxBytes',
       options.listOutputMaxBytes ?? ORCHESTRATOR_TICK_LIST_OUTPUT_MAX_BYTES,
+      ORCHESTRATOR_TICK_RECORD_MAX_BYTES + 1,
       ORCHESTRATOR_TICK_LIST_OUTPUT_MAX_BYTES,
     );
   }
@@ -631,18 +667,18 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
     }
     try {
       if (this.directory === null) {
-        const serializedBytes = Buffer.byteLength(validated.serialized, 'utf8');
+        const storedBytes = Buffer.byteLength(validated.serialized, 'utf8') + 1;
         if (
-          this.memoryBytes + serializedBytes >
+          this.memoryBytes + storedBytes >
           ORCHESTRATOR_TICK_MEMORY_MAX_BYTES
         ) {
           return { ok: false, reason: 'io' };
         }
         this.memory.push({
           record: frozenCopy(validated.record),
-          serializedBytes,
+          storedBytes,
         });
-        this.memoryBytes += serializedBytes;
+        this.memoryBytes += storedBytes;
         return { ok: true };
       }
       await this.appendToDayFile(validated.serialized, validated.day);
@@ -668,31 +704,42 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
     try {
       const hasSince = query.since !== undefined;
       const since = hasSince ? parseTimestamp(query.since) : null;
+      const sinceDay = since === null ? null : utcDay(since);
       const include = (record: OrchestratorTickRecord): boolean =>
         !hasSince || (since !== null && Date.parse(record.startedAt) >= since);
-      const candidates: JournalEntry[] = [];
-      let outputBytes = 0;
-      const skippedMalformedLines = await this.scanJournal((entry) => {
-        if (limit === 0 || !include(entry.record)) {
-          return;
-        }
-        insertNewest(candidates, entry);
-        outputBytes += entry.serializedBytes;
-        while (candidates.length > limit) {
-          const removed = candidates.pop();
-          if (removed !== undefined) {
-            outputBytes -= removed.serializedBytes;
+      // The page is chosen newest first: a day file holds only its own UTC day, so once the page is full
+      // (or a file is older than `since`) no older file can contribute and it is never read.
+      const page: JournalEntry[] = [];
+      let pageBytes = 0;
+      let fromFile: JournalEntry[] = [];
+      const skippedMalformedLines = await this.scanJournal({
+        skipsDay: (day) =>
+          limit === 0 ||
+          page.length >= limit ||
+          (day !== null && sinceDay !== null && day < sinceDay),
+        entry: (entry) => {
+          if (!include(entry.record)) {
+            return;
           }
-        }
-        if (outputBytes > this.listOutputMaxBytes) {
-          // The page cannot be cut without the caller seeing it: refuse it.
-          throw new OrchestratorTickJournalLimitError('output-too-large');
-        }
+          insertNewest(fromFile, entry);
+          if (fromFile.length > limit - page.length) {
+            fromFile.pop();
+          }
+        },
+        fileEnd: () => {
+          page.push(...fromFile);
+          pageBytes += fromFile.reduce((sum, entry) => sum + entry.storedBytes, 0);
+          fromFile = [];
+          if (pageBytes > this.listOutputMaxBytes) {
+            // The records of the page itself are too big: refuse it rather than cut it.
+            throw new OrchestratorTickJournalLimitError('output-too-large');
+          }
+        },
       });
       return {
-        records: candidates.map((candidate) => frozenCopy(candidate.record)),
+        records: page.map((candidate) => frozenCopy(candidate.record)),
         skippedMalformedLines,
-        redactedRecords: candidates.filter((candidate) => candidate.redacted === true).length,
+        redactedRecords: page.filter((candidate) => candidate.redacted === true).length,
       };
     } catch (error: unknown) {
       if (
@@ -711,21 +758,29 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
     }
     try {
       const found: { value: JournalEntry | null } = { value: null };
-      await this.scanJournal((entry) => {
-        if (entry.record.tickId !== tickId) {
-          return;
-        }
-        if (
-          found.value === null ||
-          Date.parse(entry.record.startedAt) >=
-            Date.parse(found.value.record.startedAt)
-        ) {
-          found.value = entry;
-        }
+      await this.scanJournal({
+        // Newest day file first: the first file that holds the id holds its newest record.
+        skipsDay: () => found.value !== null,
+        entry: (entry) => {
+          if (entry.record.tickId !== tickId) {
+            return;
+          }
+          if (
+            found.value === null ||
+            Date.parse(entry.record.startedAt) >=
+              Date.parse(found.value.record.startedAt)
+          ) {
+            found.value = entry;
+          }
+        },
+        fileEnd: () => undefined,
       });
       return found.value === null ? null : frozenCopy(found.value.record);
     } catch (error: unknown) {
-      if (error instanceof OrchestratorTickJournalUnreadableError) {
+      if (
+        error instanceof OrchestratorTickJournalUnreadableError ||
+        error instanceof OrchestratorTickJournalLimitError
+      ) {
         throw error;
       }
       throw new OrchestratorTickJournalUnreadableError();
@@ -951,11 +1006,12 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
     }
   }
 
-  private async scanJournal(visitor: JournalVisitor): Promise<number> {
+  private async scanJournal(sink: JournalSink): Promise<number> {
     if (this.directory === null) {
       for (const entry of [...this.memory]) {
-        await visitor(entry);
+        sink.entry(entry);
       }
+      sink.fileEnd();
       return 0;
     }
     const directoryHandle = await this.openExistingDirectory();
@@ -964,12 +1020,21 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
     }
     try {
       const names = await this.dayFileNames(directoryHandle);
+      if (names.length > ORCHESTRATOR_TICK_SCAN_MAX_FILES) {
+        throw new OrchestratorTickJournalLimitError('scan-too-large');
+      }
       let skippedMalformedLines = 0;
       for (const name of names) {
+        const day = dayFromFileName(name);
+        if (day === null || sink.skipsDay(day)) {
+          break;
+        }
         skippedMalformedLines += await this.scanDayFile(
           descriptorPath(directoryHandle, name),
-          visitor,
+          day,
+          sink,
         );
+        sink.fileEnd();
       }
       return skippedMalformedLines;
     } finally {
@@ -1046,7 +1111,8 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
    */
   private async scanDayFile(
     path: string,
-    visitor: JournalVisitor,
+    day: string,
+    sink: JournalSink,
   ): Promise<number> {
     const flags =
       fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
@@ -1075,10 +1141,11 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
             skippedMalformedLines += 1;
             continue;
           }
-          const record = this.parseLine(line);
-          await visitor({
+          const record = this.parseLine(line, day);
+          sink.entry({
             record: record.record,
-            serializedBytes: Buffer.byteLength(record.serialized, 'utf8'),
+            // Stored bytes: the line as written (whitespace included) and its line feed.
+            storedBytes: (line?.length ?? 0) + 1,
             ...(record.redacted ? { redacted: true } : {}),
           });
         }
@@ -1102,7 +1169,8 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
   /** A terminated line is a valid record or the journal is unreadable. */
   private parseLine(
     line: Buffer | null,
-  ): { record: OrchestratorTickRecord; serialized: string; redacted: boolean } {
+    day: string,
+  ): { record: OrchestratorTickRecord; redacted: boolean } {
     if (line === null || line.length === 0) {
       throw new OrchestratorTickJournalUnreadableError();
     }
@@ -1115,9 +1183,13 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
     if (!validated.ok) {
       throw new OrchestratorTickJournalUnreadableError();
     }
+    // A record belongs to the file of its own UTC day: pruning is by file name, so a misplaced record could be lost.
+    if (validated.day !== day) {
+      throw new OrchestratorTickJournalUnreadableError();
+    }
     const hit = { found: false };
     const copy = withheldCopy(validated.record, hit) as OrchestratorTickRecord;
-    return { record: hit.found ? copy : validated.record, serialized: validated.serialized, redacted: hit.found };
+    return { record: hit.found ? copy : validated.record, redacted: hit.found };
   }
 
   private pruneMemory(cutoff: string): number {
@@ -1127,7 +1199,7 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
       const startedAt = parseTimestamp(entry.record.startedAt);
       if (startedAt !== null && utcDay(startedAt) < cutoff) {
         this.memory.splice(index, 1);
-        this.memoryBytes -= entry.serializedBytes;
+        this.memoryBytes -= entry.storedBytes;
         removed += 1;
       }
     }
