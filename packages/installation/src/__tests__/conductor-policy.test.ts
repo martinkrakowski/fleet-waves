@@ -535,6 +535,9 @@ describe('policy.conductor (K2)', () => {
     expect(revisionOf(['tier-2', 'tier-1'])).toBe(revisionOf(['tier-1', 'tier-2']));
     expect(revisionOf(['tier-1', 'tier-2'])).not.toBe('ed656a35e15c');
     expect(revisionOf(['tier-1'])).not.toBe(revisionOf(['tier-1', 'tier-2']));
+    expect(revisionOf(['tier-1'])).not.toBe('ed656a35e15c');
+    expect(revisionOf(['tier-1'])).toBe('2a366a9c15df');
+    expect(revisionOf(['tier-1', 'tier-2'])).toBe('d4c4eaa31ba3');
     // The default (no class) keeps today's revision.
     expect(revisionOf([])).toBe('ed656a35e15c');
   });
