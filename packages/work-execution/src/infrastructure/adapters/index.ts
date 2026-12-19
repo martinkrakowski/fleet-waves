@@ -4,6 +4,7 @@ export * from "./AcceptanceAssessmentAdapter.adapter.js";
 export * from "./AcceptanceEvidenceAdapter.adapter.js";
 export * from "./AcceptanceReceiptReadAdapter.adapter.js";
 export * from "./ActionAuthorizationAdapter.adapter.js";
+export * from "./OrchestratorScratchWorktree.helper.js";
 export * from "./admission-lock.js";
 export * from "./AdvisoryStoreAdapter.adapter.js";
 export * from "./AgyBranchHandoffAdapter.adapter.js";
