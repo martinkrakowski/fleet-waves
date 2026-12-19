@@ -550,15 +550,24 @@ type MergedListSince = NonNullable<ForgeReadPort['listMergedPullRequestsSince']>
 type MergedCandidates = Awaited<ReturnType<MergedListSince>>;
 const mergedListMemo = new WeakMap<object, { readonly atMs: number; readonly read: Promise<MergedCandidates> }>();
 
-/** One memoized list read per forge object per minute; an unavailable or throwing read is no signal, never an empty list. */
-function mergedListOf(forge: ForgeReadPort): Promise<MergedCandidates> | null {
+/** The pass's own time (`request.nowIso`, handed on by the use case); absent or unreadable is no merged read at all. */
+function passTimeMsOf(ctx: AdvanceStepContext): number | null {
+  const nowIso = (ctx as { readonly nowIso?: unknown }).nowIso;
+  const nowMs = typeof nowIso === 'string' ? Date.parse(nowIso) : Number.NaN;
+  return Number.isFinite(nowMs) ? nowMs : null;
+}
+
+/**
+ * One memoized list read per forge object per minute of pass time (a pass time before the memo's renews it); an
+ * unavailable or throwing read is no signal, never an empty list.
+ */
+function mergedListOf(forge: ForgeReadPort, nowMs: number): Promise<MergedCandidates> | null {
   const list = forge.listMergedPullRequestsSince;
   if (list === undefined) {
     return null;
   }
-  const nowMs = Date.now();
   const memo = mergedListMemo.get(forge);
-  if (memo !== undefined && nowMs - memo.atMs < MERGED_LIST_MEMO_MS) {
+  if (memo !== undefined && nowMs >= memo.atMs && nowMs - memo.atMs < MERGED_LIST_MEMO_MS) {
     return memo.read;
   }
   const read = Promise.resolve()
@@ -581,7 +590,14 @@ async function collectedHeadOf(ctx: AdvanceStepContext, latest: AttemptRecord): 
   return null;
 }
 
-/** Three-valued ancestry of the collected head in the merged head: carried, answered-false or unavailable. */
+/** Reads of the ancestry per merged PR: one plus two retries for a transient forge error. */
+const ANCESTRY_READS_MAX = 3;
+
+/**
+ * Three-valued ancestry of the collected head in the merged head: carried, answered-false or unavailable. An
+ * unavailable answer (a transient error, or a head the forge does not know because it was never pushed) is read
+ * at most three times; the decider parks on what remains.
+ */
 async function carryOf(
   ancestry: ForgeAncestryPort | undefined,
   collectedHead: string | null,
@@ -596,15 +612,17 @@ async function carryOf(
   if (ancestry === undefined) {
     return 'unavailable';
   }
-  try {
-    const answer = await ancestry.containsCommit({ ancestorSha: collectedHead, descendantSha: mergedHead });
-    if (answer.outcome !== 'answered') {
-      return 'unavailable';
+  for (let read = 0; read < ANCESTRY_READS_MAX; read += 1) {
+    try {
+      const answer = await ancestry.containsCommit({ ancestorSha: collectedHead, descendantSha: mergedHead });
+      if (answer.outcome === 'answered') {
+        return answer.contains ? 'carried' : 'answered-false';
+      }
+    } catch {
+      // read again, up to the bound
     }
-    return answer.contains ? 'carried' : 'answered-false';
-  } catch {
-    return 'unavailable';
   }
+  return 'unavailable';
 }
 
 /**
@@ -620,7 +638,11 @@ async function confirmedMergedPrOf(
   forge: ForgeReadPort,
 ): Promise<AcceptanceFacts['pr']> {
   try {
-    const pending = mergedListOf(forge);
+    const nowMs = passTimeMsOf(ctx);
+    if (nowMs === null) {
+      return null;
+    }
+    const pending = mergedListOf(forge, nowMs);
     const list = pending === null ? null : await pending;
     if (list === null || list.outcome !== 'listed') {
       return null;
@@ -633,12 +655,23 @@ async function confirmedMergedPrOf(
     if (candidate === undefined) {
       return null;
     }
-    const read = await prFactOf(forge, { kind: 'number', number: candidate.number }, null, null, undefined, base, branch);
-    if (read.pr === null || read.pr.state !== 'merged' || read.pr.headSha === undefined) {
+    // The one confirmation read: a merged PR of this repository (never a fork's same-named branch) at the run's own
+    // branch and base. Anything else is no signal.
+    const read = await forge.readPullRequest({ ref: { kind: 'number', number: candidate.number } });
+    if (read.outcome !== 'found') {
       return null;
     }
-    const carry = await carryOf(ctx.deps.forgeAncestry, await collectedHeadOf(ctx, latest), read.pr.headSha);
-    return { ...read.pr, containsLaneHead: carry === 'carried', mergedConfirmed: true, carry };
+    const pull = read.pullRequest;
+    const headSha = pull.headSha;
+    const head12 = head12Of(headSha);
+    const confirmed =
+      pull.state === 'merged' && pull.headRef === branch && pull.baseRef === base && pull.isCrossRepository === false &&
+      pull.number === candidate.number;
+    if (!confirmed || head12 === null) {
+      return null;
+    }
+    const carry = await carryOf(ctx.deps.forgeAncestry, await collectedHeadOf(ctx, latest), headSha);
+    return { state: 'merged', head12, headSha, baseRef: pull.baseRef, containsLaneHead: carry === 'carried', mergedConfirmed: true, carry };
   } catch {
     return null;
   }

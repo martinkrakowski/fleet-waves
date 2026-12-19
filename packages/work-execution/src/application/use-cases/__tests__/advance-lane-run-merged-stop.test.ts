@@ -9,11 +9,14 @@ import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { laneRunConductEntry } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import type { ListMergedPullRequestsSinceResult, ReadPullRequestRequest, ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
+import type { ContainsCommitResult } from '../../ports/out/ForgeAncestryPort.out-port.js';
 import type { StopAttemptRequest } from '../../ports/in/StopAttemptPort.in-port.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
+import { ForgeReadAdapter } from '../../../infrastructure/adapters/ForgeReadAdapter.adapter.js';
+import type { WorkOrderRecord } from '../../../domain/execution-records.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 
@@ -120,7 +123,7 @@ function runRecord(overrides: Record<string, unknown> = {}): LaneRunRecord {
 
 const SECOND = 'attempt-example-2';
 type ListAnswer = ListMergedPullRequestsSinceResult | 'throw';
-type Contains = boolean | 'unavailable';
+type Contains = boolean | 'unavailable' | 'unknown-commit';
 
 function mergedRead(overrides: Record<string, unknown> = {}): ReadPullRequestResult {
   return {
@@ -142,7 +145,7 @@ async function makeWorld(options: { list?: ListAnswer; read?: ReadPullRequestRes
   const runRepo = new LaneRunRepositoryAdapter();
   const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attemptRepo = new AttemptRepositoryAdapter();
-  const stats = { lists: 0, reads: [] as ReadPullRequestRequest[], stops: [] as StopAttemptRequest[] };
+  const stats = { sinces: [] as string[], ancestryCalls: 0, lists: 0, reads: [] as ReadPullRequestRequest[], stops: [] as StopAttemptRequest[] };
   const world = {
     runRepo, runJournal, attemptRepo, stats,
     list: options.list ?? listing(),
@@ -163,17 +166,32 @@ async function makeWorld(options: { list?: ListAnswer; read?: ReadPullRequestRes
       },
       isConfigured: () => true,
       listOpenPullRequestsByBase: async () => ({ outcome: 'unavailable' as const, reason: 'not-used' }),
-      listMergedPullRequestsSince: async () => {
+      listMergedPullRequestsSince: async (request) => {
         stats.lists += 1;
+        stats.sinces.push(request.sinceIso);
         if (world.list === 'throw') throw new Error('forge unavailable');
         return world.list;
       },
     },
-    forgeAncestry: {
-      containsCommit: async () => (world.contains === 'unavailable'
-        ? { outcome: 'unavailable', reason: 'unreadable' as never }
-        : { outcome: 'answered', contains: world.contains }),
-    },
+    // The real adapter answers a commit the forge does not know (an unpushed head) as it does in production:
+    // the compare read fails and the answer is `unavailable`.
+    forgeAncestry: world.contains === 'unknown-commit'
+      ? new ForgeReadAdapter({
+          owner: 'example-owner',
+          repo: 'example-repo',
+          runGh: async () => {
+            stats.ancestryCalls += 1;
+            return { exitCode: 1, stdout: '', stderr: 'gh: Not Found (HTTP 404)' };
+          },
+        })
+      : {
+          containsCommit: async (): Promise<ContainsCommitResult> => {
+            stats.ancestryCalls += 1;
+            return world.contains === 'unavailable'
+              ? { outcome: 'unavailable', reason: 'unreadable' }
+              : { outcome: 'answered', contains: world.contains === true };
+          },
+        },
     stopAttempt: {
       stopAttempt: async (request) => {
         stats.stops.push(request);
@@ -189,14 +207,14 @@ async function makeWorld(options: { list?: ListAnswer; read?: ReadPullRequestRes
 type World = Awaited<ReturnType<typeof makeWorld>>;
 
 /** One run: an initial attempt collected at COMMIT and, for `live`, a running fix attempt that has no artifacts. */
-async function addRun(world: World, n: number, state: LaneRunStateValue, live: boolean): Promise<string> {
+async function addRun(world: World, n: number, state: LaneRunStateValue, live: boolean, extra: Record<string, unknown> = {}): Promise<string> {
   const runId = 'run-01JB' + '0'.repeat(21) + n;
   const tree = '/tmp/opencode/wo-example-1/wt-example-1';
   const first = collectedAttempt({ id: 'attempt-example-1' + n, worktreePath: tree });
   const attempts = live
     ? [first, attemptFixture({ id: SECOND + n, kind: 'fix', fixNumber: 1, priorAttemptId: first.id, state: 'running', worktreePath: tree })]
     : [first];
-  const record = runRecord({ runId, attemptIds: attempts.map((attempt) => attempt.id) });
+  const record = runRecord({ runId, attemptIds: attempts.map((attempt) => attempt.id), ...extra });
   expect((await world.runRepo.create(record)).outcome).toBe('saved');
   expect((await world.runRepo.acquireLease(runId, { holderId: HOLDER, observedFence: 0, leaseUntilIso: LEASE_UNTIL, nowIso: NOW })).outcome).toBe('saved');
   for (const attempt of attempts) await world.attemptRepo.saveAttempt(attempt);
@@ -205,8 +223,8 @@ async function addRun(world: World, n: number, state: LaneRunStateValue, live: b
   return runId;
 }
 
-const advance = (world: World, runId: string) =>
-  new AdvanceLaneRunUseCase(world.deps).advanceLaneRun({ runId, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso: LATER });
+const advance = (world: World, runId: string, nowIso: string = LATER) =>
+  new AdvanceLaneRunUseCase(world.deps).advanceLaneRun({ runId, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso });
 
 describe('a run whose pull request merged while it was working (REM-MERGEDRUN)', () => {
   it('replays the incident: a merge while the run is fixing with a live attempt stops that attempt, then ends the run merged', async () => {
@@ -259,13 +277,81 @@ describe('a run whose pull request merged while it was working (REM-MERGEDRUN)',
     expect(world.stats.reads).toEqual([]);
   });
 
-  it('parks ambiguous merge when the merged pull request does not carry the newest collected head, and waits when the ancestry is unavailable', async () => {
+  it('parks ambiguous merge when the merged pull request does not carry the newest collected head or the ancestry stays unavailable', async () => {
     const other = mergedRead({ headSha: 'e'.repeat(40) });
     const notCarried = await makeWorld({ read: other, contains: false });
     expect(await advance(notCarried, await addRun(notCarried, 1, 'gating', false))).toMatchObject({ outcome: 'parked', reason: 'ambiguous' });
     const unreadable = await makeWorld({ read: other, contains: 'unavailable' });
-    expect(await advance(unreadable, await addRun(unreadable, 1, 'gating', false))).toMatchObject({ outcome: 'waiting' });
+    expect(await advance(unreadable, await addRun(unreadable, 1, 'gating', false))).toMatchObject({ outcome: 'parked', reason: 'ambiguous' });
+    expect(unreadable.stats.ancestryCalls).toBe(3);
     const carried = await makeWorld({ read: other, contains: true });
     expect(await advance(carried, await addRun(carried, 1, 'gating', false))).toMatchObject({ outcome: 'entered', state: 'merged' });
+  });
+  it('parks ambiguous merge, never waits, when the merged head is a commit the forge cannot compare (real adapter answer)', async () => {
+    const world = await makeWorld({ read: mergedRead({ headSha: 'e'.repeat(40) }), contains: 'unknown-commit' });
+    const runId = await addRun(world, 1, 'gating', false);
+    expect(await advance(world, runId)).toMatchObject({ outcome: 'parked', reason: 'ambiguous' });
+    expect(world.stats.ancestryCalls).toBe(3);
+    expect(world.stats.stops).toEqual([]);
+  });
+
+  it('ignores a same-named branch from a fork and a listed pull request whose number is not the recorded one', async () => {
+    const fork = await makeWorld({ read: mergedRead({ isCrossRepository: true }) });
+    const forkRun = await addRun(fork, 1, 'fixing', true);
+    expect((await advance(fork, forkRun)).outcome).not.toBe('acted');
+    expect(fork.stats.stops).toEqual([]);
+    const other = await makeWorld();
+    const recorded = await addRun(other, 1, 'fixing', true, { prNumber: 10 });
+    await advance(other, recorded);
+    expect(other.stats.stops).toEqual([]);
+    expect(other.stats.reads).toEqual([]);
+    const same = await makeWorld();
+    const matching = await addRun(same, 1, 'fixing', true, { prNumber: 9 });
+    expect(await advance(same, matching)).toMatchObject({ outcome: 'acted', step: 'stop' });
+  });
+
+  it('lists from the pass time minus a day and renews the memo after a minute of pass time', async () => {
+    const world = await makeWorld({ list: { outcome: 'listed', pullRequests: [] } });
+    const runId = await addRun(world, 1, 'gating', false);
+    await advance(world, runId, '2026-10-27T10:01:00.000Z');
+    expect(world.stats.sinces).toEqual(['2026-10-26T10:01:00.000Z']);
+    await advance(world, runId, '2026-10-27T10:01:30.000Z');
+    expect(world.stats.lists).toBe(1);
+    await advance(world, runId, '2026-10-27T10:02:30.000Z');
+    expect(world.stats.lists).toBe(2);
+    await advance(world, runId, '2026-10-27T10:00:00.000Z');
+    expect(world.stats.lists).toBe(3);
+  });
+
+  it('releases the work order, the reservation and ends merged once, with the work-order release wired', async () => {
+    const world = await makeWorld();
+    const orders = new Map<string, WorkOrderRecord>();
+    const saves: string[] = [];
+    const reservations: { attemptId: string }[] = [{ attemptId: SECOND + 1 }];
+    const base = { ...world.deps.stopAttempt } as { stopAttempt: NonNullable<AdvanceLaneRunDependencies['stopAttempt']>['stopAttempt'] };
+    world.deps = {
+      ...world.deps,
+      executionJournal: Object.assign(new ExecutionJournalAdapter(), { listActiveReservations: async () => reservations as never }),
+      stopAttempt: {
+        stopAttempt: async (request) => {
+          reservations.length = 0;
+          return base.stopAttempt(request);
+        },
+      },
+      workOrderRelease: {
+        findWorkOrderById: async (id) => orders.get(id) ?? null,
+        saveWorkOrder: async (record) => {
+          orders.set(record.id, record);
+          saves.push(record.state);
+        },
+      },
+    };
+    orders.set('wo-example-1', { id: 'wo-example-1', state: 'approved', revision: 1, updatedAtIso: NOW } as unknown as WorkOrderRecord);
+    const runId = await addRun(world, 1, 'fixing', true);
+    expect(await advance(world, runId)).toMatchObject({ outcome: 'acted', step: 'stop' });
+    expect(reservations).toEqual([]);
+    expect(await advance(world, runId)).toMatchObject({ outcome: 'entered', state: 'merged' });
+    expect(orders.get('wo-example-1')?.state).toBe('merged');
+    expect(saves).toEqual(['merged']);
   });
 });

@@ -758,13 +758,14 @@ const MERGED_CONFIRMED_STATES: readonly LaneRunStateValue[] = [
 ];
 
 /**
- * REM-MERGEDRUN: whether a confirmed merged PR may decide this run. Not under a halt, not for `ready` or a terminal
+ * REM-MERGEDRUN: whether a confirmed merged PR may decide this run. Not under a halt or a recorded stop, not for `ready` or a terminal
  * state, not while an unread intent of another step is pending (it reconciles first, as under G3f; an unread gate
  * intent therefore delays the rule until that gate answers), not while a started dispatch is unreconciled (G4j), and
  * never for a park with an open owner question other than the owner-merge one. Total; never throws.
  */
 function mergedConfirmedMayDecide(record: LaneRunRecord, facts: LaneRunFacts): boolean {
-  if (facts.halted || facts.pr === null || facts.pr.state !== 'merged' || facts.pr.mergedConfirmed !== true) {
+  // An operator stop always wins: the stop rules decide while a stop is recorded.
+  if (facts.halted || facts.stopMode !== null || facts.pr === null || facts.pr.state !== 'merged' || facts.pr.mergedConfirmed !== true) {
     return false;
   }
   if (!MERGED_CONFIRMED_STATES.includes(facts.state)) {
@@ -1884,13 +1885,16 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
     if (mergedConfirmedMayDecide(record, facts) && facts.pr !== null) {
       const live = facts.attempt !== null && (facts.attempt.phase === 'dispatching' || facts.attempt.phase === 'running' || facts.attempt.phase === 'blocked');
       if (live && facts.attempt !== null) {
-        return stopAct(facts.attempt, wait('stop-unconfirmed'));
+        // Out of stop attempts: park visibly, as the force path does; a parked run cannot park again, so it waits.
+        return stopAct(facts.attempt, facts.state === 'parked' ? wait('stop-unconfirmed') : park('stop-unconfirmed', null));
       }
       if (facts.pr.carry === 'carried') {
         return enter('merged');
       }
       if (facts.state !== 'parked') {
-        return facts.pr.carry === 'answered-false' ? park('ambiguous', 'merge') : WAIT_FACTS_INCONSISTENT;
+        // No carry (answered false) and no answer (a head the forge cannot compare, read again at most three
+        // times) both park for a person, as CT-2b does: never a wait that lasts until the park ages out.
+        return park('ambiguous', 'merge');
       }
     }
 

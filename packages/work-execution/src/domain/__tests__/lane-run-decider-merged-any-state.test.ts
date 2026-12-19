@@ -68,15 +68,15 @@ describe('a confirmed merged pull request in any acting state', () => {
         const decision = decide(state, { attempt: attemptFact({ phase }) });
         expect(decision).toMatchObject({ kind: 'act', step: 'stop' });
       }
-      expect(decide(state, { attempt: attemptFact({ phase: 'running', stopsIssued: LANE_RUN_MAX_RETRY + 1 }) })).toEqual({
-        kind: 'wait', reason: 'stop-unconfirmed',
+      expect(decide(state, { attempt: attemptFact({ phase: 'running', stopsIssued: LANE_RUN_MAX_RETRY + 1 }) })).toMatchObject({
+        kind: 'park', reason: 'stop-unconfirmed',
       });
     },
   );
 
-  it('parks ambiguous merge when the merged pull request does not carry the head, and waits when the ancestry is unavailable', () => {
+  it('parks ambiguous merge when the merged pull request does not carry the head or the ancestry is unavailable', () => {
     expect(decide('fixing', { pr: mergedPr('answered-false') })).toMatchObject({ kind: 'park', reason: 'ambiguous', qualifier: 'merge' });
-    expect(decide('gating', { pr: mergedPr('unavailable') })).toEqual({ kind: 'wait', reason: 'facts-inconsistent' });
+    expect(decide('gating', { pr: mergedPr('unavailable') })).toMatchObject({ kind: 'park', reason: 'ambiguous', qualifier: 'merge' });
   });
 
   it('changes nothing for an unconfirmed merge, a halt, an unread foreign intent, ready and a terminal state', () => {
@@ -88,6 +88,22 @@ describe('a confirmed merged pull request in any acting state', () => {
     expect(decide('ready')).toEqual(decide('ready', { pr: null }));
     expect(decide('merged')).toEqual({ kind: 'done' });
     expect(decide('stopped')).toEqual({ kind: 'done' });
+  });
+
+  it('lets an operator stop decide instead: no merged-confirmed decision under a stop mode', () => {
+    for (const stopMode of ['graceful', 'force'] as const) {
+      for (const state of ['fixing', 'gating', 'dispatching'] as const) {
+        const withMerge = decide(state, { stopMode, attempt: attemptFact({ phase: 'running' }) });
+        const without = decide(state, { stopMode, attempt: attemptFact({ phase: 'running' }), pr: null });
+        expect(withMerge).toEqual(without);
+      }
+    }
+  });
+
+  it('waits visibly, not by parking again, when a parked run\'s stop attempts are used up', () => {
+    const rec = record({ parked: { reason: 'step-refused', qualifier: 'gate', parkedFrom: 'gating', questionId: null }, parkCount: 1 });
+    const out = nextLaneRunAction(rec, facts('parked', { attempt: attemptFact({ phase: 'running', stopsIssued: LANE_RUN_MAX_RETRY + 1 }) }), NOW);
+    expect(out).toEqual({ kind: 'wait', reason: 'stop-unconfirmed' });
   });
 
   it('reconciles a started prepared dispatch before the merged rule', () => {
