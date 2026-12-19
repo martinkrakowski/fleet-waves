@@ -27,6 +27,25 @@ import { snapshotPlainData, type IsProxy, type PlainDataLimits } from '@fleet/sh
  * part of this file's start path yet.
  */
 
+/**
+ * The shell functions every script that reads a job directory or a marker goes through: one opens a job directory,
+ * one reads a marker, and two test for a marker's presence. Shared by every script that reads job state.
+ */
+export const JOB_READ_FUNCTIONS = String.raw`# One function opens a job directory and one reads a marker; every read below goes through them, so no read can
+# forget the checks: a job directory is a real directory (never a link) under an own name pattern, and a marker is a
+# real file (never a link, never a FIFO or device) of at most 4096 bytes.
+job_ok() { printf %s "$1" | grep -Eq '^[0-9a-f]{24}-(c[0-9]{1,6}|install)$' && [ -d "$root/$1" ] && [ ! -L "$root/$1" ]; }
+marker() {
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  _ms=$(wc -c < "$1" 2>/dev/null) || return 1
+  [ "$_ms" -le 4096 ] 2>/dev/null || return 1
+  cat "$1" 2>/dev/null
+}
+odd() { [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; }
+has() { [ -f "$1" ] && [ ! -L "$1" ]; }
+any() { [ -e "$1" ] || [ -L "$1" ]; }
+`;
+
 /** The reserved job role of the supervisor; the existing job-reference patterns match it. */
 export const SEQUENCE_SUPERVISOR_ROLE = 'c900';
 
@@ -48,7 +67,7 @@ export const SEQUENCE_DEADLINE_SLACK_SECONDS = 60;
  * installed. Arguments: job directory, limit seconds, deadline, job ref, ptrace-scope file, the MAC script, python3,
  * timeout, then the command.
  */
-const SEQUENCE_WRAPPER = String.raw`d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
+export const SEQUENCE_WRAPPER_SCRIPT = String.raw`d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
 exec 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-
 read key
 exec </dev/null
@@ -72,11 +91,11 @@ exit "$rc"`;
  * the keys then live only in the supervisor's own non-exported variables (memory a descendant cannot read while
  * the ptrace scope is 1 or more) and each is unset as soon as its command has been started.
  */
-const SEQUENCE_SUPERVISOR = String.raw`sdir=$1; root=$2; seq=$3; runid=$4; head=$5; n=$6; pfile=$7; tmo=$8; py3=$9
+export const SEQUENCE_SUPERVISOR_SCRIPT = String.raw`sdir=$1; root=$2; seq=$3; runid=$4; head=$5; n=$6; pfile=$7; tmo=$8; py3=$9
 shift 9; git=$1; wrapper=$2; shift 2
 exec 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-
 ulimit -c 0
-py='import sys,hmac,hashlib;k,m=sys.stdin.read().split("\n",1);print(hmac.new(k.encode(),m.encode(),hashlib.sha256).hexdigest())'
+${JOB_READ_FUNCTIONS}py='import sys,hmac,hashlib;k,m=sys.stdin.read().split("\n",1);print(hmac.new(k.encode(),m.encode(),hashlib.sha256).hexdigest())'
 if ! { echo $$ >"$sdir/pid.tmp" && mv "$sdir/pid.tmp" "$sdir/pid"; }; then exit 1; fi
 end() { printf '%s %s %s\n' "$1" "$(date +%s)" "$2" >"$sdir/ended.tmp" && mv "$sdir/ended.tmp" "$sdir/ended"; }
 i=0
@@ -109,7 +128,7 @@ worktree=$WT
 i=0
 while [ "$i" -lt "$n" ]; do
   ref=$1; secs=$2; argc=$3; shift 3
-  if [ -e "$sdir/stop" ]; then end stopped "$i"; exit 0; fi
+  if any "$sdir/stop"; then end stopped "$i"; exit 0; fi
   cur=$("$git" -C "$worktree" rev-parse HEAD 2>/dev/null)
   if [ "$cur" != "$head" ]; then end head-moved "$i"; exit 0; fi
   if ! mkdir -m 700 -- "$root/$ref" 2>/dev/null; then end refused "$i"; exit 0; fi
@@ -137,8 +156,8 @@ exit 0`;
 const SEQUENCE_STOP_FUNCTIONS = String.raw`MISMATCH=0; KILLED=0; LEFT=0; TOTLEFT=0
 cmdline_holds() { [ -r "/proc/$1/cmdline" ] && tr "\000" "\n" < "/proc/$1/cmdline" | grep -qxF -- "$2"; }
 live_dir() { _ld=$1
-  [ -f "$_ld/pid" ] && [ ! -L "$_ld/pid" ] || return 1
-  _lp=$(cat "$_ld/pid" 2>/dev/null)
+  has "$_ld/pid" || return 1
+  _lp=$(marker "$_ld/pid") || return 1
   case $_lp in ''|0*|*[!0-9]*) return 1;; esac
   kill -0 "$_lp" 2>/dev/null || return 1
   cmdline_holds "$_lp" "$_ld"
@@ -152,11 +171,11 @@ kill_session() { _ks=$1
     if [ "$4" = "$_ks" ]; then kill -s KILL "$_pn" 2>/dev/null; fi
   done
 }
-finished_dir() { [ -f "$1/exit" ] || [ -f "$1/ended" ] || [ -f "$1/timed-out" ]; }
+finished_dir() { has "$1/exit" || has "$1/ended" || has "$1/timed-out"; }
 stop_dir() { _sd=$1
-  [ -f "$_sd/pid" ] && [ ! -L "$_sd/pid" ] || return 0
+  has "$_sd/pid" || return 0
   finished_dir "$_sd" && return 0
-  _sp=$(cat "$_sd/pid" 2>/dev/null)
+  _sp=$(marker "$_sd/pid") || return 0
   case $_sp in ''|0*|*[!0-9]*) return 0;; esac
   kill -0 "$_sp" 2>/dev/null || return 0
   if ! cmdline_holds "$_sp" "$_sd"; then MISMATCH=1; return 0; fi
@@ -165,22 +184,24 @@ stop_dir() { _sd=$1
   KILLED=$((KILLED + 1))
 }
 stop_pass() { _h=$1; _sup=$root/$_h-c900
-  if [ -d "$_sup" ] && [ ! -L "$_sup" ]; then
+  if job_ok "$_h-c900"; then
     # The marker is created only when nothing is there (never through a symlink, never opening a FIFO).
-    if [ ! -e "$_sup/stop" ] && [ ! -L "$_sup/stop" ]; then : > "$_sup/stop" 2>/dev/null; fi
+    if ! any "$_sup/stop"; then : > "$_sup/stop" 2>/dev/null; fi
     stop_dir "$_sup"
   fi
   for _d in "$root"/"$_h"-*; do
-    [ -d "$_d" ] && [ ! -L "$_d" ] || continue
+    _id=$(basename -- "$_d")
+    job_ok "$_id" || continue
     [ "$_d" = "$_sup" ] && continue
     stop_dir "$_d"
   done
 }
 count_left() { _h=$1; LEFT=0; _now=$(date +%s)
   for _d in "$root"/"$_h"-*; do
-    [ -d "$_d" ] && [ ! -L "$_d" ] || continue
+    _id=$(basename -- "$_d")
+    job_ok "$_id" || continue
     finished_dir "$_d" && continue
-    if [ -e "$_d/pid" ] || [ -L "$_d/pid" ]; then
+    if any "$_d/pid"; then
       # A pid file that is not a regular file names nothing that can be stopped; it is not counted.
       if live_dir "$_d"; then LEFT=$((LEFT + 1)); fi
     else
@@ -202,7 +223,7 @@ stop_hash() { _hh=$1; _i=0
 `;
 
 /** The stop script: state root (empty: default), then the 24-hex key hash. Prints `STOP <killed> <mismatch> <left>`. */
-const SEQUENCE_STOP = SEQUENCE_STOP_FUNCTIONS + String.raw`root=$1; hash=$2
+export const SEQUENCE_STOP_SCRIPT = JOB_READ_FUNCTIONS + SEQUENCE_STOP_FUNCTIONS + String.raw`root=$1; hash=$2
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
@@ -221,14 +242,14 @@ echo "STOP $KILLED $MISMATCH $TOTLEFT"`;
  * builtin, and unsets them on every path. Prints one line: `RUNNING <start> <deadline>`, `ENDED <start> <deadline>`
  * (a re-attach to a sequence that already ended), or one refusal word.
  */
-const SEQUENCE_START = SEQUENCE_STOP_FUNCTIONS + String.raw`root=$1; seq=$2; runid=$3; head=$4; n=$5; pfile=$6; dirs=$7; sup=$8; wrapper=$9
+export const SEQUENCE_START_SCRIPT = SEQUENCE_STOP_FUNCTIONS + String.raw`root=$1; seq=$2; runid=$3; head=$4; n=$5; pfile=$6; dirs=$7; sup=$8; wrapper=$9
 shift 9
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
 fi
 now=$(date +%s)
-tmo=; py3=; git=
+${JOB_READ_FUNCTIONS}tmo=; py3=; git=
 for d in $dirs; do [ -z "$tmo" ] && [ -x "$d/timeout" ] && tmo=$d/timeout; done
 for d in $dirs; do [ -z "$py3" ] && [ -x "$d/python3" ] && py3=$d/python3; done
 for d in $dirs; do [ -z "$git" ] && [ -x "$d/git" ] && git=$d/git; done
@@ -267,11 +288,12 @@ if ! mkdir -m 700 -- "$wl" 2>/dev/null; then
 fi
 trap 'rmdir -- "$wl" 2>/dev/null' EXIT
 for o in "$root"/*-c900; do
-  [ -d "$o" ] && [ ! -L "$o" ] || continue
-  oh=$(basename -- "$o" | cut -c1-24)
+  oid=$(basename -- "$o")
+  job_ok "$oid" || continue
+  oh=$(printf %s "$oid" | cut -c1-24)
   [ "$oh" != "$myhash" ] || continue
-  [ -f "$o/plan" ] && [ ! -L "$o/plan" ] || continue
-  { read -r _on owt < "$o/plan"; } 2>/dev/null || continue
+  pl=$(marker "$o/plan") || continue
+  owt=$(printf %s "$pl" | cut -d' ' -f2-)
   [ "$owt" = "$WT" ] || continue
   stop_hash "$oh"
 done
@@ -292,17 +314,33 @@ if mkdir -m 700 -- "$sdir" 2>/dev/null; then
   exit 0
 fi
 i=0; while [ "$i" -lt "$n" ]; do eval "unset k$i"; i=$((i + 1)); done
-# A linked supervisor directory is foreign: refused before any marker in it is read.
-if [ -L "$sdir" ] || [ ! -d "$sdir" ]; then echo EXISTS; exit 0; fi
-mrun=
-j=0; while [ ! -f "$sdir/meta" ] && [ "$j" -lt 10 ]; do sleep 0.2; j=$((j + 1)); done
-if [ -f "$sdir/meta" ] && [ ! -L "$sdir/meta" ]; then read mstart mdead mrun _rest < "$sdir/meta"; fi
-if [ -n "$mrun" ] && [ "$mrun" = "$runid" ]; then
-  if [ -L "$sdir/ended" ] || { [ -e "$sdir/ended" ] && [ ! -f "$sdir/ended" ]; }; then echo ERROR; exit 0; fi
-  if [ -f "$sdir/ended" ]; then echo "ENDED $mstart $mdead"; else echo "RUNNING $mstart $mdead"; fi
-  exit 0
+# Re-attach (the directory exists). RUNNING only when this run's own readable meta AND plan are there and the supervisor
+# is alive and verified (its command line holds the directory), or the start is inside the 10 s grace measured from
+# the meta's own start time; ENDED when it ended; EXISTS for a foreign, linked or odd directory; anything else
+# NOTRUNNING, which leaves the decision to the caller (a leftover is cleared by the stop, never started beside).
+job_ok "$seq" || { echo EXISTS; exit 0; }
+j=0; while ! marker "$sdir/meta" >/dev/null && [ "$j" -lt 10 ]; do sleep 0.2; j=$((j + 1)); done
+mm=$(marker "$sdir/meta") || { echo EXISTS; exit 0; }
+set -f; set -- $mm; mstart=$1; mdead=$2; mrun=$3; set +f
+[ -n "$mrun" ] && [ "$mrun" = "$runid" ] || { echo EXISTS; exit 0; }
+case "$mstart$mdead" in ''|*[!0-9]*) echo EXISTS; exit 0;; esac
+for mf in pid ended stop plan; do
+  if odd "$sdir/$mf"; then echo EXISTS; exit 0; fi
+done
+if has "$sdir/ended"; then echo "ENDED $mstart $mdead"; exit 0; fi
+pp=$(marker "$sdir/plan") || { echo "NOTRUNNING $mstart $mdead"; exit 0; }
+set -f; set -- $pp; pn=$1; set +f
+[ "$pn" = "$n" ] || { echo "NOTRUNNING $mstart $mdead"; exit 0; }
+sp=
+if has "$sdir/pid"; then sp=$(marker "$sdir/pid") || sp=; fi
+if [ -n "$sp" ]; then
+  case $sp in *[!0-9]*) sp=;; esac
 fi
-echo EXISTS`;
+if [ -n "$sp" ] && kill -0 "$sp" 2>/dev/null && [ -r "/proc/$sp/cmdline" ] && tr "\000" "\n" < "/proc/$sp/cmdline" | grep -qxF -- "$sdir"; then
+  echo "RUNNING $mstart $mdead"; exit 0
+fi
+if [ -z "$sp" ] && ! has "$sdir/pid" && [ "$now" -lt $((mstart + 10)) ]; then echo "RUNNING $mstart $mdead"; exit 0; fi
+echo "NOTRUNNING $mstart $mdead"`;
 
 const JOB_REF = /^[0-9a-f]{24}-c(0|[1-9][0-9]{0,2})$/;
 const SEQUENCE_REF = new RegExp('^[0-9a-f]{24}-' + SEQUENCE_SUPERVISOR_ROLE + '$');
@@ -346,6 +384,8 @@ export type SequenceStartResult =
    * two hours), when it is stopped by key hash, or after the start lock's two minutes.
    */
   | { readonly ok: false; readonly reason: 'previous-sequence-running' }
+  /** A repeated start found this run's directory but nothing alive behind it; nothing was started (the stop clears leftovers). */
+  | { readonly ok: false; readonly reason: 'sequence-not-running' }
   /** A repeated start of a sequence that already ended: the read states say what ran; nothing was started. */
   | { readonly ok: false; readonly reason: 'sequence-ended' }
   | { readonly ok: false; readonly reason: 'host-unreachable' };
@@ -476,7 +516,7 @@ export function sequenceStartArgs(
     argv: [
       'sh',
       '-c',
-      SEQUENCE_START,
+      SEQUENCE_START_SCRIPT,
       'fleet-gate-seq-start',
       root,
       sequenceSupervisorRef(request.keyHash),
@@ -485,8 +525,8 @@ export function sequenceStartArgs(
       String(request.commands.length),
       ptraceScopeFile,
       toolDirs.join(' '),
-      SEQUENCE_SUPERVISOR,
-      SEQUENCE_WRAPPER,
+      SEQUENCE_SUPERVISOR_SCRIPT,
+      SEQUENCE_WRAPPER_SCRIPT,
       ...spec,
       request.worktree,
     ],
@@ -498,6 +538,7 @@ export function sequenceStartArgs(
 export type ParsedSequenceStart =
   | { readonly kind: 'RUNNING'; readonly startedAtMs: number; readonly deadlineMs: number }
   | { readonly kind: 'ENDED'; readonly startedAtMs: number; readonly deadlineMs: number }
+  | { readonly kind: 'NOTRUNNING' }
   | { readonly kind: 'NOTOOLS' | 'NOPTRACE' | 'ROOT' | 'EXISTS' | 'KEYS' | 'BUSY' | 'ERROR' };
 
 export function parseSequenceStartLine(stdout: string): ParsedSequenceStart | null {
@@ -505,6 +546,9 @@ export function parseSequenceStartLine(stdout: string): ParsedSequenceStart | nu
   const running = /^RUNNING (\d{1,12}) (\d{1,12})$/.exec(line);
   if (running !== null) {
     return { kind: 'RUNNING', startedAtMs: Number(running[1]) * 1000, deadlineMs: Number(running[2]) * 1000 };
+  }
+  if (/^NOTRUNNING \d{1,12} \d{1,12}$/.test(line)) {
+    return { kind: 'NOTRUNNING' };
   }
   const ended = /^ENDED (\d{1,12}) (\d{1,12})$/.exec(line);
   if (ended !== null) {
@@ -538,6 +582,8 @@ export function sequenceStartResult(parsed: ParsedSequenceStart | null): Sequenc
       return { ok: false, reason: 'previous-sequence-running' };
     case 'ENDED':
       return { ok: false, reason: 'sequence-ended' };
+    case 'NOTRUNNING':
+      return { ok: false, reason: 'sequence-not-running' };
   }
 }
 
@@ -557,7 +603,7 @@ export type SequenceStopResult =
 
 /** The argv of one stop by key hash. Only called with a 24-hex key hash. */
 export function sequenceStopArgs(root: string, keyHash: string): readonly string[] {
-  return ['sh', '-c', SEQUENCE_STOP, 'fleet-gate-stop', root, keyHash];
+  return ['sh', '-c', SEQUENCE_STOP_SCRIPT, 'fleet-gate-stop', root, keyHash];
 }
 
 /** Maps the stop script's one answer line onto the typed result; anything else is an unreachable host. */

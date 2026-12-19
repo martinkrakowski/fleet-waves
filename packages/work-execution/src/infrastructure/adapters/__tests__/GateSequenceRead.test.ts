@@ -21,7 +21,9 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
-import { DetachedGateJobs, POLL_SCRIPT, STATUS_SCRIPT, type DetachedPollRequest } from '../DetachedGateJobs.helper.js';
+import * as detachedModule from '../DetachedGateJobs.helper.js';
+import { DetachedGateJobs, type DetachedPollRequest } from '../DetachedGateJobs.helper.js';
+import * as sequenceModule from '../GateSequence.helper.js';
 import { sequenceSupervisorRef, type SequenceCommand } from '../GateSequence.helper.js';
 import { HostdExecutor } from '../HostdExecutor.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
@@ -242,26 +244,55 @@ describe('GateSequence read states', () => {
     expect(batch.ok && batch.statuses.get(ref(2))?.state).toBe('QUEUED');
   }, 30_000);
 
-  it('reads no marker in either script except through the open and marker functions', () => {
-    for (const [name, script] of [['poll', POLL_SCRIPT], ['status', STATUS_SCRIPT]] as const) {
+  it('reads no marker in any script of the helper files except through the open and marker functions', () => {
+    // Every exported script constant is enumerated, so a new script is checked by itself. The two listed here are the
+    // older listing and sweep scripts, which still read markers directly and are to move onto the functions; any
+    // other script, present or future, must pass.
+    const legacy = new Set(['LIST_SCRIPT', 'SWEEP_SCRIPT']);
+    const scripts: [string, string][] = [];
+    for (const module of [detachedModule, sequenceModule] as Record<string, unknown>[]) {
+      for (const [name, value] of Object.entries(module)) {
+        if (name.endsWith('_SCRIPT') && typeof value === 'string') {
+          scripts.push([name, value]);
+        }
+      }
+    }
+    expect(scripts.map(([name]) => name).sort()).toEqual(
+      [
+        'LIST_SCRIPT',
+        'POLL_SCRIPT',
+        'SEQUENCE_START_SCRIPT',
+        'SEQUENCE_STOP_SCRIPT',
+        'SEQUENCE_SUPERVISOR_SCRIPT',
+        'SEQUENCE_WRAPPER_SCRIPT',
+        'STATUS_SCRIPT',
+        'SWEEP_SCRIPT',
+      ].filter((name) => scripts.some(([found]) => found === name)),
+    );
+    expect(scripts.length).toBeGreaterThanOrEqual(7);
+    const markerName = '(pid|meta|plan|exit|ended|stop|timed-out)';
+    const forbidden = [
+      new RegExp(`\\[ -[a-zA-Z] "\\$[A-Za-z_]+\\/${markerName}"`),
+      /\[ -d "\$(?!root")[A-Za-z_]+" \]/,
+      new RegExp(`< "\\$[A-Za-z_]+\\/${markerName}"`),
+      new RegExp(`\\bcat "\\$[A-Za-z_]+\\/${markerName}"`),
+      /\[ -[a-zA-Z] "\$root\/\$sh-c/,
+    ];
+    for (const [name, script] of scripts) {
+      if (legacy.has(name)) {
+        continue;
+      }
       const stripped = script.replace(/# One function opens[\s\S]*?\nany\(\) [^\n]*\n/, '');
-      expect(stripped.length, name).toBeLessThan(script.length);
-      const forbidden = [
-        /\[ -[a-zA-Z] "\$(dir|sdir|sup)\//,
-        /\[ -d "\$(dir|sdir|sup)" \]/,
-        /< "\$(dir|sdir|sup)\//,
-        /\bcat "\$(dir|sdir|sup)\//,
-        /\[ -[a-zA-Z] "\$root\/\$sh-c/,
-        /\bread [^\n]*< "\$/,
-      ];
       for (const line of stripped.split('\n')) {
         for (const pattern of forbidden) {
-          // The only reads of a marker through a bare redirect are the wrapper's own key and the ptrace file.
-          if (line.includes('read key') || line.includes('"$pf"') || line.includes('"$pfile"')) {
-            continue;
-          }
           expect(pattern.test(line), `${name}: ${line.trim()}`).toBe(false);
         }
+      }
+    }
+    // The shared functions really are in the scripts that read markers.
+    for (const [name, script] of scripts) {
+      if (['POLL_SCRIPT', 'STATUS_SCRIPT', 'SEQUENCE_START_SCRIPT', 'SEQUENCE_STOP_SCRIPT', 'SEQUENCE_SUPERVISOR_SCRIPT'].includes(name)) {
+        expect(script, name).toContain(sequenceModule.JOB_READ_FUNCTIONS);
       }
     }
   });

@@ -60,6 +60,7 @@ import {
   type GatePollVerbOutcome,
 } from './GateJobVerb.helper.js';
 import {
+  JOB_READ_FUNCTIONS,
   snapshotKeyHashRequest,
   snapshotSequenceStart,
   parseSequenceStartLine,
@@ -93,19 +94,7 @@ if [ -z "$root" ]; then
 fi
 dir=$root/$id
 now=$(date +%s)
-# One function opens a job directory and one reads a marker; every read below goes through them, so no read can
-# forget the checks: a job directory is a real directory (never a link) under an own name pattern, and a marker is a
-# real file (never a link, never a FIFO or device) of at most 4096 bytes.
-job_ok() { printf %s "$1" | grep -Eq '^[0-9a-f]{24}-(c[0-9]{1,6}|install)$' && [ -d "$root/$1" ] && [ ! -L "$root/$1" ]; }
-marker() {
-  [ -f "$1" ] && [ ! -L "$1" ] || return 1
-  _ms=$(wc -c < "$1" 2>/dev/null) || return 1
-  [ "$_ms" -le 4096 ] 2>/dev/null || return 1
-  cat "$1" 2>/dev/null
-}
-odd() { [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; }
-has() { [ -f "$1" ] && [ ! -L "$1" ]; }
-any() { [ -e "$1" ] || [ -L "$1" ]; }
+${JOB_READ_FUNCTIONS}
 alive() {
   [ -n "$pid" ] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
@@ -215,7 +204,8 @@ echo "RUNNING $start $deadline"`;
  * carries no run id), and nothing when the root does not exist. It writes, signals and reads nothing but
  * each job's `meta`, `timed-out`, `exit` and `pid` entries; the key is never read.
  */
-const LIST_SCRIPT = String.raw`root=$1
+/** The remote listing script; exported so a test can enumerate every script. */
+export const LIST_SCRIPT = String.raw`root=$1
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
@@ -263,19 +253,7 @@ if [ -z "$root" ]; then
 fi
 [ -d "$root" ] || exit 0
 now=$(date +%s)
-# One function opens a job directory and one reads a marker; every read below goes through them, so no read can
-# forget the checks: a job directory is a real directory (never a link) under an own name pattern, and a marker is a
-# real file (never a link, never a FIFO or device) of at most 4096 bytes.
-job_ok() { printf %s "$1" | grep -Eq '^[0-9a-f]{24}-(c[0-9]{1,6}|install)$' && [ -d "$root/$1" ] && [ ! -L "$root/$1" ]; }
-marker() {
-  [ -f "$1" ] && [ ! -L "$1" ] || return 1
-  _ms=$(wc -c < "$1" 2>/dev/null) || return 1
-  [ "$_ms" -le 4096 ] 2>/dev/null || return 1
-  cat "$1" 2>/dev/null
-}
-odd() { [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; }
-has() { [ -f "$1" ] && [ ! -L "$1" ]; }
-any() { [ -e "$1" ] || [ -L "$1" ]; }
+${JOB_READ_FUNCTIONS}
 alive() {
   [ -n "$pid" ] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
@@ -352,7 +330,8 @@ echo "END $n"
  *
  * The script text is a template literal: it must never contain a dollar-brace sequence.
  */
-const SWEEP_SCRIPT = String.raw`root=$1; keep=$2; max=$3; dry=$4; enforce=$5; shift 5
+/** The remote sweep script; exported so a test can enumerate every script. */
+export const SWEEP_SCRIPT = String.raw`root=$1; keep=$2; max=$3; dry=$4; enforce=$5; shift 5
 rf=
 if [ "$enforce" -eq 1 ]; then
   rf=$(mktemp) || exit 1
