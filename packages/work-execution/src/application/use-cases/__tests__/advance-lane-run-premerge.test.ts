@@ -700,6 +700,24 @@ describe('AdvanceLaneRunUseCase premerge act (KS7a-2)', () => {
       expect(requests).toHaveLength(0);
     });
 
+    it('a busy base key then an unparseable first retry asks the review again on the next free key and never repeats silently', async () => {
+      const { harness, requests, run } = await requestingHarness(() => ({ outcome: 'no-receipt', reason: 'review-unavailable', detail: 'timeout' }));
+      await appendIntent(harness, stepKey(0, null), null, NOW);
+      await appendResult(harness, stepKey(0, null), 'completed', 'seat-busy', NOW);
+      await appendIntent(harness, stepKey(0, 1), null, NOW);
+      await appendResult(harness, stepKey(0, 1), 'completed', 'review-unknown', NOW);
+      const before = (await harness.runJournal.listForRun(RUN_ID)).length;
+      const first = await run();
+      // Both used keys are skipped: the review goes out under /retry2.
+      expect(first).toMatchObject({ outcome: 'acted', step: 'pre-merge', key: stepKey(0, 2) });
+      expect(requests).toHaveLength(1);
+      expect((await harness.runJournal.listForRun(RUN_ID)).length).toBeGreaterThan(before);
+      for (let pass = 0; pass < 3; pass += 1) {
+        const next = await run();
+        expect(next).not.toMatchObject({ outcome: 'refused' });
+      }
+    });
+
     it('a dropped request is re-requested, never a silent pending post; a failed receipt is never a pass', async () => {
       let calls = 0;
       const { harness, requests, run } = await requestingHarness(() => {
