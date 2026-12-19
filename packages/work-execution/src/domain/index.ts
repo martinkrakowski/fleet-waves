@@ -12,7 +12,6 @@ export * from "./authority-event-erasure.js";
 export * from "./authority-event-mapping.js";
 export * from "./authority-event-org-export.js";
 export * from "./auto-merge.js";
-export * from "./auto-review-selection.js";
 export * from "./backfill-links.js";
 export * from "./base-branch.js";
 export * from "./base-branch-ci.js";
