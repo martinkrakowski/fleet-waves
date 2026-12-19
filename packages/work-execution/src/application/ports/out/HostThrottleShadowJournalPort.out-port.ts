@@ -71,15 +71,30 @@ export interface HostThrottleShadowRow {
 export interface HostThrottleShadowQuery {
   /** Only rows recorded at or after this zoned ISO time. */
   readonly sinceIso?: string;
-  /** Only rows recorded before this zoned ISO time (exclusive), so a replay can page backwards. */
+  /**
+   * Only rows recorded at or before this zoned ISO time, so a replay can page backwards. With
+   * `skipAtUntil` the newest rows of exactly this time are left out too.
+   */
   readonly untilIso?: string;
+  /**
+   * How many of the newest rows recorded at exactly `untilIso` were already read: a page cursor that
+   * also orders within one time. Needs `untilIso`.
+   */
+  readonly skipAtUntil?: number;
   /** Only rows of this host. */
   readonly hostName?: string;
   /**
-   * Newest rows kept, 1 to 500; default 100. When more rows match, the answer says `truncated`; the
-   * next older page is the same query with `untilIso` set to the oldest returned row's time.
+   * Newest rows kept, 1 to 500; default 100. When more rows match, the answer says `truncated` and
+   * carries `next`: the same query with `untilIso` and `skipAtUntil` set to it reads the next older
+   * page, with no row skipped or repeated even when many rows share one time.
    */
   readonly max?: number;
+}
+
+/** The cursor of the next older page of a cut list. */
+export interface HostThrottleShadowPageCursor {
+  readonly untilIso: string;
+  readonly skipAtUntil: number;
 }
 
 export type HostThrottleShadowAppendRefusalCode =
@@ -112,6 +127,8 @@ export type HostThrottleShadowListResult =
       readonly rows: readonly HostThrottleShadowRow[];
       /** True when older matching rows exist that were left out because of `max`. */
       readonly truncated: boolean;
+      /** Present exactly when `truncated`: the cursor of the next older page. */
+      readonly next?: HostThrottleShadowPageCursor;
     }
   | { readonly outcome: 'unreadable'; readonly reasonCode: HostThrottleShadowReadRefusalCode };
 

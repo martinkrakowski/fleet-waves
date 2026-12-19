@@ -83,7 +83,8 @@ const SIGNAL_KEYS: readonly string[] = [
   'gateHeldSlots',
 ];
 const REASON_CODES: readonly string[] = ['ok', 'sample-unavailable', 'facts-unavailable'];
-const QUERY_KEYS: readonly string[] = ['sinceIso', 'untilIso', 'hostName', 'max'];
+const QUERY_KEYS: readonly string[] = ['sinceIso', 'untilIso', 'skipAtUntil', 'hostName', 'max'];
+const MAX_SKIP_AT_UNTIL = 1_000_000;
 const HOST_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const PATH_SHAPE_PATTERN = /[/\\]|\.\./;
 const ROW_LIMITS: PlainDataLimits = {
@@ -279,6 +280,7 @@ function parseRow(value: unknown): HostThrottleShadowRow | null {
 interface ParsedQuery {
   readonly sinceIso: string | undefined;
   readonly untilIso: string | undefined;
+  readonly skipAtUntil: number;
   readonly hostName: string | undefined;
   readonly max: number;
 }
@@ -297,12 +299,17 @@ function parseQuery(value: unknown): ParsedQuery | null {
   if (value.untilIso !== undefined && !isZonedIsoDateTime(value.untilIso)) {
     return null;
   }
+  const skip = value.skipAtUntil === undefined ? 0 : value.skipAtUntil;
+  if (!isCount(skip) || skip > MAX_SKIP_AT_UNTIL || (skip > 0 && value.untilIso === undefined)) {
+    return null;
+  }
   if (value.hostName !== undefined && !isHostName(value.hostName)) {
     return null;
   }
   return {
     sinceIso: value.sinceIso as string | undefined,
     untilIso: value.untilIso as string | undefined,
+    skipAtUntil: skip,
     hostName: value.hostName as string | undefined,
     max,
   };
@@ -348,26 +355,48 @@ function parseJournalText(bytes: Buffer): Parsed {
 }
 
 /**
- * The newest `max` rows, oldest first, and whether older matching rows were left out. A page that
- * is cut never ends in the middle of rows that share one time: those rows move to the next page
- * together (unless that would leave this page empty), so paging by the oldest returned time loses
- * and repeats nothing.
+ * The newest `max` matching rows, oldest first, and whether older matching rows were left out. A cut
+ * page carries the cursor of the next older page: the time of its oldest row and how many of the
+ * newest rows of that time are already behind it, so rows that share one time are paged one by one
+ * and no row is skipped or repeated, whatever the page size.
  */
-function pageOf(
-  matched: readonly HostThrottleShadowRow[],
-  max: number,
-): { readonly rows: readonly HostThrottleShadowRow[]; readonly truncated: boolean } {
-  if (matched.length <= max) {
-    return { rows: matched, truncated: false };
+function pageOf(rows: readonly HostThrottleShadowRow[], query: ParsedQuery): PageOf {
+  const sinceMs = query.sinceIso === undefined ? Number.NEGATIVE_INFINITY : Date.parse(query.sinceIso);
+  const untilMs = query.untilIso === undefined ? Number.POSITIVE_INFINITY : Date.parse(query.untilIso);
+  const timeOf = (row: HostThrottleShadowRow): number => Date.parse(row.recordedAtIso);
+  const matched = rows.filter(
+    (row) =>
+      (query.hostName === undefined || row.hostName === query.hostName) &&
+      timeOf(row) >= sinceMs &&
+      timeOf(row) <= untilMs,
+  );
+  // The newest rows of exactly `untilIso` that an earlier page already returned.
+  let remaining = matched.length;
+  let skipped = 0;
+  while (skipped < query.skipAtUntil && remaining > 0 && timeOf(matched[remaining - 1]) === untilMs) {
+    remaining -= 1;
+    skipped += 1;
   }
-  const page = matched.slice(-max);
-  const oldestMs = Date.parse(page[0].recordedAtIso);
-  const sharesOldest = Date.parse(matched[matched.length - max - 1].recordedAtIso) === oldestMs;
-  if (!sharesOldest) {
-    return { rows: page, truncated: true };
+  const eligible = matched.slice(0, remaining);
+  if (eligible.length <= query.max) {
+    return { rows: eligible, truncated: false };
   }
-  const trimmed = page.filter((row) => Date.parse(row.recordedAtIso) !== oldestMs);
-  return { rows: trimmed.length > 0 ? trimmed : page, truncated: true };
+  const page = eligible.slice(-query.max);
+  const oldestMs = timeOf(page[0]);
+  const sameTime = (row: HostThrottleShadowRow): boolean => timeOf(row) === oldestMs;
+  const groupSize = matched.filter(sameTime).length;
+  const olderInGroup = eligible.filter(sameTime).length - page.filter(sameTime).length;
+  return {
+    rows: page,
+    truncated: true,
+    next: { untilIso: page[0].recordedAtIso, skipAtUntil: groupSize - olderInGroup },
+  };
+}
+
+interface PageOf {
+  readonly rows: readonly HostThrottleShadowRow[];
+  readonly truncated: boolean;
+  readonly next?: { readonly untilIso: string; readonly skipAtUntil: number };
 }
 
 export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJournalPort {
@@ -469,19 +498,7 @@ export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJourn
       if (!loaded.ok) {
         return { outcome: 'unreadable', reasonCode: loaded.reasonCode };
       }
-      const sinceMs =
-        checked.sinceIso === undefined ? Number.NEGATIVE_INFINITY : Date.parse(checked.sinceIso);
-      const untilMs =
-        checked.untilIso === undefined ? Number.POSITIVE_INFINITY : Date.parse(checked.untilIso);
-      const matched = loaded.state.rows.filter((row) => {
-        const recordedMs = Date.parse(row.recordedAtIso);
-        return (
-          (checked.hostName === undefined || row.hostName === checked.hostName) &&
-          recordedMs >= sinceMs &&
-          recordedMs < untilMs
-        );
-      });
-      return { outcome: 'listed', ...pageOf(matched, checked.max) };
+      return { outcome: 'listed', ...pageOf(loaded.state.rows, checked) };
     } catch {
       return { outcome: 'unreadable', reasonCode: 'store-unreadable' };
     }
@@ -546,6 +563,7 @@ export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJourn
               reasonCode: restoreFailed ? 'journal-restore-failed' : 'store-unreadable',
             };
           }
+          await this.dropSetAside(target);
           return { outcome: 'appended' };
         },
         { timeoutMs: this.lockTimeoutMs },
@@ -589,22 +607,34 @@ export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJourn
    * one of three things and each has one answer:
    * - a staged `.next` was never acknowledged: it is dropped (a rotation that completed has none);
    * - `.<n>.preserved` is the oldest generation set aside: it goes back to `.<n>` when that slot
-   *   is empty (nothing was shifted, or it is simply the oldest data again), and is otherwise the
-   *   generation a finished rotation evicts, so it is dropped;
-   * - `.<n+1>` is beyond the cap: it is dropped.
+   *   is empty (nothing was shifted, or it is simply the oldest data again); when the slot is
+   *   taken it is the generation a finished rotation evicts, and it goes only after an append
+   *   worked (`dropSetAside`), as does `.<n+1>` (the end of a rotation that worked).
+   * Nothing that holds recorded rows is deleted before the append is known to work.
    */
   private async healRotation(target: string): Promise<void> {
     const oldest = `${target}.${this.maxGenerations}`;
     const preserved = `${oldest}.preserved`;
     await unlessAbsent(() => fs.unlink(`${target}.next`));
-    if (await this.exists(preserved)) {
-      if (await this.exists(oldest)) {
-        await fs.unlink(preserved);
-      } else {
-        await fs.rename(preserved, oldest);
-      }
+    if ((await this.exists(preserved)) && !(await this.exists(oldest))) {
+      await fs.rename(preserved, oldest);
     }
-    await unlessAbsent(() => fs.unlink(`${target}.${this.maxGenerations + 1}`));
+  }
+
+  /**
+   * After an append that worked: a generation set aside by an interrupted rotation, while its slot
+   * is taken again, is the one a finished rotation evicts, so it goes now and not before. Best
+   * effort: a failure leaves it for the next append or rotation.
+   */
+  private async dropSetAside(target: string): Promise<void> {
+    const oldest = `${target}.${this.maxGenerations}`;
+    try {
+      if (await this.exists(oldest)) {
+        await unlessAbsent(() => fs.unlink(`${oldest}.preserved`));
+      }
+    } catch {
+      // Left for the next append.
+    }
   }
 
   private async exists(path: string): Promise<boolean> {
@@ -744,7 +774,6 @@ export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJourn
     const oldest = `${target}.${this.maxGenerations}`;
     const preserved = `${oldest}.preserved`;
     const evictionPath = `${target}.${this.maxGenerations + 1}`;
-    await this.ensureAbsent(preserved);
     try {
       await this.writeFresh(staged, line);
     } catch (error: unknown) {
@@ -790,19 +819,6 @@ export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJourn
     }
     moves.push([target, `${target}.1`]);
     return moves;
-  }
-
-  /** Refuses to overwrite a temporary rotation path left by an earlier interrupted rotation. */
-  private async ensureAbsent(path: string): Promise<void> {
-    try {
-      await fs.lstat(path);
-    } catch (error: unknown) {
-      if (errnoOf(error) === 'ENOENT') {
-        return;
-      }
-      throw error;
-    }
-    throw new Error('the shadow journal rotation path is already occupied');
   }
 
   /** Moves a generation when it exists; an absent source is not a failed move. */

@@ -183,8 +183,10 @@ describe('HostThrottleShadowJournalAdapter', () => {
     mkdirSync(join(dir, 'host-throttle'), { recursive: true });
     const current = `${JSON.stringify(row({ recordedAtIso: '2026-12-19T10:00:04.000Z' }))}\n`;
     const fifth = `${JSON.stringify(row({ recordedAtIso: '2026-12-19T10:00:05.000Z' }))}\n`;
+    const sixth = `${JSON.stringify(row({ recordedAtIso: '2026-12-19T10:00:06.000Z' }))}\n`;
     writeFileSync(file, current);
     writeFileSync(`${file}.5`, fifth);
+    writeFileSync(`${file}.6`, sixth);
 
     const realRename = fsPromises.rename;
     vi.spyOn(fsPromises, 'rename').mockImplementation(async (...args: Parameters<typeof realRename>) => {
@@ -207,6 +209,7 @@ describe('HostThrottleShadowJournalAdapter', () => {
 
     expect(readFileSync(file, 'utf8')).toBe(current);
     expect(readFileSync(`${file}.5`, 'utf8')).toBe(fifth);
+    expect(readFileSync(`${file}.6`, 'utf8')).toBe(sixth);
     expect(existsSync(`${file}.1`)).toBe(false);
     expect(existsSync(`${file}.next`)).toBe(false);
   });
@@ -368,9 +371,6 @@ describe('HostThrottleShadowJournalAdapter', () => {
       ['the rotation finished with no fifth generation and left the set-aside one', () => {
         put('', 10); put('.1', 9); put('.5.preserved', 4);
       }],
-      ['the generation beyond the cap could not be removed', () => {
-        put('', 10); put('.1', 9); put('.5', 5); put('.6', 4);
-      }],
     ];
 
     it.each(cases)('%s', async (_name, build) => {
@@ -379,12 +379,24 @@ describe('HostThrottleShadowJournalAdapter', () => {
       // The journal is never full, so this append does not rotate: the healing alone must clear the way.
       const journal = new HostThrottleShadowJournalAdapter({ stateDir: dir, maxFileBytes: lineLength * 40 });
       expect(await journal.append(row({ recordedAtIso: at(30) }))).toEqual({ outcome: 'appended' });
-      expect(names().some((name) => /\.next$|\.preserved$|\.6$/.test(name))).toBe(false);
+      expect(names().some((name) => /\.next$|\.preserved$/.test(name))).toBe(false);
       const listed = await journal.list({ max: 100 });
       expect(listed.outcome).toBe('listed');
       const times = listed.outcome === 'listed' ? listed.rows.map((entry) => entry.recordedAtIso) : [];
       expect(times[times.length - 1]).toBe(at(30));
       expect([...times].sort()).toEqual(times);
+    });
+
+    it('removes a generation beyond the cap only when a rotation worked, never before', async () => {
+      mkdirSync(join(dir, 'host-throttle'), { recursive: true });
+      put('', 10); put('.1', 9); put('.5', 5); put('.6', 4);
+      // An append that does not rotate leaves it alone; the next rotation that worked removes it.
+      const roomy = new HostThrottleShadowJournalAdapter({ stateDir: dir, maxFileBytes: lineLength * 40 });
+      expect(await roomy.append(row({ recordedAtIso: at(30) }))).toEqual({ outcome: 'appended' });
+      expect(existsSync(`${file}.6`)).toBe(true);
+      const tight = new HostThrottleShadowJournalAdapter({ stateDir: dir, maxFileBytes: lineLength * 2 });
+      expect(await tight.append(row({ recordedAtIso: at(31) }))).toEqual({ outcome: 'appended' });
+      expect(existsSync(`${file}.6`)).toBe(false);
     });
 
     it('keeps rotating after every one of those interruptions', async () => {
@@ -464,7 +476,7 @@ describe('HostThrottleShadowJournalAdapter', () => {
     expect(existsSync(join(dir, 'host-throttle'))).toBe(false);
   });
 
-  it('says when the list is cut and pages backwards with untilIso without losing or repeating a row', async () => {
+  it('says when the list is cut and pages backwards with the cursor without losing or repeating a row', async () => {
     const journal = new HostThrottleShadowJournalAdapter({ stateDir: dir });
     const at = (n: number) => `2026-12-19T10:00:0${n}.000Z`;
     for (let n = 1; n <= 7; n += 1) {
@@ -473,31 +485,47 @@ describe('HostThrottleShadowJournalAdapter', () => {
     const first = await journal.list({ max: 3 });
     expect(first.outcome === 'listed' && first.truncated).toBe(true);
     expect(first.outcome === 'listed' && first.rows.map((entry) => entry.recordedAtIso)).toEqual([at(5), at(6), at(7)]);
-    const second = await journal.list({ max: 3, untilIso: at(5) });
-    expect(second.outcome === 'listed' && second.rows.map((entry) => entry.recordedAtIso)).toEqual([at(2), at(3), at(4)]);
-    expect(second.outcome === 'listed' && second.truncated).toBe(true);
-    const third = await journal.list({ max: 3, untilIso: at(2) });
-    expect(third.outcome === 'listed' && third.rows.map((entry) => entry.recordedAtIso)).toEqual([at(1)]);
-    expect(third.outcome === 'listed' && third.truncated).toBe(false);
+    const seen: string[] = [];
+    let page = first;
+    while (page.outcome === 'listed') {
+      seen.unshift(...page.rows.map((entry) => entry.recordedAtIso));
+      if (!page.truncated) {
+        break;
+      }
+      expect(page.next).toBeDefined();
+      page = await journal.list({ max: 3, ...page.next });
+    }
+    expect(seen).toEqual([1, 2, 3, 4, 5, 6, 7].map(at));
     const exact = await journal.list({ max: 7 });
     expect(exact.outcome === 'listed' && exact.truncated).toBe(false);
+    expect(exact.outcome === 'listed' && exact.next).toBeUndefined();
     expect(await journal.list({ untilIso: '2026-12-19T09:00:00' } as never)).toEqual({
+      outcome: 'unreadable',
+      reasonCode: 'invalid-input',
+    });
+    expect(await journal.list({ skipAtUntil: 1 } as never)).toEqual({
       outcome: 'unreadable',
       reasonCode: 'invalid-input',
     });
   });
 
-  it('never splits rows that share one time across two pages', async () => {
+  it('pages three rows of one time with a page of two without skipping or repeating one', async () => {
     const journal = new HostThrottleShadowJournalAdapter();
-    const at = (n: number) => `2026-12-19T10:00:0${n}.000Z`;
-    for (const n of [1, 2, 2, 3]) {
-      await journal.append(row({ recordedAtIso: at(n) }));
+    const same = '2026-12-19T10:00:05.000Z';
+    for (const hostName of ['lane-a', 'lane-b', 'lane-c']) {
+      await journal.append(row({ recordedAtIso: same, hostName }));
     }
-    const first = await journal.list({ max: 2 });
-    expect(first.outcome === 'listed' && first.rows.map((entry) => entry.recordedAtIso)).toEqual([at(3)]);
-    expect(first.outcome === 'listed' && first.truncated).toBe(true);
-    const second = await journal.list({ max: 2, untilIso: at(3) });
-    expect(second.outcome === 'listed' && second.rows.map((entry) => entry.recordedAtIso)).toEqual([at(2), at(2)]);
+    await journal.append(row({ recordedAtIso: '2026-12-19T10:00:09.000Z', hostName: 'lane-d' }));
+    const seen: string[] = [];
+    let page = await journal.list({ max: 2 });
+    for (let guard = 0; guard < 10 && page.outcome === 'listed'; guard += 1) {
+      seen.unshift(...page.rows.map((entry) => entry.hostName));
+      if (!page.truncated) {
+        break;
+      }
+      page = await journal.list({ max: 2, ...page.next });
+    }
+    expect(seen).toEqual(['lane-a', 'lane-b', 'lane-c', 'lane-d']);
   });
 
   it('refuses a pressure average outside 0 to 100 and a reason code that contradicts the signals', async () => {
