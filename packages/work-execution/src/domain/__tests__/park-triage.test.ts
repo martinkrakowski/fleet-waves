@@ -109,6 +109,16 @@ describe('triageParkFindings (POL-TRIAGE)', () => {
         citationCleared: false,
       }),
     ).toEqual({ kind: 'true-blocker' });
+    // Every finding refuted requires at least one finding: an empty finding
+    // list with refuted ids is never a dispute (`every` must not be vacuous).
+    expect(
+      triageWithDetector({
+        findings: [],
+        refutedFindingIds: ['finding-1'],
+        ownedPaths: OWNED,
+        citationCleared: false,
+      }),
+    ).toEqual({ kind: 'unknown' });
   });
 
   it('triageParkFindings refuses a missing Proxy detector and detects a Proxy before any trap runs', () => {
@@ -139,6 +149,25 @@ describe('triageParkFindings (POL-TRIAGE)', () => {
     // With the trusted detector the Proxy is refused before a reflection trap runs.
     expect(triageParkFindings(input, isProxy)).toEqual({ kind: 'unknown' });
     expect(trapCalls).toBe(0);
+
+    // A Proxy on the root input whose get trap reports `citationCleared` true:
+    // the detector refuses it before the citation is read, so it is unknown,
+    // never a false-positive dispute.
+    let rootTrapCalls = 0;
+    const hostileInput = new Proxy(
+      { citationCleared: false, findings: [finding()], ownedPaths: OWNED },
+      {
+        get(target, property, receiver): unknown {
+          rootTrapCalls += 1;
+          if (property === 'citationCleared') {
+            return true;
+          }
+          return Reflect.get(target, property, receiver);
+        },
+      },
+    );
+    expect(triageParkFindings(hostileInput as never, isProxy)).toEqual({ kind: 'unknown' });
+    expect(rootTrapCalls).toBe(0);
   });
 
   it('triageParkFindings returns unknown for null, empty, malformed, Proxy and getter input', () => {

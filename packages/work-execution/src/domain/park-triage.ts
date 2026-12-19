@@ -239,6 +239,13 @@ function isDispute(findings: readonly ReadFinding[], refuted: unknown, detector:
   if (ids.size === 0) {
     return false;
   }
+  // A dispute is the "every finding refuted" answer: an empty finding list has
+  // no finding to refute, so it is never a dispute here. `every` over an empty
+  // list is vacuously true, so the empty case must be refused explicitly or the
+  // park would slide to `dispute` when there is no blocking finding at all.
+  if (findings.length === 0) {
+    return false;
+  }
   return findings.every((finding) => finding.id !== null && ids.has(finding.id));
 }
 
@@ -304,6 +311,12 @@ function classifyFindings(findings: readonly ReadFinding[], owned: readonly stri
 export function triageParkFindings(input: ParkTriageInput, isProxy: IsProxy): ParkTriageResult {
   try {
     if (typeof isProxy !== 'function') {
+      return TRIAGE_UNKNOWN;
+    }
+    // Refuse a Proxy on the root input before reading any field from it:
+    // reading `citationCleared` first would run the Proxy's `get` trap and let
+    // a hostile input report `true` and clear a real blocker as a dispute.
+    if (isProxy(input)) {
       return TRIAGE_UNKNOWN;
     }
     if (input.citationCleared === true) {
