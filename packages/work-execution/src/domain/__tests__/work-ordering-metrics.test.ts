@@ -788,21 +788,41 @@ describe('deriveWorkOrderingMetricsReport', () => {
       ).toMatchObject({ ok: false, reason: 'invalid-input', path: 'journalEntries[0].inWave1Count' });
     });
 
-    it('refuses finite inputs beyond the bound and never lets a derived overflow pass the gate', () => {
+    it('refuses finite inputs just beyond the caps and accepts them at the caps, so no derived value can overflow', () => {
+      const observation = (durationMinutes: number): Record<string, unknown> =>
+        comparisonInput({ idleObservations: [{ durationMinutes, freeSlots: 5, readyAdmissibleCount: 1 }] });
+      expect(deriveWorkOrderingComparison(observation(10_000_000), isProxy)).toMatchObject({ ok: true });
+      expect(deriveWorkOrderingComparison(observation(10_000_001), isProxy)).toMatchObject({
+        ok: false,
+        reason: 'invalid-input',
+      });
+      expect(deriveWorkOrderingComparison(observation(1e300), isProxy)).toMatchObject({ ok: false });
       expect(
-        deriveWorkOrderingComparison(
-          comparisonInput({
-            idleObservations: [{ durationMinutes: 1e300, freeSlots: 5, readyAdmissibleCount: 1 }],
-          }),
+        deriveWorkOrderingMetricsReport(
+          goodInput({ journalEntries: [comparisonEntry({ idleSlotMinutes: 10_000_001 })] }),
           isProxy,
         ),
       ).toMatchObject({ ok: false, reason: 'invalid-input' });
       expect(
         deriveWorkOrderingMetricsReport(
-          goodInput({ journalEntries: [comparisonEntry({ idleSlotMinutes: 1e300 })] }),
+          goodInput({ journalEntries: [comparisonEntry({ inWave1Count: 1, totalStartedCount: 1_000_001 })] }),
           isProxy,
         ),
       ).toMatchObject({ ok: false, reason: 'invalid-input' });
+    });
+
+    it('refuses duplicate replay estimate ids', () => {
+      expect(
+        deriveWorkOrderingMetricsReport(
+          goodInput({
+            replayedIdleEstimates: [
+              { comparisonId: 'cmp-1', replayedIdleSlotMinutes: 30 },
+              { comparisonId: 'cmp-1', replayedIdleSlotMinutes: 5 },
+            ],
+          }),
+          isProxy,
+        ),
+      ).toMatchObject({ ok: false, reason: 'invalid-input', path: 'replayedIdleEstimates[1].comparisonId' });
     });
 
     it('counts duplicate wave-1 work order ids once', () => {

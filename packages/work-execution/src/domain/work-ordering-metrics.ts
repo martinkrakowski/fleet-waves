@@ -988,6 +988,7 @@ export function deriveWorkOrderingMetricsReport(input: unknown, isProxy: IsProxy
     }
 
     const replayedValue = root['replayedIdleEstimates'];
+    const seenEstimateIds = new Set<string>();
     const replayedEstimates: { readonly comparisonId: string; readonly replayedIdleSlotMinutes: number }[] = [];
     if (replayedValue !== undefined) {
       if (!Array.isArray(replayedValue)) {
@@ -1011,9 +1012,10 @@ export function deriveWorkOrderingMetricsReport(input: unknown, isProxy: IsProxy
         if (!minutes.ok) {
           return minutes;
         }
-        if (replayedEstimates.some((known) => known.comparisonId === comparisonId.value)) {
+        if (seenEstimateIds.has(comparisonId.value)) {
           return invalid(`${path}.comparisonId`);
         }
+        seenEstimateIds.add(comparisonId.value);
         replayedEstimates.push({
           comparisonId: comparisonId.value,
           replayedIdleSlotMinutes: minutes.value,
