@@ -759,6 +759,9 @@ export function composeExecution(input: ComposeExecutionInput) {
     // same-model-family-required even when eligible seats exist.
     sameModelFamily: (left, right) =>
       isSameModelFamily(underlyingModelFamily(left), underlyingModelFamily(right)),
+    // The fan-out commit proves its request plain with the trusted detector
+    // and refuses every request without it.
+    isProxy: types.isProxy,
     seatsPolicy: resolveSeatsPolicy(installationModel?.policy),
     nowIso: () => new Date().toISOString(),
     // The corrupt-ticket-store attention item goes through the coordination

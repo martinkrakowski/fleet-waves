@@ -4,6 +4,11 @@
 # anyDepth: 1 = match at any depth, 0 = repository root only.
 # caseInsensitive: 1 = match case-insensitively (every rule is 1: macOS volumes
 #   are case-insensitive).
+# A row whose pattern starts with "!" is an ALLOW row: it names exactly one repository file (no
+#   trailing "/" or "*") that is never reported, although a protected rule above covers it. The
+#   other two fields are read as usual. Use it only for a single, reviewed file: it lifts every rule
+#   for that exact path and for nothing else. An allow row that is not an exact file name is
+#   refused (exit 2).
 # This table is the single source the shell reads and the TypeScript domain mirrors
 # (packages/work-execution/src/domain/lane-diff-check.ts); a parity test keeps them equal.
 \.git/	0	1
@@ -85,3 +90,7 @@ jest\.config\.*	1	1
 playwright\.config\.*	1	1
 vite\.config\.*	1	1
 \.architecture/layout\.yaml	1	1
+# Allow row (owner 2026-12-18): a lane may declare its own new environment variables in the turbo
+# environment check, and may edit no other file under scripts/. Edits to this file are not limited
+# to added lines; the format has no per-line rule.
+!scripts/check-turbo-env\.mjs	0	1
