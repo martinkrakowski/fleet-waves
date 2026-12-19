@@ -6,6 +6,16 @@ export const SEAT_WEIGHT_BOUNDS = Object.freeze({ min: 1, max: 100 });
 const REASON = /^[A-Za-z0-9 ._:/-]{1,120}$/;
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$/;
 
+/** An ISO instant with a zone whose calendar date exists (`Date.parse` alone rolls 30 February over). */
+function isInstant(value: string): boolean {
+  if (!ISO_INSTANT.test(value) || Number.isNaN(Date.parse(value))) {
+    return false;
+  }
+  const day = value.slice(0, 10);
+  const midnight = Date.parse(`${day}T00:00:00Z`);
+  return !Number.isNaN(midnight) && new Date(midnight).toISOString().startsWith(day);
+}
+
 /** The availability fields read from one seat or chain step; absent fields stay absent. */
 export interface SeatAvailabilityFields {
   state?: SeatState;
@@ -65,7 +75,7 @@ export function readSeatAvailability(
     const value = entry[key];
     const valid =
       typeof value === 'string' &&
-      (key === 'reason' ? REASON.test(value) : ISO_INSTANT.test(value) && !Number.isNaN(Date.parse(value)));
+      (key === 'reason' ? REASON.test(value) : isInstant(value));
     if (out.state !== 'inactive') {
       errors.push(`${path}.${key}: only allowed with state inactive`);
     } else if (!valid) {
@@ -77,11 +87,11 @@ export function readSeatAvailability(
   return out;
 }
 
-/** True when the record is inactive at `nowMs`: state `inactive` with no `until`, or an `until` still ahead. */
+/** True when the record is inactive at `nowMs`: state `inactive` with no `until`, or an `until` still ahead; an unreadable instant stays inactive. */
 export function isInactiveAt(state: unknown, until: unknown, nowMs: number): boolean {
   if (state !== 'inactive') {
     return false;
   }
   const end = typeof until === 'string' ? Date.parse(until) : Number.NaN;
-  return Number.isNaN(end) || nowMs < end;
+  return Number.isNaN(end) || Number.isNaN(nowMs) || nowMs < end;
 }
