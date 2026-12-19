@@ -93,6 +93,26 @@ describe('seat availability fields', () => {
     expect(implementer).toMatchObject({ usable: 1 });
   });
 
+  it.each(['2027-01-01', '0', '2027-02-30T00:00:00Z'])(
+    'keeps an inactive step inactive in config health when until is malformed (%s)',
+    (until) => {
+      const { model } = deriveInstallationModel(parsed(fixture()));
+      const changed = {
+        ...model,
+        chains: {
+          ...model.chains,
+          implementer: model.chains?.implementer?.map((step, index) =>
+            index === 0 ? { ...step, state: 'inactive' as const, until } : step,
+          ),
+        },
+      };
+      const implementer = assessConfigHealth(changed, '2027-02-01T00:00:00Z').chains.find(
+        (chain) => chain.role === 'implementer',
+      );
+      expect(implementer).toMatchObject({ usable: 1 });
+    },
+  );
+
   it.each([
     [{ state: 'off' }, 'chains.implementer[0].state'],
     [{ priority: -1 }, 'chains.implementer[0].priority'],
