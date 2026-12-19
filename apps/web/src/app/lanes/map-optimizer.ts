@@ -7,98 +7,126 @@
  *
  * The plan is read in the shape the repository's own optimizer produces, so
  * the panel can show what the domain already computes and never a shape of
- * its own:
+ * its own. That shape is the `OptimizerPlan` of
+ * `packages/work-execution/src/application/ports/out/OptimizerPlanPort.out-port.ts`:
  *
- * - `waves`, `held`, `blocked` and `assumedFreeSlots` are the wave plan of
- *   `packages/work-execution/src/domain/wave-planner.ts`: a planned wave
- *   carries a numeric `index` (numbered from one) beside its `unitIds` and
- *   `prerequisites`, `held` lists unit ids as plain strings, a blocked unit
- *   names a `reason` and may name the `blockedBy` unit, and the assumed free
- *   slots are a number.
+ * - `assumedCapacity` is `{ freeSlots, hosts }`: the free slots the plan
+ *   planned against and the number of hosts it counted. The hosts themselves
+ *   stay in the capacity notices, which name them.
+ * - `waves` is a list of planned waves: a numeric `index` (numbered from
+ *   one) beside the wave's `unitIds` and `prerequisites`.
+ * - `held` lists the unit ids an active or parked unit holds.
+ * - `blocked` lists the units no wave could take: the unit, its `reason` and
+ *   the `blockedBy` unit when there is one.
  * - `conflicts` is a list of conflict edges: two unit ids and a reason code.
+ *   The edge also carries the shared paths; the panel shows the two units
+ *   and the reason they conflict.
  * - `unlockAmendments` is a list of unlock proposals: the unit, the field,
- *   the old and the new value and a reason code.
- * - `staleFindings` is a list of stale findings: the unit and a code, with
- *   an optional severity.
- * - `capacityNotices` is a list of host notices: the host and a message.
- * - `hosts` is a list of host candidates with their slot budget; the panel
- *   shows the free slots of each host.
+ *   the old and the new value and a reason code. A proposal carries no state
+ *   of its own and stays pending until other tooling applies it.
+ * - `stale` is a list of stale findings: the unit, a code and a severity.
+ * - `capacityNotices` is a list of capacity notices: the host, a code and the
+ *   `from` and the `to` of the change.
  *
- * The four wave-plan fields are required; every other section is optional
- * and an absent section means the plan says nothing about it. A plain wave
- * plan is therefore a plan the panel can show, not an unavailable one.
+ * The waves, the held units, the blocked units and the assumed capacity are
+ * required; every other section is optional and an absent section means the
+ * plan says nothing about it. A plan in the repository's shape is therefore a
+ * plan the panel can show, not an unavailable one.
  */
 
 export type OptimizerUnlockStatus = "applied" | "pending";
 
 /** One planned wave of the wave plan. */
 export interface OptimizerWave {
-  index: number;
-  unitIds: string[];
-  prerequisites: string[];
+  readonly index: number;
+  readonly unitIds: readonly string[];
+  readonly prerequisites: readonly string[];
 }
 
-/** One unit the wave plan could not place, with the reason it could not. */
+/** One unit the wave plan could not place, as the plan carries it. */
 export interface OptimizerBlockedUnit {
-  unitId: string;
-  reason: string;
-  blockedBy: string | null;
+  readonly unitId: string;
+  readonly reason: string;
+  readonly blockedBy?: string;
 }
 
 /** Two units that conflict, with the reason they conflict. */
 export interface OptimizerConflict {
-  unitA: string;
-  unitB: string;
-  reason: string;
+  readonly unitA: string;
+  readonly unitB: string;
+  readonly reason: string;
 }
 
-/** One proposed amendment, shown as data: it is applied by other tooling. */
-export interface OptimizerUnlockAmendment {
-  unitId: string;
-  field: string;
-  oldValue: string | string[];
-  newValue: string | string[];
-  reason: string;
-  status: OptimizerUnlockStatus;
+/** One proposed amendment as the plan carries it: a proposal, with no state. */
+export interface OptimizerUnlockProposal {
+  readonly unitId: string;
+  readonly field: string;
+  readonly oldValue: readonly string[] | string;
+  readonly newValue: readonly string[] | string;
+  readonly reason: string;
+  readonly status?: OptimizerUnlockStatus;
 }
 
-/** One stale unit, with the code that marked it stale. */
+/** One stale unit, as the plan carries it. */
 export interface OptimizerStaleFinding {
-  unitId: string;
-  code: string;
-  severity: string | null;
+  readonly unitId: string;
+  readonly code: string;
+  readonly severity?: string;
 }
 
 /** One notice about a host's capacity. */
 export interface OptimizerCapacityNotice {
-  hostId: string;
-  message: string;
+  readonly host: string;
+  readonly code: string;
+  readonly from: boolean | number | null;
+  readonly to: boolean | number | null;
 }
 
-/** One host's slot budget; the panel shows the slots it has left. */
-export interface OptimizerHostCapacity {
-  hostId: string;
-  maxSlots: number;
-  usedSlots: number;
+/** The capacity the plan assumed: its free slots and the hosts it counted. */
+export interface OptimizerAssumedCapacity {
+  readonly freeSlots: number;
+  readonly hosts: number;
 }
 
-/** The free slots of one host. */
-export interface OptimizerFreeSlots {
-  hostId: string;
-  slots: number;
-}
-
-/** The structural optimizer-plan shape consumed by the Lanes panel. */
+/**
+ * The optimizer-plan shape the Lanes panel reads: the repository's own
+ * `OptimizerPlan`, declared here as a structural type so the web package
+ * needs no dependency on the work-execution package.
+ */
 export interface OptimizerPlanView {
-  waves: OptimizerWave[];
-  held: string[];
-  blocked: OptimizerBlockedUnit[];
-  assumedFreeSlots: number;
-  conflicts?: OptimizerConflict[];
-  unlockAmendments?: OptimizerUnlockAmendment[];
-  staleFindings?: OptimizerStaleFinding[];
-  capacityNotices?: OptimizerCapacityNotice[];
-  hosts?: OptimizerHostCapacity[];
+  readonly generatedAt?: string;
+  readonly assumedCapacity: OptimizerAssumedCapacity;
+  readonly waves: readonly OptimizerWave[];
+  readonly held: readonly string[];
+  readonly blocked: readonly OptimizerBlockedUnit[];
+  readonly conflicts?: readonly OptimizerConflict[];
+  readonly unlockAmendments?: readonly OptimizerUnlockProposal[];
+  readonly stale?: readonly OptimizerStaleFinding[];
+  readonly capacityNotices?: readonly OptimizerCapacityNotice[];
+}
+
+/** One blocked unit as the panel shows it: the unit behind the block. */
+export interface OptimizerBlocked {
+  readonly unitId: string;
+  readonly reason: string;
+  readonly blockedBy: string | null;
+}
+
+/** One proposed amendment as the panel shows it: the proposal and its state. */
+export interface OptimizerUnlockAmendment {
+  readonly unitId: string;
+  readonly field: string;
+  readonly oldValue: readonly string[] | string;
+  readonly newValue: readonly string[] | string;
+  readonly reason: string;
+  readonly status: OptimizerUnlockStatus;
+}
+
+/** One stale unit as the panel shows it: the code and the severity. */
+export interface OptimizerStale {
+  readonly unitId: string;
+  readonly code: string;
+  readonly severity: string | null;
 }
 
 export interface OptimizerUnavailableView {
@@ -107,15 +135,18 @@ export interface OptimizerUnavailableView {
 
 export interface OptimizerAvailableView {
   kind: "available";
-  waves: OptimizerWave[];
-  held: string[];
-  blocked: OptimizerBlockedUnit[];
-  conflicts: OptimizerConflict[];
-  unlocks: OptimizerUnlockAmendment[];
-  staleFindings: OptimizerStaleFinding[];
-  capacityNotices: OptimizerCapacityNotice[];
-  freeSlots: OptimizerFreeSlots[];
-  assumedFreeSlots: number;
+  generatedAt: string | null;
+  waves: readonly OptimizerWave[];
+  held: readonly string[];
+  blocked: readonly OptimizerBlocked[];
+  conflicts: readonly OptimizerConflict[];
+  unlocks: readonly OptimizerUnlockAmendment[];
+  stale: readonly OptimizerStale[];
+  capacityNotices: readonly OptimizerCapacityNotice[];
+  /** The free slots the plan assumed, across the hosts it counted. */
+  freeSlots: number;
+  /** The hosts the plan counted. */
+  hosts: number;
 }
 
 export type OptimizerDisplayView =
@@ -191,6 +222,18 @@ function readOptionalString(value: unknown): string | null | undefined {
   return value;
 }
 
+/** The capacity the plan assumed: its free slots and the hosts it counted. */
+function readAssumedCapacity(
+  value: unknown,
+): OptimizerAssumedCapacity | undefined {
+  if (!isRecord(value)) return undefined;
+  const freeSlots = readCount(value.freeSlots);
+  if (freeSlots === undefined) return undefined;
+  const hosts = readCount(value.hosts);
+  if (hosts === undefined) return undefined;
+  return { freeSlots, hosts };
+}
+
 function readWave(value: unknown): OptimizerWave | undefined {
   if (!isRecord(value)) return undefined;
   const index = value.index;
@@ -204,7 +247,7 @@ function readWave(value: unknown): OptimizerWave | undefined {
   return { index, unitIds, prerequisites };
 }
 
-function readBlockedUnit(value: unknown): OptimizerBlockedUnit | undefined {
+function readBlockedUnit(value: unknown): OptimizerBlocked | undefined {
   if (!isRecord(value)) return undefined;
   if (typeof value.unitId !== "string") return undefined;
   if (typeof value.reason !== "string") return undefined;
@@ -225,7 +268,9 @@ function readConflict(value: unknown): OptimizerConflict | undefined {
  * An amendment's old or new value. The unlock proposals carry a list of
  * paths; a plan that carries a single value is read as that one value.
  */
-function readAmendmentValue(value: unknown): string | string[] | undefined {
+function readAmendmentValue(
+  value: unknown,
+): readonly string[] | string | undefined {
   if (typeof value === "string") return value;
   return readStringList(value);
 }
@@ -263,7 +308,7 @@ function readUnlockAmendment(
   };
 }
 
-function readStaleFinding(value: unknown): OptimizerStaleFinding | undefined {
+function readStaleFinding(value: unknown): OptimizerStale | undefined {
   if (!isRecord(value)) return undefined;
   if (typeof value.unitId !== "string") return undefined;
   if (typeof value.code !== "string") return undefined;
@@ -272,23 +317,31 @@ function readStaleFinding(value: unknown): OptimizerStaleFinding | undefined {
   return { unitId: value.unitId, code: value.code, severity };
 }
 
+/**
+ * One bound of a capacity notice: the eligibility of a host for the drained
+ * and undrained codes, and the lane budget for the other codes. A side a
+ * host is absent from is null.
+ */
+function readNoticeBound(
+  value: unknown,
+): boolean | number | null | undefined {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  return undefined;
+}
+
 function readCapacityNotice(
   value: unknown,
 ): OptimizerCapacityNotice | undefined {
   if (!isRecord(value)) return undefined;
-  if (typeof value.hostId !== "string") return undefined;
-  if (typeof value.message !== "string") return undefined;
-  return { hostId: value.hostId, message: value.message };
-}
-
-function readHost(value: unknown): OptimizerHostCapacity | undefined {
-  if (!isRecord(value)) return undefined;
-  if (typeof value.hostId !== "string") return undefined;
-  const maxSlots = readCount(value.maxSlots);
-  if (maxSlots === undefined) return undefined;
-  const usedSlots = readCount(value.usedSlots);
-  if (usedSlots === undefined) return undefined;
-  return { hostId: value.hostId, maxSlots, usedSlots };
+  if (typeof value.host !== "string") return undefined;
+  if (typeof value.code !== "string") return undefined;
+  const from = readNoticeBound(value.from);
+  if (from === undefined) return undefined;
+  const to = readNoticeBound(value.to);
+  if (to === undefined) return undefined;
+  return { host: value.host, code: value.code, from, to };
 }
 
 /**
@@ -301,51 +354,47 @@ function readHost(value: unknown): OptimizerHostCapacity | undefined {
 export function mapOptimizerPlan(plan: unknown): OptimizerDisplayView {
   if (!isRecord(plan)) return { kind: "unavailable" };
 
+  const assumedCapacity = readAssumedCapacity(plan.assumedCapacity);
   const waves = readList(plan.waves, readWave);
   const held = readStringList(plan.held);
   const blocked = readList(plan.blocked, readBlockedUnit);
-  const assumedFreeSlots = readCount(plan.assumedFreeSlots);
   const conflicts = readOptionalList(plan.conflicts, readConflict);
   const unlockAmendments = readOptionalList(
     plan.unlockAmendments,
     readUnlockAmendment,
   );
-  const staleFindings = readOptionalList(plan.staleFindings, readStaleFinding);
+  const stale = readOptionalList(plan.stale, readStaleFinding);
   const capacityNotices = readOptionalList(
     plan.capacityNotices,
     readCapacityNotice,
   );
-  const hosts = readOptionalList(plan.hosts, readHost);
+  const generatedAt = readOptionalString(plan.generatedAt);
 
   if (
+    assumedCapacity === undefined ||
     waves === undefined ||
     held === undefined ||
     blocked === undefined ||
-    assumedFreeSlots === undefined ||
     conflicts === undefined ||
     unlockAmendments === undefined ||
-    staleFindings === undefined ||
+    stale === undefined ||
     capacityNotices === undefined ||
-    hosts === undefined
+    generatedAt === undefined
   ) {
     return { kind: "unavailable" };
   }
 
-  const freeSlots = hosts.map((host) => ({
-    hostId: host.hostId,
-    slots: Math.max(0, host.maxSlots - host.usedSlots),
-  }));
-
   return {
     kind: "available",
+    generatedAt,
     waves,
     held,
     blocked,
     conflicts,
     unlocks: unlockAmendments,
-    staleFindings,
+    stale,
     capacityNotices,
-    freeSlots,
-    assumedFreeSlots,
+    freeSlots: assumedCapacity.freeSlots,
+    hosts: assumedCapacity.hosts,
   };
 }

@@ -33,8 +33,10 @@ export function LanesClient({
   data: LanesData;
   questions: QuestionSummary;
   /**
-   * The optimizer plan, when a source serves one. An absent plan is not an
-   * empty plan: the panel says that no plan is available.
+   * The optimizer plan, when a source serves one: the repository's own plan
+   * shape, so a plan that exists is shown as the optimizer computed it and
+   * not rejected as malformed. An absent plan is not an empty plan: the
+   * panel says that no plan is available.
    */
   plan?: OptimizerPlanView | null;
 }) {

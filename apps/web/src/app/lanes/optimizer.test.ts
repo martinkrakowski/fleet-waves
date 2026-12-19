@@ -4,6 +4,12 @@
  * The mapper is pure and is asserted on its exact values; the panel is
  * asserted on its rendered HTML, through `renderToStaticMarkup`, never on
  * the text of its source.
+ *
+ * The plans below are in the repository's own optimizer-plan shape, the
+ * `OptimizerPlan` of
+ * `packages/work-execution/src/application/ports/out/OptimizerPlanPort.out-port.ts`:
+ * the assumed capacity under `assumedCapacity`, the stale findings under
+ * `stale` and the capacity notices as `{ host, code, from, to }`.
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -16,6 +22,8 @@ import { OptimizerView } from "./components/optimizer-view";
 
 /** A plan with every section filled, so each mapping is asserted at once. */
 const PLAN: OptimizerPlanView = {
+  generatedAt: "2026-12-19T10:00:00.000Z",
+  assumedCapacity: { freeSlots: 2, hosts: 3 },
   waves: [
     { index: 1, unitIds: ["unit-a", "unit-b"], prerequisites: ["unit-root"] },
     { index: 2, unitIds: ["unit-c"], prerequisites: ["unit-a"] },
@@ -24,46 +32,43 @@ const PLAN: OptimizerPlanView = {
   blocked: [
     { unitId: "unit-blocked", reason: "held-unit", blockedBy: "unit-held" },
   ],
-  assumedFreeSlots: 2,
   conflicts: [
-    { unitA: "unit-a", unitB: "unit-c", reason: "owned-path-overlap" },
+    {
+      unitA: "unit-a",
+      unitB: "unit-c",
+      reason: "owned-path-overlap",
+    },
   ],
   unlockAmendments: [
     {
       unitId: "unit-c",
-      field: "reviewSeat",
-      oldValue: "seat-a",
-      newValue: "seat-b",
-      reason: "reviewer-conflict",
-      status: "pending",
-    },
-    {
-      unitId: "unit-d",
       field: "ownedPaths",
       oldValue: ["apps/web/src/app/lanes/a.ts"],
       newValue: ["apps/web/src/app/lanes/b.ts"],
       reason: "barrel-remove-owned",
-      status: "applied",
     },
   ],
-  staleFindings: [
-    { unitId: "unit-e", code: "already-merged", severity: "close" },
-  ],
-  capacityNotices: [{ hostId: "host-a", message: "host is near capacity" }],
-  hosts: [{ hostId: "host-a", maxSlots: 4, usedSlots: 2 }],
+  stale: [{ unitId: "unit-e", code: "already-merged", severity: "close" }],
+  capacityNotices: [{ host: "host-a", code: "lanes-changed", from: 4, to: 2 }],
 };
 
 /**
- * The wave plan of `packages/work-execution/src/domain/wave-planner.ts`, in
- * the shape that planner produces: a numeric wave index, held unit ids as
- * strings, a blocked unit with a `reason`, and the assumed free slots as a
- * number.
+ * A plan in the repository's shape with every section of it, the way the
+ * optimizer's own plan store writes one.
  */
-const WAVE_PLAN = {
+const REPOSITORY_PLAN = {
+  generatedAt: "2026-12-19T09:30:00.000Z",
+  assumedCapacity: { freeSlots: 3, hosts: 2 },
   waves: [{ index: 1, unitIds: ["unit-a"], prerequisites: [] }],
   held: ["unit-held"],
   blocked: [{ unitId: "unit-blocked", reason: "dependency-cycle" }],
-  assumedFreeSlots: 3,
+  conflicts: [],
+  unlockAmendments: [],
+  unlockBatches: [],
+  stale: [],
+  briefLint: [],
+  capacityNotices: [],
+  seatSuggestions: [],
 };
 
 function renderOptimizer(plan: unknown): string {
@@ -76,6 +81,7 @@ describe("optimizer panel", () => {
   it("maps waves, conflicts and free slots per host from a plan", () => {
     expect(mapOptimizerPlan(PLAN)).toEqual({
       kind: "available",
+      generatedAt: "2026-12-19T10:00:00.000Z",
       waves: [
         {
           index: 1,
@@ -98,33 +104,37 @@ describe("optimizer panel", () => {
       unlocks: [
         {
           unitId: "unit-c",
-          field: "reviewSeat",
-          oldValue: "seat-a",
-          newValue: "seat-b",
-          reason: "reviewer-conflict",
-          status: "pending",
-        },
-        {
-          unitId: "unit-d",
           field: "ownedPaths",
           oldValue: ["apps/web/src/app/lanes/a.ts"],
           newValue: ["apps/web/src/app/lanes/b.ts"],
           reason: "barrel-remove-owned",
-          status: "applied",
+          status: "pending",
         },
       ],
-      staleFindings: [
-        { unitId: "unit-e", code: "already-merged", severity: "close" },
+      stale: [{ unitId: "unit-e", code: "already-merged", severity: "close" }],
+      capacityNotices: [
+        { host: "host-a", code: "lanes-changed", from: 4, to: 2 },
       ],
-      capacityNotices: [{ hostId: "host-a", message: "host is near capacity" }],
-      freeSlots: [{ hostId: "host-a", slots: 2 }],
-      assumedFreeSlots: 2,
+      freeSlots: 2,
+      hosts: 3,
     });
+
+    const html = renderOptimizer(PLAN);
+
+    expect(html).toContain("wave 1");
+    expect(html).toContain("units: unit-a, unit-b");
+    expect(html).toContain("prerequisites: unit-root");
+    expect(html).toContain("unit-a · unit-c · owned-path-overlap");
+    expect(html).toContain("host-a · lanes-changed · 4 to 2");
+    expect(html).toContain("assumed free slots: 2 · hosts counted: 3");
+    expect(html).toContain("generated at 2026-12-19T10:00:00.000Z");
+    expect(html).not.toContain("no plan available");
   });
 
-  it("maps the repository wave plan shape to a panel, not to unavailable", () => {
-    expect(mapOptimizerPlan(WAVE_PLAN)).toEqual({
+  it("maps the repository optimizer plan shape to a panel, not to unavailable", () => {
+    expect(mapOptimizerPlan(REPOSITORY_PLAN)).toEqual({
       kind: "available",
+      generatedAt: "2026-12-19T09:30:00.000Z",
       waves: [{ index: 1, unitIds: ["unit-a"], prerequisites: [] }],
       held: ["unit-held"],
       blocked: [
@@ -132,19 +142,19 @@ describe("optimizer panel", () => {
       ],
       conflicts: [],
       unlocks: [],
-      staleFindings: [],
+      stale: [],
       capacityNotices: [],
-      freeSlots: [],
-      assumedFreeSlots: 3,
+      freeSlots: 3,
+      hosts: 2,
     });
 
-    const html = renderOptimizer(WAVE_PLAN);
+    const html = renderOptimizer(REPOSITORY_PLAN);
 
     expect(html).toContain("wave 1");
     expect(html).toContain("units: unit-a");
     expect(html).toContain("unit-held");
     expect(html).toContain("unit-blocked · dependency-cycle");
-    expect(html).toContain("assumed free slots: 3");
+    expect(html).toContain("assumed free slots: 3 · hosts counted: 2");
     expect(html).not.toContain("no plan available");
   });
 
@@ -152,10 +162,7 @@ describe("optimizer panel", () => {
     const html = renderOptimizer(PLAN);
 
     expect(html).toContain(
-      "pending · unit-c · reviewSeat · seat-a to seat-b · reviewer-conflict",
-    );
-    expect(html).toContain(
-      "applied · unit-d · ownedPaths · apps/web/src/app/lanes/a.ts to apps/web/src/app/lanes/b.ts · barrel-remove-owned",
+      "pending · unit-c · ownedPaths · apps/web/src/app/lanes/a.ts to apps/web/src/app/lanes/b.ts · barrel-remove-owned",
     );
   });
 
@@ -164,8 +171,15 @@ describe("optimizer panel", () => {
       ...PLAN,
       waves: [{ index: 1, unitIds: "unit-a", prerequisites: [] }],
     };
+    const withoutCapacity = { ...PLAN, assumedCapacity: undefined };
 
-    for (const plan of [null, undefined, "not a plan", malformed]) {
+    for (const plan of [
+      null,
+      undefined,
+      "not a plan",
+      malformed,
+      withoutCapacity,
+    ]) {
       expect(mapOptimizerPlan(plan)).toEqual({ kind: "unavailable" });
       expect(renderOptimizer(plan)).toContain("no plan available");
     }
@@ -193,34 +207,51 @@ describe("optimizer panel", () => {
         },
       ],
     };
-    const mistyped = {
+    const mistypedAmendment = {
       ...PLAN,
       unlockAmendments: [
         {
           unitId: "unit-a",
           field: 7,
-          oldValue: "old",
-          newValue: "new",
-          reason: "reason",
-          status: "pending",
+          oldValue: ["old"],
+          newValue: ["new"],
+          reason: "barrel-remove-owned",
         },
       ],
     };
-    const mistypedSlots = { ...PLAN, assumedFreeSlots: "2" };
+    const mistypedSlots = {
+      ...PLAN,
+      assumedCapacity: { freeSlots: "2", hosts: 3 },
+    };
+    const mistypedHosts = {
+      ...PLAN,
+      assumedCapacity: { freeSlots: 2, hosts: 1.5 },
+    };
     const mistypedHeld = { ...PLAN, held: [{ unitId: "unit-held" }] };
     const mistypedReason = {
       ...PLAN,
       blocked: [{ unitId: "unit-blocked", reasonCode: "held-unit" }],
+    };
+    const mistypedStale = {
+      ...PLAN,
+      stale: [{ unitId: "unit-e", code: 7, severity: "close" }],
+    };
+    const mistypedNotice = {
+      ...PLAN,
+      capacityNotices: [{ host: "host-a", code: "lanes-changed", from: "4" }],
     };
 
     expect(mapOptimizerPlan(oversizedWaves)).toEqual({ kind: "unavailable" });
     expect(mapOptimizerPlan(oversizedPrerequisites)).toEqual({
       kind: "unavailable",
     });
-    expect(mapOptimizerPlan(mistyped)).toEqual({ kind: "unavailable" });
+    expect(mapOptimizerPlan(mistypedAmendment)).toEqual({ kind: "unavailable" });
     expect(mapOptimizerPlan(mistypedSlots)).toEqual({ kind: "unavailable" });
+    expect(mapOptimizerPlan(mistypedHosts)).toEqual({ kind: "unavailable" });
     expect(mapOptimizerPlan(mistypedHeld)).toEqual({ kind: "unavailable" });
     expect(mapOptimizerPlan(mistypedReason)).toEqual({ kind: "unavailable" });
+    expect(mapOptimizerPlan(mistypedStale)).toEqual({ kind: "unavailable" });
+    expect(mapOptimizerPlan(mistypedNotice)).toEqual({ kind: "unavailable" });
   });
 
   it("renders no button, form or mutating control", () => {
@@ -266,5 +297,18 @@ describe("optimizer panel on the lanes page", () => {
     expect(html).toContain("no plan available");
     expect(html).toContain("Suggestions only. This panel applies nothing.");
     expect(html).not.toContain("<button");
+  });
+
+  it("shows the plan the lanes client is given instead of no plan available", () => {
+    // The client hands the plan it is given to the panel, and the panel
+    // shows a plan in the repository's shape: a plan that exists is never
+    // reported as no plan available.
+    expect(client).toContain("<OptimizerView plan={plan} />");
+
+    const html = renderOptimizer(REPOSITORY_PLAN);
+
+    expect(html).toContain("wave 1");
+    expect(html).toContain("assumed free slots: 3 · hosts counted: 2");
+    expect(html).not.toContain("no plan available");
   });
 });

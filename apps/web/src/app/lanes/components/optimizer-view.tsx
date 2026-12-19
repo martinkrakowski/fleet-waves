@@ -6,6 +6,10 @@
  * that is absent or malformed is reported as `no plan available`, never as an
  * empty-looking healthy panel.
  *
+ * The panel reads the repository's optimizer plan through `mapOptimizerPlan`,
+ * so it shows the waves, the conflicts, the proposed unlocks, the stale
+ * findings and the capacity the plan assumed, as the domain computed them.
+ *
  * The panel is written with `createElement` rather than JSX because this
  * package's tsconfig keeps `jsx: preserve` for Next.js, and vitest therefore
  * cannot transform JSX here (the same limit `lanes-client.test.tsx` records
@@ -20,13 +24,24 @@ import styles from "../lanes.module.css";
 const h = createElement;
 
 /** The entries of a list, or the word that says the list is empty. */
-function listText(values: string[]): string {
+function listText(values: readonly string[]): string {
   return values.length > 0 ? values.join(", ") : "none";
 }
 
 /** An amendment's old or new value: one value, or the list of paths. */
-function valueText(value: string | string[]): string {
-  return Array.isArray(value) ? value.join(", ") : value;
+function valueText(value: readonly string[] | string): string {
+  return typeof value === "string" ? value : value.join(", ");
+}
+
+/**
+ * One bound of a capacity notice: the eligibility of a host for the drained
+ * and undrained codes, the lane budget for the other codes, and nothing at
+ * all for the side a host is absent from.
+ */
+function boundText(value: boolean | number | null): string {
+  if (value === null) return "none";
+  if (typeof value === "boolean") return value ? "eligible" : "not eligible";
+  return String(value);
 }
 
 /** The line that says a section holds nothing. */
@@ -102,7 +117,7 @@ export function OptimizerView({ plan }: { plan?: OptimizerPlanView | null }) {
       `${amendment.status} · ${amendment.unitId} · ${amendment.field} · ${valueText(amendment.oldValue)} to ${valueText(amendment.newValue)} · ${amendment.reason}`,
     ),
   );
-  const staleFindings = view.staleFindings.map((finding, index) =>
+  const stale = view.stale.map((finding, index) =>
     h(
       "p",
       { key: `${finding.unitId}-${index}`, className: styles.kvline },
@@ -114,16 +129,8 @@ export function OptimizerView({ plan }: { plan?: OptimizerPlanView | null }) {
   const capacityNotices = view.capacityNotices.map((notice, index) =>
     h(
       "p",
-      { key: `${notice.hostId}-${index}`, className: styles.kvline },
-      `${notice.hostId} · ${notice.message}`,
-    ),
-  );
-  const freeSlots = view.freeSlots.map((host, index) =>
-    h(
-      "div",
-      { key: `${host.hostId}-${index}`, className: styles.seat },
-      h("b", null, host.hostId),
-      h("span", { className: styles.who }, `${host.slots} free`),
+      { key: `${notice.host}-${index}`, className: styles.kvline },
+      `${notice.host} · ${notice.code} · ${boundText(notice.from)} to ${boundText(notice.to)}`,
     ),
   );
 
@@ -144,25 +151,26 @@ export function OptimizerView({ plan }: { plan?: OptimizerPlanView | null }) {
       section("blocked", blocked.length > 0 ? blocked : none()),
       section("conflicts", conflicts.length > 0 ? conflicts : none()),
       section("unlocks", unlocks.length > 0 ? unlocks : none()),
-      section(
-        "stale findings",
-        staleFindings.length > 0 ? staleFindings : none(),
-      ),
+      section("stale findings", stale.length > 0 ? stale : none()),
       section(
         "capacity notices",
         capacityNotices.length > 0 ? capacityNotices : none(),
       ),
       section(
-        "free slots per host",
-        freeSlots.length > 0
-          ? h("div", { className: styles.seats }, freeSlots)
-          : none(),
+        "assumed capacity",
+        h(
+          "p",
+          { className: styles.kvline },
+          `assumed free slots: ${view.freeSlots} · hosts counted: ${view.hosts}`,
+        ),
       ),
-      h(
-        "p",
-        { className: styles.kvline },
-        `assumed free slots: ${view.assumedFreeSlots}`,
-      ),
+      view.generatedAt === null
+        ? null
+        : h(
+            "p",
+            { className: styles.kvline },
+            `generated at ${view.generatedAt}`,
+          ),
     ),
   );
 }
