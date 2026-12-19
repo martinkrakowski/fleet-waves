@@ -208,6 +208,9 @@ describe.each([AGY, OPENCODE])('the $name orchestrator model port', (harness) =>
   });
 
   test('never runs longer than the caller bound and never raises it', async () => {
+    // The clock is frozen, so no time passes between the bound being read and the run starting: the outcome for
+    // a bound that sits exactly on a port's minimum does not depend on how loaded the machine is.
+    vi.useFakeTimers({ toFake: ['Date'] });
     for (const bound of [90_000, 30_000]) {
       const { result, executor, counts } = await ask(harness, harness.answered('a proposal'), bound);
       if (executor.calls.length === 0) {
@@ -216,6 +219,11 @@ describe.each([AGY, OPENCODE])('the $name orchestrator model port', (harness) =>
         expectNothingStarted(counts, executor);
       } else {
         expect(executor.calls[0]?.options?.timeoutMs ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(bound);
+      }
+      if (bound === 90_000) {
+        // Enough time for a run on both ports: it started, with the bound passed on.
+        expect(executor.calls).toHaveLength(1);
+        expect(result.kind).toBe('answered');
       }
     }
   });
