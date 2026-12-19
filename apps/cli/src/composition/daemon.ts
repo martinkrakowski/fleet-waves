@@ -56,6 +56,7 @@ import {
   type LoadResult,
 } from '@fleet/installation';
 
+import { ReplanDigestJob, type ProposeReplanDryRunPort } from '../daemon/replan-digest-job.js';
 import type { FleetCliRuntime, FleetCliRuntimeOptions } from '../composition.js';
 
 /** The `gh api rate_limit` probe's normal timeout (plan §3.1); the tick deadline can only shorten it. */
@@ -96,6 +97,8 @@ export interface ComposeDaemonInput {
   };
   /** Optional audible alert port; omitted by default so nothing is armed unless explicitly configured. */
   readonly trainHealthAlert?: Pick<HostAudibleAlertPort, 'speak'>;
+  /** The optional replan dry-run seam; absent makes the digest job skip cleanly. */
+  readonly proposeReplan?: ProposeReplanDryRunPort;
 }
 
 export interface ComposedDaemon {
@@ -272,6 +275,15 @@ export function composeDaemon(input: ComposeDaemonInput): ComposedDaemon {
   const pause = new DaemonPauseAdapter({ stateDir });
   const status = new DaemonStatusFileAdapter({ stateDir });
   const statusReadOnly = durable ? new DaemonStatusFileAdapter({ stateDir, readOnly: true }) : status;
+  // DT13: the replan-digest job is registered only when a replan dry-run seam is
+  // wired in; without one (CR8-lite not yet merged) no such job runs, so a tick
+  // with no repository stays a no-op and existing job counts are unchanged.
+  const replanDigest = input.proposeReplan !== undefined
+    ? new ReplanDigestJob({
+        status: statusReadOnly,
+        proposeReplan: input.proposeReplan,
+      })
+    : undefined;
   // KA3-1: the killall marker stores are read-only whenever they are durable,
   // mirroring `statusReadOnly`: the daemon reads the markers, never writes or
   // quarantines them; without a durable state directory they stay in-memory.
@@ -357,6 +369,7 @@ export function composeDaemon(input: ComposeDaemonInput): ComposedDaemon {
     ...(chainRefreshMode === 'invalid'
       ? { chainRefreshMode: 'invalid' as const, chainAttention }
       : { chainRefresh }),
+    ...(replanDigest !== undefined ? { replanDigest } : {}),
     now,
     ...(options?.daemonSleep !== undefined ? { sleep: options.daemonSleep } : {}),
     newUlid: () => newUlid(),

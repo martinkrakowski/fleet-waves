@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { buildLaneRunStepKey, laneRunParkLabelKey, parseLaneRunKey } from '../lane-run-keys.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../lane-run-step-facts.js';
 import type { LaneRunJournalEntryRecord } from '../lane-run-journal.js';
-import { autoParkLabel, citationClearedAtLatestReviewHead, isSeatParkCapLabel, parkLabelOf, parseOperatorParkLabel, parseParkLabel, seatParkCountOf, seatParkStateOf } from '../park-label.js';
+import { autoParkLabel, citationClearedAtLatestReviewHead, isSeatParkCapLabel, OPERATOR_PARK_LABELS, parkLabelOf, parseOperatorParkLabel, parseParkLabel, seatParkCountOf, seatParkStateOf } from '../park-label.js';
 
 const RUN = 'run-01JB0000000000000000000000';
 const NOW = '2026-12-16T10:00:00.000Z';
@@ -106,6 +106,34 @@ describe('autoParkLabel', () => {
       expect(autoParkLabel({ reason, citationCleared: true })).toBeNull();
     }
     expect(autoParkLabel({ reason: 'acceptance-rejected', citationCleared: true })).toBe('false-positive');
+  });
+
+  it('autoParkLabel writes robustness and false-positive but never true-blocker from the triage answer', () => {
+    // A robustness-shaped park is labelled by the code.
+    expect(autoParkLabel({ reason: 'blocker-after-round-2', citationCleared: false, triage: 'robustness' })).toBe('robustness');
+    expect(autoParkLabel({ reason: 'acceptance-rejected', citationCleared: false, triage: 'robustness' })).toBe('robustness');
+    // A dispute is a false positive.
+    expect(autoParkLabel({ reason: 'blocker-after-round-2', citationCleared: false, triage: 'dispute' })).toBe('false-positive');
+    expect(autoParkLabel({ reason: 'acceptance-rejected', citationCleared: false, triage: 'dispute' })).toBe('false-positive');
+    // A true blocker is never written by the code: the label stays the operator's.
+    expect(autoParkLabel({ reason: 'blocker-after-round-2', citationCleared: false, triage: 'true-blocker' })).toBeNull();
+    // An unknown answer and an absent answer change nothing.
+    expect(autoParkLabel({ reason: 'blocker-after-round-2', citationCleared: false, triage: 'unknown' })).toBeNull();
+    expect(autoParkLabel({ reason: 'blocker-after-round-2', citationCleared: false })).toBeNull();
+    // Only a review-caused park carries a triage label.
+    expect(autoParkLabel({ reason: 'halted', citationCleared: false, triage: 'robustness' })).toBeNull();
+    expect(autoParkLabel({ reason: 'halted', citationCleared: false, triage: 'dispute' })).toBeNull();
+    expect(autoParkLabel({ reason: 'cost-ceiling', citationCleared: false, triage: 'robustness' })).toBeNull();
+    // The seat-park labels are the code's own and ignore the triage.
+    expect(autoParkLabel({ reason: 'review-seat-unavailable', citationCleared: false, triage: 'robustness' })).toBe('seat-park-review');
+  });
+
+  it('robustness is a code label, never an operator label', () => {
+    expect(parseParkLabel('robustness')).toBe('robustness');
+    expect(parseOperatorParkLabel('robustness')).toBeNull();
+    expect(OPERATOR_PARK_LABELS).not.toContain('robustness');
+    // The operator labels are the ones an operator may set, and they release a same-unit redispatch.
+    expect(OPERATOR_PARK_LABELS).toEqual(['true-blocker', 'false-positive', 'stale-base', 'no-op', 'valid-unfixed']);
   });
 });
 
