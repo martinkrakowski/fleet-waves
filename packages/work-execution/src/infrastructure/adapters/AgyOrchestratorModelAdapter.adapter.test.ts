@@ -237,7 +237,7 @@ describe('AgyOrchestratorModelAdapter', () => {
       readonly run: FakeRun;
       readonly reason: OrchestratorModelUnavailableReason;
     }> = [
-      { run: { exitCode: 0, stdout: '{"response":""}' }, reason: 'refused' },
+      { run: { exitCode: 0, stdout: '{"response":""}' }, reason: 'empty' },
       { run: { exitCode: 0, stdout: 'no json at all' }, reason: 'refused' },
       { run: { exitCode: 1, stderr: 'agy-run: agy is not on PATH' }, reason: 'refused' },
       { run: { exitCode: 3, stderr: 'agy-run: a lane is running' }, reason: 'refused' },
@@ -336,5 +336,70 @@ describe('AgyOrchestratorModelAdapter', () => {
       const result = await adapter.ask(request());
       expect(result.kind).toBe('unavailable');
     }
+  });
+
+  test('types an empty answer as empty and an answer over 1 MiB as refused', async () => {
+    const blank = ['', '   ', '{"response":""}', '{"response":"  \\n "}'];
+    for (const stdout of blank) {
+      const result = await adapterOver(new FakeExecutor({ exitCode: 0, stdout }), new FakeWriter()).ask(request());
+      expect(reasonOf(result)).toBe('empty');
+    }
+    const edge = 'a'.repeat(1024 * 1024);
+    const atLimit = await adapterOver(new FakeExecutor(answeredRun(edge)), new FakeWriter()).ask(request());
+    expect(atLimit.kind).toBe('answered');
+    const over = await adapterOver(new FakeExecutor(answeredRun(`${edge}a`)), new FakeWriter()).ask(request());
+    expect(reasonOf(over)).toBe('refused');
+    const wide = await adapterOver(new FakeExecutor(answeredRun('é'.repeat(600 * 1024))), new FakeWriter()).ask(request());
+    expect(reasonOf(wide)).toBe('refused');
+  });
+
+  test('types an ssh failure as transport before any quota text, and reads quota text only from stderr', async () => {
+    const sshTimeout = new FakeExecutor({ exitCode: 255, stderr: 'ssh: connect to host lane: Connection timed out' });
+    expect(reasonOf(await adapterOver(sshTimeout, new FakeWriter()).ask(request()))).toBe('transport');
+    const sshQuota = new FakeExecutor({ exitCode: 255, stderr: 'Connection reset; 429 too many requests' });
+    expect(reasonOf(await adapterOver(sshQuota, new FakeWriter()).ask(request()))).toBe('transport');
+    const fromStderr = new FakeExecutor({ exitCode: 1, stderr: 'agy: 429 too many requests' });
+    expect(reasonOf(await adapterOver(fromStderr, new FakeWriter()).ask(request()))).toBe('quota');
+    const fromAnswer = new FakeExecutor({ exitCode: 1, stdout: '{"response":"quota exceeded rate limit"}', stderr: '' });
+    expect(reasonOf(await adapterOver(fromAnswer, new FakeWriter()).ask(request()))).toBe('refused');
+  });
+
+  test('ends the remote run when the budget is spent and keeps agy-run inside the budget', async () => {
+    const executor = new FakeExecutor({ exitCode: null, errorCode: 'timeout' });
+    const adapter = adapterOver(executor, new FakeWriter(), { timeoutMs: 150_000 });
+
+    const result = await adapter.ask(request({ timeoutMs: 150_000 }));
+
+    expect(reasonOf(result)).toBe('timeout');
+    expect(executor.calls).toHaveLength(2);
+    expect(executor.calls[0]?.argv).toContain('2m');
+    expect(executor.calls[1]?.argv).toEqual([resolveBundledAgyRunPath(), '--abort', '--dir', SCRATCH]);
+    expect(executor.calls[1]?.options?.timeoutMs).toBeLessThanOrEqual(60_000);
+    const slow = new FakeExecutor({ exitCode: 0, stdout: '{"response":"x"}' });
+    await adapterOver(slow, new FakeWriter(), { timeoutMs: 119_999 }).ask(request({ timeoutMs: 119_999 }));
+    expect(slow.calls).toHaveLength(1);
+    expect(slow.calls[0]?.argv).toContain('1m');
+    expect(() => adapterOver(slow, new FakeWriter(), { timeoutMs: 59_999 })).toThrow();
+  });
+
+  test('kills the process tree, bounds the output and types an overflow as refused', async () => {
+    const executor = new FakeExecutor({ exitCode: null, errorCode: 'max-buffer' });
+    const result = await adapterOver(executor, new FakeWriter()).ask(request());
+    expect(reasonOf(result)).toBe('refused');
+    expect(executor.calls[0]?.options?.killProcessTree).toBe(true);
+    expect(executor.calls[0]?.options?.maxBufferBytes).toBe(64 * 1024 * 1024);
+    expect(executor.calls).toHaveLength(2);
+    expect(executor.calls[1]?.argv).toContain('--abort');
+  });
+
+  test('reports a cost value that is present', async () => {
+    const stdout = JSON.stringify({ response: 'a proposal', usage: { input_tokens: 5, output_tokens: 1, cost_usd: 0.25 } });
+    const result = await adapterOver(new FakeExecutor({ exitCode: 0, stdout }), new FakeWriter()).ask(request());
+    if (result.kind !== 'answered') throw new Error('the tick did not answer');
+    expect(result.usage.costUsd).toBe(0.25);
+    const zero = JSON.stringify({ response: 'a proposal', usage: { cost_usd: 0 } });
+    const free = await adapterOver(new FakeExecutor({ exitCode: 0, stdout: zero }), new FakeWriter()).ask(request());
+    if (free.kind !== 'answered') throw new Error('the tick did not answer');
+    expect(free.usage.costUsd).toBe(0);
   });
 });
