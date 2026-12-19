@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { gateJobKeyHash } from '../DetachedGateJobs.helper.js';
 import { GatePredicateAdapter } from '../GatePredicateAdapter.adapter.js';
+import { HostdExecutor } from '../HostdExecutor.adapter.js';
 import type {
   CommandExecutorPort,
   CommandRunOptions,
@@ -26,6 +27,8 @@ const T0 = 1_700_000_000;
 type ReadScript =
   | { readonly kind: 'finished'; readonly code: number }
   | { readonly kind: 'running' }
+  | { readonly kind: 'queued' }
+  | { readonly kind: 'notrun' }
   | { readonly kind: 'unreachable' }
   | { readonly kind: 'throws' }
   | { readonly kind: 'hangs' }
@@ -43,6 +46,7 @@ class FakeHost implements CommandExecutorPort {
   readonly keys = new Map<string, string>();
   readonly scripts = new Map<string, ReadScript>();
   batchLines: string[] = [];
+  batchFails = false;
   batchCalls = 0;
   startThrows = false;
   installNeeded = false;
@@ -64,6 +68,7 @@ class FakeHost implements CommandExecutorPort {
     if (argv[0] === 'tail') return ok('');
     if (argv[0] === 'sh' && argv[3] === 'fleet-gate-status') {
       this.batchCalls += 1;
+      if (this.batchFails) return failed();
       return ok([...this.batchLines, `END ${String(this.batchLines.length)}`].join('\n') + '\n');
     }
     if (argv[0] === 'sh' && argv[3] === 'fleet-gate-poll') {
@@ -89,6 +94,10 @@ class FakeHost implements CommandExecutorPort {
     switch (script.kind) {
       case 'running':
         return running;
+      case 'queued':
+        return ok(`QUEUED ${T0} ${T0 + 60}\n`);
+      case 'notrun':
+        return ok(`NOTRUN ${T0} ${T0 + 60}\n`);
       case 'unreachable':
         return failed();
       case 'throws':
@@ -130,6 +139,8 @@ function harness(
     readonly gateSleep?: (ms: number) => Promise<void>;
     readonly defaultSleep?: boolean;
     readonly gateSlots?: number;
+    readonly wrap?: (host: FakeHost) => CommandExecutorPort;
+    readonly rootless?: boolean;
     readonly receiptReuse?: ConstructorParameters<typeof GatePredicateAdapter>[0]['receiptReuse'];
   } = {},
 ): Harness {
@@ -141,7 +152,7 @@ function harness(
   const adapter = new GatePredicateAdapter({
     executorForRecordedHost: () => ({
       ok: true,
-      executor: host,
+      executor: options.wrap === undefined ? host : options.wrap(host),
       hostSpec: {
         transport: 'local',
         runner: {
@@ -153,7 +164,7 @@ function harness(
     }),
     laneDiffCheckFor: () => diff,
     detachedGateJobs: true,
-    detachedGateJobOptions: { root: '/state' },
+    detachedGateJobOptions: options.rootless === true ? {} : { root: '/state' },
     nowMs: () => clock.now,
     ...(options.defaultSleep === true
       ? {}
@@ -236,5 +247,49 @@ describe('GatePredicateAdapter sequence reads', () => {
     h.host.scripts.set('c0', { kind: 'running' });
     await h.adapter.evaluateGatePredicates(h.request([['node', 'a0.mjs']], { knownJobs: [record('c0')] }));
     expect(h.host.reads).toContain('c0');
+  });
+});
+
+describe('GatePredicateAdapter sequence reads over the host verbs', () => {
+  /** Host verbs on; the agent answers every poll lost (it does not know a command that has no directory yet). */
+  const verbsOn = (): { readonly wrap: (host: FakeHost) => CommandExecutorPort; readonly verb: () => number } => {
+    let calls = 0;
+    return {
+      wrap: (host) => {
+        const executor = new HostdExecutor({ host: 'h', mode: 'on' });
+        vi.spyOn(executor, 'verb').mockImplementation(async () => {
+          calls += 1;
+          return { ok: true, result: { state: 'LOST', start: null, deadline: null, code: null, ended: null, mac: null } } as never;
+        });
+        vi.spyOn(executor, 'run').mockImplementation((argv, options) => host.run(argv, options));
+        return executor;
+      },
+      verb: () => calls,
+    };
+  };
+
+  it('asks the script when the verb answers a queued command lost and the batched read failed', async () => {
+    const verbs = verbsOn();
+    const h = harness({ gateSettleMs: 0, wrap: verbs.wrap, rootless: true });
+    h.host.batchFails = true;
+    h.host.scripts.set('c0', { kind: 'queued' });
+    const result = await h.adapter.evaluateGatePredicates(h.request([['node', 'a0.mjs']], { knownJobs: [record('c0')] }));
+    expect(verbs.verb()).toBeGreaterThan(0);
+    expect(h.host.reads).toContain('c0');
+    expect(result.outcome).toBe('pending');
+    expect(result.outcome === 'pending' ? result.jobs.map((j) => j.jobRef) : []).toEqual([ref('c0')]);
+  });
+
+  it('reads a not-run command as a failed run, never a pass, when the verb answers it lost', async () => {
+    const verbs = verbsOn();
+    const h = harness({ gateSettleMs: 0, wrap: verbs.wrap, rootless: true });
+    h.host.batchFails = true;
+    h.host.scripts.set('c0', { kind: 'notrun' });
+    const result = await h.adapter.evaluateGatePredicates(h.request([['node', 'a0.mjs']], { knownJobs: [record('c0')] }));
+    expect(verbs.verb()).toBeGreaterThan(0);
+    expect(result.outcome).toBe('evaluated');
+    const command = result.outcome === 'evaluated' ? result.results.find((r) => r.kind === 'command') : undefined;
+    expect(command?.verdict).not.toBe('pass');
+    expect(h.host.starts).toEqual([]);
   });
 });

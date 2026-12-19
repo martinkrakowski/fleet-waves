@@ -190,6 +190,29 @@ describe('GateSequence read states', () => {
     expect(batch.ok && [...batch.statuses.keys()].filter((key) => key !== ref(900))).toEqual([]);
   });
 
+  it.each([['pid'], ['ended'], ['stop']])(
+    'reads a symlink or a FIFO at the %s marker as unknown in both reads, never as not run',
+    async (marker) => {
+      for (const kind of ['symlink', 'fifo']) {
+        handWritten({ pid: '999999\n' });
+        rmSync(join(sdir(), marker), { force: true });
+        if (kind === 'symlink') {
+          writeFileSync(join(base, 'target'), 'x\n');
+          symlinkSync(join(base, 'target'), join(sdir(), marker));
+        } else {
+          execFileSync('mkfifo', [join(sdir(), marker)]);
+        }
+        const started = Date.now();
+        expect((await jobs.poll(readRequest(ref(1)))).state, `${marker} ${kind}`).toBe('unreachable');
+        const batch = await jobs.readStatuses([HASH]);
+        expect(batch.ok && batch.statuses.get(ref(1)), `${marker} ${kind} batch`).toBeUndefined();
+        expect(Date.now() - started).toBeLessThan(8000);
+        rmSync(sdir(), { recursive: true, force: true });
+      }
+    },
+    60_000,
+  );
+
   it('gives a supervisor with no pid file the same grace in the per-job and the batched read', async () => {
     handWritten({ startedAgo: 2 });
     expect(await jobs.poll(readRequest(ref(1)))).toMatchObject({ state: 'queued' });

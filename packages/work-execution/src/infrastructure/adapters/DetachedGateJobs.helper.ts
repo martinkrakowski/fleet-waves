@@ -136,14 +136,17 @@ if [ ! -d "$dir" ]; then
   sup=$root/$hash-c900
   if [ -n "$idx" ] && [ -d "$sup" ]; then
     [ ! -L "$sup" ] && reg "$sup/meta" && reg "$sup/plan" || { echo "ERROR"; exit 0; }
+    for mf in pid ended stop; do
+      if [ -L "$sup/$mf" ] || { [ -e "$sup/$mf" ] && [ ! -f "$sup/$mf" ]; }; then echo "ERROR"; exit 0; fi
+    done
     if ! { read sstart sdead _srun < "$sup/meta" 2>/dev/null; } || ! { read sn _swt < "$sup/plan" 2>/dev/null; }; then echo "ERROR"; exit 0; fi
     case "$sstart$sdead$sn$idx" in ''|*[!0-9]*) echo "ERROR"; exit 0;; esac
     [ -n "$sstart" ] && [ -n "$sdead" ] && [ -n "$sn" ] || { echo "ERROR"; exit 0; }
     [ "$sn" -le 20 ] && [ "$idx" -lt "$sn" ] || { echo "ERROR"; exit 0; }
-    if reg "$sup/ended" || [ -e "$sup/stop" ]; then ans="NOTRUN $sstart $sdead"
+    if [ -f "$sup/ended" ] || [ -e "$sup/stop" ]; then ans="NOTRUN $sstart $sdead"
     else
       salive=0; spid=
-      if reg "$sup/pid"; then spid=$(cat "$sup/pid" 2>/dev/null); fi
+      if [ -f "$sup/pid" ]; then spid=$(cat "$sup/pid" 2>/dev/null); fi
       if [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null && [ -r "/proc/$spid/cmdline" ] && tr "\000" "\n" < "/proc/$spid/cmdline" | grep -qxF -- "$sup"; then salive=1; fi
       if [ -z "$spid" ] && [ "$now" -lt $((sstart + 10)) ]; then salive=1; fi
       if [ "$salive" -eq 1 ]; then ans="QUEUED $sstart $sdead"; else ans="NOTRUN $sstart $sdead"; fi
@@ -154,8 +157,8 @@ if [ ! -d "$dir" ]; then
     echo "LOST"; exit 0
   fi
 fi
-read start deadline _run < "$dir/meta" || { echo "ERROR"; exit 0; }
-pid=$(cat "$dir/pid" 2>/dev/null)
+if ! { [ -f "$dir/meta" ] && [ ! -L "$dir/meta" ] && read start deadline _run < "$dir/meta"; }; then echo "ERROR"; exit 0; fi
+pid=; if [ -f "$dir/pid" ] && [ ! -L "$dir/pid" ]; then pid=$(cat "$dir/pid" 2>/dev/null); fi
 if [ -f "$dir/timed-out" ]; then echo "TIMEOUT $start $deadline"; exit 0; fi
 if [ -f "$dir/exit" ]; then read code ended mac < "$dir/exit"; echo "FINISHED $start $deadline $code $ended $mac"; exit 0; fi
 if [ "$now" -ge "$deadline" ]; then
@@ -235,7 +238,7 @@ for dir in "$root"/$prefix-*/; do
   if [ "$n" -ge 1024 ]; then echo "J 0 0 0 0"; exit 0; fi
   id=$(basename -- "$dir")
   dir=$root/$id
-  if ! { read start deadline _meta < "$dir/meta" 2>/dev/null; }; then
+  if ! { [ -f "$dir/meta" ] && [ ! -L "$dir/meta" ] && read start deadline _meta < "$dir/meta" 2>/dev/null; }; then
     echo "J $id DIED 0 0"; n=$((n + 1)); continue
   fi
   case "$start$deadline" in ''|*[!0-9]*) echo "J $id DIED 0 0"; n=$((n + 1)); continue;; esac
@@ -244,7 +247,7 @@ for dir in "$root"/$prefix-*/; do
   elif [ -f "$dir/timed-out" ] || [ "$now" -ge "$deadline" ]; then
     echo "J $id TIMEDOUT $start $deadline"
   else
-    pid=$(cat "$dir/pid" 2>/dev/null)
+    pid=; if [ -f "$dir/pid" ] && [ ! -L "$dir/pid" ]; then pid=$(cat "$dir/pid" 2>/dev/null); fi
     if alive; then echo "J $id RUNNING $start $deadline"; else echo "J $id DIED $start $deadline"; fi
   fi
   n=$((n + 1))
@@ -253,6 +256,9 @@ for dir in "$root"/$prefix-*/; do
       # The supervisor of a gate sequence: report every command that has no directory yet (read only). Symlinks and
       # non-regular files are refused; the same 10 s grace for a pid file that is not written yet as the per-job read.
       if [ ! -L "$dir" ] && [ -f "$dir/meta" ] && [ ! -L "$dir/meta" ] && [ -f "$dir/plan" ] && [ ! -L "$dir/plan" ] &&
+         ! [ -L "$dir/pid" ] && ! [ -L "$dir/ended" ] && ! [ -L "$dir/stop" ] &&
+         { [ ! -e "$dir/pid" ] || [ -f "$dir/pid" ]; } && { [ ! -e "$dir/ended" ] || [ -f "$dir/ended" ]; } &&
+         { [ ! -e "$dir/stop" ] || [ -f "$dir/stop" ]; } &&
          { read sstart sdead _srun < "$dir/meta" 2>/dev/null; } && { read sn _swt < "$dir/plan" 2>/dev/null; }; then
         case "$sstart$sdead$sn" in ''|*[!0-9]*) ;; *)
           if [ "$sn" -le 20 ]; then
@@ -1090,9 +1096,9 @@ export class DetachedGateJobs {
     const { state, start, deadline, code, ended, mac } = outcome.result;
     // An overdue job is handed to ssh, which kills it and writes `timed-out`; the agent only reads.
     if (state === 'TIMEOUT') return this.pollOverSsh(request);
-    if (state === 'LOST') {
-      return { state: 'done', run: failedRun('gate job record is gone from the host', 'spawn-error'), elapsedMs: 0 };
-    }
+    // The agent does not know a command of a gate sequence that has no directory yet and answers it lost; the script
+    // does, so a lost answer is confirmed over ssh before it is believed (a caller cannot forget a flag).
+    if (state === 'LOST') return this.pollOverSsh(request);
     if (state === 'ERROR' || state === 'EXISTS' || state === 'NOTOOLS' || start === null || deadline === null) {
       return { state: 'unreachable', run: failedRun('gate job poll did not complete', 'spawn-error') };
     }
