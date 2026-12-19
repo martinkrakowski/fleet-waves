@@ -13,6 +13,7 @@ import {
   ATTEMPT_DIFF_MAX_LINES,
   AttemptDiffFactsAdapter,
   cloneForAttemptFromProfiles,
+  measureAttemptPatch,
   parseAttemptDiffNumstat,
 } from './AttemptDiffFactsAdapter.adapter.js';
 import { LocalExecutor } from './LocalExecutor.adapter.js';
@@ -107,7 +108,14 @@ describe('parseAttemptDiffNumstat', () => {
 describe('AttemptDiffFactsAdapter', () => {
   it('reads the diff of the recorded base against the head in the recorded worktree', async () => {
     const { adapter, calls } = adapterWith(async () => ok('4\t2\tsrc/a.ts\x00'));
-    expect(await read(adapter)).toEqual({ outcome: 'read', changedLines: 6, files: ['src/a.ts'] });
+    expect(await read(adapter)).toEqual({
+      outcome: 'read',
+      changedLines: 6,
+      files: ['src/a.ts'],
+      patchBytes: Buffer.byteLength('4\t2\tsrc/a.ts\x00', 'utf8'),
+      generatedPatchBytes: 0,
+      generatedFiles: [],
+    });
     const argv = calls[0]!.join(' ');
     expect(argv).toContain(`${BASE}...${HEAD}`);
     expect(argv).toContain('-C /clone');
@@ -197,11 +205,76 @@ describe('AttemptDiffFactsAdapter over a real clone', () => {
       cloneFor: () => clone,
       executorFor: () => new LocalExecutor(),
     });
-    expect(await adapter.readAttemptDiffFacts({ attemptId: 'att-1', headCommit: head })).toEqual({
-      outcome: 'read',
-      changedLines: 3,
-      files: ['docs/b.md'],
+    const real = await adapter.readAttemptDiffFacts({ attemptId: 'att-1', headCommit: head });
+    expect(real).toMatchObject({ outcome: 'read', changedLines: 3, files: ['docs/b.md'], generatedPatchBytes: 0, generatedFiles: [] });
+    // a real git diff is measured: its byte count is positive and the git header is part of it
+    expect((real as { patchBytes: number }).patchBytes).toBeGreaterThan(50);
+  });
+});
+
+function sectionOf(path: string, body: readonly string[], head: readonly string[] = ['index 1111111..2222222 100644']): string {
+  return [`diff --git a/${path} b/${path}`, ...head, `--- a/${path}`, `+++ b/${path}`, '@@ -1,1 +1,2 @@', ...body].join('\n') + '\n';
+}
+const EXPORT_A = '+export * from "./a.js";';
+const EXPORT_B = '-export * from "./b.js";';
+
+describe('AttemptDiffFactsAdapter patch measure', () => {
+  it('reports the patch bytes of the head against its recorded base', async () => {
+    const patch = sectionOf('src/ü-€.ts', ['+const x = "日本語";']);
+    const { adapter, calls } = adapterWith(async (argv) => ok(argv.includes('--numstat') ? '1\t0\tsrc/ü-€.ts\x00' : patch));
+    const result = await read(adapter);
+    expect(result).toMatchObject({ outcome: 'read', patchBytes: Buffer.byteLength(patch, 'utf8') });
+    expect(Buffer.byteLength(patch, 'utf8')).toBeGreaterThan(patch.length);
+    expect((result as { patchBytes: number }).patchBytes).not.toBe(patch.length);
+    // the measured diff's argv is the review's list, so the measure cannot drift from it
+    const argv = calls[1]!;
+    expect(argv.slice(-8)).toEqual([
+      '-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', `${BASE}...${HEAD}`, '--',
+    ]);
+    expect(argv).toContain('-C');
+  });
+
+  it('counts a pure-export barrel change as generated and any other change as not', () => {
+    const barrel = sectionOf('packages/x/src/index.ts', [EXPORT_A, EXPORT_B]);
+    const withExtra = sectionOf('packages/y/src/index.ts', [EXPORT_A, '+export const z = 1;']);
+    const stub = sectionOf('packages/z/src/stub.ts', [EXPORT_A]);
+    const stubIndexBody = sectionOf('packages/w/src/index.ts', ['+export function f() { return 1; }']);
+    const renamed = sectionOf('packages/v/src/index.ts', [EXPORT_A], ['similarity index 90%', 'rename from a/index.ts']);
+    const all = barrel + withExtra + stub + stubIndexBody + renamed;
+    expect(measureAttemptPatch(all)).toEqual({
+      patchBytes: Buffer.byteLength(all, 'utf8'),
+      generatedPatchBytes: Buffer.byteLength(barrel, 'utf8'),
+      generatedFiles: ['packages/x/src/index.ts'],
     });
+    expect(measureAttemptPatch(barrel + withExtra).generatedFiles).toEqual(['packages/x/src/index.ts']);
+    expect(measureAttemptPatch(withExtra).generatedFiles).toEqual([]);
+    expect(measureAttemptPatch('').generatedFiles).toEqual([]);
+  });
+
+  it('counts only a regular file as a generated barrel: a symlink or submodule with export-shaped text is not', () => {
+    const regular = sectionOf('packages/a/src/index.ts', [EXPORT_A], ['new file mode 100644', 'index 0000000..2222222']);
+    const executable = sectionOf('packages/b/src/index.ts', [EXPORT_A], ['new file mode 100755', 'index 0000000..2222222']);
+    const symlink = sectionOf('packages/c/src/index.ts', [EXPORT_A], ['new file mode 120000', 'index 0000000..2222222']);
+    const submodule = sectionOf('packages/d/src/index.ts', [EXPORT_A], ['new file mode 160000', 'index 0000000..2222222']);
+    const changedSymlink = sectionOf('packages/e/src/index.ts', [EXPORT_A], ['index 1111111..2222222 120000']);
+    const deletedSymlink = sectionOf('packages/f/src/index.ts', [EXPORT_B], ['deleted file mode 120000', 'index 1111111..0000000']);
+    const modeChange = sectionOf('packages/g/src/index.ts', [EXPORT_A], ['old mode 100644', 'new mode 120000']);
+    expect(measureAttemptPatch(regular + executable).generatedFiles).toEqual([
+      'packages/a/src/index.ts',
+      'packages/b/src/index.ts',
+    ]);
+    for (const section of [symlink, submodule, changedSymlink, deletedSymlink, modeChange]) {
+      expect(measureAttemptPatch(section).generatedFiles).toEqual([]);
+      expect(measureAttemptPatch(section).generatedPatchBytes).toBe(0);
+    }
+  });
+
+  it('reports an unreadable or over-limit diff as unavailable, never zero bytes', async () => {
+    const numstat = '1\t0\tsrc/a.ts\x00';
+    const big = adapterWith(async (argv) => (argv.includes('--numstat') ? ok(numstat) : { exitCode: null, signal: null, stdout: '', stderr: '', errorCode: 'max-buffer' } as unknown as CommandRunResult));
+    expect(await read(big.adapter)).toEqual({ outcome: 'unavailable', reason: 'too-large' });
+    const bad = adapterWith(async (argv) => (argv.includes('--numstat') ? ok(numstat) : { exitCode: 128, signal: null, stdout: '', stderr: '' }));
+    expect(await read(bad.adapter)).toEqual({ outcome: 'unavailable', reason: 'unreadable' });
   });
 });
 

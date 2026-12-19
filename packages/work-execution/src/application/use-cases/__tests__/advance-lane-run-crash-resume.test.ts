@@ -656,6 +656,142 @@ describe('AdvanceLaneRunUseCase reconcile and crash-resume (K4-7)', () => {
     }
   });
 
+  it('a cancelled attempt that still holds capacity settles as capacity-held', async () => {
+    const harness = await makeHarness(runRecord(), [attemptFixture({ state: 'cancelled' })]);
+    await reserveFor(harness, 'attempt-example-1', 'agy-example');
+    const key = stopKey();
+    await appendIntent(harness, key, 'attempt-example-1', NOW);
+    const result = await advance(harness);
+    expect(result).toEqual({
+      outcome: 'acted',
+      step: 'stop',
+      key,
+      result: 'cancelled-unstarted',
+      reasonCode: 'capacity-held',
+    });
+    // The attempt is already cancelled, so the cancel port is never called.
+    expect(harness.cancelRequests).toEqual([]);
+    const results = await resultsForKey(harness, key);
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ outcome: 'cancelled-unstarted', reasonCode: 'capacity-held' });
+  });
+
+  it('a live cancel that leaves capacity held settles as capacity-held', async () => {
+    const harness = await makeHarness(runRecord(), [attemptFixture()]);
+    const cancelRequests: CancelPreparedAttemptRequest[] = [];
+    const holding: AdvanceLaneRunDependencies = {
+      ...harness.deps,
+      cancelPreparedAttempt: {
+        cancelPreparedAttempt: async (request) => {
+          cancelRequests.push(request);
+          const existing = await harness.attemptRepo.findAttemptById(request.attemptId);
+          const cancelled: AttemptRecord = {
+            ...(existing ?? attemptFixture({ id: request.attemptId })),
+            revision: (existing?.revision ?? 0) + 1,
+            state: 'cancelled',
+            outcome: 'stopped',
+            updatedAtIso: request.nowIso,
+          };
+          await harness.attemptRepo.saveAttempt(cancelled);
+          return { outcome: 'cancelled', attempt: cancelled, capacity: 'held' };
+        },
+      },
+    };
+    const key = stopKey();
+    await appendIntent(harness, key, 'attempt-example-1', NOW);
+    const result = await new AdvanceLaneRunUseCase(holding).advanceLaneRun({
+      runId: RUN_ID,
+      lease: { holderId: HOLDER, fence: 1 },
+      halted: false,
+      nowIso: LATER,
+    });
+    expect(result).toEqual({
+      outcome: 'acted',
+      step: 'stop',
+      key,
+      result: 'cancelled-unstarted',
+      reasonCode: 'capacity-held',
+    });
+    expect(cancelRequests).toEqual([{ attemptId: 'attempt-example-1', nowIso: LATER }]);
+    const results = await resultsForKey(harness, key);
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ outcome: 'cancelled-unstarted', reasonCode: 'capacity-held' });
+  });
+
+  it('a cancel refused as changed settles as cancel-changed', async () => {
+    const harness = await makeHarness(runRecord(), [attemptFixture()]);
+    const changed: AdvanceLaneRunDependencies = {
+      ...harness.deps,
+      cancelPreparedAttempt: {
+        cancelPreparedAttempt: async () => ({ outcome: 'refused', reason: 'changed' }),
+      },
+    };
+    const key = stopKey();
+    await appendIntent(harness, key, 'attempt-example-1', NOW);
+    const result = await new AdvanceLaneRunUseCase(changed).advanceLaneRun({
+      runId: RUN_ID,
+      lease: { holderId: HOLDER, fence: 1 },
+      halted: false,
+      nowIso: LATER,
+    });
+    expect(result).toEqual({
+      outcome: 'acted',
+      step: 'stop',
+      key,
+      result: 'refused',
+      reasonCode: 'cancel-changed',
+    });
+    const results = await resultsForKey(harness, key);
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ outcome: 'refused', reasonCode: 'cancel-changed' });
+  });
+
+  it('a cancel refused as not prepared, or an attempt in another state, settles as cancel-refused', async () => {
+    const refusedHarness = await makeHarness(runRecord(), [attemptFixture()]);
+    const notPrepared: AdvanceLaneRunDependencies = {
+      ...refusedHarness.deps,
+      cancelPreparedAttempt: {
+        cancelPreparedAttempt: async () => ({ outcome: 'refused', reason: 'not-prepared' }),
+      },
+    };
+    const refusedKey = stopKey();
+    await appendIntent(refusedHarness, refusedKey, 'attempt-example-1', NOW);
+    const refused = await new AdvanceLaneRunUseCase(notPrepared).advanceLaneRun({
+      runId: RUN_ID,
+      lease: { holderId: HOLDER, fence: 1 },
+      halted: false,
+      nowIso: LATER,
+    });
+    expect(refused).toEqual({
+      outcome: 'acted',
+      step: 'stop',
+      key: refusedKey,
+      result: 'refused',
+      reasonCode: 'cancel-refused',
+    });
+    const refusedResults = await resultsForKey(refusedHarness, refusedKey);
+    expect(refusedResults).toHaveLength(1);
+    expect(refusedResults[0]).toMatchObject({ outcome: 'refused', reasonCode: 'cancel-refused' });
+
+    // An attempt that is neither cancelled nor still prepared is never
+    // cancelled, so the cancel port is not called at all.
+    const endedHarness = await makeHarness(runRecord(), [attemptFixture({ state: 'ended' })]);
+    const endedKey = stopKey();
+    await appendIntent(endedHarness, endedKey, 'attempt-example-1', NOW);
+    const ended = await advance(endedHarness);
+    expect(ended).toEqual({
+      outcome: 'acted',
+      step: 'stop',
+      key: endedKey,
+      result: 'refused',
+      reasonCode: 'cancel-refused',
+    });
+    expect(endedHarness.cancelRequests).toEqual([]);
+    const endedResults = await resultsForKey(endedHarness, endedKey);
+    expect(endedResults).toHaveLength(1);
+    expect(endedResults[0]).toMatchObject({ outcome: 'refused', reasonCode: 'cancel-refused' });
+  });
+
   it('test 12b: a G4j force reconcile whose runner answers refused or unknown stays ambiguous, never reconciled', async () => {
     for (const answer of ['refused', 'unknown'] as const) {
       const harness = await makeHarness(runRecord(), [attemptFixture({ state: 'dispatching', sessionId: null } as never)]);

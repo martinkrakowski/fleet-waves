@@ -8,7 +8,9 @@
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { constants as fsConstants, existsSync } from 'node:fs';
+import { open, readdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify, types } from 'node:util';
@@ -193,6 +195,12 @@ export interface ExecutionRunnerAdapterOptions {
   readonly resolveWorktreePath?: (attemptId: string) => Promise<string | null> | string | null;
   /** Optional resolver for attempt record (used to verify recorded runner port/host). */
   readonly resolveAttempt?: (attemptId: string) => Promise<AttemptRecord | null> | AttemptRecord | null;
+  /**
+   * Reads the detached start log of an aborted session (its structured
+   * lines), or null when none is readable. Default: the bounded
+   * `ocm-run.<session>.*` file under the temp directory. Injected in tests.
+   */
+  readonly readDetachedStartLog?: (sessionId: string) => Promise<string | null>;
   /** Deterministic subprocess execution for unit tests. */
   readonly runSubprocess?: SubprocessRunner;
   /**
@@ -543,6 +551,37 @@ function isAbortLine(line: string): boolean {
 /** A launcher output line longer than this is not scanned: the output is truncated. */
 const MAX_LAUNCHER_LINE_LENGTH = 4096;
 
+export const STEP1_DIAGNOSTIC_CODES = [
+  'step1-provider-error',
+  'step1-empty-stream',
+  'step1-nonzero-exit',
+  'step1-auth-or-session-error',
+] as const;
+
+export type Step1DiagnosticCode = (typeof STEP1_DIAGNOSTIC_CODES)[number];
+
+export type OpencodeStep1Diagnostic =
+  | { readonly ok: true; readonly code: Step1DiagnosticCode }
+  | { readonly ok: false; readonly code: 'not-step1-death' | 'unreadable' };
+
+const STEP1_INPUT_LIMITS = {
+  maxDepth: 4,
+  maxKeys: 8,
+  maxArrayLength: 0,
+  maxNodes: 16,
+  maxStringLength: MAX_STATUS_LINES * (MAX_LAUNCHER_LINE_LENGTH + 1),
+};
+
+const STEP1_EVENT_LIMITS = {
+  maxDepth: 6,
+  maxKeys: 32,
+  maxArrayLength: 8,
+  maxNodes: 128,
+  maxStringLength: 4096,
+};
+
+const STEP1_POLLUTING_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
+
 /**
  * Visits each line of one launcher output stream by index, without splitting
  * the whole stream. Returns false when the stream holds more than
@@ -565,6 +604,147 @@ function forEachLauncherLine(text: string, visit: (line: string) => void): boole
     position += newline + 1;
   }
   return true;
+}
+
+function hasStep1PollutingKey(record: Record<string, unknown>): boolean {
+  return STEP1_POLLUTING_KEYS.some((key) => Object.hasOwn(record, key));
+}
+
+function inspectStep1Container(
+  container: Record<string, unknown>,
+  signals: {
+    stepStarted: boolean;
+    completion: boolean;
+    auth: boolean;
+    provider: boolean;
+  },
+): void {
+  if (!Object.hasOwn(container, 'type')) return;
+  const type = container['type'];
+  if (type === 'step-start' || type === 'step_start') {
+    signals.stepStarted = true;
+  }
+  if (type === 'tool_result' || type === 'tool-result') {
+    signals.completion = true;
+  }
+  if (
+    type === 'tool'
+    && Object.hasOwn(container, 'exit')
+    && Number.isSafeInteger(container['exit'])
+  ) {
+    signals.completion = true;
+  }
+  if (type !== 'error') return;
+
+  const subtype = Object.hasOwn(container, 'subtype') ? container['subtype'] : undefined;
+  if (subtype === 'auth' || subtype === 'session') {
+    signals.auth = true;
+  } else {
+    signals.provider = true;
+  }
+}
+
+function inspectStep1Event(
+  value: unknown,
+  isProxy: IsProxy,
+  signals: {
+    stepStarted: boolean;
+    completion: boolean;
+    auth: boolean;
+    provider: boolean;
+  },
+): boolean {
+  const snapshot = snapshotPlainData(value, isProxy, STEP1_EVENT_LIMITS);
+  if (!snapshot.ok) return false;
+  const event = snapshot.value;
+  if (!isPlainRecord(event) || hasStep1PollutingKey(event)) return false;
+
+  let part: Record<string, unknown> | null = null;
+  if (Object.hasOwn(event, 'part')) {
+    const rawPart = event['part'];
+    if (!isPlainRecord(rawPart) || hasStep1PollutingKey(rawPart)) return false;
+    part = rawPart;
+  }
+
+  inspectStep1Container(event, signals);
+  if (part !== null) inspectStep1Container(part, signals);
+  return true;
+}
+
+/**
+ * Classify an opencode start that never produced a started session. Only
+ * structured event fields are read; provider prose and other stream text are
+ * never interpreted as a diagnostic.
+ */
+export function classifyOpencodeStep1Failure(
+  input: unknown,
+  isProxy: IsProxy,
+): OpencodeStep1Diagnostic {
+  try {
+    const snapshot = snapshotPlainData(input, isProxy, STEP1_INPUT_LIMITS);
+    if (!snapshot.ok) return { ok: false, code: 'unreadable' };
+    const data = snapshot.value;
+    if (!isPlainRecord(data) || hasStep1PollutingKey(data)) {
+      return { ok: false, code: 'unreadable' };
+    }
+
+    const exitCode = data['exitCode'];
+    const stdout = data['stdout'];
+    const stderr = data['stderr'];
+    if (
+      typeof exitCode !== 'number'
+      || !Number.isSafeInteger(exitCode)
+      || typeof stdout !== 'string'
+      || typeof stderr !== 'string'
+    ) {
+      return { ok: false, code: 'unreadable' };
+    }
+
+    const signals = {
+      stepStarted: false,
+      completion: false,
+      auth: false,
+      provider: false,
+    };
+    let unreadable = false;
+
+    for (const [streamIndex, stream] of [stdout, stderr].entries()) {
+      const complete = forEachLauncherLine(stream, (line) => {
+        if (unreadable) return;
+        if (!line.startsWith('{')) {
+          // stdout is the structured event stream. stderr may carry ordinary
+          // launcher prose, but stdout prose makes that stream unreadable.
+          if (streamIndex === 0) unreadable = true;
+          return;
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          unreadable = true;
+          return;
+        }
+        if (!inspectStep1Event(parsed, isProxy, signals)) unreadable = true;
+      });
+      if (!complete) return { ok: false, code: 'unreadable' };
+    }
+    if (unreadable) return { ok: false, code: 'unreadable' };
+
+    if (exitCode === 129 || exitCode === 130 || exitCode === 143) {
+      return { ok: false, code: 'not-step1-death' };
+    }
+    if (signals.completion) return { ok: false, code: 'not-step1-death' };
+    if (signals.auth) return { ok: true, code: 'step1-auth-or-session-error' };
+    if (signals.provider) return { ok: true, code: 'step1-provider-error' };
+    if (signals.stepStarted) return { ok: true, code: 'step1-empty-stream' };
+    if (stdout === '' && stderr === '' && exitCode !== 0) {
+      return { ok: true, code: 'step1-empty-stream' };
+    }
+    if (exitCode !== 0) return { ok: true, code: 'step1-nonzero-exit' };
+    return { ok: false, code: 'not-step1-death' };
+  } catch {
+    return { ok: false, code: 'unreadable' };
+  }
 }
 
 /**
@@ -657,6 +837,97 @@ function unknownRunnerStatus(): RunnerSessionStatus {
     completionReceipt: null,
     artifactsCollected: false,
   };
+}
+
+/** Closed codes for a provider refusal read from a start's structured error event. */
+export const PROVIDER_REFUSAL_CODES = [
+  'provider-billing',
+  'provider-auth',
+  'rate-limit',
+] as const;
+
+export type ProviderRefusalCode = (typeof PROVIDER_REFUSAL_CODES)[number];
+
+/**
+ * The closed code of a provider refusal in the structured lines of a start's
+ * detached log, or null when there is none or the log is not fully readable.
+ * Read: each `{` line's `type: error` event, its numeric `status` and a screen
+ * of its `message` against fixed phrases. The message itself is never kept.
+ */
+export function classifyProviderRefusalLog(log: string, isProxy: IsProxy): ProviderRefusalCode | null {
+  let found: ProviderRefusalCode | null = null;
+  const complete = forEachLauncherLine(log, (line) => {
+    if (!line.startsWith('{')) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return;
+    }
+    const snapshot = snapshotPlainData(parsed, isProxy, STEP1_EVENT_LIMITS);
+    if (!snapshot.ok) return;
+    const event = snapshot.value;
+    if (!isPlainRecord(event) || hasStep1PollutingKey(event) || event['type'] !== 'error') return;
+    const error = event['error'];
+    if (!isPlainRecord(error) || hasStep1PollutingKey(error)) return;
+    const status = error['status'];
+    const message = typeof error['message'] === 'string' ? error['message'].toLowerCase() : '';
+    let code: ProviderRefusalCode | null = null;
+    if (status === 402 || message.includes('credit balance') || message.includes('insufficient credit') || message.includes('insufficient_quota')) {
+      code = 'provider-billing';
+    } else if (status === 401 || status === 403) {
+      code = 'provider-auth';
+    } else if (status === 429) {
+      code = 'rate-limit';
+    }
+    if (code !== null) found ??= code;
+  });
+  return complete ? found : null;
+}
+
+const DETACHED_LOG_MAX_BYTES = 65_536;
+
+/**
+ * The detached start log `ocm-run` wrote for an aborted session: exactly one
+ * regular file of `dir` named `ocm-run.<session>.<suffix>`, owned by `uid`,
+ * within the size bound. Anything else is null.
+ */
+export async function readDetachedStartLogIn(
+  dir: string,
+  sessionId: string,
+  uid: number | undefined = process.getuid?.(),
+): Promise<string | null> {
+  if (!/^ses_[A-Za-z0-9_-]+$/.test(sessionId) || uid === undefined) return null;
+  try {
+    const names = (await readdir(dir)).filter((name) => name.startsWith(`ocm-run.${sessionId}.`));
+    if (names.length !== 1) return null;
+    const file = path.join(dir, names[0]!);
+    // One open decides everything: no link followed, no blocking on a pipe, and the
+    // kind, owner and size are read from the handle, not from the name.
+    const handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.uid !== uid || info.size > DETACHED_LOG_MAX_BYTES) return null;
+      const buffer = Buffer.alloc(info.size);
+      let filled = 0;
+      while (filled < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, filled);
+        if (bytesRead === 0) break;
+        filled += bytesRead;
+      }
+      return buffer.subarray(0, filled).toString('utf8');
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+/** The directory `ocm-run` writes detached start logs to, read with the current user's uid. */
+async function readDetachedStartLogFromTmp(sessionId: string): Promise<string | null> {
+  // Same directory ocm-run writes to; only a regular file owned by this user is read.
+  return readDetachedStartLogIn(process.env.TMPDIR?.trim() || tmpdir(), sessionId); // NOSONAR
 }
 
 export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
@@ -851,10 +1122,40 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
       result.exitCode === 0
         ? result.stderr || result.stdout || 'Runner exited 0 without returning a sessionId'
         : result.stderr || result.stdout || `Runner start outcome ambiguous (exit ${result.exitCode})`;
+    const diagnostic = classifyOpencodeStep1Failure(
+      {
+        exitCode: result.exitCode,
+        stdout: result.stdout,
+        stderr: result.stderr,
+      },
+      types.isProxy,
+    );
+    const signalExit =
+      result.exitCode === 129 || result.exitCode === 130 || result.exitCode === 143;
+    const pinnedStartDetail =
+      startDetail === 'Runner exited 0 without returning a sessionId'
+      || startDetail === 'boom'
+      || startDetail === 'terminated';
+    let diagnosticDetail: string =
+      diagnostic.ok && !signalExit && !pinnedStartDetail ? diagnostic.code : startDetail;
+    if (diagnosticDetail === 'step1-nonzero-exit' || diagnosticDetail === 'step1-empty-stream') {
+      // The launcher's own output names no event when it aborts a session that
+      // never listed; that session's detached log holds the provider's refusal.
+      const aborted = [...startOutputIds(result.stdout, result.stderr).confirmedAborted];
+      if (aborted.length === 1) {
+        try {
+          const log = await (this.options?.readDetachedStartLog ?? readDetachedStartLogFromTmp)(aborted[0]!);
+          const refusal = log === null ? null : classifyProviderRefusalLog(log, types.isProxy);
+          if (refusal !== null) diagnosticDetail = refusal;
+        } catch {
+          // An unreadable log keeps the generic code.
+        }
+      }
+    }
     return this.startUnknownAfterLookup(
       request.worktreePath,
       env,
-      startDetail,
+      diagnosticDetail,
       agent,
       model,
       variant,
