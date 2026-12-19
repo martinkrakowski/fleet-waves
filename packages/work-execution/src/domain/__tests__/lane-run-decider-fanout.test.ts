@@ -835,7 +835,8 @@ describe('decideFanOutProgress winner eligibility, required keys, time form, rou
   });
 
   it('accepts gatePassedAtIso only in the strict UTC ISO form', () => {
-    const accepted = ['2026-12-19T10:00:00Z', '2026-12-19T10:00:00.000Z', '2026-12-19T10:00:00.123456Z'];
+    // The exact form `Date.prototype.toISOString` writes: three fraction digits.
+    const accepted = ['2026-12-19T10:00:00.000Z', '2026-12-19T23:59:59.999Z', new Date(0).toISOString()];
     const refusedForms = [
       '2026-12-19T10:00:00',
       '2026-12-19T10:00:00+02:00',
@@ -845,6 +846,12 @@ describe('decideFanOutProgress winner eligibility, required keys, time form, rou
       '2026-12-19T10:00:00z',
       '2026-12-19T10:00:00.Z',
       '2026-12-19T10:00:00Zjunk',
+      '2026-12-19T10:00:00Z',
+      '2026-12-19T10:00:00.1Z',
+      '2026-12-19T10:00:00.12Z',
+      '2026-12-19T10:00:00.1234Z',
+      '2026-12-19T10:00:00.123456Z',
+      '+002026-12-19T10:00:00.000Z',
       '2026-02-31T10:00:00Z',
       'Sat, 19 Dec 2026 10:00:00 GMT',
     ];
@@ -900,6 +907,104 @@ describe('decideFanOutProgress winner eligibility, required keys, time form, rou
     const withoutBudget = input();
     delete withoutBudget['fanOutBudgetUsd'];
     expect(decideFanOutProgress(withoutBudget, detector).ok).toBe(true);
+  });
+
+  it('refuses sub-millisecond times, so the tie-break never compares more than it reads', () => {
+    // Both would read as the same millisecond; the later one must not be accepted to win a tie-break.
+    expect(
+      decideFanOutProgress(
+        input({
+          state: 'gating',
+          fanOutCandidates: [
+            passed('attempt-a', 0, { gatePassedAtIso: '2026-12-19T10:00:00.000900Z' }),
+            passed('attempt-b', 1, { gatePassedAtIso: '2026-12-19T10:00:00.000100Z' }),
+          ],
+        }),
+        detector,
+      ),
+    ).toEqual({ ok: false, reason: 'invalid-input' });
+  });
+
+  it('waits with its own reason when candidates passed but none has a head', () => {
+    for (const head12 of [null, '']) {
+      expect(
+        decideFanOutProgress(
+          input({
+            state: 'gating',
+            fanOutCandidates: [
+              passed('attempt-0', 0, { head12 }),
+              candidate({ attemptId: 'attempt-1', seatIndex: 1, phase: 'collected', dispatchResult: 'started', gate: 'failed' }),
+            ],
+          }),
+          detector,
+        ),
+      ).toEqual({ ok: true, decision: { kind: 'fan-out-wait', reason: 'passed-head-missing' } });
+    }
+    // A passed candidate that is terminally failed is terminal, not a wait.
+    expect(
+      decideFanOutProgress(
+        input({
+          state: 'gating',
+          fanOutCandidates: [
+            passed('attempt-0', 0, { gateTerminalFailed: true }),
+            candidate({ attemptId: 'attempt-1', seatIndex: 1, phase: 'cancelled', cancellationCleanup: 'complete' }),
+          ],
+        }),
+        detector,
+      ),
+    ).toEqual({
+      ok: true,
+      decision: { kind: 'park', reason: 'blocker-after-round-2', qualifier: null, parkedFrom: 'gating' },
+    });
+  });
+
+  it('never answers the general facts-inconsistent wait for any accepted pair of candidate states without a stored winner', () => {
+    const phases = ['prepared', 'dispatching', 'running', 'blocked', 'ended', 'collected', 'cancelled'] as const;
+    const gates = ['none', 'pending', 'passed', 'failed', 'unknown', 'congested'] as const;
+    let accepted = 0;
+    const states: FanOutCandidateFact[] = [];
+    for (const phase of phases) {
+      for (const gate of gates) {
+        // The dispatch result only varies for a prepared candidate and the head only for a passed gate.
+        for (const dispatchResult of phase === 'prepared' ? (['none', 'started'] as const) : (['started'] as const)) {
+          for (const gateTerminalFailed of [false, true]) {
+            for (const head12 of gate === 'passed' ? [null, HEAD] : [null]) {
+              states.push(
+                candidate({
+                  phase,
+                  gate,
+                  dispatchResult,
+                  gateTerminalFailed,
+                  head12,
+                  gatePassedAtIso: gate === 'passed' ? '2026-12-19T10:00:00.000Z' : null,
+                }),
+              );
+            }
+          }
+        }
+      }
+    }
+    for (const first of states) {
+      for (const second of states) {
+        const result = decideFanOutProgress(
+          input({
+            state: 'gating',
+            fanOutCandidates: [
+              { ...first, attemptId: 'attempt-0', seatIndex: 0 },
+              { ...second, attemptId: 'attempt-1', seatIndex: 1 },
+            ],
+          }),
+          detector,
+        );
+        if (!result.ok) {
+          continue;
+        }
+        accepted += 1;
+        expect(result.decision).not.toEqual({ kind: 'wait', reason: 'facts-inconsistent' });
+      }
+    }
+    expect(accepted).toBeGreaterThan(1000);
+    expect(states.length).toBeLessThan(200);
   });
 
   it('gives each wait that has no bound of its own a closed reason', () => {

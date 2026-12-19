@@ -77,7 +77,8 @@ export type FanOutWaitReason =
   | 'gate-unknown'
   | 'gate-congested'
   | 'dispatch-started-unconfirmed'
-  | 'winner-awaiting-gating';
+  | 'winner-awaiting-gating'
+  | 'passed-head-missing';
 
 export interface FanOutWaitDecision {
   readonly kind: 'fan-out-wait';
@@ -140,7 +141,7 @@ const ROOT_KEYS: readonly string[] = [
   'fanOutWinnerAttemptId',
   'fanOutCandidates',
 ];
-const UTC_ISO_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
+const UTC_ISO_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const ATTEMPT_ID_MAX_LENGTH = 256;
 const PHASES: readonly LaneRunAttemptPhase[] = [
   'prepared',
@@ -224,7 +225,10 @@ function isKnownAttemptId(value: unknown): value is string {
   );
 }
 
-/** Only the strict UTC form (`...T..:..:..[.fraction]Z`): a zone-less or offset time is host-dependent. */
+/**
+ * Only the exact form `Date.prototype.toISOString` writes (`YYYY-MM-DDTHH:MM:SS.mmmZ`): a zone-less or
+ * offset time is host-dependent, and a longer fraction would be compared as milliseconds but read as more.
+ */
 function isValidGatePassedAt(value: unknown): value is string {
   if (typeof value !== 'string' || !UTC_ISO_PATTERN.test(value) || !isCalendarDateTime(value)) {
     return false;
@@ -560,7 +564,11 @@ export function decideFanOutProgress(input: unknown, isProxy: IsProxy): FanOutPr
   }
 }
 
-/** The remaining waits end only when something outside this decision changes: each gets its own reason. */
+/**
+ * The remaining waits end only when something outside this decision changes: each gets its own reason.
+ * Every accepted candidate state is covered above (the test enumerates all pairs), so the last answer
+ * is reached only by facts that cannot be produced from accepted input.
+ */
 function waitWithoutEnd(candidates: readonly ParsedCandidate[]): FanOutProgressResult {
   if (candidates.some((candidate) => candidate.phase === 'blocked')) {
     return fanOutWait('candidate-blocked');
@@ -573,6 +581,10 @@ function waitWithoutEnd(candidates: readonly ParsedCandidate[]): FanOutProgressR
   }
   if (candidates.some((candidate) => candidate.phase === 'collected' && candidate.gate === 'congested')) {
     return fanOutWait('gate-congested');
+  }
+  // Passed and collected but with no head: nobody can win until a head is recorded.
+  if (candidates.some((candidate) => candidate.phase === 'collected' && candidate.gate === 'passed' && !candidate.gateTerminalFailed)) {
+    return fanOutWait('passed-head-missing');
   }
   return wait('facts-inconsistent');
 }
