@@ -34,6 +34,8 @@ const KEY = 'd4'.repeat(32);
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const nowSec = (): number => Math.floor(Date.now() / 1000);
 
+const PLAN_TAIL = `${'ab'.repeat(20)} ${'c3'.repeat(32)} /work tree`;
+
 describe('GateSequence read states', () => {
   let base: string;
   let root: string;
@@ -108,7 +110,7 @@ describe('GateSequence read states', () => {
     mkdirSync(sdir(), { mode: 0o700 });
     const started = nowSec() - (over.startedAgo ?? 5);
     writeFileSync(join(sdir(), 'meta'), over.meta ?? `${String(started)} ${String(nowSec() + 600)} ${RUN}\n`);
-    writeFileSync(join(sdir(), 'plan'), over.plan ?? '3 /work tree\n');
+    writeFileSync(join(sdir(), 'plan'), over.plan ?? `3 ${PLAN_TAIL}\n`);
     if (over.pid !== undefined) {
       writeFileSync(join(sdir(), 'pid'), over.pid);
     }
@@ -161,7 +163,7 @@ describe('GateSequence read states', () => {
   });
 
   it('reads a command index at or above n and a half-written marker as unknown', async () => {
-    handWritten({ plan: '2 /wt\n', pid: '999999\n' });
+    handWritten({ plan: `2 ${PLAN_TAIL}\n`, pid: '999999\n' });
     expect((await jobs.poll(readRequest(ref(5)))).state).toBe('unreachable');
     writeFileSync(join(sdir(), 'meta'), 'garbage\n');
     expect((await jobs.poll(readRequest(ref(1)))).state).toBe('unreachable');
@@ -172,8 +174,19 @@ describe('GateSequence read states', () => {
     expect((await jobs.poll(readRequest(ref(1)))).state).toBe('unreachable');
   });
 
+  it('reads only a whole plan line: a count alone, a short head or a missing worktree is unknown', async () => {
+    handWritten({ plan: '2\n', pid: '999999\n' });
+    for (const plan of ['2\n', `2 ${'ab'.repeat(20)} ${RUN}\n`, `2 nothex ${RUN} /wt\n`, `0 ${PLAN_TAIL}\n`, `2 ${PLAN_TAIL}\n\n2 x\n`, '']) {
+      writeFileSync(join(sdir(), 'plan'), plan);
+      expect((await jobs.poll(readRequest(ref(1)))).state, JSON.stringify(plan)).toBe('unreachable');
+    }
+    writeFileSync(join(sdir(), 'plan'), `2 ${PLAN_TAIL}\n`);
+    rmSync(join(sdir(), 'pid'));
+    expect((await jobs.poll(readRequest(ref(1)))).state).toBe('queued');
+  });
+
   it('refuses a symlink, a FIFO and a count above the cap instead of reading them', async () => {
-    handWritten({ plan: '21 /wt\n', pid: '999999\n' });
+    handWritten({ plan: `21 ${PLAN_TAIL}\n`, pid: '999999\n' });
     expect((await jobs.poll(readRequest(ref(1)))).state).toBe('unreachable');
     rmSync(join(sdir(), 'plan'));
     execFileSync('mkfifo', [join(sdir(), 'plan')]);
@@ -181,7 +194,7 @@ describe('GateSequence read states', () => {
     expect((await jobs.poll(readRequest(ref(1)))).state).toBe('unreachable');
     expect(Date.now() - started).toBeLessThan(5000);
     rmSync(join(sdir(), 'plan'));
-    writeFileSync(join(base, 'real-plan'), '3 /wt\n');
+    writeFileSync(join(base, 'real-plan'), `3 ${PLAN_TAIL}\n`);
     symlinkSync(join(base, 'real-plan'), join(sdir(), 'plan'));
     expect((await jobs.poll(readRequest(ref(1)))).state).toBe('unreachable');
     rmSync(sdir(), { recursive: true });
@@ -219,7 +232,7 @@ describe('GateSequence read states', () => {
     const target = join(base, 'elsewhere');
     mkdirSync(target);
     writeFileSync(join(target, 'meta'), `${String(nowSec() - 5)} ${String(nowSec() + 600)} ${RUN}\n`);
-    writeFileSync(join(target, 'plan'), '3 /wt\n');
+    writeFileSync(join(target, 'plan'), `3 ${PLAN_TAIL}\n`);
     symlinkSync(target, sdir());
     expect((await jobs.poll(readRequest(ref(1)))).state).toBe('unreachable');
     const batch = await jobs.readStatuses([HASH]);
@@ -391,7 +404,7 @@ describe('GateSequence read states', () => {
   }, 30_000);
 
   it('answers queued for every command without a directory in one batched read', async () => {
-    handWritten({ plan: '4 /wt\n', pid: `${String(process.pid)}\n` });
+    handWritten({ plan: `4 ${PLAN_TAIL}\n`, pid: `${String(process.pid)}\n` });
     // A live pid that does not hold the directory is not the supervisor: the commands read not run.
     const mismatch = await jobs.readStatuses([HASH]);
     expect(mismatch.ok && [...mismatch.statuses.values()].filter((s) => s.state === 'NOTRUN').length).toBe(4);
@@ -421,7 +434,7 @@ describe('GateSequence read states', () => {
     const defaultRoot = join(xdg, 'fleet-v2', 'gate-jobs');
     mkdirSync(defaultRoot, { recursive: true });
     root = defaultRoot;
-    handWritten({ plan: '3 /wt\n', startedAgo: 2 });
+    handWritten({ plan: `3 ${PLAN_TAIL}\n`, startedAgo: 2 });
     const holder = spawn('sh', ['-c', 'sleep 62.08', 'fleet-gate-seq', sdir()], { stdio: 'ignore' });
     children.push(holder);
     writeFileSync(join(sdir(), 'pid'), `${String(holder.pid)}\n`);
