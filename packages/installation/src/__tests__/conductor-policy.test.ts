@@ -529,6 +529,36 @@ describe('policy.conductor (K2)', () => {
     expect(conductorRevision(resolveConductorPolicy(reversed.policy))).toBe('ed656a35e15c');
   });
 
+  it('does not change the revision with the order of autoLandClasses, and a one-class list still differs from the default', () => {
+    const revisionOf = (autoLandClasses: readonly string[]): string =>
+      conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, autoLandClasses } } as never));
+    expect(revisionOf(['tier-2', 'tier-1'])).toBe(revisionOf(['tier-1', 'tier-2']));
+    expect(revisionOf(['tier-1', 'tier-2'])).not.toBe('ed656a35e15c');
+    expect(revisionOf(['tier-1'])).not.toBe(revisionOf(['tier-1', 'tier-2']));
+    expect(revisionOf(['tier-1'])).not.toBe('ed656a35e15c');
+    expect(revisionOf(['tier-1'])).toBe('2a366a9c15df');
+    expect(revisionOf(['tier-1', 'tier-2'])).toBe('d4c4eaa31ba3');
+    // The default (no class) keeps today's revision.
+    expect(revisionOf([])).toBe('ed656a35e15c');
+  });
+
+  it('hashes the auto-landing classes from a copy: the policy and the array it holds keep the order as written', () => {
+    const resolved = resolveConductorPolicy({ conductor: { enabled: true, autoLandClasses: ['tier-1', 'tier-2'] } } as never);
+    const sortedRevision = conductorRevision(resolved);
+    for (const frozen of [true, false]) {
+      const classes: ('tier-1' | 'tier-2')[] = ['tier-2', 'tier-1'];
+      if (frozen) {
+        Object.freeze(classes);
+      }
+      const policy = { ...resolved, autoLandClasses: classes };
+      expect(conductorRevision(policy), frozen ? 'frozen array' : 'plain array').toBe(sortedRevision);
+      // The array was neither sorted in place nor replaced.
+      expect(policy.autoLandClasses).toBe(classes);
+      expect([...classes]).toEqual(['tier-2', 'tier-1']);
+      expect(Object.isFrozen(classes)).toBe(frozen);
+    }
+  });
+
   it('changes the revision when any field changes', () => {
     const base = 'ed656a35e15c';
     expect(
