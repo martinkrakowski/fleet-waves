@@ -1,0 +1,621 @@
+import { promises as fs } from 'node:fs';
+import { join } from 'node:path';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { IncidentStoreRecord } from '../../../application/ports/out/IncidentStorePort.out-port.js';
+import { INVARIANT_IDS } from '../../../domain/invariant-checks.js';
+import { IncidentStoreAdapter } from '../IncidentStoreAdapter.adapter.js';
+import { withFileLock } from '../file-store.js';
+
+const invariantId = INVARIANT_IDS[0];
+if (invariantId === undefined) {
+  throw new Error('the incident store test needs at least one invariant id');
+}
+
+function makeRecord(overrides: Partial<IncidentStoreRecord> = {}): IncidentStoreRecord {
+  return {
+    invariantId,
+    recordedAtIso: '2026-12-18T12:00:00.000Z',
+    summary: 'invariant check failed',
+    detail: 'one bounded observation',
+    reason: 'the invariant did not hold',
+    reasonCode: 'probe-failed',
+    counts: [{ code: 'checks', count: 1 }],
+    ...overrides,
+  };
+}
+
+async function waitForFile(path: string): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      await fs.stat(path);
+      return;
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  }
+  throw new Error('timed out waiting for the file lock');
+}
+
+describe('IncidentStoreAdapter', () => {
+  let stateDir: string;
+  let sentinelDir: string;
+  let activePath: string;
+  let indexPath: string;
+
+  beforeEach(async () => {
+    stateDir = await fs.mkdtemp('/tmp/opencode/fleet-incident-store-');
+    sentinelDir = join(stateDir, 'sentinel');
+    activePath = join(sentinelDir, 'incidents.jsonl');
+    indexPath = join(sentinelDir, 'incidents.index.json');
+  });
+
+  afterEach(async () => {
+    await fs.rm(stateDir, { recursive: true, force: true });
+  });
+
+  it('appends and lists a record in append order', async () => {
+    const adapter = new IncidentStoreAdapter({ stateDir });
+    const first = makeRecord({ summary: 'first' });
+    const second = makeRecord({ summary: 'second' });
+
+    await expect(adapter.appendIncident(first)).resolves.toEqual({ outcome: 'appended' });
+    await expect(adapter.appendIncident(second)).resolves.toEqual({ outcome: 'appended' });
+
+    const listed = await adapter.listIncidents({});
+    expect(listed).toEqual({
+      outcome: 'listed',
+      incidents: [first, second],
+    });
+    const mode = (await fs.stat(activePath)).mode & 0o777;
+    expect(mode).toBe(0o600);
+  });
+
+  it('concurrent append preserves every record under doctor.lock without interleaving', async () => {
+    const adapter = new IncidentStoreAdapter({ stateDir, lockTimeoutMs: 2_000 });
+    const records = Array.from({ length: 20 }, (_, index) =>
+      makeRecord({ summary: `concurrent-${index}`, detail: `detail-${index}` }),
+    );
+
+    const results = await Promise.all(records.map((record) => adapter.appendIncident(record)));
+    expect(results.every((result) => result.outcome === 'appended')).toBe(true);
+
+    const listed = await adapter.listIncidents({});
+    expect(listed.outcome).toBe('listed');
+    if (listed.outcome !== 'listed') {
+      return;
+    }
+    expect(listed.incidents).toHaveLength(records.length);
+    expect(new Set(listed.incidents.map((record) => record.summary))).toEqual(
+      new Set(records.map((record) => record.summary)),
+    );
+
+    const raw = await fs.readFile(activePath, 'utf8');
+    const lines = raw.split('\n').filter((line) => line.length > 0);
+    expect(lines).toHaveLength(records.length);
+    for (const line of lines) {
+      expect(() => JSON.parse(line) as unknown).not.toThrow();
+    }
+  });
+
+  it('crash mid-write ignores the partial trailing line and truncates it before the next append', async () => {
+    const adapter = new IncidentStoreAdapter({ stateDir });
+    await adapter.appendIncident(makeRecord({ summary: 'complete' }));
+    await fs.appendFile(activePath, '{"summary":"torn');
+
+    const listed = await adapter.listIncidents({});
+    expect(listed).toEqual({
+      outcome: 'listed',
+      incidents: [makeRecord({ summary: 'complete' })],
+    });
+
+    await expect(
+      adapter.appendIncident(makeRecord({ summary: 'after-crash' })),
+    ).resolves.toEqual({ outcome: 'appended' });
+
+    const raw = await fs.readFile(activePath, 'utf8');
+    expect(raw).not.toContain('torn');
+    expect(raw.endsWith('\n')).toBe(true);
+    const after = await adapter.listIncidents({});
+    expect(after).toEqual({
+      outcome: 'listed',
+      incidents: [makeRecord({ summary: 'complete' }), makeRecord({ summary: 'after-crash' })],
+    });
+  });
+
+  it('rotation preserves order across multiple segments and the segment index', async () => {
+    const adapter = new IncidentStoreAdapter({ stateDir, maxFileBytes: 1_000 });
+    const records = ['one', 'two', 'three'].map((summary) =>
+      makeRecord({ summary, detail: 'd'.repeat(500) }),
+    );
+
+    for (const record of records) {
+      await expect(adapter.appendIncident(record)).resolves.toEqual({ outcome: 'appended' });
+    }
+
+    const index = JSON.parse(await fs.readFile(indexPath, 'utf8')) as {
+      schemaVersion: number;
+      segments: { sequence: number; fileName: string; bytes: number }[];
+    };
+    expect(index.schemaVersion).toBe(1);
+    expect(index.segments.map((segment) => segment.sequence)).toEqual([1, 2]);
+    expect(index.segments.map((segment) => segment.fileName)).toEqual([
+      'incidents.jsonl.1',
+      'incidents.jsonl.2',
+    ]);
+    await expect(fs.stat(join(sentinelDir, 'incidents.jsonl.1'))).resolves.toBeDefined();
+    await expect(fs.stat(join(sentinelDir, 'incidents.jsonl.2'))).resolves.toBeDefined();
+
+    const listed = await adapter.listIncidents({});
+    expect(listed).toEqual({ outcome: 'listed', incidents: records });
+  });
+
+  it('recovers a sealed segment left unindexed by a crash between rename and index update', async () => {
+    const adapter = new IncidentStoreAdapter({ stateDir, maxFileBytes: 1_000 });
+    const first = makeRecord({ summary: 'sealed-one', detail: 'd'.repeat(500) });
+    const second = makeRecord({ summary: 'sealed-two', detail: 'd'.repeat(500) });
+    const third = makeRecord({ summary: 'active-three', detail: 'd'.repeat(500) });
+
+    await expect(adapter.appendIncident(first)).resolves.toEqual({ outcome: 'appended' });
+    await expect(adapter.appendIncident(second)).resolves.toEqual({ outcome: 'appended' });
+
+    const beforeCrash = JSON.parse(await fs.readFile(indexPath, 'utf8')) as {
+      segments: { sequence: number }[];
+    };
+    expect(beforeCrash.segments.map((segment) => segment.sequence)).toEqual([1]);
+    await fs.rename(activePath, join(sentinelDir, 'incidents.jsonl.2'));
+
+    const listed = await adapter.listIncidents({});
+    expect(listed).toEqual({ outcome: 'listed', incidents: [first, second] });
+    const afterRead = JSON.parse(await fs.readFile(indexPath, 'utf8')) as {
+      segments: { sequence: number }[];
+    };
+    expect(afterRead.segments.map((segment) => segment.sequence)).toEqual([1]);
+
+    await expect(adapter.appendIncident(third)).resolves.toEqual({ outcome: 'appended' });
+    const repaired = JSON.parse(await fs.readFile(indexPath, 'utf8')) as {
+      segments: { sequence: number }[];
+    };
+    expect(repaired.segments.map((segment) => segment.sequence)).toEqual([1, 2]);
+    await expect(adapter.listIncidents({})).resolves.toEqual({
+      outcome: 'listed',
+      incidents: [first, second, third],
+    });
+  });
+
+  it('recovers the first sealed segment when the crash happened before an index existed', async () => {
+    const first = makeRecord({ summary: 'first-crash' });
+    const second = makeRecord({ summary: 'after-first-crash' });
+    await fs.mkdir(sentinelDir, { recursive: true });
+    await fs.writeFile(
+      join(sentinelDir, 'incidents.jsonl.1'),
+      `${JSON.stringify(first)}\n`,
+    );
+    const adapter = new IncidentStoreAdapter({ stateDir });
+
+    await expect(adapter.listIncidents({})).resolves.toEqual({
+      outcome: 'listed',
+      incidents: [first],
+    });
+    await expect(adapter.appendIncident(second)).resolves.toEqual({ outcome: 'appended' });
+    const repaired = JSON.parse(await fs.readFile(indexPath, 'utf8')) as {
+      segments: { sequence: number }[];
+    };
+    expect(repaired.segments.map((segment) => segment.sequence)).toEqual([1]);
+    await expect(adapter.listIncidents({})).resolves.toEqual({
+      outcome: 'listed',
+      incidents: [first, second],
+    });
+  });
+
+  it('secret-shaped field never reaches disk', async () => {
+    const adapter = new IncidentStoreAdapter({ stateDir });
+    const secret = ['AKIA', 'ABCDEFGHIJKLMNOP'].join('');
+    const result = await adapter.appendIncident(makeRecord({ summary: secret }));
+
+    expect(result).toEqual({ outcome: 'appended' });
+    expect(JSON.stringify(result)).not.toContain(secret);
+    const raw = await fs.readFile(activePath, 'utf8');
+    expect(raw).not.toContain(secret);
+    expect(raw).toContain('redacted:aws-access-key');
+    const listed = await adapter.listIncidents({});
+    expect(listed).toEqual({
+      outcome: 'listed',
+      incidents: [makeRecord({ summary: 'redacted:aws-access-key' })],
+    });
+  });
+
+  it('screens free text again when a valid-shaped row is read from disk', async () => {
+    const accessKey = ['AKIA', 'ABCDEFGHIJKLMNOP'].join('');
+    const githubToken = ['ghp_', 'abcdefghijklmnopqrstuvwx'].join('');
+    await fs.mkdir(sentinelDir, { recursive: true });
+    await fs.writeFile(
+      activePath,
+      `${JSON.stringify(
+        makeRecord({ summary: accessKey, detail: githubToken, reason: accessKey }),
+      )}\n`,
+    );
+    const adapter = new IncidentStoreAdapter({ stateDir });
+
+    const listed = await adapter.listIncidents({});
+    expect(listed).toEqual({
+      outcome: 'listed',
+      incidents: [
+        makeRecord({
+          summary: 'redacted:aws-access-key',
+          detail: 'redacted:github-token',
+          reason: 'redacted:aws-access-key',
+        }),
+      ],
+    });
+    expect(JSON.stringify(listed)).not.toContain(accessKey);
+    expect(JSON.stringify(listed)).not.toContain(githubToken);
+  });
+
+  it('caps every free-text field before serialization', async () => {
+    const adapter = new IncidentStoreAdapter({ stateDir });
+    await adapter.appendIncident(
+      makeRecord({ summary: 's'.repeat(700), detail: 'd'.repeat(2_100), reason: 'r'.repeat(1_100) }),
+    );
+
+    const listed = await adapter.listIncidents({});
+    expect(listed).toEqual({
+      outcome: 'listed',
+      incidents: [
+        makeRecord({ summary: 's'.repeat(600), detail: 'd'.repeat(2_000), reason: 'r'.repeat(1_000) }),
+      ],
+    });
+  });
+
+  it('screens a control-obfuscated secret shape before storing free text', async () => {
+    const adapter = new IncidentStoreAdapter({ stateDir });
+    const strippedSecret = ['AKIA', 'ABCDEFGHIJKLMNOP'].join('');
+    const obfuscated = `AKIA${String.fromCharCode(1)}ABCDEFGHIJKLMNOP`;
+    await expect(adapter.appendIncident(makeRecord({ summary: obfuscated }))).resolves.toEqual({
+      outcome: 'appended',
+    });
+
+    const raw = await fs.readFile(activePath, 'utf8');
+    expect(raw).not.toContain(strippedSecret);
+    expect(raw).toContain('redacted:aws-access-key');
+  });
+
+  it('returns an empty list when the incident store does not exist yet', async () => {
+    const adapter = new IncidentStoreAdapter({ stateDir });
+    await expect(adapter.listIncidents({})).resolves.toEqual({ outcome: 'listed', incidents: [] });
+  });
+
+  it('refuses malformed JSONL rows and corrupt segment index without overwriting them', async () => {
+    await fs.mkdir(sentinelDir, { recursive: true });
+    await fs.writeFile(activePath, '{not-json}\n');
+    const adapter = new IncidentStoreAdapter({ stateDir });
+
+    await expect(adapter.listIncidents({})).resolves.toEqual({
+      outcome: 'unreadable',
+      reasonCode: 'malformed-row',
+    });
+    await expect(adapter.appendIncident(makeRecord())).resolves.toEqual({
+      outcome: 'refused',
+      reasonCode: 'store-unreadable',
+    });
+    await expect(fs.readFile(activePath, 'utf8')).resolves.toBe('{not-json}\n');
+  });
+
+  it('refuses a corrupt segment index without overwriting or rotating it', async () => {
+    await fs.mkdir(sentinelDir, { recursive: true });
+    await fs.writeFile(indexPath, '{not-json}\n');
+    await fs.writeFile(activePath, '');
+    const adapter = new IncidentStoreAdapter({ stateDir });
+
+    await expect(adapter.listIncidents({})).resolves.toEqual({
+      outcome: 'unreadable',
+      reasonCode: 'malformed-index',
+    });
+    await expect(adapter.appendIncident(makeRecord())).resolves.toEqual({
+      outcome: 'refused',
+      reasonCode: 'store-unreadable',
+    });
+    await expect(fs.readFile(indexPath, 'utf8')).resolves.toBe('{not-json}\n');
+  });
+
+  it('refuses null, undefined, non-arrays, sparse arrays, wrong primitives, and prototype-polluting keys', async () => {
+    const adapter = new IncidentStoreAdapter({ stateDir });
+    const valid = makeRecord();
+    const sparse = new Array(3);
+    const polluted = Object.defineProperty({ ...valid }, '__proto__', {
+      value: { polluted: true },
+      enumerable: true,
+    });
+    const nestedPolluted = Object.defineProperty(
+      { code: 'checks', count: 1 },
+      'constructor',
+      { value: { polluted: true }, enumerable: true },
+    );
+    const invalidValues: unknown[] = [
+      null,
+      undefined,
+      42,
+      'record',
+      [],
+      { ...valid, counts: {} },
+      { ...valid, counts: sparse },
+      { ...valid, summary: 42 },
+      { ...valid, unexpected: true },
+      polluted,
+      { ...valid, counts: [nestedPolluted] },
+    ];
+
+    for (const invalid of invalidValues) {
+      await expect(adapter.appendIncident(invalid)).resolves.toEqual({
+        outcome: 'refused',
+        reasonCode: 'invalid-input',
+      });
+      await expect(adapter.listIncidents(invalid)).resolves.toEqual({
+        outcome: 'unreadable',
+        reasonCode: 'invalid-input',
+      });
+    }
+  });
+
+  it('refuses a throwing getter and a Proxy without invoking traps', async () => {
+    const adapter = new IncidentStoreAdapter({ stateDir });
+    const getter = vi.fn(() => {
+      throw new Error('must not run');
+    });
+    const withGetter = Object.defineProperty(makeRecord(), 'summary', {
+      enumerable: true,
+      get: getter,
+    });
+    const trap = vi.fn(() => {
+      throw new Error('must not run');
+    });
+    const proxy = new Proxy(makeRecord(), {
+      get: trap,
+      ownKeys: trap,
+    });
+
+    await expect(adapter.appendIncident(withGetter)).resolves.toEqual({
+      outcome: 'refused',
+      reasonCode: 'hostile-input',
+    });
+    await expect(adapter.listIncidents(withGetter)).resolves.toEqual({
+      outcome: 'unreadable',
+      reasonCode: 'hostile-input',
+    });
+    await expect(adapter.appendIncident(proxy)).resolves.toEqual({
+      outcome: 'refused',
+      reasonCode: 'hostile-input',
+    });
+    await expect(adapter.listIncidents(proxy)).resolves.toEqual({
+      outcome: 'unreadable',
+      reasonCode: 'hostile-input',
+    });
+    expect(getter).not.toHaveBeenCalled();
+    expect(trap).not.toHaveBeenCalled();
+  });
+
+  it('returns lock-timeout when doctor.lock is held past lockTimeoutMs', async () => {
+    const adapter = new IncidentStoreAdapter({ stateDir, lockTimeoutMs: 20 });
+    const lockPath = join(sentinelDir, 'doctor.lock');
+    let release: (() => void) | undefined;
+    const held = withFileLock(
+      lockPath,
+      async () =>
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+      { timeoutMs: 2_000 },
+    );
+    await waitForFile(lockPath);
+
+    await expect(adapter.appendIncident(makeRecord())).resolves.toEqual({
+      outcome: 'refused',
+      reasonCode: 'lock-timeout',
+    });
+
+    release?.();
+    await held;
+  });
+
+  it('refuses symlinks and unreadable segment or index files', async () => {
+    await fs.mkdir(sentinelDir, { recursive: true });
+    await fs.symlink(join(stateDir, 'outside'), activePath);
+    const symlinkAdapter = new IncidentStoreAdapter({ stateDir });
+    await expect(symlinkAdapter.listIncidents({})).resolves.toEqual({
+      outcome: 'unreadable',
+      reasonCode: 'store-unreadable',
+    });
+    await expect(symlinkAdapter.appendIncident(makeRecord())).resolves.toEqual({
+      outcome: 'refused',
+      reasonCode: 'store-unreadable',
+    });
+
+    const directoryState = await fs.mkdtemp('/tmp/opencode/fleet-incident-directory-');
+    try {
+      const directorySentinel = join(directoryState, 'sentinel');
+      await fs.mkdir(directorySentinel, { recursive: true });
+      await fs.mkdir(join(directorySentinel, 'incidents.jsonl'));
+      const directoryAdapter = new IncidentStoreAdapter({ stateDir: directoryState });
+      await expect(directoryAdapter.listIncidents({})).resolves.toEqual({
+        outcome: 'unreadable',
+        reasonCode: 'store-unreadable',
+      });
+      await expect(directoryAdapter.appendIncident(makeRecord())).resolves.toEqual({
+        outcome: 'refused',
+        reasonCode: 'store-unreadable',
+      });
+    } finally {
+      await fs.rm(directoryState, { recursive: true, force: true });
+    }
+
+    const indexState = await fs.mkdtemp('/tmp/opencode/fleet-incident-index-');
+    try {
+      const indexSentinel = join(indexState, 'sentinel');
+      await fs.mkdir(indexSentinel, { recursive: true });
+      await fs.symlink(join(indexState, 'outside-index'), join(indexSentinel, 'incidents.index.json'));
+      const indexAdapter = new IncidentStoreAdapter({ stateDir: indexState });
+      await expect(indexAdapter.listIncidents({})).resolves.toEqual({
+        outcome: 'unreadable',
+        reasonCode: 'store-unreadable',
+      });
+      await expect(indexAdapter.appendIncident(makeRecord())).resolves.toEqual({
+        outcome: 'refused',
+        reasonCode: 'store-unreadable',
+      });
+    } finally {
+      await fs.rm(indexState, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses an unreadable sealed segment and a non-regular segment index', async () => {
+    const sealedState = await fs.mkdtemp('/tmp/opencode/fleet-incident-sealed-');
+    try {
+      const sealedSentinel = join(sealedState, 'sentinel');
+      await fs.mkdir(sealedSentinel, { recursive: true });
+      await fs.writeFile(
+        join(sealedSentinel, 'incidents.index.json'),
+        JSON.stringify({
+          schemaVersion: 1,
+          segments: [{ sequence: 1, fileName: 'incidents.jsonl.1', bytes: 1 }],
+        }),
+      );
+      await fs.symlink(join(sealedState, 'outside-segment'), join(sealedSentinel, 'incidents.jsonl.1'));
+      const sealedAdapter = new IncidentStoreAdapter({ stateDir: sealedState });
+      await expect(sealedAdapter.listIncidents({})).resolves.toEqual({
+        outcome: 'unreadable',
+        reasonCode: 'store-unreadable',
+      });
+      await expect(sealedAdapter.appendIncident(makeRecord())).resolves.toEqual({
+        outcome: 'refused',
+        reasonCode: 'store-unreadable',
+      });
+    } finally {
+      await fs.rm(sealedState, { recursive: true, force: true });
+    }
+
+    const directoryIndexState = await fs.mkdtemp('/tmp/opencode/fleet-incident-index-directory-');
+    try {
+      const directoryIndexSentinel = join(directoryIndexState, 'sentinel');
+      await fs.mkdir(directoryIndexSentinel, { recursive: true });
+      await fs.mkdir(join(directoryIndexSentinel, 'incidents.index.json'));
+      const directoryIndexAdapter = new IncidentStoreAdapter({ stateDir: directoryIndexState });
+      await expect(directoryIndexAdapter.listIncidents({})).resolves.toEqual({
+        outcome: 'unreadable',
+        reasonCode: 'store-unreadable',
+      });
+      await expect(directoryIndexAdapter.appendIncident(makeRecord())).resolves.toEqual({
+        outcome: 'refused',
+        reasonCode: 'store-unreadable',
+      });
+    } finally {
+      await fs.rm(directoryIndexState, { recursive: true, force: true });
+    }
+  });
+
+  it('does not treat a present empty index and missing active file as an empty store', async () => {
+    await fs.mkdir(sentinelDir, { recursive: true });
+    await fs.writeFile(indexPath, '{"schemaVersion":1,"segments":[]}\n');
+    const adapter = new IncidentStoreAdapter({ stateDir });
+
+    await expect(adapter.listIncidents({})).resolves.toEqual({
+      outcome: 'unreadable',
+      reasonCode: 'malformed-index',
+    });
+    await expect(adapter.appendIncident(makeRecord())).resolves.toEqual({
+      outcome: 'refused',
+      reasonCode: 'store-unreadable',
+    });
+  });
+
+  it('refuses a rotation before it writes an index larger than the reader cap', async () => {
+    await fs.mkdir(sentinelDir, { recursive: true });
+    const row = `${JSON.stringify(makeRecord())}\n`;
+    const rowBytes = Buffer.byteLength(row);
+    const existingIndex = `${JSON.stringify({
+      schemaVersion: 1,
+      segments: [{ sequence: 1, fileName: 'incidents.jsonl.1', bytes: rowBytes }],
+    })}\n`;
+    const nextIndex = `${JSON.stringify({
+      schemaVersion: 1,
+      segments: [
+        { sequence: 1, fileName: 'incidents.jsonl.1', bytes: rowBytes },
+        { sequence: 2, fileName: 'incidents.jsonl.2', bytes: rowBytes },
+      ],
+    })}\n`;
+    expect(Buffer.byteLength(existingIndex)).toBeLessThanOrEqual(140);
+    expect(Buffer.byteLength(nextIndex)).toBeGreaterThan(140);
+
+    await fs.writeFile(join(sentinelDir, 'incidents.jsonl.1'), row);
+    await fs.writeFile(indexPath, existingIndex);
+    await fs.writeFile(activePath, row);
+    const adapter = new IncidentStoreAdapter({
+      stateDir,
+      maxFileBytes: rowBytes + 1,
+      indexMaxBytes: 140,
+    });
+
+    await expect(adapter.appendIncident(makeRecord())).resolves.toEqual({
+      outcome: 'refused',
+      reasonCode: 'log-budget-exhausted',
+    });
+    await expect(fs.readFile(indexPath, 'utf8')).resolves.toBe(existingIndex);
+    await expect(fs.readFile(activePath, 'utf8')).resolves.toBe(row);
+    await expect(fs.stat(join(sentinelDir, 'incidents.jsonl.2'))).rejects.toThrow();
+  });
+
+  it('refuses an oversized record and an oversized segment', async () => {
+    const smallAdapter = new IncidentStoreAdapter({ stateDir, maxFileBytes: 64 });
+    await expect(smallAdapter.appendIncident(makeRecord())).resolves.toEqual({
+      outcome: 'refused',
+      reasonCode: 'log-budget-exhausted',
+    });
+
+    await fs.mkdir(sentinelDir, { recursive: true });
+    await fs.writeFile(activePath, 'x'.repeat(65));
+    await expect(smallAdapter.listIncidents({})).resolves.toEqual({
+      outcome: 'unreadable',
+      reasonCode: 'store-too-large',
+    });
+
+    const sealedState = await fs.mkdtemp('/tmp/opencode/fleet-incident-oversized-sealed-');
+    try {
+      const sealedSentinel = join(sealedState, 'sentinel');
+      await fs.mkdir(sealedSentinel, { recursive: true });
+      await fs.writeFile(join(sealedSentinel, 'incidents.jsonl.1'), 'x'.repeat(513));
+      await fs.writeFile(
+        join(sealedSentinel, 'incidents.index.json'),
+        JSON.stringify({
+          schemaVersion: 1,
+          segments: [{ sequence: 1, fileName: 'incidents.jsonl.1', bytes: 513 }],
+        }),
+      );
+      const sealedAdapter = new IncidentStoreAdapter({ stateDir: sealedState, maxFileBytes: 512 });
+      await expect(sealedAdapter.listIncidents({})).resolves.toEqual({
+        outcome: 'unreadable',
+        reasonCode: 'store-too-large',
+      });
+      await expect(sealedAdapter.appendIncident(makeRecord())).resolves.toEqual({
+        outcome: 'refused',
+        reasonCode: 'store-unreadable',
+      });
+    } finally {
+      await fs.rm(sealedState, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps multiple in-memory rotations queryable', async () => {
+    const adapter = new IncidentStoreAdapter({ maxFileBytes: 700 });
+    const records = ['one', 'two', 'three'].map((summary) =>
+      makeRecord({ summary, detail: 'd'.repeat(300) }),
+    );
+    for (const record of records) {
+      await expect(adapter.appendIncident(record)).resolves.toEqual({ outcome: 'appended' });
+    }
+
+    await expect(adapter.listIncidents()).resolves.toEqual({
+      outcome: 'listed',
+      incidents: records,
+    });
+  });
+});

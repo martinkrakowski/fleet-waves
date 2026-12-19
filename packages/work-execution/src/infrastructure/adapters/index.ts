@@ -84,6 +84,7 @@ export * from "./HostPressureAdapter.adapter.js";
 export * from "./HostPressureParser.helper.js";
 export * from "./HostVerbs.helper.js";
 export * from "./incident-retrieval.js";
+export * from "./IncidentStoreAdapter.adapter.js";
 export * from "./InMemoryReaperFindingRepositoryAdapter.adapter.js";
 export * from "./InMemoryRunClaimAdapter.adapter.js";
 export * from "./InMemoryRunTelemetryMarkAdapter.adapter.js";

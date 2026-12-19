@@ -64,6 +64,7 @@ export * from "./GateReceiptReusePort.out-port.js";
 export * from "./HeldWorkOrderRepositoryPort.out-port.js";
 export * from "./HostAudibleAlertPort.out-port.js";
 export * from "./HostPressurePort.out-port.js";
+export * from "./IncidentStorePort.out-port.js";
 export * from "./InvariantJournalPort.out-port.js";
 export * from "./InvariantSnapshotPort.out-port.js";
 export * from "./JobLeaseStorePort.out-port.js";
