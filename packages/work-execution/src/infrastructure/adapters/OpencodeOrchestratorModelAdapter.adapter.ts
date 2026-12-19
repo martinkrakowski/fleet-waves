@@ -29,6 +29,7 @@ import type {
   OrchestratorModelUnavailableReason,
 } from '../../application/ports/out/OrchestratorModelPort.out-port.js';
 import { buildRunnerEnv, defaultOcmRunPath } from './ExecutionRunnerAdapter.adapter.js';
+import { callBudgetMs, waitWithinDeadline } from './OrchestratorModelDeadline.helper.js';
 
 /** The only opencode agent names an orchestrator tick may ask. */
 export const ORCHESTRATOR_OPENCODE_AGENTS = ['orchestrator-tick'] as const;
@@ -56,6 +57,8 @@ const QUOTA_STATUS_KEYS = new Set(['status', 'statusCode', 'status_code', 'httpS
 const INPUT_TOKEN_KEYS = ['inputTokens', 'input_tokens', 'promptTokens', 'prompt_tokens', 'input'];
 const OUTPUT_TOKEN_KEYS = ['outputTokens', 'output_tokens', 'completionTokens', 'completion_tokens', 'output'];
 const COST_KEYS = ['costUsd', 'cost_usd', 'cost'];
+/** ssh's own failure exit: the lane host was never reached or the connection broke. */
+const SSH_FAILURE_EXIT = 255;
 const AGENT_LIST_RETRIES = 3;
 const AGENT_LIST_RETRY_SLEEP_MS = 3_000;
 const MAX_AGENT_LIST_ROWS = 1_000;
@@ -633,17 +636,16 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
       return unavailable(this.seatId, 'refused');
     }
     // One deadline for the whole call: the agent-list reads, their retry waits and the run share it.
-    const deadline = Date.now() + this.budgetMs(request.timeoutMs);
+    const budget = callBudgetMs(request.timeoutMs, this.options.timeoutMs);
+    if (budget === null) {
+      // A bound that is present but cannot be kept: a timeout at once, nothing started.
+      return unavailable(this.seatId, 'timeout');
+    }
+    const deadline = Date.now() + budget;
     const refusal = await this.agentRefusal(deadline);
     if (refusal !== null) return refusal;
-    try {
-      await this.options.writeSnapshot(
-        this.options.scratchDir,
-        `${request.prompt}\n\n${request.snapshotText}`,
-      );
-    } catch {
-      return unavailable(this.seatId, 'transport');
-    }
+    const written = await this.writeWithinDeadline(request, deadline);
+    if (written !== null) return written;
     const startedAt = Date.now();
     const remaining = deadline - startedAt;
     if (remaining <= 0) return unavailable(this.seatId, 'timeout');
@@ -712,12 +714,22 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
     ];
   }
 
-  /** The call's budget: the request's bound when it carries one, never longer than the seat's own. */
-  private budgetMs(requestTimeoutMs: number): number {
-    const requested = numberOrNull(requestTimeoutMs);
-    return requested === null || requested === 0
-      ? this.options.timeoutMs
-      : Math.min(requested, this.options.timeoutMs);
+  /** Write the snapshot inside the call's deadline; null when it is written, else the unavailable result. */
+  private async writeWithinDeadline(
+    request: { readonly prompt: string; readonly snapshotText: string },
+    deadline: number,
+  ): Promise<OrchestratorModelResult | null> {
+    try {
+      const written = await waitWithinDeadline(
+        Promise.resolve(
+          this.options.writeSnapshot(this.options.scratchDir, `${request.prompt}\n\n${request.snapshotText}`),
+        ),
+        deadline - Date.now(),
+      );
+      return written.kind === 'expired' ? unavailable(this.seatId, 'timeout') : null;
+    } catch {
+      return unavailable(this.seatId, 'transport');
+    }
   }
 
   /** The run's options; the timeout is what is left of the call's deadline. */
@@ -744,7 +756,7 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
       if (result.errorCode === 'timeout') return unavailable(this.seatId, 'timeout');
       return this.classifyNoExitCode(result, durationMs);
     }
-    if (result.exitCode === 75) return unavailable(this.seatId, 'transport');
+    if (result.exitCode === 75 || result.exitCode === SSH_FAILURE_EXIT) return unavailable(this.seatId, 'transport');
     // A quota status on stderr counts only on a failed run: a clean exit with such text is not a quota failure.
     if (result.exitCode !== 0 && STDERR_QUOTA_STATUS.test(result.stderr)) {
       return unavailable(this.seatId, 'quota');
@@ -759,6 +771,8 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
   private classifyNoExitCode(result: CommandRunResult, durationMs: number): OrchestratorModelResult {
     if (result.errorCode === 'spawn-error') return unavailable(this.seatId, 'transport');
     if (STDERR_QUOTA_STATUS.test(result.stderr)) return unavailable(this.seatId, 'quota');
+    // No exit status and no typed cause (and not an output overflow): the transport broke.
+    if (result.errorCode !== 'max-buffer') return unavailable(this.seatId, 'transport');
     const parsed =
       result.stdout.trim() === ''
         ? null

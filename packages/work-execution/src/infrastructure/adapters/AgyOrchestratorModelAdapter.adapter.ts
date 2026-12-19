@@ -99,6 +99,7 @@ import {
   isValidAgyModel,
   resolveBundledAgyRunPath,
 } from './AgyRunnerAdapter.adapter.js';
+import { callBudgetMs, waitWithinDeadline } from './OrchestratorModelDeadline.helper.js';
 
 /** agy's read-only mode: the tick's model never edits a file and never runs a command. */
 const AGY_TICK_MODE = 'plan';
@@ -421,28 +422,28 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
     snapshotText: string;
     timeoutMs: number;
   }): Promise<OrchestratorModelResult> {
-    const budget = this.budgetMs(request.timeoutMs);
+    const budget = callBudgetMs(request.timeoutMs, this.options.timeoutMs);
+    if (budget === null) {
+      // A bound that is present but cannot be kept: a timeout at once, nothing started.
+      return this.unavailable('timeout');
+    }
     if (budget < AGY_TICK_MIN_BUDGET_MS) {
       // agy-run takes whole minutes: a bound under one minute cannot be kept, so the tick never starts.
       return this.unavailable('refused');
     }
-    try {
-      await this.options.writeBrief(
-        this.options.scratchDir,
-        `${request.prompt}\n\n${request.snapshotText}`,
-      );
-    } catch {
-      // The brief never reached the scratch worktree: the model has nothing
-      // to read, so the tick never ran.
-      return this.unavailable('transport');
-    }
+    // One deadline covers writing the brief and running: the run gets what is left.
+    const deadline = Date.now() + budget;
+    const written = await this.writeWithinDeadline(request, budget);
+    if (written !== null) return written;
+    const startedAt = Date.now();
+    const remaining = deadline - startedAt;
+    if (remaining <= 0) return this.unavailable('timeout');
     const argv = agyTickArgv({
       scratchDir: this.options.scratchDir,
       model: this.options.model,
-      timeoutMs: budget,
+      timeoutMs: remaining,
     });
-    const startedAt = Date.now();
-    const run = await this.run(argv, budget);
+    const run = await this.run(argv, remaining);
     if (run.exitCode === null && (run.errorCode === 'timeout' || run.errorCode === 'max-buffer')) {
       // The executor killed only the local ssh client: end the remote run too.
       await this.abortRemote();
@@ -450,15 +451,24 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
     return this.classify(run, Date.now() - startedAt);
   }
 
-  /**
-   * The tick's budget: the request's when it carries a shorter one, the
-   * seat's otherwise. A request never lengthens the seat's own ceiling.
-   */
-  private budgetMs(requestTimeoutMs: number): number {
-    if (Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0) {
-      return Math.min(requestTimeoutMs, this.options.timeoutMs);
+  /** Write the brief inside the call's deadline; null when it is written, else the unavailable result. */
+  private async writeWithinDeadline(
+    request: { readonly prompt: string; readonly snapshotText: string },
+    budgetMs: number,
+  ): Promise<OrchestratorModelResult | null> {
+    try {
+      const written = await waitWithinDeadline(
+        Promise.resolve(
+          this.options.writeBrief(this.options.scratchDir, `${request.prompt}\n\n${request.snapshotText}`),
+        ),
+        budgetMs,
+      );
+      // A writer that outlives the deadline is a timeout: the model has nothing to read.
+      return written.kind === 'expired' ? this.unavailable('timeout') : null;
+    } catch {
+      // The brief never reached the scratch worktree: the tick never ran.
+      return this.unavailable('transport');
     }
-    return this.options.timeoutMs;
   }
 
   /** Run the pinned argv on the lane host with the agy environment allow-list. */
@@ -519,7 +529,7 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
     if (code === AGY_RUN_EXIT_BUSY) {
       return this.unavailable('transport');
     }
-    if (code === 1 && namesEmptyResponse(run.stderr)) {
+    if (code === 1 && namesEmptyResponse(run.stderr) && providerReason(run) !== 'quota') {
       // agy-run turns an empty response into exit 1 with a fixed line; it is an empty answer, not a refusal.
       return this.unavailable('empty');
     }

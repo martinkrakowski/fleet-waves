@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import type {
   CommandExecutorPort,
@@ -18,6 +18,8 @@ import { OpencodeOrchestratorModelAdapter } from './OpencodeOrchestratorModelAda
  * must answer alike for the same situations. Each case is run against both,
  * through a fake executor; nothing here starts a process or reaches a host.
  */
+
+type Writer = (dir: string, text: string) => Promise<void>;
 
 interface Reply {
   readonly exitCode: number | null;
@@ -48,7 +50,9 @@ class RecordingExecutor implements CommandExecutorPort {
 /** What differs between the ports: how each one is built and how its answers look on the wire. */
 interface Harness {
   readonly name: string;
-  readonly make: (executor: CommandExecutorPort, seatTimeoutMs: number) => OrchestratorModelPort;
+  readonly make: (executor: CommandExecutorPort, seatTimeoutMs: number, writer: Writer) => OrchestratorModelPort;
+  /** A failed run whose stderr carries quota text next to what would otherwise be an empty answer. */
+  readonly quotaBesideEmpty: Reply;
   readonly answered: (text: string) => Reply;
   readonly emptyAnswer: readonly Reply[];
   readonly failedWith: (stderr: string) => Reply;
@@ -58,13 +62,13 @@ const AGY_EMPTY_LINE = 'agy-run: agy returned an EMPTY response; that is a faile
 
 const AGY: Harness = {
   name: 'agy',
-  make: (executor, seatTimeoutMs) =>
+  make: (executor, seatTimeoutMs, writer) =>
     new AgyOrchestratorModelAdapter({
       seatId: 'seat',
       model: 'claude-sonnet-5-5-high',
       scratchDir: '/lane/scratch',
       executor,
-      writeBrief: async () => undefined,
+      writeBrief: writer,
       timeoutMs: seatTimeoutMs,
     }),
   answered: (text) => ({ exitCode: 0, stdout: JSON.stringify({ response: text }) }),
@@ -73,6 +77,7 @@ const AGY: Harness = {
     { exitCode: 0, stdout: '{"response":""}' },
   ],
   failedWith: (stderr) => ({ exitCode: 1, stderr }),
+  quotaBesideEmpty: { exitCode: 1, stderr: `agy: quota exceeded\n${AGY_EMPTY_LINE}` },
 };
 
 const READ_ONLY = [
@@ -82,7 +87,7 @@ const READ_ONLY = [
 
 const OPENCODE: Harness = {
   name: 'opencode',
-  make: (executor, seatTimeoutMs) =>
+  make: (executor, seatTimeoutMs, writer) =>
     new OpencodeOrchestratorModelAdapter({
       seatId: 'seat',
       model: 'openrouter/minimax/minimax-m3.1-flash',
@@ -90,7 +95,7 @@ const OPENCODE: Harness = {
       scratchDir: '/lane/scratch',
       host: { transport: 'ssh', sshAlias: 'lane-host', remotePort: 4_096, authFile: '/run/auth.env' },
       executor,
-      writeSnapshot: async () => undefined,
+      writeSnapshot: writer,
       timeoutMs: seatTimeoutMs,
       readAgents: async () => ({ data: [{ id: 'orchestrator-tick', permissions: READ_ONLY }] }),
       sleep: async () => undefined,
@@ -104,6 +109,7 @@ const OPENCODE: Harness = {
     { exitCode: 0, stdout: `${JSON.stringify({ type: 'text', text: '   ' })}\n` },
   ],
   failedWith: (stderr) => ({ exitCode: 1, stderr }),
+  quotaBesideEmpty: { exitCode: 1, stderr: 'request failed: status 429' },
 };
 
 const SEAT_BUDGET_MS = 10 * 60 * 1000;
@@ -112,12 +118,20 @@ function request(timeoutMs: number = SEAT_BUDGET_MS) {
   return { tickId: 'tick-1', prompt: 'Propose the next actions.', snapshotText: '{"runs":[]}', timeoutMs };
 }
 
-async function ask(harness: Harness, reply: Reply, timeoutMs?: number): Promise<{
+const NO_WRITER_CALLS: Writer = async () => undefined;
+
+async function ask(
+  harness: Harness,
+  reply: Reply,
+  timeoutMs?: unknown,
+  writer: Writer = NO_WRITER_CALLS,
+): Promise<{
   readonly result: OrchestratorModelResult;
   readonly executor: RecordingExecutor;
 }> {
   const executor = new RecordingExecutor(reply);
-  const result = await harness.make(executor, SEAT_BUDGET_MS).ask(request(timeoutMs));
+  const asked = timeoutMs === undefined ? { ...request(), timeoutMs: undefined } : request(timeoutMs as number);
+  const result = await harness.make(executor, SEAT_BUDGET_MS, writer).ask(asked as ReturnType<typeof request>);
   return { result, executor };
 }
 
@@ -132,16 +146,6 @@ describe.each([AGY, OPENCODE])('the $name orchestrator model port', (harness) =>
     if (result.kind === 'answered') expect(result.text).toBe('a proposal');
   });
 
-  test('types an executor that throws, and a spawn error, as transport', async () => {
-    expect(reasonOf((await ask(harness, { exitCode: null, throws: true })).result)).toBe('transport');
-    expect(reasonOf((await ask(harness, { exitCode: null, errorCode: 'spawn-error' })).result)).toBe('transport');
-  });
-
-  test('types a spent budget as timeout and an output overflow as refused', async () => {
-    expect(reasonOf((await ask(harness, { exitCode: null, errorCode: 'timeout' })).result)).toBe('timeout');
-    expect(reasonOf((await ask(harness, { exitCode: null, errorCode: 'max-buffer' })).result)).toBe('refused');
-  });
-
   test('types every empty answer as empty', async () => {
     for (const reply of harness.emptyAnswer) {
       expect(reasonOf((await ask(harness, reply)).result)).toBe('empty');
@@ -154,25 +158,107 @@ describe.each([AGY, OPENCODE])('the $name orchestrator model port', (harness) =>
     expect(reasonOf((await ask(harness, harness.answered(`${limit}a`))).result)).toBe('refused');
   });
 
-  test('counts a quota status on a failed run only, never on a clean run', async () => {
-    expect(reasonOf((await ask(harness, harness.failedWith('request failed: status 429'))).result)).toBe('quota');
-    expect(reasonOf((await ask(harness, harness.failedWith('HTTP/1.1 402 Payment Required'))).result)).toBe('quota');
+  test('keeps a clean run with quota text on stderr an answer', async () => {
     const clean = { ...harness.answered('a proposal'), stderr: 'upstream said status 429 once' };
     expect(reasonOf((await ask(harness, clean)).result)).toBe('answered');
   });
 
+  test('types quota text beside an empty answer as quota', async () => {
+    expect(reasonOf((await ask(harness, harness.quotaBesideEmpty)).result)).toBe('quota');
+  });
+
   test('never runs longer than the caller bound and never raises it', async () => {
-    const { result, executor } = await ask(harness, harness.answered('a proposal'), 90_000);
-    if (executor.calls.length === 0) {
-      expect(reasonOf(result)).toBe('refused');
-    } else {
-      expect(executor.calls[0]?.options?.timeoutMs ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(90_000);
-    }
-    const short = await ask(harness, harness.answered('a proposal'), 30_000);
-    if (short.executor.calls.length === 0) {
-      expect(reasonOf(short.result)).toBe('refused');
-    } else {
-      expect(short.executor.calls[0]?.options?.timeoutMs ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(30_000);
+    for (const bound of [90_000, 30_000]) {
+      const { result, executor } = await ask(harness, harness.answered('a proposal'), bound);
+      if (executor.calls.length === 0) {
+        expect(reasonOf(result)).toBe('refused');
+      } else {
+        expect(executor.calls[0]?.options?.timeoutMs ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(bound);
+      }
     }
   });
+
+  test('uses the seat budget only when the caller sets no bound', async () => {
+    const { result, executor } = await ask(harness, harness.answered('a proposal'), undefined);
+    expect(result.kind).toBe('answered');
+    expect(executor.calls[0]?.options?.timeoutMs ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(SEAT_BUDGET_MS);
+  });
+
+  test.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, '5000'])(
+    'answers timeout at once and starts nothing for the unusable bound %s',
+    async (bound) => {
+      let writes = 0;
+      const { result, executor } = await ask(harness, harness.answered('a proposal'), bound, async () => {
+        writes += 1;
+      });
+      expect(reasonOf(result)).toBe('timeout');
+      expect(executor.calls).toHaveLength(0);
+      expect(writes).toBe(0);
+    },
+  );
+
+  test('answers timeout for a writer that never finishes, and runs nothing', async () => {
+    vi.useFakeTimers();
+    const executor = new RecordingExecutor(harness.answered('a proposal'));
+    const hung: Writer = () => new Promise<void>(() => undefined);
+    const pending = harness.make(executor, SEAT_BUDGET_MS, hung).ask(request());
+    await vi.advanceTimersByTimeAsync(SEAT_BUDGET_MS + 1_000);
+    expect(reasonOf(await pending)).toBe('timeout');
+    expect(executor.calls).toHaveLength(0);
+  });
+
+  test('gives the run only what is left after a slow writer', async () => {
+    vi.useFakeTimers();
+    const executor = new RecordingExecutor(harness.answered('a proposal'));
+    const slow: Writer = async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    };
+    const result = await harness.make(executor, SEAT_BUDGET_MS, slow).ask(request());
+    expect(result.kind).toBe('answered');
+    expect(executor.calls[0]?.options?.timeoutMs ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(
+      SEAT_BUDGET_MS - 120_000,
+    );
+  });
+});
+
+/**
+ * The failure table: the same failed runs against both ports. A wanted
+ * difference is a named row with its own expectation per port, never a gap.
+ */
+const FAILURES: ReadonlyArray<{
+  readonly row: string;
+  readonly reply: Reply;
+  readonly agy: string;
+  readonly opencode: string;
+}> = [
+  { row: 'an executor that throws', reply: { exitCode: null, throws: true }, agy: 'transport', opencode: 'transport' },
+  { row: 'a spawn error', reply: { exitCode: null, errorCode: 'spawn-error' }, agy: 'transport', opencode: 'transport' },
+  { row: 'no exit status and no typed cause', reply: { exitCode: null }, agy: 'transport', opencode: 'transport' },
+  {
+    row: 'ssh exit 255 with a connection timeout message',
+    reply: { exitCode: 255, stderr: 'ssh: connect to host lane: Connection timed out' },
+    agy: 'transport',
+    opencode: 'transport',
+  },
+  { row: 'a spent budget', reply: { exitCode: null, errorCode: 'timeout' }, agy: 'timeout', opencode: 'timeout' },
+  { row: 'an output overflow', reply: { exitCode: null, errorCode: 'max-buffer' }, agy: 'refused', opencode: 'refused' },
+  { row: 'a failed run naming a 429 status', reply: { exitCode: 1, stderr: 'request failed: status 429' }, agy: 'quota', opencode: 'quota' },
+  {
+    row: 'a failed run with rate-limit wording and no status (the agy CLI gives no status; opencode does)',
+    reply: { exitCode: 1, stderr: 'rate limit exceeded, retry later' },
+    agy: 'quota',
+    opencode: 'refused',
+  },
+  { row: 'a failed run with no cause', reply: { exitCode: 2, stderr: 'usage error' }, agy: 'refused', opencode: 'refused' },
+];
+
+describe('the failure table', () => {
+  test.each(FAILURES)('$row', async ({ reply, agy, opencode }) => {
+    expect(reasonOf((await ask(AGY, reply)).result)).toBe(agy);
+    expect(reasonOf((await ask(OPENCODE, reply)).result)).toBe(opencode);
+  });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });

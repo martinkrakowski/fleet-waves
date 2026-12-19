@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import type {
   CommandExecutorPort,
@@ -145,7 +145,13 @@ function reasonOf(result: OrchestratorModelResult): OrchestratorModelUnavailable
 }
 
 describe('AgyOrchestratorModelAdapter', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   test('runs agy-run in plan mode with a fixed argv', async () => {
+    // A frozen clock: the run's print timeout is what is left of the budget, so no time may pass.
+    vi.useFakeTimers({ toFake: ['Date'] });
     const executor = new FakeExecutor(answeredRun('a proposal'));
     const writer = new FakeWriter();
     const adapter = adapterOver(executor, writer);
@@ -317,6 +323,7 @@ describe('AgyOrchestratorModelAdapter', () => {
   });
 
   test('never lets a request lengthen the seat budget', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const executor = new FakeExecutor(answeredRun('a proposal'));
     const adapter = adapterOver(executor, new FakeWriter(), { timeoutMs: 10 * 60 * 1000 });
 
