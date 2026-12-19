@@ -1,0 +1,229 @@
+// POL-TRIAGE: the triage of the findings of a blocker-after-round-2 park.
+import { types } from 'node:util';
+import { describe, expect, it } from 'vitest';
+
+import type { LaneRunParkFindingView } from '../park-findings-view.js';
+import { isSecurityPath, SECURITY_PATH_SEGMENTS, triageParkFindings } from '../park-triage.js';
+
+/** The owned paths of the lane that raised the park. */
+const OWNED = ['packages/work-execution/src/domain'];
+
+/** The production Proxy detector, as the caller passes it. */
+const isProxy = types.isProxy as unknown as (value: unknown) => boolean;
+
+/** A finding of the bounded view: ids, codes and paths only. */
+function finding(over: Partial<LaneRunParkFindingView> = {}): LaneRunParkFindingView {
+  return {
+    findingId: 'finding-1',
+    severity: 'blocker',
+    summary: 'the review found a defect in the parser',
+    filePath: 'packages/work-execution/src/domain/park-triage.ts',
+    line: 12,
+    ...over,
+  };
+}
+
+/** The hostile-input shapes a finding summary may name, one row each. */
+const HOSTILE_SHAPES: ReadonlyArray<readonly [string, string]> = [
+  ['Proxy', 'a Proxy trap may report a value the target never had'],
+  ['getter', 'the getter must never run on untrusted input'],
+  ['-0', 'the -0 value must survive the round trip'],
+  ['snapshot', 'the snapshot was taken on another head'],
+  ['array hole', 'an array hole must be refused, never skipped'],
+  ['prototype', 'the prototype chain must not be polluted'],
+];
+
+describe('triageParkFindings (POL-TRIAGE)', () => {
+  it('triageParkFindings classifies each hostile-input shape as robustness outside security paths', () => {
+    for (const [name, summary] of HOSTILE_SHAPES) {
+      expect(
+        triageParkFindings({ findings: [finding({ summary })], ownedPaths: OWNED, citationCleared: false }),
+        name,
+      ).toEqual({ kind: 'robustness' });
+    }
+    // The shape must be the whole word: a longer word is not the shape.
+    expect(
+      triageParkFindings({
+        findings: [finding({ summary: 'the proxies may lie' })],
+        ownedPaths: OWNED,
+        citationCleared: false,
+      }),
+    ).toEqual({ kind: 'true-blocker' });
+  });
+
+  it('triageParkFindings classifies the same shape in a security path as a true blocker', () => {
+    for (const [name, summary] of HOSTILE_SHAPES) {
+      expect(
+        triageParkFindings({
+          findings: [finding({ summary, filePath: 'packages/work-execution/src/domain/auth/login.ts' })],
+          ownedPaths: OWNED,
+          citationCleared: false,
+        }),
+        name,
+      ).toEqual({ kind: 'true-blocker' });
+    }
+    // A security segment anywhere in the path counts, case-insensitively.
+    expect(isSecurityPath('packages/x/AUTH/login.ts')).toBe(true);
+    expect(isSecurityPath('packages/x/.github/workflows/ci.yml')).toBe(true);
+    expect(isSecurityPath('packages/x/lane-diff/report.txt')).toBe(true);
+    expect(isSecurityPath('packages/x/parser.ts')).toBe(false);
+    expect(isSecurityPath(null)).toBe(false);
+    expect(isSecurityPath(undefined)).toBe(false);
+    expect(SECURITY_PATH_SEGMENTS).toContain('protected');
+  });
+
+  it('triageParkFindings classifies a cleared citation or all-refuted findings as dispute', () => {
+    expect(
+      triageParkFindings({ findings: [finding()], ownedPaths: OWNED, citationCleared: true }),
+    ).toEqual({ kind: 'dispute' });
+    // Every finding of the park refuted: the park is a dispute.
+    expect(
+      triageParkFindings({
+        findings: [finding({ findingId: 'finding-1' }), finding({ findingId: 'finding-2', severity: 'major' })],
+        refutedFindingIds: ['finding-1', 'finding-2'],
+        ownedPaths: OWNED,
+        citationCleared: false,
+      }),
+    ).toEqual({ kind: 'dispute' });
+    // One finding not refuted: the dispute does not hold.
+    expect(
+      triageParkFindings({
+        findings: [finding({ findingId: 'finding-1' }), finding({ findingId: 'finding-2', severity: 'major' })],
+        refutedFindingIds: ['finding-1'],
+        ownedPaths: OWNED,
+        citationCleared: false,
+      }),
+    ).toEqual({ kind: 'true-blocker' });
+    // Refuted ids that could not be read claim no dispute.
+    expect(
+      triageParkFindings({
+        findings: [finding()],
+        refutedFindingIds: 'finding-1' as never,
+        ownedPaths: OWNED,
+        citationCleared: false,
+      }),
+    ).toEqual({ kind: 'true-blocker' });
+  });
+
+  it('triageParkFindings returns unknown for null, empty, malformed, Proxy and getter input', () => {
+    expect(triageParkFindings({ findings: null, citationCleared: false })).toEqual({ kind: 'unknown' });
+    expect(triageParkFindings({ findings: undefined, citationCleared: false })).toEqual({ kind: 'unknown' });
+    expect(triageParkFindings({ findings: [], citationCleared: false })).toEqual({ kind: 'unknown' });
+    expect(triageParkFindings({ findings: 'finding-1' as never, citationCleared: false })).toEqual({ kind: 'unknown' });
+    expect(triageParkFindings({ findings: { length: 1 } as never, citationCleared: false })).toEqual({ kind: 'unknown' });
+    // An array hole: the findings are not dense.
+    const holey = new Array(1) as LaneRunParkFindingView[];
+    expect(triageParkFindings({ findings: holey, citationCleared: false })).toEqual({ kind: 'unknown' });
+    // A Proxy: the detector refuses it before any other operation.
+    const proxy = new Proxy([finding()], {});
+    expect(triageParkFindings({ findings: proxy as never, citationCleared: false }, isProxy)).toEqual({
+      kind: 'unknown',
+    });
+    // A hostile Proxy whose trap throws is refused whatever the detector says.
+    const throwing = new Proxy([finding()], {
+      get(): never {
+        throw new Error('boom');
+      },
+    });
+    expect(triageParkFindings({ findings: throwing as never, citationCleared: false })).toEqual({ kind: 'unknown' });
+    // A getter on the input itself.
+    const hostile = {
+      citationCleared: false,
+      get findings(): never {
+        throw new Error('boom');
+      },
+    };
+    expect(triageParkFindings(hostile as never)).toEqual({ kind: 'unknown' });
+    // A getter on a finding: the accessor is never run, and the finding is refused.
+    const withGetter = {
+      ...finding({ summary: 'a Proxy trap may report a value the target never had' }),
+      get summary(): string {
+        throw new Error('boom');
+      },
+    };
+    expect(triageParkFindings({ findings: [withGetter as never], ownedPaths: OWNED, citationCleared: false })).toEqual({
+      kind: 'unknown',
+    });
+  });
+
+  it('triageParkFindings calls a blocking finding without a hostile shape a true blocker', () => {
+    expect(
+      triageParkFindings({ findings: [finding()], ownedPaths: OWNED, citationCleared: false }),
+    ).toEqual({ kind: 'true-blocker' });
+    // One robustness-shaped finding and one ordinary blocker: the ordinary blocker wins.
+    expect(
+      triageParkFindings({
+        findings: [
+          finding({ findingId: 'finding-1', summary: 'a Proxy trap may report a value the target never had' }),
+          finding({ findingId: 'finding-2' }),
+        ],
+        ownedPaths: OWNED,
+        citationCleared: false,
+      }),
+    ).toEqual({ kind: 'true-blocker' });
+    // A finding without a path is never robustness, and a blocker without a path is a true blocker.
+    expect(
+      triageParkFindings({ findings: [finding({ filePath: null })], ownedPaths: OWNED, citationCleared: false }),
+    ).toEqual({ kind: 'true-blocker' });
+    // A severity outside the four is not a blocking finding, so it never makes a verdict worse.
+    expect(
+      triageParkFindings({
+        findings: [finding({ severity: 'critical' as never })],
+        ownedPaths: OWNED,
+        citationCleared: false,
+      }),
+    ).toEqual({ kind: 'unknown' });
+  });
+
+  it('triageParkFindings leaves a park with only minor findings unknown and never calls a minor finding robustness', () => {
+    expect(
+      triageParkFindings({
+        findings: [finding({ severity: 'minor' }), finding({ findingId: 'finding-2', severity: 'nit' })],
+        ownedPaths: OWNED,
+        citationCleared: false,
+      }),
+    ).toEqual({ kind: 'unknown' });
+    // A minor finding next to a blocking one never makes the verdict worse.
+    expect(
+      triageParkFindings({
+        findings: [
+          finding({ severity: 'minor' }),
+          finding({ findingId: 'finding-2', summary: 'a Proxy trap may report a value the target never had' }),
+        ],
+        ownedPaths: OWNED,
+        citationCleared: false,
+      }),
+    ).toEqual({ kind: 'robustness' });
+  });
+
+  it('triageParkFindings refuses robustness for a path outside the known owned paths', () => {
+    const summary = 'a Proxy trap may report a value the target never had';
+    // The owned paths are known and the finding is outside them.
+    expect(
+      triageParkFindings({
+        findings: [finding({ summary, filePath: 'packages/other/src/domain/park-triage.ts' })],
+        ownedPaths: OWNED,
+        citationCleared: false,
+      }),
+    ).toEqual({ kind: 'true-blocker' });
+    // The owned paths are known and empty: nothing is owned, so nothing is a robustness gap.
+    expect(
+      triageParkFindings({ findings: [finding({ summary })], ownedPaths: [], citationCleared: false }),
+    ).toEqual({ kind: 'true-blocker' });
+    // The owned paths could not be read: the verdict is decided on the finding alone.
+    expect(triageParkFindings({ findings: [finding({ summary })], ownedPaths: null, citationCleared: false })).toEqual({
+      kind: 'robustness',
+    });
+    expect(triageParkFindings({ findings: [finding({ summary })], citationCleared: false })).toEqual({
+      kind: 'robustness',
+    });
+    // The owned paths were read but are not a list of paths: the whole answer is unknown.
+    expect(
+      triageParkFindings({
+        findings: [finding({ summary })],
+        ownedPaths: 'packages/work-execution/src/domain' as never,
+        citationCleared: false,
+      }),
+    ).toEqual({ kind: 'unknown' });
+  });
+});
