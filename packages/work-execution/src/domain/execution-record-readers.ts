@@ -19,12 +19,14 @@ import {
   ACTION_JOURNAL_ENTRY_SCHEMA_VERSION,
   ATTEMPT_RECORD_SCHEMA_VERSION,
   CAPACITY_RESERVATION_SCHEMA_VERSION,
+  parseAttemptFanOutRole,
   parseSeatTool,
   readAttemptHandoff,
   readJournalPullRequestRef,
   type ActionJournalEntryRecord,
   type ActionJournalPullRequestRef,
   type AttemptHandoffRecord,
+  type AttemptFanOutRole,
   type AttemptKind,
   type AttemptRecord,
   type AttemptRunnerRecord,
@@ -39,6 +41,7 @@ import {
   type CollectedAttemptArtifacts,
   type CommandCompletionReceipt,
 } from './execution-records.js';
+import { isSafeLaneBranchName } from './lane-run-records.js';
 import { Attempt } from './entities/Attempt.js';
 import { CapacityReservation } from './entities/CapacityReservation.js';
 import { ActionJournalEntry } from './entities/ActionJournalEntry.js';
@@ -622,6 +625,8 @@ interface AttemptOptionalFields {
   dispatchedTimeLimitSeconds?: number;
   adoptedHeadCommit?: string;
   ownerDecisionReferences?: readonly string[];
+  fanOutRole?: AttemptFanOutRole;
+  fanOutBranch?: string;
   handoff?: AttemptHandoffRecord | null;
 }
 
@@ -726,6 +731,20 @@ function assignAttemptScalarFields(snap: Record<string, unknown>): AttemptOption
   }
   if (snap.ownerDecisionReferences !== undefined) {
     out.ownerDecisionReferences = copyNonEmptyStringArray(snap.ownerDecisionReferences);
+  }
+  if (snap.fanOutRole !== undefined) {
+    const fanOutRole = parseAttemptFanOutRole(snap.fanOutRole);
+    if (fanOutRole === undefined) {
+      malformed();
+    }
+    out.fanOutRole = fanOutRole;
+  }
+  const fanOutBranch = readOptionalString(snap, 'fanOutBranch');
+  if (fanOutBranch !== undefined) {
+    if (out.fanOutRole === undefined || !isSafeLaneBranchName(fanOutBranch)) {
+      malformed();
+    }
+    out.fanOutBranch = fanOutBranch;
   }
   return out;
 }
