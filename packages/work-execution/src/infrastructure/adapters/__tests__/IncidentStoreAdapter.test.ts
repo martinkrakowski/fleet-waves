@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { IncidentStoreRecord } from '../../../application/ports/out/IncidentStorePort.out-port.js';
+import { INCIDENT_COUNT_KEYS } from '../../../domain/incident-record.js';
 import { INVARIANT_IDS } from '../../../domain/invariant-checks.js';
 import { IncidentStoreAdapter } from '../IncidentStoreAdapter.adapter.js';
 import { withFileLock } from '../file-store.js';
@@ -227,6 +228,14 @@ describe('IncidentStoreAdapter', () => {
     await fs.appendFile(activePath, `${JSON.stringify({ ...makeRecord(), counts: [{ code: token, count: 1 }] })}\n`);
     const again = await adapter.listIncidents({});
     expect(again.outcome === 'listed' && again.incidents[1]?.counts).toEqual([{ code: 'redacted:github-token', count: 1 }]);
+  });
+
+  it('every count key the domain can emit is appended and listed unchanged', async () => {
+    const adapter = new IncidentStoreAdapter({ stateDir });
+    const counts = INCIDENT_COUNT_KEYS.map((code, index) => ({ code, count: index }));
+    await expect(adapter.appendIncident(makeRecord({ counts }))).resolves.toEqual({ outcome: 'appended' });
+    const listed = await adapter.listIncidents({});
+    expect(listed.outcome === 'listed' && listed.incidents[0]?.counts).toEqual(counts);
   });
 
   it('appends re-check sealed segments by size without re-reading them', async () => {
