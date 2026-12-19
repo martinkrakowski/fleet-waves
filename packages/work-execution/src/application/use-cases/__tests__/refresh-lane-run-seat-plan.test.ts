@@ -19,6 +19,7 @@ import { RefreshLaneRunSeatPlanUseCase } from '../RefreshLaneRunSeatPlanUseCase.
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const ATTEMPT_ID = 'attempt-example-1';
+const EARLIER_ID = 'attempt-example-0';
 const NOW = '2026-12-18T10:00:00.000Z';
 const HEAD = 'c'.repeat(40);
 const ULID = (n: number) => '01JB0000000000000000000' + String(n).padStart(3, '0');
@@ -50,10 +51,10 @@ function catalogOf(extra: { readonly reviewerModel?: string } = {}) {
   };
 }
 
-function runRecord(parked: boolean): LaneRunRecord {
+function runRecord(parked: boolean, attemptIds: readonly string[] = [ATTEMPT_ID]): LaneRunRecord {
   const result = LaneRun.create({
     version: 1, runId: RUN_ID, workOrderId: 'wo-example-1', tier: 2, seatPlanRef: 'a'.repeat(64),
-    cursors: { 'first-pass': 0, fix: null, review: null }, round: 0, attemptIds: [ATTEMPT_ID], prNumber: null,
+    cursors: { 'first-pass': 0, fix: null, review: null }, round: 0, attemptIds: [...attemptIds], prNumber: null,
     parked: parked ? { reason: 'fix-seats-exhausted', qualifier: null, parkedFrom: 'fixing', questionId: null } : null,
     parkCount: parked ? 1 : 0, lease: null, revision: 1, runPolicyRevision: 'policy-example-1', schemaVersion: 1,
   });
@@ -77,14 +78,23 @@ interface Options {
   readonly bar?: () => Promise<readonly string[]>;
   readonly failSaveOnce?: boolean;
   readonly failResultOnce?: boolean;
+  /** An attempt that came before the latest one; the run lists it first. */
+  readonly earlier?: AttemptRecord;
+  /** The journal entries after the park: a run whose latest conduct entry is not a park. */
+  readonly noParkEntry?: boolean;
+  readonly throwResultOnce?: boolean;
+  readonly throwRunRead?: boolean;
 }
 
 async function setup(options: Options = {}) {
   const repo = new LaneRunRepositoryAdapter();
   const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
-  await repo.create(runRecord(options.parked ?? true));
-  await journal.append(laneRunConductEntry(ULID(90), RUN_ID, 'parked', NOW));
+  await repo.create(runRecord(options.parked ?? true, options.earlier === undefined ? [ATTEMPT_ID] : [EARLIER_ID, ATTEMPT_ID]));
+  await journal.append(laneRunConductEntry(ULID(90), RUN_ID, options.noParkEntry === true ? 'gating' : 'parked', NOW));
   const attempts = new Map<string, AttemptRecord>();
+  if (options.earlier !== undefined) {
+    attempts.set(EARLIER_ID, options.earlier);
+  }
   if (options.attempt !== null) {
     attempts.set(ATTEMPT_ID, options.attempt ?? attemptRecord());
   }
@@ -106,9 +116,14 @@ async function setup(options: Options = {}) {
     },
   };
   let failResult = options.failResultOnce === true;
+  let throwResult = options.throwResultOnce === true;
   const racing = {
     listForRun: (runId: string) => journal.listForRun(runId),
     append: async (...args: Parameters<typeof journal.append>) => {
+      if (throwResult && args[0].kind === 'result') {
+        throwResult = false;
+        throw new Error('journal went away');
+      }
       if (failResult && args[0].kind === 'result') {
         failResult = false;
         return { outcome: 'refused' as const, reason: 'precondition-failed' as never, detail: null };
@@ -119,7 +134,7 @@ async function setup(options: Options = {}) {
   let catalog: unknown = options.catalog ?? catalogOf();
   let next = 100;
   const useCase = new RefreshLaneRunSeatPlanUseCase({
-    runRepo: repo,
+    runRepo: options.throwRunRead === true ? { get: async () => { throw new Error('store went away'); } } : repo,
     runJournal: racing,
     attemptRepo,
     seatCatalog: { readSeatCatalog: () => ({ outcome: 'ok' as const, catalog: catalog as never }) },
@@ -322,11 +337,15 @@ describe('RefreshLaneRunSeatPlanUseCase', () => {
   });
 
   it('never admits a reviewer of an earlier attempt\'s implementer family or a barred seat', async () => {
-    const earlier = attemptRecord({
+    const earlierAttempt = attemptRecord({
+      id: EARLIER_ID,
       seatSelection: { role: 'first-pass', seatIndex: 0, seatId: 'fp', model: 'nova/earlier', tool: 'opencode' } as never,
     });
-    const family = await setup({ attempt: earlier });
+    const family = await setup({ earlier: earlierAttempt });
     expect(await family.refresh(50)).toEqual({ outcome: 'refused', reason: 'no-eligible-reviewer' });
+    // The same run without the earlier attempt admits the reviewer, so the refusal comes from the earlier attempt alone.
+    const onlyLatest = await setup();
+    expect((await onlyLatest.refresh(50)).outcome).toBe('refreshed');
     const barred = await setup({ bar: async () => ['fx-new', 'rv-new'] });
     expect(await barred.refresh(50)).toEqual({ outcome: 'refused', reason: 'no-eligible-reviewer' });
     const barredFix = await setup({ bar: async () => ['fx-new'] });
@@ -356,5 +375,39 @@ describe('RefreshLaneRunSeatPlanUseCase', () => {
     expect(result.reasonCode).toMatch(LANE_RUN_JOURNAL_REASON_CODE_PATTERN);
     expect(result.detail).toMatch(LANE_RUN_JOURNAL_REASON_CODE_PATTERN);
     expect(result.detail).toMatch(/^from-[0-9a-f]{12}-to-[0-9a-f]{12}$/);
+  });
+
+  it('keeps the attempt\'s own update time and records the refresh time on the refresh record', async () => {
+    const { refresh, attempts } = await setup({ attempt: attemptRecord({ updatedAtIso: '2026-12-17T09:00:00.000Z' } as never) });
+    expect((await refresh(50)).outcome).toBe('refreshed');
+    const saved = attempts.get(ATTEMPT_ID)!;
+    expect(saved.updatedAtIso).toBe('2026-12-17T09:00:00.000Z');
+    expect(saved.seatPlanRefresh?.refreshedAtIso).toBe(NOW);
+  });
+
+  it('refuses a parked run whose latest conduct entry is not a park, without writing', async () => {
+    const { refresh, saves, journal } = await setup({ noParkEntry: true });
+    expect(await refresh(50)).toEqual({ outcome: 'refused', reason: 'park-changed' });
+    expect(saves()).toBe(0);
+    expect((await journal.listForRun(RUN_ID)).length).toBe(1);
+    // The same holds when nothing changes: no park to bind a no-op result to.
+    const unchanged = await setup({ noParkEntry: true });
+    await unchanged.refresh(50);
+    expect(unchanged.saves()).toBe(0);
+  });
+
+  it('says the plan was changed when the result cannot be appended after the save', async () => {
+    const refused = await setup({ failResultOnce: true });
+    expect(await refused.refresh(50)).toEqual({ outcome: 'refused', reason: 'plan-changed-result-missing' });
+    expect(refused.saves()).toBe(1);
+    const thrown = await setup({ throwResultOnce: true });
+    expect(await thrown.refresh(50)).toEqual({ outcome: 'refused', reason: 'plan-changed-result-missing' });
+    expect(thrown.saves()).toBe(1);
+  });
+
+  it('maps a port that throws before any write to its own reason', async () => {
+    const broken = await setup({ throwRunRead: true });
+    expect(await broken.refresh(50)).toEqual({ outcome: 'refused', reason: 'port-failed' });
+    expect(broken.saves()).toBe(0);
   });
 });

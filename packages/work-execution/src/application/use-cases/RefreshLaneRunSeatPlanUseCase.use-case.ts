@@ -101,8 +101,9 @@ export class RefreshLaneRunSeatPlanUseCase implements RefreshLaneRunSeatPlanPort
     try {
       return await this.run(request);
     } catch {
-      // A port that throws is an unknown, never a success.
-      return refused('journal-refused');
+      // A port that throws is an unknown, never a success. Every write below catches its own failure, so
+      // nothing has been written when this is reached.
+      return refused('port-failed');
     }
   }
 
@@ -148,6 +149,10 @@ export class RefreshLaneRunSeatPlanUseCase implements RefreshLaneRunSeatPlanPort
     }
     const entries = await this.deps.runJournal.listForRun(request.runId);
     const parkId = latestParkedConductId(entries, request.runId);
+    if (parkId === null) {
+      // The run's latest conduct entry is not a park: there is nothing for the appends to bind to.
+      return refused('park-changed');
+    }
     const planned = planSeatPlanRefresh({
       current: current.value.toJSON(),
       catalogPlan: installation.plan,
@@ -210,7 +215,7 @@ export class RefreshLaneRunSeatPlanUseCase implements RefreshLaneRunSeatPlanPort
     latest: AttemptRecord,
     entries: readonly LaneRunJournalEntryRecord[],
     currentRef: string,
-    parkId: string | null,
+    parkId: string,
   ): Promise<RefreshLaneRunSeatPlanResult> {
     const refresh = latest.seatPlanRefresh;
     if (refresh === undefined || refresh === null || refresh.toRef !== currentRef || resultExists(entries, request.runId, '-to-' + currentRef.slice(0, 12))) {
@@ -234,7 +239,7 @@ export class RefreshLaneRunSeatPlanUseCase implements RefreshLaneRunSeatPlanPort
     readonly key: string;
     readonly planned: Extract<ReturnType<typeof planSeatPlanRefresh>, { ok: true }>;
     readonly entries: readonly LaneRunJournalEntryRecord[];
-    readonly parkId: string | null;
+    readonly parkId: string;
     readonly target: string;
     readonly now: string;
   }): Promise<RefreshLaneRunSeatPlanResult> {
@@ -248,11 +253,16 @@ export class RefreshLaneRunSeatPlanUseCase implements RefreshLaneRunSeatPlanPort
       return refused('journal-refused');
     }
     const detail = detailOf(fromRef, input.target);
-    const intent = await this.deps.runJournal.append(
-      laneRunIntentEntry(this.deps.newUlid(), request.runId, input.key, null, request.nowIso),
-      undefined,
-      { precondition: (entries) => latestParkedConductId(entries, request.runId) === input.parkId },
-    );
+    let intent: Awaited<ReturnType<LaneRunJournalPort['append']>>;
+    try {
+      intent = await this.deps.runJournal.append(
+        laneRunIntentEntry(this.deps.newUlid(), request.runId, input.key, null, request.nowIso),
+        undefined,
+        { precondition: (entries) => latestParkedConductId(entries, request.runId) === input.parkId },
+      );
+    } catch {
+      return refused('journal-refused');
+    }
     if (intent.outcome === 'refused' && intent.reason === 'precondition-failed') {
       return refused('park-changed');
     }
@@ -265,19 +275,26 @@ export class RefreshLaneRunSeatPlanUseCase implements RefreshLaneRunSeatPlanPort
         seatPlan: planned.plan,
         seatPlanRefresh: { refreshedAtIso: request.nowIso, fromRef, toRef: input.target, from },
         revision: nextAttemptRevision(latest),
-        updatedAtIso: request.nowIso,
+        // The attempt's own stamp is kept: the seat cooldown and the dispatch stagger read it. The refresh
+        // record carries its own time.
+        updatedAtIso: latest.updatedAtIso,
       });
     } catch (error) {
       return refused(error instanceof AttemptRevisionConflictError ? 'attempt-changed' : 'attempt-unreadable');
     }
-    const result = await this.deps.runJournal.append(
-      laneRunResultEntry(this.deps.newUlid(), request.runId, input.key, 'completed', 'seat-plan-refreshed', request.nowIso, detail),
-      undefined,
-      { precondition: (entries) => latestParkedConductId(entries, request.runId) === input.parkId },
-    );
+    let result: Awaited<ReturnType<LaneRunJournalPort['append']>>;
+    try {
+      result = await this.deps.runJournal.append(
+        laneRunResultEntry(this.deps.newUlid(), request.runId, input.key, 'completed', 'seat-plan-refreshed', request.nowIso, detail),
+        undefined,
+        { precondition: (entries) => latestParkedConductId(entries, request.runId) === input.parkId },
+      );
+    } catch {
+      return refused('plan-changed-result-missing');
+    }
     if (result.outcome !== 'appended') {
       // The save landed; a retry completes the missing result.
-      return refused(result.outcome === 'refused' && result.reason === 'precondition-failed' ? 'park-changed' : 'journal-refused');
+      return refused('plan-changed-result-missing');
     }
     return { outcome: 'refreshed', runId: request.runId, key: input.key, fromRef, toRef: input.target, added: planned.added, dropped: planned.dropped };
   }
@@ -286,18 +303,23 @@ export class RefreshLaneRunSeatPlanUseCase implements RefreshLaneRunSeatPlanPort
     request: RefreshLaneRunSeatPlanRequest,
     key: string,
     detail: string,
-    parkId: string | null,
+    parkId: string,
   ): Promise<Refused | null> {
     const options = { precondition: (entries: readonly LaneRunJournalEntryRecord[]) => latestParkedConductId(entries, request.runId) === parkId };
     const intent = await this.deps.runJournal.append(laneRunIntentEntry(this.deps.newUlid(), request.runId, key, null, request.nowIso), undefined, options);
     if (intent.outcome !== 'appended') {
       return refused(intent.outcome === 'refused' && intent.reason === 'precondition-failed' ? 'park-changed' : 'journal-refused');
     }
-    const result = await this.deps.runJournal.append(
-      laneRunResultEntry(this.deps.newUlid(), request.runId, key, 'completed', 'seat-plan-refreshed', request.nowIso, detail),
-      undefined,
-      options,
-    );
-    return result.outcome === 'appended' ? null : refused('journal-refused');
+    // The plan was changed by an earlier call; only this result is missing.
+    try {
+      const result = await this.deps.runJournal.append(
+        laneRunResultEntry(this.deps.newUlid(), request.runId, key, 'completed', 'seat-plan-refreshed', request.nowIso, detail),
+        undefined,
+        options,
+      );
+      return result.outcome === 'appended' ? null : refused('plan-changed-result-missing');
+    } catch {
+      return refused('plan-changed-result-missing');
+    }
   }
 }

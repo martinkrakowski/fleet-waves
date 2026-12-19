@@ -27,7 +27,11 @@ export type RefreshLaneRunSeatPlanRefusalReason =
   | 'free-seat-bar-unreadable'
   | 'journal-refused'
   | 'park-changed'
-  | 'attempt-changed';
+  | 'attempt-changed'
+  /** The attempt now holds the refreshed plan, but the journal result is missing; run the command again to complete it. */
+  | 'plan-changed-result-missing'
+  /** A port failed before anything was written. */
+  | 'port-failed';
 
 export type RefreshLaneRunSeatPlanResult =
   | {
