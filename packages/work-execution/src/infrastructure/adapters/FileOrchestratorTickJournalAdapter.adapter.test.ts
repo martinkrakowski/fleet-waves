@@ -22,7 +22,10 @@ import type {
 import {
   FileOrchestratorTickJournalAdapter,
   ORCHESTRATOR_TICK_DAY_FILE_MAX_BYTES,
+  ORCHESTRATOR_TICK_LIST_MAX,
   ORCHESTRATOR_TICK_RECORD_MAX_BYTES,
+  OrchestratorTickJournalLimitError,
+  OrchestratorTickJournalUnreadableError,
 } from './FileOrchestratorTickJournalAdapter.adapter.js';
 
 const JOURNAL_DIRECTORY = 'orchestrator-ticks';
@@ -125,13 +128,53 @@ describe('FileOrchestratorTickJournalAdapter', () => {
     expect(await adapter.get(older.tickId)).toEqual(older);
   });
 
-  it('caps a listing at 500 records', async () => {
+  it('accepts the snapshot source page size and refuses a larger or invalid limit instead of cutting', async () => {
     const adapter = new FileOrchestratorTickJournalAdapter();
-    const record = tick();
-    for (let index = 0; index < 501; index += 1) {
-      expect(await adapter.append(record)).toEqual({ ok: true });
+    expect(ORCHESTRATOR_TICK_LIST_MAX).toBe(4_096);
+    for (let index = 0; index < 3; index += 1) {
+      expect(await adapter.append(tick({ tickId: tickId(String.fromCharCode(65 + index)) }))).toEqual({ ok: true });
     }
-    expect(await adapter.list({ limit: 501 })).toHaveLength(500);
+    expect(await adapter.list({ limit: ORCHESTRATOR_TICK_LIST_MAX })).toHaveLength(3);
+    expect(await adapter.list({ limit: 2 })).toHaveLength(2);
+    expect(await adapter.list({ limit: 0 })).toEqual([]);
+    for (const limit of [ORCHESTRATOR_TICK_LIST_MAX + 1, 1.5, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const error = await adapter.list({ limit }).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(OrchestratorTickJournalLimitError);
+    }
+    expect(
+      ((await adapter.list({ limit: ORCHESTRATOR_TICK_LIST_MAX + 1 }).catch((e: unknown) => e)) as OrchestratorTickJournalLimitError).reason,
+    ).toBe('limit-too-large');
+  });
+
+  it('refuses a page above the byte budget instead of returning fewer records', async () => {
+    const stateDir = await tempDirectory();
+    const oneRecordBytes = Buffer.byteLength(JSON.stringify(tick({ tickId: tickId('A') })), 'utf8');
+    const adapter = new FileOrchestratorTickJournalAdapter({ stateDir, listOutputMaxBytes: oneRecordBytes + 10 });
+    expect(await adapter.append(tick({ tickId: tickId('A') }))).toEqual({ ok: true });
+    expect(await adapter.list({ limit: 1 })).toHaveLength(1);
+    expect(await adapter.append(tick({ tickId: tickId('B'), startedAt: '2026-12-18T11:00:00.000Z' }))).toEqual({ ok: true });
+    const error = await adapter.list({ limit: 10 }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(OrchestratorTickJournalLimitError);
+    expect((error as OrchestratorTickJournalLimitError).reason).toBe('output-too-large');
+  });
+
+  it('returns frozen copies from the in-memory store, so a caller cannot change or alias stored records', async () => {
+    const adapter = new FileOrchestratorTickJournalAdapter();
+    const source = tick({ proposals: [{ kind: 'dispatch', lane: 'lane-a', reason: 'first' }] });
+    expect(await adapter.append(source)).toEqual({ ok: true });
+    const [first] = await adapter.list({ limit: 1 });
+    const second = await adapter.get(source.tickId);
+    expect(Object.isFrozen(first)).toBe(true);
+    expect(Object.isFrozen(first.proposals)).toBe(true);
+    expect(Object.isFrozen(first.proposals[0])).toBe(true);
+    expect(first).not.toBe(second);
+    expect(first.proposals).not.toBe(second?.proposals);
+    expect(() => {
+      (first as { reasoning: string }).reasoning = 'changed';
+    }).toThrow();
+    // Neither the caller's source object nor a prior result aliases the stored record.
+    (source as { reasoning: string }).reasoning = 'changed after append';
+    expect((await adapter.get(source.tickId))?.reasoning).toBe('The snapshot needs no change.');
   });
 
   it('bounds the aggregate bytes retained by the in-memory store', async () => {
@@ -177,6 +220,7 @@ describe('FileOrchestratorTickJournalAdapter', () => {
     expect(torn.records).toEqual([record]);
     expect(torn.skippedMalformedLines).toBe(1);
 
+    // The next append removes the torn bytes, so nothing malformed is left behind.
     const later = tick({
       tickId: tickId('B'),
       startedAt: '2026-12-18T11:00:00.000Z',
@@ -184,8 +228,14 @@ describe('FileOrchestratorTickJournalAdapter', () => {
     expect(await adapter.append(later)).toEqual({ ok: true });
     const recovered = await adapter.listWithDiagnostics({ limit: 10 });
     expect(recovered.records).toEqual([later, record]);
-    expect(recovered.skippedMalformedLines).toBe(1);
-    expect(await adapter.list({ limit: 10 })).toEqual([later, record]);
+    expect(recovered.skippedMalformedLines).toBe(0);
+    const lines = (await readFile(dayFile, 'utf8')).split('\n');
+    expect(lines).toHaveLength(3);
+    expect(lines[2]).toBe('');
+    expect(lines.slice(0, 2).map((line) => (JSON.parse(line) as { tickId: string }).tickId)).toEqual([
+      record.tickId,
+      later.tickId,
+    ]);
   });
 
   it('skips a complete record left without its newline and counts it', async () => {
@@ -213,11 +263,11 @@ describe('FileOrchestratorTickJournalAdapter', () => {
     expect(await adapter.append(later)).toEqual({ ok: true });
     const recovered = await adapter.listWithDiagnostics({ limit: 10 });
     expect(recovered.records).toEqual([later, record]);
-    expect(recovered.skippedMalformedLines).toBe(1);
+    expect(recovered.skippedMalformedLines).toBe(0);
     expect(await adapter.get(torn.tickId)).toBeNull();
   });
 
-  it('skips an overlong malformed line without buffering the whole line', async () => {
+  it('rejects an overlong line instead of reading it as an empty journal', async () => {
     const stateDir = await tempDirectory();
     const adapter = new FileOrchestratorTickJournalAdapter({ stateDir });
     expect(await adapter.append(tick())).toEqual({ ok: true });
@@ -225,9 +275,169 @@ describe('FileOrchestratorTickJournalAdapter', () => {
     await writeFile(dayFile, '', 'utf8');
     await truncate(dayFile, ORCHESTRATOR_TICK_RECORD_MAX_BYTES + 1_048_576);
 
+    await expect(adapter.list({ limit: 10 })).rejects.toBeInstanceOf(OrchestratorTickJournalUnreadableError);
+    await expect(adapter.get(tickId())).rejects.toBeInstanceOf(OrchestratorTickJournalUnreadableError);
+    // The same overlong bytes ending in a line feed are a complete, oversized line.
+    await appendFile(dayFile, '\n', 'utf8');
+    await expect(adapter.list({ limit: 10 })).rejects.toBeInstanceOf(OrchestratorTickJournalUnreadableError);
+  });
+
+  it('rejects list and get for malformed, foreign, unknown-version or blank content in a terminated line', async () => {
+    const good = tick();
+    const futureVersion = JSON.stringify({ ...good, tickId: tickId('B'), schemaVersion: 2 });
+    const cases: ReadonlyArray<readonly [string, string]> = [
+      ['malformed json', `${JSON.stringify(good)}\n{"torn":\n${JSON.stringify(tick({ tickId: tickId('C') }))}\n`],
+      ['foreign text', 'not a journal\n'],
+      ['unknown version (extra key)', `${JSON.stringify(good)}\n${futureVersion}\n`],
+      ['blank line', `${JSON.stringify(good)}\n\n`],
+      ['wrong shape', '{"tickId":"x"}\n'],
+      ['array', '[]\n'],
+    ];
+    for (const [name, content] of cases) {
+      const stateDir = await tempDirectory();
+      const journalDirectory = join(stateDir, JOURNAL_DIRECTORY);
+      await mkdir(journalDirectory, { mode: 0o700 });
+      await writeFile(join(journalDirectory, DAY_FILE), content, 'utf8');
+      const adapter = new FileOrchestratorTickJournalAdapter({ stateDir });
+      await expect(adapter.list({ limit: 10 }), name).rejects.toBeInstanceOf(OrchestratorTickJournalUnreadableError);
+      await expect(adapter.get(good.tickId), name).rejects.toBeInstanceOf(OrchestratorTickJournalUnreadableError);
+    }
+  });
+
+  it('treats a missing journal directory as an empty journal and an empty day file as no records', async () => {
+    const stateDir = await tempDirectory();
+    const adapter = new FileOrchestratorTickJournalAdapter({ stateDir });
+    expect(await adapter.list({ limit: 10 })).toEqual([]);
+    expect(await adapter.get(tickId())).toBeNull();
+    const journalDirectory = join(stateDir, JOURNAL_DIRECTORY);
+    await mkdir(journalDirectory, { mode: 0o700 });
+    await writeFile(join(journalDirectory, DAY_FILE), '', 'utf8');
+    expect(await adapter.list({ limit: 10 })).toEqual([]);
+  });
+
+  it('skips a torn tail only in the newest day file; an older day file with one is unreadable', async () => {
+    const stateDir = await tempDirectory();
+    const journalDirectory = join(stateDir, JOURNAL_DIRECTORY);
+    await mkdir(journalDirectory, { mode: 0o700 });
+    const older = tick({ tickId: tickId('A') });
+    const newer = tick({ tickId: tickId('B'), startedAt: '2026-12-19T10:00:00.000Z' });
+    await writeFile(join(journalDirectory, DAY_FILE), `${JSON.stringify(older)}\n{"torn":`, 'utf8');
+    await writeFile(join(journalDirectory, NEXT_DAY_FILE), `${JSON.stringify(newer)}\n`, 'utf8');
+    const adapter = new FileOrchestratorTickJournalAdapter({ stateDir });
+    await expect(adapter.list({ limit: 10 })).rejects.toBeInstanceOf(OrchestratorTickJournalUnreadableError);
+
+    await writeFile(join(journalDirectory, DAY_FILE), `${JSON.stringify(older)}\n`, 'utf8');
+    await appendFile(join(journalDirectory, NEXT_DAY_FILE), '{"torn":', 'utf8');
     const listed = await adapter.listWithDiagnostics({ limit: 10 });
-    expect(listed.records).toEqual([]);
+    expect(listed.records).toEqual([newer, older]);
     expect(listed.skippedMalformedLines).toBe(1);
+  });
+
+  it('serialises appends of two adapter instances: every line intact, none lost', async () => {
+    const stateDir = await tempDirectory();
+    const first = new FileOrchestratorTickJournalAdapter({ stateDir });
+    const second = new FileOrchestratorTickJournalAdapter({ stateDir });
+    const letters = 'ABCDEFGHIJKLMNOPQRST'.split('');
+    const results = await Promise.all(
+      letters.map((letter, index) =>
+        (index % 2 === 0 ? first : second).append(
+          tick({
+            tickId: tickId(letter),
+            startedAt: `2026-12-18T10:${String(index).padStart(2, '0')}:00.000Z`,
+            reasoning: `${letter}`.repeat(20_000),
+          }),
+        ),
+      ),
+    );
+    expect(results.every((result) => result.ok)).toBe(true);
+    const contents = await readFile(join(stateDir, JOURNAL_DIRECTORY, DAY_FILE), 'utf8');
+    const lines = contents.split('\n');
+    expect(lines.pop()).toBe('');
+    expect(lines).toHaveLength(letters.length);
+    expect(new Set(lines.map((line) => (JSON.parse(line) as { tickId: string }).tickId)).size).toBe(letters.length);
+    const listed = await second.listWithDiagnostics({ limit: 100 });
+    expect(listed.records).toHaveLength(letters.length);
+    expect(listed.skippedMalformedLines).toBe(0);
+  });
+
+  it('keeps the day byte budget under a race: exactly one of two writers fits the last slot', async () => {
+    const stateDir = await tempDirectory();
+    const sample = tick({ tickId: tickId('A') });
+    const lineBytes = Buffer.byteLength(JSON.stringify(sample), 'utf8') + 1;
+    const first = new FileOrchestratorTickJournalAdapter({ stateDir, dayFileMaxBytes: lineBytes * 2 });
+    const second = new FileOrchestratorTickJournalAdapter({ stateDir, dayFileMaxBytes: lineBytes * 2 });
+    expect(await first.append(sample)).toEqual({ ok: true });
+    const results = await Promise.all([
+      first.append(tick({ tickId: tickId('B') })),
+      second.append(tick({ tickId: tickId('C') })),
+    ]);
+    expect(results.filter((result) => result.ok)).toHaveLength(1);
+    expect(results.filter((result) => !result.ok)).toEqual([{ ok: false, reason: 'io' }]);
+    const size = (await stat(join(stateDir, JOURNAL_DIRECTORY, DAY_FILE))).size;
+    expect(size).toBeLessThanOrEqual(lineBytes * 2);
+    expect(await first.list({ limit: 10 })).toHaveLength(2);
+  });
+
+  describe('append recovers from a crash at each point', () => {
+    const DEAD_PID = 4_242;
+    const probes = {
+      hostTag: 'test.host',
+      readBootId: (): string => 'boot-current',
+      isPidAlive: (pid: number): boolean => pid !== DEAD_PID,
+      bootStartMs: Date.now() - 3_600_000,
+    };
+    const crashPoints: ReadonlyArray<readonly [string, (journalDirectory: string, dayFile: string) => Promise<void>]> = [
+      ['after the lock was taken, before any write', async (directory) => {
+        await writeFile(
+          join(directory, 'ticks.lock'),
+          JSON.stringify({ pid: DEAD_PID, nonce: 'n', time: Date.now() - 5_000, host: 'test.host', bootId: 'boot-current' }),
+          'utf8',
+        );
+      }],
+      ['after the file was created, before any write', async (_directory, dayFile) => {
+        await writeFile(dayFile, '', { encoding: 'utf8', mode: 0o600 });
+      }],
+      ['in the middle of the line write', async (_directory, dayFile) => {
+        await writeFile(dayFile, `${JSON.stringify(tick({ tickId: tickId('X') })).slice(0, 40)}`, { encoding: 'utf8', mode: 0o600 });
+      }],
+      ['after the full line was written, before its newline', async (_directory, dayFile) => {
+        await writeFile(dayFile, JSON.stringify(tick({ tickId: tickId('X') })), { encoding: 'utf8', mode: 0o600 });
+      }],
+      ['after the torn tail was cut, before the new line', async (_directory, dayFile) => {
+        await writeFile(dayFile, `${JSON.stringify(tick({ tickId: tickId('Y') }))}\n`, { encoding: 'utf8', mode: 0o600 });
+      }],
+    ];
+    for (const [name, crash] of crashPoints) {
+      it(`leaves a clean journal ${name}`, async () => {
+        const stateDir = await tempDirectory();
+        const journalDirectory = join(stateDir, JOURNAL_DIRECTORY);
+        await mkdir(journalDirectory, { mode: 0o700 });
+        await crash(journalDirectory, join(journalDirectory, DAY_FILE));
+        const adapter = new FileOrchestratorTickJournalAdapter({ stateDir, lockProbes: probes, lockTimeoutMs: 500 });
+        const record = tick({ tickId: tickId('Z'), startedAt: '2026-12-18T12:00:00.000Z' });
+        expect(await adapter.append(record)).toEqual({ ok: true });
+        const listed = await adapter.listWithDiagnostics({ limit: 10 });
+        expect(listed.skippedMalformedLines).toBe(0);
+        expect(listed.records.map((entry) => entry.tickId)).toContain(record.tickId);
+        const contents = await readFile(join(journalDirectory, DAY_FILE), 'utf8');
+        expect(contents.endsWith('\n')).toBe(true);
+        for (const line of contents.split('\n').filter((entry) => entry.length > 0)) {
+          expect(() => JSON.parse(line) as unknown).not.toThrow();
+        }
+      });
+    }
+
+    it('refuses a link at the lock path without following it', async () => {
+      const stateDir = await tempDirectory();
+      const outside = join(await tempDirectory(), 'outside.lock');
+      await writeFile(outside, 'outside', 'utf8');
+      const journalDirectory = join(stateDir, JOURNAL_DIRECTORY);
+      await mkdir(journalDirectory, { mode: 0o700 });
+      await symlink(outside, join(journalDirectory, 'ticks.lock'), 'file');
+      const adapter = new FileOrchestratorTickJournalAdapter({ stateDir });
+      expect(await adapter.append(tick())).toEqual({ ok: false, reason: 'io' });
+      expect(await readFile(outside, 'utf8')).toBe('outside');
+    });
   });
 
   it('refuses a symlinked journal directory or day file', async () => {

@@ -7,12 +7,20 @@
  *
  * A record is copied and validated before any filesystem work. The copy is
  * bounded, has a closed key set and is checked against the shared secret-shape
- * registry. Appends use one O_APPEND write of the complete line, so an
- * interrupted write can leave only a torn final line. A torn line is a line the
- * writer never terminated: its bytes are never read back as a record, whether
- * or not they happen to be complete JSON. Reads skip malformed lines and count
- * them; unreadable storage is reported as unreadable rather than as an empty
- * journal.
+ * registry. Appends run under the shared file-store lock in the journal
+ * directory: the size check, the repair of a torn tail and one O_APPEND write
+ * of the complete line happen in one locked round, then the file (and, for a
+ * new day file, the directory) is synced. A crash can leave only an
+ * unterminated final line; the next append truncates it away, so it never
+ * becomes a record.
+ *
+ * Reads are strict: an absent directory is an empty journal, but unreadable,
+ * foreign, oversized or unknown-version content makes `list` and `get` reject
+ * with `OrchestratorTickJournalUnreadableError`, never an empty result. The one
+ * exception is the unterminated final line of the newest day file (a crash in
+ * the middle of an append), which is skipped and counted. A limit above the
+ * journal's maximum, or a page above its byte budget, is refused with
+ * `OrchestratorTickJournalLimitError`, never cut silently.
  */
 
 import { constants as fsConstants, existsSync, promises as fs } from 'node:fs';
@@ -33,12 +41,14 @@ import type {
   OrchestratorTickRecord,
 } from '../../application/ports/out/OrchestratorTickJournalPort.out-port.js';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
+import { withFileLock } from './file-store.js';
 
 export const ORCHESTRATOR_TICK_DIRECTORY_NAME = 'orchestrator-ticks';
 export const ORCHESTRATOR_TICK_REASONING_MAX_BYTES = 65_536;
 export const ORCHESTRATOR_TICK_STRING_MAX_BYTES = 65_536;
 export const ORCHESTRATOR_TICK_COLLECTION_MAX = 50;
-export const ORCHESTRATOR_TICK_LIST_MAX = 500;
+/** Large enough for the snapshot source, which asks for 4096 records and treats a full page as unavailable. */
+export const ORCHESTRATOR_TICK_LIST_MAX = 4_096;
 export const ORCHESTRATOR_TICK_KEEP_DAYS = 7;
 export const ORCHESTRATOR_TICK_DAY_FILE_MAX_BYTES = 67_108_864;
 export const ORCHESTRATOR_TICK_MEMORY_MAX_BYTES = 16_777_216;
@@ -46,17 +56,14 @@ export const ORCHESTRATOR_TICK_MEMORY_MAX_BYTES = 16_777_216;
 const TICK_ID_PATTERN = /^tick-[0-9A-Z]{26}$/;
 const DAY_FILE_PATTERN = /^ticks-(\d{4}-\d{2}-\d{2})\.jsonl$/;
 const LINE_FEED = 0x0a;
-/**
- * Closes a torn tail so that its bytes can never be read back as a record.
- * The byte is not valid JSON, so a torn line stays malformed even after a
- * later append terminates it.
- */
-const TORN_TAIL_INVALIDATOR = '!';
+const LOCK_FILE_NAME = 'ticks.lock';
+const DEFAULT_LOCK_TIMEOUT_MS = 2_000;
+const TAIL_SCAN_BLOCK_BYTES = 65_536;
 const MILLISECONDS_PER_DAY = 86_400_000;
 const MIN_JOURNAL_YEAR = 1_000;
 const MAX_JOURNAL_YEAR = 9_999;
 export const ORCHESTRATOR_TICK_RECORD_MAX_BYTES = 33_554_432;
-const LIST_OUTPUT_MAX_BYTES = 67_108_864;
+export const ORCHESTRATOR_TICK_LIST_OUTPUT_MAX_BYTES = 67_108_864;
 const PROCESS_FILE_DESCRIPTOR_DIRECTORY = '/proc/self/fd';
 const DESCRIPTOR_PATHS_SUPPORTED =
   process.platform === 'linux' && existsSync(PROCESS_FILE_DESCRIPTOR_DIRECTORY);
@@ -114,6 +121,17 @@ export interface FileOrchestratorTickJournalAdapterOptions {
   readonly stateDir?: string;
   /** The trusted Proxy detector used at the record boundary. */
   readonly isProxy?: IsProxy;
+  /** How long an append waits for the journal lock. Defaults to 2000 ms. */
+  readonly lockTimeoutMs?: number;
+  /** Lock probes (pid, host, boot) for a host whose holders cannot be probed the usual way. */
+  readonly lockProbes?: Pick<
+    NonNullable<Parameters<typeof withFileLock>[2]>,
+    'isPidAlive' | 'hostTag' | 'readBootId' | 'bootStartMs'
+  >;
+  /** Byte budget of one day file; defaults to the module constant. */
+  readonly dayFileMaxBytes?: number;
+  /** Byte budget of one listed page; defaults to the module constant. */
+  readonly listOutputMaxBytes?: number;
 }
 
 /** Whether this host can safely address persistent journal children by directory inode. */
@@ -131,6 +149,16 @@ export class OrchestratorTickJournalUnreadableError extends Error {
   constructor() {
     super('The orchestrator tick journal is unreadable.');
     this.name = 'OrchestratorTickJournalUnreadableError';
+  }
+}
+
+/** Raised when a list limit or page size is outside what the journal returns without cutting. */
+export class OrchestratorTickJournalLimitError extends Error {
+  readonly reason: 'limit-invalid' | 'limit-too-large' | 'output-too-large';
+  constructor(reason: 'limit-invalid' | 'limit-too-large' | 'output-too-large') {
+    super(`The orchestrator tick journal refused the list: ${reason}.`);
+    this.name = 'OrchestratorTickJournalLimitError';
+    this.reason = reason;
   }
 }
 
@@ -465,11 +493,30 @@ function descriptorPath(handle: FileHandle, name?: string): string {
   return name === undefined ? base : join(base, name);
 }
 
-function boundedLimit(limit: number): number {
-  if (!Number.isFinite(limit)) {
-    return 0;
+/** A limit is a non-negative integer no larger than the journal's maximum; anything else is refused, never cut. */
+function checkedLimit(limit: unknown): number {
+  if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 0) {
+    throw new OrchestratorTickJournalLimitError('limit-invalid');
   }
-  return Math.min(ORCHESTRATOR_TICK_LIST_MAX, Math.max(0, Math.floor(limit)));
+  if (limit > ORCHESTRATOR_TICK_LIST_MAX) {
+    throw new OrchestratorTickJournalLimitError('limit-too-large');
+  }
+  return limit;
+}
+
+function deepFreeze<T>(value: T): T {
+  if (typeof value === 'object' && value !== null && !Object.isFrozen(value)) {
+    for (const child of Object.values(value as Record<string, unknown>)) {
+      deepFreeze(child);
+    }
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/** An independent, frozen copy of a stored record, so no caller shares or changes stored state. */
+function frozenCopy(record: OrchestratorTickRecord): OrchestratorTickRecord {
+  return deepFreeze(structuredClone(record));
 }
 
 function insertNewest(candidates: JournalEntry[], entry: JournalEntry): void {
@@ -504,6 +551,10 @@ function cutoffDay(nowTimestamp: number, keepDays: number): string | null {
 export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJournalPort {
   private readonly directory: string | null;
   private readonly isProxy: IsProxy;
+  private readonly lockTimeoutMs: number;
+  private readonly lockProbes: FileOrchestratorTickJournalAdapterOptions['lockProbes'];
+  private readonly dayFileMaxBytes: number;
+  private readonly listOutputMaxBytes: number;
   private readonly memory: JournalEntry[] = [];
   private memoryBytes = 0;
 
@@ -514,6 +565,16 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
         ? null
         : join(stateDir, ORCHESTRATOR_TICK_DIRECTORY_NAME);
     this.isProxy = options.isProxy ?? types.isProxy;
+    this.lockTimeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
+    this.lockProbes = options.lockProbes;
+    this.dayFileMaxBytes = Math.min(
+      options.dayFileMaxBytes ?? ORCHESTRATOR_TICK_DAY_FILE_MAX_BYTES,
+      ORCHESTRATOR_TICK_DAY_FILE_MAX_BYTES,
+    );
+    this.listOutputMaxBytes = Math.min(
+      options.listOutputMaxBytes ?? ORCHESTRATOR_TICK_LIST_OUTPUT_MAX_BYTES,
+      ORCHESTRATOR_TICK_LIST_OUTPUT_MAX_BYTES,
+    );
   }
 
   async append(
@@ -537,7 +598,10 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
         ) {
           return { ok: false, reason: 'io' };
         }
-        this.memory.push({ record: validated.record, serializedBytes });
+        this.memory.push({
+          record: frozenCopy(validated.record),
+          serializedBytes,
+        });
         this.memoryBytes += serializedBytes;
         return { ok: true };
       }
@@ -560,8 +624,8 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
     since?: string;
     limit: number;
   }): Promise<OrchestratorTickListDiagnostics> {
+    const limit = checkedLimit(query.limit);
     try {
-      const limit = boundedLimit(query.limit);
       const hasSince = query.since !== undefined;
       const since = hasSince ? parseTimestamp(query.since) : null;
       const include = (record: OrchestratorTickRecord): boolean =>
@@ -572,9 +636,6 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
         if (limit === 0 || !include(entry.record)) {
           return;
         }
-        if (entry.serializedBytes > LIST_OUTPUT_MAX_BYTES) {
-          return;
-        }
         insertNewest(candidates, entry);
         outputBytes += entry.serializedBytes;
         while (candidates.length > limit) {
@@ -583,20 +644,20 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
             outputBytes -= removed.serializedBytes;
           }
         }
-        while (outputBytes > LIST_OUTPUT_MAX_BYTES) {
-          const removed = candidates.pop();
-          if (removed === undefined) {
-            break;
-          }
-          outputBytes -= removed.serializedBytes;
+        if (outputBytes > this.listOutputMaxBytes) {
+          // The page cannot be cut without the caller seeing it: refuse it.
+          throw new OrchestratorTickJournalLimitError('output-too-large');
         }
       });
       return {
-        records: candidates.map((candidate) => candidate.record),
+        records: candidates.map((candidate) => frozenCopy(candidate.record)),
         skippedMalformedLines,
       };
     } catch (error: unknown) {
-      if (error instanceof OrchestratorTickJournalUnreadableError) {
+      if (
+        error instanceof OrchestratorTickJournalUnreadableError ||
+        error instanceof OrchestratorTickJournalLimitError
+      ) {
         throw error;
       }
       throw new OrchestratorTickJournalUnreadableError();
@@ -621,7 +682,7 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
           found.value = entry;
         }
       });
-      return found.value?.record ?? null;
+      return found.value === null ? null : frozenCopy(found.value.record);
     } catch (error: unknown) {
       if (error instanceof OrchestratorTickJournalUnreadableError) {
         throw error;
@@ -654,57 +715,104 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
   ): Promise<void> {
     const directoryHandle = await this.openPrivateDirectory();
     try {
-      const target = descriptorPath(directoryHandle, `ticks-${day}.jsonl`);
-      const flags =
-        fsConstants.O_RDWR |
-        fsConstants.O_CREAT |
-        fsConstants.O_APPEND |
-        fsConstants.O_NOFOLLOW |
-        fsConstants.O_NONBLOCK;
-      const handle = await fs.open(target, flags, 0o600);
-      try {
-        const stat = await handle.stat();
-        if (!stat.isFile()) {
-          throw new Error('The tick journal day file is not a regular file.');
-        }
-        await handle.chmod(0o600);
-        const prefix = await this.linePrefix(handle, stat.size);
-        const payload = Buffer.from(`${prefix}${serialized}\n`, 'utf8');
-        if (
-          stat.size + payload.byteLength >
-          ORCHESTRATOR_TICK_DAY_FILE_MAX_BYTES
-        ) {
-          throw new Error('The tick journal day file reached its byte budget.');
-        }
-        const written = await handle.write(payload);
-        if (written.bytesWritten !== payload.byteLength) {
-          throw new Error('The tick journal append was incomplete.');
-        }
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
+      const lockPath = descriptorPath(directoryHandle, LOCK_FILE_NAME);
+      // The lock helper would follow a link at the lock path: refuse one before it is opened.
+      await this.requireRegularOrAbsent(lockPath);
+      await withFileLock(
+        lockPath,
+        () => this.appendLocked(directoryHandle, serialized, day),
+        { timeoutMs: this.lockTimeoutMs, ...this.lockProbes },
+      );
     } finally {
       await directoryHandle.close();
     }
   }
 
+  /** One locked round: open, check, repair a torn tail, check the byte budget, write, sync. */
+  private async appendLocked(
+    directoryHandle: FileHandle,
+    serialized: string,
+    day: string,
+  ): Promise<void> {
+    const target = descriptorPath(directoryHandle, `ticks-${day}.jsonl`);
+    const flags =
+      fsConstants.O_RDWR |
+      fsConstants.O_CREAT |
+      fsConstants.O_APPEND |
+      fsConstants.O_NOFOLLOW |
+      fsConstants.O_NONBLOCK;
+    const handle = await fs.open(target, flags, 0o600);
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) {
+        throw new Error('The tick journal day file is not a regular file.');
+      }
+      await handle.chmod(0o600);
+      const size = await this.dropTornTail(handle, stat.size);
+      const payload = Buffer.from(`${serialized}\n`, 'utf8');
+      if (size + payload.byteLength > this.dayFileMaxBytes) {
+        throw new Error('The tick journal day file reached its byte budget.');
+      }
+      const written = await handle.write(payload);
+      if (written.bytesWritten !== payload.byteLength) {
+        throw new Error('The tick journal append was incomplete.');
+      }
+      await handle.sync();
+      if (size === 0) {
+        // A new directory entry is durable only once the directory itself is synced.
+        await directoryHandle.sync();
+      }
+    } finally {
+      await handle.close();
+    }
+  }
+
   /**
-   * Closes a prior torn tail without rewriting it; the new record remains one
-   * line. The closing byte is not valid JSON, so the torn bytes stay an
-   * unreadable line once a later append terminates them: a torn record never
-   * comes back as a record.
+   * Removes an unterminated final line (a crash in the middle of an earlier
+   * append) by truncating the file back to its last line feed, so the new
+   * record starts on a clean line and the torn bytes never read back as a
+   * record. Runs only under the journal lock. A tail longer than one record
+   * cannot be a torn append and is refused instead of being cut. Returns the
+   * file size after the repair.
    */
-  private async linePrefix(handle: FileHandle, size: number): Promise<string> {
+  private async dropTornTail(handle: FileHandle, size: number): Promise<number> {
     if (size === 0) {
-      return '';
+      return 0;
     }
-    const finalByte = Buffer.alloc(1);
-    const read = await handle.read(finalByte, 0, 1, size - 1);
-    if (read.bytesRead === 1 && finalByte[0] === LINE_FEED) {
-      return '';
+    const block = Buffer.alloc(TAIL_SCAN_BLOCK_BYTES);
+    let end = size;
+    while (end > 0) {
+      const start = Math.max(0, end - TAIL_SCAN_BLOCK_BYTES);
+      const read = await handle.read(block, 0, end - start, start);
+      const index = block.subarray(0, read.bytesRead).lastIndexOf(LINE_FEED);
+      if (index !== -1) {
+        const keep = start + index + 1;
+        if (keep < size) {
+          await handle.truncate(keep);
+        }
+        return keep;
+      }
+      end = start;
+      if (size - end > ORCHESTRATOR_TICK_RECORD_MAX_BYTES + 1) {
+        throw new Error('The tick journal day file ends in more than a torn record.');
+      }
     }
-    return `${TORN_TAIL_INVALIDATOR}\n`;
+    // No line feed at all: only a first, torn line.
+    await handle.truncate(0);
+    return 0;
+  }
+
+  private async requireRegularOrAbsent(path: string): Promise<void> {
+    try {
+      const stat = await fs.lstat(path);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        throw new Error('The tick journal lock path is not a regular file.');
+      }
+    } catch (error: unknown) {
+      if (errorCode(error) !== 'ENOENT') {
+        throw error;
+      }
+    }
   }
 
   private async openPrivateDirectory(): Promise<FileHandle> {
@@ -781,10 +889,11 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
     try {
       const names = await this.dayFileNames(directoryHandle);
       let skippedMalformedLines = 0;
-      for (const name of names) {
+      for (const [index, name] of names.entries()) {
         skippedMalformedLines += await this.scanDayFile(
           descriptorPath(directoryHandle, name),
           visitor,
+          index === 0,
         );
       }
       return skippedMalformedLines;
@@ -808,12 +917,13 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
   }
 
   /**
-   * Yields complete lines while discarding an overlong line without retaining
-   * it. A final line the writer never terminated is a torn append: it is
-   * yielded as `null`, so it is skipped and counted and never parsed as a
-   * record even when its bytes are complete JSON.
+   * Yields each line with whether the writer terminated it. A line over the
+   * record limit is yielded as `null` bytes and its remainder is skipped
+   * without being retained, so at most one record's bytes are ever held.
    */
-  private async *boundedLines(stream: Readable): AsyncGenerator<Buffer | null> {
+  private async *boundedLines(
+    stream: Readable,
+  ): AsyncGenerator<{ readonly line: Buffer | null; readonly terminated: boolean }> {
     const chunks: Buffer[] = [];
     let length = 0;
     let overflow = false;
@@ -838,7 +948,10 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
         if (newline === -1) {
           break;
         }
-        yield overflow ? null : Buffer.concat(chunks, length);
+        yield {
+          line: overflow ? null : Buffer.concat(chunks, length),
+          terminated: true,
+        };
         chunks.length = 0;
         length = 0;
         overflow = false;
@@ -846,13 +959,19 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
       }
     }
     if (overflow || length > 0) {
-      yield null;
+      yield { line: overflow ? null : Buffer.concat(chunks, length), terminated: false };
     }
   }
 
+  /**
+   * Reads one day file strictly: every terminated line must be a valid
+   * record, or the read fails. Only the unterminated final line of the newest
+   * day file (a crash in the middle of an append) is skipped and counted.
+   */
   private async scanDayFile(
     path: string,
     visitor: JournalVisitor,
+    isNewest: boolean,
   ): Promise<number> {
     const flags =
       fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
@@ -868,49 +987,33 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
     let skippedMalformedLines = 0;
     try {
       const stat = await handle.stat();
-      if (!stat.isFile()) {
+      if (!stat.isFile() || stat.size > ORCHESTRATOR_TICK_DAY_FILE_MAX_BYTES) {
         throw new OrchestratorTickJournalUnreadableError();
       }
       const stream = handle.createReadStream({ autoClose: false });
       try {
-        for await (const line of this.boundedLines(stream)) {
-          if (line === null) {
+        for await (const { line, terminated } of this.boundedLines(stream)) {
+          if (!terminated) {
+            if (!isNewest || line === null) {
+              throw new OrchestratorTickJournalUnreadableError();
+            }
             skippedMalformedLines += 1;
             continue;
           }
-          const text = line.toString('utf8');
-          if (text.length === 0) {
-            skippedMalformedLines += 1;
-            continue;
-          }
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(text) as unknown;
-          } catch {
-            skippedMalformedLines += 1;
-            continue;
-          }
-          let validated: ValidatedRecord;
-          try {
-            validated = validateRecord(parsed, this.isProxy);
-          } catch {
-            skippedMalformedLines += 1;
-            continue;
-          }
-          if (!validated.ok) {
-            skippedMalformedLines += 1;
-            continue;
-          }
+          const record = this.parseLine(line);
           await visitor({
-            record: validated.record,
-            serializedBytes: Buffer.byteLength(validated.serialized, 'utf8'),
+            record: record.record,
+            serializedBytes: Buffer.byteLength(record.serialized, 'utf8'),
           });
         }
       } finally {
         stream.destroy();
       }
     } catch (error: unknown) {
-      if (error instanceof OrchestratorTickJournalUnreadableError) {
+      if (
+        error instanceof OrchestratorTickJournalUnreadableError ||
+        error instanceof OrchestratorTickJournalLimitError
+      ) {
         throw error;
       }
       throw new OrchestratorTickJournalUnreadableError();
@@ -918,6 +1021,23 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
       await handle.close();
     }
     return skippedMalformedLines;
+  }
+
+  /** A terminated line is a valid record or the journal is unreadable. */
+  private parseLine(line: Buffer | null): { record: OrchestratorTickRecord; serialized: string } {
+    if (line === null || line.length === 0) {
+      throw new OrchestratorTickJournalUnreadableError();
+    }
+    let validated: ValidatedRecord;
+    try {
+      validated = validateRecord(JSON.parse(line.toString('utf8')) as unknown, this.isProxy);
+    } catch {
+      throw new OrchestratorTickJournalUnreadableError();
+    }
+    if (!validated.ok) {
+      throw new OrchestratorTickJournalUnreadableError();
+    }
+    return { record: validated.record, serialized: validated.serialized };
   }
 
   private pruneMemory(cutoff: string): number {
