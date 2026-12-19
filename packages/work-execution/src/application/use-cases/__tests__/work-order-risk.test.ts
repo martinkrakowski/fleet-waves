@@ -106,6 +106,7 @@ describe('work order risk (AM2)', () => {
       expect(result).toEqual({
         outcome: 'refused',
         reason: 'invalid-request',
+        field: 'risk',
       });
       expect(repo.orders.size).toBe(0);
     },
