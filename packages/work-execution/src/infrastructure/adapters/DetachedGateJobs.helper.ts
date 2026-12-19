@@ -60,6 +60,8 @@ import {
   type GatePollVerbOutcome,
 } from './GateJobVerb.helper.js';
 import {
+  CLEAN_VARIABLES,
+  JOB_READ_FUNCTIONS,
   snapshotSequenceStart,
   parseSequenceStartLine,
   sequenceStartArgs,
@@ -77,66 +79,30 @@ import type {
 const DEFAULT_PTRACE_FILE = '/proc/sys/kernel/yama/ptrace_scope';
 
 /**
- * Every variable name the single job script and its wrapper assign. Both scripts start from a clean set of
- * variables: each of these names is unset first and the shell's export-all option is switched off. A test collects
- * the assigned names from the script text and compares them with this list.
- */
-export const SINGLE_JOB_CLEANED_NAMES: readonly string[] = [
-  '_run',
-  'base',
-  'code',
-  'd',
-  'deadline',
-  'dir',
-  'dl',
-  'ended',
-  'id',
-  'key',
-  'mac',
-  'mdead',
-  'mode',
-  'mrun',
-  'mstart',
-  'n',
-  'now',
-  'pf',
-  'pfile',
-  'pid',
-  'ps',
-  'py',
-  'py3',
-  'rc',
-  'root',
-  'runid',
-  'secs',
-  'start',
-  't',
-  'tmo',
-  'wrapper',
-];
-
-const CLEAN_SINGLE_JOB = `unset ${SINGLE_JOB_CLEANED_NAMES.join(' ')}\nset +a\n`;
-
-/**
  * The remote POSIX script. Arguments: state root (empty: default), job ref,
  * mode (`start` | `read`), timeout seconds, ptrace-scope file, run id (empty: none), then the job's
  * own argv. The key arrives on stdin in `start` mode. Prints one status line.
  */
-export const POLL_SCRIPT = CLEAN_SINGLE_JOB + String.raw`root=$1; id=$2; mode=$3; secs=$4; pfile=$5; runid=$6; shift 6
+/** The remote poll script; exported so a test can check its text. */
+export const POLL_SCRIPT = CLEAN_VARIABLES + String.raw`root=$1; id=$2; mode=$3; secs=$4; pfile=$5; runid=$6; shift 6
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
 fi
 dir=$root/$id
 now=$(date +%s)
+# The supervisor of a gate sequence (role c900) is never read as an ordinary job, whatever its directory holds.
+case $id in *-c900) echo "ERROR"; exit 0;; esac
+${JOB_READ_FUNCTIONS}# A directory that holds anything called plan belongs to a sequence and is never read as an ordinary job.
+if any "$dir/plan"; then echo "ERROR"; exit 0; fi
 alive() {
   [ -n "$pid" ] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
-  if [ -r "/proc/$pid/cmdline" ]; then tr "\000" "\n" < "/proc/$pid/cmdline" | grep -qxF -- "$dir"; return $?; fi
+  if [ -r "/proc/$pid/cmdline" ]; then holds "$pid" "$dir" fleet-gate-job; return $?; fi
   return 0
 }
 py='import sys,hmac,hashlib;k,m=sys.stdin.read().split("\n",1);print(hmac.new(k.encode(),m.encode(),hashlib.sha256).hexdigest())'
-wrapper='${CLEAN_SINGLE_JOB}d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
+wrapper='${CLEAN_VARIABLES}d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
 read key
 exec </dev/null
 fin() { echo "$1 $(date +%s) $2" >"$d/exit.tmp" && mv "$d/exit.tmp" "$d/exit"; }
@@ -157,6 +123,7 @@ if [ "$mode" = start ]; then
   [ -n "$key" ] || { echo "ERROR"; exit 0; }
   (umask 077; mkdir -p -- "$root") || { echo "ERROR"; exit 0; }
   if mkdir -m 700 -- "$dir" 2>/dev/null; then
+    now=$(date +%s)
     deadline=$((now + secs))
     if ! { printf "%s %s %s\n" "$now" "$deadline" "$runid" > "$dir/meta.tmp" && mv "$dir/meta.tmp" "$dir/meta"; }; then rm -rf -- "$dir"; echo "ERROR"; exit 0; fi
     printf "%s\n" "$key" | setsid sh -c "$wrapper" fleet-gate-job "$dir" "$secs" "$deadline" "$id" "$pfile" "$py" "$py3" "$tmo" "$@" >/dev/null 2>&1 &
@@ -164,24 +131,59 @@ if [ "$mode" = start ]; then
     exit 0
   fi
   mrun=
+  # An existing directory is opened through the one open function: a link or an odd name is refused.
+  job_ok "$id" || { echo "EXISTS"; exit 0; }
   if [ -n "$runid" ]; then
-    n=0; while [ ! -f "$dir/meta" ] && [ "$n" -lt 10 ]; do sleep 0.2; n=$((n + 1)); done
-    if [ -f "$dir/meta" ]; then read mstart mdead mrun < "$dir/meta"; fi
+    n=0; while ! marker "$dir/meta" >/dev/null && [ "$n" -lt 10 ]; do sleep 0.2; n=$((n + 1)); done
+    mm=$(marker "$dir/meta") && { set -f; set -- $mm; mrun=$3; set +f; }
   fi
   [ -n "$runid" ] && [ "$mrun" = "$runid" ] || { echo "EXISTS"; exit 0; }
 fi
-[ -d "$dir" ] || { echo "LOST"; exit 0; }
-read start deadline _run < "$dir/meta" || { echo "ERROR"; exit 0; }
-pid=$(cat "$dir/pid" 2>/dev/null)
-if [ -f "$dir/timed-out" ]; then echo "TIMEOUT $start $deadline"; exit 0; fi
-if [ -f "$dir/exit" ]; then read code ended mac < "$dir/exit"; echo "FINISHED $start $deadline $code $ended $mac"; exit 0; fi
+if [ -L "$dir" ]; then echo "ERROR"; exit 0; fi
+if ! job_ok "$id"; then
+  # A command of a gate sequence has no directory until its supervisor reaches it (read only; the supervisor
+  # directory is the reserved role c900 of the same key hash).
+  hash=$(printf %s "$id" | cut -c1-24)
+  idx=$(printf %s "$id" | sed -n 's/^[0-9a-f]\{24\}-c\(0\|[1-9][0-9]\{0,2\}\)$/\1/p')
+  sup=$root/$hash-c900
+  if [ -L "$sup" ]; then echo "ERROR"; exit 0; fi
+  if [ -n "$idx" ] && job_ok "$hash-c900"; then
+    seq_state "$sup"
+    [ "$SS" != bad ] || { echo "ERROR"; exit 0; }
+    sstart=$SS_START; sdead=$SS_DEAD; sn=$SS_N
+    [ "$idx" -lt "$sn" ] || { echo "ERROR"; exit 0; }
+    case $SS in live|grace) ans="QUEUED $sstart $sdead";; *) ans="NOTRUN $sstart $sdead";; esac
+    # The command may have started while the supervisor was read: read its own directory then.
+    ! any "$dir" && { echo "$ans"; exit 0; }
+    if [ -L "$dir" ]; then echo "ERROR"; exit 0; fi
+  else
+    echo "LOST"; exit 0
+  fi
+fi
+for mf in pid exit timed-out; do
+  if odd "$dir/$mf"; then echo "ERROR"; exit 0; fi
+done
+mm=$(marker "$dir/meta") || { echo "ERROR"; exit 0; }
+set -f; set -- $mm; start=$1; deadline=$2; set +f
+pid=; if has "$dir/pid"; then pid=$(marker "$dir/pid") || { echo "ERROR"; exit 0; }; fi
+if has "$dir/timed-out"; then echo "TIMEOUT $start $deadline"; exit 0; fi
+if has "$dir/exit"; then
+  xx=$(marker "$dir/exit") || { echo "ERROR"; exit 0; }
+  set -f; set -- $xx; code=$1; ended=$2; mac=$3; set +f
+  echo "FINISHED $start $deadline $code $ended $mac"; exit 0
+fi
+now=$(date +%s)
 if [ "$now" -ge "$deadline" ]; then
   if alive; then kill -s KILL -- "-$pid" 2>/dev/null; fi
   : > "$dir/timed-out"
   echo "TIMEOUT $start $deadline"; exit 0
 fi
 if [ -n "$pid" ] && ! alive; then
-  if [ -f "$dir/exit" ]; then read code ended mac < "$dir/exit"; echo "FINISHED $start $deadline $code $ended $mac"; exit 0; fi
+  if has "$dir/exit"; then
+    xx=$(marker "$dir/exit") || { echo "ERROR"; exit 0; }
+    set -f; set -- $xx; code=$1; ended=$2; mac=$3; set +f
+    echo "FINISHED $start $deadline $code $ended $mac"; exit 0
+  fi
   echo "DIED $start $deadline"; exit 0
 fi
 echo "RUNNING $start $deadline"`;
@@ -192,7 +194,8 @@ echo "RUNNING $start $deadline"`;
  * carries no run id), and nothing when the root does not exist. It writes, signals and reads nothing but
  * each job's `meta`, `timed-out`, `exit` and `pid` entries; the key is never read.
  */
-const LIST_SCRIPT = String.raw`root=$1
+/** The remote listing script; exported so a test can enumerate every script. */
+export const LIST_SCRIPT = CLEAN_VARIABLES + String.raw`root=$1
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
@@ -232,43 +235,74 @@ done`;
  * An unreadable `/proc/<pid>/cmdline` is never a positive liveness match: the job then reports `DIED`, so
  * the caller falls through to the per-job `poll` instead of trusting an unverified `RUNNING`.
  */
-const STATUS_SCRIPT = String.raw`root=$1; shift
+/** The remote batched status script; exported so a test can check its text. */
+export const STATUS_SCRIPT =
+  CLEAN_VARIABLES +
+  String.raw`root=$1; shift
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
 fi
 [ -d "$root" ] || exit 0
-now=$(date +%s)
+${JOB_READ_FUNCTIONS}
 alive() {
   [ -n "$pid" ] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
-  if [ -r "/proc/$pid/cmdline" ]; then tr "\000" "\n" < "/proc/$pid/cmdline" | grep -qxF -- "$dir"; return $?; fi
+  if [ -r "/proc/$pid/cmdline" ]; then holds "$pid" "$dir" fleet-gate-job; return $?; fi
   return 1
 }
 n=0
 for prefix in "$@"; do
+# The oversized files of the directories of this prefix are listed once; if that listing fails, every file is measured.
+OVS=; OVL=
+if OVL=$(find "$root"/$prefix-* -maxdepth 1 -type f -size +4096c 2>/dev/null); then OVS=1; else OVL=; fi
 for dir in "$root"/$prefix-*/; do
-  [ -d "$dir" ] || continue
   if [ "$n" -ge 1024 ]; then echo "J 0 0 0 0"; exit 0; fi
-  id=$(basename -- "$dir")
+  id=@{dir%/}; id=@{id##*/}
+  rjob_ok "$id" || continue
   dir=$root/$id
-  if ! { read start deadline _meta < "$dir/meta" 2>/dev/null; }; then
-    echo "J $id DIED 0 0"; n=$((n + 1)); continue
-  fi
+  case $id in
+    *-c900)
+      # The supervisor of a gate sequence is never read as an ordinary job: no row of its own, only the rows of the
+      # commands that have no directory yet, and only when seq_state can read it whole (read only).
+      seq_state "$dir"
+      [ "$SS" != bad ] || continue
+      sstart=$SS_START; sdead=$SS_DEAD; sn=$SS_N
+      case $SS in live|grace) sword=QUEUED;; *) sword=NOTRUN;; esac
+      sh=$(printf %s "$id" | cut -c1-24)
+      si=0
+      while [ "$si" -lt "$sn" ]; do
+        if ! any "$root/$sh-c$si"; then
+          if [ "$n" -ge 1024 ]; then echo "J 0 0 0 0"; exit 0; fi
+          echo "J $sh-c$si $sword $sstart $sdead"; n=$((n + 1))
+        fi
+        si=$((si + 1))
+      done
+      continue;;
+  esac
+  if odd "$dir/pid" || odd "$dir/exit" || odd "$dir/timed-out"; then echo "J $id DIED 0 0"; n=$((n + 1)); continue; fi
+  readm "$dir/meta" || { echo "J $id DIED 0 0"; n=$((n + 1)); continue; }
+  set -f; set -- $MV; start=$1; deadline=$2; set +f
   case "$start$deadline" in ''|*[!0-9]*) echo "J $id DIED 0 0"; n=$((n + 1)); continue;; esac
-  if [ -f "$dir/exit" ] && read code ended mac < "$dir/exit" 2>/dev/null; then
+  if has "$dir/exit"; then
+    readm "$dir/exit" || { echo "J $id DIED 0 0"; n=$((n + 1)); continue; }
+    set -f; set -- $MV; code=$1; ended=$2; mac=$3; set +f
     echo "J $id FINISHED $start $deadline $code $ended $mac"
-  elif [ -f "$dir/timed-out" ] || [ "$now" -ge "$deadline" ]; then
+  elif has "$dir/timed-out"; then
     echo "J $id TIMEDOUT $start $deadline"
   else
-    pid=$(cat "$dir/pid" 2>/dev/null)
-    if alive; then echo "J $id RUNNING $start $deadline"; else echo "J $id DIED $start $deadline"; fi
+    now=$(date +%s)
+    if [ "$now" -ge "$deadline" ]; then echo "J $id TIMEDOUT $start $deadline"
+    else
+      pid=; if has "$dir/pid"; then readm "$dir/pid" || { echo "J $id DIED 0 0"; n=$((n + 1)); continue; }; pid=$MV; fi
+      if alive; then echo "J $id RUNNING $start $deadline"; else echo "J $id DIED $start $deadline"; fi
+    fi
   fi
   n=$((n + 1))
 done
 done
 echo "END $n"
-`;
+`.replaceAll('@{', '${');
 
 /**
  * The remote sweep script. Arguments: state root (empty: default), retention seconds, removal bound, dry run
@@ -288,7 +322,8 @@ echo "END $n"
  *
  * The script text is a template literal: it must never contain a dollar-brace sequence.
  */
-const SWEEP_SCRIPT = String.raw`root=$1; keep=$2; max=$3; dry=$4; enforce=$5; shift 5
+/** The remote sweep script; exported so a test can enumerate every script. */
+export const SWEEP_SCRIPT = CLEAN_VARIABLES + String.raw`root=$1; keep=$2; max=$3; dry=$4; enforce=$5; shift 5
 rf=
 if [ "$enforce" -eq 1 ]; then
   rf=$(mktemp) || exit 1
@@ -428,7 +463,7 @@ const LIST_MAX_JOBS = 512;
 const LIST_MAX_BYTES = 256 * 1024;
 
 /** A batched status line: the job ref is the directory name `<24 hex hash>-<role>` of a gate job only. */
-const BATCH_J_POLLABLE = /^J ([0-9a-f]{24}-(?:c[0-9]{1,6}|install)) (RUNNING|TIMEDOUT|DIED) (\d{1,12}) (\d{1,12})$/;
+const BATCH_J_POLLABLE = /^J ([0-9a-f]{24}-(?:c[0-9]{1,6}|install)) (RUNNING|TIMEDOUT|DIED|QUEUED|NOTRUN) (\d{1,12}) (\d{1,12})$/;
 const BATCH_J_FINISHED = /^J ([0-9a-f]{24}-(?:c[0-9]{1,6}|install)) FINISHED (\d{1,12}) (\d{1,12}) (\d{1,3}) (\d{1,12}) ([0-9a-f]{64})$/;
 /** The same shape the batched status lines carry: `<24 hex hash>-<role>` of a gate job. */
 const JOB_REF_PATTERN = /^[0-9a-f]{24}-(?:c[0-9]{1,6}|install)$/;
@@ -442,7 +477,7 @@ const BATCH_MAX_ENTRIES = 1024;
 const BATCH_MAX_HASHES = 128;
 const BATCH_MAX_BYTES = 256 * 1024;
 
-export type BatchJobState = 'RUNNING' | 'TIMEDOUT' | 'DIED' | 'FINISHED';
+export type BatchJobState = 'RUNNING' | 'TIMEDOUT' | 'DIED' | 'FINISHED' | 'QUEUED' | 'NOTRUN';
 
 /** One job's read-only status from the batched script. The MAC is never verified here. */
 export interface BatchJobStatus {
@@ -492,16 +527,25 @@ export interface DetachedPollRequest {
   readonly maxOutputBytes: number;
   /** What the `gate.start` verb needs beyond the request: the worktree and the registered command name. */
   readonly verbStart?: { readonly worktree: string; readonly command: string };
+  /**
+   * The job is a command of a gate sequence: read it over the script path only, never over the host verbs, which do
+   * not know the queued and not-run answers and would answer a lost job.
+   */
+  readonly sequence?: boolean;
 }
 
 export type DetachedPollResult =
   | { readonly state: 'running'; readonly startedAtMs: number; readonly deadlineMs: number }
   | { readonly state: 'done'; readonly run: CommandRunResult; readonly elapsedMs: number }
+  /** A command of a gate sequence that its supervisor has not reached yet; the supervisor lives. Never a result. */
+  | { readonly state: 'queued'; readonly startedAtMs: number; readonly deadlineMs: number }
+  /** A command of a gate sequence that will never run: its supervisor ended, died or was stopped. Never a result. */
+  | { readonly state: 'notrun'; readonly startedAtMs: number; readonly deadlineMs: number }
   /** The poll itself failed (transport); nothing is known about the job. */
   | { readonly state: 'unreachable'; readonly run: CommandRunResult };
 
 interface ParsedStatus {
-  readonly kind: 'RUNNING' | 'FINISHED' | 'TIMEOUT' | 'DIED' | 'LOST' | 'ERROR' | 'EXISTS' | 'NOTOOLS';
+  readonly kind: 'RUNNING' | 'FINISHED' | 'TIMEOUT' | 'DIED' | 'LOST' | 'ERROR' | 'EXISTS' | 'NOTOOLS' | 'QUEUED' | 'NOTRUN';
   readonly startedAtMs: number;
   readonly deadlineMs: number;
   readonly exitCode: number | null;
@@ -519,7 +563,7 @@ function parseStatus(stdout: string): ParsedStatus | null {
   if (kind === 'LOST' || kind === 'ERROR' || kind === 'EXISTS' || kind === 'NOTOOLS') {
     return { kind, ...none };
   }
-  if (kind !== 'RUNNING' && kind !== 'FINISHED' && kind !== 'TIMEOUT' && kind !== 'DIED') {
+  if (kind !== 'RUNNING' && kind !== 'FINISHED' && kind !== 'TIMEOUT' && kind !== 'DIED' && kind !== 'QUEUED' && kind !== 'NOTRUN') {
     return null;
   }
   const start = Number(parts[1]);
@@ -978,7 +1022,8 @@ export class DetachedGateJobs {
         }
       }
     }
-    const verbs = request.mode === 'read' && this.options.root === undefined ? hostVerbsOf(this.executor) : undefined;
+    const verbs =
+      request.mode === 'read' && request.sequence !== true && this.options.root === undefined ? hostVerbsOf(this.executor) : undefined;
     if (verbs === undefined) return this.pollOverSsh(request);
     try {
       if (verbs.mode === 'on') return await this.answerPollFromVerb(request, await pollGateJobOverVerb(verbs, request.jobRef));
@@ -1074,9 +1119,9 @@ export class DetachedGateJobs {
     const { state, start, deadline, code, ended, mac } = outcome.result;
     // An overdue job is handed to ssh, which kills it and writes `timed-out`; the agent only reads.
     if (state === 'TIMEOUT') return this.pollOverSsh(request);
-    if (state === 'LOST') {
-      return { state: 'done', run: failedRun('gate job record is gone from the host', 'spawn-error'), elapsedMs: 0 };
-    }
+    // The agent does not know a command of a gate sequence that has no directory yet and answers it lost; the script
+    // does, so a lost answer is confirmed over ssh before it is believed (a caller cannot forget a flag).
+    if (state === 'LOST') return this.pollOverSsh(request);
     if (state === 'ERROR' || state === 'EXISTS' || state === 'NOTOOLS' || start === null || deadline === null) {
       return { state: 'unreachable', run: failedRun('gate job poll did not complete', 'spawn-error') };
     }
@@ -1133,6 +1178,12 @@ export class DetachedGateJobs {
     }
     if (parsed.kind === 'RUNNING') {
       return { state: 'running', startedAtMs: parsed.startedAtMs, deadlineMs: parsed.deadlineMs };
+    }
+    if (parsed.kind === 'QUEUED') {
+      return { state: 'queued', startedAtMs: parsed.startedAtMs, deadlineMs: parsed.deadlineMs };
+    }
+    if (parsed.kind === 'NOTRUN') {
+      return { state: 'notrun', startedAtMs: parsed.startedAtMs, deadlineMs: parsed.deadlineMs };
     }
     if (parsed.kind === 'LOST') {
       return { state: 'done', run: failedRun('gate job record is gone from the host', 'spawn-error'), elapsedMs: 0 };

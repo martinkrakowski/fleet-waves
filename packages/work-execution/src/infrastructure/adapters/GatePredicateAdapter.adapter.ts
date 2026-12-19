@@ -2084,10 +2084,14 @@ export class GatePredicateAdapter implements GatePredicatePort {
       if (
         batch.ok &&
         status !== undefined &&
-        status.state === 'RUNNING' &&
-        this.nowMs() <= status.deadlineSec * 1000
+        ((status.state === 'RUNNING' && this.nowMs() <= status.deadlineSec * 1000) ||
+          (status.state === 'QUEUED' && this.nowMs() <= Date.parse(known.deadlineIso)))
       ) {
         detached.running.push(known);
+        continue;
+      }
+      // A command of a gate sequence that will never run: nothing to poll, nothing to wait for.
+      if (batch.ok && status?.state === 'NOTRUN') {
         continue;
       }
       // The first hold of a pass (before any command is evaluated) has nothing to learn from a job the
@@ -2097,8 +2101,12 @@ export class GatePredicateAdapter implements GatePredicatePort {
         continue;
       }
       const polled = await this.pollKnownOnce(detached, known);
+      if (polled.state === 'notrun') {
+        continue;
+      }
       const waiting =
         polled.state === 'running' ||
+        (polled.state === 'queued' && this.nowMs() <= Date.parse(known.deadlineIso)) ||
         (polled.state === 'unreachable' && this.nowMs() <= Date.parse(known.deadlineIso) + UNREACHABLE_GRACE_MS);
       if (waiting) {
         detached.running.push(known);
@@ -2286,6 +2294,18 @@ export class GatePredicateAdapter implements GatePredicatePort {
         detached.running.push(known);
         return JOB_PENDING;
       }
+      // A queued command of a gate sequence waits without a per-job poll and without holding a start slot.
+      if (batch.ok && status?.state === 'QUEUED' && this.nowMs() <= Date.parse(known.deadlineIso)) {
+        detached.running.push(known);
+        return JOB_PENDING;
+      }
+      // A command that will never run is read as a failed run (unknown), never polled and never a pass.
+      if (batch.ok && status?.state === 'NOTRUN') {
+        return {
+          run: { exitCode: null, signal: null, stdout: '', stderr: '', error: 'gate sequence command did not run', errorCode: 'spawn-error' },
+          elapsedMs: 0,
+        };
+      }
     }
     const key = known?.key ?? randomBytes(32).toString('hex');
     // The record (with its key) is journalled BEFORE the job starts: if that fails the job is never started,
@@ -2343,6 +2363,25 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return JOB_PENDING;
     }
     detached.active -= 1;
+    // A known command of a gate sequence that its supervisor has not reached yet waits without a start slot; one that
+    // will never run is a failed run (unknown), never a pass.
+    if (polled.state === 'queued' && known !== undefined) {
+      if (this.nowMs() <= Date.parse(known.deadlineIso)) {
+        detached.running.push(known);
+        return JOB_PENDING;
+      }
+      // Still queued past its journalled deadline: a typed timeout, never a gate that stays pending for ever.
+      return {
+        run: { exitCode: null, signal: null, stdout: '', stderr: '', error: 'gate job exceeded its deadline', errorCode: 'timeout' },
+        elapsedMs: 0,
+      };
+    }
+    if (polled.state === 'notrun') {
+      return {
+        run: { exitCode: null, signal: null, stdout: '', stderr: '', error: 'gate sequence command did not run', errorCode: 'spawn-error' },
+        elapsedMs: 0,
+      };
+    }
     if (polled.state === 'done') {
       return { run: polled.run, elapsedMs: polled.elapsedMs };
     }
