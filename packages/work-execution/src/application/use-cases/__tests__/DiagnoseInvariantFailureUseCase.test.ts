@@ -8,11 +8,14 @@ import { types } from 'node:util';
 
 import { describe, expect, it } from 'vitest';
 
+import { computeMaterialSignature } from '../../../domain/advisory-condition.js';
 import { computeEvidenceDigest } from '../../../domain/invariant-doctor.js';
-import type { DoctorAttentionBody } from '../../ports/out/AttentionRecordPort.out-port.js';
+import type { AdvisoryStorePort } from '../../ports/out/AdvisoryStorePort.out-port.js';
+import type { DoctorAttentionBody, DoctorClearAttentionBody } from '../../ports/out/AttentionRecordPort.out-port.js';
 import type { DoctorDiagnosisPortResult } from '../../ports/out/DoctorDiagnosisPort.out-port.js';
 import type { DoctorFindingRecord, ListFindingsResult } from '../../ports/out/FindingsLogPort.out-port.js';
 import { INVARIANT_IDS } from '../../../domain/invariant-checks.js';
+import { AdvisoryStoreAdapter } from '../../../infrastructure/adapters/AdvisoryStoreAdapter.adapter.js';
 import { DiagnoseInvariantFailureUseCase } from '../DiagnoseInvariantFailureUseCase.use-case.js';
 
 const NOW = '2026-12-02T12:00:00.000Z';
@@ -648,3 +651,717 @@ function harnessWithSince(onSince: (sinceIso: string) => void) {
     });
   })();
 }
+
+interface AdvisoryHarness {
+  readonly useCase: DiagnoseInvariantFailureUseCase;
+  readonly calls: string[];
+  readonly bundles: unknown[];
+  readonly attention: DoctorAttentionBody[];
+  readonly cleared: DoctorClearAttentionBody[];
+  readonly appended: DoctorFindingRecord[];
+  readonly notified: unknown[];
+  readonly store: AdvisoryStorePort;
+}
+
+interface AdvisoryOptions {
+  readonly answer?: DoctorDiagnosisPortResult | (() => Promise<DoctorDiagnosisPortResult>);
+  readonly list?: ListFindingsResult | (() => Promise<ListFindingsResult>);
+  readonly attentionOutcome?: 'raised' | 'refused';
+  readonly clearOutcome?: 'cleared' | 'refused' | 'missing' | 'throws' | (() => 'cleared' | 'refused');
+  readonly appendOutcome?: 'appended' | 'refused';
+  readonly notifier?: 'ok' | 'refused' | 'throws' | 'none';
+  readonly clock?: () => string;
+  readonly store?: AdvisoryStorePort;
+  /** Runs inside the attention clearance, before it answers: where a crash would fall. */
+  readonly onClear?: () => void | Promise<void>;
+  /** Runs inside every attention raise, before it answers. */
+  readonly onAttention?: () => void | Promise<void>;
+}
+
+function advisoryHarness(options: AdvisoryOptions = {}): AdvisoryHarness {
+  const calls: string[] = [];
+  const bundles: unknown[] = [];
+  const attention: DoctorAttentionBody[] = [];
+  const cleared: DoctorClearAttentionBody[] = [];
+  const appended: DoctorFindingRecord[] = [];
+  const notified: unknown[] = [];
+  const answer = options.answer ?? { outcome: 'answered', answer: GOOD_ANSWER };
+  const list = options.list ?? { outcome: 'listed', findings: [] };
+  const store = options.store ?? new AdvisoryStoreAdapter();
+  const useCase = new DiagnoseInvariantFailureUseCase({
+    now: options.clock ?? (() => NOW),
+    isProxy: types.isProxy,
+    diagnosis: {
+      async diagnose(bundle) {
+        calls.push('diagnose');
+        bundles.push(bundle);
+        return typeof answer === 'function' ? answer() : answer;
+      },
+    },
+    attention: {
+      async recordAttention(body) {
+        calls.push('attention');
+        attention.push(body);
+        await options.onAttention?.();
+        return options.attentionOutcome === 'refused' ? { outcome: 'refused', reasonCode: 'x' } : { outcome: 'raised' };
+      },
+      ...(options.clearOutcome === 'missing'
+        ? {}
+        : {
+            async clearAttention(body: DoctorClearAttentionBody) {
+              calls.push('clear');
+              cleared.push(body);
+              await options.onClear?.();
+              if (options.clearOutcome === 'throws') throw new Error('boom');
+              const outcome = typeof options.clearOutcome === 'function' ? options.clearOutcome() : options.clearOutcome;
+              return outcome === 'refused'
+                ? { outcome: 'refused' as const, reasonCode: 'x' }
+                : { outcome: 'cleared' as const };
+            },
+          }),
+    },
+    findingsLog: {
+      async listRecentFindings() {
+        calls.push('list');
+        return typeof list === 'function' ? list() : list;
+      },
+      async appendFinding(record) {
+        calls.push('append');
+        appended.push(record);
+        return options.appendOutcome === 'refused' ? { outcome: 'refused', reasonCode: 'x' } : { outcome: 'appended' };
+      },
+    },
+    advisoryStore: store,
+    ...(options.notifier === undefined || options.notifier === 'none'
+      ? {}
+      : {
+          notifier: {
+            async notify(notification: unknown) {
+              calls.push('notify');
+              notified.push(notification);
+              if (options.notifier === 'throws') throw new Error('boom');
+              return options.notifier === 'refused' ? { outcome: 'refused' as const, reasonCode: 'x' } : { outcome: 'sent' as const };
+            },
+          },
+        }),
+  });
+  return { useCase, calls, bundles, attention, cleared, appended, notified, store };
+}
+
+function advisoryRequest(results: readonly unknown[], over: Record<string, unknown> = {}) {
+  return request(results, over);
+}
+
+describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
+  it('a pass that asks the model saves twice without a revision conflict', async () => {
+    const store = new AdvisoryStoreAdapter();
+    const h = advisoryHarness({ store, notifier: 'ok' });
+
+    const out = await h.useCase.diagnoseInvariantFailures(
+      advisoryRequest([result('INV1', 'fail', ['stalled=5'])], { verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] } }),
+    );
+
+    expect(out).toMatchObject({ outcome: 'completed', exitCode: 0, diagnosed: 1 });
+    expect(await store.load()).toMatchObject({
+      outcome: 'loaded',
+      revision: 2,
+      records: [{ state: 'open', askCount: 1 }],
+    });
+  });
+
+  it('opens advisory only on 3 consecutive failed verdicts, writes no finding row and sends no notice before opening', async () => {
+    const h = advisoryHarness({ notifier: 'ok' });
+
+    const first = await h.useCase.diagnoseInvariantFailures(
+      advisoryRequest([result('INV1', 'fail', ['stalled=5'])], { verdictHistoryByInvariant: { INV1: [] } }),
+    );
+    expect(first).toMatchObject({ outcome: 'completed', diagnosed: 0, debounced: 1 });
+    expect(h.appended).toHaveLength(0);
+    expect(h.notified).toHaveLength(0);
+
+    const second = await h.useCase.diagnoseInvariantFailures(
+      advisoryRequest([result('INV1', 'fail', ['stalled=5'])], { verdictHistoryByInvariant: { INV1: ['fail'] } }),
+    );
+    expect(second).toMatchObject({ outcome: 'completed', diagnosed: 0, debounced: 1 });
+    expect(h.appended).toHaveLength(0);
+    expect(h.notified).toHaveLength(0);
+
+    const third = await h.useCase.diagnoseInvariantFailures(
+      advisoryRequest([result('INV1', 'fail', ['stalled=5'])], { verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] } }),
+    );
+    expect(third).toMatchObject({ outcome: 'completed', exitCode: 0, diagnosed: 1, debounced: 0 });
+    expect(h.calls).toEqual(['list', 'append', 'diagnose', 'append', 'attention', 'notify']);
+    expect(h.appended).toHaveLength(2);
+    expect(h.attention).toHaveLength(1);
+    expect(h.notified).toEqual([{ projectId: 'fleet-v2', invariantId: 'INV1', action: 'DA-resume', escalated: false }]);
+  });
+
+  it('suppresses model call, finding row, and notice when active advisory signature and backoff gate repeat failure', async () => {
+    const h = advisoryHarness({ notifier: 'ok' });
+    const opening = advisoryRequest([result('INV1', 'fail', ['stalled=5'])], {
+      verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] },
+    });
+    await h.useCase.diagnoseInvariantFailures(opening);
+    const callsAfterOpen = h.calls.length;
+    const rowsAfterOpen = h.appended.length;
+    const noticesAfterOpen = h.notified.length;
+
+    const repeat = await h.useCase.diagnoseInvariantFailures(opening);
+
+    expect(repeat).toMatchObject({ outcome: 'completed', diagnosed: 0, debounced: 1 });
+    expect(h.calls).toHaveLength(callsAfterOpen);
+    expect(h.appended).toHaveLength(rowsAfterOpen);
+    expect(h.attention).toHaveLength(1);
+    expect(h.notified).toHaveLength(noticesAfterOpen);
+  });
+
+  it('re-asks model on material signature change or elapsed backoff without sending a duplicate open notice unless escalated', async () => {
+    let nowMs = Date.parse(NOW);
+    let answerMode: 'good' | 'bad' = 'good';
+    const h = advisoryHarness({
+      notifier: 'ok',
+      clock: () => new Date(nowMs).toISOString(),
+      answer: async () => (answerMode === 'good'
+        ? { outcome: 'answered', answer: GOOD_ANSWER }
+        : { outcome: 'answered', answer: { ...GOOD_ANSWER, action: 'DA-restart' } }),
+    });
+    const atNow = (evidence: readonly string[]) => advisoryRequest([result('INV1', 'fail', evidence, new Date(nowMs).toISOString())], {
+      deadlineIso: new Date(nowMs + 5 * 60_000).toISOString(),
+      verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] },
+    });
+
+    expect(await h.useCase.diagnoseInvariantFailures(atNow(['stalled=5']))).toMatchObject({ diagnosed: 1 });
+    expect(h.notified).toHaveLength(1);
+
+    const first = computeMaterialSignature({ invariantId: 'INV1', evidence: ['stalled=5'] }, types.isProxy);
+    const changed = computeMaterialSignature({ invariantId: 'INV1', evidence: ['stalled=1000'] }, types.isProxy);
+    expect(first.ok && changed.ok && first.signature).not.toBe(changed.ok ? changed.signature : '');
+
+    nowMs += 2 * 60 * 60_000;
+    expect(await h.useCase.diagnoseInvariantFailures(atNow(['stalled=1000']))).toMatchObject({ diagnosed: 1, debounced: 0 });
+    expect(h.notified).toHaveLength(1);
+
+    nowMs += 5 * 60 * 60_000;
+    expect(await h.useCase.diagnoseInvariantFailures(atNow(['stalled=1000']))).toMatchObject({ diagnosed: 1, debounced: 0 });
+    expect(h.notified).toHaveLength(1);
+
+    nowMs += 25 * 60 * 60_000;
+    answerMode = 'bad';
+    expect(await h.useCase.diagnoseInvariantFailures(atNow(['stalled=9999999']))).toMatchObject({ diagnosed: 0, escalated: 1 });
+    expect(h.notified).toHaveLength(2);
+    expect(h.notified[1]).toEqual({ projectId: 'fleet-v2', invariantId: 'INV1', action: 'none', escalated: true });
+  });
+
+  it('recovers on 3 consecutive ok verdicts, clears attention item with reason resolved, notifies once, and writes no finding row', async () => {
+    const h = advisoryHarness({ notifier: 'ok' });
+    await h.useCase.diagnoseInvariantFailures(
+      advisoryRequest([result('INV1', 'fail', ['stalled=5'])], { verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] } }),
+    );
+    const rowsAfterOpen = h.appended.length;
+    const okRequest = () => advisoryRequest([result('INV1', 'ok', ['stalled=0'])]);
+
+    expect(await h.useCase.diagnoseInvariantFailures(okRequest())).toMatchObject({ recovered: 0, exitCode: 0 });
+    expect(await h.useCase.diagnoseInvariantFailures(okRequest())).toMatchObject({ recovered: 0, exitCode: 0 });
+    expect(h.cleared).toHaveLength(0);
+
+    const recovered = await h.useCase.diagnoseInvariantFailures(okRequest());
+    expect(recovered).toMatchObject({ outcome: 'completed', exitCode: 0, recovered: 1 });
+    expect(h.cleared).toEqual([{ projectId: 'fleet-v2', kind: 'invariant-doctor-inv1', subject: { kind: 'project', ref: 'fleet-v2' } }]);
+    expect(h.appended).toHaveLength(rowsAfterOpen);
+    expect(h.notified).toHaveLength(2);
+    expect(h.notified[1]).toEqual({ projectId: 'fleet-v2', invariantId: 'INV1', action: 'none', escalated: false });
+  });
+
+  it('retries a failed recovery clearance on a later ok pass and sends only one recovery notification after success', async () => {
+    let clearAttempt = 0;
+    const h = advisoryHarness({
+      notifier: 'ok',
+      clearOutcome: () => {
+        clearAttempt += 1;
+        return clearAttempt === 1 ? 'refused' : 'cleared';
+      },
+    });
+    await h.useCase.diagnoseInvariantFailures(
+      advisoryRequest([result('INV1', 'fail', ['stalled=5'])], { verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] } }),
+    );
+    const okRequest = () => advisoryRequest([result('INV1', 'ok', ['stalled=0'])]);
+
+    expect(await h.useCase.diagnoseInvariantFailures(okRequest())).toMatchObject({ recovered: 0 });
+    expect(await h.useCase.diagnoseInvariantFailures(okRequest())).toMatchObject({ recovered: 0 });
+    const failed = await h.useCase.diagnoseInvariantFailures(okRequest());
+    expect(failed).toMatchObject({ outcome: 'completed', exitCode: 1, recovered: 0, attentionFailures: 1 });
+    expect(h.cleared).toHaveLength(1);
+    expect(h.notified.filter((notice) => (notice as { action: string }).action === 'none')).toHaveLength(0);
+
+    const retried = await h.useCase.diagnoseInvariantFailures(okRequest());
+    expect(retried).toMatchObject({ outcome: 'completed', exitCode: 0, recovered: 1, attentionFailures: 0 });
+    expect(h.cleared).toHaveLength(2);
+    expect(h.notified.filter((notice) => (notice as { action: string }).action === 'none')).toHaveLength(1);
+  });
+
+  describe('a recovery is saved before its attention item is cleared', () => {
+    const openRequest = () =>
+      advisoryRequest([result('INV1', 'fail', ['stalled=5'])], { verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] } });
+    const okRequest = (...ids: ('INV1' | 'INV2')[]) => advisoryRequest(ids.map((id) => result(id, 'ok', ['stalled=0'])));
+    const statesOf = async (store: AdvisoryStorePort): Promise<string> => {
+      const loaded = await store.load();
+      return loaded.outcome === 'loaded' ? loaded.records.map((record) => record.state).join(',') : loaded.outcome;
+    };
+
+    it('has the recovered record in the store at the moment the attention is cleared, so a crash there never leaves an active advisory without attention', async () => {
+      const store = new AdvisoryStoreAdapter();
+      const seen: string[] = [];
+      const h = advisoryHarness({ store, notifier: 'ok', onClear: async () => void seen.push(await statesOf(store)) });
+      await h.useCase.diagnoseInvariantFailures(openRequest());
+      await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      expect(await statesOf(store)).not.toBe('recovered');
+      expect(await h.useCase.diagnoseInvariantFailures(okRequest('INV1'))).toMatchObject({ recovered: 1, exitCode: 0 });
+      expect(seen).toEqual(['recovered']);
+      expect(await statesOf(store)).toBe('recovered');
+    });
+
+    it('keeps the recovered record when the budget ends after the recovery and before the last result', async () => {
+      let late = false;
+      const store = new AdvisoryStoreAdapter();
+      const h = advisoryHarness({
+        store,
+        notifier: 'ok',
+        clock: () => (late ? '2026-12-02T12:10:00.000Z' : NOW),
+        onClear: () => {
+          late = true;
+        },
+      });
+      await h.useCase.diagnoseInvariantFailures(openRequest());
+      await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      const out = await h.useCase.diagnoseInvariantFailures(okRequest('INV1', 'INV2'));
+      expect(out).toMatchObject({ outcome: 'budget-exhausted', exitCode: 1 });
+      expect(h.cleared).toHaveLength(1);
+      // The attention item is gone and the stored record agrees: not an active advisory.
+      expect(await statesOf(store)).toBe('recovered');
+    });
+
+    it('clears nothing when the recovered record cannot be saved, and keeps the advisory active', async () => {
+      const inner = new AdvisoryStoreAdapter();
+      let refuse = false;
+      const store: AdvisoryStorePort = {
+        load: () => inner.load(),
+        save: async (records, revision) =>
+          refuse ? { outcome: 'refused', reasonCode: 'read-only' } : inner.save(records, revision),
+      };
+      const h = advisoryHarness({ store, notifier: 'ok' });
+      await h.useCase.diagnoseInvariantFailures(openRequest());
+      await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      refuse = true;
+      const out = await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      expect(out).toMatchObject({ exitCode: 1, recovered: 0, advisoryStoreUnavailable: true });
+      expect(h.cleared).toHaveLength(0);
+      expect(await statesOf(inner)).not.toBe('recovered');
+    });
+
+    it('puts the record back to active when the clearance fails after the save, and saves that too', async () => {
+      const store = new AdvisoryStoreAdapter();
+      const h = advisoryHarness({ store, notifier: 'ok', clearOutcome: 'refused' });
+      await h.useCase.diagnoseInvariantFailures(openRequest());
+      await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      const out = await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      expect(out).toMatchObject({ exitCode: 1, recovered: 0, attentionFailures: 1 });
+      expect(await statesOf(store)).not.toBe('recovered');
+    });
+  });
+
+  describe('one way out of the pass: each event kind at each exit keeps record, attention and notice in agreement', () => {
+    type Kind = 'opened' | 'escalated' | 'recovered';
+    type Exit = 'normal' | 'budget before the next result' | 'model timeout' | 'a throw' | 'a save conflict';
+    const KINDS: Kind[] = ['opened', 'escalated', 'recovered'];
+    const EXITS: Exit[] = ['normal', 'budget before the next result', 'model timeout', 'a throw', 'a save conflict'];
+    const LATE = new Date(Date.parse(DEADLINE) + 500).toISOString();
+
+    const openRequest = (extra: unknown[] = []) =>
+      advisoryRequest([result('INV1', 'fail', ['stalled=5']), ...extra], {
+        verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] },
+      });
+    const okRequest = (extra: unknown[] = []) => advisoryRequest([result('INV1', 'ok', ['stalled=0']), ...extra]);
+    const statesOf = async (store: AdvisoryStorePort): Promise<string> => {
+      const loaded = await store.load();
+      return loaded.outcome === 'loaded' ? loaded.records.map((record) => `${record.invariantId}:${record.state}`).join(',') : loaded.outcome;
+    };
+
+    async function scenario(kind: Kind, exit: Exit) {
+      const inner = new AdvisoryStoreAdapter();
+      let conflict = false;
+      const store: AdvisoryStorePort = {
+        load: () => inner.load(),
+        save: async (records, revision) => (conflict ? { outcome: 'conflict' } : inner.save(records, revision)),
+      };
+      let late = false;
+      // The clock runs late only inside the pass under test, never in the setup passes.
+      let armed = kind !== 'recovered';
+      const trip = () => {
+        if (armed && exit === 'budget before the next result') late = true;
+      };
+      const timeoutAnswer = exit === 'model timeout' ? ({ outcome: 'timeout' } as const) : undefined;
+      const badAnswer = { outcome: 'answered', answer: { category: 'x' } } as never;
+      const h = advisoryHarness({
+        store,
+        notifier: exit === 'a throw' ? 'throws' : 'ok',
+        clock: () => (late ? LATE : NOW),
+        onAttention: trip,
+        onClear: trip,
+        answer: timeoutAnswer ?? (kind === 'escalated' ? badAnswer : { outcome: 'answered', answer: GOOD_ANSWER }),
+      });
+      const extra = exit === 'budget before the next result' ? [result('INV2', 'ok', ['stalled=0'])] : [];
+      if (kind === 'recovered') {
+        // Opened by an earlier pass, then two ok passes; the pass under test is the third.
+        await h.useCase.diagnoseInvariantFailures(openRequest());
+        await h.useCase.diagnoseInvariantFailures(okRequest());
+        await h.useCase.diagnoseInvariantFailures(okRequest());
+        const before = { notified: h.notified.length, attention: h.attention.length };
+        if (exit === 'a save conflict') conflict = true;
+        late = false;
+        armed = true;
+        const out = await h.useCase.diagnoseInvariantFailures(okRequest(extra));
+        return { h, inner, out, before, kind };
+      }
+      if (exit === 'a save conflict') {
+        // The pre-diagnosis save works; the closing save conflicts.
+        let saves = 0;
+        const realSave = store.save;
+        (store as { save: AdvisoryStorePort['save'] }).save = async (records, revision) => {
+          saves += 1;
+          return saves >= 2 ? { outcome: 'conflict' } : realSave(records, revision);
+        };
+      }
+      const out = await h.useCase.diagnoseInvariantFailures(openRequest(extra));
+      return { h, inner, out, before: { notified: 0, attention: 0 }, kind };
+    }
+
+    const cells = KINDS.flatMap((kind) => EXITS.map((exit) => [kind, exit] as const));
+    it.each(cells)('%s at exit: %s', async (kind, exit) => {
+      const { h, inner, out, before } = await scenario(kind, exit);
+      const notices = h.notified.length - before.notified;
+      const states = await statesOf(inner);
+      const noticeOwedKind = kind === 'recovered';
+
+      if (kind === 'recovered') {
+        if (exit === 'a save conflict') {
+          // The recovery was not saved: nothing is cleared, no notice, the advisory is still active.
+          expect(states).not.toContain('recovered');
+          expect(h.cleared).toHaveLength(0);
+          expect(notices).toBe(0);
+          return;
+        }
+        expect(states).toContain('INV1:recovered');
+        expect(h.cleared).toHaveLength(1);
+        // The notice is sent once (in the reserve when the budget ended the loop); a throwing notifier
+        // is counted and leaves an attention item that says the recovery notice is owed.
+        expect(notices).toBe(1);
+        if (exit === 'a throw') {
+          expect(out).toMatchObject({ exitCode: 1, notifyFailures: 1 });
+          expect(h.attention.length - before.attention).toBe(1);
+          expect(JSON.stringify(h.attention[h.attention.length - 1])).toContain('recovery notice could not be sent');
+        } else {
+          expect(h.attention.length - before.attention).toBe(0);
+          expect(out).toMatchObject({ recovered: 1 });
+        }
+        if (exit === 'budget before the next result') {
+          expect(out).toMatchObject({ outcome: 'budget-exhausted' });
+        }
+      } else if (exit === 'a save conflict') {
+        // The record was saved before the model ran and only the closing save conflicted: the notice
+        // belongs to the saved record, so it goes out once, and the attention item carries the finding.
+        expect(h.attention).toHaveLength(1);
+        expect(notices).toBe(1);
+        expect(out).toMatchObject({ advisoryStoreUnavailable: true });
+      } else {
+        expect(states).toContain('INV1:');
+        expect(states).not.toContain('recovered');
+        expect(h.attention).toHaveLength(1);
+        expect(notices).toBe(1);
+        const escalated = kind === 'escalated' || exit === 'model timeout';
+        expect((h.notified[h.notified.length - 1] as { escalated: boolean }).escalated).toBe(escalated);
+        if (exit === 'a throw') expect(out).toMatchObject({ exitCode: 1, notifyFailures: 1 });
+        if (exit === 'budget before the next result') expect(out).toMatchObject({ outcome: 'budget-exhausted' });
+      }
+      expect(noticeOwedKind || h.attention.length >= 1).toBe(true);
+
+      // None twice: the same pass again sends nothing more for an event that was already reported.
+      if (exit === 'normal' || exit === 'budget before the next result') {
+        const again = await advisoryHarnessReplay(h, kind);
+        expect(again).toBe(0);
+      }
+    });
+
+    it.each(KINDS)('%s: a second record that conflicts after the first event was saved does not hold back its notice', async (kind) => {
+      const inner = new AdvisoryStoreAdapter();
+      let conflict = false;
+      const store: AdvisoryStorePort = {
+        load: () => inner.load(),
+        save: async (records, revision) => (conflict ? { outcome: 'conflict' } : inner.save(records, revision)),
+      };
+      let armed = false;
+      const trip = () => {
+        if (armed) conflict = true;
+      };
+      const badAnswer = { outcome: 'answered', answer: { category: 'x' } } as never;
+      const h = advisoryHarness({
+        store,
+        notifier: 'ok',
+        onAttention: trip,
+        onClear: trip,
+        answer: kind === 'escalated' ? badAnswer : { outcome: 'answered', answer: GOOD_ANSWER },
+      });
+      // INV2 has an open advisory of its own; the pass under test hands it one more ok verdict, which
+      // changes its record and so needs a closing save.
+      await h.useCase.diagnoseInvariantFailures(
+        advisoryRequest([result('INV2', 'fail', ['stalled=5'])], { verdictHistoryByInvariant: { INV2: ['fail', 'fail', 'fail'] } }),
+      );
+      const second = result('INV2', 'ok', ['stalled=0']);
+      if (kind === 'recovered') {
+        await h.useCase.diagnoseInvariantFailures(openRequest());
+        await h.useCase.diagnoseInvariantFailures(okRequest());
+        await h.useCase.diagnoseInvariantFailures(okRequest());
+      }
+      const noticesBefore = h.notified.length;
+      armed = true;
+      const out = await h.useCase.diagnoseInvariantFailures(kind === 'recovered' ? okRequest([second]) : openRequest([second]));
+      // INV1's event was saved before the conflict; its notice goes out exactly once.
+      expect(h.notified.length - noticesBefore).toBe(1);
+      expect((h.notified[h.notified.length - 1] as { invariantId: string }).invariantId).toBe('INV1');
+      // The closing save of INV2's change conflicted and says so.
+      expect(out).toMatchObject({ exitCode: 1, advisoryStoreUnavailable: true });
+      const states = await statesOf(inner);
+      expect(states).toContain(kind === 'recovered' ? 'INV1:recovered' : 'INV1:');
+    });
+
+    it.each(KINDS)('%s: once the store is unavailable a later failed result is not judged', async (kind) => {
+      const inner = new AdvisoryStoreAdapter();
+      let conflict = false;
+      const store: AdvisoryStorePort = {
+        load: () => inner.load(),
+        // Only the first save conflicts: a later one would work, so only the pass rule keeps the second
+        // result from the model.
+        save: async (records, revision) => {
+          if (conflict) {
+            conflict = false;
+            return { outcome: 'conflict' };
+          }
+          return inner.save(records, revision);
+        },
+      };
+      const badAnswer = { outcome: 'answered', answer: { category: 'x' } } as never;
+      const h = advisoryHarness({
+        store,
+        notifier: 'ok',
+        answer: kind === 'escalated' ? badAnswer : { outcome: 'answered', answer: GOOD_ANSWER },
+      });
+      const secondFails = result('INV2', 'fail', ['stalled=5']);
+      const history = { INV1: ['fail', 'fail', 'fail'], INV2: ['fail', 'fail', 'fail'] };
+      if (kind === 'recovered') {
+        await h.useCase.diagnoseInvariantFailures(openRequest());
+        await h.useCase.diagnoseInvariantFailures(okRequest());
+        await h.useCase.diagnoseInvariantFailures(okRequest());
+      }
+      conflict = true;
+      const modelCalls = () => h.calls.filter((call) => call === 'diagnose').length;
+      const before = modelCalls();
+      const out = await h.useCase.diagnoseInvariantFailures(
+        advisoryRequest(
+          [kind === 'recovered' ? result('INV1', 'ok', ['stalled=0']) : result('INV1', 'fail', ['stalled=5']), secondFails],
+          { verdictHistoryByInvariant: history },
+        ),
+      );
+      expect(modelCalls() - before).toBe(0);
+      expect(out).toMatchObject({ exitCode: 1, advisoryStoreUnavailable: true });
+      expect(h.cleared).toHaveLength(0);
+    });
+
+    describe('the closing save of a dirty record, by outcome', () => {
+      type Mode = 'saved' | 'conflict' | 'refused' | 'stop by deadline' | 'stop by clock' | 'throw';
+      const MODES: Mode[] = ['saved', 'conflict', 'refused', 'stop by deadline', 'stop by clock', 'throw'];
+      const FAR = new Date(Date.parse(DEADLINE) + 6_000).toISOString();
+
+      /** Opens INV1, then runs one ok pass over `ids`; the closing save behaves as `mode` says. */
+      async function closing(mode: Mode, ids: ('INV1' | 'INV2')[], closingReadIndex: number) {
+        const inner = new AdvisoryStoreAdapter();
+        let reads = 0;
+        let armed = false;
+        let saveCalls = 0;
+        let readsAtSave = 0;
+        const store: AdvisoryStorePort = {
+          load: () => inner.load(),
+          save: async (records, revision) => {
+            if (!armed) return inner.save(records, revision);
+            saveCalls += 1;
+            readsAtSave = reads;
+            if (mode === 'conflict') return { outcome: 'conflict' };
+            if (mode === 'refused') return { outcome: 'refused', reasonCode: 'read-only' };
+            if (mode === 'throw') throw new Error('boom');
+            return inner.save(records, revision);
+          },
+        };
+        const h = advisoryHarness({
+          store,
+          notifier: 'ok',
+          clock: () => {
+            reads += 1;
+            if (armed && closingReadIndex > 0 && reads >= closingReadIndex) {
+              return mode === 'stop by clock' ? 'not a clock' : FAR;
+            }
+            return NOW;
+          },
+        });
+        await h.useCase.diagnoseInvariantFailures(openRequest());
+        armed = true;
+        reads = 0;
+        const out = await h.useCase.diagnoseInvariantFailures(
+          advisoryRequest(ids.map((id) => result(id, 'ok', ['stalled=0']))),
+        );
+        return { out, saveCalls, readsAtSave, inner };
+      }
+
+      it.each(MODES)('with a dirty record and the closing save: %s', async (mode) => {
+        // A dry run (the closing save always works) finds the clock read that opens the closing save.
+        const dry = await closing('saved', ['INV1'], 0);
+        expect(dry.saveCalls).toBe(1);
+        const real = await closing(mode, ['INV1'], mode.startsWith('stop') ? dry.readsAtSave : 0);
+        if (mode === 'saved') {
+          expect(real.out).toMatchObject({ outcome: 'completed', exitCode: 0 });
+          expect(await statesOf(real.inner)).toContain('INV1:open');
+          return;
+        }
+        if (mode === 'stop by clock') {
+          expect(real.out).toEqual({ outcome: 'refused', exitCode: 1, reasonCode: 'invalid-clock' });
+          return;
+        }
+        if (mode === 'stop by deadline') {
+          expect(real.out).toMatchObject({ outcome: 'budget-exhausted', exitCode: 1, advisoryStoreUnavailable: true });
+          return;
+        }
+        expect(real.out).toMatchObject({ outcome: 'completed', exitCode: 1, advisoryStoreUnavailable: true });
+      });
+
+      it('tries no save when nothing is dirty and answers as before', async () => {
+        const dry = await closing('saved', ['INV2'], 0);
+        expect(dry.saveCalls).toBe(0);
+        expect(dry.out).toMatchObject({ outcome: 'completed', exitCode: 0 });
+        const thrower = await closing('throw', ['INV2'], 0);
+        expect(thrower.saveCalls).toBe(0);
+        expect(thrower.out).toMatchObject({ outcome: 'completed', exitCode: 0 });
+      });
+    });
+
+    async function advisoryHarnessReplay(h: AdvisoryHarness, kind: Kind): Promise<number> {
+      const sentBefore = h.notified.length;
+      await h.useCase.diagnoseInvariantFailures(kind === 'recovered' ? okRequest() : openRequest());
+      return h.notified.length - sentBefore;
+    }
+  });
+
+  it('fails closed when advisoryStore is unreadable or unwritable', async () => {
+    const unreadable: AdvisoryStorePort = {
+      async load() {
+        return { outcome: 'unreadable', reasonCode: 'malformed-json' };
+      },
+      async save() {
+        return { outcome: 'refused', reasonCode: 'malformed-json' };
+      },
+    };
+    const blocked = advisoryHarness({ store: unreadable, notifier: 'ok' });
+    const blockedResult = await blocked.useCase.diagnoseInvariantFailures(
+      advisoryRequest([result('INV1', 'fail', ['stalled=5'])], { verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] } }),
+    );
+    expect(blockedResult).toMatchObject({ outcome: 'completed', exitCode: 1, advisoryStoreUnavailable: true, diagnosed: 0 });
+    expect(blocked.calls).not.toContain('diagnose');
+    expect(blocked.appended).toHaveLength(0);
+    expect(blocked.attention).toHaveLength(1);
+    expect(blocked.notified).toHaveLength(0);
+
+    const unwritable: AdvisoryStorePort = {
+      async load() {
+        return { outcome: 'loaded', records: [], revision: 0 };
+      },
+      async save() {
+        return { outcome: 'refused', reasonCode: 'read-only' };
+      },
+    };
+    const failedSave = advisoryHarness({ store: unwritable, notifier: 'ok' });
+    const failedSaveResult = await failedSave.useCase.diagnoseInvariantFailures(
+      advisoryRequest([result('INV1', 'fail', ['stalled=5'])], { verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] } }),
+    );
+    expect(failedSaveResult).toMatchObject({ outcome: 'completed', exitCode: 1, advisoryStoreUnavailable: true });
+    expect(failedSave.calls).not.toContain('diagnose');
+  });
+
+  it('makes no model call when the advisory ask record cannot be saved before diagnosing', async () => {
+    const unwritable: AdvisoryStorePort = {
+      async load() {
+        return { outcome: 'loaded', records: [], revision: 4 };
+      },
+      async save() {
+        return { outcome: 'conflict' };
+      },
+    };
+    const h = advisoryHarness({ store: unwritable, notifier: 'ok' });
+
+    const out = await h.useCase.diagnoseInvariantFailures(
+      advisoryRequest([result('INV1', 'fail', ['stalled=5'])], { verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] } }),
+    );
+
+    expect(out).toMatchObject({ outcome: 'completed', exitCode: 1, advisoryStoreUnavailable: true, diagnosed: 0 });
+    expect(h.calls).not.toContain('diagnose');
+    expect(h.notified).toHaveLength(0);
+  });
+
+  it('stops the advisory pass when the pre-diagnosis advisory save conflicts', async () => {
+    let saveCalls = 0;
+    const store: AdvisoryStorePort = {
+      async load() {
+        return { outcome: 'loaded', records: [], revision: 0 };
+      },
+      async save() {
+        saveCalls += 1;
+        return saveCalls === 1 ? { outcome: 'conflict' } : { outcome: 'saved', revision: 1 };
+      },
+    };
+    const h = advisoryHarness({ store, notifier: 'ok' });
+
+    const out = await h.useCase.diagnoseInvariantFailures(
+      advisoryRequest(
+        [result('INV1', 'fail', ['stalled=5']), result('INV2', 'fail', ['margin=-1'])],
+        { verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'], INV2: ['fail', 'fail', 'fail'] } },
+      ),
+    );
+
+    expect(out).toMatchObject({ outcome: 'completed', exitCode: 1, advisoryStoreUnavailable: true });
+    expect(h.calls).not.toContain('diagnose');
+    expect(saveCalls).toBe(1);
+  });
+
+  it('marks the advisory store unavailable when its load budget is exhausted', async () => {
+    const h = advisoryHarness();
+
+    const out = await h.useCase.diagnoseInvariantFailures(
+      advisoryRequest([result('INV1', 'fail', ['stalled=5'])], { deadlineIso: '2026-12-02T11:59:00.000Z' }),
+    );
+
+    expect(out).toMatchObject({ outcome: 'budget-exhausted', exitCode: 1, advisoryStoreUnavailable: true });
+    expect(h.calls).toEqual([]);
+  });
+
+  it('takes the existing flow unchanged when no advisoryStore is configured', async () => {
+    const h = harness({ notifier: 'ok' });
+
+    const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+
+    expect(out).toMatchObject({ outcome: 'completed', exitCode: 0, diagnosed: 1, escalated: 0, debounced: 0 });
+    expect(out).not.toHaveProperty('recovered');
+    expect(out).not.toHaveProperty('advisoryStoreUnavailable');
+    expect(h.calls).toEqual(['list', 'append', 'diagnose', 'append', 'attention', 'notify']);
+    expect(h.appended[0]).toMatchObject({ invariantId: 'INV1', reasonCode: 'diagnosis-pending' });
+    expect(h.appended[1]).toMatchObject({ invariantId: 'INV1', action: 'DA-resume', escalated: false, reasonCode: null });
+  });
+});
