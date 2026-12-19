@@ -14,10 +14,11 @@ import { createOrchestratorScratchWorktree } from '../OrchestratorScratchWorktre
 const CLONE_DIR = '/srv/project/repo';
 const WORKTREE_ROOT = '/srv/project/worktrees';
 const SEAT_ID = 'seat-a';
-const SCRATCH_DIR = `${WORKTREE_ROOT}/orchestrator-scratch-${SEAT_ID}`;
+const PARENT_DIR = `${WORKTREE_ROOT}/orchestrator-scratch`;
+const SCRATCH_DIR = `${PARENT_DIR}/${SEAT_ID}`;
 const REPOSITORY = 'https://github.com/org/repo.git';
 const COMMIT = 'a'.repeat(40);
-const GIT_DIR = `${CLONE_DIR}/.git/worktrees/orchestrator-scratch-seat-a`;
+const GIT_DIR = `${CLONE_DIR}/.git/worktrees/${SEAT_ID}`;
 const MARKER_PATH = `${GIT_DIR}/orchestrator-scratch`;
 const MARKER = `orchestrator-scratch v1 ${SEAT_ID}\n`;
 
@@ -60,7 +61,14 @@ function failed(exitCode = 1): CommandRunResult {
 }
 
 function rootScript(): ScriptedResult[] {
-  return [completed(), completed()];
+  return [
+    completed(),
+    completed(),
+    completed(),
+    completed(),
+    completed(`${CLONE_DIR}\n`),
+    completed(`${WORKTREE_ROOT}\n`),
+  ];
 }
 
 function trustedCloneScript(): ScriptedResult[] {
@@ -158,6 +166,81 @@ describe('OrchestratorScratchWorktree', () => {
     }
   });
 
+  it('keeps the scratch worktree in its own subfolder, one level below the worktree root entry', () => {
+    const helper = create(new FakeExecutor([]));
+
+    expect(helper.scratchDir).toBe(`${WORKTREE_ROOT}/orchestrator-scratch/${SEAT_ID}`);
+    expect(helper.scratchDir.slice(WORKTREE_ROOT.length + 1).split('/')).toEqual(['orchestrator-scratch', SEAT_ID]);
+  });
+
+  it('refuses a root whose scratch folder cannot be created or is a link, before any clone command', async () => {
+    const cannotCreate = new FakeExecutor([completed(), completed(), failed()]);
+    expect(await create(cannotCreate).prepare()).toEqual({ ok: false, reason: 'invalid-path' });
+    expect(cannotCreate.calls.map((call) => call.argv)).toEqual([
+      ['test', '-d', WORKTREE_ROOT],
+      ['test', '!', '-L', WORKTREE_ROOT],
+      ['mkdir', '-p', PARENT_DIR],
+    ]);
+
+    const isLink = new FakeExecutor([completed(), completed(), completed(), failed()]);
+    expect(await create(isLink).prepare()).toEqual({ ok: false, reason: 'invalid-path' });
+    expect(isLink.calls).toHaveLength(4);
+    expect(isLink.calls.some((call) => call.argv.includes('worktree'))).toBe(false);
+  });
+
+  it('refuses a clone or root path that is not its own real path, before any clone command', async () => {
+    const linkedClone = new FakeExecutor([
+      completed(),
+      completed(),
+      completed(),
+      completed(),
+      completed('/elsewhere/repo\n'),
+    ]);
+    expect(await create(linkedClone).prepare()).toEqual({ ok: false, reason: 'invalid-path' });
+    expect(linkedClone.calls.some((call) => call.argv.includes('config'))).toBe(false);
+
+    const linkedRoot = new FakeExecutor([
+      completed(),
+      completed(),
+      completed(),
+      completed(),
+      completed(`${CLONE_DIR}\n`),
+      completed('/elsewhere/trees\n'),
+    ]);
+    expect(await create(linkedRoot).prepare()).toEqual({ ok: false, reason: 'invalid-path' });
+
+    const unresolved = new FakeExecutor([completed(), completed(), completed(), completed(), failed()]);
+    expect(await create(unresolved).prepare()).toEqual({ ok: false, reason: 'invalid-path' });
+  });
+
+  it('passes a clone path with spaces and shell characters as one argument and never builds a shell string', async () => {
+    const odd = '/srv/project/my repo;$(touch x)';
+    const executor = new FakeExecutor([
+      completed(),
+      completed(),
+      completed(),
+      completed(),
+      completed(`${odd}\n`),
+      completed(`${WORKTREE_ROOT}\n`),
+      completed('core.hooksPath\0'),
+    ]);
+    const helper = createOrchestratorScratchWorktree({
+      cloneDir: odd,
+      worktreeRoot: WORKTREE_ROOT,
+      seatId: SEAT_ID,
+      expectedRepository: REPOSITORY,
+      executor,
+    });
+
+    expect(await helper.prepare()).toEqual({ ok: false, reason: 'clone-untrusted' });
+    expect(executor.calls[4]?.argv).toEqual(['realpath', '-e', '--', odd]);
+    const git = executor.calls[6]?.argv ?? [];
+    expect(git.filter((part) => part === odd)).toHaveLength(1);
+    for (const call of executor.calls) {
+      expect(['sh', 'bash', 'zsh', 'dash']).not.toContain(call.argv[0]);
+    }
+  });
+
   it('refuses an untrusted clone configuration before fetching', async () => {
     const executor = new FakeExecutor([
       ...rootScript(),
@@ -179,6 +262,10 @@ describe('OrchestratorScratchWorktree', () => {
     expect(executor.calls.map((call) => call.argv)).toEqual([
       ['test', '-d', WORKTREE_ROOT],
       ['test', '!', '-L', WORKTREE_ROOT],
+      ['mkdir', '-p', PARENT_DIR],
+      ['test', '!', '-L', PARENT_DIR],
+      ['realpath', '-e', '--', CLONE_DIR],
+      ['realpath', '-e', '--', WORKTREE_ROOT],
       pinnedLocalGitArgv(CLONE_DIR, ['config', '-z', '--local', '--includes', '--name-only', '--list']),
       pinnedLocalGitArgv(CLONE_DIR, ['config', '-z', '--local', '--includes', '--get-all', 'remote.origin.url']),
       pinnedRemoteGitArgv(CLONE_DIR, 'fetch', ['origin', 'main']),
@@ -190,9 +277,9 @@ describe('OrchestratorScratchWorktree', () => {
       ['tee', MARKER_PATH],
       pinnedLocalGitArgv(SCRATCH_DIR, ['check-ignore', '-q', '.lane/brief.md']),
     ]);
-    const add = executor.calls[7];
+    const add = executor.calls[11];
     expect(add?.argv).not.toContain('--force');
-    const marker = executor.calls[10];
+    const marker = executor.calls[14];
     expect(marker?.input).toBe(MARKER);
     expect(marker?.argv).not.toContain(MARKER);
   });
@@ -385,7 +472,7 @@ describe('OrchestratorScratchWorktree', () => {
     expect(result).toEqual({ ok: true, path: SCRATCH_DIR });
     await expect(helper.writeSnapshot(SCRATCH_DIR, 'data')).rejects.toThrow('scratch-write');
     // No mkdir or tee was called.
-    expect(executor.calls.some((call) => call.argv.includes('mkdir'))).toBe(false);
+    expect(executor.calls.some((call) => call.argv.includes('mkdir') && call.argv.some((part) => part.endsWith('/.lane')))).toBe(false);
   });
 
   it('runs every command through the host executor and never touches the local filesystem', async () => {

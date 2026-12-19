@@ -64,6 +64,8 @@ export interface OrchestratorScratchWorktree {
 interface ScratchPaths {
   readonly cloneDir: string;
   readonly worktreeRoot: string;
+  /** `<worktreeRoot>/orchestrator-scratch`: the one folder this helper owns under the root. */
+  readonly parentDir: string;
   readonly scratchDir: string;
   readonly seatId: string;
 }
@@ -113,21 +115,25 @@ function validatePaths(options: CreateOrchestratorScratchWorktreeOptions): Scrat
   return {
     cloneDir: options.cloneDir,
     worktreeRoot: options.worktreeRoot,
-    scratchDir: `${options.worktreeRoot}/${SCRATCH_FOLDER}-${options.seatId}`,
+    parentDir: `${options.worktreeRoot}/${SCRATCH_FOLDER}`,
+    scratchDir: `${options.worktreeRoot}/${SCRATCH_FOLDER}/${options.seatId}`,
     seatId: options.seatId,
   };
 }
 
 function displayScratchDir(worktreeRoot: string, seatId: string): string {
   const root = worktreeRoot.replace(/\/+$/, '');
-  return `${root}/${SCRATCH_FOLDER}-${seatId}`;
+  return `${root}/${SCRATCH_FOLDER}/${seatId}`;
 }
 
 function markerContent(seatId: string): string {
   return `${SCRATCH_FOLDER} v1 ${seatId}\n`;
 }
 
-/** Verify the worktree root is a real directory on the host. */
+/**
+ * Verify the worktree root is a real directory on the host, create the owned folder under it, and prove that the
+ * clone and root paths are their own real paths.
+ */
 async function verifyWorktreeRoot(executor: CommandExecutorPort, paths: ScratchPaths): Promise<boolean> {
   const directory = await runCommand(executor, ['test', '-d', paths.worktreeRoot], {
     timeoutMs: PROBE_TIMEOUT_MS,
@@ -138,7 +144,33 @@ async function verifyWorktreeRoot(executor: CommandExecutorPort, paths: ScratchP
   const notLink = await runCommand(executor, ['test', '!', '-L', paths.worktreeRoot], {
     timeoutMs: PROBE_TIMEOUT_MS,
   });
-  return succeeded(notLink);
+  if (!succeeded(notLink)) {
+    return false;
+  }
+  // The one folder this helper owns under the root: created through the executor, and never a link.
+  const parent = await runCommand(executor, ['mkdir', '-p', paths.parentDir], {
+    timeoutMs: PROBE_TIMEOUT_MS,
+  });
+  if (!succeeded(parent)) {
+    return false;
+  }
+  const parentNotLink = await runCommand(executor, ['test', '!', '-L', paths.parentDir], {
+    timeoutMs: PROBE_TIMEOUT_MS,
+  });
+  if (!succeeded(parentNotLink)) {
+    return false;
+  }
+  // The configured paths are checked lexically only; the real path of each must be the path itself, so a link in
+  // any component (which `test -L` on the last component cannot see) is refused before any clone command.
+  return (
+    (await realPathIs(executor, paths.cloneDir)) && (await realPathIs(executor, paths.worktreeRoot))
+  );
+}
+
+/** Whether the host resolves `path` (symbolic links followed) to exactly `path`. One argv element, never a shell string. */
+async function realPathIs(executor: CommandExecutorPort, path: string): Promise<boolean> {
+  const resolved = await runCommand(executor, ['realpath', '-e', '--', path], { timeoutMs: PROBE_TIMEOUT_MS });
+  return succeeded(resolved) && resolved.stdout.trim() === path;
 }
 
 /** Resolve a Git-reported path against the scratch directory. */
