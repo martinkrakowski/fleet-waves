@@ -123,6 +123,7 @@ if [ "$mode" = start ]; then
   [ -n "$key" ] || { echo "ERROR"; exit 0; }
   (umask 077; mkdir -p -- "$root") || { echo "ERROR"; exit 0; }
   if mkdir -m 700 -- "$dir" 2>/dev/null; then
+    now=$(date +%s)
     deadline=$((now + secs))
     if ! { printf "%s %s %s\n" "$now" "$deadline" "$runid" > "$dir/meta.tmp" && mv "$dir/meta.tmp" "$dir/meta"; }; then rm -rf -- "$dir"; echo "ERROR"; exit 0; fi
     printf "%s\n" "$key" | setsid sh -c "$wrapper" fleet-gate-job "$dir" "$secs" "$deadline" "$id" "$pfile" "$py" "$py3" "$tmo" "$@" >/dev/null 2>&1 &
@@ -161,6 +162,7 @@ if ! job_ok "$id"; then
       salive=0; spid=
       if has "$sup/pid"; then spid=$(marker "$sup/pid") || { echo "ERROR"; exit 0; }; fi
       if [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null && [ -r "/proc/$spid/cmdline" ] && tr "\000" "\n" < "/proc/$spid/cmdline" | grep -qxF -- "$sup"; then salive=1; fi
+      now=$(date +%s)
       if [ -z "$spid" ] && [ "$now" -lt $((sstart + 10)) ]; then salive=1; fi
       if [ "$salive" -eq 1 ]; then ans="QUEUED $sstart $sdead"; else ans="NOTRUN $sstart $sdead"; fi
     fi
@@ -183,6 +185,7 @@ if has "$dir/exit"; then
   set -f; set -- $xx; code=$1; ended=$2; mac=$3; set +f
   echo "FINISHED $start $deadline $code $ended $mac"; exit 0
 fi
+now=$(date +%s)
 if [ "$now" -ge "$deadline" ]; then
   if alive; then kill -s KILL -- "-$pid" 2>/dev/null; fi
   : > "$dir/timed-out"
@@ -267,6 +270,7 @@ for dir in "$root"/$prefix-*/; do
   id=$(basename -- "$dir")
   job_ok "$id" || continue
   dir=$root/$id
+  now=$(date +%s)
   if odd "$dir/pid" || odd "$dir/exit" || odd "$dir/timed-out"; then echo "J $id DIED 0 0"; n=$((n + 1)); continue; fi
   mm=$(marker "$dir/meta") || { echo "J $id DIED 0 0"; n=$((n + 1)); continue; }
   set -f; set -- $mm; start=$1; deadline=$2; set +f

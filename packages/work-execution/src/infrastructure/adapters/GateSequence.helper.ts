@@ -282,7 +282,7 @@ myhash=$(printf %s "$seq" | cut -c1-24)
 # One start per worktree at a time: the lock is an exclusive directory; one older than two minutes is a crashed start's.
 wl="$root/.wt-$(printf %s "$WT" | cksum | cut -d' ' -f1)"
 if ! mkdir -m 700 -- "$wl" 2>/dev/null; then
-  lm=$(stat -c %Y -- "$wl" 2>/dev/null); case $lm in ''|*[!0-9]*) lm=$now;; esac
+  lm=$(stat -c %Y -- "$wl" 2>/dev/null); now=$(date +%s); case $lm in ''|*[!0-9]*) lm=$now;; esac
   if [ $((now - lm)) -lt 120 ]; then echo BUSY; exit 0; fi
   rmdir -- "$wl" 2>/dev/null; mkdir -m 700 -- "$wl" 2>/dev/null || { echo BUSY; exit 0; }
 fi
@@ -293,15 +293,17 @@ for o in "$root"/*-c900; do
   oh=$(printf %s "$oid" | cut -c1-24)
   [ "$oh" != "$myhash" ] || continue
   pl=$(marker "$o/plan") || continue
-  owt=$(printf %s "$pl" | cut -d' ' -f2-)
+  owt=$(printf %s "$pl" | cut -d' ' -f4-)
   [ "$owt" = "$WT" ] || continue
   stop_hash "$oh"
 done
 if [ "$MISMATCH" -ne 0 ] || [ "$TOTLEFT" -ne 0 ]; then echo BUSY; exit 0; fi
+# The time is taken again here, after the keys were read and the previous sequences stopped (both can take a while).
+now=$(date +%s)
 deadline=$((now + SUM + 60))
 if mkdir -m 700 -- "$sdir" 2>/dev/null; then
   if ! { printf '%s %s %s\n' "$now" "$deadline" "$runid" >"$sdir/meta.tmp" && mv "$sdir/meta.tmp" "$sdir/meta"; } ||
-     ! { printf '%s %s\n' "$n" "$WT" >"$sdir/plan.tmp" && mv "$sdir/plan.tmp" "$sdir/plan"; }; then
+     ! { printf '%s %s %s %s\n' "$n" "$head" "$runid" "$WT" >"$sdir/plan.tmp" && mv "$sdir/plan.tmp" "$sdir/plan"; }; then
     rm -rf -- "$sdir"; echo ERROR; exit 0
   fi
   {
@@ -328,9 +330,10 @@ for mf in pid ended stop plan; do
   if odd "$sdir/$mf"; then echo EXISTS; exit 0; fi
 done
 if has "$sdir/ended"; then echo "ENDED $mstart $mdead"; exit 0; fi
+# The plan must be, byte for byte, what this start would write: count, head, run id and worktree.
 pp=$(marker "$sdir/plan") || { echo "NOTRUNNING $mstart $mdead"; exit 0; }
-set -f; set -- $pp; pn=$1; set +f
-[ "$pn" = "$n" ] || { echo "NOTRUNNING $mstart $mdead"; exit 0; }
+want=$(printf '%s %s %s %s' "$n" "$head" "$runid" "$WT")
+[ "$pp" = "$want" ] || { echo "NOTRUNNING $mstart $mdead"; exit 0; }
 sp=
 if has "$sdir/pid"; then sp=$(marker "$sdir/pid") || sp=; fi
 if [ -n "$sp" ]; then
@@ -339,6 +342,7 @@ fi
 if [ -n "$sp" ] && kill -0 "$sp" 2>/dev/null && [ -r "/proc/$sp/cmdline" ] && tr "\000" "\n" < "/proc/$sp/cmdline" | grep -qxF -- "$sdir"; then
   echo "RUNNING $mstart $mdead"; exit 0
 fi
+now=$(date +%s)
 if [ -z "$sp" ] && ! has "$sdir/pid" && [ "$now" -lt $((mstart + 10)) ]; then echo "RUNNING $mstart $mdead"; exit 0; fi
 echo "NOTRUNNING $mstart $mdead"`;
 

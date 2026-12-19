@@ -256,7 +256,7 @@ describe('GateSequence stop', () => {
     const dir = join(root, sequenceSupervisorRef(HASH_A));
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'meta'), `${String(nowSec())} ${String(nowSec() + 600)} ${RUN}\n`);
-    writeFileSync(join(dir, 'plan'), `2 ${repo.path}\n`);
+    writeFileSync(join(dir, 'plan'), `2 ${repo.head} ${RUN} ${repo.path}\n`);
     writeFileSync(join(dir, 'pid'), `${String(other.pid)}\n`);
     usedHashes.add(HASH_A);
     const commands = [command(HASH_B, 0, 'true'), command(HASH_B, 1, 'true')];
