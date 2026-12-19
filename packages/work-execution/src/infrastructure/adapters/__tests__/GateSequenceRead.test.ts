@@ -109,7 +109,7 @@ describe('GateSequence read states', () => {
   function handWritten(over: { meta?: string; plan?: string; pid?: string; startedAgo?: number } = {}): void {
     mkdirSync(sdir(), { mode: 0o700 });
     const started = nowSec() - (over.startedAgo ?? 5);
-    writeFileSync(join(sdir(), 'meta'), over.meta ?? `${String(started)} ${String(nowSec() + 600)} ${RUN}\n`);
+    writeFileSync(join(sdir(), 'meta'), over.meta ?? `${String(started)} ${String(Math.max(nowSec(), started) + 600)} ${RUN}\n`);
     writeFileSync(join(sdir(), 'plan'), over.plan ?? `3 ${PLAN_TAIL}\n`);
     if (over.pid !== undefined) {
       writeFileSync(join(sdir(), 'pid'), over.pid);
@@ -268,7 +268,7 @@ describe('GateSequence read states', () => {
     expect(batch.ok && batch.statuses.get(ref(2))?.state).toBe('QUEUED');
   }, 30_000);
 
-  it('reads no marker in any script of the helper files except through the open and marker functions', () => {
+  it('reads no marker in any script of the helper files except through the open and marker functions, except the list and sweep scripts', () => {
     // Every exported script constant is enumerated, so a new script is checked by itself. The two listed here are the
     // older listing and sweep scripts, which still read markers directly (the listing's tests use job names that the open
     // function's name pattern refuses; the sweep is about a hundred lines of refusal counting) and are to move onto the

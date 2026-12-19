@@ -50,6 +50,40 @@ marker() {
 start_ok() { case $1$2 in ''|*[!0-9]*) return 1;; esac; [ "$1" -le $(($2 + 2)) ]; }
 # in_grace START NOW: the 10 s after a start that is not in the future.
 in_grace() { start_ok "$1" "$2" && [ "$2" -lt $(($1 + 10)) ]; }
+# seq_state DIR: the one function that decides what a supervisor directory says. It reads the meta, the plan, the pid
+# and the ended marker through marker, each against its whole grammar (the meta: <start> <deadline> <run id> with the
+# deadline after the start; the plan: <n> <head> <run id> <worktree> with the run id of the meta; the pid: digits; ended:
+# the word, a time and one or two counts), and sets SS to bad (any violation), ended, live, grace or notrun, with
+# SS_START, SS_DEAD, SS_N and SS_HEAD. Every caller maps bad to its fail-closed answer.
+seq_state() {
+  _qd=$1; SS=bad; SS_START=; SS_DEAD=; SS_N=; SS_HEAD=
+  for _qf in meta plan pid ended stop; do odd "$_qd/$_qf" && return 0; done
+  _qm=$(marker "$_qd/meta") || return 0
+  set -f; set -- $_qm; set +f
+  [ "$#" -eq 3 ] || return 0
+  printf %s "$1" | grep -Eq '^[0-9]{1,12}$' || return 0
+  printf %s "$2" | grep -Eq '^[0-9]{1,12}$' || return 0
+  printf %s "$3" | grep -Eq '^[0-9a-f]{64}$' || return 0
+  [ "$2" -gt "$1" ] || return 0
+  _qs=$1; _qe=$2; _qr=$3
+  plan_read "$_qd/plan" || return 0
+  [ "$PR" = "$_qr" ] || return 0
+  _qp=
+  if has "$_qd/pid"; then
+    _qp=$(marker "$_qd/pid") || return 0
+    printf %s "$_qp" | grep -Eq '^[0-9]{1,10}$' || return 0
+  fi
+  if has "$_qd/ended"; then
+    _qx=$(marker "$_qd/ended") || return 0
+    printf %s "$_qx" | grep -Eq '^(done|stopped|failed|head-moved|refused) [0-9]{1,12} [0-9]{1,3}( [0-9]{1,3})?$' || return 0
+  fi
+  SS_START=$_qs; SS_DEAD=$_qe; SS_N=$PN; SS_HEAD=$PH
+  if has "$_qd/ended"; then SS=ended; return 0; fi
+  if any "$_qd/stop"; then SS=notrun; return 0; fi
+  _qn=$(date +%s); SS=notrun
+  if start_ok "$_qs" "$_qn" && [ -n "$_qp" ] && kill -0 "$_qp" 2>/dev/null && [ -r "/proc/$_qp/cmdline" ] && tr "\000" "\n" < "/proc/$_qp/cmdline" | grep -qxF -- "$_qd"; then SS=live
+  elif [ -z "$_qp" ] && in_grace "$_qs" "$_qn"; then SS=grace; fi
+}
 odd() { [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; }
 has() { [ -f "$1" ] && [ ! -L "$1" ]; }
 # marker_is FILE TEXT: the file is a real file whose bytes are exactly TEXT and one newline (no substitution, so no
@@ -57,7 +91,7 @@ has() { [ -f "$1" ] && [ ! -L "$1" ]; }
 marker_is() { has "$1" || return 1; _mw=$(printf '%s\n' "$2" | wc -c); _mz=$(wc -c < "$1" 2>/dev/null) || return 1; [ "$_mw" = "$_mz" ] || return 1; printf '%s\n' "$2" | cmp -s - "$1"; }
 any() { [ -e "$1" ] || [ -L "$1" ]; }
 # plan_read FILE: the whole shape of a plan, one line "<n> <head> <runid> <worktree>" (n 1 to 20, hex head, a run id,
-# a worktree); sets PN. Anything else, including a count alone, is refused.
+# a worktree); sets PN, PH and PR. Anything else, including a count alone, is refused.
 plan_read() {
   _pp=$(marker "$1") || return 1
   [ -n "$_pp" ] && [ "$(printf %s "$_pp" | wc -l)" -eq 0 ] || return 1
@@ -68,7 +102,7 @@ plan_read() {
   printf %s "$2" | grep -Eq '^[0-9a-f]{40}$' || return 1
   printf %s "$3" | grep -Eq '^[0-9a-f]{64}$' || return 1
   case $4 in /*) ;; *) return 1;; esac
-  PN=$1
+  PN=$1; PH=$2; PR=$3
 }
 `;
 
@@ -79,7 +113,14 @@ plan_read() {
 export const CLEANED_NAMES: readonly string[] = [
   'CMDPID',
   'METAFAIL',
+  'PH',
   'PN',
+  'PR',
+  'SS',
+  'SS_DEAD',
+  'SS_HEAD',
+  'SS_N',
+  'SS_START',
   'SUM',
   'WT',
   '_argc',
@@ -96,6 +137,15 @@ export const CLEANED_NAMES: readonly string[] = [
   '_mz',
   '_n',
   '_pp',
+  '_qd',
+  '_qe',
+  '_qf',
+  '_qm',
+  '_qn',
+  '_qp',
+  '_qr',
+  '_qs',
+  '_qx',
   '_ref',
   '_s',
   '_secs',
@@ -323,31 +373,19 @@ i=0; while [ "$i" -lt "$n" ]; do eval "unset k$i"; i=$((i + 1)); done
 # NOTRUNNING, which leaves the decision to the caller (a leftover is cleared by the stop, never started beside).
 job_ok "$seq" || { echo EXISTS; exit 0; }
 j=0; while ! marker "$sdir/meta" >/dev/null && [ "$j" -lt 10 ]; do sleep 0.2; j=$((j + 1)); done
-mm=$(marker "$sdir/meta") || { echo EXISTS; exit 0; }
-set -f; set -- $mm; mstart=$1; mdead=$2; mrun=$3; mcount=$#; set +f
-[ "$mcount" -eq 3 ] && [ -n "$mrun" ] && [ "$mrun" = "$runid" ] || { echo EXISTS; exit 0; }
-case "$mstart$mdead" in ''|*[!0-9]*) echo EXISTS; exit 0;; esac
-for mf in pid ended stop plan; do
-  if odd "$sdir/$mf"; then echo EXISTS; exit 0; fi
-done
-# First the meta and the plan of exactly this request (byte for byte: count, head, run id, worktree); then ended; then
-# live; then the grace. Anything that does not match is not running.
+seq_state "$sdir"
+[ "$SS" != bad ] || { echo EXISTS; exit 0; }
+mstart=$SS_START; mdead=$SS_DEAD
+mm=$(marker "$sdir/meta"); set -f; set -- $mm; set +f
+[ "$3" = "$runid" ] || { echo EXISTS; exit 0; }
+# The meta and the plan are exactly this request's (the plan byte for byte); then ended; then live; then the grace.
 want=$(printf '%s %s %s %s' "$n" "$head" "$runid" "$WT")
 marker_is "$sdir/plan" "$want" || { echo "NOTRUNNING $mstart $mdead"; exit 0; }
-if has "$sdir/ended"; then echo "ENDED $mstart $mdead"; exit 0; fi
-sp=
-if has "$sdir/pid"; then sp=$(marker "$sdir/pid") || sp=; fi
-if [ -n "$sp" ]; then
-  case $sp in *[!0-9]*) sp=;; esac
-fi
-now=$(date +%s)
-start_ok "$mstart" "$now" || { echo "NOTRUNNING $mstart $mdead"; exit 0; }
-if [ -n "$sp" ] && kill -0 "$sp" 2>/dev/null && [ -r "/proc/$sp/cmdline" ] && tr "\000" "\n" < "/proc/$sp/cmdline" | grep -qxF -- "$sdir"; then
-  echo "RUNNING $mstart $mdead"; exit 0
-fi
-now=$(date +%s)
-if [ -z "$sp" ] && ! has "$sdir/pid" && in_grace "$mstart" "$now"; then echo "RUNNING $mstart $mdead"; exit 0; fi
-echo "NOTRUNNING $mstart $mdead"`;
+case $SS in
+  ended) echo "ENDED $mstart $mdead";;
+  live|grace) echo "RUNNING $mstart $mdead";;
+  *) echo "NOTRUNNING $mstart $mdead";;
+esac`;
 
 const JOB_REF = /^[0-9a-f]{24}-c(0|[1-9][0-9]{0,2})$/;
 const SEQUENCE_REF = new RegExp('^[0-9a-f]{24}-' + SEQUENCE_SUPERVISOR_ROLE + '$');
@@ -545,14 +583,14 @@ export type ParsedSequenceStart =
 export function parseSequenceStartLine(stdout: string): ParsedSequenceStart | null {
   const line = stdout.trim();
   const running = /^RUNNING (\d{1,12}) (\d{1,12})$/.exec(line);
-  if (running !== null) {
+  if (running !== null && Number(running[2]) > Number(running[1])) {
     return { kind: 'RUNNING', startedAtMs: Number(running[1]) * 1000, deadlineMs: Number(running[2]) * 1000 };
   }
   if (/^NOTRUNNING \d{1,12} \d{1,12}$/.test(line)) {
     return { kind: 'NOTRUNNING' };
   }
   const ended = /^ENDED (\d{1,12}) (\d{1,12})$/.exec(line);
-  if (ended !== null) {
+  if (ended !== null && Number(ended[2]) > Number(ended[1])) {
     return { kind: 'ENDED', startedAtMs: Number(ended[1]) * 1000, deadlineMs: Number(ended[2]) * 1000 };
   }
   if (line === 'NOTOOLS' || line === 'NOPTRACE' || line === 'ROOT' || line === 'EXISTS' || line === 'KEYS' || line === 'ERROR') {

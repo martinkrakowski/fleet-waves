@@ -144,24 +144,11 @@ if ! job_ok "$id"; then
   sup=$root/$hash-c900
   if [ -L "$sup" ]; then echo "ERROR"; exit 0; fi
   if [ -n "$idx" ] && job_ok "$hash-c900"; then
-    for mf in pid ended stop; do
-      if odd "$sup/$mf"; then echo "ERROR"; exit 0; fi
-    done
-    sm=$(marker "$sup/meta") || { echo "ERROR"; exit 0; }
-    plan_read "$sup/plan" || { echo "ERROR"; exit 0; }
-    set -f; set -- $sm; sstart=$1; sdead=$2; set +f; sn=$PN
-    case "$sstart$sdead$sn$idx" in ''|*[!0-9]*) echo "ERROR"; exit 0;; esac
-    [ -n "$sstart" ] && [ -n "$sdead" ] && [ -n "$sn" ] || { echo "ERROR"; exit 0; }
-    [ "$sn" -le 20 ] && [ "$idx" -lt "$sn" ] || { echo "ERROR"; exit 0; }
-    if has "$sup/ended" || any "$sup/stop"; then ans="NOTRUN $sstart $sdead"
-    else
-      salive=0; spid=
-      if has "$sup/pid"; then spid=$(marker "$sup/pid") || { echo "ERROR"; exit 0; }; fi
-      now=$(date +%s)
-      if start_ok "$sstart" "$now" && [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null && [ -r "/proc/$spid/cmdline" ] && tr "\000" "\n" < "/proc/$spid/cmdline" | grep -qxF -- "$sup"; then salive=1; fi
-      if [ -z "$spid" ] && in_grace "$sstart" "$now"; then salive=1; fi
-      if [ "$salive" -eq 1 ]; then ans="QUEUED $sstart $sdead"; else ans="NOTRUN $sstart $sdead"; fi
-    fi
+    seq_state "$sup"
+    [ "$SS" != bad ] || { echo "ERROR"; exit 0; }
+    sstart=$SS_START; sdead=$SS_DEAD; sn=$SS_N
+    [ "$idx" -lt "$sn" ] || { echo "ERROR"; exit 0; }
+    case $SS in live|grace) ans="QUEUED $sstart $sdead";; *) ans="NOTRUN $sstart $sdead";; esac
     # The command may have started while the supervisor was read: read its own directory then.
     ! any "$dir" && { echo "$ans"; exit 0; }
     if [ -L "$dir" ]; then echo "ERROR"; exit 0; fi
@@ -287,16 +274,10 @@ for dir in "$root"/$prefix-*/; do
       # The supervisor of a gate sequence: report every command that has no directory yet (read only). A linked or
       # oddly typed marker means nothing is reported (the caller then reads each command and gets unknown); the same
       # 10 s grace for a pid file that is not written yet as the per-job read.
-      if odd "$dir/pid" || odd "$dir/ended" || odd "$dir/stop"; then continue; fi
-      sm=$(marker "$dir/meta") && plan_read "$dir/plan" || continue
-      set -f; set -- $sm; sstart=$1; sdead=$2; set +f; sn=$PN
-      case "$sstart$sdead$sn" in ''|*[!0-9]*) continue;; esac
-      [ "$sn" -le 20 ] || continue
-      pid=; if has "$dir/pid"; then pid=$(marker "$dir/pid") || continue; fi
-      if has "$dir/ended" || any "$dir/stop"; then sword=NOTRUN
-      elif start_ok "$sstart" "$now" && alive; then sword=QUEUED
-      elif [ -z "$pid" ] && in_grace "$sstart" "$now"; then sword=QUEUED
-      else sword=NOTRUN; fi
+      seq_state "$dir"
+      [ "$SS" != bad ] || continue
+      sstart=$SS_START; sdead=$SS_DEAD; sn=$SS_N
+      case $SS in live|grace) sword=QUEUED;; *) sword=NOTRUN;; esac
       sh=$(printf %s "$id" | cut -c1-24)
       si=0
       while [ "$si" -lt "$sn" ]; do
