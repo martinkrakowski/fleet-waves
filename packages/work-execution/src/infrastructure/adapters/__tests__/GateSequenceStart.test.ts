@@ -10,7 +10,12 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { DetachedGateJobs, gateResultMacValid } from '../DetachedGateJobs.helper.js';
-import { sequenceSupervisorRef, type SequenceCommand, type SequenceStartRequest } from '../GateSequence.helper.js';
+import {
+  sequenceStartArgs,
+  sequenceSupervisorRef,
+  type SequenceCommand,
+  type SequenceStartRequest,
+} from '../GateSequence.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 
 const HASH = 'a1'.repeat(12);
@@ -273,6 +278,28 @@ describe('GateSequence start', () => {
     expect(foreign).toEqual({ ok: false, reason: 'sequence-exists-other-run' });
     await waitEnded();
     expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+  }, 20_000);
+
+  it('refuses a short, empty, malformed or too long key stream before it creates anything, and a retry then starts cleanly', async () => {
+    const commands = [command(0, 'true'), command(1, 'true')];
+    const [k0, k1] = commands.map((c) => c.key);
+    const executor = new LocalExecutor();
+    const bad = ['', `${k0}\n`, `${k0}\n${'z'.repeat(64)}\n`, `${k0}\n${k1.slice(0, 63)}\n`, `${k0}\n${k1}\n${k1}\n`, `${k0}\n${k1}\nextra`];
+    for (const input of bad) {
+      const { argv } = sequenceStartArgs(request(commands), root, ptrace);
+      const answer = await executor.run(argv, { timeoutMs: 20_000, maxBufferBytes: 4096, input });
+      expect(answer.stdout.trim(), JSON.stringify(input)).toBe('KEYS');
+      expect(existsSync(supervisorDir())).toBe(false);
+    }
+    expect((await jobs.startSequence(request(commands))).ok).toBe(true);
+    expect(await waitEnded()).toMatch(/^done \d+ 2$/);
+  }, 60_000);
+
+  it('answers ended on a repeated start of a sequence that already ended', async () => {
+    const commands = [command(0, 'exit 3'), command(1, 'true')];
+    expect((await jobs.startSequence(request(commands))).ok).toBe(true);
+    await waitEnded();
+    expect(await jobs.startSequence(request(commands))).toEqual({ ok: false, reason: 'sequence-ended' });
   }, 20_000);
 
   it('refuses with a typed word and writes nothing on a missing tool, a low ptrace scope, an unwritable root or a foreign directory', async () => {

@@ -12,8 +12,8 @@
  * every job directory has (`<start> <deadline> <runid>`), so every listing reads it; the count and the worktree are in a
  * separate `plan` file (`<n> <worktree>`, the worktree last so a path with spaces reads whole).
  *
- * Keys: one per command, on the start script's STDIN only. The start script never holds one: it streams them to the
- * supervisor's pipe with the `printf` builtin. The supervisor reads all of them at once, before any command starts,
+ * Keys: one per command, on the start script's STDIN only. The start script reads them all, checks them, and hands
+ * them to the supervisor's pipe with the `printf` builtin. The supervisor reads all of them at once, before any command starts,
  * and closes its stdin and every descriptor above 2 (the supervisor is also started without the feeder's descriptor),
  * so no descriptor that carries a key outlives the start. The keys then live in the supervisor's own non-exported
  * variables, memory a descendant cannot read while the ptrace scope is 1 or more (every job checks it), and each is
@@ -123,9 +123,12 @@ exit 0`;
 /**
  * The start script. Arguments: state root (empty: default), supervisor ref, run id, expected HEAD, n, ptrace-scope
  * file, the trusted tool directories (space separated), the supervisor text, the wrapper text, then n times (ref,
- * limit seconds, argument count, arguments) and last the worktree. The n keys arrive on stdin and are streamed to
- * the supervisor through a pipe by the `printf` builtin; the start script itself never holds a key in a variable on
- * any path. Prints one line: `RUNNING <start> <deadline>`, or one refusal word.
+ * limit seconds, argument count, arguments) and last the worktree. The n keys arrive on stdin. The start script reads
+ * and counts all of them and checks their shape BEFORE it creates anything: a short, empty, malformed or too long
+ * stream answers `KEYS` and leaves no directory. It holds them in non-exported variables only until the supervisor has
+ * been started (or on a refusal or re-attach, until it answers), passes them on through a pipe with the `printf`
+ * builtin, and unsets them on every path. Prints one line: `RUNNING <start> <deadline>`, `ENDED <start> <deadline>`
+ * (a re-attach to a sequence that already ended), or one refusal word.
  */
 const SEQUENCE_START = String.raw`root=$1; seq=$2; runid=$3; head=$4; n=$5; pfile=$6; dirs=$7; sup=$8; wrapper=$9
 shift 9
@@ -143,6 +146,16 @@ ps=0; if [ -r "$pfile" ]; then read ps < "$pfile"; fi
 case $ps in 1|2|3) ;; *) echo NOPTRACE; exit 0;; esac
 { (umask 077; mkdir -p -- "$root") 2>/dev/null && [ -d "$root" ] && [ -w "$root" ]; } || { echo ROOT; exit 0; }
 ulimit -c 0
+i=0
+while [ "$i" -lt "$n" ]; do
+  read k || { echo KEYS; exit 0; }
+  case $k in ''|*[!0-9a-f]*) echo KEYS; exit 0;; esac
+  [ "$(printf %s "$k" | wc -c)" -eq 64 ] || { echo KEYS; exit 0; }
+  eval "k$i=\$k"
+  i=$((i + 1))
+done
+unset k
+[ "$("$tmo" 2 dd bs=1 count=1 2>/dev/null | wc -c)" -eq 0 ] || { echo KEYS; exit 0; }
 walk() { _n=$1; shift; SUM=0; _i=0
   while [ "$_i" -lt "$_n" ]; do _s=$2; _c=$3; shift 3; SUM=$((SUM + _s)); while [ "$_c" -gt 0 ]; do shift; _c=$((_c - 1)); done; _i=$((_i + 1)); done
   WT=$1; }
@@ -154,25 +167,23 @@ if mkdir -m 700 -- "$sdir" 2>/dev/null; then
      ! { printf '%s %s\n' "$n" "$WT" >"$sdir/plan.tmp" && mv "$sdir/plan.tmp" "$sdir/plan"; }; then
     rm -rf -- "$sdir"; echo ERROR; exit 0
   fi
-  exec 3<&0
   {
     i=0
-    while [ "$i" -lt "$n" ]; do
-      read key <&3 || exit 1
-      case $key in ''|*[!0-9a-f]*) exit 1;; esac
-      printf '%s\n' "$key"
-      i=$((i + 1))
-    done
-  } 2>/dev/null |
-    setsid sh -c "$sup" fleet-gate-seq "$sdir" "$root" "$seq" "$runid" "$head" "$n" "$pfile" "$tmo" "$py3" "$git" "$wrapper" "$@" 3<&- >/dev/null 2>&1 &
-  exec 3<&-
+    while [ "$i" -lt "$n" ]; do eval "kk=\$k$i"; printf '%s\n' "$kk"; i=$((i + 1)); done
+  } |
+    setsid sh -c "$sup" fleet-gate-seq "$sdir" "$root" "$seq" "$runid" "$head" "$n" "$pfile" "$tmo" "$py3" "$git" "$wrapper" "$@" >/dev/null 2>&1 &
+  i=0; while [ "$i" -lt "$n" ]; do eval "unset k$i"; i=$((i + 1)); done; unset kk
   echo "RUNNING $now $deadline"
   exit 0
 fi
+i=0; while [ "$i" -lt "$n" ]; do eval "unset k$i"; i=$((i + 1)); done
 mrun=
 j=0; while [ ! -f "$sdir/meta" ] && [ "$j" -lt 10 ]; do sleep 0.2; j=$((j + 1)); done
 if [ -f "$sdir/meta" ]; then read mstart mdead mrun _rest < "$sdir/meta"; fi
-if [ -n "$mrun" ] && [ "$mrun" = "$runid" ]; then echo "RUNNING $mstart $mdead"; exit 0; fi
+if [ -n "$mrun" ] && [ "$mrun" = "$runid" ]; then
+  if [ -f "$sdir/ended" ]; then echo "ENDED $mstart $mdead"; else echo "RUNNING $mstart $mdead"; fi
+  exit 0
+fi
 echo EXISTS`;
 
 const JOB_REF = /^[0-9a-f]{24}-c(0|[1-9][0-9]{0,2})$/;
@@ -211,6 +222,8 @@ export type SequenceStartRefusal =
 export type SequenceStartResult =
   | { readonly ok: true; readonly startedAtMs: number; readonly deadlineMs: number }
   | { readonly ok: false; readonly reason: SequenceStartRefusal }
+  /** A repeated start of a sequence that already ended: the read states say what ran; nothing was started. */
+  | { readonly ok: false; readonly reason: 'sequence-ended' }
   | { readonly ok: false; readonly reason: 'host-unreachable' };
 
 /** The supervisor reference of a key hash. */
@@ -288,7 +301,8 @@ export function sequenceStartArgs(
 /** One answer line of the start script, or null for anything unrecognised. */
 export type ParsedSequenceStart =
   | { readonly kind: 'RUNNING'; readonly startedAtMs: number; readonly deadlineMs: number }
-  | { readonly kind: 'NOTOOLS' | 'NOPTRACE' | 'ROOT' | 'EXISTS' | 'ERROR' };
+  | { readonly kind: 'ENDED'; readonly startedAtMs: number; readonly deadlineMs: number }
+  | { readonly kind: 'NOTOOLS' | 'NOPTRACE' | 'ROOT' | 'EXISTS' | 'KEYS' | 'ERROR' };
 
 export function parseSequenceStartLine(stdout: string): ParsedSequenceStart | null {
   const line = stdout.trim();
@@ -296,7 +310,11 @@ export function parseSequenceStartLine(stdout: string): ParsedSequenceStart | nu
   if (running !== null) {
     return { kind: 'RUNNING', startedAtMs: Number(running[1]) * 1000, deadlineMs: Number(running[2]) * 1000 };
   }
-  if (line === 'NOTOOLS' || line === 'NOPTRACE' || line === 'ROOT' || line === 'EXISTS' || line === 'ERROR') {
+  const ended = /^ENDED (\d{1,12}) (\d{1,12})$/.exec(line);
+  if (ended !== null) {
+    return { kind: 'ENDED', startedAtMs: Number(ended[1]) * 1000, deadlineMs: Number(ended[2]) * 1000 };
+  }
+  if (line === 'NOTOOLS' || line === 'NOPTRACE' || line === 'ROOT' || line === 'EXISTS' || line === 'KEYS' || line === 'ERROR') {
     return { kind: line };
   }
   return null;
@@ -318,6 +336,10 @@ export function sequenceStartResult(parsed: ParsedSequenceStart | null): Sequenc
       return { ok: false, reason: 'state-root-unwritable' };
     case 'EXISTS':
       return { ok: false, reason: 'sequence-exists-other-run' };
+    case 'KEYS':
+      return { ok: false, reason: 'sequence-invalid' };
+    case 'ENDED':
+      return { ok: false, reason: 'sequence-ended' };
   }
 }
 
