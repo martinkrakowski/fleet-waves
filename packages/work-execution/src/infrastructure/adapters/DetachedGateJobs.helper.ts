@@ -62,6 +62,9 @@ import {
   parseSequenceStartLine,
   sequenceStartArgs,
   sequenceStartResult,
+  parseSequenceStopLine,
+  sequenceStopArgs,
+  type SequenceStopResult,
   type SequenceStartRequest,
   type SequenceStartResult,
 } from './GateSequence.helper.js';
@@ -976,6 +979,29 @@ export class DetachedGateJobs {
       return { ok: false, reason: 'host-unreachable' };
     }
     return sequenceStartResult(parseSequenceStartLine(String(status.stdout)));
+  }
+
+  /**
+   * Stops every job of one key hash on the host: the sequence's `stop` marker, then the supervisor, then each running
+   * job (plain jobs included), each only after its pid has been verified to hold that job's own directory. Idempotent
+   * and read-free of keys and output; answers a closed result. Never throws.
+   */
+  async stopByKeyHash(request: { readonly keyHash: string }): Promise<SequenceStopResult> {
+    if (typeof request.keyHash !== 'string' || !/^[0-9a-f]{24}$/.test(request.keyHash)) {
+      return { ok: false, reason: 'sequence-invalid' };
+    }
+    try {
+      const status = await this.executor.run(sequenceStopArgs(this.options.root ?? '', request.keyHash), {
+        timeoutMs: 30_000,
+        maxBufferBytes: 4096,
+      });
+      if (status === null || typeof status !== 'object' || status.exitCode !== 0 || status.error !== undefined) {
+        return { ok: false, reason: 'stop-host-unreachable' };
+      }
+      return parseSequenceStopLine(String(status.stdout));
+    } catch {
+      return { ok: false, reason: 'stop-host-unreachable' };
+    }
   }
 
   /** One idempotent step of a job: start it (mode `start`, absent directory only) or read its state. Never throws. */

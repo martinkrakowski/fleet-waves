@@ -121,6 +121,47 @@ end done "$n"
 exit 0`;
 
 /**
+ * Shell functions shared by the start script (previous-run stop) and the stop script. A pid is signalled only after
+ * its `/proc/<pid>/cmdline` has been verified to hold the job's own directory as an argument; anything else is left
+ * alone and reported as a mismatch. A running job is killed through its whole session (the per-command wrapper and
+ * the supervisor both lead their own, so the command, `timeout` and their children die with it).
+ */
+const SEQUENCE_STOP_FUNCTIONS = String.raw`MISMATCH=0; KILLED=0
+live_dir() { _ld=$1; _lp=$(cat "$_ld/pid" 2>/dev/null)
+  case $_lp in ''|0*|*[!0-9]*) return 1;; esac
+  kill -0 "$_lp" 2>/dev/null || return 1
+  [ -r "/proc/$_lp/cmdline" ] && tr "\000" "\n" < "/proc/$_lp/cmdline" | grep -qxF -- "$_ld"
+}
+stop_dir() { _sd=$1; _sp=$(cat "$_sd/pid" 2>/dev/null)
+  case $_sp in ''|0*|*[!0-9]*) return 0;; esac
+  kill -0 "$_sp" 2>/dev/null || return 0
+  if ! live_dir "$_sd"; then MISMATCH=1; return 0; fi
+  if [ -x /usr/bin/pkill ]; then /usr/bin/pkill -KILL -s "$_sp" 2>/dev/null; fi
+  kill -s KILL -- "-$_sp" 2>/dev/null
+  kill -s KILL "$_sp" 2>/dev/null
+  KILLED=$((KILLED + 1))
+}
+stop_hash() { _h=$1; _sup=$root/$_h-c900
+  if [ -d "$_sup" ] && [ ! -L "$_sup" ]; then : > "$_sup/stop" 2>/dev/null; stop_dir "$_sup"; fi
+  for _d in "$root"/"$_h"-*; do
+    [ -d "$_d" ] && [ ! -L "$_d" ] || continue
+    [ "$_d" = "$_sup" ] && continue
+    stop_dir "$_d"
+  done
+}
+`;
+
+/** The stop script: state root (empty: default), then the 24-hex key hash. Prints STOPPED, NOTHING or MISMATCH. */
+const SEQUENCE_STOP = SEQUENCE_STOP_FUNCTIONS + String.raw`root=$1; hash=$2
+if [ -z "$root" ]; then
+  if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
+  root=$base/fleet-v2/gate-jobs
+fi
+[ -d "$root" ] && [ ! -L "$root" ] || { echo NOTHING; exit 0; }
+stop_hash "$hash"
+if [ "$MISMATCH" -eq 1 ]; then echo MISMATCH; elif [ "$KILLED" -gt 0 ]; then echo STOPPED; else echo NOTHING; fi`;
+
+/**
  * The start script. Arguments: state root (empty: default), supervisor ref, run id, expected HEAD, n, ptrace-scope
  * file, the trusted tool directories (space separated), the supervisor text, the wrapper text, then n times (ref,
  * limit seconds, argument count, arguments) and last the worktree. The n keys arrive on stdin. The start script reads
@@ -130,7 +171,7 @@ exit 0`;
  * builtin, and unsets them on every path. Prints one line: `RUNNING <start> <deadline>`, `ENDED <start> <deadline>`
  * (a re-attach to a sequence that already ended), or one refusal word.
  */
-const SEQUENCE_START = String.raw`root=$1; seq=$2; runid=$3; head=$4; n=$5; pfile=$6; dirs=$7; sup=$8; wrapper=$9
+const SEQUENCE_START = SEQUENCE_STOP_FUNCTIONS + String.raw`root=$1; seq=$2; runid=$3; head=$4; n=$5; pfile=$6; dirs=$7; sup=$8; wrapper=$9
 shift 9
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
@@ -161,6 +202,16 @@ walk() { _n=$1; shift; SUM=0; _i=0
   WT=$1; }
 walk "$n" "$@"
 sdir=$root/$seq
+myhash=$(printf %s "$seq" | cut -c1-24)
+for o in "$root"/*-c900; do
+  [ -d "$o" ] && [ ! -L "$o" ] || continue
+  oh=$(basename -- "$o" | cut -c1-24)
+  [ "$oh" != "$myhash" ] || continue
+  live_dir "$o" || continue
+  { read _on owt < "$o/plan"; } 2>/dev/null || continue
+  [ "$owt" = "$WT" ] || continue
+  stop_hash "$oh"
+done
 deadline=$((now + SUM + 60))
 if mkdir -m 700 -- "$sdir" 2>/dev/null; then
   if ! { printf '%s %s %s\n' "$now" "$deadline" "$runid" >"$sdir/meta.tmp" && mv "$sdir/meta.tmp" "$sdir/meta"; } ||
@@ -346,4 +397,28 @@ export function sequenceStartResult(parsed: ParsedSequenceStart | null): Sequenc
 /** Whether a name is the reserved supervisor reference of some key hash. */
 export function isSequenceSupervisorRef(ref: string): boolean {
   return SEQUENCE_REF.test(ref);
+}
+
+export type SequenceStopResult =
+  | { readonly ok: true; readonly outcome: 'stopped' | 'nothing-to-stop' }
+  | { readonly ok: false; readonly reason: 'stop-pid-mismatch' | 'stop-host-unreachable' | 'sequence-invalid' };
+
+/** The argv of one stop by key hash. Only called with a 24-hex key hash. */
+export function sequenceStopArgs(root: string, keyHash: string): readonly string[] {
+  return ['sh', '-c', SEQUENCE_STOP, 'fleet-gate-stop', root, keyHash];
+}
+
+/** Maps the stop script's one answer word onto the typed result; anything else is an unreachable host. */
+export function parseSequenceStopLine(stdout: string): SequenceStopResult {
+  const line = stdout.trim();
+  if (line === 'STOPPED') {
+    return { ok: true, outcome: 'stopped' };
+  }
+  if (line === 'NOTHING') {
+    return { ok: true, outcome: 'nothing-to-stop' };
+  }
+  if (line === 'MISMATCH') {
+    return { ok: false, reason: 'stop-pid-mismatch' };
+  }
+  return { ok: false, reason: 'stop-host-unreachable' };
 }
