@@ -128,17 +128,21 @@ function countMarkerLines(lines: readonly string[]): number {
 /**
  * WatchLaneRunUseCase answers one bounded read of a lane run's output stream.
  *
- * The per-run call budget is charged BEFORE the port is called, so an
- * exhausted budget never reaches the port at all. The budget map is bounded:
- * at most `MAX_WATCH_BUDGET_RUNS` runs are tracked and the oldest tracked run
- * is displaced on overflow. An id that names no run is answered `not-found`
- * and gives its slot back — and the entry its arrival displaced is restored —
- * so ids that name nothing can never evict a real run's counter, even when
- * the map is full.
+ * The per-run call budget is CHECKED before the port is called, so an
+ * exhausted budget never reaches the port at all; calls in flight count
+ * against the window, so concurrent calls cannot overshoot it. The call is
+ * CHARGED once the port has answered, and an answer of `not-found` is never
+ * charged: an id that names no run therefore never touches the map, so it can
+ * neither occupy a slot, nor change the eviction order, nor push the map past
+ * `MAX_WATCH_BUDGET_RUNS`. The map is bounded: when a new run is charged at
+ * capacity the oldest tracked run is displaced first.
  */
 export class WatchLaneRunUseCase implements WatchLaneRunPort {
   /** The per-run fixed-window counters, in insertion order. */
   private readonly budget = new Map<string, WatchBudgetEntry>();
+
+  /** Calls started and not yet answered, per run: bounded by the calls in flight, empty when idle. */
+  private readonly inFlight = new Map<string, number>();
 
   constructor(private readonly deps?: WatchLaneRunDependencies) {}
 
@@ -171,16 +175,32 @@ export class WatchLaneRunUseCase implements WatchLaneRunPort {
     }
     const runId = parsed.request.runId;
 
-    // The budget is charged before the call: an exhausted budget must never
-    // invoke the port.
-    const charge = this.chargeBudget(runId, deps);
-    if (!charge.ok) {
+    // The budget is checked before the call: an exhausted budget must never
+    // invoke the port. The call is charged after the answer (see `settleBudget`).
+    const slot = this.reserveBudget(runId, deps);
+    if (!slot.ok) {
       return { outcome: 'budget-exhausted', exitCode: 1 };
     }
+    let charge = true;
+    try {
+      return await this.tailAndMap(parsed.request, isProxy, deps, () => {
+        charge = false;
+      });
+    } finally {
+      this.settleBudget(runId, slot.currentMs, charge, deps);
+    }
+  }
 
+  /** One port call and the validation of its answer; `onNotFound` is called when the run does not exist. */
+  private async tailAndMap(
+    request: Extract<ParseWatchLaneRunRequestResult, { ok: true }>['request'],
+    isProxy: IsProxy,
+    deps: WatchLaneRunDependencies,
+    onNotFound: () => void,
+  ): Promise<WatchLaneRunResult> {
     let raw: unknown;
     try {
-      raw = await deps.streamTail.tailLaneStream(parsed.request);
+      raw = await deps.streamTail.tailLaneStream(request);
     } catch {
       // A throwing or rejecting port is a transport failure; its message
       // never reaches the result.
@@ -210,17 +230,8 @@ export class WatchLaneRunUseCase implements WatchLaneRunPort {
       if (keys.length !== 1) {
         return UNREADABLE;
       }
-      // An id that names no run must not occupy a budget slot: the entry this
-      // call created is given back, while a run that already had an entry
-      // keeps its counter. The oldest entry this arrival displaced (when the
-      // map was full) is restored too, so a stream of invented ids cannot
-      // evict a real run's counter one slot at a time.
-      if (charge.created) {
-        this.budget.delete(runId);
-        if (charge.evicted !== null) {
-          this.budget.set(charge.evicted.runId, charge.evicted.entry);
-        }
-      }
+      // An id that names no run is not charged, so it never touches the budget map.
+      onNotFound();
       return { outcome: 'not-found', exitCode: 1 };
     }
 
@@ -283,35 +294,21 @@ export class WatchLaneRunUseCase implements WatchLaneRunPort {
   }
 
   /**
-   * Charges one call against the run's fixed window. The budget is charged
-   * before the port is called, so an exhausted budget never reaches it.
-   *
-   * The window rolls over when `nowMs - windowStartMs >= windowMs`; a clock
-   * that went backwards never rolls a window over. A broken clock, a broken
-   * budget configuration and an exhausted window are all
+   * Checks one call against the run's fixed window and reserves it while it is
+   * in flight; nothing is written to the budget map. The window rolls over
+   * when `nowMs - windowStartMs >= windowMs`; a clock that went backwards never
+   * rolls a window over. A broken clock, a broken budget configuration and an
+   * exhausted window (calls charged plus calls in flight) are all
    * `budget-exhausted`, never a call.
    *
-   * When a run has no entry yet and the map is already full, the oldest
-   * tracked run is displaced to make room; the displaced entry is returned
-   * so the caller can restore it if the new id turns out to name no run.
-   *
-   * Cost: `O(1)` per call, at most `MAX_WATCH_BUDGET_RUNS` tracked runs.
+   * Cost: `O(1)` per call.
    */
-  private chargeBudget(
-    runId: string,
-    deps: WatchLaneRunDependencies,
-  ): { ok: true; created: boolean; evicted: { runId: string; entry: WatchBudgetEntry } | null } | { ok: false } {
-    const maxCallsPerWindow = deps.maxCallsPerWindow ?? DEFAULT_WATCH_MAX_CALLS_PER_WINDOW;
-    const windowMs = deps.windowMs ?? DEFAULT_WATCH_WINDOW_MS;
-    const nowMs = deps.nowMs ?? Date.now;
-    if (
-      !isNonNegativeSafeInteger(maxCallsPerWindow)
-      || !isNonNegativeSafeInteger(windowMs)
-      || windowMs < 1
-      || typeof nowMs !== 'function'
-    ) {
+  private reserveBudget(runId: string, deps: WatchLaneRunDependencies): { ok: true; currentMs: number } | { ok: false } {
+    const config = readBudgetConfig(deps);
+    if (config === null) {
       return { ok: false };
     }
+    const { maxCallsPerWindow, windowMs, nowMs } = config;
     let currentMs: number;
     try {
       currentMs = nowMs();
@@ -324,37 +321,74 @@ export class WatchLaneRunUseCase implements WatchLaneRunPort {
     if (maxCallsPerWindow === 0) {
       return { ok: false };
     }
-
     const existing = this.budget.get(runId);
-    let windowStartMs = currentMs;
-    let count = 1;
-    if (existing !== undefined) {
-      const elapsed = currentMs - existing.windowStartMs;
-      if (currentMs >= existing.windowStartMs && elapsed >= windowMs) {
-        // The window has rolled over: the run starts a fresh one.
-        windowStartMs = currentMs;
-      } else {
-        if (existing.count >= maxCallsPerWindow) {
-          return { ok: false };
-        }
-        windowStartMs = existing.windowStartMs;
-        count = existing.count + 1;
-      }
+    const charged = existing !== undefined && !windowRolledOver(existing, currentMs, windowMs) ? existing.count : 0;
+    const pending = this.inFlight.get(runId) ?? 0;
+    if (charged + pending >= maxCallsPerWindow) {
+      return { ok: false };
     }
-    let evicted: { runId: string; entry: WatchBudgetEntry } | null = null;
-    if (existing === undefined && this.budget.size >= MAX_WATCH_BUDGET_RUNS) {
-      // The oldest tracked run gives its slot to the new one; its entry is
-      // remembered so the caller can restore it when the new id names no run.
+    this.inFlight.set(runId, pending + 1);
+    return { ok: true, currentMs };
+  }
+
+  /**
+   * Releases the in-flight reservation and, when `charge` is set, writes the
+   * charge: an existing run keeps its place in the map; a new run at capacity
+   * first displaces the oldest tracked run, so the map never holds more than
+   * `MAX_WATCH_BUDGET_RUNS` entries. Never throws.
+   */
+  private settleBudget(runId: string, currentMs: number, charge: boolean, deps: WatchLaneRunDependencies): void {
+    const pending = (this.inFlight.get(runId) ?? 1) - 1;
+    if (pending > 0) {
+      this.inFlight.set(runId, pending);
+    } else {
+      this.inFlight.delete(runId);
+    }
+    if (!charge) {
+      return;
+    }
+    const config = readBudgetConfig(deps);
+    if (config === null) {
+      return;
+    }
+    const existing = this.budget.get(runId);
+    if (existing !== undefined) {
+      if (windowRolledOver(existing, currentMs, config.windowMs)) {
+        this.budget.set(runId, { windowStartMs: currentMs, count: 1 });
+      } else {
+        this.budget.set(runId, { windowStartMs: existing.windowStartMs, count: existing.count + 1 });
+      }
+      return;
+    }
+    if (this.budget.size >= MAX_WATCH_BUDGET_RUNS) {
       const oldest = this.budget.keys().next();
       if (!oldest.done) {
-        const oldestEntry = this.budget.get(oldest.value);
-        if (oldestEntry !== undefined) {
-          evicted = { runId: oldest.value, entry: oldestEntry };
-        }
         this.budget.delete(oldest.value);
       }
     }
-    this.budget.set(runId, { windowStartMs, count });
-    return { ok: true, created: existing === undefined, evicted };
+    this.budget.set(runId, { windowStartMs: currentMs, count: 1 });
   }
+}
+
+/** The validated budget configuration, or null when it is broken (a broken budget refuses every call). */
+function readBudgetConfig(
+  deps: WatchLaneRunDependencies,
+): { maxCallsPerWindow: number; windowMs: number; nowMs: () => number } | null {
+  const maxCallsPerWindow = deps.maxCallsPerWindow ?? DEFAULT_WATCH_MAX_CALLS_PER_WINDOW;
+  const windowMs = deps.windowMs ?? DEFAULT_WATCH_WINDOW_MS;
+  const nowMs = deps.nowMs ?? Date.now;
+  if (
+    !isNonNegativeSafeInteger(maxCallsPerWindow)
+    || !isNonNegativeSafeInteger(windowMs)
+    || windowMs < 1
+    || typeof nowMs !== 'function'
+  ) {
+    return null;
+  }
+  return { maxCallsPerWindow, windowMs, nowMs };
+}
+
+/** A clock that went backwards never rolls a window over. */
+function windowRolledOver(entry: WatchBudgetEntry, currentMs: number, windowMs: number): boolean {
+  return currentMs >= entry.windowStartMs && currentMs - entry.windowStartMs >= windowMs;
 }

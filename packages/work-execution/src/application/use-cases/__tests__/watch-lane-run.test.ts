@@ -167,6 +167,70 @@ describe('WatchLaneRunUseCase', () => {
     expect((await useCase.watchLaneRun({ runId: runId(0) })).outcome).toBe('budget-exhausted');
   });
 
+  it('keeps the eviction order when a not-found id arrives at capacity', async () => {
+    const invented = runId(100_000);
+    const { useCase } = makeUseCase({ maxCallsPerWindow: 1 }, (request: unknown) => {
+      const runIdOfRequest = (request as { runId: string }).runId;
+      return runIdOfRequest === invented ? { outcome: 'not-found' } : okAnswer();
+    });
+    for (let index = 0; index < MAX_WATCH_BUDGET_RUNS; index += 1) {
+      expect((await useCase.watchLaneRun({ runId: runId(index) })).outcome).toBe('ok');
+    }
+    expect((await useCase.watchLaneRun({ runId: invented })).outcome).toBe('not-found');
+
+    // One real run past the bound evicts the oldest tracked run (runId(0)),
+    // not the second one: the not-found arrival must not have moved runId(0)
+    // to the newest position.
+    expect((await useCase.watchLaneRun({ runId: runId(MAX_WATCH_BUDGET_RUNS) })).outcome).toBe('ok');
+    expect((await useCase.watchLaneRun({ runId: runId(1) })).outcome).toBe('budget-exhausted');
+    expect((await useCase.watchLaneRun({ runId: runId(0) })).outcome).toBe('ok');
+  });
+
+  it('never holds more than 256 runs when charges overtake a not-found request that is still in flight', async () => {
+    const invented = runId(100_000);
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { useCase } = makeUseCase({ maxCallsPerWindow: 1 }, async (request: unknown) => {
+      if ((request as { runId: string }).runId === invented) {
+        await gate;
+        return { outcome: 'not-found' };
+      }
+      return okAnswer();
+    });
+    for (let index = 0; index < MAX_WATCH_BUDGET_RUNS; index += 1) {
+      expect((await useCase.watchLaneRun({ runId: runId(index) })).outcome).toBe('ok');
+    }
+    // The not-found request is in flight while 256 distinct runs are charged.
+    const inFlight = useCase.watchLaneRun({ runId: invented });
+    for (let index = 0; index < MAX_WATCH_BUDGET_RUNS; index += 1) {
+      expect((await useCase.watchLaneRun({ runId: runId(2000 + index) })).outcome).toBe('ok');
+    }
+    release?.();
+    expect(await inFlight).toEqual({ outcome: 'not-found', exitCode: 1 });
+    const tracked = (useCase as unknown as { budget: Map<string, unknown> }).budget;
+    expect(tracked.size).toBeLessThanOrEqual(MAX_WATCH_BUDGET_RUNS);
+    expect(tracked.has(invented)).toBe(false);
+  });
+
+  it('counts calls in flight against the window, so concurrent calls cannot overshoot it', async () => {
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { useCase, calls } = makeUseCase({ maxCallsPerWindow: 1 }, async () => {
+      await gate;
+      return okAnswer();
+    });
+    const first = useCase.watchLaneRun({ runId: runId(7) });
+    const second = await useCase.watchLaneRun({ runId: runId(7) });
+    expect(second).toEqual({ outcome: 'budget-exhausted', exitCode: 1 });
+    release?.();
+    expect((await first).outcome).toBe('ok');
+    expect(calls).toHaveLength(1);
+  });
+
   it('maps not-found, cursor-expired, and unavailable tail results without treating unknown as success', async () => {
     const missing = makeUseCase({}, { outcome: 'not-found' });
     expect(await missing.useCase.watchLaneRun({ runId: runId(2) })).toEqual({
