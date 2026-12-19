@@ -25,6 +25,7 @@ import type {
   WorktreeExistenceRequest,
 } from '../../application/ports/out/WorktreeExistencePort.out-port.js';
 import { isPhantomGuardState } from '../../domain/phantom-run-guard.js';
+import { laneRunJournalPendingIntent, type LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 
 /** The most live (non-terminal) runs the invariants will assess. */
 export const INVARIANT_RUN_FACTS_MAX_RUNS = 512;
@@ -277,9 +278,10 @@ export interface InvariantActiveRunWorktreeDeps {
 /**
  * INV10's reading: every run in an active state (running, gating, collecting, fixing) with whether its
  * latest attempt records a worktree and a host, and one batched existence answer for the recorded ones.
- * A parked or terminal run is not read. An attempt that cannot be read, or an existence answer that does
- * not come back one-for-one, is `unknown` for that run, never present and never absent. Any store that is
- * unreadable makes the whole reading `{ unavailable: true }`. Never throws.
+ * A parked or terminal run is not read, and neither is a run with a pending intent: its action is still
+ * in flight, so its worktree cannot be judged. An attempt that cannot be read, or an existence answer that
+ * does not come back one-for-one, is `unknown` for that run, never present and never absent. Any store that
+ * is unreadable makes the whole reading `{ unavailable: true }`. Never throws.
  */
 export async function readInvariantActiveRunWorktrees(
   deps: InvariantActiveRunWorktreeDeps,
@@ -327,6 +329,15 @@ async function collectActiveRunWorktrees(
     const conduct = latestConduct(entries);
     if (conduct === 'malformed') return UNAVAILABLE;
     if (conduct === null || run.parked || !isPhantomGuardState(conduct.state)) continue;
+    // INV10: a run with an action in flight is not judged: its worktree may still be
+    // coming up. A pending-intent read that throws makes the whole reading unavailable.
+    let pending: unknown;
+    try {
+      pending = laneRunJournalPendingIntent(entries as readonly LaneRunJournalEntryRecord[], run.runId);
+    } catch {
+      return UNAVAILABLE;
+    }
+    if (pending !== null) continue;
     if (active.length >= INVARIANT_RUN_FACTS_MAX_RUNS) return UNAVAILABLE;
     active.push({ run, state: conduct.state, enteredAtIso: conduct.recordedAtIso });
   }

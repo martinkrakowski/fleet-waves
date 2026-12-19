@@ -1,6 +1,6 @@
 // PF2: the conductor pass's phantom-run guard: one batched existence probe per pass, parks only on a
 // definite answer, an unanswered probe retries and later asks for attention, never a park.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
@@ -41,7 +41,12 @@ interface Spec {
   readonly placement: 'placed' | 'unplaced' | null | 'unreadable';
 }
 
-async function setup(specs: readonly Spec[], answers: () => readonly WorktreeExistence[] | Error, wired = true) {
+async function setup(
+  specs: readonly Spec[],
+  answers: () => readonly WorktreeExistence[] | Error | Promise<readonly WorktreeExistence[]>,
+  wired = true,
+  probeDeadlineMs?: number,
+) {
   const repo = new LaneRunRepositoryAdapter();
   const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attempts = new Map<string, unknown>();
@@ -96,19 +101,21 @@ async function setup(specs: readonly Spec[], answers: () => readonly WorktreeExi
       },
       graceMinutes: 15,
       maxUnknowns: 3,
+      ...(probeDeadlineMs === undefined ? {} : { probeDeadlineMs }),
     } }),
   });
   const pass = (nowIso: string) => {
     now = nowIso;
     return useCase.runPass({ holderId: HOLDER, nowIso });
   };
+  // The latest pass's flag for a run: a park shows up on the pass that decided it.
   const phantomOf = (n: number): boolean | undefined =>
-    advanced.filter((request) => request.runId === runId(n)).map((request) => request.worktreePhantom)[0];
-  return { pass, probes, advanced, phantomOf };
+    advanced.filter((request) => request.runId === runId(n)).map((request) => request.worktreePhantom).at(-1);
+  return { pass, probes, advanced, phantomOf, journal };
 }
 
 describe('RunConductorPassUseCase phantom-run guard (PF2)', () => {
-  it('probes every placed active run once, in ONE batch, and flags only the absent one', async () => {
+  it('probes every placed active run once, in ONE batch, and flags only the absent one after the debounce', async () => {
     const f = await setup(
       [
         { n: 0, state: 'running', placement: 'placed' },
@@ -120,9 +127,96 @@ describe('RunConductorPassUseCase phantom-run guard (PF2)', () => {
     await f.pass(SOON);
     expect(f.probes).toHaveLength(1);
     expect(f.probes[0]!.map((request) => request.worktreePath)).toEqual(['/w/0', '/w/1', '/w/2']);
+    // One absent reading is not a proof: nothing is flagged yet.
+    expect(f.phantomOf(0)).toBeUndefined();
+    expect(f.phantomOf(1)).toBeUndefined();
+    expect(f.phantomOf(2)).toBeUndefined();
+    await f.pass(SOON);
+    expect(f.probes).toHaveLength(2);
+    // The second consecutive absent reading parks that run only.
     expect(f.phantomOf(0)).toBeUndefined();
     expect(f.phantomOf(1)).toBe(true);
     expect(f.phantomOf(2)).toBeUndefined();
+  });
+
+  it('parks a run only on the second consecutive absent reading', async () => {
+    let call = 0;
+    const script: WorktreeExistence[][] = [['absent'], ['absent']];
+    const f = await setup([{ n: 0, state: 'running', placement: 'placed' }], () => script[call++]!);
+    await f.pass(SOON);
+    expect(f.phantomOf(0)).toBeUndefined();
+    await f.pass(SOON);
+    expect(f.phantomOf(0)).toBe(true);
+  });
+
+  it('a present reading between two absent readings breaks the streak, so the second absent never parks', async () => {
+    let call = 0;
+    const script: WorktreeExistence[][] = [['absent'], ['present'], ['absent']];
+    const f = await setup([{ n: 0, state: 'running', placement: 'placed' }], () => script[call++]!);
+    await f.pass(SOON);
+    await f.pass(SOON);
+    await f.pass(SOON);
+    expect(f.phantomOf(0)).toBeUndefined();
+  });
+
+  it('an unknown reading between two absent readings breaks the streak, so the second absent never parks', async () => {
+    let call = 0;
+    const script: WorktreeExistence[][] = [['absent'], ['unknown'], ['absent']];
+    const f = await setup([{ n: 0, state: 'running', placement: 'placed' }], () => script[call++]!);
+    await f.pass(SOON);
+    await f.pass(SOON);
+    await f.pass(SOON);
+    expect(f.phantomOf(0)).toBeUndefined();
+  });
+
+  it('a run that leaves the live set forgets its absent streak', async () => {
+    let call = 0;
+    const script: WorktreeExistence[][] = [['absent'], ['absent']];
+    const f = await setup([{ n: 0, state: 'running', placement: 'placed' }], () => script[call++]!);
+    await f.pass(SOON);
+    expect(f.phantomOf(0)).toBeUndefined();
+    // The run leaves the guarded states: it is no longer live for the guard.
+    await f.journal.append(laneRunConductEntry('01M64PT1PX2MAZVQDYAYMZ7W11', runId(0), 'watching-ci' as never, LATE));
+    await f.pass(LATE);
+    expect(f.probes).toHaveLength(1);
+    // The run comes back: the streak is gone, so the next absent reading is debounced again.
+    await f.journal.append(laneRunConductEntry('01M64PT1PX2MAZVQDYAYMZ7W12', runId(0), 'running' as never, LATE));
+    await f.pass(LATE);
+    expect(f.probes).toHaveLength(2);
+    expect(f.phantomOf(0)).toBeUndefined();
+  });
+
+  it('a probe that outlasts probeDeadlineMs counts as unknown for every requested run, never parks, and the pass proceeds', async () => {
+    const f = await setup(
+      [{ n: 0, state: 'running', placement: 'placed' }],
+      () => new Promise<readonly WorktreeExistence[]>(() => undefined),
+      true,
+      20,
+    );
+    const realSetTimeout = globalThis.setTimeout;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      let settled = false;
+      const pending = f.pass(SOON).then((result) => {
+        settled = true;
+        return result;
+      });
+      for (let i = 0; i < 40 && !settled; i += 1) {
+        await vi.advanceTimersByTimeAsync(10);
+        await new Promise((resolve) => {
+          realSetTimeout(resolve, 0);
+        });
+      }
+      const result = await pending;
+      expect(result).toMatchObject({ outcome: 'completed' });
+      expect(f.probes).toHaveLength(1);
+      // The probe timed out: unknown, never absent, so the run is not parked.
+      expect(f.phantomOf(0)).toBeUndefined();
+      // The deadline timer is cleared: no timer outlives the pass.
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('probes nothing for runs outside the active states', async () => {

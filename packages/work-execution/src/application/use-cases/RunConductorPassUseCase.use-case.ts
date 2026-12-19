@@ -24,6 +24,7 @@ import { parkedAtIsoOf } from '../../domain/stall-attention.js';
 import {
   PHANTOM_GRACE_MINUTES_DEFAULT,
   PHANTOM_MAX_UNKNOWNS_DEFAULT,
+  PHANTOM_MIN_ABSENTS_DEFAULT,
   decidePhantomRun,
   isPhantomGuardState,
 } from '../../domain/phantom-run-guard.js';
@@ -171,6 +172,12 @@ export interface RunConductorPassDependencies {
     readonly graceMinutes?: number;
     /** Consecutive unknown answers before an attention item is raised; absent reads as 3. */
     readonly maxUnknowns?: number;
+    /**
+     * PF2: how long one batched existence probe may take; a probe that outlasts it
+     * counts as unknown for every requested run (never absent, never a park). Absent
+     * reads as 20000; a value above 300000 is clamped to it.
+     */
+    readonly probeDeadlineMs?: number;
   };
   readonly autoEscalate?: {
     readonly resume: Pick<ResumeLaneRunPort, 'requestResume'>;
@@ -181,6 +188,19 @@ export interface RunConductorPassDependencies {
 
 /** B2: most automatic resumes one pass requests. */
 const AUTO_ESCALATE_MAX_PER_PASS = 10;
+
+/** PF2: the default bound on one batched existence probe. */
+export const PHANTOM_PROBE_DEADLINE_DEFAULT_MS = 20_000;
+/** PF2: the longest probe bound a caller may ask for; a larger value is clamped to it. */
+export const PHANTOM_PROBE_DEADLINE_MAX_MS = 300_000;
+
+/** The probe bound: a positive integer of at most the maximum, else the default. */
+function phantomProbeDeadlineMs(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    return PHANTOM_PROBE_DEADLINE_DEFAULT_MS;
+  }
+  return Math.min(value, PHANTOM_PROBE_DEADLINE_MAX_MS);
+}
 
 const DEFAULT_DISPATCH_STAGGER_MS = 20_000;
 
@@ -266,10 +286,19 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
   private readonly phantomUnknowns = new Map<string, number>();
 
   /**
+   * PF2: consecutive absent probe answers per run. One absent reading is not a
+   * proof, so the run parks only on the second consecutive one; a definite
+   * answer (or a gap) and a run leaving the live set clear the count.
+   */
+  private readonly phantomAbsents = new Map<string, number>();
+
+  /**
    * PF2: the runs whose recorded worktree is missing. One batched probe per pass
    * covers every active run that records a placement; a run with none is judged
-   * by the grace window alone. Never throws: any failure is `unknown`, which
-   * never parks (it counts toward an attention item after `maxUnknowns`).
+   * by the grace window alone. The probe is bounded by `probeDeadlineMs`: a
+   * probe that throws, answers short or never settles is `unknown`, which never
+   * parks (it counts toward an attention item after `maxUnknowns`). An absent
+   * answer parks only on the second consecutive one.
    */
   private async probePhantomRuns(
     liveRuns: readonly LaneRunRecord[],
@@ -330,11 +359,22 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       const requests = candidates.flatMap((candidate) => (candidate.request === null ? [] : [candidate.request]));
       let answers: readonly unknown[] = [];
       if (requests.length > 0) {
+        // PF2: the probe is bounded. A probe that throws, answers short or never
+        // settles is unknown for every requested run: never absent, never a park.
+        let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-          const probed: unknown = await config.worktreeExistence.probeExistence(requests);
+          const timeout = new Promise<readonly unknown[]>((resolve) => {
+            timer = setTimeout(() => resolve([]), phantomProbeDeadlineMs(config.probeDeadlineMs));
+          });
+          const probed: unknown = await Promise.race([
+            Promise.resolve(config.worktreeExistence.probeExistence(requests)),
+            timeout,
+          ]);
           answers = Array.isArray(probed) && probed.length === requests.length ? probed : [];
         } catch {
           answers = [];
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
         }
       }
       let next = 0;
@@ -358,17 +398,26 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
           graceMinutes: config.graceMinutes ?? PHANTOM_GRACE_MINUTES_DEFAULT,
           priorUnknowns: this.phantomUnknowns.get(runId) ?? 0,
           maxUnknowns: config.maxUnknowns ?? PHANTOM_MAX_UNKNOWNS_DEFAULT,
+          priorAbsents: this.phantomAbsents.get(runId) ?? 0,
+          minAbsents: PHANTOM_MIN_ABSENTS_DEFAULT,
         });
         if (verdict === 'park') {
           parks.add(runId);
           this.phantomUnknowns.delete(runId);
+          this.phantomAbsents.delete(runId);
+        } else if (verdict === 'absent-retry') {
+          this.phantomAbsents.set(runId, (this.phantomAbsents.get(runId) ?? 0) + 1);
+          this.phantomUnknowns.delete(runId);
         } else if (verdict === 'unknown-retry' || verdict === 'unknown-attention') {
           this.phantomUnknowns.set(runId, (this.phantomUnknowns.get(runId) ?? 0) + 1);
+          // A gap breaks the absent streak: an unanswered probe is not an absent one.
+          this.phantomAbsents.delete(runId);
           if (verdict === 'unknown-attention') {
             attention.push({ runId, kind: 'worktree-probe-unknown' });
           }
         } else {
           this.phantomUnknowns.delete(runId);
+          this.phantomAbsents.delete(runId);
         }
       }
       for (const runId of [...this.phantomUnknowns.keys()]) {
@@ -376,8 +425,15 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
           this.phantomUnknowns.delete(runId);
         }
       }
+      for (const runId of [...this.phantomAbsents.keys()]) {
+        if (!live.has(runId)) {
+          this.phantomAbsents.delete(runId);
+        }
+      }
     } catch {
       // Swallowed on purpose: the guard is advisory and the next pass repeats it.
+      // Only the parks of this pass are dropped; the counts of the runs it did
+      // read are left as they are.
       parks.clear();
     }
     return parks;

@@ -319,6 +319,23 @@ describe('readInvariantActiveRunWorktrees (INV10 input)', () => {
   const runner = { kind: 'opencode', remotePort: null, host: null, hostName: 'h1', agent: null, model: null, variant: null };
   const attemptOf = (id: string) => ({ id, worktreePath: `/w/${id}`, runner });
   const withAttempt = (runId: string, parked: unknown = null) => ({ runId, parked, attemptIds: [`a-${runId}`] });
+  // A run id the journal accepts: `run-` and a ULID.
+  const RUN_A = 'run-01M63WPH4GMF2CA3NQ7JAM4HS0';
+  const RUN_B = 'run-01M63WPH4GMF2CA3NQ7JAM4HS1';
+  const stepKey = (runId: string) => `${runId}/r0/prepare/0/a1`;
+  const intent = (runId: string) => ({
+    kind: 'intent',
+    runId,
+    key: stepKey(runId),
+    recordedAtIso: '2026-12-02T10:30:00.000Z',
+  });
+  const result = (runId: string) => ({
+    kind: 'result',
+    runId,
+    key: stepKey(runId),
+    outcome: 'completed',
+    recordedAtIso: '2026-12-02T10:40:00.000Z',
+  });
 
   function read(
     runs: unknown,
@@ -409,5 +426,35 @@ describe('readInvariantActiveRunWorktrees (INV10 input)', () => {
     );
     expect(failing).toEqual(UNAVAILABLE);
     expect(await readInvariantActiveRunWorktrees({} as never, 0)).toEqual(UNAVAILABLE);
+  });
+
+  it('skips a run with a pending intent and still assesses a run whose intent is finalized', async () => {
+    const { out, probes } = read(
+      [withAttempt(RUN_A), withAttempt(RUN_B)],
+      {
+        [RUN_A]: [conduct(RUN_A, 'running'), intent(RUN_A)],
+        [RUN_B]: [conduct(RUN_B, 'running'), intent(RUN_B), result(RUN_B)],
+      },
+      {
+        attempts: { [`a-${RUN_A}`]: attemptOf(`a-${RUN_A}`), [`a-${RUN_B}`]: attemptOf(`a-${RUN_B}`) },
+        answers: () => ['present'],
+      },
+    );
+    // The run whose action is still in flight is not probed and not reported.
+    expect(await out).toEqual([
+      { runId: RUN_B, state: 'running', enteredAtIso: '2026-12-02T11:00:00.000Z', hasPlacement: true, existence: 'present' },
+    ]);
+    expect(probes).toHaveLength(1);
+    expect(probes[0]).toHaveLength(1);
+  });
+
+  it('is unavailable when the pending-intent read throws on a hostile journal entry', async () => {
+    const hostile: Record<string, unknown> = { kind: 'intent', recordedAtIso: '2026-12-02T10:30:00.000Z' };
+    Object.defineProperty(hostile, 'runId', {
+      enumerable: true,
+      get: () => { throw new Error('boom'); },
+    });
+    const { out } = read([withAttempt(RUN_A)], { [RUN_A]: [conduct(RUN_A, 'running'), hostile] });
+    expect(await out).toEqual(UNAVAILABLE);
   });
 });

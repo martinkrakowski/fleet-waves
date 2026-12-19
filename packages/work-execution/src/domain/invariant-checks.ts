@@ -518,6 +518,9 @@ function inv10(p: unknown, t: Thresholds, nowIso: string): Outcome {
       graceMinutes: t.phantomRunGraceMinutes,
       priorUnknowns: 0,
       maxUnknowns: 1,
+      // The sentinel reads the store once and keeps no streak, so one absent reading
+      // is already a phantom here; the debounce belongs to the conductor pass.
+      minAbsents: 1,
     });
     if (verdict === "park") phantoms += 1;
     else if (verdict === "unknown-retry" || verdict === "unknown-attention") unknown += 1;
