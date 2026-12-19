@@ -154,7 +154,13 @@ function advanceRequest(): AdvanceLaneRunRequest {
   };
 }
 
-function escalationContext(entries: LaneRunJournalEntryRecord[]): {
+function escalationContext(
+  entries: LaneRunJournalEntryRecord[],
+  options: {
+    readonly attempt?: AttemptRecord;
+    readonly manifest?: Record<string, unknown>;
+  } = {},
+): {
   readonly ctx: { readonly deps: Record<string, unknown> };
   readonly append: ReturnType<typeof vi.fn>;
 } {
@@ -162,6 +168,8 @@ function escalationContext(entries: LaneRunJournalEntryRecord[]): {
     entries.push(entry);
     return { outcome: 'appended' as const };
   });
+  const manifestRaw = options.manifest === undefined ? null : JSON.stringify(options.manifest);
+  const recordedAttempt = options.attempt ?? attempt();
   const ctx = {
     deps: {
       runJournal: {
@@ -173,9 +181,13 @@ function escalationContext(entries: LaneRunJournalEntryRecord[]): {
         save: vi.fn(async (record: LaneRunRecord) => ({ outcome: 'saved' as const, record })),
       },
       attemptRepo: {
-        findAttemptById: vi.fn(async (_id: string) => attempt()),
+        findAttemptById: vi.fn(async (_id: string) => recordedAttempt),
       },
-      artifactPort: {},
+      artifactPort: {
+        readBriefFile: vi.fn(async () => manifestRaw === null ? null : 'frozen prose'),
+        readBriefManifest: vi.fn(async () => manifestRaw),
+      },
+      computeDigest: vi.fn(() => 'digest'),
       newUlid: vi.fn(() => '01MA6T29T8HWPXNHBE6D47GNAN'),
       escalationSeat: 'fix-agy',
       freeSeatBar: vi.fn(async () => []),
@@ -323,11 +335,118 @@ describe('fix-seat expressibility', () => {
     expect(append).toHaveBeenCalledTimes(2);
   });
 
+  it('refuses the escalation before the marker when the recorded assignment is unknown', async () => {
+    const first = attempt({ seatSelection: null, runner: null });
+    const second = attempt({ id: 'attempt-01MA6T29T8HWPXNHBE6D47GNAN01' });
+    const third = attempt({ id: 'attempt-01MA6T29T8HWPXNHBE6D47GNAN02' });
+    const entries: LaneRunJournalEntryRecord[] = [];
+    const { ctx, append } = escalationContext(entries, { attempt: first });
+    const result = await tryEscalatePark(
+      ctx as never,
+      runRecord({
+        round: 2,
+        attemptIds: [first.id, second.id, third.id],
+        parked: {
+          reason: 'fix-no-progress',
+          qualifier: null,
+          parkedFrom: 'fixing',
+          questionId: null,
+          class: 'other',
+        },
+      }),
+      gatheredFacts([first, second, third], null),
+      advanceRequest(),
+    );
+
+    expect(result).toEqual({ outcome: 'waiting', reason: 'parked' });
+    expect(entries.some((entry) => entry.kind === 'conduct' && entry.mode === 'escalation-seat')).toEqual(false);
+    expect(entries.filter((entry) => entry.kind === 'result' && entry.reasonCode === 'escalation-refused')).toEqual([
+      expect.objectContaining({ detail: 'escalation-seat-unknown' }),
+    ]);
+    expect(append).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses the escalation before the marker when the latest manifest disagrees with the first attempt', async () => {
+    const first = attempt();
+    const latest = attempt({
+      id: 'attempt-01MA6T29T8HWPXNHBE6D47GNAN01',
+      kind: 'fix',
+      fixNumber: 1,
+      priorAttemptId: ATTEMPT_ID,
+      briefDigest: 'digest',
+      briefPackagePath: '.lane/brief-package.md',
+      seatSelection: {
+        role: 'fix',
+        seatIndex: 0,
+        seatId: 'fix-agy',
+        model: 'fix-agy-model',
+        tool: 'agy',
+        variant: 'default',
+        agent: 'lane',
+      },
+      runner: {
+        kind: 'agy',
+        remotePort: null,
+        host: null,
+        hostName: 'lane-host',
+        agent: 'lane',
+        model: 'fix-agy-model',
+        variant: 'default',
+      },
+    });
+    const third = attempt({
+      id: 'attempt-01MA6T29T8HWPXNHBE6D47GNAN02',
+      kind: 'fix',
+      fixNumber: 2,
+      priorAttemptId: latest.id,
+      briefDigest: 'digest',
+      briefPackagePath: '.lane/brief-package.md',
+      seatSelection: latest.seatSelection,
+      runner: latest.runner,
+    });
+    const manifest = { modelAssignment: { seatTool: 'agy', agent: 'lane' } };
+    expect(runAssignmentOf([first, latest], manifest)).toEqual(null);
+    const entries: LaneRunJournalEntryRecord[] = [];
+    const { ctx, append } = escalationContext(entries, { attempt: latest, manifest });
+    const result = await tryEscalatePark(
+      ctx as never,
+      runRecord({
+        round: 2,
+        attemptIds: [ATTEMPT_ID, latest.id, third.id],
+        parked: {
+          reason: 'fix-no-progress',
+          qualifier: null,
+          parkedFrom: 'fixing',
+          questionId: null,
+          class: 'other',
+        },
+      }),
+      gatheredFacts([first, latest, third], null),
+      advanceRequest(),
+    );
+
+    expect(result).toEqual({ outcome: 'waiting', reason: 'parked' });
+    expect(entries.some((entry) => entry.kind === 'conduct' && entry.mode === 'escalation-seat')).toEqual(false);
+    expect(entries.filter((entry) => entry.kind === 'result' && entry.reasonCode === 'escalation-refused')).toEqual([
+      expect.objectContaining({ detail: 'escalation-seat-unknown' }),
+    ]);
+    expect(append).toHaveBeenCalledTimes(2);
+  });
+
   it('names escalation-seat-not-expressible for a run whose escalation marker was already written', async () => {
     const { ctx } = escalationContext([escalationMarker()]);
 
     await expect(escalationUnavailableCauseOf(ctx as never, runRecord({ round: 2 }))).resolves.toEqual(
       'escalation-seat-not-expressible',
+    );
+  });
+
+  it('names escalation-seat-unknown for a run whose recorded assignment cannot be read', async () => {
+    const first = attempt({ seatSelection: null, runner: null });
+    const { ctx } = escalationContext([escalationMarker()], { attempt: first });
+
+    await expect(escalationUnavailableCauseOf(ctx as never, runRecord({ round: 2 }))).resolves.toEqual(
+      'escalation-seat-unknown',
     );
   });
 

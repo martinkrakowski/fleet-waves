@@ -585,7 +585,7 @@ export async function recordProviderRefusal(
   }
 }
 
-/** Why an already-escalated run has no escalation seat: unconfigured, free-barred, unknown (the bar is unreadable), inexpressible, else not in the plan's fix seats. */
+/** Why an already-escalated run has no escalation seat: unconfigured, free-barred, unknown (the bar or assignment is unreadable), inexpressible, else not in the plan's fix seats. */
 export async function escalationUnavailableCauseOf(ctx: AdvanceStepContext, record: LaneRunRecord): Promise<string> {
   const configured = typeof ctx.deps.escalationSeat === 'string' ? ctx.deps.escalationSeat.trim() : '';
   if (configured === '') {
@@ -621,15 +621,22 @@ export async function escalationUnavailableCauseOf(ctx: AdvanceStepContext, reco
   const assignment = runAssignmentOf(attemptRecords, manifest);
   const plan = runSeatPlanOf(attemptRecords);
   const seat = plan?.getSeats('fix').find((candidate) => candidate.id === configured);
-  if (seat !== undefined && assignment !== null) {
-    const expressibility = fixSeatExpressible(
-      assignment,
-      { tool: seat.tool ?? null, agent: seat.agent ?? null },
-      ctx.deps.isProxy ?? (() => false),
-    );
-    if (expressibility.kind === 'refused') {
-      return 'escalation-seat-not-expressible';
-    }
+  if (seat === undefined) {
+    return 'escalation-seat-not-in-plan';
+  }
+  if (assignment === null) {
+    return 'escalation-seat-unknown';
+  }
+  const expressibility = fixSeatExpressible(
+    assignment,
+    { tool: seat.tool ?? null, agent: seat.agent ?? null },
+    ctx.deps.isProxy ?? (() => false),
+  );
+  if (expressibility.kind === 'refused') {
+    return 'escalation-seat-not-expressible';
+  }
+  if (expressibility.kind !== 'expressible') {
+    return 'escalation-seat-unknown';
   }
   return 'escalation-seat-not-in-plan';
 }
@@ -941,13 +948,17 @@ export type SeatEscalationPrecheck =
         | 'prior-not-collected-or-cancelled'
         | 'missing-seat-plan'
         | 'escalation-seat-not-in-plan'
-        | 'escalation-seat-not-expressible';
+        | 'escalation-seat-not-expressible'
+        | 'escalation-seat-unknown';
     };
 
 /**
  * R7b guards that read stored records: the latest attempt must be collected or
  * cancelled, and the escalation seat must be a fix seat of the frozen plan on
- * the first attempt. Pure; a refusal keeps the run parked.
+ * the first attempt. An explicit null assignment is unknown and refuses before
+ * the escalation marker; an omitted assignment preserves the direct-call
+ * behaviour of callers that do not provide run facts. Pure; a refusal keeps the
+ * run parked.
  */
 export function seatEscalationPrecheck(
   gathered: GatheredLaneRunFacts,
@@ -968,7 +979,10 @@ export function seatEscalationPrecheck(
   if (seat === undefined) {
     return { ok: false, reason: 'escalation-seat-not-in-plan' };
   }
-  if (runAssignment !== undefined && runAssignment !== null) {
+  if (runAssignment === null) {
+    return { ok: false, reason: 'escalation-seat-unknown' };
+  }
+  if (runAssignment !== undefined) {
     const expressibility = fixSeatExpressible(
       runAssignment,
       { tool: seat.tool ?? null, agent: seat.agent ?? null },
@@ -976,6 +990,9 @@ export function seatEscalationPrecheck(
     );
     if (expressibility.kind === 'refused') {
       return { ok: false, reason: 'escalation-seat-not-expressible' };
+    }
+    if (expressibility.kind !== 'expressible') {
+      return { ok: false, reason: 'escalation-seat-unknown' };
     }
   }
   return { ok: true };
