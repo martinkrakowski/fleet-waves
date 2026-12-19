@@ -426,7 +426,7 @@ describe('GateSequence read states', () => {
       expect(queued.statuses.get(ref(0))?.state).toBe('RUNNING');
       expect(queued.statuses.get(ref(1))?.state).toBe('QUEUED');
       expect(queued.statuses.get(ref(2))?.state).toBe('QUEUED');
-      expect(queued.statuses.get(ref(900))?.state).toBe('RUNNING');
+      expect(queued.statuses.get(ref(900))).toBeUndefined();
     }
     expect(snapshot()).toBe(before);
     expect(alive(supervisor)).toBe(true);
@@ -435,7 +435,7 @@ describe('GateSequence read states', () => {
     await sleep(300);
     const ended = await jobs.readStatuses([HASH]);
     expect(ended.ok && ended.statuses.get(ref(1))?.state).toBe('NOTRUN');
-    expect(ended.ok && ended.statuses.get(ref(900))?.state).toBe('DIED');
+    expect(ended.ok && ended.statuses.get(ref(900))).toBeUndefined();
   }, 30_000);
 
   it('answers queued for every command without a directory in one batched read', async () => {
@@ -511,13 +511,11 @@ describe('GateSequence read states', () => {
     expect(refused.ok).toBe(false);
   });
 
-  it('reads the supervisor directory as a running or died job', async () => {
+  it('never reads the supervisor reference as an ordinary job, alive or dead', async () => {
     await startReal([command(0, 'sleep 62.07'), command(1, 'true')]);
-    const running = await jobs.poll(readRequest(sequenceSupervisorRef(HASH)));
-    expect(running.state).toBe('running');
+    expect((await jobs.poll(readRequest(sequenceSupervisorRef(HASH)))).state).toBe('unreachable');
     process.kill(supervisorPid(), 'SIGKILL');
     await sleep(300);
-    const died = await jobs.poll(readRequest(sequenceSupervisorRef(HASH)));
-    expect(died.state).toBe('done');
+    expect((await jobs.poll(readRequest(sequenceSupervisorRef(HASH)))).state).toBe('unreachable');
   }, 30_000);
 });
