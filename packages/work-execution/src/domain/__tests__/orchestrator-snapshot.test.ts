@@ -3,12 +3,16 @@ import { types } from 'node:util';
 
 import { describe, expect, it } from 'vitest';
 
+import { LANE_RUN_STATES } from '../value-objects/LaneRunState.vo.js';
+
 import {
   ORCHESTRATOR_SNAPSHOT_FINDINGS_MAX,
   ORCHESTRATOR_SNAPSHOT_LABELS_PER_PR_MAX,
   ORCHESTRATOR_SNAPSHOT_OPEN_PRS_MAX,
   ORCHESTRATOR_SNAPSHOT_RUNS_MAX,
   ORCHESTRATOR_SNAPSHOT_UNITS_MAX,
+  ORCHESTRATOR_NOT_STOPPABLE_STATES,
+  ORCHESTRATOR_SNAPSHOT_TEXT_MAX_BYTES,
   ORCHESTRATOR_STOPPABLE_STATES,
   buildOrchestratorSnapshot,
   orchestratorRunStuck,
@@ -33,6 +37,11 @@ function run(overrides: Record<string, unknown> = {}): Record<string, unknown> {
     prNumber: null,
     ...overrides,
   };
+}
+
+/** A distinct, valid run id: the builder keeps the first of a repeated id. */
+function runIdOf(index: number): string {
+  return `run-${String(index).padStart(26, '0')}`;
 }
 
 function pullRequest(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -110,6 +119,10 @@ function built(value: unknown = input()): OrchestratorSnapshot {
   return result.snapshot;
 }
 
+function sha256(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
 function stuck(value: unknown): ReturnType<typeof orchestratorRunStuck> {
   return orchestratorRunStuck(value, types.isProxy);
 }
@@ -157,10 +170,10 @@ describe('orchestrator snapshot', () => {
     ]).toEqual([200, 100, 100, 150]);
 
     const result = build(input({
-      runs: Array.from({ length: 201 }, () => run()),
+      runs: Array.from({ length: 201 }, (_, index) => run({ runId: runIdOf(index) })),
       openPrs: Array.from({ length: 101 }, (_, index) => pullRequest({ number: index + 1 })),
-      units: Array.from({ length: 101 }, () => unit()),
-      findings: Array.from({ length: 151 }, () => finding()),
+      units: Array.from({ length: 101 }, (_, index) => unit({ lane: `lane-${index}` })),
+      findings: Array.from({ length: 151 }, (_, index) => finding({ id: `finding-${index}` })),
     }));
 
     expect(result.ok).toBe(true);
@@ -385,7 +398,7 @@ describe('orchestrator snapshot', () => {
           pendingIntent: { step: 'gate', reconciliation: 'guessed' },
           stopMode: 'stop',
         }),
-        run(),
+        run({ runId: runIdOf(2) }),
       ],
     }));
 
@@ -486,7 +499,6 @@ describe('orchestrator snapshot', () => {
       },
     });
 
-    expect(orchestratorRunStuck(proxied)).toBe('unknown');
     expect(orchestratorRunStuck(proxied, types.isProxy)).toBe('unknown');
     expect(trapRan).toBe(false);
   });
@@ -591,7 +603,7 @@ describe('orchestrator snapshot', () => {
       })],
     })).runs[0];
     expect(builtRun).toBeDefined();
-    expect(orchestratorRunStuck(builtRun)).toBe('over');
+    expect(orchestratorRunStuck(builtRun, types.isProxy)).toBe('over');
     expect(ORCHESTRATOR_STOPPABLE_STATES).toEqual([
       'dispatching',
       'running',
@@ -600,9 +612,6 @@ describe('orchestrator snapshot', () => {
       'brief-check',
       'code-review',
       'fixing',
-      'accepting',
-      'opening-pr',
-      'merging',
     ]);
   });
 
@@ -636,13 +645,13 @@ describe('orchestrator snapshot', () => {
   it('renders the flag words and the word UNKNOWN the prompt names', () => {
     const rendered = renderOrchestratorSnapshot(built(input({
       runs: [
-        run({ minutesInState: 91, stageLimitMinutes: 60, minutesSinceActivity: 15 }),
-        run({ minutesInState: 61, stageLimitMinutes: 60, minutesSinceActivity: 15 }),
-        run({ minutesInState: 61, stageLimitMinutes: 60, minutesSinceActivity: 14 }),
-        run({ minutesInState: 60, stageLimitMinutes: 60, minutesSinceActivity: 15 }),
-        run({ state: 'watching-ci', minutesInState: 91, stageLimitMinutes: 60, minutesSinceActivity: 15 }),
-        run({ minutesInState: 61, stageLimitMinutes: 60, minutesSinceActivity: null }),
-        run({ minutesInState: null, stageLimitMinutes: 60, minutesSinceActivity: 1 }),
+        run({ runId: runIdOf(1), minutesInState: 91, stageLimitMinutes: 60, minutesSinceActivity: 15  }),
+        run({ runId: runIdOf(2), minutesInState: 61, stageLimitMinutes: 60, minutesSinceActivity: 15  }),
+        run({ runId: runIdOf(3), minutesInState: 61, stageLimitMinutes: 60, minutesSinceActivity: 14  }),
+        run({ runId: runIdOf(4), minutesInState: 60, stageLimitMinutes: 60, minutesSinceActivity: 15  }),
+        run({ runId: runIdOf(5), state: 'watching-ci', minutesInState: 91, stageLimitMinutes: 60, minutesSinceActivity: 15  }),
+        run({ runId: runIdOf(6), minutesInState: 61, stageLimitMinutes: 60, minutesSinceActivity: null  }),
+        run({ runId: runIdOf(7), minutesInState: null, stageLimitMinutes: 60, minutesSinceActivity: 1  }),
       ],
     })));
 
@@ -819,5 +828,123 @@ describe('orchestrator snapshot', () => {
     const proxy = built(withProxy);
     expect(proxy.ops).toBeNull();
     expect(proxy.dropped).toBe(1);
+  });
+
+  it('lists every lane-run state as stoppable or as not stoppable with a reason', () => {
+    const stoppable = new Set<string>(ORCHESTRATOR_STOPPABLE_STATES);
+    const notStoppable = new Set<string>(Object.keys(ORCHESTRATOR_NOT_STOPPABLE_STATES));
+    for (const state of LANE_RUN_STATES) {
+      expect(stoppable.has(state) !== notStoppable.has(state), state).toBe(true);
+    }
+    expect([...stoppable, ...notStoppable].sort()).toEqual([...LANE_RUN_STATES].sort());
+    for (const reason of Object.values(ORCHESTRATOR_NOT_STOPPABLE_STATES)) {
+      expect(reason.length).toBeGreaterThan(0);
+    }
+    for (const state of ['accepting', 'opening-pr', 'merging']) {
+      expect(stoppable.has(state)).toBe(false);
+      const rendered = renderOrchestratorSnapshot(built(input({
+        runs: [run({ state, minutesInState: 500, stageLimitMinutes: 60, minutesSinceActivity: 90 })],
+      })));
+      expect(rendered).toContain('flag=waiting');
+      expect(rendered).not.toContain('WELL-OVER');
+    }
+  });
+
+  it('answers unknown for a run it was not given a detector for or did not validate', () => {
+    expect(stuck(null)).toBe('unknown');
+    expect(stuck({ state: 'running', minutesInState: 61, stageLimitMinutes: 60, minutesSinceActivity: 15 })).toBe('over');
+    expect(orchestratorRunStuck.length).toBe(2);
+  });
+
+  it('bounds the rendered text and cuts whole units, then pull requests, with a sign', () => {
+    const longTitle = 'x'.repeat(500);
+    const units = Array.from({ length: 100 }, (_, index) => unit({ lane: `lane-${index}`, title: longTitle, tierText: 'TIER-2' }));
+    const result = built(input({ units }));
+    const small = renderOrchestratorSnapshot(result);
+    expect(Buffer.byteLength(small, 'utf8')).toBeLessThanOrEqual(ORCHESTRATOR_SNAPSHOT_TEXT_MAX_BYTES);
+
+    // Force the bound with oversized lines in a snapshot built by hand.
+    const big = { ...result, units: Array.from({ length: 400 }, (_, index) => ({ ...(units[0] as object), lane: `lane-${index}`, title: 'y'.repeat(900) })) } as unknown as OrchestratorSnapshot;
+    const cut = renderOrchestratorSnapshot(big);
+    expect(Buffer.byteLength(cut, 'utf8')).toBeLessThanOrEqual(ORCHESTRATOR_SNAPSHOT_TEXT_MAX_BYTES);
+    expect(cut).toMatch(/text limit: \d+ units lines omitted/);
+    expect(cut).toContain('lane-0 ');
+    expect(cut).not.toContain('lane-399 ');
+    // Live runs and findings stay whole.
+    const withRuns = { ...big, runs: result.runs, findings: result.findings } as OrchestratorSnapshot;
+    const kept = renderOrchestratorSnapshot(withRuns);
+    expect(kept).toContain(`run id=${RUN_ID}`);
+    expect(kept).toContain('finding id=finding-17');
+  });
+
+  it('counts the runs, pull requests and units that were cut, per section', () => {
+    const many = (make: (index: number) => Record<string, unknown>, count: number): Record<string, unknown>[] =>
+      Array.from({ length: count }, (_, index) => make(index));
+    const snapshot = built(input({
+      runs: many((i) => run({ runId: `run-${String(i).padStart(26, '0')}` }), ORCHESTRATOR_SNAPSHOT_RUNS_MAX + 3),
+      openPrs: many((i) => pullRequest({ number: i + 1 }), ORCHESTRATOR_SNAPSHOT_OPEN_PRS_MAX + 4),
+      units: many((i) => unit({ lane: `lane-${i}` }), ORCHESTRATOR_SNAPSHOT_UNITS_MAX + 5),
+    }));
+    expect(snapshot.runsOmitted).toBe(3);
+    expect(snapshot.prsOmitted).toBe(4);
+    expect(snapshot.unitsOmitted).toBe(5);
+    const rendered = renderOrchestratorSnapshot(snapshot);
+    expect(rendered).toContain('runs omitted: 3');
+    expect(rendered).toContain('prs omitted: 4');
+    expect(rendered).toContain('units omitted: 5');
+  });
+
+  it('keeps the first of a duplicate id and counts the others', () => {
+    const snapshot = built(input({
+      runs: [run({ state: 'running' }), run({ state: 'parked' })],
+      openPrs: [pullRequest({ headSha: 'a'.repeat(40) }), pullRequest({ headSha: 'b'.repeat(40) })],
+      units: [unit({ title: 'first' }), unit({ title: 'second' })],
+      findings: [finding({ summary: 'first' }), finding({ summary: 'second' })],
+    }));
+    expect(snapshot.runs.map((entry) => entry.state)).toEqual(['running']);
+    expect(snapshot.openPrs.map((entry) => entry.headSha)).toEqual(['a'.repeat(40)]);
+    expect(snapshot.units.map((entry) => entry.title)).toEqual(['first']);
+    expect(snapshot.findings.map((entry) => entry.summary)).toEqual(['first']);
+    expect(snapshot.duplicatesDropped).toBe(4);
+    expect(renderOrchestratorSnapshot(snapshot)).toContain('duplicates dropped: 4');
+  });
+
+  it('renders a known absence as none and a missing fact as unknown for the pending intent and the stop mode', () => {
+    const none = renderOrchestratorSnapshot(built(input({ runs: [run({ pendingIntent: 'none', stopMode: 'none' })] })));
+    expect(none).toContain('pending-intent=none');
+    expect(none).toContain('stop-mode=none');
+    const unknown = renderOrchestratorSnapshot(built(input({ runs: [run({ pendingIntent: null, stopMode: null })] })));
+    expect(unknown).toContain('pending-intent=unknown');
+    expect(unknown).toContain('stop-mode=unknown');
+    const missing = renderOrchestratorSnapshot(built(input()));
+    expect(missing).toContain('pending-intent=unknown');
+    expect(missing).toContain('stop-mode=unknown');
+    const kept = built(input({ runs: [run({ pendingIntent: { step: 'merge', reconciliation: 'ambiguous' }, stopMode: 'force' })] })).runs[0];
+    expect(kept?.pendingIntent).toEqual({ step: 'merge', reconciliation: 'ambiguous' });
+    expect(kept?.stopMode).toBe('force');
+  });
+
+  it('hashes the facts without running ages, so an unchanged snapshot hashes the same each minute', () => {
+    const at = (minutesInState: number, minutesSinceActivity: number, haltSince: number, waited: number): string | null =>
+      snapshotHash(built(input({
+        runs: [run({ minutesInState, stageLimitMinutes: 600, minutesSinceActivity })],
+        ops: operations({ haltSinceMinutes: haltSince, approvedWithoutRun: { entries: [{ workOrderId: WORK_ORDER_ID, minutes: waited }], total: 3 } }),
+      })), sha256);
+    const first = at(100, 20, 12, 7);
+    expect(first).not.toBeNull();
+    expect(at(101, 21, 13, 8)).toBe(first);
+    // A band the rules decide on does change it.
+    expect(at(100, 5, 12, 7)).not.toBe(first);
+    expect(at(700, 20, 12, 7)).not.toBe(first);
+  });
+
+  it('lets every finding change the hash, not only the six rendered', () => {
+    const findings = (count: number): Record<string, unknown>[] =>
+      Array.from({ length: count }, (_, index) => finding({ id: `finding-${index}`, summary: `s${index}` }));
+    const base = snapshotHash(built(input({ findings: findings(10) })), sha256);
+    const changed = findings(10);
+    changed[9] = finding({ id: 'finding-9', summary: 'changed' });
+    expect(snapshotHash(built(input({ findings: changed })), sha256)).not.toBe(base);
+    expect(renderOrchestratorSnapshot(built(input({ findings: findings(10) })))).not.toContain('finding id=finding-9');
   });
 });
