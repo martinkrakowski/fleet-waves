@@ -32,6 +32,9 @@ export const WATCH_MAX_LINE_CHARS = 16_384;
 /** The bound on one batch of lines. */
 export const WATCH_MAX_BATCH_LINES = 2000;
 
+/** The bound on one reason or reason code. */
+export const WATCH_MAX_REASON_CHARS = 128;
+
 /**
  * The allowed own keys of a watch answer's `result` record: the line buffer
  * (`lines`) with the cursor state and the outcome metadata around it. A key
@@ -50,7 +53,22 @@ export const WATCH_LINE_BUFFER_KEYS = [
 ] as const;
 
 /** The allowed own keys of the envelope itself. */
-const WATCH_ENVELOPE_KEYS = ["operationId", "code", "result"] as const;
+export const WATCH_ENVELOPE_KEYS = ["operationId", "code", "result"] as const;
+
+/** The reason codes emitted by the api watch route for a refused result. */
+export const WATCH_REASON_CODES = [
+  "invalid-request",
+  "invalid-run-id",
+  "invalid-cursor",
+  "invalid-detector",
+] as const;
+
+/** The reasons emitted by the api watch route for an unavailable result. */
+export const WATCH_REASONS = [
+  "unreadable",
+  "transport-error",
+  "timeout",
+] as const;
 
 /** The reason an unavailable answer reports when it names no cause. */
 const UNAVAILABLE_REASON = "the api boundary could not read the run stream";
@@ -99,9 +117,24 @@ function isBoundedCount(value: unknown): value is number {
   );
 }
 
-/** A non-empty string, or nothing. */
-function readText(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null;
+/** Whether a value is a non-empty reason within the character bound. */
+export function isBoundedWatchReason(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= WATCH_MAX_REASON_CHARS
+  );
+}
+
+/** A bounded reason the api watch route emits, or nothing. */
+function readText(
+  value: unknown,
+  allowedValues: readonly string[],
+): string | null {
+  if (!isBoundedWatchReason(value)) {
+    return null;
+  }
+  return allowedValues.some((allowed) => allowed === value) ? value : null;
 }
 
 /**
@@ -222,14 +255,14 @@ function parseOutcomeResult(
     return parseCursorExpired(result);
   }
   if (outcome === "unavailable") {
-    const reason = readText(result.reason);
+    const reason = readText(result.reason, WATCH_REASONS);
     return reason === null ? null : { outcome: "unavailable", reason };
   }
   if (outcome === "budget-exhausted") {
     return { outcome: "budget-exhausted" };
   }
   if (outcome === "refused") {
-    const reason = readText(result.reasonCode);
+    const reason = readText(result.reasonCode, WATCH_REASON_CODES);
     return reason === null ? null : { outcome: "refused", reason };
   }
   return null;
@@ -282,7 +315,7 @@ function parseErrorCode(
       if (!resultMatchesCode(result, "unavailable")) {
         return null;
       }
-      const reason = result === null ? UNAVAILABLE_REASON : readText(result.reason);
+      const reason = result === null ? UNAVAILABLE_REASON : readText(result.reason, WATCH_REASONS);
       return reason === null ? null : { outcome: "unavailable", reason };
     }
     case "RATE_LIMITED":
@@ -296,7 +329,7 @@ function parseErrorCode(
       if (!resultMatchesCode(result, "refused")) {
         return null;
       }
-      const reason = result === null ? REFUSED_REASON : readText(result.reasonCode);
+      const reason = result === null ? REFUSED_REASON : readText(result.reasonCode, WATCH_REASON_CODES);
       return reason === null ? null : { outcome: "refused", reason };
     }
     default:
