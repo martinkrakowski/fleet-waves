@@ -28,7 +28,7 @@ interface RecordedCall {
   readonly env: Readonly<Record<string, string>> | undefined;
 }
 
-type ScriptedResult = CommandRunResult | ((call: RecordedCall) => CommandRunResult);
+type ScriptedResult = CommandRunResult | ((call: RecordedCall) => CommandRunResult | Promise<CommandRunResult>);
 
 class FakeExecutor implements CommandExecutorPort {
   readonly calls: RecordedCall[] = [];
@@ -64,10 +64,10 @@ function rootScript(): ScriptedResult[] {
   return [
     completed(),
     completed(),
-    completed(),
-    completed(),
     completed(`${CLONE_DIR}\n`),
     completed(`${WORKTREE_ROOT}\n`),
+    completed(),
+    completed(),
   ];
 }
 
@@ -174,43 +174,52 @@ describe('OrchestratorScratchWorktree', () => {
   });
 
   it('refuses a root whose scratch folder cannot be created or is a link, before any clone command', async () => {
-    const cannotCreate = new FakeExecutor([completed(), completed(), failed()]);
+    const cannotCreate = new FakeExecutor([
+      completed(),
+      completed(),
+      completed(`${CLONE_DIR}\n`),
+      completed(`${WORKTREE_ROOT}\n`),
+      failed(),
+    ]);
     expect(await create(cannotCreate).prepare()).toEqual({ ok: false, reason: 'invalid-path' });
     expect(cannotCreate.calls.map((call) => call.argv)).toEqual([
       ['test', '-d', WORKTREE_ROOT],
       ['test', '!', '-L', WORKTREE_ROOT],
+      ['realpath', '-e', '--', CLONE_DIR],
+      ['realpath', '-e', '--', WORKTREE_ROOT],
       ['mkdir', '-p', PARENT_DIR],
     ]);
 
-    const isLink = new FakeExecutor([completed(), completed(), completed(), failed()]);
+    const isLink = new FakeExecutor([
+      completed(),
+      completed(),
+      completed(`${CLONE_DIR}\n`),
+      completed(`${WORKTREE_ROOT}\n`),
+      completed(),
+      failed(),
+    ]);
     expect(await create(isLink).prepare()).toEqual({ ok: false, reason: 'invalid-path' });
-    expect(isLink.calls).toHaveLength(4);
+    expect(isLink.calls).toHaveLength(6);
     expect(isLink.calls.some((call) => call.argv.includes('worktree'))).toBe(false);
   });
 
-  it('refuses a clone or root path that is not its own real path, before any clone command', async () => {
-    const linkedClone = new FakeExecutor([
-      completed(),
-      completed(),
-      completed(),
-      completed(),
-      completed('/elsewhere/repo\n'),
-    ]);
+  it('refuses a clone or root path that is not its own real path before creating anything', async () => {
+    const linkedClone = new FakeExecutor([completed(), completed(), completed('/elsewhere/repo\n')]);
     expect(await create(linkedClone).prepare()).toEqual({ ok: false, reason: 'invalid-path' });
-    expect(linkedClone.calls.some((call) => call.argv.includes('config'))).toBe(false);
+    expect(linkedClone.calls.some((call) => call.argv[0] === 'mkdir')).toBe(false);
 
     const linkedRoot = new FakeExecutor([
-      completed(),
-      completed(),
       completed(),
       completed(),
       completed(`${CLONE_DIR}\n`),
       completed('/elsewhere/trees\n'),
     ]);
     expect(await create(linkedRoot).prepare()).toEqual({ ok: false, reason: 'invalid-path' });
+    expect(linkedRoot.calls.some((call) => call.argv[0] === 'mkdir')).toBe(false);
 
-    const unresolved = new FakeExecutor([completed(), completed(), completed(), completed(), failed()]);
+    const unresolved = new FakeExecutor([completed(), completed(), failed()]);
     expect(await create(unresolved).prepare()).toEqual({ ok: false, reason: 'invalid-path' });
+    expect(unresolved.calls.some((call) => call.argv[0] === 'mkdir')).toBe(false);
   });
 
   it('passes a clone path with spaces and shell characters as one argument and never builds a shell string', async () => {
@@ -218,10 +227,10 @@ describe('OrchestratorScratchWorktree', () => {
     const executor = new FakeExecutor([
       completed(),
       completed(),
-      completed(),
-      completed(),
       completed(`${odd}\n`),
       completed(`${WORKTREE_ROOT}\n`),
+      completed(),
+      completed(),
       completed('core.hooksPath\0'),
     ]);
     const helper = createOrchestratorScratchWorktree({
@@ -233,7 +242,7 @@ describe('OrchestratorScratchWorktree', () => {
     });
 
     expect(await helper.prepare()).toEqual({ ok: false, reason: 'clone-untrusted' });
-    expect(executor.calls[4]?.argv).toEqual(['realpath', '-e', '--', odd]);
+    expect(executor.calls[2]?.argv).toEqual(['realpath', '-e', '--', odd]);
     const git = executor.calls[6]?.argv ?? [];
     expect(git.filter((part) => part === odd)).toHaveLength(1);
     for (const call of executor.calls) {
@@ -262,10 +271,10 @@ describe('OrchestratorScratchWorktree', () => {
     expect(executor.calls.map((call) => call.argv)).toEqual([
       ['test', '-d', WORKTREE_ROOT],
       ['test', '!', '-L', WORKTREE_ROOT],
-      ['mkdir', '-p', PARENT_DIR],
-      ['test', '!', '-L', PARENT_DIR],
       ['realpath', '-e', '--', CLONE_DIR],
       ['realpath', '-e', '--', WORKTREE_ROOT],
+      ['mkdir', '-p', PARENT_DIR],
+      ['test', '!', '-L', PARENT_DIR],
       pinnedLocalGitArgv(CLONE_DIR, ['config', '-z', '--local', '--includes', '--name-only', '--list']),
       pinnedLocalGitArgv(CLONE_DIR, ['config', '-z', '--local', '--includes', '--get-all', 'remote.origin.url']),
       pinnedRemoteGitArgv(CLONE_DIR, 'fetch', ['origin', 'main']),
@@ -341,7 +350,7 @@ describe('OrchestratorScratchWorktree', () => {
       completed(`${GIT_DIR}\n`),
       failed(),
     ]);
-    expect(await create(noMarker).prepare()).toEqual({ ok: false, reason: 'not-a-worktree' });
+    expect(await create(noMarker).prepare()).toEqual({ ok: false, reason: 'marker-missing' });
 
     const symbolic = new FakeExecutor([
       ...rootScript(),
@@ -356,6 +365,108 @@ describe('OrchestratorScratchWorktree', () => {
       completed('refs/heads/fleet/lane\n'),
     ]);
     expect(await create(symbolic).prepare()).toEqual({ ok: false, reason: 'not-a-worktree' });
+  });
+
+  function unmarkedScript(): ScriptedResult[] {
+    return [
+      ...rootScript(),
+      ...trustedCloneScript(),
+      completed(),
+      completed(`${COMMIT}\n`),
+      completed(),
+      completed(),
+      completed(`${SCRATCH_DIR}\n`),
+      completed(`${CLONE_DIR}/.git\n`),
+      completed(`${CLONE_DIR}/.git\n`),
+      failed(),
+      completed(`${MARKER_PATH}\n`),
+      completed(`${GIT_DIR}\n`),
+      failed(),
+    ];
+  }
+
+  const LISTED = `worktree ${CLONE_DIR}\nHEAD ${COMMIT}\nbranch refs/heads/main\n\nworktree ${SCRATCH_DIR}\nHEAD ${COMMIT}\ndetached\n`;
+
+  it('heals a worktree left without its marker by a crash, writing the marker and removing nothing', async () => {
+    const executor = new FakeExecutor([
+      ...unmarkedScript(),
+      completed(LISTED),
+      completed(),
+      completed(),
+      completed(),
+      completed(),
+      completed(),
+      completed(),
+    ]);
+
+    expect(await create(executor).prepare()).toEqual({ ok: true, path: SCRATCH_DIR });
+
+    const tee = executor.calls.find((call) => call.argv[0] === 'tee');
+    expect(tee?.argv).toEqual(['tee', MARKER_PATH]);
+    expect(tee?.input).toBe(MARKER);
+    expect(executor.calls.some((call) => call.argv.includes('remove'))).toBe(false);
+  });
+
+  it('names marker-missing and writes nothing when the unmarked worktree cannot be proven this one', async () => {
+    const cases: Array<readonly ScriptedResult[]> = [
+      [completed(`worktree ${CLONE_DIR}\nHEAD ${COMMIT}\n`)],
+      [completed(LISTED), completed(' M tracked-file\n')],
+      [completed(LISTED), completed(''), failed()],
+    ];
+    for (const rest of cases) {
+      const executor = new FakeExecutor([...unmarkedScript(), ...rest]);
+      expect(await create(executor).prepare()).toEqual({ ok: false, reason: 'marker-missing' });
+      expect(executor.calls.some((call) => call.argv[0] === 'tee')).toBe(false);
+      expect(executor.calls.some((call) => call.argv.includes('--force'))).toBe(false);
+    }
+  });
+
+  it('allows no write after a later prepare fails, even though an earlier one succeeded', async () => {
+    const executor = new FakeExecutor([
+      ...freshScript(),
+      ...rootScript(),
+      ...trustedCloneScript(),
+      failed(),
+    ]);
+    const helper = create(executor);
+
+    expect(await helper.prepare()).toEqual({ ok: true, path: SCRATCH_DIR });
+    expect(await helper.prepare()).toEqual({ ok: false, reason: 'fetch-failed' });
+    const before = executor.calls.length;
+    await expect(helper.writeSnapshot(SCRATCH_DIR, 'data')).rejects.toThrow('scratch-write');
+    await expect(helper.writeBrief(SCRATCH_DIR, 'data')).rejects.toThrow('scratch-write');
+    expect(executor.calls).toHaveLength(before);
+  });
+
+  it('holds a write that is asked for while a prepare is running until that prepare has finished', async () => {
+    let release: (value: CommandRunResult) => void = () => undefined;
+    const gate = new Promise<CommandRunResult>((resolve) => {
+      release = resolve;
+    });
+    const executor = new FakeExecutor([
+      ...freshScript(),
+      ...rootScript(),
+      ...trustedCloneScript(),
+      () => gate,
+    ]);
+    const helper = create(executor);
+    expect(await helper.prepare()).toEqual({ ok: true, path: SCRATCH_DIR });
+    const before = executor.calls.length;
+
+    const second = helper.prepare();
+    const write = helper.writeSnapshot(SCRATCH_DIR, 'data');
+    const settled = write.then(
+      () => 'resolved',
+      (error: unknown) => (error instanceof Error ? error.message : 'other'),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    // The second prepare is parked at its fetch; the write has run nothing.
+    expect(executor.calls.slice(before).some((call) => call.argv.some((part) => part.includes('/.lane')))).toBe(false);
+    release(failed());
+
+    expect(await second).toEqual({ ok: false, reason: 'fetch-failed' });
+    expect(await settled).toBe('scratch-write');
+    expect(executor.calls.slice(before).some((call) => call.argv.some((part) => part.includes('/.lane')))).toBe(false);
   });
 
   it('writes the snapshot and the brief only inside the lane directory over stdin and refuses links and other paths', async () => {

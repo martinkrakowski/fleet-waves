@@ -37,7 +37,8 @@ export type PrepareFailureReason =
   | 'fetch-failed'
   | 'create-failed'
   | 'refresh-failed'
-  | 'not-a-worktree';
+  | 'not-a-worktree'
+  | 'marker-missing';
 
 /** Result of one scratch preparation attempt. */
 export type PrepareResult =
@@ -131,8 +132,8 @@ function markerContent(seatId: string): string {
 }
 
 /**
- * Verify the worktree root is a real directory on the host, create the owned folder under it, and prove that the
- * clone and root paths are their own real paths.
+ * Verify the worktree root is a real directory on the host, prove that the clone and root paths are their own real
+ * paths, and only then create the owned folder under the root.
  */
 async function verifyWorktreeRoot(executor: CommandExecutorPort, paths: ScratchPaths): Promise<boolean> {
   const directory = await runCommand(executor, ['test', '-d', paths.worktreeRoot], {
@@ -147,6 +148,11 @@ async function verifyWorktreeRoot(executor: CommandExecutorPort, paths: ScratchP
   if (!succeeded(notLink)) {
     return false;
   }
+  // The configured paths are checked lexically only; the real path of each must be the path itself, so a link in
+  // any component (which `test -L` on the last component cannot see) is refused before anything is created.
+  if (!(await realPathIs(executor, paths.cloneDir)) || !(await realPathIs(executor, paths.worktreeRoot))) {
+    return false;
+  }
   // The one folder this helper owns under the root: created through the executor, and never a link.
   const parent = await runCommand(executor, ['mkdir', '-p', paths.parentDir], {
     timeoutMs: PROBE_TIMEOUT_MS,
@@ -157,14 +163,7 @@ async function verifyWorktreeRoot(executor: CommandExecutorPort, paths: ScratchP
   const parentNotLink = await runCommand(executor, ['test', '!', '-L', paths.parentDir], {
     timeoutMs: PROBE_TIMEOUT_MS,
   });
-  if (!succeeded(parentNotLink)) {
-    return false;
-  }
-  // The configured paths are checked lexically only; the real path of each must be the path itself, so a link in
-  // any component (which `test -L` on the last component cannot see) is refused before any clone command.
-  return (
-    (await realPathIs(executor, paths.cloneDir)) && (await realPathIs(executor, paths.worktreeRoot))
-  );
+  return succeeded(parentNotLink);
 }
 
 /** Whether the host resolves `path` (symbolic links followed) to exactly `path`. One argv element, never a shell string. */
@@ -276,12 +275,12 @@ async function prepareFreshScratch(
 async function proveScratchOwnership(
   executor: CommandExecutorPort,
   paths: ScratchPaths,
-): Promise<boolean> {
+): Promise<'owned' | 'refused' | { readonly unmarked: string }> {
   const notLink = await runCommand(executor, ['test', '!', '-L', paths.scratchDir], {
     timeoutMs: PROBE_TIMEOUT_MS,
   });
   if (!succeeded(notLink)) {
-    return false;
+    return 'refused';
   }
   const topLevel = await runCommand(
     executor,
@@ -289,7 +288,7 @@ async function proveScratchOwnership(
     { timeoutMs: GIT_TIMEOUT_MS },
   );
   if (!succeeded(topLevel) || topLevel.stdout.trim() !== paths.scratchDir) {
-    return false;
+    return 'refused';
   }
   const scratchCommonDir = await runCommand(
     executor,
@@ -306,7 +305,7 @@ async function proveScratchOwnership(
     !succeeded(cloneCommonDir) ||
     scratchCommonDir.stdout.trim() !== cloneCommonDir.stdout.trim()
   ) {
-    return false;
+    return 'refused';
   }
   const symbolicHead = await runCommand(
     executor,
@@ -314,20 +313,20 @@ async function proveScratchOwnership(
     { timeoutMs: GIT_TIMEOUT_MS },
   );
   if (symbolicHead === null || symbolicHead.exitCode !== 1 || symbolicHead.error !== undefined) {
-    return false;
+    return 'refused';
   }
   const markerPath = await markerPathFor(executor, paths.scratchDir);
   if (markerPath === null) {
-    return false;
+    return 'refused';
   }
   const markerPresent = await runCommand(executor, ['test', '-f', markerPath], {
     timeoutMs: PROBE_TIMEOUT_MS,
   });
   if (!succeeded(markerPresent)) {
-    return false;
+    return { unmarked: markerPath };
   }
   const marker = await runCommand(executor, ['cat', markerPath], { timeoutMs: PROBE_TIMEOUT_MS });
-  return succeeded(marker) && marker.stdout === markerContent(paths.seatId);
+  return succeeded(marker) && marker.stdout === markerContent(paths.seatId) ? 'owned' : 'refused';
 }
 
 /** Reset a proven scratch worktree to the public head and remove earlier strays. */
@@ -358,13 +357,58 @@ async function refreshScratch(
   return { ok: true, path: paths.scratchDir };
 }
 
+/**
+ * A crash between `worktree add` and the marker write leaves a worktree that is this clone's, at this exact path,
+ * detached, with no marker. When all of that is proven and the tree is clean and its HEAD is already on the public
+ * line, the marker is written (nothing is removed or reset); anything short of that is `marker-missing`.
+ */
+async function healMissingMarker(
+  executor: CommandExecutorPort,
+  paths: ScratchPaths,
+  markerPath: string,
+): Promise<boolean> {
+  const listed = await runCommand(
+    executor,
+    pinnedLocalGitArgv(paths.cloneDir, ['worktree', 'list', '--porcelain']),
+    { timeoutMs: GIT_TIMEOUT_MS },
+  );
+  if (!succeeded(listed) || !listed.stdout.split('\n').includes(`worktree ${paths.scratchDir}`)) {
+    return false;
+  }
+  const status = await runCommand(
+    executor,
+    pinnedLocalGitArgv(paths.scratchDir, ['status', '--porcelain', '--untracked-files=all']),
+    { timeoutMs: GIT_TIMEOUT_MS },
+  );
+  if (!succeeded(status) || status.stdout.trim() !== '') {
+    return false;
+  }
+  const onPublicLine = await runCommand(
+    executor,
+    pinnedLocalGitArgv(paths.scratchDir, ['merge-base', '--is-ancestor', 'HEAD', 'origin/main']),
+    { timeoutMs: GIT_TIMEOUT_MS },
+  );
+  if (!succeeded(onPublicLine)) {
+    return false;
+  }
+  const write = await runCommand(executor, ['tee', markerPath], {
+    input: markerContent(paths.seatId),
+    timeoutMs: WRITE_TIMEOUT_MS,
+  });
+  return succeeded(write);
+}
+
 async function prepareExistingScratch(
   executor: CommandExecutorPort,
   paths: ScratchPaths,
   commit: string,
 ): Promise<PrepareResult> {
-  if (!(await proveScratchOwnership(executor, paths))) {
+  const proof = await proveScratchOwnership(executor, paths);
+  if (proof === 'refused') {
     return { ok: false, reason: 'not-a-worktree' };
+  }
+  if (proof !== 'owned' && !(await healMissingMarker(executor, paths, proof.unmarked))) {
+    return { ok: false, reason: 'marker-missing' };
   }
   return refreshScratch(executor, paths, commit);
 }
@@ -451,7 +495,7 @@ async function writeLaneFile(
   if (paths === null || Buffer.byteLength(text, 'utf8') > MAX_LANE_TEXT_BYTES) {
     throw new Error('scratch-write');
   }
-  if (!(await proveScratchOwnership(executor, paths))) {
+  if ((await proveScratchOwnership(executor, paths)) !== 'owned') {
     throw new Error('scratch-write');
   }
   const laneDir = `${paths.scratchDir}/.lane`;
@@ -505,18 +549,30 @@ export function createOrchestratorScratchWorktree(
   const paths = validatePaths(options);
   const scratchDir = displayScratchDir(options.worktreeRoot, options.seatId);
   let prepared = false;
+  // One operation at a time per helper: a write never runs while a prepare is refreshing the worktree, and the
+  // flag is read when the write runs, not when it was asked for.
+  let tail: Promise<unknown> = Promise.resolve();
+  const serial = <T,>(operation: () => Promise<T>): Promise<T> => {
+    const run = tail.then(operation, operation);
+    tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
   return {
     scratchDir,
-    prepare: async () => {
-      const result = await prepareScratch(options, paths);
-      if (result.ok) {
-        prepared = true;
-      }
-      return result;
-    },
+    prepare: () =>
+      serial(async () => {
+        // Cleared before every attempt and set only by a success: a failed second prepare leaves no write allowed.
+        prepared = false;
+        const result = await prepareScratch(options, paths);
+        prepared = result.ok;
+        return result;
+      }),
     writeSnapshot: (dir, text) =>
-      writeLaneFile(options.executor, paths, scratchDir, dir, text, 'snapshot.md', prepared),
+      serial(() => writeLaneFile(options.executor, paths, scratchDir, dir, text, 'snapshot.md', prepared)),
     writeBrief: (dir, text) =>
-      writeLaneFile(options.executor, paths, scratchDir, dir, text, 'brief.md', prepared),
+      serial(() => writeLaneFile(options.executor, paths, scratchDir, dir, text, 'brief.md', prepared)),
   };
 }
