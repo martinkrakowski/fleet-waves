@@ -13,10 +13,13 @@
  * separate `plan` file (`<n> <worktree>`, the worktree last so a path with spaces reads whole).
  *
  * Keys: one per command, on the start script's STDIN only. The start script never holds one: it streams them to the
- * supervisor's pipe with the `printf` builtin. The supervisor reads each key just before its command starts and
- * unsets it as soon as the command has been started, so the later keys stay in the pipe, which no command inherits
- * (no heredoc, no temp file, no argv, no trace; core dumps are off). The per-command MAC is
- * HMAC-SHA256(key, ref|code|ended), verified by the conductor.
+ * supervisor's pipe with the `printf` builtin. The supervisor reads all of them at once, before any command starts,
+ * and closes its stdin and every descriptor above 2 (the supervisor is also started without the feeder's descriptor),
+ * so no descriptor that carries a key outlives the start. The keys then live in the supervisor's own non-exported
+ * variables, memory a descendant cannot read while the ptrace scope is 1 or more (every job checks it), and each is
+ * unset as soon as its command has been started; the wrapper closes descriptors above 2 as well. No heredoc, temp
+ * file, argv or trace; core dumps are off. The per-command MAC is HMAC-SHA256(key, ref|code|ended), verified by the
+ * conductor.
  *
  * The start refuses with one typed word and starts nothing; there is no probe mode. Stopping a live sequence is not
  * part of this file's start path yet.
@@ -44,6 +47,7 @@ export const SEQUENCE_DEADLINE_SLACK_SECONDS = 60;
  * timeout, then the command.
  */
 const SEQUENCE_WRAPPER = String.raw`d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
+exec 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-
 read key
 exec </dev/null
 ulimit -c 0
@@ -61,15 +65,26 @@ exit "$rc"`;
 /**
  * The supervisor. Arguments: its directory, state root, its ref, run id, expected HEAD, n, ptrace-scope file, timeout,
  * python3, git, the wrapper text, then n times (ref, limit seconds, argument count, arguments) and last the worktree.
- * The n keys arrive on stdin, one per line; the supervisor reads each key just before its command starts and
- * unsets it as soon as the command has been started, so the later keys stay in the pipe, which no command inherits.
+ * The n keys arrive on stdin, one per line. The supervisor reads all of them at once, before any command starts,
+ * and closes its stdin and every other descriptor above 2, so no descriptor that carries a key outlives the start;
+ * the keys then live only in the supervisor's own non-exported variables (memory a descendant cannot read while
+ * the ptrace scope is 1 or more) and each is unset as soon as its command has been started.
  */
 const SEQUENCE_SUPERVISOR = String.raw`sdir=$1; root=$2; seq=$3; runid=$4; head=$5; n=$6; pfile=$7; tmo=$8; py3=$9
 shift 9; git=$1; wrapper=$2; shift 2
+exec 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-
 ulimit -c 0
 py='import sys,hmac,hashlib;k,m=sys.stdin.read().split("\n",1);print(hmac.new(k.encode(),m.encode(),hashlib.sha256).hexdigest())'
 if ! { echo $$ >"$sdir/pid.tmp" && mv "$sdir/pid.tmp" "$sdir/pid"; }; then exit 1; fi
 end() { printf '%s %s %s\n' "$1" "$(date +%s)" "$2" >"$sdir/ended.tmp" && mv "$sdir/ended.tmp" "$sdir/ended"; }
+i=0
+while [ "$i" -lt "$n" ]; do
+  read k || { end refused 0; exit 0; }
+  eval "k$i=\$k"
+  i=$((i + 1))
+done
+unset k
+exec </dev/null
 lastarg() { _n=$1; shift; _i=0
   while [ "$_i" -lt "$_n" ]; do _c=$3; shift 3; while [ "$_c" -gt 0 ]; do shift; _c=$((_c - 1)); done; _i=$((_i + 1)); done
   WT=$1; }
@@ -80,7 +95,7 @@ launch() { _ref=$1; _secs=$2; _key=$3; _argc=$4; shift 4
   shift $((_cnt - _argc))
   _s=$(date +%s); _dl=$((_s + _secs)); _dir=$root/$_ref
   if ! { printf '%s %s %s\n' "$_s" "$_dl" "$runid" >"$_dir/meta.tmp" && mv "$_dir/meta.tmp" "$_dir/meta"; }; then METAFAIL=1; return 1; fi
-  printf '%s\n' "$_key" | setsid sh -c "$wrapper" fleet-gate-job "$_dir" "$_secs" "$_dl" "$_ref" "$pfile" "$py" "$py3" "$tmo" "$@" &
+  printf '%s\n' "$_key" | setsid sh -c "$wrapper" fleet-gate-job "$_dir" "$_secs" "$_dl" "$_ref" "$pfile" "$py" "$py3" "$tmo" "$@" 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&- &
   CMDPID=$!
   return 0
 }
@@ -93,10 +108,10 @@ while [ "$i" -lt "$n" ]; do
   cur=$("$git" -C "$worktree" rev-parse HEAD 2>/dev/null)
   if [ "$cur" != "$head" ]; then end head-moved "$i"; exit 0; fi
   if ! mkdir -m 700 -- "$root/$ref" 2>/dev/null; then end refused "$i"; exit 0; fi
-  read key || { end refused "$i"; exit 0; }
-  if [ "$i" -eq $((n - 1)) ]; then exec </dev/null; fi
+  eval "key=\$k$i"
   if ! launch "$ref" "$secs" "$key" "$argc" "$@"; then unset key _key; end refused "$i"; exit 0; fi
   unset key _key
+  eval "unset k$i"
   wait "$CMDPID"; st=$?
   if [ "$st" -ne 0 ]; then end failed "$i $st"; exit 0; fi
   shift "$argc"
@@ -149,7 +164,7 @@ if mkdir -m 700 -- "$sdir" 2>/dev/null; then
       i=$((i + 1))
     done
   } 2>/dev/null |
-    setsid sh -c "$sup" fleet-gate-seq "$sdir" "$root" "$seq" "$runid" "$head" "$n" "$pfile" "$tmo" "$py3" "$git" "$wrapper" "$@" >/dev/null 2>&1 &
+    setsid sh -c "$sup" fleet-gate-seq "$sdir" "$root" "$seq" "$runid" "$head" "$n" "$pfile" "$tmo" "$py3" "$git" "$wrapper" "$@" 3<&- >/dev/null 2>&1 &
   exec 3<&-
   echo "RUNNING $now $deadline"
   exit 0

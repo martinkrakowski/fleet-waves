@@ -75,6 +75,15 @@ describe('GateSequence start', () => {
     }
     throw new Error('the sequence did not end');
   };
+  const waitFor = async (path: string): Promise<void> => {
+    for (let i = 0; i < 100; i += 1) {
+      if (existsSync(path)) {
+        return;
+      }
+      await sleep(100);
+    }
+    throw new Error('missing ' + path);
+  };
   const exitOf = (index: number): { code: number; ended: number; mac: string } => {
     const [code, ended, mac] = readFileSync(join(dirOf(index), 'exit'), 'utf8').trim().split(' ');
     return { code: Number(code), ended: Number(ended), mac: mac ?? '' };
@@ -157,19 +166,46 @@ describe('GateSequence start', () => {
     expect(existsSync(dirOf(1))).toBe(false);
   }, 20_000);
 
-  it('keeps every key off argv, the environment, the files and the process listing', async () => {
+  it('keeps every key off argv, the environment, the files, the process listing and every descriptor a command can read', async () => {
     const seen = join(base, 'seen');
-    const capture = `mkdir "${seen}"; tr '\\000' '\\n' < /proc/$$/environ > "${seen}/environ"; cat /proc/[0-9]*/cmdline > "${seen}/argv" 2>/dev/null; sleep 2`;
-    const commands = [command(0, capture), command(1, 'true')];
+    // From inside a real command: read the command's own environment and the command lines of every process, list and
+    // try to read every descriptor above 2 of the command, of its parent and of the supervisor, and the supervisor's
+    // environment. Reads of a pipe are bounded by `timeout`; whatever a read yields is recorded.
+    const capture = [
+      `mkdir "${seen}"`,
+      `tr '\\000' '\\n' < /proc/$$/environ > "${seen}/environ"`,
+      `cat /proc/[0-9]*/cmdline > "${seen}/argv" 2>/dev/null`,
+      `SUP=$(cat "${supervisorDir()}/pid")`,
+      `tr '\\000' '\\n' < /proc/$SUP/environ >> "${seen}/environ" 2>/dev/null`,
+      `echo "PIDS $$ $PPID $SUP" >> "${seen}/links"`,
+      `for f in /proc/$$/fd/* /proc/$PPID/fd/* /proc/$SUP/fd/*; do n=$(basename "$f"); echo "$f $(readlink "$f")" >> "${seen}/links"; timeout 1 head -c 200 "$f" >> "${seen}/read" 2>/dev/null; done`,
+      `timeout 1 head -c 200 >> "${seen}/read" 2>/dev/null`,
+      'sleep 1',
+    ].join('; ');
+    const commands = [command(0, capture), command(1, 'sleep 2')];
     await jobs.startSequence(request(commands));
-    await sleep(900);
+    await waitFor(join(seen, 'read'));
+    await sleep(1500);
     const keys = commands.map((c) => c.key);
-    for (const name of ['environ', 'argv']) {
+    for (const name of ['environ', 'argv', 'read', 'links']) {
       const text = readFileSync(join(seen, name), 'utf8');
       for (const key of keys) {
         expect(text.includes(key), name).toBe(false);
       }
     }
+    // Neither the command's parent nor the supervisor holds any descriptor above 2 (the command's own `$(...)`
+    // pipe is its own and is not a key stream), and the supervisor's stdin is closed.
+    const links = readFileSync(join(seen, 'links'), 'utf8').split('\n');
+    const pids = (links.find((line) => line.startsWith('PIDS ')) ?? '').split(' ');
+    const [, , parentPid, supervisorOfCommand] = pids;
+    for (const pid of [parentPid, supervisorOfCommand]) {
+      const own = links.filter((line) => line.startsWith(`/proc/${String(pid)}/fd/`));
+      expect(own.length, links.join(' | ')).toBeGreaterThan(0);
+      expect(own.filter((line) => !/\/fd\/[012] /.test(line)), links.join(' | ')).toEqual([]);
+    }
+    const supervisorPid = readFileSync(join(supervisorDir(), 'pid'), 'utf8').trim();
+    expect(links.find((line) => line.startsWith(`/proc/${supervisorPid}/fd/0 `))).toContain('/dev/null');
+    const environ = readFileSync(`/proc/${supervisorPid}/environ`, 'utf8');
     const processes = readdirSync('/proc').filter((name) => /^\d+$/.test(name));
     for (const pid of processes) {
       let cmdline = '';
@@ -180,12 +216,8 @@ describe('GateSequence start', () => {
       }
       for (const key of keys) {
         expect(cmdline.includes(key)).toBe(false);
+        expect(environ.includes(key)).toBe(false);
       }
-    }
-    const supervisorPid = readFileSync(join(supervisorDir(), 'pid'), 'utf8').trim();
-    const environ = readFileSync(`/proc/${supervisorPid}/environ`, 'utf8');
-    for (const key of keys) {
-      expect(environ.includes(key)).toBe(false);
     }
     await waitEnded();
     const files = (dir: string): string[] =>
@@ -199,7 +231,7 @@ describe('GateSequence start', () => {
         expect(text.includes(key), file).toBe(false);
       }
     }
-  }, 20_000);
+  }, 30_000);
 
   it('keeps meta at the three fields every job has and writes n and the worktree to the plan file, worktree last', async () => {
     await jobs.startSequence(request([command(0, 'sleep 1'), command(1, 'true'), command(2, 'true')]));
