@@ -881,7 +881,7 @@ describe('work-ordering rates', () => {
       },
     });
     // The getter is refused unread; the list is also over its own cap when dense.
-    expect(aggregateLaneHistoryRates({ lanes: oversizedLanes }, isProxy)).toMatchObject({ ok: false });
+    expectRefusal(aggregateLaneHistoryRates({ lanes: oversizedLanes }, isProxy), 'hostile-input', 'lanes[0]');
     expect(laneGetterRuns).toBe(0);
     expectRefusal(
       aggregateLaneHistoryRates({ lanes: new Array(MAX_RATE_LANES + 1).fill({ laneId: 'a' }) }, isProxy),
@@ -899,7 +899,7 @@ describe('work-ordering rates', () => {
         throw new Error('must not run');
       },
     });
-    expect(aggregatePassTimings({ timings: oversizedTimings }, isProxy)).toMatchObject({ ok: false });
+    expectRefusal(aggregatePassTimings({ timings: oversizedTimings }, isProxy), 'hostile-input', 'timings[0]');
     expect(timingGetterRuns).toBe(0);
     expectRefusal(
       aggregatePassTimings({ timings: new Array(MAX_PASS_TIMING_RECORDS + 1).fill(passTiming(10)) }, isProxy),
@@ -917,12 +917,14 @@ describe('work-ordering rates', () => {
         throw new Error('must not run');
       },
     });
-    expect(
+    expectRefusal(
       evaluateOrderingThrottle(
         { freeSlots: 1, passTiming: null, gateQueueDepth: null, candidates: oversizedCandidates },
         isProxy,
       ),
-    ).toMatchObject({ ok: false });
+      'hostile-input',
+      'candidates[0]',
+    );
     expect(candidateGetterRuns).toBe(0);
     expectRefusal(
       evaluateOrderingThrottle(
