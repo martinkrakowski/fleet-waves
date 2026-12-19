@@ -205,6 +205,8 @@ export async function performStop(ctx: AdvanceStepContext,
   if (
     gathered.facts.attempt?.fixNoProgress === true &&
     gathered.facts.stopMode === null &&
+    // REM-MERGEDRUN: a confirmed merge abandons the work, so a working seat is stopped all the same.
+    gathered.facts.pr?.mergedConfirmed !== true &&
     !(await stoppedFixAttemptNoProgress(ctx, gathered, request.runId, request.nowIso))
   ) {
     return { outcome: 'waiting', reason: 'lane-running' };

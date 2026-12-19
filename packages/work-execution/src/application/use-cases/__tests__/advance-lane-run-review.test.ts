@@ -44,6 +44,7 @@ import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-ca
 import { sha256HexDigest } from '../../../infrastructure/adapters/AttemptArtifactAdapter.adapter.js';
 import type { EvidenceArchivePort } from '@fleet/evidence-and-acceptance';
 import type {
+  FindLatestReceiptOfKindRequest,
   FindReviewReceiptRequest,
   FindReviewReceiptResult,
   RecordOutOfScopeRequest,
@@ -1732,7 +1733,9 @@ describe('AdvanceLaneRunUseCase second review of a clean large diff (CB21)', () 
     const harness = await makeHarness(runRecord(), [collectedAttempt()]);
     await conduct(harness, 'accepting', NOW);
     wireAssessment(harness, [SECOND_REVIEW_REJECTION]);
-    await seatOutcome(harness, 0, null, 'refused', 'seat-busy');
+    // AB-TP4B: production journals a busy seat as `completed` / `seat-busy`
+    // (`review-fix.ts`), never as a refusal; the fixture reads like production.
+    await seatOutcome(harness, 0, null, 'completed', 'seat-busy');
     await seatOutcome(harness, 1, null, 'completed', 'review-passed');
     expect(await advance(harness)).toMatchObject({ detail: 'second-review-required' });
     expect(await advance(harness)).toEqual({
@@ -1773,12 +1776,35 @@ describe('AdvanceLaneRunUseCase second review of a clean large diff (CB21)', () 
     await conduct(harness, 'accepting', NOW);
     wireAssessment(harness, [SECOND_REVIEW_REJECTION]);
     for (const retry of [null, 1, 2, 3]) {
-      await seatOutcome(harness, 0, retry, 'refused', 'seat-busy');
+      await seatOutcome(harness, 0, retry, 'completed', 'seat-busy');
     }
     await seatOutcome(harness, 1, null, 'completed', 'review-passed');
     expect(await advance(harness)).toMatchObject({ detail: 'second-review-required' });
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'second-review-unavailable', qualifier: null });
     expect(harness.reviewRequests).toEqual([]);
+  });
+
+  it('a busy seat is asked again under the next retry key whether its result is completed or refused', async () => {
+    // The reason code carries the busy seat, not the outcome: production
+    // journals `completed` / `seat-busy`, and the seat is asked again under the
+    // next retry key either way. The fixture may not drift into a shape the
+    // production path never writes.
+    for (const busyOutcome of ['completed', 'refused'] as const) {
+      const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+      await conduct(harness, 'accepting', NOW);
+      wireAssessment(harness, [SECOND_REVIEW_REJECTION]);
+      await seatOutcome(harness, 0, null, busyOutcome, 'seat-busy');
+      await seatOutcome(harness, 1, null, 'completed', 'review-passed');
+      expect(await advance(harness)).toMatchObject({ detail: 'second-review-required' });
+      expect(await advance(harness)).toEqual({
+        outcome: 'acted',
+        step: 'code-review',
+        key: reviewKey('code-review', 0, HEAD12_A, 1),
+        result: 'completed',
+        reasonCode: 'review-passed',
+      });
+      expect(harness.reviewRequests.map((request) => request.reviewerModel)).toEqual(['review-model-1']);
+    }
   });
 });
 
@@ -4941,5 +4967,65 @@ describe('CRI C8: parks record a label the code knows', () => {
     expect(await advance(harness)).toMatchObject({ reasonCode: 'review-failed' });
     expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'blocker-after-round-2' });
     expect(await labelOf(harness)).toBe('unlabelled');
+  });
+
+  it('a round-2 blocker whose citation re-review cleared the fabricated finding is labelled false-positive', async () => {
+    const harness = await roundTwoReviewHarness();
+    const head = 'c'.repeat(40);
+    const fake = { findingId: 'finding-fake', severity: 'blocker', summary: 'invented', filePath: 'src/nowhere.ts', line: 3 } as const;
+    Object.assign(harness.deps, {
+      artifactPort: { ...harness.deps.artifactPort, readFileLineCount: async () => 40 },
+      reviewRequest: {
+        ...harness.deps.reviewRequest,
+        recordSupersession: async (): Promise<RecordOutOfScopeResult> => ({ outcome: 'recorded' }),
+        // The evidence at the head: the re-review's receipt is the latest code
+        // review of that head, so the fabricated blocker is gone from it.
+        findLatestReceiptOfKind: async (request: FindLatestReceiptOfKindRequest) =>
+          request.kind === 'code-review'
+            ? {
+                outcome: 'found',
+                receipt: {
+                  receiptId: 'rcpt-rereview',
+                  requestId: null,
+                  kind: 'code-review',
+                  reviewerModel: 'review-model-1',
+                  candidateHeadSha: head,
+                  verdict: 'passed',
+                  findings: [],
+                },
+              }
+            : { outcome: 'not-found' },
+      },
+      acceptanceAssessment: {
+        assessHeadAcceptance: async () => {
+          throw new Error('assessHeadAcceptance is not used by the accept step');
+        },
+        assessHeadReceipts: async () => ({
+          outcome: 'rejected',
+          reason: 'a check failed at the head',
+          blockerDetails: [{ kind: 'other', text: 'a blocker at the head' }],
+        }),
+      },
+    });
+    let call = 0;
+    harness.setReviewAnswer(async (request) => {
+      const failed = call === 0;
+      call += 1;
+      return { outcome: 'receipt', receipt: receiptFor(request, failed ? 'failed' : 'passed', failed ? [fake] : []) };
+    });
+    // The first review's citation does not resolve: the head is re-reviewed.
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'review-unknown', detail: 'citation-invalid' });
+    // The re-review clears the fabricated finding.
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'review-passed' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'accepting' });
+    // The acceptance is rejected at the head.
+    expect(await advance(harness)).toMatchObject({ step: 'accept', reasonCode: 'acceptance-rejected' });
+    // Round 2 has no round left, so the run parks on the rejected head. The
+    // decider parks a rejection at round 2 as `acceptance-rejected`, one of the
+    // review-caused park reasons the label rule names.
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'acceptance-rejected' });
+    // The citation re-review cleared the fabricated finding, so the park is a
+    // false positive (CRI C8).
+    expect(await labelOf(harness)).toBe('false-positive');
   });
 });
