@@ -102,6 +102,7 @@ describe('self-host chart values schema', () => {
     expect(image.tag).toMatchObject({ type: 'string', minLength: 1 });
     expect(image.pullPolicy).toMatchObject({ type: 'string' });
     expect(image.pullPolicy?.enum).toEqual(['Always', 'IfNotPresent', 'Never']);
+    expect(service.type).toMatchObject({ type: 'string' });
     expect(service.type?.enum).toEqual(['ClusterIP', 'NodePort', 'LoadBalancer']);
     expect(service.port).toMatchObject({ type: 'integer', minimum: 1, maximum: 65535 });
     expect(api.host).toMatchObject({ type: 'string', minLength: 1 });
@@ -621,6 +622,7 @@ describe('validateChartValues', () => {
     }
   });
 
+  // A JSON schema cannot tell -0 from 0, so the schema accepts a value the validator refuses: the validator is the stricter of the two.
   it('refuses non-finite numbers and negative zero', () => {
     for (const value of [Number.NaN, Number.POSITIVE_INFINITY]) {
       expect(validateChartValues({ replicaCount: value }, types.isProxy)).toStrictEqual({
