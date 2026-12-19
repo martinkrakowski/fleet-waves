@@ -964,31 +964,24 @@ export class DetachedGateJobs {
    * (a repeated start with the same run id re-attaches). Never throws.
    */
   async startSequence(request: SequenceStartRequest): Promise<SequenceStartResult> {
-    let valid = false;
     try {
-      valid = isValidSequenceStart(request);
-    } catch {
-      valid = false;
-    }
-    if (!valid) {
-      return { ok: false, reason: 'sequence-invalid' };
-    }
-    const { argv, input } = sequenceStartArgs(
-      request,
-      this.options.root ?? '',
-      this.options.ptraceScopeFile ?? DEFAULT_PTRACE_FILE,
-      this.options.sequenceToolDirs,
-    );
-    let status: CommandRunResult;
-    try {
-      status = await this.executor.run(argv, { timeoutMs: 60_000, maxBufferBytes: 64 * 1024, input });
+      if (!isValidSequenceStart(request)) {
+        return { ok: false, reason: 'sequence-invalid' };
+      }
+      const { argv, input } = sequenceStartArgs(
+        request,
+        this.options.root ?? '',
+        this.options.ptraceScopeFile ?? DEFAULT_PTRACE_FILE,
+        this.options.sequenceToolDirs,
+      );
+      const status = await this.executor.run(argv, { timeoutMs: 60_000, maxBufferBytes: 64 * 1024, input });
+      if (status === null || typeof status !== 'object' || status.exitCode !== 0 || status.error !== undefined) {
+        return { ok: false, reason: 'host-unreachable' };
+      }
+      return sequenceStartResult(parseSequenceStartLine(String(status.stdout)));
     } catch {
       return { ok: false, reason: 'host-unreachable' };
     }
-    if (status === null || typeof status !== 'object' || status.exitCode !== 0 || status.error !== undefined) {
-      return { ok: false, reason: 'host-unreachable' };
-    }
-    return sequenceStartResult(parseSequenceStartLine(String(status.stdout)));
   }
 
   /** One idempotent step of a job: start it (mode `start`, absent directory only) or read its state. Never throws. */

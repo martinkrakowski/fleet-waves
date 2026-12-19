@@ -359,6 +359,27 @@ describe('GateSequence start', () => {
       { ...good, commands: [{}, {}] },
       { ...good, keyHash: 7 },
       { ...good, commands: [{ ...good.commands[0], argv: 'x' }, good.commands[1]] },
+      // A hole in the commands, a hole in an argv and accessors that throw.
+      { ...good, commands: [good.commands[0], , good.commands[1]] },
+      { ...good, commands: [{ ...good.commands[0], argv: ['sh', , 'x'] }, good.commands[1]] },
+      {
+        ...good,
+        commands: [
+          {
+            ...good.commands[0],
+            get argv(): string[] {
+              throw new Error('boom');
+            },
+          },
+          good.commands[1],
+        ],
+      },
+      {
+        ...good,
+        get commands(): unknown[] {
+          throw new Error('boom');
+        },
+      },
     ];
     for (const input of bad) {
       expect(await jobs.startSequence(input as SequenceStartRequest), JSON.stringify(input)).toEqual({
