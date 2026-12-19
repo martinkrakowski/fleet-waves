@@ -87,6 +87,17 @@ describe('parsePsiSection', () => {
     });
   });
 
+  it('reads a five-minute field only from its own line and only as a whole field name', () => {
+    expect(parsePsiSection('some avg10=1.00 avg60=2.00 total=0\nfull avg10=1.00 avg300=5.00 total=0')).toEqual({
+      someAvg10: 1,
+      fullAvg10: 1,
+      someAvg300: 'unknown',
+      fullAvg300: 5,
+    });
+    expect(parsePsiSection('some avg10=1.00 xavg300=5.00 total=0').someAvg300).toBe('unknown');
+    expect(parsePsiSection('some avg10=1.00 note avg300=5.00 total=0').someAvg300).toBe('unknown');
+  });
+
   it('reads a caller value that is not text as unknown for every field', () => {
     expect(parsePsiSection(Symbol('psi') as unknown as string)).toEqual({
       someAvg10: 'unknown',

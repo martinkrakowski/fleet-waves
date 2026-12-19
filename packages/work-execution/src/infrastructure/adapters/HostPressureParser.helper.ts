@@ -59,7 +59,7 @@ function psiAverage(text: string, kind: 'some' | 'full'): PressureValue<number> 
  */
 function psiFiveMinuteAverage(text: string, kind: 'some' | 'full'): PressureValue<number> {
   const match = new RegExp(
-    `^${kind}[^\\S\\n]+.*?avg300=(\\d{1,3}(?:\\.\\d{1,6})?)(?:[^\\S\\n]|$)`,
+    `^${kind}(?:[^\\S\\n]+\\w+=\\S*)*?[^\\S\\n]+avg300=(\\d{1,3}(?:\\.\\d{1,6})?)(?:[^\\S\\n]|$)`,
     'm',
   ).exec(text);
   if (match === null) {
