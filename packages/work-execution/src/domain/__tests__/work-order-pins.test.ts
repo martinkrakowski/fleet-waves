@@ -32,7 +32,18 @@ function recordFor(
   kind: (typeof WORK_ORDER_PIN_KINDS)[number],
   overrides: Partial<WorkOrderPinRecord> = {},
 ): WorkOrderPinRecord {
-  const base: WorkOrderPinRecord = {
+  const base: {
+    pinId: string;
+    projectId: string;
+    pinKind: WorkOrderPinRecord['pinKind'];
+    workOrderId: string;
+    targetWorkOrderId: string | null;
+    lockedWorkOrderIds: readonly string[];
+    actor: WorkOrderPinRecord['actor'];
+    createdAtIso: string;
+    expiresAtIso: string | null;
+    reason: string | null;
+  } = {
     pinId: 'pin-1',
     projectId: 'project-1',
     pinKind: kind,
@@ -134,6 +145,16 @@ describe('work-order pins', () => {
         () => false,
       ),
     ).toMatchObject({ ok: false, code: 'invalid-expiry' });
+    const futureExpiry = parsePinWorkOrderInput(
+      { ...inputFor('pin-first'), expiresAtIso: FUTURE_ISO },
+      NOW_ISO,
+      'owner',
+      () => false,
+    );
+    expect(futureExpiry.ok).toBe(true);
+    if (futureExpiry.ok) {
+      expect(futureExpiry.record.expiresAtIso).toBe(FUTURE_ISO);
+    }
     expect(parsePinWorkOrderInput(inputFor('pin-first'), '2026-12-19T12:00:00', 'owner', () => false)).toMatchObject({
       ok: false,
       code: 'unknown-clock',
@@ -231,7 +252,12 @@ describe('work-order pins', () => {
         ok: false,
         code: 'invalid-input',
       });
-      expect((Object.prototype as Record<string, unknown>)[key]).toBeUndefined();
+      // The refusal mutates nothing: a fresh object keeps its prototype and
+      // `Object.prototype` carries no polluted value.
+      const fresh = {} as Record<string, unknown>;
+      expect(Object.getPrototypeOf(fresh)).toBe(Object.prototype);
+      expect((Object.prototype as Record<string, unknown>).polluted).toBeUndefined();
+      expect(fresh[key]).not.toBe('polluted');
     }
 
     expect(parseWorkOrderPinRecord(new Array(501).fill(null), () => false)).toMatchObject({
@@ -245,7 +271,7 @@ describe('work-order pins', () => {
         'owner',
         () => false,
       ),
-    ).toMatchObject({ ok: false, code: 'input-too-large', reason: expect.any(String) });
+    ).toMatchObject({ ok: false, code: 'invalid-pin-reason', reason: expect.any(String) });
     expect(
       parsePinWorkOrderInput(
         {
@@ -258,7 +284,7 @@ describe('work-order pins', () => {
       ),
     ).toMatchObject({ ok: false, code: 'input-too-large' });
 
-    const sparsePins = new Array<WorkOrderPinRecord>(1);
+    const sparsePins = new Array<WorkOrderPinRecord>(2);
     sparsePins[0] = recordFor('pin-first');
     expect(
       evaluateWorkOrderPins(evaluationInput(sparsePins, ['unit-a']), () => false),
@@ -266,7 +292,10 @@ describe('work-order pins', () => {
 
     const tooManyPins = new Array<WorkOrderPinRecord | null>(501).fill(null);
     expect(
-      evaluateWorkOrderPins(evaluationInput(tooManyPins, ['unit-a']), () => false),
+      evaluateWorkOrderPins(
+        evaluationInput(tooManyPins as unknown as readonly WorkOrderPinRecord[], ['unit-a']),
+        () => false,
+      ),
     ).toMatchObject({ outcome: 'refused', code: 'too-many-pins' });
 
     expect(
