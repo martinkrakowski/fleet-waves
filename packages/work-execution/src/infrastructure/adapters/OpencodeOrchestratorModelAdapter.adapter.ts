@@ -29,7 +29,7 @@ import type {
   OrchestratorModelUnavailableReason,
 } from '../../application/ports/out/OrchestratorModelPort.out-port.js';
 import { buildRunnerEnv, defaultOcmRunPath } from './ExecutionRunnerAdapter.adapter.js';
-import { callBudgetMs, waitWithinDeadline } from './OrchestratorModelDeadline.helper.js';
+import { callBudgetMs, runWithinDeadline } from './OrchestratorModelDeadline.helper.js';
 
 /** The only opencode agent names an orchestrator tick may ask. */
 export const ORCHESTRATOR_OPENCODE_AGENTS = ['orchestrator-tick'] as const;
@@ -647,13 +647,10 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
     const written = await this.writeWithinDeadline(request, deadline);
     if (written !== null) return written;
     const startedAt = Date.now();
-    const remaining = deadline - startedAt;
-    if (remaining <= 0) return unavailable(this.seatId, 'timeout');
     let result: CommandRunResult;
     try {
-      const ran = await waitWithinDeadline(
-        Promise.resolve(this.options.executor.run(this.argv(), this.runOptions(remaining))),
-        remaining,
+      const ran = await runWithinDeadline(deadline, () =>
+        this.options.executor.run(this.argv(), this.runOptions(deadline - Date.now())),
       );
       // An executor that ignores its own timeout is still bound by the deadline.
       result =
@@ -675,16 +672,13 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
    */
   private async agentRefusal(deadline: number): Promise<OrchestratorModelResult | null> {
     for (let attempt = 0; ; attempt += 1) {
-      const read = await this.readAgentList(deadline - Date.now());
+      const read = await this.readAgentList(deadline);
       if (read.kind === 'failed') return unavailable(this.seatId, read.reason);
       const body = read.body;
       const rows = agentRowsOf(body);
       if (rows !== null && rows.length === 0 && attempt < AGENT_LIST_RETRIES) {
         if (deadline - Date.now() <= AGENT_LIST_RETRY_SLEEP_MS) return unavailable(this.seatId, 'timeout');
-        const slept = await waitWithinDeadline(
-          Promise.resolve(this.options.sleep(AGENT_LIST_RETRY_SLEEP_MS)),
-          deadline - Date.now(),
-        );
+        const slept = await runWithinDeadline(deadline, () => this.options.sleep(AGENT_LIST_RETRY_SLEEP_MS));
         if (slept.kind === 'expired') return unavailable(this.seatId, 'timeout');
         continue;
       }
@@ -693,11 +687,11 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
   }
 
   /** One bounded read of the agent list: it may not take longer than what is left of the call's deadline. */
-  private async readAgentList(remainingMs: number): Promise<
+  private async readAgentList(deadline: number): Promise<
     { readonly kind: 'read'; readonly body: unknown } | { readonly kind: 'failed'; readonly reason: 'timeout' | 'transport' }
   > {
     try {
-      const read = await waitWithinDeadline(Promise.resolve(this.options.readAgents(this.options.scratchDir)), remainingMs);
+      const read = await runWithinDeadline(deadline, () => this.options.readAgents(this.options.scratchDir));
       return read.kind === 'expired' ? { kind: 'failed', reason: 'timeout' } : { kind: 'read', body: read.value };
     } catch {
       return { kind: 'failed', reason: 'transport' };
@@ -725,11 +719,8 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
     deadline: number,
   ): Promise<OrchestratorModelResult | null> {
     try {
-      const written = await waitWithinDeadline(
-        Promise.resolve(
-          this.options.writeSnapshot(this.options.scratchDir, `${request.prompt}\n\n${request.snapshotText}`),
-        ),
-        deadline - Date.now(),
+      const written = await runWithinDeadline(deadline, () =>
+        this.options.writeSnapshot(this.options.scratchDir, `${request.prompt}\n\n${request.snapshotText}`),
       );
       return written.kind === 'expired' ? unavailable(this.seatId, 'timeout') : null;
     } catch {

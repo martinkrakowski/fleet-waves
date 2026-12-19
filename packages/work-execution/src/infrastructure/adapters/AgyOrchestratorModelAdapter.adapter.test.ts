@@ -459,7 +459,13 @@ describe('AgyOrchestratorModelAdapter', () => {
 
   test('returns within the bound with a hung run and a hung abort', async () => {
     vi.useFakeTimers();
-    const hung: CommandExecutorPort = { run: () => new Promise<CommandRunResult>(() => undefined) };
+    const calls: Array<readonly string[]> = [];
+    const hung: CommandExecutorPort = {
+      run: (argv) => {
+        calls.push([...argv]);
+        return new Promise<CommandRunResult>(() => undefined);
+      },
+    };
     const bound = 150_000;
     const adapter = adapterOver(hung, new FakeWriter(), { timeoutMs: bound });
     const startedAt = Date.now();
@@ -472,6 +478,9 @@ describe('AgyOrchestratorModelAdapter', () => {
       await vi.advanceTimersByTimeAsync(1_000);
     }
     expect(reasonOf(await pending)).toBe('timeout');
+    // The run, then exactly one abort, and the abort names the remote session (the scratch worktree).
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual([resolveBundledAgyRunPath(), '--abort', '--dir', SCRATCH]);
     expect(settledAt).not.toBeNull();
     expect((settledAt ?? Number.POSITIVE_INFINITY) - startedAt).toBeLessThanOrEqual(bound);
   });

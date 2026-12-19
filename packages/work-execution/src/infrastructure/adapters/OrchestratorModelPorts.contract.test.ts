@@ -171,7 +171,8 @@ describe.each([AGY, OPENCODE])('the $name orchestrator model port', (harness) =>
     for (const bound of [90_000, 30_000]) {
       const { result, executor } = await ask(harness, harness.answered('a proposal'), bound);
       if (executor.calls.length === 0) {
-        expect(reasonOf(result)).toBe('refused');
+        // One answer for "too little time", whatever the port: timeout, nothing started.
+        expect(reasonOf(result)).toBe('timeout');
       } else {
         expect(executor.calls[0]?.options?.timeoutMs ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(bound);
       }
