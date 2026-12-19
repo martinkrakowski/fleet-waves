@@ -461,6 +461,7 @@ describe('doctor glossary and action map', () => {
       expect(INVARIANT_GLOSSARY[id].length).toBeGreaterThan(20);
     }
     expect(INVARIANT_GLOSSARY.INV7).toMatch(/lease/i);
+    expect(INVARIANT_GLOSSARY.INV1).toMatch(/queued for a host gate slot/);
   });
 
   it('defines every action of the menu with its preconditions', () => {

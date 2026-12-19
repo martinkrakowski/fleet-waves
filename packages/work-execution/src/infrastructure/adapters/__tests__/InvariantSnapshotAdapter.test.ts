@@ -33,8 +33,12 @@ function driverScript(overrides: { df?: string; worktrees?: string; show?: strin
   };
 }
 
-function gateScript(lines: string): Script {
-  return () => ok(lines);
+function gateScript(lines: string, held = 0): Script {
+  return (argv) => {
+    if (argv[3] === 'fleet-gate-slots') return ok(`held=${held}`);
+    if (argv[3] === 'fleet-gate-list') return ok(lines);
+    return null;
+  };
 }
 
 function build(over: Partial<InvariantSnapshotAdapterOptions> = {}, driver: Script = driverScript()) {
@@ -111,6 +115,83 @@ describe('InvariantSnapshotAdapter probes', () => {
   it('reports no gating stalls as an empty list when there are no gating runs, without any gate command', async () => {
     const gate = new FakeExecutor(gateScript(''));
     const { adapter } = build({ hostExecutors: { 'gate-1': gate }, readers: { gatingRuns: async () => [] } });
+    expect((await read(adapter)).gatingStalls).toEqual([]);
+    expect(gate.calls).toHaveLength(0);
+  });
+
+  it('INV1S: marks a run without a job as waiting for a gate slot when the host has no free slot', async () => {
+    const gate = new FakeExecutor(gateScript('', 8));
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gate },
+      readers: { gatingRuns: async () => gating(1) },
+      gateSlotCount: 8,
+    });
+    const rows = (await read(adapter)).gatingStalls as { jobPresent: boolean; waitingForSlot: boolean }[];
+    expect(rows[0]?.jobPresent).toBe(false);
+    expect(rows[0]?.waitingForSlot).toBe(true);
+  });
+
+  it('INV1S: does not mark a run without a job as waiting while a gate slot is free', async () => {
+    const gate = new FakeExecutor(gateScript('', 3));
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gate },
+      readers: { gatingRuns: async () => gating(1) },
+      gateSlotCount: 8,
+    });
+    const rows = (await read(adapter)).gatingStalls as { jobPresent: boolean; waitingForSlot: boolean }[];
+    expect(rows[0]?.jobPresent).toBe(false);
+    expect(rows[0]?.waitingForSlot).toBe(false);
+  });
+
+  it('INV1S: an unreadable gate-slot state makes the gating reading unavailable, never an empty list', async () => {
+    const gate = new FakeExecutor((argv) => argv[3] === 'fleet-gate-list' ? ok('') : ok('held=weird'));
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gate },
+      readers: { gatingRuns: async () => gating(1) },
+    });
+    expect((await read(adapter)).gatingStalls).toEqual(UNAVAILABLE);
+  });
+
+  it('INV1S: the gate-slot probe runs one argv command and no git, no ssh and no network tool', async () => {
+    const gate = new FakeExecutor(gateScript(''));
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gate },
+      readers: { gatingRuns: async () => gating(1) },
+      gateSlotLockDir: '/tmp/fleet-gate-locks',
+    });
+    await read(adapter);
+    const probes = gate.calls.filter((argv) => argv[3] === 'fleet-gate-slots');
+    expect(probes).toHaveLength(1);
+    expect(probes[0]).toEqual(['sh', '-c', expect.any(String), 'fleet-gate-slots', '/tmp/fleet-gate-locks', '8']);
+    expect(gate.calls.some((argv) => ['git', 'ssh', 'curl', 'wget'].includes(argv[0] ?? ''))).toBe(false);
+  });
+
+  it('INV1S: the slot probe receives only the budget left after the gate-job listing', async () => {
+    let clock = NOW_MS;
+    const gate = new FakeExecutor((argv) => {
+      clock += 60;
+      return argv[3] === 'fleet-gate-slots' ? ok('held=0') : ok('');
+    });
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gate },
+      readers: { gatingRuns: async () => gating(1) },
+      perProbeTimeoutMs: 1_000,
+      nowMs: () => clock,
+    });
+    await read(adapter, 100);
+    expect(gate.calls).toHaveLength(2);
+    const slotCall = gate.calls.findIndex((argv) => argv[3] === 'fleet-gate-slots');
+    const timeout = (gate.options[slotCall] as { timeoutMs: number }).timeoutMs;
+    expect(timeout).toBeGreaterThan(0);
+    expect(timeout).toBeLessThanOrEqual(40);
+  });
+
+  it('INV1S: the probe is not run when the host has no gating runs', async () => {
+    const gate = new FakeExecutor(gateScript(''));
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gate },
+      readers: { gatingRuns: async () => [] },
+    });
     expect((await read(adapter)).gatingStalls).toEqual([]);
     expect(gate.calls).toHaveLength(0);
   });
@@ -426,6 +507,29 @@ describe('InvariantSnapshotAdapter refusals', () => {
     }
   });
 
+  it('INV1S: refuses an unsafe gate-slot directory or an invalid slot count before spawning', async () => {
+    const executor = new FakeExecutor(driverScript());
+    const base = {
+      executor,
+      driverUnitName: 'fleet-v2-driver.service',
+      worktreeClonePath: '/clone',
+      worktreeLimit: 1,
+      worktreeFilesystemPath: '/pool',
+    };
+    for (const bad of [
+      { gateSlotLockDir: 'relative' },
+      { gateSlotLockDir: '/tmp/../etc' },
+      { gateSlotLockDir: '/tmp/foo..bar' },
+      { gateSlotCount: 0 },
+      { gateSlotCount: 65 },
+      { gateSlotCount: 1.5 },
+    ]) {
+      const adapter = new InvariantSnapshotAdapter({ ...base, ...bad });
+      expect(await adapter.read(1_000)).toEqual({ ok: false, reason: 'unavailable' });
+    }
+    expect(executor.calls).toHaveLength(0);
+  });
+
   it('returns unavailable without spawning when the deadline budget is exhausted', async () => {
     for (const deadline of [0, -5, Number.NaN, Number.POSITIVE_INFINITY, '5' as never]) {
       const { adapter, executor } = build();
@@ -544,31 +648,35 @@ describe('InvariantSnapshotAdapter gate jobs located by key hash', () => {
 
   it('evaluates eleven gating runs, listing only their own job directories', async () => {
     const gate = new FakeExecutor((argv) =>
-      ok(argv.slice(5).map((hash) => `JOB ${hash}-c0 running 1 2 -\n`).join('')),
+      argv[3] === 'fleet-gate-slots'
+        ? ok('held=0')
+        : ok(argv.slice(5).map((hash) => `JOB ${hash}-c0 running 1 2 -\n`).join('')),
     );
     const stalls = (await stallsOf(gate, keyed(11))) as { jobPresent: boolean }[];
     expect(stalls).toHaveLength(11);
     expect(stalls.every((s) => s.jobPresent)).toBe(true);
-    expect(gate.calls).toHaveLength(1);
+    expect(gate.calls).toHaveLength(2);
     expect(gate.calls[0]?.slice(5)).toEqual(keyed(11).map((r) => r.gateKeyHash));
+    expect(gate.calls[1]?.[3]).toBe('fleet-gate-slots');
   });
 
   it('marks a run whose own job directory is missing as without a job', async () => {
-    const gate = new FakeExecutor(() => ok(`JOB ${hashOf(1)}-c0 finished 1 2 -\nJOB ${hashOf(99)}-c0 running 1 2 -\n`));
+    const gate = new FakeExecutor((argv) => argv[3] === 'fleet-gate-slots' ? ok('held=0') : ok(`JOB ${hashOf(1)}-c0 finished 1 2 -\nJOB ${hashOf(99)}-c0 running 1 2 -\n`));
     const stalls = (await stallsOf(gate, keyed(2))) as { jobPresent: boolean }[];
     expect(stalls.map((s) => s.jobPresent)).toEqual([true, false]);
   });
 
   it('does not count a died or timed-out job as present', async () => {
-    const gate = new FakeExecutor(() => ok(`JOB ${hashOf(1)}-c0 died 1 2 -\n`));
+    const gate = new FakeExecutor((argv) => argv[3] === 'fleet-gate-slots' ? ok('held=0') : ok(`JOB ${hashOf(1)}-c0 died 1 2 -\n`));
     expect(((await stallsOf(gate, keyed(1))) as { jobPresent: boolean }[])[0]?.jobPresent).toBe(false);
   });
 
   it('treats a run that stored no gate key as without a job, and lists nothing for it', async () => {
-    const gate = new FakeExecutor(() => ok(''));
+    const gate = new FakeExecutor(() => ok('held=0'));
     const runs = [{ runId: 'r0', gatingSinceIso: '2026-12-02T11:55:00.000Z', gateHost: 'gate-1', gateKeyHash: null }];
     expect(((await stallsOf(gate, runs)) as { jobPresent: boolean }[])[0]?.jobPresent).toBe(false);
-    expect(gate.calls).toHaveLength(0);
+    expect(gate.calls).toHaveLength(1);
+    expect(gate.calls[0]?.[3]).toBe('fleet-gate-slots');
   });
 
   it('is unavailable when the listing is refused (a truncated or failed listing)', async () => {

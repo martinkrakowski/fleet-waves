@@ -230,6 +230,28 @@ describe('fleet-v2 sentinel invariants', () => {
     expect(files.filter((f) => /lease|lock/i.test(f))).toEqual([]);
     expect(c.out.join('') + c.err.join('')).toMatch(/refused|unknown/);
   });
+
+  it('cli-sentinel-INV1S-evidence: the composed pass reports the slot-wait count on the real path', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'sentinel-cli-inv1s-'));
+    const probeDir = mkdtempSync(join(tmpdir(), 'sentinel-cli-inv1s-probe-'));
+    dirs.push(stateDir, probeDir);
+    const clone = join(probeDir, 'clone');
+    mkdirSync(clone);
+    const c = capture();
+    const code = await sentinelCommand(['invariants'], c.io, {
+      stateDir,
+      now: () => NOW,
+      env: {
+        FLEET_SENTINEL_GATE_HOST: 'local',
+        FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-driver.service',
+        FLEET_SENTINEL_WORKTREE_CLONE: clone,
+        FLEET_SENTINEL_WORKTREE_LIMIT: '10',
+        FLEET_SENTINEL_WORKTREE_FS: probeDir,
+      },
+    });
+    expect(code).toBe(1);
+    expect(c.out.join('').split('\n')[0]).toMatch(/^INV1 (ok|fail) .*waitingForSlot=0/);
+  });
 });
 
 describe('sentinel driver-unit probe environment', () => {

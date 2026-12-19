@@ -6,8 +6,8 @@
  * the conductor driver lock. A probe that cannot be read, in whole or part, is
  * `{ unavailable: true }` — never `0`, never an empty list, never healthy.
  *
- * Probes it runs itself: gate jobs per gate host (INV1), worktree count
- * (INV2), free disk per root (INV3), driver restarts (INV6). The remaining
+ * Probes it runs itself: gate jobs and host slot occupancy per gate host
+ * (INV1), worktree count (INV2), free disk per root (INV3), driver restarts (INV6). The remaining
  * fields (gating runs, credit, seat error counts, lease, halt marker, journal
  * integrity, active-run worktrees) are read through injected readers; an absent reader is
  * `{ unavailable: true }`.
@@ -17,9 +17,10 @@
  * command result and reader answer is checked for shape before use. Nothing
  * raw (stdout, stderr, paths of failed commands) is ever returned.
  *
- * Cost bound: at most 4 + (2 x gate hosts) + (disk roots) commands per read,
+ * Cost bound: at most 4 + (3 x gate hosts with gating runs) + (disk roots) commands per read,
  * each with a timeout of at most `perProbeTimeoutMs` and an output cap of
- * `maxBufferBytes`; parsing is linear in that capped output.
+ * `maxBufferBytes`; parsing is linear in that capped output. A gate host with no
+ * gating runs gets no gate command at all.
  */
 
 import { types } from 'node:util';
@@ -69,6 +70,10 @@ export interface InvariantSnapshotAdapterOptions {
   /** Executors by host name for gate hosts and lane-host roots; a host that is missing is unavailable, never another host. */
   readonly hostExecutors?: Readonly<Record<string, CommandExecutorPort>>;
   readonly gateJobs?: DetachedGateJobsOptions;
+  /** The host-wide gate-slot lock directory (`bin/gate-slot`'s `FLEET_V2_GATE_LOCK_DIR`). */
+  readonly gateSlotLockDir?: string;
+  /** The host-wide gate-slot count (`bin/gate-slot`'s `FLEET_V2_GATE_SLOTS`). */
+  readonly gateSlotCount?: number;
   /** A user-unit name such as `fleet-v2-driver.service`. */
   readonly driverUnitName: string;
   readonly worktreeClonePath: string;
@@ -123,9 +128,34 @@ const GATE_RUN_ID_PATTERN = /^[0-9a-f]{64}$/;
 const ISO_OFFSET_PATTERN = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})([+-])(\d{2}):?(\d{2})\s/;
 const DEFAULT_PER_PROBE_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_BUFFER_BYTES = 256 * 1024;
+const DEFAULT_GATE_SLOT_DIR = '/tmp';
+const DEFAULT_GATE_SLOT_COUNT = 8;
+const MAX_GATE_SLOT_COUNT = 64;
 const MAX_GATING_RUNS = 512;
 const MAX_ROOTS = 32;
 const KIB_PER_GIB = 1024 * 1024;
+
+/**
+ * Reads how many host gate-slot lock files are currently held. The lock directory and slot count are
+ * positional parameters only. The probe never opens a lock file for writing, never takes a slot, reads
+ * only `/proc/locks` and lock-file inodes, and writes nothing.
+ */
+const GATE_SLOT_SCRIPT = String.raw`dir=$1; n=$2
+if [ ! -d "$dir" ]; then echo 'held=0'; exit 0; fi
+if [ ! -r /proc/locks ]; then echo 'held=unknown'; exit 0; fi
+held=0; i=1
+while [ "$i" -le "$n" ]; do
+  f="$dir/fleet-v2-gate-slot.$i"
+  if [ -e "$f" ]; then
+    ino=$(stat -c %i -- "$f" 2>/dev/null)
+    case $ino in ''|*[!0-9]*) ino= ;; esac
+    if [ -z "$ino" ]; then echo 'held=unknown'; exit 0; fi
+    if grep -Eq "^[0-9]+: (FLOCK|POSIX) .*:$ino " /proc/locks; then held=$((held + 1)); fi
+  fi
+  i=$((i + 1))
+done
+echo "held=$held"
+exit 0`;
 
 function own(record: object, key: string): unknown {
   const descriptor = Object.getOwnPropertyDescriptor(record, key);
@@ -155,6 +185,8 @@ interface ResolvedOptions {
   readonly executor: CommandExecutorPort;
   readonly hostExecutors: ReadonlyMap<string, CommandExecutorPort>;
   readonly gateJobs: DetachedGateJobsOptions;
+  readonly gateSlotLockDir: string;
+  readonly gateSlotCount: number;
   readonly driverUnitName: string;
   readonly worktreeClonePath: string;
   readonly worktreeLimit: number;
@@ -244,6 +276,29 @@ function resolveOptions(raw: unknown): ResolvedOptions | null {
       };
     }
 
+    const lockDirDescriptor = Object.getOwnPropertyDescriptor(raw, 'gateSlotLockDir');
+    if (lockDirDescriptor !== undefined && !('value' in lockDirDescriptor)) return null;
+    const gateSlotLockDir = lockDirDescriptor?.value ?? DEFAULT_GATE_SLOT_DIR;
+    if (
+      typeof gateSlotLockDir !== 'string' ||
+      !SAFE_ABSOLUTE_PATH.test(gateSlotLockDir) ||
+      gateSlotLockDir.includes('..')
+    ) {
+      return null;
+    }
+
+    const slotCountDescriptor = Object.getOwnPropertyDescriptor(raw, 'gateSlotCount');
+    if (slotCountDescriptor !== undefined && !('value' in slotCountDescriptor)) return null;
+    const gateSlotCount = slotCountDescriptor?.value ?? DEFAULT_GATE_SLOT_COUNT;
+    if (
+      typeof gateSlotCount !== 'number' ||
+      !Number.isInteger(gateSlotCount) ||
+      gateSlotCount < 1 ||
+      gateSlotCount > MAX_GATE_SLOT_COUNT
+    ) {
+      return null;
+    }
+
     const numberOr = (key: string, fallback: number, min: number, max: number): number | null => {
       const value = own(raw, key);
       if (value === undefined) return fallback;
@@ -272,6 +327,8 @@ function resolveOptions(raw: unknown): ResolvedOptions | null {
       executor,
       hostExecutors,
       gateJobs,
+      gateSlotLockDir,
+      gateSlotCount,
       driverUnitName: unit,
       worktreeClonePath: clone,
       worktreeLimit: limit,
@@ -407,14 +464,37 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
     }
   }
 
+  private async gateSlotHeld(
+    executor: CommandExecutorPort,
+    o: ResolvedOptions,
+    remainingMs: number,
+  ): Promise<number | null> {
+    const out = await this.run(
+      executor,
+      o,
+      ['sh', '-c', GATE_SLOT_SCRIPT, 'fleet-gate-slots', o.gateSlotLockDir, String(o.gateSlotCount)],
+      remainingMs,
+    );
+    if (out === null) return null;
+    const match = /^held=(\d{1,3})$/.exec(out.trim());
+    return match === null ? null : Number(match[1]);
+  }
+
   private async gatingStalls(
     o: ResolvedOptions,
     remainingMs: number,
     injected: (key: string) => Promise<unknown>,
   ): Promise<unknown> {
+    const probeStartedAt = o.nowMs();
+    const probeRemaining = (): number => {
+      const elapsed = o.nowMs() - probeStartedAt;
+      const left = remainingMs - elapsed;
+      return Number.isFinite(left) ? Math.max(0, Math.min(remainingMs, left)) : 0;
+    };
     const runs = parseGatingRuns(await injected('gatingRuns'));
     if (runs === null) return UNAVAILABLE;
     const jobsByHost = new Map<string, GateHostJobs>();
+    const heldByHost = new Map<string, number>();
     for (const host of new Set(runs.map((run) => run.gateHost))) {
       const executor = o.hostExecutors.get(host);
       if (executor === undefined) return UNAVAILABLE;
@@ -423,16 +503,23 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
       // the whole directory, which is bounded and refused (unknown) when it is cut at the cap.
       const byHash = hostRuns.every((run) => run.gateRunId === undefined && run.gateKeyHash !== undefined);
       const keyHashes = [...new Set(hostRuns.flatMap((run) => (typeof run.gateKeyHash === 'string' ? [run.gateKeyHash] : [])))];
+      const listRemaining = probeRemaining();
+      if (!(listRemaining > 0)) return UNAVAILABLE;
       const listed = await new DetachedGateJobs(executor, o.gateJobs).listJobs({
-        timeoutMs: Math.max(1, Math.min(o.perProbeTimeoutMs, remainingMs)),
+        timeoutMs: Math.min(o.perProbeTimeoutMs, listRemaining),
         maxBufferBytes: o.maxBufferBytes,
         ...(byHash ? { keyHashes } : {}),
       });
       if (!listed.ok) return UNAVAILABLE;
       const live = listed.jobs.filter((job) => job.state === 'running' || job.state === 'finished');
       jobsByHost.set(host, { runIds: live.map((job) => job.runId), refs: live.map((job) => job.jobRef) });
+      const slotRemaining = probeRemaining();
+      if (!(slotRemaining > 0)) return UNAVAILABLE;
+      const held = await this.gateSlotHeld(executor, o, slotRemaining);
+      if (held === null) return UNAVAILABLE;
+      heldByHost.set(host, held);
     }
-    return pairGatingRuns(runs, jobsByHost) ?? UNAVAILABLE;
+    return pairGatingRuns(runs, jobsByHost, heldByHost, o.gateSlotCount) ?? UNAVAILABLE;
   }
 
   private async worktrees(o: ResolvedOptions, remainingMs: number): Promise<unknown> {
@@ -592,25 +679,32 @@ function parseGatingRuns(reading: unknown): readonly InvariantGatingRun[] | null
  * The `{ runId, gatingSinceIso, jobPresent }` rows, or null when presence cannot be established. A run with a
  * known gate run id is present when its host lists a job with that id. A run without one has no identity to
  * match: it is certainly without a job when its host lists no job at all, and otherwise ambiguous, which makes
- * the whole reading unavailable rather than letting an unrelated job stand in for it.
+ * the whole reading unavailable rather than letting an unrelated job stand in for it. A run without a job on a
+ * host whose gate slots are all held is queued for a slot, not missing it.
  */
 function pairGatingRuns(
   runs: readonly InvariantGatingRun[],
   jobsByHost: ReadonlyMap<string, GateHostJobs>,
-): readonly { runId: string; gatingSinceIso: string; jobPresent: boolean }[] | null {
-  const rows: { runId: string; gatingSinceIso: string; jobPresent: boolean }[] = [];
+  heldByHost: ReadonlyMap<string, number>,
+  gateSlotCount: number,
+): readonly { runId: string; gatingSinceIso: string; jobPresent: boolean; waitingForSlot: boolean }[] | null {
+  const rows: { runId: string; gatingSinceIso: string; jobPresent: boolean; waitingForSlot: boolean }[] = [];
+  const push = (run: InvariantGatingRun, jobPresent: boolean): void => {
+    const waitingForSlot = !jobPresent && (heldByHost.get(run.gateHost) ?? 0) >= gateSlotCount;
+    rows.push({ runId: run.runId, gatingSinceIso: run.gatingSinceIso, jobPresent, waitingForSlot });
+  };
   for (const run of runs) {
     const hostJobs = jobsByHost.get(run.gateHost) ?? { runIds: [], refs: [] };
     const jobs = hostJobs.runIds;
     if (run.gateKeyHash === null) {
-      rows.push({ runId: run.runId, gatingSinceIso: run.gatingSinceIso, jobPresent: false });
+      push(run, false);
     } else if (typeof run.gateKeyHash === 'string') {
       const prefix = run.gateKeyHash + '-';
-      rows.push({ runId: run.runId, gatingSinceIso: run.gatingSinceIso, jobPresent: hostJobs.refs.some((ref) => ref.startsWith(prefix)) });
+      push(run, hostJobs.refs.some((ref) => ref.startsWith(prefix)));
     } else if (run.gateRunId !== undefined) {
-      rows.push({ runId: run.runId, gatingSinceIso: run.gatingSinceIso, jobPresent: jobs.includes(run.gateRunId) });
+      push(run, jobs.includes(run.gateRunId));
     } else if (jobs.length === 0) {
-      rows.push({ runId: run.runId, gatingSinceIso: run.gatingSinceIso, jobPresent: false });
+      push(run, false);
     } else {
       return null;
     }
