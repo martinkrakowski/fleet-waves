@@ -1573,6 +1573,7 @@ function freshDefaultConductorOrchestratorTick(): ResolvedConductorOrchestratorT
     timeoutMinutes: 20,
     keepDays: 7,
     scratch: Object.freeze({}),
+    operatorDir: null,
   });
 }
 
@@ -1747,6 +1748,19 @@ function readResolvedOrchestratorTickScratch(
   return Object.freeze(entries);
 }
 
+function readResolvedOrchestratorTickOperatorDir(
+  block: Record<string, unknown>,
+): { readonly valid: boolean; readonly value: string | null } {
+  const read = ownDataReadSafe(block, 'operatorDir');
+  if (read.kind === 'absent') {
+    return { valid: true, value: null };
+  }
+  if (read.kind !== 'value' || !isConductorOrchestratorTickCloneDir(read.value)) {
+    return { valid: false, value: null };
+  }
+  return { valid: true, value: read.value };
+}
+
 function effectiveOrchestratorTickMode(
   mode: ConductorOrchestratorTickMode,
   actEnabled: boolean,
@@ -1818,6 +1832,10 @@ function readResolvedConductorOrchestratorTick(
   if (scratch === undefined) {
     return undefined;
   }
+  const operatorDir = readResolvedOrchestratorTickOperatorDir(tick);
+  if (!operatorDir.valid) {
+    return undefined;
+  }
   const everyPasses = everyPassesRead.value ?? 10;
   const timeoutMinutes = timeoutRead.value ?? 20;
   const keepDays = keepRead.value ?? 7;
@@ -1831,6 +1849,7 @@ function readResolvedConductorOrchestratorTick(
     timeoutMinutes,
     keepDays,
     scratch,
+    operatorDir: operatorDir.value,
   });
 }
 

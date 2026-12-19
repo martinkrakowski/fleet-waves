@@ -729,7 +729,7 @@ async function sweepOrphanWorktrees(
       hold,
     );
     if (result.outcome !== 'completed') {
-      return { outcome: 'unknown', reason: result.outcome === 'unknown' ? result.reason : result.reason };
+      return { outcome: 'unknown', reason: result.reason };
     }
     return {
       outcome: 'completed',
