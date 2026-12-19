@@ -85,12 +85,15 @@ let server: Server | null = null;
 let serverRequests: RecordedRequest[] = [];
 /** Connections the client closed before the receiver had ended its answer. */
 let closedBeforeAnswer = 0;
+/** When the receiver first saw such a close (wall-clock ms); null until then. */
+let closedAtMs: number | null = null;
 let serverScript: ScriptedResponse[] = [];
 
 /** Starts the fake receiver with the given per-request script. */
 async function startReceiver(script: ScriptedResponse[]): Promise<string> {
   serverRequests = [];
   closedBeforeAnswer = 0;
+  closedAtMs = null;
   serverScript = script;
   server = createServer((req, res) => {
     // Clients cancel unread bodies; never let that surface as an uncaught error.
@@ -99,6 +102,7 @@ async function startReceiver(script: ScriptedResponse[]): Promise<string> {
     res.on('close', () => {
       if (!res.writableEnded) {
         closedBeforeAnswer += 1;
+        closedAtMs ??= Date.now();
       }
     });
     const chunks: Buffer[] = [];
@@ -1052,16 +1056,20 @@ describe('review round 2: the deadline bounds the in-flight request', () => {
   // The request's own timeout is longer than the receiver's delay, so only the deadline can end the call as a
   // timeout: without it the receiver would answer and the outcome would not be a timeout.
   const DEADLINE_MS = 1_000;
-  const RECEIVER_DELAY_MS = 10_000;
+  const RECEIVER_DELAY_MS = 30_000;
+  // The close must reach the receiver within this long of the start: far above the 1 s deadline (a slow host is
+  // not asked to be quick) and far below the 30 s answer (a connection that was left open and closed at the end
+  // of the receiver's delay, or never, fails).
+  const CLOSE_BOUND_MS = 10_000;
   const REQUEST_TIMEOUT_MS = 60_000;
 
-  /** Waits (bounded, below the receiver's delay) until the receiver saw the client close the connection. */
-  async function expectClientClosedBeforeAnswer(): Promise<void> {
-    const waitStarted = Date.now();
-    while (closedBeforeAnswer === 0 && Date.now() - waitStarted < RECEIVER_DELAY_MS - 2_000) {
+  /** Waits (bounded) until the receiver saw the client close the connection, and requires it within CLOSE_BOUND_MS of the start. */
+  async function expectClientClosedBeforeAnswer(started: number): Promise<void> {
+    while (closedBeforeAnswer === 0 && Date.now() - started < CLOSE_BOUND_MS) {
       await new Promise<void>((resolve) => setTimeout(resolve, 10));
     }
     expect(closedBeforeAnswer).toBe(1);
+    expect((closedAtMs ?? Number.POSITIVE_INFINITY) - started).toBeLessThan(CLOSE_BOUND_MS);
   }
 
   it('aborts a pending post when the deadline expires before the receiver answers', async () => {
@@ -1077,8 +1085,8 @@ describe('review round 2: the deadline bounds the in-flight request', () => {
     expect(Date.now() - started).toBeLessThan(RECEIVER_DELAY_MS);
     expect(outcome).toEqual({ kind: 'timeout' });
     // Aborted, not merely reported: the receiver saw the connection close before it answered.
-    await expectClientClosedBeforeAnswer();
-  });
+    await expectClientClosedBeforeAnswer(started);
+  }, 60_000);
 
   it('does not post when the remaining time is already zero or negative', async () => {
     const base = await startReceiver([]);
@@ -1113,9 +1121,9 @@ describe('review round 2: the deadline bounds the in-flight request', () => {
     expect(result.errorKind).toBe('timeout');
     expect(spanDispositionText(result.dispositions[0].disposition)).toBe('pending');
     expect(serverRequests).toHaveLength(1);
-    await expectClientClosedBeforeAnswer();
+    await expectClientClosedBeforeAnswer(started);
     expectRedacted(JSON.stringify(result), base, [MARKERS.slow]);
-  });
+  }, 60_000);
 });
 
 describe('review round 2: the token is read per send', () => {
