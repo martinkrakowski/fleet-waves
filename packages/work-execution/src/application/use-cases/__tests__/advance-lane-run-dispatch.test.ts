@@ -566,6 +566,35 @@ async function admit(harness: Harness, attemptId: string): Promise<void> {
   });
 }
 
+describe('SAMEPASS-START: a crash between the admission and the dispatch', () => {
+  it('keeps one dispatch intent per attempt when the pass is interrupted between the reservation and the dispatch', async () => {
+    const harness = await makeHarness(runRecord(), [attemptFixture()]);
+    // Step 1 (real use case): the admission step reserves capacity and marks it.
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'admission', admitted: true });
+    // The adapter's reservation is what the next step's facts read.
+    await admit(harness, 'attempt-example-1');
+    // Step 2: the dispatch intent is written, then the runner call throws (the pass is interrupted).
+    harness.setDispatchAnswer(async () => {
+      throw new Error('interrupted');
+    });
+    await expect(advance(harness)).rejects.toThrow('interrupted');
+    const dispatchIntents = async () =>
+      (await harness.runJournal.listForRun(RUN_ID)).filter(
+        (entry) => entry.kind === 'intent' && entry.key !== null && entry.key.includes('/dispatch/'),
+      );
+    expect(await dispatchIntents()).toHaveLength(1);
+    expect(harness.dispatchRequests).toHaveLength(1);
+    // Two more advances over the same journal (the next passes) never send a second dispatch.
+    harness.setDispatchAnswer(async () => {
+      throw new Error('must not be called again');
+    });
+    await advance(harness);
+    await advance(harness);
+    expect(await dispatchIntents()).toHaveLength(1);
+    expect(harness.dispatchRequests).toHaveLength(1);
+  });
+});
+
 describe('AdvanceLaneRunUseCase dispatch, prepare and cancel acts (K4-5)', () => {
   it('test 1: a prepared, admitted attempt in ready dispatches once and records dispatching', async () => {
     const harness = await makeHarness(runRecord(), [attemptFixture()]);
@@ -1098,11 +1127,12 @@ describe('AdvanceLaneRunUseCase dispatch, prepare and cancel acts (K4-5)', () =>
     expect(failed).toEqual({ outcome: 'entered', state: 'seat-failed' });
     const prepared = await advance(harness);
     expect(prepared).toMatchObject({ outcome: 'acted', reasonCode: 'prepared' });
-    // The pivot attempt is not admitted, so every further advance waits and
+    // The pivot attempt holds no reservation (this harness's admit answers `admitted` without writing one),
+    // so every further advance waits `admission` (marked admitted) and
     // neither the dispatch key nor the prepare key is ever re-sent.
     for (let index = 0; index < 5; index += 1) {
       const waited = await advance(harness);
-      expect(waited).toEqual({ outcome: 'waiting', reason: 'admission' });
+      expect(waited).toEqual({ outcome: 'waiting', reason: 'admission', admitted: true });
     }
     expect(harness.dispatchRequests).toHaveLength(1);
     const entries = await harness.runJournal.listForRun(RUN_ID);
