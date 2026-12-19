@@ -95,10 +95,13 @@ export interface LaneRunAdmissionAdapterOptions {
   readonly admissionSerializer?: AdmissionSerializer;
   /**
    * F4: the number of review seats. A first start is deferred (`no-capacity`, a wait) while the
-   * unfinished reviews outnumber this times 3. Absent: no review queue cap. `reserveFirst` only.
+   * unfinished reviews outnumber this times 3. Absent or `0`: no review queue cap. `reserveFirst` only.
    */
   readonly reviewSeatCount?: number;
-  /** F4: replaces the seat count times 3 as the review queue threshold. Read only with `reviewSeatCount`. */
+  /**
+   * F4: replaces the seat count times 3 as the review queue threshold.
+   * Read only with a non-zero `reviewSeatCount`.
+   */
   readonly reviewQueueDepthOverride?: number;
   readonly newReservationId: () => string;
 }
