@@ -5,7 +5,7 @@
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildLaneRunStepKey,
   fenceTokenOf,
@@ -14,6 +14,7 @@ import {
 } from '@fleet/work-execution';
 
 import { createFleetCliRuntime } from '../composition.js';
+import { gateHostExecutors } from './conductor.js';
 
 const NOW = '2026-10-27T10:00:00.000Z';
 const LEASE_UNTIL = '2026-10-27T10:02:00.000Z';
@@ -122,5 +123,49 @@ describe('conductor composition: run-lease journal fence', () => {
       { holderId: 'driver-1', fence: 9 },
     );
     expect(ahead).toEqual({ outcome: 'refused', reason: 'stale-fence', detail: 'fence-ahead' });
+  });
+});
+
+describe('conductor gate hosts', () => {
+  it('gateHostExecutors excludes agy lane-runner hosts and keeps opencode lane-runner hosts', () => {
+    const opencodeExecutor = {
+      run: async () => ({ exitCode: 0, signal: null, stdout: '', stderr: '' }),
+    };
+    const installation = {
+      schemaVersion: 2,
+      hosts: {
+        agyLane: {
+          roles: ['lane-runner'],
+          transport: 'ssh',
+          sshAlias: 'agy-lane',
+          runner: { kind: 'agy' },
+        },
+        opencodeLane: {
+          roles: ['lane-runner'],
+          transport: 'ssh',
+          sshAlias: 'opencode-lane',
+          runner: { kind: 'opencode', port: 4096 },
+        },
+        duplicateOpencodeLane: {
+          roles: ['lane-runner'],
+          transport: 'ssh',
+          sshAlias: 'opencode-lane-2',
+          runner: { kind: 'opencode', port: 4097 },
+        },
+        notALaneRunner: {
+          roles: ['worker'],
+          transport: 'ssh',
+          sshAlias: 'worker',
+          runner: { kind: 'opencode', port: 4098 },
+        },
+      },
+    } as unknown as Parameters<typeof gateHostExecutors>[0];
+    const resolve = vi.fn((_runner: unknown) => ({
+      ok: true as const,
+      executor: opencodeExecutor,
+    }));
+
+    expect(gateHostExecutors(installation, resolve)).toEqual([opencodeExecutor]);
+    expect(resolve).toHaveBeenCalledTimes(2);
   });
 });
