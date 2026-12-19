@@ -260,6 +260,15 @@ describe('lane run decider: a failed slow gate phase after the reviews passed (G
     expect(nextLaneRunAction(record(), unknown(), NOW)).toMatchObject({ kind: 'park', reason: 'ambiguous' });
   });
 
+  it('stop and halt win over a due slow-gate retry and a due unknown-accept retry (SLOWGATE)', () => {
+    for (const hold of [{ stopMode: 'force' as const }, { stopMode: 'graceful' as const }, { halted: true }]) {
+      const slow = nextLaneRunAction(record(), rejected({ slowGateRetry: 1, ...hold }), NOW);
+      expect(slow).not.toMatchObject({ kind: 'act', step: 'accept' });
+      const infra = nextLaneRunAction(record(), rejected({ acceptanceRejection: 'slow-gate-infra', slowGateRetry: 1, ...hold }), NOW);
+      expect(infra).not.toMatchObject({ kind: 'act', step: 'accept' });
+    }
+  });
+
   it('ignores a retry ordinal that is not an integer from 1 to the retry cap, and never retries without an attempt (SLOWGATE)', () => {
     for (const slowGateRetry of [0, -1, 1.5, Number.NaN, 10_000, null, undefined]) {
       expect(nextLaneRunAction(record(), rejected({ slowGateRetry: slowGateRetry as number | null }), NOW)).toEqual({ kind: 'enter', to: 'fixing' });

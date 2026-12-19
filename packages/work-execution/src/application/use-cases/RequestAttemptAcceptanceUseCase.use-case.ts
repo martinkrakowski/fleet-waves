@@ -474,6 +474,7 @@ export function nonPassingGatePredicatesOf(
   entries: readonly ActionJournalEntryRecord[],
   attemptId: string,
   headSha: string,
+  onlyRun?: number,
 ): Array<{
   name: string;
   kind: GatePredicateKind;
@@ -483,7 +484,7 @@ export function nonPassingGatePredicatesOf(
   failingFiles?: readonly string[];
   detail?: string;
 }> {
-  for (let run = GATE_SLOW_RUN_BASE + GATE_RUN_MAX; run >= 0; run -= 1) {
+  for (let run = onlyRun ?? GATE_SLOW_RUN_BASE + GATE_RUN_MAX; run >= (onlyRun ?? 0); run -= 1) {
     const prefix = gateRunPrefix(attemptId, headSha, run);
     const collected: Array<{
       readonly order: number;
@@ -534,6 +535,19 @@ export function nonPassingGatePredicatesOf(
     }
   }
   return [];
+}
+
+/**
+ * The non-passing predicates of the slow phase's journal run `gateRun` ALONE (0 is its first run): an empty list when
+ * that run stored no row, never an earlier run's predicates.
+ */
+export function nonPassingSlowGatePredicatesOfRun(
+  entries: readonly ActionJournalEntryRecord[],
+  attemptId: string,
+  headSha: string,
+  gateRun: number,
+): ReturnType<typeof nonPassingGatePredicatesOf> {
+  return nonPassingGatePredicatesOf(entries, attemptId, headSha, GATE_SLOW_RUN_BASE + gateRun);
 }
 
 /**

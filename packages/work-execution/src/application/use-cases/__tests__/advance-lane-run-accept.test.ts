@@ -1439,6 +1439,16 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
     expect(await advance(far)).toMatchObject({ outcome: 'acted', step: 'accept', reasonCode: 'accepted' });
   });
 
+  it('an answer with no rows after a failed run is infrastructure: it does not re-read the earlier failed run and spend the retry again', async () => {
+    const harness = await acceptingHarness();
+    const requests = await scriptedSlowGate(harness, ['failed', 'unknown', 'passed'], { files: ['packages/other/src/x.test.ts'] });
+    expect(await advance(harness)).toMatchObject({ result: 'completed', reasonCode: 'acceptance-rejected', detail: 'slow-gate' });
+    // The retry run (journal run 11) answers unknown and stores no row: the failed run 10 is not looked at again.
+    expect(await advance(harness)).toMatchObject({ result: 'completed', reasonCode: 'acceptance-rejected', detail: 'slow-gate-infra' });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'completed', reasonCode: 'accepted' });
+    expect(requests).toHaveLength(3);
+  });
+
   it('an infrastructure answer does not use up the retry of a real failure', async () => {
     const harness = await acceptingHarness();
     const requests = await scriptedSlowGate(harness, ['unknown', 'failed', 'passed'], { files: ['packages/other/src/x.test.ts'], stored: 'unknown' });

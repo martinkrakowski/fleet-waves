@@ -24,7 +24,7 @@ import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { readVerifiedFrozenManifest } from './frozen-manifest.js';
 import { PHASED_GATE_PASS_DETAIL, recordGateReceipts } from './collect-gate.js';
-import { nonPassingGatePredicatesOf } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import { nonPassingGatePredicatesOf, nonPassingSlowGatePredicatesOfRun } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
 
 /** The `acceptance-rejected` detail of a head whose slow gate phase failed (GATEPHASE). */
@@ -1093,14 +1093,18 @@ async function gatePassedFastOnly(ctx: AdvanceStepContext, record: LaneRunRecord
   }
 }
 
-/** Whether the highest stored slow gate run of the attempt's head holds a command that definitely failed (`fail`). Unreadable reads as no. */
-async function slowRunHasDefiniteFailure(ctx: AdvanceStepContext, latest: AttemptRecord): Promise<boolean> {
+/**
+ * Whether the slow gate run just evaluated (journal run `gateRun`, 0 for the first accept key) holds a command that
+ * definitely failed (`fail`). Only that run is read: an `unknown` that stored no rows must not re-read an earlier failed
+ * run and spend the retry again. Unreadable reads as no.
+ */
+async function slowRunHasDefiniteFailure(ctx: AdvanceStepContext, latest: AttemptRecord, gateRun: number): Promise<boolean> {
   if (ctx.deps.executionJournal === undefined || latest.artifacts === null) {
     return false;
   }
   try {
     const entries = await ctx.deps.executionJournal.listJournalEntriesForAttempt(latest.id);
-    return nonPassingGatePredicatesOf(entries, latest.id, latest.artifacts.headCommit).some((predicate) => predicate.verdict === 'fail');
+    return nonPassingSlowGatePredicatesOfRun(entries, latest.id, latest.artifacts.headCommit, gateRun).some((predicate) => predicate.verdict === 'fail');
   } catch {
     return false;
   }
@@ -1153,7 +1157,7 @@ async function runSlowGatePhase(
       // unless a command of the same run definitely failed. The gate's verdict is decided by the FIRST non-pass in
       // declared order, so a killed command before a failed one hides the failure behind `unknown`; the definite
       // failure wins here, so it takes the failure path with its ownership check and its fix round.
-      return (await slowRunHasDefiniteFailure(ctx, latest)) ? 'failed' : 'infra';
+      return (await slowRunHasDefiniteFailure(ctx, latest, gateRun ?? 0)) ? 'failed' : 'infra';
     }
     if (verdict.verdict !== 'passed') {
       return 'unknown';
