@@ -463,6 +463,8 @@ export interface ConductorPolicy {
   readonly ciFixRounds?: number;
   /** After this many seat-unavailable parks (review or second review) a run escalates instead of re-parking quietly; 1..20, default 3. */
   readonly maxSeatParks?: number;
+  /** Hours an approved work order may wait without a run before one attention item is raised (it is not released); 1..168, default 24. */
+  readonly waitAttentionHours?: number;
   readonly reaper?: ConductorReaperPolicy;
   /** C2: how the conductor treats approved work orders that never get a run. */
   readonly workOrders?: ConductorWorkOrdersPolicy;
@@ -559,6 +561,8 @@ export interface ResolvedConductorPolicy {
   readonly ciFixRounds: number;
   /** The seat-unavailable park cap (1..20, default 3). */
   readonly maxSeatParks: number;
+  /** Hours before a waiting approved work order raises an attention item (1..168, default 24). */
+  readonly waitAttentionHours: number;
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;
 }

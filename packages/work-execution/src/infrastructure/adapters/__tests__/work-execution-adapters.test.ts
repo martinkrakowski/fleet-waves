@@ -1258,7 +1258,7 @@ describe('ExecutionRunnerAdapter', () => {
     const result = await adapter.startSession(makeStartRequest({ modelAssignment: { model: 'glm-5' } }));
     expect(result.outcome).toBe('unknown');
     if (result.outcome === 'unknown') {
-      expect(result.reason).toContain('runner unavailable');
+      expect(result.reason).toContain('step1-nonzero-exit');
       expect(result.reason).toContain('2 sessions');
     }
     expect(calls).toHaveLength(2);

@@ -88,6 +88,7 @@ import {
   BOARD_BOUNDS,
   CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
   CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
+  CONDUCTOR_WAIT_ATTENTION_HOURS_BOUNDS,
   CONDUCTOR_MINUTE_BOUNDS,
   CONDUCTOR_REAPER_ARCHIVE_BOUNDS,
   CONDUCTOR_REAPER_DISK_BOUNDS,
@@ -3379,6 +3380,13 @@ function parseConductorPolicy(
     CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
     errors,
   );
+  const waitAttentionHours = readConductorMinutes(
+    value,
+    'waitAttentionHours',
+    'policy.conductor',
+    CONDUCTOR_WAIT_ATTENTION_HOURS_BOUNDS,
+    errors,
+  );
   const reaper = parseConductorReaper(value, errors);
   const workOrders = parseConductorWorkOrders(value, errors);
   if (errors.length !== before || enabled === undefined) {
@@ -3394,6 +3402,7 @@ function parseConductorPolicy(
     ...(escalationSeat !== undefined ? { escalationSeat } : {}),
     ...(ciFixRounds !== undefined ? { ciFixRounds } : {}),
     ...(maxSeatParks !== undefined ? { maxSeatParks } : {}),
+    ...(waitAttentionHours !== undefined ? { waitAttentionHours } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
     ...(workOrders !== undefined ? { workOrders } : {}),
   };

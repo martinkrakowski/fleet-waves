@@ -67,6 +67,10 @@ export interface AcceptanceFacts {
     /** U6: the forge's base branch of the PR (a carry qualifies only against the run's own base). */
     readonly baseRef?: string;
     readonly containsLaneHead: boolean;
+    /** REM-MERGEDRUN: the forge confirmed this PR merged by a read at the run's own branch and base. */
+    readonly mergedConfirmed?: boolean;
+    /** With `mergedConfirmed`: whether the PR carries the newest collected head. */
+    readonly carry?: 'carried' | 'answered-false' | 'unavailable';
   } | null;
   readonly merge: MergeFacts;
 }
@@ -532,6 +536,147 @@ async function prFactOf(
   }
 }
 
+/** The merged-list window and the memo life; the list only nominates candidates, every merge is confirmed by a read. */
+const MERGED_LIST_WINDOW_MS = 24 * 3_600_000;
+const MERGED_LIST_MEMO_MS = 60_000;
+const MERGED_LIST_LIMIT = 200;
+const PRIOR_ATTEMPT_WALK_MAX = 8;
+/** The states the confirmed-merge read serves (every acting state; `ready` and the terminal states never read). */
+const MERGED_READ_STATES: readonly LaneRunStateValue[] = [
+  'dispatching', 'running', 'seat-failed', 'collecting', 'gating', 'brief-check', 'code-review', 'fixing', 'accepting', 'parked',
+  ...FACT_READ_STATES,
+];
+type MergedListSince = NonNullable<ForgeReadPort['listMergedPullRequestsSince']>;
+type MergedCandidates = Awaited<ReturnType<MergedListSince>>;
+const mergedListMemo = new WeakMap<object, { readonly atMs: number; readonly read: Promise<MergedCandidates> }>();
+
+/** The pass's own time (`request.nowIso`, handed on by the use case); absent or unreadable is no merged read at all. */
+function passTimeMsOf(ctx: AdvanceStepContext): number | null {
+  const nowIso = (ctx as { readonly nowIso?: unknown }).nowIso;
+  const nowMs = typeof nowIso === 'string' ? Date.parse(nowIso) : Number.NaN;
+  return Number.isFinite(nowMs) ? nowMs : null;
+}
+
+/**
+ * One memoized list read per forge object per minute of pass time (a pass time before the memo's renews it); an
+ * unavailable or throwing read is no signal, never an empty list.
+ */
+function mergedListOf(forge: ForgeReadPort, nowMs: number): Promise<MergedCandidates> | null {
+  const list = forge.listMergedPullRequestsSince;
+  if (list === undefined) {
+    return null;
+  }
+  const memo = mergedListMemo.get(forge);
+  if (memo !== undefined && nowMs >= memo.atMs && nowMs - memo.atMs < MERGED_LIST_MEMO_MS) {
+    return memo.read;
+  }
+  const read = Promise.resolve()
+    .then(() => list.call(forge, { sinceIso: new Date(nowMs - MERGED_LIST_WINDOW_MS).toISOString(), limit: MERGED_LIST_LIMIT }))
+    .catch((): MergedCandidates => ({ outcome: 'unavailable', reason: 'unreadable-pull-requests' }));
+  mergedListMemo.set(forge, { atMs: nowMs, read });
+  return read;
+}
+
+/** The newest collected head: the nearest attempt with artifacts, walking `priorAttemptId` from `latest` (at most 8). */
+async function collectedHeadOf(ctx: AdvanceStepContext, latest: AttemptRecord): Promise<string | null> {
+  let attempt: AttemptRecord | null = latest;
+  for (let step = 0; step < PRIOR_ATTEMPT_WALK_MAX && attempt !== null; step += 1) {
+    if (attempt.artifacts !== null) {
+      return attempt.artifacts.headCommit;
+    }
+    const prior: string | null = attempt.priorAttemptId;
+    attempt = prior === null ? null : await ctx.deps.attemptRepo.findAttemptById(prior);
+  }
+  return null;
+}
+
+/** Reads of the ancestry per merged PR: one plus two retries for a transient forge error. */
+const ANCESTRY_READS_MAX = 3;
+
+/**
+ * Three-valued ancestry of the collected head in the merged head: carried, answered-false or unavailable. An
+ * unavailable answer (a transient error, or a head the forge does not know because it was never pushed) is read
+ * at most three times; the decider parks on what remains.
+ */
+async function carryOf(
+  ancestry: ForgeAncestryPort | undefined,
+  collectedHead: string | null,
+  mergedHead: string,
+): Promise<NonNullable<NonNullable<AcceptanceFacts['pr']>['carry']>> {
+  if (collectedHead === null) {
+    return 'answered-false';
+  }
+  if (collectedHead === mergedHead) {
+    return 'carried';
+  }
+  if (ancestry === undefined) {
+    return 'unavailable';
+  }
+  for (let read = 0; read < ANCESTRY_READS_MAX; read += 1) {
+    try {
+      const answer = await ancestry.containsCommit({ ancestorSha: collectedHead, descendantSha: mergedHead });
+      if (answer.outcome === 'answered') {
+        return answer.contains ? 'carried' : 'answered-false';
+      }
+    } catch {
+      // read again, up to the bound
+    }
+  }
+  return 'unavailable';
+}
+
+/**
+ * REM-MERGEDRUN: the PR of a run in any acting state, confirmed merged. The memoized recent-merge list only
+ * nominates a candidate (its head ref equals the run's branch, its base the run's base, its number the recorded one);
+ * ONE read of that number, at the run's branch and base, must say `merged` before anything is set. Any other answer,
+ * a missing method, an unavailable list or a throw reads null: no signal, never a merge.
+ */
+async function confirmedMergedPrOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  forge: ForgeReadPort,
+): Promise<AcceptanceFacts['pr']> {
+  try {
+    const nowMs = passTimeMsOf(ctx);
+    if (nowMs === null) {
+      return null;
+    }
+    const pending = mergedListOf(forge, nowMs);
+    const list = pending === null ? null : await pending;
+    if (list === null || list.outcome !== 'listed') {
+      return null;
+    }
+    const branch = branchRefOf(record, latest).branchName;
+    const base = resolveLaneRunBaseBranch(record);
+    const candidate = list.pullRequests.find(
+      (entry) => entry.headRef === branch && entry.baseRefName === base && (record.prNumber === null || entry.number === record.prNumber),
+    );
+    if (candidate === undefined) {
+      return null;
+    }
+    // The one confirmation read: a merged PR of this repository (never a fork's same-named branch) at the run's own
+    // branch and base. Anything else is no signal.
+    const read = await forge.readPullRequest({ ref: { kind: 'number', number: candidate.number } });
+    if (read.outcome !== 'found') {
+      return null;
+    }
+    const pull = read.pullRequest;
+    const headSha = pull.headSha;
+    const head12 = head12Of(headSha);
+    const confirmed =
+      pull.state === 'merged' && pull.headRef === branch && pull.baseRef === base && pull.isCrossRepository === false &&
+      pull.number === candidate.number;
+    if (!confirmed || head12 === null) {
+      return null;
+    }
+    const carry = await carryOf(ctx.deps.forgeAncestry, await collectedHeadOf(ctx, latest), headSha);
+    return { state: 'merged', head12, headSha, baseRef: pull.baseRef, containsLaneHead: carry === 'carried', mergedConfirmed: true, carry };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The acceptance, read-only PR/CI facts of one advance (K6-5) and the merge
  * facts (K6-7). The acceptance journal facts are read always; the port reads
@@ -642,6 +787,9 @@ export async function acceptanceFactsOf(
     if (lookup.pr !== null && lookup.pr.state === 'merged') {
       pr = lookup.pr;
     }
+  }
+  if (pr === null && !halted && latest !== null && ctx.deps.forgeRead !== undefined && MERGED_READ_STATES.includes(state)) {
+    pr = await confirmedMergedPrOf(ctx, record, latest, ctx.deps.forgeRead);
   }
   const merge = mergeFactsOf(acceptance, ctx.deps.autoMergeEnabled);
   return { acceptance, acceptanceRetry, acceptanceRejection, secondReviewReassess, acceptedHead12, preMerge, ci, pr, merge };

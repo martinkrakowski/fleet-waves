@@ -5,7 +5,11 @@ import {
   readAttemptRecord,
   readCapacityReservationRecord,
 } from '../execution-record-readers.js';
-import { readJournalPullRequestRef, runnerMinutesOf } from '../execution-records.js';
+import {
+  readJournalPullRequestRef,
+  resolveAttemptFanOutRole,
+  runnerMinutesOf,
+} from '../execution-records.js';
 import type { ActionJournalEntryRecord } from '../execution-records.js';
 import { ActionJournalEntry } from '../entities/ActionJournalEntry.js';
 
@@ -1464,5 +1468,148 @@ describe('execution-record-readers: job-lease journal entries', () => {
       expect(Object.hasOwn(read.record, 'constructor')).toBe(false);
       expect(Object.hasOwn(read.record, 'prototype')).toBe(false);
     }
+  });
+});
+
+describe('execution-record-readers: attempt fan-out metadata', () => {
+  it('round-trips fanOutRole and fanOutBranch when present and keeps them omitted when absent', () => {
+    const input = {
+      ...clone(validAttempt),
+      fanOutRole: 'candidate',
+      fanOutBranch: 'fleet/fan-out/part-a',
+    };
+    const read = readAttemptRecord(input);
+    expect(read.ok).toBe(true);
+    if (!read.ok) return;
+    expect(read.record.fanOutRole).toBe('candidate');
+    expect(read.record.fanOutBranch).toBe('fleet/fan-out/part-a');
+
+    const absent = readAttemptRecord(clone(validAttempt));
+    expect(absent.ok).toBe(true);
+    if (!absent.ok) return;
+    expect(Object.hasOwn(absent.record, 'fanOutRole')).toBe(false);
+    expect(Object.hasOwn(absent.record, 'fanOutBranch')).toBe(false);
+
+    const explicitlyUndefined = readAttemptRecord({
+      ...clone(validAttempt),
+      fanOutRole: undefined,
+      fanOutBranch: undefined,
+    });
+    expect(explicitlyUndefined.ok).toBe(true);
+    if (!explicitlyUndefined.ok) return;
+    expect(Object.hasOwn(explicitlyUndefined.record, 'fanOutRole')).toBe(false);
+    expect(Object.hasOwn(explicitlyUndefined.record, 'fanOutBranch')).toBe(false);
+  });
+
+  it('refuses malformed, inherited, secret-shaped, or hostile fanOutRole and fanOutBranch inputs', () => {
+    for (const role of ['other', 'Candidate', '', null, 1, {}]) {
+      expect(readAttemptRecord({ ...clone(validAttempt), fanOutRole: role })).toEqual({
+        ok: false,
+        reason: 'malformed',
+      });
+    }
+
+    const secret = `gh${'p_'}${'A'.repeat(30)}`;
+    for (const branch of ['fleet/../x', 'a'.repeat(201), secret, 7, null]) {
+      expect(
+        readAttemptRecord({
+          ...clone(validAttempt),
+          fanOutRole: 'candidate',
+          fanOutBranch: branch,
+        }),
+      ).toEqual({ ok: false, reason: 'malformed' });
+    }
+    expect(readAttemptRecord({ ...clone(validAttempt), fanOutBranch: 'fleet/part-a' })).toEqual({
+      ok: false,
+      reason: 'malformed',
+    });
+
+    let getterCalls = 0;
+    const getterInput = clone(validAttempt) as Record<string, unknown>;
+    Object.defineProperty(getterInput, 'fanOutRole', {
+      enumerable: true,
+      get: () => {
+        getterCalls += 1;
+        return 'candidate';
+      },
+    });
+    expect(readAttemptRecord(getterInput)).toEqual({ ok: false, reason: 'malformed' });
+    expect(getterCalls).toBe(0);
+
+    Object.defineProperty(Object.prototype, 'fanOutRole', {
+      configurable: true,
+      value: 'winner',
+    });
+    Object.defineProperty(Object.prototype, 'fanOutBranch', {
+      configurable: true,
+      value: 'fleet/inherited',
+    });
+    let inheritedRead: ReturnType<typeof readAttemptRecord> | undefined;
+    try {
+      inheritedRead = readAttemptRecord(clone(validAttempt));
+    } finally {
+      delete (Object.prototype as { fanOutRole?: unknown }).fanOutRole;
+      delete (Object.prototype as { fanOutBranch?: unknown }).fanOutBranch;
+    }
+    expect(inheritedRead?.ok).toBe(true);
+    if (inheritedRead?.ok) {
+      expect(Object.hasOwn(inheritedRead.record, 'fanOutRole')).toBe(false);
+      expect(Object.hasOwn(inheritedRead.record, 'fanOutBranch')).toBe(false);
+    }
+
+    const trap = (): never => {
+      throw new Error('hostile trap');
+    };
+    const proxy = new Proxy(clone(validAttempt), {
+      getPrototypeOf: trap,
+      ownKeys: trap,
+      getOwnPropertyDescriptor: trap,
+    });
+    expect(readAttemptRecord(proxy)).toEqual({ ok: false, reason: 'malformed' });
+    const revoked = Proxy.revocable(clone(validAttempt), {});
+    revoked.revoke();
+    expect(readAttemptRecord(revoked.proxy)).toEqual({ ok: false, reason: 'malformed' });
+  });
+
+  it('resolveAttemptFanOutRole returns off when absent, declared role when valid, and unknown on hostile input', () => {
+    expect(resolveAttemptFanOutRole({})).toBe('off');
+    expect(resolveAttemptFanOutRole({ fanOutRole: undefined })).toBe('off');
+    expect(resolveAttemptFanOutRole(Object.create(null))).toBe('off');
+    for (const role of ['candidate', 'winner', 'loser'] as const) {
+      expect(resolveAttemptFanOutRole({ fanOutRole: role })).toBe(role);
+    }
+    expect(resolveAttemptFanOutRole({ fanOutRole: 'other' })).toBe('unknown');
+    for (const input of [null, undefined, 42, 'candidate', [], new Date()]) {
+      expect(resolveAttemptFanOutRole(input)).toBe('unknown');
+    }
+
+    Object.defineProperty(Object.prototype, 'fanOutRole', {
+      configurable: true,
+      value: 'winner',
+    });
+    let inherited: ReturnType<typeof resolveAttemptFanOutRole> | undefined;
+    try {
+      inherited = resolveAttemptFanOutRole({});
+    } finally {
+      delete (Object.prototype as { fanOutRole?: unknown }).fanOutRole;
+    }
+    expect(inherited).toBe('off');
+
+    const getterInput = Object.defineProperty({}, 'fanOutRole', {
+      enumerable: true,
+      get: () => {
+        throw new Error('getter ran');
+      },
+    });
+    expect(resolveAttemptFanOutRole(getterInput)).toBe('unknown');
+
+    const trap = (): never => {
+      throw new Error('trap ran');
+    };
+    const proxy = new Proxy({}, { getOwnPropertyDescriptor: trap });
+    expect(resolveAttemptFanOutRole(proxy)).toBe('unknown');
+    const revoked = Proxy.revocable({}, {});
+    revoked.revoke();
+    expect(resolveAttemptFanOutRole(revoked.proxy)).toBe('unknown');
   });
 });
