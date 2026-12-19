@@ -42,6 +42,7 @@ export * from "./fan-out.js";
 export * from "./fan-out-plan.js";
 export * from "./feature-progress.js";
 export * from "./fence-token.js";
+export * from "./fix-seat-expressibility.js";
 export * from "./forge-credential.js";
 export * from "./gate-flake-quarantine.js";
 export * from "./gate-host-census.js";
