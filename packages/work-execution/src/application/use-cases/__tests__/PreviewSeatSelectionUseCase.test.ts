@@ -22,6 +22,7 @@ import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import { laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
+import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
 import type { SeatCatalogPort, SeatCatalogRead } from '../../ports/out/SeatCatalogPort.out-port.js';
 import type { SeatPlanFromCatalogResult } from '../../../domain/seat-selection.js';
 import type { PreviewSeatSelectionDependencies } from '../PreviewSeatSelectionUseCase.use-case.js';
@@ -49,6 +50,23 @@ const SEAT_PLAN = {
     { id: 'rv-2', model: 'review-y', tool: 'review-cli' },
   ],
 };
+
+/**
+ * A plan the value object rejects: an implementer seat without a runner tool.
+ * `SeatPlan.create` refuses it, so it is a corrupt plan wherever it is read.
+ */
+const INVALID_SEAT_PLAN = {
+  version: 1 as const,
+  'first-pass': [{ id: 'fp-1', model: 'model-a' }],
+  fix: [{ id: 'fx-1', model: 'model-a', tool: 'agy' }],
+  review: [{ id: 'rv-1', model: 'review-x', tool: 'review-cli' }],
+};
+
+/** A catalogue with one free seat: only then is the project profile read at all. */
+const FREE_CATALOG_SEATS = [
+  { id: 'fp-1', tool: 'opencode', model: 'model-a', health: 'healthy', costClass: 'free' },
+  { id: 'rv-1', tool: 'review-cli', model: 'review-x', health: 'healthy' },
+];
 
 const WORK_ORDER: WorkOrderRecord = {
   id: WORK_ORDER_ID,
@@ -280,6 +298,15 @@ function snapshotOf(store: Store): string {
   });
 }
 
+/** The write counters of a store: the preview must leave every one of them at zero. */
+function expectNoWrites(store: Store): void {
+  expect(store.writes.saveWorkOrder).not.toHaveBeenCalled();
+  expect(store.writes.saveAttempt).not.toHaveBeenCalled();
+  expect(store.writes.saveSeatTicket).not.toHaveBeenCalled();
+  expect(store.writes.appendSeatObservation).not.toHaveBeenCalled();
+  expect(store.writes.appendJournalEntry).not.toHaveBeenCalled();
+}
+
 describe('PreviewSeatSelectionUseCase', () => {
   describe('request validation', () => {
     it.each([
@@ -410,6 +437,39 @@ describe('PreviewSeatSelectionUseCase', () => {
         new PreviewSeatSelectionUseCase(deps).execute(previewRequest({ workOrderId: WORK_ORDER_ID })),
       ).resolves.toMatchObject({ outcome: 'refused', reason: 'store-unreadable' });
     });
+
+    it('a preview without a seat catalogue dependency is refused seat-catalog-not-wired', async () => {
+      const store = makeStore();
+      const deps = depsOf(store);
+      delete (deps as { seatCatalog?: unknown }).seatCatalog;
+      await expect(new PreviewSeatSelectionUseCase(deps).execute(previewRequest())).resolves.toMatchObject({
+        outcome: 'refused',
+        reason: 'seat-catalog-not-wired',
+      });
+      expectNoWrites(store);
+    });
+
+    it('an invalid frozen or catalogue plan is refused seat-plan-invalid', async () => {
+      // The value object itself rejects the fixture: nothing stubs the factory.
+      expect(SeatPlan.create(INVALID_SEAT_PLAN).success).toBe(false);
+
+      // The lane attempt's frozen plan.
+      const frozen = makeStore();
+      frozen.attempts.push(attemptFixture({ seatPlan: INVALID_SEAT_PLAN }));
+      await expect(
+        new PreviewSeatSelectionUseCase(depsOf(frozen)).execute(previewRequest({ workOrderId: WORK_ORDER_ID })),
+      ).resolves.toMatchObject({ outcome: 'refused', reason: 'seat-plan-invalid' });
+      expectNoWrites(frozen);
+
+      // The catalogue's own plan.
+      const catalog = makeStore();
+      await expect(
+        new PreviewSeatSelectionUseCase(
+          depsOf(catalog, { catalog: { planAnswer: () => ({ plan: INVALID_SEAT_PLAN }) } }),
+        ).execute(previewRequest()),
+      ).resolves.toMatchObject({ outcome: 'refused', reason: 'seat-plan-invalid' });
+      expectNoWrites(catalog);
+    });
   });
 
   describe('unreadable inputs and wiring gaps', () => {
@@ -449,6 +509,67 @@ describe('PreviewSeatSelectionUseCase', () => {
         outcome: 'refused',
         reason: 'store-unreadable',
       });
+    });
+
+    it('an unreadable project profile is refused project-profile-unreadable and a review role never reads it', async () => {
+      const store = makeStore();
+      const profileReads: string[] = [];
+      const useCase = new PreviewSeatSelectionUseCase(
+        depsOf(store, {
+          catalog: { seats: FREE_CATALOG_SEATS },
+          sameModelFamily: (left, right) => left === right,
+          profileRead: {
+            readProjectProfile: async (projectId: string) => {
+              profileReads.push(projectId);
+              throw new Error('profile store unreadable');
+            },
+          },
+        }),
+      );
+      await expect(useCase.execute(previewRequest())).resolves.toMatchObject({
+        outcome: 'refused',
+        reason: 'project-profile-unreadable',
+      });
+      expect(profileReads).toEqual([PROJECT]);
+
+      // The branch is on the role: a review preview never reads the profile.
+      await expect(
+        useCase.execute(previewRequest({ role: 'review', kind: 'code-review' })),
+      ).resolves.toMatchObject({ outcome: 'selected' });
+      expect(profileReads).toEqual([PROJECT]);
+      expectNoWrites(store);
+    });
+
+    it('a refused preview writes nothing', async () => {
+      const store = makeStore();
+      store.attempts.push(attemptFixture({ seatPlan: INVALID_SEAT_PLAN }));
+      const before = snapshotOf(store);
+
+      const withoutCatalog = depsOf(store);
+      delete (withoutCatalog as { seatCatalog?: unknown }).seatCatalog;
+      await expect(
+        new PreviewSeatSelectionUseCase(withoutCatalog).execute(previewRequest()),
+      ).resolves.toMatchObject({ outcome: 'refused', reason: 'seat-catalog-not-wired' });
+
+      await expect(
+        new PreviewSeatSelectionUseCase(depsOf(store)).execute(previewRequest({ workOrderId: WORK_ORDER_ID })),
+      ).resolves.toMatchObject({ outcome: 'refused', reason: 'seat-plan-invalid' });
+
+      await expect(
+        new PreviewSeatSelectionUseCase(
+          depsOf(store, {
+            catalog: { seats: FREE_CATALOG_SEATS },
+            profileRead: {
+              readProjectProfile: async () => {
+                throw new Error('profile store unreadable');
+              },
+            },
+          }),
+        ).execute(previewRequest()),
+      ).resolves.toMatchObject({ outcome: 'refused', reason: 'project-profile-unreadable' });
+
+      expectNoWrites(store);
+      expect(snapshotOf(store)).toBe(before);
     });
   });
 
@@ -1157,11 +1278,7 @@ describe('PreviewSeatSelectionUseCase', () => {
       await useCase.execute(previewRequest({ workOrderId: WORK_ORDER_ID }));
       await useCase.execute(previewRequest({ role: 'review', kind: 'code-review', workOrderId: WORK_ORDER_ID, round: 1 }));
       await useCase.execute(previewRequest({ role: 'review', kind: 'pre-merge', workOrderId: WORK_ORDER_ID }));
-      expect(store.writes.saveWorkOrder).not.toHaveBeenCalled();
-      expect(store.writes.saveAttempt).not.toHaveBeenCalled();
-      expect(store.writes.saveSeatTicket).not.toHaveBeenCalled();
-      expect(store.writes.appendSeatObservation).not.toHaveBeenCalled();
-      expect(store.writes.appendJournalEntry).not.toHaveBeenCalled();
+      expectNoWrites(store);
       expect(snapshotOf(store)).toBe(before);
     });
   });
