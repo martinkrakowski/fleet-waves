@@ -1,3 +1,20 @@
+/**
+ * Domain tests for the pure best-of-n fan-out decider.
+ *
+ * Every title states what the test asserts and every body proves it: the
+ * accepted paths assert the exact decision, and every refusal is asserted
+ * with its named reason, so no test survives an implementation that answers
+ * one constant.
+ *
+ * Hostile-input posture: the decider takes its facts as untrusted input and
+ * reads them once through the shared plain-data snapshot, so a null, an
+ * undefined, a wrong primitive, an array hole, a getter, a Proxy, a lying
+ * length, a prototype-polluting key or a candidate count over the bound is a
+ * typed refusal and never a throw. The Proxy detector is injected (the Node
+ * `types.isProxy`); a detector that is not a function or that throws is
+ * refused, and without a detector every object input is refused as well,
+ * because an object cannot be proven not to be a Proxy.
+ */
 import { describe, expect, it } from 'vitest';
 import { types } from 'node:util';
 
@@ -522,19 +539,46 @@ describe('decideFanOutProgress', () => {
       decideFanOutProgress(input(), () => {
         throw new Error('detector failed');
       }),
-    ).toEqual({ ok: false, reason: 'invalid-input' });
+    ).toEqual({ ok: false, reason: 'hostile-input' });
 
-    expect(decideFanOutProgress(input())).toEqual({
-      ok: true,
-      decision: {
-        kind: 'fan-out-progress',
-        dispatchAttemptIds: ['attempt-0', 'attempt-1'],
-        collectAttemptIds: [],
-        gateAttemptIds: [],
-        cancelAttemptIds: [],
-        winnerAttemptId: null,
+    // Without a detector no value can be proven not to be a Proxy, so the
+    // object input is refused before any reflection runs.
+    expect(decideFanOutProgress(input())).toEqual({ ok: false, reason: 'hostile-input' });
+  });
+
+  it('without an injected detector a Proxy input is refused as hostile-input and no trap runs', () => {
+    let proxyTraps = 0;
+    const trapped = new Proxy(candidate(), {
+      get(): never {
+        proxyTraps += 1;
+        throw new Error('proxy trap');
+      },
+      getOwnPropertyDescriptor(): never {
+        proxyTraps += 1;
+        throw new Error('proxy trap');
+      },
+      ownKeys(): never {
+        proxyTraps += 1;
+        throw new Error('proxy trap');
       },
     });
+
+    expect(
+      decideFanOutProgress(
+        input({
+          fanOutCandidates: [candidate({ attemptId: 'attempt-0', seatIndex: 0 }), trapped],
+        }),
+      ),
+    ).toEqual({ ok: false, reason: 'hostile-input' });
+    expect(proxyTraps).toBe(0);
+
+    // An ordinary object is refused the same way: without a detector it
+    // cannot be proven not to be a Proxy.
+    expect(decideFanOutProgress(input())).toEqual({ ok: false, reason: 'hostile-input' });
+
+    // A primitive never reaches the detector, so it keeps its own reason.
+    expect(decideFanOutProgress(null)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(decideFanOutProgress(undefined)).toEqual({ ok: false, reason: 'invalid-input' });
   });
 
   it('unknown phase, dispatch result or gate verdict and duplicate attempt or seat ids are invalid-input', () => {

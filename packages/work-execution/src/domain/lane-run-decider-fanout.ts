@@ -143,8 +143,15 @@ const HOSTILE_SNAPSHOT_REASONS: readonly string[] = [
   'cycle',
 ];
 
-/** Without an injected detector there is no runtime-specific Proxy check. */
-const DEFAULT_IS_PROXY: IsProxy = () => false;
+/**
+ * The detector used when the caller wires none. It fails closed: without a
+ * trusted detector an object cannot be proven not to be a Proxy, so every
+ * object is treated as one and refused before any reflection runs and no
+ * Proxy trap is ever consulted. The shared snapshot asks the detector about
+ * its own limits argument first, which is this module's frozen constant and
+ * so the one value that is trusted.
+ */
+const REFUSE_ALL_OBJECTS: IsProxy = (value) => value !== FANOUT_CANDIDATE_SNAPSHOT_LIMITS;
 
 function invalidInput(): FanOutProgressResult {
   return { ok: false, reason: 'invalid-input' };
@@ -317,17 +324,36 @@ function progress(
 /**
  * Decide the next pure fan-out action for an opt-in best-of-n run.
  *
- * The caller must provide an accurate, side-effect-free `isProxy` detector
- * when untrusted data can reach this boundary. The optional default keeps
- * trusted structural views usable; accessors, sparse arrays and other hostile
- * plain-data shapes remain refused by the bounded snapshot.
+ * `isProxy` is the trusted, accurate, side-effect-free Proxy detector
+ * (production: `types.isProxy`, injected by the application caller). It is
+ * optional in the type only: without it no value can be proven not to be a
+ * Proxy, so every object input is refused as `hostile-input` before any
+ * reflection runs and no Proxy trap is ever consulted. A detector that is not
+ * a function, or that throws, is refused the same way.
+ *
+ * Cost: one bounded snapshot (at most `maxNodes` 512 visited nodes, `maxKeys`
+ * 32 own keys per object, `maxArrayLength` 3 candidates, `maxStringLength`
+ * 1024 characters per string) plus O(candidates) checks. Every refusal is a
+ * typed result and nothing ever throws.
  */
 export function decideFanOutProgress(input: unknown, isProxy?: IsProxy): FanOutProgressResult {
   try {
     if (isProxy !== undefined && typeof isProxy !== 'function') {
       return hostileInput();
     }
-    const detector = isProxy ?? DEFAULT_IS_PROXY;
+    const detector = isProxy ?? REFUSE_ALL_OBJECTS;
+    // A detector that throws is a detector failure and is refused as hostile
+    // input. The shared snapshot asks the detector about its own limits
+    // argument first and reports a detector that throws there as
+    // `invalid-limits`, which reads as malformed input instead, so the same
+    // frozen constant is asked about first: one call, no untrusted value
+    // touched, and the snapshot's own `detector-threw` refusal stays the
+    // answer for a detector that throws on some other value.
+    try {
+      detector(FANOUT_CANDIDATE_SNAPSHOT_LIMITS);
+    } catch {
+      return hostileInput();
+    }
     const snapshot = snapshotPlainData(input, detector, FANOUT_CANDIDATE_SNAPSHOT_LIMITS);
     if (!snapshot.ok) {
       return HOSTILE_SNAPSHOT_REASONS.includes(snapshot.reason) ? hostileInput() : invalidInput();
