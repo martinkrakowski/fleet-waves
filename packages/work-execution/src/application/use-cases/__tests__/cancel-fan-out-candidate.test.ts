@@ -693,12 +693,24 @@ describe('CancelFanOutCandidateUseCase', () => {
       await missingWorktreeMethod.useCase.cancelFanOutCandidate(request()),
       'not-configured',
     );
+    // Preflight: a missing cleanup method refuses before any stop, cancel or
+    // capacity release, so no worktree or branch is left behind.
+    expect(missingWorktreeMethod.stopAttempt.calls).toHaveLength(0);
+    expect(missingWorktreeMethod.cancelPreparedAttempt.calls).toHaveLength(0);
+    expect(missingWorktreeMethod.journal.releaseCalls).toHaveLength(0);
+    expect(missingWorktreeMethod.workspace.removeCalls).toHaveLength(0);
+    expect(missingWorktreeMethod.workspace.deleteCalls).toHaveLength(0);
 
     const missingBranchMethod = makeFixture({ omitDeleteBranch: true });
     expectRefused(
       await missingBranchMethod.useCase.cancelFanOutCandidate(request()),
       'not-configured',
     );
+    expect(missingBranchMethod.stopAttempt.calls).toHaveLength(0);
+    expect(missingBranchMethod.cancelPreparedAttempt.calls).toHaveLength(0);
+    expect(missingBranchMethod.journal.releaseCalls).toHaveLength(0);
+    expect(missingBranchMethod.workspace.removeCalls).toHaveLength(0);
+    expect(missingBranchMethod.workspace.deleteCalls).toHaveLength(0);
 
     const unexpectedWorktree = makeFixture({
       removeResult: { outcome: 'unexpected' } as unknown as RemoveFanOutCandidateWorktreeResult,

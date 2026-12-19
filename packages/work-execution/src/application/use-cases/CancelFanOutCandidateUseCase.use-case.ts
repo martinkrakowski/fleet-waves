@@ -177,6 +177,18 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
       return { outcome: 'refused', reason: 'clone-not-found' };
     }
 
+    // Preflight the workspace cleanup methods before the first side effect so a
+    // missing method answers `not-configured` without having stopped or
+    // cancelled the attempt, released capacity, or left a worktree behind.
+    const removeWorktree = this.deps.workspace.removeFanOutCandidateWorktree;
+    if (typeof removeWorktree !== 'function') {
+      return { outcome: 'refused', reason: 'not-configured' };
+    }
+    const deleteBranch = this.deps.workspace.deleteSiblingBranch;
+    if (siblingBranch !== null && typeof deleteBranch !== 'function') {
+      return { outcome: 'refused', reason: 'not-configured' };
+    }
+
     if (attempt.state === 'intent-recorded') {
       const cancelResult = await this.deps.cancelPreparedAttempt.cancelPreparedAttempt({
         attemptId: decoded.attemptId,
@@ -266,10 +278,6 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
       };
     }
 
-    const removeWorktree = this.deps.workspace.removeFanOutCandidateWorktree;
-    if (typeof removeWorktree !== 'function') {
-      return { outcome: 'refused', reason: 'not-configured' };
-    }
     const worktreeResult = await removeWorktree.call(this.deps.workspace, {
       clonePath: clone.path,
       worktreeRoot: clone.worktreeRoot,
@@ -292,7 +300,8 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
     }
 
     if (siblingBranch !== null) {
-      const deleteBranch = this.deps.workspace.deleteSiblingBranch;
+      // Unreachable here (preflighted before any side effect) — kept to narrow
+      // the optional method reference for the type-checker.
       if (typeof deleteBranch !== 'function') {
         return { outcome: 'refused', reason: 'not-configured' };
       }
