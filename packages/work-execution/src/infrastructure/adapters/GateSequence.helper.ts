@@ -144,18 +144,21 @@ for d in $dirs; do [ -z "$git" ] && [ -x "$d/git" ] && git=$d/git; done
 [ -n "$tmo" ] && [ -n "$py3" ] && [ -n "$git" ] || { echo NOTOOLS; exit 0; }
 ps=0; if [ -r "$pfile" ]; then read ps < "$pfile"; fi
 case $ps in 1|2|3) ;; *) echo NOPTRACE; exit 0;; esac
-{ (umask 077; mkdir -p -- "$root") 2>/dev/null && [ -d "$root" ] && [ -w "$root" ]; } || { echo ROOT; exit 0; }
 ulimit -c 0
 i=0
 while [ "$i" -lt "$n" ]; do
-  read k || { echo KEYS; exit 0; }
+  IFS= read -r k || { echo KEYS; exit 0; }
   case $k in ''|*[!0-9a-f]*) echo KEYS; exit 0;; esac
   [ "$(printf %s "$k" | wc -c)" -eq 64 ] || { echo KEYS; exit 0; }
   eval "k$i=\$k"
   i=$((i + 1))
 done
 unset k
-[ "$("$tmo" 2 dd bs=1 count=1 2>/dev/null | wc -c)" -eq 0 ] || { echo KEYS; exit 0; }
+# Only a real end of input counts as complete: more data, or a stream still open after 2 s, refuses.
+tail=$("$tmo" 2 dd bs=1 count=1 2>/dev/null; echo "rc$?")
+[ "$tail" = rc0 ] || { echo KEYS; exit 0; }
+unset tail
+{ (umask 077; mkdir -p -- "$root") 2>/dev/null && [ -d "$root" ] && [ -w "$root" ]; } || { echo ROOT; exit 0; }
 walk() { _n=$1; shift; SUM=0; _i=0
   while [ "$_i" -lt "$_n" ]; do _s=$2; _c=$3; shift 3; SUM=$((SUM + _s)); while [ "$_c" -gt 0 ]; do shift; _c=$((_c - 1)); done; _i=$((_i + 1)); done
   WT=$1; }
