@@ -9,8 +9,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import type { CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { DetachedGateJobs, gateResultMacValid } from '../DetachedGateJobs.helper.js';
 import {
+  CLEANED_NAMES,
+  parseSequenceStartLine,
+  SEQUENCE_START_SCRIPT,
+  SEQUENCE_SUPERVISOR_SCRIPT,
+  SEQUENCE_WRAPPER_SCRIPT,
   sequenceStartArgs,
   sequenceSupervisorRef,
   type SequenceCommand,
@@ -171,6 +177,102 @@ describe('GateSequence start', () => {
     expect(existsSync(dirOf(1))).toBe(false);
   }, 20_000);
 
+  it('starts from a clean set of variables', async () => {
+    const names = [...CLEANED_NAMES, ...Array.from({ length: 21 }, (_, i) => `k${String(i)}`)];
+    const placeholder = 'PLACEHOLDER-' + hex();
+    const seen = join(base, 'env');
+    const commands = [command(0, `tr '\\000' '\\n' < /proc/$$/environ > "${seen}"`), command(1, 'true')];
+    // The start process itself runs with every one of these names exported.
+    const inherited: Record<string, string> = { PATH: process.env['PATH'] ?? '/usr/bin:/bin' };
+    for (const name of names) {
+      inherited[name] = placeholder;
+    }
+    const inner = new LocalExecutor();
+    const exporting = new DetachedGateJobs(
+      { run: (argv: readonly string[], options?: object) => inner.run(argv, { ...options, env: inherited }) } as unknown as CommandExecutorPort,
+      { root, ptraceScopeFile: ptrace },
+    );
+    await exporting.startSequence(request(commands));
+    expect(await waitEnded()).toMatch(/^done \d+ 2$/);
+    const text = readFileSync(seen, 'utf8');
+    expect(text.length).toBeGreaterThan(10);
+    expect(text.includes(placeholder)).toBe(false);
+    for (const name of names) {
+      expect(text.split('\n').some((line) => line.startsWith(`${name}=`)), name).toBe(false);
+    }
+    expect(text.includes(commands[0]?.key ?? 'x')).toBe(false);
+  }, 30_000);
+
+  it('lists every name the scripts assign', () => {
+    const assigned = new Set<string>();
+    for (const script of [SEQUENCE_WRAPPER_SCRIPT, SEQUENCE_SUPERVISOR_SCRIPT, SEQUENCE_START_SCRIPT]) {
+      for (const line of script.split('\n')) {
+        if (line.trimStart().startsWith('#')) {
+          continue;
+        }
+        for (const match of line.matchAll(/(?:^|[\s;&|({"])([A-Za-z_][A-Za-z0-9_]*)=(?!=)/g)) {
+          assigned.add(match[1] ?? '');
+        }
+        for (const match of line.matchAll(/\bread\s+(?:-r\s+)?([A-Za-z_]\w*)/g)) {
+          assigned.add(match[1] ?? '');
+        }
+        for (const match of line.matchAll(/\bfor\s+(\w+)\s+in\b/g)) {
+          assigned.add(match[1] ?? '');
+        }
+      }
+    }
+    // IFS is the one assigned name that is left out of the list.
+    assigned.delete('IFS');
+    const missing = [...assigned].filter((name) => !CLEANED_NAMES.includes(name)).sort();
+    expect(missing).toEqual([]);
+    for (const name of [SEQUENCE_WRAPPER_SCRIPT, SEQUENCE_SUPERVISOR_SCRIPT, SEQUENCE_START_SCRIPT]) {
+      expect(name.startsWith(`unset ${CLEANED_NAMES.join(' ')}\nset +a\n`)).toBe(true);
+    }
+  });
+
+  // Runs the command wrapper text on its own with the given shell and environment; returns the command's environment.
+  const runWrapper = (shell: string, env: Record<string, string>, key: string): string => {
+    const dir = join(base, 'wrapper-job');
+    mkdirSync(dir, { recursive: true });
+    const seen = join(base, 'wrapper-env');
+    execFileSync(
+      shell,
+      ['-c', SEQUENCE_WRAPPER_SCRIPT, 'fleet-gate-job', dir, '30', String(Math.floor(Date.now() / 1000) + 30), `${HASH}-c0`, ptrace, 'print(1)', '/usr/bin/python3', '/usr/bin/timeout', 'sh', '-c', `tr '\\000' '\\n' < /proc/$$/environ > "${seen}"`],
+      { env, input: `${key}\n`, timeout: 20_000 },
+    );
+    return readFileSync(seen, 'utf8');
+  };
+
+  it('starts the command wrapper from a clean set of variables', () => {
+    const key = hex();
+    const env: Record<string, string> = { PATH: process.env['PATH'] ?? '/usr/bin:/bin' };
+    for (const name of CLEANED_NAMES) {
+      env[name] = 'x';
+    }
+    const text = runWrapper('sh', env, key);
+    expect(text.length).toBeGreaterThan(10);
+    expect(text.includes(key)).toBe(false);
+    for (const name of CLEANED_NAMES) {
+      expect(text.split('\n').some((line) => line.startsWith(`${name}=`)), name).toBe(false);
+    }
+  });
+
+  it('switches the shell export-all option off in every script', () => {
+    const text = runWrapper('bash', { PATH: process.env['PATH'] ?? '/usr/bin:/bin', SHELLOPTS: 'allexport' }, hex());
+    expect(text.split('\n').some((line) => line.startsWith('key='))).toBe(false);
+    for (const script of [SEQUENCE_WRAPPER_SCRIPT, SEQUENCE_SUPERVISOR_SCRIPT, SEQUENCE_START_SCRIPT]) {
+      expect(script.startsWith(`unset ${CLEANED_NAMES.join(' ')}\nset +a\n`)).toBe(true);
+    }
+  });
+
+  it('refuses a start answer whose deadline is not after its start', () => {
+    expect(parseSequenceStartLine('RUNNING 100 160')).toMatchObject({ kind: 'RUNNING' });
+    expect(parseSequenceStartLine('ENDED 100 160')).toMatchObject({ kind: 'ENDED' });
+    for (const line of ['RUNNING 100 100', 'RUNNING 100 50', 'ENDED 100 100', 'ENDED 100 99']) {
+      expect(parseSequenceStartLine(line), line).toBeNull();
+    }
+  });
+
   it('keeps every key off argv, the environment, the files, the process listing and every descriptor a command can read', async () => {
     const seen = join(base, 'seen');
     // From inside a real command: read the command's own environment and the command lines of every process, list and
@@ -248,7 +350,7 @@ describe('GateSequence start', () => {
     expect(meta).toMatch(/^\d+ \d+ [0-9a-f]{64}$/);
     expect(meta.split(' ')[2]).toBe(RUN_ID);
     const plan = readFileSync(join(supervisorDir(), 'plan'), 'utf8').trim();
-    expect(plan).toBe('3 ' + worktree);
+    expect(plan).toBe(`3 ${head} ${RUN_ID} ${worktree}`);
     expect(worktree).toContain(' ');
     await waitEnded();
   }, 20_000);
@@ -442,6 +544,129 @@ describe('GateSequence start', () => {
     await jobs.startSequence(request([record(0, ['a']), record(1, ['b', 'c']), record(2, [])]));
     expect(await waitEnded()).toMatch(/^done \d+ 3$/);
     expect(readFileSync(out, 'utf8').trim().split('\n')).toEqual(['0:a  ', '1:b c ', '0:sh']);
+  }, 30_000);
+
+  it('answers not-running, never running, for a directory of this run with nothing alive behind it', async () => {
+    const commands = [command(0, 'true'), command(1, 'true')];
+    const dir = supervisorDir();
+    const old = Math.floor(Date.now() / 1000) - 60;
+    const goodPlan = `2 ${head} ${RUN_ID} ${worktree}\n`;
+    // Only a meta of this run.
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'meta'), `${String(old)} ${String(old + 600)} ${RUN_ID}\n`);
+    expect(await jobs.startSequence(request(commands))).toEqual({ ok: false, reason: 'sequence-exists-other-run' });
+    // A plan of this run and a dead supervisor.
+    writeFileSync(join(dir, 'plan'), goodPlan);
+    writeFileSync(join(dir, 'pid'), '999999\n');
+    expect(await jobs.startSequence(request(commands))).toEqual({ ok: false, reason: 'sequence-not-running' });
+    // A plan that differs in any field is not this start's plan, whatever else is there.
+    const otherHead = 'ab'.repeat(20);
+    const plans = [
+      `5 ${head} ${RUN_ID} ${worktree}\n`,
+      `2 ${head} ${RUN_ID} ${worktree}-other\n`,
+      `2 ${otherHead} ${RUN_ID} ${worktree}\n`,
+    ];
+    const fresh = Math.floor(Date.now() / 1000) - 1;
+    writeFileSync(join(dir, 'meta'), `${String(fresh)} ${String(fresh + 600)} ${RUN_ID}\n`);
+    rmSync(join(dir, 'pid'));
+    for (const plan of plans) {
+      writeFileSync(join(dir, 'plan'), plan);
+      expect(await jobs.startSequence(request(commands)), plan).toEqual({ ok: false, reason: 'sequence-not-running' });
+    }
+    // A plan that breaks the grammar or names another run id is bad, never a not-running answer.
+    for (const plan of [`2 ${head} ${'d4'.repeat(32)} ${worktree}\n`, `2 ${worktree}\n`]) {
+      writeFileSync(join(dir, 'plan'), plan);
+      expect(await jobs.startSequence(request(commands)), plan).toEqual({ ok: false, reason: 'sequence-exists-other-run' });
+    }
+    // Nothing was started beside the leftovers.
+    expect(existsSync(join(root, `${HASH}-c0`))).toBe(false);
+  }, 30_000);
+
+  it('answers running inside the grace of a fresh start, measured from the meta start time', async () => {
+    const commands = [command(0, 'true'), command(1, 'true')];
+    const dir = supervisorDir();
+    mkdirSync(dir, { recursive: true });
+    const fresh = Math.floor(Date.now() / 1000) - 2;
+    writeFileSync(join(dir, 'meta'), `${String(fresh)} ${String(fresh + 600)} ${RUN_ID}\n`);
+    writeFileSync(join(dir, 'plan'), `2 ${head} ${RUN_ID} ${worktree}\n`);
+    expect(await jobs.startSequence(request(commands))).toMatchObject({ ok: true });
+    // The same directory once the grace is over, with no pid, is not running.
+    const stale = Math.floor(Date.now() / 1000) - 30;
+    writeFileSync(join(dir, 'meta'), `${String(stale)} ${String(stale + 600)} ${RUN_ID}\n`);
+    expect(await jobs.startSequence(request(commands))).toEqual({ ok: false, reason: 'sequence-not-running' });
+  }, 30_000);
+
+  it('gives no grace to a start time in the future, and one second ahead is still inside the clock tolerance', async () => {
+    const commands = [command(0, 'true'), command(1, 'true')];
+    const dir = supervisorDir();
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'plan'), `2 ${head} ${RUN_ID} ${worktree}\n`);
+    const now = Math.floor(Date.now() / 1000);
+    writeFileSync(join(dir, 'meta'), `${String(now + 3600)} ${String(now + 4200)} ${RUN_ID}\n`);
+    expect(await jobs.startSequence(request(commands)), 'far ahead').toEqual({ ok: false, reason: 'sequence-not-running' });
+    writeFileSync(join(dir, 'meta'), `${String(now + 30)} ${String(now + 630)} ${RUN_ID}\n`);
+    expect(await jobs.startSequence(request(commands)), '30 s ahead').toEqual({ ok: false, reason: 'sequence-not-running' });
+    writeFileSync(join(dir, 'meta'), `${String(now + 1)} ${String(now + 601)} ${RUN_ID}\n`);
+    expect(await jobs.startSequence(request(commands)), '1 s ahead').toMatchObject({ ok: true });
+  }, 30_000);
+
+  it('reads a marker only as one line with one newline: extra newlines in the plan or the pid are not a match', async () => {
+    const commands = [command(0, 'true'), command(1, 'true')];
+    const dir = supervisorDir();
+    mkdirSync(dir, { recursive: true });
+    const fresh = Math.floor(Date.now() / 1000) - 2;
+    writeFileSync(join(dir, 'meta'), `${String(fresh)} ${String(fresh + 600)} ${RUN_ID}\n`);
+    writeFileSync(join(dir, 'plan'), `2 ${head} ${RUN_ID} ${worktree}\n`);
+    expect(await jobs.startSequence(request(commands))).toMatchObject({ ok: true });
+    writeFileSync(join(dir, 'meta'), `${String(fresh)} ${String(fresh + 600)} ${RUN_ID}\n\n`);
+    expect(await jobs.startSequence(request(commands)), 'meta').toEqual({ ok: false, reason: 'sequence-exists-other-run' });
+  }, 30_000);
+
+  it('does not answer running when the key stream is held open past the grace of a fresh directory', async () => {
+    const commands = [command(0, 'true'), command(1, 'true')];
+    const dir = supervisorDir();
+    mkdirSync(dir, { recursive: true });
+    const fresh = Math.floor(Date.now() / 1000);
+    writeFileSync(join(dir, 'meta'), `${String(fresh)} ${String(fresh + 600)} ${RUN_ID}\n`);
+    writeFileSync(join(dir, 'plan'), `2 ${head} ${RUN_ID} ${worktree}\n`);
+    const { argv } = sequenceStartArgs(request(commands), root, ptrace);
+    const child = spawn(argv[0] as string, argv.slice(1) as string[], { stdio: ['pipe', 'pipe', 'ignore'] });
+    let out = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      out += chunk.toString('utf8');
+    });
+    child.stdin.write(`${commands[0]?.key}\n${commands[1]?.key}\n`);
+    setTimeout(() => child.stdin.end(), 12_000);
+    await new Promise<void>((resolve) => child.on('close', () => resolve()));
+    expect(out.trim()).toMatch(/^NOTRUNNING \d+ \d+$/);
+  }, 40_000);
+
+  it('compares the plan before it answers ended, and compares it byte for byte', async () => {
+    const commands = [command(0, 'true'), command(1, 'true')];
+    const dir = supervisorDir();
+    mkdirSync(dir, { recursive: true });
+    const old = Math.floor(Date.now() / 1000) - 60;
+    writeFileSync(join(dir, 'meta'), `${String(old)} ${String(old + 600)} ${RUN_ID}\n`);
+    writeFileSync(join(dir, 'ended'), `done ${String(old + 30)} 2\n`);
+    const plan = `2 ${head} ${RUN_ID} ${worktree}`;
+    // An ended marker beside a missing plan, a different plan, or a plan that differs by a newline is not this
+    // request's ended sequence.
+    expect(await jobs.startSequence(request(commands)), 'missing plan').toEqual({ ok: false, reason: 'sequence-exists-other-run' });
+    for (const [label, content, reason] of [
+      ['another head', `2 ${'ab'.repeat(20)} ${RUN_ID} ${worktree}\n`, 'sequence-not-running'],
+      ['trailing space', `${plan} \n`, 'sequence-not-running'],
+      ['extra newline', `${plan}\n\n`, 'sequence-exists-other-run'],
+      ['no newline', plan, 'sequence-exists-other-run'],
+    ] as const) {
+      writeFileSync(join(dir, 'plan'), content);
+      expect(await jobs.startSequence(request(commands)), label).toEqual({ ok: false, reason });
+    }
+    // The exact plan gives the ended answer.
+    writeFileSync(join(dir, 'plan'), `${plan}\n`);
+    expect(await jobs.startSequence(request(commands))).toEqual({ ok: false, reason: 'sequence-ended' });
+    // A meta with a fourth field is not this run's meta.
+    writeFileSync(join(dir, 'meta'), `${String(old)} ${String(old + 600)} ${RUN_ID} extra\n`);
+    expect(await jobs.startSequence(request(commands))).toEqual({ ok: false, reason: 'sequence-exists-other-run' });
   }, 30_000);
 
   it('answers ended on a repeated start of a sequence that already ended', async () => {

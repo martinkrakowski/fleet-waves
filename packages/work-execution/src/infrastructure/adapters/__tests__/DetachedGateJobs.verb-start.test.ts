@@ -70,7 +70,7 @@ function setup(
   return { jobs, verb, ssh, key, request, fence };
 }
 
-const errorOf = (r: DetachedPollResult): string => (r.state === 'running' ? '' : (r.run.error ?? ''));
+const errorOf = (r: DetachedPollResult): string => (r.state === 'done' || r.state === 'unreachable' ? (r.run.error ?? '') : '');
 
 describe('gate.start over the verb', () => {
   it('in mode on, a start is one verb call carrying the driver fence as the epoch', async () => {
