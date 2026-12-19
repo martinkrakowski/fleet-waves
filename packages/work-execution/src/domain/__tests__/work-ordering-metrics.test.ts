@@ -725,4 +725,102 @@ describe('deriveWorkOrderingMetricsReport', () => {
       },
     });
   });
+  describe('unknown parts never count as fulfilled', () => {
+    const goodRuns = (): Record<string, unknown>[] => [
+      metricRun({ runId: 'run-1', workOrderId: 'wo-a' }),
+      metricRun({
+        runId: 'run-2',
+        workOrderId: 'wo-b',
+        createdAtIso: '2026-11-25T00:00:00.000Z',
+        endedAtIso: '2026-11-25T06:00:00.000Z',
+      }),
+    ];
+    const goodInput = (overrides: Record<string, unknown> = {}): Record<string, unknown> =>
+      metricsInput({
+        journalEntries: [comparisonEntry({ idleSlotMinutes: 60 })],
+        runs: goodRuns(),
+        replayedIdleEstimates: [{ comparisonId: 'cmp-1', replayedIdleSlotMinutes: 30 }],
+        ...overrides,
+      });
+
+    it('the control input is eligible, so the unknown cases below prove a refusal', () => {
+      expect(deriveWorkOrderingMetricsReport(goodInput(), isProxy)).toMatchObject({
+        ok: true,
+        report: { phase3Gate: { eligible: true } },
+      });
+    });
+
+    it('keeps phase3Gate eligible null when one comparison has an unknown idle total', () => {
+      const result = deriveWorkOrderingMetricsReport(
+        goodInput({
+          journalEntries: [
+            comparisonEntry({ idleSlotMinutes: 60 }),
+            comparisonEntry({ recordId: 'cmp-2', idleSlotMinutes: null }),
+          ],
+        }),
+        isProxy,
+      );
+      expect(result).toMatchObject({
+        ok: true,
+        report: { idleSlots: { measuredIdleCount: 1, unknownIdleCount: 1 }, phase3Gate: { eligible: null } },
+      });
+    });
+
+    it('keeps the replayed total null when a measured comparison has no replay estimate', () => {
+      const result = deriveWorkOrderingMetricsReport(
+        goodInput({
+          journalEntries: [comparisonEntry(), comparisonEntry({ recordId: 'cmp-2' })],
+        }),
+        isProxy,
+      );
+      expect(result).toMatchObject({
+        ok: true,
+        report: { idleSlots: { replayedIdleSlotMinutes: null }, phase3Gate: { eligible: null } },
+      });
+    });
+
+    it('refuses a comparison entry with more wave-1 starts than total starts', () => {
+      expect(
+        deriveWorkOrderingMetricsReport(
+          goodInput({ journalEntries: [comparisonEntry({ inWave1Count: 2, totalStartedCount: 1 })] }),
+          isProxy,
+        ),
+      ).toMatchObject({ ok: false, reason: 'invalid-input', path: 'journalEntries[0].inWave1Count' });
+    });
+
+    it('refuses finite inputs beyond the bound and never lets a derived overflow pass the gate', () => {
+      expect(
+        deriveWorkOrderingComparison(
+          comparisonInput({
+            idleObservations: [{ durationMinutes: 1e300, freeSlots: 5, readyAdmissibleCount: 1 }],
+          }),
+          isProxy,
+        ),
+      ).toMatchObject({ ok: false, reason: 'invalid-input' });
+      expect(
+        deriveWorkOrderingMetricsReport(
+          goodInput({ journalEntries: [comparisonEntry({ idleSlotMinutes: 1e300 })] }),
+          isProxy,
+        ),
+      ).toMatchObject({ ok: false, reason: 'invalid-input' });
+    });
+
+    it('counts duplicate wave-1 work order ids once', () => {
+      const result = deriveWorkOrderingComparison(
+        comparisonInput({
+          suggestion: {
+            ...suggestion(),
+            waves: [
+              { workOrderId: 'wo-a', wave: 1, position: 1 },
+              { workOrderId: 'wo-a', wave: 1, position: 2 },
+            ],
+          },
+          idleObservations: [{ durationMinutes: 10, freeSlots: 2, readyAdmissibleCount: 1 }],
+        }),
+        isProxy,
+      );
+      // One unique wave-1 unit takes one of the two free slots: 1 * 10 minutes remain.
+      expect(result).toMatchObject({ ok: true, replayedIdleSlotMinutes: 10 });
+    });
+  });
 });

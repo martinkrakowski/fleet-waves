@@ -285,6 +285,18 @@ const METRICS_ENTRY_KEYS: Record<string, readonly string[]> = {
 
 const MILLISECONDS_PER_DAY = 86_400_000;
 
+/**
+ * Bounds for every number read from the input. With at most 5,000 entries and
+ * 2,000 observations, no sum or product of bounded values can leave the finite
+ * range; a derived value that still is not finite is treated as unknown.
+ */
+const MAX_METRICS_COUNT = 1_000_000;
+const MAX_METRICS_MINUTES = 10_000_000;
+
+function finiteOrNull(value: number | null): number | null {
+  return value !== null && Number.isFinite(value) ? value : null;
+}
+
 function invalid(path: string | null): WorkOrderingMetricsRefusal {
   return { ok: false, reason: 'invalid-input', path };
 }
@@ -390,7 +402,7 @@ function readCount(
   path: string,
 ): { readonly ok: true; readonly value: number } | WorkOrderingMetricsRefusal {
   const value = record[key];
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > MAX_METRICS_COUNT) {
     return invalid(`${path}.${key}`);
   }
   return { ok: true, value };
@@ -402,7 +414,7 @@ function readNonNegativeNumber(
   path: string,
 ): { readonly ok: true; readonly value: number } | WorkOrderingMetricsRefusal {
   const value = record[key];
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > MAX_METRICS_MINUTES) {
     return invalid(`${path}.${key}`);
   }
   return { ok: true, value };
@@ -549,10 +561,11 @@ export function deriveWorkOrderingComparison(input: unknown, isProxy: IsProxy): 
         return invalid(`${path}.position`);
       }
       if (waveNumber.value === 1) {
-        wave1Count += 1;
         wave1WorkOrderIds.add(workOrderId.value);
       }
     }
+    // Unique ids: a work order listed twice in wave 1 is one unit.
+    wave1Count = wave1WorkOrderIds.size;
 
     const startsValue = root['starts'];
     if (!Array.isArray(startsValue)) {
@@ -871,6 +884,9 @@ export function deriveWorkOrderingMetricsReport(input: unknown, isProxy: IsProxy
           return started;
         }
         totalStartedCount = started.value;
+        if (inWave1Count > totalStartedCount) {
+          return invalid(`${path}.inWave1Count`);
+        }
         const idleValue = entry['idleSlotMinutes'];
         if (idleValue !== null) {
           const idle = readNonNegativeNumber(entry, 'idleSlotMinutes', path);
@@ -995,6 +1011,9 @@ export function deriveWorkOrderingMetricsReport(input: unknown, isProxy: IsProxy
         if (!minutes.ok) {
           return minutes;
         }
+        if (replayedEstimates.some((known) => known.comparisonId === comparisonId.value)) {
+          return invalid(`${path}.comparisonId`);
+        }
         replayedEstimates.push({
           comparisonId: comparisonId.value,
           replayedIdleSlotMinutes: minutes.value,
@@ -1100,7 +1119,6 @@ export function deriveWorkOrderingMetricsReport(input: unknown, isProxy: IsProxy
     const windowComparisons = windowEntries.filter((entry) => entry.kind === 'comparison');
     const measuredEntries = windowComparisons.filter((entry) => entry.idleSlotMinutes !== null);
     const unknownIdleEntries = windowComparisons.filter((entry) => entry.idleSlotMinutes === null);
-    const comparisonIds = new Set(windowComparisons.map((entry) => entry.recordId));
 
     let actualIdleSlotMinutes: number | null = null;
     let replayedIdleSlotMinutes: number | null = null;
@@ -1124,18 +1142,22 @@ export function deriveWorkOrderingMetricsReport(input: unknown, isProxy: IsProxy
         for (const entry of measuredEntries) {
           measured += entry.idleSlotMinutes ?? 0;
         }
-        actualIdleSlotMinutes = measured;
-        let replayed = 0;
-        let replayedKnown = false;
-        for (const estimate of replayedEstimates) {
-          if (comparisonIds.has(estimate.comparisonId)) {
-            replayed += estimate.replayedIdleSlotMinutes;
-            replayedKnown = true;
-          }
-        }
+        actualIdleSlotMinutes = finiteOrNull(measured);
         // The replay is an estimate, and an estimate nobody made is unknown:
-        // without one the total stays null, never zero.
-        replayedIdleSlotMinutes = replayedKnown ? replayed : null;
+        // the total is known only when every measured comparison has one, and
+        // otherwise stays null, never a partial sum and never zero.
+        const estimateById = new Map(replayedEstimates.map((e) => [e.comparisonId, e.replayedIdleSlotMinutes]));
+        let replayed = 0;
+        let allKnown = true;
+        for (const entry of measuredEntries) {
+          const estimate = estimateById.get(entry.recordId);
+          if (estimate === undefined) {
+            allKnown = false;
+            break;
+          }
+          replayed += estimate;
+        }
+        replayedIdleSlotMinutes = allKnown ? finiteOrNull(replayed) : null;
       }
       agreementComparisonCount = windowComparisons.length;
       let wave1 = 0;
@@ -1203,8 +1225,12 @@ export function deriveWorkOrderingMetricsReport(input: unknown, isProxy: IsProxy
 
     const reasons: string[] = [];
     let eligible: boolean | null = null;
+    // Unknown never counts as fulfilled: a comparison with an unknown idle
+    // total, or any non-finite derived value, leaves the gate undecided.
     if (!incomplete
+      && unknownIdleCount === 0
       && agreementRate !== null
+      && Number.isFinite(agreementRate)
       && actualIdleSlotMinutes !== null
       && replayedIdleSlotMinutes !== null
       && anyWorse !== null) {
