@@ -66,6 +66,32 @@ export interface RegisterWorkOrderRequest {
 }
 
 /**
+ * The request field that first made a registration invalid. The closed set
+ * contains only request-owned names; `request` covers a non-record request or
+ * an unknown key without echoing the caller's key.
+ */
+export type RegisterWorkOrderInvalidField =
+  | 'request'
+  | 'workOrderId'
+  | 'projectId'
+  | 'taskId'
+  | 'laneId'
+  | 'repository'
+  | 'baseCommit'
+  | 'policyRevision'
+  | 'ownedPaths'
+  | 'prerequisiteWorkOrderIds'
+  | 'depends'
+  | 'risk'
+  | 'nowIso'
+  | 'supersedesWorkOrderId'
+  | 'planId'
+  | 'planLaneId'
+  | 'planProjectId'
+  | 'briefRequestRef'
+  | 'intentId';
+
+/**
  * A registration that overlaps an active work order or an open pull request is
  * refused with the blocker's id (a work order id or a pull request number) and
  * the code of the first overlapping owned path (`path-<12 hex>`), never a path.
@@ -114,6 +140,8 @@ export type RegisterWorkOrderResult =
         | 'store-unavailable'
         | 'malformed-profile'
         | 'unsupported-profile-base';
+      /** Present for an invalid request: the first request field that failed. */
+      readonly field?: RegisterWorkOrderInvalidField;
     }
   | {
       /**
