@@ -290,6 +290,25 @@ describe("parseRepositoryExceptions", () => {
     });
   });
 
+  it("parser accepts only an escaped dot after a backslash and exactly the row shape !pattern TAB 0 TAB 1", () => {
+    const malformed = { ok: false, reason: "rule-file-malformed" } as const;
+    // A backslash followed by any character other than a dot.
+    expect(parseRepositoryExceptions("!foo\\x\t0\t1\n")).toEqual(malformed);
+    expect(parseRepositoryExceptions("!foo\\\\\t0\t1\n")).toEqual(malformed);
+    expect(parseRepositoryExceptions("!foo\\\t0\t1\n")).toEqual(malformed);
+    // The second field is not exactly 0, and the third is not exactly 1.
+    expect(parseRepositoryExceptions("!foo\\.mjs\t1\t1\n")).toEqual(malformed);
+    expect(parseRepositoryExceptions("!foo\\.mjs\t0\t0\n")).toEqual(malformed);
+    expect(parseRepositoryExceptions("!foo\\.mjs\t00\t1\n")).toEqual(malformed);
+    expect(parseRepositoryExceptions("!foo\\.mjs\t0\t01\n")).toEqual(malformed);
+    expect(parseRepositoryExceptions("!foo\\.mjs\t\t1\n")).toEqual(malformed);
+    // The exact shape is accepted, with the escaped dot turned back into a dot.
+    expect(parseRepositoryExceptions("!foo\\.mjs\t0\t1\n")).toEqual({
+      ok: true,
+      exceptions: [{ path: "foo.mjs", rowIndex: 0, label: "exception:foo.mjs" }],
+    });
+  });
+
   it("parser refuses a NUL-bearing, malformed or oversized rule file", () => {
     const malformed = {
       ok: false,

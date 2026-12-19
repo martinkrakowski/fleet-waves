@@ -214,7 +214,7 @@ const RULE_FILE_MAX_BYTES = 262_144;
 const RULE_FILE_MAX_ROWS = 4096;
 
 /** The allow-row alphabet of #2157: letters, digits, `_`, `-`, `/`, and an escaped dot. */
-const EXCEPTION_BODY_ALPHABET = /^(?:[A-Za-z0-9_/-]|\\.)+$/;
+const EXCEPTION_BODY_ALPHABET = /^(?:[A-Za-z0-9_/-]|\\\.)+$/;
 
 const RULE_FILE_MALFORMED: RepositoryExceptions = {
   ok: false,
@@ -235,8 +235,9 @@ function utf8ByteLength(text: string): number {
  *
  * Malformed is: not text, a NUL byte, over 262_144 bytes, over 4096 rows, a
  * row that is not the `pattern<TAB>anyDepth<TAB>caseInsensitive` shape, or an
- * allow row with any-depth 1, a character outside the allow-row alphabet, or a
- * trailing `/`. A file with no exception rows is `{ ok: true, exceptions: [] }`.
+ * allow row whose second field is not exactly `0` or whose third field is not
+ * exactly `1`, a character outside the allow-row alphabet (a backslash only as
+ * an escaped dot), or a trailing `/`. A file with no exception rows is `{ ok: true, exceptions: [] }`.
  * An exception row that names a floor path is still listed, with
  * `floorViolation: true`, and is never an allowed exception. Cost is one pass,
  * O(rows), capped at 4096 rows.
@@ -269,7 +270,8 @@ export function parseRepositoryExceptions(ruleFileText: unknown): RepositoryExce
     if (!pattern.startsWith("!")) continue;
 
     const body = pattern.slice(1);
-    if (anyDepth !== "0") return RULE_FILE_MALFORMED;
+    // The exception syntax is exactly `!<pattern><TAB>0<TAB>1`: not any-depth, case-insensitive.
+    if (anyDepth !== "0" || caseInsensitive !== "1") return RULE_FILE_MALFORMED;
     if (!EXCEPTION_BODY_ALPHABET.test(body)) return RULE_FILE_MALFORMED;
     if (body.endsWith("/")) return RULE_FILE_MALFORMED;
 
