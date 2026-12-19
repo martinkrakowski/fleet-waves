@@ -18,7 +18,11 @@ import type {
   OwnerQuestionRecommendationRecord,
 } from '@fleet/operator-coordination';
 
+import { types } from 'node:util';
+
 import { LANE_RUN_PARK_REASONS } from '../../domain/lane-run-records.js';
+import { boundedParkCauses, PARK_CAUSE_ESCALATION_TOKENS, PARK_CAUSES_STATES, parkCauseLine, parkCausesStateText, parkCauseText, parkReasonHasCauses } from '../../domain/park-causes.js';
+import type { ParkCause, ParkCausesState } from '../../domain/park-causes.js';
 import { boundedFindingsView, PARK_FINDINGS_MAX_COUNT } from '../../domain/park-findings-view.js';
 import type { LaneRunParkFindingView } from '../../domain/park-findings-view.js';
 
@@ -304,6 +308,76 @@ function findingsBodyBlock(findings: readonly LaneRunParkFindingView[] | undefin
   return '\n' + lines.join('\n');
 }
 
+/** The re-checked causes of a request for a covered reason: a state, its causes and an allow-listed escalation code. */
+function causesOfRequest(request: LaneRunParkRequest): {
+  readonly state: ParkCausesState;
+  readonly causes: readonly ParkCause[];
+  readonly escalation: string | null;
+} | null {
+  if (!parkReasonHasCauses(request.reason)) {
+    return null;
+  }
+  // A request that carries neither a state nor causes predates this field and keeps today's text byte for byte;
+  // the conductor's own notice always states one, and a stated value outside the closed set reads unreadable.
+  if (request.causesState === undefined && request.causes === undefined) {
+    return null;
+  }
+  // Only an absent value (undefined) takes the default; an explicit null or any other value is stated and checked.
+  const stated: unknown = request.causesState === undefined ? 'listed' : request.causesState;
+  const state: ParkCausesState = typeof stated === 'string' && (PARK_CAUSES_STATES as readonly string[]).includes(stated)
+    ? (stated as ParkCausesState)
+    : 'unreadable';
+  if (state !== 'listed') {
+    return { state, causes: [], escalation: null };
+  }
+  const causes = boundedParkCauses(request.causes, types.isProxy);
+  const escalation = typeof request.escalation === 'string' && PARK_CAUSE_ESCALATION_TOKENS.includes(request.escalation)
+    ? request.escalation
+    : null;
+  // A listed state with nothing that survives the re-check is never shown as none.
+  return causes.length === 0 && escalation === null
+    ? { state: 'unreadable', causes, escalation }
+    : { state, causes, escalation };
+}
+
+/**
+ * The causes block appended to a park's owner question body: one fixed line per re-bounded cause
+ * (`- cause: <text>`) and one for a refused escalation, or one fixed line naming why there is none (none
+ * recorded, could not be read, not available). A blocker park with no findings says so first. Empty for a
+ * reason that carries no causes.
+ */
+function causesBodyBlock(request: LaneRunParkRequest, hasFindings: boolean): string {
+  const read = causesOfRequest(request);
+  if (read === null) {
+    return '';
+  }
+  const lead = request.reason === 'blocker-after-round-2' && !hasFindings ? 'no review findings; ' : '';
+  if (read.state !== 'listed') {
+    return `\n${lead}${parkCausesStateText(read.state)}`;
+  }
+  const lines = read.causes.map(parkCauseLine);
+  if (read.escalation !== null) {
+    lines.push(`- escalation refused: ${read.escalation}`);
+  }
+  return `\n${lead}last refusals:\n` + lines.join('\n');
+}
+
+/** The attention summary's causes part, placed before the occurrence suffix. */
+function causesSummaryPart(request: LaneRunParkRequest): string {
+  const read = causesOfRequest(request);
+  if (read === null) {
+    return '';
+  }
+  if (read.state !== 'listed') {
+    return '; ' + parkCausesStateText(read.state);
+  }
+  const parts = read.causes.map(parkCauseText);
+  if (read.escalation !== null) {
+    parts.push(`escalation refused: ${read.escalation}`);
+  }
+  return '; causes: ' + parts.join('; ');
+}
+
 /** The wait ordinals this instance assigned to one run, per full head sha in first-seen order. */
 interface RunWaitOrdinals {
   highest: number;
@@ -482,7 +556,7 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
       kind: PARK_ATTENTION_KIND,
       subject: { kind: 'run', ref: request.runId },
       workOrderId: request.workOrderId,
-      summary: `The conductor parked ${request.runId} with reason ${request.reason}${qualifier}${occurrence}.`,
+      summary: `The conductor parked ${request.runId} with reason ${request.reason}${qualifier}${causesSummaryPart(request)}${occurrence}.`,
     };
     try {
       const answer = await recordAttentionItem(body, PARK_ACTOR);
@@ -510,6 +584,7 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
       return { outcome: 'refused', reason: 'unknown-reason' };
     }
     const findingsBlock = request.reason === 'blocker-after-round-2' ? findingsBodyBlock(request.findings) : '';
+    const causesBlock = causesBodyBlock(request, findingsBlock !== '');
     const blocks: readonly OwnerQuestionBlockRecord[] = [
       { kind: 'lane', ref: request.runId },
     ];
@@ -517,7 +592,7 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
       questionId: `park-question:${request.key}`,
       askedBy: PARK_ACTOR,
       title: texts.title,
-      body: texts.body + findingsBlock,
+      body: texts.body + findingsBlock + causesBlock,
       options: request.reason === 'fix-no-progress' || request.reason === 'fix-seats-exhausted' ? STOP_ONLY_OPTIONS : PARK_OPTIONS,
       recommendation: request.reason === 'fix-no-progress' || request.reason === 'fix-seats-exhausted' ? STOP_RECOMMENDATION : PARK_RECOMMENDATION,
       doorKind: doorKindFor(request.reason),
