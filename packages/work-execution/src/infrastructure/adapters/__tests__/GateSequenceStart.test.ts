@@ -309,19 +309,32 @@ describe('GateSequence start', () => {
       expect(answer.stdout.trim(), JSON.stringify(input)).toBe('KEYS');
       expect(existsSync(root)).toBe(false);
     }
+    // A NUL byte after the keys is more data, not nothing.
+    const { argv: nulArgv } = sequenceStartArgs(request(commands), root, ptrace);
+    const nul = await executor.run(nulArgv, { timeoutMs: 30_000, maxBufferBytes: 4096, input: `${k0}\n${k1}\n\0` });
+    expect(nul.stdout.trim()).toBe('KEYS');
+    expect(existsSync(root)).toBe(false);
     // The right keys, but the stream is held open past the limit: refused, nothing created.
-    const { argv } = sequenceStartArgs(request(commands), root, ptrace);
-    const child = spawn(argv[0] as string, argv.slice(1) as string[], { stdio: ['pipe', 'pipe', 'ignore'] });
-    let out = '';
-    child.stdout.on('data', (chunk: Buffer) => {
-      out += chunk.toString('utf8');
-    });
-    child.stdin.write(`${k0}\n${k1}\n`);
-    await new Promise<void>((resolve) => child.on('close', () => resolve()));
-    expect(out.trim()).toBe('KEYS');
+    const startOver = (closeAfterMs: number | null): Promise<string> => {
+      const { argv } = sequenceStartArgs(request(commands), root, ptrace);
+      const child = spawn(argv[0] as string, argv.slice(1) as string[], { stdio: ['pipe', 'pipe', 'ignore'] });
+      let out = '';
+      child.stdout.on('data', (chunk: Buffer) => {
+        out += chunk.toString('utf8');
+      });
+      child.stdin.write(`${k0}\n${k1}\n`);
+      if (closeAfterMs !== null) {
+        setTimeout(() => child.stdin.end(), closeAfterMs);
+      }
+      return new Promise<string>((resolve) => child.on('close', () => resolve(out.trim())));
+    };
+    expect(await startOver(null)).toBe('KEYS');
     expect(existsSync(root)).toBe(false);
     expect(existsSync(supervisorDir())).toBe(false);
-  }, 60_000);
+    // A caller that closes its end of the stream after 3 s (a loaded host) is still accepted.
+    expect(await startOver(3000)).toMatch(/^RUNNING \d+ \d+$/);
+    expect(await waitEnded()).toMatch(/^done \d+ 2$/);
+  }, 90_000);
 
   it('answers ended on a repeated start of a sequence that already ended', async () => {
     const commands = [command(0, 'exit 3'), command(1, 'true')];

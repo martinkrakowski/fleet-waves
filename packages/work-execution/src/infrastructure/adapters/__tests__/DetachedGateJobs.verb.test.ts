@@ -293,9 +293,11 @@ describe('poll over the verb', () => {
   it('in mode on, DIED, LOST, ERROR, EXISTS, NOTOOLS and missing timestamps map to typed results', async () => {
     const died = setup('on', poll({ state: 'DIED' }));
     expect(await died.jobs.poll(request())).toMatchObject({ state: 'done', run: { errorCode: 'spawn-error', error: 'gate job ended without an exit code' } });
-    const lost = setup('on', poll({ state: 'LOST', start: null, deadline: null }));
+    // A lost verb answer is confirmed over the script path before it is believed (a sequence command that has no
+    // directory yet is unknown to the agent); the script says lost too, so the result is the same.
+    const lost = setup('on', poll({ state: 'LOST', start: null, deadline: null }), 'LOST');
     expect(await lost.jobs.poll(request())).toMatchObject({ state: 'done', run: { error: 'gate job record is gone from the host' } });
-    expect(lost.ssh).not.toHaveBeenCalled();
+    expect(lost.ssh).toHaveBeenCalledTimes(1);
     for (const over of [{ state: 'ERROR' }, { state: 'EXISTS' }, { state: 'NOTOOLS' }, { start: null }, { deadline: null }]) {
       const s = setup('on', poll(over));
       expect(await s.jobs.poll(request())).toMatchObject({ state: 'unreachable' });

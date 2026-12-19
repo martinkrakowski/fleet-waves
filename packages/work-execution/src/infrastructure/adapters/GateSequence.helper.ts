@@ -195,10 +195,12 @@ while [ "$i" -lt "$n" ]; do
   i=$((i + 1))
 done
 unset k
-# Only a real end of input counts as complete: more data, or a stream still open after 2 s, refuses.
-tail=$("$tmo" 2 dd bs=1 count=1 2>/dev/null; echo "rc$?")
-[ "$tail" = rc0 ] || { echo KEYS; exit 0; }
-unset tail
+# Only a real end of input counts as complete: more data (counted in bytes, so a NUL byte counts), or a stream still
+# open after 15 s, refuses. A normal start ends at the real end of input and waits for nothing.
+tail=$("$tmo" 15 sh -c 'dd bs=1 count=1 2>/dev/null | wc -c'; echo "rc$?")
+want=$(printf '0\nrc0')
+[ "$tail" = "$want" ] || { echo KEYS; exit 0; }
+unset tail want
 { (umask 077; mkdir -p -- "$root") 2>/dev/null && [ -d "$root" ] && [ -w "$root" ]; } || { echo ROOT; exit 0; }
 walk() { _n=$1; shift; SUM=0; _i=0
   while [ "$_i" -lt "$_n" ]; do _s=$2; _c=$3; shift 3; SUM=$((SUM + _s)); while [ "$_c" -gt 0 ]; do shift; _c=$((_c - 1)); done; _i=$((_i + 1)); done
@@ -233,8 +235,9 @@ fi
 i=0; while [ "$i" -lt "$n" ]; do eval "unset k$i"; i=$((i + 1)); done
 mrun=
 j=0; while [ ! -f "$sdir/meta" ] && [ "$j" -lt 10 ]; do sleep 0.2; j=$((j + 1)); done
-if [ -f "$sdir/meta" ]; then read mstart mdead mrun _rest < "$sdir/meta"; fi
+if [ -f "$sdir/meta" ] && [ ! -L "$sdir/meta" ]; then read mstart mdead mrun _rest < "$sdir/meta"; fi
 if [ -n "$mrun" ] && [ "$mrun" = "$runid" ]; then
+  if [ -L "$sdir/ended" ] || { [ -e "$sdir/ended" ] && [ ! -f "$sdir/ended" ]; }; then echo ERROR; exit 0; fi
   if [ -f "$sdir/ended" ]; then echo "ENDED $mstart $mdead"; else echo "RUNNING $mstart $mdead"; fi
   exit 0
 fi
