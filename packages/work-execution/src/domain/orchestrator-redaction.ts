@@ -529,6 +529,20 @@ function userInfoColonAt(text: string, start: number, end: number): number {
   return -1;
 }
 
+/** Whether an authority delimiter (`/`, `?`, `#`) occurs before any user-info colon inside the given span. */
+function hasAuthorityDelimiterBeforeColon(text: string, start: number, end: number): boolean {
+  for (let index = start; index < end; index += 1) {
+    const character = text.charAt(index);
+    if (character === ':') {
+      return false;
+    }
+    if (isAuthorityDelimiter(character)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Consumes a URL userinfo section and its remainder. A URL without an at sign
  * is not a match, so a long credential-free URL remains ordinary text. A path,
@@ -539,9 +553,14 @@ function consumeCredentialUrl(text: string, start: number, state: UrlScanState):
   const segment = authoritySegmentAt(text, start, state);
   // The LAST at sign before the end of the URL ends the user part, so `user@mail.test:secret@host` is read whole.
   // No at sign in front of the end proves nothing when the scan stopped at its LIMIT (a longer user part, or a long
-  // path, without any delimiter): fail closed on the run up to the next whitespace, and say so.
+  // path, without any delimiter): fail closed on the run up to the next whitespace, and say so. But an authority
+  // delimiter before any user-info colon means the URL already reached its path, query or fragment and is
+  // credential-free; a long one stays unchanged.
   if (segment.lastAt < start) {
     if (!segment.limited) {
+      return { end: start, matched: false, overlong: false };
+    }
+    if (hasAuthorityDelimiterBeforeColon(text, start, segment.end)) {
       return { end: start, matched: false, overlong: false };
     }
     return { end: segment.end, matched: true, overlong: false, limited: true };
@@ -1065,8 +1084,24 @@ function isInsideUrl(text: string, index: number): boolean {
 }
 
 /**
+ * Whether every character in `segment` belongs to the blob character class (`[A-Za-z0-9+/_-]`). A segment that
+ * matches is part of the opaque blob value the caller already accepted; plain path words like `docs` or `guide`
+ * (all lower case, possibly with hyphens) also match, but they are excluded by the combined-length threshold
+ * below so a single short word is never redacted on its own.
+ */
+function isBlobSegment(segment: string): boolean {
+  if (segment.length === 0) {
+    return false;
+  }
+  return /^[A-Za-z0-9+/_-]+$/.test(segment);
+}
+
+/**
  * Redacts the path or query segments of one URL that are opaque by themselves; the host and plain path words stay
- * readable. Appends the rewritten parts to `parts` and returns the new cursor and the number of segments redacted.
+ * readable. Consecutive segments made of blob characters whose combined length reaches the blob threshold are
+ * redacted as one run so an opaque secret split across short `/`-separated segments is never left visible. Appends
+ * the rewritten parts to `parts` and returns the new cursor and the number of runs redacted (one per redacted run,
+ * not per segment).
  */
 function redactOpaqueUrlSegments(
   text: string,
@@ -1077,17 +1112,73 @@ function redactOpaqueUrlSegments(
 ): { readonly cursor: number; readonly count: number } {
   let cursor = cursorIn;
   let count = 0;
+  const segments = value.split('/');
   let offset = 0;
-  for (const segment of value.split('/')) {
+  let runStart = -1;
+  let runLength = 0;
+
+  for (let index = 0; index < segments.length; index += 1) {
+    const segment = segments[index];
     if (segment.length >= MIN_URL_SEGMENT_LENGTH && isOpaqueRun(segment)) {
+      // Flush any pending short-segment run first.
+      if (runStart >= 0 && runLength >= MIN_URL_SEGMENT_LENGTH) {
+        const runOffset = offsetOf(segments, runStart);
+        const runEnd = offsetOf(segments, index) - 1;
+        parts.push(text.slice(cursor, blobStart + runOffset));
+        parts.push('[redacted:long-opaque-blob]');
+        cursor = blobStart + runEnd;
+        count += 1;
+      }
+      runStart = -1;
+      runLength = 0;
+      // Single long opaque segment.
       parts.push(text.slice(cursor, blobStart + offset));
       parts.push('[redacted:long-opaque-blob]');
       cursor = blobStart + offset + segment.length;
       count += 1;
+    } else if (isBlobSegment(segment)) {
+      // Blob-character segment (may be pure hex or otherwise individually non-opaque).  Accumulate.
+      if (runStart < 0) {
+        runStart = index;
+      }
+      runLength += segment.length;
+    } else {
+      // Plain word or host segment: flush any accumulated run.
+      if (runStart >= 0 && runLength >= MIN_URL_SEGMENT_LENGTH) {
+        const runOffset = offsetOf(segments, runStart);
+        const runEnd = offsetOf(segments, index) - 1;
+        parts.push(text.slice(cursor, blobStart + runOffset));
+        parts.push('[redacted:long-opaque-blob]');
+        cursor = blobStart + runEnd;
+        count += 1;
+      }
+      runStart = -1;
+      runLength = 0;
     }
     offset += segment.length + 1;
   }
+
+  // Flush a run that reaches the end of the value.
+  if (runStart >= 0 && runLength >= MIN_URL_SEGMENT_LENGTH) {
+    const runOffset = offsetOf(segments, runStart);
+    const runEnd = offsetOf(segments, segments.length) - 1;
+    parts.push(text.slice(cursor, blobStart + runOffset));
+    parts.push('[redacted:long-opaque-blob]');
+    cursor = blobStart + runEnd;
+    count += 1;
+  }
+
   return { cursor, count };
+}
+
+/** The byte offset of segment `index` inside the unsplit value (the sum of the lengths of earlier segments plus their
+ *  separators). */
+function offsetOf(segments: readonly string[], index: number): number {
+  let sum = 0;
+  for (let pos = 0; pos < index; pos += 1) {
+    sum += segments[pos].length + 1;
+  }
+  return sum;
 }
 
 /** The shortest URL path or query segment judged opaque on its own (the blob rule's bound). */

@@ -670,6 +670,32 @@ describe('orchestrator redaction review corrections', () => {
     }
   });
 
+  it('redacts opaque multi-segment URL path runs whose combined length reaches the threshold', () => {
+    // Finding 1 red-first: a 40+ character opaque run split across short
+    // /-separated segments must not remain visible even when the blob
+    // sits unambiguously in the URL path after the host.
+    const result = redactOrchestratorText(
+      'see https://example.test/Abcdefghijklmnopqr1/BCDefghijklmnopqr2 now',
+      4096,
+    );
+    expect(result.text).not.toContain('Abcdefghijklmnopqr1');
+    expect(result.text).not.toContain('BCDefghijklmnopqr2');
+    expect(result.text).toContain('[redacted:long-opaque-blob]');
+    expect(result.truncated).toBe(false);
+  });
+
+  it('keeps plain multi-segment URL path words unredacted even when the combined length exceeds 40', () => {
+    // Finding 1 guard: plain path words (all lower case, no digit mix)
+    // must stay readable regardless of their combined length.
+    const result = redactOrchestratorText(
+      'see https://example.test/abcdefghijklmnopqrstuvwxyz/abcdefghijklmnopqrstuvwxyz now',
+      4096,
+    );
+    expect(result.text).not.toContain('[redacted:long-opaque-blob]');
+    expect(result.text).toContain('abcdefghijklmnopqrstuvwxyz');
+    expect(result.redactions).toBe(0);
+  });
+
   it('reports truncated when a bound cut the run, and replaces only the run', () => {
     const wiped = redactOrchestratorText(`before Bearer ${'a'.repeat(600)} after`, 4096);
     expect(wiped.text).toBe('before [redacted:bearer-token] after');
@@ -1147,6 +1173,34 @@ describe('orchestrator redaction limits and removed characters', () => {
     const short = redactOrchestratorText('see https://host.test/docs/page and next', 100_000);
     expect(short.text).toBe('see https://host.test/docs/page and next');
     expect(short.truncated).toBe(false);
+  });
+
+  it('keeps a credential-free URL longer than the search window unchanged', () => {
+    // Finding 2 red-first: a credential-free URL > 4096 chars after ://
+    // with an authority delimiter before any user-info colon must stay
+    // unchanged. Percent-encoded characters keep the blob regex from
+    // incidentally matching a long run.
+    const pathChars = '%41'.repeat(2050);
+    const result = redactOrchestratorText(
+      `see https://example.test/${pathChars} and next`,
+      100_000,
+    );
+    expect(result.text).toBe(`see https://example.test/${pathChars} and next`);
+    expect(result.redactions).toBe(0);
+    expect(result.truncated).toBe(false);
+  });
+
+  it('redacts an overlong user-info/authority URL with no delimiter before the search limit', () => {
+    // Finding 2 guard: a URL whose authority section exceeds the 4096
+    // search window without an authority delimiter must still fail closed.
+    const userChars = '%42'.repeat(1700);
+    const result = redactOrchestratorText(
+      `before https://${userChars}:s3cret@host.test/x after`,
+      100_000,
+    );
+    expect(result.text).toContain('[redacted:basic-auth-url]');
+    expect(result.text).not.toContain('s3cret');
+    expect(result.truncated).toBe(true);
   });
 
   it('stays linear when many URL markers sit inside one long run', () => {
