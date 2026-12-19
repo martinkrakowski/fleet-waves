@@ -448,6 +448,9 @@ export const CONDUCTOR_KEYS: readonly string[] = freezeKeys<ConductorPolicy>()([
   'reviewSeatUnavailableWindowMinutes',
   'premergeMode',
   'escalationSeat',
+  'escalationTriage',
+  'escalationCostCapUsd',
+  'autoLandClasses',
   'ciFixRounds',
   'maxSeatParks',
   'waitAttentionHours',
@@ -466,6 +469,7 @@ export const CONDUCTOR_ORCHESTRATOR_TICK_KEYS: readonly string[] =
     'timeoutMinutes',
     'keepDays',
     'scratch',
+    'operatorDir',
   ]);
 
 export const CONDUCTOR_ORCHESTRATOR_TICK_CAPS_KEYS: readonly string[] =

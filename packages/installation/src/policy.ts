@@ -1162,6 +1162,18 @@ export const CONDUCTOR_MINUTE_BOUNDS = Object.freeze({
 export const CONDUCTOR_CI_FIX_ROUNDS_BOUNDS = Object.freeze({ min: 0, max: 2 });
 export const DEFAULT_CONDUCTOR_CI_FIX_ROUNDS = 1;
 
+/** Default of `policy.conductor.escalationTriage`: automatic escalation triage is off. */
+export const DEFAULT_CONDUCTOR_ESCALATION_TRIAGE = 'off' as const;
+
+/** Inclusive bounds of `policy.conductor.escalationCostCapUsd`, in USD. */
+export const CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS = Object.freeze({ min: 0.5, max: 50 });
+
+/** Default of `policy.conductor.escalationCostCapUsd`: no escalation cost cap. */
+export const DEFAULT_CONDUCTOR_ESCALATION_COST_CAP_USD = null;
+
+/** Default of `policy.conductor.autoLandClasses`: no automatic landing classes. */
+export const DEFAULT_CONDUCTOR_AUTO_LAND_CLASSES: readonly ('tier-1' | 'tier-2')[] = Object.freeze([]);
+
 /** Inclusive bounds and default of `policy.conductor.maxSeatParks`: seat-unavailable parks of one run before it escalates. */
 export const CONDUCTOR_MAX_SEAT_PARKS_BOUNDS = Object.freeze({ min: 1, max: 20 });
 export const DEFAULT_CONDUCTOR_MAX_SEAT_PARKS = 3;
@@ -1573,6 +1585,7 @@ function freshDefaultConductorOrchestratorTick(): ResolvedConductorOrchestratorT
     timeoutMinutes: 20,
     keepDays: 7,
     scratch: Object.freeze({}),
+    operatorDir: null,
   });
 }
 
@@ -1747,6 +1760,19 @@ function readResolvedOrchestratorTickScratch(
   return Object.freeze(entries);
 }
 
+function readResolvedOrchestratorTickOperatorDir(
+  block: Record<string, unknown>,
+): { readonly valid: boolean; readonly value: string | null } {
+  const read = ownDataReadSafe(block, 'operatorDir');
+  if (read.kind === 'absent') {
+    return { valid: true, value: null };
+  }
+  if (read.kind !== 'value' || !isConductorOrchestratorTickCloneDir(read.value)) {
+    return { valid: false, value: null };
+  }
+  return { valid: true, value: read.value };
+}
+
 function effectiveOrchestratorTickMode(
   mode: ConductorOrchestratorTickMode,
   actEnabled: boolean,
@@ -1818,6 +1844,10 @@ function readResolvedConductorOrchestratorTick(
   if (scratch === undefined) {
     return undefined;
   }
+  const operatorDir = readResolvedOrchestratorTickOperatorDir(tick);
+  if (!operatorDir.valid) {
+    return undefined;
+  }
   const everyPasses = everyPassesRead.value ?? 10;
   const timeoutMinutes = timeoutRead.value ?? 20;
   const keepDays = keepRead.value ?? 7;
@@ -1831,7 +1861,39 @@ function readResolvedConductorOrchestratorTick(
     timeoutMinutes,
     keepDays,
     scratch,
+    operatorDir: operatorDir.value,
   });
+}
+
+function freshDefaultConductorAutoLandClasses(): readonly ('tier-1' | 'tier-2')[] {
+  return Object.freeze([...DEFAULT_CONDUCTOR_AUTO_LAND_CLASSES]);
+}
+
+/** The valid auto-landing classes, read from own data properties; a hole, accessor or Proxy is invalid. */
+function readResolvedConductorAutoLandClasses(
+  value: unknown,
+): readonly ('tier-1' | 'tier-2')[] | undefined {
+  if (!Array.isArray(value) || types.isProxy(value) || value.length > 2) {
+    return undefined;
+  }
+  const classes: ('tier-1' | 'tier-2')[] = [];
+  const seen = new Set<string>();
+  for (let index = 0; index < value.length; index += 1) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
+    if (descriptor === undefined || !('value' in descriptor)) {
+      return undefined;
+    }
+    const item = descriptor.value;
+    if (item !== 'tier-1' && item !== 'tier-2') {
+      return undefined;
+    }
+    if (seen.has(item)) {
+      return undefined;
+    }
+    seen.add(item);
+    classes.push(item);
+  }
+  return Object.freeze(classes);
 }
 
 function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
@@ -1842,6 +1904,9 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     fixNoProgressCapMinutes: 25,
     reviewSeatUnavailableWindowMinutes: 120,
     premergeMode: 'human-gate',
+    escalationTriage: DEFAULT_CONDUCTOR_ESCALATION_TRIAGE,
+    escalationCostCapUsd: DEFAULT_CONDUCTOR_ESCALATION_COST_CAP_USD,
+    autoLandClasses: freshDefaultConductorAutoLandClasses(),
     ciFixRounds: DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     maxSeatParks: DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
     waitAttentionHours: DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,
@@ -1871,7 +1936,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     return freshDefaultConductorPolicy();
   }
   const block = readOwnDataProperty(policy, 'conductor');
-  if (!isPlainRecord(block) || hasUnknownKeys(block, CONDUCTOR_KEYS)) {
+  if (!isPlainRecordSafe(block) || hasUnknownKeys(block, CONDUCTOR_KEYS)) {
     return freshDefaultConductorPolicy();
   }
   const enabled = readOwnDataProperty(block, 'enabled');
@@ -1909,6 +1974,49 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   const premergeMode = readResolvedConductorPremergeMode(block);
   if (premergeMode === undefined) {
     return freshDefaultConductorPolicy();
+  }
+  const escalationTriageRead = ownDataReadSafe(block, 'escalationTriage');
+  if (escalationTriageRead.kind === 'accessor' || escalationTriageRead.kind === 'unreadable') {
+    return freshDefaultConductorPolicy();
+  }
+  let escalationTriage: 'off' | 'on' = DEFAULT_CONDUCTOR_ESCALATION_TRIAGE;
+  if (escalationTriageRead.kind === 'value') {
+    if (escalationTriageRead.value !== 'off' && escalationTriageRead.value !== 'on') {
+      return freshDefaultConductorPolicy();
+    }
+    escalationTriage = escalationTriageRead.value;
+  }
+  const escalationCostCapUsdRead = ownDataReadSafe(block, 'escalationCostCapUsd');
+  if (escalationCostCapUsdRead.kind === 'accessor' || escalationCostCapUsdRead.kind === 'unreadable') {
+    return freshDefaultConductorPolicy();
+  }
+  let escalationCostCapUsd: number | null = DEFAULT_CONDUCTOR_ESCALATION_COST_CAP_USD;
+  if (escalationCostCapUsdRead.kind === 'value') {
+    const value = escalationCostCapUsdRead.value;
+    if (value === null) {
+      escalationCostCapUsd = null;
+    } else if (
+      typeof value === 'number' &&
+      Number.isFinite(value) &&
+      value >= CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS.min &&
+      value <= CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS.max
+    ) {
+      escalationCostCapUsd = value;
+    } else {
+      return freshDefaultConductorPolicy();
+    }
+  }
+  const autoLandClassesRead = ownDataReadSafe(block, 'autoLandClasses');
+  if (autoLandClassesRead.kind === 'accessor' || autoLandClassesRead.kind === 'unreadable') {
+    return freshDefaultConductorPolicy();
+  }
+  let autoLandClasses = freshDefaultConductorAutoLandClasses();
+  if (autoLandClassesRead.kind === 'value') {
+    const classes = readResolvedConductorAutoLandClasses(autoLandClassesRead.value);
+    if (classes === undefined) {
+      return freshDefaultConductorPolicy();
+    }
+    autoLandClasses = classes;
   }
   const ciFixRounds = readBoundedInteger(
     readOwnDataProperty(block, 'ciFixRounds'),
@@ -2026,6 +2134,9 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     fixNoProgressCapMinutes: fixNoProgressCapMinutes ?? 25,
     reviewSeatUnavailableWindowMinutes: reviewSeatUnavailableWindowMinutes ?? 120,
     premergeMode,
+    escalationTriage,
+    escalationCostCapUsd,
+    autoLandClasses,
     ciFixRounds: ciFixRounds ?? DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     maxSeatParks: maxSeatParks ?? DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
     waitAttentionHours: waitAttentionHours ?? DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,

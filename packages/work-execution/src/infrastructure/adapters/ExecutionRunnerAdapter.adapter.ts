@@ -41,6 +41,8 @@ import type {
   AttemptRunnerRecord,
   CommandCompletionReceipt,
 } from '../../domain/execution-records.js';
+// Type only: the provider codes are typed by the domain list (`PROVIDER_REFUSAL_CODES`); no value is needed here.
+import type { ProviderRefusalCode } from '../../domain/park-causes.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -838,15 +840,6 @@ function unknownRunnerStatus(): RunnerSessionStatus {
     artifactsCollected: false,
   };
 }
-
-/** Closed codes for a provider refusal read from a start's structured error event. */
-export const PROVIDER_REFUSAL_CODES = [
-  'provider-billing',
-  'provider-auth',
-  'rate-limit',
-] as const;
-
-export type ProviderRefusalCode = (typeof PROVIDER_REFUSAL_CODES)[number];
 
 /**
  * The closed code of a provider refusal in the structured lines of a start's

@@ -8,7 +8,7 @@ import type {
   CommandRunOptions,
   CommandRunResult,
 } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
-import type { StartRunnerSessionRequest } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
+import type { StartRunnerSessionRequest, RunnerSessionRef } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { AttemptRecord, AttemptRunnerRecord } from '../../../domain/execution-records.js';
 import {
   AGY_MODEL_PATTERN,
@@ -34,6 +34,18 @@ afterAll(async () => {
     [...createdDirs].map((directory) => fs.rm(directory, { recursive: true, force: true })),
   );
 });
+
+/** An executor that must never be reached while the models are refused. */
+function zeroSpawnExecutor(): { port: CommandExecutorPort; spawns: string[] } {
+  const spawns: string[] = [];
+  const port: CommandExecutorPort = {
+    async run(argv: readonly string[]) {
+      spawns.push(argv.join(' '));
+      return { exitCode: 0, signal: null, stdout: '', stderr: '' };
+    },
+  };
+  return { port, spawns };
+}
 
 const FAKE_AGY_RUN = `#!/bin/bash
 # A fake agy-run: it is not the reviewed script and it runs no model. It records
@@ -304,18 +316,6 @@ describe('AgyRunnerAdapter argv (both modes)', () => {
 // ---------------------------------------------------------------------------
 
 describe('AgyRunnerAdapter model validation', () => {
-  /** An executor that must never be reached while the models are refused. */
-  function zeroSpawnExecutor(): { port: CommandExecutorPort; spawns: string[] } {
-    const spawns: string[] = [];
-    const port: CommandExecutorPort = {
-      async run(argv: readonly string[]) {
-        spawns.push(argv.join(' '));
-        return { exitCode: 0, signal: null, stdout: '', stderr: '' };
-      },
-    };
-    return { port, spawns };
-  }
-
   it('refuses a model that would become a flag before anything is spawned', async () => {
     const lane = await makeFakeLane();
     const { port, spawns } = zeroSpawnExecutor();
@@ -1211,5 +1211,526 @@ describe('AgyRunnerAdapter refusal reason classes', () => {
       reason: 'agy run failed (exit 1): timeout',
       reasonClass: 'timeout',
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Hostile input handling
+// ---------------------------------------------------------------------------
+
+describe('Hostile input handling', () => {
+  it('refuses a Proxy, getter or non-plain start request with zero executor calls', async () => {
+    const lane = await makeFakeLane();
+    const { port, spawns } = zeroSpawnExecutor();
+    const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
+
+    // Proxy request
+    const proxyRequest = new Proxy(
+      {},
+      {
+        get: () => 'trap',
+      },
+    );
+    expect(await adapter.startSession(proxyRequest as unknown as StartRunnerSessionRequest)).toEqual({
+      outcome: 'refused',
+      reason: expect.any(String),
+    });
+    expect(spawns).toEqual([]);
+
+    // Request with own getter
+    const getterRequest: StartRunnerSessionRequest = {
+      attemptId: 'att-1',
+      worktreePath: '/lanes/att-1',
+      briefPackagePath: '.lane/brief.md',
+      baseCommit: 'abc123',
+      stepLimit: 40,
+      timeLimitSeconds: 3600,
+      requiredCapabilities: {
+        filesystemScope: 'scoped-worktree',
+        networkEgressRestricted: true,
+        cpuAndMemoryLimited: true,
+        processTreeTermination: true,
+        authoritativeCompletion: true,
+        artifactPersistence: true,
+      },
+      model: 'gemini-3.1-pro',
+    };
+    Object.defineProperty(getterRequest, 'model', {
+      get: () => 'trap',
+      enumerable: true,
+      configurable: true,
+    });
+    const refused = await adapter.startSession(getterRequest);
+    expect(refused.outcome).toBe('refused');
+    expect(spawns).toEqual([]);
+  });
+
+  it('refuses a non-plain start request (class instance, array, foreign prototype) and reads a null-prototype one', async () => {
+    const lane = await makeFakeLane();
+    const { port, spawns } = zeroSpawnExecutor();
+    const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
+    const base = makeStartRequest();
+    class StartLike {}
+    const instance = Object.assign(new StartLike(), base);
+    const foreign = Object.assign(Object.create({ inherited: true }) as object, base);
+    for (const hostile of [instance, foreign, [base], Object.assign([], base)]) {
+      expect(await adapter.startSession(hostile as unknown as StartRunnerSessionRequest)).toEqual({
+        outcome: 'refused',
+        reason: 'Runner start request is malformed or hostile',
+      });
+    }
+    expect(spawns).toEqual([]);
+    // A null-prototype copy of a valid request is plain data and is read like any other.
+    await adapter.startSession(Object.assign(Object.create(null) as object, base) as StartRunnerSessionRequest);
+    expect(spawns.length).toBe(1);
+  });
+
+  it('refuses a start request with a missing or hostile requiredCapabilities instead of throwing', async () => {
+    const lane = await makeFakeLane();
+    const { port, spawns } = zeroSpawnExecutor();
+    const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
+
+    // Missing requiredCapabilities (omitted via type assertion)
+    expect(
+      await adapter.startSession({
+        attemptId: 'att-1',
+        worktreePath: '/lanes/att-1',
+        briefPackagePath: '.lane/brief.md',
+        baseCommit: 'abc123',
+        stepLimit: 40,
+        timeLimitSeconds: 3600,
+        model: 'gemini-3.1-pro',
+      } as unknown as StartRunnerSessionRequest),
+    ).toEqual({
+      outcome: 'refused',
+      reason: 'Runner does not satisfy required isolation capabilities',
+    });
+    expect(spawns).toEqual([]);
+
+    // null requiredCapabilities
+    expect(
+      await adapter.startSession({
+        attemptId: 'att-1',
+        worktreePath: '/lanes/att-1',
+        briefPackagePath: '.lane/brief.md',
+        baseCommit: 'abc123',
+        stepLimit: 40,
+        timeLimitSeconds: 3600,
+        requiredCapabilities: null,
+        model: 'gemini-3.1-pro',
+      } as unknown as StartRunnerSessionRequest),
+    ).toEqual({
+      outcome: 'refused',
+      reason: 'Runner does not satisfy required isolation capabilities',
+    });
+    expect(spawns).toEqual([]);
+
+    // Proxy requiredCapabilities
+    const proxyCaps = new Proxy(
+      {},
+      {
+        get: () => 'trap',
+      },
+    );
+    expect(
+      await adapter.startSession({
+        attemptId: 'att-1',
+        worktreePath: '/lanes/att-1',
+        briefPackagePath: '.lane/brief.md',
+        baseCommit: 'abc123',
+        stepLimit: 40,
+        timeLimitSeconds: 3600,
+        requiredCapabilities: proxyCaps,
+        model: 'gemini-3.1-pro',
+      } as unknown as StartRunnerSessionRequest),
+    ).toEqual({
+      outcome: 'refused',
+      reason: 'Runner does not satisfy required isolation capabilities',
+    });
+    expect(spawns).toEqual([]);
+  });
+
+  it('refuses a requiredCapabilities field that is not a boolean, and an unknown capability name', async () => {
+    const lane = await makeFakeLane();
+    const { port, spawns } = zeroSpawnExecutor();
+    const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
+    const fields = [
+      'networkEgressRestricted',
+      'cpuAndMemoryLimited',
+      'processTreeTermination',
+      'authoritativeCompletion',
+      'artifactPersistence',
+    ];
+    const expected = { outcome: 'refused', reason: 'Runner does not satisfy required isolation capabilities' };
+    for (const field of fields) {
+      for (const value of ['true', 'false', 1, 0, null, {}, undefined]) {
+        const request = makeStartRequest({
+          requiredCapabilities: { ...requiredCapabilities, [field]: value } as never,
+        });
+        expect(await adapter.startSession(request)).toEqual(expected);
+      }
+    }
+    const unknown = makeStartRequest({ requiredCapabilities: { ...requiredCapabilities, sandboxed: true } as never });
+    expect(await adapter.startSession(unknown)).toEqual(expected);
+    expect(spawns).toEqual([]);
+    // An absent boolean stays allowed, as before.
+    const fewer: Record<string, unknown> = { ...requiredCapabilities };
+    delete fewer.artifactPersistence;
+    await adapter.startSession(makeStartRequest({ requiredCapabilities: fewer as never }));
+    expect(spawns.length).toBe(1);
+  });
+
+  it('refuses a non-string model, agent or variant without calling the executor', async () => {
+    const lane = await makeFakeLane();
+    const { port, spawns } = zeroSpawnExecutor();
+    const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
+
+    // Non-string model (number)
+    expect(
+      await adapter.startSession({
+        attemptId: 'att-1',
+        worktreePath: '/lanes/att-1',
+        briefPackagePath: '.lane/brief.md',
+        baseCommit: 'abc123',
+        stepLimit: 40,
+        timeLimitSeconds: 3600,
+        requiredCapabilities: {
+          filesystemScope: 'scoped-worktree',
+          networkEgressRestricted: true,
+          cpuAndMemoryLimited: true,
+          processTreeTermination: true,
+          authoritativeCompletion: true,
+          artifactPersistence: true,
+        },
+        model: 123,
+      } as unknown as StartRunnerSessionRequest),
+    ).toEqual({
+      outcome: 'refused',
+      reason: expect.any(String),
+    });
+    expect(spawns).toEqual([]);
+
+    // Non-string model (object)
+    expect(
+      await adapter.startSession({
+        attemptId: 'att-1',
+        worktreePath: '/lanes/att-1',
+        briefPackagePath: '.lane/brief.md',
+        baseCommit: 'abc123',
+        stepLimit: 40,
+        timeLimitSeconds: 3600,
+        requiredCapabilities: {
+          filesystemScope: 'scoped-worktree',
+          networkEgressRestricted: true,
+          cpuAndMemoryLimited: true,
+          processTreeTermination: true,
+          authoritativeCompletion: true,
+          artifactPersistence: true,
+        },
+        model: { value: 'gemini-3.1-pro' },
+      } as unknown as StartRunnerSessionRequest),
+    ).toEqual({
+      outcome: 'refused',
+      reason: expect.any(String),
+    });
+    expect(spawns).toEqual([]);
+
+    // Non-string agent
+    expect(
+      await adapter.startSession({
+        attemptId: 'att-1',
+        worktreePath: '/lanes/att-1',
+        briefPackagePath: '.lane/brief.md',
+        baseCommit: 'abc123',
+        stepLimit: 40,
+        timeLimitSeconds: 3600,
+        requiredCapabilities: {
+          filesystemScope: 'scoped-worktree',
+          networkEgressRestricted: true,
+          cpuAndMemoryLimited: true,
+          processTreeTermination: true,
+          authoritativeCompletion: true,
+          artifactPersistence: true,
+        },
+        model: 'gemini-3.1-pro',
+        agent: 42,
+      } as unknown as StartRunnerSessionRequest),
+    ).toEqual({
+      outcome: 'refused',
+      reason: expect.any(String),
+    });
+    expect(spawns).toEqual([]);
+
+    // Non-string variant
+    expect(
+      await adapter.startSession({
+        attemptId: 'att-1',
+        worktreePath: '/lanes/att-1',
+        briefPackagePath: '.lane/brief.md',
+        baseCommit: 'abc123',
+        stepLimit: 40,
+        timeLimitSeconds: 3600,
+        requiredCapabilities: {
+          filesystemScope: 'scoped-worktree',
+          networkEgressRestricted: true,
+          cpuAndMemoryLimited: true,
+          processTreeTermination: true,
+          authoritativeCompletion: true,
+          artifactPersistence: true,
+        },
+        model: 'gemini-3.1-pro',
+        variant: true,
+      } as unknown as StartRunnerSessionRequest),
+    ).toEqual({
+      outcome: 'refused',
+      reason: expect.any(String),
+    });
+    expect(spawns).toEqual([]);
+  });
+
+  it('validates the start worktree path before storing it and refuses a bad one without an executor call', async () => {
+    const lane = await makeFakeLane();
+    const { port, spawns } = zeroSpawnExecutor();
+    const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
+
+    // Relative worktree path
+    expect(
+      await adapter.startSession({
+        attemptId: 'att-1',
+        worktreePath: 'relative/path',
+        briefPackagePath: '.lane/brief.md',
+        baseCommit: 'abc123',
+        stepLimit: 40,
+        timeLimitSeconds: 3600,
+        requiredCapabilities: {
+          filesystemScope: 'scoped-worktree',
+          networkEgressRestricted: true,
+          cpuAndMemoryLimited: true,
+          processTreeTermination: true,
+          authoritativeCompletion: true,
+          artifactPersistence: true,
+        },
+        model: 'gemini-3.1-pro',
+      }),
+    ).toEqual({
+      outcome: 'refused',
+      reason: expect.any(String),
+    });
+    expect(spawns).toEqual([]);
+
+    // worktreePath with ..
+    expect(
+      await adapter.startSession({
+        attemptId: 'att-1',
+        worktreePath: '/lanes/../other',
+        briefPackagePath: '.lane/brief.md',
+        baseCommit: 'abc123',
+        stepLimit: 40,
+        timeLimitSeconds: 3600,
+        requiredCapabilities: {
+          filesystemScope: 'scoped-worktree',
+          networkEgressRestricted: true,
+          cpuAndMemoryLimited: true,
+          processTreeTermination: true,
+          authoritativeCompletion: true,
+          artifactPersistence: true,
+        },
+        model: 'gemini-3.1-pro',
+      }),
+    ).toEqual({
+      outcome: 'refused',
+      reason: expect.any(String),
+    });
+    expect(spawns).toEqual([]);
+
+    // worktreePath starting with -
+    expect(
+      await adapter.startSession({
+        attemptId: 'att-1',
+        worktreePath: '-dangerous',
+        briefPackagePath: '.lane/brief.md',
+        baseCommit: 'abc123',
+        stepLimit: 40,
+        timeLimitSeconds: 3600,
+        requiredCapabilities: {
+          filesystemScope: 'scoped-worktree',
+          networkEgressRestricted: true,
+          cpuAndMemoryLimited: true,
+          processTreeTermination: true,
+          authoritativeCompletion: true,
+          artifactPersistence: true,
+        },
+        model: 'gemini-3.1-pro',
+      }),
+    ).toEqual({
+      outcome: 'refused',
+      reason: expect.any(String),
+    });
+    expect(spawns).toEqual([]);
+
+    // worktreePath with control character
+    expect(
+      await adapter.startSession({
+        attemptId: 'att-1',
+        worktreePath: '/lanes/att-1\n',
+        briefPackagePath: '.lane/brief.md',
+        baseCommit: 'abc123',
+        stepLimit: 40,
+        timeLimitSeconds: 3600,
+        requiredCapabilities: {
+          filesystemScope: 'scoped-worktree',
+          networkEgressRestricted: true,
+          cpuAndMemoryLimited: true,
+          processTreeTermination: true,
+          authoritativeCompletion: true,
+          artifactPersistence: true,
+        },
+        model: 'gemini-3.1-pro',
+      }),
+    ).toEqual({
+      outcome: 'refused',
+      reason: expect.any(String),
+    });
+    expect(spawns).toEqual([]);
+  });
+
+  it('treats a Proxy or getter session ref as no agy lane in inspect, stop, status and abort', async () => {
+    const lane = await makeFakeLane();
+    const { port, spawns } = zeroSpawnExecutor();
+    const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
+    let reads = 0;
+    const base = { attemptId: 'att-1', sessionId: 'conv-1', gracePeriodSeconds: 10, runner: agyRecord() };
+    // Without the guard each of these is an agy lane in a good worktree and would reach the executor.
+    const getterRef = { ...base };
+    Object.defineProperty(getterRef, 'worktreePath', {
+      enumerable: true,
+      get: () => {
+        reads += 1;
+        return '/lanes/att-1';
+      },
+    });
+    const proxyRef = new Proxy({ ...base, worktreePath: '/lanes/att-1' }, {});
+
+    for (const ref of [getterRef, proxyRef]) {
+      expect(await adapter.inspectSession(ref as unknown as RunnerSessionRef)).toEqual(
+        expect.objectContaining({ runnerReachable: 'unknown' }),
+      );
+      expect(await adapter.stopSession(ref as never)).toEqual(expect.objectContaining({ outcome: 'refused' }));
+      expect(await adapter.inspectWorktreeRun(ref as never)).toEqual(expect.objectContaining({ state: 'unknown' }));
+      expect(await adapter.abortWorktreeRun(ref as never)).toEqual(expect.objectContaining({ outcome: 'refused' }));
+    }
+    expect(reads).toBe(0);
+    expect(spawns).toEqual([]);
+  });
+
+  it('never passes a relative, dot-segment, control-character or dash-leading worktree path to agy-run', async () => {
+    const lane = await makeFakeLane();
+    const { port, spawns } = zeroSpawnExecutor();
+    const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
+    const bad = ['lanes/att-1', '/lanes/../att-1', '/lanes/./att-1', '/lanes//att-1', '/lanes/att\n1', '/lanes/att\u00851', '/lanes/att\u009f1', '/lanes/att\u20281', '/lanes/att\u20291', '/lanes/-att', '-/lanes/att', `/${'a'.repeat(5000)}`];
+    for (const worktreePath of bad) {
+      const ref = { attemptId: 'att-1', sessionId: 's', worktreePath, runner: agyRecord(), gracePeriodSeconds: 1 };
+      expect((await adapter.startSession(makeStartRequest({ worktreePath }))).outcome).toBe('refused');
+      expect(await adapter.inspectSession(ref)).toEqual(expect.objectContaining({ runnerReachable: 'unknown' }));
+      expect(await adapter.stopSession(ref)).toEqual(expect.objectContaining({ outcome: 'refused' }));
+      expect(await adapter.inspectWorktreeRun(ref)).toEqual(expect.objectContaining({ state: 'unknown' }));
+      expect(await adapter.abortWorktreeRun(ref)).toEqual(expect.objectContaining({ outcome: 'refused' }));
+    }
+    expect(spawns).toEqual([]);
+    // A harmless name that merely contains two dots is still a good path.
+    await adapter.startSession(makeStartRequest({ worktreePath: '/lanes/a..b' }));
+    expect(spawns.length).toBe(1);
+  });
+});
+
+describe('Hostile input at every level', () => {
+  /** A Proxy whose every trap counts; none may run. */
+  function countingProxy(target: object, hits: string[]): object {
+    const handler: ProxyHandler<object> = {};
+    for (const trap of ['get', 'has', 'ownKeys', 'getOwnPropertyDescriptor', 'getPrototypeOf'] as const) {
+      (handler as Record<string, unknown>)[trap] = () => {
+        hits.push(trap);
+        return undefined;
+      };
+    }
+    return new Proxy(target, handler);
+  }
+
+  /** Defines an accessor that counts reads. */
+  function withAccessor<T extends object>(target: T, key: string, hits: string[]): T {
+    Object.defineProperty(target, key, {
+      enumerable: true,
+      configurable: true,
+      get: () => {
+        hits.push(key);
+        return 'x';
+      },
+    });
+    return target;
+  }
+
+  it('runs no trap or accessor at any level of a start request', async () => {
+    const lane = await makeFakeLane();
+    const { port, spawns } = zeroSpawnExecutor();
+    const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
+    const hits: string[] = [];
+    const base = makeStartRequest();
+    const hostile: unknown[] = [
+      countingProxy({ ...base }, hits),
+      { ...base, requiredCapabilities: countingProxy({ ...requiredCapabilities }, hits) },
+      { ...base, requiredCapabilities: withAccessor({ ...requiredCapabilities }, 'filesystemScope', hits) },
+      { ...base, seatOverride: countingProxy({ model: 'm' }, hits) },
+      { ...base, seatOverride: withAccessor({ reason: 'r' }, 'model', hits) },
+      { ...base, modelAssignment: countingProxy({ model: 'm' }, hits) },
+      { ...base, modelAssignment: withAccessor({ model: 'm' }, 'agent', hits) },
+      withAccessor({ ...base }, 'worktreePath', hits),
+      { ...base, [Symbol('k')]: 1 },
+    ];
+    for (const request of hostile) {
+      const result = await adapter.startSession(request as StartRunnerSessionRequest);
+      expect(result.outcome).toBe('refused');
+    }
+    expect(hits).toEqual([]);
+    expect(spawns).toEqual([]);
+  });
+
+  it('runs no trap or accessor at any level of a session ref', async () => {
+    const lane = await makeFakeLane();
+    const { port, spawns } = zeroSpawnExecutor();
+    const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
+    const hits: string[] = [];
+    const ref = { attemptId: 'att-1', sessionId: 's', worktreePath: '/lanes/att-1', runner: agyRecord() };
+    const make = (extra: object): unknown[] => [
+      countingProxy({ ...ref, ...extra }, hits),
+      { ...ref, ...extra, runner: countingProxy(agyRecord(), hits) },
+      { ...ref, ...extra, runner: withAccessor(agyRecord(), 'kind', hits) },
+      withAccessor({ ...ref, ...extra }, 'worktreePath', hits),
+      { ...ref, ...extra, [Symbol('k')]: 1 },
+    ];
+    for (const session of make({}) as RunnerSessionRef[]) {
+      expect(await adapter.inspectSession(session)).toEqual(expect.objectContaining({ runnerReachable: 'unknown' }));
+      expect(await adapter.inspectWorktreeRun(session as never)).toEqual(expect.objectContaining({ state: 'unknown' }));
+    }
+    for (const request of make({ gracePeriodSeconds: 1 })) {
+      expect(await adapter.stopSession(request as never)).toEqual(expect.objectContaining({ outcome: 'refused' }));
+      expect(await adapter.abortWorktreeRun(request as never)).toEqual(expect.objectContaining({ outcome: 'refused' }));
+    }
+    expect(hits).toEqual([]);
+    expect(spawns).toEqual([]);
+  });
+
+  it('refuses empty segments, control characters and a leading dash in a start or recorded path', async () => {
+    const lane = await makeFakeLane();
+    const { port, spawns } = zeroSpawnExecutor();
+    const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
+    const bad = ['/lanes//att-1', '/lanes/./att-1', '/lanes/att-1/', '/lanes/att\u00071', '/lanes/att\u007f1', '-/lanes/att-1', 'lanes/att-1', ''];
+    for (const worktreePath of bad) {
+      const started = await adapter.startSession(makeStartRequest({ worktreePath }));
+      expect(started.outcome).toBe('refused');
+      const ref = { attemptId: 'att-1', sessionId: 's', worktreePath, runner: agyRecord() };
+      expect(await adapter.inspectSession(ref)).toEqual(expect.objectContaining({ runnerReachable: 'unknown' }));
+      expect(await adapter.inspectWorktreeRun(ref)).toEqual(expect.objectContaining({ state: 'unknown' }));
+    }
+    expect(spawns).toEqual([]);
   });
 });
