@@ -712,9 +712,24 @@ describe('AdvanceLaneRunUseCase premerge act (KS7a-2)', () => {
       expect(first).toMatchObject({ outcome: 'acted', step: 'pre-merge', key: stepKey(0, 2) });
       expect(requests).toHaveLength(1);
       expect((await harness.runJournal.listForRun(RUN_ID)).length).toBeGreaterThan(before);
-      for (let pass = 0; pass < 3; pass += 1) {
+      // Every later pass makes visible progress: a new review request under a new key (the other seat, then the
+      // first seat's next free key), and then the run ends in a typed park. None is a refusal or a silent no-op.
+      const journalLength = async () => (await harness.runJournal.listForRun(RUN_ID)).length;
+      const steps: ReadonlyArray<{ readonly key: string | null; readonly requests: number }> = [
+        { key: stepKey(1, null), requests: 2 },
+        { key: stepKey(0, 3), requests: 3 },
+        { key: null, requests: 3 },
+      ];
+      for (const expected of steps) {
+        const lengthBefore = await journalLength();
         const next = await run();
-        expect(next).not.toMatchObject({ outcome: 'refused' });
+        if (expected.key === null) {
+          expect(next).toEqual({ outcome: 'parked', qualifier: null, reason: 'review-seat-unavailable' });
+        } else {
+          expect(next).toMatchObject({ outcome: 'acted', step: 'pre-merge', key: expected.key, reasonCode: 'review-no-receipt' });
+        }
+        expect(requests).toHaveLength(expected.requests);
+        expect(await journalLength()).toBeGreaterThan(lengthBefore);
       }
     });
 
