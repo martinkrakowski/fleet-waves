@@ -197,6 +197,9 @@ function parseOutcomeResult(
 ): WatchPollOutcome | null {
   const outcome = result.outcome;
   if (outcome === "ok") {
+    if (result.exitCode !== 0) {
+      return null;
+    }
     const entry = parseLineEntry(result);
     if (entry === null) {
       return null;
@@ -208,6 +211,9 @@ function parseOutcomeResult(
       eof: entry.eof,
       redactedCount: entry.redactedCount,
     };
+  }
+  if (result.exitCode !== 1) {
+    return null;
   }
   if (outcome === "not-found") {
     return { outcome: "not-found" };
@@ -300,9 +306,16 @@ function parseTypedEnvelope(value: unknown): WatchPollOutcome | null {
   if (typeof code !== "string") {
     return null;
   }
-  const result = snapshotPlainRecord(envelope.result, WATCH_LINE_BUFFER_KEYS);
+  const envelopeResult = envelope.result;
+  if (envelopeResult === null || envelopeResult === undefined) {
+    return code === "OK" ? null : parseErrorCode(code, null);
+  }
+  const result = snapshotPlainRecord(envelopeResult, WATCH_LINE_BUFFER_KEYS);
+  if (result === null) {
+    return null;
+  }
   if (code === "OK") {
-    return result === null ? null : parseOutcomeResult(result);
+    return parseOutcomeResult(result);
   }
   return parseErrorCode(code, result);
 }

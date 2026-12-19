@@ -64,6 +64,52 @@ describe("parseWatchEnvelope", () => {
       redactedCount: 0,
     });
 
+    // The exit code is part of the typed result: `ok` is zero and every
+    // failed outcome is one.
+    expect(
+      parseWatchEnvelope({
+        code: "OK",
+        result: {
+          outcome: "ok",
+          exitCode: 1,
+          lines: [],
+          nextCursor: 0,
+          eof: false,
+          redactedCount: 0,
+        },
+      }),
+    ).toBeNull();
+    expect(
+      parseWatchEnvelope({
+        code: "OK",
+        result: { outcome: "not-found", exitCode: 0 },
+      }),
+    ).toBeNull();
+    expect(
+      parseWatchEnvelope({
+        code: "OK",
+        result: { outcome: "cursor-expired", exitCode: 0, earliestCursor: 3 },
+      }),
+    ).toBeNull();
+    expect(
+      parseWatchEnvelope({
+        code: "OK",
+        result: { outcome: "unavailable", exitCode: 0, reason: "timeout" },
+      }),
+    ).toBeNull();
+    expect(
+      parseWatchEnvelope({
+        code: "OK",
+        result: { outcome: "budget-exhausted", exitCode: 0 },
+      }),
+    ).toBeNull();
+    expect(
+      parseWatchEnvelope({
+        code: "OK",
+        result: { outcome: "refused", exitCode: 0, reasonCode: "invalid-cursor" },
+      }),
+    ).toBeNull();
+
     expect(
       parseWatchEnvelope({
         code: "OK",
@@ -240,6 +286,26 @@ describe("parseWatchEnvelope", () => {
       },
     );
     expect(parseWatchEnvelope(throwing)).toBeNull();
+
+    // A failed result snapshot is not a missing result. A malformed result
+    // under an error code refuses the whole envelope.
+    const throwingResult = new Proxy(
+      { outcome: "not-found", exitCode: 1 },
+      {
+        ownKeys() {
+          throw new Error("boom");
+        },
+      },
+    );
+    expect(
+      parseWatchEnvelope({ code: "NOT_FOUND", result: throwingResult }),
+    ).toBeNull();
+    expect(
+      parseWatchEnvelope({ code: "STORE_UNAVAILABLE", result: "unreadable" }),
+    ).toBeNull();
+    expect(
+      parseWatchEnvelope({ code: "NOT_FOUND", result: ["not", "a", "result"] }),
+    ).toBeNull();
 
     // Prototype-polluting keys are refused wherever they sit.
     for (const polluted of [
