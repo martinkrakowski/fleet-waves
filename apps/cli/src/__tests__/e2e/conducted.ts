@@ -747,8 +747,14 @@ function makeForgeGhRunner(
   const forgeOutages = options.forgeOutages ?? [];
   const outageRead = options.forgeOutageRead;
   const forgeGhRunner = async (args: readonly string[]) => {
+    // The slot of this call is reserved in both lists before any await, so concurrent reads keep
+    // their call and their journal at one index.
+    const slot = calls.length;
     calls.push([...args]);
-    callJournals.push(runForgeReadOf(args) === null || options.journalNow === undefined ? null : await options.journalNow());
+    callJournals.push(null);
+    if (runForgeReadOf(args) !== null && options.journalNow !== undefined) {
+      callJournals[slot] = await options.journalNow();
+    }
     // A scripted outage answers one of the run's own forge reads in order: the
     // pull request view and checks, the commit status and the review-thread
     // read. The registration reads of the open pull requests and the
