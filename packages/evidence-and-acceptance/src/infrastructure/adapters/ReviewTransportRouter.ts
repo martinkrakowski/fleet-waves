@@ -12,18 +12,25 @@
  */
 
 import type { ReviewUnavailableCode, RunIndependentReviewRequest } from '../../application/ports/out/IndependentReviewPort.out-port.js';
-import { CLI_REVIEW_ARGV_TEMPLATES, createCliReviewTransport } from './CliReviewTransport.adapter.js';
+import { CLI_REVIEW_ARGV_TEMPLATES, createCliReviewTransport, MAX_CLI_PROMPT_BYTES } from './CliReviewTransport.adapter.js';
 import type { CliReviewSpawn } from './CliReviewTransport.adapter.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
 import { createSdkApiReviewGenerate } from './ApiReviewProvider.js';
 import {
   apiKindPlanOf,
   createApiReviewTransport,
+  MAX_API_REVIEW_DIFF_BYTES,
   type ApiReviewGenerate,
   type ApiReviewTelemetryEvent,
   type ApiSchemaEnforcement,
 } from './ApiReviewTransport.adapter.js';
-import { createOcmReviewTransport, DEFAULT_REVIEW_TIMEOUT_MS, ReviewTransportError } from './OcmReviewTransport.adapter.js';
+import {
+  createOcmReviewTransport,
+  DEFAULT_REVIEW_TIMEOUT_MS,
+  MAX_OCM_EMBEDDED_DIFF_BYTES,
+  MAX_OCM_PROMPT_BYTES,
+  ReviewTransportError,
+} from './OcmReviewTransport.adapter.js';
 import type { ReviewFallbackCode } from '../../domain/evidence-records.js';
 import { isSameModelFamily, underlyingModelFamily } from '../../domain/entities/ReviewReceipt.js';
 import type { OcmReviewTransportOptions, OcmReviewTransportSpawn } from './OcmReviewTransport.adapter.js';
@@ -454,6 +461,108 @@ export function selectReviewerSeat(
     roles: [...seat.roles],
   };
   return { ok: true, seat: normalized };
+}
+
+/**
+ * Bytes a review prompt carries beyond the diff and the brief (the header,
+ * instructions, known-false-positive text and reply contract). Measured from the
+ * real prompt builder with an empty diff and an empty brief, for the largest of
+ * the diff-embedding kinds, plus headroom for a long attempt id and head; a test
+ * pins that the constant is not below that measurement.
+ */
+export const REVIEW_PROMPT_FRAMING_RESERVE_BYTES = 4096;
+
+/** What one seat's transport can embed: a diff cap, a whole-prompt cap, or both; null means no such cap. */
+export interface ReviewSeatEmbedLimit {
+  readonly diffBytes: number | null;
+  readonly promptBytes: number | null;
+}
+
+/** The reviewer roles whose seats embed the diff in the review prompt. */
+export type ReviewEmbedRole = 'reviewer' | 'high-risk-reviewer';
+
+/** One role's chain seats' limits (deduplicated); every seat of the chain was classified. */
+export interface ReviewRoleEmbedLimits {
+  readonly role: ReviewEmbedRole;
+  readonly seats: readonly ReviewSeatEmbedLimit[];
+}
+
+/** The embed limits of every role whose whole chain could be classified; a role that could not be is absent. */
+export interface ReviewEmbedLimits {
+  readonly roles: readonly ReviewRoleEmbedLimits[];
+}
+
+/**
+ * The embed limit of one seat's transport, or null when the seat cannot be
+ * classified. The numbers are the transports' own exported caps. A CLI seat
+ * (agy, grok) is capped on the WHOLE prompt; an opencode seat that names a
+ * `reviewApiModel` and has no variant runs the api transport first and is
+ * classed api.
+ */
+function embedLimitOfSeat(seat: ParsedSeat): ReviewSeatEmbedLimit | null {
+  if (Object.hasOwn(CLI_REVIEW_ARGV_TEMPLATES, seat.tool)) {
+    return { diffBytes: null, promptBytes: MAX_CLI_PROMPT_BYTES };
+  }
+  if (seat.tool === 'api') {
+    return { diffBytes: MAX_API_REVIEW_DIFF_BYTES, promptBytes: null };
+  }
+  if (seat.tool === 'opencode') {
+    return seat.reviewApiModel !== undefined && seat.variant === undefined
+      ? { diffBytes: MAX_API_REVIEW_DIFF_BYTES, promptBytes: null }
+      : { diffBytes: MAX_OCM_EMBEDDED_DIFF_BYTES, promptBytes: MAX_OCM_PROMPT_BYTES };
+  }
+  return null;
+}
+
+/** The deduplicated limits of every seat of one chain, or null when a step names no configured seat or a seat cannot be classified. */
+function chainEmbedLimits(
+  ids: readonly string[],
+  seats: readonly ParsedSeat[],
+): readonly ReviewSeatEmbedLimit[] | null {
+  const limits: ReviewSeatEmbedLimit[] = [];
+  for (const id of ids) {
+    const seat = seats.find((candidate) => candidate.id === id);
+    const limit = seat === undefined ? null : embedLimitOfSeat(seat);
+    if (limit === null) {
+      return null;
+    }
+    const known = limits.some(
+      (entry) => entry.diffBytes === limit.diffBytes && entry.promptBytes === limit.promptBytes,
+    );
+    if (!known) {
+      limits.push(limit);
+    }
+  }
+  return limits;
+}
+
+/**
+ * What each required reviewer role's chain can embed, from the installation's
+ * seats and chains. A role with an empty chain, a malformed chain, a step that
+ * names no configured seat or a seat that cannot be classified is left out (it
+ * is not checked, never guessed).
+ *
+ * Cost: linear in the capped inputs (`MAX_REVIEW_SEATS` seats plus
+ * `MAX_REVIEW_CHAIN_STEPS` steps per chain). Never throws: any malformed
+ * `unknown` input yields no roles; no getter and no Proxy trap is invoked.
+ */
+export function reviewEmbedLimitsOf(seats: unknown, chains: unknown): ReviewEmbedLimits {
+  const parsedSeats = parseSeats(seats);
+  if (parsedSeats === null || !isPlainObject(chains)) {
+    return { roles: [] };
+  }
+  const roles: ReviewRoleEmbedLimits[] = [];
+  for (const role of ['reviewer', 'high-risk-reviewer'] as const) {
+    const ids = parseChainKeySteps(chains, role);
+    if (ids === null || ids.length === 0) {
+      continue;
+    }
+    const limits = chainEmbedLimits(ids, parsedSeats);
+    if (limits !== null) {
+      roles.push({ role, seats: limits });
+    }
+  }
+  return { roles };
 }
 
 export interface ReviewTransportRouterOptions {

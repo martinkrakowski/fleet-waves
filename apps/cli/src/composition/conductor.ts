@@ -81,6 +81,7 @@ import {
 } from '@fleet/installation';
 import {
   assessmentIdForAttempt,
+  reviewEmbedLimitsOf,
   reviewerChainSeatIds,
   selectReviewerSeat,
 } from '@fleet/evidence-and-acceptance';
@@ -711,6 +712,9 @@ export function composeConductor(input: ComposeConductorInput) {
         coordination.askOwnerQuestion.askOwnerQuestion(request as AskOwnerQuestionRequest),
     }),
     autoMergeEnabled,
+    // What each required reviewer role's seats can embed in a review prompt; the collect step parks a head no
+    // required role can take. Roles that cannot be classified are left out (not checked).
+    reviewEmbedLimits: reviewEmbedLimitsOf(installationSeats, installationChains),
   };
 
   return { conductor };
