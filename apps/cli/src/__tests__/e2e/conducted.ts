@@ -123,6 +123,8 @@ export interface ConductedFixtureOptions {
    * in order; every later read answers normally. See {@link OutageKind}.
    */
   readonly forgeOutages?: readonly OutageKind[];
+  /** The one kind of the run's own forge reads the forge outages answer; any of them when absent. */
+  readonly forgeOutageRead?: RunForgeRead;
   /**
    * Scripted one-shot review transport outages: each entry answers one review
    * dispatch (the `--wait` probe is never counted), in order; every later
@@ -139,15 +141,24 @@ export interface ConductedFixtureOptions {
  */
 export type OutageKind = 'timeout' | 'http-429' | 'http-5xx' | 'malformed';
 
-/** True for a forge read of the run's own pull request (not a registration or pass-level scan). */
-export function isRunForgeRead(args: readonly string[]): boolean {
+/** The run's own forge reads an outage can be aimed at. */
+export type RunForgeRead = 'view' | 'checks' | 'status' | 'threads';
+
+/** Which of the run's own forge reads this is, or null (a registration or pass-level read). */
+export function runForgeReadOf(args: readonly string[]): RunForgeRead | null {
   if (args[0] === 'pr') {
-    return args[1] === 'view' ? !args.includes('files,changedFiles') : args[1] === 'checks';
+    if (args[1] === 'view') {
+      return args.includes('files,changedFiles') ? null : 'view';
+    }
+    return args[1] === 'checks' ? 'checks' : null;
   }
   if (args[0] === 'api' && typeof args[1] === 'string') {
-    return args[1].includes('/commits/') || (args[1] === 'graphql' && args.join(' ').includes('reviewThreads'));
+    if (args[1].includes('/commits/')) {
+      return 'status';
+    }
+    return args[1] === 'graphql' && args.join(' ').includes('reviewThreads') ? 'threads' : null;
   }
-  return false;
+  return null;
 }
 
 /** The answer of one scripted forge outage; `timeout` rejects with a fixed message. */
@@ -709,6 +720,8 @@ function makeForgeGhRunner(
     readonly openPullRequests?: Map<number, readonly string[]>;
     /** Scripted one-shot outages for the forge reads after registration. */
     readonly forgeOutages?: readonly OutageKind[];
+    /** The one kind of the run's own reads the outages answer; any of them when absent. */
+    readonly forgeOutageRead?: RunForgeRead;
   } = {},
 ) {
   const calls: string[][] = [];
@@ -717,13 +730,15 @@ function makeForgeGhRunner(
   let postCreateReads = 0;
   let forgeOutageIndex = 0;
   const forgeOutages = options.forgeOutages ?? [];
+  const outageRead = options.forgeOutageRead;
   const forgeGhRunner = async (args: readonly string[]) => {
     calls.push([...args]);
     // A scripted outage answers one of the run's own forge reads in order: the
     // pull request view and checks, the commit status and the review-thread
     // read. The registration reads of the open pull requests and the
     // pass-level scans are never counted.
-    if (isRunForgeRead(args) && forgeOutageIndex < forgeOutages.length) {
+    const runRead = runForgeReadOf(args);
+    if (runRead !== null && (outageRead === undefined || outageRead === runRead) && forgeOutageIndex < forgeOutages.length) {
       const outage = forgeOutages[forgeOutageIndex] as OutageKind;
       forgeOutageIndex += 1;
       return outageAnswer(outage);
@@ -1137,6 +1152,7 @@ export async function startConductedFixture(
       prMergedMarkerFile: prMergedMarker,
       openPullRequests,
       forgeOutages: options?.forgeOutages,
+      forgeOutageRead: options?.forgeOutageRead,
     });
     const review = makeReviewSpawn(options?.reviewVerdicts ?? [], options?.reviewOutages);
     // The owner's capability grant is signed with an ephemeral key the runtime pins.

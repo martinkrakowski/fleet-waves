@@ -1,7 +1,8 @@
 // Scripted one-shot outages through a conducted run, driven for real over ssh
-// to localhost like the other conducted scenarios: everything below is skipped
-// unless FLEET_E2E_SSH=1. A forge outage answers one of the run's own forge
-// reads (see `isRunForgeRead`), a review outage answers one review dispatch;
+// to localhost like the other conducted scenarios (this is how the neighbouring
+// e2e files work; the fixture runs its own disposable sshd): everything below
+// is skipped unless FLEET_E2E_SSH=1. A forge outage answers one of the run's own forge
+// reads (see `runForgeReadOf`), a review outage answers one review dispatch;
 // every later answer is clean. Each scenario asserts the outage was really
 // served, that nothing was journalled as a pass or a merge on the strength of
 // the failed answer, and the named outcome. Assertions read reason codes and
@@ -11,7 +12,13 @@ import { promises as fs } from 'node:fs';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { isRunForgeRead, startConductedFixture, type ConductedFixture, type OutageKind } from './conducted.js';
+import {
+  runForgeReadOf,
+  startConductedFixture,
+  type ConductedFixture,
+  type OutageKind,
+  type RunForgeRead,
+} from './conducted.js';
 
 const TEST_TIMEOUT_MS = 150000;
 const PASS_BUDGET = 14;
@@ -92,7 +99,7 @@ async function drivePasses(
   let receiptsRecorded = false;
   for (let pass = 0; pass < PASS_BUDGET && Date.now() < deadline; pass += 1) {
     const result = await current.runPass();
-    expect(result.code).toBe(0);
+    expect(result.code, 'a conducted pass exited non-zero').toBe(0);
     await new Promise((resolve) => setTimeout(resolve, PASS_PAUSE_MS));
     const codes = await resultCodesOf(current);
     if (!receiptsRecorded && codes.includes('collected')) {
@@ -122,37 +129,44 @@ const CLEAN_WALK = ['dispatch-started', 'collected', 'gate-passed', 'review-pass
 
 describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted outage over ssh (G5a)', () => {
   /**
-   * A forge outage answers the first of the run's own forge reads after the
-   * pull request opens. With auto-merge on, the run hands off to the merge
-   * queue only after its clean walk; the failed read never journals a pass or
-   * a merge, never enqueues in its own pass, and a later read of the same
-   * kind answers the question.
+   * One forge outage answers the first read of kind `read` that the run makes for its own pull
+   * request, which is after the pull request is open and before the run may hand off. The failed
+   * answer must be REJECTED, not merely survived: in the pass that served it the run has opened the
+   * pull request but journals no `premerge-success` and hands nothing to the merge queue (a clean
+   * run does both in one pass), a later read of the same kind follows, and only then does the run
+   * journal its one `premerge-success` and its one hand-off. The failed answer is never read as a
+   * pass: no pass code appears twice, no merge code appears, and the forge stub sees no merge.
    */
-  async function forgeOutageRun(kind: OutageKind) {
-    const current = await startFixture({ committingLane: true, autoMerge: true, forgeOutages: [kind] });
-    expect((await current.start(1)).code).toBe(0);
+  async function forgeOutageRun(kind: OutageKind, read: RunForgeRead) {
+    const current = await startFixture({
+      committingLane: true,
+      autoMerge: true,
+      forgeOutages: [kind],
+      forgeOutageRead: read,
+    });
+    expect((await current.start(1)).code, 'the conductor start exited non-zero').toBe(0);
     const observed = await drivePasses(current, (all) => lastOf(all).enqueueIntents > 0);
-    const servedAt = observed.find((entry) => entry.forgeOutagesServed > 0);
+    expect(current.forgeOutagesServed()).toBe(1);
+    const servedAt = observed.find((entry) => entry.forgeOutagesServed > 0) as PassObservation;
     expect(servedAt, 'the scripted forge outage was never served').toBeDefined();
+    const atOutage = bareCodes(servedAt.codes);
+    // The outage hit a read the hand-off waits on: the pull request was open, the step after it was not taken.
+    expect(atOutage).toContain('pr-opened');
+    expect(atOutage).not.toContain('premerge-success');
+    expect(servedAt.enqueueIntents).toBe(0);
+    // The run asked again: a read of the same kind follows the failed one.
     const reads = current.forgeReadCalls();
-    const outageIndex = reads.findIndex((args) => isRunForgeRead(args));
+    const outageIndex = reads.findIndex((args) => runForgeReadOf(args) === read);
     expect(outageIndex).toBeGreaterThanOrEqual(0);
-    const outageRead = reads[outageIndex] as readonly string[];
-    // A read of the same kind follows the failed one: the run asked again.
-    expect(
-      reads.slice(outageIndex + 1).some((args) => args[0] === outageRead[0] && args[1] === outageRead[1]),
-      'no re-read followed the outage',
-    ).toBe(true);
-    // Nothing was handed to the merge queue in the pass that served the outage.
-    expect((servedAt as PassObservation).enqueueIntents).toBe(0);
+    expect(reads.slice(outageIndex + 1).some((args) => runForgeReadOf(args) === read), 'no re-read followed').toBe(true);
+    // Then the walk completes once: every code once, no merge code, one hand-off.
     const codes = bareCodes(lastOf(observed).codes);
-    // The walk is the clean walk: every pass code once, no merge code, one hand-off.
     expect(codes.filter((code) => code === 'review-passed')).toHaveLength(2);
-    expect(codes.filter((code) => code === 'accepted')).toHaveLength(1);
-    expect(codes.filter((code) => code === 'pr-opened')).toHaveLength(1);
+    for (const once of ['accepted', 'pr-opened', 'premerge-success']) {
+      expect(codes.filter((code) => code === once), `${once} journalled once`).toHaveLength(1);
+    }
     expect(codes.some((code) => code === 'merged' || code.startsWith('merge-'))).toBe(false);
     expect(lastOf(observed).enqueueIntents).toBe(1);
-    expect(current.forgeOutagesServed()).toBe(1);
     expect(await fs.readFile(current.ghArgvLog, 'utf8')).not.toContain('pr merge');
     for (const code of CLEAN_WALK) {
       expect(codes, `missing ${code}`).toContain(code);
@@ -160,17 +174,23 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted outage over ssh (G
   }
 
   it('a forge read outage never journals a pass and the run fails closed', async () => {
-    await forgeOutageRun('timeout');
+    await forgeOutageRun('timeout', 'checks');
   }, TEST_TIMEOUT_MS);
 
   describe('a forge 429 or 5xx outage never journals a pass and the run waits or parks with a named reason', () => {
     it.each(['http-429', 'http-5xx'] as const)('%s', async (kind) => {
-      await forgeOutageRun(kind);
+      await forgeOutageRun(kind, 'checks');
+    }, TEST_TIMEOUT_MS);
+  });
+
+  describe('the same holds for each of the run\'s other pull request reads', () => {
+    it.each(['view', 'status', 'threads'] as const)('an outage on the %s read is rejected and re-read', async (read) => {
+      await forgeOutageRun('http-5xx', read);
     }, TEST_TIMEOUT_MS);
   });
 
   it('a malformed forge answer is read as unknown and never as a pass', async () => {
-    await forgeOutageRun('malformed');
+    await forgeOutageRun('malformed', 'checks');
   }, TEST_TIMEOUT_MS);
 
   /**
