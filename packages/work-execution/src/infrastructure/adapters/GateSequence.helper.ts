@@ -8,12 +8,15 @@
  *
  * The supervisor advances only on its own wait status of the command's wrapper: status 0 continues, any non-zero
  * status ends the sequence. It reads no stderr and no `exit` file, so a forged or pre-created `exit` cannot advance
- * it, and it interprets no status (the conductor classifies exit 75). The supervisor's `meta` is
- * `<start> <deadline> <runid> <n> <worktree>`: the worktree path is the last field so a path with spaces reads whole.
+ * it, and it interprets no status (the conductor classifies exit 75). The supervisor's `meta` keeps the three fields
+ * every job directory has (`<start> <deadline> <runid>`), so every listing reads it; the count and the worktree are in a
+ * separate `plan` file (`<n> <worktree>`, the worktree last so a path with spaces reads whole).
  *
- * Keys: one per command, on the start script's STDIN only. The scripts hold them in non-exported shell variables,
- * pass them on by pipe with the `printf` builtin (no heredoc, no temp file, no argv, no trace), and unset them after
- * use; core dumps are off. The per-command MAC is HMAC-SHA256(key, ref|code|ended), verified by the conductor.
+ * Keys: one per command, on the start script's STDIN only. The start script never holds one: it streams them to the
+ * supervisor's pipe with the `printf` builtin. The supervisor reads each key just before its command starts and
+ * unsets it as soon as the command has been started, so the later keys stay in the pipe, which no command inherits
+ * (no heredoc, no temp file, no argv, no trace; core dumps are off). The per-command MAC is
+ * HMAC-SHA256(key, ref|code|ended), verified by the conductor.
  *
  * The start refuses with one typed word and starts nothing; there is no probe mode. Stopping a live sequence is not
  * part of this file's start path yet.
@@ -21,6 +24,9 @@
 
 /** The reserved job role of the supervisor; the existing job-reference patterns match it. */
 export const SEQUENCE_SUPERVISOR_ROLE = 'c900';
+
+/** The directories the trusted tools are looked up in; the only ones a conductor installation uses. */
+export const SEQUENCE_TRUSTED_TOOL_DIRS: readonly string[] = ['/usr/bin', '/bin'];
 
 /** The most commands one sequence carries. */
 export const SEQUENCE_MAX_COMMANDS = 20;
@@ -55,13 +61,11 @@ exit "$rc"`;
 /**
  * The supervisor. Arguments: its directory, state root, its ref, run id, expected HEAD, n, ptrace-scope file, timeout,
  * python3, git, the wrapper text, then n times (ref, limit seconds, argument count, arguments) and last the worktree.
- * The n keys arrive on stdin, one per line.
+ * The n keys arrive on stdin, one per line; the supervisor reads each key just before its command starts and
+ * unsets it as soon as the command has been started, so the later keys stay in the pipe, which no command inherits.
  */
 const SEQUENCE_SUPERVISOR = String.raw`sdir=$1; root=$2; seq=$3; runid=$4; head=$5; n=$6; pfile=$7; tmo=$8; py3=$9
 shift 9; git=$1; wrapper=$2; shift 2
-i=0
-while [ "$i" -lt "$n" ]; do read k; eval "k$i=\$k"; i=$((i + 1)); done
-exec </dev/null
 ulimit -c 0
 py='import sys,hmac,hashlib;k,m=sys.stdin.read().split("\n",1);print(hmac.new(k.encode(),m.encode(),hashlib.sha256).hexdigest())'
 if ! { echo $$ >"$sdir/pid.tmp" && mv "$sdir/pid.tmp" "$sdir/pid"; }; then exit 1; fi
@@ -69,13 +73,16 @@ end() { printf '%s %s %s\n' "$1" "$(date +%s)" "$2" >"$sdir/ended.tmp" && mv "$s
 lastarg() { _n=$1; shift; _i=0
   while [ "$_i" -lt "$_n" ]; do _c=$3; shift 3; while [ "$_c" -gt 0 ]; do shift; _c=$((_c - 1)); done; _i=$((_i + 1)); done
   WT=$1; }
+METAFAIL=0; CMDPID=
 launch() { _ref=$1; _secs=$2; _key=$3; _argc=$4; shift 4
   _cnt=$#; _k=0
   while [ "$_k" -lt "$_argc" ]; do set -- "$@" "$1"; shift; _k=$((_k + 1)); done
   shift $((_cnt - _argc))
   _s=$(date +%s); _dl=$((_s + _secs)); _dir=$root/$_ref
-  { printf '%s %s %s\n' "$_s" "$_dl" "$runid" >"$_dir/meta.tmp" && mv "$_dir/meta.tmp" "$_dir/meta"; } || return 71
-  printf '%s\n' "$_key" | setsid -w sh -c "$wrapper" fleet-gate-job "$_dir" "$_secs" "$_dl" "$_ref" "$pfile" "$py" "$py3" "$tmo" "$@"
+  if ! { printf '%s %s %s\n' "$_s" "$_dl" "$runid" >"$_dir/meta.tmp" && mv "$_dir/meta.tmp" "$_dir/meta"; }; then METAFAIL=1; return 1; fi
+  printf '%s\n' "$_key" | setsid sh -c "$wrapper" fleet-gate-job "$_dir" "$_secs" "$_dl" "$_ref" "$pfile" "$py" "$py3" "$tmo" "$@" &
+  CMDPID=$!
+  return 0
 }
 lastarg "$n" "$@"
 worktree=$WT
@@ -86,9 +93,11 @@ while [ "$i" -lt "$n" ]; do
   cur=$("$git" -C "$worktree" rev-parse HEAD 2>/dev/null)
   if [ "$cur" != "$head" ]; then end head-moved "$i"; exit 0; fi
   if ! mkdir -m 700 -- "$root/$ref" 2>/dev/null; then end refused "$i"; exit 0; fi
-  eval "key=\$k$i"
-  launch "$ref" "$secs" "$key" "$argc" "$@"; st=$?
-  if [ "$st" -eq 71 ]; then end refused "$i"; exit 0; fi
+  read key || { end refused "$i"; exit 0; }
+  if [ "$i" -eq $((n - 1)) ]; then exec </dev/null; fi
+  if ! launch "$ref" "$secs" "$key" "$argc" "$@"; then unset key _key; end refused "$i"; exit 0; fi
+  unset key _key
+  wait "$CMDPID"; st=$?
   if [ "$st" -ne 0 ]; then end failed "$i $st"; exit 0; fi
   shift "$argc"
   i=$((i + 1))
@@ -98,32 +107,27 @@ exit 0`;
 
 /**
  * The start script. Arguments: state root (empty: default), supervisor ref, run id, expected HEAD, n, ptrace-scope
- * file, the supervisor text, the wrapper text, then n times (ref, limit seconds, argument count, arguments) and last
- * the worktree. The n keys arrive on stdin. Prints one line: `RUNNING <start> <deadline>`, or one refusal word.
+ * file, the trusted tool directories (space separated), the supervisor text, the wrapper text, then n times (ref,
+ * limit seconds, argument count, arguments) and last the worktree. The n keys arrive on stdin and are streamed to
+ * the supervisor through a pipe by the `printf` builtin; the start script itself never holds a key in a variable on
+ * any path. Prints one line: `RUNNING <start> <deadline>`, or one refusal word.
  */
-const SEQUENCE_START = String.raw`root=$1; seq=$2; runid=$3; head=$4; n=$5; pfile=$6; sup=$7; wrapper=$8; shift 8
+const SEQUENCE_START = String.raw`root=$1; seq=$2; runid=$3; head=$4; n=$5; pfile=$6; dirs=$7; sup=$8; wrapper=$9
+shift 9
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
 fi
 now=$(date +%s)
 tmo=; py3=; git=
-for t in /usr/bin/timeout /bin/timeout; do [ -x "$t" ] && { tmo=$t; break; }; done
-for t in /usr/bin/python3 /bin/python3; do [ -x "$t" ] && { py3=$t; break; }; done
-for t in /usr/bin/git /bin/git; do [ -x "$t" ] && { git=$t; break; }; done
+for d in $dirs; do [ -z "$tmo" ] && [ -x "$d/timeout" ] && tmo=$d/timeout; done
+for d in $dirs; do [ -z "$py3" ] && [ -x "$d/python3" ] && py3=$d/python3; done
+for d in $dirs; do [ -z "$git" ] && [ -x "$d/git" ] && git=$d/git; done
 [ -n "$tmo" ] && [ -n "$py3" ] && [ -n "$git" ] || { echo NOTOOLS; exit 0; }
 ps=0; if [ -r "$pfile" ]; then read ps < "$pfile"; fi
 case $ps in 1|2|3) ;; *) echo NOPTRACE; exit 0;; esac
 { (umask 077; mkdir -p -- "$root") 2>/dev/null && [ -d "$root" ] && [ -w "$root" ]; } || { echo ROOT; exit 0; }
 ulimit -c 0
-i=0
-while [ "$i" -lt "$n" ]; do
-  read k || { echo ERROR; exit 0; }
-  case $k in ''|*[!0-9a-f]*) echo ERROR; exit 0;; esac
-  [ "$(printf %s "$k" | wc -c)" -eq 64 ] || { echo ERROR; exit 0; }
-  eval "k$i=\$k"
-  i=$((i + 1))
-done
 walk() { _n=$1; shift; SUM=0; _i=0
   while [ "$_i" -lt "$_n" ]; do _s=$2; _c=$3; shift 3; SUM=$((SUM + _s)); while [ "$_c" -gt 0 ]; do shift; _c=$((_c - 1)); done; _i=$((_i + 1)); done
   WT=$1; }
@@ -131,12 +135,22 @@ walk "$n" "$@"
 sdir=$root/$seq
 deadline=$((now + SUM + 60))
 if mkdir -m 700 -- "$sdir" 2>/dev/null; then
-  if ! { printf '%s %s %s %s %s\n' "$now" "$deadline" "$runid" "$n" "$WT" >"$sdir/meta.tmp" && mv "$sdir/meta.tmp" "$sdir/meta"; }; then
+  if ! { printf '%s %s %s\n' "$now" "$deadline" "$runid" >"$sdir/meta.tmp" && mv "$sdir/meta.tmp" "$sdir/meta"; } ||
+     ! { printf '%s %s\n' "$n" "$WT" >"$sdir/plan.tmp" && mv "$sdir/plan.tmp" "$sdir/plan"; }; then
     rm -rf -- "$sdir"; echo ERROR; exit 0
   fi
-  { i=0; while [ "$i" -lt "$n" ]; do eval "kk=\$k$i"; printf '%s\n' "$kk"; i=$((i + 1)); done; } |
+  exec 3<&0
+  {
+    i=0
+    while [ "$i" -lt "$n" ]; do
+      read key <&3 || exit 1
+      case $key in ''|*[!0-9a-f]*) exit 1;; esac
+      printf '%s\n' "$key"
+      i=$((i + 1))
+    done
+  } 2>/dev/null |
     setsid sh -c "$sup" fleet-gate-seq "$sdir" "$root" "$seq" "$runid" "$head" "$n" "$pfile" "$tmo" "$py3" "$git" "$wrapper" "$@" >/dev/null 2>&1 &
-  i=0; while [ "$i" -lt "$n" ]; do eval "unset k$i"; i=$((i + 1)); done
+  exec 3<&-
   echo "RUNNING $now $deadline"
   exit 0
 fi
@@ -228,6 +242,7 @@ export function sequenceStartArgs(
   request: SequenceStartRequest,
   root: string,
   ptraceScopeFile: string,
+  toolDirs: readonly string[] = SEQUENCE_TRUSTED_TOOL_DIRS,
 ): { readonly argv: readonly string[]; readonly input: string } {
   const spec: string[] = [];
   for (const command of request.commands) {
@@ -245,6 +260,7 @@ export function sequenceStartArgs(
       request.headSha,
       String(request.commands.length),
       ptraceScopeFile,
+      toolDirs.join(' '),
       SEQUENCE_SUPERVISOR,
       SEQUENCE_WRAPPER,
       ...spec,
