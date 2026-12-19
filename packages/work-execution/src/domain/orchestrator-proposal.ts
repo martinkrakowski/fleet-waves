@@ -82,8 +82,6 @@ export type OrchestratorProposalParseResult =
       readonly proposals: readonly OrchestratorProposal[];
       readonly reasoning: string;
       readonly watchNext: string | null;
-      /** Acknowledgements whose id text does not have the finding id shape; dropped, never refusing the answer. */
-      readonly droppedAcks: number;
     }
   | { readonly ok: false; readonly reason: OrchestratorProposalRefusalReason };
 
@@ -294,21 +292,6 @@ function checkFindingId(value: unknown): StringCheck {
   return { ok: true, value };
 }
 
-/**
- * An acknowledgement item whose `id` is a string that fails the finding id shape. Only `acks` may be dropped this way
- * (a free-text id from the model must not discard the rest of the answer). DECIDED: such an item is dropped and counted
- * even when its reason is empty or malformed as well, because the id is read first and the item is then not an
- * acknowledgement of any finding; a missing or non-string id, an item that is not a plain object (or a hostile one),
- * and every other kind still refuse the whole answer.
- */
-function hasMisshapenAckId(item: unknown): boolean {
-  if (!isRecord(item)) {
-    return false;
-  }
-  const id = item['id'];
-  return typeof id === 'string' && !checkFindingId(id).ok;
-}
-
 function checkEscalationText(value: unknown): StringCheck {
   if (typeof value !== 'string' || value.length === 0 || containsControlCharacter(value)) {
     return refuse('malformed-item');
@@ -439,7 +422,7 @@ function checkWatchNext(value: unknown): Success<string | null> | Refusal {
 /** Map the decoded object, keyed by kind, to typed proposals; every list key is required. */
 function parseKeyedProposals(
   decoded: unknown,
-): Success<{ proposals: OrchestratorProposal[]; watchNext: string | null; droppedAcks: number }> | Refusal {
+): Success<{ proposals: OrchestratorProposal[]; watchNext: string | null }> | Refusal {
   if (!isRecord(decoded)) {
     return refuse('malformed-item');
   }
@@ -448,17 +431,12 @@ function parseKeyedProposals(
     return refuse('unknown-key');
   }
   const proposals: OrchestratorProposal[] = [];
-  let droppedAcks = 0;
   for (const kind of WIRE_KINDS) {
     const list = decoded[kind];
     if (!Array.isArray(list)) {
       return refuse('malformed-item');
     }
     for (const item of list) {
-      if (kind === 'acks' && hasMisshapenAckId(item)) {
-        droppedAcks += 1;
-        continue;
-      }
       const parsed = parseProposalItem(kind, item);
       if (!parsed.ok) {
         return parsed;
@@ -473,7 +451,7 @@ function parseKeyedProposals(
   if (!watchNext.ok) {
     return watchNext;
   }
-  return { ok: true, value: { proposals, watchNext: watchNext.value, droppedAcks } };
+  return { ok: true, value: { proposals, watchNext: watchNext.value } };
 }
 
 function isWireKind(value: string): value is WireKind {
@@ -530,7 +508,6 @@ export function parseOrchestratorProposals(
       proposals: Object.freeze(keyed.value.proposals),
       reasoning: location.value.reasoning,
       watchNext: keyed.value.watchNext,
-      droppedAcks: keyed.value.droppedAcks,
     };
   } catch {
     return refuse('malformed-input');

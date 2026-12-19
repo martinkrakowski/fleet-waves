@@ -566,6 +566,26 @@ describe('orchestrator redaction exception boundaries', () => {
     expect(result.text).toContain('[redacted:long-hex]');
   });
 
+  it('keeps a commit id only when the whole label is a commit field name', () => {
+    const value = 'c'.repeat(40);
+    for (const label of ['not a commit ', 'see the head ', 'precommit=', 'x-sha: ']) {
+      const result = redactOrchestratorText(`${label}${value}`, 4096);
+      expect(result.text, label).toBe(`${label}[redacted:long-hex]`);
+    }
+    for (const label of ['commit ', 'merge_sha: ', '"sha": "', '- commit ', 'previous head=', 'the merge sha: ']) {
+      expect(redactOrchestratorText(`${label}${value}`, 4096).text, label).toBe(`${label}${value}`);
+    }
+  });
+
+  it('hides the user part of a URL that follows another URL in the same word', () => {
+    const password = ['pa', 'ss(w)'].join('');
+    for (const lead of ['https://example/path?next=', 'https://example/', 'https://example#', 'https://host:80/a,']) {
+      const result = redactOrchestratorText(`${lead}https://admin:${password}@host`, 4096);
+      expect(result.text, lead).not.toContain(password);
+      expect(result.redactions, lead).toBe(1);
+    }
+  });
+
   it('hides a URL password that contains a path, query or fragment delimiter', () => {
     for (const delimiter of ['/', '?', '#']) {
       const password = `Pa${delimiter}ss`;
@@ -900,7 +920,7 @@ describe('orchestrator redaction of real day-state prose', () => {
     const sha40 = '0123456789abcdef0123456789abcdef01234567';
     const line = (index: number): string =>
       `${String(index).padStart(3, '0')} 2026-12-19T10:${String(index % 60).padStart(2, '0')}:05Z PR #${2300 + index} ` +
-      `head ${sha40.slice(0, 7)} commit ${sha40} run-${'01MA4ZNEDV8GGPC0AY7KTSDWAD'} wo-fleet-v2-ot-domain-2-1219b ` +
+      `head ${sha40.slice(0, 7)}; commit ${sha40} run-${'01MA4ZNEDV8GGPC0AY7KTSDWAD'} wo-fleet-v2-ot-domain-2-1219b ` +
       `edited packages/work-execution/src/domain/orchestrator-redaction.ts, CI green, next: review.\n`;
     let text = '';
     for (let index = 0; text.length < 8192; index += 1) {

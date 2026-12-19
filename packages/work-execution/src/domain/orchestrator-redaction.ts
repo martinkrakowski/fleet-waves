@@ -472,20 +472,18 @@ function consumeUrlRemainder(text: string, start: number): UrlRemainder {
 
 /**
  * The URL text at the scan position: the characters up to the next whitespace (or the 4096-character limit), with
- * the last at sign and the first user-info colon among them. The colon counts only before the first `/`, `?` or `#`,
- * so a path that happens to contain a colon and an at sign is not a credential. One scan serves every `://` inside
- * the run, so many openers read each character a constant number of times.
+ * the last at sign among them. One scan serves every `://` inside the run, so many openers read each character a
+ * constant number of times. The user-info colon depends on the opener and is read apart (`userInfoColonAt`).
  */
 interface UrlScanState {
   from: number;
   end: number;
   lastAt: number;
-  colon: number;
   limited: boolean;
 }
 
 function newUrlScanState(): UrlScanState {
-  return { from: -1, end: -1, lastAt: -1, colon: -1, limited: false };
+  return { from: -1, end: -1, lastAt: -1, limited: false };
 }
 
 /** Whether a character ends the user-info part of a URL. */
@@ -499,26 +497,36 @@ function authoritySegmentAt(text: string, start: number, state: UrlScanState): U
   }
   let index = start;
   let lastAt = -1;
-  let colon = -1;
-  let delimiterSeen = false;
   const limit = start + MAX_URL_SEARCH_LENGTH;
   while (index < text.length && index < limit && !isAssignmentWhitespace(text.charAt(index))) {
-    const character = text.charAt(index);
-    if (character === '@') {
+    if (text.charAt(index) === '@') {
       lastAt = index;
-    } else if (isAuthorityDelimiter(character)) {
-      delimiterSeen = true;
-    } else if (character === ':' && !delimiterSeen && colon < 0) {
-      colon = index;
     }
     index += 1;
   }
   state.from = start;
   state.end = index;
   state.lastAt = lastAt;
-  state.colon = colon;
   state.limited = index >= limit && index < text.length && !isAssignmentWhitespace(text.charAt(index));
   return state;
+}
+
+/**
+ * The user-info colon of the URL that starts at `start`: the first colon before any `/`, `?` or `#`, so a path that
+ * happens to contain a colon and an at sign is not a credential. Every `://` holds a colon, so one opener's read
+ * stops there at the latest and the reads of different openers never overlap.
+ */
+function userInfoColonAt(text: string, start: number, end: number): number {
+  for (let index = start; index < end; index += 1) {
+    const character = text.charAt(index);
+    if (character === ':') {
+      return index;
+    }
+    if (isAuthorityDelimiter(character)) {
+      return -1;
+    }
+  }
+  return -1;
 }
 
 /**
@@ -538,12 +546,13 @@ function consumeCredentialUrl(text: string, start: number, state: UrlScanState):
     }
     return { end: segment.end, matched: true, overlong: false, limited: true };
   }
-  if (segment.colon < start || segment.colon >= segment.lastAt) {
+  const colon = userInfoColonAt(text, start, segment.end);
+  if (colon < 0 || colon >= segment.lastAt) {
     return { end: start, matched: false, overlong: false };
   }
   if (
-    segment.colon - start > MAX_URL_USERNAME_LENGTH ||
-    segment.lastAt - segment.colon - 1 > MAX_URL_PASSWORD_LENGTH
+    colon - start > MAX_URL_USERNAME_LENGTH ||
+    segment.lastAt - colon - 1 > MAX_URL_PASSWORD_LENGTH
   ) {
     return { end: segment.end, matched: true, overlong: true };
   }
@@ -887,7 +896,10 @@ function readFieldLabel(text: string, valueStart: number): string | null {
     skipBlanks();
   }
   // A label may stand with an operator (`sha: <id>`) or in plain prose directly before the id (`commit <id>`).
+  let labelCharacter = /[A-Za-z0-9 _-]/;
   if (text.charAt(index) === ':' || text.charAt(index) === '=') {
+    // With an operator the label is the one key word before it; in prose it is the whole run of words.
+    labelCharacter = /[A-Za-z0-9_-]/;
     index -= 1;
     skipBlanks();
     if (text.charAt(index) === '"' || text.charAt(index) === "'") {
@@ -897,7 +909,7 @@ function readFieldLabel(text: string, valueStart: number): string | null {
     return null;
   }
   const labelEnd = index + 1;
-  while (index >= floor && /[A-Za-z0-9 _-]/.test(text.charAt(index))) {
+  while (index >= floor && labelCharacter.test(text.charAt(index))) {
     index -= 1;
   }
   if (floor > 0 && index < floor) {
@@ -921,7 +933,7 @@ function isLabelledCommitId(text: string, valueStart: number, length: number): b
     return false;
   }
   const normalized = normalizeFieldName(label);
-  return COMMIT_FIELD_NAMES.some((field) => normalized === field || normalized.endsWith(` ${field}`));
+  return COMMIT_FIELD_NAMES.some((field) => normalized === field);
 }
 
 /** One exact id-prefix exception of the long-hex rule. */
