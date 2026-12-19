@@ -36,7 +36,12 @@ import { CAPACITY_RELEASE_STATES } from '../../domain/value-objects/AttemptState
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { ForgeAncestryPort } from '../ports/out/ForgeAncestryPort.out-port.js';
-import type { ForgeReadPort, PullRequestSnapshot } from '../ports/out/ForgeReadPort.out-port.js';
+import type {
+  ForgeReadPort,
+  PullRequestSnapshot,
+  ReadPullRequestBodyRequest,
+  ReadPullRequestBodyResult,
+} from '../ports/out/ForgeReadPort.out-port.js';
 import type {
   CloseWorkOrderRefusal,
 } from '../ports/in/CloseWorkOrderPort.in-port.js';
@@ -51,15 +56,10 @@ import type { CloseWorkOrderPort as CloseWorkOrderPortContract } from '../ports/
 import type { WorkOrderHoldFactsDeps } from './work-order-hold-facts.js';
 
 /** The body read of one pull request: the forge, not the caller, names the work order. */
-export interface CloseWorkOrderPullRequestBodyRequest {
-  readonly pullRequestNumber: number;
-  readonly repository?: { readonly owner: string; readonly repo: string };
-}
+export type CloseWorkOrderPullRequestBodyRequest = ReadPullRequestBodyRequest;
 
 /** The body answer; an unreadable body is unavailable, never an empty body. */
-export type CloseWorkOrderPullRequestBodyResult =
-  | { readonly outcome: 'found'; readonly body: string }
-  | { readonly outcome: 'unavailable'; readonly reason: string };
+export type CloseWorkOrderPullRequestBodyResult = ReadPullRequestBodyResult;
 
 /**
  * The forge reads the close verifies against. The body read and the ancestry
@@ -67,12 +67,8 @@ export type CloseWorkOrderPullRequestBodyResult =
  * transition (`pr-unverifiable`) instead of pretending it proved the order.
  */
 export type CloseWorkOrderForgeRead = Pick<ForgeReadPort, 'readPullRequest'> &
-  Partial<Pick<ForgeReadPort, 'readPullRequestChangedFiles' | 'readBaseBranchCiState'>> &
-  Partial<Pick<ForgeAncestryPort, 'containsCommit'>> & {
-    readonly readPullRequestBody?: (
-      request: CloseWorkOrderPullRequestBodyRequest,
-    ) => Promise<CloseWorkOrderPullRequestBodyResult>;
-  };
+  Partial<Pick<ForgeReadPort, 'readPullRequestChangedFiles' | 'readBaseBranchCiState' | 'readPullRequestBody'>> &
+  Partial<Pick<ForgeAncestryPort, 'containsCommit'>>;
 
 /** The reads and writes the close needs; narrowed so composition supplies only what it has. */
 export interface CloseWorkOrderDependencies {
