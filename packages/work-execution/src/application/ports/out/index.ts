@@ -51,6 +51,7 @@ export * from "./DrainFactsPort.out-port.js";
 export * from "./ExecutionJournalPort.out-port.js";
 export * from "./ExecutionObservationPort.out-port.js";
 export * from "./ExecutionRunnerPort.out-port.js";
+export * from "./FanOutPlanRepositoryPort.out-port.js";
 export * from "./FindingsLogPort.out-port.js";
 export * from "./ForgeActionPort.out-port.js";
 export * from "./ForgeAncestryPort.out-port.js";

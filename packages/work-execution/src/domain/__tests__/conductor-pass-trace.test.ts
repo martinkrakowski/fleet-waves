@@ -128,6 +128,95 @@ describe('readConductorPassTrace', () => {
     }
   });
 
+  it('keeps a journalRefusal token on a stored step', () => {
+    const read = readConductorPassTrace(
+      validRecord({
+        runs: [
+          {
+            runId: RUN_ID,
+            report: { outcome: 'advanced', steps: [validStep({ journalRefusal: 'duplicate-key' })] },
+          },
+        ],
+      }),
+    );
+    expect(read.ok).toBe(true);
+    if (read.ok) {
+      const report = read.record.runs[0]!.report;
+      expect(report.outcome).toBe('advanced');
+      if (report.outcome === 'advanced') {
+        expect(report.steps[0]).toEqual({ outcome: 'entered', state: 'running', journalRefusal: 'duplicate-key' });
+      }
+    }
+  });
+
+  it('refuses a step whose journalRefusal is not a token', () => {
+    for (const value of [42, null, '', true, 'Duplicate-Key', 'has spaces', '/var/lib/journal', '__proto__']) {
+      expect(
+        readConductorPassTrace(
+          validRecord({
+            runs: [{ runId: RUN_ID, report: { outcome: 'advanced', steps: [validStep({ journalRefusal: value })] } }],
+          }),
+        ),
+      ).toEqual({ ok: false, reason: 'malformed' });
+    }
+  });
+
+  it('refuses a step whose journalRefusal is a hostile shape without throwing', () => {
+    const throwing = validStep();
+    Object.defineProperty(throwing, 'journalRefusal', {
+      get() {
+        throw new Error('boom');
+      },
+      enumerable: true,
+    });
+    const throwingRecord = validRecord({
+      runs: [{ runId: RUN_ID, report: { outcome: 'advanced', steps: [throwing] } }],
+    });
+    expect(() => readConductorPassTrace(throwingRecord)).not.toThrow();
+    expect(readConductorPassTrace(throwingRecord)).toEqual({ ok: false, reason: 'malformed' });
+
+    const proxied = new Proxy(validStep(), {
+      get(target, property) {
+        if (property === 'journalRefusal') {
+          return new Proxy({}, { get: () => 'duplicate-key' });
+        }
+        return Reflect.get(target, property);
+      },
+    });
+    expect(
+      readConductorPassTrace(
+        validRecord({ runs: [{ runId: RUN_ID, report: { outcome: 'advanced', steps: [proxied] } }] }),
+      ),
+    ).toEqual({ ok: false, reason: 'malformed' });
+  });
+
+  it('a record without journalRefusal still reads unchanged', () => {
+    const read = readConductorPassTrace(validRecord());
+    expect(read.ok).toBe(true);
+    if (read.ok) {
+      expect(read.record.runs[0]!.report).toEqual({
+        outcome: 'advanced',
+        steps: [{ outcome: 'entered', state: 'running' }],
+      });
+      const report = read.record.runs[0]!.report;
+      if (report.outcome === 'advanced') {
+        expect(Object.hasOwn(report.steps[0]!, 'journalRefusal')).toBe(false);
+      }
+    }
+    const undefinedField = readConductorPassTrace(
+      validRecord({
+        runs: [{ runId: RUN_ID, report: { outcome: 'advanced', steps: [validStep({ journalRefusal: undefined })] } }],
+      }),
+    );
+    expect(undefinedField.ok).toBe(true);
+    if (undefinedField.ok) {
+      const report = undefinedField.record.runs[0]!.report;
+      if (report.outcome === 'advanced') {
+        expect(report.steps[0]).toEqual({ outcome: 'entered', state: 'running' });
+      }
+    }
+  });
+
   it('caps steps at 8', () => {
     const nineSteps = Array.from({ length: 9 }, () => validStep());
     expect(readConductorPassTrace(validRecord({ runs: [{ runId: RUN_ID, report: { outcome: 'advanced', steps: nineSteps } }] }))).toEqual({
@@ -250,6 +339,37 @@ describe('conductorPassTraceOf', () => {
       });
       expect(read.record.runs[1]!.report).toEqual({ outcome: 'skipped', reason: 'lease-held' });
       expect(read.record.runs[2]!.report).toEqual({ outcome: 'resume-refused', reason: 'save-refused' });
+    }
+  });
+
+  it('conductorPassTraceOf carries the journalRefusal of a refused step into the trace', () => {
+    const read = conductorPassTraceOf(
+      {
+        passId: 'pass-1',
+        nowIso: NOW,
+        holderId: 'driver-x',
+        halted: false,
+        progressed: true,
+        runs: [
+          {
+            runId: RUN_ID,
+            outcome: 'advanced',
+            steps: [{ outcome: 'refused', reason: 'journal-refused', journalRefusal: 'result-after-final' }],
+          },
+        ],
+        attention: [],
+      },
+      { maxActiveRuns: 1, passConcurrency: 1, dispatchStaggerMs: 20000 },
+    );
+    expect(read.ok).toBe(true);
+    if (read.ok) {
+      const report = read.record.runs[0]!.report;
+      expect(report.outcome).toBe('advanced');
+      if (report.outcome === 'advanced') {
+        expect(report.steps).toEqual([
+          { outcome: 'refused', reason: 'journal-refused', journalRefusal: 'result-after-final' },
+        ]);
+      }
     }
   });
 
