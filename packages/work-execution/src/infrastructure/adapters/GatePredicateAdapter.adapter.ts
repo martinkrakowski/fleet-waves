@@ -88,7 +88,7 @@ import type {
 } from '@fleet/evidence-and-acceptance';
 import { MAX_GATE_ARGV_ENTRIES, MAX_GATE_ARG_CHARACTERS, MAX_GATE_COMMANDS, gateCommandPredicateName, isShellTestRunnerArgv } from '../../domain/value-objects/AcceptanceSpec.vo.js';
 import type { GateCommand } from '../../domain/value-objects/AcceptanceSpec.vo.js';
-import { isCiOrderedGatePhaseCommandList } from '../../domain/gate-phases.js';
+import { classifyGateCommandPhase, isCiOrderedGatePhaseCommandList } from '../../domain/gate-phases.js';
 import {
   invokesPackageScript,
   isBaseScopedGateCommand,
@@ -141,6 +141,17 @@ export interface GatePredicateAdapterOptions {
   readonly gatePassBudgetMs?: number;
   /** The sleep of the settle; default a `setTimeout` promise. Tests inject a fake clock. */
   readonly gateSleep?: (ms: number) => Promise<void>;
+  /**
+   * Extra waiting for a fast-phase command of a CI-ordered list: after the first settle read answers `running`
+   * the call keeps waiting in short steps, so short commands follow one another inside one call. Three bounds:
+   * the most one command is waited for in total (default 45000, 0 to 120000, the first settle included), the most
+   * one gate run spends on the extra waiting in one call (default 60000, 0 to 300000) and the most the adapter
+   * spends in one pool window across all runs (default 180000, 0 to 600000). 0 turns it off; a value that is not
+   * a finite number is the default.
+   */
+  readonly fastSettleCommandMs?: number;
+  readonly fastSettleRunMs?: number;
+  readonly fastSettlePoolMs?: number;
 }
 
 /**
@@ -326,6 +337,10 @@ interface DetachedGateContext {
   readonly passDeadlineMs: number;
   /** Settle chains (start, sleep, read) begun by this call; capped at `MAX_SETTLE_STARTS_PER_PASS`. */
   settleStarts: number;
+  /** FASTSETTLE: milliseconds this call has spent on the extra waiting. */
+  fastSettleSpentMs: number;
+  /** FASTSETTLE: set when a settle read failed, hung or came late; no further extra waiting in this call. */
+  settleStopped: boolean;
 }
 
 /** A detached job still running (or waiting for a start slot): the caller reports `pending`. */
@@ -341,6 +356,20 @@ const MIN_SETTLE_SLEEP_MS = 500;
 const DEFAULT_GATE_SETTLE_MS = 10000;
 const MAX_GATE_SETTLE_MS = 30000;
 const DEFAULT_GATE_PASS_BUDGET_MS = 180000;
+/** FASTSETTLE: one extra waiting step, the defaults and ceilings of the three bounds, and the pool window. */
+const FAST_SETTLE_STEP_MS = 5000;
+const DEFAULT_FAST_SETTLE_COMMAND_MS = 45000;
+const MAX_FAST_SETTLE_COMMAND_MS = 120000;
+const DEFAULT_FAST_SETTLE_RUN_MS = 60000;
+const MAX_FAST_SETTLE_RUN_MS = 300000;
+const DEFAULT_FAST_SETTLE_POOL_MS = 180000;
+const MAX_FAST_SETTLE_POOL_MS = 600000;
+const FAST_SETTLE_WINDOW_MS = 600000;
+
+/** A bound read leniently: a finite number within 0..max, else the default. */
+function readFastSettleBound(value: unknown, fallback: number, max: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.min(value, max) : fallback;
+}
 /** Yarn's marker that the worktree's dependencies are installed (node-modules linker). */
 const YARN_STATE_FILE = join('node_modules', '.yarn-state.yml');
 const YARN_INSTALL_ARGV: readonly string[] = ['yarn', 'install', '--immutable'];
@@ -1195,6 +1224,11 @@ export class GatePredicateAdapter implements GatePredicatePort {
   private readonly gateSettleMs: number;
   private readonly gatePassBudgetMs: number;
   private readonly gateSleep: (ms: number) => Promise<void>;
+  private readonly fastSettleCommandMs: number;
+  private readonly fastSettleRunMs: number;
+  private readonly fastSettlePoolMs: number;
+  /** FASTSETTLE: the one pool every run gated through this adapter draws from; refilled when its window is over. */
+  private fastSettlePool = { windowStartMs: 0, spentMs: 0 };
   /** One budget per host, shared by every lane gated through this adapter. */
   private readonly budgets = new Map<string, GateSlotBudget>();
   /** PF1: in-memory, bounded caches of the batched receipt-input probes (never on disk, failures never stored). */
@@ -1232,6 +1266,13 @@ export class GatePredicateAdapter implements GatePredicatePort {
       typeof budgetMs === 'number' && Number.isFinite(budgetMs) && budgetMs >= 1000
         ? budgetMs
         : DEFAULT_GATE_PASS_BUDGET_MS;
+    this.fastSettleCommandMs = readFastSettleBound(
+      options.fastSettleCommandMs,
+      DEFAULT_FAST_SETTLE_COMMAND_MS,
+      MAX_FAST_SETTLE_COMMAND_MS,
+    );
+    this.fastSettleRunMs = readFastSettleBound(options.fastSettleRunMs, DEFAULT_FAST_SETTLE_RUN_MS, MAX_FAST_SETTLE_RUN_MS);
+    this.fastSettlePoolMs = readFastSettleBound(options.fastSettlePoolMs, DEFAULT_FAST_SETTLE_POOL_MS, MAX_FAST_SETTLE_POOL_MS);
     this.gateSleep =
       typeof options.gateSleep === 'function'
         ? options.gateSleep
@@ -1555,7 +1596,14 @@ export class GatePredicateAdapter implements GatePredicatePort {
       polledThisPass: new Map(),
       passDeadlineMs: this.nowMs() + this.gatePassBudgetMs,
       settleStarts: 0,
+      fastSettleSpentMs: 0,
+      settleStopped: false,
     };
+  }
+
+  /** FASTSETTLE: a command of a CI-ordered list that is not classified `slow` (an unclassified one counts as fast). */
+  private isFastSettleCommand(commands: readonly GateCommand[], command: GateCommand): boolean {
+    return isCiOrderedGatePhaseCommandList(commands) && classifyGateCommandPhase(command.argv) !== 'slow';
   }
 
   /**
@@ -1569,7 +1617,8 @@ export class GatePredicateAdapter implements GatePredicatePort {
   private async settleRead(
     detached: DetachedGateContext,
     request: DetachedPollRequest,
-  ): Promise<DetachedPollResult | null> {
+    keepOnRunning = false,
+  ): Promise<DetachedPollResult | 'running' | null> {
     if (this.gateSettleMs === 0 || detached.settleStarts >= MAX_SETTLE_STARTS_PER_PASS) {
       return null;
     }
@@ -1581,9 +1630,24 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return null;
     }
     detached.settleStarts += 1;
+    return this.settleStep(detached, request, sleepMs, keepOnRunning);
+  }
+
+  /**
+   * One settle step: sleep, then one read of the job. `done` is the verified answer; `running` only when
+   * `keepOnRunning` and the job still runs; anything else (a throw, a hung or late read, a non-final answer
+   * without `keepOnRunning`) is null and, as before, stops every further settle of this call.
+   */
+  private async settleStep(
+    detached: DetachedGateContext,
+    request: DetachedPollRequest,
+    sleepMs: number,
+    keepOnRunning: boolean,
+  ): Promise<DetachedPollResult | 'running' | null> {
     const timers: ReturnType<typeof setTimeout>[] = [];
     const stop = (): null => {
       detached.settleStarts = MAX_SETTLE_STARTS_PER_PASS;
+      detached.settleStopped = true;
       return null;
     };
     const raceTimer = (ms: number): Promise<null> =>
@@ -1604,15 +1668,67 @@ export class GatePredicateAdapter implements GatePredicatePort {
       read.catch(() => undefined);
       const answer = await Promise.race([read, raceTimer(readBudgetMs)]);
       // A read that completes after the deadline is never accepted.
-      if (answer === null || answer.state !== 'done' || this.nowMs() > detached.passDeadlineMs) {
+      if (answer === null || this.nowMs() > detached.passDeadlineMs) {
         return stop();
       }
-      return answer;
+      if (answer.state === 'done') {
+        return answer;
+      }
+      return keepOnRunning && answer.state === 'running' ? 'running' : stop();
     } catch {
       return null;
     } finally {
       for (const timer of timers) {
         clearTimeout(timer);
+      }
+    }
+  }
+
+  /**
+   * FASTSETTLE: what is left of the three bounds for one more step of a command that has already spent
+   * `commandExtraMs` of its own extra waiting. The pool is read and charged synchronously (no await between the
+   * check and the charge), so runs of one pass cannot overspend it; a window that is over starts empty.
+   */
+  private fastSettleAllowanceMs(detached: DetachedGateContext, commandExtraMs: number): number {
+    const now = this.nowMs();
+    if (this.fastSettlePool.windowStartMs === 0 || now - this.fastSettlePool.windowStartMs >= FAST_SETTLE_WINDOW_MS) {
+      this.fastSettlePool = { windowStartMs: now, spentMs: 0 };
+    }
+    return Math.min(
+      this.fastSettleCommandMs - this.gateSettleMs - commandExtraMs,
+      this.fastSettleRunMs - detached.fastSettleSpentMs,
+      this.fastSettlePoolMs - this.fastSettlePool.spentMs,
+    );
+  }
+
+  /**
+   * FASTSETTLE: after the first settle left a fast command running, keep waiting in steps of at most
+   * `FAST_SETTLE_STEP_MS` until it is done, a bound is used up or the call's deadline is near. Returns the verified
+   * `done` answer or null (the job stays pending, as today). Never used for a slow command or the install.
+   */
+  private async fastSettleRead(
+    detached: DetachedGateContext,
+    request: DetachedPollRequest,
+  ): Promise<DetachedPollResult | null> {
+    if (this.gateSettleMs === 0 || detached.settleStopped) {
+      return null;
+    }
+    let commandExtraMs = 0;
+    for (;;) {
+      const sleepMs = Math.min(
+        FAST_SETTLE_STEP_MS,
+        this.fastSettleAllowanceMs(detached, commandExtraMs),
+        detached.passDeadlineMs - this.nowMs() - SETTLE_READ_RESERVE_MS,
+      );
+      if (!(sleepMs >= MIN_SETTLE_SLEEP_MS)) {
+        return null;
+      }
+      commandExtraMs += sleepMs;
+      detached.fastSettleSpentMs += sleepMs;
+      this.fastSettlePool.spentMs += sleepMs;
+      const step = await this.settleStep(detached, request, sleepMs, true);
+      if (step !== 'running') {
+        return step;
       }
     }
   }
@@ -1629,7 +1745,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     role: string,
     worktreePath: string,
     argv: readonly string[],
-    options: { readonly timeoutMs: number; readonly maxBufferBytes: number },
+    options: { readonly timeoutMs: number; readonly maxBufferBytes: number; readonly fastSettle?: boolean },
   ): Promise<{ readonly run: CommandRunResult; readonly elapsedMs: number | null } | typeof JOB_PENDING> {
     if (detached === undefined) {
       return {
@@ -1696,7 +1812,14 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // The settle holds this gate-slot budget turn for at most `gateSettleMs` plus the bounded read; a long
     // command costs at most one settle wait, at its start.
     if (polled.state === 'running' && known === undefined && role !== 'install') {
-      const settled = await this.settleRead(detached, startRequest);
+      let settled: DetachedPollResult | 'running' | null = await this.settleRead(
+        detached,
+        startRequest,
+        options.fastSettle === true,
+      );
+      if (settled === 'running') {
+        settled = await this.fastSettleRead(detached, startRequest);
+      }
       if (settled !== null && settled.state === 'done') {
         polled = settled;
       }
@@ -1894,7 +2017,16 @@ export class GatePredicateAdapter implements GatePredicatePort {
           );
         }
         const run = await budget.run(() =>
-          this.runCommand(executor, request.worktreePath, command, index, gateSlot, ciRunState, request.baseCommit),
+          this.runCommand(
+            executor,
+            request.worktreePath,
+            command,
+            index,
+            gateSlot,
+            ciRunState,
+            request.baseCommit,
+            this.isFastSettleCommand(request.spec.commands, command),
+          ),
         );
         return run.ok
           ? run.value
@@ -2389,6 +2521,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     gateSlot: GateSlotConfiguration | undefined,
     ciRunState: CiGateRunState,
     baseCommit: string,
+    fastSettle: boolean,
   ): Promise<GatePredicateResult> {
     let started = this.nowMs();
     const name = commandName(command, index);
@@ -2467,7 +2600,11 @@ export class GatePredicateAdapter implements GatePredicatePort {
           retryRole(index, attempt),
           worktreePath,
           argv,
-          { timeoutMs: effectiveTimeoutMs, maxBufferBytes: this.maxOutputBytes },
+          {
+            timeoutMs: effectiveTimeoutMs,
+            maxBufferBytes: this.maxOutputBytes,
+            fastSettle,
+          },
         );
         if (ran === JOB_PENDING) {
           return {
