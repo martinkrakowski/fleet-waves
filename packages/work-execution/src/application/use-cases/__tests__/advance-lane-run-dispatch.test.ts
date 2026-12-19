@@ -1020,6 +1020,60 @@ describe('AdvanceLaneRunUseCase dispatch, prepare and cancel acts (K4-5)', () =>
     expect(after).toEqual({ outcome: 'entered', state: 'stopped' });
   });
 
+  it('a cancel decision settles capacity-held, cancel-refused and cancel-changed from the cancel port answer', async () => {
+    const cases: readonly {
+      readonly answer: CancelPreparedAttemptResult;
+      readonly result: 'cancelled-unstarted' | 'refused';
+      readonly reasonCode: LaneRunResultReasonCode;
+    }[] = [
+      {
+        answer: { outcome: 'cancelled', attempt: attemptFixture(), capacity: 'held' },
+        result: 'cancelled-unstarted',
+        reasonCode: 'capacity-held',
+      },
+      {
+        answer: { outcome: 'refused', reason: 'not-prepared' },
+        result: 'refused',
+        reasonCode: 'cancel-refused',
+      },
+      {
+        answer: { outcome: 'refused', reason: 'changed' },
+        result: 'refused',
+        reasonCode: 'cancel-changed',
+      },
+    ];
+    for (const testCase of cases) {
+      const harness = await makeHarness(runRecord(), [attemptFixture()]);
+      harness.setCancelAnswer(testCase.answer);
+      const stopBuilt = laneRunStopKey(RUN_ID, 'web');
+      expect(stopBuilt.ok).toBe(true);
+      if (!stopBuilt.ok) {
+        throw new Error('fixture must build a stop key');
+      }
+      const stopEntry = {
+        ...laneRunIntentEntry(harness.deps.newUlid(), RUN_ID, stopBuilt.key, null, NOW),
+        mode: 'graceful' as const,
+        expectedRevision: 1,
+      };
+      const stopAppended = await harness.runJournal.append(stopEntry);
+      expect(stopAppended.outcome).toBe('appended');
+      const key = RUN_ID + '/r0/stop/0';
+      const cancelled = await advance(harness);
+      expect(cancelled).toEqual({
+        outcome: 'acted',
+        step: 'stop',
+        key,
+        result: testCase.result,
+        reasonCode: testCase.reasonCode,
+      });
+      expect(harness.cancelRequests).toHaveLength(1);
+      const entries = await harness.runJournal.listForKey(key);
+      const results = entries.filter((entry) => entry.kind === 'result');
+      expect(results).toHaveLength(1);
+      expect(results[0]).toMatchObject({ outcome: testCase.result, reasonCode: testCase.reasonCode });
+    }
+  });
+
   it('test 11: without a dispatch port the act is not-wired and writes nothing', async () => {
     const harness = await makeHarness(runRecord(), [attemptFixture()], { wireDispatch: false });
     await admit(harness, 'attempt-example-1');
