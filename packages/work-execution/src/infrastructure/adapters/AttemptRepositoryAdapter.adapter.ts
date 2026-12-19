@@ -109,6 +109,28 @@ function copyHandoff(record: AttemptRecord): AttemptRecord {
   return { ...record, handoff: { ...handoff, laneHost: { ...handoff.laneHost } } };
 }
 
+/**
+ * Runs a record's handoff through the reader before anything is written, so a
+ * save never persists a value the next read would refuse (and quarantine the
+ * store for). A lane host without `hostName` reads as `null`, as on load.
+ */
+function validateHandoffForSave(record: AttemptRecord): AttemptRecord {
+  const handoff = record.handoff;
+  if (handoff === undefined || handoff === null) {
+    return record;
+  }
+  const laneHost: unknown = handoff.laneHost;
+  const candidate =
+    typeof laneHost === 'object' && laneHost !== null
+      ? { ...handoff, laneHost: { ...handoff.laneHost, hostName: handoff.laneHost.hostName ?? null } }
+      : handoff;
+  const read = readAttemptHandoff(candidate);
+  if (read.kind !== 'valid') {
+    throw new Error(`Invalid handoff on attempt ${record.id}: the record was not saved`);
+  }
+  return { ...record, handoff: read.handoff };
+}
+
 function normalizeRecord(record: AttemptRecord): AttemptRecord {
   return copyHandoff(normalizeRecordBody(record));
 }
@@ -182,8 +204,9 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
     }
   }
 
-  async saveAttempt(record: AttemptRecord): Promise<void> {
+  async saveAttempt(input: AttemptRecord): Promise<void> {
     assertStoreWritable(this.options?.readOnly === true, 'AttemptRepositoryAdapter');
+    const record = validateHandoffForSave(input);
     const stateDir = this.options?.stateDir;
     const guardExisting = (existing: AttemptRecord): void => {
       // Immutable identity fields are guarded first: a stale revision must
