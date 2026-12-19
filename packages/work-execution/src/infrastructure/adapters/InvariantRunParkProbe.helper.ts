@@ -25,6 +25,7 @@ import type {
   WorktreeExistenceRequest,
 } from '../../application/ports/out/WorktreeExistencePort.out-port.js';
 import { isPhantomGuardState } from '../../domain/phantom-run-guard.js';
+import { laneRunJournalPendingIntent, type LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 
 /** The most live (non-terminal) runs the invariants will assess. */
 export const INVARIANT_RUN_FACTS_MAX_RUNS = 512;
@@ -272,14 +273,36 @@ export interface InvariantActiveRunWorktreeDeps {
   readonly runJournal: Pick<LaneRunJournalPort, 'listForRun' | 'listForRuns'>;
   readonly attemptRepo: Pick<AttemptRepositoryPort, 'findAttemptById'>;
   readonly worktreeExistence: WorktreeExistencePort;
+  /** The clock for the pending-intent age bound; defaults to `Date.now`. */
+  readonly nowMs?: () => number;
+}
+
+/** Steps whose open intent means a worktree is being created or moved. Any other open intent never hides a missing one. */
+const WORKTREE_CHANGING_STEPS: ReadonlySet<string> = new Set(['prepare', 'dispatch']);
+/** How long such an intent may stay open and still hide a missing worktree. */
+const WORKTREE_CHANGING_INTENT_MAX_AGE_MS = 30 * 60 * 1000;
+
+/** True when `pending` is a prepare or dispatch intent opened within the bound: its worktree may still be coming up. */
+function pendingIntentHidesWorktree(
+  entries: readonly LaneRunJournalEntryRecord[],
+  pending: { readonly key: string; readonly step: string },
+  nowMs: number,
+): boolean {
+  if (!WORKTREE_CHANGING_STEPS.has(pending.step)) return false;
+  const opened = entries.find((entry) => entry.kind === 'intent' && entry.key === pending.key);
+  const openedAtMs = opened === undefined ? Number.NaN : Date.parse(opened.recordedAtIso);
+  const ageMs = nowMs - openedAtMs;
+  return Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= WORKTREE_CHANGING_INTENT_MAX_AGE_MS;
 }
 
 /**
  * INV10's reading: every run in an active state (running, gating, collecting, fixing) with whether its
  * latest attempt records a worktree and a host, and one batched existence answer for the recorded ones.
- * A parked or terminal run is not read. An attempt that cannot be read, or an existence answer that does
- * not come back one-for-one, is `unknown` for that run, never present and never absent. Any store that is
- * unreadable makes the whole reading `{ unavailable: true }`. Never throws.
+ * A parked or terminal run is not read. A run whose open intent is a prepare or dispatch step opened within
+ * the last 30 minutes is not read either: its worktree is being created or moved, so it cannot be judged yet.
+ * Any other open intent, or an older one, does not hide a missing worktree. An attempt that cannot be read, or an existence answer that
+ * does not come back one-for-one, is `unknown` for that run, never present and never absent. Any store that
+ * is unreadable makes the whole reading `{ unavailable: true }`. Never throws.
  */
 export async function readInvariantActiveRunWorktrees(
   deps: InvariantActiveRunWorktreeDeps,
@@ -327,6 +350,17 @@ async function collectActiveRunWorktrees(
     const conduct = latestConduct(entries);
     if (conduct === 'malformed') return UNAVAILABLE;
     if (conduct === null || run.parked || !isPhantomGuardState(conduct.state)) continue;
+    // INV10: a run whose worktree is being created or moved (an open, recent prepare or dispatch intent) is not
+    // judged yet. Any other open intent still counts an absent worktree. A pending-intent read that throws makes
+    // the whole reading unavailable.
+    let hidden: boolean;
+    try {
+      const pending = laneRunJournalPendingIntent(entries as readonly LaneRunJournalEntryRecord[], run.runId);
+      hidden = pending !== null && pendingIntentHidesWorktree(entries as readonly LaneRunJournalEntryRecord[], pending, (deps.nowMs ?? Date.now)());
+    } catch {
+      return UNAVAILABLE;
+    }
+    if (hidden) continue;
     if (active.length >= INVARIANT_RUN_FACTS_MAX_RUNS) return UNAVAILABLE;
     active.push({ run, state: conduct.state, enteredAtIso: conduct.recordedAtIso });
   }

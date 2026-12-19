@@ -106,8 +106,14 @@ const SETTLED_AFTER_MS = 2_000;
 const parsedSnapshots = new Map<string, ParsedSnapshotEntry>();
 const PARSED_SNAPSHOT_LIMIT = 4;
 
-/** The validated snapshot a deltaAppend adapter retains: the file is not rewritten between appends. */
-const retainedSnapshots = new Map<string, { identity: KeyedSnapshotIdentity; map: Map<string, EvidenceAssessmentRecord> }>();
+/**
+ * The validated snapshot a deltaAppend adapter retains: the file is not rewritten between appends. It is trusted
+ * only by a read outside the write lock, and only under the settled rule of {@link SETTLED_AFTER_MS}: the same
+ * device, inode, size, and nanosecond modification and change times, both older than the settle window. A read
+ * under the write lock never takes it (a save or a compaction rewrites the whole file from what it read).
+ */
+/** The retained map is the one `parsedSnapshots` holds (never handed out or changed): callers get copies. */
+const retainedSnapshots = new Map<string, { bigIdentity: string; settled: boolean; map: Map<string, EvidenceAssessmentRecord> }>();
 
 const STATE_FILE = 'assessments.json';
 
@@ -450,8 +456,10 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
   }
 
   /**
-   * The snapshot and its identity (the opened handle's inode, size and modification time). A deltaAppend
-   * adapter keeps the parsed map while the identity is unchanged, since only an atomic rewrite changes it.
+   * The snapshot and its identity (the opened handle's inode, size and modification time). In `cached` mode
+   * (a read outside the write lock) a settled file with an unchanged full identity may be answered from the
+   * retained or parsed map; in `exact` mode (every read under the write lock: save, fold, compaction) the file
+   * is always read and compared byte for byte.
    */
   private async readSnapshot(stateFilePath: string, mode: 'cached' | 'exact'): Promise<SnapshotRead> {
     let handle: Awaited<ReturnType<typeof fs.open>>;
@@ -463,6 +471,7 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
         error !== null &&
         (error as { code?: string }).code === 'ENOENT'
       ) {
+        retainedSnapshots.delete(stateFilePath);
         return { map: new Map(), identity: null };
       }
       throw error;
@@ -474,18 +483,14 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
     try {
       const stat = await handle.stat();
       identity = { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs };
-      const retained = this.deltaAppendEnabled ? retainedSnapshots.get(stateFilePath) : undefined;
-      if (
-        retained?.identity.ino === identity.ino &&
-        retained.identity.size === identity.size &&
-        retained.identity.mtimeMs === identity.mtimeMs
-      ) {
-        return { map: new Map(retained.map), identity };
-      }
       const nowMs = Date.now();
       const big = await handle.stat({ bigint: true });
       bigIdentity = `${big.dev}:${big.ino}:${big.size}:${big.mtimeNs}:${big.ctimeNs}`;
       settled = nowMs - Number((big.mtimeNs > big.ctimeNs ? big.mtimeNs : big.ctimeNs) / 1_000_000n) > SETTLED_AFTER_MS;
+      const retained = mode === 'cached' && this.deltaAppendEnabled ? retainedSnapshots.get(stateFilePath) : undefined;
+      if (retained?.settled === true && retained.bigIdentity === bigIdentity) {
+        return { map: new Map(retained.map), identity };
+      }
       const trusted = parsedSnapshots.get(stateFilePath);
       if (mode === 'cached' && trusted?.settled === true && trusted.identity === bigIdentity) {
         return { map: new Map(trusted.map), identity };
@@ -498,18 +503,22 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
     if (reused !== undefined && reused.bytes.equals(buffer)) {
       reused.identity = bigIdentity;
       reused.settled = settled;
+      if (this.deltaAppendEnabled) {
+        retainedSnapshots.set(stateFilePath, { bigIdentity, settled, map: reused.map });
+      }
       return { map: new Map(reused.map), identity };
     }
     const map = await this.parseSnapshot(stateFilePath, buffer);
     parsedSnapshots.delete(stateFilePath);
-    parsedSnapshots.set(stateFilePath, { bytes: buffer, map: new Map(map), identity: bigIdentity, settled });
+    const kept = new Map(map);
+    parsedSnapshots.set(stateFilePath, { bytes: buffer, map: kept, identity: bigIdentity, settled });
     while (parsedSnapshots.size > PARSED_SNAPSHOT_LIMIT) {
       const oldest = parsedSnapshots.keys().next().value;
       if (oldest === undefined) break;
       parsedSnapshots.delete(oldest);
     }
     if (this.deltaAppendEnabled) {
-      retainedSnapshots.set(stateFilePath, { identity, map: new Map(map) });
+      retainedSnapshots.set(stateFilePath, { bigIdentity, settled, map: kept });
     }
     return { map, identity };
   }

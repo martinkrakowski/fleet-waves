@@ -9,7 +9,8 @@ import type { WorkspacePort } from '../../ports/out/WorkspacePort.out-port.js';
 import type { ProjectProfileReadPort } from '../../ports/out/ProjectProfileReadPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type { TargetedGateRerunResult } from '../AdvanceLaneRunUseCase.use-case.js';
-import { screenFailingFile } from '@fleet/evidence-and-acceptance';
+import { REVIEW_PROMPT_FRAMING_RESERVE_BYTES, screenFailingFile } from '@fleet/evidence-and-acceptance';
+import type { ReviewEmbedLimits, ReviewRoleEmbedLimits } from '@fleet/evidence-and-acceptance';
 import { containsSecretShape, snapshotPlainData, type IsProxy } from '@fleet/shared';
 import { LANE_RUN_GATE_FAILURE_TAIL_MAX_BYTES, readLaneRunGateFailure } from '../../../domain/lane-run-journal.js';
 import type { LaneRunGateFailure } from '../../../domain/lane-run-journal.js';
@@ -25,7 +26,7 @@ import { appendRunIntent, appendRunResult, performPark, refusedResult } from './
 import {
   classifyCollectManifestRead, FROZEN_MANIFEST_UNREADABLE_DETAIL, frozenManifestUnreadableRetryOf, INTENT_KEY_SPENT_DETAIL,
   INTENT_KEY_SPENT_MAX_REFUSALS, INTENT_KEY_SPENT_RESET_DETAIL, intentKeySpentCountOf, manifestExpectedArtifacts,
-  readFrozenManifestVerified,
+  readFrozenBriefVerified, readFrozenManifestVerified,
 } from './frozen-manifest.js';
 import { historyEntryOf } from '../../../domain/seat-selection.js';
 import { startReviewsInFlight } from './review-fix.js';
@@ -222,6 +223,16 @@ export async function runCollectBody(ctx: AdvanceStepContext,
     completionReceipt: latest.completionReceipt,
   });
   if (collected.outcome === 'collected') {
+    // Refuse early: a head that a required reviewer role cannot take parks here, before the gate and the
+    // review spend time. Unreadable facts or absent wiring never park (the review refuses later, as today).
+    const oversize = await oversizeDetailOf(ctx, record, latest, collected.artifacts.headCommit);
+    if (oversize !== null) {
+      const parkRefusal = await appendRunResult(ctx, request, key, 'completed', 'diff-too-large', oversize);
+      if (parkRefusal !== null) {
+        return refusedResult(parkRefusal);
+      }
+      return performPark(ctx, record, 'diff-too-large', null, gathered.facts.state, request);
+    }
     const resultRefusal = await appendRunResult(ctx, request, key, 'completed', 'collected');
     if (resultRefusal !== null) {
       return refusedResult(resultRefusal);
@@ -233,6 +244,133 @@ export async function runCollectBody(ctx: AdvanceStepContext,
     return refusedResult(resultRefusal);
   }
   return { outcome: 'acted', step: decision.step, key, result: 'refused', reasonCode: 'collect-refused' };
+}
+
+/** The most digits a size shows in the journalled detail, so the whole token fits the journal's 64-character detail pattern. */
+const OVERSIZE_DETAIL_MAX = 9_999_999;
+
+/**
+ * The park's journalled detail: a lowercase token of digits and a closed role name,
+ * `p<patch>-g<generated>-b<brief>-l<limit>-<role>` (the journal accepts only such tokens; each size is
+ * capped at seven digits, so the longest token is 54 characters).
+ */
+function oversizeDetail(
+  sizes: { readonly patch: number; readonly generated: number },
+  brief: number,
+  limit: number,
+  role: ReviewRoleEmbedLimits['role'],
+): string {
+  const digits = (value: number): string => String(Math.min(OVERSIZE_DETAIL_MAX, Math.max(0, Math.floor(value))));
+  return `p${digits(sizes.patch)}-g${digits(sizes.generated)}-b${digits(brief)}-l${digits(limit)}-${role}`;
+}
+
+/** What one role can take of a head: the largest diff any of its seats embeds, given the brief it carries. */
+function roleDiffCapacity(role: ReviewRoleEmbedLimits, briefBytes: number): number {
+  let best = Number.NEGATIVE_INFINITY;
+  for (const seat of role.seats) {
+    const promptRoom = seat.promptBytes === null ? Infinity : seat.promptBytes - briefBytes - REVIEW_PROMPT_FRAMING_RESERVE_BYTES;
+    const capacity = Math.min(seat.diffBytes ?? Infinity, promptRoom);
+    best = Math.max(best, capacity);
+  }
+  // Never clamped at zero: a brief that alone exceeds a prompt cap leaves a negative room, and then even an empty
+  // diff does not fit (patch 0 is above a negative capacity).
+  return best;
+}
+
+/** The UTF-8 length of the frozen brief a brief-check prompt carries, or null when it cannot be read and verified. */
+async function frozenBriefBytesOf(ctx: AdvanceStepContext, latest: AttemptRecord): Promise<number | null> {
+  try {
+    const frozen = await readFrozenBriefVerified(latest, ctx.deps.artifactPort, ctx.deps.computeDigest);
+    return frozen.kind === 'verified' ? new TextEncoder().encode(frozen.prose).length : null;
+  } catch {
+    return null;
+  }
+}
+
+/** What the diff-facts read answered about the head: its sizes, a diff past the port's own measuring limits, or nothing usable. */
+type CollectedPatchSizes =
+  | { readonly kind: 'sized'; readonly patch: number; readonly generated: number }
+  | { readonly kind: 'over-measuring-limit' };
+
+/**
+ * The journalled detail of a head too large to even measure (over the port's line, file or buffer
+ * limit): such a head exceeds every review seat, so it parks as too large with this fixed token.
+ */
+const OVER_MEASURING_LIMIT_DETAIL = 'over-measuring-limit';
+
+/**
+ * The review diff's byte size and its generated-barrel share. A head past the port's measuring limits
+ * (`unavailable` for being too large) is its own answer; a real read failure, an unconfigured port or
+ * facts without a usable size read as null (no park, as today).
+ */
+async function collectedPatchSizesOf(
+  ctx: AdvanceStepContext,
+  latest: AttemptRecord,
+  headCommit: string,
+): Promise<CollectedPatchSizes | null> {
+  const port = ctx.deps.attemptDiffFacts;
+  if (port === undefined) {
+    return null;
+  }
+  try {
+    const facts = await port.readAttemptDiffFacts({ attemptId: latest.id, headCommit });
+    if (facts.outcome === 'unavailable') {
+      return facts.reason === 'too-large' ? { kind: 'over-measuring-limit' } : null;
+    }
+    const patch = facts.patchBytes;
+    if (patch === undefined || !Number.isSafeInteger(patch) || patch < 0) {
+      return null;
+    }
+    const generated = facts.generatedPatchBytes;
+    return { kind: 'sized', patch, generated: generated !== undefined && Number.isSafeInteger(generated) && generated >= 0 ? generated : 0 };
+  } catch {
+    return null;
+  }
+}
+
+/** The required reviewer roles' limits: `reviewer` always, `high-risk-reviewer` for a Tier 2 run. */
+function requiredRoleLimits(limits: ReviewEmbedLimits, tier: number): readonly ReviewRoleEmbedLimits[] {
+  return limits.roles.filter((role) => role.role === 'reviewer' || tier === 2);
+}
+
+/**
+ * The journalled detail (digits and a closed role name only) when some required reviewer role has no
+ * seat that can take the collected head's review prompt, else null. The `reviewer` role serves the
+ * brief-check, which carries the frozen brief; the high-risk role's pre-merge carries none. A role
+ * whose brief cannot be read is not checked. Generated barrel bytes are reported, never subtracted.
+ */
+async function oversizeDetailOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  headCommit: string,
+): Promise<string | null> {
+  const limits = ctx.deps.reviewEmbedLimits;
+  if (limits === undefined) {
+    return null;
+  }
+  const roles = requiredRoleLimits(limits, record.tier);
+  if (roles.length === 0) {
+    return null;
+  }
+  const sizes = await collectedPatchSizesOf(ctx, latest, headCommit);
+  if (sizes === null) {
+    return null;
+  }
+  if (sizes.kind === 'over-measuring-limit') {
+    return OVER_MEASURING_LIMIT_DETAIL;
+  }
+  for (const role of roles) {
+    const brief = role.role === 'reviewer' ? await frozenBriefBytesOf(ctx, latest) : 0;
+    if (brief === null) {
+      continue;
+    }
+    const capacity = roleDiffCapacity(role, brief);
+    if (sizes.patch > capacity) {
+      return oversizeDetail(sizes, brief, capacity, role.role);
+    }
+  }
+  return null;
 }
 
 /**
