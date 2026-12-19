@@ -609,6 +609,11 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
             nowIso: request.nowIso,
           });
         } catch (error) {
+          // The reserve may have persisted this attempt's reservation before
+          // throwing. Release the current id as well as the acknowledged
+          // earlier ids; a false release answer means nothing was held and is
+          // a confirmed release.
+          reservedAttemptIds.push(attemptId);
           const cleanupConfirmed = await this.releaseAllReservations(
             reservedAttemptIds,
             request.nowIso,
@@ -1098,7 +1103,12 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
         blockers: { runIds: [], attemptIds: [], pendingDependencies },
       };
     }
-    if (countingSlots + inFlight.length + (slotCount - 1) >= this.options.maxActiveRuns) {
+    const requestedSlots = countingSlots + inFlight.length + (slotCount - 1);
+    if (
+      !Number.isFinite(this.options.maxActiveRuns) ||
+      this.options.maxActiveRuns <= 0 ||
+      requestedSlots >= this.options.maxActiveRuns
+    ) {
       return {
         blocked: true,
         blockers: {

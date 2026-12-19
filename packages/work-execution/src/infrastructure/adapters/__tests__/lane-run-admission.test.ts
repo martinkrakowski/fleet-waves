@@ -2849,6 +2849,17 @@ describe('LaneRunAdmissionAdapter reserveFirstGroup (FANOUT-5)', () => {
     });
     expect(globallyCapped.reserveCalls).toHaveLength(0);
 
+    for (const maxActiveRuns of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      const invalidGlobalCap = makeHarness({ maxActiveRuns, candidateHosts: GROUP_HOSTS });
+      expect(
+        await reserveFirstGroup(invalidGlobalCap.adapter, groupReservationRequest()),
+      ).toEqual({
+        outcome: 'no-capacity',
+        blockedBy: { runIds: [], attemptIds: [] },
+      });
+      expect(invalidGlobalCap.reserveCalls).toHaveLength(0);
+    }
+
     const projectCapped = makeHarness({
       maxActiveRuns: 5,
       candidateHosts: GROUP_HOSTS,
@@ -2987,20 +2998,21 @@ describe('LaneRunAdmissionAdapter reserveFirstGroup (FANOUT-5)', () => {
 
     const thrown = makeHarness({ maxActiveRuns: 3, candidateHosts: GROUP_HOSTS });
     thrown.setReserveAnswer(async (request) => {
-      if (request.attemptId !== 'attempt-group-1') {
-        throw new Error('reserve failed');
-      }
       const reservation = reservationFixture(request.attemptId, {
         hostName: HOST_NAME,
         workOrderId: request.workOrderId,
       });
       await thrown.executionJournal.saveCapacityReservation(reservation);
+      if (request.attemptId !== 'attempt-group-1') {
+        throw new Error('reserve failed');
+      }
       return { outcome: 'reserved', reservation };
     });
     await expect(
       reserveFirstGroup(thrown.adapter, groupReservationRequest()),
     ).rejects.toThrow('reserve failed');
     expect(await heldFor(thrown.executionJournal, 'attempt-group-1')).toBe(false);
+    expect(await heldFor(thrown.executionJournal, 'attempt-group-2')).toBe(false);
 
     const incomplete = makeHarness({ maxActiveRuns: 3, candidateHosts: GROUP_HOSTS });
     incomplete.setReserveAnswer(async (request) => {
