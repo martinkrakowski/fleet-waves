@@ -92,7 +92,7 @@ export const SEQUENCE_DEADLINE_SLACK_SECONDS = 60;
  * installed. Arguments: job directory, limit seconds, deadline, job ref, ptrace-scope file, the MAC script, python3,
  * timeout, then the command.
  */
-export const SEQUENCE_WRAPPER_SCRIPT = String.raw`d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
+export const SEQUENCE_WRAPPER_SCRIPT = String.raw`${CLEAN_VARIABLES}d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
 exec 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-
 read key
 exec </dev/null
