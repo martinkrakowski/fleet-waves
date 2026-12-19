@@ -249,10 +249,11 @@ function planRefresh(input: unknown): SeatPlanRefreshResult {
     return { ok: false, reason: 'catalog-plan-invalid' };
   }
   const plan = created.value;
+  const conflicts = seatPlanFamilyConflicts(plan, guard.same);
   if (guard.broken()) {
     return { ok: false, reason: 'malformed-input' };
   }
-  if (seatPlanFamilyConflicts(plan, guard.same).length > 0) {
+  if (conflicts.length > 0) {
     return { ok: false, reason: 'family-conflict' };
   }
   return {
