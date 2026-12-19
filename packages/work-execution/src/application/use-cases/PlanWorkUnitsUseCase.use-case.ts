@@ -12,6 +12,7 @@
 import type { IsProxy } from '@fleet/shared';
 
 import type {
+  PlanWorkUnitsPort,
   PlanWorkUnitsRequest,
   PlanWorkUnitsResult,
 } from '../ports/in/PlanWorkUnitsPort.in-port.js';
@@ -20,6 +21,7 @@ import type {
   OptimizerPlanPort,
 } from '../ports/out/OptimizerPlanPort.out-port.js';
 import type { WorkUnitFactsPort } from '../ports/out/WorkUnitFactsPort.out-port.js';
+import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import { detectCapacityChange } from '../../domain/capacity-change.js';
 import { buildConflictGraph } from '../../domain/conflict-graph.js';
 import { suggestSeatActions } from '../../domain/seat-quality-suggestions.js';
@@ -35,14 +37,44 @@ export interface PlanWorkUnitsDependencies {
   readonly isProxy: IsProxy;
 }
 
+const INVALID_REQUEST: PlanWorkUnitsResult = Object.freeze({ ok: false, reason: 'invalid-request' });
 const INVALID_FACTS: PlanWorkUnitsResult = Object.freeze({ ok: false, reason: 'invalid-facts' });
 const FACTS_UNAVAILABLE: PlanWorkUnitsResult = Object.freeze({ ok: false, reason: 'facts-unavailable' });
 const PLAN_NOT_WRITTEN: PlanWorkUnitsResult = Object.freeze({ ok: false, reason: 'plan-not-written' });
 
-export class PlanWorkUnitsUseCase {
+/** One own data property of a plain request; an accessor, a missing key or a Proxy reads as absent. */
+function ownData(request: object, key: keyof PlanWorkUnitsRequest): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(request, key);
+  return descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
+}
+
+/**
+ * The request as one plain copy, or null: an object that is not a Proxy, with a zoned, calendar-valid `nowIso`
+ * (the helper every instant of the module uses). The lists are checked by the domain functions that read them.
+ */
+function readRequest(request: unknown, isProxy: IsProxy): PlanWorkUnitsRequest | null {
+  if (typeof request !== 'object' || request === null || Array.isArray(request) || isProxy(request)) {
+    return null;
+  }
+  const nowIso = ownData(request, 'nowIso');
+  if (!isZonedIsoDateTime(nowIso)) {
+    return null;
+  }
+  return {
+    nowIso,
+    criticalPath: ownData(request, 'criticalPath') as PlanWorkUnitsRequest['criticalPath'],
+    hotFiles: ownData(request, 'hotFiles') as PlanWorkUnitsRequest['hotFiles'],
+  };
+}
+
+export class PlanWorkUnitsUseCase implements PlanWorkUnitsPort {
   constructor(private readonly deps: PlanWorkUnitsDependencies) {}
 
-  async execute(request: PlanWorkUnitsRequest): Promise<PlanWorkUnitsResult> {
+  async planWorkUnits(rawRequest: PlanWorkUnitsRequest): Promise<PlanWorkUnitsResult> {
+    const request = readRequest(rawRequest, this.deps.isProxy);
+    if (request === null) {
+      return INVALID_REQUEST;
+    }
     let facts;
     try {
       const result = await this.deps.facts.readFacts();
@@ -61,9 +93,33 @@ export class PlanWorkUnitsUseCase {
         return INVALID_FACTS;
       }
 
-      const wavePlan = planWaves(
+      const stale = detectStaleUnits(
         {
           units: facts.units,
+          mergedEvidence: facts.mergedEvidence,
+          splits: facts.splits,
+        },
+        this.deps.isProxy,
+      );
+      if (!stale.ok) {
+        return INVALID_FACTS;
+      }
+
+      // The wave planner treats a unit as merged only when its status says so. A unit the stale detection found
+      // already merged (by evidence, with a status that has not caught up) is planned as merged: it is in no wave,
+      // and the units that depend on it are no longer held behind it. The stale finding itself stays in the plan.
+      const evidenceMerged = new Set(
+        stale.findings
+          .filter((finding) => finding.code === 'already-merged' || finding.code === 'active-run-of-merged-unit')
+          .map((finding) => finding.unitId),
+      );
+      const plannedUnits = facts.units.map((unit) =>
+        evidenceMerged.has(unit.id) ? { ...unit, status: 'merged' as const } : unit,
+      );
+
+      const wavePlan = planWaves(
+        {
+          units: plannedUnits,
           freeSlots: facts.freeSlots,
           criticalPath: request.criticalPath,
           scores: facts.scores,
@@ -82,18 +138,6 @@ export class PlanWorkUnitsUseCase {
         this.deps.isProxy,
       );
       if (!unlocks.ok) {
-        return INVALID_FACTS;
-      }
-
-      const stale = detectStaleUnits(
-        {
-          units: facts.units,
-          mergedEvidence: facts.mergedEvidence,
-          splits: facts.splits,
-        },
-        this.deps.isProxy,
-      );
-      if (!stale.ok) {
         return INVALID_FACTS;
       }
 

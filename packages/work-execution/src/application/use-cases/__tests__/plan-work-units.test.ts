@@ -121,7 +121,7 @@ const EXPECTED_PLAN: OptimizerPlan = {
   generatedAt: NOW,
   assumedCapacity: { freeSlots: 2, hosts: 2 },
   waves: [
-    { index: 1, unitIds: ['unit-a', 'unit-c'], prerequisites: [] },
+    { index: 1, unitIds: ['unit-a'], prerequisites: [] },
     { index: 2, unitIds: ['unit-b'], prerequisites: ['unit-a'] },
   ],
   held: [],
@@ -215,7 +215,7 @@ describe('PlanWorkUnitsUseCase', () => {
   it('writes one plan composed from every domain result for a small fixture', async () => {
     const harness = makeHarness();
 
-    const result = await harness.useCase.execute(REQUEST);
+    const result = await harness.useCase.planWorkUnits(REQUEST);
 
     expect(result).toEqual({ ok: true, plan: EXPECTED_PLAN });
     expect(harness.readFacts).toHaveBeenCalledTimes(1);
@@ -228,7 +228,7 @@ describe('PlanWorkUnitsUseCase', () => {
   it('writes the park-loop split suggestion into the plan', async () => {
     const harness = makeHarness();
 
-    const result = await harness.useCase.execute(REQUEST);
+    const result = await harness.useCase.planWorkUnits(REQUEST);
 
     expect(result).toMatchObject({ ok: true });
     const written = harness.writePlan.mock.calls[0]?.[0];
@@ -243,7 +243,7 @@ describe('PlanWorkUnitsUseCase', () => {
   it('records the assumed capacity and the generation time from the request', async () => {
     const harness = makeHarness();
 
-    const result = await harness.useCase.execute(REQUEST);
+    const result = await harness.useCase.planWorkUnits(REQUEST);
 
     expect(result).toMatchObject({
       ok: true,
@@ -258,7 +258,7 @@ describe('PlanWorkUnitsUseCase', () => {
     for (const failure of ['refused', 'rejects', 'throws'] as const) {
       const harness = makeHarness({ factsFailure: failure });
 
-      const result = await harness.useCase.execute(REQUEST);
+      const result = await harness.useCase.planWorkUnits(REQUEST);
 
       expectRefusal(result, 'facts-unavailable');
       expect(harness.readFacts).toHaveBeenCalledTimes(1);
@@ -326,7 +326,7 @@ describe('PlanWorkUnitsUseCase', () => {
     for (const testCase of cases) {
       const harness = makeHarness({ facts: testCase.facts });
 
-      const result = await harness.useCase.execute(testCase.request ?? REQUEST);
+      const result = await harness.useCase.planWorkUnits(testCase.request ?? REQUEST);
 
       expectRefusal(result, 'invalid-facts');
       expect(harness.writePlan).not.toHaveBeenCalled();
@@ -337,7 +337,7 @@ describe('PlanWorkUnitsUseCase', () => {
     for (const failure of ['refused', 'rejects', 'throws'] as const) {
       const harness = makeHarness({ writeFailure: failure });
 
-      const result = await harness.useCase.execute(REQUEST);
+      const result = await harness.useCase.planWorkUnits(REQUEST);
 
       expectRefusal(result, 'plan-not-written');
       expect(harness.readFacts).toHaveBeenCalledTimes(1);
@@ -351,8 +351,8 @@ describe('PlanWorkUnitsUseCase', () => {
       facts: { ...FACTS, freeSlots: -1 },
     });
 
-    expectRefusal(await factsFailure.useCase.execute(REQUEST), 'facts-unavailable');
-    expectRefusal(await invalidFacts.useCase.execute(REQUEST), 'invalid-facts');
+    expectRefusal(await factsFailure.useCase.planWorkUnits(REQUEST), 'facts-unavailable');
+    expectRefusal(await invalidFacts.useCase.planWorkUnits(REQUEST), 'invalid-facts');
 
     expect(factsFailure.writePlan).not.toHaveBeenCalled();
     expect(invalidFacts.writePlan).not.toHaveBeenCalled();
@@ -362,5 +362,65 @@ describe('PlanWorkUnitsUseCase', () => {
     expect(invalidFacts.writeBrief).not.toHaveBeenCalled();
     expect(factsFailure.readFacts).toHaveBeenCalledTimes(1);
     expect(invalidFacts.readFacts).toHaveBeenCalledTimes(1);
+  });
+  it('refuses a missing or malformed request before reading or storing anything', async () => {
+    const harness = makeHarness();
+    const bad: unknown[] = [
+      null,
+      undefined,
+      'now',
+      { ...REQUEST, nowIso: 'not-a-time' },
+      { ...REQUEST, nowIso: '2026-12-18T10:00:00' },
+      { ...REQUEST, nowIso: '2026-02-31T10:00:00.000Z' },
+      { ...REQUEST, nowIso: 42 },
+      { criticalPath: REQUEST.criticalPath, hotFiles: REQUEST.hotFiles },
+      new Proxy({ ...REQUEST }, {}),
+      Object.defineProperty({ ...REQUEST }, 'nowIso', { get: () => NOW, enumerable: true }),
+    ];
+    for (const request of bad) {
+      expectRefusal(await harness.useCase.planWorkUnits(request as PlanWorkUnitsRequest), 'invalid-request');
+    }
+    expect(harness.readFacts).not.toHaveBeenCalled();
+    expect(harness.writePlan).not.toHaveBeenCalled();
+  });
+
+  it('keeps a unit with merge evidence out of the waves and lets its dependents start', async () => {
+    const facts: WorkUnitFacts = {
+      ...FACTS,
+      units: [
+        ...FACTS.units,
+        {
+          id: 'unit-d',
+          repository: 'repo-example',
+          ownedPaths: ['packages/d'],
+          dependsOn: ['unit-c'],
+          tier: 2,
+          venue: 'fleet-waves',
+          seatHints: [],
+          status: 'queued',
+          briefFile: 'briefs/unit-d.md',
+        },
+      ],
+      scores: [...FACTS.scores, { unitId: 'unit-d', score: 1 }],
+      briefs: [
+        ...FACTS.briefs,
+        { unitId: 'unit-d', venue: 'fleet-waves', tier: 2, acceptanceTitles: ['works'], ownedPaths: ['packages/d'], dependsOn: ['unit-c'] },
+      ],
+      knownUnitIds: [...FACTS.knownUnitIds, 'unit-d'],
+    };
+    const harness = makeHarness({ facts });
+    const result = await harness.useCase.planWorkUnits(REQUEST);
+    expect(result.ok).toBe(true);
+    const plan = (result as { plan: OptimizerPlan }).plan;
+    const placed = [...plan.waves.flatMap((wave) => wave.unitIds), ...plan.held.map((h) => String(Object.values(h)[0])), ...plan.blocked.map((b) => String(Object.values(b)[0]))];
+    expect(placed).not.toContain('unit-c');
+    expect(plan.waves[0]?.unitIds).toContain('unit-d');
+    expect(plan.stale).toEqual([{ unitId: 'unit-c', code: 'already-merged', severity: 'close' }]);
+  });
+
+  it('exposes only planWorkUnits as its entry point', () => {
+    const harness = makeHarness();
+    expect(typeof harness.useCase.planWorkUnits).toBe('function');
+    expect((harness.useCase as unknown as Record<string, unknown>).execute).toBeUndefined();
   });
 });
