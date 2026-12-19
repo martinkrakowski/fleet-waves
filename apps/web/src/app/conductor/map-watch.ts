@@ -243,9 +243,28 @@ function parseOutcomeResult(
 }
 
 /**
+ * Whether a result agrees with the outcome a code names. A missing result or
+ * one that carries no `outcome` (a reason-only answer) agrees; so does one
+ * whose `outcome` is exactly the outcome the code names. Anything else — an
+ * unknown or a mismatched `outcome` — is a malformed result, never an answer.
+ *
+ * Cost: O(1) descriptor reads.
+ */
+function resultMatchesCode(
+  result: Record<string, unknown> | null,
+  outcome: string,
+): boolean {
+  if (result === null || !Object.hasOwn(result, "outcome")) {
+    return true;
+  }
+  return result.outcome === outcome;
+}
+
+/**
  * Reads an error envelope: the code alone names the outcome, and the result
- * only adds the reason. An unknown code is not an answer the panel may
- * trust.
+ * adds the reason only after its `outcome` (when it names one) has been
+ * checked against the code. An unknown code, or a result whose `outcome`
+ * contradicts the code, is not an answer the panel may trust.
  *
  * Cost: O(1) descriptor reads.
  */
@@ -255,13 +274,21 @@ function parseErrorCode(
 ): WatchPollOutcome | null {
   switch (code) {
     case "NOT_FOUND":
-      return { outcome: "not-found" };
+      return resultMatchesCode(result, "not-found")
+        ? { outcome: "not-found" }
+        : null;
     case "CURSOR_EXPIRED":
+      if (!resultMatchesCode(result, "cursor-expired")) {
+        return null;
+      }
       return result === null
         ? { outcome: "unavailable", reason: UNAVAILABLE_REASON }
         : parseCursorExpired(result);
     case "STORE_UNAVAILABLE":
     case "UNAVAILABLE":
+      if (!resultMatchesCode(result, "unavailable")) {
+        return null;
+      }
       return {
         outcome: "unavailable",
         reason:
@@ -272,9 +299,14 @@ function parseErrorCode(
     case "RATE_LIMITED":
     case "BUSY":
     case "BUDGET_EXHAUSTED":
-      return { outcome: "budget-exhausted" };
+      return resultMatchesCode(result, "budget-exhausted")
+        ? { outcome: "budget-exhausted" }
+        : null;
     case "INVALID_REQUEST":
     case "REFUSED":
+      if (!resultMatchesCode(result, "refused")) {
+        return null;
+      }
       return {
         outcome: "refused",
         reason:

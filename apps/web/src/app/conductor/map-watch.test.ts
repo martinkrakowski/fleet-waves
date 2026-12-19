@@ -307,6 +307,41 @@ describe("parseWatchEnvelope", () => {
       parseWatchEnvelope({ code: "NOT_FOUND", result: ["not", "a", "result"] }),
     ).toBeNull();
 
+    // A non-`OK` code still validates the result's `outcome`: an unknown or a
+    // mismatched outcome refuses the whole envelope instead of mapping the code.
+    expect(
+      parseWatchEnvelope({ code: "STORE_UNAVAILABLE", result: { outcome: "unknown" } }),
+    ).toBeNull();
+    expect(
+      parseWatchEnvelope({ code: "NOT_FOUND", result: { outcome: "unknown" } }),
+    ).toBeNull();
+    expect(
+      parseWatchEnvelope({
+        code: "NOT_FOUND",
+        result: { outcome: "unavailable", exitCode: 1 },
+      }),
+    ).toBeNull();
+    expect(
+      parseWatchEnvelope({
+        code: "RATE_LIMITED",
+        result: { outcome: "ok", exitCode: 0 },
+      }),
+    ).toBeNull();
+
+    // A result whose `outcome` matches the code is read, with its reason fields.
+    expect(
+      parseWatchEnvelope({
+        code: "STORE_UNAVAILABLE",
+        result: { outcome: "unavailable", exitCode: 1, reason: "timeout" },
+      }),
+    ).toEqual({ outcome: "unavailable", reason: "timeout" });
+    expect(
+      parseWatchEnvelope({
+        code: "CURSOR_EXPIRED",
+        result: { outcome: "cursor-expired", exitCode: 1, earliestCursor: 3 },
+      }),
+    ).toEqual({ outcome: "cursor-expired", earliestCursor: 3 });
+
     // Prototype-polluting keys are refused wherever they sit.
     for (const polluted of [
       JSON.parse('{"__proto__":{"outcome":"ok"},"code":"OK","result":null}'),
