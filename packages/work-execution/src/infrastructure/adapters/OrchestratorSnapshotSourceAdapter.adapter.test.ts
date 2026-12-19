@@ -805,6 +805,193 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     expect(runs[1]!.runId).toBe(ulid(100_001));
   });
 
+  describe("every cut has a sign", () => {
+    const ulid = (n: number): string =>
+      `run-${"0".repeat(26 - String(n).length)}${n}`;
+
+    it("marks units unavailable above the unit bound (14 plans of 300 ready lanes)", async () => {
+      const plans = Array.from({ length: 14 }, (_, p) => ({
+        ...lanePlan(
+          Array.from({ length: 300 }, (_, i) => planLane(`lane-${p}-${i}`)),
+        ),
+        planId: `plan-${p}`,
+      }));
+      const input = await new SnapshotAdapterFactory()
+        .build({ lanePlans: { listLanePlans: vi.fn(async () => plans) } })
+        .read();
+      expect(input.sourcesUnavailable).toEqual(["units"]);
+      expect(input.units).toEqual([]);
+    });
+
+    it("marks units unavailable for a plan with more than 300 lanes", async () => {
+      const lanes = Array.from({ length: 301 }, (_, i) => planLane(`l-${i}`));
+      const input = await new SnapshotAdapterFactory()
+        .build({
+          lanePlans: { listLanePlans: vi.fn(async () => [lanePlan(lanes)]) },
+        })
+        .read();
+      expect(input.sourcesUnavailable).toEqual(["units"]);
+    });
+
+    it("reads a lane with more than 32 after refs as not ready", async () => {
+      const after = Array.from({ length: 33 }, (_, i) => ({
+        projectId: "project-1",
+        planId: "plan-1",
+        laneId: `dep-${i}`,
+      }));
+      const lanes = [
+        ...after.map((ref) => planLane(ref.laneId, { mergedPr: { repository: "owner/repo", number: 1 } })),
+        planLane("lane-many", { after }),
+      ];
+      const input = await new SnapshotAdapterFactory()
+        .build({
+          lanePlans: { listLanePlans: vi.fn(async () => [lanePlan(lanes)]) },
+        })
+        .read();
+      const unit = (
+        input.units as readonly { lane: string; ready: boolean }[]
+      ).find((u) => u.lane === "lane-many");
+      expect(unit?.ready).toBe(false);
+    });
+
+    it("states a cut of finished history through the domain builder", async () => {
+      const records = Array.from({ length: 5000 }, (_, i) =>
+        runRecord({ runId: ulid(i + 1), attemptIds: [] }),
+      );
+      const adapter = new SnapshotAdapterFactory().build({
+        runRepo: { list: vi.fn(async () => records) },
+        runJournal: {
+          listForRuns: vi.fn(
+            async (ids: readonly string[]) =>
+              new Map(
+                ids.map((id) => [
+                  id,
+                  [{ ...conductEntry(id), state: "merged" }],
+                ]),
+              ) as never,
+          ),
+        },
+      });
+      const input = await adapter.read();
+      expect(input.runs).toHaveLength(4096);
+      const built = buildOrchestratorSnapshot(input, () => false);
+      expect(built.ok && built.snapshot.truncated).toBe(true);
+    });
+
+    it("reads a run whose journal tail holds no conduct entry as unknown", async () => {
+      const filler = Array.from({ length: 4096 }, (_, i) => ({
+        ...conductEntry(RUN_ID),
+        entryId: `f-${i}`,
+        kind: "intent" as const,
+        state: null,
+      }));
+      const adapter = new SnapshotAdapterFactory().build({
+        runJournal: {
+          listForRuns: vi.fn(
+            async () =>
+              new Map([
+                [RUN_ID, [conductEntry(RUN_ID), ...filler, ...filler]],
+              ]) as never,
+          ),
+        },
+      });
+      const input = await adapter.read();
+      expect((input.runs as readonly { state: string }[])[0]!.state).toBe(
+        "unknown",
+      );
+    });
+
+    it("marks prs unavailable above 1,000 open pull requests", async () => {
+      const pullRequests = Array.from({ length: 1001 }, (_, i) => ({
+        number: i + 1,
+        headSha: HEAD,
+        baseRef: "main",
+      }));
+      const input = await new SnapshotAdapterFactory()
+        .build({
+          forgeRead: {
+            listOpenPullRequestsByBase: vi.fn(async () => ({
+              outcome: "listed" as const,
+              pullRequests,
+            })),
+          },
+        })
+        .read();
+      expect(input.sourcesUnavailable).toEqual(["prs"]);
+    });
+
+    it("marks findings unavailable above 4,096 findings", async () => {
+      const findings = Array.from({ length: 4097 }, (_, i) => finding(`f-${i}`));
+      const input = await new SnapshotAdapterFactory()
+        .build({
+          findingsLog: {
+            listRecentFindings: vi.fn(async () => ({
+              outcome: "listed" as const,
+              findings,
+            })),
+          },
+        })
+        .read();
+      expect(input.sourcesUnavailable).toEqual(["findings"]);
+    });
+
+    it("marks findings unavailable when one tick holds more than 1,000 actions", async () => {
+      const actions = Array.from({ length: 1001 }, (_, index) => ({
+        index,
+        kind: "ackFinding",
+        ref: `f-${index}`,
+        result: "applied" as const,
+        entryId: null,
+      }));
+      const input = await new SnapshotAdapterFactory()
+        .build({ tickJournal: { list: vi.fn(async () => [tick(actions)]) } })
+        .read();
+      expect(input.sourcesUnavailable).toEqual(["findings"]);
+    });
+
+    it("marks runs unavailable above 5,000 reservations or 50,000 attempts", async () => {
+      const reservations = Array.from({ length: 5001 }, (_, i) => ({
+        attemptId: `r-${i}`,
+        reservedAtIso: "2026-12-18T11:00:00.000Z",
+      }));
+      const tooManyReservations = await new SnapshotAdapterFactory()
+        .build({
+          executionJournal: {
+            listActiveReservations: vi.fn(async () => reservations as never),
+          },
+        })
+        .read();
+      expect(tooManyReservations.sourcesUnavailable).toEqual(["runs"]);
+
+      const attempts = Array.from({ length: 50_001 }, (_, i) => ({
+        id: `a-${i}`,
+      }));
+      const tooManyAttempts = await new SnapshotAdapterFactory()
+        .build({
+          attemptRepo: { listAllAttempts: vi.fn(async () => attempts as never) },
+        })
+        .read();
+      expect(tooManyAttempts.sourcesUnavailable).toEqual(["runs"]);
+    });
+
+    it("reads more than 64 labels as an unknown tier", async () => {
+      const labels = ["tier:2", ...Array.from({ length: 70 }, () => "x")];
+      const input = await new SnapshotAdapterFactory()
+        .build({
+          forgeRead: {
+            listOpenPullRequestsByBase: vi.fn(async () => ({
+              outcome: "listed" as const,
+              pullRequests: [
+                { number: 1, headSha: HEAD, baseRef: "main", labels },
+              ] as never,
+            })),
+          },
+        })
+        .read();
+      expect((input.openPrs as readonly { tier: unknown }[])[0]!.tier).toBeNull();
+    });
+  });
+
   it("builds a valid snapshot from its own output through the domain builder", async () => {
     const adapter = new SnapshotAdapterFactory().build({});
     const input = await adapter.read();

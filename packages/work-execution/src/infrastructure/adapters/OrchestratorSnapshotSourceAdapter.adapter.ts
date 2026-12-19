@@ -321,13 +321,16 @@ function mapUnits(
   return orderedUnits(units);
 }
 
-/** Ready units first, then plan order; the cut at the bound only drops the tail of that order. */
+/** Ready units first, then plan order. More units than the bound make `units` unavailable. */
 function orderedUnits(
   units: readonly OrchestratorSnapshotUnit[],
 ): readonly OrchestratorSnapshotUnit[] {
   const ready = units.filter((unit) => unit.ready);
   const rest = units.filter((unit) => !unit.ready);
-  return [...ready, ...rest].slice(0, MAX_UNITS);
+  if (units.length > MAX_UNITS) {
+    throw new Error("unit list too large");
+  }
+  return [...ready, ...rest];
 }
 
 /** A doctor finding's stable id is its evidence digest; an explicit id wins when present. */
@@ -352,7 +355,11 @@ function ackedFindingIds(
     String(b.startedAt).localeCompare(String(a.startedAt)),
   );
   for (const tick of newestFirst) {
-    for (const action of tick.actions.slice(0, MAX_ACTIONS_PER_TICK)) {
+    if (tick.actions.length > MAX_ACTIONS_PER_TICK) {
+      // An ack beyond the bound would be missed and its finding would read open.
+      throw new Error("tick action list too large");
+    }
+    for (const action of tick.actions) {
       if (action.kind === "ackFinding" && action.result === "applied") {
         ids.add(action.ref);
       }
@@ -578,7 +585,7 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
       throw new Error("attempt list too large");
     }
     const attemptsById = new Map<string, AttemptRecord>();
-    for (const attempt of attempts.slice(0, MAX_ATTEMPTS)) {
+    for (const attempt of attempts) {
       if (!attemptsById.has(attempt.id)) {
         attemptsById.set(attempt.id, attempt);
       }
@@ -591,7 +598,7 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
       records.flatMap((record) => record.attemptIds),
     );
     let crashedStarts = 0;
-    for (const reservation of reservations.slice(0, MAX_RESERVATIONS)) {
+    for (const reservation of reservations) {
       if (listedAttemptIds.has(reservation.attemptId)) {
         continue;
       }
