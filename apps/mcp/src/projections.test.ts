@@ -8,10 +8,15 @@ import {
   projectBriefPreview,
   projectConductorStatus,
   projectContextProposals,
+  projectFanOutCost,
   projectLaneRunList,
   projectProjectList,
   projectQuestion,
   projectQuestionResult,
+  projectUsageSum,
+  projectWorkOrder,
+  MAX_PROJECTION_ATTEMPTS,
+  type WorkOrderResultProjection,
 } from "./projections.js";
 
 const FULL_QUESTION = {
@@ -599,5 +604,349 @@ describe("projectContextProposals", () => {
 
   it.each([null, [], "x", {}, 5])("does not throw on %p", (input) => {
     expect(projectContextProposals(input)).toEqual({ outcome: "unknown" });
+  });
+});
+
+describe("fan-out cost projections", () => {
+  const BEST_OF_N = { fanOut: "best-of-n", fanOutN: 3, fanOutBudgetUsd: 1.5 };
+  const BEST_OF_N_PROJECTION = {
+    mode: "best-of-n",
+    n: 3,
+    budgetUsd: 1.5,
+    costLine: "3 first passes, cap $1.50",
+  };
+
+  it("projects best-of-n cost line with multiplier, cap and measured sum", () => {
+    expect(projectFanOutCost(BEST_OF_N)).toEqual(BEST_OF_N_PROJECTION);
+
+    const projection = projectUsageSum(
+      [
+        { usage: { source: "opencode-db", costUsd: 0.1 } },
+        { usage: { source: "opencode-db", costUsd: 0.1 } },
+      ],
+      BEST_OF_N,
+    );
+    expect(projection.attempts).toBe(2);
+    expect(projection.measured).toBe(2);
+    expect(projection.notMeasured).toBe(0);
+    expect(projection.measuredUsd).toBeCloseTo(0.2);
+    expect(projection.fanOut).toEqual(BEST_OF_N_PROJECTION);
+    expect(projection.costLine).toBe(
+      "3 first passes, cap $1.50 · $0.20 measured over 2 of 2 attempts",
+    );
+  });
+
+  it("returns null fanOut and costLine when fanOut is absent, off, or invalid", () => {
+    expect(projectFanOutCost(undefined)).toBeNull();
+    expect(projectFanOutCost(null)).toBeNull();
+    expect(projectFanOutCost({ fanOut: "off" })).toBeNull();
+    expect(projectFanOutCost({ fanOut: "something-else" })).toBeNull();
+    expect(projectFanOutCost({ fanOut: "best-of-n" })).toBeNull();
+
+    for (const n of [
+      0,
+      1,
+      4,
+      2.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      "2",
+      null,
+      undefined,
+    ]) {
+      expect(
+        projectFanOutCost({
+          fanOut: "best-of-n",
+          fanOutN: n,
+          fanOutBudgetUsd: 1,
+        }),
+      ).toBeNull();
+    }
+
+    for (const budgetUsd of [
+      0,
+      -1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      "1",
+      null,
+      undefined,
+    ]) {
+      expect(
+        projectFanOutCost({
+          fanOut: "best-of-n",
+          fanOutN: 2,
+          fanOutBudgetUsd: budgetUsd,
+        }),
+      ).toBeNull();
+    }
+
+    const projection = projectUsageSum([
+      { usage: { source: "opencode-db", costUsd: 1 } },
+    ]);
+    expect(projection.fanOut).toBeNull();
+    expect(projection.costLine).toBeNull();
+    expect(projection.attempts).toBe(1);
+    expect(projection.measured).toBe(1);
+    expect(projection.measuredUsd).toBe(1);
+  });
+
+  it("keeps $0.00 measured and returns null measuredUsd when all attempts are unmeasured", () => {
+    const budget = { fanOut: "best-of-n", fanOutN: 2, fanOutBudgetUsd: 0.5 };
+
+    const freeSeat = projectUsageSum(
+      [{ usage: { source: "opencode-db", costUsd: 0 } }],
+      budget,
+    );
+    expect(freeSeat.measured).toBe(1);
+    expect(freeSeat.notMeasured).toBe(0);
+    expect(freeSeat.measuredUsd).toBe(0);
+    expect(freeSeat.costLine).toBe(
+      "2 first passes, cap $0.50 · $0.00 measured over 1 of 1 attempts",
+    );
+
+    const unmeasured = projectUsageSum(
+      [
+        { usage: { source: "opencode-db", costUsd: null } },
+        { usage: { source: "unavailable", costUsd: 3 } },
+        { usage: { source: "opencode-db", costUsd: -1 } },
+        { usage: { source: "opencode-db", costUsd: Number.NaN } },
+        { usage: { source: "opencode-db", costUsd: Number.POSITIVE_INFINITY } },
+        { usage: null },
+      ],
+      budget,
+    );
+    expect(unmeasured.attempts).toBe(6);
+    expect(unmeasured.measured).toBe(0);
+    expect(unmeasured.notMeasured).toBe(6);
+    expect(unmeasured.measuredUsd).toBeNull();
+    expect(unmeasured.costLine).toBe(
+      "2 first passes, cap $0.50 · not measured on any of 6 attempts",
+    );
+  });
+
+  it("projectWorkOrder stays unchanged when fanOut is absent and includes usageSummary when best-of-n", () => {
+    const record = {
+      outcome: "found",
+      workOrder: { id: "wo-1" },
+      attempts: [{ id: "a-1", usage: { source: "opencode-db", costUsd: 0.5 } }],
+      activeReservations: [],
+    };
+
+    const withoutFanOut = projectWorkOrder(record);
+    expect(Object.keys(withoutFanOut).sort()).toEqual([
+      "activeReservations",
+      "attempts",
+      "outcome",
+      "workOrder",
+    ]);
+    expect("usageSummary" in withoutFanOut).toBe(false);
+
+    const withFanOut = projectWorkOrder({
+      ...record,
+      fanOut: "best-of-n",
+      fanOutN: 2,
+      fanOutBudgetUsd: 1,
+    });
+    const found = withFanOut as Extract<
+      WorkOrderResultProjection,
+      { outcome: "found" }
+    >;
+    expect(found.outcome).toBe("found");
+    expect(found.usageSummary?.attempts).toBe(1);
+    expect(found.usageSummary?.measured).toBe(1);
+    expect(found.usageSummary?.notMeasured).toBe(0);
+    expect(found.usageSummary?.measuredUsd).toBeCloseTo(0.5);
+    expect(found.usageSummary?.fanOut?.n).toBe(2);
+    expect(found.usageSummary?.costLine).toBe(
+      "2 first passes, cap $1.00 · $0.50 measured over 1 of 1 attempts",
+    );
+  });
+
+  it("projectWorkOrder counts every attempt in the usage summary when attempts exceed the projection limit", () => {
+    const attempts = Array.from(
+      { length: MAX_PROJECTION_ATTEMPTS + 1 },
+      (_, index) => ({
+        id: `a-${index}`,
+        usage: { source: "opencode-db", costUsd: 1 },
+      }),
+    );
+
+    const projected = projectWorkOrder({
+      outcome: "found",
+      workOrder: { id: "wo-1" },
+      attempts,
+      activeReservations: [],
+      fanOut: "best-of-n",
+      fanOutN: 2,
+      fanOutBudgetUsd: 1,
+    });
+    const found = projected as Extract<
+      WorkOrderResultProjection,
+      { outcome: "found" }
+    >;
+    expect(found.attempts).toHaveLength(MAX_PROJECTION_ATTEMPTS + 1);
+    expect(found.attempts[MAX_PROJECTION_ATTEMPTS]?.id).toBe(
+      `a-${MAX_PROJECTION_ATTEMPTS}`,
+    );
+    // The attempt past the bound is still counted, as not measured: the
+    // summary never reports fewer attempts than there were.
+    expect(found.usageSummary?.attempts).toBe(MAX_PROJECTION_ATTEMPTS + 1);
+    expect(found.usageSummary?.measured).toBe(MAX_PROJECTION_ATTEMPTS);
+    expect(found.usageSummary?.notMeasured).toBe(1);
+    expect(found.usageSummary?.measuredUsd).toBe(MAX_PROJECTION_ATTEMPTS);
+    expect(found.usageSummary?.costLine).toBe(
+      `2 first passes, cap $1.00 · $${MAX_PROJECTION_ATTEMPTS}.00 measured over ${MAX_PROJECTION_ATTEMPTS} of ${MAX_PROJECTION_ATTEMPTS + 1} attempts · 1 not measured`,
+    );
+  });
+
+  it("keeps the usage total finite: a cost that would overflow it counts as not measured", () => {
+    const projection = projectUsageSum([
+      { usage: { source: "opencode-db", costUsd: Number.MAX_VALUE } },
+      { usage: { source: "opencode-db", costUsd: Number.MAX_VALUE } },
+    ]);
+    expect(projection.attempts).toBe(2);
+    expect(projection.measured).toBe(1);
+    expect(projection.notMeasured).toBe(1);
+    expect(projection.measuredUsd).toBe(Number.MAX_VALUE);
+  });
+
+  it("does not throw on null, primitives, array holes, throwing getters, prototype keys, or oversized lists", () => {
+    expect(projectFanOutCost(null)).toBeNull();
+    expect(projectFanOutCost(5)).toBeNull();
+    expect(projectFanOutCost("best-of-n")).toBeNull();
+    expect(projectFanOutCost([])).toBeNull();
+
+    // A prototype key is never read: only own properties count.
+    const inherited = Object.create({
+      fanOut: "best-of-n",
+      fanOutN: 2,
+      fanOutBudgetUsd: 1,
+    });
+    expect(projectFanOutCost(inherited)).toBeNull();
+
+    const ownProtoKey = {
+      fanOut: "best-of-n",
+      fanOutN: 2,
+      fanOutBudgetUsd: 1,
+      ["__proto__"]: { fanOut: "best-of-n" },
+    };
+    expect(projectFanOutCost(ownProtoKey)).toEqual({
+      mode: "best-of-n",
+      n: 2,
+      budgetUsd: 1,
+      costLine: "2 first passes, cap $1.00",
+    });
+
+    const hostileBudget = new Proxy(BEST_OF_N, {
+      getOwnPropertyDescriptor: () => {
+        throw new Error("hostile budget");
+      },
+    });
+    expect(projectFanOutCost(hostileBudget)).toBeNull();
+
+    // A hole is one attempt that was never measured.
+    const holey: unknown[] = [];
+    holey.length = 2;
+    const holeyProjection = projectUsageSum(holey, {
+      fanOut: "best-of-n",
+      fanOutN: 2,
+      fanOutBudgetUsd: 1,
+    });
+    expect(holeyProjection.attempts).toBe(2);
+    expect(holeyProjection.measured).toBe(0);
+    expect(holeyProjection.notMeasured).toBe(2);
+    expect(holeyProjection.measuredUsd).toBeNull();
+
+    // A throwing getter is one attempt that was never measured, never a throw.
+    const throwing = {
+      get usage(): unknown {
+        throw new Error("unreadable usage");
+      },
+    };
+    const thrownProjection = projectUsageSum([throwing]);
+    expect(thrownProjection.attempts).toBe(1);
+    expect(thrownProjection.measured).toBe(0);
+    expect(thrownProjection.notMeasured).toBe(1);
+    expect(thrownProjection.measuredUsd).toBeNull();
+
+    // A list that is not a list, and one that is too long, are refused whole.
+    for (const notAList of [null, undefined, 5, "x", {}]) {
+      const projection = projectUsageSum(notAList, {
+        fanOut: "best-of-n",
+        fanOutN: 2,
+        fanOutBudgetUsd: 1,
+      });
+      expect(projection.attempts).toBe(0);
+      expect(projection.measured).toBe(0);
+      expect(projection.notMeasured).toBe(0);
+      expect(projection.measuredUsd).toBeNull();
+      expect(projection.costLine).toBe(
+        "2 first passes, cap $1.00 · no attempts recorded",
+      );
+    }
+
+    const oversized = new Array(MAX_PROJECTION_ATTEMPTS + 1).fill({
+      usage: { source: "opencode-db", costUsd: 1 },
+    });
+    const oversizedProjection = projectUsageSum(oversized);
+    expect(oversizedProjection.attempts).toBe(MAX_PROJECTION_ATTEMPTS + 1);
+    expect(oversizedProjection.measured).toBe(MAX_PROJECTION_ATTEMPTS);
+    expect(oversizedProjection.notMeasured).toBe(1);
+    expect(oversizedProjection.measuredUsd).toBe(MAX_PROJECTION_ATTEMPTS);
+
+    // A list whose length lies still counts every claimed attempt as not measured; one whose length cannot be read at all is refused whole.
+    const lying = new Proxy([] as unknown[], {
+      get: (target, key) =>
+        key === "length"
+          ? MAX_PROJECTION_ATTEMPTS + 1
+          : Reflect.get(target, key),
+    });
+    const lyingProjection = projectUsageSum(lying);
+    expect(lyingProjection.attempts).toBe(MAX_PROJECTION_ATTEMPTS + 1);
+    expect(lyingProjection.measured).toBe(0);
+    expect(lyingProjection.notMeasured).toBe(MAX_PROJECTION_ATTEMPTS + 1);
+    expect(lyingProjection.measuredUsd).toBeNull();
+    const unreadableLength = new Proxy([] as unknown[], {
+      get: (target, key) => {
+        if (key === "length") {
+          throw new Error("unreadable length");
+        }
+        return Reflect.get(target, key);
+      },
+    });
+    expect(() => projectUsageSum(unreadableLength)).not.toThrow();
+    expect(projectUsageSum(unreadableLength).attempts).toBe(0);
+  });
+
+  it("survives a revoked proxy as the budget, as the attempt list and as a usage", () => {
+    // A revoked Proxy answers no question: `Array.isArray` throws on it, so
+    // every read of it has to be guarded.
+    const revokedBudget = Proxy.revocable(BEST_OF_N, {});
+    revokedBudget.revoke();
+    expect(() => projectFanOutCost(revokedBudget.proxy)).not.toThrow();
+    expect(projectFanOutCost(revokedBudget.proxy)).toBeNull();
+
+    const revokedList = Proxy.revocable([] as unknown[], {});
+    revokedList.revoke();
+    expect(() => projectUsageSum(revokedList.proxy)).not.toThrow();
+    const emptyProjection = projectUsageSum(revokedList.proxy);
+    expect(emptyProjection.attempts).toBe(0);
+    expect(emptyProjection.measured).toBe(0);
+    expect(emptyProjection.notMeasured).toBe(0);
+    expect(emptyProjection.measuredUsd).toBeNull();
+    expect(emptyProjection.fanOut).toBeNull();
+    expect(emptyProjection.costLine).toBeNull();
+
+    const revokedUsage = Proxy.revocable(
+      { source: "opencode-db", costUsd: 1 },
+      {},
+    );
+    revokedUsage.revoke();
+    const unreadableUsage = projectUsageSum([{ usage: revokedUsage.proxy }]);
+    expect(unreadableUsage.attempts).toBe(1);
+    expect(unreadableUsage.measured).toBe(0);
+    expect(unreadableUsage.notMeasured).toBe(1);
+    expect(unreadableUsage.measuredUsd).toBeNull();
   });
 });
