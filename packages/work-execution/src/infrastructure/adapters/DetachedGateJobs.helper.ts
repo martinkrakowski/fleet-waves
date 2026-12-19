@@ -98,7 +98,7 @@ if any "$dir/plan"; then echo "ERROR"; exit 0; fi
 alive() {
   [ -n "$pid" ] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
-  if [ -r "/proc/$pid/cmdline" ]; then tr "\000" "\n" < "/proc/$pid/cmdline" | grep -qxF -- "$dir"; return $?; fi
+  if [ -r "/proc/$pid/cmdline" ]; then holds "$pid" "$dir" fleet-gate-job; return $?; fi
   return 0
 }
 py='import sys,hmac,hashlib;k,m=sys.stdin.read().split("\n",1);print(hmac.new(k.encode(),m.encode(),hashlib.sha256).hexdigest())'
@@ -195,7 +195,7 @@ echo "RUNNING $start $deadline"`;
  * each job's `meta`, `timed-out`, `exit` and `pid` entries; the key is never read.
  */
 /** The remote listing script; exported so a test can enumerate every script. */
-export const LIST_SCRIPT = String.raw`root=$1
+export const LIST_SCRIPT = CLEAN_VARIABLES + String.raw`root=$1
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
@@ -236,7 +236,7 @@ done`;
  * the caller falls through to the per-job `poll` instead of trusting an unverified `RUNNING`.
  */
 /** The remote batched status script; exported so a test can check its text. */
-export const STATUS_SCRIPT = String.raw`root=$1; shift
+export const STATUS_SCRIPT = CLEAN_VARIABLES + String.raw`root=$1; shift
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
@@ -247,7 +247,7 @@ ${JOB_READ_FUNCTIONS}
 alive() {
   [ -n "$pid" ] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
-  if [ -r "/proc/$pid/cmdline" ]; then tr "\000" "\n" < "/proc/$pid/cmdline" | grep -qxF -- "$dir"; return $?; fi
+  if [ -r "/proc/$pid/cmdline" ]; then holds "$pid" "$dir" fleet-gate-job; return $?; fi
   return 1
 }
 n=0
@@ -316,7 +316,7 @@ echo "END $n"
  * The script text is a template literal: it must never contain a dollar-brace sequence.
  */
 /** The remote sweep script; exported so a test can enumerate every script. */
-export const SWEEP_SCRIPT = String.raw`root=$1; keep=$2; max=$3; dry=$4; enforce=$5; shift 5
+export const SWEEP_SCRIPT = CLEAN_VARIABLES + String.raw`root=$1; keep=$2; max=$3; dry=$4; enforce=$5; shift 5
 rf=
 if [ "$enforce" -eq 1 ]; then
   rf=$(mktemp) || exit 1
