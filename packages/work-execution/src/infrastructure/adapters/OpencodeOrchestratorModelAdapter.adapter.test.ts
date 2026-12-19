@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type {
   CommandExecutorPort,
@@ -146,6 +146,11 @@ function makeAdapter(options: {
     sleep: options.sleep ?? (async () => undefined),
   });
 }
+
+// A test that fakes the clock never leaks it into the next one, whether or not its assertions passed.
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe('OpencodeOrchestratorModelAdapter', () => {
   it('runs ocm-run with the tool-less orchestrator agent and a fixed prompt', async () => {
@@ -387,12 +392,15 @@ describe('OpencodeOrchestratorModelAdapter', () => {
   });
 
   it('captures usage, reports missing numbers as null and measures the duration', async () => {
+    // A clock the executor moves by exactly 5 ms: the measured duration does not depend on the machine's load.
+    vi.useFakeTimers({ toFake: ['Date'] });
     const measured = await makeAdapter({
       executor: new FakeExecutor(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 5));
+        vi.advanceTimersByTime(5);
         return success(stream({ text: 'Measured.', inputTokens: 123, outputTokens: 45, costUsd: 0.25 }));
       }),
     }).ask(REQUEST);
+    vi.useRealTimers();
 
     expect(measured.kind).toBe('answered');
     if (measured.kind !== 'answered') return;
@@ -400,7 +408,7 @@ describe('OpencodeOrchestratorModelAdapter', () => {
     expect(measured.usage.outputTokens).toBe(45);
     expect(measured.usage.costUsd).toBe(0.25);
     expect(measured.usage.durationMs).not.toBeNull();
-    expect(measured.usage.durationMs).toBeGreaterThanOrEqual(1);
+    expect(measured.usage.durationMs).toBe(5);
 
     const missing = await makeAdapter({
       executor: new FakeExecutor(() => success(stream({ text: 'Partial usage.', inputTokens: 9 }))),
@@ -501,9 +509,16 @@ describe('OpencodeOrchestratorModelAdapter agent permissions', () => {
     const failed = await failing.ask(REQUEST);
     expect(failed).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'transport' });
     expect(JSON.stringify(failed)).not.toContain('abc123');
-    const hanging = makeAdapter({ executor, scratchDir: '/lane-host/scratch/hanging-read', timeoutMs: 20, readAgents: () => new Promise<unknown>(() => undefined) });
-    expect(await hanging.ask(REQUEST)).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'timeout' });
-    expect(executor.calls).toHaveLength(0);
+    vi.useFakeTimers();
+    try {
+      const hanging = makeAdapter({ executor, scratchDir: '/lane-host/scratch/hanging-read', timeoutMs: 20, readAgents: () => new Promise<unknown>(() => undefined) });
+      const pending = hanging.ask(REQUEST);
+      await vi.advanceTimersByTimeAsync(21);
+      expect(await pending).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'timeout' });
+      expect(executor.calls).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('asks again when a cold server answers an empty list, up to three more times', async () => {
