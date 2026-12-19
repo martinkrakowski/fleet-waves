@@ -26,7 +26,9 @@
  * rows disagree under one id (`snapshot-conflict`) refuses every action that
  * depends on it. An unknown release or capacity fact refuses the action with
  * `facts-unknown`, and a snapshot that lacks a required field is
- * `malformed-input`.
+ * `malformed-input`. A loss the snapshot does not account for cuts the lists
+ * it reads; only the unknown operation facts an action depends on may account
+ * for such a loss, and such an action is refused `facts-unknown` anyway.
  *
  * The untrusted parts of the input are read through ONE bounded plain-data
  * snapshot; only that frozen copy is read afterwards, so no getter runs and no
@@ -249,12 +251,12 @@ interface PolicyCapacity {
 interface PolicyOperations {
   readonly releaseRunning: boolean | null;
   readonly capacity: readonly PolicyCapacity[] | null;
-  readonly unknownFacts: number;
 }
 
 interface PolicySnapshot {
   readonly haltClear: boolean;
   readonly cut: Readonly<Record<'runs' | 'units' | 'findings', boolean>>;
+  readonly unexplainedDrops: number;
   readonly runs: readonly PolicyRun[];
   readonly units: readonly PolicyUnit[];
   readonly findings: readonly PolicyFinding[];
@@ -282,6 +284,7 @@ interface PolicyContext {
   readonly haltClear: boolean;
   readonly sourcesUnavailable: readonly OrchestratorSource[];
   readonly cut: Readonly<Record<'runs' | 'units' | 'findings', boolean>>;
+  readonly unexplainedDrops: number;
   readonly conflicts: Readonly<Record<'runs' | 'units' | 'findings', boolean>>;
   readonly unitsByLane: ReadonlyMap<string, PolicyUnit>;
   readonly runsById: ReadonlyMap<string, PolicyRun>;
@@ -581,11 +584,8 @@ function capacityKnown(capacity: readonly PolicyCapacity[] | null): boolean {
 
 /** Reads the operations block of the frozen snapshot. */
 function parseOperations(value: unknown): PolicyOperations | null {
-  if (value === undefined) {
-    return { releaseRunning: null, capacity: null, unknownFacts: 0 };
-  }
-  if (value === null) {
-    return { releaseRunning: null, capacity: null, unknownFacts: 1 };
+  if (value === undefined || value === null) {
+    return { releaseRunning: null, capacity: null };
   }
   if (!isRecord(value)) {
     return null;
@@ -602,9 +602,7 @@ function parseOperations(value: unknown): PolicyOperations | null {
   if (!capacity.ok) {
     return null;
   }
-  const entries = capacity.value ?? null;
-  const unknownFacts = (releaseRunning === false ? 0 : 1) + (capacityKnown(entries) ? 0 : 1);
-  return { releaseRunning, capacity: entries, unknownFacts };
+  return { releaseRunning, capacity: capacity.value ?? null };
 }
 
 /** Reads a list of the frozen snapshot, cut at `max` items. */
@@ -665,30 +663,43 @@ function optionalCount(value: Record<string, unknown>, key: string): number | nu
 const ALL_CUT: Readonly<Record<'runs' | 'units' | 'findings', boolean>> = Object.freeze({ runs: true, units: true, findings: true });
 const NONE_CUT: Readonly<Record<'runs' | 'units' | 'findings', boolean>> = Object.freeze({ runs: false, units: false, findings: false });
 
+/** The cut of every list of the snapshot and the losses no list accounts for. */
+interface PolicyCuts {
+  readonly cut: Readonly<Record<'runs' | 'units' | 'findings', boolean>>;
+  readonly unexplainedDrops: number;
+}
+
 /**
- * Which lists of the snapshot may be incomplete, decided per list. `truncated`
- * and `dropped` are required. When the snapshot carries every omission count,
- * each list is cut only by its own counts: the runs by `runsOmitted` and
- * `droppedRuns`, the units by `unitsOmitted` and `droppedUnits`, the findings
- * only when the list itself lost an item (`findingsOmitted` also counts the
- * findings the rendered text leaves out although every one is in the list, so
- * that overflow is subtracted). A cut that no list accounts for, and a
- * snapshot without the counts, cut every list. Null is a malformed snapshot.
+ * Which lists of the snapshot may be incomplete, decided per list, and how
+ * many losses no list accounts for. `truncated` and `dropped` are required.
+ * When the snapshot carries every omission count, each list is cut only by its
+ * own counts: the runs by `runsOmitted` and `droppedRuns`, the units by
+ * `unitsOmitted` and `droppedUnits`, the findings only when the list itself
+ * lost an item (`findingsOmitted` also counts the findings the rendered text
+ * leaves out although every one is in the list, so that overflow is
+ * subtracted). A cut that no list accounts for, and a snapshot without the
+ * counts, cut every list. Null is a malformed snapshot.
  *
  * `dropped` is the builder's own total of everything it lost: items dropped
  * from a list, fields dropped from an item, duplicate rows and what the
  * operations block lost. Only the items and duplicates have a count of their
  * own (`droppedRuns`, `droppedUnits`, `duplicatesDropped`); a `dropped` above
- * that sum and above the number of unknown operation facts is a loss no list
- * accounts for, and an unexplained loss never passes: it cuts every list.
- * A lost operation fact is accounted for by its unknown fact and is decided
- * as `facts-unknown`, not as a truncated inventory.
+ * that sum is a loss no list accounts for, and an unexplained loss never
+ * passes: it cuts every list.
+ *
+ * The operations block shares that one total, so the policy cannot tell a lost
+ * operation fact from a lost datum of another list. An unknown operation fact
+ * therefore never explains a loss on its own: the loss is accounted for per
+ * action, by the unknown operation facts that action depends on (see
+ * `excusedDrops`). An action that depends on no unknown operation fact reads
+ * the loss as unexplained and refuses the lists it reads; an action that
+ * depends on one is refused `facts-unknown` in any case, so the loss it
+ * accounts for changes no verdict but the code that carries it.
  */
 function parseCuts(
   value: Record<string, unknown>,
   findingsLength: number,
-  operationUnknownFacts: number,
-): Readonly<Record<'runs' | 'units' | 'findings', boolean>> | null {
+): PolicyCuts | null {
   if (typeof value.truncated !== 'boolean' || !isCount(value.dropped)) {
     return null;
   }
@@ -703,7 +714,8 @@ function parseCuts(
   const { runsOmitted, unitsOmitted, findingsOmitted, prsOmitted } = counts;
   if (runsOmitted === undefined || unitsOmitted === undefined || findingsOmitted === undefined || prsOmitted === undefined) {
     const anyCount = OMISSION_COUNTS.some((key) => (counts[key] ?? 0) > 0);
-    return value.truncated || value.dropped > 0 || anyCount ? ALL_CUT : NONE_CUT;
+    const cut = value.truncated || value.dropped > 0 || anyCount ? ALL_CUT : NONE_CUT;
+    return { cut, unexplainedDrops: value.dropped };
   }
   const renderOverflow = Math.max(0, findingsLength - ORCHESTRATOR_SNAPSHOT_FINDINGS_RENDER_MAX);
   const cut = {
@@ -713,11 +725,11 @@ function parseCuts(
   };
   const accounted = cut.runs || cut.units || cut.findings || prsOmitted > 0;
   const explainedDrops = (counts.droppedRuns ?? 0) + (counts.droppedUnits ?? 0) + (counts.duplicatesDropped ?? 0);
-  const unexplainedDrops = value.dropped - explainedDrops;
-  if ((value.truncated && !accounted) || unexplainedDrops > operationUnknownFacts) {
-    return ALL_CUT;
+  const unexplainedDrops = Math.max(0, value.dropped - explainedDrops);
+  if (value.truncated && !accounted) {
+    return { cut: ALL_CUT, unexplainedDrops };
   }
-  return cut;
+  return { cut, unexplainedDrops };
 }
 
 /** Whether the scalar fields every snapshot carries are present and well formed. */
@@ -744,8 +756,8 @@ function parseSnapshot(value: unknown): PolicySnapshot | null {
   if (runs === null || units === null || findings === null || sources === null || operations === null) {
     return null;
   }
-  const cut = parseCuts(value, findings.length, operations.unknownFacts);
-  if (cut === null || !hasRequiredRootFields(value)) {
+  const cuts = parseCuts(value, findings.length);
+  if (cuts === null || !hasRequiredRootFields(value)) {
     return null;
   }
   // The halt must be exactly one of the two valid states. A missing, wrong or
@@ -761,7 +773,8 @@ function parseSnapshot(value: unknown): PolicySnapshot | null {
   }
   return {
     haltClear: value.halt === 'clear',
-    cut,
+    cut: cuts.cut,
+    unexplainedDrops: cuts.unexplainedDrops,
     runs,
     units,
     findings,
@@ -1018,6 +1031,7 @@ function buildContext(
     haltClear: snapshot.haltClear,
     sourcesUnavailable: snapshot.sourcesUnavailable,
     cut: snapshot.cut,
+    unexplainedDrops: snapshot.unexplainedDrops,
     conflicts: { runs: runs.conflict, units: units.conflict, findings: findings.conflict },
     unitsByLane,
     runsById: new Map(runs.rows.map((run) => [run.runId, run] as const)),
@@ -1036,6 +1050,28 @@ function isInventoryFact(fact: OrchestratorFact): fact is 'runs' | 'units' | 'fi
 }
 
 /**
+ * The losses an action may account for: one for every unknown operation fact
+ * the action depends on. The snapshot counts the operations block and the
+ * inventory lists in one total, so the policy cannot tell a lost operation
+ * fact from a lost datum of another list. An action that depends on an unknown
+ * operation fact is refused `facts-unknown` in any case, so the loss it
+ * accounts for changes no verdict but the code that carries it. An action that
+ * depends on no unknown operation fact accounts for no loss at all: every
+ * unexplained loss cuts the lists it reads.
+ */
+function excusedDrops(kind: ProposalKind, context: PolicyContext): number {
+  const facts = ORCHESTRATOR_ACTION_FACTS[kind];
+  let excused = 0;
+  if (facts.includes('release') && context.operations.releaseRunning !== false) {
+    excused += 1;
+  }
+  if (facts.includes('capacity') && !capacityKnown(context.operations.capacity)) {
+    excused += 1;
+  }
+  return excused;
+}
+
+/**
  * The first fact an action depends on that is not known, complete and unique:
  * its source unavailable, its list cut, its rows in conflict, or an unknown
  * operation fact. The facts come from `ORCHESTRATOR_ACTION_FACTS`; nothing else
@@ -1048,6 +1084,12 @@ function unknownFact(kind: ProposalKind, context: PolicyContext): OrchestratorPo
     return 'source-unavailable';
   }
   if (inventoryFacts.some((fact) => context.cut[fact])) {
+    return 'snapshot-truncated';
+  }
+  // A loss no list accounts for cuts the lists the action reads, unless the
+  // action depends on an unknown operation fact that accounts for it. An
+  // action that reads no list at all is not affected by a loss.
+  if (inventoryFacts.length > 0 && context.unexplainedDrops > excusedDrops(kind, context)) {
     return 'snapshot-truncated';
   }
   if (inventoryFacts.some((fact) => context.conflicts[fact])) {
@@ -1073,31 +1115,36 @@ function totalCapSpent(state: TickState): boolean {
   return state.acceptedTotal + 1 > ORCHESTRATOR_TICK_TOTAL_CAP;
 }
 
-/** Whether at least one known host has a free lane. */
-function decideCapacity(context: PolicyContext): OrchestratorPolicyRefusal | null {
+/**
+ * Whether a free lane is left. Only `lanesInUse` and `lanesMax` count;
+ * `gateSlots` is ignored. The lanes the dispatches of this tick already took
+ * are counted as used, so a host with one free lane admits one dispatch and
+ * not two. The free lanes of every host form one pool: the conductor places
+ * the dispatch on a host that has room, and it is the final authority on the
+ * admission.
+ */
+function decideCapacity(context: PolicyContext, state: TickState): OrchestratorPolicyRefusal | null {
   const capacity = context.operations.capacity;
   if (!capacityKnown(capacity) || capacity === null) {
     return 'facts-unknown';
   }
-  let hasRoom = false;
+  let free = 0;
   for (const entry of capacity) {
     const lanesInUse = entry.lanesInUse;
     const lanesMax = entry.lanesMax;
     if (lanesInUse === null || lanesInUse === undefined || lanesMax === null || lanesMax === undefined) {
       return 'facts-unknown';
     }
-    if (lanesInUse < lanesMax) {
-      hasRoom = true;
-    }
+    free += Math.max(0, lanesMax - lanesInUse);
   }
-  return hasRoom ? null : 'no-capacity';
+  return free - state.accepted.dispatch > 0 ? null : 'no-capacity';
 }
 
 /**
  * A dispatch. The conductor must not be halted, the lane must be a unit of the
  * snapshot, the unit must be ready and not on hold, the lane must be free, a
- * Tier 2 unit must carry a Fable-reviewed brief, and at least one host must
- * have a free lane.
+ * Tier 2 unit must carry a Fable-reviewed brief, and a free lane must be left
+ * once the dispatches of this tick are counted.
  */
 function decideDispatch(
   proposal: ParsedProposal,
@@ -1120,7 +1167,7 @@ function decideDispatch(
   if (unit.tier2 && !unit.fableReviewedBrief) {
     return 'tier2-needs-fable-brief';
   }
-  const capacity = decideCapacity(context);
+  const capacity = decideCapacity(context, state);
   if (capacity !== null) {
     return capacity;
   }

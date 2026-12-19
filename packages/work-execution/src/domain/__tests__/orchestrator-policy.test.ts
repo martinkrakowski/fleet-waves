@@ -55,7 +55,9 @@ function snapshot(overrides: Partial<OrchestratorSnapshot> = {}): OrchestratorSn
     dropped: 0,
     ops: {
       releaseRunning: false,
-      capacity: [{ host: 'host-a', lanesInUse: 0, lanesMax: 2, gateSlots: 4 }],
+      // Eight free lanes: the per-tick caps, not the capacity, decide the base
+      // rows that dispatch several lanes.
+      capacity: [{ host: 'host-a', lanesInUse: 0, lanesMax: 8, gateSlots: 4 }],
     },
     ...overrides,
   };
@@ -1158,6 +1160,65 @@ describe('orchestrator proposal policy', () => {
         }),
       });
       expect(codes(free)).toEqual(['accepted']);
+    });
+
+    it('counts the dispatches of this tick against the free lanes of the hosts', () => {
+      const oneFreeLane = snapshot({
+        units: readyUnits('lane-a', 'lane-b'),
+        ops: {
+          releaseRunning: false,
+          capacity: [{ host: 'host-a', lanesInUse: 1, lanesMax: 2, gateSlots: 4 }],
+        },
+      });
+      expect(codes(evaluate([dispatch('lane-a'), dispatch('lane-b')], { snapshot: oneFreeLane }))).toEqual([
+        'accepted',
+        'no-capacity',
+      ]);
+
+      const twoFreeLanes = snapshot({
+        units: readyUnits('lane-a', 'lane-b'),
+        ops: {
+          releaseRunning: false,
+          capacity: [
+            { host: 'host-a', lanesInUse: 1, lanesMax: 2, gateSlots: 4 },
+            { host: 'host-b', lanesInUse: 0, lanesMax: 1, gateSlots: 4 },
+          ],
+        },
+      });
+      expect(codes(evaluate([dispatch('lane-a'), dispatch('lane-b')], { snapshot: twoFreeLanes }))).toEqual([
+        'accepted',
+        'accepted',
+      ]);
+    });
+
+    it('never lets an unknown operations fact explain a loss of another list', () => {
+      const lostRun = snapshot({
+        dropped: 1,
+        runsOmitted: 0,
+        unitsOmitted: 0,
+        findingsOmitted: 0,
+        prsOmitted: 0,
+        units: readyUnits('lane-a'),
+        ops: { releaseRunning: false, capacity: null },
+        runs: [
+          run({ runId: TERMINAL_RUN_ID, workOrderId: WORK_ORDER_ID, state: 'stopped' }),
+          run({ runId: RUN_ID, workOrderId: null, state: 'running' }),
+        ],
+      });
+      // The close depends on the runs and the release state, both known here:
+      // the lost work-order id of the active run is accounted for by nothing,
+      // so the runs are cut and the close is refused.
+      expect(codes(evaluate([close(WORK_ORDER_ID)], { snapshot: lostRun }))).toEqual(['snapshot-truncated']);
+      // The dispatch depends on the unknown capacity fact, so the loss is
+      // accounted for by it and the dispatch is refused for the unknown fact.
+      expect(codes(evaluate([dispatch('lane-a')], { snapshot: lostRun }))).toEqual(['facts-unknown']);
+      // A known capacity leaves the loss unexplained for every action.
+      const knownCapacity = {
+        ...lostRun,
+        ops: { releaseRunning: false, capacity: [{ host: 'host-a', lanesInUse: 0, lanesMax: 1, gateSlots: 4 }] },
+      };
+      expect(codes(evaluate([close(WORK_ORDER_ID)], { snapshot: knownCapacity }))).toEqual(['snapshot-truncated']);
+      expect(codes(evaluate([dispatch('lane-a')], { snapshot: knownCapacity }))).toEqual(['snapshot-truncated']);
     });
 
     it('refuses the sixth accepted proposal of a tick and counts only accepted ones', () => {
