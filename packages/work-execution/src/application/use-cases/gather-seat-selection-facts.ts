@@ -437,6 +437,32 @@ export function latestSeatPlanOf(attemptRecords: readonly (AttemptRecord | null)
   return planResult.success && planResult.value !== undefined ? planResult.value : null;
 }
 
+/**
+ * The run's current seat plan: the plan of the latest attempt that carries one, provided the first
+ * attempt's frozen plan is present and parses (a corrupt or missing first plan reads as no plan, as
+ * it always did); null otherwise. Equal to the first attempt's plan until an operator refreshes the
+ * remaining seats, after which the latest attempt holds the refreshed plan.
+ */
+export function runSeatPlanOf(attemptRecords: readonly (AttemptRecord | null)[]): SeatPlan | null {
+  const first = attemptRecords[0] ?? null;
+  if (first === null || first.seatPlan === null || first.seatPlan === undefined) {
+    return null;
+  }
+  const frozen = SeatPlan.create(first.seatPlan);
+  if (!frozen.success || frozen.value === undefined) {
+    return null;
+  }
+  for (let index = attemptRecords.length - 1; index > 0; index -= 1) {
+    const attempt = attemptRecords[index];
+    if (attempt === null || attempt === undefined || attempt.seatPlan === null || attempt.seatPlan === undefined) {
+      continue;
+    }
+    const planResult = SeatPlan.create(attempt.seatPlan);
+    return planResult.success && planResult.value !== undefined ? planResult.value : null;
+  }
+  return frozen.value;
+}
+
 /** The models that ran or were bound for the run's attempts, in record order (K5, §3.5.6). */
 export function implementerModelsOfRecords(attemptRecords: readonly (AttemptRecord | null)[]): string[] {
   const models: string[] = [];

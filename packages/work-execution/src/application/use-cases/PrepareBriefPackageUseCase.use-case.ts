@@ -24,7 +24,9 @@ import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import { isPlanSecretShaped } from '../../domain/lane-plan-sidecar.js';
 import { applyCiGateParity } from '../../domain/ci-gate-parity.js';
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
-import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
+import { snapshotPlainDataRecord, readBoundedDenseArray, readDataProperty } from '../../domain/plain-record-reads.js';
+import { planAutoSplit } from '../../domain/fan-out.js';
+import type { IsProxy } from '@fleet/shared';
 import { AcceptanceSpec, isAcceptanceSpecShellError } from '../../domain/value-objects/AcceptanceSpec.vo.js';
 import type { AcceptanceSpecOptions } from '../../domain/value-objects/AcceptanceSpec.vo.js';
 import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
@@ -39,6 +41,7 @@ import {
   BRIEF_PACKAGE_MAX_RESOURCE_VALUE_CHARS,
   BRIEF_PACKAGE_MAX_DECISION_REFS,
   BRIEF_PACKAGE_MAX_PATH_CHARS,
+  BRIEF_PACKAGE_MAX_OWNED_PATHS,
   BriefPackage,
   byCodeUnit,
 } from '../../domain/value-objects/BriefPackage.vo.js';
@@ -94,6 +97,28 @@ export type PrepareBriefPackageUseCaseRequest = PrepareBriefPackageRequest & {
    * conducted gate runs every check CI's required `gate` job runs.
    */
   readonly ciGateParity?: boolean;
+  /**
+   * FANOUT-4: optional fan-out mode. When omitted the default-off behaviour
+   * is kept unchanged. When 'auto-split' parts must be supplied and are
+   * validated into the manifest and digest.
+   */
+  readonly fanOut?: BriefFanOutMode;
+  /**
+   * FANOUT-4: parts for auto-split fan-out. Each part has an `id`, an
+   * `ownedPaths` list and a `landsAfter` list of part ids. Only meaningful
+   * when `fanOut` is `'auto-split'`; rejected otherwise.
+   */
+  readonly parts?: readonly BriefFanOutPart[];
+};
+
+/** Fan-out mode for brief splitting. */
+export type BriefFanOutMode = 'off' | 'best-of-n' | 'auto-split';
+
+/** One declared part of an auto-split brief. */
+export type BriefFanOutPart = {
+  readonly id: string;
+  readonly ownedPaths: readonly string[];
+  readonly landsAfter: readonly string[];
 };
 
 /**
@@ -102,6 +127,36 @@ export type PrepareBriefPackageUseCaseRequest = PrepareBriefPackageRequest & {
  * injected; production composition roots inject SHA-256 (`sha256HexDigest`).
  * It keeps the application layer free of Node built-ins.
  */
+/** FANOUT-4: fixed refusal reasons for validateFanOutRequest. */
+const FAN_OUT_MODE_REASON = 'fanOut must be one of off, best-of-n, auto-split';
+const FAN_OUT_PARTS_DISALLOWED_REASON = 'fanOut parts are only valid when fanOut is auto-split';
+const FAN_OUT_SPLIT_UNSPECIFIED_REASON = 'split-unspecified';
+const FAN_OUT_MAX_PARTS_INSPECTED = 16;
+const MAX_FANOUT_SUB_LANES = 3;
+const FAN_OUT_PART_KEYS: readonly string[] = ['id', 'ownedPaths', 'landsAfter'];
+
+/**
+ * The detector is deliberately a no-op here. `planAutoSplit` receives only
+ * the fresh plain objects produced by the validation below, never an input
+ * object or an array supplied by the caller. The application layer cannot
+ * import a runtime-specific Proxy detector (and must not import Node
+ * built-ins), so a callable no-op is the only honest detector for that
+ * already-decoded value.
+ */
+const NO_PROXY_DETECTOR: IsProxy = () => false;
+
+/** One bounded, non-empty, non-secret path-like value used by fan-out input. */
+function isFanOutText(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.trim().length > 0 &&
+    !value.includes('\u0000') &&
+    value.length <= BRIEF_PACKAGE_MAX_PATH_CHARS &&
+    !isPlanSecretShaped(value)
+  );
+}
+
+/** FNV-1a test and fallback helper; production composition roots inject SHA-256 (`sha256HexDigest`). */
 const DIGEST_SEEDS: readonly number[] = [
   0x811c9dc5, 0x01000193, 0x41c6ce57, 0x9e3779b9, 0xdeadbeef, 0x0badc0de, 0x12345678, 0x7fffffff,
 ];
@@ -565,6 +620,165 @@ function isContextDecisionObject(value: unknown): boolean {
   );
 }
 
+/**
+ * FANOUT-4: validate fanOut and parts on the request before any outbound call.
+ * Pure: no I/O, no port calls. Returns `{ ok, fanOut, parts }` or a refusal
+ * reason. A throwing Proxy trap is caught and returns `split-invalid` (or
+ * `fanOut must be one of off, best-of-n, auto-split`).
+ */
+function validateFanOutRequest(
+  request: PrepareBriefPackageUseCaseRequest,
+): {
+  ok: true; fanOut: BriefFanOutMode | undefined; parts: readonly BriefFanOutPart[] | undefined;
+} | {
+  ok: false;
+  reason: string;
+} {
+  try {
+    // A request that cannot be decoded is not an omitted fan-out. In
+    // particular, an accessor on `fanOut` must not silently become the
+    // default-off branch.
+    if (!isPlainRecordObject(request)) {
+      return { ok: false, reason: 'split-invalid' };
+    }
+    // Read `fanOut` and `parts` separately, as data properties only (no getter
+    // runs), so a field that cannot be read is reported against its own
+    // refusal: an unreadable `fanOut` is a mode failure, an unreadable `parts`
+    // a split shape failure.
+    const fanOutRead = readDataProperty(request, 'fanOut', NO_PROXY_DETECTOR);
+    if (!fanOutRead.ok) {
+      return { ok: false, reason: FAN_OUT_MODE_REASON };
+    }
+    const partsRead = readDataProperty(request, 'parts', NO_PROXY_DETECTOR);
+    if (!partsRead.ok) {
+      return { ok: false, reason: 'split-invalid' };
+    }
+    const fanOut = fanOutRead.value;
+    const parts = partsRead.value;
+
+    // If fanOut is omitted (undefined), default-off behaviour; parts must also
+    // be omitted, else refusal.
+    if (fanOut === undefined) {
+      if (parts !== undefined) {
+        return { ok: false, reason: FAN_OUT_PARTS_DISALLOWED_REASON };
+      }
+      return { ok: true, fanOut: undefined, parts: undefined };
+    }
+
+    // fanOut is present: verify it is one of the three modes.
+    if (fanOut !== 'off' && fanOut !== 'best-of-n' && fanOut !== 'auto-split') {
+      return { ok: false, reason: FAN_OUT_MODE_REASON };
+    }
+
+    // When fanOut is 'off' or 'best-of-n': parts must be absent.
+    if (fanOut === 'off' || fanOut === 'best-of-n') {
+      if (parts !== undefined) {
+        return { ok: false, reason: FAN_OUT_PARTS_DISALLOWED_REASON };
+      }
+      return { ok: true, fanOut, parts: undefined };
+    }
+
+    // fanOut === 'auto-split': parts are required and must be validated.
+    // parts omitted, null, or empty array → split-unspecified.
+    if (parts === undefined || parts === null) {
+      return { ok: false, reason: FAN_OUT_SPLIT_UNSPECIFIED_REASON };
+    }
+
+    // Validate parts with readBoundedDenseArray (max 16 parts).
+    const denseParts = readBoundedDenseArray(parts, FAN_OUT_MAX_PARTS_INSPECTED);
+    if (denseParts === null) {
+      return { ok: false, reason: 'split-invalid' };
+    }
+    if (denseParts.length === 0) {
+      return { ok: false, reason: FAN_OUT_SPLIT_UNSPECIFIED_REASON };
+    }
+
+    // Validate each part element via snapshotPlainDataRecord: must be non-null
+    // with exact own enumerable data keys ['id', 'ownedPaths', 'landsAfter']
+    // (length 3, no missing or extra keys, no __proto__/constructor/prototype values).
+    const normalizedParts: BriefFanOutPart[] = [];
+    for (const partEntry of denseParts.array) {
+      const partSnapshot = snapshotPlainDataRecord(partEntry);
+      if (partSnapshot === null) {
+        return { ok: false, reason: 'split-invalid' };
+      }
+      const keys = Object.keys(partSnapshot);
+      if (
+        keys.length !== FAN_OUT_PART_KEYS.length ||
+        !FAN_OUT_PART_KEYS.every((key) => Object.hasOwn(partSnapshot, key)) ||
+        keys.some((key) => key === '__proto__' || key === 'constructor' || key === 'prototype')
+      ) {
+        return { ok: false, reason: 'split-invalid' };
+      }
+
+      const id = partSnapshot.id;
+      if (!isFanOutText(id)) {
+        return { ok: false, reason: 'split-invalid' };
+      }
+
+      const ownedPathsResult = readBoundedDenseArray(partSnapshot.ownedPaths, BRIEF_PACKAGE_MAX_OWNED_PATHS);
+      if (ownedPathsResult === null || !ownedPathsResult.array.every(isFanOutText)) {
+        return { ok: false, reason: 'split-invalid' };
+      }
+
+      const landsAfterResult = readBoundedDenseArray(partSnapshot.landsAfter, BRIEF_PACKAGE_MAX_OWNED_PATHS);
+      if (landsAfterResult === null || !landsAfterResult.array.every(isFanOutText)) {
+        return { ok: false, reason: 'split-invalid' };
+      }
+
+      // Normalize part into a fresh plain object (no shared array refs with caller).
+      normalizedParts.push({
+        id,
+        ownedPaths: [...ownedPathsResult.array],
+        landsAfter: [...landsAfterResult.array],
+      });
+    }
+
+    // Validate the parent's owned paths from the same decoded request. The
+    // plan helper requires a non-empty dense list of usable paths.
+    const ownedPathsRead = readDataProperty(request, 'ownedPaths', NO_PROXY_DETECTOR);
+    if (!ownedPathsRead.ok) {
+      return { ok: false, reason: 'split-invalid' };
+    }
+    const parentOwnedPaths = readBoundedDenseArray(
+      ownedPathsRead.value,
+      BRIEF_PACKAGE_MAX_OWNED_PATHS,
+    );
+    if (
+      parentOwnedPaths === null ||
+      parentOwnedPaths.length === 0 ||
+      !parentOwnedPaths.array.every(isFanOutText)
+    ) {
+      return { ok: false, reason: 'split-invalid' };
+    }
+
+    // `planAutoSplit` uses the domain contract's `partId` key, while the
+    // public brief request and manifest use the shorter `id` key. Translate
+    // only at this boundary; the frozen manifest keeps `id`.
+    const planParts = normalizedParts.map((part) => ({
+      partId: part.id,
+      ownedPaths: part.ownedPaths,
+      landsAfter: part.landsAfter,
+    }));
+    const autoSplitResult = planAutoSplit(
+      {
+        parentOwnedPaths: parentOwnedPaths.array,
+        parts: planParts,
+      },
+      NO_PROXY_DETECTOR,
+      MAX_FANOUT_SUB_LANES,
+    );
+    if (autoSplitResult.kind !== 'ok') {
+      return { ok: false, reason: autoSplitResult.kind };
+    }
+
+    return { ok: true, fanOut: 'auto-split', parts: normalizedParts };
+  } catch {
+    // Throwing Proxy trap or any unexpected error: refuse safely.
+    return { ok: false, reason: 'split-invalid' };
+  }
+}
+
 /** Why `contextDecisions` is unusable, or null when it is a valid array of decisions (the contract requires it). */
 function contextDecisionsError(value: unknown): string | null {
   if (!Array.isArray(value)) {
@@ -669,6 +883,10 @@ export function validateStaticBriefRequest(
   const reviewerCheck = validateReviewerAndPlan(request);
   if ('reason' in reviewerCheck) {
     return { ok: false, reason: reviewerCheck.reason };
+  }
+  const fanOutCheck = validateFanOutRequest(request as PrepareBriefPackageUseCaseRequest);
+  if (!fanOutCheck.ok) {
+    return { ok: false, reason: fanOutCheck.reason };
   }
   return { ok: true };
 }
@@ -793,6 +1011,10 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
     if ('reason' in reviewerCheck) {
       return { reason: reviewerCheck.reason };
     }
+    const fanOutCheck = validateFanOutRequest(request);
+    if (!fanOutCheck.ok) {
+      return { reason: fanOutCheck.reason };
+    }
 
     let authored: Extract<AuthoredBriefResult, { readonly outcome: 'authored' }>;
     if (request.proseMarkdown !== undefined) {
@@ -877,6 +1099,8 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
               },
             }
           : {}),
+        ...(fanOutCheck.fanOut !== undefined ? { fanOut: fanOutCheck.fanOut } : {}),
+        ...(fanOutCheck.parts !== undefined ? { parts: fanOutCheck.parts } : {}),
         selectedKnowledgeVersions,
     };
     const manifestJson = JSON.stringify(manifestObject, null, 2);
@@ -940,9 +1164,15 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
       throw new Error('Not implemented: PrepareBriefPackageUseCase');
     }
     // CO28b: a runtime request that is not a plain object (null, primitive,
-    // array or hostile record) is refused, never thrown on.
-    if (!isPlainRecordObject(request)) {
-      return { outcome: 'rejected', reason: 'Brief request must be a plain object' };
+    // array or hostile record) is refused, never thrown on. The plain-record
+    // check itself can invoke a hostile Proxy's prototype trap, so it is
+    // guarded as well as the ordinary shape check.
+    try {
+      if (!isPlainRecordObject(request)) {
+        return { outcome: 'rejected', reason: 'Brief request must be a plain object' };
+      }
+    } catch {
+      return { outcome: 'rejected', reason: 'Brief request could not be read safely' };
     }
 
     let built;
@@ -1124,9 +1354,15 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
     }
 
     // CO28b: a runtime request that is not a plain object (null, primitive,
-    // array or hostile record) is refused, never thrown on.
-    if (!isPlainRecordObject(request)) {
-      return { outcome: 'rejected', reason: 'Brief request must be a plain object' };
+    // array or hostile record) is refused, never thrown on. The plain-record
+    // check itself can invoke a hostile Proxy's prototype trap, so it is
+    // guarded as well as the ordinary shape check.
+    try {
+      if (!isPlainRecordObject(request)) {
+        return { outcome: 'rejected', reason: 'Brief request must be a plain object' };
+      }
+    } catch {
+      return { outcome: 'rejected', reason: 'Brief request could not be read safely' };
     }
 
     // Preview rejections never echo artifact or offending paths: the preview
