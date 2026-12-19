@@ -246,6 +246,21 @@ describe('GateSequence stop', () => {
     await waitFor(join(root, sequenceSupervisorRef(HASH_B), 'ended'));
   }, 40_000);
 
+  it('does not signal through a linked supervisor directory', async () => {
+    const stranger = spawn('sh', ['-c', 'sleep 61.0130', 'fleet-gate-seq', join(base, 'elsewhere')], { stdio: 'ignore' });
+    children.push(stranger);
+    const target = join(base, 'elsewhere');
+    mkdirSync(target);
+    writeFileSync(join(target, 'pid'), `${String(stranger.pid)}\n`);
+    mkdirSync(root, { recursive: true });
+    symlinkSync(target, join(root, sequenceSupervisorRef(HASH_A)));
+    await sleep(150);
+    const result = await jobs.stopByKeyHash({ keyHash: HASH_A });
+    expect(result.ok).toBe(true);
+    expect(alive(stranger.pid as number)).toBe(true);
+    expect(existsSync(join(target, 'stop'))).toBe(false);
+  }, 30_000);
+
   it('stops plain per-command jobs of the key hash by the same call', async () => {
     const started = await jobs.poll({
       jobRef: `${HASH_A}-c0`,
