@@ -827,7 +827,10 @@ function parseNextTicket(
   if (rawTicket === null) {
     return null;
   }
-  if (!rawTicket.found || rawTicket.value === null) {
+  if (!rawTicket.found) {
+    return null;
+  }
+  if (rawTicket.value === null) {
     return { ticket: null };
   }
   const ticket = parseTicket(rawTicket.value);
