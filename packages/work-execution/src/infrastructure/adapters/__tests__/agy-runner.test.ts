@@ -1363,7 +1363,7 @@ describe('Hostile input handling', () => {
     ];
     const expected = { outcome: 'refused', reason: 'Runner does not satisfy required isolation capabilities' };
     for (const field of fields) {
-      for (const value of ['true', 'false', 1, 0, null, {}]) {
+      for (const value of ['true', 'false', 1, 0, null, {}, undefined]) {
         const request = makeStartRequest({
           requiredCapabilities: { ...requiredCapabilities, [field]: value } as never,
         });

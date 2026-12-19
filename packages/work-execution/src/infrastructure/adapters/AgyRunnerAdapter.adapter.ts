@@ -472,7 +472,7 @@ function capabilitiesWellFormed(value: object): boolean {
   const known = Object.keys(need).every((key) => CAPABILITY_KEYS.has(key));
   return (
     known &&
-    capabilityBooleans.every((key) => need[key] === undefined || typeof need[key] === 'boolean')
+    capabilityBooleans.every((key) => !(key in need) || typeof need[key] === 'boolean')
   );
 }
 
