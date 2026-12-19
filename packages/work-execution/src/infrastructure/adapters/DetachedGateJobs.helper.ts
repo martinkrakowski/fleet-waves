@@ -48,8 +48,10 @@
  */
 
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { types } from 'node:util';
 
 import { decodeGateStartArgs, type JsonObject } from '@fleet/hostd-protocol';
+import type { IsProxy } from '@fleet/shared';
 
 import {
   listGateJobsOverVerb,
@@ -58,7 +60,8 @@ import {
   type GatePollVerbOutcome,
 } from './GateJobVerb.helper.js';
 import {
-  isValidSequenceStart,
+  snapshotKeyHashRequest,
+  snapshotSequenceStart,
   parseSequenceStartLine,
   sequenceStartArgs,
   sequenceStartResult,
@@ -424,6 +427,8 @@ export interface DetachedGateJobsOptions {
   readonly ptraceScopeFile?: string;
   /** The directories gate sequences look their trusted tools up in; default `/usr/bin` and `/bin`. Tests only. */
   readonly sequenceToolDirs?: readonly string[];
+  /** The Proxy detector the sequence entry points use to refuse a hostile request; default `util.types.isProxy`. */
+  readonly isProxy?: IsProxy;
   /** The clock for the overdue check of a verb answer; default `Date.now`. */
   readonly nowMs?: () => number;
   /** The repository name the host agent knows; a start goes over the `gate.start` verb only when it is set. */
@@ -897,17 +902,13 @@ export class DetachedGateJobs {
    */
   async startSequence(request: SequenceStartRequest): Promise<SequenceStartResult> {
     try {
-      let valid = false;
-      try {
-        valid = isValidSequenceStart(request);
-      } catch {
-        valid = false;
-      }
-      if (!valid) {
+      // The request is read exactly once, into a frozen copy; everything after reads only the copy.
+      const copy = snapshotSequenceStart(request, this.options.isProxy ?? types.isProxy);
+      if (copy === null) {
         return { ok: false, reason: 'sequence-invalid' };
       }
       const { argv, input } = sequenceStartArgs(
-        request,
+        copy,
         this.options.root ?? '',
         this.options.ptraceScopeFile ?? DEFAULT_PTRACE_FILE,
         this.options.sequenceToolDirs,

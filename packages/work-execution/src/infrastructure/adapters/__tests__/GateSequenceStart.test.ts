@@ -352,7 +352,33 @@ describe('GateSequence start', () => {
       delete list[index];
       return list;
     };
-    const good = request([command(0, 'true'), command(1, 'true')]);
+    const good = request([command(0, 'true'), command(1, 'true'), command(2, 'true')]);
+    const [c0, c1, c2] = good.commands as [SequenceCommand, SequenceCommand, SequenceCommand];
+    let getterCalls = 0;
+    let trapCalls = 0;
+    const counted = <T,>(value: T): T => {
+      getterCalls += 1;
+      return value;
+    };
+    const changing = {
+      ...good,
+      get keyHash(): string {
+        getterCalls += 1;
+        return getterCalls === 1 ? good.keyHash : '../../escape';
+      },
+    };
+    const mapped = [c0, c1, c2];
+    Object.defineProperty(mapped, 'map', { value: () => counted([]), enumerable: true });
+    const proxied = new Proxy(good, {
+      get: (target, key, receiver) => {
+        trapCalls += 1;
+        return Reflect.get(target, key, receiver) as unknown;
+      },
+      ownKeys: (target) => {
+        trapCalls += 1;
+        return Reflect.ownKeys(target);
+      },
+    });
     const bad: unknown[] = [
       {},
       null,
@@ -362,25 +388,33 @@ describe('GateSequence start', () => {
       { ...good, commands: [null, null] },
       { ...good, commands: [{}, {}] },
       { ...good, keyHash: 7 },
-      { ...good, commands: [{ ...good.commands[0], argv: 'x' }, good.commands[1]] },
-      // A hole in the commands, a hole in an argv and accessors that throw.
-      { ...good, commands: withHole([good.commands[0], good.commands[0], good.commands[1]], 1) },
-      { ...good, commands: [{ ...good.commands[0], argv: withHole(['sh', '-c', 'x'], 1) }, good.commands[1]] },
+      { ...good, extra: 1 },
+      { ...good, [Symbol('s')]: 1 },
+      { ...good, commands: [{ ...c0, argv: 'x' }, c1] },
+      // A hole with an otherwise VALID entry behind it: only the hole can be the reason.
+      { ...good, commands: withHole([c0, c1, c2], 1) },
+      { ...good, commands: [{ ...c0, argv: withHole(['sh', '-c', 'x'], 1) }, c1] },
+      // A getter that answers differently the second time, an own `map` on the array, a Proxy.
+      changing,
+      { ...good, commands: mapped },
+      proxied,
       {
         ...good,
         commands: [
           {
-            ...good.commands[0],
+            ...c0,
             get argv(): string[] {
+              getterCalls += 1;
               throw new Error('boom');
             },
           },
-          good.commands[1],
+          c1,
         ],
       },
       {
         ...good,
         get commands(): unknown[] {
+          getterCalls += 1;
           throw new Error('boom');
         },
       },
@@ -391,6 +425,9 @@ describe('GateSequence start', () => {
         reason: 'sequence-invalid',
       });
     }
+    // No getter ran and no Proxy trap ran: the request was refused without being read through them.
+    expect(getterCalls).toBe(0);
+    expect(trapCalls).toBe(0);
     expect(existsSync(root)).toBe(false);
   });
 
