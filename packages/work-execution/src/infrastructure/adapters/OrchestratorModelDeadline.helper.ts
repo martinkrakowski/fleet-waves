@@ -1,3 +1,5 @@
+import { posix } from 'node:path';
+
 /**
  * The one deadline of an orchestrator model call, shared by the agy and the
  * opencode ports: how long the call may take (the caller's bound, never more
@@ -35,14 +37,39 @@ export interface ScratchLease {
 
 const heldScratchDirectories = new Set<string>();
 
-/** Take the hold on a scratch directory, or null when a call or a late step of one still holds it. */
-export function leaseScratchDirectory(scratchDir: string): ScratchLease | null {
-  if (heldScratchDirectories.has(scratchDir)) return null;
-  heldScratchDirectories.add(scratchDir);
+/**
+ * Why a scratch directory path is not usable, or null: it must be exactly its own normalised absolute form
+ * (POSIX), without a trailing slash, a double slash, a `.` or `..` segment, a control character or a blank at
+ * either end, so that one directory has one spelling and one lease. Links are not resolved here; that is the
+ * scratch helper's job.
+ */
+export function scratchDirectoryRefusal(scratchDir: unknown): string | null {
+  if (typeof scratchDir !== 'string' || !scratchDir.startsWith('/')) {
+    return 'the scratch directory must be an absolute path on the lane host';
+  }
+  // eslint-disable-next-line no-control-regex -- control characters are exactly what is refused here
+  if (/[\u0000-\u001f\u007f]/.test(scratchDir) || scratchDir !== scratchDir.trim()) {
+    return 'the scratch directory must not contain a control character or a blank at either end';
+  }
+  if (scratchDir === '/' || scratchDir !== posix.normalize(scratchDir) || scratchDir.endsWith('/')) {
+    return 'the scratch directory must be a normalised path without a trailing slash';
+  }
+  return null;
+}
+
+/**
+ * Take the hold on a scratch directory, or null when a call or a late step of one still holds it. The key
+ * is the checked path under its scope (the tool and, where hosts can share a path, the host), so two
+ * hosts that share a path do not hold each other.
+ */
+export function leaseScratchDirectory(scope: string, scratchDir: string): ScratchLease | null {
+  const key = `${scope}\u0000${scratchDir}`;
+  if (heldScratchDirectories.has(key)) return null;
+  heldScratchDirectories.add(key);
   let pending = 0;
   let finished = false;
   const releaseWhenIdle = (): void => {
-    if (finished && pending === 0) heldScratchDirectories.delete(scratchDir);
+    if (finished && pending === 0) heldScratchDirectories.delete(key);
   };
   return {
     track(work) {

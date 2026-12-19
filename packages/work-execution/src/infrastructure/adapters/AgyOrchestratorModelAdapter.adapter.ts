@@ -99,7 +99,13 @@ import {
   isValidAgyModel,
   resolveBundledAgyRunPath,
 } from './AgyRunnerAdapter.adapter.js';
-import { callBudgetMs, leaseScratchDirectory, runWithinDeadline, type ScratchLease } from './OrchestratorModelDeadline.helper.js';
+import {
+  callBudgetMs,
+  leaseScratchDirectory,
+  runWithinDeadline,
+  scratchDirectoryRefusal,
+  type ScratchLease,
+} from './OrchestratorModelDeadline.helper.js';
 
 /** agy's read-only mode: the tick's model never edits a file and never runs a command. */
 const AGY_TICK_MODE = 'plan';
@@ -193,16 +199,7 @@ function modelRefusal(model: string): string | null {
 
 /** The reason a scratch worktree may not be used, or null when it is usable. */
 function scratchDirRefusal(scratchDir: string): string | null {
-  if (typeof scratchDir !== 'string' || !scratchDir.startsWith('/')) {
-    return 'the scratch directory must be an absolute path on the lane host';
-  }
-  if (scratchDir.includes('\0')) {
-    return 'the scratch directory must not contain a NUL byte';
-  }
-  if (scratchDir.endsWith('/') || scratchDir.split('/').includes('..')) {
-    return 'the scratch directory must be a normalised path without a trailing slash';
-  }
-  return null;
+  return scratchDirectoryRefusal(scratchDir);
 }
 
 /** The reason a tick budget may not be used, or null when it is usable. */
@@ -411,7 +408,7 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
   }): Promise<OrchestratorModelResult> {
     // Held until the call has answered AND every step it started (brief writer, run, abort) has settled:
     // a late writer must never overwrite the brief of a second call. Refused at once, nothing started.
-    const lease = leaseScratchDirectory(this.options.scratchDir);
+    const lease = leaseScratchDirectory('agy', this.options.scratchDir);
     if (lease === null) {
       return this.unavailable('transport');
     }

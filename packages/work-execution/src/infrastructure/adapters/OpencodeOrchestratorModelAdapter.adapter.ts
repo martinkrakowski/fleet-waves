@@ -29,7 +29,13 @@ import type {
   OrchestratorModelUnavailableReason,
 } from '../../application/ports/out/OrchestratorModelPort.out-port.js';
 import { buildRunnerEnv, defaultOcmRunPath } from './ExecutionRunnerAdapter.adapter.js';
-import { callBudgetMs, leaseScratchDirectory, runWithinDeadline, type ScratchLease } from './OrchestratorModelDeadline.helper.js';
+import {
+  callBudgetMs,
+  leaseScratchDirectory,
+  runWithinDeadline,
+  scratchDirectoryRefusal,
+  type ScratchLease,
+} from './OrchestratorModelDeadline.helper.js';
 
 /** The only opencode agent names an orchestrator tick may ask. */
 export const ORCHESTRATOR_OPENCODE_AGENTS = ['orchestrator-tick'] as const;
@@ -187,11 +193,12 @@ function validatedModel(value: unknown): string {
 }
 
 function validatedScratchDir(value: unknown): string {
-  const scratchDir = requiredText(value, 'scratchDir');
-  if (!path.isAbsolute(scratchDir)) {
-    throw new Error('scratchDir must be absolute');
+  // Exactly its own normalised absolute form: one directory, one spelling, one lease. Never repaired.
+  const refusal = scratchDirectoryRefusal(value);
+  if (refusal !== null) {
+    throw new Error(`scratchDir: ${refusal}`);
   }
-  return path.resolve(scratchDir);
+  return value as string;
 }
 
 function validatedTransport(value: unknown): 'local' | 'ssh' {
@@ -613,7 +620,7 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
   }): Promise<OrchestratorModelResult> {
     // Held until the call has answered AND every step it started has settled: a late writer or run must
     // never overlap a second call in the same scratch directory. Refused at once, nothing started.
-    const lease = leaseScratchDirectory(this.options.scratchDir);
+    const lease = leaseScratchDirectory(`opencode:${this.options.host.transport === 'ssh' ? this.options.host.sshAlias : 'local'}`, this.options.scratchDir);
     if (lease === null) {
       return unavailable(this.seatId, 'transport');
     }

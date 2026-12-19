@@ -262,6 +262,33 @@ describe.each([AGY, OPENCODE])('the $name orchestrator model port', (harness) =>
   });
 });
 
+describe.each([AGY, OPENCODE])('the $name port takes only a scratch directory in its own normalised form', (harness) => {
+  test.each([
+    '/lane/scratch/job/',
+    '/lane/scratch/./job',
+    '/lane/scratch//job',
+    '/lane/scratch/job/..',
+    '/lane/scratch/../job',
+    'lane/scratch/job',
+    './job',
+    '/',
+    '',
+    ' /lane/scratch/job',
+    '/lane/scratch/job ',
+    '/lane/scratch/job\u0000',
+    '/lane/scratch/job\n',
+    '/lane/scratch/job\u007f',
+  ])('refuses %j when it is built', (scratchDir) => {
+    const executor = new RecordingExecutor({ exitCode: 0 });
+    expect(() => harness.make(executor, SEAT_BUDGET_MS, async () => undefined, newCounts(), scratchDir)).toThrow();
+  });
+
+  test('accepts the clean form', () => {
+    const executor = new RecordingExecutor({ exitCode: 0 });
+    expect(() => harness.make(executor, SEAT_BUDGET_MS, async () => undefined, newCounts(), '/lane/scratch/clean')).not.toThrow();
+  });
+});
+
 describe.each([AGY, OPENCODE])('the $name port holds its scratch directory until every step has settled', (harness) => {
   function lateWriterCase() {
     vi.useFakeTimers();

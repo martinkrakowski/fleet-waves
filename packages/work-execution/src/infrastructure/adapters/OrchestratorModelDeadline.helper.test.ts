@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
-import { callBudgetMs, runWithinDeadline } from './OrchestratorModelDeadline.helper.js';
+import { callBudgetMs, leaseScratchDirectory, runWithinDeadline, scratchDirectoryRefusal } from './OrchestratorModelDeadline.helper.js';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -78,3 +78,34 @@ describe('runWithinDeadline', () => {
     expect(fourth).not.toHaveBeenCalled();
   });
 });
+
+describe('scratch directory spelling and lease scope', () => {
+  test('refuses every alias of a directory and accepts only the normalised form', () => {
+    expect(scratchDirectoryRefusal('/lane/scratch/job')).toBeNull();
+    for (const alias of ['/lane/scratch/./job', '/lane/scratch//job', '/lane/scratch/job/', '/lane/scratch/x/../job']) {
+      expect(scratchDirectoryRefusal(alias)).not.toBeNull();
+    }
+    expect(scratchDirectoryRefusal(42)).not.toBeNull();
+  });
+
+  test('holds a directory per scope until the call has finished and every step has settled', async () => {
+    const first = leaseScratchDirectory('tool-a:host-1', '/lane/scratch/lease-1');
+    expect(first).not.toBeNull();
+    // The same path under another tool or host is another directory.
+    const elsewhere = leaseScratchDirectory('tool-a:host-2', '/lane/scratch/lease-1');
+    expect(elsewhere).not.toBeNull();
+    elsewhere?.finish();
+    expect(leaseScratchDirectory('tool-a:host-1', '/lane/scratch/lease-1')).toBeNull();
+    let settle: () => void = () => undefined;
+    first?.track(new Promise<void>((resolve) => { settle = resolve; }));
+    first?.finish();
+    expect(leaseScratchDirectory('tool-a:host-1', '/lane/scratch/lease-1')).toBeNull();
+    settle();
+    await Promise.resolve();
+    await Promise.resolve();
+    const again = leaseScratchDirectory('tool-a:host-1', '/lane/scratch/lease-1');
+    expect(again).not.toBeNull();
+    again?.finish();
+  });
+});
+
