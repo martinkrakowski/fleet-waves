@@ -1,6 +1,11 @@
 import { describe, expect, it, vi, type Mock } from "vitest";
 
 import type { DoctorFindingRecord } from "../../application/ports/out/FindingsLogPort.out-port.js";
+import type { ConductorPassTraceRecord } from "../../domain/conductor-pass-trace.js";
+import type {
+  CapacityReservationRecord,
+  WorkOrderRecord,
+} from "../../domain/execution-records.js";
 import type { LaneRunJournalEntryRecord } from "../../domain/lane-run-journal.js";
 import type {
   LanePlanRecord,
@@ -10,6 +15,7 @@ import type { LaneRunRecord } from "../../domain/lane-run-records.js";
 import type { OrchestratorTickRecord } from "../../application/ports/out/OrchestratorTickJournalPort.out-port.js";
 import {
   buildOrchestratorSnapshot,
+  type OrchestratorSnapshotOperations,
   type OrchestratorSnapshotPr,
   type OrchestratorSnapshotRun,
 } from "../../domain/orchestrator-snapshot.js";
@@ -121,9 +127,10 @@ function stageFixture(
       runRecord({ runId, attemptIds: [`attempt-${runId}`] }),
     ),
   ];
-  let call = 0;
   const journalList = vi.fn<JournalList>(async (runIds: readonly string[]) => {
-    call += 1;
+    if (mode === "throw") {
+      throw new Error("unreadable merged journal");
+    }
     const grouped = new Map<string, readonly LaneRunJournalEntryRecord[]>();
     for (const runId of runIds) {
       if (runId === RUN_ID) {
@@ -135,15 +142,12 @@ function stageFixture(
         grouped.set(runId, []);
         continue;
       }
-      if (call === 2 && mode === "throw") {
-        throw new Error("unreadable merged journal");
-      }
-      if (call === 2 && mode === "empty") {
+      if (mode === "empty") {
         grouped.set(runId, []);
         continue;
       }
       const entries = mergedRunEntries(runId, durations[index]!);
-      if (call === 2 && mode === "over-bound") {
+      if (mode === "over-bound") {
         grouped.set(
           runId,
           Array.from({ length: 2001 }, (_, entryIndex) => ({
@@ -153,7 +157,7 @@ function stageFixture(
         );
         continue;
       }
-      grouped.set(runId, call === 1 ? [entries[1]!] : entries);
+      grouped.set(runId, entries);
     }
     return grouped;
   });
@@ -211,6 +215,63 @@ function finding(id: string): DoctorFindingRecord {
   };
 }
 
+function workOrder(
+  id: string,
+  overrides: Partial<WorkOrderRecord> = {},
+): WorkOrderRecord {
+  return {
+    id,
+    projectId: "project-1",
+    taskId: "task-1",
+    laneId: "lane-1",
+    repository: "owner/repo",
+    baseCommit: HEAD,
+    ownedPaths: [],
+    policyRevision: "policy-1",
+    prerequisiteWorkOrderIds: [],
+    state: "approved",
+    revision: 1,
+    createdAtIso: isoMinutesBefore(60),
+    updatedAtIso: isoMinutesBefore(30),
+    ...overrides,
+  };
+}
+
+function reservation(
+  attemptId: string,
+  hostId: string,
+): CapacityReservationRecord {
+  return {
+    id: `reservation-${attemptId}`,
+    attemptId,
+    hostId,
+    slotIndex: 0,
+    held: true,
+    seatTool: "opencode",
+    reservedAtIso: NOW,
+    releasedAtIso: null,
+  };
+}
+
+function conductorPassTrace(durationMs?: number): ConductorPassTraceRecord {
+  return {
+    schemaVersion: 1,
+    passId: `pass-${durationMs ?? "none"}`,
+    nowIso: NOW,
+    holderId: "holder-1",
+    halted: false,
+    progressed: true,
+    maxActiveRuns: 10,
+    passConcurrency: 2,
+    dispatchStaggerMs: 0,
+    runs: [],
+    attention: [],
+    ...(durationMs === undefined
+      ? {}
+      : { timing: { durationMs, phases: [] } }),
+  };
+}
+
 function snapshotRuns(input: {
   readonly runs: readonly unknown[];
 }): readonly OrchestratorSnapshotRun[] {
@@ -221,6 +282,12 @@ function snapshotPullRequests(input: {
   readonly openPrs: readonly unknown[];
 }): readonly OrchestratorSnapshotPr[] {
   return input.openPrs as readonly OrchestratorSnapshotPr[];
+}
+
+function snapshotOperations(input: {
+  readonly ops?: unknown;
+}): OrchestratorSnapshotOperations {
+  return input.ops as OrchestratorSnapshotOperations;
 }
 
 function tick(
@@ -307,6 +374,7 @@ function harness(
     lanePlans: { listLanePlans: planList },
     findingsLog: { listRecentFindings: findingsList },
     tickJournal: { list: tickList },
+    hosts: [{ name: "host-a", maxLanes: 4, gateSlots: 8 }],
     baseBranch: "main",
     nowIso: () => NOW,
     ...overrides,
@@ -327,6 +395,221 @@ function harness(
 }
 
 describe("OrchestratorSnapshotSourceAdapter", () => {
+  it("leaves the release fact null with the port-unwired:release note", async () => {
+    const input = await new SnapshotAdapterFactory().build({}).read();
+    const operations = snapshotOperations(input);
+
+    expect(operations.releaseRunning).toBeNull();
+    expect(operations.notes).toContain("port-unwired:release");
+  });
+
+  it("lists runs as unavailable when the journal read throws", async () => {
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        runJournal: {
+          listForRuns: vi.fn(async () => {
+            throw new Error("unreadable");
+          }),
+        },
+      })
+      .read();
+
+    expect(input.sourcesUnavailable).toContain("runs");
+    expect(input.runs).toEqual([]);
+  });
+
+  it("reads the run journal once per snapshot", async () => {
+    const fixture = stageFixture([10, 20, 30, 40, 50]);
+    const adapter = new SnapshotAdapterFactory().build({
+      runRepo: { list: vi.fn(async () => fixture.records) },
+      runJournal: { listForRuns: fixture.journalList },
+    });
+
+    await adapter.read();
+
+    expect(fixture.journalList).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives a run with an empty entry list null pendingIntent and stopMode", async () => {
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        runJournal: {
+          listForRuns: vi.fn(
+            async (runIds: readonly string[]) =>
+              new Map(runIds.map((runId) => [runId, []])),
+          ),
+        },
+      })
+      .read();
+
+    expect(snapshotRuns(input)[0]).toMatchObject({
+      pendingIntent: null,
+      stopMode: null,
+    });
+  });
+
+  it("reads halt age, pass durations, capacity and approved orders without a run", async () => {
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        runRepo: { list: vi.fn(async () => []) },
+        runJournal: { listForRuns: vi.fn(async () => new Map()) },
+        halt: {
+          read: vi.fn(async () => ({
+            state: "halted" as const,
+            record: {
+              version: 1 as const,
+              halted: true,
+              changedAtIso: isoMinutesBefore(45),
+            },
+          })),
+        },
+        passTrace: {
+          list: vi.fn(async () => ({
+            outcome: "listed" as const,
+            traces: [
+              conductorPassTrace(60_000),
+              conductorPassTrace(120_000),
+              conductorPassTrace(180_000),
+              conductorPassTrace(),
+            ],
+          })),
+        },
+        executionJournal: {
+          listActiveReservations: vi.fn(async () => [
+            reservation("attempt-1", "host-a"),
+            reservation("attempt-2", "host-a"),
+            reservation("attempt-3", "host-b"),
+          ]),
+        },
+        hosts: [{ name: "host-a", maxLanes: 4, gateSlots: 8 }],
+        workOrderRepo: {
+          listWorkOrdersByProject: vi.fn(async () => [workOrder("work-2")]),
+        },
+      })
+      .read();
+    const operations = snapshotOperations(input);
+
+    expect(input.halt).toBe("halted");
+    expect(operations).toMatchObject({
+      haltSinceMinutes: 45,
+      releaseRunning: null,
+      passMinutes: [2, 3, null],
+      capacity: [
+        { host: "host-a", lanesInUse: 2, lanesMax: 4, gateSlots: 8 },
+      ],
+      gateRuns: 0,
+      queuedStarts: null,
+      approvedWithoutRun: {
+        entries: [{ workOrderId: "work-2", minutes: 30 }],
+        total: 1,
+      },
+      dayState: null,
+    });
+    expect(operations.notes).toContain("port-unwired:release");
+  });
+
+  it("adds a typed note for every unwired or unreadable port", async () => {
+    const unwired = snapshotOperations(
+      await new SnapshotAdapterFactory()
+        .build({
+          halt: undefined,
+          passTrace: undefined,
+          executionJournal: undefined,
+          workOrderRepo: undefined,
+          findingsLog: undefined,
+        })
+        .read(),
+    );
+    expect(unwired.haltSinceMinutes).toBeNull();
+    expect(unwired.passMinutes).toBeNull();
+    expect(unwired.capacity).toBeNull();
+    expect(unwired.approvedWithoutRun).toBeNull();
+    expect(unwired.notes).toEqual(
+      expect.arrayContaining([
+        "port-unwired:halt",
+        "port-unwired:executionJournal",
+        "port-unwired:findingsLog",
+        "port-unwired:passTrace",
+        "port-unwired:workOrderRepo",
+        "port-unwired:release",
+      ]),
+    );
+
+    const unreadable = snapshotOperations(
+      await new SnapshotAdapterFactory()
+        .build({
+          halt: {
+            read: vi.fn(async () => {
+              throw new Error("unreadable");
+            }),
+          },
+          passTrace: {
+            list: vi.fn(async () => {
+              throw new Error("unreadable");
+            }),
+          },
+          executionJournal: {
+            listActiveReservations: vi.fn(async () => {
+              throw new Error("unreadable");
+            }),
+          },
+          workOrderRepo: {
+            listWorkOrdersByProject: vi.fn(async () => {
+              throw new Error("unreadable");
+            }),
+          },
+          findingsLog: {
+            listRecentFindings: vi.fn(async () => {
+              throw new Error("unreadable");
+            }),
+          },
+        })
+        .read(),
+    );
+    expect(unreadable.notes).toEqual(
+      expect.arrayContaining([
+        "fact-unreadable:halt",
+        "fact-unreadable:executionJournal",
+        "fact-unreadable:findingsLog",
+        "fact-unreadable:passTrace",
+        "fact-unreadable:workOrderRepo",
+      ]),
+    );
+  });
+
+  it("carries finding time and summary and drops findings older than a day", async () => {
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        findingsLog: {
+          listRecentFindings: vi.fn(async () => ({
+            outcome: "listed" as const,
+            findings: [
+              {
+                ...finding("finding-old"),
+                recordedAtIso: isoMinutesBefore(25 * 60),
+                summary: "old finding",
+              },
+              {
+                ...finding("finding-new"),
+                recordedAtIso: isoMinutesBefore(10),
+                summary: "new finding",
+              },
+            ],
+          })),
+        },
+      })
+      .read();
+
+    expect(input.findings).toEqual([
+      {
+        id: "finding-new",
+        acked: false,
+        recordedAtIso: isoMinutesBefore(10),
+        summary: "new finding",
+      },
+    ]);
+  });
+
   it("reads minutes in state, minutes since activity, pending intent and stop mode from the run journal including its tail", async () => {
     const entries: readonly LaneRunJournalEntryRecord[] = [
       {
@@ -457,14 +740,11 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
       })
       .read();
 
-    expect(fixture.journalList).toHaveBeenCalledTimes(2);
+    expect(fixture.journalList).toHaveBeenCalledTimes(1);
     expect(fixture.journalList.mock.calls[0]?.[0]).toEqual([
       RUN_ID,
       ...fixture.mergedRunIds,
     ]);
-    expect(fixture.journalList.mock.calls[1]?.[0]).toEqual(
-      fixture.mergedRunIds,
-    );
     expect(snapshotRuns(input)[0]!.stageLimitMinutes).toBe(100);
   });
 
@@ -476,11 +756,8 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
         runJournal: { listForRuns: unreadable.journalList },
       })
       .read();
-    expect(
-      snapshotRuns(unreadableInput).every(
-        (run) => run.stageLimitMinutes === null,
-      ),
-    ).toBe(true);
+    expect(unreadableInput.sourcesUnavailable).toContain("runs");
+    expect(unreadableInput.runs).toEqual([]);
 
     const absent = stageFixture([10, 20, 30, 40, 50], "empty");
     const absentInput = await new SnapshotAdapterFactory()
@@ -513,9 +790,8 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
       .read();
 
     expect(journalList).toHaveBeenCalledTimes(1);
-    expect(
-      snapshotRuns(input).every((run) => run.stageLimitMinutes === null),
-    ).toBe(true);
+    expect(input.sourcesUnavailable).toContain("runs");
+    expect(input.runs).toEqual([]);
   });
 
   it("leaves every limit unknown when a merged journal read is over bound", async () => {
@@ -600,7 +876,7 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
           listForRuns: vi.fn(
             async (runIds: readonly string[]) =>
               new Map<string, readonly LaneRunJournalEntryRecord[]>(
-                runIds.map((runId) => [runId, []]),
+                runIds.map((runId) => [runId, [conductEntry(runId)]]),
               ),
           ),
         },
@@ -646,10 +922,8 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
         },
       })
       .read();
-    expect(snapshotRuns(missingRun)[0]).toMatchObject({
-      pendingIntent: null,
-      stopMode: null,
-    });
+    expect(missingRun.sourcesUnavailable).toContain("runs");
+    expect(missingRun.runs).toEqual([]);
 
     const unreadable = await new SnapshotAdapterFactory()
       .build({
@@ -660,10 +934,8 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
         },
       })
       .read();
-    expect(snapshotRuns(unreadable)[0]).toMatchObject({
-      pendingIntent: null,
-      stopMode: null,
-    });
+    expect(unreadable.sourcesUnavailable).toContain("runs");
+    expect(unreadable.runs).toEqual([]);
   });
 
   it("maps run, pull request, unit and finding sources to the snapshot input", async () => {
@@ -823,8 +1095,31 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
           fableReviewedBrief: false,
         },
       ],
-      findings: [{ id: "finding-1", acked: false }],
+      findings: [
+        {
+          id: "finding-1",
+          acked: false,
+          recordedAtIso: NOW,
+          summary: "a finding",
+        },
+      ],
       sourcesUnavailable: [],
+      ops: {
+        haltSinceMinutes: null,
+        releaseRunning: null,
+        passMinutes: null,
+        capacity: null,
+        gateRuns: 0,
+        queuedStarts: null,
+        approvedWithoutRun: null,
+        dayState: null,
+        notes: [
+          "port-unwired:release",
+          "port-unwired:passes",
+          "port-unwired:capacity",
+          "port-unwired:orders",
+        ],
+      },
     });
     expect(JSON.stringify(input)).not.toContain(credentialLike);
   });
@@ -1073,9 +1368,8 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
       runJournal: { listForRuns: vi.fn(async () => new Map() as never) },
     });
     const input = await noEntries.read();
-    expect((input.runs as readonly { state: string }[])[0]!.state).toBe(
-      "unknown",
-    );
+    expect(input.sourcesUnavailable).toContain("runs");
+    expect(input.runs).toEqual([]);
 
     const badRound = new SnapshotAdapterFactory().build({
       runRepo: {
@@ -1159,8 +1453,18 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     });
     const input = await adapter.read();
     expect(input.findings).toEqual([
-      { id: "finding-1", acked: true },
-      { id: "finding-2", acked: true },
+      {
+        id: "finding-1",
+        acked: true,
+        recordedAtIso: NOW,
+        summary: "a finding",
+      },
+      {
+        id: "finding-2",
+        acked: true,
+        recordedAtIso: NOW,
+        summary: "a finding",
+      },
     ]);
 
     const full = Array.from({ length: 4096 }, () => tick([]));
@@ -1518,8 +1822,18 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     const input = await adapter.read();
 
     expect(input.findings).toEqual([
-      { id: "finding-2", acked: false },
-      { id: "finding-1", acked: true },
+      {
+        id: "finding-1",
+        acked: true,
+        recordedAtIso: NOW,
+        summary: "a finding",
+      },
+      {
+        id: "finding-2",
+        acked: false,
+        recordedAtIso: NOW,
+        summary: "a finding",
+      },
     ]);
     expect(input.sourcesUnavailable).toEqual([]);
   });
@@ -1559,7 +1873,7 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     expect(input.sourcesUnavailable).toEqual([]);
   });
 
-  it("calls only read methods and reads the active and the merged run journals once each", async () => {
+  it("calls only read methods and reads each source once", async () => {
     const runWrite = vi.fn(() => {
       throw new Error("write called");
     });
@@ -1584,20 +1898,17 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
       renewLease: runWrite,
       releaseLease: runWrite,
     };
-    let journalCall = 0;
     const runJournal = {
-      listForRuns: vi.fn(async (runIds: readonly string[]) => {
-        journalCall += 1;
-        return new Map(
+      listForRuns: vi.fn(async (runIds: readonly string[]) =>
+        new Map(
           runIds.map((runId) => {
             if (runId !== mergedRunId) {
               return [runId, [conductEntry(runId)]];
             }
-            const entries = mergedRunEntries(runId, 50);
-            return [runId, journalCall === 1 ? [entries[1]!] : entries];
+            return [runId, mergedRunEntries(runId, 50)];
           }),
-        );
-      }),
+        ),
+      ),
       append: runWrite,
     };
     const halt = {
@@ -1637,6 +1948,17 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
       append: tickWrite,
       prune: tickWrite,
     };
+    const passTrace = {
+      list: vi.fn(async () => ({
+        outcome: "listed" as const,
+        traces: [conductorPassTrace(60_000)],
+      })),
+      append: runWrite,
+    };
+    const workOrderRepo = {
+      listWorkOrdersByProject: vi.fn(async () => [workOrder("work-2")]),
+      saveWorkOrder: runWrite,
+    };
     const adapter = new OrchestratorSnapshotSourceAdapter({
       baseBranch: "main",
       nowIso: () => NOW,
@@ -1649,17 +1971,19 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
       lanePlans,
       findingsLog,
       tickJournal,
+      passTrace,
+      workOrderRepo,
+      hosts: [{ name: "host-a", maxLanes: 4, gateSlots: 8 }],
     });
 
     await adapter.read();
 
     expect(runRepo.list).toHaveBeenCalledTimes(1);
-    expect(runJournal.listForRuns).toHaveBeenCalledTimes(2);
+    expect(runJournal.listForRuns).toHaveBeenCalledTimes(1);
     expect(runJournal.listForRuns.mock.calls[0]?.[0]).toEqual([
       RUN_ID,
       mergedRunId,
     ]);
-    expect(runJournal.listForRuns.mock.calls[1]?.[0]).toEqual([mergedRunId]);
     expect(halt.read).toHaveBeenCalledTimes(1);
     expect(executionJournal.listActiveReservations).toHaveBeenCalledTimes(1);
     expect(attemptRepo.listAllAttempts).toHaveBeenCalledTimes(1);
@@ -1667,6 +1991,8 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     expect(lanePlans.listLanePlans).toHaveBeenCalledTimes(1);
     expect(findingsLog.listRecentFindings).toHaveBeenCalledTimes(1);
     expect(tickJournal.list).toHaveBeenCalledTimes(1);
+    expect(passTrace.list).toHaveBeenCalledTimes(1);
+    expect(workOrderRepo.listWorkOrdersByProject).toHaveBeenCalledTimes(1);
     expect(runWrite).not.toHaveBeenCalled();
     expect(planWrite).not.toHaveBeenCalled();
     expect(findingsWrite).not.toHaveBeenCalled();
@@ -1677,6 +2003,7 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     const adapter = new OrchestratorSnapshotSourceAdapter({
       baseBranch: "main",
       nowIso: () => NOW,
+      hosts: [],
     });
 
     const input = await adapter.read();
