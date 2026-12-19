@@ -361,6 +361,28 @@ describe('RM2: review seat fallback after repeated unparseable verdicts', () => 
     expect(harness.reviewRequests).toHaveLength(0);
   });
 
+  // Busy results are waits, not verdicts: only unparseable verdicts count toward a seat's two-strike cap, however many
+  // retry keys the busy ones used up first.
+  const seedFinal = async (harness: Harness, key: string, reason: string) => {
+    expect((await harness.runJournal.append(laneRunIntentEntry(harness.deps.newUlid(), RUN_ID, key, null, NOW))).outcome).toBe('appended');
+    expect((await harness.runJournal.append(laneRunResultEntry(harness.deps.newUlid(), RUN_ID, key, 'completed', reason as never, NOW))).outcome).toBe('appended');
+  };
+
+  it('busy waits on retry keys never count as unknown verdicts: two real unknowns beyond /retry2 still end the seat', async () => {
+    const harness = await makeHarness();
+    await conduct(harness, 'brief-check');
+    await seedFinal(harness, reviewKey('brief-check', 0, HEAD12_A), 'seat-busy');
+    await seedFinal(harness, reviewKey('brief-check', 0, HEAD12_A, 1), 'seat-busy');
+    await seedFinal(harness, reviewKey('brief-check', 0, HEAD12_A, 2), 'review-unknown');
+    // One unknown so far: the seat is asked once more, on the next free key.
+    const second = await advance(harness);
+    expect(second).toMatchObject({ outcome: 'acted', step: 'brief-check', key: reviewKey('brief-check', 0, HEAD12_A, 3), reasonCode: 'review-unknown' });
+    // The second unknown ends the seat: the next review goes to the next eligible seat.
+    const third = await advance(harness);
+    expect(third).toMatchObject({ outcome: 'acted', step: 'brief-check', key: reviewKey('brief-check', 2, HEAD12_A) });
+    expect(harness.reviewRequests.map((request) => request.reviewerModel)).toEqual(['review-model-a', 'review-model-b']);
+  });
+
   it('exhausting every eligible seat parks ambiguous and never asks the implementer-family seat', async () => {
     const harness = await makeHarness();
     await conduct(harness, 'brief-check');

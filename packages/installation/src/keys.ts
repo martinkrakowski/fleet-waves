@@ -466,6 +466,7 @@ export const CONDUCTOR_ORCHESTRATOR_TICK_KEYS: readonly string[] =
     'timeoutMinutes',
     'keepDays',
     'scratch',
+    'operatorDir',
   ]);
 
 export const CONDUCTOR_ORCHESTRATOR_TICK_CAPS_KEYS: readonly string[] =
