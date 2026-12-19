@@ -22,7 +22,7 @@ const BASE = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const NOW = '2026-12-01T08:00:00.000Z';
 const PROSE = '# Brief\n';
 const SPEC = { commitRequired: true, diffCheck: true, commands: [{ argv: ['corepack', 'yarn', 'build'] }] };
-const MANIFEST = JSON.stringify({ baseCommit: BASE, allowedPathPrefixes: ['src'], acceptanceSpec: SPEC }, null, 2);
+const MANIFEST = JSON.stringify({ baseCommit: BASE, allowedPathPrefixes: ['src'], ownedPaths: ['src'], acceptanceSpec: SPEC }, null, 2);
 
 const ATTEMPT: AttemptRecord = {
   id: 'attempt-1',

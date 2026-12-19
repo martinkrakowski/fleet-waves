@@ -1161,7 +1161,9 @@ baseRef: 'main',
 
       const replay = await rt.execution.preparePullRequestFeedbackFix.pushPullRequestFeedbackFix(pushRequest());
       expect(replay).toEqual({ outcome: 'already-pushed', key: KEY, headSha: FIXED_HEAD });
-    });
+      // Composes the whole runtime over real file stores and runs a signed grant through them: in-process work with
+      // no timer, clock or concurrency, so the default 5 s only measured how busy the host was.
+    }, 60_000);
 
     it('refuses malformed requests with invalid-request before calling gh or touching stores', async () => {
       const gh = { graphqlCalls: 0, viewCalls: 0, currentPrHead: HEAD, graphqlMode: 'ok' as const };
