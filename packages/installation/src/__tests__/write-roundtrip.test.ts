@@ -192,6 +192,9 @@ const fullV2File = {
       roles: ['implementer', 'reviewer'],
       costClass: 'plan-quota',
       health: 'healthy',
+      state: 'inactive',
+      reason: 'example',
+      until: '2000-01-01T00:00:00Z',
       reviewApiModel: 'example-provider/example-api-model',
     },
     {
@@ -203,7 +206,17 @@ const fullV2File = {
     },
   ],
   chains: {
-    implementer: [{ seatId: 'implementer', triggers: ['quota'] }],
+    implementer: [
+      {
+        seatId: 'implementer',
+        triggers: ['quota'],
+        state: 'inactive',
+        priority: 1,
+        weight: 2,
+        reason: 'example',
+        until: '2000-01-01T00:00:00Z',
+      },
+    ],
     fix: [{ seatId: 'implementer', triggers: ['429'] }, { seatId: 'escalation' }],
     reviewer: [{ seatId: 'implementer', triggers: ['timeout'] }],
     'high-risk-reviewer': [{ seatId: 'implementer', triggers: ['402'] }],
