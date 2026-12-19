@@ -1,12 +1,18 @@
+import { promises as fs } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import type {
+  AttemptRecord,
+  LaneRunRecord,
   WatchLaneRunPort,
   WatchLaneRunRequest,
   WatchLaneRunResult,
 } from '@fleet/work-execution';
 
-import type { FleetCliRuntime } from '../composition.js';
+import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import { watchCommand } from '../conductor-watch.js';
 import type { CliIo } from '../index.js';
 
@@ -216,6 +222,79 @@ describe('conductor watch', () => {
       expect(out, argv.join(' ')).toEqual([]);
     }
     expect(portCalls).toBe(0);
+  });
+
+  it('conductor watch reads the detached runner log produced for a dispatched run', async () => {
+    const root = await fs.mkdtemp(join(tmpdir(), 'fleet-conductor-watch-'));
+    try {
+      const stateDir = join(root, 'state');
+      const worktreePath = join(root, 'worktree');
+      await fs.mkdir(stateDir, { recursive: true });
+      await fs.mkdir(join(worktreePath, '.lane'), { recursive: true });
+
+      const attempt: AttemptRecord = {
+        id: 'attempt-watch-1',
+        workOrderId: 'work-order-watch-1',
+        kind: 'initial',
+        fixNumber: 0,
+        priorAttemptId: null,
+        worktreePath,
+        baseCommit: 'a'.repeat(40),
+        state: 'running',
+        outcome: null,
+        briefDigest: null,
+        briefPackagePath: null,
+        sessionId: 'ses_watch_1',
+        completionReceipt: null,
+        artifacts: null,
+        runner: {
+          kind: 'opencode',
+          remotePort: 4096,
+          host: null,
+          hostName: null,
+          agent: null,
+          model: null,
+          variant: null,
+        },
+        createdAtIso: '2026-12-19T00:00:00.000Z',
+        updatedAtIso: '2026-12-19T00:00:00.000Z',
+      };
+      const run: LaneRunRecord = {
+        version: 1,
+        runId: RUN_ID,
+        workOrderId: attempt.workOrderId,
+        tier: 2,
+        seatPlanRef: 'a'.repeat(64),
+        cursors: { 'first-pass': 0, fix: null, review: null },
+        round: 0,
+        attemptIds: [attempt.id],
+        prNumber: null,
+        parked: null,
+        parkCount: 0,
+        lease: null,
+        revision: 1,
+        runPolicyRevision: 'policy-watch-1',
+        schemaVersion: 1,
+      };
+
+      const runtime = createFleetCliRuntime({ stateDir });
+      await runtime.execution.attemptRepository.saveAttempt(attempt);
+      await runtime.conductor.laneRunRepository.create(run);
+      await fs.writeFile(
+        join(worktreePath, '.lane', 'ocm-run.ses_watch_1.log'),
+        'first line\nsecond line\n',
+        'utf8',
+      );
+
+      const { io, out, err } = cliIo();
+      const code = await watchCommand([RUN_ID, '--once'], io, runtime, {});
+
+      expect(code).toBe(0);
+      expect(out.join('')).toBe('first line\nsecond line\n');
+      expect(err).toEqual([]);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   it('conductor watch maps refused, not-found, cursor-expired, unavailable, budget-exhausted, unconfigured, and thrown port errors to exit 1', async () => {

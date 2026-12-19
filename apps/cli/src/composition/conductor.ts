@@ -3,7 +3,9 @@
  * root inputs; called by the CLI composition root.
  */
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
+import { promises as fs } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import { types } from 'node:util';
 import { newUlid } from '../ulid.js';
 import { autoMergeSettingsFromLoad } from '../auto-merge-settings.js';
@@ -64,8 +66,13 @@ import {
   consumptionId,
   type AuthorizeUnsealedWorktreeRemovalRequest,
   type AuthorizeUnsealedWorktreeRemovalResult,
+  type AttemptRecord,
   type AttemptRunnerRecord,
   type ExecutionRunnerPort,
+  type LaneRunRecord,
+  type LaneStreamTailPort,
+  type LaneStreamTailRequest,
+  type LaneStreamTailResult,
   type WatchLaneRunPort,
   type ForgeReadAdapter,
   type MergeRecordRepositoryAdapter,
@@ -197,6 +204,213 @@ export function resolveGraceReapConfig(
   };
 }
 
+/** Session ids accepted in the reviewed runner's detached-log name. */
+const WATCH_SESSION_ID_PATTERN = /^ses_[A-Za-z0-9_-]+$/;
+
+/** One regular file below one bounded root that the stream-tail adapter may read. */
+interface WatchStreamFile {
+  readonly rootDir: string;
+  readonly fileName: string;
+}
+
+/** The run selected for a read-only output stream, or the reason it cannot be read. */
+type WatchRunResolution =
+  | { readonly kind: 'run'; readonly run: LaneRunRecord }
+  | { readonly kind: 'not-found' }
+  | { readonly kind: 'unavailable' };
+
+/** The attempt selected by a lane run for its read-only output stream. */
+type WatchAttemptResolution =
+  | { readonly kind: 'attempt'; readonly attempt: AttemptRecord }
+  | { readonly kind: 'not-found' }
+  | { readonly kind: 'unavailable' };
+
+const WATCH_NOT_FOUND: LaneStreamTailResult = Object.freeze({ outcome: 'not-found' });
+const WATCH_UNAVAILABLE: LaneStreamTailResult = Object.freeze({
+  outcome: 'unavailable',
+  reason: 'unreadable',
+});
+
+/** Reads the run record that owns a watch stream. */
+async function resolveWatchRun(
+  runId: string,
+  laneRunRepository: NonNullable<ComposeConductorInput['laneRunRepository']>,
+): Promise<WatchRunResolution> {
+  try {
+    const run = await laneRunRepository.get(runId);
+    return run === null ? { kind: 'not-found' } : { kind: 'run', run };
+  } catch {
+    return { kind: 'unavailable' };
+  }
+}
+
+/**
+ * Finds the latest recorded attempt of a run that has a runner session. A
+ * prepared attempt without a session is skipped, so a fix round does not hide
+ * the output of the dispatch it is replacing.
+ */
+async function resolveWatchAttempt(
+  run: LaneRunRecord,
+  attemptRepository: ComposeConductorInput['attemptRepository'],
+): Promise<WatchAttemptResolution> {
+  for (let index = run.attemptIds.length - 1; index >= 0; index -= 1) {
+    const attemptId = run.attemptIds[index];
+    if (attemptId === undefined) {
+      continue;
+    }
+    let attempt: AttemptRecord | null;
+    try {
+      attempt = await attemptRepository.findAttemptById(attemptId);
+    } catch {
+      return { kind: 'unavailable' };
+    }
+    if (attempt !== null && attempt.sessionId !== null) {
+      return { kind: 'attempt', attempt };
+    }
+  }
+  return { kind: 'not-found' };
+}
+
+/** The detached runner log beside a local lane worktree. */
+function localDetachedWatchFile(
+  sessionId: string,
+  worktreePath: string,
+): WatchStreamFile | null {
+  if (
+    !isAbsolute(worktreePath) ||
+    worktreePath.includes('\0') ||
+    worktreePath.split(/[\\/]+/).includes('..')
+  ) {
+    return null;
+  }
+  return {
+    rootDir: join(worktreePath, '.lane'),
+    fileName: `ocm-run.${sessionId}.log`,
+  };
+}
+
+/**
+ * The detached runner log in the orchestrator's temporary directory. The
+ * reviewed runner creates it there when the lane worktree is not a local
+ * directory. Only one regular file owned by this user is accepted.
+ */
+async function temporaryDetachedWatchFile(
+  sessionId: string,
+): Promise<WatchStreamFile | null> {
+  const uid = process.getuid?.();
+  if (uid === undefined) {
+    return null;
+  }
+  const rootDir = tmpdir();
+  let names: readonly string[];
+  try {
+    names = await fs.readdir(rootDir);
+  } catch {
+    return null;
+  }
+  const prefix = `ocm-run.${sessionId}.`;
+  const matches = names.filter((name) => name.startsWith(prefix));
+  if (matches.length !== 1) {
+    return null;
+  }
+  const fileName = matches[0];
+  if (fileName === undefined) {
+    return null;
+  }
+  try {
+    const stat = await fs.lstat(join(rootDir, fileName));
+    if (!stat.isFile() || stat.uid !== uid) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  return { rootDir, fileName };
+}
+
+/** Reads one selected stream file through the reviewed bounded tail adapter. */
+async function tailWatchFile(
+  file: WatchStreamFile,
+  request: LaneStreamTailRequest,
+): Promise<LaneStreamTailResult> {
+  try {
+    return await new LaneStreamTailAdapter({
+      rootDir: file.rootDir,
+      fileForRunId: () => file.fileName,
+    }).tailLaneStream(request);
+  } catch {
+    return WATCH_UNAVAILABLE;
+  }
+}
+
+/**
+ * The production stream source for a dispatched run.
+ *
+ * A central watch log is preferred when its writer exists. Otherwise the
+ * reader follows the log the reviewed runner actually produces: the detached
+ * `ocm-run` log beside a local worktree, or the same log in the temporary
+ * directory when the worktree belongs to another host. No log is created and
+ * no run state is written.
+ */
+function composeWatchStreamTail(
+  watchRootDir: string,
+  laneRunRepository: NonNullable<ComposeConductorInput['laneRunRepository']>,
+  attemptRepository: ComposeConductorInput['attemptRepository'],
+): LaneStreamTailPort {
+  return {
+    async tailLaneStream(request): Promise<LaneStreamTailResult> {
+      const runResolution = await resolveWatchRun(request.runId, laneRunRepository);
+      if (runResolution.kind === 'not-found') {
+        return WATCH_NOT_FOUND;
+      }
+      if (runResolution.kind === 'unavailable') {
+        return WATCH_UNAVAILABLE;
+      }
+
+      const central = await tailWatchFile(
+        { rootDir: watchRootDir, fileName: `${request.runId}.log` },
+        request,
+      );
+      if (central.outcome !== 'not-found') {
+        return central;
+      }
+
+      const resolved = await resolveWatchAttempt(runResolution.run, attemptRepository);
+      if (resolved.kind === 'not-found') {
+        return WATCH_NOT_FOUND;
+      }
+      if (resolved.kind === 'unavailable') {
+        return WATCH_UNAVAILABLE;
+      }
+
+      const sessionId = resolved.attempt.sessionId;
+      if (sessionId === null || !WATCH_SESSION_ID_PATTERN.test(sessionId)) {
+        return WATCH_UNAVAILABLE;
+      }
+      if (resolved.attempt.runner?.kind === 'agy') {
+        return WATCH_UNAVAILABLE;
+      }
+
+      const local = localDetachedWatchFile(sessionId, resolved.attempt.worktreePath);
+      const temporary = await temporaryDetachedWatchFile(sessionId);
+      const sources =
+        resolved.attempt.runner?.host !== null && resolved.attempt.runner?.host !== undefined
+          ? [temporary, local]
+          : [local, temporary];
+      for (const source of sources) {
+        if (source === null) {
+          continue;
+        }
+        const result = await tailWatchFile(source, request);
+        if (result.outcome !== 'not-found') {
+          return result;
+        }
+      }
+      return WATCH_NOT_FOUND;
+    },
+  };
+}
+
 export function composeConductor(input: ComposeConductorInput) {
   const {
     stateDir,
@@ -237,15 +451,21 @@ export function composeConductor(input: ComposeConductorInput) {
         runId === null ? Promise.resolve('no-lease') : laneRunRepository.verifyFence(runId, token, nowIso),
     });
   const conductorHalt = new ConductorHaltAdapter({ stateDir });
-  // AW5a: the read-only lane-run stream tail. A durable state directory roots
-  // it at `watch-logs`; without one the port validates the request and then
-  // reports the stream as unavailable, never as an empty successful read.
+  // AW5a: the read-only lane-run stream tail. A durable state directory can
+  // hold the central watch log; the stream source otherwise follows the
+  // detached runner log that dispatch actually produces. Without a durable
+  // directory the port validates the request and reports the stream as
+  // unavailable, never as an empty successful read.
   const watchRootDir =
     stateDir !== undefined && stateDir.trim().length > 0 ? join(stateDir, 'watch-logs') : undefined;
   const watchLaneRun: WatchLaneRunPort =
     watchRootDir !== undefined
       ? new WatchLaneRunUseCase({
-          streamTail: new LaneStreamTailAdapter({ rootDir: watchRootDir }),
+          streamTail: composeWatchStreamTail(
+            watchRootDir,
+            laneRunRepository,
+            attemptRepository,
+          ),
           isProxy: types.isProxy,
         })
       : {
