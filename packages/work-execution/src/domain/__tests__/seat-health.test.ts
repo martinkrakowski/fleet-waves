@@ -297,6 +297,26 @@ describe('evaluateSeatHealth', () => {
     });
   });
 
+  it('ignores refusal rows with impossible calendar dates instead of counting them', () => {
+    const result = evaluateSeatHealth(
+      healthInput({
+        nowIso: '2026-03-02T12:00:00.000Z',
+        refusals: [
+          { key: KEY, code: 'provider-billing', atIso: '2026-02-30T11:50:00.000Z' },
+          { key: KEY, code: 'provider-auth', atIso: '2026-02-30T11:40:00.000Z' },
+        ],
+      }),
+      isProxy,
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      unhealthyKeys: [],
+      countsByKey: {},
+      ignored: 2,
+    });
+  });
+
   it('refuses invalid window, threshold, and clock values as invalid-input', () => {
     const refusal = { ok: false, reason: 'invalid-input' };
 
@@ -305,6 +325,7 @@ describe('evaluateSeatHealth', () => {
     expect(evaluateSeatHealth(healthInput({ threshold: -1 }), isProxy)).toEqual(refusal);
     expect(evaluateSeatHealth(healthInput({ threshold: Number.NaN }), isProxy)).toEqual(refusal);
     expect(evaluateSeatHealth(healthInput({ nowIso: 'not-a-time' }), isProxy)).toEqual(refusal);
+    expect(evaluateSeatHealth(healthInput({ nowIso: '2026-02-30T12:00:00.000Z' }), isProxy)).toEqual(refusal);
   });
 
   it('refuses a hostile input as invalid-input', () => {

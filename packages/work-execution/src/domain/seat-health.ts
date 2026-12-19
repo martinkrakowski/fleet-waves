@@ -14,7 +14,7 @@ import { snapshotPlainData } from '@fleet/shared';
 import type { IsProxy, PlainDataLimits } from '@fleet/shared';
 
 import { PROVIDER_REFUSAL_CODES } from './park-causes.js';
-import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
+import { isCalendarDateTime, readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
 
 export const SEAT_HEALTH_THRESHOLD = 2 as const;
 export const SEAT_HEALTH_WINDOW_MINUTES = 30 as const;
@@ -170,7 +170,7 @@ function positiveSafeInteger(value: unknown): value is number {
 }
 
 function parseInstant(value: unknown): number | null {
-  if (typeof value !== 'string') {
+  if (typeof value !== 'string' || !isCalendarDateTime(value)) {
     return null;
   }
   const parsed = Date.parse(value);
