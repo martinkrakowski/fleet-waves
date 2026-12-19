@@ -9,7 +9,8 @@
  * or stored value is echoed into a refusal.
  */
 
-import type { IsProxy } from '@fleet/shared';
+import { snapshotPlainData } from '@fleet/shared';
+import type { IsProxy, PlainDataLimits } from '@fleet/shared';
 
 import type {
   PlanWorkUnitsPort,
@@ -42,28 +43,37 @@ const INVALID_FACTS: PlanWorkUnitsResult = Object.freeze({ ok: false, reason: 'i
 const FACTS_UNAVAILABLE: PlanWorkUnitsResult = Object.freeze({ ok: false, reason: 'facts-unavailable' });
 const PLAN_NOT_WRITTEN: PlanWorkUnitsResult = Object.freeze({ ok: false, reason: 'plan-not-written' });
 
-/** One own data property of a plain request; an accessor, a missing key or a Proxy reads as absent. */
-function ownData(request: object, key: keyof PlanWorkUnitsRequest): unknown {
-  const descriptor = Object.getOwnPropertyDescriptor(request, key);
-  return descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
-}
+const REQUEST_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 4,
+  maxKeys: 16,
+  maxArrayLength: 4096,
+  maxNodes: 20_000,
+  maxStringLength: 1024,
+});
 
 /**
- * The request as one plain copy, or null: an object that is not a Proxy, with a zoned, calendar-valid `nowIso`
- * (the helper every instant of the module uses). The lists are checked by the domain functions that read them.
+ * The request as one frozen plain copy, or null: an object that is not a Proxy, has no accessor, and carries a
+ * zoned, calendar-valid `nowIso` (the helper every instant of the module uses). Cost: one bounded snapshot.
+ * The lists are checked again by the domain functions that read them.
  */
 function readRequest(request: unknown, isProxy: IsProxy): PlanWorkUnitsRequest | null {
-  if (typeof request !== 'object' || request === null || Array.isArray(request) || isProxy(request)) {
+  let snapshot;
+  try {
+    snapshot = snapshotPlainData(request, isProxy, REQUEST_LIMITS);
+  } catch {
     return null;
   }
-  const nowIso = ownData(request, 'nowIso');
-  if (!isZonedIsoDateTime(nowIso)) {
+  if (!snapshot.ok || typeof snapshot.value !== 'object' || snapshot.value === null || Array.isArray(snapshot.value)) {
+    return null;
+  }
+  const value = snapshot.value as Record<string, unknown>;
+  if (!isZonedIsoDateTime(value.nowIso)) {
     return null;
   }
   return {
-    nowIso,
-    criticalPath: ownData(request, 'criticalPath') as PlanWorkUnitsRequest['criticalPath'],
-    hotFiles: ownData(request, 'hotFiles') as PlanWorkUnitsRequest['hotFiles'],
+    nowIso: value.nowIso,
+    criticalPath: value.criticalPath as PlanWorkUnitsRequest['criticalPath'],
+    hotFiles: value.hotFiles as PlanWorkUnitsRequest['hotFiles'],
   };
 }
 
