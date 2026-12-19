@@ -566,13 +566,9 @@ export function assessPeerRoleAdmission(
 
     const liveShadowCounts = new Map<string, number>();
     for (let index = 0; index < existingLength; index += 1) {
-      if (!(index in existing)) {
-        continue;
-      }
+      // A hole or an undefined entry is malformed like any other: only an empty list means no
+      // other sessions.
       const element = existing[index];
-      if (element === undefined) {
-        continue;
-      }
       const session = snapshotRoleAdmissionSession(element, isProxy);
       if (session === null) {
         return { ok: false, reason: failureReason };

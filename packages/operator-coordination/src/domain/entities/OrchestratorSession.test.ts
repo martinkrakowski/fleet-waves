@@ -363,7 +363,8 @@ describe('OrchestratorSession roles and topics', () => {
 
     const sparse: OrchestratorSessionRecord[] = [];
     sparse.length = 1;
-    expect(assess(candidate, sparse, NOW)).toEqual({ ok: true });
+    // A hole is a malformed entry, not an absent session: it refuses like any other.
+    expect(assess(candidate, sparse, NOW)).toEqual({ ok: false, reason: 'role-taken' });
 
     const tooLong = {
       length: ORCHESTRATOR_SESSION_ROLE_SCAN_LIMIT + 1,
@@ -429,5 +430,25 @@ describe('assessPeerRoleAdmission reads existing entries as own data only', () =
     });
     const malformed = { ...live(), leaseUntilIso: 42 } as unknown as OrchestratorSessionRecord;
     expect(assess(candidate(), [malformed], NOW)).toEqual({ ok: false, reason: 'role-taken' });
+  });
+
+  it('an undefined, null, hole, number or string entry, or a list that is no array, refuses; only an empty list admits', () => {
+    const hole: unknown[] = [live(), , live()]; // eslint-disable-line no-sparse-arrays
+    for (const bad of [[undefined], [null], hole, [42], ['orch-live-primary'], [live(), undefined]]) {
+      expect(assess(candidate(), bad as OrchestratorSessionRecord[], NOW)).toEqual({ ok: false, reason: 'role-taken' });
+    }
+    for (const notAnArray of [undefined, null, 'list', 7, { length: 0 }]) {
+      expect(assess(candidate(), notAnArray as unknown as OrchestratorSessionRecord[], NOW)).toEqual({
+        ok: false,
+        reason: 'role-taken',
+      });
+    }
+    expect(assess(candidate(), [], NOW)).toEqual({ ok: true });
+    // A shadow candidate refuses the same way, with its own reason.
+    const shadowCandidate = recordWithLease('orch-shadow-c', 'shadow', 'proj-a', LEASE_UNTIL);
+    expect(assess(shadowCandidate, [undefined as unknown as OrchestratorSessionRecord], NOW)).toEqual({
+      ok: false,
+      reason: 'shadow-cap',
+    });
   });
 });
