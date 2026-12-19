@@ -13,9 +13,8 @@ import { createOrchestratorScratchWorktree } from '../OrchestratorScratchWorktre
 
 const CLONE_DIR = '/srv/project/repo';
 const WORKTREE_ROOT = '/srv/project/worktrees';
-const SCRATCH_ROOT = `${WORKTREE_ROOT}/orchestrator-scratch`;
 const SEAT_ID = 'seat-a';
-const SCRATCH_DIR = `${SCRATCH_ROOT}/${SEAT_ID}`;
+const SCRATCH_DIR = `${WORKTREE_ROOT}/orchestrator-scratch-${SEAT_ID}`;
 const REPOSITORY = 'https://github.com/org/repo.git';
 const COMMIT = 'a'.repeat(40);
 const GIT_DIR = `${CLONE_DIR}/.git/worktrees/orchestrator-scratch-seat-a`;
@@ -61,7 +60,7 @@ function failed(exitCode = 1): CommandRunResult {
 }
 
 function rootScript(): ScriptedResult[] {
-  return [completed(), completed(), completed()];
+  return [completed(), completed()];
 }
 
 function trustedCloneScript(): ScriptedResult[] {
@@ -107,6 +106,20 @@ function refreshScript(): ScriptedResult[] {
     completed(),
     completed(),
     completed(),
+  ];
+}
+
+function ownershipProofScript(): ScriptedResult[] {
+  return [
+    completed(),                                // test ! -L scratchDir
+    completed(`${SCRATCH_DIR}\n`),              // rev-parse --show-toplevel
+    completed(`${CLONE_DIR}/.git\n`),           // rev-parse --git-common-dir (scratch)
+    completed(`${CLONE_DIR}/.git\n`),           // rev-parse --git-common-dir (clone)
+    failed(),                                   // symbolic-ref -q HEAD (exits 1 = detached)
+    completed(`${MARKER_PATH}\n`),              // rev-parse --git-path
+    completed(`${GIT_DIR}\n`),                  // rev-parse --git-dir
+    completed(),                                // test -f markerPath
+    completed(MARKER),                          // cat markerPath
   ];
 }
 
@@ -166,7 +179,6 @@ describe('OrchestratorScratchWorktree', () => {
     expect(executor.calls.map((call) => call.argv)).toEqual([
       ['test', '-d', WORKTREE_ROOT],
       ['test', '!', '-L', WORKTREE_ROOT],
-      ['mkdir', '-p', SCRATCH_ROOT],
       pinnedLocalGitArgv(CLONE_DIR, ['config', '-z', '--local', '--includes', '--name-only', '--list']),
       pinnedLocalGitArgv(CLONE_DIR, ['config', '-z', '--local', '--includes', '--get-all', 'remote.origin.url']),
       pinnedRemoteGitArgv(CLONE_DIR, 'fetch', ['origin', 'main']),
@@ -178,9 +190,9 @@ describe('OrchestratorScratchWorktree', () => {
       ['tee', MARKER_PATH],
       pinnedLocalGitArgv(SCRATCH_DIR, ['check-ignore', '-q', '.lane/brief.md']),
     ]);
-    const add = executor.calls[8];
+    const add = executor.calls[7];
     expect(add?.argv).not.toContain('--force');
-    const marker = executor.calls[11];
+    const marker = executor.calls[10];
     expect(marker?.input).toBe(MARKER);
     expect(marker?.argv).not.toContain(MARKER);
   });
@@ -260,59 +272,71 @@ describe('OrchestratorScratchWorktree', () => {
   });
 
   it('writes the snapshot and the brief only inside the lane directory over stdin and refuses links and other paths', async () => {
+    // Rejects a different directory before any executor call (scratch-path check comes first).
     const otherPath = new FakeExecutor([]);
     await expect(create(otherPath).writeSnapshot('/srv/project/worktrees/other', 'snapshot')).rejects.toThrow('scratch-path');
     expect(otherPath.calls).toEqual([]);
 
+    // Rejects oversized text before any executor call.
     const oversized = new FakeExecutor([]);
     await expect(create(oversized).writeSnapshot(SCRATCH_DIR, 'x'.repeat(1_000_001))).rejects.toThrow('scratch-write');
     expect(oversized.calls).toEqual([]);
 
+    // Rejects a symlinked .lane directory.
     const linkedLane = new FakeExecutor([
-      completed(),
-      completed(),
-      completed(),
-      failed(),
-      completed(),
-      completed(),
-      completed(),
-      completed(),
+      ...freshScript(),             // prepare succeeds (includes one tee for the marker)
+      ...ownershipProofScript(),    // ownership proof passes
+      completed(),                  // mkdir
+      completed(),                  // test -L laneDir → exit 0 → IS a link → rejected
     ]);
-    await expect(create(linkedLane).writeSnapshot(SCRATCH_DIR, 'snapshot')).rejects.toThrow('scratch-write');
-    expect(linkedLane.calls.some((call) => call.argv.includes('tee'))).toBe(false);
+    const laneHelper = create(linkedLane);
+    await laneHelper.prepare();
+    const teeCallsBefore = linkedLane.calls.filter((call) => call.argv[0] === 'tee').length;
+    await expect(laneHelper.writeSnapshot(SCRATCH_DIR, 'snapshot')).rejects.toThrow('scratch-write');
+    // No additional tee call was made during the write attempt.
+    expect(linkedLane.calls.filter((call) => call.argv[0] === 'tee').length).toBe(teeCallsBefore);
 
+    // Rejects a symlinked target file.
     const linkedTarget = new FakeExecutor([
-      completed(),
-      failed(),
-      completed(),
-      completed(),
-      completed(),
-      completed(),
-      completed(),
-      completed(),
+      ...freshScript(),             // prepare succeeds
+      ...ownershipProofScript(),    // ownership proof passes
+      completed(),                  // mkdir
+      failed(),                     // test -L laneDir (exit 1 = not a link → ok)
+      completed(),                  // test -d laneDir
+      completed(),                  // test -L target → exit 0 → IS a link → rejected
     ]);
-    await expect(create(linkedTarget).writeBrief(SCRATCH_DIR, 'brief')).rejects.toThrow('scratch-write');
-    expect(linkedTarget.calls.some((call) => call.argv.includes('tee'))).toBe(false);
+    const targetHelper = create(linkedTarget);
+    await targetHelper.prepare();
+    const targetTeeCallsBefore = linkedTarget.calls.filter((call) => call.argv[0] === 'tee').length;
+    await expect(targetHelper.writeBrief(SCRATCH_DIR, 'brief')).rejects.toThrow('scratch-write');
+    expect(linkedTarget.calls.filter((call) => call.argv[0] === 'tee').length).toBe(targetTeeCallsBefore);
 
+    // Successful writes go through the executor with content on stdin, never on argv or env.
     const writer = new FakeExecutor([
-      completed(),
-      failed(),
-      completed(),
-      failed(),
-      completed(),
-      completed(),
-      completed(),
-      completed(),
-      completed(),
-      failed(),
-      completed(),
-      failed(),
-      completed(),
-      completed(),
-      completed(),
-      completed(),
+      ...freshScript(),             // prepare succeeds
+      // writeSnapshot:
+      ...ownershipProofScript(),    // ownership proof passes
+      completed(),                  // mkdir
+      failed(),                     // test -L laneDir
+      completed(),                  // test -d laneDir
+      failed(),                     // test -L target
+      completed(),                  // rm -f tmp
+      completed(),                  // install
+      completed(),                  // tee snapshot
+      completed(),                  // mv
+      // writeBrief:
+      ...ownershipProofScript(),    // ownership proof passes
+      completed(),                  // mkdir
+      failed(),                     // test -L laneDir
+      completed(),                  // test -d laneDir
+      failed(),                     // test -L target
+      completed(),                  // rm -f tmp
+      completed(),                  // install
+      completed(),                  // tee brief
+      completed(),                  // mv
     ]);
     const helper = create(writer);
+    await helper.prepare();
     await helper.writeSnapshot(SCRATCH_DIR, 'snapshot bytes');
     await helper.writeBrief(SCRATCH_DIR, 'brief bytes');
 
@@ -322,6 +346,46 @@ describe('OrchestratorScratchWorktree', () => {
     expect(briefTee?.input).toBe('brief bytes');
     expect(writer.calls.some((call) => call.argv.some((arg) => arg.includes('snapshot bytes') || arg.includes('brief bytes')))).toBe(false);
     expect(writer.calls.some((call) => Object.values(call.env ?? {}).some((value) => value.includes('snapshot bytes') || value.includes('brief bytes')))).toBe(false);
+  });
+
+  it('refuses writes when prepare has not succeeded', async () => {
+    const executor = new FakeExecutor([]);
+    const helper = create(executor);
+    await expect(helper.writeSnapshot(SCRATCH_DIR, 'data')).rejects.toThrow('scratch-write');
+    expect(executor.calls).toEqual([]);
+  });
+
+  it('refuses writes after a failed prepare', async () => {
+    const executor = new FakeExecutor([
+      ...rootScript(),
+      ...trustedCloneScript(),
+      failed(), // fetch fails
+    ]);
+    const helper = create(executor);
+    const result = await helper.prepare();
+    expect(result).toEqual({ ok: false, reason: 'fetch-failed' });
+    await expect(helper.writeSnapshot(SCRATCH_DIR, 'data')).rejects.toThrow('scratch-write');
+    // The write attempt issues no executor calls.
+    const callsBeforeWrite = executor.calls.length;
+    await expect(helper.writeBrief(SCRATCH_DIR, 'data')).rejects.toThrow('scratch-write');
+    expect(executor.calls.length).toBe(callsBeforeWrite);
+  });
+
+  it('proves ownership before every write', async () => {
+    const executor = new FakeExecutor([
+      ...freshScript(),             // prepare succeeds
+      // First write: ownership proof fails on the common-dir check
+      completed(),                  // test ! -L scratchDir
+      completed(`${SCRATCH_DIR}\n`), // rev-parse --show-toplevel
+      completed(`${CLONE_DIR}/.git\n`), // git-common-dir (scratch)
+      completed('/other/.git\n'),   // git-common-dir (clone) — different → fails
+    ]);
+    const helper = create(executor);
+    const result = await helper.prepare();
+    expect(result).toEqual({ ok: true, path: SCRATCH_DIR });
+    await expect(helper.writeSnapshot(SCRATCH_DIR, 'data')).rejects.toThrow('scratch-write');
+    // No mkdir or tee was called.
+    expect(executor.calls.some((call) => call.argv.includes('mkdir'))).toBe(false);
   });
 
   it('runs every command through the host executor and never touches the local filesystem', async () => {

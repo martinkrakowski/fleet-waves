@@ -64,7 +64,6 @@ export interface OrchestratorScratchWorktree {
 interface ScratchPaths {
   readonly cloneDir: string;
   readonly worktreeRoot: string;
-  readonly scratchRoot: string;
   readonly scratchDir: string;
   readonly seatId: string;
 }
@@ -111,27 +110,25 @@ function validatePaths(options: CreateOrchestratorScratchWorktreeOptions): Scrat
   ) {
     return null;
   }
-  const scratchRoot = `${options.worktreeRoot}/${SCRATCH_FOLDER}`;
   return {
     cloneDir: options.cloneDir,
     worktreeRoot: options.worktreeRoot,
-    scratchRoot,
-    scratchDir: `${scratchRoot}/${options.seatId}`,
+    scratchDir: `${options.worktreeRoot}/${SCRATCH_FOLDER}-${options.seatId}`,
     seatId: options.seatId,
   };
 }
 
 function displayScratchDir(worktreeRoot: string, seatId: string): string {
   const root = worktreeRoot.replace(/\/+$/, '');
-  return `${root}/${SCRATCH_FOLDER}/${seatId}`;
+  return `${root}/${SCRATCH_FOLDER}-${seatId}`;
 }
 
 function markerContent(seatId: string): string {
   return `${SCRATCH_FOLDER} v1 ${seatId}\n`;
 }
 
-/** Create the dedicated parent folder on the host after checking its root. */
-async function prepareScratchRoot(executor: CommandExecutorPort, paths: ScratchPaths): Promise<boolean> {
+/** Verify the worktree root is a real directory on the host. */
+async function verifyWorktreeRoot(executor: CommandExecutorPort, paths: ScratchPaths): Promise<boolean> {
   const directory = await runCommand(executor, ['test', '-d', paths.worktreeRoot], {
     timeoutMs: PROBE_TIMEOUT_MS,
   });
@@ -141,13 +138,7 @@ async function prepareScratchRoot(executor: CommandExecutorPort, paths: ScratchP
   const notLink = await runCommand(executor, ['test', '!', '-L', paths.worktreeRoot], {
     timeoutMs: PROBE_TIMEOUT_MS,
   });
-  if (!succeeded(notLink)) {
-    return false;
-  }
-  const mkdir = await runCommand(executor, ['mkdir', '-p', paths.scratchRoot], {
-    timeoutMs: WRITE_TIMEOUT_MS,
-  });
-  return succeeded(mkdir);
+  return succeeded(notLink);
 }
 
 /** Resolve a Git-reported path against the scratch directory. */
@@ -354,7 +345,7 @@ async function prepareScratch(
   if (paths === null) {
     return { ok: false, reason: 'invalid-path' };
   }
-  if (!(await prepareScratchRoot(options.executor, paths))) {
+  if (!(await verifyWorktreeRoot(options.executor, paths))) {
     return { ok: false, reason: 'invalid-path' };
   }
   if (
@@ -417,11 +408,18 @@ async function writeLaneFile(
   requestedDir: string,
   text: string,
   fileName: string,
+  prepared: boolean,
 ): Promise<void> {
   if (requestedDir !== scratchDir) {
     throw new Error('scratch-path');
   }
+  if (!prepared) {
+    throw new Error('scratch-write');
+  }
   if (paths === null || Buffer.byteLength(text, 'utf8') > MAX_LANE_TEXT_BYTES) {
+    throw new Error('scratch-write');
+  }
+  if (!(await proveScratchOwnership(executor, paths))) {
     throw new Error('scratch-write');
   }
   const laneDir = `${paths.scratchDir}/.lane`;
@@ -474,11 +472,19 @@ export function createOrchestratorScratchWorktree(
 ): OrchestratorScratchWorktree {
   const paths = validatePaths(options);
   const scratchDir = displayScratchDir(options.worktreeRoot, options.seatId);
+  let prepared = false;
   return {
     scratchDir,
-    prepare: () => prepareScratch(options, paths),
+    prepare: async () => {
+      const result = await prepareScratch(options, paths);
+      if (result.ok) {
+        prepared = true;
+      }
+      return result;
+    },
     writeSnapshot: (dir, text) =>
-      writeLaneFile(options.executor, paths, scratchDir, dir, text, 'snapshot.md'),
-    writeBrief: (dir, text) => writeLaneFile(options.executor, paths, scratchDir, dir, text, 'brief.md'),
+      writeLaneFile(options.executor, paths, scratchDir, dir, text, 'snapshot.md', prepared),
+    writeBrief: (dir, text) =>
+      writeLaneFile(options.executor, paths, scratchDir, dir, text, 'brief.md', prepared),
   };
 }
