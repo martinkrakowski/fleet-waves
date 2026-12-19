@@ -31,6 +31,7 @@ import {
   type AttemptRecord,
   type AttemptRunnerRecord,
   type AttemptSeatOverrideRecord,
+  type AttemptSeatPlanRefreshRecord,
   type AttemptSeatSelectionRecord,
   type AttemptUsageRecord,
   type SessionFinishReason,
@@ -613,12 +614,40 @@ function readAttemptSeatPlan(value: unknown): SeatPlanProps | null {
   return parsed.value.toJSON();
 }
 
+const REFRESH_REF_PATTERN = /^[0-9a-f]{64}$/;
+
+/** The plan refresh block: null, or a copy whose refs are 64 hex characters and whose `from` parses as a plan. */
+function readAttemptSeatPlanRefresh(value: unknown): AttemptSeatPlanRefreshRecord | null {
+  if (value === null) {
+    return null;
+  }
+  const snap = snapshotPlainDataRecord(value);
+  if (
+    snap === null ||
+    Object.keys(snap).length !== 4 ||
+    typeof snap.refreshedAtIso !== 'string' ||
+    snap.refreshedAtIso.length === 0 ||
+    typeof snap.fromRef !== 'string' ||
+    !REFRESH_REF_PATTERN.test(snap.fromRef) ||
+    typeof snap.toRef !== 'string' ||
+    !REFRESH_REF_PATTERN.test(snap.toRef)
+  ) {
+    malformed();
+  }
+  const from = readAttemptSeatPlan(snap.from);
+  if (from === null) {
+    malformed();
+  }
+  return { refreshedAtIso: snap.refreshedAtIso, fromRef: snap.fromRef, toRef: snap.toRef, from };
+}
+
 /** The optional attempt fields that are only included when present on the input. */
 interface AttemptOptionalFields {
   dispatchRevision?: number;
   seatOverride?: AttemptSeatOverrideRecord | null;
   usage?: AttemptUsageRecord | null;
   seatPlan?: SeatPlanProps | null;
+  seatPlanRefresh?: AttemptSeatPlanRefreshRecord | null;
   seatSelection?: AttemptSeatSelectionRecord | null;
   stopReason?: StopReasonValue;
   reviewerSeat?: string | null;
@@ -676,6 +705,9 @@ function assignAttemptRecordFields(snap: Record<string, unknown>): AttemptOption
   }
   if (snap.seatPlan !== undefined) {
     out.seatPlan = readAttemptSeatPlan(snap.seatPlan);
+  }
+  if (snap.seatPlanRefresh !== undefined) {
+    out.seatPlanRefresh = readAttemptSeatPlanRefresh(snap.seatPlanRefresh);
   }
   if (snap.handoff !== undefined) {
     const handoffRead = readAttemptHandoff(snap.handoff);
