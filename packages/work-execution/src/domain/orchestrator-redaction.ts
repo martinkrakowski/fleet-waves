@@ -351,16 +351,26 @@ function consumeAssignmentValue(text: string, start: number): AssignmentValue {
   return consumeUnquotedAssignmentValue(text, start);
 }
 
-/**
- * An assignment value that is EXACTLY a redaction marker (optionally quoted, optionally followed by a closing
- * bracket, comma or similar), as an earlier pass writes it. A value that merely starts with a marker, such as a
- * marker followed by `:` and more text, is not one and is redacted whole.
- */
-const REDACTED_ASSIGNMENT_VALUE = /^["']?\[redacted(?::[a-z0-9-]{1,64})?\]["']?(?:[}\]),;]|$)/;
+/** Every marker this module can write: the bare one of the name-keeping rule and one per rule name. */
+const REDACTION_MARKERS: ReadonlySet<string> = new Set([
+  '[redacted]',
+  ...ORCHESTRATOR_REDACTION_RULES.map((rule) => `[redacted:${rule.name}]`),
+]);
 
-/** Whether an assignment value is already one of the redaction markers. */
+/**
+ * Whether the assignment value the scanner consumed is EXACTLY one of the markers (after removing one pair of
+ * matching quotes): a plain string comparison, no pattern and no delimiter list. A value that merely starts with a
+ * marker, or holds anything after it, is not already redacted and is replaced whole. Idempotence needs no help from
+ * the scanner: a replaced value is written back as a marker in the same quoting, so it is read back as exactly one.
+ */
 function isRedactedAssignmentValue(text: string, start: number, end: number): boolean {
-  return REDACTED_ASSIGNMENT_VALUE.test(text.slice(start, end).trim());
+  const value = text.slice(start, end).trim();
+  const quote = value.charAt(0);
+  const unquoted =
+    value.length >= 2 && (quote === '"' || quote === "'") && value.charAt(value.length - 1) === quote
+      ? value.slice(1, -1)
+      : value;
+  return REDACTION_MARKERS.has(unquoted);
 }
 
 const MAX_URL_SCHEME_LENGTH = 64;
@@ -549,8 +559,14 @@ function assignmentStep(rule: OrchestratorRedactionRule, text: string, match: Re
     return skipStep(match);
   }
   if (rule.preserveAssignmentName === true) {
+    // The name, the operator and the quoting are kept, so the replaced value reads back as exactly one marker.
     const name = text.slice(header.nameStart, header.nameEnd);
-    return redactStep(header.nameStart, value.end, value.end, `${name}=[redacted]`);
+    const between = text.slice(header.nameEnd, header.valueStart);
+    const first = text.charAt(header.valueStart);
+    const quoted =
+      (first === '"' || first === "'") && value.end - header.valueStart >= 2 && text.charAt(value.end - 1) === first;
+    const quote = quoted ? first : '';
+    return redactStep(header.nameStart, value.end, value.end, `${name}${between}${quote}[redacted]${quote}`);
   }
   return redactStep(header.nameStart, value.end, value.end);
 }

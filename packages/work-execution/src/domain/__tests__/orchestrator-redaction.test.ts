@@ -568,6 +568,68 @@ describe('orchestrator redaction review corrections', () => {
   });
 });
 
+describe('orchestrator redaction of assignments whose value is or starts with a marker (generated)', () => {
+  const markers = ['[redacted]', ...ORCHESTRATOR_REDACTION_RULES.map((rule) => `[redacted:${rule.name}]`)];
+  const delimiters = [',', ';', ':', '.', ')', ']', '}', '|', '/', ' ', '\t', '"', "'"];
+  const names = [`client_${'credential'}`, `SERVICE_${'TOKEN'}`, `service-${'password'}`];
+  const tokenRest = `${'gh'}${'p_'}${'B'.repeat(30)}`;
+  const plainRest = 'plainword';
+  const forms: ReadonlyArray<{ readonly form: string; readonly build: (name: string, value: string) => string }> = [
+    { form: 'bare', build: (name, value) => `${name}=${value}` },
+    { form: 'quoted', build: (name, value) => `${name}="${value}"` },
+    { form: 'json', build: (name, value) => `{"${name}": "${value}"}` },
+  ];
+
+  it('leaves a value that is exactly a marker alone, in every form', () => {
+    for (const marker of markers) {
+      for (const name of names) {
+        for (const { form, build } of forms) {
+          const text = build(name, marker);
+          const result = redactOrchestratorText(text, 4096);
+          expect(result.text, `${form} ${name} ${marker}`).toBe(text);
+          expect(result.redactions).toBe(0);
+        }
+      }
+    }
+  });
+
+  it('never leaves what follows a marker inside a value, whatever the delimiter, and a second pass changes nothing', () => {
+    for (const marker of markers) {
+      for (const delimiter of delimiters) {
+        for (const name of names) {
+          for (const { form, build } of forms) {
+            for (const rest of [tokenRest, plainRest]) {
+              const label = `${form} ${name} ${marker} ${JSON.stringify(delimiter)} ${rest === tokenRest ? 'token' : 'word'}`;
+              const result = redactOrchestratorText(build(name, `${marker}${delimiter}${rest}`), 4096);
+
+              // A token-shaped rest is hidden by the token rules whatever the shape around it.
+              expect(result.text, label).not.toContain(tokenRest);
+              // A plain word is hidden because it sits in the value, except where it is outside it: after
+              // whitespace in the bare form, and after a quote that closes the quoted value.
+              const outside =
+                (form === 'bare' && (delimiter === ' ' || delimiter === '\t')) ||
+                (form !== 'bare' && delimiter === '"');
+              if (rest === plainRest && !outside) {
+                expect(result.text, label).not.toContain(plainRest);
+              }
+              expect(redactOrchestratorText(result.text, 4096).text, `${label} (second pass)`).toBe(result.text);
+            }
+          }
+        }
+      }
+    }
+  });
+
+  it('keeps the quoting and the operator of a replaced value so that it reads back as one marker', () => {
+    const name = `client_${'credential'}`;
+    expect(redactOrchestratorText(`${name}: "opaque-value", "next": 1`, 4096).text).toBe(`${name}: "[redacted]", "next": 1`);
+    expect(redactOrchestratorText(`{"${name}": "opaque-value", "next": 1}`, 4096).text).toBe(
+      `{"${name}": "[redacted]", "next": 1}`,
+    );
+    expect(redactOrchestratorText(`${name}=opaque-value next`, 4096).text).toBe(`${name}=[redacted] next`);
+  });
+});
+
 /**
  * A differential table: each row is a text built by concatenation, the pieces of it that must never be visible, and
  * the output the merged (previous) rule set produced for it, frozen as data. Nothing the previous version hid may be
