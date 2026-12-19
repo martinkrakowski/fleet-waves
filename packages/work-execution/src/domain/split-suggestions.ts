@@ -35,6 +35,8 @@ export interface SplitSuggestion {
   readonly reasons: readonly SplitReason[];
   readonly parts: readonly SplitPart[];
   readonly mergeOrder: readonly string[];
+  /** Present only when the search step limit was reached after this split was found: valid, not proved the most even. */
+  readonly searchLimitReached?: true;
 }
 
 export interface UnsplittableUnit {
@@ -91,7 +93,12 @@ export interface PathGroup {
 
 /** One packing outcome: the parts, a proof that no partition into three parts exists, or the limit being reached. */
 export type PackResult =
-  | { readonly kind: 'ok'; readonly parts: readonly (readonly string[])[] }
+  | {
+      readonly kind: 'ok';
+      readonly parts: readonly (readonly string[])[];
+      /** The step limit was reached after this split was found: it is valid but not proved the most even. */
+      readonly searchLimitReached?: true;
+    }
   | { readonly kind: 'impossible' }
   | { readonly kind: 'undecided' };
 
@@ -190,54 +197,118 @@ function groupOwnedPaths(paths: readonly string[]): readonly PathGroup[] {
     .sort((left, right) => compareUnitBytewise(left.firstPath, right.firstPath));
 }
 
-/** The exact search for `groupSizes` (largest first) in `bins` non-empty bins of at most `cap`; null when there is none. */
+/** The label vector of an assignment: parts numbered by first appearance over the groups in `pathOrder`. */
+function labelsOf(assignment: readonly number[], pathOrder: readonly number[]): readonly number[] {
+  const numbers = new Map<number, number>();
+  return pathOrder.map((itemIndex) => {
+    const bin = assignment[itemIndex] as number;
+    if (!numbers.has(bin)) {
+      numbers.set(bin, numbers.size);
+    }
+    return numbers.get(bin) as number;
+  });
+}
+
+interface PackCandidate {
+  readonly assignment: readonly number[];
+  /** The part sizes, largest first. */
+  readonly sizes: readonly number[];
+  /**
+   * For each stem group in bytewise order of its first path, the number of its part, parts numbered in the order
+   * they first appear: the smaller vector keeps the earliest paths together.
+   */
+  readonly labels: readonly number[];
+}
+
+/** Whether `left` is the better split: the smaller sorted size vector (largest, then second, then third), then the smaller label vector. */
+function isBetterSplit(left: PackCandidate, right: PackCandidate | null): boolean {
+  if (right === null) {
+    return true;
+  }
+  for (let index = 0; index < left.sizes.length; index += 1) {
+    const difference = (left.sizes[index] as number) - (right.sizes[index] as number);
+    if (difference !== 0) {
+      return difference < 0;
+    }
+  }
+  for (let index = 0; index < left.labels.length; index += 1) {
+    const difference = (left.labels[index] as number) - (right.labels[index] as number);
+    if (difference !== 0) {
+      return difference < 0;
+    }
+  }
+  return false;
+}
+
+/**
+ * Every assignment of `items` (largest first) to `bins` non-empty bins of at most `cap` paths, as far as the
+ * shared `budget` allows; returns the best by `isBetterSplit` and whether the budget ran out on the way.
+ */
 function searchBins(
-  sizes: readonly number[],
+  items: readonly PathGroup[],
   bins: number,
   cap: number,
   budget: { remaining: number },
-): number[] | 'budget' | null {
+): { readonly best: PackCandidate | null; readonly budgetHit: boolean } {
   const loads = new Array<number>(bins).fill(0);
-  const assignment = new Array<number>(sizes.length).fill(-1);
-  const place = (index: number): 'found' | 'budget' | 'none' => {
-    if (index === sizes.length) {
-      return loads.every((load) => load > 0) ? 'found' : 'none';
+  const pathOrder = items.map((_, index) => index).sort((left, right) =>
+    compareUnitBytewise((items[left] as PathGroup).firstPath, (items[right] as PathGroup).firstPath),
+  );
+  const assignment = new Array<number>(items.length).fill(-1);
+  let best: PackCandidate | null = null;
+  let budgetHit = false;
+  const leaf = (): void => {
+    if (!loads.every((load) => load > 0)) {
+      return;
     }
+    const candidate: PackCandidate = {
+      assignment: [...assignment],
+      sizes: [...loads].sort((left, right) => right - left),
+      labels: labelsOf(assignment, pathOrder),
+    };
+    if (isBetterSplit(candidate, best)) {
+      best = candidate;
+    }
+  };
+  const place = (index: number): void => {
+    if (index === items.length) {
+      leaf();
+      return;
+    }
+    const size = (items[index] as PathGroup).paths.length;
     const tried = new Set<number>();
-    for (let bin = 0; bin < bins; bin += 1) {
-      const size = sizes[index] as number;
-      if (loads[bin] as number + size > cap || tried.has(loads[bin] as number)) {
+    for (let bin = 0; bin < bins && !budgetHit; bin += 1) {
+      // Bins with the same load are interchangeable for everything placed later (the label vector decides ties).
+      if ((loads[bin] as number) + size > cap || tried.has(loads[bin] as number)) {
         continue;
       }
       tried.add(loads[bin] as number);
       if (budget.remaining <= 0) {
-        return 'budget';
+        budgetHit = true;
+        return;
       }
       budget.remaining -= 1;
       loads[bin] = (loads[bin] as number) + size;
       assignment[index] = bin;
-      const outcome = place(index + 1);
-      if (outcome !== 'none') {
-        return outcome;
-      }
+      place(index + 1);
       loads[bin] = (loads[bin] as number) - size;
       assignment[index] = -1;
     }
-    return 'none';
   };
-  const outcome = place(0);
-  if (outcome === 'found') {
-    return assignment;
-  }
-  return outcome === 'budget' ? 'budget' : null;
+  place(0);
+  return { best, budgetHit };
 }
 
 /**
  * Packs whole stem groups into at most three parts of at most `maxOwnedFiles` paths each. The groups are taken
- * largest first (ties by their first path, so the result never depends on input order). The fewest parts win,
- * then the most even split (the smallest largest part); within one shape the first assignment of the search
- * wins, which is first-fit decreasing. The search spends at most `stepLimit` steps in all: finding nothing
- * inside the limit is `undecided`, never `impossible`. Pure and deterministic.
+ * largest first (ties by their first path, so the result never depends on input order). The fewest parts win.
+ * For that number of parts the split is the most even one, defined as the smallest sorted part-size vector
+ * compared as a whole (the largest part first, then the second, then the third); equal vectors are decided by
+ * the label vector: the groups in bytewise order of their first path, each numbered by its part (parts numbered
+ * by first appearance), the smaller vector winning, so the earliest paths stay together. The search spends at most `stepLimit` steps in all. When the limit is
+ * reached before any split was found the result is `undecided`, never `impossible`; when it is reached after a
+ * valid split was found, that best split so far is returned with `searchLimitReached: true` (it is valid, but
+ * not proved the most even). Pure and deterministic.
  */
 export function packStemGroups(
   groups: readonly PathGroup[],
@@ -247,10 +318,9 @@ export function packStemGroups(
   const ordered = [...groups].sort(
     (left, right) => right.paths.length - left.paths.length || compareUnitBytewise(left.firstPath, right.firstPath),
   );
-  const sizes = ordered.map((group) => group.paths.length);
-  const total = sizes.reduce((sum, size) => sum + size, 0);
+  const total = ordered.reduce((sum, group) => sum + group.paths.length, 0);
   if (total <= maxOwnedFiles) {
-    return { kind: 'ok', parts: [ordered.flatMap((group) => group.paths)].map((part) => Object.freeze(part)) };
+    return { kind: 'ok', parts: [Object.freeze(ordered.flatMap((group) => group.paths))] };
   }
   if (total > MAX_PARTS * maxOwnedFiles) {
     return { kind: 'impossible' };
@@ -258,19 +328,20 @@ export function packStemGroups(
   const budget = { remaining: stepLimit };
   for (let bins = Math.max(2, Math.ceil(total / maxOwnedFiles)); bins <= MAX_PARTS; bins += 1) {
     for (let cap = Math.ceil(total / bins); cap <= maxOwnedFiles; cap += 1) {
-      const found = searchBins(sizes, bins, cap, budget);
-      if (found === 'budget') {
-        return { kind: 'undecided' };
+      const { best, budgetHit } = searchBins(ordered, bins, cap, budget);
+      if (best === null) {
+        if (budgetHit) {
+          return { kind: 'undecided' };
+        }
+        continue;
       }
-      if (found !== null) {
-        const parts = Array.from({ length: bins }, () => [] as PathGroup[]);
-        found.forEach((bin, index) => parts[bin]?.push(ordered[index] as PathGroup));
-        const built = parts
-          .map((part) => [...part].sort((left, right) => compareUnitBytewise(left.firstPath, right.firstPath)))
-          .sort((left, right) => compareUnitBytewise(left[0]?.firstPath ?? '', right[0]?.firstPath ?? ''))
-          .map((part) => Object.freeze(part.flatMap((group) => group.paths)));
-        return { kind: 'ok', parts: built };
-      }
+      const parts = Array.from({ length: bins }, () => [] as PathGroup[]);
+      best.assignment.forEach((bin, index) => parts[bin]?.push(ordered[index] as PathGroup));
+      const built = parts
+        .map((part) => [...part].sort((left, right) => compareUnitBytewise(left.firstPath, right.firstPath)))
+        .sort((left, right) => compareUnitBytewise(left[0]?.firstPath ?? '', right[0]?.firstPath ?? ''))
+        .map((part) => Object.freeze(part.flatMap((group) => group.paths)));
+      return budgetHit ? { kind: 'ok', parts: built, searchLimitReached: true } : { kind: 'ok', parts: built };
     }
   }
   return { kind: 'impossible' };
@@ -418,6 +489,7 @@ export function suggestSplits(input: unknown, isProxy: IsProxy): SplitResult {
           reasons,
           parts,
           mergeOrder: Object.freeze([...checked.mergeOrder]),
+          ...(packed.searchLimitReached === true ? { searchLimitReached: true as const } : {}),
         }),
       );
     }

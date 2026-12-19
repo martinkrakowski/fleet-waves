@@ -284,25 +284,28 @@ describe('suggestSplits', () => {
     const four = ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts'];
     const result = suggestSplits(
       input(
+        // Deliberately not in unit id order.
         [
+          unit('unit6', four),
+          unit('unit5', ['src/one.ts']),
+          unit('unit4', four, 'merged'),
           unit('unit3', ['src/only.ts']),
           unit('unit2', four),
           unit('unit1', ['src/x.ts', 'src/y.ts'], 'queued'),
-          unit('unit4', four, 'merged'),
-          unit('unit5', ['src/one.ts']),
         ],
-        [{ unitId: 'unit3', parkCount: 3 }, { unitId: 'unit1', parkCount: 0 }, { unitId: 'unit5', parkCount: 0 }],
+        [{ unitId: 'unit5', parkCount: 4 }, { unitId: 'unit3', parkCount: 3 }, { unitId: 'unit1', parkCount: 0 }],
       ),
       types.isProxy,
     );
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.suggestions.map((suggestion) => suggestion.unitId)).toEqual(['unit2']);
+    expect(result.suggestions.map((suggestion) => suggestion.unitId)).toEqual(['unit2', 'unit6']);
     expect(result.unsplittable).toEqual([
       { unitId: 'unit3', reasons: ['repeated-parks'], unsplittable: 'fewer-than-two-parts' },
+      { unitId: 'unit5', reasons: ['repeated-parks'], unsplittable: 'fewer-than-two-parts' },
     ]);
-    // unit1 and unit5 have a recorded zero; unit2 has no entry, and the merged unit4 is not judged at all.
-    expect(result.parkCountUnknown).toEqual(['unit2']);
+    // unit1, unit3 and unit5 have a recorded count; unit2 and unit6 have no entry, and the merged unit4 is not judged.
+    expect(result.parkCountUnknown).toEqual(['unit2', 'unit6']);
   });
 
   it('gives a unit whose part id is already another unit an unsplittable code instead of a colliding suggestion', () => {
@@ -391,6 +394,38 @@ describe('suggestSplits', () => {
     const parts = result.suggestions[0]?.parts ?? [];
     expect(parts.map((part) => part.ownedPaths.length)).toEqual([3, 3]);
   });
+
+  it('chooses the most even split by comparing the sorted part sizes as a whole (4, 3, 2, 1 with a limit of 4 gives 4, 3, 3)', () => {
+    const groups = [4, 3, 2, 1].map((size, index) => {
+      const paths = stemGroup(`g${index}`, size);
+      return { firstPath: paths[0] as string, paths };
+    });
+    const packed = packStemGroups(groups, 4);
+    expect(packed.kind).toBe('ok');
+    if (packed.kind !== 'ok') return;
+    expect(packed.searchLimitReached).toBeUndefined();
+    expect(packed.parts.map((part) => part.length).sort((left, right) => right - left)).toEqual([4, 3, 3]);
+  });
+
+  it('returns the best split found so far with a flag when the step limit is reached after one was found', () => {
+    const groups = [4, 3, 2, 1].map((size, index) => {
+      const paths = stemGroup(`g${index}`, size);
+      return { firstPath: paths[0] as string, paths };
+    });
+    const results = Array.from({ length: 60 }, (_, index) => packStemGroups(groups, 4, index + 1));
+    const flagged = results.filter((result) => result.kind === 'ok' && result.searchLimitReached === true);
+    expect(flagged.length).toBeGreaterThan(0);
+    // Before any split is found the answer is undecided, never a claim that none exists.
+    expect(results[0]).toEqual({ kind: 'undecided' });
+    for (const result of results) {
+      if (result.kind !== 'ok') continue;
+      const covered = result.parts.flat().sort();
+      expect(covered).toEqual(groups.flatMap((group) => group.paths).sort());
+      expect(result.parts.every((part) => part.length <= 4)).toBe(true);
+    }
+    expect(results.at(-1)).toMatchObject({ kind: 'ok' });
+  });
+
 
   it('reports split-undecided, never a claim that none exists, when the search step limit is reached', () => {
     const groups = [6, 6, 2, 3, 4, 2, 2, 3, 2].map((size, index) => {
