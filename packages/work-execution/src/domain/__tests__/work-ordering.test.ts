@@ -9,7 +9,7 @@
 
 import { readFileSync } from 'node:fs';
 import * as types from 'node:util/types';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   MAX_ORDERING_HELD_UNITS,
@@ -23,6 +23,19 @@ import {
 } from '../work-ordering.js';
 
 const isProxy = types.isProxy;
+
+// Counts the package-key derivations the module makes, as a measure of work.
+const packageKeyCalls = vi.hoisted(() => ({ count: 0 }));
+vi.mock('../lane-run-packages.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../lane-run-packages.js')>();
+  return {
+    ...original,
+    laneRunPackageKeys: (...args: Parameters<typeof original.laneRunPackageKeys>) => {
+      packageKeyCalls.count += 1;
+      return original.laneRunPackageKeys(...args);
+    },
+  };
+});
 
 const NOW = '2026-12-05T10:00:00Z';
 
@@ -1066,6 +1079,11 @@ describe('deriveWorkOrdering', () => {
         'parkedRuns[0].gateFailingFile',
       );
       expectRefusal(
+        deriveWorkOrdering(dinput([dunit({ id: 'a' })], { parkedRuns: [{ workOrderId: 'a', parkClass: 'gate-outside-owned', gateFailingFile: '..\\escape.ts' }] }), isProxy),
+        'invalid-input',
+        'parkedRuns[0].gateFailingFile',
+      );
+      expectRefusal(
         deriveWorkOrdering(dinput([dunit({ id: 'a' })], { heldUnits: [{ workOrderId: 'a', blockerKind: 'ghost', blockerId: 'b' }] }), isProxy),
         'invalid-input',
         'heldUnits[0].blockerKind',
@@ -1350,6 +1368,26 @@ describe('deriveWorkOrdering', () => {
     expect(result.ordering.unscheduled).toEqual([]);
   });
 
+  it('breaks an equal-age tie by the earlier registration time, then by id', () => {
+    // Both are under a minute old, so both have age 0; the earlier registration
+    // must win although its id sorts last.
+    const result = deriveWorkOrdering(
+      dinput(
+        [
+          dunit({ id: 'a-late', registeredAtIso: '2026-12-05T09:59:59Z' }),
+          dunit({ id: 'z-early', registeredAtIso: '2026-12-05T09:59:01Z' }),
+          dunit({ id: 'm-unknown' }),
+        ],
+        { freeSlots: 1, tierRates: TIER_RATES },
+      ),
+      isProxy,
+    );
+    if (!result.ok) {
+      throw new Error('expected ok');
+    }
+    expect(unitIdsInOrder(result)).toEqual(['z-early', 'a-late', 'm-unknown']);
+  });
+
   it('handles MAX_ORDERING_UNITS within bounded work without quadratic pair scans', () => {
     const ids = Array.from({ length: MAX_ORDERING_UNITS }, (_, i) => `u${String(i).padStart(4, '0')}`);
     const result = deriveWorkOrdering(dinput(ids.map((id) => dunit({ id, tier: 0 })), {
@@ -1362,6 +1400,38 @@ describe('deriveWorkOrdering', () => {
     expect(result.ordering.waves).toHaveLength(1);
     expect(result.ordering.waves[0]?.rows).toHaveLength(MAX_ORDERING_UNITS);
     expect(unitIdsInOrder(result)).toEqual(ids);
+
+    // The work is counted, not timed: sort comparisons and package-key
+    // derivations must stay near-linear in the unit count (a pair scan over
+    // 500 units would make 124,750 comparisons or more).
+    const owned = ids.map((id, index) => dunit({
+      id,
+      tier: 0,
+      ownedPaths: [`packages/p${index}/src`],
+      packages: [`packages/p${index}`],
+    }));
+    const originalSort = Array.prototype.sort;
+    let comparisons = 0;
+    packageKeyCalls.count = 0;
+    Array.prototype.sort = function countedSort(this: unknown[], compare?: (a: never, b: never) => number) {
+      if (compare === undefined) {
+        return originalSort.call(this);
+      }
+      return originalSort.call(this, (a: never, b: never) => {
+        comparisons += 1;
+        return compare(a, b);
+      });
+    } as typeof Array.prototype.sort;
+    let counted: ReturnType<typeof deriveWorkOrdering>;
+    try {
+      counted = deriveWorkOrdering(dinput(owned, { freeSlots: MAX_ORDERING_UNITS, tierRates: TIER_RATES }), isProxy);
+    } finally {
+      Array.prototype.sort = originalSort;
+    }
+    expect(counted.ok).toBe(true);
+    expect(packageKeyCalls.count).toBeGreaterThan(0);
+    expect(packageKeyCalls.count).toBeLessThanOrEqual(4 * MAX_ORDERING_UNITS);
+    expect(comparisons).toBeLessThanOrEqual(8 * MAX_ORDERING_UNITS);
   });
 
   it('schedules a MAX_ORDERING_UNITS dependency chain one unit per wave with exact unblocks counts', () => {

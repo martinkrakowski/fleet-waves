@@ -1643,6 +1643,11 @@ function isFiniteNonNegative(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0) && value >= 0;
 }
 
+/** Code-unit order, so a sort never depends on the host's locale. */
+function compareCodeUnits(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 /**
  * A repo-relative path a parked run's gate may name: no `..` segment, no
  * leading `/`, no control characters, non-empty and bounded.
@@ -1651,7 +1656,9 @@ function isRelativeGatePath(value: unknown): value is string {
   if (!isString(value) || value.length === 0 || value.length > MAX_ORDERING_TERM_LENGTH) {
     return false;
   }
-  if (hasControlCharacter(value) || value.startsWith('/')) {
+  // A backslash is a path separator on some hosts: `..\\x` must not pass as a
+  // single harmless segment.
+  if (hasControlCharacter(value) || value.startsWith('/') || value.includes('\\')) {
     return false;
   }
   return !value.split('/').some((segment) => segment === '..');
@@ -2439,6 +2446,13 @@ function deriveSchedule(parsed: ParsedDeriveInput, graph: WorkOrderingGraph): Wo
     }
     return Math.max(0, Math.floor((nowMs - registered) / 60_000));
   };
+  const registeredAtMsOf = (node: ScoringNode): number | null => {
+    if (node.registeredAtIso === undefined) {
+      return null;
+    }
+    const registered = Date.parse(node.registeredAtIso);
+    return Number.isNaN(registered) ? null : registered;
+  };
   const weights = policy.weights;
   const bands = policy.bands;
   const bandOf = (value: number, step: number, weight: number): number =>
@@ -2691,7 +2705,20 @@ function deriveSchedule(parsed: ParsedDeriveInput, graph: WorkOrderingGraph): Wo
         if (ageA !== ageB) {
           return ageB - ageA;
         }
-        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+        // Registration time: the earlier registration wins; an unknown time
+        // never beats a known one.
+        const registeredA = registeredAtMsOf(a);
+        const registeredB = registeredAtMsOf(b);
+        if (registeredA !== registeredB) {
+          if (registeredA === null) {
+            return 1;
+          }
+          if (registeredB === null) {
+            return -1;
+          }
+          return registeredA - registeredB;
+        }
+        return compareCodeUnits(a.id, b.id);
       };
       const placedSet = new Set<ScoringNode>(placedThisWave);
       const remaining = readyCandidates.filter((node) => !placedSet.has(node));
@@ -2829,7 +2856,7 @@ function deriveSchedule(parsed: ParsedDeriveInput, graph: WorkOrderingGraph): Wo
         if (cap === 0 && !anyCapacity) {
           reasonCodes.push('no-free-slots');
         }
-        unscheduled.push({ unitId: node.id, kind: node.kind, blockers: [...new Set(blockers)].sort(), reasonCodes });
+        unscheduled.push({ unitId: node.id, kind: node.kind, blockers: [...new Set(blockers)].sort(compareCodeUnits), reasonCodes });
       }
       break;
     }
@@ -2845,7 +2872,7 @@ function deriveSchedule(parsed: ParsedDeriveInput, graph: WorkOrderingGraph): Wo
       skippedInWaves,
       unscheduled,
       graph,
-      unknownTerms: [...unknownTerms].sort(),
+      unknownTerms: [...unknownTerms].sort(compareCodeUnits),
     },
   };
 }
