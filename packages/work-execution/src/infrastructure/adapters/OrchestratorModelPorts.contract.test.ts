@@ -64,6 +64,34 @@ class RecordingExecutor implements CommandExecutorPort {
   }
 }
 
+/**
+ * An executor whose first call (the model run) never ends by itself: the test decides when it reports the timeout.
+ * Any later call (agy's remote abort) answers at once. No real time passes.
+ */
+class HungExecutor implements CommandExecutorPort {
+  readonly calls: Array<{ argv: readonly string[]; options: CommandRunOptions | undefined }> = [];
+  private spend: ((result: CommandRunResult) => void) | null = null;
+
+  run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
+    this.calls.push({ argv: [...argv], options });
+    if (this.calls.length === 1) {
+      return new Promise((resolve) => {
+        this.spend = resolve;
+      });
+    }
+    return Promise.resolve({ exitCode: 0, signal: null, stdout: '', stderr: '' });
+  }
+
+  /** The executor reports its limit spent: the child it started has been stopped. */
+  reportTimeout(): void {
+    this.spend?.({ exitCode: null, signal: null, stdout: '', stderr: '', errorCode: 'timeout' });
+  }
+
+  get started(): boolean {
+    return this.calls.length > 0;
+  }
+}
+
 /** What differs between the ports: how each one is built and how its answers look on the wire. */
 interface Harness {
   readonly name: string;
@@ -79,6 +107,8 @@ interface Harness {
   readonly answered: (text: string) => Reply;
   readonly emptyAnswer: readonly Reply[];
   readonly failedWith: (stderr: string) => Reply;
+  /** The port itself ends the remote run when the executor reports the local call spent (agy does; opencode leaves it to the executor). */
+  readonly abortsRemote: boolean;
 }
 
 const AGY_EMPTY_LINE = 'agy-run: agy returned an EMPTY response; that is a failed run, never a clean result';
@@ -101,6 +131,7 @@ const AGY: Harness = {
   ],
   failedWith: (stderr) => ({ exitCode: 1, stderr }),
   quotaBesideEmpty: { exitCode: 1, stderr: `agy: quota exceeded\n${AGY_EMPTY_LINE}` },
+  abortsRemote: true,
 };
 
 const READ_ONLY = [
@@ -138,6 +169,7 @@ const OPENCODE: Harness = {
   ],
   failedWith: (stderr) => ({ exitCode: 1, stderr }),
   quotaBesideEmpty: { exitCode: 1, stderr: 'request failed: status 429' },
+  abortsRemote: false,
 };
 
 const SEAT_BUDGET_MS = 10 * 60 * 1000;
@@ -225,6 +257,43 @@ describe.each([AGY, OPENCODE])('the $name orchestrator model port', (harness) =>
         expect(executor.calls).toHaveLength(1);
         expect(result.kind).toBe('answered');
       }
+    }
+  });
+
+  // Stopping the child at the limit is the executor's contract, proved in executors.test.ts ("kills a command that
+  // never exits when the timeout expires" for the local executor, "kills a hung remote command at the timeout" for
+  // ssh). What the port owes is: hand the caller's bound on, and turn the executor's spent limit into the typed answer.
+  test('hands the caller\'s bound to a running child and answers timeout when the executor reports it spent', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const bound = 150_000;
+    const executor = new HungExecutor();
+    const asked = harness
+      .make(executor, SEAT_BUDGET_MS, async () => undefined, newCounts(), freshScratchDir())
+      .ask(request(bound));
+    await vi.waitFor(() => expect(executor.started).toBe(true));
+    // The child is running and has not answered: the limit it was given is a whole number of milliseconds, at
+    // least 1 and never above what the caller allowed.
+    const given = executor.calls[0]?.options?.timeoutMs;
+    expect(typeof given === 'number' && Number.isInteger(given) && given >= 1 && given <= bound).toBe(true);
+    expect(executor.calls).toHaveLength(1);
+
+    executor.reportTimeout();
+    expect(reasonOf(await asked)).toBe('timeout');
+    // Ending the remote run is agy's own step, taken exactly once; opencode asks nothing more of the executor.
+    const aborts = executor.calls.filter((call) => call.argv.includes('--abort'));
+    expect(aborts).toHaveLength(harness.abortsRemote ? 1 : 0);
+    expect(executor.calls).toHaveLength(harness.abortsRemote ? 2 : 1);
+  });
+
+  test('never gives the executor a missing, unbounded or larger limit than the caller\'s', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    for (const bound of [95_000, 150_000, 400_000]) {
+      const { executor } = await ask(harness, harness.answered('a proposal'), bound);
+      const given = executor.calls[0]?.options?.timeoutMs;
+      expect(typeof given).toBe('number');
+      expect(Number.isFinite(given)).toBe(true);
+      expect(given as number).toBeGreaterThanOrEqual(1);
+      expect(given as number).toBeLessThanOrEqual(bound);
     }
   });
 
