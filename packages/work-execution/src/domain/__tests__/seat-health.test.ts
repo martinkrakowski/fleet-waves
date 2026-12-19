@@ -14,7 +14,8 @@ import {
 const isProxy = types.isProxy;
 
 const NOW = '2026-12-18T12:00:00.000Z';
-const KEY = 'openrouter|opencode@lane-a';
+const KEY = JSON.stringify(['openrouter', 'opencode', 'lane-a']);
+const LANE_B_KEY = JSON.stringify(['openrouter', 'opencode', 'lane-b']);
 
 interface Overrides {
   refusals?: unknown;
@@ -59,16 +60,27 @@ describe('seatCredentialKeyOf', () => {
 
     expect(seatCredentialKeyOf(seatA, 'lane-a', isProxy)).toEqual({
       ok: true,
-      key: 'openrouter|opencode@lane-a',
+      key: KEY,
     });
     expect(seatCredentialKeyOf(seatB, 'lane-a', isProxy)).toEqual({
       ok: true,
-      key: 'openrouter|opencode@lane-a',
+      key: KEY,
     });
     expect(seatCredentialKeyOf(seatA, 'lane-b', isProxy)).toEqual({
       ok: true,
-      key: 'openrouter|opencode@lane-b',
+      key: LANE_B_KEY,
     });
+  });
+
+  it('does not collide when a delimiter is part of the model or tool', () => {
+    const delimitedProviderSeat = { id: 'seat-p', model: 'x|z/m', tool: 'y' };
+    const delimitedToolSeat = { id: 'seat-t', model: 'x/m', tool: 'z|y' };
+    const providerKey = seatCredentialKeyOf(delimitedProviderSeat, 'h', isProxy);
+    const toolKey = seatCredentialKeyOf(delimitedToolSeat, 'h', isProxy);
+
+    expect(providerKey).toEqual({ ok: true, key: JSON.stringify(['x|z', 'y', 'h']) });
+    expect(toolKey).toEqual({ ok: true, key: JSON.stringify(['x', 'z|y', 'h']) });
+    expect(providerKey).not.toEqual(toolKey);
   });
 
   it('uses opencode when the seat has no tool and has no key without a host or provider route', () => {
@@ -76,7 +88,7 @@ describe('seatCredentialKeyOf', () => {
 
     expect(seatCredentialKeyOf(seat, 'lane-a', isProxy)).toEqual({
       ok: true,
-      key: 'openrouter|opencode@lane-a',
+      key: KEY,
     });
     expect(seatCredentialKeyOf(seat, undefined, isProxy)).toEqual({ ok: true, key: null });
     expect(seatCredentialKeyOf({ id: 'seat-a', model: 'minimax-m3.1-flash' }, 'lane-a', isProxy)).toEqual({
@@ -117,7 +129,7 @@ describe('seatIdsOfKeys', () => {
     const result = seatIdsOfKeys(
       [
         { id: 'seat-a', credentialKey: KEY },
-        { id: 'seat-b', credentialKey: 'openrouter|opencode@lane-b' },
+        { id: 'seat-b', credentialKey: LANE_B_KEY },
         { id: 'seat-c', credentialKey: null },
         { id: 'seat-d', key: KEY },
       ],
@@ -177,7 +189,7 @@ describe('evaluateSeatHealth', () => {
   });
 
   it('counts every refusal of one key without combining different keys', () => {
-    const otherKey = 'openrouter|opencode@lane-b';
+    const otherKey = LANE_B_KEY;
     const result = evaluateSeatHealth(
       healthInput({
         refusals: [

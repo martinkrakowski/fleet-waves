@@ -212,7 +212,10 @@ function credentialKeyOf(seat: Readonly<Record<string, unknown>>, host: unknown)
   if (parts === null) {
     return null;
   }
-  return parts.provider + '|' + parts.tool + '@' + parts.host;
+  // The key is an injective encoding, not a plain `provider|tool@host` string:
+  // a delimiter can itself appear inside an accepted provider, tool or host
+  // value, so two different credentials could otherwise collapse onto one key.
+  return JSON.stringify([parts.provider, parts.tool, parts.host]);
 }
 
 function seatFieldsAreValid(seat: Readonly<Record<string, unknown>>, host: unknown): boolean {
