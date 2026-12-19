@@ -1,0 +1,296 @@
+/**
+ * Gate sequence: one host-side supervisor runs an ordered list of gate commands, each as its own detached job.
+ *
+ * The supervisor lives in a directory named `<keyHash>-c900` under the gate job state root. Each command keeps the
+ * job directory the per-command path uses (`<keyHash>-c<i>`: `meta`, `pid`, `exit` written by rename with the MAC,
+ * `stdout`, `stderr`, `timed-out`), so each command has its own recorded result, log, limit and slot use. The
+ * supervisor's own end marker is a file named `ended`, never `exit`.
+ *
+ * The supervisor advances only on its own wait status of the command's wrapper: status 0 continues, any non-zero
+ * status ends the sequence. It reads no stderr and no `exit` file, so a forged or pre-created `exit` cannot advance
+ * it, and it interprets no status (the conductor classifies exit 75). The supervisor's `meta` is
+ * `<start> <deadline> <runid> <n> <worktree>`: the worktree path is the last field so a path with spaces reads whole.
+ *
+ * Keys: one per command, on the start script's STDIN only. The scripts hold them in non-exported shell variables,
+ * pass them on by pipe with the `printf` builtin (no heredoc, no temp file, no argv, no trace), and unset them after
+ * use; core dumps are off. The per-command MAC is HMAC-SHA256(key, ref|code|ended), verified by the conductor.
+ *
+ * The start refuses with one typed word and starts nothing; there is no probe mode. Stopping a live sequence is not
+ * part of this file's start path yet.
+ */
+
+/** The reserved job role of the supervisor; the existing job-reference patterns match it. */
+export const SEQUENCE_SUPERVISOR_ROLE = 'c900';
+
+/** The most commands one sequence carries. */
+export const SEQUENCE_MAX_COMMANDS = 20;
+
+/** The longest limit of one command, in seconds. */
+export const SEQUENCE_MAX_LIMIT_SECONDS = 7200;
+
+/** Slack added to the supervisor's deadline over the sum of the command limits. */
+export const SEQUENCE_DEADLINE_SLACK_SECONDS = 60;
+
+/**
+ * The per-command wrapper of a sequence. Same contract as the detached job wrapper, with exit statuses the
+ * supervisor can wait on: the command's own status, 126 when it cannot run, and 70 when the `exit` file cannot be
+ * installed. Arguments: job directory, limit seconds, deadline, job ref, ptrace-scope file, the MAC script, python3,
+ * timeout, then the command.
+ */
+const SEQUENCE_WRAPPER = String.raw`d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
+read key
+exec </dev/null
+ulimit -c 0
+fin() { echo "$1 $(date +%s) $2" >"$d/exit.tmp" && mv "$d/exit.tmp" "$d/exit"; }
+if ! { echo $$ >"$d/pid.tmp" && mv "$d/pid.tmp" "$d/pid"; }; then fin 126 ""; exit 126; fi
+ps=0; if [ -r "$pf" ]; then read ps < "$pf"; fi
+case $ps in 1|2|3) ;; *) fin 126 ""; exit 126;; esac
+"$tmo" -s KILL "$secs" "$@" >"$d/stdout" 2>"$d/stderr" </dev/null; rc=$?
+ended=$(date +%s)
+if [ "$rc" -eq 137 ] && [ "$ended" -ge "$dl" ]; then : > "$d/timed-out"; fi
+mac=$(printf "%s\n%s" "$key" "$id|$rc|$ended" | "$py3" -I -c "$py")
+if ! { echo "$rc $ended $mac" >"$d/exit.tmp" && mv "$d/exit.tmp" "$d/exit"; }; then exit 70; fi
+exit "$rc"`;
+
+/**
+ * The supervisor. Arguments: its directory, state root, its ref, run id, expected HEAD, n, ptrace-scope file, timeout,
+ * python3, git, the wrapper text, then n times (ref, limit seconds, argument count, arguments) and last the worktree.
+ * The n keys arrive on stdin, one per line.
+ */
+const SEQUENCE_SUPERVISOR = String.raw`sdir=$1; root=$2; seq=$3; runid=$4; head=$5; n=$6; pfile=$7; tmo=$8; py3=$9
+shift 9; git=$1; wrapper=$2; shift 2
+i=0
+while [ "$i" -lt "$n" ]; do read k; eval "k$i=\$k"; i=$((i + 1)); done
+exec </dev/null
+ulimit -c 0
+py='import sys,hmac,hashlib;k,m=sys.stdin.read().split("\n",1);print(hmac.new(k.encode(),m.encode(),hashlib.sha256).hexdigest())'
+if ! { echo $$ >"$sdir/pid.tmp" && mv "$sdir/pid.tmp" "$sdir/pid"; }; then exit 1; fi
+end() { printf '%s %s %s\n' "$1" "$(date +%s)" "$2" >"$sdir/ended.tmp" && mv "$sdir/ended.tmp" "$sdir/ended"; }
+lastarg() { _n=$1; shift; _i=0
+  while [ "$_i" -lt "$_n" ]; do _c=$3; shift 3; while [ "$_c" -gt 0 ]; do shift; _c=$((_c - 1)); done; _i=$((_i + 1)); done
+  WT=$1; }
+launch() { _ref=$1; _secs=$2; _key=$3; _argc=$4; shift 4
+  _cnt=$#; _k=0
+  while [ "$_k" -lt "$_argc" ]; do set -- "$@" "$1"; shift; _k=$((_k + 1)); done
+  shift $((_cnt - _argc))
+  _s=$(date +%s); _dl=$((_s + _secs)); _dir=$root/$_ref
+  { printf '%s %s %s\n' "$_s" "$_dl" "$runid" >"$_dir/meta.tmp" && mv "$_dir/meta.tmp" "$_dir/meta"; } || return 71
+  printf '%s\n' "$_key" | setsid -w sh -c "$wrapper" fleet-gate-job "$_dir" "$_secs" "$_dl" "$_ref" "$pfile" "$py" "$py3" "$tmo" "$@"
+}
+lastarg "$n" "$@"
+worktree=$WT
+i=0
+while [ "$i" -lt "$n" ]; do
+  ref=$1; secs=$2; argc=$3; shift 3
+  if [ -e "$sdir/stop" ]; then end stopped "$i"; exit 0; fi
+  cur=$("$git" -C "$worktree" rev-parse HEAD 2>/dev/null)
+  if [ "$cur" != "$head" ]; then end head-moved "$i"; exit 0; fi
+  if ! mkdir -m 700 -- "$root/$ref" 2>/dev/null; then end refused "$i"; exit 0; fi
+  eval "key=\$k$i"
+  launch "$ref" "$secs" "$key" "$argc" "$@"; st=$?
+  if [ "$st" -eq 71 ]; then end refused "$i"; exit 0; fi
+  if [ "$st" -ne 0 ]; then end failed "$i $st"; exit 0; fi
+  shift "$argc"
+  i=$((i + 1))
+done
+end done "$n"
+exit 0`;
+
+/**
+ * The start script. Arguments: state root (empty: default), supervisor ref, run id, expected HEAD, n, ptrace-scope
+ * file, the supervisor text, the wrapper text, then n times (ref, limit seconds, argument count, arguments) and last
+ * the worktree. The n keys arrive on stdin. Prints one line: `RUNNING <start> <deadline>`, or one refusal word.
+ */
+const SEQUENCE_START = String.raw`root=$1; seq=$2; runid=$3; head=$4; n=$5; pfile=$6; sup=$7; wrapper=$8; shift 8
+if [ -z "$root" ]; then
+  if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
+  root=$base/fleet-v2/gate-jobs
+fi
+now=$(date +%s)
+tmo=; py3=; git=
+for t in /usr/bin/timeout /bin/timeout; do [ -x "$t" ] && { tmo=$t; break; }; done
+for t in /usr/bin/python3 /bin/python3; do [ -x "$t" ] && { py3=$t; break; }; done
+for t in /usr/bin/git /bin/git; do [ -x "$t" ] && { git=$t; break; }; done
+[ -n "$tmo" ] && [ -n "$py3" ] && [ -n "$git" ] || { echo NOTOOLS; exit 0; }
+ps=0; if [ -r "$pfile" ]; then read ps < "$pfile"; fi
+case $ps in 1|2|3) ;; *) echo NOPTRACE; exit 0;; esac
+{ (umask 077; mkdir -p -- "$root") 2>/dev/null && [ -d "$root" ] && [ -w "$root" ]; } || { echo ROOT; exit 0; }
+ulimit -c 0
+i=0
+while [ "$i" -lt "$n" ]; do
+  read k || { echo ERROR; exit 0; }
+  case $k in ''|*[!0-9a-f]*) echo ERROR; exit 0;; esac
+  [ "$(printf %s "$k" | wc -c)" -eq 64 ] || { echo ERROR; exit 0; }
+  eval "k$i=\$k"
+  i=$((i + 1))
+done
+walk() { _n=$1; shift; SUM=0; _i=0
+  while [ "$_i" -lt "$_n" ]; do _s=$2; _c=$3; shift 3; SUM=$((SUM + _s)); while [ "$_c" -gt 0 ]; do shift; _c=$((_c - 1)); done; _i=$((_i + 1)); done
+  WT=$1; }
+walk "$n" "$@"
+sdir=$root/$seq
+deadline=$((now + SUM + 60))
+if mkdir -m 700 -- "$sdir" 2>/dev/null; then
+  if ! { printf '%s %s %s %s %s\n' "$now" "$deadline" "$runid" "$n" "$WT" >"$sdir/meta.tmp" && mv "$sdir/meta.tmp" "$sdir/meta"; }; then
+    rm -rf -- "$sdir"; echo ERROR; exit 0
+  fi
+  { i=0; while [ "$i" -lt "$n" ]; do eval "kk=\$k$i"; printf '%s\n' "$kk"; i=$((i + 1)); done; } |
+    setsid sh -c "$sup" fleet-gate-seq "$sdir" "$root" "$seq" "$runid" "$head" "$n" "$pfile" "$tmo" "$py3" "$git" "$wrapper" "$@" >/dev/null 2>&1 &
+  i=0; while [ "$i" -lt "$n" ]; do eval "unset k$i"; i=$((i + 1)); done
+  echo "RUNNING $now $deadline"
+  exit 0
+fi
+mrun=
+j=0; while [ ! -f "$sdir/meta" ] && [ "$j" -lt 10 ]; do sleep 0.2; j=$((j + 1)); done
+if [ -f "$sdir/meta" ]; then read mstart mdead mrun _rest < "$sdir/meta"; fi
+if [ -n "$mrun" ] && [ "$mrun" = "$runid" ]; then echo "RUNNING $mstart $mdead"; exit 0; fi
+echo EXISTS`;
+
+const JOB_REF = /^[0-9a-f]{24}-c(0|[1-9][0-9]{0,2})$/;
+const SEQUENCE_REF = new RegExp('^[0-9a-f]{24}-' + SEQUENCE_SUPERVISOR_ROLE + '$');
+
+/** One command of a sequence. `argv` is the trusted-wrapper argv the gate adapter already builds. */
+export interface SequenceCommand {
+  /** `<keyHash>-c<i>`, with `i` the command's index in the sequence. */
+  readonly ref: string;
+  /** The command's limit in seconds, 1 to 7200. */
+  readonly timeoutSeconds: number;
+  readonly argv: readonly string[];
+  /** The per-command key (64 hex); sent on stdin only. */
+  readonly key: string;
+}
+
+export interface SequenceStartRequest {
+  /** The 24-hex key hash the references share. */
+  readonly keyHash: string;
+  /** The gate run id (64 hex), recorded in the supervisor's meta so a restart re-attaches to its own sequence. */
+  readonly runId: string;
+  /** The 40-hex HEAD the worktree is expected to stay at (an advisory check). */
+  readonly headSha: string;
+  /** The absolute worktree path. */
+  readonly worktree: string;
+  readonly commands: readonly SequenceCommand[];
+}
+
+export type SequenceStartRefusal =
+  | 'sequence-invalid'
+  | 'no-trusted-tools'
+  | 'ptrace-scope'
+  | 'state-root-unwritable'
+  | 'sequence-exists-other-run';
+
+export type SequenceStartResult =
+  | { readonly ok: true; readonly startedAtMs: number; readonly deadlineMs: number }
+  | { readonly ok: false; readonly reason: SequenceStartRefusal }
+  | { readonly ok: false; readonly reason: 'host-unreachable' };
+
+/** The supervisor reference of a key hash. */
+export function sequenceSupervisorRef(keyHash: string): string {
+  return keyHash + '-' + SEQUENCE_SUPERVISOR_ROLE;
+}
+
+function validArgvEntry(entry: unknown): boolean {
+  return typeof entry === 'string' && !entry.includes('\0');
+}
+
+/** Whether a start request is well formed; every value is checked before it reaches a command line. */
+export function isValidSequenceStart(request: SequenceStartRequest): boolean {
+  if (
+    !/^[0-9a-f]{24}$/.test(request.keyHash) ||
+    !/^[0-9a-f]{64}$/.test(request.runId) ||
+    !/^[0-9a-f]{40}$/.test(request.headSha) ||
+    typeof request.worktree !== 'string' ||
+    !request.worktree.startsWith('/') ||
+    /[\0\n\r]/.test(request.worktree)
+  ) {
+    return false;
+  }
+  const count = request.commands.length;
+  if (count < 2 || count > SEQUENCE_MAX_COMMANDS) {
+    return false;
+  }
+  return request.commands.every(
+    (command, index) =>
+      JOB_REF.test(command.ref) &&
+      command.ref === request.keyHash + '-c' + String(index) &&
+      Number.isInteger(command.timeoutSeconds) &&
+      command.timeoutSeconds >= 1 &&
+      command.timeoutSeconds <= SEQUENCE_MAX_LIMIT_SECONDS &&
+      /^[0-9a-f]{64}$/.test(command.key) &&
+      Array.isArray(command.argv) &&
+      command.argv.length >= 1 &&
+      command.argv.every(validArgvEntry),
+  );
+}
+
+/** The argv and stdin of one sequence start. Only called with a request `isValidSequenceStart` accepted. */
+export function sequenceStartArgs(
+  request: SequenceStartRequest,
+  root: string,
+  ptraceScopeFile: string,
+): { readonly argv: readonly string[]; readonly input: string } {
+  const spec: string[] = [];
+  for (const command of request.commands) {
+    spec.push(command.ref, String(command.timeoutSeconds), String(command.argv.length), ...command.argv);
+  }
+  return {
+    argv: [
+      'sh',
+      '-c',
+      SEQUENCE_START,
+      'fleet-gate-seq-start',
+      root,
+      sequenceSupervisorRef(request.keyHash),
+      request.runId,
+      request.headSha,
+      String(request.commands.length),
+      ptraceScopeFile,
+      SEQUENCE_SUPERVISOR,
+      SEQUENCE_WRAPPER,
+      ...spec,
+      request.worktree,
+    ],
+    input: request.commands.map((command) => command.key).join('\n') + '\n',
+  };
+}
+
+/** One answer line of the start script, or null for anything unrecognised. */
+export type ParsedSequenceStart =
+  | { readonly kind: 'RUNNING'; readonly startedAtMs: number; readonly deadlineMs: number }
+  | { readonly kind: 'NOTOOLS' | 'NOPTRACE' | 'ROOT' | 'EXISTS' | 'ERROR' };
+
+export function parseSequenceStartLine(stdout: string): ParsedSequenceStart | null {
+  const line = stdout.trim();
+  const running = /^RUNNING (\d{1,12}) (\d{1,12})$/.exec(line);
+  if (running !== null) {
+    return { kind: 'RUNNING', startedAtMs: Number(running[1]) * 1000, deadlineMs: Number(running[2]) * 1000 };
+  }
+  if (line === 'NOTOOLS' || line === 'NOPTRACE' || line === 'ROOT' || line === 'EXISTS' || line === 'ERROR') {
+    return { kind: line };
+  }
+  return null;
+}
+
+/** Maps a parsed start answer onto the typed result; `ERROR` and anything unparsed are an unreachable host. */
+export function sequenceStartResult(parsed: ParsedSequenceStart | null): SequenceStartResult {
+  if (parsed === null || parsed.kind === 'ERROR') {
+    return { ok: false, reason: 'host-unreachable' };
+  }
+  switch (parsed.kind) {
+    case 'RUNNING':
+      return { ok: true, startedAtMs: parsed.startedAtMs, deadlineMs: parsed.deadlineMs };
+    case 'NOTOOLS':
+      return { ok: false, reason: 'no-trusted-tools' };
+    case 'NOPTRACE':
+      return { ok: false, reason: 'ptrace-scope' };
+    case 'ROOT':
+      return { ok: false, reason: 'state-root-unwritable' };
+    case 'EXISTS':
+      return { ok: false, reason: 'sequence-exists-other-run' };
+  }
+}
+
+/** Whether a name is the reserved supervisor reference of some key hash. */
+export function isSequenceSupervisorRef(ref: string): boolean {
+  return SEQUENCE_REF.test(ref);
+}

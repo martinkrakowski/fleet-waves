@@ -1,0 +1,248 @@
+// Gate sequence start: the real supervisor script on a local shell. Commands run in order, each as its own job with
+// its own authenticated exit file; the supervisor advances only on its own wait status, ends on any non-zero status
+// and never reads stderr or an `exit` file. The start refuses with one typed word and starts nothing.
+
+import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { DetachedGateJobs, gateResultMacValid } from '../DetachedGateJobs.helper.js';
+import { sequenceSupervisorRef, type SequenceCommand, type SequenceStartRequest } from '../GateSequence.helper.js';
+import { LocalExecutor } from '../LocalExecutor.adapter.js';
+
+const HASH = 'a1'.repeat(12);
+const RUN_ID = 'c3'.repeat(32);
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const hex = (): string => randomBytes(32).toString('hex');
+
+describe('GateSequence start', () => {
+  let base: string;
+  let root: string;
+  let ptrace: string;
+  let worktree: string;
+  let head: string;
+  let jobs: DetachedGateJobs;
+
+  beforeEach(() => {
+    base = mkdtempSync(join(tmpdir(), 'gate-seq-'));
+    root = join(base, 'state');
+    ptrace = join(base, 'ptrace_scope');
+    writeFileSync(ptrace, '1\n');
+    worktree = join(base, 'work tree');
+    mkdirSync(worktree);
+    git('init', '-q');
+    git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-q', '-m', 'a');
+    head = git('rev-parse', 'HEAD').trim();
+    jobs = new DetachedGateJobs(new LocalExecutor(), { root, ptraceScopeFile: ptrace });
+  });
+
+  afterEach(() => {
+    try {
+      chmodSync(root, 0o700);
+    } catch {
+      // the root may not exist
+    }
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  const git = (...args: string[]): string => execFileSync('git', ['-C', worktree, ...args], { encoding: 'utf8' });
+  const dirOf = (index: number): string => join(root, `${HASH}-c${String(index)}`);
+  const supervisorDir = (): string => join(root, sequenceSupervisorRef(HASH));
+  const command = (index: number, script: string, seconds = 30): SequenceCommand => ({
+    ref: `${HASH}-c${String(index)}`,
+    timeoutSeconds: seconds,
+    argv: ['sh', '-c', script],
+    key: hex(),
+  });
+  const request = (commands: SequenceCommand[], over: Partial<SequenceStartRequest> = {}): SequenceStartRequest => ({
+    keyHash: HASH,
+    runId: RUN_ID,
+    headSha: head,
+    worktree,
+    commands,
+    ...over,
+  });
+  const waitEnded = async (): Promise<string> => {
+    const marker = join(supervisorDir(), 'ended');
+    for (let i = 0; i < 200; i += 1) {
+      if (existsSync(marker)) {
+        return readFileSync(marker, 'utf8').trim();
+      }
+      await sleep(100);
+    }
+    throw new Error('the sequence did not end');
+  };
+  const exitOf = (index: number): { code: number; ended: number; mac: string } => {
+    const [code, ended, mac] = readFileSync(join(dirOf(index), 'exit'), 'utf8').trim().split(' ');
+    return { code: Number(code), ended: Number(ended), mac: mac ?? '' };
+  };
+
+  it('runs the commands in order and starts the next the moment the previous exits 0', async () => {
+    const t0 = join(base, 't0');
+    const t1 = join(base, 't1');
+    const commands = [
+      command(0, `date +%s%N > "${t0}"; sleep 1`),
+      command(1, `date +%s%N > "${t1}"`),
+      command(2, 'true'),
+    ];
+    const started = await jobs.startSequence(request(commands));
+    expect(started.ok).toBe(true);
+    expect(await waitEnded()).toMatch(/^done \d+ 3$/);
+    const gapMs = (Number(readFileSync(t1, 'utf8')) - Number(readFileSync(t0, 'utf8'))) / 1e6;
+    expect(gapMs).toBeGreaterThan(900);
+    expect(gapMs).toBeLessThan(2500);
+    commands.forEach((c, index) => {
+      const result = exitOf(index);
+      expect(result.code).toBe(0);
+      expect(gateResultMacValid(c.key, c.ref, result.code, result.ended, result.mac)).toBe(true);
+    });
+  }, 20_000);
+
+  it('advances on its own wait status and ignores a forged exit file', async () => {
+    const marker = join(base, 'ran-c1');
+    const forged = `echo "0 1 ${'0'.repeat(64)}" > "${dirOf(0)}/exit"; mkdir "${dirOf(0)}/exit.tmp"`;
+    await jobs.startSequence(request([command(0, forged), command(1, `touch "${marker}"`)]));
+    expect(await waitEnded()).toMatch(/^failed \d+ 0 70$/);
+    expect(existsSync(marker)).toBe(false);
+    expect(existsSync(dirOf(1))).toBe(false);
+  }, 20_000);
+
+  it('ends the sequence when the exit file cannot be written because the wrapper then exits non-zero', async () => {
+    await jobs.startSequence(request([command(0, `mkdir "${dirOf(0)}/exit.tmp"`), command(1, 'true')]));
+    expect(await waitEnded()).toMatch(/^failed \d+ 0 70$/);
+    expect(existsSync(join(dirOf(0), 'exit'))).toBe(false);
+    expect(existsSync(dirOf(1))).toBe(false);
+  }, 20_000);
+
+  it('ends the sequence on any non-zero status without reading stderr', async () => {
+    const c0 = command(0, 'echo "gate-slot: no slot within the wait limit" >&2; exit 75');
+    await jobs.startSequence(request([c0, command(1, 'true')]));
+    expect(await waitEnded()).toMatch(/^failed \d+ 0 75$/);
+    const result = exitOf(0);
+    expect(result.code).toBe(75);
+    expect(gateResultMacValid(c0.key, c0.ref, result.code, result.ended, result.mac)).toBe(true);
+    expect(existsSync(dirOf(1))).toBe(false);
+  }, 20_000);
+
+  it('ends the sequence when the next job directory already exists', async () => {
+    const marker = join(base, 'ran-c1');
+    mkdirSync(dirOf(1), { recursive: true });
+    await jobs.startSequence(request([command(0, 'true'), command(1, `touch "${marker}"`)]));
+    expect(await waitEnded()).toMatch(/^refused \d+ 1$/);
+    expect(existsSync(marker)).toBe(false);
+    expect(readdirSync(dirOf(1))).toEqual([]);
+  }, 20_000);
+
+  it('ends the sequence on a timed-out command and leaves no directory for the rest', async () => {
+    await jobs.startSequence(request([command(0, 'sleep 5', 1), command(1, 'true')]));
+    expect(await waitEnded()).toMatch(/^failed \d+ 0 137$/);
+    expect(existsSync(join(dirOf(0), 'timed-out'))).toBe(true);
+    expect(existsSync(dirOf(1))).toBe(false);
+  }, 20_000);
+
+  it('ends the sequence when the worktree head moved before a command', async () => {
+    const marker = join(base, 'ran-c1');
+    const move = `git -C "${worktree}" -c user.name=t -c user.email=t@t commit --allow-empty -q -m b`;
+    await jobs.startSequence(request([command(0, move), command(1, `touch "${marker}"`)]));
+    expect(await waitEnded()).toMatch(/^head-moved \d+ 1$/);
+    expect(existsSync(marker)).toBe(false);
+  }, 20_000);
+
+  it('ends the sequence when the root becomes unwritable in the middle', async () => {
+    await jobs.startSequence(request([command(0, `chmod a-w "${root}"`), command(1, 'true')]));
+    expect(await waitEnded()).toMatch(/^refused \d+ 1$/);
+    expect(existsSync(dirOf(1))).toBe(false);
+  }, 20_000);
+
+  it('keeps every key off argv, the environment, the files and the process listing', async () => {
+    const commands = [command(0, 'sleep 2'), command(1, 'true')];
+    await jobs.startSequence(request(commands));
+    await sleep(700);
+    const keys = commands.map((c) => c.key);
+    const processes = readdirSync('/proc').filter((name) => /^\d+$/.test(name));
+    for (const pid of processes) {
+      let cmdline = '';
+      try {
+        cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+      } catch {
+        continue;
+      }
+      for (const key of keys) {
+        expect(cmdline.includes(key)).toBe(false);
+      }
+    }
+    const supervisorPid = readFileSync(join(supervisorDir(), 'pid'), 'utf8').trim();
+    const environ = readFileSync(`/proc/${supervisorPid}/environ`, 'utf8');
+    for (const key of keys) {
+      expect(environ.includes(key)).toBe(false);
+    }
+    await waitEnded();
+    const files = (dir: string): string[] =>
+      readdirSync(dir).flatMap((name) => {
+        const path = join(dir, name);
+        return statSync(path).isDirectory() ? files(path) : [path];
+      });
+    for (const file of files(root)) {
+      const text = readFileSync(file, 'utf8');
+      for (const key of keys) {
+        expect(text.includes(key), file).toBe(false);
+      }
+    }
+  }, 20_000);
+
+  it('writes n and the worktree as the last field of meta and reads a worktree path with spaces whole', async () => {
+    await jobs.startSequence(request([command(0, 'sleep 1'), command(1, 'true'), command(2, 'true')]));
+    const meta = readFileSync(join(supervisorDir(), 'meta'), 'utf8').trim();
+    const match = /^(\d+) (\d+) ([0-9a-f]{64}) (\d+) (.*)$/.exec(meta);
+    expect(match).not.toBeNull();
+    expect(match?.[3]).toBe(RUN_ID);
+    expect(match?.[4]).toBe('3');
+    expect(match?.[5]).toBe(worktree);
+    expect(worktree).toContain(' ');
+    await waitEnded();
+  }, 20_000);
+
+  it('re-attaches the same run id after a lost start answer without starting twice', async () => {
+    const counter = join(base, 'count');
+    const commands = [command(0, `echo x >> "${counter}"; sleep 2`), command(1, 'true')];
+    const first = await jobs.startSequence(request(commands));
+    const second = await jobs.startSequence(request(commands));
+    const foreign = await jobs.startSequence(request(commands, { runId: 'd4'.repeat(32) }));
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    expect(foreign).toEqual({ ok: false, reason: 'sequence-exists-other-run' });
+    await waitEnded();
+    expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+  }, 20_000);
+
+  it('refuses with a typed word and writes nothing on a low ptrace scope, an unwritable root, a foreign directory or a bad request', async () => {
+    writeFileSync(ptrace, '0\n');
+    expect(await jobs.startSequence(request([command(0, 'true'), command(1, 'true')]))).toEqual({
+      ok: false,
+      reason: 'ptrace-scope',
+    });
+    expect(existsSync(root)).toBe(false);
+    writeFileSync(ptrace, '1\n');
+
+    const blocker = join(base, 'blocker');
+    writeFileSync(blocker, 'file');
+    const blocked = new DetachedGateJobs(new LocalExecutor(), { root: join(blocker, 'state'), ptraceScopeFile: ptrace });
+    expect(await blocked.startSequence(request([command(0, 'true'), command(1, 'true')]))).toEqual({
+      ok: false,
+      reason: 'state-root-unwritable',
+    });
+
+    mkdirSync(supervisorDir(), { recursive: true });
+    writeFileSync(join(supervisorDir(), 'meta'), `1 2 ${'e5'.repeat(32)} 2 /x\n`);
+    expect(await jobs.startSequence(request([command(0, 'true'), command(1, 'true')]))).toEqual({
+      ok: false,
+      reason: 'sequence-exists-other-run',
+    });
+    expect(readdirSync(root)).toEqual([sequenceSupervisorRef(HASH)]);
+
+    expect(await jobs.startSequence(request([command(0, 'true')]))).toEqual({ ok: false, reason: 'sequence-invalid' });
+  }, 20_000);
+});

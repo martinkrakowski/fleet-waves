@@ -65,6 +65,7 @@ export * from "./GateJobVerb.helper.js";
 export * from "./GatePredicateAdapter.adapter.js";
 export * from "./GateReceiptAdapter.adapter.js";
 export * from "./GateReceiptReuseAdapter.adapter.js";
+export * from "./GateSequence.helper.js";
 export * from "./GateSlotBudget.helper.js";
 export * from "./gh-refusal.js";
 export * from "./gh-repository-ref.js";

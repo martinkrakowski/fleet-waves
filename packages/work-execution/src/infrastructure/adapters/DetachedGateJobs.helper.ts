@@ -57,6 +57,14 @@ import {
   startGateJobOverVerb,
   type GatePollVerbOutcome,
 } from './GateJobVerb.helper.js';
+import {
+  isValidSequenceStart,
+  parseSequenceStartLine,
+  sequenceStartArgs,
+  sequenceStartResult,
+  type SequenceStartRequest,
+  type SequenceStartResult,
+} from './GateSequence.helper.js';
 import { hostVerbsOf } from './HostVerbs.helper.js';
 import { noteShadowMismatch, noteVerbFallback } from './PassPhaseRecorder.adapter.js';
 import type {
@@ -877,6 +885,29 @@ export class DetachedGateJobs {
     } catch {
       return { ok: false };
     }
+  }
+
+  /**
+   * Starts one gate sequence: a host-side supervisor that runs the commands in order, each as its own job. The keys
+   * go on stdin only. A refusal word of the host is a typed refusal and nothing is started; a transport failure or
+   * an answer that cannot be read is `host-unreachable`, never a refusal, because the start may have happened
+   * (a repeated start with the same run id re-attaches). Never throws.
+   */
+  async startSequence(request: SequenceStartRequest): Promise<SequenceStartResult> {
+    if (!isValidSequenceStart(request)) {
+      return { ok: false, reason: 'sequence-invalid' };
+    }
+    const { argv, input } = sequenceStartArgs(request, this.options.root ?? '', this.options.ptraceScopeFile ?? DEFAULT_PTRACE_FILE);
+    let status: CommandRunResult;
+    try {
+      status = await this.executor.run(argv, { timeoutMs: 60_000, maxBufferBytes: 64 * 1024, input });
+    } catch {
+      return { ok: false, reason: 'host-unreachable' };
+    }
+    if (status === null || typeof status !== 'object' || status.exitCode !== 0 || status.error !== undefined) {
+      return { ok: false, reason: 'host-unreachable' };
+    }
+    return sequenceStartResult(parseSequenceStartLine(String(status.stdout)));
   }
 
   /** One idempotent step of a job: start it (mode `start`, absent directory only) or read its state. Never throws. */
