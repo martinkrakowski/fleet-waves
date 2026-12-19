@@ -18,10 +18,24 @@ export type DoctorAttentionResult =
   | { readonly outcome: 'raised' | 'refreshed' | 'reopened' }
   | { readonly outcome: 'refused'; readonly reasonCode: string };
 
+/** The one list of invariant numbers whose attention item may be cleared: type and runtime check derive from it. */
+export const DOCTOR_CLEARABLE_INVARIANT_NUMBERS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17] as const;
+
+export type DoctorClearAttentionKind = `invariant-doctor-inv${(typeof DOCTOR_CLEARABLE_INVARIANT_NUMBERS)[number]}`;
+
+const CLEARABLE_KINDS: ReadonlySet<string> = new Set(
+  DOCTOR_CLEARABLE_INVARIANT_NUMBERS.map((n) => `invariant-doctor-inv${n}`),
+);
+
+/** True only for `invariant-doctor-inv1` .. `invariant-doctor-inv17`. */
+export function isDoctorClearAttentionKind(value: unknown): value is DoctorClearAttentionKind {
+  return typeof value === 'string' && CLEARABLE_KINDS.has(value);
+}
+
 /** The closed body used to clear one invariant-doctor attention item. */
 export interface DoctorClearAttentionBody {
   readonly projectId: string;
-  readonly kind: DoctorAttentionBody['kind'];
+  readonly kind: DoctorClearAttentionKind;
   readonly subject: { readonly kind: 'project'; readonly ref: string };
 }
 

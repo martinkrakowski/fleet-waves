@@ -4,7 +4,13 @@
  * typed refusal that echoes nothing.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
+
+import {
+  DOCTOR_CLEARABLE_INVARIANT_NUMBERS,
+  isDoctorClearAttentionKind,
+  type DoctorClearAttentionBody,
+} from '../../../application/ports/out/AttentionRecordPort.out-port.js';
 
 import { DOCTOR_ATTENTION_ACTOR, DoctorAttentionAdapter } from '../DoctorAttentionAdapter.adapter.js';
 
@@ -166,7 +172,7 @@ describe('DoctorAttentionAdapter clearAttention', () => {
   }
 
   it('clearAttention delegates resolve with reason resolved via machine as invariant-doctor for INV1..INV17', async () => {
-    for (let number = 1; number <= 17; number += 1) {
+    for (const number of DOCTOR_CLEARABLE_INVARIANT_NUMBERS) {
       const kind = `invariant-doctor-inv${number}` as const;
       const { adapter, calls } = clearDelegate({ outcome: 'cleared', items: [] });
       expect(await adapter.clearAttention?.({ projectId: 'fleet-v2', kind, subject: { kind: 'project', ref: 'fleet-v2' } })).toEqual({ outcome: 'cleared' });
@@ -244,4 +250,36 @@ describe('DoctorAttentionAdapter clearAttention', () => {
     expect(refused).toEqual({ outcome: 'refused', reasonCode: 'conflict' });
     expect(JSON.stringify(refused)).not.toContain(FAKE_KEY);
   });
+
+describe('clearable kind source', () => {
+  it('the clear body kind is closed to inv1..inv17 in type and in the one runtime check', async () => {
+    expectTypeOf<DoctorClearAttentionBody['kind']>().toEqualTypeOf<
+      | 'invariant-doctor-inv1' | 'invariant-doctor-inv2' | 'invariant-doctor-inv3' | 'invariant-doctor-inv4'
+      | 'invariant-doctor-inv5' | 'invariant-doctor-inv6' | 'invariant-doctor-inv7' | 'invariant-doctor-inv8'
+      | 'invariant-doctor-inv9' | 'invariant-doctor-inv10' | 'invariant-doctor-inv11' | 'invariant-doctor-inv12'
+      | 'invariant-doctor-inv13' | 'invariant-doctor-inv14' | 'invariant-doctor-inv15' | 'invariant-doctor-inv16'
+      | 'invariant-doctor-inv17'
+    >();
+    expect(DOCTOR_CLEARABLE_INVARIANT_NUMBERS).toHaveLength(17);
+    const table: ReadonlyArray<readonly [unknown, boolean]> = [
+      ['invariant-doctor-inv0', false],
+      ['invariant-doctor-inv1', true],
+      ['invariant-doctor-inv17', true],
+      ['invariant-doctor-inv18', false],
+      ['invariant-doctor-inv01', false],
+      ['landing-review-stale-0123456789ab-12', false],
+      [undefined, false],
+      [17, false],
+    ];
+    for (const [kind, expected] of table) expect(isDoctorClearAttentionKind(kind)).toBe(expected);
+    const delegate = new DoctorAttentionAdapter({ clearAttentionItem: async () => ({ outcome: 'cleared' }) });
+    expect(
+      await delegate.clearAttention?.({
+        projectId: 'fleet-v2',
+        kind: 'landing-review-stale-0123456789ab-12',
+        subject: { kind: 'project', ref: 'fleet-v2' },
+      } as never),
+    ).toMatchObject({ outcome: 'refused' });
+  });
+});
 });

@@ -12,6 +12,7 @@ import { types } from 'node:util';
 
 import { containsSecretShape, snapshotPlainData, type IsProxy } from '@fleet/shared';
 
+import { isDoctorClearAttentionKind } from '../../application/ports/out/AttentionRecordPort.out-port.js';
 import type {
   AttentionRecordPort,
   DoctorAttentionBody,
@@ -189,7 +190,7 @@ export class DoctorAttentionAdapter implements AttentionRecordPort {
     if (typeof projectId !== 'string' || !PROJECT_ID_PATTERN.test(projectId) || containsSecretShape(projectId)) {
       return 'invalid-input';
     }
-    if (typeof kind !== 'string' || !/^invariant-doctor-inv(?:[1-9]|1[0-7])$/.test(kind)) {
+    if (!isDoctorClearAttentionKind(kind)) {
       return 'invalid-input';
     }
     if (typeof subject !== 'object' || subject === null || Array.isArray(subject)) {
