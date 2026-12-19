@@ -351,15 +351,24 @@ describe('RegisterWorkOrderUseCase open-PR overlap', () => {
     expect(await first.useCase.registerWorkOrder(request({ ownedPaths: tooManyPaths }))).toEqual({
       outcome: 'refused',
       reason: 'invalid-request',
+      field: 'ownedPaths',
     });
     expect(
       await first.useCase.registerWorkOrder(
         request({ prerequisiteWorkOrderIds: Array.from({ length: 129 }, (_, index) => `wo-${index}`) }),
       ),
-    ).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    ).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+      field: 'prerequisiteWorkOrderIds',
+    });
     expect(
       await first.useCase.registerWorkOrder(request({ ownedPaths: [`packages/${'a'.repeat(520)}`] })),
-    ).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    ).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+      field: 'ownedPaths',
+    });
 
     const crowded = fakeForge({
       list: { outcome: 'listed', pullRequests: [openPr(1), openPr(2), openPr(3)] },
@@ -675,38 +684,45 @@ describe('RegisterWorkOrderUseCase total input validation', () => {
         throw new Error('hostile getter');
       },
     });
-    const inputs: unknown[] = [
-      null,
-      undefined,
-      7,
-      'text',
-      [],
-      { ...request(), unknownKey: 1 },
-      { ...request(), taskId: 5 },
-      { ...request(), laneId: { nested: true } },
-      { ...request(), ownedPaths: 'packages/a' },
-      { ...request(), ownedPaths: [7] },
-      { ...request(), ownedPaths: sparse },
-      { ...request(), ownedPaths: ['../escape'] },
-      { ...request(), ownedPaths: ['/absolute'] },
-      { ...request(), ownedPaths: ['packages//a'] },
-      { ...request(), ownedPaths: [`packages/${secret}`] },
-      { ...request(), prerequisiteWorkOrderIds: sparse },
-      { ...request(), prerequisiteWorkOrderIds: ['a/b'] },
-      { ...request(), taskId: secret },
-      { ...request(), repository: ['https://x:', 'p'.repeat(8), '@example.com/a.git'].join('') },
-      { ...request(), projectId: 'p'.repeat(129) },
-      { ...request(), workOrderId: 'wo/with/slash' },
-      { ...request(), briefRequestRef: 'path/like' },
-      { ...request(), briefRequestRef: '..' },
-      { ...request(), briefRequestRef: secret },
-      { ...request(), intentId: 'bad intent' },
-      { ...request(), nowIso: 5 },
-      throwing,
-    ];
-    for (const input of inputs) {
-      const result = await useCase.registerWorkOrder(input as never);
-      expect(result).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    const inputs = [
+      { raw: null, field: 'request' },
+      { raw: undefined, field: 'request' },
+      { raw: 7, field: 'request' },
+      { raw: 'text', field: 'request' },
+      { raw: [], field: 'request' },
+      { raw: { ...request(), unknownKey: 1 }, field: 'request' },
+      { raw: { ...request(), taskId: 5 }, field: 'taskId' },
+      { raw: { ...request(), laneId: { nested: true } }, field: 'laneId' },
+      { raw: { ...request(), ownedPaths: 'packages/a' }, field: 'ownedPaths' },
+      { raw: { ...request(), ownedPaths: [7] }, field: 'ownedPaths' },
+      { raw: { ...request(), ownedPaths: sparse }, field: 'ownedPaths' },
+      { raw: { ...request(), ownedPaths: ['../escape'] }, field: 'ownedPaths' },
+      { raw: { ...request(), ownedPaths: ['/absolute'] }, field: 'ownedPaths' },
+      { raw: { ...request(), ownedPaths: ['packages//a'] }, field: 'ownedPaths' },
+      { raw: { ...request(), ownedPaths: [`packages/${secret}`] }, field: 'ownedPaths' },
+      { raw: { ...request(), prerequisiteWorkOrderIds: sparse }, field: 'prerequisiteWorkOrderIds' },
+      { raw: { ...request(), prerequisiteWorkOrderIds: ['a/b'] }, field: 'prerequisiteWorkOrderIds' },
+      { raw: { ...request(), taskId: secret }, field: 'taskId' },
+      {
+        raw: { ...request(), repository: ['https://x:', 'p'.repeat(8), '@example.com/a.git'].join('') },
+        field: 'repository',
+      },
+      { raw: { ...request(), projectId: 'p'.repeat(129) }, field: 'projectId' },
+      { raw: { ...request(), workOrderId: 'wo/with/slash' }, field: 'workOrderId' },
+      { raw: { ...request(), briefRequestRef: 'path/like' }, field: 'briefRequestRef' },
+      { raw: { ...request(), briefRequestRef: '..' }, field: 'briefRequestRef' },
+      { raw: { ...request(), briefRequestRef: secret }, field: 'briefRequestRef' },
+      { raw: { ...request(), intentId: 'bad intent' }, field: 'intentId' },
+      { raw: { ...request(), nowIso: 5 }, field: 'nowIso' },
+      { raw: throwing, field: 'request' },
+    ] as const;
+    for (const testCase of inputs) {
+      const result = await useCase.registerWorkOrder(testCase.raw as never);
+      expect(result).toEqual({
+        outcome: 'refused',
+        reason: 'invalid-request',
+        field: testCase.field,
+      });
       expect(JSON.stringify(result)).not.toContain(secret);
     }
     expect(saved).toEqual([]);
@@ -721,6 +737,7 @@ describe('RegisterWorkOrderUseCase total input validation', () => {
     expect(await useCase.registerWorkOrder(request({ risk: 'low' as never }))).toEqual({
       outcome: 'refused',
       reason: 'invalid-request',
+      field: 'risk',
     });
     expect(await useCase.registerWorkOrder(request({ baseBranch: 'release' }))).toEqual({
       outcome: 'rejected',
@@ -966,7 +983,11 @@ describe('RegisterWorkOrderUseCase pull request title', () => {
       },
     });
     const result = await useCase.registerWorkOrder(hostile as never);
-    expect(result).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+      field: 'request',
+    });
     expect(calls).toBe(0);
     expect(saved).toEqual([]);
   });
@@ -1853,7 +1874,11 @@ describe('RegisterWorkOrderUseCase held-request-mismatch suggestion', () => {
     const token = ['gh', 'p_', 'x'.repeat(36)].join('');
     const state = setup();
     const result = await mismatch(state, token);
-    expect(result).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+      field: 'workOrderId',
+    });
     expect(JSON.stringify(result)).not.toContain(token);
   });
 

@@ -67,6 +67,7 @@ import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/pla
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
 import type {
   HeldWorkOrderIdSuggestion,
+  RegisterWorkOrderInvalidField,
   RegisterWorkOrderPort,
   RegisterWorkOrderRequest,
   RegisterWorkOrderResult,
@@ -235,6 +236,11 @@ const REQUIRED_STRING_FIELDS = [
 const INVALID_REQUEST: RegisterWorkOrderResult = { outcome: 'refused', reason: 'invalid-request' };
 const OVERLAP_UNKNOWN: RegisterWorkOrderResult = { outcome: 'refused', reason: 'overlap-unknown' };
 const STORE_UNAVAILABLE: RegisterWorkOrderResult = { outcome: 'refused', reason: 'store-unavailable' };
+
+/** An invalid request refusal names its first failing field, never the value or its cause. */
+function invalidRequest(field: RegisterWorkOrderInvalidField): RegisterWorkOrderResult {
+  return { outcome: 'refused', reason: 'invalid-request', field };
+}
 
 function isNonEmpty(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
@@ -405,45 +411,58 @@ function isCleanIdToken(value: unknown): boolean {
   return trimmed === '' || (trimmed.length <= MAX_ID_LENGTH && ID_TOKEN_PATTERN.test(trimmed) && !containsAnySecretPattern(trimmed));
 }
 
+type RegisterRequestRead =
+  | { readonly ok: true; readonly request: RegisterWorkOrderRequest }
+  | { readonly ok: false; readonly field: RegisterWorkOrderInvalidField };
+
 /**
- * The request as a plain copy, or `null` when it cannot be trusted: not a
- * plain object, an unknown key, a getter, a wrong-typed, over-long or
+ * The request as a plain copy, or the first field that made it untrustworthy:
+ * not a plain object, an unknown key, a getter, a wrong-typed, over-long or
  * secret-shaped field, a sparse or over-long array, or an unscreened brief
  * reference or intent id. Empty strings and absent fields pass through: the
  * required-field rejections below keep deciding those. Never throws.
  */
-function readRegisterRequest(request: unknown): RegisterWorkOrderRequest | null {
-  const snapshot = snapshotPlainDataRecord(request);
+function readRegisterRequest(request: unknown): RegisterRequestRead {
+  const snapshot = safeSnapshotPlainDataRecord(request);
   if (snapshot === null || Object.keys(snapshot).some((key) => !REQUEST_KEYS.includes(key))) {
-    return null;
+    return { ok: false, field: 'request' };
   }
   for (const field of REQUIRED_STRING_FIELDS) {
     const maxLength = field === 'repository' ? MAX_REPOSITORY_LENGTH : MAX_ID_LENGTH;
     if (!isCleanOptionalString(snapshot[field], maxLength)) {
-      return null;
+      return { ok: false, field };
     }
   }
-  if (!isCleanIdToken(snapshot.workOrderId) || !isCleanIdToken(snapshot.projectId)) {
-    return null;
+  if (!isCleanIdToken(snapshot.workOrderId)) {
+    return { ok: false, field: 'workOrderId' };
   }
-  if (!isCleanIdToken(snapshot.supersedesWorkOrderId) && typeof snapshot.supersedesWorkOrderId === 'string') {
-    return null;
+  if (!isCleanIdToken(snapshot.projectId)) {
+    return { ok: false, field: 'projectId' };
+  }
+  if (
+    !isCleanIdToken(snapshot.supersedesWorkOrderId) &&
+    typeof snapshot.supersedesWorkOrderId === 'string'
+  ) {
+    return { ok: false, field: 'supersedesWorkOrderId' };
   }
   if (!isCleanOptionalString(snapshot.nowIso, MAX_TIMESTAMP_LENGTH)) {
-    return null;
+    return { ok: false, field: 'nowIso' };
   }
   // The plan link is decided by `resolvePlanLink`, which is total over any value; only a string is screened here.
   for (const field of ['planId', 'planLaneId', 'planProjectId'] as const) {
     const value = snapshot[field];
     if (typeof value === 'string' && (value.length > MAX_ID_LENGTH || containsAnySecretPattern(value))) {
-      return null;
+      return { ok: false, field };
     }
   }
-  if (typeof snapshot.supersedesWorkOrderId === 'string' && snapshot.supersedesWorkOrderId.length > MAX_ID_LENGTH) {
-    return null;
+  if (
+    typeof snapshot.supersedesWorkOrderId === 'string' &&
+    snapshot.supersedesWorkOrderId.length > MAX_ID_LENGTH
+  ) {
+    return { ok: false, field: 'supersedesWorkOrderId' };
   }
   if (snapshot.briefRequestRef !== undefined && screenBriefRequestRef(snapshot.briefRequestRef) === null) {
-    return null;
+    return { ok: false, field: 'briefRequestRef' };
   }
   if (
     snapshot.intentId !== undefined &&
@@ -451,13 +470,13 @@ function readRegisterRequest(request: unknown): RegisterWorkOrderRequest | null 
       !HOLD_INTENT_ID_PATTERN.test(snapshot.intentId) ||
       containsAnySecretPattern(snapshot.intentId))
   ) {
-    return null;
+    return { ok: false, field: 'intentId' };
   }
   let ownedPaths: readonly unknown[] | undefined;
   if (snapshot.ownedPaths !== undefined) {
     const read = readDenseUnknownArray(snapshot.ownedPaths, MAX_OWNED_PATHS);
     if (read === null || read.some((entry) => typeof entry !== 'string')) {
-      return null;
+      return { ok: false, field: 'ownedPaths' };
     }
     ownedPaths = read;
   }
@@ -465,18 +484,21 @@ function readRegisterRequest(request: unknown): RegisterWorkOrderRequest | null 
   if (snapshot.prerequisiteWorkOrderIds !== undefined) {
     const read = readDenseUnknownArray(snapshot.prerequisiteWorkOrderIds, MAX_PREREQUISITE_WORK_ORDER_IDS);
     if (read === null || !read.every((entry) => isCleanIdToken(entry) && typeof entry === 'string')) {
-      return null;
+      return { ok: false, field: 'prerequisiteWorkOrderIds' };
     }
     prerequisites = read;
   }
   if (snapshot.depends !== undefined && typeof snapshot.depends !== 'string') {
-    return null;
+    return { ok: false, field: 'depends' };
   }
   return {
-    ...snapshot,
-    ...(ownedPaths !== undefined ? { ownedPaths } : {}),
-    ...(prerequisites !== undefined ? { prerequisiteWorkOrderIds: prerequisites } : {}),
-  } as unknown as RegisterWorkOrderRequest;
+    ok: true,
+    request: {
+      ...snapshot,
+      ...(ownedPaths !== undefined ? { ownedPaths } : {}),
+      ...(prerequisites !== undefined ? { prerequisiteWorkOrderIds: prerequisites } : {}),
+    } as unknown as RegisterWorkOrderRequest,
+  };
 }
 
 type BlockerRef =
@@ -585,10 +607,11 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     }
     const deps = this.deps;
 
-    const request = readRegisterRequest(rawRequest);
-    if (request === null) {
-      return INVALID_REQUEST;
+    const read = readRegisterRequest(rawRequest);
+    if (!read.ok) {
+      return invalidRequest(read.field);
     }
+    const request = read.request;
 
     // An optional pull-request title is decided before the missing-field check
     // and before any repository, profile, forge or held-store call: a present
@@ -634,7 +657,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     for (const path of request.ownedPaths) {
       const screened = screenRepoRelativePath(path);
       if (screened === null) {
-        return INVALID_REQUEST;
+        return invalidRequest('ownedPaths');
       }
       normalizedOwnedPaths.push(screened);
     }
@@ -643,7 +666,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     const risk =
       request.risk === undefined ? DEFAULT_WORK_ORDER_RISK : parseWorkOrderRisk(request.risk);
     if (risk === undefined) {
-      return INVALID_REQUEST;
+      return invalidRequest('risk');
     }
 
     // CB1: the base branch is decided before any store access; an unparsable
@@ -786,7 +809,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       ...new Set([...(request.prerequisiteWorkOrderIds ?? []), ...dependsResolution.prerequisiteWorkOrderIds]),
     ];
     if (prerequisites.length > MAX_PREREQUISITE_WORK_ORDER_IDS) {
-      return { outcome: 'refused', reason: 'invalid-request' };
+      return invalidRequest('prerequisiteWorkOrderIds');
     }
     const digestFn = deps.computeDigest ?? pureSha256Hex;
     const briefRequestRef = request.briefRequestRef ?? null;
