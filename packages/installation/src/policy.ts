@@ -1201,12 +1201,23 @@ export const DEFAULT_CONDUCTOR_ORCHESTRATOR_TICK_CAPS: ResolvedConductorOrchestr
 /** The largest configured orchestrator-tick chain. */
 export const CONDUCTOR_ORCHESTRATOR_TICK_CHAIN_MAX = 4;
 
+/** Whether the text holds a control character (NUL to US, or DEL): none belongs in a clone path. */
+function hasControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** The largest configured orchestrator-tick scratch clone path. */
 export const CONDUCTOR_ORCHESTRATOR_TICK_CLONE_DIR_MAX_LENGTH = 512;
 
 /**
  * Whether a tick scratch clone path is an absolute, already-normalised path:
- * it is not `/`, has no empty, `.` or `..` segment, and is at most 512 characters.
+ * it is not `/`, has no empty, `.` or `..` segment, no control character, and is at most 512 characters.
  */
 export function isConductorOrchestratorTickCloneDir(value: unknown): value is string {
   return (
@@ -1214,7 +1225,7 @@ export function isConductorOrchestratorTickCloneDir(value: unknown): value is st
     value.length <= CONDUCTOR_ORCHESTRATOR_TICK_CLONE_DIR_MAX_LENGTH &&
     value.startsWith('/') &&
     value !== '/' &&
-    !value.includes('\0') &&
+    !hasControlCharacter(value) &&
     value
       .slice(1)
       .split('/')
@@ -1248,7 +1259,7 @@ export function isArchiveDestination(value: unknown): value is string {
     typeof value === 'string' &&
     value.startsWith('/') &&
     value.length <= 4096 &&
-    !value.includes('\0') &&
+    !hasControlCharacter(value) &&
     !value.split('/').includes('..')
   );
 }
@@ -1262,7 +1273,7 @@ function isCleanAbsolutePath(value: unknown): value is string {
     typeof value === 'string' &&
     value.length <= 4096 &&
     value.startsWith('/') &&
-    !value.includes('\0') &&
+    !hasControlCharacter(value) &&
     value.slice(1).split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..')
   );
 }

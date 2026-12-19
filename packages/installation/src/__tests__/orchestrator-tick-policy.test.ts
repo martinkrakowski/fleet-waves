@@ -235,6 +235,16 @@ describe('policy.conductor.orchestratorTick', () => {
     ).toEqual([cloneError]);
   });
 
+  it('refuses a clone path that holds a control character', () => {
+    const cloneError = `${TICK_PATH}.scratch.opencode.cloneDir: must be an absolute normalised path (not /) with no empty, "." or ".." segment and at most 512 characters`;
+    for (const cloneDir of ['/srv/clone\nextra', '/srv/clone\r', '/srv/\tclone', '/srv/clone\u007f', '/srv/clone\u0000']) {
+      expect(parseErrors({ scratch: { opencode: { host: 'lane-host', cloneDir } } })).toEqual([cloneError]);
+    }
+    expect(resolveTick({ scratch: { opencode: { host: 'lane-host', cloneDir: '/srv/clone dir' } } }).scratch).toEqual({
+      opencode: { host: 'lane-host', cloneDir: '/srv/clone dir' },
+    });
+  });
+
   it('leaves the conductor revision unchanged when the block is absent', () => {
     const base = resolveConductorPolicy({ conductor: { enabled: true } });
     const absent = resolveConductorPolicy(undefined);
