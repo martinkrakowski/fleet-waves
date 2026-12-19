@@ -1,16 +1,14 @@
 /**
- * `fleet-v2 conductor review-job run --job <dir> --request-id <id> --attempt <id> --head <sha> --kind <kind>`:
- * the body of one detached review job. The already-redacted review request arrives on standard input; the
- * verb refuses unless the request's id, attempt, head and kind equal its argv and the job directory's own
- * record, then makes the SAME composed `reviewRequest.requestReview` call the pass would make and records
- * the outcome KIND with fixed codes in the job's `exit` file (written by rename). It never records reply
- * text or findings, takes no lock beyond what `requestReview` takes, and never edits the lane-run record or
- * the run journal. The job's exit is not a review result: only the receipt recorded for the request id
- * decides. Exit codes: 0 an exit was recorded for the outcome, 1 refused or the exit could not be recorded,
- * 2 usage error.
+ * `fleet-v2 conductor review-job run --job <dir> --request-id <id> --attempt <id> --head <sha> --kind <kind> --digest <sha256>`:
+ * the body of one detached review job. The redacted request arrives on stdin; the verb refuses unless its
+ * SHA-256 equals the digest and its id, attempt, head and kind equal the argv and the job's meta, makes the
+ * same composed `requestReview` call, and writes `exit` by rename with the outcome kind and fixed codes only
+ * (never reply text). It takes no lock beyond `requestReview`'s and never edits the run record or journal.
+ * Exit codes: 0 an exit was recorded, 1 refused or not recorded, 2 usage error.
  */
 
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
 import {
@@ -32,15 +30,13 @@ import { CONDUCTOR_HELP, type ConductorCliOptions } from './conductor.js';
 import type { CliIo } from './index.js';
 
 const USAGE =
-  'conductor review-job run takes --job <abs dir> --request-id <review-ULID> --attempt <id> --head <40 hex> --kind <kind> and the request on stdin';
-const FLAGS = ['--job', '--request-id', '--attempt', '--head', '--kind'] as const;
+  'conductor review-job run takes --job --request-id --attempt --head --kind --digest and the request on stdin';
+const FLAGS = ['--job', '--request-id', '--attempt', '--head', '--kind', '--digest'] as const;
 const ATTEMPT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const HEAD_PATTERN = /^[0-9a-f]{40}$/;
 const KINDS: readonly string[] = ['brief-check', 'brief-verify', 'code-review', 'pre-merge'];
 
-/** Test seams; production reads the process's standard input. */
 export interface ReviewJobRunSeams {
-  /** The whole standard input, at most `maxBytes`; null when it is longer or unreadable. */
   readonly readStdin?: (maxBytes: number) => Promise<string | null>;
 }
 
@@ -50,6 +46,7 @@ interface JobArgs {
   readonly attemptId: string;
   readonly head: string;
   readonly kind: string;
+  readonly digest: string;
 }
 
 function parseArgs(argv: readonly string[]): JobArgs | null {
@@ -68,10 +65,11 @@ function parseArgs(argv: readonly string[]): JobArgs | null {
   const attemptId = values.get('--attempt') ?? '';
   const head = values.get('--head') ?? '';
   const kind = values.get('--kind') ?? '';
+  const digest = values.get('--digest') ?? '';
   const valid =
     job.startsWith('/') && !job.endsWith('/') && basename(job) === requestId && REVIEW_JOB_REQUEST_ID_PATTERN.test(requestId) &&
-    ATTEMPT_ID_PATTERN.test(attemptId) && HEAD_PATTERN.test(head) && KINDS.includes(kind);
-  return valid ? { job, requestId, attemptId, head, kind } : null;
+    ATTEMPT_ID_PATTERN.test(attemptId) && HEAD_PATTERN.test(head) && KINDS.includes(kind) && /^[0-9a-f]{64}$/.test(digest);
+  return valid ? { job, requestId, attemptId, head, kind, digest } : null;
 }
 
 async function readProcessStdin(maxBytes: number): Promise<string | null> {
@@ -90,19 +88,11 @@ async function readProcessStdin(maxBytes: number): Promise<string | null> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-/** True when the directory is a real directory of this user, closed to group and other, whose `meta` names the argv. */
 function jobDirectoryMatches(args: JobArgs): boolean {
   try {
     const stat = lstatSync(args.job);
     if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()) return false;
-    const exitStat = (() => {
-      try {
-        return lstatSync(join(args.job, 'exit'));
-      } catch {
-        return null;
-      }
-    })();
-    if (exitStat !== null) return false;
+    if (existsSync(join(args.job, 'exit'))) return false;
     const meta = readFileSync(join(args.job, 'meta'), 'utf8').split('\n');
     const fields = (meta[0] ?? '').split(' ');
     return meta.length === 2 && meta[1] === '' && fields.length === 6 && fields[2] === args.requestId && fields[3] === args.attemptId && fields[4] === args.head && fields[5] === args.kind;
@@ -111,9 +101,8 @@ function jobDirectoryMatches(args: JobArgs): boolean {
   }
 }
 
-/** The request when it is plain data naming exactly the argv's request id, attempt, head and kind. */
 function requestOf(raw: string | null, args: JobArgs): ReviewRequest | null {
-  if (raw === null) return null;
+  if (raw === null || createHash('sha256').update(raw).digest('hex') !== args.digest) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -136,7 +125,6 @@ function detailOrNull(value: unknown): string | null {
   return typeof value === 'string' && REVIEW_JOB_EXIT_DETAIL_PATTERN.test(value) ? value : null;
 }
 
-/** The outcome kind and fixed codes of a result; never reply text, findings or a receipt id. */
 export function exitOfResult(result: ReviewRequestResult): ReviewJobExit {
   switch (result.outcome) {
     case 'receipt':
@@ -160,7 +148,6 @@ export function exitOfResult(result: ReviewRequestResult): ReviewJobExit {
   }
 }
 
-/** Writes `exit` by rename: a new 0600 file, never over an existing one. False when it could not be recorded. */
 function writeExit(job: string, exit: ReviewJobExit): boolean {
   const tmp = join(job, 'exit.tmp');
   try {
@@ -200,7 +187,7 @@ export async function reviewJobRunCommand(
     return 2;
   }
   if (!jobDirectoryMatches(args)) {
-    io.stderr('conductor review-job run: the job directory is not this job\'s, or it already ended\n');
+    io.stderr('conductor review-job run: job directory refused\n');
     return 1;
   }
   const raw = await (seams.readStdin ?? readProcessStdin)(REVIEW_JOB_MAX_REQUEST_BYTES);

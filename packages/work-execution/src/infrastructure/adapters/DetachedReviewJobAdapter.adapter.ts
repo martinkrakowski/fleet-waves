@@ -1,19 +1,17 @@
 // Adapter scaffold — implemented for PASSTIME-A.
 /**
- * DetachedReviewJobAdapter implements ReviewJobPort over an injected CommandExecutorPort: it runs ONE
- * review as a detached job on the conductor host and reads the job's state. It follows the detached gate
- * job's pattern (atomic `mkdir`, `setsid sh -c ... &`, pid plus `/proc/<pid>/cmdline` liveness,
- * `timeout -s KILL`) but a job's state is NEVER a review result: only the evidence receipt for the same
- * request id, attempt id and head decides, so a dead, lost, overdue or unreadable job leaves the intent
- * pending and nothing here reads or returns a verdict.
+ * DetachedReviewJobAdapter implements ReviewJobPort over an injected CommandExecutorPort, in the pattern of
+ * the detached gate job (atomic `mkdir`, `setsid sh -c ... &`, pid plus `/proc/<pid>/cmdline` liveness,
+ * `timeout -s KILL` from `/usr/bin` or `/bin`). A job's state is NEVER a review result: only the receipt for
+ * the same request id, attempt id and head decides.
  *
- * Job directories live under the injected absolute `root` (mode 0700, outside every worktree), one per
- * request id. `meta` (one line: start, deadline, request id, attempt id, head, kind; written by rename)
- * and `pid` are written by the start script; `exit` (one line: kind, reason, detail; written by rename)
- * is written only by the job's own process, from the outcome KIND and fixed codes, never reply text.
- * The already-redacted request reaches the job on standard input only, never argv, environment or a file.
- * `timeout` is taken only from `/usr/bin` or `/bin`, never through `PATH`.
+ * Job directories live under the injected absolute `root` (0700). `meta` and `pid` are written by the start
+ * script; `exit` (kind, reason, detail) only by the job's own process, never with reply text. The request
+ * reaches the job on stdin, staged in a 0600 file that is unlinked when the job opens it; argv carries its
+ * SHA-256 so the job detects tampering.
  */
+
+import { createHash } from 'node:crypto';
 
 import { REVIEW_KINDS } from '@fleet/evidence-and-acceptance';
 
@@ -40,54 +38,59 @@ import { REVIEW_NO_RECEIPT_REASONS, REVIEW_REQUEST_REFUSALS } from '../../applic
 
 const ATTEMPT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const HEAD_PATTERN = /^[0-9a-f]{40}$/;
+const START_GRACE_SECONDS = 30;
 const SECONDS_PATTERN = /^\d{1,12}$/;
-/** The largest request a job takes on standard input (the brief text alone is capped at 64 KiB). */
 export const REVIEW_JOB_MAX_REQUEST_BYTES = 512 * 1024;
 const KINDS: readonly string[] = REVIEW_KINDS;
 const EXIT_KINDS: readonly string[] = REVIEW_JOB_EXIT_KINDS;
 
 /**
- * Start script. Arguments: state root, request id, deadline seconds, attempt id, head, kind, then the job's
- * argv. The request arrives on stdin and is handed to the job on descriptor 0. Prints one line:
- * `RUNNING|EXISTS <startSec> <deadlineSec>`, `OTHER`, `NOTOOLS` or `ERROR`.
- * The text is a template literal: it must never contain a dollar-brace sequence.
+ * Start script. Arguments: root, request id, deadline seconds, attempt, head, kind, then the job's argv. The
+ * request on stdin is read to its end BEFORE the job is backgrounded (this shell exits once it has answered
+ * and an unread request would be cut). Prints `RUNNING|EXISTS <start> <deadline>`, `OTHER`, `NOTOOLS` or
+ * `ERROR`. No dollar-brace sequence: it is a template literal.
  */
-const START_SCRIPT = String.raw`root=$1; id=$2; secs=$3; attempt=$4; head=$5; kind=$6; shift 6
+const START_SCRIPT = String.raw`umask 077
+root=$1; id=$2; secs=$3; attempt=$4; head=$5; kind=$6; shift 6
 dir=$root/$id
 now=$(date +%s)
+fail() { cat >/dev/null 2>&1; echo "$1"; exit 0; }
 wrapper='d=$1; secs=$2; tmo=$3; shift 3
 { echo $$ >"$d/pid.tmp" && mv "$d/pid.tmp" "$d/pid"; } || exit 1
+exec <"$d/request" || exit 1
+rm -f -- "$d/request"
 exec "$tmo" -s KILL "$secs" "$@"'
 tmo=
 for t in /usr/bin/timeout /bin/timeout; do [ -x "$t" ] && { tmo=$t; break; }; done
-[ -n "$tmo" ] || { echo NOTOOLS; exit 0; }
-exec 3<&0
-(umask 077; mkdir -p -- "$root") 2>/dev/null || { echo ERROR; exit 0; }
-if [ -L "$root" ] || [ ! -d "$root" ] || [ ! -O "$root" ] || [ ! -w "$root" ]; then echo ERROR; exit 0; fi
+[ -n "$tmo" ] || fail NOTOOLS
+mkdir -p -- "$root" 2>/dev/null || fail ERROR
+if [ -L "$root" ] || [ ! -d "$root" ] || [ ! -O "$root" ] || [ ! -w "$root" ]; then fail ERROR; fi
 m=$(stat -c %a -- "$root" 2>/dev/null)
-case $m in ''|*[!0-7]*) echo ERROR; exit 0;; *00) ;; *) echo ERROR; exit 0;; esac
+case $m in ''|*[!0-7]*) fail ERROR;; *00) ;; *) fail ERROR;; esac
 if mkdir -m 700 -- "$dir" 2>/dev/null; then
   deadline=$((now + secs))
   if ! { printf "%s %s %s %s %s %s\n" "$now" "$deadline" "$id" "$attempt" "$head" "$kind" > "$dir/meta.tmp" && mv "$dir/meta.tmp" "$dir/meta"; }; then
+    rm -rf -- "$dir"; fail ERROR
+  fi
+  if ! { cat > "$dir/request.tmp" && mv "$dir/request.tmp" "$dir/request"; }; then
     rm -rf -- "$dir"; echo ERROR; exit 0
   fi
-  setsid sh -c "$wrapper" fleet-review-job "$dir" "$secs" "$tmo" "$@" <&3 3<&- >/dev/null 2>&1 &
+  setsid sh -c "$wrapper" fleet-review-job "$dir" "$secs" "$tmo" "$@" >/dev/null 2>&1 </dev/null &
   echo "RUNNING $now $deadline"
   exit 0
 fi
 n=0; while [ ! -f "$dir/meta" ] && [ "$n" -lt 10 ]; do sleep 0.2; n=$((n + 1)); done
-[ -d "$dir" ] && [ ! -L "$dir" ] && [ -f "$dir/meta" ] && [ ! -L "$dir/meta" ] || { echo OTHER; exit 0; }
-{ read mstart mdead mid matt mhead mkind mextra < "$dir/meta"; } 2>/dev/null || { echo OTHER; exit 0; }
+[ -d "$dir" ] && [ ! -L "$dir" ] && [ -f "$dir/meta" ] && [ ! -L "$dir/meta" ] || fail OTHER
+{ read mstart mdead mid matt mhead mkind mextra < "$dir/meta"; } 2>/dev/null || fail OTHER
 if [ -z "$mextra" ] && [ "$mid" = "$id" ] && [ "$matt" = "$attempt" ] && [ "$mhead" = "$head" ] && [ "$mkind" = "$kind" ]; then
-  echo "EXISTS $mstart $mdead"; exit 0
+  fail "EXISTS $mstart $mdead"
 fi
-echo OTHER`;
+fail OTHER`;
 
 /**
- * Status script (read-only, one snapshot). Arguments: state root, request id. Prints `NOW <sec>`, then one of
- * `LOST`, `UNKNOWN`, or `META <meta fields>` followed by `EXIT <exit fields>` or `PID alive|dead|none`.
- * A pid counts as alive only when `/proc/<pid>/cmdline` is readable and holds the job directory as an
- * argument, so a dead or reused pid is never alive. It writes and signals nothing.
+ * Status script (read-only, one snapshot). Arguments: root, request id. Prints `NOW <sec>`, then `LOST`,
+ * `UNKNOWN`, or `META ...` followed by `EXIT ...` or `PID alive|dead|none`. A pid is alive only when its
+ * `/proc/<pid>/cmdline` holds the job directory as an argument, so a dead or reused pid never is.
  */
 const STATUS_SCRIPT = String.raw`root=$1; id=$2
 dir=$root/$id
@@ -118,7 +121,6 @@ if [ -f "$dir/pid" ] && [ ! -L "$dir/pid" ]; then
 fi
 echo "PID $state"`;
 
-/** One `exit` line, as the job's process writes it: `<kind> <reason|-> <detail|->`. */
 export function formatReviewJobExit(exit: ReviewJobExit): string {
   return `${exit.kind} ${exit.reason ?? '-'} ${exit.detail ?? '-'}\n`;
 }
@@ -130,7 +132,6 @@ const REASONS_OF_KIND: Readonly<Record<ReviewJobExitKind, readonly string[]>> = 
   error: REVIEW_JOB_EXIT_ERROR_REASONS,
 };
 
-/** The exit an `exit` line names; null for anything but a well-formed, kind-consistent line. */
 export function parseReviewJobExitFields(kind: string, reason: string, detail: string): ReviewJobExit | null {
   if (!EXIT_KINDS.includes(kind)) {
     return null;
@@ -151,14 +152,8 @@ export function parseReviewJobExitFields(kind: string, reason: string, detail: s
 }
 
 export interface DetachedReviewJobAdapterOptions {
-  /** Absolute state root of the job directories (no trailing slash, no `..`, no control characters). */
   readonly root: string;
-  /**
-   * The CLI argv up to and excluding the subcommand, for example the node binary, the CLI entry and the
-   * global `--state-dir` option. The first element is an absolute path. Injected, never derived here.
-   */
   readonly cliArgv: readonly string[];
-  /** The complete environment of the job, when it is not the executor's default. */
   readonly env?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
 }
@@ -252,12 +247,14 @@ function parseMeta(line: string | undefined, requestId: string): ParsedMeta | nu
   }
   const startedAtSec = Number(start);
   const deadlineSec = Number(deadline);
-  return deadlineSec > startedAtSec ? { startedAtSec, deadlineSec } : null;
+  const span = deadlineSec - startedAtSec;
+  return span > 0 && span <= REVIEW_JOB_DEADLINE_MAX_SECONDS ? { startedAtSec, deadlineSec } : null;
 }
 
 function stateWithoutExit(meta: ParsedMeta, pid: string, now: number): ReviewJobStatusResult {
   const base = { startedAtSec: meta.startedAtSec, deadlineSec: meta.deadlineSec };
-  if (now < meta.deadlineSec && (pid === 'alive' || pid === 'none')) {
+  const starting = pid === 'none' && now < meta.startedAtSec + START_GRACE_SECONDS;
+  if (now < meta.deadlineSec && (pid === 'alive' || starting)) {
     return { state: 'running', ...base };
   }
   return { state: now >= meta.deadlineSec ? 'timeout' : 'died', ...base };
@@ -290,7 +287,6 @@ export class DetachedReviewJobAdapter implements ReviewJobPort {
     private readonly options: DetachedReviewJobAdapterOptions,
   ) {}
 
-  /** The job directory of one request id; `null` when the id or the root is not usable. */
   private dirOf(requestId: unknown): string | null {
     if (typeof requestId !== 'string' || !REVIEW_JOB_REQUEST_ID_PATTERN.test(requestId)) return null;
     return safeAbsolutePath(this.options.root) ? `${this.options.root}/${requestId}` : null;
@@ -309,6 +305,7 @@ export class DetachedReviewJobAdapter implements ReviewJobPort {
           attemptId, candidateHeadSha, kind, ...this.options.cliArgv,
           'conductor', 'review-job', 'run', '--job', dir, '--request-id', requestId, '--attempt', attemptId,
           '--head', candidateHeadSha, '--kind', kind,
+          '--digest', createHash('sha256').update(checked.input).digest('hex'),
         ],
         {
           input: checked.input,

@@ -1,7 +1,6 @@
-// `conductor review-job run` (PASSTIME-A): the verb body of one detached review job, over a real temporary job
-// directory and a stubbed review request. It records the outcome KIND and fixed codes only; the exit is never a
-// review result.
+// `conductor review-job run` (PASSTIME-A) over a real temporary job directory and a stubbed review request.
 
+import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -25,6 +24,8 @@ function requestOf(over: Partial<ReviewRequest> = {}): ReviewRequest {
   };
 }
 
+const sha = (text: string): string => createHash('sha256').update(text).digest('hex');
+
 describe('conductor review-job run', () => {
   let base: string;
   let job: string;
@@ -46,7 +47,7 @@ describe('conductor review-job run', () => {
   }
 
   const argvOf = (over: Partial<Record<string, string>> = {}): string[] => {
-    const values = { '--job': job, '--request-id': ID, '--attempt': 'attempt-1', '--head': HEAD, '--kind': 'code-review', ...over };
+    const values = { '--job': job, '--request-id': ID, '--attempt': 'attempt-1', '--head': HEAD, '--kind': 'code-review', '--digest': sha(JSON.stringify(requestOf())), ...over };
     return ['run', ...Object.entries(values).flatMap(([flag, value]) => [flag, value as string])];
   };
 
@@ -63,7 +64,8 @@ describe('conductor review-job run', () => {
     const err: string[] = [];
     const io: CliIo = { stdout: (t) => void out.push(t), stderr: (t) => void err.push(t) };
     const stdin = options.stdin === undefined ? JSON.stringify(requestOf()) : options.stdin;
-    const code = await reviewJobRunCommand(options.argv ?? argvOf(), io, runtime, {}, { readStdin: async () => stdin });
+    const argv = options.argv ?? argvOf({ '--digest': sha(stdin ?? '') });
+    const code = await reviewJobRunCommand(argv, io, runtime, {}, { readStdin: async () => stdin });
     return { code, out: out.join(''), err: err.join(''), requestReview };
   }
 
@@ -132,6 +134,14 @@ describe('conductor review-job run', () => {
     expect(exitText()).toBe('error invalid-job -\n');
   });
 
+  it('refuses a request whose digest differs from the argv digest and never reviews', async () => {
+    const tampered = JSON.stringify(requestOf({ briefText: 'changed' }));
+    const { code, requestReview } = await run({ outcome: 'receipt' } as never, { stdin: tampered, argv: argvOf() });
+    expect(code).toBe(1);
+    expect(requestReview).not.toHaveBeenCalled();
+    expect(exitText()).toBe('error invalid-job -\n');
+  });
+
   it.each([['not JSON', 'not json'], ['an array', '[]'], ['no input', null], ['a string', '"x"']])(
     'refuses a request that is %s and never reviews',
     async (_name, stdin) => {
@@ -177,6 +187,7 @@ describe('conductor review-job run', () => {
     ['a bad request id', () => argvOf({ '--request-id': 'review-1' })],
     ['a bad head', () => argvOf({ '--head': 'abc' })],
     ['a bad kind', () => argvOf({ '--kind': 'nope' })],
+    ['a bad digest', () => argvOf({ '--digest': 'abc' })],
     ['a flag as a value', () => argvOf({ '--attempt': '--head' })],
     ['an extra argument', () => [...argvOf(), 'x']],
     ['a repeated flag', () => ['run', '--job', job, '--job', job, '--request-id', ID, '--attempt', 'a', '--head', HEAD, '--kind', 'code-review', '--kind', 'code-review']],

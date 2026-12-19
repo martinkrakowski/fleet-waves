@@ -1,8 +1,7 @@
-// PASSTIME-A: the detached review job adapter against a real local shell. A job starts once, its state is read
-// from its own record only (exit, then a live process before the deadline, then the deadline, then died), and a
-// job's state is never a review result.
+// PASSTIME-A: the detached review job adapter against a real local shell.
 
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -34,7 +33,7 @@ function requestOf(over: Partial<ReviewRequest> = {}): ReviewRequest {
 function jobOf(over: Partial<ReviewJob> = {}, request: ReviewRequest = requestOf()): ReviewJob {
   return {
     requestId: request.requestId, attemptId: request.attemptId, candidateHeadSha: request.candidateHeadSha,
-    kind: request.kind, deadlineSeconds: 60, request, ...over,
+    kind: request.kind, deadlineSeconds: 1860, request, ...over,
   };
 }
 
@@ -82,7 +81,7 @@ describe('DetachedReviewJobAdapter', () => {
       try {
         process.kill(-pid, 'SIGKILL');
       } catch {
-        // already gone
+        continue;
       }
     }
     rmSync(base, { recursive: true, force: true });
@@ -95,29 +94,54 @@ describe('DetachedReviewJobAdapter', () => {
     expect((await adapter.status({ requestId: ID })).state).toBe('running');
     expect(statSync(dirOf()).mode & 0o777).toBe(0o700);
     expect(statSync(root).mode & 0o077).toBe(0);
-    // The request reached the job on standard input, whole.
     const copy = join(dirOf(), 'stdin.copy');
     await until(() => (existsSync(copy) ? readFileSync(copy, 'utf8') : ''), (text) => text.length > 0);
     expect(JSON.parse(readFileSync(copy, 'utf8'))).toEqual(requestOf());
   });
 
-  it('keeps the request body out of argv, the meta record and the environment of the start', async () => {
+  it('keeps the request body out of argv, the meta record and the environment of the job', async () => {
+    const dumper = adapterWith(
+      fakeCli('dumper.sh', 'cat > "$7/stdin.copy"; env > "$7/env.dump"; printf "%s\\n" "$@" > "$7/argv.dump"; exec sleep 30'),
+    );
+    expect((await dumper.start(jobOf())).outcome).toBe('started');
+    await started();
+    const argvDump = join(dirOf(), 'argv.dump');
+    await until(() => (existsSync(argvDump) ? readFileSync(argvDump, 'utf8') : ''), (text) => text.length > 0);
+    expect(readFileSync(join(dirOf(), 'stdin.copy'), 'utf8')).toContain(SECRET_BODY);
+    for (const name of ['meta', 'env.dump', 'argv.dump']) {
+      expect(readFileSync(join(dirOf(), name), 'utf8')).not.toContain(SECRET_BODY);
+    }
+    expect(readFileSync(join(dirOf(), 'argv.dump'), 'utf8')).toContain(`--request-id\n${ID}\n`);
+  });
+
+  it('passes the request on stdin with its digest on argv and the id fields', async () => {
     const calls: { argv: readonly string[]; options?: CommandRunOptions }[] = [];
     const spy: CommandExecutorPort = {
       run: async (argv, options) => {
         calls.push({ argv, ...(options === undefined ? {} : { options }) });
-        return { exitCode: 0, signal: null, stdout: 'RUNNING 100 160\n', stderr: '' };
+        return { exitCode: 0, signal: null, stdout: 'RUNNING 100 1960\n', stderr: '' };
       },
     };
     const result = await adapterWith('/usr/bin/true', spy).start(jobOf());
-    expect(result).toEqual({ outcome: 'started', startedAtSec: 100, deadlineSec: 160 });
+    expect(result).toEqual({ outcome: 'started', startedAtSec: 100, deadlineSec: 1960 });
     const [call] = calls;
     expect(call?.argv.join('\n')).not.toContain(SECRET_BODY);
     expect(call?.options?.input).toContain(SECRET_BODY);
-    expect(call?.argv.slice(-12)).toEqual([
+    expect(call?.argv.slice(-15, -1)).toEqual([
       'conductor', 'review-job', 'run', '--job', dirOf(), '--request-id', ID, '--attempt', 'attempt-1', '--head', HEAD, '--kind',
-      'code-review',
-    ].slice(-12));
+      'code-review', '--digest',
+    ]);
+    expect(call?.argv.at(-1)).toBe(createHash('sha256').update(call?.options?.input ?? '').digest('hex'));
+  });
+
+  it('hands a 400 KiB request to the job whole and leaves no request file behind', async () => {
+    const request = requestOf({ briefText: 'x'.repeat(400 * 1024) });
+    expect((await adapter.start(jobOf({}, request))).outcome).toBe('started');
+    await started();
+    const copy = join(dirOf(), 'stdin.copy');
+    const text = await until(() => (existsSync(copy) ? readFileSync(copy, 'utf8') : ''), (t) => t.length >= JSON.stringify(request).length);
+    expect(text).toBe(JSON.stringify(request));
+    expect(readdirSync(dirOf()).filter((name) => name.startsWith('request'))).toEqual([]);
   });
 
   it('refuses a second start for the same request id on another head', async () => {
@@ -127,7 +151,6 @@ describe('DetachedReviewJobAdapter', () => {
     expect(await adapter.start(jobOf({}, other))).toEqual({ outcome: 'refused', reason: 'job-dir-exists-other-head' });
     expect(await adapter.start(jobOf({}, requestOf({ attemptId: 'attempt-2' })))).toEqual({ outcome: 'refused', reason: 'job-dir-exists-other-head' });
     expect(await adapter.start(jobOf({}, requestOf({ kind: 'pre-merge' })))).toEqual({ outcome: 'refused', reason: 'job-dir-exists-other-head' });
-    // The first job is untouched.
     expect((await adapter.status({ requestId: ID })).state).toBe('running');
   });
 
@@ -161,7 +184,6 @@ describe('DetachedReviewJobAdapter', () => {
     expect((await finisher.start(jobOf())).outcome).toBe('started');
     const status = await until(() => finisher.status({ requestId: ID }), (s) => s.state === 'finished');
     expect(status).toMatchObject({ state: 'finished', exit: { kind: 'no-receipt', reason: 'review-unavailable', detail: 'seat-busy' } });
-    // A job that is still running and has no exit is never finished.
     const sleepingId = 'review-01JB0000000000000000000001';
     await adapter.start(jobOf({}, requestOf({ requestId: sleepingId })));
     await started(sleepingId);
@@ -173,7 +195,6 @@ describe('DetachedReviewJobAdapter', () => {
     expect((await crasher.start(jobOf())).outcome).toBe('started');
     const status = await until(() => crasher.status({ requestId: ID }), (s) => s.state === 'died');
     expect(status.state).toBe('died');
-    // A killed process reads died too.
     const killedId = 'review-01JB0000000000000000000002';
     await adapter.start(jobOf({}, requestOf({ requestId: killedId })));
     const pid = await started(killedId);
@@ -202,7 +223,6 @@ describe('DetachedReviewJobAdapter', () => {
     const now = Math.floor(Date.now() / 1000);
     writeJobDir(ID, { start: now - 100, deadline: now - 10 });
     expect(await adapter.status({ requestId: ID })).toMatchObject({ state: 'timeout' });
-    // A live process past its deadline is timeout, not running; before the deadline it is running.
     const liveId = 'review-01JB0000000000000000000005';
     await adapter.start(jobOf({}, requestOf({ requestId: liveId })));
     await started(liveId);
@@ -210,6 +230,34 @@ describe('DetachedReviewJobAdapter', () => {
     const meta = join(dirOf(liveId), 'meta');
     writeFileSync(meta, `${now - 100} ${now - 10} ${liveId} attempt-1 ${HEAD} code-review\n`);
     expect((await adapter.status({ requestId: liveId })).state).toBe('timeout');
+  });
+
+  it('reads died when no pid file appeared within the start grace, running within it', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    writeJobDir(ID, { start: now - 100, deadline: now + 1000 });
+    expect((await adapter.status({ requestId: ID })).state).toBe('died');
+    writeJobDir('review-01JB0000000000000000000011', { start: now - 5, deadline: now + 1000 });
+    expect((await adapter.status({ requestId: 'review-01JB0000000000000000000011' })).state).toBe('running');
+  });
+
+  it('ends a job at its deadline with the real timeout and then reads timeout', async () => {
+    const shortened: CommandExecutorPort = {
+      run: (argv, options) => new LocalExecutor().run(argv.map((part, i) => (i === 6 ? '2' : part)), options),
+    };
+    const quick = adapterWith(fakeCli('long.sh', 'cat > /dev/null; exec sleep 30'), shortened);
+    expect((await quick.start(jobOf())).outcome).toBe('started');
+    const pid = await started();
+    expect((await quick.status({ requestId: ID })).state).toBe('running');
+    const gone = (): boolean => {
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    };
+    expect(await until(gone, (done) => done, 6000)).toBe(true);
+    expect((await until(() => quick.status({ requestId: ID }), (st) => st.state === 'timeout', 6000)).state).toBe('timeout');
   });
 
   it('reads an exit record before a passed deadline or a dead process', async () => {
@@ -230,6 +278,7 @@ describe('DetachedReviewJobAdapter', () => {
     ['a malformed meta', (id: string) => writeJobDir(id, { meta: 'garbage\n' })],
     ['a meta of another request', (id: string) => writeJobDir(id, { meta: `1 100 review-01JB0000000000000000000009 a ${HEAD} code-review\n` })],
     ['a meta with a trailing field', (id: string) => writeJobDir(id, { meta: `1 100 ${id} a ${HEAD} code-review extra\n` })],
+    ['a meta whose deadline is beyond the bound', (id: string) => writeJobDir(id, { meta: `1 100000 ${id} a ${HEAD} code-review\n` })],
     ['a meta whose deadline is not after its start', (id: string) => writeJobDir(id, { meta: `100 100 ${id} a ${HEAD} code-review\n` })],
     ['a missing meta', (id: string) => writeJobDir(id, { meta: null })],
     ['an exit of an unknown kind', (id: string) => writeJobDir(id, { exit: 'pass - -\n' })],
@@ -283,7 +332,7 @@ describe('DetachedReviewJobAdapter', () => {
     expect(await adapter.start(null as never)).toEqual({ outcome: 'refused', reason: 'invalid-job' });
   });
 
-  it.each([[59], [2101], [0], [-1]])('refuses a deadline of %i seconds', async (seconds) => {
+  it.each([[1859], [60], [2101], [0], [-1]])('refuses a deadline of %i seconds', async (seconds) => {
     expect(await adapter.start(jobOf({ deadlineSeconds: seconds }))).toEqual({ outcome: 'refused', reason: 'deadline-out-of-range' });
     expect(existsSync(root)).toBe(false);
   });
@@ -291,6 +340,9 @@ describe('DetachedReviewJobAdapter', () => {
   it('accepts the deadline bounds', async () => {
     expect((await adapter.start(jobOf({ deadlineSeconds: 2100 }))).outcome).toBe('started');
     await started();
+    const low = 'review-01JB0000000000000000000010';
+    expect((await adapter.start(jobOf({ deadlineSeconds: 1860 }, requestOf({ requestId: low })))).outcome).toBe('started');
+    await started(low);
     const meta = readFileSync(join(dirOf(), 'meta'), 'utf8').split(' ');
     expect(Number(meta[1]) - Number(meta[0])).toBe(2100);
   });

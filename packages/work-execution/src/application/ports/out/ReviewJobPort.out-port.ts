@@ -1,12 +1,14 @@
 // @generated outbound contract scaffold — refined for PASSTIME-A.
 /**
- * ReviewJobPort: run ONE review as a detached job on the conductor host, and read the job's state.
+ * ReviewJobPort: run ONE review as a detached job on the conductor host and read the job's state. A job's
+ * state is never a review result: the verdict lives only in the receipt `ReviewRequestPort.findReviewReceipt`
+ * returns for the same request id, attempt id and head, and a job that is not known to have finished leaves
+ * the intent pending. A finished job's `exit` holds an outcome kind and fixed codes only, never reply text.
  *
- * A job's state is never a review result. The verdict lives only in the evidence receipt that
- * `ReviewRequestPort.findReviewReceipt` returns for the same request id, attempt id and head; a job
- * that is running, finished, overdue, dead, lost or unreadable decides nothing, and a job that is not
- * known to have finished leaves the review intent pending. The `exit` a finished job carries holds an
- * outcome kind and fixed codes only, never reply text or findings.
+ * The job runs with the executor's environment allow-list only, never the caller's full environment. The
+ * caller must pass `--state-dir` in the CLI argv it injects and an explicit job environment carrying
+ * everything the reviewer needs (review endpoint settings, runner configuration); without them the job
+ * cannot reach its reviewer and records `error` or `no-receipt`, never a pass.
  */
 
 import { LANE_RUN_JOURNAL_REASON_CODE_PATTERN } from '../../../domain/lane-run-journal.js';
@@ -17,18 +19,21 @@ import {
   type ReviewRequestKind,
 } from './ReviewRequestPort.out-port.js';
 
-/** `review-<ULID>`: the request id the conductor mints for one review. */
 export const REVIEW_JOB_REQUEST_ID_PATTERN = /^review-[0-9A-HJKMNP-TV-Z]{26}$/;
 
-/** The deadline of a job, in whole seconds (the review transport itself allows 30 minutes). */
-export const REVIEW_JOB_DEADLINE_MIN_SECONDS = 60;
+/**
+ * The deadline of a job, in whole seconds. The review transport ends itself within 1800 s, but the reviewer
+ * process it spawns is detached from the job's process group, so a deadline kill cannot be relied on to end it:
+ * the minimum is the transport's bound plus a 60 s margin, which lets the reviewer end before the job is killed.
+ */
+export const REVIEW_JOB_DEADLINE_MIN_SECONDS = 1860;
 export const REVIEW_JOB_DEADLINE_MAX_SECONDS = 2100;
 
-/** What a finished job records: the outcome kind of `requestReview`; an unknown outcome or a throw is `error`. */
+/** The outcome kind of `requestReview`; an unknown outcome or a throw is `error`. */
 export const REVIEW_JOB_EXIT_KINDS = ['receipt', 'no-receipt', 'refused', 'error'] as const;
 export type ReviewJobExitKind = (typeof REVIEW_JOB_EXIT_KINDS)[number];
 
-/** The closed set of reason codes an exit may carry; anything else is never recorded. */
+/** The closed set of exit reason codes. */
 export const REVIEW_JOB_EXIT_ERROR_REASONS = ['delegate-failed', 'receipt-mismatch', 'invalid-job', 'threw'] as const;
 export const REVIEW_JOB_EXIT_REASONS = [
   ...REVIEW_NO_RECEIPT_REASONS,
@@ -42,9 +47,7 @@ export const REVIEW_JOB_EXIT_DETAIL_PATTERN = LANE_RUN_JOURNAL_REASON_CODE_PATTE
 
 export interface ReviewJobExit {
   readonly kind: ReviewJobExitKind;
-  /** `null` for a `receipt`; a member of `REVIEW_JOB_EXIT_REASONS` otherwise. */
   readonly reason: ReviewJobExitReason | null;
-  /** A fixed code matching `REVIEW_JOB_EXIT_DETAIL_PATTERN`, or `null`. */
   readonly detail: string | null;
 }
 
@@ -55,13 +58,9 @@ export interface ReviewJob {
   /** 40 lowercase hex. */
   readonly candidateHeadSha: string;
   readonly kind: ReviewRequestKind;
-  /** Whole seconds, 60..2100. */
+  /** Whole seconds, 1860..2100. */
   readonly deadlineSeconds: number;
-  /**
-   * The already-redacted request exactly as `requestReview` receives it. It reaches the job on standard
-   * input only (never argv, environment or a file), and its request id, attempt id, head and kind must
-   * equal the fields above.
-   */
+  /** The redacted request as `requestReview` receives it (stdin only); its id, attempt, head and kind must equal the fields above. */
   readonly request: ReviewRequest;
 }
 
@@ -83,11 +82,7 @@ export interface ReviewJobStatusRequest {
   readonly requestId: string;
 }
 
-/**
- * Precedence: an `exit` record (`finished`), then a live process before the deadline (`running`), then the
- * deadline (`timeout`), then `died`. A missing job directory is `lost`; any unreadable or malformed record is
- * `unknown`. None of these is a review result.
- */
+/** Precedence: `exit` (finished), a live process before the deadline (running), the deadline (timeout), else died; no directory is lost, an unreadable record unknown. */
 export type ReviewJobStatusResult =
   | { readonly state: 'running' | 'timeout' | 'died'; readonly startedAtSec: number; readonly deadlineSec: number }
   | { readonly state: 'finished'; readonly startedAtSec: number; readonly deadlineSec: number; readonly exit: ReviewJobExit }

@@ -106,13 +106,12 @@ the checkout first.`,
   },
   {
     name: 'review-job',
-    usage: ['fleet-v2 conductor review-job run --job <abs dir> --request-id <id> --attempt <id> --head <sha> --kind <kind>'],
-    help: `conductor review-job run is the body of one detached review job and is started by
-the conductor, not by hand: it reads one review request on stdin, refuses unless
-its request id, attempt, head and kind equal the arguments and the job
-directory's record, makes the same review request a pass makes, and records
-only the outcome kind and fixed codes in the job's exit file. The exit is not
-a review result: only the recorded receipt decides. It exits 0 when an exit
+    usage: ['fleet-v2 conductor review-job run --job <abs dir> --request-id <id> --attempt <id> --head <sha> --kind <kind> --digest <sha256>'],
+    help: `conductor review-job run is the body of one detached review job, started by the
+conductor: it reads one review request on stdin, refuses unless it matches the
+arguments, the digest and the job's record, makes the same review request a
+pass makes and records only the outcome kind and fixed codes in the job's exit
+file (not a review result; only the receipt decides). It exits 0 when an exit
 was recorded, 1 when refused or not recorded and 2 on a usage error.`,
     run: (argv, io, runtime, options) => reviewJobRunCommand(argv, io, runtime, options),
   },
