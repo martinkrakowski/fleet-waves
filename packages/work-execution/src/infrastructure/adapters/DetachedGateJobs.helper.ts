@@ -60,6 +60,7 @@ import {
   type GatePollVerbOutcome,
 } from './GateJobVerb.helper.js';
 import {
+  snapshotKeyHashRequest,
   snapshotSequenceStart,
   parseSequenceStartLine,
   sequenceStartArgs,
