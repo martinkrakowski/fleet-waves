@@ -1759,22 +1759,18 @@ function fixingWalkStep(entries: unknown, index: number, runId: string, walk: Fi
   if (record === null) {
     return WALK_CONTINUE;
   }
-  try {
-    const parsed = parseLaneRunKey(record.key);
-    if (noteGateSupersession(record, parsed, runId, walk)) {
-      return WALK_CONTINUE;
-    }
-    const verdict = fixingSourceOfEntry(record, parsed, runId);
-    if (verdict.kind === 'skip') {
-      return WALK_CONTINUE;
-    }
-    if (verdict.kind === 'stop') {
-      return { kind: 'done', source: null };
-    }
-    return { kind: 'done', source: boundedFixingSource(verdict.source, parsed, walk.supersededRound) };
-  } catch {
+  const parsed = parseLaneRunKey(record.key);
+  if (noteGateSupersession(record, parsed, runId, walk)) {
     return WALK_CONTINUE;
   }
+  const verdict = fixingSourceOfEntry(record, parsed, runId);
+  if (verdict.kind === 'skip') {
+    return WALK_CONTINUE;
+  }
+  if (verdict.kind === 'stop') {
+    return { kind: 'done', source: null };
+  }
+  return { kind: 'done', source: boundedFixingSource(verdict.source, parsed, walk.supersededRound) };
 }
 
 /**

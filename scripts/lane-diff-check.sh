@@ -115,7 +115,7 @@ is_toolchain_rule() {
     *) return 1 ;;
   esac
 }
-ROOT_CI=''; ANY_CI=''; NM_EXEMPT_CI=''; BUILD_EXEMPT_CI=''
+ROOT_CI=''; ANY_CI=''; NM_EXEMPT_CI=''; BUILD_EXEMPT_CI=''; ALLOW_CI=''
 CR=$(printf '\r')
 rules_n=0
 while IFS='	' read -r pat any _ci; do
@@ -125,6 +125,18 @@ while IFS='	' read -r pat any _ci; do
   _ci=${_ci%"$CR"}
   case "$pat" in *[[:space:]]*) echo "lane-diff-check: malformed rule row in $RULE_FILE" >&2; exit 2 ;; esac
   case "$any:$_ci" in 0:1 | 1:1 | 0:0 | 1:0) ;; *) echo "lane-diff-check: malformed rule row in $RULE_FILE" >&2; exit 2 ;; esac
+  case "$pat" in
+    # An allow row names one exact file (never a directory or a prefix) that no rule reports.
+    '!'*)
+      body=${pat#!}
+      # Only letters, digits, "_", "-", "/" and an escaped dot; root-only (any-depth 0); never a directory.
+      printf '%s\n' "$body" | grep -Eq '^([A-Za-z0-9_/-]|\\\.)+$' && [ "$any" = 0 ] && case "$body" in */) false ;; *) true ;; esac ||
+        { echo "lane-diff-check: malformed allow row in $RULE_FILE" >&2; exit 2; }
+      [ "$any" = 1 ] && a="(^|/)$body\$" || a="^$body\$"
+      ALLOW_CI="${ALLOW_CI:+$ALLOW_CI|}$a"
+      continue
+      ;;
+  esac
   rules_n=$((rules_n + 1))
   case "$pat" in
     */) kind=dir; body=${pat%/} ;;
@@ -149,7 +161,7 @@ done < "$RULE_FILE"
 # Fail closed on a table that loaded too few rules, or a pattern grep cannot compile (exit 2 from
 # grep would otherwise read as "no match").
 [ "$rules_n" -ge 40 ] || { echo "lane-diff-check: $RULE_FILE has $rules_n rules (expected at least 40)" >&2; exit 2; }
-for re in "$ROOT_CI" "$ANY_CI" "$NM_EXEMPT_CI" "$BUILD_EXEMPT_CI"; do
+for re in "$ROOT_CI" "$ANY_CI" "$NM_EXEMPT_CI" "$BUILD_EXEMPT_CI" "$ALLOW_CI"; do
   [ -n "$re" ] || continue
   printf 'x\n' | grep -Eiq -- "$re"
   [ "$?" -ne 2 ] || { echo "lane-diff-check: a rule in $RULE_FILE is not a valid pattern" >&2; exit 2; }
@@ -420,6 +432,13 @@ fi
 sort -un "$T/protected-hit-lines" > "$T/protected-hit-nums" || { echo "lane-diff-check: the protected hits could not be merged" >&2; exit 2; }
 # FILENAME, not NR == FNR: with no hits the first file is empty and NR == FNR would stay true.
 awk 'FILENAME == ARGV[1] { hit[$1] = 1; next } (FNR in hit)' "$T/protected-hit-nums" "$T/protected-candidates" > "$T/protected-hits" || { echo "lane-diff-check: the protected hits could not be merged" >&2; exit 2; }
+if [ -n "$ALLOW_CI" ]; then
+  # Allow rows (exact files) are never reported as protected.
+  grep -aEiv -- "$ALLOW_CI" "$T/protected-hits" > "$T/protected-kept"
+  rc=$?
+  [ "$rc" -le 1 ] || { echo "lane-diff-check: a protected rule could not be applied" >&2; exit 2; }
+  mv "$T/protected-kept" "$T/protected-hits" || { echo "lane-diff-check: the protected hits could not be merged" >&2; exit 2; }
+fi
 while IFS= read -r f; do
   if [ -n "$allow" ] && printf '%s\n' "$f" | grep -Eq "$allow"; then
     say "allowed-protected: $f"

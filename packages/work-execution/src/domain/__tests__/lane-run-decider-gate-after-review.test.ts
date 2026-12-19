@@ -250,6 +250,23 @@ describe('lane run decider: a failed slow gate phase after the reviews passed (G
     expect(nextLaneRunAction(round2(), rejected(), NOW)).toMatchObject({ kind: 'park' });
   });
 
+  it('re-runs the slow phase under an accept retry key when the facts say one is due (SLOWGATE)', () => {
+    expect(nextLaneRunAction(record(), rejected({ slowGateRetry: 1 }), NOW)).toMatchObject({ kind: 'act', step: 'accept', retry: 1 });
+  });
+
+  it('retries a slow gate that gave no verdict (infrastructure) instead of parking ambiguous (SLOWGATE)', () => {
+    const unknown = (overrides: Partial<LaneRunFacts> = {}) => rejected({ acceptanceRejection: 'slow-gate-infra', ...overrides });
+    expect(nextLaneRunAction(record(), unknown({ slowGateRetry: 2 }), NOW)).toMatchObject({ kind: 'act', step: 'accept', retry: 2 });
+    expect(nextLaneRunAction(record(), unknown(), NOW)).toMatchObject({ kind: 'park', reason: 'ambiguous' });
+  });
+
+  it('ignores a retry ordinal that is not an integer from 1 to the retry cap, and never retries without an attempt (SLOWGATE)', () => {
+    for (const slowGateRetry of [0, -1, 1.5, Number.NaN, 10_000, null, undefined]) {
+      expect(nextLaneRunAction(record(), rejected({ slowGateRetry: slowGateRetry as number | null }), NOW)).toEqual({ kind: 'enter', to: 'fixing' });
+    }
+    expect(nextLaneRunAction(record(), rejected({ slowGateRetry: 1, attempt: null }), NOW)).toEqual({ kind: 'enter', to: 'fixing' });
+  });
+
   it('is not a pass: a passed phase-one gate alone never enters opening-pr or merging', () => {
     const decision = nextLaneRunAction(record(), rejected({ acceptance: 'none', acceptanceRejection: undefined }), NOW);
     expect(decision).toMatchObject({ kind: 'act', step: 'accept' });

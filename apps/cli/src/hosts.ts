@@ -823,15 +823,18 @@ export interface ScreenedHostsIo extends CliIo {
    */
   readonly addKeys: (keys: readonly string[]) => void;
   /**
-   * Write one line that carries our own write digest: the text before and
-   * after the digest passes the one line screen; the branded digest — and
-   * only it — is written through unscreened (HN1b fix round 2, finding 2).
+   * Write one line that carries our own write digest. When `before` or
+   * `after` is not a string, or `digest` fails `isWriteDigest(digest)`, no
+   * byte is written to stdout, `hosts: invalid write digest\n` is written to
+   * stderr, and `false` is returned. Otherwise the screened `before`, the
+   * digest, and the screened `after` are written to stdout and `true` is
+   * returned.
    */
   readonly stdoutDigest: (
     before: string,
     digest: WriteDigest,
     after: string,
-  ) => void;
+  ) => boolean;
 }
 
 declare const writeDigestBrand: unique symbol;
@@ -849,6 +852,47 @@ export type WriteDigest = string & {
   readonly [writeDigestBrand]: "sha256";
 };
 
+const WRITE_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+const INVALID_WRITE_DIGEST_LINE = "hosts: invalid write digest\n";
+
+/** A write digest is exactly 64 lowercase hexadecimal characters. */
+export function isWriteDigest(value: unknown): value is WriteDigest {
+  return typeof value === "string" && WRITE_DIGEST_PATTERN.test(value);
+}
+
+/**
+ * Copy a runtime string list without reading through accessors. Holes and
+ * getter-backed elements are skipped; a hostile array cannot make the hosts
+ * output wrapper throw or run a getter.
+ */
+function copyStringList(items: unknown): string[] {
+  let length: number;
+  try {
+    if (!Array.isArray(items)) {
+      return [];
+    }
+    length = items.length;
+  } catch {
+    return [];
+  }
+  const copied: string[] = [];
+  for (let index = 0; index < length; index += 1) {
+    let descriptor: PropertyDescriptor | undefined;
+    try {
+      descriptor = Object.getOwnPropertyDescriptor(items, index);
+    } catch {
+      continue;
+    }
+    if (descriptor === undefined || !("value" in descriptor)) {
+      continue;
+    }
+    if (typeof descriptor.value === "string") {
+      copied.push(descriptor.value);
+    }
+  }
+  return copied;
+}
+
 /**
  * The ONE output wrapper of the hosts command. Every line written through it,
  * on stdout and stderr alike, is split on `\n` (newlines kept) and passes the
@@ -862,31 +906,50 @@ export function screenedHostsIo(
   io: CliIo,
   keys: readonly string[],
 ): ScreenedHostsIo {
-  const known: string[] = [...keys];
+  const known: string[] = copyStringList(keys);
   let texts = screenKeyTexts(known);
   const addKeys = (added: readonly string[]): void => {
-    known.push(...added);
+    known.push(...copyStringList(added));
     texts = screenKeyTexts(known);
   };
-  const screen = (text: string): string =>
-    text
+  const screen = (text: string): string => {
+    if (typeof text !== "string") {
+      return "";
+    }
+    return text
       .split(/(?<=\n)/)
       .map((piece) => screenHostsText(piece, texts))
       .join("");
+  };
   return {
     screen,
     addKeys,
     stdoutDigest: (before, digest, after) => {
+      if (
+        typeof before !== "string" ||
+        typeof after !== "string" ||
+        !isWriteDigest(digest)
+      ) {
+        io.stderr(screenHostsText(INVALID_WRITE_DIGEST_LINE, texts));
+        return false;
+      }
       io.stdout(screenHostsText(before, texts));
       io.stdout(digest);
       io.stdout(screenHostsText(after, texts));
+      return true;
     },
     stdout: (text) => {
+      if (typeof text !== "string") {
+        return;
+      }
       for (const piece of text.split(/(?<=\n)/)) {
         io.stdout(screenHostsText(piece, texts));
       }
     },
     stderr: (text) => {
+      if (typeof text !== "string") {
+        return;
+      }
       for (const piece of text.split(/(?<=\n)/)) {
         io.stderr(screenHostsText(piece, texts));
       }
@@ -895,46 +958,96 @@ export function screenedHostsIo(
 }
 
 /**
- * Every object key AND every string leaf of the installation file (HN1b fix
- * round 1): host keys and any key under one, plus the string values the file
- * carries — an `sshAlias`, a worktree root, a capability name — so a long
- * opaque token run inside a value is screened like one inside a key. The walk
- * is bounded (depth 8, at most 2000 visited nodes) and never throws: a walk
- * that hits the bound returns what it has collected and continues.
+ * Every non-array own enumerable object key AND every string leaf of the
+ * installation file (HN1b fix round 1): host keys and any key under one,
+ * plus the string values the file carries — an `sshAlias`, a worktree root,
+ * a capability name — so a long opaque token run inside a value is screened
+ * like one inside a key. The walk is bounded (depth 8 and at most 2000
+ * visited nodes, key inspections, and collected strings), skips accessors
+ * without running them, and never throws.
  */
 const INSTALLATION_WALK_MAX_DEPTH = 8;
 const INSTALLATION_WALK_MAX_NODES = 2000;
 
-function installationKeys(value: unknown): readonly string[] {
+/**
+ * Collect every non-array own enumerable object key and every string value
+ * within the installation walk's depth and size bounds. Property getters are
+ * skipped without being invoked, cycles are visited once, and hostile proxy
+ * traps are contained.
+ */
+export function installationKeys(value: unknown): readonly string[] {
   const found: string[] = [];
+  const seen = new Set<object>();
   let visited = 0;
+  let inspected = 0;
   const pending: Array<{ node: unknown; depth: number }> = [
     { node: value, depth: 0 },
   ];
   while (pending.length > 0 && visited < INSTALLATION_WALK_MAX_NODES) {
-    const { node, depth } = pending.pop() as { node: unknown; depth: number };
+    const next = pending.pop();
+    if (next === undefined) {
+      continue;
+    }
+    const { node, depth } = next;
     visited += 1;
     if (depth > INSTALLATION_WALK_MAX_DEPTH) {
       continue;
     }
     if (typeof node === "string") {
-      found.push(node);
+      if (found.length < INSTALLATION_WALK_MAX_NODES) {
+        found.push(node);
+      }
       continue;
     }
     if (typeof node !== "object" || node === null) {
       continue;
     }
-    let entries: readonly unknown[];
+    if (seen.has(node)) {
+      continue;
+    }
+    seen.add(node);
+    let isArray: boolean;
+    let keys: string[];
     try {
-      entries = Array.isArray(node)
-        ? node
-        : Object.values(node as Record<string, unknown>);
+      isArray = Array.isArray(node);
+      keys = Object.keys(node);
     } catch {
       // An exotic object that refuses enumeration: keep what we have.
       continue;
     }
-    for (const entry of entries) {
-      pending.push({ node: entry, depth: depth + 1 });
+    for (
+      let index = 0;
+      index < keys.length &&
+      inspected < INSTALLATION_WALK_MAX_NODES &&
+      found.length < INSTALLATION_WALK_MAX_NODES;
+      index += 1
+    ) {
+      inspected += 1;
+      const key = keys[index];
+      if (!isArray && typeof key === "string") {
+        found.push(key);
+      }
+      if (
+        depth < INSTALLATION_WALK_MAX_DEPTH &&
+        pending.length < INSTALLATION_WALK_MAX_NODES
+      ) {
+        let descriptor: PropertyDescriptor | undefined;
+        try {
+          descriptor = Object.getOwnPropertyDescriptor(node, key);
+        } catch {
+          continue;
+        }
+        if (descriptor === undefined || !("value" in descriptor)) {
+          continue;
+        }
+        const child = descriptor.value;
+        if (
+          typeof child === "string" ||
+          (typeof child === "object" && child !== null)
+        ) {
+          pending.push({ node: child, depth: depth + 1 });
+        }
+      }
     }
   }
   return found;
@@ -976,7 +1089,10 @@ export async function confirmAndWrite(
   candidate: HostDraftCandidate,
   args: { readonly yes: boolean },
   out: CliIo,
-  options: { readonly confirm?: (question: string) => Promise<boolean> },
+  options: {
+    readonly confirm?: (question: string) => Promise<boolean>;
+    readonly write?: typeof writeInstallation;
+  },
 ): Promise<number> {
   const currentText = read.status === "read" ? read.text : "";
   printDiff(out, currentText, candidate);
@@ -987,7 +1103,8 @@ export async function confirmAndWrite(
       return 1;
     }
   }
-  const result = await writeInstallation({
+  const write = options.write ?? writeInstallation;
+  const result = await write({
     file,
     candidate,
     expectedHash: readHashOf(read),
@@ -997,27 +1114,27 @@ export async function confirmAndWrite(
     out.stderr("nothing was written\n");
     return 1;
   }
-  printWriteReceipt(out, file, result.hash as WriteDigest);
-  return 0;
+  return printWriteReceipt(out, file, result.hash) ? 0 : 1;
 }
 
 /**
- * The write receipt. Through the hosts wrapper the branded digest — and only
- * it — travels unscreened, while the path and the fixed words around it pass
- * the one line screen. A caller whose io has no wrapper (seats, policy) has
- * no screen to bypass and prints the line as before.
+ * The write receipt. A malformed hash is refused with one fixed line before
+ * anything reaches stdout. Through the hosts wrapper the branded digest — and
+ * only it — travels unscreened, while the path and the fixed words around it
+ * pass the one line screen. A caller whose io has no wrapper (seats, policy)
+ * has no screen to bypass and prints the line as before.
  */
-function printWriteReceipt(
-  out: CliIo,
-  file: string,
-  digest: WriteDigest,
-): void {
+function printWriteReceipt(out: CliIo, file: string, hash: unknown): boolean {
+  if (!isWriteDigest(hash)) {
+    out.stderr(INVALID_WRITE_DIGEST_LINE);
+    return false;
+  }
   const wrapped = out as Partial<ScreenedHostsIo>;
   if (typeof wrapped.stdoutDigest === "function") {
-    wrapped.stdoutDigest(`written ${file} (sha256 `, digest, ")\n");
-    return;
+    return wrapped.stdoutDigest(`written ${file} (sha256 `, hash, ")\n");
   }
-  out.stdout(`written ${file} (sha256 ${digest})\n`);
+  out.stdout(`written ${file} (sha256 ${hash})\n`);
+  return true;
 }
 
 async function writeHost(
@@ -1513,6 +1630,10 @@ async function renameHost(
   const digest = sha256Of(
     JSON.stringify({ expectedHash: read.hash, newName, oldName }),
   );
+  if (!isWriteDigest(digest)) {
+    out.stderr(INVALID_WRITE_DIGEST_LINE);
+    return 1;
+  }
   if (!args.yes) {
     const confirm = options.confirm ?? confirmFromStdin(out);
     if (!(await confirm(
@@ -1536,11 +1657,15 @@ async function renameHost(
   // which the frozen hosts-command contract prints in full (F96-8).
   const wrapped = out as Partial<ScreenedHostsIo>;
   if (typeof wrapped.stdoutDigest === "function") {
-    wrapped.stdoutDigest(
-      `renamed host ${screened} to ${screenHostKey(newName)} request:`,
-      digest as WriteDigest,
-      "\n",
-    );
+    if (
+      !wrapped.stdoutDigest(
+        `renamed host ${screened} to ${screenHostKey(newName)} request:`,
+        digest,
+        "\n",
+      )
+    ) {
+      return 1;
+    }
   } else {
     out.stdout(
       `renamed host ${screened} to ${screenHostKey(newName)} request:${digest}\n`,
