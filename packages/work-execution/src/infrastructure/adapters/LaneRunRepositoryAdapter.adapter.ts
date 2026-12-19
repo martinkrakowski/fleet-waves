@@ -193,7 +193,7 @@ export function parseLaneRunStateRecord(raw: unknown): LaneRunRecord | undefined
 export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
   private readonly inMemoryRuns = new Map<string, LaneRunRecord>();
   /**
-   * The parsed store keyed by the SHA-256 of the exact file bytes it was parsed
+   * The parsed store keyed by the exact file bytes it was parsed
    * from. Reading the file and comparing its bytes is cheap; the full-file parse and schema
    * validation that otherwise run inside every locked write are what made
    * concurrent writers queue past the lock timeout. A hit means the bytes are

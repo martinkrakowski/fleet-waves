@@ -452,6 +452,7 @@ describe('AttemptRepositoryAdapter parsed-snapshot reuse', () => {
 
   afterEach(async () => {
     vi.restoreAllMocks();
+    vi.useRealTimers();
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
   });
 
@@ -527,9 +528,8 @@ describe('AttemptRepositoryAdapter parsed-snapshot reuse', () => {
     const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
     const other = new AttemptRepositoryAdapter({ stateDir: tempDir });
     await adapter.saveAttempt(base);
-    const file = path.join(tempDir, 'attempts.json');
-    const old = new Date(Date.now() - 60_000);
-    await fs.utimes(file, old, old);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 60_000);
     expect((await adapter.findAttemptById('att-c1'))?.state).toBe('running');
     const read = vi.spyOn(fs, 'readFile');
     for (let i = 0; i < 3; i += 1) {
@@ -548,6 +548,33 @@ describe('AttemptRepositoryAdapter parsed-snapshot reuse', () => {
     const read = vi.spyOn(fs, 'readFile');
     await adapter.findAttemptById('att-c1');
     expect(read).toHaveBeenCalled();
+  });
+
+  it('a save reads the file under the lock instead of trusting a settled identity', async () => {
+    const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
+    await adapter.saveAttempt(base);
+    const file = path.join(tempDir, 'attempts.json');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 60_000);
+      expect((await adapter.findAttemptById('att-c1'))?.state).toBe('running');
+      const settledIdentity = await fs.stat(file, { bigint: true });
+      // Another writer replaces the file with one more record, behind this adapter's back.
+      const records = JSON.parse(await fs.readFile(file, 'utf8')) as AttemptRecord[];
+      records.push({ ...records[0]!, id: 'att-c2', baseCommit: 'commit-c2' });
+      await fs.writeFile(file, `${JSON.stringify(records, null, 2)}\n`, 'utf8');
+      const realStat = fs.stat.bind(fs) as (...args: unknown[]) => Promise<unknown>;
+      vi.spyOn(fs, 'stat').mockImplementation(((target: unknown, options?: { bigint?: boolean }) =>
+        String(target) === file && options?.bigint === true ? Promise.resolve(settledIdentity) : realStat(target, options)) as never);
+      // Even with the stale identity presented, the save must build on what is really in the file.
+      await adapter.saveAttempt({ ...base, revision: 1, state: 'ended' });
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+    const after = JSON.parse(await fs.readFile(file, 'utf8')) as AttemptRecord[];
+    expect(after.map((record) => record.id).sort()).toEqual(['att-c1', 'att-c2']);
+    expect(after.find((record) => record.id === 'att-c1')?.state).toBe('ended');
   });
 
   it('a save builds on a record another process wrote after this process last read', async () => {

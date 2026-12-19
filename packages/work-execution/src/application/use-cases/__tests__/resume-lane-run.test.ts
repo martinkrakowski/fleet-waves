@@ -39,6 +39,7 @@ const ENTRY_2 = '01JB0000000000000000000002';
 const ENTRY_5 = '01JB0000000000000000000005';
 const RESUME_CLI_KEY = `${RUN_ID}/park/1/resume@cli`;
 const RESUME_WEB_KEY = `${RUN_ID}/park/1/resume@web`;
+const RESUME_ORCHESTRATOR_KEY = `${RUN_ID}/park/1/resume@orchestrator`;
 
 const BASE_RECORD = {
   version: 1,
@@ -351,6 +352,23 @@ describe('ResumeLaneRunUseCase applyPendingResume', () => {
     const record = await fx.repo.get(RUN_ID);
     expect(record?.parked).toBeNull();
     expect(record?.revision).toBe(3);
+  });
+
+  it('a resume by the orchestrator is applied by applyPendingResume', async () => {
+    const fx = await seededParked();
+    await fx.resume.requestResume({
+      runId: RUN_ID,
+      via: 'orchestrator',
+      entryId: ENTRY_1,
+      nowIso: NOW,
+    });
+    expect(
+      await fx.resume.applyPendingResume({
+        runId: RUN_ID,
+        lease: { holderId: HOLDER, fence: 1 },
+        nowIso: NOW,
+      }),
+    ).toEqual({ outcome: 'resumed', to: 'gating', key: RESUME_ORCHESTRATOR_KEY });
   });
 
   it('returns none when no resume is pending', async () => {
