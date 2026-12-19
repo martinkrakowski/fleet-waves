@@ -24,6 +24,7 @@
 
 import { promises as fs } from "node:fs";
 import { join, resolve } from "node:path";
+import { types } from "node:util";
 
 import type { OrchestratorSessionRecord } from "../../domain/orchestrator-session-records.js";
 import {
@@ -33,7 +34,7 @@ import {
   isOrchestratorTokenId,
   ORCHESTRATOR_SESSION_LEASE_SECONDS,
 } from "../../domain/entities/OrchestratorSession.js";
-import { containsSecretShape } from "@fleet/shared";
+import { containsSecretShape, type IsProxy } from "@fleet/shared";
 import {
   OrchestratorSessionIdentityAlreadyActiveError,
   OrchestratorSessionRevisionConflictError,
@@ -63,6 +64,8 @@ export interface OrchestratorSessionRepositoryAdapterOptions {
   readonly changeSignal?: ChangeSignalPort;
   /** The clock that judges which other sessions are live at a save; defaults to the system clock. */
   readonly now?: () => string;
+  /** The runtime's Proxy detector for the admission read; defaults to Node's. */
+  readonly isProxy?: IsProxy;
 }
 
 const DEFAULT_FILE_NAME = "orchestrators.json";
@@ -616,6 +619,7 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
         validated,
         [...this.inMemorySessions.values()].map((s) => s.session),
         this.nowIso(),
+        this.options.isProxy ?? types.isProxy,
       );
       if (!admission.ok) {
         if (admission.reason === 'role-taken') {
@@ -666,6 +670,7 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
         validated,
         [...records.values()].map((s) => s.session),
         this.nowIso(),
+        this.options.isProxy ?? types.isProxy,
       );
       if (!admission.ok) {
         if (admission.reason === 'role-taken') {

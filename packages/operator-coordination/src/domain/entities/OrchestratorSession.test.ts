@@ -1,3 +1,5 @@
+import { types } from 'node:util';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -7,6 +9,13 @@ import {
   peerPresence,
 } from './OrchestratorSession.js';
 import type { OrchestratorSessionRecord } from '../orchestrator-session-records.js';
+
+const assess = (
+  candidate: OrchestratorSessionRecord,
+  existing: readonly OrchestratorSessionRecord[],
+  nowIso: string,
+  isProxy: (value: unknown) => boolean = types.isProxy,
+) => assessPeerRoleAdmission(candidate, existing, nowIso, isProxy);
 
 const NOW = '2026-10-27T10:00:00.000Z';
 const STARTED = '2026-10-27T09:59:00.000Z';
@@ -110,13 +119,13 @@ describe('OrchestratorSession roles and topics', () => {
   it('a second live primary for one project is role-taken and a fifth live shadow is shadow-cap', () => {
     const primary = recordWithLease('orch-primary-1', 'primary', 'proj-a', LEASE_UNTIL);
     const candidatePrimary = recordWithLease('orch-primary-2', 'primary', 'proj-a', LEASE_UNTIL);
-    expect(assessPeerRoleAdmission(candidatePrimary, [primary], NOW)).toEqual({
+    expect(assess(candidatePrimary, [primary], NOW)).toEqual({
       ok: false,
       reason: 'role-taken',
     });
-    expect(assessPeerRoleAdmission(primary, [primary], NOW)).toEqual({ ok: true });
+    expect(assess(primary, [primary], NOW)).toEqual({ ok: true });
     expect(
-      assessPeerRoleAdmission(
+      assess(
         recordWithLease('orch-primary-3', 'primary', 'proj-b', LEASE_UNTIL),
         [primary],
         NOW,
@@ -127,35 +136,35 @@ describe('OrchestratorSession roles and topics', () => {
       recordWithLease(`orch-shadow-${index}`, 'shadow', 'proj-a', LEASE_UNTIL),
     );
     expect(
-      assessPeerRoleAdmission(
+      assess(
         recordWithLease('orch-shadow-4', 'shadow', 'proj-a', LEASE_UNTIL),
         shadows,
         NOW,
       ),
     ).toEqual({ ok: false, reason: 'shadow-cap' });
     expect(
-      assessPeerRoleAdmission(
+      assess(
         recordWithLease('orch-shadow-other', 'shadow', 'proj-b', LEASE_UNTIL),
         shadows,
         NOW,
       ),
     ).toEqual({ ok: true });
     expect(
-      assessPeerRoleAdmission(
+      assess(
         record({ orchestratorId: 'orch-observer', role: 'observer' }),
         [primary],
         NOW,
       ),
     ).toEqual({ ok: true });
     expect(
-      assessPeerRoleAdmission(
+      assess(
         recordWithLease('orch-shadow-beside-primary', 'shadow', 'proj-a', LEASE_UNTIL),
         [primary],
         NOW,
       ),
     ).toEqual({ ok: true });
     expect(
-      assessPeerRoleAdmission(
+      assess(
         { ...candidatePrimary, role: 'not-a-role' } as unknown as OrchestratorSessionRecord,
         [],
         NOW,
@@ -171,9 +180,9 @@ describe('OrchestratorSession roles and topics', () => {
       leaseUntilIso: NOW,
     });
     const candidate = recordWithLease('orch-live', 'primary', 'proj-a', LEASE_UNTIL);
-    expect(assessPeerRoleAdmission(candidate, [lapsed], NOW)).toEqual({ ok: true });
+    expect(assess(candidate, [lapsed], NOW)).toEqual({ ok: true });
     expect(
-      assessPeerRoleAdmission(
+      assess(
         candidate,
         [record({ orchestratorId: 'orch-retired', role: 'primary', status: 'retired' })],
         NOW,
@@ -193,11 +202,11 @@ describe('OrchestratorSession roles and topics', () => {
       projects: [],
     });
     expect(noProjects.projects).toEqual([]);
-    expect(assessPeerRoleAdmission(anotherWithoutProjects, [noProjects], NOW)).toEqual({
+    expect(assess(anotherWithoutProjects, [noProjects], NOW)).toEqual({
       ok: true,
     });
     expect(
-      assessPeerRoleAdmission(
+      assess(
         recordWithLease('orch-project-a', 'primary', 'proj-a', LEASE_UNTIL),
         [noProjects],
         NOW,
@@ -311,13 +320,13 @@ describe('OrchestratorSession roles and topics', () => {
   it('role admission is fail-closed for hostile arrays and elements', () => {
     const candidate = recordWithLease('orch-candidate', 'primary', 'proj-a', LEASE_UNTIL);
     expect(
-      assessPeerRoleAdmission(
+      assess(
         candidate,
         null as unknown as readonly OrchestratorSessionRecord[],
         NOW,
       ),
     ).toEqual({ ok: false, reason: 'role-taken' });
-    expect(assessPeerRoleAdmission(candidate, [], 'not-a-time')).toEqual({
+    expect(assess(candidate, [], 'not-a-time')).toEqual({
       ok: false,
       reason: 'role-taken',
     });
@@ -330,7 +339,7 @@ describe('OrchestratorSession roles and topics', () => {
         },
       },
     } as unknown as readonly OrchestratorSessionRecord[];
-    expect(assessPeerRoleAdmission(candidate, throwing, NOW)).toEqual({
+    expect(assess(candidate, throwing, NOW)).toEqual({
       ok: false,
       reason: 'role-taken',
     });
@@ -347,19 +356,19 @@ describe('OrchestratorSession roles and topics', () => {
         leaseUntilIso: LEASE_UNTIL,
       },
     } as unknown as readonly OrchestratorSessionRecord[];
-    expect(assessPeerRoleAdmission(candidate, throwingProjects, NOW)).toEqual({
+    expect(assess(candidate, throwingProjects, NOW)).toEqual({
       ok: false,
       reason: 'role-taken',
     });
 
     const sparse: OrchestratorSessionRecord[] = [];
     sparse.length = 1;
-    expect(assessPeerRoleAdmission(candidate, sparse, NOW)).toEqual({ ok: true });
+    expect(assess(candidate, sparse, NOW)).toEqual({ ok: true });
 
     const tooLong = {
       length: ORCHESTRATOR_SESSION_ROLE_SCAN_LIMIT + 1,
     } as unknown as readonly OrchestratorSessionRecord[];
-    expect(assessPeerRoleAdmission(candidate, tooLong, NOW)).toEqual({
+    expect(assess(candidate, tooLong, NOW)).toEqual({
       ok: false,
       reason: 'role-taken',
     });
@@ -384,5 +393,41 @@ describe('OrchestratorSession roles and topics', () => {
     expect(created.success).toBe(true);
     expect(lengthReads).toBe(1);
     expect(indexReads).toBeLessThanOrEqual(8);
+  });
+});
+
+describe('assessPeerRoleAdmission reads existing entries as own data only', () => {
+  const live = (): OrchestratorSessionRecord => recordWithLease('orch-live-primary', 'primary', 'proj-a', LEASE_UNTIL);
+  const candidate = (): OrchestratorSessionRecord => recordWithLease('orch-candidate', 'primary', 'proj-a', LEASE_UNTIL);
+
+  it('a live primary is a conflict, but an entry that only inherits its fields is refused, never admitted', () => {
+    expect(assess(candidate(), [live()], NOW)).toEqual({ ok: false, reason: 'role-taken' });
+    const inherited = Object.create({ ...live() }) as OrchestratorSessionRecord;
+    expect(assess(candidate(), [inherited], NOW)).toEqual({ ok: false, reason: 'role-taken' });
+    // Read through its prototype an unrelated-project entry would be harmless; as own data it is
+    // not there at all, so the whole admission is refused rather than guessed.
+    const inheritedOther = Object.create({
+      ...recordWithLease('orch-other', 'primary', 'proj-b', LEASE_UNTIL),
+    }) as OrchestratorSessionRecord;
+    expect(assess(candidate(), [inheritedOther], NOW)).toEqual({ ok: false, reason: 'role-taken' });
+    // The same inherited entry in the candidate's own slot is not taken for the candidate's session.
+    const asSelf = Object.create({ ...candidate() }) as OrchestratorSessionRecord;
+    expect(assess(candidate(), [asSelf], NOW)).toEqual({ ok: false, reason: 'role-taken' });
+  });
+
+  it('a Proxy entry, an accessor entry and a malformed entry refuse the admission', () => {
+    const proxied = new Proxy({ ...live() }, {}) as OrchestratorSessionRecord;
+    expect(assess(candidate(), [proxied], NOW, (value) => value === proxied)).toEqual({
+      ok: false,
+      reason: 'role-taken',
+    });
+    const withGetter = { ...live() };
+    Object.defineProperty(withGetter, 'role', { enumerable: true, get: () => 'observer' });
+    expect(assess(candidate(), [withGetter as OrchestratorSessionRecord], NOW)).toEqual({
+      ok: false,
+      reason: 'role-taken',
+    });
+    const malformed = { ...live(), leaseUntilIso: 42 } as unknown as OrchestratorSessionRecord;
+    expect(assess(candidate(), [malformed], NOW)).toEqual({ ok: false, reason: 'role-taken' });
   });
 });

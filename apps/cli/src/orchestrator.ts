@@ -19,6 +19,7 @@
  */
 
 import { hostname } from 'node:os';
+import { types } from 'node:util';
 
 import {
   HeartbeatOrchestratorSessionUseCase,
@@ -763,7 +764,7 @@ function prepareAttachRuntime(
   return {
     wrapped,
     requests,
-    register: new RegisterOrchestratorSessionUseCase({ sessionRepo: wrapped, clock }),
+    register: new RegisterOrchestratorSessionUseCase({ sessionRepo: wrapped, clock, isProxy: types.isProxy }),
     heartbeat: new HeartbeatOrchestratorSessionUseCase({ sessionRepo: wrapped, clock }),
     retire: new RetireOrchestratorSessionUseCase({ sessionRepo: wrapped, clock }),
     now,

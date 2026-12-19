@@ -14,7 +14,7 @@
  * never stored.
  */
 
-import { containsSecretShape } from '@fleet/shared';
+import { containsSecretShape, snapshotPlainData, type IsProxy, type PlainDataLimits } from '@fleet/shared';
 import {
   ORCHESTRATOR_CLI_KINDS,
   ORCHESTRATOR_REQUEST_KINDS,
@@ -505,6 +505,7 @@ export function assessPeerRoleAdmission(
   candidate: OrchestratorSessionRecord,
   existing: readonly OrchestratorSessionRecord[],
   nowIso: string,
+  isProxy: IsProxy,
 ): { ok: true } | { ok: false; reason: 'role-taken' | 'shadow-cap' } {
   let failureReason: 'role-taken' | 'shadow-cap' = 'role-taken';
   try {
@@ -572,7 +573,7 @@ export function assessPeerRoleAdmission(
       if (element === undefined) {
         continue;
       }
-      const session = snapshotRoleAdmissionSession(element);
+      const session = snapshotRoleAdmissionSession(element, isProxy);
       if (session === null) {
         return { ok: false, reason: failureReason };
       }
@@ -606,6 +607,15 @@ export function assessPeerRoleAdmission(
   }
 }
 
+/** Bounds for one stored session entry read during admission. */
+const ROLE_ADMISSION_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 3,
+  maxKeys: 24,
+  maxArrayLength: ORCHESTRATOR_SESSION_MAX_PROJECTS,
+  maxNodes: 256,
+  maxStringLength: 4096,
+});
+
 interface RoleAdmissionSession {
   readonly orchestratorId: string;
   readonly role: OrchestratorSessionRole;
@@ -618,11 +628,19 @@ interface RoleAdmissionSession {
  * Snapshot only the fields admission needs. Each array length is captured
  * once and copied exactly once, so an input cannot expand after preflight.
  */
-function snapshotRoleAdmissionSession(input: unknown): RoleAdmissionSession | null {
-  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+function snapshotRoleAdmissionSession(input: unknown, isProxy: IsProxy): RoleAdmissionSession | null {
+  // Own data properties only: an inherited value, an accessor, a Proxy (by the injected detector)
+  // or an over-large entry is refused, so a prototype-borne record is never read as a session.
+  const snapshot = snapshotPlainData(input, isProxy, ROLE_ADMISSION_SNAPSHOT_LIMITS);
+  if (
+    !snapshot.ok ||
+    typeof snapshot.value !== 'object' ||
+    snapshot.value === null ||
+    Array.isArray(snapshot.value)
+  ) {
     return null;
   }
-  const source = input as Partial<RoleAdmissionSession>;
+  const source = snapshot.value as Partial<RoleAdmissionSession>;
   if (
     typeof source.orchestratorId !== 'string' ||
     (source.role !== 'primary' && source.role !== 'shadow' && source.role !== 'observer') ||

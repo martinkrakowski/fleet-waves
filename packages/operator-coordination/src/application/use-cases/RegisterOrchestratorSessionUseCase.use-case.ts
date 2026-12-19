@@ -14,6 +14,7 @@ import {
   assessPeerRoleAdmission,
   isOrchestratorTokenId,
 } from '../../domain/entities/OrchestratorSession.js';
+import type { IsProxy } from '@fleet/shared';
 import { ORCHESTRATOR_SESSION_SCOPES } from '../../domain/orchestrator-session-records.js';
 import { plainArrayCopy } from '../../domain/record-input.js';
 
@@ -33,6 +34,12 @@ import type {
 export interface RegisterOrchestratorSessionDependencies {
   readonly sessionRepo: OrchestratorSessionRepositoryPort;
   readonly clock: OrchestratorSessionClock;
+  /**
+   * The runtime's Proxy detector for the early admission read; the composition root supplies it.
+   * Without one the early read is skipped and the store's own admission, made under its lock at
+   * save, is the only check.
+   */
+  readonly isProxy?: IsProxy;
 }
 
 /** The six original registration keys are required; `role` and `topics` are optional. */
@@ -247,11 +254,16 @@ export class RegisterOrchestratorSessionUseCase implements RegisterOrchestratorS
     const listedSessions = await this.deps.sessionRepo.list();
 
     // 6. Assess peer role admission against listed sessions.
-    const admission = assessPeerRoleAdmission(
-      sessionRecord,
-      listedSessions.map((entry) => entry.session),
-      nowIso,
-    );
+    const isProxy = this.deps.isProxy;
+    const admission =
+      isProxy === undefined
+        ? ({ ok: true } as const)
+        : assessPeerRoleAdmission(
+            sessionRecord,
+            listedSessions.map((entry) => entry.session),
+            nowIso,
+            isProxy,
+          );
     if (!admission.ok) {
       return { outcome: 'refused', reason: admission.reason };
     }

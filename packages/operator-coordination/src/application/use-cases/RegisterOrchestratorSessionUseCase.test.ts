@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
 import { OrchestratorSession } from '../../domain/entities/OrchestratorSession.js';
@@ -105,6 +106,7 @@ function useCase(repo: FakeRepository): RegisterOrchestratorSessionUseCase {
   return new RegisterOrchestratorSessionUseCase({
     sessionRepo: repo,
     clock: { nowIso: () => NOW },
+    isProxy: types.isProxy,
   });
 }
 
@@ -259,12 +261,12 @@ describe('RegisterOrchestratorSessionUseCase', () => {
     expect(tooManyTopics.saveCalls).toBe(0);
   });
 
-  it('registration refuses a fifth live shadow with shadow-cap and an invalid topics list writes nothing', async () => {
+  it('registration refuses a duplicated topic and writes nothing', async () => {
     const repo = new FakeRepository();
     const result = await useCase(repo).registerOrchestratorSession(
       {
         ...BODY,
-        topics: Array.from({ length: 9 }, () => 'gate-failed'),
+        topics: ['gate-failed', 'gate-failed'],
       },
       ['message'],
       TOKEN,
