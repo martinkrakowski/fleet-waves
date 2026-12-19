@@ -7,6 +7,7 @@
  * its own ownership marker.
  */
 
+import { randomBytes } from 'node:crypto';
 import { posix } from 'node:path';
 import type {
   CommandExecutorPort,
@@ -188,10 +189,22 @@ function isInsideDirectory(directory: string, candidate: string): boolean {
   return candidate.startsWith(`${directory}/`);
 }
 
-/** Whether the path is not a symbolic link (an absent path is not one). */
-async function pathIsNotLink(executor: CommandExecutorPort, path: string): Promise<boolean> {
-  const notLink = await runCommand(executor, ['test', '!', '-L', path], { timeoutMs: PROBE_TIMEOUT_MS });
-  return succeeded(notLink);
+/**
+ * One-command file access, no shell. A check followed by a write is two commands and a link can appear between
+ * them, so the safety is in the command itself: `oflag=nofollow` never opens a link, `conv=excl` creates only (it
+ * fails when anything, a link included, already exists), `iflag=nofollow` reads only a regular file at that name,
+ * and `mv -T` renames over the target name (it replaces a link, it never follows one).
+ */
+export function exclusiveWriteArgv(path: string): readonly string[] {
+  return ['dd', `of=${path}`, 'conv=excl,fsync', 'oflag=nofollow', 'status=none'];
+}
+
+export function boundedReadArgv(path: string): readonly string[] {
+  return ['dd', `if=${path}`, 'iflag=nofollow', 'bs=4096', 'count=1', 'status=none'];
+}
+
+export function replaceFileArgv(temporary: string, target: string): readonly string[] {
+  return ['mv', '-T', '--', temporary, target];
 }
 
 /**
@@ -259,12 +272,12 @@ async function prepareFreshScratch(
     return { ok: false, reason: 'create-failed' };
   }
   const markerPath = await markerPathFor(executor, paths.scratchDir);
-  // `tee` follows a link: a link at the marker path is never written through.
-  if (markerPath === null || !(await pathIsNotLink(executor, markerPath))) {
+  if (markerPath === null) {
     await removeCreatedWorktree(executor, paths);
     return { ok: false, reason: 'create-failed' };
   }
-  const write = await runCommand(executor, ['tee', markerPath], {
+  // Created only, never through a link (see `exclusiveWriteArgv`).
+  const write = await runCommand(executor, [...exclusiveWriteArgv(markerPath)], {
     input: markerContent(paths.seatId),
     timeoutMs: WRITE_TIMEOUT_MS,
   });
@@ -326,16 +339,13 @@ async function proveScratchOwnership(
   if (markerPath === null) {
     return 'refused';
   }
-  if (!(await pathIsNotLink(executor, markerPath))) {
-    return 'refused';
+  // One bounded read that never follows a link. When it fails, a name that does not exist at all is an unmarked
+  // worktree; anything else (a link, a directory, an unreadable file) is refused.
+  const marker = await runCommand(executor, [...boundedReadArgv(markerPath)], { timeoutMs: PROBE_TIMEOUT_MS });
+  if (!succeeded(marker)) {
+    const absent = await runCommand(executor, ['test', '!', '-e', markerPath], { timeoutMs: PROBE_TIMEOUT_MS });
+    return succeeded(absent) ? 'unmarked' : 'refused';
   }
-  const markerPresent = await runCommand(executor, ['test', '-f', markerPath], {
-    timeoutMs: PROBE_TIMEOUT_MS,
-  });
-  if (!succeeded(markerPresent)) {
-    return 'unmarked';
-  }
-  const marker = await runCommand(executor, ['cat', markerPath], { timeoutMs: PROBE_TIMEOUT_MS });
   return succeeded(marker) && marker.stdout === markerContent(paths.seatId) ? 'owned' : 'refused';
 }
 
@@ -471,7 +481,7 @@ async function writeLaneFile(
   }
   const laneDir = `${paths.scratchDir}/.lane`;
   const target = `${laneDir}/${fileName}`;
-  const temporary = `${target}.tmp`;
+  const temporary = `${target}.tmp-${randomBytes(8).toString('hex')}`;
   const mkdir = await runCommand(executor, ['mkdir', '-p', '-m', '700', laneDir], {
     timeoutMs: WRITE_TIMEOUT_MS,
   });
@@ -486,29 +496,18 @@ async function writeLaneFile(
   if (!succeeded(laneDirectory)) {
     throw new Error('scratch-write');
   }
-  const targetLink = await runCommand(executor, ['test', '-L', target], { timeoutMs: PROBE_TIMEOUT_MS });
-  if (targetLink === null || targetLink.exitCode !== 1 || targetLink.error !== undefined) {
-    throw new Error('scratch-write');
-  }
-  const remove = await runCommand(executor, ['rm', '-f', temporary], { timeoutMs: WRITE_TIMEOUT_MS });
-  if (!succeeded(remove)) {
-    throw new Error('scratch-write');
-  }
-  const install = await runCommand(executor, ['install', '-m', '600', '/dev/null', temporary], {
-    timeoutMs: WRITE_TIMEOUT_MS,
-  });
-  if (!succeeded(install)) {
-    throw new Error('scratch-write');
-  }
-  const write = await runCommand(executor, ['tee', temporary], {
+  // A fresh temporary name, created only if nothing exists there and never through a link, then renamed over the
+  // target (which replaces a link at the target name instead of following it).
+  const write = await runCommand(executor, [...exclusiveWriteArgv(temporary)], {
     input: text,
     timeoutMs: WRITE_TIMEOUT_MS,
   });
   if (!succeeded(write)) {
     throw new Error('scratch-write');
   }
-  const move = await runCommand(executor, ['mv', '-f', temporary, target], { timeoutMs: WRITE_TIMEOUT_MS });
+  const move = await runCommand(executor, [...replaceFileArgv(temporary, target)], { timeoutMs: WRITE_TIMEOUT_MS });
   if (!succeeded(move)) {
+    await runCommand(executor, ['rm', '-f', '--', temporary], { timeoutMs: WRITE_TIMEOUT_MS });
     throw new Error('scratch-write');
   }
 }
