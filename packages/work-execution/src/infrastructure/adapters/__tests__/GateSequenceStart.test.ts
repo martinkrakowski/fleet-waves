@@ -444,6 +444,39 @@ describe('GateSequence start', () => {
     expect(readFileSync(out, 'utf8').trim().split('\n')).toEqual(['0:a  ', '1:b c ', '0:sh']);
   }, 30_000);
 
+  it('answers not-running, never running, for a directory of this run with nothing alive behind it', async () => {
+    const commands = [command(0, 'true'), command(1, 'true')];
+    const dir = supervisorDir();
+    const old = Math.floor(Date.now() / 1000) - 60;
+    // Only a meta of this run.
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'meta'), `${String(old)} ${String(old + 600)} ${RUN_ID}\n`);
+    expect(await jobs.startSequence(request(commands))).toEqual({ ok: false, reason: 'sequence-not-running' });
+    // A plan of this run and a dead supervisor.
+    writeFileSync(join(dir, 'plan'), `2 ${worktree}\n`);
+    writeFileSync(join(dir, 'pid'), '999999\n');
+    expect(await jobs.startSequence(request(commands))).toEqual({ ok: false, reason: 'sequence-not-running' });
+    // A plan for another count is not this run's plan.
+    writeFileSync(join(dir, 'plan'), `5 ${worktree}\n`);
+    expect(await jobs.startSequence(request(commands))).toEqual({ ok: false, reason: 'sequence-not-running' });
+    // Nothing was started beside the leftovers.
+    expect(existsSync(join(root, `${HASH}-c0`))).toBe(false);
+  }, 30_000);
+
+  it('answers running inside the grace of a fresh start, measured from the meta start time', async () => {
+    const commands = [command(0, 'true'), command(1, 'true')];
+    const dir = supervisorDir();
+    mkdirSync(dir, { recursive: true });
+    const fresh = Math.floor(Date.now() / 1000) - 2;
+    writeFileSync(join(dir, 'meta'), `${String(fresh)} ${String(fresh + 600)} ${RUN_ID}\n`);
+    writeFileSync(join(dir, 'plan'), `2 ${worktree}\n`);
+    expect(await jobs.startSequence(request(commands))).toMatchObject({ ok: true });
+    // The same directory once the grace is over, with no pid, is not running.
+    const stale = Math.floor(Date.now() / 1000) - 30;
+    writeFileSync(join(dir, 'meta'), `${String(stale)} ${String(stale + 600)} ${RUN_ID}\n`);
+    expect(await jobs.startSequence(request(commands))).toEqual({ ok: false, reason: 'sequence-not-running' });
+  }, 30_000);
+
   it('answers ended on a repeated start of a sequence that already ended', async () => {
     const commands = [command(0, 'exit 3'), command(1, 'true')];
     expect((await jobs.startSequence(request(commands))).ok).toBe(true);
