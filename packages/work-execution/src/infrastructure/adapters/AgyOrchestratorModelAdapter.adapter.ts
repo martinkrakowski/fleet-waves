@@ -408,6 +408,7 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
   }): Promise<OrchestratorModelResult> {
     // Held until the call has answered AND every step it started (brief writer, run, abort) has settled:
     // a late writer must never overwrite the brief of a second call. Refused at once, nothing started.
+    // The scope is the tool alone: the configuration has one host per tool, so the path names one directory.
     const lease = leaseScratchDirectory('agy', this.options.scratchDir);
     if (lease === null) {
       return this.unavailable('transport');

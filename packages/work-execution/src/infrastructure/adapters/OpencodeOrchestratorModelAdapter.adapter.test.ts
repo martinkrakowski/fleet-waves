@@ -669,4 +669,32 @@ describe('OpencodeOrchestratorModelAdapter bounds', () => {
       vi.useRealTimers();
     }
   });
+
+  it('counts every finished step: usage is known only when every step reported every field', async () => {
+    const full = (text?: string) => stream({ ...(text === undefined ? {} : { text }), inputTokens: 10, outputTokens: 2, costUsd: 0.5 });
+    const bare = (text?: string) => stream(text === undefined ? {} : { text });
+    const usageOf = async (steps: string[]) => {
+      const result = await makeAdapter({ executor: new FakeExecutor(() => success(steps.join(''))) }).ask(REQUEST);
+      if (result.kind !== 'answered') throw new Error('the tick did not answer');
+      return result.usage;
+    };
+    const unknown = { inputTokens: null, outputTokens: null, costUsd: null };
+    // No usage in the first, the middle or the last of three steps: unknown, never the partial sum.
+    for (const steps of [
+      [bare('A'), full(), full()],
+      [full('A'), bare(), full()],
+      [full('A'), full(), bare()],
+    ]) {
+      expect(await usageOf(steps)).toMatchObject(unknown);
+    }
+    // Every step reported everything: the sum.
+    expect(await usageOf([full('A'), full(), full()])).toMatchObject({ inputTokens: 30, outputTokens: 6, costUsd: 1.5 });
+    // No step finished at all: unknown.
+    const noStep = await makeAdapter({
+      executor: new FakeExecutor(() => success(`${JSON.stringify({ type: 'text', text: 'A' })}\n`)),
+    }).ask(REQUEST);
+    if (noStep.kind !== 'answered') throw new Error('the tick did not answer');
+    expect(noStep.usage).toMatchObject(unknown);
+  });
 });
+

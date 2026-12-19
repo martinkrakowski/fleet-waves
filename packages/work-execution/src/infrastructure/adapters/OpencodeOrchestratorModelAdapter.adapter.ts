@@ -411,9 +411,17 @@ function addToSum(sum: UsageSum, value: number | null): void {
   sum.total += value;
 }
 
+/** Whether the event closes a step: its usage, even an empty one, is that step's. */
+function isStepFinish(record: Record<string, unknown>): boolean {
+  const part = isPlainRecord(record['part']) ? record['part'] : null;
+  const types = [record['type'], part?.['type']];
+  return types.includes('step_finish') || types.includes('step-finish');
+}
+
 /**
  * One event's usage is one step: its containers describe the same step, so each field is read once per event,
- * and the steps are summed. A step that lacks a field makes that field unknown for the whole run.
+ * and the steps are summed. Every finished step counts, with or without usage; a step that lacks a field
+ * makes that field unknown for the whole run.
  */
 function readEventUsage(record: Record<string, unknown>, state: StreamState): void {
   const part = isPlainRecord(record['part']) ? record['part'] : null;
@@ -428,7 +436,7 @@ function readEventUsage(record: Record<string, unknown>, state: StreamState): vo
   const input = firstContainerNumber(containers, INPUT_TOKEN_KEYS);
   const output = firstContainerNumber(containers, OUTPUT_TOKEN_KEYS);
   const cost = firstContainerNumber(containers, COST_KEYS);
-  if (input === null && output === null && cost === null) return;
+  if (input === null && output === null && cost === null && !isStepFinish(record)) return;
   state.usageSteps += 1;
   addToSum(state.inputSum, input);
   addToSum(state.outputSum, output);
