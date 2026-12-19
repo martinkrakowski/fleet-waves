@@ -436,6 +436,48 @@ export interface ConductorReaperPolicy {
 /** How the conductor handles Tier 2 `premerge` status once an independent pre-merge review passes (CO21). */
 export type ConductorPremergeMode = 'human-gate' | 'auto-attest';
 
+/** The configured orchestrator-tick mode. Act is additionally gated by `actEnabled`. */
+export type ConductorOrchestratorTickMode = 'off' | 'shadow' | 'act';
+
+/** The runner tools that may own an orchestrator-tick scratch checkout. */
+export type ConductorOrchestratorTickTool = 'opencode' | 'agy';
+
+/** The per-tick action caps as written; every absent cap takes its default. */
+export interface ConductorOrchestratorTickCaps {
+  readonly dispatch?: number;
+  readonly stop?: number;
+  readonly resume?: number;
+  readonly close?: number;
+  readonly ack?: number;
+  readonly escalate?: number;
+}
+
+/** One runner host and the public-repository checkout used for tick scratch work. */
+export interface ConductorOrchestratorTickScratchEntry {
+  readonly host: string;
+  readonly cloneDir: string;
+}
+
+/** The per-tool scratch hosts as written. */
+export interface ConductorOrchestratorTickScratch {
+  readonly opencode?: ConductorOrchestratorTickScratchEntry;
+  readonly agy?: ConductorOrchestratorTickScratchEntry;
+}
+
+/** The v2 `policy.conductor.orchestratorTick` block as written; every field is optional. */
+export interface ConductorOrchestratorTickPolicy {
+  readonly mode?: ConductorOrchestratorTickMode;
+  readonly actEnabled?: boolean;
+  readonly everyPasses?: number;
+  readonly chain?: readonly string[];
+  readonly caps?: ConductorOrchestratorTickCaps;
+  readonly timeoutMinutes?: number;
+  readonly keepDays?: number;
+  readonly scratch?: ConductorOrchestratorTickScratch;
+  /** Absolute normalised directory holding operator-owned tick facts; absent means none. */
+  readonly operatorDir?: string;
+}
+
 /**
  * The v2 `policy.conductor` section as written (conductor plan §3.7, §3.9). Off unless
  * `enabled`; only `enabled` is required. It grants nothing by itself: forge actions still
@@ -465,6 +507,7 @@ export interface ConductorPolicy {
   readonly maxSeatParks?: number;
   /** Hours an approved work order may wait without a run before one attention item is raised (it is not released); 1..168, default 24. */
   readonly waitAttentionHours?: number;
+  readonly orchestratorTick?: ConductorOrchestratorTickPolicy;
   readonly reaper?: ConductorReaperPolicy;
   /** C2: how the conductor treats approved work orders that never get a run. */
   readonly workOrders?: ConductorWorkOrdersPolicy;
@@ -549,6 +592,31 @@ export interface ResolvedConductorReaperPolicy {
   readonly archive: ResolvedConductorReaperArchivePolicy;
 }
 
+/** The effective per-tick action caps: every field present. */
+export interface ResolvedConductorOrchestratorTickCaps {
+  readonly dispatch: number;
+  readonly stop: number;
+  readonly resume: number;
+  readonly close: number;
+  readonly ack: number;
+  readonly escalate: number;
+}
+
+/** The effective orchestrator-tick policy: every field present. */
+export interface ResolvedConductorOrchestratorTickPolicy {
+  readonly mode: ConductorOrchestratorTickMode;
+  readonly actEnabled: boolean;
+  readonly effectiveMode: ConductorOrchestratorTickMode;
+  readonly everyPasses: number;
+  readonly chain: readonly string[];
+  readonly caps: ResolvedConductorOrchestratorTickCaps;
+  readonly timeoutMinutes: number;
+  readonly keepDays: number;
+  readonly scratch: Readonly<Partial<Record<ConductorOrchestratorTickTool, ConductorOrchestratorTickScratchEntry>>>;
+  /** Null when no operator-owned tick directory is configured. */
+  readonly operatorDir: string | null;
+}
+
 /** The effective conductor policy: every field present (`resolveConductorPolicy`). */
 export interface ResolvedConductorPolicy {
   readonly enabled: boolean;
@@ -563,6 +631,7 @@ export interface ResolvedConductorPolicy {
   readonly maxSeatParks: number;
   /** Hours before a waiting approved work order raises an attention item (1..168, default 24). */
   readonly waitAttentionHours: number;
+  readonly orchestratorTick: ResolvedConductorOrchestratorTickPolicy;
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;
 }

@@ -4,7 +4,13 @@
  * typed refusal that echoes nothing.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
+
+import {
+  DOCTOR_CLEARABLE_INVARIANT_NUMBERS,
+  isDoctorClearAttentionKind,
+  type DoctorClearAttentionBody,
+} from '../../../application/ports/out/AttentionRecordPort.out-port.js';
 
 import { DOCTOR_ATTENTION_ACTOR, DoctorAttentionAdapter } from '../DoctorAttentionAdapter.adapter.js';
 
@@ -60,6 +66,14 @@ describe('DoctorAttentionAdapter', () => {
     }
   });
 
+  it('accepts invariant-doctor kinds INV1 through INV17', async () => {
+    for (let number = 1; number <= 17; number += 1) {
+      const { adapter, calls } = withDelegate({ outcome: 'raised' });
+      expect(await adapter.recordAttention({ ...BODY, kind: `invariant-doctor-inv${number}` as never })).toEqual({ outcome: 'raised' });
+      expect(calls).toHaveLength(1);
+    }
+  });
+
   it('maps a delegate refusal to its code and an unknown outcome to invalid-response', async () => {
     expect(await withDelegate({ outcome: 'refused', code: 'conflict', reason: 'free text' }).adapter.recordAttention(BODY)).toEqual({
       outcome: 'refused',
@@ -104,7 +118,9 @@ describe('DoctorAttentionAdapter', () => {
       [],
       { ...BODY, kind: 'other' },
       { ...BODY, kind: 'invariant-doctor' },
-      { ...BODY, kind: 'invariant-doctor-inv10' },
+      { ...BODY, kind: 'invariant-doctor-inv0' },
+      { ...BODY, kind: 'invariant-doctor-inv18' },
+      { ...BODY, kind: 'invariant-doctor-inv99' },
       { ...BODY, workOrderId: 'wo-1' },
       { ...BODY, subject: { kind: 'project', ref: 'other' } },
       { ...BODY, subject: { kind: 'run', ref: 'fleet-v2' } },
@@ -140,4 +156,130 @@ describe('DoctorAttentionAdapter', () => {
     expect(JSON.stringify(out)).not.toContain(FAKE_KEY);
     expect(JSON.stringify(await withDelegate({}).adapter.recordAttention({ ...BODY, summary: `use ${FAKE_KEY}` }))).not.toContain(FAKE_KEY);
   });
+});
+
+describe('DoctorAttentionAdapter clearAttention', () => {
+  function clearDelegate(answer: unknown) {
+    const calls: { request: unknown; via: string; actor: string }[] = [];
+    const adapter = new DoctorAttentionAdapter({
+      clearAttentionItem: async (request, via, actor) => {
+        calls.push({ request, via, actor });
+        if (typeof answer === 'function') return (answer as () => unknown)();
+        return answer;
+      },
+    });
+    return { adapter, calls };
+  }
+
+  it('clearAttention delegates resolve with reason resolved via machine as invariant-doctor for INV1..INV17', async () => {
+    for (const number of DOCTOR_CLEARABLE_INVARIANT_NUMBERS) {
+      const kind = `invariant-doctor-inv${number}` as const;
+      const { adapter, calls } = clearDelegate({ outcome: 'cleared', items: [] });
+      expect(await adapter.clearAttention?.({ projectId: 'fleet-v2', kind, subject: { kind: 'project', ref: 'fleet-v2' } })).toEqual({ outcome: 'cleared' });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toEqual({
+        request: {
+          action: 'resolve',
+          projectId: 'fleet-v2',
+          kind,
+          subject: { kind: 'project', ref: 'fleet-v2' },
+          reason: 'resolved',
+        },
+        via: 'machine',
+        actor: DOCTOR_ATTENTION_ACTOR,
+      });
+    }
+
+    for (const outcome of ['unchanged', 'not-found'] as const) {
+      const { adapter } = clearDelegate({ outcome });
+      expect(await adapter.clearAttention?.({ projectId: 'fleet-v2', kind: 'invariant-doctor-inv17', subject: { kind: 'project', ref: 'fleet-v2' } })).toEqual({ outcome });
+    }
+  });
+
+  it('clearAttention refuses invalid kind, mismatched subject, hostile body, missing delegate, and bad delegate answers without echoing', async () => {
+    const { adapter, calls } = clearDelegate({ outcome: 'cleared' });
+    const getter: Record<string, unknown> = {
+      projectId: 'fleet-v2',
+      kind: 'invariant-doctor-inv1',
+      subject: { kind: 'project', ref: 'fleet-v2' },
+    };
+    Object.defineProperty(getter, 'projectId', { enumerable: true, get() { throw new Error('boom'); } });
+    const polluted: Record<string, unknown> = {
+      projectId: 'fleet-v2',
+      kind: 'invariant-doctor-inv1',
+      subject: { kind: 'project', ref: 'fleet-v2' },
+    };
+    Object.defineProperty(polluted, 'constructor', { enumerable: true, value: 1, configurable: true });
+    const badBodies: unknown[] = [
+      null,
+      undefined,
+      1,
+      true,
+      'body',
+      [],
+      { projectId: 'fleet-v2', kind: 'invariant-doctor-inv0', subject: { kind: 'project', ref: 'fleet-v2' } },
+      { projectId: 'fleet-v2', kind: 'invariant-doctor-inv18', subject: { kind: 'project', ref: 'fleet-v2' } },
+      { projectId: 'fleet-v2', kind: 'invariant-doctor-inv99', subject: { kind: 'project', ref: 'fleet-v2' } },
+      { projectId: 'fleet-v2', kind: 'invariant-doctor-inv1', subject: { kind: 'project', ref: 'other' } },
+      { projectId: 'fleet-v2', kind: 'invariant-doctor-inv1', subject: { kind: 'run', ref: 'fleet-v2' } },
+      { projectId: 'fleet-v2', kind: 'invariant-doctor-inv1', subject: { kind: 'project', ref: 'fleet-v2' }, extra: 1 },
+      getter,
+      new Proxy({ projectId: 'fleet-v2', kind: 'invariant-doctor-inv1', subject: { kind: 'project', ref: 'fleet-v2' } }, {}),
+      polluted,
+    ];
+    for (const body of badBodies) {
+      expect(await adapter.clearAttention?.(body as never)).toMatchObject({ outcome: 'refused' });
+    }
+    expect(calls).toHaveLength(0);
+
+    expect(await new DoctorAttentionAdapter({}).clearAttention?.({ projectId: 'fleet-v2', kind: 'invariant-doctor-inv1', subject: { kind: 'project', ref: 'fleet-v2' } })).toEqual({
+      outcome: 'refused',
+      reasonCode: 'not-configured',
+    });
+    const throwing = new DoctorAttentionAdapter({ clearAttentionItem: async () => { throw new Error(`boom ${FAKE_KEY}`); } });
+    expect(await throwing.clearAttention?.({ projectId: 'fleet-v2', kind: 'invariant-doctor-inv1', subject: { kind: 'project', ref: 'fleet-v2' } })).toEqual({
+      outcome: 'refused',
+      reasonCode: 'delegate-failed',
+    });
+    for (const answer of [{}, null, 'cleared', 7, [], { outcome: 'invented' }, { outcome: 'refused' }, { outcome: 'refused', code: 'bad code' }]) {
+      const result = await clearDelegate(answer).adapter.clearAttention?.({ projectId: 'fleet-v2', kind: 'invariant-doctor-inv1', subject: { kind: 'project', ref: 'fleet-v2' } });
+      expect(result?.outcome).toBe('refused');
+      if (result?.outcome === 'refused') expect(['refused', 'invalid-response']).toContain(result.reasonCode);
+    }
+    const refused = await clearDelegate({ outcome: 'refused', code: 'conflict', reason: `leak ${FAKE_KEY}` }).adapter.clearAttention?.({ projectId: 'fleet-v2', kind: 'invariant-doctor-inv1', subject: { kind: 'project', ref: 'fleet-v2' } });
+    expect(refused).toEqual({ outcome: 'refused', reasonCode: 'conflict' });
+    expect(JSON.stringify(refused)).not.toContain(FAKE_KEY);
+  });
+
+describe('clearable kind source', () => {
+  it('the clear body kind is closed to inv1..inv17 in type and in the one runtime check', async () => {
+    expectTypeOf<DoctorClearAttentionBody['kind']>().toEqualTypeOf<
+      | 'invariant-doctor-inv1' | 'invariant-doctor-inv2' | 'invariant-doctor-inv3' | 'invariant-doctor-inv4'
+      | 'invariant-doctor-inv5' | 'invariant-doctor-inv6' | 'invariant-doctor-inv7' | 'invariant-doctor-inv8'
+      | 'invariant-doctor-inv9' | 'invariant-doctor-inv10' | 'invariant-doctor-inv11' | 'invariant-doctor-inv12'
+      | 'invariant-doctor-inv13' | 'invariant-doctor-inv14' | 'invariant-doctor-inv15' | 'invariant-doctor-inv16'
+      | 'invariant-doctor-inv17'
+    >();
+    expect(DOCTOR_CLEARABLE_INVARIANT_NUMBERS).toHaveLength(17);
+    const table: ReadonlyArray<readonly [unknown, boolean]> = [
+      ['invariant-doctor-inv0', false],
+      ['invariant-doctor-inv1', true],
+      ['invariant-doctor-inv17', true],
+      ['invariant-doctor-inv18', false],
+      ['invariant-doctor-inv01', false],
+      ['landing-review-stale-0123456789ab-12', false],
+      [undefined, false],
+      [17, false],
+    ];
+    for (const [kind, expected] of table) expect(isDoctorClearAttentionKind(kind)).toBe(expected);
+    const delegate = new DoctorAttentionAdapter({ clearAttentionItem: async () => ({ outcome: 'cleared' }) });
+    expect(
+      await delegate.clearAttention?.({
+        projectId: 'fleet-v2',
+        kind: 'landing-review-stale-0123456789ab-12',
+        subject: { kind: 'project', ref: 'fleet-v2' },
+      } as never),
+    ).toMatchObject({ outcome: 'refused' });
+  });
+});
 });
