@@ -4,6 +4,10 @@
  * clock, the TTL and the start of the current non-halted window. The wait is measured from the
  * later of the order's last update and `windowStartIso` (the last halt change), so time spent
  * halted never counts. An unreadable timestamp never expires an order (fail closed).
+ *
+ * `hasDeadPrerequisite` names a wait that can never end: a prerequisite that is missing, or stopped
+ * (terminal, unmerged) with no newer work order for the same plan, lane and task. A prerequisite that
+ * a later work order took over under the same lineage is not dead (fail closed on an unreadable clock).
  */
 import type { WorkOrderRecord } from './execution-records.js';
 
@@ -75,4 +79,71 @@ export function isSupersedableRunlessOrder(
   }
   const updated = Date.parse(order.updatedAtIso);
   return Number.isFinite(updated) && updated <= nowMs && nowMs - updated >= minAgeMinutes * 60_000;
+}
+
+function samePlan(left: WorkOrderRecord, right: WorkOrderRecord): boolean {
+  if (left.projectId !== right.projectId) {
+    return false;
+  }
+  const a = left.planRef;
+  const b = right.planRef;
+  if (a === undefined || b === undefined) {
+    return a === b;
+  }
+  return a.projectId === b.projectId && a.planId === b.planId && a.laneId === b.laneId;
+}
+
+/**
+ * A successor of `prerequisite`: a work order that supersedes it, or one for the same plan, lane and task that is
+ * created after it or is not yet terminal (whatever its timestamp says). `dependentId` is never its own successor.
+ */
+function hasNewerWorkOrder(prerequisite: WorkOrderRecord, workOrders: readonly WorkOrderRecord[], dependentId: string): boolean {
+  const created = Date.parse(prerequisite.createdAtIso);
+  return workOrders.some((other) => {
+    if (other.id === prerequisite.id || other.id === dependentId) {
+      return false;
+    }
+    if (other.supersedesWorkOrderId === prerequisite.id) {
+      return true;
+    }
+    if (other.taskId !== prerequisite.taskId || other.laneId !== prerequisite.laneId || !samePlan(other, prerequisite)) {
+      return false;
+    }
+    if (other.state !== 'merged' && other.state !== 'stopped') {
+      return true;
+    }
+    const otherCreated = Date.parse(other.createdAtIso);
+    return !Number.isFinite(created) || !Number.isFinite(otherCreated) || otherCreated > created;
+  });
+}
+
+/**
+ * The dead-wait verdict for `order`. `dead` is false while every prerequisite is live, merged or has a successor.
+ * `stoppedAtIso` is the latest `updatedAtIso` among the dead stopped prerequisites (absent when every dead one is
+ * missing): the TTL of a dead wait runs from it too, so a successor can be registered first. An unreadable value
+ * is returned as is and fails closed in `expiredApprovedWorkOrders`.
+ */
+export function deadWaitOf(
+  order: WorkOrderRecord,
+  workOrders: readonly WorkOrderRecord[],
+): { readonly dead: boolean; readonly stoppedAtIso?: string } {
+  let dead = false;
+  let latest: string | undefined;
+  for (const prerequisiteId of order.prerequisiteWorkOrderIds ?? []) {
+    const prerequisite = workOrders.find((candidate) => candidate.id === prerequisiteId);
+    if (prerequisite === undefined) {
+      dead = true;
+    } else if (prerequisite.state === 'stopped' && !hasNewerWorkOrder(prerequisite, workOrders, order.id)) {
+      dead = true;
+      if (latest === undefined || !(Date.parse(prerequisite.updatedAtIso) <= Date.parse(latest))) {
+        latest = prerequisite.updatedAtIso;
+      }
+    }
+  }
+  return latest === undefined ? { dead } : { dead, stoppedAtIso: latest };
+}
+
+/** True when any prerequisite of `order` is a dead wait: missing, or stopped with no successor. */
+export function hasDeadPrerequisite(order: WorkOrderRecord, workOrders: readonly WorkOrderRecord[]): boolean {
+  return deadWaitOf(order, workOrders).dead;
 }
