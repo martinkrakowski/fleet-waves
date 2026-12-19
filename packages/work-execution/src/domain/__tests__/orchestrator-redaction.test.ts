@@ -8,6 +8,7 @@ import {
 const samples: ReadonlyArray<{
   readonly rule: string;
   readonly value: string;
+  readonly marker?: string;
 }> = [
   {
     rule: 'bearer-token',
@@ -68,10 +69,12 @@ const samples: ReadonlyArray<{
   {
     rule: 'password-assignment',
     value: `service-${'password'}${': "opaque-value"'}`,
+    marker: 'service-password=[redacted]',
   },
   {
     rule: 'token-assignment',
     value: `service-${'token'}${': "opaque-value"'}`,
+    marker: 'service-token=[redacted]',
   },
   {
     rule: 'basic-auth-url',
@@ -93,6 +96,27 @@ const samples: ReadonlyArray<{
     rule: 'email-address',
     value: `lane-${'tester@example.test'}`,
   },
+  {
+    rule: 'authorization-header',
+    value: `Author${'ization: Bearer '}${'A'.repeat(24)}`,
+  },
+  {
+    rule: 'gitlab-token',
+    value: `gl${'pat-'}${'A'.repeat(24)}`,
+  },
+  {
+    rule: 'credential-assignment',
+    value: ['client_', 'credential', '=', 'opaque-value'].join(''),
+    marker: 'client_credential=[redacted]',
+  },
+  {
+    rule: 'long-hex',
+    value: 'a'.repeat(32),
+  },
+  {
+    rule: 'long-opaque-blob',
+    value: `run-${'A1'.repeat(13)}wo-fleet-v2-parser-testC3${'d'.repeat(22)}`,
+  },
 ];
 
 describe('orchestrator redaction', () => {
@@ -105,7 +129,7 @@ describe('orchestrator redaction', () => {
       const result = redactOrchestratorText(sample.value, 4096);
 
       expect(result.text).not.toContain(sample.value);
-      expect(result.text).toContain(`[redacted:${sample.rule}]`);
+      expect(result.text).toContain(sample.marker ?? `[redacted:${sample.rule}]`);
       expect(result.redactions).toBeGreaterThan(0);
       expect(result.truncated).toBe(false);
       expect(ORCHESTRATOR_REDACTION_RULES.some((rule) => rule.name === sample.rule)).toBe(true);
@@ -221,6 +245,14 @@ describe('orchestrator redaction', () => {
     }
   });
 
+  it('refuses input larger than the one-megabyte scan bound', () => {
+    expect(redactOrchestratorText('x'.repeat(1024 * 1024 + 1), 4096)).toEqual({
+      text: '',
+      redactions: 0,
+      truncated: true,
+    });
+  });
+
   it('refuses text that is not a string without throwing', () => {
     for (const value of [null, undefined, 7, {}, []]) {
       expect(redactOrchestratorText(value as never, 64)).toEqual({
@@ -228,6 +260,202 @@ describe('orchestrator redaction', () => {
         redactions: 0,
         truncated: true,
       });
+    }
+  });
+
+  it('redacts the additional key, token and header shapes and never echoes them', () => {
+    const material = 'A'.repeat(24);
+    const samples = [
+      { rule: 'openai-style-key', value: `pk${'-'}${material}` },
+      { rule: 'openai-style-key', value: `rk${'-'}${material}` },
+      { rule: 'gitlab-token', value: `gl${'pat-'}${material}` },
+      { rule: 'slack-token', value: `xox${'s-'}${material}` },
+      { rule: 'authorization-header', value: `Author${'ization: Bearer '}${material}` },
+      { rule: 'authorization-header', value: `Proxy-Author${'ization='}${material}` },
+      {
+        rule: 'private-key-block',
+        value: `-----BEGIN ${'RSA '}PRIVATE KEY-----\n${'x'.repeat(32)}`,
+      },
+    ];
+
+    for (const sample of samples) {
+      const result = redactOrchestratorText(sample.value, 4096);
+
+      expect(result.text).not.toContain(sample.value);
+      expect(result.text).not.toContain(material);
+      expect(result.text).toContain(`[redacted:${sample.rule}]`);
+      expect(result.redactions).toBe(1);
+      expect(result.truncated).toBe(false);
+    }
+  });
+
+  it('redacts a generic assignment whose name contains a credential word', () => {
+    const names = [
+      ['client', 'secret'].join('_'),
+      ['client', 'token'].join('_'),
+      ['client', 'password'].join('_'),
+      ['client', 'passwd'].join('_'),
+      ['client', 'api', 'key'].join('_'),
+      ['client', 'private', 'key'].join('_'),
+      ['client', 'credential'].join('_'),
+      ['client', 'auth'].join('_'),
+    ];
+
+    for (const name of names) {
+      const secret = ['opaque', 'value'].join('-');
+      const result = redactOrchestratorText(`${name}=${secret}`, 4096);
+
+      expect(result.text).not.toContain(secret);
+      expect(result.text).toBe(`${name}=[redacted]`);
+      expect(result.redactions).toBe(1);
+      expect(result.truncated).toBe(false);
+    }
+
+    const alreadyRedacted = redactOrchestratorText('client_secret=[redacted]', 4096);
+    expect(alreadyRedacted.text).toBe('client_secret=[redacted]');
+    expect(alreadyRedacted.redactions).toBe(0);
+  });
+
+  it('redacts long hex values except a labelled commit id and the id shapes', () => {
+    const unlabelled = 'a'.repeat(32);
+    const labelled = 'b'.repeat(40);
+    const tooLongLabel = 'c'.repeat(41);
+    const runId = `run-${'d'.repeat(40)}`;
+    const workOrderId = `wo-${'e'.repeat(40)}`;
+    const attemptId = `att-${'f'.repeat(40)}`;
+    const fullAttemptId = `attempt-${'1'.repeat(40)}`;
+
+    const result = redactOrchestratorText(
+      `${unlabelled} sha=${labelled} sha=${tooLongLabel} ${runId} ${workOrderId} ${attemptId} ${fullAttemptId}`,
+      4096,
+    );
+
+    expect(result.text).not.toContain(unlabelled);
+    expect(result.text).not.toContain(tooLongLabel);
+    expect(result.text).toContain(`sha=${labelled}`);
+    expect(result.text).toContain(runId);
+    expect(result.text).toContain(workOrderId);
+    expect(result.text).toContain(attemptId);
+    expect(result.text).toContain(fullAttemptId);
+    expect(result.text).toContain('[redacted:long-hex]');
+    expect(result.redactions).toBe(2);
+    expect(result.truncated).toBe(false);
+  });
+
+  it('redacts a long opaque blob but keeps known run and work order ids inside it', () => {
+    const runId = `run-${'A1'.repeat(13)}`;
+    const workOrderId = 'wo-fleet-v2-parser-test';
+    const secret = `C3${'d'.repeat(22)}`;
+    const blob = `${runId}${workOrderId}${secret}`;
+
+    const result = redactOrchestratorText(blob, 4096);
+
+    expect(result.text).not.toContain(blob);
+    expect(result.text).not.toContain(secret);
+    expect(result.text).toContain(runId);
+    expect(result.text).toContain(workOrderId);
+    expect(result.text).toContain('[redacted:long-opaque-blob]');
+    expect(result.redactions).toBe(1);
+    expect(result.truncated).toBe(false);
+
+    const shortTail = `C3${'d'.repeat(17)}`;
+    const shortBlob = `${runId}${workOrderId}${shortTail}`;
+    const shortResult = redactOrchestratorText(shortBlob, 4096);
+    expect(shortResult.text).toBe(shortBlob);
+    expect(shortResult.redactions).toBe(0);
+  });
+
+  it('removes control bytes before any rule runs', () => {
+    const nul = String.fromCharCode(0);
+    const token = `gl${'pat-'}${'A'.repeat(24)}`;
+
+    const plain = redactOrchestratorText(`before${nul}after`, 4096);
+    expect(plain.text).toBe('beforeafter');
+    expect(plain.redactions).toBe(0);
+    expect(plain.truncated).toBe(false);
+
+    const matched = redactOrchestratorText(`${nul}${token}`, 4096);
+    expect(matched.text).not.toContain(token);
+    expect(matched.text).toContain('[redacted:gitlab-token]');
+    expect(matched.redactions).toBe(1);
+  });
+
+  it('finishes every new rule within the linear bound on near-match input', () => {
+    const nearMatch = [
+      `pk${'-'}${'A'.repeat(15)}`,
+      `rk${'-'}${'B'.repeat(15)}`,
+      `gl${'pat-'}${'C'.repeat(15)}`,
+      `xox${'s-'}${'D'.repeat(9)}`,
+      `Author${'ization'}`,
+      ['client', 'secret'].join('_') + '=',
+      'e'.repeat(31),
+      `F${'g'.repeat(38)}`,
+    ].join(' ');
+    const input = Array.from({ length: 500 }, () => nearMatch).join('\n');
+
+    const startedAt = Date.now();
+    const result = redactOrchestratorText(input, 1024 * 1024);
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(result.text.length).toBeGreaterThan(0);
+    expect(elapsedMs).toBeLessThan(3000);
+  });
+
+  it('redacts a token glued to a word character', () => {
+    const material = 'A'.repeat(24);
+    const token = `sk${'-'}${material}`;
+    const text = `x_${token}`;
+
+    const result = redactOrchestratorText(text, 4096);
+
+    expect(result.text).not.toContain(material);
+    expect(result.text).toBe(`x_[redacted:openai-style-key]`);
+    expect(result.redactions).toBe(1);
+  });
+
+  it('redacts only the matched span and keeps the surrounding prose', () => {
+    const homePath = `/home/${'lane'}`;
+    const email = `${'lane.tester'}@example.test`;
+    const text = `before ${email}. after ${homePath}) and ${homePath}: done`;
+
+    const result = redactOrchestratorText(text, 4096);
+
+    expect(result.text).toBe(
+      'before [redacted:email-address]. after [redacted:home-path]) and [redacted:home-path]: done',
+    );
+    expect(result.redactions).toBe(3);
+    expect(result.truncated).toBe(false);
+  });
+
+  it('keeps a long credential-free URL', () => {
+    const url = `https://example.test/${'Ab3'.repeat(50)}`;
+
+    const result = redactOrchestratorText(url, 4096);
+
+    expect(result.text).toBe(url);
+    expect(result.redactions).toBe(0);
+    expect(result.truncated).toBe(false);
+  });
+
+  it('redacts a token in the user part of a URL, in a quoted pair and after a colon', () => {
+    const material = 'A'.repeat(24);
+    const token = `sk${'-'}${material}`;
+    const secret = ['opaque', 'value'].join('-');
+    const jsonKey = ['pass', 'word'].join('');
+    const json = JSON.stringify({ [jsonKey]: secret });
+    const colonName = ['API', 'KEY'].join('_');
+
+    for (const value of [
+      `https://${token}@example.test`,
+      json,
+      `${colonName}: ${secret}`,
+    ]) {
+      const result = redactOrchestratorText(value, 4096);
+
+      expect(result.text).not.toContain(material);
+      expect(result.text).not.toContain(secret);
+      expect(result.redactions).toBeGreaterThan(0);
+      expect(result.truncated).toBe(false);
     }
   });
 });

@@ -25,6 +25,12 @@ export interface OrchestratorRedactionRule {
   readonly failOnLongName?: boolean;
   /** The match starts a URL whose credential fields are consumed by the bounded URL scanner. */
   readonly credentialUrl?: boolean;
+  /** The assignment keeps its name and replaces only its value. */
+  readonly preserveAssignmentName?: boolean;
+  /** The assignment skips a value that is already redacted. */
+  readonly skipRedactedValue?: boolean;
+  /** A bounded scanner with a rule-specific shape. */
+  readonly scanner?: 'authorization' | 'long-hex' | 'long-opaque';
 }
 
 /** The result of redacting one bounded piece of text. */
@@ -53,6 +59,8 @@ function frozenAssignmentRule(
   namePattern: RegExp,
   failOnLongName = true,
   operatorPattern: RegExp = /(?==)/,
+  preserveAssignmentName = false,
+  skipRedactedValue = false,
 ): OrchestratorRedactionRule {
   return Object.freeze({
     name,
@@ -60,50 +68,81 @@ function frozenAssignmentRule(
     assignment: true,
     assignmentName: Object.freeze(namePattern),
     failOnLongName,
+    ...(preserveAssignmentName ? { preserveAssignmentName: true } : {}),
+    ...(skipRedactedValue ? { skipRedactedValue: true } : {}),
   });
 }
 
 function frozenCredentialUrlRule(name: string, pattern: RegExp): OrchestratorRedactionRule {
-  return Object.freeze({ name, pattern: Object.freeze(pattern), credentialUrl: true });
+  return Object.freeze({
+    name,
+    pattern: Object.freeze(pattern),
+    credentialUrl: true,
+  });
+}
+
+function frozenScannerRule(
+  name: string,
+  pattern: RegExp,
+  scanner: 'authorization' | 'long-hex' | 'long-opaque',
+): OrchestratorRedactionRule {
+  return Object.freeze({ name, pattern: Object.freeze(pattern), scanner });
 }
 
 /**
  * The complete rule set. Names shared with `scripts/lane-diff-check.sh` keep
  * the same spelling there; `home-path` is the broader rule required for an
  * orchestrator snapshot.
+ *
+ * A token prefix may follow an underscore or a digit. The explicit lookbehind
+ * rejects a preceding letter, so ordinary words do not turn their suffixes
+ * into token matches.
  */
 export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] = Object.freeze([
-  frozenRule('bearer-token', /\bBearer[ \t]{1,64}[A-Za-z0-9._~+/=-]{8,512}/i, /[A-Za-z0-9._~+/=-]/),
-  frozenRule('github-token', /\bgh[pousr]_[A-Za-z0-9]{20,512}/, /[A-Za-z0-9]/),
-  frozenRule('github-fine-grained-token', /\bgithub_pat_[A-Za-z0-9_]{20,1024}/, /[A-Za-z0-9_]/),
-  frozenRule('aws-access-key', /\bAKIA[0-9A-Z]{16}/, /[0-9A-Z]/),
+  frozenScannerRule('authorization-header', /(?<![A-Za-z])(?:proxy-)?authorization/i, 'authorization'),
+  frozenRule('bearer-token', /(?<![A-Za-z])Bearer[ \t]{1,64}[A-Za-z0-9._~+/=-]{8,512}/i, /[A-Za-z0-9._~+/=-]/),
+  frozenRule('github-token', /(?<![A-Za-z])gh[pousr]_[A-Za-z0-9]{16,512}/, /[A-Za-z0-9]/),
+  frozenRule('github-fine-grained-token', /(?<![A-Za-z])github_pat_[A-Za-z0-9_]{16,1024}/, /[A-Za-z0-9_]/),
+  frozenRule('gitlab-token', /(?<![A-Za-z])glpat-[A-Za-z0-9_-]{16,512}/, /[A-Za-z0-9_-]/),
+  frozenRule('aws-access-key', /(?<![A-Za-z])AKIA[0-9A-Z]{16}/, /[0-9A-Z]/),
   frozenRule(
     'private-key-block',
     /-----BEGIN(?: [A-Z]{1,32})? PRIVATE KEY-----(?:[\s\S]{0,65536}?-----END(?: [A-Z]{1,32})? PRIVATE KEY-----|[\s\S]{0,65536})/i,
     /[\s\S]/,
     /-----END(?: [A-Z]{1,32})? PRIVATE KEY-----$/,
   ),
-  frozenRule('google-oauth-access-token', /\bya29\.[A-Za-z0-9_-]{20,512}/, /[A-Za-z0-9_-]/),
-  frozenRule('google-api-key', /\bAIza[0-9A-Za-z_-]{30,512}/, /[0-9A-Za-z_-]/),
-  frozenRule('openrouter-key', /\bsk-or-v1-[0-9a-f]{20,512}/, /[0-9a-f]/),
-  frozenRule('openai-style-key', /\bsk-[A-Za-z0-9_-]{20,512}/, /[A-Za-z0-9_-]/),
-  frozenRule('slack-token', /\bxox[abpr]-[A-Za-z0-9-]{10,512}/, /[A-Za-z0-9-]/),
-  frozenRule('jwt', /\beyJ[A-Za-z0-9_-]{20,512}(?:\.[A-Za-z0-9_-]{10,512}){0,2}/, /[A-Za-z0-9_-]/),
+  frozenRule('google-oauth-access-token', /(?<![A-Za-z])ya29\.[A-Za-z0-9_-]{20,512}/, /[A-Za-z0-9_-]/),
+  frozenRule('google-api-key', /(?<![A-Za-z])AIza[0-9A-Za-z_-]{30,512}/, /[0-9A-Za-z_-]/),
+  frozenRule('openrouter-key', /(?<![A-Za-z])sk-or-v1-[0-9a-f]{20,512}/, /[0-9a-f]/),
+  frozenRule('openai-style-key', /(?<![A-Za-z])(?:sk|pk|rk)-[A-Za-z0-9_-]{16,512}/, /[A-Za-z0-9_-]/),
+  frozenRule('slack-token', /(?<![A-Za-z])xox[abprs-][A-Za-z0-9-]{10,512}/, /[A-Za-z0-9-]/),
+  frozenRule('jwt', /(?<![A-Za-z])eyJ[A-Za-z0-9_-]{20,512}(?:\.[A-Za-z0-9_-]{10,512}){0,2}/, /[A-Za-z0-9_-]/),
   frozenRule(
     'ssh-public-key-material',
-    /\bssh-(?:rsa|ed25519|dss|ecdsa) AAAA[A-Za-z0-9+/]{20,1024}/i,
+    /(?<![A-Za-z])ssh-(?:rsa|ed25519|dss|ecdsa) AAAA[A-Za-z0-9+/]{20,1024}/i,
     /[A-Za-z0-9+/=]/,
   ),
   frozenRule('agy-oauth-file', new RegExp(`\\bantigravity-${'oauth'}-token\\b`, 'i')),
   frozenAssignmentRule('opencode-server-password', /^OPENCODE_SERVER_PASSWORD$/, false),
-  frozenAssignmentRule('secret-env-assignment', /(?:TOKEN|SECRET|PASSWORD|KEY)/i),
-  frozenAssignmentRule('password-assignment', /PASSWORD/i, true, /(?=[=:])/),
-  frozenAssignmentRule('token-assignment', /TOKEN/i, true, /(?=[=:])/),
+  frozenAssignmentRule('secret-env-assignment', /(?:_KEY|_SECRET|_TOKEN|_PASSWORD|_PASS)$/),
+  frozenAssignmentRule('password-assignment', /PASSWORD/i, true, /(?=[=:])/, true),
+  frozenAssignmentRule('token-assignment', /TOKEN/i, true, /(?=[=:])/, true),
+  frozenAssignmentRule(
+    'credential-assignment',
+    /(?:secret|token|password|passwd|api[\s_-]*key|private[\s_-]*key|credential|auth)/i,
+    true,
+    /(?=[=:])/,
+    true,
+    true,
+  ),
   frozenCredentialUrlRule('basic-auth-url', /:\/\//),
+  frozenScannerRule('long-hex', /[0-9A-Fa-f]{32,512}/, 'long-hex'),
+  frozenScannerRule('long-opaque-blob', /[A-Za-z0-9+/_-]{40,512}={0,2}/, 'long-opaque'),
   // The user name keeps its dots (`lane.tester`), so a dotted home path is
-  // one match and not a match that stops at the dot.
-  frozenRule('home-path', /\/home\/[A-Za-z0-9._-]{1,64}(?:\/[^\s"'<>]{0,1024})?/i, /[^\s"'<>]/),
-  frozenRule('email-address', /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\b/i, /[A-Za-z0-9._%+-]/),
+  // one match and not a match that stops at the dot. A closing parenthesis or
+  // colon ends the path instead of being consumed as prose.
+  frozenRule('home-path', /\/home\/[A-Za-z0-9._-]{1,64}(?:\/[^\s"'<>():)]*)?/i, /[^\s"'<>():)]/),
+  frozenRule('email-address', /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\b/i),
 ]);
 
 const INVALID_REDACTION_RESULT: OrchestratorRedactionResult = Object.freeze({
@@ -111,6 +150,9 @@ const INVALID_REDACTION_RESULT: OrchestratorRedactionResult = Object.freeze({
   redactions: 0,
   truncated: true,
 });
+
+/** The largest caller input scanned in one pass. */
+const MAX_REDACTION_INPUT_LENGTH = 1024 * 1024;
 
 /** Whether a bounded match stopped while the credential shape could continue. */
 function isOverlongMatch(rule: OrchestratorRedactionRule, text: string, match: RegExpExecArray): boolean {
@@ -132,6 +174,7 @@ const MAX_ASSIGNMENT_SPACES = 64;
 interface AssignmentHeader {
   readonly name: string;
   readonly nameStart: number;
+  readonly nameEnd: number;
   readonly valueStart: number;
   readonly overlong: boolean;
 }
@@ -146,41 +189,64 @@ function isAssignmentWhitespace(character: string): boolean {
   return character === ' ' || character === '\t' || character === '\r' || character === '\n';
 }
 
-/** Whether a character may occur in an environment-variable name. */
+/** Whether a character may occur in an environment-variable or field name. */
 function isAssignmentNameCharacter(character: string): boolean {
-  return /[A-Za-z0-9_.-]/.test(character);
+  return /[A-Za-z0-9_. -]/.test(character);
 }
 
 /**
- * Reads the bounded name before one equals sign. A name longer than the bound
- * is marked overlong so a sensitive-assignment rule can fail the text closed.
+ * Reads the bounded name before one assignment operator. A quoted JSON name
+ * keeps both quotes for display while the rule matches only its inner text.
  */
-function readAssignmentHeader(text: string, equalsIndex: number): AssignmentHeader {
-  let index = equalsIndex - 1;
+function readAssignmentHeader(text: string, operatorIndex: number): AssignmentHeader {
+  let index = operatorIndex - 1;
   let spaces = 0;
   while (index >= 0 && (text.charAt(index) === ' ' || text.charAt(index) === '\t')) {
     index -= 1;
     spaces += 1;
   }
-  const nameEnd = index + 1;
+
+  const closingQuote = text.charAt(index) === '"' || text.charAt(index) === "'";
+  const closingQuoteIndex = closingQuote ? index : -1;
+  if (closingQuote) {
+    index -= 1;
+  }
+
+  const scannedNameEnd = index + 1;
   let nameLength = 0;
   while (index >= 0 && isAssignmentNameCharacter(text.charAt(index))) {
     index -= 1;
     nameLength += 1;
     if (nameLength > MAX_ASSIGNMENT_NAME_LENGTH) {
-      return { name: '', nameStart: index + 1, valueStart: equalsIndex + 1, overlong: true };
+      return {
+        name: '',
+        nameStart: index + 1,
+        nameEnd: index + 1,
+        valueStart: operatorIndex + 1,
+        overlong: true,
+      };
     }
   }
-  const nameStart = index + 1;
-  let valueStart = equalsIndex + 1;
+
+  const scannedNameStart = index + 1;
+  const name = text.slice(scannedNameStart, scannedNameEnd);
+  let nameStart = scannedNameStart;
+  let nameEnd = scannedNameEnd;
+  if (closingQuote && text.charAt(index) === text.charAt(closingQuoteIndex)) {
+    nameStart = index;
+    nameEnd = closingQuoteIndex + 1;
+  }
+
+  let valueStart = operatorIndex + 1;
   let valueSpaces = 0;
   while (valueStart < text.length && (text.charAt(valueStart) === ' ' || text.charAt(valueStart) === '\t')) {
     valueStart += 1;
     valueSpaces += 1;
   }
   return {
-    name: text.slice(nameStart, nameEnd),
+    name,
     nameStart,
+    nameEnd,
     valueStart,
     overlong: spaces > MAX_ASSIGNMENT_SPACES || valueSpaces > MAX_ASSIGNMENT_SPACES,
   };
@@ -257,14 +323,15 @@ function consumeUnquotedAssignmentValue(text: string, start: number): Assignment
     index += 1;
     count += 1;
   }
-  const overlong = index < text.length && count === MAX_ASSIGNMENT_VALUE_LENGTH && !isAssignmentWhitespace(text.charAt(index));
+  const overlong =
+    index < text.length && count === MAX_ASSIGNMENT_VALUE_LENGTH && !isAssignmentWhitespace(text.charAt(index));
   return { end: index, overlong };
 }
 
 /**
  * Consumes one assignment value without running past its bound. A quoted value
- * includes its closing quote, may contain spaces and treats an escaped quote as
- * content. An overlong value is reported so the caller can fail closed.
+ * includes its closing quote, may contain spaces and treats an escaped quote
+ * as content. An overlong value is reported so the caller can fail closed.
  */
 function consumeAssignmentValue(text: string, start: number): AssignmentValue {
   const quote = text.charAt(start);
@@ -274,10 +341,18 @@ function consumeAssignmentValue(text: string, start: number): AssignmentValue {
   return consumeUnquotedAssignmentValue(text, start);
 }
 
+/** Whether an assignment value is already one of the redaction markers. */
+function isRedactedAssignmentValue(text: string, start: number, end: number): boolean {
+  const raw = text.slice(start, end).trim();
+  const withoutQuote = raw.startsWith('"') || raw.startsWith("'") ? raw.slice(1) : raw;
+  return withoutQuote.startsWith('[redacted');
+}
+
 const MAX_URL_SCHEME_LENGTH = 64;
 const MAX_URL_USERNAME_LENGTH = 128;
 const MAX_URL_PASSWORD_LENGTH = 256;
 const MAX_URL_REMAINDER_LENGTH = 1024;
+const MAX_URL_SEARCH_LENGTH = 4096;
 
 interface CredentialUrl {
   readonly end: number;
@@ -312,41 +387,6 @@ function readUrlScheme(text: string, markerIndex: number): UrlScheme {
   return { start, valid, overlong: false };
 }
 
-/** One URL segment, read up to its delimiter. */
-interface UrlSegment {
-  /** The index of the delimiter, or the end of the text. */
-  readonly end: number;
-  /** Whether the delimiter was found before the text ended. */
-  readonly found: boolean;
-  /** Whether the segment ran past its bound. */
-  readonly overlong: boolean;
-}
-
-/**
- * Consumes one URL segment up to its delimiter. A segment that holds
- * whitespace is not part of a URL; a segment longer than its bound is
- * overlong and fails the caller closed.
- */
-function consumeUrlSegment(text: string, start: number, delimiter: string, maxLength: number): UrlSegment {
-  let index = start;
-  let length = 0;
-  while (index < text.length) {
-    const character = text.charAt(index);
-    if (character === delimiter) {
-      break;
-    }
-    if (isAssignmentWhitespace(character)) {
-      return { end: index, found: false, overlong: false };
-    }
-    index += 1;
-    length += 1;
-    if (length > maxLength) {
-      return { end: index, found: false, overlong: true };
-    }
-  }
-  return { end: index, found: index < text.length, overlong: false };
-}
-
 /** The remainder of one URL, read up to the first whitespace. */
 interface UrlRemainder {
   readonly end: number;
@@ -368,26 +408,23 @@ function consumeUrlRemainder(text: string, start: number): UrlRemainder {
 }
 
 /**
- * Consumes a URL userinfo section and its remainder. A URL without embedded
- * credentials is not a match. An overlong credential or remainder is reported
- * so the caller can fail the whole text closed.
+ * Consumes a URL userinfo section and its remainder. A URL without an at sign
+ * is not a match, so a long credential-free URL remains ordinary text.
  */
 function consumeCredentialUrl(text: string, start: number): CredentialUrl {
-  const user = consumeUrlSegment(text, start, ':', MAX_URL_USERNAME_LENGTH);
-  if (user.overlong) {
-    return { end: user.end, matched: true, overlong: true };
+  const window = text.slice(start, Math.min(text.length, start + MAX_URL_SEARCH_LENGTH));
+  const at = window.indexOf('@');
+  if (at < 0) {
+    return { end: start, matched: false, overlong: false };
   }
-  if (!user.found) {
-    return { end: user.end, matched: false, overlong: false };
+  const colon = window.indexOf(':');
+  if (colon < 0 || colon > at) {
+    return { end: start, matched: false, overlong: false };
   }
-  const password = consumeUrlSegment(text, user.end + 1, '@', MAX_URL_PASSWORD_LENGTH);
-  if (password.overlong) {
-    return { end: password.end, matched: true, overlong: true };
+  if (colon > MAX_URL_USERNAME_LENGTH || at - colon - 1 > MAX_URL_PASSWORD_LENGTH) {
+    return { end: start + at + 1, matched: true, overlong: true };
   }
-  if (!password.found) {
-    return { end: password.end, matched: false, overlong: false };
-  }
-  const remainder = consumeUrlRemainder(text, password.end + 1);
+  const remainder = consumeUrlRemainder(text, start + at + 1);
   return { end: remainder.end, matched: true, overlong: remainder.overlong };
 }
 
@@ -396,7 +433,13 @@ function consumeCredentialUrl(text: string, start: number): CredentialUrl {
  * text alone and move the scan on, or fail the whole text closed.
  */
 type RuleStep =
-  | { readonly kind: 'redact'; readonly start: number; readonly end: number; readonly next: number }
+  | {
+      readonly kind: 'redact';
+      readonly start: number;
+      readonly end: number;
+      readonly next: number;
+      readonly replacement?: string;
+    }
   | { readonly kind: 'skip'; readonly next: number }
   | { readonly kind: 'fail-closed' };
 
@@ -405,9 +448,12 @@ function skipStep(match: RegExpExecArray): RuleStep {
   return { kind: 'skip', next: match.index + 1 };
 }
 
-/** A step that replaces one span with the rule's marker. */
-function redactStep(start: number, end: number, next: number): RuleStep {
-  return { kind: 'redact', start, end, next };
+/** A step that replaces one span with the rule's marker or a bounded replacement. */
+function redactStep(start: number, end: number, next: number, replacement?: string): RuleStep {
+  if (replacement === undefined) {
+    return { kind: 'redact', start, end, next };
+  }
+  return { kind: 'redact', start, end, next, replacement };
 }
 
 /**
@@ -454,6 +500,13 @@ function assignmentStep(rule: OrchestratorRedactionRule, text: string, match: Re
   if (value.overlong) {
     return { kind: 'fail-closed' };
   }
+  if (rule.skipRedactedValue === true && isRedactedAssignmentValue(text, header.valueStart, value.end)) {
+    return skipStep(match);
+  }
+  if (rule.preserveAssignmentName === true) {
+    const name = text.slice(header.nameStart, header.nameEnd);
+    return redactStep(header.nameStart, value.end, value.end, `${name}=[redacted]`);
+  }
   return redactStep(header.nameStart, value.end, value.end);
 }
 
@@ -483,7 +536,7 @@ function ruleStep(rule: OrchestratorRedactionRule, text: string, match: RegExpEx
   return plainStep(rule, text, match);
 }
 
-/** Applies one rule and returns the rewritten text plus its match count. */
+/** Applies one ordinary rule and returns the rewritten text plus its match count. */
 function applyRule(text: string, rule: OrchestratorRedactionRule): { readonly text: string; readonly count: number } {
   const flags = rule.pattern.flags.replace(/g/g, '');
   const pattern = new RegExp(rule.pattern.source, `${flags}g`);
@@ -505,12 +558,373 @@ function applyRule(text: string, rule: OrchestratorRedactionRule): { readonly te
       continue;
     }
     parts.push(text.slice(cursor, step.start));
-    parts.push(`[redacted:${rule.name}]`);
+    parts.push(step.replacement ?? `[redacted:${rule.name}]`);
     cursor = step.end;
     count += 1;
   }
 
-  return { text: count === 0 ? text : `${parts.join('')}${text.slice(cursor)}`, count };
+  return {
+    text: count === 0 ? text : `${parts.join('')}${text.slice(cursor)}`,
+    count,
+  };
+}
+
+/** The one-line authorization-header value, bounded at four KiB. */
+interface HeaderValue {
+  readonly end: number;
+  readonly overlong: boolean;
+  readonly empty: boolean;
+}
+
+/** Reads the value of one authorization header through the end of its line. */
+function readAuthorizationValue(text: string, start: number): HeaderValue {
+  let index = start;
+  let length = 0;
+  while (index < text.length && text.charAt(index) !== '\n' && text.charAt(index) !== '\r') {
+    index += 1;
+    length += 1;
+    if (length > MAX_ASSIGNMENT_VALUE_LENGTH) {
+      return { end: index, overlong: true, empty: false };
+    }
+  }
+  let contentStart = start;
+  while (contentStart < index && isAssignmentWhitespace(text.charAt(contentStart))) {
+    contentStart += 1;
+  }
+  return { end: index, overlong: false, empty: contentStart === index };
+}
+
+/** Applies the authorization-header rule, preserving no part of the header value. */
+function applyAuthorizationRule(
+  text: string,
+  rule: OrchestratorRedactionRule,
+): { readonly text: string; readonly count: number } {
+  const pattern = new RegExp(rule.pattern.source, 'gi');
+  const parts: string[] = [];
+  let cursor = 0;
+  let count = 0;
+
+  while (true) {
+    const match = pattern.exec(text);
+    if (match === null) {
+      break;
+    }
+    let index = match.index + match[0].length;
+    if (text.charAt(index) === '"' || text.charAt(index) === "'") {
+      index += 1;
+    }
+    while (index < text.length && (text.charAt(index) === ' ' || text.charAt(index) === '\t')) {
+      index += 1;
+    }
+    if (text.charAt(index) !== ':' && text.charAt(index) !== '=') {
+      pattern.lastIndex = match.index + 1;
+      continue;
+    }
+    index += 1;
+    while (index < text.length && (text.charAt(index) === ' ' || text.charAt(index) === '\t')) {
+      index += 1;
+    }
+    const value = readAuthorizationValue(text, index);
+    if (value.overlong) {
+      return { text: `[redacted:${rule.name}]`, count: count + 1 };
+    }
+    if (value.empty || isRedactedAssignmentValue(text, index, value.end)) {
+      pattern.lastIndex = match.index + 1;
+      continue;
+    }
+    parts.push(text.slice(cursor, match.index));
+    parts.push(`[redacted:${rule.name}]`);
+    cursor = value.end;
+    count += 1;
+    pattern.lastIndex = value.end;
+  }
+
+  return {
+    text: count === 0 ? text : `${parts.join('')}${text.slice(cursor)}`,
+    count,
+  };
+}
+
+/** The commit-shaped field names that may label a forty-character hex value. */
+const COMMIT_FIELD_NAMES = ['sha', 'oid', 'commit', 'head', 'headrefoid', 'base', 'merge sha', 'mergesha'] as const;
+
+/** Normalizes a field label for the bounded commit-id comparison. */
+function normalizeFieldName(value: string): string {
+  return value.toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+/** Reads the field label immediately before one assignment operator. */
+function readFieldLabel(text: string, valueStart: number): string | null {
+  let index = valueStart - 1;
+  while (index >= 0 && (text.charAt(index) === ' ' || text.charAt(index) === '\t')) {
+    index -= 1;
+  }
+  if (text.charAt(index) === '"' || text.charAt(index) === "'") {
+    index -= 1;
+    while (index >= 0 && (text.charAt(index) === ' ' || text.charAt(index) === '\t')) {
+      index -= 1;
+    }
+  }
+  if (text.charAt(index) !== ':' && text.charAt(index) !== '=') {
+    return null;
+  }
+  index -= 1;
+  while (index >= 0 && (text.charAt(index) === ' ' || text.charAt(index) === '\t')) {
+    index -= 1;
+  }
+  if (text.charAt(index) === '"' || text.charAt(index) === "'") {
+    index -= 1;
+  }
+  const labelEnd = index + 1;
+  while (index >= 0 && /[A-Za-z0-9 _-]/.test(text.charAt(index))) {
+    index -= 1;
+  }
+  const label = text.slice(index + 1, labelEnd);
+  return label.length === 0 ? null : label;
+}
+
+/** Whether a forty-character hex value is directly labelled as a commit id. */
+function isLabelledCommitId(text: string, valueStart: number, length: number): boolean {
+  if (length !== 40) {
+    return false;
+  }
+  const label = readFieldLabel(text, valueStart);
+  if (label === null) {
+    return false;
+  }
+  const normalized = normalizeFieldName(label);
+  return COMMIT_FIELD_NAMES.some((field) => normalized === field || normalized.endsWith(` ${field}`));
+}
+
+/** The id prefixes whose hexadecimal payload is not an opaque value. */
+const HEX_ID_PREFIXES = ['attempt-', 'att-', 'run-', 'wo-'] as const;
+
+/** Whether a hexadecimal run follows one of the known id prefixes. */
+function followsKnownIdPrefix(text: string, valueStart: number): boolean {
+  return HEX_ID_PREFIXES.some(
+    (prefix) => valueStart >= prefix.length && text.slice(valueStart - prefix.length, valueStart) === prefix,
+  );
+}
+
+/** Whether the character before a hexadecimal run is alphanumeric. */
+function followsAlphanumeric(text: string, valueStart: number): boolean {
+  return valueStart > 0 && /[A-Za-z0-9]/.test(text.charAt(valueStart - 1));
+}
+
+/** Applies the long-hex rule with its labelled-commit and known-id exceptions. */
+function applyLongHexRule(
+  text: string,
+  rule: OrchestratorRedactionRule,
+): { readonly text: string; readonly count: number } {
+  const pattern = new RegExp(rule.pattern.source, 'g');
+  const parts: string[] = [];
+  let cursor = 0;
+  let count = 0;
+
+  while (true) {
+    const match = pattern.exec(text);
+    if (match === null) {
+      break;
+    }
+    const end = match.index + match[0].length;
+    if (end < text.length && /[0-9A-Fa-f]/.test(text.charAt(end))) {
+      return { text: `[redacted:${rule.name}]`, count: count + 1 };
+    }
+    if (
+      isLabelledCommitId(text, match.index, match[0].length) ||
+      followsKnownIdPrefix(text, match.index) ||
+      followsAlphanumeric(text, match.index) ||
+      isCredentialFreeUrl(text, match.index, end)
+    ) {
+      pattern.lastIndex = end;
+      continue;
+    }
+    parts.push(text.slice(cursor, match.index));
+    parts.push(`[redacted:${rule.name}]`);
+    cursor = end;
+    count += 1;
+    pattern.lastIndex = end;
+  }
+
+  return {
+    text: count === 0 ? text : `${parts.join('')}${text.slice(cursor)}`,
+    count,
+  };
+}
+
+/** One known id kept inside an opaque blob. */
+interface KnownIdRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+/** The known run, attempt, pass and work-order id shapes kept inside a blob. */
+const KNOWN_OPAQUE_ID_PATTERN =
+  /(?:run|attempt|pass)-[0-9A-Z]{26}|wo-[A-Za-z0-9]{26}|wo-[a-z0-9]+(?:-[a-z0-9]+)*/g;
+
+/** Finds the known ids inside one opaque blob in source order. */
+function knownOpaqueIdRanges(value: string): readonly KnownIdRange[] {
+  const pattern = new RegExp(KNOWN_OPAQUE_ID_PATTERN.source, 'g');
+  const ranges: KnownIdRange[] = [];
+  let match = pattern.exec(value);
+  while (match !== null) {
+    ranges.push({ start: match.index, end: match.index + match[0].length });
+    match = pattern.exec(value);
+  }
+  return ranges;
+}
+
+/** Whether one bounded run mixes upper case, lower case and a digit. */
+function hasMixedOpaqueShape(value: string): boolean {
+  const hasUpper = /[A-Z]/.test(value);
+  const hasLower = /[a-z]/.test(value);
+  const hasDigit = /[0-9]/.test(value);
+  return hasUpper && hasLower && hasDigit;
+}
+
+/** Whether one bounded run mixes cases and digits and is not pure hexadecimal. */
+function isOpaqueRun(value: string): boolean {
+  const pureHex = /^[0-9A-Fa-f]+$/.test(value);
+  return hasMixedOpaqueShape(value) && !pureHex;
+}
+
+/** The end of the URL-shaped text around one candidate, bounded at one KiB. */
+function boundedUrlEnd(text: string, start: number): number {
+  let index = start;
+  let length = 0;
+  while (index < text.length && !isAssignmentWhitespace(text.charAt(index))) {
+    index += 1;
+    length += 1;
+    if (length > MAX_URL_REMAINDER_LENGTH) {
+      break;
+    }
+  }
+  return index;
+}
+
+/** Whether one candidate belongs to a credential-free URL without another colon. */
+function isCredentialFreeUrl(text: string, start: number, end: number): boolean {
+  const searchStart = Math.max(0, start - MAX_URL_REMAINDER_LENGTH);
+  const before = text.slice(searchStart, start);
+  const scheme = before.lastIndexOf('://');
+  if (scheme < 0) {
+    return false;
+  }
+  const afterScheme = searchStart + scheme + 3;
+  const beforeCandidate = text.slice(afterScheme, start);
+  if (/\s/u.test(beforeCandidate)) {
+    return false;
+  }
+  const urlEnd = boundedUrlEnd(text, start);
+  return !text.slice(afterScheme, Math.max(urlEnd, end)).includes(':');
+}
+
+/** The minimum opaque remainder length after a known id is kept. */
+const MIN_OPAQUE_REMAINDER_LENGTH = 20;
+
+/** Whether one opaque remainder is large and secret-shaped enough to redact. */
+function shouldRedactOpaqueRemainder(value: string): boolean {
+  return value.length >= MIN_OPAQUE_REMAINDER_LENGTH && hasMixedOpaqueShape(value);
+}
+
+/** Applies the long-opaque-blob rule while retaining known ids inside it. */
+function applyLongOpaqueRule(
+  text: string,
+  rule: OrchestratorRedactionRule,
+): { readonly text: string; readonly count: number } {
+  const pattern = new RegExp(rule.pattern.source, 'g');
+  const parts: string[] = [];
+  let cursor = 0;
+  let count = 0;
+
+  while (true) {
+    const match = pattern.exec(text);
+    if (match === null) {
+      break;
+    }
+    const matched = match[0];
+    const value = matched.replace(/=+$/, '');
+    const end = match.index + matched.length;
+    if (end < text.length && /[-A-Za-z0-9+/_=]/.test(text.charAt(end))) {
+      return { text: `[redacted:${rule.name}]`, count: count + 1 };
+    }
+    if (!isOpaqueRun(value) || isCredentialFreeUrl(text, match.index, end)) {
+      pattern.lastIndex = end;
+      continue;
+    }
+
+    const ranges = knownOpaqueIdRanges(value);
+    const blobStart = match.index;
+    let localCursor = 0;
+    for (const range of ranges) {
+      const remainder = value.slice(localCursor, range.start);
+      if (shouldRedactOpaqueRemainder(remainder)) {
+        parts.push(text.slice(cursor, blobStart + localCursor));
+        parts.push(`[redacted:${rule.name}]`);
+        cursor = blobStart + range.start;
+        count += 1;
+      }
+      parts.push(text.slice(cursor, blobStart + range.end));
+      cursor = blobStart + range.end;
+      localCursor = range.end;
+    }
+    const tail = value.slice(localCursor);
+    if (shouldRedactOpaqueRemainder(tail)) {
+      parts.push(text.slice(cursor, blobStart + localCursor));
+      parts.push(`[redacted:${rule.name}]`);
+      cursor = blobStart + value.length;
+      count += 1;
+    } else {
+      parts.push(text.slice(cursor, blobStart + value.length));
+      cursor = blobStart + value.length;
+    }
+    pattern.lastIndex = end;
+  }
+
+  return {
+    text: count === 0 ? text : `${parts.join('')}${text.slice(cursor)}`,
+    count,
+  };
+}
+
+/** Applies the one scanner rule selected by `scanner`. */
+function applyScannerRule(
+  text: string,
+  rule: OrchestratorRedactionRule,
+): { readonly text: string; readonly count: number } {
+  if (rule.scanner === 'authorization') {
+    return applyAuthorizationRule(text, rule);
+  }
+  if (rule.scanner === 'long-hex') {
+    return applyLongHexRule(text, rule);
+  }
+  return applyLongOpaqueRule(text, rule);
+}
+
+/** Whether one code unit is one of the control bytes removed before the rules. */
+function isRemovedControlByte(code: number): boolean {
+  if (code <= 0x08) {
+    return true;
+  }
+  if (code === 0x0b || code === 0x0c) {
+    return true;
+  }
+  if (code >= 0x0e && code <= 0x1f) {
+    return true;
+  }
+  return code === 0x7f;
+}
+
+/** Removes the bounded control-byte set before any credential rule runs. */
+function removeControlBytes(text: string): string {
+  const output: string[] = [];
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (!isRemovedControlByte(code)) {
+      output.push(text.charAt(index));
+    }
+  }
+  return output.join('');
 }
 
 /** The UTF-8 byte length of the code point beginning at `index`. */
@@ -553,20 +967,25 @@ function truncateUtf8(text: string, maxBytes: number): { readonly text: string; 
 
 /**
  * Redacts every rule match in `text`, then cuts the result at `maxBytes` on a
- * code-point boundary. A non-string or a cap that is not a positive safe
- * integer returns the fixed empty/truncated refusal. The function is total and
- * never throws.
+ * code-point boundary. A non-string, an oversized input or a cap that is not
+ * a positive safe integer returns the fixed empty/truncated refusal. The
+ * function is total and never throws.
  */
 export function redactOrchestratorText(text: unknown, maxBytes: unknown): OrchestratorRedactionResult {
   try {
-    if (typeof text !== 'string' || !Number.isSafeInteger(maxBytes) || (maxBytes as number) <= 0) {
+    if (
+      typeof text !== 'string' ||
+      text.length > MAX_REDACTION_INPUT_LENGTH ||
+      !Number.isSafeInteger(maxBytes) ||
+      (maxBytes as number) <= 0
+    ) {
       return INVALID_REDACTION_RESULT;
     }
 
-    let redacted = text;
+    let redacted = removeControlBytes(text);
     let redactions = 0;
     for (const rule of ORCHESTRATOR_REDACTION_RULES) {
-      const applied = applyRule(redacted, rule);
+      const applied = rule.scanner === undefined ? applyRule(redacted, rule) : applyScannerRule(redacted, rule);
       redacted = applied.text;
       redactions += applied.count;
     }

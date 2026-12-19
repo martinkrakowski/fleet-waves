@@ -10,6 +10,7 @@ import {
   type OrchestratorProposal,
   type OrchestratorProposalJsonDecoder,
 } from '../orchestrator-proposal.js';
+import { redactOrchestratorText } from '../orchestrator-redaction.js';
 
 const PREFIX = 'SHADOW-PROPOSALS ';
 const RUN_ID = `run-${'A'.repeat(26)}`;
@@ -206,7 +207,7 @@ describe('parseOrchestratorProposals', () => {
     );
 
     const item = { lane: 'lane-1', reason: 'one too many' };
-    // 51 items in one list, and 51 across several lists, both exceed the total.
+    // One kind may carry five items; a sixth item in that kind is too long.
     expect(parse(proposalLine(keyed({
       dispatch: Array.from({ length: MAX_ORCHESTRATOR_PROPOSAL_ITEMS + 1 }, () => item),
     })))).toEqual(refused('too-long'));
@@ -215,8 +216,8 @@ describe('parseOrchestratorProposals', () => {
       stop: Array.from({ length: 25 }, () => ({ runId: RUN_ID, reason: 'many' })),
     })))).toEqual(refused('too-long'));
     const atLimit = parse(proposalLine(keyed({
-      dispatch: Array.from({ length: 25 }, () => item),
-      stop: Array.from({ length: 25 }, () => ({ runId: RUN_ID, reason: 'many' })),
+      dispatch: Array.from({ length: 5 }, () => item),
+      stop: Array.from({ length: 5 }, () => ({ runId: RUN_ID, reason: 'many' })),
     })));
     expect(atLimit.ok).toBe(true);
   });
@@ -235,6 +236,15 @@ describe('parseOrchestratorProposals', () => {
       expect(parse(proposalLine(keyed({ escalate_to_owner: [{ text: `a${mark}b`, reason: 'fine' }] })))).toEqual(
         refused('malformed-item'),
       );
+    }
+    for (const mark of ['\u0000', '\u000B', '\u000C', '\u001B', '\u007F', '\u0085', '\u009F']) {
+      const result = parse(proposalLine(keyed({}, { watch_next: `a${mark}b` })));
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.watchNext).toBe('ab');
+      }
+    }
+    for (const mark of ['\u202E', '\u200B', '\u034F', '\u2028', '\u2029']) {
       expect(parse(proposalLine(keyed({}, { watch_next: `a${mark}b` })))).toEqual(refused('malformed-item'));
     }
     // Ordinary non-ASCII punctuation stays accepted.
@@ -350,5 +360,58 @@ describe('parseOrchestratorProposals', () => {
       throw new Error('detector failed');
     };
     expect(parseOrchestratorProposals(line, decodeJson, throwing).ok).toBe(false);
+  });
+
+  it('parses an optional one-line watch note from the proposal line', () => {
+    const nul = String.fromCharCode(0);
+    const note = `look${nul} at the queue first`;
+    const result = parse(proposalLine(keyed({}, { watch_next: note })));
+
+    expect(result).toEqual({
+      ok: true,
+      proposals: [],
+      reasoning: '',
+      watchNext: 'look at the queue first',
+    });
+
+    const credential = `sk${'-'}${'A'.repeat(24)}`;
+    const withCredential = parse(proposalLine(keyed({}, { watch_next: `inspect ${credential}` })));
+    expect(withCredential.ok).toBe(true);
+    if (withCredential.ok) {
+      expect(withCredential.watchNext).toBe(`inspect ${credential}`);
+      const redacted = redactOrchestratorText(withCredential.watchNext ?? '', 4096);
+      expect(redacted.text).not.toContain(credential);
+    }
+
+    expect(parse(proposalLine(keyed({}, { watch_next: 7 })))).toEqual(refused('malformed-item'));
+    expect(parse(proposalLine(keyed({}, { watch_next: 'first\nsecond' })))).toEqual(refused('malformed-item'));
+
+    const six = Array.from({ length: 6 }, () => ({ lane: 'lane-1', reason: 'one item' }));
+    expect(parse(proposalLine(keyed({ dispatch: six })))).toEqual(refused('too-long'));
+  });
+
+  it('parses the object keyed by kind that the prompt asks for, with empty lists and with one dispatch, through the real parser and decoder', () => {
+    const empty = parse(`${PREFIX}{"dispatch":[],"stop":[],"resume":[],"close":[],"acks":[],"escalate_to_owner":[]}`);
+    expect(empty).toEqual({
+      ok: true,
+      proposals: [],
+      reasoning: '',
+      watchNext: null,
+    });
+
+    const one = parse(`${PREFIX}{"dispatch":[{"lane":"LANE1","reason":"one line"}],"stop":[],"resume":[],"close":[],`
+      + '"acks":[],"escalate_to_owner":[]}');
+    expect(one.ok).toBe(true);
+    if (one.ok) {
+      expect(one.proposals).toEqual([
+        { kind: 'dispatch', lane: 'LANE1', reason: 'one line' },
+      ]);
+      expect(one.watchNext).toBeNull();
+    }
+  });
+
+  it('refuses any unknown key other than the watch note', () => {
+    expect(parse(proposalLine(keyed({ merge: [] })))).toEqual(refused('unknown-key'));
+    expect(parse(proposalLine(keyed({}, { watch_next: 'allowed' }))).ok).toBe(true);
   });
 });

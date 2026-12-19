@@ -20,8 +20,8 @@ export type OrchestratorProposal =
 /** The exact prefix of the model's final proposal line. */
 const PROPOSAL_PREFIX = 'SHADOW-PROPOSALS ';
 
-/** At most fifty proposals may be carried by one model answer. */
-export const MAX_ORCHESTRATOR_PROPOSAL_ITEMS = 50;
+/** At most five proposals of one kind may be carried by one model answer. */
+export const MAX_ORCHESTRATOR_PROPOSAL_ITEMS = 5;
 
 /** A proposal reason is one non-empty line of at most 200 characters. */
 export const MAX_ORCHESTRATOR_REASON_LENGTH = 200;
@@ -61,7 +61,7 @@ const DECODED_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 4,
   maxKeys: 8,
   maxArrayLength: MAX_ORCHESTRATOR_PROPOSAL_ITEMS,
-  maxNodes: 512,
+  maxNodes: 128,
   maxStringLength: 1024,
 });
 
@@ -235,9 +235,33 @@ type StringCheck = Success<string> | Refusal;
  */
 const FORBIDDEN_TEXT = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\u2028\u2029]/u;
 
+/** Format and default-ignorable characters that remain forbidden in a watch note. */
+const FORBIDDEN_WATCH_TEXT = /[\p{Default_Ignorable_Code_Point}\p{Cf}\u2028\u2029]/u;
+
+/** The line separators that make a watch note more than one line. */
+const WATCH_LINE_SEPARATOR = /[\r\n\u2028\u2029]/u;
+
 /** Whether text contains a character that could hide, reorder or break a line. */
 function containsControlCharacter(value: string): boolean {
   return FORBIDDEN_TEXT.test(value);
+}
+
+/** Whether the watch note contains a format character that could hide its meaning. */
+function containsHiddenWatchCharacter(value: string): boolean {
+  return FORBIDDEN_WATCH_TEXT.test(value);
+}
+
+/** Removes C0 and C1 control characters from one watch note. */
+function removeWatchControls(value: string): string {
+  const output: string[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    const control = code <= 0x1f || (code >= 0x7f && code <= 0x9f);
+    if (!control) {
+      output.push(value.charAt(index));
+    }
+  }
+  return output.join('');
 }
 
 function checkReason(value: unknown): StringCheck {
@@ -372,13 +396,22 @@ function checkWatchNext(value: unknown): Success<string | null> | Refusal {
   if (value === undefined) {
     return { ok: true, value: null };
   }
-  if (typeof value !== 'string' || value.length === 0 || containsControlCharacter(value)) {
+  if (
+    typeof value !== 'string'
+    || value.length === 0
+    || WATCH_LINE_SEPARATOR.test(value)
+    || containsHiddenWatchCharacter(value)
+  ) {
     return refuse('malformed-item');
   }
-  if (value.length > MAX_ORCHESTRATOR_WATCH_NEXT_LENGTH) {
+  const cleaned = removeWatchControls(value);
+  if (cleaned.length === 0) {
+    return refuse('malformed-item');
+  }
+  if (cleaned.length > MAX_ORCHESTRATOR_WATCH_NEXT_LENGTH) {
     return refuse('too-long');
   }
-  return { ok: true, value };
+  return { ok: true, value: cleaned };
 }
 
 /** Map the decoded object, keyed by kind, to typed proposals; every list key is required. */
@@ -406,9 +439,6 @@ function parseKeyedProposals(
       proposals.push(parsed.value);
     }
   }
-  if (proposals.length > MAX_ORCHESTRATOR_PROPOSAL_ITEMS) {
-    return refuse('too-long');
-  }
   const watchNext = checkWatchNext(decoded[WATCH_NEXT_KEY]);
   if (!watchNext.ok) {
     return watchNext;
@@ -427,7 +457,7 @@ function isWireKind(value: string): value is WireKind {
  * blank lines and spaces are skipped). The JSON payload is one object with the
  * list keys `dispatch`, `stop`, `resume`, `close`, `acks` and `escalate_to_owner`
  * (all required, `[]` for nothing) and an optional one-line `watch_next`; at
- * most fifty proposals in total.
+ * most five proposals of one kind.
  * The payload's JSON decode happens through `decodeJson`, injected by the
  * boundary so this pure function never performs the parse itself (the domain
  * ESLint ban and hostile-input ratchet therefore correctly see no `JSON.parse`
