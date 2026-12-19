@@ -427,6 +427,12 @@ export function projectUsageSum(
         notMeasured += 1;
         continue;
       }
+      // A cost that would make the running total non-finite is not added:
+      // the item counts as not measured and the previous total is kept.
+      if (!Number.isFinite(sumUsd + costUsd)) {
+        notMeasured += 1;
+        continue;
+      }
       measured += 1;
       sumUsd += costUsd;
     }

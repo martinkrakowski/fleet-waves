@@ -535,6 +535,17 @@ describe("fan-out cost line", () => {
     );
   });
 
+  it("keeps the total finite: a cost that would overflow it counts as not measured", () => {
+    const sum = sumUsage([
+      input(OPENCODE, usage({ costUsd: Number.MAX_VALUE })),
+      input(OPENCODE, usage({ costUsd: Number.MAX_VALUE })),
+    ]);
+    expect(sum.attempts).toBe(2);
+    expect(sum.measured).toBe(1);
+    expect(sum.notMeasured).toBe(1);
+    expect(Number.isFinite(sum.meteredUsd + sum.estimateUsd + sum.unknownBillingUsd)).toBe(true);
+  });
+
   it("handles malformed, holey, getter-throwing, and oversized inputs without throwing", () => {
     // A hole is one attempt that was never measured.
     const holey: UsageInput[] = [];

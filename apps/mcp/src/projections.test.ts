@@ -800,6 +800,17 @@ describe("fan-out cost projections", () => {
     );
   });
 
+  it("keeps the usage total finite: a cost that would overflow it counts as not measured", () => {
+    const projection = projectUsageSum([
+      { usage: { source: "opencode-db", costUsd: Number.MAX_VALUE } },
+      { usage: { source: "opencode-db", costUsd: Number.MAX_VALUE } },
+    ]);
+    expect(projection.attempts).toBe(2);
+    expect(projection.measured).toBe(1);
+    expect(projection.notMeasured).toBe(1);
+    expect(projection.measuredUsd).toBe(Number.MAX_VALUE);
+  });
+
   it("does not throw on null, primitives, array holes, throwing getters, prototype keys, or oversized lists", () => {
     expect(projectFanOutCost(null)).toBeNull();
     expect(projectFanOutCost(5)).toBeNull();

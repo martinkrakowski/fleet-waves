@@ -237,6 +237,12 @@ export function sumUsage(items: readonly UsageInput[]): UsageSum {
       notMeasured += 1;
       continue;
     }
+    // A cost that would push the running total past what a number can hold is
+    // not added: the item counts as not measured and the total stays finite.
+    if (!Number.isFinite(meteredUsd + estimateUsd + unknownBillingUsd + costUsd)) {
+      notMeasured += 1;
+      continue;
+    }
     measured += 1;
     let billing: Billing = "unknown";
     try {
