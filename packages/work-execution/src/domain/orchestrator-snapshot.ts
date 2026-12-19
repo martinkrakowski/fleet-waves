@@ -34,6 +34,10 @@ export const ORCHESTRATOR_SNAPSHOT_LABELS_PER_PR_MAX = 32;
 export const ORCHESTRATOR_SNAPSHOT_FINDINGS_RENDER_MAX = 6;
 /** The maximum number of minutes carried by one time fact. */
 export const ORCHESTRATOR_SNAPSHOT_MINUTES_MAX = 100_000;
+/** A pass of at least this many minutes is slow; below it, normal. */
+export const ORCHESTRATOR_PASS_SLOW_MINUTES = 10;
+/** A pass of at least this many minutes is very slow. */
+export const ORCHESTRATOR_PASS_VERY_SLOW_MINUTES = 30;
 /** The maximum number of bytes of the rendered text the model reads. */
 export const ORCHESTRATOR_SNAPSHOT_TEXT_MAX_BYTES = 120_000;
 
@@ -108,6 +112,11 @@ export interface OrchestratorSnapshotRun {
   readonly pendingIntent?: OrchestratorSnapshotPendingIntent | 'none' | null;
   /** `'none'` is a known absence; `null` or a missing field is unknown. */
   readonly stopMode?: 'graceful' | 'force' | 'none' | null;
+  /**
+   * The stuck decision, stored when the snapshot is built so that a snapshot
+   * that was serialised and read again still carries it. Read back, it is data.
+   */
+  readonly stuck?: OrchestratorRunStuck;
 }
 
 /** One open pull request, reduced to the fields the model may see. */
@@ -975,8 +984,9 @@ function projectRun(item: SnapshotRecord): ItemResult<OrchestratorSnapshotRun> {
     pendingIntent: pendingIntent.value,
     stopMode: stopMode.value,
   });
-  BUILT_RUNS.add(value);
-  return { kind: 'ok', dropped, value };
+  const withStuck = Object.freeze({ ...value, stuck: stuckOfRecord(value) });
+  BUILT_RUNS.add(withStuck);
+  return { kind: 'ok', dropped, value: withStuck };
 }
 
 /** Reads the optional pull-request tier. */
@@ -1774,10 +1784,20 @@ export function orchestratorRunStuck(
   }
 }
 
-/** The stuck decision for a run of a snapshot this module built; any other object is unknown. */
+const STUCK_VALUES: readonly string[] = ['well-over', 'over', 'over-but-active', 'within', 'waiting', 'unknown'];
+
+/**
+ * The stuck decision for a run of a snapshot. A run this module built is decided
+ * again from its facts; a run read back from a stored snapshot carries the
+ * decision stored at build time; anything else is unknown.
+ */
 function stuckOfBuiltRun(run: OrchestratorSnapshotRun): OrchestratorRunStuck {
   try {
-    return BUILT_RUNS.has(run) ? stuckOfRecord(run as unknown as SnapshotRecord) : 'unknown';
+    if (BUILT_RUNS.has(run)) {
+      return stuckOfRecord(run as unknown as SnapshotRecord);
+    }
+    const stored = run.stuck;
+    return typeof stored === 'string' && STUCK_VALUES.includes(stored) ? stored : 'unknown';
   } catch {
     return 'unknown';
   }
@@ -1804,7 +1824,10 @@ function activityBand(value: number | null | undefined): string {
   return value < 15 ? 'active' : 'idle';
 }
 
-/** Renders the stuck flag of one run. */
+/**
+ * Renders the stuck flag of one run. The stage limit stays raw in the hash on
+ * purpose: it changes only with the configuration, never from tick to tick.
+ */
 function renderRunFlag(run: OrchestratorSnapshotRun): string {
   const stuck = stuckOfBuiltRun(run);
   if (stuck === 'well-over') {
@@ -1871,10 +1894,25 @@ function operationsNumber(value: number | null | undefined): string {
   return value === null || value === undefined ? 'UNKNOWN' : String(value);
 }
 
+/** The band of one pass duration: normal, slow, very-slow or unknown. */
+function passBand(minutes: number | null): string {
+  if (minutes === null) {
+    return 'unknown';
+  }
+  if (minutes >= ORCHESTRATOR_PASS_VERY_SLOW_MINUTES) {
+    return 'very-slow';
+  }
+  return minutes >= ORCHESTRATOR_PASS_SLOW_MINUTES ? 'slow' : 'normal';
+}
+
 /** Renders the pass durations. */
-function renderPassMinutes(value: readonly (number | null)[] | null | undefined): string {
+function renderPassMinutes(value: readonly (number | null)[] | null | undefined, forHash: boolean): string {
   if (value === null || value === undefined) {
     return 'UNKNOWN';
+  }
+  if (forHash) {
+    // A pass time is new at every tick: the hash keeps only its band.
+    return value.map(passBand).join(',');
   }
   return value.map((entry) => entry === null ? 'UNKNOWN' : String(entry)).join(',');
 }
@@ -1932,7 +1970,7 @@ function renderOperations(operations: OrchestratorSnapshotOperations | null | un
   return [
     `operations halt-since-minutes: ${haltSince}`,
     `operations release-running: ${facts.releaseRunning === false ? 'false' : 'UNKNOWN'}`,
-    `operations pass-minutes: ${renderPassMinutes(facts.passMinutes)}`,
+    `operations pass-minutes: ${renderPassMinutes(facts.passMinutes, forHash)}`,
     `operations capacity: ${renderCapacity(facts.capacity)}`,
     `operations gate-runs: ${operationsNumber(facts.gateRuns)}`,
     `operations queued-starts: ${facts.queuedStarts === null || facts.queuedStarts === undefined ? 'UNKNOWN' : facts.queuedStarts.join(',')}`,
