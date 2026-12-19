@@ -1,8 +1,13 @@
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import {
   ExecutionRunnerAdapter,
   classifyProviderRefusalLog,
+  readDetachedStartLogIn,
 } from '../ExecutionRunnerAdapter.adapter';
 
 type AdapterOptions = NonNullable<ConstructorParameters<typeof ExecutionRunnerAdapter>[0]>;
@@ -67,11 +72,27 @@ describe('ExecutionRunnerAdapter: provider refusal of an aborted start', () => {
 
   it.each([
     [401, 'x', 'provider-auth'],
-    [429, 'x', 'provider-rate-limit'],
-    [500, 'x', 'provider-refusal'],
+    [429, 'x', 'rate-limit'],
   ])('status %i maps to %s', async (status, message, code) => {
     const { result } = await start(log(status, message));
     expect(result).toEqual({ outcome: 'runner-unavailable', reason: code });
+  });
+
+  it('status 500 or an error with no status keeps the generic code', async () => {
+    for (const detached of [log(500, 'x'), `{"type":"error","error":{"message":"x"}}`]) {
+      const { result } = await start(detached);
+      expect(result).toEqual({ outcome: 'runner-unavailable', reason: 'step1-nonzero-exit' });
+    }
+  });
+
+  it('text quoted inside other events never classifies', () => {
+    const quoted = JSON.stringify({
+      type: 'text',
+      part: { text: 'Your credit balance is too low', error: { status: 429, message: 'credit balance' } },
+    });
+    expect(classifyProviderRefusalLog(quoted, types.isProxy)).toBeNull();
+    const tool = JSON.stringify({ type: 'tool_result', output: '{"type":"error","error":{"status":401}}' });
+    expect(classifyProviderRefusalLog(tool, types.isProxy)).toBeNull();
   });
 
   it('keeps the generic code when the log is missing or unreadable', async () => {
@@ -84,5 +105,44 @@ describe('ExecutionRunnerAdapter: provider refusal of an aborted start', () => {
   it('classifier is bounded: oversize lines, non-error events and bad JSON give null', () => {
     expect(classifyProviderRefusalLog('{"type":"step_start"}\nnot json', types.isProxy)).toBeNull();
     expect(classifyProviderRefusalLog('{"type":"error","error":{"status":429,"message":"' + 'a'.repeat(5000) + '"}}', types.isProxy)).toBeNull();
+  });
+});
+
+describe('the default detached-log reader', () => {
+  const uid = process.getuid!();
+  const fresh = () => mkdtempSync(join(tmpdir(), 'h2s-'));
+
+  it('reads one regular file of the right owner', async () => {
+    const dir = fresh();
+    writeFileSync(join(dir, `ocm-run.${sid}.AAAA`), 'hello');
+    expect(await readDetachedStartLogIn(dir, sid, uid)).toBe('hello');
+  });
+
+  it('refuses a symlink, a foreign owner, two matches, an oversize file and a FIFO', async () => {
+    const link = fresh();
+    writeFileSync(join(link, 'real'), 'x');
+    symlinkSync(join(link, 'real'), join(link, `ocm-run.${sid}.L`));
+    expect(await readDetachedStartLogIn(link, sid, uid)).toBeNull();
+
+    const foreign = fresh();
+    writeFileSync(join(foreign, `ocm-run.${sid}.F`), 'x');
+    expect(await readDetachedStartLogIn(foreign, sid, uid + 1)).toBeNull();
+
+    const two = fresh();
+    writeFileSync(join(two, `ocm-run.${sid}.A`), 'x');
+    writeFileSync(join(two, `ocm-run.${sid}.B`), 'x');
+    expect(await readDetachedStartLogIn(two, sid, uid)).toBeNull();
+
+    const big = fresh();
+    writeFileSync(join(big, `ocm-run.${sid}.Z`), 'x'.repeat(70_000));
+    expect(await readDetachedStartLogIn(big, sid, uid)).toBeNull();
+
+    const fifo = fresh();
+    execFileSync('mkfifo', [join(fifo, `ocm-run.${sid}.P`)]);
+    expect(await readDetachedStartLogIn(fifo, sid, uid)).toBeNull();
+
+    expect(await readDetachedStartLogIn(join(link, 'missing'), sid, uid)).toBeNull();
+    expect(await readDetachedStartLogIn(fresh(), 'not-a-session', uid)).toBeNull();
+    mkdirSync(join(fresh(), 'x'));
   });
 });

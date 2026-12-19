@@ -8,8 +8,8 @@
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { lstat, open, readdir } from 'node:fs/promises';
+import { constants as fsConstants, existsSync } from 'node:fs';
+import { open, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -843,8 +843,7 @@ function unknownRunnerStatus(): RunnerSessionStatus {
 export const PROVIDER_REFUSAL_CODES = [
   'provider-billing',
   'provider-auth',
-  'provider-rate-limit',
-  'provider-refusal',
+  'rate-limit',
 ] as const;
 
 export type ProviderRefusalCode = (typeof PROVIDER_REFUSAL_CODES)[number];
@@ -873,15 +872,15 @@ export function classifyProviderRefusalLog(log: string, isProxy: IsProxy): Provi
     if (!isPlainRecord(error) || hasStep1PollutingKey(error)) return;
     const status = error['status'];
     const message = typeof error['message'] === 'string' ? error['message'].toLowerCase() : '';
-    let code: ProviderRefusalCode = 'provider-refusal';
+    let code: ProviderRefusalCode | null = null;
     if (status === 402 || message.includes('credit balance') || message.includes('insufficient credit') || message.includes('insufficient_quota')) {
       code = 'provider-billing';
     } else if (status === 401 || status === 403) {
       code = 'provider-auth';
     } else if (status === 429) {
-      code = 'provider-rate-limit';
+      code = 'rate-limit';
     }
-    found ??= code;
+    if (code !== null) found ??= code;
   });
   return complete ? found : null;
 }
@@ -889,36 +888,46 @@ export function classifyProviderRefusalLog(log: string, isProxy: IsProxy): Provi
 const DETACHED_LOG_MAX_BYTES = 65_536;
 
 /**
- * The structured (`{`-leading) lines of the detached start log `ocm-run`
- * wrote for an aborted session: a regular file of the temp directory named
- * `ocm-run.<session>.<suffix>`, read to a fixed bound. Anything else is null.
+ * The detached start log `ocm-run` wrote for an aborted session: exactly one
+ * regular file of `dir` named `ocm-run.<session>.<suffix>`, owned by `uid`,
+ * within the size bound. Anything else is null.
  */
-async function readDetachedStartLogFromTmp(sessionId: string): Promise<string | null> {
-  if (!/^ses_[A-Za-z0-9_-]+$/.test(sessionId)) return null;
+export async function readDetachedStartLogIn(
+  dir: string,
+  sessionId: string,
+  uid: number | undefined = process.getuid?.(),
+): Promise<string | null> {
+  if (!/^ses_[A-Za-z0-9_-]+$/.test(sessionId) || uid === undefined) return null;
   try {
-    // Same directory ocm-run writes to; only a regular file owned by this user is read.
-    const dir = process.env.TMPDIR?.trim() || tmpdir(); // NOSONAR
     const names = (await readdir(dir)).filter((name) => name.startsWith(`ocm-run.${sessionId}.`));
     if (names.length !== 1) return null;
     const file = path.join(dir, names[0]!);
-    const info = await lstat(file);
-    if (!info.isFile() || info.uid !== process.getuid?.()) return null;
-    const handle = await open(file, 'r');
+    // One open decides everything: no link followed, no blocking on a pipe, and the
+    // kind, owner and size are read from the handle, not from the name.
+    const handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
     try {
-      const buffer = Buffer.alloc(DETACHED_LOG_MAX_BYTES);
-      const { bytesRead } = await handle.read(buffer, 0, DETACHED_LOG_MAX_BYTES, 0);
-      return buffer
-        .subarray(0, bytesRead)
-        .toString('utf8')
-        .split('\n')
-        .filter((line) => line.startsWith('{'))
-        .join('\n');
+      const info = await handle.stat();
+      if (!info.isFile() || info.uid !== uid || info.size > DETACHED_LOG_MAX_BYTES) return null;
+      const buffer = Buffer.alloc(info.size);
+      let filled = 0;
+      while (filled < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, filled);
+        if (bytesRead === 0) break;
+        filled += bytesRead;
+      }
+      return buffer.subarray(0, filled).toString('utf8');
     } finally {
       await handle.close();
     }
   } catch {
     return null;
   }
+}
+
+/** The directory `ocm-run` writes detached start logs to, read with the current user's uid. */
+async function readDetachedStartLogFromTmp(sessionId: string): Promise<string | null> {
+  // Same directory ocm-run writes to; only a regular file owned by this user is read.
+  return readDetachedStartLogIn(process.env.TMPDIR?.trim() || tmpdir(), sessionId); // NOSONAR
 }
 
 export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
