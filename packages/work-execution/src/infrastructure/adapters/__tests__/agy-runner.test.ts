@@ -1265,6 +1265,26 @@ describe('Hostile input handling', () => {
     expect(spawns).toEqual([]);
   });
 
+  it('refuses a non-plain start request (class instance, array, foreign prototype) and reads a null-prototype one', async () => {
+    const lane = await makeFakeLane();
+    const { port, spawns } = zeroSpawnExecutor();
+    const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
+    const base = makeStartRequest();
+    class StartLike {}
+    const instance = Object.assign(new StartLike(), base);
+    const foreign = Object.assign(Object.create({ inherited: true }) as object, base);
+    for (const hostile of [instance, foreign, [base], Object.assign([], base)]) {
+      expect(await adapter.startSession(hostile as unknown as StartRunnerSessionRequest)).toEqual({
+        outcome: 'refused',
+        reason: 'Runner start request is malformed or hostile',
+      });
+    }
+    expect(spawns).toEqual([]);
+    // A null-prototype copy of a valid request is plain data and is read like any other.
+    await adapter.startSession(Object.assign(Object.create(null) as object, base) as StartRunnerSessionRequest);
+    expect(spawns.length).toBe(1);
+  });
+
   it('refuses a start request with a missing or hostile requiredCapabilities instead of throwing', async () => {
     const lane = await makeFakeLane();
     const { port, spawns } = zeroSpawnExecutor();
