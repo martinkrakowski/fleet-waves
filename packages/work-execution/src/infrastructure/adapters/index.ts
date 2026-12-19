@@ -82,6 +82,7 @@ export * from "./HostdExecutor.adapter.js";
 export * from "./HostdSession.helper.js";
 export * from "./HostPressureAdapter.adapter.js";
 export * from "./HostPressureParser.helper.js";
+export * from "./HostThrottleShadowJournalAdapter.adapter.js";
 export * from "./HostVerbs.helper.js";
 export * from "./incident-retrieval.js";
 export * from "./IncidentStoreAdapter.adapter.js";
