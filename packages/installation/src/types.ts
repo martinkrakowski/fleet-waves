@@ -301,12 +301,34 @@ export interface SeatSection {
   readonly roles: readonly SeatRole[];
   readonly costClass: CostClass;
   readonly health?: SeatHealth;
+  /** `inactive` turns the seat off in every chain, with `reason` and `until` as on a chain step. */
+  readonly state?: 'active' | 'inactive';
+  readonly reason?: string;
+  readonly until?: string;
   /** Optional bare provider wire model id used only by the `api` review transport. */
   readonly reviewApiModel?: string;
 }
 
+/**
+ * A seat's state in one chain: `active` (the default), `inactive` (skipped, still defined) or `trial` (leads a
+ * small share of runs and is never a fallback).
+ */
+export type SeatState = 'active' | 'inactive' | 'trial';
+
+/** Why and how long a seat is inactive. Both only with `state: inactive`; a past `until` reads as active. */
+export interface SeatPause {
+  readonly reason?: string;
+  readonly until?: string;
+}
+
 /** One ordered step of a role's chain. */
-export interface ChainStep {
+export interface ChainStep extends SeatPause {
+  /** Absent means `active`. */
+  readonly state?: SeatState;
+  /** Lower goes first; absent means the step's position in the chain. */
+  readonly priority?: number;
+  /** Share among steps of equal priority (absent: 1); for a trial step, the percent of runs it leads (absent: 10). */
+  readonly weight?: number;
   readonly seatId: string;
   readonly triggers?: readonly ChainTrigger[];
 }
@@ -1288,6 +1310,9 @@ export interface SeatModel {
   readonly roles: readonly SeatRole[];
   readonly costClass?: CostClass;
   readonly health?: SeatHealth;
+  readonly state?: 'active' | 'inactive';
+  readonly reason?: string;
+  readonly until?: string;
   /** Optional bare provider wire model id used only by the `api` review transport. */
   readonly reviewApiModel?: string;
 }

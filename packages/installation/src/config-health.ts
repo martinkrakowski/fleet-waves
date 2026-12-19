@@ -10,6 +10,7 @@
 
 import { ORDERING_MAX_PROJECTS, ORDERING_MODES } from './ordering-policy.js';
 import { isPlainRecord, readOwnDataProperty } from './policy-read.js';
+import { isInactiveAt } from './seat-availability.js';
 
 /** The chain roles the assessment walks, in report order. */
 export const CONFIG_HEALTH_CHAIN_ROLES = ['implementer', 'fix', 'reviewer', 'high-risk-reviewer'] as const;
@@ -21,7 +22,7 @@ const MAX_ID_LENGTH = 64;
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 
 /** Why one chain step cannot be used. */
-export type SeatUnavailableReason = 'unknown-seat' | 'unhealthy' | 'no-provider' | 'unreadable' | 'agent-unsupported';
+export type SeatUnavailableReason = 'unknown-seat' | 'unhealthy' | 'no-provider' | 'unreadable' | 'agent-unsupported' | 'inactive';
 
 export interface UnavailableSeat {
   readonly seatId: string;
@@ -81,6 +82,7 @@ interface SeatFacts {
   readonly unhealthy: boolean;
   readonly tool: string | undefined;
   readonly agentUnsupported: boolean;
+  readonly inactive: boolean;
 }
 
 function readLabel(seat: Record<string, unknown>, key: string): boolean {
@@ -88,7 +90,7 @@ function readLabel(seat: Record<string, unknown>, key: string): boolean {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-function readSeats(model: unknown): ReadonlyMap<string, SeatFacts> | undefined {
+function readSeats(model: unknown, nowMs: number): ReadonlyMap<string, SeatFacts> | undefined {
   const raw = readRecord(model, 'seats');
   if (raw === undefined) {
     return new Map();
@@ -112,6 +114,7 @@ function readSeats(model: unknown): ReadonlyMap<string, SeatFacts> | undefined {
       unhealthy: readOwnDataProperty(seat, 'health') === 'unhealthy',
       tool: typeof tool === 'string' ? tool : undefined,
       agentUnsupported: tool === 'agy' && (readLabel(seat, 'agent') || readLabel(seat, 'variant')),
+      inactive: isInactiveAt(readOwnDataProperty(seat, 'state'), readOwnDataProperty(seat, 'until'), nowMs),
     });
   }
   return seats;
@@ -144,6 +147,7 @@ function assessChain(
   rawSteps: unknown,
   seats: ReadonlyMap<string, SeatFacts> | undefined,
   tools: ReadonlySet<string> | 'unreadable' | undefined,
+  nowMs: number,
 ): ChainHealth | undefined {
   if (rawSteps === undefined) {
     return undefined;
@@ -157,6 +161,8 @@ function assessChain(
   }
   const unavailable: UnavailableSeat[] = [];
   let usable = 0;
+  // Turned-off steps are not faults: they are reported only when nothing else is left.
+  const inactive: UnavailableSeat[] = [];
   for (const step of steps) {
     const seatId = safeId(readRecord(step, 'seatId'));
     if (seatId === undefined || seats === undefined) {
@@ -166,6 +172,8 @@ function assessChain(
     const seat = seats.get(seatId);
     if (seat === undefined) {
       unavailable.push({ seatId, reason: 'unknown-seat' });
+    } else if (seat.inactive || isInactiveAt(readRecord(step, 'state'), readRecord(step, 'until'), nowMs)) {
+      inactive.push({ seatId, reason: 'inactive' });
     } else if (seat.unhealthy) {
       unavailable.push({ seatId, reason: 'unhealthy' });
     } else if (tools === 'unreadable') {
@@ -179,7 +187,7 @@ function assessChain(
     }
   }
   const severity = usable === 0 ? 'error' : unavailable.length > 0 ? 'warning' : 'ok';
-  return { role, severity, steps: steps.length, usable, unavailable };
+  return { role, severity, steps: steps.length, usable, unavailable: usable === 0 ? [...unavailable, ...inactive] : unavailable };
 }
 
 /** How the policy's reaper section reads: only an explicit `enabled: true` counts as on. */
@@ -261,11 +269,12 @@ function compareCodeUnits(a: string, b: string): number {
 }
 
 /** Assesses a parsed installation model. An undefined or non-record model yields no chains, an `absent` reaper and no ordering issues. */
-export function assessConfigHealth(model: unknown): ConfigHealth {
+export function assessConfigHealth(model: unknown, nowIso: string = new Date().toISOString()): ConfigHealth {
   if (!isPlainRecord(model)) {
     return { chains: [], reaper: 'absent', ordering: [] };
   }
-  const seats = readSeats(model);
+  const nowMs = Date.parse(nowIso);
+  const seats = readSeats(model, nowMs);
   const tools = readTools(model);
   const chainsRaw = readOwnDataProperty(model, 'chains');
   const chains: ChainHealth[] = [];
@@ -277,7 +286,7 @@ export function assessConfigHealth(model: unknown): ConfigHealth {
   } else if (chainsRaw !== undefined) {
     for (const role of CONFIG_HEALTH_CHAIN_ROLES) {
       const health = isPlainRecord(chainsRaw)
-        ? assessChain(role, readOwnDataProperty(chainsRaw, role), seats, tools)
+        ? assessChain(role, readOwnDataProperty(chainsRaw, role), seats, tools, nowMs)
         : undefined;
       if (health !== undefined) {
         chains.push(health);

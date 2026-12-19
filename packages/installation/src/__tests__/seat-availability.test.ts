@@ -1,0 +1,120 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  assessConfigHealth,
+  deriveInstallationModel,
+  isFleetInstallationV2,
+  parseInstallation,
+  writeInstallationV2,
+} from '../index.js';
+
+/** A minimal v2 file: two implementer/fix seats and one reviewer. */
+function fixture(step: Record<string, unknown> = {}, seat: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) {
+  return {
+    schemaVersion: 2,
+    forge: { mode: 'none' },
+    hosts: {
+      host: {
+        transport: 'local',
+        worktreeRoot: '/tmp/wt',
+        roles: ['orchestrator', 'lane-runner', 'verifier'],
+        runner: { kind: 'opencode', port: 4166, maxLanes: 1 },
+      },
+    },
+    seats: [
+      { id: 'a', tool: 'opencode', model: 'acme/alpha-1', roles: ['implementer'], costClass: 'paid', ...seat },
+      { id: 'b', tool: 'opencode', model: 'acme/gamma-1', roles: ['implementer'], costClass: 'paid' },
+      { id: 'rev', tool: 'opencode', model: 'acme/beta-1', roles: ['reviewer'], costClass: 'paid' },
+    ],
+    chains: {
+      implementer: [{ seatId: 'a', ...step }, { seatId: 'b' }],
+      fix: [{ seatId: 'b' }],
+      reviewer: [{ seatId: 'rev' }],
+    },
+    ...extra,
+  };
+}
+
+function parsed(value: unknown) {
+  const result = parseInstallation(value);
+  if (!result.ok || !isFleetInstallationV2(result.installation)) {
+    throw new Error(result.ok ? 'not v2' : result.errors.join('; '));
+  }
+  return result.installation;
+}
+
+function errorsOf(value: unknown): string {
+  const result = parseInstallation(value);
+  return result.ok ? '' : result.errors.join('; ');
+}
+
+const UNTIL = '2027-01-01T00:00:00Z';
+
+describe('seat availability fields', () => {
+  it('parses, derives and round-trips the step and seat fields', () => {
+    const step = { state: 'inactive', priority: 2, weight: 3, reason: 'quota spent', until: UNTIL };
+    const raw = fixture(step, { state: 'inactive', reason: 'owner-off', until: UNTIL });
+    const installation = parsed(raw);
+    expect(installation.chains?.implementer?.[0]).toEqual({ seatId: 'a', ...step });
+    expect(installation.seats?.[0]).toMatchObject({ state: 'inactive', reason: 'owner-off', until: UNTIL });
+    const derived = deriveInstallationModel(installation);
+    expect(derived.model.seats?.[0]).toMatchObject({ state: 'inactive', reason: 'owner-off', until: UNTIL });
+    expect(derived.model.chains?.implementer?.[0]).toEqual({ seatId: 'a', ...step });
+    expect(parsed(JSON.parse(writeInstallationV2(installation)))).toEqual(installation);
+  });
+
+  it('leaves a file without the fields exactly as before', () => {
+    const installation = parsed(fixture());
+    expect(installation.chains?.implementer?.[0]).toEqual({ seatId: 'a' });
+    expect(Object.keys(installation.seats?.[0] ?? {})).toEqual(['id', 'tool', 'model', 'roles', 'costClass']);
+  });
+
+  it.each([
+    [{ state: 'off' }, 'chains.implementer[0].state'],
+    [{ priority: -1 }, 'chains.implementer[0].priority'],
+    [{ priority: 1.5 }, 'chains.implementer[0].priority'],
+    [{ weight: 0 }, 'chains.implementer[0].weight'],
+    [{ weight: 101 }, 'chains.implementer[0].weight'],
+    [{ reason: 'why' }, 'chains.implementer[0].reason'],
+    [{ until: UNTIL }, 'chains.implementer[0].until'],
+    [{ state: 'inactive', until: '2027-01-01' }, 'chains.implementer[0].until'],
+    [{ state: 'inactive', reason: 'line\nbreak' }, 'chains.implementer[0].reason'],
+  ])('refuses the step %j', (step, path) => {
+    expect(errorsOf(fixture(step))).toContain(path);
+  });
+
+  it.each([
+    [{ state: 'trial' }, 'seats[0].state'],
+    [{ reason: 'why' }, 'seats[0].reason'],
+    [{ priority: 1 }, 'seats[0]'],
+  ])('refuses the seat %j', (seat, path) => {
+    expect(errorsOf(fixture({}, seat))).toContain(path);
+  });
+
+  it('accepts an escalation seat that is inactive and out of the fix chain', () => {
+    const policy = { policy: { conductor: { enabled: true, escalationSeat: 'a' } } };
+    expect(errorsOf(fixture({}, {}, policy))).toContain('escalation-seat-not-in-fix-chain');
+    expect(errorsOf(fixture({}, { state: 'inactive' }, policy))).toBe('');
+  });
+
+  it('counts an inactive seat as unusable only while it is inactive', () => {
+    const chainOf = (step: Record<string, unknown>, nowIso: string) => {
+      const derived = deriveInstallationModel(parsed(fixture(step)));
+      return assessConfigHealth(derived.model, nowIso).chains.find((chain) => chain.role === 'implementer');
+    };
+    const step = { state: 'inactive', until: UNTIL };
+    expect(chainOf(step, '2026-12-01T00:00:00Z')).toMatchObject({ usable: 1, severity: 'ok', unavailable: [] });
+    expect(chainOf(step, '2027-02-01T00:00:00Z')).toMatchObject({ usable: 2, severity: 'ok' });
+  });
+
+  it('reports a chain with no active seat as an error', () => {
+    const derived = deriveInstallationModel(parsed(fixture({}, { state: 'inactive' }, {
+      chains: { implementer: [{ seatId: 'a' }], reviewer: [{ seatId: 'rev' }] },
+    })));
+    expect(assessConfigHealth(derived.model).chains[0]).toMatchObject({
+      severity: 'error',
+      usable: 0,
+      unavailable: [{ seatId: 'a', reason: 'inactive' }],
+    });
+  });
+});
