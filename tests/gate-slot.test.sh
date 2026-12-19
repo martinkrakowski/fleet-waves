@@ -155,5 +155,11 @@ out=$(run env PATH="$T/slow:$PATH" FLEET_V2_GATE_METRICS_FILE="$T/m2" FLEET_V2_G
 waited=$(( $(date +%s) - start ))
 if [ "$out" = ran ] && [ "$waited" -lt 4 ]; then ok 'a stalled write does not delay the command'; else bad "a stalled write does not delay the command ($out after ${waited}s)"; fi
 
+# Printable names are kept as they are; anything that would break the line is masked.
+for n in 'check$fast' 'a"b' 'a\b'; do printf '#!/bin/sh\nexit 0\n' > "$T/$n"; chmod +x "$T/$n"; done
+: > "$M"
+for n in 'check$fast' 'a"b' 'a\b'; do run env FLEET_V2_GATE_METRICS_FILE="$M" FLEET_V2_GATE_SLOTS=20 sh "$SCRIPT" "$T/$n" >/dev/null 2>&1; sleep 1; done
+if grep -qF '"command":"check$fast"}' "$M" && [ "$(grep -c '"command":"unprintable"}' "$M")" -eq 2 ]; then ok 'keeps a printable name and masks a quote or backslash'; else bad 'keeps a printable name and masks a quote or backslash'; fi
+
 [ "$fails" -eq 0 ] && echo 'gate-slot: all tests passed' || echo "gate-slot: $fails failure(s)"
 [ "$fails" -eq 0 ]

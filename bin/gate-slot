@@ -68,8 +68,10 @@ write_record() {
   [ -L "$metrics" ] && return 0
   if [ -e "$metrics" ] && [ ! -f "$metrics" ]; then return 0; fi
   name=${3##*/}
+  LC_ALL=C
+  export LC_ALL
   case $name in
-    '' | *[!A-Za-z0-9._+-]*) name=unprintable ;;
+    '' | *'"'* | *\\* | *[!\ -~]*) name=unprintable ;;
   esac
   load=''
   { read -r load _ < /proc/loadavg; } 2>/dev/null
