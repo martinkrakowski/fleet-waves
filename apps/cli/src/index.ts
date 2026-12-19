@@ -67,6 +67,7 @@ import { hostdCommand, hostdHelpRequested, HOSTD_HELP } from './hostd.js';
 import { configCheckCommand, configCheckHelpRequested, CONFIG_CHECK_HELP } from './config-check.js';
 import { runnersCommand, runnersHelpRequested, RUNNERS_HELP, type RunnersCliOptions } from './runners.js';
 import { sentinelCommand, sentinelHelpRequested, SENTINEL_HELP, type SentinelCliOptions } from './sentinel.js';
+import { optimizerCommand, optimizerHelpRequested, OPTIMIZER_HELP, type OptimizerCliOptions } from './optimizer.js';
 import { daemonCommand, daemonHelpRequested, DAEMON_HELP, type DaemonCliOptions } from './daemon.js';
 import { telemetryCommand, type TelemetryCliOptions } from './telemetry.js';
 import {
@@ -1142,6 +1143,7 @@ Commands:
   conductor status|halt|stop|resume|start|run
   daemon tick|status|pause|resume
   sentinel invariants [--json] [--doctor]
+  optimizer plan [--json]
   runners list|doctor [--json]
   hostd render-config --host <name>
   config check <file>
@@ -1248,6 +1250,7 @@ export async function runCli(
   orchestratorOptions?: OrchestratorCliOptions,
   sentinelOptions?: SentinelCliOptions,
   runnersOptions?: RunnersCliOptions,
+  optimizerOptions?: OptimizerCliOptions,
 ): Promise<number> {
   try {
     const { stateDir, restArgv } = extractStateDirOption(
@@ -1345,6 +1348,17 @@ export async function runCli(
         return 0;
       }
       return await configCheckCommand(restArgv.slice(1), io, {});
+    }
+    // The optimizer group composes only the read-only optimizer ports; it never composes the runtime or takes the conductor driver lock.
+    if (group === 'optimizer') {
+      if (optimizerHelpRequested(restArgv.slice(1))) {
+        io.stdout(`${OPTIMIZER_HELP}\n`);
+        return 0;
+      }
+      return await optimizerCommand(restArgv.slice(1), io, {
+        ...optimizerOptions,
+        stateDir: optimizerOptions?.stateDir ?? stateDir,
+      });
     }
     // The sentinel group never composes the runtime or takes the conductor driver lock; the invariant pass is read-only, and only the opt-in --doctor step records a finding and an attention item.
     if (group === 'sentinel') {

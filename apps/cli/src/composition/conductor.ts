@@ -1134,6 +1134,7 @@ export function gateHostExecutors(
   const out: CommandExecutorPort[] = [];
   for (const [name, spec] of Object.entries(installation?.hosts ?? {})) {
     if (spec.roles !== undefined && !spec.roles.includes('lane-runner')) continue;
+    if (spec.runner?.kind === 'agy') continue;
     const resolved = resolve(recordedHostRecord(installation, name));
     if (resolved.ok && !out.includes(resolved.executor)) out.push(resolved.executor);
   }

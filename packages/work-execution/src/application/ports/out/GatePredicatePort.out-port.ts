@@ -113,10 +113,24 @@ export interface GatePredicateResult {
   readonly outputEvidenceRef?: string;
 }
 
+/**
+ * The host that evaluates an agy candidate gate. The relay runs the gate in a
+ * detached worktree of the bare clone; the agy container itself is never a gate
+ * host. The paths are installation-controlled and are checked against the
+ * operator's trusted relay roots before any write.
+ */
+export interface GateRelayTarget {
+  readonly runner: AttemptRunnerRecord;
+  readonly barePath: string;
+  readonly worktreeRoot: string;
+}
+
 export interface EvaluateGatePredicatesRequest {
   readonly attemptId: string;
   readonly worktreePath: string;
   readonly runner: AttemptRunnerRecord | null;
+  /** The relay host and trusted paths for an agy gate; absent for an ordinary opencode gate. */
+  readonly relay?: GateRelayTarget;
   readonly baseCommit: string;
   readonly candidateHeadSha: string;
   readonly allowedPathPrefixes: readonly string[];
