@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import type {
   CommandExecutorPort,
@@ -11,7 +11,7 @@ import type {
   OrchestratorModelUnavailableReason,
 } from '../../application/ports/out/OrchestratorModelPort.out-port.js';
 import { AGY_RUNNER_ENV_ALLOWLIST, resolveBundledAgyRunPath } from './AgyRunnerAdapter.adapter.js';
-import { AgyOrchestratorModelAdapter } from './AgyOrchestratorModelAdapter.adapter.js';
+import { AgyOrchestratorModelAdapter, agyTickArgv } from './AgyOrchestratorModelAdapter.adapter.js';
 
 /**
  * The agy tick adapter never runs agy: a fake executor records the argv and
@@ -145,7 +145,13 @@ function reasonOf(result: OrchestratorModelResult): OrchestratorModelUnavailable
 }
 
 describe('AgyOrchestratorModelAdapter', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   test('runs agy-run in plan mode with a fixed argv', async () => {
+    // A frozen clock: the run's print timeout is what is left of the budget, so no time may pass.
+    vi.useFakeTimers({ toFake: ['Date'] });
     const executor = new FakeExecutor(answeredRun('a proposal'));
     const writer = new FakeWriter();
     const adapter = adapterOver(executor, writer);
@@ -164,7 +170,7 @@ describe('AgyOrchestratorModelAdapter', () => {
       'plan',
       '--sandbox',
       '--timeout',
-      '45m',
+      '44m',
     ]);
     const env = executor.calls[0]?.options?.env ?? {};
     expect(Object.keys(env).every((key) => AGY_RUNNER_ENV_ALLOWLIST.includes(key))).toBe(true);
@@ -237,7 +243,7 @@ describe('AgyOrchestratorModelAdapter', () => {
       readonly run: FakeRun;
       readonly reason: OrchestratorModelUnavailableReason;
     }> = [
-      { run: { exitCode: 0, stdout: '{"response":""}' }, reason: 'refused' },
+      { run: { exitCode: 0, stdout: '{"response":""}' }, reason: 'empty' },
       { run: { exitCode: 0, stdout: 'no json at all' }, reason: 'refused' },
       { run: { exitCode: 1, stderr: 'agy-run: agy is not on PATH' }, reason: 'refused' },
       { run: { exitCode: 3, stderr: 'agy-run: a lane is running' }, reason: 'refused' },
@@ -317,16 +323,18 @@ describe('AgyOrchestratorModelAdapter', () => {
   });
 
   test('never lets a request lengthen the seat budget', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const executor = new FakeExecutor(answeredRun('a proposal'));
     const adapter = adapterOver(executor, new FakeWriter(), { timeoutMs: 10 * 60 * 1000 });
 
     await adapter.ask(request({ timeoutMs: 6 * 60 * 60 * 1000 }));
     await adapter.ask(request({ timeoutMs: 2 * 60 * 1000 }));
 
-    expect(executor.calls[0]?.options?.timeoutMs).toBe(10 * 60 * 1000);
-    expect(executor.calls[0]?.argv).toContain('10m');
-    expect(executor.calls[1]?.options?.timeoutMs).toBe(2 * 60 * 1000);
-    expect(executor.calls[1]?.argv).toContain('2m');
+    // The run's limit is the bound minus the abort's 30 s reserve, rounded down to whole minutes for agy-run.
+    expect(executor.calls[0]?.options?.timeoutMs).toBe(10 * 60 * 1000 - 30_000);
+    expect(executor.calls[0]?.argv).toContain('9m');
+    expect(executor.calls[1]?.options?.timeoutMs).toBe(2 * 60 * 1000 - 30_000);
+    expect(executor.calls[1]?.argv).toContain('1m');
   });
 
   test('treats a malformed or empty answer as unavailable, never as an empty proposal', async () => {
@@ -336,5 +344,150 @@ describe('AgyOrchestratorModelAdapter', () => {
       const result = await adapter.ask(request());
       expect(result.kind).toBe('unavailable');
     }
+  });
+
+  test('types an empty answer as empty and an answer over 1 MiB as refused', async () => {
+    const blank = ['', '   ', '{"response":""}', '{"response":"  \\n "}'];
+    for (const stdout of blank) {
+      const result = await adapterOver(new FakeExecutor({ exitCode: 0, stdout }), new FakeWriter()).ask(request());
+      expect(reasonOf(result)).toBe('empty');
+    }
+    const edge = 'a'.repeat(1024 * 1024);
+    const atLimit = await adapterOver(new FakeExecutor(answeredRun(edge)), new FakeWriter()).ask(request());
+    expect(atLimit.kind).toBe('answered');
+    const over = await adapterOver(new FakeExecutor(answeredRun(`${edge}a`)), new FakeWriter()).ask(request());
+    expect(reasonOf(over)).toBe('refused');
+    const wide = await adapterOver(new FakeExecutor(answeredRun('é'.repeat(600 * 1024))), new FakeWriter()).ask(request());
+    expect(reasonOf(wide)).toBe('refused');
+  });
+
+  test('types an ssh failure as transport before any quota text, and reads quota text only from stderr', async () => {
+    const sshTimeout = new FakeExecutor({ exitCode: 255, stderr: 'ssh: connect to host lane: Connection timed out' });
+    expect(reasonOf(await adapterOver(sshTimeout, new FakeWriter()).ask(request()))).toBe('transport');
+    const sshQuota = new FakeExecutor({ exitCode: 255, stderr: 'Connection reset; 429 too many requests' });
+    expect(reasonOf(await adapterOver(sshQuota, new FakeWriter()).ask(request()))).toBe('transport');
+    const fromStderr = new FakeExecutor({ exitCode: 1, stderr: 'agy: 429 too many requests' });
+    expect(reasonOf(await adapterOver(fromStderr, new FakeWriter()).ask(request()))).toBe('quota');
+    const fromAnswer = new FakeExecutor({ exitCode: 1, stdout: '{"response":"quota exceeded rate limit"}', stderr: '' });
+    expect(reasonOf(await adapterOver(fromAnswer, new FakeWriter()).ask(request()))).toBe('refused');
+  });
+
+  test('ends the remote run when the budget is spent and keeps agy-run inside the budget', async () => {
+    // A frozen clock: the print timeout is whole minutes of what is left, so no time may pass.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const executor = new FakeExecutor({ exitCode: null, errorCode: 'timeout' });
+    const adapter = adapterOver(executor, new FakeWriter(), { timeoutMs: 150_000 });
+
+    const result = await adapter.ask(request({ timeoutMs: 150_000 }));
+
+    expect(reasonOf(result)).toBe('timeout');
+    expect(executor.calls).toHaveLength(2);
+    expect(executor.calls[0]?.argv).toContain('2m');
+    expect(executor.calls[1]?.argv).toEqual([resolveBundledAgyRunPath(), '--abort', '--dir', SCRATCH]);
+    expect(executor.calls[1]?.options?.timeoutMs).toBeLessThanOrEqual(60_000);
+    const slow = new FakeExecutor({ exitCode: 0, stdout: '{"response":"x"}' });
+    await adapterOver(slow, new FakeWriter(), { timeoutMs: 119_999 }).ask(request({ timeoutMs: 119_999 }));
+    expect(slow.calls).toHaveLength(1);
+    expect(slow.calls[0]?.argv).toContain('1m');
+    expect(() => adapterOver(slow, new FakeWriter(), { timeoutMs: 59_999 })).toThrow();
+  });
+
+  test('kills the process tree, bounds the output and types an overflow as refused', async () => {
+    const executor = new FakeExecutor({ exitCode: null, errorCode: 'max-buffer' });
+    const result = await adapterOver(executor, new FakeWriter()).ask(request());
+    expect(reasonOf(result)).toBe('refused');
+    expect(executor.calls[0]?.options?.killProcessTree).toBe(true);
+    expect(executor.calls[0]?.options?.maxBufferBytes).toBe(64 * 1024 * 1024);
+    expect(executor.calls).toHaveLength(2);
+    expect(executor.calls[1]?.argv).toContain('--abort');
+  });
+
+  test('reports a cost value that is present', async () => {
+    const stdout = JSON.stringify({ response: 'a proposal', usage: { input_tokens: 5, output_tokens: 1, cost_usd: 0.25 } });
+    const result = await adapterOver(new FakeExecutor({ exitCode: 0, stdout }), new FakeWriter()).ask(request());
+    if (result.kind !== 'answered') throw new Error('the tick did not answer');
+    expect(result.usage.costUsd).toBe(0.25);
+    const zero = JSON.stringify({ response: 'a proposal', usage: { cost_usd: 0 } });
+    const free = await adapterOver(new FakeExecutor({ exitCode: 0, stdout: zero }), new FakeWriter()).ask(request());
+    if (free.kind !== 'answered') throw new Error('the tick did not answer');
+    expect(free.usage.costUsd).toBe(0);
+  });
+
+  test('starts nothing when less than a minute is left after the writer, and rounds the remote limit down', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const slowWriter = async (): Promise<void> => {
+      vi.advanceTimersByTime(2);
+    };
+    const tooLate = new FakeExecutor(answeredRun('a proposal'));
+    const late = new AgyOrchestratorModelAdapter({
+      seatId: SEAT,
+      model: MODEL,
+      scratchDir: SCRATCH,
+      executor: tooLate,
+      writeBrief: slowWriter,
+      timeoutMs: TICK_BUDGET_MS,
+    });
+    expect(reasonOf(await late.ask(request({ timeoutMs: 90_001 })))).toBe('timeout');
+    expect(tooLate.calls).toHaveLength(0);
+
+    const justEnough = new FakeExecutor(answeredRun('a proposal'));
+    const enough = new AgyOrchestratorModelAdapter({
+      seatId: SEAT,
+      model: MODEL,
+      scratchDir: SCRATCH,
+      executor: justEnough,
+      writeBrief: async (): Promise<void> => undefined,
+      timeoutMs: TICK_BUDGET_MS,
+    });
+    expect((await enough.ask(request({ timeoutMs: 90_000 }))).kind).toBe('answered');
+    expect(justEnough.calls[0]?.argv).toContain('1m');
+    expect(justEnough.calls[0]?.options?.timeoutMs).toBe(60_000);
+
+    for (const remainingMs of [60_000, 60_001, 119_999, 120_000, 179_999, 45 * 60_000]) {
+      const argv = agyTickArgv({ scratchDir: SCRATCH, model: MODEL, timeoutMs: remainingMs });
+      const minutes = Number.parseInt(argv[argv.length - 1] ?? '', 10);
+      expect(minutes * 60_000).toBeLessThanOrEqual(remainingMs);
+    }
+  });
+
+  test('bounds an executor that ignores its own timeout', async () => {
+    vi.useFakeTimers();
+    const hung: CommandExecutorPort = { run: () => new Promise<CommandRunResult>(() => undefined) };
+    const adapter = adapterOver(hung, new FakeWriter(), { timeoutMs: 120_000, scratchDir: '/srv/fleet/agy-scratch/hung-1' });
+    const pending = adapter.ask(request({ timeoutMs: 120_000 }));
+    await vi.advanceTimersByTimeAsync(121_000 + 31_000);
+    expect(reasonOf(await pending)).toBe('timeout');
+  });
+
+  test('returns within the bound with a hung run and a hung abort', async () => {
+    vi.useFakeTimers();
+    const calls: Array<readonly string[]> = [];
+    const hung: CommandExecutorPort = {
+      run: (argv) => {
+        calls.push([...argv]);
+        return new Promise<CommandRunResult>(() => undefined);
+      },
+    };
+    const bound = 150_000;
+    const adapter = adapterOver(hung, new FakeWriter(), { timeoutMs: bound, scratchDir: '/srv/fleet/agy-scratch/hung-2' });
+    const startedAt = Date.now();
+    let settledAt: number | null = null;
+    const pending = adapter.ask(request({ timeoutMs: bound })).then((result) => {
+      settledAt = Date.now();
+      return result;
+    });
+    for (let step = 0; step < 200 && settledAt === null; step += 1) {
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    expect(reasonOf(await pending)).toBe('timeout');
+    // The run, then exactly one abort, and the abort names the remote session (the scratch worktree).
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual([resolveBundledAgyRunPath(), '--abort', '--dir', '/srv/fleet/agy-scratch/hung-2']);
+    // The run and the abort never settled: the scratch directory stays held, a second call is refused at once.
+    const again = await adapter.ask(request({ timeoutMs: bound }));
+    expect(reasonOf(again)).toBe('transport');
+    expect(calls).toHaveLength(2);
+    expect(settledAt).not.toBeNull();
+    expect((settledAt ?? Number.POSITIVE_INFINITY) - startedAt).toBeLessThanOrEqual(bound);
   });
 });

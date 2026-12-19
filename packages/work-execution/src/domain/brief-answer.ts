@@ -231,11 +231,13 @@ function selectDependencyOrder(
 ): WorkOrderRecord | 'ambiguous' | null {
   const merged = matching.filter((order) => order.state === 'merged');
   if (merged.length > 0) {
-    return merged.reduce((best, order) =>
-      order.updatedAtIso > best.updatedAtIso ||
-      (order.updatedAtIso === best.updatedAtIso && order.id > best.id)
-        ? order
-        : best,
+    return merged.reduce(
+      (best, order) =>
+        order.updatedAtIso > best.updatedAtIso ||
+        (order.updatedAtIso === best.updatedAtIso && order.id > best.id)
+          ? order
+          : best,
+      merged[0] as WorkOrderRecord,
     );
   }
   const live = matching.filter((order) => order.state !== 'stopped');

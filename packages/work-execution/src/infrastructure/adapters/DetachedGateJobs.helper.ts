@@ -48,8 +48,10 @@
  */
 
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { types } from 'node:util';
 
 import { decodeGateStartArgs, type JsonObject } from '@fleet/hostd-protocol';
+import type { IsProxy } from '@fleet/shared';
 
 import {
   listGateJobsOverVerb,
@@ -57,6 +59,14 @@ import {
   startGateJobOverVerb,
   type GatePollVerbOutcome,
 } from './GateJobVerb.helper.js';
+import {
+  snapshotSequenceStart,
+  parseSequenceStartLine,
+  sequenceStartArgs,
+  sequenceStartResult,
+  type SequenceStartRequest,
+  type SequenceStartResult,
+} from './GateSequence.helper.js';
 import { hostVerbsOf } from './HostVerbs.helper.js';
 import { noteShadowMismatch, noteVerbFallback } from './PassPhaseRecorder.adapter.js';
 import type {
@@ -67,11 +77,52 @@ import type {
 const DEFAULT_PTRACE_FILE = '/proc/sys/kernel/yama/ptrace_scope';
 
 /**
+ * Every variable name the single job script and its wrapper assign. Both scripts start from a clean set of
+ * variables: each of these names is unset first and the shell's export-all option is switched off. A test collects
+ * the assigned names from the script text and compares them with this list.
+ */
+export const SINGLE_JOB_CLEANED_NAMES: readonly string[] = [
+  '_run',
+  'base',
+  'code',
+  'd',
+  'deadline',
+  'dir',
+  'dl',
+  'ended',
+  'id',
+  'key',
+  'mac',
+  'mdead',
+  'mode',
+  'mrun',
+  'mstart',
+  'n',
+  'now',
+  'pf',
+  'pfile',
+  'pid',
+  'ps',
+  'py',
+  'py3',
+  'rc',
+  'root',
+  'runid',
+  'secs',
+  'start',
+  't',
+  'tmo',
+  'wrapper',
+];
+
+const CLEAN_SINGLE_JOB = `unset ${SINGLE_JOB_CLEANED_NAMES.join(' ')}\nset +a\n`;
+
+/**
  * The remote POSIX script. Arguments: state root (empty: default), job ref,
  * mode (`start` | `read`), timeout seconds, ptrace-scope file, run id (empty: none), then the job's
  * own argv. The key arrives on stdin in `start` mode. Prints one status line.
  */
-const POLL_SCRIPT = String.raw`root=$1; id=$2; mode=$3; secs=$4; pfile=$5; runid=$6; shift 6
+export const POLL_SCRIPT = CLEAN_SINGLE_JOB + String.raw`root=$1; id=$2; mode=$3; secs=$4; pfile=$5; runid=$6; shift 6
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
@@ -85,7 +136,7 @@ alive() {
   return 0
 }
 py='import sys,hmac,hashlib;k,m=sys.stdin.read().split("\n",1);print(hmac.new(k.encode(),m.encode(),hashlib.sha256).hexdigest())'
-wrapper='d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
+wrapper='${CLEAN_SINGLE_JOB}d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
 read key
 exec </dev/null
 fin() { echo "$1 $(date +%s) $2" >"$d/exit.tmp" && mv "$d/exit.tmp" "$d/exit"; }
@@ -414,6 +465,10 @@ export interface DetachedGateJobsOptions {
   readonly root?: string;
   /** The ptrace-scope file the wrapper requires to read 1 or more; default the kernel's Yama file. */
   readonly ptraceScopeFile?: string;
+  /** The directories gate sequences look their trusted tools up in; default `/usr/bin` and `/bin`. Tests only. */
+  readonly sequenceToolDirs?: readonly string[];
+  /** The Proxy detector the sequence entry points use to refuse a hostile request; default `util.types.isProxy`. */
+  readonly isProxy?: IsProxy;
   /** The clock for the overdue check of a verb answer; default `Date.now`. */
   readonly nowMs?: () => number;
   /** The repository name the host agent knows; a start goes over the `gate.start` verb only when it is set. */
@@ -876,6 +931,35 @@ export class DetachedGateJobs {
       };
     } catch {
       return { ok: false };
+    }
+  }
+
+  /**
+   * Starts one gate sequence: a host-side supervisor that runs the commands in order, each as its own job. The keys
+   * go on stdin only. A refusal word of the host is a typed refusal and nothing is started; a transport failure or
+   * an answer that cannot be read is `host-unreachable`, never a refusal, because the start may have happened
+   * (a repeated start with the same run id re-attaches). Never throws.
+   */
+  async startSequence(request: SequenceStartRequest): Promise<SequenceStartResult> {
+    try {
+      // The request is read exactly once, into a frozen copy; everything after reads only the copy.
+      const copy = snapshotSequenceStart(request, this.options.isProxy ?? types.isProxy);
+      if (copy === null) {
+        return { ok: false, reason: 'sequence-invalid' };
+      }
+      const { argv, input } = sequenceStartArgs(
+        copy,
+        this.options.root ?? '',
+        this.options.ptraceScopeFile ?? DEFAULT_PTRACE_FILE,
+        this.options.sequenceToolDirs,
+      );
+      const status = await this.executor.run(argv, { timeoutMs: 60_000, maxBufferBytes: 64 * 1024, input });
+      if (status === null || typeof status !== 'object' || status.exitCode !== 0 || status.error !== undefined) {
+        return { ok: false, reason: 'host-unreachable' };
+      }
+      return sequenceStartResult(parseSequenceStartLine(String(status.stdout)));
+    } catch {
+      return { ok: false, reason: 'host-unreachable' };
     }
   }
 

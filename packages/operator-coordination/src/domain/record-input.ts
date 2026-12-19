@@ -89,13 +89,20 @@ export function readPlainObjectLoose(value: unknown): Record<string, unknown> | 
   return out;
 }
 
-/** A fresh plain array copied by index (no iterator, no species); a non-array is returned unchanged. */
-export function plainArrayCopy(value: unknown): unknown {
+/**
+ * A fresh plain array copied by index (no iterator, no species); a non-array is
+ * returned unchanged. When `length` is supplied, it is the already-captured
+ * bound: the input array's `length` is never read again and exactly indices
+ * `0` through `length - 1` are copied. The caller must validate the captured
+ * length before calling this helper.
+ */
+export function plainArrayCopy(value: unknown, length?: number): unknown {
   if (!Array.isArray(value)) {
     return value;
   }
   const copy: unknown[] = [];
-  for (let index = 0; index < value.length; index += 1) {
+  const copyLength = length ?? value.length;
+  for (let index = 0; index < copyLength; index += 1) {
     const descriptor = Object.getOwnPropertyDescriptor(value, index);
     copy.push(descriptor === undefined ? undefined : descriptor.value);
   }

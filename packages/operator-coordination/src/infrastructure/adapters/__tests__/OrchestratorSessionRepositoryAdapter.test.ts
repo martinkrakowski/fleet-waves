@@ -26,6 +26,8 @@ function session(overrides: Partial<OrchestratorSessionRecord> = {}): Orchestrat
     projects: ['example-project'],
     claims: ['dispatch-attempt', 'prepare-fix'],
     scopes: ['message', 'orchestrate'],
+    role: 'observer',
+    topics: [],
     registeredByTokenId: 'token-example-1',
     startedAtIso: '2026-10-27T10:00:00.000Z',
     lastHeartbeatIso: '2026-10-27T10:00:30.000Z',
@@ -113,7 +115,11 @@ describe('OrchestratorSessionRepositoryAdapter', () => {
       revision: number;
       session: OrchestratorSessionRecord;
     }>;
-    expect(parsed).toEqual([{ revision: 1, session: session() }]);
+    // An observer with no topics is stored without those two keys (an older build reads the row).
+    const storedFields = Object.fromEntries(
+      Object.entries(session()).filter(([key]) => key !== 'role' && key !== 'topics'),
+    );
+    expect(parsed).toEqual([{ revision: 1, session: storedFields }]);
 
     const other = new OrchestratorSessionRepositoryAdapter({ stateDir: tempDir });
     expect(await other.get('orch-example-1')).toEqual({ revision: 1, session: session() });

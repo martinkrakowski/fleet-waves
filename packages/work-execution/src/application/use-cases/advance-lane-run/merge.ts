@@ -24,9 +24,20 @@ import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { readVerifiedFrozenManifest } from './frozen-manifest.js';
 import { PHASED_GATE_PASS_DETAIL, recordGateReceipts } from './collect-gate.js';
+import { nonPassingGatePredicatesOf, nonPassingSlowGatePredicatesOfRun } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import { isOwnedPath } from '../../../domain/park-class.js';
 
 /** The `acceptance-rejected` detail of a head whose slow gate phase failed (GATEPHASE). */
 export const SLOW_GATE_REJECTION_DETAIL = 'slow-gate';
+
+/**
+ * The `acceptance-rejected` detail of a head whose slow gate phase gave no verdict because of infrastructure (no gate
+ * slot, a killed command, an unreadable host). It is final, so the decider can retry it; it never reaches a fix round.
+ */
+export const SLOW_GATE_INFRA_DETAIL = 'slow-gate-infra';
+
+/** How many infrastructure answers of the slow gate at one head may be retried; they never use up the one retry of a real failure. */
+export const SLOW_GATE_INFRA_RETRIES = 2;
 
 type ActDecision = Extract<LaneRunDecision, { kind: 'act' }>;
 type ReconcileDecision = Extract<LaneRunDecision, { kind: 'reconcile' }>;
@@ -49,7 +60,7 @@ export interface AcceptanceFacts {
   /** KF-23: the accept retry ordinal at `head12`, or null when no retry is due. */
   readonly acceptanceRetry: number | null;
   /** AR1: why the head's acceptance was rejected; `review-findings` only for the review-blocked rejection. */
-  readonly acceptanceRejection: 'review-findings' | 'second-review-required' | 'slow-gate' | 'other';
+  readonly acceptanceRejection: 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'other';
   /**
    * CB21: the accept retry ordinal for a re-assessment of a head rejected only
    * because it needs a second review, or null when none is due. It is due when
@@ -57,6 +68,18 @@ export interface AcceptanceFacts {
    * has produced a final result since.
    */
   readonly secondReviewReassess: number | null;
+  /**
+   * SLOWGATE: the accept retry ordinal that re-runs the slow gate phase at this head (only the commands that did not pass),
+   * or null when none is due: a failure gets one retry unless it names a file the lane owns, an infrastructure answer
+   * gets at most `SLOW_GATE_INFRA_RETRIES`.
+   */
+  readonly slowGateRetry: number | null;
+  /**
+   * An accept that ended `acceptance-unknown` (no verdict) at this head gets a new acceptance under the next accept key,
+   * the old result staying in the journal: once automatically before the first park, and once more for each operator
+   * resume since. Null when none is due.
+   */
+  readonly acceptUnknownRetry: number | null;
   readonly preMerge: 'none' | 'passed' | 'failed' | 'unknown';
   readonly ci: 'pending' | 'passed' | 'failed' | 'unknown';
   readonly pr: {
@@ -268,7 +291,7 @@ function acceptanceRejectionOf(
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
   head12: string | null,
-): 'none' | 'review-findings' | 'second-review-required' | 'slow-gate' | 'unclassified' {
+): 'none' | 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'unclassified' {
   if (head12 === null) {
     return 'none';
   }
@@ -295,6 +318,9 @@ function acceptanceRejectionOf(
   }
   if (final.detail === SLOW_GATE_REJECTION_DETAIL) {
     return 'slow-gate';
+  }
+  if (final.detail === SLOW_GATE_INFRA_DETAIL) {
+    return 'slow-gate-infra';
   }
   return final.detail === 'review-findings' ? 'review-findings' : 'unclassified';
 }
@@ -687,6 +713,135 @@ async function confirmedMergedPrOf(
  * run reads its PR — by number when one is recorded, else by branch — keeping
  * only a merged PR, for the merged-PR rule only.
  */
+/**
+ * The accept retry ordinal for an acceptance that ended `acceptance-unknown` at `head12`, or null. The latest accept
+ * intent at the head must hold an ambiguous `acceptance-unknown` result and no final one. Due when it is the only
+ * accept at the head that ended unknown (one automatic retry before the first park), or when the run was resumed
+ * since that result (a `parked` conduct entry follows it: one more per resume); never past `LANE_RUN_MAX_RETRY`.
+ */
+function acceptUnknownRetryOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  head12: string | null,
+): number | null {
+  if (head12 === null) {
+    return null;
+  }
+  const { latestIntentKey, acceptIntentsAtHead } = acceptIntentsOf(entries, runId, head12);
+  if (latestIntentKey === null || acceptIntentsAtHead > LANE_RUN_MAX_RETRY || finalResultOfKey(entries, latestIntentKey) !== null) {
+    return null;
+  }
+  const unknownIndex = entries.findIndex(
+    (entry) => entry.kind === 'result' && entry.key === latestIntentKey && entry.outcome === 'ambiguous' && entry.reasonCode === 'acceptance-unknown',
+  );
+  if (unknownIndex === -1) {
+    return null;
+  }
+  let unknownIntents = 0;
+  for (const entry of entries) {
+    if (entry.kind !== 'result' || entry.runId !== runId || entry.key === null || entry.outcome !== 'ambiguous' || entry.reasonCode !== 'acceptance-unknown') {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed !== null && parsed.kind === 'step' && parsed.step === 'accept' && parsed.head12 === head12) {
+      unknownIntents += 1;
+    }
+  }
+  if (unknownIntents === 1) {
+    return acceptIntentsAtHead;
+  }
+  for (let index = unknownIndex + 1; index < entries.length; index += 1) {
+    const entry = entries[index];
+    if (entry.kind === 'conduct' && entry.runId === runId && entry.state === 'parked') {
+      return acceptIntentsAtHead;
+    }
+  }
+  return null;
+}
+
+/** The package root of a path (`packages/x`, `apps/x`), or the path itself: a failure inside the lane's own package is the lane's. */
+function packageRootOf(path: string): string {
+  const parts = path.split('/');
+  return (parts[0] === 'packages' || parts[0] === 'apps') && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : path;
+}
+
+/**
+ * SLOWGATE: the accept retry ordinal for the slow gate phase, or null. Read from the journal alone, except for the one
+ * question a failure needs answered: does it name a file of the lane? The latest accept result at the head must be the
+ * slow-gate rejection or the slow-gate unknown. A real failure is retried once, only when every failing file the gate
+ * named lies outside the lane's owned paths and outside the packages those paths belong to; a failure that names no
+ * file is retried once too, and one that cannot be read is never retried (it goes to the fix round as before).
+ * An infrastructure answer is retried up to `SLOW_GATE_INFRA_RETRIES` times without using up that one retry.
+ */
+async function slowGateRetryOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
+  latest: AttemptRecord,
+  head12: string | null,
+): Promise<number | null> {
+  if (head12 === null || latest.artifacts === null) {
+    return null;
+  }
+  const { latestIntentKey, acceptIntentsAtHead } = acceptIntentsOf(entries, record.runId, head12);
+  if (latestIntentKey === null || acceptIntentsAtHead > LANE_RUN_MAX_RETRY) {
+    return null;
+  }
+  let failed = 0;
+  let infra = 0;
+  let latestKind: 'failed' | 'infra' | null = null;
+  for (const entry of entries) {
+    if (entry.kind !== 'intent' || entry.runId !== record.runId || entry.key === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed === null || parsed.kind !== 'step' || parsed.step !== 'accept' || parsed.head12 !== head12) {
+      continue;
+    }
+    const final = finalResultOfKey(entries, entry.key);
+    latestKind = null;
+    if (final !== null && final.reasonCode === 'acceptance-rejected' && final.detail === SLOW_GATE_REJECTION_DETAIL) {
+      failed += 1;
+      latestKind = 'failed';
+    } else if (final !== null && final.reasonCode === 'acceptance-rejected' && final.detail === SLOW_GATE_INFRA_DETAIL) {
+      infra += 1;
+      latestKind = 'infra';
+    }
+  }
+  if (latestKind === null || failed > 1 || infra > SLOW_GATE_INFRA_RETRIES) {
+    return null;
+  }
+  if (latestKind === 'infra') {
+    return infra <= SLOW_GATE_INFRA_RETRIES ? acceptIntentsAtHead : null;
+  }
+  if (failed !== 1 || ctx.deps.executionJournal === undefined || ctx.deps.workOrderRepo === undefined) {
+    return null;
+  }
+  try {
+    const workOrder = await ctx.deps.workOrderRepo.findWorkOrderById(record.workOrderId);
+    if (workOrder === null) {
+      return null;
+    }
+    const owned = [...workOrder.ownedPaths];
+    const roots = new Set(owned.map(packageRootOf));
+    const journal = await ctx.deps.executionJournal.listJournalEntriesForAttempt(latest.id);
+    const failing = nonPassingGatePredicatesOf(journal, latest.id, latest.artifacts.headCommit);
+    if (failing.length === 0) {
+      return null;
+    }
+    for (const predicate of failing) {
+      for (const file of predicate.failingFiles ?? []) {
+        if (isOwnedPath(file, owned) || roots.has(packageRootOf(file))) {
+          return null;
+        }
+      }
+    }
+    return acceptIntentsAtHead;
+  } catch {
+    return null;
+  }
+}
+
 export async function acceptanceFactsOf(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
@@ -704,7 +859,7 @@ export async function acceptanceFactsOf(
   // never while halted. Every failed read parks as today (`other`).
   const rejectionRead = acceptanceRejectionOf(entries, record.runId, head12);
   let acceptanceRejection: AcceptanceFacts['acceptanceRejection'] = 'other';
-  if (rejectionRead === 'review-findings' || rejectionRead === 'second-review-required' || rejectionRead === 'slow-gate') {
+  if (rejectionRead === 'review-findings' || rejectionRead === 'second-review-required' || rejectionRead === 'slow-gate' || rejectionRead === 'slow-gate-infra') {
     acceptanceRejection = rejectionRead;
   } else if (
     rejectionRead === 'unclassified' &&
@@ -719,6 +874,13 @@ export async function acceptanceFactsOf(
     acceptanceRejection === 'second-review-required' && acceptance === 'rejected' && state === 'accepting' && !halted
       ? secondReviewReassessOf(entries, record.runId, head12)
       : null;
+  const slowGateRetry =
+    state === 'accepting' && !halted && ctx.deps.gatePhases === true && latest !== null && latest.artifacts !== null &&
+    acceptance === 'rejected' && (acceptanceRejection === 'slow-gate' || acceptanceRejection === 'slow-gate-infra')
+      ? await slowGateRetryOf(ctx, record, entries, latest, head12)
+      : null;
+  const acceptUnknownRetry =
+    state === 'accepting' && !halted && acceptance === 'unknown' ? acceptUnknownRetryOf(entries, record.runId, head12) : null;
   const acceptedHead12 = acceptedHead12Of(entries, record.runId);
   let preMerge: AcceptanceFacts['preMerge'] = 'none';
   let ci: AcceptanceFacts['ci'] = 'unknown';
@@ -792,7 +954,7 @@ export async function acceptanceFactsOf(
     pr = await confirmedMergedPrOf(ctx, record, latest, ctx.deps.forgeRead);
   }
   const merge = mergeFactsOf(acceptance, ctx.deps.autoMergeEnabled);
-  return { acceptance, acceptanceRetry, acceptanceRejection, secondReviewReassess, acceptedHead12, preMerge, ci, pr, merge };
+  return { acceptance, acceptanceRetry, acceptanceRejection, secondReviewReassess, slowGateRetry, acceptUnknownRetry, acceptedHead12, preMerge, ci, pr, merge };
 }
 
 /**
@@ -862,9 +1024,10 @@ async function runAcceptBody(
     return { outcome: 'waiting', reason: 'gate-pending' };
   }
   if (slow !== 'passed') {
-    const slowReason: LaneRunResultReasonCode = slow === 'failed' ? 'acceptance-rejected' : 'acceptance-unknown';
-    const slowDetail = slow === 'failed' ? SLOW_GATE_REJECTION_DETAIL : null;
-    const slowResult = slow === 'failed' ? 'completed' : 'ambiguous';
+    const rejected = slow === 'failed' || slow === 'infra';
+    const slowReason: LaneRunResultReasonCode = rejected ? 'acceptance-rejected' : 'acceptance-unknown';
+    const slowDetail = slow === 'failed' ? SLOW_GATE_REJECTION_DETAIL : slow === 'infra' ? SLOW_GATE_INFRA_DETAIL : null;
+    const slowResult = rejected ? 'completed' : 'ambiguous';
     const slowRefusal = await appendRunResult(ctx, request, key, slowResult, slowReason, slowDetail);
     if (slowRefusal !== null) {
       return refusedResult(slowRefusal);
@@ -931,6 +1094,23 @@ async function gatePassedFastOnly(ctx: AdvanceStepContext, record: LaneRunRecord
 }
 
 /**
+ * Whether the slow gate run just evaluated (journal run `gateRun`, 0 for the first accept key) holds a command that
+ * definitely failed (`fail`). Only that run is read: an `unknown` that stored no rows must not re-read an earlier failed
+ * run and spend the retry again. Unreadable reads as no.
+ */
+async function slowRunHasDefiniteFailure(ctx: AdvanceStepContext, latest: AttemptRecord, gateRun: number): Promise<boolean> {
+  if (ctx.deps.executionJournal === undefined || latest.artifacts === null) {
+    return false;
+  }
+  try {
+    const entries = await ctx.deps.executionJournal.listJournalEntriesForAttempt(latest.id);
+    return nonPassingSlowGatePredicatesOfRun(entries, latest.id, latest.artifacts.headCommit, gateRun).some((predicate) => predicate.verdict === 'fail');
+  } catch {
+    return false;
+  }
+}
+
+/**
  * GATEPHASE: evaluate the slow half of the frozen gate at the accepted head, under the accept key's retry.
  * `passed` also covers a gate that is not two-phase (nothing deferred) and an unwired gate port (today's
  * path); `pending` leaves the accept intent unread, so the next pass polls the same jobs again; a failure of
@@ -943,7 +1123,7 @@ async function runSlowGatePhase(
   latest: AttemptRecord,
   request: AdvanceLaneRunRequest,
   key: string,
-): Promise<'passed' | 'failed' | 'pending' | 'unknown'> {
+): Promise<'passed' | 'failed' | 'pending' | 'infra' | 'unknown'> {
   const gate = ctx.deps.evaluateAttemptGate;
   if (latest.artifacts === null) {
     return 'passed';
@@ -971,6 +1151,13 @@ async function runSlowGatePhase(
     }
     if (verdict.verdict === 'failed') {
       return 'failed';
+    }
+    if (verdict.verdict === 'unknown' && (verdict as { refused?: unknown }).refused === undefined) {
+      // The gate answered but gave no verdict (no slot, a killed command, an unreachable host): infrastructure,
+      // unless a command of the same run definitely failed. The gate's verdict is decided by the FIRST non-pass in
+      // declared order, so a killed command before a failed one hides the failure behind `unknown`; the definite
+      // failure wins here, so it takes the failure path with its ownership check and its fix round.
+      return (await slowRunHasDefiniteFailure(ctx, latest, gateRun ?? 0)) ? 'failed' : 'infra';
     }
     if (verdict.verdict !== 'passed') {
       return 'unknown';

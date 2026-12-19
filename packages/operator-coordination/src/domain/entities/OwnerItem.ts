@@ -198,6 +198,34 @@ function timestampErrorValue(value: string): string | null {
   return null;
 }
 
+/** A lane block ref: `planId/laneId` or `projectId/planId/laneId`. */
+function isValidLaneBlockRef(ref: string): boolean {
+  const parts = ref.split('/');
+  if (parts.length === 2) {
+    return OWNER_ITEM_PLAN_ID_PATTERN.test(parts[0]) && OWNER_ITEM_LANE_ID_PATTERN.test(parts[1]);
+  }
+  if (parts.length === 3) {
+    return (
+      OWNER_ITEM_PROJECT_ID_PATTERN.test(parts[0]) &&
+      OWNER_ITEM_PLAN_ID_PATTERN.test(parts[1]) &&
+      OWNER_ITEM_LANE_ID_PATTERN.test(parts[2])
+    );
+  }
+  return false;
+}
+
+/** A pr block ref: `repository#number`. */
+function isValidPrBlockRef(ref: string): boolean {
+  const hash = ref.lastIndexOf('#');
+  if (hash <= 0 || hash === ref.length - 1) {
+    return false;
+  }
+  if (repositoryError(ref.slice(0, hash)) !== null) {
+    return false;
+  }
+  return PR_NUMBER_PATTERN.test(ref.slice(hash + 1));
+}
+
 function blockRefError(kind: string, ref: unknown, index: number): string | null {
   const message = `OwnerItem blocks[${index}] ref is not a ${kind} reference`;
   if (typeof ref !== 'string') {
@@ -207,47 +235,15 @@ function blockRefError(kind: string, ref: unknown, index: number): string | null
     return `OwnerItem blocks[${index}] ref contains a secret-shaped value and was refused`;
   }
   if (kind === 'lane') {
-    const parts = ref.split('/');
-    if (parts.length === 2) {
-      if (!OWNER_ITEM_PLAN_ID_PATTERN.test(parts[0]) || !OWNER_ITEM_LANE_ID_PATTERN.test(parts[1])) {
-        return message;
-      }
-    } else if (parts.length === 3) {
-      if (
-        !OWNER_ITEM_PROJECT_ID_PATTERN.test(parts[0]) ||
-        !OWNER_ITEM_PLAN_ID_PATTERN.test(parts[1]) ||
-        !OWNER_ITEM_LANE_ID_PATTERN.test(parts[2])
-      ) {
-        return message;
-      }
-    } else {
-      return message;
-    }
-    return null;
+    return isValidLaneBlockRef(ref) ? null : message;
   }
   if (kind === 'pr') {
-    const hash = ref.lastIndexOf('#');
-    if (hash <= 0 || hash === ref.length - 1) {
-      return message;
-    }
-    if (repositoryError(ref.slice(0, hash)) !== null) {
-      return message;
-    }
-    if (!PR_NUMBER_PATTERN.test(ref.slice(hash + 1))) {
-      return message;
-    }
-    return null;
+    return isValidPrBlockRef(ref) ? null : message;
   }
   if (kind === 'plan') {
-    if (!OWNER_ITEM_PLAN_ID_PATTERN.test(ref)) {
-      return message;
-    }
-    return null;
+    return OWNER_ITEM_PLAN_ID_PATTERN.test(ref) ? null : message;
   }
-  if (idFieldError('ref', ref) !== null) {
-    return message;
-  }
-  return null;
+  return idFieldError('ref', ref) === null ? null : message;
 }
 
 function blocksErrorValue(blocks: unknown): string | null {
@@ -276,50 +272,110 @@ function blocksErrorValue(blocks: unknown): string | null {
   return null;
 }
 
+/** True when any string value of a parsed record is secret-shaped. */
+function hasSecretShapedStringProperty(parsed: Record<string, unknown>): boolean {
+  for (const key of Object.keys(parsed)) {
+    const value = parsed[key];
+    if (typeof value === 'string' && isSecretShaped(value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** The ref kinds an owner item may carry. */
+function isAllowedRefKind(kind: unknown): kind is OwnerItemRefRecord['kind'] {
+  return (
+    kind === 'pr' ||
+    kind === 'lane' ||
+    kind === 'work-order' ||
+    kind === 'question' ||
+    kind === 'plan-decision' ||
+    kind === 'run'
+  );
+}
+
+/**
+ * The identity of one typed ref — what makes two refs the same ref — or null
+ * when the record is not a well-formed ref of its kind.
+ */
+function refIdentityKey(kind: OwnerItemRefRecord['kind'], parsed: Record<string, unknown>): string | null {
+  if (kind === 'pr') {
+    if (
+      Object.keys(parsed).length !== 3 ||
+      typeof parsed.repository !== 'string' ||
+      repositoryError(parsed.repository) !== null ||
+      typeof parsed.number !== 'number' ||
+      !Number.isSafeInteger(parsed.number) ||
+      parsed.number < 1
+    ) {
+      return null;
+    }
+    return JSON.stringify(['pr', parsed.repository, parsed.number]);
+  }
+  if (kind === 'lane') {
+    if (
+      Object.keys(parsed).length !== 3 ||
+      typeof parsed.planId !== 'string' ||
+      !OWNER_ITEM_PLAN_ID_PATTERN.test(parsed.planId) ||
+      typeof parsed.laneId !== 'string' ||
+      !OWNER_ITEM_LANE_ID_PATTERN.test(parsed.laneId)
+    ) {
+      return null;
+    }
+    return JSON.stringify(['lane', parsed.planId, parsed.laneId]);
+  }
+  if (kind === 'plan-decision') {
+    if (
+      Object.keys(parsed).length !== 3 ||
+      typeof parsed.planId !== 'string' ||
+      !OWNER_ITEM_PLAN_ID_PATTERN.test(parsed.planId) ||
+      typeof parsed.decisionId !== 'string' ||
+      !OWNER_ITEM_DECISION_ID_PATTERN.test(parsed.decisionId)
+    ) {
+      return null;
+    }
+    return JSON.stringify(['plan-decision', parsed.planId, parsed.decisionId]);
+  }
+  if (Object.keys(parsed).length !== 2 || typeof parsed.id !== 'string' || idFieldError('id', parsed.id) !== null) {
+    return null;
+  }
+  return JSON.stringify([kind, parsed.id]);
+}
+
+/** The refusal for one typed ref, or null when it is a well-formed, distinct ref. */
+function singleRefErrorValue(rawRef: unknown, index: number, seen: Set<string>): string | null {
+  const parsed = readPlainObjectWithOptional(rawRef, ['kind'], REF_ALLOWED_KEYS);
+  if (parsed === null) {
+    return 'OwnerItem refs must be at most 16 distinct typed references';
+  }
+  const kind = parsed.kind;
+  if (!isAllowedRefKind(kind)) {
+    return 'OwnerItem refs must be at most 16 distinct typed references';
+  }
+  if (hasSecretShapedStringProperty(parsed)) {
+    return `OwnerItem refs[${index}] contains a secret-shaped value and was refused`;
+  }
+  const identity = refIdentityKey(kind, parsed);
+  if (identity === null) {
+    return `OwnerItem refs[${index}] is not a ${kind} reference`;
+  }
+  seen.add(identity);
+  if (seen.size !== index + 1) {
+    return 'OwnerItem refs must be at most 16 distinct typed references';
+  }
+  return null;
+}
+
 function refsErrorValue(refs: unknown): string | null {
   if (!Array.isArray(refs) || refs.length > OWNER_ITEM_LIMITS.refs) {
     return 'OwnerItem refs must be at most 16 distinct typed references';
   }
   const seen = new Set<string>();
   for (let index = 0; index < refs.length; index += 1) {
-    const parsed = readPlainObjectWithOptional(refs[index], ['kind'], REF_ALLOWED_KEYS);
-    if (parsed === null) {
-      return 'OwnerItem refs must be at most 16 distinct typed references';
-    }
-    const kind = parsed.kind;
-    if (kind !== 'pr' && kind !== 'lane' && kind !== 'work-order' && kind !== 'question' && kind !== 'plan-decision' && kind !== 'run') {
-      return 'OwnerItem refs must be at most 16 distinct typed references';
-    }
-    for (const key of Object.keys(parsed)) {
-      const value = parsed[key];
-      if (typeof value === 'string' && isSecretShaped(value)) {
-        return `OwnerItem refs[${index}] contains a secret-shaped value and was refused`;
-      }
-    }
-    const notRef = `OwnerItem refs[${index}] is not a ${kind} reference`;
-    if (kind === 'pr') {
-      if (Object.keys(parsed).length !== 3 || typeof parsed.repository !== 'string' || repositoryError(parsed.repository) !== null || typeof parsed.number !== 'number' || !Number.isSafeInteger(parsed.number) || parsed.number < 1) {
-        return notRef;
-      }
-      seen.add(JSON.stringify(['pr', parsed.repository, parsed.number]));
-    } else if (kind === 'lane') {
-      if (Object.keys(parsed).length !== 3 || typeof parsed.planId !== 'string' || !OWNER_ITEM_PLAN_ID_PATTERN.test(parsed.planId) || typeof parsed.laneId !== 'string' || !OWNER_ITEM_LANE_ID_PATTERN.test(parsed.laneId)) {
-        return notRef;
-      }
-      seen.add(JSON.stringify(['lane', parsed.planId, parsed.laneId]));
-    } else if (kind === 'plan-decision') {
-      if (Object.keys(parsed).length !== 3 || typeof parsed.planId !== 'string' || !OWNER_ITEM_PLAN_ID_PATTERN.test(parsed.planId) || typeof parsed.decisionId !== 'string' || !OWNER_ITEM_DECISION_ID_PATTERN.test(parsed.decisionId)) {
-        return notRef;
-      }
-      seen.add(JSON.stringify(['plan-decision', parsed.planId, parsed.decisionId]));
-    } else {
-      if (Object.keys(parsed).length !== 2 || typeof parsed.id !== 'string' || idFieldError('id', parsed.id) !== null) {
-        return notRef;
-      }
-      seen.add(JSON.stringify([kind, parsed.id]));
-    }
-    if (seen.size !== index + 1) {
-      return 'OwnerItem refs must be at most 16 distinct typed references';
+    const error = singleRefErrorValue(refs[index], index, seen);
+    if (error !== null) {
+      return error;
     }
   }
   return null;
@@ -343,6 +399,44 @@ function kindRefsErrorValue(kind: OwnerItemKindValue, refs: unknown): string | n
   return null;
 }
 
+/** The body of a resolution, checked against the kind of resolution it claims. */
+function isValidResolutionBody(resKind: OwnerItemResolutionKind, parsed: Record<string, unknown>): boolean {
+  if (resKind === 'merged' || resKind === 'pr-closed') {
+    return (
+      Object.keys(parsed).length === 2 &&
+      typeof parsed.observedAtIso === 'string' &&
+      timestampErrorValue(parsed.observedAtIso) === null
+    );
+  }
+  if (resKind === 'answered') {
+    return (
+      Object.keys(parsed).length === 3 &&
+      typeof parsed.questionId === 'string' &&
+      idFieldError('questionId', parsed.questionId) === null &&
+      typeof parsed.answeredAtIso === 'string' &&
+      timestampErrorValue(parsed.answeredAtIso) === null
+    );
+  }
+  if (resKind === 'plan-decided' || resKind === 'decision-removed') {
+    return (
+      Object.keys(parsed).length === 3 &&
+      typeof parsed.planRevision === 'number' &&
+      Number.isSafeInteger(parsed.planRevision) &&
+      parsed.planRevision >= 1 &&
+      typeof parsed.atIso === 'string' &&
+      timestampErrorValue(parsed.atIso) === null
+    );
+  }
+  return (
+    Object.keys(parsed).length === 4 &&
+    (parsed.via === 'cli' || parsed.via === 'web') &&
+    typeof parsed.by === 'string' &&
+    idFieldError('by', parsed.by) === null &&
+    typeof parsed.atIso === 'string' &&
+    timestampErrorValue(parsed.atIso) === null
+  );
+}
+
 function resolutionErrorValue(resolution: unknown, kind: OwnerItemKindValue): string | null {
   const parsed = readPlainObjectWithOptional(resolution, ['kind'], RESOLUTION_ALLOWED_KEYS);
   if (parsed === null) {
@@ -355,25 +449,10 @@ function resolutionErrorValue(resolution: unknown, kind: OwnerItemKindValue): st
   if (!(OWNER_ITEM_RESOLUTIONS_BY_KIND[kind] as readonly OwnerItemResolutionKind[]).includes(resKind as OwnerItemResolutionKind)) {
     return 'invalid';
   }
-  for (const key of Object.keys(parsed)) {
-    const value = parsed[key];
-    if (typeof value === 'string' && isSecretShaped(value)) {
-      return 'invalid';
-    }
+  if (hasSecretShapedStringProperty(parsed)) {
+    return 'invalid';
   }
-  if (resKind === 'merged' || resKind === 'pr-closed') {
-    if (Object.keys(parsed).length !== 2 || typeof parsed.observedAtIso !== 'string' || timestampErrorValue(parsed.observedAtIso) !== null) {
-      return 'invalid';
-    }
-  } else if (resKind === 'answered') {
-    if (Object.keys(parsed).length !== 3 || typeof parsed.questionId !== 'string' || idFieldError('questionId', parsed.questionId) !== null || typeof parsed.answeredAtIso !== 'string' || timestampErrorValue(parsed.answeredAtIso) !== null) {
-      return 'invalid';
-    }
-  } else if (resKind === 'plan-decided' || resKind === 'decision-removed') {
-    if (Object.keys(parsed).length !== 3 || typeof parsed.planRevision !== 'number' || !Number.isSafeInteger(parsed.planRevision) || parsed.planRevision < 1 || typeof parsed.atIso !== 'string' || timestampErrorValue(parsed.atIso) !== null) {
-      return 'invalid';
-    }
-  } else if (Object.keys(parsed).length !== 4 || (parsed.via !== 'cli' && parsed.via !== 'web') || typeof parsed.by !== 'string' || idFieldError('by', parsed.by) !== null || typeof parsed.atIso !== 'string' || timestampErrorValue(parsed.atIso) !== null) {
+  if (!isValidResolutionBody(resKind as OwnerItemResolutionKind, parsed)) {
     return 'invalid';
   }
   return null;
@@ -499,6 +578,14 @@ function historyStartError(history: readonly unknown[], createdAtIso: string): s
   return null;
 }
 
+/** One field of an object value, or undefined when the value is not an object. */
+function readObjectField(value: unknown, key: string): unknown {
+  if (value === null || typeof value !== 'object') {
+    return undefined;
+  }
+  return (value as Record<string, unknown>)[key];
+}
+
 /** The last entry must agree with the record's state, resolution and withdrawal. */
 function historyFinalError(history: readonly unknown[], state: OwnerItemState, resolution: unknown, withdrawal: unknown): string | null {
   const last = readPlainObject(history[history.length - 1], ['event', 'atIso', 'reason']);
@@ -506,26 +593,18 @@ function historyFinalError(history: readonly unknown[], state: OwnerItemState, r
     return 'invalid';
   }
   if (state === 'open') {
-    if (last.event !== 'opened' && last.event !== 'reopened') {
-      return 'invalid';
-    }
-  } else if (state === 'closed') {
+    return last.event === 'opened' || last.event === 'reopened' ? null : 'invalid';
+  }
+  if (state === 'closed') {
     if (last.event !== 'closed') {
       return 'invalid';
     }
-    const resKind = resolution !== null && typeof resolution === 'object' ? (resolution as Record<string, unknown>).kind : undefined;
-    if (last.reason !== resKind) {
-      return 'invalid';
-    }
-  } else if (last.event !== 'withdrawn') {
-    return 'invalid';
-  } else {
-    const withdrawReason = withdrawal !== null && typeof withdrawal === 'object' ? (withdrawal as Record<string, unknown>).reason : undefined;
-    if (last.reason !== withdrawReason) {
-      return 'invalid';
-    }
+    return last.reason === readObjectField(resolution, 'kind') ? null : 'invalid';
   }
-  return null;
+  if (last.event !== 'withdrawn') {
+    return 'invalid';
+  }
+  return last.reason === readObjectField(withdrawal, 'reason') ? null : 'invalid';
 }
 
 function historyErrorValue(
@@ -688,6 +767,84 @@ export function ownerItemGatedBlocks(record: OwnerItemRecord): readonly OwnerIte
   return record.blocks.filter((block) => block.kind === 'lane' || block.kind === 'work-order');
 }
 
+/** The header of a record: its version, its ids, its kind and its subject, in the order they are checked. */
+type OwnerItemHeaderResult =
+  | { readonly ok: false; readonly error: string }
+  | { readonly ok: true; readonly kind: OwnerItemKindValue };
+
+function validateRecordHeader(record: Record<string, unknown>): OwnerItemHeaderResult {
+  if (record.version !== 1) {
+    return { ok: false, error: 'OwnerItem version must be 1' };
+  }
+  const itemIdError = idFieldError('itemId', record.itemId);
+  if (itemIdError !== null) {
+    return { ok: false, error: itemIdError };
+  }
+  const createdByError = idFieldError('createdBy', record.createdBy);
+  if (createdByError !== null) {
+    return { ok: false, error: createdByError };
+  }
+  const projectIdError = projectIdErrorValue(record.projectId);
+  if (projectIdError !== null) {
+    return { ok: false, error: projectIdError };
+  }
+  const kindResult = OwnerItemKind.create(record.kind);
+  if (!kindResult.success) {
+    return { ok: false, error: 'OwnerItem kind is not one of merge, secret, decision, backup, other' };
+  }
+  const kind = kindResult.value.getValue();
+  const subjectError = subjectErrorValue(record.subject, kind);
+  if (subjectError !== null) {
+    return { ok: false, error: subjectError };
+  }
+  return { ok: true, kind };
+}
+
+/** A closed item that answers a question must name the item's own question ref. */
+function answeredQuestionError(resolution: unknown, refs: readonly OwnerItemRefRecord[]): string | null {
+  if (resolution === null || typeof resolution !== 'object') {
+    return null;
+  }
+  const parsed = resolution as Record<string, unknown>;
+  if (parsed.kind !== 'answered') {
+    return null;
+  }
+  const questionRef = refs.find((ref) => ref.kind === 'question');
+  if (questionRef === undefined || questionRef.id !== parsed.questionId) {
+    return 'OwnerItem answered must name the item\'s question';
+  }
+  return null;
+}
+
+/** The state, its resolution and its withdrawal must agree with each other and with the kind. */
+function stateConsistencyError(
+  state: OwnerItemState,
+  kind: OwnerItemKindValue,
+  resolution: unknown,
+  withdrawal: unknown,
+  refs: readonly OwnerItemRefRecord[],
+): string | null {
+  if (state === 'open') {
+    if (resolution !== null || withdrawal !== null) {
+      return 'OwnerItem open carries no resolution or withdrawal';
+    }
+  } else if (state === 'closed') {
+    if (withdrawal !== null || resolutionErrorValue(resolution, kind) !== null) {
+      return 'OwnerItem closed requires a resolution its kind allows';
+    }
+  } else if (
+    !(OWNER_ITEM_OWNER_CLOSABLE_KINDS as readonly OwnerItemKindValue[]).includes(kind) ||
+    resolution !== null ||
+    withdrawalErrorValue(withdrawal) !== null
+  ) {
+    return 'OwnerItem withdrawn requires a withdrawal and a kind the owner may close';
+  }
+  if (state !== 'closed') {
+    return null;
+  }
+  return answeredQuestionError(resolution, refs);
+}
+
 export class OwnerItem {
   private constructor(private readonly record: OwnerItemRecord) {
     // Invariants are validated in create; the record is frozen on the way in.
@@ -707,30 +864,11 @@ export class OwnerItem {
     if (record === null) {
       return fail('OwnerItem requires a record with exactly its fields');
     }
-    if (record.version !== 1) {
-      return fail('OwnerItem version must be 1');
+    const header = validateRecordHeader(record);
+    if (!header.ok) {
+      return fail(header.error);
     }
-    const itemIdError = idFieldError('itemId', record.itemId);
-    if (itemIdError !== null) {
-      return fail(itemIdError);
-    }
-    const createdByError = idFieldError('createdBy', record.createdBy);
-    if (createdByError !== null) {
-      return fail(createdByError);
-    }
-    const projectIdError = projectIdErrorValue(record.projectId);
-    if (projectIdError !== null) {
-      return fail(projectIdError);
-    }
-    const kindResult = OwnerItemKind.create(record.kind);
-    if (!kindResult.success) {
-      return fail('OwnerItem kind is not one of merge, secret, decision, backup, other');
-    }
-    const kind = kindResult.value.getValue();
-    const subjectError = subjectErrorValue(record.subject, kind);
-    if (subjectError !== null) {
-      return fail(subjectError);
-    }
+    const kind = header.kind;
     const refsCopy = plainArrayCopy(record.refs);
     const blocksCopy = plainArrayCopy(record.blocks);
     const historyCopy = plainArrayCopy(record.history);
@@ -754,27 +892,15 @@ export class OwnerItem {
       return fail('OwnerItem state is not one of open, closed, withdrawn');
     }
     const state = record.state as OwnerItemState;
-    if (state === 'open') {
-      if (record.resolution !== null || record.withdrawal !== null) {
-        return fail('OwnerItem open carries no resolution or withdrawal');
-      }
-    } else if (state === 'closed') {
-      if (record.withdrawal !== null || resolutionErrorValue(record.resolution, kind) !== null) {
-        return fail('OwnerItem closed requires a resolution its kind allows');
-      }
-    } else if (!(OWNER_ITEM_OWNER_CLOSABLE_KINDS as readonly OwnerItemKindValue[]).includes(kind) || record.resolution !== null || withdrawalErrorValue(record.withdrawal) !== null) {
-      return fail('OwnerItem withdrawn requires a withdrawal and a kind the owner may close');
-    }
-    if (
-      state === 'closed' &&
-      record.resolution !== null &&
-      typeof record.resolution === 'object' &&
-      (record.resolution as Record<string, unknown>).kind === 'answered'
-    ) {
-      const questionRef = (refsCopy as OwnerItemRefRecord[]).find((ref) => ref.kind === 'question');
-      if (questionRef === undefined || questionRef.id !== (record.resolution as Record<string, unknown>).questionId) {
-        return fail('OwnerItem answered must name the item\'s question');
-      }
+    const stateError = stateConsistencyError(
+      state,
+      kind,
+      record.resolution,
+      record.withdrawal,
+      refsCopy as OwnerItemRefRecord[],
+    );
+    if (stateError !== null) {
+      return fail(stateError);
     }
     if (historyErrorValue(historyCopy, createdAtIso, state, record.resolution, record.withdrawal, kind) !== null) {
       return fail('OwnerItem history is not a valid sequence for its state');
@@ -867,49 +993,73 @@ export class OwnerItem {
     if (clockError !== null) {
       return { success: false, error: new Error(clockError), code: 'clock' };
     }
-    const current = this.record.state;
-    const currentResolutionKind = this.record.resolution === null ? null : this.record.resolution.kind;
     if (state === 'merged') {
-      if (source !== 'merge-record') {
-        return { success: false, error: new Error('OwnerItem a merge closes only on a merge record'), code: 'source' };
-      }
-      if (current === 'closed' && currentResolutionKind === 'merged') {
-        return { success: true, value: this };
-      }
-      if (current === 'open') {
-        return this.transitionTo({
-          state: 'closed',
-          resolution: { kind: 'merged', observedAtIso: atIso },
-          withdrawal: null,
-          historyEvent: 'closed',
-          historyReason: 'merged',
-          atIso,
-        });
-      }
-      return { success: false, error: new Error('OwnerItem a closed pull request must reopen before it merges'), code: 'state' };
+      return this.observeMergedPullRequest(source, atIso);
     }
     if (state === 'closed') {
-      if (source !== 'forge-observation') {
-        return { success: false, error: new Error('OwnerItem a merge closes only on a forge observation'), code: 'source' };
-      }
-      if (current === 'closed' && currentResolutionKind === 'pr-closed') {
-        return { success: true, value: this };
-      }
-      if (current === 'open') {
-        return this.transitionTo({
-          state: 'closed',
-          resolution: { kind: 'pr-closed', observedAtIso: atIso },
-          withdrawal: null,
-          historyEvent: 'closed',
-          historyReason: 'pr-closed',
-          atIso,
-        });
-      }
-      return { success: false, error: new Error('OwnerItem a merged item is final'), code: 'state' };
+      return this.observeClosedPullRequest(source, atIso);
     }
+    return this.observeOpenPullRequest(source, atIso);
+  }
+
+  /** A merged pull request closes the item on a merge record; a closed one must reopen first. */
+  private observeMergedPullRequest(source: unknown, atIso: string): OwnerItemResult {
+    if (source !== 'merge-record') {
+      return { success: false, error: new Error('OwnerItem a merge closes only on a merge record'), code: 'source' };
+    }
+    return this.closeOnPullRequestObservation(
+      { kind: 'merged', observedAtIso: atIso },
+      atIso,
+      'OwnerItem a closed pull request must reopen before it merges',
+    );
+  }
+
+  /** A closed pull request closes the item on a forge observation; a merged item is final. */
+  private observeClosedPullRequest(source: unknown, atIso: string): OwnerItemResult {
+    if (source !== 'forge-observation') {
+      return { success: false, error: new Error('OwnerItem a merge closes only on a forge observation'), code: 'source' };
+    }
+    return this.closeOnPullRequestObservation(
+      { kind: 'pr-closed', observedAtIso: atIso },
+      atIso,
+      'OwnerItem a merged item is final',
+    );
+  }
+
+  /**
+   * The shared close path of a pull request observation: an item already closed on the same
+   * resolution stays as it is, an open one closes on that resolution, anything else is final.
+   */
+  private closeOnPullRequestObservation(
+    resolution: Extract<OwnerItemResolutionRecord, { readonly kind: 'merged' | 'pr-closed' }>,
+    atIso: string,
+    finalMessage: string,
+  ): OwnerItemResult {
+    const current = this.record.state;
+    const currentResolutionKind = this.record.resolution === null ? null : this.record.resolution.kind;
+    if (current === 'closed' && currentResolutionKind === resolution.kind) {
+      return { success: true, value: this };
+    }
+    if (current === 'open') {
+      return this.transitionTo({
+        state: 'closed',
+        resolution,
+        withdrawal: null,
+        historyEvent: 'closed',
+        historyReason: resolution.kind,
+        atIso,
+      });
+    }
+    return { success: false, error: new Error(finalMessage), code: 'state' };
+  }
+
+  /** An open pull request reopens a closed item on a forge observation; a merged item is final. */
+  private observeOpenPullRequest(source: unknown, atIso: string): OwnerItemResult {
     if (source !== 'forge-observation') {
       return { success: false, error: new Error('OwnerItem a merge reopens only on a forge observation'), code: 'source' };
     }
+    const current = this.record.state;
+    const currentResolutionKind = this.record.resolution === null ? null : this.record.resolution.kind;
     if (current === 'open') {
       return { success: true, value: this };
     }

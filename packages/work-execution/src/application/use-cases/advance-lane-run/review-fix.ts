@@ -28,6 +28,7 @@ import {
   laneRunReviewGenerationIntentCount,
   laneRunReviewKeyCitationRequested,
   laneRunReviewKeyFailed,
+  laneRunReviewKeyFinalized,
   LANE_RUN_REVIEW_GENERATION_KEY_BUDGET,
   laneRunReviewFact,
   laneRunReviewIntentIgnored,
@@ -905,10 +906,12 @@ export async function performReview(
       (entry) => entry.kind === 'intent' && entry.key === decision.key,
     );
     // CB30: a key whose review already ended `review-failed` is spent (the escalation round repeats
-    // the failed review's round), so a fresh review opens the next free retry key.
+    // the failed review's round), so a fresh review opens the next free retry key. So is any key with a
+    // final result: the decider may name a used `/retry<n>` again, and a duplicate refusal would repeat for ever.
     if (
       existingIntent !== undefined &&
-      (laneRunReviewKeyFailed(entries, decision.key) ||
+      (laneRunReviewKeyFinalized(entries, decision.key) ||
+        laneRunReviewKeyFailed(entries, decision.key) ||
         laneRunReviewKeyCitationRequested(entries, decision.key) ||
         laneRunReviewIntentIgnored(entries, record.runId, decision.key, existingIntent.recordedAtIso))
     ) {
@@ -992,6 +995,11 @@ export async function performReview(
   const requestId = 'review-' + ctx.deps.newUlid();
   const intentRefusal = await appendRunIntent(ctx, request, reviewDecision.key, requestId);
   if (intentRefusal !== null) {
+    // A key picked free in this very pass that the journal calls a duplicate means the journal moved under us:
+    // never a silent repeat. The run parks with the typed reason; a resume starts a fresh generation.
+    if (intentRefusal.journalRefusal === 'duplicate-key' && !inFlight) {
+      return performPark(ctx, record, 'intent-key-spent', null, gathered.facts.state, request);
+    }
     return refusedResult(intentRefusal);
   }
   // The frozen brief is read ONCE, digest-verified here (SEC-3b): the
@@ -1759,22 +1767,18 @@ function fixingWalkStep(entries: unknown, index: number, runId: string, walk: Fi
   if (record === null) {
     return WALK_CONTINUE;
   }
-  try {
-    const parsed = parseLaneRunKey(record.key);
-    if (noteGateSupersession(record, parsed, runId, walk)) {
-      return WALK_CONTINUE;
-    }
-    const verdict = fixingSourceOfEntry(record, parsed, runId);
-    if (verdict.kind === 'skip') {
-      return WALK_CONTINUE;
-    }
-    if (verdict.kind === 'stop') {
-      return { kind: 'done', source: null };
-    }
-    return { kind: 'done', source: boundedFixingSource(verdict.source, parsed, walk.supersededRound) };
-  } catch {
+  const parsed = parseLaneRunKey(record.key);
+  if (noteGateSupersession(record, parsed, runId, walk)) {
     return WALK_CONTINUE;
   }
+  const verdict = fixingSourceOfEntry(record, parsed, runId);
+  if (verdict.kind === 'skip') {
+    return WALK_CONTINUE;
+  }
+  if (verdict.kind === 'stop') {
+    return { kind: 'done', source: null };
+  }
+  return { kind: 'done', source: boundedFixingSource(verdict.source, parsed, walk.supersededRound) };
 }
 
 /**

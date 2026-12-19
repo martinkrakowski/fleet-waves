@@ -124,6 +124,10 @@ function isRefused<T>(value: Field<T>): value is typeof REFUSED {
   return value === REFUSED;
 }
 
+function isMissing<T>(value: Field<T>): value is typeof ABSENT | typeof REFUSED {
+  return value === ABSENT || value === REFUSED;
+}
+
 /**
  * A plain object with a `Object.prototype` (or null) prototype and no
  * prototype-polluting own key. Arrays and class instances are refused.
@@ -702,139 +706,192 @@ function parseTicket(value: unknown): SeatTicketView | null {
   return { read, revision, advisory: true };
 }
 
-/**
- * Parses the `GET /v1/seats/next` envelope. `null` on any non-`"OK"` code,
- * unknown outcome, missing `pinReason` for `pinned`, or malformed field.
- */
-export function parseSeatNextEnvelope(payload: unknown): SeatNextView | null {
+function parseNextEnvelopeHeader(payload: unknown): {
+  readonly result: Record<string, unknown>;
+  readonly outcome: "selected" | "pinned" | "exhausted";
+  readonly asOfIso: string;
+} | null {
   const envelope = plainRecord(payload);
   if (envelope === null) {
     return null;
   }
   const code = readString(envelope, "code");
-  if (isRefused(code) || isAbsent(code) || code !== "OK") {
+  if (isMissing(code) || code !== "OK") {
     return null;
   }
   const result = readRecord(envelope, "result");
-  if (isRefused(result) || isAbsent(result)) {
+  if (isMissing(result)) {
     return null;
   }
   const outcome = readString(result, "outcome");
-  if (isRefused(outcome) || isAbsent(outcome)) {
+  if (isMissing(outcome)) {
     return null;
   }
   if (outcome !== "selected" && outcome !== "pinned" && outcome !== "exhausted") {
     return null;
   }
   const asOfIso = readString(result, "asOfIso");
-  if (isRefused(asOfIso) || isAbsent(asOfIso)) {
+  if (isMissing(asOfIso)) {
     return null;
   }
+  return { result, outcome, asOfIso };
+}
+
+function parseNextInput(result: Record<string, unknown>): boolean {
   // The contract requires the echoed query `input`; a missing or malformed
   // one refuses the envelope.
   const input = readRecord(result, "input");
-  if (isRefused(input) || isAbsent(input)) {
-    return null;
+  if (isMissing(input)) {
+    return false;
   }
   const inputProjectId = readString(input, "projectId");
   const inputRole = readString(input, "role");
   if (
-    isRefused(inputProjectId) ||
-    isAbsent(inputProjectId) ||
-    isRefused(inputRole) ||
-    isAbsent(inputRole) ||
+    isMissing(inputProjectId) ||
+    isMissing(inputRole) ||
     !SEAT_CHAIN_ROLES.includes(inputRole as SeatChainRole)
   ) {
-    return null;
+    return false;
   }
   const inputKind = readOptionalNullableString(input, "kind");
   const inputWorkOrderId = readOptionalNullableString(input, "workOrderId");
   const inputAttemptId = readOptionalNullableString(input, "attemptId");
   const inputRound = readOptionalNullableInteger(input, "round");
-  if (
+  return !(
     isRefused(inputKind) ||
     isRefused(inputWorkOrderId) ||
     isRefused(inputAttemptId) ||
     isRefused(inputRound)
-  ) {
+  );
+}
+
+function parseNextPinReason(
+  result: Record<string, unknown>,
+  outcome: "selected" | "pinned" | "exhausted",
+): { readonly pinReason: string | null } | null {
+  if (outcome !== "pinned") {
+    return { pinReason: null };
+  }
+  const pinReason = readString(result, "pinReason");
+  if (isMissing(pinReason)) {
     return null;
   }
-  let pinReason: string | null = null;
-  if (outcome === "pinned") {
-    const reason = readString(result, "pinReason");
-    if (isRefused(reason) || isAbsent(reason)) {
-      return null;
-    }
-    pinReason = reason;
-  }
+  return { pinReason };
+}
+
+function parseNextSeat(
+  result: Record<string, unknown>,
+): { readonly seat: SeatRecordView | null } | null {
   const rawSeat = ownProperty(result, "seat");
   if (rawSeat === null || !rawSeat.found) {
     return null;
   }
-  const seat =
-    rawSeat.value === null ? null : parseSeatRecord(rawSeat.value);
-  if (rawSeat.value !== null && seat === null) {
+  if (rawSeat.value === null) {
+    return { seat: null };
+  }
+  const seat = parseSeatRecord(rawSeat.value);
+  if (seat === null) {
     return null;
   }
-  const rawFallbackChain = readArray(result, "fallbackChain", MAX_SEAT_LIST);
-  if (isRefused(rawFallbackChain) || isAbsent(rawFallbackChain)) {
+  return { seat };
+}
+
+function parseNextList<T>(
+  result: Record<string, unknown>,
+  key: string,
+  parseItem: (value: unknown) => T | null,
+): readonly T[] | null {
+  const rawList = readArray(result, key, MAX_SEAT_LIST);
+  if (isMissing(rawList)) {
     return null;
   }
-  const fallbackChain: SeatFallbackView[] = [];
-  for (let index = 0; index < rawFallbackChain.length; index++) {
-    const element = arrayElement(rawFallbackChain, index);
+  const items: T[] = [];
+  for (let index = 0; index < rawList.length; index++) {
+    const element = arrayElement(rawList, index);
     if (element === null) {
       return null;
     }
-    const parsed = parseFallbackEntry(element.value);
+    const parsed = parseItem(element.value);
     if (parsed === null) {
       return null;
     }
-    fallbackChain.push(parsed);
+    items.push(parsed);
   }
-  const rawSkipped = readArray(result, "skipped", MAX_SEAT_LIST);
-  if (isRefused(rawSkipped) || isAbsent(rawSkipped)) {
-    return null;
-  }
-  const skipped: SkippedSeatView[] = [];
-  for (let index = 0; index < rawSkipped.length; index++) {
-    const element = arrayElement(rawSkipped, index);
-    if (element === null) {
-      return null;
-    }
-    const parsed = parseSkippedEntry(element.value);
-    if (parsed === null) {
-      return null;
-    }
-    skipped.push(parsed);
-  }
+  return items;
+}
+
+function parseNextTicket(
+  result: Record<string, unknown>,
+): { readonly ticket: SeatTicketView | null } | null {
   const rawTicket = ownProperty(result, "ticket");
   if (rawTicket === null) {
     return null;
   }
-  let ticket: SeatTicketView | null = null;
-  if (rawTicket.found && rawTicket.value !== null) {
-    ticket = parseTicket(rawTicket.value);
-    if (ticket === null) {
-      return null;
-    }
+  if (!rawTicket.found || rawTicket.value === null) {
+    return { ticket: null };
   }
-  const busyUnknown = readOptionalBoolean(result, "busyUnknown");
+  const ticket = parseTicket(rawTicket.value);
+  if (ticket === null) {
+    return null;
+  }
+  return { ticket };
+}
+
+/**
+ * Parses the `GET /v1/seats/next` envelope. `null` on any non-`"OK"` code,
+ * unknown outcome, missing `pinReason` for `pinned`, or malformed field.
+ */
+export function parseSeatNextEnvelope(payload: unknown): SeatNextView | null {
+  const header = parseNextEnvelopeHeader(payload);
+  if (header === null) {
+    return null;
+  }
+  if (!parseNextInput(header.result)) {
+    return null;
+  }
+  const pinReason = parseNextPinReason(header.result, header.outcome);
+  if (pinReason === null) {
+    return null;
+  }
+  const seat = parseNextSeat(header.result);
+  if (seat === null) {
+    return null;
+  }
+  const fallbackChain = parseNextList(
+    header.result,
+    "fallbackChain",
+    parseFallbackEntry,
+  );
+  if (fallbackChain === null) {
+    return null;
+  }
+  const skipped = parseNextList(header.result, "skipped", parseSkippedEntry);
+  if (skipped === null) {
+    return null;
+  }
+  const ticket = parseNextTicket(header.result);
+  if (ticket === null) {
+    return null;
+  }
+  const busyUnknown = readOptionalBoolean(header.result, "busyUnknown");
   if (isRefused(busyUnknown)) {
     return null;
   }
-  const startingSeatLine = readOptionalNullableString(result, "startingSeatLine");
+  const startingSeatLine = readOptionalNullableString(
+    header.result,
+    "startingSeatLine",
+  );
   if (isRefused(startingSeatLine)) {
     return null;
   }
   return {
-    outcome,
-    asOfIso,
-    pinReason,
-    seat,
+    outcome: header.outcome,
+    asOfIso: header.asOfIso,
+    pinReason: pinReason.pinReason,
+    seat: seat.seat,
     fallbackChain,
     skipped,
-    ticket,
+    ticket: ticket.ticket,
     busyUnknown: isAbsent(busyUnknown) ? null : busyUnknown,
     startingSeatLine: isAbsent(startingSeatLine) ? null : startingSeatLine,
   };

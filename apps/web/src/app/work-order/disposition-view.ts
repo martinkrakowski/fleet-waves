@@ -450,19 +450,23 @@ interface PropRead {
 }
 
 /**
+ * A plain record is a non-null object that is not an array: the shape the
+ * envelope's `result` and `assessment` members must have.
+ */
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
  * Read one property without ever throwing: a throwing getter, a null or a
  * primitive holder all read as absent.
  */
 function readProp(holder: unknown, key: string): PropRead {
   try {
-    if (
-      holder === null ||
-      typeof holder !== "object" ||
-      Array.isArray(holder)
-    ) {
+    if (!isPlainRecord(holder)) {
       return { present: false, value: undefined };
     }
-    return { present: true, value: (holder as Record<string, unknown>)[key] };
+    return { present: true, value: holder[key] };
   } catch {
     return { present: false, value: undefined };
   }
@@ -470,6 +474,101 @@ function readProp(holder: unknown, key: string): PropRead {
 
 function readableString(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/** The envelope members the parser needs, read once and without throwing. */
+interface DispositionEnvelope {
+  readonly codeText: string | null;
+  readonly result: PropRead;
+  readonly detail: string | null;
+}
+
+function readEnvelope(payload: unknown): DispositionEnvelope {
+  const code = readProp(payload, "code");
+  const result = readProp(payload, "result");
+  const codeText =
+    code.present && typeof code.value === "string" && code.value.length > 0
+      ? code.value
+      : null;
+  const detail =
+    readableString(readProp(payload, "error").value) ??
+    readableString(readProp(result.value, "reason").value);
+  return { codeText, result, detail };
+}
+
+/**
+ * Read a non-2xx answer. An answered refusal is an `error`; a 5xx answer is
+ * an `unknown`, because a server-side failure can follow a committed write.
+ */
+function parseNonSuccessStatus(
+  status: number,
+  codeText: string | null,
+  detail: string | null,
+): DispositionResponseParse {
+  const named = codeText === null ? "" : ` (${codeText})`;
+  if (status === 401 || status === 403) {
+    return {
+      kind: "error",
+      reason: `This write needs an authenticated web session with the operate scope; the API answered ${status}${named}.`,
+    };
+  }
+  if (status === 501 || codeText === "NOT_IMPLEMENTED") {
+    return {
+      kind: "error",
+      reason: `The disposition endpoint is not implemented on this station; the API answered ${status}${named}.`,
+    };
+  }
+  const suffix = detail === null ? "" : `: ${detail}`;
+  if (status >= 500) {
+    // A server-side failure can follow a committed write, so the outcome is
+    // unknown rather than "not recorded".
+    return {
+      kind: "unknown",
+      reason: `The API answered ${status}${named}${suffix}.`,
+    };
+  }
+  return {
+    kind: "error",
+    reason: `The disposition write failed: the API answered ${status}${named}${suffix}.`,
+  };
+}
+
+/**
+ * Read the recorded assessment of a 2xx answer. A malformed or incomplete
+ * record is an unknown outcome, never a recorded disposition.
+ */
+function parseRecordedAssessment(
+  resultValue: unknown,
+): DispositionResponseParse {
+  const assessment = readProp(resultValue, "assessment");
+  const assessmentId = readProp(assessment.value, "id");
+  const state = readProp(assessment.value, "state");
+  const revision = readProp(assessment.value, "revision");
+  if (
+    !assessment.present ||
+    !isPlainRecord(assessment.value) ||
+    !assessmentId.present ||
+    readableString(assessmentId.value) === null ||
+    !state.present ||
+    typeof state.value !== "string" ||
+    !(ASSESSMENT_STATES as readonly string[]).includes(state.value) ||
+    !revision.present ||
+    typeof revision.value !== "number" ||
+    !Number.isInteger(revision.value) ||
+    revision.value < 0
+  ) {
+    return {
+      kind: "unknown",
+      reason:
+        "The API answered but the disposition answer was unreadable: the assessment record is incomplete.",
+    };
+  }
+  return {
+    kind: "recorded",
+    assessmentId: assessmentId.value as string,
+    state: state.value as AssessmentState,
+    revision: revision.value,
+  };
 }
 
 /**
@@ -487,64 +586,29 @@ export function parseDispositionResponse(
     };
   }
 
-  const code = readProp(payload, "code");
-  const result = readProp(payload, "result");
-  const codeText =
-    code.present && typeof code.value === "string" && code.value.length > 0
-      ? code.value
-      : null;
-  const detail =
-    readableString(readProp(payload, "error").value) ??
-    readableString(readProp(result.value, "reason").value);
+  const envelope = readEnvelope(payload);
 
   if (!(status >= 200 && status < 300)) {
-    const named = codeText === null ? "" : ` (${codeText})`;
-    if (status === 401 || status === 403) {
-      return {
-        kind: "error",
-        reason: `This write needs an authenticated web session with the operate scope; the API answered ${status}${named}.`,
-      };
-    }
-    if (status === 501 || codeText === "NOT_IMPLEMENTED") {
-      return {
-        kind: "error",
-        reason: `The disposition endpoint is not implemented on this station; the API answered ${status}${named}.`,
-      };
-    }
-    if (status >= 500) {
-      // A server-side failure can follow a committed write, so the outcome is
-      // unknown rather than "not recorded".
-      return {
-        kind: "unknown",
-        reason: `The API answered ${status}${named}${detail === null ? "" : `: ${detail}`}.`,
-      };
-    }
-    return {
-      kind: "error",
-      reason: `The disposition write failed: the API answered ${status}${named}${detail === null ? "" : `: ${detail}`}.`,
-    };
+    return parseNonSuccessStatus(status, envelope.codeText, envelope.detail);
   }
 
   // A 2xx answer means the request reached the API and may have committed, so
   // an answer that cannot be read is an unknown outcome, never "not recorded".
-  if (codeText === null) {
+  if (envelope.codeText === null) {
     return {
       kind: "unknown",
       reason: "The API answered but the disposition answer was unreadable: no envelope code.",
     };
   }
-  if (codeText !== "OK") {
+  if (envelope.codeText !== "OK") {
     return {
       kind: "unknown",
-      reason: `The API answered but the disposition answer was unexpected: envelope code ${codeText}.`,
+      reason: `The API answered but the disposition answer was unexpected: envelope code ${envelope.codeText}.`,
     };
   }
-  if (
-    !result.present ||
-    result.value === null ||
-    typeof result.value !== "object" ||
-    Array.isArray(result.value)
-  ) {
+
+  const result = envelope.result;
+  if (!result.present || !isPlainRecord(result.value)) {
     return {
       kind: "unknown",
       reason: "The API answered but the disposition answer was unreadable: no result record.",
@@ -576,36 +640,5 @@ export function parseDispositionResponse(
     };
   }
 
-  const assessment = readProp(result.value, "assessment");
-  const assessmentId = readProp(assessment.value, "id");
-  const state = readProp(assessment.value, "state");
-  const revision = readProp(assessment.value, "revision");
-  if (
-    !assessment.present ||
-    assessment.value === null ||
-    typeof assessment.value !== "object" ||
-    Array.isArray(assessment.value) ||
-    !assessmentId.present ||
-    readableString(assessmentId.value) === null ||
-    !state.present ||
-    typeof state.value !== "string" ||
-    !(ASSESSMENT_STATES as readonly string[]).includes(state.value) ||
-    !revision.present ||
-    typeof revision.value !== "number" ||
-    !Number.isInteger(revision.value) ||
-    revision.value < 0
-  ) {
-    return {
-      kind: "unknown",
-      reason:
-        "The API answered but the disposition answer was unreadable: the assessment record is incomplete.",
-    };
-  }
-
-  return {
-    kind: "recorded",
-    assessmentId: assessmentId.value as string,
-    state: state.value as AssessmentState,
-    revision: revision.value,
-  };
+  return parseRecordedAssessment(result.value);
 }

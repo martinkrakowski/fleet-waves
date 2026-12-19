@@ -7,7 +7,7 @@
  * nothing. The record names the registering token by id only.
  */
 
-import type { OrchestratorSessionRecord } from '../../../domain/orchestrator-session-records.js';
+import type { OrchestratorSessionRecord, OrchestratorSessionRole } from '../../../domain/orchestrator-session-records.js';
 
 /** The only source of "now" for the orchestrator session use cases; injected, never from a request. */
 export interface OrchestratorSessionClock { readonly nowIso: () => string; }
@@ -20,6 +20,8 @@ export interface RegisterOrchestratorSessionBody {
   readonly host: string;
   readonly projects: readonly string[];
   readonly claims: readonly string[];
+  readonly role?: OrchestratorSessionRole;
+  readonly topics?: readonly string[];
 }
 
 export type RegisterOrchestratorSessionResult =
