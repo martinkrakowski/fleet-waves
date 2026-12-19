@@ -2,7 +2,7 @@
 // its own authenticated exit file; the supervisor advances only on its own wait status, ends on any non-zero status
 // and never reads stderr or an `exit` file. The start refuses with one typed word and starts nothing.
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -297,6 +297,30 @@ describe('GateSequence start', () => {
     }
     expect((await jobs.startSequence(request(commands))).ok).toBe(true);
     expect(await waitEnded()).toMatch(/^done \d+ 2$/);
+  }, 60_000);
+
+  it('reads keys without trimming, leaves a missing root missing and refuses a stream that stays open', async () => {
+    const commands = [command(0, 'true'), command(1, 'true')];
+    const [k0, k1] = commands.map((c) => c.key);
+    const executor = new LocalExecutor();
+    for (const input of [` ${k0}\n${k1}\n`, `${k0}\n${k1} \n`, `${k0}\n\\${k1.slice(1)}\n`, `${k0}\n\t${k1}\n`]) {
+      const { argv } = sequenceStartArgs(request(commands), root, ptrace);
+      const answer = await executor.run(argv, { timeoutMs: 20_000, maxBufferBytes: 4096, input });
+      expect(answer.stdout.trim(), JSON.stringify(input)).toBe('KEYS');
+      expect(existsSync(root)).toBe(false);
+    }
+    // The right keys, but the stream is held open past the limit: refused, nothing created.
+    const { argv } = sequenceStartArgs(request(commands), root, ptrace);
+    const child = spawn(argv[0] as string, argv.slice(1) as string[], { stdio: ['pipe', 'pipe', 'ignore'] });
+    let out = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      out += chunk.toString('utf8');
+    });
+    child.stdin.write(`${k0}\n${k1}\n`);
+    await new Promise<void>((resolve) => child.on('close', () => resolve()));
+    expect(out.trim()).toBe('KEYS');
+    expect(existsSync(root)).toBe(false);
+    expect(existsSync(supervisorDir())).toBe(false);
   }, 60_000);
 
   it('answers ended on a repeated start of a sequence that already ended', async () => {
