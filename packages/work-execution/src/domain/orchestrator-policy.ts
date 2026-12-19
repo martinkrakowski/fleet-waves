@@ -9,11 +9,13 @@
  *
  * The rules of record, in the order of precedence that decides a code:
  * `mode-invalid`, `source-unavailable`, `snapshot-truncated`,
- * `snapshot-conflict`, `halted`, `unknown-id`, `owner-hold`,
- * `run-not-stoppable`, `finding-not-open`, `lane-not-ready`, `lane-busy`,
- * `tier2-needs-fable-brief`, `park-handled-by-conductor`, `run-not-terminal`,
- * `run-not-parked`, `close-open-pr`, `duplicate-proposal`, `cap-exceeded`. The first rule that
- * refuses a proposal sets its code, so a proposal carries exactly one code.
+ * `snapshot-conflict`, `facts-unknown`, `halted`, `unknown-id`, `owner-hold`,
+ * `run-not-stoppable`, then the stop facts `facts-unknown`, `not-stuck` and
+ * `run-active`; `finding-not-open`, `lane-not-ready`, `lane-busy`,
+ * `tier2-needs-fable-brief`, `no-capacity`, `park-handled-by-conductor`,
+ * `run-not-terminal`, `run-not-parked`, `close-open-pr`, `duplicate-proposal`,
+ * `cap-exceeded`, `total-cap-exceeded`. The first rule that refuses a
+ * proposal sets its code, so a proposal carries exactly one code.
  * `shadow` and `act` decide the same way: shadow records what act would have
  * done.
  *
@@ -22,7 +24,8 @@
  * proposal kind and the check reads it: a fact whose source is unavailable
  * (`source-unavailable`), whose list was cut (`snapshot-truncated`) or whose
  * rows disagree under one id (`snapshot-conflict`) refuses every action that
- * depends on it, and a snapshot that lacks a required field is
+ * depends on it. An unknown release or capacity fact refuses the action with
+ * `facts-unknown`, and a snapshot that lacks a required field is
  * `malformed-input`.
  *
  * The untrusted parts of the input are read through ONE bounded plain-data
@@ -31,24 +34,32 @@
  * `malformed-input`.
  *
  * Cost: one plain-data snapshot (one enumeration of every own key and every
- * list) plus O(runs x units) to attribute each run to its lane and
- * O(proposals) to decide them. Every list is capped at its stated maximum:
- * the proposals at `ORCHESTRATOR_TICK_PROPOSALS_MAX` and the snapshot lists at
- * the snapshot builder's own caps.
+ * list) plus O(runs x units) to attribute each run to its lane,
+ * O(capacity + proposals) to decide them and O(stop proposals x run facts) for
+ * the required stuck detector. Every list is capped at its stated maximum:
+ * the proposals at `ORCHESTRATOR_TICK_PROPOSALS_MAX`, capacity at
+ * `POLICY_CAPACITY_MAX`, and the snapshot lists at the builder's own caps.
  */
 
 import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 
 import type { OrchestratorProposal } from './orchestrator-proposal.js';
-import type { OrchestratorSnapshot, OrchestratorSource } from './orchestrator-snapshot.js';
+import type {
+  OrchestratorRunStuck,
+  OrchestratorSnapshot,
+  OrchestratorSnapshotPendingIntent,
+  OrchestratorSource,
+} from './orchestrator-snapshot.js';
 import {
   ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES,
   ORCHESTRATOR_SNAPSHOT_FINDINGS_MAX,
   ORCHESTRATOR_SNAPSHOT_FINDINGS_RENDER_MAX,
+  ORCHESTRATOR_SNAPSHOT_MINUTES_MAX,
   ORCHESTRATOR_STOPPABLE_STATES,
   ORCHESTRATOR_SNAPSHOT_OPEN_PRS_MAX,
   ORCHESTRATOR_SNAPSHOT_RUNS_MAX,
   ORCHESTRATOR_SNAPSHOT_UNITS_MAX,
+  orchestratorRunStuck,
 } from './orchestrator-snapshot.js';
 import { isTerminalLaneRunState } from './value-objects/LaneRunState.vo.js';
 
@@ -64,20 +75,25 @@ export type OrchestratorPolicyRefusal =
   | 'source-unavailable'
   | 'snapshot-truncated'
   | 'snapshot-conflict'
+  | 'facts-unknown'
   | 'halted'
   | 'unknown-id'
   | 'owner-hold'
   | 'run-not-stoppable'
+  | 'not-stuck'
+  | 'run-active'
   | 'finding-not-open'
   | 'lane-not-ready'
   | 'lane-busy'
   | 'tier2-needs-fable-brief'
+  | 'no-capacity'
   | 'park-handled-by-conductor'
   | 'run-not-terminal'
   | 'run-not-parked'
   | 'close-open-pr'
   | 'duplicate-proposal'
-  | 'cap-exceeded';
+  | 'cap-exceeded'
+  | 'total-cap-exceeded';
 
 /** Every code a verdict can carry. */
 export type OrchestratorPolicyCode = OrchestratorPolicyRefusal | typeof ORCHESTRATOR_POLICY_ACCEPTED_CODE;
@@ -102,6 +118,9 @@ export const DEFAULT_ORCHESTRATOR_TICK_CAPS: OrchestratorTickCaps = Object.freez
 
 /** The most proposals one tick may carry. */
 export const ORCHESTRATOR_TICK_PROPOSALS_MAX = 200;
+
+/** The most proposals one tick may accept across every proposal kind. */
+export const ORCHESTRATOR_TICK_TOTAL_CAP = 5;
 
 /**
  * The park reasons the orchestrator may cure by resuming a run. Every other
@@ -149,20 +168,20 @@ const CAP_BY_KIND: Record<ProposalKind, CapKey> = {
 
 const SOURCES: readonly OrchestratorSource[] = ['runs', 'prs', 'units', 'findings'];
 
-/** A list of the snapshot an action can depend on. */
-export type OrchestratorFact = 'runs' | 'units' | 'findings';
+/** A fact of the snapshot an action can depend on. */
+export type OrchestratorFact = 'runs' | 'units' | 'findings' | 'release' | 'capacity';
 
 /**
  * The facts each proposal kind depends on, the only table the completeness
- * check reads. A dispatch needs the units to find the lane and the runs to
- * see which lanes are busy; a stop, resume or close needs the runs; an
- * acknowledgement needs the findings; an escalation needs none.
+ * check reads. A dispatch needs the units, runs, release state and capacity; a
+ * stop, resume or close needs the runs and release state; an acknowledgement
+ * needs the findings; an escalation needs none.
  */
 export const ORCHESTRATOR_ACTION_FACTS: Readonly<Record<OrchestratorPolicyActionKind, readonly OrchestratorFact[]>> = Object.freeze({
-  dispatch: Object.freeze(['units', 'runs'] as const),
-  stop: Object.freeze(['runs'] as const),
-  resume: Object.freeze(['runs'] as const),
-  close: Object.freeze(['runs'] as const),
+  dispatch: Object.freeze(['units', 'runs', 'release', 'capacity'] as const),
+  stop: Object.freeze(['runs', 'release'] as const),
+  resume: Object.freeze(['runs', 'release'] as const),
+  close: Object.freeze(['runs', 'release'] as const),
   ackFinding: Object.freeze(['findings'] as const),
   escalateToOwner: Object.freeze([] as const),
 });
@@ -186,6 +205,12 @@ const POLICY_LIMITS = Object.freeze({
   maxStringLength: ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES,
 });
 
+/** The snapshot builder's own bound for host capacity entries. */
+const POLICY_CAPACITY_MAX = 8;
+
+type PolicyPendingIntent = OrchestratorSnapshotPendingIntent | 'none';
+type PolicyStopMode = 'graceful' | 'force' | 'none';
+
 interface PolicyRun {
   readonly runId: string;
   readonly round: number;
@@ -194,6 +219,12 @@ interface PolicyRun {
   readonly parkReason: string | null;
   readonly ownerHold: boolean | null;
   readonly prNumber: number | null;
+  readonly minutesInState: number | null | undefined;
+  readonly minutesSinceActivity: number | null | undefined;
+  readonly stageLimitMinutes: number | null | undefined;
+  readonly pendingIntent: PolicyPendingIntent | null | undefined;
+  readonly stopMode: PolicyStopMode | null | undefined;
+  readonly stuckInput: Readonly<Record<string, unknown>>;
 }
 
 interface PolicyUnit {
@@ -209,13 +240,26 @@ interface PolicyFinding {
   readonly acked: boolean;
 }
 
+interface PolicyCapacity {
+  readonly host: string;
+  readonly lanesInUse: number | null | undefined;
+  readonly lanesMax: number | null | undefined;
+}
+
+interface PolicyOperations {
+  readonly releaseRunning: boolean | null;
+  readonly capacity: readonly PolicyCapacity[] | null;
+  readonly unknownFacts: number;
+}
+
 interface PolicySnapshot {
   readonly haltClear: boolean;
-  readonly cut: Readonly<Record<OrchestratorFact, boolean>>;
+  readonly cut: Readonly<Record<'runs' | 'units' | 'findings', boolean>>;
   readonly runs: readonly PolicyRun[];
   readonly units: readonly PolicyUnit[];
   readonly findings: readonly PolicyFinding[];
   readonly sourcesUnavailable: readonly OrchestratorSource[];
+  readonly operations: PolicyOperations;
 }
 
 interface ParsedProposal {
@@ -231,23 +275,27 @@ interface ParsedInput {
   readonly snapshot: PolicySnapshot;
   readonly mode: OrchestratorTickMode | null;
   readonly caps: OrchestratorTickCaps;
+  readonly isProxy: IsProxy;
 }
 
 interface PolicyContext {
   readonly haltClear: boolean;
   readonly sourcesUnavailable: readonly OrchestratorSource[];
-  readonly cut: Readonly<Record<OrchestratorFact, boolean>>;
-  readonly conflicts: Readonly<Record<OrchestratorFact, boolean>>;
+  readonly cut: Readonly<Record<'runs' | 'units' | 'findings', boolean>>;
+  readonly conflicts: Readonly<Record<'runs' | 'units' | 'findings', boolean>>;
   readonly unitsByLane: ReadonlyMap<string, PolicyUnit>;
   readonly runsById: ReadonlyMap<string, PolicyRun>;
   readonly runsByWorkOrder: ReadonlyMap<string, readonly PolicyRun[]>;
   readonly findingsById: ReadonlyMap<string, PolicyFinding>;
   readonly busyLanes: ReadonlySet<string>;
+  readonly operations: PolicyOperations;
+  readonly isProxy: IsProxy;
   readonly caps: OrchestratorTickCaps;
 }
 
 interface TickState {
   readonly accepted: Record<CapKey, number>;
+  acceptedTotal: number;
   readonly dispatchedLanes: Set<string>;
   readonly stoppedRuns: Set<string>;
   readonly resumedRuns: Set<string>;
@@ -336,6 +384,73 @@ function nullableNumber(record: Record<string, unknown>, key: string): number | 
   return value;
 }
 
+type OptionalField<T> =
+  | { readonly ok: true; readonly value: T | null | undefined }
+  | { readonly ok: false };
+
+/** Reads an optional bounded count, preserving absent and null as different unknowns. */
+function optionalBoundedCount(
+  record: Record<string, unknown>,
+  key: string,
+  max: number,
+): OptionalField<number> {
+  if (!Object.hasOwn(record, key)) {
+    return { ok: true, value: undefined };
+  }
+  const value = record[key];
+  if (value === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > max) {
+    return { ok: false };
+  }
+  return { ok: true, value };
+}
+
+/** Reads an optional pending intent. `none` is a known absence. */
+function optionalPendingIntent(
+  record: Record<string, unknown>,
+  key: string,
+): OptionalField<PolicyPendingIntent> {
+  if (!Object.hasOwn(record, key)) {
+    return { ok: true, value: undefined };
+  }
+  const value = record[key];
+  if (value === null) {
+    return { ok: true, value: null };
+  }
+  if (value === 'none') {
+    return { ok: true, value: 'none' };
+  }
+  if (!isRecord(value)) {
+    return { ok: false };
+  }
+  const step = value.step;
+  const reconciliation = value.reconciliation;
+  if (typeof step !== 'string' || step.length === 0) {
+    return { ok: false };
+  }
+  if (reconciliation !== 'unread' && reconciliation !== 'ambiguous') {
+    return { ok: false };
+  }
+  return { ok: true, value: { step, reconciliation } };
+}
+
+/** Reads an optional stop mode. `none` is a known absence. */
+function optionalStopMode(record: Record<string, unknown>, key: string): OptionalField<PolicyStopMode> {
+  if (!Object.hasOwn(record, key)) {
+    return { ok: true, value: undefined };
+  }
+  const value = record[key];
+  if (value === null) {
+    return { ok: true, value: null };
+  }
+  if (value !== 'graceful' && value !== 'force' && value !== 'none') {
+    return { ok: false };
+  }
+  return { ok: true, value };
+}
+
 /** Reads one run of the frozen snapshot. A wrong field type is a malformed input. */
 function parseRun(value: unknown): PolicyRun | null {
   if (!isRecord(value)) {
@@ -348,6 +463,11 @@ function parseRun(value: unknown): PolicyRun | null {
   const parkReason = nullableString(value, 'parkReason');
   const ownerHold = nullableBoolean(value, 'ownerHold');
   const prNumber = nullableNumber(value, 'prNumber');
+  const minutesInState = optionalBoundedCount(value, 'minutesInState', ORCHESTRATOR_SNAPSHOT_MINUTES_MAX);
+  const minutesSinceActivity = optionalBoundedCount(value, 'minutesSinceActivity', ORCHESTRATOR_SNAPSHOT_MINUTES_MAX);
+  const stageLimitMinutes = optionalBoundedCount(value, 'stageLimitMinutes', ORCHESTRATOR_SNAPSHOT_MINUTES_MAX);
+  const pendingIntent = optionalPendingIntent(value, 'pendingIntent');
+  const stopMode = optionalStopMode(value, 'stopMode');
   if (typeof runId !== 'string' || runId.length === 0 || typeof state !== 'string') {
     return null;
   }
@@ -358,7 +478,36 @@ function parseRun(value: unknown): PolicyRun | null {
   if (workOrderId === undefined || parkReason === undefined || ownerHold === undefined || prNumber === undefined) {
     return null;
   }
-  return { runId, round, state, workOrderId, parkReason, ownerHold, prNumber };
+  if (
+    !minutesInState.ok
+    || !minutesSinceActivity.ok
+    || !stageLimitMinutes.ok
+    || !pendingIntent.ok
+    || !stopMode.ok
+  ) {
+    return null;
+  }
+  const stuckInput = Object.freeze({
+    state,
+    minutesInState: minutesInState.value,
+    minutesSinceActivity: minutesSinceActivity.value,
+    stageLimitMinutes: stageLimitMinutes.value,
+  });
+  return {
+    runId,
+    round,
+    state,
+    workOrderId,
+    parkReason,
+    ownerHold,
+    prNumber,
+    minutesInState: minutesInState.value,
+    minutesSinceActivity: minutesSinceActivity.value,
+    stageLimitMinutes: stageLimitMinutes.value,
+    pendingIntent: pendingIntent.value,
+    stopMode: stopMode.value,
+    stuckInput,
+  };
 }
 
 /** Reads one work unit of the frozen snapshot. */
@@ -389,6 +538,73 @@ function parseFinding(value: unknown): PolicyFinding | null {
     return null;
   }
   return { id, acked };
+}
+
+/** Reads the bounded host-capacity list of the frozen snapshot. */
+function parseCapacity(value: Record<string, unknown>): OptionalField<readonly PolicyCapacity[]> {
+  if (!Object.hasOwn(value, 'capacity')) {
+    return { ok: true, value: undefined };
+  }
+  const capacity = value.capacity;
+  if (capacity === null) {
+    return { ok: true, value: null };
+  }
+  if (!Array.isArray(capacity) || capacity.length > POLICY_CAPACITY_MAX) {
+    return { ok: false };
+  }
+  const entries: PolicyCapacity[] = [];
+  for (const item of capacity) {
+    if (!isRecord(item)) {
+      return { ok: false };
+    }
+    const host = item.host;
+    const lanesInUse = optionalBoundedCount(item, 'lanesInUse', ORCHESTRATOR_SNAPSHOT_MINUTES_MAX);
+    const lanesMax = optionalBoundedCount(item, 'lanesMax', ORCHESTRATOR_SNAPSHOT_MINUTES_MAX);
+    if (typeof host !== 'string' || host.length === 0 || !lanesInUse.ok || !lanesMax.ok) {
+      return { ok: false };
+    }
+    entries.push({ host, lanesInUse: lanesInUse.value, lanesMax: lanesMax.value });
+  }
+  return { ok: true, value: entries };
+}
+
+/** Whether every capacity count is known and at least one host is present. */
+function capacityKnown(capacity: readonly PolicyCapacity[] | null): boolean {
+  if (capacity === null || capacity.length === 0) {
+    return false;
+  }
+  return capacity.every(
+    (entry) => entry.lanesInUse !== null && entry.lanesInUse !== undefined
+      && entry.lanesMax !== null && entry.lanesMax !== undefined,
+  );
+}
+
+/** Reads the operations block of the frozen snapshot. */
+function parseOperations(value: unknown): PolicyOperations | null {
+  if (value === undefined) {
+    return { releaseRunning: null, capacity: null, unknownFacts: 0 };
+  }
+  if (value === null) {
+    return { releaseRunning: null, capacity: null, unknownFacts: 1 };
+  }
+  if (!isRecord(value)) {
+    return null;
+  }
+  let releaseRunning: boolean | null = null;
+  if (Object.hasOwn(value, 'releaseRunning')) {
+    const release = value.releaseRunning;
+    if (release !== null && typeof release !== 'boolean') {
+      return null;
+    }
+    releaseRunning = release;
+  }
+  const capacity = parseCapacity(value);
+  if (!capacity.ok) {
+    return null;
+  }
+  const entries = capacity.value ?? null;
+  const unknownFacts = (releaseRunning === false ? 0 : 1) + (capacityKnown(entries) ? 0 : 1);
+  return { releaseRunning, capacity: entries, unknownFacts };
 }
 
 /** Reads a list of the frozen snapshot, cut at `max` items. */
@@ -446,8 +662,8 @@ function optionalCount(value: Record<string, unknown>, key: string): number | nu
   return isCount(raw) ? raw : null;
 }
 
-const ALL_CUT: Readonly<Record<OrchestratorFact, boolean>> = Object.freeze({ runs: true, units: true, findings: true });
-const NONE_CUT: Readonly<Record<OrchestratorFact, boolean>> = Object.freeze({ runs: false, units: false, findings: false });
+const ALL_CUT: Readonly<Record<'runs' | 'units' | 'findings', boolean>> = Object.freeze({ runs: true, units: true, findings: true });
+const NONE_CUT: Readonly<Record<'runs' | 'units' | 'findings', boolean>> = Object.freeze({ runs: false, units: false, findings: false });
 
 /**
  * Which lists of the snapshot may be incomplete, decided per list. `truncated`
@@ -463,13 +679,16 @@ const NONE_CUT: Readonly<Record<OrchestratorFact, boolean>> = Object.freeze({ ru
  * from a list, fields dropped from an item, duplicate rows and what the
  * operations block lost. Only the items and duplicates have a count of their
  * own (`droppedRuns`, `droppedUnits`, `duplicatesDropped`); a `dropped` above
- * that sum is a loss no list accounts for, and an unexplained loss never
- * passes: it cuts every list.
+ * that sum and above the number of unknown operation facts is a loss no list
+ * accounts for, and an unexplained loss never passes: it cuts every list.
+ * A lost operation fact is accounted for by its unknown fact and is decided
+ * as `facts-unknown`, not as a truncated inventory.
  */
 function parseCuts(
   value: Record<string, unknown>,
   findingsLength: number,
-): Readonly<Record<OrchestratorFact, boolean>> | null {
+  operationUnknownFacts: number,
+): Readonly<Record<'runs' | 'units' | 'findings', boolean>> | null {
   if (typeof value.truncated !== 'boolean' || !isCount(value.dropped)) {
     return null;
   }
@@ -494,7 +713,8 @@ function parseCuts(
   };
   const accounted = cut.runs || cut.units || cut.findings || prsOmitted > 0;
   const explainedDrops = (counts.droppedRuns ?? 0) + (counts.droppedUnits ?? 0) + (counts.duplicatesDropped ?? 0);
-  if ((value.truncated && !accounted) || value.dropped > explainedDrops) {
+  const unexplainedDrops = value.dropped - explainedDrops;
+  if ((value.truncated && !accounted) || unexplainedDrops > operationUnknownFacts) {
     return ALL_CUT;
   }
   return cut;
@@ -519,11 +739,12 @@ function parseSnapshot(value: unknown): PolicySnapshot | null {
   const units = parseList(value.units, ORCHESTRATOR_SNAPSHOT_UNITS_MAX, parseUnit);
   const findings = parseList(value.findings, ORCHESTRATOR_SNAPSHOT_FINDINGS_MAX, parseFinding);
   const sources = parseSources(value.sourcesUnavailable);
+  const operations = parseOperations(value.ops);
   const openPrs = value.openPrs;
-  if (runs === null || units === null || findings === null || sources === null) {
+  if (runs === null || units === null || findings === null || sources === null || operations === null) {
     return null;
   }
-  const cut = parseCuts(value, findings.length);
+  const cut = parseCuts(value, findings.length, operations.unknownFacts);
   if (cut === null || !hasRequiredRootFields(value)) {
     return null;
   }
@@ -538,7 +759,15 @@ function parseSnapshot(value: unknown): PolicySnapshot | null {
   if (!Array.isArray(openPrs) || openPrs.length > ORCHESTRATOR_SNAPSHOT_OPEN_PRS_MAX) {
     return null;
   }
-  return { haltClear: value.halt === 'clear', cut, runs, units, findings, sourcesUnavailable: sources };
+  return {
+    haltClear: value.halt === 'clear',
+    cut,
+    runs,
+    units,
+    findings,
+    sourcesUnavailable: sources,
+    operations,
+  };
 }
 
 /**
@@ -650,7 +879,7 @@ function parseInput(input: unknown, isProxy: IsProxy): ParsedInput | null {
     return null;
   }
   const mode = root.mode === 'shadow' || root.mode === 'act' ? root.mode : null;
-  return { proposals, snapshot, mode, caps };
+  return { proposals, snapshot, mode, caps, isProxy };
 }
 
 /**
@@ -698,6 +927,22 @@ function uniqueRows<T>(
   return { rows: [...byId.values()], conflict };
 }
 
+function samePendingIntent(
+  left: PolicyPendingIntent | null | undefined,
+  right: PolicyPendingIntent | null | undefined,
+): boolean {
+  if (left === right) {
+    return true;
+  }
+  if (left === null || left === undefined || right === null || right === undefined) {
+    return false;
+  }
+  if (left === 'none' || right === 'none') {
+    return false;
+  }
+  return left.step === right.step && left.reconciliation === right.reconciliation;
+}
+
 function sameRun(left: PolicyRun, right: PolicyRun): boolean {
   return (
     left.workOrderId === right.workOrderId &&
@@ -705,7 +950,12 @@ function sameRun(left: PolicyRun, right: PolicyRun): boolean {
     left.round === right.round &&
     left.parkReason === right.parkReason &&
     left.ownerHold === right.ownerHold &&
-    left.prNumber === right.prNumber
+    left.prNumber === right.prNumber &&
+    left.minutesInState === right.minutesInState &&
+    left.minutesSinceActivity === right.minutesSinceActivity &&
+    left.stageLimitMinutes === right.stageLimitMinutes &&
+    samePendingIntent(left.pendingIntent, right.pendingIntent) &&
+    left.stopMode === right.stopMode
   );
 }
 
@@ -755,7 +1005,11 @@ function groupByWorkOrder(runs: readonly PolicyRun[]): Map<string, PolicyRun[]> 
 }
 
 /** The read-only view the deciders work against. */
-function buildContext(snapshot: PolicySnapshot, caps: OrchestratorTickCaps): PolicyContext {
+function buildContext(
+  snapshot: PolicySnapshot,
+  caps: OrchestratorTickCaps,
+  isProxy: IsProxy,
+): PolicyContext {
   const units = uniqueRows(snapshot.units, (unit) => unit.lane, sameUnit);
   const runs = uniqueRows(snapshot.runs, (run) => run.runId, sameRun);
   const findings = uniqueRows(snapshot.findings, (finding) => finding.id, sameFinding);
@@ -770,25 +1024,40 @@ function buildContext(snapshot: PolicySnapshot, caps: OrchestratorTickCaps): Pol
     runsByWorkOrder: groupByWorkOrder(runs.rows),
     findingsById: new Map(findings.rows.map((finding) => [finding.id, finding] as const)),
     busyLanes: busyLanesOf(runs.rows, [...unitsByLane.keys()]),
+    operations: snapshot.operations,
+    isProxy,
     caps,
   };
 }
 
+/** Whether a fact is one of the bounded inventory lists. */
+function isInventoryFact(fact: OrchestratorFact): fact is 'runs' | 'units' | 'findings' {
+  return fact === 'runs' || fact === 'units' || fact === 'findings';
+}
+
 /**
  * The first fact an action depends on that is not known, complete and unique:
- * its source unavailable, its list cut, or its rows in conflict. The facts come
- * from `ORCHESTRATOR_ACTION_FACTS`; nothing else decides them.
+ * its source unavailable, its list cut, its rows in conflict, or an unknown
+ * operation fact. The facts come from `ORCHESTRATOR_ACTION_FACTS`; nothing else
+ * decides them.
  */
 function unknownFact(kind: ProposalKind, context: PolicyContext): OrchestratorPolicyRefusal | null {
   const facts = ORCHESTRATOR_ACTION_FACTS[kind];
-  if (facts.some((fact) => context.sourcesUnavailable.includes(fact))) {
+  const inventoryFacts = facts.filter(isInventoryFact);
+  if (inventoryFacts.some((fact) => context.sourcesUnavailable.includes(fact))) {
     return 'source-unavailable';
   }
-  if (facts.some((fact) => context.cut[fact])) {
+  if (inventoryFacts.some((fact) => context.cut[fact])) {
     return 'snapshot-truncated';
   }
-  if (facts.some((fact) => context.conflicts[fact])) {
+  if (inventoryFacts.some((fact) => context.conflicts[fact])) {
     return 'snapshot-conflict';
+  }
+  if (facts.includes('release') && context.operations.releaseRunning !== false) {
+    return 'facts-unknown';
+  }
+  if (facts.includes('capacity') && !capacityKnown(context.operations.capacity)) {
+    return 'facts-unknown';
   }
   return null;
 }
@@ -799,21 +1068,42 @@ function capSpent(state: TickState, context: PolicyContext, kind: ProposalKind):
   return state.accepted[key] + 1 > context.caps[key];
 }
 
+/** Whether the tick-wide accepted-proposal cap is spent. */
+function totalCapSpent(state: TickState): boolean {
+  return state.acceptedTotal + 1 > ORCHESTRATOR_TICK_TOTAL_CAP;
+}
+
+/** Whether at least one known host has a free lane. */
+function decideCapacity(context: PolicyContext): OrchestratorPolicyRefusal | null {
+  const capacity = context.operations.capacity;
+  if (!capacityKnown(capacity) || capacity === null) {
+    return 'facts-unknown';
+  }
+  let hasRoom = false;
+  for (const entry of capacity) {
+    const lanesInUse = entry.lanesInUse;
+    const lanesMax = entry.lanesMax;
+    if (lanesInUse === null || lanesInUse === undefined || lanesMax === null || lanesMax === undefined) {
+      return 'facts-unknown';
+    }
+    if (lanesInUse < lanesMax) {
+      hasRoom = true;
+    }
+  }
+  return hasRoom ? null : 'no-capacity';
+}
+
 /**
  * A dispatch. The conductor must not be halted, the lane must be a unit of the
- * snapshot, the unit must be ready and not on hold, the lane must be free, and
- * a Tier 2 unit must carry a Fable-reviewed brief.
+ * snapshot, the unit must be ready and not on hold, the lane must be free, a
+ * Tier 2 unit must carry a Fable-reviewed brief, and at least one host must
+ * have a free lane.
  */
 function decideDispatch(
   proposal: ParsedProposal,
   context: PolicyContext,
   state: TickState,
 ): OrchestratorPolicyRefusal | null {
-  // A halted conductor dispatches nothing; every other kind of proposal is
-  // still decided against the snapshot.
-  if (!context.haltClear) {
-    return 'halted';
-  }
   const lane = proposal.lane ?? '';
   const unit = context.unitsByLane.get(lane);
   if (unit === undefined) {
@@ -830,6 +1120,10 @@ function decideDispatch(
   if (unit.tier2 && !unit.fableReviewedBrief) {
     return 'tier2-needs-fable-brief';
   }
+  const capacity = decideCapacity(context);
+  if (capacity !== null) {
+    return capacity;
+  }
   return capSpent(state, context, 'dispatch') ? 'cap-exceeded' : null;
 }
 
@@ -844,6 +1138,38 @@ function isStoppable(run: PolicyRun): boolean {
     return true;
   }
   return isTerminalLaneRunState(run.state) && run.prNumber !== null;
+}
+
+/** The stop facts of one run, in their fixed precedence. */
+function stuckRefusal(run: PolicyRun, context: PolicyContext): OrchestratorPolicyRefusal | null {
+  if (run.stopMode === 'graceful' || run.stopMode === 'force') {
+    return 'run-not-stoppable';
+  }
+  if (run.pendingIntent === null || run.pendingIntent === undefined) {
+    return 'facts-unknown';
+  }
+  if (run.stopMode === null || run.stopMode === undefined) {
+    return 'facts-unknown';
+  }
+  // A terminal run with a pull request is the step before a close. It skips
+  // the time check, although its pending intent and stop mode must be known.
+  if (isTerminalLaneRunState(run.state) && run.prNumber !== null) {
+    return null;
+  }
+  const stuck: OrchestratorRunStuck = orchestratorRunStuck(run.stuckInput, context.isProxy);
+  if (stuck === 'well-over') {
+    return null;
+  }
+  if (stuck === 'within' || stuck === 'over') {
+    return 'not-stuck';
+  }
+  if (stuck === 'over-but-active') {
+    return 'run-active';
+  }
+  if (stuck === 'waiting') {
+    return 'run-not-stoppable';
+  }
+  return 'facts-unknown';
 }
 
 /** A stop. The run must be in the snapshot, not held by its owner, and in a state a stop may be proposed in. */
@@ -863,6 +1189,10 @@ function decideStop(
   }
   if (!isStoppable(run)) {
     return 'run-not-stoppable';
+  }
+  const stuck = stuckRefusal(run, context);
+  if (stuck !== null) {
+    return stuck;
   }
   if (state.stoppedRuns.has(run.runId)) {
     return 'duplicate-proposal';
@@ -969,25 +1299,42 @@ function decideProposal(
   if (unknown !== null) {
     return unknown;
   }
+  // Only a dispatch is refused by the halt. It follows the operation facts, so
+  // an unknown fact is reported before the halt.
+  if (proposal.kind === 'dispatch' && !context.haltClear) {
+    return 'halted';
+  }
+  let refusal: OrchestratorPolicyRefusal | null = null;
   switch (proposal.kind) {
     case 'dispatch':
-      return decideDispatch(proposal, context, state);
+      refusal = decideDispatch(proposal, context, state);
+      break;
     case 'stop':
-      return decideStop(proposal, context, state);
+      refusal = decideStop(proposal, context, state);
+      break;
     case 'resume':
-      return decideResume(proposal, context, state);
+      refusal = decideResume(proposal, context, state);
+      break;
     case 'close':
-      return decideClose(proposal, context, state);
+      refusal = decideClose(proposal, context, state);
+      break;
     case 'ackFinding':
-      return decideAckFinding(proposal, context, state);
+      refusal = decideAckFinding(proposal, context, state);
+      break;
     case 'escalateToOwner':
-      return decideEscalate(context, state);
+      refusal = decideEscalate(context, state);
+      break;
   }
+  if (refusal !== null) {
+    return refusal;
+  }
+  return totalCapSpent(state) ? 'total-cap-exceeded' : null;
 }
 
 /** Records what an accepted proposal spends and what it leaves behind. */
 function acceptProposal(proposal: ParsedProposal, state: TickState): void {
   state.accepted[CAP_BY_KIND[proposal.kind]] += 1;
+  state.acceptedTotal += 1;
   if (proposal.kind === 'dispatch' && proposal.lane !== null) {
     state.dispatchedLanes.add(proposal.lane);
   }
@@ -1007,9 +1354,10 @@ function acceptProposal(proposal: ParsedProposal, state: TickState): void {
 
 /** Decides every proposal of one tick, in order. */
 function decideAll(parsed: ParsedInput): OrchestratorVerdict[] {
-  const context = buildContext(parsed.snapshot, parsed.caps);
+  const context = buildContext(parsed.snapshot, parsed.caps, parsed.isProxy);
   const state: TickState = {
     accepted: { dispatch: 0, stop: 0, resume: 0, close: 0, ack: 0, escalate: 0 },
+    acceptedTotal: 0,
     dispatchedLanes: new Set<string>(),
     stoppedRuns: new Set<string>(),
     resumedRuns: new Set<string>(),
