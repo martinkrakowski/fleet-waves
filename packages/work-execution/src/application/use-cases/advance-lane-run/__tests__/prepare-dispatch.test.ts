@@ -77,6 +77,24 @@ describe('fixSeatForDispatch', () => {
       modelAssignment: { seatTool: 'opencode', agent: 'a'.repeat(257) },
     }, types.isProxy)).toEqual({ kind: 'refused', detail: 'seat-not-expressible' });
 
+    // An over-long seat agent name leaves the decision to the dispatch-time comparison: the
+    // tools match and the seat names an agent, so the seat is dispatched, not refused early.
+    const longAgent = {
+      ...attempt,
+      seatPlan: {
+        ...attempt.seatPlan,
+        fix: [{ id: 'fx1', model: 'beta-1', tool: 'opencode', agent: 'a'.repeat(257) }],
+      },
+      seatSelection: { ...attempt.seatSelection!, agent: 'a'.repeat(257) },
+    } as unknown as AttemptRecord;
+    expect(fixSeatForDispatch(longAgent, {
+      modelAssignment: { seatTool: 'opencode', agent: 'lane' },
+    }, types.isProxy)).toMatchObject({ kind: 'seat' });
+    // ... and an over-long seat agent in a run on another tool is still refused by that comparison.
+    expect(fixSeatForDispatch(longAgent, {
+      modelAssignment: { seatTool: 'agy', agent: 'lane' },
+    }, types.isProxy)).toEqual({ kind: 'refused', detail: 'seat-not-expressible' });
+
     // The same seat under a readable assignment that names no agent is the
     // one seat this run can dispatch.
     expect(fixSeatForDispatch(attempt, {
