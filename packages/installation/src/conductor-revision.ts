@@ -12,6 +12,14 @@ import type { ResolvedConductorPolicy } from './types.js';
 /** Length of a conductor revision: the first 12 hex characters of sha256. */
 export const CONDUCTOR_REVISION_LENGTH = 12;
 
+/** Orders two class names by code unit, so the hash never depends on the order they were listed in. */
+function byCodeUnit(left: string, right: string): number {
+  if (left < right) {
+    return -1;
+  }
+  return left > right ? 1 : 0;
+}
+
 function canonicalOrchestratorTick(policy: ResolvedConductorPolicy): Record<string, unknown> {
   const tick = policy.orchestratorTick;
   const scratch: Record<string, { host: string; cloneDir: string }> = {};
@@ -89,7 +97,7 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
       : { escalationCostCapUsd: policy.escalationCostCapUsd }),
     ...(policy.autoLandClasses.length === DEFAULT_CONDUCTOR_AUTO_LAND_CLASSES.length
       ? {}
-      : { autoLandClasses: [...policy.autoLandClasses] }),
+      : { autoLandClasses: [...policy.autoLandClasses].sort(byCodeUnit) }),
     // CB41: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.ciFixRounds === 1 ? {} : { ciFixRounds: policy.ciFixRounds }),
     // Hashed only when it differs from the default, so existing installations keep their revision.
