@@ -529,7 +529,7 @@ describe('AdvanceLaneRunUseCase accept act (K6-5)', () => {
     });
   });
 
-  it('test 3: an unknown receipts answer is ambiguous and the next advance parks ambiguous accept', async () => {
+  it('test 3: an unknown receipts answer is ambiguous, is retried once, and then parks ambiguous accept', async () => {
     const harness = await acceptingHarness();
     harness.setReceiptsAnswer({ outcome: 'unknown', reason: BLOCKER_TEXT });
     expect(await advance(harness)).toEqual({
@@ -539,6 +539,8 @@ describe('AdvanceLaneRunUseCase accept act (K6-5)', () => {
       result: 'ambiguous',
       reasonCode: 'acceptance-unknown',
     });
+    // One automatic retry under the next accept key before the first park; the old result stays in the journal.
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'ambiguous', reasonCode: 'acceptance-unknown' });
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'accept' });
   });
 
@@ -552,6 +554,8 @@ describe('AdvanceLaneRunUseCase accept act (K6-5)', () => {
       result: 'ambiguous',
       reasonCode: 'acceptance-unknown',
     });
+    // One automatic retry under the next accept key before the first park; the old result stays in the journal.
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'ambiguous', reasonCode: 'acceptance-unknown' });
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'accept' });
   });
 
@@ -757,6 +761,38 @@ describe('AdvanceLaneRunUseCase accept act (K6-5)', () => {
     const entries = await harness.runJournal.listForRun(RUN_ID);
     const intents = entries.filter((entry) => entry.kind === 'intent' && entry.key === acceptKey());
     expect(intents).toHaveLength(1);
+  });
+
+  it('an accept that ended unknown is retried under a new key once, parks, and an operator resume starts one more acceptance (AB-CB9H)', async () => {
+    const harness = await acceptingHarness();
+    harness.setReceiptsAnswer({ outcome: 'unknown', reason: BLOCKER_TEXT });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', key: acceptKey(), result: 'ambiguous', reasonCode: 'acceptance-unknown' });
+    const retry1 = await advance(harness);
+    expect(retry1).toMatchObject({ outcome: 'acted', step: 'accept', result: 'ambiguous', reasonCode: 'acceptance-unknown' });
+    expect((retry1 as { key: string }).key).not.toBe(acceptKey());
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'accept' });
+
+    // The operator resumes: a third acceptance starts under yet another key, and a passing one is accepted.
+    await resumeAccepting(harness, LATER);
+    harness.setReceiptsAnswer({ outcome: 'passed', receiptsId: 'rcp-example-1', assessedHeadSha: COMMIT });
+    const retry2 = await advance(harness);
+    expect(retry2).toMatchObject({ outcome: 'acted', step: 'accept', result: 'completed', reasonCode: 'accepted' });
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    const results = entries.filter((entry) => entry.kind === 'result' && entry.reasonCode === 'acceptance-unknown');
+    // The old results stay in the journal.
+    expect(results).toHaveLength(2);
+    expect(new Set(entries.filter((entry) => entry.kind === 'intent' && String(entry.key).includes('accept')).map((entry) => entry.key)).size).toBe(3);
+  });
+
+  it('an operator resume of an unknown accept that keeps answering unknown parks again after one new acceptance, never at once and never forever', async () => {
+    const harness = await acceptingHarness();
+    harness.setReceiptsAnswer({ outcome: 'unknown', reason: BLOCKER_TEXT });
+    await advance(harness);
+    await advance(harness);
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'accept' });
+    await resumeAccepting(harness, LATER);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'ambiguous' });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'accept' });
   });
 
   it('CB21: a second-review rejection journals its detail even beside another blocker kind', async () => {
@@ -1295,7 +1331,7 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
   async function scriptedSlowGate(
     harness: Harness,
     answers: readonly SlowAnswer[],
-    options: { readonly files?: readonly string[]; readonly owned?: readonly string[] } = {},
+    options: { readonly files?: readonly string[]; readonly owned?: readonly string[]; readonly stored?: 'fail' | 'unknown' } = {},
   ): Promise<unknown[]> {
     const requests: unknown[] = [];
     const queue = [...answers];
@@ -1312,11 +1348,11 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
       baseCommit: 'b'.repeat(40),
       recordedAtIso: NOW,
       sessionId: 'session-example-1',
-      status: 'failed',
+      status: options.stored === 'unknown' ? 'ambiguous' : 'refused',
       detail: JSON.stringify({
         predicate: 'command 1: yarn test',
         kind: 'command',
-        verdict: 'fail',
+        verdict: options.stored ?? 'fail',
         exitCode: 1,
         durationMs: 1,
         detail: 'exit 1',
@@ -1380,7 +1416,7 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
 
   it('retries an infrastructure answer up to a bound, then parks ambiguous, never passing it', async () => {
     const harness = await acceptingHarness();
-    const requests = await scriptedSlowGate(harness, ['unknown', 'unknown', 'unknown', 'passed']);
+    const requests = await scriptedSlowGate(harness, ['unknown', 'unknown', 'unknown', 'passed'], { stored: 'unknown' });
     expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'completed', reasonCode: 'acceptance-rejected', detail: 'slow-gate-infra' });
     expect(await advance(harness)).toMatchObject({ result: 'completed', detail: 'slow-gate-infra' });
     expect(await advance(harness)).toMatchObject({ result: 'completed', detail: 'slow-gate-infra' });
@@ -1388,9 +1424,24 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
     expect(requests).toHaveLength(3);
   });
 
+  it('a definite failure beside a killed command wins over the unknown verdict: owned files go to the fix round, the ownership check is not skipped', async () => {
+    // The gate answers `unknown` when a killed command comes before the failed one in declared order, while the
+    // run's journal holds the definite failure.
+    const owned = await acceptingHarness();
+    const ownedRequests = await scriptedSlowGate(owned, ['unknown', 'passed'], { files: ['packages/mine/src/a.test.ts'] });
+    expect(await advance(owned)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'completed', reasonCode: 'acceptance-rejected', detail: 'slow-gate' });
+    expect(await advance(owned)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(ownedRequests).toHaveLength(1);
+
+    const far = await acceptingHarness();
+    await scriptedSlowGate(far, ['unknown', 'passed'], { files: ['packages/other/src/daemon.test.ts'] });
+    expect(await advance(far)).toMatchObject({ detail: 'slow-gate' });
+    expect(await advance(far)).toMatchObject({ outcome: 'acted', step: 'accept', reasonCode: 'accepted' });
+  });
+
   it('an infrastructure answer does not use up the retry of a real failure', async () => {
     const harness = await acceptingHarness();
-    const requests = await scriptedSlowGate(harness, ['unknown', 'failed', 'passed'], { files: ['packages/other/src/x.test.ts'] });
+    const requests = await scriptedSlowGate(harness, ['unknown', 'failed', 'passed'], { files: ['packages/other/src/x.test.ts'], stored: 'unknown' });
     await advance(harness);
     await advance(harness);
     expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'completed', reasonCode: 'accepted' });

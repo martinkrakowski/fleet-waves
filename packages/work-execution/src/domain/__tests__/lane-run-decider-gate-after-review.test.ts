@@ -272,3 +272,30 @@ describe('lane run decider: a failed slow gate phase after the reviews passed (G
     expect(decision).toMatchObject({ kind: 'act', step: 'accept' });
   });
 });
+
+describe('lane run decider: an accept that ended unknown (AB-CB9H)', () => {
+  const pending = (overrides: Partial<LaneRunFacts> = {}) =>
+    baseFacts({
+      state: 'accepting',
+      gate: 'passed',
+      briefCheck: passed,
+      codeReview: passed,
+      acceptance: 'unknown',
+      pendingIntent: { key: `${RUN_ID}/r0/accept/0@${HEAD}`, step: 'accept', reconciliation: 'ambiguous' } as LaneRunFacts['pendingIntent'],
+      ...overrides,
+    });
+
+  it('starts a new acceptance under the next key when one is due, and parks ambiguous otherwise', () => {
+    expect(nextLaneRunAction(record(), pending({ acceptUnknownRetry: 1 }), NOW)).toMatchObject({ kind: 'act', step: 'accept', retry: 1 });
+    expect(nextLaneRunAction(record(), pending(), NOW)).toMatchObject({ kind: 'park', reason: 'ambiguous', qualifier: 'accept' });
+    for (const acceptUnknownRetry of [0, -1, 1.5, Number.NaN, 10_000, null]) {
+      expect(nextLaneRunAction(record(), pending({ acceptUnknownRetry }), NOW)).toMatchObject({ kind: 'park', reason: 'ambiguous' });
+    }
+  });
+
+  it('never retries while halted, or when the run is parked', () => {
+    expect(nextLaneRunAction(record(), pending({ acceptUnknownRetry: 1, halted: true }), NOW)).not.toMatchObject({ kind: 'act', step: 'accept' });
+    expect(nextLaneRunAction(record(), pending({ acceptUnknownRetry: 1, state: 'parked' }), NOW)).not.toMatchObject({ kind: 'act', step: 'accept' });
+  });
+});
+
