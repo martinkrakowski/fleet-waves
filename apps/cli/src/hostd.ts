@@ -11,6 +11,13 @@ import { loadInstallation, type LoadResult } from '@fleet/installation';
 
 import type { CliIo } from './index.js';
 
+/** UTF-16 code-unit order: the order the default `sort()` gives strings, stated explicitly. */
+function compareCodeUnits(left: string, right: string): number {
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
+}
+
 export const HOSTD_HELP = `Usage: fleet-v2 hostd render-config --host <name>
   hostd render-config --host <name>   print the host agent's configuration (JSON: worktreeRoots, repositories) for one installed host; read-only
 Exit codes: 0 printed, 1 refused (no usable installation or host), 2 usage error.`;
@@ -81,7 +88,7 @@ function readRepositories(installation: unknown): string[] {
     if (!isPlainObject(merge)) return [];
     const repos = ownData(merge, 'repos');
     if (!isPlainObject(repos)) return [];
-    return Object.keys(repos).sort();
+    return Object.keys(repos).sort(compareCodeUnits);
   } catch {
     return [];
   }
