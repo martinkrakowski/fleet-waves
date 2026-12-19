@@ -567,16 +567,47 @@ describe('orchestrator CLI', () => {
         orchestratorSessionRepository: new OrchestratorSessionRepositoryAdapter({ stateDir: join(stateDir, 'third') }),
         orchestratorRequestRepository: requests,
       });
+      const listenersBefore = process.listenerCount('SIGINT');
       const pending = run(['attach', '--kind', 'agy', '--interval', '60s'], sigintRuntime, {
         now,
         newOrchestratorId: () => '01FIXTUREAAAAAAAAAAAAAAAAA',
         hostName: 'fixture-host',
       });
-      setTimeout(() => process.emit('SIGINT'), 50);
-      const interrupted = await pending;
+      // The signal is sent once `attach` has registered its SIGINT listener, never on a timer: under load the
+      // command's own store reads can take longer than any fixed delay, and a signal sent before the listener
+      // exists is lost (the real sleep would then run for the whole 60 s interval).
+      // The wait ends early, and fails with the command's own result, if `attach` finishes or rejects without ever
+      // registering the listener; the bound below only keeps a command that neither registers nor ends from
+      // hanging the test.
+      let ended: { readonly result: Awaited<typeof pending> } | { readonly error: unknown } | null = null;
+      const watched = pending.then(
+        (result) => {
+          ended = { result };
+          return result;
+        },
+        (error: unknown) => {
+          ended = { error };
+          throw error;
+        },
+      );
+      watched.catch(() => undefined);
+      const waitBoundMs = 20_000;
+      const waitStarted = Date.now();
+      while (process.listenerCount('SIGINT') <= listenersBefore) {
+        if (ended !== null) {
+          throw new Error(`attach ended before registering a SIGINT listener: ${JSON.stringify(ended)}`);
+        }
+        if (Date.now() - waitStarted > waitBoundMs) {
+          throw new Error('attach registered no SIGINT listener within the wait bound');
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      process.emit('SIGINT');
+      const interrupted = await watched;
       expect(interrupted.code).toBe(0);
       expect(JSON.parse(interrupted.stdout.trim())).toMatchObject({ outcome: 'detached', reason: 'stopped' });
-    });
+      // The explicit limit is above the wait bound, so a command that never registers fails with the message above.
+    }, 30_000);
 
     it('abortableSleep resolves immediately on abort and removes its timer and listener', async () => {
       const controller = new AbortController();

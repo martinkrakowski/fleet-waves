@@ -1,4 +1,5 @@
 import { isAbsolute } from 'node:path';
+import { types } from 'node:util';
 
 import {
   LANE_DIFF_SECRET_PATTERNS,
@@ -18,6 +19,12 @@ import type {
   ChainTrigger,
   ChainsSection,
   CiRunnerSlotSection,
+  ConductorOrchestratorTickCaps,
+  ConductorOrchestratorTickMode,
+  ConductorOrchestratorTickPolicy,
+  ConductorOrchestratorTickScratch,
+  ConductorOrchestratorTickScratchEntry,
+  ConductorOrchestratorTickTool,
   ConductorPolicy,
   ConductorWorkOrdersPolicy,
   ConductorPremergeMode,
@@ -87,12 +94,19 @@ import type {
 import {
   BOARD_BOUNDS,
   CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
+  CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS,
   CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
+  CONDUCTOR_ORCHESTRATOR_TICK_CAP_BOUNDS,
+  CONDUCTOR_ORCHESTRATOR_TICK_CHAIN_MAX,
+  CONDUCTOR_ORCHESTRATOR_TICK_EVERY_PASSES_BOUNDS,
+  CONDUCTOR_ORCHESTRATOR_TICK_KEEP_DAYS_BOUNDS,
+  CONDUCTOR_ORCHESTRATOR_TICK_TIMEOUT_MINUTES_BOUNDS,
   CONDUCTOR_WAIT_ATTENTION_HOURS_BOUNDS,
   CONDUCTOR_MINUTE_BOUNDS,
   CONDUCTOR_REAPER_ARCHIVE_BOUNDS,
   CONDUCTOR_REAPER_DISK_BOUNDS,
   isArchiveDestination,
+  isConductorOrchestratorTickCloneDir,
   readExtraRoots,
   isArchiveProjectIdList,
   CONDUCTOR_REAPER_WORKTREE_BOUNDS,
@@ -120,6 +134,10 @@ import {
   CI_RUNNER_SLOT_KEYS,
   CLAIM_TRIAGE_CONSUMER_KEYS,
   CONDUCTOR_KEYS,
+  CONDUCTOR_ORCHESTRATOR_TICK_CAPS_KEYS,
+  CONDUCTOR_ORCHESTRATOR_TICK_KEYS,
+  CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_ENTRY_KEYS,
+  CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS,
   CONDUCTOR_WORK_ORDERS_KEYS,
   CONDUCTOR_REAPER_ARCHIVE_KEYS,
   CONDUCTOR_REAPER_DISK_KEYS,
@@ -2585,6 +2603,8 @@ function parseV2Policy(
   value: JsonObject,
   errors: string[],
   warnings: string[],
+  installationSeats: readonly SeatSection[] | undefined,
+  hosts: Readonly<Record<string, HostSection>> | undefined,
 ): PolicySection | undefined {
   if (!Object.hasOwn(value, 'policy')) {
     return undefined;
@@ -2664,7 +2684,7 @@ function parseV2Policy(
   }
   const liveTail = parseLiveTailPolicy(section, errors);
   const autoMerge = parseAutoMergePolicy(section, errors);
-  const conductor = parseConductorPolicy(section, errors);
+  const conductor = parseConductorPolicy(section, errors, installationSeats, hosts);
   const board = parseBoardPolicy(section, errors);
   const telemetry = parsePolicyBlock(section, 'telemetry', readTelemetryPolicyBlock, errors);
   const seats: SeatsPolicy | undefined = parsePolicyBlock(section, 'seats', readSeatsPolicyBlock, errors);
@@ -3017,6 +3037,90 @@ function readConductorEscalationSeat(
   return value;
 }
 
+/** The optional escalation triage switch: exactly `off` or `on`. */
+function readConductorEscalationTriage(
+  record: JsonObject,
+  errors: string[],
+): 'off' | 'on' | undefined {
+  if (!Object.hasOwn(record, 'escalationTriage')) {
+    return undefined;
+  }
+  const value = readOwnDataProperty(record as Record<string, unknown>, 'escalationTriage');
+  if (value !== 'off' && value !== 'on') {
+    errors.push('policy.conductor.escalationTriage: must be one of off, on');
+    return undefined;
+  }
+  return value;
+}
+
+/** The optional escalation cost cap: null or a finite USD amount within the inclusive bounds. */
+function readConductorEscalationCostCapUsd(
+  record: JsonObject,
+  errors: string[],
+): number | null | undefined {
+  if (!Object.hasOwn(record, 'escalationCostCapUsd')) {
+    return undefined;
+  }
+  const value = readOwnDataProperty(record as Record<string, unknown>, 'escalationCostCapUsd');
+  if (
+    value !== null &&
+    (typeof value !== 'number' ||
+      !Number.isFinite(value) ||
+      value < CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS.min ||
+      value > CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS.max)
+  ) {
+    errors.push(
+      'policy.conductor.escalationCostCapUsd: must be a finite number 0.5..50 or null',
+    );
+    return undefined;
+  }
+  return value;
+}
+
+/** The optional auto-landing classes: at most two distinct `tier-1` or `tier-2` entries. */
+function readConductorAutoLandClasses(
+  record: JsonObject,
+  errors: string[],
+): readonly ('tier-1' | 'tier-2')[] | undefined {
+  if (!Object.hasOwn(record, 'autoLandClasses')) {
+    return undefined;
+  }
+  const value = readOwnDataProperty(record as Record<string, unknown>, 'autoLandClasses');
+  if (!Array.isArray(value) || types.isProxy(value) || value.length > 2) {
+    errors.push(
+      'policy.conductor.autoLandClasses: must be an array of at most 2 distinct tier-1 or tier-2 strings',
+    );
+    return undefined;
+  }
+  const classes: ('tier-1' | 'tier-2')[] = [];
+  const seen = new Set<string>();
+  for (let index = 0; index < value.length; index += 1) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
+    if (descriptor === undefined || !('value' in descriptor)) {
+      errors.push(
+        'policy.conductor.autoLandClasses: must be an array of at most 2 distinct tier-1 or tier-2 strings',
+      );
+      return undefined;
+    }
+    const item = descriptor.value;
+    if (item !== 'tier-1' && item !== 'tier-2') {
+      errors.push(
+        'policy.conductor.autoLandClasses: must be an array of at most 2 distinct tier-1 or tier-2 strings',
+      );
+      return undefined;
+    }
+    if (seen.has(item)) {
+      errors.push(
+        'policy.conductor.autoLandClasses: must be an array of at most 2 distinct tier-1 or tier-2 strings',
+      );
+      return undefined;
+    }
+    seen.add(item);
+    classes.push(item);
+  }
+  return classes;
+}
+
 /**
  * Refuses an escalation seat that names no declared seat, is not a member of `chains.fix`, or whose model is a reviewer's model:
  * a reviewer seat is one holding a reviewer role or listed in the reviewer chains. The seat id is
@@ -3321,9 +3425,377 @@ function parseConductorReaper(
   };
 }
 
+function isConductorOrchestratorTickObject(value: unknown): value is JsonObject {
+  return isJsonObject(value) && !types.isProxy(value);
+}
+
+function parseConductorOrchestratorInteger(
+  record: JsonObject,
+  field: string,
+  path: string,
+  bounds: Readonly<{ min: number; max: number }>,
+  errors: string[],
+): number | undefined {
+  const value = readOwnDataProperty(record as Record<string, unknown>, field);
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < bounds.min ||
+    value > bounds.max
+  ) {
+    errors.push(`${path}.${field}: must be an integer ${bounds.min}..${bounds.max}`);
+    return undefined;
+  }
+  return value;
+}
+
+function parseConductorOrchestratorModeField(
+  value: JsonObject,
+  path: string,
+  errors: string[],
+): ConductorOrchestratorTickMode | undefined {
+  if (!Object.hasOwn(value, 'mode')) {
+    return undefined;
+  }
+  const mode = readOwnDataProperty(value as Record<string, unknown>, 'mode');
+  if (mode === 'off' || mode === 'shadow' || mode === 'act') {
+    return mode;
+  }
+  errors.push(`${path}.mode: must be one of off, shadow, act`);
+  return undefined;
+}
+
+function parseConductorOrchestratorActEnabledField(
+  value: JsonObject,
+  path: string,
+  errors: string[],
+): boolean | undefined {
+  if (!Object.hasOwn(value, 'actEnabled')) {
+    return undefined;
+  }
+  const actEnabled = readOwnDataProperty(value as Record<string, unknown>, 'actEnabled');
+  if (typeof actEnabled === 'boolean') {
+    return actEnabled;
+  }
+  errors.push(`${path}.actEnabled: must be a boolean`);
+  return undefined;
+}
+
+function parseConductorOrchestratorIntegerField(
+  value: JsonObject,
+  field: string,
+  path: string,
+  bounds: Readonly<{ min: number; max: number }>,
+  errors: string[],
+): number | undefined {
+  if (!Object.hasOwn(value, field)) {
+    return undefined;
+  }
+  return parseConductorOrchestratorInteger(value, field, path, bounds, errors);
+}
+
+function parseConductorOrchestratorChain(
+  value: unknown,
+  seatIds: ReadonlySet<string>,
+  errors: string[],
+): readonly string[] | undefined {
+  const path = 'policy.conductor.orchestratorTick.chain';
+  if (!Array.isArray(value) || types.isProxy(value)) {
+    errors.push(`${path}: must be an array`);
+    return undefined;
+  }
+  if (value.length > CONDUCTOR_ORCHESTRATOR_TICK_CHAIN_MAX) {
+    errors.push(`${path}: must contain at most ${CONDUCTOR_ORCHESTRATOR_TICK_CHAIN_MAX} seat ids`);
+    return undefined;
+  }
+  const chain: string[] = [];
+  const seen = new Set<string>();
+  for (let index = 0; index < value.length; index += 1) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
+    if (descriptor === undefined || !('value' in descriptor)) {
+      errors.push(`${path}: must contain seat ids`);
+      return undefined;
+    }
+    const seatId = descriptor.value;
+    if (typeof seatId !== 'string' || seatId.length === 0) {
+      errors.push(`${path}: must contain seat ids`);
+      return undefined;
+    }
+    if (!seatIds.has(seatId)) {
+      errors.push(`${path}: unknown seat id`);
+      return undefined;
+    }
+    if (seen.has(seatId)) {
+      errors.push(`${path}: duplicate seat id`);
+      return undefined;
+    }
+    seen.add(seatId);
+    chain.push(seatId);
+  }
+  return chain;
+}
+
+function parseConductorOrchestratorChainField(
+  value: JsonObject,
+  mode: ConductorOrchestratorTickMode | undefined,
+  seats: readonly SeatSection[] | undefined,
+  errors: string[],
+): readonly string[] | undefined {
+  const path = 'policy.conductor.orchestratorTick.chain';
+  if (!Object.hasOwn(value, 'chain')) {
+    if (mode !== undefined && mode !== 'off') {
+      errors.push(`${path}: must not be empty unless mode is off`);
+    }
+    return undefined;
+  }
+  const seatIds = new Set<string>((seats ?? []).map((seat) => seat.id));
+  const chain = parseConductorOrchestratorChain(
+    readOwnDataProperty(value as Record<string, unknown>, 'chain'),
+    seatIds,
+    errors,
+  );
+  if (chain?.length === 0 && mode !== undefined && mode !== 'off') {
+    errors.push(`${path}: must not be empty unless mode is off`);
+  }
+  return chain;
+}
+
+function parseConductorOrchestratorCaps(
+  value: JsonObject,
+  errors: string[],
+): ConductorOrchestratorTickCaps | undefined {
+  const path = 'policy.conductor.orchestratorTick.caps';
+  const before = errors.length;
+  collectUnknownKeys(value, CONDUCTOR_ORCHESTRATOR_TICK_CAPS_KEYS, path, errors);
+  const caps: {
+    dispatch?: number;
+    stop?: number;
+    resume?: number;
+    close?: number;
+    ack?: number;
+    escalate?: number;
+  } = {};
+  for (const key of CONDUCTOR_ORCHESTRATOR_TICK_CAPS_KEYS) {
+    if (!Object.hasOwn(value, key)) {
+      continue;
+    }
+    const cap = parseConductorOrchestratorInteger(
+      value,
+      key,
+      path,
+      CONDUCTOR_ORCHESTRATOR_TICK_CAP_BOUNDS[
+        key as keyof ConductorOrchestratorTickCaps
+      ],
+      errors,
+    );
+    if (cap !== undefined) {
+      caps[key as keyof ConductorOrchestratorTickCaps] = cap;
+    }
+  }
+  return errors.length === before ? caps : undefined;
+}
+
+function parseConductorOrchestratorCapsField(
+  value: JsonObject,
+  errors: string[],
+): ConductorOrchestratorTickCaps | undefined {
+  if (!Object.hasOwn(value, 'caps')) {
+    return undefined;
+  }
+  const caps = readOwnDataProperty(value as Record<string, unknown>, 'caps');
+  if (!isConductorOrchestratorTickObject(caps)) {
+    errors.push('policy.conductor.orchestratorTick.caps: must be an object');
+    return undefined;
+  }
+  return parseConductorOrchestratorCaps(caps, errors);
+}
+
+function isConductorOrchestratorTickHost(
+  hostName: string,
+  tool: ConductorOrchestratorTickTool,
+  hosts: Readonly<Record<string, HostSection>> | undefined,
+): boolean {
+  if (hosts === undefined || !Object.hasOwn(hosts, hostName)) {
+    return false;
+  }
+  const host = readOwnDataProperty(hosts as Record<string, unknown>, hostName) as
+    | HostSection
+    | undefined;
+  return (
+    host !== undefined &&
+    host.roles.includes('lane-runner') &&
+    host.runner?.kind === tool
+  );
+}
+
+function parseConductorOrchestratorScratchEntry(
+  tool: ConductorOrchestratorTickTool,
+  value: JsonObject,
+  hosts: Readonly<Record<string, HostSection>> | undefined,
+  errors: string[],
+): ConductorOrchestratorTickScratchEntry | undefined {
+  const path = `policy.conductor.orchestratorTick.scratch.${tool}`;
+  collectUnknownKeys(value, CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_ENTRY_KEYS, path, errors);
+  const host = readOwnDataProperty(value as Record<string, unknown>, 'host');
+  const cloneDir = readOwnDataProperty(value as Record<string, unknown>, 'cloneDir');
+  let valid = true;
+  if (
+    typeof host !== 'string' ||
+    host.length === 0 ||
+    !isConductorOrchestratorTickHost(host, tool, hosts)
+  ) {
+    errors.push(
+      `${path}.host: must name a lane-runner host with runner kind "${tool}"`,
+    );
+    valid = false;
+  }
+  if (!isConductorOrchestratorTickCloneDir(cloneDir)) {
+    errors.push(
+      `${path}.cloneDir: must be an absolute normalised path (not /) with no empty, "." or ".." segment and at most 512 characters`,
+    );
+    valid = false;
+  }
+  if (!valid || typeof host !== 'string' || typeof cloneDir !== 'string') {
+    return undefined;
+  }
+  return { host, cloneDir };
+}
+
+function parseConductorOrchestratorScratch(
+  value: JsonObject,
+  hosts: Readonly<Record<string, HostSection>> | undefined,
+  errors: string[],
+): ConductorOrchestratorTickScratch | undefined {
+  const path = 'policy.conductor.orchestratorTick.scratch';
+  const before = errors.length;
+  collectUnknownKeys(value, CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS, path, errors);
+  const scratch: {
+    opencode?: ConductorOrchestratorTickScratchEntry;
+    agy?: ConductorOrchestratorTickScratchEntry;
+  } = {};
+  for (const key of CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS) {
+    if (!Object.hasOwn(value, key)) {
+      continue;
+    }
+    const entryValue = readOwnDataProperty(value as Record<string, unknown>, key);
+    if (!isConductorOrchestratorTickObject(entryValue)) {
+      errors.push(`${path}.${key}: must be an object`);
+      continue;
+    }
+    const entry = parseConductorOrchestratorScratchEntry(
+      key as ConductorOrchestratorTickTool,
+      entryValue,
+      hosts,
+      errors,
+    );
+    if (entry !== undefined) {
+      scratch[key as ConductorOrchestratorTickTool] = entry;
+    }
+  }
+  return errors.length === before ? scratch : undefined;
+}
+
+function parseConductorOrchestratorScratchField(
+  value: JsonObject,
+  hosts: Readonly<Record<string, HostSection>> | undefined,
+  errors: string[],
+): ConductorOrchestratorTickScratch | undefined {
+  if (!Object.hasOwn(value, 'scratch')) {
+    return undefined;
+  }
+  const scratch = readOwnDataProperty(value as Record<string, unknown>, 'scratch');
+  if (!isConductorOrchestratorTickObject(scratch)) {
+    errors.push('policy.conductor.orchestratorTick.scratch: must be an object');
+    return undefined;
+  }
+  return parseConductorOrchestratorScratch(scratch, hosts, errors);
+}
+
+function parseConductorOrchestratorOperatorDirField(
+  value: JsonObject,
+  path: string,
+  errors: string[],
+): string | undefined {
+  if (!Object.hasOwn(value, 'operatorDir')) {
+    return undefined;
+  }
+  const operatorDir = readOwnDataProperty(value as Record<string, unknown>, 'operatorDir');
+  if (!isConductorOrchestratorTickCloneDir(operatorDir)) {
+    errors.push(
+      `${path}.operatorDir: must be an absolute normalised path (not /) with no empty, "." or ".." segment and at most 512 characters`,
+    );
+    return undefined;
+  }
+  return operatorDir;
+}
+
+function parseConductorOrchestratorTick(
+  conductor: JsonObject,
+  seats: readonly SeatSection[] | undefined,
+  hosts: Readonly<Record<string, HostSection>> | undefined,
+  errors: string[],
+): ConductorOrchestratorTickPolicy | undefined {
+  if (!Object.hasOwn(conductor, 'orchestratorTick')) {
+    return undefined;
+  }
+  const path = 'policy.conductor.orchestratorTick';
+  const value = readOwnDataProperty(conductor as Record<string, unknown>, 'orchestratorTick');
+  if (!isConductorOrchestratorTickObject(value)) {
+    errors.push(`${path}: must be an object`);
+    return undefined;
+  }
+  const before = errors.length;
+  collectUnknownKeys(value, CONDUCTOR_ORCHESTRATOR_TICK_KEYS, path, errors);
+
+  const mode = parseConductorOrchestratorModeField(value, path, errors);
+  const actEnabled = parseConductorOrchestratorActEnabledField(value, path, errors);
+  const everyPasses = parseConductorOrchestratorIntegerField(
+    value,
+    'everyPasses',
+    path,
+    CONDUCTOR_ORCHESTRATOR_TICK_EVERY_PASSES_BOUNDS,
+    errors,
+  );
+  const chain = parseConductorOrchestratorChainField(value, mode, seats, errors);
+  const caps = parseConductorOrchestratorCapsField(value, errors);
+  const timeoutMinutes = parseConductorOrchestratorIntegerField(
+    value,
+    'timeoutMinutes',
+    path,
+    CONDUCTOR_ORCHESTRATOR_TICK_TIMEOUT_MINUTES_BOUNDS,
+    errors,
+  );
+  const keepDays = parseConductorOrchestratorIntegerField(
+    value,
+    'keepDays',
+    path,
+    CONDUCTOR_ORCHESTRATOR_TICK_KEEP_DAYS_BOUNDS,
+    errors,
+  );
+  const scratch = parseConductorOrchestratorScratchField(value, hosts, errors);
+  const operatorDir = parseConductorOrchestratorOperatorDirField(value, path, errors);
+
+  if (errors.length !== before) {
+    return undefined;
+  }
+  return {
+    ...(mode !== undefined ? { mode } : {}),
+    ...(actEnabled !== undefined ? { actEnabled } : {}),
+    ...(everyPasses !== undefined ? { everyPasses } : {}),
+    ...(chain !== undefined ? { chain } : {}),
+    ...(caps !== undefined ? { caps } : {}),
+    ...(timeoutMinutes !== undefined ? { timeoutMinutes } : {}),
+    ...(keepDays !== undefined ? { keepDays } : {}),
+    ...(scratch !== undefined ? { scratch } : {}),
+    ...(operatorDir !== undefined ? { operatorDir } : {}),
+  };
+}
+
 function parseConductorPolicy(
   section: JsonObject,
   errors: string[],
+  seats: readonly SeatSection[] | undefined,
+  hosts: Readonly<Record<string, HostSection>> | undefined,
 ): ConductorPolicy | undefined {
   if (!Object.hasOwn(section, 'conductor')) {
     return undefined;
@@ -3366,6 +3838,9 @@ function parseConductorPolicy(
   );
   const premergeMode = readConductorPremergeMode(value, errors);
   const escalationSeat = readConductorEscalationSeat(value, errors);
+  const escalationTriage = readConductorEscalationTriage(value, errors);
+  const escalationCostCapUsd = readConductorEscalationCostCapUsd(value, errors);
+  const autoLandClasses = readConductorAutoLandClasses(value, errors);
   const ciFixRounds = readConductorMinutes(
     value,
     'ciFixRounds',
@@ -3387,6 +3862,7 @@ function parseConductorPolicy(
     CONDUCTOR_WAIT_ATTENTION_HOURS_BOUNDS,
     errors,
   );
+  const orchestratorTick = parseConductorOrchestratorTick(value, seats, hosts, errors);
   const reaper = parseConductorReaper(value, errors);
   const workOrders = parseConductorWorkOrders(value, errors);
   if (errors.length !== before || enabled === undefined) {
@@ -3400,9 +3876,13 @@ function parseConductorPolicy(
     ...(reviewSeatUnavailableWindowMinutes !== undefined ? { reviewSeatUnavailableWindowMinutes } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
     ...(escalationSeat !== undefined ? { escalationSeat } : {}),
+    ...(escalationTriage !== undefined ? { escalationTriage } : {}),
+    ...(escalationCostCapUsd !== undefined ? { escalationCostCapUsd } : {}),
+    ...(autoLandClasses !== undefined ? { autoLandClasses } : {}),
     ...(ciFixRounds !== undefined ? { ciFixRounds } : {}),
     ...(maxSeatParks !== undefined ? { maxSeatParks } : {}),
     ...(waitAttentionHours !== undefined ? { waitAttentionHours } : {}),
+    ...(orchestratorTick !== undefined ? { orchestratorTick } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
     ...(workOrders !== undefined ? { workOrders } : {}),
   };
@@ -4729,7 +5209,7 @@ function parseInstallationV2(value: JsonObject): ParseResult {
   const seats = parseV2Seats(value, errors);
   const knownSeatIds = new Set<string>((seats ?? []).map((seat) => seat.id));
   const chains = parseV2Chains(value, knownSeatIds, errors);
-  const policy = parseV2Policy(value, errors, warnings);
+  const policy = parseV2Policy(value, errors, warnings, seats, hosts);
   const escalationSeat = policy?.conductor?.escalationSeat;
   if (escalationSeat !== undefined) {
     checkEscalationSeat(escalationSeat, seats, chains, errors);

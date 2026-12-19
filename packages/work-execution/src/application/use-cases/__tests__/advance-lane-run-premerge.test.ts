@@ -700,6 +700,39 @@ describe('AdvanceLaneRunUseCase premerge act (KS7a-2)', () => {
       expect(requests).toHaveLength(0);
     });
 
+    it('a busy base key then an unparseable first retry asks the review again on the next free key and never repeats silently', async () => {
+      const { harness, requests, run } = await requestingHarness(() => ({ outcome: 'no-receipt', reason: 'review-unavailable', detail: 'timeout' }));
+      await appendIntent(harness, stepKey(0, null), null, NOW);
+      await appendResult(harness, stepKey(0, null), 'completed', 'seat-busy', NOW);
+      await appendIntent(harness, stepKey(0, 1), null, NOW);
+      await appendResult(harness, stepKey(0, 1), 'completed', 'review-unknown', NOW);
+      const before = (await harness.runJournal.listForRun(RUN_ID)).length;
+      const first = await run();
+      // Both used keys are skipped: the review goes out under /retry2.
+      expect(first).toMatchObject({ outcome: 'acted', step: 'pre-merge', key: stepKey(0, 2) });
+      expect(requests).toHaveLength(1);
+      expect((await harness.runJournal.listForRun(RUN_ID)).length).toBeGreaterThan(before);
+      // Every later pass makes visible progress: a new review request under a new key (the other seat, then the
+      // first seat's next free key), and then the run ends in a typed park. None is a refusal or a silent no-op.
+      const journalLength = async () => (await harness.runJournal.listForRun(RUN_ID)).length;
+      const steps: ReadonlyArray<{ readonly key: string | null; readonly requests: number }> = [
+        { key: stepKey(1, null), requests: 2 },
+        { key: stepKey(0, 3), requests: 3 },
+        { key: null, requests: 3 },
+      ];
+      for (const expected of steps) {
+        const lengthBefore = await journalLength();
+        const next = await run();
+        if (expected.key === null) {
+          expect(next).toEqual({ outcome: 'parked', qualifier: null, reason: 'review-seat-unavailable' });
+        } else {
+          expect(next).toMatchObject({ outcome: 'acted', step: 'pre-merge', key: expected.key, reasonCode: 'review-no-receipt' });
+        }
+        expect(requests).toHaveLength(expected.requests);
+        expect(await journalLength()).toBeGreaterThan(lengthBefore);
+      }
+    });
+
     it('a dropped request is re-requested, never a silent pending post; a failed receipt is never a pass', async () => {
       let calls = 0;
       const { harness, requests, run } = await requestingHarness(() => {

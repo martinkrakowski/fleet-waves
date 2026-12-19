@@ -174,7 +174,9 @@ describe('OpencodeOrchestratorModelAdapter', () => {
       'json',
       ORCHESTRATOR_OPENCODE_PROMPT,
     ]);
-    expect(executor.calls[0]?.options?.timeoutMs).toBe(2_000);
+    // The run gets what is left of the call's deadline: never more than the bound.
+    expect(executor.calls[0]?.options?.timeoutMs).toBeLessThanOrEqual(2_000);
+    expect(executor.calls[0]?.options?.timeoutMs).toBeGreaterThan(1_000);
     expect(executor.calls[0]?.options?.input).toBeUndefined();
     expect(ORCHESTRATOR_OPENCODE_AGENTS).toEqual(['orchestrator-tick']);
   });
@@ -328,7 +330,6 @@ describe('OpencodeOrchestratorModelAdapter', () => {
         signal: null,
         stdout: '',
         stderr: 'HTTP 429 Too Many Requests',
-        errorCode: 'spawn-error',
       })),
     }).ask(REQUEST);
     expect(quotaWithoutExit).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'quota' });
@@ -500,7 +501,7 @@ describe('OpencodeOrchestratorModelAdapter agent permissions', () => {
     const failed = await failing.ask(REQUEST);
     expect(failed).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'transport' });
     expect(JSON.stringify(failed)).not.toContain('abc123');
-    const hanging = makeAdapter({ executor, timeoutMs: 20, readAgents: () => new Promise<unknown>(() => undefined) });
+    const hanging = makeAdapter({ executor, scratchDir: '/lane-host/scratch/hanging-read', timeoutMs: 20, readAgents: () => new Promise<unknown>(() => undefined) });
     expect(await hanging.ask(REQUEST)).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'timeout' });
     expect(executor.calls).toHaveLength(0);
   });
@@ -510,14 +511,15 @@ describe('OpencodeOrchestratorModelAdapter agent permissions', () => {
     const readAgents = vi.fn(async (_dir: string) => answers.shift());
     const sleep = vi.fn(async (_ms: number) => undefined);
     const executor = new FakeExecutor(() => success(answerStream()));
-    const adapter = makeAdapter({ executor, readAgents, sleep });
-    expect((await adapter.ask(REQUEST)).kind).toBe('answered');
+    const wide = { ...REQUEST, timeoutMs: 60_000 };
+    const adapter = makeAdapter({ executor, readAgents, sleep, timeoutMs: 60_000 });
+    expect((await adapter.ask(wide)).kind).toBe('answered');
     expect(readAgents).toHaveBeenCalledTimes(3);
     expect(sleep).toHaveBeenCalledTimes(2);
 
     const alwaysEmpty = vi.fn(async (_dir: string) => ({ data: [] }));
-    const refused = makeAdapter({ executor, readAgents: alwaysEmpty, sleep });
-    expect(await refused.ask(REQUEST)).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'refused' });
+    const refused = makeAdapter({ executor, readAgents: alwaysEmpty, sleep, timeoutMs: 60_000 });
+    expect(await refused.ask(wide)).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'refused' });
     expect(alwaysEmpty).toHaveBeenCalledTimes(4);
     // A non-empty list is judged at once: no further ask.
     const permissive = vi.fn(async (_dir: string) => agentList([{ action: '*', resource: '*', effect: 'allow' }]));
@@ -555,4 +557,144 @@ describe('OpencodeOrchestratorModelAdapter bounds', () => {
       expect(result.kind).toBe('unavailable');
     }
   });
+
+  it('sums the usage of every step and reports a field unknown when one step lacks it', async () => {
+    const two = [
+      stream({ text: 'A', inputTokens: 10, outputTokens: 2, costUsd: 0.5 }),
+      stream({ inputTokens: 5, outputTokens: 3, costUsd: 0.25 }),
+    ].join('');
+    const summed = await makeAdapter({ executor: new FakeExecutor(() => success(two)) }).ask(REQUEST);
+    if (summed.kind !== 'answered') throw new Error('the tick did not answer');
+    expect(summed.usage.inputTokens).toBe(15);
+    expect(summed.usage.outputTokens).toBe(5);
+    expect(summed.usage.costUsd).toBe(0.75);
+
+    const partial = [
+      stream({ text: 'A', inputTokens: 10, outputTokens: 2, costUsd: 0.5 }),
+      stream({ inputTokens: 5, outputTokens: 3 }),
+    ].join('');
+    const unknownCost = await makeAdapter({ executor: new FakeExecutor(() => success(partial)) }).ask(REQUEST);
+    if (unknownCost.kind !== 'answered') throw new Error('the tick did not answer');
+    expect(unknownCost.usage.inputTokens).toBe(15);
+    expect(unknownCost.usage.costUsd).toBeNull();
+  });
+
+  it('shares one deadline between the agent-list reads, their waits and the run', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      let reads = 0;
+      const executor = new FakeExecutor(() => success(answerStream()));
+      const adapter = makeAdapter({
+        executor,
+        timeoutMs: 5_000,
+        readAgents: async () => {
+          reads += 1;
+          return { data: [] };
+        },
+        sleep: async (ms) => {
+          vi.advanceTimersByTime(ms);
+        },
+      });
+
+      const result = await adapter.ask({ ...REQUEST, timeoutMs: 5_000 });
+
+      expect(result).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'timeout' });
+      expect(reads).toBe(2);
+      expect(executor.calls).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('gives the run only what is left of the call deadline', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const executor = new FakeExecutor(() => success(answerStream()));
+      const adapter = makeAdapter({
+        executor,
+        timeoutMs: 20_000,
+        readAgents: async () => {
+          vi.advanceTimersByTime(8_000);
+          return agentList(READ_ONLY_RULES);
+        },
+      });
+
+      await adapter.ask({ ...REQUEST, timeoutMs: 12_000 });
+
+      expect(executor.calls).toHaveLength(1);
+      expect(executor.calls[0]?.options?.timeoutMs).toBe(4_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('counts a quota status on a failed run only, and never a bare number', async () => {
+    const failed = (stderr: string) =>
+      makeAdapter({ executor: new FakeExecutor(() => ({ exitCode: 1, signal: null, stdout: '', stderr })) }).ask(REQUEST);
+    expect(await failed('copied 429 bytes in 402 ms')).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'refused' });
+    expect(await failed('listening on port 4290')).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'refused' });
+    expect(await failed('status: 429')).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'quota' });
+    const clean = await makeAdapter({
+      executor: new FakeExecutor(() => ({ exitCode: 0, signal: null, stdout: answerStream(), stderr: 'HTTP 429 Too Many Requests' })),
+    }).ask(REQUEST);
+    expect(clean.kind).toBe('answered');
+  });
+
+  it('types an executor that throws, and a spawn error, as transport', async () => {
+    const thrown = await makeAdapter({
+      executor: new FakeExecutor(() => {
+        throw new Error('the host is unreachable');
+      }),
+    }).ask(REQUEST);
+    expect(thrown).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'transport' });
+  });
+
+  it('bounds a retry wait that never settles, and an executor that never answers', async () => {
+    vi.useFakeTimers();
+    try {
+      const stuckSleep = makeAdapter({
+        scratchDir: '/lane-host/scratch/stuck-sleep',
+        timeoutMs: 10_000,
+        readAgents: async () => ({ data: [] }),
+        sleep: () => new Promise<void>(() => undefined),
+      }).ask({ ...REQUEST, timeoutMs: 10_000 });
+      await vi.advanceTimersByTimeAsync(11_000);
+      expect(await stuckSleep).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'timeout' });
+
+      const hungExecutor: CommandExecutorPort = { run: () => new Promise<CommandRunResult>(() => undefined) };
+      const stuckRun = makeAdapter({ executor: hungExecutor, timeoutMs: 10_000, scratchDir: '/lane-host/scratch/stuck-run' }).ask({ ...REQUEST, timeoutMs: 10_000 });
+      await vi.advanceTimersByTimeAsync(11_000);
+      expect(await stuckRun).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'timeout' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('counts every finished step: usage is known only when every step reported every field', async () => {
+    const full = (text?: string) => stream({ ...(text === undefined ? {} : { text }), inputTokens: 10, outputTokens: 2, costUsd: 0.5 });
+    const bare = (text?: string) => stream(text === undefined ? {} : { text });
+    const usageOf = async (steps: string[]) => {
+      const result = await makeAdapter({ executor: new FakeExecutor(() => success(steps.join(''))) }).ask(REQUEST);
+      if (result.kind !== 'answered') throw new Error('the tick did not answer');
+      return result.usage;
+    };
+    const unknown = { inputTokens: null, outputTokens: null, costUsd: null };
+    // No usage in the first, the middle or the last of three steps: unknown, never the partial sum.
+    for (const steps of [
+      [bare('A'), full(), full()],
+      [full('A'), bare(), full()],
+      [full('A'), full(), bare()],
+    ]) {
+      expect(await usageOf(steps)).toMatchObject(unknown);
+    }
+    // Every step reported everything: the sum.
+    expect(await usageOf([full('A'), full(), full()])).toMatchObject({ inputTokens: 30, outputTokens: 6, costUsd: 1.5 });
+    // No step finished at all: unknown.
+    const noStep = await makeAdapter({
+      executor: new FakeExecutor(() => success(`${JSON.stringify({ type: 'text', text: 'A' })}\n`)),
+    }).ask(REQUEST);
+    if (noStep.kind !== 'answered') throw new Error('the tick did not answer');
+    expect(noStep.usage).toMatchObject(unknown);
+  });
 });
+

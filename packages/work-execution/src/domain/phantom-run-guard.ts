@@ -9,7 +9,9 @@
  * - a state outside the active set is `not-applicable`;
  * - no recorded worktree or host: `within-grace` until the grace window since
  *   the state was entered has passed, then `park`;
- * - a recorded placement whose probe answered `absent`: `park`;
+ * - a recorded placement whose probe answered `absent`: `absent-retry` until
+ *   `minAbsents` consecutive absent readings, then `park` (one reading alone
+ *   never parks: a transient answer is not a proof that the worktree is gone);
  * - `present`: `healthy`;
  * - a probe that did not answer (`unknown`, or no answer at all) is never a
  *   park: `unknown-retry` until `maxUnknowns` consecutive unknowns, then
@@ -28,6 +30,9 @@ export const PHANTOM_GRACE_MINUTES_DEFAULT = 15;
 export const PHANTOM_GRACE_MINUTES_BOUNDS = Object.freeze({ min: 1, max: 1440 });
 export const PHANTOM_MAX_UNKNOWNS_DEFAULT = 3;
 export const PHANTOM_MAX_UNKNOWNS_BOUNDS = Object.freeze({ min: 1, max: 100 });
+/** How many consecutive absent readings park a run; one reading alone never parks. */
+export const PHANTOM_MIN_ABSENTS_DEFAULT = 2;
+export const PHANTOM_MIN_ABSENTS_BOUNDS = Object.freeze({ min: 1, max: 10 });
 
 export type WorktreeExistence = 'present' | 'absent' | 'unknown';
 
@@ -36,6 +41,7 @@ export type PhantomVerdict =
   | 'healthy'
   | 'within-grace'
   | 'park'
+  | 'absent-retry'
   | 'unknown-retry'
   | 'unknown-attention';
 
@@ -52,6 +58,10 @@ export interface PhantomRunInput {
   /** Consecutive unknown answers for this run before this one. */
   readonly priorUnknowns: number;
   readonly maxUnknowns: number;
+  /** Consecutive absent answers for this run before this one; absent reads as 0. */
+  readonly priorAbsents?: number;
+  /** Consecutive absent answers that park the run; absent reads as the default (2). */
+  readonly minAbsents?: number;
 }
 
 export function isPhantomGuardState(state: unknown): state is PhantomGuardState {
@@ -77,7 +87,12 @@ export function decidePhantomRun(input: PhantomRunInput): PhantomVerdict {
       return ageMs >= grace * 60_000 ? 'park' : 'within-grace';
     }
     if (input.existence === 'present') return 'healthy';
-    if (input.existence === 'absent') return 'park';
+    if (input.existence === 'absent') {
+      // One absent reading is not a proof: the run parks only on the Nth consecutive one.
+      const min = boundedInt(input.minAbsents, PHANTOM_MIN_ABSENTS_DEFAULT, PHANTOM_MIN_ABSENTS_BOUNDS);
+      const prior = typeof input.priorAbsents === 'number' && Number.isSafeInteger(input.priorAbsents) && input.priorAbsents >= 0 ? input.priorAbsents : 0;
+      return prior + 1 >= min ? 'park' : 'absent-retry';
+    }
     const max = boundedInt(input.maxUnknowns, PHANTOM_MAX_UNKNOWNS_DEFAULT, PHANTOM_MAX_UNKNOWNS_BOUNDS);
     const prior = typeof input.priorUnknowns === 'number' && Number.isSafeInteger(input.priorUnknowns) && input.priorUnknowns >= 0 ? input.priorUnknowns : 0;
     return prior + 1 >= max ? 'unknown-attention' : 'unknown-retry';
