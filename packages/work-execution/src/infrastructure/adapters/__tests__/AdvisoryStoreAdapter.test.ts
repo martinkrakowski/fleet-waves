@@ -4,7 +4,7 @@
  * hostile input is a typed refusal that never guesses empty or overwrites a store.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -60,7 +60,7 @@ describe('AdvisoryStoreAdapter', () => {
     expect(existsSync(join(stateDir, 'sentinel'))).toBe(false);
 
     const record = condition();
-    expect(await adapter.save([record], 0)).toEqual({ outcome: 'saved', revision: 1 });
+    expect(await adapter.save([record], 'absent')).toEqual({ outcome: 'saved', revision: 1 });
     const target = join(stateDir, 'sentinel', 'advisories.json');
     expect(statSync(target).mode & 0o777).toBe(0o600);
 
@@ -80,7 +80,7 @@ describe('AdvisoryStoreAdapter', () => {
     if (initial.outcome !== 'loaded') throw new Error('advisory store did not load');
     expect(Object.isFrozen(initial.records)).toBe(true);
 
-    expect(await adapter.save([record], 0)).toEqual({ outcome: 'saved', revision: 1 });
+    expect(await adapter.save([record], 'absent')).toEqual({ outcome: 'saved', revision: 1 });
     const loaded = await adapter.load();
     expect(loaded).toEqual({ outcome: 'loaded', records: [record], revision: 1 });
     if (loaded.outcome !== 'loaded') throw new Error('advisory store did not load');
@@ -97,8 +97,8 @@ describe('AdvisoryStoreAdapter', () => {
     const independent = new AdvisoryStoreAdapter({ stateDir, lockTimeoutMs: 20 });
 
     await withFileLock(lockPath, async () => {
-      expect(await held.save([condition()])).toEqual({ outcome: 'saved', revision: 1 });
-      expect(await independent.save([condition()])).toEqual({ outcome: 'refused', reasonCode: 'lock-timeout' });
+      expect(await held.save([condition()], 'absent')).toEqual({ outcome: 'saved', revision: 1 });
+      expect(await independent.save([condition()], 'absent')).toEqual({ outcome: 'refused', reasonCode: 'lock-timeout' });
     });
 
     expect(await independent.load()).toMatchObject({ outcome: 'loaded', revision: 1 });
@@ -185,7 +185,7 @@ describe('AdvisoryStoreAdapter', () => {
 
   it('refuses save when readOnly, on lock-timeout, or on revision conflict', async () => {
     const readOnlyDir = dir();
-    expect(await new AdvisoryStoreAdapter({ stateDir: readOnlyDir, readOnly: true }).save([condition()])).toEqual({
+    expect(await new AdvisoryStoreAdapter({ stateDir: readOnlyDir, readOnly: true }).save([condition()], 'absent')).toEqual({
       outcome: 'refused',
       reasonCode: 'read-only',
     });
@@ -194,7 +194,7 @@ describe('AdvisoryStoreAdapter', () => {
     const lockDir = dir();
     mkdirSync(join(lockDir, 'sentinel'), { recursive: true });
     writeFileSync(join(lockDir, 'sentinel', 'doctor.lock'), 'held');
-    expect(await new AdvisoryStoreAdapter({ stateDir: lockDir, lockTimeoutMs: 20 }).save([condition()])).toEqual({
+    expect(await new AdvisoryStoreAdapter({ stateDir: lockDir, lockTimeoutMs: 20 }).save([condition()], 'absent')).toEqual({
       outcome: 'refused',
       reasonCode: 'lock-timeout',
     });
@@ -202,7 +202,7 @@ describe('AdvisoryStoreAdapter', () => {
 
     const conflictDir = dir();
     const adapter = new AdvisoryStoreAdapter({ stateDir: conflictDir });
-    expect(await adapter.save([condition()], 0)).toEqual({ outcome: 'saved', revision: 1 });
+    expect(await adapter.save([condition()], 'absent')).toEqual({ outcome: 'saved', revision: 1 });
     const target = join(conflictDir, 'sentinel', 'advisories.json');
     const before = readFileSync(target, 'utf8');
     expect(await adapter.save([condition({ invariantId: 'INV2' })], 0)).toEqual({ outcome: 'conflict' });
@@ -213,7 +213,7 @@ describe('AdvisoryStoreAdapter', () => {
     mkdirSync(join(brokenDir, 'sentinel'), { recursive: true });
     const broken = join(brokenDir, 'sentinel', 'advisories.json');
     writeFileSync(broken, '{not-json');
-    expect(await new AdvisoryStoreAdapter({ stateDir: brokenDir }).save([condition()])).toEqual({
+    expect(await new AdvisoryStoreAdapter({ stateDir: brokenDir }).save([condition()], 'absent')).toEqual({
       outcome: 'refused',
       reasonCode: 'malformed-json',
     });
@@ -223,7 +223,7 @@ describe('AdvisoryStoreAdapter', () => {
     mkdirSync(join(futureDir, 'sentinel'), { recursive: true });
     const future = join(futureDir, 'sentinel', 'advisories.json');
     writeFileSync(future, JSON.stringify({ schemaVersion: 99, revision: 4, records: [] }));
-    expect(await new AdvisoryStoreAdapter({ stateDir: futureDir }).save([condition()])).toEqual({
+    expect(await new AdvisoryStoreAdapter({ stateDir: futureDir }).save([condition()], 'absent')).toEqual({
       outcome: 'refused',
       reasonCode: 'unknown-schema-version',
     });
@@ -266,7 +266,7 @@ describe('AdvisoryStoreAdapter', () => {
     ];
 
     for (const value of badValues) {
-      const result = await adapter.save(value as readonly AdvisoryCondition[]);
+      const result = await adapter.save(value as readonly AdvisoryCondition[], 'absent');
       expect(result.outcome).toBe('refused');
       if (result.outcome === 'refused') {
         expect(['hostile-input', 'invalid-records']).toContain(result.reasonCode);
@@ -275,11 +275,76 @@ describe('AdvisoryStoreAdapter', () => {
     // The snapshot runs before the length is read, so a throwing length trap and a revoked
     // Proxy are typed refusals instead of an escaped throw.
     for (const hostile of [throwingLength, revoked.proxy]) {
-      expect(await adapter.save(hostile as readonly AdvisoryCondition[])).toEqual({
+      expect(await adapter.save(hostile as readonly AdvisoryCondition[], 'absent')).toEqual({
         outcome: 'refused',
         reasonCode: 'hostile-input',
       });
     }
     expect(await adapter.load()).toEqual({ outcome: 'loaded', records: [], revision: 0 });
+  });
+
+  it('refuses a write without a stated revision and lets only one of two writers holding the same revision win', async () => {
+    for (const stateDir of [undefined, dir()]) {
+      const adapter = new AdvisoryStoreAdapter(stateDir === undefined ? {} : { stateDir });
+      expect(await adapter.save([condition()], 'absent')).toEqual({ outcome: 'saved', revision: 1 });
+      // Two writers both loaded revision 1.
+      const writerA = [condition({ consecutiveFails: 4 })];
+      const writerB = [condition({ consecutiveFails: 9 })];
+      expect(await adapter.save(writerA, 1)).toEqual({ outcome: 'saved', revision: 2 });
+      expect(await adapter.save(writerB, 1)).toEqual({ outcome: 'conflict' });
+      // A caller that leaves the guard out (an untyped caller) never overwrites revision 2.
+      for (const missing of [undefined, null, -1, 1.5, '1', NaN]) {
+        expect(await adapter.save(writerB, missing as unknown as number)).toEqual({
+          outcome: 'refused',
+          reasonCode: 'invalid-expected-revision',
+        });
+      }
+      // 'absent' is a claim that nothing is stored: it conflicts once a revision exists.
+      expect(await adapter.save(writerB, 'absent')).toEqual({ outcome: 'conflict' });
+      expect(await adapter.load()).toEqual({ outcome: 'loaded', records: writerA, revision: 2 });
+    }
+  });
+
+  it('follows no link below the state directory: a linked sentinel directory, lock file or store file is refused', async () => {
+    // A linked sentinel directory: read, write and lock all refuse; the link target stays untouched.
+    const linkedDir = dir();
+    const outside = dir();
+    symlinkSync(outside, join(linkedDir, 'sentinel'));
+    writeFileSync(
+      join(outside, 'advisories.json'),
+      JSON.stringify({ schemaVersion: 1, revision: 0, records: [] }),
+    );
+    const before = readFileSync(join(outside, 'advisories.json'), 'utf8');
+    for (const lockHeld of [false, true]) {
+      const adapter = new AdvisoryStoreAdapter({ stateDir: linkedDir, lockHeld });
+      expect(await adapter.load()).toEqual({ outcome: 'unreadable', reasonCode: 'unsafe-directory' });
+      expect(await adapter.save([condition()], 'absent')).toEqual({ outcome: 'refused', reasonCode: 'unsafe-target' });
+    }
+    expect(readFileSync(join(outside, 'advisories.json'), 'utf8')).toBe(before);
+    expect(existsSync(join(outside, 'doctor.lock'))).toBe(false);
+    expect(readdirSync(outside)).toEqual(['advisories.json']);
+
+    // A linked lock file.
+    const lockLinked = dir();
+    mkdirSync(join(lockLinked, 'sentinel'), { recursive: true });
+    const lockTarget = join(lockLinked, 'lock-target');
+    writeFileSync(lockTarget, 'kept');
+    symlinkSync(lockTarget, join(lockLinked, 'sentinel', 'doctor.lock'));
+    expect(await new AdvisoryStoreAdapter({ stateDir: lockLinked }).save([condition()], 'absent')).toEqual({
+      outcome: 'refused',
+      reasonCode: 'unsafe-target',
+    });
+    expect(readFileSync(lockTarget, 'utf8')).toBe('kept');
+
+    // A linked store file: a write refuses and the target stays as it was.
+    const fileLinked = dir();
+    mkdirSync(join(fileLinked, 'sentinel'), { recursive: true });
+    const fileTarget = join(fileLinked, 'file-target');
+    writeFileSync(fileTarget, 'kept');
+    symlinkSync(fileTarget, join(fileLinked, 'sentinel', 'advisories.json'));
+    expect(await new AdvisoryStoreAdapter({ stateDir: fileLinked }).save([condition()], 'absent')).toMatchObject({
+      outcome: 'refused',
+    });
+    expect(readFileSync(fileTarget, 'utf8')).toBe('kept');
   });
 });

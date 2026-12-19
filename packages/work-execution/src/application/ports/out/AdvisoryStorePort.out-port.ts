@@ -18,10 +18,16 @@ export type AdvisoryStoreSaveResult =
   | { readonly outcome: 'conflict' }
   | { readonly outcome: 'refused'; readonly reasonCode: string };
 
+/**
+ * The revision a writer last loaded. `'absent'` states that the writer saw no store yet (revision
+ * 0); a number is the revision it loaded. A write never goes through without one of the two.
+ */
+export type AdvisoryExpectedRevision = number | 'absent';
+
 export interface AdvisoryStorePort {
   load(): Promise<AdvisoryStoreLoadResult>;
   save(
     records: readonly AdvisoryConditionRecord[],
-    expectedRevision?: number,
+    expectedRevision: AdvisoryExpectedRevision,
   ): Promise<AdvisoryStoreSaveResult>;
 }

@@ -22,6 +22,7 @@ import {
 } from '../../domain/advisory-condition.js';
 import type {
   AdvisoryConditionRecord,
+  AdvisoryExpectedRevision,
   AdvisoryStoreLoadResult,
   AdvisoryStorePort,
   AdvisoryStoreSaveResult,
@@ -145,10 +146,16 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
 
   async save(
     records: readonly AdvisoryConditionRecord[],
-    expectedRevision?: number,
+    expectedRevision: AdvisoryExpectedRevision,
   ): Promise<AdvisoryStoreSaveResult> {
     if (this.readOnly) {
       return { outcome: 'refused', reasonCode: 'read-only' };
+    }
+    // The guard is mandatory: a missing or malformed one (an untyped caller) is refused, never
+    // treated as "write whatever is there".
+    const expected = expectedRevision === 'absent' ? 0 : expectedRevision;
+    if (typeof expected !== 'number' || !Number.isSafeInteger(expected) || expected < 0) {
+      return { outcome: 'refused', reasonCode: 'invalid-expected-revision' };
     }
     // The records are snapshotted and validated before any lock is taken and before any byte
     // is written: a hostile or malformed batch never reaches the disk.
@@ -157,7 +164,7 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
       return snapshot;
     }
     if (this.stateDir === undefined) {
-      if (expectedRevision !== undefined && expectedRevision !== this.memoryRevision) {
+      if (expected !== this.memoryRevision) {
         return { outcome: 'conflict' };
       }
       if (this.memoryRevision >= Number.MAX_SAFE_INTEGER) {
@@ -169,6 +176,9 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
     }
 
     const write = async (): Promise<AdvisoryStoreSaveResult> => {
+      if ((await this.directoryState()) === 'unsafe' || !(await this.safeTarget(this.lockPath()))) {
+        return { outcome: 'refused', reasonCode: 'unsafe-target' };
+      }
       const current = await this.loadFromDisk();
       if (current.outcome === 'unreadable') {
         return { outcome: 'refused', reasonCode: current.reasonCode };
@@ -176,7 +186,7 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
       if (current.outcome === 'unknown-version') {
         return { outcome: 'refused', reasonCode: current.reasonCode };
       }
-      if (expectedRevision !== undefined && expectedRevision !== current.revision) {
+      if (expected !== current.revision) {
         return { outcome: 'conflict' };
       }
       if (current.revision >= Number.MAX_SAFE_INTEGER) {
@@ -186,6 +196,9 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
         await this.ensureDirectory();
       } catch {
         return { outcome: 'refused', reasonCode: 'write-failed' };
+      }
+      if ((await this.directoryState()) !== 'ok') {
+        return { outcome: 'refused', reasonCode: 'unsafe-target' };
       }
       const target = this.targetPath();
       if (!(await this.safeTarget(target))) {
@@ -203,6 +216,11 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
       return { outcome: 'saved', revision: current.revision + 1 };
     };
 
+    // Nothing below `stateDir` may be a link, for the lock either: check before the lock is
+    // created or opened (the lock helper would otherwise follow a linked directory).
+    if ((await this.directoryState()) === 'unsafe' || !(await this.safeTarget(this.lockPath()))) {
+      return { outcome: 'refused', reasonCode: 'unsafe-target' };
+    }
     try {
       if (this.lockHeld) {
         return await write();
@@ -218,6 +236,9 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
 
   private async loadFromDisk(): Promise<AdvisoryStoreLoadResult> {
     let bytes: Buffer;
+    if ((await this.directoryState()) === 'unsafe') {
+      return { outcome: 'unreadable', reasonCode: 'unsafe-directory' };
+    }
     try {
       const read = await readBoundedStoreBytes(this.targetPath(), this.maxBytes);
       if (read.status === 'missing') {
@@ -338,6 +359,17 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
     const directory = join(this.stateDir as string, 'sentinel');
     await mkdir(directory, { recursive: true, mode: 0o700 });
     await chmod(directory, 0o700);
+  }
+
+  /** The `sentinel` directory below the state directory: absent, a real directory, or unsafe (a link or not a directory). */
+  private async directoryState(): Promise<'absent' | 'ok' | 'unsafe'> {
+    try {
+      const stat = await lstat(join(this.stateDir as string, 'sentinel'));
+      return stat.isDirectory() && !stat.isSymbolicLink() ? 'ok' : 'unsafe';
+    } catch (error: unknown) {
+      const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
+      return code === 'ENOENT' ? 'absent' : 'unsafe';
+    }
   }
 
   /** False when the target exists as a symlink or any other non-regular file. */
