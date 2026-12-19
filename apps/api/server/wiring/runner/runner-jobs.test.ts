@@ -371,11 +371,11 @@ describe("runner jobs: cancel", () => {
     expectRefusal(handleCancelRunnerJob("job-1", deps()), 404);
   });
 
-  it("cancel for a submitted job that is not yet leased is 404", () => {
+  it("cancel for a submitted job that is not yet leased drops it and it is never granted", () => {
     expect(handleSubmitRunnerJob(body(), deps()).status).toBe(202);
-    expectRefusal(handleCancelRunnerJob("job-1", deps()), 404);
-    expect(store.take(TARGET)).not.toBeNull();
     expect(handleCancelRunnerJob("job-1", deps()).status).toBe(200);
+    expect(store.take(TARGET)).toBeNull();
+    expectRefusal(handleCancelRunnerJob("job-1", deps()), 404);
   });
 
   it("cancel when frame buffer is full returns 409", () => {

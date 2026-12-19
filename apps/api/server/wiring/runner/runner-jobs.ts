@@ -331,9 +331,9 @@ export function handleCancelRunnerJob(jobId: string, deps: RunnerJobDeps = {}): 
     if (store.cancel(jobId, "operator")) {
       return answer(200, { jobId, status: "cancel-queued" });
     }
-    // Only a leased job whose pending frames are full is a cancel conflict; a job still
-    // waiting for its lease is not live, so it is 404 like an unknown one. An empty script
-    // succeeds exactly for a live lease (full or not) and changes nothing.
+    // A cancel of a queued job succeeds above (the store drops it and remembers it). What is left
+    // is a leased job whose pending frames are full (conflict) or a job that is not live: 404 like
+    // an unknown one. An empty script succeeds exactly for a live lease (full or not) and changes nothing.
     return store.outcomeOf(jobId).state === "pending" && store.script(jobId, []) ? refuse(409) : refuse(404);
   } catch {
     return refuse(503);
