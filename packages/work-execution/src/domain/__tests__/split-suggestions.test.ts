@@ -445,6 +445,27 @@ describe('suggestSplits', () => {
     expect(mixed).toEqual(straight);
   });
 
+  it('gives a valid split of sizes 4 and 3 for stem groups of 3, 2, 1, 1 with a limit of 4, the same for every order of the input', () => {
+    // Among splits with the same sorted part sizes the first one found in the fixed search order wins; the search
+    // does not claim to reach every split of those sizes, but it never depends on the order the paths came in.
+    const paths = groupsOf([3, 2, 1, 1]);
+    const straight = suggestSplits(input([unit('unit1', paths)], [], 4), types.isProxy);
+    expect(straight.ok).toBe(true);
+    if (!straight.ok) return;
+    const [suggestion] = straight.suggestions;
+    expect(suggestion?.parts.map((part) => part.ownedPaths.length).sort((left, right) => right - left)).toEqual([4, 3]);
+    expect([...(suggestion?.parts.flatMap((part) => part.ownedPaths) ?? [])].sort()).toEqual([...paths].sort());
+    const orders = [
+      [...paths].reverse(),
+      [...paths].sort((left, right) => left.charCodeAt(5) - right.charCodeAt(5) || right.length - left.length),
+      [...paths.slice(4), ...paths.slice(0, 4)],
+      [...paths].sort((left, right) => (left.length * 31 + left.charCodeAt(6)) - (right.length * 31 + right.charCodeAt(6))),
+    ];
+    for (const order of orders) {
+      expect(suggestSplits(input([unit('unit1', order)], [], 4), types.isProxy)).toEqual(straight);
+    }
+  });
+
   it('refuses a Proxy nested inside a unit without running its traps', () => {
     let trapCalls = 0;
     const nestedPaths = new Proxy(['src/a.ts', 'src/b.ts'], {

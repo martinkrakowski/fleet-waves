@@ -197,42 +197,23 @@ function groupOwnedPaths(paths: readonly string[]): readonly PathGroup[] {
     .sort((left, right) => compareUnitBytewise(left.firstPath, right.firstPath));
 }
 
-/** The label vector of an assignment: parts numbered by first appearance over the groups in `pathOrder`. */
-function labelsOf(assignment: readonly number[], pathOrder: readonly number[]): readonly number[] {
-  const numbers = new Map<number, number>();
-  return pathOrder.map((itemIndex) => {
-    const bin = assignment[itemIndex] as number;
-    if (!numbers.has(bin)) {
-      numbers.set(bin, numbers.size);
-    }
-    return numbers.get(bin) as number;
-  });
-}
-
 interface PackCandidate {
   readonly assignment: readonly number[];
   /** The part sizes, largest first. */
   readonly sizes: readonly number[];
-  /**
-   * For each stem group in bytewise order of its first path, the number of its part, parts numbered in the order
-   * they first appear: the smaller vector keeps the earliest paths together.
-   */
-  readonly labels: readonly number[];
 }
 
-/** Whether `left` is the better split: the smaller sorted size vector (largest, then second, then third), then the smaller label vector. */
+/**
+ * Whether `left` is the better split: the smaller sorted size vector (largest, then second, then third). Equal
+ * vectors are not better: among splits with the same sorted part sizes the first one found in the fixed search
+ * order wins.
+ */
 function isBetterSplit(left: PackCandidate, right: PackCandidate | null): boolean {
   if (right === null) {
     return true;
   }
   for (let index = 0; index < left.sizes.length; index += 1) {
     const difference = (left.sizes[index] as number) - (right.sizes[index] as number);
-    if (difference !== 0) {
-      return difference < 0;
-    }
-  }
-  for (let index = 0; index < left.labels.length; index += 1) {
-    const difference = (left.labels[index] as number) - (right.labels[index] as number);
     if (difference !== 0) {
       return difference < 0;
     }
@@ -251,9 +232,6 @@ function searchBins(
   budget: { remaining: number },
 ): { readonly best: PackCandidate | null; readonly budgetHit: boolean } {
   const loads = new Array<number>(bins).fill(0);
-  const pathOrder = items.map((_, index) => index).sort((left, right) =>
-    compareUnitBytewise((items[left] as PathGroup).firstPath, (items[right] as PathGroup).firstPath),
-  );
   const assignment = new Array<number>(items.length).fill(-1);
   let best: PackCandidate | null = null;
   let budgetHit = false;
@@ -264,7 +242,6 @@ function searchBins(
     const candidate: PackCandidate = {
       assignment: [...assignment],
       sizes: [...loads].sort((left, right) => right - left),
-      labels: labelsOf(assignment, pathOrder),
     };
     if (isBetterSplit(candidate, best)) {
       best = candidate;
@@ -278,7 +255,8 @@ function searchBins(
     const size = (items[index] as PathGroup).paths.length;
     const tried = new Set<number>();
     for (let bin = 0; bin < bins && !budgetHit; bin += 1) {
-      // Bins with the same load are interchangeable for everything placed later (the label vector decides ties).
+      // Bins with the same load are interchangeable for everything placed later, so only the first is tried: the
+      // search never reaches every split of the same sizes, which the tie rule above allows.
       if ((loads[bin] as number) + size > cap || tried.has(loads[bin] as number)) {
         continue;
       }
@@ -303,9 +281,8 @@ function searchBins(
  * Packs whole stem groups into at most three parts of at most `maxOwnedFiles` paths each. The groups are taken
  * largest first (ties by their first path, so the result never depends on input order). The fewest parts win.
  * For that number of parts the split is the most even one, defined as the smallest sorted part-size vector
- * compared as a whole (the largest part first, then the second, then the third); equal vectors are decided by
- * the label vector: the groups in bytewise order of their first path, each numbered by its part (parts numbered
- * by first appearance), the smaller vector winning, so the earliest paths stay together. The search spends at most `stepLimit` steps in all. When the limit is
+ * compared as a whole (the largest part first, then the second, then the third); among splits with the same sorted part sizes the first one found in the
+ * fixed search order wins, and the result is the same for every order of the input. The search spends at most `stepLimit` steps in all. When the limit is
  * reached before any split was found the result is `undecided`, never `impossible`; when it is reached after a
  * valid split was found, that best split so far is returned with `searchLimitReached: true` (it is valid, but
  * not proved the most even). Pure and deterministic.
