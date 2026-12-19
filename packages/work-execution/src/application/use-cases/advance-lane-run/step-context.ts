@@ -14,6 +14,8 @@ import type { LaneRunParkRequest } from '../../ports/out/LaneRunParkNoticePort.o
 import type { FindLatestReceiptOfKindResult } from '../../ports/out/ReviewRequestPort.out-port.js';
 import type { LaneRunParkFindingView } from '../../../domain/park-findings-view.js';
 import { causingParkFindingsView } from '../../../domain/park-findings-view.js';
+import type { ParkCause } from '../../../domain/park-causes.js';
+import { PARK_CAUSE_PROVIDER_CODES, parkReasonHasCauses } from '../../../domain/park-causes.js';
 import { preserveParkedWorktree } from './park-preserve.js';
 import { classifyPark } from '../../../domain/park-class.js';
 import { decideConductorReviewOutcome, } from '../../../domain/lane-run-decider.js';
@@ -148,6 +150,27 @@ export function parkNoticeKey(runId: string, parkOrdinal: number): string {
 }
 
 /**
+ * The causes a park notice names, derived from the run's journal (never stored): closed codes only. A reason
+ * that carries none, an unwired reader, or a journal that cannot be read gives an empty list; the notice then reads as before.
+ */
+async function parkCausesFor(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  reason: LaneRunParkReason,
+): Promise<readonly ParkCause[]> {
+  const reader = ctx.deps.parkCauses;
+  if (reader === undefined || !parkReasonHasCauses(reason)) {
+    return [];
+  }
+  try {
+    const entries = await ctx.deps.runJournal.listForRun(record.runId);
+    return reader(entries, record.runId, record.round).causes;
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Re-raise (or raise) the notice of an ALREADY parked record under its saved
  * park ordinal. Failure-tolerant and idempotent like the save path: the ports
  * dedupe by key, so a repeat answers `exists` and costs one call per advance.
@@ -171,6 +194,7 @@ export async function raiseParkNotice(
       return;
     }
     const parkedFindings = record.parked?.findings;
+    const causes = await parkCausesFor(ctx, record, reason);
     const parkRequest: LaneRunParkRequest = {
       key,
       projectId: workOrder.projectId,
@@ -182,6 +206,7 @@ export async function raiseParkNotice(
       ...(reason === 'blocker-after-round-2' && parkedFindings !== undefined && parkedFindings !== null && parkedFindings.length > 0
         ? { findings: parkedFindings }
         : {}),
+      ...(causes.length > 0 ? { causes } : {}),
     };
     await parkNotice.recordParkAttention(parkRequest);
     if (parkNeedsOwnerQuestion(reason, qualifier)) {
@@ -495,6 +520,32 @@ export async function recordEscalationRefusal(
     }
     if ((await appendRunIntent(ctx, request, built.key, null)) === null) {
       await appendRunResult(ctx, request, built.key, 'completed', 'escalation-refused', reason);
+    }
+  } catch {
+    // The record is advisory: the park stands without it.
+  }
+}
+
+/**
+ * Journal the closed provider code (billing, auth, rate limit) of a refused runner start on its own park-label
+ * key, so a later park names it. Only a member of the closed list is written, never the refusal text. Best
+ * effort: a refused or throwing write never fails the pass.
+ */
+export async function recordProviderRefusal(
+  ctx: AdvanceStepContext,
+  request: AdvanceLaneRunRequest,
+  reason: string,
+): Promise<void> {
+  if (!PARK_CAUSE_PROVIDER_CODES.includes(reason)) {
+    return;
+  }
+  try {
+    const built = laneRunParkLabelKey(request.runId, ctx.deps.newUlid());
+    if (!built.ok) {
+      return;
+    }
+    if ((await appendRunIntent(ctx, request, built.key, null)) === null) {
+      await appendRunResult(ctx, request, built.key, 'completed', 'provider-refused', reason);
     }
   } catch {
     // The record is advisory: the park stands without it.

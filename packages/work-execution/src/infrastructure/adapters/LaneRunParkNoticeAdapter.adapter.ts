@@ -18,7 +18,10 @@ import type {
   OwnerQuestionRecommendationRecord,
 } from '@fleet/operator-coordination';
 
+import { types } from 'node:util';
+
 import { LANE_RUN_PARK_REASONS } from '../../domain/lane-run-records.js';
+import { boundedParkCauses, parkCauseLine, parkCauseText, parkReasonHasCauses } from '../../domain/park-causes.js';
 import { boundedFindingsView, PARK_FINDINGS_MAX_COUNT } from '../../domain/park-findings-view.js';
 import type { LaneRunParkFindingView } from '../../domain/park-findings-view.js';
 
@@ -304,6 +307,35 @@ function findingsBodyBlock(findings: readonly LaneRunParkFindingView[] | undefin
   return '\n' + lines.join('\n');
 }
 
+/**
+ * The causes block appended to a park's owner question body: one fixed line per re-bounded cause
+ * (`- cause: <step>/<reasonCode>[ (<detail>)]; ...`). A blocker park with no findings says so first.
+ * Empty when the reason carries no causes or none survive the re-check.
+ */
+function causesBodyBlock(request: LaneRunParkRequest, hasFindings: boolean): string {
+  if (!parkReasonHasCauses(request.reason)) {
+    return '';
+  }
+  const causes = boundedParkCauses(request.causes, types.isProxy);
+  if (causes.length === 0) {
+    return '';
+  }
+  const lead = request.reason === 'blocker-after-round-2' && !hasFindings ? 'no review findings; last refusals:' : 'last refusals:';
+  return `\n${lead}\n` + causes.map(parkCauseLine).join('\n');
+}
+
+/** The attention summary's causes part, `; causes: <step>/<code>...`, placed before the occurrence suffix. */
+function causesSummaryPart(request: LaneRunParkRequest): string {
+  if (!parkReasonHasCauses(request.reason)) {
+    return '';
+  }
+  const causes = boundedParkCauses(request.causes, types.isProxy);
+  if (causes.length === 0) {
+    return '';
+  }
+  return '; causes: ' + causes.map(parkCauseText).join('; ');
+}
+
 /** The wait ordinals this instance assigned to one run, per full head sha in first-seen order. */
 interface RunWaitOrdinals {
   highest: number;
@@ -482,7 +514,7 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
       kind: PARK_ATTENTION_KIND,
       subject: { kind: 'run', ref: request.runId },
       workOrderId: request.workOrderId,
-      summary: `The conductor parked ${request.runId} with reason ${request.reason}${qualifier}${occurrence}.`,
+      summary: `The conductor parked ${request.runId} with reason ${request.reason}${qualifier}${causesSummaryPart(request)}${occurrence}.`,
     };
     try {
       const answer = await recordAttentionItem(body, PARK_ACTOR);
@@ -510,6 +542,7 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
       return { outcome: 'refused', reason: 'unknown-reason' };
     }
     const findingsBlock = request.reason === 'blocker-after-round-2' ? findingsBodyBlock(request.findings) : '';
+    const causesBlock = causesBodyBlock(request, findingsBlock !== '');
     const blocks: readonly OwnerQuestionBlockRecord[] = [
       { kind: 'lane', ref: request.runId },
     ];
@@ -517,7 +550,7 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
       questionId: `park-question:${request.key}`,
       askedBy: PARK_ACTOR,
       title: texts.title,
-      body: texts.body + findingsBlock,
+      body: texts.body + findingsBlock + causesBlock,
       options: request.reason === 'fix-no-progress' || request.reason === 'fix-seats-exhausted' ? STOP_ONLY_OPTIONS : PARK_OPTIONS,
       recommendation: request.reason === 'fix-no-progress' || request.reason === 'fix-seats-exhausted' ? STOP_RECOMMENDATION : PARK_RECOMMENDATION,
       doorKind: doorKindFor(request.reason),
