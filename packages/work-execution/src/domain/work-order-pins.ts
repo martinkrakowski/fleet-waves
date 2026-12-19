@@ -12,6 +12,14 @@
  * it, so it takes effect as soon as the constraint clears. Pins always win
  * over the score among the units no hard constraint holds.
  *
+ * A pin status carries signs: the closed list `WORK_ORDER_PIN_SIGNS` names
+ * what an operator reads next to the status. A pin that names a unit the
+ * candidate order does not contain carries `target-not-candidate`, a
+ * `pin-first` that an active relative pin pushes behind another unit carries
+ * `weakened-by-relative-pin` and a hold that waits for a hard block to clear
+ * carries `hold-waits-for-block`. A sign adds information only: the ready
+ * order and the held list are the same with and without the signs.
+ *
  * Pure: no model calls, no clock, no I/O, never throws. Every failure path
  * returns a typed refusal, and no offending value is ever echoed into a
  * refusal — a refusal names the field only. Untrusted input is read exactly
@@ -31,7 +39,10 @@
  * order is a topological sort over at most `U` units and `E` pin edges (`E`
  * bounded by `P * MAX_LOCK_ORDER_UNITS`) driven by a binary heap, so it costs
  * `O((U + E) log U)`. The cycle read is an explicit-stack depth-first walk
- * over the same edge map, so it costs `O(U + E)` and never recurses.
+ * over the same edge map, so it costs `O(U + E)` and never recurses. The
+ * signs cost one pass over the candidate units (`O(U)`), one over the pins
+ * (`O(P)`) and one over the same edges (`O(E)`), so they stay inside the
+ * same bound and never add a nested scan.
  */
 
 import { snapshotPlainData, type IsProxy, type PlainDataLimits, type PlainDataRefusalReason } from '@fleet/shared';
@@ -74,6 +85,19 @@ export const WORK_ORDER_PIN_CONSTRAINTS = ['H1', 'H2', 'H3', 'cap'] as const;
 
 /** One hard constraint: the dependency rule, the overlap rule, the shared-file rule or the capacity cap. */
 export type WorkOrderPinBlockingConstraint = (typeof WORK_ORDER_PIN_CONSTRAINTS)[number];
+
+/**
+ * The signs one pin status may carry. A sign says what the pin does in this
+ * order; it never changes the order the evaluation produces.
+ */
+export const WORK_ORDER_PIN_SIGNS = [
+  'target-not-candidate',
+  'weakened-by-relative-pin',
+  'hold-waits-for-block',
+] as const;
+
+/** One sign on a pin status. */
+export type WorkOrderPinSign = (typeof WORK_ORDER_PIN_SIGNS)[number];
 
 /**
  * The snapshot bounds every untrusted pin read passes through. The widest
@@ -147,6 +171,12 @@ export interface WorkOrderPinStatus {
   readonly status: WorkOrderPinStatusKind;
   /** Set only for a `pin-blocked` pin: the constraint that blocks it. */
   readonly blockingConstraint?: WorkOrderPinBlockingConstraint;
+  /**
+   * The signs this status carries, frozen. Empty means the pin says nothing
+   * beyond its status; a sign never changes the order the evaluation
+   * produces.
+   */
+  readonly signs?: readonly WorkOrderPinSign[];
 }
 
 // --- Refusals -------------------------------------------------------------
@@ -652,6 +682,11 @@ export function parsePinWorkOrderInput(
  * Whether the pin has expired at `nowIso`. A pin without an expiry never
  * expires. An unreadable clock is `unknown-clock` and an unreadable expiry
  * is `invalid-expiry`; neither is read as "not expired".
+ *
+ * The check takes no detector because it is called on parsed or
+ * evaluator-snapshotted records only: a stored record read through
+ * `parseWorkOrderPinRecord` or a pin of an evaluation snapshot. It is never
+ * called on a caller object, whose own accessors would run here.
  */
 export function isWorkOrderPinExpired(
   pin: WorkOrderPinRecord,
@@ -853,6 +888,30 @@ function blockingConstraintOf(
 }
 
 /**
+ * Whether the pin names a unit the candidate order does not contain. The
+ * pinned work order, the target of a relative pin and every locked work order
+ * count: a pin that names a unit outside the order moves nothing in it, so it
+ * stays active and carries the `target-not-candidate` sign.
+ */
+function namesUnitOutsideTheCandidates(
+  pin: WorkOrderPinRecord,
+  candidateUnitIds: ReadonlySet<string>,
+): boolean {
+  if (!candidateUnitIds.has(pin.workOrderId)) {
+    return true;
+  }
+  if (pin.targetWorkOrderId !== null && !candidateUnitIds.has(pin.targetWorkOrderId)) {
+    return true;
+  }
+  for (const lockedId of pin.lockedWorkOrderIds) {
+    if (!candidateUnitIds.has(lockedId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Evaluate the pins against the candidate order and the hard constraints.
  *
  * The envelope is untrusted: it is read exactly once through
@@ -867,6 +926,10 @@ function blockingConstraintOf(
  * with that constraint and stays stored for when the constraint clears, and a
  * `hold` pin keeps its unit out of the ready order. Among the units no hard
  * constraint holds, the pins win over the score.
+ *
+ * Every status carries its signs: the closed list `WORK_ORDER_PIN_SIGNS`
+ * names what the pin does in this order. A sign adds information only — the
+ * ready order and the held list are the same as the unsigned evaluation.
  */
 export function evaluateWorkOrderPins(
   input: WorkOrderPinEvaluationInput,
@@ -954,50 +1017,82 @@ export function evaluateWorkOrderPins(
     }
   }
 
-  const statuses: WorkOrderPinStatus[] = [];
+  const statusDrafts: { readonly status: WorkOrderPinStatus; readonly signs: WorkOrderPinSign[] }[] = [];
   const heldUnitIds = new Set<string>();
   const pinnedFirstUnitIds = new Set<string>();
   const edges = new Map<string, string[]>();
+  // The candidate units of this order, as a set. It is built from the
+  // snapshotted candidate order, never from the caller's object.
+  const candidateUnitIds = new Set<string>();
+  for (const unitId of baseUnitIdsValue) {
+    if (typeof unitId === 'string') {
+      candidateUnitIds.add(unitId);
+    }
+  }
   for (const pin of pins) {
     const expiry = isWorkOrderPinExpired(pin, nowIso);
     if (!expiry.ok) {
       return refused(expiry.code, expiry.reason);
     }
     if (expiry.expired) {
-      statuses.push({
-        pinId: pin.pinId,
-        pinKind: pin.pinKind,
-        workOrderId: pin.workOrderId,
-        status: 'expired',
+      statusDrafts.push({
+        status: {
+          pinId: pin.pinId,
+          pinKind: pin.pinKind,
+          workOrderId: pin.workOrderId,
+          status: 'expired',
+        },
+        signs: [],
       });
       continue;
     }
     const blocking = blockingConstraintOf(pin, hardBlocks);
     if (blocking !== null) {
-      statuses.push({
-        pinId: pin.pinId,
-        pinKind: pin.pinKind,
-        workOrderId: pin.workOrderId,
-        status: 'pin-blocked',
-        blockingConstraint: blocking,
+      const signs: WorkOrderPinSign[] = [];
+      if (pin.pinKind === 'hold') {
+        // The hold waits for the block: it is not in the held list now and it
+        // holds as soon as the block is gone.
+        signs.push('hold-waits-for-block');
+      }
+      statusDrafts.push({
+        status: {
+          pinId: pin.pinId,
+          pinKind: pin.pinKind,
+          workOrderId: pin.workOrderId,
+          status: 'pin-blocked',
+          blockingConstraint: blocking,
+        },
+        signs,
       });
       continue;
     }
     if (pin.pinKind === 'hold') {
-      statuses.push({
-        pinId: pin.pinId,
-        pinKind: pin.pinKind,
-        workOrderId: pin.workOrderId,
-        status: 'held',
+      statusDrafts.push({
+        status: {
+          pinId: pin.pinId,
+          pinKind: pin.pinKind,
+          workOrderId: pin.workOrderId,
+          status: 'held',
+        },
+        signs: [],
       });
       heldUnitIds.add(pin.workOrderId);
       continue;
     }
-    statuses.push({
-      pinId: pin.pinId,
-      pinKind: pin.pinKind,
-      workOrderId: pin.workOrderId,
-      status: 'active',
+    const signs: WorkOrderPinSign[] = [];
+    if (namesUnitOutsideTheCandidates(pin, candidateUnitIds)) {
+      // The pin names a unit this order does not contain: it stays active and
+      // moves nothing here.
+      signs.push('target-not-candidate');
+    }
+    statusDrafts.push({
+      status: {
+        pinId: pin.pinId,
+        pinKind: pin.pinKind,
+        workOrderId: pin.workOrderId,
+        status: 'active',
+      },
+      signs,
     });
     if (pin.pinKind === 'pin-first') {
       pinnedFirstUnitIds.add(pin.workOrderId);
@@ -1031,6 +1126,29 @@ export function evaluateWorkOrderPins(
     }
     eligibleIndex.set(unitId, eligible.length);
     eligible.push(unitId);
+  }
+
+  // The units an active relative pin pushes behind another unit. An active
+  // `pin-first` on such a unit is weakened: the relative pin wins over the
+  // front the pin asked for. Only the units of the ready order count, so a
+  // relative pin that names a unit outside it weakens nothing.
+  const weakenedUnitIds = new Set<string>();
+  for (const [from, targets] of edges) {
+    if (!eligibleIndex.has(from)) {
+      continue;
+    }
+    for (const to of targets) {
+      if (eligibleIndex.has(to)) {
+        weakenedUnitIds.add(to);
+      }
+    }
+  }
+  for (const draft of statusDrafts) {
+    if (draft.status.status === 'active'
+      && draft.status.pinKind === 'pin-first'
+      && weakenedUnitIds.has(draft.status.workOrderId)) {
+      draft.signs.push('weakened-by-relative-pin');
+    }
   }
 
   const indegree = new Map<string, number>();
@@ -1109,7 +1227,10 @@ export function evaluateWorkOrderPins(
     outcome: 'ordered',
     readyUnitIds,
     heldUnitIds: heldList,
-    pinStatuses: statuses,
+    pinStatuses: statusDrafts.map((draft) => ({
+      ...draft.status,
+      signs: Object.freeze(draft.signs.slice()),
+    })),
   };
 }
 
