@@ -27,6 +27,7 @@ import {
 import type { LaneRunJournalEntryRecord } from "@fleet/work-execution";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { types } from "node:util";
 import { newUlid } from "../work/ulid.js";
 
 /** The SHA-256 hex digest a shadow import grant's request id is bound by. */
@@ -379,6 +380,7 @@ export function createConfiguredOperatorComposition(
     registerOrchestratorSession: new RegisterOrchestratorSessionUseCase({
       sessionRepo: orchestratorSessionRepo,
       clock: systemClock,
+      isProxy: types.isProxy,
     }),
     heartbeatOrchestratorSession: new HeartbeatOrchestratorSessionUseCase({
       sessionRepo: orchestratorSessionRepo,

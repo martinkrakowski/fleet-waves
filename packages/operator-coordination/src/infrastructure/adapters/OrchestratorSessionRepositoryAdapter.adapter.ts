@@ -24,18 +24,22 @@
 
 import { promises as fs } from "node:fs";
 import { join, resolve } from "node:path";
+import { types } from "node:util";
 
 import type { OrchestratorSessionRecord } from "../../domain/orchestrator-session-records.js";
 import {
   OrchestratorSession,
+  assessPeerRoleAdmission,
   isOrchestratorAttached,
   isOrchestratorTokenId,
   ORCHESTRATOR_SESSION_LEASE_SECONDS,
 } from "../../domain/entities/OrchestratorSession.js";
-import { containsSecretShape } from "@fleet/shared";
+import { containsSecretShape, type IsProxy } from "@fleet/shared";
 import {
   OrchestratorSessionIdentityAlreadyActiveError,
   OrchestratorSessionRevisionConflictError,
+  OrchestratorSessionRoleTakenError,
+  OrchestratorSessionShadowCapError,
 } from "../../application/ports/out/OrchestratorSessionRepositoryPort.out-port.js";
 import type {
   OrchestratorSessionIdentity,
@@ -58,6 +62,10 @@ export interface OrchestratorSessionRepositoryAdapterOptions {
   readonly fileName?: string;
   /** Emitter for post-save change signals; defaults to a no-op adapter. */
   readonly changeSignal?: ChangeSignalPort;
+  /** The clock that judges which other sessions are live at a save; defaults to the system clock. */
+  readonly now?: () => string;
+  /** The runtime's Proxy detector for the admission read; defaults to Node's. */
+  readonly isProxy?: IsProxy;
 }
 
 const DEFAULT_FILE_NAME = "orchestrators.json";
@@ -79,6 +87,29 @@ function copy(stored: StoredOrchestratorSession): StoredOrchestratorSession {
       projects: stored.session.projects.slice(),
       claims: stored.session.claims.slice(),
       scopes: stored.session.scopes.slice(),
+      topics: (stored.session.topics ?? []).slice(),
+    },
+  };
+}
+
+/**
+ * The row written to `orchestrators.json`. A default role (`observer`) and an empty topic list are
+ * left out, so a row that sets neither stays readable by an older build; the reader stores
+ * `observer` and `[]` for an absent value. A live primary, shadow or non-empty topic list is
+ * written, and an older build refuses such a row as invalid store data; a retired row never has them.
+ */
+function toStoredRow(stored: StoredOrchestratorSession): StoredOrchestratorSession {
+  const { session, revision } = copy(stored);
+  const { role, topics, ...rest } = session;
+  // A retired row never carries the two keys: it no longer holds a role, and a store whose
+  // sessions are all retired is readable by an older build.
+  const live = session.status !== 'retired';
+  return {
+    revision,
+    session: {
+      ...rest,
+      ...(live && role !== undefined && role !== 'observer' ? { role } : {}),
+      ...(live && topics !== undefined && topics.length > 0 ? { topics } : {}),
     },
   };
 }
@@ -119,6 +150,16 @@ function signalKindFor(
     before.host !== after.host ||
     before.startedAtIso !== after.startedAtIso ||
     before.status !== after.status
+  ) {
+    return "orchestrator";
+  }
+  const beforeRole = before.role ?? 'observer';
+  const beforeTopics = before.topics ?? [];
+  const afterTopics = after.topics ?? [];
+  if (
+    beforeRole !== after.role ||
+    beforeTopics.length !== afterTopics.length ||
+    !elementWiseEqual(beforeTopics, afterTopics)
   ) {
     return "orchestrator";
   }
@@ -526,6 +567,10 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
     this.changeSignal = options.changeSignal ?? new NoopChangeSignalAdapter();
   }
 
+  private nowIso(): string {
+    return (this.options.now ?? (() => new Date().toISOString()))();
+  }
+
   get signalEmitFailures(): number {
     return this.signalEmitFailuresCount;
   }
@@ -570,6 +615,20 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
         );
       }
       assertNoActiveIdentityConflict(this.inMemorySessions, validated);
+      const admission = validated.status === 'retired' ? { ok: true as const } : assessPeerRoleAdmission(
+        validated,
+        [...this.inMemorySessions.values()].map((s) => s.session),
+        this.nowIso(),
+        this.options.isProxy ?? types.isProxy,
+      );
+      if (!admission.ok) {
+        if (admission.reason === 'role-taken') {
+          throw new OrchestratorSessionRoleTakenError();
+        }
+        if (admission.reason === 'shadow-cap') {
+          throw new OrchestratorSessionShadowCapError();
+        }
+      }
       const stored: StoredOrchestratorSession = {
         revision: expectedRevision + 1,
         session: validated,
@@ -607,6 +666,20 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
         );
       }
       assertNoActiveIdentityConflict(records, validated);
+      const admission = validated.status === 'retired' ? { ok: true as const } : assessPeerRoleAdmission(
+        validated,
+        [...records.values()].map((s) => s.session),
+        this.nowIso(),
+        this.options.isProxy ?? types.isProxy,
+      );
+      if (!admission.ok) {
+        if (admission.reason === 'role-taken') {
+          throw new OrchestratorSessionRoleTakenError();
+        }
+        if (admission.reason === 'shadow-cap') {
+          throw new OrchestratorSessionShadowCapError();
+        }
+      }
       existing = stored;
       const next: StoredOrchestratorSession = {
         revision: expectedRevision + 1,
@@ -619,7 +692,7 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
             right.session.orchestratorId,
           ),
         )
-        .map(copy);
+        .map(toStoredRow);
       await writeJsonAtomically(target, list);
       try {
         const stat = await fs.stat(target);
@@ -720,7 +793,7 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
           .sort((left, right) =>
             left.session.orchestratorId.localeCompare(right.session.orchestratorId),
           )
-          .map(copy);
+          .map(toStoredRow);
         await writeJsonAtomically(target, list);
         try {
           const stat = await fs.stat(target);
