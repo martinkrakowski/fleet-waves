@@ -13,7 +13,11 @@ import type {
 } from "../../application/ports/out/OrchestratorTickJournalPort.out-port.js";
 import { CRASHED_START_GRACE_MINUTES } from "../../application/ports/in/InspectLaneRunsPort.in-port.js";
 import type { AttemptRecord } from "../../domain/execution-records.js";
-import type { LaneRunJournalEntryRecord } from "../../domain/lane-run-journal.js";
+import {
+  laneRunJournalPendingIntent,
+  laneRunJournalStopFacts,
+  type LaneRunJournalEntryRecord,
+} from "../../domain/lane-run-journal.js";
 import {
   LANE_RUN_KEY_STEPS,
   LANE_RUN_PARK_REASONS,
@@ -28,11 +32,19 @@ import type {
 import type {
   OrchestratorSnapshotFinding,
   OrchestratorSnapshotInput,
+  OrchestratorSnapshotPendingIntent,
   OrchestratorSnapshotPr,
   OrchestratorSnapshotRun,
   OrchestratorSnapshotUnit,
   OrchestratorSource,
 } from "../../domain/orchestrator-snapshot.js";
+import {
+  aggregateStageTimings,
+  runStageTimings,
+  stageOfState,
+  TIMING_STAGES,
+  type TimingStage,
+} from "../../domain/stage-timings.js";
 
 /** The most runs handed on: the domain's plain-data bound. Live runs come first, so a cut only drops history. */
 const MAX_RUNS = 4096;
@@ -49,13 +61,21 @@ const MAX_TICK_RECORDS = 4096;
 const MAX_ACTIONS_PER_TICK = 1000;
 const MAX_RESERVATIONS = 5000;
 const MAX_ATTEMPTS = 50_000;
+/** The merged-run journal read stays small enough to prove every sample. */
+const MAX_MERGED_RUNS = 300;
+const MAX_MERGED_JOURNAL_ENTRIES = 2000;
+const MIN_STAGE_SAMPLES = 5;
+const MIN_STAGE_LIMIT_MINUTES = 30;
+const STAGE_WINDOW_HOURS = 24;
+const MINUTE_MS = 60_000;
+const RUN_ID_PATTERN = /^run-[0-9A-Z]{26}$/;
 const MAX_AFTER_REFS = 32;
 const DEFAULT_RETENTION_DAYS = 30;
 const MAX_RETENTION_DAYS = 3650;
 const TIER_LABEL_PATTERN = /^tier:\d+$/;
 const SAFE_TIER_LABEL_PATTERN = /^tier:[0-2]$/;
 
-/** The run readers form one source: an absent reader makes the runs source unavailable. */
+/** Required run readers form one source; the optional journal reader leaves its facts unknown. */
 export interface OrchestratorSnapshotSourceAdapterOptions {
   readonly runRepo?: Pick<LaneRunRepositoryPort, "list">;
   readonly runJournal?: Pick<LaneRunJournalPort, "listForRuns">;
@@ -78,6 +98,41 @@ interface RunSourceResult {
   readonly runs: readonly OrchestratorSnapshotRun[];
   readonly halt: "clear" | "halted";
   readonly crashedStarts: number;
+}
+
+type SnapshotPendingIntent = OrchestratorSnapshotPendingIntent | "none" | null;
+type SnapshotStopMode = "graceful" | "force" | "none" | null;
+
+interface RunJournalFacts {
+  readonly state: string;
+  readonly minutesInState: number | null;
+  readonly minutesSinceActivity: number | null;
+  readonly pendingIntent: SnapshotPendingIntent;
+  readonly stopMode: SnapshotStopMode;
+}
+
+interface RunFacts {
+  readonly state: string;
+  readonly tier: 0 | 1 | 2 | null;
+  readonly attemptCount: number | null;
+  readonly minutesInState: number | null;
+  readonly minutesSinceActivity: number | null;
+  readonly stageLimitMinutes: number | null;
+  readonly pendingIntent: SnapshotPendingIntent;
+  readonly stopMode: SnapshotStopMode;
+}
+
+interface JournalBatch {
+  readonly entriesByRun: ReadonlyMap<
+    string,
+    readonly LaneRunJournalEntryRecord[]
+  >;
+  readonly readable: boolean;
+  readonly complete: boolean;
+}
+
+interface StageLimitFacts {
+  readonly limits: ReadonlyMap<TimingStage, number>;
 }
 
 function ownDataProperty(value: object, key: string): unknown {
@@ -189,6 +244,19 @@ function ownerHoldOf(record: LaneRunRecord): boolean | null {
   return null;
 }
 
+function tierOfRecord(record: LaneRunRecord): 0 | 1 | 2 | null {
+  const value = ownDataProperty(record, "tier");
+  return value === 0 || value === 1 || value === 2 ? value : null;
+}
+
+function attemptCountOf(record: LaneRunRecord): number | null {
+  const value = ownDataProperty(record, "attemptIds");
+  if (!Array.isArray(value) || value.length > MAX_ATTEMPTS) {
+    return null;
+  }
+  return value.length;
+}
+
 const KNOWN_PARK_REASONS: readonly string[] = LANE_RUN_PARK_REASONS;
 const KNOWN_PARK_QUALIFIERS: readonly string[] = [
   ...(LANE_RUN_KEY_STEPS as readonly string[]),
@@ -211,7 +279,10 @@ function parkReasonOf(parked: unknown): string | null {
     return "unknown";
   }
   const qualifier = ownDataProperty(parked, "qualifier");
-  if (typeof qualifier === "string" && KNOWN_PARK_QUALIFIERS.includes(qualifier)) {
+  if (
+    typeof qualifier === "string" &&
+    KNOWN_PARK_QUALIFIERS.includes(qualifier)
+  ) {
     return `${reason}.${qualifier}`;
   }
   return reason;
@@ -220,7 +291,7 @@ function parkReasonOf(parked: unknown): string | null {
 /** A run whose round cannot be read is not mapped: the snapshot type has no unknown round. */
 function mapRun(
   record: LaneRunRecord,
-  state: string,
+  facts: RunFacts,
 ): OrchestratorSnapshotRun | null {
   const workOrderId = ownDataProperty(record, "workOrderId");
   const round = ownDataProperty(record, "round");
@@ -233,11 +304,18 @@ function mapRun(
   return {
     runId: record.runId,
     workOrderId: typeof workOrderId === "string" ? workOrderId : null,
-    state,
+    state: facts.state,
     round,
     parkReason,
     ownerHold: ownerHoldOf(record),
     prNumber: typeof prNumber === "number" ? prNumber : null,
+    tier: facts.tier,
+    attemptCount: facts.attemptCount,
+    minutesInState: facts.minutesInState,
+    minutesSinceActivity: facts.minutesSinceActivity,
+    stageLimitMinutes: facts.stageLimitMinutes,
+    pendingIntent: facts.pendingIntent,
+    stopMode: facts.stopMode,
   };
 }
 
@@ -402,11 +480,317 @@ function conductStateOf(
 ): string {
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index]!;
-    if (entry.kind === "conduct" && entry.runId === runId && entry.state !== null) {
+    if (
+      entry.kind === "conduct" &&
+      entry.runId === runId &&
+      entry.state !== null
+    ) {
       return entry.state;
     }
   }
   return UNKNOWN_STATE;
+}
+
+function unknownJournalFacts(): RunJournalFacts {
+  return {
+    state: UNKNOWN_STATE,
+    minutesInState: null,
+    minutesSinceActivity: null,
+    pendingIntent: null,
+    stopMode: null,
+  };
+}
+
+function unknownRunFacts(): RunFacts {
+  return {
+    ...unknownJournalFacts(),
+    tier: null,
+    attemptCount: null,
+    stageLimitMinutes: null,
+  };
+}
+
+function journalEntriesFor(
+  batch: JournalBatch,
+  runId: string,
+): readonly LaneRunJournalEntryRecord[] | null {
+  if (!batch.readable) {
+    return null;
+  }
+  try {
+    if (!batch.entriesByRun.has(runId)) {
+      return null;
+    }
+    const entries = batch.entriesByRun.get(runId);
+    return Array.isArray(entries) ? entries : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The last conduct entry that changed the state, not one that repeated it. */
+function changedStateMsOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+): number | null {
+  let previousState: string | null = null;
+  let changedAtMs: number | null = null;
+  for (const entry of entries) {
+    if (
+      entry.kind !== "conduct" ||
+      entry.runId !== runId ||
+      entry.state === null
+    ) {
+      continue;
+    }
+    if (entry.state === previousState) {
+      continue;
+    }
+    previousState = entry.state;
+    const recordedAtMs = Date.parse(entry.recordedAtIso);
+    changedAtMs = Number.isFinite(recordedAtMs) ? recordedAtMs : null;
+  }
+  return changedAtMs;
+}
+
+function latestActivityMsOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+): number | null {
+  let latestMs: number | null = null;
+  for (const entry of entries) {
+    if (entry.runId !== runId) {
+      continue;
+    }
+    const recordedAtMs = Date.parse(entry.recordedAtIso);
+    if (!Number.isFinite(recordedAtMs)) {
+      return null;
+    }
+    latestMs = recordedAtMs;
+  }
+  return latestMs;
+}
+
+function elapsedMinutes(
+  nowMs: number | null,
+  thenMs: number | null,
+): number | null {
+  if (nowMs === null || thenMs === null || thenMs > nowMs) {
+    return null;
+  }
+  return Math.floor((nowMs - thenMs) / MINUTE_MS);
+}
+
+function pendingIntentOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+): SnapshotPendingIntent {
+  if (!RUN_ID_PATTERN.test(runId)) {
+    return null;
+  }
+  try {
+    const intent = laneRunJournalPendingIntent(entries, runId);
+    if (intent === null) {
+      return "none";
+    }
+    return {
+      step: intent.step,
+      reconciliation: intent.reconciliation,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function stopModeOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+): SnapshotStopMode {
+  if (!RUN_ID_PATTERN.test(runId)) {
+    return null;
+  }
+  try {
+    return laneRunJournalStopFacts(entries, runId).stopMode ?? "none";
+  } catch {
+    return null;
+  }
+}
+
+function journalFactsOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  nowMs: number | null,
+): RunJournalFacts {
+  return {
+    state: conductStateOf(entries, runId),
+    minutesInState: elapsedMinutes(nowMs, changedStateMsOf(entries, runId)),
+    minutesSinceActivity: elapsedMinutes(
+      nowMs,
+      latestActivityMsOf(entries, runId),
+    ),
+    pendingIntent: pendingIntentOf(entries, runId),
+    stopMode: stopModeOf(entries, runId),
+  };
+}
+
+function stageLimitOf(
+  record: LaneRunRecord,
+  state: string,
+  limits: StageLimitFacts,
+): number | null {
+  const parked = ownDataProperty(record, "parked");
+  if (parked !== null) {
+    return null;
+  }
+  const stage = stageOfState(state);
+  return stage === null ? null : (limits.limits.get(stage) ?? null);
+}
+
+function runFactsOf(
+  record: LaneRunRecord,
+  batch: JournalBatch,
+  nowMs: number | null,
+  limits: StageLimitFacts,
+): RunFacts {
+  const entries = journalEntriesFor(batch, record.runId);
+  let journalFacts = unknownJournalFacts();
+  if (entries !== null) {
+    try {
+      journalFacts = journalFactsOf(entries, record.runId, nowMs);
+    } catch {
+      journalFacts = unknownJournalFacts();
+    }
+  }
+  return {
+    ...journalFacts,
+    tier: tierOfRecord(record),
+    attemptCount: attemptCountOf(record),
+    stageLimitMinutes: stageLimitOf(record, journalFacts.state, limits),
+  };
+}
+
+function runFactsByRun(
+  records: readonly LaneRunRecord[],
+  batch: JournalBatch,
+  nowMs: number | null,
+  limits: StageLimitFacts,
+): ReadonlyMap<string, RunFacts> {
+  const facts = new Map<string, RunFacts>();
+  for (const record of records) {
+    facts.set(record.runId, runFactsOf(record, batch, nowMs, limits));
+  }
+  return facts;
+}
+
+function isJournalMap(
+  value: unknown,
+): value is ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]> {
+  try {
+    return (
+      isRecord(value) &&
+      typeof value.get === "function" &&
+      typeof value.has === "function"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function journalBatchComplete(
+  records: readonly LaneRunRecord[],
+  grouped: ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]>,
+): boolean {
+  try {
+    return records.every((record) => Array.isArray(grouped.get(record.runId)));
+  } catch {
+    return false;
+  }
+}
+
+function mergedRunIdsOf(
+  records: readonly LaneRunRecord[],
+  batch: JournalBatch,
+  nowIso: string,
+): readonly string[] {
+  const nowMs = Date.parse(nowIso);
+  if (!Number.isFinite(nowMs)) {
+    return [];
+  }
+  const cutoffMs = nowMs - STAGE_WINDOW_HOURS * 60 * MINUTE_MS;
+  const mergedRunIds: string[] = [];
+  const seenRunIds = new Set<string>();
+  for (const record of records) {
+    const entries = journalEntriesFor(batch, record.runId);
+    if (entries === null) {
+      continue;
+    }
+    const mergedAtIso = runStageTimings(
+      entries,
+      record.runId,
+      nowIso,
+    ).mergedAtIso;
+    if (mergedAtIso === null) {
+      continue;
+    }
+    const mergedAtMs = Date.parse(mergedAtIso);
+    if (
+      !Number.isFinite(mergedAtMs) ||
+      mergedAtMs < cutoffMs ||
+      mergedAtMs > nowMs ||
+      seenRunIds.has(record.runId)
+    ) {
+      continue;
+    }
+    if (mergedRunIds.length >= MAX_MERGED_RUNS) {
+      return [];
+    }
+    seenRunIds.add(record.runId);
+    mergedRunIds.push(record.runId);
+  }
+  return mergedRunIds;
+}
+
+function mergedEntriesById(
+  grouped: unknown,
+  runIds: readonly string[],
+): ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]> | null {
+  if (!isJournalMap(grouped)) {
+    return null;
+  }
+  const entriesById = new Map<string, readonly LaneRunJournalEntryRecord[]>();
+  try {
+    for (const runId of runIds) {
+      if (!grouped.has(runId)) {
+        return null;
+      }
+      const entries = grouped.get(runId);
+      if (
+        !Array.isArray(entries) ||
+        entries.length > MAX_MERGED_JOURNAL_ENTRIES
+      ) {
+        return null;
+      }
+      entriesById.set(runId, entries);
+    }
+  } catch {
+    return null;
+  }
+  return entriesById;
+}
+
+function stageLimitsFromAggregate(
+  aggregate: ReturnType<typeof aggregateStageTimings>,
+): StageLimitFacts {
+  const limits = new Map<TimingStage, number>();
+  for (const stage of TIMING_STAGES) {
+    const stat = aggregate.stages[stage];
+    if (stat.count < MIN_STAGE_SAMPLES || stat.p90Seconds === null) {
+      continue;
+    }
+    const doubledP90 = Math.round((stat.p90Seconds / 60) * 2);
+    limits.set(stage, Math.max(MIN_STAGE_LIMIT_MINUTES, doubledP90));
+  }
+  return { limits };
 }
 
 /**
@@ -416,17 +800,17 @@ function conductStateOf(
  */
 function orderedRuns(
   records: readonly LaneRunRecord[],
-  states: ReadonlyMap<string, string>,
+  factsByRun: ReadonlyMap<string, RunFacts>,
 ): readonly OrchestratorSnapshotRun[] {
   const live: OrchestratorSnapshotRun[] = [];
   const finished: OrchestratorSnapshotRun[] = [];
   for (const record of records) {
-    const state = states.get(record.runId) ?? UNKNOWN_STATE;
-    const run = mapRun(record, state);
+    const facts = factsByRun.get(record.runId) ?? unknownRunFacts();
+    const run = mapRun(record, facts);
     if (run === null) {
       throw new Error("unreadable run round");
     }
-    (isTerminalLaneRunState(state) ? finished : live).push(run);
+    (isTerminalLaneRunState(facts.state) ? finished : live).push(run);
   }
   if (live.length > MAX_RUNS) {
     throw new Error("live run list too large");
@@ -477,15 +861,12 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
 
   private hasRunSources(): boolean {
     const runRepo = this.options.runRepo;
-    const runJournal = this.options.runJournal;
     const halt = this.options.halt;
     const executionJournal = this.options.executionJournal;
     const attemptRepo = this.options.attemptRepo;
     return (
       runRepo !== undefined &&
       typeof runRepo.list === "function" &&
-      runJournal !== undefined &&
-      typeof runJournal.listForRuns === "function" &&
       halt !== undefined &&
       typeof halt.read === "function" &&
       executionJournal !== undefined &&
@@ -509,8 +890,16 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
       if (!Array.isArray(records)) {
         throw new Error("invalid lane-run list");
       }
-      const states = await this.readRunStates(records);
-      const runs = orderedRuns(records, states);
+      const journal = await this.readRunJournal(records);
+      const limits = await this.readStageLimits(records, journal, takenAt);
+      const nowMs = Date.parse(takenAt);
+      const facts = runFactsByRun(
+        records,
+        journal,
+        Number.isFinite(nowMs) ? nowMs : null,
+        limits,
+      );
+      const runs = orderedRuns(records, facts);
       const halt = await this.readHalt();
       const crashedStarts = await this.readCrashedStarts(records, takenAt);
       return { runs, halt, crashedStarts };
@@ -520,22 +909,68 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
     }
   }
 
-  private async readRunStates(
+  private async readRunJournal(
     records: readonly LaneRunRecord[],
-  ): Promise<ReadonlyMap<string, string>> {
-    const states = new Map<string, string>();
+  ): Promise<JournalBatch> {
     const journal = this.options.runJournal;
     if (journal === undefined || typeof journal.listForRuns !== "function") {
-      throw new Error("lane-run journal unavailable");
+      return { entriesByRun: new Map(), readable: false, complete: false };
     }
-    const grouped = await journal.listForRuns(
-      records.map((record) => record.runId),
+    try {
+      const grouped: unknown = await journal.listForRuns(
+        records.map((record) => record.runId),
+      );
+      if (!isJournalMap(grouped)) {
+        return { entriesByRun: new Map(), readable: false, complete: false };
+      }
+      return {
+        entriesByRun: grouped,
+        readable: true,
+        complete: journalBatchComplete(records, grouped),
+      };
+    } catch {
+      return { entriesByRun: new Map(), readable: false, complete: false };
+    }
+  }
+
+  private async readStageLimits(
+    records: readonly LaneRunRecord[],
+    batch: JournalBatch,
+    nowIso: string,
+  ): Promise<StageLimitFacts> {
+    if (!batch.complete) {
+      return { limits: new Map() };
+    }
+    const mergedRunIds = mergedRunIdsOf(records, batch, nowIso);
+    if (mergedRunIds.length === 0 || mergedRunIds.length > MAX_MERGED_RUNS) {
+      return { limits: new Map() };
+    }
+    const journal = this.options.runJournal;
+    if (journal === undefined || typeof journal.listForRuns !== "function") {
+      return { limits: new Map() };
+    }
+    let grouped: unknown;
+    try {
+      grouped = await journal.listForRuns(mergedRunIds);
+    } catch {
+      return { limits: new Map() };
+    }
+    const entriesById = mergedEntriesById(grouped, mergedRunIds);
+    if (entriesById === null) {
+      return { limits: new Map() };
+    }
+    const timings = mergedRunIds.map((runId) =>
+      runStageTimings(entriesById.get(runId)!, runId, nowIso),
     );
-    for (const record of records) {
-      const entries = grouped.get(record.runId) ?? [];
-      states.set(record.runId, conductStateOf(entries, record.runId));
+    const aggregate = aggregateStageTimings(
+      timings,
+      nowIso,
+      STAGE_WINDOW_HOURS,
+    );
+    if (aggregate.mergedRuns !== timings.length) {
+      return { limits: new Map() };
     }
-    return states;
+    return stageLimitsFromAggregate(aggregate);
   }
 
   private async readHalt(): Promise<"clear" | "halted"> {
