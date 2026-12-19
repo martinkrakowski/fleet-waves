@@ -26,6 +26,7 @@ import {
   ORCHESTRATOR_TICK_RECORD_MAX_BYTES,
   OrchestratorTickJournalLimitError,
   OrchestratorTickJournalUnreadableError,
+  ORCHESTRATOR_TICK_REDACTION_MARKER,
 } from './FileOrchestratorTickJournalAdapter.adapter.js';
 
 const JOURNAL_DIRECTORY = 'orchestrator-ticks';
@@ -315,22 +316,101 @@ describe('FileOrchestratorTickJournalAdapter', () => {
     expect(await adapter.list({ limit: 10 })).toEqual([]);
   });
 
-  it('skips a torn tail only in the newest day file; an older day file with one is unreadable', async () => {
+  it('skips an unterminated last line in every day file and counts each', async () => {
     const stateDir = await tempDirectory();
     const journalDirectory = join(stateDir, JOURNAL_DIRECTORY);
     await mkdir(journalDirectory, { mode: 0o700 });
     const older = tick({ tickId: tickId('A') });
     const newer = tick({ tickId: tickId('B'), startedAt: '2026-12-19T10:00:00.000Z' });
-    await writeFile(join(journalDirectory, DAY_FILE), `${JSON.stringify(older)}\n{"torn":`, 'utf8');
-    await writeFile(join(journalDirectory, NEXT_DAY_FILE), `${JSON.stringify(newer)}\n`, 'utf8');
     const adapter = new FileOrchestratorTickJournalAdapter({ stateDir });
-    await expect(adapter.list({ limit: 10 })).rejects.toBeInstanceOf(OrchestratorTickJournalUnreadableError);
 
-    await writeFile(join(journalDirectory, DAY_FILE), `${JSON.stringify(older)}\n`, 'utf8');
-    await appendFile(join(journalDirectory, NEXT_DAY_FILE), '{"torn":', 'utf8');
+    // Yesterday's file ends in a torn line and there is no file of today.
+    await writeFile(join(journalDirectory, DAY_FILE), `${JSON.stringify(older)}\n{"torn":`, 'utf8');
+    const alone = await adapter.listWithDiagnostics({ limit: 10 });
+    expect(alone.records).toEqual([older]);
+    expect(alone.skippedMalformedLines).toBe(1);
+
+    // With a file of today, both tails are skipped and counted.
+    await writeFile(join(journalDirectory, NEXT_DAY_FILE), `${JSON.stringify(newer)}\n{"torn2":`, 'utf8');
+    const both = await adapter.listWithDiagnostics({ limit: 10 });
+    expect(both.records).toEqual([newer, older]);
+    expect(both.skippedMalformedLines).toBe(2);
+    expect(await adapter.get(older.tickId)).toEqual(older);
+
+    // A terminated malformed line still rejects, in either file.
+    await writeFile(join(journalDirectory, DAY_FILE), `${JSON.stringify(older)}\n{"torn":\n`, 'utf8');
+    await expect(adapter.list({ limit: 10 })).rejects.toBeInstanceOf(OrchestratorTickJournalUnreadableError);
+  });
+
+  it('repairs the newest older day file at the first append of a new day, with or without a file of today', async () => {
+    const cases = ['no file of today', 'an empty file of today', 'a file of today that already holds a record'] as const;
+    for (const name of cases) {
+      const stateDir = await tempDirectory();
+      const journalDirectory = join(stateDir, JOURNAL_DIRECTORY);
+      await mkdir(journalDirectory, { mode: 0o700 });
+      const older = tick({ tickId: tickId('A') });
+      const yesterday = join(journalDirectory, DAY_FILE);
+      const tornContent = `${JSON.stringify(older)}\n{"torn":`;
+      await writeFile(yesterday, tornContent, 'utf8');
+      const adapter = new FileOrchestratorTickJournalAdapter({ stateDir });
+      const first = tick({ tickId: tickId('F'), startedAt: '2026-12-19T00:10:00.000Z' });
+      const today = tick({ tickId: tickId('B'), startedAt: '2026-12-19T00:30:00.000Z' });
+      const records = [older];
+      if (name === 'an empty file of today') {
+        await writeFile(join(journalDirectory, NEXT_DAY_FILE), '', 'utf8');
+      }
+      if (name === 'a file of today that already holds a record') {
+        await writeFile(join(journalDirectory, NEXT_DAY_FILE), `${JSON.stringify(first)}\n`, 'utf8');
+        records.push(first);
+      }
+      expect(await adapter.append(today), name).toEqual({ ok: true });
+      records.push(today);
+      const listed = await adapter.listWithDiagnostics({ limit: 10 });
+      expect(listed.records.map((record) => record.tickId).sort(), name).toEqual(
+        records.map((record) => record.tickId).sort(),
+      );
+      const yesterdayContent = await readFile(yesterday, 'utf8');
+      if (name === 'a file of today that already holds a record') {
+        // Not the first append of the day: yesterday is left as it was, and reads still skip its tail.
+        expect(yesterdayContent, name).toBe(tornContent);
+        expect(listed.skippedMalformedLines, name).toBe(1);
+      } else {
+        expect(yesterdayContent, name).toBe(`${JSON.stringify(older)}\n`);
+        expect(listed.skippedMalformedLines, name).toBe(0);
+      }
+    }
+  });
+
+  it('returns an old record with each credential-shaped text replaced by a marker and counts it', async () => {
+    const stateDir = await tempDirectory();
+    const journalDirectory = join(stateDir, JOURNAL_DIRECTORY);
+    await mkdir(journalDirectory, { mode: 0o700 });
+    const shaped = `${'ghp'}_${'a'.repeat(30)}`;
+    const stored = tick({
+      tickId: tickId('S'),
+      reasoning: `before ${shaped} after`,
+      proposals: [{ kind: 'dispatch', lane: 'lane-a', reason: `note ${shaped}` }],
+    });
+    const clean = tick({ tickId: tickId('C'), startedAt: '2026-12-18T11:00:00.000Z' });
+    await writeFile(join(journalDirectory, DAY_FILE), `${JSON.stringify(stored)}\n${JSON.stringify(clean)}\n`, 'utf8');
+    const adapter = new FileOrchestratorTickJournalAdapter({ stateDir });
+
     const listed = await adapter.listWithDiagnostics({ limit: 10 });
-    expect(listed.records).toEqual([newer, older]);
-    expect(listed.skippedMalformedLines).toBe(1);
+    expect(listed.redactedRecords).toBe(1);
+    expect(listed.skippedMalformedLines).toBe(0);
+    expect(listed.records).toHaveLength(2);
+    const returned = listed.records.find((record) => record.tickId === stored.tickId);
+    expect(returned?.reasoning).toBe(ORCHESTRATOR_TICK_REDACTION_MARKER);
+    expect(returned?.proposals).toEqual([{ kind: 'dispatch', lane: 'lane-a', reason: ORCHESTRATOR_TICK_REDACTION_MARKER }]);
+    expect(returned?.outcome).toBe(stored.outcome);
+    expect(JSON.stringify(listed.records)).not.toContain(shaped);
+    expect(listed.records.find((record) => record.tickId === clean.tickId)).toEqual(clean);
+    expect((await adapter.get(stored.tickId))?.reasoning).toBe(ORCHESTRATOR_TICK_REDACTION_MARKER);
+    // Appending the same text is still refused.
+    expect(await adapter.append(tick({ tickId: tickId('N'), reasoning: shaped }))).toEqual({
+      ok: false,
+      reason: 'invalid-record',
+    });
   });
 
   it('serialises appends of two adapter instances: every line intact, none lost', async () => {

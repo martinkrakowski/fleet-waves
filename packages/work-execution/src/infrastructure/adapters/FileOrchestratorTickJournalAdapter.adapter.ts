@@ -11,14 +11,18 @@
  * directory: the size check, the repair of a torn tail and one O_APPEND write
  * of the complete line happen in one locked round, then the file (and, for a
  * new day file, the directory) is synced. A crash can leave only an
- * unterminated final line; the next append truncates it away, so it never
- * becomes a record.
+ * unterminated final line; the next append to that file truncates it away, and
+ * the first append of a new day does the same for the newest older day file,
+ * so it never becomes a record.
  *
  * Reads are strict: an absent directory is an empty journal, but unreadable,
  * foreign, oversized or unknown-version content makes `list` and `get` reject
  * with `OrchestratorTickJournalUnreadableError`, never an empty result. The one
- * exception is the unterminated final line of the newest day file (a crash in
- * the middle of an append), which is skipped and counted. A limit above the
+ * exception is the unterminated final line of any day file (an append that
+ * was never confirmed, for example a crash in the middle of an append), which
+ * is skipped and counted. A stored record that a later, stricter credential
+ * pattern matches is returned with each matching text replaced by a fixed
+ * marker and counted, so it never makes the journal unreadable. A limit above the
  * journal's maximum, or a page above its byte budget, is refused with
  * `OrchestratorTickJournalLimitError`, never cut silently.
  */
@@ -103,6 +107,8 @@ type UnknownRecord = Record<string, unknown>;
 interface JournalEntry {
   readonly record: OrchestratorTickRecord;
   readonly serializedBytes: number;
+  /** True when a stored text was replaced by the marker on read. */
+  readonly redacted?: boolean;
 }
 
 type JournalVisitor = (entry: JournalEntry) => void | Promise<void>;
@@ -141,8 +147,14 @@ export function supportsPersistentOrchestratorTickJournal(): boolean {
 
 export interface OrchestratorTickListDiagnostics {
   readonly records: readonly OrchestratorTickRecord[];
+  /** Unterminated final lines skipped (unconfirmed appends). */
   readonly skippedMalformedLines: number;
+  /** Returned records that had a credential-shaped text replaced by the marker. */
+  readonly redactedRecords: number;
 }
+
+/** Replaces a stored text that a credential pattern matches when the record is read back. */
+export const ORCHESTRATOR_TICK_REDACTION_MARKER = '[withheld: credential-shaped text]';
 
 /** Raised when the journal exists but cannot be read without following a link. */
 export class OrchestratorTickJournalUnreadableError extends Error {
@@ -394,13 +406,7 @@ function hasValidCollections(value: UnknownRecord): boolean {
 
 function containsCredentialShape(value: unknown): boolean {
   if (typeof value === 'string') {
-    return LANE_DIFF_SECRET_PATTERNS.some((pattern) => {
-      const scanned =
-        pattern.name === 'aws-access-key'
-          ? value.replace(DOCUMENTED_AWS_EXAMPLE_PATTERN, ' ')
-          : value;
-      return pattern.regex.test(scanned);
-    });
+    return matchesCredentialShape(value);
   }
   if (Array.isArray(value)) {
     return value.some((item) => containsCredentialShape(item));
@@ -411,7 +417,11 @@ function containsCredentialShape(value: unknown): boolean {
   return false;
 }
 
-function validateRecord(input: unknown, isProxy: IsProxy): ValidatedRecord {
+function validateRecord(
+  input: unknown,
+  isProxy: IsProxy,
+  allowCredentialShape = false,
+): ValidatedRecord {
   const snapshot = snapshotPlainData(input, isProxy, RECORD_LIMITS);
   if (!snapshot.ok || !isRecord(snapshot.value)) {
     return { ok: false };
@@ -440,7 +450,7 @@ function validateRecord(input: unknown, isProxy: IsProxy): ValidatedRecord {
   if (!hasValidTopLevelFields(value) || !hasValidCollections(value)) {
     return { ok: false };
   }
-  if (containsCredentialShape(value)) {
+  if (!allowCredentialShape && containsCredentialShape(value)) {
     return { ok: false };
   }
   const startedAt = parseTimestamp(value['startedAt']);
@@ -460,6 +470,36 @@ function validateRecord(input: unknown, isProxy: IsProxy): ValidatedRecord {
     serialized,
     day: utcDay(startedAt),
   };
+}
+
+function matchesCredentialShape(text: string): boolean {
+  return LANE_DIFF_SECRET_PATTERNS.some((pattern) => {
+    const scanned =
+      pattern.name === 'aws-access-key'
+        ? text.replace(DOCUMENTED_AWS_EXAMPLE_PATTERN, ' ')
+        : text;
+    return pattern.regex.test(scanned);
+  });
+}
+
+/** A copy of `value` with every matching text replaced by the marker; `hit` is set when any was. */
+function withheldCopy(value: unknown, hit: { found: boolean }): unknown {
+  if (typeof value === 'string') {
+    if (matchesCredentialShape(value)) {
+      hit.found = true;
+      return ORCHESTRATOR_TICK_REDACTION_MARKER;
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => withheldCopy(item, hit));
+  }
+  if (isRecord(value)) {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, withheldCopy(item, hit)]),
+    );
+  }
+  return value;
 }
 
 function dayFromFileName(name: string): string | null {
@@ -652,6 +692,7 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
       return {
         records: candidates.map((candidate) => frozenCopy(candidate.record)),
         skippedMalformedLines,
+        redactedRecords: candidates.filter((candidate) => candidate.redacted === true).length,
       };
     } catch (error: unknown) {
       if (
@@ -761,9 +802,44 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
       if (size === 0) {
         // A new directory entry is durable only once the directory itself is synced.
         await directoryHandle.sync();
+        await this.repairOlderDayFile(directoryHandle, day);
       }
     } finally {
       await handle.close();
+    }
+  }
+
+  /**
+   * The first append of a new day closes the newest older day file the same
+   * way: an unterminated final line there is an append that was never
+   * confirmed. Best effort and under the journal lock: a failure leaves that
+   * file as it was, and reads still skip (or refuse) it on their own terms.
+   */
+  private async repairOlderDayFile(
+    directoryHandle: FileHandle,
+    day: string,
+  ): Promise<void> {
+    try {
+      const older = (await this.dayFileNames(directoryHandle)).find(
+        (name) => (dayFromFileName(name) ?? '') < day && dayFromFileName(name) !== null,
+      );
+      if (older === undefined) {
+        return;
+      }
+      const handle = await fs.open(
+        descriptorPath(directoryHandle, older),
+        fsConstants.O_RDWR | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+      );
+      try {
+        if ((await handle.stat()).isFile()) {
+          await this.dropTornTail(handle, (await handle.stat()).size);
+          await handle.sync();
+        }
+      } finally {
+        await handle.close();
+      }
+    } catch {
+      // Best effort: the older file keeps its unterminated line, which reads skip.
     }
   }
 
@@ -889,11 +965,10 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
     try {
       const names = await this.dayFileNames(directoryHandle);
       let skippedMalformedLines = 0;
-      for (const [index, name] of names.entries()) {
+      for (const name of names) {
         skippedMalformedLines += await this.scanDayFile(
           descriptorPath(directoryHandle, name),
           visitor,
-          index === 0,
         );
       }
       return skippedMalformedLines;
@@ -965,13 +1040,13 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
 
   /**
    * Reads one day file strictly: every terminated line must be a valid
-   * record, or the read fails. Only the unterminated final line of the newest
-   * day file (a crash in the middle of an append) is skipped and counted.
+   * record, or the read fails. The unterminated final line of any day file is
+   * an append that was never confirmed (a crash in the middle of an append): it
+   * is skipped and counted, whichever day file it is in.
    */
   private async scanDayFile(
     path: string,
     visitor: JournalVisitor,
-    isNewest: boolean,
   ): Promise<number> {
     const flags =
       fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
@@ -994,7 +1069,7 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
       try {
         for await (const { line, terminated } of this.boundedLines(stream)) {
           if (!terminated) {
-            if (!isNewest || line === null) {
+            if (line === null) {
               throw new OrchestratorTickJournalUnreadableError();
             }
             skippedMalformedLines += 1;
@@ -1004,6 +1079,7 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
           await visitor({
             record: record.record,
             serializedBytes: Buffer.byteLength(record.serialized, 'utf8'),
+            ...(record.redacted ? { redacted: true } : {}),
           });
         }
       } finally {
@@ -1024,20 +1100,24 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
   }
 
   /** A terminated line is a valid record or the journal is unreadable. */
-  private parseLine(line: Buffer | null): { record: OrchestratorTickRecord; serialized: string } {
+  private parseLine(
+    line: Buffer | null,
+  ): { record: OrchestratorTickRecord; serialized: string; redacted: boolean } {
     if (line === null || line.length === 0) {
       throw new OrchestratorTickJournalUnreadableError();
     }
     let validated: ValidatedRecord;
     try {
-      validated = validateRecord(JSON.parse(line.toString('utf8')) as unknown, this.isProxy);
+      validated = validateRecord(JSON.parse(line.toString('utf8')) as unknown, this.isProxy, true);
     } catch {
       throw new OrchestratorTickJournalUnreadableError();
     }
     if (!validated.ok) {
       throw new OrchestratorTickJournalUnreadableError();
     }
-    return { record: validated.record, serialized: validated.serialized };
+    const hit = { found: false };
+    const copy = withheldCopy(validated.record, hit) as OrchestratorTickRecord;
+    return { record: hit.found ? copy : validated.record, serialized: validated.serialized, redacted: hit.found };
   }
 
   private pruneMemory(cutoff: string): number {
