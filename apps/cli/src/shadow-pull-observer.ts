@@ -97,7 +97,8 @@ const TERMINAL_RESULT_STATES: ReadonlySet<ShadowJobState> = new Set([
 /**
  * A cancel that was not confirmed is repeated on a later pass (at most three times): a conflict, a failed or
  * timed-out call, an unreadable answer and an unreadable token. A confirmed cancel (`cancelled`, `not-live`) and
- * an absent cancel method are final.
+ * an absent cancel method are final. A 404 (`not-live`) is a real answer of the server: the job is gone, so it is
+ * final and never retried.
  */
 const RETRYABLE_CANCEL_REASONS: ReadonlySet<string> = new Set([
   'cancel-conflict',

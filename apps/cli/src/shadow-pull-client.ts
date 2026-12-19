@@ -131,17 +131,34 @@ function nonBlank(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+/** The routes' operation id: `randomUUID()` per answer (there is no per-route constant to compare with). */
+const OPERATION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 /**
- * Unwrap one successful runner-job response. The routes answer `{ operationId, code: 'OK', result }`; the job
- * record is the envelope's `result`. Any other outer shape (a different code, no code, an `ok` marker of its own)
- * is not an answer of the routes and confirms nothing.
+ * The `result` of one successful route answer. The routes answer exactly `{ operationId, code: 'OK', result }`:
+ * the key set is exactly those three, the code is `OK` and the operation id has the form the routes mint. Any other
+ * outer shape (a missing, extra or malformed key, a different code, an `ok` marker of its own) is not an answer of
+ * the routes and confirms nothing.
  */
-function successfulRunnerJobResult(body: unknown): Record<string, unknown> | null {
+function routeEnvelopeResult(body: unknown): { readonly result: unknown } | null {
   if (!isRecord(body)) return null;
+  try {
+    if (Object.keys(body).sort().join(',') !== 'code,operationId,result') return null;
+  } catch {
+    return null;
+  }
+  const operationId = ownData(body, 'operationId');
   const code = ownData(body, 'code');
-  if (!code.ok || code.value !== 'OK') return null;
   const result = ownData(body, 'result');
-  return result.ok && isRecord(result.value) ? result.value : null;
+  if (!operationId.ok || typeof operationId.value !== 'string' || !OPERATION_ID_PATTERN.test(operationId.value)) return null;
+  if (!code.ok || code.value !== 'OK' || !result.ok) return null;
+  return { result: result.value };
+}
+
+/** The job record of a successful runner-job answer: the envelope's `result`, which must be an object. */
+function successfulRunnerJobResult(body: unknown): Record<string, unknown> | null {
+  const envelope = routeEnvelopeResult(body);
+  return envelope !== null && isRecord(envelope.result) ? envelope.result : null;
 }
 
 /**
@@ -548,11 +565,9 @@ export class ShadowPullClient implements ShadowJobProducerPort {
   async runners(options?: ShadowPullCallOptions): Promise<ShadowPullRunnersResult> {
     const response = await this.request('GET', '/v1/runners', 'read', undefined, options);
     if (!response.ok) return { ok: false, reason: response.reason };
-    if (!isRecord(response.body)) return { ok: false, reason: 'malformed-response' };
-    const code = ownData(response.body, 'code');
-    const result = ownData(response.body, 'result');
-    if (!code.ok || code.value !== 'OK' || !result.ok) return { ok: false, reason: 'malformed-response' };
-    const list = result.value;
+    const envelope = routeEnvelopeResult(response.body);
+    if (envelope === null) return { ok: false, reason: 'malformed-response' };
+    const list = envelope.result;
     let listIsArray = false;
     try {
       listIsArray = Array.isArray(list);

@@ -15,6 +15,8 @@ import {
 const BASE_URL = 'https://api.example.test';
 const TOKEN = 'A'.repeat(40);
 const NOW_MS = 1_700_000_000_000;
+/** An operation id in the form the routes mint (a random UUID). */
+const OPERATION_ID = '3f2b8c1e-5a47-4d0e-9b6a-1c2d3e4f5a6b';
 
 function pending(overrides: Partial<ShadowPendingEntry> = {}): ShadowPendingEntry {
   return {
@@ -46,14 +48,14 @@ function response(body: unknown, status = 200): Response {
 
 function runnerEnvelope(ageMs = 10): unknown {
   return {
-    operationId: 'op-1',
+    operationId: OPERATION_ID,
     code: 'OK',
     result: [{ runnerId: 'runner-1', ageMs }],
   };
 }
 
 function runnerJobEnvelope(result: unknown): unknown {
-  return { operationId: 'op-1', code: 'OK', result };
+  return { operationId: OPERATION_ID, code: 'OK', result };
 }
 
 describe('ShadowPullClient', () => {
@@ -226,9 +228,9 @@ describe('ShadowPullClient', () => {
       [],
       'ok',
       null,
-      { operationId: 'op-1', code: 'OK' },
-      { operationId: 'op-1', code: 'OK', result: {} },
-      { operationId: 'op-1', code: 'FAILED', result: { jobId: 'attempt-1.s1', status: 'cancel-queued' } },
+      { operationId: OPERATION_ID, code: 'OK' },
+      { operationId: OPERATION_ID, code: 'OK', result: {} },
+      { operationId: OPERATION_ID, code: 'FAILED', result: { jobId: 'attempt-1.s1', status: 'cancel-queued' } },
       { jobId: 'attempt-1.s1', status: 'cancel-queued' },
       { ok: true, result: { jobId: 'attempt-1.s1', status: 'cancel-queued' } },
       runnerJobEnvelope({ jobId: 'attempt-other.s1', status: 'cancel-queued' }),
@@ -245,6 +247,75 @@ describe('ShadowPullClient', () => {
       fetchImpl: async () => response(runnerJobEnvelope({ jobId: 'attempt-1.s1', status: 'cancel-queued' })),
     });
     await expect(confirmed.cancel('attempt-1.s1')).resolves.toEqual({ ok: true, outcome: 'cancelled' });
+  });
+
+  describe('the routes envelope is exact for every call', () => {
+    const job = { jobId: 'attempt-1.s1', state: 'pending', outcome: null };
+    const cancelJob = { jobId: 'attempt-1.s1', status: 'cancel-queued' };
+    const queued = { jobId: 'attempt-1.s1', status: 'queued' };
+    const runnersList = [{ runnerId: 'runner-1', ageMs: 10 }];
+
+    function variants(result: unknown): readonly unknown[] {
+      return [
+        { code: 'OK', result },
+        { operationId: '', code: 'OK', result },
+        { operationId: 'op-1', code: 'OK', result },
+        { operationId: 7, code: 'OK', result },
+        { operationId: OPERATION_ID.toUpperCase(), code: 'OK', result },
+        { operationId: OPERATION_ID, code: 'OK', result, extra: true },
+        { operationId: OPERATION_ID, code: 'OK' },
+      ];
+    }
+
+    const rows: readonly {
+      readonly call: string;
+      readonly result: unknown;
+      readonly run: (api: ShadowPullClient) => Promise<unknown>;
+      readonly refusal: unknown;
+      readonly accepted: unknown;
+    }[] = [
+      {
+        call: 'submit',
+        result: queued,
+        run: (api) => api.submit(pending()),
+        refusal: { outcome: 'unknown', reason: 'submit-unconfirmed' },
+        accepted: { outcome: 'submitted', jobId: 'attempt-1.s1' },
+      },
+      {
+        call: 'status',
+        result: job,
+        run: (api) => api.status('attempt-1.s1'),
+        refusal: { ok: false, reason: 'malformed-response' },
+        accepted: { ok: true, state: 'pending', outcome: 'pending' },
+      },
+      {
+        call: 'cancel',
+        result: cancelJob,
+        run: (api) => api.cancel('attempt-1.s1'),
+        refusal: { ok: false, reason: 'malformed-response' },
+        accepted: { ok: true, outcome: 'cancelled' },
+      },
+      {
+        call: 'runners',
+        result: runnersList,
+        run: (api) => api.runners(),
+        refusal: { ok: false, reason: 'malformed-response' },
+        accepted: undefined,
+      },
+    ];
+
+    it.each(rows)('$call refuses an answer without the exact operationId, code and result keys', async (row) => {
+      for (const body of variants(row.result)) {
+        const api = client({ fetchImpl: async () => response(body, row.call === 'submit' ? 202 : 200) });
+        await expect(row.run(api)).resolves.toEqual(row.refusal);
+      }
+      const exact = client({
+        fetchImpl: async () => response({ operationId: OPERATION_ID, code: 'OK', result: row.result }, row.call === 'submit' ? 202 : 200),
+      });
+      const answered = await row.run(exact);
+      if (row.accepted !== undefined) expect(answered).toEqual(row.accepted);
+      else expect(answered).toMatchObject({ ok: true });
+    });
   });
 
   describe('bounded response body', () => {
@@ -426,7 +497,7 @@ describe('ShadowPullClient', () => {
 
   it('non-array runners payload refuses admission', async () => {
     const api = client({
-      fetchImpl: async () => response({ operationId: 'op-1', code: 'OK', result: {} }),
+      fetchImpl: async () => response({ operationId: OPERATION_ID, code: 'OK', result: {} }),
     });
     await expect(
       api.check({ attemptId: 'attempt-2', runnerId: 'runner-1', sshSessionId: 'session-2' }),
@@ -560,7 +631,7 @@ describe('ShadowPullClient', () => {
   it('an unknown doctor line is doctor-not-ok, never admitted', async () => {
     const api = client({
       fetchImpl: async () => response({
-        operationId: 'op-1',
+        operationId: OPERATION_ID,
         code: 'OK',
         result: [{ runnerId: 'another-runner', ageMs: 1 }],
       }),

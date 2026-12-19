@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { ShadowPendingEntry } from '@fleet/work-execution';
 
-import { envelope } from '../work/errors.js';
+import { envelope, newOperationId } from '../work/errors.js';
 import {
   handleCancelRunnerJob,
   handleGetRunnerJobStatus,
@@ -68,7 +68,7 @@ describe('ShadowPullClient against the real runner-job handlers', () => {
 
   /** The routes' own composition: the handler's answer, the status it sets, and `envelope(..., "OK", body)`. */
   function routeAnswer(answer: { readonly status: number; readonly body: Readonly<Record<string, unknown>> }): Response {
-    const body = answer.status >= 400 ? { error: answer.body.error } : envelope('op-real', 'OK', answer.body);
+    const body = answer.status >= 400 ? { error: answer.body.error } : envelope(newOperationId(), 'OK', answer.body);
     return new Response(JSON.stringify(body), { status: answer.status, headers: { 'content-type': 'application/json' } });
   }
 
