@@ -49,7 +49,8 @@ describe('the run seat plan read path', () => {
     const attempts = [attempt('a1', OLD_PLAN), attempt('a2', OLD_PLAN)];
     expect(runSeatPlanOf(attempts)?.toJSON()).toEqual(OLD_PLAN);
     expect(seatEscalationPrecheck(gathered(attempts), 'fx-old')).toEqual({ ok: true });
-    expect(runSeatPlanOf([null, attempt('a1', null)])).toBeNull();
+    expect(runSeatPlanOf([null, attempt('a1', OLD_PLAN)])).toBeNull();
+    expect(runSeatPlanOf([attempt('a1', { version: 1 }), attempt('a2', OLD_PLAN)])).toBeNull();
     expect(seatEscalationPrecheck(gathered([attempt('a1', null)]), 'fx-old')).toEqual({
       ok: false,
       reason: 'missing-seat-plan',
