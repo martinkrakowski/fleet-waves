@@ -107,6 +107,44 @@ function isUsableWatchResult(result: WatchLaneRunResult): boolean {
   }
 }
 
+/** Project a validated result onto only the known keys for its outcome,
+ *  so that extra enumerable fields never reach the API response. */
+function toKnownWatchResult(result: WatchLaneRunResult): WatchLaneRunResult {
+  switch (result.outcome) {
+    case "ok":
+      return {
+        outcome: "ok",
+        exitCode: result.exitCode,
+        lines: result.lines,
+        nextCursor: result.nextCursor,
+        eof: result.eof,
+        redactedCount: result.redactedCount,
+      };
+    case "refused":
+      return {
+        outcome: "refused",
+        exitCode: result.exitCode,
+        reasonCode: result.reasonCode,
+      };
+    case "not-found":
+      return { outcome: "not-found", exitCode: result.exitCode };
+    case "cursor-expired":
+      return {
+        outcome: "cursor-expired",
+        exitCode: result.exitCode,
+        earliestCursor: result.earliestCursor,
+      };
+    case "unavailable":
+      return {
+        outcome: "unavailable",
+        exitCode: result.exitCode,
+        reason: result.reason,
+      };
+    case "budget-exhausted":
+      return { outcome: "budget-exhausted", exitCode: result.exitCode };
+  }
+}
+
 const TRANSPORT_UNAVAILABLE = {
   outcome: "unavailable",
   exitCode: 1,
@@ -206,25 +244,26 @@ export default defineEventHandler(async (event) => {
         return envelope(operationId, "UNAVAILABLE", TRANSPORT_UNAVAILABLE);
       }
 
-      switch (raced.result.outcome) {
+      const known = toKnownWatchResult(raced.result);
+      switch (known.outcome) {
         case "ok":
           setResponseStatus(event, 200);
-          return envelope(operationId, "OK", raced.result);
+          return envelope(operationId, "OK", known);
         case "refused":
           setResponseStatus(event, 400);
-          return envelope(operationId, "INVALID_REQUEST", raced.result);
+          return envelope(operationId, "INVALID_REQUEST", known);
         case "not-found":
           setResponseStatus(event, 404);
-          return envelope(operationId, "NOT_FOUND", raced.result);
+          return envelope(operationId, "NOT_FOUND", known);
         case "cursor-expired":
           setResponseStatus(event, 410);
-          return envelope(operationId, "CURSOR_EXPIRED", raced.result);
+          return envelope(operationId, "CURSOR_EXPIRED", known);
         case "unavailable":
           setResponseStatus(event, 503);
-          return envelope(operationId, "UNAVAILABLE", raced.result);
+          return envelope(operationId, "UNAVAILABLE", known);
         case "budget-exhausted":
           setResponseStatus(event, 429);
-          return envelope(operationId, "RATE_LIMITED", raced.result);
+          return envelope(operationId, "RATE_LIMITED", known);
       }
     } finally {
       if (deadlineTimer !== undefined) {
