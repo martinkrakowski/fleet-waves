@@ -199,7 +199,8 @@ describe('RunConductorPassUseCase phantom-run guard (PF2)', () => {
     );
     const realSetTimeout = globalThis.setTimeout;
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    try {
+    // One pass, with the fake clock advanced until the probe's deadline fires.
+    const passWithTimers = async () => {
       let settled = false;
       const pending = f.pass(SOON).then((result) => {
         settled = true;
@@ -211,16 +212,32 @@ describe('RunConductorPassUseCase phantom-run guard (PF2)', () => {
           realSetTimeout(resolve, 0);
         });
       }
-      const result = await pending;
-      expect(result).toMatchObject({ outcome: 'completed' });
-      expect(f.probes).toHaveLength(1);
+      return pending;
+    };
+    try {
+      const first = await passWithTimers();
+      expect(first).toMatchObject({ outcome: 'completed', attention: [] });
       // One batch asked about all three runs; the timeout answers none of them.
+      expect(f.probes).toHaveLength(1);
       expect(f.probes[0]).toHaveLength(3);
-      // The probe timed out: unknown, never absent, so no run is parked.
+      // Timed out means unknown, never absent: no run is parked, and the deadline timer is cleared.
       for (const n of [0, 1, 2]) {
         expect(f.phantomOf(n)).toBeUndefined();
       }
-      // The deadline timer is cleared: no timer outlives the pass.
+      expect(vi.getTimerCount()).toBe(0);
+      // Unknown is observable: it counts toward the unknown bound (3 here), and the third timed-out pass raises
+      // one attention item per run. A healthy ("present") answer would never raise one.
+      expect(await passWithTimers()).toMatchObject({ outcome: 'completed', attention: [] });
+      const third = await passWithTimers();
+      expect(third).toMatchObject({ outcome: 'completed' });
+      expect(third.outcome === 'completed' ? third.attention.map((item) => [item.runId, item.kind]) : []).toEqual([
+        [runId(0), 'worktree-probe-unknown'],
+        [runId(1), 'worktree-probe-unknown'],
+        [runId(2), 'worktree-probe-unknown'],
+      ]);
+      for (const n of [0, 1, 2]) {
+        expect(f.phantomOf(n)).toBeUndefined();
+      }
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
