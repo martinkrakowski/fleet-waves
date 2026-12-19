@@ -144,6 +144,98 @@ describe("INV1 gating stalls", () => {
       ),
     ).toBe("ok");
   });
+
+  it("INV1S: ten gating runs with eight gate slots - the two queued for a slot are not stalls", () => {
+    const rows = [
+      ...Array.from({ length: 8 }, (_, i) => entry(`gate-${i}`, 10, true)),
+      ...Array.from({ length: 2 }, (_, i) => ({ ...entry(`queued-${i}`, 10, false), waitingForSlot: true })),
+    ];
+    const r = inv1(rows);
+    expect(r.verdict).toBe("ok");
+    expect(r.evidence).toContain("stalled=0");
+    expect(r.evidence).toContain("waitingForSlot=2");
+    expect(r.evidence.join(" ")).not.toMatch(/\/|gate-1|run-/);
+  });
+
+  it("INV1S: two queued gates are not stalls even when the stall count would otherwise fail", () => {
+    const rows = Array.from({ length: 2 }, (_, i) => ({
+      ...entry(`queued-${i}`, 10, false),
+      waitingForSlot: true,
+    }));
+    const r = inv1(rows, { gatingStallMinCount: 2 });
+    expect(r.verdict).toBe("ok");
+    expect(r.evidence).toContain("stalled=0");
+    expect(r.evidence).toContain("waitingForSlot=2");
+  });
+
+  it("INV1S: genuinely missing jobs past the grace still fail", () => {
+    const r = inv1(stalls(5, 5, false));
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toContain("stalled=5");
+    expect(r.evidence).toContain("waitingForSlot=0");
+  });
+
+  it("INV1S: a queued run past the stall age and under slotWaitMaxMinutes is still not a stall", () => {
+    const r = inv1([{ ...entry("queued", 31, true), waitingForSlot: true }]);
+    expect(r.verdict).toBe("ok");
+    expect(r.evidence).toContain("stalled=0");
+    expect(r.evidence).toContain("waitingForSlot=1");
+  });
+
+  it("INV1S: a queued run older than slotWaitMaxMinutes is stalled", () => {
+    const queued = { ...entry("queued", 61, false), waitingForSlot: true };
+    const stale = inv1([queued], { gatingStallMinCount: 1 });
+    expect(stale.verdict).toBe("fail");
+    expect(stale.evidence).toContain("stalled=1");
+    const under = inv1([{ ...entry("queued", 59, false), waitingForSlot: true }]);
+    expect(under.verdict).toBe("ok");
+    expect(under.evidence).toContain("stalled=0");
+  });
+
+  it("INV1S: a row whose waitingForSlot is not a boolean is unknown, never ok", () => {
+    const r = inv1([{ ...entry("queued", 10, false), waitingForSlot: "yes" }]);
+    expect(r.verdict).toBe("unknown");
+    expect(r.evidence).toEqual(["refusal:malformed-field"]);
+  });
+
+  it("INV1S: prototype-polluting keys in a gating row are refused as malformed input", () => {
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      const row = { ...entry("polluted", 40, true) };
+      Object.defineProperty(row, key, {
+        value: { polluted: true },
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+      const r = inv1([row]);
+      expect(r.verdict, key).toBe("unknown");
+      expect(r.evidence, key).toEqual(["refusal:malformed-field"]);
+    }
+  });
+
+  it("INV1S: a throwing getter in a row is refused as hostile input, never a pass", () => {
+    let ran = false;
+    const row = {
+      runId: "queued",
+      gatingSinceIso: minutesAgo(10),
+      jobPresent: false,
+      get waitingForSlot(): boolean {
+        ran = true;
+        throw new Error("boom");
+      },
+    };
+    const r = run({ gatingStalls: [row] }).find((result) => result.id === "INV1")!;
+    expect(r.verdict).toBe("unknown");
+    expect(r.evidence).toEqual(["refusal:hostile-input"]);
+    expect(ran).toBe(false);
+  });
+
+  it("INV1S: a sparse gating array is unknown, never ok", () => {
+    const r = inv1(new Array(3));
+    expect(r.verdict).toBe("unknown");
+    expect(r.evidence).toEqual(["refusal:hostile-input"]);
+  });
+
   it("is unknown when unavailable", () => {
     expect(verdictOf("INV1", { gatingStalls: UNAVAILABLE })).toBe("unknown");
     expect(run({ gatingStalls: UNAVAILABLE }).find((r) => r.id === "INV1")).toMatchObject({
@@ -171,27 +263,28 @@ describe("INV1 gating stalls", () => {
       entry("f", 40, false),
     ]);
     expect(r.verdict).toBe("ok");
-    expect(r.evidence).toEqual(["stalled=4", "min=5", "noJob=2", "oldestMin=45"]);
+    expect(r.evidence).toEqual(["stalled=4", "min=5", "noJob=2", "oldestMin=45", "waitingForSlot=0"]);
   });
 
   it("does not let an unstalled entry set oldestMin or noJob", () => {
     const r = inv1([entry("a", 3, false), entry("b", 29, true), entry("c", 1, false)]);
-    expect(r.evidence).toEqual(["stalled=1", "min=5", "noJob=1", "oldestMin=3"]);
+    expect(r.evidence).toEqual(["stalled=1", "min=5", "noJob=1", "oldestMin=3", "waitingForSlot=0"]);
   });
 
   it("floors oldestMin to whole minutes", () => {
     const r = inv1([entry("a", 31, true, 59_999)], { gatingStallMinCount: 1 });
     expect(r.verdict).toBe("fail");
-    expect(r.evidence).toEqual(["stalled=1", "min=1", "noJob=0", "oldestMin=31"]);
+    expect(r.evidence).toEqual(["stalled=1", "min=1", "noJob=0", "oldestMin=31", "waitingForSlot=0"]);
   });
 
   it("reports noJob=0 and oldestMin=0 when nothing is stalled", () => {
-    expect(inv1([]).evidence).toEqual(["stalled=0", "min=5", "noJob=0", "oldestMin=0"]);
+    expect(inv1([]).evidence).toEqual(["stalled=0", "min=5", "noJob=0", "oldestMin=0", "waitingForSlot=0"]);
     expect(inv1([entry("a", 29, true), entry("b", 1, false)]).evidence).toEqual([
       "stalled=0",
       "min=5",
       "noJob=0",
       "oldestMin=0",
+      "waitingForSlot=0",
     ]);
   });
 
@@ -200,7 +293,7 @@ describe("INV1 gating stalls", () => {
       gatingStallMinCount: 3,
     });
     expect(r.verdict).toBe("fail");
-    expect(r.evidence).toEqual(["stalled=3", "min=3", "noJob=2", "oldestMin=60"]);
+    expect(r.evidence).toEqual(["stalled=3", "min=3", "noJob=2", "oldestMin=60", "waitingForSlot=0"]);
   });
 
   it("INV1 returns unknown with refusal:malformed-field for malformed gatingStalls entries", () => {
@@ -241,8 +334,8 @@ describe("INV1 gating stalls", () => {
       `[{"constructor":{"x":1},"prototype":{"y":2},"runId":"a","gatingSinceIso":"${minutesAgo(40)}","jobPresent":false}]`,
     );
     expect(inv1(withCtor, { gatingStallMinCount: 1 })).toMatchObject({
-      verdict: "fail",
-      evidence: ["stalled=1", "min=1", "noJob=1", "oldestMin=40"],
+      verdict: "unknown",
+      evidence: ["refusal:malformed-field"],
     });
   });
 

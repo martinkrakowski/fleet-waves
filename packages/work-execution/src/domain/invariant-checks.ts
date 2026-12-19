@@ -74,6 +74,8 @@ export interface InvariantThresholds {
   readonly seatMinSample: number;
   /** A gating run with no job counts as stalled only after this many minutes of gating. */
   readonly missingJobGraceMinutes: number;
+  /** A gate queued for a host slot counts as stalled only after this many minutes of waiting. */
+  readonly slotWaitMaxMinutes: number;
   /** INV10: an active run that records no worktree counts as a phantom only after this many minutes in its state. */
   readonly phantomRunGraceMinutes: number;
   /** INV11: the median duration (seconds) of the last `slowPassWindow` passes above which the check fails. */
@@ -103,6 +105,7 @@ export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
   driverLeaseLapseMinutes: 15,
   seatMinSample: 10,
   missingJobGraceMinutes: 2,
+  slotWaitMaxMinutes: 60,
   phantomRunGraceMinutes: PHANTOM_GRACE_MINUTES_DEFAULT,
   slowPassP50Seconds: 120,
   slowPassMaxSeconds: 900,
@@ -119,6 +122,8 @@ export interface InvariantSnapshot {
       readonly runId: string;
       readonly gatingSinceIso: string;
       readonly jobPresent: boolean;
+      /** True when the run's gate is queued for a host gate slot (INV1S). */
+      readonly waitingForSlot?: boolean;
     }[]
   >;
   readonly worktreeCapacity: InvariantProbe<{
@@ -255,6 +260,7 @@ const MALFORMED: Outcome = {
   verdict: "unknown",
   evidence: ["refusal:malformed-field"],
 };
+const RESERVED_GATING_KEYS = ["__proto__", "constructor", "prototype"] as const;
 const UNAVAILABLE: Outcome = {
   verdict: "unknown",
   evidence: ["refusal:probe-unavailable"],
@@ -308,19 +314,34 @@ function inv1(p: unknown, t: Thresholds, nowMs: number): Outcome {
   if (!Array.isArray(p)) return MALFORMED;
   let stalled = 0;
   let noJob = 0;
+  let waiting = 0;
   let oldestStalledMs = 0;
   for (const raw of p as unknown[]) {
     if (!isRec(raw)) return MALFORMED;
+    if (RESERVED_GATING_KEYS.some((key) => Object.hasOwn(raw, key))) return MALFORMED;
     const since = own(raw, "gatingSinceIso");
     const jobPresent = own(raw, "jobPresent");
+    const waitingForSlotPresent = Object.hasOwn(raw, "waitingForSlot");
+    const waitingForSlot = own(raw, "waitingForSlot");
     if (
       typeof own(raw, "runId") !== "string" ||
       !isZonedIsoDateTime(since) ||
-      typeof jobPresent !== "boolean"
+      typeof jobPresent !== "boolean" ||
+      (waitingForSlotPresent && typeof waitingForSlot !== "boolean")
     ) {
       return MALFORMED;
     }
     const ageMs = nowMs - Date.parse(since);
+    if (waitingForSlot === true) {
+      waiting += 1;
+      // A queued gate is not a stall while it can still wait for a slot. It becomes one only when
+      // the slot wait itself passes its own limit.
+      if (ageMs >= t.slotWaitMaxMinutes * 60_000) {
+        stalled += 1;
+        if (ageMs > oldestStalledMs) oldestStalledMs = ageMs;
+      }
+      continue;
+    }
     if (
       ageMs >= t.gatingStallMinutes * 60_000 ||
       (!jobPresent && ageMs >= t.missingJobGraceMinutes * 60_000)
@@ -339,6 +360,7 @@ function inv1(p: unknown, t: Thresholds, nowMs: number): Outcome {
       `min=${t.gatingStallMinCount}`,
       `noJob=${noJob}`,
       `oldestMin=${oldestMin}`,
+      `waitingForSlot=${waiting}`,
     ],
   };
 }
@@ -865,6 +887,7 @@ function readThresholds(raw: unknown): Thresholds | null {
   const leaseLapse = int(pick("driverLeaseLapseMinutes"), 15, 1, 1440);
   const seatMinSample = int(pick("seatMinSample"), 10, 1, 1000);
   const missingJobGrace = int(pick("missingJobGraceMinutes"), 2, 0, 60);
+  const slotWaitMaxMinutes = int(pick("slotWaitMaxMinutes"), 60, 1, 1440);
   const phantomGrace = int(
     pick("phantomRunGraceMinutes"),
     PHANTOM_GRACE_MINUTES_DEFAULT,
@@ -882,6 +905,7 @@ function readThresholds(raw: unknown): Thresholds | null {
     leaseLapse === null ||
     seatMinSample === null ||
     missingJobGrace === null ||
+    slotWaitMaxMinutes === null ||
     phantomGrace === null ||
     slowPassP50Seconds === null ||
     slowPassMaxSeconds === null ||
@@ -922,6 +946,7 @@ function readThresholds(raw: unknown): Thresholds | null {
     driverLeaseLapseMinutes: leaseLapse,
     seatMinSample,
     missingJobGraceMinutes: missingJobGrace,
+    slotWaitMaxMinutes,
     phantomRunGraceMinutes: phantomGrace,
     slowPassP50Seconds,
     slowPassMaxSeconds,

@@ -313,7 +313,7 @@ describe('work-order held (PT1ca)', () => {
     await registerProfile(runtime);
     const refused = await register(runtime, 'wo-secret-1', `packages/${secret}`, ['--now-iso', T0]);
     expect(refused.code).toBe(1);
-    expect(JSON.parse(refused.out)).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(JSON.parse(refused.out)).toEqual({ outcome: 'refused', reason: 'invalid-request', field: 'ownedPaths' });
     expect(refused.out + refused.err).not.toContain(secret);
   });
 
