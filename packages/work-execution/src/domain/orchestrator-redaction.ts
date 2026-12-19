@@ -850,15 +850,17 @@ function readFieldLabel(text: string, valueStart: number): string | null {
       index -= 1;
     }
   }
-  if (text.charAt(index) !== ':' && text.charAt(index) !== '=') {
+  // A label may stand with an operator (`sha: <id>`) or in plain prose directly before the id (`commit <id>`).
+  if (text.charAt(index) === ':' || text.charAt(index) === '=') {
+    index -= 1;
+    while (index >= 0 && (text.charAt(index) === ' ' || text.charAt(index) === '\t')) {
+      index -= 1;
+    }
+    if (text.charAt(index) === '"' || text.charAt(index) === "'") {
+      index -= 1;
+    }
+  } else if (index === valueStart - 1) {
     return null;
-  }
-  index -= 1;
-  while (index >= 0 && (text.charAt(index) === ' ' || text.charAt(index) === '\t')) {
-    index -= 1;
-  }
-  if (text.charAt(index) === '"' || text.charAt(index) === "'") {
-    index -= 1;
   }
   const labelEnd = index + 1;
   while (index >= 0 && /[A-Za-z0-9 _-]/.test(text.charAt(index))) {
@@ -893,7 +895,7 @@ function followsKnownIdPrefix(text: string, valueStart: number): boolean {
 
 /**
  * Applies the long-hex rule. The ONLY runs it leaves are the two declared exceptions: a forty-character value
- * directly labelled as a commit id (`isLabelledCommitId`) and a run that follows a known id prefix
+ * directly labelled as a commit id, with an operator or as `commit <id>` in prose (`isLabelledCommitId`) and a run that follows a known id prefix
  * (`followsKnownIdPrefix`: `run-`, `wo-`, `att-`, `attempt-`). A run after any other character, a letter or digit
  * included, is redacted: a letter in front of the run is not a reason to show it.
  */

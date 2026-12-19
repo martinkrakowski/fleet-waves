@@ -587,7 +587,7 @@ describe('orchestrator redaction of assignments whose value is or starts with a 
           const text = build(name, marker);
           const result = redactOrchestratorText(text, 4096);
           expect(result.text, `${form} ${name} ${marker}`).toBe(text);
-          expect(result.redactions).toBe(0);
+    expect(result.redactions).toBe(0);
         }
       }
     }
@@ -803,6 +803,24 @@ const BOUND_TABLE: Readonly<Record<string, BoundRow>> = {
     ],
   },
 };
+
+describe('orchestrator redaction of real day-state prose', () => {
+  it('keeps 8 KiB of prose with paths, shas, PR numbers, run ids and times readable and reports nothing cut', () => {
+    const sha40 = '0123456789abcdef0123456789abcdef01234567';
+    const line = (index: number): string =>
+      `${String(index).padStart(3, '0')} 2026-12-19T10:${String(index % 60).padStart(2, '0')}:05Z PR #${2300 + index} ` +
+      `head ${sha40.slice(0, 7)} commit ${sha40} run-${'01MA4ZNEDV8GGPC0AY7KTSDWAD'} wo-fleet-v2-ot-domain-2-1219b ` +
+      `edited packages/work-execution/src/domain/orchestrator-redaction.ts, CI green, next: review.\n`;
+    let text = '';
+    for (let index = 0; text.length < 8192; index += 1) {
+      text += line(index);
+    }
+    const result = redactOrchestratorText(text, 20_000);
+    expect(result.truncated).toBe(false);
+    expect(result.redactions).toBe(0);
+    expect(result.text).toBe(text);
+  });
+});
 
 describe('orchestrator redaction scan cost (ratio, not wall clock)', () => {
   const openers = ['://', '"', "'", '=', ':', '%', '@', '://a@', 'TOKEN=', 'password:', 'Bearer ', '/home/', 'a@', '\\', 'ey', '-----BEGIN PRIVATE KEY-----', 'authorization:'];
