@@ -512,13 +512,11 @@ describe('GateSequence read states', () => {
     expect(refused.ok).toBe(false);
   });
 
-  it('reads the supervisor directory as a running or died job', async () => {
+  it('never reads the supervisor reference as an ordinary job, alive or dead', async () => {
     await startReal([command(0, 'sleep 62.07'), command(1, 'true')]);
-    const running = await jobs.poll(readRequest(sequenceSupervisorRef(HASH)));
-    expect(running.state).toBe('running');
+    expect((await jobs.poll(readRequest(sequenceSupervisorRef(HASH)))).state).toBe('unreachable');
     process.kill(supervisorPid(), 'SIGKILL');
     await sleep(300);
-    const died = await jobs.poll(readRequest(sequenceSupervisorRef(HASH)));
-    expect(died.state).toBe('done');
+    expect((await jobs.poll(readRequest(sequenceSupervisorRef(HASH)))).state).toBe('unreachable');
   }, 30_000);
 });
