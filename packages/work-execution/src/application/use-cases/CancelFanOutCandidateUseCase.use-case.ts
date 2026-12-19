@@ -74,8 +74,6 @@ const ALLOWED_REQUEST_KEYS: ReadonlySet<string> = new Set([
   'gracePeriodSeconds',
 ]);
 
-const SIBLING_BRANCH_PATTERN = /^fleet\/run-[0-7][0-9A-HJKMNP-TV-Z]{25}-c[1-2]$/;
-
 interface DecodedRequest {
   readonly runId: string;
   readonly attemptId: string;
@@ -83,6 +81,16 @@ interface DecodedRequest {
   readonly round: number | undefined;
   readonly seatIndex: number | undefined;
   readonly gracePeriodSeconds: number;
+}
+
+/** A recorded path: a non-empty string without a NUL byte. */
+function isRecordedPath(value: unknown): value is string {
+  return typeof value === 'string' && value !== '' && !value.includes('\0');
+}
+
+/** Two paths are the same when they match after trailing slashes are dropped. */
+function samePath(left: string, right: string): boolean {
+  return left.replace(/\/+$/, '') === right.replace(/\/+$/, '');
 }
 
 function isTerminalAttempt(attempt: AttemptRecord): boolean {
@@ -137,19 +145,39 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
       return { outcome: 'refused', reason: 'not-fan-out-candidate' };
     }
 
-    const primaryBranch = run.branchName ?? `fleet/${run.runId}`;
-    const candidateBranch = attempt.fanOutBranch ?? primaryBranch;
-    const candidateBranchPattern = new RegExp(`^fleet/${decoded.runId}(?:-c[1-2])?$`);
-    if (!candidateBranchPattern.test(candidateBranch)) {
-      return { outcome: 'refused', reason: 'not-fan-out-candidate' };
+    // The winner's record is read before anything is touched: a winner that cannot be read, or that the run does not
+    // list, leaves nothing to compare the candidate against, so the answer is a refusal and nothing is changed.
+    const winner = run.attemptIds.includes(winnerAttemptId)
+      ? await this.deps.attemptRepo.findAttemptById(winnerAttemptId)
+      : null;
+    if (winner === null || !isRecordedPath(winner.worktreePath)) {
+      return { outcome: 'refused', reason: 'winner-unreadable' };
     }
 
-    const siblingBranch =
-      candidateBranch !== primaryBranch &&
-      candidateBranch !== `fleet/${run.runId}` &&
-      SIBLING_BRANCH_PATTERN.test(candidateBranch)
-        ? candidateBranch
-        : null;
+    // The candidate must name its own sibling branch and its own path. A record without a branch is never read as
+    // the primary branch, and a branch or path shared with the winner or the primary is never removed.
+    const candidateBranch = attempt.fanOutBranch;
+    if (typeof candidateBranch !== 'string' || candidateBranch === '') {
+      return { outcome: 'refused', reason: 'candidate-branch-unrecorded' };
+    }
+    const primaryBranch = run.branchName ?? `fleet/${run.runId}`;
+    if (
+      candidateBranch === primaryBranch ||
+      candidateBranch === `fleet/${run.runId}` ||
+      candidateBranch === winner.fanOutBranch
+    ) {
+      return { outcome: 'refused', reason: 'candidate-shares-winner-or-primary' };
+    }
+    if (candidateBranch !== `fleet/${run.runId}-c1` && candidateBranch !== `fleet/${run.runId}-c2`) {
+      return { outcome: 'refused', reason: 'not-fan-out-candidate' };
+    }
+    if (!isRecordedPath(attempt.worktreePath)) {
+      return { outcome: 'refused', reason: 'candidate-path-unrecorded' };
+    }
+    if (samePath(attempt.worktreePath, winner.worktreePath)) {
+      return { outcome: 'refused', reason: 'candidate-shares-winner-or-primary' };
+    }
+    const siblingBranch: string = candidateBranch;
 
     const workOrder = await this.deps.workOrderRepo.findWorkOrderById(run.workOrderId);
     if (workOrder === null) {
@@ -176,6 +204,10 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
     if (clone === undefined) {
       return { outcome: 'refused', reason: 'clone-not-found' };
     }
+    // The primary checkout is the project clone itself; a candidate recorded there is never removed.
+    if (samePath(attempt.worktreePath, clone.path)) {
+      return { outcome: 'refused', reason: 'candidate-shares-winner-or-primary' };
+    }
 
     // Preflight the workspace cleanup methods before the first side effect so a
     // missing method answers `not-configured` without having stopped or
@@ -185,7 +217,7 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
       return { outcome: 'refused', reason: 'not-configured' };
     }
     const deleteBranch = this.deps.workspace.deleteSiblingBranch;
-    if (siblingBranch !== null && typeof deleteBranch !== 'function') {
+    if (typeof deleteBranch !== 'function') {
       return { outcome: 'refused', reason: 'not-configured' };
     }
 
@@ -299,12 +331,7 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
       };
     }
 
-    if (siblingBranch !== null) {
-      // Unreachable here (preflighted before any side effect) — kept to narrow
-      // the optional method reference for the type-checker.
-      if (typeof deleteBranch !== 'function') {
-        return { outcome: 'refused', reason: 'not-configured' };
-      }
+    {
       const branchResult = await deleteBranch.call(this.deps.workspace, {
         clonePath: clone.path,
         runId: run.runId,
@@ -331,7 +358,7 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
       attemptId: decoded.attemptId,
       capacityReleased: true,
       worktreeRemoved: true,
-      branchDeleted: siblingBranch !== null,
+      branchDeleted: true,
       deletedBranch: siblingBranch,
     };
   }

@@ -112,6 +112,8 @@ interface Fixture {
 interface FixtureOptions {
   readonly run?: Partial<LaneRunRecord>;
   readonly attempt?: Partial<AttemptRecord>;
+  readonly winner?: Partial<AttemptRecord> | null;
+  readonly clone?: { readonly path: string; readonly worktreeRoot: string };
   readonly stopResult?: StopAttemptResult;
   readonly cancelResult?: CancelPreparedAttemptResult;
   readonly removeResult?: RemoveFanOutCandidateWorktreeResult;
@@ -173,7 +175,7 @@ function storedLaneRun(overrides: Partial<LaneRunRecord> = {}): LaneRunRecord {
       review: null,
     },
     round: 0,
-    attemptIds: [FAKE_ATTEMPT_ID],
+    attemptIds: [FAKE_ATTEMPT_ID, FAKE_WINNER_ATTEMPT_ID],
     prNumber: null,
     parked: null,
     parkCount: 0,
@@ -239,6 +241,18 @@ function makeFixture(options: FixtureOptions = {}): Fixture {
   };
 
   const attempts = new Map<string, AttemptRecord>([[attempt.id, attempt]]);
+  if (options.winner !== null) {
+    attempts.set(
+      FAKE_WINNER_ATTEMPT_ID,
+      storedAttempt({
+        id: FAKE_WINNER_ATTEMPT_ID,
+        worktreePath: '/lanes/attempt-winner',
+        fanOutRole: 'winner',
+        fanOutBranch: `fleet/${FAKE_RUN_ID}`,
+        ...options.winner,
+      }),
+    );
+  }
   const attemptFindCalls: string[] = [];
   const attemptRepo: AttemptRepositoryFake = {
     attempts,
@@ -261,7 +275,9 @@ function makeFixture(options: FixtureOptions = {}): Fixture {
     },
   };
 
-  const profile = storedProfile();
+  const profile = storedProfile(
+    options.clone === undefined ? {} : { clones: { 'host-1': options.clone } },
+  );
   const profiles = new Map<string, ProjectProfileView>([[profile.projectId, profile]]);
   const profileReadCalls: string[] = [];
   const profileRead: ProfileReadFake = {
@@ -424,6 +440,10 @@ function expectRefused(
     | 'attempt-missing'
     | 'cannot-cancel-winner'
     | 'not-fan-out-candidate'
+    | 'winner-unreadable'
+    | 'candidate-branch-unrecorded'
+    | 'candidate-path-unrecorded'
+    | 'candidate-shares-winner-or-primary'
     | 'stop-refused'
     | 'attempt-redispatched'
     | 'no-recorded-host'
@@ -434,6 +454,14 @@ function expectRefused(
     | 'not-configured',
 ): void {
   expect(result).toEqual({ outcome: 'refused', reason });
+}
+
+function expectNothingTouched(fixture: Fixture): void {
+  expect(fixture.stopAttempt.calls).toHaveLength(0);
+  expect(fixture.cancelPreparedAttempt.calls).toHaveLength(0);
+  expect(fixture.journal.releaseCalls).toHaveLength(0);
+  expect(fixture.workspace.removeCalls).toHaveLength(0);
+  expect(fixture.workspace.deleteCalls).toHaveLength(0);
 }
 
 describe('CancelFanOutCandidateUseCase', () => {
@@ -476,6 +504,7 @@ describe('CancelFanOutCandidateUseCase', () => {
   });
 
   it('loser cancellation keeps fleet/<runId> when candidate 0 is the loser', async () => {
+    // A candidate recorded on the primary branch is refused as a whole: nothing is stopped, released, removed or deleted.
     const fixture = makeFixture();
     fixture.attemptRepo.attempts.set(
       FAKE_ATTEMPT_ID,
@@ -484,13 +513,8 @@ describe('CancelFanOutCandidateUseCase', () => {
 
     const result = await fixture.useCase.cancelFanOutCandidate(request());
 
-    expect(result.outcome).toBe('cancelled');
-    expect(result).toMatchObject({
-      branchDeleted: false,
-      deletedBranch: null,
-    });
-    expect(fixture.workspace.removeCalls[0]?.expectedBranch).toBe(`fleet/${FAKE_RUN_ID}`);
-    expect(fixture.workspace.deleteCalls).toHaveLength(0);
+    expectRefused(result, 'candidate-shares-winner-or-primary');
+    expectNothingTouched(fixture);
   });
 
   it('still-running or unknown stop leaves slot held, worktree intact, and branch intact', async () => {
@@ -730,6 +754,124 @@ describe('CancelFanOutCandidateUseCase', () => {
     expect(branchResult).toEqual({
       outcome: 'unknown',
       attemptId: FAKE_ATTEMPT_ID,
+      reason: 'branch-delete-unconfirmed',
+    });
+  });
+  it('refuses a record that names no fan-out branch instead of reading it as the primary branch', async () => {
+    for (const fanOutBranch of [undefined, null, '', 42]) {
+      const fixture = makeFixture({ attempt: { fanOutBranch: fanOutBranch as unknown as string } });
+      expectRefused(await fixture.useCase.cancelFanOutCandidate(request()), 'candidate-branch-unrecorded');
+      expectNothingTouched(fixture);
+    }
+  });
+
+  it('refuses a candidate whose path is the winner path, the primary clone, or not recorded', async () => {
+    const sameAsWinner = makeFixture({ attempt: { worktreePath: '/lanes/attempt-winner' } });
+    expectRefused(await sameAsWinner.useCase.cancelFanOutCandidate(request()), 'candidate-shares-winner-or-primary');
+    const sameWithSlash = makeFixture({ attempt: { worktreePath: '/lanes/attempt-winner/' } });
+    expectRefused(await sameWithSlash.useCase.cancelFanOutCandidate(request()), 'candidate-shares-winner-or-primary');
+    const primaryClone = makeFixture({ attempt: { worktreePath: '/clones/proj-1' } });
+    expectRefused(await primaryClone.useCase.cancelFanOutCandidate(request()), 'candidate-shares-winner-or-primary');
+    for (const worktreePath of ['', undefined, null, 7]) {
+      const unrecorded = makeFixture({ attempt: { worktreePath: worktreePath as unknown as string } });
+      expectRefused(await unrecorded.useCase.cancelFanOutCandidate(request()), 'candidate-path-unrecorded');
+      expectNothingTouched(unrecorded);
+    }
+    for (const fixture of [sameAsWinner, sameWithSlash, primaryClone]) {
+      expectNothingTouched(fixture);
+    }
+  });
+
+  it('refuses a candidate that shares the winner branch or sits on a branch that is not its own sibling', async () => {
+    const sharesWinner = makeFixture({ winner: { fanOutBranch: `fleet/${FAKE_RUN_ID}-c1` } });
+    expectRefused(await sharesWinner.useCase.cancelFanOutCandidate(request()), 'candidate-shares-winner-or-primary');
+    const outsideSiblings = makeFixture({ attempt: { fanOutBranch: `fleet/${FAKE_RUN_ID}-c3` } });
+    expectRefused(await outsideSiblings.useCase.cancelFanOutCandidate(request()), 'not-fan-out-candidate');
+    expectNothingTouched(sharesWinner);
+    expectNothingTouched(outsideSiblings);
+  });
+
+  it('refuses when the winner cannot be read, is not in the run, or records no path', async () => {
+    const missingWinner = makeFixture({ winner: null });
+    expectRefused(await missingWinner.useCase.cancelFanOutCandidate(request()), 'winner-unreadable');
+    const notInRun = makeFixture({ run: { attemptIds: [FAKE_ATTEMPT_ID] } });
+    expectRefused(await notInRun.useCase.cancelFanOutCandidate(request()), 'winner-unreadable');
+    const noPath = makeFixture({ winner: { worktreePath: '' } });
+    expectRefused(await noPath.useCase.cancelFanOutCandidate(request()), 'winner-unreadable');
+    for (const fixture of [missingWinner, notInRun, noPath]) {
+      expectNothingTouched(fixture);
+    }
+  });
+
+  it('passes the candidate own branch to the removal and refuses, leaving the branch, when the worktree on disk is on another branch', async () => {
+    const fixture = makeFixture({ removeResult: { outcome: 'refused', reason: 'branch-mismatch' } });
+    const result = await fixture.useCase.cancelFanOutCandidate(request());
+    expectRefused(result, 'worktree-refused');
+    expect(fixture.workspace.removeCalls).toHaveLength(1);
+    expect(fixture.workspace.removeCalls[0]).toMatchObject({
+      expectedBranch: `fleet/${FAKE_RUN_ID}-c1`,
+      worktreePath: '/lanes/attempt-1',
+    });
+    expect(fixture.workspace.deleteCalls).toHaveLength(0);
+    for (const reason of ['detached', 'locked', 'not-a-worktree', 'git-refused', 'invalid-request'] as const) {
+      const other = makeFixture({ removeResult: { outcome: 'refused', reason } });
+      expectRefused(await other.useCase.cancelFanOutCandidate(request()), 'worktree-refused');
+      expect(other.workspace.deleteCalls).toHaveLength(0);
+    }
+  });
+
+  it('refuses an unknown run and an attempt that is not in the run, with nothing touched', async () => {
+    const noRun = makeFixture();
+    expectRefused(
+      await noRun.useCase.cancelFanOutCandidate(request({ runId: 'run-01ARZ3NDEKTSV4RRFFQ69G5FAW' })),
+      'run-not-found',
+    );
+    expectNothingTouched(noRun);
+    const foreign = makeFixture();
+    expectRefused(
+      await foreign.useCase.cancelFanOutCandidate(request({ attemptId: 'attempt-foreign' })),
+      'attempt-not-in-run',
+    );
+    expectNothingTouched(foreign);
+    const missing = makeFixture();
+    missing.attemptRepo.attempts.delete(FAKE_ATTEMPT_ID);
+    expectRefused(await missing.useCase.cancelFanOutCandidate(request()), 'attempt-missing');
+    expectNothingTouched(missing);
+  });
+
+  it('answers stop-refused for a refused stop on a live attempt and cleans nothing', async () => {
+    const stopRefused = makeFixture({ stopResult: { outcome: 'refused', reason: 'attempt-terminal' } as unknown as StopAttemptResult });
+    expectRefused(await stopRefused.useCase.cancelFanOutCandidate(request()), 'stop-refused');
+    expect(stopRefused.stopAttempt.calls).toHaveLength(1);
+    expect(stopRefused.journal.releaseCalls).toHaveLength(0);
+    expect(stopRefused.workspace.removeCalls).toHaveLength(0);
+    expect(stopRefused.workspace.deleteCalls).toHaveLength(0);
+
+    const cancelRefused = makeFixture({ cancelResult: { outcome: 'refused', reason: 'attempt-started' } as unknown as CancelPreparedAttemptResult });
+    cancelRefused.attemptRepo.attempts.set(FAKE_ATTEMPT_ID, storedAttempt({ state: 'intent-recorded' }));
+    expectRefused(await cancelRefused.useCase.cancelFanOutCandidate(request()), 'stop-refused');
+    expect(cancelRefused.workspace.removeCalls).toHaveLength(0);
+  });
+
+  it('answers unknown, keeps the branch and completes on retry after a partial cleanup', async () => {
+    const partial = makeFixture({ removeResult: { outcome: 'partial', detail: 'directory-present' } });
+    expect(await partial.useCase.cancelFanOutCandidate(request())).toEqual({
+      outcome: 'unknown',
+      attemptId: FAKE_ATTEMPT_ID,
+      reason: 'worktree-removal-unconfirmed',
+    });
+    expect(partial.workspace.deleteCalls).toHaveLength(0);
+    // The retry: the worktree is gone, the branch deletion is still owed.
+    const retry = makeFixture({
+      attempt: { state: 'cancelled' },
+      removeResult: { outcome: 'already-removed' },
+      holdCapacity: false,
+    });
+    expect(await retry.useCase.cancelFanOutCandidate(request())).toMatchObject({ outcome: 'cancelled', branchDeleted: true });
+    expect(retry.stopAttempt.calls).toHaveLength(0);
+    const branchUnknown = makeFixture({ deleteResult: { outcome: 'unknown', reason: 'host unreachable' } });
+    expect(await branchUnknown.useCase.cancelFanOutCandidate(request())).toMatchObject({
+      outcome: 'unknown',
       reason: 'branch-delete-unconfirmed',
     });
   });
