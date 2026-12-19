@@ -6,6 +6,8 @@
  * inspection cannot change anything.
  */
 
+import type { ParkCauses, ParkCausesReader, ParkCausesView } from '../../domain/park-causes.js';
+import { parkCausesStateOf, parkReasonHasCauses, UNREADABLE_CAUSES } from '../../domain/park-causes.js';
 import { ESCALATION_REFUSAL_PARK_REASONS, escalationRefusalOf, latestParkedConductId, parkLabelOf } from '../../domain/park-label.js';
 import type {
   CrashedStartView,
@@ -98,6 +100,8 @@ export interface InspectLaneRunsDependencies {
   readonly workOrderRepo?: Pick<WorkOrderRepositoryPort, 'listWorkOrdersByProject'>;
   /** CB52: minutes before a run-less approved order is reported stale, for information only (default 360). */
   readonly staleApprovedGraceMinutes?: number;
+  /** Reads a parked run's causes from its journal; optional so unwired callers keep today's shape (no causes). */
+  readonly parkCauses?: ParkCausesReader;
 }
 
 /** CB52: the stale run-less approved work orders; empty when unwired or unreadable (status stays read-only). */
@@ -282,6 +286,27 @@ function parkRefusalDetailOf(record: LaneRunRecord, entries: readonly LaneRunJou
   return latestHeadRefusalDetail(qualifierResultEntries(entries, record.runId, parked.qualifier));
 }
 
+/** The park's causes view for a parked run of a reason that carries them, else null; a throwing reader reads unreadable. */
+function parkCausesViewOf(
+  deps: InspectLaneRunsDependencies,
+  record: LaneRunRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
+): ParkCausesView | null {
+  const parked = record.parked;
+  if (parked === null || !parkReasonHasCauses(parked.reason)) {
+    return null;
+  }
+  let read: ParkCauses | null = null;
+  if (deps.parkCauses !== undefined) {
+    try {
+      read = deps.parkCauses(entries, record.runId, record.round);
+    } catch {
+      read = UNREADABLE_CAUSES;
+    }
+  }
+  return { ...(read ?? { readable: true, causes: [], escalation: null }), state: parkCausesStateOf(read) };
+}
+
 /**
  * The run's seat escalation (R7b3). Null when the journal holds no
  * escalation-seat marker for this run, or when the recorded seat is not a
@@ -327,6 +352,7 @@ async function statusViewOf(
   const pendingIntent = laneRunJournalPendingIntent(entries, record.runId);
   const reviewFindings = await blockedReviewFindings(deps, record);
   const parkDetail = parkRefusalDetailOf(record, entries);
+  const parkCauses = parkCausesViewOf(deps, record, entries);
   const state = laneRunJournalState(entries, record.runId);
   const latestAttemptId = record.attemptIds.length === 0 ? null : record.attemptIds[record.attemptIds.length - 1]!;
   const gating = await gatingViewOf(deps, state, latestAttemptId);
@@ -342,6 +368,7 @@ async function statusViewOf(
     parked: record.parked,
     reviewFindings,
     ...(parkDetail !== null ? { parkDetail } : {}),
+    ...(parkCauses !== null ? { parkCauses } : {}),
     parkCount: record.parkCount,
     // CRI C8: the label rides with a parked run only, derived from the journal.
     ...(record.parked !== null ? { parkLabel: parkLabelOf(entries, record.runId) } : {}),

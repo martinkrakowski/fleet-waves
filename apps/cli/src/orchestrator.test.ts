@@ -1,5 +1,5 @@
 import { getEventListeners } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -567,16 +567,47 @@ describe('orchestrator CLI', () => {
         orchestratorSessionRepository: new OrchestratorSessionRepositoryAdapter({ stateDir: join(stateDir, 'third') }),
         orchestratorRequestRepository: requests,
       });
+      const listenersBefore = process.listenerCount('SIGINT');
       const pending = run(['attach', '--kind', 'agy', '--interval', '60s'], sigintRuntime, {
         now,
         newOrchestratorId: () => '01FIXTUREAAAAAAAAAAAAAAAAA',
         hostName: 'fixture-host',
       });
-      setTimeout(() => process.emit('SIGINT'), 50);
-      const interrupted = await pending;
+      // The signal is sent once `attach` has registered its SIGINT listener, never on a timer: under load the
+      // command's own store reads can take longer than any fixed delay, and a signal sent before the listener
+      // exists is lost (the real sleep would then run for the whole 60 s interval).
+      // The wait ends early, and fails with the command's own result, if `attach` finishes or rejects without ever
+      // registering the listener; the bound below only keeps a command that neither registers nor ends from
+      // hanging the test.
+      let ended: { readonly result: Awaited<typeof pending> } | { readonly error: unknown } | null = null;
+      const watched = pending.then(
+        (result) => {
+          ended = { result };
+          return result;
+        },
+        (error: unknown) => {
+          ended = { error };
+          throw error;
+        },
+      );
+      watched.catch(() => undefined);
+      const waitBoundMs = 20_000;
+      const waitStarted = Date.now();
+      while (process.listenerCount('SIGINT') <= listenersBefore) {
+        if (ended !== null) {
+          throw new Error(`attach ended before registering a SIGINT listener: ${JSON.stringify(ended)}`);
+        }
+        if (Date.now() - waitStarted > waitBoundMs) {
+          throw new Error('attach registered no SIGINT listener within the wait bound');
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      process.emit('SIGINT');
+      const interrupted = await watched;
       expect(interrupted.code).toBe(0);
       expect(JSON.parse(interrupted.stdout.trim())).toMatchObject({ outcome: 'detached', reason: 'stopped' });
-    });
+      // The explicit limit is above the wait bound, so a command that never registers fails with the message above.
+    }, 30_000);
 
     it('abortableSleep resolves immediately on abort and removes its timer and listener', async () => {
       const controller = new AbortController();
@@ -754,6 +785,71 @@ describe('orchestrator CLI', () => {
       expect(JSON.parse(conflicted.stdout)).toMatchObject({ outcome: 'refused', orchestratorId: ORCH_ID });
       expect(saves).toBe(5);
       expect((await fresh.get(ORCH_ID))?.session.status).toBe('retired');
+    });
+  });
+
+  describe('optional role and topics keys', () => {
+    const shadow = (): OrchestratorSessionRecord =>
+      sessionRecord({
+        orchestratorId: 'orch-01FIXTUREBBBBBBBBBBBBBBBBB',
+        host: 'fixture-host-two',
+        projects: ['fixture-project'],
+        role: 'shadow',
+        topics: ['gate-failed', 'run-parked'],
+      });
+
+    it('an observer session is stored without role and topics (an older build reads it), and an old row without them lists through the CLI', async () => {
+      const old = sessionRecord();
+      await sessions.save(old, 0);
+      const raw = readFileSync(join(stateDir, 'orchestrators.json'), 'utf8');
+      expect(raw).not.toContain('"role"');
+      expect(raw).not.toContain('"topics"');
+      const listed = await run(['status'], realRuntime());
+      expect(listed.code).toBe(0);
+      const entries = (JSON.parse(listed.stdout) as { sessions: { session: Record<string, unknown> }[] }).sessions;
+      expect(entries).toHaveLength(1);
+      expect(entries[0]?.session).toMatchObject({ role: 'observer', topics: [] });
+      // A record with the keys and one without them both pass the CLI reader.
+      const withoutKeys = Object.fromEntries(
+        Object.entries(old).filter(([key]) => key !== 'role' && key !== 'topics'),
+      );
+      expect(snapshotSessionRecord(withoutKeys)).toEqual(old);
+      expect(snapshotSessionRecord(old)).toEqual(old);
+    });
+
+    it('a shadow with topics is stored with both keys', async () => {
+      await sessions.save(shadow(), 0);
+      const raw = readFileSync(join(stateDir, 'orchestrators.json'), 'utf8');
+      expect(raw).toContain('"role": "shadow"');
+      expect(raw).toContain('"gate-failed"');
+    });
+
+    it('a record with role and topics is listed, kept through attach (heartbeat and retire), and read back unchanged', async () => {
+      await sessions.save(shadow(), 0);
+      const listed = await run(['status'], realRuntime());
+      expect(listed.code).toBe(0);
+      const entry = (JSON.parse(listed.stdout) as { sessions: { session: Record<string, unknown> }[] }).sessions[0];
+      expect(entry?.session).toMatchObject({ role: 'shadow', topics: ['gate-failed', 'run-parked'] });
+
+      await seedRequest();
+      const attached = await run(['attach', '--kind', 'agy', '--once', '--project', 'fixture-project'], realRuntime());
+      expect(attached.code).toBe(0);
+      const after = await sessions.get('orch-01FIXTUREBBBBBBBBBBBBBBBBB');
+      expect(after?.session).toMatchObject({ role: 'shadow', topics: ['gate-failed', 'run-parked'] });
+      // The attached (observer) session was heartbeated and retired through the CLI.
+      const own = await sessions.get(ORCH_ID);
+      expect(own?.session).toMatchObject({ status: 'retired', role: 'observer', topics: [] });
+    });
+
+    it('the CLI reader allows exactly the domain keys: an unknown role, an unknown key and a bad topic are refused', () => {
+      expect(snapshotSessionRecord(shadow())).toEqual(shadow());
+      expect(snapshotSessionRecord({ ...shadow(), role: 'owner' })).toBeNull();
+      expect(snapshotSessionRecord({ ...shadow(), topics: ['not-a-topic'] })).toBeNull();
+      expect(snapshotSessionRecord({ ...shadow(), topics: ['gate-failed', 'gate-failed'] })).toBeNull();
+      expect(snapshotSessionRecord({ ...shadow(), extra: 1 })).toBeNull();
+      const withGetter = { ...sessionRecord() };
+      Object.defineProperty(withGetter, 'topics', { enumerable: true, get: () => [] });
+      expect(snapshotSessionRecord(withGetter)).toBeNull();
     });
   });
 

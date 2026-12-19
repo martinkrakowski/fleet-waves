@@ -529,6 +529,36 @@ describe('policy.conductor (K2)', () => {
     expect(conductorRevision(resolveConductorPolicy(reversed.policy))).toBe('ed656a35e15c');
   });
 
+  it('does not change the revision with the order of autoLandClasses, and a one-class list still differs from the default', () => {
+    const revisionOf = (autoLandClasses: readonly string[]): string =>
+      conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, autoLandClasses } } as never));
+    expect(revisionOf(['tier-2', 'tier-1'])).toBe(revisionOf(['tier-1', 'tier-2']));
+    expect(revisionOf(['tier-1', 'tier-2'])).not.toBe('ed656a35e15c');
+    expect(revisionOf(['tier-1'])).not.toBe(revisionOf(['tier-1', 'tier-2']));
+    expect(revisionOf(['tier-1'])).not.toBe('ed656a35e15c');
+    expect(revisionOf(['tier-1'])).toBe('2a366a9c15df');
+    expect(revisionOf(['tier-1', 'tier-2'])).toBe('d4c4eaa31ba3');
+    // The default (no class) keeps today's revision.
+    expect(revisionOf([])).toBe('ed656a35e15c');
+  });
+
+  it('hashes the auto-landing classes from a copy: the policy and the array it holds keep the order as written', () => {
+    const resolved = resolveConductorPolicy({ conductor: { enabled: true, autoLandClasses: ['tier-1', 'tier-2'] } } as never);
+    const sortedRevision = conductorRevision(resolved);
+    for (const frozen of [true, false]) {
+      const classes: ('tier-1' | 'tier-2')[] = ['tier-2', 'tier-1'];
+      if (frozen) {
+        Object.freeze(classes);
+      }
+      const policy = { ...resolved, autoLandClasses: classes };
+      expect(conductorRevision(policy), frozen ? 'frozen array' : 'plain array').toBe(sortedRevision);
+      // The array was neither sorted in place nor replaced.
+      expect(policy.autoLandClasses).toBe(classes);
+      expect([...classes]).toEqual(['tier-2', 'tier-1']);
+      expect(Object.isFrozen(classes)).toBe(frozen);
+    }
+  });
+
   it('changes the revision when any field changes', () => {
     const base = 'ed656a35e15c';
     expect(
@@ -783,6 +813,229 @@ describe('policy.conductor.ciFixRounds (CB41)', () => {
       }
     }
     expect(resolveConductorPolicy({ conductor: { enabled: true, ciFixRounds: 3 } } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+  });
+});
+
+describe('policy.conductor escalation policy keys', () => {
+  it('defaults escalationTriage off, escalationCostCapUsd null and autoLandClasses empty', () => {
+    expect(DEFAULT_CONDUCTOR_POLICY.escalationTriage).toBe('off');
+    expect(DEFAULT_CONDUCTOR_POLICY.escalationCostCapUsd).toBeNull();
+    expect(DEFAULT_CONDUCTOR_POLICY.autoLandClasses).toEqual([]);
+    expect(Object.isFrozen(DEFAULT_CONDUCTOR_POLICY.autoLandClasses)).toBe(true);
+
+    const resolved = resolveConductorPolicy({ conductor: { enabled: true } } as never);
+    expect(resolved.escalationTriage).toBe('off');
+    expect(resolved.escalationCostCapUsd).toBeNull();
+    expect(resolved.autoLandClasses).toEqual([]);
+    expect(Object.isFrozen(resolved.autoLandClasses)).toBe(true);
+    expect(resolveConductorPolicy(undefined).autoLandClasses).not.toBe(
+      DEFAULT_CONDUCTOR_POLICY.autoLandClasses,
+    );
+  });
+
+  it('parses and resolves each valid value of the three new keys', () => {
+    const validValues: readonly unknown[] = [
+      { escalationTriage: 'off' },
+      { escalationTriage: 'on' },
+      { escalationCostCapUsd: null },
+      { escalationCostCapUsd: 0.5 },
+      { escalationCostCapUsd: 3 },
+      { escalationCostCapUsd: 50 },
+      { autoLandClasses: [] },
+      { autoLandClasses: ['tier-1'] },
+      { autoLandClasses: ['tier-2'] },
+      { autoLandClasses: ['tier-1', 'tier-2'] },
+    ];
+
+    for (const value of validValues) {
+      const parsed = parseV2Fixture(withConductor({ enabled: true, ...(value as object) }));
+      const resolved = resolveConductorPolicy(parsed.policy);
+      if ('escalationTriage' in (value as object)) {
+        expect(resolved.escalationTriage).toBe((value as { escalationTriage: string }).escalationTriage);
+      }
+      if ('escalationCostCapUsd' in (value as object)) {
+        expect(resolved.escalationCostCapUsd).toBe(
+          (value as { escalationCostCapUsd: number | null }).escalationCostCapUsd,
+        );
+      }
+      if ('autoLandClasses' in (value as object)) {
+        expect(resolved.autoLandClasses).toEqual(
+          (value as { autoLandClasses: readonly string[] }).autoLandClasses,
+        );
+      }
+    }
+  });
+
+  it('refuses an invalid escalationTriage and falls back to the default policy', () => {
+    for (const value of [true, 1, null, 'ON', '', undefined]) {
+      const result = parseInstallation(withConductor({ enabled: true, escalationTriage: value }));
+      expect(result).toEqual({
+        ok: false,
+        errors: ['policy.conductor.escalationTriage: must be one of off, on'],
+      });
+      expect(
+        resolveConductorPolicy({ conductor: { enabled: true, escalationTriage: value } } as never),
+      ).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
+
+    let getterRan = false;
+    const withGetter = { enabled: true };
+    Object.defineProperty(withGetter, 'escalationTriage', {
+      enumerable: true,
+      get: () => {
+        getterRan = true;
+        return 'on';
+      },
+    });
+    expect(parseInstallation(withConductor(withGetter))).toEqual({
+      ok: false,
+      errors: ['policy.conductor.escalationTriage: must be one of off, on'],
+    });
+    expect(resolveConductorPolicy({ conductor: withGetter } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    expect(getterRan).toBe(false);
+  });
+
+  it('refuses an out-of-bounds or non-finite escalationCostCapUsd', () => {
+    for (const value of [
+      '3',
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      -1,
+      0,
+      0.49,
+      50.01,
+      undefined,
+    ]) {
+      const result = parseInstallation(withConductor({ enabled: true, escalationCostCapUsd: value }));
+      expect(result).toEqual({
+        ok: false,
+        errors: ['policy.conductor.escalationCostCapUsd: must be a finite number 0.5..50 or null'],
+      });
+      expect(
+        resolveConductorPolicy({ conductor: { enabled: true, escalationCostCapUsd: value } } as never),
+      ).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
+
+    let getterRan = false;
+    const withGetter = { enabled: true };
+    Object.defineProperty(withGetter, 'escalationCostCapUsd', {
+      enumerable: true,
+      get: () => {
+        getterRan = true;
+        return 3;
+      },
+    });
+    expect(parseInstallation(withConductor(withGetter))).toEqual({
+      ok: false,
+      errors: ['policy.conductor.escalationCostCapUsd: must be a finite number 0.5..50 or null'],
+    });
+    expect(resolveConductorPolicy({ conductor: withGetter } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    expect(getterRan).toBe(false);
+  });
+
+  it('refuses a duplicate, unknown or non-string autoLandClasses element and an array hole', () => {
+    const hole = Array(1);
+    const invalidValues: readonly unknown[] = [
+      'tier-1',
+      { 0: 'tier-1', length: 1 },
+      ['tier-1', 'tier-1'],
+      ['tier-3'],
+      [1],
+      [null],
+      ['tier-1', 'tier-2', 'tier-1'],
+      hole,
+      undefined,
+    ];
+
+    for (const value of invalidValues) {
+      const result = parseInstallation(withConductor({ enabled: true, autoLandClasses: value }));
+      expect(result).toEqual({
+        ok: false,
+        errors: [
+          'policy.conductor.autoLandClasses: must be an array of at most 2 distinct tier-1 or tier-2 strings',
+        ],
+      });
+      expect(
+        resolveConductorPolicy({ conductor: { enabled: true, autoLandClasses: value } } as never),
+      ).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
+
+    let getterRan = false;
+    const withElementGetter = ['tier-1'];
+    Object.defineProperty(withElementGetter, '0', {
+      enumerable: true,
+      get: () => {
+        getterRan = true;
+        return 'tier-1';
+      },
+    });
+    expect(parseInstallation(withConductor({ enabled: true, autoLandClasses: withElementGetter }))).toEqual({
+      ok: false,
+      errors: [
+        'policy.conductor.autoLandClasses: must be an array of at most 2 distinct tier-1 or tier-2 strings',
+      ],
+    });
+    expect(
+      resolveConductorPolicy({
+        conductor: { enabled: true, autoLandClasses: withElementGetter },
+      } as never),
+    ).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    expect(getterRan).toBe(false);
+
+    const proxiedClasses = new Proxy(['tier-1'], {});
+    expect(parseInstallation(withConductor({ enabled: true, autoLandClasses: proxiedClasses }))).toEqual({
+      ok: false,
+      errors: [
+        'policy.conductor.autoLandClasses: must be an array of at most 2 distinct tier-1 or tier-2 strings',
+      ],
+    });
+    expect(
+      resolveConductorPolicy({
+        conductor: { enabled: true, autoLandClasses: proxiedClasses },
+      } as never),
+    ).toEqual(DEFAULT_CONDUCTOR_POLICY);
+  });
+
+  it('keeps the conductor revision unchanged at the defaults and changes it for each non-default', () => {
+    const basePolicy = resolveConductorPolicy({ conductor: { enabled: true } } as never);
+    const base = conductorRevision(basePolicy);
+    expect(canonicalConductorJson(basePolicy)).not.toContain('"escalationTriage"');
+    expect(canonicalConductorJson(basePolicy)).not.toContain('"escalationCostCapUsd"');
+    expect(canonicalConductorJson(basePolicy)).not.toContain('"autoLandClasses"');
+    expect(
+      conductorRevision(
+        resolveConductorPolicy({
+          conductor: {
+            enabled: true,
+            escalationTriage: 'off',
+            escalationCostCapUsd: null,
+            autoLandClasses: [],
+          },
+        } as never),
+      ),
+    ).toBe(base);
+    expect(
+      conductorRevision(
+        resolveConductorPolicy({
+          conductor: { enabled: true, escalationTriage: 'on' },
+        } as never),
+      ),
+    ).not.toBe(base);
+    expect(
+      conductorRevision(
+        resolveConductorPolicy({
+          conductor: { enabled: true, escalationCostCapUsd: 3 },
+        } as never),
+      ),
+    ).not.toBe(base);
+    expect(
+      conductorRevision(
+        resolveConductorPolicy({
+          conductor: { enabled: true, autoLandClasses: ['tier-1'] },
+        } as never),
+      ),
+    ).not.toBe(base);
   });
 });
 

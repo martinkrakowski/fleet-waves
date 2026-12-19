@@ -5,6 +5,7 @@
  * §3.8). It writes nothing.
  */
 
+import type { ParkCausesView } from '../../../domain/park-causes.js';
 import type { LaneRunKeyStep, LaneRunTier } from '../../../domain/lane-run-records.js';
 import type { LaneRunParkRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunParkFindingView } from '../../../domain/park-findings-view.js';
@@ -87,6 +88,12 @@ export interface LaneRunStatusView {
    * The fixed refusal detail of a `step-refused` park (e.g. `worktree-uncommitted`); absent when none.
    */
   readonly parkDetail?: string;
+  /**
+   * The causes of the current park read from the run's journal (closed codes only, newest first, at most
+   * three), plus the refused seat escalation's closed token. Present for a parked run of a reason that carries
+   * causes; its `state` tells a listed cause from none recorded, an unreadable journal and an unwired reader.
+   */
+  readonly parkCauses?: ParkCausesView;
   readonly parkCount: number;
   /** CRI C8: the label of the current park (`unlabelled` until the code or the operator sets one); present only while the run is parked. */
   readonly parkLabel?: ParkLabelView;

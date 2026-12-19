@@ -319,6 +319,70 @@ describe('RM2: review seat fallback after repeated unparseable verdicts', () => 
     expect(harness.reviewRequests.map((request) => request.reviewerModel)).toEqual(['review-model-a', 'review-model-a']);
   });
 
+  it('a seat-busy base key then an unparseable first retry never loops on the used retry key', async () => {
+    const harness = await makeHarness();
+    await conduct(harness, 'brief-check');
+    const seed = async (key: string, reason: string) => {
+      expect((await harness.runJournal.append(laneRunIntentEntry(harness.deps.newUlid(), RUN_ID, key, null, NOW))).outcome).toBe('appended');
+      expect((await harness.runJournal.append(laneRunResultEntry(harness.deps.newUlid(), RUN_ID, key, 'completed', reason as never, NOW))).outcome).toBe('appended');
+    };
+    await seed(reviewKey('brief-check', 0, HEAD12_A), 'seat-busy');
+    await seed(reviewKey('brief-check', 0, HEAD12_A, 1), 'review-unknown');
+    const before = (await harness.runJournal.listForRun(RUN_ID)).length;
+    const seen: string[] = [];
+    for (let pass = 0; pass < 6; pass += 1) {
+      seen.push(JSON.stringify(await advance(harness)));
+    }
+    const after = (await harness.runJournal.listForRun(RUN_ID)).length;
+    // Every pass must either write something (progress) or end in a typed park; six identical silent passes is the loop.
+    const silent = after === before && new Set(seen).size === 1 && !seen[0]!.includes('parked');
+    expect({ silent, last: seen.at(-1) }).toMatchObject({ silent: false });
+    // The base key and /retry1 are spent, so the next key is /retry2 and the review is asked again there.
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries.some((entry) => entry.kind === 'intent' && entry.key === reviewKey('brief-check', 0, HEAD12_A, 2))).toBe(true);
+  });
+
+  it('a duplicate-key refusal of a review intent is never silent: the run parks intent-key-spent', async () => {
+    const harness = await makeHarness();
+    await conduct(harness, 'brief-check');
+    const journal = harness.runJournal;
+    const racing = {
+      listForRun: (runId: string) => journal.listForRun(runId),
+      append: async (...args: Parameters<typeof journal.append>) =>
+        args[0].kind === 'intent' && String(args[0].key).includes('/brief-check/')
+          ? { outcome: 'refused' as const, reason: 'duplicate-key' as const, detail: null }
+          : journal.append(...args),
+    };
+    const deps = { ...harness.deps, runJournal: racing as never };
+    const result = await new AdvanceLaneRunUseCase(deps).advanceLaneRun({
+      runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso: LATER,
+    });
+    expect(result).toMatchObject({ outcome: 'parked', reason: 'intent-key-spent' });
+    expect(harness.reviewRequests).toHaveLength(0);
+  });
+
+  // Busy results are waits, not verdicts: only unparseable verdicts count toward a seat's two-strike cap, however many
+  // retry keys the busy ones used up first.
+  const seedFinal = async (harness: Harness, key: string, reason: string) => {
+    expect((await harness.runJournal.append(laneRunIntentEntry(harness.deps.newUlid(), RUN_ID, key, null, NOW))).outcome).toBe('appended');
+    expect((await harness.runJournal.append(laneRunResultEntry(harness.deps.newUlid(), RUN_ID, key, 'completed', reason as never, NOW))).outcome).toBe('appended');
+  };
+
+  it('busy waits on retry keys never count as unknown verdicts: two real unknowns beyond /retry2 still end the seat', async () => {
+    const harness = await makeHarness();
+    await conduct(harness, 'brief-check');
+    await seedFinal(harness, reviewKey('brief-check', 0, HEAD12_A), 'seat-busy');
+    await seedFinal(harness, reviewKey('brief-check', 0, HEAD12_A, 1), 'seat-busy');
+    await seedFinal(harness, reviewKey('brief-check', 0, HEAD12_A, 2), 'review-unknown');
+    // One unknown so far: the seat is asked once more, on the next free key.
+    const second = await advance(harness);
+    expect(second).toMatchObject({ outcome: 'acted', step: 'brief-check', key: reviewKey('brief-check', 0, HEAD12_A, 3), reasonCode: 'review-unknown' });
+    // The second unknown ends the seat: the next review goes to the next eligible seat.
+    const third = await advance(harness);
+    expect(third).toMatchObject({ outcome: 'acted', step: 'brief-check', key: reviewKey('brief-check', 2, HEAD12_A) });
+    expect(harness.reviewRequests.map((request) => request.reviewerModel)).toEqual(['review-model-a', 'review-model-b']);
+  });
+
   it('exhausting every eligible seat parks ambiguous and never asks the implementer-family seat', async () => {
     const harness = await makeHarness();
     await conduct(harness, 'brief-check');

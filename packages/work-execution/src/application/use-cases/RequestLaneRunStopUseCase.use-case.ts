@@ -24,10 +24,12 @@ import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import {
+  LANE_RUN_KEY_VIAS,
   laneRunStopForceKey,
   laneRunStopKey,
   REQUEST_ID_PATTERN,
 } from '../../domain/lane-run-keys.js';
+import type { LaneRunKeyVia } from '../../domain/lane-run-keys.js';
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import { LANE_RUN_JOURNAL_ENTRY_VERSION } from '../../domain/lane-run-journal.js';
 import { LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunState.vo.js';
@@ -75,7 +77,7 @@ function validatedRequest(
     return { ok: false };
   }
   const via = snapshot.via;
-  if (via !== 'cli' && via !== 'web') {
+  if (typeof via !== 'string' || !(LANE_RUN_KEY_VIAS as readonly string[]).includes(via)) {
     return { ok: false };
   }
   const expectedRevision = snapshot.expectedRevision;
@@ -98,7 +100,7 @@ function validatedRequest(
     request: {
       runId,
       mode,
-      via,
+      via: via as LaneRunKeyVia,
       ...(expectedRevision === undefined ? {} : { expectedRevision: expectedRevision as number }),
       entryId,
       nowIso,

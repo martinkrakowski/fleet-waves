@@ -501,16 +501,18 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
   private async pendingResumeIntents(
     record: LaneRunRecord,
   ): Promise<readonly LaneRunJournalEntryRecord[]> {
-    const webKey = laneRunResumeKey(record.runId, record.parkCount, 'web');
-    const cliKey = laneRunResumeKey(record.runId, record.parkCount, 'cli');
-    if (!webKey.ok || !cliKey.ok) {
-      return [];
+    const keys: string[] = [];
+    for (const via of LANE_RUN_KEY_VIAS) {
+      const built = laneRunResumeKey(record.runId, record.parkCount, via);
+      if (!built.ok) {
+        return [];
+      }
+      keys.push(built.key);
     }
-    const [webEntries, cliEntries] = await Promise.all([
-      this.deps.runJournal.listForKey(webKey.key),
-      this.deps.runJournal.listForKey(cliKey.key),
-    ]);
-    const all = [...webEntries, ...cliEntries];
+    const entriesByKey = await Promise.all(
+      keys.map((key) => this.deps.runJournal.listForKey(key)),
+    );
+    const all = entriesByKey.flat();
     const finalKeys = new Set<string>();
     for (const entry of all) {
       if (entry.kind === 'result' && entry.outcome !== 'ambiguous' && entry.key !== null) {

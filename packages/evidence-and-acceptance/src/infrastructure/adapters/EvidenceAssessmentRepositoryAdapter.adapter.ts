@@ -82,30 +82,38 @@ interface SnapshotRead {
   readonly identity: KeyedSnapshotIdentity | null;
 }
 
-/** The validated snapshot a deltaAppend adapter retains: the file is not rewritten between appends. */
 /**
- * The last parse of each `assessments.json`, keyed by the exact bytes it came from. Every read still reads the file
- * and compares bytes, so another writer's change is always seen; only the parse and validation are skipped. The
- * shared map is never handed out or changed: callers get a new Map, and records leave through `copyRecord`.
+ * The last parse of each `assessments.json`, keyed by the exact bytes it came from. The shared map is never handed
+ * out or changed: callers get a new Map, and records leave through `copyRecord`.
  */
 interface ParsedSnapshotEntry {
   readonly bytes: Buffer;
   readonly map: Map<string, EvidenceAssessmentRecord>;
   /** Device, inode, size, and nanosecond modification and change times of the file the bytes came from. */
   identity: string;
-  /** True when that file was unchanged for {@link SETTLED_AFTER_MS} when it was read, so the identity alone can be trusted. */
+  /** True when that file was settled (see {@link SETTLED_AFTER_MS}) when it was read, so the identity alone can be trusted. */
   settled: boolean;
 }
 /**
- * Every writer replaces the file by rename, which gives it a new inode and a modification time after the read that
- * cached it. A file changed more recently than this is never trusted by identity (timestamp granularity could hide
- * a second rewrite): it is read and compared byte for byte.
+ * A file whose modification and change times were both older than this when it was read is "settled": a read that
+ * finds the same identity (device, inode, size, both times to the nanosecond) may use the cached parse without
+ * reading the file. Every writer replaces the file by rename, which gives it a new inode and times after the read
+ * that cached it. A file changed more recently is never trusted by identity (timestamp granularity could hide a
+ * second rewrite): it is read and compared byte for byte. A read under the write lock never takes the identity
+ * shortcut, because a save rewrites the file from what it read.
  */
 const SETTLED_AFTER_MS = 2_000;
 const parsedSnapshots = new Map<string, ParsedSnapshotEntry>();
 const PARSED_SNAPSHOT_LIMIT = 4;
 
-const retainedSnapshots = new Map<string, { identity: KeyedSnapshotIdentity; map: Map<string, EvidenceAssessmentRecord> }>();
+/**
+ * The validated snapshot a deltaAppend adapter retains: the file is not rewritten between appends. It is trusted
+ * only by a read outside the write lock, and only under the settled rule of {@link SETTLED_AFTER_MS}: the same
+ * device, inode, size, and nanosecond modification and change times, both older than the settle window. A read
+ * under the write lock never takes it (a save or a compaction rewrites the whole file from what it read).
+ */
+/** The retained map is the one `parsedSnapshots` holds (never handed out or changed): callers get copies. */
+const retainedSnapshots = new Map<string, { bigIdentity: string; settled: boolean; map: Map<string, EvidenceAssessmentRecord> }>();
 
 const STATE_FILE = 'assessments.json';
 
@@ -191,7 +199,7 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
     const lockPath = `${stateFilePath}.lock`;
 
     await withFileLock(lockPath, async () => {
-      const view = await this.readMerged(stateFilePath);
+      const view = await this.readMerged(stateFilePath, 'exact');
       if (view.state === 'consumed') {
         // A compaction landed but its unlink did not: the delta holds nothing the snapshot lacks.
         await removeKeyedDelta(stateFilePath);
@@ -318,7 +326,7 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
     if (!(await keyedDeltaExists(target))) {
       return { outcome: 'none', folded: 0 };
     }
-    const view = await this.readMerged(target);
+    const view = await this.readMerged(target, 'exact');
     if (view.delta === null || view.state === 'consumed') {
       // Torn creation (reads as absent) or an already folded delta: nothing to write, just remove it.
       await removeKeyedDelta(target);
@@ -408,11 +416,11 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
    * up as a consumed delta, never as lost records. A pair that does not relate is retried and then fails
    * closed with a refusal that changes nothing.
    */
-  private async readMerged(stateFilePath: string): Promise<MergedAssessments> {
+  private async readMerged(stateFilePath: string, mode: 'cached' | 'exact' = 'cached'): Promise<MergedAssessments> {
     let lastDetail = 'the delta does not match the snapshot';
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const delta = await readKeyedDelta(stateFilePath, parseAssessmentStateRecord);
-      const snapshot = await this.readSnapshot(stateFilePath);
+      const snapshot = await this.readSnapshot(stateFilePath, mode);
       if (delta === null) {
         return { map: snapshot.map, identity: snapshot.identity, delta: null, state: 'none' };
       }
@@ -448,10 +456,12 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
   }
 
   /**
-   * The snapshot and its identity (the opened handle's inode, size and modification time). A deltaAppend
-   * adapter keeps the parsed map while the identity is unchanged, since only an atomic rewrite changes it.
+   * The snapshot and its identity (the opened handle's inode, size and modification time). In `cached` mode
+   * (a read outside the write lock) a settled file with an unchanged full identity may be answered from the
+   * retained or parsed map; in `exact` mode (every read under the write lock: save, fold, compaction) the file
+   * is always read and compared byte for byte.
    */
-  private async readSnapshot(stateFilePath: string): Promise<SnapshotRead> {
+  private async readSnapshot(stateFilePath: string, mode: 'cached' | 'exact'): Promise<SnapshotRead> {
     let handle: Awaited<ReturnType<typeof fs.open>>;
     try {
       handle = await fs.open(stateFilePath, 'r');
@@ -461,6 +471,7 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
         error !== null &&
         (error as { code?: string }).code === 'ENOENT'
       ) {
+        retainedSnapshots.delete(stateFilePath);
         return { map: new Map(), identity: null };
       }
       throw error;
@@ -472,20 +483,16 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
     try {
       const stat = await handle.stat();
       identity = { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs };
-      const retained = this.deltaAppendEnabled ? retainedSnapshots.get(stateFilePath) : undefined;
-      if (
-        retained?.identity.ino === identity.ino &&
-        retained.identity.size === identity.size &&
-        retained.identity.mtimeMs === identity.mtimeMs
-      ) {
-        return { map: new Map(retained.map), identity };
-      }
       const nowMs = Date.now();
       const big = await handle.stat({ bigint: true });
       bigIdentity = `${big.dev}:${big.ino}:${big.size}:${big.mtimeNs}:${big.ctimeNs}`;
-      settled = nowMs - Number(big.mtimeNs / 1_000_000n) > SETTLED_AFTER_MS;
+      settled = nowMs - Number((big.mtimeNs > big.ctimeNs ? big.mtimeNs : big.ctimeNs) / 1_000_000n) > SETTLED_AFTER_MS;
+      const retained = mode === 'cached' && this.deltaAppendEnabled ? retainedSnapshots.get(stateFilePath) : undefined;
+      if (retained?.settled === true && retained.bigIdentity === bigIdentity) {
+        return { map: new Map(retained.map), identity };
+      }
       const trusted = parsedSnapshots.get(stateFilePath);
-      if (trusted?.settled === true && trusted.identity === bigIdentity) {
+      if (mode === 'cached' && trusted?.settled === true && trusted.identity === bigIdentity) {
         return { map: new Map(trusted.map), identity };
       }
       buffer = await handle.readFile();
@@ -496,18 +503,22 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
     if (reused !== undefined && reused.bytes.equals(buffer)) {
       reused.identity = bigIdentity;
       reused.settled = settled;
+      if (this.deltaAppendEnabled) {
+        retainedSnapshots.set(stateFilePath, { bigIdentity, settled, map: reused.map });
+      }
       return { map: new Map(reused.map), identity };
     }
     const map = await this.parseSnapshot(stateFilePath, buffer);
     parsedSnapshots.delete(stateFilePath);
-    parsedSnapshots.set(stateFilePath, { bytes: buffer, map: new Map(map), identity: bigIdentity, settled });
+    const kept = new Map(map);
+    parsedSnapshots.set(stateFilePath, { bytes: buffer, map: kept, identity: bigIdentity, settled });
     while (parsedSnapshots.size > PARSED_SNAPSHOT_LIMIT) {
       const oldest = parsedSnapshots.keys().next().value;
       if (oldest === undefined) break;
       parsedSnapshots.delete(oldest);
     }
     if (this.deltaAppendEnabled) {
-      retainedSnapshots.set(stateFilePath, { identity, map: new Map(map) });
+      retainedSnapshots.set(stateFilePath, { bigIdentity, settled, map: kept });
     }
     return { map, identity };
   }

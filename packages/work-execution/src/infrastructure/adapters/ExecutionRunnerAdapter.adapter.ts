@@ -8,7 +8,9 @@
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { constants as fsConstants, existsSync } from 'node:fs';
+import { open, readdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify, types } from 'node:util';
@@ -39,6 +41,8 @@ import type {
   AttemptRunnerRecord,
   CommandCompletionReceipt,
 } from '../../domain/execution-records.js';
+// Type only: the provider codes are typed by the domain list (`PROVIDER_REFUSAL_CODES`); no value is needed here.
+import type { ProviderRefusalCode } from '../../domain/park-causes.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -193,6 +197,12 @@ export interface ExecutionRunnerAdapterOptions {
   readonly resolveWorktreePath?: (attemptId: string) => Promise<string | null> | string | null;
   /** Optional resolver for attempt record (used to verify recorded runner port/host). */
   readonly resolveAttempt?: (attemptId: string) => Promise<AttemptRecord | null> | AttemptRecord | null;
+  /**
+   * Reads the detached start log of an aborted session (its structured
+   * lines), or null when none is readable. Default: the bounded
+   * `ocm-run.<session>.*` file under the temp directory. Injected in tests.
+   */
+  readonly readDetachedStartLog?: (sessionId: string) => Promise<string | null>;
   /** Deterministic subprocess execution for unit tests. */
   readonly runSubprocess?: SubprocessRunner;
   /**
@@ -831,6 +841,88 @@ function unknownRunnerStatus(): RunnerSessionStatus {
   };
 }
 
+/**
+ * The closed code of a provider refusal in the structured lines of a start's
+ * detached log, or null when there is none or the log is not fully readable.
+ * Read: each `{` line's `type: error` event, its numeric `status` and a screen
+ * of its `message` against fixed phrases. The message itself is never kept.
+ */
+export function classifyProviderRefusalLog(log: string, isProxy: IsProxy): ProviderRefusalCode | null {
+  let found: ProviderRefusalCode | null = null;
+  const complete = forEachLauncherLine(log, (line) => {
+    if (!line.startsWith('{')) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return;
+    }
+    const snapshot = snapshotPlainData(parsed, isProxy, STEP1_EVENT_LIMITS);
+    if (!snapshot.ok) return;
+    const event = snapshot.value;
+    if (!isPlainRecord(event) || hasStep1PollutingKey(event) || event['type'] !== 'error') return;
+    const error = event['error'];
+    if (!isPlainRecord(error) || hasStep1PollutingKey(error)) return;
+    const status = error['status'];
+    const message = typeof error['message'] === 'string' ? error['message'].toLowerCase() : '';
+    let code: ProviderRefusalCode | null = null;
+    if (status === 402 || message.includes('credit balance') || message.includes('insufficient credit') || message.includes('insufficient_quota')) {
+      code = 'provider-billing';
+    } else if (status === 401 || status === 403) {
+      code = 'provider-auth';
+    } else if (status === 429) {
+      code = 'rate-limit';
+    }
+    if (code !== null) found ??= code;
+  });
+  return complete ? found : null;
+}
+
+const DETACHED_LOG_MAX_BYTES = 65_536;
+
+/**
+ * The detached start log `ocm-run` wrote for an aborted session: exactly one
+ * regular file of `dir` named `ocm-run.<session>.<suffix>`, owned by `uid`,
+ * within the size bound. Anything else is null.
+ */
+export async function readDetachedStartLogIn(
+  dir: string,
+  sessionId: string,
+  uid: number | undefined = process.getuid?.(),
+): Promise<string | null> {
+  if (!/^ses_[A-Za-z0-9_-]+$/.test(sessionId) || uid === undefined) return null;
+  try {
+    const names = (await readdir(dir)).filter((name) => name.startsWith(`ocm-run.${sessionId}.`));
+    if (names.length !== 1) return null;
+    const file = path.join(dir, names[0]!);
+    // One open decides everything: no link followed, no blocking on a pipe, and the
+    // kind, owner and size are read from the handle, not from the name.
+    const handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.uid !== uid || info.size > DETACHED_LOG_MAX_BYTES) return null;
+      const buffer = Buffer.alloc(info.size);
+      let filled = 0;
+      while (filled < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, filled);
+        if (bytesRead === 0) break;
+        filled += bytesRead;
+      }
+      return buffer.subarray(0, filled).toString('utf8');
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+/** The directory `ocm-run` writes detached start logs to, read with the current user's uid. */
+async function readDetachedStartLogFromTmp(sessionId: string): Promise<string | null> {
+  // Same directory ocm-run writes to; only a regular file owned by this user is read.
+  return readDetachedStartLogIn(process.env.TMPDIR?.trim() || tmpdir(), sessionId); // NOSONAR
+}
+
 export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
   /** Locator for status/abort calls: the attempt's worktree when known. */
   private readonly worktreeByAttemptId = new Map<string, string>();
@@ -1037,8 +1129,22 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
       startDetail === 'Runner exited 0 without returning a sessionId'
       || startDetail === 'boom'
       || startDetail === 'terminated';
-    const diagnosticDetail =
+    let diagnosticDetail: string =
       diagnostic.ok && !signalExit && !pinnedStartDetail ? diagnostic.code : startDetail;
+    if (diagnosticDetail === 'step1-nonzero-exit' || diagnosticDetail === 'step1-empty-stream') {
+      // The launcher's own output names no event when it aborts a session that
+      // never listed; that session's detached log holds the provider's refusal.
+      const aborted = [...startOutputIds(result.stdout, result.stderr).confirmedAborted];
+      if (aborted.length === 1) {
+        try {
+          const log = await (this.options?.readDetachedStartLog ?? readDetachedStartLogFromTmp)(aborted[0]!);
+          const refusal = log === null ? null : classifyProviderRefusalLog(log, types.isProxy);
+          if (refusal !== null) diagnosticDetail = refusal;
+        } catch {
+          // An unreadable log keeps the generic code.
+        }
+      }
+    }
     return this.startUnknownAfterLookup(
       request.worktreePath,
       env,

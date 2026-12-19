@@ -40,7 +40,7 @@ describe('OrchestratorSession.create', () => {
     if (!result.success) {
       return;
     }
-    expect(result.value.toRecord()).toEqual(VALID);
+    expect(result.value.toRecord()).toEqual({ ...VALID, role: 'observer', topics: [] });
     const roundTripped = OrchestratorSession.create(
       JSON.parse(JSON.stringify(result.value.toRecord())),
     );

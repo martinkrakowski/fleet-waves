@@ -72,6 +72,20 @@ function makeRuntime(policy: PolicyAnswer): { runtime: FleetCliRuntime; policyRe
   return { runtime, policyReads };
 }
 
+/** A runtime whose installation names no forge repository at all. */
+function makeRuntimeWithoutForge(): { runtime: FleetCliRuntime; policyReads: ReturnType<typeof vi.fn> } {
+  const policyReads = vi.fn(async () => ({ outcome: 'known' as const, policyRevision: 'r', repositories: [], daemon: {} }));
+  const runtime = {
+    installation: {},
+    daemon: {
+      mergePolicy: { readMergePolicy: policyReads },
+      killallTrainPause: { read: async () => ({ status: 'clear' }) },
+    },
+    conductor: { halt: { read: async () => ({ state: 'clear', record: null }) } },
+  } as unknown as FleetCliRuntime;
+  return { runtime, policyReads };
+}
+
 function fakeDeps(overrides: Partial<LandCommandDeps> = {}, withRestricted = true) {
   const put = vi.fn(async (request: { record: never }) => ({ outcome: 'saved' as const, record: request.record }));
   const read = vi.fn(async () => ({ status: 'missing' as const }));
@@ -239,6 +253,21 @@ describe('production bindings', () => {
 });
 
 describe('refusals and exit codes', () => {
+  it('land adopt refuses with repository-unknown and writes nothing when no forge repository is named', async () => {
+    const dir = tempDir();
+    const io = captureIo();
+    const { deps, put, read } = fakeDeps();
+    const { runtime, policyReads } = makeRuntimeWithoutForge();
+    const code = await landCommand([...ARGS, '--shadow'], io, runtime, { now: () => NOW, stateDir: dir }, deps);
+    expect(code).toBe(1);
+    expect(JSON.parse(io.out.join(''))).toEqual({ outcome: 'refused', reason: 'repository-unknown', wrote: false });
+    // The refusal comes before the policy read and before any store write.
+    expect(policyReads).not.toHaveBeenCalled();
+    expect(put).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
   it('maps an unavailable fact to exit 1 and writes nothing', async () => {
     const { deps, put } = fakeDeps({ meta: { read: async () => ({ outcome: 'unavailable', reason: 'x' }) } });
     const result = await run([...ARGS, '--shadow'], 'shadow', deps);
