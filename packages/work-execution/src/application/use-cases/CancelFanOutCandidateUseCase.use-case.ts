@@ -580,8 +580,9 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
   }
 
   /**
-   * Record the stop intent before the stop. An existing intent is reused, and
-   * an existing final result suppresses every later result row for the key.
+   * Record the stop intent before the stop. An existing intent is reused; a
+   * missing intent is appended even when the key already has a final result.
+   * The final result suppresses every later result row for the key.
    */
   private async beginStopJournal(
     context: JournalContext,
@@ -601,7 +602,7 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
       const hasIntent = entries.some(
         (entry) => entry.kind === 'intent' && entry.key === key,
       );
-      if (!hasIntent && !hasFinalResult) {
+      if (!hasIntent) {
         const intent = laneRunIntentEntry(
           context.newUlid(),
           runId,

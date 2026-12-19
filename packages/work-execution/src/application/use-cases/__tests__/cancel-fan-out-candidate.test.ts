@@ -14,6 +14,7 @@ import type {
 } from '../../../domain/execution-records.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
+import { laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import type { CancelPreparedAttemptPort } from '../../ports/in/CancelPreparedAttemptPort.in-port.js';
 import type {
   CancelPreparedAttemptRequest,
@@ -1227,6 +1228,36 @@ describe('CancelFanOutCandidateUseCase', () => {
     expect(fixture.runJournal?.appendCalls).toHaveLength(2);
     expect(fixture.workspace.removeCalls).toHaveLength(2);
     expect(fixture.workspace.deleteCalls).toHaveLength(2);
+  });
+
+  it('appends a missing intent when the key already has a final result', async () => {
+    const fixture = makeFixture({
+      journalEntries: [
+        laneRunResultEntry(
+          'existing-result',
+          FAKE_RUN_ID,
+          STOP_KEY,
+          'completed',
+          'stop-confirmed',
+          NOW_ISO,
+        ),
+      ],
+    });
+
+    const result = await fixture.useCase.cancelFanOutCandidate(request());
+
+    expect(result).toMatchObject({ outcome: 'cancelled', branchDeleted: true });
+    expect(fixture.runJournal?.appendCalls).toHaveLength(1);
+    expect(fixture.runJournal?.appendCalls[0]).toMatchObject({
+      kind: 'intent',
+      key: STOP_KEY,
+    });
+    expect(
+      fixture.runJournal?.entries.filter((entry) => entry.kind === 'result'),
+    ).toHaveLength(1);
+    expect(fixture.events.indexOf('journal:intent')).toBeLessThan(
+      fixture.events.indexOf('stop'),
+    );
   });
 
   it('keeps a losing sibling\'s head before its branch is deleted', async () => {
