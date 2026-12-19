@@ -190,10 +190,12 @@ walk() { _n=$1; shift; SUM=0; _i=0
   WT=$1; }
 walk "$n" "$@"
 sdir=$root/$seq
+# The time is taken again here, after the keys were read (which can take a while), and again at each later decision.
+now=$(date +%s)
 deadline=$((now + SUM + 60))
 if mkdir -m 700 -- "$sdir" 2>/dev/null; then
   if ! { printf '%s %s %s\n' "$now" "$deadline" "$runid" >"$sdir/meta.tmp" && mv "$sdir/meta.tmp" "$sdir/meta"; } ||
-     ! { printf '%s %s\n' "$n" "$WT" >"$sdir/plan.tmp" && mv "$sdir/plan.tmp" "$sdir/plan"; }; then
+     ! { printf '%s %s %s %s\n' "$n" "$head" "$runid" "$WT" >"$sdir/plan.tmp" && mv "$sdir/plan.tmp" "$sdir/plan"; }; then
     rm -rf -- "$sdir"; echo ERROR; exit 0
   fi
   {
@@ -220,9 +222,10 @@ for mf in pid ended stop plan; do
   if odd "$sdir/$mf"; then echo EXISTS; exit 0; fi
 done
 if has "$sdir/ended"; then echo "ENDED $mstart $mdead"; exit 0; fi
+# The plan must be, byte for byte, what this start would write: count, head, run id and worktree.
 pp=$(marker "$sdir/plan") || { echo "NOTRUNNING $mstart $mdead"; exit 0; }
-set -f; set -- $pp; pn=$1; set +f
-[ "$pn" = "$n" ] || { echo "NOTRUNNING $mstart $mdead"; exit 0; }
+want=$(printf '%s %s %s %s' "$n" "$head" "$runid" "$WT")
+[ "$pp" = "$want" ] || { echo "NOTRUNNING $mstart $mdead"; exit 0; }
 sp=
 if has "$sdir/pid"; then sp=$(marker "$sdir/pid") || sp=; fi
 if [ -n "$sp" ]; then
@@ -231,6 +234,7 @@ fi
 if [ -n "$sp" ] && kill -0 "$sp" 2>/dev/null && [ -r "/proc/$sp/cmdline" ] && tr "\000" "\n" < "/proc/$sp/cmdline" | grep -qxF -- "$sdir"; then
   echo "RUNNING $mstart $mdead"; exit 0
 fi
+now=$(date +%s)
 if [ -z "$sp" ] && ! has "$sdir/pid" && [ "$now" -lt $((mstart + 10)) ]; then echo "RUNNING $mstart $mdead"; exit 0; fi
 echo "NOTRUNNING $mstart $mdead"`;
 

@@ -248,7 +248,7 @@ describe('GateSequence start', () => {
     expect(meta).toMatch(/^\d+ \d+ [0-9a-f]{64}$/);
     expect(meta.split(' ')[2]).toBe(RUN_ID);
     const plan = readFileSync(join(supervisorDir(), 'plan'), 'utf8').trim();
-    expect(plan).toBe('3 ' + worktree);
+    expect(plan).toBe(`3 ${head} ${RUN_ID} ${worktree}`);
     expect(worktree).toContain(' ');
     await waitEnded();
   }, 20_000);
@@ -448,17 +448,31 @@ describe('GateSequence start', () => {
     const commands = [command(0, 'true'), command(1, 'true')];
     const dir = supervisorDir();
     const old = Math.floor(Date.now() / 1000) - 60;
+    const goodPlan = `2 ${head} ${RUN_ID} ${worktree}\n`;
     // Only a meta of this run.
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'meta'), `${String(old)} ${String(old + 600)} ${RUN_ID}\n`);
     expect(await jobs.startSequence(request(commands))).toEqual({ ok: false, reason: 'sequence-not-running' });
     // A plan of this run and a dead supervisor.
-    writeFileSync(join(dir, 'plan'), `2 ${worktree}\n`);
+    writeFileSync(join(dir, 'plan'), goodPlan);
     writeFileSync(join(dir, 'pid'), '999999\n');
     expect(await jobs.startSequence(request(commands))).toEqual({ ok: false, reason: 'sequence-not-running' });
-    // A plan for another count is not this run's plan.
-    writeFileSync(join(dir, 'plan'), `5 ${worktree}\n`);
-    expect(await jobs.startSequence(request(commands))).toEqual({ ok: false, reason: 'sequence-not-running' });
+    // A plan that differs in any field is not this start's plan, whatever else is there.
+    const otherHead = 'ab'.repeat(20);
+    const plans = [
+      `5 ${head} ${RUN_ID} ${worktree}\n`,
+      `2 ${head} ${RUN_ID} ${worktree}-other\n`,
+      `2 ${otherHead} ${RUN_ID} ${worktree}\n`,
+      `2 ${head} ${'d4'.repeat(32)} ${worktree}\n`,
+      `2 ${worktree}\n`,
+    ];
+    const fresh = Math.floor(Date.now() / 1000) - 1;
+    writeFileSync(join(dir, 'meta'), `${String(fresh)} ${String(fresh + 600)} ${RUN_ID}\n`);
+    rmSync(join(dir, 'pid'));
+    for (const plan of plans) {
+      writeFileSync(join(dir, 'plan'), plan);
+      expect(await jobs.startSequence(request(commands)), plan).toEqual({ ok: false, reason: 'sequence-not-running' });
+    }
     // Nothing was started beside the leftovers.
     expect(existsSync(join(root, `${HASH}-c0`))).toBe(false);
   }, 30_000);
@@ -469,13 +483,32 @@ describe('GateSequence start', () => {
     mkdirSync(dir, { recursive: true });
     const fresh = Math.floor(Date.now() / 1000) - 2;
     writeFileSync(join(dir, 'meta'), `${String(fresh)} ${String(fresh + 600)} ${RUN_ID}\n`);
-    writeFileSync(join(dir, 'plan'), `2 ${worktree}\n`);
+    writeFileSync(join(dir, 'plan'), `2 ${head} ${RUN_ID} ${worktree}\n`);
     expect(await jobs.startSequence(request(commands))).toMatchObject({ ok: true });
     // The same directory once the grace is over, with no pid, is not running.
     const stale = Math.floor(Date.now() / 1000) - 30;
     writeFileSync(join(dir, 'meta'), `${String(stale)} ${String(stale + 600)} ${RUN_ID}\n`);
     expect(await jobs.startSequence(request(commands))).toEqual({ ok: false, reason: 'sequence-not-running' });
   }, 30_000);
+
+  it('does not answer running when the key stream is held open past the grace of a fresh directory', async () => {
+    const commands = [command(0, 'true'), command(1, 'true')];
+    const dir = supervisorDir();
+    mkdirSync(dir, { recursive: true });
+    const fresh = Math.floor(Date.now() / 1000);
+    writeFileSync(join(dir, 'meta'), `${String(fresh)} ${String(fresh + 600)} ${RUN_ID}\n`);
+    writeFileSync(join(dir, 'plan'), `2 ${head} ${RUN_ID} ${worktree}\n`);
+    const { argv } = sequenceStartArgs(request(commands), root, ptrace);
+    const child = spawn(argv[0] as string, argv.slice(1) as string[], { stdio: ['pipe', 'pipe', 'ignore'] });
+    let out = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      out += chunk.toString('utf8');
+    });
+    child.stdin.write(`${commands[0]?.key}\n${commands[1]?.key}\n`);
+    setTimeout(() => child.stdin.end(), 12_000);
+    await new Promise<void>((resolve) => child.on('close', () => resolve()));
+    expect(out.trim()).toMatch(/^NOTRUNNING \d+ \d+$/);
+  }, 40_000);
 
   it('answers ended on a repeated start of a sequence that already ended', async () => {
     const commands = [command(0, 'exit 3'), command(1, 'true')];
