@@ -88,6 +88,7 @@ import {
   BOARD_BOUNDS,
   CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
   CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
+  CONDUCTOR_WAIT_ATTENTION_HOURS_BOUNDS,
   CONDUCTOR_MINUTE_BOUNDS,
   CONDUCTOR_REAPER_ARCHIVE_BOUNDS,
   CONDUCTOR_REAPER_DISK_BOUNDS,
@@ -3017,7 +3018,7 @@ function readConductorEscalationSeat(
 }
 
 /**
- * Refuses an escalation seat that names no declared seat, or whose model is a reviewer's model:
+ * Refuses an escalation seat that names no declared seat, is not a member of `chains.fix`, or whose model is a reviewer's model:
  * a reviewer seat is one holding a reviewer role or listed in the reviewer chains. The seat id is
  * never echoed.
  */
@@ -3030,6 +3031,11 @@ function checkEscalationSeat(
   const seat = (seats ?? []).find((candidate) => candidate.id === escalationSeat);
   if (seat === undefined) {
     errors.push('policy.conductor.escalationSeat: unknown-escalation-seat');
+    return;
+  }
+  // The conductor escalates only to a fix seat of the run's plan, which is built from `chains.fix`.
+  if (!(chains?.fix ?? []).some((step) => step.seatId === escalationSeat)) {
+    errors.push('policy.conductor.escalationSeat: escalation-seat-not-in-fix-chain');
     return;
   }
   const chainSeatIds = new Set<string>(
@@ -3374,6 +3380,13 @@ function parseConductorPolicy(
     CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
     errors,
   );
+  const waitAttentionHours = readConductorMinutes(
+    value,
+    'waitAttentionHours',
+    'policy.conductor',
+    CONDUCTOR_WAIT_ATTENTION_HOURS_BOUNDS,
+    errors,
+  );
   const reaper = parseConductorReaper(value, errors);
   const workOrders = parseConductorWorkOrders(value, errors);
   if (errors.length !== before || enabled === undefined) {
@@ -3389,6 +3402,7 @@ function parseConductorPolicy(
     ...(escalationSeat !== undefined ? { escalationSeat } : {}),
     ...(ciFixRounds !== undefined ? { ciFixRounds } : {}),
     ...(maxSeatParks !== undefined ? { maxSeatParks } : {}),
+    ...(waitAttentionHours !== undefined ? { waitAttentionHours } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
     ...(workOrders !== undefined ? { workOrders } : {}),
   };

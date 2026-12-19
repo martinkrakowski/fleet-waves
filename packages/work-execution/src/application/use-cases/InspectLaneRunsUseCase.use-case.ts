@@ -6,7 +6,7 @@
  * inspection cannot change anything.
  */
 
-import { latestParkedConductId, parkLabelOf } from '../../domain/park-label.js';
+import { ESCALATION_REFUSAL_PARK_REASONS, escalationRefusalOf, latestParkedConductId, parkLabelOf } from '../../domain/park-label.js';
 import type {
   CrashedStartView,
   InspectLaneRunsPort,
@@ -272,6 +272,9 @@ function parkRefusalDetailOf(record: LaneRunRecord, entries: readonly LaneRunJou
   const parked = record.parked;
   if (parked !== null && parked.reason === 'ambiguous' && parked.qualifier === 'gate') {
     return ambiguousGateParkDetail(record.runId, entries);
+  }
+  if (parked !== null && ESCALATION_REFUSAL_PARK_REASONS.includes(parked.reason)) {
+    return escalationRefusalOf(entries, record.runId);
   }
   if (parked === null || parked.reason !== 'step-refused' || parked.qualifier === null) {
     return null;

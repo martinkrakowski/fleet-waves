@@ -38,6 +38,8 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
     ...(policy.ciFixRounds === 1 ? {} : { ciFixRounds: policy.ciFixRounds }),
     // Hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.maxSeatParks === 3 ? {} : { maxSeatParks: policy.maxSeatParks }),
+    // Hashed only when it differs from the default, so existing installations keep their revision.
+    ...(policy.waitAttentionHours === 24 ? {} : { waitAttentionHours: policy.waitAttentionHours }),
     // C2: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.workOrders.approvedTtlMinutes === 120 ? {} : { workOrders: { approvedTtlMinutes: policy.workOrders.approvedTtlMinutes } }),
     reaper: {

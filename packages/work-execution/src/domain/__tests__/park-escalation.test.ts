@@ -466,6 +466,8 @@ describe('decideSeatEscalation', () => {
       'park-reason-not-escalatable',
       'already-escalated',
       'escalation-seat-equals-reviewer',
+      'escalation-cost-cap',
+      'gate-file-not-owned',
     ]);
     expect(PARK_ESCALATION_MODES).toEqual(['commit-pending']);
     expect(PARK_ESCALATION_STAY_REASONS).not.toContain('escalation-seat-equals-reviewer');
@@ -632,6 +634,123 @@ describe('decideSeatEscalation', () => {
     }
     for (const reviewerModel of [7, true, [], {}]) {
       expect(decideSeatEscalation(seatInput({ reviewerModel }), isProxy)).toEqual(stay('malformed-parked-record'));
+    }
+  });
+
+  it('stays parked at or over the escalation cost cap', () => {
+    const parked = parkedWith('blocker-after-round-2', { parkedFrom: 'gating' });
+    for (const costUsd of [10, 10.01]) {
+      expect(
+        decideSeatEscalation(
+          seatInput({ parked, costUsd, costCapUsd: 10, gateFileOwned: true }),
+          isProxy,
+        ),
+      ).toEqual(stay('escalation-cost-cap'));
+    }
+  });
+
+  it('stays parked when the run cost is unknown and a cap is set', () => {
+    const parked = parkedWith('blocker-after-round-2', { parkedFrom: 'gating' });
+    const capped = seatInput({ parked, costCapUsd: 10, gateFileOwned: true });
+    for (const costUsd of [null, undefined, Number.NaN, Number.POSITIVE_INFINITY, -1, '10']) {
+      expect(decideSeatEscalation({ ...capped, costUsd }, isProxy)).toEqual(stay('escalation-cost-cap'));
+    }
+    expect(decideSeatEscalation(without(capped, 'costUsd'), isProxy)).toEqual(stay('escalation-cost-cap'));
+  });
+
+  it('escalates as before when no cost cap input is given', () => {
+    expect(decideSeatEscalation(seatInput(), isProxy)).toEqual(ESCALATE_SEAT_B);
+  });
+
+  it('escalates a gating park under a cap only when the failing gate file is owned', () => {
+    const parked = parkedWith('blocker-after-round-2', { parkedFrom: 'gating' });
+    const capped = seatInput({ parked, costUsd: 1, costCapUsd: 10 });
+    expect(decideSeatEscalation({ ...capped, gateFileOwned: true }, isProxy)).toEqual(ESCALATE_SEAT_B);
+    for (const gateFileOwned of [false, null]) {
+      expect(decideSeatEscalation({ ...capped, gateFileOwned }, isProxy)).toEqual(stay('gate-file-not-owned'));
+    }
+    expect(decideSeatEscalation(capped, isProxy)).toEqual(stay('gate-file-not-owned'));
+  });
+
+  it('escalates fix-no-progress, seat-plan-exhausted and fix-seats-exhausted parks without gate ownership', () => {
+    for (const reason of ['fix-no-progress', 'seat-plan-exhausted', 'fix-seats-exhausted'] as const) {
+      expect(
+        decideSeatEscalation(
+          seatInput({ parked: parkedWith(reason), costUsd: 1, costCapUsd: 10 }),
+          isProxy,
+        ),
+      ).toEqual(ESCALATE_SEAT_B);
+    }
+  });
+
+  it('applies neither rule when no cost cap is given', () => {
+    const parked = parkedWith('blocker-after-round-2', { parkedFrom: 'gating' });
+    for (const facts of [
+      { costUsd: 10_000, gateFileOwned: false },
+      { costUsd: 'unknown', gateFileOwned: 'unknown' },
+    ]) {
+      expect(
+        decideSeatEscalation(seatInput({ parked, ...facts }), isProxy),
+      ).toEqual(ESCALATE_SEAT_B);
+    }
+  });
+
+  it('ignores gate ownership for a review-findings park', () => {
+    const parked = parkedWith('blocker-after-round-2', {
+      parkedFrom: 'code-review',
+      findings: [FINDING],
+    });
+    expect(
+      decideSeatEscalation(
+        seatInput({ parked, costUsd: 1, costCapUsd: 10, gateFileOwned: false }),
+        isProxy,
+      ),
+    ).toEqual({ ...ESCALATE_SEAT_B, findings: [FINDING] });
+  });
+
+  it('refuses a getter or Proxy cost cap, cost or ownership input', () => {
+    const malformed = stay('malformed-parked-record');
+    let getterRuns = 0;
+    for (const key of ['costUsd', 'costCapUsd', 'gateFileOwned']) {
+      const input = seatInput();
+      Object.defineProperty(input, key, {
+        enumerable: true,
+        get() {
+          getterRuns += 1;
+          return null;
+        },
+      });
+      expect(decideSeatEscalation(input, isProxy)).toEqual(malformed);
+    }
+    expect(getterRuns).toBe(0);
+
+    const traps: string[] = [];
+    const proxy = new Proxy(seatInput({ costUsd: 1, costCapUsd: 10, gateFileOwned: true }), {
+      get(t, k) { traps.push('get'); return Reflect.get(t, k); },
+      ownKeys(t) { traps.push('ownKeys'); return Reflect.ownKeys(t); },
+      getOwnPropertyDescriptor(t, k) { traps.push('gopd'); return Reflect.getOwnPropertyDescriptor(t, k); },
+      getPrototypeOf(t) { traps.push('getPrototypeOf'); return Reflect.getPrototypeOf(t); },
+    });
+    expect(decideSeatEscalation(proxy, isProxy)).toEqual(malformed);
+    expect(traps).toEqual([]);
+
+    for (const key of ['costUsd', 'costCapUsd', 'gateFileOwned']) {
+      const valueTraps: string[] = [];
+      const value = new Proxy({}, {
+        get(t, k) { valueTraps.push('get'); return Reflect.get(t, k); },
+        ownKeys(t) { valueTraps.push('ownKeys'); return Reflect.ownKeys(t); },
+        getOwnPropertyDescriptor(t, k) { valueTraps.push('gopd'); return Reflect.getOwnPropertyDescriptor(t, k); },
+        getPrototypeOf(t) { valueTraps.push('getPrototypeOf'); return Reflect.getPrototypeOf(t); },
+      });
+      expect(decideSeatEscalation(seatInput({ [key]: value }), isProxy)).toEqual(malformed);
+      expect(valueTraps).toEqual([]);
+    }
+
+    for (const costCapUsd of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, '10', null]) {
+      expect(decideSeatEscalation(seatInput({ costCapUsd }), isProxy)).toEqual(malformed);
+    }
+    for (const gateFileOwned of ['yes', 0, undefined]) {
+      expect(decideSeatEscalation(seatInput({ costCapUsd: 10, gateFileOwned }), isProxy)).toEqual(malformed);
     }
   });
 

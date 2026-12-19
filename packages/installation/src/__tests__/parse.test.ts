@@ -361,6 +361,10 @@ describe('parseInstallation policy.conductor.escalationSeat (R7a)', () => {
     ],
     chains: {
       implementer: [{ seatId: 'implementer' }],
+      fix: [{ seatId: 'implementer' }, { seatId: 'escalation' }, { seatId: 'escalation-twin' }, ...[
+        'reviewer', 'chain-reviewer', 'chain-twin', 'high-risk', 'high-risk-twin', 'role-reviewer', 'role-twin',
+        'role-high-risk', 'role-high-risk-twin', 'reviewer-case-twin', 'reviewer-space-twin',
+      ].map((seatId) => ({ seatId }))],
       reviewer: [{ seatId: 'reviewer' }, { seatId: 'chain-reviewer' }],
       'high-risk-reviewer': [{ seatId: 'high-risk' }],
     },
@@ -434,6 +438,26 @@ describe('parseInstallation policy.conductor.escalationSeat (R7a)', () => {
     ]) {
       expect(errorsOf(withConductor({ escalationSeat }))).toEqual(equalsReviewer);
     }
+  });
+
+  it('refuses an escalationSeat that is not a member of chains.fix, and accepts one that is', () => {
+    const notInFixChain = ['policy.conductor.escalationSeat: escalation-seat-not-in-fix-chain'];
+    // A declared, non-reviewer seat outside the fix chain, and an installation with no fix chain at all.
+    const base = v2Base as unknown as { chains: Record<string, unknown> };
+    const outside = {
+      ...v2Base,
+      chains: { ...base.chains, fix: [{ seatId: 'implementer' }] },
+      policy: { conductor: { enabled: true, escalationSeat: 'escalation' } },
+    };
+    expect(errorsOf(outside)).toEqual(notInFixChain);
+    const withoutFix = Object.fromEntries(Object.entries(base.chains).filter(([key]) => key !== 'fix'));
+    expect(errorsOf({ ...v2Base, chains: withoutFix, policy: { conductor: { enabled: true, escalationSeat: 'escalation' } } })).toEqual(notInFixChain);
+    // A member of chains.fix is accepted.
+    expect(conductorOf(withConductor({ escalationSeat: 'escalation' }))?.escalationSeat).toBe('escalation');
+    // A reviewer-model seat is still refused as such, even when it is in the fix chain.
+    expect(errorsOf(withConductor({ escalationSeat: 'reviewer' }))).toEqual([
+      'policy.conductor.escalationSeat: escalation-seat-equals-reviewer',
+    ]);
   });
 
   it('never echoes an unknown or invalid escalationSeat value in an error', () => {
