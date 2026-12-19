@@ -10,7 +10,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { LandAdoptionListResult, LandAdoptionRecord } from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from '../composition.js';
-import { createEvidenceLandingRows, type LandHeadChain, type LandRowsDeps } from '../conductor-land-rows.js';
+import { createEvidenceLandingRows, LAND_ROWS_MAX_ADOPTIONS, type LandHeadChain, type LandRowsDeps } from '../conductor-land-rows.js';
 
 const sha = (n: number): string => n.toString(16).padStart(40, '0');
 const DIGEST = 'b'.repeat(64);
@@ -115,6 +115,70 @@ describe('createEvidenceLandingRows', () => {
     const { port } = binding([record(101)], runtime, deps);
     const result = await port.read(REQUEST);
     expect(result.outcome).toBe('unavailable');
+  });
+
+  it('reports repository-unknown when the installation names no forge repository', async () => {
+    const runtime: FleetCliRuntime = { ...makeRuntime(), installation: { schemaVersion: 1 } };
+    const { port, list } = binding([record(101)], runtime);
+    expect(await port.read(REQUEST)).toEqual({ outcome: 'unavailable', reason: 'repository-unknown' });
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it('refuses more than the adoption cap with too-many-adoptions and reads exactly the cap', async () => {
+    expect(LAND_ROWS_MAX_ADOPTIONS).toBe(200);
+    const overRuntime = makeRuntime();
+    const overRead = vi.spyOn(overRuntime.execution.forgeRead, 'readPullRequest');
+    const over = binding(
+      Array.from({ length: LAND_ROWS_MAX_ADOPTIONS + 1 }, (_unused, index) => record(index + 1)),
+      overRuntime,
+      evidenceDeps({ readHeadChain: async (): Promise<LandHeadChain> => ({ kind: 'no-moves' }) }),
+    );
+    expect(await over.port.read(REQUEST)).toEqual({ outcome: 'unavailable', reason: 'too-many-adoptions' });
+    expect(overRead).not.toHaveBeenCalled();
+
+    const capRuntime = makeRuntime();
+    const capRead = vi.spyOn(capRuntime.execution.forgeRead, 'readPullRequest');
+    const atCap = binding(
+      Array.from({ length: LAND_ROWS_MAX_ADOPTIONS }, (_unused, index) => record(index + 1)),
+      capRuntime,
+      evidenceDeps({ readHeadChain: async (): Promise<LandHeadChain> => ({ kind: 'no-moves' }) }),
+    );
+    expect(await atCap.port.read(REQUEST)).toEqual({ outcome: 'found', source: 'evidence-derived', rows: [] });
+    expect(capRead).toHaveBeenCalledTimes(LAND_ROWS_MAX_ADOPTIONS);
+  });
+
+  it('reports a merged pull request as pull-request-not-open', async () => {
+    const { port } = binding([record(101)], makeRuntime({ open: false }));
+    expect(await port.read(REQUEST)).toEqual({ outcome: 'unavailable', reason: 'pull-request-not-open' });
+  });
+
+  it('reports an unreadable head chain as head-chain-unreadable', async () => {
+    const { port } = binding([record(101)], makeRuntime(), evidenceDeps({ readHeadChain: async (): Promise<LandHeadChain> => ({ kind: 'unknown' }) }));
+    expect(await port.read(REQUEST)).toEqual({ outcome: 'unavailable', reason: 'head-chain-unreadable' });
+  });
+
+  it('reports unreadable carry evidence as carry-evidence-unavailable', async () => {
+    // The evidence read answers nothing at all: the link cannot be read.
+    const unreadable = binding([record(101)], makeRuntime(), evidenceDeps({ readCarryEvidence: async () => undefined }));
+    expect(await unreadable.port.read(REQUEST)).toEqual({ outcome: 'unavailable', reason: 'carry-evidence-unavailable' });
+
+    // The link reads, but its qualification refuses 'unknown-evidence' (a transient refusal, a wait).
+    const transient = binding(
+      [record(101)],
+      makeRuntime(),
+      evidenceDeps({
+        readCarryEvidence: async (request: { reviewedHeadSha: string; newHeadSha: string }) => ({
+          ok: true,
+          newHeadParents: [request.reviewedHeadSha, sha(900)],
+          secondParentOnBase: request.newHeadSha === sha(4) ? null : true,
+          mainRangeBaseSha: sha(800),
+          automaticMergeTreeSha: sha(700),
+          newHeadTreeSha: sha(700),
+          prChangedPaths: ['a.ts'],
+        }),
+      }),
+    );
+    expect(await transient.port.read(REQUEST)).toEqual({ outcome: 'unavailable', reason: 'carry-evidence-unavailable' });
   });
 
   it('an unavailable adoption list is unavailable', async () => {

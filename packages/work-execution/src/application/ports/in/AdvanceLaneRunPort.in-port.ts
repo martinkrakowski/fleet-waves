@@ -73,7 +73,9 @@ export type AdvanceLaneRunResult =
   | { readonly outcome: 'repaired'; readonly state: LaneRunStateValue }
   | { readonly outcome: 'waiting'; readonly reason: LaneRunWaitReason;
       /** On an `admission` wait: the runs and reservations that blocked the admit, when the port named them. */
-      readonly blockedBy?: LaneRunAdmissionBlockers }
+      readonly blockedBy?: LaneRunAdmissionBlockers;
+      /** On an `admission` wait: capacity was reserved by this very step; the run may take its next step in the same turn. Absent reads as today. */
+      readonly admitted?: true }
   | { readonly outcome: 'done' }
   | { readonly outcome: 'acted'; readonly step: LaneRunKeyStep; readonly key: string;
       readonly result: LaneRunJournalOutcome; readonly reasonCode: LaneRunResultReasonCode | null;
