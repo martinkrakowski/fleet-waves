@@ -755,6 +755,7 @@ describe('INV1S gate-slot probe script: a lock counts as held by device and inod
   }
 
   const row = (device: string, ino: number): string => `1: FLOCK  ADVISORY  WRITE 4242 ${device}:${ino} 0 EOF\n`;
+  const otherKind = (kind: string, device: string, ino: number): string => `2: ${kind} ${device}:${ino} 0 EOF\n`;
 
   it('counts a row of the file\'s own device and inode as held, and a row of another inode as not held', async () => {
     const script = await probeScript();
@@ -787,6 +788,32 @@ describe('INV1S gate-slot probe script: a lock counts as held by device and inod
       expect(runProbe(script, lockDir, 1, row(foreign, ino) + row(`${major}:${minor}`, ino))).toBe('held=1');
       // A foreign device row of an inode that is not the file's is no evidence of anything.
       expect(runProbe(script, lockDir, 1, row(foreign, ino + 1))).toBe('held=0');
+    } finally {
+      rmSync(lockDir, { recursive: true, force: true });
+    }
+  });
+
+  it('counts only exclusive flock holders: a POSIX record lock, a shared flock and a waiting row are not held slots', async () => {
+    const script = await probeScript();
+    const lockDir = mkdtempSync(join(tmpdir(), 'inv1s-probe-'));
+    try {
+      const file = join(lockDir, 'fleet-v2-gate-slot.1');
+      writeFileSync(file, '');
+      const { dev, ino } = statSync(file);
+      const { major, minor } = deviceKey(dev);
+      const own = `${major}:${minor}`;
+      // A POSIX lock of the same device and inode does not conflict with `flock`: the slot is free.
+      expect(runProbe(script, lockDir, 1, `1: POSIX  ADVISORY  WRITE 4242 ${own}:${ino} 0 EOF\n`)).toBe('held=0');
+      // A shared flock is a read lock, not what the gate takes.
+      expect(runProbe(script, lockDir, 1, `1: FLOCK  ADVISORY  READ  4242 ${own}:${ino} 0 EOF\n`)).toBe('held=0');
+      // A waiting row (`->`) is a waiter, never a holder.
+      expect(runProbe(script, lockDir, 1, `1: -> FLOCK  ADVISORY  WRITE 4242 ${own}:${ino} 0 EOF\n`)).toBe('held=0');
+      // A POSIX row of a foreign device with the same inode says nothing either.
+      expect(runProbe(script, lockDir, 1, otherKind('POSIX  ADVISORY  WRITE 4242', `${(Number.parseInt(major, 16) + 1).toString(16).padStart(2, '0')}:${minor}`, ino))).toBe('held=0');
+      // The exclusive flock row is the only kind that counts, next to the others.
+      expect(
+        runProbe(script, lockDir, 1, `1: POSIX  ADVISORY  WRITE 1 ${own}:${ino} 0 EOF\n` + row(own, ino) + `3: -> FLOCK  ADVISORY  WRITE 9 ${own}:${ino} 0 EOF\n`),
+      ).toBe('held=1');
     } finally {
       rmSync(lockDir, { recursive: true, force: true });
     }

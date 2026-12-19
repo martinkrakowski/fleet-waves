@@ -143,7 +143,9 @@ const KIB_PER_GIB = 1024 * 1024;
  * lock file whose device or inode cannot be read answers `held=unknown`, never `held=0` — an unreadable
  * slot state is never an idle host.
  *
- * A lock counts as held only when its table row names the lock file's own device and inode: the table
+ * A lock counts as held only when it is a holder of the kind `bin/gate-slot` takes (an exclusive `flock`: a
+ * `FLOCK ADVISORY WRITE` row; a POSIX record lock, a shared lock and a waiting row, which the table writes
+ * with a `->` after its number, are not holders) and its row names the lock file's own device and inode: the table
  * writes the device as hex `MAJ:MIN:INODE`, `stat` gives it as one number, which is split with the
  * kernel's own rule. A row with the file's inode on another device could be a different file (a
  * foreign filesystem) or the same file seen through a layer whose device number differs (btrfs, overlay,
@@ -168,9 +170,9 @@ while [ "$i" -le "$n" ]; do
     major=$(( ((dev >> 8) & 4095) | ((dev >> 32) & ~4095) ))
     minor=$(( (dev & 255) | ((dev >> 12) & ~255) ))
     key=$(printf '%02x:%02x:%s' "$major" "$minor" "$ino")
-    if grep -Eq "^[0-9]+: (FLOCK|POSIX) .* $key " "$locks"; then
+    if grep -Eq "^[0-9]+: FLOCK +ADVISORY +WRITE [0-9]+ $key " "$locks"; then
       held=$((held + 1))
-    elif grep -Eq "^[0-9]+: (FLOCK|POSIX) .* [0-9a-f]+:[0-9a-f]+:$ino " "$locks"; then
+    elif grep -Eq "^[0-9]+: FLOCK +ADVISORY +WRITE [0-9]+ [0-9a-f]+:[0-9a-f]+:$ino " "$locks"; then
       echo 'held=unknown'; exit 0
     fi
   fi
