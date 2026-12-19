@@ -2099,16 +2099,19 @@ describe('LaneRunAdmissionAdapter slot-weighted counts (FANOUT-5a)', () => {
   const OTHER_SCOPE = { projectId: 'project-example-1', platform: false, cloneHosts: ['lane-example', 'lane-other'] };
 
   /**
-   * A fan-out run holding one reservation per attempt: three held slots, on
-   * its own work order (a disjoint package, so only the caps can block).
+   * A fan-out run on its own work order (a disjoint package, so only the
+   * caps can block). The run lists `attemptIds`; the reservations are held
+   * for `heldAttemptIds` only, so a listed attempt may stay unheld (a later
+   * attempt of the run that has not reserved yet).
    */
   async function seedFanOutRun(
     harness: ReturnType<typeof makeHarness>,
     attemptIds: readonly string[] = FAN_ATTEMPTS,
+    heldAttemptIds: readonly string[] = attemptIds,
   ): Promise<void> {
     await harness.createRun(runRecord(FAN_RUN_ID, attemptIds, 'wo-example-2'));
     harness.workOrders.set('wo-example-2', workOrderFixture({ id: 'wo-example-2', ownedPaths: ['packages/other/src'] }));
-    for (const attemptId of attemptIds) {
+    for (const attemptId of heldAttemptIds) {
       await harness.holdReservation(attemptId);
     }
   }
@@ -2234,8 +2237,14 @@ describe('LaneRunAdmissionAdapter slot-weighted counts (FANOUT-5a)', () => {
 
   it('admit for one attempt of a multi-slot run ignores its sibling slots', async () => {
     const harness = makeHarness({ maxActiveRuns: 1 });
-    await seedFanOutRun(harness, [...FAN_ATTEMPTS, 'attempt-fan-4']);
+    // The run lists four attempts; its three siblings hold a reservation and
+    // the fourth holds none.
+    await seedFanOutRun(harness, [...FAN_ATTEMPTS, 'attempt-fan-4'], FAN_ATTEMPTS);
     harness.attempts.set('attempt-fan-1', attemptFixture('attempt-fan-1'));
+    for (const attemptId of FAN_ATTEMPTS) {
+      expect(await heldFor(harness.executionJournal, attemptId)).toBe(true);
+    }
+    expect(await heldFor(harness.executionJournal, 'attempt-fan-4')).toBe(false);
 
     // The fourth attempt of the run: the three slots its siblings hold are the
     // run's own, and the whole run is excluded from the caps.
