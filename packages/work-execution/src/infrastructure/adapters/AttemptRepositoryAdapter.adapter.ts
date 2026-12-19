@@ -109,6 +109,39 @@ function copyHandoff(record: AttemptRecord): AttemptRecord {
   return { ...record, handoff: { ...handoff, laneHost: { ...handoff.laneHost } } };
 }
 
+/**
+ * Runs a record's handoff through the reader before anything is written, so a
+ * save never persists a value the next read would refuse (and quarantine the
+ * store for). The handoff is judged on its JSON form, which is what the store
+ * writes: a key holding `undefined` is dropped there, so it is not a reason to
+ * refuse. `laneHost.hostName` is a required key of the stored shape, so a
+ * missing one is normalised to `null` on save (the reader itself refuses it).
+ */
+function validateHandoffForSave(record: AttemptRecord): AttemptRecord {
+  const handoff = record.handoff;
+  if (handoff === undefined || handoff === null) {
+    return record;
+  }
+  let candidate: unknown;
+  try {
+    candidate = JSON.parse(JSON.stringify(handoff));
+  } catch {
+    throw new Error(`Invalid handoff on attempt ${record.id}: the record was not saved`);
+  }
+  if (typeof candidate === 'object' && candidate !== null) {
+    const laneHost: unknown = (candidate as { laneHost?: unknown }).laneHost;
+    if (typeof laneHost === 'object' && laneHost !== null && !Array.isArray(laneHost)) {
+      const host = laneHost as { hostName?: unknown };
+      host.hostName = host.hostName ?? null;
+    }
+  }
+  const read = readAttemptHandoff(candidate);
+  if (read.kind !== 'valid') {
+    throw new Error(`Invalid handoff on attempt ${record.id}: the record was not saved`);
+  }
+  return { ...record, handoff: read.handoff };
+}
+
 function normalizeRecord(record: AttemptRecord): AttemptRecord {
   return copyHandoff(normalizeRecordBody(record));
 }
@@ -207,8 +240,9 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
     }
   }
 
-  async saveAttempt(record: AttemptRecord): Promise<void> {
+  async saveAttempt(input: AttemptRecord): Promise<void> {
     assertStoreWritable(this.options?.readOnly === true, 'AttemptRepositoryAdapter');
+    const record = validateHandoffForSave(input);
     const stateDir = this.options?.stateDir;
     const guardExisting = (existing: AttemptRecord): void => {
       // Immutable identity fields are guarded first: a stale revision must

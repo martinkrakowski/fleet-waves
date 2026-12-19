@@ -408,7 +408,7 @@ describe('dead waits (prerequisite missing or stopped without a successor)', () 
   it('keeps an order whose stopped prerequisite was re-dispatched under a newer work order', async () => {
     const s = stores();
     await s.workOrderRepo.saveWorkOrder(workOrder('wo-dep', { prerequisiteWorkOrderIds: ['wo-pre'], ownedPaths: ['a.ts'] }));
-    await s.workOrderRepo.saveWorkOrder(workOrder('wo-pre', { state: 'stopped', ownedPaths: ['c.ts'], updatedAtIso: PAST }));
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-pre', { state: 'stopped', ownedPaths: ['c.ts'], updatedAtIso: CREATED }));
     await s.workOrderRepo.saveWorkOrder(workOrder('wo-pre-2', { ownedPaths: ['d.ts'], createdAtIso: LATER, updatedAtIso: INSIDE }));
 
     expect(await useCase(s, vi.fn(raised)).expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: [] });
@@ -430,7 +430,7 @@ describe('dead waits (prerequisite missing or stopped without a successor)', () 
   it('a prerequisite re-dispatched after the candidate read stops the expiry', async () => {
     const s = stores();
     await s.workOrderRepo.saveWorkOrder(workOrder('wo-dep', { prerequisiteWorkOrderIds: ['wo-pre'], ownedPaths: ['a.ts'] }));
-    await s.workOrderRepo.saveWorkOrder(workOrder('wo-pre', { state: 'stopped', ownedPaths: ['c.ts'], updatedAtIso: PAST }));
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-pre', { state: 'stopped', ownedPaths: ['c.ts'], updatedAtIso: CREATED }));
     const exclusive = async <T>(work: () => Promise<T>) => {
       await s.workOrderRepo.saveWorkOrder(workOrder('wo-pre-2', { ownedPaths: ['d.ts'], createdAtIso: LATER, updatedAtIso: PAST }));
       return { outcome: 'ran' as const, value: await work() };

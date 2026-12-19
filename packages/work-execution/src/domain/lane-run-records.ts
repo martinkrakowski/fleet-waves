@@ -10,11 +10,12 @@
 import type { SeatPlanRole } from './value-objects/SeatPlan.vo.js';
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 import type { BaseBranchValue } from './base-branch.js';
-import { INITIAL_RECORD_SCHEMA_VERSION } from './record-schema-version.js';
+import { INITIAL_RECORD_SCHEMA_VERSION, isPlainRecordObject } from './record-schema-version.js';
 import type { LaneRunParkFindingView } from './park-findings-view.js';
 import { copyParkFinding, copyParkFindings } from './park-findings-view.js';
 import type { LaneRunParkClass } from './park-class.js';
 import { snapshotPlainDataRecord } from './plain-record-reads.js';
+import { containsSecretShape } from '@fleet/shared';
 
 export const LANE_RUN_RECORD_VERSION = 1 as const;
 
@@ -31,6 +32,101 @@ export const LANE_RUN_MAX_ROUND = 2;
 /** CB41: the default CI-fix round budget when `policy.conductor.ciFixRounds` is absent. */
 export const DEFAULT_CI_FIX_ROUNDS = 1;
 export const LANE_RUN_MAX_ATTEMPTS = 32;
+
+/** The supported candidate counts for an additive best-of-n fan-out. */
+export const FAN_OUT_MIN_N = 2 as const;
+export const FAN_OUT_MAX_N = 3 as const;
+
+/** The supported fan-out modes for a lane run. */
+export const LANE_RUN_FAN_OUT_MODES = ['off', 'best-of-n'] as const;
+export type LaneRunFanOutMode = (typeof LANE_RUN_FAN_OUT_MODES)[number];
+
+const FAN_OUT_WINNER_ATTEMPT_ID_MAX_BYTES = 256;
+
+/**
+ * A branch name safe for a fan-out attempt: 1..200 characters, no traversal,
+ * no Git-ref-forbidden suffix, no all-digit name and no secret-shaped value.
+ *
+ * The name is lane-run scoped on purpose. The infrastructure adapter
+ * `ForgeActionAdapter` already publishes a different helper under the name
+ * `isSafeBranchName`, and the package barrel (`packages/work-execution/src/index.ts`)
+ * re-exports the domain and the infrastructure barrels side by side: two
+ * same-named exports would make that barrel ambiguous (TS2308) and would break
+ * every consumer that imports the name from `@fleet/work-execution`.
+ */
+export function isSafeLaneBranchName(branch: unknown): branch is string {
+  if (typeof branch !== 'string') {
+    return false;
+  }
+  return (
+    branch.length <= 200 &&
+    branch.length > 0 &&
+    !branch.includes('..') &&
+    !branch.endsWith('/') &&
+    !branch.endsWith('.') &&
+    !branch.endsWith('.lock') &&
+    /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(branch) &&
+    !/^\d+$/.test(branch) &&
+    !containsSecretShape(branch)
+  );
+}
+
+/** Classify a value as a declared lane-run fan-out mode; anything else is `undefined`. */
+export function parseLaneRunFanOutMode(value: unknown): LaneRunFanOutMode | undefined {
+  return value === 'off' || value === 'best-of-n' ? value : undefined;
+}
+
+/**
+ * The effective fan-out mode of a lane run. An absent or explicitly undefined
+ * own key reads as `off`; a declared mode reads as itself; every other value
+ * or hostile shape reads as `unknown`. Total: never throws and never reads an
+ * inherited mode.
+ */
+export function resolveLaneRunFanOutMode(record: unknown): LaneRunFanOutMode | 'unknown' {
+  try {
+    if (!isPlainRecordObject(record)) {
+      return 'unknown';
+    }
+    if (!Object.hasOwn(record, 'fanOut')) {
+      return 'off';
+    }
+    const value = record.fanOut;
+    return value === undefined ? 'off' : (parseLaneRunFanOutMode(value) ?? 'unknown');
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
+ * The winning attempt id of a best-of-n lane run, when it is a non-empty id
+ * of at most 256 UTF-8 bytes without a secret shape. Every other shape reads
+ * as `null`. Total: never throws and never reads an inherited id.
+ */
+export function fanOutWinnerAttemptIdOf(record: unknown): string | null {
+  try {
+    if (resolveLaneRunFanOutMode(record) !== 'best-of-n' || !isPlainRecordObject(record)) {
+      return null;
+    }
+    if (!Object.hasOwn(record, 'fanOutWinnerAttemptId')) {
+      return null;
+    }
+    const value = record.fanOutWinnerAttemptId;
+    // UTF-8 uses at least one byte per UTF-16 code unit. This length pre-gate
+    // therefore rejects an oversized id before trimming or encoding it.
+    if (
+      typeof value !== 'string' ||
+      value.length > FAN_OUT_WINNER_ATTEMPT_ID_MAX_BYTES ||
+      value.trim().length === 0 ||
+      new TextEncoder().encode(value).byteLength > FAN_OUT_WINNER_ATTEMPT_ID_MAX_BYTES ||
+      containsSecretShape(value)
+    ) {
+      return null;
+    }
+    return value;
+  } catch {
+    return null;
+  }
+}
 
 /** `run-` followed by a ULID: no `/` or `@`, so it can never break a key. */
 export const LANE_RUN_ID_PATTERN = /^run-[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
@@ -422,6 +518,14 @@ export interface LaneRunRecord {
    * `started` through `resolveLaneRunProvenance`; an adopted run entered `collecting` without a dispatch.
    */
   readonly provenance?: LaneRunProvenance;
+  /** The additive fan-out mode; absent or `off` means no fan-out was requested. */
+  readonly fanOut?: LaneRunFanOutMode;
+  /** The candidate count for a best-of-n fan-out: 2 or 3. */
+  readonly fanOutN?: number;
+  /** The positive USD budget for a best-of-n fan-out. */
+  readonly fanOutBudgetUsd?: number;
+  /** The winning attempt id, or null while no winner is recorded. */
+  readonly fanOutWinnerAttemptId?: string | null;
   /** Record schema version on disk (Q5a, D6); absent reads as 1. */
   readonly schemaVersion?: number;
   /**
