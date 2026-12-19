@@ -26,6 +26,8 @@ function session(overrides: Partial<OrchestratorSessionRecord> = {}): Orchestrat
     projects: ['example-project'],
     claims: ['dispatch-attempt', 'prepare-fix'],
     scopes: ['message', 'orchestrate'],
+    role: 'observer',
+    topics: [],
     registeredByTokenId: 'token-example-1',
     startedAtIso: '2026-10-27T10:00:00.000Z',
     lastHeartbeatIso: '2026-10-27T10:00:30.000Z',

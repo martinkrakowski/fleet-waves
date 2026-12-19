@@ -64,10 +64,10 @@ export interface OrchestratorSessionRecord {
   readonly projects: readonly string[];
   readonly claims: readonly OrchestratorRequestKind[];
   readonly scopes: readonly OrchestratorSessionScope[];
-  /** The session's role: primary, shadow, or observer. Null default → observer. */
-  readonly role: readonly string | null;
-  /** Trigger codes this session is authorized for; absent → []. */
-  readonly topics: readonly string[];
+  /** The session's role. An absent legacy value is stored as `observer`. */
+  readonly role?: OrchestratorSessionRole;
+  /** Trigger codes this session is authorized for. An absent legacy value is stored as `[]`. */
+  readonly topics?: readonly OrchestratorSessionTopic[];
   /**
    * The id of the API token that registered this session — an identifier, never the token
    * or any part of it. Heartbeat and retire refuse any other token (O3). Until T3a the API

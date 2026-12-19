@@ -28,6 +28,7 @@ import { join, resolve } from "node:path";
 import type { OrchestratorSessionRecord } from "../../domain/orchestrator-session-records.js";
 import {
   OrchestratorSession,
+  assessPeerRoleAdmission,
   isOrchestratorAttached,
   isOrchestratorTokenId,
   ORCHESTRATOR_SESSION_LEASE_SECONDS,
@@ -81,7 +82,7 @@ function copy(stored: StoredOrchestratorSession): StoredOrchestratorSession {
       projects: stored.session.projects.slice(),
       claims: stored.session.claims.slice(),
       scopes: stored.session.scopes.slice(),
-      topics: stored.session.topics?.slice(),
+      topics: (stored.session.topics ?? []).slice(),
     },
   };
 }
@@ -125,10 +126,13 @@ function signalKindFor(
   ) {
     return "orchestrator";
   }
+  const beforeRole = before.role ?? 'observer';
+  const beforeTopics = before.topics ?? [];
+  const afterTopics = after.topics ?? [];
   if (
-    before.role !== after.role ||
-    before.topics.length !== after.topics.length ||
-    !elementWiseEqual(before.topics, after.topics)
+    beforeRole !== after.role ||
+    beforeTopics.length !== afterTopics.length ||
+    !elementWiseEqual(beforeTopics, afterTopics)
   ) {
     return "orchestrator";
   }

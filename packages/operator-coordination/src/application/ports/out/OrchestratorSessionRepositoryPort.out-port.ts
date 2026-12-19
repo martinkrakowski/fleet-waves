@@ -36,7 +36,7 @@ export class OrchestratorSessionRoleTakenError extends Error {
   readonly code = 'role-taken';
 
   constructor() {
-    super('role taken');
+    super('role-taken');
     this.name = 'OrchestratorSessionRoleTakenError';
     Object.setPrototypeOf(this, new.target.prototype);
   }
@@ -48,7 +48,7 @@ export class OrchestratorSessionShadowCapError extends Error {
   readonly code = 'shadow-cap';
 
   constructor() {
-    super('shadow cap');
+    super('shadow-cap');
     this.name = 'OrchestratorSessionShadowCapError';
     Object.setPrototypeOf(this, new.target.prototype);
   }

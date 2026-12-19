@@ -1,0 +1,388 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  OrchestratorSession,
+  ORCHESTRATOR_SESSION_ROLE_SCAN_LIMIT,
+  assessPeerRoleAdmission,
+  peerPresence,
+} from './OrchestratorSession.js';
+import type { OrchestratorSessionRecord } from '../orchestrator-session-records.js';
+
+const NOW = '2026-10-27T10:00:00.000Z';
+const STARTED = '2026-10-27T09:59:00.000Z';
+const LEASE_UNTIL = '2026-10-27T10:01:30.000Z';
+
+function input(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    orchestratorId: 'orch-example-1',
+    cliKind: 'claude-code',
+    model: 'example-provider/example-model',
+    host: 'example-host',
+    projects: ['proj-a'],
+    claims: ['dispatch-attempt'],
+    scopes: ['message'],
+    registeredByTokenId: 'token-example-1',
+    startedAtIso: STARTED,
+    lastHeartbeatIso: NOW,
+    leaseUntilIso: LEASE_UNTIL,
+    lastPolledRequestsAtIso: null,
+    status: 'active',
+    ...overrides,
+  };
+}
+
+function record(overrides: Record<string, unknown> = {}): OrchestratorSessionRecord {
+  const created = OrchestratorSession.create(input(overrides));
+  if (!created.success) {
+    throw created.error;
+  }
+  return created.value.toRecord();
+}
+
+function recordWithLease(
+  orchestratorId: string,
+  role: 'primary' | 'shadow',
+  project: string,
+  leaseUntilIso: string,
+): OrchestratorSessionRecord {
+  return record({
+    orchestratorId,
+    role,
+    projects: [project],
+    leaseUntilIso,
+  });
+}
+
+describe('OrchestratorSession roles and topics', () => {
+  it('a record without role or topics is an observer with empty topics', () => {
+    const withoutBoth = OrchestratorSession.create(input());
+    expect(withoutBoth.success).toBe(true);
+    if (!withoutBoth.success) {
+      return;
+    }
+    expect(withoutBoth.value.toRecord().role).toBe('observer');
+    expect(withoutBoth.value.toRecord().topics).toEqual([]);
+
+    const observer = OrchestratorSession.create(input({ role: 'observer' }));
+    expect(observer.success).toBe(true);
+    if (observer.success) {
+      expect(observer.value.toRecord().role).toBe('observer');
+      expect(observer.value.toRecord().topics).toEqual([]);
+    }
+
+    const topicsOnly = OrchestratorSession.create(input({ topics: ['gate-failed'] }));
+    expect(topicsOnly.success).toBe(true);
+    if (topicsOnly.success) {
+      expect(topicsOnly.value.toRecord().role).toBe('observer');
+      expect(topicsOnly.value.toRecord().topics).toEqual(['gate-failed']);
+    }
+  });
+
+  it('renewLease keeps role and topics', () => {
+    const created = OrchestratorSession.create(
+      input({ role: 'primary', topics: ['gate-failed'] }),
+    );
+    expect(created.success).toBe(true);
+    if (!created.success) {
+      return;
+    }
+    const renewed = created.value.renewLease('2026-10-27T10:00:30.000Z');
+    expect(renewed.success).toBe(true);
+    if (!renewed.success) {
+      return;
+    }
+    expect(renewed.value.toRecord().role).toBe('primary');
+    expect(renewed.value.toRecord().topics).toEqual(['gate-failed']);
+  });
+
+  it('presence follows the lease and is never a stored field', () => {
+    const live = record();
+    expect(peerPresence(live, '2026-10-27T10:01:29.999Z')).toBe('present');
+    expect(peerPresence(live, LEASE_UNTIL)).toBe('absent');
+    expect(peerPresence(record({ status: 'retired' }), '2026-10-27T10:00:30.000Z')).toBe('absent');
+    expect(peerPresence(live, 'not-a-time')).toBe('absent');
+    expect(peerPresence(null, NOW)).toBe('absent');
+    expect(peerPresence([], NOW)).toBe('absent');
+    expect(peerPresence(Object.create({ inherited: true }), NOW)).toBe('absent');
+    expect(Object.hasOwn(live, 'presence')).toBe(false);
+  });
+
+  it('a second live primary for one project is role-taken and a fifth live shadow is shadow-cap', () => {
+    const primary = recordWithLease('orch-primary-1', 'primary', 'proj-a', LEASE_UNTIL);
+    const candidatePrimary = recordWithLease('orch-primary-2', 'primary', 'proj-a', LEASE_UNTIL);
+    expect(assessPeerRoleAdmission(candidatePrimary, [primary], NOW)).toEqual({
+      ok: false,
+      reason: 'role-taken',
+    });
+    expect(assessPeerRoleAdmission(primary, [primary], NOW)).toEqual({ ok: true });
+    expect(
+      assessPeerRoleAdmission(
+        recordWithLease('orch-primary-3', 'primary', 'proj-b', LEASE_UNTIL),
+        [primary],
+        NOW,
+      ),
+    ).toEqual({ ok: true });
+
+    const shadows = Array.from({ length: 4 }, (_, index) =>
+      recordWithLease(`orch-shadow-${index}`, 'shadow', 'proj-a', LEASE_UNTIL),
+    );
+    expect(
+      assessPeerRoleAdmission(
+        recordWithLease('orch-shadow-4', 'shadow', 'proj-a', LEASE_UNTIL),
+        shadows,
+        NOW,
+      ),
+    ).toEqual({ ok: false, reason: 'shadow-cap' });
+    expect(
+      assessPeerRoleAdmission(
+        recordWithLease('orch-shadow-other', 'shadow', 'proj-b', LEASE_UNTIL),
+        shadows,
+        NOW,
+      ),
+    ).toEqual({ ok: true });
+    expect(
+      assessPeerRoleAdmission(
+        record({ orchestratorId: 'orch-observer', role: 'observer' }),
+        [primary],
+        NOW,
+      ),
+    ).toEqual({ ok: true });
+    expect(
+      assessPeerRoleAdmission(
+        recordWithLease('orch-shadow-beside-primary', 'shadow', 'proj-a', LEASE_UNTIL),
+        [primary],
+        NOW,
+      ),
+    ).toEqual({ ok: true });
+    expect(
+      assessPeerRoleAdmission(
+        { ...candidatePrimary, role: 'not-a-role' } as unknown as OrchestratorSessionRecord,
+        [],
+        NOW,
+      ),
+    ).toEqual({ ok: false, reason: 'role-taken' });
+  });
+
+  it('a lapsed or retired holder does not keep the slot', () => {
+    const lapsed = record({
+      orchestratorId: 'orch-lapsed',
+      role: 'primary',
+      lastHeartbeatIso: '2026-10-27T09:59:30.000Z',
+      leaseUntilIso: NOW,
+    });
+    const candidate = recordWithLease('orch-live', 'primary', 'proj-a', LEASE_UNTIL);
+    expect(assessPeerRoleAdmission(candidate, [lapsed], NOW)).toEqual({ ok: true });
+    expect(
+      assessPeerRoleAdmission(
+        candidate,
+        [record({ orchestratorId: 'orch-retired', role: 'primary', status: 'retired' })],
+        NOW,
+      ),
+    ).toEqual({ ok: true });
+  });
+
+  it('a primary with no projects takes no project slot', () => {
+    const noProjects = record({
+      orchestratorId: 'orch-no-project-1',
+      role: 'primary',
+      projects: [],
+    });
+    const anotherWithoutProjects = record({
+      orchestratorId: 'orch-no-project-2',
+      role: 'primary',
+      projects: [],
+    });
+    expect(noProjects.projects).toEqual([]);
+    expect(assessPeerRoleAdmission(anotherWithoutProjects, [noProjects], NOW)).toEqual({
+      ok: true,
+    });
+    expect(
+      assessPeerRoleAdmission(
+        recordWithLease('orch-project-a', 'primary', 'proj-a', LEASE_UNTIL),
+        [noProjects],
+        NOW,
+      ),
+    ).toEqual({ ok: true });
+  });
+
+  it('hostile session input is refused and never echoed', () => {
+    const refusals: Array<{ input: unknown; reason: string }> = [
+      { input: null, reason: 'OrchestratorSession requires a record' },
+      { input: undefined, reason: 'OrchestratorSession requires a record' },
+      { input: 1, reason: 'OrchestratorSession requires a record' },
+      { input: 'x', reason: 'OrchestratorSession requires a record' },
+      { input: [], reason: 'OrchestratorSession requires a record' },
+      { input: Object.create({ inherited: true }), reason: 'OrchestratorSession requires a record' },
+      { input: input({ role: null }), reason: 'OrchestratorSession role is not one of primary, shadow, observer' },
+      { input: input({ role: 7 }), reason: 'OrchestratorSession role is not one of primary, shadow, observer' },
+      { input: input({ role: ['primary'] }), reason: 'OrchestratorSession role is not one of primary, shadow, observer' },
+      { input: input({ role: { name: 'primary' } }), reason: 'OrchestratorSession role is not one of primary, shadow, observer' },
+      { input: input({ role: 'p'.repeat(17) }), reason: 'OrchestratorSession role is not one of primary, shadow, observer' },
+      { input: input({ topics: 'gate-failed' }), reason: 'OrchestratorSession topics must be distinct trigger codes' },
+      { input: input({ topics: [1] }), reason: 'OrchestratorSession topics must be distinct trigger codes' },
+      { input: input({ topics: ['Gate-failed'] }), reason: 'OrchestratorSession topics must be distinct trigger codes' },
+      { input: input({ topics: ['gate-failed', 'gate-failed'] }), reason: 'OrchestratorSession topics must be distinct trigger codes' },
+      { input: input({ topics: ['gate-failed', undefined, 'run-parked'] }), reason: 'OrchestratorSession topics must be distinct trigger codes' },
+      { input: input({ topics: undefined }), reason: 'OrchestratorSession topics must be distinct trigger codes' },
+      { input: input({ note: 'unknown' }), reason: 'OrchestratorSession has an unknown key' },
+      { input: input({ constructor: 'unknown' }), reason: 'OrchestratorSession has an unknown key' },
+      { input: input({ prototype: 'unknown' }), reason: 'OrchestratorSession has an unknown key' },
+    ];
+
+    for (const refusal of refusals) {
+      const result = OrchestratorSession.create(refusal.input);
+      expect(result.success).toBe(false);
+      if (result.success) {
+        continue;
+      }
+      expect(result.error.message).toBe(refusal.reason);
+      expect(result.error.message).not.toContain('XYZZY');
+    }
+
+    let roleGetterCalls = 0;
+    const roleAccessor = input();
+    Object.defineProperty(roleAccessor, 'role', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        roleGetterCalls += 1;
+        throw new Error('role getter exploded');
+      },
+    });
+    const roleResult = OrchestratorSession.create(roleAccessor);
+    expect(roleResult.success).toBe(false);
+    if (!roleResult.success) {
+      expect(roleResult.error.message).toBe(
+        'OrchestratorSession role is not one of primary, shadow, observer',
+      );
+    }
+    expect(roleGetterCalls).toBe(0);
+
+    const protoPolluted = input({ note: 'unknown' });
+    Object.defineProperty(protoPolluted, '__proto__', {
+      configurable: true,
+      enumerable: true,
+      value: { polluted: true },
+      writable: true,
+    });
+    const protoResult = OrchestratorSession.create(protoPolluted);
+    expect(protoResult.success).toBe(false);
+    if (!protoResult.success) {
+      expect(protoResult.error.message).toBe('OrchestratorSession has an unknown key');
+    }
+
+    let topicIndexReads = 0;
+    const longTopics = new Proxy(['gate-failed'], {
+      get(target, property, receiver) {
+        if (property === 'length') {
+          return 9;
+        }
+        if (typeof property === 'string' && /^\d+$/.test(property)) {
+          topicIndexReads += 1;
+          throw new Error('topic index exploded');
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    const longResult = OrchestratorSession.create(input({ topics: longTopics }));
+    expect(longResult.success).toBe(false);
+    if (!longResult.success) {
+      expect(longResult.error.message).toBe(
+        'OrchestratorSession topics must be distinct trigger codes',
+      );
+    }
+    expect(topicIndexReads).toBe(0);
+
+    const throwingLength = new Proxy([], {
+      get(target, property, receiver) {
+        if (property === 'length') {
+          throw new Error('length exploded');
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    const throwingResult = OrchestratorSession.create(input({ topics: throwingLength }));
+    expect(throwingResult.success).toBe(false);
+    if (!throwingResult.success) {
+      expect(throwingResult.error.message).toBe('OrchestratorSession input could not be read');
+    }
+  });
+
+  it('role admission is fail-closed for hostile arrays and elements', () => {
+    const candidate = recordWithLease('orch-candidate', 'primary', 'proj-a', LEASE_UNTIL);
+    expect(
+      assessPeerRoleAdmission(
+        candidate,
+        null as unknown as readonly OrchestratorSessionRecord[],
+        NOW,
+      ),
+    ).toEqual({ ok: false, reason: 'role-taken' });
+    expect(assessPeerRoleAdmission(candidate, [], 'not-a-time')).toEqual({
+      ok: false,
+      reason: 'role-taken',
+    });
+
+    const throwing = {
+      length: 1,
+      0: {
+        get orchestratorId(): string {
+          throw new Error('element exploded');
+        },
+      },
+    } as unknown as readonly OrchestratorSessionRecord[];
+    expect(assessPeerRoleAdmission(candidate, throwing, NOW)).toEqual({
+      ok: false,
+      reason: 'role-taken',
+    });
+
+    const throwingProjects = {
+      length: 1,
+      0: {
+        get projects(): readonly string[] {
+          throw new Error('projects exploded');
+        },
+        orchestratorId: 'orch-hostile',
+        role: 'primary',
+        status: 'active',
+        leaseUntilIso: LEASE_UNTIL,
+      },
+    } as unknown as readonly OrchestratorSessionRecord[];
+    expect(assessPeerRoleAdmission(candidate, throwingProjects, NOW)).toEqual({
+      ok: false,
+      reason: 'role-taken',
+    });
+
+    const sparse: OrchestratorSessionRecord[] = [];
+    sparse.length = 1;
+    expect(assessPeerRoleAdmission(candidate, sparse, NOW)).toEqual({ ok: true });
+
+    const tooLong = {
+      length: ORCHESTRATOR_SESSION_ROLE_SCAN_LIMIT + 1,
+    } as unknown as readonly OrchestratorSessionRecord[];
+    expect(assessPeerRoleAdmission(candidate, tooLong, NOW)).toEqual({
+      ok: false,
+      reason: 'role-taken',
+    });
+  });
+
+  it('registration candidates use a captured topics length', () => {
+    let lengthReads = 0;
+    let indexReads = 0;
+    const topics = new Proxy(['gate-failed'], {
+      get(target, property, receiver) {
+        if (property === 'length') {
+          lengthReads += 1;
+          return lengthReads === 1 ? 1 : 9;
+        }
+        if (typeof property === 'string' && /^\d+$/.test(property)) {
+          indexReads += 1;
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    const created = OrchestratorSession.create(input({ topics }));
+    expect(created.success).toBe(true);
+    expect(lengthReads).toBe(1);
+    expect(indexReads).toBeLessThanOrEqual(8);
+  });
+});

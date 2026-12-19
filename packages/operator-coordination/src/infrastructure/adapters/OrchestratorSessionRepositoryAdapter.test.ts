@@ -21,6 +21,8 @@ import type { OrchestratorSessionRecord } from '../../domain/orchestrator-sessio
 import {
   OrchestratorSessionIdentityAlreadyActiveError,
   OrchestratorSessionRevisionConflictError,
+  OrchestratorSessionRoleTakenError,
+  OrchestratorSessionShadowCapError,
 } from '../../application/ports/out/OrchestratorSessionRepositoryPort.out-port.js';
 import type { OrchestratorSessionIdentity } from '../../application/ports/out/OrchestratorSessionRepositoryPort.out-port.js';
 import { OrchestratorSessionRepositoryAdapter } from './OrchestratorSessionRepositoryAdapter.adapter.js';
@@ -83,6 +85,34 @@ async function activeIds(
   adapter: OrchestratorSessionRepositoryAdapter,
 ): Promise<readonly string[]> {
   return (await adapter.list({ status: 'active' })).map((entry) => entry.session.orchestratorId);
+}
+
+function roleRecord(
+  orchestratorId: string,
+  role: 'primary' | 'shadow',
+  projects: readonly string[],
+): OrchestratorSessionRecord {
+  const created = OrchestratorSession.create({
+    orchestratorId,
+    cliKind: 'claude-code',
+    model: null,
+    host: 'role-host',
+    projects,
+    claims: [],
+    scopes: [],
+    role,
+    topics: [],
+    registeredByTokenId: 'role-token',
+    startedAtIso: '2026-10-27T09:59:00.000Z',
+    lastHeartbeatIso: '2026-10-27T09:59:30.000Z',
+    leaseUntilIso: '2026-10-27T10:01:00.000Z',
+    lastPolledRequestsAtIso: null,
+    status: 'active',
+  });
+  if (!created.success) {
+    throw created.error;
+  }
+  return created.value.toRecord();
 }
 
 describe('one active session per conductor identity (real adapter, temp dir)', () => {
@@ -194,6 +224,125 @@ describe('one active session per conductor identity (real adapter, temp dir)', (
     await expect(adapter.save(renewed.value.toRecord(), stored.revision)).resolves.toMatchObject({
       revision: stored.revision + 1,
     });
+  });
+
+  it('an old orchestrators file without role or topics loads and is not quarantined', async () => {
+    const dir = tempDir();
+    const legacySession = activeRecord('orch-legacy');
+    const legacyWithoutRoleOrTopics: Record<string, unknown> = { ...legacySession };
+    delete legacyWithoutRoleOrTopics.role;
+    delete legacyWithoutRoleOrTopics.topics;
+    await fs.writeFile(
+      join(dir, 'orchestrators.json'),
+      JSON.stringify([{ revision: 1, session: legacyWithoutRoleOrTopics }]),
+      'utf8',
+    );
+
+    const adapter = fileAdapter(dir);
+    await expect(adapter.get('orch-legacy')).resolves.toMatchObject({
+      revision: 1,
+      session: { role: 'observer', topics: [] },
+    });
+    await expect(fs.readFile(join(dir, 'orchestrators.json'), 'utf8')).resolves.toContain('orch-legacy');
+  });
+
+  it('saving a second live primary throws role-taken under the lock', async () => {
+    const dir = tempDir();
+    const adapter = fileAdapter(dir);
+    await adapter.save(roleRecord('orch-primary-1', 'primary', ['proj-a']), 0);
+    await expect(
+      adapter.save(roleRecord('orch-primary-2', 'primary', ['proj-a']), 0),
+    ).rejects.toMatchObject({
+      constructor: OrchestratorSessionRoleTakenError,
+      code: 'role-taken',
+    });
+    expect(await activeIds(adapter)).toEqual(['orch-primary-1']);
+
+    const shadowDir = tempDir();
+    const shadowAdapter = fileAdapter(shadowDir);
+    for (let index = 0; index < 4; index += 1) {
+      await shadowAdapter.save(
+        roleRecord(`orch-shadow-${index}`, 'shadow', ['proj-shadow']),
+        0,
+      );
+    }
+    await expect(
+      shadowAdapter.save(roleRecord('orch-shadow-new', 'shadow', ['proj-shadow']), 0),
+    ).rejects.toMatchObject({
+      constructor: OrchestratorSessionShadowCapError,
+      code: 'shadow-cap',
+    });
+    expect(await activeIds(shadowAdapter)).toHaveLength(4);
+  });
+
+  it("a lapsed primary's renewing save throws role-taken once another primary is live", async () => {
+    const dir = tempDir();
+    const adapter = fileAdapter(dir);
+    const lapsed = {
+      ...roleRecord('orch-primary-1', 'primary', ['proj-a']),
+      startedAtIso: '2026-10-27T09:57:00.000Z',
+      lastHeartbeatIso: '2026-10-27T09:58:00.000Z',
+      leaseUntilIso: '2026-10-27T09:59:00.000Z',
+    };
+    await adapter.save(lapsed, 0);
+
+    const replacement: OrchestratorSessionRecord = {
+      ...roleRecord('orch-primary-2', 'primary', ['proj-a']),
+      startedAtIso: NOW,
+      lastHeartbeatIso: NOW,
+      leaseUntilIso: '2026-10-27T10:01:30.000Z',
+    };
+    const legacy = [
+      { revision: 1, session: replacement },
+    ];
+    await fs.writeFile(join(dir, 'orchestrators.json'), JSON.stringify(legacy), 'utf8');
+
+    const created = OrchestratorSession.create({
+      ...lapsed,
+      lastHeartbeatIso: NOW,
+      leaseUntilIso: '2026-10-27T10:01:30.000Z',
+    });
+    if (!created.success) {
+      throw created.error;
+    }
+    await expect(adapter.save(created.value.toRecord(), 0)).rejects.toMatchObject({
+      constructor: OrchestratorSessionRoleTakenError,
+      code: 'role-taken',
+    });
+    expect(await activeIds(adapter)).toEqual(['orch-primary-2']);
+  });
+
+  it('a conductor adoption stays an observer and does not take a primary slot', async () => {
+    const dir = tempDir();
+    const adapter = fileAdapter(dir);
+    const adopted = await adapter.registerOrAdoptSession(
+      identityFor(dir, 'orch-conductor', { projects: ['proj-a'] }),
+      NOW,
+    );
+    expect(adopted).toMatchObject({
+      outcome: 'registered',
+      session: { role: 'observer', topics: [] },
+    });
+    await expect(
+      adapter.save(roleRecord('orch-primary', 'primary', ['proj-a']), 0),
+    ).resolves.toMatchObject({ revision: 1 });
+  });
+
+  it('a role change is announced as orchestrator, not heartbeat', async () => {
+    const dir = tempDir();
+    const signals: string[] = [];
+    const adapter = new OrchestratorSessionRepositoryAdapter({
+      stateDir: dir,
+      changeSignal: {
+        emit(signal) {
+          signals.push(signal.kind);
+        },
+      },
+    });
+    const observer = roleRecord('orch-role-change', 'primary', ['proj-a']);
+    await adapter.save({ ...observer, role: 'observer' }, 0);
+    await adapter.save(observer, 1);
+    expect(signals.at(-1)).toBe('orchestrator');
   });
 
   it('malformed runtime input is refused with a typed reason and writes nothing', async () => {

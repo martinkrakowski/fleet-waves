@@ -11,18 +11,17 @@
 import {
   OrchestratorSession,
   ORCHESTRATOR_SESSION_LEASE_SECONDS,
+  assessPeerRoleAdmission,
   isOrchestratorTokenId,
 } from '../../domain/entities/OrchestratorSession.js';
-import {
-  ORCHESTRATOR_SESSION_ROLES,
-  ORCHESTRATOR_SESSION_TOPICS,
-  type OrchestratorSessionRole,
-  type OrchestratorSessionTopic,
-} from '../../domain/orchestrator-session-records.js';
 import { ORCHESTRATOR_SESSION_SCOPES } from '../../domain/orchestrator-session-records.js';
+import { plainArrayCopy } from '../../domain/record-input.js';
+
 import {
   OrchestratorSessionIdentityAlreadyActiveError,
   OrchestratorSessionRevisionConflictError,
+  OrchestratorSessionRoleTakenError,
+  OrchestratorSessionShadowCapError,
   type OrchestratorSessionRepositoryPort,
 } from '../ports/out/OrchestratorSessionRepositoryPort.out-port.js';
 import type {
@@ -36,14 +35,19 @@ export interface RegisterOrchestratorSessionDependencies {
   readonly clock: OrchestratorSessionClock;
 }
 
-/** The registration body is closed: exactly these keys, never scopes, status or times. */
-const REGISTRATION_BODY_KEYS: readonly string[] = [
+/** The six original registration keys are required; `role` and `topics` are optional. */
+const REQUIRED_REGISTRATION_BODY_KEYS: readonly string[] = [
   'orchestratorId',
   'cliKind',
   'model',
   'host',
   'projects',
   'claims',
+];
+
+/** The closed body allows exactly these eight keys, never scopes, status or times. */
+const ALLOWED_REGISTRATION_BODY_KEYS: readonly string[] = [
+  ...REQUIRED_REGISTRATION_BODY_KEYS,
   'role',
   'topics',
 ];
@@ -55,35 +59,43 @@ type RegistrationBodyRead =
 
 /** Read the closed registration body by descriptor, like the domain reads its records. */
 function readClosedRegistrationBody(body: unknown): RegistrationBodyRead {
-  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
-    return { ok: false, reason: 'record' };
-  }
-  const prototype = Object.getPrototypeOf(body);
-  if (prototype !== Object.prototype && prototype !== null) {
-    return { ok: false, reason: 'record' };
-  }
-  const ownKeys = Reflect.ownKeys(body);
-  // Own keys are distinct, so more keys than the closed set means an unknown one.
-  if (ownKeys.length > REGISTRATION_BODY_KEYS.length) {
-    return { ok: false, reason: 'unknown-key' };
-  }
-  const value: Record<string, unknown> = {};
-  for (const key of ownKeys) {
-    if (typeof key !== 'string' || !REGISTRATION_BODY_KEYS.includes(key)) {
+  try {
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+      return { ok: false, reason: 'record' };
+    }
+    const prototype = Object.getPrototypeOf(body);
+    if (prototype !== Object.prototype && prototype !== null) {
+      return { ok: false, reason: 'record' };
+    }
+    const ownKeys = Reflect.ownKeys(body);
+    // Own keys are distinct, so more keys than the closed set means an unknown one.
+    if (ownKeys.length > ALLOWED_REGISTRATION_BODY_KEYS.length) {
       return { ok: false, reason: 'unknown-key' };
     }
-    const descriptor = Object.getOwnPropertyDescriptor(body, key);
-    if (descriptor === undefined || !descriptor.enumerable) {
-      return { ok: false, reason: 'unknown-key' };
+    const value: Record<string, unknown> = {};
+    for (const key of ownKeys) {
+      if (typeof key !== 'string' || !ALLOWED_REGISTRATION_BODY_KEYS.includes(key)) {
+        return { ok: false, reason: 'unknown-key' };
+      }
+      const descriptor = Object.getOwnPropertyDescriptor(body, key);
+      if (descriptor === undefined || !descriptor.enumerable) {
+        return { ok: false, reason: 'unknown-key' };
+      }
+      if (descriptor.get !== undefined || descriptor.set !== undefined) {
+        return { ok: false, reason: 'record' };
+      }
+      value[key] = descriptor.value;
     }
-    value[key] = descriptor.value;
+    // Named from the closed list, never from the input.
+    const missing = REQUIRED_REGISTRATION_BODY_KEYS.find((key) => !Object.hasOwn(value, key));
+    if (missing !== undefined) {
+      return { ok: false, reason: 'missing-key', key: missing };
+    }
+    return { ok: true, value };
+  } catch {
+    // A Proxy trap that throws while the body is read is an unreadable record.
+    return { ok: false, reason: 'record' };
   }
-  // Named from the closed list, never from the input.
-  const missing = REGISTRATION_BODY_KEYS.find((key) => !Object.hasOwn(value, key));
-  if (missing !== undefined) {
-    return { ok: false, reason: 'missing-key', key: missing };
-  }
-  return { ok: true, value };
 }
 
 function registrationBodyRefusal(read: Exclude<RegistrationBodyRead, { ok: true }>): string {
@@ -125,22 +137,48 @@ export class RegisterOrchestratorSessionUseCase implements RegisterOrchestratorS
     const bodyRecord = read.value;
 
     // Topics length validation: read length once, reject invalid length before copying.
-    if (Array.isArray(bodyRecord.topics)) {
-      const topicsLength = bodyRecord.topics.length;
-      if (!Number.isInteger(topicsLength) || topicsLength < 0 || topicsLength > 8) {
-        return {
-          outcome: 'refused',
-          reason: 'OrchestratorSession topics must be distinct trigger codes',
-        };
+    let topics: unknown;
+    let projects: unknown;
+    let claims: unknown;
+    try {
+      if (Object.hasOwn(bodyRecord, 'topics')) {
+        const submittedTopics = bodyRecord.topics;
+        if (!Array.isArray(submittedTopics)) {
+          return {
+            outcome: 'refused',
+            reason: 'OrchestratorSession topics must be distinct trigger codes',
+          };
+        }
+        const topicsLength = submittedTopics.length;
+        if (!Number.isInteger(topicsLength) || topicsLength < 0 || topicsLength > 8) {
+          return {
+            outcome: 'refused',
+            reason: 'OrchestratorSession topics must be distinct trigger codes',
+          };
+        }
+        topics = plainArrayCopy(submittedTopics, topicsLength);
       }
+
+      // Every array input is copied by index before any check, and that copy is what is stored.
+      projects = plainArrayCopy(bodyRecord.projects);
+      claims = plainArrayCopy(bodyRecord.claims);
+    } catch {
+      return {
+        outcome: 'refused',
+        reason: 'OrchestratorSession registration requires a record',
+      };
     }
 
-    // Every array input is copied by index before any check, and that copy is what is stored.
-    const projects = plainArrayCopy(bodyRecord.projects);
-    const claims = plainArrayCopy(bodyRecord.claims);
-
     // 2. The presented scopes are the token's own scopes; they come only from here.
-    const presentedCopy = plainArrayCopy(presentedScopes);
+    let presentedCopy: unknown;
+    try {
+      presentedCopy = plainArrayCopy(presentedScopes);
+    } catch {
+      return {
+        outcome: 'refused',
+        reason: 'the presenting token\'s scopes could not be read',
+      };
+    }
     if (!Array.isArray(presentedCopy)) {
       return {
         outcome: 'refused',
@@ -183,11 +221,11 @@ export class RegisterOrchestratorSessionUseCase implements RegisterOrchestratorS
       lastPolledRequestsAtIso: null,
       status: 'active',
     };
-    if ('role' in bodyRecord) {
+    if (Object.hasOwn(bodyRecord, 'role')) {
       createRecord.role = bodyRecord.role;
     }
-    if ('topics' in bodyRecord) {
-      createRecord.topics = bodyRecord.topics;
+    if (Object.hasOwn(bodyRecord, 'topics')) {
+      createRecord.topics = topics;
     }
     const createdResult = OrchestratorSession.create(createRecord);
     if (!createdResult.success) {
@@ -209,7 +247,11 @@ export class RegisterOrchestratorSessionUseCase implements RegisterOrchestratorS
     const listedSessions = await this.deps.sessionRepo.list();
 
     // 6. Assess peer role admission against listed sessions.
-    const admission = assessPeerRoleAdmission(sessionRecord, listedSessions, nowIso);
+    const admission = assessPeerRoleAdmission(
+      sessionRecord,
+      listedSessions.map((entry) => entry.session),
+      nowIso,
+    );
     if (!admission.ok) {
       return { outcome: 'refused', reason: admission.reason };
     }
@@ -240,17 +282,4 @@ export class RegisterOrchestratorSessionUseCase implements RegisterOrchestratorS
       throw error;
     }
   }
-}
-
-/** A fresh plain array copied by index (no iterator, no species); a non-array is returned unchanged. */
-function plainArrayCopy(value: unknown): unknown {
-  if (!Array.isArray(value)) {
-    return value;
-  }
-  const copy: unknown[] = [];
-  for (let index = 0; index < value.length; index += 1) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, index);
-    copy.push(descriptor === undefined ? undefined : descriptor.value);
-  }
-  return copy;
 }
