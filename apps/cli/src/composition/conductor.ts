@@ -81,6 +81,8 @@ import {
 } from '@fleet/installation';
 import {
   assessmentIdForAttempt,
+  reviewEmbedLimitsOf,
+  type ReviewApiRouteOptions,
   reviewerChainSeatIds,
   selectReviewerSeat,
 } from '@fleet/evidence-and-acceptance';
@@ -141,6 +143,8 @@ export interface ComposeConductorInput {
   readonly runner: ExecutionRunnerPort;
   /** Resolves the executor of a project clone's recorded host (the nightly archive bundle). */
   readonly executorForRecordedHost: ConstructorParameters<typeof ArchiveBundleAdapter>[0]['executorForRecordedHost'];
+  /** The review transport's api configuration, so an opted-in opencode seat is classed as the router will run it. */
+  readonly reviewApiRoute?: ReviewApiRouteOptions;
   /** The grace-period reap of clean, terminal, never-published runs (default 72 h, bundles beside the pool); see `resolveGraceReapConfig`. */
   readonly graceReap?: GraceReapConfig;
 }
@@ -711,6 +715,9 @@ export function composeConductor(input: ComposeConductorInput) {
         coordination.askOwnerQuestion.askOwnerQuestion(request as AskOwnerQuestionRequest),
     }),
     autoMergeEnabled,
+    // What each required reviewer role's seats can embed in a review prompt; the collect step parks a head no
+    // required role can take. Roles that cannot be classified are left out (not checked).
+    reviewEmbedLimits: reviewEmbedLimitsOf(installationSeats, installationChains, input.reviewApiRoute),
   };
 
   return { conductor };

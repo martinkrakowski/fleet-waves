@@ -62,6 +62,7 @@ export * from "./land-adoption-rereview.js";
 export * from "./land-shadow-comparator.js";
 export * from "./lane-activity-records.js";
 export * from "./lane-diff-check.js";
+export * from "./lane-exception.js";
 export * from "./lane-history.js";
 export * from "./lane-plan-graph.js";
 export * from "./lane-plan-records.js";
