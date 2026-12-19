@@ -38,7 +38,6 @@ import type {
 const MAX_RUNS = 4096;
 const UNKNOWN_STATE = "unknown";
 const SHA_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const MAX_JOURNAL_ENTRIES_PER_RUN = 4096;
 const MAX_OPEN_PULL_REQUESTS = 1000;
 const MAX_LABELS_PER_PULL_REQUEST = 64;
 const MAX_PLANS = 1000;
@@ -401,13 +400,13 @@ function conductStateOf(
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
 ): string {
-  let state: string = UNKNOWN_STATE;
-  for (const entry of entries) {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]!;
     if (entry.kind === "conduct" && entry.runId === runId && entry.state !== null) {
-      state = entry.state;
+      return entry.state;
     }
   }
-  return state;
+  return UNKNOWN_STATE;
 }
 
 /**
@@ -533,9 +532,7 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
       records.map((record) => record.runId),
     );
     for (const record of records) {
-      const entries = (grouped.get(record.runId) ?? []).slice(
-        -MAX_JOURNAL_ENTRIES_PER_RUN,
-      );
+      const entries = grouped.get(record.runId) ?? [];
       states.set(record.runId, conductStateOf(entries, record.runId));
     }
     return states;

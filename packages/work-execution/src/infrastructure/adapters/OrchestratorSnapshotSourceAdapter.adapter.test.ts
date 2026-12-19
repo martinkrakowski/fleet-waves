@@ -878,8 +878,8 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
       expect(built.ok && built.snapshot.truncated).toBe(true);
     });
 
-    it("reads a run whose journal tail holds no conduct entry as unknown", async () => {
-      const filler = Array.from({ length: 4096 }, (_, i) => ({
+    it("reads the last conduct state of a run behind 5,000 later entries", async () => {
+      const filler = Array.from({ length: 5000 }, (_, i) => ({
         ...conductEntry(RUN_ID),
         entryId: `f-${i}`,
         kind: "intent" as const,
@@ -889,15 +889,13 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
         runJournal: {
           listForRuns: vi.fn(
             async () =>
-              new Map([
-                [RUN_ID, [conductEntry(RUN_ID), ...filler, ...filler]],
-              ]) as never,
+              new Map([[RUN_ID, [conductEntry(RUN_ID), ...filler]]]) as never,
           ),
         },
       });
       const input = await adapter.read();
       expect((input.runs as readonly { state: string }[])[0]!.state).toBe(
-        "unknown",
+        "running",
       );
     });
 
