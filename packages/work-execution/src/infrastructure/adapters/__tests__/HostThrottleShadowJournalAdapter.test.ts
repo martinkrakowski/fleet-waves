@@ -179,6 +179,41 @@ describe('HostThrottleShadowJournalAdapter', () => {
     ]);
   });
 
+  it('restores an existing eviction generation when a later rotation rename fails', async () => {
+    mkdirSync(join(dir, 'host-throttle'), { recursive: true });
+    const current = `${JSON.stringify(row({ recordedAtIso: '2026-12-19T10:00:04.000Z' }))}\n`;
+    const fifth = `${JSON.stringify(row({ recordedAtIso: '2026-12-19T10:00:05.000Z' }))}\n`;
+    const sixth = `${JSON.stringify(row({ recordedAtIso: '2026-12-19T10:00:06.000Z' }))}\n`;
+    writeFileSync(file, current);
+    writeFileSync(`${file}.5`, fifth);
+    writeFileSync(`${file}.6`, sixth);
+
+    const realRename = fsPromises.rename;
+    vi.spyOn(fsPromises, 'rename').mockImplementation(async (...args: Parameters<typeof realRename>) => {
+      const [from, to] = args as [string, string];
+      if (from === `${file}.next` && to === file) {
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+      }
+      return realRename(...args);
+    });
+
+    const journal = new HostThrottleShadowJournalAdapter({
+      stateDir: dir,
+      maxFileBytes: statSync(file).size,
+    });
+    expect(await journal.append(row({ recordedAtIso: '2026-12-19T10:00:07.000Z' }))).toEqual({
+      outcome: 'refused',
+      reasonCode: 'store-unreadable',
+    });
+    vi.restoreAllMocks();
+
+    expect(readFileSync(file, 'utf8')).toBe(current);
+    expect(readFileSync(`${file}.5`, 'utf8')).toBe(fifth);
+    expect(readFileSync(`${file}.6`, 'utf8')).toBe(sixth);
+    expect(existsSync(`${file}.1`)).toBe(false);
+    expect(existsSync(`${file}.next`)).toBe(false);
+  });
+
   it('treats a damaged row as an unreadable journal and never as an empty one', async () => {
     const journal = new HostThrottleShadowJournalAdapter({ stateDir: dir });
     expect(await journal.append(row())).toEqual({ outcome: 'appended' });

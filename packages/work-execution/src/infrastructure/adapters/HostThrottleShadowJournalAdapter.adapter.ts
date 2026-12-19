@@ -522,11 +522,12 @@ export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJourn
 
   /**
    * Rotation: the fresh journal holding only the new row is written and synced at
-   * `<target>.next` first; only then are the kept generations shifted one step older, the full
-   * journal moved to `.1` and the staged file renamed into place. A failure at any step undoes the
-   * renames that completed, so a refused append leaves every generation and the journal as they
-   * were; when an undo itself fails the caller reports `journal-restore-failed`. The generation
-   * beyond the cap is evicted only after the new row is in place.
+   * `<target>.next` first. The oldest kept generation is moved aside, the other generations shift
+   * one step older and the full journal moves to `.1`; only then is the staged file renamed into
+   * place. The generation beyond the cap is untouched until that rename succeeds, so a failed
+   * rotation leaves it exactly as it was. A failure at any step undoes the renames that completed,
+   * so a refused append leaves every generation and the journal as they were; when an undo itself
+   * fails the caller reports `journal-restore-failed`.
    */
   private async rotate(
     target: string,
@@ -534,6 +535,10 @@ export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJourn
     onRestoreFailed: () => void,
   ): Promise<HostThrottleShadowAppendResult> {
     const staged = `${target}.next`;
+    const oldest = `${target}.${this.maxGenerations}`;
+    const preserved = `${oldest}.preserved`;
+    const evictionPath = `${target}.${this.maxGenerations + 1}`;
+    await this.ensureAbsent(preserved);
     try {
       await this.writeFresh(staged, line);
     } catch (error: unknown) {
@@ -541,32 +546,39 @@ export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJourn
       await unlessAbsent(() => fs.unlink(staged)).catch(() => undefined);
       throw error;
     }
-    const moves = this.rotationMoves(target);
     const done: Array<readonly [string, string]> = [];
     try {
-      for (const [from, to] of moves) {
-        await unlessAbsent(() => fs.rename(from, to));
-        done.push([from, to]);
+      const movedOldest = await this.renameIfPresent(oldest, preserved);
+      if (movedOldest) {
+        done.push([oldest, preserved]);
+      }
+      for (const [from, to] of this.rotationMoves(target)) {
+        const moved = await this.renameIfPresent(from, to);
+        if (moved) {
+          done.push([from, to]);
+        }
       }
       await fs.rename(staged, target);
     } catch (error: unknown) {
       // Undo the completed renames in reverse: each target path was vacated by its own shift, so
       // renaming it back restores the previous generation layout, the oldest generation included.
-      await this.undoMoves(done, onRestoreFailed);
-      await unlessAbsent(() => fs.unlink(staged)).catch(() => undefined);
+      const restored = await this.undoMoves(done);
+      if (!restored) {
+        onRestoreFailed();
+      } else {
+        await unlessAbsent(() => fs.unlink(staged)).catch(() => undefined);
+      }
       throw error;
     }
-    // The new row is durable in the fresh journal; only now may the generation beyond the cap go.
-    await unlessAbsent(() => fs.unlink(`${target}.${this.maxGenerations + 1}`)).catch(() => undefined);
+    // The new row is durable in the fresh journal; only now may the generations beyond the cap go.
+    await unlessAbsent(() => fs.unlink(preserved)).catch(() => undefined);
+    await unlessAbsent(() => fs.unlink(evictionPath)).catch(() => undefined);
     return { outcome: 'appended' };
   }
 
-  /** The renames a rotation performs, oldest generation first. */
+  /** The renames a rotation performs after the oldest generation is moved aside. */
   private rotationMoves(target: string): Array<readonly [string, string]> {
     const moves: Array<readonly [string, string]> = [];
-    // The generation beyond the cap moves to the eviction slot first, so no shift below overwrites
-    // a generation that a rollback could not bring back.
-    moves.push([`${target}.${this.maxGenerations}`, `${target}.${this.maxGenerations + 1}`]);
     for (let generation = this.maxGenerations - 1; generation >= 1; generation -= 1) {
       moves.push([`${target}.${generation}`, `${target}.${generation + 1}`]);
     }
@@ -574,21 +586,47 @@ export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJourn
     return moves;
   }
 
-  private async undoMoves(
-    moves: readonly (readonly [string, string])[],
-    onRestoreFailed: () => void,
-  ): Promise<void> {
+  /** Refuses to overwrite a temporary rotation path left by an earlier interrupted rotation. */
+  private async ensureAbsent(path: string): Promise<void> {
+    try {
+      await fs.lstat(path);
+    } catch (error: unknown) {
+      if (errnoOf(error) === 'ENOENT') {
+        return;
+      }
+      throw error;
+    }
+    throw new Error('the shadow journal rotation path is already occupied');
+  }
+
+  /** Moves a generation when it exists; an absent source is not a failed move. */
+  private async renameIfPresent(from: string, to: string): Promise<boolean> {
+    try {
+      await fs.rename(from, to);
+      return true;
+    } catch (error: unknown) {
+      if (errnoOf(error) === 'ENOENT') {
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  private async undoMoves(moves: readonly (readonly [string, string])[]): Promise<boolean> {
     for (let index = moves.length - 1; index >= 0; index -= 1) {
       const move = moves[index];
       try {
-        await unlessAbsent(() => fs.rename(move[1], move[0]));
+        const restored = await this.renameIfPresent(move[1], move[0]);
+        if (!restored) {
+          return false;
+        }
       } catch {
         // The first undo that fails ends the rollback: its source path stays occupied, so a
         // further rename would overwrite a generation.
-        onRestoreFailed();
-        return;
+        return false;
       }
     }
+    return true;
   }
 
   private async writeFresh(path: string, line: Buffer): Promise<void> {
