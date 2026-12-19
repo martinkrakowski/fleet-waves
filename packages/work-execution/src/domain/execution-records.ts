@@ -632,6 +632,13 @@ export interface SeatObservationRecord {
 }
 
 /** Serializable record of one dispatch or one fresh fix session. */
+export interface AttemptSeatPlanRefreshRecord {
+  readonly refreshedAtIso: string;
+  readonly fromRef: string;
+  readonly toRef: string;
+  readonly from: SeatPlanProps;
+}
+
 export interface AttemptRecord {
   /** Record schema version on disk (Q5a, D6); absent reads as 1. */
   readonly schemaVersion?: number;
@@ -669,6 +676,12 @@ export interface AttemptRecord {
   readonly stopReason?: StopReasonValue;
   /** The frozen seat plan of the attempt's lane (S1); absent means no plan (D1). */
   readonly seatPlan?: SeatPlanProps | null;
+  /**
+   * Set when an operator refreshed the plan's remaining seats: `seatPlan` then holds the refreshed
+   * plan, `from` the earliest plan it replaced, `fromRef` and `toRef` their digests (64 hex).
+   * Absent means never refreshed.
+   */
+  readonly seatPlanRefresh?: AttemptSeatPlanRefreshRecord | null;
   /** The plan entry this attempt was bound to (S1); absent when there is no plan. */
   readonly seatSelection?: AttemptSeatSelectionRecord | null;
   readonly reviewerSeat?: string | null;
