@@ -124,7 +124,7 @@ describe("parseWatchEnvelope", () => {
     expect(
       parseWatchEnvelope({
         code: "STORE_UNAVAILABLE",
-        result: { reason: "unreadable" },
+        result: { outcome: "unavailable", exitCode: 1, reason: "unreadable" },
       }),
     ).toEqual({ outcome: "unavailable", reason: "unreadable" });
 
@@ -135,7 +135,7 @@ describe("parseWatchEnvelope", () => {
     expect(
       parseWatchEnvelope({
         code: "INVALID_REQUEST",
-        result: { reasonCode: "invalid-cursor" },
+        result: { outcome: "refused", exitCode: 1, reasonCode: "invalid-cursor" },
       }),
     ).toEqual({ outcome: "refused", reason: "invalid-cursor" });
 
@@ -171,6 +171,47 @@ describe("parseWatchEnvelope", () => {
     expect(
       parseWatchEnvelope({ code: "OK", result: { outcome: "listed", exitCode: 0 } }),
     ).toBeNull();
+  });
+
+  it("refuses an error code whose result is not the typed result of that outcome", () => {
+    const refused = (code: string, result: unknown) => parseWatchEnvelope({ code, result });
+    // An unknown outcome behind an error code is not read as that code's outcome.
+    expect(refused("STORE_UNAVAILABLE", { outcome: "unknown" })).toBeNull();
+    expect(refused("UNAVAILABLE", { outcome: "unknown", exitCode: 1, reason: "timeout" })).toBeNull();
+    // A result with no outcome is no typed result.
+    expect(refused("STORE_UNAVAILABLE", { reason: "unreadable" })).toBeNull();
+    expect(refused("INVALID_REQUEST", { reasonCode: "invalid-cursor" })).toBeNull();
+    expect(refused("STORE_UNAVAILABLE", { exitCode: 1, lines: 5 })).toBeNull();
+    // A result of another outcome, or with another exit code, contradicts the code.
+    expect(refused("NOT_FOUND", { outcome: "unavailable", exitCode: 1, reason: "timeout" })).toBeNull();
+    expect(refused("NOT_FOUND", { outcome: "not-found", exitCode: 0 })).toBeNull();
+    expect(refused("NOT_FOUND", { outcome: "not-found" })).toBeNull();
+    expect(
+      refused("RATE_LIMITED", {
+        outcome: "ok",
+        exitCode: 0,
+        lines: [],
+        nextCursor: 0,
+        eof: false,
+        redactedCount: 0,
+      }),
+    ).toBeNull();
+    // The required field of the outcome is missing or not text.
+    expect(refused("UNAVAILABLE", { outcome: "unavailable", exitCode: 1 })).toBeNull();
+    expect(refused("UNAVAILABLE", { outcome: "unavailable", exitCode: 1, reason: 4 })).toBeNull();
+    expect(refused("UNAVAILABLE", { outcome: "unavailable", exitCode: 1, reason: "" })).toBeNull();
+    expect(refused("INVALID_REQUEST", { outcome: "refused", exitCode: 1 })).toBeNull();
+    expect(refused("OK", { outcome: "unavailable", exitCode: 1 })).toBeNull();
+    expect(refused("OK", { outcome: "refused", exitCode: 1 })).toBeNull();
+    // The matching typed results are read.
+    expect(refused("NOT_FOUND", { outcome: "not-found", exitCode: 1 })).toEqual({ outcome: "not-found" });
+    expect(refused("RATE_LIMITED", { outcome: "budget-exhausted", exitCode: 1 })).toEqual({
+      outcome: "budget-exhausted",
+    });
+    expect(refused("UNAVAILABLE", null)).toEqual({
+      outcome: "unavailable",
+      reason: "the api boundary could not read the run stream",
+    });
   });
 
   it("treats a 404 without a typed envelope as unavailable", () => {

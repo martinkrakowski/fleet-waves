@@ -222,31 +222,24 @@ function parseOutcomeResult(
     return parseCursorExpired(result);
   }
   if (outcome === "unavailable") {
-    return {
-      outcome: "unavailable",
-      reason: readText(result.reason) ?? UNAVAILABLE_REASON,
-    };
+    const reason = readText(result.reason);
+    return reason === null ? null : { outcome: "unavailable", reason };
   }
   if (outcome === "budget-exhausted") {
     return { outcome: "budget-exhausted" };
   }
   if (outcome === "refused") {
-    return {
-      outcome: "refused",
-      reason:
-        readText(result.reasonCode) ??
-        readText(result.reason) ??
-        REFUSED_REASON,
-    };
+    const reason = readText(result.reasonCode);
+    return reason === null ? null : { outcome: "refused", reason };
   }
   return null;
 }
 
 /**
- * Whether a result agrees with the outcome a code names. A missing result or
- * one that carries no `outcome` (a reason-only answer) agrees; so does one
- * whose `outcome` is exactly the outcome the code names. Anything else — an
- * unknown or a mismatched `outcome` — is a malformed result, never an answer.
+ * Whether a result is the typed `WatchLaneRunResult` of the outcome a code names: its own `outcome`
+ * is exactly that outcome and its `exitCode` is one. A missing result agrees (the boundary's
+ * mapped errors carry none); a result without an `outcome`, with a different or unknown one, or
+ * with another exit code is a malformed result, never an answer.
  *
  * Cost: O(1) descriptor reads.
  */
@@ -254,17 +247,17 @@ function resultMatchesCode(
   result: Record<string, unknown> | null,
   outcome: string,
 ): boolean {
-  if (result === null || !Object.hasOwn(result, "outcome")) {
+  if (result === null) {
     return true;
   }
-  return result.outcome === outcome;
+  return result.outcome === outcome && result.exitCode === 1;
 }
 
 /**
- * Reads an error envelope: the code alone names the outcome, and the result
- * adds the reason only after its `outcome` (when it names one) has been
- * checked against the code. An unknown code, or a result whose `outcome`
- * contradicts the code, is not an answer the panel may trust.
+ * Reads an error envelope: the code names the outcome, and a result, when there is one, must be the
+ * typed result of that outcome with its required field (`reason` of an unavailable answer,
+ * `reasonCode` of a refusal, `earliestCursor` of an expired cursor). An unknown code, or a result
+ * that contradicts or does not complete the code, is not an answer the panel may trust.
  *
  * Cost: O(1) descriptor reads.
  */
@@ -285,17 +278,13 @@ function parseErrorCode(
         ? { outcome: "unavailable", reason: UNAVAILABLE_REASON }
         : parseCursorExpired(result);
     case "STORE_UNAVAILABLE":
-    case "UNAVAILABLE":
+    case "UNAVAILABLE": {
       if (!resultMatchesCode(result, "unavailable")) {
         return null;
       }
-      return {
-        outcome: "unavailable",
-        reason:
-          result === null
-            ? UNAVAILABLE_REASON
-            : (readText(result.reason) ?? UNAVAILABLE_REASON),
-      };
+      const reason = result === null ? UNAVAILABLE_REASON : readText(result.reason);
+      return reason === null ? null : { outcome: "unavailable", reason };
+    }
     case "RATE_LIMITED":
     case "BUSY":
     case "BUDGET_EXHAUSTED":
@@ -303,19 +292,13 @@ function parseErrorCode(
         ? { outcome: "budget-exhausted" }
         : null;
     case "INVALID_REQUEST":
-    case "REFUSED":
+    case "REFUSED": {
       if (!resultMatchesCode(result, "refused")) {
         return null;
       }
-      return {
-        outcome: "refused",
-        reason:
-          result === null
-            ? REFUSED_REASON
-            : (readText(result.reasonCode) ??
-              readText(result.reason) ??
-              REFUSED_REASON),
-      };
+      const reason = result === null ? REFUSED_REASON : readText(result.reasonCode);
+      return reason === null ? null : { outcome: "refused", reason };
+    }
     default:
       return null;
   }
