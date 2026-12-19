@@ -611,9 +611,14 @@ export interface LaneRunFacts {
    * brief-check or code-review receipt carrying findings at the head; absent reads
    * as `other`.
    */
-  readonly acceptanceRejection?: 'review-findings' | 'second-review-required' | 'slow-gate' | 'other';
+  readonly acceptanceRejection?: 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'other';
   /** CB21: the accept retry ordinal for re-assessing a head that needs a second review (see AcceptanceFacts); absent reads as none. */
   readonly secondReviewReassess?: number | null;
+  /**
+   * SLOWGATE: the accept retry ordinal that re-runs the slow gate phase at this head, or null/absent when none is due
+   * (see `AcceptanceFacts.slowGateRetry`). Read in `accepting` only.
+   */
+  readonly slowGateRetry?: number | null;
   /** CB21: in `accepting`, the next eligible reviewer seat for a second code review at this head (an unused seat of another model family); absent or not ok reads as none. */
   readonly secondReviewSeat?: LaneRunSeatFact;
   /** `CiStatePort` at `head12` (PC/K6). */
@@ -1608,6 +1613,23 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
           attemptOrdinal: null,
         });
       }
+      // SLOWGATE: the slow gate phase may owe one more run of its failed commands (or a retry after an
+      // infrastructure answer) before the head is rejected or parked; the fact is set only when it does.
+      const slowRetry = (): LaneRunDecision | null => {
+        const ordinal = facts.slowGateRetry;
+        const attempt = facts.attempt;
+        if (attempt === null || typeof ordinal !== 'number' || !Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > LANE_RUN_MAX_RETRY) {
+          return null;
+        }
+        return act({
+          step: 'accept',
+          round: attempt.round,
+          seatIndex: attempt.seatIndex,
+          head12: facts.head12,
+          retry: ordinal,
+          attemptOrdinal: null,
+        });
+      };
       if (facts.acceptance === 'unknown') {
         return park('ambiguous', 'accept');
       }
@@ -1623,7 +1645,12 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         // GATEPHASE: the slow half of a two-phase gate failed after the reviews passed. It is a gate failure
         // at this head, so it takes the gate's own failure path: a fix round, or the park the gate would take.
         if (facts.acceptanceRejection === 'slow-gate') {
-          return afterFailure(record.round, 'gate');
+          return slowRetry() ?? afterFailure(record.round, 'gate');
+        }
+        // SLOWGATE: the slow phase gave no verdict (infrastructure): another run while the bound allows, then the
+        // run parks as before; it is never a fix round, since nothing failed.
+        if (facts.acceptanceRejection === 'slow-gate-infra') {
+          return slowRetry() ?? park('ambiguous', 'accept');
         }
         // CB21: a clean large diff needs a second review on another reviewer
         // seat. A review landed (or the run was resumed) since the rejection:
