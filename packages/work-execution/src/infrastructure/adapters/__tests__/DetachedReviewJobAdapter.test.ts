@@ -221,22 +221,22 @@ describe('DetachedReviewJobAdapter', () => {
 
   it('reads timeout once the deadline has passed', async () => {
     const now = Math.floor(Date.now() / 1000);
-    writeJobDir(ID, { start: now - 100, deadline: now - 10 });
+    writeJobDir(ID, { start: now - 2000, deadline: now - 10 });
     expect(await adapter.status({ requestId: ID })).toMatchObject({ state: 'timeout' });
     const liveId = 'review-01JB0000000000000000000005';
     await adapter.start(jobOf({}, requestOf({ requestId: liveId })));
     await started(liveId);
     expect((await adapter.status({ requestId: liveId })).state).toBe('running');
     const meta = join(dirOf(liveId), 'meta');
-    writeFileSync(meta, `${now - 100} ${now - 10} ${liveId} attempt-1 ${HEAD} code-review\n`);
+    writeFileSync(meta, `${now - 2000} ${now - 10} ${liveId} attempt-1 ${HEAD} code-review\n`);
     expect((await adapter.status({ requestId: liveId })).state).toBe('timeout');
   });
 
   it('reads died when no pid file appeared within the start grace, running within it', async () => {
     const now = Math.floor(Date.now() / 1000);
-    writeJobDir(ID, { start: now - 100, deadline: now + 1000 });
+    writeJobDir(ID, { start: now - 100, deadline: now + 1800 });
     expect((await adapter.status({ requestId: ID })).state).toBe('died');
-    writeJobDir('review-01JB0000000000000000000011', { start: now - 5, deadline: now + 1000 });
+    writeJobDir('review-01JB0000000000000000000011', { start: now - 5, deadline: now + 1900 });
     expect((await adapter.status({ requestId: 'review-01JB0000000000000000000011' })).state).toBe('running');
   });
 
@@ -247,7 +247,6 @@ describe('DetachedReviewJobAdapter', () => {
     const quick = adapterWith(fakeCli('long.sh', 'cat > /dev/null; exec sleep 30'), shortened);
     expect((await quick.start(jobOf())).outcome).toBe('started');
     const pid = await started();
-    expect((await quick.status({ requestId: ID })).state).toBe('running');
     const gone = (): boolean => {
       try {
         process.kill(pid, 0);
@@ -257,12 +256,35 @@ describe('DetachedReviewJobAdapter', () => {
       }
     };
     expect(await until(gone, (done) => done, 6000)).toBe(true);
-    expect((await until(() => quick.status({ requestId: ID }), (st) => st.state === 'timeout', 6000)).state).toBe('timeout');
+    const now = Math.floor(Date.now() / 1000);
+    writeFileSync(join(dirOf(), 'meta'), `${now - 2000} ${now - 10} ${ID} attempt-1 ${HEAD} code-review\n`);
+    expect((await quick.status({ requestId: ID })).state).toBe('timeout');
+  });
+
+  it('removes a leftover request file when the job died or finished, and keeps nothing for a job that is gone', async () => {
+    const leftovers = (id: string): string[] => readdirSync(dirOf(id)).filter((name) => name.startsWith('request'));
+    writeJobDir(ID, { start: Math.floor(Date.now() / 1000) - 100, pid: '999999' });
+    writeFileSync(join(dirOf(), 'request'), SECRET_BODY);
+    writeFileSync(join(dirOf(), 'request.tmp'), SECRET_BODY);
+    expect((await adapter.status({ requestId: ID })).state).toBe('died');
+    expect(leftovers(ID)).toEqual([]);
+    const done = 'review-01JB0000000000000000000012';
+    writeJobDir(done, { exit: 'receipt - -\n' });
+    writeFileSync(join(dirOf(done), 'request'), SECRET_BODY);
+    expect((await adapter.status({ requestId: done })).state).toBe('finished');
+    expect(leftovers(done)).toEqual([]);
+  });
+
+  it('removes a leftover request file when a later start finds the job dead', async () => {
+    writeJobDir(ID, { start: Math.floor(Date.now() / 1000) - 100, pid: '999999' });
+    writeFileSync(join(dirOf(), 'request'), SECRET_BODY);
+    expect((await adapter.start(jobOf())).outcome).toBe('already-running');
+    expect(existsSync(join(dirOf(), 'request'))).toBe(false);
   });
 
   it('reads an exit record before a passed deadline or a dead process', async () => {
     const now = Math.floor(Date.now() / 1000);
-    writeJobDir(ID, { start: now - 100, deadline: now - 10, exit: 'receipt - -\n', pid: '999999' });
+    writeJobDir(ID, { start: now - 2000, deadline: now - 10, exit: 'receipt - -\n', pid: '999999' });
     expect(await adapter.status({ requestId: ID })).toMatchObject({ state: 'finished', exit: { kind: 'receipt', reason: null, detail: null } });
   });
 
@@ -279,6 +301,10 @@ describe('DetachedReviewJobAdapter', () => {
     ['a meta of another request', (id: string) => writeJobDir(id, { meta: `1 100 review-01JB0000000000000000000009 a ${HEAD} code-review\n` })],
     ['a meta with a trailing field', (id: string) => writeJobDir(id, { meta: `1 100 ${id} a ${HEAD} code-review extra\n` })],
     ['a meta whose deadline is beyond the bound', (id: string) => writeJobDir(id, { meta: `1 100000 ${id} a ${HEAD} code-review\n` })],
+    ['a meta whose span is 1 s, below the minimum', (id: string) => writeJobDir(id, { meta: `100 101 ${id} a ${HEAD} code-review\n` })],
+    ['a meta of more than 4096 bytes', (id: string) => writeJobDir(id, { meta: `1 1900 ${id} a ${HEAD} code-review${' '.repeat(5000)}\n` })],
+    ['an exit of more than 4096 bytes', (id: string) => writeJobDir(id, { exit: `no-receipt review-unavailable -${' '.repeat(5000)}\n` })],
+    ['a meta of two lines', (id: string) => writeJobDir(id, { meta: `1 1900 ${id} a ${HEAD} code-review\nsecond\n` })],
     ['a meta whose deadline is not after its start', (id: string) => writeJobDir(id, { meta: `100 100 ${id} a ${HEAD} code-review\n` })],
     ['a missing meta', (id: string) => writeJobDir(id, { meta: null })],
     ['an exit of an unknown kind', (id: string) => writeJobDir(id, { exit: 'pass - -\n' })],
@@ -393,7 +419,7 @@ describe('DetachedReviewJobAdapter', () => {
     mkdirSync(dir, { mode: 0o700 });
     const now = Math.floor(Date.now() / 1000);
     const meta = parts.meta === undefined
-      ? `${parts.start ?? now} ${parts.deadline ?? now + 600} ${id} attempt-1 ${HEAD} code-review\n`
+      ? `${parts.start ?? now} ${parts.deadline ?? now + 1900} ${id} attempt-1 ${HEAD} code-review\n`
       : parts.meta;
     if (meta !== null) writeFileSync(join(dir, 'meta'), meta);
     if (parts.pid !== undefined) writeFileSync(join(dir, 'pid'), `${parts.pid}\n`);

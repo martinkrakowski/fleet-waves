@@ -55,7 +55,10 @@ root=$1; id=$2; secs=$3; attempt=$4; head=$5; kind=$6; shift 6
 dir=$root/$id
 now=$(date +%s)
 fail() { cat >/dev/null 2>&1; echo "$1"; exit 0; }
+rd() { data=$(head -c 4097 -- "$1" 2>/dev/null) || return 1; [ "$(printf %s "$data" | wc -c)" -le 4096 ] || return 1; case $data in *"
+"*) return 1;; esac; }
 wrapper='d=$1; secs=$2; tmo=$3; shift 3
+trap '"'"'rm -f -- "$d/request" "$d/request.tmp"'"'"' EXIT
 { echo $$ >"$d/pid.tmp" && mv "$d/pid.tmp" "$d/pid"; } || exit 1
 exec <"$d/request" || exit 1
 rm -f -- "$d/request"
@@ -68,6 +71,7 @@ if [ -L "$root" ] || [ ! -d "$root" ] || [ ! -O "$root" ] || [ ! -w "$root" ]; t
 m=$(stat -c %a -- "$root" 2>/dev/null)
 case $m in ''|*[!0-7]*) fail ERROR;; *00) ;; *) fail ERROR;; esac
 if mkdir -m 700 -- "$dir" 2>/dev/null; then
+  trap 'rm -rf -- "$dir"' EXIT INT TERM HUP
   deadline=$((now + secs))
   if ! { printf "%s %s %s %s %s %s\n" "$now" "$deadline" "$id" "$attempt" "$head" "$kind" > "$dir/meta.tmp" && mv "$dir/meta.tmp" "$dir/meta"; }; then
     rm -rf -- "$dir"; fail ERROR
@@ -75,33 +79,48 @@ if mkdir -m 700 -- "$dir" 2>/dev/null; then
   if ! { cat > "$dir/request.tmp" && mv "$dir/request.tmp" "$dir/request"; }; then
     rm -rf -- "$dir"; echo ERROR; exit 0
   fi
+  trap - EXIT INT TERM HUP
   setsid sh -c "$wrapper" fleet-review-job "$dir" "$secs" "$tmo" "$@" >/dev/null 2>&1 </dev/null &
   echo "RUNNING $now $deadline"
   exit 0
 fi
 n=0; while [ ! -f "$dir/meta" ] && [ "$n" -lt 10 ]; do sleep 0.2; n=$((n + 1)); done
 [ -d "$dir" ] && [ ! -L "$dir" ] && [ -f "$dir/meta" ] && [ ! -L "$dir/meta" ] || fail OTHER
-{ read mstart mdead mid matt mhead mkind mextra < "$dir/meta"; } 2>/dev/null || fail OTHER
+rd "$dir/meta" || fail OTHER
+read mstart mdead mid matt mhead mkind mextra <<EOF
+$data
+EOF
 if [ -z "$mextra" ] && [ "$mid" = "$id" ] && [ "$matt" = "$attempt" ] && [ "$mhead" = "$head" ] && [ "$mkind" = "$kind" ]; then
   fail "EXISTS $mstart $mdead"
 fi
 fail OTHER`;
 
 /**
- * Status script (read-only, one snapshot). Arguments: root, request id. Prints `NOW <sec>`, then `LOST`,
+ * Status script (one snapshot; its only write removes a leftover request file of an ended job). Arguments: root, request id. Prints `NOW <sec>`, then `LOST`,
  * `UNKNOWN`, or `META ...` followed by `EXIT ...` or `PID alive|dead|none`. A pid is alive only when its
  * `/proc/<pid>/cmdline` holds the job directory as an argument, so a dead or reused pid never is.
  */
 const STATUS_SCRIPT = String.raw`root=$1; id=$2
 dir=$root/$id
-echo "NOW $(date +%s)"
+now=$(date +%s)
+rd() { data=$(head -c 4097 -- "$1" 2>/dev/null) || return 1; [ "$(printf %s "$data" | wc -c)" -le 4096 ] || return 1; case $data in *"
+"*) return 1;; esac; }
+tidy() { rm -f -- "$dir/request" "$dir/request.tmp"; }
+echo "NOW $now"
 if [ -L "$root" ]; then echo UNKNOWN; exit 0; fi
 if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then echo LOST; exit 0; fi
 if [ -L "$dir" ] || [ ! -d "$dir" ] || [ -L "$dir/meta" ] || [ ! -f "$dir/meta" ]; then echo UNKNOWN; exit 0; fi
-{ read start deadline mid matt mhead mkind mextra < "$dir/meta"; } 2>/dev/null || { echo UNKNOWN; exit 0; }
+rd "$dir/meta" || { echo UNKNOWN; exit 0; }
+read start deadline mid matt mhead mkind mextra <<EOF
+$data
+EOF
 echo "META $start $deadline $mid $matt $mhead $mkind $mextra"
 if [ -e "$dir/exit" ] || [ -L "$dir/exit" ]; then
-  if [ -f "$dir/exit" ] && [ ! -L "$dir/exit" ] && { read ek er ed ex < "$dir/exit"; } 2>/dev/null; then
+  if [ -f "$dir/exit" ] && [ ! -L "$dir/exit" ] && rd "$dir/exit"; then
+    read ek er ed ex <<EOF
+$data
+EOF
+    tidy
     echo "EXIT $ek $er $ed $ex"
   else
     echo UNKNOWN
@@ -119,6 +138,7 @@ if [ -f "$dir/pid" ] && [ ! -L "$dir/pid" ]; then
       ;;
   esac
 fi
+case $deadline in ''|*[!0-9]*) ;; *) if [ "$state" = dead ] || { [ "$state" = none ] && [ "$now" -ge "$deadline" ]; }; then tidy; fi;; esac
 echo "PID $state"`;
 
 export function formatReviewJobExit(exit: ReviewJobExit): string {
@@ -248,7 +268,7 @@ function parseMeta(line: string | undefined, requestId: string): ParsedMeta | nu
   const startedAtSec = Number(start);
   const deadlineSec = Number(deadline);
   const span = deadlineSec - startedAtSec;
-  return span > 0 && span <= REVIEW_JOB_DEADLINE_MAX_SECONDS ? { startedAtSec, deadlineSec } : null;
+  return span >= REVIEW_JOB_DEADLINE_MIN_SECONDS && span <= REVIEW_JOB_DEADLINE_MAX_SECONDS ? { startedAtSec, deadlineSec } : null;
 }
 
 function stateWithoutExit(meta: ParsedMeta, pid: string, now: number): ReviewJobStatusResult {
@@ -317,7 +337,9 @@ export class DetachedReviewJobAdapter implements ReviewJobPort {
       if (result.exitCode !== 0 || result.signal !== null || result.error !== undefined) {
         return { outcome: 'refused', reason: 'job-dir-unwritable' };
       }
-      return parseStartLine(result.stdout);
+      const answer = parseStartLine(result.stdout);
+      if (answer.outcome === 'already-running') await this.status({ requestId });
+      return answer;
     } catch {
       return { outcome: 'refused', reason: 'job-dir-unwritable' };
     }
