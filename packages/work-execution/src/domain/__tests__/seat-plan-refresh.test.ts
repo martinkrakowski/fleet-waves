@@ -71,6 +71,32 @@ describe('planSeatPlanRefresh', () => {
     expect(result.ok && result.plan.fix.map((seat) => seat.id)).toEqual(['fx-a']);
   });
 
+  it('excludes a reviewer that clashes only with a current fix seat', () => {
+    const current = plan({ fix: [fixA, { id: 'fx-gamma', model: 'gamma/fix', tool: 'opencode' }] });
+    const catalogPlan = plan({ fix: [fixA], review: [{ id: 'rv-gamma', model: 'gamma/rev' }, rvNew] });
+    const result = planSeatPlanRefresh(input({ current, catalogPlan, implementerModels: ['alpha/one'] }));
+    expect(result.ok && result.plan.review.map((seat) => seat.id)).toEqual(['rv-new']);
+  });
+
+  it('reaches family-conflict when the comparator disagrees with itself between the filter and the final check', () => {
+    // The filters ask (fix model, reviewer model); the final plan-wide check asks (reviewer model, fix model).
+    const asymmetric = (left: string, right: string): boolean => left.startsWith('nova/') && right.startsWith('beta/');
+    expect(planSeatPlanRefresh(input({ sameFamily: asymmetric }))).toEqual({ ok: false, reason: 'family-conflict' });
+    // A comparator that throws during the final check fails closed as malformed input, not as success.
+    // The pair (reviewer, first-pass model) is asked three times by the filter and again by the final check.
+    let pairCalls = 0;
+    const lateThrow = (left: string, right: string): boolean => {
+      if (left === 'nova/rev' && right === 'alpha/one') {
+        pairCalls += 1;
+        if (pairCalls > 3) {
+          throw new Error('late');
+        }
+      }
+      return sameFamily(left, right);
+    };
+    expect(planSeatPlanRefresh(input({ sameFamily: lateThrow }))).toEqual({ ok: false, reason: 'malformed-input' });
+  });
+
   it('returns changed false for an unchanged plan', () => {
     const current = plan({ review: [rvNew] });
     const result = planSeatPlanRefresh(input({ current, catalogPlan: plan({ review: [rvNew] }) }));
