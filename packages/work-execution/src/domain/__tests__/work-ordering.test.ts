@@ -1413,15 +1413,18 @@ describe('deriveWorkOrdering', () => {
     const originalSort = Array.prototype.sort;
     let comparisons = 0;
     packageKeyCalls.count = 0;
-    Array.prototype.sort = function countedSort(this: unknown[], compare?: (a: never, b: never) => number) {
+    type Compare = (a: unknown, b: unknown) => number;
+    const countedSort = function (this: unknown[], compare?: Compare): unknown[] {
       if (compare === undefined) {
         return originalSort.call(this);
       }
-      return originalSort.call(this, (a: never, b: never) => {
+      const counting: Compare = (a, b) => {
         comparisons += 1;
         return compare(a, b);
-      });
-    } as typeof Array.prototype.sort;
+      };
+      return originalSort.call(this, counting);
+    };
+    Array.prototype.sort = countedSort;
     let counted: ReturnType<typeof deriveWorkOrdering>;
     try {
       counted = deriveWorkOrdering(dinput(owned, { freeSlots: MAX_ORDERING_UNITS, tierRates: TIER_RATES }), isProxy);
