@@ -673,10 +673,11 @@ describe('RegisterWorkOrderUseCase active work-order overlap', () => {
 describe('RegisterWorkOrderUseCase total input validation', () => {
   const secret = ['ghp', '_', 'x'.repeat(36)].join('');
 
-  it('refuses null, non-object, wrong-typed fields, sparse arrays, secret shapes, and throwing getters without throwing', async () => {
+  it('refuses null, non-object, wrong-typed fields, sparse arrays, enormous array-like values, secret shapes, and throwing getters without throwing', async () => {
     const { useCase, saved } = setup();
     const sparse = new Array<string>(2);
     sparse[0] = 'packages/a';
+    const enormousArrayLike = { length: 1_000_000_000 };
     const throwing = { ...request() };
     Object.defineProperty(throwing, 'taskId', {
       enumerable: true,
@@ -696,6 +697,7 @@ describe('RegisterWorkOrderUseCase total input validation', () => {
       { raw: { ...request(), ownedPaths: 'packages/a' }, field: 'ownedPaths' },
       { raw: { ...request(), ownedPaths: [7] }, field: 'ownedPaths' },
       { raw: { ...request(), ownedPaths: sparse }, field: 'ownedPaths' },
+      { raw: { ...request(), ownedPaths: enormousArrayLike as never }, field: 'ownedPaths' },
       { raw: { ...request(), ownedPaths: ['../escape'] }, field: 'ownedPaths' },
       { raw: { ...request(), ownedPaths: ['/absolute'] }, field: 'ownedPaths' },
       { raw: { ...request(), ownedPaths: ['packages//a'] }, field: 'ownedPaths' },
