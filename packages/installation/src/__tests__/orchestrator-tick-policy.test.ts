@@ -89,6 +89,7 @@ const defaultTick = {
   timeoutMinutes: 20,
   keepDays: 7,
   scratch: {},
+  operatorDir: null,
 };
 
 function withTick(tick: unknown): unknown {
@@ -128,6 +129,45 @@ describe('policy.conductor.orchestratorTick', () => {
     expect(resolveConductorPolicy(undefined).orchestratorTick).toEqual(defaultTick);
     expect(resolveTick({})).toEqual(defaultTick);
     expect(resolveTick({ mode: 'off', actEnabled: false })).toEqual(defaultTick);
+  });
+
+  it('defaults operatorDir to null', () => {
+    expect(DEFAULT_CONDUCTOR_POLICY.orchestratorTick.operatorDir).toBeNull();
+    expect(resolveConductorPolicy(undefined).orchestratorTick.operatorDir).toBeNull();
+    expect(resolveTick({}).operatorDir).toBeNull();
+  });
+
+  it('accepts an absolute normalised operatorDir', () => {
+    const operatorDir = '/srv/fleet/operator';
+    expect(resolveTick({ operatorDir })).toEqual({ ...defaultTick, operatorDir });
+  });
+
+  it('refuses a relative, dotted or oversized operatorDir naming only the key path', () => {
+    const operatorDirError =
+      `${TICK_PATH}.operatorDir: must be an absolute normalised path (not /) with no empty, "." or ".." segment and at most 512 characters`;
+    const badValues = [
+      'relative/operator',
+      '/srv/./operator',
+      '/srv/../operator',
+      '/srv//operator',
+      '/',
+      '/srv/operator/',
+      `/${'a'.repeat(512)}`,
+      '/srv/operator\u0000',
+      42,
+    ];
+
+    for (const operatorDir of badValues) {
+      expect(parseErrors({ operatorDir })).toEqual([operatorDirError]);
+    }
+  });
+
+  it('leaves the conductor revision unchanged when operatorDir is absent', () => {
+    const base = resolveConductorPolicy({ conductor: { enabled: true } });
+    const tickWithoutOperatorDir = resolveConductorPolicy({
+      conductor: { enabled: true, orchestratorTick: {} },
+    } as never);
+    expect(conductorRevision(tickWithoutOperatorDir)).toBe(conductorRevision(base));
   });
 
   it('resolves act only when mode is act and actEnabled is true', () => {
