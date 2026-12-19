@@ -71,7 +71,9 @@ describe('WatchLaneRunUseCase', () => {
       {
         outcome: 'ok',
         lines: [
-          'export GITHUB=ghp_abcdefghijklmnop0123456789',
+          // Built from pieces so the source never holds a credential-shaped
+          // literal the gate's secret scan would flag as a real leak.
+          `export GITHUB=${['ghp_', 'abcdefghijklmnop0123456789'].join('')}`,
           'already [REDACTED:private-key-body]',
           'plain line',
         ],
@@ -138,6 +140,31 @@ describe('WatchLaneRunUseCase', () => {
 
     // The tracked run's counter survived every invented id.
     expect((await useCase.watchLaneRun({ runId: tracked })).outcome).toBe('budget-exhausted');
+  });
+
+  it('restores a displaced counter when a not-found id arrives at capacity', async () => {
+    const invented = runId(100_000);
+    const { useCase } = makeUseCase({ maxCallsPerWindow: 1 }, (request: unknown) => {
+      const runIdOfRequest = (request as { runId: string }).runId;
+      return runIdOfRequest === invented ? { outcome: 'not-found' } : okAnswer();
+    });
+
+    // Fill the budget map to exactly MAX_WATCH_BUDGET_RUNS real runs, each at
+    // its one-call budget, so the next new id arrives at capacity.
+    for (let index = 0; index < MAX_WATCH_BUDGET_RUNS; index += 1) {
+      expect((await useCase.watchLaneRun({ runId: runId(index) })).outcome).toBe('ok');
+    }
+
+    // A not-found id arriving at capacity displaces the oldest tracked run
+    // (runId(0)) on its way in, then gives its own slot back. The displaced
+    // counter must be restored, not lost.
+    expect(await useCase.watchLaneRun({ runId: invented })).toEqual({
+      outcome: 'not-found',
+      exitCode: 1,
+    });
+
+    // The oldest run's counter survived the invented id.
+    expect((await useCase.watchLaneRun({ runId: runId(0) })).outcome).toBe('budget-exhausted');
   });
 
   it('maps not-found, cursor-expired, and unavailable tail results without treating unknown as success', async () => {

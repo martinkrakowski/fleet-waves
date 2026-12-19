@@ -131,9 +131,10 @@ function countMarkerLines(lines: readonly string[]): number {
  * The per-run call budget is charged BEFORE the port is called, so an
  * exhausted budget never reaches the port at all. The budget map is bounded:
  * at most `MAX_WATCH_BUDGET_RUNS` runs are tracked and the oldest tracked run
- * is evicted on overflow. An id that names no run is answered `not-found`
- * and gives its slot back, so ids that name nothing can never evict a real
- * run's counter.
+ * is displaced on overflow. An id that names no run is answered `not-found`
+ * and gives its slot back — and the entry its arrival displaced is restored —
+ * so ids that name nothing can never evict a real run's counter, even when
+ * the map is full.
  */
 export class WatchLaneRunUseCase implements WatchLaneRunPort {
   /** The per-run fixed-window counters, in insertion order. */
@@ -211,9 +212,14 @@ export class WatchLaneRunUseCase implements WatchLaneRunPort {
       }
       // An id that names no run must not occupy a budget slot: the entry this
       // call created is given back, while a run that already had an entry
-      // keeps its counter.
+      // keeps its counter. The oldest entry this arrival displaced (when the
+      // map was full) is restored too, so a stream of invented ids cannot
+      // evict a real run's counter one slot at a time.
       if (charge.created) {
         this.budget.delete(runId);
+        if (charge.evicted !== null) {
+          this.budget.set(charge.evicted.runId, charge.evicted.entry);
+        }
       }
       return { outcome: 'not-found', exitCode: 1 };
     }
@@ -285,12 +291,16 @@ export class WatchLaneRunUseCase implements WatchLaneRunPort {
    * budget configuration and an exhausted window are all
    * `budget-exhausted`, never a call.
    *
+   * When a run has no entry yet and the map is already full, the oldest
+   * tracked run is displaced to make room; the displaced entry is returned
+   * so the caller can restore it if the new id turns out to name no run.
+   *
    * Cost: `O(1)` per call, at most `MAX_WATCH_BUDGET_RUNS` tracked runs.
    */
   private chargeBudget(
     runId: string,
     deps: WatchLaneRunDependencies,
-  ): { ok: true; created: boolean } | { ok: false } {
+  ): { ok: true; created: boolean; evicted: { runId: string; entry: WatchBudgetEntry } | null } | { ok: false } {
     const maxCallsPerWindow = deps.maxCallsPerWindow ?? DEFAULT_WATCH_MAX_CALLS_PER_WINDOW;
     const windowMs = deps.windowMs ?? DEFAULT_WATCH_WINDOW_MS;
     const nowMs = deps.nowMs ?? Date.now;
@@ -331,14 +341,20 @@ export class WatchLaneRunUseCase implements WatchLaneRunPort {
         count = existing.count + 1;
       }
     }
+    let evicted: { runId: string; entry: WatchBudgetEntry } | null = null;
     if (existing === undefined && this.budget.size >= MAX_WATCH_BUDGET_RUNS) {
-      // The oldest tracked run gives its slot to the new one.
+      // The oldest tracked run gives its slot to the new one; its entry is
+      // remembered so the caller can restore it when the new id names no run.
       const oldest = this.budget.keys().next();
       if (!oldest.done) {
+        const oldestEntry = this.budget.get(oldest.value);
+        if (oldestEntry !== undefined) {
+          evicted = { runId: oldest.value, entry: oldestEntry };
+        }
         this.budget.delete(oldest.value);
       }
     }
     this.budget.set(runId, { windowStartMs, count });
-    return { ok: true, created: existing === undefined };
+    return { ok: true, created: existing === undefined, evicted };
   }
 }
