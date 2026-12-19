@@ -1350,6 +1350,35 @@ describe('Hostile input handling', () => {
     expect(spawns).toEqual([]);
   });
 
+  it('refuses a requiredCapabilities field that is not a boolean, and an unknown capability name', async () => {
+    const lane = await makeFakeLane();
+    const { port, spawns } = zeroSpawnExecutor();
+    const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
+    const fields = [
+      'networkEgressRestricted',
+      'cpuAndMemoryLimited',
+      'processTreeTermination',
+      'authoritativeCompletion',
+      'artifactPersistence',
+    ];
+    const expected = { outcome: 'refused', reason: 'Runner does not satisfy required isolation capabilities' };
+    for (const field of fields) {
+      for (const value of ['true', 'false', 1, 0, null, {}]) {
+        const request = makeStartRequest({
+          requiredCapabilities: { ...requiredCapabilities, [field]: value } as never,
+        });
+        expect(await adapter.startSession(request)).toEqual(expected);
+      }
+    }
+    const unknown = makeStartRequest({ requiredCapabilities: { ...requiredCapabilities, sandboxed: true } as never });
+    expect(await adapter.startSession(unknown)).toEqual(expected);
+    expect(spawns).toEqual([]);
+    // An absent boolean stays allowed, as before.
+    const { artifactPersistence: _omitted, ...fewer } = requiredCapabilities;
+    await adapter.startSession(makeStartRequest({ requiredCapabilities: fewer as never }));
+    expect(spawns.length).toBe(1);
+  });
+
   it('refuses a non-string model, agent or variant without calling the executor', async () => {
     const lane = await makeFakeLane();
     const { port, spawns } = zeroSpawnExecutor();

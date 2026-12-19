@@ -464,6 +464,17 @@ const capabilityBooleans: readonly (keyof RunnerIsolationCapabilities)[] = [
   'artifactPersistence',
 ];
 
+const CAPABILITY_KEYS = new Set<string>(['filesystemScope', 'source', ...capabilityBooleans]);
+
+/** True when every capability key is a known name and every boolean one is absent or a real boolean. */
+function capabilitiesWellFormed(need: Readonly<Record<string, unknown>>): boolean {
+  const known = Object.keys(need).every((key) => CAPABILITY_KEYS.has(key));
+  return (
+    known &&
+    capabilityBooleans.every((key) => need[key] === undefined || typeof need[key] === 'boolean')
+  );
+}
+
 /** Nothing observed, nothing concluded: the fail-closed session status. */
 function unknownStatus(): RunnerSessionStatus {
   return {
@@ -530,6 +541,7 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     }
     const need = required as RunnerIsolationCapabilities;
     const unsatisfied =
+      !capabilitiesWellFormed(need) ||
       need.filesystemScope !== capabilities.filesystemScope ||
       capabilityBooleans.some(
         (capability) => need[capability] === true && capabilities[capability] === false,
