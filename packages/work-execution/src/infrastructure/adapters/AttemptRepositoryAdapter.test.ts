@@ -523,6 +523,33 @@ describe('AttemptRepositoryAdapter parsed-snapshot reuse', () => {
     expect((await adapter.findAttemptById('att-c1'))?.state).toBe('ended');
   });
 
+  it('does not re-read a file that has been untouched for a while, and sees the next rewrite', async () => {
+    const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
+    const other = new AttemptRepositoryAdapter({ stateDir: tempDir });
+    await adapter.saveAttempt(base);
+    const file = path.join(tempDir, 'attempts.json');
+    const old = new Date(Date.now() - 60_000);
+    await fs.utimes(file, old, old);
+    expect((await adapter.findAttemptById('att-c1'))?.state).toBe('running');
+    const read = vi.spyOn(fs, 'readFile');
+    for (let i = 0; i < 3; i += 1) {
+      await adapter.findAttemptById('att-c1');
+    }
+    expect(read).not.toHaveBeenCalled();
+    read.mockRestore();
+    await other.saveAttempt({ ...base, revision: 1, state: 'ended' });
+    expect((await adapter.findAttemptById('att-c1'))?.state).toBe('ended');
+  });
+
+  it('still compares bytes for a file changed within the last seconds', async () => {
+    const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
+    await adapter.saveAttempt(base);
+    await adapter.findAttemptById('att-c1');
+    const read = vi.spyOn(fs, 'readFile');
+    await adapter.findAttemptById('att-c1');
+    expect(read).toHaveBeenCalled();
+  });
+
   it('a save builds on a record another process wrote after this process last read', async () => {
     const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
     const other = new AttemptRepositoryAdapter({ stateDir: tempDir });
