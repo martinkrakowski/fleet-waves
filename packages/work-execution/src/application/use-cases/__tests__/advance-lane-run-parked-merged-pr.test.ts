@@ -421,6 +421,7 @@ describe('CX2: a parked run whose PR merged with the lane head goes to merged, f
     'stale-base': { qualifier: null, parkedFrom: 'code-review' },
     'intent-key-spent': { qualifier: null, parkedFrom: 'collecting' },
     'second-review-unavailable': { qualifier: null, parkedFrom: 'accepting' },
+    'diff-too-large': { qualifier: null, parkedFrom: 'collecting' },
   };
 
   it('REASON_CASES covers exactly LANE_RUN_PARK_REASONS', () => {
