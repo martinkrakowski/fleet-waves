@@ -1,8 +1,9 @@
-// A single detached job starts from a clean set of variables: a variable of the caller's environment that carries one
-// of the script's own names is unset first, so it never reaches the job's command, and the names are kept in one list.
+// A single detached job starts from a clean set of variables: every name the scripts assign is unset first, and the
+// names are kept in one list.
 
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -29,7 +30,7 @@ describe('DetachedGateJobs clean variables', () => {
     rmSync(base, { recursive: true, force: true });
   });
 
-  it('lists every variable name the script assigns in the clean set, so a new one cannot be forgotten', () => {
+  it('lists every name the scripts assign', () => {
     const assigned = new Set<string>();
     for (const line of POLL_SCRIPT.split('\n')) {
       if (line.trimStart().startsWith('#') || line.startsWith('unset ')) {
@@ -49,10 +50,10 @@ describe('DetachedGateJobs clean variables', () => {
     }
     assigned.delete('IFS');
     expect([...assigned].filter((name) => !SINGLE_JOB_CLEANED_NAMES.includes(name)).sort()).toEqual([]);
-    expect(POLL_SCRIPT.startsWith(`unset ${SINGLE_JOB_CLEANED_NAMES.join(' ')}\n`)).toBe(true);
+    expect(POLL_SCRIPT.startsWith(`unset ${SINGLE_JOB_CLEANED_NAMES.join(' ')}\nset +a\n`)).toBe(true);
   });
 
-  it('starts from a clean set of variables: an inherited variable of the script names never reaches the command', async () => {
+  it('starts from a clean set of variables', async () => {
     const placeholder = 'PLACEHOLDER-' + randomBytes(16).toString('hex');
     const inherited: Record<string, string> = { PATH: process.env['PATH'] ?? '/usr/bin:/bin' };
     for (const name of SINGLE_JOB_CLEANED_NAMES) {
@@ -89,4 +90,45 @@ describe('DetachedGateJobs clean variables', () => {
       expect(text.split('\n').some((line) => line.startsWith(`${name}=`)), name).toBe(false);
     }
   }, 30_000);
+
+  const wrapperText = (): string => {
+    const match = /wrapper='([\s\S]*?)'\nif \[ "\$mode" = start \]/.exec(POLL_SCRIPT);
+    return match?.[1] ?? '';
+  };
+
+  // Runs the wrapper text on its own, as the start script does, with the given environment.
+  const runWrapper = (shell: string, env: Record<string, string>, key: string): string => {
+    const dir = join(base, 'wrapper-job');
+    mkdirSync(dir, { recursive: true });
+    const seen = join(base, 'wrapper-env');
+    execFileSync(
+      shell,
+      ['-c', wrapperText(), 'fleet-gate-job', dir, '30', String(Math.floor(Date.now() / 1000) + 30), REF, ptrace, 'print(1)', '/usr/bin/python3', '/usr/bin/timeout', 'sh', '-c', `tr '\\000' '\\n' < /proc/$$/environ > "${seen}"`],
+      { env, input: `${key}\n`, timeout: 20_000 },
+    );
+    return readFileSync(seen, 'utf8');
+  };
+
+  it('starts the wrapper from a clean set of variables', () => {
+    const key = randomBytes(32).toString('hex');
+    const env: Record<string, string> = { PATH: process.env['PATH'] ?? '/usr/bin:/bin' };
+    for (const name of SINGLE_JOB_CLEANED_NAMES) {
+      env[name] = 'x';
+    }
+    const text = runWrapper('sh', env, key);
+    expect(text.length).toBeGreaterThan(10);
+    expect(text.includes(key)).toBe(false);
+    for (const name of SINGLE_JOB_CLEANED_NAMES) {
+      expect(text.split('\n').some((line) => line.startsWith(`${name}=`)), name).toBe(false);
+    }
+  });
+
+  it('switches the shell export-all option off in both scripts', () => {
+    const key = randomBytes(32).toString('hex');
+    const text = runWrapper('bash', { PATH: process.env['PATH'] ?? '/usr/bin:/bin', SHELLOPTS: 'allexport' }, key);
+    expect(text.length).toBeGreaterThan(10);
+    expect(text.includes(key)).toBe(false);
+    expect(wrapperText().includes('set +a\n')).toBe(true);
+    expect(POLL_SCRIPT.startsWith(`unset ${SINGLE_JOB_CLEANED_NAMES.join(' ')}\nset +a\n`)).toBe(true);
+  });
 });

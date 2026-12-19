@@ -77,10 +77,9 @@ import type {
 const DEFAULT_PTRACE_FILE = '/proc/sys/kernel/yama/ptrace_scope';
 
 /**
- * Every variable name the single job script and its wrapper assign (the key included). Both start from a clean set
- * of variables: each of these names is unset before it is assigned, so an export attribute inherited from the
- * caller's environment cannot carry a stored value on to a command. A test collects the assigned names from the
- * script text and compares them with this list.
+ * Every variable name the single job script and its wrapper assign. Both scripts start from a clean set of
+ * variables: each of these names is unset first and the shell's export-all option is switched off. A test collects
+ * the assigned names from the script text and compares them with this list.
  */
 export const SINGLE_JOB_CLEANED_NAMES: readonly string[] = [
   '_run',
@@ -116,7 +115,7 @@ export const SINGLE_JOB_CLEANED_NAMES: readonly string[] = [
   'wrapper',
 ];
 
-const CLEAN_SINGLE_JOB = `unset ${SINGLE_JOB_CLEANED_NAMES.join(' ')}\n`;
+const CLEAN_SINGLE_JOB = `unset ${SINGLE_JOB_CLEANED_NAMES.join(' ')}\nset +a\n`;
 
 /**
  * The remote POSIX script. Arguments: state root (empty: default), job ref,
