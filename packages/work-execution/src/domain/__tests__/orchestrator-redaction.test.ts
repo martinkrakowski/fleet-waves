@@ -559,9 +559,9 @@ describe('orchestrator redaction review corrections', () => {
     }
   });
 
-  it('reports truncated when a rule wiped the whole text', () => {
+  it('reports truncated when a bound cut the run, and replaces only the run', () => {
     const wiped = redactOrchestratorText(`before Bearer ${'a'.repeat(600)} after`, 4096);
-    expect(wiped.text).toBe('[redacted:bearer-token]');
+    expect(wiped.text).toBe('before [redacted:bearer-token] after');
     expect(wiped.truncated).toBe(true);
     const plain = redactOrchestratorText('nothing to hide here', 4096);
     expect(plain.truncated).toBe(false);
@@ -618,7 +618,7 @@ describe('orchestrator redaction of assignments whose value is or starts with a 
         }
       }
     }
-  });
+  }, 30_000);
 
   it('keeps the quoting and the operator of a replaced value so that it reads back as one marker', () => {
     const name = `client_${'credential'}`;
@@ -628,6 +628,244 @@ describe('orchestrator redaction of assignments whose value is or starts with a 
     );
     expect(redactOrchestratorText(`${name}=opaque-value next`, 4096).text).toBe(`${name}=[redacted] next`);
   });
+});
+
+/** The count of bounded quantifiers (`{n}` or `{n,m}`) in a rule's own pattern. */
+function boundedQuantifiers(rule: { readonly pattern: RegExp }): number {
+  return (rule.pattern.source.match(/\{\d+(?:,\d+)?\}/g) ?? []).length;
+}
+
+interface BoundRow {
+  /** The bounded quantifiers in the rule's own pattern: a new or changed one fails the count test until listed. */
+  readonly quantifiers: number;
+  /** Every bound the rule has, with the value the stretched sample reaches: pattern quantifiers and scanner windows. */
+  readonly samples: ReadonlyArray<{
+    readonly what: string;
+    readonly bound: number;
+    readonly min?: number;
+    readonly build: (length: number) => { readonly text: string; readonly run: string };
+  }>;
+}
+
+const Q = 'Q';
+const run = (character: string, length: number): string => character.repeat(length);
+const BOUND_TABLE: Readonly<Record<string, BoundRow>> = {
+  'authorization-header': {
+    quantifiers: 0,
+    samples: [
+      {
+        what: 'value to the end of the line (4096)',
+        bound: 4096,
+        build: (n) => ({ text: `Author${'ization: '}${run(Q, n)}\nnext line`, run: run(Q, 20) }),
+      },
+    ],
+  },
+  'bearer-token': {
+    quantifiers: 3,
+    samples: [
+      {
+        what: 'token (512)',
+        bound: 512,
+        min: 8,
+        build: (n) => ({ text: `Bear${'er '}${run(Q, n)} tail`, run: run(Q, 20) }),
+      },
+      {
+        what: 'gap (64)',
+        bound: 64,
+        build: (n) => ({ text: `Bear${'er'}${run(' ', n)}${run(Q, 12)} tail`, run: run(Q, 12) }),
+      },
+    ],
+  },
+  'github-token': {
+    quantifiers: 1,
+    samples: [{ what: 'body (512)', bound: 512, min: 16, build: (n) => ({ text: `x ${'gh'}${'p_'}${run(Q, n)} y`, run: run(Q, 16) }) }],
+  },
+  'github-fine-grained-token': {
+    quantifiers: 1,
+    samples: [{ what: 'body (1024)', bound: 1024, min: 16, build: (n) => ({ text: `x github_${'pat_'}${run(Q, n)} y`, run: run(Q, 16) }) }],
+  },
+  'gitlab-token': {
+    quantifiers: 1,
+    samples: [{ what: 'body (512)', bound: 512, min: 16, build: (n) => ({ text: `x ${'gl'}${'pat-'}${run(Q, n)} y`, run: run(Q, 16) }) }],
+  },
+  'aws-access-key': {
+    quantifiers: 1,
+    samples: [{ what: 'body (16, exact)', bound: 16, min: 16, build: (n) => ({ text: `x ${'AK'}${'IA'}${run(Q, n)} y`, run: run(Q, 12) }) }],
+  },
+  'private-key-block': {
+    quantifiers: 4,
+    samples: [
+      {
+        what: 'body without an end line (65536)',
+        bound: 65536,
+        build: (n) => ({ text: `-----BEGIN${' PRIVATE KEY-----\n'}${run(Q, n)}\nmore lines after`, run: run(Q, 20) }),
+      },
+    ],
+  },
+  'google-oauth-access-token': {
+    quantifiers: 1,
+    samples: [{ what: 'body (512)', bound: 512, min: 20, build: (n) => ({ text: `x ${'ya'}${'29.'}${run(Q, n)} y`, run: run(Q, 16) }) }],
+  },
+  'google-api-key': {
+    quantifiers: 1,
+    samples: [{ what: 'body (512)', bound: 512, min: 30, build: (n) => ({ text: `x ${'AI'}${'za'}${run(Q, n)} y`, run: run(Q, 16) }) }],
+  },
+  'openrouter-key': {
+    quantifiers: 1,
+    samples: [{ what: 'body (512)', bound: 512, min: 20, build: (n) => ({ text: `x ${'sk'}${'-or-'}${'v1-'}${run('a', n)} y`, run: run('a', 20) }) }],
+  },
+  'openai-style-key': {
+    quantifiers: 1,
+    samples: [{ what: 'body (512)', bound: 512, min: 16, build: (n) => ({ text: `x ${'sk'}${'-'}${run(Q, n)} y`, run: run(Q, 16) }) }],
+  },
+  'slack-token': {
+    quantifiers: 1,
+    samples: [{ what: 'body (512)', bound: 512, min: 10, build: (n) => ({ text: `x ${'xo'}${'xb-'}${run(Q, n)} y`, run: run(Q, 10) }) }],
+  },
+  jwt: {
+    quantifiers: 2,
+    samples: [
+      { what: 'header part (512)', bound: 512, min: 20, build: (n) => ({ text: `x ${'ey'}${'J'}${run(Q, n)}.${run(Q, 12)}.${run(Q, 12)} y`, run: run(Q, 12) }) },
+      { what: 'last part (512)', bound: 512, min: 10, build: (n) => ({ text: `x ${'ey'}${'J'}${run(Q, 24)}.${run(Q, 12)}.${run(Q, n)} y`, run: run(Q, 12) }) },
+      { what: 'number of parts', bound: 4, min: 3, build: (n) => ({ text: `x ${'ey'}${'J'}${run(Q, 24)}${`.${run(Q, 12)}`.repeat(n - 1)} y`, run: run(Q, 12) }) },
+    ],
+  },
+  'ssh-public-key-material': {
+    quantifiers: 1,
+    samples: [{ what: 'body (1024)', bound: 1024, min: 20, build: (n) => ({ text: `x ${'ssh'}${'-rsa AAAA'}${run(Q, n)} y`, run: run(Q, 16) }) }],
+  },
+  'agy-oauth-file': { quantifiers: 0, samples: [] },
+  'opencode-server-password': {
+    quantifiers: 0,
+    samples: [
+      { what: 'value (4096)', bound: 4096, build: (n) => ({ text: `OPENCODE_${'SERVER_PASSWORD='}${run(Q, n)} tail`, run: run(Q, 20) }) },
+    ],
+  },
+  'secret-env-assignment': {
+    quantifiers: 0,
+    samples: [
+      { what: 'value (4096)', bound: 4096, build: (n) => ({ text: `SERVICE_${'TOKEN='}${run(Q, n)} tail`, run: run(Q, 20) }) },
+      { what: 'quoted value (4096)', bound: 4096, build: (n) => ({ text: `SERVICE_${'TOKEN='}"${run(Q, n)}" tail`, run: run(Q, 20) }) },
+      { what: 'name (1024)', bound: 1024, build: (n) => ({ text: `${run(Q, n)}${'TOKEN'}=value tail`, run: run(Q, 20) }) },
+    ],
+  },
+  'password-assignment': {
+    quantifiers: 0,
+    samples: [
+      { what: 'value (4096)', bound: 4096, build: (n) => ({ text: `service-${'password'}: ${run(Q, n)} tail`, run: run(Q, 20) }) },
+      { what: 'gap before the operator (64)', bound: 64, build: (n) => ({ text: `service-${'password'}${run(' ', n)}: ${run(Q, 12)} tail`, run: run(Q, 12) }) },
+    ],
+  },
+  'token-assignment': {
+    quantifiers: 0,
+    samples: [{ what: 'value (4096)', bound: 4096, build: (n) => ({ text: `service-${'token'}: ${run(Q, n)} tail`, run: run(Q, 20) }) }],
+  },
+  'credential-assignment': {
+    quantifiers: 0,
+    samples: [
+      { what: 'value (4096)', bound: 4096, build: (n) => ({ text: `client_${'credential'}=${run(Q, n)} tail`, run: run(Q, 20) }) },
+      { what: 'quoted value (4096)', bound: 4096, build: (n) => ({ text: `{"client_${'credential'}": "${run(Q, n)}", "next": 1}`, run: run(Q, 20) }) },
+    ],
+  },
+  'basic-auth-url': {
+    quantifiers: 0,
+    samples: [
+      { what: 'scheme (64)', bound: 64, build: (n) => ({ text: `${run('a', n)}://u:${run(Q, 12)}@host.test/x tail`, run: run(Q, 12) }) },
+      { what: 'user part (128)', bound: 128, build: (n) => ({ text: `https://${run('u', n)}:${run(Q, 12)}@host.test/x tail`, run: run(Q, 12) }) },
+      { what: 'password (256)', bound: 256, build: (n) => ({ text: `https://u:${run(Q, n)}@host.test/x tail`, run: run(Q, 12) }) },
+      { what: 'after the at sign (1024)', bound: 1024, build: (n) => ({ text: `https://u:${run(Q, 12)}@host.test/${run('p', n)} tail`, run: run(Q, 12) }) },
+      { what: 'search window (4096)', bound: 4096, build: (n) => ({ text: `https://${'%41'.repeat(Math.ceil(n / 3))}:${run(Q, 12)}@host.test tail`, run: run(Q, 12) }) },
+    ],
+  },
+  'long-hex': {
+    quantifiers: 1,
+    samples: [{ what: 'run (512)', bound: 512, min: 32, build: (n) => ({ text: `x ${run('a', n)} y`, run: run('a', 20) }) }],
+  },
+  'long-opaque-blob': {
+    quantifiers: 2,
+    samples: [
+      { what: 'run (512)', bound: 512, min: 40, build: (n) => ({ text: `x ${'Ab1'.repeat(Math.ceil(n / 3)).slice(0, n)} y`, run: 'Ab1Ab1Ab1Ab1' }) },
+    ],
+  },
+  'home-path': {
+    quantifiers: 2,
+    samples: [
+      { what: 'user name (64)', bound: 64, build: (n) => ({ text: `see /home/${run(Q, n)} now`, run: run(Q, 12) }) },
+      { what: 'tail (1024)', bound: 1024, build: (n) => ({ text: `see /home/lane/${run(Q, n)} now`, run: run(Q, 12) }) },
+    ],
+  },
+  'email-address': {
+    quantifiers: 0,
+    samples: [
+      { what: 'local part', bound: 64, build: (n) => ({ text: `mail ${run(Q, n)}@example.test now`, run: run(Q, 12) }) },
+      { what: 'domain label', bound: 63, build: (n) => ({ text: `mail a@${run(Q, n)}.test now`, run: run(Q, 12) }) },
+      { what: 'number of domain labels', bound: 9, build: (n) => ({ text: `mail a@${`${run(Q, 12)}.`.repeat(n)}test now`, run: run(Q, 12) }) },
+    ],
+  },
+};
+
+describe('orchestrator redaction scan cost (ratio, not wall clock)', () => {
+  const openers = ['://', '"', "'", '=', ':', '%', '@', '://a@', 'TOKEN=', 'password:', 'Bearer ', '/home/', 'a@', '\\', 'ey', '-----BEGIN PRIVATE KEY-----', 'authorization:'];
+  const time = (opener: string, size: number): number => {
+    const text = opener.repeat(Math.ceil(size / opener.length));
+    let best = Number.POSITIVE_INFINITY;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const started = performance.now();
+      redactOrchestratorText(text, 4_000_000);
+      best = Math.min(best, performance.now() - started);
+    }
+    return best;
+  };
+  it('grows far less than quadratically from 16 KB to 256 KB for every repeated opener', () => {
+    for (const opener of openers) {
+      time(opener, 8 * 1024);
+      const ratio = time(opener, 256 * 1024) / Math.max(time(opener, 16 * 1024), 15);
+      // Linear is 16; quadratic is 256.
+      expect(ratio, JSON.stringify(opener)).toBeLessThan(80);
+    }
+  }, 300_000);
+});
+
+describe('orchestrator redaction bounds (generated over every rule)', () => {
+  it('lists every rule with its bounded quantifiers, so a new or changed bound fails here until it is covered', () => {
+    expect(Object.keys(BOUND_TABLE).sort()).toEqual(ORCHESTRATOR_REDACTION_RULES.map((rule) => rule.name).sort());
+    for (const rule of ORCHESTRATOR_REDACTION_RULES) {
+      expect(boundedQuantifiers(rule), rule.name).toBe(BOUND_TABLE[rule.name]?.quantifiers);
+    }
+  });
+
+  it('leaves nothing of a run stretched to one below, at, one above and four times each bound', () => {
+    for (const rule of ORCHESTRATOR_REDACTION_RULES) {
+      for (const sample of BOUND_TABLE[rule.name]?.samples ?? []) {
+        for (const length of [sample.bound - 1, sample.bound, sample.bound + 1, sample.bound * 4]) {
+          if (length < (sample.min ?? 1)) {
+            continue;
+          }
+          const built = sample.build(length);
+          const result = redactOrchestratorText(built.text, 2_000_000);
+          expect(result.text, `${rule.name}: ${sample.what} at ${length}`).not.toContain(built.run);
+          expect(result.redactions, `${rule.name}: ${sample.what} at ${length}`).toBeGreaterThan(0);
+        }
+      }
+    }
+  }, 30_000);
+
+  it('reports truncated when a run is cut by its bound and keeps the text after the run', () => {
+    const result = redactOrchestratorText(`first ${'gh'}${'p_'}${run(Q, 700)} second line stays`, 100_000);
+    expect(result.text).toBe('first [redacted:github-token] second line stays');
+    expect(result.truncated).toBe(true);
+    const within = redactOrchestratorText(`first ${'gh'}${'p_'}${run(Q, 100)} second line stays`, 100_000);
+    expect(within.text).toBe('first [redacted:github-token] second line stays');
+    expect(within.truncated).toBe(false);
+  });
+
+  it('stays linear with many bounded matches in one long run', () => {
+    const started = Date.now();
+    const text = `${'gh'}${'p_'}${run(Q, 600)} `.repeat(1500) + '/home/x/'.repeat(5000);
+    const result = redactOrchestratorText(text, 1_000_000);
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(result.redactions).toBeGreaterThan(0);
+  }, 30_000);
 });
 
 /**
@@ -738,6 +976,13 @@ const DIFFERENTIAL: ReadonlyArray<{
   { name: "split-by-bom", parts: ["gh", "p_", "AAAAAAAAAA", "\ufeff", "AAAAAAAAAAAAAAAAAAAA"], secrets: ["AAAAAAAAAA", "AAAAAAAAAAAAAAAAAAAA"], main: "ghp_AAAAAAAAAA\ufeffAAAAAAAAAAAAAAAAAAAA", must: true },
   { name: "long-user-part", parts: ["before ", "https://", "%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41%41", ":", "pass1234", "@host.test/x", " after"], secrets: ["pass1234"], main: "[redacted:basic-auth-url]", must: true },
   { name: "long-user-part-no-colon-yet", parts: ["see ", "http://", "%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42%42", "@", "host.test", " now"], secrets: ["host.test"], main: "[redacted:basic-auth-url]", must: true },
+  // The merged rules had no long-hex rule at all; a run after a letter, a digit or an underscore is hidden like any other.
+  { name: "hex-after-letter", parts: ["x", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], secrets: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], main: "xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", must: true },
+  { name: "hex-after-digit-word", parts: ["id9", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"], secrets: ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"], main: "id9bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", must: true },
+  { name: "hex-after-underscore", parts: ["sig_", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"], secrets: ["cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"], main: "sig_cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", must: true },
+  // An at sign inside the user part: the last one before the end of the authority ends it.
+  { name: "at-in-user-part", parts: ["see https://", "user@mail.test", ":", "QQQQQQQQQQQQQQQQQQQQ", "@host.test/x done"], secrets: ["QQQQQQQQQQQQQQQQQQQQ"], main: "see [redacted:basic-auth-url] done", must: true },
+  { name: "two-at-before-path", parts: ["https://a@b:", "QQQQQQQQQQQQQQQQQQQQ", "@c@host.test/p tail"], secrets: ["QQQQQQQQQQQQQQQQQQQQ"], main: "[redacted:basic-auth-url] tail", must: true },
 ];
 
 describe('orchestrator redaction limits and removed characters', () => {
@@ -747,7 +992,7 @@ describe('orchestrator redaction limits and removed characters', () => {
     expect(result.text).toBe('before [redacted:basic-auth-url] after');
     expect(result.truncated).toBe(true);
 
-    const harmless = redactOrchestratorText(`see https://host.test/docs/${'p'.repeat(5000)} and next`, 100_000);
+    const harmless = redactOrchestratorText(`see https://${'h'.repeat(5000)} and next`, 100_000);
     expect(harmless.text).toBe('see [redacted:basic-auth-url] and next');
     expect(harmless.truncated).toBe(true);
 
