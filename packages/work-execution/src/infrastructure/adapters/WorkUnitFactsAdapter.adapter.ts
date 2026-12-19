@@ -78,10 +78,11 @@ const RUN_BRANCH_PATTERN = /\bfleet\/(run-[0-9A-Z]{26})\b/g;
 /** A squash-merged subject ends with its pull request number; its other subjects are plain commits. */
 const PR_TITLE_SUFFIX_PATTERN = /\(#[0-9]+\)\s*$/;
 /**
- * What follows a unit id in a work-order token: optional short labels, then a date-like suffix, as in
- * `wuo6-1218u`, `xs03-r18-1202` or `xs03-2026-12-07`. A longer unit id (`WUO6B` against `WUO6`) never matches.
+ * What follows a unit id in a work-order token: exactly a dispatch suffix, four digits with an optional letter
+ * (`wuo6-1218u`, `pr3c-1211`) or a date (`2026-12-07`). A bare number or a label first (`ot-domain-2-1218u`) could
+ * name a longer unit whose brief is missing, so it matches nothing and is counted.
  */
-const TOKEN_SUFFIX_PATTERN = /^(?:[a-z0-9]{1,6}-){0,2}(?:[0-9]{4}[a-z]?(?:-[0-9]{1,2})?|[0-9]{4}-[0-9]{2}-[0-9]{2})$/;
+const TOKEN_SUFFIX_PATTERN = /^(?:[0-9]{4}[a-z]?|[0-9]{4}-[0-9]{2}-[0-9]{2})$/;
 
 export type WorkUnitFactsLaneRunSource = Pick<LaneRunRepositoryPort, 'list'>;
 
@@ -461,12 +462,14 @@ function unitOfWorkOrder(resolver: UnitResolver, workOrderId: string): string | 
 /** What the evidence read could not attribute, reported by `lastReadReport` and never silent. */
 interface EvidenceTally {
   mergeSubjectsWithoutUnit: number;
+  tokensUnmatched: number;
 }
 
 function unitsOfSubject(
   subject: string,
   resolver: UnitResolver,
   runUnits: ReadonlyMap<string, string>,
+  tally: EvidenceTally,
 ): readonly string[] {
   const units: string[] = [];
   const add = (unitId: string | null): void => {
@@ -476,7 +479,11 @@ function unitsOfSubject(
   };
   for (const match of subject.matchAll(MERGED_UNIT_TOKEN_PATTERN)) {
     // A work-order token naming no brief keeps its raw name, as evidence of a unit outside the directory.
-    add(resolver.token(match[1]) ?? match[1]);
+    const resolved = resolver.token(match[1]);
+    if (resolved === null) {
+      tally.tokensUnmatched += 1;
+    }
+    add(resolved ?? match[1]);
   }
   for (const match of subject.matchAll(BRANCH_UNIT_PATTERN)) {
     add(resolver.exact(match[1]));
@@ -509,7 +516,7 @@ function mergedEvidenceOf(
     if (subject === '') {
       continue;
     }
-    const units = unitsOfSubject(subject, resolver, runUnits);
+    const units = unitsOfSubject(subject, resolver, runUnits, tally);
     if (units.length === 0 && subject.startsWith('Merge pull request')) {
       tally.mergeSubjectsWithoutUnit += 1;
     }
@@ -645,6 +652,8 @@ export interface WorkUnitFactsReadReport {
   readonly skippedRuns: readonly { readonly reason: 'no-brief'; readonly count: number }[];
   /** Merge subjects that name no unit (train batches): the evidence source has a known gap there. */
   readonly mergeSubjectsWithoutUnit: number;
+  /** Work-order tokens in merge subjects that name no brief (they might name a longer, unknown unit). */
+  readonly evidenceTokensUnmatched: number;
   /** Active runs whose host is not known; each is subtracted from the free slots as a whole. */
   readonly activeRunsOnUnknownHost: number;
 }
@@ -674,7 +683,7 @@ export class WorkUnitFactsAdapter implements WorkUnitFactsPort {
       for (const run of runs) {
         runUnits.set(run.record.runId, unitOfWorkOrder(resolver, run.record.workOrderId) ?? '');
       }
-      const tally: EvidenceTally = { mergeSubjectsWithoutUnit: 0 };
+      const tally: EvidenceTally = { mergeSubjectsWithoutUnit: 0, tokensUnmatched: 0 };
       const mergedEvidence = await this.readMergedEvidence(resolver, runUnits, tally);
       const runHosts = await this.readRunHosts(allRuns);
       const assembled = this.assembleFacts(briefs, runs, allRuns, resolver, currentCapacity, previousCapacity, mergedEvidence, runHosts);
@@ -688,6 +697,7 @@ export class WorkUnitFactsAdapter implements WorkUnitFactsPort {
         mergedEvidenceHistoryLimit: MERGED_EVIDENCE_HISTORY_SUBJECTS,
         skippedRuns: allRuns.length === runs.length ? [] : [{ reason: 'no-brief', count: allRuns.length - runs.length }],
         mergeSubjectsWithoutUnit: tally.mergeSubjectsWithoutUnit,
+        evidenceTokensUnmatched: tally.tokensUnmatched,
         activeRunsOnUnknownHost: assembled.activeRunsOnUnknownHost,
       };
       return { ok: true, facts: assembled.facts };

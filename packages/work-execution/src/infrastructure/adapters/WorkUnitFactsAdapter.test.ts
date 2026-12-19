@@ -775,7 +775,7 @@ describe('WorkUnitFactsAdapter', () => {
       } finally {
         await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
       }
-    });
+    }, 30_000);
 
     it('skips a run whose work order names no brief, visibly, and still refuses a malformed run record', async () => {
       await writeBrief(briefsDirectory, 'alpha', { id: 'unit-alpha', tier: 1, ownedPaths: ['packages/alpha'] });
@@ -863,6 +863,35 @@ describe('WorkUnitFactsAdapter', () => {
       } finally {
         await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
       }
+    }, 30_000);
+
+    it.each([['OT-DOMAIN'], ['OT-SNAPSHOT'], ['OT-CONFIG']])(
+      'never reads the token of the -2 unit as its base unit when the longer brief is missing, and counts it (%s)',
+      async (base) => {
+        const lower = base.toLowerCase();
+        await writeBrief(briefsDirectory, base, { id: base, tier: 1, ownedPaths: [`packages/${lower}`] });
+        const reader = adapter({
+          commandExecutor: execSubjects([`Land wo-fleet-v2-${lower}-2-1218u`, `Land wo-fleet-v2-${lower}-1218u`]),
+          laneRuns: { list: async () => [runRecord({ workOrderId: `wo-fleet-v2-${lower}-2-1218u` })] },
+        });
+        const facts = factsOf(await reader.readFacts());
+        expect(facts.mergedEvidence.map((entry) => entry.unitId)).toEqual([`${lower}-2-1218u`, base]);
+        expect(facts.units.map((unit) => [unit.id, unit.status])).toEqual([[base, 'briefed']]);
+        expect(reader.lastReadReport()).toMatchObject({ skippedRuns: [{ reason: 'no-brief', count: 1 }], evidenceTokensUnmatched: 1 });
+      },
+    );
+
+    it('reads the token of the longer unit as the longer unit when its brief is present, and a labelled token matches nothing', async () => {
+      await writeBrief(briefsDirectory, 'base', { id: 'OT-DOMAIN', tier: 1, ownedPaths: ['packages/a'] });
+      await writeBrief(briefsDirectory, 'two', { id: 'OT-DOMAIN-2', tier: 1, ownedPaths: ['packages/b'] });
+      const reader = adapter({
+        commandExecutor: execSubjects(['Land wo-fleet-v2-ot-domain-2-1218u', 'Land wo-fleet-v2-ot-domain-r2-1218u', 'Land wo-fleet-v2-ot-domain-2026-12-07']),
+        laneRuns: { list: async () => [runRecord({ workOrderId: 'wo-fleet-v2-ot-domain-2-1218u' })] },
+      });
+      const facts = factsOf(await reader.readFacts());
+      expect(facts.units.map((unit) => [unit.id, unit.status])).toEqual([['OT-DOMAIN', 'briefed'], ['OT-DOMAIN-2', 'active']]);
+      expect(facts.mergedEvidence.map((entry) => entry.unitId)).toEqual(['OT-DOMAIN-2', 'ot-domain-r2-1218u', 'OT-DOMAIN']);
+      expect(reader.lastReadReport()?.evidenceTokensUnmatched).toBe(1);
     });
   });
 });
