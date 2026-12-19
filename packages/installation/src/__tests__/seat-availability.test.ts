@@ -131,6 +131,19 @@ describe('seat availability fields', () => {
     expect(chainOf(step, '2027-02-01T00:00:00Z')).toMatchObject({ usable: 2, severity: 'ok' });
   });
 
+  it.each(['seat', 'step'])('never counts a %s with an unknown state as usable', (where) => {
+    const { model } = deriveInstallationModel(parsed(fixture()));
+    const bogus = <T extends object>(entry: T, index: number): T => (index === 0 ? { ...entry, state: 'bogus' } : entry);
+    const changed =
+      where === 'seat'
+        ? { ...model, seats: model.seats?.map(bogus) }
+        : { ...model, chains: { ...model.chains, implementer: model.chains?.implementer?.map(bogus) } };
+    expect(assessConfigHealth(changed).chains[0]).toMatchObject({
+      usable: 1,
+      unavailable: [{ seatId: 'a', reason: 'unreadable' }],
+    });
+  });
+
   it('reports a chain with no active seat as an error', () => {
     const derived = deriveInstallationModel(parsed(fixture({}, { state: 'inactive' }, {
       chains: { implementer: [{ seatId: 'a' }], reviewer: [{ seatId: 'rev' }] },

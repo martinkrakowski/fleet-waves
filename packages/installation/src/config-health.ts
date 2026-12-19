@@ -83,6 +83,12 @@ interface SeatFacts {
   readonly tool: string | undefined;
   readonly agentUnsupported: boolean;
   readonly inactive: boolean;
+  readonly unknownState: boolean;
+}
+
+/** True for no state or one of `states`; anything else never counts as usable. */
+function knownState(state: unknown, states: readonly string[]): boolean {
+  return state === undefined || states.includes(state as string);
 }
 
 function readLabel(seat: Record<string, unknown>, key: string): boolean {
@@ -114,6 +120,7 @@ function readSeats(model: unknown, nowMs: number): ReadonlyMap<string, SeatFacts
       unhealthy: readOwnDataProperty(seat, 'health') === 'unhealthy',
       tool: typeof tool === 'string' ? tool : undefined,
       agentUnsupported: tool === 'agy' && (readLabel(seat, 'agent') || readLabel(seat, 'variant')),
+      unknownState: !knownState(readOwnDataProperty(seat, 'state'), ['active', 'inactive']),
       inactive: isInactiveAt(readOwnDataProperty(seat, 'state'), readOwnDataProperty(seat, 'until'), nowMs),
     });
   }
@@ -172,6 +179,8 @@ function assessChain(
     const seat = seats.get(seatId);
     if (seat === undefined) {
       unavailable.push({ seatId, reason: 'unknown-seat' });
+    } else if (seat.unknownState || !knownState(readRecord(step, 'state'), ['active', 'inactive', 'trial'])) {
+      unavailable.push({ seatId, reason: 'unreadable' });
     } else if (seat.inactive || isInactiveAt(readRecord(step, 'state'), readRecord(step, 'until'), nowMs)) {
       inactive.push({ seatId, reason: 'inactive' });
     } else if (seat.unhealthy) {
