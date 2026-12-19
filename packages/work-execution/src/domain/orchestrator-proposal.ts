@@ -20,8 +20,8 @@ export type OrchestratorProposal =
 /** The exact prefix of the model's final proposal line. */
 const PROPOSAL_PREFIX = 'SHADOW-PROPOSALS ';
 
-/** At most five proposals of one kind may be carried by one model answer. */
-export const MAX_ORCHESTRATOR_PROPOSAL_ITEMS = 5;
+/** At most fifty proposals may be carried by one model answer. */
+export const MAX_ORCHESTRATOR_PROPOSAL_ITEMS = 50;
 
 /** A proposal reason is one non-empty line of at most 200 characters. */
 export const MAX_ORCHESTRATOR_REASON_LENGTH = 200;
@@ -61,7 +61,7 @@ const DECODED_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 4,
   maxKeys: 8,
   maxArrayLength: MAX_ORCHESTRATOR_PROPOSAL_ITEMS,
-  maxNodes: 128,
+  maxNodes: 512,
   maxStringLength: 1024,
 });
 
@@ -439,6 +439,9 @@ function parseKeyedProposals(
       proposals.push(parsed.value);
     }
   }
+  if (proposals.length > MAX_ORCHESTRATOR_PROPOSAL_ITEMS) {
+    return refuse('too-long');
+  }
   const watchNext = checkWatchNext(decoded[WATCH_NEXT_KEY]);
   if (!watchNext.ok) {
     return watchNext;
@@ -457,7 +460,7 @@ function isWireKind(value: string): value is WireKind {
  * blank lines and spaces are skipped). The JSON payload is one object with the
  * list keys `dispatch`, `stop`, `resume`, `close`, `acks` and `escalate_to_owner`
  * (all required, `[]` for nothing) and an optional one-line `watch_next`; at
- * most five proposals of one kind.
+ * most fifty proposals in total.
  * The payload's JSON decode happens through `decodeJson`, injected by the
  * boundary so this pure function never performs the parse itself (the domain
  * ESLint ban and hostile-input ratchet therefore correctly see no `JSON.parse`

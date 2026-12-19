@@ -207,7 +207,7 @@ describe('parseOrchestratorProposals', () => {
     );
 
     const item = { lane: 'lane-1', reason: 'one too many' };
-    // One kind may carry five items; a sixth item in that kind is too long.
+    // 51 items in one list, and 51 across several lists, both exceed the total.
     expect(parse(proposalLine(keyed({
       dispatch: Array.from({ length: MAX_ORCHESTRATOR_PROPOSAL_ITEMS + 1 }, () => item),
     })))).toEqual(refused('too-long'));
@@ -216,8 +216,8 @@ describe('parseOrchestratorProposals', () => {
       stop: Array.from({ length: 25 }, () => ({ runId: RUN_ID, reason: 'many' })),
     })))).toEqual(refused('too-long'));
     const atLimit = parse(proposalLine(keyed({
-      dispatch: Array.from({ length: 5 }, () => item),
-      stop: Array.from({ length: 5 }, () => ({ runId: RUN_ID, reason: 'many' })),
+      dispatch: Array.from({ length: 25 }, () => item),
+      stop: Array.from({ length: 25 }, () => ({ runId: RUN_ID, reason: 'many' })),
     })));
     expect(atLimit.ok).toBe(true);
   });
@@ -386,8 +386,6 @@ describe('parseOrchestratorProposals', () => {
     expect(parse(proposalLine(keyed({}, { watch_next: 7 })))).toEqual(refused('malformed-item'));
     expect(parse(proposalLine(keyed({}, { watch_next: 'first\nsecond' })))).toEqual(refused('malformed-item'));
 
-    const six = Array.from({ length: 6 }, () => ({ lane: 'lane-1', reason: 'one item' }));
-    expect(parse(proposalLine(keyed({ dispatch: six })))).toEqual(refused('too-long'));
   });
 
   it('parses the object keyed by kind that the prompt asks for, with empty lists and with one dispatch, through the real parser and decoder', () => {
@@ -413,5 +411,42 @@ describe('parseOrchestratorProposals', () => {
   it('refuses any unknown key other than the watch note', () => {
     expect(parse(proposalLine(keyed({ merge: [] })))).toEqual(refused('unknown-key'));
     expect(parse(proposalLine(keyed({}, { watch_next: 'allowed' }))).ok).toBe(true);
+  });
+
+  it('parses recorded real model answers, spaced and compact, with every list and the watch note', () => {
+    // Answers recorded from the tuned prompt (free text of the two largest replaced by neutral text; shapes and keys kept).
+    const answers = {
+      multiList: String.raw`SHADOW-PROPOSALS {"dispatch": [], "stop": [{"runId": "run-01MA2X26DBQ62VYGA4TVW9FW4H", "reason": "reason text 1"}], "resume": [{"runId": "run-01MA2DW01223MG59XFSG8HF3AE", "reason": "reason text 2"}, {"runId": "run-01MA2XJ40EFST0ND7HNQYRR4V2", "reason": "reason text 3"}, {"runId": "run-01MA4DS2EXFDR6V5B96ZFDHWZV", "reason": "reason text 4"}], "close": [], "acks": [{"id": "2026-12-18 14:05 ET", "reason": "reason text 5"}], "escalate_to_owner": [{"text": "owner question 6", "reason": "reason text 7"}, {"text": "owner question 8", "reason": "reason text 9"}, {"text": "owner question 10", "reason": "reason text 11"}]}`,
+      eightStops: String.raw`SHADOW-PROPOSALS {"dispatch": [], "stop": [{"runId": "run-01MA589S3CPE45ATQ8KRGTJC0M", "reason": "reason text 1"}, {"runId": "run-01MA5KFAYPD06MM0XT0ZAAZYHH", "reason": "reason text 2"}, {"runId": "run-01MA5P0Y2DZ3FCZ6XN0MQBKNWR", "reason": "reason text 3"}, {"runId": "run-01MA5P1BJF00ZXXADCETFCGBAN", "reason": "reason text 4"}, {"runId": "run-01MA5P1QX1A1SP4DJ0SV1PK2JD", "reason": "reason text 5"}, {"runId": "run-01MA5Q5DVT8WCQFTP32W314ZWA", "reason": "reason text 6"}, {"runId": "run-01MA5QJZM2FNRDHTVFVGHK051Q", "reason": "reason text 7"}, {"runId": "run-01MA5RS87XB6BNB9E9M7W1GS4W", "reason": "reason text 8"}], "resume": [], "close": [], "acks": [{"id": "2026-12-18 19:05 ET", "reason": "reason text 9"}, {"id": "2026-12-18 18:05 ET", "reason": "reason text 10"}], "escalate_to_owner": [{"text": "owner question 11", "reason": "reason text 12"}, {"text": "owner question 13", "reason": "reason text 14"}]}`,
+      watchOnly: String.raw`SHADOW-PROPOSALS {"dispatch":[],"stop":[],"resume":[],"close":[],"acks":[],"escalate_to_owner":[],"watch_next":"Release cycle recovery (next attempt ~03:24Z) and queued graceful stop on run-01MA60ZPNWPGR9XDJGSYJY46CM"}`,
+      dispatchAndWatch: String.raw`SHADOW-PROPOSALS {"dispatch":[{"lane":"INV1S","reason":"sentinel fix: gate queued for host slot not an INV1 stall; paths free; uses one lane"}],"stop":[],"resume":[],"close":[],"acks":[],"escalate_to_owner":[],"watch_next":"5 gating runs, 4 merging runs with unread merge-enqueue intents, 2 approved orders without runs (agyseat-3, ot-domain-2), 2 held starts"}`,
+      threeDispatches: String.raw`SHADOW-PROPOSALS {"dispatch":[{"lane":"AB-CB9H","reason":"work-execution fix for fixingWalkStep try/catch; conductor reliability, paths free, solstice capacity 14/18"},{"lane":"BA1","reason":"work-execution fix for brief-author refusal detail codes; conductor path, no deps, paths free"},{"lane":"BL02gfix","reason":"operator-coordination fix reading non-shadow auth requests; conductor-adjacent, no deps, paths free"}],"stop":[],"resume":[],"close":[],"acks":[],"escalate_to_owner":[],"watch_next":"run-01MA6DADA9D (ot-domain-2) at 88/135 min; two held starts; wo-fleet-v2-agyseat-3-1218x (113 min approved, no run); #2295 merge just entered merging"}`,
+    };
+    const run = (name: keyof typeof answers) => parse(`short reasoning line\n${answers[name]}`);
+
+    const multi = run('multiList');
+    expect(multi.ok).toBe(true);
+    if (multi.ok) {
+      expect(multi.proposals.map((proposal) => proposal.kind)).toEqual([
+        'stop', 'resume', 'resume', 'resume', 'ackFinding', 'escalateToOwner', 'escalateToOwner', 'escalateToOwner',
+      ]);
+      expect(multi.watchNext).toBeNull();
+    }
+
+    const stops = run('eightStops');
+    expect(stops.ok).toBe(true);
+    if (stops.ok) {
+      expect(stops.proposals.filter((proposal) => proposal.kind === 'stop')).toHaveLength(8);
+      expect(stops.proposals).toHaveLength(12);
+    }
+
+    const watch = run('watchOnly');
+    expect(watch.ok && watch.proposals.length === 0 && typeof watch.watchNext === 'string').toBe(true);
+
+    const mixed = run('dispatchAndWatch');
+    expect(mixed.ok && mixed.proposals.length === 1 && mixed.proposals[0]?.kind === 'dispatch').toBe(true);
+
+    const three = run('threeDispatches');
+    expect(three.ok && three.proposals.length === 3 && three.watchNext !== null).toBe(true);
   });
 });

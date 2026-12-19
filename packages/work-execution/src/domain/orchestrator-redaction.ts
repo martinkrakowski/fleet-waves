@@ -123,10 +123,12 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
     /[A-Za-z0-9+/=]/,
   ),
   frozenRule('agy-oauth-file', new RegExp(`\\bantigravity-${'oauth'}-token\\b`, 'i')),
-  frozenAssignmentRule('opencode-server-password', /^OPENCODE_SERVER_PASSWORD$/, false),
-  frozenAssignmentRule('secret-env-assignment', /(?:_KEY|_SECRET|_TOKEN|_PASSWORD|_PASS)$/),
-  frozenAssignmentRule('password-assignment', /PASSWORD/i, true, /(?=[=:])/, true),
-  frozenAssignmentRule('token-assignment', /TOKEN/i, true, /(?=[=:])/, true),
+  // An assignment whose value is already a redaction marker is left alone, so a second pass changes nothing.
+  frozenAssignmentRule('opencode-server-password', /^OPENCODE_SERVER_PASSWORD$/, false, /(?==)/, false, true),
+  // The merged name test (any name containing one of these words) is kept; narrowing it would let `KEY=value` through.
+  frozenAssignmentRule('secret-env-assignment', /(?:TOKEN|SECRET|PASSWORD|KEY|_PASS$)/i, true, /(?==)/, false, true),
+  frozenAssignmentRule('password-assignment', /PASSWORD/i, true, /(?=[=:])/, false, true),
+  frozenAssignmentRule('token-assignment', /TOKEN/i, true, /(?=[=:])/, false, true),
   frozenAssignmentRule(
     'credential-assignment',
     /(?:secret|token|password|passwd|api[\s_-]*key|private[\s_-]*key|credential|auth)/i,

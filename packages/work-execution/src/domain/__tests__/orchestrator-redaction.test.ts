@@ -69,12 +69,10 @@ const samples: ReadonlyArray<{
   {
     rule: 'password-assignment',
     value: `service-${'password'}${': "opaque-value"'}`,
-    marker: 'service-password=[redacted]',
   },
   {
     rule: 'token-assignment',
     value: `service-${'token'}${': "opaque-value"'}`,
-    marker: 'service-token=[redacted]',
   },
   {
     rule: 'basic-auth-url',
@@ -290,29 +288,39 @@ describe('orchestrator redaction', () => {
   });
 
   it('redacts a generic assignment whose name contains a credential word', () => {
-    const names = [
+    // `secret`, `token` and `password` names were already redacted by the merged assignment rules, whose marker stays.
+    for (const name of [['client', 'secret'].join('_'), ['client', 'token'].join('_'), ['client', 'password'].join('_')]) {
+      const result = redactOrchestratorText(`${name}=opaque-value`, 4096);
+      expect(result.text).not.toContain('opaque-value');
+      expect(result.redactions).toBeGreaterThan(0);
+    }
+
+    // With `=` the names the merged rules do not know; with `:` (which they never matched) every name.
+    for (const name of [['client', 'passwd'].join('_'), ['client', 'credential'].join('_'), ['client', 'auth'].join('_')]) {
+      const result = redactOrchestratorText(`${name}=opaque-value`, 4096);
+
+      expect(result.text).toBe(`${name}=[redacted]`);
+      expect(result.redactions).toBe(1);
+      expect(result.truncated).toBe(false);
+    }
+    const colonNames = [
       ['client', 'secret'].join('_'),
       ['client', 'token'].join('_'),
-      ['client', 'password'].join('_'),
       ['client', 'passwd'].join('_'),
       ['client', 'api', 'key'].join('_'),
       ['client', 'private', 'key'].join('_'),
       ['client', 'credential'].join('_'),
       ['client', 'auth'].join('_'),
     ];
+    for (const name of colonNames) {
+      const result = redactOrchestratorText(`${name}: opaque-value`, 4096);
 
-    for (const name of names) {
-      const secret = ['opaque', 'value'].join('-');
-      const result = redactOrchestratorText(`${name}=${secret}`, 4096);
-
-      expect(result.text).not.toContain(secret);
-      expect(result.text).toBe(`${name}=[redacted]`);
-      expect(result.redactions).toBe(1);
-      expect(result.truncated).toBe(false);
+      expect(result.text).not.toContain('opaque-value');
+      expect(result.redactions).toBeGreaterThan(0);
     }
 
-    const alreadyRedacted = redactOrchestratorText('client_secret=[redacted]', 4096);
-    expect(alreadyRedacted.text).toBe('client_secret=[redacted]');
+    const alreadyRedacted = redactOrchestratorText('client_credential=[redacted]', 4096);
+    expect(alreadyRedacted.text).toBe('client_credential=[redacted]');
     expect(alreadyRedacted.redactions).toBe(0);
   });
 
@@ -456,6 +464,35 @@ describe('orchestrator redaction', () => {
       expect(result.text).not.toContain(secret);
       expect(result.redactions).toBeGreaterThan(0);
       expect(result.truncated).toBe(false);
+    }
+  });
+
+  it('keeps redacting an assignment whose name merely contains KEY, as the merged rules did', () => {
+    for (const text of ['KEY=opaque-value', 'MYKEY=opaque-value', `SIGNING_${'KEY'}=opaque-value`, 'GITHUB_PASS=opaque-value']) {
+      const result = redactOrchestratorText(text, 4096);
+      expect(result.text).not.toContain('opaque-value');
+      expect(result.redactions).toBeGreaterThan(0);
+    }
+  });
+
+  it('gives the same text when redacted twice', () => {
+    const credential = `${'gh'}${'p_'}${'A'.repeat(30)}`;
+    const inputs = [
+      'API_KEY: opaque-value',
+      '{"password": "opaque-value"} and more',
+      `client_${'credential'}=opaque-value`,
+      `https://${credential}@example.test/path`,
+      `Author${'ization: Bearer '}${'A'.repeat(24)} next line`,
+      `x_${credential} (see /home/lane/work) mail lane@example.test.`,
+      `${'a'.repeat(40)} ${'b'.repeat(33)}`,
+      `blob ${'Ab1'.repeat(20)} run-${'A1'.repeat(13)}`,
+      'a\u0000b token=opaque-value',
+    ];
+    for (const input of inputs) {
+      const once = redactOrchestratorText(input, 8192);
+      const twice = redactOrchestratorText(once.text, 8192);
+      expect(twice.text).toBe(once.text);
+      expect(twice.redactions).toBe(0);
     }
   });
 });
