@@ -728,12 +728,15 @@ describe('RegisterWorkOrderUseCase total input validation', () => {
     }
     expect(saved).toEqual([]);
 
-    // Secret-shaped owned paths are refused without field naming: the field
-    // name is never echoed beside a secret and the reason stays invalid-request.
+    // A secret-shaped owned path gets the same reason and field as any other bad path.
     const secretPathResult = await useCase.registerWorkOrder(
       { ...request(), ownedPaths: [`packages/${secret}`] } as never,
     );
-    expect(secretPathResult).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(secretPathResult).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+      field: 'ownedPaths',
+    });
     expect(JSON.stringify(secretPathResult)).not.toContain(secret);
   });
 

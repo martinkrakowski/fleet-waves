@@ -151,4 +151,53 @@ describe('RegisterWorkOrderUseCase invalid-request field', () => {
     }
     expect(repo.saves).toEqual([]);
   });
+  it('a secret-shaped owned path names ownedPaths like any other bad path, and the answer holds no part of the value', async () => {
+    const repo = makeRepo();
+    const useCase = new RegisterWorkOrderUseCase({ workOrderRepo: repo });
+    const body = 'T'.repeat(36);
+    const secret = ['gh', 'p', '_', body].join('');
+    const secretResult = await useCase.registerWorkOrder(
+      asRequest(validRequest({ ownedPaths: [`packages/${secret}/**`] })),
+    );
+    const ordinaryResult = await useCase.registerWorkOrder(
+      asRequest(validRequest({ ownedPaths: ['../escape'] })),
+    );
+    expect(secretResult).toEqual({ outcome: 'refused', reason: 'invalid-request', field: 'ownedPaths' });
+    expect(secretResult).toEqual(ordinaryResult);
+    expect(JSON.stringify(secretResult)).not.toContain(body);
+    expect(repo.saves).toEqual([]);
+  });
+
+  it('hostile owned-path and request shapes are refused with the field or request, never a throw', async () => {
+    const repo = makeRepo();
+    const useCase = new RegisterWorkOrderUseCase({ workOrderRepo: repo });
+    const sparse = new Array<unknown>(2);
+    sparse[0] = 'packages/example/**';
+    const getterRequest = validRequest();
+    Object.defineProperty(getterRequest, 'taskId', {
+      enumerable: true,
+      get() {
+        throw new Error('getter ran');
+      },
+    });
+    const revoked = Proxy.revocable({}, {});
+    revoked.revoke();
+    const polluted = JSON.parse(
+      JSON.stringify(validRequest()).replace('{', '{"__proto__":{"x":1},'),
+    ) as unknown;
+    const cases: ReadonlyArray<readonly [unknown, string]> = [
+      [validRequest({ ownedPaths: sparse }), 'ownedPaths'],
+      [validRequest({ ownedPaths: { length: 1_000_000_000 } }), 'ownedPaths'],
+      [validRequest({ ownedPaths: 'packages/example/**' }), 'ownedPaths'],
+      [validRequest({ ownedPaths: [5] }), 'ownedPaths'],
+      [getterRequest, 'request'],
+      [revoked.proxy, 'request'],
+      [polluted, 'request'],
+    ];
+    for (const [input, field] of cases) {
+      const result = await useCase.registerWorkOrder(asRequest(input));
+      expect(result).toEqual({ outcome: 'refused', reason: 'invalid-request', field });
+    }
+    expect(repo.saves).toEqual([]);
+  });
 });
