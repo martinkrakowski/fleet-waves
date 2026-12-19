@@ -430,7 +430,7 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
   /** Decode the bytes of one plan file; a domain refusal is reported, `not-valid-json` otherwise. */
   private static parsePlanFile(text: string): FileRead {
     try {
-      const decoded = readFanOutPlanRecord(JSON.parse(text), undefined, this.isProxy);
+      const decoded = readFanOutPlanRecord(JSON.parse(text), undefined, types.isProxy);
       return decoded.ok ? decoded.record : { ok: false, reason: decoded.reason };
     } catch {
       return { ok: false, reason: 'not-valid-json' };
