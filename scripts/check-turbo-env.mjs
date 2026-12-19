@@ -80,6 +80,8 @@ const RUNTIME_ONLY = new Set([
   // Operator-host path of the runner registry file, read per call by `fleet-v2 runners list` (apps/cli/src/runners.ts);
   // a runtime path, not a build-time turbo input.
   "FLEET_RUNNER_REGISTRY_PATH",
+  // Owner-placed pull-runner registry path for the shadow-pull producer and observer; read only at runtime.
+  "FLEET_SHADOW_PULL_RUNNERS",
   // Asserted STRIPPED from a lane child process environment by spawn-run-child-env.test.ts,
   // which sets and restores them on process.env around each case; never read for behaviour.
   "HTTPS_PROXY",
@@ -184,6 +186,10 @@ const CREDENTIAL = new Set([
   "FLEET_SETUP_TOKEN_FILE",
   "FLEET_TELEMETRY_TOKEN_FILE",
   "FLEET_CONDUCTOR_WAKE_TOKEN_FILE",
+  // Shadow-pull producer scope token file, read fresh for every submit and cancel.
+  "FLEET_SHADOW_PULL_OPERATE_TOKEN_FILE",
+  // Shadow-pull reader scope token file, read fresh for every status and runner-list read.
+  "FLEET_SHADOW_PULL_READ_TOKEN_FILE",
   "FLEET_TEST_SECRET",
   "PASSWORD",
   "SSH_AUTH_SOCK",

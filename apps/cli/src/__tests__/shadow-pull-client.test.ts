@@ -1,0 +1,450 @@
+import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import type { ShadowPendingEntry } from '@fleet/work-execution';
+
+import {
+  ShadowPullClient,
+  readShadowPullToken,
+  type ShadowPullFetch,
+} from '../shadow-pull-client.js';
+
+const BASE_URL = 'http://127.0.0.1:3001';
+const TOKEN = 'A'.repeat(40);
+const NOW_MS = 1_700_000_000_000;
+
+function pending(overrides: Partial<ShadowPendingEntry> = {}): ShadowPendingEntry {
+  return {
+    kind: 'shadow-pending',
+    attemptId: 'attempt-1',
+    runId: 'run-1',
+    jobId: 'attempt-1.s1',
+    leaseId: 'attempt-1.s1.l1',
+    epoch: 1,
+    runnerId: 'runner-1',
+    baseCommit: 'a'.repeat(40),
+    sshSessionId: 'session-1',
+    at: '2026-12-19T10:00:00.000Z',
+    repository: 'owner/repository',
+    worktree: '/tmp/fleet-shadow-worktree',
+    briefRef: 'brief.md',
+    seat: { agent: 'opencode', model: 'model-1', variant: null },
+    timeoutSeconds: 60,
+    ...overrides,
+  };
+}
+
+function response(body: unknown, status = 200): Response {
+  return new Response(typeof body === 'string' ? body : JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+function runnerEnvelope(ageMs = 10): unknown {
+  return {
+    operationId: 'op-1',
+    code: 'OK',
+    result: [{ runnerId: 'runner-1', ageMs }],
+  };
+}
+
+describe('ShadowPullClient', () => {
+  const dirs: string[] = [];
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  function tempDir(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'fleet-v2-shadow-client-'));
+    dirs.push(dir);
+    return dir;
+  }
+
+  function tokenFile(dir = tempDir(), mode = 0o600): string {
+    const path = join(dir, 'token');
+    writeFileSync(path, `${TOKEN}\n`, { mode, encoding: 'utf8' });
+    chmodSync(path, mode);
+    return path;
+  }
+
+  function registryFile(
+    dir = tempDir(),
+    overrides: Record<string, unknown> = {},
+  ): string {
+    const path = join(dir, 'registry.json');
+    writeFileSync(
+      path,
+      JSON.stringify({
+        schemaVersion: 1,
+        runners: [
+          {
+            runnerId: 'runner-1',
+            host: 'host-1',
+            leaseScope: 'scope-1',
+            credentialFile: '/runner/credential',
+            maxHeartbeatAgeMs: 120_000,
+          },
+        ],
+        ...overrides,
+      }),
+      { mode: 0o600, encoding: 'utf8' },
+    );
+    return path;
+  }
+
+  function client(options: {
+    readonly fetchImpl: ShadowPullFetch;
+    readonly registryPath?: string;
+    readonly operateTokenPath?: string;
+    readonly readTokenPath?: string;
+    readonly fileMode?: (host: string, path: string) => Promise<number | undefined>;
+    readonly hasUnfinishedJob?: (runnerId: string) => Promise<boolean> | boolean;
+    readonly timeoutMs?: number;
+  }): ShadowPullClient {
+    return new ShadowPullClient({
+      baseUrl: BASE_URL,
+      operateTokenFile: options.operateTokenPath ?? tokenFile(),
+      readTokenFile: options.readTokenPath ?? tokenFile(),
+      registryPath: options.registryPath ?? registryFile(),
+      fetchImpl: options.fetchImpl,
+      fileMode: options.fileMode ?? (async () => 0o600),
+      ...(options.hasUnfinishedJob === undefined ? {} : { hasUnfinishedJob: options.hasUnfinishedJob }),
+      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+      nowMs: () => NOW_MS,
+    });
+  }
+
+  it('reads only a 0600 regular non-symlink token file', () => {
+    const dir = tempDir();
+    const path = join(dir, 'token');
+    writeFileSync(path, `${TOKEN}\n`, { mode: 0o600, encoding: 'utf8' });
+    chmodSync(path, 0o600);
+    expect(readShadowPullToken(path)).toBe(TOKEN);
+
+    chmodSync(path, 0o640);
+    expect(readShadowPullToken(path)).toBeNull();
+    chmodSync(path, 0o600);
+
+    const link = join(dir, 'token-link');
+    symlinkSync(path, link);
+    expect(readShadowPullToken(link)).toBeNull();
+    expect(readShadowPullToken(join(dir, 'missing'))).toBeNull();
+    expect(readShadowPullToken('relative/token')).toBeNull();
+    expect(readShadowPullToken(dir)).toBeNull();
+
+    writeFileSync(path, '', { mode: 0o600, encoding: 'utf8' });
+    chmodSync(path, 0o600);
+    expect(readShadowPullToken(path)).toBeNull();
+    writeFileSync(path, `${TOKEN}.invalid\n`, { mode: 0o600, encoding: 'utf8' });
+    chmodSync(path, 0o600);
+    expect(readShadowPullToken(path)).toBeNull();
+  });
+
+  it('submits the pending entry through the operate scope without putting the token in the body', async () => {
+    let capturedUrl = '';
+    let capturedInit: RequestInit | undefined;
+    const fetchImpl: ShadowPullFetch = async (input, init) => {
+      capturedUrl = String(input);
+      capturedInit = init;
+      return response({ jobId: 'attempt-1.s1', status: 'queued' }, 202);
+    };
+    const api = client({ fetchImpl });
+
+    await expect(api.submit(pending())).resolves.toEqual({
+      outcome: 'submitted',
+      jobId: 'attempt-1.s1',
+    });
+    expect(capturedUrl).toBe(`${BASE_URL}/v1/runner-jobs`);
+    expect(capturedInit?.method).toBe('POST');
+    expect(capturedInit?.headers).toMatchObject({ authorization: `Bearer ${TOKEN}` });
+    const body = JSON.parse(String(capturedInit?.body)) as Record<string, unknown>;
+    expect(body).toMatchObject({
+      repository: 'owner/repository',
+      attemptId: 'attempt-1',
+      jobId: 'attempt-1.s1',
+      leaseId: 'attempt-1.s1.l1',
+      epoch: 1,
+      seat: { agent: 'opencode', model: 'model-1' },
+    });
+    expect(JSON.stringify(body)).not.toContain(TOKEN);
+  });
+
+  it('maps cancel 200, 404 and 409 without treating them as request failures', async () => {
+    const cancelled = client({
+      fetchImpl: async () => response({ jobId: 'attempt-1.s1', status: 'cancel-queued' }),
+    });
+    await expect(cancelled.cancel('attempt-1.s1')).resolves.toEqual({
+      ok: true,
+      outcome: 'cancelled',
+    });
+
+    const notLive = client({ fetchImpl: async () => response('', 404) });
+    await expect(notLive.cancel('attempt-1.s1')).resolves.toEqual({
+      ok: true,
+      outcome: 'not-live',
+    });
+
+    const conflict = client({ fetchImpl: async () => response('', 409) });
+    await expect(conflict.cancel('attempt-1.s1')).resolves.toEqual({
+      ok: true,
+      outcome: 'conflict',
+    });
+  });
+
+  it('failed or empty HTTP response returns typed refusal', async () => {
+    const rejected = client({
+      fetchImpl: async () => {
+        throw new Error('network down');
+      },
+    });
+    await expect(rejected.status('attempt-1.s1')).resolves.toEqual({
+      ok: false,
+      reason: 'request-failed',
+    });
+
+    const empty = client({ fetchImpl: async () => response('', 200) });
+    await expect(empty.status('attempt-1.s1')).resolves.toEqual({
+      ok: false,
+      reason: 'malformed-response',
+    });
+
+    const refused = client({ fetchImpl: async () => response({ error: 'no' }, 503) });
+    await expect(refused.status('attempt-1.s1')).resolves.toEqual({
+      ok: false,
+      reason: 'request-failed',
+    });
+  });
+
+  it('unreadable or loose-mode token file refuses without fetch', async () => {
+    const fetchImpl = vi.fn(async () => response(runnerEnvelope()));
+    const loose = tokenFile(tempDir(), 0o644);
+    const api = client({ fetchImpl, readTokenPath: loose });
+
+    await expect(api.runners()).resolves.toEqual({ ok: false, reason: 'token-unavailable' });
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    const missing = client({
+      fetchImpl,
+      readTokenPath: join(tempDir(), 'missing-token'),
+    });
+    await expect(missing.runners()).resolves.toEqual({ ok: false, reason: 'token-unavailable' });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('missing or unreadable registry file refuses admission', async () => {
+    const fetchImpl = vi.fn(async () => response(runnerEnvelope()));
+    const api = client({
+      fetchImpl,
+      registryPath: join(tempDir(), 'missing-registry'),
+    });
+
+    await expect(
+      api.check({ attemptId: 'attempt-2', runnerId: 'runner-1', sshSessionId: 'session-2' }),
+    ).resolves.toEqual({ outcome: 'refused', reasonCode: 'unavailable' });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('malformed response record is refused, never treated as ok', async () => {
+    const api = client({
+      fetchImpl: async () => response({ jobId: 42, state: 'pending' }),
+    });
+    await expect(api.status('attempt-1.s1')).resolves.toEqual({
+      ok: false,
+      reason: 'malformed-response',
+    });
+
+    const invalidJson = client({ fetchImpl: async () => response('{', 200) });
+    await expect(invalidJson.status('attempt-1.s1')).resolves.toEqual({
+      ok: false,
+      reason: 'malformed-response',
+    });
+
+    const nonObject = client({ fetchImpl: async () => response([], 200) });
+    await expect(nonObject.status('attempt-1.s1')).resolves.toEqual({
+      ok: false,
+      reason: 'malformed-response',
+    });
+  });
+
+  it('non-array runners payload refuses admission', async () => {
+    const api = client({
+      fetchImpl: async () => response({ operationId: 'op-1', code: 'OK', result: {} }),
+    });
+    await expect(
+      api.check({ attemptId: 'attempt-2', runnerId: 'runner-1', sshSessionId: 'session-2' }),
+    ).resolves.toEqual({ outcome: 'refused', reasonCode: 'unavailable' });
+  });
+
+  it('null and undefined inputs return typed refusals', async () => {
+    const api = client({ fetchImpl: async () => response(runnerEnvelope()) });
+    await expect(api.submit(null as unknown as ShadowPendingEntry)).resolves.toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+    });
+    await expect(api.status(undefined as unknown as string)).resolves.toEqual({
+      ok: false,
+      reason: 'invalid-input',
+    });
+    await expect(
+      api.check(null as unknown as { attemptId: string; runnerId: string; sshSessionId: string }),
+    ).resolves.toEqual({ outcome: 'refused', reasonCode: 'unavailable' });
+  });
+
+  it('throwing getter on response or input is refused without throwing', async () => {
+    let getterCalls = 0;
+    const hostileResponse = {
+      status: 200,
+      ok: true,
+      json: async () => ({
+        get state(): string {
+          getterCalls += 1;
+          throw new Error('boom');
+        },
+      }),
+    } as unknown as Response;
+    const api = client({ fetchImpl: async () => hostileResponse });
+    await expect(api.status('attempt-1.s1')).resolves.toEqual({
+      ok: false,
+      reason: 'malformed-response',
+    });
+
+    let trapCalls = 0;
+    const hostileInput = new Proxy(
+      {},
+      {
+        get: () => {
+          trapCalls += 1;
+          throw new Error('boom');
+        },
+        ownKeys: () => {
+          trapCalls += 1;
+          throw new Error('boom');
+        },
+      },
+    );
+    await expect(api.submit(hostileInput as unknown as ShadowPendingEntry)).resolves.toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+    });
+    expect(getterCalls).toBe(0);
+    expect(trapCalls).toBe(0);
+  });
+
+  it('per-call timeout aborts and returns timeout', async () => {
+    let aborted = false;
+    const fetchImpl: ShadowPullFetch = async (_input, init) =>
+      await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            aborted = true;
+            reject(new Error('aborted'));
+          },
+          { once: true },
+        );
+      });
+    const api = client({ fetchImpl, timeoutMs: 10 });
+
+    await expect(api.runners()).resolves.toEqual({ ok: false, reason: 'timeout' });
+    expect(aborted).toBe(true);
+
+    const hangingBody = client({
+      timeoutMs: 10,
+      fetchImpl: async () =>
+        ({
+          status: 200,
+          headers: new Headers(),
+          json: async () => await new Promise<never>(() => undefined),
+        }) as unknown as Response,
+    });
+    await expect(hangingBody.runners()).resolves.toEqual({ ok: false, reason: 'timeout' });
+  });
+
+  it('unhealthy or stale runner is skipped with a reason code', async () => {
+    const unhealthy = client({
+      fetchImpl: async () => response(runnerEnvelope()),
+      fileMode: async () => 0o644,
+    });
+    await expect(
+      unhealthy.check({ attemptId: 'attempt-2', runnerId: 'runner-1', sshSessionId: 'session-2' }),
+    ).resolves.toEqual({ outcome: 'refused', reasonCode: 'doctor-not-ok' });
+
+    const staleRegistry = tempDir();
+    const stalePath = join(staleRegistry, 'registry.json');
+    writeFileSync(
+      stalePath,
+      JSON.stringify({
+        schemaVersion: 1,
+        runners: [
+          {
+            runnerId: 'runner-1',
+            host: 'host-1',
+            leaseScope: 'scope-1',
+            credentialFile: '/runner/credential',
+            maxHeartbeatAgeMs: 1_000,
+          },
+        ],
+      }),
+      { mode: 0o600, encoding: 'utf8' },
+    );
+    const stale = client({
+      fetchImpl: async () => response(runnerEnvelope(2_000)),
+      registryPath: stalePath,
+    });
+    await expect(
+      stale.check({ attemptId: 'attempt-2', runnerId: 'runner-1', sshSessionId: 'session-2' }),
+    ).resolves.toEqual({ outcome: 'refused', reasonCode: 'liveness-stale' });
+  });
+
+  it('an unknown doctor line is doctor-not-ok, never admitted', async () => {
+    const api = client({
+      fetchImpl: async () => response({
+        operationId: 'op-1',
+        code: 'OK',
+        result: [{ runnerId: 'another-runner', ageMs: 1 }],
+      }),
+    });
+    await expect(
+      api.check({ attemptId: 'attempt-2', runnerId: 'runner-1', sshSessionId: 'session-2' }),
+    ).resolves.toEqual({ outcome: 'refused', reasonCode: 'doctor-not-ok' });
+  });
+
+  it('runner with unfinished shadow job refuses admission', async () => {
+    const fetchImpl: ShadowPullFetch = async (input) => {
+      if (String(input).endsWith('/v1/runner-jobs')) {
+        return response({ jobId: 'attempt-1.s1', status: 'queued' }, 202);
+      }
+      return response(runnerEnvelope());
+    };
+    const api = client({ fetchImpl });
+    await expect(api.submit(pending())).resolves.toEqual({
+      outcome: 'submitted',
+      jobId: 'attempt-1.s1',
+    });
+    await expect(
+      api.check({ attemptId: 'attempt-2', runnerId: 'runner-1', sshSessionId: 'session-2' }),
+    ).resolves.toEqual({ outcome: 'refused', reasonCode: 'runner-busy' });
+  });
+
+  it('tokens are not in argv or logs', async () => {
+    let capturedUrl = '';
+    let capturedBody = '';
+    const fetchImpl: ShadowPullFetch = async (input, init) => {
+      capturedUrl = String(input);
+      capturedBody = String(init?.body ?? '');
+      return response({ jobId: 'attempt-1.s1', status: 'queued' }, 202);
+    };
+    const api = client({ fetchImpl });
+    const result = await api.submit(pending());
+
+    expect(capturedUrl).not.toContain(TOKEN);
+    expect(capturedBody).not.toContain(TOKEN);
+    expect(JSON.stringify(result)).not.toContain(TOKEN);
+  });
+});

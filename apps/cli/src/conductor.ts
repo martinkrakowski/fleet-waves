@@ -96,6 +96,11 @@ import {
   retireConductorOrchestrator,
 } from './conductor-orchestrator.js';
 import { openChangeWakeReader, resolveWakeConfig, type ChangeWakeReader } from './conductor-wake.js';
+import {
+  createShadowPullObserver,
+  type ShadowPullObserver,
+} from './shadow-pull-observer.js';
+import { SHADOW_PULL_CALL_TIMEOUT_MS } from './shadow-pull-client.js';
 import { premergeCommand } from './conductor-premerge-attest.js';
 import { landCommand } from './conductor-land.js';
 import {
@@ -153,6 +158,10 @@ export interface ConductorCliOptions {
   readonly tunnel?: RunnerTunnelPort;
   /** An injected change-feed reader (tests); null means "no reader". */
   readonly wakeReader?: ChangeWakeReader | null;
+  /** Replaces process.env for runtime settings (tests only). */
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  /** An injected shadow-pull observer; null disables it. Production composes it from the environment. */
+  readonly shadowObserver?: ShadowPullObserver | null;
   /**
    * PF4: re-reads the installation's trust state once per pass. `untrusted` (the file was refused as
    * writable by group or other, or failed another trust check) is surfaced as an attention line on
@@ -1668,6 +1677,52 @@ async function resolveWakeReader(
 }
 
 /**
+ * Read a runner credential file's mode on its host without reading the file.
+ * The command is a fixed argv array and its output is bounded to one octal
+ * mode. Any failure is unknown, never a healthy default.
+ */
+function shadowPullFileMode(runtime: FleetCliRuntime): (host: string, path: string) => Promise<number | undefined> {
+  return async (host, path) => {
+    const resolved = runtime.execution.executorForHostName(host);
+    if (!resolved.ok) return undefined;
+    try {
+      const result = await resolved.executor.run(['stat', '-c', '%a', '--', path], {
+        timeoutMs: 500,
+        maxBufferBytes: 64,
+      });
+      if (result.exitCode !== 0 || result.signal !== null) return undefined;
+      const mode = result.stdout.trim();
+      if (!/^[0-7]{3,4}$/.test(mode)) return undefined;
+      return Number.parseInt(mode, 8);
+    } catch {
+      return undefined;
+    }
+  };
+}
+
+/**
+ * Run the observer before a pass under the same hard two-second bound. An
+ * observer error is swallowed and never changes the pass outcome.
+ */
+export async function observeShadowPullBeforePass(observer: ShadowPullObserver): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const cap = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, SHADOW_PULL_CALL_TIMEOUT_MS);
+  });
+  try {
+    await Promise.race([
+      observer.observe().then(
+        () => undefined,
+        () => undefined,
+      ),
+      cap,
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/**
  * `conductor run --live`: the driver. One pass at a time under the state
  * directory's driver lease, polling with back-off from 30 seconds to 2 minutes,
  * with a 10-second floor while a run waits in watching-ci or merging (D31),
@@ -1868,6 +1923,17 @@ async function runCommand(
         const delay = registeredOrchestratorId === null ? delayMs : pollDelayWhileRegistered(delayMs);
         await baseSleep(delay, signal);
       };
+      // SSHR-L5b: the shadow observer runs before every live conductor pass.
+      // It is bounded by two seconds and can never fail the pass. An injected
+      // observer wins; null disables the observer in tests.
+      const shadowObserver =
+        options.shadowObserver !== undefined
+          ? options.shadowObserver
+          : createShadowPullObserver({
+              stateDir: options.stateDir,
+              env: options.env ?? process.env,
+              fileMode: shadowPullFileMode(runtime),
+            });
       // A new pass starts unrecorded: whatever throws after a pass has its outcome (post-record
       // handling, lease release, tunnel release) must not add a second outcome for it.
       const trackedDriver: ConductorDriver = {
@@ -1875,6 +1941,9 @@ async function runCommand(
         pass: {
           runPass: async (request) => {
             passOutcomeRecorded = false;
+            if (shadowObserver !== undefined && shadowObserver !== null) {
+              await observeShadowPullBeforePass(shadowObserver);
+            }
             return await driver.pass.runPass(request);
           },
           releaseLeases: (request) => driver.pass.releaseLeases(request),

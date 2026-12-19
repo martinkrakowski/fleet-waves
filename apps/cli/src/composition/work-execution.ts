@@ -4,8 +4,11 @@
  * composition root.
  */
 import { createHash } from 'node:crypto';
+import { lstatSync, readFileSync } from 'node:fs';
 import { types } from 'node:util';
 import { join } from 'node:path';
+
+import { parseRunnerRegistry, type RunnerRegistryEntry } from '@fleet/onboarding';
 
 import { withFileLock, writeJsonAtomically } from '../file-store.js';
 import { newUlid } from '../ulid.js';
@@ -79,6 +82,8 @@ import {
   SeatCatalogAdapter,
   SeatObservationRepositoryAdapter,
   SeatTicketRepositoryAdapter,
+  ShadowLedgerFileAdapter,
+  ShadowPullRunnerAdapter,
   SpendLedgerFileAdapter,
   StopAttemptUseCase,
   consumptionId,
@@ -98,6 +103,7 @@ import {
   type ExecutionJournalAdapter,
   type ExecutionRunnerAdapter,
   type ExecutionRunnerHost,
+  type ExecutionRunnerPort,
   type ExecutorForHost,
   type ExecutorForRecordedHostResult,
   type ForgeActionAdapter,
@@ -107,6 +113,8 @@ import {
   type ProjectProbeRecordAdapter,
   type RunnerForAttemptAdapter,
   type RunnerSelectorAdapter,
+  type ShadowLedgerPort,
+  type ShadowPullRunnerValue,
   type WorkOrderRepositoryAdapter,
   type WorkspaceAdapter,
   type resolveInstallationForgeMode,
@@ -138,6 +146,61 @@ import { canonicalLanePlanSidecarJson, readAcceptanceForAttempt } from '@fleet/w
 interface AuthorizationCoordinates {
   readonly attemptId: string;
   readonly expectedHeadSha: string;
+}
+
+export interface ComposeShadowPullRunnerForHostOptions {
+  readonly mode: 'shadow';
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly inner: ExecutionRunnerPort;
+  readonly hostName?: string;
+  readonly ledger: ShadowLedgerPort;
+  readonly runId: ShadowPullRunnerValue;
+  readonly repository: ShadowPullRunnerValue;
+}
+
+function readShadowRunnerRegistry(path: string): readonly RunnerRegistryEntry[] {
+  try {
+    const stats = lstatSync(path);
+    if (!stats.isFile() || stats.isSymbolicLink() || stats.size > 262_144) return [];
+    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
+    const registry = parseRunnerRegistry(parsed);
+    return registry.ok ? registry.registry.runners : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Wrap one dispatch runner for shadow pull. With the registry flag unset (or
+ * no matching runner) the exact inner object is returned, preserving reference
+ * equality and every existing dispatch behaviour.
+ */
+export function composeShadowPullRunnerForHost(
+  options: ComposeShadowPullRunnerForHostOptions,
+): ExecutionRunnerPort {
+  if (options.mode !== 'shadow') return options.inner;
+  const registryPath = options.env['FLEET_SHADOW_PULL_RUNNERS'];
+  if (typeof registryPath !== 'string' || registryPath.trim().length === 0) return options.inner;
+  const entries = readShadowRunnerRegistry(registryPath);
+  const entry =
+    options.hostName === undefined
+      ? entries.length === 1
+        ? entries[0]
+        : undefined
+      : entries.find((candidate) => candidate.host === options.hostName);
+  if (entry === undefined) return options.inner;
+  try {
+    return new ShadowPullRunnerAdapter({
+      mode: 'shadow',
+      inner: options.inner,
+      ledger: options.ledger,
+      runnerId: entry.runnerId,
+      runId: options.runId,
+      repository: options.repository,
+    });
+  } catch {
+    return options.inner;
+  }
 }
 
 export interface ComposeExecutionInput {
@@ -779,6 +842,58 @@ export function composeExecution(input: ComposeExecutionInput) {
       ),
   });
 
+  // SSHR-L5b: the dispatch runner records one pending ledger row after the
+  // SSH start when the operator enables the shadow-pull registry. With the
+  // flag unset the exact runner object and runner-for-host behaviour stay
+  // unchanged; with it, each host's registry entry supplies the runner id.
+  const shadowEnv = options?.env ?? process.env;
+  const shadowPullLedger =
+    stateDir !== undefined &&
+    stateDir.trim().length > 0 &&
+    typeof shadowEnv['FLEET_SHADOW_PULL_RUNNERS'] === 'string' &&
+    shadowEnv['FLEET_SHADOW_PULL_RUNNERS']!.trim().length > 0
+      ? new ShadowLedgerFileAdapter({ stateDir })
+      : undefined;
+  const shadowRunId = async (request: {
+    readonly attemptId: string;
+  }): Promise<string | null> => {
+    const runs = await laneRunRepo.list();
+    const run = runs.find((candidate) => candidate.attemptIds.includes(request.attemptId));
+    return run?.runId ?? null;
+  };
+  const shadowRepository = async (request: {
+    readonly attemptId: string;
+  }): Promise<string | null> => {
+    const attempt = await attemptRepository.findAttemptById(request.attemptId);
+    if (attempt === null) return null;
+    const workOrder = await workOrderRepository.findWorkOrderById(attempt.workOrderId);
+    return workOrder?.repository ?? null;
+  };
+  const shadowHostName = ((): string | undefined => {
+    if (runnerHost !== undefined) return runnerHost.hostName;
+    try {
+      return runner.describeRunner?.()?.hostName ?? undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+  const wrapShadowRunner = (
+    inner: ExecutionRunnerPort,
+    hostName: string | undefined,
+  ): ExecutionRunnerPort =>
+    shadowPullLedger === undefined
+      ? inner
+      : composeShadowPullRunnerForHost({
+          mode: 'shadow',
+          env: shadowEnv,
+          inner,
+          ...(hostName === undefined ? {} : { hostName }),
+          ledger: shadowPullLedger,
+          runId: shadowRunId,
+          repository: shadowRepository,
+        });
+  const dispatchRunner = wrapShadowRunner(runner, shadowHostName);
+
   const execution = {
     /** C4: the command executor of a named lane-runner host; the runner preflight's CLI check runs through it. */
     executorForHostName,
@@ -888,7 +1003,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       attemptRepo: attemptRepository,
       journal: executionJournal,
       workspace,
-      runner,
+      runner: dispatchRunner,
       runnerSelector,
       ...(agyRunner !== undefined ? { agyRunner } : {}),
       // G1: a reservation held on a second lane-runner host dispatches
@@ -896,7 +1011,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       // an unknown host resolves to null and the dispatch refuses.
       runnerForHost: (hostName) => {
         const resolved = runnerForAttempt.runnerForHostName(hostName);
-        return resolved.ok ? resolved.runner : null;
+        return resolved.ok ? wrapShadowRunner(resolved.runner, hostName) : null;
       },
       observation: executionObservation,
       artifactPort: attemptArtifact,
