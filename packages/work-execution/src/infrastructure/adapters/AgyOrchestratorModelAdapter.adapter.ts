@@ -360,6 +360,15 @@ function namesProviderCondition(stderr: string): boolean {
   return false;
 }
 
+/** The fixed line `bin/agy-run` prints when agy returned an empty response (script exit 1). */
+const AGY_EMPTY_RESPONSE_LINE =
+  'agy-run: agy returned an EMPTY response; that is a failed run, never a clean result';
+
+/** Whether stderr carries agy-run's own empty-response line, as a whole line. */
+function namesEmptyResponse(stderr: string): boolean {
+  return stderr.split(/\r?\n/).some((raw) => cleanLine(raw) === AGY_EMPTY_RESPONSE_LINE);
+}
+
 /** The reason a failed run is refused for; quota text counts only on stderr, never on the model's answer. */
 function providerReason(run: CommandRunResult): OrchestratorModelUnavailableReason {
   return namesProviderCondition(run.stderr) ? 'quota' : 'refused';
@@ -413,6 +422,10 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
     timeoutMs: number;
   }): Promise<OrchestratorModelResult> {
     const budget = this.budgetMs(request.timeoutMs);
+    if (budget < AGY_TICK_MIN_BUDGET_MS) {
+      // agy-run takes whole minutes: a bound under one minute cannot be kept, so the tick never starts.
+      return this.unavailable('refused');
+    }
     try {
       await this.options.writeBrief(
         this.options.scratchDir,
@@ -443,7 +456,7 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
    */
   private budgetMs(requestTimeoutMs: number): number {
     if (Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0) {
-      return Math.min(Math.max(requestTimeoutMs, AGY_TICK_MIN_BUDGET_MS), this.options.timeoutMs);
+      return Math.min(requestTimeoutMs, this.options.timeoutMs);
     }
     return this.options.timeoutMs;
   }
@@ -505,6 +518,10 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
     }
     if (code === AGY_RUN_EXIT_BUSY) {
       return this.unavailable('transport');
+    }
+    if (code === 1 && namesEmptyResponse(run.stderr)) {
+      // agy-run turns an empty response into exit 1 with a fixed line; it is an empty answer, not a refusal.
+      return this.unavailable('empty');
     }
     if (code !== 0) {
       return this.unavailable(providerReason(run));
