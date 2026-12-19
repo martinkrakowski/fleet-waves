@@ -11,7 +11,10 @@ import type {
 } from '../orchestrator-snapshot.js';
 import {
   DEFAULT_ORCHESTRATOR_TICK_CAPS,
+  ORCHESTRATOR_ACTION_FACTS,
   evaluateProposals,
+  type OrchestratorFact,
+  type OrchestratorPolicyActionKind,
   type OrchestratorPolicyInput,
   type OrchestratorPolicyResult,
   type OrchestratorTickCaps,
@@ -624,5 +627,214 @@ describe('orchestrator proposal policy', () => {
     expect(verdict(capped, 3)).toEqual({ index: 3, accepted: true, code: 'accepted' });
     expect(verdict(capped, 4)).toEqual({ index: 4, accepted: true, code: 'accepted' });
     expect(verdict(capped, 5)).toEqual({ index: 5, accepted: false, code: 'cap-exceeded' });
+  });
+  describe('an action is allowed only when every fact it depends on is known, complete and unique', () => {
+    const KINDS = ['dispatch', 'stop', 'resume', 'close', 'ackFinding', 'escalateToOwner'] as const;
+
+    /** One fully known snapshot and the proposal it accepts, per action. */
+    function known(kind: OrchestratorPolicyActionKind): {
+      readonly proposal: OrchestratorProposal;
+      readonly base: OrchestratorSnapshot;
+    } {
+      switch (kind) {
+        case 'dispatch':
+          return {
+            proposal: dispatch('lane-ready'),
+            base: snapshot({
+              units: readyUnits('lane-ready'),
+              runs: [run({ runId: RUN_ID, workOrderId: 'wo-fleet-v2-lane-a-cb10-n26a' })],
+            }),
+          };
+        case 'stop':
+          return { proposal: stop(RUN_ID), base: snapshot({ runs: [run()] }) };
+        case 'resume':
+          return {
+            proposal: resume(PARKED_RUN_ID),
+            base: snapshot({ runs: [run({ runId: PARKED_RUN_ID, state: 'parked', parkReason: 'stale-base' })] }),
+          };
+        case 'close':
+          return {
+            proposal: close(WORK_ORDER_ID),
+            base: snapshot({ runs: [run({ runId: TERMINAL_RUN_ID, state: 'stopped' })] }),
+          };
+        case 'ackFinding':
+          return { proposal: ack('finding-1'), base: snapshot({ findings: [finding()] }) };
+        case 'escalateToOwner':
+          return { proposal: escalate('the owner must decide'), base: snapshot() };
+      }
+    }
+
+    /** The same snapshot with one fact degraded in one of the four ways. */
+    function degrade(
+      base: OrchestratorSnapshot,
+      fact: OrchestratorFact,
+      column: 'unavailable' | 'truncated' | 'conflict' | 'missing-field',
+    ): unknown {
+      const copy = JSON.parse(JSON.stringify(base)) as Record<string, unknown> & {
+        sourcesUnavailable: string[];
+      };
+      const list = copy[fact] as Record<string, unknown>[];
+      if (column === 'unavailable') {
+        copy.sourcesUnavailable = [fact];
+      } else if (column === 'truncated') {
+        copy.truncated = true;
+        copy.dropped = 1;
+      } else if (column === 'conflict') {
+        const row = list[0] as Record<string, unknown>;
+        const changed: Record<string, unknown> =
+          fact === 'runs'
+            ? { ...row, ownerHold: true, state: 'running', parkReason: 'other', prNumber: 7 }
+            : fact === 'units'
+              ? { ...row, ready: false }
+              : { ...row, acked: true };
+        list.push(changed);
+      } else {
+        const row = list[0] as Record<string, unknown>;
+        delete row[fact === 'runs' ? 'round' : fact === 'units' ? 'fableReviewedBrief' : 'acked'];
+      }
+      return copy;
+    }
+
+    const EXPECTED = {
+      unavailable: 'source-unavailable',
+      truncated: 'snapshot-truncated',
+      conflict: 'snapshot-conflict',
+    } as const;
+
+    it('lists the facts of every action in one table: dispatch needs units and runs, nothing else needs more than its list', () => {
+      expect(ORCHESTRATOR_ACTION_FACTS).toEqual({
+        dispatch: ['units', 'runs'],
+        stop: ['runs'],
+        resume: ['runs'],
+        close: ['runs'],
+        ackFinding: ['findings'],
+        escalateToOwner: [],
+      });
+    });
+
+    it('matrix: action x fact x {available, unavailable, truncated, duplicate with a conflict, missing field}: only the known column accepts', () => {
+      for (const kind of KINDS) {
+        const { proposal, base } = known(kind);
+        expect(codes(evaluate([proposal], { snapshot: base })), `${kind} known`).toEqual(['accepted']);
+        for (const fact of ORCHESTRATOR_ACTION_FACTS[kind]) {
+          for (const column of ['unavailable', 'truncated', 'conflict'] as const) {
+            const degraded = degrade(base, fact, column) as OrchestratorSnapshot;
+            expect(codes(evaluate([proposal], { snapshot: degraded })), `${kind} ${fact} ${column}`).toEqual([
+              EXPECTED[column],
+            ]);
+          }
+          const missing = degrade(base, fact, 'missing-field') as OrchestratorSnapshot;
+          expect(evaluate([proposal], { snapshot: missing }), `${kind} ${fact} missing-field`).toEqual({
+            ok: false,
+            reason: 'malformed-input',
+          });
+        }
+      }
+    });
+
+    it('a fact the action does not depend on never refuses it', () => {
+      for (const kind of KINDS) {
+        const { proposal, base } = known(kind);
+        const needed = new Set<string>(ORCHESTRATOR_ACTION_FACTS[kind]);
+        for (const fact of ['runs', 'units', 'findings'] as const) {
+          if (needed.has(fact)) {
+            continue;
+          }
+          const unavailable = { ...base, sourcesUnavailable: [fact] } as OrchestratorSnapshot;
+          expect(codes(evaluate([proposal], { snapshot: unavailable })), `${kind} ${fact}`).toEqual(['accepted']);
+        }
+      }
+      // An escalation depends on no fact: even a cut, conflicted snapshot lets it through.
+      const cut = snapshot({ truncated: true, dropped: 3, sourcesUnavailable: ['runs', 'units', 'findings'] });
+      expect(codes(evaluate([escalate('the owner must decide')], { snapshot: cut }))).toEqual(['accepted']);
+    });
+
+    it('refuses a dispatch while the run inventory is unavailable even though a running run holds the lane', () => {
+      const result = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({
+          units: readyUnits('lane-a'),
+          runs: [],
+          sourcesUnavailable: ['runs'],
+        }),
+      });
+      expect(codes(result)).toEqual(['source-unavailable']);
+    });
+
+    it('refuses a dispatch when the snapshot cut a run, so the lane of a cut run never looks free', () => {
+      const result = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({ units: readyUnits('lane-a'), runs: [], truncated: true, dropped: 1 }),
+      });
+      expect(codes(result)).toEqual(['snapshot-truncated']);
+      const countOnly = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({ units: readyUnits('lane-a'), runs: [], dropped: 2 }),
+      });
+      expect(codes(countOnly)).toEqual(['snapshot-truncated']);
+      const perSection = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({ units: readyUnits('lane-a'), runs: [], droppedRuns: 1 } as Partial<OrchestratorSnapshot>),
+      });
+      expect(codes(perSection)).toEqual(['snapshot-truncated']);
+    });
+
+    it('refuses a stop or close when a later duplicate run row sets ownerHold, and collapses an identical duplicate', () => {
+      const held = [run({ ownerHold: false }), run({ ownerHold: true })];
+      expect(codes(evaluate([stop(RUN_ID)], { snapshot: snapshot({ runs: held }) }))).toEqual(['snapshot-conflict']);
+      const terminal = [
+        run({ runId: TERMINAL_RUN_ID, state: 'stopped', ownerHold: false }),
+        run({ runId: TERMINAL_RUN_ID, state: 'stopped', ownerHold: true }),
+      ];
+      expect(codes(evaluate([close(WORK_ORDER_ID)], { snapshot: snapshot({ runs: terminal }) }))).toEqual([
+        'snapshot-conflict',
+      ]);
+      const identical = [run(), run()];
+      expect(codes(evaluate([stop(RUN_ID)], { snapshot: snapshot({ runs: identical }) }))).toEqual(['accepted']);
+    });
+
+    it('refuses a stop for a run in accepting, opening-pr or merging and accepts it for a run that is stuck', () => {
+      for (const state of ['accepting', 'opening-pr', 'merging']) {
+        expect(codes(evaluate([stop(RUN_ID)], { snapshot: snapshot({ runs: [run({ state })] }) })), state).toEqual([
+          'run-not-stoppable',
+        ]);
+      }
+      for (const state of ['running', 'gating', 'fixing']) {
+        expect(codes(evaluate([stop(RUN_ID)], { snapshot: snapshot({ runs: [run({ state })] }) })), state).toEqual([
+          'accepted',
+        ]);
+      }
+    });
+
+    it('decides a close against every run of the work order, so one held, live or unstopped retry refuses it', () => {
+      const retry = (overrides: Partial<OrchestratorSnapshotRun>): OrchestratorSnapshot =>
+        snapshot({
+          runs: [run({ runId: TERMINAL_RUN_ID, state: 'stopped' }), run({ runId: SECOND_RUN_ID, state: 'stopped', ...overrides })],
+        });
+      expect(codes(evaluate([close(WORK_ORDER_ID)], { snapshot: retry({}) }))).toEqual(['accepted']);
+      expect(codes(evaluate([close(WORK_ORDER_ID)], { snapshot: retry({ ownerHold: true }) }))).toEqual(['owner-hold']);
+      expect(codes(evaluate([close(WORK_ORDER_ID)], { snapshot: retry({ state: 'running' }) }))).toEqual([
+        'run-not-terminal',
+      ]);
+      expect(codes(evaluate([close(WORK_ORDER_ID)], { snapshot: retry({ prNumber: 12 }) }))).toEqual(['close-open-pr']);
+    });
+
+    it('refuses a snapshot that lacks a required field instead of reading it as a default', () => {
+      const base = known('stop').base as unknown as Record<string, unknown>;
+      for (const key of ['schema', 'takenAt', 'crashedStarts', 'openPrs', 'truncated', 'dropped', 'halt', 'runs']) {
+        const copy = { ...base };
+        delete copy[key];
+        expect(evaluate([stop(RUN_ID)], { snapshot: copy as unknown as OrchestratorSnapshot }), key).toEqual({
+          ok: false,
+          reason: 'malformed-input',
+        });
+      }
+      const garbled = { ...base, dropped: -1 };
+      expect(evaluate([stop(RUN_ID)], { snapshot: garbled as unknown as OrchestratorSnapshot })).toEqual({
+        ok: false,
+        reason: 'malformed-input',
+      });
+      const roundless = { ...base, runs: [{ ...run(), round: 'x' }] };
+      expect(evaluate([stop(RUN_ID)], { snapshot: roundless as unknown as OrchestratorSnapshot })).toEqual({
+        ok: false,
+        reason: 'malformed-input',
+      });
+    });
   });
 });

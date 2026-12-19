@@ -8,13 +8,22 @@
  * returns a typed result and every refusal is a fixed code, never a throw.
  *
  * The rules of record, in the order of precedence that decides a code:
- * `mode-invalid`, `source-unavailable`, `halted`, `unknown-id`, `owner-hold`,
- * `finding-not-open`, `lane-not-ready`, `lane-busy`,
+ * `mode-invalid`, `source-unavailable`, `snapshot-truncated`,
+ * `snapshot-conflict`, `halted`, `unknown-id`, `owner-hold`,
+ * `run-not-stoppable`, `finding-not-open`, `lane-not-ready`, `lane-busy`,
  * `tier2-needs-fable-brief`, `park-handled-by-conductor`, `run-not-terminal`,
  * `run-not-parked`, `close-open-pr`, `cap-exceeded`. The first rule that
  * refuses a proposal sets its code, so a proposal carries exactly one code.
  * `shadow` and `act` decide the same way: shadow records what act would have
  * done.
+ *
+ * An action is allowed only when every fact it depends on is known, complete
+ * and unique. `ORCHESTRATOR_ACTION_FACTS` is the one table of those facts per
+ * proposal kind and the check reads it: a fact whose source is unavailable
+ * (`source-unavailable`), whose list was cut (`snapshot-truncated`) or whose
+ * rows disagree under one id (`snapshot-conflict`) refuses every action that
+ * depends on it, and a snapshot that lacks a required field is
+ * `malformed-input`.
  *
  * The untrusted parts of the input are read through ONE bounded plain-data
  * snapshot; only that frozen copy is read afterwards, so no getter runs and no
@@ -50,9 +59,12 @@ export const ORCHESTRATOR_POLICY_ACCEPTED_CODE = 'accepted';
 export type OrchestratorPolicyRefusal =
   | 'mode-invalid'
   | 'source-unavailable'
+  | 'snapshot-truncated'
+  | 'snapshot-conflict'
   | 'halted'
   | 'unknown-id'
   | 'owner-hold'
+  | 'run-not-stoppable'
   | 'finding-not-open'
   | 'lane-not-ready'
   | 'lane-busy'
@@ -115,6 +127,9 @@ const MALFORMED_INPUT: OrchestratorPolicyResult = Object.freeze({ ok: false, rea
 const PROPOSAL_KINDS = ['dispatch', 'stop', 'resume', 'close', 'ackFinding', 'escalateToOwner'] as const;
 type ProposalKind = (typeof PROPOSAL_KINDS)[number];
 
+/** A kind of proposal, as `ORCHESTRATOR_ACTION_FACTS` is keyed. */
+export type OrchestratorPolicyActionKind = ProposalKind;
+
 const CAP_KEYS = ['dispatch', 'stop', 'resume', 'close', 'ack', 'escalate'] as const;
 type CapKey = (typeof CAP_KEYS)[number];
 
@@ -128,21 +143,37 @@ const CAP_BY_KIND: Record<ProposalKind, CapKey> = {
   escalateToOwner: 'escalate',
 };
 
-/**
- * The snapshot source each proposal kind is decided against. `escalateToOwner`
- * reads no source, and no proposal reads the pull-request source: the run's
- * own `prNumber` says whether the run still carries an open pull request.
- */
-const SOURCE_BY_KIND: Record<ProposalKind, OrchestratorSource | null> = {
-  dispatch: 'units',
-  stop: 'runs',
-  resume: 'runs',
-  close: 'runs',
-  ackFinding: 'findings',
-  escalateToOwner: null,
-};
-
 const SOURCES: readonly OrchestratorSource[] = ['runs', 'prs', 'units', 'findings'];
+
+/** A list of the snapshot an action can depend on. */
+export type OrchestratorFact = 'runs' | 'units' | 'findings';
+
+/**
+ * The facts each proposal kind depends on, the only table the completeness
+ * check reads. A dispatch needs the units to find the lane and the runs to
+ * see which lanes are busy; a stop, resume or close needs the runs; an
+ * acknowledgement needs the findings; an escalation needs none.
+ */
+export const ORCHESTRATOR_ACTION_FACTS: Readonly<Record<OrchestratorPolicyActionKind, readonly OrchestratorFact[]>> = Object.freeze({
+  dispatch: Object.freeze(['units', 'runs'] as const),
+  stop: Object.freeze(['runs'] as const),
+  resume: Object.freeze(['runs'] as const),
+  close: Object.freeze(['runs'] as const),
+  ackFinding: Object.freeze(['findings'] as const),
+  escalateToOwner: Object.freeze([] as const),
+});
+
+/**
+ * The run states a stop is never proposed against: the run waits on a step
+ * that is not safe to interrupt. The snapshot module's stoppable-state list is
+ * the long-term source (its correction is still in review), so this unit
+ * carries the three states the rule names.
+ */
+export const ORCHESTRATOR_STOP_REFUSED_STATES: readonly string[] = Object.freeze([
+  'accepting',
+  'opening-pr',
+  'merging',
+]);
 const POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
 const WORK_ORDER_PREFIX = 'wo-fleet-v2-';
 
@@ -161,6 +192,7 @@ const POLICY_LIMITS = Object.freeze({
 
 interface PolicyRun {
   readonly runId: string;
+  readonly round: number;
   readonly workOrderId: string | null;
   readonly state: string;
   readonly parkReason: string | null;
@@ -183,6 +215,7 @@ interface PolicyFinding {
 
 interface PolicySnapshot {
   readonly haltClear: boolean;
+  readonly truncated: boolean;
   readonly runs: readonly PolicyRun[];
   readonly units: readonly PolicyUnit[];
   readonly findings: readonly PolicyFinding[];
@@ -207,9 +240,11 @@ interface ParsedInput {
 interface PolicyContext {
   readonly haltClear: boolean;
   readonly sourcesUnavailable: readonly OrchestratorSource[];
+  readonly truncated: boolean;
+  readonly conflicts: Readonly<Record<OrchestratorFact, boolean>>;
   readonly unitsByLane: ReadonlyMap<string, PolicyUnit>;
   readonly runsById: ReadonlyMap<string, PolicyRun>;
-  readonly runsByWorkOrder: ReadonlyMap<string, PolicyRun>;
+  readonly runsByWorkOrder: ReadonlyMap<string, readonly PolicyRun[]>;
   readonly findingsById: ReadonlyMap<string, PolicyFinding>;
   readonly busyLanes: ReadonlySet<string>;
   readonly caps: OrchestratorTickCaps;
@@ -309,6 +344,7 @@ function parseRun(value: unknown): PolicyRun | null {
   }
   const runId = value.runId;
   const state = value.state;
+  const round = value.round;
   const workOrderId = nullableString(value, 'workOrderId');
   const parkReason = nullableString(value, 'parkReason');
   const ownerHold = nullableBoolean(value, 'ownerHold');
@@ -316,10 +352,14 @@ function parseRun(value: unknown): PolicyRun | null {
   if (typeof runId !== 'string' || runId.length === 0 || typeof state !== 'string') {
     return null;
   }
+  // The round is a required field: an absent or garbled one is malformed.
+  if (typeof round !== 'number' || !Number.isSafeInteger(round) || round < 0) {
+    return null;
+  }
   if (workOrderId === undefined || parkReason === undefined || ownerHold === undefined || prNumber === undefined) {
     return null;
   }
-  return { runId, state, workOrderId, parkReason, ownerHold, prNumber };
+  return { runId, round, state, workOrderId, parkReason, ownerHold, prNumber };
 }
 
 /** Reads one work unit of the frozen snapshot. */
@@ -383,6 +423,54 @@ function parseSources(value: unknown): OrchestratorSource[] | null {
   return sources;
 }
 
+const OPTIONAL_DROP_COUNTS = [
+  'droppedRuns',
+  'droppedUnits',
+  'findingsOmitted',
+  'runsOmitted',
+  'prsOmitted',
+  'unitsOmitted',
+] as const;
+
+/** Whether a count is a whole, non-negative number. */
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * Whether the snapshot cut anything: its `truncated` flag, its `dropped` count
+ * and every per-section count it carries are read, and any of them says a list
+ * may be incomplete. `truncated` and `dropped` are required; a per-section
+ * count may be absent but never garbled. Null is a malformed snapshot.
+ */
+function parseTruncation(value: Record<string, unknown>): boolean | null {
+  if (typeof value.truncated !== 'boolean' || !isCount(value.dropped)) {
+    return null;
+  }
+  let cut = value.truncated || value.dropped > 0;
+  for (const key of OPTIONAL_DROP_COUNTS) {
+    const raw = value[key];
+    if (raw === undefined) {
+      continue;
+    }
+    if (!isCount(raw)) {
+      return null;
+    }
+    cut = cut || raw > 0;
+  }
+  return cut;
+}
+
+/** Whether the scalar fields every snapshot carries are present and well formed. */
+function hasRequiredRootFields(value: Record<string, unknown>): boolean {
+  return (
+    value.schema === 1 &&
+    typeof value.takenAt === 'string' &&
+    value.takenAt.length > 0 &&
+    isCount(value.crashedStarts)
+  );
+}
+
 /** Reads the snapshot of the frozen input. */
 function parseSnapshot(value: unknown): PolicySnapshot | null {
   if (!isRecord(value)) {
@@ -396,18 +484,22 @@ function parseSnapshot(value: unknown): PolicySnapshot | null {
   if (runs === null || units === null || findings === null || sources === null) {
     return null;
   }
+  const truncated = parseTruncation(value);
+  if (truncated === null || !hasRequiredRootFields(value)) {
+    return null;
+  }
   // The halt must be exactly one of the two valid states. A missing, wrong or
   // garbled halt is a malformed snapshot, never a silently assumed halted
   // conductor: an unreadable halt fails closed as malformed input.
   if (value.halt !== 'clear' && value.halt !== 'halted') {
     return null;
   }
-  // The pull-request list is bounded but never read: a run's own `prNumber`
-  // says whether the run still carries an open pull request.
-  if (openPrs !== undefined && (!Array.isArray(openPrs) || openPrs.length > ORCHESTRATOR_SNAPSHOT_OPEN_PRS_MAX)) {
+  // The pull-request list is required and bounded but never read: a run's own
+  // `prNumber` says whether the run still carries an open pull request.
+  if (!Array.isArray(openPrs) || openPrs.length > ORCHESTRATOR_SNAPSHOT_OPEN_PRS_MAX) {
     return null;
   }
-  return { haltClear: value.halt === 'clear', runs, units, findings, sourcesUnavailable: sources };
+  return { haltClear: value.halt === 'clear', truncated, runs, units, findings, sourcesUnavailable: sources };
 }
 
 /**
@@ -543,33 +635,58 @@ function laneOfWorkOrder(workOrderId: string, laneNames: readonly string[]): str
   return best;
 }
 
-/** The read-only view the deciders work against. */
-function buildContext(snapshot: PolicySnapshot, caps: OrchestratorTickCaps): PolicyContext {
-  const unitsByLane = new Map<string, PolicyUnit>();
-  for (const unit of snapshot.units) {
-    if (!unitsByLane.has(unit.lane)) {
-      unitsByLane.set(unit.lane, unit);
+/**
+ * The rows of a list collapsed to one per id. A second row under an id is
+ * dropped when it equals the first; when it differs the list conflicts and the
+ * caller refuses every action that depends on it. Linear in the list length.
+ */
+function uniqueRows<T>(
+  rows: readonly T[],
+  idOf: (row: T) => string,
+  same: (left: T, right: T) => boolean,
+): { readonly rows: readonly T[]; readonly conflict: boolean } {
+  const byId = new Map<string, T>();
+  let conflict = false;
+  for (const row of rows) {
+    const id = idOf(row);
+    const first = byId.get(id);
+    if (first === undefined) {
+      byId.set(id, row);
+    } else if (!same(first, row)) {
+      conflict = true;
     }
   }
-  const runsById = new Map<string, PolicyRun>();
-  const runsByWorkOrder = new Map<string, PolicyRun>();
-  for (const run of snapshot.runs) {
-    if (!runsById.has(run.runId)) {
-      runsById.set(run.runId, run);
-    }
-    if (run.workOrderId !== null && !runsByWorkOrder.has(run.workOrderId)) {
-      runsByWorkOrder.set(run.workOrderId, run);
-    }
-  }
-  const findingsById = new Map<string, PolicyFinding>();
-  for (const finding of snapshot.findings) {
-    if (!findingsById.has(finding.id)) {
-      findingsById.set(finding.id, finding);
-    }
-  }
-  const laneNames = [...unitsByLane.keys()];
+  return { rows: [...byId.values()], conflict };
+}
+
+function sameRun(left: PolicyRun, right: PolicyRun): boolean {
+  return (
+    left.workOrderId === right.workOrderId &&
+    left.state === right.state &&
+    left.round === right.round &&
+    left.parkReason === right.parkReason &&
+    left.ownerHold === right.ownerHold &&
+    left.prNumber === right.prNumber
+  );
+}
+
+function sameUnit(left: PolicyUnit, right: PolicyUnit): boolean {
+  return (
+    left.ready === right.ready &&
+    left.hold === right.hold &&
+    left.tier2 === right.tier2 &&
+    left.fableReviewedBrief === right.fableReviewedBrief
+  );
+}
+
+function sameFinding(left: PolicyFinding, right: PolicyFinding): boolean {
+  return left.acked === right.acked;
+}
+
+/** The lanes held by a non-terminal run of the snapshot. */
+function busyLanesOf(runs: readonly PolicyRun[], laneNames: readonly string[]): Set<string> {
   const busyLanes = new Set<string>();
-  for (const run of snapshot.runs) {
+  for (const run of runs) {
     if (run.workOrderId === null || isTerminalLaneRunState(run.state)) {
       continue;
     }
@@ -578,16 +695,63 @@ function buildContext(snapshot: PolicySnapshot, caps: OrchestratorTickCaps): Pol
       busyLanes.add(lane);
     }
   }
+  return busyLanes;
+}
+
+/** The runs of the snapshot grouped by work order; one work order may have several (a retry). */
+function groupByWorkOrder(runs: readonly PolicyRun[]): Map<string, PolicyRun[]> {
+  const grouped = new Map<string, PolicyRun[]>();
+  for (const run of runs) {
+    if (run.workOrderId === null) {
+      continue;
+    }
+    const group = grouped.get(run.workOrderId);
+    if (group === undefined) {
+      grouped.set(run.workOrderId, [run]);
+    } else {
+      group.push(run);
+    }
+  }
+  return grouped;
+}
+
+/** The read-only view the deciders work against. */
+function buildContext(snapshot: PolicySnapshot, caps: OrchestratorTickCaps): PolicyContext {
+  const units = uniqueRows(snapshot.units, (unit) => unit.lane, sameUnit);
+  const runs = uniqueRows(snapshot.runs, (run) => run.runId, sameRun);
+  const findings = uniqueRows(snapshot.findings, (finding) => finding.id, sameFinding);
+  const unitsByLane = new Map(units.rows.map((unit) => [unit.lane, unit] as const));
   return {
     haltClear: snapshot.haltClear,
     sourcesUnavailable: snapshot.sourcesUnavailable,
+    truncated: snapshot.truncated,
+    conflicts: { runs: runs.conflict, units: units.conflict, findings: findings.conflict },
     unitsByLane,
-    runsById,
-    runsByWorkOrder,
-    findingsById,
-    busyLanes,
+    runsById: new Map(runs.rows.map((run) => [run.runId, run] as const)),
+    runsByWorkOrder: groupByWorkOrder(runs.rows),
+    findingsById: new Map(findings.rows.map((finding) => [finding.id, finding] as const)),
+    busyLanes: busyLanesOf(runs.rows, [...unitsByLane.keys()]),
     caps,
   };
+}
+
+/**
+ * The first fact an action depends on that is not known, complete and unique:
+ * its source unavailable, its list cut, or its rows in conflict. The facts come
+ * from `ORCHESTRATOR_ACTION_FACTS`; nothing else decides them.
+ */
+function unknownFact(kind: ProposalKind, context: PolicyContext): OrchestratorPolicyRefusal | null {
+  const facts = ORCHESTRATOR_ACTION_FACTS[kind];
+  if (facts.some((fact) => context.sourcesUnavailable.includes(fact))) {
+    return 'source-unavailable';
+  }
+  if (facts.length > 0 && context.truncated) {
+    return 'snapshot-truncated';
+  }
+  if (facts.some((fact) => context.conflicts[fact])) {
+    return 'snapshot-conflict';
+  }
+  return null;
 }
 
 /** Whether the cap of this kind is spent: the (cap + 1)th proposal of a kind is refused. */
@@ -645,6 +809,9 @@ function decideStop(
   if (run.ownerHold !== false) {
     return 'owner-hold';
   }
+  if (ORCHESTRATOR_STOP_REFUSED_STATES.includes(run.state)) {
+    return 'run-not-stoppable';
+  }
   return capSpent(state, context, 'stop') ? 'cap-exceeded' : null;
 }
 
@@ -685,17 +852,19 @@ function decideClose(
   context: PolicyContext,
   state: TickState,
 ): OrchestratorPolicyRefusal | null {
-  const run = context.runsByWorkOrder.get(proposal.workOrderId ?? '');
-  if (run === undefined) {
+  // A work order may have several runs (a retry). The close is decided
+  // against all of them: no first row stands for the others.
+  const runs = context.runsByWorkOrder.get(proposal.workOrderId ?? '');
+  if (runs === undefined) {
     return 'unknown-id';
   }
-  if (run.ownerHold !== false) {
+  if (runs.some((run) => run.ownerHold !== false)) {
     return 'owner-hold';
   }
-  if (!isTerminalLaneRunState(run.state)) {
+  if (runs.some((run) => !isTerminalLaneRunState(run.state))) {
     return 'run-not-terminal';
   }
-  if (run.prNumber !== null && !state.stoppedRuns.has(run.runId)) {
+  if (runs.some((run) => run.prNumber !== null && !state.stoppedRuns.has(run.runId))) {
     return 'close-open-pr';
   }
   return capSpent(state, context, 'close') ? 'cap-exceeded' : null;
@@ -732,9 +901,9 @@ function decideProposal(
   if (mode === null) {
     return 'mode-invalid';
   }
-  const source = SOURCE_BY_KIND[proposal.kind];
-  if (source !== null && context.sourcesUnavailable.includes(source)) {
-    return 'source-unavailable';
+  const unknown = unknownFact(proposal.kind, context);
+  if (unknown !== null) {
+    return unknown;
   }
   switch (proposal.kind) {
     case 'dispatch':
