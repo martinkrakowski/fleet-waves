@@ -200,8 +200,38 @@ export function parseAttemptStateRecord(raw: unknown): AttemptRecord | undefined
  * bytes are identical, so another writer's change can never be missed. The map is shared and never
  * handed out or mutated: callers get copies. At most a few files are kept.
  */
+/** A file's identity: device, inode, size and the nanosecond change and modification times. */
+interface FileIdentity {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+}
+
+/**
+ * A file untouched for this long when it was read can be told apart from a later rewrite by its identity alone:
+ * every writer replaces the file by rename, which gives it a new inode and a modification time after this read. A file changed
+ * more recently is never trusted by identity (the timestamp granularity could hide a second rewrite), so it is
+ * read and compared byte for byte instead.
+ */
+const SETTLED_AFTER_MS = 2_000;
+
+function sameIdentity(left: FileIdentity, right: FileIdentity): boolean {
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs
+  );
+}
+
 interface ParsedSnapshot {
   readonly bytes: Buffer;
+  /** The identity the bytes were read under, and whether the file was old enough to trust it alone. */
+  identity?: FileIdentity;
+  settled?: boolean;
   readonly records: Map<string, AttemptRecord>;
   /** Each record's JSON text, made on first use, so a copy is one small parse. */
   readonly texts: Map<string, string>;
@@ -359,7 +389,17 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
     const finishRead = noteStateRead('attempts');
     try {
       let buffer: Buffer;
+      let identity: FileIdentity | undefined;
+      let settled = false;
       try {
+        const statAtMs = Date.now();
+        const stat = await fs.stat(target, { bigint: true });
+        identity = { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs };
+        settled = statAtMs - Number(stat.mtimeNs / 1_000_000n) > SETTLED_AFTER_MS;
+        const trusted = PARSED_SNAPSHOTS.get(target);
+        if (trusted?.settled === true && trusted.identity !== undefined && sameIdentity(trusted.identity, identity)) {
+          return trusted;
+        }
         buffer = await fs.readFile(target);
       } catch (error: unknown) {
         if (
@@ -373,6 +413,8 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       }
       const snapshot = PARSED_SNAPSHOTS.get(target);
       if (snapshot !== undefined && snapshot.bytes.equals(buffer)) {
+        snapshot.identity = identity;
+        snapshot.settled = settled;
         return snapshot;
       }
       const inspection = inspectVersionedRecordListBytes(buffer, parseVersionedAttemptStateRecord);
@@ -385,7 +427,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       for (const item of inspection.records) {
         map.set(item.id, item);
       }
-      const parsed: ParsedSnapshot = { bytes: buffer, records: map, texts: new Map() };
+      const parsed: ParsedSnapshot = { bytes: buffer, identity, settled, records: map, texts: new Map() };
       PARSED_SNAPSHOTS.delete(target);
       PARSED_SNAPSHOTS.set(target, parsed);
       while (PARSED_SNAPSHOTS.size > PARSED_SNAPSHOT_LIMIT) {
