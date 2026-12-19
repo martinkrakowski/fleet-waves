@@ -113,6 +113,12 @@ type Called<T> =
 interface PendingNotice {
   readonly notification: DoctorNotification;
   readonly recovered: boolean;
+  /**
+   * Whether the record this notice belongs to still had unsaved changes when the notice was queued:
+   * then the notice goes only if the closing save works. A notice whose record was already saved
+   * at that state goes whatever happens to other records afterwards.
+   */
+  readonly needsSave: boolean;
 }
 
 /** The fixed time kept back from the pass budget for the last save and the queued notices. */
@@ -417,7 +423,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
    * The ONE way out of an advisory pass after its first side effect, whatever ended the loop (every
    * result handled, the budget, a refused clock, a model timeout, a stop from a port, a throw or a
    * conflicting save). In this order: save the changed records (unless the store is unavailable);
-   * send every queued notice whose record was saved; then answer the reason. The save and the
+   * send every queued notice whose own record was saved at the state it belongs to (already, or by that closing save); then answer the reason. The save and the
    * notices run inside their own small reserve past the pass deadline, so a budget that ended the
    * loop does not lose them.
    *
@@ -431,21 +437,24 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     outcome: DiagnoseInvariantFailureResult | null,
   ): Promise<DiagnoseInvariantFailureResult> {
     const closing = reserveDeadline(pass.validated.deadlineIso);
-    let recordsSaved = !pass.dirty && !pass.finalSaveRequired;
-    if (!recordsSaved && !pass.counters.advisoryStoreUnavailable) {
-      recordsSaved = (await this.saveAdvisoryRecords(pass, closing)).kind === 'ok';
+    let closingSaved = !pass.dirty && !pass.finalSaveRequired;
+    if (!closingSaved && !pass.counters.advisoryStoreUnavailable) {
+      closingSaved = (await this.saveAdvisoryRecords(pass, closing)).kind === 'ok';
     }
-    if (recordsSaved) {
-      for (const notice of pass.pendingNotifications) {
-        const sent = await this.notifyAdvisory(pass, notice.notification, closing);
-        if (!sent && notice.recovered) {
-          await this.raiseAdvisoryAttention(
-            pass,
-            notice.notification.invariantId as InvariantId,
-            `${notice.notification.invariantId}: recovered; the recovery notice could not be sent.`,
-            closing,
-          );
-        }
+    for (const notice of pass.pendingNotifications) {
+      // Each notice goes when ITS record was saved at the state it belongs to: already saved when it
+      // was queued, or saved by the closing save. The others are dropped (their attention item stands).
+      if (notice.needsSave && !closingSaved) {
+        continue;
+      }
+      const sent = await this.notifyAdvisory(pass, notice.notification, closing);
+      if (!sent && notice.recovered) {
+        await this.raiseAdvisoryAttention(
+          pass,
+          notice.notification.invariantId as InvariantId,
+          `${notice.notification.invariantId}: recovered; the recovery notice could not be sent.`,
+          closing,
+        );
       }
     }
     pass.pendingNotifications.length = 0;
@@ -559,6 +568,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     pass.pendingNotifications.push({
       notification: { projectId: pass.validated.projectId, invariantId, action: 'none', escalated: false },
       recovered: true,
+      needsSave: pass.dirty,
     });
     return null;
   }
@@ -793,6 +803,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       pass.pendingNotifications.push({
         notification: { projectId: pass.validated.projectId, invariantId: result.id, action, escalated },
         recovered: false,
+        needsSave: pass.dirty,
       });
     }
     return null;

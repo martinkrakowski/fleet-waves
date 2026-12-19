@@ -1071,10 +1071,10 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
           expect(out).toMatchObject({ outcome: 'budget-exhausted' });
         }
       } else if (exit === 'a save conflict') {
-        // The record was saved before the model ran and the closing save conflicted: the attention
-        // item carries the finding and no notice goes out for an unsaved record.
+        // The record was saved before the model ran and only the closing save conflicted: the notice
+        // belongs to the saved record, so it goes out once, and the attention item carries the finding.
         expect(h.attention).toHaveLength(1);
-        expect(notices).toBe(0);
+        expect(notices).toBe(1);
         expect(out).toMatchObject({ advisoryStoreUnavailable: true });
       } else {
         expect(states).toContain('INV1:');
@@ -1093,6 +1093,48 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
         const again = await advisoryHarnessReplay(h, kind);
         expect(again).toBe(0);
       }
+    });
+
+    it.each(KINDS)('%s: a second record that conflicts after the first event was saved does not hold back its notice', async (kind) => {
+      const inner = new AdvisoryStoreAdapter();
+      let conflict = false;
+      const store: AdvisoryStorePort = {
+        load: () => inner.load(),
+        save: async (records, revision) => (conflict ? { outcome: 'conflict' } : inner.save(records, revision)),
+      };
+      let armed = false;
+      const trip = () => {
+        if (armed) conflict = true;
+      };
+      const badAnswer = { outcome: 'answered', answer: { category: 'x' } } as never;
+      const h = advisoryHarness({
+        store,
+        notifier: 'ok',
+        onAttention: trip,
+        onClear: trip,
+        answer: kind === 'escalated' ? badAnswer : { outcome: 'answered', answer: GOOD_ANSWER },
+      });
+      // INV2 has an open advisory of its own; the pass under test hands it one more ok verdict, which
+      // changes its record and so needs a closing save.
+      await h.useCase.diagnoseInvariantFailures(
+        advisoryRequest([result('INV2', 'fail', ['stalled=5'])], { verdictHistoryByInvariant: { INV2: ['fail', 'fail', 'fail'] } }),
+      );
+      const second = result('INV2', 'ok', ['stalled=0']);
+      if (kind === 'recovered') {
+        await h.useCase.diagnoseInvariantFailures(openRequest());
+        await h.useCase.diagnoseInvariantFailures(okRequest());
+        await h.useCase.diagnoseInvariantFailures(okRequest());
+      }
+      const noticesBefore = h.notified.length;
+      armed = true;
+      const out = await h.useCase.diagnoseInvariantFailures(kind === 'recovered' ? okRequest([second]) : openRequest([second]));
+      // INV1's event was saved before the conflict; its notice goes out exactly once.
+      expect(h.notified.length - noticesBefore).toBe(1);
+      expect((h.notified[h.notified.length - 1] as { invariantId: string }).invariantId).toBe('INV1');
+      // The closing save of INV2's change conflicted and says so.
+      expect(out).toMatchObject({ exitCode: 1, advisoryStoreUnavailable: true });
+      const states = await statesOf(inner);
+      expect(states).toContain(kind === 'recovered' ? 'INV1:recovered' : 'INV1:');
     });
 
     async function advisoryHarnessReplay(h: AdvisoryHarness, kind: Kind): Promise<number> {
