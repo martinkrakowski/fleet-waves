@@ -431,6 +431,7 @@ bounded_contexts:
           - CompareLandShadowUseCase
           - MarkLandingReviewStaleUseCase
           - PlanRelaunchUseCase
+          - PlanWorkUnitsUseCase
           - ApplyRelaunchUseCase
           - ManageCutoverUseCase
           - RecordShadowDayUseCase
@@ -528,6 +529,7 @@ bounded_contexts:
             - CompareLandShadowPort
             - MarkLandingReviewStalePort
             - PlanRelaunchPort
+            - PlanWorkUnitsPort
             - ApplyRelaunchPort
             - ManageCutoverPort
             - RecordShadowDayPort
@@ -901,6 +903,7 @@ bounded_contexts:
       AdoptLandingPort: "Evaluate whether one reviewed, non-conducted pull request may be taken into the landing path through the injected read ports and the pure refusal rules; dry-run writes nothing, shadow writes at most one adoption record marked shadow when no refusal applies, and a repeat reports already-adopted; every unreadable fact refuses; it enqueues, labels, comments and merges nothing."
       MarkLandingReviewStalePort: "Mark one live landing adoption review-stale after a definitive carry refusal with a compare-and-set write that records privately which fresh review is needed, then comment, raise one attention item and label; shadow and absent modes are silent with no write; a repeat for the same head posts nothing more; it never closes, merges, pushes or releases the adoption; ids and codes only."
       PlanRelaunchPort: "Build, read-only from the relaunch inventory, the ordered relaunch plan (per lane its population and its save, abort, adopt and redispatch steps, in dependency order with chain heads first, under admission and the dispatch stagger) and its digest over the canonical form, then store it by digest; the same plan again is a no-op; it saves, aborts and dispatches nothing; worktree paths only in the local CLI output; ids and codes only."
+      PlanWorkUnitsPort: "Plan the next work units for the suggest-only work-unit optimizer: read the unit facts once, compose the optimizer's pure domain results (conflicts, waves, unlock proposals, stale units, brief lint, capacity notices, seat suggestions) into one plan and write only that plan; a request without a zoned instant is refused before anything is read, and every failure is a typed refusal that echoes no value. Never edits a brief, a run or configuration."
       ApplyRelaunchPort: "Apply one stored relaunch plan by digest, only under a recorded owner grant naming that digest, dry-run by default (`apply: false` reports the per-lane step statuses and next action, mutating nothing): run its steps in order, each keyed relaunch/<planDigest>/<lane>/<step> with intent before action; abort a lane only by directory through the runner after its save is verified, then wait for the runner's end report before adopting it and handing redispatch to the conductor, with process-tree termination decided only when the abort has no confirmed 'aborted' result (I3) and never when no abort method ran; a refused save stops that lane before any abort, a half-adopted lane resumes at its adopt step (never re-reconciled as a repeat), per-lane save inputs are digest-verified against any recorded save intent before any abort, and a step with an intent but no result is reconciled read-only, never repeated, so a re-run is safe (I7); it removes, resets or deletes no worktree or branch (I1); ids and codes only."
       RelaunchPlanRepositoryPort: "Store relaunch plans by digest, immutable once written: the same content under the same digest is a no-op and other content under a stored digest is refused; a read by digest returns the plan or known absence, and an unreadable or unknown-version plan is reported, never treated as absent."
       CutoverJournalPort: "Append keyed cutover and relaunch journal entries (cutover/<move>@<revision> and relaunch/<planDigest>/<lane>/<step>, with one optional sub-step segment such as adopt/<step>) under the store's guard: an intent is durable before its action, a second intent with the same key is refused, a result pairs with its intent and only ambiguous results may precede the one final result; list by key prefix in append order; an unreadable journal is reported, never empty; an intent may carry a request digest that replay checks before any write; ids, codes and digests only."
