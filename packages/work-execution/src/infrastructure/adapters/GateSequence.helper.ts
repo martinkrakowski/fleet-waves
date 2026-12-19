@@ -242,6 +242,8 @@ if mkdir -m 700 -- "$sdir" 2>/dev/null; then
   exit 0
 fi
 i=0; while [ "$i" -lt "$n" ]; do eval "unset k$i"; i=$((i + 1)); done
+# A linked supervisor directory is foreign: refused before any marker in it is read.
+if [ -L "$sdir" ] || [ ! -d "$sdir" ]; then echo EXISTS; exit 0; fi
 mrun=
 j=0; while [ ! -f "$sdir/meta" ] && [ "$j" -lt 10 ]; do sleep 0.2; j=$((j + 1)); done
 if [ -f "$sdir/meta" ] && [ ! -L "$sdir/meta" ]; then read mstart mdead mrun _rest < "$sdir/meta"; fi

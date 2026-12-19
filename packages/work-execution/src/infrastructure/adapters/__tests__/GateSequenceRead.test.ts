@@ -213,6 +213,17 @@ describe('GateSequence read states', () => {
     60_000,
   );
 
+  it('refuses a linked supervisor directory with a good meta and plan behind it in both reads', async () => {
+    const target = join(base, 'elsewhere');
+    mkdirSync(target);
+    writeFileSync(join(target, 'meta'), `${String(nowSec() - 5)} ${String(nowSec() + 600)} ${RUN}\n`);
+    writeFileSync(join(target, 'plan'), '3 /wt\n');
+    symlinkSync(target, sdir());
+    expect((await jobs.poll(readRequest(ref(1)))).state).toBe('unreachable');
+    const batch = await jobs.readStatuses([HASH]);
+    expect(batch.ok && batch.statuses.get(ref(1))).toBeUndefined();
+  });
+
   it('gives a supervisor with no pid file the same grace in the per-job and the batched read', async () => {
     handWritten({ startedAgo: 2 });
     expect(await jobs.poll(readRequest(ref(1)))).toMatchObject({ state: 'queued' });
