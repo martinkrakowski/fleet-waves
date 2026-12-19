@@ -347,4 +347,45 @@ describe('AdvisoryStoreAdapter', () => {
     });
     expect(readFileSync(fileTarget, 'utf8')).toBe('kept');
   });
+
+  it('refuses a save whose bytes exceed maxBytes and leaves the old file, so load never refuses what save reported saved', async () => {
+    const stateDir = dir();
+    const target = join(stateDir, 'sentinel', 'advisories.json');
+    const small = new AdvisoryStoreAdapter({ stateDir, maxBytes: 1500 });
+    expect(await small.save([condition()], 'absent')).toEqual({ outcome: 'saved', revision: 1 });
+    const before = readFileSync(target, 'utf8');
+    const many = [1, 2, 3, 4, 5].map((n) => condition({ invariantId: `INV${n}` as AdvisoryCondition['invariantId'] }));
+    expect(await small.save(many, 1)).toEqual({ outcome: 'refused', reasonCode: 'file-too-large' });
+    expect(readFileSync(target, 'utf8')).toBe(before);
+    expect(await small.load()).toMatchObject({ outcome: 'loaded', revision: 1 });
+    const memory = new AdvisoryStoreAdapter({ maxBytes: 1500 });
+    expect(await memory.save(many, 'absent')).toEqual({ outcome: 'refused', reasonCode: 'file-too-large' });
+    expect(await memory.load()).toEqual({ outcome: 'loaded', records: [], revision: 0 });
+  });
+
+  it('with two adapter instances on one directory, the second loads before the first saves and then conflicts', async () => {
+    const stateDir = dir();
+    const first = new AdvisoryStoreAdapter({ stateDir });
+    const second = new AdvisoryStoreAdapter({ stateDir });
+    expect(await first.save([condition()], 'absent')).toEqual({ outcome: 'saved', revision: 1 });
+    const loadedByFirst = await first.load();
+    const loadedBySecond = await second.load();
+    if (loadedByFirst.outcome !== 'loaded' || loadedBySecond.outcome !== 'loaded') throw new Error('not loaded');
+    expect(loadedBySecond.revision).toBe(1);
+    expect(await first.save([condition({ consecutiveFails: 4 })], loadedByFirst.revision)).toEqual({
+      outcome: 'saved',
+      revision: 2,
+    });
+    expect(await second.save([condition({ consecutiveFails: 9 })], loadedBySecond.revision)).toEqual({
+      outcome: 'conflict',
+    });
+    expect(await second.load()).toMatchObject({ outcome: 'loaded', revision: 2 });
+    // Concurrent: both write at the same revision at once; exactly one wins.
+    const results = await Promise.all([
+      first.save([condition({ consecutiveFails: 5 })], 2),
+      second.save([condition({ consecutiveFails: 6 })], 2),
+    ]);
+    expect(results.filter((r) => r.outcome === 'saved')).toHaveLength(1);
+    expect(results.filter((r) => r.outcome === 'conflict' || r.outcome === 'refused')).toHaveLength(1);
+  });
 });

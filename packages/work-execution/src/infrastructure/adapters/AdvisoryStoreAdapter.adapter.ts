@@ -31,7 +31,7 @@ import {
   FileLockTimeoutError,
   readBoundedStoreBytes,
   withFileLock,
-  writeJsonAtomically,
+  writeBytesAtomically,
 } from './file-store.js';
 
 export const ADVISORY_STORE_SCHEMA_VERSION = 1;
@@ -170,6 +170,9 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
       if (this.memoryRevision >= Number.MAX_SAFE_INTEGER) {
         return { outcome: 'refused', reasonCode: 'revision-exhausted' };
       }
+      if (this.serialize(snapshot.records, this.memoryRevision + 1).length > this.maxBytes) {
+        return { outcome: 'refused', reasonCode: 'file-too-large' };
+      }
       this.memoryRecords = snapshot.records;
       this.memoryRevision += 1;
       return { outcome: 'saved', revision: this.memoryRevision };
@@ -192,6 +195,11 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
       if (current.revision >= Number.MAX_SAFE_INTEGER) {
         return { outcome: 'refused', reasonCode: 'revision-exhausted' };
       }
+      // What is written must be what load() accepts: refuse past `maxBytes`, leaving the old file.
+      const bytes = this.serialize(snapshot.records, current.revision + 1);
+      if (bytes.length > this.maxBytes) {
+        return { outcome: 'refused', reasonCode: 'file-too-large' };
+      }
       try {
         await this.ensureDirectory();
       } catch {
@@ -205,11 +213,7 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
         return { outcome: 'refused', reasonCode: 'unsafe-target' };
       }
       try {
-        await writeJsonAtomically(target, {
-          schemaVersion: ADVISORY_STORE_SCHEMA_VERSION,
-          revision: current.revision + 1,
-          records: snapshot.records,
-        });
+        await writeBytesAtomically(target, bytes);
       } catch {
         return { outcome: 'refused', reasonCode: 'write-failed' };
       }
@@ -345,6 +349,13 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
     }
     deepFreeze(copied);
     return { records: copied };
+  }
+
+  private serialize(records: readonly AdvisoryConditionRecord[], revision: number): Buffer {
+    return Buffer.from(
+      `${JSON.stringify({ schemaVersion: ADVISORY_STORE_SCHEMA_VERSION, revision, records }, null, 2)}\n`,
+      'utf8',
+    );
   }
 
   private targetPath(): string {
