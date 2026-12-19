@@ -249,8 +249,8 @@ describe('GatePredicateAdapter sequence reads', () => {
     const result = await h.adapter.evaluateGatePredicates(h.request([['node', 'a0.mjs']], { knownJobs: [past] }));
     expect(result.outcome).toBe('evaluated');
     const command = result.outcome === 'evaluated' ? result.results.find((r) => r.kind === 'command') : undefined;
-    expect(command).toBeDefined();
-    expect(command?.verdict).not.toBe('pass');
+    expect(command?.verdict).toBe('unknown');
+    expect(command?.detail).toContain('job-timeout');
   });
 
   it('still polls a command the batched read reports running only after its deadline', async () => {

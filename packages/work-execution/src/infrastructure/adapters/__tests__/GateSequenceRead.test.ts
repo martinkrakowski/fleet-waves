@@ -21,7 +21,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
-import { DetachedGateJobs, type DetachedPollRequest } from '../DetachedGateJobs.helper.js';
+import { DetachedGateJobs, POLL_SCRIPT, STATUS_SCRIPT, type DetachedPollRequest } from '../DetachedGateJobs.helper.js';
 import { sequenceSupervisorRef, type SequenceCommand } from '../GateSequence.helper.js';
 import { HostdExecutor } from '../HostdExecutor.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
@@ -241,6 +241,83 @@ describe('GateSequence read states', () => {
     expect(batch.ok && batch.statuses.get(`${plainHash}-c0`)).toBeUndefined();
     expect(batch.ok && batch.statuses.get(ref(2))?.state).toBe('QUEUED');
   }, 30_000);
+
+  it('reads no marker in either script except through the open and marker functions', () => {
+    for (const [name, script] of [['poll', POLL_SCRIPT], ['status', STATUS_SCRIPT]] as const) {
+      const stripped = script.replace(/# One function opens[\s\S]*?\nany\(\) [^\n]*\n/, '');
+      expect(stripped.length, name).toBeLessThan(script.length);
+      const forbidden = [
+        /\[ -[a-zA-Z] "\$(dir|sdir|sup)\//,
+        /\[ -d "\$(dir|sdir|sup)" \]/,
+        /< "\$(dir|sdir|sup)\//,
+        /\bcat "\$(dir|sdir|sup)\//,
+        /\[ -[a-zA-Z] "\$root\/\$sh-c/,
+        /\bread [^\n]*< "\$/,
+      ];
+      for (const line of stripped.split('\n')) {
+        for (const pattern of forbidden) {
+          // The only reads of a marker through a bare redirect are the wrapper's own key and the ptrace file.
+          if (line.includes('read key') || line.includes('"$pf"') || line.includes('"$pfile"')) {
+            continue;
+          }
+          expect(pattern.test(line), `${name}: ${line.trim()}`).toBe(false);
+        }
+      }
+    }
+  });
+
+  it('refuses a linked directory on a start of an existing job', async () => {
+    const target = join(base, 'elsewhere-start');
+    mkdirSync(target);
+    writeFileSync(join(target, 'meta'), `${String(nowSec())} ${String(nowSec() + 600)} ${RUN}\n`);
+    symlinkSync(target, join(root, ref(0)));
+    const answer = await jobs.poll({
+      jobRef: ref(0),
+      mode: 'start',
+      key: KEY,
+      runId: RUN,
+      timeoutMs: 60_000,
+      argv: ['true'],
+      maxOutputBytes: 1000,
+    });
+    expect(answer.state).toBe('done');
+    if (answer.state === 'done') {
+      expect(answer.run.error).toContain('already exists');
+    }
+    expect(readdirSync(target)).toEqual(['meta']);
+  });
+
+  it.each([['meta'], ['pid'], ['exit'], ['plan']])(
+    'reads an oversized %s marker as unknown in both reads, not as running, queued, not run or finished',
+    async (marker) => {
+      const big = 'x'.repeat(5000) + '\n';
+      const plainHash = 'e7'.repeat(12);
+      const plain = join(root, `${plainHash}-c0`);
+      mkdirSync(plain);
+      const good: Record<string, string> = {
+        meta: `${String(nowSec() - 5)} ${String(nowSec() + 600)} ${RUN}\n`,
+        pid: `${String(process.pid)}\n`,
+        exit: `0 ${String(nowSec())} ${'0'.repeat(64)}\n`,
+      };
+      if (marker !== 'plan') {
+        for (const [key, value] of Object.entries(good)) {
+          writeFileSync(join(plain, key), key === marker ? big : value);
+        }
+        if (marker !== 'exit') {
+          rmSync(join(plain, 'exit'));
+        }
+        expect((await jobs.poll(readRequest(`${plainHash}-c0`))).state).toBe('unreachable');
+        const batch = await jobs.readStatuses([plainHash]);
+        const state = batch.ok ? batch.statuses.get(`${plainHash}-c0`)?.state : undefined;
+        expect(['RUNNING', 'QUEUED', 'NOTRUN', 'FINISHED']).not.toContain(state);
+      } else {
+        handWritten({ pid: '999999\n', plan: big });
+        expect((await jobs.poll(readRequest(ref(1)))).state).toBe('unreachable');
+        const batch = await jobs.readStatuses([HASH]);
+        expect(batch.ok && batch.statuses.get(ref(1))).toBeUndefined();
+      }
+    },
+  );
 
   it('gives a supervisor with no pid file the same grace in the per-job and the batched read', async () => {
     handWritten({ startedAgo: 2 });

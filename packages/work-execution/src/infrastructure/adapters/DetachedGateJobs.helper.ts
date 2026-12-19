@@ -85,7 +85,8 @@ const DEFAULT_PTRACE_FILE = '/proc/sys/kernel/yama/ptrace_scope';
  * mode (`start` | `read`), timeout seconds, ptrace-scope file, run id (empty: none), then the job's
  * own argv. The key arrives on stdin in `start` mode. Prints one status line.
  */
-const POLL_SCRIPT = String.raw`root=$1; id=$2; mode=$3; secs=$4; pfile=$5; runid=$6; shift 6
+/** The remote poll script; exported so a test can check its text. */
+export const POLL_SCRIPT = String.raw`root=$1; id=$2; mode=$3; secs=$4; pfile=$5; runid=$6; shift 6
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
@@ -103,6 +104,8 @@ marker() {
   cat "$1" 2>/dev/null
 }
 odd() { [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; }
+has() { [ -f "$1" ] && [ ! -L "$1" ]; }
+any() { [ -e "$1" ] || [ -L "$1" ]; }
 alive() {
   [ -n "$pid" ] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
@@ -138,14 +141,16 @@ if [ "$mode" = start ]; then
     exit 0
   fi
   mrun=
+  # An existing directory is opened through the one open function: a link or an odd name is refused.
+  job_ok "$id" || { echo "EXISTS"; exit 0; }
   if [ -n "$runid" ]; then
-    n=0; while [ ! -f "$dir/meta" ] && [ "$n" -lt 10 ]; do sleep 0.2; n=$((n + 1)); done
+    n=0; while ! marker "$dir/meta" >/dev/null && [ "$n" -lt 10 ]; do sleep 0.2; n=$((n + 1)); done
     mm=$(marker "$dir/meta") && { set -f; set -- $mm; mrun=$3; set +f; }
   fi
   [ -n "$runid" ] && [ "$mrun" = "$runid" ] || { echo "EXISTS"; exit 0; }
 fi
 if [ -L "$dir" ]; then echo "ERROR"; exit 0; fi
-if [ ! -d "$dir" ]; then
+if ! job_ok "$id"; then
   # A command of a gate sequence has no directory until its supervisor reaches it (read only; the supervisor
   # directory is the reserved role c900 of the same key hash).
   hash=$(printf %s "$id" | cut -c1-24)
@@ -162,16 +167,16 @@ if [ ! -d "$dir" ]; then
     case "$sstart$sdead$sn$idx" in ''|*[!0-9]*) echo "ERROR"; exit 0;; esac
     [ -n "$sstart" ] && [ -n "$sdead" ] && [ -n "$sn" ] || { echo "ERROR"; exit 0; }
     [ "$sn" -le 20 ] && [ "$idx" -lt "$sn" ] || { echo "ERROR"; exit 0; }
-    if [ -f "$sup/ended" ] || [ -e "$sup/stop" ]; then ans="NOTRUN $sstart $sdead"
+    if has "$sup/ended" || any "$sup/stop"; then ans="NOTRUN $sstart $sdead"
     else
       salive=0; spid=
-      if [ -f "$sup/pid" ]; then spid=$(marker "$sup/pid") || spid=; fi
+      if has "$sup/pid"; then spid=$(marker "$sup/pid") || { echo "ERROR"; exit 0; }; fi
       if [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null && [ -r "/proc/$spid/cmdline" ] && tr "\000" "\n" < "/proc/$spid/cmdline" | grep -qxF -- "$sup"; then salive=1; fi
       if [ -z "$spid" ] && [ "$now" -lt $((sstart + 10)) ]; then salive=1; fi
       if [ "$salive" -eq 1 ]; then ans="QUEUED $sstart $sdead"; else ans="NOTRUN $sstart $sdead"; fi
     fi
     # The command may have started while the supervisor was read: read its own directory then.
-    [ ! -e "$dir" ] && [ ! -L "$dir" ] && { echo "$ans"; exit 0; }
+    ! any "$dir" && { echo "$ans"; exit 0; }
     if [ -L "$dir" ]; then echo "ERROR"; exit 0; fi
   else
     echo "LOST"; exit 0
@@ -182,9 +187,9 @@ for mf in pid exit timed-out; do
 done
 mm=$(marker "$dir/meta") || { echo "ERROR"; exit 0; }
 set -f; set -- $mm; start=$1; deadline=$2; set +f
-pid=; if [ -f "$dir/pid" ]; then pid=$(marker "$dir/pid") || pid=; fi
-if [ -f "$dir/timed-out" ]; then echo "TIMEOUT $start $deadline"; exit 0; fi
-if [ -f "$dir/exit" ]; then
+pid=; if has "$dir/pid"; then pid=$(marker "$dir/pid") || { echo "ERROR"; exit 0; }; fi
+if has "$dir/timed-out"; then echo "TIMEOUT $start $deadline"; exit 0; fi
+if has "$dir/exit"; then
   xx=$(marker "$dir/exit") || { echo "ERROR"; exit 0; }
   set -f; set -- $xx; code=$1; ended=$2; mac=$3; set +f
   echo "FINISHED $start $deadline $code $ended $mac"; exit 0
@@ -195,7 +200,7 @@ if [ "$now" -ge "$deadline" ]; then
   echo "TIMEOUT $start $deadline"; exit 0
 fi
 if [ -n "$pid" ] && ! alive; then
-  if [ -f "$dir/exit" ]; then
+  if has "$dir/exit"; then
     xx=$(marker "$dir/exit") || { echo "ERROR"; exit 0; }
     set -f; set -- $xx; code=$1; ended=$2; mac=$3; set +f
     echo "FINISHED $start $deadline $code $ended $mac"; exit 0
@@ -250,7 +255,8 @@ done`;
  * An unreadable `/proc/<pid>/cmdline` is never a positive liveness match: the job then reports `DIED`, so
  * the caller falls through to the per-job `poll` instead of trusting an unverified `RUNNING`.
  */
-const STATUS_SCRIPT = String.raw`root=$1; shift
+/** The remote batched status script; exported so a test can check its text. */
+export const STATUS_SCRIPT = String.raw`root=$1; shift
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
@@ -268,6 +274,8 @@ marker() {
   cat "$1" 2>/dev/null
 }
 odd() { [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; }
+has() { [ -f "$1" ] && [ ! -L "$1" ]; }
+any() { [ -e "$1" ] || [ -L "$1" ]; }
 alive() {
   [ -n "$pid" ] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
@@ -277,7 +285,6 @@ alive() {
 n=0
 for prefix in "$@"; do
 for dir in "$root"/$prefix-*/; do
-  [ -d "$dir" ] || continue
   if [ "$n" -ge 1024 ]; then echo "J 0 0 0 0"; exit 0; fi
   id=$(basename -- "$dir")
   job_ok "$id" || continue
@@ -286,13 +293,14 @@ for dir in "$root"/$prefix-*/; do
   mm=$(marker "$dir/meta") || { echo "J $id DIED 0 0"; n=$((n + 1)); continue; }
   set -f; set -- $mm; start=$1; deadline=$2; set +f
   case "$start$deadline" in ''|*[!0-9]*) echo "J $id DIED 0 0"; n=$((n + 1)); continue;; esac
-  if [ -f "$dir/exit" ] && xx=$(marker "$dir/exit"); then
+  if has "$dir/exit"; then
+    xx=$(marker "$dir/exit") || { echo "J $id DIED 0 0"; n=$((n + 1)); continue; }
     set -f; set -- $xx; code=$1; ended=$2; mac=$3; set +f
     echo "J $id FINISHED $start $deadline $code $ended $mac"
-  elif [ -f "$dir/timed-out" ] || [ "$now" -ge "$deadline" ]; then
+  elif has "$dir/timed-out" || [ "$now" -ge "$deadline" ]; then
     echo "J $id TIMEDOUT $start $deadline"
   else
-    pid=; if [ -f "$dir/pid" ]; then pid=$(marker "$dir/pid") || pid=; fi
+    pid=; if has "$dir/pid"; then pid=$(marker "$dir/pid") || { echo "J $id DIED 0 0"; n=$((n + 1)); continue; }; fi
     if alive; then echo "J $id RUNNING $start $deadline"; else echo "J $id DIED $start $deadline"; fi
   fi
   n=$((n + 1))
@@ -306,15 +314,15 @@ for dir in "$root"/$prefix-*/; do
       set -f; set -- $sm; sstart=$1; sdead=$2; set -- $sp; sn=$1; set +f
       case "$sstart$sdead$sn" in ''|*[!0-9]*) continue;; esac
       [ "$sn" -le 20 ] || continue
-      pid=; if [ -f "$dir/pid" ]; then pid=$(marker "$dir/pid") || pid=; fi
-      if [ -f "$dir/ended" ] || [ -e "$dir/stop" ]; then sword=NOTRUN
+      pid=; if has "$dir/pid"; then pid=$(marker "$dir/pid") || continue; fi
+      if has "$dir/ended" || any "$dir/stop"; then sword=NOTRUN
       elif alive; then sword=QUEUED
       elif [ -z "$pid" ] && [ "$now" -lt $((sstart + 10)) ]; then sword=QUEUED
       else sword=NOTRUN; fi
       sh=$(printf %s "$id" | cut -c1-24)
       si=0
       while [ "$si" -lt "$sn" ]; do
-        if [ ! -e "$root/$sh-c$si" ] && [ ! -L "$root/$sh-c$si" ]; then
+        if ! any "$root/$sh-c$si"; then
           if [ "$n" -ge 1024 ]; then echo "J 0 0 0 0"; exit 0; fi
           echo "J $sh-c$si $sword $sstart $sdead"; n=$((n + 1))
         fi
