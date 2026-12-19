@@ -331,7 +331,14 @@ export function fixSeatForDispatch(
     { tool: selection.tool ?? null, agent: selection.agent ?? null },
     isProxy ?? (() => false),
   );
-  if (expressibility.kind === 'refused') {
+  // A refused seat and a seat whose facts could not be read are refused the
+  // same way: the override cannot name that seat, so it never dispatches.
+  // Facts the rule cannot read (an over-long agent, a value that is not a
+  // string) are not an expressible seat, and the refusal keeps the detail
+  // the readable facts produce. `unknown` is not a refusal and cannot arise
+  // here: the run's facts are read from the manifest before the rule is
+  // called, so the rule never sees a run it could not read.
+  if (expressibility.kind === 'refused' || expressibility.kind === 'invalid-input') {
     return { kind: 'refused', detail: 'seat-not-expressible' };
   }
   // KF-26: a fix seat whose variant is unset while the assignment sets one is

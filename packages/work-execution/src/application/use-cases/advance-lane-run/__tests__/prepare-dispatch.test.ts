@@ -49,6 +49,40 @@ describe('fixSeatForDispatch', () => {
       modelAssignment: { seatTool: 'opencode', agent: 'lane' },
     }, types.isProxy)).toEqual({ kind: 'refused', detail: 'seat-not-expressible' });
   });
+
+  it('refuses a fix seat whose assignment facts cannot be read, never dispatching a seat with no agent', () => {
+    const attempt = {
+      kind: 'fix',
+      seatPlan: {
+        version: 1,
+        'first-pass': [{ id: 'fp1', model: 'alpha-1', tool: 'opencode' }],
+        fix: [{ id: 'fx1', model: 'beta-1', tool: 'opencode' }],
+        review: [],
+      },
+      seatSelection: {
+        seatId: 'fx1',
+        role: 'fix',
+        model: 'beta-1',
+        tool: 'opencode',
+        agent: null,
+        variant: null,
+        seatIndex: 0,
+      },
+    } as unknown as AttemptRecord;
+
+    // The assignment names an agent, the seat names none, and the assignment
+    // is too long to read: the seat is refused, exactly as a readable
+    // assignment naming an agent refuses it.
+    expect(fixSeatForDispatch(attempt, {
+      modelAssignment: { seatTool: 'opencode', agent: 'a'.repeat(257) },
+    }, types.isProxy)).toEqual({ kind: 'refused', detail: 'seat-not-expressible' });
+
+    // The same seat under a readable assignment that names no agent is the
+    // one seat this run can dispatch.
+    expect(fixSeatForDispatch(attempt, {
+      modelAssignment: { seatTool: 'opencode' },
+    }, types.isProxy)).toMatchObject({ kind: 'seat' });
+  });
 });
 
 describe('worktreeRecoveryPatchInputsValid', () => {
