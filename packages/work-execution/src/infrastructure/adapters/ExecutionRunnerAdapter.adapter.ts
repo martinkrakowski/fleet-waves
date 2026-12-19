@@ -881,7 +881,7 @@ export function classifyProviderRefusalLog(log: string, isProxy: IsProxy): Provi
     } else if (status === 429) {
       code = 'provider-rate-limit';
     }
-    if (found === null) found = code;
+    found ??= code;
   });
   return complete ? found : null;
 }
@@ -896,11 +896,13 @@ const DETACHED_LOG_MAX_BYTES = 65_536;
 async function readDetachedStartLogFromTmp(sessionId: string): Promise<string | null> {
   if (!/^ses_[A-Za-z0-9_-]+$/.test(sessionId)) return null;
   try {
-    const dir = process.env.TMPDIR?.trim() || tmpdir();
+    // Same directory ocm-run writes to; only a regular file owned by this user is read.
+    const dir = process.env.TMPDIR?.trim() || tmpdir(); // NOSONAR
     const names = (await readdir(dir)).filter((name) => name.startsWith(`ocm-run.${sessionId}.`));
     if (names.length !== 1) return null;
     const file = path.join(dir, names[0]!);
-    if (!(await lstat(file)).isFile()) return null;
+    const info = await lstat(file);
+    if (!info.isFile() || info.uid !== process.getuid?.()) return null;
     const handle = await open(file, 'r');
     try {
       const buffer = Buffer.alloc(DETACHED_LOG_MAX_BYTES);
