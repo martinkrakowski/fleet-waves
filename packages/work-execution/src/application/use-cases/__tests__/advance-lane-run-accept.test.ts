@@ -1327,11 +1327,41 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
   // infrastructure answer is retried a bounded number of times without using up that one retry.
   type SlowAnswer = 'failed' | 'unknown' | 'passed';
 
+  /** Stores one slow-phase predicate row of the attempt's head in journal run `10 + run` (run 0 is the first slow run). */
+  async function storeSlowPredicate(
+    harness: Harness,
+    run: number,
+    verdict: 'fail' | 'unknown',
+    files?: readonly string[],
+  ): Promise<void> {
+    const journal = harness.deps.executionJournal as unknown as { appendJournalEntry(entry: unknown): Promise<void> };
+    const suffix = run === 0 ? '/g10:1' : `/g${String(10 + run)}:1`;
+    await journal.appendJournalEntry({
+      id: `attempt-example-1:accept:${COMMIT}${suffix}`,
+      attemptId: 'attempt-example-1',
+      workOrderId: 'wo-example-1',
+      action: 'accept',
+      baseCommit: 'b'.repeat(40),
+      recordedAtIso: NOW,
+      sessionId: 'session-example-1',
+      status: verdict === 'unknown' ? 'ambiguous' : 'refused',
+      detail: JSON.stringify({
+        predicate: 'command 1: yarn test',
+        kind: 'command',
+        verdict,
+        exitCode: 1,
+        durationMs: 1,
+        detail: 'exit 1',
+        ...(files === undefined ? {} : { failingFiles: files }),
+      }),
+    });
+  }
+
   /** Wires a scripted slow gate: each call answers the next entry; the failing predicate names `files`. */
   async function scriptedSlowGate(
     harness: Harness,
     answers: readonly SlowAnswer[],
-    options: { readonly files?: readonly string[]; readonly owned?: readonly string[]; readonly stored?: 'fail' | 'unknown' } = {},
+    options: { readonly files?: readonly string[]; readonly owned?: readonly string[]; readonly stored?: 'fail' | 'unknown' | 'none' } = {},
   ): Promise<unknown[]> {
     const requests: unknown[] = [];
     const queue = [...answers];
@@ -1339,26 +1369,9 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
     (harness.deps as { workOrderRepo?: unknown }).workOrderRepo = {
       findWorkOrderById: async () => ({ ownedPaths: options.owned ?? ['packages/mine/src'] }),
     };
-    const journal = harness.deps.executionJournal as unknown as { appendJournalEntry(entry: unknown): Promise<void> };
-    await journal.appendJournalEntry({
-      id: `attempt-example-1:accept:${COMMIT}/g10:1`,
-      attemptId: 'attempt-example-1',
-      workOrderId: 'wo-example-1',
-      action: 'accept',
-      baseCommit: 'b'.repeat(40),
-      recordedAtIso: NOW,
-      sessionId: 'session-example-1',
-      status: options.stored === 'unknown' ? 'ambiguous' : 'refused',
-      detail: JSON.stringify({
-        predicate: 'command 1: yarn test',
-        kind: 'command',
-        verdict: options.stored ?? 'fail',
-        exitCode: 1,
-        durationMs: 1,
-        detail: 'exit 1',
-        ...(options.files === undefined ? {} : { failingFiles: options.files }),
-      }),
-    });
+    if (options.stored !== 'none') {
+      await storeSlowPredicate(harness, 0, options.stored ?? 'fail', options.files);
+    }
     (harness.deps as { evaluateAttemptGate?: unknown }).evaluateAttemptGate = {
       evaluateAttemptGate: async (request: unknown) => {
         requests.push(request);
@@ -1441,7 +1454,9 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
 
   it('an answer with no rows after a failed run is infrastructure: it does not re-read the earlier failed run and spend the retry again', async () => {
     const harness = await acceptingHarness();
-    const requests = await scriptedSlowGate(harness, ['failed', 'unknown', 'passed'], { files: ['packages/other/src/x.test.ts'] });
+    // Run 0 stores a definite failure outside the lane; the retry run (journal run 11) answers unknown and stores NO row.
+    const requests = await scriptedSlowGate(harness, ['failed', 'unknown', 'passed'], { stored: 'none' });
+    await storeSlowPredicate(harness, 0, 'fail', ['packages/other/src/x.test.ts']);
     expect(await advance(harness)).toMatchObject({ result: 'completed', reasonCode: 'acceptance-rejected', detail: 'slow-gate' });
     // The retry run (journal run 11) answers unknown and stores no row: the failed run 10 is not looked at again.
     expect(await advance(harness)).toMatchObject({ result: 'completed', reasonCode: 'acceptance-rejected', detail: 'slow-gate-infra' });

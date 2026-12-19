@@ -260,7 +260,7 @@ describe('lane run decider: a failed slow gate phase after the reviews passed (G
     expect(nextLaneRunAction(record(), unknown(), NOW)).toMatchObject({ kind: 'park', reason: 'ambiguous' });
   });
 
-  it('stop and halt win over a due slow-gate retry and a due unknown-accept retry (SLOWGATE)', () => {
+  it('stop and halt win over a due slow-gate retry, after a failure and after an infrastructure answer (SLOWGATE)', () => {
     for (const hold of [{ stopMode: 'force' as const }, { stopMode: 'graceful' as const }, { halted: true }]) {
       const slow = nextLaneRunAction(record(), rejected({ slowGateRetry: 1, ...hold }), NOW);
       expect(slow).not.toMatchObject({ kind: 'act', step: 'accept' });
@@ -300,6 +300,15 @@ describe('lane run decider: an accept that ended unknown (AB-CB9H)', () => {
     for (const acceptUnknownRetry of [0, -1, 1.5, Number.NaN, 10_000, null]) {
       expect(nextLaneRunAction(record(), pending({ acceptUnknownRetry }), NOW)).toMatchObject({ kind: 'park', reason: 'ambiguous' });
     }
+  });
+
+  it('stop (force and graceful) and halt win over a due retry of an accept that ended unknown', () => {
+    for (const hold of [{ stopMode: 'force' as const }, { stopMode: 'graceful' as const }, { halted: true }]) {
+      const decision = nextLaneRunAction(record(), pending({ acceptUnknownRetry: 1, ...hold }), NOW);
+      expect(decision).not.toMatchObject({ kind: 'act', step: 'accept' });
+    }
+    // The same facts without a hold do retry, so the rows above prove the hold and not a missing fact.
+    expect(nextLaneRunAction(record(), pending({ acceptUnknownRetry: 1 }), NOW)).toMatchObject({ kind: 'act', step: 'accept', retry: 1 });
   });
 
   it('never retries while halted, or when the run is parked', () => {
