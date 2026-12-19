@@ -652,9 +652,9 @@ export function deriveWorkOrderingComparison(input: unknown, isProxy: IsProxy): 
       for (const observation of idleObservations) {
         if (observation.freeSlots > 0 && observation.readyAdmissibleCount > 0) {
           measured += observation.durationMinutes * observation.freeSlots;
-          const taken = Math.min(observation.freeSlots, wave1Count);
-          replayed += Math.max(0, observation.freeSlots - taken) * observation.durationMinutes;
         }
+        const taken = Math.min(observation.freeSlots, wave1Count);
+        replayed += Math.max(0, observation.freeSlots - taken) * observation.durationMinutes;
       }
       idleSlotMinutes = measured;
       replayedIdleSlotMinutes = replayed;

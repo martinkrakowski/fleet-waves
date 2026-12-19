@@ -424,6 +424,25 @@ describe('deriveWorkOrderingComparison', () => {
       );
       expect(notIdle).toMatchObject({ ok: true, comparison: { idleSlotMinutes: 0 } });
     });
+
+    it('replays idle slot minutes for every observation, including one without ready admissible units', () => {
+      const result = deriveWorkOrderingComparison(
+        comparisonInput({
+          suggestion: {
+            ...suggestion(),
+            waves: [{ workOrderId: 'wo-c', wave: 2, position: 1 }],
+          },
+          idleObservations: [{ durationMinutes: 10, freeSlots: 2, readyAdmissibleCount: 0 }],
+        }),
+        isProxy,
+      );
+
+      expect(result).toMatchObject({
+        ok: true,
+        comparison: { idleSlotMinutes: 0 },
+        replayedIdleSlotMinutes: 20,
+      });
+    });
   });
 });
 
