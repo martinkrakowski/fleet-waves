@@ -322,8 +322,11 @@ function causesOfRequest(request: LaneRunParkRequest): {
   if (request.causesState === undefined && request.causes === undefined) {
     return null;
   }
-  const stated = request.causesState ?? 'listed';
-  const state = (PARK_CAUSES_STATES as readonly string[]).includes(stated) ? stated : 'unreadable';
+  // Only an absent value (undefined) takes the default; an explicit null or any other value is stated and checked.
+  const stated: unknown = request.causesState === undefined ? 'listed' : request.causesState;
+  const state: ParkCausesState = typeof stated === 'string' && (PARK_CAUSES_STATES as readonly string[]).includes(stated)
+    ? (stated as ParkCausesState)
+    : 'unreadable';
   if (state !== 'listed') {
     return { state, causes: [], escalation: null };
   }

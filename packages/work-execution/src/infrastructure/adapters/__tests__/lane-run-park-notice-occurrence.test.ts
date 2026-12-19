@@ -136,6 +136,22 @@ describe('LaneRunParkNoticeAdapter park causes', () => {
     }
   });
 
+  it('reads an explicit null or an unknown word as the state as unreadable, and only an absent one as listed', async () => {
+    for (const causesState of [null, 'fine', 7, '', {}]) {
+      const { adapter, attention, questions } = adapterOf();
+      await adapter.recordParkAttention({ ...BLOCKER, causes: [CAUSE], causesState: causesState as never });
+      await adapter.askParkQuestion({ ...BLOCKER, causes: [CAUSE], causesState: causesState as never });
+      expect(String(attention[0]!['summary'])).toContain('causes: could not be read');
+      expect(String(attention[0]!['summary'])).not.toContain('edit-only-diff-findings');
+      expect(String(questions[0]!['body'])).toContain('causes: could not be read');
+      expect(String(questions[0]!['body'])).not.toContain('- cause:');
+    }
+    // An absent state with causes is the one case that lists them.
+    const absent = adapterOf();
+    await absent.adapter.recordParkAttention({ ...BLOCKER, causes: [CAUSE] });
+    expect(String(absent.attention[0]!['summary'])).toContain('causes: collect/edit-only-diff-findings');
+  });
+
   it('names only an allow-listed escalation code and drops any other text', async () => {
     const { adapter, questions } = adapterOf();
     await adapter.askParkQuestion({ ...BLOCKER, causes: [], causesState: 'listed', escalation: 'prior-not-collected-or-cancelled' });
