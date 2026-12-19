@@ -75,6 +75,7 @@ export * from "./ReapZombiesPort.in-port.js";
 export * from "./ReconcileAttemptPort.in-port.js";
 export * from "./ReconcileOrphanPullRequestsPort.in-port.js";
 export * from "./RecordBriefReadPort.in-port.js";
+export * from "./RecordHostThrottleShadowPort.in-port.js";
 export * from "./RecordSeatCallPort.in-port.js";
 export * from "./RecordSeatObservationPort.in-port.js";
 export * from "./RecordShadowDayPort.in-port.js";
