@@ -12,6 +12,7 @@ import {
 import { LANE_RUN_STATES } from '../value-objects/LaneRunState.vo.js';
 import type {
   OrchestratorSnapshot,
+  OrchestratorSnapshotCapacity,
   OrchestratorSnapshotFinding,
   OrchestratorSnapshotRun,
   OrchestratorSnapshotUnit,
@@ -19,6 +20,7 @@ import type {
 import {
   DEFAULT_ORCHESTRATOR_TICK_CAPS,
   ORCHESTRATOR_ACTION_FACTS,
+  ORCHESTRATOR_TICK_TOTAL_CAP,
   evaluateProposals,
   type OrchestratorFact,
   type OrchestratorPolicyActionKind,
@@ -33,6 +35,7 @@ const RUN_ID = `run-${'A'.repeat(26)}`;
 const SECOND_RUN_ID = `run-${'B'.repeat(26)}`;
 const PARKED_RUN_ID = `run-${'C'.repeat(26)}`;
 const TERMINAL_RUN_ID = `run-${'D'.repeat(26)}`;
+const THIRD_RUN_ID = `run-${'E'.repeat(26)}`;
 const WORK_ORDER_ID = 'wo-fleet-v2-lane-c-cb10-n26a';
 const VIA_WORK_ORDER_ID = 'wo-fleet-v2-ot-act-via-cb10-n26a';
 const INVALID_MODE = 'live' as unknown as OrchestratorTickMode;
@@ -50,6 +53,12 @@ function snapshot(overrides: Partial<OrchestratorSnapshot> = {}): OrchestratorSn
     sourcesUnavailable: [],
     truncated: false,
     dropped: 0,
+    ops: {
+      releaseRunning: false,
+      // Eight free lanes: the per-tick caps, not the capacity, decide the base
+      // rows that dispatch several lanes.
+      capacity: [{ host: 'host-a', lanesInUse: 0, lanesMax: 8, gateSlots: 4 }],
+    },
     ...overrides,
   };
 }
@@ -63,6 +72,11 @@ function run(overrides: Partial<OrchestratorSnapshotRun> = {}): OrchestratorSnap
     parkReason: null,
     ownerHold: false,
     prNumber: null,
+    minutesInState: 31,
+    minutesSinceActivity: 15,
+    stageLimitMinutes: 20,
+    pendingIntent: 'none',
+    stopMode: 'none',
     ...overrides,
   };
 }
@@ -151,36 +165,40 @@ function asInput(value: unknown): OrchestratorPolicyInput {
 
 describe('orchestrator proposal policy', () => {
   it('accepts each of the six proposal kinds against a ready snapshot', () => {
-    const result = evaluate(
-      [
-        dispatch('lane-ready'),
-        stop(RUN_ID),
-        resume(PARKED_RUN_ID),
-        close(WORK_ORDER_ID),
-        ack('finding-1'),
-        escalate('the owner must decide'),
-      ],
-      {
-        snapshot: snapshot({
-          units: readyUnits('lane-ready'),
-          runs: [
-            run({ runId: RUN_ID, workOrderId: 'wo-fleet-v2-lane-a-cb10-n26a', state: 'running' }),
-            run({
-              runId: PARKED_RUN_ID,
-              workOrderId: 'wo-fleet-v2-lane-b-cb10-n26a',
-              state: 'parked',
-              parkReason: 'stale-base',
-            }),
-            run({ runId: TERMINAL_RUN_ID, workOrderId: WORK_ORDER_ID, state: 'stopped' }),
-          ],
-          findings: [finding({ id: 'finding-1' })],
+    const proposals = [
+      dispatch('lane-ready'),
+      stop(RUN_ID),
+      resume(PARKED_RUN_ID),
+      close(WORK_ORDER_ID),
+      ack('finding-1'),
+      escalate('the owner must decide'),
+    ];
+    const ready = snapshot({
+      units: readyUnits('lane-ready'),
+      runs: [
+        run({ runId: RUN_ID, workOrderId: 'wo-fleet-v2-lane-a-cb10-n26a', state: 'running' }),
+        run({
+          runId: PARKED_RUN_ID,
+          workOrderId: 'wo-fleet-v2-lane-b-cb10-n26a',
+          state: 'parked',
+          parkReason: 'stale-base',
         }),
-      },
-    );
+        run({ runId: TERMINAL_RUN_ID, workOrderId: WORK_ORDER_ID, state: 'stopped' }),
+      ],
+      findings: [finding({ id: 'finding-1' })],
+    });
+    const results = proposals.map((proposal) => evaluate([proposal], { snapshot: ready }));
 
-    expect(codes(result)).toEqual(['accepted', 'accepted', 'accepted', 'accepted', 'accepted', 'accepted']);
-    expect(verdicts(result).map((entry) => entry.index)).toEqual([0, 1, 2, 3, 4, 5]);
-    expect(verdicts(result).every((entry) => entry.accepted)).toBe(true);
+    expect(results.map((result) => codes(result))).toEqual([
+      ['accepted'],
+      ['accepted'],
+      ['accepted'],
+      ['accepted'],
+      ['accepted'],
+      ['accepted'],
+    ]);
+    expect(results.flatMap((result) => verdicts(result)).map((entry) => entry.index)).toEqual([0, 0, 0, 0, 0, 0]);
+    expect(results.flatMap((result) => verdicts(result)).every((entry) => entry.accepted)).toBe(true);
   });
 
   it('refuses every dispatch while the conductor is halted', () => {
@@ -717,10 +735,10 @@ describe('orchestrator proposal policy', () => {
 
     it('lists the facts of every action in one table: dispatch needs units and runs, nothing else needs more than its list', () => {
       expect(ORCHESTRATOR_ACTION_FACTS).toEqual({
-        dispatch: ['units', 'runs'],
-        stop: ['runs'],
-        resume: ['runs'],
-        close: ['runs'],
+        dispatch: ['units', 'runs', 'release', 'capacity'],
+        stop: ['runs', 'release'],
+        resume: ['runs', 'release'],
+        close: ['runs', 'release'],
         ackFinding: ['findings'],
         escalateToOwner: [],
       });
@@ -730,7 +748,10 @@ describe('orchestrator proposal policy', () => {
       for (const kind of KINDS) {
         const { proposal, base } = known(kind);
         expect(codes(evaluate([proposal], { snapshot: base })), `${kind} known`).toEqual(['accepted']);
-        for (const fact of ORCHESTRATOR_ACTION_FACTS[kind]) {
+        for (const fact of ['runs', 'units', 'findings'] as const) {
+          if (!ORCHESTRATOR_ACTION_FACTS[kind].includes(fact)) {
+            continue;
+          }
           for (const column of ['unavailable', 'truncated', 'conflict'] as const) {
             const degraded = degrade(base, fact, column) as OrchestratorSnapshot;
             expect(codes(evaluate([proposal], { snapshot: degraded })), `${kind} ${fact} ${column}`).toEqual([
@@ -866,13 +887,22 @@ describe('orchestrator proposal policy', () => {
             parkReason: null,
             ownerHold: false,
             prNumber: null,
+            minutesInState: 31,
+            minutesSinceActivity: 15,
+            stageLimitMinutes: 20,
+            pendingIntent: 'none',
+            stopMode: 'none',
           })),
           crashedStarts: 0,
           openPrs: [],
           units: [{ lane: 'lane-ready', ready: true, hold: false, tier2: false, fableReviewedBrief: false }],
           findings: Array.from({ length: overrides.findings ?? 20 }, (_, index) => ({ id: `finding-${index}`, acked: false })),
           sourcesUnavailable: [],
-          ops: { dayState: 'd'.repeat(overrides.dayStateBytes ?? ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES) },
+          ops: {
+            releaseRunning: false,
+            capacity: [{ host: 'host-a', lanesInUse: 0, lanesMax: 2, gateSlots: 4 }],
+            dayState: 'd'.repeat(overrides.dayStateBytes ?? ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES),
+          },
         },
         types.isProxy,
       );
@@ -1016,6 +1046,650 @@ describe('orchestrator proposal policy', () => {
         caps,
       });
       expect(codes(capped)).toEqual(['accepted', 'duplicate-proposal', 'cap-exceeded']);
+    });
+  });
+  describe('operations facts, capacity, the tick cap and stuck stops', () => {
+    type OptionalRunFact =
+      'minutesInState' | 'minutesSinceActivity' | 'stageLimitMinutes' | 'pendingIntent' | 'stopMode';
+
+    function withoutOperations(): OrchestratorSnapshot {
+      const copy = { ...snapshot() };
+      delete copy.ops;
+      return copy;
+    }
+
+    function withoutRunFact(key: OptionalRunFact): OrchestratorSnapshotRun {
+      const copy: Partial<OrchestratorSnapshotRun> = { ...run() };
+      delete copy[key];
+      return copy as OrchestratorSnapshotRun;
+    }
+
+    function fourOperationsProposals(): readonly OrchestratorProposal[] {
+      return [dispatch('lane-a'), stop(RUN_ID), resume(PARKED_RUN_ID), close(WORK_ORDER_ID)];
+    }
+
+    function operationsSnapshot(
+      releaseRunning: boolean | null,
+      capacity: readonly OrchestratorSnapshotCapacity[] | null | undefined,
+    ): OrchestratorSnapshot {
+      return snapshot({
+        ops: { releaseRunning, capacity },
+        units: readyUnits('lane-a'),
+        runs: [
+          run({ runId: RUN_ID, workOrderId: 'wo-fleet-v2-lane-a-n1' }),
+          run({
+            runId: PARKED_RUN_ID,
+            workOrderId: 'wo-fleet-v2-lane-b-n1',
+            state: 'parked',
+            parkReason: 'stale-base',
+          }),
+          run({
+            runId: TERMINAL_RUN_ID,
+            workOrderId: WORK_ORDER_ID,
+            state: 'stopped',
+          }),
+        ],
+      });
+    }
+
+    it('refuses dispatch, stop, resume and close when the operations facts are absent', () => {
+      const result = evaluate(fourOperationsProposals(), {
+        snapshot: withoutOperations(),
+      });
+
+      expect(codes(result)).toEqual(['facts-unknown', 'facts-unknown', 'facts-unknown', 'facts-unknown']);
+    });
+
+    it('refuses dispatch, stop, resume and close when the release state is unknown', () => {
+      const capacity = [{ host: 'host-a', lanesInUse: 0, lanesMax: 2, gateSlots: 4 }];
+      const unknown = evaluate(fourOperationsProposals(), {
+        snapshot: operationsSnapshot(null, capacity),
+      });
+      expect(codes(unknown)).toEqual(['facts-unknown', 'facts-unknown', 'facts-unknown', 'facts-unknown']);
+
+      const running = evaluate([dispatch('lane-a')], {
+        snapshot: operationsSnapshot(true, capacity),
+      });
+      expect(codes(running)).toEqual(['facts-unknown']);
+    });
+
+    it('refuses a dispatch when every host is full and when the capacity is unknown', () => {
+      const full = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({
+          units: readyUnits('lane-a'),
+          ops: {
+            releaseRunning: false,
+            capacity: [
+              { host: 'host-a', lanesInUse: 2, lanesMax: 2, gateSlots: 4 },
+              { host: 'host-b', lanesInUse: 3, lanesMax: 3, gateSlots: 4 },
+            ],
+          },
+        }),
+      });
+      expect(codes(full)).toEqual(['no-capacity']);
+
+      const unknownCount = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({
+          units: readyUnits('lane-a'),
+          ops: {
+            releaseRunning: false,
+            capacity: [{ host: 'host-a', lanesInUse: null, lanesMax: 2, gateSlots: 4 }],
+          },
+        }),
+      });
+      expect(codes(unknownCount)).toEqual(['facts-unknown']);
+
+      const empty = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({
+          units: readyUnits('lane-a'),
+          ops: { releaseRunning: false, capacity: [] },
+        }),
+      });
+      expect(codes(empty)).toEqual(['facts-unknown']);
+
+      const free = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({
+          units: readyUnits('lane-a'),
+          ops: {
+            releaseRunning: false,
+            capacity: [
+              { host: 'host-a', lanesInUse: 2, lanesMax: 2, gateSlots: 0 },
+              { host: 'host-b', lanesInUse: 0, lanesMax: 1, gateSlots: 0 },
+            ],
+          },
+        }),
+      });
+      expect(codes(free)).toEqual(['accepted']);
+    });
+
+    it('counts the dispatches of this tick against the free lanes of the hosts', () => {
+      const oneFreeLane = snapshot({
+        units: readyUnits('lane-a', 'lane-b'),
+        ops: {
+          releaseRunning: false,
+          capacity: [{ host: 'host-a', lanesInUse: 1, lanesMax: 2, gateSlots: 4 }],
+        },
+      });
+      expect(codes(evaluate([dispatch('lane-a'), dispatch('lane-b')], { snapshot: oneFreeLane }))).toEqual([
+        'accepted',
+        'no-capacity',
+      ]);
+
+      const twoFreeLanes = snapshot({
+        units: readyUnits('lane-a', 'lane-b'),
+        ops: {
+          releaseRunning: false,
+          capacity: [
+            { host: 'host-a', lanesInUse: 1, lanesMax: 2, gateSlots: 4 },
+            { host: 'host-b', lanesInUse: 0, lanesMax: 1, gateSlots: 4 },
+          ],
+        },
+      });
+      expect(codes(evaluate([dispatch('lane-a'), dispatch('lane-b')], { snapshot: twoFreeLanes }))).toEqual([
+        'accepted',
+        'accepted',
+      ]);
+    });
+
+    it('counts each host only once, so a duplicate host does not inflate the free-lane pool', () => {
+      const duplicateHost = snapshot({
+        units: readyUnits('lane-a', 'lane-b'),
+        ops: {
+          releaseRunning: false,
+          // host-a appears twice, each claiming one free lane. The host has only
+          // one free lane, so the second dispatch must be refused.
+          capacity: [
+            { host: 'host-a', lanesInUse: 0, lanesMax: 1, gateSlots: 4 },
+            { host: 'host-a', lanesInUse: 0, lanesMax: 1, gateSlots: 4 },
+          ],
+        },
+      });
+      expect(
+        codes(evaluate([dispatch('lane-a'), dispatch('lane-b')], { snapshot: duplicateHost })),
+      ).toEqual(['accepted', 'no-capacity']);
+    });
+
+    it('never lets an unknown operations fact explain a loss of another list', () => {
+      const lostRun = snapshot({
+        dropped: 1,
+        runsOmitted: 0,
+        unitsOmitted: 0,
+        findingsOmitted: 0,
+        prsOmitted: 0,
+        units: readyUnits('lane-a'),
+        ops: { releaseRunning: false, capacity: null },
+        runs: [
+          run({ runId: TERMINAL_RUN_ID, workOrderId: WORK_ORDER_ID, state: 'stopped' }),
+          run({ runId: RUN_ID, workOrderId: null, state: 'running' }),
+        ],
+      });
+      // The close depends on the runs and the release state, both known here:
+      // the lost work-order id of the active run is accounted for by nothing,
+      // so the runs are cut and the close is refused.
+      expect(codes(evaluate([close(WORK_ORDER_ID)], { snapshot: lostRun }))).toEqual(['snapshot-truncated']);
+      // The dispatch depends on the unknown capacity fact, so the loss is
+      // accounted for by it and the dispatch is refused for the unknown fact.
+      expect(codes(evaluate([dispatch('lane-a')], { snapshot: lostRun }))).toEqual(['facts-unknown']);
+      // A known capacity leaves the loss unexplained for every action.
+      const knownCapacity = {
+        ...lostRun,
+        ops: { releaseRunning: false, capacity: [{ host: 'host-a', lanesInUse: 0, lanesMax: 1, gateSlots: 4 }] },
+      };
+      expect(codes(evaluate([close(WORK_ORDER_ID)], { snapshot: knownCapacity }))).toEqual(['snapshot-truncated']);
+      expect(codes(evaluate([dispatch('lane-a')], { snapshot: knownCapacity }))).toEqual(['snapshot-truncated']);
+    });
+
+    it('refuses the sixth accepted proposal of a tick and counts only accepted ones', () => {
+      expect(ORCHESTRATOR_TICK_TOTAL_CAP).toBe(5);
+      const result = evaluate(
+        [
+          dispatch('lane-a'),
+          dispatch('lane-b'),
+          stop(RUN_ID),
+          resume(PARKED_RUN_ID),
+          dispatch('lane-unknown'),
+          ack('finding-1'),
+          escalate('the owner must decide'),
+        ],
+        {
+          snapshot: snapshot({
+            units: readyUnits('lane-a', 'lane-b'),
+            runs: [
+              run({ runId: RUN_ID, workOrderId: 'wo-fleet-v2-lane-c-n1' }),
+              run({
+                runId: PARKED_RUN_ID,
+                workOrderId: 'wo-fleet-v2-lane-d-n1',
+                state: 'parked',
+                parkReason: 'stale-base',
+              }),
+            ],
+            findings: [finding()],
+          }),
+        },
+      );
+
+      expect(codes(result)).toEqual([
+        'accepted',
+        'accepted',
+        'accepted',
+        'accepted',
+        'unknown-id',
+        'accepted',
+        'total-cap-exceeded',
+      ]);
+    });
+
+    it('refuses to stop a run whose time in state, limit or activity is unknown', () => {
+      for (const key of ['minutesInState', 'minutesSinceActivity', 'stageLimitMinutes'] as const) {
+        const absent = evaluate([stop(RUN_ID)], {
+          snapshot: snapshot({ runs: [withoutRunFact(key)] }),
+        });
+        expect(codes(absent), `${key} absent`).toEqual(['facts-unknown']);
+
+        const nullValue = evaluate([stop(RUN_ID)], {
+          snapshot: snapshot({ runs: [run({ [key]: null })] }),
+        });
+        expect(codes(nullValue), `${key} null`).toEqual(['facts-unknown']);
+      }
+    });
+
+    it('refuses to stop a run whose pending intent or stop mode is unknown', () => {
+      for (const key of ['pendingIntent', 'stopMode'] as const) {
+        const absent = evaluate([stop(RUN_ID)], {
+          snapshot: snapshot({ runs: [withoutRunFact(key)] }),
+        });
+        expect(codes(absent), `${key} absent`).toEqual(['facts-unknown']);
+
+        const nullValue = evaluate([stop(RUN_ID)], {
+          snapshot: snapshot({ runs: [run({ [key]: null })] }),
+        });
+        expect(codes(nullValue), `${key} null`).toEqual(['facts-unknown']);
+      }
+
+      for (const stopMode of ['graceful', 'force'] as const) {
+        const result = evaluate([stop(RUN_ID)], {
+          snapshot: snapshot({ runs: [run({ stopMode })] }),
+        });
+        expect(codes(result), stopMode).toEqual(['run-not-stoppable']);
+      }
+    });
+
+    it('refuses to stop a run that is within its limit, only just over it, or still active, and accepts one that is over 1.5 times its limit and idle', () => {
+      const within = evaluate([stop(RUN_ID)], {
+        snapshot: snapshot({
+          runs: [run({ minutesInState: 20, stageLimitMinutes: 20 })],
+        }),
+      });
+      expect(codes(within)).toEqual(['not-stuck']);
+
+      const justOver = evaluate([stop(RUN_ID)], {
+        snapshot: snapshot({
+          runs: [run({ minutesInState: 21, stageLimitMinutes: 20 })],
+        }),
+      });
+      expect(codes(justOver)).toEqual(['not-stuck']);
+
+      const active = evaluate([stop(RUN_ID)], {
+        snapshot: snapshot({
+          runs: [run({ minutesInState: 40, minutesSinceActivity: 14 })],
+        }),
+      });
+      expect(codes(active)).toEqual(['run-active']);
+
+      const wellOver = evaluate([stop(RUN_ID)], {
+        snapshot: snapshot({
+          runs: [run({ minutesInState: 31, minutesSinceActivity: 15 })],
+        }),
+      });
+      expect(codes(wellOver)).toEqual(['accepted']);
+    });
+
+    it('lets a stop of a terminal run with a pull request skip the stuck check', () => {
+      const terminal = evaluate([stop(RUN_ID)], {
+        snapshot: snapshot({
+          runs: [
+            run({
+              state: 'stopped',
+              prNumber: 42,
+              minutesInState: null,
+              minutesSinceActivity: null,
+              stageLimitMinutes: null,
+            }),
+          ],
+        }),
+      });
+      expect(codes(terminal)).toEqual(['accepted']);
+
+      const parked = evaluate([stop(RUN_ID)], {
+        snapshot: snapshot({
+          runs: [run({ state: 'parked', parkReason: 'stale-base' })],
+        }),
+      });
+      expect(codes(parked)).toEqual(['run-not-stoppable']);
+    });
+
+    it('reports exactly one code for a proposal in the fixed order of precedence', () => {
+      const modeFirst = evaluate([dispatch('lane-a')], {
+        mode: INVALID_MODE,
+        snapshot: { ...withoutOperations(), halt: 'halted' },
+      });
+      expect(codes(modeFirst)).toEqual(['mode-invalid']);
+
+      const sourceFirst = evaluate([dispatch('lane-a')], {
+        snapshot: {
+          ...withoutOperations(),
+          halt: 'halted',
+          sourcesUnavailable: ['units'],
+        },
+      });
+      expect(codes(sourceFirst)).toEqual(['source-unavailable']);
+
+      const factsFirst = evaluate([dispatch('lane-a')], {
+        snapshot: { ...withoutOperations(), halt: 'halted' },
+      });
+      expect(codes(factsFirst)).toEqual(['facts-unknown']);
+
+      const haltFirst = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({ halt: 'halted', units: readyUnits('lane-a') }),
+      });
+      expect(codes(haltFirst)).toEqual(['halted']);
+    });
+
+    it('keeps the base unit rows accepted once their fixtures carry the operations facts', () => {
+      const proposals = [
+        dispatch('lane-ready'),
+        stop(RUN_ID),
+        resume(PARKED_RUN_ID),
+        close(WORK_ORDER_ID),
+        ack('finding-1'),
+        escalate('the owner must decide'),
+      ];
+      const ready = snapshot({
+        units: readyUnits('lane-ready'),
+        runs: [
+          run({ runId: RUN_ID, workOrderId: 'wo-fleet-v2-lane-a-n1' }),
+          run({
+            runId: PARKED_RUN_ID,
+            workOrderId: 'wo-fleet-v2-lane-b-n1',
+            state: 'parked',
+            parkReason: 'stale-base',
+          }),
+          run({
+            runId: TERMINAL_RUN_ID,
+            workOrderId: WORK_ORDER_ID,
+            state: 'stopped',
+          }),
+        ],
+        findings: [finding()],
+      });
+      const results = proposals.map((proposal) => evaluate([proposal], { snapshot: ready }));
+
+      expect(results.map((result) => codes(result))).toEqual([
+        ['accepted'],
+        ['accepted'],
+        ['accepted'],
+        ['accepted'],
+        ['accepted'],
+        ['accepted'],
+      ]);
+    });
+
+    it('extends the base fact table instead of adding a second one', () => {
+      expect(ORCHESTRATOR_ACTION_FACTS).toEqual({
+        dispatch: ['units', 'runs', 'release', 'capacity'],
+        stop: ['runs', 'release'],
+        resume: ['runs', 'release'],
+        close: ['runs', 'release'],
+        ackFinding: ['findings'],
+        escalateToOwner: [],
+      });
+      expect(Object.keys(ORCHESTRATOR_ACTION_FACTS)).toHaveLength(6);
+    });
+
+    it('decides a proposal list against a real snapshot built by buildOrchestratorSnapshot', () => {
+      const build = (
+        releaseRunning: boolean,
+        lanesInUse: number,
+        extraRuns: readonly unknown[] = [],
+      ): OrchestratorSnapshot => {
+        const result = buildOrchestratorSnapshot(
+          {
+            takenAt: '2026-12-18T12:00:00.000Z',
+            halt: 'clear',
+            runs: [
+              {
+                runId: RUN_ID,
+                workOrderId: 'wo-fleet-v2-lane-a-n1',
+                state: 'running',
+                round: 0,
+                parkReason: null,
+                ownerHold: false,
+                prNumber: null,
+                minutesInState: 31,
+                minutesSinceActivity: 15,
+                stageLimitMinutes: 20,
+                pendingIntent: 'none',
+                stopMode: 'none',
+              },
+              {
+                runId: SECOND_RUN_ID,
+                workOrderId: 'wo-fleet-v2-lane-b-n1',
+                state: 'running',
+                round: 0,
+                parkReason: null,
+                ownerHold: false,
+                prNumber: null,
+                minutesInState: 31,
+                minutesSinceActivity: 15,
+                stageLimitMinutes: 20,
+                pendingIntent: 'none',
+                stopMode: 'none',
+              },
+              {
+                runId: THIRD_RUN_ID,
+                workOrderId: 'wo-fleet-v2-lane-c-n1',
+                state: 'running',
+                round: 0,
+                parkReason: null,
+                ownerHold: false,
+                prNumber: null,
+                minutesInState: 20,
+                minutesSinceActivity: 15,
+                stageLimitMinutes: 20,
+                pendingIntent: 'none',
+                stopMode: 'none',
+              },
+              ...extraRuns,
+            ],
+            crashedStarts: 0,
+            openPrs: [],
+            units: [
+              {
+                lane: 'lane-ready',
+                ready: true,
+                hold: false,
+                tier2: false,
+                fableReviewedBrief: false,
+              },
+              {
+                lane: 'lane-second',
+                ready: true,
+                hold: false,
+                tier2: false,
+                fableReviewedBrief: false,
+              },
+            ],
+            findings: [
+              { id: 'finding-1', acked: false },
+              { id: 'finding-2', acked: false },
+            ],
+            sourcesUnavailable: [],
+            ops: {
+              releaseRunning,
+              capacity: [{ host: 'host-a', lanesInUse, lanesMax: 2, gateSlots: 4 }],
+            },
+          },
+          types.isProxy,
+        );
+        if (!result.ok) {
+          throw new Error('the builder refused its input');
+        }
+        return result.snapshot;
+      };
+
+      const known = build(false, 0);
+      expect(
+        codes(
+          evaluate(
+            [
+              dispatch('lane-ready'),
+              dispatch('lane-second'),
+              stop(RUN_ID),
+              stop(SECOND_RUN_ID),
+              stop(THIRD_RUN_ID),
+              ack('finding-1'),
+              ack('finding-2'),
+            ],
+            { snapshot: known },
+          ),
+        ),
+      ).toEqual(['accepted', 'accepted', 'accepted', 'accepted', 'not-stuck', 'accepted', 'total-cap-exceeded']);
+
+      const releaseUnknown = build(true, 0);
+      expect(
+        codes(
+          evaluate([dispatch('lane-ready'), stop(RUN_ID)], {
+            snapshot: releaseUnknown,
+          }),
+        ),
+      ).toEqual(['facts-unknown', 'facts-unknown']);
+
+      const full = build(false, 2);
+      expect(codes(evaluate([dispatch('lane-ready')], { snapshot: full }))).toEqual(['no-capacity']);
+    });
+  });
+
+  describe('hostile operations input', () => {
+    it('refuses malformed operations and run facts instead of reading them as known', () => {
+      const malformedSnapshots: OrchestratorSnapshot[] = [
+        { ...snapshot(), ops: 7 } as unknown as OrchestratorSnapshot,
+        {
+          ...snapshot(),
+          ops: { releaseRunning: false, capacity: {} },
+        } as unknown as OrchestratorSnapshot,
+        {
+          ...snapshot(),
+          ops: {
+            releaseRunning: false,
+            capacity: { 0: { host: 'host-a', lanesInUse: 0, lanesMax: 1 }, length: 1 },
+          },
+        } as unknown as OrchestratorSnapshot,
+        {
+          ...snapshot(),
+          ops: {
+            releaseRunning: false,
+            capacity: [{ host: 'host-a', lanesInUse: 'one', lanesMax: 2 }],
+          },
+        } as unknown as OrchestratorSnapshot,
+      ];
+      for (const malformed of malformedSnapshots) {
+        expect(evaluate([dispatch('lane-a')], { snapshot: malformed })).toEqual({
+          ok: false,
+          reason: 'malformed-input',
+        });
+      }
+
+      for (const malformedRun of [
+        run({ minutesInState: 'many' as unknown as number }),
+        run({ pendingIntent: 'later' as unknown as 'none' }),
+        run({ stopMode: 'later' as unknown as 'none' }),
+      ]) {
+        expect(
+          evaluate([stop(RUN_ID)], {
+            snapshot: snapshot({ runs: [malformedRun] }),
+          }),
+        ).toEqual({
+          ok: false,
+          reason: 'malformed-input',
+        });
+      }
+    });
+
+    it('refuses an accessor, Proxy, prototype-polluting key, array hole or enormous capacity list', () => {
+      let getterRan = false;
+      const accessor = {
+        get releaseRunning(): boolean {
+          getterRan = true;
+          return false;
+        },
+        capacity: [],
+      };
+      const accessorResult = evaluateProposals(
+        asInput({
+          proposals: [dispatch('lane-a')],
+          snapshot: snapshot({
+            ops: accessor as unknown as OrchestratorSnapshot['ops'],
+          }),
+          mode: 'shadow',
+          caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+        }),
+        types.isProxy,
+      );
+      expect(accessorResult).toEqual({ ok: false, reason: 'malformed-input' });
+      expect(getterRan).toBe(false);
+
+      const proxied = evaluateProposals(
+        asInput({
+          proposals: [dispatch('lane-a')],
+          snapshot: snapshot({
+            ops: new Proxy({ releaseRunning: false, capacity: [] }, {}),
+          }),
+          mode: 'shadow',
+          caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+        }),
+        types.isProxy,
+      );
+      expect(proxied).toEqual({ ok: false, reason: 'malformed-input' });
+
+      const polluting = { releaseRunning: false, capacity: [] } as Record<string, unknown>;
+      Object.defineProperty(polluting, '__proto__', {
+        value: { polluted: true },
+        enumerable: true,
+      });
+      const pollutedResult = evaluateProposals(
+        asInput({
+          proposals: [dispatch('lane-a')],
+          snapshot: snapshot({
+            ops: polluting as unknown as OrchestratorSnapshot['ops'],
+          }),
+          mode: 'shadow',
+          caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+        }),
+        types.isProxy,
+      );
+      expect(pollutedResult).toEqual({ ok: false, reason: 'malformed-input' });
+
+      const hole = new Array(1);
+      const holeResult = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({
+          ops: {
+            releaseRunning: false,
+            capacity: hole,
+          } as unknown as OrchestratorSnapshot['ops'],
+        }),
+      });
+      expect(holeResult).toEqual({ ok: false, reason: 'malformed-input' });
+
+      const enormous = new Array(100_000);
+      const enormousResult = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({
+          ops: {
+            releaseRunning: false,
+            capacity: enormous,
+          } as unknown as OrchestratorSnapshot['ops'],
+        }),
+      });
+      expect(enormousResult).toEqual({ ok: false, reason: 'malformed-input' });
     });
   });
 });
