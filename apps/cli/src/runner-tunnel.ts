@@ -156,6 +156,72 @@ function isExecutableRegularFile(path: string): boolean {
   }
 }
 
+/** The pre-spawn probe's answer: somebody's forward, a free port, or a probe that threw. */
+type PreSpawnProbe = 'listening' | 'closed' | 'error';
+
+/** Whether the ssh target may be handed to `ssh`: not blank, not an option. */
+function isUsableTarget(host: string): boolean {
+  return host !== '' && isUsableSshHost(host);
+}
+
+/**
+ * The pre-spawn probe: an already-listening dial port belongs to somebody
+ * else, a closed port is ours to open, and a throwing probe is a start
+ * failure (nothing is spawned yet).
+ */
+async function probeBeforeSpawn(
+  isPortListening: (port: number) => Promise<boolean>,
+  dial: number,
+): Promise<PreSpawnProbe> {
+  try {
+    return (await isPortListening(dial)) ? 'listening' : 'closed';
+  } catch {
+    return 'error';
+  }
+}
+
+/** The `ssh -N -L` argument list of one forward. */
+function buildSshForwardArgv(sshBinary: string, dial: number, remote: number, host: string): string[] {
+  return [
+    sshBinary,
+    '-N',
+    '-o',
+    'ExitOnForwardFailure=yes',
+    '-o',
+    'BatchMode=yes',
+    '-o',
+    'ConnectTimeout=15',
+    // Keepalives: a released forward whose connection silently dies must exit,
+    // so the port is freed and the next driver opens a fresh forward.
+    '-o',
+    'ServerAliveInterval=30',
+    '-o',
+    'ServerAliveCountMax=3',
+    '-L',
+    `127.0.0.1:${dial}:127.0.0.1:${remote}`,
+    '--',
+    host,
+  ];
+}
+
+/** The spawned child, or null when the spawn itself failed. */
+function spawnTunnelChild(spawner: TunnelSpawner, argv: readonly string[]): TunnelChild | null {
+  try {
+    return spawner(argv);
+  } catch {
+    return null;
+  }
+}
+
+/** Stops a child that never opened its forward and waits for its exit. */
+async function cleanupUnopenedChild(child: TunnelChild, isExited: () => boolean): Promise<void> {
+  if (isExited()) {
+    return;
+  }
+  child.stop();
+  await child.exited;
+}
+
 /**
  * The one runner tunnel of the driver's lifetime. State: at most one owned
  * child at a time; `stop` is idempotent and a no-op when nothing is owned.
@@ -256,6 +322,56 @@ export class RunnerTunnelAdapter implements RunnerTunnelPort {
     return this.hostName !== undefined ? new Set([this.hostName]) : null;
   }
 
+  /** The remote port this forward points at; an override's dial port pairs with its predecessor. */
+  private remotePortFor(dial: number): number {
+    if (this.dialPortOverride !== undefined) {
+      return dial - 1;
+    }
+    return this.remotePort as number;
+  }
+
+  /** The outcome when the child exited: the other driver's forward answers, or the start failed. */
+  private async outcomeAfterChildExit(dial: number): Promise<RunnerTunnelStartOutcome> {
+    return (await this.answersQuietly(dial)) ? 'already-listening' : 'failed';
+  }
+
+  /**
+   * The bounded wait for the forward to open: it polls the dial port until
+   * the deadline passes, the child exits, or the port answers.
+   */
+  private async waitForTunnelOpen(
+    dial: number,
+    isExited: () => boolean,
+    onOpened: () => void,
+  ): Promise<RunnerTunnelStartOutcome> {
+    const deadline = Date.now() + this.waitMs;
+    while (Date.now() < deadline) {
+      if (isExited()) {
+        // Our child lost the bind (ExitOnForwardFailure): another driver may
+        // have opened the same forward a moment earlier. Use it, unowned.
+        return this.outcomeAfterChildExit(dial);
+      }
+      if (!(await this.isPortListening(dial))) {
+        await this.sleep(this.pollMs);
+        continue;
+      }
+      // The child may have died while the probe ran, and that probe may have
+      // reached the child itself: probe again; a port still answering is
+      // someone else's forward, used without ownership.
+      if (isExited()) {
+        return this.outcomeAfterChildExit(dial);
+      }
+      onOpened();
+      return 'opened';
+    }
+    return 'failed';
+  }
+
+  /** Whether the failing tunnel still owns the child it must clean up. */
+  private ownsUnopenedChild(child: TunnelChild, opened: boolean): boolean {
+    return !opened && this.child === child;
+  }
+
   private async openTunnel(
     handlers: {
       readonly onEarlyExit?: () => void;
@@ -272,47 +388,22 @@ export class RunnerTunnelAdapter implements RunnerTunnelPort {
     // An explicit but unusable target is a refusal, not an absence: it fails
     // the start (the conductor prints its fixed failure line) and spawns
     // nothing — a `-oProxyCommand=…` host must never reach the spawner.
-    if (host === '' || !isUsableSshHost(host)) {
+    if (!isUsableTarget(host)) {
       return 'failed';
     }
     // An already-listening dial port is somebody else's tunnel: open nothing
     // and take no ownership.
-    try {
-      if (await this.isPortListening(dial)) {
-        return 'already-listening';
-      }
-    } catch {
-      // Nothing is spawned yet, so a throwing probe is simply a start failure.
-      return 'failed';
+    const probe = await probeBeforeSpawn(this.isPortListening, dial);
+    if (probe !== 'closed') {
+      return probe === 'listening' ? 'already-listening' : 'failed';
     }
-    const remote = this.dialPortOverride !== undefined ? dial - 1 : (this.remotePort as number);
+    const remote = this.remotePortFor(dial);
     const sshBinary = resolveSshBinary(this.sshCandidates, this.isExecutable);
     if (sshBinary === undefined) {
       return 'failed';
     }
-    let child: TunnelChild;
-    try {
-      child = this.spawner([
-        sshBinary,
-        '-N',
-        '-o',
-        'ExitOnForwardFailure=yes',
-        '-o',
-        'BatchMode=yes',
-        '-o',
-        'ConnectTimeout=15',
-        // Keepalives: a released forward whose connection silently dies must exit,
-        // so the port is freed and the next driver opens a fresh forward.
-        '-o',
-        'ServerAliveInterval=30',
-        '-o',
-        'ServerAliveCountMax=3',
-        '-L',
-        `127.0.0.1:${dial}:127.0.0.1:${remote}`,
-        '--',
-        host,
-      ]);
-    } catch {
+    const child = spawnTunnelChild(this.spawner, buildSshForwardArgv(sshBinary, dial, remote, host));
+    if (child === null) {
       return 'failed';
     }
     let exited = false;
@@ -333,37 +424,17 @@ export class RunnerTunnelAdapter implements RunnerTunnelPort {
       }
     });
     try {
-      const deadline = Date.now() + this.waitMs;
-      while (Date.now() < deadline) {
-        if (exited) {
-          // Our child lost the bind (ExitOnForwardFailure): another driver may
-          // have opened the same forward a moment earlier. Use it, unowned.
-          return (await this.answersQuietly(dial)) ? 'already-listening' : 'failed';
-        }
-        if (await this.isPortListening(dial)) {
-          // The child may have died while the probe ran, and that probe may have
-          // reached the child itself: probe again; a port still answering is
-          // someone else's forward, used without ownership.
-          if (exited) {
-            return (await this.answersQuietly(dial)) ? 'already-listening' : 'failed';
-          }
-          opened = true;
-          return 'opened';
-        }
-        await this.sleep(this.pollMs);
-      }
-      return 'failed';
+      return await this.waitForTunnelOpen(dial, () => exited, () => {
+        opened = true;
+      });
     } catch {
       // A throwing probe or sleep must not leave the child running.
       return 'failed';
     } finally {
       // An opened tunnel keeps its child; only the failure paths clean up.
-      if (!opened && this.child === child) {
+      if (this.ownsUnopenedChild(child, opened)) {
         this.child = null;
-        if (!exited) {
-          child.stop();
-          await child.exited;
-        }
+        await cleanupUnopenedChild(child, () => exited);
       }
     }
   }
@@ -394,6 +465,185 @@ export class RunnerTunnelAdapter implements RunnerTunnelPort {
 /** The member cap: a bound on the constructor's validation cost, O(members.length). */
 const MAX_TUNNEL_MEMBERS = 1024;
 
+/** Whether a member slot holds an accessor; a getter is never invoked, it is refused. */
+function isAccessorDescriptor(descriptor: PropertyDescriptor | undefined): boolean {
+  return descriptor !== undefined && (descriptor.get !== undefined || descriptor.set !== undefined);
+}
+
+/**
+ * The accepted members shape: a real (non-Proxy) array with a plain
+ * `Array.prototype` and at most `MAX_TUNNEL_MEMBERS` entries.
+ */
+function assertPlainMemberArray(members: readonly RunnerTunnelAdapter[]): void {
+  // `types.isProxy` is checked before anything else: it never runs a trap and
+  // answers true for a revoked Proxy, whose `Array.isArray` would throw. A
+  // Proxy can also lie through `getPrototypeOf`, so it is refused outright.
+  if (types.isProxy(members)) {
+    throw new TypeError('RunnerTunnelSetAdapter: members must not be a Proxy');
+  }
+  if (!Array.isArray(members)) {
+    throw new TypeError('RunnerTunnelSetAdapter: members must be an array');
+  }
+  // Proxy guard: a plain Array prototype is the only accepted shape, so a
+  // Proxy-wrapped array (whose traps `Object.keys`, descriptor checks and
+  // element reads would otherwise invoke) is refused here.
+  const proto = Object.getPrototypeOf(members);
+  if (proto !== Array.prototype) {
+    throw new TypeError('RunnerTunnelSetAdapter: members must be a plain array');
+  }
+  if (members.length > MAX_TUNNEL_MEMBERS) {
+    throw new TypeError(`RunnerTunnelSetAdapter: more than ${MAX_TUNNEL_MEMBERS} members`);
+  }
+}
+
+/** The first pass: the slot at `index` holds a real, non-Proxy adapter. */
+function assertValidatedMemberElement(members: readonly RunnerTunnelAdapter[], index: number): void {
+  if (!(index in members)) {
+    throw new TypeError(`RunnerTunnelSetAdapter: hole at index ${index}`);
+  }
+  const descriptor = Object.getOwnPropertyDescriptor(members, index);
+  if (isAccessorDescriptor(descriptor)) {
+    throw new TypeError(`RunnerTunnelSetAdapter: accessor at index ${index}`);
+  }
+  if (types.isProxy(descriptor?.value)) {
+    throw new TypeError(`RunnerTunnelSetAdapter: member at index ${index} must not be a Proxy`);
+  }
+  if (!(descriptor?.value instanceof RunnerTunnelAdapter)) {
+    throw new TypeError(`RunnerTunnelSetAdapter: member at index ${index} is not a RunnerTunnelAdapter`);
+  }
+}
+
+/** The second pass: the copy reads the descriptor again and re-verifies it. */
+function readCopiedMemberElement(members: readonly RunnerTunnelAdapter[], index: number): RunnerTunnelAdapter {
+  const descriptor = Object.getOwnPropertyDescriptor(members, index);
+  if (
+    descriptor === undefined ||
+    descriptor.get !== undefined ||
+    descriptor.set !== undefined ||
+    types.isProxy(descriptor.value) ||
+    !(descriptor.value instanceof RunnerTunnelAdapter)
+  ) {
+    throw new TypeError(`RunnerTunnelSetAdapter: member at index ${index} changed during validation`);
+  }
+  return descriptor.value;
+}
+
+/**
+ * The constructor's validation: a dense, plain, non-Proxy array of real
+ * adapters, copied from its own descriptors.
+ */
+function validateAndCopyMembers(members: readonly RunnerTunnelAdapter[]): RunnerTunnelAdapter[] {
+  try {
+    assertPlainMemberArray(members);
+    for (let i = 0; i < members.length; i += 1) {
+      assertValidatedMemberElement(members, i);
+    }
+    // Copy from the validated descriptors, never by index read (a Proxy's
+    // `get` trap stays uninvoked and cannot substitute an unchecked member).
+    const copy: RunnerTunnelAdapter[] = [];
+    for (let i = 0; i < members.length; i += 1) {
+      copy.push(readCopiedMemberElement(members, i));
+    }
+    return copy;
+  } catch (error: unknown) {
+    if (error instanceof TypeError) {
+      throw error;
+    }
+    // A hostile trap (getPrototypeOf, has, getOwnPropertyDescriptor, get)
+    // threw: refuse the input as a TypeError instead of letting it escape.
+    throw new TypeError('RunnerTunnelSetAdapter: hostile members input');
+  }
+}
+
+/**
+ * Whether every member would bind its own dial port: a broken member (a
+ * throwing `resolvedDialPort`) or two members aimed at the same port refuses
+ * the whole start before anything spawns.
+ */
+function hasDistinctMemberDialPorts(members: readonly RunnerTunnelAdapter[]): boolean {
+  const seenPorts = new Set<number>();
+  for (const member of members) {
+    let dial: number | null;
+    try {
+      dial = member.resolvedDialPort();
+    } catch {
+      return false;
+    }
+    if (dial === null) {
+      continue;
+    }
+    if (seenPorts.has(dial)) {
+      return false;
+    }
+    seenPorts.add(dial);
+  }
+  return true;
+}
+
+/**
+ * IH1b: an optional member that exits early is dropped from the up-set; a
+ * required member never is (its host stays reported as up — `ocm-run`
+ * reopens its own forward, exactly like the single adapter).
+ */
+function createMemberEarlyExitHandler(
+  member: RunnerTunnelAdapter,
+  up: Set<string>,
+  onEarlyExit?: () => void,
+): { readonly onEarlyExit: () => void } {
+  return {
+    onEarlyExit: () => {
+      if (member.optional === true && member.hostName !== undefined) {
+        up.delete(member.hostName);
+      }
+      onEarlyExit?.();
+    },
+  };
+}
+
+/** One member's start: a member that throws is a member that failed. */
+async function runMemberEnsureTunnel(
+  member: RunnerTunnelAdapter,
+  memberHandlers: { readonly onEarlyExit: () => void },
+): Promise<RunnerTunnelStartOutcome> {
+  try {
+    return await member.ensureTunnel(memberHandlers);
+  } catch {
+    return 'failed';
+  }
+}
+
+/**
+ * IH1b: an optional member's failure names its host key once and skips the
+ * member; the members already opened keep running. The callback is
+ * reporting, never an owner of the start: a throwing report must neither
+ * reject the start nor orphan an earlier member's child, so it is caught and
+ * the skip proceeds.
+ */
+function reportOptionalMemberFailure(
+  hostName: string | undefined,
+  onOptionalFailed?: (hostName: string) => void,
+): void {
+  if (hostName === undefined) {
+    return;
+  }
+  try {
+    onOptionalFailed?.(hostName);
+  } catch {
+    // Swallowed: the report failed, the skip did not.
+  }
+}
+
+/** The set's outcome: an opened forward wins over an already-listening one. */
+function summarizeSetOutcome(opened: number, listening: number): RunnerTunnelStartOutcome {
+  if (opened > 0) {
+    return 'opened';
+  }
+  if (listening > 0) {
+    return 'already-listening';
+  }
+  return 'not-applicable';
+}
+
 /**
  * G2: every `ssh` `opencode` `lane-runner` host of a v2 installation gets one
  * `ssh -N -L` forward, not only the selected one. The members arrive already
@@ -413,66 +663,7 @@ export class RunnerTunnelSetAdapter implements RunnerTunnelPort {
     // read through its own property descriptor (a getter is never invoked).
     // Any hostile trap the validation touches refuses the input as a
     // TypeError instead of escaping.
-    // `types.isProxy` is checked before anything else: it never runs a trap and
-    // answers true for a revoked Proxy, whose `Array.isArray` would throw. A
-    // Proxy can also lie through `getPrototypeOf`, so it is refused outright.
-    if (types.isProxy(members)) {
-      throw new TypeError('RunnerTunnelSetAdapter: members must not be a Proxy');
-    }
-    if (!Array.isArray(members)) {
-      throw new TypeError('RunnerTunnelSetAdapter: members must be an array');
-    }
-    try {
-      // Proxy guard: a plain Array prototype is the only accepted shape, so a
-      // Proxy-wrapped array (whose traps `Object.keys`, descriptor checks and
-      // element reads would otherwise invoke) is refused here.
-      const proto = Object.getPrototypeOf(members);
-      if (proto !== Array.prototype) {
-        throw new TypeError('RunnerTunnelSetAdapter: members must be a plain array');
-      }
-      if (members.length > MAX_TUNNEL_MEMBERS) {
-        throw new TypeError(`RunnerTunnelSetAdapter: more than ${MAX_TUNNEL_MEMBERS} members`);
-      }
-      for (let i = 0; i < members.length; i += 1) {
-        if (!(i in members)) {
-          throw new TypeError(`RunnerTunnelSetAdapter: hole at index ${i}`);
-        }
-        const descriptor = Object.getOwnPropertyDescriptor(members, i);
-        if (descriptor !== undefined && (descriptor.get !== undefined || descriptor.set !== undefined)) {
-          throw new TypeError(`RunnerTunnelSetAdapter: accessor at index ${i}`);
-        }
-        if (types.isProxy(descriptor?.value)) {
-          throw new TypeError(`RunnerTunnelSetAdapter: member at index ${i} must not be a Proxy`);
-        }
-        if (!(descriptor?.value instanceof RunnerTunnelAdapter)) {
-          throw new TypeError(`RunnerTunnelSetAdapter: member at index ${i} is not a RunnerTunnelAdapter`);
-        }
-      }
-      // Copy from the validated descriptors, never by index read (a Proxy's
-      // `get` trap stays uninvoked and cannot substitute an unchecked member).
-      const copy: RunnerTunnelAdapter[] = [];
-      for (let i = 0; i < members.length; i += 1) {
-        const descriptor = Object.getOwnPropertyDescriptor(members, i);
-        if (
-          descriptor === undefined ||
-          descriptor.get !== undefined ||
-          descriptor.set !== undefined ||
-          types.isProxy(descriptor.value) ||
-          !(descriptor.value instanceof RunnerTunnelAdapter)
-        ) {
-          throw new TypeError(`RunnerTunnelSetAdapter: member at index ${i} changed during validation`);
-        }
-        copy.push(descriptor.value);
-      }
-      this.members = copy;
-    } catch (error: unknown) {
-      if (error instanceof TypeError) {
-        throw error;
-      }
-      // A hostile trap (getPrototypeOf, has, getOwnPropertyDescriptor, get)
-      // threw: refuse the input as a TypeError instead of letting it escape.
-      throw new TypeError('RunnerTunnelSetAdapter: hostile members input');
-    }
+    this.members = validateAndCopyMembers(members);
   }
 
   /** Whether any member currently holds an owned child. */
@@ -491,25 +682,11 @@ export class RunnerTunnelSetAdapter implements RunnerTunnelPort {
     }
     // Every dial port is resolved before anything spawns: two members aimed at
     // the same dial port would fight over one bind, so the set refuses first.
-    const seenPorts = new Set<number>();
-    for (const member of this.members) {
-      // A broken member must refuse the whole start before anything spawns:
-      // its throw is caught and the set answers `failed` immediately.
-      let dial: number | null;
-      try {
-        dial = member.resolvedDialPort();
-      } catch {
-        this.up = new Set();
-        return 'failed';
-      }
-      if (dial === null) {
-        continue;
-      }
-      if (seenPorts.has(dial)) {
-        this.up = new Set();
-        return 'failed';
-      }
-      seenPorts.add(dial);
+    // A broken member must refuse the whole start before anything spawns: its
+    // throw is caught and the set answers `failed` immediately.
+    if (!hasDistinctMemberDialPorts(this.members)) {
+      this.up = new Set();
+      return 'failed';
     }
     // The pre-spawn check passed: the up-set starts empty and grows as the
     // members open their forwards (IH1b).
@@ -518,37 +695,13 @@ export class RunnerTunnelSetAdapter implements RunnerTunnelPort {
     let opened = 0;
     let listening = 0;
     for (const member of this.members) {
-      // IH1b: an optional member that exits early is dropped from the up-set;
-      // a required member never is (its host stays reported as up — `ocm-run`
-      // reopens its own forward, exactly like the single adapter).
-      const memberHandlers = {
-        onEarlyExit: () => {
-          if (member.optional === true && member.hostName !== undefined) {
-            up.delete(member.hostName);
-          }
-          handlers.onEarlyExit?.();
-        },
-      };
-      let outcome: RunnerTunnelStartOutcome;
-      try {
-        outcome = await member.ensureTunnel(memberHandlers);
-      } catch {
-        outcome = 'failed';
-      }
+      const memberHandlers = createMemberEarlyExitHandler(member, up, handlers.onEarlyExit);
+      const outcome = await runMemberEnsureTunnel(member, memberHandlers);
       if (outcome === 'failed') {
         if (member.optional === true) {
           // IH1b: an optional member's failure names its host key once and
-          // skips the member; the members already opened keep running. The
-          // callback is reporting, never an owner of the start: a throwing
-          // report must neither reject the start nor orphan an earlier
-          // member's child, so it is caught and the skip proceeds.
-          if (member.hostName !== undefined) {
-            try {
-              handlers.onOptionalFailed?.(member.hostName);
-            } catch {
-              // Swallowed: the report failed, the skip did not.
-            }
-          }
+          // skips the member; the members already opened keep running.
+          reportOptionalMemberFailure(member.hostName, handlers.onOptionalFailed);
           continue;
         }
         // Best-effort cleanup: no earlier member's child may be orphaned.
@@ -566,13 +719,7 @@ export class RunnerTunnelSetAdapter implements RunnerTunnelPort {
         listening += 1;
       }
     }
-    if (opened > 0) {
-      return 'opened';
-    }
-    if (listening > 0) {
-      return 'already-listening';
-    }
-    return 'not-applicable';
+    return summarizeSetOutcome(opened, listening);
   }
 
   /** IH1b: the up-set of the last `ensureTunnel`; `null` before it has run. */
