@@ -486,4 +486,14 @@ describe('parseOrchestratorProposals', () => {
     const dropped = parse(proposalLine(keyed({ acks: many })));
     expect(dropped.ok && dropped.droppedAcks === 50 && dropped.proposals.length === 0).toBe(true);
   });
+
+  it('drops and counts an acknowledgement with a misshapen id even when its reason is empty too, and refuses a non-object item', () => {
+    const both = parse(proposalLine(keyed({ acks: [{ id: 'header (with brackets)', reason: '' }] })));
+    expect(both.ok && both.proposals.length === 0 && both.droppedAcks === 1).toBe(true);
+    const noReason = parse(proposalLine(keyed({ acks: [{ id: 'header (with brackets)' }] })));
+    expect(noReason.ok && noReason.droppedAcks === 1).toBe(true);
+    for (const item of [null, 'text', 7, ['id']]) {
+      expect(parse(proposalLine(keyed({ acks: [item] })))).toEqual(refused('malformed-item'));
+    }
+  });
 });

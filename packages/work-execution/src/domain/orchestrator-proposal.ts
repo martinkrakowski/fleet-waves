@@ -296,8 +296,10 @@ function checkFindingId(value: unknown): StringCheck {
 
 /**
  * An acknowledgement item whose `id` is a string that fails the finding id shape. Only `acks` may be dropped this way
- * (a free-text id from the model must not discard the rest of the answer); a missing or non-string id, or any other
- * fault of the item, still refuses the whole answer.
+ * (a free-text id from the model must not discard the rest of the answer). DECIDED: such an item is dropped and counted
+ * even when its reason is empty or malformed as well, because the id is read first and the item is then not an
+ * acknowledgement of any finding; a missing or non-string id, an item that is not a plain object (or a hostile one),
+ * and every other kind still refuse the whole answer.
  */
 function hasMisshapenAckId(item: unknown): boolean {
   if (!isRecord(item)) {

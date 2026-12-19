@@ -373,6 +373,8 @@ interface CredentialUrl {
   readonly end: number;
   readonly matched: boolean;
   readonly overlong: boolean;
+  /** The search window ended at its limit (not at whitespace or the end of the text): the whole run was taken. */
+  readonly limited?: true;
 }
 
 interface UrlScheme {
@@ -440,7 +442,21 @@ function consumeCredentialUrl(text: string, start: number): CredentialUrl {
   const window = text.slice(start, windowEnd);
   const at = window.indexOf('@');
   if (at < 0) {
-    return { end: start, matched: false, overlong: false };
+    // A window that ended at its LIMIT (a longer user part, or a long path, without any whitespace) proves nothing
+    // about what follows: fail closed on the run up to the next whitespace, and say so. Linear: the scan resumes
+    // after the run.
+    const limited =
+      windowEnd - start >= MAX_URL_SEARCH_LENGTH &&
+      windowEnd < text.length &&
+      !isAssignmentWhitespace(text.charAt(windowEnd));
+    if (!limited) {
+      return { end: start, matched: false, overlong: false };
+    }
+    let runEnd = windowEnd;
+    while (runEnd < text.length && !isAssignmentWhitespace(text.charAt(runEnd))) {
+      runEnd += 1;
+    }
+    return { end: runEnd, matched: true, overlong: false, limited: true };
   }
   const colon = window.indexOf(':');
   if (colon < 0 || colon > at) {
@@ -464,6 +480,7 @@ type RuleStep =
       readonly end: number;
       readonly next: number;
       readonly replacement?: string;
+      readonly limited?: true;
     }
   | { readonly kind: 'skip'; readonly next: number }
   | { readonly kind: 'fail-closed' };
@@ -500,6 +517,9 @@ function credentialUrlStep(text: string, match: RegExpExecArray): RuleStep {
   }
   if (url.overlong) {
     return { kind: 'fail-closed' };
+  }
+  if (url.limited === true) {
+    return { kind: 'redact', start: scheme.start, end: url.end, next: url.end, limited: true };
   }
   return redactStep(scheme.start, url.end, url.end);
 }
@@ -566,6 +586,8 @@ interface RuleApplication {
   readonly text: string;
   readonly count: number;
   readonly wiped?: true;
+  /** A span was replaced because its search window hit a limit: the answer reports `truncated`. */
+  readonly cut?: true;
 }
 
 /** Applies one ordinary rule and returns the rewritten text plus its match count. */
@@ -575,6 +597,7 @@ function applyRule(text: string, rule: OrchestratorRedactionRule): RuleApplicati
   const parts: string[] = [];
   let cursor = 0;
   let count = 0;
+  let cut = false;
 
   while (true) {
     const match = pattern.exec(text);
@@ -593,11 +616,13 @@ function applyRule(text: string, rule: OrchestratorRedactionRule): RuleApplicati
     parts.push(step.replacement ?? `[redacted:${rule.name}]`);
     cursor = step.end;
     count += 1;
+    cut = cut || step.limited === true;
   }
 
   return {
     text: count === 0 ? text : `${parts.join('')}${text.slice(cursor)}`,
     count,
+    ...(cut ? { cut: true as const } : {}),
   };
 }
 
@@ -957,7 +982,17 @@ function isRemovedControlByte(code: number): boolean {
   if (code >= 0x0e && code <= 0x1f) {
     return true;
   }
-  return code === 0x7f;
+  // DEL and the C1 controls (U+007F to U+009F), then the soft hyphen, the zero-width and direction-mark characters
+  // (U+200B to U+200F), the word joiner (U+2060) and the byte order mark (U+FEFF): any of them inside a token would
+  // split it for the rules and hide it. (The proposal parser REFUSES the format characters of a watch note instead of
+  // removing them, so the two keep their own sets.)
+  if (code >= 0x7f && code <= 0x9f) {
+    return true;
+  }
+  if (code === 0x00ad || code === 0x2060 || code === 0xfeff) {
+    return true;
+  }
+  return code >= 0x200b && code <= 0x200f;
 }
 
 /** Removes the bounded control-byte set before any credential rule runs. */
@@ -1031,18 +1066,20 @@ export function redactOrchestratorText(text: unknown, maxBytes: unknown): Orches
     let redactions = 0;
     // A rule that failed closed replaced the whole text by its marker: the answer says so through `truncated`.
     let wiped = false;
+    let cut = false;
     for (const rule of ORCHESTRATOR_REDACTION_RULES) {
       const applied = rule.scanner === undefined ? applyRule(redacted, rule) : applyScannerRule(redacted, rule);
       redacted = applied.text;
       redactions += applied.count;
       wiped = wiped || applied.wiped === true;
+      cut = cut || applied.cut === true;
     }
 
     const bounded = truncateUtf8(redacted, maxBytes as number);
     return {
       text: bounded.text,
       redactions,
-      truncated: bounded.truncated || wiped,
+      truncated: bounded.truncated || wiped || cut,
     };
   } catch {
     return INVALID_REDACTION_RESULT;
