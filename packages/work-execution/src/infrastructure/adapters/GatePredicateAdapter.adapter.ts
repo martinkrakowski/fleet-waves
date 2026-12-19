@@ -1455,8 +1455,8 @@ export class GatePredicateAdapter implements GatePredicatePort {
       if (
         batch.ok &&
         status !== undefined &&
-        (status.state === 'RUNNING' || status.state === 'QUEUED') &&
-        this.nowMs() <= status.deadlineSec * 1000
+        ((status.state === 'RUNNING' && this.nowMs() <= status.deadlineSec * 1000) ||
+          (status.state === 'QUEUED' && this.nowMs() <= Date.parse(known.deadlineIso)))
       ) {
         detached.running.push(known);
         continue;
@@ -1477,7 +1477,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       }
       const waiting =
         polled.state === 'running' ||
-        polled.state === 'queued' ||
+        (polled.state === 'queued' && this.nowMs() <= Date.parse(known.deadlineIso)) ||
         (polled.state === 'unreachable' && this.nowMs() <= Date.parse(known.deadlineIso) + UNREACHABLE_GRACE_MS);
       if (waiting) {
         detached.running.push(known);
@@ -1666,7 +1666,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         return JOB_PENDING;
       }
       // A queued command of a gate sequence waits without a per-job poll and without holding a start slot.
-      if (batch.ok && status?.state === 'QUEUED' && this.nowMs() <= status.deadlineSec * 1000) {
+      if (batch.ok && status?.state === 'QUEUED' && this.nowMs() <= Date.parse(known.deadlineIso)) {
         detached.running.push(known);
         return JOB_PENDING;
       }
@@ -1737,8 +1737,15 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // A known command of a gate sequence that its supervisor has not reached yet waits without a start slot; one that
     // will never run is a failed run (unknown), never a pass.
     if (polled.state === 'queued' && known !== undefined) {
-      detached.running.push(known);
-      return JOB_PENDING;
+      if (this.nowMs() <= Date.parse(known.deadlineIso)) {
+        detached.running.push(known);
+        return JOB_PENDING;
+      }
+      // Still queued past its journalled deadline: a typed timeout, never a gate that stays pending for ever.
+      return {
+        run: { exitCode: null, signal: null, stdout: '', stderr: '', error: 'gate job exceeded its deadline', errorCode: 'timeout' },
+        elapsedMs: 0,
+      };
     }
     if (polled.state === 'notrun') {
       return {

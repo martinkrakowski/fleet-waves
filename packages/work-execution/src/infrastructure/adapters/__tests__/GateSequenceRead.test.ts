@@ -226,6 +226,22 @@ describe('GateSequence read states', () => {
     expect(batch.ok && batch.statuses.size).toBe(0);
   });
 
+  it('refuses a linked job directory for a plain job and for a sequence command in both reads', async () => {
+    await startReal([command(0, 'sleep 62.09'), command(1, 'true'), command(2, 'true')]);
+    const target = join(base, 'elsewhere-job');
+    mkdirSync(target);
+    writeFileSync(join(target, 'meta'), `${String(nowSec() - 5)} ${String(nowSec() + 600)} ${RUN}\n`);
+    symlinkSync(target, join(root, ref(1)));
+    expect((await jobs.poll(readRequest(ref(1)))).state).toBe('unreachable');
+    const plainHash = 'f6'.repeat(12);
+    symlinkSync(target, join(root, `${plainHash}-c0`));
+    expect((await jobs.poll(readRequest(`${plainHash}-c0`))).state).toBe('unreachable');
+    const batch = await jobs.readStatuses([HASH, plainHash]);
+    expect(batch.ok && batch.statuses.get(ref(1))).toBeUndefined();
+    expect(batch.ok && batch.statuses.get(`${plainHash}-c0`)).toBeUndefined();
+    expect(batch.ok && batch.statuses.get(ref(2))?.state).toBe('QUEUED');
+  }, 30_000);
+
   it('gives a supervisor with no pid file the same grace in the per-job and the batched read', async () => {
     handWritten({ startedAgo: 2 });
     expect(await jobs.poll(readRequest(ref(1)))).toMatchObject({ state: 'queued' });

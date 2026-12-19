@@ -241,6 +241,18 @@ describe('GatePredicateAdapter sequence reads', () => {
     expect(h.host.starts).toEqual([]);
   });
 
+  it('ends a command that is still queued past its journalled deadline with a timeout, whichever read says queued', async () => {
+    const h = harness({ gateSettleMs: 0 });
+    const past = { ...record('c0'), deadlineIso: new Date(BASE_TIME - 1000).toISOString() };
+    h.host.batchLines = [`J ${ref('c0')} QUEUED ${String(Math.floor(BASE_TIME / 1000) - 900)} ${String(Math.floor(BASE_TIME / 1000) + 600)}`];
+    h.host.scripts.set('c0', { kind: 'queued' });
+    const result = await h.adapter.evaluateGatePredicates(h.request([['node', 'a0.mjs']], { knownJobs: [past] }));
+    expect(result.outcome).toBe('evaluated');
+    const command = result.outcome === 'evaluated' ? result.results.find((r) => r.kind === 'command') : undefined;
+    expect(command).toBeDefined();
+    expect(command?.verdict).not.toBe('pass');
+  });
+
   it('still polls a command the batched read reports running only after its deadline', async () => {
     const h = harness({ gateSettleMs: 0 });
     h.host.batchLines = [`J ${ref('c0')} RUNNING ${String(Math.floor(BASE_TIME / 1000) - 900)} ${String(Math.floor(BASE_TIME / 1000) - 100)}`];
