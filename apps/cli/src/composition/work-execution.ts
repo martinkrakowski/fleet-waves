@@ -34,6 +34,7 @@ import {
   ExecutionObservationAdapter,
   GatePredicateAdapter,
   GateReceiptReuseAdapter,
+  gateRelayTargetForAttempt,
   HeldWorkOrderRepositoryAdapter,
   ListHeldWorkOrdersUseCase,
   ProcessTreeTerminationAdapter,
@@ -102,6 +103,7 @@ import {
   type ExecutorForRecordedHostResult,
   type ForgeActionAdapter,
   type ForgeReadAdapter,
+  type GateRelayTrustedRoots,
   type OpencodeApiUsageAdapter,
   type ProjectProfileReadPort,
   type ProjectProbeRecordAdapter,
@@ -185,6 +187,51 @@ export interface ComposeExecutionInput {
     hosts: FleetInstallationModel['hosts'] | undefined,
   ) => 'edit-only' | 'not-edit-only' | 'unknown';
   readonly readJsonRecord: typeof readJsonRecord;
+}
+
+/**
+ * The operator-authorized relay roots for one stored attempt. The attempt,
+ * work order and active profile are read again here so request-supplied paths
+ * never become their own authority.
+ */
+export async function trustedGateRelayRootsForAttempt(
+  attemptId: string,
+  dependencies: {
+    readonly attemptRepository: Pick<AttemptRepositoryAdapter, 'findAttemptById'>;
+    readonly workOrderRepository: Pick<WorkOrderRepositoryAdapter, 'findWorkOrderById'>;
+    readonly profileRead: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
+  },
+): Promise<GateRelayTrustedRoots | undefined> {
+  try {
+    const attempt = await dependencies.attemptRepository.findAttemptById(attemptId);
+    if (attempt === null) {
+      return undefined;
+    }
+    const workOrder = await dependencies.workOrderRepository.findWorkOrderById(
+      attempt.workOrderId,
+    );
+    if (workOrder === null) {
+      return undefined;
+    }
+    const profile = await dependencies.profileRead.readProjectProfile(
+      workOrder.projectId,
+    );
+    if (profile === null) {
+      return undefined;
+    }
+    const target = gateRelayTargetForAttempt(attempt, profile);
+    const hostName = target?.runner.hostName;
+    if (target === null || typeof hostName !== 'string' || hostName.length === 0) {
+      return undefined;
+    }
+    return {
+      hostNames: [hostName],
+      bareRoots: [target.barePath],
+      worktreeRoots: [target.worktreeRoot],
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 export function composeExecution(input: ComposeExecutionInput) {
@@ -605,6 +652,12 @@ export function composeExecution(input: ComposeExecutionInput) {
     allowedSeats,
     gatePredicates: new GatePredicateAdapter({
       executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
+      trustedRelayRoots: (attemptId) =>
+        trustedGateRelayRootsForAttempt(attemptId, {
+          attemptRepository,
+          workOrderRepository,
+          profileRead,
+        }),
       // ASYNC-GATE: the conductor's gate step runs its commands as detached host jobs (it asks with
       // `allowPending`); `attempt accept` and auto-merge never do, so they stay synchronous.
       detachedGateJobs: true,

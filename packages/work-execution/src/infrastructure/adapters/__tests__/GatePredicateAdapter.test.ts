@@ -21,6 +21,7 @@ import { gateJobKeyHash } from '../DetachedGateJobs.helper.js';
 import type {
   GatePredicateAdapterOptions,
   GateRelayTrustedRoots,
+  GateRelayTrustedRootsResolver,
 } from '../GatePredicateAdapter.adapter.js';
 import type {
   EvaluateGatePredicatesRequest,
@@ -335,6 +336,7 @@ interface RelayHarnessOptions {
   readonly detached?: boolean;
   readonly relayResolution?: "ok" | "refused";
   readonly trustedRoots?: GateRelayTrustedRoots;
+  readonly trustedRootsResolver?: GateRelayTrustedRootsResolver;
 }
 
 function makeRelayHarness(
@@ -382,7 +384,10 @@ function makeRelayHarness(
       now += 1;
       return now;
     },
-    trustedRelayRoots: options.trustedRoots ?? RELAY_TRUSTED_ROOTS,
+    trustedRelayRoots:
+      options.trustedRootsResolver ??
+      options.trustedRoots ??
+      RELAY_TRUSTED_ROOTS,
     ...(options.detached === true
       ? {
           detachedGateJobs: true,
@@ -2208,6 +2213,42 @@ describe('GatePredicateAdapter owned paths and expected artifacts (OWN1b)', () =
     });
     expect(resolverCalls).toBe(0);
     expect(executor.argvRecords).toHaveLength(0);
+  });
+
+  it("resolves operator-authorized relay roots for the stored attempt and binds them to the relay host", async () => {
+    let requestedAttemptId = "";
+    const { adapter, resolverCalls } = makeRelayHarness(relayHappyScript().script, {
+      trustedRootsResolver: async (attemptId) => {
+        requestedAttemptId = attemptId;
+        return {
+          ...RELAY_TRUSTED_ROOTS,
+          hostNames: ["relay"],
+        };
+      },
+    });
+
+    const results = evaluatedResults(
+      await adapter.evaluateGatePredicates(relayRequest()),
+    );
+
+    expect(requestedAttemptId).toBe("attempt-1");
+    expect(results.every((result) => result.verdict === "pass")).toBe(true);
+    expect(resolverCalls).toHaveLength(1);
+
+    const wrongHost = makeRelayHarness(happyGit, {
+      trustedRootsResolver: async () => ({
+        ...RELAY_TRUSTED_ROOTS,
+        hostNames: ["another-host"],
+      }),
+    });
+    expect(
+      await wrongHost.adapter.evaluateGatePredicates(relayRequest()),
+    ).toEqual({
+      outcome: "unavailable",
+      reason: "relay target is not trusted",
+    });
+    expect(wrongHost.resolverCalls).toHaveLength(0);
+    expect(wrongHost.executor.argvRecords).toHaveLength(0);
   });
 
   it("evaluates relay gate from a detached worktree on the relay host and reaps it after completion", async () => {

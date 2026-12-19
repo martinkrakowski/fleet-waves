@@ -129,7 +129,12 @@ export interface EvaluateGatePredicatesRequest {
   readonly attemptId: string;
   readonly worktreePath: string;
   readonly runner: AttemptRunnerRecord | null;
-  /** The relay host and trusted paths for an agy gate; absent for an ordinary opencode gate. */
+  /**
+   * The relay host and profile paths for an agy gate; required for an agy
+   * request and absent for an ordinary opencode gate. The paths are candidates:
+   * the adapter authorizes them independently against operator-controlled
+   * profile roots before it resolves or invokes a host executor.
+   */
   readonly relay?: GateRelayTarget;
   readonly baseCommit: string;
   readonly candidateHeadSha: string;
