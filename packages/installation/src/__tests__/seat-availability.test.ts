@@ -64,9 +64,33 @@ describe('seat availability fields', () => {
   });
 
   it('leaves a file without the fields exactly as before', () => {
-    const installation = parsed(fixture());
-    expect(installation.chains?.implementer?.[0]).toEqual({ seatId: 'a' });
-    expect(Object.keys(installation.seats?.[0] ?? {})).toEqual(['id', 'tool', 'model', 'roles', 'costClass']);
+    const raw = fixture();
+    const installation = parsed(raw);
+    expect(installation.seats).toStrictEqual(raw.seats);
+    expect(installation.chains).toStrictEqual(raw.chains);
+    expect(JSON.parse(writeInstallationV2(installation))).toStrictEqual(raw);
+    const { model } = deriveInstallationModel(installation);
+    expect(model.seats).toStrictEqual(raw.seats);
+    expect(model.chains).toStrictEqual(raw.chains);
+    const chain = (role: string) => ({ role, severity: 'ok', steps: role === 'implementer' ? 2 : 1, usable: role === 'implementer' ? 2 : 1, unavailable: [] });
+    expect(assessConfigHealth(model, '2026-12-01T00:00:00Z').chains).toStrictEqual(['implementer', 'fix', 'reviewer'].map(chain));
+  });
+
+  it.each(['2027-02-30T00:00:00Z', '2027-04-31T00:00:00Z', '2027-02-29T00:00:00+01:00', '2027-13-01T00:00:00Z'])(
+    'refuses the impossible date %s',
+    (until) => {
+      expect(errorsOf(fixture({ state: 'inactive', until }))).toContain('chains.implementer[0].until');
+    },
+  );
+
+  it('accepts a leap day', () => {
+    expect(errorsOf(fixture({ state: 'inactive', until: '2028-02-29T12:00:00Z' }))).toBe('');
+  });
+
+  it('keeps an inactive seat inactive when the instant asked about cannot be read', () => {
+    const { model } = deriveInstallationModel(parsed(fixture({ state: 'inactive', until: UNTIL })));
+    const implementer = assessConfigHealth(model, 'not a time').chains.find((chain) => chain.role === 'implementer');
+    expect(implementer).toMatchObject({ usable: 1 });
   });
 
   it.each([
