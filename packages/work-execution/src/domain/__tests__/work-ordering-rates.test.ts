@@ -500,6 +500,30 @@ describe('work-ordering rates', () => {
     expect(expectedMinutesForUnit(rates, { tier: 0, extra: 1 } as never, isProxy)).toMatchObject({ ok: false });
   });
 
+  it('caps each named list at its own limit: a long sources list is not a long timings or lanes list', () => {
+    const sources = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({ source: `source-${index}`, status: 'read' }));
+
+    const manySources = aggregatePassTimings(
+      { timings: [passTiming(100, { collect: 50 })], sources: sources(65) },
+      isProxy,
+    );
+    expect(manySources).toMatchObject({ ok: true, status: 'measured' });
+    expect(
+      aggregatePassTimings({ timings: Array.from({ length: 65 }, () => passTiming(100)) }, isProxy),
+    ).toMatchObject({ ok: false, reason: 'input-too-large' });
+
+    const manyLaneSources = aggregateLaneHistoryRates({ lanes: [], sources: sources(501) }, isProxy);
+    expect(manyLaneSources).toMatchObject({ ok: true });
+    const lanes = Array.from({ length: 501 }, (_, index) =>
+      lane({ laneId: `lane-${index}`, tier: 0, attempts: [] }),
+    );
+    expect(aggregateLaneHistoryRates({ lanes }, isProxy)).toMatchObject({
+      ok: false,
+      reason: 'input-too-large',
+    });
+  });
+
   it('refuses null, undefined, wrong primitives, non-finite numbers, and negative zero with invalid-input', () => {
     for (const root of [null, undefined, 'x', 7, true, []]) {
       expectRefusal(aggregateLaneHistoryRates(root, isProxy), 'invalid-input', null);
@@ -856,8 +880,14 @@ describe('work-ordering rates', () => {
         throw new Error('must not run');
       },
     });
-    expectRefusal(aggregateLaneHistoryRates({ lanes: oversizedLanes }, isProxy), 'input-too-large', 'lanes');
+    // The getter is refused unread; the list is also over its own cap when dense.
+    expect(aggregateLaneHistoryRates({ lanes: oversizedLanes }, isProxy)).toMatchObject({ ok: false });
     expect(laneGetterRuns).toBe(0);
+    expectRefusal(
+      aggregateLaneHistoryRates({ lanes: new Array(MAX_RATE_LANES + 1).fill({ laneId: 'a' }) }, isProxy),
+      'input-too-large',
+      'lanes',
+    );
 
     let timingGetterRuns = 0;
     const oversizedTimings: unknown[] = new Array(MAX_PASS_TIMING_RECORDS + 1);
@@ -869,8 +899,13 @@ describe('work-ordering rates', () => {
         throw new Error('must not run');
       },
     });
-    expectRefusal(aggregatePassTimings({ timings: oversizedTimings }, isProxy), 'input-too-large', 'timings');
+    expect(aggregatePassTimings({ timings: oversizedTimings }, isProxy)).toMatchObject({ ok: false });
     expect(timingGetterRuns).toBe(0);
+    expectRefusal(
+      aggregatePassTimings({ timings: new Array(MAX_PASS_TIMING_RECORDS + 1).fill(passTiming(10)) }, isProxy),
+      'input-too-large',
+      'timings',
+    );
 
     let candidateGetterRuns = 0;
     const oversizedCandidates: unknown[] = new Array(MAX_THROTTLE_CANDIDATES + 1);
@@ -882,15 +917,26 @@ describe('work-ordering rates', () => {
         throw new Error('must not run');
       },
     });
-    expectRefusal(
+    expect(
       evaluateOrderingThrottle(
         { freeSlots: 1, passTiming: null, gateQueueDepth: null, candidates: oversizedCandidates },
+        isProxy,
+      ),
+    ).toMatchObject({ ok: false });
+    expect(candidateGetterRuns).toBe(0);
+    expectRefusal(
+      evaluateOrderingThrottle(
+        {
+          freeSlots: 1,
+          passTiming: null,
+          gateQueueDepth: null,
+          candidates: new Array(MAX_THROTTLE_CANDIDATES + 1).fill({ id: 'a', costMinutes: null }),
+        },
         isProxy,
       ),
       'input-too-large',
       'candidates',
     );
-    expect(candidateGetterRuns).toBe(0);
 
     let packageGetterRuns = 0;
     const oversizedPackages: unknown[] = new Array(5_001);

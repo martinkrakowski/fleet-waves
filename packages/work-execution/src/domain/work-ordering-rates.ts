@@ -740,7 +740,7 @@ export function aggregateLaneHistoryRates(
   input: unknown,
   isProxy: IsProxy,
 ): LaneHistoryRatesResult {
-  const snapshot = readSnapshot(input, isProxy, MAX_RATE_LANES);
+  const snapshot = readSnapshot(input, isProxy);
   if (!snapshot.ok) {
     return snapshot;
   }
@@ -902,7 +902,7 @@ export function aggregatePassTimings(
   input: unknown,
   isProxy: IsProxy,
 ): PassTimingAggregationResult {
-  const snapshot = readSnapshot(input, isProxy, MAX_PASS_TIMING_RECORDS);
+  const snapshot = readSnapshot(input, isProxy);
   if (!snapshot.ok) {
     return snapshot;
   }
@@ -1155,7 +1155,7 @@ export function evaluateOrderingThrottle(
   input: unknown,
   isProxy: IsProxy,
 ): OrderingThrottleResult | WorkOrderingRatesRefusal {
-  const snapshot = readSnapshot(input, isProxy, MAX_THROTTLE_CANDIDATES);
+  const snapshot = readSnapshot(input, isProxy);
   if (!snapshot.ok) {
     return snapshot;
   }
