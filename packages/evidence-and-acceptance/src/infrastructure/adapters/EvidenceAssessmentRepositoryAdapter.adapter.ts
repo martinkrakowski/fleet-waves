@@ -83,6 +83,28 @@ interface SnapshotRead {
 }
 
 /** The validated snapshot a deltaAppend adapter retains: the file is not rewritten between appends. */
+/**
+ * The last parse of each `assessments.json`, keyed by the exact bytes it came from. Every read still reads the file
+ * and compares bytes, so another writer's change is always seen; only the parse and validation are skipped. The
+ * shared map is never handed out or changed: callers get a new Map, and records leave through `copyRecord`.
+ */
+interface ParsedSnapshotEntry {
+  readonly bytes: Buffer;
+  readonly map: Map<string, EvidenceAssessmentRecord>;
+  /** Device, inode, size, and nanosecond modification and change times of the file the bytes came from. */
+  identity: string;
+  /** True when that file was unchanged for {@link SETTLED_AFTER_MS} when it was read, so the identity alone can be trusted. */
+  settled: boolean;
+}
+/**
+ * Every writer replaces the file by rename, which gives it a new inode and a modification time after the read that
+ * cached it. A file changed more recently than this is never trusted by identity (timestamp granularity could hide
+ * a second rewrite): it is read and compared byte for byte.
+ */
+const SETTLED_AFTER_MS = 2_000;
+const parsedSnapshots = new Map<string, ParsedSnapshotEntry>();
+const PARSED_SNAPSHOT_LIMIT = 4;
+
 const retainedSnapshots = new Map<string, { identity: KeyedSnapshotIdentity; map: Map<string, EvidenceAssessmentRecord> }>();
 
 const STATE_FILE = 'assessments.json';
@@ -445,6 +467,8 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
     }
     let buffer: Buffer;
     let identity: KeyedSnapshotIdentity;
+    let bigIdentity = '';
+    let settled = false;
     try {
       const stat = await handle.stat();
       identity = { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs };
@@ -456,11 +480,32 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
       ) {
         return { map: new Map(retained.map), identity };
       }
+      const nowMs = Date.now();
+      const big = await handle.stat({ bigint: true });
+      bigIdentity = `${big.dev}:${big.ino}:${big.size}:${big.mtimeNs}:${big.ctimeNs}`;
+      settled = nowMs - Number(big.mtimeNs / 1_000_000n) > SETTLED_AFTER_MS;
+      const trusted = parsedSnapshots.get(stateFilePath);
+      if (trusted?.settled === true && trusted.identity === bigIdentity) {
+        return { map: new Map(trusted.map), identity };
+      }
       buffer = await handle.readFile();
     } finally {
       await handle.close();
     }
+    const reused = parsedSnapshots.get(stateFilePath);
+    if (reused !== undefined && reused.bytes.equals(buffer)) {
+      reused.identity = bigIdentity;
+      reused.settled = settled;
+      return { map: new Map(reused.map), identity };
+    }
     const map = await this.parseSnapshot(stateFilePath, buffer);
+    parsedSnapshots.delete(stateFilePath);
+    parsedSnapshots.set(stateFilePath, { bytes: buffer, map: new Map(map), identity: bigIdentity, settled });
+    while (parsedSnapshots.size > PARSED_SNAPSHOT_LIMIT) {
+      const oldest = parsedSnapshots.keys().next().value;
+      if (oldest === undefined) break;
+      parsedSnapshots.delete(oldest);
+    }
     if (this.deltaAppendEnabled) {
       retainedSnapshots.set(stateFilePath, { identity, map: new Map(map) });
     }
