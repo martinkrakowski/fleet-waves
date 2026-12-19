@@ -314,13 +314,66 @@ function clampTimeout(value: unknown): number {
   return Math.max(1, Math.min(Math.trunc(value), SHADOW_PULL_CALL_TIMEOUT_MS, MAX_TIMEOUT_MS));
 }
 
-async function decodeJson(response: Response): Promise<{ readonly ok: true; readonly value: unknown } | { readonly ok: false }> {
+/**
+ * Read a response body as JSON through one bounded reader, for every call. The stream is read with a running byte
+ * count and cancelled at `MAX_RESPONSE_BYTES`, whatever a Content-Length header declares (or omits); a body that
+ * never ends is cancelled when the call's signal aborts. Anything unreadable, over the limit, not UTF-8 or not
+ * JSON is `{ ok: false }`, never a partial value. Cost: O(MAX_RESPONSE_BYTES).
+ */
+async function decodeJson(
+  response: Response,
+  signal: AbortSignal,
+): Promise<{ readonly ok: true; readonly value: unknown } | { readonly ok: false }> {
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  const cancel = (): void => {
+    if (reader !== undefined) reader.cancel().catch(() => undefined);
+  };
   try {
+    const stream = response.body;
+    if (stream === null || stream === undefined || typeof stream.getReader !== 'function') return { ok: false };
     const declared = response.headers?.get?.('content-length') ?? null;
-    if (declared !== null && Number(declared) > MAX_RESPONSE_BYTES) return { ok: false };
-    const value = await response.json();
+    reader = stream.getReader();
+    if (declared !== null && Number(declared) > MAX_RESPONSE_BYTES) {
+      cancel();
+      return { ok: false };
+    }
+    if (signal.aborted) {
+      cancel();
+      return { ok: false };
+    }
+    signal.addEventListener('abort', cancel, { once: true });
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const read = await reader.read();
+        if (read.done) break;
+        const chunk = read.value;
+        if (!(chunk instanceof Uint8Array)) {
+          cancel();
+          return { ok: false };
+        }
+        total += chunk.byteLength;
+        if (total > MAX_RESPONSE_BYTES) {
+          cancel();
+          return { ok: false };
+        }
+        chunks.push(chunk);
+      }
+    } finally {
+      signal.removeEventListener('abort', cancel);
+    }
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    // The bytes are decoded strictly and parsed by the platform's own JSON reader.
+    const value: unknown = await new Response(new TextDecoder('utf-8', { fatal: true }).decode(bytes)).json();
     return { ok: true, value };
   } catch {
+    cancel();
     return { ok: false };
   }
 }
@@ -375,6 +428,8 @@ export class ShadowPullClient implements ShadowJobProducerPort {
     if (!response.ok) {
       if (response.reason === 'timeout') return { outcome: 'refused', reason: 'timeout' };
       if (response.reason === 'token-unavailable') return { outcome: 'refused', reason: 'unavailable' };
+      // A 2xx whose body cannot be read may have queued the job: unconfirmed, never a refusal.
+      if (response.reason === 'malformed-response') return { outcome: 'unknown', reason: 'submit-unconfirmed' };
       if (response.status === 400) return { outcome: 'refused', reason: 'invalid-request' };
       if (response.status === 404) return { outcome: 'refused', reason: 'not-admitted' };
       if (response.status !== undefined) return { outcome: 'refused', reason: 'unavailable' };
@@ -469,6 +524,18 @@ export class ShadowPullClient implements ShadowJobProducerPort {
       return { ok: false, reason: response.reason };
     }
     if (response.status === 200) {
+      // HTTP 200 alone confirms nothing: the answer must be the routes' own `cancel-queued` for this job.
+      const answered = successfulRunnerJobResult(response.body);
+      const answeredJobId = answered === null ? { ok: false } : ownData(answered, 'jobId');
+      const answeredStatus = answered === null ? { ok: false } : ownData(answered, 'status');
+      if (
+        !answeredJobId.ok ||
+        answeredJobId.value !== jobId ||
+        !answeredStatus.ok ||
+        answeredStatus.value !== 'cancel-queued'
+      ) {
+        return { ok: false, reason: 'malformed-response' };
+      }
       this.liveJobs.delete(jobId);
       return { ok: true, outcome: 'cancelled' };
     }
@@ -647,7 +714,7 @@ export class ShadowPullClient implements ShadowJobProducerPort {
       }
       let decoded: Awaited<ReturnType<typeof decodeJson>>;
       try {
-        decoded = await Promise.race([decodeJson(response), timeout]);
+        decoded = await Promise.race([decodeJson(response, controller.signal), timeout]);
       } catch (error) {
         if (error === TIMED_OUT || controller.signal.aborted) return { ok: false, reason: 'timeout' };
         return { ok: false, reason: 'request-failed' };

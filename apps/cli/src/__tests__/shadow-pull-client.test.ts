@@ -200,7 +200,7 @@ describe('ShadowPullClient', () => {
 
   it('maps cancel 200, 404 and 409 without treating them as request failures', async () => {
     const cancelled = client({
-      fetchImpl: async () => response({ jobId: 'attempt-1.s1', status: 'cancel-queued' }),
+      fetchImpl: async () => response(runnerJobEnvelope({ jobId: 'attempt-1.s1', status: 'cancel-queued' })),
     });
     await expect(cancelled.cancel('attempt-1.s1')).resolves.toEqual({
       ok: true,
@@ -217,6 +217,135 @@ describe('ShadowPullClient', () => {
     await expect(conflict.cancel('attempt-1.s1')).resolves.toEqual({
       ok: true,
       outcome: 'conflict',
+    });
+  });
+
+  it('a 200 cancel answer confirms nothing unless it is the routes own cancel-queued answer for that job', async () => {
+    const unconfirmed: readonly unknown[] = [
+      {},
+      [],
+      'ok',
+      null,
+      { operationId: 'op-1', code: 'OK' },
+      { operationId: 'op-1', code: 'OK', result: {} },
+      { operationId: 'op-1', code: 'FAILED', result: { jobId: 'attempt-1.s1', status: 'cancel-queued' } },
+      { jobId: 'attempt-1.s1', status: 'cancel-queued' },
+      { ok: true, result: { jobId: 'attempt-1.s1', status: 'cancel-queued' } },
+      runnerJobEnvelope({ jobId: 'attempt-other.s1', status: 'cancel-queued' }),
+      runnerJobEnvelope({ jobId: 'attempt-1.s1', status: 'queued' }),
+      runnerJobEnvelope({ jobId: 'attempt-1.s1' }),
+    ];
+    for (const body of unconfirmed) {
+      const api = client({ fetchImpl: async () => response(body) });
+      await expect(api.cancel('attempt-1.s1')).resolves.toEqual({ ok: false, reason: 'malformed-response' });
+    }
+    const empty = client({ fetchImpl: async () => new Response(null, { status: 200 }) });
+    await expect(empty.cancel('attempt-1.s1')).resolves.toEqual({ ok: false, reason: 'malformed-response' });
+    const confirmed = client({
+      fetchImpl: async () => response(runnerJobEnvelope({ jobId: 'attempt-1.s1', status: 'cancel-queued' })),
+    });
+    await expect(confirmed.cancel('attempt-1.s1')).resolves.toEqual({ ok: true, outcome: 'cancelled' });
+  });
+
+  describe('bounded response body', () => {
+    const limit = 262_144;
+    const jsonText = JSON.stringify(runnerEnvelope());
+
+    function streamOf(chunks: readonly Uint8Array[], onCancel?: () => void): ReadableStream<Uint8Array> {
+      let index = 0;
+      return new ReadableStream<Uint8Array>({
+        pull(controller) {
+          const chunk = chunks[index];
+          index += 1;
+          if (chunk === undefined) controller.close();
+          else controller.enqueue(chunk);
+        },
+        cancel() {
+          onCancel?.();
+        },
+      });
+    }
+
+    it('refuses a body over the limit that declares no Content-Length, and cancels the stream at the limit', async () => {
+      let cancelled = false;
+      let pulled = 0;
+      const chunk = new TextEncoder().encode('x'.repeat(65_536));
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulled += 1;
+          controller.enqueue(chunk);
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      const api = client({ fetchImpl: async () => new Response(body, { status: 200 }) });
+      await expect(api.runners()).resolves.toEqual({ ok: false, reason: 'malformed-response' });
+      expect(cancelled).toBe(true);
+      // The reader stopped at the limit instead of draining an endless stream.
+      expect(pulled).toBeLessThanOrEqual(limit / 65_536 + 4);
+    });
+
+    it('refuses a body larger than a Content-Length that understates it', async () => {
+      const chunks = [new TextEncoder().encode(jsonText.slice(0, 10)), new TextEncoder().encode('y'.repeat(limit + 1))];
+      const api = client({
+        fetchImpl: async () => new Response(streamOf(chunks), { status: 200, headers: { 'content-length': '10' } }),
+      });
+      await expect(api.runners()).resolves.toEqual({ ok: false, reason: 'malformed-response' });
+    });
+
+    it('refuses a declared length over the limit without reading it', async () => {
+      let read = false;
+      const body = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            read = true;
+            controller.enqueue(new TextEncoder().encode(jsonText));
+            controller.close();
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      const api = client({
+        fetchImpl: async () => new Response(body, { status: 200, headers: { 'content-length': String(limit + 1) } }),
+      });
+      await expect(api.runners()).resolves.toEqual({ ok: false, reason: 'malformed-response' });
+      expect(read).toBe(false);
+    });
+
+    it('a body that never ends is ended by the call timeout and its stream is cancelled', async () => {
+      let cancelled = false;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"operationId":'));
+        },
+        pull: () => new Promise<void>(() => undefined),
+        cancel() {
+          cancelled = true;
+        },
+      });
+      const api = client({ timeoutMs: 20, fetchImpl: async () => new Response(body, { status: 200 }) });
+      await expect(api.runners()).resolves.toEqual({ ok: false, reason: 'timeout' });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(cancelled).toBe(true);
+    });
+
+    it('reads a body split over many chunks, and refuses bytes that are not UTF-8 or not JSON', async () => {
+      const bytes = new TextEncoder().encode(jsonText);
+      const pieces = Array.from(bytes, (byte) => Uint8Array.of(byte));
+      const split = client({ fetchImpl: async () => new Response(streamOf(pieces), { status: 200 }) });
+      await expect(split.runners()).resolves.toMatchObject({ ok: true });
+      for (const bad of [Uint8Array.of(0xff, 0xfe, 0xfd), new TextEncoder().encode('not json')]) {
+        const api = client({ fetchImpl: async () => new Response(streamOf([bad]), { status: 200 }) });
+        await expect(api.runners()).resolves.toEqual({ ok: false, reason: 'malformed-response' });
+      }
+    });
+
+    it('the same bound serves submit and status', async () => {
+      const huge = new TextEncoder().encode('z'.repeat(limit + 1));
+      const api = client({ fetchImpl: async () => new Response(streamOf([huge]), { status: 200 }) });
+      await expect(api.submit(pending())).resolves.toEqual({ outcome: 'unknown', reason: 'submit-unconfirmed' });
+      await expect(api.status('attempt-1.s1')).resolves.toEqual({ ok: false, reason: 'malformed-response' });
     });
   });
 
@@ -324,17 +453,24 @@ describe('ShadowPullClient', () => {
     const hostileResponse = {
       status: 200,
       ok: true,
-      json: async () => ({
-        get state(): string {
-          getterCalls += 1;
-          throw new Error('boom');
-        },
-      }),
+      get body(): never {
+        getterCalls += 1;
+        throw new Error('boom');
+      },
     } as unknown as Response;
     const api = client({ fetchImpl: async () => hostileResponse });
     await expect(api.status('attempt-1.s1')).resolves.toEqual({
       ok: false,
       reason: 'malformed-response',
+    });
+    const hostileStatus = {
+      get status(): never {
+        throw new Error('boom');
+      },
+    } as unknown as Response;
+    await expect(client({ fetchImpl: async () => hostileStatus }).status('attempt-1.s1')).resolves.toEqual({
+      ok: false,
+      reason: 'request-failed',
     });
 
     let trapCalls = 0;
@@ -355,7 +491,8 @@ describe('ShadowPullClient', () => {
       outcome: 'refused',
       reason: 'invalid-request',
     });
-    expect(getterCalls).toBe(0);
+    // The hostile body getter was reached once and contained; the hostile input was never touched.
+    expect(getterCalls).toBe(1);
     expect(trapCalls).toBe(0);
   });
 
@@ -379,12 +516,7 @@ describe('ShadowPullClient', () => {
 
     const hangingBody = client({
       timeoutMs: 10,
-      fetchImpl: async () =>
-        ({
-          status: 200,
-          headers: new Headers(),
-          json: async () => await new Promise<never>(() => undefined),
-        }) as unknown as Response,
+      fetchImpl: async () => new Response(new ReadableStream<Uint8Array>({ pull: () => new Promise<void>(() => undefined) }), { status: 200 }),
     });
     await expect(hangingBody.runners()).resolves.toEqual({ ok: false, reason: 'timeout' });
   });
