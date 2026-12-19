@@ -567,12 +567,19 @@ describe('orchestrator CLI', () => {
         orchestratorSessionRepository: new OrchestratorSessionRepositoryAdapter({ stateDir: join(stateDir, 'third') }),
         orchestratorRequestRepository: requests,
       });
+      const listenersBefore = process.listenerCount('SIGINT');
       const pending = run(['attach', '--kind', 'agy', '--interval', '60s'], sigintRuntime, {
         now,
         newOrchestratorId: () => '01FIXTUREAAAAAAAAAAAAAAAAA',
         hostName: 'fixture-host',
       });
-      setTimeout(() => process.emit('SIGINT'), 50);
+      // The signal is sent once `attach` has registered its SIGINT listener, never on a timer: under load the
+      // command's own store reads can take longer than any fixed delay, and a signal sent before the listener
+      // exists is lost (the real sleep would then run for the whole 60 s interval).
+      while (process.listenerCount('SIGINT') <= listenersBefore) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      process.emit('SIGINT');
       const interrupted = await pending;
       expect(interrupted.code).toBe(0);
       expect(JSON.parse(interrupted.stdout.trim())).toMatchObject({ outcome: 'detached', reason: 'stopped' });
