@@ -221,8 +221,13 @@ describe('parseOrchestratorProposals', () => {
     expect(atLimit.ok).toBe(true);
   });
 
-  it('refuses bidi and zero-width characters in reason, text, finding id and watch_next', () => {
-    const hidden = ['\u202E', '\u202A', '\u2066', '\u2069', '\u200B', '\u200D', '\u200E', '\u2060', '\uFEFF', '\u061C'];
+  it('refuses control, format and default-ignorable characters in reason, text and watch_next', () => {
+    const hidden = [
+      '\u202E', '\u202A', '\u2066', '\u2069', '\u200E', '\u061C', // bidi controls
+      '\u200B', '\u200C', '\u200D', '\u2060', '\uFEFF', // zero-width and joiners
+      '\u034F', '\u115F', '\u17B4', '\u180E', '\uFE0F', '\u00AD', // default-ignorable and soft hyphen
+      '\u0000', '\u001B', '\u007F', '\u0085', '\u009F', '\u2028', '\u2029', // controls and separators
+    ];
     for (const mark of hidden) {
       expect(parse(proposalLine(keyed({ dispatch: [{ lane: 'lane-1', reason: `a${mark}b` }] })))).toEqual(
         refused('malformed-item'),
@@ -230,12 +235,19 @@ describe('parseOrchestratorProposals', () => {
       expect(parse(proposalLine(keyed({ escalate_to_owner: [{ text: `a${mark}b`, reason: 'fine' }] })))).toEqual(
         refused('malformed-item'),
       );
-      expect(parse(proposalLine(keyed({ acks: [{ id: `a${mark}b`, reason: 'fine' }] })))).toEqual(
-        refused('malformed-item'),
-      );
+      expect(parse(proposalLine(keyed({}, { watch_next: `a${mark}b` })))).toEqual(refused('malformed-item'));
     }
     // Ordinary non-ASCII punctuation stays accepted.
     expect(parse(proposalLine(keyed({ dispatch: [{ lane: 'lane-1', reason: 'a — b ≈ c é' }] }))).ok).toBe(true);
+  });
+
+  it('accepts heading-style finding ids and refuses any other shape', () => {
+    for (const id of ['2026-12-18 17:05 ET', 'finding-17', 'F_1.2']) {
+      expect(parse(proposalLine(keyed({ acks: [{ id, reason: 'handled' }] }))).ok).toBe(true);
+    }
+    for (const id of [' leading', 'a\u034Fb', 'a\u202Eb', 'é', 'a\nb', 'a/b', '-x']) {
+      expect(parse(proposalLine(keyed({ acks: [{ id, reason: 'handled' }] })))).toEqual(refused('malformed-item'));
+    }
   });
 
   it('refuses a getter, Proxy or non-plain parser input', () => {

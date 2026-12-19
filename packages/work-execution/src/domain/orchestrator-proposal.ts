@@ -26,7 +26,7 @@ export const MAX_ORCHESTRATOR_PROPOSAL_ITEMS = 50;
 /** A proposal reason is one non-empty line of at most 200 characters. */
 export const MAX_ORCHESTRATOR_REASON_LENGTH = 200;
 
-/** A finding id is a bounded, non-empty, one-line string. */
+/** A finding id is a bounded, non-empty, one-line ASCII string. */
 export const MAX_ORCHESTRATOR_FINDING_ID_LENGTH = 256;
 
 /** Owner-facing escalation text is bounded like a reason. */
@@ -44,6 +44,8 @@ export const MAX_ORCHESTRATOR_PROPOSAL_INPUT_LENGTH = 1024 * 1024;
 const LANE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{0,31}$/;
 const RUN_ID_PATTERN = /^run-[0-9A-Z]{26}$/;
 const WORK_ORDER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/** A finding id is an ASCII heading such as `2026-12-18 17:05 ET`. */
+const FINDING_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 :._-]*$/;
 const WORK_ORDER_PREFIX = 'wo-fleet-v2-';
 const ADMIN_SUFFIX = '--admin';
 
@@ -226,33 +228,16 @@ function validateKeys(item: Record<string, unknown>, kind: WireKind): Orchestrat
 
 type StringCheck = Success<string> | Refusal;
 
-/** Bidirectional controls and zero-width characters, which hide or reorder text. */
-function isInvisibleFormatting(codePoint: number): boolean {
-  return (
-    codePoint === 0x061c
-    || (codePoint >= 0x200b && codePoint <= 0x200f)
-    || (codePoint >= 0x202a && codePoint <= 0x202e)
-    || codePoint === 0x2060
-    || (codePoint >= 0x2066 && codePoint <= 0x2069)
-    || codePoint === 0xfeff
-  );
-}
+/**
+ * Control, format and default-ignorable characters (bidi controls, zero-width
+ * and joiner characters, U+034F and the like) plus the Unicode line and
+ * paragraph separators.
+ */
+const FORBIDDEN_TEXT = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\u2028\u2029]/u;
 
-/** Whether text contains a C0/C1 control character or a Unicode line separator. */
+/** Whether text contains a character that could hide, reorder or break a line. */
 function containsControlCharacter(value: string): boolean {
-  for (const character of value) {
-    const codePoint = character.codePointAt(0) ?? 0;
-    if (
-      codePoint <= 0x1f
-      || (codePoint >= 0x7f && codePoint <= 0x9f)
-      || codePoint === 0x2028
-      || codePoint === 0x2029
-      || isInvisibleFormatting(codePoint)
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return FORBIDDEN_TEXT.test(value);
 }
 
 function checkReason(value: unknown): StringCheck {
@@ -266,11 +251,14 @@ function checkReason(value: unknown): StringCheck {
 }
 
 function checkFindingId(value: unknown): StringCheck {
-  if (typeof value !== 'string' || value.length === 0 || containsControlCharacter(value)) {
+  if (typeof value !== 'string' || value.length === 0) {
     return refuse('malformed-item');
   }
   if (value.length > MAX_ORCHESTRATOR_FINDING_ID_LENGTH) {
     return refuse('too-long');
+  }
+  if (!FINDING_ID_PATTERN.test(value)) {
+    return refuse('malformed-item');
   }
   return { ok: true, value };
 }
