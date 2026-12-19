@@ -131,6 +131,9 @@ async function readInstallationHosts(): Promise<readonly WorkUnitFactsHost[]> {
     if (!host.roles.includes('lane-runner') || host.runner === undefined || host.runner.optional === true) {
       continue;
     }
+    if (host.runner.availability === 'draining' || host.runner.availability === 'absent') {
+      continue;
+    }
     hosts.push({
       name,
       eligible: true,
