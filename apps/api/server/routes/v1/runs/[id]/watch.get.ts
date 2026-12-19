@@ -160,45 +160,41 @@ const TIMEOUT_UNAVAILABLE = {
 
 /** A read still in flight counts as abandoned after this long, so a new read may start. */
 const READ_ABANDONED_AFTER_MS = 6 * WATCH_DEADLINE_MS;
-/** The most unsettled reads kept per caller and run: abandoned reads cannot pile up beyond it. */
-const MAX_READ_MARKS_PER_KEY = 2;
+/** The most marks kept in all: a full map refuses a new read, it never evicts a live mark. */
+const MAX_READ_MARKS_TOTAL = 256;
 
 interface ReadMark {
   readonly startedMs: number;
 }
 
 /**
- * The reads still in flight, one list of marks per caller and run. A read the
- * deadline abandoned keeps its mark until the port settles it, so a caller
- * cannot stack further reads of the same run behind one that has not answered.
- * A mark older than `READ_ABANDONED_AFTER_MS` no longer blocks a new read, but
- * at most `MAX_READ_MARKS_PER_KEY` marks exist per key. Each read releases only
- * its own mark, so a late settle never frees a newer read's.
+ * The reads still in flight, one mark per caller and run. A read the deadline
+ * abandoned keeps its mark until the port settles it, so a caller cannot stack
+ * further reads of the same run behind one that has not answered. A mark older
+ * than `READ_ABANDONED_AFTER_MS` is removed whenever the map is touched, so a
+ * port that never settles cannot hold a key or the map for ever; the map holds
+ * at most `MAX_READ_MARKS_TOTAL` marks. Each read releases only its own mark
+ * (the mark object is its token), so the late settle of a removed mark frees
+ * nothing of a newer read.
  */
-const readMarks = new Map<string, ReadMark[]>();
+const readMarks = new Map<string, ReadMark>();
 
 function startRead(key: string, nowMs: number): ReadMark | null {
-  const marks = readMarks.get(key) ?? [];
-  const live = marks.some((mark) => nowMs - mark.startedMs < READ_ABANDONED_AFTER_MS);
-  if (live || marks.length >= MAX_READ_MARKS_PER_KEY) {
+  for (const [markKey, mark] of readMarks) {
+    if (nowMs - mark.startedMs >= READ_ABANDONED_AFTER_MS) {
+      readMarks.delete(markKey);
+    }
+  }
+  if (readMarks.has(key) || readMarks.size >= MAX_READ_MARKS_TOTAL) {
     return null;
   }
   const mark: ReadMark = { startedMs: nowMs };
-  marks.push(mark);
-  readMarks.set(key, marks);
+  readMarks.set(key, mark);
   return mark;
 }
 
 function endRead(key: string, mark: ReadMark): void {
-  const marks = readMarks.get(key);
-  if (marks === undefined) {
-    return;
-  }
-  const index = marks.indexOf(mark);
-  if (index >= 0) {
-    marks.splice(index, 1);
-  }
-  if (marks.length === 0) {
+  if (readMarks.get(key) === mark) {
     readMarks.delete(key);
   }
 }

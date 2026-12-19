@@ -482,15 +482,12 @@ describe("GET /v1/runs/:id/watch", () => {
     }
   });
 
-  it("ages an unsettled read: after six deadlines a new read may start, at most two marks are kept, and a late settle frees only its own", async () => {
+  it("ages an unsettled read: after six deadlines a new read may start, and a late settle frees only its own mark", async () => {
     configureApi("read", "watch-aged-mark");
     const settlers: ((result: WatchLaneRunResult) => void)[] = [];
     let calls = 0;
     configureWatchCall(async () => {
       calls += 1;
-      if (calls === 2) {
-        return { outcome: "ok", exitCode: 0, lines: [], nextCursor: 0, eof: true, redactedCount: 0 };
-      }
       return new Promise<WatchLaneRunResult>((resolve) => {
         settlers.push(resolve);
       });
@@ -505,30 +502,74 @@ describe("GET /v1/runs/:id/watch", () => {
       expect((await get(`/v1/runs/${RUN_ID}/watch`)).status).toBe(429);
       expect(calls).toBe(1);
 
-      // Six deadlines later the mark counts as abandoned: a new read starts (read 2 answers).
+      // Six deadlines later the mark counts as abandoned and is removed: read 2 starts.
       offsetMs = 31_000;
-      expect((await get(`/v1/runs/${RUN_ID}/watch`)).status).toBe(200);
+      expect((await get(`/v1/runs/${RUN_ID}/watch`)).status).toBe(503);
       expect(calls).toBe(2);
 
-      // Read 3 also never answers: two marks (reads 1 and 3) are now held.
+      // Read 1 settles late. It frees nothing: read 2's mark still counts, so a third read is refused.
+      settlers[0]?.(done);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect((await get(`/v1/runs/${RUN_ID}/watch`)).status).toBe(429);
+      expect(calls).toBe(2);
+
+      // Read 2 ages out; read 3 starts; read 2's late settle again frees nothing of read 3.
+      offsetMs = 100_000;
       expect((await get(`/v1/runs/${RUN_ID}/watch`)).status).toBe(503);
       expect(calls).toBe(3);
-
-      // Even long after both marks aged, a third mark is not kept.
-      offsetMs = 100_000;
+      settlers[1]?.(done);
+      await new Promise<void>((resolve) => setImmediate(resolve));
       expect((await get(`/v1/runs/${RUN_ID}/watch`)).status).toBe(429);
       expect(calls).toBe(3);
 
-      // Read 1 settles late: it frees only its own mark, so one read may start again.
-      settlers[0]?.(done);
+      // Read 3 settles: its own mark is freed, and the run can be read again.
+      settlers[2]?.(done);
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect((await get(`/v1/runs/${RUN_ID}/watch`)).status).toBe(503);
       expect(calls).toBe(4);
-      // Read 4 holds the second mark again, so the next read is refused.
-      expect((await get(`/v1/runs/${RUN_ID}/watch`)).status).toBe(429);
-      expect(calls).toBe(4);
     } finally {
       clock.mockRestore();
+      for (const settle of settlers) {
+        settle(done);
+      }
+    }
+  }, 40_000);
+
+  it("keeps at most 256 marks in all: a full map refuses a new read with 429 and never evicts a live mark", async () => {
+    setActiveApiToken(VALID_TOKEN);
+    configureFleetApiRuntime({ stateDir: tempDir });
+    configurePresentedTokenResolver((event) => ({
+      tokenId: String(event.node.req.headers["x-test-caller"] ?? "none"),
+      scopes: ["read"],
+    }));
+    configureWorkComposition(null);
+    const settlers: ((result: WatchLaneRunResult) => void)[] = [];
+    let calls = 0;
+    configureWatchCall(async () => {
+      calls += 1;
+      return new Promise<WatchLaneRunResult>((resolve) => {
+        settlers.push(resolve);
+      });
+    });
+    const done = { outcome: "ok", exitCode: 0, lines: [], nextCursor: 0, eof: true, redactedCount: 0 } as const;
+    try {
+      const requests: Promise<Response>[] = [];
+      for (let index = 0; index < 300; index += 1) {
+        const runId = `run-01JB${String(index).padStart(22, "0")}`;
+        requests.push(
+          fetch(`${baseUrl}/v1/runs/${runId}/watch`, {
+            headers: {
+              authorization: `Bearer ${VALID_TOKEN}`,
+              "x-test-caller": `bound-caller-${Math.floor(index / 50)}`,
+            },
+          }),
+        );
+      }
+      const statuses = (await Promise.all(requests)).map((response) => response.status);
+      expect(statuses.filter((status) => status === 503)).toHaveLength(256);
+      expect(statuses.filter((status) => status === 429)).toHaveLength(44);
+      expect(calls).toBe(256);
+    } finally {
       for (const settle of settlers) {
         settle(done);
       }
