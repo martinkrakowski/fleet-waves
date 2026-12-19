@@ -2,6 +2,13 @@ import { createHash } from 'node:crypto';
 import { appendFile } from 'node:fs/promises';
 import type { JsonObject, JsonValue } from '@fleet/hostd-protocol';
 
+/** UTF-16 code-unit order: the order the default `sort()` gives strings, stated explicitly. */
+function compareCodeUnits(left: string, right: string): number {
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
+}
+
 export interface AuditEntry {
   readonly id: string;
   readonly verb: string;
@@ -32,7 +39,7 @@ function canonicalJson(value: JsonValue, depth: number = 0): string {
   }
   const record = value as JsonObject;
   const members = Object.keys(record)
-    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+    .sort(compareCodeUnits)
     .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key] as JsonValue, depth + 1)}`);
   return `{${members.join(',')}}`;
 }

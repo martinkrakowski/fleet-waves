@@ -31,6 +31,7 @@ import {
   parseSegmentedJournalEntryStateRecord,
   parseVersionedJournalEntryStateRecord,
 } from '../ExecutionJournalAdapter.adapter.js';
+import { compareCodeUnits } from './code-unit-order.js';
 import { JournalSegmentError, MAX_RECORD_BYTES, readSegment, fsyncDirectory } from './jsonl-segment.js';
 import { readSealedIndex, verifySealedSegmentIndex } from './segment-index.js';
 import { MANIFEST_FILE_NAME, writeManifest, type JournalManifest } from './manifest.js';
@@ -456,7 +457,7 @@ function buildSealedIndex(
   entries: readonly ActionJournalEntryRecord[],
   lineByteLengths: readonly number[],
 ): { index: SealedSegmentIndex; byteLength: number } {
-  const ids = [...new Set(entries.map((entry) => entry.id))].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+  const ids = [...new Set(entries.map((entry) => entry.id))].sort(compareCodeUnits);
   const byAttempt: Record<string, { segment: string; offset: number; length: number }[]> = {};
   let offset = 0;
   entries.forEach((entry, position) => {

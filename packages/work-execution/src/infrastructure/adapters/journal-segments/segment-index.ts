@@ -25,6 +25,7 @@ import {
   type DurableFileFs,
   type SealedSegmentRef,
 } from './manifest.js';
+import { compareCodeUnits } from './code-unit-order.js';
 import { readSegment, type JournalSegmentOptions } from './jsonl-segment.js';
 
 export const SEALED_INDEX_SCHEMA_VERSION = 1;
@@ -243,7 +244,7 @@ export async function verifySealedSegmentIndex(
     throw refuse('the sealed segment line lengths do not add up to the manifest byte length');
   }
 
-  const sortedIds = [...ids].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+  const sortedIds = [...ids].sort(compareCodeUnits);
   if (index.ids.length !== sortedIds.length || sortedIds.some((id, position) => index.ids[position] !== id)) {
     throw refuse('the sealed index ids differ from the segment entries');
   }
