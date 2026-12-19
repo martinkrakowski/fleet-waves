@@ -4,7 +4,7 @@
 
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -335,6 +335,17 @@ describe('GateSequence start', () => {
     expect(await startOver(3000)).toMatch(/^RUNNING \d+ \d+$/);
     expect(await waitEnded()).toMatch(/^done \d+ 2$/);
   }, 90_000);
+
+  it('refuses a linked supervisor directory before it reads any marker in it', async () => {
+    const commands = [command(0, 'true'), command(1, 'true')];
+    const target = join(base, 'elsewhere');
+    mkdirSync(target);
+    writeFileSync(join(target, 'meta'), `1 2 ${RUN_ID}\n`);
+    mkdirSync(root, { recursive: true });
+    symlinkSync(target, supervisorDir());
+    expect(await jobs.startSequence(request(commands))).toEqual({ ok: false, reason: 'sequence-exists-other-run' });
+    expect(readdirSync(target)).toEqual(['meta']);
+  }, 20_000);
 
   it('answers ended on a repeated start of a sequence that already ended', async () => {
     const commands = [command(0, 'exit 3'), command(1, 'true')];
