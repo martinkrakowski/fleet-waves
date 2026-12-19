@@ -450,6 +450,26 @@ describe('readInvariantActiveRunWorktrees (INV10 input)', () => {
     expect(probes[0]).toHaveLength(1);
   });
 
+  it('judges an intent\'s age by the supplied pass time, and by the wall clock only when none is supplied', async () => {
+    // Opened at 10:30 on 2026-12-02: at the supplied time 10:45 it is recent (hidden); at the wall clock it is old.
+    const recent = read([withAttempt(RUN_A)], { [RUN_A]: [conduct(RUN_A, 'running'), intent(RUN_A)] }, { nowMs: Date.parse('2026-12-02T10:45:00.000Z') });
+    expect(await recent.out).toEqual([]);
+    const late = read([withAttempt(RUN_A)], { [RUN_A]: [conduct(RUN_A, 'running'), intent(RUN_A)] }, { attempts: { [`a-${RUN_A}`]: attemptOf(`a-${RUN_A}`) }, nowMs: Date.parse('2026-12-02T11:30:00.000Z') });
+    expect(await late.out).toHaveLength(1);
+    // Without a supplied clock the wall clock decides: an intent stamped now hides the run, a 2026-12-02 one does not.
+    const fresh = { ...intent(RUN_A), recordedAtIso: new Date().toISOString() };
+    const wall = await readInvariantActiveRunWorktrees(
+      {
+        runRepo: { list: async () => [withAttempt(RUN_A)] as never },
+        runJournal: { listForRun: async () => [conduct(RUN_A, 'running'), fresh] as never },
+        attemptRepo: { findAttemptById: async () => attemptOf(`a-${RUN_A}`) as never },
+        worktreeExistence: { probeExistence: async (requests) => requests.map(() => 'present' as const) },
+      },
+      1000,
+    );
+    expect(wall).toEqual([]);
+  });
+
   it('still counts an absent worktree for an old prepare intent and for any other open intent', async () => {
     const other = { kind: 'intent', runId: RUN_B, key: `${RUN_B}/r0/collect/0/a1`, recordedAtIso: '2026-12-02T10:44:00.000Z' };
     const { out, probes } = read(
