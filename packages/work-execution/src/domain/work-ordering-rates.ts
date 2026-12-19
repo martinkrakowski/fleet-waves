@@ -828,7 +828,7 @@ export function expectedMinutesForUnit(
   },
   isProxy: IsProxy,
 ): ExpectedMinutesForUnit | WorkOrderingRatesRefusal {
-  const snapshot = readSnapshot(unit, isProxy, MAX_PACKAGE_TERMS);
+  const snapshot = readSnapshot(unit, isProxy);
   if (!snapshot.ok) {
     return snapshot;
   }

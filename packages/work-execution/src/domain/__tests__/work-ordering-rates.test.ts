@@ -500,6 +500,34 @@ describe('work-ordering rates', () => {
     expect(expectedMinutesForUnit(rates, { tier: 0, extra: 1 } as never, isProxy)).toMatchObject({ ok: false });
   });
 
+  it('refuses a unit list over its own cap by cause: 257 packages with a getter are hostile, 257 plain are too large', () => {
+    const rates = aggregateLaneHistoryRates({ lanes: [] }, isProxy);
+    let getterRuns = 0;
+    const withGetter: unknown[] = new Array(257);
+    Object.defineProperty(withGetter, 0, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        getterRuns += 1;
+        throw new Error('must not run');
+      },
+    });
+    expectRefusal(
+      expectedMinutesForUnit(rates, { tier: 0, packages: withGetter } as never, isProxy),
+      'hostile-input',
+      'packages[0]',
+    );
+    expect(getterRuns).toBe(0);
+    expectRefusal(
+      expectedMinutesForUnit(rates, { tier: 0, packages: new Array(257).fill('packages/a') } as never, isProxy),
+      'input-too-large',
+      'packages',
+    );
+    expect(
+      expectedMinutesForUnit(rates, { tier: 0, packages: new Array(256).fill('packages/a') } as never, isProxy),
+    ).toMatchObject({ known: false });
+  });
+
   it('caps each named list at its own limit: a long sources list is not a long timings or lanes list', () => {
     const sources = (count: number) =>
       Array.from({ length: count }, (_, index) => ({ source: `source-${index}`, status: 'read' }));
