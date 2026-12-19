@@ -222,6 +222,8 @@ describe('GateSequence read states', () => {
     expect((await jobs.poll(readRequest(ref(1)))).state).toBe('unreachable');
     const batch = await jobs.readStatuses([HASH]);
     expect(batch.ok && batch.statuses.get(ref(1))).toBeUndefined();
+    expect(batch.ok && batch.statuses.get(ref(900))).toBeUndefined();
+    expect(batch.ok && batch.statuses.size).toBe(0);
   });
 
   it('gives a supervisor with no pid file the same grace in the per-job and the batched read', async () => {
