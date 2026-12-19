@@ -182,8 +182,9 @@ function explainNextCommands(attempt: AttemptRecord): ExplainNextCommand[] {
 
 /** The collected head commit of an attempt, or null when none is recorded. */
 function nonEmptyHeadCommit(attempt: AttemptRecord): string | null {
-  const head = attempt.artifacts?.headCommit;
-  return typeof head === 'string' && head !== '' ? head : null;
+  return typeof attempt.artifacts?.headCommit === 'string' && attempt.artifacts.headCommit !== ''
+    ? attempt.artifacts.headCommit
+    : null;
 }
 
 /** True when the attempt changed, or vanished, between the two reads. */
