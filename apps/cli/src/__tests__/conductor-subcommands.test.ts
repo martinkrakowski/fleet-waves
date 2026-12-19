@@ -32,6 +32,7 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor halt --lift --if-changed-at <iso>
        fleet-v2 conductor park label <runId> <true-blocker|false-positive|stale-base|no-op|valid-unfixed> --park <parkId>
        fleet-v2 conductor pass-health [--max-age-minutes <n>]
+       fleet-v2 conductor refresh-seat-plan <runId>
        fleet-v2 conductor release-due [--checkout <abs>] [--min-interval-minutes <n>]
 
 conductor close-work-order closes a hand-merged work order as merged against a
@@ -67,6 +68,16 @@ one JSON document, exits 0 when a pass inside the window (default 30 minutes)
 succeeded, 1 when every recent pass failed, none is recent or the evidence is missing,
 unreadable, stale or dated in the future, and 2 on a usage error. It writes
 nothing and takes no lock.
+
+conductor refresh-seat-plan rebuilds the remaining seats of one parked run's plan from
+the installation as it is now: new fix seats are appended, the review list is
+rebuilt, and a seat that is barred, removed or of an implementer's model family
+is never added. It runs under the driver lease guard (a live driver lease
+refuses it), writes the latest attempt once with the plan it replaced and
+journals one entry naming both plan digests. It never runs by itself; run
+conductor resume afterwards where the park needs it. It prints one JSON
+document, exits 0 when refreshed or unchanged, 1 when refused or the run is
+not found and 2 on a usage error.
 
 conductor release-due is read-only: it prints one JSON document, exits 0 when a
 release is due, 1 when it is not due and 2 on a usage error, and never

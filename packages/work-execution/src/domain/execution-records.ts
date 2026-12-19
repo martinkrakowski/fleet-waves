@@ -631,7 +631,6 @@ export interface SeatObservationRecord {
   readonly via: 'cli' | 'mcp';
 }
 
-/** Serializable record of one dispatch or one fresh fix session. */
 export interface AttemptSeatPlanRefreshRecord {
   readonly refreshedAtIso: string;
   readonly fromRef: string;
@@ -639,6 +638,7 @@ export interface AttemptSeatPlanRefreshRecord {
   readonly from: SeatPlanProps;
 }
 
+/** Serializable record of one dispatch or one fresh fix session. */
 export interface AttemptRecord {
   /** Record schema version on disk (Q5a, D6); absent reads as 1. */
   readonly schemaVersion?: number;

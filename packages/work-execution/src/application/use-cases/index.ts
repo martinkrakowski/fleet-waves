@@ -93,6 +93,7 @@ export * from "./RecordSeatObservationUseCase.use-case.js";
 export * from "./RecordShadowDayUseCase.use-case.js";
 export * from "./RecordWorkOrderingComparisonUseCase.use-case.js";
 export * from "./RefreshChainsUseCase.use-case.js";
+export * from "./RefreshLaneRunSeatPlanUseCase.use-case.js";
 export * from "./RegisterWorkOrderUseCase.use-case.js";
 export * from "./ReleaseParkedWorktreesUseCase.use-case.js";
 export * from "./ReportSpendUseCase.use-case.js";
