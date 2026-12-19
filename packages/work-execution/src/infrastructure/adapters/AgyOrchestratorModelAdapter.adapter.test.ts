@@ -11,7 +11,7 @@ import type {
   OrchestratorModelUnavailableReason,
 } from '../../application/ports/out/OrchestratorModelPort.out-port.js';
 import { AGY_RUNNER_ENV_ALLOWLIST, resolveBundledAgyRunPath } from './AgyRunnerAdapter.adapter.js';
-import { AgyOrchestratorModelAdapter } from './AgyOrchestratorModelAdapter.adapter.js';
+import { AgyOrchestratorModelAdapter, agyTickArgv } from './AgyOrchestratorModelAdapter.adapter.js';
 
 /**
  * The agy tick adapter never runs agy: a fake executor records the argv and
@@ -408,5 +408,50 @@ describe('AgyOrchestratorModelAdapter', () => {
     const free = await adapterOver(new FakeExecutor({ exitCode: 0, stdout: zero }), new FakeWriter()).ask(request());
     if (free.kind !== 'answered') throw new Error('the tick did not answer');
     expect(free.usage.costUsd).toBe(0);
+  });
+
+  test('starts nothing when less than a minute is left after the writer, and rounds the remote limit down', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const slowWriter = async (): Promise<void> => {
+      vi.advanceTimersByTime(2);
+    };
+    const tooLate = new FakeExecutor(answeredRun('a proposal'));
+    const late = new AgyOrchestratorModelAdapter({
+      seatId: SEAT,
+      model: MODEL,
+      scratchDir: SCRATCH,
+      executor: tooLate,
+      writeBrief: slowWriter,
+      timeoutMs: TICK_BUDGET_MS,
+    });
+    expect(reasonOf(await late.ask(request({ timeoutMs: 60_001 })))).toBe('timeout');
+    expect(tooLate.calls).toHaveLength(0);
+
+    const justEnough = new FakeExecutor(answeredRun('a proposal'));
+    const enough = new AgyOrchestratorModelAdapter({
+      seatId: SEAT,
+      model: MODEL,
+      scratchDir: SCRATCH,
+      executor: justEnough,
+      writeBrief: async (): Promise<void> => undefined,
+      timeoutMs: TICK_BUDGET_MS,
+    });
+    expect((await enough.ask(request({ timeoutMs: 60_000 }))).kind).toBe('answered');
+    expect(justEnough.calls[0]?.argv).toContain('1m');
+
+    for (const remainingMs of [60_000, 60_001, 119_999, 120_000, 179_999, 45 * 60_000]) {
+      const argv = agyTickArgv({ scratchDir: SCRATCH, model: MODEL, timeoutMs: remainingMs });
+      const minutes = Number.parseInt(argv[argv.length - 1] ?? '', 10);
+      expect(minutes * 60_000).toBeLessThanOrEqual(remainingMs);
+    }
+  });
+
+  test('bounds an executor that ignores its own timeout', async () => {
+    vi.useFakeTimers();
+    const hung: CommandExecutorPort = { run: () => new Promise<CommandRunResult>(() => undefined) };
+    const adapter = adapterOver(hung, new FakeWriter(), { timeoutMs: 120_000 });
+    const pending = adapter.ask(request({ timeoutMs: 120_000 }));
+    await vi.advanceTimersByTimeAsync(121_000 + 31_000);
+    expect(reasonOf(await pending)).toBe('timeout');
   });
 });

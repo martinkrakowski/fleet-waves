@@ -9,10 +9,10 @@
  * The budget of one call in milliseconds, or null when the caller's bound is
  * present but cannot be kept (zero, negative or not a finite number): such a
  * call is a timeout at once and starts nothing. Only an ABSENT bound
- * (undefined or null) means the seat's budget.
+ * (undefined) means the seat's budget; an explicit null is not absent.
  */
 export function callBudgetMs(requestTimeoutMs: unknown, seatTimeoutMs: number): number | null {
-  if (requestTimeoutMs === undefined || requestTimeoutMs === null) return seatTimeoutMs;
+  if (requestTimeoutMs === undefined) return seatTimeoutMs;
   if (typeof requestTimeoutMs !== 'number' || !Number.isFinite(requestTimeoutMs) || requestTimeoutMs <= 0) {
     return null;
   }

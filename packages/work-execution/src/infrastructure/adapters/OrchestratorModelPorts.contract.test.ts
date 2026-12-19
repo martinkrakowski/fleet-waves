@@ -184,7 +184,7 @@ describe.each([AGY, OPENCODE])('the $name orchestrator model port', (harness) =>
     expect(executor.calls[0]?.options?.timeoutMs ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(SEAT_BUDGET_MS);
   });
 
-  test.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, '5000'])(
+  test.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, '5000', null])(
     'answers timeout at once and starts nothing for the unusable bound %s',
     async (bound) => {
       let writes = 0;
@@ -233,6 +233,12 @@ const FAILURES: ReadonlyArray<{
 }> = [
   { row: 'an executor that throws', reply: { exitCode: null, throws: true }, agy: 'transport', opencode: 'transport' },
   { row: 'a spawn error', reply: { exitCode: null, errorCode: 'spawn-error' }, agy: 'transport', opencode: 'transport' },
+  {
+    row: 'a spawn error with quota text on stderr (the command never ran, so the text is not the provider)',
+    reply: { exitCode: null, errorCode: 'spawn-error', stderr: 'request failed: status 429' },
+    agy: 'transport',
+    opencode: 'transport',
+  },
   { row: 'no exit status and no typed cause', reply: { exitCode: null }, agy: 'transport', opencode: 'transport' },
   {
     row: 'ssh exit 255 with a connection timeout message',

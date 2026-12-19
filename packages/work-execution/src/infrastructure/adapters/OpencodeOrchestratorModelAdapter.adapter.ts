@@ -651,7 +651,15 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
     if (remaining <= 0) return unavailable(this.seatId, 'timeout');
     let result: CommandRunResult;
     try {
-      result = await this.options.executor.run(this.argv(), this.runOptions(remaining));
+      const ran = await waitWithinDeadline(
+        Promise.resolve(this.options.executor.run(this.argv(), this.runOptions(remaining))),
+        remaining,
+      );
+      // An executor that ignores its own timeout is still bound by the deadline.
+      result =
+        ran.kind === 'done'
+          ? ran.value
+          : { exitCode: null, signal: null, stdout: '', stderr: '', errorCode: 'timeout' };
     } catch {
       // An executor that throws never ran the command.
       return unavailable(this.seatId, 'transport');
@@ -673,7 +681,11 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
       const rows = agentRowsOf(body);
       if (rows !== null && rows.length === 0 && attempt < AGENT_LIST_RETRIES) {
         if (deadline - Date.now() <= AGENT_LIST_RETRY_SLEEP_MS) return unavailable(this.seatId, 'timeout');
-        await this.options.sleep(AGENT_LIST_RETRY_SLEEP_MS);
+        const slept = await waitWithinDeadline(
+          Promise.resolve(this.options.sleep(AGENT_LIST_RETRY_SLEEP_MS)),
+          deadline - Date.now(),
+        );
+        if (slept.kind === 'expired') return unavailable(this.seatId, 'timeout');
         continue;
       }
       return judgeAgent(body, this.options.agent) === 'read-only' ? null : unavailable(this.seatId, 'refused');
@@ -684,18 +696,11 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
   private async readAgentList(remainingMs: number): Promise<
     { readonly kind: 'read'; readonly body: unknown } | { readonly kind: 'failed'; readonly reason: 'timeout' | 'transport' }
   > {
-    if (remainingMs <= 0) return { kind: 'failed', reason: 'timeout' };
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const expired = new Promise<'expired'>((resolve) => {
-      timer = setTimeout(() => resolve('expired'), remainingMs);
-    });
     try {
-      const outcome = await Promise.race([this.options.readAgents(this.options.scratchDir), expired]);
-      return outcome === 'expired' ? { kind: 'failed', reason: 'timeout' } : { kind: 'read', body: outcome };
+      const read = await waitWithinDeadline(Promise.resolve(this.options.readAgents(this.options.scratchDir)), remainingMs);
+      return read.kind === 'expired' ? { kind: 'failed', reason: 'timeout' } : { kind: 'read', body: read.value };
     } catch {
       return { kind: 'failed', reason: 'transport' };
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
     }
   }
 

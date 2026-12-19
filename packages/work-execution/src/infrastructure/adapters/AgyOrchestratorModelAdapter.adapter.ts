@@ -437,7 +437,8 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
     if (written !== null) return written;
     const startedAt = Date.now();
     const remaining = deadline - startedAt;
-    if (remaining <= 0) return this.unavailable('timeout');
+    // agy-run takes whole minutes and enforces at least one: below a minute nothing is left to run in.
+    if (remaining < AGY_TICK_MIN_BUDGET_MS) return this.unavailable('timeout');
     const argv = agyTickArgv({
       scratchDir: this.options.scratchDir,
       model: this.options.model,
@@ -474,12 +475,21 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
   /** Run the pinned argv on the lane host with the agy environment allow-list. */
   private async run(argv: readonly string[], timeoutMs: number): Promise<CommandRunResult> {
     try {
-      return await this.options.executor.run(argv, {
-        env: buildAgyRunnerEnv(undefined, { transport: this.options.transport }),
+      const ran = await waitWithinDeadline(
+        Promise.resolve(
+          this.options.executor.run(argv, {
+            env: buildAgyRunnerEnv(undefined, { transport: this.options.transport }),
+            timeoutMs,
+            killProcessTree: true,
+            maxBufferBytes: AGY_TICK_MAX_BUFFER_BYTES,
+          }),
+        ),
         timeoutMs,
-        killProcessTree: true,
-        maxBufferBytes: AGY_TICK_MAX_BUFFER_BYTES,
-      });
+      );
+      // An executor that ignores its own timeout is still bound by the deadline.
+      return ran.kind === 'done'
+        ? ran.value
+        : { exitCode: null, signal: null, stdout: '', stderr: '', errorCode: 'timeout' };
     } catch {
       // An executor that throws never ran the command: no exit status, no
       // output, and a transport failure rather than a refusal.
@@ -501,12 +511,17 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
    */
   private async abortRemote(): Promise<void> {
     try {
-      await this.options.executor.run([AGY_RUN_COMMAND, '--abort', '--dir', this.options.scratchDir], {
-        env: buildAgyRunnerEnv(undefined, { transport: this.options.transport }),
-        timeoutMs: AGY_ABORT_TIMEOUT_MS,
-        killProcessTree: true,
-        maxBufferBytes: AGY_ABORT_MAX_BUFFER_BYTES,
-      });
+      await waitWithinDeadline(
+        Promise.resolve(
+          this.options.executor.run([AGY_RUN_COMMAND, '--abort', '--dir', this.options.scratchDir], {
+            env: buildAgyRunnerEnv(undefined, { transport: this.options.transport }),
+            timeoutMs: AGY_ABORT_TIMEOUT_MS,
+            killProcessTree: true,
+            maxBufferBytes: AGY_ABORT_MAX_BUFFER_BYTES,
+          }),
+        ),
+        AGY_ABORT_TIMEOUT_MS,
+      );
     } catch {
       // Best effort: the remote run ends at its own print timeout at the latest.
     }

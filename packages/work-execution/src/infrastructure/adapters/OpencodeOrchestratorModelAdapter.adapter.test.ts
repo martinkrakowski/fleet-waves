@@ -648,4 +648,24 @@ describe('OpencodeOrchestratorModelAdapter bounds', () => {
     }).ask(REQUEST);
     expect(thrown).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'transport' });
   });
+
+  it('bounds a retry wait that never settles, and an executor that never answers', async () => {
+    vi.useFakeTimers();
+    try {
+      const stuckSleep = makeAdapter({
+        timeoutMs: 10_000,
+        readAgents: async () => ({ data: [] }),
+        sleep: () => new Promise<void>(() => undefined),
+      }).ask({ ...REQUEST, timeoutMs: 10_000 });
+      await vi.advanceTimersByTimeAsync(11_000);
+      expect(await stuckSleep).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'timeout' });
+
+      const hungExecutor: CommandExecutorPort = { run: () => new Promise<CommandRunResult>(() => undefined) };
+      const stuckRun = makeAdapter({ executor: hungExecutor, timeoutMs: 10_000 }).ask({ ...REQUEST, timeoutMs: 10_000 });
+      await vi.advanceTimersByTimeAsync(11_000);
+      expect(await stuckRun).toEqual({ kind: 'unavailable', seatId: SEAT_ID, reason: 'timeout' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
