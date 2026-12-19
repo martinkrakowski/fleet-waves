@@ -146,7 +146,9 @@ describe('EvidenceAssessmentRepositoryAdapter delta appends', () => {
     expect(text.endsWith('\n')).toBe(true);
     expect(text).not.toContain('"revis{');
     expect((await reader.findAssessmentById('a-1'))?.revision).toBe(2);
-  });
+    // Real file stores with a durable write per save: the same work as the tests of this file that already carry
+    // 60 s. No timer, clock or concurrency is involved; the default 5 s only measured how busy the host was.
+  }, 60_000);
 
   it('garbage inside the delta is unreadable for a read-only reader, and nothing is written', async () => {
     await seed(2);
