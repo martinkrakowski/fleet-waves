@@ -35,7 +35,7 @@ import {
   RUN_STOP_REFUSAL_KINDS,
   FAN_OUT_MAX_N,
   FAN_OUT_MIN_N,
-  isSafeLaneRunBranchName,
+  isSafeLaneBranchName,
   parseLaneRunFanOutMode,
   parseLaneRunProvenance,
 } from '../lane-run-records.js';
@@ -513,7 +513,7 @@ function readOptionalBranchName(recordInput: Record<string, unknown>): {
   // hostile workOrderId: an enumerable getter is never run, and its descriptor value
   // (undefined) arrives here as present-but-not-a-string (fix round 1).
   const branch = recordInput.branchName;
-  if (!isSafeLaneRunBranchName(branch)) {
+  if (!isSafeLaneBranchName(branch)) {
     return { ok: false, error: 'LaneRun branchName must be a safe branch name' };
   }
   return { ok: true, branchName: branch as string };

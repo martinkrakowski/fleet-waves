@@ -41,7 +41,7 @@ import {
   type CollectedAttemptArtifacts,
   type CommandCompletionReceipt,
 } from './execution-records.js';
-import { isSafeLaneRunBranchName } from './lane-run-records.js';
+import { isSafeLaneBranchName } from './lane-run-records.js';
 import { Attempt } from './entities/Attempt.js';
 import { CapacityReservation } from './entities/CapacityReservation.js';
 import { ActionJournalEntry } from './entities/ActionJournalEntry.js';
@@ -741,7 +741,7 @@ function assignAttemptScalarFields(snap: Record<string, unknown>): AttemptOption
   }
   const fanOutBranch = readOptionalString(snap, 'fanOutBranch');
   if (fanOutBranch !== undefined) {
-    if (out.fanOutRole === undefined || !isSafeLaneRunBranchName(fanOutBranch)) {
+    if (out.fanOutRole === undefined || !isSafeLaneBranchName(fanOutBranch)) {
       malformed();
     }
     out.fanOutBranch = fanOutBranch;

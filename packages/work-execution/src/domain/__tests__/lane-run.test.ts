@@ -1025,9 +1025,9 @@ describe('domain barrel', () => {
   });
 
   it('publishes the lane-run branch-name guard through the domain barrel', () => {
-    expect(domainBarrel.isSafeLaneRunBranchName).toBe(laneRunRecords.isSafeLaneRunBranchName);
-    expect(domainBarrel.isSafeLaneRunBranchName('fleet/run-01JB0000000000000000000000')).toBe(true);
-    expect(domainBarrel.isSafeLaneRunBranchName('../escape')).toBe(false);
+    expect(domainBarrel.isSafeLaneBranchName).toBe(laneRunRecords.isSafeLaneBranchName);
+    expect(domainBarrel.isSafeLaneBranchName('fleet/run-01JB0000000000000000000000')).toBe(true);
+    expect(domainBarrel.isSafeLaneBranchName('../escape')).toBe(false);
   });
 
   it('keeps the lane-run record types public through the domain barrel', () => {

@@ -54,7 +54,7 @@ const FAN_OUT_WINNER_ATTEMPT_ID_MAX_BYTES = 256;
  * same-named exports would make that barrel ambiguous (TS2308) and would break
  * every consumer that imports the name from `@fleet/work-execution`.
  */
-export function isSafeLaneRunBranchName(branch: unknown): branch is string {
+export function isSafeLaneBranchName(branch: unknown): branch is string {
   if (typeof branch !== 'string') {
     return false;
   }

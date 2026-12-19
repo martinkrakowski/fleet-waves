@@ -454,4 +454,13 @@ describe('FanOutPlanRecord', () => {
     expect(pendingLandsAfterWorkOrderIds(throwingParts as never, 'wo-b')).toEqual([]);
     expect(getterRuns).toBe(0);
   });
+
+  it('reads pendingLandsAfterWorkOrderIds as [] unless the input is a whole valid plan', () => {
+    const created = createFanOutPlanRecord(PLAN_INPUT);
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    // A parts-only object is not a plan, even when its parts are well formed.
+    expect(pendingLandsAfterWorkOrderIds({ parts: created.record.parts } as never, 'wo-b')).toEqual([]);
+    expect(pendingLandsAfterWorkOrderIds(created.record, 'wo-b')).toEqual(['wo-a']);
+  });
 });

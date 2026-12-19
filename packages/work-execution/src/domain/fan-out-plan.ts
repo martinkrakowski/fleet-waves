@@ -396,35 +396,25 @@ export function pendingLandsAfterWorkOrderIds(
   isProxy?: IsProxy,
 ): readonly string[] {
   try {
-    if (typeof workOrderId !== 'string' || proxyRefused(isProxy, plan)) {
+    if (typeof workOrderId !== 'string') {
       return [];
     }
-    // The plan is read once, as own data only: an inherited property or a
-    // getter is never honoured, and a Proxy is refused before any trap runs.
-    const snapshot = snapshotPlainData(plan, detectorOf(isProxy), FAN_OUT_PLAN_SNAPSHOT_LIMITS);
-    if (!snapshot.ok || typeof snapshot.value !== 'object' || snapshot.value === null) {
+    // Only a whole valid plan is read: the module's own reader snapshots the
+    // input as own data (no inherited property or getter is honoured, a Proxy
+    // is refused) and validates every field, so a partial object reads as [].
+    const read = readFanOutPlanRecord(plan, undefined, isProxy);
+    if (!read.ok) {
       return [];
     }
-    const parts = (snapshot.value as Record<string, unknown>).parts;
-    if (!Array.isArray(parts) || parts.length > FAN_OUT_PLAN_MAX_PARTS) {
-      return [];
-    }
-    const records = parts.filter(
-      (part): part is Record<string, unknown> =>
-        typeof part === 'object' && part !== null && !Array.isArray(part),
-    );
-    const owner = records.find((part) => part.workOrderId === workOrderId);
+    const parts = read.record.parts;
+    const owner = parts.find((part) => part.workOrderId === workOrderId);
     if (owner === undefined) {
       return [];
     }
-    const landsAfter = owner.landsAfter;
-    if (!Array.isArray(landsAfter) || landsAfter.length > FAN_OUT_PLAN_MAX_LANDS_AFTER) {
-      return [];
-    }
     const pending: string[] = [];
-    for (const partId of landsAfter) {
-      const target = records.find((part) => part.partId === partId);
-      if (target !== undefined && typeof target.workOrderId === 'string') {
+    for (const partId of owner.landsAfter) {
+      const target = parts.find((part) => part.partId === partId);
+      if (target !== undefined) {
         pending.push(target.workOrderId);
       }
     }
