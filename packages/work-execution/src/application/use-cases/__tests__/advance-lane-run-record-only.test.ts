@@ -488,7 +488,8 @@ describe('AdvanceLaneRunUseCase (K4-4a, record-only)', () => {
   it('test 7: a prepared attempt under no-capacity admission waits and asks the admission port once (K4-4b)', async () => {
     const harness = await makeHarness(runRecord(), attemptFixture());
     const result = await advance(harness);
-    expect(result).toEqual({ outcome: 'waiting', reason: 'admission' });
+    // This harness's admit port answers `admitted` (it writes no reservation), so the wait carries the mark.
+    expect(result).toEqual({ outcome: 'waiting', reason: 'admission', admitted: true });
     expect(harness.admissionCalls).toEqual([
       {
         attemptId: 'attempt-example-1',

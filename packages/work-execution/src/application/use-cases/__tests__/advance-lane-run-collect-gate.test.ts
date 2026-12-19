@@ -938,6 +938,22 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
     expect(parked).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'collect' });
   });
 
+  it('test 6b2: an edit-only refusal without its own code journals the commit refusal as the detail; a coded one journals none', async () => {
+    const coded = await makeHarness(runRecord(), [endedAttempt({ runner: AGY_RUNNER })]);
+    await conduct(coded, 'collecting', NOW);
+    coded.setCommitAnswer({ outcome: 'refused', reason: 'diff-findings', findings: [] });
+    await advance(coded);
+    const codedResult = (await coded.runJournal.listForKey(collectKey())).filter((entry) => entry.kind === 'result');
+    expect(codedResult.map((entry) => [entry.reasonCode, entry.detail])).toEqual([['edit-only-diff-findings', null]]);
+
+    const plain = await makeHarness(runRecord(), [endedAttempt({ runner: AGY_RUNNER })]);
+    await conduct(plain, 'collecting', NOW);
+    plain.setCommitAnswer({ outcome: 'refused', reason: 'brief-changed', findings: [] });
+    expect(await advance(plain)).toMatchObject({ result: 'refused', reasonCode: 'edit-only-refused' });
+    const plainResult = (await plain.runJournal.listForKey(collectKey())).filter((entry) => entry.kind === 'result');
+    expect(plainResult.map((entry) => [entry.reasonCode, entry.detail])).toEqual([['edit-only-refused', 'brief-changed']]);
+  });
+
   it('test 6c: an unknown commit is ambiguous and the next advance parks ambiguous collect', async () => {
     const ended = endedAttempt({ runner: AGY_RUNNER });
     const harness = await makeHarness(runRecord(), [ended]);

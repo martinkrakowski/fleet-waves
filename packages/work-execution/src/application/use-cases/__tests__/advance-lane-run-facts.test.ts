@@ -395,7 +395,8 @@ describe('AdvanceLaneRunUseCase facts (K4-4b)', () => {
   it('test 1: a prepared attempt under no-capacity waits and admits once; with a held reservation it dispatches', async () => {
     const harness = await makeHarness(runRecord(), [attemptFixture()]);
     const waited = await advance(harness);
-    expect(waited).toEqual({ outcome: 'waiting', reason: 'admission' });
+    // The default answer is `admitted`: the step marks that it reserved capacity itself.
+    expect(waited).toEqual({ outcome: 'waiting', reason: 'admission', admitted: true });
     expect(harness.admissionCalls).toEqual([
       {
         attemptId: 'attempt-example-1',
@@ -726,6 +727,18 @@ describe('AdvanceLaneRunUseCase facts (K4-4b)', () => {
     const result = await advance(harness);
     expect(result).toEqual({ outcome: 'waiting', reason: 'admission' });
     expect(Object.hasOwn(result, 'blockedBy')).toBe(false);
+  });
+
+  it('SAMEPASS: admitted true only for an admitted answer; every other admission result is unchanged', async () => {
+    const admittedRun = await makeHarness(runRecord(), [attemptFixture()]);
+    admittedRun.setAdmissionAnswer({ outcome: 'admitted' });
+    expect(await advance(admittedRun)).toEqual({ outcome: 'waiting', reason: 'admission', admitted: true });
+    const noCapacity = await makeHarness(runRecord(), [attemptFixture()]);
+    noCapacity.setAdmissionAnswer({ outcome: 'no-capacity' });
+    expect(Object.hasOwn(await advance(noCapacity), 'admitted')).toBe(false);
+    const halted = await makeHarness(runRecord(), [attemptFixture()]);
+    expect(await advance(halted, { halted: true })).toEqual({ outcome: 'waiting', reason: 'halted' });
+    expect(halted.admissionCalls).toEqual([]);
   });
 
   it('test 11c: an admitted answer never carries blockedBy', async () => {

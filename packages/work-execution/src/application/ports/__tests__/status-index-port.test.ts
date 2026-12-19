@@ -9,6 +9,12 @@
 //   parseStatusEventBatch: 'parseStatusEventBatch refuses oversized, sparse, array-like,
 //   hostile, secret-shaped, and unknown-version batches' (and, for the guard, 'parseStatusEventBatch
 //   refuses top-level null, undefined, string, and boolean as malformed without calling detector').
+// - the element-level `too-large` mapping in parseStatusEventBatch: 'returns malformed rather than
+//   too-large when an event field is an array'.
+// - the batch-wide hostile-input precedence in parseStatusEventBatch: 'prioritizes batch-wide
+//   hostile-input over earlier unknown-version elements with zero proxy traps'.
+// - the position independence of that precedence: 'answers hostile-input for a hostile element in any
+//   position of the batch'.
 import { types } from 'node:util';
 
 import { describe, expect, it, vi } from 'vitest';
@@ -59,6 +65,25 @@ const throwingDetector = (): boolean => {
 };
 
 const BAD_DETECTORS = [undefined, null, 'detector', {}, throwingDetector] as const;
+
+/**
+ * A Proxy that counts every trap it fires and then throws; the boundary must
+ * fire none, so the count stays at zero and the refusal is the detector's.
+ */
+function trapCountingProxy(target: Rec, counter: { count: number }): Rec {
+  const trap = (): never => {
+    counter.count += 1;
+    throw new Error('a proxy trap must never run');
+  };
+  const handler: ProxyHandler<Rec> = {
+    get: trap,
+    has: trap,
+    ownKeys: trap,
+    getOwnPropertyDescriptor: trap,
+    getPrototypeOf: trap,
+  };
+  return new Proxy({ ...target }, handler);
+}
 
 describe('outbound port barrel', () => {
   it('outbound port barrel re-exports LaneRunStatusIndexPort parsers', () => {
@@ -238,6 +263,89 @@ describe('parseStatusEventBatch', () => {
         reason: 'unknown-version',
       });
     }
+  });
+
+  it('returns malformed rather than too-large when an event field is an array', () => {
+    const arrayFields: readonly Rec[] = [
+      { state: ['running'] },
+      { round: [1] },
+      { tier: [2] },
+      { baseBranch: ['main'] },
+      { stopMode: ['manual'] },
+      { prNumber: [7] },
+    ];
+    for (const overrides of arrayFields) {
+      expect(parseStatusEventBatch([validEvent(overrides)], isProxy)).toEqual({
+        ok: false,
+        reason: 'malformed',
+      });
+    }
+    // A field that is not a primitive at all is a shape error as well.
+    expect(parseStatusEventBatch([validEvent({ state: { value: 'running' } })], isProxy)).toEqual({
+      ok: false,
+      reason: 'malformed',
+    });
+  });
+
+  it('prioritizes batch-wide hostile-input over earlier unknown-version elements with zero proxy traps', () => {
+    const ownKey = (key: string): Rec =>
+      Object.defineProperty(validEvent(), key, {
+        value: { polluted: true },
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      expect(parseStatusEventBatch([validEvent({ version: 2 }), ownKey(key)], isProxy)).toEqual({
+        ok: false,
+        reason: 'hostile-input',
+      });
+    }
+    // An element-level refusal before the hostile element does not hide it.
+    expect(parseStatusEventBatch([validEvent({ extra: 1 }), ownKey('__proto__')], isProxy)).toEqual({
+      ok: false,
+      reason: 'hostile-input',
+    });
+
+    const traps = { count: 0 };
+    const counted = trapCountingProxy(validEvent(), traps);
+    expect(parseStatusEventBatch([validEvent({ version: 2 }), counted], isProxy)).toEqual({
+      ok: false,
+      reason: 'hostile-input',
+    });
+    expect(traps.count).toBe(0);
+  });
+
+  it('answers hostile-input for a hostile element in any position of the batch', () => {
+    const ownKey = (key: string): Rec =>
+      Object.defineProperty(validEvent(), key, {
+        value: { polluted: true },
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    const hostile = ownKey('__proto__');
+    for (const batch of [
+      [hostile, validEvent()],
+      [validEvent(), hostile],
+      [validEvent(), hostile, validEvent()],
+    ]) {
+      expect(parseStatusEventBatch(batch, isProxy)).toEqual({ ok: false, reason: 'hostile-input' });
+    }
+    // Beside an element refused for another reason, the batch is still hostile.
+    expect(parseStatusEventBatch([validEvent({ version: 2 }), hostile], isProxy)).toEqual({
+      ok: false,
+      reason: 'hostile-input',
+    });
+    // A Proxy anywhere in the batch is refused as hostile without one trap.
+    const traps = { count: 0 };
+    const counted = trapCountingProxy(validEvent(), traps);
+    expect(parseStatusEventBatch([counted, validEvent()], isProxy)).toEqual({
+      ok: false,
+      reason: 'hostile-input',
+    });
+    expect(traps.count).toBe(0);
   });
 
   it('parseStatusEventBatch accepts an empty batch and valid StatusEventRecord batches as frozen copies detached from input', () => {

@@ -14,6 +14,10 @@ import {
   CLAIM_TRIAGE_CONSUMER_KEYS,
   CONDUCTOR_KEYS,
   CONDUCTOR_WORK_ORDERS_KEYS,
+  CONDUCTOR_ORCHESTRATOR_TICK_CAPS_KEYS,
+  CONDUCTOR_ORCHESTRATOR_TICK_KEYS,
+  CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_ENTRY_KEYS,
+  CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS,
   CONDUCTOR_REAPER_DISK_KEYS,
   CONDUCTOR_REAPER_KEYS,
   CONDUCTOR_REAPER_REPAIR_KINDS,
@@ -220,9 +224,26 @@ const fullV2File = {
       reviewSeatUnavailableWindowMinutes: 90,
       premergeMode: 'auto-attest',
       escalationSeat: 'escalation',
+      escalationTriage: 'on',
+      escalationCostCapUsd: 3,
+      autoLandClasses: ['tier-1', 'tier-2'],
       ciFixRounds: 1,
       maxSeatParks: 3,
       waitAttentionHours: 24,
+      orchestratorTick: {
+        mode: 'shadow',
+        actEnabled: false,
+        everyPasses: 5,
+        chain: ['implementer'],
+        caps: { dispatch: 2, stop: 1, resume: 1, close: 1, ack: 10, escalate: 1 },
+        timeoutMinutes: 15,
+        keepDays: 5,
+        scratch: {
+          opencode: { host: 'here', cloneDir: '/srv/fleet/scratch-clone' },
+          agy: { host: 'agyfull', cloneDir: '/srv/fleet/agy-scratch-clone' },
+        },
+        operatorDir: '/srv/fleet/operator-facts',
+      },
       reaper: {
         enabled: true,
         intervalMinutes: 10,
@@ -504,6 +525,14 @@ describe('writeInstallationV2 round trip (shared key lists)', () => {
       [fullWritten, CONDUCTOR_KEYS, ['policy', 'conductor']],
       [fixtureRoot, CONDUCTOR_WORK_ORDERS_KEYS, ['policy', 'conductor', 'workOrders']],
       [fullWritten, CONDUCTOR_WORK_ORDERS_KEYS, ['policy', 'conductor', 'workOrders']],
+      [fixtureRoot, CONDUCTOR_ORCHESTRATOR_TICK_KEYS, ['policy', 'conductor', 'orchestratorTick']],
+      [fullWritten, CONDUCTOR_ORCHESTRATOR_TICK_KEYS, ['policy', 'conductor', 'orchestratorTick']],
+      [fixtureRoot, CONDUCTOR_ORCHESTRATOR_TICK_CAPS_KEYS, ['policy', 'conductor', 'orchestratorTick', 'caps']],
+      [fullWritten, CONDUCTOR_ORCHESTRATOR_TICK_CAPS_KEYS, ['policy', 'conductor', 'orchestratorTick', 'caps']],
+      [fixtureRoot, CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS, ['policy', 'conductor', 'orchestratorTick', 'scratch']],
+      [fixtureRoot, CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_ENTRY_KEYS, ['policy', 'conductor', 'orchestratorTick', 'scratch', 'opencode']],
+      [fullWritten, CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS, ['policy', 'conductor', 'orchestratorTick', 'scratch']],
+      [fullWritten, CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_ENTRY_KEYS, ['policy', 'conductor', 'orchestratorTick', 'scratch', 'opencode']],
       [fixtureRoot, CONDUCTOR_REAPER_KEYS, ['policy', 'conductor', 'reaper']],
       [fullWritten, CONDUCTOR_REAPER_KEYS, ['policy', 'conductor', 'reaper']],
       [fixtureRoot, CONDUCTOR_REAPER_REPAIR_KINDS, ['policy', 'conductor', 'reaper', 'repairs']],
@@ -573,6 +602,16 @@ describe('writeInstallationV2 round trip (shared key lists)', () => {
     for (const [source, keys, path] of cases) {
       expect(Object.keys(block(source, path))).toStrictEqual([...keys]);
     }
+  });
+
+  it('writes and re-reads the three new keys unchanged in the full-policy round trip', () => {
+    const parsed = parseV2(fullV2File);
+    const written = JSON.parse(writeInstallationV2(parsed)) as Record<string, unknown>;
+    const conductor = block(written, ['policy', 'conductor']);
+    expect(conductor.escalationTriage).toBe('on');
+    expect(conductor.escalationCostCapUsd).toBe(3);
+    expect(conductor.autoLandClasses).toEqual(['tier-1', 'tier-2']);
+    expect(parseInstallation(written)).toEqual({ ok: true, installation: parsed });
   });
 
   it('writes host roleAliases in HOST_ROLES order', () => {

@@ -1142,6 +1142,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     // Assigned after the object closes (AM5-3): it depends on the use cases
     // above, so it cannot be part of the literal.
     autoMergeAttempt: undefined as unknown as AutoMergeAttemptUseCase,
+    attemptDiffFacts: undefined as unknown as AttemptDiffFactsPort,
   };
 
   // AM5-3: compose the auto-merge attempt use case over the consumer adapters
@@ -1169,6 +1170,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     },
   });
   attemptLookup.attemptDiffFacts = attemptDiffFacts;
+  execution.attemptDiffFacts = attemptDiffFacts;
   execution.autoMergeAttempt = new AutoMergeAttemptUseCase({
     attemptDiffFacts,
     settings: autoMergeSettingsPort,

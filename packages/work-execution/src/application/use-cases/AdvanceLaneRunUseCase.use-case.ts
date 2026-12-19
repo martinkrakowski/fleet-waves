@@ -36,6 +36,7 @@
  * one branch in `performDecision`.
  */
 
+import type { ParkCausesReader } from '../../domain/park-causes.js';
 import type {
   AdvanceLaneRunPort,
   AdvanceLaneRunRefusal,
@@ -60,7 +61,8 @@ import type { CollectAttemptArtifactsPort } from '../ports/in/CollectAttemptArti
 import type { CommitEditOnlyAttemptPort } from '../ports/in/CommitEditOnlyAttemptPort.in-port.js';
 import type { EvaluateAttemptGatePort } from '../ports/in/EvaluateAttemptGatePort.in-port.js';
 import type { ReceiptCarryEvidencePort } from '../ports/out/ReceiptCarryEvidencePort.out-port.js';
-import type { EvidenceArchivePort } from '@fleet/evidence-and-acceptance';
+import type { EvidenceArchivePort, ReviewEmbedLimits } from '@fleet/evidence-and-acceptance';
+import type { AttemptDiffFactsPort } from '../ports/out/AttemptDiffFactsPort.out-port.js';
 import type { RunnerForAttemptPort } from '../ports/out/RunnerForAttemptPort.out-port.js';
 import type { ConductorForgeGrantPort } from '../ports/out/ConductorForgeGrantPort.out-port.js';
 import type { ReviewRequestPort } from '../ports/out/ReviewRequestPort.out-port.js';
@@ -153,6 +155,8 @@ export interface TargetedGateRerunPort {
 }
 
 export interface AdvanceLaneRunDependencies {
+  /** Reads a park's causes from the run's journal for the notice; optional so unwired callers keep today's notice (no causes). */
+  readonly parkCauses?: ParkCausesReader;
   readonly runRepo: LaneRunRepositoryPort;
   readonly runJournal: LaneRunJournalPort;
   readonly attemptRepo: AttemptRepositoryPort;
@@ -195,6 +199,16 @@ export interface AdvanceLaneRunDependencies {
    */
   readonly worktreeRecovery?: Pick<WorkspacePort, 'preserveWorktreeEdits' | 'resetWorktreeToHead'> &
     Partial<Pick<WorkspacePort, 'removeUntrackedFiles'>>;
+  /**
+   * The size of a collected head's review diff. With `reviewEmbedLimits` it lets the collect step
+   * park a head that a required reviewer role cannot take; absent → no check.
+   */
+  readonly attemptDiffFacts?: AttemptDiffFactsPort;
+  /**
+   * What each required reviewer role's seats can embed in a review prompt, built from the
+   * installation's seats and chains; absent → no check (today's behaviour).
+   */
+  readonly reviewEmbedLimits?: ReviewEmbedLimits;
   /** Stop a running attempt (K4-6); absent → `not-wired stop`. */
   readonly stopAttempt?: StopAttemptPort;
   /** Collect an ended attempt's artifacts (K4-6); absent → `not-wired collect`. */
