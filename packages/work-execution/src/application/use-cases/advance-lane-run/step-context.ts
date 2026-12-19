@@ -645,8 +645,9 @@ export async function parkTriageFor(
 
 /**
  * CRI C8: the label the code knows for a park (stale-base, a no-op fix round, a citation-invalid review the
- * re-review cleared), journalled right after the `parked` conduct entry. Every other park stays
- * `unlabelled` until an operator sets one. Best effort: a refused or throwing write never fails the park.
+ * re-review cleared), journalled right after the `parked` conduct entry. POL-TRIAGE-WIRE also records an
+ * ordinary blocker as `true-blocker`; every other park stays `unlabelled` until an operator sets one.
+ * Best effort: a refused or throwing write never fails the park.
  */
 export async function recordAutoParkLabel(
   ctx: AdvanceStepContext,
@@ -669,7 +670,7 @@ export async function recordAutoParkLabel(
       priorSeatParks: seatParkCountOf(entries, request.runId, reason),
       ...(ctx.deps.maxSeatParks === undefined ? {} : { maxSeatParks: ctx.deps.maxSeatParks }),
       ...(triage === undefined ? {} : { triage: triage.kind }),
-    });
+    }) ?? (triage?.kind === 'true-blocker' ? 'true-blocker' : null);
     if (label === null) {
       return;
     }

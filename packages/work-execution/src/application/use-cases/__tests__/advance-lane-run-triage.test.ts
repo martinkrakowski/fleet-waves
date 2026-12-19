@@ -437,8 +437,7 @@ describe('park triage wiring', () => {
     const facts = await parkFacts(harness);
     expect(facts.class).toBe('blocker');
     expect(vi.mocked(triageParkFindings).mock.results[0]?.value).toEqual({ kind: 'true-blocker' });
-    // The true-blocker label stays operator-owned.
-    expect(facts.label).toBe('unlabelled');
+    expect(facts.label).toBe('true-blocker');
     expect(harness.detector).toHaveBeenCalled();
   });
 
