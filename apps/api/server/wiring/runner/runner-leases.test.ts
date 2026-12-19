@@ -7,6 +7,7 @@ import {
   LeaseStore,
   MAX_QUEUED_BYTES,
   MAX_QUEUED_JOBS,
+  MAX_CANCELLED_JOBS,
   MAX_EPOCH_MARKS,
   MAX_FRAMES_PER_PULL,
   MAX_QUEUE_AGE_MS,
@@ -35,6 +36,14 @@ const make = (): LeaseStore => {
 const spec = (over: Partial<LeaseSpec> = {}): LeaseSpec => ({
   jobId: "job-1", leaseId: "lease-1", epoch: 1, ttlMs: 60_000, trailing: [{ type: "job", verb: "host.probe", args: {} }], ...over,
 });
+const fillCancelledMemory = (store: LeaseStore): void => {
+  for (let i = 0; i < MAX_CANCELLED_JOBS; i += 1) {
+    const jobId = `cancelled-${i}`;
+    if (!store.enqueue(A, spec({ jobId })).ok || !store.cancel(jobId, "operator")) {
+      throw new Error(`failed to cancel ${jobId}`);
+    }
+  }
+};
 const grantOf = (frames: ReturnType<LeaseStore["take"]>) => {
   const grant = frames?.find((f) => f.type === "lease.grant");
   if (grant?.type !== "lease.grant") throw new Error("no grant");
@@ -92,6 +101,26 @@ describe("LeaseStore cancel tombstone", () => {
     for (let i = 0; i < MAX_FRAMES_PER_PULL; i += 1) store.cancel("job-1", "operator");
     // The frame queue is full: the cancel is refused whole.
     expect(store.cancel("job-1", "operator")).toBe(false);
+  });
+});
+
+describe("LeaseStore cancelled memory cap", () => {
+  it("refuses a new job once the cancelled memory is full", () => {
+    const store = make();
+    expect(store.enqueue(A, spec({ jobId: "accepted-before-full" })).ok).toBe(true);
+    fillCancelledMemory(store);
+
+    expect(store.enqueue(A, spec({ jobId: "accepted-before-full" }))).toEqual({ ok: false, reason: "duplicate" });
+    expect(store.enqueue(A, spec({ jobId: "new-job" }))).toEqual({ ok: false, reason: "queue-full" });
+    expect(store.cancel("accepted-before-full", "operator")).toBe(true);
+  });
+
+  it("never grants a cancelled job after the memory is full", () => {
+    const store = make();
+    fillCancelledMemory(store);
+
+    expect(store.enqueue(A, spec({ jobId: "cancelled-0" }))).toEqual({ ok: false, reason: "cancelled" });
+    expect(store.take(A)).toBeNull();
   });
 });
 

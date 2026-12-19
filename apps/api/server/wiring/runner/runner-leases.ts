@@ -13,6 +13,7 @@ export const LEASE_MAX_TTL_MS = 900_000;
 export const LEASE_MAX_LIFE_MS = 3_600_000;
 export const MAX_QUEUED_JOBS = 1024;
 export const MAX_QUEUED_BYTES = 4 * 1024 * 1024;
+export const MAX_CANCELLED_JOBS = 10_000;
 export const MAX_LIVE_LEASES = 1024;
 export const MAX_SINK_BYTES_PER_JOB = 16 * 1024 * 1024;
 export const MAX_SINK_BYTES_TOTAL = 128 * 1024 * 1024;
@@ -170,6 +171,9 @@ export class LeaseStore {
     const mark = Math.max(live?.epoch ?? -1, this.epochMarks.get(spec.jobId) ?? this.epochFloor);
     if (spec.epoch <= mark) {
       return { ok: false, reason: "stale-epoch" };
+    }
+    if (this.cancelled.size >= MAX_CANCELLED_JOBS) {
+      return { ok: false, reason: "queue-full" };
     }
     const bytes = Buffer.byteLength(JSON.stringify(spec), "utf8") + 256;
     if (this.queue.length >= MAX_QUEUED_JOBS || this.queuedBytes + bytes > MAX_QUEUED_BYTES) {
