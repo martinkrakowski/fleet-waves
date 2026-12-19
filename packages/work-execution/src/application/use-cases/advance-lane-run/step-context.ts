@@ -14,6 +14,8 @@ import type { LaneRunParkRequest } from '../../ports/out/LaneRunParkNoticePort.o
 import type { FindLatestReceiptOfKindResult } from '../../ports/out/ReviewRequestPort.out-port.js';
 import type { LaneRunParkFindingView } from '../../../domain/park-findings-view.js';
 import { causingParkFindingsView } from '../../../domain/park-findings-view.js';
+import type { ParkTriageKind } from '../../../domain/park-triage.js';
+import { triageParkFindings } from '../../../domain/park-triage.js';
 import type { ParkCause, ParkCausesState } from '../../../domain/park-causes.js';
 import { PARK_CAUSE_PROVIDER_CODES, parkReasonHasCauses } from '../../../domain/park-causes.js';
 import { preserveParkedWorktree } from './park-preserve.js';
@@ -318,6 +320,83 @@ export async function releaseWorkOrderAtEnd(ctx: AdvanceStepContext,
   }
 }
 
+/** The findings a review-caused park froze, plus whether triage may judge them. */
+export interface ParkFindingsSnapshot {
+  /** The bounded view stored on the park: null when unread, undefined when no failing receipt exists. */
+  readonly findings: readonly LaneRunParkFindingView[] | null | undefined;
+  /** True when the raw receipt named at least one blocking finding. */
+  readonly triageRequested: boolean;
+  /** True when the bounded view contains every raw blocking finding. */
+  readonly triageComplete: boolean;
+}
+
+/** The raw receipt's blocking-finding count, or null when the list could not be read. */
+function rawBlockingFindingCount(findings: unknown): number | null {
+  if (!Array.isArray(findings)) {
+    return null;
+  }
+  try {
+    let count = 0;
+    for (const entry of findings) {
+      if (typeof entry !== 'object' || entry === null) {
+        continue;
+      }
+      const severity = (entry as { readonly severity?: unknown }).severity;
+      if (severity === 'blocker' || severity === 'major') {
+        count += 1;
+      }
+    }
+    return count;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether two bounded findings views are the same fixed-shape snapshot. */
+function sameParkFindings(
+  left: readonly LaneRunParkFindingView[] | null | undefined,
+  right: readonly LaneRunParkFindingView[] | null | undefined,
+): boolean {
+  if (left === null || left === undefined || right === null || right === undefined) {
+    return false;
+  }
+  if (left.length !== right.length) {
+    return false;
+  }
+  for (let index = 0; index < left.length; index += 1) {
+    const a = left[index];
+    const b = right[index];
+    if (
+      a === undefined || b === undefined ||
+      a.findingId !== b.findingId || a.severity !== b.severity ||
+      a.summary !== b.summary || a.filePath !== b.filePath || a.line !== b.line
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Whether the optional park triage is enabled. Absent and every other value read as off. */
+function triageEnabledFor(ctx: AdvanceStepContext): boolean {
+  return ctx.deps.escalationTriage === 'on';
+}
+
+/** The stored bounded view and the triage completeness of one receipt's raw findings. */
+function parkFindingsFromRaw(findings: unknown, triageEnabled: boolean): ParkFindingsSnapshot {
+  const caused = causingParkFindingsView(findings);
+  const stored = caused.length > 0 ? caused : null;
+  if (!triageEnabled) {
+    return { findings: stored, triageRequested: false, triageComplete: false };
+  }
+  const rawCount = rawBlockingFindingCount(findings);
+  return {
+    findings: stored,
+    triageRequested: rawCount === null ? caused.length > 0 : rawCount > 0,
+    triageComplete: rawCount !== null && caused.length === rawCount,
+  };
+}
+
 /**
  * The bounded findings snapshot of a finding-caused park (`blocker-after-
  * round-2` or `acceptance-rejected`), read once at park time and frozen on
@@ -338,11 +417,11 @@ async function blockerFindingsFor(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
   parkedFrom: LaneRunStateValue,
-): Promise<readonly LaneRunParkFindingView[] | null | undefined> {
+): Promise<ParkFindingsSnapshot> {
   const reviewRequest = ctx.deps.reviewRequest;
   const attemptRepo = ctx.deps.attemptRepo;
   if (reviewRequest === undefined || attemptRepo === undefined) {
-    return null;
+    return { findings: null, triageRequested: false, triageComplete: false };
   }
   // The latest attempt with a collected head, newest first.
   let head: string | undefined;
@@ -361,11 +440,11 @@ async function blockerFindingsFor(
         break;
       }
     } catch {
-      return null;
+      return { findings: null, triageRequested: false, triageComplete: false };
     }
   }
   if (attemptId === undefined || head === undefined) {
-    return null;
+    return { findings: null, triageRequested: false, triageComplete: false };
   }
   const kinds: readonly ('brief-check' | 'code-review' | 'pre-merge')[] =
     parkedFrom === 'brief-check'
@@ -387,8 +466,10 @@ async function blockerFindingsFor(
       continue;
     }
     if (found.outcome === 'found' && decideConductorReviewOutcome(found.receipt).outcome === 'failed') {
-      const caused = causingParkFindingsView(found.receipt.findings);
-      return caused.length > 0 ? caused : null;
+      return parkFindingsFromRaw(
+        found.receipt.findings,
+        triageEnabledFor(ctx),
+      );
     }
     // RV3: a `not-found` receipt of a review kind falls back to the latest
     // journal intent's minted request id before the kind is given up.
@@ -418,8 +499,10 @@ async function blockerFindingsFor(
             byRequest.outcome === 'found' &&
             decideConductorReviewOutcome(byRequest.receipt).outcome === 'failed'
           ) {
-            const caused = causingParkFindingsView(byRequest.receipt.findings);
-            return caused.length > 0 ? caused : null;
+            return parkFindingsFromRaw(
+              byRequest.receipt.findings,
+              triageEnabledFor(ctx),
+            );
           }
           if (byRequest.outcome === 'unavailable') {
             sawUnavailableOrThrow = true;
@@ -430,7 +513,9 @@ async function blockerFindingsFor(
       }
     }
   }
-  return sawUnavailableOrThrow ? null : undefined;
+  return sawUnavailableOrThrow
+    ? { findings: null, triageRequested: false, triageComplete: false }
+    : { findings: undefined, triageRequested: false, triageComplete: false };
 }
 
 /**
@@ -473,6 +558,91 @@ async function gateParkEvidence(
   }
 }
 
+/** The triage answer and the citation fact used for one park. */
+export interface ParkTriageDecision {
+  readonly kind: ParkTriageKind;
+  /** True or false when the journal was readable; null when it was unreadable. */
+  readonly citationCleared: boolean | null;
+}
+
+/** The review-caused park reasons whose findings may be triaged. */
+const TRIAGE_PARK_REASONS: readonly LaneRunParkReason[] = ['blocker-after-round-2', 'acceptance-rejected'];
+
+/** The work order's owned paths, or null when the order could not be read. */
+async function workOrderOwnedPaths(
+  ctx: AdvanceStepContext,
+  workOrderId: string,
+): Promise<readonly string[] | null> {
+  const repo = ctx.deps.workOrderRepo;
+  if (repo === undefined) {
+    return null;
+  }
+  try {
+    const workOrder = await repo.findWorkOrderById(workOrderId);
+    return workOrder === null ? null : workOrder.ownedPaths;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the latest review head's citation was cleared; an unread journal reads as null. */
+async function citationClearedFor(ctx: AdvanceStepContext, runId: string): Promise<boolean | null> {
+  try {
+    const entries = await ctx.deps.runJournal.listForRun(runId);
+    return citationClearedAtLatestReviewHead(entries, runId);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The optional triage decision for a review-caused park. The switch and every
+ * dependency are checked before any extra read, so the disabled path is
+ * unchanged. An unreadable work order, an incomplete bounded findings view, a
+ * throwing detector or an unreadable journal all fail closed.
+ */
+export async function parkTriageFor(
+  ctx: AdvanceStepContext,
+  request: AdvanceLaneRunRequest,
+  record: LaneRunRecord,
+  reason: LaneRunParkReason,
+  parkedFrom: LaneRunStateValue,
+  snapshot?: ParkFindingsSnapshot,
+): Promise<ParkTriageDecision | undefined> {
+  if (!triageEnabledFor(ctx) || !TRIAGE_PARK_REASONS.includes(reason)) {
+    return undefined;
+  }
+  const detector = ctx.deps.isProxy;
+  if (detector === undefined) {
+    return undefined;
+  }
+  let facts = snapshot;
+  if (facts === undefined) {
+    facts = await blockerFindingsFor(ctx, record, parkedFrom);
+    if (!facts.triageRequested || !sameParkFindings(facts.findings, record.parked?.findings)) {
+      return undefined;
+    }
+  }
+  if (!facts.triageRequested) {
+    return undefined;
+  }
+  const ownedPaths = await workOrderOwnedPaths(ctx, record.workOrderId);
+  const citationCleared = await citationClearedFor(ctx, request.runId);
+  const findings = facts.triageComplete && facts.findings !== null && facts.findings !== undefined
+    ? facts.findings
+    : null;
+  const scopeUnknown = ownedPaths === null || !facts.triageComplete || citationCleared === null;
+  try {
+    const kind = triageParkFindings(
+      { findings, ownedPaths, citationCleared: citationCleared ?? false, refutedFindingIds: null },
+      detector,
+    ).kind;
+    return { kind: scopeUnknown ? 'unknown' : kind, citationCleared };
+  } catch {
+    return { kind: 'unknown', citationCleared };
+  }
+}
+
 /**
  * CRI C8: the label the code knows for a park (stale-base, a no-op fix round, a citation-invalid review the
  * re-review cleared), journalled right after the `parked` conduct entry. Every other park stays
@@ -482,8 +652,12 @@ export async function recordAutoParkLabel(
   ctx: AdvanceStepContext,
   request: AdvanceLaneRunRequest,
   reason: LaneRunParkReason,
+  triage?: ParkTriageDecision,
 ): Promise<void> {
   try {
+    // This read is deliberately after the current `parked` conduct entry: it scopes
+    // the operator-label guard to this park rather than an earlier one. A triage
+    // decision already carries the citation fact, so it is not read twice.
     const entries = await ctx.deps.runJournal.listForRun(request.runId);
     // An operator label already on this park wins: the code never writes beside one.
     if (parkLabelOf(entries, request.runId) !== 'unlabelled') {
@@ -491,9 +665,10 @@ export async function recordAutoParkLabel(
     }
     const label = autoParkLabel({
       reason,
-      citationCleared: citationClearedAtLatestReviewHead(entries, request.runId),
+      citationCleared: triage?.citationCleared ?? citationClearedAtLatestReviewHead(entries, request.runId),
       priorSeatParks: seatParkCountOf(entries, request.runId, reason),
       ...(ctx.deps.maxSeatParks === undefined ? {} : { maxSeatParks: ctx.deps.maxSeatParks }),
+      ...(triage === undefined ? {} : { triage: triage.kind }),
     });
     if (label === null) {
       return;
@@ -592,10 +767,12 @@ export async function performPark(ctx: AdvanceStepContext,
   // bounded findings that caused it; `findings: []` is refused at the domain
   // boundary, so only `null` (unread) or a non-empty snapshot is attached,
   // and a park with no failing review receipt omits `findings`.
-  const findings =
+  const findingsSnapshot =
     reason === 'blocker-after-round-2' || reason === 'acceptance-rejected'
       ? await blockerFindingsFor(ctx, record, parkedFrom)
       : undefined;
+  const findings = findingsSnapshot?.findings;
+  const triage = await parkTriageFor(ctx, request, record, reason, parkedFrom, findingsSnapshot);
   // PT1a: the park's class, from data held at this point; ids and codes only.
   const gateEvidence =
     reason === 'blocker-after-round-2' && parkedFrom === 'gating'
@@ -608,6 +785,7 @@ export async function performPark(ctx: AdvanceStepContext,
     findingSeverities: Array.isArray(findings) ? findings.map((finding) => finding.severity) : null,
     gateFailingFile: gateEvidence.gateFailingFile,
     ownedPaths: gateEvidence.ownedPaths,
+    ...(triage === undefined ? {} : { triage: triage.kind }),
   });
   const parkedRecord: LaneRunRecord = {
     ...record,
@@ -638,7 +816,7 @@ export async function performPark(ctx: AdvanceStepContext,
   if (!appended.ok) {
     return refusedResult(appended);
   }
-  await recordAutoParkLabel(ctx, request, reason);
+  await recordAutoParkLabel(ctx, request, reason, triage);
   if (reason === 'escalation-seat-unavailable') {
     await recordEscalationRefusal(ctx, request, await escalationUnavailableCauseOf(ctx, record));
   }

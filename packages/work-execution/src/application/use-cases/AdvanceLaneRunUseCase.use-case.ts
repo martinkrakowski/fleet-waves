@@ -97,6 +97,7 @@ import {
   appendConduct,
   performEnter,
   performPark,
+  parkTriageFor,
   trackCiUnreadable,
   raiseParkNotice,
   recordAutoParkLabel,
@@ -349,6 +350,8 @@ export interface AdvanceLaneRunDependencies {
   readonly ciFixRounds?: number;
   /** `policy.conductor.maxSeatParks`: after this many seat-unavailable parks a run escalates (owner question, no automatic resume); absent → 3. */
   readonly maxSeatParks?: number;
+  /** `policy.conductor.escalationTriage`: whether a review-caused park is triaged; absent reads as `off`. */
+  readonly escalationTriage?: 'off' | 'on';
 }
 
 /** The request shape the pure readers take for granted; anything else is a usage error. */
@@ -450,7 +453,14 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
           return refusedResult(appended);
         }
         // A crash before the park's label landed is repaired the same way (it never rewrites an existing label).
-        await recordAutoParkLabel(this.ctx, request, record.parked.reason);
+        const triage = await parkTriageFor(
+          this.ctx,
+          request,
+          record,
+          record.parked.reason,
+          record.parked.parkedFrom,
+        );
+        await recordAutoParkLabel(this.ctx, request, record.parked.reason, triage);
         // A crash before the notice landed is repaired here too: re-raise the
         // saved park's notice under its key before returning `repaired`.
         await raiseParkNotice(this.ctx,
