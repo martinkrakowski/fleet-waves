@@ -809,6 +809,14 @@ describe('AdvanceLaneRunUseCase dispatch, prepare and cancel acts (K4-5)', () =>
     );
   });
 
+  it('dispatches nothing and parks nothing while the seat catalogue cannot be read', async () => {
+    const harness = await makeHarness(runRecord(), [attemptFixture()]);
+    await admit(harness, 'attempt-example-1');
+    Object.assign(harness.deps, { turnedOffSeats: () => ({ off: [], unreadable: true }) });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
+    expect(harness.dispatchRequests).toHaveLength(0);
+  });
+
   it.each(['runner-not-available', 'Runner capabilities do not satisfy required isolation'])(
     'a seat that cannot run (%s) hands the run to the next seat instead of parking',
     async (reason) => {

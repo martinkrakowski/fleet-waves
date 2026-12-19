@@ -36,7 +36,8 @@ const optionalStr: PlainFieldSchema = { kind: 'string', maxLength: CATALOG_STRIN
 const optionalInteger: PlainFieldSchema = { kind: 'integer', optional: true };
 
 const SEAT_SCHEMA: PlainRecordSchema = {
-  state: optionalStr,
+  state: { kind: 'literal', values: ['active', 'inactive'], optional: true },
+  reason: optionalStr,
   until: optionalStr,
   id: str,
   tool: str,
@@ -49,7 +50,8 @@ const SEAT_SCHEMA: PlainRecordSchema = {
 
 const STEP_SCHEMA: PlainRecordSchema = {
   seatId: str,
-  state: optionalStr,
+  state: { kind: 'literal', values: ['active', 'inactive', 'trial'], optional: true },
+  reason: optionalStr,
   until: optionalStr,
   priority: optionalInteger,
   weight: optionalInteger,
@@ -87,7 +89,7 @@ function stepAccepted(step: Record<string, unknown>): boolean {
 /** The declared availability fields of one snapshotted seat or step. */
 function availabilityCopy(record: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(
-    ['state', 'until', 'priority', 'weight'].flatMap((key) => (record[key] === undefined ? [] : [[key, record[key]]])),
+    ['state', 'until', 'priority', 'weight', 'reason'].flatMap((key) => (record[key] === undefined ? [] : [[key, record[key]]])),
   );
 }
 

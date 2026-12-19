@@ -778,6 +778,7 @@ export interface SeatCatalogSeat {
   /** `inactive` turns the seat off in every chain until `until`. */
   readonly state?: string;
   readonly until?: string;
+  readonly reason?: string;
 }
 
 /** One step of a chain: the seat it names and the installation triggers that open it. */
@@ -850,10 +851,16 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 type CatalogRefusal = { readonly ok: false; readonly reason: string };
 
-/** The availability fields of one raw seat or step, or null when one has the wrong type. */
-function availabilityOf(raw: Record<string, unknown>): SeatAvailabilityFacts | null {
+/**
+ * The availability fields of one raw seat or step, or null when one has the wrong type or names a state that
+ * is not declared (a typo must never read as active).
+ */
+function availabilityOf(raw: Record<string, unknown>, states: readonly string[]): SeatAvailabilityFacts | null {
+  if (raw['state'] !== undefined && !states.includes(raw['state'] as string)) {
+    return null;
+  }
   const out: Record<string, unknown> = {};
-  for (const [key, type] of [['state', 'string'], ['until', 'string'], ['priority', 'number'], ['weight', 'number']] as const) {
+  for (const [key, type] of [['state', 'string'], ['until', 'string'], ['priority', 'number'], ['weight', 'number'], ['reason', 'string']] as const) {
     const value = raw[key];
     if (value === undefined) {
       continue;
@@ -903,9 +910,9 @@ function catalogSeatOf(
   if (costClass !== undefined && typeof costClass !== 'string') {
     return { ok: false, reason: where + ' carries a costClass that is not a string' };
   }
-  const availability = availabilityOf(rawSeat);
+  const availability = availabilityOf(rawSeat, ['active', 'inactive']);
   if (availability === null) {
-    return { ok: false, reason: where + ' carries an availability field of the wrong type' };
+    return { ok: false, reason: where + ' carries an availability field that is not accepted' };
   }
   return {
     ok: true,
@@ -992,9 +999,9 @@ function catalogStepOf(
   if (triggers === 'not-a-string') {
     return { ok: false, reason: where + ' carries a trigger that is not a string' };
   }
-  const availability = availabilityOf(rawStep);
+  const availability = availabilityOf(rawStep, ['active', 'inactive', 'trial']);
   if (availability === null) {
-    return { ok: false, reason: where + ' carries an availability field of the wrong type' };
+    return { ok: false, reason: where + ' carries an availability field that is not accepted' };
   }
   return { ok: true, step: triggers === undefined ? { ...availability, seatId } : { ...availability, seatId, triggers } };
 }

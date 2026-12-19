@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { offeredSteps } from '../../../domain/seat-availability.js';
 import { seatPlanFromCatalog } from '../../../domain/seat-selection.js';
 import { SeatCatalogAdapter } from '../../../infrastructure/adapters/SeatCatalogAdapter.adapter.js';
-import { seatBarResolver } from '../seat-bar.js';
+import { seatBarResolver, turnedOffSeatsOf } from '../seat-bar.js';
 
 const NOW = '2026-12-01T00:00:00Z';
 
@@ -75,6 +75,39 @@ describe('seatPlanFromCatalog with availability', () => {
     ['fix', catalog([{ seatId: 'a' }], [{ seatId: 'r' }], [{ seatId: 'b', state: 'inactive' }])],
   ])('refuses a plan whose %s chain has no active seat', (role, source) => {
     expect(seatPlanFromCatalog(source, { nowIso: NOW })).toEqual({ reason: `The ${role} chain has no active seat` });
+  });
+});
+
+describe('a catalogue with a state that is not declared', () => {
+  it.each([
+    ['a step', catalog([{ seatId: 'a', state: 'inactiv' }, { seatId: 'b' }])],
+    ['a seat', { seats: [seat('a', { state: 'trial' })], chains: { implementer: [{ seatId: 'a' }] } }],
+  ])('refuses %s with it, through the adapter and the plan builder', (_, source) => {
+    expect(new SeatCatalogAdapter(source).readSeatCatalog().outcome).toBe('unknown');
+    expect(seatPlanFromCatalog(source, { nowIso: NOW })).toHaveProperty('reason');
+  });
+});
+
+describe('an unreadable seat catalogue', () => {
+  const broken = new SeatCatalogAdapter(catalog([{ seatId: 'a', state: 'inactiv' }]));
+  const absent = new SeatCatalogAdapter(undefined);
+  const resolver = (seatCatalog: SeatCatalogAdapter) =>
+    seatBarResolver({
+      freeSeatBar: async () => [],
+      seatCatalog,
+      attempts: { listAllAttempts: async () => [] },
+      nowIso: () => NOW,
+    });
+
+  it('is reported as unreadable and fails the bar, while no catalogue at all bars nothing', async () => {
+    expect(turnedOffSeatsOf(broken, 'reviewer', NOW)).toMatchObject({ unreadable: true });
+    await expect(resolver(broken)('w', 'implementer')).rejects.toThrow('seat-catalogue-unreadable');
+    expect(await resolver(absent)('w', 'implementer')).toEqual([]);
+  });
+
+  it('carries the reason a seat was turned off', () => {
+    const source = catalog([{ seatId: 'a', state: 'inactive', reason: 'quota spent' } as Step, { seatId: 'b' }]);
+    expect(turnedOffSeatsOf(new SeatCatalogAdapter(source), 'implementer', NOW).reasons).toEqual(['quota spent']);
   });
 });
 

@@ -305,7 +305,10 @@ export interface AdvanceLaneRunDependencies {
    */
   readonly freeSeatBar?: FreeSeatBarResolver;
   /** A role's chain and the seats of it the installation has turned off at `nowIso`. */
-  readonly turnedOffSeats?: (role: SeatBarRole, nowIso: string) => { readonly off: readonly string[] };
+  readonly turnedOffSeats?: (
+    role: SeatBarRole,
+    nowIso: string,
+  ) => { readonly off: readonly string[]; readonly unreadable?: true };
   /**
    * AB-CB17B (fix): the trusted Proxy detector the gate-infrastructure
    * classifier requires (production: `types.isProxy` from `node:util`,
@@ -475,6 +478,11 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       }
     } else if (record.parked === null && journalState === 'parked') {
       // Never written by this use case; the owner reconciles it.
+      return { outcome: 'waiting', reason: 'facts-inconsistent' };
+    }
+
+    // With the seat catalogue unreadable, which seats are off is not known: wait, without parking.
+    if (record.parked === null && this.ctx.deps.turnedOffSeats?.('implementer', request.nowIso).unreadable) {
       return { outcome: 'waiting', reason: 'facts-inconsistent' };
     }
 
