@@ -170,6 +170,42 @@ describe('triageParkFindings (POL-TRIAGE)', () => {
     expect(rootTrapCalls).toBe(0);
   });
 
+  it('triageParkFindings never runs a getter on the root input and answers unknown for it', () => {
+    // A blocking finding that is a true blocker, and an own getter for
+    // `citationCleared` that would clear it as a dispute if it ever ran.
+    let getterRan = false;
+    const hostile = {
+      findings: [finding()],
+      ownedPaths: OWNED,
+      get citationCleared(): boolean {
+        getterRan = true;
+        return true;
+      },
+    };
+    expect(triageWithDetector(hostile as never)).toEqual({ kind: 'unknown' });
+    expect(getterRan).toBe(false);
+    // The same getter on the refuted ids and on the owned paths.
+    let listGetterRan = false;
+    const hostileLists = {
+      findings: [finding()],
+      citationCleared: false,
+      get refutedFindingIds(): readonly string[] {
+        listGetterRan = true;
+        return ['finding-1'];
+      },
+      get ownedPaths(): readonly string[] {
+        listGetterRan = true;
+        return OWNED;
+      },
+    };
+    expect(triageWithDetector(hostileLists as never)).toEqual({ kind: 'unknown' });
+    expect(listGetterRan).toBe(false);
+    // The ordinary input of the same shape, as plain data, is still a true blocker.
+    expect(triageWithDetector({ findings: [finding()], ownedPaths: OWNED, citationCleared: false })).toEqual({
+      kind: 'true-blocker',
+    });
+  });
+
   it('triageParkFindings returns unknown for null, empty, malformed, Proxy and getter input', () => {
     expect(triageWithDetector({ findings: null, citationCleared: false })).toEqual({ kind: 'unknown' });
     expect(triageWithDetector({ findings: undefined, citationCleared: false })).toEqual({ kind: 'unknown' });

@@ -9,9 +9,9 @@
  * Pure: no I/O, no clock, never throws. The answer carries a kind and nothing
  * else: no finding text, no path and no id ever leaves this module.
  *
- * Hostile input: the findings, the owned paths and the refuted ids are each
- * read ONCE through `snapshotPlainData` with fixed limits, and only those
- * frozen copies are interpreted. A getter is never run (an accessor reads as
+ * Hostile input: the root input is read ONCE through `snapshotPlainData`
+ * with fixed limits, and the findings, the owned paths and the refuted ids
+ * are read from that frozen copy through their own bounded snapshots. A getter is never run (an accessor reads as
  * absent), a Proxy is refused before any reflection trap runs, a hole, a wrong
  * primitive, a non-array and an over-long input are typed refusals, and every
  * refusal answers `unknown` — never a throw and never a success.
@@ -127,6 +127,19 @@ const REFUTED_IDS_LIMITS: PlainDataLimits = Object.freeze({
   maxArrayLength: 256,
   maxNodes: 512,
   maxStringLength: 128,
+});
+
+/**
+ * The limits of the root snapshot: the four input keys, at most
+ * `PARK_FINDINGS_MAX_COUNT` findings of five bounded fields, at most 64 owned
+ * paths and 256 refuted ids. Cost: one enumeration bounded by `maxNodes`.
+ */
+const ROOT_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 4,
+  maxKeys: 5,
+  maxArrayLength: 256,
+  maxNodes: 512,
+  maxStringLength: 256,
 });
 
 const TRIAGE_ROBUSTNESS: ParkTriageResult = Object.freeze({ kind: 'robustness' });
@@ -313,23 +326,28 @@ export function triageParkFindings(input: ParkTriageInput, isProxy: IsProxy): Pa
     if (typeof isProxy !== 'function') {
       return TRIAGE_UNKNOWN;
     }
-    // Refuse a Proxy on the root input before reading any field from it:
-    // reading `citationCleared` first would run the Proxy's `get` trap and let
-    // a hostile input report `true` and clear a real blocker as a dispute.
-    if (isProxy(input)) {
+    // The root input is read ONCE through a bounded snapshot, and only the
+    // frozen copy is interpreted: an own accessor anywhere on it (for example a
+    // getter for `citationCleared`) or a Proxy is refused without running, and a
+    // refused input answers `unknown`. A field read straight from the input
+    // would run the getter and let a hostile input report `true` and clear a
+    // real blocker as a dispute.
+    const root = snapshotPlainData(input, isProxy, ROOT_LIMITS);
+    if (!root.ok || typeof root.value !== 'object' || root.value === null || Array.isArray(root.value)) {
       return TRIAGE_UNKNOWN;
     }
-    if (input.citationCleared === true) {
+    const fields = root.value as Record<string, unknown>;
+    if (fields.citationCleared === true) {
       return TRIAGE_DISPUTE;
     }
-    const findings = readFindings(input.findings, isProxy);
+    const findings = readFindings(fields.findings, isProxy);
     if (findings.state === 'unreadable') {
       return TRIAGE_UNKNOWN;
     }
-    if (isDispute(findings.findings, input.refutedFindingIds, isProxy)) {
+    if (isDispute(findings.findings, fields.refutedFindingIds, isProxy)) {
       return TRIAGE_DISPUTE;
     }
-    const owned = readOwnedPaths(input.ownedPaths, isProxy);
+    const owned = readOwnedPaths(fields.ownedPaths, isProxy);
     if (owned.state === 'malformed') {
       return TRIAGE_UNKNOWN;
     }
