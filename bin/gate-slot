@@ -56,7 +56,10 @@ started=0
 # up the command or the exit; the child closes the slot descriptor and the caller's streams.
 record() {
   [ -n "$metrics" ] || return 0
-  write_record "$@" 9>&- </dev/null >/dev/null 2>&1 &
+  (
+    exec 9>&- </dev/null >/dev/null 2>&1
+    write_record "$@"
+  ) &
   return 0
 }
 
