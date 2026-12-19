@@ -573,7 +573,7 @@ async function loadClosableWorkOrder(deps: CloseWorkOrderDependencies, workOrder
     return { refusal: { outcome: 'refused', workOrderId, reason: 'pr-unverifiable' } };
   }
   const workOrder = snapshot.value as WorkOrderRecord;
-  if (!isReadableWorkOrder(workOrder)) {
+  if (!isReadableWorkOrder(workOrder) || workOrder.id !== workOrderId) {
     return { refusal: { outcome: 'refused', workOrderId, reason: 'pr-unverifiable' } };
   }
   return { workOrder };

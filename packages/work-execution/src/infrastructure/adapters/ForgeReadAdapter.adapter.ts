@@ -10,7 +10,6 @@
 
 import type {
   ForgeReadPort,
-  ForgeRepositoryRef,
   ListMergedPullRequestsRequest,
   ListMergedPullRequestsResult,
   ListMergedPullRequestsSinceRequest,
@@ -1395,7 +1394,13 @@ export function parsePullRequestBody(stdout: string): ReadPullRequestBodyResult 
  * before the forge is called.
  */
 function screenBodyRequest(request: unknown):
-  | { readonly ok: true; readonly pullRequestNumber: number; readonly timeoutMs: number | undefined }
+  | {
+    readonly ok: true;
+    readonly pullRequestNumber: number;
+    readonly timeoutMs: number | undefined;
+    /** The repository as the screened copy holds it, still unchecked. */
+    readonly repository: unknown;
+  }
   | { readonly ok: false; readonly reason: PullRequestBodyUnavailableReason } {
   const record = snapshotPlainDataRecord(request);
   if (record === null) {
@@ -1415,7 +1420,7 @@ function screenBodyRequest(request: unknown):
   }
   const timeoutMs = record.timeoutMs;
   if (timeoutMs === undefined) {
-    return { ok: true, pullRequestNumber, timeoutMs: undefined };
+    return { ok: true, pullRequestNumber, timeoutMs: undefined, repository: record.repository };
   }
   if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs)) {
     return { ok: false, reason: 'invalid-request' };
@@ -1423,7 +1428,7 @@ function screenBodyRequest(request: unknown):
   if (timeoutMs <= 0) {
     return { ok: false, reason: 'body-timed-out' };
   }
-  return { ok: true, pullRequestNumber, timeoutMs };
+  return { ok: true, pullRequestNumber, timeoutMs, repository: record.repository };
 }
 
 // The port's declared bound on one merged-PR listing, re-exported here so callers
@@ -1837,7 +1842,7 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
     if (this.runGh === undefined) {
       return unavailableBody('forge-not-configured');
     }
-    const repository = this.resolveBodyRepository(request.repository);
+    const repository = this.resolveBodyRepository(screened.repository);
     if (!repository.ok) {
       return unavailableBody(repository.reason);
     }
@@ -1874,7 +1879,7 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
    * adapter's. An unreadable request repository is invalid; an adapter
    * without one is not configured.
    */
-  private resolveBodyRepository(requested: ForgeRepositoryRef | undefined):
+  private resolveBodyRepository(requested: unknown):
     | { readonly ok: true; readonly owner: string; readonly repo: string }
     | { readonly ok: false; readonly reason: PullRequestBodyUnavailableReason } {
     if (requested !== undefined) {

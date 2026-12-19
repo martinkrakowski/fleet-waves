@@ -968,6 +968,23 @@ describe('ForgeReadAdapter.readPullRequestBody', () => {
     expect(calls[0]).toEqual(['pr', 'view', '42', '-R', 'other/repo', '--json', 'body']);
   });
 
+  it('reads the request repository from the screened copy only', async () => {
+    const { adapter, calls } = adapterFor(JSON.stringify({ body: 'text' }));
+    const request = new Proxy(
+      { pullRequestNumber: 42, repository: { owner: 'other', repo: 'repo' } },
+      {
+        get() {
+          throw new Error('read from the original');
+        },
+      },
+    );
+
+    const result = await adapter.readPullRequestBody(request);
+
+    expect(result).toEqual({ outcome: 'found', body: 'text' });
+    expect(calls[0]).toEqual(['pr', 'view', '42', '-R', 'other/repo', '--json', 'body']);
+  });
+
   it('answers an unreadable, missing, non-string or oversized body as unavailable', async () => {
     expect(await adapterFor('', 1).adapter.readPullRequestBody({ pullRequestNumber: 42 })).toEqual({
       outcome: 'unavailable',

@@ -231,6 +231,17 @@ function reasonOf(result: CloseWorkOrderOutcome): string | undefined {
 }
 
 describe('close a stopped prerequisite as merged', () => {
+  it('refuses a stored record whose id is not the requested work order id', async () => {
+    const otherId = 'wo-fleet-v2-other-1';
+    const harness = buildHarness({ body: { outcome: 'found', body: `Work order: ${otherId}\n` } });
+    harness.records.set(WORK_ORDER_ID, stoppedWorkOrder({ id: otherId }));
+
+    const result = await harness.close();
+
+    expect(reasonOf(result)).toBe('pr-unverifiable');
+    expect(harness.saves).toBe(0);
+  });
+
   it('closes a stopped work order merged against a merged pull request that carries its exact work order line', async () => {
     const harness = buildHarness();
 
