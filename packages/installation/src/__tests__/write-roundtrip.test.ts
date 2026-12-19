@@ -224,6 +224,9 @@ const fullV2File = {
       reviewSeatUnavailableWindowMinutes: 90,
       premergeMode: 'auto-attest',
       escalationSeat: 'escalation',
+      escalationTriage: 'on',
+      escalationCostCapUsd: 3,
+      autoLandClasses: ['tier-1', 'tier-2'],
       ciFixRounds: 1,
       maxSeatParks: 3,
       waitAttentionHours: 24,
@@ -599,6 +602,16 @@ describe('writeInstallationV2 round trip (shared key lists)', () => {
     for (const [source, keys, path] of cases) {
       expect(Object.keys(block(source, path))).toStrictEqual([...keys]);
     }
+  });
+
+  it('writes and re-reads the three new keys unchanged in the full-policy round trip', () => {
+    const parsed = parseV2(fullV2File);
+    const written = JSON.parse(writeInstallationV2(parsed)) as Record<string, unknown>;
+    const conductor = block(written, ['policy', 'conductor']);
+    expect(conductor.escalationTriage).toBe('on');
+    expect(conductor.escalationCostCapUsd).toBe(3);
+    expect(conductor.autoLandClasses).toEqual(['tier-1', 'tier-2']);
+    expect(parseInstallation(written)).toEqual({ ok: true, installation: parsed });
   });
 
   it('writes host roleAliases in HOST_ROLES order', () => {
