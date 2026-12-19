@@ -194,3 +194,4 @@ export * from "./WorktreeInspectVerb.helper.js";
 export * from "./WorktreePoolAdapter.adapter.js";
 export * from "./WorktreeProbeBatch.helper.js";
 export * from "./WorktreeRecreateAdapter.adapter.js";
+export * from "./WorkUnitFactsAdapter.adapter.js";

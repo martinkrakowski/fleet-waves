@@ -443,6 +443,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     reviewSeat: review.reviewSeat,
     secondReviewSeat: review.secondReviewSeat,
     secondReviewReassess: acceptance.secondReviewReassess,
+    slowGateRetry: acceptance.slowGateRetry,
     roundSeatIndexes,
     attempt,
     head12,
@@ -876,7 +877,11 @@ async function recordAdmissionRefusal(
 /**
  * The `wait admission` hook: reserve once for a prepared attempt, never
  * while halted. A refused admit parks `step-refused dispatch` (the dispatch
- * refusal's park) so the owner sees it; admitted and no-capacity wait.
+ * refusal's park) so the owner sees it. No capacity waits `admission`. An
+ * admitted answer also reports `waiting admission`, marked `admitted: true`:
+ * the reservation was written by this very step, so the run's turn may take
+ * its next step (the dispatch) in the same pass instead of waiting for the
+ * next one. The mark changes no journal row and no state.
  */
 export async function performAdmissionWait(ctx: AdvanceStepContext,
   record: LaneRunRecord,
@@ -899,6 +904,9 @@ export async function performAdmissionWait(ctx: AdvanceStepContext,
     }
     if (admission.outcome === 'no-capacity' && admission.blockedBy !== undefined) {
       return { outcome: 'waiting', reason: 'admission', blockedBy: admission.blockedBy };
+    }
+    if (admission.outcome === 'admitted') {
+      return { outcome: 'waiting', reason: 'admission', admitted: true };
     }
   }
   return { outcome: 'waiting', reason: 'admission' };
