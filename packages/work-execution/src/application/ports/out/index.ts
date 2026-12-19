@@ -129,6 +129,7 @@ export * from "./ReleaseStorePort.out-port.js";
 export * from "./RepositoryFactsPort.out-port.js";
 export * from "./RepositoryProposalPort.out-port.js";
 export * from "./ReviewAssessmentPort.out-port.js";
+export * from "./ReviewJobPort.out-port.js";
 export * from "./ReviewRequestPort.out-port.js";
 export * from "./ReviewThreadHelperPort.out-port.js";
 export * from "./RunClaimPort.out-port.js";
