@@ -12,7 +12,7 @@ import {
   type ShadowPullFetch,
 } from '../shadow-pull-client.js';
 
-const BASE_URL = 'http://127.0.0.1:3001';
+const BASE_URL = 'https://api.example.test';
 const TOKEN = 'A'.repeat(40);
 const NOW_MS = 1_700_000_000_000;
 
@@ -54,10 +54,6 @@ function runnerEnvelope(ageMs = 10): unknown {
 
 function runnerJobEnvelope(result: unknown): unknown {
   return { operationId: 'op-1', code: 'OK', result };
-}
-
-function runnerJobOutcomeEnvelope(result: unknown): unknown {
-  return { ok: true, result };
 }
 
 describe('ShadowPullClient', () => {
@@ -160,7 +156,7 @@ describe('ShadowPullClient', () => {
     const fetchImpl: ShadowPullFetch = async (input, init) => {
       capturedUrl = String(input);
       capturedInit = init;
-      return response(runnerJobOutcomeEnvelope({ jobId: 'attempt-1.s1', status: 'queued' }), 202);
+      return response(runnerJobEnvelope({ jobId: 'attempt-1.s1', status: 'queued' }), 202);
     };
     const api = client({ fetchImpl });
 
@@ -187,7 +183,7 @@ describe('ShadowPullClient', () => {
     const api = client({
       fetchImpl: async () =>
         response(
-          runnerJobOutcomeEnvelope({
+          runnerJobEnvelope({
             jobId: 'attempt-1.s1',
             state: 'pending',
             outcome: null,
@@ -460,18 +456,44 @@ describe('ShadowPullClient', () => {
   });
 
   it('tokens are not in argv or logs', async () => {
+    const logs: string[] = [];
+    for (const method of ['log', 'info', 'warn', 'error', 'debug'] as const) {
+      vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+        logs.push(args.map(String).join(' '));
+      });
+    }
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => {
+      logs.push(String(chunk));
+      return true;
+    });
     let capturedUrl = '';
     let capturedBody = '';
+    let capturedAuthorization = '';
     const fetchImpl: ShadowPullFetch = async (input, init) => {
       capturedUrl = String(input);
       capturedBody = String(init?.body ?? '');
+      capturedAuthorization = new Headers(init?.headers).get('authorization') ?? '';
       return response(runnerJobEnvelope({ jobId: 'attempt-1.s1', status: 'queued' }), 202);
     };
     const api = client({ fetchImpl });
     const result = await api.submit(pending());
 
+    // The token travels only in the authorization header, never in the URL or the body.
+    expect(capturedAuthorization).toContain(TOKEN);
     expect(capturedUrl).not.toContain(TOKEN);
     expect(capturedBody).not.toContain(TOKEN);
     expect(JSON.stringify(result)).not.toContain(TOKEN);
+
+    // A failing call that carries the token in its own error text leaks it nowhere.
+    const failing = client({
+      fetchImpl: async () => {
+        throw new Error(`connect failed with ${TOKEN}`);
+      },
+    });
+    const failure = await failing.submit(pending());
+    const status = await failing.status('attempt-1.s1');
+    expect(JSON.stringify([failure, status])).not.toContain(TOKEN);
+    expect(logs.join('\n')).not.toContain(TOKEN);
+    stderr.mockRestore();
   });
 });

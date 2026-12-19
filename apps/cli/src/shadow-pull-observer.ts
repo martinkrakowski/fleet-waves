@@ -94,9 +94,17 @@ const TERMINAL_RESULT_STATES: ReadonlySet<ShadowJobState> = new Set([
   'unknown',
 ]);
 
+/**
+ * A cancel that was not confirmed is repeated on a later pass (at most three times): a conflict, a failed or
+ * timed-out call, an unreadable answer and an unreadable token. A confirmed cancel (`cancelled`, `not-live`) and
+ * an absent cancel method are final.
+ */
 const RETRYABLE_CANCEL_REASONS: ReadonlySet<string> = new Set([
   'cancel-conflict',
   'cancel-request-failed',
+  'cancel-timeout',
+  'cancel-malformed-response',
+  'cancel-token-unavailable',
 ]);
 
 const ADMISSION_REASON_CODES: ReadonlySet<string> = new Set([

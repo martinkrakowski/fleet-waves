@@ -132,20 +132,16 @@ function nonBlank(value: unknown): value is string {
 }
 
 /**
- * Unwrap one successful runner-job response. The API carries the job record in
- * the envelope's `result`; the outer object is only the success marker.
+ * Unwrap one successful runner-job response. The routes answer `{ operationId, code: 'OK', result }`; the job
+ * record is the envelope's `result`. Any other outer shape (a different code, no code, an `ok` marker of its own)
+ * is not an answer of the routes and confirms nothing.
  */
 function successfulRunnerJobResult(body: unknown): Record<string, unknown> | null {
   if (!isRecord(body)) return null;
-  const result = ownData(body, 'result');
-  if (!result.ok || !isRecord(result.value)) return null;
-
-  const ok = ownData(body, 'ok');
-  if (ok.ok) return ok.value === true ? result.value : null;
-
   const code = ownData(body, 'code');
   if (!code.ok || code.value !== 'OK') return null;
-  return result.value;
+  const result = ownData(body, 'result');
+  return result.ok && isRecord(result.value) ? result.value : null;
 }
 
 /**

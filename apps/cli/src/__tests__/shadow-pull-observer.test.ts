@@ -253,6 +253,65 @@ describe('ShadowPullObserver', () => {
   });
 
   it.each([
+    ['cancel-conflict', true],
+    ['cancel-request-failed', true],
+    ['cancel-timeout', true],
+    ['cancel-malformed-response', true],
+    ['cancel-token-unavailable', true],
+    ['cancel-cancelled', false],
+    ['cancel-not-live', false],
+    ['cancel-unavailable', false],
+  ] as const)('an unconfirmed cancel (%s) is repeated on a later pass: %s', async (reason, repeated) => {
+    const entry = pending(1);
+    const ledger = new MemoryLedger([
+      entry,
+      submitted(entry, '2026-12-19T09:56:00.000Z'),
+      result(entry.jobId, 'timeout', reason),
+    ]);
+    const client = producer();
+
+    await observer(ledger, client).observe();
+
+    expect(client.cancel).toHaveBeenCalledTimes(repeated ? 1 : 0);
+    expect(client.status).not.toHaveBeenCalled();
+  });
+
+  it('a cancel that fails or throws still records timeout at once, and never lost', async () => {
+    for (const cancel of [
+      async () => ({ ok: false, reason: 'request-failed' }) as ShadowPullCancelResult,
+      async () => {
+        throw new Error('network down');
+      },
+    ]) {
+      const entry = pending(1);
+      const ledger = new MemoryLedger([entry, submitted(entry, '2026-12-19T09:56:00.000Z')]);
+      const client = producer();
+      (client as { cancel: unknown }).cancel = vi.fn(cancel);
+
+      await observer(ledger, client).observe();
+
+      expect(ledger.entries.filter((item) => item.kind === 'shadow-result')).toEqual([
+        expect.objectContaining({ jobId: entry.jobId, state: 'timeout', reason: 'cancel-request-failed' }),
+      ]);
+      expect(client.status).not.toHaveBeenCalled();
+    }
+  });
+
+  it('the pass bound holds when the observer itself never answers', async () => {
+    vi.useFakeTimers();
+    const hanging = { observe: async () => await new Promise<never>(() => undefined) } as unknown as ShadowPullObserver;
+    let settled = false;
+    const running = observeShadowPullBeforePass(hanging).then(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await running;
+    expect(settled).toBe(true);
+  });
+
+  it.each([
     [{ ok: true, outcome: 'cancelled' }, 'cancel-cancelled'],
     [{ ok: true, outcome: 'not-live' }, 'cancel-not-live'],
     [{ ok: true, outcome: 'conflict' }, 'cancel-conflict'],
