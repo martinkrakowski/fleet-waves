@@ -59,6 +59,8 @@ export interface FanOutPlanRepositoryAdapterOptions {
   readonly lockTimeoutMs?: number;
   /** Proxy detector injected for tests; defaults to `util.types.isProxy`. */
   readonly isProxy?: IsProxy;
+  /** Test hook: awaited inside a write just before the directory identity is re-checked and the rename runs. */
+  readonly beforeRename?: () => Promise<void> | void;
 }
 
 type Refusal =
@@ -137,11 +139,16 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
   private root: { readonly dev: number; readonly ino: number } | null = null;
   private readonly lockTimeoutMs: number;
   private readonly isProxy: IsProxy;
+  private readonly beforeRename: (() => Promise<void> | void) | null;
+  /** Per open plans directory (keyed by its anchored path): re-check that the named path still is the open handle. */
+  private readonly verifiers = new Map<string, () => Promise<void>>();
 
   constructor(options: FanOutPlanRepositoryAdapterOptions = {}) {
     const stateDir = own(options, 'stateDir');
     const lockMs = own(options, 'lockTimeoutMs');
     const injected = own(options, 'isProxy');
+    const hook = own(options, 'beforeRename');
+    this.beforeRename = typeof hook === 'function' ? (hook as () => Promise<void> | void) : null;
     this.isProxy = typeof injected === 'function' ? (injected as IsProxy) : types.isProxy;
     this.lockTimeoutMs =
       typeof lockMs === 'number' && Number.isFinite(lockMs) && lockMs > 0
@@ -271,14 +278,41 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
         rootHandle,
       );
       if (plansHandle === 'absent') return 'absent';
-      return await use(`/proc/self/fd/${plansHandle.fd}`);
+      const anchored = `/proc/self/fd/${plansHandle.fd}`;
+      const named = join(`/proc/self/fd/${rootHandle.fd}`, PLANS_DIR);
+      const open = plansHandle;
+      this.verifiers.set(anchored, async () => {
+        const [now, held] = await Promise.all([fs.lstat(named), open.stat()]);
+        if (now.isSymbolicLink() || now.ino !== held.ino || now.dev !== held.dev) throw new StoreUnavailableError();
+      });
+      try {
+        const result = await use(anchored);
+        // After the last read or write of this operation the name must still be the directory it used.
+        // Between two operations a replaced directory is accepted: the owner may restore a copy.
+        await this.verifyDir(anchored);
+        return result;
+      } finally {
+        this.verifiers.delete(anchored);
+      }
     } finally {
       if (plansHandle !== undefined && plansHandle !== 'absent') await plansHandle.close().catch(() => undefined);
       await rootHandle.close().catch(() => undefined);
     }
   }
 
-  /** Open the state directory without following a link and check it is the one pinned at first use. */
+  /** Throws unless the plans directory's name still resolves to the handle this operation opened. */
+  private async verifyDir(dir: string): Promise<void> {
+    const verify = this.verifiers.get(dir);
+    if (verify === undefined) throw new StoreUnavailableError();
+    await verify();
+  }
+
+  /**
+   * Open the state directory without following a link and check it is the one pinned at first use.
+   * The rule of the neighbouring stores: the operator's state directory itself may be a link
+   * (it is resolved once per call), only what lies below it must not be, so `fan-out-plans` and
+   * every record file are opened without following a link.
+   */
   private async openRoot(stateDir: string, create: boolean): Promise<fs.FileHandle | 'absent'> {
     let handle: fs.FileHandle;
     try {
@@ -479,6 +513,8 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
       await file.close();
     }
     try {
+      await this.beforeRename?.();
+      await this.verifyDir(dir);
       await fs.rename(staging, destination);
     } catch (cause) {
       await fs.rm(staging, { force: true }).catch(() => undefined);
@@ -501,7 +537,10 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
   private async removeOrphanTemps(dir: string): Promise<void> {
     try {
       for (const name of await fs.readdir(dir)) {
-        if (ORPHAN_TEMP_PATTERN.test(name)) await fs.rm(join(dir, name), { force: true });
+        if (ORPHAN_TEMP_PATTERN.test(name)) {
+          await this.verifyDir(dir);
+          await fs.rm(join(dir, name), { force: true });
+        }
       }
     } catch {
       // best effort; an orphan never reads as a record

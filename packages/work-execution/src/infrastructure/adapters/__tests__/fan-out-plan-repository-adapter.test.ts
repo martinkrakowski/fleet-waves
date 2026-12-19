@@ -337,6 +337,53 @@ describe('FanOutPlanRepositoryAdapter (file store)', () => {
     expect(await fs.readdir(path.join(root, 'fan-out-plans'))).toEqual([]);
   });
 
+  it('refuses a write whose plans directory was replaced between open and rename', async () => {
+    await seed();
+    const plans = path.join(stateDir, 'fan-out-plans');
+    let swapped = false;
+    const swapping = new FanOutPlanRepositoryAdapter({
+      stateDir,
+      beforeRename: async () => {
+        if (swapped) return;
+        swapped = true;
+        await fs.rename(plans, path.join(stateDir, 'plans-moved'));
+        await fs.mkdir(plans);
+      },
+    });
+    expect(await swapping.savePlan(planWithWorkOrder('plan-002', 'wo-p2'))).toEqual({
+      outcome: 'refused',
+      reason: 'store-unavailable',
+    });
+    expect(swapped).toBe(true);
+    // Nothing reached the replacement directory, and the new record was never published.
+    expect((await fs.readdir(plans)).filter((name) => name.endsWith('.json'))).toEqual([]);
+    expect((await fs.readdir(path.join(stateDir, 'plans-moved'))).filter((name) => name.endsWith('.json'))).toHaveLength(1);
+    // Between two operations a replaced directory is accepted (the owner may restore a copy).
+    expect(await swapping.findPlanById('plan-002')).toEqual({ status: 'not-found' });
+  });
+
+  it('works through a linked state directory but refuses a linked fan-out-plans', async () => {
+    const real = path.join(stateDir, 'real-state');
+    const link = path.join(stateDir, 'linked-state');
+    await fs.mkdir(real);
+    await fs.symlink(real, link);
+    const viaLink = new FanOutPlanRepositoryAdapter({ stateDir: link });
+    expect(await viaLink.savePlan(recordOf())).toEqual({ outcome: 'saved' });
+    expect(await viaLink.findPlanById('plan-001')).toEqual(expect.objectContaining({ status: 'ok' }));
+    expect((await fs.readdir(path.join(real, 'fan-out-plans'))).some((name) => name.endsWith('.json'))).toBe(true);
+
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-plans-link-'));
+    await fs.rm(path.join(real, 'fan-out-plans'), { recursive: true });
+    await fs.symlink(outside, path.join(real, 'fan-out-plans'));
+    const refused = new FanOutPlanRepositoryAdapter({ stateDir: link });
+    expect(await refused.savePlan(planWithWorkOrder('plan-002', 'wo-p2'))).toEqual({
+      outcome: 'refused',
+      reason: 'store-unavailable',
+    });
+    expect(await fs.readdir(outside)).toEqual([]);
+    await fs.rm(outside, { recursive: true, force: true });
+  });
+
   it('keeps the old record bytes and removes a crash-left temp file on the next write', async () => {
     const file = await seed();
     const orphan = file.replace(/\.json$/, '') + '.99999-deadbeef0123.tmp';
