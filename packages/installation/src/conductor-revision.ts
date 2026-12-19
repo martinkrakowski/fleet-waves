@@ -33,6 +33,8 @@ function canonicalOrchestratorTick(policy: ResolvedConductorPolicy): Record<stri
     timeoutMinutes: tick.timeoutMinutes,
     keepDays: tick.keepDays,
     scratch,
+    // Hashed only when set, so an installation without the key keeps its revision.
+    ...(tick.operatorDir === null ? {} : { operatorDir: tick.operatorDir }),
   };
 }
 
