@@ -1001,7 +1001,7 @@ export class DetachedGateJobs {
    */
   async stopByKeyHash(request: { readonly keyHash: string }): Promise<SequenceStopResult> {
     if (typeof request.keyHash !== 'string' || !/^[0-9a-f]{24}$/.test(request.keyHash)) {
-      return { ok: false, reason: 'sequence-invalid' };
+      return { ok: false, reason: 'sequence-invalid', killed: 0 };
     }
     try {
       const status = await this.executor.run(sequenceStopArgs(this.options.root ?? '', request.keyHash), {
@@ -1009,11 +1009,11 @@ export class DetachedGateJobs {
         maxBufferBytes: 4096,
       });
       if (status === null || typeof status !== 'object' || status.exitCode !== 0 || status.error !== undefined) {
-        return { ok: false, reason: 'stop-host-unreachable' };
+        return { ok: false, reason: 'stop-host-unreachable', killed: 0 };
       }
       return parseSequenceStopLine(String(status.stdout));
     } catch {
-      return { ok: false, reason: 'stop-host-unreachable' };
+      return { ok: false, reason: 'stop-host-unreachable', killed: 0 };
     }
   }
 

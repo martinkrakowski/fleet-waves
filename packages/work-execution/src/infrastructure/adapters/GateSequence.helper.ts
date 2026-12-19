@@ -125,30 +125,44 @@ exit 0`;
 
 /**
  * Shell functions shared by the start script (previous-run stop) and the stop script. A pid is signalled only after
- * its `/proc/<pid>/cmdline` has been verified to hold the job's own directory as an argument; anything else is left
- * alone and reported as a mismatch. A running job is killed through its whole session (the per-command wrapper and
- * the supervisor both lead their own, so the command, `timeout` and their children die with it).
+ * its `/proc/<pid>/cmdline` has been verified to hold the job's own directory as an argument; the pid is read once
+ * and that value is used for the check and the signal. A job that has already finished (an `exit` or `ended` file)
+ * is not stopped and never counted as a mismatch. A running job is killed through its whole session, found by
+ * scanning /proc (no helper program is needed), so the command, `timeout` and their children die with it.
+ * Counters: KILLED (sessions signalled), MISMATCH (a live pid that does not hold the directory), LEFT (a job that
+ * still runs, or has no pid yet, after the bounded re-scans).
  */
-const SEQUENCE_STOP_FUNCTIONS = String.raw`MISMATCH=0; KILLED=0
+const SEQUENCE_STOP_FUNCTIONS = String.raw`MISMATCH=0; KILLED=0; LEFT=0; TOTLEFT=0
+cmdline_holds() { [ -r "/proc/$1/cmdline" ] && tr "\000" "\n" < "/proc/$1/cmdline" | grep -qxF -- "$2"; }
 live_dir() { _ld=$1
   [ -f "$_ld/pid" ] && [ ! -L "$_ld/pid" ] || return 1
   _lp=$(cat "$_ld/pid" 2>/dev/null)
   case $_lp in ''|0*|*[!0-9]*) return 1;; esac
   kill -0 "$_lp" 2>/dev/null || return 1
-  [ -r "/proc/$_lp/cmdline" ] && tr "\000" "\n" < "/proc/$_lp/cmdline" | grep -qxF -- "$_ld"
+  cmdline_holds "$_lp" "$_ld"
 }
+kill_session() { _ks=$1
+  for _p in /proc/[0-9]*; do
+    _pn=$(basename "$_p")
+    _st=$(cat "$_p/stat" 2>/dev/null) || continue
+    _rest=$(printf %s "$_st" | sed 's/^.*) //')
+    set -- $_rest
+    if [ "$4" = "$_ks" ]; then kill -s KILL "$_pn" 2>/dev/null; fi
+  done
+}
+finished_dir() { [ -f "$1/exit" ] || [ -f "$1/ended" ] || [ -f "$1/timed-out" ]; }
 stop_dir() { _sd=$1
   [ -f "$_sd/pid" ] && [ ! -L "$_sd/pid" ] || return 0
+  finished_dir "$_sd" && return 0
   _sp=$(cat "$_sd/pid" 2>/dev/null)
   case $_sp in ''|0*|*[!0-9]*) return 0;; esac
   kill -0 "$_sp" 2>/dev/null || return 0
-  if ! live_dir "$_sd"; then MISMATCH=1; return 0; fi
-  if [ -x /usr/bin/pkill ]; then /usr/bin/pkill -KILL -s "$_sp" 2>/dev/null; fi
-  kill -s KILL -- "-$_sp" 2>/dev/null
+  if ! cmdline_holds "$_sp" "$_sd"; then MISMATCH=1; return 0; fi
+  kill_session "$_sp"
   kill -s KILL "$_sp" 2>/dev/null
   KILLED=$((KILLED + 1))
 }
-stop_hash() { _h=$1; _sup=$root/$_h-c900
+stop_pass() { _h=$1; _sup=$root/$_h-c900
   if [ -d "$_sup" ] && [ ! -L "$_sup" ]; then
     # The marker is created only when nothing is there (never through a symlink, never opening a FIFO).
     if [ ! -e "$_sup/stop" ] && [ ! -L "$_sup/stop" ]; then : > "$_sup/stop" 2>/dev/null; fi
@@ -160,17 +174,40 @@ stop_hash() { _h=$1; _sup=$root/$_h-c900
     stop_dir "$_d"
   done
 }
+count_left() { _h=$1; LEFT=0; _now=$(date +%s)
+  for _d in "$root"/"$_h"-*; do
+    [ -d "$_d" ] && [ ! -L "$_d" ] || continue
+    finished_dir "$_d" && continue
+    if [ -e "$_d/pid" ] || [ -L "$_d/pid" ]; then
+      # A pid file that is not a regular file names nothing that can be stopped; it is not counted.
+      if live_dir "$_d"; then LEFT=$((LEFT + 1)); fi
+    else
+      _m=$(stat -c %Y -- "$_d" 2>/dev/null); case $_m in ''|*[!0-9]*) _m=0;; esac
+      if [ $((_now - _m)) -lt 5 ]; then LEFT=$((LEFT + 1)); fi
+    fi
+  done
+}
+stop_hash() { _hh=$1; _i=0
+  while [ "$_i" -lt 8 ]; do
+    stop_pass "$_hh"
+    count_left "$_hh"
+    [ "$LEFT" -eq 0 ] && return 0
+    sleep 0.25
+    _i=$((_i + 1))
+  done
+  TOTLEFT=$((TOTLEFT + LEFT))
+}
 `;
 
-/** The stop script: state root (empty: default), then the 24-hex key hash. Prints STOPPED, NOTHING or MISMATCH. */
+/** The stop script: state root (empty: default), then the 24-hex key hash. Prints `STOP <killed> <mismatch> <left>`. */
 const SEQUENCE_STOP = SEQUENCE_STOP_FUNCTIONS + String.raw`root=$1; hash=$2
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
 fi
-[ -d "$root" ] && [ ! -L "$root" ] || { echo NOTHING; exit 0; }
+[ -d "$root" ] && [ ! -L "$root" ] || { echo "STOP 0 0 0"; exit 0; }
 stop_hash "$hash"
-if [ "$MISMATCH" -eq 1 ]; then echo MISMATCH; elif [ "$KILLED" -gt 0 ]; then echo STOPPED; else echo NOTHING; fi`;
+echo "STOP $KILLED $MISMATCH $TOTLEFT"`;
 
 /**
  * The start script. Arguments: state root (empty: default), supervisor ref, run id, expected HEAD, n, ptrace-scope
@@ -219,16 +256,24 @@ walk() { _n=$1; shift; SUM=0; _i=0
 walk "$n" "$@"
 sdir=$root/$seq
 myhash=$(printf %s "$seq" | cut -c1-24)
+# One start per worktree at a time: the lock is an exclusive directory; one older than two minutes is a crashed start's.
+wl="$root/.wt-$(printf %s "$WT" | cksum | cut -d' ' -f1)"
+if ! mkdir -m 700 -- "$wl" 2>/dev/null; then
+  lm=$(stat -c %Y -- "$wl" 2>/dev/null); case $lm in ''|*[!0-9]*) lm=$now;; esac
+  if [ $((now - lm)) -lt 120 ]; then echo BUSY; exit 0; fi
+  rmdir -- "$wl" 2>/dev/null; mkdir -m 700 -- "$wl" 2>/dev/null || { echo BUSY; exit 0; }
+fi
+trap 'rmdir -- "$wl" 2>/dev/null' EXIT
 for o in "$root"/*-c900; do
   [ -d "$o" ] && [ ! -L "$o" ] || continue
   oh=$(basename -- "$o" | cut -c1-24)
   [ "$oh" != "$myhash" ] || continue
-  live_dir "$o" || continue
   [ -f "$o/plan" ] && [ ! -L "$o/plan" ] || continue
-  { read _on owt < "$o/plan"; } 2>/dev/null || continue
+  { read -r _on owt < "$o/plan"; } 2>/dev/null || continue
   [ "$owt" = "$WT" ] || continue
   stop_hash "$oh"
 done
+if [ "$MISMATCH" -ne 0 ] || [ "$TOTLEFT" -ne 0 ]; then echo BUSY; exit 0; fi
 deadline=$((now + SUM + 60))
 if mkdir -m 700 -- "$sdir" 2>/dev/null; then
   if ! { printf '%s %s %s\n' "$now" "$deadline" "$runid" >"$sdir/meta.tmp" && mv "$sdir/meta.tmp" "$sdir/meta"; } ||
@@ -293,6 +338,12 @@ export type SequenceStartRefusal =
 export type SequenceStartResult =
   | { readonly ok: true; readonly startedAtMs: number; readonly deadlineMs: number }
   | { readonly ok: false; readonly reason: SequenceStartRefusal }
+  /**
+   * Another sequence for the same worktree is still running and could not be stopped, or another start for the
+   * worktree is in progress. Nothing was started. It clears when that sequence ends (its own command limits, at most
+   * two hours), when it is stopped by key hash, or after the start lock's two minutes.
+   */
+  | { readonly ok: false; readonly reason: 'previous-sequence-running' }
   /** A repeated start of a sequence that already ended: the read states say what ran; nothing was started. */
   | { readonly ok: false; readonly reason: 'sequence-ended' }
   | { readonly ok: false; readonly reason: 'host-unreachable' };
@@ -383,7 +434,7 @@ export function sequenceStartArgs(
 export type ParsedSequenceStart =
   | { readonly kind: 'RUNNING'; readonly startedAtMs: number; readonly deadlineMs: number }
   | { readonly kind: 'ENDED'; readonly startedAtMs: number; readonly deadlineMs: number }
-  | { readonly kind: 'NOTOOLS' | 'NOPTRACE' | 'ROOT' | 'EXISTS' | 'KEYS' | 'ERROR' };
+  | { readonly kind: 'NOTOOLS' | 'NOPTRACE' | 'ROOT' | 'EXISTS' | 'KEYS' | 'BUSY' | 'ERROR' };
 
 export function parseSequenceStartLine(stdout: string): ParsedSequenceStart | null {
   const line = stdout.trim();
@@ -395,7 +446,7 @@ export function parseSequenceStartLine(stdout: string): ParsedSequenceStart | nu
   if (ended !== null) {
     return { kind: 'ENDED', startedAtMs: Number(ended[1]) * 1000, deadlineMs: Number(ended[2]) * 1000 };
   }
-  if (line === 'NOTOOLS' || line === 'NOPTRACE' || line === 'ROOT' || line === 'EXISTS' || line === 'KEYS' || line === 'ERROR') {
+  if (line === 'NOTOOLS' || line === 'NOPTRACE' || line === 'ROOT' || line === 'EXISTS' || line === 'KEYS' || line === 'BUSY' || line === 'ERROR') {
     return { kind: line };
   }
   return null;
@@ -419,6 +470,8 @@ export function sequenceStartResult(parsed: ParsedSequenceStart | null): Sequenc
       return { ok: false, reason: 'sequence-exists-other-run' };
     case 'KEYS':
       return { ok: false, reason: 'sequence-invalid' };
+    case 'BUSY':
+      return { ok: false, reason: 'previous-sequence-running' };
     case 'ENDED':
       return { ok: false, reason: 'sequence-ended' };
   }
@@ -430,25 +483,31 @@ export function isSequenceSupervisorRef(ref: string): boolean {
 }
 
 export type SequenceStopResult =
-  | { readonly ok: true; readonly outcome: 'stopped' | 'nothing-to-stop' }
-  | { readonly ok: false; readonly reason: 'stop-pid-mismatch' | 'stop-host-unreachable' | 'sequence-invalid' };
+  | { readonly ok: true; readonly outcome: 'stopped' | 'nothing-to-stop'; readonly killed: number }
+  | {
+      readonly ok: false;
+      readonly reason: 'stop-pid-mismatch' | 'stop-incomplete' | 'stop-host-unreachable' | 'sequence-invalid';
+      /** Sessions that were killed before the answer; a mismatch or a leftover never hides them. */
+      readonly killed: number;
+    };
 
 /** The argv of one stop by key hash. Only called with a 24-hex key hash. */
 export function sequenceStopArgs(root: string, keyHash: string): readonly string[] {
   return ['sh', '-c', SEQUENCE_STOP, 'fleet-gate-stop', root, keyHash];
 }
 
-/** Maps the stop script's one answer word onto the typed result; anything else is an unreachable host. */
+/** Maps the stop script's one answer line onto the typed result; anything else is an unreachable host. */
 export function parseSequenceStopLine(stdout: string): SequenceStopResult {
-  const line = stdout.trim();
-  if (line === 'STOPPED') {
-    return { ok: true, outcome: 'stopped' };
+  const match = /^STOP (\d{1,6}) (\d{1,6}) (\d{1,6})$/.exec(stdout.trim());
+  if (match === null) {
+    return { ok: false, reason: 'stop-host-unreachable', killed: 0 };
   }
-  if (line === 'NOTHING') {
-    return { ok: true, outcome: 'nothing-to-stop' };
+  const killed = Number(match[1]);
+  if (Number(match[2]) > 0) {
+    return { ok: false, reason: 'stop-pid-mismatch', killed };
   }
-  if (line === 'MISMATCH') {
-    return { ok: false, reason: 'stop-pid-mismatch' };
+  if (Number(match[3]) > 0) {
+    return { ok: false, reason: 'stop-incomplete', killed };
   }
-  return { ok: false, reason: 'stop-host-unreachable' };
+  return { ok: true, outcome: killed > 0 ? 'stopped' : 'nothing-to-stop', killed };
 }
