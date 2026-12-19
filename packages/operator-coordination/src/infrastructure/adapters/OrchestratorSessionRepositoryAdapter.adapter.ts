@@ -36,6 +36,8 @@ import { containsSecretShape } from "@fleet/shared";
 import {
   OrchestratorSessionIdentityAlreadyActiveError,
   OrchestratorSessionRevisionConflictError,
+  OrchestratorSessionRoleTakenError,
+  OrchestratorSessionShadowCapError,
 } from "../../application/ports/out/OrchestratorSessionRepositoryPort.out-port.js";
 import type {
   OrchestratorSessionIdentity,
@@ -79,6 +81,7 @@ function copy(stored: StoredOrchestratorSession): StoredOrchestratorSession {
       projects: stored.session.projects.slice(),
       claims: stored.session.claims.slice(),
       scopes: stored.session.scopes.slice(),
+      topics: stored.session.topics?.slice(),
     },
   };
 }
@@ -119,6 +122,13 @@ function signalKindFor(
     before.host !== after.host ||
     before.startedAtIso !== after.startedAtIso ||
     before.status !== after.status
+  ) {
+    return "orchestrator";
+  }
+  if (
+    before.role !== after.role ||
+    before.topics.length !== after.topics.length ||
+    !elementWiseEqual(before.topics, after.topics)
   ) {
     return "orchestrator";
   }
@@ -570,6 +580,19 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
         );
       }
       assertNoActiveIdentityConflict(this.inMemorySessions, validated);
+      const admission = assessPeerRoleAdmission(
+        validated,
+        [...this.inMemorySessions.values()].map((s) => s.session),
+        validated.lastHeartbeatIso,
+      );
+      if (!admission.ok) {
+        if (admission.reason === 'role-taken') {
+          throw new OrchestratorSessionRoleTakenError();
+        }
+        if (admission.reason === 'shadow-cap') {
+          throw new OrchestratorSessionShadowCapError();
+        }
+      }
       const stored: StoredOrchestratorSession = {
         revision: expectedRevision + 1,
         session: validated,
@@ -607,6 +630,19 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
         );
       }
       assertNoActiveIdentityConflict(records, validated);
+      const admission = assessPeerRoleAdmission(
+        validated,
+        [...records.values()].map((s) => s.session),
+        validated.lastHeartbeatIso,
+      );
+      if (!admission.ok) {
+        if (admission.reason === 'role-taken') {
+          throw new OrchestratorSessionRoleTakenError();
+        }
+        if (admission.reason === 'shadow-cap') {
+          throw new OrchestratorSessionShadowCapError();
+        }
+      }
       existing = stored;
       const next: StoredOrchestratorSession = {
         revision: expectedRevision + 1,

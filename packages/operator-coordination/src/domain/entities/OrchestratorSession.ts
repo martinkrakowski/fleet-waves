@@ -18,8 +18,11 @@ import { containsSecretShape } from '@fleet/shared';
 import {
   ORCHESTRATOR_CLI_KINDS,
   ORCHESTRATOR_REQUEST_KINDS,
+  ORCHESTRATOR_SESSION_ROLES,
   ORCHESTRATOR_SESSION_SCOPES,
   ORCHESTRATOR_SESSION_STATUSES,
+  ORCHESTRATOR_SESSION_TOPICS,
+  OrchestratorSessionRole,
 } from '../orchestrator-session-records.js';
 import type {
   OrchestratorCliKind,
@@ -34,6 +37,7 @@ export const ORCHESTRATOR_SESSION_LEASE_SECONDS = 90; // D6 default lease
 export const ORCHESTRATOR_SESSION_MAX_LEASE_SECONDS = 300; // a lease never reaches further past its heartbeat
 export const ORCHESTRATOR_ATTENTIVE_WINDOW_SECONDS = 5 * 60; // §3.6 "attentive"
 export const ORCHESTRATOR_SESSION_MAX_PROJECTS = 64;
+export const ORCHESTRATOR_SESSION_ROLE_SCAN_LIMIT = 100_000;
 const ID_MAX_BYTES = 256; // orchestratorId, host, model, each project id
 const MAX_VALID_DATE_MS = 8.64e15; // ECMAScript maximum valid date value
 
@@ -54,6 +58,8 @@ const RECORD_KEYS = new Set<string>([
   'leaseUntilIso',
   'lastPolledRequestsAtIso',
   'status',
+  'role',
+  'topics',
 ]);
 
 export type OrchestratorSessionResult =
@@ -90,7 +96,7 @@ export class OrchestratorSession {
       return { success: false, error: new Error('OrchestratorSession requires a record') };
     }
     const ownKeys = Reflect.ownKeys(input);
-    if (ownKeys.length !== RECORD_KEYS.size) {
+    if (ownKeys.length > RECORD_KEYS.size) {
       return { success: false, error: new Error('OrchestratorSession has an unknown key') };
     }
     const recordInput: Record<string, unknown> = {};
@@ -103,6 +109,58 @@ export class OrchestratorSession {
         return { success: false, error: new Error('OrchestratorSession has an unknown key') };
       }
       recordInput[key] = descriptor.value;
+    }
+    // Default absent role to observer; validate present role.
+    let roleValue: unknown;
+    if (!('role' in recordInput)) {
+      roleValue = 'observer';
+    } else {
+      roleValue = recordInput.role;
+      // Validate present role: must be one of primary, shadow, observer;
+      // reject null, number, array, object, string longer than 16.
+      if (
+        roleValue === null ||
+        typeof roleValue !== 'string' ||
+        roleValue.length > 16 ||
+        !ORCHESTRATOR_SESSION_ROLES.includes(roleValue as OrchestratorSessionRole)
+      ) {
+        return {
+          success: false,
+          error: new Error('OrchestratorSession role is not one of primary, shadow, observer'),
+        };
+      }
+    }
+    // Topics validation: read length once, reject invalid length before copying.
+    let topicsLength: number | undefined;
+    if (Array.isArray(recordInput.topics)) {
+      topicsLength = recordInput.topics.length;
+      if (!Number.isInteger(topicsLength) || topicsLength < 0 || topicsLength > 8) {
+        return {
+          success: false,
+          error: new Error('OrchestratorSession topics must be distinct trigger codes'),
+        };
+      }
+      recordInput.topics = plainArrayCopy(recordInput.topics, topicsLength);
+      // Validate copied topics: holes, non-strings, strings longer than 64,
+      // duplicates, and codes outside ORCHESTRATOR_SESSION_TOPICS.
+      const topicsError = distinctKindsError(
+        'topics',
+        recordInput.topics,
+        ORCHESTRATOR_SESSION_TOPICS,
+        'OrchestratorSession topics must be distinct trigger codes',
+      );
+      if (topicsError !== null) {
+        return { success: false, error: new Error(topicsError) };
+      }
+    } else if (recordInput.topics !== undefined) {
+      // topics present but not an array
+      return {
+        success: false,
+        error: new Error('OrchestratorSession topics must be distinct trigger codes'),
+      };
+    } else {
+      // topics absent → default to empty array
+      recordInput.topics = [];
     }
     // Array fields are copied by index into fresh plain arrays before any check, and that same copy is
     // validated and stored: an input array with its own iterator or species can then never show the
@@ -220,6 +278,13 @@ export class OrchestratorSession {
       projects: Object.freeze(projectIds),
       claims: Object.freeze(claims),
       scopes: Object.freeze(scopes),
+      role: recordInput.role as readonly string | null,
+      topics: Object.freeze(
+        (recordInput.topics as readonly string[]).slice(
+          0,
+          Math.min(recordInput.topics.length, ORCHESTRATOR_SESSION_MAX_SHADOWS_PER_PROJECT * ORCHESTRATOR_SESSION_MAX_PROJECTS)
+        )
+      ),
       registeredByTokenId: recordInput.registeredByTokenId as string,
       startedAtIso: new Date(recordInput.startedAtIso as string).toISOString(),
       lastHeartbeatIso: new Date(recordInput.lastHeartbeatIso as string).toISOString(),
@@ -243,6 +308,8 @@ export class OrchestratorSession {
       projects: Object.freeze(this.record.projects.slice()),
       claims: Object.freeze(this.record.claims.slice()),
       scopes: Object.freeze(this.record.scopes.slice()),
+      role: this.record.role,
+      topics: Object.freeze(this.record.topics.slice()),
       registeredByTokenId: this.record.registeredByTokenId,
       startedAtIso: this.record.startedAtIso,
       lastHeartbeatIso: this.record.lastHeartbeatIso,
@@ -409,6 +476,83 @@ export function isOrchestratorAttentive(record: OrchestratorSessionRecord, nowIs
   return sincePollMs >= 0 && sincePollMs <= ORCHESTRATOR_ATTENTIVE_WINDOW_SECONDS * 1000;
 }
 
+/**
+ * Role admission assessment across existing live sessions.
+ * Cost bound: one length read, then at most ORCHESTRATOR_SESSION_ROLE_SCAN_LIMIT elements.
+ * observer returns ok and does not scan.
+ * Returns { ok: true } when the candidate can be admitted, or
+ * { ok: false, reason: 'role-taken' | 'shadow-cap' } on conflict.
+ */
+export function assessPeerRoleAdmission(
+  candidate: OrchestratorSessionRecord,
+  existing: readonly OrchestratorSessionRecord[],
+  nowIso: string,
+): { ok: true } | { ok: false; reason: 'role-taken' | 'shadow-cap' } {
+  // Observer never scans and always passes.
+  if (candidate.role === 'observer') {
+    return { ok: true };
+  }
+  // Validate existing is an array.
+  if (!Array.isArray(existing)) {
+    return { ok: false, reason: 'role-taken' };
+  }
+  // Validate nowIso.
+  if (typeof nowIso !== 'string' || Number.isNaN(Date.parse(nowIso))) {
+    return { ok: false, reason: 'role-taken' };
+  }
+  // Role must be primary or shadow at this point (already validated in create).
+  const candidateRole = candidate.role as string;
+  const candidateProjects = candidate.projects as readonly string[];
+  const scanLimit = ORCHESTRATOR_SESSION_ROLE_SCAN_LIMIT;
+  let scanned = 0;
+  for (const session of existing) {
+    if (scanned >= scanLimit) {
+      return { ok: false, reason: 'role-taken' };
+    }
+    // A session counts only when isOrchestratorAttached is true.
+    if (!isOrchestratorAttached(session, nowIso)) {
+      continue;
+    }
+    scanned += 1;
+    // Skip the candidate's own orchestratorId.
+    if (session.orchestratorId === candidate.orchestratorId) {
+      continue;
+    }
+    // Holes are skipped: if session.projects has a hole at an index,
+    // the for...of iteration will skip it (undefined is not included).
+    for (const proj of session.projects as readonly string[]) {
+      // Empty projects matches no project, so it takes no slot.
+      if (candidateProjects.length === 0) {
+        continue;
+      }
+      if (candidateProjects.includes(proj)) {
+        // Overlap on any one project refuses the whole candidate.
+        if (session.role === 'primary') {
+          return { ok: false, reason: 'role-taken' };
+        }
+        if (session.role === 'shadow') {
+          // Count live shadows on this project (including this session).
+          const shadowCount = (
+            existing as readonly OrchestratorSessionRecord[],
+          ).filter(
+            (s): s is OrchestratorSessionRecord => {
+              return (
+                s.orchestratorId !== candidate.orchestratorId &&
+                isOrchestratorAttached(s, nowIso) &&
+                s.role === 'shadow' &&
+                s.projects.includes(proj)
+              );
+            },
+          ).length;
+          if (shadowCount >= ORCHESTRATOR_SESSION_MAX_SHADOWS_PER_PROJECT) {
+            return { ok: false, reason: 'shadow-cap' };
+          }
+        }
+      }
+    }
+  }
+  return { ok: true };
+}
 /**
  * Fixed failure result for any unexpected exception while reading hostile
  * input. The exception's own message is never echoed.

@@ -90,12 +90,13 @@ export function readPlainObjectLoose(value: unknown): Record<string, unknown> | 
 }
 
 /** A fresh plain array copied by index (no iterator, no species); a non-array is returned unchanged. */
-export function plainArrayCopy(value: unknown): unknown {
+export function plainArrayCopy(value: unknown, length?: number): unknown {
   if (!Array.isArray(value)) {
     return value;
   }
   const copy: unknown[] = [];
-  for (let index = 0; index < value.length; index += 1) {
+  const copyLength = length ?? value.length;
+  for (let index = 0; index < copyLength; index += 1) {
     const descriptor = Object.getOwnPropertyDescriptor(value, index);
     copy.push(descriptor === undefined ? undefined : descriptor.value);
   }

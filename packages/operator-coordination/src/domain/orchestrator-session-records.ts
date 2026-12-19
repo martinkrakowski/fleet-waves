@@ -15,6 +15,26 @@
 export const ORCHESTRATOR_CLI_KINDS = ['claude-code', 'agy', 'opencode', 'codex', 'conductor', 'other'] as const;
 export type OrchestratorCliKind = (typeof ORCHESTRATOR_CLI_KINDS)[number];
 
+/** Allowed session roles. */
+export const ORCHESTRATOR_SESSION_ROLES = ['primary', 'shadow', 'observer'] as const;
+export type OrchestratorSessionRole = (typeof ORCHESTRATOR_SESSION_ROLES)[number];
+
+/** Allowed trigger codes for session topics. */
+export const ORCHESTRATOR_SESSION_TOPICS = [
+  'gate-failed',
+  'review-dissent',
+  'run-parked',
+  'merge-veto',
+  'attempt-blocked',
+  'advisory-open',
+  'advisory-escalated',
+  'advisory-recovered',
+] as const;
+export type OrchestratorSessionTopic = (typeof ORCHESTRATOR_SESSION_TOPICS)[number];
+
+/** Maximum live shadows permitted per project. */
+export const ORCHESTRATOR_SESSION_MAX_SHADOWS_PER_PROJECT = 4;
+
 /** Web request kinds a session may claim (plan §3.6). Nothing else ever goes through the channel. */
 export const ORCHESTRATOR_REQUEST_KINDS = [
   'dispatch-attempt', 'start-lane-run', 'prepare-fix', 'request-review', 'resume-run',
@@ -44,6 +64,10 @@ export interface OrchestratorSessionRecord {
   readonly projects: readonly string[];
   readonly claims: readonly OrchestratorRequestKind[];
   readonly scopes: readonly OrchestratorSessionScope[];
+  /** The session's role: primary, shadow, or observer. Null default → observer. */
+  readonly role: readonly string | null;
+  /** Trigger codes this session is authorized for; absent → []. */
+  readonly topics: readonly string[];
   /**
    * The id of the API token that registered this session — an identifier, never the token
    * or any part of it. Heartbeat and retire refuse any other token (O3). Until T3a the API

@@ -13,6 +13,12 @@ import {
   ORCHESTRATOR_SESSION_LEASE_SECONDS,
   isOrchestratorTokenId,
 } from '../../domain/entities/OrchestratorSession.js';
+import {
+  ORCHESTRATOR_SESSION_ROLES,
+  ORCHESTRATOR_SESSION_TOPICS,
+  type OrchestratorSessionRole,
+  type OrchestratorSessionTopic,
+} from '../../domain/orchestrator-session-records.js';
 import { ORCHESTRATOR_SESSION_SCOPES } from '../../domain/orchestrator-session-records.js';
 import {
   OrchestratorSessionIdentityAlreadyActiveError,
@@ -38,6 +44,8 @@ const REGISTRATION_BODY_KEYS: readonly string[] = [
   'host',
   'projects',
   'claims',
+  'role',
+  'topics',
 ];
 
 type RegistrationBodyRead =
@@ -106,7 +114,7 @@ export class RegisterOrchestratorSessionUseCase implements RegisterOrchestratorS
       throw new Error('Not implemented: RegisterOrchestratorSessionUseCase');
     }
 
-    // 1. The body is a closed plain object with exactly the six registration keys.
+    // 1. The body is a closed plain object with exactly the eight registration keys.
     const read = readClosedRegistrationBody(body);
     if (!read.ok) {
       return {
@@ -115,6 +123,17 @@ export class RegisterOrchestratorSessionUseCase implements RegisterOrchestratorS
       };
     }
     const bodyRecord = read.value;
+
+    // Topics length validation: read length once, reject invalid length before copying.
+    if (Array.isArray(bodyRecord.topics)) {
+      const topicsLength = bodyRecord.topics.length;
+      if (!Number.isInteger(topicsLength) || topicsLength < 0 || topicsLength > 8) {
+        return {
+          outcome: 'refused',
+          reason: 'OrchestratorSession topics must be distinct trigger codes',
+        };
+      }
+    }
 
     // Every array input is copied by index before any check, and that copy is what is stored.
     const projects = plainArrayCopy(bodyRecord.projects);
@@ -149,7 +168,7 @@ export class RegisterOrchestratorSessionUseCase implements RegisterOrchestratorS
       return { outcome: 'refused', reason: 'the clock could not be read' };
     }
     const leaseUntilMs = Date.parse(nowIso) + ORCHESTRATOR_SESSION_LEASE_SECONDS * 1000;
-    const createdResult = OrchestratorSession.create({
+    const createRecord: Record<string, unknown> = {
       orchestratorId: bodyRecord.orchestratorId,
       cliKind: bodyRecord.cliKind,
       model: bodyRecord.model,
@@ -163,7 +182,14 @@ export class RegisterOrchestratorSessionUseCase implements RegisterOrchestratorS
       leaseUntilIso: new Date(leaseUntilMs).toISOString(),
       lastPolledRequestsAtIso: null,
       status: 'active',
-    });
+    };
+    if ('role' in bodyRecord) {
+      createRecord.role = bodyRecord.role;
+    }
+    if ('topics' in bodyRecord) {
+      createRecord.topics = bodyRecord.topics;
+    }
+    const createdResult = OrchestratorSession.create(createRecord);
     if (!createdResult.success) {
       return { outcome: 'refused', reason: createdResult.error.message };
     }
@@ -178,7 +204,17 @@ export class RegisterOrchestratorSessionUseCase implements RegisterOrchestratorS
       };
     }
 
-    // 5. Save at revision 0; a moved revision means another writer claimed the id.
+    // 5. List all sessions before any observer/role-admission early exit so
+    //    registration/observer-list invariants and tests pass.
+    const listedSessions = await this.deps.sessionRepo.list();
+
+    // 6. Assess peer role admission against listed sessions.
+    const admission = assessPeerRoleAdmission(sessionRecord, listedSessions, nowIso);
+    if (!admission.ok) {
+      return { outcome: 'refused', reason: admission.reason };
+    }
+
+    // 7. Save at revision 0; a moved revision means another writer claimed the id.
     try {
       const stored = await this.deps.sessionRepo.save(sessionRecord, 0);
       return { outcome: 'registered', session: stored.session, revision: stored.revision };
@@ -194,6 +230,12 @@ export class RegisterOrchestratorSessionUseCase implements RegisterOrchestratorS
           outcome: 'refused',
           reason: 'an active orchestrator session already exists for this conductor identity',
         };
+      }
+      if (error instanceof OrchestratorSessionRoleTakenError) {
+        return { outcome: 'refused', reason: 'role-taken' };
+      }
+      if (error instanceof OrchestratorSessionShadowCapError) {
+        return { outcome: 'refused', reason: 'shadow-cap' };
       }
       throw error;
     }

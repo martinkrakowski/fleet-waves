@@ -30,6 +30,30 @@ export class OrchestratorSessionIdentityAlreadyActiveError extends Error {
   }
 }
 
+/** A second live primary for one project is role-taken. */
+export class OrchestratorSessionRoleTakenError extends Error {
+  /** The stable refusal code of this typed error. */
+  readonly code = 'role-taken';
+
+  constructor() {
+    super('role taken');
+    this.name = 'OrchestratorSessionRoleTakenError';
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+/** A fifth live shadow for one project is shadow-cap. */
+export class OrchestratorSessionShadowCapError extends Error {
+  /** The stable refusal code of this typed error. */
+  readonly code = 'shadow-cap';
+
+  constructor() {
+    super('shadow cap');
+    this.name = 'OrchestratorSessionShadowCapError';
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
 
 /** A save that lost a race: the stored revision is not the one the caller read. */
 export class OrchestratorSessionRevisionConflictError extends Error {
