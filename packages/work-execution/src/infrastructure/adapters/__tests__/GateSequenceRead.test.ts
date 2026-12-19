@@ -269,13 +269,13 @@ describe('GateSequence read states', () => {
       ].filter((name) => scripts.some(([found]) => found === name)),
     );
     expect(scripts.length).toBeGreaterThanOrEqual(7);
+    const markerName = '(pid|meta|plan|exit|ended|stop|timed-out)';
     const forbidden = [
-      /\[ -[a-zA-Z] "\$(dir|sdir|sup)\//,
-      /\[ -d "\$(dir|sdir|sup)" \]/,
-      /< "\$(dir|sdir|sup)\//,
-      /\bcat "\$(dir|sdir|sup)\//,
+      new RegExp(`\\[ -[a-zA-Z] "\\$[A-Za-z_]+\\/${markerName}"`),
+      /\[ -d "\$(?!root")[A-Za-z_]+" \]/,
+      new RegExp(`< "\\$[A-Za-z_]+\\/${markerName}"`),
+      new RegExp(`\\bcat "\\$[A-Za-z_]+\\/${markerName}"`),
       /\[ -[a-zA-Z] "\$root\/\$sh-c/,
-      /\bread [^\n]*< "\$(dir|sdir|sup)/,
     ];
     for (const [name, script] of scripts) {
       if (legacy.has(name)) {
