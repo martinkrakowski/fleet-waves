@@ -60,6 +60,7 @@ import {
   type GatePollVerbOutcome,
 } from './GateJobVerb.helper.js';
 import {
+  CLEAN_VARIABLES,
   JOB_READ_FUNCTIONS,
   snapshotKeyHashRequest,
   snapshotSequenceStart,
@@ -87,7 +88,7 @@ const DEFAULT_PTRACE_FILE = '/proc/sys/kernel/yama/ptrace_scope';
  * own argv. The key arrives on stdin in `start` mode. Prints one status line.
  */
 /** The remote poll script; exported so a test can check its text. */
-export const POLL_SCRIPT = String.raw`root=$1; id=$2; mode=$3; secs=$4; pfile=$5; runid=$6; shift 6
+export const POLL_SCRIPT = CLEAN_VARIABLES + String.raw`root=$1; id=$2; mode=$3; secs=$4; pfile=$5; runid=$6; shift 6
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
@@ -105,7 +106,7 @@ alive() {
   return 0
 }
 py='import sys,hmac,hashlib;k,m=sys.stdin.read().split("\n",1);print(hmac.new(k.encode(),m.encode(),hashlib.sha256).hexdigest())'
-wrapper='d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
+wrapper='${CLEAN_VARIABLES}d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
 read key
 exec </dev/null
 fin() { echo "$1 $(date +%s) $2" >"$d/exit.tmp" && mv "$d/exit.tmp" "$d/exit"; }

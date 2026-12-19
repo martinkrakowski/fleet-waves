@@ -45,6 +45,9 @@ import {
   laneRunPackageKeys,
 } from './lane-run-packages.js';
 import { PLANNED_LANE_STATUSES, PLANNED_LANE_TIERS } from './lane-plan-records.js';
+import { isZonedIsoDateTime } from './conductor-halt.js';
+import { isOwnedPath, LANE_RUN_PARK_CLASSES } from './park-class.js';
+import type { LaneRunParkClass } from './park-class.js';
 import type { PlannedLaneStatus, PlannedLaneTier } from './lane-plan-records.js';
 import { WORK_ORDER_STATES } from './value-objects/WorkOrderState.vo.js';
 import type { WorkOrderStateValue } from './value-objects/WorkOrderState.vo.js';
@@ -56,6 +59,25 @@ export const MAX_ORDERING_UNITS = 500;
 
 /** At most this many dependency edges (H1 plus H3) in one ordering graph. */
 export const MAX_ORDERING_EDGES = 5_000;
+
+/** At most this many held units (work orders blocked by active holds) in one ordering graph. */
+export const MAX_ORDERING_HELD_UNITS = 1_000;
+
+/** At most this many parked runs in one ordering graph. */
+export const MAX_ORDERING_PARKED_RUNS = 500;
+
+/** At most this many free slots available in a single wave. */
+export const MAX_ORDERING_SLOTS = 1_000;
+
+/** At most this many relieved unit ids per unit (deduplicated). */
+export const MAX_ORDERING_RELIEVES = 64;
+
+/**
+ * Largest expected minutes for one unit or lane, known or derived from tier
+ * rates. Keeps every critical-path sum (at most `MAX_ORDERING_UNITS` terms)
+ * finite; a larger value is refused rather than read as infinite cost.
+ */
+const MAX_ORDERING_MINUTES = 1_000_000_000;
 
 /** Longest unit, repository or lane id this unit reads. */
 const MAX_ORDERING_ID_LENGTH = 200;
@@ -104,6 +126,20 @@ export const WORK_ORDERING_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
   maxArrayLength: 64_000,
   maxNodes: 400_000,
   maxStringLength: 16_384,
+});
+
+/** Bounds for the WO2 work-ordering policy, mirroring `ORDERING_BOUNDS` in `packages/installation/src/ordering-policy.ts`. */
+export const WORK_ORDERING_POLICY_BOUNDS = Object.freeze({
+  weights: Object.freeze({ relief: 1, criticalPath: 1, unblocks: 1, cost: 1, age: 1 }),
+  bands: Object.freeze({ reliefStep: 1, criticalPathMinutes: 15, unblocksStep: 1, costMinutes: 15, maxWavesPassedOver: 3 }),
+  throttle: Object.freeze({ slowPassSeconds: 120, gateQueueDepth: 5, maxStartsWhenThrottled: 1 }),
+});
+
+/** Default WO2 work-ordering policy (mirrors `DEFAULT_PROJECT_ORDERING_POLICY`). */
+export const DEFAULT_WORK_ORDERING_POLICY: WorkOrderingPolicy = Object.freeze({
+  weights: Object.freeze({ relief: 1, criticalPath: 1, unblocks: 1, cost: 1, age: 1 }),
+  bands: Object.freeze({ reliefStep: 1, criticalPathMinutes: 15, unblocksStep: 1, costMinutes: 15, maxWavesPassedOver: 3 }),
+  throttle: Object.freeze({ slowPassSeconds: 120, gateQueueDepth: 5, maxStartsWhenThrottled: 1 }),
 });
 
 // --- Input facts ----------------------------------------------------------
@@ -157,6 +193,13 @@ export interface WorkOrderingPlannedLaneInput {
 export interface WorkOrderingFacts {
   readonly units: readonly WorkOrderingUnitInput[];
   readonly plannedLanes: readonly WorkOrderingPlannedLaneInput[];
+}
+
+/** WO2 ordering policy: weights, bands, and throttle, mirroring `DEFAULT_PROJECT_ORDERING_POLICY`. */
+export interface WorkOrderingPolicy {
+  readonly weights: Readonly<{ readonly relief: number; readonly criticalPath: number; readonly unblocks: number; readonly cost: number; readonly age: number }>;
+  readonly bands: Readonly<{ readonly reliefStep: number; readonly criticalPathMinutes: number; readonly unblocksStep: number; readonly costMinutes: number; readonly maxWavesPassedOver: number }>;
+  readonly throttle: Readonly<{ readonly slowPassSeconds: number; readonly gateQueueDepth: number; readonly maxStartsWhenThrottled: number }>;
 }
 
 // --- Graph ----------------------------------------------------------------
@@ -280,6 +323,18 @@ const EXCLUSIVE_KEYS: readonly string[] = ['lanes'];
 const SOURCE_KEYS: readonly string[] = ['source', 'status', 'reason'];
 const ROOT_KEYS: readonly string[] = ['units', 'plannedLanes'];
 
+/** WO2 scoring keys accepted only by `deriveWorkOrdering`; WO1's strict key checks stay unchanged. */
+const DERIVE_UNIT_KEYS: readonly string[] = [...UNIT_KEYS, 'relieves', 'featureSetPriority', 'registeredAtIso', 'expectedMinutes'];
+const DERIVE_LANE_KEYS: readonly string[] = [...PLANNED_LANE_KEYS, 'relieves', 'featureSetPriority', 'registeredAtIso', 'expectedMinutes'];
+const DERIVE_ROOT_KEYS: readonly string[] = [
+  'nowIso', 'freeSlots', 'slotBudget', 'units', 'plannedLanes', 'heldUnits', 'parkedRuns', 'tierRates', 'policy', 'sources',
+];
+const HELD_UNIT_KEYS: readonly string[] = ['workOrderId', 'blockerKind', 'blockerId', 'pathCode'];
+const PARKED_RUN_KEYS: readonly string[] = ['workOrderId', 'parkClass', 'gateFailingFile'];
+const TIER_RATE_KEYS: readonly string[] = ['medianMinutes', 'fixRoundRate', 'parkRate', 'medianParkDelayMinutes'];
+const TIER_RATE_NOT_READ_KEYS: readonly string[] = ['status', 'reason'];
+const POLICY_BLOCK_KEYS: readonly string[] = ['weights', 'bands', 'throttle'];
+
 const POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
 
 function hasControlCharacter(value: string): boolean {
@@ -298,12 +353,16 @@ const LANE_TIERS: readonly number[] = PLANNED_LANE_TIERS;
 
 interface ValidationFailure {
   readonly ok: false;
-  readonly reason: 'invalid-input';
+  readonly reason: 'invalid-input' | 'input-too-large';
   readonly path: string;
 }
 
 function invalid(path: string): ValidationFailure {
   return { ok: false, reason: 'invalid-input', path };
+}
+
+function tooLarge(path: string): ValidationFailure {
+  return { ok: false, reason: 'input-too-large', path };
 }
 
 function isString(value: unknown): value is string {
@@ -422,8 +481,8 @@ function readCommonFields(record: Record<string, unknown>, path: string): { ok: 
     return after;
   }
   let sources: WorkOrderingSourceReading[] | undefined;
-  if (record.sources !== undefined) {
-    const rawSources = record.sources;
+  const rawSources = record.sources;
+  if (rawSources !== undefined) {
     if (!Array.isArray(rawSources)) {
       return invalid(`${path}.sources`);
     }
@@ -469,11 +528,82 @@ function readCommonFields(record: Record<string, unknown>, path: string): { ok: 
   };
 }
 
-function validateFacts(snapshot: Record<string, unknown>): { ok: true; facts: WorkOrderingFacts } | ValidationFailure {
-  const rootKeys = checkKeys(snapshot, ROOT_KEYS, '');
+/** Optional WO2 scoring fields on a unit or planned lane. */
+export interface WorkOrderingScoringFields {
+  /** Declared relief targets: park classes or unit/lane ids. Derived proofs win over these. */
+  readonly relieves?: readonly string[];
+  /** Integer feature priority `-1000..1000`; absent reads as `0`. */
+  readonly featureSetPriority?: number;
+  /** Registration time; absent reads as age `0`. */
+  readonly registeredAtIso?: string;
+  /** Known expected minutes; absent reads as unknown cost, never as `0`. */
+  readonly expectedMinutes?: number;
+}
+
+/** A unit with optional scoring fields (`deriveWorkOrdering` input). */
+export interface WorkOrderingScoringUnitInput extends WorkOrderingUnitInput, WorkOrderingScoringFields {}
+/** A planned lane with optional scoring fields (`deriveWorkOrdering` input). */
+export interface WorkOrderingScoringPlannedLaneInput extends WorkOrderingPlannedLaneInput, WorkOrderingScoringFields {}
+
+function readScoringFields(
+  record: Record<string, unknown>,
+  path: string,
+): { ok: true; value: WorkOrderingScoringFields } | ValidationFailure {
+  let relieves: string[] | undefined;
+  if (record.relieves !== undefined) {
+    if (Array.isArray(record.relieves) && record.relieves.length > MAX_ORDERING_RELIEVES) {
+      return tooLarge(`${path}.relieves`);
+    }
+    const read = readStringArray(record, 'relieves', path, MAX_ORDERING_ID_LENGTH);
+    if (!read.ok) {
+      return read;
+    }
+    relieves = read.value;
+  }
+  let featureSetPriority: number | undefined;
+  if (record.featureSetPriority !== undefined) {
+    const value = record.featureSetPriority;
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < -1000 || value > 1000 || Object.is(value, -0)) {
+      return invalid(`${path}.featureSetPriority`);
+    }
+    featureSetPriority = value;
+  }
+  let registeredAtIso: string | undefined;
+  if (record.registeredAtIso !== undefined) {
+    const value = record.registeredAtIso;
+    if (!isZonedIsoDateTime(value)) {
+      return invalid(`${path}.registeredAtIso`);
+    }
+    registeredAtIso = value;
+  }
+  let expectedMinutes: number | undefined;
+  if (record.expectedMinutes !== undefined) {
+    const value = record.expectedMinutes;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > MAX_ORDERING_MINUTES || Object.is(value, -0)) {
+      return invalid(`${path}.expectedMinutes`);
+    }
+    expectedMinutes = value;
+  }
+  return {
+    ok: true,
+    value: {
+      ...(relieves === undefined ? {} : { relieves }),
+      ...(featureSetPriority === undefined ? {} : { featureSetPriority }),
+      ...(registeredAtIso === undefined ? {} : { registeredAtIso }),
+      ...(expectedMinutes === undefined ? {} : { expectedMinutes }),
+    },
+  };
+}
+
+function validateFacts(
+  snapshot: Record<string, unknown>,
+  scoring: boolean,
+): { ok: true; facts: WorkOrderingFacts; scoringFields: Map<string, WorkOrderingScoringFields> } | ValidationFailure {
+  const rootKeys = checkKeys(snapshot, scoring ? DERIVE_ROOT_KEYS : ROOT_KEYS, '');
   if (rootKeys !== null) {
     return rootKeys;
   }
+  const scoringFields = new Map<string, WorkOrderingScoringFields>();
   const rawUnits = snapshot.units;
   if (!Array.isArray(rawUnits)) {
     return invalid('units');
@@ -481,6 +611,9 @@ function validateFacts(snapshot: Record<string, unknown>): { ok: true; facts: Wo
   const rawPlanned = snapshot.plannedLanes === undefined ? [] : snapshot.plannedLanes;
   if (!Array.isArray(rawPlanned)) {
     return invalid('plannedLanes');
+  }
+  if (scoring && rawUnits.length + rawPlanned.length > MAX_ORDERING_UNITS) {
+    return tooLarge('units');
   }
   // Size over `MAX_ORDERING_UNITS` is the caller's `input-too-large` refusal,
   // not a shape failure; here only well-formedness is checked.
@@ -491,7 +624,7 @@ function validateFacts(snapshot: Record<string, unknown>): { ok: true; facts: Wo
     if (!isPlainObject(unit)) {
       return invalid(path);
     }
-    const keyFailure = checkKeys(unit, UNIT_KEYS, path);
+    const keyFailure = checkKeys(unit, scoring ? DERIVE_UNIT_KEYS : UNIT_KEYS, path);
     if (keyFailure !== null) {
       return keyFailure;
     }
@@ -545,6 +678,13 @@ function validateFacts(snapshot: Record<string, unknown>): { ok: true; facts: Wo
     if (prerequisite !== undefined && !prerequisite.ok) {
       return prerequisite;
     }
+    if (scoring) {
+      const scored = readScoringFields(unit, path);
+      if (!scored.ok) {
+        return scored;
+      }
+      scoringFields.set(id.value, scored.value);
+    }
     units.push({
       id: id.value,
       repository: repository.value,
@@ -566,7 +706,7 @@ function validateFacts(snapshot: Record<string, unknown>): { ok: true; facts: Wo
     if (!isPlainObject(lane)) {
       return invalid(path);
     }
-    const keyFailure = checkKeys(lane, PLANNED_LANE_KEYS, path);
+    const keyFailure = checkKeys(lane, scoring ? DERIVE_LANE_KEYS : PLANNED_LANE_KEYS, path);
     if (keyFailure !== null) {
       return keyFailure;
     }
@@ -589,6 +729,13 @@ function validateFacts(snapshot: Record<string, unknown>): { ok: true; facts: Wo
     const common = readCommonFields(lane, path);
     if (!common.ok) {
       return common;
+    }
+    if (scoring) {
+      const scored = readScoringFields(lane, path);
+      if (!scored.ok) {
+        return scored;
+      }
+      scoringFields.set(id.value, scored.value);
     }
     plannedLanes.push({
       id: id.value,
@@ -617,7 +764,7 @@ function validateFacts(snapshot: Record<string, unknown>): { ok: true; facts: Wo
     }
     seen.add(lane.id);
   }
-  return { ok: true, facts: { units, plannedLanes } };
+  return { ok: true, facts: { units, plannedLanes }, scoringFields };
 }
 
 // --- Graph construction ---------------------------------------------------
@@ -1350,7 +1497,7 @@ export function buildWorkOrderingGraph(input: unknown, isProxy: IsProxy): WorkOr
   if (!isPlainObject(root)) {
     return { ok: false, reason: 'invalid-input', path: null };
   }
-  const validated = validateFacts(root as Record<string, unknown>);
+  const validated = validateFacts(root as Record<string, unknown>, false);
   if (!validated.ok) {
     return validated;
   }
@@ -1359,4 +1506,1410 @@ export function buildWorkOrderingGraph(input: unknown, isProxy: IsProxy): WorkOr
     return { ok: false, reason: 'input-too-large', path: 'units' };
   }
   return buildGraph(facts);
+}
+
+// ===========================================================================
+// WO2: scoring bands and wave-based list scheduling (`deriveWorkOrdering`)
+// ===========================================================================
+
+/** One held work-order hold: `workOrderId` is blocked by `blockerId` (`active-work-order` or `open-pr`). */
+export interface WorkOrderingHeldUnitInput {
+  readonly workOrderId: string;
+  readonly blockerKind: 'active-work-order' | 'open-pr';
+  readonly blockerId: string;
+  readonly pathCode?: string | null;
+}
+
+/** One parked run: `workOrderId` is parked with the class and the screened failing file, when known. */
+export interface WorkOrderingParkedRunInput {
+  readonly workOrderId: string;
+  readonly parkClass: LaneRunParkClass;
+  readonly gateFailingFile?: string | null;
+}
+
+/** Per-tier cost rates, or a marker that the tier's rates could not be read (never read as zero). */
+export type WorkOrderingTierRateInput =
+  | {
+      readonly medianMinutes: number;
+      readonly fixRoundRate: number;
+      readonly parkRate: number;
+      readonly medianParkDelayMinutes: number;
+    }
+  | { readonly status: 'not-read'; readonly reason?: string | null };
+
+/** The full `deriveWorkOrdering` input contract (scoring fields on units and lanes). */
+export interface WorkOrderingInput {
+  readonly nowIso: string;
+  readonly freeSlots: number;
+  readonly slotBudget?: number;
+  readonly units: readonly WorkOrderingScoringUnitInput[];
+  readonly plannedLanes?: readonly WorkOrderingScoringPlannedLaneInput[];
+  readonly heldUnits?: readonly WorkOrderingHeldUnitInput[];
+  readonly parkedRuns?: readonly WorkOrderingParkedRunInput[];
+  readonly tierRates?: Readonly<Partial<Record<'0' | '1' | '2', WorkOrderingTierRateInput>>>;
+  readonly policy?: WorkOrderingPolicy;
+  readonly sources?: readonly WorkOrderingSourceReading[];
+}
+
+/** One bounded number attached to a wave row. */
+export interface WorkOrderingNumber {
+  readonly code: string;
+  readonly value: number;
+}
+
+/** One placed unit or planned lane in one wave. */
+export interface WorkOrderingWaveRow {
+  readonly unitId: string;
+  readonly kind: 'work-order' | 'planned-lane';
+  readonly wave: number;
+  readonly position: number;
+  readonly placementKind: 'critical-chain' | 'scored' | 'starvation-promoted';
+  readonly reasonCodes: readonly string[];
+  readonly numbers: readonly WorkOrderingNumber[];
+}
+
+/** One wave of placements. */
+export interface WorkOrderingWave {
+  readonly wave: number;
+  readonly rows: readonly WorkOrderingWaveRow[];
+}
+
+/** One candidate skipped inside a wave because its H2 serial group was already occupied. */
+export interface WorkOrderingSkippedUnit {
+  readonly unitId: string;
+  readonly wave: number;
+  readonly reasonCode: 'overlap-with-critical-path' | 'overlap-with-higher-score';
+  readonly blockedByUnitId: string;
+}
+
+/** One unit that never started. */
+export interface WorkOrderingUnscheduledUnit {
+  readonly unitId: string;
+  readonly kind: 'work-order' | 'planned-lane';
+  readonly blockers: readonly string[];
+  readonly reasonCodes: readonly string[];
+}
+
+/** The derived ordering: waves, skips, never-starting units, the graph and unknown terms. */
+export interface WorkOrderingDerivation {
+  readonly computedAtIso: string;
+  readonly freeSlots: number;
+  readonly waves: readonly WorkOrderingWave[];
+  readonly flatRows: readonly WorkOrderingWaveRow[];
+  readonly skippedInWaves: readonly WorkOrderingSkippedUnit[];
+  readonly unscheduled: readonly WorkOrderingUnscheduledUnit[];
+  readonly graph: WorkOrderingGraph;
+  readonly unknownTerms: readonly string[];
+}
+
+export type WorkOrderingResult =
+  | { readonly ok: true; readonly ordering: WorkOrderingDerivation }
+  | WorkOrderingRefusal;
+
+// --- Derive-input validation ----------------------------------------------
+
+const HELD_BLOCKER_KINDS: readonly string[] = ['active-work-order', 'open-pr'];
+
+/** Integer bounds mirrored read-only from `ORDERING_BOUNDS` in `@fleet/installation` (never imported). */
+const DERIVE_POLICY_BOUNDS: Readonly<Record<string, Readonly<{ min: number; max: number }>>> = Object.freeze({
+  'weights.relief': Object.freeze({ min: 0, max: 100 }),
+  'weights.criticalPath': Object.freeze({ min: 0, max: 100 }),
+  'weights.unblocks': Object.freeze({ min: 0, max: 100 }),
+  'weights.cost': Object.freeze({ min: 0, max: 100 }),
+  'weights.age': Object.freeze({ min: 0, max: 100 }),
+  'bands.reliefStep': Object.freeze({ min: 1, max: 100 }),
+  'bands.criticalPathMinutes': Object.freeze({ min: 1, max: 1440 }),
+  'bands.unblocksStep': Object.freeze({ min: 1, max: 100 }),
+  'bands.costMinutes': Object.freeze({ min: 1, max: 1440 }),
+  'bands.maxWavesPassedOver': Object.freeze({ min: 0, max: 100 }),
+  'throttle.slowPassSeconds': Object.freeze({ min: 1, max: 86_400 }),
+  'throttle.gateQueueDepth': Object.freeze({ min: 1, max: 1000 }),
+  'throttle.maxStartsWhenThrottled': Object.freeze({ min: 1, max: 64 }),
+});
+
+/** A safe integer with no `-0`: `-0` is refused wherever a count or weight is read. */
+function isSafeCount(value: unknown, min: number, max: number): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    !Object.is(value, -0) &&
+    value >= min &&
+    value <= max
+  );
+}
+
+/** A finite non-negative number, `-0` refused. */
+function isFiniteNonNegative(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0) && value >= 0;
+}
+
+/** Code-unit order, so a sort never depends on the host's locale. */
+function compareCodeUnits(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/**
+ * A repo-relative path a parked run's gate may name: no `..` segment, no
+ * leading `/`, no control characters, non-empty and bounded.
+ */
+function isRelativeGatePath(value: unknown): value is string {
+  if (!isString(value) || value.length === 0 || value.length > MAX_ORDERING_TERM_LENGTH) {
+    return false;
+  }
+  // A backslash is a path separator on some hosts: `..\\x` must not pass as a
+  // single harmless segment.
+  if (hasControlCharacter(value) || value.startsWith('/') || value.includes('\\')) {
+    return false;
+  }
+  return !value.split('/').some((segment) => segment === '..');
+}
+
+interface ParsedTierRates {
+  readonly known: boolean;
+  readonly medianMinutes: number;
+  readonly fixRoundRate: number;
+  readonly parkRate: number;
+  readonly medianParkDelayMinutes: number;
+}
+
+interface ParsedHeldUnit {
+  readonly workOrderId: string;
+  readonly blockerKind: 'active-work-order' | 'open-pr';
+  readonly blockerId: string;
+}
+
+interface ParsedParkedRun {
+  readonly workOrderId: string;
+  readonly parkClass: LaneRunParkClass;
+  readonly gateFailingFile: string | null;
+}
+
+interface ParsedDeriveInput {
+  readonly nowIso: string;
+  readonly nowMs: number;
+  readonly freeSlots: number;
+  readonly slotBudget: number | undefined;
+  readonly facts: WorkOrderingFacts;
+  readonly scoringFields: Map<string, WorkOrderingScoringFields>;
+  readonly heldUnits: readonly ParsedHeldUnit[];
+  readonly parkedRuns: readonly ParsedParkedRun[];
+  readonly tierRates: Readonly<Partial<Record<'0' | '1' | '2', ParsedTierRates>>> | undefined;
+  readonly policy: WorkOrderingPolicy;
+  readonly topSources: readonly WorkOrderingSourceReading[];
+}
+
+function readTierRates(snapshot: Record<string, unknown>): { ok: true; value: ParsedDeriveInput['tierRates'] } | ValidationFailure {
+  const raw = snapshot.tierRates;
+  if (raw === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (!isPlainObject(raw)) {
+    return invalid('tierRates');
+  }
+  const tierKeys = checkKeys(raw, ['0', '1', '2'], 'tierRates');
+  if (tierKeys !== null) {
+    return tierKeys;
+  }
+  const rates: Partial<Record<'0' | '1' | '2', ParsedTierRates>> = {};
+  for (const tierKey of ownKeysOf(raw)) {
+    const tierPath = `tierRates.${tierKey}`;
+    const value = raw[tierKey] as unknown;
+    if (!isPlainObject(value)) {
+      return invalid(tierPath);
+    }
+    if (value.status !== undefined) {
+      // A not-read marker: the tier's rates are unknown, never zero.
+      const notReadKeys = checkKeys(value, TIER_RATE_NOT_READ_KEYS, tierPath);
+      if (notReadKeys !== null) {
+        return notReadKeys;
+      }
+      if (value.status !== 'not-read') {
+        return invalid(`${tierPath}.status`);
+      }
+      const reason = value.reason;
+      if (reason !== undefined && reason !== null && !isString(reason)) {
+        return invalid(`${tierPath}.reason`);
+      }
+      rates[tierKey as '0' | '1' | '2'] = {
+        known: false,
+        medianMinutes: 0,
+        fixRoundRate: 0,
+        parkRate: 0,
+        medianParkDelayMinutes: 0,
+      };
+      continue;
+    }
+    const rateKeys = checkKeys(value, TIER_RATE_KEYS, tierPath);
+    if (rateKeys !== null) {
+      return rateKeys;
+    }
+    const medianMinutes = value.medianMinutes as unknown;
+    const fixRoundRate = value.fixRoundRate as unknown;
+    const parkRate = value.parkRate as unknown;
+    const medianParkDelayMinutes = value.medianParkDelayMinutes as unknown;
+    if (
+      !isFiniteNonNegative(medianMinutes) ||
+      !isFiniteNonNegative(fixRoundRate) ||
+      !isFiniteNonNegative(parkRate) ||
+      !isFiniteNonNegative(medianParkDelayMinutes)
+    ) {
+      return invalid(tierPath);
+    }
+    const derivedMinutes = medianMinutes * (1 + fixRoundRate) + parkRate * medianParkDelayMinutes;
+    if (!(derivedMinutes <= MAX_ORDERING_MINUTES)) {
+      return invalid(tierPath);
+    }
+    rates[tierKey as '0' | '1' | '2'] = {
+      known: true,
+      medianMinutes,
+      fixRoundRate,
+      parkRate,
+      medianParkDelayMinutes,
+    };
+  }
+  return { ok: true, value: rates };
+}
+
+type PolicyBlockName = 'weights' | 'bands' | 'throttle';
+
+function readPolicyBlock(
+  record: Record<string, unknown>,
+  block: PolicyBlockName,
+): { ok: true; value: Record<string, number> } | ValidationFailure {
+  const raw = record[block];
+  if (!isPlainObject(raw)) {
+    return invalid(`policy.${block}`);
+  }
+  const allowed = Object.keys(DERIVE_POLICY_BOUNDS)
+    .filter((key) => key.startsWith(`${block}.`))
+    .map((key) => key.slice(block.length + 1));
+  const keyFailure = checkKeys(raw, allowed, `policy.${block}`);
+  if (keyFailure !== null) {
+    return keyFailure;
+  }
+  const present = ownKeysOf(raw);
+  for (const field of allowed) {
+    if (!present.includes(field)) {
+      return invalid(`policy.${block}.${field}`);
+    }
+  }
+  const out: Record<string, number> = {};
+  for (const field of present) {
+    const boundsKey = `${block}.${field}`;
+    const value = raw[field];
+    if (!isSafeCount(value, DERIVE_POLICY_BOUNDS[boundsKey]!.min, DERIVE_POLICY_BOUNDS[boundsKey]!.max)) {
+      return invalid(`policy.${boundsKey}`);
+    }
+    out[field] = value;
+  }
+  return { ok: true, value: out };
+}
+
+function validateDeriveParts(snapshot: Record<string, unknown>): { ok: true; value: ParsedDeriveInput } | ValidationFailure {
+  const nowIso = snapshot.nowIso;
+  if (!isZonedIsoDateTime(nowIso)) {
+    return invalid('nowIso');
+  }
+  const nowMs = Date.parse(nowIso);
+  const freeSlots = snapshot.freeSlots;
+  if (!isSafeCount(freeSlots, 0, MAX_ORDERING_SLOTS)) {
+    return invalid('freeSlots');
+  }
+  let slotBudget: number | undefined;
+  if (snapshot.slotBudget !== undefined) {
+    if (!isSafeCount(snapshot.slotBudget, 1, MAX_ORDERING_SLOTS)) {
+      return invalid('slotBudget');
+    }
+    slotBudget = snapshot.slotBudget;
+  }
+  const validated = validateFacts(snapshot, true);
+  if (!validated.ok) {
+    return validated;
+  }
+  const heldUnits: ParsedHeldUnit[] = [];
+  if (snapshot.heldUnits !== undefined) {
+    const raw = snapshot.heldUnits;
+    if (!Array.isArray(raw)) {
+      return invalid('heldUnits');
+    }
+    if (raw.length > MAX_ORDERING_HELD_UNITS) {
+      return tooLarge('heldUnits');
+    }
+    for (let index = 0; index < raw.length; index += 1) {
+      const path = `heldUnits[${index}]`;
+      const entry = raw[index] as unknown;
+      if (!isPlainObject(entry)) {
+        return invalid(path);
+      }
+      const keys = checkKeys(entry, HELD_UNIT_KEYS, path);
+      if (keys !== null) {
+        return keys;
+      }
+      const workOrderId = readString(entry, 'workOrderId', path, MAX_ORDERING_ID_LENGTH);
+      if (!workOrderId.ok) {
+        return workOrderId;
+      }
+      const blockerId = readString(entry, 'blockerId', path, MAX_ORDERING_ID_LENGTH);
+      if (!blockerId.ok) {
+        return blockerId;
+      }
+      const blockerKind = entry.blockerKind;
+      if (!isString(blockerKind) || !HELD_BLOCKER_KINDS.includes(blockerKind)) {
+        return invalid(`${path}.blockerKind`);
+      }
+      const pathCode = entry.pathCode;
+      if (pathCode !== undefined && pathCode !== null && !isString(pathCode)) {
+        return invalid(`${path}.pathCode`);
+      }
+      heldUnits.push({ workOrderId: workOrderId.value, blockerKind: blockerKind as ParsedHeldUnit['blockerKind'], blockerId: blockerId.value });
+    }
+  }
+  const parkedRuns: ParsedParkedRun[] = [];
+  if (snapshot.parkedRuns !== undefined) {
+    const raw = snapshot.parkedRuns;
+    if (!Array.isArray(raw)) {
+      return invalid('parkedRuns');
+    }
+    if (raw.length > MAX_ORDERING_PARKED_RUNS) {
+      return tooLarge('parkedRuns');
+    }
+    for (let index = 0; index < raw.length; index += 1) {
+      const path = `parkedRuns[${index}]`;
+      const entry = raw[index] as unknown;
+      if (!isPlainObject(entry)) {
+        return invalid(path);
+      }
+      const keys = checkKeys(entry, PARKED_RUN_KEYS, path);
+      if (keys !== null) {
+        return keys;
+      }
+      const workOrderId = readString(entry, 'workOrderId', path, MAX_ORDERING_ID_LENGTH);
+      if (!workOrderId.ok) {
+        return workOrderId;
+      }
+      const parkClass = entry.parkClass;
+      if (!isString(parkClass) || !(LANE_RUN_PARK_CLASSES as readonly string[]).includes(parkClass)) {
+        return invalid(`${path}.parkClass`);
+      }
+      let gateFailingFile: string | undefined;
+      const rawFile = entry.gateFailingFile;
+      if (rawFile !== undefined && rawFile !== null) {
+        if (!isRelativeGatePath(rawFile)) {
+          return invalid(`${path}.gateFailingFile`);
+        }
+        gateFailingFile = rawFile;
+      }
+      parkedRuns.push({
+        workOrderId: workOrderId.value,
+        parkClass: parkClass as LaneRunParkClass,
+        gateFailingFile: gateFailingFile ?? null,
+      });
+    }
+  }
+  const rates = readTierRates(snapshot);
+  if (!rates.ok) {
+    return rates;
+  }
+  let policy: WorkOrderingPolicy = DEFAULT_WORK_ORDERING_POLICY;
+  if (snapshot.policy !== undefined) {
+    const raw = snapshot.policy;
+    if (!isPlainObject(raw)) {
+      return invalid('policy');
+    }
+    const blockKeys = checkKeys(raw, POLICY_BLOCK_KEYS, 'policy');
+    if (blockKeys !== null) {
+      return blockKeys;
+    }
+    const weights = readPolicyBlock(raw, 'weights');
+    if (!weights.ok) {
+      return weights;
+    }
+    const bands = readPolicyBlock(raw, 'bands');
+    if (!bands.ok) {
+      return bands;
+    }
+    const throttle = readPolicyBlock(raw, 'throttle');
+    if (!throttle.ok) {
+      return throttle;
+    }
+    policy = {
+      weights: Object.freeze({
+        relief: weights.value.relief!,
+        criticalPath: weights.value.criticalPath!,
+        unblocks: weights.value.unblocks!,
+        cost: weights.value.cost!,
+        age: weights.value.age!,
+      }),
+      bands: Object.freeze({
+        reliefStep: bands.value.reliefStep!,
+        criticalPathMinutes: bands.value.criticalPathMinutes!,
+        unblocksStep: bands.value.unblocksStep!,
+        costMinutes: bands.value.costMinutes!,
+        maxWavesPassedOver: bands.value.maxWavesPassedOver!,
+      }),
+      throttle: Object.freeze({
+        slowPassSeconds: throttle.value.slowPassSeconds!,
+        gateQueueDepth: throttle.value.gateQueueDepth!,
+        maxStartsWhenThrottled: throttle.value.maxStartsWhenThrottled!,
+      }),
+    };
+  }
+  let topSources: WorkOrderingSourceReading[] = [];
+  if (snapshot.sources !== undefined) {
+    const reading: { ok: true; value: CommonFields } | ValidationFailure = readCommonFields({ sources: snapshot.sources }, '');
+    if (!reading.ok) {
+      return reading.path.startsWith('.sources') ? invalid(reading.path.slice(1)) : reading;
+    }
+    topSources = reading.value.sources ?? [];
+  }
+  return {
+    ok: true,
+    value: {
+      nowIso,
+      nowMs,
+      freeSlots,
+      slotBudget,
+      facts: validated.facts,
+      scoringFields: validated.scoringFields,
+      heldUnits,
+      parkedRuns,
+      tierRates: rates.value,
+      policy,
+      topSources,
+    },
+  };
+}
+
+// --- Derived metrics ------------------------------------------------------
+
+const RELIEF_CODE_HELD = 'relieves-held-unit';
+const RELIEF_CODE_GATE = 'relieves-gate-outside-owned';
+const RELIEF_CODE_DECLARED_PARK = 'relieves-declared-park';
+const RELIEF_CODE_DECLARED_UNIT = 'relieves-declared-unit';
+
+interface ScoringNode {
+  readonly id: string;
+  readonly kind: 'work-order' | 'planned-lane';
+  readonly partition: 'merged' | 'terminal' | 'inflight' | 'candidate';
+  readonly tier: 0 | 1 | 2;
+  readonly featureSetPriority: number;
+  readonly registeredAtIso: string | undefined;
+  readonly cost: number | null;
+  readonly reliefTargets: readonly string[];
+  readonly reliefCodes: readonly string[];
+  readonly reliefCount: number;
+  readonly openPrHeld: boolean;
+  readonly activeWorkOrderBlockers: readonly string[];
+}
+
+const TERMINAL_STATES: readonly string[] = ['stopped', 'dropped', 'deferred'];
+const INFLIGHT_STATES: readonly string[] = ['implementing', 'verifying', 'reviewing', 'fixing', 'ready-to-merge'];
+
+/**
+ * Relief per unit: derived proofs (held holds attributed to their blocker,
+ * gate-outside-owned failing files matched against owned paths) win over
+ * declared `relieves` entries, which only add targets no derived proof of the
+ * same unit already claimed. Deduplicated per unit. Derived targets are never
+ * truncated: their count is bounded by the held and parked input bounds, and
+ * declared entries are bounded by `MAX_ORDERING_RELIEVES` at validation.
+ *
+ * Cost bound: derived proofs are `O(H + P * U)` (one owned-path test per
+ * parked gate per unit); declared entries add at most `U * MAX_ORDERING_RELIEVES`
+ * lookups against the parked list.
+ */
+function computeRelief(
+  facts: WorkOrderingFacts,
+  heldUnits: readonly ParsedHeldUnit[],
+  parkedRuns: readonly ParsedParkedRun[],
+  scoringFields: Map<string, WorkOrderingScoringFields>,
+): Map<string, { targets: string[]; codes: string[] }> {
+  const relief = new Map<string, { targets: Set<string>; codes: string[] }>();
+  const add = (unitId: string, target: string, code: string): void => {
+    let entry = relief.get(unitId);
+    if (entry === undefined) {
+      entry = { targets: new Set(), codes: [] };
+      relief.set(unitId, entry);
+    }
+    entry.targets.add(target);
+    if (!entry.codes.includes(code)) {
+      entry.codes.push(code);
+    }
+  };
+  const derived = new Map<string, Set<string>>();
+  const derivedOf = (unitId: string): Set<string> => {
+    let set = derived.get(unitId);
+    if (set === undefined) {
+      set = new Set();
+      derived.set(unitId, set);
+    }
+    return set;
+  };
+  // Derived proof 1: a held hold is relieved by its active work-order blocker.
+  for (const held of heldUnits) {
+    if (held.blockerKind === 'active-work-order') {
+      add(held.blockerId, held.workOrderId, RELIEF_CODE_HELD);
+      derivedOf(held.blockerId).add(held.workOrderId);
+    }
+  }
+  // Derived proof 2: a gate-outside-owned failing file is relieved by every
+  // unit owning that path (the parked run's own unit never relieves itself).
+  for (const parked of parkedRuns) {
+    if (parked.parkClass !== 'gate-outside-owned' || parked.gateFailingFile === null) {
+      continue;
+    }
+    for (const unit of facts.units) {
+      if (unit.id === parked.workOrderId || unit.ownedPaths === undefined) {
+        continue;
+      }
+      if (isOwnedPath(parked.gateFailingFile, unit.ownedPaths)) {
+        add(unit.id, parked.workOrderId, RELIEF_CODE_GATE);
+        derivedOf(unit.id).add(parked.workOrderId);
+      }
+    }
+  }
+  // Declared entries: only parks/holds not already claimed by this unit's own
+  // derived proofs.
+  const parkClasses: readonly string[] = LANE_RUN_PARK_CLASSES;
+  for (const unit of facts.units) {
+    const declared = scoringFields.get(unit.id)?.relieves;
+    if (declared === undefined) {
+      continue;
+    }
+    for (const entry of declared) {
+      if (parkClasses.includes(entry)) {
+        for (const parked of parkedRuns) {
+          if (
+            parked.parkClass === entry &&
+            !derivedOf(unit.id).has(parked.workOrderId) &&
+            parked.workOrderId !== unit.id
+          ) {
+            add(unit.id, parked.workOrderId, RELIEF_CODE_DECLARED_PARK);
+          }
+        }
+      } else if (entry !== unit.id && !derivedOf(unit.id).has(entry)) {
+        add(unit.id, entry, RELIEF_CODE_DECLARED_UNIT);
+      }
+    }
+  }
+  for (const lane of facts.plannedLanes) {
+    const declared = scoringFields.get(lane.id)?.relieves;
+    if (declared === undefined) {
+      continue;
+    }
+    for (const entry of declared) {
+      if (parkClasses.includes(entry)) {
+        // A lane's declared park class relieves the parked runs in that class,
+        // exactly like a unit's declared park class.
+        for (const parked of parkedRuns) {
+          if (
+            parked.parkClass === entry &&
+            !derivedOf(lane.id).has(parked.workOrderId) &&
+            parked.workOrderId !== lane.id
+          ) {
+            add(lane.id, parked.workOrderId, RELIEF_CODE_DECLARED_PARK);
+          }
+        }
+      } else if (entry !== lane.id && !derivedOf(lane.id).has(entry)) {
+        add(lane.id, entry, RELIEF_CODE_DECLARED_UNIT);
+      }
+    }
+  }
+  return new Map([...relief].map(([unitId, entry]) => [unitId, { targets: [...entry.targets], codes: entry.codes }] as const));
+}
+
+/**
+ * The iterative topological walk over H1/H3 dependency edges (never recursive):
+ * topological order of the waiter->target edges, so every prerequisite is
+ * visited after all of the nodes that wait on it.
+ */
+function topoOrderWaitersFirst(
+  ids: readonly string[],
+  waitsOn: ReadonlyMap<string, string[]>,
+): string[] {
+  const indegree = new Map<string, number>();
+  for (const id of ids) {
+    indegree.set(id, 0);
+  }
+  for (const [waiter, targets] of waitsOn) {
+    if (!indegree.has(waiter)) {
+      continue;
+    }
+    for (const target of targets) {
+      if (indegree.has(target)) {
+        indegree.set(target, (indegree.get(target) ?? 0) + 1);
+      }
+    }
+  }
+  const order: string[] = ids.filter((id) => indegree.get(id) === 0);
+  for (let head = 0; head < order.length; head += 1) {
+    for (const target of waitsOn.get(order[head] as string) ?? []) {
+      if (!indegree.has(target)) {
+        continue;
+      }
+      const next = (indegree.get(target) ?? 0) - 1;
+      indegree.set(target, next);
+      if (next === 0) {
+        order.push(target);
+      }
+    }
+  }
+  return order;
+}
+
+/**
+ * The H2 serial groups indexed over the open nodes.
+ *
+ * The index stores each group's open-member list once and each unit's group
+ * id once: a 500-unit serial group keeps `O(U)` entries. It never stores a
+ * per-peer list — the peer set of a unit is the rest of its own group, so it
+ * is counted from the group's open-member count instead of being
+ * materialized (`Theta(U^2)` entries for a 500-unit group).
+ *
+ * `peerComparisons` counts the open members the index inspected, one per
+ * open unit per group, so a caller can check that the peer bookkeeping stays
+ * linear in the number of open units.
+ *
+ * The H2 groups are the union-find classes of the overlap relation, so a unit
+ * belongs to exactly one group.
+ */
+export interface WorkOrderingSerialPeerIndex {
+  /** The serial group of each open unit, when it has one. */
+  readonly groupOfUnit: ReadonlyMap<string, string>;
+  /** The open members of each serial group, in group order. */
+  readonly openMembersByGroup: ReadonlyMap<string, readonly string[]>;
+  /** The number of open members in each serial group. */
+  readonly openCountByGroup: ReadonlyMap<string, number>;
+  /** The number of open members inspected while indexing the groups. */
+  readonly peerComparisons: number;
+}
+
+/**
+ * Indexes the H2 serial groups over the open nodes.
+ *
+ * Cost bound: `O(U + E)` time and space — one pass over the groups' members
+ * and one entry per open unit — never a per-peer array.
+ */
+export function buildWorkOrderingSerialPeerIndex(
+  groups: readonly WorkOrderingSerialGroup[],
+  openIds: readonly string[],
+): WorkOrderingSerialPeerIndex {
+  const open = new Set(openIds);
+  const groupOfUnit = new Map<string, string>();
+  const openMembersByGroup = new Map<string, readonly string[]>();
+  const openCountByGroup = new Map<string, number>();
+  let peerComparisons = 0;
+  for (const group of groups) {
+    const members: string[] = [];
+    for (const id of group.unitIds) {
+      if (!open.has(id)) {
+        continue;
+      }
+      members.push(id);
+      if (!groupOfUnit.has(id)) {
+        groupOfUnit.set(id, group.id);
+      }
+    }
+    if (members.length === 0) {
+      continue;
+    }
+    openMembersByGroup.set(group.id, members);
+    openCountByGroup.set(group.id, members.length);
+    peerComparisons += members.length;
+  }
+  return { groupOfUnit, openMembersByGroup, openCountByGroup, peerComparisons };
+}
+
+/**
+ * Derives the wave schedule from validated, snapshotted input.
+ *
+ * Cost bounds: relief derivation is `O(U + H + P * U + U * MAX_ORDERING_RELIEVES)`;
+ * unblocks counting is `O(U * (U + E))` time and `O(U + E)` memory (one
+ * epoch-stamped walk per node, one reverse walk per retirement — no per-node
+ * closure materialization and no per-peer serial-group array), and the wave
+ * loop runs at most `MAX_ORDERING_UNITS + 1` iterations with an `O(U log U)`
+ * candidate sort and one `O(U + E)` critical-path recomputation per wave —
+ * never a quadratic pair scan.
+ */
+function deriveSchedule(parsed: ParsedDeriveInput, graph: WorkOrderingGraph): WorkOrderingResult {
+  const unknownTerms = new Set<string>(graph.unknownTerms);
+  // Unreadable global source data leaves readiness unknown for every candidate.
+  const unreadTopSources: string[] = [];
+  for (const reading of parsed.topSources) {
+    if (reading.status === 'not-read') {
+      unknownTerms.add(`source-not-read:${reading.source}`);
+      unreadTopSources.push(reading.source);
+    }
+  }
+  const nodeById = new Map<string, WorkOrderingUnitNode>();
+  for (const node of graph.units) {
+    nodeById.set(node.id, node);
+  }
+  const scoringById = parsed.scoringFields;
+  const reliefByUnit = computeRelief(parsed.facts, parsed.heldUnits, parsed.parkedRuns, scoringById);
+
+  // --- Expected minutes and partitions ---
+  const nodes: ScoringNode[] = [];
+  const partitionOf = (state: string): ScoringNode['partition'] => {
+    if (state === 'merged') {
+      return 'merged';
+    }
+    if (TERMINAL_STATES.includes(state)) {
+      return 'terminal';
+    }
+    if (INFLIGHT_STATES.includes(state)) {
+      return 'inflight';
+    }
+    return 'candidate';
+  };
+  for (const node of graph.units) {
+    const scored = scoringById.get(node.id);
+    let cost: number | null;
+    if (scored?.expectedMinutes !== undefined) {
+      cost = scored.expectedMinutes;
+    } else {
+      const rate = parsed.tierRates?.[String(node.tier) as '0' | '1' | '2'];
+      if (rate !== undefined && rate.known) {
+        cost = rate.medianMinutes * (1 + rate.fixRoundRate) + rate.parkRate * rate.medianParkDelayMinutes;
+      } else {
+        // Unknown cost is never read as zero for tie-breaking.
+        unknownTerms.add(`cost-unknown:${node.id}`);
+        if (parsed.tierRates === undefined || parsed.tierRates[String(node.tier) as '0' | '1' | '2'] === undefined) {
+          unknownTerms.add(`tier-rates-unknown:${node.tier}`);
+        } else if (parsed.tierRates[String(node.tier) as '0' | '1' | '2']?.known === false) {
+          unknownTerms.add(`tier-rates-unknown:${node.tier}`);
+        }
+        cost = null;
+      }
+    }
+    const relief = reliefByUnit.get(node.id);
+    const isLane = parsed.facts.plannedLanes.some((lane) => lane.id === node.id);
+    const heldBy = { openPr: false, active: [] as string[] };
+    for (const held of parsed.heldUnits) {
+      if (held.workOrderId !== node.id) {
+        continue;
+      }
+      if (held.blockerKind === 'open-pr') {
+        heldBy.openPr = true;
+      } else {
+        heldBy.active.push(held.blockerId);
+      }
+    }
+    nodes.push({
+      id: node.id,
+      kind: isLane ? 'planned-lane' : 'work-order',
+      partition: partitionOf(node.state),
+      tier: node.tier,
+      featureSetPriority: scored?.featureSetPriority ?? 0,
+      registeredAtIso: scored?.registeredAtIso,
+      cost,
+      reliefTargets: relief?.targets ?? [],
+      reliefCodes: relief?.codes ?? [],
+      reliefCount: relief?.targets.length ?? 0,
+      openPrHeld: heldBy.openPr,
+      activeWorkOrderBlockers: heldBy.active,
+    });
+  }
+  const scoringNodeById = new Map<string, ScoringNode>();
+  for (const node of nodes) {
+    scoringNodeById.set(node.id, node);
+  }
+
+  // --- Open nodes, dependents, effective priority, unblocks ---
+  const openIds = nodes
+    .filter((node) => node.partition === 'inflight' || node.partition === 'candidate')
+    .map((node) => node.id);
+  const openSet = new Set(openIds);
+  const dependentsOf = new Map<string, string[]>();
+  for (const edge of graph.edges) {
+    if (openSet.has(edge.from) && openSet.has(edge.to)) {
+      const list = dependentsOf.get(edge.to);
+      if (list === undefined) {
+        dependentsOf.set(edge.to, [edge.from]);
+      } else {
+        list.push(edge.from);
+      }
+    }
+  }
+  const waitsOn = new Map<string, string[]>();
+  for (const edge of graph.edges) {
+    if (openSet.has(edge.from) && openSet.has(edge.to)) {
+      const list = waitsOn.get(edge.from);
+      if (list === undefined) {
+        waitsOn.set(edge.from, [edge.to]);
+      } else {
+        list.push(edge.to);
+      }
+    }
+  }
+  // Effective priority: waiters-first topological order so a node is visited
+  // before its prerequisites; a prerequisite of higher-priority work is never
+  // starved behind a low-priority chain.
+  const order = topoOrderWaitersFirst(openIds, waitsOn);
+  const effectivePriority = new Map<string, number>();
+  for (const id of openIds) {
+    effectivePriority.set(id, scoringNodeById.get(id)?.featureSetPriority ?? 0);
+  }
+  for (const id of order) {
+    const own = scoringNodeById.get(id)?.featureSetPriority ?? 0;
+    let priority = own;
+    for (const dependent of dependentsOf.get(id) ?? []) {
+      priority = Math.max(priority, effectivePriority.get(dependent) ?? own);
+    }
+    effectivePriority.set(id, priority);
+  }
+  // unblocks(u): distinct open (active or schedulable) transitive H1/H3
+  // dependents of u, unioned with open peers in u's H2 serial groups. The
+  // reachable sets are never materialized per node — a 500-node chain would
+  // otherwise store Θ(U²) entries — and the serial peers are never
+  // materialized either: the peer set of a unit is the rest of its own
+  // group, counted from the group's open-member count. Each node's count
+  // comes from one epoch-stamped walk over the open dependency subgraph, and
+  // each retirement below finds the counting owners with one reverse walk, so
+  // scheduling memory stays `O(U + E)`. Time is bounded at `O(U * (U + E))`
+  // across the whole derivation: one walk per node plus one reverse walk per
+  // retirement, over at most `MAX_ORDERING_UNITS` nodes and
+  // `MAX_ORDERING_EDGES` edges.
+  const serialIndex = buildWorkOrderingSerialPeerIndex(graph.serialGroups, openIds);
+  const groupOfUnit = serialIndex.groupOfUnit;
+  // The open-member count of each group, decremented as its members retire.
+  const openCountByGroup = new Map(serialIndex.openCountByGroup);
+  const visitedEpoch = new Map<string, number>();
+  let epoch = 0;
+  // reach(u): the open transitive H1/H3 dependents of u.
+  const reachCount = new Map<string, number>();
+  // overlap(u): the open members of u's own serial group that are also
+  // transitive dependents of u, so a node counted twice is corrected once.
+  const overlapCount = new Map<string, number>();
+  for (const id of openIds) {
+    epoch += 1;
+    let reach = 0;
+    let overlap = 0;
+    const groupId = groupOfUnit.get(id);
+    const stack: string[] = [id];
+    visitedEpoch.set(id, epoch);
+    while (stack.length > 0) {
+      const current = stack.pop() as string;
+      for (const dependent of dependentsOf.get(current) ?? []) {
+        if (visitedEpoch.get(dependent) === epoch) {
+          continue;
+        }
+        visitedEpoch.set(dependent, epoch);
+        if (dependent !== id) {
+          reach += 1;
+          if (groupId !== undefined && groupOfUnit.get(dependent) === groupId) {
+            overlap += 1;
+          }
+        }
+        stack.push(dependent);
+      }
+    }
+    reachCount.set(id, reach);
+    overlapCount.set(id, overlap);
+  }
+  // The peer count of a unit is the rest of its own group: the group's open
+  // members minus the unit itself, read from the group's count in O(1).
+  const peerCountOf = (id: string): number => {
+    const groupId = groupOfUnit.get(id);
+    if (groupId === undefined) {
+      return 0;
+    }
+    return (openCountByGroup.get(groupId) ?? 0) - 1;
+  };
+  const unblocksOf = (id: string): number =>
+    (reachCount.get(id) ?? 0) + peerCountOf(id) - (overlapCount.get(id) ?? 0);
+
+  // --- H1/H3 wait resolution across waves ---
+  const waitTargetsOf = new Map<string, string[]>();
+  for (const node of graph.units) {
+    waitTargetsOf.set(node.id, []);
+  }
+  for (const edge of graph.edges) {
+    waitTargetsOf.get(edge.from)?.push(edge.to);
+  }
+  for (const node of graph.units) {
+    for (const target of node.blockers) {
+      if (target === 'after-unresolved' || target === 'prerequisite-unresolved') {
+        waitTargetsOf.get(node.id)?.push('\u0000unresolved');
+      }
+    }
+  }
+
+  const policy = parsed.policy;
+  const nowMs = parsed.nowMs;
+  const ageMinutesOf = (node: ScoringNode): number => {
+    if (node.registeredAtIso === undefined) {
+      return 0;
+    }
+    const registered = Date.parse(node.registeredAtIso);
+    if (Number.isNaN(registered)) {
+      return 0;
+    }
+    return Math.max(0, Math.floor((nowMs - registered) / 60_000));
+  };
+  const registeredAtMsOf = (node: ScoringNode): number | null => {
+    if (node.registeredAtIso === undefined) {
+      return null;
+    }
+    const registered = Date.parse(node.registeredAtIso);
+    return Number.isNaN(registered) ? null : registered;
+  };
+  const weights = policy.weights;
+  const bands = policy.bands;
+  const bandOf = (value: number, step: number, weight: number): number =>
+    weight === 0 ? 0 : Math.floor(value / step) * weight;
+  const reliefBandOf = (node: ScoringNode): number => bandOf(node.reliefCount, bands.reliefStep, weights.relief);
+  const criticalPathBandOf = (minutes: number): number => bandOf(minutes, bands.criticalPathMinutes, weights.criticalPath);
+  const unblocksBandOf = (count: number): number => bandOf(count, bands.unblocksStep, weights.unblocks);
+  // Null cost sorts after every finite cost.
+  const costBandOf = (node: ScoringNode): number =>
+    weights.cost === 0 || node.cost === null ? Number.POSITIVE_INFINITY : Math.floor(node.cost / bands.costMinutes) * weights.cost;
+
+  const candidates = nodes.filter((node) => node.partition === 'candidate');
+  const inflight = nodes.filter((node) => node.partition === 'inflight');
+  // In-flight nodes are open too: their own minutes count on critical paths
+  // through them, so the cost lookup covers every scoring node, not only
+  // candidates.
+  const costById = new Map(nodes.map((node) => [node.id, node.cost] as const));
+  const mergedStatic = new Set(nodes.filter((node) => node.partition === 'merged').map((node) => node.id));
+
+  const waves: WorkOrderingWave[] = [];
+  const flatRows: WorkOrderingWaveRow[] = [];
+  const skippedInWaves: WorkOrderingSkippedUnit[] = [];
+  const unscheduled: WorkOrderingUnscheduledUnit[] = [];
+  const placedIds = new Set<string>();
+  const criticalChainIds = new Set<string>();
+  const wavesPassedOver = new Map<string, number>();
+  const deferredTags = new Map<string, 'deferred-for-critical-path-overlap' | 'deferred-for-overlap'>();
+  for (const node of candidates) {
+    wavesPassedOver.set(node.id, 0);
+  }
+  // Active in-flight work orders release into merged once their own H1/H3
+  // prerequisites are merged (checked per wave below): until then they stay
+  // open. Unblocked in-flight units still hold their serial groups for wave 1.
+  const inflightMerged = new Set<string>();
+  let anyCapacity = false;
+
+  const numberRowOf = (node: ScoringNode, criticalPathMinutes: number, unblocksCount: number): WorkOrderingNumber[] => {
+    const numbers: WorkOrderingNumber[] = [
+      { code: 'reliefCount', value: node.reliefCount },
+      { code: 'criticalPathMinutes', value: criticalPathMinutes },
+      { code: 'unblocksCount', value: unblocksCount },
+      { code: 'effectivePriority', value: effectivePriority.get(node.id) ?? 0 },
+      { code: 'ageMinutes', value: ageMinutesOf(node) },
+    ];
+    if (node.cost !== null) {
+      numbers.push({ code: 'expectedMinutes', value: node.cost });
+    }
+    return numbers;
+  };
+
+  const remainingOpen = new Set<string>(openIds);
+  const retire = (id: string): void => {
+    if (!remainingOpen.delete(id)) {
+      return;
+    }
+    // Every open node that transitively waits on id counted id among its
+    // reachable dependents; one reverse walk along the wait edges (never
+    // through a stored closure) finds them all, deduplicated by the shared
+    // epoch stamp so a node related to id both ways decrements exactly once.
+    // The serial peers of id lose id from their peer count through the
+    // group's open-member count, and a node that is both a dependent and a
+    // peer is corrected once through the overlap count.
+    epoch += 1;
+    visitedEpoch.set(id, epoch);
+    const stack: string[] = [id];
+    const owners: string[] = [];
+    while (stack.length > 0) {
+      const current = stack.pop() as string;
+      for (const target of waitsOn.get(current) ?? []) {
+        if (visitedEpoch.get(target) === epoch) {
+          continue;
+        }
+        visitedEpoch.set(target, epoch);
+        owners.push(target);
+        stack.push(target);
+      }
+    }
+    const groupId = groupOfUnit.get(id);
+    for (const owner of owners) {
+      reachCount.set(owner, (reachCount.get(owner) ?? 0) - 1);
+      if (groupId !== undefined && groupOfUnit.get(owner) === groupId) {
+        overlapCount.set(owner, (overlapCount.get(owner) ?? 0) - 1);
+      }
+    }
+    if (groupId !== undefined) {
+      openCountByGroup.set(groupId, (openCountByGroup.get(groupId) ?? 0) - 1);
+    }
+  };
+  const waveLimit = MAX_ORDERING_UNITS + 1;
+  for (let wave = 1; wave <= waveLimit; wave += 1) {
+    const cap = wave === 1 ? parsed.freeSlots : parsed.slotBudget ?? parsed.freeSlots;
+    // maxOpenPriority among remaining open nodes in this wave.
+    let maxOpenPriority = Number.NEGATIVE_INFINITY;
+    for (const id of remainingOpen) {
+      maxOpenPriority = Math.max(maxOpenPriority, effectivePriority.get(id) ?? 0);
+    }
+    if (!Number.isFinite(maxOpenPriority)) {
+      maxOpenPriority = 0;
+    }
+    // Dynamic unblocks for the remaining open nodes this wave.
+    const unblocksNow = new Map<string, number>();
+    for (const id of remainingOpen) {
+      unblocksNow.set(id, unblocksOf(id));
+    }
+    // criticalPath within the highest-priority open feature set: iterative
+    // reverse topological walk over the remaining open nodes.
+    const remainingOrder = order.filter((id) => remainingOpen.has(id));
+    const criticalPath = new Map<string, number>();
+    for (const id of remainingOrder) {
+      if ((effectivePriority.get(id) ?? 0) !== maxOpenPriority) {
+        criticalPath.set(id, 0);
+        continue;
+      }
+      // Own minutes of the node; unknown cost contributes zero minutes.
+      const cost = costById.get(id) ?? 0;
+      let worst = 0;
+      for (const dependent of dependentsOf.get(id) ?? []) {
+        if (remainingOpen.has(dependent) && (effectivePriority.get(dependent) ?? 0) === maxOpenPriority) {
+          worst = Math.max(worst, criticalPath.get(dependent) ?? 0);
+        }
+      }
+      criticalPath.set(id, cost + worst);
+    }
+
+    const dynamicMerged = new Set<string>(mergedStatic);
+    for (const id of placedIds) {
+      dynamicMerged.add(id);
+    }
+    for (const id of inflightMerged) {
+      dynamicMerged.add(id);
+    }
+    const readyCandidates = candidates.filter((node) => {
+      if (placedIds.has(node.id) || node.openPrHeld || unreadTopSources.length > 0) {
+        return false;
+      }
+      for (const blocker of node.activeWorkOrderBlockers) {
+        if (!dynamicMerged.has(blocker)) {
+          return false;
+        }
+      }
+      for (const target of waitTargetsOf.get(node.id) ?? []) {
+        if (!dynamicMerged.has(target)) {
+          return false;
+        }
+      }
+      const graphNode = nodeById.get(node.id);
+      return graphNode !== undefined && graphNode.readyKnown;
+    });
+    // Held-by-active-work-order blockers name units, not graph blockers: an
+    // unmerged blocker keeps the unit not ready above.
+
+    const rows: WorkOrderingWaveRow[] = [];
+    const placedThisWave: ScoringNode[] = [];
+    const groupOccupiedBy = new Map<string, string>();
+    if (wave === 1) {
+      for (const node of inflight) {
+        const groupId = groupOfUnit.get(node.id);
+        if (groupId !== undefined) {
+          groupOccupiedBy.set(groupId, node.id);
+        }
+      }
+    }
+    const directSuccessorsOfChain = (id: string): boolean => {
+      for (const target of waitTargetsOf.get(id) ?? []) {
+        if (criticalChainIds.has(target)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    // --- Step 2: critical-chain reservation ---
+    if (cap > 0) {
+      const step2 = readyCandidates
+        .filter(
+          (node) =>
+            (effectivePriority.get(node.id) ?? 0) === maxOpenPriority &&
+            ((unblocksNow.get(node.id) ?? 0) > 0 || directSuccessorsOfChain(node.id)),
+        )
+        .sort((a, b) => {
+          const bandA = criticalPathBandOf(criticalPath.get(a.id) ?? 0);
+          const bandB = criticalPathBandOf(criticalPath.get(b.id) ?? 0);
+          if (bandA !== bandB) {
+            return bandB - bandA;
+          }
+          const minutesA = criticalPath.get(a.id) ?? 0;
+          const minutesB = criticalPath.get(b.id) ?? 0;
+          if (minutesA !== minutesB) {
+            return minutesB - minutesA;
+          }
+          return a.id < b.id ? -1 : 1;
+        });
+      for (const node of step2) {
+        if (rows.length >= cap) {
+          break;
+        }
+        const groupId = groupOfUnit.get(node.id);
+        const occupant = groupId === undefined ? undefined : groupOccupiedBy.get(groupId);
+        if (occupant !== undefined) {
+          skippedInWaves.push({
+            unitId: node.id,
+            wave,
+            reasonCode: 'overlap-with-critical-path',
+            blockedByUnitId: occupant,
+          });
+          continue;
+        }
+        if (groupId !== undefined) {
+          groupOccupiedBy.set(groupId, node.id);
+        }
+        placedThisWave.push(node);
+        criticalChainIds.add(node.id);
+        rows.push({
+          unitId: node.id,
+          kind: node.kind,
+          wave,
+          position: rows.length + 1,
+          placementKind: 'critical-chain',
+          reasonCodes: ['critical-chain', ...node.reliefCodes],
+          numbers: numberRowOf(node, criticalPath.get(node.id) ?? 0, unblocksNow.get(node.id) ?? 0),
+        });
+      }
+
+      // --- Step 3: fill remaining slots by score ---
+      const deferredReason = deferredTags;
+      const promotedFirst = bands.maxWavesPassedOver > 0;
+      const isPromoted = (node: ScoringNode): boolean =>
+        promotedFirst && (wavesPassedOver.get(node.id) ?? 0) >= bands.maxWavesPassedOver;
+      const scoreTail = (a: ScoringNode, b: ScoringNode): number => {
+        const bandA = criticalPathBandOf(criticalPath.get(a.id) ?? 0);
+        const bandB = criticalPathBandOf(criticalPath.get(b.id) ?? 0);
+        if (bandA !== bandB) {
+          return bandB - bandA;
+        }
+        const unblocksA = unblocksBandOf(unblocksNow.get(a.id) ?? 0);
+        const unblocksB = unblocksBandOf(unblocksNow.get(b.id) ?? 0);
+        if (unblocksA !== unblocksB) {
+          return unblocksB - unblocksA;
+        }
+        const costA = costBandOf(a);
+        const costB = costBandOf(b);
+        if (costA !== costB) {
+          return costA - costB;
+        }
+        if (a.featureSetPriority !== b.featureSetPriority) {
+          return b.featureSetPriority - a.featureSetPriority;
+        }
+        const ageA = ageMinutesOf(a);
+        const ageB = ageMinutesOf(b);
+        if (ageA !== ageB) {
+          return ageB - ageA;
+        }
+        // Registration time: the earlier registration wins; an unknown time
+        // never beats a known one.
+        const registeredA = registeredAtMsOf(a);
+        const registeredB = registeredAtMsOf(b);
+        if (registeredA !== registeredB) {
+          if (registeredA === null) {
+            return 1;
+          }
+          if (registeredB === null) {
+            return -1;
+          }
+          return registeredA - registeredB;
+        }
+        return compareCodeUnits(a.id, b.id);
+      };
+      const placedSet = new Set<ScoringNode>(placedThisWave);
+      const remaining = readyCandidates.filter((node) => !placedSet.has(node));
+      const sorted = remaining.sort((a, b) => {
+        const promotedA = isPromoted(a) ? 1 : 0;
+        const promotedB = isPromoted(b) ? 1 : 0;
+        if (promotedA !== promotedB) {
+          return promotedB - promotedA;
+        }
+        const reliefA = reliefBandOf(a);
+        const reliefB = reliefBandOf(b);
+        if (promotedA === 1) {
+          // Promoted candidates: relief band ties broken by the score tail.
+          if (reliefA !== reliefB) {
+            return reliefB - reliefA;
+          }
+          return scoreTail(a, b);
+        }
+        const hasReliefA = a.reliefCount > 0 ? 1 : 0;
+        const hasReliefB = b.reliefCount > 0 ? 1 : 0;
+        if (hasReliefA !== hasReliefB) {
+          return hasReliefB - hasReliefA;
+        }
+        if (hasReliefA === 1) {
+          if (reliefA !== reliefB) {
+            return reliefB - reliefA;
+          }
+          return scoreTail(a, b);
+        }
+        // Zero relief: effective priority first, so lower-priority chains with
+        // no relief and no higher-priority dependents sort after higher-priority
+        // follow-up minors.
+        const priorityA = effectivePriority.get(a.id) ?? 0;
+        const priorityB = effectivePriority.get(b.id) ?? 0;
+        if (priorityA !== priorityB) {
+          return priorityB - priorityA;
+        }
+        return scoreTail(a, b);
+      });
+      for (const node of sorted) {
+        if (rows.length >= cap) {
+          break;
+        }
+        const groupId = groupOfUnit.get(node.id);
+        const occupant = groupId === undefined ? undefined : groupOccupiedBy.get(groupId);
+        if (occupant !== undefined) {
+          const byCriticalChain = criticalChainIds.has(occupant);
+          deferredReason.set(node.id, byCriticalChain ? 'deferred-for-critical-path-overlap' : 'deferred-for-overlap');
+          skippedInWaves.push({
+            unitId: node.id,
+            wave,
+            reasonCode: byCriticalChain ? 'overlap-with-critical-path' : 'overlap-with-higher-score',
+            blockedByUnitId: occupant,
+          });
+          continue;
+        }
+        if (groupId !== undefined) {
+          groupOccupiedBy.set(groupId, node.id);
+        }
+        placedThisWave.push(node);
+        const promoted = isPromoted(node);
+        const reasonCodes: string[] = promoted
+          ? ['starvation-promoted', ...node.reliefCodes]
+          : [...node.reliefCodes];
+        const deferred = deferredReason.get(node.id);
+        if (deferred !== undefined) {
+          reasonCodes.push(deferred);
+        }
+        rows.push({
+          unitId: node.id,
+          kind: node.kind,
+          wave,
+          position: rows.length + 1,
+          placementKind: promoted ? 'starvation-promoted' : 'scored',
+          reasonCodes,
+          numbers: numberRowOf(node, criticalPath.get(node.id) ?? 0, unblocksNow.get(node.id) ?? 0),
+        });
+      }
+    }
+
+    // --- Bookkeeping ---
+    for (const node of placedThisWave) {
+      placedIds.add(node.id);
+      dynamicMerged.add(node.id);
+      retire(node.id);
+    }
+    if (rows.length > 0) {
+      waves.push({ wave, rows });
+      flatRows.push(...rows);
+      anyCapacity = true;
+    } else if (cap > 0) {
+      anyCapacity = true;
+    }
+    // Active in-flight work orders release into merged only once their own
+    // H1/H3 prerequisites are merged: a still-blocked in-flight node stays
+    // open and keeps holding its dependents (and its unblocks contribution)
+    // until they are.
+    let mergedInflightThisWave = 0;
+    for (const node of inflight) {
+      if (inflightMerged.has(node.id)) {
+        continue;
+      }
+      const targets = waitTargetsOf.get(node.id) ?? [];
+      if (!targets.every((target) => dynamicMerged.has(target))) {
+        continue;
+      }
+      inflightMerged.add(node.id);
+      retire(node.id);
+      mergedInflightThisWave += 1;
+    }
+    for (const node of readyCandidates) {
+      if (!placedThisWave.includes(node)) {
+        wavesPassedOver.set(node.id, (wavesPassedOver.get(node.id) ?? 0) + 1);
+      }
+    }
+    const remainingCandidates = candidates.filter((node) => !placedIds.has(node.id));
+    const noProgress = rows.length === 0 && mergedInflightThisWave === 0;
+    if (noProgress || remainingCandidates.length === 0) {
+      for (const node of remainingCandidates) {
+        const graphNode = nodeById.get(node.id) as WorkOrderingUnitNode;
+        const blockers = [...graphNode.blockers];
+        if (!graphNode.readyKnown) {
+          blockers.push('readiness-unknown');
+        }
+        for (const source of unreadTopSources) {
+          blockers.push(`source-not-read:${source}`);
+        }
+        if (node.openPrHeld) {
+          blockers.push('held-by-open-pr');
+        }
+        if (node.activeWorkOrderBlockers.length > 0) {
+          blockers.push('held-by-active-work-order');
+        }
+        const reasonCodes: string[] = [];
+        if (cap === 0 && !anyCapacity) {
+          reasonCodes.push('no-free-slots');
+        }
+        unscheduled.push({ unitId: node.id, kind: node.kind, blockers: [...new Set(blockers)].sort(compareCodeUnits), reasonCodes });
+      }
+      break;
+    }
+  }
+
+  return {
+    ok: true,
+    ordering: {
+      computedAtIso: parsed.nowIso,
+      freeSlots: parsed.freeSlots,
+      waves,
+      flatRows,
+      skippedInWaves,
+      unscheduled,
+      graph,
+      unknownTerms: [...unknownTerms].sort(compareCodeUnits),
+    },
+  };
+}
+
+/**
+ * Derives the wave-based work ordering from untrusted input. `input` is read
+ * exactly once through `snapshotPlainData` with the caller-supplied `isProxy`
+ * detector; every later read uses the frozen snapshot. Never throws; every
+ * failure path is a typed refusal that never echoes an offending value.
+ */
+export function deriveWorkOrdering(input: unknown, isProxy: IsProxy): WorkOrderingResult {
+  if (input === null || input === undefined) {
+    return { ok: false, reason: 'invalid-input', path: null };
+  }
+  const snapshot = snapshotPlainData(input, isProxy, WORK_ORDERING_SNAPSHOT_LIMITS);
+  if (!snapshot.ok) {
+    return {
+      ok: false,
+      reason: mapSnapshotReason(snapshot.reason),
+      path: snapshot.path,
+    };
+  }
+  const root = snapshot.value;
+  if (!isPlainObject(root)) {
+    return { ok: false, reason: 'invalid-input', path: null };
+  }
+  const parsed = validateDeriveParts(root as Record<string, unknown>);
+  if (!parsed.ok) {
+    return { ok: false, reason: parsed.reason, path: parsed.path };
+  }
+  const totalUnits = parsed.value.facts.units.length + parsed.value.facts.plannedLanes.length;
+  if (totalUnits > MAX_ORDERING_UNITS) {
+    return { ok: false, reason: 'input-too-large', path: 'units' };
+  }
+  const graph = buildGraph(parsed.value.facts);
+  if (!graph.ok) {
+    return graph;
+  }
+  return deriveSchedule(parsed.value, graph.graph);
 }

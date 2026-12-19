@@ -180,6 +180,118 @@ function explainNextCommands(attempt: AttemptRecord): ExplainNextCommand[] {
   ];
 }
 
+/** The collected head commit of an attempt, or null when none is recorded. */
+function nonEmptyHeadCommit(attempt: AttemptRecord): string | null {
+  return typeof attempt.artifacts?.headCommit === 'string' && attempt.artifacts.headCommit !== ''
+    ? attempt.artifacts.headCommit
+    : null;
+}
+
+/** True when the attempt changed, or vanished, between the two reads. */
+function hasRevisionChanged(first: AttemptRecord, last: AttemptRecord | null): boolean {
+  return last === null || (last.revision ?? 0) !== (first.revision ?? 0);
+}
+
+/** The gate line: the acceptance verdict for the collected head, or the reason there is none. */
+async function resolveGateLine(
+  attemptId: string,
+  head: string | null,
+  acceptanceEvidence: AcceptanceEvidencePort | undefined,
+): Promise<ExplainAttemptLine> {
+  if (head === null) {
+    return {
+      source: 'gate',
+      status: 'unknown',
+      detail: 'no collected head to judge',
+      readAt: null,
+    };
+  }
+  if (acceptanceEvidence === undefined) {
+    return {
+      source: 'gate',
+      status: 'unknown',
+      detail: 'no acceptance source is configured',
+      readAt: null,
+    };
+  }
+  const acceptance = await acceptanceEvidence.readAcceptance({
+    attemptId,
+    candidateHeadSha: head,
+  });
+  if (acceptance.outcome === 'found') {
+    return {
+      source: 'gate',
+      status: 'known',
+      detail: `acceptance ${acceptance.assessment.state} at ${acceptance.assessment.candidateHeadSha} (receipt ${acceptance.assessment.acceptanceReceiptId ?? 'none'})`,
+      readAt: acceptance.assessment.candidateHeadSha,
+    };
+  }
+  return {
+    source: 'gate',
+    status: 'unknown',
+    detail: `no acceptance receipt is recorded for head ${head}`,
+    readAt: head,
+  };
+}
+
+/** The runner line: the latest recorded reconcile answer for the attempt. */
+function buildRunnerLine(
+  entries: Awaited<ReturnType<ExecutionJournalPort['listJournalEntriesForAttempt']>>,
+): ExplainAttemptLine {
+  const reconcileEntry = [...entries].reverse().find((entry) => entry.action === 'reconcile');
+  if (reconcileEntry === undefined) {
+    return {
+      source: 'runner',
+      status: 'unknown',
+      detail: 'no reconcile answer is recorded',
+      readAt: null,
+    };
+  }
+  return {
+    source: 'runner',
+    status: 'known',
+    detail: `reconcile answered ${reconcileEntry.status} at ${reconcileEntry.recordedAtIso}`,
+    readAt: reconcileEntry.recordedAtIso,
+  };
+}
+
+/** The capacity line: the reservation held for the attempt, if any. */
+function buildCapacityLine(
+  attemptId: string,
+  reservations: Awaited<ReturnType<ExecutionJournalPort['listActiveReservations']>>,
+): ExplainAttemptLine {
+  const held = reservations.find((reservation) => reservation.attemptId === attemptId);
+  if (held === undefined) {
+    return {
+      source: 'capacity',
+      status: 'known',
+      detail: 'no reservation is held',
+      readAt: null,
+    };
+  }
+  return {
+    source: 'capacity',
+    status: 'known',
+    detail: `held on ${held.hostId} slot ${held.slotIndex}`,
+    readAt: held.reservedAtIso,
+  };
+}
+
+/** The next line: the legal and refused commands derived from the attempt record alone. */
+function buildNextLine(
+  next: readonly ExplainNextCommand[],
+  revision: number,
+): ExplainAttemptLine {
+  const legalNames = next.filter((command) => command.legal).map((command) => command.command);
+  const refusedCommands = next.filter((command) => !command.legal);
+  return {
+    source: 'next',
+    status: 'known',
+    detail: `legal: ${legalNames.join(', ') || 'none'}; refused: ${refusedCommands.map((command) => `${command.command} (${command.reason})`).join(', ') || 'none'}; derived from the attempt record alone`,
+    readAt: String(revision),
+  };
+}
+
 export class ExplainAttemptUseCase {
   constructor(private readonly deps?: ExplainAttemptDependencies) {}
 
@@ -201,51 +313,16 @@ export class ExplainAttemptUseCase {
     const entries = await this.deps.journal.listJournalEntriesForAttempt(attemptId);
     const reservations = await this.deps.journal.listActiveReservations();
 
-    let gateLine: ExplainAttemptLine;
-    const head =
-      typeof first.artifacts?.headCommit === 'string' && first.artifacts.headCommit !== ''
-        ? first.artifacts.headCommit
-        : null;
-    if (head === null) {
-      gateLine = {
-        source: 'gate',
-        status: 'unknown',
-        detail: 'no collected head to judge',
-        readAt: null,
-      };
-    } else if (this.deps.acceptanceEvidence === undefined) {
-      gateLine = {
-        source: 'gate',
-        status: 'unknown',
-        detail: 'no acceptance source is configured',
-        readAt: null,
-      };
-    } else {
-      const acceptance = await this.deps.acceptanceEvidence.readAcceptance({
-        attemptId,
-        candidateHeadSha: head,
-      });
-      if (acceptance.outcome === 'found') {
-        gateLine = {
-          source: 'gate',
-          status: 'known',
-          detail: `acceptance ${acceptance.assessment.state} at ${acceptance.assessment.candidateHeadSha} (receipt ${acceptance.assessment.acceptanceReceiptId ?? 'none'})`,
-          readAt: acceptance.assessment.candidateHeadSha,
-        };
-      } else {
-        gateLine = {
-          source: 'gate',
-          status: 'unknown',
-          detail: `no acceptance receipt is recorded for head ${head}`,
-          readAt: head,
-        };
-      }
-    }
+    const gateLine = await resolveGateLine(
+      attemptId,
+      nonEmptyHeadCommit(first),
+      this.deps.acceptanceEvidence,
+    );
 
     // The final attempt read must be the last read: if the attempt's revision
     // changes while the reads above run, refuse rather than explain stale data.
     const last = await this.deps.attemptRepo.findAttemptById(attemptId);
-    if (last === null || (last.revision ?? 0) !== (first.revision ?? 0)) {
+    if (last === null || hasRevisionChanged(first, last)) {
       return {
         outcome: 'unknown',
         attemptId,
@@ -260,51 +337,10 @@ export class ExplainAttemptUseCase {
       readAt: String(last.revision ?? 0),
     };
 
-    let runnerLine: ExplainAttemptLine;
-    const reconcileEntry = [...entries].reverse().find((entry) => entry.action === 'reconcile');
-    if (reconcileEntry === undefined) {
-      runnerLine = {
-        source: 'runner',
-        status: 'unknown',
-        detail: 'no reconcile answer is recorded',
-        readAt: null,
-      };
-    } else {
-      runnerLine = {
-        source: 'runner',
-        status: 'known',
-        detail: `reconcile answered ${reconcileEntry.status} at ${reconcileEntry.recordedAtIso}`,
-        readAt: reconcileEntry.recordedAtIso,
-      };
-    }
-
-    let capacityLine: ExplainAttemptLine;
-    const held = reservations.find((reservation) => reservation.attemptId === attemptId);
-    if (held === undefined) {
-      capacityLine = {
-        source: 'capacity',
-        status: 'known',
-        detail: 'no reservation is held',
-        readAt: null,
-      };
-    } else {
-      capacityLine = {
-        source: 'capacity',
-        status: 'known',
-        detail: `held on ${held.hostId} slot ${held.slotIndex}`,
-        readAt: held.reservedAtIso,
-      };
-    }
-
+    const runnerLine = buildRunnerLine(entries);
+    const capacityLine = buildCapacityLine(attemptId, reservations);
     const next = explainNextCommands(last);
-    const legalNames = next.filter((command) => command.legal).map((command) => command.command);
-    const refused = next.filter((command) => !command.legal);
-    const nextLine: ExplainAttemptLine = {
-      source: 'next',
-      status: 'known',
-      detail: `legal: ${legalNames.join(', ') || 'none'}; refused: ${refused.map((command) => `${command.command} (${command.reason})`).join(', ') || 'none'}; derived from the attempt record alone`,
-      readAt: String(last.revision ?? 0),
-    };
+    const nextLine = buildNextLine(next, last.revision ?? 0);
 
     const lines: readonly ExplainAttemptLine[] = [recordLine, runnerLine, capacityLine, gateLine, nextLine];
 

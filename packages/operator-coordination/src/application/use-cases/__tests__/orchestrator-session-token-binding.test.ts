@@ -100,6 +100,8 @@ const VALID_SESSION: OrchestratorSessionRecord = {
   projects: ['example-project'],
   claims: ['dispatch-attempt', 'prepare-fix'],
   scopes: ['message', 'orchestrate'],
+  role: 'observer',
+  topics: [],
   registeredByTokenId: A,
   startedAtIso: NOW_ISO,
   lastHeartbeatIso: NOW_ISO,

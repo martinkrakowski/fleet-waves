@@ -52,6 +52,7 @@
 import { existsSync } from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { types } from 'node:util';
 
 import { LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 
@@ -152,7 +153,7 @@ export function buildAgyRunnerEnv(
 }
 
 /** The bundled runner script at the repository's `bin/agy-run`. */
-function resolveBundledAgyRunPath(): string {
+export function resolveBundledAgyRunPath(): string {
   // Works from both the compiled dist tree and vitest's src tree.
   let current = path.dirname(fileURLToPath(import.meta.url));
   const root = path.parse(current).root;
@@ -176,6 +177,64 @@ export const AGY_MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/:#@-]{0,127}$/;
 /** True when `model` is safe to hand to agy-run's `--model` as one value. */
 export function isValidAgyModel(model: string): boolean {
   return AGY_MODEL_PATTERN.test(model);
+}
+
+const HOSTILE: unique symbol = Symbol('hostile');
+const SNAPSHOT_MAX_KEYS = 20;
+const SNAPSHOT_MAX_DEPTH = 4;
+
+/** Guard that reads a request once as plain data and returns a frozen copy of it,
+ *  or `HOSTILE` for a Proxy, accessor, non-plain prototype, array, symbol key,
+ *  function or oversized or too deep value. Only the copy is read afterwards.
+ *  Models the `readPlain` pattern from `SandboxRunnerAdapter.adapter.ts`.
+ */
+function snapshotPlain(value: unknown, depth = 0, softKey?: string): unknown {
+  if (value === null || typeof value !== 'object') {
+    return typeof value === 'function' || typeof value === 'symbol' || typeof value === 'bigint'
+      ? HOSTILE
+      : value;
+  }
+  if (depth >= SNAPSHOT_MAX_DEPTH || Array.isArray(value) || types.isProxy(value)) return HOSTILE;
+  const prototype = Object.getPrototypeOf(value) as unknown;
+  if (prototype !== Object.prototype && prototype !== null) return HOSTILE;
+  const keys = Reflect.ownKeys(value);
+  if (keys.length > SNAPSHOT_MAX_KEYS) return HOSTILE;
+  const copy: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const key of keys) {
+    if (typeof key === 'symbol') return HOSTILE;
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (descriptor === undefined || !('value' in descriptor)) return HOSTILE;
+    const inner = snapshotPlain(descriptor.value, depth + 1);
+    // A hostile value under the soft key reads as absent, so its own typed refusal answers.
+    if (inner === HOSTILE && !(depth === 0 && key === softKey)) return HOSTILE;
+    copy[key] = inner === HOSTILE ? null : inner;
+  }
+  return Object.freeze(copy);
+}
+
+/** A frozen plain-data copy of a request or ref, or null when it is hostile. */
+function readPlainRequest<T>(value: unknown, softKey?: string): T | null {
+  try {
+    if (value === null || typeof value !== 'object') return null;
+    const copy = snapshotPlain(value, 0, softKey);
+    return copy === HOSTILE ? null : (copy as T);
+  } catch {
+    return null;
+  }
+}
+
+const AGY_PATH_MAX_LENGTH = 4096;
+
+/** True for an absolute, normalised path: bounded, no empty, dot, dot-dot or dash-leading segment, no control character. */
+export function isSafeAgyWorktreePath(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length > AGY_PATH_MAX_LENGTH || !value.startsWith('/')) {
+    return false;
+  }
+  if (/[\p{Cc}\u2028\u2029]/u.test(value)) return false;
+  return value
+    .split('/')
+    .slice(1)
+    .every((segment) => segment !== '' && segment !== '.' && segment !== '..' && !segment.startsWith('-'));
 }
 
 function agyModelRefusal(model: string): string {
@@ -405,6 +464,18 @@ const capabilityBooleans: readonly (keyof RunnerIsolationCapabilities)[] = [
   'artifactPersistence',
 ];
 
+const CAPABILITY_KEYS = new Set<string>(['filesystemScope', 'source', ...capabilityBooleans]);
+
+/** True when every capability key is a known name and every boolean one is absent or a real boolean. */
+function capabilitiesWellFormed(value: object): boolean {
+  const need = value as Readonly<Record<string, unknown>>;
+  const known = Object.keys(need).every((key) => CAPABILITY_KEYS.has(key));
+  return (
+    known &&
+    capabilityBooleans.every((key) => !(key in need) || typeof need[key] === 'boolean')
+  );
+}
+
 /** Nothing observed, nothing concluded: the fail-closed session status. */
 function unknownStatus(): RunnerSessionStatus {
   return {
@@ -456,13 +527,25 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     };
   }
 
-  async startSession(request: StartRunnerSessionRequest): Promise<StartRunnerSessionResult> {
+  async startSession(rawRequest: StartRunnerSessionRequest): Promise<StartRunnerSessionResult> {
+    // One guard at the entry: the request is copied once as plain data and only
+    // the frozen copy is read afterwards, so no trap or accessor can run.
+    const request = readPlainRequest<StartRunnerSessionRequest>(rawRequest, 'requiredCapabilities');
+    if (request === null) {
+      return { outcome: 'refused', reason: 'Runner start request is malformed or hostile' };
+    }
+
     const capabilities = this.describeCapabilities();
-    const required = request.requiredCapabilities;
+    const required = request.requiredCapabilities as unknown;
+    if (required === undefined || required === null || typeof required !== 'object') {
+      return { outcome: 'refused', reason: 'Runner does not satisfy required isolation capabilities' };
+    }
+    const need = required as RunnerIsolationCapabilities;
     const unsatisfied =
-      required.filesystemScope !== capabilities.filesystemScope ||
+      !capabilitiesWellFormed(need) ||
+      need.filesystemScope !== capabilities.filesystemScope ||
       capabilityBooleans.some(
-        (capability) => required[capability] === true && capabilities[capability] === false,
+        (capability) => need[capability] === true && capabilities[capability] === false,
       );
     if (unsatisfied) {
       return { outcome: 'refused', reason: 'Runner does not satisfy required isolation capabilities' };
@@ -471,7 +554,7 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     // The seat comes from the frozen brief exactly as for the opencode seat.
     const seatOverride = request.seatOverride;
     const model = seatOverride?.model ?? request.model ?? request.modelAssignment?.model;
-    if (!model || model.trim() === '') {
+    if (!model || typeof model !== 'string' || model.trim() === '') {
       return { outcome: 'refused', reason: 'No model specified for runner session' };
     }
     // The model is a value beside --model, never a flag: refuse anything that
@@ -483,11 +566,24 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     // names one is refused rather than quietly run as a different seat.
     const agent = seatOverride?.agent ?? request.agent ?? request.modelAssignment?.agent;
     const variant = seatOverride?.variant ?? request.variant ?? request.modelAssignment?.variant;
+    if (agent !== undefined && typeof agent !== 'string') {
+      return { outcome: 'refused', reason: 'Runner start request is malformed or hostile' };
+    }
+    if (variant !== undefined && typeof variant !== 'string') {
+      return { outcome: 'refused', reason: 'Runner start request is malformed or hostile' };
+    }
     if (agent !== undefined && agent.trim() !== '') {
       return { outcome: 'refused', reason: `agy has no agent flag; the seat's agent '${agent}' cannot be honoured` };
     }
     if (variant !== undefined && variant.trim() !== '') {
       return { outcome: 'refused', reason: `agy has no variant flag; the seat's variant '${variant}' cannot be honoured` };
+    }
+
+    // One path check for the start and for recorded paths: refuse relative,
+    // empty or dot segments, control characters and a leading dash before
+    // any process is spawned.
+    if (!isSafeAgyWorktreePath(request.worktreePath) || typeof request.attemptId !== 'string') {
+      return { outcome: 'refused', reason: 'Worktree path is invalid' };
     }
 
     const guard = this.options.guard;
@@ -577,6 +673,9 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     request: StartRunnerSessionRequest,
     model: string,
   ): Promise<StartRunnerSessionResult> {
+    if (!isSafeAgyWorktreePath(request.worktreePath)) {
+      return { outcome: 'refused', reason: 'Worktree path is invalid' };
+    }
     this.worktreeByAttemptId.set(request.attemptId, request.worktreePath);
     const mode = this.options.mode ?? 'edit-only';
     const argv = agyRunArgv({
@@ -635,7 +734,9 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     };
   }
 
-  async inspectSession(session: RunnerSessionRef): Promise<RunnerSessionStatus> {
+  async inspectSession(rawSession: RunnerSessionRef): Promise<RunnerSessionStatus> {
+    const session = readPlainRequest<RunnerSessionRef>(rawSession);
+    if (session === null) return unknownStatus();
     const worktreePath = await this.agyWorktreePath(session);
     if (worktreePath === null) return unknownStatus();
 
@@ -671,7 +772,11 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     return unknownStatus();
   }
 
-  async stopSession(request: StopRunnerSessionRequest): Promise<StopRunnerSessionResult> {
+  async stopSession(rawRequest: StopRunnerSessionRequest): Promise<StopRunnerSessionResult> {
+    const request = readPlainRequest<StopRunnerSessionRequest>(rawRequest);
+    if (request === null) {
+      return { outcome: 'refused', reason: 'Worktree directory not resolved for agy session abort' };
+    }
     const worktreePath = await this.agyWorktreePath(request);
     if (worktreePath === null) {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy session abort' };
@@ -713,7 +818,9 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
    * means running with the session id convention `startSession` already uses.
    * Anything else, including a ref that is not an agy lane, is unknown.
    */
-  async inspectWorktreeRun(ref: WorktreeRunRef): Promise<WorktreeRunState> {
+  async inspectWorktreeRun(rawRef: WorktreeRunRef): Promise<WorktreeRunState> {
+    const ref = readPlainRequest<WorktreeRunRef>(rawRef);
+    if (ref === null) return { state: 'unknown', reason: 'Not an agy lane worktree' };
     const worktreePath = await this.agyWorktreePath(ref);
     if (worktreePath === null) {
       return { state: 'unknown', reason: 'Not an agy lane worktree' };
@@ -749,7 +856,11 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
    * that is not an agy lane is `refused`, and a thrown subprocess is
    * `unknown`.
    */
-  async abortWorktreeRun(request: AbortWorktreeRunRequest): Promise<AbortWorktreeRunResult> {
+  async abortWorktreeRun(rawRequest: AbortWorktreeRunRequest): Promise<AbortWorktreeRunResult> {
+    const request = readPlainRequest<AbortWorktreeRunRequest>(rawRequest);
+    if (request === null) {
+      return { outcome: 'refused', reason: 'Worktree directory not resolved for agy worktree abort' };
+    }
     const worktreePath = await this.agyWorktreePath(request);
     if (worktreePath === null) {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy worktree abort' };
@@ -791,6 +902,7 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
   private async agyWorktreePath(
     session: Pick<RunnerSessionRef, 'attemptId' | 'worktreePath' | 'runner'>,
   ): Promise<string | null> {
+    if (typeof session.attemptId !== 'string') return null;
     const recordedRunner =
       session.runner ?? (await this.options.resolveAttempt?.(session.attemptId))?.runner ?? null;
     if (recordedRunner?.kind !== 'agy') return null;
@@ -801,7 +913,7 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
       (await this.options.resolveWorktreePath?.(session.attemptId)) ??
       (await this.options.resolveAttempt?.(session.attemptId))?.worktreePath ??
       null;
-    return resolved !== null && resolved.trim() !== '' ? resolved : null;
+    return isSafeAgyWorktreePath(resolved) ? resolved : null;
   }
 
   /** The reviewed script's path: the option, then `FLEET_AGY_RUN_BIN`, then the bundled one. */

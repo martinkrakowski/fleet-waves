@@ -3,9 +3,10 @@
  * and the in-process `InMemoryReaperFindingRepositoryAdapter`. The fakes cover
  * the store's own guarantees: one finding per open (subject, kind), the
  * revision arithmetic of the CAS close, closed findings leaving the open
- * list, an unreadable or unknown-version file reported and never treated as
- * empty, a lock timeout leaving the file unchanged while the next pass
- * completes the upsert, and the memory adapter keeping the same semantics.
+ * list, the refusal reason each bad input earns in both stores, an unreadable
+ * or unknown-version file reported and never treated as empty, a lock timeout
+ * leaving the file unchanged while the next pass completes the upsert, and the
+ * memory adapter keeping the same semantics.
  */
 
 import { promises as fs } from 'node:fs';
@@ -39,6 +40,18 @@ function finding(overrides: Partial<ReaperFinding> = {}): ReaperFinding {
 }
 
 const FINDING_ID = '01J00000000000000000000000';
+
+/**
+ * A subject that has the shape of a credential, assembled at run time from
+ * fragments so no credential-shaped literal is ever written whole in this file.
+ * The parts are printable ASCII with no space, `/` or `@`, so the value still
+ * satisfies the subject id pattern and each store reaches its secret-shape
+ * check with a subject that is valid in shape.
+ */
+function secretShapedSubject(): string {
+  const prefix = ['gh', 'p', '_'].join('');
+  return prefix + 'a'.repeat(26);
+}
 
 const dirs: string[] = [];
 
@@ -141,6 +154,72 @@ describe.each(adapters())('reaper finding store (%s)', (name, make) => {
     expect(badAction).toMatchObject({ outcome: 'refused', reason: 'unknown-action' });
     const badTime = await store.upsertFinding(finding({ lastSightingIso: 'not-a-time' }), FINDING_ID);
     expect(badTime).toMatchObject({ outcome: 'refused', reason: 'invalid-sighting-time' });
+    expect(await store.listOpenFindings()).toHaveLength(0);
+  });
+
+  it('refuses a null finding with invalid-finding', async () => {
+    const store = await make();
+    const result = await store.upsertFinding(null as never, FINDING_ID);
+    expect(result).toMatchObject({ outcome: 'refused', reason: 'invalid-finding' });
+    expect(await store.listOpenFindings()).toHaveLength(0);
+  });
+
+  it('refuses a malformed finding id with invalid-finding-id', async () => {
+    const store = await make();
+    const notAString = await store.upsertFinding(finding(), 42 as never);
+    expect(notAString).toMatchObject({ outcome: 'refused', reason: 'invalid-finding-id' });
+    const malformed = await store.upsertFinding(finding(), 'not-a-ulid');
+    expect(malformed).toMatchObject({ outcome: 'refused', reason: 'invalid-finding-id' });
+    expect(await store.listOpenFindings()).toHaveLength(0);
+  });
+
+  it('refuses an unknown kind with unknown-kind', async () => {
+    const store = await make();
+    const result = await store.upsertFinding(
+      finding({ kind: 'not-a-kind' as ReaperFinding['kind'] }),
+      FINDING_ID,
+    );
+    expect(result).toMatchObject({ outcome: 'refused', reason: 'unknown-kind' });
+    expect(await store.listOpenFindings()).toHaveLength(0);
+  });
+
+  it('refuses a malformed subject with invalid-subject', async () => {
+    const store = await make();
+    const withASpace = await store.upsertFinding(finding({ subject: 'attempt 01' }), FINDING_ID);
+    expect(withASpace).toMatchObject({ outcome: 'refused', reason: 'invalid-subject' });
+    const tooLong = await store.upsertFinding(finding({ subject: 'a'.repeat(129) }), FINDING_ID);
+    expect(tooLong).toMatchObject({ outcome: 'refused', reason: 'invalid-subject' });
+    const withAControlCharacter = await store.upsertFinding(
+      finding({ subject: 'attempt\u0001' }),
+      FINDING_ID,
+    );
+    expect(withAControlCharacter).toMatchObject({ outcome: 'refused', reason: 'invalid-subject' });
+    expect(await store.listOpenFindings()).toHaveLength(0);
+  });
+
+  it('refuses a secret-shaped subject with secret-shaped-subject', async () => {
+    const store = await make();
+    const result = await store.upsertFinding(
+      finding({ subject: secretShapedSubject() }),
+      FINDING_ID,
+    );
+    expect(result).toMatchObject({ outcome: 'refused', reason: 'secret-shaped-subject' });
+    expect(await store.listOpenFindings()).toHaveLength(0);
+  });
+
+  it('refuses a negative or non-finite sighting count with invalid-sightings', async () => {
+    const store = await make();
+    const negative = await store.upsertFinding(finding({ sightings: -1 }), FINDING_ID);
+    expect(negative).toMatchObject({ outcome: 'refused', reason: 'invalid-sightings' });
+    const notANumber = await store.upsertFinding(finding({ sightings: Number.NaN }), FINDING_ID);
+    expect(notANumber).toMatchObject({ outcome: 'refused', reason: 'invalid-sightings' });
+    const infinite = await store.upsertFinding(
+      finding({ sightings: Number.POSITIVE_INFINITY }),
+      FINDING_ID,
+    );
+    expect(infinite).toMatchObject({ outcome: 'refused', reason: 'invalid-sightings' });
+    const aString = await store.upsertFinding(finding({ sightings: '1' as never }), FINDING_ID);
+    expect(aString).toMatchObject({ outcome: 'refused', reason: 'invalid-sightings' });
     expect(await store.listOpenFindings()).toHaveLength(0);
   });
 });
