@@ -173,14 +173,33 @@ describe('orchestrator redaction', () => {
   it('redacts home paths outside the repository roots', () => {
     const homePath = `/home/${'lane'}/.ssh/id_rsa`;
     const underscoreHomePath = '/home/_svc/.ssh/id_rsa';
+    const dottedHomePath = `/home/${'lane.tester'}/.ssh/id_rsa`;
     const repositoryPath = 'packages/work-execution/src/domain/orchestrator-snapshot.ts';
 
-    const result = redactOrchestratorText(`${homePath} ${underscoreHomePath} ${repositoryPath}`, 4096);
+    const result = redactOrchestratorText(
+      `${homePath} ${underscoreHomePath} ${dottedHomePath} ${repositoryPath}`,
+      4096,
+    );
 
     expect(result.text).not.toContain(homePath);
     expect(result.text).not.toContain(underscoreHomePath);
+    expect(result.text).not.toContain(dottedHomePath);
+    expect(result.text).not.toContain('lane.tester');
     expect(result.text).toContain('[redacted:home-path]');
     expect(result.text).toContain(repositoryPath);
+  });
+
+  it('redacts a dotted home path as one marker and keeps the text around it', () => {
+    const dottedHomePath = `/home/${'lane.tester'}/.ssh/id_rsa`;
+    const text = `lane failed at ${dottedHomePath} today`;
+
+    const result = redactOrchestratorText(text, 4096);
+
+    expect(result.text).toBe('lane failed at [redacted:home-path] today');
+    expect(result.text).not.toContain(dottedHomePath);
+    expect(result.text).not.toContain('lane.tester');
+    expect(result.redactions).toBe(1);
+    expect(result.truncated).toBe(false);
   });
 
   it('cuts redacted text on a code-point boundary at the byte cap', () => {

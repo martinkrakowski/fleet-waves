@@ -100,7 +100,9 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
   frozenAssignmentRule('password-assignment', /PASSWORD/i, true, /(?=[=:])/),
   frozenAssignmentRule('token-assignment', /TOKEN/i, true, /(?=[=:])/),
   frozenCredentialUrlRule('basic-auth-url', /:\/\//),
-  frozenRule('home-path', /\/home\/[A-Za-z0-9_][A-Za-z0-9_-]{0,63}(?:\/[^\s"'<>]{0,1024})?/i, /[^\s"'<>]/),
+  // The user name keeps its dots (`lane.tester`), so a dotted home path is
+  // one match and not a match that stops at the dot.
+  frozenRule('home-path', /\/home\/[A-Za-z0-9._-]{1,64}(?:\/[^\s"'<>]{0,1024})?/i, /[^\s"'<>]/),
   frozenRule('email-address', /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\b/i, /[A-Za-z0-9._%+-]/),
 ]);
 
@@ -185,53 +187,68 @@ function readAssignmentHeader(text: string, equalsIndex: number): AssignmentHead
 }
 
 /**
- * Consumes one assignment value without running past its bound. A quoted value
- * includes its closing quote, may contain spaces and treats an escaped quote as
- * content. An overlong value is reported so the caller can fail closed.
+ * One escaped character inside an assignment value. A trailing backslash ends
+ * the value; an escape that would cross the bound makes the value overlong.
  */
-function consumeAssignmentValue(text: string, start: number): AssignmentValue {
-  const quote = text.charAt(start);
-  if (quote === '"' || quote === "'") {
-    let index = start + 1;
-    let count = 0;
-    while (index < text.length && count < MAX_ASSIGNMENT_VALUE_LENGTH) {
-      const character = text.charAt(index);
-      if (character === '\\') {
-        if (index + 1 >= text.length) {
-          return { end: text.length, overlong: false };
-        }
-        if (count + 2 > MAX_ASSIGNMENT_VALUE_LENGTH) {
-          return { end: index, overlong: true };
-        }
-        index += 2;
-        count += 2;
-        continue;
+type EscapeStep =
+  | { readonly kind: 'step'; readonly index: number; readonly count: number }
+  | { readonly kind: 'done'; readonly value: AssignmentValue };
+
+/** Reads the escaped character at `index` without running past the bound. */
+function readEscape(text: string, index: number, count: number): EscapeStep {
+  if (index + 1 >= text.length) {
+    return { kind: 'done', value: { end: text.length, overlong: false } };
+  }
+  if (count + 2 > MAX_ASSIGNMENT_VALUE_LENGTH) {
+    return { kind: 'done', value: { end: index, overlong: true } };
+  }
+  return { kind: 'step', index: index + 2, count: count + 2 };
+}
+
+/**
+ * Consumes a quoted assignment value without running past its bound. The
+ * value includes its closing quote, may contain spaces and treats an escaped
+ * quote as content.
+ */
+function consumeQuotedAssignmentValue(text: string, start: number, quote: string): AssignmentValue {
+  let index = start + 1;
+  let count = 0;
+  while (index < text.length && count < MAX_ASSIGNMENT_VALUE_LENGTH) {
+    const character = text.charAt(index);
+    if (character === '\\') {
+      const escape = readEscape(text, index, count);
+      if (escape.kind === 'done') {
+        return escape.value;
       }
-      if (character === quote) {
-        return { end: index + 1, overlong: false };
-      }
-      index += 1;
-      count += 1;
+      index = escape.index;
+      count = escape.count;
+      continue;
     }
-    if (index < text.length && text.charAt(index) === quote) {
+    if (character === quote) {
       return { end: index + 1, overlong: false };
     }
-    return { end: index, overlong: index < text.length };
+    index += 1;
+    count += 1;
   }
+  if (index < text.length && text.charAt(index) === quote) {
+    return { end: index + 1, overlong: false };
+  }
+  return { end: index, overlong: index < text.length };
+}
 
+/** Consumes an unquoted assignment value up to the first whitespace. */
+function consumeUnquotedAssignmentValue(text: string, start: number): AssignmentValue {
   let index = start;
   let count = 0;
   while (index < text.length && count < MAX_ASSIGNMENT_VALUE_LENGTH) {
     const character = text.charAt(index);
     if (character === '\\') {
-      if (index + 1 >= text.length) {
-        return { end: text.length, overlong: false };
+      const escape = readEscape(text, index, count);
+      if (escape.kind === 'done') {
+        return escape.value;
       }
-      if (count + 2 > MAX_ASSIGNMENT_VALUE_LENGTH) {
-        return { end: index, overlong: true };
-      }
-      index += 2;
-      count += 2;
+      index = escape.index;
+      count = escape.count;
       continue;
     }
     if (isAssignmentWhitespace(character)) {
@@ -242,6 +259,19 @@ function consumeAssignmentValue(text: string, start: number): AssignmentValue {
   }
   const overlong = index < text.length && count === MAX_ASSIGNMENT_VALUE_LENGTH && !isAssignmentWhitespace(text.charAt(index));
   return { end: index, overlong };
+}
+
+/**
+ * Consumes one assignment value without running past its bound. A quoted value
+ * includes its closing quote, may contain spaces and treats an escaped quote as
+ * content. An overlong value is reported so the caller can fail closed.
+ */
+function consumeAssignmentValue(text: string, start: number): AssignmentValue {
+  const quote = text.charAt(start);
+  if (quote === '"' || quote === "'") {
+    return consumeQuotedAssignmentValue(text, start, quote);
+  }
+  return consumeUnquotedAssignmentValue(text, start);
 }
 
 const MAX_URL_SCHEME_LENGTH = 64;
@@ -282,62 +312,175 @@ function readUrlScheme(text: string, markerIndex: number): UrlScheme {
   return { start, valid, overlong: false };
 }
 
+/** One URL segment, read up to its delimiter. */
+interface UrlSegment {
+  /** The index of the delimiter, or the end of the text. */
+  readonly end: number;
+  /** Whether the delimiter was found before the text ended. */
+  readonly found: boolean;
+  /** Whether the segment ran past its bound. */
+  readonly overlong: boolean;
+}
+
+/**
+ * Consumes one URL segment up to its delimiter. A segment that holds
+ * whitespace is not part of a URL; a segment longer than its bound is
+ * overlong and fails the caller closed.
+ */
+function consumeUrlSegment(text: string, start: number, delimiter: string, maxLength: number): UrlSegment {
+  let index = start;
+  let length = 0;
+  while (index < text.length) {
+    const character = text.charAt(index);
+    if (character === delimiter) {
+      break;
+    }
+    if (isAssignmentWhitespace(character)) {
+      return { end: index, found: false, overlong: false };
+    }
+    index += 1;
+    length += 1;
+    if (length > maxLength) {
+      return { end: index, found: false, overlong: true };
+    }
+  }
+  return { end: index, found: index < text.length, overlong: false };
+}
+
+/** The remainder of one URL, read up to the first whitespace. */
+interface UrlRemainder {
+  readonly end: number;
+  readonly overlong: boolean;
+}
+
+/** Consumes the remainder of one URL after its at sign. */
+function consumeUrlRemainder(text: string, start: number): UrlRemainder {
+  let index = start;
+  let remainderLength = 0;
+  while (index < text.length && !isAssignmentWhitespace(text.charAt(index))) {
+    index += 1;
+    remainderLength += 1;
+    if (remainderLength > MAX_URL_REMAINDER_LENGTH) {
+      return { end: index, overlong: true };
+    }
+  }
+  return { end: index, overlong: false };
+}
+
 /**
  * Consumes a URL userinfo section and its remainder. A URL without embedded
  * credentials is not a match. An overlong credential or remainder is reported
  * so the caller can fail the whole text closed.
  */
 function consumeCredentialUrl(text: string, start: number): CredentialUrl {
-  let index = start;
-  let usernameLength = 0;
-  while (index < text.length) {
-    const character = text.charAt(index);
-    if (character === ':') {
-      break;
-    }
-    if (isAssignmentWhitespace(character)) {
-      return { end: index, matched: false, overlong: false };
-    }
-    index += 1;
-    usernameLength += 1;
-    if (usernameLength > MAX_URL_USERNAME_LENGTH) {
-      return { end: index, matched: true, overlong: true };
-    }
+  const user = consumeUrlSegment(text, start, ':', MAX_URL_USERNAME_LENGTH);
+  if (user.overlong) {
+    return { end: user.end, matched: true, overlong: true };
   }
-  if (index >= text.length) {
-    return { end: index, matched: false, overlong: false };
+  if (!user.found) {
+    return { end: user.end, matched: false, overlong: false };
   }
+  const password = consumeUrlSegment(text, user.end + 1, '@', MAX_URL_PASSWORD_LENGTH);
+  if (password.overlong) {
+    return { end: password.end, matched: true, overlong: true };
+  }
+  if (!password.found) {
+    return { end: password.end, matched: false, overlong: false };
+  }
+  const remainder = consumeUrlRemainder(text, password.end + 1);
+  return { end: remainder.end, matched: true, overlong: remainder.overlong };
+}
 
-  index += 1;
-  let passwordLength = 0;
-  while (index < text.length) {
-    const character = text.charAt(index);
-    if (character === '@') {
-      break;
-    }
-    if (isAssignmentWhitespace(character)) {
-      return { end: index, matched: false, overlong: false };
-    }
-    index += 1;
-    passwordLength += 1;
-    if (passwordLength > MAX_URL_PASSWORD_LENGTH) {
-      return { end: index, matched: true, overlong: true };
-    }
-  }
-  if (index >= text.length) {
-    return { end: index, matched: false, overlong: false };
-  }
+/**
+ * What one rule step decides about the text: replace one span, leave the
+ * text alone and move the scan on, or fail the whole text closed.
+ */
+type RuleStep =
+  | { readonly kind: 'redact'; readonly start: number; readonly end: number; readonly next: number }
+  | { readonly kind: 'skip'; readonly next: number }
+  | { readonly kind: 'fail-closed' };
 
-  index += 1;
-  let remainderLength = 0;
-  while (index < text.length && !isAssignmentWhitespace(text.charAt(index))) {
-    index += 1;
-    remainderLength += 1;
-    if (remainderLength > MAX_URL_REMAINDER_LENGTH) {
-      return { end: index, matched: true, overlong: true };
-    }
+/** A step that leaves the text untouched and moves the scan one character on. */
+function skipStep(match: RegExpExecArray): RuleStep {
+  return { kind: 'skip', next: match.index + 1 };
+}
+
+/** A step that replaces one span with the rule's marker. */
+function redactStep(start: number, end: number, next: number): RuleStep {
+  return { kind: 'redact', start, end, next };
+}
+
+/**
+ * Decides what one credential-URL match does. A URL without embedded
+ * credentials is skipped; an overlong scheme or credential fails the whole
+ * text closed.
+ */
+function credentialUrlStep(text: string, match: RegExpExecArray): RuleStep {
+  const scheme = readUrlScheme(text, match.index);
+  const url = consumeCredentialUrl(text, match.index + match[0].length);
+  if (!url.matched) {
+    return skipStep(match);
   }
-  return { end: index, matched: true, overlong: false };
+  if (scheme.overlong) {
+    return { kind: 'fail-closed' };
+  }
+  if (!scheme.valid) {
+    return skipStep(match);
+  }
+  if (url.overlong) {
+    return { kind: 'fail-closed' };
+  }
+  return redactStep(scheme.start, url.end, url.end);
+}
+
+/**
+ * Decides what one assignment match does. An assignment whose name does not
+ * match the rule is skipped; an overlong name fails the text closed only
+ * when the rule asks for it, and an overlong value always fails it closed.
+ */
+function assignmentStep(rule: OrchestratorRedactionRule, text: string, match: RegExpExecArray): RuleStep {
+  const header = readAssignmentHeader(text, match.index);
+  if (header.overlong) {
+    if (rule.failOnLongName === true) {
+      return { kind: 'fail-closed' };
+    }
+    return skipStep(match);
+  }
+  const namePattern = rule.assignmentName;
+  if (namePattern === undefined || !namePattern.test(header.name)) {
+    return skipStep(match);
+  }
+  const value = consumeAssignmentValue(text, header.valueStart);
+  if (value.overlong) {
+    return { kind: 'fail-closed' };
+  }
+  return redactStep(header.nameStart, value.end, value.end);
+}
+
+/**
+ * Decides what one plain match does. A match that stopped while the
+ * credential shape could continue fails the whole text closed.
+ */
+function plainStep(rule: OrchestratorRedactionRule, text: string, match: RegExpExecArray): RuleStep {
+  const end = match.index + match[0].length;
+  if (isOverlongMatch(rule, text, match)) {
+    return { kind: 'fail-closed' };
+  }
+  if (match[0].length === 0) {
+    return redactStep(match.index, end, match.index + 1);
+  }
+  return redactStep(match.index, end, end);
+}
+
+/** Dispatches one match to the rule shape that owns it. */
+function ruleStep(rule: OrchestratorRedactionRule, text: string, match: RegExpExecArray): RuleStep {
+  if (rule.credentialUrl === true) {
+    return credentialUrlStep(text, match);
+  }
+  if (rule.assignment === true) {
+    return assignmentStep(rule, text, match);
+  }
+  return plainStep(rule, text, match);
 }
 
 /** Applies one rule and returns the rewritten text plus its match count. */
@@ -353,68 +496,18 @@ function applyRule(text: string, rule: OrchestratorRedactionRule): { readonly te
     if (match === null) {
       break;
     }
-    if (rule.credentialUrl === true) {
-      const scheme = readUrlScheme(text, match.index);
-      const valueStart = match.index + match[0].length;
-      const url = consumeCredentialUrl(text, valueStart);
-      if (!url.matched) {
-        pattern.lastIndex = match.index + 1;
-        continue;
-      }
-      if (scheme.overlong) {
-        return { text: `[redacted:${rule.name}]`, count: count + 1 };
-      }
-      if (!scheme.valid) {
-        pattern.lastIndex = match.index + 1;
-        continue;
-      }
-      if (url.overlong) {
-        return { text: `[redacted:${rule.name}]`, count: count + 1 };
-      }
-      parts.push(text.slice(cursor, scheme.start));
-      parts.push(`[redacted:${rule.name}]`);
-      cursor = url.end;
-      count += 1;
-      pattern.lastIndex = url.end;
+    const step = ruleStep(rule, text, match);
+    if (step.kind === 'fail-closed') {
+      return { text: `[redacted:${rule.name}]`, count: count + 1 };
+    }
+    pattern.lastIndex = step.next;
+    if (step.kind === 'skip') {
       continue;
     }
-    if (rule.assignment === true) {
-      const header = readAssignmentHeader(text, match.index);
-      if (header.overlong) {
-        if (rule.failOnLongName === true) {
-          return { text: `[redacted:${rule.name}]`, count: count + 1 };
-        }
-        pattern.lastIndex = match.index + 1;
-        continue;
-      }
-      const namePattern = rule.assignmentName;
-      if (namePattern === undefined || !namePattern.test(header.name)) {
-        pattern.lastIndex = match.index + 1;
-        continue;
-      }
-      const value = consumeAssignmentValue(text, header.valueStart);
-      if (value.overlong) {
-        return { text: `[redacted:${rule.name}]`, count: count + 1 };
-      }
-      parts.push(text.slice(cursor, header.nameStart));
-      parts.push(`[redacted:${rule.name}]`);
-      cursor = value.end;
-      count += 1;
-      pattern.lastIndex = value.end;
-      continue;
-    }
-
-    count += 1;
-    const end = match.index + match[0].length;
-    if (isOverlongMatch(rule, text, match)) {
-      return { text: `[redacted:${rule.name}]`, count };
-    }
-    parts.push(text.slice(cursor, match.index));
+    parts.push(text.slice(cursor, step.start));
     parts.push(`[redacted:${rule.name}]`);
-    cursor = end;
-    if (match[0].length === 0) {
-      pattern.lastIndex += 1;
-    }
+    cursor = step.end;
+    count += 1;
   }
 
   return { text: count === 0 ? text : `${parts.join('')}${text.slice(cursor)}`, count };
