@@ -60,24 +60,47 @@ describe('GateSequence read states', () => {
     jobs = new DetachedGateJobs(new LocalExecutor(), { root, ptraceScopeFile: ptrace });
   });
 
+  // The sleeping test commands write their own pid and start time into the test folder; exactly those processes are
+  // ended, and only when the pid still has the recorded start time.
+  const startTimeOf = (pid: string): string | null => {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const endRecordedProcesses = (): void => {
+    let lines: string[] = [];
+    try {
+      lines = readFileSync(join(base, 'pids'), 'utf8').split('\n');
+    } catch {
+      return;
+    }
+    for (const line of lines) {
+      const [pid, started] = line.split(' ');
+      if (pid !== undefined && /^[0-9]+$/.test(pid) && started !== undefined && startTimeOf(pid) === started) {
+        process.kill(Number(pid), 'SIGKILL');
+      }
+    }
+  };
+
   afterEach(() => {
     for (const child of children.splice(0)) {
       child.kill('SIGKILL');
     }
-    try {
-      execFileSync('/usr/bin/pkill', ['-KILL', '-f', 'sleep 62\\.0'], { stdio: 'ignore' });
-    } catch {
-      // nothing left to kill
-    }
+    endRecordedProcesses();
     rmSync(base, { recursive: true, force: true });
   });
 
   const sdir = (): string => join(root, sequenceSupervisorRef(HASH));
   const ref = (index: number): string => `${HASH}-c${String(index)}`;
+  const recorded = (script: string): string =>
+    `echo "$$ $(sed 's/^.*) //' /proc/$$/stat | cut -d' ' -f20)" >> "${join(base, 'pids')}"; exec ${script}`;
   const command = (index: number, script: string): SequenceCommand => ({
     ref: ref(index),
     timeoutSeconds: 120,
-    argv: ['sh', '-c', script],
+    argv: ['sh', '-c', script.startsWith('sleep ') ? recorded(script) : script],
     key: randomBytes(32).toString('hex'),
   });
   const readRequest = (jobRef: string, extra: Partial<DetachedPollRequest> = {}): DetachedPollRequest => ({

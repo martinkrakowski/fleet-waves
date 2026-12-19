@@ -84,7 +84,7 @@ seq_state() {
   if has "$_qd/ended"; then SS=ended; return 0; fi
   if any "$_qd/stop"; then SS=notrun; return 0; fi
   _qn=$(date +%s); SS=notrun
-  if start_ok "$_qs" "$_qn" && [ -n "$_qp" ] && kill -0 "$_qp" 2>/dev/null && [ -r "/proc/$_qp/cmdline" ] && tr "\000" "\n" < "/proc/$_qp/cmdline" | grep -qxF -- "$_qd"; then SS=live
+  if start_ok "$_qs" "$_qn" && [ -n "$_qp" ] && kill -0 "$_qp" 2>/dev/null && holds "$_qp" "$_qd" fleet-gate-seq; then SS=live
   elif [ -z "$_qp" ] && in_grace "$_qs" "$_qn"; then SS=grace; fi
 }
 odd() { [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; }
@@ -93,6 +93,14 @@ has() { [ -f "$1" ] && [ ! -L "$1" ]; }
 # trailing newline is lost).
 marker_is() { has "$1" || return 1; _mw=$(printf '%s\n' "$2" | wc -c); _mz=$(wc -c < "$1" 2>/dev/null) || return 1; [ "$_mw" = "$_mz" ] || return 1; printf '%s\n' "$2" | cmp -s - "$1"; }
 any() { [ -e "$1" ] || [ -L "$1" ]; }
+# holds PID DIR ROLE: the process is one of ours started with exactly this shape: argv[3] is the role name (fleet-gate-job or
+# fleet-gate-seq) and argv[4] is the directory (the shell, -c, the script text, the role name, the directory, ...). The
+# command line is split at its NUL bytes; a text that merely mentions the directory never matches.
+holds() {
+  [ -r "/proc/$1/cmdline" ] || return 1
+  _hx=$(tr '\n\000' '\002\001' < "/proc/$1/cmdline" | cut -d "$(printf '\001')" -f4,5)
+  [ "$_hx" = "$(printf '%s\001%s' "$3" "$2")" ]
+}
 # plan_read FILE: the whole shape of a plan, one line "<n> <head> <runid> <worktree>" (n 1 to 20, hex head, a run id,
 # a worktree); sets PN, PH, PR and PW. Anything else, including a count alone, is refused.
 plan_read() {
@@ -140,6 +148,7 @@ export const CLEANED_NAMES: readonly string[] = [
   '_dl',
   '_h',
   '_hh',
+  '_hx',
   '_i',
   '_id',
   '_k',
@@ -166,6 +175,7 @@ export const CLEANED_NAMES: readonly string[] = [
   '_qr',
   '_qs',
   '_qx',
+  '_r',
   '_ref',
   '_rest',
   '_run',
@@ -176,10 +186,12 @@ export const CLEANED_NAMES: readonly string[] = [
   '_st',
   '_sup',
   '_v',
+  'age',
   'ans',
   'argc',
   'base',
   'bs',
+  'capped',
   'code',
   'count',
   'cur',
@@ -188,8 +200,14 @@ export const CLEANED_NAMES: readonly string[] = [
   'dir',
   'dirs',
   'dl',
+  'dm',
+  'dry',
   'ended',
+  'enforce',
+  'ex',
+  'fallback',
   'git',
+  'hasexit',
   'hash',
   'head',
   'i',
@@ -197,10 +215,15 @@ export const CLEANED_NAMES: readonly string[] = [
   'idx',
   'j',
   'k',
+  'keep',
+  'keepit',
   'key',
   'kk',
+  'live',
   'lm',
+  'm',
   'mac',
+  'max',
   'mcount',
   'mdead',
   'mf',
@@ -210,32 +233,44 @@ export const CLEANED_NAMES: readonly string[] = [
   'mstart',
   'myhash',
   'n',
+  'noexit',
   'now',
   'o',
   'oh',
   'oid',
   'owt',
+  'p',
   'pf',
   'pfile',
   'pid',
   'pl',
+  'prefix',
   'ps',
   'py',
   'py3',
   'rc',
   'ref',
+  'refused',
+  'rf',
+  'rmd',
+  'rmnoexit',
   'root',
+  'run',
   'runid',
   'sdead',
   'sdir',
   'secs',
   'seq',
+  'sh',
+  'si',
   'sn',
   'sp',
   'sstart',
   'st',
   'start',
+  'state',
   'sup',
+  'sword',
   't',
   'tail',
   'tmo',
@@ -244,6 +279,7 @@ export const CLEANED_NAMES: readonly string[] = [
   'worktree',
   'wrapper',
   'xx',
+  'young',
 ];
 
 /** The unset line of every script: all names above, then the numbered key names. */
@@ -360,7 +396,7 @@ exit 0`;
  * still runs, or has no pid yet, after the bounded re-scans).
  */
 const SEQUENCE_STOP_FUNCTIONS = String.raw`MISMATCH=0; KILLED=0; LEFT=0; TOTLEFT=0
-cmdline_holds() { [ -r "/proc/$1/cmdline" ] && tr "\000" "\n" < "/proc/$1/cmdline" | grep -qxF -- "$2"; }
+cmdline_holds() { case $2 in *-c900) _r=fleet-gate-seq;; *) _r=fleet-gate-job;; esac; holds "$1" "$2" "$_r"; }
 live_dir() { _ld=$1
   has "$_ld/pid" || return 1
   _lp=$(marker "$_ld/pid") || return 1

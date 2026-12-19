@@ -9,7 +9,9 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
+import * as detachedModule from '../DetachedGateJobs.helper.js';
 import { DetachedGateJobs, POLL_SCRIPT } from '../DetachedGateJobs.helper.js';
+import * as sequenceModule from '../GateSequence.helper.js';
 import { CLEANED_NAMES } from '../GateSequence.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 
@@ -32,26 +34,35 @@ describe('DetachedGateJobs clean variables', () => {
   });
 
   it('lists every name the scripts assign', () => {
+    const scripts = Object.entries({ ...detachedModule, ...sequenceModule })
+      .filter(([name, value]) => name.endsWith('_SCRIPT') && typeof value === 'string')
+      .map(([name, value]) => [name, value as string] as const);
+    expect(scripts.length).toBeGreaterThanOrEqual(7);
     const assigned = new Set<string>();
-    for (const line of POLL_SCRIPT.split('\n')) {
-      if (line.trimStart().startsWith('#') || line.startsWith('unset ')) {
-        continue;
-      }
-      for (const match of line.matchAll(/(?:^|[\s;&|({"'])([A-Za-z_][A-Za-z0-9_]*)=(?!=)/g)) {
-        assigned.add(match[1] ?? '');
-      }
-      for (const match of line.matchAll(/\bread\s+(?:-r\s+)?((?:[A-Za-z_]\w*[ \t]*)+)/g)) {
-        for (const name of (match[1] ?? '').trim().split(/\s+/)) {
-          assigned.add(name);
+    for (const [name, script] of scripts) {
+      // Every exported script starts with the shared line.
+      expect(script.startsWith(`unset ${CLEANED_NAMES.join(' ')}\nset +a\n`), name).toBe(true);
+      for (const line of script.split('\n')) {
+        if (line.trimStart().startsWith('#') || line.startsWith('unset ')) {
+          continue;
+        }
+        for (const match of line.matchAll(/(?:^|[\s;&|({"'])([A-Za-z_][A-Za-z0-9_]*)=(?!=)/g)) {
+          assigned.add(match[1] ?? '');
+        }
+        for (const match of line.matchAll(/\bread\s+(?:-r\s+)?((?:[A-Za-z_]\w*[ \t]*)+)/g)) {
+          for (const variable of (match[1] ?? '').trim().split(/\s+/)) {
+            assigned.add(variable);
+          }
+        }
+        for (const match of line.matchAll(/\bfor\s+(\w+)\s+in\b/g)) {
+          assigned.add(match[1] ?? '');
         }
       }
-      for (const match of line.matchAll(/\bfor\s+(\w+)\s+in\b/g)) {
-        assigned.add(match[1] ?? '');
-      }
     }
+    // IFS and the throwaway name `_` are not read from the environment by the shell.
     assigned.delete('IFS');
+    assigned.delete('_');
     expect([...assigned].filter((name) => !CLEANED_NAMES.includes(name)).sort()).toEqual([]);
-    expect(POLL_SCRIPT.startsWith(`unset ${CLEANED_NAMES.join(' ')}\nset +a\n`)).toBe(true);
   });
 
   it('starts from a clean set of variables', async () => {
