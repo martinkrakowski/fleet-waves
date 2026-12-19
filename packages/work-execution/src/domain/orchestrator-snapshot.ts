@@ -1658,11 +1658,10 @@ function isStoppableState(state: string): state is OrchestratorStoppableState {
 
 const MISSING_RUN_FACT = Symbol('missing-run-fact');
 
-/** Reads and optionally snapshots one own data fact without invoking an accessor. */
+/** Reads one own data fact from a frozen snapshot without invoking an accessor. */
 function readRunFact(
   run: SnapshotRecord,
   key: string,
-  isProxy?: IsProxy,
 ): unknown | typeof MISSING_RUN_FACT {
   const read = readOwnStringDataProperties(run, [key]);
   if (!read.ok) {
@@ -1672,45 +1671,46 @@ function readRunFact(
   if (property === undefined || !property.enumerable) {
     return MISSING_RUN_FACT;
   }
-  if (isProxy === undefined) {
-    return property.value;
-  }
-  const snapshot = snapshotPlainData(property.value, isProxy, ORCHESTRATOR_ITEM_LIMITS);
-  return snapshot.ok ? snapshot.value : MISSING_RUN_FACT;
+  return property.value;
 }
 
 /**
  * Decides whether a run is stuck. The state check comes first: a run outside
  * the stoppable states is waiting. Every time fact is then required to be a
  * bounded whole minute count; an unknown fact is never treated as success.
- * An injected detector enables the same hostile-input boundary as the
- * builder; the one-argument form is for an already validated snapshot run.
+ * With an injected detector, the complete run is validated and copied into
+ * one frozen record before any fact is read, so a prototype-polluting key
+ * refuses the run and an optional accessor reads as absent. The one-argument
+ * form is for an already validated snapshot run.
  */
 export function orchestratorRunStuck(
   run: unknown,
   isProxy?: IsProxy,
 ): OrchestratorRunStuck {
   try {
-    if (typeof run !== 'object' || run === null) {
-      return 'unknown';
+    let record: SnapshotRecord;
+    if (isProxy === undefined) {
+      if (typeof run !== 'object' || run === null || !BUILT_RUNS.has(run)) {
+        return 'unknown';
+      }
+      record = run as SnapshotRecord;
+    } else {
+      const prepared = prepareItemSnapshot(run, isProxy);
+      if (prepared.kind !== 'ok') {
+        return 'unknown';
+      }
+      record = prepared.value.value;
     }
-    if (isProxy === undefined && !BUILT_RUNS.has(run)) {
-      return 'unknown';
-    }
-    if (isProxy !== undefined && (typeof isProxy !== 'function' || isProxy(run) !== false)) {
-      return 'unknown';
-    }
-    const record = run as SnapshotRecord;
-    const state = readRunFact(record, 'state', isProxy);
+    const state = readRunFact(record, 'state');
     if (typeof state !== 'string') {
       return 'unknown';
     }
     if (!isStoppableState(state)) {
       return 'waiting';
     }
-    const minutesInState = readRunFact(record, 'minutesInState', isProxy);
-    const stageLimitMinutes = readRunFact(record, 'stageLimitMinutes', isProxy);
-    const minutesSinceActivity = readRunFact(record, 'minutesSinceActivity', isProxy);
+    const minutesInState = readRunFact(record, 'minutesInState');
+    const stageLimitMinutes = readRunFact(record, 'stageLimitMinutes');
+    const minutesSinceActivity = readRunFact(record, 'minutesSinceActivity');
     if (!isBoundedMinute(minutesInState) || !isBoundedMinute(stageLimitMinutes) || !isBoundedMinute(minutesSinceActivity)) {
       return 'unknown';
     }

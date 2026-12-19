@@ -491,6 +491,22 @@ describe('orchestrator snapshot', () => {
     expect(trapRan).toBe(false);
   });
 
+  it('refuses a prototype-polluting run before deciding whether it is stuck', () => {
+    const polluted = {
+      state: 'running',
+      minutesInState: 91,
+      stageLimitMinutes: 60,
+      minutesSinceActivity: 15,
+    };
+    Object.defineProperty(polluted, '__proto__', {
+      enumerable: true,
+      value: {},
+      configurable: true,
+    });
+
+    expect(stuck(polluted)).toBe('unknown');
+  });
+
   it('carries title, tier text, a closed why code and the review evidence of a unit and renders a receipt as unverified', () => {
     const snapshot = built(input({
       units: [unit({
