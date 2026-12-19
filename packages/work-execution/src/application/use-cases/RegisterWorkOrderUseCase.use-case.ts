@@ -653,6 +653,14 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     if (request.ownedPaths.some((path) => !isNonEmpty(path))) {
       return { outcome: 'rejected', reason: 'Work order owned paths must be non-empty strings' };
     }
+    // Secret-shaped owned paths are refused before the field-naming path
+    // screen so the answer never echoes the field name beside a secret;
+    // the reason stays invalid-request and the value is never in the answer.
+    for (const path of request.ownedPaths) {
+      if (containsAnySecretPattern(path.trim())) {
+        return INVALID_REQUEST;
+      }
+    }
     const normalizedOwnedPaths: string[] = [];
     for (const path of request.ownedPaths) {
       const screened = screenRepoRelativePath(path);

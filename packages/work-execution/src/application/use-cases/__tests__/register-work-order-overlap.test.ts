@@ -701,7 +701,6 @@ describe('RegisterWorkOrderUseCase total input validation', () => {
       { raw: { ...request(), ownedPaths: ['../escape'] }, field: 'ownedPaths' },
       { raw: { ...request(), ownedPaths: ['/absolute'] }, field: 'ownedPaths' },
       { raw: { ...request(), ownedPaths: ['packages//a'] }, field: 'ownedPaths' },
-      { raw: { ...request(), ownedPaths: [`packages/${secret}`] }, field: 'ownedPaths' },
       { raw: { ...request(), prerequisiteWorkOrderIds: sparse }, field: 'prerequisiteWorkOrderIds' },
       { raw: { ...request(), prerequisiteWorkOrderIds: ['a/b'] }, field: 'prerequisiteWorkOrderIds' },
       { raw: { ...request(), taskId: secret }, field: 'taskId' },
@@ -728,6 +727,14 @@ describe('RegisterWorkOrderUseCase total input validation', () => {
       expect(JSON.stringify(result)).not.toContain(secret);
     }
     expect(saved).toEqual([]);
+
+    // Secret-shaped owned paths are refused without field naming: the field
+    // name is never echoed beside a secret and the reason stays invalid-request.
+    const secretPathResult = await useCase.registerWorkOrder(
+      { ...request(), ownedPaths: [`packages/${secret}`] } as never,
+    );
+    expect(secretPathResult).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(JSON.stringify(secretPathResult)).not.toContain(secret);
   });
 
   it('keeps the existing rejections for empty fields, risk and base branch, without echoing values', async () => {
