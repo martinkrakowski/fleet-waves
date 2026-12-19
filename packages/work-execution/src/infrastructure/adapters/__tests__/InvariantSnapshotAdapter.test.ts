@@ -1,7 +1,16 @@
+import { execFileSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import type { CommandExecutorPort, CommandRunResult } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { InvariantSnapshotAdapter, type InvariantSnapshotAdapterOptions } from '../InvariantSnapshotAdapter.adapter.js';
+import { LocalExecutor } from '../LocalExecutor.adapter.js';
+
+/** A chmod 0000 directory is still searchable by root, so the unsearchable-directory regression test runs as non-root only. */
+const itNonRoot = process.getuid?.() === 0 ? it.skip : it;
 
 const RUN_ID = 'c'.repeat(64);
 const NOW_MS = Date.parse('2026-12-02T12:00:00.000Z');
@@ -33,8 +42,12 @@ function driverScript(overrides: { df?: string; worktrees?: string; show?: strin
   };
 }
 
-function gateScript(lines: string): Script {
-  return () => ok(lines);
+function gateScript(lines: string, held = 0): Script {
+  return (argv) => {
+    if (argv[3] === 'fleet-gate-slots') return ok(`held=${held}`);
+    if (argv[3] === 'fleet-gate-list') return ok(lines);
+    return null;
+  };
 }
 
 function build(over: Partial<InvariantSnapshotAdapterOptions> = {}, driver: Script = driverScript()) {
@@ -113,6 +126,110 @@ describe('InvariantSnapshotAdapter probes', () => {
     const { adapter } = build({ hostExecutors: { 'gate-1': gate }, readers: { gatingRuns: async () => [] } });
     expect((await read(adapter)).gatingStalls).toEqual([]);
     expect(gate.calls).toHaveLength(0);
+  });
+
+  it('INV1S: marks a run without a job as waiting for a gate slot when the host has no free slot', async () => {
+    const gate = new FakeExecutor(gateScript('', 8));
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gate },
+      readers: { gatingRuns: async () => gating(1) },
+      gateSlotCount: 8,
+    });
+    const rows = (await read(adapter)).gatingStalls as { jobPresent: boolean; waitingForSlot: boolean }[];
+    expect(rows[0]?.jobPresent).toBe(false);
+    expect(rows[0]?.waitingForSlot).toBe(true);
+  });
+
+  it('INV1S: does not mark a run without a job as waiting while a gate slot is free', async () => {
+    const gate = new FakeExecutor(gateScript('', 3));
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gate },
+      readers: { gatingRuns: async () => gating(1) },
+      gateSlotCount: 8,
+    });
+    const rows = (await read(adapter)).gatingStalls as { jobPresent: boolean; waitingForSlot: boolean }[];
+    expect(rows[0]?.jobPresent).toBe(false);
+    expect(rows[0]?.waitingForSlot).toBe(false);
+  });
+
+  it('INV1S: an unreadable gate-slot state makes the gating reading unavailable, never an empty list', async () => {
+    const gate = new FakeExecutor((argv) => argv[3] === 'fleet-gate-list' ? ok('') : ok('held=weird'));
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gate },
+      readers: { gatingRuns: async () => gating(1) },
+    });
+    expect((await read(adapter)).gatingStalls).toEqual(UNAVAILABLE);
+  });
+
+  it('INV1S: the gate-slot probe runs one argv command and no git, no ssh and no network tool', async () => {
+    const gate = new FakeExecutor(gateScript(''));
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gate },
+      readers: { gatingRuns: async () => gating(1) },
+      gateSlotLockDir: '/tmp/fleet-gate-locks',
+    });
+    await read(adapter);
+    const probes = gate.calls.filter((argv) => argv[3] === 'fleet-gate-slots');
+    expect(probes).toHaveLength(1);
+    expect(probes[0]).toEqual(['sh', '-c', expect.any(String), 'fleet-gate-slots', '/tmp/fleet-gate-locks', '8']);
+    expect(gate.calls.some((argv) => ['git', 'ssh', 'curl', 'wget'].includes(argv[0] ?? ''))).toBe(false);
+  });
+
+  it('INV1S: the slot probe receives only the budget left after the gate-job listing', async () => {
+    let clock = NOW_MS;
+    const gate = new FakeExecutor((argv) => {
+      clock += 60;
+      return argv[3] === 'fleet-gate-slots' ? ok('held=0') : ok('');
+    });
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gate },
+      readers: { gatingRuns: async () => gating(1) },
+      perProbeTimeoutMs: 1_000,
+      nowMs: () => clock,
+    });
+    await read(adapter, 100);
+    expect(gate.calls).toHaveLength(2);
+    const slotCall = gate.calls.findIndex((argv) => argv[3] === 'fleet-gate-slots');
+    const timeout = (gate.options[slotCall] as { timeoutMs: number }).timeoutMs;
+    expect(timeout).toBeGreaterThan(0);
+    expect(timeout).toBeLessThanOrEqual(40);
+  });
+
+  it('INV1S: the probe is not run when the host has no gating runs', async () => {
+    const gate = new FakeExecutor(gateScript(''));
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gate },
+      readers: { gatingRuns: async () => [] },
+    });
+    expect((await read(adapter)).gatingStalls).toEqual([]);
+    expect(gate.calls).toHaveLength(0);
+  });
+
+  itNonRoot('INV1S: a lock directory that exists but cannot be searched is unavailable, never held=0', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'inv1s-lock-dir-'));
+    const lockDir = join(base, 'locks');
+    mkdirSync(lockDir, { mode: 0o700 });
+    // A held slot whose state cannot be read: the lock directory exists but its entries cannot be searched.
+    writeFileSync(join(lockDir, 'fleet-v2-gate-slot.1'), '');
+    chmodSync(lockDir, 0o000);
+    try {
+      // Only the slot probe runs for real (through the production local executor); the listing stays empty.
+      const slots = new LocalExecutor();
+      const gate = new FakeExecutor((argv) => {
+        if (argv[3] === 'fleet-gate-slots') return slots.run(argv, { timeoutMs: 5_000, maxBufferBytes: 64 * 1024 });
+        if (argv[3] === 'fleet-gate-list') return ok('');
+        return null;
+      });
+      const { adapter } = build({
+        hostExecutors: { 'gate-1': gate },
+        readers: { gatingRuns: async () => gating(1) },
+        gateSlotLockDir: lockDir,
+      });
+      expect((await read(adapter)).gatingStalls).toEqual(UNAVAILABLE);
+    } finally {
+      chmodSync(lockDir, 0o700);
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 
   it('is unavailable, never ok, when runs without a gate run id meet an unrelated job on their host', async () => {
@@ -426,6 +543,29 @@ describe('InvariantSnapshotAdapter refusals', () => {
     }
   });
 
+  it('INV1S: refuses an unsafe gate-slot directory or an invalid slot count before spawning', async () => {
+    const executor = new FakeExecutor(driverScript());
+    const base = {
+      executor,
+      driverUnitName: 'fleet-v2-driver.service',
+      worktreeClonePath: '/clone',
+      worktreeLimit: 1,
+      worktreeFilesystemPath: '/pool',
+    };
+    for (const bad of [
+      { gateSlotLockDir: 'relative' },
+      { gateSlotLockDir: '/tmp/../etc' },
+      { gateSlotLockDir: '/tmp/foo..bar' },
+      { gateSlotCount: 0 },
+      { gateSlotCount: 65 },
+      { gateSlotCount: 1.5 },
+    ]) {
+      const adapter = new InvariantSnapshotAdapter({ ...base, ...bad });
+      expect(await adapter.read(1_000)).toEqual({ ok: false, reason: 'unavailable' });
+    }
+    expect(executor.calls).toHaveLength(0);
+  });
+
   it('returns unavailable without spawning when the deadline budget is exhausted', async () => {
     for (const deadline of [0, -5, Number.NaN, Number.POSITIVE_INFINITY, '5' as never]) {
       const { adapter, executor } = build();
@@ -544,31 +684,35 @@ describe('InvariantSnapshotAdapter gate jobs located by key hash', () => {
 
   it('evaluates eleven gating runs, listing only their own job directories', async () => {
     const gate = new FakeExecutor((argv) =>
-      ok(argv.slice(5).map((hash) => `JOB ${hash}-c0 running 1 2 -\n`).join('')),
+      argv[3] === 'fleet-gate-slots'
+        ? ok('held=0')
+        : ok(argv.slice(5).map((hash) => `JOB ${hash}-c0 running 1 2 -\n`).join('')),
     );
     const stalls = (await stallsOf(gate, keyed(11))) as { jobPresent: boolean }[];
     expect(stalls).toHaveLength(11);
     expect(stalls.every((s) => s.jobPresent)).toBe(true);
-    expect(gate.calls).toHaveLength(1);
+    expect(gate.calls).toHaveLength(2);
     expect(gate.calls[0]?.slice(5)).toEqual(keyed(11).map((r) => r.gateKeyHash));
+    expect(gate.calls[1]?.[3]).toBe('fleet-gate-slots');
   });
 
   it('marks a run whose own job directory is missing as without a job', async () => {
-    const gate = new FakeExecutor(() => ok(`JOB ${hashOf(1)}-c0 finished 1 2 -\nJOB ${hashOf(99)}-c0 running 1 2 -\n`));
+    const gate = new FakeExecutor((argv) => argv[3] === 'fleet-gate-slots' ? ok('held=0') : ok(`JOB ${hashOf(1)}-c0 finished 1 2 -\nJOB ${hashOf(99)}-c0 running 1 2 -\n`));
     const stalls = (await stallsOf(gate, keyed(2))) as { jobPresent: boolean }[];
     expect(stalls.map((s) => s.jobPresent)).toEqual([true, false]);
   });
 
   it('does not count a died or timed-out job as present', async () => {
-    const gate = new FakeExecutor(() => ok(`JOB ${hashOf(1)}-c0 died 1 2 -\n`));
+    const gate = new FakeExecutor((argv) => argv[3] === 'fleet-gate-slots' ? ok('held=0') : ok(`JOB ${hashOf(1)}-c0 died 1 2 -\n`));
     expect(((await stallsOf(gate, keyed(1))) as { jobPresent: boolean }[])[0]?.jobPresent).toBe(false);
   });
 
   it('treats a run that stored no gate key as without a job, and lists nothing for it', async () => {
-    const gate = new FakeExecutor(() => ok(''));
+    const gate = new FakeExecutor(() => ok('held=0'));
     const runs = [{ runId: 'r0', gatingSinceIso: '2026-12-02T11:55:00.000Z', gateHost: 'gate-1', gateKeyHash: null }];
     expect(((await stallsOf(gate, runs)) as { jobPresent: boolean }[])[0]?.jobPresent).toBe(false);
-    expect(gate.calls).toHaveLength(0);
+    expect(gate.calls).toHaveLength(1);
+    expect(gate.calls[0]?.[3]).toBe('fleet-gate-slots');
   });
 
   it('is unavailable when the listing is refused (a truncated or failed listing)', async () => {
@@ -582,3 +726,105 @@ describe('InvariantSnapshotAdapter gate jobs located by key hash', () => {
   });
 });
 
+describe('INV1S gate-slot probe script: a lock counts as held by device and inode', () => {
+  /** The probe's own script text, taken from the argv the adapter sends. */
+  async function probeScript(): Promise<string> {
+    const gate = new FakeExecutor(gateScript(''));
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gate },
+      readers: { gatingRuns: async () => gating(1) },
+    });
+    await read(adapter);
+    const probe = gate.calls.find((argv) => argv[3] === 'fleet-gate-slots');
+    expect(probe).toBeDefined();
+    return (probe as readonly string[])[2] as string;
+  }
+
+  /** The kernel's major and minor of a `stat` device number, in the table's hex spelling. */
+  function deviceKey(dev: number): { major: string; minor: string } {
+    const big = BigInt(dev);
+    const major = ((big >> 8n) & 0xfffn) | ((big >> 32n) & ~0xfffn);
+    const minor = (big & 0xffn) | ((big >> 12n) & ~0xffn);
+    return { major: major.toString(16).padStart(2, '0'), minor: minor.toString(16).padStart(2, '0') };
+  }
+
+  function runProbe(script: string, lockDir: string, slots: number, table: string): string {
+    const tableFile = join(lockDir, 'locks.fixture');
+    writeFileSync(tableFile, table);
+    return execFileSync('sh', ['-c', script, 'fleet-gate-slots', lockDir, String(slots), tableFile], { encoding: 'utf8' }).trim();
+  }
+
+  const row = (device: string, ino: number): string => `1: FLOCK  ADVISORY  WRITE 4242 ${device}:${ino} 0 EOF\n`;
+  const otherKind = (kind: string, device: string, ino: number): string => `2: ${kind} ${device}:${ino} 0 EOF\n`;
+
+  it('counts a row of the file\'s own device and inode as held, and a row of another inode as not held', async () => {
+    const script = await probeScript();
+    const lockDir = mkdtempSync(join(tmpdir(), 'inv1s-probe-'));
+    try {
+      const file = join(lockDir, 'fleet-v2-gate-slot.1');
+      writeFileSync(file, '');
+      const { dev, ino } = statSync(file);
+      const { major, minor } = deviceKey(dev);
+      expect(runProbe(script, lockDir, 1, row(`${major}:${minor}`, ino))).toBe('held=1');
+      expect(runProbe(script, lockDir, 1, row(`${major}:${minor}`, ino + 1))).toBe('held=0');
+      expect(runProbe(script, lockDir, 1, '')).toBe('held=0');
+    } finally {
+      rmSync(lockDir, { recursive: true, force: true });
+    }
+  });
+
+  it('answers unknown, never held, for a row of the same inode on another device', async () => {
+    const script = await probeScript();
+    const lockDir = mkdtempSync(join(tmpdir(), 'inv1s-probe-'));
+    try {
+      const file = join(lockDir, 'fleet-v2-gate-slot.1');
+      writeFileSync(file, '');
+      const { dev, ino } = statSync(file);
+      const { major, minor } = deviceKey(dev);
+      const foreign = `${(Number.parseInt(major, 16) + 1).toString(16).padStart(2, '0')}:${minor}`;
+      // A foreign file with the same inode must not count as a held slot, and cannot be ruled out as the same file.
+      expect(runProbe(script, lockDir, 1, row(foreign, ino))).toBe('held=unknown');
+      // The file's own row still wins over a foreign row of the same inode.
+      expect(runProbe(script, lockDir, 1, row(foreign, ino) + row(`${major}:${minor}`, ino))).toBe('held=1');
+      // A foreign device row of an inode that is not the file's is no evidence of anything.
+      expect(runProbe(script, lockDir, 1, row(foreign, ino + 1))).toBe('held=0');
+    } finally {
+      rmSync(lockDir, { recursive: true, force: true });
+    }
+  });
+
+  it('counts only exclusive flock holders: a POSIX record lock, a shared flock and a waiting row are not held slots', async () => {
+    const script = await probeScript();
+    const lockDir = mkdtempSync(join(tmpdir(), 'inv1s-probe-'));
+    try {
+      const file = join(lockDir, 'fleet-v2-gate-slot.1');
+      writeFileSync(file, '');
+      const { dev, ino } = statSync(file);
+      const { major, minor } = deviceKey(dev);
+      const own = `${major}:${minor}`;
+      // A POSIX lock of the same device and inode does not conflict with `flock`: the slot is free.
+      expect(runProbe(script, lockDir, 1, `1: POSIX  ADVISORY  WRITE 4242 ${own}:${ino} 0 EOF\n`)).toBe('held=0');
+      // A shared flock is a read lock, not what the gate takes.
+      expect(runProbe(script, lockDir, 1, `1: FLOCK  ADVISORY  READ  4242 ${own}:${ino} 0 EOF\n`)).toBe('held=0');
+      // A waiting row (`->`) is a waiter, never a holder.
+      expect(runProbe(script, lockDir, 1, `1: -> FLOCK  ADVISORY  WRITE 4242 ${own}:${ino} 0 EOF\n`)).toBe('held=0');
+      // A POSIX row of a foreign device with the same inode says nothing either.
+      expect(runProbe(script, lockDir, 1, otherKind('POSIX  ADVISORY  WRITE 4242', `${(Number.parseInt(major, 16) + 1).toString(16).padStart(2, '0')}:${minor}`, ino))).toBe('held=0');
+      // The exclusive flock row is the only kind that counts, next to the others.
+      expect(
+        runProbe(script, lockDir, 1, `1: POSIX  ADVISORY  WRITE 1 ${own}:${ino} 0 EOF\n` + row(own, ino) + `3: -> FLOCK  ADVISORY  WRITE 9 ${own}:${ino} 0 EOF\n`),
+      ).toBe('held=1');
+    } finally {
+      rmSync(lockDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the whole-pass meaning: the adapter reads held=unknown as an unavailable gating reading', async () => {
+    const gate = new FakeExecutor((argv) => (argv[3] === 'fleet-gate-slots' ? ok('held=unknown') : ok('')));
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gate },
+      readers: { gatingRuns: async () => gating(1) },
+    });
+    expect((await read(adapter)).gatingStalls).toEqual(UNAVAILABLE);
+  });
+});

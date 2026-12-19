@@ -72,6 +72,10 @@ const RUNTIME_ONLY = new Set([
   "FLEET_DOCTOR_NTFY_ENDPOINT",
   // Operator probe configuration for `fleet-v2 sentinel invariants` (apps/cli/src/sentinel.ts): read once at the CLI
   // boundary to locate the worktree clone and filesystem; they change no build or test output, so they are not task inputs.
+  // The host gate-slot settings `bin/gate-slot` reads, read once when the sentinel is composed (apps/cli/src/sentinel.ts) so the
+  // INV1 probe counts the same slots; no build or test output depends on them.
+  "FLEET_V2_GATE_SLOTS",
+  "FLEET_V2_GATE_LOCK_DIR",
   "FLEET_SENTINEL_DRIVER_UNIT",
   "FLEET_SENTINEL_GATE_HOST",
   "FLEET_SENTINEL_WORKTREE_CLONE",
