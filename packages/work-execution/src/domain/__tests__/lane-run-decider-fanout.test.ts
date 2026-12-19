@@ -155,6 +155,7 @@ describe('decideFanOutProgress', () => {
             seatIndex: 0,
             phase: 'collected',
             dispatchResult: 'started',
+            head12: 'abcdef012345',
             gate: 'passed',
             gatePassedAtIso: '2026-12-19T10:01:00.000Z',
           }),
@@ -163,6 +164,7 @@ describe('decideFanOutProgress', () => {
             seatIndex: 1,
             phase: 'collected',
             dispatchResult: 'started',
+            head12: 'abcdef012345',
             gate: 'passed',
             gatePassedAtIso: '2026-12-19T10:00:00.000Z',
           }),
@@ -171,6 +173,7 @@ describe('decideFanOutProgress', () => {
             seatIndex: 2,
             phase: 'collected',
             dispatchResult: 'started',
+            head12: 'abcdef012345',
             gate: 'passed',
             gatePassedAtIso: '2026-12-19T10:00:00.000Z',
           }),
@@ -213,6 +216,7 @@ describe('decideFanOutProgress', () => {
       seatIndex: 0,
       phase: 'collected',
       dispatchResult: 'started',
+      head12: 'abcdef012345',
       gate: 'passed',
       gatePassedAtIso: '2026-12-19T10:00:00.000Z',
     });
@@ -241,6 +245,7 @@ describe('decideFanOutProgress', () => {
         collectAttemptIds: [],
         gateAttemptIds: [],
         cancelAttemptIds: ['attempt-loser'],
+        waitReason: 'cancel-cleanup-pending',
         winnerAttemptId: 'attempt-winner',
       },
     });
@@ -271,6 +276,7 @@ describe('decideFanOutProgress', () => {
             seatIndex: 0,
             phase: 'collected',
             dispatchResult: 'started',
+            head12: 'abcdef012345',
             gate: 'passed',
             gatePassedAtIso: '2026-12-19T10:00:00.000Z',
           }),
@@ -333,7 +339,7 @@ describe('decideFanOutProgress', () => {
         }),
         detector,
       ),
-    ).toEqual({ ok: true, decision: { kind: 'wait', reason: 'facts-inconsistent' } });
+    ).toEqual({ ok: true, decision: { kind: 'fan-out-wait', reason: 'candidate-blocked' } });
   });
 
   it('costCeilingReached parks cost-ceiling with no winner and after loser cleanup with a winner, never dispatching or gating', () => {
@@ -353,6 +359,7 @@ describe('decideFanOutProgress', () => {
       seatIndex: 0,
       phase: 'collected',
       dispatchResult: 'started',
+      head12: 'abcdef012345',
       gate: 'passed',
       gatePassedAtIso: '2026-12-19T10:00:00.000Z',
     });
@@ -382,6 +389,7 @@ describe('decideFanOutProgress', () => {
         collectAttemptIds: [],
         gateAttemptIds: [],
         cancelAttemptIds: ['attempt-loser'],
+        waitReason: 'cancel-cleanup-pending',
         winnerAttemptId: 'attempt-winner',
       },
     });
@@ -633,6 +641,7 @@ describe('decideFanOutProgress', () => {
           candidate({
             attemptId: 'attempt-0',
             seatIndex: 0,
+            head12: 'abcdef012345',
             gate: 'passed',
             gatePassedAtIso: 'not-a-date',
           }),
@@ -724,5 +733,244 @@ describe('decideFanOutProgress', () => {
     for (const value of invalidInputs) {
       expect(decideFanOutProgress(value, detector)).toEqual({ ok: false, reason: 'invalid-input' });
     }
+  });
+});
+
+describe('decideFanOutProgress winner eligibility, required keys, time form, rounds and unknown keys', () => {
+  const HEAD = 'abcdef012345';
+
+  function passed(attemptId: string, seatIndex: number, overrides: Partial<FanOutCandidateFact> = {}): FanOutCandidateFact {
+    return candidate({
+      attemptId,
+      seatIndex,
+      phase: 'collected',
+      dispatchResult: 'started',
+      head12: HEAD,
+      gate: 'passed',
+      gatePassedAtIso: '2026-12-19T10:00:00.000Z',
+      ...overrides,
+    });
+  }
+
+  it('never chooses a passed candidate that is not collected, is terminally failed or has no head', () => {
+    const ineligible: readonly Partial<FanOutCandidateFact>[] = [
+      { phase: 'running' },
+      { phase: 'cancelled' },
+      { phase: 'ended' },
+      { gateTerminalFailed: true },
+      { head12: null },
+    ];
+    for (const overrides of ineligible) {
+      const result = decideFanOutProgress(
+        input({
+          state: 'gating',
+          fanOutCandidates: [
+            passed('attempt-0', 0, overrides),
+            candidate({ attemptId: 'attempt-1', seatIndex: 1, phase: 'running', dispatchResult: 'started' }),
+          ],
+        }),
+        detector,
+      );
+      expect(result.ok && result.decision.kind === 'fan-out-progress' ? result.decision.winnerAttemptId : null).toBeNull();
+    }
+
+    // The eligible candidate wins even when an ineligible one passed earlier.
+    expect(
+      decideFanOutProgress(
+        input({
+          state: 'gating',
+          fanOutCandidates: [
+            passed('attempt-early', 0, { head12: null, gatePassedAtIso: '2026-12-19T09:00:00.000Z' }),
+            passed('attempt-late', 1, { gatePassedAtIso: '2026-12-19T11:00:00.000Z' }),
+          ],
+        }),
+        detector,
+      ),
+    ).toEqual({
+      ok: true,
+      decision: {
+        kind: 'fan-out-progress',
+        dispatchAttemptIds: [],
+        collectAttemptIds: [],
+        gateAttemptIds: [],
+        cancelAttemptIds: [],
+        winnerAttemptId: 'attempt-late',
+      },
+    });
+  });
+
+  it('refuses a stored winner that is not collected, is terminally failed or has no head as invalid-input', () => {
+    const ineligible: readonly Partial<FanOutCandidateFact>[] = [
+      { phase: 'running' },
+      { phase: 'cancelled' },
+      { gateTerminalFailed: true },
+      { head12: null },
+    ];
+    for (const overrides of ineligible) {
+      expect(
+        decideFanOutProgress(
+          input({
+            state: 'gating',
+            fanOutWinnerAttemptId: 'attempt-0',
+            fanOutCandidates: [
+              passed('attempt-0', 0, overrides),
+              candidate({ attemptId: 'attempt-1', seatIndex: 1, phase: 'cancelled', cancellationCleanup: 'complete' }),
+            ],
+          }),
+          detector,
+        ),
+      ).toEqual({ ok: false, reason: 'invalid-input' });
+    }
+  });
+
+  it('requires the fanOutWinnerAttemptId key: an absent key is invalid-input and an explicit null is stated', () => {
+    const withoutKey = input();
+    delete withoutKey['fanOutWinnerAttemptId'];
+    expect(decideFanOutProgress(withoutKey, detector)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(decideFanOutProgress(input({ fanOutWinnerAttemptId: undefined }), detector)).toEqual({
+      ok: false,
+      reason: 'invalid-input',
+    });
+    expect(decideFanOutProgress(input({ fanOutWinnerAttemptId: null }), detector).ok).toBe(true);
+  });
+
+  it('accepts gatePassedAtIso only in the strict UTC ISO form', () => {
+    const accepted = ['2026-12-19T10:00:00Z', '2026-12-19T10:00:00.000Z', '2026-12-19T10:00:00.123456Z'];
+    const refusedForms = [
+      '2026-12-19T10:00:00',
+      '2026-12-19T10:00:00+02:00',
+      '2026-12-19T10:00:00-05:00',
+      '2026-12-19 10:00:00Z',
+      '2026-12-19T10:00Z',
+      '2026-12-19T10:00:00z',
+      '2026-12-19T10:00:00.Z',
+      '2026-12-19T10:00:00Zjunk',
+      '2026-02-31T10:00:00Z',
+      'Sat, 19 Dec 2026 10:00:00 GMT',
+    ];
+    for (const gatePassedAtIso of accepted) {
+      const result = decideFanOutProgress(
+        input({ state: 'gating', fanOutCandidates: [passed('attempt-0', 0, { gatePassedAtIso }), passed('attempt-1', 1, { gatePassedAtIso })] }),
+        detector,
+      );
+      expect(result.ok).toBe(true);
+    }
+    for (const gatePassedAtIso of refusedForms) {
+      expect(
+        decideFanOutProgress(
+          input({ state: 'gating', fanOutCandidates: [passed('attempt-0', 0, { gatePassedAtIso }), passed('attempt-1', 1)] }),
+          detector,
+        ),
+      ).toEqual({ ok: false, reason: 'invalid-input' });
+    }
+  });
+
+  it('answers facts-inconsistent when a candidate round differs from the run round', () => {
+    expect(
+      decideFanOutProgress(
+        input({
+          fanOutCandidates: [
+            candidate({ attemptId: 'attempt-0', seatIndex: 0, round: 1 }),
+            candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+          ],
+        }),
+        detector,
+      ),
+    ).toEqual({ ok: true, decision: { kind: 'wait', reason: 'facts-inconsistent' } });
+    // A winner on the wrong round is not chosen either.
+    expect(
+      decideFanOutProgress(
+        input({
+          state: 'gating',
+          fanOutCandidates: [passed('attempt-0', 0, { round: 1 }), passed('attempt-1', 1)],
+        }),
+        detector,
+      ),
+    ).toEqual({ ok: true, decision: { kind: 'wait', reason: 'facts-inconsistent' } });
+  });
+
+  it('refuses an unknown root key with its own reason and still reports polluting keys as hostile-input', () => {
+    expect(decideFanOutProgress(input({ candidates: [] }), detector)).toEqual({ ok: false, reason: 'unknown-key' });
+    expect(decideFanOutProgress(input({ extra: 1 }), detector)).toEqual({ ok: false, reason: 'unknown-key' });
+    expect(decideFanOutProgress(input({ isProxy: true }), detector)).toEqual({ ok: false, reason: 'unknown-key' });
+    expect(
+      decideFanOutProgress(JSON.parse('{"state":"ready","__proto__":{"x":1}}') as unknown, detector),
+    ).toEqual({ ok: false, reason: 'hostile-input' });
+    // A known key set stays accepted, with or without the optional budget.
+    const withoutBudget = input();
+    delete withoutBudget['fanOutBudgetUsd'];
+    expect(decideFanOutProgress(withoutBudget, detector).ok).toBe(true);
+  });
+
+  it('gives each wait that has no bound of its own a closed reason', () => {
+    const waits = (candidates: readonly FanOutCandidateFact[], state = 'gating', winner: string | null = null): unknown =>
+      decideFanOutProgress(input({ state, fanOutWinnerAttemptId: winner, fanOutCandidates: candidates }), detector);
+    const blocked = (id: string, seat: number): FanOutCandidateFact =>
+      candidate({ attemptId: id, seatIndex: seat, phase: 'blocked', dispatchResult: 'started' });
+
+    expect(waits([blocked('attempt-0', 0), blocked('attempt-1', 1)])).toEqual({
+      ok: true,
+      decision: { kind: 'fan-out-wait', reason: 'candidate-blocked' },
+    });
+    expect(
+      waits([
+        candidate({ attemptId: 'attempt-0', seatIndex: 0, phase: 'collected', dispatchResult: 'started', gate: 'unknown' }),
+        candidate({ attemptId: 'attempt-1', seatIndex: 1, phase: 'collected', dispatchResult: 'started', gate: 'failed' }),
+      ]),
+    ).toEqual({ ok: true, decision: { kind: 'fan-out-wait', reason: 'gate-unknown' } });
+    expect(
+      waits([
+        candidate({ attemptId: 'attempt-0', seatIndex: 0, phase: 'collected', dispatchResult: 'started', gate: 'congested' }),
+        candidate({ attemptId: 'attempt-1', seatIndex: 1, phase: 'collected', dispatchResult: 'started', gate: 'failed' }),
+      ]),
+    ).toEqual({ ok: true, decision: { kind: 'fan-out-wait', reason: 'gate-congested' } });
+    expect(
+      waits([
+        candidate({ attemptId: 'attempt-0', seatIndex: 0, phase: 'prepared', dispatchResult: 'started' }),
+        candidate({ attemptId: 'attempt-1', seatIndex: 1, phase: 'collected', dispatchResult: 'started', gate: 'failed' }),
+      ]),
+    ).toEqual({ ok: true, decision: { kind: 'fan-out-wait', reason: 'dispatch-started-unconfirmed' } });
+    expect(
+      waits(
+        [passed('attempt-0', 0), candidate({ attemptId: 'attempt-1', seatIndex: 1, phase: 'cancelled', cancellationCleanup: 'complete' })],
+        'collecting',
+        'attempt-0',
+      ),
+    ).toEqual({ ok: true, decision: { kind: 'fan-out-wait', reason: 'winner-awaiting-gating' } });
+    expect(
+      waits(
+        [passed('attempt-0', 0), candidate({ attemptId: 'attempt-1', seatIndex: 1, phase: 'cancelled', cancellationCleanup: 'pending' })],
+        'gating',
+        'attempt-0',
+      ),
+    ).toEqual({
+      ok: true,
+      decision: {
+        kind: 'fan-out-progress',
+        dispatchAttemptIds: [],
+        collectAttemptIds: [],
+        gateAttemptIds: [],
+        cancelAttemptIds: ['attempt-1'],
+        winnerAttemptId: 'attempt-0',
+        waitReason: 'cancel-cleanup-pending',
+      },
+    });
+    // A loser that still has to be cancelled is an action, not a wait.
+    const action = waits(
+      [passed('attempt-0', 0), candidate({ attemptId: 'attempt-1', seatIndex: 1, phase: 'running', dispatchResult: 'started' })],
+      'gating',
+      'attempt-0',
+    );
+    expect(action).toEqual({
+      ok: true,
+      decision: {
+        kind: 'fan-out-progress',
+        dispatchAttemptIds: [],
+        collectAttemptIds: [],
+        gateAttemptIds: [],
+        cancelAttemptIds: ['attempt-1'],
+        winnerAttemptId: 'attempt-0',
+      },
+    });
   });
 });
