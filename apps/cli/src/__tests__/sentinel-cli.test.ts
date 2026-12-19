@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { types } from 'node:util';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DiagnoseInvariantFailureUseCase,
   FindingsLogJsonlAdapter,
@@ -435,12 +435,10 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
       await seedRun(stateDir, 'wo-gating-slot', [{ state: 'gating', at: minutesAgo(runAge) }]);
       const c = capture();
       // The gate-job listing reads `$HOME/.local/state/fleet-v2/gate-jobs`: point it at an empty one, never the real one.
-      const previousHome = process.env.HOME;
-      const previousState = process.env.XDG_STATE_HOME;
       const home = newDir();
       mkdirSync(join(home, '.local', 'state', 'fleet-v2', 'gate-jobs'), { recursive: true, mode: 0o700 });
-      process.env.HOME = home;
-      delete process.env.XDG_STATE_HOME;
+      vi.stubEnv('HOME', home);
+      vi.stubEnv('XDG_STATE_HOME', '');
       try {
         await sentinelCommand(['invariants'], c.io, {
           stateDir,
@@ -455,10 +453,7 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
           },
         });
       } finally {
-        if (previousHome === undefined) delete process.env.HOME;
-        else process.env.HOME = previousHome;
-        if (previousState === undefined) delete process.env.XDG_STATE_HOME;
-        else process.env.XDG_STATE_HOME = previousState;
+        vi.unstubAllEnvs();
       }
       return c;
     }
