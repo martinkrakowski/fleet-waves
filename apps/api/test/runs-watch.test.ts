@@ -390,7 +390,7 @@ describe("GET /v1/runs/:id/watch", () => {
     expect((await envelopeOf(rejected)).code).toBe("UNAVAILABLE");
   });
 
-  it("a port that never answers is cut off at the deadline and later calls still drain", async () => {
+  it("a port that never answers is cut off at the deadline with reason timeout and later calls still drain", async () => {
     configureApi("read", "watch-timeout");
     let rejectLate: ((reason: unknown) => void) | undefined;
     const pending = new Promise<WatchLaneRunResult>((_resolve, reject) => {
@@ -407,7 +407,7 @@ describe("GET /v1/runs/:id/watch", () => {
     expect(timedOutBody.result).toEqual({
       outcome: "unavailable",
       exitCode: 1,
-      reason: "transport-error",
+      reason: "timeout",
     });
 
     rejectLate?.(new Error("late rejection"));
@@ -424,5 +424,100 @@ describe("GET /v1/runs/:id/watch", () => {
     const later = await get(`/v1/runs/${RUN_ID}/watch`);
     expect(later.status).toBe(200);
     expect((await envelopeOf(later)).code).toBe("OK");
+  }, 15_000);
+  it("answers only the known keys of each outcome and drops any extra field", async () => {
+    configureApi("read", "watch-known-keys");
+    const extra = { extra: "x", path: "/srv/private/host.example" };
+    const cases: readonly {
+      readonly given: Record<string, unknown>;
+      readonly status: number;
+      readonly code: string;
+      readonly expected: Record<string, unknown>;
+    }[] = [
+      {
+        given: { outcome: "ok", exitCode: 0, lines: ["a"], nextCursor: 1, eof: true, redactedCount: 0, ...extra },
+        status: 200,
+        code: "OK",
+        expected: { outcome: "ok", exitCode: 0, lines: ["a"], nextCursor: 1, eof: true, redactedCount: 0 },
+      },
+      {
+        given: { outcome: "refused", exitCode: 1, reasonCode: "invalid-cursor", ...extra },
+        status: 400,
+        code: "INVALID_REQUEST",
+        expected: { outcome: "refused", exitCode: 1, reasonCode: "invalid-cursor" },
+      },
+      {
+        given: { outcome: "not-found", exitCode: 1, ...extra },
+        status: 404,
+        code: "NOT_FOUND",
+        expected: { outcome: "not-found", exitCode: 1 },
+      },
+      {
+        given: { outcome: "cursor-expired", exitCode: 1, earliestCursor: 4, ...extra },
+        status: 410,
+        code: "CURSOR_EXPIRED",
+        expected: { outcome: "cursor-expired", exitCode: 1, earliestCursor: 4 },
+      },
+      {
+        given: { outcome: "unavailable", exitCode: 1, reason: "unreadable", ...extra },
+        status: 503,
+        code: "UNAVAILABLE",
+        expected: { outcome: "unavailable", exitCode: 1, reason: "unreadable" },
+      },
+      {
+        given: { outcome: "budget-exhausted", exitCode: 1, ...extra },
+        status: 429,
+        code: "RATE_LIMITED",
+        expected: { outcome: "budget-exhausted", exitCode: 1 },
+      },
+    ];
+    for (const { given, status, code, expected } of cases) {
+      configureWatchCall(async () => given as unknown as WatchLaneRunResult);
+      const response = await get(`/v1/runs/${RUN_ID}/watch`);
+      expect(response.status, String(given.outcome)).toBe(status);
+      const body = await envelopeOf(response);
+      expect(body.code, String(given.outcome)).toBe(code);
+      expect(body.result, String(given.outcome)).toStrictEqual(expected);
+      expect(JSON.stringify(body)).not.toContain("host.example");
+    }
+  });
+
+  it("allows one read in flight per caller and run: a second read of the same run is refused while the first has not settled", async () => {
+    configureApi("read", "watch-in-flight");
+    let calls = 0;
+    let settleFirst: ((result: WatchLaneRunResult) => void) | undefined;
+    const first = new Promise<WatchLaneRunResult>((resolve) => {
+      settleFirst = resolve;
+    });
+    configureWatchCall(async (request) => {
+      calls += 1;
+      if (calls === 1) {
+        return first;
+      }
+      void request;
+      return { outcome: "ok", exitCode: 0, lines: [], nextCursor: 0, eof: true, redactedCount: 0 };
+    });
+
+    // The first read is abandoned at the deadline but its port call stays open.
+    const timedOut = await get(`/v1/runs/${RUN_ID}/watch`);
+    expect(timedOut.status).toBe(503);
+    expect((await envelopeOf(timedOut)).result).toEqual({ outcome: "unavailable", exitCode: 1, reason: "timeout" });
+
+    const refused = await get(`/v1/runs/${RUN_ID}/watch`);
+    expect(refused.status).toBe(429);
+    expect((await envelopeOf(refused)).result).toEqual({ outcome: "budget-exhausted", exitCode: 1 });
+    expect(calls).toBe(1);
+
+    // Another run of the same caller is not held by it.
+    const other = await get(`/v1/runs/${UNKNOWN_RUN_ID}/watch`);
+    expect(other.status).toBe(200);
+    expect(calls).toBe(2);
+
+    // Once the first read settles, the same run can be read again.
+    settleFirst?.({ outcome: "ok", exitCode: 0, lines: [], nextCursor: 0, eof: true, redactedCount: 0 });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const again = await get(`/v1/runs/${RUN_ID}/watch`);
+    expect(again.status).toBe(200);
+    expect(calls).toBe(3);
   }, 15_000);
 });

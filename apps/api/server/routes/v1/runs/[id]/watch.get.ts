@@ -151,6 +151,20 @@ const TRANSPORT_UNAVAILABLE = {
   reason: "transport-error",
 } as const;
 
+/** The deadline passed before the read answered: a different cause than a transport error. */
+const TIMEOUT_UNAVAILABLE = {
+  outcome: "unavailable",
+  exitCode: 1,
+  reason: "timeout",
+} as const;
+
+/**
+ * The reads still in flight, one key per caller and run. A read the deadline
+ * abandoned stays here until the port settles it, so a caller cannot stack
+ * further reads of the same run behind one that has not answered.
+ */
+const readsInFlight = new Set<string>();
+
 // GET /v1/runs/:id/watch - one bounded, redacted read of a lane run's output.
 // The route owns only HTTP validation, caller budget and the response deadline;
 // stream access and sanitization stay in the work use case.
@@ -200,7 +214,8 @@ export default defineEventHandler(async (event) => {
       cursor = parsedCursor;
     }
 
-    if (!chargeCaller(presentedToken(event).tokenId)) {
+    const tokenId = presentedToken(event).tokenId;
+    if (!chargeCaller(tokenId)) {
       setResponseStatus(event, 429);
       return envelope(operationId, "RATE_LIMITED", {
         outcome: "budget-exhausted",
@@ -208,13 +223,26 @@ export default defineEventHandler(async (event) => {
       });
     }
 
+    const readKey = `${tokenId}\u0000${runId}`;
+    if (readsInFlight.has(readKey)) {
+      setResponseStatus(event, 429);
+      return envelope(operationId, "RATE_LIMITED", {
+        outcome: "budget-exhausted",
+        exitCode: 1,
+      });
+    }
+    readsInFlight.add(readKey);
+
     const request = cursor === undefined ? { runId } : { runId, cursor };
     const portCall = Promise.resolve()
       .then(() => workComposition().watchLaneRun.watchLaneRun(request))
       .then(
         (result) => ({ kind: "result" as const, result }),
         (error: unknown) => ({ kind: "error" as const, error }),
-      );
+      )
+      .finally(() => {
+        readsInFlight.delete(readKey);
+      });
 
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -228,7 +256,7 @@ export default defineEventHandler(async (event) => {
 
       if (raced.kind === "timeout") {
         setResponseStatus(event, 503);
-        return envelope(operationId, "UNAVAILABLE", TRANSPORT_UNAVAILABLE);
+        return envelope(operationId, "UNAVAILABLE", TIMEOUT_UNAVAILABLE);
       }
       if (raced.kind === "error") {
         const mapping = mapWorkError(raced.error);
