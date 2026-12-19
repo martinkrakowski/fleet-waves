@@ -293,6 +293,34 @@ const MILLISECONDS_PER_DAY = 86_400_000;
 const MAX_METRICS_COUNT = 1_000_000;
 const MAX_METRICS_MINUTES = 10_000_000;
 
+/**
+ * The one place a list's ids are made unique. A list whose duplicate would be
+ * counted twice by an aggregate (journal entries, runs, replay estimates) is
+ * `refuse`d with the path of the second occurrence; a list the brief says is
+ * counted once (starts, wave-1 work orders) is `count-once`. Linear in the
+ * list length.
+ */
+function uniqueIds(
+  ids: readonly string[],
+  policy: 'refuse' | 'count-once',
+  pathOf: (index: number) => string,
+): { readonly ok: true; readonly ids: readonly string[] } | WorkOrderingMetricsRefusal {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (let index = 0; index < ids.length; index += 1) {
+    const id = ids[index] as string;
+    if (seen.has(id)) {
+      if (policy === 'refuse') {
+        return invalid(pathOf(index));
+      }
+      continue;
+    }
+    seen.add(id);
+    unique.push(id);
+  }
+  return { ok: true, ids: unique };
+}
+
 function finiteOrNull(value: number | null): number | null {
   return value !== null && Number.isFinite(value) ? value : null;
 }
@@ -530,7 +558,7 @@ export function deriveWorkOrderingComparison(input: unknown, isProxy: IsProxy): 
     if (wavesValue.length > MAX_METRICS_STARTS) {
       return tooLarge('suggestion.waves');
     }
-    const wave1WorkOrderIds = new Set<string>();
+    const wave1Ids: string[] = [];
     let wave1Count = 0;
     for (let index = 0; index < wavesValue.length; index += 1) {
       const path = `suggestion.waves[${index}]`;
@@ -561,10 +589,15 @@ export function deriveWorkOrderingComparison(input: unknown, isProxy: IsProxy): 
         return invalid(`${path}.position`);
       }
       if (waveNumber.value === 1) {
-        wave1WorkOrderIds.add(workOrderId.value);
+        wave1Ids.push(workOrderId.value);
       }
     }
     // Unique ids: a work order listed twice in wave 1 is one unit.
+    const wave1Unique = uniqueIds(wave1Ids, 'count-once', () => 'suggestion.waves');
+    if (!wave1Unique.ok) {
+      return wave1Unique;
+    }
+    const wave1WorkOrderIds = new Set(wave1Unique.ids);
     wave1Count = wave1WorkOrderIds.size;
 
     const startsValue = root['starts'];
@@ -637,19 +670,21 @@ export function deriveWorkOrderingComparison(input: unknown, isProxy: IsProxy): 
       idleObservations = parsed;
     }
 
-    const seen = new Set<string>();
-    const startedWorkOrderIds: string[] = [];
+    const windowStarts = starts.filter(
+      (start) => suggestionRecordedAt.ms < start.startedAtMs && start.startedAtMs <= nowIso.ms,
+    );
+    const uniqueStarts = uniqueIds(
+      windowStarts.map((start) => start.workOrderId),
+      'count-once',
+      () => 'starts',
+    );
+    if (!uniqueStarts.ok) {
+      return uniqueStarts;
+    }
+    const startedWorkOrderIds: string[] = [...uniqueStarts.ids];
     let inWave1Count = 0;
-    for (const start of starts) {
-      if (!(suggestionRecordedAt.ms < start.startedAtMs && start.startedAtMs <= nowIso.ms)) {
-        continue;
-      }
-      if (seen.has(start.workOrderId)) {
-        continue;
-      }
-      seen.add(start.workOrderId);
-      startedWorkOrderIds.push(start.workOrderId);
-      if (wave1WorkOrderIds.has(start.workOrderId)) {
+    for (const id of startedWorkOrderIds) {
+      if (wave1WorkOrderIds.has(id)) {
         inWave1Count += 1;
       }
     }
@@ -916,6 +951,15 @@ export function deriveWorkOrderingMetricsReport(input: unknown, isProxy: IsProxy
       });
     }
 
+    const uniqueEntries = uniqueIds(
+      entries.map((entry) => entry.recordId),
+      'refuse',
+      (index) => `journalEntries[${index}].recordId`,
+    );
+    if (!uniqueEntries.ok) {
+      return uniqueEntries;
+    }
+
     const runsValue = root['runs'];
     if (!Array.isArray(runsValue)) {
       return invalid('.runs');
@@ -988,8 +1032,16 @@ export function deriveWorkOrderingMetricsReport(input: unknown, isProxy: IsProxy
       });
     }
 
+    const uniqueRuns = uniqueIds(
+      runs.map((run) => run.runId),
+      'refuse',
+      (index) => `runs[${index}].runId`,
+    );
+    if (!uniqueRuns.ok) {
+      return uniqueRuns;
+    }
+
     const replayedValue = root['replayedIdleEstimates'];
-    const seenEstimateIds = new Set<string>();
     const replayedEstimates: { readonly comparisonId: string; readonly replayedIdleSlotMinutes: number }[] = [];
     if (replayedValue !== undefined) {
       if (!Array.isArray(replayedValue)) {
@@ -1013,15 +1065,20 @@ export function deriveWorkOrderingMetricsReport(input: unknown, isProxy: IsProxy
         if (!minutes.ok) {
           return minutes;
         }
-        if (seenEstimateIds.has(comparisonId.value)) {
-          return invalid(`${path}.comparisonId`);
-        }
-        seenEstimateIds.add(comparisonId.value);
         replayedEstimates.push({
           comparisonId: comparisonId.value,
           replayedIdleSlotMinutes: minutes.value,
         });
       }
+    }
+
+    const uniqueEstimates = uniqueIds(
+      replayedEstimates.map((estimate) => estimate.comparisonId),
+      'refuse',
+      (index) => `replayedIdleEstimates[${index}].comparisonId`,
+    );
+    if (!uniqueEstimates.ok) {
+      return uniqueEstimates;
     }
 
     const thresholdsValue = root['thresholds'];

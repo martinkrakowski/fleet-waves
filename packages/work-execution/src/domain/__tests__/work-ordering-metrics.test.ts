@@ -930,6 +930,97 @@ describe('deriveWorkOrderingMetricsReport', () => {
       });
     });
 
+    it('refuses a duplicate id in every list that carries one and counts the count-once lists once', () => {
+      const refused = (input: unknown, path: string): void => {
+        expect(deriveWorkOrderingMetricsReport(input, isProxy)).toMatchObject({
+          ok: false,
+          reason: 'invalid-input',
+          path,
+        });
+      };
+      // Journal entries: one comparison twice would add its replay estimate twice.
+      refused(
+        goodInput({ journalEntries: [comparisonEntry(), comparisonEntry()] }),
+        'journalEntries[1].recordId',
+      );
+      // Pin changes and start attributions are journal entries too.
+      const pin = { kind: 'pin-change', recordId: 'pin-1', recordedAtIso: '2026-12-03T00:00:00.000Z' };
+      refused(goodInput({ journalEntries: [comparisonEntry(), pin, pin] }), 'journalEntries[2].recordId');
+      // Replay estimates.
+      refused(
+        goodInput({
+          replayedIdleEstimates: [
+            { comparisonId: 'cmp-1', replayedIdleSlotMinutes: 30 },
+            { comparisonId: 'cmp-1', replayedIdleSlotMinutes: 30 },
+          ],
+        }),
+        'replayedIdleEstimates[1].comparisonId',
+      );
+      // Runs.
+      refused(
+        goodInput({ runs: [metricRun({ runId: 'run-1' }), metricRun({ runId: 'run-1', workOrderId: 'wo-b' })] }),
+        'runs[1].runId',
+      );
+      // Starts and wave-1 work orders are counted once, as the brief says.
+      const counted = deriveWorkOrderingComparison(
+        comparisonInput({
+          suggestion: {
+            ...suggestion(),
+            waves: [
+              { workOrderId: 'wo-a', wave: 1, position: 1 },
+              { workOrderId: 'wo-a', wave: 1, position: 2 },
+            ],
+          },
+          starts: [
+            { workOrderId: 'wo-a', startedAtIso: '2026-12-02T00:00:00.000Z' },
+            { workOrderId: 'wo-a', startedAtIso: '2026-12-02T01:00:00.000Z' },
+          ],
+        }),
+        isProxy,
+      );
+      expect(counted).toMatchObject({
+        ok: true,
+        comparison: { startedWorkOrderIds: ['wo-a'], inWave1Count: 1, totalStartedCount: 1 },
+        agreementRate: 1,
+      });
+    });
+
+    it('report pin overrides and primary totals read an unreadable journal or runs source as unknown and count a read one', () => {
+      const notRead = (source: string): Record<string, unknown> => ({
+        sources: { journal: 'read', runs: 'read', runJournal: 'read', workOrders: 'read', traces: 'read', [source]: 'not-read' },
+      });
+      const journalOff = deriveWorkOrderingMetricsReport(goodInput(notRead('journal')), isProxy);
+      expect(journalOff).toMatchObject({
+        ok: true,
+        report: {
+          pinOverrides: {
+            pinChangesCount: null,
+            startAttributionsTotal: null,
+            startAttributionsPinned: null,
+            startAttributionsComputed: null,
+          },
+          phase3Gate: { eligible: null },
+        },
+      });
+      for (const source of ['runs', 'runJournal', 'workOrders']) {
+        expect(deriveWorkOrderingMetricsReport(goodInput(notRead(source)), isProxy), source).toMatchObject({
+          ok: true,
+          report: {
+            primary: { mergedCount: null, mergesPerDay: null, baselineMergesPerDay: null, deltaMergesPerDay: null },
+            phase3Gate: { eligible: null },
+          },
+        });
+      }
+      // A read source with nothing in it is a real zero, as the brief says.
+      expect(deriveWorkOrderingMetricsReport(goodInput({ journalEntries: [comparisonEntry()] }), isProxy)).toMatchObject({
+        ok: true,
+        report: {
+          pinOverrides: { pinChangesCount: 0, startAttributionsTotal: 0 },
+          primary: { mergedCount: 1, baselineMergedCount: 1 },
+        },
+      });
+    });
+
     it('accepts suggestion wave and position at the cap and refuses one above it', () => {
       const withWave = (wave: number, position: number): unknown =>
         deriveWorkOrderingComparison(
