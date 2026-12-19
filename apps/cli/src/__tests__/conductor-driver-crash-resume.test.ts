@@ -525,7 +525,10 @@ describe('conductor driver crash and resume at every step boundary', () => {
     } finally {
       rmSync(scenario.dir, { recursive: true, force: true });
     }
-  });
+    // Two full drives over real file stores (the baseline, then the crashed run): the same work as T2 and
+    // T3, which carry the same limit. There is no process start and no wall-time assertion; the default
+    // 5 s only measured how busy the host was.
+  }, 120_000);
 
   it('T6: crash inside dispatch step records started attempt, reconciles on resume, and dispatches once', async () => {
     let dispatchCallCount = 0;

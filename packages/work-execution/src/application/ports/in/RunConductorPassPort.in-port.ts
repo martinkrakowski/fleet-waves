@@ -15,6 +15,13 @@ export const CONDUCTOR_LEASE_MS = 5 * 60 * 1000;
 
 export const CONDUCTOR_MAX_STEPS_PER_RUN = 8;
 
+/**
+ * At most this many runs per pass continue past an admission step that reserved capacity (the
+ * same-pass start). A run beyond it waits for the next pass, as it always did. Runs are served in
+ * the pass's own list order (the run store's order, which the workers share), first come first served.
+ */
+export const CONDUCTOR_MAX_CONTINUED_STARTS_PER_PASS = 6;
+
 export interface RunConductorPassRequest {
   /** The driver process's identity, minted once per process ('driver-' + ULID). */
   readonly holderId: string;
