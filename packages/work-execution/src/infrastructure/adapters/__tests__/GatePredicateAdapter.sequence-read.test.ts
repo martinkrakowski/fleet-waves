@@ -14,17 +14,14 @@ import type {
 import type { LaneDiffCheckPort } from '../../../application/ports/out/LaneDiffCheckPort.out-port.js';
 import type {
   EvaluateGatePredicatesRequest,
-  EvaluateGatePredicatesResult,
   GateJobRecord,
 } from '../../../application/ports/out/GatePredicatePort.out-port.js';
-import type { GateReceiptKey } from '../../../domain/gate-receipt-key.js';
 
 const HEAD = 'a'.repeat(40);
 const BASE = 'b'.repeat(40);
 const JOB_KEY = 'run-settle';
 const KEY_HASH = gateJobKeyHash(JOB_KEY);
 const T0 = 1_700_000_000;
-const SETTLE_RESERVE = 5000;
 
 type ReadScript =
   | { readonly kind: 'finished'; readonly code: number }
