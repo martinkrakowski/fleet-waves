@@ -24,6 +24,7 @@ import { parkedAtIsoOf } from '../../domain/stall-attention.js';
 import {
   PHANTOM_GRACE_MINUTES_DEFAULT,
   PHANTOM_MAX_UNKNOWNS_DEFAULT,
+  PHANTOM_MIN_ABSENTS_DEFAULT,
   decidePhantomRun,
   isPhantomGuardState,
 } from '../../domain/phantom-run-guard.js';
@@ -42,6 +43,7 @@ import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js
 import { parseLaneRunKey } from '../../domain/lane-run-keys.js';
 import {
   CONDUCTOR_LEASE_MS,
+  CONDUCTOR_MAX_CONTINUED_STARTS_PER_PASS,
   CONDUCTOR_MAX_STEPS_PER_RUN,
 } from '../ports/in/RunConductorPassPort.in-port.js';
 import type {
@@ -171,6 +173,12 @@ export interface RunConductorPassDependencies {
     readonly graceMinutes?: number;
     /** Consecutive unknown answers before an attention item is raised; absent reads as 3. */
     readonly maxUnknowns?: number;
+    /**
+     * PF2: how long one batched existence probe may take; a probe that outlasts it
+     * counts as unknown for every requested run (never absent, never a park). Absent
+     * reads as 20000; a value above 300000 is clamped to it.
+     */
+    readonly probeDeadlineMs?: number;
   };
   readonly autoEscalate?: {
     readonly resume: Pick<ResumeLaneRunPort, 'requestResume'>;
@@ -181,6 +189,19 @@ export interface RunConductorPassDependencies {
 
 /** B2: most automatic resumes one pass requests. */
 const AUTO_ESCALATE_MAX_PER_PASS = 10;
+
+/** PF2: the default bound on one batched existence probe. */
+export const PHANTOM_PROBE_DEADLINE_DEFAULT_MS = 20_000;
+/** PF2: the longest probe bound a caller may ask for; a larger value is clamped to it. */
+export const PHANTOM_PROBE_DEADLINE_MAX_MS = 300_000;
+
+/** The probe bound: a positive integer of at most the maximum, else the default. */
+function phantomProbeDeadlineMs(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    return PHANTOM_PROBE_DEADLINE_DEFAULT_MS;
+  }
+  return Math.min(value, PHANTOM_PROBE_DEADLINE_MAX_MS);
+}
 
 const DEFAULT_DISPATCH_STAGGER_MS = 20_000;
 
@@ -195,6 +216,11 @@ function isValidHolderId(value: string): boolean {
 }
 
 /** `nowIso` advanced by the driver lease window, normalised. */
+/** An admission wait that reserved capacity in that very step, taken once per run turn (SAMEPASS-START). */
+function continuesAfterAdmission(step: AdvanceLaneRunResult, alreadyContinued: boolean): boolean {
+  return !alreadyContinued && step.outcome === 'waiting' && step.reason === 'admission' && step.admitted === true;
+}
+
 function leaseUntilIso(nowIso: string): string {
   return new Date(Date.parse(nowIso) + CONDUCTOR_LEASE_MS).toISOString();
 }
@@ -239,6 +265,8 @@ interface PassControl {
   readonly noteKillallHalt: (halted: boolean) => void;
   /** LCY4: true when this pass's pass-start or any per-step read saw the killall marker. */
   readonly sawKillallHalted: () => boolean;
+  /** Claim one of the pass's same-pass starts; false once the pass limit is spent. Check and count are one synchronous step, so concurrent workers never exceed the limit. */
+  readonly claimContinuedStart: () => boolean;
 }
 
 export class RunConductorPassUseCase implements RunConductorPassPort {
@@ -266,10 +294,19 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
   private readonly phantomUnknowns = new Map<string, number>();
 
   /**
+   * PF2: consecutive absent probe answers per run. One absent reading is not a
+   * proof, so the run parks only on the second consecutive one; a definite
+   * answer (or a gap) and a run leaving the live set clear the count.
+   */
+  private readonly phantomAbsents = new Map<string, number>();
+
+  /**
    * PF2: the runs whose recorded worktree is missing. One batched probe per pass
    * covers every active run that records a placement; a run with none is judged
-   * by the grace window alone. Never throws: any failure is `unknown`, which
-   * never parks (it counts toward an attention item after `maxUnknowns`).
+   * by the grace window alone. The probe is bounded by `probeDeadlineMs`: a
+   * probe that throws, answers short or never settles is `unknown`, which never
+   * parks (it counts toward an attention item after `maxUnknowns`). An absent
+   * answer parks only on the second consecutive one.
    */
   private async probePhantomRuns(
     liveRuns: readonly LaneRunRecord[],
@@ -330,11 +367,22 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       const requests = candidates.flatMap((candidate) => (candidate.request === null ? [] : [candidate.request]));
       let answers: readonly unknown[] = [];
       if (requests.length > 0) {
+        // PF2: the probe is bounded. A probe that throws, answers short or never
+        // settles is unknown for every requested run: never absent, never a park.
+        let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-          const probed: unknown = await config.worktreeExistence.probeExistence(requests);
+          const timeout = new Promise<readonly unknown[]>((resolve) => {
+            timer = setTimeout(() => resolve([]), phantomProbeDeadlineMs(config.probeDeadlineMs));
+          });
+          const probed: unknown = await Promise.race([
+            Promise.resolve(config.worktreeExistence.probeExistence(requests)),
+            timeout,
+          ]);
           answers = Array.isArray(probed) && probed.length === requests.length ? probed : [];
         } catch {
           answers = [];
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
         }
       }
       let next = 0;
@@ -358,17 +406,26 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
           graceMinutes: config.graceMinutes ?? PHANTOM_GRACE_MINUTES_DEFAULT,
           priorUnknowns: this.phantomUnknowns.get(runId) ?? 0,
           maxUnknowns: config.maxUnknowns ?? PHANTOM_MAX_UNKNOWNS_DEFAULT,
+          priorAbsents: this.phantomAbsents.get(runId) ?? 0,
+          minAbsents: PHANTOM_MIN_ABSENTS_DEFAULT,
         });
         if (verdict === 'park') {
           parks.add(runId);
           this.phantomUnknowns.delete(runId);
+          this.phantomAbsents.delete(runId);
+        } else if (verdict === 'absent-retry') {
+          this.phantomAbsents.set(runId, (this.phantomAbsents.get(runId) ?? 0) + 1);
+          this.phantomUnknowns.delete(runId);
         } else if (verdict === 'unknown-retry' || verdict === 'unknown-attention') {
           this.phantomUnknowns.set(runId, (this.phantomUnknowns.get(runId) ?? 0) + 1);
+          // A gap breaks the absent streak: an unanswered probe is not an absent one.
+          this.phantomAbsents.delete(runId);
           if (verdict === 'unknown-attention') {
             attention.push({ runId, kind: 'worktree-probe-unknown' });
           }
         } else {
           this.phantomUnknowns.delete(runId);
+          this.phantomAbsents.delete(runId);
         }
       }
       for (const runId of [...this.phantomUnknowns.keys()]) {
@@ -376,8 +433,15 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
           this.phantomUnknowns.delete(runId);
         }
       }
+      for (const runId of [...this.phantomAbsents.keys()]) {
+        if (!live.has(runId)) {
+          this.phantomAbsents.delete(runId);
+        }
+      }
     } catch {
       // Swallowed on purpose: the guard is advisory and the next pass repeats it.
+      // Only the parks of this pass are dropped; the counts of the runs it did
+      // read are left as they are.
       parks.clear();
     }
     return parks;
@@ -564,7 +628,15 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     let stopped = false;
     let haltedSeen = halted;
     let killallHaltedSeen = killallHalted;
+    let continuedStarts = 0;
     const control: PassControl = {
+      claimContinuedStart: (): boolean => {
+        if (continuedStarts >= CONDUCTOR_MAX_CONTINUED_STARTS_PER_PASS) {
+          return false;
+        }
+        continuedStarts += 1;
+        return true;
+      },
       stop: (): void => {
         stopped = true;
       },
@@ -1125,6 +1197,8 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       const steps: AdvanceLaneRunResult[] = [];
       const attention: ConductorAttentionItem[] = [];
       let finished = false;
+      // Set once the turn continued past an admission step that reserved capacity (at most one per turn).
+      let admitContinued = false;
       // Set when this run's lease could not be renewed: stop acting on the run at once.
       let lost: 'lease-held' | 'lease-refused' | null = null;
       // Set when the driver lease is lost or the clock is invalid: end this run's
@@ -1216,6 +1290,12 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
           if (ctx.control.isStopped()) {
             break;
           }
+          continue;
+        }
+        if (continuesAfterAdmission(step, admitContinued) && ctx.control.claimContinuedStart()) {
+          // The reservation was written by this step: the next step (the dispatch) re-reads every gate
+          // above (leases, halt, stop latch) and the run's facts, exactly as any step does.
+          admitContinued = true;
           continue;
         }
         finished = !(step.outcome === 'entered' || step.outcome === 'repaired' || step.outcome === 'acted');

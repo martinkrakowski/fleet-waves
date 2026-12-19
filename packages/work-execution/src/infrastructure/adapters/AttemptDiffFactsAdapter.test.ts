@@ -251,6 +251,24 @@ describe('AttemptDiffFactsAdapter patch measure', () => {
     expect(measureAttemptPatch('').generatedFiles).toEqual([]);
   });
 
+  it('counts only a regular file as a generated barrel: a symlink or submodule with export-shaped text is not', () => {
+    const regular = sectionOf('packages/a/src/index.ts', [EXPORT_A], ['new file mode 100644', 'index 0000000..2222222']);
+    const executable = sectionOf('packages/b/src/index.ts', [EXPORT_A], ['new file mode 100755', 'index 0000000..2222222']);
+    const symlink = sectionOf('packages/c/src/index.ts', [EXPORT_A], ['new file mode 120000', 'index 0000000..2222222']);
+    const submodule = sectionOf('packages/d/src/index.ts', [EXPORT_A], ['new file mode 160000', 'index 0000000..2222222']);
+    const changedSymlink = sectionOf('packages/e/src/index.ts', [EXPORT_A], ['index 1111111..2222222 120000']);
+    const deletedSymlink = sectionOf('packages/f/src/index.ts', [EXPORT_B], ['deleted file mode 120000', 'index 1111111..0000000']);
+    const modeChange = sectionOf('packages/g/src/index.ts', [EXPORT_A], ['old mode 100644', 'new mode 120000']);
+    expect(measureAttemptPatch(regular + executable).generatedFiles).toEqual([
+      'packages/a/src/index.ts',
+      'packages/b/src/index.ts',
+    ]);
+    for (const section of [symlink, submodule, changedSymlink, deletedSymlink, modeChange]) {
+      expect(measureAttemptPatch(section).generatedFiles).toEqual([]);
+      expect(measureAttemptPatch(section).generatedPatchBytes).toBe(0);
+    }
+  });
+
   it('reports an unreadable or over-limit diff as unavailable, never zero bytes', async () => {
     const numstat = '1\t0\tsrc/a.ts\x00';
     const big = adapterWith(async (argv) => (argv.includes('--numstat') ? ok(numstat) : { exitCode: null, signal: null, stdout: '', stderr: '', errorCode: 'max-buffer' } as unknown as CommandRunResult));

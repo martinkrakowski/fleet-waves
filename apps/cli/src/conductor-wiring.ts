@@ -446,6 +446,9 @@ export function buildLiveConductorDriver(
     reviewAssessment: conductor.reviewAssessment,
     gateReceipts: conductor.gateReceipts,
     gateFailingFile: conductor.gateFailingFile,
+    // The collect step sizes the head's review diff and parks one no required reviewer role can take.
+    attemptDiffFacts: execution.attemptDiffFacts,
+    reviewEmbedLimits: conductor.reviewEmbedLimits,
     sameModelFamily: (left, right) =>
       isSameModelFamily(underlyingModelFamily(left), underlyingModelFamily(right)),
     workOrderRepo: execution.workOrderRepository,
