@@ -109,6 +109,39 @@ function copyHandoff(record: AttemptRecord): AttemptRecord {
   return { ...record, handoff: { ...handoff, laneHost: { ...handoff.laneHost } } };
 }
 
+/**
+ * Runs a record's handoff through the reader before anything is written, so a
+ * save never persists a value the next read would refuse (and quarantine the
+ * store for). The handoff is judged on its JSON form, which is what the store
+ * writes: a key holding `undefined` is dropped there, so it is not a reason to
+ * refuse. `laneHost.hostName` is a required key of the stored shape, so a
+ * missing one is normalised to `null` on save (the reader itself refuses it).
+ */
+function validateHandoffForSave(record: AttemptRecord): AttemptRecord {
+  const handoff = record.handoff;
+  if (handoff === undefined || handoff === null) {
+    return record;
+  }
+  let candidate: unknown;
+  try {
+    candidate = JSON.parse(JSON.stringify(handoff));
+  } catch {
+    throw new Error(`Invalid handoff on attempt ${record.id}: the record was not saved`);
+  }
+  if (typeof candidate === 'object' && candidate !== null) {
+    const laneHost: unknown = (candidate as { laneHost?: unknown }).laneHost;
+    if (typeof laneHost === 'object' && laneHost !== null && !Array.isArray(laneHost)) {
+      const host = laneHost as { hostName?: unknown };
+      host.hostName = host.hostName ?? null;
+    }
+  }
+  const read = readAttemptHandoff(candidate);
+  if (read.kind !== 'valid') {
+    throw new Error(`Invalid handoff on attempt ${record.id}: the record was not saved`);
+  }
+  return { ...record, handoff: read.handoff };
+}
+
 function normalizeRecord(record: AttemptRecord): AttemptRecord {
   return copyHandoff(normalizeRecordBody(record));
 }
@@ -161,6 +194,61 @@ export function parseAttemptStateRecord(raw: unknown): AttemptRecord | undefined
   return parsed.status === 'ok' ? parsed.record : undefined;
 }
 
+/** A file's identity: device, inode, size and the nanosecond change and modification times. */
+interface FileIdentity {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+}
+
+/**
+ * A file whose modification and change times were both older than this when it was read is "settled": a read
+ * that finds the same identity (device, inode, size, both times to the nanosecond) may use the cached parse
+ * without reading the file. Every writer replaces the file by rename, which gives it a new inode and times after
+ * this read. A file changed more recently is never trusted by identity (timestamp granularity could hide a second
+ * rewrite); it is read and compared byte for byte instead. A read under the write lock never takes the identity
+ * shortcut: it always reads the file and compares bytes, because a save rewrites the whole file from what it read.
+ */
+const SETTLED_AFTER_MS = 2_000;
+
+function sameIdentity(left: FileIdentity, right: FileIdentity): boolean {
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs
+  );
+}
+
+interface ParsedSnapshot {
+  readonly bytes: Buffer;
+  /** The identity the bytes were read under, and whether the file was old enough to trust it alone. */
+  identity?: FileIdentity;
+  settled?: boolean;
+  readonly records: Map<string, AttemptRecord>;
+  /** Each record's JSON text, made on first use, so a copy is one small parse. */
+  readonly texts: Map<string, string>;
+}
+/**
+ * The last parsed `attempts.json` per file, keyed by the exact bytes it was parsed from. The map is shared and never
+ * handed out or mutated: callers get copies. At most a few files are kept.
+ */
+const PARSED_SNAPSHOTS = new Map<string, ParsedSnapshot>();
+const PARSED_SNAPSHOT_LIMIT = 4;
+
+/** A copy a caller may mutate without reaching the shared snapshot. */
+function detach(snapshot: ParsedSnapshot, record: AttemptRecord): AttemptRecord {
+  let text = snapshot.texts.get(record.id);
+  if (text === undefined) {
+    text = JSON.stringify(record);
+    snapshot.texts.set(record.id, text);
+  }
+  return JSON.parse(text) as AttemptRecord;
+}
+
 export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
   private readonly inMemoryRecords = new Map<string, AttemptRecord>();
   private readonly changeSignal: ChangeSignalPort;
@@ -182,8 +270,9 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
     }
   }
 
-  async saveAttempt(record: AttemptRecord): Promise<void> {
+  async saveAttempt(input: AttemptRecord): Promise<void> {
     assertStoreWritable(this.options?.readOnly === true, 'AttemptRepositoryAdapter');
+    const record = validateHandoffForSave(input);
     const stateDir = this.options?.stateDir;
     const guardExisting = (existing: AttemptRecord): void => {
       // Immutable identity fields are guarded first: a stale revision must
@@ -229,7 +318,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       } catch {
         before = null;
       }
-      const records = await this.readRecordsFromDisk(target);
+      const records = new Map((await this.readRecordsFromDisk(target, 'exact')).records);
       const existing = records.get(record.id);
       if (existing !== undefined) {
         guardExisting(existing);
@@ -260,8 +349,9 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       return stored === undefined ? null : copyHandoff(stored);
     }
     const target = path.join(stateDir, 'attempts.json');
-    const records = await this.readRecordsFromDisk(target);
-    return records.get(attemptId) ?? null;
+    const snapshot = await this.readRecordsFromDisk(target);
+    const found = snapshot.records.get(attemptId);
+    return found === undefined ? null : detach(snapshot, found);
   }
 
   async listAttemptsByWorkOrder(workOrderId: string): Promise<readonly AttemptRecord[]> {
@@ -273,9 +363,10 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
         .sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso));
     }
     const target = path.join(stateDir, 'attempts.json');
-    const records = await this.readRecordsFromDisk(target);
-    return [...records.values()]
+    const snapshot = await this.readRecordsFromDisk(target);
+    return [...snapshot.records.values()]
       .filter((record) => record.workOrderId === workOrderId)
+      .map((record) => detach(snapshot, record))
       .sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso));
   }
 
@@ -287,18 +378,29 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       );
     }
     const target = path.join(stateDir, 'attempts.json');
-    const records = await this.readRecordsFromDisk(target);
-    return [...records.values()].sort((a, b) =>
+    const snapshot = await this.readRecordsFromDisk(target);
+    return [...snapshot.records.values()].map((record) => detach(snapshot, record)).sort((a, b) =>
       b.updatedAtIso.localeCompare(a.updatedAtIso),
     );
   }
 
-  private async readRecordsFromDisk(target: string): Promise<Map<string, AttemptRecord>> {
+  /** `exact`: always read the file and compare its bytes (the read under the write lock). */
+  private async readRecordsFromDisk(target: string, mode: 'cached' | 'exact' = 'cached'): Promise<ParsedSnapshot> {
     const map = new Map<string, AttemptRecord>();
     const finishRead = noteStateRead('attempts');
     try {
       let buffer: Buffer;
+      let identity: FileIdentity | undefined;
+      let settled = false;
       try {
+        const statAtMs = Date.now();
+        const stat = await fs.stat(target, { bigint: true });
+        identity = { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs };
+        settled = statAtMs - Number((stat.mtimeNs > stat.ctimeNs ? stat.mtimeNs : stat.ctimeNs) / 1_000_000n) > SETTLED_AFTER_MS;
+        const trusted = PARSED_SNAPSHOTS.get(target);
+        if (mode === 'cached' && trusted?.settled === true && trusted.identity !== undefined && sameIdentity(trusted.identity, identity)) {
+          return trusted;
+        }
         buffer = await fs.readFile(target);
       } catch (error: unknown) {
         if (
@@ -306,9 +408,15 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
           error !== null &&
           (error as { code?: string }).code === 'ENOENT'
         ) {
-          return map;
+          return { bytes: Buffer.alloc(0), records: map, texts: new Map() };
         }
         throw error;
+      }
+      const snapshot = PARSED_SNAPSHOTS.get(target);
+      if (snapshot !== undefined && snapshot.bytes.equals(buffer)) {
+        snapshot.identity = identity;
+        snapshot.settled = settled;
+        return snapshot;
       }
       const inspection = inspectVersionedRecordListBytes(buffer, parseVersionedAttemptStateRecord);
       if (inspection.status === 'unknown-version') {
@@ -320,7 +428,15 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       for (const item of inspection.records) {
         map.set(item.id, item);
       }
-      return map;
+      const parsed: ParsedSnapshot = { bytes: buffer, identity, settled, records: map, texts: new Map() };
+      PARSED_SNAPSHOTS.delete(target);
+      PARSED_SNAPSHOTS.set(target, parsed);
+      while (PARSED_SNAPSHOTS.size > PARSED_SNAPSHOT_LIMIT) {
+        const oldest = PARSED_SNAPSHOTS.keys().next().value;
+        if (oldest === undefined) break;
+        PARSED_SNAPSHOTS.delete(oldest);
+      }
+      return parsed;
     } finally {
       finishRead();
     }

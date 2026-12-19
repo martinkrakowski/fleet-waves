@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EvidenceAssessmentRecord } from '../../domain/evidence-records.js';
 import { EvidenceAssessmentRepositoryAdapter } from './EvidenceAssessmentRepositoryAdapter.adapter.js';
@@ -226,5 +226,151 @@ describe('EvidenceAssessmentRepositoryAdapter quarantines unreadable state files
     const after = createHash('sha256').update(await fs.readFile(assessmentsPath())).digest('hex');
     expect(after).toBe(before);
     expect(await fs.readdir(quarantineDir())).toHaveLength(1);
+  });
+});
+
+describe('EvidenceAssessmentRepositoryAdapter parsed-snapshot reuse', () => {
+  let dir: string;
+  const rec = (id: string, revision: number, state: EvidenceAssessmentRecord['state'] = 'pending'): EvidenceAssessmentRecord => ({
+    id,
+    projectId: 'proj-1',
+    attemptId: `att-${id}`,
+    candidateHeadSha: `head-${id}`,
+    policyRevision: 'pol-1',
+    implementerModel: 'provider-b/model-implementer',
+    requiredChecks: ['test'],
+    state,
+    verificationReceipts: [],
+    reviewReceipts: [],
+    findingDispositions: [],
+    acceptanceReceiptId: null,
+    blockers: [],
+    revision,
+    updatedAtIso: `2026-12-13T10:00:${String(revision).padStart(2, '0')}.000Z`,
+  });
+
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-assessment-reuse-'));
+  });
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  it('parses an unchanged file once across many reads', async () => {
+    const adapter = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, deltaAppend: false });
+    await adapter.saveAssessment(rec('a1', 1));
+    await adapter.findAssessmentById('a1');
+    const parse = vi.spyOn(JSON, 'parse');
+    for (let i = 0; i < 5; i += 1) {
+      await adapter.findAssessmentById('a1');
+      await adapter.findAssessmentByHead('head-a1');
+    }
+    expect(parse.mock.calls.filter(([text]) => typeof text === 'string' && text.startsWith('['))).toHaveLength(0);
+  });
+
+  it('sees an external write between two reads, including one of the same size', async () => {
+    const adapter = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, deltaAppend: false });
+    await adapter.saveAssessment(rec('a1', 1));
+    expect((await adapter.findAssessmentById('a1'))?.revision).toBe(1);
+    const other = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, deltaAppend: false });
+    await other.saveAssessment(rec('a1', 2));
+    expect((await adapter.findAssessmentById('a1'))?.revision).toBe(2);
+    const file = path.join(dir, 'assessments.json');
+    const text = await fs.readFile(file, 'utf8');
+    await fs.writeFile(file, text.replace('"revision": 2', '"revision": 3'), 'utf8');
+    expect((await adapter.findAssessmentById('a1'))?.revision).toBe(3);
+  });
+
+  it('a caller mutating a returned record never changes the next read', async () => {
+    const adapter = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, deltaAppend: false });
+    await adapter.saveAssessment(rec('a1', 1));
+    const first = (await adapter.findAssessmentById('a1'))!;
+    (first as { state: string }).state = 'mutated';
+    (first.requiredChecks as string[]).push('x');
+    const again = (await adapter.findAssessmentById('a1'))!;
+    expect(again.state).toBe('pending');
+    expect(again.requiredChecks).toEqual(['test']);
+  });
+
+  it('does not re-read a file untouched for a while, and sees the next rewrite', async () => {
+    const adapter = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, deltaAppend: false });
+    const other = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, deltaAppend: false });
+    await adapter.saveAssessment(rec('a1', 1));
+    const file = path.join(dir, 'assessments.json');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 60_000);
+    expect((await adapter.findAssessmentById('a1'))?.revision).toBe(1);
+    const probe = await fs.open(file, 'r');
+    const handleReads = vi.spyOn(Object.getPrototypeOf(probe) as { readFile: () => Promise<Buffer> }, 'readFile');
+    await probe.close();
+    for (let i = 0; i < 3; i += 1) {
+      await adapter.findAssessmentById('a1');
+    }
+    expect(handleReads).not.toHaveBeenCalled();
+    handleReads.mockRestore();
+    await other.saveAssessment(rec('a1', 2));
+    expect((await adapter.findAssessmentById('a1'))?.revision).toBe(2);
+  });
+
+  it('a save reads the file under the lock instead of trusting a settled identity', async () => {
+    const adapter = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, deltaAppend: false });
+    await adapter.saveAssessment(rec('a1', 1));
+    const file = path.join(dir, 'assessments.json');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 60_000);
+      expect((await adapter.findAssessmentById('a1'))?.revision).toBe(1);
+      const probe = await fs.open(file, 'r');
+      const settledIdentity = await probe.stat({ bigint: true });
+      const proto = Object.getPrototypeOf(probe) as { stat: (options?: { bigint?: boolean }) => Promise<unknown> };
+      await probe.close();
+      const records = JSON.parse(await fs.readFile(file, 'utf8')) as EvidenceAssessmentRecord[];
+      records.push(rec('a2', 1));
+      await fs.writeFile(file, `${JSON.stringify(records, null, 2)}\n`, 'utf8');
+      const realStat = proto.stat;
+      vi.spyOn(proto, 'stat').mockImplementation(function (this: unknown, options?: { bigint?: boolean }) {
+        return options?.bigint === true ? Promise.resolve(settledIdentity) : realStat.call(this, options);
+      });
+      await adapter.saveAssessment(rec('a1', 2));
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+    const after = JSON.parse(await fs.readFile(file, 'utf8')) as EvidenceAssessmentRecord[];
+    expect(after.map((record) => record.id).sort()).toEqual(['a1', 'a2']);
+    expect(after.find((record) => record.id === 'a1')?.revision).toBe(2);
+  });
+
+  it('a save builds on a record another process wrote after this one last read', async () => {
+    const adapter = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, deltaAppend: false });
+    const other = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, deltaAppend: false });
+    await adapter.saveAssessment(rec('a1', 1));
+    await adapter.findAssessmentById('a1');
+    await other.saveAssessment(rec('a2', 1));
+    await adapter.saveAssessment(rec('a1', 2));
+    expect((await other.findAssessmentById('a2'))?.id).toBe('a2');
+    expect((await other.findAssessmentById('a1'))?.revision).toBe(2);
+  });
+
+  it('a failed write leaves the prior content readable and the next save works', async () => {
+    const adapter = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, deltaAppend: false });
+    await adapter.saveAssessment(rec('a1', 1));
+    await adapter.findAssessmentById('a1');
+    await fs.chmod(dir, 0o555);
+    let refused = false;
+    try {
+      await adapter.saveAssessment(rec('a1', 2));
+    } catch {
+      refused = true;
+    } finally {
+      await fs.chmod(dir, 0o755);
+    }
+    if (refused) {
+      expect((await adapter.findAssessmentById('a1'))?.revision).toBe(1);
+      await adapter.saveAssessment(rec('a1', 2));
+    }
+    expect((await adapter.findAssessmentById('a1'))?.revision).toBe(2);
   });
 });

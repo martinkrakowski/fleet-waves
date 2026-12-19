@@ -208,6 +208,47 @@ describe('withStopAuthorityEvents', () => {
     expect(events[1].eventId).toBe(`stop:${key}`);
   });
 
+  it('a stop by the orchestrator gets its authority-event key and an unknown via gets none', async () => {
+    const runId = `run-${ulid(1)}`;
+    const alreadyRequested: RequestLaneRunStopResult = {
+      outcome: 'already-requested',
+      runId,
+      mode: 'graceful',
+    };
+    const orchestratorRequest: RequestLaneRunStopRequest = {
+      runId,
+      mode: 'graceful',
+      via: 'orchestrator',
+      entryId: ulid(2),
+      nowIso: NOW_ISO,
+    };
+    const orchestrator = recordingSink();
+    const orchestratorOutcome = await withStopAuthorityEvents(
+      runStopUseCase(alreadyRequested),
+      orchestrator.sink,
+      CONTEXT,
+    ).requestLaneRunStop(orchestratorRequest);
+    expect(orchestratorOutcome.result).toBe(alreadyRequested);
+    expect(orchestratorOutcome.auditGap).toBe(false);
+    expect(orchestrator.events.map((event) => event.eventId)).toEqual([
+      `stop:${runId}/stop@orchestrator`,
+    ]);
+
+    const unknownRequest = {
+      ...orchestratorRequest,
+      via: 'fax',
+    } as unknown as RequestLaneRunStopRequest;
+    const unknown = recordingSink();
+    const unknownOutcome = await withStopAuthorityEvents(
+      runStopUseCase(alreadyRequested),
+      unknown.sink,
+      CONTEXT,
+    ).requestLaneRunStop(unknownRequest);
+    expect(unknownOutcome.result).toBe(alreadyRequested);
+    expect(unknownOutcome.auditGap).toBe(true);
+    expect(unknown.events).toEqual([]);
+  });
+
   it('reports auditGap true for an already-requested outcome whose request cannot yield a stop key', async () => {
     const alreadyRequested: RequestLaneRunStopResult = {
       outcome: 'already-requested',
