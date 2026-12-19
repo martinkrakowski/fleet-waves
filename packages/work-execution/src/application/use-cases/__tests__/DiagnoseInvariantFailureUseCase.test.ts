@@ -672,6 +672,8 @@ interface AdvisoryOptions {
   readonly notifier?: 'ok' | 'refused' | 'throws' | 'none';
   readonly clock?: () => string;
   readonly store?: AdvisoryStorePort;
+  /** Runs inside the attention clearance, before it answers: where a crash would fall. */
+  readonly onClear?: () => void | Promise<void>;
 }
 
 function advisoryHarness(options: AdvisoryOptions = {}): AdvisoryHarness {
@@ -706,6 +708,7 @@ function advisoryHarness(options: AdvisoryOptions = {}): AdvisoryHarness {
             async clearAttention(body: DoctorClearAttentionBody) {
               calls.push('clear');
               cleared.push(body);
+              await options.onClear?.();
               if (options.clearOutcome === 'throws') throw new Error('boom');
               const outcome = typeof options.clearOutcome === 'function' ? options.clearOutcome() : options.clearOutcome;
               return outcome === 'refused'
@@ -891,6 +894,80 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
     expect(retried).toMatchObject({ outcome: 'completed', exitCode: 0, recovered: 1, attentionFailures: 0 });
     expect(h.cleared).toHaveLength(2);
     expect(h.notified.filter((notice) => (notice as { action: string }).action === 'none')).toHaveLength(1);
+  });
+
+  describe('a recovery is saved before its attention item is cleared', () => {
+    const openRequest = () =>
+      advisoryRequest([result('INV1', 'fail', ['stalled=5'])], { verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] } });
+    const okRequest = (...ids: ('INV1' | 'INV2')[]) => advisoryRequest(ids.map((id) => result(id, 'ok', ['stalled=0'])));
+    const statesOf = async (store: AdvisoryStorePort): Promise<string> => {
+      const loaded = await store.load();
+      return loaded.outcome === 'loaded' ? loaded.records.map((record) => record.state).join(',') : loaded.outcome;
+    };
+
+    it('has the recovered record in the store at the moment the attention is cleared, so a crash there never leaves an active advisory without attention', async () => {
+      const store = new AdvisoryStoreAdapter();
+      const seen: string[] = [];
+      const h = advisoryHarness({ store, notifier: 'ok', onClear: async () => void seen.push(await statesOf(store)) });
+      await h.useCase.diagnoseInvariantFailures(openRequest());
+      await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      expect(await statesOf(store)).not.toBe('recovered');
+      expect(await h.useCase.diagnoseInvariantFailures(okRequest('INV1'))).toMatchObject({ recovered: 1, exitCode: 0 });
+      expect(seen).toEqual(['recovered']);
+      expect(await statesOf(store)).toBe('recovered');
+    });
+
+    it('keeps the recovered record when the budget ends after the recovery and before the last result', async () => {
+      let late = false;
+      const store = new AdvisoryStoreAdapter();
+      const h = advisoryHarness({
+        store,
+        notifier: 'ok',
+        clock: () => (late ? '2026-12-02T12:10:00.000Z' : NOW),
+        onClear: () => {
+          late = true;
+        },
+      });
+      await h.useCase.diagnoseInvariantFailures(openRequest());
+      await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      const out = await h.useCase.diagnoseInvariantFailures(okRequest('INV1', 'INV2'));
+      expect(out).toMatchObject({ outcome: 'budget-exhausted', exitCode: 1 });
+      expect(h.cleared).toHaveLength(1);
+      // The attention item is gone and the stored record agrees: not an active advisory.
+      expect(await statesOf(store)).toBe('recovered');
+    });
+
+    it('clears nothing when the recovered record cannot be saved, and keeps the advisory active', async () => {
+      const inner = new AdvisoryStoreAdapter();
+      let refuse = false;
+      const store: AdvisoryStorePort = {
+        load: () => inner.load(),
+        save: async (records, revision) =>
+          refuse ? { outcome: 'refused', reasonCode: 'read-only' } : inner.save(records, revision),
+      };
+      const h = advisoryHarness({ store, notifier: 'ok' });
+      await h.useCase.diagnoseInvariantFailures(openRequest());
+      await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      refuse = true;
+      const out = await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      expect(out).toMatchObject({ exitCode: 1, recovered: 0, advisoryStoreUnavailable: true });
+      expect(h.cleared).toHaveLength(0);
+      expect(await statesOf(inner)).not.toBe('recovered');
+    });
+
+    it('puts the record back to active when the clearance fails after the save, and saves that too', async () => {
+      const store = new AdvisoryStoreAdapter();
+      const h = advisoryHarness({ store, notifier: 'ok', clearOutcome: 'refused' });
+      await h.useCase.diagnoseInvariantFailures(openRequest());
+      await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      const out = await h.useCase.diagnoseInvariantFailures(okRequest('INV1'));
+      expect(out).toMatchObject({ exitCode: 1, recovered: 0, attentionFailures: 1 });
+      expect(await statesOf(store)).not.toBe('recovered');
+    });
   });
 
   it('fails closed when advisoryStore is unreadable or unwritable', async () => {

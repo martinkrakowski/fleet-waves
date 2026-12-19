@@ -384,6 +384,10 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     for (const result of validated.results) {
       const stopped = await this.handleAdvisoryResult(pass, result);
       if (stopped !== null) {
+        // Every exit keeps what was done: a record changed before the stop is saved when it can be.
+        if (pass.dirty && !pass.counters.advisoryStoreUnavailable) {
+          await this.saveAdvisoryRecords(pass);
+        }
         return stopped;
       }
     }
@@ -463,33 +467,54 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       return this.finish(pass.counters);
     }
     if (result.verdict === 'ok' && transition.condition.state === 'recovered') {
-      const cleared = await this.clearAdvisoryAttention(pass, result.id);
-      if (cleared.kind === 'stop') {
-        return cleared.result;
-      }
-      if (cleared.kind === 'failed') {
-        pass.counters.attentionFailures += 1;
-        pass.records.set(key, {
-          ...transition.condition,
-          state: existing.state,
-          recoveredAtIso: null,
-        });
-        pass.dirty = true;
-        return null;
-      }
-      pass.records.set(key, transition.condition);
-      pass.counters.recovered += 1;
-      pass.dirty = true;
-      pass.pendingNotifications.push({
-        projectId: pass.validated.projectId,
-        invariantId: result.id,
-        action: 'none',
-        escalated: false,
-      });
-      return null;
+      return this.recoverAdvisory(pass, result.id, key, existing, transition.condition);
     }
     pass.records.set(key, transition.condition);
     pass.dirty = true;
+    return null;
+  }
+
+  /**
+   * Recovers one advisory: the recovered record is saved FIRST, then the attention item is cleared and
+   * the notice queued. A crash or a budget that ends between the two leaves a recovered record with an
+   * attention item still raised, never an active advisory whose attention is gone. When the clearance
+   * fails the record goes back to its active state and the next ok pass retries it.
+   */
+  private async recoverAdvisory(
+    pass: AdvisoryPass,
+    invariantId: InvariantId,
+    key: string,
+    existing: AdvisoryCondition,
+    recovered: AdvisoryCondition,
+  ): Promise<DiagnoseInvariantFailureResult | null> {
+    pass.records.set(key, recovered);
+    pass.dirty = true;
+    const saved = await this.saveAdvisoryRecords(pass);
+    if (saved.kind === 'stop') {
+      return saved.result;
+    }
+    if (saved.kind !== 'ok') {
+      // Not saved, so not recovered: the record stays as it was and nothing is cleared.
+      pass.records.set(key, existing);
+      return null;
+    }
+    const cleared = await this.clearAdvisoryAttention(pass, invariantId);
+    if (cleared.kind === 'stop') {
+      return cleared.result;
+    }
+    if (cleared.kind === 'failed') {
+      pass.counters.attentionFailures += 1;
+      pass.records.set(key, { ...recovered, state: existing.state, recoveredAtIso: null });
+      pass.dirty = true;
+      return null;
+    }
+    pass.counters.recovered += 1;
+    pass.pendingNotifications.push({
+      projectId: pass.validated.projectId,
+      invariantId,
+      action: 'none',
+      escalated: false,
+    });
     return null;
   }
 
