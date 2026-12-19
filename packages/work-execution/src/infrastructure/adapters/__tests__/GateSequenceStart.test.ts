@@ -348,6 +348,10 @@ describe('GateSequence start', () => {
   }, 20_000);
 
   it('answers sequence-invalid and never throws on a malformed request', async () => {
+    const withHole = <T,>(list: T[], index: number): T[] => {
+      delete list[index];
+      return list;
+    };
     const good = request([command(0, 'true'), command(1, 'true')]);
     const bad: unknown[] = [
       {},
@@ -360,8 +364,8 @@ describe('GateSequence start', () => {
       { ...good, keyHash: 7 },
       { ...good, commands: [{ ...good.commands[0], argv: 'x' }, good.commands[1]] },
       // A hole in the commands, a hole in an argv and accessors that throw.
-      { ...good, commands: [good.commands[0], , good.commands[1]] },
-      { ...good, commands: [{ ...good.commands[0], argv: ['sh', , 'x'] }, good.commands[1]] },
+      { ...good, commands: withHole([good.commands[0], good.commands[0], good.commands[1]], 1) },
+      { ...good, commands: [{ ...good.commands[0], argv: withHole(['sh', '-c', 'x'], 1) }, good.commands[1]] },
       {
         ...good,
         commands: [
@@ -381,8 +385,8 @@ describe('GateSequence start', () => {
         },
       },
     ];
-    for (const input of bad) {
-      expect(await jobs.startSequence(input as SequenceStartRequest), JSON.stringify(input)).toEqual({
+    for (const [position, input] of bad.entries()) {
+      expect(await jobs.startSequence(input as SequenceStartRequest), `case ${String(position)}`).toEqual({
         ok: false,
         reason: 'sequence-invalid',
       });
