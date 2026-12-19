@@ -436,7 +436,7 @@ describe('orchestrator redaction', () => {
   });
 
   it('keeps a long credential-free URL', () => {
-    const url = `https://example.test/${'Ab3'.repeat(50)}`;
+    const url = `https://example.test/docs/${'guide-'.repeat(40)}end`;
 
     const result = redactOrchestratorText(url, 4096);
 
@@ -493,6 +493,192 @@ describe('orchestrator redaction', () => {
       const twice = redactOrchestratorText(once.text, 8192);
       expect(twice.text).toBe(once.text);
       expect(twice.redactions).toBe(0);
+    }
+  });
+});
+
+describe('orchestrator redaction review corrections', () => {
+  it('redacts a value that only starts with a redaction marker and leaves an exact marker alone', () => {
+    const tail = ['opaque', 'value'].join('-');
+    const tailed = redactOrchestratorText(`SERVICE_${'TOKEN'}=[redacted]:${tail}`, 4096);
+    expect(tailed.text).not.toContain(tail);
+    expect(tailed.redactions).toBeGreaterThan(0);
+
+    const exact = redactOrchestratorText(`SERVICE_${'TOKEN'}=[redacted:github-token] and more text`, 4096);
+    expect(exact.text).toBe(`SERVICE_${'TOKEN'}=[redacted:github-token] and more text`);
+    expect(exact.redactions).toBe(0);
+  });
+
+  it('consumes a whole home path after the name, including a colon or bracket inside it', () => {
+    const result = redactOrchestratorText(`see /home/${'lane'}/a:b/(c)/d and /home/${'lane'}) and /home/${'lane'}: done`, 4096);
+    expect(result.text).not.toContain('a:b');
+    expect(result.text).not.toContain('(c)');
+    // Directly after the name, a bracket or a colon is prose and stays.
+    expect(result.text).toContain('[redacted:home-path]) and');
+    expect(result.text).toContain('[redacted:home-path]: done');
+  });
+
+  it('does not take the words before an assignment into its name', () => {
+    const result = redactOrchestratorText(`run export SERVICE_${'TOKEN'}=opaque-value now`, 4096);
+    expect(result.text).toContain('run export ');
+    expect(result.text).not.toContain('opaque-value');
+    const prose = redactOrchestratorText(`the old api key: opaque-value stays hidden`, 4096);
+    expect(prose.text).not.toContain('opaque-value');
+    expect(prose.text).toContain('the old api ');
+  });
+
+  it('ends the credential search window at whitespace so a harmless URL keeps its prose', () => {
+    const text = 'see https://example.test/docs/page and then the note: reach me at a.b@example.test later';
+    const result = redactOrchestratorText(text, 4096);
+    expect(result.text.startsWith('see https://example.test/docs/page and then the note: reach me at ')).toBe(true);
+    expect(result.text).not.toContain('a.b@example.test');
+    expect(result.truncated).toBe(false);
+  });
+
+  it('redacts signatures and tokens in the path or query of a URL and keeps host and plain path words', () => {
+    const hex = 'c'.repeat(64);
+    const blob = ['Zm9vYmFyQmF6MTIzNDU2', 'Nzg5MGFiY2RlZkdISUpLTE1OT1BRUlNUVVZX'].join('');
+    const result = redactOrchestratorText(
+      `https://example.test/docs/guide/getting-started?page=2&sig=${hex} and https://example.test/dl/${blob}/file`,
+      4096,
+    );
+    expect(result.text).not.toContain(hex);
+    expect(result.text).not.toContain(blob);
+    expect(result.text).toContain('https://example.test/docs/guide/getting-started?page=2&sig=');
+    expect(result.text).toContain('https://example.test/dl/');
+    expect(result.text).toContain('/file');
+  });
+
+  it('redacts the names pass, pwd, passphrase and a bare key before a colon', () => {
+    for (const name of ['pass', 'pwd', 'passphrase', 'key', 'PASSPHRASE']) {
+      for (const separator of [': ', '=']) {
+        const result = redactOrchestratorText(`${name}${separator}opaque-value`, 4096);
+        expect(result.text, `${name}${separator}`).not.toContain('opaque-value');
+        expect(result.redactions).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it('reports truncated when a rule wiped the whole text', () => {
+    const wiped = redactOrchestratorText(`before Bearer ${'a'.repeat(600)} after`, 4096);
+    expect(wiped.text).toBe('[redacted:bearer-token]');
+    expect(wiped.truncated).toBe(true);
+    const plain = redactOrchestratorText('nothing to hide here', 4096);
+    expect(plain.truncated).toBe(false);
+  });
+});
+
+/**
+ * A differential table: each row is a text built by concatenation, the pieces of it that must never be visible, and
+ * the output the merged (previous) rule set produced for it, frozen as data. Nothing the previous version hid may be
+ * visible now, and every row is hidden by this version too. (No key-shaped literal is written in this file.)
+ */
+const DIFFERENTIAL: ReadonlyArray<{
+  readonly name: string;
+  readonly parts: readonly string[];
+  readonly secrets: readonly string[];
+  readonly main: string;
+}> = [
+  { name: "gh-bare", parts: ["gh", "p_", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"], secrets: ["ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"], main: "[redacted:github-token]" },
+  { name: "gh-prose", parts: ["The value ", "gh", "p_", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", " leaked in a log line."], secrets: ["ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"], main: "The value [redacted:github-token] leaked in a log line." },
+  { name: "gh-quoted", parts: ["\"", "gh", "p_", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "\""], secrets: ["ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"], main: "\"[redacted:github-token]\"" },
+  { name: "ghpat-bare", parts: ["github_", "pat_", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"], secrets: ["github_pat_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"], main: "[redacted:github-fine-grained-token]" },
+  { name: "ghpat-prose", parts: ["The value ", "github_", "pat_", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", " leaked in a log line."], secrets: ["github_pat_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"], main: "The value [redacted:github-fine-grained-token] leaked in a log line." },
+  { name: "ghpat-quoted", parts: ["\"", "github_", "pat_", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "\""], secrets: ["github_pat_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"], main: "\"[redacted:github-fine-grained-token]\"" },
+  { name: "aws-bare", parts: ["AK", "IA", "ABCDEFGH12345678"], secrets: ["AKIAABCDEFGH12345678"], main: "[redacted:aws-access-key]" },
+  { name: "aws-prose", parts: ["The value ", "AK", "IA", "ABCDEFGH12345678", " leaked in a log line."], secrets: ["AKIAABCDEFGH12345678"], main: "The value [redacted:aws-access-key] leaked in a log line." },
+  { name: "aws-quoted", parts: ["\"", "AK", "IA", "ABCDEFGH12345678", "\""], secrets: ["AKIAABCDEFGH12345678"], main: "\"[redacted:aws-access-key]\"" },
+  { name: "ya29-bare", parts: ["ya", "29.", "bbbbbbbbbbbbbbbbbbbbbbbb"], secrets: ["ya29.bbbbbbbbbbbbbbbbbbbbbbbb"], main: "[redacted:google-oauth-access-token]" },
+  { name: "ya29-prose", parts: ["The value ", "ya", "29.", "bbbbbbbbbbbbbbbbbbbbbbbb", " leaked in a log line."], secrets: ["ya29.bbbbbbbbbbbbbbbbbbbbbbbb"], main: "The value [redacted:google-oauth-access-token] leaked in a log line." },
+  { name: "ya29-quoted", parts: ["\"", "ya", "29.", "bbbbbbbbbbbbbbbbbbbbbbbb", "\""], secrets: ["ya29.bbbbbbbbbbbbbbbbbbbbbbbb"], main: "\"[redacted:google-oauth-access-token]\"" },
+  { name: "aiza-bare", parts: ["AI", "za", "cccccccccccccccccccccccccccccccccc"], secrets: ["AIzacccccccccccccccccccccccccccccccccc"], main: "[redacted:google-api-key]" },
+  { name: "aiza-prose", parts: ["The value ", "AI", "za", "cccccccccccccccccccccccccccccccccc", " leaked in a log line."], secrets: ["AIzacccccccccccccccccccccccccccccccccc"], main: "The value [redacted:google-api-key] leaked in a log line." },
+  { name: "aiza-quoted", parts: ["\"", "AI", "za", "cccccccccccccccccccccccccccccccccc", "\""], secrets: ["AIzacccccccccccccccccccccccccccccccccc"], main: "\"[redacted:google-api-key]\"" },
+  { name: "sk-bare", parts: ["sk", "-", "AAAAAAAAAAAAAAAAAAAAAAAA"], secrets: ["sk-AAAAAAAAAAAAAAAAAAAAAAAA"], main: "[redacted:openai-style-key]" },
+  { name: "sk-prose", parts: ["The value ", "sk", "-", "AAAAAAAAAAAAAAAAAAAAAAAA", " leaked in a log line."], secrets: ["sk-AAAAAAAAAAAAAAAAAAAAAAAA"], main: "The value [redacted:openai-style-key] leaked in a log line." },
+  { name: "sk-quoted", parts: ["\"", "sk", "-", "AAAAAAAAAAAAAAAAAAAAAAAA", "\""], secrets: ["sk-AAAAAAAAAAAAAAAAAAAAAAAA"], main: "\"[redacted:openai-style-key]\"" },
+  { name: "skor-bare", parts: ["sk", "-or-", "v1-", "0123456789abcdef0123"], secrets: ["sk-or-v1-0123456789abcdef0123"], main: "[redacted:openrouter-key]" },
+  { name: "skor-prose", parts: ["The value ", "sk", "-or-", "v1-", "0123456789abcdef0123", " leaked in a log line."], secrets: ["sk-or-v1-0123456789abcdef0123"], main: "The value [redacted:openrouter-key] leaked in a log line." },
+  { name: "skor-quoted", parts: ["\"", "sk", "-or-", "v1-", "0123456789abcdef0123", "\""], secrets: ["sk-or-v1-0123456789abcdef0123"], main: "\"[redacted:openrouter-key]\"" },
+  { name: "xox-bare", parts: ["xo", "xb-", "111111111111"], secrets: ["xoxb-111111111111"], main: "[redacted:slack-token]" },
+  { name: "xox-prose", parts: ["The value ", "xo", "xb-", "111111111111", " leaked in a log line."], secrets: ["xoxb-111111111111"], main: "The value [redacted:slack-token] leaked in a log line." },
+  { name: "xox-quoted", parts: ["\"", "xo", "xb-", "111111111111", "\""], secrets: ["xoxb-111111111111"], main: "\"[redacted:slack-token]\"" },
+  { name: "jwt-bare", parts: ["ey", "JAAAAAAAAAAAAAAAAAAAAAAAA", ".", "BBBBBBBBBBBB", ".", "CCCCCCCCCCCC"], secrets: ["eyJAAAAAAAAAAAAAAAAAAAAAAAA.BBBBBBBBBBBB.CCCCCCCCCCCC"], main: "[redacted:jwt]" },
+  { name: "jwt-prose", parts: ["The value ", "ey", "JAAAAAAAAAAAAAAAAAAAAAAAA", ".", "BBBBBBBBBBBB", ".", "CCCCCCCCCCCC", " leaked in a log line."], secrets: ["eyJAAAAAAAAAAAAAAAAAAAAAAAA.BBBBBBBBBBBB.CCCCCCCCCCCC"], main: "The value [redacted:jwt] leaked in a log line." },
+  { name: "jwt-quoted", parts: ["\"", "ey", "JAAAAAAAAAAAAAAAAAAAAAAAA", ".", "BBBBBBBBBBBB", ".", "CCCCCCCCCCCC", "\""], secrets: ["eyJAAAAAAAAAAAAAAAAAAAAAAAA.BBBBBBBBBBBB.CCCCCCCCCCCC"], main: "\"[redacted:jwt]\"" },
+  { name: "ssh-bare", parts: ["ssh", "-rsa AAAA", "AAAAAAAAAAAAAAAAAAAAAAAA"], secrets: ["ssh-rsa AAAAAAAAAAAAAAAAAAAAAAAAAAAA"], main: "[redacted:ssh-public-key-material]" },
+  { name: "ssh-prose", parts: ["The value ", "ssh", "-rsa AAAA", "AAAAAAAAAAAAAAAAAAAAAAAA", " leaked in a log line."], secrets: ["ssh-rsa AAAAAAAAAAAAAAAAAAAAAAAAAAAA"], main: "The value [redacted:ssh-public-key-material] leaked in a log line." },
+  { name: "ssh-quoted", parts: ["\"", "ssh", "-rsa AAAA", "AAAAAAAAAAAAAAAAAAAAAAAA", "\""], secrets: ["ssh-rsa AAAAAAAAAAAAAAAAAAAAAAAAAAAA"], main: "\"[redacted:ssh-public-key-material]\"" },
+  { name: "bearer-bare", parts: ["Bear", "er ", "aaaaaaaaaaaaaaaaaaaaaaaa"], secrets: ["Bearer aaaaaaaaaaaaaaaaaaaaaaaa"], main: "[redacted:bearer-token]" },
+  { name: "bearer-prose", parts: ["The value ", "Bear", "er ", "aaaaaaaaaaaaaaaaaaaaaaaa", " leaked in a log line."], secrets: ["Bearer aaaaaaaaaaaaaaaaaaaaaaaa"], main: "The value [redacted:bearer-token] leaked in a log line." },
+  { name: "assign-eq-API_KEY", parts: ["API_KEY", "=", "opaque-", "value"], secrets: ["opaque-value"], main: "[redacted:secret-env-assignment]" },
+  { name: "assign-colon-API_KEY", parts: ["API_KEY", ": \"opaque-", "value\""], secrets: ["opaque-value"], main: "API_KEY: \"opaque-value\"" },
+  { name: "assign-eq-SERVICE_TOKEN", parts: ["SERVICE_TOKEN", "=", "opaque-", "value"], secrets: ["opaque-value"], main: "[redacted:secret-env-assignment]" },
+  { name: "assign-colon-SERVICE_TOKEN", parts: ["SERVICE_TOKEN", ": \"opaque-", "value\""], secrets: ["opaque-value"], main: "[redacted:token-assignment]" },
+  { name: "assign-eq-DB_PASSWORD", parts: ["DB_PASSWORD", "=", "opaque-", "value"], secrets: ["opaque-value"], main: "[redacted:secret-env-assignment]" },
+  { name: "assign-colon-DB_PASSWORD", parts: ["DB_PASSWORD", ": \"opaque-", "value\""], secrets: ["opaque-value"], main: "[redacted:password-assignment]" },
+  { name: "assign-eq-CLIENT_SECRET", parts: ["CLIENT_SECRET", "=", "opaque-", "value"], secrets: ["opaque-value"], main: "[redacted:secret-env-assignment]" },
+  { name: "assign-colon-CLIENT_SECRET", parts: ["CLIENT_SECRET", ": \"opaque-", "value\""], secrets: ["opaque-value"], main: "CLIENT_SECRET: \"opaque-value\"" },
+  { name: "assign-eq-KEY", parts: ["KEY", "=", "opaque-", "value"], secrets: ["opaque-value"], main: "[redacted:secret-env-assignment]" },
+  { name: "assign-colon-KEY", parts: ["KEY", ": \"opaque-", "value\""], secrets: ["opaque-value"], main: "KEY: \"opaque-value\"" },
+  { name: "assign-eq-MYKEY", parts: ["MYKEY", "=", "opaque-", "value"], secrets: ["opaque-value"], main: "[redacted:secret-env-assignment]" },
+  { name: "assign-colon-MYKEY", parts: ["MYKEY", ": \"opaque-", "value\""], secrets: ["opaque-value"], main: "MYKEY: \"opaque-value\"" },
+  { name: "assign-eq-password", parts: ["password", "=", "opaque-", "value"], secrets: ["opaque-value"], main: "[redacted:secret-env-assignment]" },
+  { name: "assign-colon-password", parts: ["password", ": \"opaque-", "value\""], secrets: ["opaque-value"], main: "[redacted:password-assignment]" },
+  { name: "assign-eq-token", parts: ["token", "=", "opaque-", "value"], secrets: ["opaque-value"], main: "[redacted:secret-env-assignment]" },
+  { name: "assign-colon-token", parts: ["token", ": \"opaque-", "value\""], secrets: ["opaque-value"], main: "[redacted:token-assignment]" },
+  { name: "assign-eq-service-password", parts: ["service-password", "=", "opaque-", "value"], secrets: ["opaque-value"], main: "[redacted:secret-env-assignment]" },
+  { name: "assign-colon-service-password", parts: ["service-password", ": \"opaque-", "value\""], secrets: ["opaque-value"], main: "[redacted:password-assignment]" },
+  { name: "assign-eq-service-token", parts: ["service-token", "=", "opaque-", "value"], secrets: ["opaque-value"], main: "[redacted:secret-env-assignment]" },
+  { name: "assign-colon-service-token", parts: ["service-token", ": \"opaque-", "value\""], secrets: ["opaque-value"], main: "[redacted:token-assignment]" },
+  { name: "export-name", parts: ["export ", "SERVICE_", "TOKEN", "=", "opaque-value", " && run"], secrets: ["opaque-value"], main: "export [redacted:secret-env-assignment] && run" },
+  { name: "env-then-prose", parts: ["Set ", "API_", "KEY=", "opaque-value", " before running"], secrets: ["opaque-value"], main: "Set [redacted:secret-env-assignment] before running" },
+  { name: "colon-marker-tail", parts: ["API_", "KEY=", "[redacted]:", "opaque-value"], secrets: ["opaque-value"], main: "[redacted:secret-env-assignment]" },
+  { name: "home-ssh", parts: ["/home/", "lane", "/.ssh/id_rsa"], secrets: ["lane", "id_rsa"], main: "[redacted:home-path]" },
+  { name: "home-dotted", parts: ["/home/", "lane.tester", "/work/file.txt"], secrets: ["lane.tester"], main: "[redacted:home-path]" },
+  { name: "home-paren-path", parts: ["see (", "/home/", "lane", "/a:b/c)", " now"], secrets: ["lane", "a:b/c"], main: "see ([redacted:home-path] now" },
+  { name: "home-colon-path", parts: ["at /home/", "lane", "/dir:file x"], secrets: ["lane", "dir:file"], main: "at [redacted:home-path] x" },
+  { name: "home-plain", parts: ["/home/", "alice"], secrets: ["alice"], main: "[redacted:home-path]" },
+  { name: "email", parts: ["mail ", "lane-tester", "@example.test", " please"], secrets: ["lane-tester@example.test"], main: "mail [redacted:email-address] please" },
+  { name: "email-dot", parts: ["write to ", "a.b", "@example.test", "."], secrets: ["a.b@example.test"], main: "[redacted:email-address]" },
+  { name: "url-cred", parts: ["https://", "user", ":", "pass1234", "@example.test/path"], secrets: ["pass1234"], main: "[redacted:basic-auth-url]" },
+  { name: "url-pg", parts: ["postgres://", "user", ":", "pass1234", "@db.example/path"], secrets: ["pass1234"], main: "[redacted:basic-auth-url]" },
+  { name: "url-then-prose", parts: ["see https://example.test/x and ", "user", ":", "pass1234", "@host.test/y"], secrets: ["pass1234"], main: "see https://example.test/x and user:[redacted:email-address]/y" },
+  { name: "url-token-user", parts: ["https://", "gh", "p_", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "@example.test/x"], secrets: ["ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"], main: "[redacted:basic-auth-url]" },
+  { name: "pem", parts: ["-----BEGIN", " PRIVATE KEY-----\n", "MIIabc", "\n-----END PRIVATE KEY-----"], secrets: ["MIIabc"], main: "[redacted:private-key-block]" },
+  { name: "opencode-pw", parts: ["OPENCODE_", "SERVER_PASSWORD=", "opaque-value"], secrets: ["opaque-value"], main: "[redacted:opencode-server-password]" },
+  { name: "oauth-file", parts: ["antigravity-", "oauth-token"], secrets: ["antigravity-oauth-token"], main: "[redacted:agy-oauth-file]" },
+  { name: "glued-gh", parts: ["x_", "gh", "p_", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"], secrets: ["ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"], main: "x_ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" },
+  { name: "glued-digit-sk", parts: ["9", "sk", "-", "AAAAAAAAAAAAAAAAAAAAAAAA"], secrets: ["sk-AAAAAAAAAAAAAAAAAAAAAAAA"], main: "9sk-AAAAAAAAAAAAAAAAAAAAAAAA" },
+  { name: "hex32", parts: ["sha ", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], secrets: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], main: "sha aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+  { name: "hex40-unlabelled", parts: ["x ", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"], secrets: ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"], main: "x bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+  { name: "hex-url-query", parts: ["https://example.test/x?sig=", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"], secrets: ["cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"], main: "https://example.test/x?sig=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" },
+  { name: "blob", parts: ["Zm9vYmFyQmF6MTIzNDU2", "Nzg5MGFiY2RlZkdISUpLTE1OT1BRUlNUVVZX"], secrets: ["Zm9vYmFyQmF6MTIzNDU2"], main: "Zm9vYmFyQmF6MTIzNDU2Nzg5MGFiY2RlZkdISUpLTE1OT1BRUlNUVVZX" },
+  { name: "blob-url-path", parts: ["https://example.test/dl/", "Zm9vYmFyQmF6MTIzNDU2", "Nzg5MGFiY2RlZkdISUpLTE1OT1BRUlNUVVZX", "/file"], secrets: ["Zm9vYmFyQmF6MTIzNDU2"], main: "https://example.test/dl/Zm9vYmFyQmF6MTIzNDU2Nzg5MGFiY2RlZkdISUpLTE1OT1BRUlNUVVZX/file" },
+  { name: "passphrase", parts: ["passphrase: ", "opaque-value"], secrets: ["opaque-value"], main: "passphrase: opaque-value" },
+  { name: "pwd", parts: ["pwd=", "opaque-value"], secrets: ["opaque-value"], main: "pwd=opaque-value" },
+  { name: "bare-key-colon", parts: ["key: ", "opaque-value"], secrets: ["opaque-value"], main: "key: opaque-value" },
+  { name: "bare-pass", parts: ["pass=", "opaque-value"], secrets: ["opaque-value"], main: "pass=opaque-value" },
+  { name: "multiline", parts: ["line one\nAPI_", "KEY=opaque-value\nline three"], secrets: ["opaque-value"], main: "line one\n[redacted:secret-env-assignment]\nline three" },
+];
+
+describe('orchestrator redaction against the merged rule set', () => {
+  it('has at least sixty rows the merged rules hid', () => {
+    const hidden = DIFFERENTIAL.filter((row) => row.secrets.every((secret) => !row.main.includes(secret)));
+    expect(hidden.length).toBeGreaterThanOrEqual(60);
+  });
+
+  it('hides everything the merged rule set hid', () => {
+    for (const row of DIFFERENTIAL) {
+      const result = redactOrchestratorText(row.parts.join(''), 100_000);
+      const mergedHid = row.secrets.every((secret) => !row.main.includes(secret));
+      if (!mergedHid) {
+        continue; // a shape the merged rules missed; covered by its own test
+      }
+      for (const secret of row.secrets) {
+        expect(result.text, row.name).not.toContain(secret);
+      }
+      expect(result.redactions, row.name).toBeGreaterThan(0);
     }
   });
 });

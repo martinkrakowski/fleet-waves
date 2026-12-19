@@ -131,7 +131,7 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
   frozenAssignmentRule('token-assignment', /TOKEN/i, true, /(?=[=:])/, false, true),
   frozenAssignmentRule(
     'credential-assignment',
-    /(?:secret|token|password|passwd|api[\s_-]*key|private[\s_-]*key|credential|auth)/i,
+    /(?:secret|token|password|passwd|pwd|passphrase|api[\s_-]*key|private[\s_-]*key|credential|auth)|^(?:pass|key)$/i,
     true,
     /(?=[=:])/,
     true,
@@ -141,9 +141,17 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
   frozenScannerRule('long-hex', /[0-9A-Fa-f]{32,512}/, 'long-hex'),
   frozenScannerRule('long-opaque-blob', /[A-Za-z0-9+/_-]{40,512}={0,2}/, 'long-opaque'),
   // The user name keeps its dots (`lane.tester`), so a dotted home path is
-  // one match and not a match that stops at the dot. A closing parenthesis or
-  // colon ends the path instead of being consumed as prose.
-  frozenRule('home-path', /\/home\/[A-Za-z0-9._-]{1,64}(?:\/[^\s"'<>():)]*)?/i, /[^\s"'<>():)]/),
+  // one match and not a match that stops at the dot. Once a slash follows the
+  // name, the whole path is consumed (a colon or bracket inside it is part of it);
+  // a bracket or colon directly after the name is prose and stays.
+  frozenRule(
+    'home-path',
+    /\/home\/[A-Za-z0-9._-]{1,64}(?:\/[^\s"'<>]{0,1024})?/i,
+    /[^\s"'<>]/,
+    // Complete unless the path used its whole bound or the name its 64 characters: a bracket or colon straight after a
+    // shorter match is prose.
+    /^(?!\/home\/[A-Za-z0-9._-]{64}$)[\s\S]{0,1094}$/i,
+  ),
   frozenRule('email-address', /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\b/i),
 ]);
 
@@ -193,7 +201,7 @@ function isAssignmentWhitespace(character: string): boolean {
 
 /** Whether a character may occur in an environment-variable or field name. */
 function isAssignmentNameCharacter(character: string): boolean {
-  return /[A-Za-z0-9_. -]/.test(character);
+  return /[A-Za-z0-9_.-]/.test(character);
 }
 
 /**
@@ -343,11 +351,16 @@ function consumeAssignmentValue(text: string, start: number): AssignmentValue {
   return consumeUnquotedAssignmentValue(text, start);
 }
 
+/**
+ * An assignment value that is EXACTLY a redaction marker (optionally quoted, optionally followed by a closing
+ * bracket, comma or similar), as an earlier pass writes it. A value that merely starts with a marker, such as a
+ * marker followed by `:` and more text, is not one and is redacted whole.
+ */
+const REDACTED_ASSIGNMENT_VALUE = /^["']?\[redacted(?::[a-z0-9-]{1,64})?\]["']?(?:[}\]),;]|$)/;
+
 /** Whether an assignment value is already one of the redaction markers. */
 function isRedactedAssignmentValue(text: string, start: number, end: number): boolean {
-  const raw = text.slice(start, end).trim();
-  const withoutQuote = raw.startsWith('"') || raw.startsWith("'") ? raw.slice(1) : raw;
-  return withoutQuote.startsWith('[redacted');
+  return REDACTED_ASSIGNMENT_VALUE.test(text.slice(start, end).trim());
 }
 
 const MAX_URL_SCHEME_LENGTH = 64;
@@ -414,7 +427,17 @@ function consumeUrlRemainder(text: string, start: number): UrlRemainder {
  * is not a match, so a long credential-free URL remains ordinary text.
  */
 function consumeCredentialUrl(text: string, start: number): CredentialUrl {
-  const window = text.slice(start, Math.min(text.length, start + MAX_URL_SEARCH_LENGTH));
+  let windowEnd = start;
+  while (
+    windowEnd < text.length &&
+    windowEnd - start < MAX_URL_SEARCH_LENGTH &&
+    !isAssignmentWhitespace(text.charAt(windowEnd))
+  ) {
+    windowEnd += 1;
+  }
+  // The userinfo of a URL never holds whitespace: the window ends at the first one, so a harmless URL followed by
+  // prose is never joined to a later `:` and `@`.
+  const window = text.slice(start, windowEnd);
   const at = window.indexOf('@');
   if (at < 0) {
     return { end: start, matched: false, overlong: false };
@@ -538,8 +561,15 @@ function ruleStep(rule: OrchestratorRedactionRule, text: string, match: RegExpEx
   return plainStep(rule, text, match);
 }
 
+/** One rule applied to a text: the new text, the match count and whether the rule failed closed (wiped the text). */
+interface RuleApplication {
+  readonly text: string;
+  readonly count: number;
+  readonly wiped?: true;
+}
+
 /** Applies one ordinary rule and returns the rewritten text plus its match count. */
-function applyRule(text: string, rule: OrchestratorRedactionRule): { readonly text: string; readonly count: number } {
+function applyRule(text: string, rule: OrchestratorRedactionRule): RuleApplication {
   const flags = rule.pattern.flags.replace(/g/g, '');
   const pattern = new RegExp(rule.pattern.source, `${flags}g`);
   const parts: string[] = [];
@@ -553,7 +583,7 @@ function applyRule(text: string, rule: OrchestratorRedactionRule): { readonly te
     }
     const step = ruleStep(rule, text, match);
     if (step.kind === 'fail-closed') {
-      return { text: `[redacted:${rule.name}]`, count: count + 1 };
+      return { text: `[redacted:${rule.name}]`, count: count + 1, wiped: true };
     }
     pattern.lastIndex = step.next;
     if (step.kind === 'skip') {
@@ -600,7 +630,7 @@ function readAuthorizationValue(text: string, start: number): HeaderValue {
 function applyAuthorizationRule(
   text: string,
   rule: OrchestratorRedactionRule,
-): { readonly text: string; readonly count: number } {
+): RuleApplication {
   const pattern = new RegExp(rule.pattern.source, 'gi');
   const parts: string[] = [];
   let cursor = 0;
@@ -628,7 +658,7 @@ function applyAuthorizationRule(
     }
     const value = readAuthorizationValue(text, index);
     if (value.overlong) {
-      return { text: `[redacted:${rule.name}]`, count: count + 1 };
+      return { text: `[redacted:${rule.name}]`, count: count + 1, wiped: true };
     }
     if (value.empty || isRedactedAssignmentValue(text, index, value.end)) {
       pattern.lastIndex = match.index + 1;
@@ -717,7 +747,7 @@ function followsAlphanumeric(text: string, valueStart: number): boolean {
 function applyLongHexRule(
   text: string,
   rule: OrchestratorRedactionRule,
-): { readonly text: string; readonly count: number } {
+): RuleApplication {
   const pattern = new RegExp(rule.pattern.source, 'g');
   const parts: string[] = [];
   let cursor = 0;
@@ -730,13 +760,12 @@ function applyLongHexRule(
     }
     const end = match.index + match[0].length;
     if (end < text.length && /[0-9A-Fa-f]/.test(text.charAt(end))) {
-      return { text: `[redacted:${rule.name}]`, count: count + 1 };
+      return { text: `[redacted:${rule.name}]`, count: count + 1, wiped: true };
     }
     if (
       isLabelledCommitId(text, match.index, match[0].length) ||
       followsKnownIdPrefix(text, match.index) ||
-      followsAlphanumeric(text, match.index) ||
-      isCredentialFreeUrl(text, match.index, end)
+      followsAlphanumeric(text, match.index)
     ) {
       pattern.lastIndex = end;
       continue;
@@ -790,36 +819,43 @@ function isOpaqueRun(value: string): boolean {
   return hasMixedOpaqueShape(value) && !pureHex;
 }
 
-/** The end of the URL-shaped text around one candidate, bounded at one KiB. */
-function boundedUrlEnd(text: string, start: number): number {
-  let index = start;
-  let length = 0;
-  while (index < text.length && !isAssignmentWhitespace(text.charAt(index))) {
-    index += 1;
-    length += 1;
-    if (length > MAX_URL_REMAINDER_LENGTH) {
-      break;
-    }
+/** Whether the whitespace-delimited word around `index` holds a URL scheme marker before it (bounded look-back). */
+function isInsideUrl(text: string, index: number): boolean {
+  let start = index;
+  while (start > 0 && index - start < MAX_URL_REMAINDER_LENGTH && !isAssignmentWhitespace(text.charAt(start - 1))) {
+    start -= 1;
   }
-  return index;
+  return text.slice(start, index).includes('://');
 }
 
-/** Whether one candidate belongs to a credential-free URL without another colon. */
-function isCredentialFreeUrl(text: string, start: number, end: number): boolean {
-  const searchStart = Math.max(0, start - MAX_URL_REMAINDER_LENGTH);
-  const before = text.slice(searchStart, start);
-  const scheme = before.lastIndexOf('://');
-  if (scheme < 0) {
-    return false;
+/**
+ * Redacts the path or query segments of one URL that are opaque by themselves; the host and plain path words stay
+ * readable. Appends the rewritten parts to `parts` and returns the new cursor and the number of segments redacted.
+ */
+function redactOpaqueUrlSegments(
+  text: string,
+  value: string,
+  blobStart: number,
+  cursorIn: number,
+  parts: string[],
+): { readonly cursor: number; readonly count: number } {
+  let cursor = cursorIn;
+  let count = 0;
+  let offset = 0;
+  for (const segment of value.split('/')) {
+    if (segment.length >= MIN_URL_SEGMENT_LENGTH && isOpaqueRun(segment)) {
+      parts.push(text.slice(cursor, blobStart + offset));
+      parts.push('[redacted:long-opaque-blob]');
+      cursor = blobStart + offset + segment.length;
+      count += 1;
+    }
+    offset += segment.length + 1;
   }
-  const afterScheme = searchStart + scheme + 3;
-  const beforeCandidate = text.slice(afterScheme, start);
-  if (/\s/u.test(beforeCandidate)) {
-    return false;
-  }
-  const urlEnd = boundedUrlEnd(text, start);
-  return !text.slice(afterScheme, Math.max(urlEnd, end)).includes(':');
+  return { cursor, count };
 }
+
+/** The shortest URL path or query segment judged opaque on its own (the blob rule's bound). */
+const MIN_URL_SEGMENT_LENGTH = 40;
 
 /** The minimum opaque remainder length after a known id is kept. */
 const MIN_OPAQUE_REMAINDER_LENGTH = 20;
@@ -833,7 +869,7 @@ function shouldRedactOpaqueRemainder(value: string): boolean {
 function applyLongOpaqueRule(
   text: string,
   rule: OrchestratorRedactionRule,
-): { readonly text: string; readonly count: number } {
+): RuleApplication {
   const pattern = new RegExp(rule.pattern.source, 'g');
   const parts: string[] = [];
   let cursor = 0;
@@ -848,13 +884,20 @@ function applyLongOpaqueRule(
     const value = matched.replace(/=+$/, '');
     const end = match.index + matched.length;
     if (end < text.length && /[-A-Za-z0-9+/_=]/.test(text.charAt(end))) {
-      return { text: `[redacted:${rule.name}]`, count: count + 1 };
+      return { text: `[redacted:${rule.name}]`, count: count + 1, wiped: true };
     }
-    if (!isOpaqueRun(value) || isCredentialFreeUrl(text, match.index, end)) {
+    if (!isOpaqueRun(value)) {
       pattern.lastIndex = end;
       continue;
     }
 
+    if (isInsideUrl(text, match.index)) {
+      const redacted = redactOpaqueUrlSegments(text, value, match.index, cursor, parts);
+      cursor = redacted.cursor;
+      count += redacted.count;
+      pattern.lastIndex = end;
+      continue;
+    }
     const ranges = knownOpaqueIdRanges(value);
     const blobStart = match.index;
     let localCursor = 0;
@@ -893,7 +936,7 @@ function applyLongOpaqueRule(
 function applyScannerRule(
   text: string,
   rule: OrchestratorRedactionRule,
-): { readonly text: string; readonly count: number } {
+): RuleApplication {
   if (rule.scanner === 'authorization') {
     return applyAuthorizationRule(text, rule);
   }
@@ -986,17 +1029,20 @@ export function redactOrchestratorText(text: unknown, maxBytes: unknown): Orches
 
     let redacted = removeControlBytes(text);
     let redactions = 0;
+    // A rule that failed closed replaced the whole text by its marker: the answer says so through `truncated`.
+    let wiped = false;
     for (const rule of ORCHESTRATOR_REDACTION_RULES) {
       const applied = rule.scanner === undefined ? applyRule(redacted, rule) : applyScannerRule(redacted, rule);
       redacted = applied.text;
       redactions += applied.count;
+      wiped = wiped || applied.wiped === true;
     }
 
     const bounded = truncateUtf8(redacted, maxBytes as number);
     return {
       text: bounded.text,
       redactions,
-      truncated: bounded.truncated,
+      truncated: bounded.truncated || wiped,
     };
   } catch {
     return INVALID_REDACTION_RESULT;
