@@ -12,6 +12,8 @@ import {
   ORCHESTRATOR_SNAPSHOT_RUNS_MAX,
   ORCHESTRATOR_SNAPSHOT_UNITS_MAX,
   ORCHESTRATOR_NOT_STOPPABLE_STATES,
+  ORCHESTRATOR_PASS_SLOW_MINUTES,
+  ORCHESTRATOR_PASS_VERY_SLOW_MINUTES,
   ORCHESTRATOR_TEXT_OVER_LIMIT_SIGN,
   isOrchestratorSnapshotTextOverLimit,
   ORCHESTRATOR_SNAPSHOT_TEXT_MAX_BYTES,
@@ -855,7 +857,7 @@ describe('orchestrator snapshot', () => {
   it('answers unknown for a run it was not given a detector for or did not validate', () => {
     expect(stuck(null)).toBe('unknown');
     expect(stuck({ state: 'running', minutesInState: 61, stageLimitMinutes: 60, minutesSinceActivity: 15 })).toBe('over');
-    expect(orchestratorRunStuck.length).toBe(2);
+    expect(orchestratorRunStuck).toHaveLength(2);
   });
 
   it('bounds the rendered text and cuts whole units, then pull requests, with a sign', () => {
@@ -1003,7 +1005,7 @@ describe('orchestrator snapshot', () => {
         findings: findings as never,
       }));
       expect(bytes(text)).toBeGreaterThan(ORCHESTRATOR_SNAPSHOT_TEXT_MAX_BYTES);
-      expect(text.split('\n').filter((line) => line.startsWith('run id=')).length).toBe(150);
+      expect(text.split('\n').filter((line) => line.startsWith('run id='))).toHaveLength(150);
       expect(text).toContain('finding id=finding-1');
       expect(text).toContain('finding id=finding-2');
       expect(text).not.toContain('unit lane=');
@@ -1012,5 +1014,50 @@ describe('orchestrator snapshot', () => {
       expect(isOrchestratorSnapshotTextOverLimit(text)).toBe(true);
       expect(isOrchestratorSnapshotTextOverLimit(renderOrchestratorSnapshot(built()))).toBe(false);
     });
+  });
+
+  it('puts pass times in bands in the hash so a new pass time alone leaves it unchanged', () => {
+    const at = (passMinutes: (number | null)[]): string | null =>
+      snapshotHash(built(input({ ops: operations({ passMinutes }) })), sha256);
+    const base = at([3, 12, 40]);
+    expect(base).not.toBeNull();
+    expect(at([4, 19, 45])).toBe(base);
+    expect(at([ORCHESTRATOR_PASS_SLOW_MINUTES, 12, 40])).not.toBe(base);
+    expect(at([3, ORCHESTRATOR_PASS_VERY_SLOW_MINUTES, 40])).not.toBe(base);
+    expect(at([3, 12, null])).not.toBe(base);
+    expect(renderOrchestratorSnapshot(built(input({ ops: operations({ passMinutes: [3, 12, 40] }) })))).toContain('pass-minutes: 3,12,40');
+  });
+
+  it('gives a snapshot that was stored and read again the same hash, and crossing the threshold still changes it', () => {
+    const snapshotWith = (minutesInState: number): OrchestratorSnapshot =>
+      built(input({ runs: [run({ minutesInState, stageLimitMinutes: 60, minutesSinceActivity: 30 })] }));
+    const reread = (snapshot: OrchestratorSnapshot): OrchestratorSnapshot => JSON.parse(JSON.stringify(snapshot)) as OrchestratorSnapshot;
+    const within = snapshotWith(50);
+    const over = snapshotWith(70);
+    expect(within.runs[0]?.stuck).toBe('within');
+    expect(over.runs[0]?.stuck).toBe('over');
+    expect(snapshotHash(reread(within), sha256)).toBe(snapshotHash(within, sha256));
+    expect(snapshotHash(reread(over), sha256)).toBe(snapshotHash(over, sha256));
+    expect(snapshotHash(reread(over), sha256)).not.toBe(snapshotHash(reread(within), sha256));
+    expect(renderOrchestratorSnapshot(reread(over))).toContain('flag=OVER');
+  });
+
+  it('answers a typed refusal or unknown when the Proxy detector is missing', () => {
+    expect(buildOrchestratorSnapshot(input(), undefined as never)).toEqual({ ok: false, reason: 'malformed-input' });
+    expect(orchestratorRunStuck({ state: 'running', minutesInState: 61, stageLimitMinutes: 60, minutesSinceActivity: 15 }, undefined as never)).toBe('unknown');
+  });
+
+  it('counts the bytes of multi-byte text at the bound and never cuts inside a character', () => {
+    const euro = '\u20ac'.repeat(400);
+    const units = Array.from({ length: 100 }, (_, index) => unit({ lane: `lane-${index}`, title: euro }));
+    const prs = Array.from({ length: 100 }, (_, index) => pullRequest({ number: index + 1, labels: [`l${index}`] }));
+    const snapshot = built(input({ units, openPrs: prs }));
+    const hand = { ...snapshot, units: [...snapshot.units, ...snapshot.units.map((entry, index) => ({ ...entry, lane: `more-${index}` }))] } as OrchestratorSnapshot;
+    const text = renderOrchestratorSnapshot(hand);
+    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(ORCHESTRATOR_SNAPSHOT_TEXT_MAX_BYTES);
+    expect(text.length).toBeLessThan(Buffer.byteLength(text, 'utf8'));
+    expect(Buffer.from(text, 'utf8').toString('utf8')).toBe(text);
+    expect(text).not.toContain('\ufffd');
+    expect(text).toMatch(/text limit: \d+ units lines omitted/);
   });
 });
