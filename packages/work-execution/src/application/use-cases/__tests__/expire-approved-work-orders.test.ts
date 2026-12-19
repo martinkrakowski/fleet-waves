@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { AttemptRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
-import { expiredApprovedWorkOrders } from '../../../domain/work-order-expiry.js';
+import { expiredApprovedWorkOrders, hasDeadPrerequisite } from '../../../domain/work-order-expiry.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
@@ -361,5 +361,157 @@ describe('ExpireApprovedWorkOrdersUseCase (C2)', () => {
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+const LATER = '2026-12-15T10:30:00.000Z';
+const DAY_LATER = '2026-12-16T10:00:00.000Z';
+
+function capReservation(workOrderId: string) {
+  return {
+    id: 'res-1', attemptId: 'attempt-9', hostId: 'host-1', hostName: 'host-1', slotIndex: 0, held: true,
+    workOrderId, reservedAtIso: PAST, releasedAtIso: null,
+  } as never;
+}
+
+describe('dead waits (prerequisite missing or stopped without a successor)', () => {
+  it('hasDeadPrerequisite: missing and stopped are dead; merged, live and re-dispatched are not', () => {
+    const dep = workOrder('wo-dep', { prerequisiteWorkOrderIds: ['wo-pre'] });
+    expect(hasDeadPrerequisite(dep, [dep])).toBe(true);
+    expect(hasDeadPrerequisite(dep, [dep, workOrder('wo-pre', { state: 'stopped' })])).toBe(true);
+    expect(hasDeadPrerequisite(dep, [dep, workOrder('wo-pre', { state: 'merged' })])).toBe(false);
+    expect(hasDeadPrerequisite(dep, [dep, workOrder('wo-pre', { state: 'implementing' })])).toBe(false);
+    expect(hasDeadPrerequisite(workOrder('wo-free'), [])).toBe(false);
+    const successor = workOrder('wo-pre-2', { createdAtIso: LATER });
+    expect(hasDeadPrerequisite(dep, [dep, workOrder('wo-pre', { state: 'stopped' }), successor])).toBe(false);
+    const superseding = workOrder('wo-other', { taskId: 'task-9', supersedesWorkOrderId: 'wo-pre' });
+    expect(hasDeadPrerequisite(dep, [dep, workOrder('wo-pre', { state: 'stopped' }), superseding])).toBe(false);
+    const otherTask = workOrder('wo-pre-3', { taskId: 'task-9', createdAtIso: LATER });
+    expect(hasDeadPrerequisite(dep, [dep, workOrder('wo-pre', { state: 'stopped' }), otherTask])).toBe(true);
+    const otherPlan = workOrder('wo-pre-4', { createdAtIso: LATER, planRef: { projectId: 'project-a', planId: 'plan-1', laneId: 'lane-1' } });
+    expect(hasDeadPrerequisite(dep, [dep, workOrder('wo-pre', { state: 'stopped' }), otherPlan])).toBe(true);
+  });
+
+  it('expires an order whose prerequisite is missing or stopped', async () => {
+    const s = stores();
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-missing', { prerequisiteWorkOrderIds: ['wo-gone'], ownedPaths: ['a.ts'] }));
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-stopped', { prerequisiteWorkOrderIds: ['wo-pre'], ownedPaths: ['b.ts'] }));
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-pre', { state: 'stopped', ownedPaths: ['c.ts'], updatedAtIso: CREATED, taskId: 'task-2' }));
+    const attention = vi.fn(raised);
+
+    const result = await useCase(s, attention).expireApprovedWorkOrders(PAST);
+
+    expect(result).toEqual({ outcome: 'completed', expired: ['wo-missing', 'wo-stopped'] });
+    expect((await s.workOrderRepo.findWorkOrderById('wo-stopped'))?.state).toBe('stopped');
+  });
+
+  it('keeps an order whose stopped prerequisite was re-dispatched under a newer work order', async () => {
+    const s = stores();
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-dep', { prerequisiteWorkOrderIds: ['wo-pre'], ownedPaths: ['a.ts'] }));
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-pre', { state: 'stopped', ownedPaths: ['c.ts'], updatedAtIso: CREATED }));
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-pre-2', { ownedPaths: ['d.ts'], createdAtIso: LATER, updatedAtIso: INSIDE }));
+
+    expect(await useCase(s, vi.fn(raised)).expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: [] });
+    expect((await s.workOrderRepo.findWorkOrderById('wo-dep'))?.state).toBe('approved');
+  });
+
+  it('still expires a dead wait while the cap is full or the paths overlap live work, but not a live wait', async () => {
+    const s = stores();
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-dead', { prerequisiteWorkOrderIds: ['wo-gone'] }));
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-live-wait', { prerequisiteWorkOrderIds: ['wo-pre'], ownedPaths: ['z.ts'] }));
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-pre', { state: 'implementing', ownedPaths: ['y.ts'], updatedAtIso: PAST }));
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-other', { state: 'implementing', updatedAtIso: PAST }));
+    await s.executionJournal.saveCapacityReservation(capReservation('wo-other'));
+
+    expect(await useCase(s, vi.fn(raised), { maxActiveRuns: 1 }).expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: ['wo-dead'] });
+    expect((await s.workOrderRepo.findWorkOrderById('wo-live-wait'))?.state).toBe('approved');
+  });
+
+  it('a prerequisite re-dispatched after the candidate read stops the expiry', async () => {
+    const s = stores();
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-dep', { prerequisiteWorkOrderIds: ['wo-pre'], ownedPaths: ['a.ts'] }));
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-pre', { state: 'stopped', ownedPaths: ['c.ts'], updatedAtIso: CREATED }));
+    const exclusive = async <T>(work: () => Promise<T>) => {
+      await s.workOrderRepo.saveWorkOrder(workOrder('wo-pre-2', { ownedPaths: ['d.ts'], createdAtIso: LATER, updatedAtIso: PAST }));
+      return { outcome: 'ran' as const, value: await work() };
+    };
+
+    expect(await useCase(s, vi.fn(raised), { exclusive }).expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: [] });
+    expect((await s.workOrderRepo.findWorkOrderById('wo-dep'))?.state).toBe('approved');
+  });
+});
+
+describe('long-wait attention (waitAttentionHours)', () => {
+  async function waiting() {
+    const s = stores();
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-wait', { prerequisiteWorkOrderIds: ['wo-pre'], ownedPaths: ['a.ts'] }));
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-pre', { state: 'implementing', ownedPaths: ['c.ts'], updatedAtIso: DAY_LATER }));
+    return s;
+  }
+
+  it('raises one attention item per order past the hours and releases nothing; not before', async () => {
+    const s = await waiting();
+    const attention = vi.fn(raised);
+    const expiry = useCase(s, attention, { waitAttentionHours: 24 });
+
+    expect(await expiry.expireApprovedWorkOrders('2026-12-16T09:59:00.000Z')).toEqual({ outcome: 'completed', expired: [] });
+    expect(attention).not.toHaveBeenCalled();
+
+    expect(await expiry.expireApprovedWorkOrders(DAY_LATER)).toEqual({ outcome: 'completed', expired: [] });
+    await expiry.expireApprovedWorkOrders('2026-12-16T11:00:00.000Z');
+    expect(attention).toHaveBeenCalledTimes(1);
+    expect(attention).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'work-order-waiting', subject: { kind: 'work-order', ref: 'wo-wait' } }),
+      'work-execution',
+    );
+    expect((await s.workOrderRepo.findWorkOrderById('wo-wait'))?.state).toBe('approved');
+  });
+
+  it('dedupes per order across instances sharing a set, and retries after a refused notice', async () => {
+    const s = await waiting();
+    const waitNoticed = new Set<string>();
+    const refused = vi.fn(async () => ({ outcome: 'refused' }));
+    await useCase(s, refused, { waitNoticed }).expireApprovedWorkOrders(DAY_LATER);
+    await useCase(s, refused, { waitNoticed }).expireApprovedWorkOrders(DAY_LATER);
+    expect(refused).toHaveBeenCalledTimes(2);
+
+    const attention = vi.fn(raised);
+    await useCase(s, attention, { waitNoticed }).expireApprovedWorkOrders(DAY_LATER);
+    await useCase(s, attention, { waitNoticed }).expireApprovedWorkOrders(DAY_LATER);
+    expect(attention).toHaveBeenCalledTimes(1);
+  });
+
+  it('halted hours do not count, and an order with a run is not noticed', async () => {
+    const s = await waiting();
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-run', { ownedPaths: ['r.ts'] }));
+    await s.runRepo.create(runFor('wo-run'));
+    const attention = vi.fn(raised);
+
+    await useCase(s, attention, { waitAttentionHours: 24 }).expireApprovedWorkOrders(DAY_LATER, '2026-12-16T05:00:00.000Z');
+    expect(attention).not.toHaveBeenCalled();
+
+    await useCase(s, attention, { waitAttentionHours: 24 }).expireApprovedWorkOrders(DAY_LATER);
+    expect(attention).toHaveBeenCalledTimes(1);
+    expect(attention.mock.calls[0]?.[0]).toMatchObject({ workOrderId: 'wo-wait' });
+  });
+});
+
+describe('dead-wait grace and successors', () => {
+  it('counts the TTL from the prerequisite stop, so a dependent is not released on the first pass after it', async () => {
+    const s = stores();
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-dep', { prerequisiteWorkOrderIds: ['wo-pre'], ownedPaths: ['a.ts'] }));
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-pre', { state: 'stopped', ownedPaths: ['c.ts'], updatedAtIso: '2026-12-15T11:30:00.000Z', taskId: 'task-2' }));
+    const expiry = useCase(s, vi.fn(raised));
+
+    expect(await expiry.expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: [] });
+    expect(await expiry.expireApprovedWorkOrders('2026-12-15T13:30:00.000Z')).toEqual({ outcome: 'completed', expired: ['wo-dep'] });
+  });
+
+  it('a non-terminal order of the same plan, lane and task is a successor whatever its timestamp', () => {
+    const dep = workOrder('wo-dep', { prerequisiteWorkOrderIds: ['wo-pre'], taskId: 'task-d' });
+    const pre = workOrder('wo-pre', { state: 'stopped', createdAtIso: LATER });
+    const skewed = workOrder('wo-pre-2', { createdAtIso: CREATED });
+    expect(hasDeadPrerequisite(dep, [dep, pre, skewed])).toBe(false);
+    expect(hasDeadPrerequisite(dep, [dep, pre, { ...skewed, state: 'stopped' }])).toBe(true);
   });
 });

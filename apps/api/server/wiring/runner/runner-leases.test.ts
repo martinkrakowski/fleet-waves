@@ -41,6 +41,60 @@ const grantOf = (frames: ReturnType<LeaseStore["take"]>) => {
   return grant;
 };
 
+describe("LeaseStore cancel", () => {
+  it("drops a queued job so it is never granted, and says so", () => {
+    const store = make();
+    store.enqueue(A, spec({ jobId: "job-q" }));
+    expect(store.cancel("job-q", "operator")).toBe(true);
+    expect(store.take(A)).toBeNull();
+    expect(store.cancel("job-q", "operator")).toBe(false);
+  });
+  it("cancelling a live epoch also drops a queued later epoch of the same job", () => {
+    const store = make();
+    store.enqueue(A, spec({ epoch: 1 }));
+    store.take(A);
+    store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 }));
+    expect(store.cancel("job-1", "operator")).toBe(true);
+    const frames = store.take(A)!;
+    expect(frames.map((f) => f.type)).toEqual(["cancel"]);
+    expect(store.take(A)).toBeNull();
+  });
+});
+
+describe("LeaseStore cancel tombstone", () => {
+  it("never grants a later epoch of a cancelled job, queued or enqueued after the cancel", () => {
+    const store = make();
+    store.enqueue(A, spec({ epoch: 1 }));
+    store.take(A);
+    expect(store.cancel("job-1", "operator")).toBe(true);
+    expect(store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 }))).toEqual({ ok: false, reason: "cancelled" });
+    expect(store.take(A)!.map((f) => f.type)).toEqual(["cancel"]);
+    expect(store.take(A)).toBeNull();
+  });
+  it("keeps every tombstone, however many jobs were cancelled", () => {
+    const store = make();
+    for (let i = 0; i < 4200; i += 1) {
+      const jobId = `job-${i}`;
+      expect(store.enqueue(A, spec({ jobId, leaseId: `lease-${i}`, epoch: i + 1 })).ok).toBe(true);
+      store.take(A);
+      expect(store.cancel(jobId, "operator")).toBe(true);
+      store.finish(jobId);
+    }
+    for (const i of [0, 1, 4199]) {
+      expect(store.enqueue(A, spec({ jobId: `job-${i}`, leaseId: "later", epoch: 9_999_999 }))).toEqual({ ok: false, reason: "cancelled" });
+    }
+  });
+  it("applies a cancel completely or not at all", () => {
+    const store = make();
+    store.enqueue(A, spec({ epoch: 1 }));
+    store.take(A);
+    store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 }));
+    for (let i = 0; i < MAX_FRAMES_PER_PULL; i += 1) store.cancel("job-1", "operator");
+    // The frame queue is full: the cancel is refused whole.
+    expect(store.cancel("job-1", "operator")).toBe(false);
+  });
+});
+
 describe("LeaseStore queue", () => {
   it("hands a lease only to its runner, FIFO, and mints the token at take", () => {
     const store = make();

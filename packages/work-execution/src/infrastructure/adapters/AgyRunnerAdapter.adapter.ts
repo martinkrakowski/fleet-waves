@@ -505,7 +505,7 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     }
   }
 
-  /** The guarded start: pre-check, the run, then a post-check only for a started run. */
+  /** The guarded start: pre-check, the run, then a post-check on every exit path. */
   private async runGuarded(
     request: StartRunnerSessionRequest,
     model: string,
@@ -532,17 +532,45 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     if (pre.outcome !== 'clean') {
       return { outcome: 'runner-unavailable', reason: 'agy guard: unavailable' };
     }
-    const started = await this.runAgy(request, model);
-    if (started.outcome !== 'started') {
-      return started;
+    let result: StartRunnerSessionResult;
+    try {
+      result = await this.runAgy(request, model);
+    } catch (error) {
+      // The run may have touched the pinned files before it threw: verify (best effort), then let
+      // the throw propagate so the caller reconciles the unknown start.
+      await this.postRunCheck(guard, settleSeconds).catch(() => undefined);
+      throw error;
     }
-    await (this.options.sleep ?? defaultSleep)(settleSeconds * 1000);
-    const post = await guard.check();
-    if (post.outcome !== 'clean') {
+    // The post-check runs on every exit path (started, blocked, refused, no exit status), not
+    // only for a started run. A throw from the check or the settle wait propagates (reconciling).
+    const post = await this.postRunCheck(guard, settleSeconds);
+    if (post === 'clean') {
+      return result;
+    }
+    if (result.outcome === 'started') {
       this.worktreeByAttemptId.delete(request.attemptId);
       return { outcome: 'refused', reason: 'agy guard: pinned hashes differ after the run' };
     }
-    return started;
+    // Blocked: the lane may still be live, so the result and its reservation stay, whatever the check says.
+    if (result.outcome === 'blocked') {
+      return result;
+    }
+    // Any other non-started result: changed pins refuse; busy or unreadable keep the result.
+    return post === 'changed'
+      ? { outcome: 'refused', reason: 'agy guard: pinned hashes differ after the run' }
+      : result;
+  }
+
+  /** Settles, then re-checks the guard. Throws from the wait or the check propagate. */
+  private async postRunCheck(
+    guard: AgyGuardPort,
+    settleSeconds: number,
+  ): Promise<'clean' | 'busy' | 'changed' | 'unavailable'> {
+    await (this.options.sleep ?? defaultSleep)(settleSeconds * 1000);
+    const post = await guard.check();
+    return post.outcome === 'clean' || post.outcome === 'busy' || post.outcome === 'changed'
+      ? post.outcome
+      : 'unavailable';
   }
 
   private async runAgy(
