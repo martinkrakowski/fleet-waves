@@ -9,7 +9,10 @@
  * `shadow.jsonl.5`: the fresh journal holding the new row is written and synced at
  * `shadow.jsonl.next` before any rename, the generations shift one step older and the one beyond
  * the cap is evicted only once the row is in place, so a refused append never rewrites or loses a
- * recorded row. Every row is validated strictly and stores only ids, codes, a zoned ISO time and
+ * recorded row. A rotation that was interrupted at any step is healed under the next append's lock
+ * (a leftover staged file or evicted generation is dropped or put back), and an append reads only
+ * the end of the current journal, never the generations. A linked `host-throttle` directory is
+ * refused. Every row is validated strictly and stores only ids, codes, a zoned ISO time and
  * finite numbers. Deterministic; never throws.
  */
 
@@ -80,7 +83,7 @@ const SIGNAL_KEYS: readonly string[] = [
   'gateHeldSlots',
 ];
 const REASON_CODES: readonly string[] = ['ok', 'sample-unavailable', 'facts-unavailable'];
-const QUERY_KEYS: readonly string[] = ['sinceIso', 'hostName', 'max'];
+const QUERY_KEYS: readonly string[] = ['sinceIso', 'untilIso', 'hostName', 'max'];
 const HOST_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const PATH_SHAPE_PATTERN = /[/\\]|\.\./;
 const ROW_LIMITS: PlainDataLimits = {
@@ -111,6 +114,12 @@ const ROW_REASONS: ReadonlySet<string> = new Set([
   'too-many-keys',
 ]);
 const NEWLINE = Buffer.from('\n', 'utf8');
+/** The most of the journal's end an append reads: far above one row, never a whole file. */
+const TAIL_WINDOW_BYTES = 8192;
+const MAX_FILE_BYTES_LIMIT = 16_777_216;
+const MAX_GENERATIONS_LIMIT = 20;
+const MAX_LOCK_TIMEOUT_MS = 10_000;
+const PSI_MAX_PERCENT = 100;
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -126,6 +135,11 @@ interface JournalState {
   readonly endsWithNewline: boolean;
 }
 
+/** The end of the current journal: all an append needs to know about it. */
+type Tail =
+  | { readonly ok: true; readonly size: number | null; readonly endsWithNewline: boolean }
+  | { readonly ok: false };
+
 type Loaded =
   | { readonly ok: true; readonly state: JournalState }
   | { readonly ok: false; readonly reasonCode: HostThrottleShadowReadRefusalCode };
@@ -134,13 +148,25 @@ type Parsed =
   | { readonly ok: true; readonly rows: readonly HostThrottleShadowRow[]; readonly endsWithNewline: boolean }
   | { readonly ok: false };
 
+/**
+ * The options as given: a value outside its bound makes the adapter refuse every call with
+ * `invalid-input` rather than run on a silently different setting.
+ */
 export interface HostThrottleShadowJournalOptions {
   /** The installation state directory; omitted or blank means an in-memory journal for the process. */
   readonly stateDir?: string;
+  /** The size at which the journal rotates, a safe integer from 1 to 16 MiB; default 1 MiB. */
   readonly maxFileBytes?: number;
+  /** The generations kept, an integer from 1 to 20; default 5. */
   readonly maxGenerations?: number;
+  /** The wait for the file lock, an integer from 1 to 10000 ms; default 500. */
   readonly lockTimeoutMs?: number;
   readonly isProxy?: IsProxy;
+}
+
+/** An absent option is its default; a present one must be an integer within the bounds. */
+function isIntegerWithin(value: unknown, min: number, max: number): boolean {
+  return value === undefined || (typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max);
 }
 
 /** The error's own code, or undefined when it carries none. */
@@ -190,16 +216,22 @@ function isHostName(value: unknown): value is string {
   );
 }
 
-/** A signal is a measured number or null; a negative value and a negative zero are refused. */
-function isSignalValue(value: unknown): value is number | null {
+/**
+ * A signal is a measured number or null; a negative value, a negative zero and a number past the
+ * signal's bound are refused: a pressure average is a percent from 0 to 100 (never a fraction
+ * scaled the other way), every other signal stays within the safe integers.
+ */
+function isSignalValue(key: string, value: unknown): value is number | null {
   if (value === null) {
     return true;
   }
+  const bound = key.startsWith('psi') ? PSI_MAX_PERCENT : Number.MAX_SAFE_INTEGER;
   return (
     typeof value === 'number' &&
     Number.isFinite(value) &&
     !Object.is(value, -0) &&
-    value >= 0
+    value >= 0 &&
+    value <= bound
   );
 }
 
@@ -207,7 +239,21 @@ function isSignalSet(value: unknown): value is HostThrottleShadowSignals {
   if (!isRecord(value) || !hasExactly(value, SIGNAL_KEYS)) {
     return false;
   }
-  return SIGNAL_KEYS.every((key) => isSignalValue(value[key]));
+  return SIGNAL_KEYS.every((key) => isSignalValue(key, value[key]));
+}
+
+/**
+ * The reason code belongs to the signals: `sample-unavailable` is a sample that gave no value, so
+ * every signal is null, and `ok` is a sample that gave something, so a row with nothing read is
+ * never `ok` (unknown is never read as fulfilled).
+ */
+function reasonMatchesSignals(reasonCode: string, signals: HostThrottleShadowSignals): boolean {
+  const values = Object.values(signals) as Array<number | null>;
+  const anyRead = values.some((entry) => entry !== null);
+  if (reasonCode === 'sample-unavailable') {
+    return !anyRead;
+  }
+  return reasonCode !== 'ok' || anyRead;
 }
 
 /** The row as a validated record, or null when it is not a valid shadow row. Never echoes input. */
@@ -224,7 +270,7 @@ function parseRow(value: unknown): HostThrottleShadowRow | null {
   if (typeof value.reasonCode !== 'string' || !REASON_CODES.includes(value.reasonCode)) {
     return null;
   }
-  if (!isSignalSet(value.signals)) {
+  if (!isSignalSet(value.signals) || !reasonMatchesSignals(value.reasonCode, value.signals)) {
     return null;
   }
   return value as unknown as HostThrottleShadowRow;
@@ -232,6 +278,7 @@ function parseRow(value: unknown): HostThrottleShadowRow | null {
 
 interface ParsedQuery {
   readonly sinceIso: string | undefined;
+  readonly untilIso: string | undefined;
   readonly hostName: string | undefined;
   readonly max: number;
 }
@@ -247,11 +294,15 @@ function parseQuery(value: unknown): ParsedQuery | null {
   if (value.sinceIso !== undefined && !isZonedIsoDateTime(value.sinceIso)) {
     return null;
   }
+  if (value.untilIso !== undefined && !isZonedIsoDateTime(value.untilIso)) {
+    return null;
+  }
   if (value.hostName !== undefined && !isHostName(value.hostName)) {
     return null;
   }
   return {
     sinceIso: value.sinceIso as string | undefined,
+    untilIso: value.untilIso as string | undefined,
     hostName: value.hostName as string | undefined,
     max,
   };
@@ -296,19 +347,48 @@ function parseJournalText(bytes: Buffer): Parsed {
   return { ok: true, rows, endsWithNewline };
 }
 
+/**
+ * The newest `max` rows, oldest first, and whether older matching rows were left out. A page that
+ * is cut never ends in the middle of rows that share one time: those rows move to the next page
+ * together (unless that would leave this page empty), so paging by the oldest returned time loses
+ * and repeats nothing.
+ */
+function pageOf(
+  matched: readonly HostThrottleShadowRow[],
+  max: number,
+): { readonly rows: readonly HostThrottleShadowRow[]; readonly truncated: boolean } {
+  if (matched.length <= max) {
+    return { rows: matched, truncated: false };
+  }
+  const page = matched.slice(-max);
+  const oldestMs = Date.parse(page[0].recordedAtIso);
+  const sharesOldest = Date.parse(matched[matched.length - max - 1].recordedAtIso) === oldestMs;
+  if (!sharesOldest) {
+    return { rows: page, truncated: true };
+  }
+  const trimmed = page.filter((row) => Date.parse(row.recordedAtIso) !== oldestMs);
+  return { rows: trimmed.length > 0 ? trimmed : page, truncated: true };
+}
+
 export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJournalPort {
   private readonly target: string | null;
   private readonly maxFileBytes: number;
   private readonly maxGenerations: number;
   private readonly lockTimeoutMs: number;
   private readonly isProxy: IsProxy;
+  private readonly optionsValid: boolean;
   private memory: HostThrottleShadowRow[] = [];
   private memoryBytes = 0;
 
   constructor(options: HostThrottleShadowJournalOptions = {}) {
     const stateDir = options.stateDir;
+    this.optionsValid =
+      (stateDir === undefined || typeof stateDir === 'string') &&
+      isIntegerWithin(options.maxFileBytes, 1, MAX_FILE_BYTES_LIMIT) &&
+      isIntegerWithin(options.maxGenerations, 1, MAX_GENERATIONS_LIMIT) &&
+      isIntegerWithin(options.lockTimeoutMs, 1, MAX_LOCK_TIMEOUT_MS);
     this.target =
-      stateDir === undefined || stateDir.trim().length === 0
+      typeof stateDir !== 'string' || stateDir.trim().length === 0
         ? null
         : join(stateDir, DIRECTORY_NAME, FILE_NAME);
     this.maxFileBytes = options.maxFileBytes ?? HOST_THROTTLE_SHADOW_MAX_FILE_BYTES;
@@ -318,6 +398,9 @@ export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJourn
   }
 
   async append(row: HostThrottleShadowRow): Promise<HostThrottleShadowAppendResult> {
+    if (!this.optionsValid) {
+      return { outcome: 'refused', reasonCode: 'invalid-input' };
+    }
     try {
       const snapshot = snapshotPlainData(row, this.isProxy, ROW_LIMITS);
       if (!snapshot.ok) {
@@ -342,6 +425,9 @@ export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJourn
   }
 
   async latestForHost(hostName: string): Promise<HostThrottleShadowLatestResult> {
+    if (!this.optionsValid) {
+      return { outcome: 'unreadable', reasonCode: 'invalid-input' };
+    }
     try {
       const snapshot = snapshotPlainData(hostName, this.isProxy, QUERY_LIMITS);
       if (!snapshot.ok) {
@@ -367,6 +453,9 @@ export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJourn
   }
 
   async list(query: HostThrottleShadowQuery): Promise<HostThrottleShadowListResult> {
+    if (!this.optionsValid) {
+      return { outcome: 'unreadable', reasonCode: 'invalid-input' };
+    }
     try {
       const snapshot = snapshotPlainData(query, this.isProxy, QUERY_LIMITS);
       if (!snapshot.ok) {
@@ -382,12 +471,17 @@ export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJourn
       }
       const sinceMs =
         checked.sinceIso === undefined ? Number.NEGATIVE_INFINITY : Date.parse(checked.sinceIso);
-      const matched = loaded.state.rows.filter(
-        (row) =>
+      const untilMs =
+        checked.untilIso === undefined ? Number.POSITIVE_INFINITY : Date.parse(checked.untilIso);
+      const matched = loaded.state.rows.filter((row) => {
+        const recordedMs = Date.parse(row.recordedAtIso);
+        return (
           (checked.hostName === undefined || row.hostName === checked.hostName) &&
-          Date.parse(row.recordedAtIso) >= sinceMs,
-      );
-      return { outcome: 'listed', rows: matched.slice(-checked.max) };
+          recordedMs >= sinceMs &&
+          recordedMs < untilMs
+        );
+      });
+      return { outcome: 'listed', ...pageOf(matched, checked.max) };
     } catch {
       return { outcome: 'unreadable', reasonCode: 'store-unreadable' };
     }
@@ -414,16 +508,26 @@ export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJourn
     // Held outside the write so that a later close or lock release failure cannot hide it.
     let restoreFailed = false;
     try {
+      // A linked directory or lock path is refused before anything is created or opened: the lock
+      // helper would otherwise follow it.
+      if ((await this.directoryState(target)) === 'unsafe' || !(await this.safeTarget(`${target}.lock`))) {
+        return { outcome: 'refused', reasonCode: 'unsafe-directory' };
+      }
       await fs.mkdir(dirname(target), { recursive: true, mode: 0o700 });
+      if ((await this.directoryState(target)) !== 'ok') {
+        return { outcome: 'refused', reasonCode: 'unsafe-directory' };
+      }
       return await withFileLock(
         `${target}.lock`,
         async (): Promise<HostThrottleShadowAppendResult> => {
-          const loaded = await this.scanJournal(target);
+          // An interrupted rotation is put right first, so no earlier crash can block this append.
+          await this.healRotation(target);
+          const loaded = await this.readTail(target);
           if (!loaded.ok) {
-            // Nothing is appended over (or rotated away from) a journal that cannot be read back.
+            // Nothing is appended over (or rotated away from) a journal whose end cannot be read back.
             return { outcome: 'refused', reasonCode: 'store-unreadable' };
           }
-          const current = loaded.state;
+          const current = loaded;
           const payload = this.payloadFor(current, line);
           if (current.size !== null && current.size + payload.length > this.maxFileBytes) {
             return await this.rotate(target, line, () => {
@@ -457,8 +561,110 @@ export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJourn
     }
   }
 
+  /** The `host-throttle` directory: absent, a real directory, or unsafe (a link or not a directory). */
+  private async directoryState(target: string): Promise<'absent' | 'ok' | 'unsafe'> {
+    try {
+      const stat = await fs.lstat(dirname(target));
+      return stat.isDirectory() && !stat.isSymbolicLink() ? 'ok' : 'unsafe';
+    } catch (error: unknown) {
+      return errnoOf(error) === 'ENOENT' ? 'absent' : 'unsafe';
+    }
+  }
+
+  /** False when the path exists as a link or any other non-regular file. */
+  private async safeTarget(path: string): Promise<boolean> {
+    try {
+      const stat = await fs.lstat(path);
+      return stat.isFile() && !stat.isSymbolicLink();
+    } catch (error: unknown) {
+      return errnoOf(error) === 'ENOENT';
+    }
+  }
+
+  /**
+   * Puts an interrupted rotation right, under the lock, before an append reads or rotates. The
+   * rotation's steps are: stage `.next`, move the oldest generation to `.<n>.preserved`, shift the
+   * others, rename the staged file into place, then drop `.<n>.preserved` and `.<n+1>`. Whatever
+   * step it stopped at (a crash, or an unlink that failed and was ignored), what is left over is
+   * one of three things and each has one answer:
+   * - a staged `.next` was never acknowledged: it is dropped (a rotation that completed has none);
+   * - `.<n>.preserved` is the oldest generation set aside: it goes back to `.<n>` when that slot
+   *   is empty (nothing was shifted, or it is simply the oldest data again), and is otherwise the
+   *   generation a finished rotation evicts, so it is dropped;
+   * - `.<n+1>` is beyond the cap: it is dropped.
+   */
+  private async healRotation(target: string): Promise<void> {
+    const oldest = `${target}.${this.maxGenerations}`;
+    const preserved = `${oldest}.preserved`;
+    await unlessAbsent(() => fs.unlink(`${target}.next`));
+    if (await this.exists(preserved)) {
+      if (await this.exists(oldest)) {
+        await fs.unlink(preserved);
+      } else {
+        await fs.rename(preserved, oldest);
+      }
+    }
+    await unlessAbsent(() => fs.unlink(`${target}.${this.maxGenerations + 1}`));
+  }
+
+  private async exists(path: string): Promise<boolean> {
+    try {
+      await fs.lstat(path);
+      return true;
+    } catch (error: unknown) {
+      if (errnoOf(error) === 'ENOENT') {
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * The end of the current journal, all an append needs: its size, whether it ends with a line
+   * feed, and that its last row is a valid row. At most the last 8 KiB are read; the generations
+   * and the rest of the file are never read. A last row that is torn or damaged, a file that is not
+   * a regular file and a file past the size cap are refused.
+   */
+  private async readTail(target: string): Promise<Tail> {
+    const handle = await this.openForRead(target);
+    if (handle === null) {
+      return { ok: true, size: null, endsWithNewline: true };
+    }
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size > this.maxFileBytes) {
+        return { ok: false };
+      }
+      if (stat.size === 0) {
+        return { ok: true, size: 0, endsWithNewline: true };
+      }
+      const length = Math.min(stat.size, TAIL_WINDOW_BYTES);
+      const buffer = Buffer.alloc(length);
+      const read = await this.readFully(handle, buffer, length, stat.size - length);
+      if (read !== length) {
+        return { ok: false };
+      }
+      const text = buffer.toString('utf8');
+      const endsWithNewline = text.endsWith('\n');
+      const body = endsWithNewline ? text.slice(0, -1) : text;
+      const cut = body.lastIndexOf('\n');
+      if (cut < 0 && stat.size > length) {
+        return { ok: false };
+      }
+      let last: unknown;
+      try {
+        last = JSON.parse(body.slice(cut + 1));
+      } catch {
+        return { ok: false };
+      }
+      return parseRow(last) === null ? { ok: false } : { ok: true, size: stat.size, endsWithNewline };
+    } finally {
+      await handle.close();
+    }
+  }
+
   /** A journal that ends without a line feed gets one before the next row, never a joined row. */
-  private payloadFor(current: JournalState, line: Buffer): Buffer {
+  private payloadFor(current: { readonly size: number | null; readonly endsWithNewline: boolean }, line: Buffer): Buffer {
     if (current.size !== null && current.size > 0 && !current.endsWithNewline) {
       return Buffer.concat([NEWLINE, line]);
     }
@@ -653,6 +859,14 @@ export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJourn
       return { ok: true, state: { rows: [...this.memory], size: null, endsWithNewline: true } };
     }
     const target = this.target;
+    const directory = await this.directoryState(target);
+    if (directory === 'unsafe' || !(await this.safeTarget(`${target}.lock`))) {
+      return { ok: false, reasonCode: 'unsafe-directory' };
+    }
+    if (directory === 'absent') {
+      // Nothing was ever recorded here, and a read creates no directory and no lock.
+      return { ok: true, state: { rows: [], size: null, endsWithNewline: true } };
+    }
     try {
       return await withFileLock(
         `${target}.lock`,
@@ -750,10 +964,15 @@ export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJourn
   }
 
   /** Fills the buffer until it is full or the file ends; the number of bytes read is returned. */
-  private async readFully(handle: fs.FileHandle, buffer: Buffer, limit: number): Promise<number> {
+  private async readFully(
+    handle: fs.FileHandle,
+    buffer: Buffer,
+    limit: number,
+    start = 0,
+  ): Promise<number> {
     let filled = 0;
     while (filled < limit) {
-      const { bytesRead } = await handle.read(buffer, filled, limit - filled, filled);
+      const { bytesRead } = await handle.read(buffer, filled, limit - filled, start + filled);
       if (bytesRead === 0) {
         break;
       }

@@ -15,7 +15,9 @@ export type HostThrottleShadowReasonCode = 'ok' | 'sample-unavailable' | 'facts-
 
 /**
  * The raw signals of one observation. Every field is a measured number or `null` when the signal
- * could not be read; `null` never stands for a healthy value. The pass duration is deliberately
+ * could not be read; `null` never stands for a healthy value. The pressure averages (`psi*`) are
+ * percent, 0 to 100, never a fraction; every other number is a non-negative safe integer or a
+ * finite non-negative number. The pass duration is deliberately
  * not a field: a limit that reacted to pass length would shorten passes by starting fewer lanes
  * and feed itself, so the duration is joined at judging time from the pass trace.
  */
@@ -35,7 +37,10 @@ export interface HostThrottleShadowSignals {
   readonly psiIoFull300: number | null;
   readonly worktreeFreeBytes: number | null;
   readonly rootFreeBytes: number | null;
-  /** The time of the last commit on the host's filesystem. */
+  /**
+   * The duration of the host filesystem's last commit, in milliseconds: a duration, never a time of
+   * day.
+   */
   readonly btrfsCommitMs: number | null;
   readonly gateQueueDepth: number | null;
   readonly gateWaitMs: number | null;
@@ -53,6 +58,11 @@ export interface HostThrottleShadowRow {
   readonly activeRuns: number;
   readonly continuingPending: number;
   readonly lookAheadGateDemand: number;
+  /**
+   * Why the signals look as they do: `sample-unavailable` means no signal could be read (every
+   * signal is `null`), `ok` means at least one signal was read, `facts-unavailable` means the
+   * counts could not be completed from the facts.
+   */
   readonly reasonCode: HostThrottleShadowReasonCode;
   readonly signals: HostThrottleShadowSignals;
 }
@@ -61,9 +71,14 @@ export interface HostThrottleShadowRow {
 export interface HostThrottleShadowQuery {
   /** Only rows recorded at or after this zoned ISO time. */
   readonly sinceIso?: string;
+  /** Only rows recorded before this zoned ISO time (exclusive), so a replay can page backwards. */
+  readonly untilIso?: string;
   /** Only rows of this host. */
   readonly hostName?: string;
-  /** Newest rows kept, 1 to 500; default 100. */
+  /**
+   * Newest rows kept, 1 to 500; default 100. When more rows match, the answer says `truncated`; the
+   * next older page is the same query with `untilIso` set to the oldest returned row's time.
+   */
   readonly max?: number;
 }
 
@@ -73,6 +88,7 @@ export type HostThrottleShadowAppendRefusalCode =
   | 'invalid-row'
   | 'store-unreadable'
   | 'lock-timeout'
+  | 'unsafe-directory'
   | 'log-budget-exhausted'
   /** A failed append could not be undone: the journal may no longer be as it was before. */
   | 'journal-restore-failed';
@@ -83,6 +99,7 @@ export type HostThrottleShadowReadRefusalCode =
   | 'store-unreadable'
   | 'store-too-large'
   | 'malformed-row'
+  | 'unsafe-directory'
   | 'lock-timeout';
 
 export type HostThrottleShadowAppendResult =
@@ -90,7 +107,12 @@ export type HostThrottleShadowAppendResult =
   | { readonly outcome: 'refused'; readonly reasonCode: HostThrottleShadowAppendRefusalCode };
 
 export type HostThrottleShadowListResult =
-  | { readonly outcome: 'listed'; readonly rows: readonly HostThrottleShadowRow[] }
+  | {
+      readonly outcome: 'listed';
+      readonly rows: readonly HostThrottleShadowRow[];
+      /** True when older matching rows exist that were left out because of `max`. */
+      readonly truncated: boolean;
+    }
   | { readonly outcome: 'unreadable'; readonly reasonCode: HostThrottleShadowReadRefusalCode };
 
 export type HostThrottleShadowLatestResult =

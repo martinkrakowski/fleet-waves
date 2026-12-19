@@ -5,7 +5,7 @@
  * row, and read back as a typed answer: an unreadable or damaged journal is never an empty list.
  */
 
-import { constants as fsConstants, existsSync, mkdirSync, mkdtempSync, promises as fsPromises, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { constants as fsConstants, existsSync, mkdirSync, mkdtempSync, promises as fsPromises, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -183,10 +183,8 @@ describe('HostThrottleShadowJournalAdapter', () => {
     mkdirSync(join(dir, 'host-throttle'), { recursive: true });
     const current = `${JSON.stringify(row({ recordedAtIso: '2026-12-19T10:00:04.000Z' }))}\n`;
     const fifth = `${JSON.stringify(row({ recordedAtIso: '2026-12-19T10:00:05.000Z' }))}\n`;
-    const sixth = `${JSON.stringify(row({ recordedAtIso: '2026-12-19T10:00:06.000Z' }))}\n`;
     writeFileSync(file, current);
     writeFileSync(`${file}.5`, fifth);
-    writeFileSync(`${file}.6`, sixth);
 
     const realRename = fsPromises.rename;
     vi.spyOn(fsPromises, 'rename').mockImplementation(async (...args: Parameters<typeof realRename>) => {
@@ -209,7 +207,6 @@ describe('HostThrottleShadowJournalAdapter', () => {
 
     expect(readFileSync(file, 'utf8')).toBe(current);
     expect(readFileSync(`${file}.5`, 'utf8')).toBe(fifth);
-    expect(readFileSync(`${file}.6`, 'utf8')).toBe(sixth);
     expect(existsSync(`${file}.1`)).toBe(false);
     expect(existsSync(`${file}.next`)).toBe(false);
   });
@@ -337,6 +334,207 @@ describe('HostThrottleShadowJournalAdapter', () => {
       outcome: 'unreadable',
       reasonCode: 'invalid-input',
     });
+    expect(existsSync(file)).toBe(false);
+  });
+
+  describe('heals an interrupted rotation under the next append', () => {
+    const at = (n: number) => `2026-12-19T10:00:${String(n).padStart(2, '0')}.000Z`;
+    const lineAt = (n: number) => `${JSON.stringify(row({ recordedAtIso: at(n) }))}\n`;
+    const lineLength = lineAt(1).length;
+    const put = (suffix: string, n: number) => writeFileSync(`${file}${suffix}`, lineAt(n));
+    const names = () => readdirSync(join(dir, 'host-throttle')).filter((name) => name !== 'shadow.jsonl.lock').sort();
+
+    // Each case is the file layout a rotation leaves when it stops at one step, or when a cleanup
+    // unlink after the last step failed and was ignored.
+    const cases: ReadonlyArray<readonly [string, () => void]> = [
+      ['the staged file was written and nothing else was moved', () => {
+        put('', 9); put('.1', 8); put('.5', 4); writeFileSync(`${file}.next`, 'partial');
+      }],
+      ['only the oldest generation was set aside', () => {
+        put('', 9); put('.1', 8); put('.2', 7); put('.3', 6); put('.4', 5); put('.5.preserved', 4);
+        writeFileSync(`${file}.next`, lineAt(10));
+      }],
+      ['the shift stopped in the middle', () => {
+        put('', 9); put('.1', 8); put('.2', 7); put('.3', 6); put('.5', 5); put('.5.preserved', 4);
+        writeFileSync(`${file}.next`, lineAt(10));
+      }],
+      ['the journal was moved to the first generation and the staged file was not yet in place', () => {
+        put('.1', 9); put('.2', 8); put('.3', 7); put('.4', 6); put('.5', 5); put('.5.preserved', 4);
+        writeFileSync(`${file}.next`, lineAt(10));
+      }],
+      ['the rotation finished and the set-aside generation could not be removed', () => {
+        put('', 10); put('.1', 9); put('.2', 8); put('.3', 7); put('.4', 6); put('.5', 5); put('.5.preserved', 4);
+      }],
+      ['the rotation finished with no fifth generation and left the set-aside one', () => {
+        put('', 10); put('.1', 9); put('.5.preserved', 4);
+      }],
+      ['the generation beyond the cap could not be removed', () => {
+        put('', 10); put('.1', 9); put('.5', 5); put('.6', 4);
+      }],
+    ];
+
+    it.each(cases)('%s', async (_name, build) => {
+      mkdirSync(join(dir, 'host-throttle'), { recursive: true });
+      build();
+      // The journal is never full, so this append does not rotate: the healing alone must clear the way.
+      const journal = new HostThrottleShadowJournalAdapter({ stateDir: dir, maxFileBytes: lineLength * 40 });
+      expect(await journal.append(row({ recordedAtIso: at(30) }))).toEqual({ outcome: 'appended' });
+      expect(names().some((name) => /\.next$|\.preserved$|\.6$/.test(name))).toBe(false);
+      const listed = await journal.list({ max: 100 });
+      expect(listed.outcome).toBe('listed');
+      const times = listed.outcome === 'listed' ? listed.rows.map((entry) => entry.recordedAtIso) : [];
+      expect(times[times.length - 1]).toBe(at(30));
+      expect([...times].sort()).toEqual(times);
+    });
+
+    it('keeps rotating after every one of those interruptions', async () => {
+      mkdirSync(join(dir, 'host-throttle'), { recursive: true });
+      put('', 9); put('.1', 8); put('.5', 5); put('.5.preserved', 4); writeFileSync(`${file}.next`, 'partial');
+      const journal = new HostThrottleShadowJournalAdapter({ stateDir: dir, maxFileBytes: lineLength });
+      for (let n = 20; n < 28; n += 1) {
+        expect(await journal.append(row({ recordedAtIso: at(n) }))).toEqual({ outcome: 'appended' });
+      }
+      expect(names().some((name) => /\.next$|\.preserved$|\.6$/.test(name))).toBe(false);
+      const latest = await journal.latestForHost('lane-a');
+      expect(latest.outcome === 'found' && latest.row.recordedAtIso).toBe(at(27));
+    });
+  });
+
+  it('reads only the end of the current journal when it appends, never the generations', async () => {
+    mkdirSync(join(dir, 'host-throttle'), { recursive: true });
+    const line = `${JSON.stringify(row())}\n`;
+    const fullCount = Math.floor((1_048_576 - line.length * 4) / line.length);
+    for (const generation of [1, 2, 3, 4, 5]) {
+      writeFileSync(`${file}.${generation}`, line.repeat(fullCount));
+    }
+    writeFileSync(file, line.repeat(Math.floor(fullCount / 2)));
+    const probe = await fsPromises.open(file, 'r');
+    const handlePrototype = Object.getPrototypeOf(probe) as { read: (...args: unknown[]) => Promise<{ bytesRead: number }> };
+    await probe.close();
+    const realRead = handlePrototype.read;
+    let bytesRead = 0;
+    vi.spyOn(handlePrototype, 'read').mockImplementation(async function (this: unknown, ...args: unknown[]) {
+      const result = await realRead.apply(this, args);
+      bytesRead += result.bytesRead;
+      return result;
+    });
+    const realOpen = fsPromises.open;
+    const opened: string[] = [];
+    vi.spyOn(fsPromises, 'open').mockImplementation(async (...args: Parameters<typeof realOpen>) => {
+      opened.push(String(args[0]));
+      return realOpen(...args);
+    });
+    const journal = new HostThrottleShadowJournalAdapter({ stateDir: dir });
+    expect(await journal.append(row({ recordedAtIso: '2026-12-19T11:00:00.000Z' }))).toEqual({ outcome: 'appended' });
+    vi.restoreAllMocks();
+    // The tail window plus the lock token read on release; the six files hold about 6 MiB.
+    expect(bytesRead).toBeLessThanOrEqual(16384);
+    expect(opened.some((path) => /shadow\.jsonl\.\d/.test(path))).toBe(false);
+  });
+
+  it('refuses a linked host-throttle directory for every call and writes nothing through it', async () => {
+    const elsewhere = mkdtempSync(join(tmpdir(), 'host-throttle-elsewhere-'));
+    try {
+      symlinkSync(elsewhere, join(dir, 'host-throttle'));
+      const journal = new HostThrottleShadowJournalAdapter({ stateDir: dir });
+      expect(await journal.append(row())).toEqual({ outcome: 'refused', reasonCode: 'unsafe-directory' });
+      expect(await journal.list({ max: 10 })).toEqual({ outcome: 'unreadable', reasonCode: 'unsafe-directory' });
+      expect(await journal.latestForHost('lane-a')).toEqual({
+        outcome: 'unreadable',
+        reasonCode: 'unsafe-directory',
+      });
+      expect(readdirSync(elsewhere)).toEqual([]);
+    } finally {
+      rmSync(elsewhere, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a linked lock path', async () => {
+    mkdirSync(join(dir, 'host-throttle'), { recursive: true });
+    symlinkSync(join(dir, 'elsewhere.lock'), `${file}.lock`);
+    const journal = new HostThrottleShadowJournalAdapter({ stateDir: dir });
+    expect(await journal.append(row())).toEqual({ outcome: 'refused', reasonCode: 'unsafe-directory' });
+    expect(existsSync(join(dir, 'elsewhere.lock'))).toBe(false);
+  });
+
+  it('a read of a journal that was never written creates nothing', async () => {
+    const journal = new HostThrottleShadowJournalAdapter({ stateDir: dir });
+    expect(await journal.list({ max: 10 })).toEqual({ outcome: 'listed', rows: [], truncated: false });
+    expect(await journal.latestForHost('lane-a')).toEqual({ outcome: 'not-found' });
+    expect(existsSync(join(dir, 'host-throttle'))).toBe(false);
+  });
+
+  it('says when the list is cut and pages backwards with untilIso without losing or repeating a row', async () => {
+    const journal = new HostThrottleShadowJournalAdapter({ stateDir: dir });
+    const at = (n: number) => `2026-12-19T10:00:0${n}.000Z`;
+    for (let n = 1; n <= 7; n += 1) {
+      await journal.append(row({ recordedAtIso: at(n) }));
+    }
+    const first = await journal.list({ max: 3 });
+    expect(first.outcome === 'listed' && first.truncated).toBe(true);
+    expect(first.outcome === 'listed' && first.rows.map((entry) => entry.recordedAtIso)).toEqual([at(5), at(6), at(7)]);
+    const second = await journal.list({ max: 3, untilIso: at(5) });
+    expect(second.outcome === 'listed' && second.rows.map((entry) => entry.recordedAtIso)).toEqual([at(2), at(3), at(4)]);
+    expect(second.outcome === 'listed' && second.truncated).toBe(true);
+    const third = await journal.list({ max: 3, untilIso: at(2) });
+    expect(third.outcome === 'listed' && third.rows.map((entry) => entry.recordedAtIso)).toEqual([at(1)]);
+    expect(third.outcome === 'listed' && third.truncated).toBe(false);
+    const exact = await journal.list({ max: 7 });
+    expect(exact.outcome === 'listed' && exact.truncated).toBe(false);
+    expect(await journal.list({ untilIso: '2026-12-19T09:00:00' } as never)).toEqual({
+      outcome: 'unreadable',
+      reasonCode: 'invalid-input',
+    });
+  });
+
+  it('never splits rows that share one time across two pages', async () => {
+    const journal = new HostThrottleShadowJournalAdapter();
+    const at = (n: number) => `2026-12-19T10:00:0${n}.000Z`;
+    for (const n of [1, 2, 2, 3]) {
+      await journal.append(row({ recordedAtIso: at(n) }));
+    }
+    const first = await journal.list({ max: 2 });
+    expect(first.outcome === 'listed' && first.rows.map((entry) => entry.recordedAtIso)).toEqual([at(3)]);
+    expect(first.outcome === 'listed' && first.truncated).toBe(true);
+    const second = await journal.list({ max: 2, untilIso: at(3) });
+    expect(second.outcome === 'listed' && second.rows.map((entry) => entry.recordedAtIso)).toEqual([at(2), at(2)]);
+  });
+
+  it('refuses a pressure average outside 0 to 100 and a reason code that contradicts the signals', async () => {
+    const journal = new HostThrottleShadowJournalAdapter({ stateDir: dir });
+    const refused = { outcome: 'refused', reasonCode: 'invalid-row' };
+    expect(await journal.append(row({ signals: { ...SIGNALS, psiIoFull300: 100.5 } }))).toEqual(refused);
+    expect(await journal.append(row({ signals: { ...SIGNALS, psiCpuSome10: 1000 } }))).toEqual(refused);
+    expect(await journal.append(row({ signals: { ...SIGNALS, memAvailableBytes: 2 ** 60 } }))).toEqual(refused);
+    // Every signal is null for a sample that could not be read, and not for an `ok` one.
+    const none = Object.fromEntries(Object.keys(SIGNALS).map((key) => [key, null]));
+    expect(await journal.append(row({ reasonCode: 'ok', signals: none }))).toEqual(refused);
+    expect(await journal.append(row({ reasonCode: 'sample-unavailable' }))).toEqual(refused);
+    expect(await journal.append(row({ reasonCode: 'sample-unavailable', signals: none }))).toEqual({
+      outcome: 'appended',
+    });
+    expect(await journal.append(row({ signals: { ...SIGNALS, psiIoFull300: 100 } }))).toEqual({
+      outcome: 'appended',
+    });
+  });
+
+  it('refuses every call when a size, generation or lock option is outside its bound', async () => {
+    for (const options of [
+      { maxFileBytes: 0 },
+      { maxFileBytes: 2 ** 40 },
+      { maxFileBytes: 1.5 },
+      { maxGenerations: 0 },
+      { maxGenerations: 21 },
+      { lockTimeoutMs: 0 },
+      { lockTimeoutMs: Number.NaN },
+      { lockTimeoutMs: 600000 },
+      { stateDir: 5 as unknown as string },
+    ]) {
+      const journal = new HostThrottleShadowJournalAdapter({ stateDir: dir, ...options });
+      expect(await journal.append(row())).toEqual({ outcome: 'refused', reasonCode: 'invalid-input' });
+      expect(await journal.list({ max: 10 })).toEqual({ outcome: 'unreadable', reasonCode: 'invalid-input' });
+      expect(await journal.latestForHost('lane-a')).toEqual({ outcome: 'unreadable', reasonCode: 'invalid-input' });
+    }
     expect(existsSync(file)).toBe(false);
   });
 });
