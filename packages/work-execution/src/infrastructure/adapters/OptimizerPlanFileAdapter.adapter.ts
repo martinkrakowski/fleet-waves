@@ -14,7 +14,6 @@ const MAX_PLAN_BYTES = 4 * 1024 * 1024;
 const OPTIMIZER_DIRECTORY = 'optimizer';
 const PLAN_LATEST_FILE = 'plan-latest.md';
 const FRACTION_PATTERN = /\.(\d{1,9})(?=Z|[+-]\d{2}:\d{2}$)/;
-const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 
 const PLAN_NOT_WRITTEN: OptimizerPlanWriteResult = {
   ok: false,
@@ -276,10 +275,20 @@ function renderPlan(plan: OptimizerPlan): string {
  * start a line of its own in the rendering.
  */
 function field(value: unknown): string {
-  if (typeof value !== 'string' || value.length === 0 || CONTROL_CHARACTERS.test(value)) {
+  if (typeof value !== 'string' || value.length === 0 || hasControlCharacter(value)) {
     throw new TypeError('unrenderable plan field');
   }
   return value;
+}
+
+function hasControlCharacter(value: string): boolean {
+  for (const character of value) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function ids(values: readonly unknown[]): string {
