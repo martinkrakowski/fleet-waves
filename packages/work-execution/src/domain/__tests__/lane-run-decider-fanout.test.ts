@@ -18,11 +18,23 @@
 import { describe, expect, it } from 'vitest';
 import { types } from 'node:util';
 
+import { LaneRun } from '../entities/LaneRun.js';
+import type { LaneRunRecord } from '../lane-run-records.js';
+import {
+  nextLaneRunAction,
+  type LaneRunAttemptFact,
+  type LaneRunDecision,
+} from '../lane-run-decider.js';
 import {
   FANOUT_CANDIDATE_SNAPSHOT_LIMITS,
   FANOUT_DECIDER_MAX_CANDIDATES,
   decideFanOutProgress,
+  fanOutInconsistencyDetailOf,
+  nextLaneRunFanOutAction,
   type FanOutCandidateFact,
+  type FanOutProgressResult,
+  type LaneRunFanOutDecision,
+  type LaneRunFanOutFacts,
 } from '../lane-run-decider-fanout.js';
 
 const detector = (value: unknown): boolean => types.isProxy(value);
@@ -1077,5 +1089,574 @@ describe('decideFanOutProgress winner eligibility, required keys, time form, rou
         winnerAttemptId: 'attempt-0',
       },
     });
+  });
+});
+
+describe('nextLaneRunFanOutAction', () => {
+  const RUN_ID = 'run-01JB0000000000000000000000';
+  const NOW = '2026-12-19T10:00:00.000Z';
+  const HEAD = 'abcdef012345';
+
+  const BASE_RECORD = {
+    version: 1,
+    runId: RUN_ID,
+    workOrderId: 'wo-example-1',
+    tier: 1,
+    seatPlanRef: 'a'.repeat(64),
+    cursors: { 'first-pass': 0, fix: null, review: null },
+    round: 0,
+    attemptIds: ['attempt-0', 'attempt-1'],
+    prNumber: null,
+    parked: null,
+    parkCount: 0,
+    lease: null,
+    revision: 1,
+    runPolicyRevision: 'policy-example-1',
+  };
+
+  function record(overrides: Record<string, unknown> = {}): LaneRunRecord {
+    const result = LaneRun.create({ ...BASE_RECORD, ...overrides });
+    expect(result.success).toBe(true);
+    if (!result.success) {
+      throw new Error('fixture must be a valid LaneRun record');
+    }
+    return result.value.toRecord();
+  }
+
+  /** A best-of-n record: the mode, the candidate count and the budget. */
+  function bestOfNRecord(overrides: Record<string, unknown> = {}): LaneRunRecord {
+    return record({ fanOut: 'best-of-n', fanOutN: 2, fanOutBudgetUsd: 10, ...overrides });
+  }
+
+  function attemptFact(overrides: Partial<LaneRunAttemptFact> = {}): LaneRunAttemptFact {
+    return {
+      attemptId: 'attempt-0',
+      round: 0,
+      seatIndex: 0,
+      phase: 'running',
+      stopReason: 'none',
+      deadlineIso: null,
+      stopsIssued: 0,
+      dispatchResult: 'started',
+      collection: null,
+      ...overrides,
+    };
+  }
+
+  function facts(overrides: Partial<LaneRunFanOutFacts> = {}): LaneRunFanOutFacts {
+    return {
+      state: 'ready',
+      halted: false,
+      stopMode: null,
+      stopRequestedAtIso: null,
+      stopGraceMinutes: 45,
+      pendingIntent: null,
+      admission: 'admitted',
+      costCeilingReached: false,
+      implementerSeat: { ok: true, seatIndex: 0 },
+      reviewSeat: { ok: true, seatIndex: 0 },
+      roundSeatIndexes: [],
+      attempt: null,
+      head12: null,
+      acceptedHead12: null,
+      gate: 'none',
+      gateCongestion: null,
+      gateUnknown: null,
+      briefCheck: { verdict: 'none', seatIndex: null, retries: 0 },
+      codeReview: { verdict: 'none', seatIndex: null, retries: 0 },
+      preMerge: 'none',
+      premergePost: 'none',
+      mergeEnqueue: 'none',
+      acceptance: 'none',
+      acceptanceRetry: null,
+      ci: 'pending',
+      pr: null,
+      refusedStep: null,
+      merge: { oneWayDoor: false, policyGrant: true },
+      fanOutCandidates: [
+        candidate({ attemptId: 'attempt-0', seatIndex: 0 }),
+        candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+      ],
+      ...overrides,
+    };
+  }
+
+  /** The module's own answer; a refusal throws, so a renamed key fails the test. */
+  function moduleDecision(result: FanOutProgressResult): LaneRunFanOutDecision {
+    if (!result.ok) {
+      throw new Error(`the module refused the hand-written input: ${result.reason}`);
+    }
+    return result.decision;
+  }
+
+  const WAIT_INCONSISTENT: LaneRunDecision = { kind: 'wait', reason: 'facts-inconsistent' };
+
+  it('absent or off fanOut delegates identically to nextLaneRunAction', () => {
+    const cases: readonly { readonly rec: LaneRunRecord; readonly given: LaneRunFanOutFacts }[] = [
+      { rec: record({}), given: facts() },
+      { rec: record({ fanOut: 'off' }), given: facts() },
+      { rec: record({ fanOut: 'off' }), given: facts({ state: 'running', attempt: attemptFact() }) },
+    ];
+    for (const { rec, given } of cases) {
+      expect(nextLaneRunFanOutAction(rec, given, NOW, detector)).toEqual(nextLaneRunAction(rec, given, NOW));
+    }
+    // The delegation is the decider's answer, not one constant.
+    const answers = cases.map(({ rec, given }) => nextLaneRunFanOutAction(rec, given, NOW, detector));
+    expect(answers.map((answer) => answer.kind)).toEqual(['act', 'act', 'wait']);
+    expect(answers[2]).toEqual({ kind: 'wait', reason: 'lane-running' });
+  });
+
+  it('halted or stopMode overrides fan-out-progress through global guards', () => {
+    const rec = bestOfNRecord();
+    // Without the halt the run has a fan-out progress to make.
+    expect(nextLaneRunFanOutAction(rec, facts(), NOW, detector)).toEqual({
+      kind: 'fan-out-progress',
+      dispatchAttemptIds: ['attempt-0', 'attempt-1'],
+      collectAttemptIds: [],
+      gateAttemptIds: [],
+      cancelAttemptIds: [],
+      winnerAttemptId: null,
+    });
+
+    const halted = facts({ halted: true });
+    expect(nextLaneRunFanOutAction(rec, halted, NOW, detector)).toEqual({ kind: 'wait', reason: 'halted' });
+
+    const stopped = facts({ state: 'running', stopMode: 'force', attempt: attemptFact() });
+    expect(nextLaneRunFanOutAction(rec, stopped, NOW, detector)).toEqual({
+      kind: 'act',
+      step: 'stop',
+      key: `${RUN_ID}/r0/stop/0`,
+      round: 0,
+      seatIndex: 0,
+      head12: null,
+      retry: null,
+    });
+  });
+
+  it('an unknown fanOut value, or best-of-n on tier other than 1 or round other than 0, waits facts-inconsistent and never falls back to single-lane dispatch', () => {
+    const unknownMode = { ...bestOfNRecord(), fanOut: 'sideways' } as unknown as LaneRunRecord;
+    expect(nextLaneRunFanOutAction(unknownMode, facts(), NOW, detector)).toEqual(WAIT_INCONSISTENT);
+
+    const tierTwo = bestOfNRecord({ tier: 2 });
+    expect(nextLaneRunFanOutAction(tierTwo, facts(), NOW, detector)).toEqual(WAIT_INCONSISTENT);
+
+    const roundOne = bestOfNRecord({ round: 1 });
+    expect(nextLaneRunFanOutAction(roundOne, facts(), NOW, detector)).toEqual(WAIT_INCONSISTENT);
+
+    // None of them is the single-lane answer the decider would give.
+    expect(nextLaneRunAction(bestOfNRecord(), facts(), NOW)).not.toEqual(WAIT_INCONSISTENT);
+  });
+
+  it('each decideFanOutProgress refusal (missing fanOutCandidates, fanOutN mismatch, duplicate attempt or seat ids, a passed gate without a time, a winner that is not a candidate) waits facts-inconsistent', () => {
+    const withoutCandidates = facts();
+    delete (withoutCandidates as { fanOutCandidates?: unknown }).fanOutCandidates;
+
+    const cases: readonly { readonly rec: LaneRunRecord; readonly given: LaneRunFanOutFacts }[] = [
+      { rec: bestOfNRecord(), given: withoutCandidates },
+      { rec: bestOfNRecord({ fanOutN: 3 }), given: facts() },
+      {
+        rec: bestOfNRecord(),
+        given: facts({
+          fanOutCandidates: [
+            candidate({ attemptId: 'attempt-0', seatIndex: 0 }),
+            candidate({ attemptId: 'attempt-0', seatIndex: 1 }),
+          ],
+        }),
+      },
+      {
+        rec: bestOfNRecord(),
+        given: facts({
+          fanOutCandidates: [
+            candidate({ attemptId: 'attempt-0', seatIndex: 0 }),
+            candidate({ attemptId: 'attempt-1', seatIndex: 0 }),
+          ],
+        }),
+      },
+      {
+        rec: bestOfNRecord(),
+        given: facts({
+          fanOutCandidates: [
+            candidate({
+              attemptId: 'attempt-0',
+              seatIndex: 0,
+              phase: 'collected',
+              dispatchResult: 'started',
+              head12: HEAD,
+              gate: 'passed',
+              gatePassedAtIso: null,
+            }),
+            candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+          ],
+        }),
+      },
+      {
+        rec: bestOfNRecord({
+          attemptIds: ['attempt-0', 'attempt-1', 'attempt-ghost'],
+          fanOutWinnerAttemptId: 'attempt-ghost',
+        }),
+        given: facts(),
+      },
+    ];
+
+    for (const { rec, given } of cases) {
+      expect(nextLaneRunFanOutAction(rec, given, NOW, detector)).toEqual(WAIT_INCONSISTENT);
+      // The refusal is the module's own, not some earlier one.
+      expect(fanOutInconsistencyDetailOf(rec, given, NOW, detector)).toBe('invalid-input');
+    }
+  });
+
+  it('a best-of-n run past the gating states delegates to nextLaneRunAction', () => {
+    const cases: readonly LaneRunFanOutFacts[] = [
+      facts({ state: 'brief-check', head12: HEAD }),
+      facts({ state: 'code-review', head12: HEAD }),
+      facts({ state: 'accepting', head12: HEAD, attempt: attemptFact({ phase: 'collected' }) }),
+      facts({ state: 'watching-ci', head12: HEAD, attempt: attemptFact({ phase: 'collected' }) }),
+    ];
+    for (const given of cases) {
+      const rec = bestOfNRecord();
+      expect(nextLaneRunFanOutAction(rec, given, NOW, detector)).toEqual(nextLaneRunAction(rec, given, NOW));
+    }
+    // The delegation is a real decision of the decider, not one constant.
+    expect(nextLaneRunFanOutAction(bestOfNRecord(), cases[0], NOW, detector)).toMatchObject({
+      kind: 'act',
+      step: 'brief-check',
+    });
+  });
+
+  it('feeds the facts it builds into the real decideFanOutProgress and gets the same decision as the module for the same fields', () => {
+    const dispatchCandidates = [
+      candidate({ attemptId: 'attempt-0', seatIndex: 0 }),
+      candidate({ attemptId: 'attempt-1', seatIndex: 1 }),
+    ];
+    const dispatchInput = {
+      state: 'ready',
+      tier: 1,
+      round: 0,
+      costCeilingReached: false,
+      fanOut: 'best-of-n',
+      fanOutN: 2,
+      fanOutWinnerAttemptId: null,
+      fanOutCandidates: dispatchCandidates,
+    };
+    const dispatchAnswer = moduleDecision(decideFanOutProgress(dispatchInput, detector));
+    expect(dispatchAnswer).toEqual({
+      kind: 'fan-out-progress',
+      dispatchAttemptIds: ['attempt-0', 'attempt-1'],
+      collectAttemptIds: [],
+      gateAttemptIds: [],
+      cancelAttemptIds: [],
+      winnerAttemptId: null,
+    });
+    expect(nextLaneRunFanOutAction(bestOfNRecord(), facts({ fanOutCandidates: dispatchCandidates }), NOW, detector)).toEqual(
+      dispatchAnswer,
+    );
+
+    const gateCandidates = [
+      candidate({ attemptId: 'attempt-0', seatIndex: 0, phase: 'collected', dispatchResult: 'started' }),
+      candidate({ attemptId: 'attempt-1', seatIndex: 1, phase: 'running', dispatchResult: 'started' }),
+    ];
+    const gateInput = {
+      state: 'gating',
+      tier: 1,
+      round: 0,
+      costCeilingReached: false,
+      fanOut: 'best-of-n',
+      fanOutN: 2,
+      fanOutWinnerAttemptId: null,
+      fanOutCandidates: gateCandidates,
+    };
+    const gateAnswer = moduleDecision(decideFanOutProgress(gateInput, detector));
+    expect(gateAnswer).toEqual({
+      kind: 'fan-out-progress',
+      dispatchAttemptIds: [],
+      collectAttemptIds: [],
+      gateAttemptIds: ['attempt-0'],
+      cancelAttemptIds: [],
+      winnerAttemptId: null,
+    });
+    expect(nextLaneRunFanOutAction(bestOfNRecord(), facts({ state: 'gating', fanOutCandidates: gateCandidates }), NOW, detector)).toEqual(
+      gateAnswer,
+    );
+
+    const winner = candidate({
+      attemptId: 'attempt-winner',
+      seatIndex: 0,
+      phase: 'collected',
+      dispatchResult: 'started',
+      head12: HEAD,
+      gate: 'passed',
+      gatePassedAtIso: '2026-12-19T10:00:00.000Z',
+    });
+    const loser = candidate({
+      attemptId: 'attempt-loser',
+      seatIndex: 1,
+      phase: 'cancelled',
+      dispatchResult: 'started',
+      cancellationCleanup: 'pending',
+    });
+    const winnerInput = {
+      state: 'gating',
+      tier: 1,
+      round: 0,
+      costCeilingReached: false,
+      fanOut: 'best-of-n',
+      fanOutN: 2,
+      fanOutWinnerAttemptId: 'attempt-winner',
+      fanOutCandidates: [winner, loser],
+    };
+    const winnerAnswer = moduleDecision(decideFanOutProgress(winnerInput, detector));
+    expect(winnerAnswer).toEqual({
+      kind: 'fan-out-progress',
+      dispatchAttemptIds: [],
+      collectAttemptIds: [],
+      gateAttemptIds: [],
+      cancelAttemptIds: ['attempt-loser'],
+      waitReason: 'cancel-cleanup-pending',
+      winnerAttemptId: 'attempt-winner',
+    });
+    expect(
+      nextLaneRunFanOutAction(
+        bestOfNRecord({ attemptIds: ['attempt-winner', 'attempt-loser'], fanOutWinnerAttemptId: 'attempt-winner' }),
+        facts({ state: 'gating', fanOutCandidates: [winner, loser] }),
+        NOW,
+        detector,
+      ),
+    ).toEqual(winnerAnswer);
+  });
+
+  it('collects an ended candidate with gateTerminalFailed at most once per attempt and head while a sibling is live, and waits for the sibling instead', () => {
+    const candidates = [
+      candidate({
+        attemptId: 'attempt-ended',
+        seatIndex: 0,
+        phase: 'ended',
+        dispatchResult: 'started',
+        head12: HEAD,
+        gateTerminalFailed: true,
+      }),
+      candidate({ attemptId: 'attempt-live', seatIndex: 1, phase: 'running', dispatchResult: 'started' }),
+    ];
+    const rec = bestOfNRecord({ attemptIds: ['attempt-ended', 'attempt-live'] });
+
+    expect(nextLaneRunFanOutAction(rec, facts({ state: 'collecting', fanOutCandidates: candidates }), NOW, detector)).toEqual({
+      kind: 'fan-out-progress',
+      dispatchAttemptIds: [],
+      collectAttemptIds: ['attempt-ended'],
+      gateAttemptIds: [],
+      cancelAttemptIds: [],
+      winnerAttemptId: null,
+    });
+
+    // The journal already holds the collected pair: the attempt is not collected twice.
+    const collected = facts({
+      state: 'collecting',
+      fanOutCandidates: candidates,
+      fanOutCollected: [`attempt-ended@${HEAD}`],
+    });
+    expect(nextLaneRunFanOutAction(rec, collected, NOW, detector)).toEqual({ kind: 'wait', reason: 'lane-running' });
+
+    // The same attempt at another head is a different pair and is collected again.
+    const otherHead = facts({
+      state: 'collecting',
+      fanOutCandidates: candidates,
+      fanOutCollected: [`attempt-ended@ffffffffffff`],
+    });
+    expect(nextLaneRunFanOutAction(rec, otherHead, NOW, detector)).toMatchObject({
+      kind: 'fan-out-progress',
+      collectAttemptIds: ['attempt-ended'],
+    });
+  });
+
+  it('passes gatePassedAtIso through unchanged', () => {
+    const gatePassedAtIso = '2026-12-19T10:00:00.000Z';
+    const candidates = [
+      candidate({
+        attemptId: 'attempt-b',
+        seatIndex: 0,
+        phase: 'collected',
+        dispatchResult: 'started',
+        head12: HEAD,
+        gate: 'passed',
+        gatePassedAtIso,
+      }),
+      candidate({
+        attemptId: 'attempt-a',
+        seatIndex: 1,
+        phase: 'collected',
+        dispatchResult: 'started',
+        head12: HEAD,
+        gate: 'passed',
+        gatePassedAtIso,
+      }),
+    ];
+    // The module accepts only the exact `toISOString` form, so a re-rendered
+    // time would refuse the input instead of naming the winner.
+    expect(
+      nextLaneRunFanOutAction(bestOfNRecord(), facts({ state: 'gating', fanOutCandidates: candidates }), NOW, detector),
+    ).toEqual({
+      kind: 'fan-out-progress',
+      dispatchAttemptIds: [],
+      collectAttemptIds: [],
+      gateAttemptIds: [],
+      cancelAttemptIds: [],
+      winnerAttemptId: 'attempt-a',
+    });
+  });
+
+  it('returns a fan-out-wait decision and a fan-out-progress decision with waitReason unchanged', () => {
+    const blocked = [
+      candidate({ attemptId: 'attempt-0', seatIndex: 0, phase: 'blocked', dispatchResult: 'started' }),
+      candidate({ attemptId: 'attempt-1', seatIndex: 1, phase: 'blocked', dispatchResult: 'started' }),
+    ];
+    expect(
+      nextLaneRunFanOutAction(bestOfNRecord(), facts({ state: 'gating', fanOutCandidates: blocked }), NOW, detector),
+    ).toEqual({ kind: 'fan-out-wait', reason: 'candidate-blocked' });
+
+    const winner = candidate({
+      attemptId: 'attempt-winner',
+      seatIndex: 0,
+      phase: 'collected',
+      dispatchResult: 'started',
+      head12: HEAD,
+      gate: 'passed',
+      gatePassedAtIso: '2026-12-19T10:00:00.000Z',
+    });
+    const loser = candidate({
+      attemptId: 'attempt-loser',
+      seatIndex: 1,
+      phase: 'cancelled',
+      dispatchResult: 'started',
+      cancellationCleanup: 'pending',
+    });
+    expect(
+      nextLaneRunFanOutAction(
+        bestOfNRecord({ attemptIds: ['attempt-winner', 'attempt-loser'], fanOutWinnerAttemptId: 'attempt-winner' }),
+        facts({ state: 'gating', fanOutCandidates: [winner, loser] }),
+        NOW,
+        detector,
+      ),
+    ).toEqual({
+      kind: 'fan-out-progress',
+      dispatchAttemptIds: [],
+      collectAttemptIds: [],
+      gateAttemptIds: [],
+      cancelAttemptIds: ['attempt-loser'],
+      waitReason: 'cancel-cleanup-pending',
+      winnerAttemptId: 'attempt-winner',
+    });
+  });
+
+  it('answers unknown-key, invalid-input and hostile-input as wait facts-inconsistent and names each through fanOutInconsistencyDetailOf', () => {
+    const stray = { ...bestOfNRecord(), fanOutStall: { stalled: true } } as unknown as LaneRunRecord;
+    expect(nextLaneRunFanOutAction(stray, facts(), NOW, detector)).toEqual(WAIT_INCONSISTENT);
+    expect(fanOutInconsistencyDetailOf(stray, facts(), NOW, detector)).toBe('unknown-key');
+
+    const withoutCandidates = facts();
+    delete (withoutCandidates as { fanOutCandidates?: unknown }).fanOutCandidates;
+    expect(nextLaneRunFanOutAction(bestOfNRecord(), withoutCandidates, NOW, detector)).toEqual(WAIT_INCONSISTENT);
+    expect(fanOutInconsistencyDetailOf(bestOfNRecord(), withoutCandidates, NOW, detector)).toBe('invalid-input');
+
+    const hostile = Object.defineProperty({ ...facts() }, 'fanOutCandidates', {
+      get(): never {
+        throw new Error('must not propagate');
+      },
+      enumerable: true,
+      configurable: true,
+    }) as LaneRunFanOutFacts;
+    expect(nextLaneRunFanOutAction(bestOfNRecord(), hostile, NOW, detector)).toEqual(WAIT_INCONSISTENT);
+    expect(fanOutInconsistencyDetailOf(bestOfNRecord(), hostile, NOW, detector)).toBe('hostile-input');
+
+    // A run that is not refused has no detail.
+    expect(fanOutInconsistencyDetailOf(bestOfNRecord(), facts(), NOW, detector)).toBeNull();
+  });
+
+  it('a missing isProxy detector waits facts-inconsistent', () => {
+    expect(nextLaneRunFanOutAction(bestOfNRecord(), facts(), NOW, undefined as never)).toEqual(WAIT_INCONSISTENT);
+    expect(nextLaneRunFanOutAction(bestOfNRecord(), facts(), NOW, 7 as never)).toEqual(WAIT_INCONSISTENT);
+  });
+
+  it('a hostile record or facts object (null, getter, Proxy, polluting key, throwing isProxy) waits facts-inconsistent without throwing', () => {
+    expect(nextLaneRunFanOutAction(null as unknown as LaneRunRecord, facts(), NOW, detector)).toEqual(WAIT_INCONSISTENT);
+    expect(nextLaneRunFanOutAction(bestOfNRecord(), null as unknown as LaneRunFanOutFacts, NOW, detector)).toEqual(WAIT_INCONSISTENT);
+
+    let getterCalls = 0;
+    const getter = Object.defineProperty({ ...facts() }, 'fanOutCandidates', {
+      get(): never {
+        getterCalls += 1;
+        throw new Error('must not propagate');
+      },
+      enumerable: true,
+      configurable: true,
+    }) as LaneRunFanOutFacts;
+    expect(nextLaneRunFanOutAction(bestOfNRecord(), getter, NOW, detector)).toEqual(WAIT_INCONSISTENT);
+    expect(getterCalls).toBe(0);
+
+    let traps = 0;
+    const trapped = new Proxy({ ...facts() }, {
+      get(): never {
+        traps += 1;
+        throw new Error('trap');
+      },
+      getOwnPropertyDescriptor(): never {
+        traps += 1;
+        throw new Error('trap');
+      },
+      ownKeys(): never {
+        traps += 1;
+        throw new Error('trap');
+      },
+    });
+    expect(nextLaneRunFanOutAction(bestOfNRecord(), trapped, NOW, detector)).toEqual(WAIT_INCONSISTENT);
+    expect(traps).toBe(0);
+
+    const polluting = { ...facts() } as Record<string, unknown>;
+    Object.defineProperty(polluting, 'constructor', {
+      value: 'polluted',
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    expect(nextLaneRunFanOutAction(bestOfNRecord(), polluting as unknown as LaneRunFanOutFacts, NOW, detector)).toEqual(WAIT_INCONSISTENT);
+
+    expect(
+      nextLaneRunFanOutAction(bestOfNRecord(), facts(), NOW, () => {
+        throw new Error('detector failed');
+      }),
+    ).toEqual(WAIT_INCONSISTENT);
+  });
+
+  it('a malformed fan-out field (undefined, a wrong primitive, a non-iterable, an array hole, a lying length, a polluting __proto__ key) waits facts-inconsistent', () => {
+    expect(nextLaneRunFanOutAction(undefined as unknown as LaneRunRecord, facts(), NOW, detector)).toEqual(WAIT_INCONSISTENT);
+    expect(nextLaneRunFanOutAction(bestOfNRecord(), undefined as unknown as LaneRunFanOutFacts, NOW, detector)).toEqual(WAIT_INCONSISTENT);
+
+    // A wrong primitive where an array is declared.
+    const wrongPrimitive = facts({ fanOutCandidates: 7 as never });
+    expect(nextLaneRunFanOutAction(bestOfNRecord(), wrongPrimitive, NOW, detector)).toEqual(WAIT_INCONSISTENT);
+    expect(fanOutInconsistencyDetailOf(bestOfNRecord(), wrongPrimitive, NOW, detector)).toBe('invalid-input');
+
+    // A non-iterable where the collected list is declared.
+    const nonIterable = facts({ fanOutCollected: 7 as never });
+    expect(nextLaneRunFanOutAction(bestOfNRecord(), nonIterable, NOW, detector)).toEqual(WAIT_INCONSISTENT);
+    expect(fanOutInconsistencyDetailOf(bestOfNRecord(), nonIterable, NOW, detector)).toBe('invalid-input');
+
+    // Array holes.
+    const holes = facts({ fanOutCollected: new Array(2) as never });
+    expect(nextLaneRunFanOutAction(bestOfNRecord(), holes, NOW, detector)).toEqual(WAIT_INCONSISTENT);
+    expect(fanOutInconsistencyDetailOf(bestOfNRecord(), holes, NOW, detector)).toBe('invalid-input');
+
+    // An array-like with a lying length.
+    const lying = facts({ fanOutCollected: { 0: `attempt-0@${HEAD}`, length: 2 ** 32 } as never });
+    expect(nextLaneRunFanOutAction(bestOfNRecord(), lying, NOW, detector)).toEqual(WAIT_INCONSISTENT);
+    expect(fanOutInconsistencyDetailOf(bestOfNRecord(), lying, NOW, detector)).toBe('invalid-input');
+
+    // A polluting own key.
+    const polluting = Object.defineProperty({ ...facts() }, '__proto__', {
+      value: { polluted: true },
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    }) as LaneRunFanOutFacts;
+    expect(nextLaneRunFanOutAction(bestOfNRecord(), polluting, NOW, detector)).toEqual(WAIT_INCONSISTENT);
+    expect(fanOutInconsistencyDetailOf(bestOfNRecord(), polluting, NOW, detector)).toBe('hostile-input');
   });
 });
