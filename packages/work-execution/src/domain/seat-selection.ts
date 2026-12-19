@@ -13,6 +13,7 @@ import {
   type SeatPlanRole,
   type SeatPlanSeat,
 } from './value-objects/SeatPlan.vo.js';
+import { offeredSteps, type SeatAvailabilityFacts } from './seat-availability.js';
 import {
   MODEL_REFUSAL_CLASSES,
   SEAT_TRIGGER_CLASSES,
@@ -657,6 +658,8 @@ export function coolingSeatIds(input: {
   readonly nowIso: string;
   readonly cooldownMinutes: number;
   readonly observationCooldownMinutes: number;
+  /** The stop reasons that cool a seat; absent, the model refusal classes. */
+  readonly classes?: readonly StopReasonValue[];
 }): ReadonlyMap<string, SeatUnavailability> {
   const now = parseIso(input.nowIso);
   if (now === null) {
@@ -667,7 +670,7 @@ export function coolingSeatIds(input: {
   // A cooldown of 0 is off: no attempt cools a seat, whatever its timestamp.
   for (const attempt of attemptsMs > 0 ? input.attempts : []) {
     const seatId = typeof attempt.seatSelection?.seatId === 'string' ? attempt.seatSelection.seatId : '';
-    if (seatId.length === 0 || !MODEL_REFUSAL_CLASSES.includes(stopReasonOf(attempt))) {
+    if (seatId.length === 0 || !(input.classes ?? MODEL_REFUSAL_CLASSES).includes(stopReasonOf(attempt))) {
       continue;
     }
     const updatedAt = parseIso(attempt.updatedAtIso);
@@ -772,10 +775,13 @@ export interface SeatCatalogSeat {
   readonly health?: string;
   /** `free`, `plan-quota` or `paid` when the installation declares it; absent for a seat mapped from a v1 file. */
   readonly costClass?: string;
+  /** `inactive` turns the seat off in every chain until `until`. */
+  readonly state?: string;
+  readonly until?: string;
 }
 
 /** One step of a chain: the seat it names and the installation triggers that open it. */
-export interface SeatCatalogChainStep {
+export interface SeatCatalogChainStep extends SeatAvailabilityFacts {
   readonly seatId: string;
   readonly triggers?: readonly string[];
 }
@@ -844,6 +850,22 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 type CatalogRefusal = { readonly ok: false; readonly reason: string };
 
+/** The availability fields of one raw seat or step, or null when one has the wrong type. */
+function availabilityOf(raw: Record<string, unknown>): SeatAvailabilityFacts | null {
+  const out: Record<string, unknown> = {};
+  for (const [key, type] of [['state', 'string'], ['until', 'string'], ['priority', 'number'], ['weight', 'number']] as const) {
+    const value = raw[key];
+    if (value === undefined) {
+      continue;
+    }
+    if (typeof value !== type) {
+      return null;
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
 /** One raw seat as a typed record, or the rule-and-position refusal. The checks run in a fixed order. */
 function catalogSeatOf(
   rawSeat: unknown,
@@ -881,9 +903,14 @@ function catalogSeatOf(
   if (costClass !== undefined && typeof costClass !== 'string') {
     return { ok: false, reason: where + ' carries a costClass that is not a string' };
   }
+  const availability = availabilityOf(rawSeat);
+  if (availability === null) {
+    return { ok: false, reason: where + ' carries an availability field of the wrong type' };
+  }
   return {
     ok: true,
     seat: {
+      ...availability,
       id,
       tool,
       model,
@@ -965,7 +992,11 @@ function catalogStepOf(
   if (triggers === 'not-a-string') {
     return { ok: false, reason: where + ' carries a trigger that is not a string' };
   }
-  return { ok: true, step: triggers === undefined ? { seatId } : { seatId, triggers } };
+  const availability = availabilityOf(rawStep);
+  if (availability === null) {
+    return { ok: false, reason: where + ' carries an availability field of the wrong type' };
+  }
+  return { ok: true, step: triggers === undefined ? { ...availability, seatId } : { ...availability, seatId, triggers } };
 }
 
 /** One chain's steps as typed records, or the rule-and-position refusal. */
@@ -1051,7 +1082,15 @@ function catalogPlanSeat(step: SeatCatalogChainStep, seat: SeatCatalogSeat): Sea
  * A chain step naming an undeclared seat is skipped. The refusal for a missing
  * implementer chain is frozen: the CLI prints it as its exit-2 usage message.
  */
-export function seatPlanFromCatalog(catalog: unknown): SeatPlanFromCatalogResult {
+export function seatPlanFromCatalog(
+  catalog: unknown,
+  selection: {
+    /** The instant `until` is judged at; absent, every inactive seat stays inactive. */
+    readonly nowIso?: string;
+    /** What the run draws from (equal priorities and trial seats); absent: chain order and no trial seat. */
+    readonly seed?: string;
+  } = {},
+): SeatPlanFromCatalogResult {
   if (!isPlainObject(catalog)) {
     return { reason: 'The seat catalogue is not an object' };
   }
@@ -1078,8 +1117,8 @@ export function seatPlanFromCatalog(catalog: unknown): SeatPlanFromCatalogResult
     const seatsById = new Map(seats.map((seat) => [seat.id, seat] as const));
     const planSeatsOf = (role: CatalogChainRole): SeatPlanSeat[] | SeatPlanFromCatalogResult => {
       const out: SeatPlanSeat[] = [];
-      const steps = chains[role] ?? [];
-      for (const [index, step] of steps.entries()) {
+      const declared = chains[role] ?? [];
+      for (const [index, step] of declared.entries()) {
         for (const trigger of step.triggers ?? []) {
           if (!isDeclaredCatalogTrigger(trigger)) {
             return {
@@ -1087,6 +1126,19 @@ export function seatPlanFromCatalog(catalog: unknown): SeatPlanFromCatalogResult
             };
           }
         }
+      }
+      const offered = offeredSteps({
+        steps: declared,
+        seatOf: (seatId) => seatsById.get(seatId),
+        nowIso: selection.nowIso ?? '',
+        seed: selection.seed ?? null,
+        role,
+      });
+      // A role whose every seat is off is refused, never silently filled from another chain.
+      if (declared.some((step) => seatsById.has(step.seatId)) && !offered.some((step) => seatsById.has(step.seatId))) {
+        return { reason: 'The ' + role + ' chain has no active seat' };
+      }
+      for (const step of offered) {
         const seat = seatsById.get(step.seatId);
         if (seat !== undefined) {
           out.push(catalogPlanSeat(step, seat));

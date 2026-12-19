@@ -40,7 +40,10 @@ export async function freeSeatsBarredFor(input: {
 }
 
 /** Resolves the free seat ids a work order's project may not use (CB17); never throws. */
-export type FreeSeatBarResolver = (workOrderId: string) => Promise<readonly string[]>;
+export type SeatBarRole = 'implementer' | 'fix' | 'reviewer';
+
+/** The seats a run may not be given; with a `role`, also those the composed bar holds back for that role. */
+export type FreeSeatBarResolver = (workOrderId: string, role?: SeatBarRole) => Promise<readonly string[]>;
 
 /**
  * The resolver the conductor's advance path uses: work order, then its project's profile, then the

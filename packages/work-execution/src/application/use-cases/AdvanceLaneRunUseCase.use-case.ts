@@ -49,7 +49,7 @@ import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-por
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { WorkspacePort } from '../ports/out/WorkspacePort.out-port.js';
-import type { FreeSeatBarResolver } from './free-seat-eligibility.js';
+import type { FreeSeatBarResolver, SeatBarRole } from './free-seat-eligibility.js';
 import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { AttemptArtifactPort } from '../ports/out/AttemptArtifactPort.out-port.js';
 import type { ReconcileAttemptPort } from '../ports/in/ReconcileAttemptPort.in-port.js';
@@ -304,6 +304,8 @@ export interface AdvanceLaneRunDependencies {
    * Absent: nothing is barred here and the dispatch check is the only guard.
    */
   readonly freeSeatBar?: FreeSeatBarResolver;
+  /** A role's chain and the seats of it the installation has turned off at `nowIso`. */
+  readonly turnedOffSeats?: (role: SeatBarRole, nowIso: string) => { readonly off: readonly string[] };
   /**
    * AB-CB17B (fix): the trusted Proxy detector the gate-infrastructure
    * classifier requires (production: `types.isProxy` from `node:util`,
