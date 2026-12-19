@@ -311,7 +311,7 @@ export async function raiseRolesWithoutSeat(deps: {
   readonly nowIso: string;
 }): Promise<void> {
   for (const role of ['implementer', 'fix', 'reviewer'] as const) {
-    const { chain, off } = deps.turnedOffSeats(role, deps.nowIso);
+    const { chain, off, reasons } = deps.turnedOffSeats(role, deps.nowIso);
     if (chain.length === 0 || !chain.every((id) => off.includes(id))) {
       continue;
     }
@@ -326,7 +326,9 @@ export async function raiseRolesWithoutSeat(deps: {
           kind: 'seat-role-inactive',
           subject: { kind: 'project', ref: projectId },
           workOrderId: null,
-          summary: `No active seat for the ${role} role; new lanes wait until one is turned on.`,
+          summary:
+            `No active seat for the ${role} role; new lanes wait until one is turned on.` +
+            (reasons === undefined ? '' : ` Reasons: ${[...new Set(reasons)].join(', ').slice(0, 500)}`),
         },
         'fleet-v2-conductor',
       );

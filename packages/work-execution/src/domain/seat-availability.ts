@@ -9,6 +9,8 @@ export interface SeatAvailabilityFacts {
   readonly priority?: number;
   readonly weight?: number;
   readonly until?: string;
+  /** Why it is inactive: for an operator to read, never for selection. */
+  readonly reason?: string;
 }
 
 export const DEFAULT_TRIAL_PERCENT = 10;

@@ -11,27 +11,45 @@ import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.o
 import type { SeatCatalogPort } from '../ports/out/SeatCatalogPort.out-port.js';
 import type { FreeSeatBarResolver, SeatBarRole } from './free-seat-eligibility.js';
 
-/** The role's chain as the catalogue declares it (no fix chain: the implementer chain) and its turned-off seats. */
+export interface TurnedOffSeats {
+  readonly chain: readonly string[];
+  readonly off: readonly string[];
+  /** The reasons written for the turned-off seats, when there are any. */
+  readonly reasons?: readonly string[];
+  /** The catalogue is there but cannot be read, so which seats are off is not known: nothing may be given. */
+  readonly unreadable?: true;
+}
+
+/**
+ * The role's chain as the catalogue declares it (no fix chain: the implementer chain) and its turned-off
+ * seats. An installation with no catalogue turns nothing off.
+ */
 export function turnedOffSeatsOf(
   seatCatalog: Pick<SeatCatalogPort, 'readSeatCatalog'>,
   role: SeatBarRole,
   nowIso: string,
-): { readonly chain: readonly string[]; readonly off: readonly string[] } {
+): TurnedOffSeats {
   try {
     const read = seatCatalog.readSeatCatalog();
     if (read.outcome !== 'ok') {
-      return { chain: [], off: [] };
+      return read.outcome === 'absent' ? { chain: [], off: [] } : { chain: [], off: [], unreadable: true };
     }
     const chains = read.catalog.chains;
     const declared = role === 'fix' && (chains?.fix?.length ?? 0) === 0 ? chains?.implementer : chains?.[role];
     const steps = declared ?? [];
     const seats = new Map((read.catalog.seats ?? []).map((seat) => [seat.id, seat] as const));
-    const off = steps
-      .filter((step) => isSeatInactive(step, nowIso) || isSeatInactive(seats.get(step.seatId), nowIso))
-      .map((step) => step.seatId);
-    return { chain: steps.map((step) => step.seatId), off };
+    const off: string[] = [];
+    const reasons: string[] = [];
+    for (const step of steps) {
+      const by = [step, seats.get(step.seatId)].find((facts) => isSeatInactive(facts, nowIso));
+      if (by !== undefined) {
+        off.push(step.seatId);
+        reasons.push(...(by.reason === undefined ? [] : [by.reason]));
+      }
+    }
+    return { chain: steps.map((step) => step.seatId), off, ...(reasons.length > 0 ? { reasons } : {}) };
   } catch {
-    return { chain: [], off: [] };
+    return { chain: [], off: [], unreadable: true };
   }
 }
 
@@ -50,7 +68,11 @@ export function seatBarResolver(deps: {
       return free;
     }
     const nowIso = deps.nowIso();
-    const { chain, off } = turnedOffSeatsOf(deps.seatCatalog, role, nowIso);
+    const { chain, off, unreadable } = turnedOffSeatsOf(deps.seatCatalog, role, nowIso);
+    if (unreadable) {
+      // A frozen plan may name a seat that was turned off: with no way to tell, no seat is given.
+      throw new Error('seat-catalogue-unreadable');
+    }
     const barred = [...new Set([...free, ...off])];
     if ((deps.restMinutes ?? 0) <= 0) {
       return barred;

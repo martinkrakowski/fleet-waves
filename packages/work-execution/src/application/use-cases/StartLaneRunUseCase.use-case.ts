@@ -124,7 +124,7 @@ export interface StartLaneRunDependencies {
   readonly turnedOffSeats?: (
     role: SeatBarRole,
     nowIso: string,
-  ) => { readonly chain: readonly string[]; readonly off: readonly string[] };
+  ) => { readonly chain: readonly string[]; readonly off: readonly string[]; readonly unreadable?: true };
   /**
    * CB17: the installation's seat catalogue. When wired and it holds seats, every start path checks
    * that the request plan's implementer seats are the catalogue's own (id, tool, model) before any
@@ -800,10 +800,11 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     }
     // CB17: free-seat eligibility is settled before any reserve, worktree or ticket, for every path
     // (a retry's recorded seat included).
-    const ineligibleSeatIds =
-      deps.freeSeatBar === undefined ? [] : await deps.freeSeatBar(request.brief.workOrderId, 'implementer');
     // A role with no active seat, or a plan frozen before its seats were turned off, starts nothing: the
     // order stays queued under its own reason rather than starting and parking.
+    if (deps.turnedOffSeats?.('implementer', request.nowIso).unreadable) {
+      return { ok: false, result: { outcome: 'refused', reason: 'no-seat-plan' } };
+    }
     for (const role of ['implementer', 'fix', 'reviewer'] as const) {
       const { chain, off } = deps.turnedOffSeats?.(role, request.nowIso) ?? { chain: [], off: [] };
       const noneActive = chain.length > 0 && chain.every((id) => off.includes(id));
@@ -811,6 +812,8 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         return { ok: false, result: { outcome: 'refused', reason: 'no-active-seat' } };
       }
     }
+    const ineligibleSeatIds =
+      deps.freeSeatBar === undefined ? [] : await deps.freeSeatBar(request.brief.workOrderId, 'implementer');
     const eligibleSeats = firstPassSeats.filter((candidate) => !ineligibleSeatIds.includes(candidate.id));
     if (freeSeatBarRefuses(firstPassSeats, eligibleSeats, ineligibleSeatIds, recordedIndex)) {
       return { ok: false, result: { outcome: 'refused', reason: 'free-seats-not-allowed-for-project' } };
