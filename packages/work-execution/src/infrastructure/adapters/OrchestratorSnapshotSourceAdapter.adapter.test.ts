@@ -8,6 +8,7 @@ import type {
 } from "../../domain/lane-plan-records.js";
 import type { LaneRunRecord } from "../../domain/lane-run-records.js";
 import type { OrchestratorTickRecord } from "../../application/ports/out/OrchestratorTickJournalPort.out-port.js";
+import { buildOrchestratorSnapshot } from "../../domain/orchestrator-snapshot.js";
 import {
   OrchestratorSnapshotSourceAdapter,
   type OrchestratorSnapshotSourceAdapterOptions,
@@ -135,6 +136,17 @@ function tick(
   };
 }
 
+class SnapshotAdapterFactory {
+  build(
+    overrides: Partial<OrchestratorSnapshotSourceAdapterOptions>,
+  ): OrchestratorSnapshotSourceAdapter {
+    return new OrchestratorSnapshotSourceAdapter({
+      ...harness().options,
+      ...overrides,
+    });
+  }
+}
+
 interface Harness {
   readonly options: OrchestratorSnapshotSourceAdapterOptions;
   readonly runList: ReturnType<typeof vi.fn>;
@@ -187,6 +199,7 @@ function harness(
     lanePlans: { listLanePlans: planList },
     findingsLog: { listRecentFindings: findingsList },
     tickJournal: { list: tickList },
+    baseBranch: "main",
     nowIso: () => NOW,
     ...overrides,
   };
@@ -335,15 +348,15 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
           fableReviewedBrief: false,
         },
         {
-          lane: "lane-blocked",
-          ready: false,
+          lane: "lane-wait",
+          ready: true,
           hold: false,
           tier2: false,
           fableReviewedBrief: false,
         },
         {
-          lane: "lane-wait",
-          ready: true,
+          lane: "lane-blocked",
+          ready: false,
           hold: false,
           tier2: false,
           fableReviewedBrief: false,
@@ -510,7 +523,7 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     }
   });
 
-  it("marks the run source unavailable when the run list exceeds its bound", async () => {
+  it("marks the run source unavailable when live runs alone exceed the bound", async () => {
     const records = Array.from({ length: 4097 }, (_, index) =>
       runRecord({
         runId: `run-${index}`,
@@ -520,20 +533,6 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     const adapter = new OrchestratorSnapshotSourceAdapter({
       ...harness().options,
       runRepo: { list: vi.fn(async () => records) },
-      executionJournal: {
-        listActiveReservations: vi.fn(async () => [
-          {
-            id: "reservation-4096",
-            attemptId: "attempt-4096",
-            hostId: "host-1",
-            slotIndex: 0,
-            held: true,
-            seatTool: null,
-            reservedAtIso: "2026-12-18T11:00:00.000Z",
-            releasedAtIso: null,
-          },
-        ]),
-      },
     });
 
     const input = await adapter.read();
@@ -541,6 +540,176 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     expect(input.sourcesUnavailable).toEqual(["runs"]);
     expect(input.runs).toEqual([]);
     expect(input.crashedStarts).toBe(0);
+  });
+
+  it("keeps every live run ahead of a long finished history", async () => {
+    const ulid = (n: number): string =>
+      `run-${"0".repeat(26 - String(n).length)}${n}`;
+    const old = Array.from({ length: 700 }, (_, i) =>
+      runRecord({ runId: ulid(i + 1000), attemptIds: [`old-${i}`] }),
+    );
+    const live = [ulid(5), ulid(6000)].map((runId, i) =>
+      runRecord({ runId, attemptIds: [`live-${i}`] }),
+    );
+    const states = new Map<string, string>(
+      old.map((record) => [record.runId, "merged"]),
+    );
+    const adapter = new OrchestratorSnapshotSourceAdapter({
+      ...harness().options,
+      runRepo: { list: vi.fn(async () => [...old, ...live]) },
+      runJournal: {
+        listForRuns: vi.fn(
+          async (runIds: readonly string[]) =>
+            new Map(
+              runIds.map((runId) => [
+                runId,
+                [
+                  {
+                    ...conductEntry(runId),
+                    state: states.get(runId) ?? "running",
+                  },
+                ],
+              ]),
+            ) as never,
+        ),
+      },
+    });
+
+    const input = await adapter.read();
+    const runs = input.runs as readonly { runId: string; state: string }[];
+
+    expect(input.sourcesUnavailable).toEqual([]);
+    expect(runs).toHaveLength(702);
+    expect(runs.slice(0, 2).map((run) => run.state)).toEqual([
+      "running",
+      "running",
+    ]);
+    expect(runs[2]!.runId).toBe(ulid(1699));
+    expect(runs[701]!.runId).toBe(ulid(1000));
+
+    const built = buildOrchestratorSnapshot(input, () => false);
+    expect(built.ok).toBe(true);
+    if (built.ok) {
+      expect(built.snapshot.truncated).toBe(true);
+      expect(built.snapshot.runs).toHaveLength(200);
+      expect(built.snapshot.runs.slice(0, 2).map((run) => run.state)).toEqual([
+        "running",
+        "running",
+      ]);
+    }
+  });
+
+  it("reads a run without journal entries as unknown and marks an unreadable round unavailable", async () => {
+    const noEntries = new SnapshotAdapterFactory().build({
+      runJournal: { listForRuns: vi.fn(async () => new Map() as never) },
+    });
+    const input = await noEntries.read();
+    expect((input.runs as readonly { state: string }[])[0]!.state).toBe(
+      "unknown",
+    );
+
+    const badRound = new SnapshotAdapterFactory().build({
+      runRepo: {
+        list: vi.fn(async () => [runRecord({ round: undefined as never })]),
+      },
+    });
+    const failed = await badRound.read();
+    expect(failed.sourcesUnavailable).toEqual(["runs"]);
+    expect(failed.runs).toEqual([]);
+  });
+
+  it("marks prs unavailable when a pull request number or head is unreadable", async () => {
+    const adapter = new SnapshotAdapterFactory().build({
+      forgeRead: {
+        listOpenPullRequestsByBase: vi.fn(async () => ({
+          outcome: "listed" as const,
+          pullRequests: [
+            { number: 41, headSha: HEAD, baseRef: "main" },
+            { number: "x", headSha: "", baseRef: "main" },
+          ] as never,
+        })),
+      },
+    });
+    const input = await adapter.read();
+    expect(input.sourcesUnavailable).toEqual(["prs"]);
+    expect(input.openPrs).toEqual([]);
+  });
+
+  it("passes the required base branch and never reads the real clock", async () => {
+    const forgeList = vi.fn(async () => ({
+      outcome: "listed" as const,
+      pullRequests: [],
+    }));
+    const adapter = new SnapshotAdapterFactory().build({
+      baseBranch: "release",
+      forgeRead: { listOpenPullRequestsByBase: forgeList },
+      nowIso: () => {
+        throw new Error("no clock");
+      },
+    });
+    const input = await adapter.read();
+    expect(forgeList).toHaveBeenCalledWith({ base: "release" });
+    expect(input.takenAt).toBe("");
+  });
+
+  it("reads an unknown unit tier as Tier 2", async () => {
+    const adapter = new SnapshotAdapterFactory().build({
+      lanePlans: {
+        listLanePlans: vi.fn(async () => [
+          lanePlan([planLane("lane-odd", { tier: 7 as never })]),
+        ]),
+      },
+    });
+    const input = await adapter.read();
+    expect((input.units as readonly { tier2: boolean }[])[0]!.tier2).toBe(
+      true,
+    );
+  });
+
+  it("keeps the newest acks regardless of journal order and fails closed on a full page", async () => {
+    const ack = (ref: string): OrchestratorTickRecord["actions"] => [
+      {
+        index: 0,
+        kind: "ackFinding",
+        ref,
+        result: "applied",
+        entryId: null,
+      },
+    ];
+    const older = { ...tick(ack("finding-1")), startedAt: "2026-12-01T00:00:00.000Z" };
+    const newer = { ...tick(ack("finding-2")), startedAt: NOW };
+    const adapter = new SnapshotAdapterFactory().build({
+      findingsLog: {
+        listRecentFindings: vi.fn(async () => ({
+          outcome: "listed" as const,
+          findings: [finding("finding-1"), finding("finding-2")],
+        })),
+      },
+      tickJournal: { list: vi.fn(async () => [newer, older]) },
+    });
+    const input = await adapter.read();
+    expect(input.findings).toEqual([
+      { id: "finding-1", acked: true },
+      { id: "finding-2", acked: true },
+    ]);
+
+    const full = Array.from({ length: 4096 }, () => tick([]));
+    const failed = await new SnapshotAdapterFactory().build({
+      tickJournal: { list: vi.fn(async () => full) },
+    }).read();
+    expect(failed.sourcesUnavailable).toEqual(["findings"]);
+  });
+
+  it("builds a valid snapshot from its own output through the domain builder", async () => {
+    const adapter = new SnapshotAdapterFactory().build({});
+    const input = await adapter.read();
+    const built = buildOrchestratorSnapshot(input, () => false);
+    expect(built.ok).toBe(true);
+    if (built.ok) {
+      expect(built.snapshot.runs).toHaveLength(1);
+      expect(built.snapshot.openPrs).toHaveLength(1);
+      expect(built.snapshot.sourcesUnavailable).toEqual([]);
+    }
   });
 
   it("marks a finding acked when the tick journal holds an applied ack for it", async () => {
@@ -577,8 +746,8 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     const input = await adapter.read();
 
     expect(input.findings).toEqual([
-      { id: "finding-1", acked: true },
       { id: "finding-2", acked: false },
+      { id: "finding-1", acked: true },
     ]);
     expect(input.sourcesUnavailable).toEqual([]);
   });
@@ -684,6 +853,8 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
       prune: tickWrite,
     };
     const adapter = new OrchestratorSnapshotSourceAdapter({
+      baseBranch: "main",
+      nowIso: () => NOW,
       runRepo,
       runJournal,
       halt,
@@ -693,7 +864,6 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
       lanePlans,
       findingsLog,
       tickJournal,
-      nowIso: () => NOW,
     });
 
     await adapter.read();
@@ -714,7 +884,10 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
   });
 
   it("lists every source when every source is absent", async () => {
-    const adapter = new OrchestratorSnapshotSourceAdapter({});
+    const adapter = new OrchestratorSnapshotSourceAdapter({
+      baseBranch: "main",
+      nowIso: () => NOW,
+    });
 
     const input = await adapter.read();
 

@@ -13,7 +13,8 @@ import type {
 } from "../../application/ports/out/OrchestratorTickJournalPort.out-port.js";
 import { CRASHED_START_GRACE_MINUTES } from "../../application/ports/in/InspectLaneRunsPort.in-port.js";
 import type { AttemptRecord } from "../../domain/execution-records.js";
-import { laneRunJournalState } from "../../domain/lane-run-journal.js";
+import type { LaneRunJournalEntryRecord } from "../../domain/lane-run-journal.js";
+import { isTerminalLaneRunState } from "../../domain/value-objects/LaneRunState.vo.js";
 import type { LaneRunRecord } from "../../domain/lane-run-records.js";
 import type {
   LanePlanRecord,
@@ -28,15 +29,21 @@ import type {
   OrchestratorSource,
 } from "../../domain/orchestrator-snapshot.js";
 
+/** The most runs read from the store; the snapshot bounds are below. A longer history is read in full up to here. */
+const MAX_RUNS_READ = 100_000;
+/** The most runs handed on: the domain's plain-data bound. Live runs come first, so a cut only drops history. */
 const MAX_RUNS = 4096;
+const UNKNOWN_STATE = "unknown";
+const SHA_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MAX_JOURNAL_ENTRIES_PER_RUN = 4096;
 const MAX_OPEN_PULL_REQUESTS = 1000;
 const MAX_LABELS_PER_PULL_REQUEST = 64;
 const MAX_PLANS = 1000;
 const MAX_LANES_PER_PLAN = 300;
-const MAX_UNITS = 10_000;
-const MAX_FINDINGS = 5000;
-const MAX_TICK_RECORDS = 1000;
+const MAX_UNITS = 4096;
+const MAX_FINDINGS = 4096;
+/** A full page of tick records cannot prove every ack was seen, so it fails closed. */
+const MAX_TICK_RECORDS = 4096;
 const MAX_ACTIONS_PER_TICK = 1000;
 const MAX_RESERVATIONS = 5000;
 const MAX_ATTEMPTS = 50_000;
@@ -60,8 +67,8 @@ export interface OrchestratorSnapshotSourceAdapterOptions {
   readonly lanePlans?: Pick<LanePlanRepositoryPort, "listLanePlans">;
   readonly findingsLog?: Pick<FindingsLogPort, "listRecentFindings">;
   readonly tickJournal?: Pick<OrchestratorTickJournalPort, "list">;
-  readonly baseBranch?: string;
-  readonly nowIso?: () => string;
+  readonly baseBranch: string;
+  readonly nowIso: () => string;
   readonly retentionDays?: number;
 }
 
@@ -180,7 +187,11 @@ function ownerHoldOf(record: LaneRunRecord): boolean | null {
   return null;
 }
 
-function mapRun(record: LaneRunRecord, state: string): OrchestratorSnapshotRun {
+/** A run whose round cannot be read is not mapped: the snapshot type has no unknown round. */
+function mapRun(
+  record: LaneRunRecord,
+  state: string,
+): OrchestratorSnapshotRun | null {
   const workOrderId = ownDataProperty(record, "workOrderId");
   const round = ownDataProperty(record, "round");
   const prNumber = ownDataProperty(record, "prNumber");
@@ -192,26 +203,39 @@ function mapRun(record: LaneRunRecord, state: string): OrchestratorSnapshotRun {
       parkReason = reason;
     }
   }
+  if (typeof round !== "number" || !Number.isSafeInteger(round) || round < 0) {
+    return null;
+  }
   return {
     runId: record.runId,
     workOrderId: typeof workOrderId === "string" ? workOrderId : null,
     state,
-    round: typeof round === "number" ? round : 0,
+    round,
     parkReason,
     ownerHold: ownerHoldOf(record),
     prNumber: typeof prNumber === "number" ? prNumber : null,
   };
 }
 
-function mapPullRequest(summary: object): OrchestratorSnapshotPr {
+/** An item whose number or head cannot be read is not mapped: the caller reports the list incomplete. */
+function mapPullRequest(summary: object): OrchestratorSnapshotPr | null {
   const labelFacts = labelFactsOf(summary);
   const labels = safeLabelsOf(labelFacts);
   const number = ownDataProperty(summary, "number");
   const headSha = ownDataProperty(summary, "headSha");
+  if (
+    typeof number !== "number" ||
+    !Number.isSafeInteger(number) ||
+    number <= 0 ||
+    typeof headSha !== "string" ||
+    !SHA_PATTERN.test(headSha)
+  ) {
+    return null;
+  }
   return {
-    number: typeof number === "number" ? number : 0,
+    number,
     labels,
-    headSha: typeof headSha === "string" ? headSha : "",
+    headSha,
     tier: tierOf(labelFacts),
     receiptHead: null,
   };
@@ -252,21 +276,28 @@ function mapUnits(
       if (lane.status === "dropped" || lane.mergedPr !== null) {
         continue;
       }
-      if (units.length >= MAX_UNITS) {
-        return units;
-      }
       const ready =
         lane.status === "planned" && afterRefsResolved(lane, lanesByRef);
       units.push({
         lane: lane.laneId,
         ready,
         hold: lane.status === "deferred",
-        tier2: lane.tier === 2,
+        // An unknown tier is read as Tier 2: the snapshot type has no unknown tier.
+        tier2: lane.tier !== 0 && lane.tier !== 1,
         fableReviewedBrief: false,
       });
     }
   }
-  return units;
+  return orderedUnits(units);
+}
+
+/** Ready units first, then plan order; the cut at the bound only drops the tail of that order. */
+function orderedUnits(
+  units: readonly OrchestratorSnapshotUnit[],
+): readonly OrchestratorSnapshotUnit[] {
+  const ready = units.filter((unit) => unit.ready);
+  const rest = units.filter((unit) => !unit.ready);
+  return [...ready, ...rest].slice(0, MAX_UNITS);
 }
 
 /** A doctor finding's stable id is its evidence digest; an explicit id wins when present. */
@@ -282,11 +313,15 @@ function findingIdOf(finding: object): string | null {
   return null;
 }
 
+/** The tick journal's order is unstated, so the acks are read newest tick first. */
 function ackedFindingIds(
   ticks: readonly OrchestratorTickRecord[],
 ): ReadonlySet<string> {
   const ids = new Set<string>();
-  for (const tick of ticks) {
+  const newestFirst = [...ticks].sort((a, b) =>
+    String(b.startedAt).localeCompare(String(a.startedAt)),
+  );
+  for (const tick of newestFirst) {
     for (const action of tick.actions.slice(0, MAX_ACTIONS_PER_TICK)) {
       if (action.kind === "ackFinding" && action.result === "applied") {
         ids.add(action.ref);
@@ -294,6 +329,75 @@ function ackedFindingIds(
     }
   }
   return ids;
+}
+
+/** Open findings first, newest first; acked ones follow. An unreadable finding throws. */
+function orderedFindings(
+  findings: readonly object[],
+  ackIds: ReadonlySet<string>,
+): readonly OrchestratorSnapshotFinding[] {
+  if (!Array.isArray(findings) || findings.length > MAX_FINDINGS) {
+    throw new Error("finding list unusable");
+  }
+  const rows = findings.map((finding) => {
+    const id = findingIdOf(finding);
+    if (id === null) {
+      throw new Error("unreadable finding");
+    }
+    const digest = ownDataProperty(finding, "evidenceDigest");
+    const acked =
+      ackIds.has(id) || (typeof digest === "string" && ackIds.has(digest));
+    const at = ownDataProperty(finding, "recordedAtIso");
+    return { id, acked, at: typeof at === "string" ? at : "" };
+  });
+  rows.sort((a, b) => {
+    if (a.acked !== b.acked) {
+      return a.acked ? 1 : -1;
+    }
+    return b.at.localeCompare(a.at);
+  });
+  return rows.map(({ id, acked }) => ({ id, acked }));
+}
+
+/** The last conduct state of a run; a run with no conduct entry is unknown, never `ready`. */
+function conductStateOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+): string {
+  let state: string = UNKNOWN_STATE;
+  for (const entry of entries) {
+    if (entry.kind === "conduct" && entry.runId === runId && entry.state !== null) {
+      state = entry.state;
+    }
+  }
+  return state;
+}
+
+/**
+ * Live runs first (an unknown state counts as live), oldest first, then finished runs newest
+ * first (run ids sort by time), cut at the bound. A cut only drops finished history: more live
+ * runs than the bound make the whole source unavailable instead of dropping one.
+ */
+function orderedRuns(
+  records: readonly LaneRunRecord[],
+  states: ReadonlyMap<string, string>,
+): readonly OrchestratorSnapshotRun[] {
+  const live: OrchestratorSnapshotRun[] = [];
+  const finished: OrchestratorSnapshotRun[] = [];
+  for (const record of records) {
+    const state = states.get(record.runId) ?? UNKNOWN_STATE;
+    const run = mapRun(record, state);
+    if (run === null) {
+      throw new Error("unreadable run round");
+    }
+    (isTerminalLaneRunState(state) ? finished : live).push(run);
+  }
+  if (live.length > MAX_RUNS) {
+    throw new Error("live run list too large");
+  }
+  live.sort((a, b) => a.runId.localeCompare(b.runId));
+  finished.sort((a, b) => b.runId.localeCompare(a.runId));
+  return [...live, ...finished].slice(0, MAX_RUNS);
 }
 
 export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSourcePort {
@@ -322,19 +426,17 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
     };
   }
 
+  /** An unreadable clock gives an empty time, which the snapshot builder refuses; the real clock is never used. */
   private takenAt(): string {
-    const nowIso = this.options.nowIso;
-    if (nowIso !== undefined) {
-      try {
-        const value = nowIso();
-        if (Number.isFinite(Date.parse(value))) {
-          return value;
-        }
-      } catch {
-        // The injected clock failed; the fallback clock below keeps the read total.
+    try {
+      const value = this.options.nowIso();
+      if (typeof value === "string" && Number.isFinite(Date.parse(value))) {
+        return value;
       }
+    } catch {
+      // Falls through to the empty time below.
     }
-    return new Date().toISOString();
+    return "";
   }
 
   private hasRunSources(): boolean {
@@ -371,13 +473,11 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
       if (!Array.isArray(records)) {
         throw new Error("invalid lane-run list");
       }
-      if (records.length > MAX_RUNS) {
+      if (records.length > MAX_RUNS_READ) {
         throw new Error("lane-run list too large");
       }
       const states = await this.readRunStates(records);
-      const runs = records.map((record) =>
-        mapRun(record, states.get(record.runId) ?? "unknown"),
-      );
+      const runs = orderedRuns(records, states);
       const halt = await this.readHalt();
       const crashedStarts = await this.readCrashedStarts(records, takenAt);
       return { runs, halt, crashedStarts };
@@ -402,7 +502,7 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
       const entries = (grouped.get(record.runId) ?? []).slice(
         -MAX_JOURNAL_ENTRIES_PER_RUN,
       );
-      states.set(record.runId, laneRunJournalState(entries, record.runId));
+      states.set(record.runId, conductStateOf(entries, record.runId));
     }
     return states;
   }
@@ -458,7 +558,7 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
     }
     const nowMs = Date.parse(nowIso);
     if (!Number.isFinite(nowMs)) {
-      return 0;
+      throw new Error("unreadable clock");
     }
     const listedAttemptIds = new Set(
       records.flatMap((record) => record.attemptIds),
@@ -496,15 +596,26 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
     }
     try {
       const result = await forgeRead.listOpenPullRequestsByBase({
-        base: this.options.baseBranch ?? "main",
+        base: this.options.baseBranch,
       });
       if (result.outcome !== "listed") {
         unavailable.push("prs");
         return [];
       }
-      return result.pullRequests
-        .slice(0, MAX_OPEN_PULL_REQUESTS)
-        .map((summary) => mapPullRequest(summary));
+      if (
+        !Array.isArray(result.pullRequests) ||
+        result.pullRequests.length > MAX_OPEN_PULL_REQUESTS
+      ) {
+        throw new Error("open pull request list unusable");
+      }
+      const mapped = result.pullRequests.map((summary) =>
+        mapPullRequest(summary),
+      );
+      if (mapped.some((pr) => pr === null)) {
+        // An item that cannot be read would make the list look complete.
+        throw new Error("unreadable pull request");
+      }
+      return mapped as OrchestratorSnapshotPr[];
     } catch {
       unavailable.push("prs");
       return [];
@@ -561,29 +672,17 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
       if (!Array.isArray(ticks)) {
         throw new Error("invalid tick journal list");
       }
-      const ackIds = ackedFindingIds(ticks.slice(0, MAX_TICK_RECORDS));
+      if (ticks.length >= MAX_TICK_RECORDS) {
+        // The journal's order is unstated: a full page may have cut the newest acks.
+        throw new Error("tick journal page full");
+      }
+      const ackIds = ackedFindingIds(ticks);
       const listed = await findingsLog.listRecentFindings({ sinceIso });
       if (listed.outcome !== "listed") {
         unavailable.push("findings");
         return [];
       }
-      return listed.findings
-        .slice(0, MAX_FINDINGS)
-        .map((finding) => {
-          const id = findingIdOf(finding);
-          if (id === null) {
-            return null;
-          }
-          const digest = ownDataProperty(finding, "evidenceDigest");
-          const acked =
-            typeof digest === "string"
-              ? ackIds.has(id) || ackIds.has(digest)
-              : ackIds.has(id);
-          return { id, acked };
-        })
-        .filter(
-          (finding): finding is OrchestratorSnapshotFinding => finding !== null,
-        );
+      return orderedFindings(listed.findings, ackIds);
     } catch {
       unavailable.push("findings");
       return [];
