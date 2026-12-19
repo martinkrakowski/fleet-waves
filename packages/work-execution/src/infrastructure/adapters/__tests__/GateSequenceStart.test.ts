@@ -347,6 +347,41 @@ describe('GateSequence start', () => {
     expect(readdirSync(target)).toEqual(['meta']);
   }, 20_000);
 
+  it('answers sequence-invalid and never throws on a malformed request', async () => {
+    const good = request([command(0, 'true'), command(1, 'true')]);
+    const bad: unknown[] = [
+      {},
+      null,
+      undefined,
+      'text',
+      { ...good, commands: 'x' },
+      { ...good, commands: [null, null] },
+      { ...good, commands: [{}, {}] },
+      { ...good, keyHash: 7 },
+      { ...good, commands: [{ ...good.commands[0], argv: 'x' }, good.commands[1]] },
+    ];
+    for (const input of bad) {
+      expect(await jobs.startSequence(input as SequenceStartRequest), JSON.stringify(input)).toEqual({
+        ok: false,
+        reason: 'sequence-invalid',
+      });
+    }
+    expect(existsSync(root)).toBe(false);
+  });
+
+  it('passes each command exactly its own arguments whatever the later commands have', async () => {
+    const out = join(base, 'argv');
+    const record = (index: number, extra: string[]): SequenceCommand => ({
+      ref: `${HASH}-c${String(index)}`,
+      timeoutSeconds: 30,
+      argv: ['sh', '-c', `echo "$#:$0 $1 $2" >> "${out}"`, ...extra],
+      key: hex(),
+    });
+    await jobs.startSequence(request([record(0, ['a']), record(1, ['b', 'c']), record(2, [])]));
+    expect(await waitEnded()).toMatch(/^done \d+ 3$/);
+    expect(readFileSync(out, 'utf8').trim().split('\n')).toEqual(['0:a  ', '1:b c ', '0:sh']);
+  }, 30_000);
+
   it('answers ended on a repeated start of a sequence that already ended', async () => {
     const commands = [command(0, 'exit 3'), command(1, 'true')];
     expect((await jobs.startSequence(request(commands))).ok).toBe(true);

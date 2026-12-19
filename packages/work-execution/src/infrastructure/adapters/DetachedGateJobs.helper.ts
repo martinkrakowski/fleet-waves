@@ -241,6 +241,7 @@ for dir in "$root"/$prefix-*/; do
   if [ "$n" -ge 1024 ]; then echo "J 0 0 0 0"; exit 0; fi
   id=$(basename -- "$dir")
   dir=$root/$id
+  if [ -L "$dir" ]; then continue; fi
   if ! { [ -f "$dir/meta" ] && [ ! -L "$dir/meta" ] && read start deadline _meta < "$dir/meta" 2>/dev/null; }; then
     echo "J $id DIED 0 0"; n=$((n + 1)); continue
   fi
@@ -966,7 +967,13 @@ export class DetachedGateJobs {
    * (a repeated start with the same run id re-attaches). Never throws.
    */
   async startSequence(request: SequenceStartRequest): Promise<SequenceStartResult> {
-    if (!isValidSequenceStart(request)) {
+    let valid = false;
+    try {
+      valid = isValidSequenceStart(request);
+    } catch {
+      valid = false;
+    }
+    if (!valid) {
       return { ok: false, reason: 'sequence-invalid' };
     }
     const { argv, input } = sequenceStartArgs(
