@@ -614,6 +614,22 @@ describe('writeInstallationV2 round trip (shared key lists)', () => {
     expect(parseInstallation(written)).toEqual({ ok: true, installation: parsed });
   });
 
+  it('writes and re-reads an explicit null escalation cost cap unchanged', () => {
+    const withNullCap = {
+      ...fullV2File,
+      policy: {
+        ...fullV2File.policy,
+        conductor: { ...fullV2File.policy.conductor, escalationCostCapUsd: null },
+      },
+    };
+    const parsed = parseV2(withNullCap);
+    const written = JSON.parse(writeInstallationV2(parsed)) as Record<string, unknown>;
+    const conductor = block(written, ['policy', 'conductor']);
+    expect(Object.hasOwn(conductor, 'escalationCostCapUsd')).toBe(true);
+    expect(conductor.escalationCostCapUsd).toBeNull();
+    expect(parseInstallation(written)).toEqual({ ok: true, installation: parsed });
+  });
+
   it('writes host roleAliases in HOST_ROLES order', () => {
     expect(Object.keys(fullV2File.hosts.sshfull.roleAliases)).toStrictEqual([
       'lane-runner',

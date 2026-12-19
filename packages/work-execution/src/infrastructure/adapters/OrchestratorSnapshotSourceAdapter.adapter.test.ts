@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi, type Mock } from "vitest";
 
 import type { DoctorFindingRecord } from "../../application/ports/out/FindingsLogPort.out-port.js";
 import type { LaneRunJournalEntryRecord } from "../../domain/lane-run-journal.js";
@@ -8,7 +8,11 @@ import type {
 } from "../../domain/lane-plan-records.js";
 import type { LaneRunRecord } from "../../domain/lane-run-records.js";
 import type { OrchestratorTickRecord } from "../../application/ports/out/OrchestratorTickJournalPort.out-port.js";
-import { buildOrchestratorSnapshot } from "../../domain/orchestrator-snapshot.js";
+import {
+  buildOrchestratorSnapshot,
+  type OrchestratorSnapshotPr,
+  type OrchestratorSnapshotRun,
+} from "../../domain/orchestrator-snapshot.js";
 import {
   OrchestratorSnapshotSourceAdapter,
   type OrchestratorSnapshotSourceAdapterOptions,
@@ -64,6 +68,98 @@ function conductEntry(runId: string): LaneRunJournalEntryRecord {
   };
 }
 
+function runIdOf(index: number): string {
+  return `run-${index.toString(36).toUpperCase().padStart(26, "0")}`;
+}
+
+function isoMinutesBefore(minutes: number): string {
+  return new Date(Date.parse(NOW) - minutes * 60_000).toISOString();
+}
+
+function mergedRunEntries(
+  runId: string,
+  durationMinutes: number,
+): readonly LaneRunJournalEntryRecord[] {
+  const mergedAt = isoMinutesBefore(60);
+  const startedAt = isoMinutesBefore(60 + durationMinutes);
+  return [
+    {
+      ...conductEntry(runId),
+      entryId: `started-${runId}`,
+      recordedAtIso: startedAt,
+      state: "running",
+    },
+    {
+      ...conductEntry(runId),
+      entryId: `merged-${runId}`,
+      recordedAtIso: mergedAt,
+      state: "merged",
+    },
+  ];
+}
+
+type MergedReadMode = "full" | "empty" | "over-bound" | "throw";
+
+type JournalList = (
+  runIds: readonly string[],
+) => Promise<ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]>>;
+
+interface StageFixture {
+  readonly records: readonly LaneRunRecord[];
+  readonly mergedRunIds: readonly string[];
+  readonly journalList: Mock<JournalList>;
+}
+
+function stageFixture(
+  durations: readonly number[],
+  mode: MergedReadMode = "full",
+): StageFixture {
+  const mergedRunIds = durations.map((_, index) => runIdOf(index + 1));
+  const records = [
+    runRecord(),
+    ...mergedRunIds.map((runId) =>
+      runRecord({ runId, attemptIds: [`attempt-${runId}`] }),
+    ),
+  ];
+  let call = 0;
+  const journalList = vi.fn<JournalList>(async (runIds: readonly string[]) => {
+    call += 1;
+    const grouped = new Map<string, readonly LaneRunJournalEntryRecord[]>();
+    for (const runId of runIds) {
+      if (runId === RUN_ID) {
+        grouped.set(runId, [conductEntry(runId)]);
+        continue;
+      }
+      const index = mergedRunIds.indexOf(runId);
+      if (index < 0) {
+        grouped.set(runId, []);
+        continue;
+      }
+      if (call === 2 && mode === "throw") {
+        throw new Error("unreadable merged journal");
+      }
+      if (call === 2 && mode === "empty") {
+        grouped.set(runId, []);
+        continue;
+      }
+      const entries = mergedRunEntries(runId, durations[index]!);
+      if (call === 2 && mode === "over-bound") {
+        grouped.set(
+          runId,
+          Array.from({ length: 2001 }, (_, entryIndex) => ({
+            ...entries[0]!,
+            entryId: `over-bound-${entryIndex}`,
+          })),
+        );
+        continue;
+      }
+      grouped.set(runId, call === 1 ? [entries[1]!] : entries);
+    }
+    return grouped;
+  });
+  return { records, mergedRunIds, journalList };
+}
+
 function planLane(
   laneId: string,
   overrides: Partial<PlannedLaneRecord> = {},
@@ -113,6 +209,18 @@ function finding(id: string): DoctorFindingRecord {
     model: null,
     promptVersion: null,
   };
+}
+
+function snapshotRuns(input: {
+  readonly runs: readonly unknown[];
+}): readonly OrchestratorSnapshotRun[] {
+  return input.runs as readonly OrchestratorSnapshotRun[];
+}
+
+function snapshotPullRequests(input: {
+  readonly openPrs: readonly unknown[];
+}): readonly OrchestratorSnapshotPr[] {
+  return input.openPrs as readonly OrchestratorSnapshotPr[];
 }
 
 function tick(
@@ -219,6 +327,345 @@ function harness(
 }
 
 describe("OrchestratorSnapshotSourceAdapter", () => {
+  it("reads minutes in state, minutes since activity, pending intent and stop mode from the run journal including its tail", async () => {
+    const entries: readonly LaneRunJournalEntryRecord[] = [
+      {
+        ...conductEntry(RUN_ID),
+        entryId: "base-running",
+        recordedAtIso: isoMinutesBefore(30),
+        state: "running",
+      },
+      {
+        ...conductEntry(RUN_ID),
+        entryId: "tail-gating",
+        recordedAtIso: isoMinutesBefore(10),
+        state: "gating",
+      },
+      {
+        ...conductEntry(RUN_ID),
+        entryId: "repeated-gating",
+        recordedAtIso: isoMinutesBefore(5),
+        state: "gating",
+      },
+      {
+        ...conductEntry(RUN_ID),
+        entryId: "gate-intent",
+        kind: "intent",
+        key: `${RUN_ID}/r0/gate/0@${"a".repeat(12)}`,
+        recordedAtIso: isoMinutesBefore(5),
+        state: null,
+      },
+      {
+        ...conductEntry(RUN_ID),
+        entryId: "stop-intent",
+        kind: "intent",
+        key: `${RUN_ID}/stop@web`,
+        recordedAtIso: isoMinutesBefore(5),
+        mode: "graceful",
+        state: null,
+      },
+    ];
+    const adapter = new SnapshotAdapterFactory().build({
+      runRepo: { list: vi.fn(async () => [runRecord()]) },
+      runJournal: {
+        listForRuns: vi.fn(
+          async (runIds: readonly string[]) =>
+            new Map<string, readonly LaneRunJournalEntryRecord[]>(
+              runIds.map((runId) => [runId, runId === RUN_ID ? entries : []]),
+            ),
+        ),
+      },
+    });
+
+    const input = await adapter.read();
+
+    expect(snapshotRuns(input)[0]).toMatchObject({
+      runId: RUN_ID,
+      state: "gating",
+      tier: 2,
+      attemptCount: 1,
+      minutesInState: 10,
+      minutesSinceActivity: 5,
+      stageLimitMinutes: null,
+      pendingIntent: { step: "gate", reconciliation: "unread" },
+      stopMode: "graceful",
+    });
+  });
+
+  it("leaves a stage limit unknown below five merged samples and floors it at thirty minutes", async () => {
+    const below = stageFixture([10, 20, 30, 40]);
+    const belowInput = await new SnapshotAdapterFactory()
+      .build({
+        runRepo: { list: vi.fn(async () => below.records) },
+        runJournal: { listForRuns: below.journalList },
+      })
+      .read();
+    expect(snapshotRuns(belowInput)[0]!.stageLimitMinutes).toBeNull();
+
+    const five = stageFixture([10, 20, 30, 40, 50]);
+    const fiveInput = await new SnapshotAdapterFactory()
+      .build({
+        runRepo: { list: vi.fn(async () => five.records) },
+        runJournal: { listForRuns: five.journalList },
+      })
+      .read();
+    expect(snapshotRuns(fiveInput)[0]!.stageLimitMinutes).toBe(100);
+    expect(snapshotRuns(fiveInput)[1]!.stageLimitMinutes).toBeNull();
+
+    const fast = stageFixture([1, 1, 1, 1, 2]);
+    const fastInput = await new SnapshotAdapterFactory()
+      .build({
+        runRepo: { list: vi.fn(async () => fast.records) },
+        runJournal: { listForRuns: fast.journalList },
+      })
+      .read();
+    expect(snapshotRuns(fastInput)[0]!.stageLimitMinutes).toBe(30);
+  });
+
+  it("leaves the stage limit unknown for a parked run", async () => {
+    const fixture = stageFixture([10, 20, 30, 40, 50]);
+    const records = [
+      runRecord({
+        parked: {
+          reason: "halted",
+          qualifier: null,
+          parkedFrom: "running",
+          questionId: null,
+        },
+      }),
+      ...fixture.records.slice(1),
+    ];
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        runRepo: { list: vi.fn(async () => records) },
+        runJournal: { listForRuns: fixture.journalList },
+      })
+      .read();
+
+    expect(snapshotRuns(input)[0]).toMatchObject({
+      parkReason: "halted",
+      stageLimitMinutes: null,
+    });
+  });
+
+  it("reads the journals of the merged runs to compute the limits", async () => {
+    const fixture = stageFixture([10, 20, 30, 40, 50]);
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        runRepo: { list: vi.fn(async () => fixture.records) },
+        runJournal: { listForRuns: fixture.journalList },
+      })
+      .read();
+
+    expect(fixture.journalList).toHaveBeenCalledTimes(2);
+    expect(fixture.journalList.mock.calls[0]?.[0]).toEqual([
+      RUN_ID,
+      ...fixture.mergedRunIds,
+    ]);
+    expect(fixture.journalList.mock.calls[1]?.[0]).toEqual(
+      fixture.mergedRunIds,
+    );
+    expect(snapshotRuns(input)[0]!.stageLimitMinutes).toBe(100);
+  });
+
+  it("leaves every limit unknown when the merged run journals cannot be read", async () => {
+    const unreadable = stageFixture([10, 20, 30, 40, 50], "throw");
+    const unreadableInput = await new SnapshotAdapterFactory()
+      .build({
+        runRepo: { list: vi.fn(async () => unreadable.records) },
+        runJournal: { listForRuns: unreadable.journalList },
+      })
+      .read();
+    expect(
+      snapshotRuns(unreadableInput).every(
+        (run) => run.stageLimitMinutes === null,
+      ),
+    ).toBe(true);
+
+    const absent = stageFixture([10, 20, 30, 40, 50], "empty");
+    const absentInput = await new SnapshotAdapterFactory()
+      .build({
+        runRepo: { list: vi.fn(async () => absent.records) },
+        runJournal: { listForRuns: absent.journalList },
+      })
+      .read();
+    expect(
+      snapshotRuns(absentInput).every((run) => run.stageLimitMinutes === null),
+    ).toBe(true);
+  });
+
+  it("leaves every limit unknown when the first journal batch is incomplete", async () => {
+    const fixture = stageFixture([10, 20, 30, 40, 50, 60]);
+    const journalList = vi.fn<JournalList>(
+      async (runIds: readonly string[]) => {
+        const grouped = await fixture.journalList(runIds);
+        const missingRunId = fixture.mergedRunIds[0]!;
+        return new Map(
+          [...grouped].filter(([runId]) => runId !== missingRunId),
+        );
+      },
+    );
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        runRepo: { list: vi.fn(async () => fixture.records) },
+        runJournal: { listForRuns: journalList },
+      })
+      .read();
+
+    expect(journalList).toHaveBeenCalledTimes(1);
+    expect(
+      snapshotRuns(input).every((run) => run.stageLimitMinutes === null),
+    ).toBe(true);
+  });
+
+  it("leaves every limit unknown when a merged journal read is over bound", async () => {
+    const fixture = stageFixture([10, 20, 30, 40, 50], "over-bound");
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        runRepo: { list: vi.fn(async () => fixture.records) },
+        runJournal: { listForRuns: fixture.journalList },
+      })
+      .read();
+
+    expect(
+      snapshotRuns(input).every((run) => run.stageLimitMinutes === null),
+    ).toBe(true);
+  });
+
+  it("does not read more than three hundred merged run journals", async () => {
+    const fixture = stageFixture(
+      Array.from({ length: 301 }, (_, index) => index + 1),
+    );
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        runRepo: { list: vi.fn(async () => fixture.records) },
+        runJournal: { listForRuns: fixture.journalList },
+      })
+      .read();
+
+    expect(fixture.journalList).toHaveBeenCalledTimes(1);
+    expect(
+      snapshotRuns(input).every((run) => run.stageLimitMinutes === null),
+    ).toBe(true);
+  });
+
+  it("leaves every journal fact unknown when the journal port has no batch read", async () => {
+    const adapter = new SnapshotAdapterFactory().build({
+      runJournal: {},
+    });
+
+    const input = await adapter.read();
+
+    expect(input.sourcesUnavailable).toEqual([]);
+    expect(snapshotRuns(input)[0]).toMatchObject({
+      state: "unknown",
+      tier: 2,
+      attemptCount: 1,
+      minutesInState: null,
+      minutesSinceActivity: null,
+      stageLimitMinutes: null,
+      pendingIntent: null,
+      stopMode: null,
+    });
+  });
+
+  it("emits null, never undefined, and only full heads", async () => {
+    const input = await new SnapshotAdapterFactory()
+      .build({ runJournal: {} })
+      .read();
+    const run = snapshotRuns(input)[0]!;
+
+    expect(run.tier).toBe(2);
+    expect(run.attemptCount).toBe(1);
+    for (const field of [
+      "minutesInState",
+      "minutesSinceActivity",
+      "stageLimitMinutes",
+      "pendingIntent",
+      "stopMode",
+    ] as const) {
+      expect(run[field]).not.toBeUndefined();
+      expect(run[field]).toBeNull();
+    }
+    const pullRequest = snapshotPullRequests(input)[0]!;
+    expect(pullRequest.headSha).toBe(HEAD);
+    expect(pullRequest.headSha).toHaveLength(40);
+    expect(pullRequest.receiptHead).toBeNull();
+  });
+
+  it("distinguishes a known journal absence from an unreadable journal", async () => {
+    const known = await new SnapshotAdapterFactory()
+      .build({
+        runJournal: {
+          listForRuns: vi.fn(
+            async (runIds: readonly string[]) =>
+              new Map<string, readonly LaneRunJournalEntryRecord[]>(
+                runIds.map((runId) => [runId, []]),
+              ),
+          ),
+        },
+      })
+      .read();
+    expect(snapshotRuns(known)[0]).toMatchObject({
+      pendingIntent: "none",
+      stopMode: "none",
+    });
+
+    const pendingOnly = await new SnapshotAdapterFactory()
+      .build({
+        runJournal: {
+          listForRuns: vi.fn(
+            async (runIds: readonly string[]) =>
+              new Map<string, readonly LaneRunJournalEntryRecord[]>(
+                runIds.map((runId) => [
+                  runId,
+                  [
+                    {
+                      ...conductEntry(runId),
+                      entryId: "pending-only",
+                      kind: "intent",
+                      key: `${runId}/r0/gate/0@${"a".repeat(12)}`,
+                      state: null,
+                    },
+                  ],
+                ]),
+              ),
+          ),
+        },
+      })
+      .read();
+    expect(snapshotRuns(pendingOnly)[0]).toMatchObject({
+      pendingIntent: { step: "gate", reconciliation: "unread" },
+      stopMode: "none",
+    });
+
+    const missingRun = await new SnapshotAdapterFactory()
+      .build({
+        runJournal: {
+          listForRuns: vi.fn(async () => new Map()),
+        },
+      })
+      .read();
+    expect(snapshotRuns(missingRun)[0]).toMatchObject({
+      pendingIntent: null,
+      stopMode: null,
+    });
+
+    const unreadable = await new SnapshotAdapterFactory()
+      .build({
+        runJournal: {
+          listForRuns: vi.fn(async () => {
+            throw new Error("unreadable");
+          }),
+        },
+      })
+      .read();
+    expect(snapshotRuns(unreadable)[0]).toMatchObject({
+      pendingIntent: null,
+      stopMode: null,
+    });
+  });
+
   it("maps run, pull request, unit and finding sources to the snapshot input", async () => {
     const credentialLike = ["sk", "-", "live", "_", "not-a-real-key"].join("");
     const labelsBeyondCap = [
@@ -306,6 +753,13 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
           parkReason: null,
           ownerHold: false,
           prNumber: 41,
+          tier: 2,
+          attemptCount: 1,
+          minutesInState: 0,
+          minutesSinceActivity: 0,
+          stageLimitMinutes: null,
+          pendingIntent: "none",
+          stopMode: "none",
         },
       ],
       crashedStarts: 0,
@@ -406,6 +860,13 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
         parkReason: null,
         ownerHold: null,
         prNumber: 41,
+        tier: 2,
+        attemptCount: 1,
+        minutesInState: 0,
+        minutesSinceActivity: 0,
+        stageLimitMinutes: null,
+        pendingIntent: "none",
+        stopMode: "none",
       },
       {
         runId: RUN_ID,
@@ -415,6 +876,13 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
         parkReason: null,
         ownerHold: null,
         prNumber: 41,
+        tier: 2,
+        attemptCount: 1,
+        minutesInState: 0,
+        minutesSinceActivity: 0,
+        stageLimitMinutes: null,
+        pendingIntent: "none",
+        stopMode: "none",
       },
       {
         runId: RUN_ID,
@@ -424,6 +892,13 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
         parkReason: null,
         ownerHold: true,
         prNumber: 41,
+        tier: 2,
+        attemptCount: 1,
+        minutesInState: 0,
+        minutesSinceActivity: 0,
+        stageLimitMinutes: null,
+        pendingIntent: "none",
+        stopMode: "none",
       },
     ]);
     expect(input.sourcesUnavailable).toEqual([]);
@@ -465,12 +940,6 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
       {
         source: "runs",
         options: { runRepo: failingRunRepo },
-        empty: "runs",
-        intact: "openPrs",
-      },
-      {
-        source: "runs",
-        options: { runJournal: undefined },
         empty: "runs",
         intact: "openPrs",
       },
@@ -661,9 +1130,7 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
       },
     });
     const input = await adapter.read();
-    expect((input.units as readonly { tier2: boolean }[])[0]!.tier2).toBe(
-      true,
-    );
+    expect((input.units as readonly { tier2: boolean }[])[0]!.tier2).toBe(true);
   });
 
   it("keeps the newest acks regardless of journal order and fails closed on a full page", async () => {
@@ -676,7 +1143,10 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
         entryId: null,
       },
     ];
-    const older = { ...tick(ack("finding-1")), startedAt: "2026-12-01T00:00:00.000Z" };
+    const older = {
+      ...tick(ack("finding-1")),
+      startedAt: "2026-12-01T00:00:00.000Z",
+    };
     const newer = { ...tick(ack("finding-2")), startedAt: NOW };
     const adapter = new SnapshotAdapterFactory().build({
       findingsLog: {
@@ -694,9 +1164,11 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     ]);
 
     const full = Array.from({ length: 4096 }, () => tick([]));
-    const failed = await new SnapshotAdapterFactory().build({
-      tickJournal: { list: vi.fn(async () => full) },
-    }).read();
+    const failed = await new SnapshotAdapterFactory()
+      .build({
+        tickJournal: { list: vi.fn(async () => full) },
+      })
+      .read();
     expect(failed.sourcesUnavailable).toEqual(["findings"]);
   });
 
@@ -840,7 +1312,11 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
         laneId: `dep-${i}`,
       }));
       const lanes = [
-        ...after.map((ref) => planLane(ref.laneId, { mergedPr: { repository: "owner/repo", number: 1 } })),
+        ...after.map((ref) =>
+          planLane(ref.laneId, {
+            mergedPr: { repository: "owner/repo", number: 1 },
+          }),
+        ),
         planLane("lane-many", { after }),
       ];
       const input = await new SnapshotAdapterFactory()
@@ -919,7 +1395,9 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     });
 
     it("marks findings unavailable above 4,096 findings", async () => {
-      const findings = Array.from({ length: 4097 }, (_, i) => finding(`f-${i}`));
+      const findings = Array.from({ length: 4097 }, (_, i) =>
+        finding(`f-${i}`),
+      );
       const input = await new SnapshotAdapterFactory()
         .build({
           findingsLog: {
@@ -966,7 +1444,9 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
       }));
       const tooManyAttempts = await new SnapshotAdapterFactory()
         .build({
-          attemptRepo: { listAllAttempts: vi.fn(async () => attempts as never) },
+          attemptRepo: {
+            listAllAttempts: vi.fn(async () => attempts as never),
+          },
         })
         .read();
       expect(tooManyAttempts.sourcesUnavailable).toEqual(["runs"]);
@@ -986,7 +1466,9 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
           },
         })
         .read();
-      expect((input.openPrs as readonly { tier: unknown }[])[0]!.tier).toBeNull();
+      expect(
+        (input.openPrs as readonly { tier: unknown }[])[0]!.tier,
+      ).toBeNull();
     });
   });
 
@@ -1077,7 +1559,7 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     expect(input.sourcesUnavailable).toEqual([]);
   });
 
-  it("calls only read methods and reads each source once", async () => {
+  it("calls only read methods and reads the active and the merged run journals once each", async () => {
     const runWrite = vi.fn(() => {
       throw new Error("write called");
     });
@@ -1090,19 +1572,32 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     const tickWrite = vi.fn(() => {
       throw new Error("write called");
     });
+    const mergedRunId = runIdOf(1);
     const runRepo = {
-      list: vi.fn(async () => [runRecord()]),
+      list: vi.fn(async () => [
+        runRecord(),
+        runRecord({ runId: mergedRunId, attemptIds: ["merged-attempt"] }),
+      ]),
       create: runWrite,
       save: runWrite,
       acquireLease: runWrite,
       renewLease: runWrite,
       releaseLease: runWrite,
     };
+    let journalCall = 0;
     const runJournal = {
-      listForRuns: vi.fn(
-        async (runIds: readonly string[]) =>
-          new Map(runIds.map((runId) => [runId, [conductEntry(runId)]])),
-      ),
+      listForRuns: vi.fn(async (runIds: readonly string[]) => {
+        journalCall += 1;
+        return new Map(
+          runIds.map((runId) => {
+            if (runId !== mergedRunId) {
+              return [runId, [conductEntry(runId)]];
+            }
+            const entries = mergedRunEntries(runId, 50);
+            return [runId, journalCall === 1 ? [entries[1]!] : entries];
+          }),
+        );
+      }),
       append: runWrite,
     };
     const halt = {
@@ -1159,7 +1654,12 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     await adapter.read();
 
     expect(runRepo.list).toHaveBeenCalledTimes(1);
-    expect(runJournal.listForRuns).toHaveBeenCalledTimes(1);
+    expect(runJournal.listForRuns).toHaveBeenCalledTimes(2);
+    expect(runJournal.listForRuns.mock.calls[0]?.[0]).toEqual([
+      RUN_ID,
+      mergedRunId,
+    ]);
+    expect(runJournal.listForRuns.mock.calls[1]?.[0]).toEqual([mergedRunId]);
     expect(halt.read).toHaveBeenCalledTimes(1);
     expect(executionJournal.listActiveReservations).toHaveBeenCalledTimes(1);
     expect(attemptRepo.listAllAttempts).toHaveBeenCalledTimes(1);
