@@ -1,6 +1,6 @@
 /**
  * CRI C8: park labels. Every park records why it was or was not a real stop: `true-blocker`,
- * `false-positive`, `stale-base`, `no-op`, `valid-unfixed`, else `unlabelled`. The label lives in the run
+ * `false-positive`, `stale-base`, `no-op`, `valid-unfixed`, `robustness`, else `unlabelled`. The label lives in the run
  * journal (a `park-labelled` result on a `<runId>/park-label/<ULID>` key, the label as its detail),
  * recorded after the park's `parked` conduct entry; the latest one since the run's latest park wins, so
  * an operator's label overrides the code's. Pure: no I/O, never throws.
@@ -8,10 +8,13 @@
 
 import type { LaneRunJournalEntryRecord } from './lane-run-journal.js';
 import { parseLaneRunKey } from './lane-run-keys.js';
+import type { ParkTriageKind } from './park-triage.js';
 import { REVIEW_CITATION_INVALID_DETAIL, REVIEW_CITATION_STANDS_DETAIL } from './review-citation.js';
 
 export const PARK_LABELS = [
   'true-blocker', 'false-positive', 'stale-base', 'no-op', 'valid-unfixed',
+  // POL-TRIAGE: the triage's own answer that the blocking findings are robustness-shaped. The code writes it.
+  'robustness',
   // Seat-unavailable parks, one label per park the code writes: the journal evidence the cap counts.
   'seat-park-review', 'seat-park-second',
   // The park that reached `policy.conductor.maxSeatParks` for its reason: blocks any further automatic resume.
@@ -20,8 +23,13 @@ export const PARK_LABELS = [
 export type ParkLabel = (typeof PARK_LABELS)[number];
 export type ParkLabelView = ParkLabel | 'unlabelled';
 
-/** The labels an operator may set, and the only ones that release a park for a same-unit redispatch. The seat-park labels are the code's own. */
-export const OPERATOR_PARK_LABELS = PARK_LABELS.filter((label) => !label.startsWith('seat-park-'));
+/**
+ * The labels an operator may set, and the only ones that release a park for a same-unit redispatch. The
+ * seat-park labels are the code's own, and so is `robustness`: the triage writes it, an operator never does.
+ */
+export const OPERATOR_PARK_LABELS = PARK_LABELS.filter(
+  (label) => !label.startsWith('seat-park-') && label !== 'robustness',
+);
 
 export function parseOperatorParkLabel(value: unknown): ParkLabel | null {
   return typeof value === 'string' && (OPERATOR_PARK_LABELS as readonly string[]).includes(value) ? (value as ParkLabel) : null;
@@ -193,6 +201,12 @@ export function autoParkLabel(input: {
   readonly priorSeatParks?: number;
   /** `policy.conductor.maxSeatParks`; absent reads as the default. */
   readonly maxSeatParks?: number;
+  /**
+   * The triage answer for this park (POL-TRIAGE); absent or `unknown` changes nothing. A `dispute` is a
+   * false positive, a `robustness` gap is labelled `robustness`, and a `true-blocker` is never written by
+   * the code — that label stays the operator's.
+   */
+  readonly triage?: ParkTriageKind;
 }): ParkLabel | null {
   const seat = seatParkKindOf(input.reason);
   if (seat !== null) {
@@ -205,7 +219,13 @@ export function autoParkLabel(input: {
   if (input.reason === 'fix-no-progress') {
     return 'no-op';
   }
-  return input.citationCleared && REVIEW_CAUSED_PARK_REASONS.includes(input.reason) ? 'false-positive' : null;
+  if (!REVIEW_CAUSED_PARK_REASONS.includes(input.reason)) {
+    return null;
+  }
+  if (input.citationCleared || input.triage === 'dispute') {
+    return 'false-positive';
+  }
+  return input.triage === 'robustness' ? 'robustness' : null;
 }
 
 /** The park reasons whose status detail may carry a refused seat escalation: the escalatable ones, and the park an already-escalated run takes when its seat is gone. */

@@ -102,7 +102,7 @@ class PhasedGatePort implements GatePredicatePort {
       const failed = this.failing.has(command.argv.join(' '));
       results.push(
         failed
-          ? { name, kind: 'command', verdict: 'fail', exitCode: 2, durationMs: 1, detail: 'exit 2' }
+          ? { name, kind: 'command', verdict: 'fail', exitCode: 2, durationMs: 1, detail: 'exit 2', outputTail: 'FAIL daemon.test.ts > starts', failingFiles: ['packages/other/src/daemon.test.ts'] }
           : ok(name, 'command'),
       );
     });
@@ -114,7 +114,7 @@ class PhasedGatePort implements GatePredicatePort {
   }
 }
 
-function setup(commands: readonly (readonly string[])[], gatePhases: boolean | undefined) {
+function setup(commands: readonly (readonly string[])[], gatePhases: boolean | undefined, extra: Partial<RequestAttemptAcceptanceDependencies> = {}) {
   const manifest = manifestOf(commands);
   const attempt = attemptFor(manifest);
   const gate = new PhasedGatePort();
@@ -141,6 +141,7 @@ function setup(commands: readonly (readonly string[])[], gatePhases: boolean | u
     gatePredicates: gate,
     journal,
     ...(gatePhases === undefined ? {} : { gatePhases }),
+    ...extra,
   };
   return { useCase: new RequestAttemptAcceptanceUseCase(deps), gate, journal };
 }
@@ -243,5 +244,91 @@ describe('two-phase gate (GATEPHASE)', () => {
 
   it('keeps the slow phase journal entries out of the whole-gate run regex', () => {
     expect(/\/g(?:[1-9]|1[0-9]):/.test('a:accept:' + HEAD + '/g10:1')).toBe(true);
+  });
+});
+
+describe('slow phase retry (SLOWGATE)', () => {
+  const TEST_BIN = ['yarn', 'test:bin'];
+  const retryRequest = (gateRun: number) => ({ ...request('slow'), gateRun, allowPending: true as const });
+
+  it('re-runs only the commands that did not pass, carries the passed ones, and keeps both runs recorded', async () => {
+    const { useCase, gate, journal } = setup([BUILD, TEST, TEST_BIN], true);
+    expect((await useCase.evaluateAttemptGate(request('fast'))).verdict).toBe('passed');
+    gate.failing.add('yarn test');
+    const first = await useCase.evaluateAttemptGate(request('slow'));
+    expect(first).toMatchObject({ verdict: 'failed', commandIndexes: [1, 2] });
+    expect(gate.commandsOf(1)).toEqual(['yarn test', 'yarn test:bin']);
+
+    gate.failing.delete('yarn test');
+    const retry = await useCase.evaluateAttemptGate(retryRequest(1));
+    expect(retry).toMatchObject({ verdict: 'passed', commandIndexes: [1, 2] });
+    expect(gate.commandsOf(2)).toEqual(['yarn test']);
+    // The retry run holds every predicate under the phase's own names, and run 0 is untouched.
+    const runOf = (run: number) => journal.entries.filter((entry) => entry.id.includes(`/g${run}:`) && /:\d+$/.test(entry.id));
+    expect(runOf(11)).toHaveLength(5);
+    expect(runOf(10)).toHaveLength(5);
+    const names = ((retry as { results?: readonly { name: string }[] }).results ?? []).map((result) => result.name);
+    expect(names).toEqual(['commit', 'diff-check', 'command 1: yarn test', 'command 2: yarn test:bin']);
+  });
+
+  it('never turns a second failure into a pass: the same command failing again stays failed, and no third run is granted', async () => {
+    const { useCase, gate } = setup([BUILD, TEST, TEST_BIN], true);
+    await useCase.evaluateAttemptGate(request('fast'));
+    gate.failing.add('yarn test');
+    await useCase.evaluateAttemptGate(request('slow'));
+    const retry = await useCase.evaluateAttemptGate(retryRequest(1));
+    expect(retry).toMatchObject({ verdict: 'failed' });
+    expect(gate.commandsOf(2)).toEqual(['yarn test']);
+    const third = await useCase.evaluateAttemptGate(retryRequest(2));
+    expect(third.verdict).toBe('unknown');
+    expect(gate.requests).toHaveLength(3);
+  });
+
+  it('names the failing command of the retry run for the fix round, with the carried pass left out', async () => {
+    const { useCase, gate, journal } = setup([BUILD, TEST, TEST_BIN], true);
+    await useCase.evaluateAttemptGate(request('fast'));
+    gate.failing.add('yarn test');
+    await useCase.evaluateAttemptGate(request('slow'));
+    await useCase.evaluateAttemptGate(retryRequest(1));
+    const named = nonPassingGatePredicatesOf(journal.entries, 'attempt-1', HEAD);
+    expect(named.map((predicate) => predicate.name)).toEqual(['command 1: yarn test']);
+  });
+
+  it('runs the whole phase again when the run before it cannot be read back', async () => {
+    const { useCase, gate, journal } = setup([BUILD, TEST, TEST_BIN], true);
+    await useCase.evaluateAttemptGate(request('fast'));
+    gate.failing.add('yarn test');
+    await useCase.evaluateAttemptGate(request('slow'));
+    const index = journal.entries.findIndex((entry) => entry.id.endsWith('/g10:3'));
+    journal.entries[index] = { ...journal.entries[index]!, detail: 'not json' };
+    gate.failing.delete('yarn test');
+    await useCase.evaluateAttemptGate(retryRequest(1));
+    expect(gate.commandsOf(2)).toEqual(['yarn test', 'yarn test:bin']);
+  });
+
+  it('hands the fix round the failing command, its exit code, its files and the archived tail after the retry fails again', async () => {
+    const archived: string[] = [];
+    const evidenceArchive = {
+      archiveEvidence: async (request: { artifactId: string; content: string }) => {
+        archived.push(request.content);
+        return { evidenceRef: `evidence://tail-${String(archived.length)}` };
+      },
+      readArchivedEvidence: async () => null,
+    } as unknown as RequestAttemptAcceptanceDependencies['evidenceArchive'];
+    const { useCase, gate, journal } = setup([BUILD, TEST, TEST_BIN], true, { evidenceArchive });
+    await useCase.evaluateAttemptGate(request('fast'));
+    gate.failing.add('yarn test');
+    await useCase.evaluateAttemptGate(request('slow'));
+    expect(await useCase.evaluateAttemptGate(retryRequest(1))).toMatchObject({ verdict: 'failed' });
+    const named = nonPassingGatePredicatesOf(journal.entries, 'attempt-1', HEAD);
+    expect(named).toEqual([
+      expect.objectContaining({
+        name: 'command 1: yarn test',
+        exitCode: 2,
+        failingFiles: ['packages/other/src/daemon.test.ts'],
+        outputEvidenceRef: 'evidence://tail-2',
+      }),
+    ]);
+    expect(archived).toEqual(['FAIL daemon.test.ts > starts', 'FAIL daemon.test.ts > starts']);
   });
 });

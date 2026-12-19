@@ -21,6 +21,10 @@ import type {
   ChainRole,
   ChainStep,
   ChainsSection,
+  ConductorOrchestratorTickCaps,
+  ConductorOrchestratorTickMode,
+  ConductorOrchestratorTickScratchEntry,
+  ConductorOrchestratorTickTool,
   ConductorPremergeMode,
   ConductorReaperRepairKind,
   FleetInstallationModel,
@@ -32,6 +36,8 @@ import type {
   PolicySection,
   ProjectPrepareArgvInvalidReason,
   ProjectPrepareArgvRead,
+  ResolvedConductorOrchestratorTickCaps,
+  ResolvedConductorOrchestratorTickPolicy,
   ResolvedConductorPolicy,
   ResolvedConductorReaperArchivePolicy,
   ResolvedConductorReaperDiskPolicy,
@@ -55,6 +61,10 @@ import {
   BOARD_KEYS,
   CHAIN_KEYS,
   CONDUCTOR_KEYS,
+  CONDUCTOR_ORCHESTRATOR_TICK_CAPS_KEYS,
+  CONDUCTOR_ORCHESTRATOR_TICK_KEYS,
+  CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_ENTRY_KEYS,
+  CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS,
   CONDUCTOR_REAPER_ARCHIVE_KEYS,
   CONDUCTOR_REAPER_DISK_KEYS,
   CONDUCTOR_REAPER_KEYS,
@@ -1160,6 +1170,69 @@ export const DEFAULT_CONDUCTOR_MAX_SEAT_PARKS = 3;
 export const CONDUCTOR_WAIT_ATTENTION_HOURS_BOUNDS = Object.freeze({ min: 1, max: 168 });
 export const DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS = 24;
 
+/** Inclusive bounds for the orchestrator tick's pass interval and retention settings. */
+export const CONDUCTOR_ORCHESTRATOR_TICK_EVERY_PASSES_BOUNDS = Object.freeze({ min: 1, max: 1000 });
+export const CONDUCTOR_ORCHESTRATOR_TICK_TIMEOUT_MINUTES_BOUNDS = Object.freeze({ min: 1, max: 30 });
+export const CONDUCTOR_ORCHESTRATOR_TICK_KEEP_DAYS_BOUNDS = Object.freeze({ min: 1, max: 30 });
+
+/** Inclusive bounds for each per-tick action cap. A configuration may only tighten the default. */
+export const CONDUCTOR_ORCHESTRATOR_TICK_CAP_BOUNDS: Readonly<
+  Record<keyof ConductorOrchestratorTickCaps, Readonly<{ min: number; max: number }>>
+> = Object.freeze({
+  dispatch: Object.freeze({ min: 0, max: 4 }),
+  stop: Object.freeze({ min: 0, max: 3 }),
+  resume: Object.freeze({ min: 0, max: 3 }),
+  close: Object.freeze({ min: 0, max: 3 }),
+  ack: Object.freeze({ min: 0, max: 20 }),
+  escalate: Object.freeze({ min: 0, max: 3 }),
+});
+
+/** The default per-tick action caps. */
+export const DEFAULT_CONDUCTOR_ORCHESTRATOR_TICK_CAPS: ResolvedConductorOrchestratorTickCaps =
+  Object.freeze({
+    dispatch: 4,
+    stop: 3,
+    resume: 3,
+    close: 3,
+    ack: 20,
+    escalate: 3,
+  });
+
+/** The largest configured orchestrator-tick chain. */
+export const CONDUCTOR_ORCHESTRATOR_TICK_CHAIN_MAX = 4;
+
+/** Whether the text holds a control character (NUL to US, or DEL): none belongs in a clone path. */
+function hasControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** The largest configured orchestrator-tick scratch clone path. */
+export const CONDUCTOR_ORCHESTRATOR_TICK_CLONE_DIR_MAX_LENGTH = 512;
+
+/**
+ * Whether a tick scratch clone path is an absolute, already-normalised path:
+ * it is not `/`, has no empty, `.` or `..` segment, no control character, and is at most 512 characters.
+ */
+export function isConductorOrchestratorTickCloneDir(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= CONDUCTOR_ORCHESTRATOR_TICK_CLONE_DIR_MAX_LENGTH &&
+    value.startsWith('/') &&
+    value !== '/' &&
+    !hasControlCharacter(value) &&
+    value
+      .slice(1)
+      .split('/')
+      .every((segment) => segment !== '' && segment !== '.' && segment !== '..')
+  );
+}
+
 /** C2: default minutes an approved work order may wait without a run. */
 export const DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES = 120;
 
@@ -1186,7 +1259,7 @@ export function isArchiveDestination(value: unknown): value is string {
     typeof value === 'string' &&
     value.startsWith('/') &&
     value.length <= 4096 &&
-    !value.includes('\0') &&
+    !hasControlCharacter(value) &&
     !value.split('/').includes('..')
   );
 }
@@ -1200,7 +1273,7 @@ function isCleanAbsolutePath(value: unknown): value is string {
     typeof value === 'string' &&
     value.length <= 4096 &&
     value.startsWith('/') &&
-    !value.includes('\0') &&
+    !hasControlCharacter(value) &&
     value.slice(1).split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..')
   );
 }
@@ -1489,6 +1562,278 @@ function readResolvedConductorPremergeMode(
   return undefined;
 }
 
+function freshDefaultConductorOrchestratorTick(): ResolvedConductorOrchestratorTickPolicy {
+  return Object.freeze({
+    mode: 'off',
+    actEnabled: false,
+    effectiveMode: 'off',
+    everyPasses: 10,
+    chain: Object.freeze([]),
+    caps: Object.freeze({ ...DEFAULT_CONDUCTOR_ORCHESTRATOR_TICK_CAPS }),
+    timeoutMinutes: 20,
+    keepDays: 7,
+    scratch: Object.freeze({}),
+  });
+}
+
+function readResolvedOrchestratorTickMode(
+  block: Record<string, unknown>,
+): ConductorOrchestratorTickMode | undefined {
+  const read = ownDataReadSafe(block, 'mode');
+  if (read.kind === 'absent') {
+    return 'off';
+  }
+  if (read.kind !== 'value') {
+    return undefined;
+  }
+  if (read.value === 'off' || read.value === 'shadow' || read.value === 'act') {
+    return read.value;
+  }
+  return undefined;
+}
+
+function readResolvedOrchestratorTickActEnabled(
+  block: Record<string, unknown>,
+): { readonly valid: boolean; readonly value: boolean } {
+  const read = ownDataReadSafe(block, 'actEnabled');
+  if (read.kind === 'absent') {
+    return { valid: true, value: false };
+  }
+  if (read.kind !== 'value' || typeof read.value !== 'boolean') {
+    return { valid: false, value: false };
+  }
+  return { valid: true, value: read.value };
+}
+
+function readResolvedOrchestratorTickInteger(
+  block: Record<string, unknown>,
+  key: string,
+  bounds: Readonly<{ min: number; max: number }>,
+): { readonly valid: boolean; readonly value: number | undefined } {
+  const read = ownDataReadSafe(block, key);
+  if (read.kind === 'absent') {
+    return { valid: true, value: undefined };
+  }
+  if (read.kind !== 'value') {
+    return { valid: false, value: undefined };
+  }
+  const value = readBoundedInteger(read.value, bounds);
+  if (value === undefined) {
+    return { valid: false, value: undefined };
+  }
+  return { valid: true, value };
+}
+
+function readResolvedOrchestratorTickChain(
+  block: Record<string, unknown>,
+  mode: ConductorOrchestratorTickMode,
+): readonly string[] | undefined {
+  const read = ownDataReadSafe(block, 'chain');
+  if (read.kind === 'absent') {
+    return mode === 'off' ? Object.freeze([]) : undefined;
+  }
+  if (read.kind !== 'value' || !Array.isArray(read.value) || types.isProxy(read.value)) {
+    return undefined;
+  }
+  const value = read.value;
+  if (value.length > CONDUCTOR_ORCHESTRATOR_TICK_CHAIN_MAX) {
+    return undefined;
+  }
+  if (mode !== 'off' && value.length === 0) {
+    return undefined;
+  }
+  const chain: string[] = [];
+  const seen = new Set<string>();
+  for (let index = 0; index < value.length; index += 1) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
+    if (descriptor === undefined || !('value' in descriptor)) {
+      return undefined;
+    }
+    const seatId = descriptor.value;
+    if (typeof seatId !== 'string' || seatId.length === 0 || seen.has(seatId)) {
+      return undefined;
+    }
+    seen.add(seatId);
+    chain.push(seatId);
+  }
+  return Object.freeze(chain);
+}
+
+function readResolvedOrchestratorTickCaps(
+  block: Record<string, unknown>,
+): ResolvedConductorOrchestratorTickCaps | undefined {
+  const read = ownDataReadSafe(block, 'caps');
+  if (read.kind === 'absent') {
+    return DEFAULT_CONDUCTOR_ORCHESTRATOR_TICK_CAPS;
+  }
+  if (read.kind !== 'value' || !isPlainRecordSafe(read.value)) {
+    return undefined;
+  }
+  const caps = read.value;
+  if (hasUnknownKeys(caps, CONDUCTOR_ORCHESTRATOR_TICK_CAPS_KEYS)) {
+    return undefined;
+  }
+  const values: Record<string, number> = {};
+  for (const key of CONDUCTOR_ORCHESTRATOR_TICK_CAPS_KEYS) {
+    const valueRead = ownDataReadSafe(caps, key);
+    if (valueRead.kind === 'absent') {
+      continue;
+    }
+    if (valueRead.kind !== 'value') {
+      return undefined;
+    }
+    const value = readBoundedInteger(
+      valueRead.value,
+      CONDUCTOR_ORCHESTRATOR_TICK_CAP_BOUNDS[key as keyof ConductorOrchestratorTickCaps],
+    );
+    if (value === undefined) {
+      return undefined;
+    }
+    values[key] = value;
+  }
+  return Object.freeze({
+    dispatch: values.dispatch ?? DEFAULT_CONDUCTOR_ORCHESTRATOR_TICK_CAPS.dispatch,
+    stop: values.stop ?? DEFAULT_CONDUCTOR_ORCHESTRATOR_TICK_CAPS.stop,
+    resume: values.resume ?? DEFAULT_CONDUCTOR_ORCHESTRATOR_TICK_CAPS.resume,
+    close: values.close ?? DEFAULT_CONDUCTOR_ORCHESTRATOR_TICK_CAPS.close,
+    ack: values.ack ?? DEFAULT_CONDUCTOR_ORCHESTRATOR_TICK_CAPS.ack,
+    escalate: values.escalate ?? DEFAULT_CONDUCTOR_ORCHESTRATOR_TICK_CAPS.escalate,
+  });
+}
+
+function readResolvedOrchestratorTickScratch(
+  block: Record<string, unknown>,
+): ResolvedConductorOrchestratorTickPolicy['scratch'] | undefined {
+  const read = ownDataReadSafe(block, 'scratch');
+  if (read.kind === 'absent') {
+    return Object.freeze({});
+  }
+  if (read.kind !== 'value' || !isPlainRecordSafe(read.value)) {
+    return undefined;
+  }
+  const scratch = read.value;
+  if (hasUnknownKeys(scratch, CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS)) {
+    return undefined;
+  }
+  const entries: Partial<Record<ConductorOrchestratorTickTool, ConductorOrchestratorTickScratchEntry>> = {};
+  for (const tool of CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS) {
+    const entryRead = ownDataReadSafe(scratch, tool);
+    if (entryRead.kind === 'absent') {
+      continue;
+    }
+    if (entryRead.kind !== 'value' || !isPlainRecordSafe(entryRead.value)) {
+      return undefined;
+    }
+    const entry = entryRead.value;
+    if (hasUnknownKeys(entry, CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_ENTRY_KEYS)) {
+      return undefined;
+    }
+    const hostRead = ownDataReadSafe(entry, 'host');
+    const cloneRead = ownDataReadSafe(entry, 'cloneDir');
+    if (
+      hostRead.kind !== 'value' ||
+      typeof hostRead.value !== 'string' ||
+      hostRead.value.length === 0 ||
+      cloneRead.kind !== 'value' ||
+      !isConductorOrchestratorTickCloneDir(cloneRead.value)
+    ) {
+      return undefined;
+    }
+    entries[tool as ConductorOrchestratorTickTool] = Object.freeze({
+      host: hostRead.value,
+      cloneDir: cloneRead.value,
+    });
+  }
+  return Object.freeze(entries);
+}
+
+function effectiveOrchestratorTickMode(
+  mode: ConductorOrchestratorTickMode,
+  actEnabled: boolean,
+): ConductorOrchestratorTickMode {
+  if (mode !== 'act') {
+    return mode;
+  }
+  if (actEnabled) {
+    return 'act';
+  }
+  return 'shadow';
+}
+
+function readResolvedConductorOrchestratorTick(
+  conductor: Record<string, unknown>,
+): ResolvedConductorOrchestratorTickPolicy | undefined {
+  const read = ownDataReadSafe(conductor, 'orchestratorTick');
+  if (read.kind === 'absent') {
+    return freshDefaultConductorOrchestratorTick();
+  }
+  if (read.kind !== 'value' || !isPlainRecordSafe(read.value)) {
+    return undefined;
+  }
+  const tick = read.value;
+  if (hasUnknownKeys(tick, CONDUCTOR_ORCHESTRATOR_TICK_KEYS)) {
+    return undefined;
+  }
+  const mode = readResolvedOrchestratorTickMode(tick);
+  if (mode === undefined) {
+    return undefined;
+  }
+  const actEnabledRead = readResolvedOrchestratorTickActEnabled(tick);
+  if (!actEnabledRead.valid) {
+    return undefined;
+  }
+  const everyPassesRead = readResolvedOrchestratorTickInteger(
+    tick,
+    'everyPasses',
+    CONDUCTOR_ORCHESTRATOR_TICK_EVERY_PASSES_BOUNDS,
+  );
+  if (!everyPassesRead.valid) {
+    return undefined;
+  }
+  const chain = readResolvedOrchestratorTickChain(tick, mode);
+  if (chain === undefined) {
+    return undefined;
+  }
+  const caps = readResolvedOrchestratorTickCaps(tick);
+  if (caps === undefined) {
+    return undefined;
+  }
+  const timeoutRead = readResolvedOrchestratorTickInteger(
+    tick,
+    'timeoutMinutes',
+    CONDUCTOR_ORCHESTRATOR_TICK_TIMEOUT_MINUTES_BOUNDS,
+  );
+  if (!timeoutRead.valid) {
+    return undefined;
+  }
+  const keepRead = readResolvedOrchestratorTickInteger(
+    tick,
+    'keepDays',
+    CONDUCTOR_ORCHESTRATOR_TICK_KEEP_DAYS_BOUNDS,
+  );
+  if (!keepRead.valid) {
+    return undefined;
+  }
+  const scratch = readResolvedOrchestratorTickScratch(tick);
+  if (scratch === undefined) {
+    return undefined;
+  }
+  const everyPasses = everyPassesRead.value ?? 10;
+  const timeoutMinutes = timeoutRead.value ?? 20;
+  const keepDays = keepRead.value ?? 7;
+  return Object.freeze({
+    mode,
+    actEnabled: actEnabledRead.value,
+    effectiveMode: effectiveOrchestratorTickMode(mode, actEnabledRead.value),
+    everyPasses,
+    chain,
+    caps,
+    timeoutMinutes,
+    keepDays,
+    scratch,
+  });
+}
+
 function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
   return Object.freeze({
     enabled: false,
@@ -1500,6 +1845,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     ciFixRounds: DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     maxSeatParks: DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
     waitAttentionHours: DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,
+    orchestratorTick: freshDefaultConductorOrchestratorTick(),
     reaper: freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
   });
@@ -1583,6 +1929,10 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     CONDUCTOR_WAIT_ATTENTION_HOURS_BOUNDS,
   );
   if (Object.hasOwn(block, 'waitAttentionHours') && waitAttentionHours === undefined) {
+    return freshDefaultConductorPolicy();
+  }
+  const orchestratorTick = readResolvedConductorOrchestratorTick(block);
+  if (orchestratorTick === undefined) {
     return freshDefaultConductorPolicy();
   }
   let approvedTtlMinutes: number | undefined;
@@ -1679,6 +2029,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     ciFixRounds: ciFixRounds ?? DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     maxSeatParks: maxSeatParks ?? DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
     waitAttentionHours: waitAttentionHours ?? DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,
+    orchestratorTick,
     reaper: reaper ?? freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: approvedTtlMinutes ?? DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
   });

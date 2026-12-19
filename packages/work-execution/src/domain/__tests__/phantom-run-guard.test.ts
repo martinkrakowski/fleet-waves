@@ -33,13 +33,36 @@ describe('decidePhantomRun', () => {
       expect(decidePhantomRun(input({ state, existence: 'absent' }))).toBe('not-applicable');
     }
     for (const state of PHANTOM_GUARD_STATES) {
-      expect(decidePhantomRun(input({ state, existence: 'absent' }))).toBe('park');
+      // One absent reading is debounced; the run parks on the second consecutive one.
+      expect(decidePhantomRun(input({ state, existence: 'absent' }))).toBe('absent-retry');
+      expect(decidePhantomRun(input({ state, existence: 'absent', priorAbsents: 1 }))).toBe('park');
     }
   });
 
-  it('a recorded worktree that exists is healthy, and one that is absent parks', () => {
+  it('a recorded worktree that exists is healthy, and one that is absent parks only on the debounced reading', () => {
     expect(decidePhantomRun(input({ existence: 'present' }))).toBe('healthy');
-    expect(decidePhantomRun(input({ existence: 'absent' }))).toBe('park');
+    expect(decidePhantomRun(input({ existence: 'absent' }))).toBe('absent-retry');
+    expect(decidePhantomRun(input({ existence: 'absent', priorAbsents: 1 }))).toBe('park');
+    expect(decidePhantomRun(input({ existence: 'absent', minAbsents: 1 }))).toBe('park');
+  });
+
+  it('an absent reading parks only on the Nth consecutive one, and a bound of ten is honoured', () => {
+    expect(decidePhantomRun(input({ existence: 'absent', priorAbsents: 0 }))).toBe('absent-retry');
+    expect(decidePhantomRun(input({ existence: 'absent', priorAbsents: 1 }))).toBe('park');
+    expect(decidePhantomRun(input({ existence: 'absent', priorAbsents: 8, minAbsents: 10 }))).toBe('absent-retry');
+    expect(decidePhantomRun(input({ existence: 'absent', priorAbsents: 9, minAbsents: 10 }))).toBe('park');
+    expect(decidePhantomRun(input({ existence: 'absent', priorAbsents: 3, minAbsents: 5 }))).toBe('absent-retry');
+    expect(decidePhantomRun(input({ existence: 'absent', priorAbsents: 4, minAbsents: 5 }))).toBe('park');
+  });
+
+  it('a hostile absent counter reads as zero and a hostile minAbsents bound as the default', () => {
+    for (const priorAbsents of [Number.NaN, -1, Number.POSITIVE_INFINITY, 1.5, '2' as unknown as number]) {
+      expect(decidePhantomRun(input({ existence: 'absent', priorAbsents }))).toBe('absent-retry');
+    }
+    for (const minAbsents of [0, -1, 11, Number.NaN, 1.5, '1' as unknown as number]) {
+      expect(decidePhantomRun(input({ existence: 'absent', minAbsents }))).toBe('absent-retry');
+      expect(decidePhantomRun(input({ existence: 'absent', minAbsents, priorAbsents: 1 }))).toBe('park');
+    }
   });
 
   it('a run with no recorded worktree is within grace before the window and parks at and past it', () => {

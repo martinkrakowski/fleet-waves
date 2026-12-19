@@ -67,6 +67,9 @@ describe('HostPressureAdapter', () => {
     expect(answer).toMatchObject({
       outcome: 'ok',
       reading: {
+        psi: {
+          cpu: { someAvg10: 1, fullAvg10: 'unknown', someAvg300: 0, fullAvg300: 'unknown' },
+        },
         memAvailableBytes: 1000 * 1024,
         freeBytesByPath: { '/mnt/pool': 6, '/': 'unknown' },
         gateSlot: { heldSlots: 1, queueDepth: 0, oldestWaitSeconds: 0 },
