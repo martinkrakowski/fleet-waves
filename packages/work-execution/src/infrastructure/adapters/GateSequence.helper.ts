@@ -35,6 +35,9 @@ export const JOB_READ_FUNCTIONS = String.raw`# One function opens a job director
 # forget the checks: a job directory is a real directory (never a link) under an own name pattern, and a marker is a
 # real file (never a link, never a FIFO or device) of at most 4096 bytes.
 job_ok() { printf %s "$1" | grep -Eq '^[0-9a-f]{24}-(c[0-9]{1,6}|install)$' && [ -d "$root/$1" ] && [ ! -L "$root/$1" ]; }
+# rjob_ok NAME: job_ok for the scripts that read a job as an ordinary job: a directory that holds anything called plan
+# (a file, a link or a FIFO) belongs to a sequence and is never read this way; only the supervisor's own name is exempt.
+rjob_ok() { job_ok "$1" || return 1; case $1 in *-c900) return 0;; esac; [ ! -e "$root/$1/plan" ] && [ ! -L "$root/$1/plan" ]; }
 marker() {
   [ -f "$1" ] && [ ! -L "$1" ] || return 1
   _ms=$(wc -c < "$1" 2>/dev/null) || return 1

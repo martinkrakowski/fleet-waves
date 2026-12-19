@@ -3,7 +3,8 @@
 // must give exactly its fail-closed answer, and the supervisor's own reference is read by none of the job scripts; the unbroken directory gives the ordinary answers.
 
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -152,6 +153,34 @@ describe('GateSequence marker grammar', () => {
     expect(await answers()).toEqual({ perJob: 'notrun', batch: 'NOTRUN', start: 'sequence-not-running', supervisor: 'unreachable', supervisorRow: undefined });
     write(fixture(true, true).values);
     expect(await answers()).toEqual({ perJob: 'notrun', batch: 'NOTRUN', start: 'sequence-ended', supervisor: 'unreachable', supervisorRow: undefined });
+  }, 60_000);
+
+  it('never reads a command directory that holds a plan as an ordinary job, and leaves the other jobs of the batch alone', async () => {
+    const other = 'f6'.repeat(12);
+    for (const kind of ['file', 'link', 'fifo'] as const) {
+      rmSync(root, { recursive: true, force: true });
+      mkdirSync(root);
+      const odd = join(root, ref(0));
+      mkdirSync(odd, { mode: 0o700 });
+      const started = nowSec() - 2;
+      writeFileSync(join(odd, 'meta'), `${String(started)} ${String(started + 600)} ${RUN}\n`);
+      writeFileSync(join(odd, 'pid'), '999999\n');
+      if (kind === 'file') {
+        writeFileSync(join(odd, 'plan'), `2 ${HEAD} ${RUN} ${WORKTREE}\n`);
+      } else if (kind === 'link') {
+        symlinkSync(join(base, 'nowhere'), join(odd, 'plan'));
+      } else {
+        execFileSync('mkfifo', [join(odd, 'plan')]);
+      }
+      const normal = join(root, `${other}-c0`);
+      mkdirSync(normal, { mode: 0o700 });
+      writeFileSync(join(normal, 'meta'), `${String(started)} ${String(started + 600)} ${RUN}\n`);
+      writeFileSync(join(normal, 'pid'), '999999\n');
+      expect((await jobs.poll({ ...readRequest(), jobRef: ref(0) })).state, kind).toBe('unreachable');
+      const batch = await jobs.readStatuses([HASH, other]);
+      expect(batch.ok && batch.statuses.get(ref(0)), kind).toBeUndefined();
+      expect(batch.ok && batch.statuses.get(`${other}-c0`)?.state, kind).toBe('DIED');
+    }
   }, 60_000);
 
   for (const marker of ['meta', 'plan', 'pid', 'ended'] as const) {

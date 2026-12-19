@@ -92,7 +92,8 @@ dir=$root/$id
 now=$(date +%s)
 # The supervisor of a gate sequence (role c900) is never read as an ordinary job, whatever its directory holds.
 case $id in *-c900) echo "ERROR"; exit 0;; esac
-${JOB_READ_FUNCTIONS}
+${JOB_READ_FUNCTIONS}# A directory that holds anything called plan belongs to a sequence and is never read as an ordinary job.
+if any "$dir/plan"; then echo "ERROR"; exit 0; fi
 alive() {
   [ -n "$pid" ] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
@@ -253,7 +254,7 @@ for prefix in "$@"; do
 for dir in "$root"/$prefix-*/; do
   if [ "$n" -ge 1024 ]; then echo "J 0 0 0 0"; exit 0; fi
   id=$(basename -- "$dir")
-  job_ok "$id" || continue
+  rjob_ok "$id" || continue
   dir=$root/$id
   now=$(date +%s)
   case $id in
