@@ -1,3 +1,5 @@
+import { snapshotPlainData, type IsProxy, type PlainDataLimits } from '@fleet/shared';
+
 /**
  * Gate sequence: one host-side supervisor runs an ordered list of gate commands, each as its own detached job.
  *
@@ -353,57 +355,74 @@ export function sequenceSupervisorRef(keyHash: string): string {
   return keyHash + '-' + SEQUENCE_SUPERVISOR_ROLE;
 }
 
-function validArgvEntry(entry: unknown): boolean {
-  return typeof entry === 'string' && !entry.includes('\0');
+const REQUEST_KEYS: readonly string[] = ['keyHash', 'runId', 'headSha', 'worktree', 'commands'];
+const COMMAND_KEYS: readonly string[] = ['ref', 'timeoutSeconds', 'argv', 'key'];
+const REQUEST_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 4,
+  maxKeys: 8,
+  maxArrayLength: 256,
+  maxNodes: 8192,
+  maxStringLength: 16_384,
+});
+
+function exactKeys(value: object, expected: readonly string[]): boolean {
+  const keys = Object.keys(value);
+  return keys.length === expected.length && expected.every((key) => keys.includes(key));
 }
 
-/** Whether a start request is well formed; every value is checked before it reaches a command line. */
-export function isValidSequenceStart(request: SequenceStartRequest): boolean {
-  if (typeof request !== 'object' || request === null || !Array.isArray(request.commands)) {
-    return false;
-  }
-  if (
-    typeof request.keyHash !== 'string' ||
-    typeof request.runId !== 'string' ||
-    typeof request.headSha !== 'string' ||
-    !/^[0-9a-f]{24}$/.test(request.keyHash) ||
-    !/^[0-9a-f]{64}$/.test(request.runId) ||
-    !/^[0-9a-f]{40}$/.test(request.headSha) ||
-    typeof request.worktree !== 'string' ||
-    !request.worktree.startsWith('/') ||
-    /[\0\n\r]/.test(request.worktree)
-  ) {
-    return false;
-  }
-  const count = request.commands.length;
-  if (count < 2 || count > SEQUENCE_MAX_COMMANDS) {
-    return false;
-  }
-  // Walk by index: every slot must be an own data property (a hole or an accessor is refused), then check the entry.
-  for (let index = 0; index < count; index += 1) {
-    const slot = Object.getOwnPropertyDescriptor(request.commands, String(index));
-    if (slot === undefined || !('value' in slot)) {
-      return false;
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * The ONE read of a start request. `snapshotPlainData` copies it into frozen, dense, plain data without running a
+ * getter or a Proxy trap and refuses accessors, Proxies, holes, symbol keys and non-enumerable properties; every check
+ * and the argument building then read only that frozen copy, with plain index loops. Returns the copy, or null when
+ * anything is wrong. Never throws.
+ */
+export function snapshotSequenceStart(input: unknown, isProxy: IsProxy): SequenceStartRequest | null {
+  try {
+    const snapshot = snapshotPlainData(input, isProxy, REQUEST_LIMITS);
+    if (!snapshot.ok) {
+      return null;
     }
-    if (!validCommand(slot.value, request.keyHash, index)) {
-      return false;
+    const request = snapshot.value;
+    if (!isPlainRecord(request) || !exactKeys(request, REQUEST_KEYS)) {
+      return null;
     }
+    const { keyHash, runId, headSha, worktree, commands } = request;
+    if (
+      typeof keyHash !== 'string' ||
+      typeof runId !== 'string' ||
+      typeof headSha !== 'string' ||
+      typeof worktree !== 'string' ||
+      !/^[0-9a-f]{24}$/.test(keyHash) ||
+      !/^[0-9a-f]{64}$/.test(runId) ||
+      !/^[0-9a-f]{40}$/.test(headSha) ||
+      !worktree.startsWith('/') ||
+      /[\0\n\r]/.test(worktree) ||
+      !Array.isArray(commands) ||
+      commands.length < 2 ||
+      commands.length > SEQUENCE_MAX_COMMANDS
+    ) {
+      return null;
+    }
+    for (let index = 0; index < commands.length; index += 1) {
+      if (!validCommand(commands[index], keyHash, index)) {
+        return null;
+      }
+    }
+    return request as unknown as SequenceStartRequest;
+  } catch {
+    return null;
   }
-  return true;
 }
 
 function validCommand(command: unknown, keyHash: string, index: number): boolean {
-  if (typeof command !== 'object' || command === null) {
+  if (!isPlainRecord(command) || !exactKeys(command, COMMAND_KEYS)) {
     return false;
   }
-  const own = (name: string): unknown => {
-    const descriptor = Object.getOwnPropertyDescriptor(command, name);
-    return descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
-  };
-  const ref = own('ref');
-  const timeoutSeconds = own('timeoutSeconds');
-  const key = own('key');
-  const argv = own('argv');
+  const { ref, timeoutSeconds, key, argv } = command;
   if (
     typeof ref !== 'string' ||
     typeof key !== 'string' ||
@@ -420,15 +439,29 @@ function validCommand(command: unknown, keyHash: string, index: number): boolean
     return false;
   }
   for (let position = 0; position < argv.length; position += 1) {
-    const entry = Object.getOwnPropertyDescriptor(argv, String(position));
-    if (entry === undefined || !('value' in entry) || !validArgvEntry(entry.value)) {
+    const entry = argv[position];
+    if (typeof entry !== 'string' || entry.includes('\0')) {
       return false;
     }
   }
   return true;
 }
 
-/** The argv and stdin of one sequence start. Only called with a request `isValidSequenceStart` accepted. */
+/** The snapshot of a key-hash-only request (`stopByKeyHash`): exactly one own string, 24 hex. Never throws. */
+export function snapshotKeyHashRequest(input: unknown, isProxy: IsProxy): string | null {
+  try {
+    const snapshot = snapshotPlainData(input, isProxy, REQUEST_LIMITS);
+    if (!snapshot.ok || !isPlainRecord(snapshot.value) || !exactKeys(snapshot.value, ['keyHash'])) {
+      return null;
+    }
+    const { keyHash } = snapshot.value;
+    return typeof keyHash === 'string' && /^[0-9a-f]{24}$/.test(keyHash) ? keyHash : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The argv and stdin of one sequence start. Only called with the copy `snapshotSequenceStart` returned. */
 export function sequenceStartArgs(
   request: SequenceStartRequest,
   root: string,
