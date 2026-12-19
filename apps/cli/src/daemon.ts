@@ -156,6 +156,24 @@ function appendUniqueJobFilter(jobs: string[], value: string, seenJobs: number):
   return nextSeenJobs;
 }
 
+function parseNextJobFlag(
+  args: readonly string[],
+  index: number,
+  inlineValue: string | undefined,
+  jobs: string[],
+  seenJobs: number,
+): { readonly seenJobs: number; readonly nextIndex: number } | null {
+  const flagValue = readFlagValue(args, index, inlineValue);
+  if (flagValue === null) {
+    return null;
+  }
+  const nextSeenJobs = appendUniqueJobFilter(jobs, flagValue.value, seenJobs);
+  if (nextSeenJobs === null) {
+    return null;
+  }
+  return { seenJobs: nextSeenJobs, nextIndex: flagValue.nextIndex };
+}
+
 /** Strict `tick` flags; null for any usage error. */
 function parseTickArgs(args: readonly string[]): ParsedTickArgs | null {
   let budgetSeconds: number | undefined;
@@ -168,10 +186,8 @@ function parseTickArgs(args: readonly string[]): ParsedTickArgs | null {
     }
     if (name === '--budget-seconds') {
       if (budgetSeconds !== undefined) {
-        const duplicateValue = readFlagValue(args, index, value);
-        if (duplicateValue === null) {
-          return null;
-        }
+        // A duplicate flag still reads its following token first, as the original parser did.
+        readFlagValue(args, index, value);
         return null;
       }
       const parsed = parseNextBudgetFlag(args, index, value, budgetSeconds);
@@ -182,16 +198,12 @@ function parseTickArgs(args: readonly string[]): ParsedTickArgs | null {
       index = parsed.nextIndex;
       continue;
     }
-    const flagValue = readFlagValue(args, index, value);
-    if (flagValue === null) {
+    const job = parseNextJobFlag(args, index, value, jobs, seenJobs);
+    if (job === null) {
       return null;
     }
-    const nextSeenJobs = appendUniqueJobFilter(jobs, flagValue.value, seenJobs);
-    if (nextSeenJobs === null) {
-      return null;
-    }
-    seenJobs = nextSeenJobs;
-    index = flagValue.nextIndex;
+    seenJobs = job.seenJobs;
+    index = job.nextIndex;
   }
   return { budgetSeconds, jobs };
 }
