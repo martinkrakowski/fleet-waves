@@ -69,6 +69,7 @@ import {
   slowestPhaseOf,
   type ConductorPassTracePort,
   type RunTelemetryMarkPort,
+  type WatchLaneRunPort,
   type WorkOrderRecord,
   type StartLaneRunResult,
   type ReapOrphanReservationsResult,
@@ -133,6 +134,10 @@ export interface ConductorCliOptions {
   readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   /** The signal that ends the polling loop (SIGINT/SIGTERM in production). */
   readonly stopSignal?: AbortSignal;
+  /** The read-only lane-run stream port (tests only); production uses the composed port. */
+  readonly watch?: WatchLaneRunPort;
+  /** The terminal-state check used after an eof read (tests only); production reads lane-run records. */
+  readonly isRunEnded?: (runId: string) => Promise<boolean>;
   /** Replaces the driver builder (tests only); production builds the live driver. */
   readonly buildDriver?: (
     runtime: FleetCliRuntime,
@@ -981,7 +986,7 @@ function isCsiFinal(code: number): boolean {
  * any other escape pair, and every remaining C0, DEL and C1 control character. Line breaks go too, so the
  * result is a single line. Linear in the input, with no regex.
  */
-function stripTerminalControl(text: string): string {
+export function stripTerminalControl(text: string): string {
   let out = '';
   const chars = Array.from(text);
   let i = 0;

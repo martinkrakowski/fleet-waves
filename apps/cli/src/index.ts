@@ -1079,8 +1079,9 @@ prepare --seatPlanFromInstallation builds it from the installation's chains;
 attempt fix rotates to the next eligible fix seat and skips seats whose
 health is unhealthy; attempt next-seat --role fix|review shows the next one.
 
-The conductor group shows lane runs and records a halt, a run stop or a
-resume; the driver obeys the records. Run 'fleet-v2 conductor --help'.
+The conductor group shows lane runs, streams one run's sanitized output with
+conductor watch <runId>, and records a halt, a run stop or a resume; the driver
+obeys the records. Run 'fleet-v2 conductor --help'.
 
 The telemetry group exports run telemetry spans (a run, a work order or a
 time window) to the collector route, or prints them with a dry run, and shows

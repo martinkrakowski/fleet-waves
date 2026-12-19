@@ -15,6 +15,7 @@ import { passHealthCommand } from './conductor-pass-health.js';
 import { refreshSeatPlanCommand } from './conductor-refresh-seat-plan.js';
 import { releaseDueCommand } from './conductor-release-due.js';
 import { reviewJobRunCommand } from './conductor-review-job.js';
+import { watchCommand } from './conductor-watch.js';
 import type { CliIo } from './index.js';
 
 export interface ConductorSubcommand {
@@ -129,6 +130,16 @@ pass makes and records only the outcome kind and fixed codes in the job's exit
 file (not a review result; only the receipt decides). It exits 0 when an exit
 was recorded, 1 when refused or not recorded and 2 on a usage error.`,
     run: (argv, io, runtime, options) => reviewJobRunCommand(argv, io, runtime, options),
+  },
+  {
+    name: 'watch',
+    usage: ['fleet-v2 conductor watch <runId> [--once] [--json] [--cursor <n>] [--poll-ms <n>]'],
+    help: `conductor watch <runId> streams one lane run's sanitized output read-only, from an
+optional byte cursor. --once reads one batch; --json prints one result document
+per batch; --poll-ms sets the polling interval (1000 ms by default). It writes
+nothing, accepts no input and exits 0 when the run ends or on SIGINT/SIGTERM,
+1 when the run or stream is unavailable, and 2 on a usage error.`,
+    run: (argv, io, runtime, options) => watchCommand(argv, io, runtime, options),
   },
 ];
 

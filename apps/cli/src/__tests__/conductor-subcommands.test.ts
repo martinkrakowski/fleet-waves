@@ -35,6 +35,7 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor refresh-seat-plan <runId>
        fleet-v2 conductor release-due [--checkout <abs>] [--min-interval-minutes <n>]
        fleet-v2 conductor review-job run --job <abs dir> --request-id <id> --attempt <id> --head <sha> --kind <kind> --digest <sha256>
+       fleet-v2 conductor watch <runId> [--once] [--json] [--cursor <n>] [--poll-ms <n>]
 
 conductor close-work-order closes a hand-merged work order as merged against a
 pull request the forge confirms, and records a graceful stop for its parked
@@ -91,6 +92,12 @@ arguments, the digest and the job's record, makes the same review request a
 pass makes and records only the outcome kind and fixed codes in the job's exit
 file (not a review result; only the receipt decides). It exits 0 when an exit
 was recorded, 1 when refused or not recorded and 2 on a usage error.
+
+conductor watch <runId> streams one lane run's sanitized output read-only, from an
+optional byte cursor. --once reads one batch; --json prints one result document
+per batch; --poll-ms sets the polling interval (1000 ms by default). It writes
+nothing, accepts no input and exits 0 when the run ends or on SIGINT/SIGTERM,
+1 when the run or stream is unavailable, and 2 on a usage error.
 
 conductor status --stalled lists the runs held longer than
 policy.daemon.stallAfterMinutes (default 30), oldest first: a parked row is
@@ -290,5 +297,15 @@ describe('conductor subcommand table', () => {
     expect(code).toBe(2);
     expect(err.join('')).toContain('conductor release-due: usage');
     expect(out).toEqual([]);
+  });
+
+  it('routes watch through the subcommand table before the generic help shortcut', async () => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const io = { stdout: (t: string) => out.push(t), stderr: (t: string) => err.push(t) } as unknown as CliIo;
+    const code = await conductorCommand(['watch', '--help'], io, {} as FleetCliRuntime, {} as ConductorCliOptions);
+    expect(code).toBe(0);
+    expect(err).toEqual([]);
+    expect(out.join('')).toBe('Usage: fleet-v2 conductor watch <runId> [--once] [--json] [--cursor <n>] [--poll-ms <n>]\n');
   });
 });

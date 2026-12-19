@@ -3,6 +3,7 @@
  * root inputs; called by the CLI composition root.
  */
 import { randomBytes } from 'node:crypto';
+import { join } from 'node:path';
 import { types } from 'node:util';
 import { newUlid } from '../ulid.js';
 import { autoMergeSettingsFromLoad } from '../auto-merge-settings.js';
@@ -27,6 +28,7 @@ import {
   KillallHaltMarkerAdapter,
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
+  LaneStreamTailAdapter,
   ListConductorPassesUseCase,
   LabelLaneRunParkUseCase,
   ListLaneRunsUseCase,
@@ -52,6 +54,8 @@ import {
   ReviewRequestAdapter,
   WorkspaceAdapter,
   WorkOrderRepositoryAdapter,
+  WatchLaneRunUseCase,
+  parseWatchLaneRunRequest,
   sha256HexDigest,
   isCalendarDateTime,
   snapshotPlainDataRecord,
@@ -62,6 +66,7 @@ import {
   type AuthorizeUnsealedWorktreeRemovalResult,
   type AttemptRunnerRecord,
   type ExecutionRunnerPort,
+  type WatchLaneRunPort,
   type ForgeReadAdapter,
   type MergeRecordRepositoryAdapter,
   type ProjectProfileReadPort,
@@ -232,6 +237,30 @@ export function composeConductor(input: ComposeConductorInput) {
         runId === null ? Promise.resolve('no-lease') : laneRunRepository.verifyFence(runId, token, nowIso),
     });
   const conductorHalt = new ConductorHaltAdapter({ stateDir });
+  // AW5a: the read-only lane-run stream tail. A durable state directory roots
+  // it at `watch-logs`; without one the port validates the request and then
+  // reports the stream as unavailable, never as an empty successful read.
+  const watchRootDir =
+    stateDir !== undefined && stateDir.trim().length > 0 ? join(stateDir, 'watch-logs') : undefined;
+  const watchLaneRun: WatchLaneRunPort =
+    watchRootDir !== undefined
+      ? new WatchLaneRunUseCase({
+          streamTail: new LaneStreamTailAdapter({ rootDir: watchRootDir }),
+          isProxy: types.isProxy,
+        })
+      : {
+          watchLaneRun: async (request) => {
+            try {
+              const parsed = parseWatchLaneRunRequest(request, types.isProxy);
+              if (!parsed.ok) {
+                return { outcome: 'refused', exitCode: 1, reasonCode: parsed.reason };
+              }
+              return { outcome: 'unavailable', exitCode: 1, reason: 'unreadable' };
+            } catch {
+              return { outcome: 'refused', exitCode: 1, reasonCode: 'invalid-request' };
+            }
+          },
+        };
   // LCY4: the killall halt marker the conductor pass reads at pass start and
   // every action admission; read-only whenever the state directory is durable,
   // mirroring the daemon's marker stores (the pass never writes or removes a
@@ -497,6 +526,7 @@ export function composeConductor(input: ComposeConductorInput) {
       executionJournal,
       workOrderRepo: workOrderRepository,
     }),
+    watchLaneRun,
     // PT1a (SN3): `conductor status --stalled`, over the same stores and threshold as the pass.
     listStalledRuns: new ListStalledRunsUseCase({
       runRepo: laneRunRepository,

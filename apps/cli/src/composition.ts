@@ -206,6 +206,7 @@ import {
   type TelemetryResourceInput,
   type RunTelemetryMarkPort,
   type RunTelemetryPort,
+  type WatchLaneRunPort,
   type HostAudibleAlertPort,
   type CutoverJournalPort,
   type DetachedGateJobsOptions,
@@ -1279,6 +1280,8 @@ export interface FleetCliRuntime {
     /** FC12B: the audited stop port; its `auditGap` flags a missed sink write. */
     readonly requestLaneRunStop: AuditedRequestLaneRunStopPort;
     readonly inspectLaneRuns: InspectLaneRunsUseCase;
+    /** AW5a: the read-only lane-run output stream tail. */
+    readonly watchLaneRun: WatchLaneRunPort;
     /** PT1a (SN3): the runs parked past `policy.daemon.stallAfterMinutes`, for `conductor status --stalled`. */
     readonly listStalledRuns: ListStalledRunsUseCase;
     /** PT1a (SN2): raises, refreshes and clears one `stall:<runId>` attention item per stalled run. */
