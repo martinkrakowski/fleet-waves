@@ -1597,7 +1597,7 @@ describe('Hostile input handling', () => {
     const lane = await makeFakeLane();
     const { port, spawns } = zeroSpawnExecutor();
     const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
-    const bad = ['lanes/att-1', '/lanes/../att-1', '/lanes/./att-1', '/lanes//att-1', '/lanes/att\n1', '/lanes/-att', '-/lanes/att', `/${'a'.repeat(5000)}`];
+    const bad = ['lanes/att-1', '/lanes/../att-1', '/lanes/./att-1', '/lanes//att-1', '/lanes/att\n1', '/lanes/att\u00851', '/lanes/att\u009f1', '/lanes/att\u20281', '/lanes/att\u20291', '/lanes/-att', '-/lanes/att', `/${'a'.repeat(5000)}`];
     for (const worktreePath of bad) {
       const ref = { attemptId: 'att-1', sessionId: 's', worktreePath, runner: agyRecord(), gracePeriodSeconds: 1 };
       expect((await adapter.startSession(makeStartRequest({ worktreePath }))).outcome).toBe('refused');

@@ -230,8 +230,7 @@ export function isSafeAgyWorktreePath(value: unknown): value is string {
   if (typeof value !== 'string' || value.length > AGY_PATH_MAX_LENGTH || !value.startsWith('/')) {
     return false;
   }
-  // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(value)) return false;
+  if (/[\p{Cc}\u2028\u2029]/u.test(value)) return false;
   return value
     .split('/')
     .slice(1)
