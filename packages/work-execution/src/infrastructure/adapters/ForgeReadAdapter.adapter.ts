@@ -16,7 +16,14 @@ import type {
   ListMergedPullRequestsSinceResult,
   ListOpenPullRequestHeadsRequest,
   ListOpenPullRequestHeadsResult,
+  ListOpenPullRequestReviewFactsRequest,
+  ListOpenPullRequestReviewFactsResult,
   OpenPullRequestHeadSummary,
+  OpenPullRequestReviewFacts,
+  PullRequestCheckConclusion,
+  PullRequestCheckFact,
+  ReadPullRequestDiffRequest,
+  ReadPullRequestDiffResult,
   ListOpenPullRequestsByBaseRequest,
   ListOpenPullRequestsByBaseResult,
   MergedPullRequestSinceSummary,
@@ -51,6 +58,8 @@ import {
   DEFAULT_MERGED_PULL_REQUESTS_SINCE_LIMIT,
   MAX_MERGED_PULL_REQUESTS,
   MAX_MERGED_PULL_REQUESTS_SINCE,
+  MAX_OPEN_PULL_REQUEST_REVIEW_FACTS,
+  MAX_PULL_REQUEST_DIFF_BYTES,
 } from '../../application/ports/out/ForgeReadPort.out-port.js';
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
@@ -332,6 +341,703 @@ export function parseOpenPullRequestHeads(stdout: string): ListOpenPullRequestHe
     }
   }
   return { outcome: 'listed', pullRequests };
+}
+
+// --- AUTOREV-2: open-pull-request review facts and unified diff -------------
+
+export { MAX_OPEN_PULL_REQUEST_REVIEW_FACTS, MAX_PULL_REQUEST_DIFF_BYTES };
+
+/** The exact fields requested from `gh pr list`; no title, body or author is read. */
+export const OPEN_PULL_REQUEST_REVIEW_FACTS_JSON_FIELDS =
+  'number,headRefOid,baseRefName,labels,statusCheckRollup,isDraft,isCrossRepository';
+
+/** The compact projection retained from the forge answer. */
+export const OPEN_PULL_REQUEST_REVIEW_FACTS_JQ =
+  'map({number: .number, headRefOid: .headRefOid, baseRefName: .baseRefName, labels: [.labels[] | {name: .name}], statusCheckRollup: [.statusCheckRollup[]? | if .__typename == "CheckRun" then {__typename: .__typename, name: .name, status: .status, conclusion: .conclusion} else {__typename: .__typename, context: .context, state: .state} end], isDraft: .isDraft, isCrossRepository: .isCrossRepository})';
+
+/** GitHub's labels and check-context connections are each read in pages of 100. */
+export const MAX_REVIEW_FACT_PAGE_ITEMS = 100;
+
+/** The media type that makes the pull-request API answer with a unified diff. */
+export const PULL_REQUEST_DIFF_ACCEPT = 'application/vnd.github.v3.diff';
+
+const REVIEW_FACT_NAME_MAX_LENGTH = 256;
+const REVIEW_FACT_IN_FLIGHT_CHECK_STATUSES: ReadonlySet<string> = new Set([
+  'QUEUED',
+  'IN_PROGRESS',
+  'WAITING',
+  'PENDING',
+  'REQUESTED',
+]);
+
+type ReviewFactsParseFailure = 'page-limit' | 'unreadable-review-facts';
+
+type ParsedReviewFact =
+  | { readonly kind: 'fact'; readonly fact: OpenPullRequestReviewFacts }
+  | { readonly kind: 'cross-repository' }
+  | { readonly kind: 'fail'; readonly reason: ReviewFactsParseFailure };
+
+type ReviewFactsPart<T> =
+  | { readonly kind: 'ok'; readonly value: T }
+  | { readonly kind: 'fail'; readonly reason: ReviewFactsParseFailure };
+
+function reviewFactsUnavailable(reason: ReviewFactsParseFailure): ListOpenPullRequestReviewFactsResult {
+  return { outcome: 'unavailable', reason };
+}
+
+/** A label or check name: bounded plain text and never secret-shaped. */
+function isSafeReviewFactName(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= REVIEW_FACT_NAME_MAX_LENGTH &&
+    isPlainUtf8Text(value) &&
+    !isSecretShapedText(value)
+  );
+}
+
+/** The conclusion of a completed check run; null when the forge's value is malformed. */
+function completedCheckConclusion(value: unknown): PullRequestCheckConclusion | null {
+  if (value === 'SUCCESS') return 'success';
+  if (value === 'FAILURE' || value === 'STARTUP_FAILURE') return 'failure';
+  if (value === 'NEUTRAL') return 'neutral';
+  if (value === 'CANCELLED') return 'cancelled';
+  if (value === 'SKIPPED') return 'skipped';
+  if (value === 'TIMED_OUT') return 'timed-out';
+  if (value === 'ACTION_REQUIRED') return 'action-required';
+  if (value === 'STALE') return 'stale';
+  if (value === null || typeof value === 'string') return 'other';
+  return null;
+}
+
+/** The conclusion of a check run, including an in-flight run with no conclusion. */
+function checkRunConclusion(status: unknown, conclusion: unknown): PullRequestCheckConclusion | null {
+  if (status === 'COMPLETED') {
+    return completedCheckConclusion(conclusion);
+  }
+  if (
+    typeof status === 'string' &&
+    REVIEW_FACT_IN_FLIGHT_CHECK_STATUSES.has(status) &&
+    (conclusion === null || conclusion === '')
+  ) {
+    return 'pending';
+  }
+  return null;
+}
+
+/** The conclusion of a legacy commit status context; null when malformed. */
+function statusContextConclusion(value: unknown): PullRequestCheckConclusion | null {
+  if (value === 'SUCCESS') return 'success';
+  if (value === 'FAILURE' || value === 'ERROR') return 'failure';
+  if (value === 'PENDING' || value === 'EXPECTED') return 'pending';
+  if (typeof value === 'string') return 'other';
+  return null;
+}
+
+/** Parse the labels carried by one pull-request record. */
+function parseReviewFactLabels(value: unknown): ReviewFactsPart<readonly string[]> {
+  if (!Array.isArray(value)) {
+    return { kind: 'fail', reason: 'unreadable-review-facts' };
+  }
+  if (value.length >= MAX_REVIEW_FACT_PAGE_ITEMS) {
+    return { kind: 'fail', reason: 'page-limit' };
+  }
+  const names: string[] = [];
+  for (const entry of value) {
+    const label = objectAt(entry);
+    if (label === null || !isSafeReviewFactName(label.name)) {
+      return { kind: 'fail', reason: 'unreadable-review-facts' };
+    }
+    names.push(label.name);
+  }
+  return { kind: 'ok', value: names };
+}
+
+/** Parse one check run or status context into a name and a normalized conclusion. */
+function parseReviewFactCheck(value: unknown): ReviewFactsPart<PullRequestCheckFact> {
+  const check = objectAt(value);
+  if (check === null) {
+    return { kind: 'fail', reason: 'unreadable-review-facts' };
+  }
+  if (check.__typename === 'CheckRun') {
+    if (!isSafeReviewFactName(check.name)) {
+      return { kind: 'fail', reason: 'unreadable-review-facts' };
+    }
+    const conclusion = checkRunConclusion(check.status, check.conclusion);
+    if (conclusion === null) {
+      return { kind: 'fail', reason: 'unreadable-review-facts' };
+    }
+    return { kind: 'ok', value: { name: check.name, conclusion } };
+  }
+  if (check.__typename === 'StatusContext') {
+    if (!isSafeReviewFactName(check.context)) {
+      return { kind: 'fail', reason: 'unreadable-review-facts' };
+    }
+    const conclusion = statusContextConclusion(check.state);
+    if (conclusion === null) {
+      return { kind: 'fail', reason: 'unreadable-review-facts' };
+    }
+    return { kind: 'ok', value: { name: check.context, conclusion } };
+  }
+  return { kind: 'fail', reason: 'unreadable-review-facts' };
+}
+
+/** Parse the check rollup carried by one pull-request record. */
+function parseReviewFactChecks(value: unknown): ReviewFactsPart<readonly PullRequestCheckFact[]> {
+  if (value === null) {
+    return { kind: 'ok', value: [] };
+  }
+  if (!Array.isArray(value)) {
+    return { kind: 'fail', reason: 'unreadable-review-facts' };
+  }
+  if (value.length >= MAX_REVIEW_FACT_PAGE_ITEMS) {
+    return { kind: 'fail', reason: 'page-limit' };
+  }
+  const checks: PullRequestCheckFact[] = [];
+  for (const entry of value) {
+    const parsed = parseReviewFactCheck(entry);
+    if (parsed.kind === 'fail') {
+      return parsed;
+    }
+    checks.push(parsed.value);
+  }
+  return { kind: 'ok', value: checks };
+}
+
+/** Parse one pull-request record; a fork is intentionally outside this read. */
+function parseReviewFact(value: unknown): ParsedReviewFact {
+  const record = objectAt(value);
+  if (record === null || typeof record.isCrossRepository !== 'boolean') {
+    return { kind: 'fail', reason: 'unreadable-review-facts' };
+  }
+  if (record.isCrossRepository) {
+    return { kind: 'cross-repository' };
+  }
+  const number = parseSafeInteger(record.number);
+  const headSha = parseHex40(record.headRefOid);
+  const baseRef = record.baseRefName;
+  if (
+    number === null ||
+    number > MAX_PULL_REQUEST_NUMBER ||
+    headSha === null ||
+    typeof baseRef !== 'string' ||
+    !HEAD_REF_PATTERN.test(baseRef) ||
+    isSecretShapedText(baseRef) ||
+    typeof record.isDraft !== 'boolean'
+  ) {
+    return { kind: 'fail', reason: 'unreadable-review-facts' };
+  }
+  const labels = parseReviewFactLabels(record.labels);
+  if (labels.kind === 'fail') {
+    return labels;
+  }
+  const checks = parseReviewFactChecks(record.statusCheckRollup);
+  if (checks.kind === 'fail') {
+    return checks;
+  }
+  return {
+    kind: 'fact',
+    fact: {
+      number,
+      headSha,
+      baseRef,
+      labelNames: labels.value,
+      checks: checks.value,
+      draft: record.isDraft,
+    },
+  };
+}
+
+/**
+ * Parse the complete `gh pr list --json` answer. Every same-repository record
+ * must be readable and unique. A cross-repository record is deliberately
+ * omitted; a malformed record or a list at the forge's page limit makes the
+ * whole answer unavailable, never a shorter list.
+ */
+export function parseOpenPullRequestReviewFacts(stdout: string): ListOpenPullRequestReviewFactsResult {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return reviewFactsUnavailable('unreadable-review-facts');
+  }
+  if (!Array.isArray(parsed) || parsed.length >= MAX_OPEN_PULL_REQUEST_REVIEW_FACTS) {
+    return reviewFactsUnavailable(parsed !== null && Array.isArray(parsed) ? 'page-limit' : 'unreadable-review-facts');
+  }
+  const seen = new Set<number>();
+  const pullRequests: OpenPullRequestReviewFacts[] = [];
+  for (const value of parsed) {
+    const fact = parseReviewFact(value);
+    if (fact.kind === 'fail') {
+      return reviewFactsUnavailable(fact.reason);
+    }
+    if (fact.kind === 'cross-repository') {
+      continue;
+    }
+    if (seen.has(fact.fact.number)) {
+      return reviewFactsUnavailable('unreadable-review-facts');
+    }
+    seen.add(fact.fact.number);
+    pullRequests.push(fact.fact);
+  }
+  return { outcome: 'listed', pullRequests };
+}
+
+const DIFF_UNQUOTED_SECTION_HEADER = /^diff --git a\/.+ b\/.+$/;
+const DIFF_QUOTED_SECTION_HEADER = /^diff --git "a\/.+" "b\/.+"$/;
+const DIFF_HUNK_HEADER = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
+const DIFF_METADATA_PREFIXES: readonly string[] = [
+  'index ',
+  'old mode ',
+  'new mode ',
+  'deleted file mode ',
+  'new file mode ',
+  'copy from ',
+  'copy to ',
+  'rename from ',
+  'rename to ',
+  'similarity index ',
+  'dissimilarity index ',
+  '--- ',
+  '+++ ',
+];
+const DIFF_BINARY_MARKER = /^Binary files (.+) and (.+) differ$/;
+const DIFF_MODE_VALUE = /^[0-7]{6}$/;
+const DIFF_INDEX_VALUE = /^index [0-9a-f]{4,64}\.\.[0-9a-f]{4,64}(?: [0-7]{6})?$/;
+const DIFF_SIMILARITY_VALUE = /^(?:100|[0-9]{1,2})%$/;
+
+interface DiffHunkCounts {
+  readonly oldRemaining: number;
+  readonly newRemaining: number;
+}
+
+/** Parse a unified-diff hunk's old and new line counts; null when malformed. */
+function parseDiffHunkCounts(line: string): DiffHunkCounts | null {
+  const match = DIFF_HUNK_HEADER.exec(line);
+  if (match === null) {
+    return null;
+  }
+  const oldCount = match[1] === undefined ? 1 : Number(match[1]);
+  const newCount = match[2] === undefined ? 1 : Number(match[2]);
+  if (!Number.isSafeInteger(oldCount) || !Number.isSafeInteger(newCount)) {
+    return null;
+  }
+  return { oldRemaining: oldCount, newRemaining: newCount };
+}
+
+/** One hunk body line against the old/new counts it must consume. */
+function consumeDiffHunkLine(
+  line: string,
+  oldRemaining: number,
+  newRemaining: number,
+): DiffHunkCounts | null {
+  if (line === '\\ No newline at end of file') {
+    return { oldRemaining, newRemaining };
+  }
+  if (line.startsWith(' ')) {
+    if (oldRemaining < 1 || newRemaining < 1) {
+      return null;
+    }
+    return { oldRemaining: oldRemaining - 1, newRemaining: newRemaining - 1 };
+  }
+  if (line.startsWith('-')) {
+    if (oldRemaining < 1) {
+      return null;
+    }
+    return { oldRemaining: oldRemaining - 1, newRemaining };
+  }
+  if (line.startsWith('+')) {
+    if (newRemaining < 1) {
+      return null;
+    }
+    return { oldRemaining, newRemaining: newRemaining - 1 };
+  }
+  return null;
+}
+
+/** Whether the line is a paired old/new path section header. */
+function isDiffSectionHeader(line: string): boolean {
+  return (
+    DIFF_UNQUOTED_SECTION_HEADER.exec(line) !== null ||
+    DIFF_QUOTED_SECTION_HEADER.exec(line) !== null
+  );
+}
+
+/** Whether a line is metadata that may precede a hunk in one diff section. */
+function isDiffMetadata(line: string): boolean {
+  return DIFF_METADATA_PREFIXES.some((prefix) => line.startsWith(prefix));
+}
+
+interface DiffMetadataState {
+  sawOldMode: boolean;
+  sawNewMode: boolean;
+  sawNewFileMode: boolean;
+  sawDeletedFileMode: boolean;
+  sawRenameFrom: boolean;
+  sawRenameTo: boolean;
+  sawCopyFrom: boolean;
+  sawCopyTo: boolean;
+  sawIndex: boolean;
+  sawBinary: boolean;
+}
+
+function emptyDiffMetadataState(): DiffMetadataState {
+  return {
+    sawOldMode: false,
+    sawNewMode: false,
+    sawNewFileMode: false,
+    sawDeletedFileMode: false,
+    sawRenameFrom: false,
+    sawRenameTo: false,
+    sawCopyFrom: false,
+    sawCopyTo: false,
+    sawIndex: false,
+    sawBinary: false,
+  };
+}
+
+/** Whether a binary marker names two plain paths and ends in `differ`. */
+function isValidDiffBinaryLine(line: string): boolean {
+  const match = DIFF_BINARY_MARKER.exec(line);
+  if (match === null) {
+    return false;
+  }
+  return isPlainUtf8Text(match[1] ?? '') && isPlainUtf8Text(match[2] ?? '');
+}
+
+/** Whether a mode metadata line carries exactly six octal digits. */
+function isValidDiffModeLine(line: string, prefix: string): boolean {
+  if (!line.startsWith(prefix)) {
+    return false;
+  }
+  return DIFF_MODE_VALUE.test(line.slice(prefix.length));
+}
+
+/** Whether a rename/copy/header metadata line carries a non-empty plain path. */
+function isValidDiffPathLine(line: string, prefix: string): boolean {
+  if (!line.startsWith(prefix)) {
+    return false;
+  }
+  const value = line.slice(prefix.length);
+  return value.length > 0 && value === value.trim() && isPlainUtf8Text(value);
+}
+
+/** Whether a similarity/dissimilarity metadata line carries a percentage. */
+function isValidDiffSimilarityLine(line: string, prefix: string): boolean {
+  if (!line.startsWith(prefix)) {
+    return false;
+  }
+  return DIFF_SIMILARITY_VALUE.test(line.slice(prefix.length));
+}
+
+/** Whether a recognized metadata prefix carries an invalid value. */
+function isMalformedDiffMetadataLine(line: string): boolean {
+  if (line.startsWith('old mode ')) return !isValidDiffModeLine(line, 'old mode ');
+  if (line.startsWith('new mode ')) return !isValidDiffModeLine(line, 'new mode ');
+  if (line.startsWith('new file mode ')) return !isValidDiffModeLine(line, 'new file mode ');
+  if (line.startsWith('deleted file mode ')) return !isValidDiffModeLine(line, 'deleted file mode ');
+  if (line.startsWith('rename from ')) return !isValidDiffPathLine(line, 'rename from ');
+  if (line.startsWith('rename to ')) return !isValidDiffPathLine(line, 'rename to ');
+  if (line.startsWith('copy from ')) return !isValidDiffPathLine(line, 'copy from ');
+  if (line.startsWith('copy to ')) return !isValidDiffPathLine(line, 'copy to ');
+  if (line.startsWith('index ')) return !DIFF_INDEX_VALUE.test(line);
+  if (line.startsWith('--- ')) return !isValidDiffPathLine(line, '--- ');
+  if (line.startsWith('+++ ')) return !isValidDiffPathLine(line, '+++ ');
+  if (line.startsWith('similarity index ')) {
+    return !isValidDiffSimilarityLine(line, 'similarity index ');
+  }
+  if (line.startsWith('dissimilarity index ')) {
+    return !isValidDiffSimilarityLine(line, 'dissimilarity index ');
+  }
+  return false;
+}
+
+/** Record one metadata line; false when the line is not valid section metadata. */
+function updateDiffMetadata(state: DiffMetadataState, line: string): boolean {
+  if (isValidDiffBinaryLine(line)) {
+    state.sawBinary = true;
+    return true;
+  }
+  if (isValidDiffModeLine(line, 'old mode ')) {
+    state.sawOldMode = true;
+    return true;
+  }
+  if (isValidDiffModeLine(line, 'new mode ')) {
+    state.sawNewMode = true;
+    return true;
+  }
+  if (isValidDiffModeLine(line, 'new file mode ')) {
+    state.sawNewFileMode = true;
+    return true;
+  }
+  if (isValidDiffModeLine(line, 'deleted file mode ')) {
+    state.sawDeletedFileMode = true;
+    return true;
+  }
+  if (isValidDiffPathLine(line, 'rename from ')) {
+    state.sawRenameFrom = true;
+    return true;
+  }
+  if (isValidDiffPathLine(line, 'rename to ')) {
+    state.sawRenameTo = true;
+    return true;
+  }
+  if (isValidDiffPathLine(line, 'copy from ')) {
+    state.sawCopyFrom = true;
+    return true;
+  }
+  if (isValidDiffPathLine(line, 'copy to ')) {
+    state.sawCopyTo = true;
+    return true;
+  }
+  if (line.startsWith('index ')) {
+    if (!DIFF_INDEX_VALUE.test(line)) {
+      return false;
+    }
+    state.sawIndex = true;
+    return true;
+  }
+  if (isMalformedDiffMetadataLine(line)) {
+    return false;
+  }
+  return isDiffMetadata(line);
+}
+
+/** Whether the metadata proves one complete rename, copy or mode-only change. */
+function hasCompleteStandaloneDiffChange(state: DiffMetadataState): boolean {
+  const modeChange = state.sawOldMode && state.sawNewMode;
+  const rename = state.sawRenameFrom && state.sawRenameTo;
+  const copy = state.sawCopyFrom && state.sawCopyTo;
+  const emptyFile = (state.sawNewFileMode || state.sawDeletedFileMode) && state.sawIndex;
+  return modeChange || rename || copy || emptyFile;
+}
+
+type DiffSectionResult =
+  | { readonly kind: 'ok'; readonly nextIndex: number }
+  | { readonly kind: 'fail' };
+
+type DiffHunkBodyResult =
+  | { readonly kind: 'ok'; readonly nextIndex: number }
+  | { readonly kind: 'fail' };
+
+/** Consume one complete hunk body, stopping before the next hunk or section. */
+function consumeDiffHunkBody(
+  lines: readonly string[],
+  startIndex: number,
+  oldRemaining: number,
+  newRemaining: number,
+): DiffHunkBodyResult {
+  let index = startIndex;
+  let oldCount = oldRemaining;
+  let newCount = newRemaining;
+  while (index < lines.length) {
+    const line = lines[index] ?? '';
+    if (isDiffSectionHeader(line) || parseDiffHunkCounts(line) !== null) {
+      if (oldCount !== 0 || newCount !== 0) {
+        return { kind: 'fail' };
+      }
+      return { kind: 'ok', nextIndex: index };
+    }
+    const consumed = consumeDiffHunkLine(line, oldCount, newCount);
+    if (consumed === null) {
+      return { kind: 'fail' };
+    }
+    oldCount = consumed.oldRemaining;
+    newCount = consumed.newRemaining;
+    index += 1;
+  }
+  if (oldCount !== 0 || newCount !== 0) {
+    return { kind: 'fail' };
+  }
+  return { kind: 'ok', nextIndex: index };
+}
+
+/** Parse one diff section, including complete hunks or complete standalone changes. */
+function parseDiffSection(lines: readonly string[], sectionIndex: number): DiffSectionResult {
+  const metadata = emptyDiffMetadataState();
+  let index = sectionIndex + 1;
+  let sawHunk = false;
+  let oldRemaining = 0;
+  let newRemaining = 0;
+  while (index < lines.length && !isDiffSectionHeader(lines[index] ?? '')) {
+    const line = lines[index] ?? '';
+    const hunk = parseDiffHunkCounts(line);
+    if (hunk !== null) {
+      sawHunk = true;
+      oldRemaining = hunk.oldRemaining;
+      newRemaining = hunk.newRemaining;
+      index += 1;
+      const body = consumeDiffHunkBody(lines, index, oldRemaining, newRemaining);
+      if (body.kind === 'fail') {
+        return { kind: 'fail' };
+      }
+      oldRemaining = 0;
+      newRemaining = 0;
+      index = body.nextIndex;
+      continue;
+    }
+    if (oldRemaining !== 0 || newRemaining !== 0) {
+      return { kind: 'fail' };
+    }
+    if (!updateDiffMetadata(metadata, line)) {
+      return { kind: 'fail' };
+    }
+    index += 1;
+  }
+  if (oldRemaining !== 0 || newRemaining !== 0) {
+    return { kind: 'fail' };
+  }
+  if (!sawHunk && !metadata.sawBinary && !hasCompleteStandaloneDiffChange(metadata)) {
+    return { kind: 'fail' };
+  }
+  return { kind: 'ok', nextIndex: index };
+}
+
+/**
+ * Whether the payload is a structurally complete unified diff: every section
+ * has a paired `diff --git` header, every hunk carries exactly the old/new
+ * line counts its header declares, and every section ends with a complete
+ * hunk, binary marker, rename, copy or mode change.
+ */
+function isCompleteUnifiedDiff(diff: string): boolean {
+  const body = diff.endsWith('\n') ? diff.slice(0, -1) : diff;
+  const lines = body.split('\n');
+  let index = 0;
+  while (index < lines.length) {
+    if (!isDiffSectionHeader(lines[index] ?? '')) {
+      return false;
+    }
+    const section = parseDiffSection(lines, index);
+    if (section.kind === 'fail') {
+      return false;
+    }
+    index = section.nextIndex;
+  }
+  return lines.length > 0;
+}
+
+/**
+ * Parse the GitHub diff media type's payload. Only a structurally complete
+ * unified patch is found; any other non-empty payload is unreadable, never a
+ * guessed or cut diff.
+ */
+export function parsePullRequestDiff(diff: string): ReadPullRequestDiffResult {
+  if (typeof diff !== 'string' || diff.length === 0 || !isCompleteUnifiedDiff(diff)) {
+    return { outcome: 'unavailable', reason: 'unreadable-diff' };
+  }
+  return { outcome: 'found', diff };
+}
+
+/** One hostile-safe request snapshot with exactly the allowed keys. */
+function readReviewFactRequest(
+  request: unknown,
+  required: readonly string[],
+  optional: readonly string[],
+): Record<string, unknown> | null {
+  const snapped = snapshotPlainData(request, types.isProxy);
+  if (!snapped.ok) {
+    return null;
+  }
+  return readPlainRecordWithOptionalKeys(snapped.value, required, optional);
+}
+
+/** A request timeout read from plain data; never guessed and never clamped. */
+function readReviewFactTimeout(value: unknown):
+  | { readonly kind: 'ok'; readonly timeoutMs: number | undefined }
+  | { readonly kind: 'invalid' }
+  | { readonly kind: 'timed-out' } {
+  if (value === undefined) {
+    return { kind: 'ok', timeoutMs: undefined };
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return { kind: 'invalid' };
+  }
+  if (value <= 0) {
+    return { kind: 'timed-out' };
+  }
+  return { kind: 'ok', timeoutMs: value };
+}
+
+/** One repository override read without running a getter. */
+function readReviewFactRepository(value: unknown): { readonly owner: string; readonly repo: string } | null {
+  const record = readExactPlainRecord(value, ['owner', 'repo']);
+  if (record === null || !isValidRepository(record)) {
+    return null;
+  }
+  return { owner: record.owner, repo: record.repo };
+}
+
+type ReviewFactRepositoryResult =
+  | { readonly kind: 'ok'; readonly repository: { readonly owner: string; readonly repo: string } }
+  | { readonly kind: 'invalid-repository' }
+  | { readonly kind: 'forge-not-configured' };
+
+/** Resolve the request's repository override or the adapter's configured one. */
+function resolveReviewFactRepository(
+  request: Record<string, unknown>,
+  owner: string | undefined,
+  repo: string | undefined,
+): ReviewFactRepositoryResult {
+  if (request.repository === undefined) {
+    const configured = { owner, repo };
+    if (!isValidRepository(configured)) {
+      return { kind: 'forge-not-configured' };
+    }
+    return { kind: 'ok', repository: { owner: configured.owner, repo: configured.repo } };
+  }
+  const override = readReviewFactRepository(request.repository);
+  if (override === null) {
+    return { kind: 'invalid-repository' };
+  }
+  return { kind: 'ok', repository: override };
+}
+
+type ReviewFactTargetResult =
+  | {
+      readonly kind: 'ok';
+      readonly repository: { readonly owner: string; readonly repo: string };
+      readonly timeoutMs: number | undefined;
+    }
+  | {
+      readonly kind: 'refused';
+      readonly reason: 'invalid-request' | 'invalid-repository' | 'timed-out' | 'forge-not-configured';
+    };
+
+/** Resolve the common timeout and repository target of one review-facts read. */
+function readReviewFactTarget(
+  request: Record<string, unknown>,
+  owner: string | undefined,
+  repo: string | undefined,
+): ReviewFactTargetResult {
+  const timeout = readReviewFactTimeout(request.timeoutMs);
+  if (timeout.kind === 'invalid') {
+    return { kind: 'refused', reason: 'invalid-request' };
+  }
+  if (timeout.kind === 'timed-out') {
+    return { kind: 'refused', reason: 'timed-out' };
+  }
+  const resolved = resolveReviewFactRepository(request, owner, repo);
+  if (resolved.kind === 'invalid-repository') {
+    return { kind: 'refused', reason: 'invalid-repository' };
+  }
+  if (resolved.kind === 'forge-not-configured') {
+    return { kind: 'refused', reason: 'forge-not-configured' };
+  }
+  return { kind: 'ok', repository: resolved.repository, timeoutMs: timeout.timeoutMs };
+}
+
+/** Screen and parse one complete diff payload without ever returning forge text in a refusal. */
+function readBoundedPullRequestDiff(stdout: unknown): ReadPullRequestDiffResult {
+  if (typeof stdout !== 'string' || stdout.length === 0) {
+    return { outcome: 'unavailable', reason: 'unreadable-diff' };
+  }
+  if (Buffer.byteLength(stdout, 'utf8') > MAX_PULL_REQUEST_DIFF_BYTES) {
+    return { outcome: 'unavailable', reason: 'too-large' };
+  }
+  if (isSecretShapedText(stdout)) {
+    return { outcome: 'unavailable', reason: 'secret-shape' };
+  }
+  return parsePullRequestDiff(stdout);
 }
 
 const UNAVAILABLE_UNREADABLE_LIST: ListOpenPullRequestsByBaseResult = {
@@ -1814,6 +2520,113 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
       return parseOpenPullRequestHeads(gh.stdout);
     } catch {
       return { outcome: 'unavailable', reason: 'gh api pulls could not complete' };
+    }
+  }
+
+  /**
+   * The read-only open-PR review-facts listing (AUTOREV-2): one bounded
+   * `gh pr list` read. The forge's labels and check contexts are page-limited;
+   * a list at either limit, a malformed record or a failed read is unavailable,
+   * never a shorter list. Fork heads are deliberately outside this read.
+   */
+  async listOpenPullRequestReviewFacts(
+    request: ListOpenPullRequestReviewFactsRequest,
+  ): Promise<ListOpenPullRequestReviewFactsResult> {
+    try {
+      const raw = readReviewFactRequest(request, [], ['repository', 'timeoutMs']);
+      if (raw === null) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      const target = readReviewFactTarget(raw, this.owner, this.repo);
+      if (target.kind === 'refused') {
+        return { outcome: 'unavailable', reason: target.reason };
+      }
+      const repository = target.repository;
+      if (this.runGh === undefined) {
+        return { outcome: 'unavailable', reason: 'forge-not-configured' };
+      }
+      const args = [
+        'pr',
+        'list',
+        '--repo',
+        `${repository.owner}/${repository.repo}`,
+        '--state',
+        'open',
+        '--limit',
+        String(MAX_OPEN_PULL_REQUEST_REVIEW_FACTS),
+        '--json',
+        OPEN_PULL_REQUEST_REVIEW_FACTS_JSON_FIELDS,
+        '--jq',
+        OPEN_PULL_REQUEST_REVIEW_FACTS_JQ,
+      ];
+      const raced = await this.runGhWithinDeadline(args, target.timeoutMs);
+      if (raced.kind === 'timed-out') {
+        return { outcome: 'unavailable', reason: 'timed-out' };
+      }
+      if (raced.kind === 'failed' || raced.gh.exitCode !== 0) {
+        return { outcome: 'unavailable', reason: 'forge-failed' };
+      }
+      const stdout = raced.gh.stdout;
+      if (typeof stdout !== 'string') {
+        return { outcome: 'unavailable', reason: 'unreadable-review-facts' };
+      }
+      if (Buffer.byteLength(stdout, 'utf8') > READ_MAX_STDOUT_BYTES) {
+        return { outcome: 'unavailable', reason: 'too-large' };
+      }
+      return parseOpenPullRequestReviewFacts(stdout);
+    } catch {
+      return { outcome: 'unavailable', reason: 'invalid-request' };
+    }
+  }
+
+  /**
+   * The read-only unified-diff read (AUTOREV-2): one bounded GitHub API read
+   * with the diff media type. An oversized, failed, unreadable or
+   * secret-shaped answer is unavailable; a partial diff is never returned.
+   */
+  async readPullRequestDiff(request: ReadPullRequestDiffRequest): Promise<ReadPullRequestDiffResult> {
+    try {
+      const raw = readReviewFactRequest(
+        request,
+        ['pullRequestNumber'],
+        ['repository', 'timeoutMs'],
+      );
+      if (raw === null) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      const pullRequestNumber = raw.pullRequestNumber;
+      if (
+        typeof pullRequestNumber !== 'number' ||
+        !Number.isSafeInteger(pullRequestNumber) ||
+        pullRequestNumber < 1 ||
+        pullRequestNumber > MAX_PULL_REQUEST_NUMBER
+      ) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      const target = readReviewFactTarget(raw, this.owner, this.repo);
+      if (target.kind === 'refused') {
+        return { outcome: 'unavailable', reason: target.reason };
+      }
+      const repository = target.repository;
+      if (this.runGh === undefined) {
+        return { outcome: 'unavailable', reason: 'forge-not-configured' };
+      }
+      const args = [
+        'api',
+        '-H',
+        `Accept: ${PULL_REQUEST_DIFF_ACCEPT}`,
+        `repos/${repository.owner}/${repository.repo}/pulls/${pullRequestNumber}`,
+      ];
+      const raced = await this.runGhWithinDeadline(args, target.timeoutMs);
+      if (raced.kind === 'timed-out') {
+        return { outcome: 'unavailable', reason: 'timed-out' };
+      }
+      if (raced.kind === 'failed' || raced.gh.exitCode !== 0) {
+        return { outcome: 'unavailable', reason: 'forge-failed' };
+      }
+      return readBoundedPullRequestDiff(raced.gh.stdout);
+    } catch {
+      return { outcome: 'unavailable', reason: 'invalid-request' };
     }
   }
 
