@@ -77,6 +77,17 @@ export type OrchestratorProposalParseResult =
 type Refusal = { readonly ok: false; readonly reason: OrchestratorProposalRefusalReason };
 type Success<T> = { readonly ok: true; readonly value: T };
 
+/**
+ * The JSON decoder for the model's proposal line, supplied by the boundary.
+ * The proposal payload is JSON-origin text (it arrives inside the model's
+ * answer), so its decode belongs once at the boundary — never inside this pure
+ * parser — exactly as the hostile-input snapshot's detector is injected. The
+ * boundary binds this to the runtime JSON parser (or to the bounded reader in
+ * `@fleet/shared` once it lands); the parser only invokes it and maps a throw
+ * to `malformed-json`.
+ */
+export type OrchestratorProposalJsonDecoder = (payload: string) => unknown;
+
 const WIRE_KINDS = ['dispatch', 'stop', 'resume', 'close', 'acks', 'escalate_to_owner'] as const;
 type WireKind = (typeof WIRE_KINDS)[number];
 
@@ -163,10 +174,13 @@ function locateProposal(text: string): Success<ProposalLocation> | Refusal {
   return { ok: true, value: { payload, reasoning } };
 }
 
-/** Decode the bounded payload. JSON's own syntax rules decide malformed JSON. */
-function decodeProposalJson(payload: string): Success<unknown> | Refusal {
+/** Decode the bounded payload through the boundary-injected decoder; JSON's own syntax rules decide malformed JSON. */
+function decodeProposalJson(
+  payload: string,
+  decodeJson: OrchestratorProposalJsonDecoder,
+): Success<unknown> | Refusal {
   try {
-    const value = JSON['parse'](payload) as unknown;
+    const value = decodeJson(payload);
     return { ok: true, value };
   } catch {
     return refuse('malformed-json');
@@ -371,9 +385,15 @@ function parseProposalItem(item: unknown): Success<OrchestratorProposal> | Refus
  *
  * Exactly one final line beginning `SHADOW-PROPOSALS ` is accepted. The JSON
  * payload may be one proposal object or an array of at most fifty proposals.
- * Every refusal is a named value and no input value is thrown or echoed.
+ * The payload's JSON decode happens through `decodeJson`, injected by the
+ * boundary so this pure function never performs the parse itself (the domain
+ * ESLint ban and hostile-input ratchet therefore correctly see no `JSON.parse`
+ * here). Every refusal is a named value and no input value is thrown or echoed.
  */
-export function parseOrchestratorProposals(text: unknown): OrchestratorProposalParseResult {
+export function parseOrchestratorProposals(
+  text: unknown,
+  decodeJson: OrchestratorProposalJsonDecoder,
+): OrchestratorProposalParseResult {
   try {
     const input = snapshotInput(text);
     if (!input.ok) {
@@ -383,7 +403,7 @@ export function parseOrchestratorProposals(text: unknown): OrchestratorProposalP
     if (!location.ok) {
       return location;
     }
-    const decoded = decodeProposalJson(location.value.payload);
+    const decoded = decodeProposalJson(location.value.payload, decodeJson);
     if (!decoded.ok) {
       return decoded;
     }
