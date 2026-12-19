@@ -24,6 +24,10 @@ import { laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run
 import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
 import type { SeatCatalogPort, SeatCatalogRead } from '../../ports/out/SeatCatalogPort.out-port.js';
+import type {
+  PreviewSeatSelectionRequest,
+  PreviewSeatSelectionResult,
+} from '../../ports/in/PreviewSeatSelectionPort.in-port.js';
 import type { SeatPlanFromCatalogResult } from '../../../domain/seat-selection.js';
 import type { PreviewSeatSelectionDependencies } from '../PreviewSeatSelectionUseCase.use-case.js';
 import { PreviewSeatSelectionUseCase } from '../PreviewSeatSelectionUseCase.use-case.js';
@@ -307,6 +311,26 @@ function expectNoWrites(store: Store): void {
   expect(store.writes.appendJournalEntry).not.toHaveBeenCalled();
 }
 
+/** A refusal with the exact preview result shape, including no unexpected fields. */
+function expectRefusedPreview(
+  result: PreviewSeatSelectionResult,
+  reason: string,
+  input: PreviewSeatSelectionRequest,
+): void {
+  expect(result).toEqual({
+    outcome: 'refused',
+    reason,
+    asOfIso: NOW,
+    input,
+    seat: null,
+    fallbackChain: [],
+    skipped: [],
+    ticket: null,
+    busyUnknown: false,
+    startingSeatLine: null,
+  });
+}
+
 describe('PreviewSeatSelectionUseCase', () => {
   describe('request validation', () => {
     it.each([
@@ -442,9 +466,11 @@ describe('PreviewSeatSelectionUseCase', () => {
       const store = makeStore();
       const deps = depsOf(store);
       delete (deps as { seatCatalog?: unknown }).seatCatalog;
-      await expect(new PreviewSeatSelectionUseCase(deps).execute(previewRequest())).resolves.toMatchObject({
-        outcome: 'refused',
-        reason: 'seat-catalog-not-wired',
+      const result = await new PreviewSeatSelectionUseCase(deps).execute(previewRequest());
+      expectRefusedPreview(result, 'seat-catalog-not-wired', {
+        projectId: PROJECT,
+        role: 'first-pass',
+        nowIso: NOW,
       });
       expectNoWrites(store);
     });
@@ -456,18 +482,27 @@ describe('PreviewSeatSelectionUseCase', () => {
       // The lane attempt's frozen plan.
       const frozen = makeStore();
       frozen.attempts.push(attemptFixture({ seatPlan: INVALID_SEAT_PLAN }));
-      await expect(
-        new PreviewSeatSelectionUseCase(depsOf(frozen)).execute(previewRequest({ workOrderId: WORK_ORDER_ID })),
-      ).resolves.toMatchObject({ outcome: 'refused', reason: 'seat-plan-invalid' });
+      const frozenResult = await new PreviewSeatSelectionUseCase(depsOf(frozen)).execute(
+        previewRequest({ workOrderId: WORK_ORDER_ID }),
+      );
+      expectRefusedPreview(frozenResult, 'seat-plan-invalid', {
+        projectId: PROJECT,
+        role: 'first-pass',
+        workOrderId: WORK_ORDER_ID,
+        nowIso: NOW,
+      });
       expectNoWrites(frozen);
 
       // The catalogue's own plan.
       const catalog = makeStore();
-      await expect(
-        new PreviewSeatSelectionUseCase(
-          depsOf(catalog, { catalog: { planAnswer: () => ({ plan: INVALID_SEAT_PLAN }) } }),
-        ).execute(previewRequest()),
-      ).resolves.toMatchObject({ outcome: 'refused', reason: 'seat-plan-invalid' });
+      const catalogResult = await new PreviewSeatSelectionUseCase(
+        depsOf(catalog, { catalog: { planAnswer: () => ({ plan: INVALID_SEAT_PLAN }) } }),
+      ).execute(previewRequest());
+      expectRefusedPreview(catalogResult, 'seat-plan-invalid', {
+        projectId: PROJECT,
+        role: 'first-pass',
+        nowIso: NOW,
+      });
       expectNoWrites(catalog);
     });
   });
@@ -526,9 +561,11 @@ describe('PreviewSeatSelectionUseCase', () => {
           },
         }),
       );
-      await expect(useCase.execute(previewRequest())).resolves.toMatchObject({
-        outcome: 'refused',
-        reason: 'project-profile-unreadable',
+      const result = await useCase.execute(previewRequest());
+      expectRefusedPreview(result, 'project-profile-unreadable', {
+        projectId: PROJECT,
+        role: 'first-pass',
+        nowIso: NOW,
       });
       expect(profileReads).toEqual([PROJECT]);
 
@@ -547,26 +584,38 @@ describe('PreviewSeatSelectionUseCase', () => {
 
       const withoutCatalog = depsOf(store);
       delete (withoutCatalog as { seatCatalog?: unknown }).seatCatalog;
-      await expect(
-        new PreviewSeatSelectionUseCase(withoutCatalog).execute(previewRequest()),
-      ).resolves.toMatchObject({ outcome: 'refused', reason: 'seat-catalog-not-wired' });
+      const withoutCatalogResult = await new PreviewSeatSelectionUseCase(withoutCatalog).execute(previewRequest());
+      expectRefusedPreview(withoutCatalogResult, 'seat-catalog-not-wired', {
+        projectId: PROJECT,
+        role: 'first-pass',
+        nowIso: NOW,
+      });
 
-      await expect(
-        new PreviewSeatSelectionUseCase(depsOf(store)).execute(previewRequest({ workOrderId: WORK_ORDER_ID })),
-      ).resolves.toMatchObject({ outcome: 'refused', reason: 'seat-plan-invalid' });
+      const invalidPlanResult = await new PreviewSeatSelectionUseCase(depsOf(store)).execute(
+        previewRequest({ workOrderId: WORK_ORDER_ID }),
+      );
+      expectRefusedPreview(invalidPlanResult, 'seat-plan-invalid', {
+        projectId: PROJECT,
+        role: 'first-pass',
+        workOrderId: WORK_ORDER_ID,
+        nowIso: NOW,
+      });
 
-      await expect(
-        new PreviewSeatSelectionUseCase(
-          depsOf(store, {
-            catalog: { seats: FREE_CATALOG_SEATS },
-            profileRead: {
-              readProjectProfile: async () => {
-                throw new Error('profile store unreadable');
-              },
+      const unreadableProfileResult = await new PreviewSeatSelectionUseCase(
+        depsOf(store, {
+          catalog: { seats: FREE_CATALOG_SEATS },
+          profileRead: {
+            readProjectProfile: async () => {
+              throw new Error('profile store unreadable');
             },
-          }),
-        ).execute(previewRequest()),
-      ).resolves.toMatchObject({ outcome: 'refused', reason: 'project-profile-unreadable' });
+          },
+        }),
+      ).execute(previewRequest());
+      expectRefusedPreview(unreadableProfileResult, 'project-profile-unreadable', {
+        projectId: PROJECT,
+        role: 'first-pass',
+        nowIso: NOW,
+      });
 
       expectNoWrites(store);
       expect(snapshotOf(store)).toBe(before);
