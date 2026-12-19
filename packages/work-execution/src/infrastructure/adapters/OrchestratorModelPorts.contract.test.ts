@@ -109,6 +109,11 @@ interface Harness {
   readonly failedWith: (stderr: string) => Reply;
   /** The port itself ends the remote run when the executor reports the local call spent (agy does; opencode leaves it to the executor). */
   readonly abortsRemote: boolean;
+  /**
+   * What the port keeps back from the caller's bound for its own use. agy keeps 30000 ms for the remote abort, so
+   * the run gets the bound minus that (AGY_ABORT_TIMEOUT_MS in the adapter); opencode keeps nothing.
+   */
+  readonly reserveMs: number;
 }
 
 const AGY_EMPTY_LINE = 'agy-run: agy returned an EMPTY response; that is a failed run, never a clean result';
@@ -132,6 +137,7 @@ const AGY: Harness = {
   failedWith: (stderr) => ({ exitCode: 1, stderr }),
   quotaBesideEmpty: { exitCode: 1, stderr: `agy: quota exceeded\n${AGY_EMPTY_LINE}` },
   abortsRemote: true,
+  reserveMs: 30_000,
 };
 
 const READ_ONLY = [
@@ -170,6 +176,7 @@ const OPENCODE: Harness = {
   failedWith: (stderr) => ({ exitCode: 1, stderr }),
   quotaBesideEmpty: { exitCode: 1, stderr: 'request failed: status 429' },
   abortsRemote: false,
+  reserveMs: 0,
 };
 
 const SEAT_BUDGET_MS = 10 * 60 * 1000;
@@ -270,11 +277,14 @@ describe.each([AGY, OPENCODE])('the $name orchestrator model port', (harness) =>
     const asked = harness
       .make(executor, SEAT_BUDGET_MS, async () => undefined, newCounts(), freshScratchDir())
       .ask(request(bound));
-    await vi.waitFor(() => expect(executor.started).toBe(true));
-    // The child is running and has not answered: the limit it was given is a whole number of milliseconds, at
-    // least 1 and never above what the caller allowed.
-    const given = executor.calls[0]?.options?.timeoutMs;
-    expect(typeof given === 'number' && Number.isInteger(given) && given >= 1 && given <= bound).toBe(true);
+    // Let the port reach the executor without moving the frozen clock (vi.waitFor would advance it).
+    for (let turn = 0; turn < 100 && !executor.started; turn += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    expect(executor.started).toBe(true);
+    // The child is running and has not answered. The clock is frozen, so the limit it was given is exact: the
+    // caller's bound less what the port keeps back for itself. A port that passed 1, nothing or more fails here.
+    expect(executor.calls[0]?.options?.timeoutMs).toBe(bound - harness.reserveMs);
     expect(executor.calls).toHaveLength(1);
 
     executor.reportTimeout();
@@ -289,11 +299,7 @@ describe.each([AGY, OPENCODE])('the $name orchestrator model port', (harness) =>
     vi.useFakeTimers({ toFake: ['Date'] });
     for (const bound of [95_000, 150_000, 400_000]) {
       const { executor } = await ask(harness, harness.answered('a proposal'), bound);
-      const given = executor.calls[0]?.options?.timeoutMs;
-      expect(typeof given).toBe('number');
-      expect(Number.isFinite(given)).toBe(true);
-      expect(given as number).toBeGreaterThanOrEqual(1);
-      expect(given as number).toBeLessThanOrEqual(bound);
+      expect(executor.calls[0]?.options?.timeoutMs).toBe(bound - harness.reserveMs);
     }
   });
 
@@ -469,6 +475,7 @@ describe('the failure table', () => {
   });
 });
 
+// Registered for the whole file: a test that fakes the clock never leaks it, whether or not its assertions passed.
 afterEach(() => {
   vi.useRealTimers();
 });

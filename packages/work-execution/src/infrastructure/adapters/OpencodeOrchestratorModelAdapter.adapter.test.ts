@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type {
   CommandExecutorPort,
@@ -146,6 +146,11 @@ function makeAdapter(options: {
     sleep: options.sleep ?? (async () => undefined),
   });
 }
+
+// A test that fakes the clock never leaks it into the next one, whether or not its assertions passed.
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe('OpencodeOrchestratorModelAdapter', () => {
   it('runs ocm-run with the tool-less orchestrator agent and a fixed prompt', async () => {
