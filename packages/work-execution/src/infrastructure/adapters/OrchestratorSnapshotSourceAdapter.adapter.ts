@@ -14,6 +14,11 @@ import type {
 import { CRASHED_START_GRACE_MINUTES } from "../../application/ports/in/InspectLaneRunsPort.in-port.js";
 import type { AttemptRecord } from "../../domain/execution-records.js";
 import type { LaneRunJournalEntryRecord } from "../../domain/lane-run-journal.js";
+import {
+  LANE_RUN_KEY_STEPS,
+  LANE_RUN_PARK_REASONS,
+  RUN_STOP_REFUSAL_KINDS,
+} from "../../domain/lane-run-records.js";
 import { isTerminalLaneRunState } from "../../domain/value-objects/LaneRunState.vo.js";
 import type { LaneRunRecord } from "../../domain/lane-run-records.js";
 import type {
@@ -29,8 +34,6 @@ import type {
   OrchestratorSource,
 } from "../../domain/orchestrator-snapshot.js";
 
-/** The most runs read from the store; the snapshot bounds are below. A longer history is read in full up to here. */
-const MAX_RUNS_READ = 100_000;
 /** The most runs handed on: the domain's plain-data bound. Live runs come first, so a cut only drops history. */
 const MAX_RUNS = 4096;
 const UNKNOWN_STATE = "unknown";
@@ -187,6 +190,34 @@ function ownerHoldOf(record: LaneRunRecord): boolean | null {
   return null;
 }
 
+const KNOWN_PARK_REASONS: readonly string[] = LANE_RUN_PARK_REASONS;
+const KNOWN_PARK_QUALIFIERS: readonly string[] = [
+  ...(LANE_RUN_KEY_STEPS as readonly string[]),
+  ...RUN_STOP_REFUSAL_KINDS,
+];
+
+/**
+ * Only the closed park reasons (and a qualifier from its closed lists, joined with a dot) leave
+ * the adapter. A park whose reason is not on the list reads `unknown`; no park reads null.
+ */
+function parkReasonOf(parked: unknown): string | null {
+  if (parked === null || parked === undefined) {
+    return null;
+  }
+  if (!isRecord(parked)) {
+    return "unknown";
+  }
+  const reason = ownDataProperty(parked, "reason");
+  if (typeof reason !== "string" || !KNOWN_PARK_REASONS.includes(reason)) {
+    return "unknown";
+  }
+  const qualifier = ownDataProperty(parked, "qualifier");
+  if (typeof qualifier === "string" && KNOWN_PARK_QUALIFIERS.includes(qualifier)) {
+    return `${reason}.${qualifier}`;
+  }
+  return reason;
+}
+
 /** A run whose round cannot be read is not mapped: the snapshot type has no unknown round. */
 function mapRun(
   record: LaneRunRecord,
@@ -196,13 +227,7 @@ function mapRun(
   const round = ownDataProperty(record, "round");
   const prNumber = ownDataProperty(record, "prNumber");
   const parked = ownDataProperty(record, "parked");
-  let parkReason: string | null = null;
-  if (isRecord(parked)) {
-    const reason = ownDataProperty(parked, "reason");
-    if (typeof reason === "string") {
-      parkReason = reason;
-    }
-  }
+  const parkReason = parkReasonOf(parked);
   if (typeof round !== "number" || !Number.isSafeInteger(round) || round < 0) {
     return null;
   }
@@ -245,8 +270,10 @@ function afterRefsResolved(
   lane: PlannedLaneRecord,
   lanesByRef: ReadonlyMap<string, PlannedLaneRecord>,
 ): boolean {
-  const after = lane.after.slice(0, MAX_AFTER_REFS);
-  for (const ref of after) {
+  if (lane.after.length > MAX_AFTER_REFS) {
+    return false;
+  }
+  for (const ref of lane.after) {
     const dependency = lanesByRef.get(
       planLaneKey(ref.projectId, ref.planId, ref.laneId),
     );
@@ -262,7 +289,10 @@ function mapUnits(
 ): readonly OrchestratorSnapshotUnit[] {
   const lanesByRef = new Map<string, PlannedLaneRecord>();
   for (const plan of plans) {
-    for (const lane of plan.lanes.slice(0, MAX_LANES_PER_PLAN)) {
+    if (plan.lanes.length > MAX_LANES_PER_PLAN) {
+      throw new Error("lane plan too large");
+    }
+    for (const lane of plan.lanes) {
       lanesByRef.set(
         planLaneKey(plan.projectId, plan.planId, lane.laneId),
         lane,
@@ -272,7 +302,7 @@ function mapUnits(
 
   const units: OrchestratorSnapshotUnit[] = [];
   for (const plan of plans) {
-    for (const lane of plan.lanes.slice(0, MAX_LANES_PER_PLAN)) {
+    for (const lane of plan.lanes) {
       if (lane.status === "dropped" || lane.mergedPr !== null) {
         continue;
       }
@@ -473,9 +503,6 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
       if (!Array.isArray(records)) {
         throw new Error("invalid lane-run list");
       }
-      if (records.length > MAX_RUNS_READ) {
-        throw new Error("lane-run list too large");
-      }
       const states = await this.readRunStates(records);
       const runs = orderedRuns(records, states);
       const halt = await this.readHalt();
@@ -638,7 +665,10 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
       if (!Array.isArray(plans)) {
         throw new Error("invalid lane-plan list");
       }
-      return mapUnits(plans.slice(0, MAX_PLANS));
+      if (plans.length > MAX_PLANS) {
+        throw new Error("lane plan list too large");
+      }
+      return mapUnits(plans);
     } catch {
       unavailable.push("units");
       return [];

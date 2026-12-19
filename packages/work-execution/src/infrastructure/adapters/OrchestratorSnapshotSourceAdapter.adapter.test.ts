@@ -700,6 +700,111 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     expect(failed.sourcesUnavailable).toEqual(["findings"]);
   });
 
+  it("lets only closed park reasons into the snapshot", async () => {
+    const parked = (reason: unknown, qualifier: unknown = null) =>
+      ({
+        reason,
+        qualifier,
+        parkedFrom: "running",
+        questionId: null,
+      }) as never;
+    const reasonsOf = async (value: unknown): Promise<unknown> => {
+      const adapter = new SnapshotAdapterFactory().build({
+        runRepo: {
+          list: vi.fn(async () => [runRecord({ parked: value as never })]),
+        },
+      });
+      const input = await adapter.read();
+      return (input.runs as readonly { parkReason: unknown }[])[0]!.parkReason;
+    };
+    expect(await reasonsOf(parked("halted"))).toBe("halted");
+    expect(await reasonsOf(parked("step-refused", "push"))).toBe(
+      "step-refused.push",
+    );
+    expect(await reasonsOf(parked("step-refused", "/etc/some/path"))).toBe(
+      "step-refused",
+    );
+    expect(await reasonsOf(parked("free text /home/x"))).toBe("unknown");
+    expect(await reasonsOf(null)).toBeNull();
+  });
+
+  it("keeps a ready unit that sits late in a large plan list", async () => {
+    const lanes = Array.from({ length: 300 }, (_, i) =>
+      planLane(`lane-${i}`, { status: "deferred" }),
+    );
+    const adapter = new SnapshotAdapterFactory().build({
+      lanePlans: {
+        listLanePlans: vi.fn(async () => [
+          lanePlan(lanes),
+          { ...lanePlan([planLane("lane-ready-late")]), planId: "plan-2" },
+        ]),
+      },
+    });
+    const input = await adapter.read();
+    expect((input.units as readonly { lane: string }[])[0]!.lane).toBe(
+      "lane-ready-late",
+    );
+
+    const tooMany = new SnapshotAdapterFactory().build({
+      lanePlans: {
+        listLanePlans: vi.fn(async () =>
+          Array.from({ length: 1001 }, () => lanePlan([])),
+        ),
+      },
+    });
+    expect((await tooMany.read()).sourcesUnavailable).toEqual(["units"]);
+  });
+
+  it("states a truncation through the domain builder for 201 live runs", async () => {
+    const ulid = (n: number): string =>
+      `run-${"0".repeat(26 - String(n).length)}${n}`;
+    const records = Array.from({ length: 201 }, (_, i) =>
+      runRecord({ runId: ulid(i + 1), attemptIds: [`a-${i}`] }),
+    );
+    const adapter = new SnapshotAdapterFactory().build({
+      runRepo: { list: vi.fn(async () => records) },
+    });
+    const built = buildOrchestratorSnapshot(await adapter.read(), () => false);
+    expect(built.ok).toBe(true);
+    if (built.ok) {
+      expect(built.snapshot.runs).toHaveLength(200);
+      expect(built.snapshot.truncated).toBe(true);
+      expect(built.snapshot.dropped).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  it("keeps live runs and the newest finished ones beyond 100,000 records", async () => {
+    const ulid = (n: number): string =>
+      `run-${"0".repeat(26 - String(n).length)}${n}`;
+    const records = Array.from({ length: 100_001 }, (_, i) =>
+      runRecord({ runId: ulid(i + 1), attemptIds: [] }),
+    );
+    const adapter = new SnapshotAdapterFactory().build({
+      runRepo: { list: vi.fn(async () => records) },
+      runJournal: {
+        listForRuns: vi.fn(async (ids: readonly string[]) => {
+          return new Map(
+            ids.map((id) => [
+              id,
+              [
+                {
+                  ...conductEntry(id),
+                  state: id === ulid(3) ? "running" : "merged",
+                },
+              ],
+            ]),
+          ) as never;
+        }),
+      },
+    });
+    const input = await adapter.read();
+    const runs = input.runs as readonly { runId: string; state: string }[];
+    expect(input.sourcesUnavailable).toEqual([]);
+    expect(runs).toHaveLength(4096);
+    expect(runs[0]!.runId).toBe(ulid(3));
+    expect(runs[1]!.runId).toBe(ulid(100_001));
+  });
+
   it("builds a valid snapshot from its own output through the domain builder", async () => {
     const adapter = new SnapshotAdapterFactory().build({});
     const input = await adapter.read();
