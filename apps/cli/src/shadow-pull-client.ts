@@ -334,14 +334,17 @@ function clampTimeout(value: unknown): number {
 
 /** Release a response whose body is not read. Never throws and never waits. */
 function discardBody(response: Response): void {
+  let stream: ReadableStream<Uint8Array> | null | undefined;
   try {
-    const stream = response.body;
-    if (stream !== null && stream !== undefined && typeof stream.cancel === 'function') {
-      stream.cancel().catch(() => undefined);
-    }
+    stream = response.body;
   } catch {
-    // An unreadable response has nothing to release.
+    return;
   }
+  if (stream === null || stream === undefined || typeof stream.cancel !== 'function') return;
+  const open = stream;
+  Promise.resolve()
+    .then(() => open.cancel())
+    .catch(() => undefined);
 }
 
 /**
