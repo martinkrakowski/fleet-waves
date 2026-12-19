@@ -1,6 +1,8 @@
+import { types } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import {
   dirtyHandoverRequested,
+  fixSeatForDispatch,
   performPrepare,
   worktreeRecoveryPatchInputsValid,
 } from '../prepare-dispatch.js';
@@ -9,6 +11,97 @@ import type { LaneRunRecord } from '../../../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../../../domain/lane-run-decider.js';
 import type { AttemptRecord } from '../../../../domain/execution-records.js';
 import type { AdvanceLaneRunRequest } from '../../../ports/in/AdvanceLaneRunPort.in-port.js';
+
+describe('fixSeatForDispatch', () => {
+  it('keeps the dispatch-time refusal byte for byte the same', () => {
+    const attempt = {
+      kind: 'fix',
+      seatPlan: {
+        version: 1,
+        'first-pass': [{ id: 'fp1', model: 'alpha-1', tool: 'opencode' }],
+        fix: [{ id: 'fx1', model: 'beta-1', tool: 'agy' }],
+        review: [],
+      },
+      seatSelection: {
+        seatId: 'fx1',
+        role: 'fix',
+        model: 'beta-1',
+        tool: 'agy',
+        agent: null,
+        variant: null,
+        seatIndex: 0,
+      },
+    } as unknown as AttemptRecord;
+
+    expect(fixSeatForDispatch(attempt, {
+      modelAssignment: { seatTool: 'opencode', agent: 'lane' },
+    }, types.isProxy)).toEqual({ kind: 'refused', detail: 'seat-not-expressible' });
+
+    const agentAttempt = {
+      ...attempt,
+      seatPlan: {
+        ...attempt.seatPlan,
+        fix: [{ id: 'fx1', model: 'beta-1', tool: 'opencode' }],
+      },
+      seatSelection: { ...attempt.seatSelection!, tool: 'opencode' },
+    } as unknown as AttemptRecord;
+    expect(fixSeatForDispatch(agentAttempt, {
+      modelAssignment: { seatTool: 'opencode', agent: 'lane' },
+    }, types.isProxy)).toEqual({ kind: 'refused', detail: 'seat-not-expressible' });
+  });
+
+  it('refuses a fix seat whose assignment facts cannot be read, never dispatching a seat with no agent', () => {
+    const attempt = {
+      kind: 'fix',
+      seatPlan: {
+        version: 1,
+        'first-pass': [{ id: 'fp1', model: 'alpha-1', tool: 'opencode' }],
+        fix: [{ id: 'fx1', model: 'beta-1', tool: 'opencode' }],
+        review: [],
+      },
+      seatSelection: {
+        seatId: 'fx1',
+        role: 'fix',
+        model: 'beta-1',
+        tool: 'opencode',
+        agent: null,
+        variant: null,
+        seatIndex: 0,
+      },
+    } as unknown as AttemptRecord;
+
+    // The assignment names an agent, the seat names none, and the assignment
+    // is too long to read: the seat is refused, exactly as a readable
+    // assignment naming an agent refuses it.
+    expect(fixSeatForDispatch(attempt, {
+      modelAssignment: { seatTool: 'opencode', agent: 'a'.repeat(257) },
+    }, types.isProxy)).toEqual({ kind: 'refused', detail: 'seat-not-expressible' });
+
+    // An over-long seat agent name leaves the decision to the dispatch-time comparison: the
+    // tools match and the seat names an agent, so the seat is dispatched, not refused early.
+    const longAgent = {
+      ...attempt,
+      seatPlan: {
+        ...attempt.seatPlan,
+        fix: [{ id: 'fx1', model: 'beta-1', tool: 'opencode', agent: 'a'.repeat(257) }],
+      },
+      seatSelection: { ...attempt.seatSelection!, agent: 'a'.repeat(257) },
+    } as unknown as AttemptRecord;
+    expect(fixSeatForDispatch(longAgent, {
+      modelAssignment: { seatTool: 'opencode', agent: 'lane' },
+    }, types.isProxy)).toMatchObject({ kind: 'seat' });
+    // ... and an over-long seat agent in a run on another tool is still refused by that comparison.
+    expect(fixSeatForDispatch(longAgent, {
+      modelAssignment: { seatTool: 'agy', agent: 'lane' },
+    }, types.isProxy)).toEqual({ kind: 'refused', detail: 'seat-not-expressible' });
+
+    // The same seat under a readable assignment that names no agent is the
+    // one seat this run can dispatch.
+    expect(fixSeatForDispatch(attempt, {
+      modelAssignment: { seatTool: 'opencode' },
+    }, types.isProxy)).toMatchObject({ kind: 'seat' });
+  });
+});
 
 describe('worktreeRecoveryPatchInputsValid', () => {
   it('accepts valid absolute normalised worktree path and safe attempt id', () => {
