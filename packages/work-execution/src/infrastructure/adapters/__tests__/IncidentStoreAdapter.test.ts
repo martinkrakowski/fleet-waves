@@ -74,31 +74,61 @@ describe('IncidentStoreAdapter', () => {
     expect(mode).toBe(0o600);
   });
 
-  it('concurrent append preserves every record under doctor.lock without interleaving', async () => {
-    const adapter = new IncidentStoreAdapter({ stateDir, lockTimeoutMs: 2_000 });
+  it('concurrent append preserves every record under doctor.lock without interleaving, across rotations', async () => {
+    const probe = JSON.stringify(makeRecord({ summary: 'concurrent-00', detail: 'detail-00' })).length + 1;
+    const adapter = new IncidentStoreAdapter({ stateDir, lockTimeoutMs: 5_000, maxFileBytes: probe * 3 + 8 });
     const records = Array.from({ length: 20 }, (_, index) =>
-      makeRecord({ summary: `concurrent-${index}`, detail: `detail-${index}` }),
+      makeRecord({ summary: `concurrent-${String(index).padStart(2, '0')}`, detail: `detail-${String(index).padStart(2, '0')}` }),
     );
 
     const results = await Promise.all(records.map((record) => adapter.appendIncident(record)));
     expect(results.every((result) => result.outcome === 'appended')).toBe(true);
+
+    const names = await fs.readdir(sentinelDir);
+    const sealed = names.filter((name) => /^incidents\.jsonl\.\d+$/.test(name));
+    expect(sealed.length).toBeGreaterThanOrEqual(1);
 
     const listed = await adapter.listIncidents({});
     expect(listed.outcome).toBe('listed');
     if (listed.outcome !== 'listed') {
       return;
     }
-    expect(listed.incidents).toHaveLength(records.length);
-    expect(new Set(listed.incidents.map((record) => record.summary))).toEqual(
-      new Set(records.map((record) => record.summary)),
-    );
+    const summaries = listed.incidents.map((record) => record.summary);
+    expect(summaries).toHaveLength(records.length);
+    expect(new Set(summaries).size).toBe(records.length);
+    expect(new Set(summaries)).toEqual(new Set(records.map((record) => record.summary)));
 
-    const raw = await fs.readFile(activePath, 'utf8');
-    const lines = raw.split('\n').filter((line) => line.length > 0);
-    expect(lines).toHaveLength(records.length);
-    for (const line of lines) {
-      expect(() => JSON.parse(line) as unknown).not.toThrow();
+    for (const name of ['incidents.jsonl', ...sealed]) {
+      const raw = await fs.readFile(join(sentinelDir, name), 'utf8');
+      for (const line of raw.split('\n').filter((entry) => entry.length > 0)) {
+        expect(() => JSON.parse(line) as unknown).not.toThrow();
+      }
     }
+  });
+
+  it('an append succeeds while a list is still reading a slow sealed segment', async () => {
+    const probe = JSON.stringify(makeRecord({ summary: 'row-0' })).length + 1;
+    const adapter = new IncidentStoreAdapter({ stateDir, maxFileBytes: probe + 8, lockTimeoutMs: 60 });
+    for (let index = 0; index < 4; index += 1) {
+      await expect(adapter.appendIncident(makeRecord({ summary: `row-${index}` }))).resolves.toEqual({ outcome: 'appended' });
+    }
+    const original = fs.open.bind(fs);
+    let slowReads = 0;
+    const spy = vi.spyOn(fs, 'open').mockImplementation((async (...args: Parameters<typeof fs.open>) => {
+      if (/incidents\.jsonl\.\d+$/.test(String(args[0]))) {
+        slowReads += 1;
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      return await (original as (...a: unknown[]) => Promise<unknown>)(...args);
+    }) as unknown as typeof fs.open);
+    const listing = adapter.listIncidents({});
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const appended = await adapter.appendIncident(makeRecord({ summary: 'row-4' }));
+    const listed = await listing;
+    spy.mockRestore();
+    expect(appended).toEqual({ outcome: 'appended' });
+    expect(slowReads).toBeGreaterThan(0);
+    expect(listed.outcome === 'listed' && listed.incidents.slice(0, 4).map((row) => row.summary)).toEqual(['row-0', 'row-1', 'row-2', 'row-3']);
   });
 
   it('lists under doctor.lock: a held lock makes the listing unavailable, never a partial list', async () => {

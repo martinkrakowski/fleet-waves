@@ -73,6 +73,8 @@ export const INCIDENT_RECORD_KEYS: readonly string[] = [
   'counts',
 ];
 
+/** A listing retakes its snapshot at most this many times when a sealed segment no longer matches the index. */
+const LIST_SNAPSHOT_ATTEMPTS = 3;
 const DIRECTORY_NAME = 'sentinel';
 const FILE_NAME = 'incidents.jsonl';
 const INDEX_FILE_NAME = 'incidents.index.json';
@@ -111,6 +113,10 @@ type FileBytes =
   | { readonly kind: 'absent' }
   | { readonly kind: 'too-large' }
   | { readonly kind: 'bytes'; readonly bytes: Buffer };
+
+type ListSnapshot =
+  | { readonly kind: 'result'; readonly result: ListIncidentsResult }
+  | { readonly kind: 'snapshot'; readonly segments: readonly SegmentMetadata[]; readonly active: FileBytes };
 
 type ParsedJsonl =
   | {
@@ -450,9 +456,12 @@ export class IncidentStoreAdapter implements IncidentStorePort {
   }
 
   /**
-   * A listing reads the index, the directory, every sealed segment and the active file; a rotation between those reads would
-   * return an incomplete list as `listed`. So a file-backed listing holds the same lock as an append. A held lock past the
-   * timeout is an unreadable store, never a partial list. With no state directory yet there is nothing to rotate.
+   * A listing needs a consistent view of the index, the directory and the active file: a rotation between those reads would
+   * return an incomplete list as `listed`. So those three are read under the same lock as an append, and only those: a sealed
+   * segment never changes after it is sealed, so the segments are read after the lock is released (a long read cannot make an
+   * append time out). A segment that is missing or differs from the index by then is a stale snapshot: the snapshot is taken
+   * again, a bounded number of times, and the last answer stands. A held lock past the timeout is an unreadable store, never a
+   * partial list. With no state directory yet there is nothing to rotate.
    */
   private async listLocked(): Promise<ListIncidentsResult> {
     const lockPath = this.lockPath;
@@ -467,11 +476,80 @@ export class IncidentStoreAdapter implements IncidentStorePort {
         ? { outcome: 'listed', incidents: [] }
         : { outcome: 'unreadable', reasonCode: 'store-unreadable' };
     }
-    try {
-      return await withFileLock(lockPath, async () => await this.listFromFile(), { timeoutMs: this.lockTimeoutMs });
-    } catch {
-      return { outcome: 'unreadable', reasonCode: 'store-unreadable' };
+    let last: ListIncidentsResult = { outcome: 'unreadable', reasonCode: 'store-unreadable' };
+    for (let attempt = 0; attempt < LIST_SNAPSHOT_ATTEMPTS; attempt += 1) {
+      try {
+        const snapshot = await withFileLock(lockPath, async () => await this.snapshotForList(), {
+          timeoutMs: this.lockTimeoutMs,
+        });
+        if (snapshot.kind === 'result') {
+          return snapshot.result;
+        }
+        const outcome = await this.assembleList(snapshot);
+        if (outcome.kind === 'done') {
+          return outcome.result;
+        }
+        last = outcome.result;
+      } catch {
+        return { outcome: 'unreadable', reasonCode: 'store-unreadable' };
+      }
     }
+    return last;
+  }
+
+  /** Under the lock: the index, the directory and the active file, read once. */
+  private async snapshotForList(): Promise<ListSnapshot> {
+    const target = this.target;
+    if (target === null) {
+      return { kind: 'result', result: { outcome: 'unreadable', reasonCode: 'store-unreadable' } };
+    }
+    const indexState = await this.readIndexState();
+    if (indexState.kind === 'malformed') {
+      return { kind: 'result', result: { outcome: 'unreadable', reasonCode: 'malformed-index' } };
+    }
+    if (indexState.kind === 'too-large') {
+      return { kind: 'result', result: { outcome: 'unreadable', reasonCode: 'store-too-large' } };
+    }
+    const segments =
+      indexState.recoveredSegment === null ? indexState.segments : [...indexState.segments, indexState.recoveredSegment];
+    const active = await this.readBounded(target);
+    if (active.kind === 'too-large') {
+      return { kind: 'result', result: { outcome: 'unreadable', reasonCode: 'store-too-large' } };
+    }
+    return { kind: 'snapshot', segments, active };
+  }
+
+  /** Outside the lock: the sealed segments of a snapshot, then its active rows. `retry` means the snapshot went stale. */
+  private async assembleList(
+    snapshot: Extract<ListSnapshot, { kind: 'snapshot' }>,
+  ): Promise<{ kind: 'done' | 'retry'; result: ListIncidentsResult }> {
+    const target = this.target;
+    if (target === null) {
+      return { kind: 'done', result: { outcome: 'unreadable', reasonCode: 'store-unreadable' } };
+    }
+    const incidents: IncidentRecord[] = [];
+    for (const segment of snapshot.segments) {
+      const file = await this.readBounded(join(dirname(target), segment.fileName));
+      if (file.kind === 'too-large') {
+        return { kind: 'done', result: { outcome: 'unreadable', reasonCode: 'store-too-large' } };
+      }
+      if (file.kind === 'absent' || file.bytes.length !== segment.bytes) {
+        return { kind: 'retry', result: { outcome: 'unreadable', reasonCode: 'malformed-index' } };
+      }
+      const parsed = this.parseJsonl(file.bytes);
+      if (!parsed.ok || parsed.trailingBytes > 0) {
+        return { kind: 'done', result: { outcome: 'unreadable', reasonCode: 'malformed-row' } };
+      }
+      incidents.push(...parsed.rows);
+    }
+    if (snapshot.active.kind === 'bytes') {
+      const parsed = this.parseJsonl(snapshot.active.bytes);
+      if (!parsed.ok) {
+        return { kind: 'done', result: { outcome: 'unreadable', reasonCode: 'malformed-row' } };
+      }
+      incidents.push(...parsed.rows);
+    }
+    return { kind: 'done', result: { outcome: 'listed', incidents } };
   }
 
   private appendInMemory(record: IncidentRecord, line: Buffer): AppendIncidentResult {
@@ -614,56 +692,6 @@ export class IncidentStoreAdapter implements IncidentStorePort {
         return { outcome: 'refused', reasonCode: 'lock-timeout' };
       }
       return { outcome: 'refused', reasonCode: 'store-unreadable' };
-    }
-  }
-
-  private async listFromFile(): Promise<ListIncidentsResult> {
-    const target = this.target;
-    if (target === null) {
-      return { outcome: 'unreadable', reasonCode: 'store-unreadable' };
-    }
-    try {
-      const indexState = await this.readIndexState();
-      if (indexState.kind === 'malformed') {
-        return { outcome: 'unreadable', reasonCode: 'malformed-index' };
-      }
-      if (indexState.kind === 'too-large') {
-        return { outcome: 'unreadable', reasonCode: 'store-too-large' };
-      }
-      const segments =
-        indexState.recoveredSegment === null
-          ? indexState.segments
-          : [...indexState.segments, indexState.recoveredSegment];
-      const incidents: IncidentRecord[] = [];
-      for (const segment of segments) {
-        const file = await this.readBounded(join(dirname(target), segment.fileName));
-        if (file.kind === 'too-large') {
-          return { outcome: 'unreadable', reasonCode: 'store-too-large' };
-        }
-        if (file.kind === 'absent' || file.bytes.length !== segment.bytes) {
-          return { outcome: 'unreadable', reasonCode: 'malformed-index' };
-        }
-        const parsed = this.parseJsonl(file.bytes);
-        if (!parsed.ok || parsed.trailingBytes > 0) {
-          return { outcome: 'unreadable', reasonCode: 'malformed-row' };
-        }
-        incidents.push(...parsed.rows);
-      }
-      const active = await this.readBounded(target);
-      if (active.kind === 'too-large') {
-        return { outcome: 'unreadable', reasonCode: 'store-too-large' };
-      }
-      if (active.kind === 'absent') {
-        return { outcome: 'listed', incidents };
-      }
-      const parsed = this.parseJsonl(active.bytes);
-      if (!parsed.ok) {
-        return { outcome: 'unreadable', reasonCode: 'malformed-row' };
-      }
-      incidents.push(...parsed.rows);
-      return { outcome: 'listed', incidents };
-    } catch {
-      return { outcome: 'unreadable', reasonCode: 'store-unreadable' };
     }
   }
 
