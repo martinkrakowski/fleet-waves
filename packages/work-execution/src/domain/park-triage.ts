@@ -12,10 +12,9 @@
  * Hostile input: the findings, the owned paths and the refuted ids are each
  * read ONCE through `snapshotPlainData` with fixed limits, and only those
  * frozen copies are interpreted. A getter is never run (an accessor reads as
- * absent), a Proxy is refused before any other operation when the caller passes
- * a detector, a hole, a wrong primitive, a non-array and an over-long input
- * are typed refusals, and every refusal answers `unknown` — never a throw and
- * never a success.
+ * absent), a Proxy is refused before any reflection trap runs, a hole, a wrong
+ * primitive, a non-array and an over-long input are typed refusals, and every
+ * refusal answers `unknown` — never a throw and never a success.
  *
  * Cost bound: three snapshots (at most `PARK_FINDINGS_MAX_COUNT` findings of
  * five bounded fields, at most 64 owned paths, at most 256 refuted ids), one
@@ -130,14 +129,6 @@ const REFUTED_IDS_LIMITS: PlainDataLimits = Object.freeze({
   maxStringLength: 128,
 });
 
-/**
- * The detector used when the caller passes none: without one nothing could
- * vouch that the input is not a Proxy, so the snapshot reads it as the plain
- * data it looks like. A hostile Proxy (a revoked one, or one whose trap
- * throws) is refused by the snapshot itself either way.
- */
-const NEVER_A_PROXY: IsProxy = () => false;
-
 const TRIAGE_ROBUSTNESS: ParkTriageResult = Object.freeze({ kind: 'robustness' });
 const TRIAGE_TRUE_BLOCKER: ParkTriageResult = Object.freeze({ kind: 'true-blocker' });
 const TRIAGE_DISPUTE: ParkTriageResult = Object.freeze({ kind: 'dispute' });
@@ -186,7 +177,9 @@ function readFinding(value: unknown): ReadFinding {
 
 /** The findings of the input, read once through the bounded snapshot. */
 function readFindings(value: unknown, detector: IsProxy): FindingsRead {
-  if (!Array.isArray(value) || value.length === 0) {
+  // Do not read `length` before the snapshot: on a Proxy that would run its
+  // `get` trap before the detector can refuse the value.
+  if (!Array.isArray(value)) {
     return { state: 'unreadable' };
   }
   const snapshot = snapshotPlainData(value, detector, FINDINGS_LIMITS);
@@ -303,25 +296,27 @@ function classifyFindings(findings: readonly ReadFinding[], owned: readonly stri
  * robustness-shaped is a `robustness`; findings that are only minor or nit
  * leave the answer `unknown`.
  *
- * `isProxy` is the caller's Proxy detector (`types.isProxy` in production).
- * Without one the snapshot reads the input as the plain data it looks like; a
- * hostile Proxy is refused either way and answers `unknown`. The answer never
- * throws.
+ * `isProxy` is the caller's required Proxy detector (`types.isProxy` in
+ * production). There is no default: without a trusted detector the input
+ * cannot be shown to hold no Proxy, so the answer is `unknown` before the
+ * input is read. The answer never throws.
  */
-export function triageParkFindings(input: ParkTriageInput, isProxy?: IsProxy): ParkTriageResult {
+export function triageParkFindings(input: ParkTriageInput, isProxy: IsProxy): ParkTriageResult {
   try {
-    const detector = typeof isProxy === 'function' ? isProxy : NEVER_A_PROXY;
+    if (typeof isProxy !== 'function') {
+      return TRIAGE_UNKNOWN;
+    }
     if (input.citationCleared === true) {
       return TRIAGE_DISPUTE;
     }
-    const findings = readFindings(input.findings, detector);
+    const findings = readFindings(input.findings, isProxy);
     if (findings.state === 'unreadable') {
       return TRIAGE_UNKNOWN;
     }
-    if (isDispute(findings.findings, input.refutedFindingIds, detector)) {
+    if (isDispute(findings.findings, input.refutedFindingIds, isProxy)) {
       return TRIAGE_DISPUTE;
     }
-    const owned = readOwnedPaths(input.ownedPaths, detector);
+    const owned = readOwnedPaths(input.ownedPaths, isProxy);
     if (owned.state === 'malformed') {
       return TRIAGE_UNKNOWN;
     }
