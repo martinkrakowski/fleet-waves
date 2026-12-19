@@ -118,21 +118,50 @@ export interface ConductedFixtureOptions {
    */
   readonly autoMerge?: boolean;
   /**
-   * Q5a: when set, each entry short-circuits the corresponding forge read.
-   * Entries are consumed in order; every later read succeeds normally.
-   * - `timeout`: the forge read answers `{ exitCode: null, stdout: '', stderr: '', error: 'timeout' }`.
-   * - `http-429` / `http-5xx`: the forge read answers a non-zero exit with the status on stderr.
-   * - `malformed`: the forge read answers exit 0 with a truncated JSON body.
+   * Scripted one-shot forge outages: each entry answers one forge read of the
+   * run (the registration reads of the open pull requests are never counted),
+   * in order; every later read answers normally. See {@link OutageKind}.
    */
-  readonly forgeOutages?: readonly ('timeout' | 'http-429' | 'http-5xx' | 'malformed')[];
+  readonly forgeOutages?: readonly OutageKind[];
   /**
-   * Q5a: when set, each entry short-circuits the corresponding review verdict.
-   * Entries are consumed in order; every later review passes normally.
-   * - `timeout`: the review answers `{ exitCode: null, stdout: '', stderr: '', error: 'timeout' }`.
-   * - `http-429` / `http-5xx`: the review answers a non-zero exit with the status on stderr.
-   * - `malformed`: the review answers exit 0 with a truncated JSON body.
+   * Scripted one-shot review transport outages: each entry answers one review
+   * dispatch (the `--wait` probe is never counted), in order; every later
+   * review answers with its verdict. See {@link OutageKind}.
    */
-  readonly reviewOutages?: readonly ('timeout' | 'http-429' | 'http-5xx' | 'malformed')[];
+  readonly reviewOutages?: readonly OutageKind[];
+}
+
+/**
+ * One scripted outage: on a forge read `timeout` is a rejected call (the subprocess runner
+ * rejects when its child is killed at the deadline), `http-429` and
+ * `http-5xx` are a non-zero exit with the status on stderr, `malformed` is
+ * exit 0 with a truncated JSON body.
+ */
+export type OutageKind = 'timeout' | 'http-429' | 'http-5xx' | 'malformed';
+
+/** True for a forge read of the run's own pull request (not a registration or pass-level scan). */
+export function isRunForgeRead(args: readonly string[]): boolean {
+  if (args[0] === 'pr') {
+    return args[1] === 'view' ? !args.includes('files,changedFiles') : args[1] === 'checks';
+  }
+  if (args[0] === 'api' && typeof args[1] === 'string') {
+    return args[1].includes('/commits/') || (args[1] === 'graphql' && args.join(' ').includes('reviewThreads'));
+  }
+  return false;
+}
+
+/** The answer of one scripted forge outage; `timeout` rejects with a fixed message. */
+function outageAnswer(kind: OutageKind): { exitCode: number; stdout: string; stderr: string } {
+  switch (kind) {
+    case 'timeout':
+      throw new Error('scripted outage: timeout');
+    case 'http-429':
+      return { exitCode: 1, stdout: '', stderr: 'gh: HTTP 429: rate limit exceeded' };
+    case 'http-5xx':
+      return { exitCode: 1, stdout: '', stderr: 'gh: HTTP 503: service unavailable' };
+    case 'malformed':
+      return { exitCode: 0, stdout: '{"number":7,"state":"OP', stderr: '' };
+  }
 }
 
 export interface CliRunResult {
@@ -227,6 +256,16 @@ export interface ConductedFixture extends E2eFixture {
    * the production forge read port.
    */
   readonly setOpenPullRequests: (pullRequests: Readonly<Record<number, readonly string[]>>) => void;
+  /**
+   * The argument lists of every forge read the conductor's forge ports made so
+   * far (the `gh` stub on PATH records its own calls separately), and the
+   * count of review dispatches, the `--wait` probe excluded.
+   */
+  readonly forgeReadCalls: () => readonly (readonly string[])[];
+  readonly reviewDispatchCount: () => number;
+  /** How many scripted forge and review outages have been answered so far. */
+  readonly forgeOutagesServed: () => number;
+  readonly reviewOutagesServed: () => number;
   /** PT1ca: run one CLI command (e.g. `work-order held`) over the current runtime. */
   readonly runCommand: (argv: readonly string[]) => Promise<CliRunResult>;
   /**
@@ -668,11 +707,8 @@ function makeForgeGhRunner(
      * the overlap check is never skipped.
      */
     readonly openPullRequests?: Map<number, readonly string[]>;
-    /**
-     * Q5a: when set, each entry short-circuits the corresponding forge read.
-     * Entries are consumed in order; every later read succeeds normally.
-     */
-    readonly forgeOutages?: readonly ('timeout' | 'http-429' | 'http-5xx' | 'malformed')[];
+    /** Scripted one-shot outages for the forge reads after registration. */
+    readonly forgeOutages?: readonly OutageKind[];
   } = {},
 ) {
   const calls: string[][] = [];
@@ -682,22 +718,16 @@ function makeForgeGhRunner(
   let forgeOutageIndex = 0;
   const forgeOutages = options.forgeOutages ?? [];
   const forgeGhRunner = async (args: readonly string[]) => {
-    // Q5a: short-circuit on forge outage before any existing answer.
-    if (forgeOutageIndex < forgeOutages.length) {
-      const outage = forgeOutages[forgeOutageIndex];
-      forgeOutageIndex += 1;
-      if (outage === 'timeout') {
-        return { exitCode: -1, stdout: '', stderr: '', error: 'timeout' };
-      }
-      if (outage === 'http-429' || outage === 'http-5xx') {
-        const code = outage === 'http-5xx' ? 500 : 429;
-        return { exitCode: code, stdout: '', stderr: `${outage}` };
-      }
-      if (outage === 'malformed') {
-        return { exitCode: 0, stdout: 'truncated', stderr: '' };
-      }
-    }
     calls.push([...args]);
+    // A scripted outage answers one of the run's own forge reads in order: the
+    // pull request view and checks, the commit status and the review-thread
+    // read. The registration reads of the open pull requests and the
+    // pass-level scans are never counted.
+    if (isRunForgeRead(args) && forgeOutageIndex < forgeOutages.length) {
+      const outage = forgeOutages[forgeOutageIndex] as OutageKind;
+      forgeOutageIndex += 1;
+      return outageAnswer(outage);
+    }
     // PT1ca: the open-PR list read (`gh api --paginate .../pulls?state=open&base=... --jq ...`),
     // one jq-shaped JSON object per line, as the adapter parses it.
     if (
@@ -787,7 +817,23 @@ function makeForgeGhRunner(
     }
     return { exitCode: 0, stdout: '[]', stderr: '' };
   };
-  return { calls, forgeGhRunner };
+  return { calls, forgeGhRunner, outagesServed: () => forgeOutageIndex };
+}
+
+/**
+ * The answer of one scripted review transport outage: a `timeout` is the spawn
+ * result of a child that ran out of its wall-clock budget.
+ */
+function reviewOutageAnswer(kind: OutageKind): {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut?: boolean;
+} {
+  if (kind === 'timeout') {
+    return { exitCode: null, stdout: '', stderr: '', timedOut: true };
+  }
+  return outageAnswer(kind);
 }
 
 /** The fake review transport: exit 0, one step_start event, then the verdict text part. */
@@ -822,7 +868,7 @@ export function reviewPassTextFor(args: readonly string[]): string {
   return '```json\n' + JSON.stringify({ verdict: 'PASS', findings }) + '\n```';
 }
 
-function makeReviewSpawn(verdicts: readonly ('PASS' | 'FAIL')[], reviewOutages: readonly ('timeout' | 'http-429' | 'http-5xx' | 'malformed')[] = []) {
+function makeReviewSpawn(verdicts: readonly ('PASS' | 'FAIL')[], reviewOutages: readonly OutageKind[] = []) {
   const calls: Array<{ file: string; args: readonly string[] }> = [];
   let index = 0;
   let reviewOutageIndex = 0;
@@ -830,25 +876,14 @@ function makeReviewSpawn(verdicts: readonly ('PASS' | 'FAIL')[], reviewOutages: 
     calls.push({ file, args });
     // RV4: the transport probes the seat with `ocm-run --wait --dir` before it
     // dispatches a review. Real ocm-run exits 0 when nothing runs there; the
-    // probe is not a review, so it consumes no verdict and, Q5a, no outage.
+    // probe is not a review, so it consumes no verdict and no scripted outage.
     if (args[0] === '--wait') {
       return { exitCode: 0, stdout: '', stderr: '' };
     }
-    // Q5a: short-circuit on review outage after the --wait probe so the probe
-    // never consumes an outage.
     if (reviewOutageIndex < reviewOutages.length) {
-      const outage = reviewOutages[reviewOutageIndex];
+      const outage = reviewOutages[reviewOutageIndex] as OutageKind;
       reviewOutageIndex += 1;
-      if (outage === 'timeout') {
-        return { exitCode: null, stdout: '', stderr: '', error: 'timeout' };
-      }
-      if (outage === 'http-429' || outage === 'http-5xx') {
-        const code = outage === 'http-5xx' ? 500 : 429;
-        return { exitCode: code, stdout: '', stderr: `${outage}` };
-      }
-      if (outage === 'malformed') {
-        return { exitCode: 0, stdout: 'truncated', stderr: '' };
-      }
+      return reviewOutageAnswer(outage);
     }
     const verdict = verdicts[index] ?? 'PASS';
     index += 1;
@@ -862,7 +897,7 @@ function makeReviewSpawn(verdicts: readonly ('PASS' | 'FAIL')[], reviewOutages: 
       stderr: '',
     };
   };
-  return { calls, reviewSpawn };
+  return { calls, reviewSpawn, outagesServed: () => reviewOutageIndex };
 }
 
 /**
@@ -1529,6 +1564,10 @@ export async function startConductedFixture(
       makeFixPlacementFail,
       markPullRequestMerged,
       setOpenPullRequests,
+      forgeReadCalls: () => gh.calls.map((call) => [...call]),
+      reviewDispatchCount: () => review.calls.filter((call) => call.args[0] !== '--wait').length,
+      forgeOutagesServed: () => gh.outagesServed(),
+      reviewOutagesServed: () => review.outagesServed(),
       runCommand,
       settleQueueEntry,
       rebuildRuntime,
