@@ -109,6 +109,20 @@ type Called<T> =
   | { readonly kind: 'invalid-clock' }
   | { readonly kind: 'failed'; readonly timedOut: boolean };
 
+/** A queued notice and whether it announces a recovery (whose attention item is already cleared). */
+interface PendingNotice {
+  readonly notification: DoctorNotification;
+  readonly recovered: boolean;
+}
+
+/** The fixed time kept back from the pass budget for the last save and the queued notices. */
+const FINISH_RESERVE_MS = 5000;
+
+/** The deadline of the closing step: the pass deadline plus its own small reserve. */
+function reserveDeadline(deadlineIso: string): string {
+  return new Date(Date.parse(deadlineIso) + FINISH_RESERVE_MS).toISOString();
+}
+
 interface AdvisoryPass {
   readonly validated: ValidatedRequest;
   readonly counters: Counters;
@@ -119,7 +133,7 @@ interface AdvisoryPass {
   findingsRead: boolean;
   findingsUnavailable: boolean;
   recentFindings: readonly unknown[] | null;
-  readonly pendingNotifications: DoctorNotification[];
+  readonly pendingNotifications: PendingNotice[];
 }
 
 type AdvisoryStop =
@@ -141,6 +155,8 @@ class Counters {
   notifyFailures = 0;
   findingsLogUnavailable = false;
   advisoryStoreUnavailable = false;
+  /** A throw inside the pass loop: counted for the exit code only, not part of the answer's counts. */
+  internalFailures = 0;
   constructor(
     readonly unknownCount: number,
     readonly advisoryEnabled = false,
@@ -169,7 +185,8 @@ class Counters {
       this.findingsFailures === 0 &&
       this.notifyFailures === 0 &&
       !this.findingsLogUnavailable &&
-      !this.advisoryStoreUnavailable
+      !this.advisoryStoreUnavailable &&
+      this.internalFailures === 0
     );
   }
 }
@@ -381,33 +398,63 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       recentFindings: null,
       pendingNotifications: [],
     };
-    for (const result of validated.results) {
-      const stopped = await this.handleAdvisoryResult(pass, result);
-      if (stopped !== null) {
-        // Every exit keeps what was done: a record changed before the stop is saved when it can be.
-        if (pass.dirty && !pass.counters.advisoryStoreUnavailable) {
-          await this.saveAdvisoryRecords(pass);
+    let outcome: DiagnoseInvariantFailureResult | null = null;
+    try {
+      for (const result of validated.results) {
+        outcome = await this.handleAdvisoryResult(pass, result);
+        if (outcome !== null) {
+          break;
         }
-        return stopped;
       }
+    } catch {
+      // A throw is one more way out of the loop, not a way out of the pass: the closing step still runs.
+      counters.internalFailures += 1;
     }
+    return this.finishAdvisoryPass(pass, outcome);
+  }
 
-    if (pass.dirty || pass.finalSaveRequired) {
-      const saved = await this.saveAdvisoryRecords(pass);
-      if (saved.kind === 'stop') {
-        return saved.result;
-      }
-      if (saved.kind !== 'ok') {
-        return this.finish(counters);
+  /**
+   * The ONE way out of an advisory pass after its first side effect, whatever ended the loop (every
+   * result handled, the budget, a refused clock, a model timeout, a stop from a port, a throw or a
+   * conflicting save). In this order: save the changed records (unless the store is unavailable);
+   * send every queued notice whose record was saved; then answer the reason. The save and the
+   * notices run inside their own small reserve past the pass deadline, so a budget that ended the
+   * loop does not lose them.
+   *
+   * A notice that cannot be sent stays visible: an opening or an escalation has its attention item
+   * (raised before the notice was queued, and carrying the finding); a recovery has no item left
+   * (it was cleared), so the unsent notice raises the item again with a summary that says the
+   * recovery notice is owed. Nothing is stored on the record for this: the stored shape is unchanged.
+   */
+  private async finishAdvisoryPass(
+    pass: AdvisoryPass,
+    outcome: DiagnoseInvariantFailureResult | null,
+  ): Promise<DiagnoseInvariantFailureResult> {
+    const closing = reserveDeadline(pass.validated.deadlineIso);
+    let recordsSaved = !pass.dirty && !pass.finalSaveRequired;
+    if (!recordsSaved && !pass.counters.advisoryStoreUnavailable) {
+      recordsSaved = (await this.saveAdvisoryRecords(pass, closing)).kind === 'ok';
+    }
+    if (recordsSaved) {
+      for (const notice of pass.pendingNotifications) {
+        const sent = await this.notifyAdvisory(pass, notice.notification, closing);
+        if (!sent && notice.recovered) {
+          await this.raiseAdvisoryAttention(
+            pass,
+            notice.notification.invariantId as InvariantId,
+            `${notice.notification.invariantId}: recovered; the recovery notice could not be sent.`,
+            closing,
+          );
+        }
       }
     }
-    for (const notification of pass.pendingNotifications) {
-      const stopped = await this.notifyAdvisory(pass, notification);
-      if (stopped !== null) {
-        return stopped;
-      }
+    pass.pendingNotifications.length = 0;
+    if (outcome === null || outcome.outcome === 'completed') {
+      return this.finish(pass.counters);
     }
-    return this.finish(counters);
+    return outcome.outcome === 'budget-exhausted'
+      ? { outcome: 'budget-exhausted', exitCode: 1, ...pass.counters.snapshot() }
+      : outcome;
   }
 
   /** Fails closed with attention only: an unreadable store never notifies every pass. */
@@ -510,10 +557,8 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     }
     pass.counters.recovered += 1;
     pass.pendingNotifications.push({
-      projectId: pass.validated.projectId,
-      invariantId,
-      action: 'none',
-      escalated: false,
+      notification: { projectId: pass.validated.projectId, invariantId, action: 'none', escalated: false },
+      recovered: true,
     });
     return null;
   }
@@ -746,10 +791,8 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     }
     if (stored.ok && (opening || escalated)) {
       pass.pendingNotifications.push({
-        projectId: pass.validated.projectId,
-        invariantId: result.id,
-        action,
-        escalated,
+        notification: { projectId: pass.validated.projectId, invariantId: result.id, action, escalated },
+        recovered: false,
       });
     }
     return null;
@@ -799,9 +842,12 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
   }
 
   /** Saves all advisory records with the latest revision obtained in this pass. */
-  private async saveAdvisoryRecords(pass: AdvisoryPass): Promise<AdvisorySave> {
+  private async saveAdvisoryRecords(
+    pass: AdvisoryPass,
+    deadlineIso: string = pass.validated.deadlineIso,
+  ): Promise<AdvisorySave> {
     const store = this.deps.advisoryStore;
-    const saved = await this.call(pass.validated.deadlineIso, () => {
+    const saved = await this.call(deadlineIso, () => {
       if (store === undefined || typeof store.save !== 'function') {
         throw new Error('advisory store unavailable');
       }
@@ -833,6 +879,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     pass: AdvisoryPass,
     invariantId: InvariantId,
     summary: string,
+    deadlineIso: string = pass.validated.deadlineIso,
   ): Promise<AdvisoryStop> {
     const body: DoctorAttentionBody = {
       projectId: pass.validated.projectId,
@@ -841,7 +888,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       workOrderId: null,
       summary,
     };
-    const raised = await this.call(pass.validated.deadlineIso, () => this.deps.attention.recordAttention(body));
+    const raised = await this.call(deadlineIso, () => this.deps.attention.recordAttention(body));
     if (raised.kind === 'invalid-clock') {
       return { kind: 'stop', result: refuse('invalid-clock') };
     }
@@ -893,22 +940,18 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
   private async notifyAdvisory(
     pass: AdvisoryPass,
     notification: DoctorNotification,
-  ): Promise<DiagnoseInvariantFailureResult | null> {
+    deadlineIso: string = pass.validated.deadlineIso,
+  ): Promise<boolean> {
     const notifier = this.deps.notifier;
     if (notifier === undefined || typeof notifier.notify !== 'function') {
-      return null;
+      return true;
     }
-    const sent = await this.call(pass.validated.deadlineIso, () => notifier.notify!(notification));
-    if (sent.kind === 'invalid-clock') {
-      return refuse('invalid-clock');
+    const sent = await this.call(deadlineIso, () => notifier.notify!(notification));
+    if (sent.kind === 'ok' && isRecord(sent.value) && sent.value.outcome === 'sent') {
+      return true;
     }
-    if (sent.kind === 'exhausted') {
-      return { outcome: 'budget-exhausted', exitCode: 1, ...pass.counters.snapshot() };
-    }
-    if (sent.kind === 'failed' || !isRecord(sent.value) || sent.value.outcome !== 'sent') {
-      pass.counters.notifyFailures += 1;
-    }
-    return null;
+    pass.counters.notifyFailures += 1;
+    return false;
   }
 
   private finish(counters: Counters): DiagnoseInvariantFailureResult {

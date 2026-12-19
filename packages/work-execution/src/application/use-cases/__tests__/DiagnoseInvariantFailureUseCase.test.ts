@@ -674,6 +674,8 @@ interface AdvisoryOptions {
   readonly store?: AdvisoryStorePort;
   /** Runs inside the attention clearance, before it answers: where a crash would fall. */
   readonly onClear?: () => void | Promise<void>;
+  /** Runs inside every attention raise, before it answers. */
+  readonly onAttention?: () => void | Promise<void>;
 }
 
 function advisoryHarness(options: AdvisoryOptions = {}): AdvisoryHarness {
@@ -700,6 +702,7 @@ function advisoryHarness(options: AdvisoryOptions = {}): AdvisoryHarness {
       async recordAttention(body) {
         calls.push('attention');
         attention.push(body);
+        await options.onAttention?.();
         return options.attentionOutcome === 'refused' ? { outcome: 'refused', reasonCode: 'x' } : { outcome: 'raised' };
       },
       ...(options.clearOutcome === 'missing'
@@ -968,6 +971,135 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
       expect(out).toMatchObject({ exitCode: 1, recovered: 0, attentionFailures: 1 });
       expect(await statesOf(store)).not.toBe('recovered');
     });
+  });
+
+  describe('one way out of the pass: each event kind at each exit keeps record, attention and notice in agreement', () => {
+    type Kind = 'opened' | 'escalated' | 'recovered';
+    type Exit = 'normal' | 'budget before the next result' | 'model timeout' | 'a throw' | 'a save conflict';
+    const KINDS: Kind[] = ['opened', 'escalated', 'recovered'];
+    const EXITS: Exit[] = ['normal', 'budget before the next result', 'model timeout', 'a throw', 'a save conflict'];
+    const LATE = new Date(Date.parse(DEADLINE) + 500).toISOString();
+
+    const openRequest = (extra: unknown[] = []) =>
+      advisoryRequest([result('INV1', 'fail', ['stalled=5']), ...extra], {
+        verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] },
+      });
+    const okRequest = (extra: unknown[] = []) => advisoryRequest([result('INV1', 'ok', ['stalled=0']), ...extra]);
+    const statesOf = async (store: AdvisoryStorePort): Promise<string> => {
+      const loaded = await store.load();
+      return loaded.outcome === 'loaded' ? loaded.records.map((record) => `${record.invariantId}:${record.state}`).join(',') : loaded.outcome;
+    };
+
+    async function scenario(kind: Kind, exit: Exit) {
+      const inner = new AdvisoryStoreAdapter();
+      let conflict = false;
+      const store: AdvisoryStorePort = {
+        load: () => inner.load(),
+        save: async (records, revision) => (conflict ? { outcome: 'conflict' } : inner.save(records, revision)),
+      };
+      let late = false;
+      // The clock runs late only inside the pass under test, never in the setup passes.
+      let armed = kind !== 'recovered';
+      const trip = () => {
+        if (armed && exit === 'budget before the next result') late = true;
+      };
+      const timeoutAnswer = exit === 'model timeout' ? ({ outcome: 'timeout' } as const) : undefined;
+      const badAnswer = { outcome: 'answered', answer: { category: 'x' } } as never;
+      const h = advisoryHarness({
+        store,
+        notifier: exit === 'a throw' ? 'throws' : 'ok',
+        clock: () => (late ? LATE : NOW),
+        onAttention: trip,
+        onClear: trip,
+        answer: timeoutAnswer ?? (kind === 'escalated' ? badAnswer : { outcome: 'answered', answer: GOOD_ANSWER }),
+      });
+      const extra = exit === 'budget before the next result' ? [result('INV2', 'ok', ['stalled=0'])] : [];
+      if (kind === 'recovered') {
+        // Opened by an earlier pass, then two ok passes; the pass under test is the third.
+        await h.useCase.diagnoseInvariantFailures(openRequest());
+        await h.useCase.diagnoseInvariantFailures(okRequest());
+        await h.useCase.diagnoseInvariantFailures(okRequest());
+        const before = { notified: h.notified.length, attention: h.attention.length };
+        if (exit === 'a save conflict') conflict = true;
+        late = false;
+        armed = true;
+        const out = await h.useCase.diagnoseInvariantFailures(okRequest(extra));
+        return { h, inner, out, before, kind };
+      }
+      if (exit === 'a save conflict') {
+        // The pre-diagnosis save works; the closing save conflicts.
+        let saves = 0;
+        const realSave = store.save;
+        (store as { save: AdvisoryStorePort['save'] }).save = async (records, revision) => {
+          saves += 1;
+          return saves >= 2 ? { outcome: 'conflict' } : realSave(records, revision);
+        };
+      }
+      const out = await h.useCase.diagnoseInvariantFailures(openRequest(extra));
+      return { h, inner, out, before: { notified: 0, attention: 0 }, kind };
+    }
+
+    const cells = KINDS.flatMap((kind) => EXITS.map((exit) => [kind, exit] as const));
+    it.each(cells)('%s at exit: %s', async (kind, exit) => {
+      const { h, inner, out, before } = await scenario(kind, exit);
+      const notices = h.notified.length - before.notified;
+      const states = await statesOf(inner);
+      const noticeOwedKind = kind === 'recovered';
+
+      if (kind === 'recovered') {
+        if (exit === 'a save conflict') {
+          // The recovery was not saved: nothing is cleared, no notice, the advisory is still active.
+          expect(states).not.toContain('recovered');
+          expect(h.cleared).toHaveLength(0);
+          expect(notices).toBe(0);
+          return;
+        }
+        expect(states).toContain('INV1:recovered');
+        expect(h.cleared).toHaveLength(1);
+        // The notice is sent once (in the reserve when the budget ended the loop); a throwing notifier
+        // is counted and leaves an attention item that says the recovery notice is owed.
+        expect(notices).toBe(1);
+        if (exit === 'a throw') {
+          expect(out).toMatchObject({ exitCode: 1, notifyFailures: 1 });
+          expect(h.attention.length - before.attention).toBe(1);
+          expect(JSON.stringify(h.attention[h.attention.length - 1])).toContain('recovery notice could not be sent');
+        } else {
+          expect(h.attention.length - before.attention).toBe(0);
+          expect(out).toMatchObject({ recovered: 1 });
+        }
+        if (exit === 'budget before the next result') {
+          expect(out).toMatchObject({ outcome: 'budget-exhausted' });
+        }
+      } else if (exit === 'a save conflict') {
+        // The record was saved before the model ran and the closing save conflicted: the attention
+        // item carries the finding and no notice goes out for an unsaved record.
+        expect(h.attention).toHaveLength(1);
+        expect(notices).toBe(0);
+        expect(out).toMatchObject({ advisoryStoreUnavailable: true });
+      } else {
+        expect(states).toContain('INV1:');
+        expect(states).not.toContain('recovered');
+        expect(h.attention).toHaveLength(1);
+        expect(notices).toBe(1);
+        const escalated = kind === 'escalated' || exit === 'model timeout';
+        expect((h.notified[h.notified.length - 1] as { escalated: boolean }).escalated).toBe(escalated);
+        if (exit === 'a throw') expect(out).toMatchObject({ exitCode: 1, notifyFailures: 1 });
+        if (exit === 'budget before the next result') expect(out).toMatchObject({ outcome: 'budget-exhausted' });
+      }
+      expect(noticeOwedKind || h.attention.length >= 1).toBe(true);
+
+      // None twice: the same pass again sends nothing more for an event that was already reported.
+      if (exit === 'normal' || exit === 'budget before the next result') {
+        const again = await advisoryHarnessReplay(h, kind);
+        expect(again).toBe(0);
+      }
+    });
+
+    async function advisoryHarnessReplay(h: AdvisoryHarness, kind: Kind): Promise<number> {
+      const sentBefore = h.notified.length;
+      await h.useCase.diagnoseInvariantFailures(kind === 'recovered' ? okRequest() : openRequest());
+      return h.notified.length - sentBefore;
+    }
   });
 
   it('fails closed when advisoryStore is unreadable or unwritable', async () => {
