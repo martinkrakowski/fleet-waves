@@ -12,7 +12,7 @@
  * `snapshot-conflict`, `halted`, `unknown-id`, `owner-hold`,
  * `run-not-stoppable`, `finding-not-open`, `lane-not-ready`, `lane-busy`,
  * `tier2-needs-fable-brief`, `park-handled-by-conductor`, `run-not-terminal`,
- * `run-not-parked`, `close-open-pr`, `cap-exceeded`. The first rule that
+ * `run-not-parked`, `close-open-pr`, `duplicate-proposal`, `cap-exceeded`. The first rule that
  * refuses a proposal sets its code, so a proposal carries exactly one code.
  * `shadow` and `act` decide the same way: shadow records what act would have
  * done.
@@ -42,7 +42,10 @@ import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 import type { OrchestratorProposal } from './orchestrator-proposal.js';
 import type { OrchestratorSnapshot, OrchestratorSource } from './orchestrator-snapshot.js';
 import {
+  ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES,
   ORCHESTRATOR_SNAPSHOT_FINDINGS_MAX,
+  ORCHESTRATOR_SNAPSHOT_FINDINGS_RENDER_MAX,
+  ORCHESTRATOR_STOPPABLE_STATES,
   ORCHESTRATOR_SNAPSHOT_OPEN_PRS_MAX,
   ORCHESTRATOR_SNAPSHOT_RUNS_MAX,
   ORCHESTRATOR_SNAPSHOT_UNITS_MAX,
@@ -73,6 +76,7 @@ export type OrchestratorPolicyRefusal =
   | 'run-not-terminal'
   | 'run-not-parked'
   | 'close-open-pr'
+  | 'duplicate-proposal'
   | 'cap-exceeded';
 
 /** Every code a verdict can carry. */
@@ -163,31 +167,23 @@ export const ORCHESTRATOR_ACTION_FACTS: Readonly<Record<OrchestratorPolicyAction
   escalateToOwner: Object.freeze([] as const),
 });
 
-/**
- * The run states a stop is never proposed against: the run waits on a step
- * that is not safe to interrupt. The snapshot module's stoppable-state list is
- * the long-term source (its correction is still in review), so this unit
- * carries the three states the rule names.
- */
-export const ORCHESTRATOR_STOP_REFUSED_STATES: readonly string[] = Object.freeze([
-  'accepting',
-  'opening-pr',
-  'merging',
-]);
 const POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
 const WORK_ORDER_PREFIX = 'wo-fleet-v2-';
 
 /**
  * The plain-data bounds of one evaluation. `maxDepth` covers the deepest
- * object the legitimate input holds (a run record's field is a leaf value), and
- * `maxArrayLength` covers the longest legitimate list (the runs list).
+ * snapshot the builder produces (the operations block sits two levels below
+ * the input root), `maxArrayLength` the longest legitimate list (the runs
+ * list), `maxNodes` the builder's own bound, and `maxStringLength` the longest
+ * string a snapshot carries (the operator day state), taken from the
+ * snapshot's own constant so the two cannot drift apart.
  */
 const POLICY_LIMITS = Object.freeze({
-  maxDepth: 6,
+  maxDepth: 10,
   maxKeys: 32,
   maxArrayLength: ORCHESTRATOR_TICK_PROPOSALS_MAX,
-  maxNodes: 20_000,
-  maxStringLength: 4096,
+  maxNodes: 100_000,
+  maxStringLength: ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES,
 });
 
 interface PolicyRun {
@@ -215,7 +211,7 @@ interface PolicyFinding {
 
 interface PolicySnapshot {
   readonly haltClear: boolean;
-  readonly truncated: boolean;
+  readonly cut: Readonly<Record<OrchestratorFact, boolean>>;
   readonly runs: readonly PolicyRun[];
   readonly units: readonly PolicyUnit[];
   readonly findings: readonly PolicyFinding[];
@@ -240,7 +236,7 @@ interface ParsedInput {
 interface PolicyContext {
   readonly haltClear: boolean;
   readonly sourcesUnavailable: readonly OrchestratorSource[];
-  readonly truncated: boolean;
+  readonly cut: Readonly<Record<OrchestratorFact, boolean>>;
   readonly conflicts: Readonly<Record<OrchestratorFact, boolean>>;
   readonly unitsByLane: ReadonlyMap<string, PolicyUnit>;
   readonly runsById: ReadonlyMap<string, PolicyRun>;
@@ -254,6 +250,9 @@ interface TickState {
   readonly accepted: Record<CapKey, number>;
   readonly dispatchedLanes: Set<string>;
   readonly stoppedRuns: Set<string>;
+  readonly resumedRuns: Set<string>;
+  readonly closedWorkOrders: Set<string>;
+  readonly ackedFindings: Set<string>;
 }
 
 /** Whether a frozen value is a plain record rather than an array. */
@@ -423,7 +422,7 @@ function parseSources(value: unknown): OrchestratorSource[] | null {
   return sources;
 }
 
-const OPTIONAL_DROP_COUNTS = [
+const OMISSION_COUNTS = [
   'droppedRuns',
   'droppedUnits',
   'findingsOmitted',
@@ -437,28 +436,56 @@ function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
+/** A count the snapshot may leave out; an absent one reads as undefined, a garbled one as null. */
+function optionalCount(value: Record<string, unknown>, key: string): number | null | undefined {
+  const raw = value[key];
+  if (raw === undefined) {
+    return undefined;
+  }
+  return isCount(raw) ? raw : null;
+}
+
+const ALL_CUT: Readonly<Record<OrchestratorFact, boolean>> = Object.freeze({ runs: true, units: true, findings: true });
+const NONE_CUT: Readonly<Record<OrchestratorFact, boolean>> = Object.freeze({ runs: false, units: false, findings: false });
+
 /**
- * Whether the snapshot cut anything: its `truncated` flag, its `dropped` count
- * and every per-section count it carries are read, and any of them says a list
- * may be incomplete. `truncated` and `dropped` are required; a per-section
- * count may be absent but never garbled. Null is a malformed snapshot.
+ * Which lists of the snapshot may be incomplete, decided per list. `truncated`
+ * and `dropped` are required. When the snapshot carries every omission count,
+ * each list is cut only by its own counts: the runs by `runsOmitted` and
+ * `droppedRuns`, the units by `unitsOmitted` and `droppedUnits`, the findings
+ * only when the list itself lost an item (`findingsOmitted` also counts the
+ * findings the rendered text leaves out although every one is in the list, so
+ * that overflow is subtracted). A cut that no list accounts for, and a
+ * snapshot without the counts, cut every list. Null is a malformed snapshot.
  */
-function parseTruncation(value: Record<string, unknown>): boolean | null {
+function parseCuts(
+  value: Record<string, unknown>,
+  findingsLength: number,
+): Readonly<Record<OrchestratorFact, boolean>> | null {
   if (typeof value.truncated !== 'boolean' || !isCount(value.dropped)) {
     return null;
   }
-  let cut = value.truncated || value.dropped > 0;
-  for (const key of OPTIONAL_DROP_COUNTS) {
-    const raw = value[key];
-    if (raw === undefined) {
-      continue;
-    }
-    if (!isCount(raw)) {
+  const counts: Record<string, number | undefined> = {};
+  for (const key of OMISSION_COUNTS) {
+    const count = optionalCount(value, key);
+    if (count === null) {
       return null;
     }
-    cut = cut || raw > 0;
+    counts[key] = count;
   }
-  return cut;
+  const { runsOmitted, unitsOmitted, findingsOmitted, prsOmitted } = counts;
+  if (runsOmitted === undefined || unitsOmitted === undefined || findingsOmitted === undefined || prsOmitted === undefined) {
+    const anyCount = OMISSION_COUNTS.some((key) => (counts[key] ?? 0) > 0);
+    return value.truncated || value.dropped > 0 || anyCount ? ALL_CUT : NONE_CUT;
+  }
+  const renderOverflow = Math.max(0, findingsLength - ORCHESTRATOR_SNAPSHOT_FINDINGS_RENDER_MAX);
+  const cut = {
+    runs: runsOmitted > 0 || (counts.droppedRuns ?? 0) > 0,
+    units: unitsOmitted > 0 || (counts.droppedUnits ?? 0) > 0,
+    findings: findingsOmitted - renderOverflow > 0,
+  };
+  const accounted = cut.runs || cut.units || cut.findings || prsOmitted > 0;
+  return value.truncated && !accounted ? ALL_CUT : cut;
 }
 
 /** Whether the scalar fields every snapshot carries are present and well formed. */
@@ -484,8 +511,8 @@ function parseSnapshot(value: unknown): PolicySnapshot | null {
   if (runs === null || units === null || findings === null || sources === null) {
     return null;
   }
-  const truncated = parseTruncation(value);
-  if (truncated === null || !hasRequiredRootFields(value)) {
+  const cut = parseCuts(value, findings.length);
+  if (cut === null || !hasRequiredRootFields(value)) {
     return null;
   }
   // The halt must be exactly one of the two valid states. A missing, wrong or
@@ -499,7 +526,7 @@ function parseSnapshot(value: unknown): PolicySnapshot | null {
   if (!Array.isArray(openPrs) || openPrs.length > ORCHESTRATOR_SNAPSHOT_OPEN_PRS_MAX) {
     return null;
   }
-  return { haltClear: value.halt === 'clear', truncated, runs, units, findings, sourcesUnavailable: sources };
+  return { haltClear: value.halt === 'clear', cut, runs, units, findings, sourcesUnavailable: sources };
 }
 
 /**
@@ -724,7 +751,7 @@ function buildContext(snapshot: PolicySnapshot, caps: OrchestratorTickCaps): Pol
   return {
     haltClear: snapshot.haltClear,
     sourcesUnavailable: snapshot.sourcesUnavailable,
-    truncated: snapshot.truncated,
+    cut: snapshot.cut,
     conflicts: { runs: runs.conflict, units: units.conflict, findings: findings.conflict },
     unitsByLane,
     runsById: new Map(runs.rows.map((run) => [run.runId, run] as const)),
@@ -745,7 +772,7 @@ function unknownFact(kind: ProposalKind, context: PolicyContext): OrchestratorPo
   if (facts.some((fact) => context.sourcesUnavailable.includes(fact))) {
     return 'source-unavailable';
   }
-  if (facts.length > 0 && context.truncated) {
+  if (facts.some((fact) => context.cut[fact])) {
     return 'snapshot-truncated';
   }
   if (facts.some((fact) => context.conflicts[fact])) {
@@ -794,7 +821,20 @@ function decideDispatch(
   return capSpent(state, context, 'dispatch') ? 'cap-exceeded' : null;
 }
 
-/** A stop. The run must be in the snapshot and must not be held by its owner. */
+/**
+ * Whether a stop may be proposed against the run: its state is one of the
+ * snapshot module's stoppable states, so an unknown state refuses. The one
+ * exception is a terminal run with a recorded pull request, which a stop may
+ * precede so that the close that follows is allowed.
+ */
+function isStoppable(run: PolicyRun): boolean {
+  if ((ORCHESTRATOR_STOPPABLE_STATES as readonly string[]).includes(run.state)) {
+    return true;
+  }
+  return isTerminalLaneRunState(run.state) && run.prNumber !== null;
+}
+
+/** A stop. The run must be in the snapshot, not held by its owner, and in a state a stop may be proposed in. */
 function decideStop(
   proposal: ParsedProposal,
   context: PolicyContext,
@@ -809,17 +849,20 @@ function decideStop(
   if (run.ownerHold !== false) {
     return 'owner-hold';
   }
-  if (ORCHESTRATOR_STOP_REFUSED_STATES.includes(run.state)) {
+  if (!isStoppable(run)) {
     return 'run-not-stoppable';
+  }
+  if (state.stoppedRuns.has(run.runId)) {
+    return 'duplicate-proposal';
   }
   return capSpent(state, context, 'stop') ? 'cap-exceeded' : null;
 }
 
 /**
- * A resume. The run must be in the snapshot, must not be held by its owner and
- * must be parked for a reason the orchestrator may cure. The two reasons are
- * disjoint — a run that is not parked has no park reason to judge — so their
- * place in the order of precedence never changes a verdict.
+ * A resume. The run must be in the snapshot, must not be held by its owner,
+ * must carry a park reason the orchestrator may cure and must be parked. The
+ * park reason is judged first, as the order of precedence says: a run that is
+ * not parked usually has no reason and so reads as handled by the conductor.
  */
 function decideResume(
   proposal: ParsedProposal,
@@ -833,11 +876,14 @@ function decideResume(
   if (run.ownerHold !== false) {
     return 'owner-hold';
   }
+  if (run.parkReason === null || !ORCHESTRATOR_CURABLE_PARK_REASONS.includes(run.parkReason)) {
+    return 'park-handled-by-conductor';
+  }
   if (run.state !== 'parked') {
     return 'run-not-parked';
   }
-  if (run.parkReason === null || !ORCHESTRATOR_CURABLE_PARK_REASONS.includes(run.parkReason)) {
-    return 'park-handled-by-conductor';
+  if (state.resumedRuns.has(run.runId)) {
+    return 'duplicate-proposal';
   }
   return capSpent(state, context, 'resume') ? 'cap-exceeded' : null;
 }
@@ -867,6 +913,9 @@ function decideClose(
   if (runs.some((run) => run.prNumber !== null && !state.stoppedRuns.has(run.runId))) {
     return 'close-open-pr';
   }
+  if (state.closedWorkOrders.has(proposal.workOrderId ?? '')) {
+    return 'duplicate-proposal';
+  }
   return capSpent(state, context, 'close') ? 'cap-exceeded' : null;
 }
 
@@ -879,6 +928,9 @@ function decideAckFinding(
   const finding = context.findingsById.get(proposal.findingId ?? '');
   if (finding === undefined || finding.acked) {
     return 'finding-not-open';
+  }
+  if (state.ackedFindings.has(finding.id)) {
+    return 'duplicate-proposal';
   }
   return capSpent(state, context, 'ackFinding') ? 'cap-exceeded' : null;
 }
@@ -930,6 +982,15 @@ function acceptProposal(proposal: ParsedProposal, state: TickState): void {
   if (proposal.kind === 'stop' && proposal.runId !== null) {
     state.stoppedRuns.add(proposal.runId);
   }
+  if (proposal.kind === 'resume' && proposal.runId !== null) {
+    state.resumedRuns.add(proposal.runId);
+  }
+  if (proposal.kind === 'close' && proposal.workOrderId !== null) {
+    state.closedWorkOrders.add(proposal.workOrderId);
+  }
+  if (proposal.kind === 'ackFinding' && proposal.findingId !== null) {
+    state.ackedFindings.add(proposal.findingId);
+  }
 }
 
 /** Decides every proposal of one tick, in order. */
@@ -939,6 +1000,9 @@ function decideAll(parsed: ParsedInput): OrchestratorVerdict[] {
     accepted: { dispatch: 0, stop: 0, resume: 0, close: 0, ack: 0, escalate: 0 },
     dispatchedLanes: new Set<string>(),
     stoppedRuns: new Set<string>(),
+    resumedRuns: new Set<string>(),
+    closedWorkOrders: new Set<string>(),
+    ackedFindings: new Set<string>(),
   };
   const verdicts: OrchestratorVerdict[] = [];
   for (const [index, proposal] of parsed.proposals.entries()) {

@@ -3,6 +3,13 @@ import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
 import type { OrchestratorProposal } from '../orchestrator-proposal.js';
+import {
+  ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES,
+  ORCHESTRATOR_SNAPSHOT_FINDINGS_RENDER_MAX,
+  ORCHESTRATOR_STOPPABLE_STATES,
+  buildOrchestratorSnapshot,
+} from '../orchestrator-snapshot.js';
+import { LANE_RUN_STATES } from '../value-objects/LaneRunState.vo.js';
 import type {
   OrchestratorSnapshot,
   OrchestratorSnapshotFinding,
@@ -307,14 +314,21 @@ describe('orchestrator proposal policy', () => {
 
   it('refuses to resume a run that is not parked', () => {
     const running = evaluate([resume(RUN_ID)], {
-      snapshot: snapshot({ runs: [run({ state: 'running' })] }),
+      snapshot: snapshot({ runs: [run({ state: 'running', parkReason: 'stale-base' })] }),
     });
     expect(verdict(running, 0)).toEqual({ index: 0, accepted: false, code: 'run-not-parked' });
 
     const stopped = evaluate([resume(RUN_ID)], {
-      snapshot: snapshot({ runs: [run({ state: 'stopped' })] }),
+      snapshot: snapshot({ runs: [run({ state: 'stopped', parkReason: 'no-worktree' })] }),
     });
     expect(verdict(stopped, 0)).toEqual({ index: 0, accepted: false, code: 'run-not-parked' });
+
+    // The park reason is judged first, as the order of precedence says: a run
+    // that is not parked and has no reason reads as handled by the conductor.
+    const noReason = evaluate([resume(RUN_ID)], {
+      snapshot: snapshot({ runs: [run({ state: 'running', parkReason: null })] }),
+    });
+    expect(verdict(noReason, 0)).toEqual({ index: 0, accepted: false, code: 'park-handled-by-conductor' });
   });
 
   it('refuses to resume a park reason the conductor handles itself', () => {
@@ -835,6 +849,151 @@ describe('orchestrator proposal policy', () => {
         ok: false,
         reason: 'malformed-input',
       });
+    });
+  });
+  describe('a snapshot built by the real builder', () => {
+    function builtSnapshot(overrides: { findings?: number; dayStateBytes?: number; runs?: number } = {}): OrchestratorSnapshot {
+      const runCount = overrides.runs ?? 12;
+      const result = buildOrchestratorSnapshot(
+        {
+          takenAt: '2026-12-18T12:00:00.000Z',
+          halt: 'clear',
+          runs: Array.from({ length: runCount }, (_, index) => ({
+            runId: `run-${String(index).padStart(26, '0')}`,
+            workOrderId: `wo-fleet-v2-busy-${index}-n26a`,
+            state: 'running',
+            round: 0,
+            parkReason: null,
+            ownerHold: false,
+            prNumber: null,
+          })),
+          crashedStarts: 0,
+          openPrs: [],
+          units: [{ lane: 'lane-ready', ready: true, hold: false, tier2: false, fableReviewedBrief: false }],
+          findings: Array.from({ length: overrides.findings ?? 20 }, (_, index) => ({ id: `finding-${index}`, acked: false })),
+          sourcesUnavailable: [],
+          ops: { dayState: 'd'.repeat(overrides.dayStateBytes ?? ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES) },
+        },
+        types.isProxy,
+      );
+      if (!result.ok) {
+        throw new Error('the builder refused its input');
+      }
+      return result.snapshot;
+    }
+
+    it('accepts a sensible dispatch, stop and acknowledgement against 20 findings, an 8 KiB day state and 12 runs', () => {
+      const snap = builtSnapshot();
+      expect(snap.findings).toHaveLength(20);
+      expect(snap.runs).toHaveLength(12);
+      expect(snap.ops?.dayState?.length).toBe(ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES);
+      // The rendered text leaves findings out; every finding is still in the list.
+      expect((snap.findingsOmitted ?? 0) > 0).toBe(true);
+      const result = evaluate(
+        [dispatch('lane-ready'), stop(`run-${'0'.repeat(26)}`), ack('finding-19')],
+        { snapshot: snap },
+      );
+      expect(codes(result)).toEqual(['accepted', 'accepted', 'accepted']);
+    });
+
+    it('refuses an acknowledgement only when the findings list itself lost an item', () => {
+      const snap = builtSnapshot({ findings: 20 });
+      const cutFindings = { ...snap, findingsOmitted: (snap.findingsOmitted ?? 0) + 1 } as OrchestratorSnapshot;
+      expect(codes(evaluate([ack('finding-3')], { snapshot: cutFindings }))).toEqual(['snapshot-truncated']);
+      const fewFindings = builtSnapshot({ findings: ORCHESTRATOR_SNAPSHOT_FINDINGS_RENDER_MAX });
+      expect(fewFindings.findingsOmitted).toBe(0);
+      expect(codes(evaluate([ack('finding-3')], { snapshot: fewFindings }))).toEqual(['accepted']);
+    });
+
+    it('decides a cut per list: runs and units refuse a dispatch, findings do not, a cut no list explains refuses all', () => {
+      const snap = builtSnapshot();
+      const plan = (patch: Record<string, unknown>): OrchestratorSnapshot => ({ ...snap, ...patch }) as OrchestratorSnapshot;
+      const dispatchLane = dispatch('lane-ready');
+      expect(codes(evaluate([dispatchLane], { snapshot: plan({ runsOmitted: 1 }) }))).toEqual(['snapshot-truncated']);
+      expect(codes(evaluate([dispatchLane], { snapshot: plan({ droppedRuns: 1 }) }))).toEqual(['snapshot-truncated']);
+      expect(codes(evaluate([dispatchLane], { snapshot: plan({ unitsOmitted: 1 }) }))).toEqual(['snapshot-truncated']);
+      expect(codes(evaluate([stop(`run-${'0'.repeat(26)}`)], { snapshot: plan({ unitsOmitted: 1 }) }))).toEqual(['accepted']);
+      expect(codes(evaluate([ack('finding-1')], { snapshot: plan({ runsOmitted: 5, unitsOmitted: 5 }) }))).toEqual(['accepted']);
+      expect(codes(evaluate([dispatchLane], { snapshot: plan({ prsOmitted: 4, truncated: true }) }))).toEqual(['accepted']);
+      expect(codes(evaluate([dispatchLane], { snapshot: plan({ truncated: true }) }))).toEqual(['snapshot-truncated']);
+      expect(codes(evaluate([ack('finding-1')], { snapshot: plan({ truncated: true }) }))).toEqual(['snapshot-truncated']);
+    });
+
+    it('reads a string at the day-state bound and refuses one above it as malformed', () => {
+      const atBound = builtSnapshot({ dayStateBytes: ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES });
+      expect(codes(evaluate([escalate('the owner must decide')], { snapshot: atBound }))).toEqual(['accepted']);
+      const above = {
+        ...atBound,
+        ops: { ...atBound.ops, dayState: 'd'.repeat(ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES + 1) },
+      } as unknown as OrchestratorSnapshot;
+      expect(evaluate([escalate('the owner must decide')], { snapshot: above })).toEqual({
+        ok: false,
+        reason: 'malformed-input',
+      });
+    });
+  });
+
+  describe('a stop is proposed only in a stoppable state', () => {
+    it('accepts a stoppable state, a terminal state only with a recorded pull request, and refuses every other state and an unknown one', () => {
+      const stoppable = new Set<string>(ORCHESTRATOR_STOPPABLE_STATES);
+      for (const state of [...LANE_RUN_STATES, 'unheard-of-state']) {
+        const terminal = state === 'merged' || state === 'stopped';
+        const bare = codes(evaluate([stop(RUN_ID)], { snapshot: snapshot({ runs: [run({ state })] }) }));
+        expect(bare, `${state} without a pull request`).toEqual([stoppable.has(state) ? 'accepted' : 'run-not-stoppable']);
+        const withPr = codes(evaluate([stop(RUN_ID)], { snapshot: snapshot({ runs: [run({ state, prNumber: 9 })] }) }));
+        expect(withPr, `${state} with a pull request`).toEqual([
+          stoppable.has(state) || terminal ? 'accepted' : 'run-not-stoppable',
+        ]);
+      }
+    });
+  });
+
+  describe('one answer may not repeat or contradict an action', () => {
+    it('refuses the second stop, resume, close or acknowledgement of the same target', () => {
+      const snap = snapshot({
+        runs: [
+          run({ runId: RUN_ID, workOrderId: 'wo-fleet-v2-lane-a-n1', state: 'running' }),
+          run({ runId: PARKED_RUN_ID, workOrderId: 'wo-fleet-v2-lane-b-n1', state: 'parked', parkReason: 'stale-base' }),
+          run({ runId: TERMINAL_RUN_ID, workOrderId: WORK_ORDER_ID, state: 'stopped' }),
+        ],
+        findings: [finding()],
+      });
+      const result = evaluate(
+        [
+          stop(RUN_ID), stop(RUN_ID),
+          resume(PARKED_RUN_ID), resume(PARKED_RUN_ID),
+          close(WORK_ORDER_ID), close(WORK_ORDER_ID),
+          ack('finding-1'), ack('finding-1'),
+        ],
+        { snapshot: snap },
+      );
+      expect(codes(result)).toEqual([
+        'accepted', 'duplicate-proposal',
+        'accepted', 'duplicate-proposal',
+        'accepted', 'duplicate-proposal',
+        'accepted', 'duplicate-proposal',
+      ]);
+    });
+
+    it('refuses the second of a stop and a resume of one run, and a refused duplicate spends no cap', () => {
+      const parkedRunning = snapshot({
+        runs: [run({ runId: RUN_ID, state: 'running', parkReason: 'stale-base' })],
+      });
+      const stopFirst = evaluate([stop(RUN_ID), resume(RUN_ID)], { snapshot: parkedRunning });
+      expect(verdict(stopFirst, 0).code).toBe('accepted');
+      expect(verdict(stopFirst, 1).code).toBe('run-not-parked');
+      const parked = snapshot({ runs: [run({ runId: PARKED_RUN_ID, state: 'parked', parkReason: 'stale-base' })] });
+      const resumeFirst = evaluate([resume(PARKED_RUN_ID), stop(PARKED_RUN_ID)], { snapshot: parked });
+      expect(verdict(resumeFirst, 0).code).toBe('accepted');
+      expect(verdict(resumeFirst, 1).code).toBe('run-not-stoppable');
+      // No state is both stoppable and parked, so the state rules alone refuse the
+      // second of a stop and a resume of one run; no separate conflict code exists.
+      const caps = { ...DEFAULT_ORCHESTRATOR_TICK_CAPS, stop: 1 };
+      const capped = evaluate([stop(RUN_ID), stop(RUN_ID), stop(SECOND_RUN_ID)], {
+        snapshot: snapshot({ runs: [run(), run({ runId: SECOND_RUN_ID, workOrderId: 'wo-fleet-v2-lane-z-n1' })] }),
+        caps,
+      });
+      expect(codes(capped)).toEqual(['accepted', 'duplicate-proposal', 'cap-exceeded']);
     });
   });
 });
