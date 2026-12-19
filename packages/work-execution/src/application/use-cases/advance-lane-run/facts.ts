@@ -51,6 +51,11 @@ import { conductedRunnerOf } from './conducted-host.js';
 import { reviewFactsOf } from './review-fix.js';
 import { acceptanceFactsOf } from './merge.js';
 import { premergeCarryFactsOf } from './carry.js';
+import { runAssignmentOfManifest, type RunAssignment } from './prepare-dispatch.js';
+import { fixSeatExpressible } from '../../../domain/fix-seat-expressibility.js';
+import type { IsProxy } from '@fleet/shared';
+
+export type { RunAssignment } from './prepare-dispatch.js';
 
 /** The manifest verdict of a collected attempt: the port's outcome, `missing` when absent or unreadable. */
 export async function manifestVerdictOf(
@@ -427,6 +432,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
       : false;
 
   const freeSeatBar = ctx.deps.freeSeatBar === undefined ? [] : await ctx.deps.freeSeatBar(record.workOrderId);
+  const runAssignment = runAssignmentOf(attemptRecords);
 
   const facts: LaneRunFacts = {
     state,
@@ -438,7 +444,17 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     pendingIntent: laneRunJournalPendingIntent(entries, record.runId),
     admission: admitted ? 'admitted' : 'no-capacity',
     costCeilingReached,
-    implementerSeat: implementerSeatOf(record, state, entries, attemptRecords, ctx.deps.sameModelFamily, ctx.deps.escalationSeat, freeSeatBar),
+    implementerSeat: implementerSeatOf(
+      record,
+      state,
+      entries,
+      attemptRecords,
+      ctx.deps.sameModelFamily,
+      ctx.deps.escalationSeat,
+      freeSeatBar,
+      runAssignment,
+      ctx.deps.isProxy ?? (() => false),
+    ),
     ...(state === 'fixing' && laneRunSeatEscalated(entries, record.runId) ? { seatEscalated: true } : {}),
     reviewSeat: review.reviewSeat,
     secondReviewSeat: review.secondReviewSeat,
@@ -487,7 +503,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     prepareRefusedAtFixRound: prepareRefusedAtFixRoundOf(entries, record),
     merge: acceptance.merge,
   };
-  return { facts, deadlineUnknown, latestAttempt: latest, attemptRecords, freeSeatBar };
+  return { facts, deadlineUnknown, latestAttempt: latest, attemptRecords, freeSeatBar, runAssignment };
 }
 
 /** CB49: the push retry ordinal, read only in `pushing` (see `laneRunPushRetry`); absent otherwise. */
@@ -638,6 +654,9 @@ export function refreshGatheredJournalFacts(
 ): GatheredLaneRunFacts {
   const state = gathered.facts.state;
   const head12 = gathered.facts.head12;
+  const runAssignment = gathered.runAssignment === undefined
+    ? runAssignmentOf(gathered.attemptRecords)
+    : gathered.runAssignment;
   const stopFacts = laneRunJournalStopFacts(entries, record.runId);
   const review = reviewFactsOf(ctx, record, state, entries, head12, gathered.attemptRecords);
   const attempt: LaneRunAttemptFact | null =
@@ -655,7 +674,17 @@ export function refreshGatheredJournalFacts(
       stopMode: stopFacts.stopMode,
       stopRequestedAtIso: stopFacts.stopRequestedAtIso,
       pendingIntent: laneRunJournalPendingIntent(entries, record.runId),
-      implementerSeat: implementerSeatOf(record, state, entries, gathered.attemptRecords, ctx.deps.sameModelFamily, ctx.deps.escalationSeat, gathered.freeSeatBar ?? []),
+      implementerSeat: implementerSeatOf(
+        record,
+        state,
+        entries,
+        gathered.attemptRecords,
+        ctx.deps.sameModelFamily,
+        ctx.deps.escalationSeat,
+        gathered.freeSeatBar ?? [],
+        runAssignment,
+        ctx.deps.isProxy ?? (() => false),
+      ),
       ...(state === 'fixing' && laneRunSeatEscalated(entries, record.runId) ? { seatEscalated: true } : {}),
       reviewSeat: review.reviewSeat,
       secondReviewSeat: review.secondReviewSeat,
@@ -733,6 +762,150 @@ function fixSelectionRound(
   return record.round + 1;
 }
 
+/**
+ * The run's tool and agent, read from its first attempt. A readable latest
+ * manifest must agree with those values; a disagreement is unknown.
+ */
+export function runAssignmentOf(
+  attemptRecords: readonly (AttemptRecord | null)[],
+  manifest?: Record<string, unknown> | null,
+): RunAssignment | null {
+  const first = attemptRecords[0] ?? null;
+  if (first === null) {
+    return null;
+  }
+  const selection = first.seatSelection ?? null;
+  const runner = first.runner ?? null;
+  const rawTool = selection === null ? runner?.kind ?? null : selection.tool;
+  if (typeof rawTool !== 'string') {
+    return null;
+  }
+  const rawAgent = selection === null ? runner?.agent ?? null : selection.agent;
+  const fromRecords: RunAssignment = {
+    tool: rawTool.trim() === '' ? 'opencode' : rawTool.trim(),
+    agent: typeof rawAgent === 'string' ? rawAgent.trim() : '',
+  };
+  if (manifest === undefined || manifest === null) {
+    return fromRecords;
+  }
+  const fromManifest = runAssignmentOfManifest(manifest);
+  return fromRecords.tool === fromManifest.tool && fromRecords.agent === fromManifest.agent
+    ? fromRecords
+    : null;
+}
+
+/** The plan's fix seats this run cannot express. */
+function inexpressibleFixSeatIds(
+  plan: NonNullable<ReturnType<typeof runSeatPlanOf>>,
+  assignment: RunAssignment | null,
+  isProxy: IsProxy,
+): string[] {
+  if (assignment === null || plan === null) {
+    return [];
+  }
+  const ids: string[] = [];
+  for (const seat of plan.getSeats('fix')) {
+    const result = fixSeatExpressible(
+      assignment,
+      { tool: seat.tool ?? null, agent: seat.agent ?? null },
+      isProxy,
+    );
+    if (result.kind === 'refused') {
+      ids.push(seat.id);
+    }
+  }
+  return ids;
+}
+
+/** The already-escalated run's own seat, when that branch applies. */
+function escalatedSeatFact(input: {
+  readonly record: LaneRunRecord;
+  readonly state: LaneRunStateValue;
+  readonly entries: readonly LaneRunJournalEntryRecord[];
+  readonly runPlan: NonNullable<ReturnType<typeof runSeatPlanOf>>;
+  readonly escalationSeat?: string | null;
+  readonly freeSeatBar: readonly string[];
+  readonly inexpressibleSeatIds: readonly string[];
+}): LaneRunSeatFact | null {
+  if (!laneRunSeatEscalated(input.entries, input.record.runId)) {
+    return null;
+  }
+  // R7b2a: a failed escalation attempt never pivots to another fix seat.
+  if (input.state === 'seat-failed') {
+    return { ok: false };
+  }
+  if (input.state !== 'fixing') {
+    return null;
+  }
+  const configured = typeof input.escalationSeat === 'string' ? input.escalationSeat.trim() : '';
+  // The seat the decision recorded wins, but only while it is still configured.
+  const recorded = input.record.seatEscalation?.seat;
+  const wanted = recorded === undefined || recorded === configured ? configured : '';
+  const barred = input.freeSeatBar.includes(wanted) || input.inexpressibleSeatIds.includes(wanted);
+  const seatIndex = wanted === '' || barred
+    ? -1
+    : input.runPlan.getSeats('fix').findIndex((seat) => seat.id === wanted);
+  return seatIndex >= 0 ? { ok: true, seatIndex } : { ok: false, escalation: true };
+}
+
+/** The recorded G11a advance's seat, when it decides the round. */
+function recordedSeatFact(input: {
+  readonly recorded: ReturnType<typeof laneRunRecordedSeatAdvance>;
+  readonly role: ReturnType<typeof implementerRoleFor>;
+  readonly runPlan: NonNullable<ReturnType<typeof runSeatPlanOf>>;
+  readonly attemptRecords: readonly (AttemptRecord | null)[];
+  readonly entries: readonly LaneRunJournalEntryRecord[];
+  readonly runId: string;
+  readonly selectionRound: number;
+  readonly freeSeatBar: readonly string[];
+  readonly inexpressibleSeatIds: readonly string[];
+  readonly exhausted: LaneRunSeatFact;
+}): LaneRunSeatFact | null {
+  if (input.recorded.kind === 'none') {
+    return null;
+  }
+  if (input.recorded.kind === 'exhausted') {
+    return input.exhausted;
+  }
+  if (input.recorded.kind !== 'seat') {
+    return null;
+  }
+  const index = input.recorded.seatIndex;
+  const inPlan = Number.isSafeInteger(index) &&
+    index >= 0 &&
+    index < input.runPlan.getSeats(input.role).length;
+  const alreadyNoOp = inPlan &&
+    input.role === 'fix' &&
+    noOpFixSeatIndexesOf(input.attemptRecords, input.entries, input.runId, input.selectionRound).includes(index);
+  if (alreadyNoOp) {
+    return null;
+  }
+  const recordedSeat = input.runPlan.getSeats(input.role)[index];
+  if (recordedSeat === undefined) {
+    return { ok: false };
+  }
+  if (input.role === 'fix' && input.inexpressibleSeatIds.includes(recordedSeat.id)) {
+    return { ok: false };
+  }
+  if (input.freeSeatBar.includes(recordedSeat.id)) {
+    return { ok: false, transient: true };
+  }
+  return { ok: true, seatIndex: index };
+}
+
+/** The no-seat fact for a spent fix round. */
+function exhaustedSeatFact(input: {
+  readonly role: ReturnType<typeof implementerRoleFor>;
+  readonly attemptRecords: readonly (AttemptRecord | null)[];
+  readonly entries: readonly LaneRunJournalEntryRecord[];
+  readonly runId: string;
+  readonly selectionRound: number;
+}): LaneRunSeatFact {
+  const transient = input.role === 'fix' &&
+    fixRoundSpentOf(input.attemptRecords, input.entries, input.runId, input.selectionRound).transientOnly;
+  return transient ? { ok: false, transient: true } : { ok: false };
+}
+
 /** The implementer seat (K4): the run's first attempt's plan, selected over its history. */
 export function implementerSeatOf(
   record: LaneRunRecord,
@@ -742,64 +915,52 @@ export function implementerSeatOf(
   sameFamily?: SameModelFamily,
   escalationSeat?: string | null,
   freeSeatBar: readonly string[] = [],
+  runAssignment?: RunAssignment | null,
+  isProxy: IsProxy = () => false,
 ): LaneRunSeatFact {
   const runPlan = runSeatPlanOf(attemptRecords);
   if (runPlan === null) {
     return { ok: false };
   }
-  // R7b: the escalation fix round runs on the configured escalation seat and
-  // on no other. A seat that is not in the plan's fix seats (or a key that is
-  // no longer configured) is no seat, which parks the resumable `escalation-seat-unavailable`.
-  if (laneRunSeatEscalated(entries, record.runId)) {
-    // R7b2a: a failed escalation attempt never pivots to another fix seat: the
-    // park that follows is final (`seat-plan-exhausted`).
-    if (state === 'seat-failed') {
-      return { ok: false };
-    }
-    if (state === 'fixing') {
-      const configured = typeof escalationSeat === 'string' ? escalationSeat.trim() : '';
-      // The seat the decision recorded wins, but only while it is still the configured one.
-      const recorded = record.seatEscalation?.seat;
-      const wanted = recorded === undefined || recorded === configured ? configured : '';
-      const seatIndex =
-        wanted === '' || freeSeatBar.includes(wanted)
-          ? -1
-          : runPlan.getSeats('fix').findIndex((seat) => seat.id === wanted);
-      return seatIndex >= 0 ? { ok: true, seatIndex } : { ok: false, escalation: true };
-    }
+  const assignment = runAssignment === undefined ? runAssignmentOf(attemptRecords) : runAssignment;
+  const inexpressibleSeatIds = inexpressibleFixSeatIds(runPlan, assignment, isProxy);
+  const escalated = escalatedSeatFact({
+    record,
+    state,
+    entries,
+    runPlan,
+    escalationSeat,
+    freeSeatBar,
+    inexpressibleSeatIds,
+  });
+  if (escalated !== null) {
+    return escalated;
   }
   const selectionRound = fixSelectionRound(record, state, entries, attemptRecords);
-  // G11a: a recorded advance for this round IS the next seat — the decider
-  // never re-derives a second choice over the history. An exhausted advance
-  // (a `next-seat-<outcome>-none` token, recorded for a plan with no allowed
-  // seat or fail closed without a family comparator) reads as no seat, which
-  // parks below.
   const recorded = laneRunRecordedSeatAdvance(entries, record.runId, selectionRound);
   const role = implementerRoleFor(selectionRound, state);
-  // CB53: a fix round spent only by transient runner failures (agy busy, runner unavailable) is not
-  // final: it parks `seat-plan-exhausted`, which a resume or the one automatic retry can recover.
-  const exhausted: LaneRunSeatFact =
-    role === 'fix' && fixRoundSpentOf(attemptRecords, entries, record.runId, selectionRound).transientOnly
-      ? { ok: false, transient: true }
-      : { ok: false };
-  if (recorded.kind === 'exhausted') {
-    return exhausted;
-  }
-  if (recorded.kind === 'seat') {
-    const inPlan = Number.isSafeInteger(recorded.seatIndex) &&
-      recorded.seatIndex >= 0 &&
-      recorded.seatIndex < runPlan.getSeats(role).length;
-    const alreadyNoOp =
-      inPlan &&
-      role === 'fix' &&
-      noOpFixSeatIndexesOf(attemptRecords, entries, record.runId, selectionRound).includes(recorded.seatIndex);
-    if (!alreadyNoOp) {
-      const recordedSeat = inPlan ? runPlan.getSeats(role)[recorded.seatIndex] : undefined;
-      if (recordedSeat !== undefined && !freeSeatBar.includes(recordedSeat.id)) {
-        return { ok: true, seatIndex: recorded.seatIndex };
-      }
-      return recordedSeat !== undefined ? { ok: false, transient: true } : { ok: false };
-    }
+  const roleInexpressibleSeatIds = role === 'fix' ? inexpressibleSeatIds : [];
+  const exhausted = exhaustedSeatFact({
+    role,
+    attemptRecords,
+    entries,
+    runId: record.runId,
+    selectionRound,
+  });
+  const recordedFact = recordedSeatFact({
+    recorded,
+    role,
+    runPlan,
+    attemptRecords,
+    entries,
+    runId: record.runId,
+    selectionRound,
+    freeSeatBar,
+    inexpressibleSeatIds: roleInexpressibleSeatIds,
+    exhausted,
+  });
+  if (recordedFact !== null) {
+    return recordedFact;
   }
   if (runPlan.getSeats('review').length > 0 && sameFamily === undefined) {
     return { ok: false, transient: true };
@@ -812,7 +973,7 @@ export function implementerSeatOf(
     attemptRecords,
     entries,
     runId: record.runId,
-    ineligibleSeatIds: freeSeatBar,
+    ineligibleSeatIds: [...new Set([...freeSeatBar, ...roleInexpressibleSeatIds])],
     round: selectionRound,
   });
   if (selected.ok) {
@@ -825,6 +986,7 @@ export function implementerSeatOf(
       attemptRecords,
       entries,
       runId: record.runId,
+      ineligibleSeatIds: roleInexpressibleSeatIds,
       round: selectionRound,
     });
     if (withoutFreeBar.ok) {

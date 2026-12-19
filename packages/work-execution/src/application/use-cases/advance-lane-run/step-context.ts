@@ -8,7 +8,7 @@ import type { PremergeCarry } from '../../../domain/receipt-carry.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import { fenceTokenOf } from '../../../domain/fence-token.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
-import type { LaneRunGateFailure, LaneRunJournalOutcome, LaneRunJournalRefusal } from '../../../domain/lane-run-journal.js';
+import type { LaneRunGateFailure, LaneRunJournalEntryRecord, LaneRunJournalOutcome, LaneRunJournalRefusal } from '../../../domain/lane-run-journal.js';
 import type { LaneRunParkReason, LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunParkRequest } from '../../ports/out/LaneRunParkNoticePort.out-port.js';
 import type { FindLatestReceiptOfKindResult } from '../../ports/out/ReviewRequestPort.out-port.js';
@@ -20,7 +20,7 @@ import { preserveParkedWorktree } from './park-preserve.js';
 import { classifyPark } from '../../../domain/park-class.js';
 import { decideConductorReviewOutcome, } from '../../../domain/lane-run-decider.js';
 import { buildLaneRunStepKey, laneRunParkLabelKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
-import { autoParkLabel, citationClearedAtLatestReviewHead, escalationRefusalOf, parkLabelOf, seatParkCountOf } from '../../../domain/park-label.js';
+import { autoParkLabel, citationClearedAtLatestReviewHead, parkLabelOf, seatParkCountOf } from '../../../domain/park-label.js';
 import { CI_UNREADABLE_COUNT_CAP, ciUnreadableCountOf, resolveLaneRunProvenance } from '../../../domain/lane-run-records.js';
 import { readBoundedDenseArray } from '../../../domain/plain-record-reads.js';
 import { canEnterLaneRunState, checkParkEscalation, workOrderReleaseFor } from '../../../domain/lane-run-transitions.js';
@@ -30,6 +30,10 @@ import { conductedRunnerOf } from './conducted-host.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { workOrderHoldFacts } from '../work-order-hold-facts.js';
 import { runSeatPlanOf } from '../gather-seat-selection-facts.js';
+import { readVerifiedFrozenManifest } from './frozen-manifest.js';
+import { fixSeatExpressible } from '../../../domain/fix-seat-expressibility.js';
+import type { RunAssignment } from './facts.js';
+import type { IsProxy } from '@fleet/shared';
 
 /** What every advance step reads: the use case's dependencies. Per call, never per run. */
 export interface AdvanceStepContext {
@@ -75,6 +79,8 @@ export interface GatheredLaneRunFacts {
   readonly attemptRecords: readonly (AttemptRecord | null)[];
   /** CB17: the free seat ids this run's project may not use, read once with the facts. */
   readonly freeSeatBar?: readonly string[];
+  /** The run's tool and agent, or null when they cannot be established. */
+  readonly runAssignment?: RunAssignment | null;
 }
 
 export async function performEnter(ctx: AdvanceStepContext,
@@ -510,8 +516,24 @@ export async function recordAutoParkLabel(
   }
 }
 
+/** Whether one distinct escalation-refusal reason is already recorded for the run. */
+function escalationRefusalRecorded(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  reason: string,
+): boolean {
+  return entries.some((entry) =>
+    entry.runId === runId &&
+    entry.kind === 'result' &&
+    entry.reasonCode === 'escalation-refused' &&
+    entry.key !== null &&
+    parseLaneRunKey(entry.key)?.kind === 'park-label' &&
+    entry.detail === reason,
+  );
+}
+
 /**
- * Journal why a seat escalation was refused (once per park and reason) so `conductor status` can show it
+ * Journal why a seat escalation was refused (once per run and reason) so `conductor status` can show it
  * instead of a silent park. The park itself is unchanged. Best effort: a refused or throwing write never
  * fails the pass.
  */
@@ -522,7 +544,7 @@ export async function recordEscalationRefusal(
 ): Promise<void> {
   try {
     const entries = await ctx.deps.runJournal.listForRun(request.runId);
-    if (escalationRefusalOf(entries, request.runId) === reason) {
+    if (escalationRefusalRecorded(entries, request.runId, reason)) {
       return;
     }
     const built = laneRunParkLabelKey(request.runId, ctx.deps.newUlid());
@@ -563,8 +585,8 @@ export async function recordProviderRefusal(
   }
 }
 
-/** Why an already-escalated run has no escalation seat: unconfigured, free-barred, unknown (the bar is unreadable), else not in the plan's fix seats. */
-async function escalationUnavailableCauseOf(ctx: AdvanceStepContext, record: LaneRunRecord): Promise<string> {
+/** Why an already-escalated run has no escalation seat: unconfigured, free-barred, unknown (the bar is unreadable), inexpressible, else not in the plan's fix seats. */
+export async function escalationUnavailableCauseOf(ctx: AdvanceStepContext, record: LaneRunRecord): Promise<string> {
   const configured = typeof ctx.deps.escalationSeat === 'string' ? ctx.deps.escalationSeat.trim() : '';
   if (configured === '') {
     return 'escalation-seat-unconfigured';
@@ -577,6 +599,37 @@ async function escalationUnavailableCauseOf(ctx: AdvanceStepContext, record: Lan
   } catch {
     // An unreadable bar cannot name the cause.
     return 'escalation-seat-unknown';
+  }
+  let attemptRecords: readonly (AttemptRecord | null)[];
+  try {
+    attemptRecords = await Promise.all(
+      record.attemptIds.map((attemptId) => ctx.deps.attemptRepo.findAttemptById(attemptId)),
+    );
+  } catch {
+    return 'escalation-seat-unknown';
+  }
+  const latest = [...attemptRecords].reverse().find((attempt): attempt is AttemptRecord => attempt !== null) ?? null;
+  let manifest: Record<string, unknown> | null = null;
+  if (latest !== null) {
+    try {
+      manifest = await readVerifiedFrozenManifest(latest, ctx.deps.artifactPort, ctx.deps.computeDigest);
+    } catch {
+      manifest = null;
+    }
+  }
+  const { runAssignmentOf } = await import('./facts.js');
+  const assignment = runAssignmentOf(attemptRecords, manifest);
+  const plan = runSeatPlanOf(attemptRecords);
+  const seat = plan?.getSeats('fix').find((candidate) => candidate.id === configured);
+  if (seat !== undefined && assignment !== null) {
+    const expressibility = fixSeatExpressible(
+      assignment,
+      { tool: seat.tool ?? null, agent: seat.agent ?? null },
+      ctx.deps.isProxy ?? (() => false),
+    );
+    if (expressibility.kind === 'refused') {
+      return 'escalation-seat-not-expressible';
+    }
   }
   return 'escalation-seat-not-in-plan';
 }
@@ -884,7 +937,11 @@ export type SeatEscalationPrecheck =
   | { readonly ok: true }
   | {
       readonly ok: false;
-      readonly reason: 'prior-not-collected-or-cancelled' | 'missing-seat-plan' | 'escalation-seat-not-in-plan';
+      readonly reason:
+        | 'prior-not-collected-or-cancelled'
+        | 'missing-seat-plan'
+        | 'escalation-seat-not-in-plan'
+        | 'escalation-seat-not-expressible';
     };
 
 /**
@@ -895,6 +952,8 @@ export type SeatEscalationPrecheck =
 export function seatEscalationPrecheck(
   gathered: GatheredLaneRunFacts,
   escalationSeat: string | null | undefined,
+  runAssignment: RunAssignment | null | undefined = gathered.runAssignment,
+  isProxy: IsProxy = () => false,
 ): SeatEscalationPrecheck {
   const attempt = gathered.facts.attempt;
   if (attempt === null || (attempt.phase !== 'collected' && attempt.phase !== 'cancelled')) {
@@ -905,10 +964,39 @@ export function seatEscalationPrecheck(
     return { ok: false, reason: 'missing-seat-plan' };
   }
   const wanted = typeof escalationSeat === 'string' ? escalationSeat.trim() : '';
-  if (!runPlan.getSeats('fix').some((seat) => seat.id === wanted)) {
+  const seat = runPlan.getSeats('fix').find((candidate) => candidate.id === wanted);
+  if (seat === undefined) {
     return { ok: false, reason: 'escalation-seat-not-in-plan' };
   }
+  if (runAssignment !== undefined && runAssignment !== null) {
+    const expressibility = fixSeatExpressible(
+      runAssignment,
+      { tool: seat.tool ?? null, agent: seat.agent ?? null },
+      isProxy,
+    );
+    if (expressibility.kind === 'refused') {
+      return { ok: false, reason: 'escalation-seat-not-expressible' };
+    }
+  }
   return { ok: true };
+}
+
+/** The run assignment for an escalation precheck, checked against the latest manifest. */
+async function escalationRunAssignment(
+  ctx: AdvanceStepContext,
+  gathered: GatheredLaneRunFacts,
+): Promise<RunAssignment | null> {
+  const latest = [...gathered.attemptRecords].reverse().find((attempt): attempt is AttemptRecord => attempt !== null) ?? null;
+  let manifest: Record<string, unknown> | null = null;
+  if (latest !== null) {
+    try {
+      manifest = await readVerifiedFrozenManifest(latest, ctx.deps.artifactPort, ctx.deps.computeDigest);
+    } catch {
+      manifest = null;
+    }
+  }
+  const { runAssignmentOf } = await import('./facts.js');
+  return runAssignmentOf(gathered.attemptRecords, manifest);
 }
 
 /**
@@ -962,7 +1050,13 @@ export async function tryEscalatePark(
     }
   }
   if (seatEscalation) {
-    const precheck = seatEscalationPrecheck(gathered, escalationSeat);
+    const runAssignment = await escalationRunAssignment(ctx, gathered);
+    const precheck = seatEscalationPrecheck(
+      gathered,
+      escalationSeat,
+      runAssignment,
+      ctx.deps.isProxy ?? (() => false),
+    );
     if (!precheck.ok) {
       await recordEscalationRefusal(ctx, request, precheck.reason);
       return STAY_PARKED;

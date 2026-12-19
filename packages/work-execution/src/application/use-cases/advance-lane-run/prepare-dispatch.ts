@@ -304,6 +304,30 @@ function fixSeatPlanCheck(
   return { kind: 'seat', seat: selection };
 }
 
+/** The run's tool and agent, as frozen in a brief manifest's model assignment. */
+export interface RunAssignment {
+  readonly tool: string;
+  readonly agent: string;
+}
+
+/**
+ * The run assignment carried by a frozen brief manifest. The tool is trimmed
+ * and defaults to `opencode`; the agent is trimmed. This is the mapping the
+ * dispatch-time expressibility check uses.
+ */
+export function runAssignmentOfManifest(manifest: Record<string, unknown> | null): RunAssignment {
+  const raw = manifest?.['modelAssignment'];
+  const assignment = typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {};
+  const rawTool = assignment['seatTool'];
+  const rawAgent = assignment['agent'];
+  return {
+    tool: typeof rawTool === 'string' && rawTool.trim() !== '' ? rawTool.trim() : 'opencode',
+    agent: typeof rawAgent === 'string' ? rawAgent.trim() : '',
+  };
+}
+
 /** The dispatch-time comparison, kept as the backstop when the shared rule cannot decide. */
 function legacySeatNotExpressible(
   selection: { readonly tool?: string | null; readonly agent?: string | null },
@@ -331,13 +355,12 @@ export function fixSeatForDispatch(
   // `variant: 'default'` explicitly (KF-26).
   const raw = manifest?.['modelAssignment'];
   const assignment = typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
-  const assignmentTool = typeof assignment['seatTool'] === 'string' && assignment['seatTool'].trim() !== ''
-    ? assignment['seatTool'].trim()
-    : 'opencode';
-  const assignmentAgent = typeof assignment['agent'] === 'string' ? assignment['agent'].trim() : '';
+  const runAssignment = runAssignmentOfManifest(manifest);
+  const assignmentTool = runAssignment.tool;
+  const assignmentAgent = runAssignment.agent;
   const assignmentVariant = typeof assignment['variant'] === 'string' ? assignment['variant'] : null;
   const expressibility = fixSeatExpressible(
-    { tool: assignmentTool, agent: assignmentAgent },
+    runAssignment,
     { tool: selection.tool ?? null, agent: selection.agent ?? null },
     isProxy ?? (() => false),
   );
