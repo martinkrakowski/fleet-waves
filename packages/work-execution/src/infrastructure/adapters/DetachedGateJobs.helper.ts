@@ -965,7 +965,13 @@ export class DetachedGateJobs {
    */
   async startSequence(request: SequenceStartRequest): Promise<SequenceStartResult> {
     try {
-      if (!isValidSequenceStart(request)) {
+      let valid = false;
+      try {
+        valid = isValidSequenceStart(request);
+      } catch {
+        valid = false;
+      }
+      if (!valid) {
         return { ok: false, reason: 'sequence-invalid' };
       }
       const { argv, input } = sequenceStartArgs(
