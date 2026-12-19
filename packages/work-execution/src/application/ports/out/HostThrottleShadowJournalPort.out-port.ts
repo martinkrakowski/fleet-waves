@@ -71,9 +71,11 @@ export interface HostThrottleShadowRow {
  * Which rows to read back. A page holds the newest matching rows, newest first, and never splits
  * the rows of one time: a group of rows with the same time that does not fit whole goes to the next
  * page. To read on, ask again with `untilIso` set to the answer's `nextUntilIso`: the next page
- * starts below that time. A row appended later with a time that was already passed belongs to the
- * page that was passed and is not seen by the next one; rows that rotation has removed between two
- * pages are gone by the journal's retention.
+ * starts below that time. Paging is complete for the rows that were stored before the first page was
+ * read: each comes back once, equal times included. A row stored later with the time of the border
+ * (or any time already passed) may be missing from the next page, because the journal is shadow data
+ * that is read afterwards; and rows that rotation has removed between two pages are gone by the
+ * journal's retention.
  */
 export interface HostThrottleShadowQuery {
   /** Only rows recorded at or after this zoned ISO time. */

@@ -353,6 +353,8 @@ function parseJournalText(bytes: Buffer): Parsed {
  * match than fit, the oldest group on the page is left out if rows of its time are cut off (it
  * moves to the next page whole), and `nextUntilIso` is the oldest time on the page, so the next page
  * starts below it. A group of one time larger than `max` is refused: it could never be paged.
+ * Paging is complete for the rows stored before the first page was read; a row stored later with the
+ * time of the border may be missing from the next page (the journal is shadow data, read afterwards).
  */
 function pageOf(rows: readonly HostThrottleShadowRow[], query: ParsedQuery): PageOf {
   const sinceMs = query.sinceIso === undefined ? Number.NEGATIVE_INFINITY : Date.parse(query.sinceIso);

@@ -479,30 +479,45 @@ describe('HostThrottleShadowJournalAdapter', () => {
 
   const pageAt = (n: number) => `2026-12-19T10:${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}.000Z`;
 
-  it('pages newest first with nextUntilIso, and a row appended between two pages repeats and loses nothing', async () => {
+  it('pages are complete for rows stored before the first page was read; a row stored later with the border time is not returned', async () => {
     const journal = new HostThrottleShadowJournalAdapter({ stateDir: dir });
+    const stored: string[] = [];
+    const store = async (n: number, hostName: string) => {
+      stored.push(`${pageAt(n)}/${hostName}`);
+      await journal.append(row({ recordedAtIso: pageAt(n), hostName }));
+    };
     for (let n = 1; n <= 70; n += 1) {
-      await journal.append(row({ recordedAtIso: pageAt(n) }));
+      await store(n, 'lane-a');
     }
+    // Rows that share a time, below and at the page border.
+    await store(3, 'lane-b');
+    await store(3, 'lane-c');
+    await store(7, 'lane-b');
     const first = await journal.list({ max: 64 });
     expect(first.outcome).toBe('listed');
     if (first.outcome !== 'listed') {
       return;
     }
-    expect(first.rows).toHaveLength(64);
-    expect(first.rows[0].recordedAtIso).toBe(pageAt(70));
     expect(first.truncated).toBe(true);
-    expect(first.nextUntilIso).toBe(pageAt(7));
-    // Rows appended now with a time that was already passed belong to the passed page.
-    await journal.append(row({ recordedAtIso: pageAt(7) }));
-    await journal.append(row({ recordedAtIso: pageAt(40) }));
-    await journal.append(row({ recordedAtIso: pageAt(3), hostName: 'lane-z' }));
+    expect(first.rows[0].recordedAtIso).toBe(pageAt(70));
+    // The page ends whole at its oldest time, and the next page starts below it.
+    expect(first.nextUntilIso).toBe(first.rows[first.rows.length - 1].recordedAtIso);
+    // Rows stored after the first page was read, with the border time and with an older time already read.
+    await journal.append(row({ recordedAtIso: first.nextUntilIso as string, hostName: 'lane-late' }));
+    await journal.append(row({ recordedAtIso: pageAt(40), hostName: 'lane-late' }));
     const second = await journal.list({ max: 64, untilIso: first.nextUntilIso });
-    expect(second.outcome === 'listed' && second.rows.map((entry) => entry.recordedAtIso)).toEqual(
-      [6, 5, 4, 3, 3, 2, 1].map(pageAt),
-    );
-    expect(second.outcome === 'listed' && second.truncated).toBe(false);
-    expect(second.outcome === 'listed' && second.nextUntilIso).toBeUndefined();
+    expect(second.outcome).toBe('listed');
+    if (second.outcome !== 'listed') {
+      return;
+    }
+    expect(second.truncated).toBe(false);
+    expect(second.nextUntilIso).toBeUndefined();
+    const keyOf = (entry: HostThrottleShadowRow) => `${entry.recordedAtIso}/${entry.hostName}`;
+    const returned = [...first.rows, ...second.rows].map(keyOf);
+    // Half one: every row stored before the first page was read comes back, once, equal times included.
+    expect([...returned].sort()).toEqual([...stored].sort());
+    // Half two: the rows stored later with a time already passed are not returned by the next page.
+    expect(returned.some((key) => key.endsWith('/lane-late'))).toBe(false);
   });
 
   it('never splits the rows of one time across two pages', async () => {
