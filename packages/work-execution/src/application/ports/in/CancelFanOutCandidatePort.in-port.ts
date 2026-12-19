@@ -28,6 +28,7 @@ export type CancelFanOutCandidateRefusal =
   | 'candidate-branch-unrecorded'
   | 'candidate-path-unrecorded'
   | 'candidate-shares-winner-or-primary'
+  | 'worktree-has-unsaved-work'
   | 'stop-refused'
   | 'attempt-redispatched'
   | 'no-recorded-host'

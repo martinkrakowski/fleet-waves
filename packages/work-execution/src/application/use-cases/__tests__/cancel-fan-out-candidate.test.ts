@@ -41,6 +41,8 @@ import type {
   RemoveFanOutCandidateWorktreeRequest,
   RemoveFanOutCandidateWorktreeResult,
   WorkspacePort,
+  WorktreeInspection,
+  WorktreeInspectionRequest,
 } from '../../ports/out/WorkspacePort.out-port.js';
 import {
   CancelFanOutCandidateUseCase,
@@ -91,8 +93,9 @@ interface CancelPreparedAttemptFake extends CancelPreparedAttemptPort {
 
 interface WorkspaceFake extends Pick<
   WorkspacePort,
-  'removeFanOutCandidateWorktree' | 'deleteSiblingBranch'
+  'removeFanOutCandidateWorktree' | 'deleteSiblingBranch' | 'inspectWorktree'
 > {
+  readonly inspectCalls: WorktreeInspectionRequest[];
   readonly removeCalls: RemoveFanOutCandidateWorktreeRequest[];
   readonly deleteCalls: DeleteSiblingBranchRequest[];
 }
@@ -113,6 +116,7 @@ interface FixtureOptions {
   readonly run?: Partial<LaneRunRecord>;
   readonly attempt?: Partial<AttemptRecord>;
   readonly winner?: Partial<AttemptRecord> | null;
+  readonly inspection?: Partial<WorktreeInspection> | 'throws' | 'unwired';
   readonly clone?: { readonly path: string; readonly worktreeRoot: string };
   readonly stopResult?: StopAttemptResult;
   readonly cancelResult?: CancelPreparedAttemptResult;
@@ -362,10 +366,30 @@ function makeFixture(options: FixtureOptions = {}): Fixture {
 
   const removeCalls: RemoveFanOutCandidateWorktreeRequest[] = [];
   const deleteCalls: DeleteSiblingBranchRequest[] = [];
-  const workspace: WorkspaceFake = {
+  const inspectCalls: WorktreeInspectionRequest[] = [];
+  const workspace = {
+    inspectCalls,
     removeCalls,
     deleteCalls,
-  };
+  } as unknown as WorkspaceFake;
+  if (options.inspection !== 'unwired') {
+    workspace.inspectWorktree = async (request) => {
+      inspectCalls.push(request);
+      if (options.inspection === 'throws') {
+        throw new Error('inspection failed');
+      }
+      return {
+        worktreePath: request.worktreePath,
+        checkedOutCommit: 'abc123',
+        matchesBaseCommit: true,
+        uncommittedPaths: [],
+        untrackedPaths: [],
+        residueFromEarlierAttempts: [],
+        missingExpectedArtifacts: [],
+        ...(typeof options.inspection === 'object' ? options.inspection : {}),
+      };
+    };
+  }
   if (options.omitRemoveWorktree !== true) {
     workspace.removeFanOutCandidateWorktree = async (request) => {
       removeCalls.push(request);
@@ -426,7 +450,8 @@ function totalPortCalls(fixture: Fixture): number {
     fixture.stopAttempt.calls.length +
     fixture.cancelPreparedAttempt.calls.length +
     fixture.workspace.removeCalls.length +
-    fixture.workspace.deleteCalls.length
+    fixture.workspace.deleteCalls.length +
+    fixture.workspace.inspectCalls.length
   );
 }
 
@@ -444,6 +469,7 @@ function expectRefused(
     | 'candidate-branch-unrecorded'
     | 'candidate-path-unrecorded'
     | 'candidate-shares-winner-or-primary'
+    | 'worktree-has-unsaved-work'
     | 'stop-refused'
     | 'attempt-redispatched'
     | 'no-recorded-host'
@@ -503,18 +529,102 @@ describe('CancelFanOutCandidateUseCase', () => {
     expect(fixture.workspace.deleteCalls).toHaveLength(1);
   });
 
-  it('loser cancellation keeps fleet/<runId> when candidate 0 is the loser', async () => {
-    // A candidate recorded on the primary branch is refused as a whole: nothing is stopped, released, removed or deleted.
-    const fixture = makeFixture();
-    fixture.attemptRepo.attempts.set(
-      FAKE_ATTEMPT_ID,
-      storedAttempt({ fanOutBranch: `fleet/${FAKE_RUN_ID}` }),
-    );
+  describe('candidate 0 (its recorded branch is the primary branch)', () => {
+    const asLoser = (extra: Partial<FixtureOptions> = {}): Fixture =>
+      makeFixture({
+        attempt: { fanOutBranch: `fleet/${FAKE_RUN_ID}` },
+        winner: { fanOutBranch: `fleet/${FAKE_RUN_ID}-c2` },
+        ...extra,
+      });
 
-    const result = await fixture.useCase.cancelFanOutCandidate(request());
+    it('loser cancellation keeps fleet/<runId> when candidate 0 is the loser', async () => {
+      const fixture = asLoser();
 
-    expectRefused(result, 'candidate-shares-winner-or-primary');
-    expectNothingTouched(fixture);
+      const result = await fixture.useCase.cancelFanOutCandidate(request());
+
+      expect(result).toEqual({
+        outcome: 'cancelled',
+        attemptId: FAKE_ATTEMPT_ID,
+        capacityReleased: true,
+        worktreeRemoved: true,
+        branchDeleted: false,
+        deletedBranch: null,
+      });
+      expect(fixture.stopAttempt.calls).toHaveLength(1);
+      expect(fixture.journal.releaseCalls).toHaveLength(1);
+      expect(fixture.workspace.removeCalls).toHaveLength(1);
+      expect(fixture.workspace.removeCalls[0]).toMatchObject({
+        expectedBranch: `fleet/${FAKE_RUN_ID}`,
+        worktreePath: '/lanes/attempt-1',
+      });
+      // The primary branch and its commits stay: the branch deletion is never called.
+      expect(fixture.workspace.deleteCalls).toHaveLength(0);
+    });
+
+    it('does not read an unrecorded branch as candidate 0', async () => {
+      const fixture = makeFixture({ attempt: { fanOutBranch: undefined }, winner: { fanOutBranch: `fleet/${FAKE_RUN_ID}-c2` } });
+      expectRefused(await fixture.useCase.cancelFanOutCandidate(request()), 'candidate-branch-unrecorded');
+      expectNothingTouched(fixture);
+    });
+
+    it('touches nothing of candidate 0 when it is the winner, by the run or by its own role', async () => {
+      const byRun = makeFixture({
+        run: { fanOutWinnerAttemptId: FAKE_ATTEMPT_ID },
+        attempt: { fanOutBranch: `fleet/${FAKE_RUN_ID}` },
+      });
+      expectRefused(await byRun.useCase.cancelFanOutCandidate(request()), 'cannot-cancel-winner');
+      const byRole = makeFixture({ attempt: { fanOutBranch: `fleet/${FAKE_RUN_ID}`, fanOutRole: 'winner' } });
+      expectRefused(await byRole.useCase.cancelFanOutCandidate(request()), 'cannot-cancel-winner');
+      expectNothingTouched(byRun);
+      expectNothingTouched(byRole);
+    });
+
+    it('refuses candidate 0 when the winner is on the same branch, shares its path, or the winner records no branch', async () => {
+      const sameBranch = makeFixture({ attempt: { fanOutBranch: `fleet/${FAKE_RUN_ID}` } });
+      expectRefused(await sameBranch.useCase.cancelFanOutCandidate(request()), 'candidate-shares-winner-or-primary');
+      const samePath = asLoser({ attempt: { fanOutBranch: `fleet/${FAKE_RUN_ID}`, worktreePath: '/lanes/attempt-winner' } });
+      expectRefused(await samePath.useCase.cancelFanOutCandidate(request()), 'candidate-shares-winner-or-primary');
+      for (const fanOutBranch of [undefined, null, '', 'fleet/other-run', `fleet/${FAKE_RUN_ID}-c3`]) {
+        const unrecorded = makeFixture({
+          attempt: { fanOutBranch: `fleet/${FAKE_RUN_ID}` },
+          winner: { fanOutBranch: fanOutBranch as unknown as string },
+        });
+        expectRefused(await unrecorded.useCase.cancelFanOutCandidate(request()), 'winner-unreadable');
+        expectNothingTouched(unrecorded);
+      }
+      expectNothingTouched(sameBranch);
+      expectNothingTouched(samePath);
+    });
+
+    it('keeps the worktree and answers a typed refusal when it holds uncommitted or untracked work', async () => {
+      // The workspace removal is forced and has no dirty check (see workspace-fan-out-cleanup.test.ts), so the
+      // use case reads the worktree first: work that exists nowhere else must not vanish without a word.
+      for (const inspection of [{ uncommittedPaths: ['src/a.ts'] }, { untrackedPaths: ['notes.md'] }]) {
+        const fixture = asLoser({ inspection });
+        expectRefused(await fixture.useCase.cancelFanOutCandidate(request()), 'worktree-has-unsaved-work');
+        expect(fixture.workspace.inspectCalls).toEqual([
+          { worktreePath: '/lanes/attempt-1', baseCommit: 'abc123', expectedArtifactPaths: [], recordedHost: storedRunner() },
+        ]);
+        expect(fixture.workspace.removeCalls).toHaveLength(0);
+        expect(fixture.workspace.deleteCalls).toHaveLength(0);
+      }
+      const unreadable = asLoser({ inspection: 'throws' });
+      expect(await unreadable.useCase.cancelFanOutCandidate(request())).toEqual({
+        outcome: 'unknown',
+        attemptId: FAKE_ATTEMPT_ID,
+        reason: 'worktree-state-unreadable',
+      });
+      expect(unreadable.workspace.removeCalls).toHaveLength(0);
+      const unwired = asLoser({ inspection: 'unwired' });
+      expectRefused(await unwired.useCase.cancelFanOutCandidate(request()), 'not-configured');
+      expect(unwired.workspace.removeCalls).toHaveLength(0);
+    });
+
+    it('does not read the worktree of a sibling candidate, whose branch goes with it', async () => {
+      const fixture = makeFixture();
+      expect((await fixture.useCase.cancelFanOutCandidate(request())).outcome).toBe('cancelled');
+      expect(fixture.workspace.inspectCalls).toHaveLength(0);
+    });
   });
 
   it('still-running or unknown stop leaves slot held, worktree intact, and branch intact', async () => {

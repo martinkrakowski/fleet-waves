@@ -52,7 +52,7 @@ export interface CancelFanOutCandidateDependencies {
   readonly cancelPreparedAttempt: CancelPreparedAttemptPort;
   readonly workspace: Pick<
     WorkspacePort,
-    'removeFanOutCandidateWorktree' | 'deleteSiblingBranch'
+    'removeFanOutCandidateWorktree' | 'deleteSiblingBranch' | 'inspectWorktree'
   >;
   readonly isProxy: IsProxy;
 }
@@ -145,31 +145,33 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
       return { outcome: 'refused', reason: 'not-fan-out-candidate' };
     }
 
-    // The winner's record is read before anything is touched: a winner that cannot be read, or that the run does not
-    // list, leaves nothing to compare the candidate against, so the answer is a refusal and nothing is changed.
+    // The winner's record is read before anything is touched: a winner that cannot be read, that the run does not
+    // list, or that records no branch or path of its own leaves nothing to compare the candidate against, so the
+    // answer is a refusal and nothing is changed.
+    const primaryBranch = run.branchName ?? `fleet/${run.runId}`;
+    const siblingBranches = [`fleet/${run.runId}-c1`, `fleet/${run.runId}-c2`];
+    const isOwnBranch = (branch: unknown): branch is string =>
+      typeof branch === 'string' && (branch === primaryBranch || branch === `fleet/${run.runId}` || siblingBranches.includes(branch));
     const winner = run.attemptIds.includes(winnerAttemptId)
       ? await this.deps.attemptRepo.findAttemptById(winnerAttemptId)
       : null;
-    if (winner === null || !isRecordedPath(winner.worktreePath)) {
+    if (winner === null || !isRecordedPath(winner.worktreePath) || !isOwnBranch(winner.fanOutBranch)) {
       return { outcome: 'refused', reason: 'winner-unreadable' };
     }
 
-    // The candidate must name its own sibling branch and its own path. A record without a branch is never read as
-    // the primary branch, and a branch or path shared with the winner or the primary is never removed.
+    // The candidate must RECORD its own branch and its own path. A record without a branch is never read as the
+    // primary branch. A candidate on the primary branch (candidate 0) keeps that branch: only its session, slot and
+    // worktree are cleaned. A branch or path shared with the winner, or the project clone itself, is never removed.
     const candidateBranch = attempt.fanOutBranch;
     if (typeof candidateBranch !== 'string' || candidateBranch === '') {
       return { outcome: 'refused', reason: 'candidate-branch-unrecorded' };
     }
-    const primaryBranch = run.branchName ?? `fleet/${run.runId}`;
-    if (
-      candidateBranch === primaryBranch ||
-      candidateBranch === `fleet/${run.runId}` ||
-      candidateBranch === winner.fanOutBranch
-    ) {
-      return { outcome: 'refused', reason: 'candidate-shares-winner-or-primary' };
-    }
-    if (candidateBranch !== `fleet/${run.runId}-c1` && candidateBranch !== `fleet/${run.runId}-c2`) {
+    const onPrimaryBranch = candidateBranch === primaryBranch || candidateBranch === `fleet/${run.runId}`;
+    if (!onPrimaryBranch && !siblingBranches.includes(candidateBranch)) {
       return { outcome: 'refused', reason: 'not-fan-out-candidate' };
+    }
+    if (candidateBranch === winner.fanOutBranch) {
+      return { outcome: 'refused', reason: 'candidate-shares-winner-or-primary' };
     }
     if (!isRecordedPath(attempt.worktreePath)) {
       return { outcome: 'refused', reason: 'candidate-path-unrecorded' };
@@ -177,7 +179,8 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
     if (samePath(attempt.worktreePath, winner.worktreePath)) {
       return { outcome: 'refused', reason: 'candidate-shares-winner-or-primary' };
     }
-    const siblingBranch: string = candidateBranch;
+    // The sibling branch to delete; null for candidate 0, whose branch (the primary branch) is never deleted.
+    const siblingBranch: string | null = onPrimaryBranch ? null : candidateBranch;
 
     const workOrder = await this.deps.workOrderRepo.findWorkOrderById(run.workOrderId);
     if (workOrder === null) {
@@ -217,7 +220,7 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
       return { outcome: 'refused', reason: 'not-configured' };
     }
     const deleteBranch = this.deps.workspace.deleteSiblingBranch;
-    if (typeof deleteBranch !== 'function') {
+    if (siblingBranch !== null && typeof deleteBranch !== 'function') {
       return { outcome: 'refused', reason: 'not-configured' };
     }
 
@@ -310,6 +313,16 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
       };
     }
 
+    // Candidate 0 keeps its branch, so only work that lives in the worktree alone could vanish. The workspace
+    // removal is forced and has no dirty check, so the worktree is read first: unsaved or unreadable state is a
+    // typed answer and the worktree stays.
+    if (onPrimaryBranch) {
+      const unsaved = await this.unsavedWorkOf(attempt, decoded.attemptId);
+      if (unsaved !== null) {
+        return unsaved;
+      }
+    }
+
     const worktreeResult = await removeWorktree.call(this.deps.workspace, {
       clonePath: clone.path,
       worktreeRoot: clone.worktreeRoot,
@@ -331,7 +344,7 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
       };
     }
 
-    {
+    if (siblingBranch !== null && typeof deleteBranch === 'function') {
       const branchResult = await deleteBranch.call(this.deps.workspace, {
         clonePath: clone.path,
         runId: run.runId,
@@ -358,9 +371,34 @@ export class CancelFanOutCandidateUseCase implements CancelFanOutCandidatePort {
       attemptId: decoded.attemptId,
       capacityReleased: true,
       worktreeRemoved: true,
-      branchDeleted: true,
+      branchDeleted: siblingBranch !== null,
       deletedBranch: siblingBranch,
     };
+  }
+
+  /** Null when the worktree holds no uncommitted or untracked path; else the answer that leaves it in place. */
+  private async unsavedWorkOf(
+    attempt: AttemptRecord,
+    attemptId: string,
+  ): Promise<CancelFanOutCandidateResult | null> {
+    const inspect = this.deps.workspace.inspectWorktree;
+    if (typeof inspect !== 'function') {
+      return { outcome: 'refused', reason: 'not-configured' };
+    }
+    try {
+      const inspection = await inspect.call(this.deps.workspace, {
+        worktreePath: attempt.worktreePath,
+        baseCommit: attempt.baseCommit,
+        expectedArtifactPaths: [],
+        recordedHost: attempt.runner,
+      });
+      if (inspection.uncommittedPaths.length > 0 || inspection.untrackedPaths.length > 0) {
+        return { outcome: 'refused', reason: 'worktree-has-unsaved-work' };
+      }
+      return null;
+    } catch {
+      return { outcome: 'unknown', attemptId, reason: 'worktree-state-unreadable' };
+    }
   }
 
   private decodeRequest(request: CancelFanOutCandidateRequest): DecodedRequest | null {
