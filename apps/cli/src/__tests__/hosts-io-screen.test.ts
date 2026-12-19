@@ -23,6 +23,13 @@ import type {
 } from "@fleet/onboarding";
 
 import { runCli, type CliIo } from "../index.js";
+import {
+  confirmAndWrite,
+  installationKeys,
+  isWriteDigest,
+  screenedHostsIo,
+  type WriteDigest,
+} from "../hosts.js";
 
 const HOSTS_SOURCE = readFileSync(
   path.join(import.meta.dirname, "..", "hosts.ts"),
@@ -84,6 +91,360 @@ describe("hosts.ts output architecture", () => {
       expect(at, `${handler} is called from hostsCommand`).toBeGreaterThan(wrapAt);
     }
     expect(entry).not.toMatch(/\b(?:daemonCommand|listHosts|removeHost|renameHost|writeHost)\([^)]*rawIo/);
+  });
+
+  it("forbids WriteDigest type assertions and checks WriteDigest at runtime in stdoutDigest", () => {
+    expect(code).not.toMatch(
+      /\bas\s+(?:unknown\s+as\s+)?WriteDigest\b|<\s*WriteDigest\s*>/,
+    );
+    expect(code).toContain("export function isWriteDigest(");
+    expect(wrapper).toContain("isWriteDigest(digest)");
+    expect(rest.match(/\.stdoutDigest\(/g)).toHaveLength(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Runtime write-digest validation (HN1c-b)
+// ---------------------------------------------------------------------------
+
+describe("hosts: WriteDigest runtime guard (HN1c-b)", () => {
+  const fakeSecret = `ghp_${"a".repeat(24)}`;
+  const credPath = ["", "home", "alice", ".ssh"].join("/");
+
+  it("isWriteDigest accepts only 64-character lowercase hex strings", () => {
+    expect(isWriteDigest("0123456789abcdef".repeat(4))).toBe(true);
+    for (const invalid of [
+      "",
+      "a".repeat(63),
+      "a".repeat(65),
+      "A".repeat(64),
+      "g".repeat(64),
+      "a".repeat(64) + "\n",
+      null,
+      undefined,
+      42,
+      {},
+      {
+        toString(): string {
+          throw new Error("boom");
+        },
+      },
+    ]) {
+      expect(isWriteDigest(invalid)).toBe(false);
+    }
+  });
+
+  it("stdoutDigest refuses non-64-hex, uppercase, wrong-typed and throwing values without writing to stdout (F96-1, F96-5, F96-8)", () => {
+    const validDigest = "0123456789abcdef".repeat(4);
+    if (!isWriteDigest(validDigest)) {
+      throw new Error("the test digest is invalid");
+    }
+    const invalidDigests: readonly unknown[] = [
+      "",
+      "A".repeat(64),
+      "z".repeat(64),
+      fakeSecret,
+      credPath,
+      null,
+      {
+        toString(): string {
+          throw new Error("boom");
+        },
+      },
+    ];
+    for (const invalid of invalidDigests) {
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const out = screenedHostsIo(
+        {
+          stdout: (text) => stdout.push(text),
+          stderr: (text) => stderr.push(text),
+        },
+        [],
+      );
+      const result = out.stdoutDigest(
+        "before ",
+        invalid as unknown as WriteDigest,
+        " after",
+      );
+      expect(result).toBe(false);
+      expect(stdout.join("")).toBe("");
+      expect(stderr.join("")).toBe("hosts: invalid write digest\n");
+      expect(`${stdout.join("")}${stderr.join("")}`).not.toContain(fakeSecret);
+      expect(`${stdout.join("")}${stderr.join("")}`).not.toContain(credPath);
+    }
+
+    for (const boundary of [
+      { before: null, after: " after" },
+      { before: "before ", after: 42 },
+    ]) {
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const out = screenedHostsIo(
+        {
+          stdout: (text) => stdout.push(text),
+          stderr: (text) => stderr.push(text),
+        },
+        [],
+      );
+      const result = out.stdoutDigest(
+        boundary.before as unknown as string,
+        validDigest,
+        boundary.after as unknown as string,
+      );
+      expect(result).toBe(false);
+      expect(stdout.join("")).toBe("");
+      expect(stderr.join("")).toBe("hosts: invalid write digest\n");
+    }
+
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const out = screenedHostsIo(
+      {
+        stdout: (text) => stdout.push(text),
+        stderr: (text) => stderr.push(text),
+      },
+      [fakeSecret],
+    );
+    expect(
+      out.stdoutDigest(`before ${fakeSecret} `, validDigest, "after"),
+    ).toBe(true);
+    expect(stdout.join("")).toContain("<host key withheld>");
+    expect(stdout.join("")).toContain(validDigest);
+    expect(stdout.join("")).not.toContain(fakeSecret);
+    expect(stderr.join("")).toBe("");
+  });
+
+  it("confirmAndWrite refuses an invalid write receipt hash without echoing it or writing stdout receipt (F96-3, F96-4, F96-5, F96-8)", async () => {
+    for (const wrapped of [true, false]) {
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const rawIo: CliIo = {
+        stdout: (text) => stdout.push(text),
+        stderr: (text) => stderr.push(text),
+      };
+      const out: CliIo = wrapped ? screenedHostsIo(rawIo, []) : rawIo;
+      const directory = makeTempDir();
+      const file = path.join(directory, "fleet.json");
+      const value = { schemaVersion: 2, hosts: {} };
+      let writes = 0;
+      const code = await confirmAndWrite(
+        file,
+        {
+          status: "read",
+          hash: "a".repeat(64),
+          text: `${JSON.stringify(value)}\n`,
+          value,
+        },
+        { schemaVersion: 2, hosts: {} },
+        { yes: true },
+        out,
+        {
+          write: async () => {
+            writes += 1;
+            return { status: "written", file, hash: fakeSecret };
+          },
+        },
+      );
+      expect(writes).toBe(1);
+      expect(code).toBe(1);
+      expect(stdout.join("")).not.toContain("written ");
+      expect(stdout.join("")).not.toContain(fakeSecret);
+      expect(stderr.join("").endsWith("hosts: invalid write digest\n")).toBe(
+        true,
+      );
+      expect(stderr.join("")).not.toContain(fakeSecret);
+      expect(stderr.join("")).not.toContain(file);
+    }
+  });
+
+  it("screenedHostsIo tolerates non-string text, sparse key arrays and getter elements without throwing (F96-1)", () => {
+    let getterCalls = 0;
+    const keys: unknown[] = [];
+    keys.length = 2;
+    Object.defineProperty(keys, 1, {
+      enumerable: true,
+      get(): never {
+        getterCalls += 1;
+        throw new Error("boom");
+      },
+    });
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const out = screenedHostsIo(
+      {
+        stdout: (text) => stdout.push(text),
+        stderr: (text) => stderr.push(text),
+      },
+      keys as unknown as string[],
+    );
+    expect(() => {
+      out.addKeys(keys as unknown as string[]);
+      expect(out.screen(null as unknown as string)).toBe("");
+      out.stdout(null as unknown as string);
+      out.stderr(null as unknown as string);
+    }).not.toThrow();
+    expect(getterCalls).toBe(0);
+    expect(stdout.join("")).toBe("");
+    expect(stderr.join("")).toBe("");
+    out.stdout("visible\n");
+    out.stderr("warning\n");
+    expect(stdout.join("")).toBe("visible\n");
+    expect(stderr.join("")).toBe("warning\n");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Installation object keys and string leaves (HN1c-c)
+// ---------------------------------------------------------------------------
+
+describe("hosts: installationKeys object keys and string leaves (HN1c-c)", () => {
+  it("collects both own object keys and string leaves while skipping array index keys", () => {
+    const keys = installationKeys({
+      hosts: { alphaHost: { sshAlias: "box.lan", roles: ["runner"] } },
+    });
+    expect(keys).toEqual(
+      expect.arrayContaining([
+        "hosts",
+        "alphaHost",
+        "sshAlias",
+        "box.lan",
+        "roles",
+        "runner",
+      ]),
+    );
+    expect(keys).not.toContain("0");
+  });
+
+  it("screens a prefixed token-shaped object key with a boolean leaf in fleet.json and --from-descriptor (F96-5)", async () => {
+    const prefixedKey = `ops-label.${"k".repeat(24)}`;
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const rawIo: CliIo = {
+      stdout: (text) => stdout.push(text),
+      stderr: (text) => stderr.push(text),
+    };
+    const keys = installationKeys({ hosts: { [prefixedKey]: true } });
+    expect(keys).toContain(prefixedKey);
+    const out = screenedHostsIo(rawIo, keys);
+    out.stdout(`seen ${prefixedKey}\n`);
+    expect(stdout.join("")).toContain("<host key withheld>");
+    expect(stdout.join("")).not.toContain(prefixedKey);
+    expect(stdout.join("")).not.toContain("ops-label.");
+
+    const fleetDirectory = makeTempDir();
+    const fleetFile = path.join(fleetDirectory, "fleet.json");
+    writeFileSync(
+      fleetFile,
+      `${JSON.stringify(
+        {
+          schemaVersion: 2,
+          forge: { mode: "none" },
+          hosts: { [prefixedKey]: true },
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    const fleetRun = await run(["list"], fleetFile, "prompt-y");
+    expect(fleetRun.code).toBe(1);
+    expect(fleetRun.stdout).not.toContain(prefixedKey);
+    expect(fleetRun.stdout).not.toContain("ops-label.");
+    expect(fleetRun.stderr).not.toContain(prefixedKey);
+    expect(fleetRun.stderr).not.toContain("ops-label.");
+
+    const { file, dir } = fixture("plain");
+    const descriptorPath = path.join(dir, "descriptor.json");
+    writeFileSync(
+      descriptorPath,
+      `${JSON.stringify(
+        {
+          port: 4170,
+          worktreeRoot: path.join(dir, "descriptor-worktrees"),
+          tools: [{ name: "opencode", version: "1.0.0" }],
+          [prefixedKey]: true,
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    const descriptorRun = await run(
+      ["add", "newhost", "--from-descriptor", descriptorPath, ...VERIFIER],
+      file,
+      "yes-flag",
+    );
+    expect([0, 1, 2]).toContain(descriptorRun.code);
+    expect(descriptorRun.stdout).not.toContain(prefixedKey);
+    expect(descriptorRun.stdout).not.toContain("ops-label.");
+    expect(descriptorRun.stderr).not.toContain(prefixedKey);
+    expect(descriptorRun.stderr).not.toContain("ops-label.");
+  });
+
+  it("never throws on null, primitives, sparse arrays, throwing getters, cyclic objects or throwing proxies (F96-1, F96-4)", () => {
+    let getterCalls = 0;
+    const sparse: string[] = [];
+    sparse[50] = "leaf-val";
+    const hostile: Record<string, unknown> = { okKey: "okLeaf" };
+    Object.defineProperty(hostile, "badGetter", {
+      enumerable: true,
+      get(): never {
+        getterCalls += 1;
+        throw new Error("boom");
+      },
+    });
+    const cyclic: Record<string, unknown> = { okKey: "cycle-leaf" };
+    cyclic.self = cyclic;
+    const throwingProxy = new Proxy(
+      {},
+      {
+        ownKeys(): never {
+          throw new Error("boom");
+        },
+      },
+    );
+
+    for (const value of [
+      null,
+      undefined,
+      42,
+      sparse,
+      hostile,
+      cyclic,
+      throwingProxy,
+    ]) {
+      expect(() => installationKeys(value)).not.toThrow();
+    }
+    expect(installationKeys(null)).toEqual([]);
+    expect(installationKeys(undefined)).toEqual([]);
+    expect(installationKeys(42)).toEqual([]);
+    expect(installationKeys(sparse)).toContain("leaf-val");
+    expect(installationKeys(sparse)).not.toContain("50");
+    expect(installationKeys(hostile)).toContain("badGetter");
+    expect(installationKeys(hostile)).toContain("okKey");
+    expect(installationKeys(hostile)).toContain("okLeaf");
+    expect(getterCalls).toBe(0);
+    expect(installationKeys(throwingProxy)).toEqual([]);
+  });
+
+  it("bounds depth at 8 and node/key budget at 2000 (F96-7)", () => {
+    let nested: Record<string, unknown> = { leaf: "deep-leaf" };
+    for (let level = 14; level >= 0; level -= 1) {
+      nested = { [`level${level}`]: nested };
+    }
+    const keys = installationKeys(nested);
+    expect(keys).toContain("level0");
+    expect(keys).toContain("level8");
+    expect(keys).not.toContain("level9");
+    expect(keys).not.toContain("leaf");
+    expect(keys).not.toContain("deep-leaf");
+
+    const wide: Record<string, unknown> = {};
+    for (let index = 0; index < 5000; index += 1) {
+      wide[`key${index}`] = true;
+    }
+    expect(installationKeys(wide).length).toBeLessThanOrEqual(2000);
   });
 });
 

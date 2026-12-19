@@ -1238,15 +1238,15 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
   });
 
   it('an unknown slow gate is never a pass: it journals an ambiguous accept and asks for no assessment', async () => {
-    for (const answer of [
-      { verdict: 'unknown', reason: 'Unknown: gate evaluation did not finish' } as const,
-      'throw' as const,
-    ]) {
-      const harness = await acceptingHarness();
-      wireGate(harness, answer);
-      expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'ambiguous', reasonCode: 'acceptance-unknown' });
-      expect(harness.receiptsRequests).toEqual([]);
-    }
+    // A thrown gate stays an ambiguous accept; a gate that answered with no verdict is an infrastructure answer (SLOWGATE).
+    const thrown = await acceptingHarness();
+    wireGate(thrown, 'throw');
+    expect(await advance(thrown)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'ambiguous', reasonCode: 'acceptance-unknown' });
+    expect(thrown.receiptsRequests).toEqual([]);
+    const unknown = await acceptingHarness();
+    wireGate(unknown, { verdict: 'unknown', reason: 'Unknown: gate evaluation did not finish' });
+    expect(await advance(unknown)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'completed', reasonCode: 'acceptance-rejected', detail: 'slow-gate-infra' });
+    expect(unknown.receiptsRequests).toEqual([]);
   });
 
   it('keeps today path when no gate port is wired', async () => {
@@ -1285,6 +1285,116 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
     expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'completed', reasonCode: 'accepted' });
     expect(requests).toHaveLength(1);
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'opening-pr' });
+  });
+
+  // SLOWGATE: the slow phase gets one more run of its failed commands before the head is rejected, and an
+  // infrastructure answer is retried a bounded number of times without using up that one retry.
+  type SlowAnswer = 'failed' | 'unknown' | 'passed';
+
+  /** Wires a scripted slow gate: each call answers the next entry; the failing predicate names `files`. */
+  async function scriptedSlowGate(
+    harness: Harness,
+    answers: readonly SlowAnswer[],
+    options: { readonly files?: readonly string[]; readonly owned?: readonly string[] } = {},
+  ): Promise<unknown[]> {
+    const requests: unknown[] = [];
+    const queue = [...answers];
+    (harness.deps as { gatePhases?: boolean }).gatePhases = true;
+    (harness.deps as { workOrderRepo?: unknown }).workOrderRepo = {
+      findWorkOrderById: async () => ({ ownedPaths: options.owned ?? ['packages/mine/src'] }),
+    };
+    const journal = harness.deps.executionJournal as unknown as { appendJournalEntry(entry: unknown): Promise<void> };
+    await journal.appendJournalEntry({
+      id: `attempt-example-1:accept:${COMMIT}/g10:1`,
+      attemptId: 'attempt-example-1',
+      workOrderId: 'wo-example-1',
+      action: 'accept',
+      baseCommit: 'b'.repeat(40),
+      recordedAtIso: NOW,
+      sessionId: 'session-example-1',
+      status: 'failed',
+      detail: JSON.stringify({
+        predicate: 'command 1: yarn test',
+        kind: 'command',
+        verdict: 'fail',
+        exitCode: 1,
+        durationMs: 1,
+        detail: 'exit 1',
+        ...(options.files === undefined ? {} : { failingFiles: options.files }),
+      }),
+    });
+    (harness.deps as { evaluateAttemptGate?: unknown }).evaluateAttemptGate = {
+      evaluateAttemptGate: async (request: unknown) => {
+        requests.push(request);
+        const next = queue.shift() ?? 'passed';
+        if (next === 'passed') {
+          return { verdict: 'passed', results: [], commandIndexes: [] };
+        }
+        return next === 'failed' ? { verdict: 'failed', reason: 'slow failed', results: [], commandIndexes: [1] } : { verdict: 'unknown', reason: 'no slot' };
+      },
+    };
+    return requests;
+  }
+
+  it('retries a slow-gate failure once when it names only files outside the lane, and accepts when the retry passes', async () => {
+    const harness = await acceptingHarness();
+    const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { files: ['packages/other/src/daemon.test.ts'] });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', reasonCode: 'acceptance-rejected', detail: 'slow-gate' });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'completed', reasonCode: 'accepted' });
+    expect(requests).toMatchObject([{ phase: 'slow' }, { phase: 'slow', gateRun: 1 }]);
+  });
+
+  it('a second slow-gate failure at the same head goes to the fix round: no loop, never a pass', async () => {
+    const harness = await acceptingHarness();
+    const requests = await scriptedSlowGate(harness, ['failed', 'failed', 'failed'], { files: ['packages/other/src/daemon.test.ts'] });
+    await advance(harness);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', reasonCode: 'acceptance-rejected', detail: 'slow-gate' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(requests).toHaveLength(2);
+  });
+
+  it.each([
+    ['a file the lane owns', ['packages/mine/src/a.test.ts']],
+    ['a file in the lane\'s own package', ['packages/mine/test/b.test.ts']],
+  ])('does not retry away a failure in %s: it is recorded and goes to the fix round', async (_name, files) => {
+    const harness = await acceptingHarness();
+    const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { files });
+    await advance(harness);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('retries a failure that names no file once; an unreadable work order is never retried', async () => {
+    const harness = await acceptingHarness();
+    const requests = await scriptedSlowGate(harness, ['failed', 'passed']);
+    await advance(harness);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', reasonCode: 'accepted' });
+    expect(requests).toHaveLength(2);
+
+    const unreadable = await acceptingHarness();
+    await scriptedSlowGate(unreadable, ['failed', 'passed']);
+    (unreadable.deps as { workOrderRepo?: unknown }).workOrderRepo = { findWorkOrderById: async () => { throw new Error('unreadable'); } };
+    await advance(unreadable);
+    expect(await advance(unreadable)).toEqual({ outcome: 'entered', state: 'fixing' });
+  });
+
+  it('retries an infrastructure answer up to a bound, then parks ambiguous, never passing it', async () => {
+    const harness = await acceptingHarness();
+    const requests = await scriptedSlowGate(harness, ['unknown', 'unknown', 'unknown', 'passed']);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'completed', reasonCode: 'acceptance-rejected', detail: 'slow-gate-infra' });
+    expect(await advance(harness)).toMatchObject({ result: 'completed', detail: 'slow-gate-infra' });
+    expect(await advance(harness)).toMatchObject({ result: 'completed', detail: 'slow-gate-infra' });
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ambiguous' });
+    expect(requests).toHaveLength(3);
+  });
+
+  it('an infrastructure answer does not use up the retry of a real failure', async () => {
+    const harness = await acceptingHarness();
+    const requests = await scriptedSlowGate(harness, ['unknown', 'failed', 'passed'], { files: ['packages/other/src/x.test.ts'] });
+    await advance(harness);
+    await advance(harness);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'completed', reasonCode: 'accepted' });
+    expect(requests).toHaveLength(3);
   });
 
   it('parks a slow-gate failure at round 2 instead of starting another fix round', async () => {

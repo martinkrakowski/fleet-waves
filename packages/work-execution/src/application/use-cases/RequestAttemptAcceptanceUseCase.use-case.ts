@@ -730,6 +730,48 @@ type StoredGateOutcome =
   | { readonly kind: 'completed'; readonly verdict: GateVerdict }
   | { readonly kind: 'incomplete'; readonly reason: string };
 
+/**
+ * SLOWGATE: the commands a slow-phase retry run re-runs. A retry run (journal run n >= 1 of the slow phase) re-runs
+ * ONLY the commands that did not pass in the run before it (its stored predicate results: `fail`, `unknown` or
+ * `skipped`); a command that passed there is carried over with its stored result, so the journal of run n still
+ * holds every predicate and both runs stay recorded. `null` when nothing can be carried: the prior run's results are
+ * not all stored and readable, no command passed, or nothing is left to re-run (the whole phase runs, as before).
+ * Cost: O(entries).
+ */
+function slowRetrySubsetOf(
+  entries: readonly ActionJournalEntryRecord[],
+  attemptId: string,
+  candidateHeadSha: string,
+  priorRunNumber: number,
+  expected: readonly ExpectedGatePredicate[],
+): { readonly indexes: readonly number[]; readonly carried: ReadonlyMap<number, GatePredicateResult> } | null {
+  const prefix = gateRunPrefix(attemptId, candidateHeadSha, priorRunNumber);
+  const byId = new Map<string, ActionJournalEntryRecord>();
+  for (const entry of entries) {
+    if (typeof entry.id === 'string' && entry.attemptId === attemptId && entry.action === 'accept' && entry.id.startsWith(prefix)) {
+      byId.set(entry.id, entry);
+    }
+  }
+  const indexes: number[] = [];
+  const carried = new Map<number, GatePredicateResult>();
+  for (let position = 0; position < expected.length; position += 1) {
+    const entry = byId.get(`${prefix}${position + 1}`);
+    const parsed = entry === undefined ? null : parseStoredPredicateResult(entry);
+    if (parsed === null || parsed.name !== expected[position].name || parsed.kind !== expected[position].kind) {
+      return null;
+    }
+    if (position < 2) {
+      continue;
+    }
+    if (parsed.verdict === 'pass') {
+      carried.set(position - 2, parsed);
+    } else {
+      indexes.push(position - 2);
+    }
+  }
+  return indexes.length > 0 && carried.size > 0 ? { indexes, carried } : null;
+}
+
 function readStoredGateOutcome(
   entries: readonly ActionJournalEntryRecord[],
   attemptId: string,
@@ -1552,6 +1594,11 @@ export class RequestAttemptAcceptanceUseCase
           recordElapsedMs += Math.max(0, recordNowMs() - beganMs);
         }
       };
+      // SLOWGATE: a slow-phase retry run re-runs only the commands that did not pass in the run before it.
+      const retrySubset =
+        plan.kind === 'two-phase' && phase === 'slow' && effectiveRun >= 1
+          ? slowRetrySubsetOf(priorEntries, id, candidateHeadSha, runNumber - 1, expected)
+          : null;
       const gateResult = await gatePort.evaluateGatePredicates({
         ...(allowPending
           ? { jobKey: gateKey, knownJobs: knownJobs ?? [], recordJob }
@@ -1564,7 +1611,9 @@ export class RequestAttemptAcceptanceUseCase
         allowedPathPrefixes,
         ...(ownedPaths !== undefined ? { ownedPaths } : {}),
         ...(expectedArtifacts !== undefined ? { expectedArtifacts } : {}),
-        spec: plan.kind === 'two-phase' ? { ...spec.toJSON(), commands: phaseCommands } : spec.toJSON(),
+        spec: plan.kind === 'two-phase'
+          ? { ...spec.toJSON(), commands: retrySubset === null ? phaseCommands : retrySubset.indexes.map((index) => phaseCommands[index]) }
+          : spec.toJSON(),
       });
       if (gateResult.outcome === 'pending') {
         // The jobs are journalled once each (a repeat collides and is ignored);
@@ -1671,7 +1720,24 @@ export class RequestAttemptAcceptanceUseCase
         return gateUnknown('Unknown: gate predicates unavailable: ' + gateResult.reason);
       }
 
-      if (!resultsMatchExpectedPredicates(gateResult.results, expected)) {
+      // The retry run's results are the commit and diff checks of this run, the re-run commands (named by their
+      // own place in the phase) and the carried passes of the run before: one full row set, as every run stores.
+      const gotResults =
+        retrySubset !== null && Array.isArray(gateResult.results) && gateResult.results.length === 2 + retrySubset.indexes.length
+          ? [
+              gateResult.results[0],
+              gateResult.results[1],
+              ...phaseCommands.map((_, index) => {
+                const carried = retrySubset.carried.get(index);
+                if (carried !== undefined) {
+                  return carried;
+                }
+                const ran = gateResult.results[2 + retrySubset.indexes.indexOf(index)];
+                return { ...ran, name: expected[2 + index].name };
+              }),
+            ]
+          : gateResult.results;
+      if (!resultsMatchExpectedPredicates(gotResults, expected)) {
         try {
           await journal.appendJournalEntry({
             id: gateRunPrefix(id, candidateHeadSha, runNumber) + '1',
@@ -1705,7 +1771,7 @@ export class RequestAttemptAcceptanceUseCase
       // `failed`. A first occurrence, a different prior cause, or a null /
       // congestion exit (75, 137, 143) is left as congested `unknown`.
       const results = promoteConsecutiveEnvironmentFailure(
-        gateResult.results,
+        gotResults,
         resolutionEntries,
         id,
         candidateHeadSha,

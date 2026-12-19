@@ -437,6 +437,7 @@ describe('releaseHeldWorkOrders', () => {
       { ...real, workOrderId: 'wo-bad', request: { ...real.request, ownedPaths: 'nope' } },
       { ...real, workOrderId: 'wo-bad2', request: null },
     ];
+    // The malformed lookalike (same lane, same instant, later id) never keeps the valid record held.
     expect(await state.useCase.releaseHeldWorkOrders(NOW)).toEqual({ outcome: 'completed', released: ['wo-b'], reheld: [] });
     expect(await heldRecord(state)).toBeNull();
   });
@@ -507,9 +508,9 @@ function prWorld() {
 describe('releaseHeldWorkOrders forge-backed records', () => {
   const pathFor = (id: string) => `packages/${id}/src`;
 
-  async function holdBehindPr(state: State, id: string, number: number, world: ReturnType<typeof prWorld>) {
+  async function holdBehindPr(state: State, id: string, number: number, world: ReturnType<typeof prWorld>, laneId?: string) {
     world.prs.set(number, { state: 'open', files: [`${pathFor(id)}/x.ts`] });
-    await holdB(state, { workOrderId: id, ownedPaths: [pathFor(id)] });
+    await holdB(state, { workOrderId: id, ownedPaths: [pathFor(id)], ...(laneId !== undefined ? { laneId } : {}) });
     expect(await heldRecord(state, id)).toMatchObject({ blockerKind: 'open-pr', blockerId: String(number) });
   }
 
@@ -518,7 +519,7 @@ describe('releaseHeldWorkOrders forge-backed records', () => {
     let now = 0;
     const state = setup({ forgeRead: world.forge, clock: () => now });
     await holdBehindPr(state, 'wo-b', 42, world);
-    await holdBehindPr(state, 'wo-c', 43, world);
+    await holdBehindPr(state, 'wo-c', 43, world, 'lane-3'); // own lane: held requests of one lane supersede each other
     world.prs.get(42)!.state = 'merged';
     world.prs.get(43)!.state = 'merged';
     expect(await state.useCase.releaseHeldWorkOrders(NOW)).toEqual({
@@ -531,7 +532,7 @@ describe('releaseHeldWorkOrders forge-backed records', () => {
 
     // A third record, seeded after pass one, is held back by the interval and then released.
     now = 1_000;
-    await holdBehindPr(state, 'wo-d', 44, world);
+    await holdBehindPr(state, 'wo-d', 44, world, 'lane-4'); // its own lane: a record is not released behind a newer order of its lane
     world.prs.get(44)!.state = 'merged';
     const callsAfterFirstPass = world.calls.total;
     expect(await state.useCase.releaseHeldWorkOrders(NOW)).toEqual({ outcome: 'completed', released: [], reheld: [] });
@@ -609,7 +610,7 @@ describe('releaseHeldWorkOrders forge-backed records', () => {
     let now = 0;
     const state = setup({ forgeRead: world.forge, clock: () => now, releaseForgeDeadlineMs: 1_000 });
     await holdBehindPr(state, 'wo-b', 42, world);
-    await holdBehindPr(state, 'wo-c', 43, world);
+    await holdBehindPr(state, 'wo-c', 43, world, 'lane-3'); // own lane: held requests of one lane supersede each other
     world.prs.get(42)!.state = 'merged';
     world.prs.get(43)!.state = 'merged';
     // The clock jumps past the deadline as soon as the first read is made.

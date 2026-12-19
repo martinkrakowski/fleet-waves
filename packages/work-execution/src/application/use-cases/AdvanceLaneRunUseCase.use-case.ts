@@ -462,7 +462,9 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       return { outcome: 'waiting', reason: 'facts-inconsistent' };
     }
 
-    let gathered = await gatherFacts(this.ctx, record, entries, request, journalState);
+    // The pass's own time rides on the context of this advance, for the merged-list window and its memo.
+    const passCtx: AdvanceStepContext & { readonly nowIso: string } = { ...this.ctx, nowIso: request.nowIso };
+    let gathered = await gatherFacts(passCtx, record, entries, request, journalState);
     let decisionRecord: LaneRunRecord = record;
     // A parked run whose notice did not land re-raises it under its saved park
     // key on every advance until it lands. For an owner-question reason the

@@ -18,6 +18,8 @@ import type { CliIo } from '../index.js';
 const NOW = '2030-01-02T00:00:00.000Z';
 const head = (n: number): string => n.toString(16).padStart(40, '0');
 const runtime = { installation: { forge: { mode: 'github', owner: 'example', repo: 'example' } }, execution: { legacyTrainState: {} } } as unknown as FleetCliRuntime;
+/** A runtime whose installation names no forge repository at all. */
+const runtimeWithoutForge = { installation: {}, execution: { legacyTrainState: {} } } as unknown as FleetCliRuntime;
 
 function captureIo(): CliIo & { out: string[]; err: string[] } {
   const out: string[] = [];
@@ -99,6 +101,38 @@ describe('landCompareCommand exit contract', () => {
     });
     expect(code).toBe(1);
     expect(JSON.parse(io.out.join(''))).toEqual({ outcome: 'unavailable', reason: 'landing-rows-unavailable' });
+  });
+
+  it('land compare reports repository-unknown as unavailable with exit 1', async () => {
+    const io = captureIo();
+    const read = vi.fn(async (): Promise<LandShadowLandingRowsResult> => ({ outcome: 'found', source: 'journal', rows: [] }));
+    const events = vi.fn(async () => ({ status: 'read' as const, lines: [] as readonly string[] }));
+    const code = await landCompareCommand(['--legacy-state-dir', '/legacy-example'], io, runtimeWithoutForge, { now: () => NOW, stateDir: '/state-dir-example' }, {
+      landingRows: { read },
+      legacy: { readLegacyTrainEvents: events },
+    });
+    expect(code).toBe(1);
+    expect(JSON.parse(io.out.join(''))).toEqual({ outcome: 'unavailable', reason: 'repository-unknown' });
+    // The refusal comes before any row or shell-event read.
+    expect(read).not.toHaveBeenCalled();
+    expect(events).not.toHaveBeenCalled();
+  });
+
+  it('land compare reports comparison-invalid when the comparison throws', async () => {
+    const io = captureIo();
+    const read = vi.fn(async (): Promise<LandShadowLandingRowsResult> => ({ outcome: 'found', source: 'journal', rows: [] }));
+    const events = vi.fn(async () => ({ status: 'read' as const, lines: [] as readonly string[] }));
+    // A clock that cannot name an instant leaves the comparison without a
+    // deadline: the throw happens while the comparison request is built, and
+    // the command's own catch turns it into the fixed refusal.
+    const code = await landCompareCommand(['--legacy-state-dir', '/legacy-example'], io, runtime, { now: () => 'not-a-timestamp', stateDir: '/state-dir-example' }, {
+      landingRows: { read },
+      legacy: { readLegacyTrainEvents: events },
+    });
+    expect(code).toBe(1);
+    expect(JSON.parse(io.out.join(''))).toEqual({ outcome: 'unavailable', reason: 'comparison-invalid' });
+    expect(read).not.toHaveBeenCalled();
+    expect(events).not.toHaveBeenCalled();
   });
 
   it('exits 2 without a state directory or on a usage error, reading nothing', async () => {

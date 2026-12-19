@@ -69,6 +69,8 @@ export const AUTO_MERGE_DECISION_MACHINERY_PATHS: readonly string[] = Object.fre
   'packages/work-execution/src/domain/lane-diff-check.ts',
   'packages/evidence-and-acceptance/src/domain/review-selection.ts',
   'apps/cli/src/conductor.ts',
+  // Gate code run from the lane's own copy: lane-editable, never auto-merged.
+  'scripts/check-turbo-env.mjs',
 ]);
 
 /** Lower-cases ASCII A-Z only, as `grep -i` does in the C locale. */
