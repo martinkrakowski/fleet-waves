@@ -25,13 +25,20 @@ import {
   type LaneRunJournalEntryRecord,
 } from '../../domain/lane-run-journal.js';
 import type { UnitStatus, UnitVenue } from '../../domain/unit-inventory.js';
+import { BRIEF_LINT_MAX_OWNED_FILES } from '../../domain/unit-brief-lint.js';
+import { UNIT_INVENTORY_MAX_UNITS } from '../../domain/unit-inventory.js';
 import { WAVE_PLANNER_MAX_SLOTS } from '../../domain/wave-planner.js';
 import {
   LANE_RUN_ID_PATTERN,
   type LaneRunRecord,
 } from '../../domain/lane-run-records.js';
 
-const MAX_BRIEFS = 512;
+/**
+ * The notes files one read accepts. The live directory holds about 900 and grows by a few a day, so the bound is
+ * 2048 (each file at most 1 MiB, read one at a time); the inventory the domain accepts is still 512 units, which
+ * `assembleFacts` keeps by leaving merged units out of `units`.
+ */
+const MAX_BRIEFS = 2048;
 const MAX_BRIEF_BYTES = 1024 * 1024;
 const MAX_ID_LENGTH = 128;
 const MAX_PATH_LENGTH = 512;
@@ -61,6 +68,18 @@ const HOST_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const BRIEF_TIER_PATTERN = /^[012]$/;
 const PATH_PATTERN = /^[A-Za-z0-9._@+*()[\]{}-]+(?:\/[A-Za-z0-9._@+*()[\]{}-]+)*$/;
 const MERGED_UNIT_TOKEN_PATTERN = /wo-fleet-v2-([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)/g;
+const WORK_ORDER_PREFIX = 'wo-fleet-v2-';
+/** `helper/<ID>` branch names and a trailing `(<ID>)` in a subject name a unit; `(#123)` does not. */
+const BRANCH_UNIT_PATTERN = /\bhelper\/([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)/g;
+const TRAILING_UNIT_PATTERN = /\(([A-Za-z][A-Za-z0-9._-]*)\)(?:\s*\(#[0-9]+\))?\s*$/;
+const RUN_BRANCH_PATTERN = /\bfleet\/(run-[0-9A-Z]{26})\b/g;
+/** A squash-merged subject ends with its pull request number; its other subjects are plain commits. */
+const PR_TITLE_SUFFIX_PATTERN = /\(#[0-9]+\)\s*$/;
+/**
+ * What follows a unit id in a work-order token: optional short labels, then a date-like suffix, as in
+ * `wuo6-1218u`, `xs03-r18-1202` or `xs03-2026-12-07`. A longer unit id (`WUO6B` against `WUO6`) never matches.
+ */
+const TOKEN_SUFFIX_PATTERN = /^(?:[a-z0-9]{1,6}-){0,2}(?:[0-9]{4}[a-z]?(?:-[0-9]{1,2})?|[0-9]{4}-[0-9]{2}-[0-9]{2})$/;
 
 export type WorkUnitFactsLaneRunSource = Pick<LaneRunRepositoryPort, 'list'>;
 
@@ -85,8 +104,17 @@ export interface WorkUnitFactsAdapterOptions {
   readonly runJournal: WorkUnitFactsRunJournalSource;
   /** The installation's current hosts. */
   readonly hosts: WorkUnitFactsHostSource;
-  /** The capacity carried by the previous plan-latest snapshot, when one exists. */
+  /**
+   * The capacity carried by the previous plan-latest snapshot, when one exists. Absent: the capacity before is
+   * unknown, the facts carry the current capacity as the previous one (so no host reads as added) and
+   * `lastReadReport` says so. Reading the snapshot is the use case's job (WUO6).
+   */
   readonly previousCapacity?: WorkUnitFactsCapacity;
+  /**
+   * The host each run holds a lane on (the run's latest attempt's host), by run id; a run absent from the answer
+   * holds a lane on a host this read cannot name. Absent: no run's host is known.
+   */
+  readonly runHosts?: (runIds: readonly string[]) => Promise<ReadonlyMap<string, string>>;
   /** The reviewed command transport. It is called with one fixed argv only. */
   readonly commandExecutor: CommandExecutorPort;
   /** Optional limits and lint inputs supplied by the installation. */
@@ -120,7 +148,7 @@ type RunStatus = 'active' | 'parked' | 'merged' | 'stopped';
  * The order a unit's runs are ranked in, when the unit has more than one: a
  * merged run wins (the unit is merged), then a parked one (a parked run holds
  * the unit), then a live one, and a stopped run last — a unit whose every run
- * was stopped leaves the inventory.
+ * was stopped is `briefed` again.
  */
 const RUN_STATUS_RANK: Readonly<Record<RunStatus, number>> = {
   merged: 3,
@@ -128,6 +156,17 @@ const RUN_STATUS_RANK: Readonly<Record<RunStatus, number>> = {
   active: 1,
   stopped: 0,
 };
+
+/** A brief this read leaves out, with a fixed reason: the live directory holds many briefs of earlier formats. */
+export type WorkUnitFactsBriefSkipReason =
+  | 'no-dispatch' | 'unreadable' | 'no-id' | 'bad-id' | 'bad-tier' | 'no-owned' | 'bad-owned' | 'bad-depends'
+  | 'no-venue' | 'bad-venue' | 'no-titles' | 'bad-titles' | 'duplicate-id';
+
+class BriefSkip extends Error {
+  constructor(readonly reason: WorkUnitFactsBriefSkipReason) {
+    super('work-unit brief left out');
+  }
+}
 
 type FactsReadError = Error;
 
@@ -210,27 +249,27 @@ function readTextFile(filePath: string): Promise<string> {
 
 function parseOwnedPaths(lines: readonly string[]): readonly string[] {
   if (lines.length === 0) {
-    throw readError();
+    throw new BriefSkip('no-owned');
   }
   const paths: string[] = [];
   for (const line of lines) {
     for (const candidate of line.split(',')) {
       const ownedPath = candidate.trim();
       if (!isOwnedPath(ownedPath)) {
-        throw readError();
+        throw new BriefSkip('bad-owned');
       }
       paths.push(ownedPath);
     }
   }
   if (paths.length === 0) {
-    throw readError();
+    throw new BriefSkip('no-owned');
   }
   return paths;
 }
 
 function parseDependencies(lines: readonly string[]): readonly string[] {
   if (lines.length === 0) {
-    throw readError();
+    throw new BriefSkip('bad-depends');
   }
   const dependencies: string[] = [];
   for (const line of lines) {
@@ -240,7 +279,7 @@ function parseDependencies(lines: readonly string[]): readonly string[] {
         continue;
       }
       if (!isUnitId(dependency)) {
-        throw readError();
+        throw new BriefSkip('bad-depends');
       }
       dependencies.push(dependency);
     }
@@ -267,12 +306,12 @@ function parseNotes(text: string): {
     const value = match[2];
     if (label === 'ID') {
       if (unitId !== null || !isUnitId(value)) {
-        throw readError();
+        throw new BriefSkip('bad-id');
       }
       unitId = value;
     } else if (label === 'TIER') {
       if (tier !== null || !BRIEF_TIER_PATTERN.test(value)) {
-        throw readError();
+        throw new BriefSkip('bad-tier');
       }
       tier = Number(value);
     } else if (label === 'DEPENDS') {
@@ -281,8 +320,11 @@ function parseNotes(text: string): {
       ownedLines.push(value);
     }
   }
-  if (unitId === null || tier === null) {
-    throw readError();
+  if (unitId === null) {
+    throw new BriefSkip('no-id');
+  }
+  if (tier === null) {
+    throw new BriefSkip('bad-tier');
   }
   return {
     unitId,
@@ -307,18 +349,18 @@ function parseDispatch(text: string): {
     if (/^Venue:/.test(line)) {
       const venueMatch = /^Venue:\s*(\S+)(?:\s+.*)?$/.exec(line);
       if (venueMatch === null || venue !== null) {
-        throw readError();
+        throw new BriefSkip('bad-venue');
       }
       const candidate = venueMatch[1].replace(/^`|`$/g, '');
       if (!isVenue(candidate)) {
-        throw readError();
+        throw new BriefSkip('bad-venue');
       }
       venue = candidate;
       continue;
     }
     if (line.trim() === '## Required Test Titles') {
       if (inTitles) {
-        throw readError();
+        throw new BriefSkip('bad-titles');
       }
       inTitles = true;
       continue;
@@ -335,18 +377,21 @@ function parseDispatch(text: string): {
     const titleMatch = /^\s*[-*]\s+`([^`\r\n]+)`(?:\s+.*)?$/.exec(line);
     if (titleMatch === null) {
       if (/^\s*[-*]\s+/.test(line)) {
-        throw readError();
+        throw new BriefSkip('bad-titles');
       }
       continue;
     }
     const title = titleMatch[1].trim();
     if (title.length === 0 || title.length > MAX_TITLE_LENGTH) {
-      throw readError();
+      throw new BriefSkip('bad-titles');
     }
     acceptanceTitles.push(title);
   }
-  if (venue === null || !inTitles || acceptanceTitles.length === 0) {
-    throw readError();
+  if (venue === null) {
+    throw new BriefSkip('no-venue');
+  }
+  if (!inTitles || acceptanceTitles.length === 0) {
+    throw new BriefSkip('no-titles');
   }
   return { venue, acceptanceTitles };
 }
@@ -370,7 +415,89 @@ function parseBrief(
   };
 }
 
-function mergedEvidenceOf(stdout: string): readonly WorkUnitFactsMergedEvidence[] {
+/** Resolves a work-order token or a unit name to a brief's unit id, case-insensitively; never a longer unit's id. */
+interface UnitResolver {
+  /** An exact (case-insensitive) unit id; null when none or when two ids differ only by case. */
+  exact(name: string): string | null;
+  /** A work-order token (`wuo6-1218u`): an exact id, or the longest id followed by a date-like suffix. */
+  token(token: string): string | null;
+}
+
+function unitResolverOf(unitIds: readonly string[]): UnitResolver {
+  const byLower = new Map<string, string | null>();
+  for (const id of unitIds) {
+    const lower = id.toLowerCase();
+    byLower.set(lower, byLower.has(lower) ? null : id);
+  }
+  const exact = (name: string): string | null => byLower.get(name.toLowerCase()) ?? null;
+  const token = (value: string): string | null => {
+    const lower = value.toLowerCase();
+    const whole = byLower.get(lower);
+    if (whole !== undefined) {
+      return whole;
+    }
+    let best: string | null = null;
+    for (const [candidate, id] of byLower) {
+      const longer = best === null || candidate.length > best.length;
+      if (id !== null && longer && lower.startsWith(`${candidate}-`) && TOKEN_SUFFIX_PATTERN.test(lower.slice(candidate.length + 1))) {
+        best = candidate;
+      }
+    }
+    return best === null ? null : (byLower.get(best) ?? null);
+  };
+  return { exact, token };
+}
+
+/** The unit a run's work-order id names: `wo-fleet-v2-<token>`, or the id itself; null when no brief matches. */
+function unitOfWorkOrder(resolver: UnitResolver, workOrderId: string): string | null {
+  const stripped = workOrderId.startsWith(WORK_ORDER_PREFIX) ? workOrderId.slice(WORK_ORDER_PREFIX.length) : workOrderId;
+  return resolver.token(stripped);
+}
+
+/** What the evidence read could not attribute, reported by `lastReadReport` and never silent. */
+interface EvidenceTally {
+  mergeSubjectsWithoutUnit: number;
+}
+
+function unitsOfSubject(
+  subject: string,
+  resolver: UnitResolver,
+  runUnits: ReadonlyMap<string, string>,
+): readonly string[] {
+  const units: string[] = [];
+  const add = (unitId: string | null): void => {
+    if (unitId !== null && isUnitId(unitId) && !units.includes(unitId)) {
+      units.push(unitId);
+    }
+  };
+  for (const match of subject.matchAll(MERGED_UNIT_TOKEN_PATTERN)) {
+    // A work-order token naming no brief keeps its raw name, as evidence of a unit outside the directory.
+    add(resolver.token(match[1]) ?? match[1]);
+  }
+  for (const match of subject.matchAll(BRANCH_UNIT_PATTERN)) {
+    add(resolver.exact(match[1]));
+  }
+  const trailing = TRAILING_UNIT_PATTERN.exec(subject);
+  if (trailing !== null) {
+    add(resolver.exact(trailing[1]));
+  }
+  for (const match of subject.matchAll(RUN_BRANCH_PATTERN)) {
+    add(runUnits.get(match[1]) ?? null);
+  }
+  return units;
+}
+
+/**
+ * The merged evidence of the first-parent subjects. A squash subject is a `pr-title`, any other a `commit`
+ * (the two sources the stale detector accepts); the subject itself is never carried. Train batch merges name no
+ * unit and are counted in `tally`, the known gap of this source.
+ */
+function mergedEvidenceOf(
+  stdout: string,
+  resolver: UnitResolver,
+  runUnits: ReadonlyMap<string, string>,
+  tally: EvidenceTally,
+): readonly WorkUnitFactsMergedEvidence[] {
   const evidence: WorkUnitFactsMergedEvidence[] = [];
   const seen = new Set<string>();
   for (const rawSubject of stdout.split(/\r?\n/)) {
@@ -378,20 +505,17 @@ function mergedEvidenceOf(stdout: string): readonly WorkUnitFactsMergedEvidence[
     if (subject === '') {
       continue;
     }
-    const subjectUnits = new Set<string>();
-    for (const match of subject.matchAll(MERGED_UNIT_TOKEN_PATTERN)) {
-      const unitId = match[1];
-      if (!isUnitId(unitId) || subjectUnits.has(unitId)) {
-        continue;
-      }
-      subjectUnits.add(unitId);
-      const evidenceKey = JSON.stringify([unitId, subject]);
-      if (!seen.has(evidenceKey)) {
-        seen.add(evidenceKey);
-        evidence.push({ unitId, source: subject });
+    const units = unitsOfSubject(subject, resolver, runUnits);
+    if (units.length === 0 && subject.startsWith('Merge pull request')) {
+      tally.mergeSubjectsWithoutUnit += 1;
+    }
+    const source = PR_TITLE_SUFFIX_PATTERN.test(subject) ? 'pr-title' : 'commit';
+    for (const unitId of units) {
+      if (!seen.has(unitId)) {
+        seen.add(unitId);
+        evidence.push({ unitId, source });
       }
     }
-    MERGED_UNIT_TOKEN_PATTERN.lastIndex = 0;
   }
   return evidence;
 }
@@ -454,8 +578,7 @@ function runStatusOf(
 
 /**
  * The status a unit reports to the inventory: the status of its runs, or
- * `briefed` (a brief and no run) when it has none. A unit whose every run was stopped leaves the
- * inventory altogether, so it never reaches here.
+ * `briefed` (a brief and no live run) when it has none or when every one was stopped.
  */
 function unitStatusOf(status: RunStatus | undefined): UnitStatus {
   if (status === undefined || status === 'stopped') {
@@ -500,33 +623,71 @@ function readGeneratedCompanions(
   return readCompanions;
 }
 
+/** What the last read left out or could not know, as counts and fixed codes; never a name, path or text. */
+export interface WorkUnitFactsReadReport {
+  readonly briefs: number;
+  /** Briefs left out, by fixed reason (the directory holds many of earlier formats). */
+  readonly skippedBriefs: readonly { readonly reason: WorkUnitFactsBriefSkipReason; readonly count: number }[];
+  readonly units: number;
+  /** Units left out of `units` because their run merged (the inventory holds at most 512). */
+  readonly mergedUnitsLeftOut: number;
+  /** Runs left out because their work order names no brief, by fixed reason. */
+  readonly skippedRuns: readonly { readonly reason: 'no-brief'; readonly count: number }[];
+  /** Merge subjects that name no unit (train batches): the evidence source has a known gap there. */
+  readonly mergeSubjectsWithoutUnit: number;
+  /** `unknown`: no previous capacity was given, so the current one stands in for it. */
+  readonly previousCapacity: 'given' | 'unknown';
+  /** Active runs whose host is not known; each is subtracted from the free slots as a whole. */
+  readonly activeRunsOnUnknownHost: number;
+}
+
 export class WorkUnitFactsAdapter implements WorkUnitFactsPort {
+  private report: WorkUnitFactsReadReport | null = null;
+
   constructor(private readonly options: WorkUnitFactsAdapterOptions) {}
+
+  /** The report of the last successful read; null before one. */
+  lastReadReport(): WorkUnitFactsReadReport | null {
+    return this.report;
+  }
 
   async readFacts(): Promise<WorkUnitFactsResult> {
     try {
       if (!isUnitId(this.options.repository)) {
         throw readError();
       }
-      const briefs = await this.readBriefs();
-      const runs = await this.readRuns();
+      const { briefs, skipped: skippedBriefs } = await this.readBriefs();
+      const resolver = unitResolverOf(briefs.map((brief) => brief.unitId));
+      const allRuns = await this.readRuns();
+      const runs = allRuns.filter((run) => unitOfWorkOrder(resolver, run.record.workOrderId) !== null);
       const currentCapacity = readCapacity(await this.options.hosts.readHosts());
-      const previousCapacity = readCapacity(this.options.previousCapacity?.hosts ?? []);
-      const mergedEvidence = await this.readMergedEvidence();
-      const facts = this.assembleFacts(
-        briefs,
-        runs,
-        currentCapacity,
-        previousCapacity,
-        mergedEvidence,
-      );
-      return { ok: true, facts };
+      const previousGiven = this.options.previousCapacity !== undefined;
+      const previousCapacity = previousGiven ? readCapacity(this.options.previousCapacity?.hosts) : currentCapacity;
+      const runUnits = new Map<string, string>();
+      for (const run of runs) {
+        runUnits.set(run.record.runId, unitOfWorkOrder(resolver, run.record.workOrderId) ?? '');
+      }
+      const tally: EvidenceTally = { mergeSubjectsWithoutUnit: 0 };
+      const mergedEvidence = await this.readMergedEvidence(resolver, runUnits, tally);
+      const runHosts = await this.readRunHosts(runs);
+      const assembled = this.assembleFacts(briefs, runs, resolver, currentCapacity, previousCapacity, mergedEvidence, runHosts);
+      this.report = {
+        briefs: briefs.length,
+        skippedBriefs: [...skippedBriefs.entries()].sort(([l], [r]) => l.localeCompare(r)).map(([reason, count]) => ({ reason, count })),
+        units: assembled.facts.units.length,
+        mergedUnitsLeftOut: assembled.mergedUnitsLeftOut,
+        skippedRuns: allRuns.length === runs.length ? [] : [{ reason: 'no-brief', count: allRuns.length - runs.length }],
+        mergeSubjectsWithoutUnit: tally.mergeSubjectsWithoutUnit,
+        previousCapacity: previousGiven ? 'given' : 'unknown',
+        activeRunsOnUnknownHost: assembled.activeRunsOnUnknownHost,
+      };
+      return { ok: true, facts: assembled.facts };
     } catch {
       return { ok: false, reason: 'facts-unreadable' };
     }
   }
 
-  private async readBriefs(): Promise<readonly ParsedBrief[]> {
+  private async readBriefs(): Promise<{ readonly briefs: readonly ParsedBrief[]; readonly skipped: ReadonlyMap<WorkUnitFactsBriefSkipReason, number> }> {
     const directoryEntries = await fs.readdir(this.options.briefsDirectory, {
       withFileTypes: true,
     });
@@ -537,29 +698,43 @@ export class WorkUnitFactsAdapter implements WorkUnitFactsPort {
       throw readError();
     }
     const briefs: ParsedBrief[] = [];
-    const unitIds = new Set<string>();
+    const skipped = new Map<WorkUnitFactsBriefSkipReason, number>();
+    const unitIds = new Map<string, number>();
     for (const entry of notesEntries) {
       const fileId = entry.name.slice(0, -'.notes.md'.length);
       if (!isUnitId(fileId)) {
         throw readError();
       }
-      const notesPath = path.join(this.options.briefsDirectory, entry.name);
-      const dispatchPath = path.join(
-        this.options.briefsDirectory,
-        `${fileId}.dispatch.md`,
-      );
-      const [notes, dispatch] = await Promise.all([
-        readTextFile(notesPath),
-        readTextFile(dispatchPath),
-      ]);
-      const brief = parseBrief(this.options.briefsDirectory, fileId, notes, dispatch);
-      if (unitIds.has(brief.unitId)) {
-        throw readError();
+      const brief = await this.readBrief(fileId).catch((error: unknown) => {
+        if (error instanceof BriefSkip) {
+          return error.reason;
+        }
+        throw error;
+      });
+      if (typeof brief === 'string') {
+        skipped.set(brief, (skipped.get(brief) ?? 0) + 1);
+        continue;
       }
-      unitIds.add(brief.unitId);
+      unitIds.set(brief.unitId, (unitIds.get(brief.unitId) ?? 0) + 1);
       briefs.push(brief);
     }
-    return briefs;
+    // Two briefs of one unit id cannot say which is the unit: both are left out, visibly, never one at random.
+    const unique = briefs.filter((brief) => unitIds.get(brief.unitId) === 1);
+    if (unique.length !== briefs.length) {
+      skipped.set('duplicate-id', briefs.length - unique.length);
+    }
+    return { briefs: unique, skipped };
+  }
+
+  /** One brief; a file that is missing or unreadable, or a line it lacks, leaves that brief out with a fixed reason. */
+  private async readBrief(fileId: string): Promise<ParsedBrief> {
+    const read = async (name: string, missing: WorkUnitFactsBriefSkipReason): Promise<string> =>
+      readTextFile(path.join(this.options.briefsDirectory, name)).catch((error: unknown) => {
+        throw new BriefSkip((error as { code?: unknown }).code === 'ENOENT' ? missing : 'unreadable');
+      });
+    const notes = await read(`${fileId}.notes.md`, 'unreadable');
+    const dispatch = await read(`${fileId}.dispatch.md`, 'no-dispatch');
+    return parseBrief(this.options.briefsDirectory, fileId, notes, dispatch);
   }
 
   private async readRuns(): Promise<readonly ReadRun[]> {
@@ -636,7 +811,29 @@ export class WorkUnitFactsAdapter implements WorkUnitFactsPort {
     return grouped;
   }
 
-  private async readMergedEvidence(): Promise<readonly WorkUnitFactsMergedEvidence[]> {
+  private async readRunHosts(runs: readonly ReadRun[]): Promise<ReadonlyMap<string, string>> {
+    const source = this.options.runHosts;
+    const activeIds = runs.filter((run) => runStatusOf(run.record, run.entries) === 'active').map((run) => run.record.runId);
+    if (source === undefined || activeIds.length === 0) {
+      return new Map<string, string>();
+    }
+    const answer = await source(activeIds);
+    if (!(answer instanceof Map)) {
+      throw readError();
+    }
+    for (const [runId, host] of answer) {
+      if (typeof runId !== 'string' || typeof host !== 'string' || !HOST_NAME_PATTERN.test(host)) {
+        throw readError();
+      }
+    }
+    return answer;
+  }
+
+  private async readMergedEvidence(
+    resolver: UnitResolver,
+    runUnits: ReadonlyMap<string, string>,
+    tally: EvidenceTally,
+  ): Promise<readonly WorkUnitFactsMergedEvidence[]> {
     const options: CommandRunOptions = {
       cwd: this.options.repositoryDirectory,
       timeoutMs: GIT_LOG_TIMEOUT_MS,
@@ -646,23 +843,27 @@ export class WorkUnitFactsAdapter implements WorkUnitFactsPort {
     if (!isPlainRecord(result) || result.exitCode !== 0 || typeof result.stdout !== 'string') {
       throw readError();
     }
-    return mergedEvidenceOf(result.stdout);
+    return mergedEvidenceOf(result.stdout, resolver, runUnits, tally);
   }
 
   private assembleFacts(
     briefs: readonly ParsedBrief[],
     runs: readonly ReadRun[],
+    resolver: UnitResolver,
     currentCapacity: WorkUnitFactsCapacity,
     previousCapacity: WorkUnitFactsCapacity,
     mergedEvidence: readonly WorkUnitFactsMergedEvidence[],
-  ): WorkUnitFacts {
-    const briefsById = new Map(briefs.map((brief) => [brief.unitId, brief]));
+    runHosts: ReadonlyMap<string, string>,
+  ): {
+    readonly facts: WorkUnitFacts;
+    readonly mergedUnitsLeftOut: number;
+    readonly activeRunsOnUnknownHost: number;
+  } {
     const statuses = new Map<string, RunStatus>();
     const historyById = new Map<string, WorkUnitFactsHistory>();
     for (const run of runs) {
-      const unitId = run.record.workOrderId;
-      const brief = briefsById.get(unitId);
-      if (brief === undefined) {
+      const unitId = unitOfWorkOrder(resolver, run.record.workOrderId);
+      if (unitId === null) {
         throw readError();
       }
       const status = runStatusOf(run.record, run.entries);
@@ -670,44 +871,26 @@ export class WorkUnitFactsAdapter implements WorkUnitFactsPort {
       if (known === undefined || RUN_STATUS_RANK[status] > RUN_STATUS_RANK[known]) {
         statuses.set(unitId, status);
       }
-      const existing = historyById.get(unitId);
-      const counts = noOpFixCounts(run.entries);
-      const noOpFixes = [...counts.entries()]
-        .sort(([left], [right]) => left.localeCompare(right))
-        .map(([seat, count]) => ({ seat, count }));
-      const parkCount = journalParkCount(run.entries);
-      if (existing === undefined) {
-        historyById.set(unitId, { unitId, parkCount, noOpFixes });
-        continue;
-      }
-      const mergedNoOpFixes = new Map(
-        existing.noOpFixes.map((entry) => [entry.seat, entry.count]),
-      );
-      for (const entry of noOpFixes) {
-        mergedNoOpFixes.set(entry.seat, (mergedNoOpFixes.get(entry.seat) ?? 0) + entry.count);
-      }
-      historyById.set(unitId, {
-        unitId,
-        parkCount: existing.parkCount + parkCount,
-        noOpFixes: [...mergedNoOpFixes.entries()]
-          .sort(([left], [right]) => left.localeCompare(right))
-          .map(([seat, count]) => ({ seat, count })),
-      });
+      historyById.set(unitId, historyWith(historyById.get(unitId), unitId, run.entries));
     }
 
-    const units: WorkUnitFactsUnit[] = briefs
-      .filter((brief) => statuses.get(brief.unitId) !== 'stopped')
-      .map((brief) => ({
-        id: brief.unitId,
-        repository: this.options.repository,
-        ownedPaths: brief.ownedPaths,
-        dependsOn: brief.dependsOn,
-        tier: brief.tier,
-        venue: brief.venue,
-        seatHints: [],
-        status: unitStatusOf(statuses.get(brief.unitId)),
-        briefFile: brief.briefFile,
-      }));
+    const allUnits: WorkUnitFactsUnit[] = briefs.map((brief) => ({
+      id: brief.unitId,
+      repository: this.options.repository,
+      ownedPaths: brief.ownedPaths,
+      dependsOn: brief.dependsOn,
+      tier: brief.tier,
+      venue: brief.venue,
+      seatHints: [],
+      status: unitStatusOf(statuses.get(brief.unitId)),
+      briefFile: brief.briefFile,
+    }));
+    // The inventory holds at most 512 units: only when the directory is larger, units whose run merged leave it.
+    const units =
+      allUnits.length > UNIT_INVENTORY_MAX_UNITS ? allUnits.filter((unit) => unit.status !== 'merged') : allUnits;
+    if (units.length > UNIT_INVENTORY_MAX_UNITS) {
+      throw readError();
+    }
     const briefFacts: WorkUnitFactsBrief[] = briefs.map((brief) => ({
       unitId: brief.unitId,
       venue: brief.venue,
@@ -726,31 +909,73 @@ export class WorkUnitFactsAdapter implements WorkUnitFactsPort {
         mergedUnitIds.push(evidence.unitId);
       }
     }
-    const freeSlots = Math.min(
-      WAVE_PLANNER_MAX_SLOTS,
-      currentCapacity.hosts.reduce(
-        (total, host) => total + (host.eligible ? host.maxLanes : 0),
-        0,
-      ),
-    );
+    const slots = freeSlotsOf(currentCapacity, runs, runHosts);
     return {
-      units,
-      freeSlots,
-      scores: [],
-      mergedEvidence,
-      splits: [],
-      briefs: briefFacts,
-      knownUnitIds: [...knownUnitIds],
-      mergedUnitIds,
-      generatedCompanions: readGeneratedCompanions(
-        this.options.generatedCompanions ?? [],
-      ),
-      limits: readLimits(this.options.limits ?? { maxOwnedFiles: 1 }),
-      previousCapacity,
-      currentCapacity,
-      history: [...historyById.values()].sort((left, right) =>
-        left.unitId.localeCompare(right.unitId),
-      ),
+      facts: {
+        units,
+        freeSlots: Math.min(WAVE_PLANNER_MAX_SLOTS, slots.free),
+        scores: [],
+        mergedEvidence,
+        splits: [],
+        briefs: briefFacts,
+        knownUnitIds: [...knownUnitIds],
+        mergedUnitIds,
+        generatedCompanions: readGeneratedCompanions(this.options.generatedCompanions ?? []),
+        limits: readLimits(this.options.limits ?? { maxOwnedFiles: BRIEF_LINT_MAX_OWNED_FILES }),
+        previousCapacity,
+        currentCapacity,
+        history: [...historyById.values()].sort((left, right) => left.unitId.localeCompare(right.unitId)),
+      },
+      mergedUnitsLeftOut: allUnits.length - units.length,
+      activeRunsOnUnknownHost: slots.unknownHost,
     };
   }
+}
+
+/** The history of a unit after one more of its runs: parks and no-op fixes add up. */
+function historyWith(
+  existing: WorkUnitFactsHistory | undefined,
+  unitId: string,
+  entries: readonly LaneRunJournalEntryRecord[],
+): WorkUnitFactsHistory {
+  const counts = new Map<string, number>(existing?.noOpFixes.map((entry) => [entry.seat, entry.count]));
+  for (const [seat, count] of noOpFixCounts(entries)) {
+    counts.set(seat, (counts.get(seat) ?? 0) + count);
+  }
+  return {
+    unitId,
+    parkCount: (existing?.parkCount ?? 0) + journalParkCount(entries),
+    noOpFixes: [...counts.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([seat, count]) => ({ seat, count })),
+  };
+}
+
+/**
+ * The free slots: each eligible host's `maxLanes` less the active runs known to hold a lane on it (never below
+ * zero), less every active run whose host is not known (it holds a lane somewhere, so it is taken off the total).
+ */
+function freeSlotsOf(
+  capacity: WorkUnitFactsCapacity,
+  runs: readonly ReadRun[],
+  runHosts: ReadonlyMap<string, string>,
+): { readonly free: number; readonly unknownHost: number } {
+  const perHost = new Map<string, number>();
+  let unknownHost = 0;
+  for (const run of runs) {
+    if (runStatusOf(run.record, run.entries) !== 'active') {
+      continue;
+    }
+    const host = runHosts.get(run.record.runId);
+    if (host === undefined || !capacity.hosts.some((candidate) => candidate.name === host)) {
+      unknownHost += 1;
+    } else {
+      perHost.set(host, (perHost.get(host) ?? 0) + 1);
+    }
+  }
+  const total = capacity.hosts.reduce(
+    (sum, host) => sum + (host.eligible ? Math.max(0, host.maxLanes - (perHost.get(host.name) ?? 0)) : 0),
+    0,
+  );
+  return { free: Math.max(0, total - unknownHost), unknownHost };
 }
