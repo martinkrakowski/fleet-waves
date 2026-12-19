@@ -35,6 +35,8 @@ import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJ
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
+import { InspectLaneRunsUseCase } from '../InspectLaneRunsUseCase.use-case.js';
+import { escalationRefusalOf } from '../../../domain/park-label.js';
 import { PrepareFixAttemptUseCase } from '../PrepareFixAttemptUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { SessionStartGate } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
@@ -4220,6 +4222,81 @@ describe('AdvanceLaneRunUseCase fix-round prepare: seat escalation round (R7b)',
       expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'escalation-seat-unavailable', qualifier: null });
       expect(harness.fixRequests).toHaveLength(0);
       expect(harness.briefRequests).toHaveLength(0);
+    }
+  });
+
+  it('journals why a refused seat escalation stayed parked, once, and shows it in the status view', async () => {
+    const parkedRecord = (): LaneRunRecord => runRecord({
+      round: 2,
+      attemptIds: ESCALATED_ATTEMPTS,
+      parkCount: 1,
+      parked: { reason: 'fix-no-progress', qualifier: null, parkedFrom: 'collecting', questionId: null, class: 'other' },
+    });
+    for (const [seat, expected] of [['fp-1', 'escalation-seat-not-in-plan'], ['nope', 'escalation-seat-not-in-plan']] as const) {
+      const attempts = ESCALATED_ATTEMPTS.map((id, index) => ({
+        ...collectedAttempt(),
+        id,
+        kind: index === 0 ? ('initial' as const) : ('fix' as const),
+        fixNumber: index,
+        priorAttemptId: index === 0 ? null : ESCALATED_ATTEMPTS[index - 1]!,
+      }));
+      const harness = await makeHarness(parkedRecord(), attempts);
+      await conduct(harness, 'parked', LATER);
+      Object.assign(harness.deps, { escalationSeat: seat });
+
+      // The park is unchanged on every tick, and the refusal is journalled once.
+      expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'parked' });
+      expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'parked' });
+      const entries = await harness.runJournal.listForRun(RUN_ID);
+      const refusals = entries.filter((entry) => entry.reasonCode === 'escalation-refused');
+      expect(refusals).toHaveLength(1);
+      expect(refusals[0]).toMatchObject({ kind: 'result', outcome: 'completed', detail: expected });
+      expect(escalationRefusalOf(entries, RUN_ID)).toBe(expected);
+      expect((await harness.runRepo.get(RUN_ID))?.parked?.reason).toBe('fix-no-progress');
+
+      const inspect = new InspectLaneRunsUseCase({
+        runRepo: harness.runRepo,
+        runJournal: harness.runJournal,
+        halt: { read: async () => ({ state: 'clear', record: null }) },
+        driverLease: { read: async () => null },
+      } as unknown as ConstructorParameters<typeof InspectLaneRunsUseCase>[0]);
+      const status = await inspect.inspectLaneRuns({ runId: RUN_ID, nowIso: LATER });
+      expect(status.outcome).toBe('listed');
+      expect(status.outcome === 'listed' ? status.runs[0]?.parkDetail : undefined).toBe(expected);
+    }
+  });
+
+  it('journals why an already-escalated run parked escalation-seat-unavailable, and shows it in the status view', async () => {
+    // The bar is read when the facts are gathered and again for the cause: the second read throws.
+    let barReads = 0;
+    const barThrowingOnSecondRead = async (): Promise<string[]> => {
+      barReads += 1;
+      if (barReads > 1) {
+        throw new Error('bar unreadable');
+      }
+      return ['fx-2'];
+    };
+    for (const [label, deps, expected] of [
+      ['bar unreadable', { escalationSeat: 'fx-2', freeSeatBar: barThrowingOnSecondRead }, 'escalation-seat-unknown'],
+      ['unconfigured', {}, 'escalation-seat-unconfigured'],
+      ['free-barred', { escalationSeat: 'fx-2', freeSeatBar: async () => ['fx-2'] }, 'escalation-seat-free-barred'],
+    ] as const) {
+      const harness = await escalatedHarness('escalation-seat');
+      Object.assign(harness.deps, deps);
+
+      expect(await advance(harness), label).toEqual({ outcome: 'parked', reason: 'escalation-seat-unavailable', qualifier: null });
+      const entries = await harness.runJournal.listForRun(RUN_ID);
+      expect(escalationRefusalOf(entries, RUN_ID)).toBe(expected);
+      expect(entries.filter((entry) => entry.reasonCode === 'escalation-refused')).toHaveLength(1);
+
+      const inspect = new InspectLaneRunsUseCase({
+        runRepo: harness.runRepo,
+        runJournal: harness.runJournal,
+        halt: { read: async () => ({ state: 'clear', record: null }) },
+        driverLease: { read: async () => null },
+      } as unknown as ConstructorParameters<typeof InspectLaneRunsUseCase>[0]);
+      const status = await inspect.inspectLaneRuns({ runId: RUN_ID, nowIso: LATER });
+      expect(status.outcome === 'listed' ? status.runs[0]?.parkDetail : undefined).toBe(expected);
     }
   });
 

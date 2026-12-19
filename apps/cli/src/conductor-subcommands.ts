@@ -12,7 +12,9 @@ import { drainCheckCommand } from './conductor-drain-check.js';
 import { haltLiftIfCommand } from './conductor-halt-lift.js';
 import { parkLabelCommand } from './conductor-park-label.js';
 import { passHealthCommand } from './conductor-pass-health.js';
+import { refreshSeatPlanCommand } from './conductor-refresh-seat-plan.js';
 import { releaseDueCommand } from './conductor-release-due.js';
+import { reviewJobRunCommand } from './conductor-review-job.js';
 import type { CliIo } from './index.js';
 
 export interface ConductorSubcommand {
@@ -95,6 +97,20 @@ nothing and takes no lock.`,
     run: (argv, io, runtime, options) => passHealthCommand(argv, io, runtime, options),
   },
   {
+    name: 'refresh-seat-plan',
+    usage: ['fleet-v2 conductor refresh-seat-plan <runId>'],
+    help: `conductor refresh-seat-plan rebuilds the remaining seats of one parked run's plan from
+the installation as it is now: new fix seats are appended, the review list is
+rebuilt, and a seat that is barred, removed or of an implementer's model family
+is never added. It runs under the driver lease guard (a live driver lease
+refuses it), writes the latest attempt once with the plan it replaced and
+journals one entry naming both plan digests. It never runs by itself; run
+conductor resume afterwards where the park needs it. It prints one JSON
+document, exits 0 when refreshed or unchanged, 1 when refused or the run is
+not found and 2 on a usage error.`,
+    run: (argv, io, runtime, options) => refreshSeatPlanCommand(argv, io, runtime, options),
+  },
+  {
     name: 'release-due',
     usage: ['fleet-v2 conductor release-due [--checkout <abs>] [--min-interval-minutes <n>]'],
     help: `conductor release-due is read-only: it prints one JSON document, exits 0 when a
@@ -102,6 +118,17 @@ release is due, 1 when it is not due and 2 on a usage error, and never
 releases, restarts or writes a lock. It never fetches; fetch origin/main in
 the checkout first.`,
     run: (argv, io, runtime, options) => releaseDueCommand(argv, io, runtime, options),
+  },
+  {
+    name: 'review-job',
+    usage: ['fleet-v2 conductor review-job run --job <abs dir> --request-id <id> --attempt <id> --head <sha> --kind <kind> --digest <sha256>'],
+    help: `conductor review-job run is the body of one detached review job, started by the
+conductor: it reads one review request on stdin, refuses unless it matches the
+arguments, the digest and the job's record, makes the same review request a
+pass makes and records only the outcome kind and fixed codes in the job's exit
+file (not a review result; only the receipt decides). It exits 0 when an exit
+was recorded, 1 when refused or not recorded and 2 on a usage error.`,
+    run: (argv, io, runtime, options) => reviewJobRunCommand(argv, io, runtime, options),
   },
 ];
 

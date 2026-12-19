@@ -1197,7 +1197,9 @@ export async function performReview(
 
 /**
  * PF7: true when, with the seat of `decision` journalled unavailable, the
- * review seat choice now names a different seat of the plan. A journal read
+ * review seat choice now names a different seat of the plan. In `accepting`,
+ * a second code review uses the second-review selector, so the same busy seat
+ * under its next retry key is not mistaken for a fall-through. A journal read
  * failure reads as false (the backoff applies). Never throws.
  */
 async function reviewFallsThroughTo(
@@ -1212,7 +1214,10 @@ async function reviewFallsThroughTo(
   }
   try {
     const entries = await ctx.deps.runJournal.listForRun(record.runId);
-    const seat = reviewSeatOf(ctx, record, decision.step, entries, gathered.attemptRecords, head12);
+    const isSecondReview = gathered.facts.state === 'accepting' && decision.step === 'code-review';
+    const seat = isSecondReview
+      ? secondReviewSeatOf(ctx, record, entries, gathered.attemptRecords, head12)
+      : reviewSeatOf(ctx, record, decision.step, entries, gathered.attemptRecords, head12);
     return seat.ok && seat.seatIndex !== decision.seatIndex;
   } catch {
     return false;

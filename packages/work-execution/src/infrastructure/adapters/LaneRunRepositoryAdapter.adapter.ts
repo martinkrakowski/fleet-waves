@@ -61,7 +61,7 @@ import {
   StateFileUnknownVersionError,
   StateFileUnreadableReadOnlyError,
   withFileLock,
-  writeJsonAtomically,
+  writeBytesAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
 import { noteStateRead } from './PassPhaseRecorder.adapter.js';
@@ -97,6 +97,7 @@ const OTHER_STORE_FILE_NAMES = [
 const SAFE_FILE_NAME = /^[A-Za-z0-9._-]{1,128}$/;
 
 /** Fresh copies: nested objects are copied so callers cannot mutate the store. */
+
 function copy(record: LaneRunRecord): LaneRunRecord {
   return {
     version: record.version,
@@ -191,6 +192,14 @@ export function parseLaneRunStateRecord(raw: unknown): LaneRunRecord | undefined
 
 export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
   private readonly inMemoryRuns = new Map<string, LaneRunRecord>();
+  /**
+   * The parsed store keyed by the exact file bytes it was parsed
+   * from. Reading the file and comparing its bytes is cheap; the full-file parse and schema
+   * validation that otherwise run inside every locked write are what made
+   * concurrent writers queue past the lock timeout. A hit means the bytes are
+   * identical, so no other writer's change can be missed.
+   */
+  private diskCache: { readonly bytes: Buffer; readonly records: Map<string, LaneRunRecord> } | null = null;
 
   constructor(private readonly options: LaneRunRepositoryAdapterOptions = {}) {
     const { fileName } = options;
@@ -368,7 +377,9 @@ export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
         const list = [...records.values()]
           .sort((left, right) => left.runId.localeCompare(right.runId))
           .map(copy);
-        await writeJsonAtomically(target, list);
+        const bytes = Buffer.from(`${JSON.stringify(list, null, 2)}\n`, 'utf8');
+        await writeBytesAtomically(target, bytes);
+        this.diskCache = { bytes, records: new Map(records) };
         return { outcome: 'saved', record: copy(saved) };
       }
       return result;
@@ -426,6 +437,10 @@ export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
           throw error;
         }
       }
+      // Identical bytes parse identically in every mode, so a read-only or peek read reuses the parse too.
+      if (this.diskCache?.bytes.equals(buffer) === true) {
+        return new Map(this.diskCache.records);
+      }
       const inspection = inspectVersionedRecordListBytes(buffer, parseVersionedLaneRunStateRecord);
       if (inspection.status === 'unknown-version') {
         throw new StateFileUnknownVersionError(target, inspection.recordIndex);
@@ -439,6 +454,7 @@ export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
       for (const item of inspection.records) {
         records.set(item.runId, item);
       }
+      this.diskCache = { bytes: buffer, records: new Map(records) };
       return records;
     } finally {
       finishRead();

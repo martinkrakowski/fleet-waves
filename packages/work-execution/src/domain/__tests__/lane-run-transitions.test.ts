@@ -81,18 +81,18 @@ const PARKED_HALTED = { reason: 'halted', qualifier: null, parkedFrom: 'gating',
 
 const EXPECTED_EXITS: Record<LaneRunStateValue, readonly LaneRunStateValue[]> = {
   ready: ['dispatching', 'collecting'],
-  dispatching: ['running', 'seat-failed'],
-  running: ['collecting', 'seat-failed'],
-  'seat-failed': ['dispatching'],
-  collecting: ['gating', 'seat-failed', 'fixing'],
-  gating: ['brief-check', 'fixing'],
-  'brief-check': ['code-review', 'fixing'],
-  'code-review': ['accepting', 'fixing'],
-  fixing: ['dispatching'],
-  accepting: ['awaiting-premerge', 'opening-pr', 'pushing', 'fixing'],
+  dispatching: ['running', 'seat-failed', 'merged'],
+  running: ['collecting', 'seat-failed', 'merged'],
+  'seat-failed': ['dispatching', 'merged'],
+  collecting: ['gating', 'seat-failed', 'fixing', 'merged'],
+  gating: ['brief-check', 'fixing', 'merged'],
+  'brief-check': ['code-review', 'fixing', 'merged'],
+  'code-review': ['accepting', 'fixing', 'merged'],
+  fixing: ['dispatching', 'merged'],
+  accepting: ['awaiting-premerge', 'opening-pr', 'pushing', 'fixing', 'merged'],
   'awaiting-premerge': ['opening-pr', 'pushing', 'fixing', 'gating', 'merged'],
-  'opening-pr': ['watching-ci', 'gating'],
-  pushing: ['watching-ci', 'gating'],
+  'opening-pr': ['watching-ci', 'gating', 'merged'],
+  pushing: ['watching-ci', 'gating', 'merged'],
   'watching-ci': ['merging', 'fixing', 'gating', 'merged'],
   merging: ['merged', 'fixing', 'watching-ci', 'gating'],
   merged: [],
@@ -122,6 +122,13 @@ const FALSE_EXIT: Record<LaneRunStateValue, LaneRunStateValue> = {
 };
 
 describe('LaneRun exits', () => {
+  it('accepts merged as an exit of the acting states in the transitions table', () => {
+    for (const state of ['dispatching', 'running', 'seat-failed', 'collecting', 'gating', 'brief-check', 'code-review', 'fixing', 'accepting', 'opening-pr', 'pushing'] as const) {
+      expect(canEnterLaneRunState(state, 'merged')).toBe(true);
+    }
+    expect(canEnterLaneRunState('ready', 'merged')).toBe(false);
+  });
+
   it.each(LANE_RUN_STATES)('%s exits match the table and each listed exit is legal', (state) => {
     expect(LANE_RUN_EXITS[state]).toEqual(EXPECTED_EXITS[state]);
     for (const exit of LANE_RUN_EXITS[state]) {
@@ -616,7 +623,7 @@ describe('speed-plan rows (KS1: D19, D20, D22, D24)', () => {
 
   it('gating row: reviews in flight are the two review steps, and a graceful drain never starts one', () => {
     expect(LANE_RUN_REVIEWS_IN_FLIGHT).toEqual({ from: 'gating', steps: ['brief-check', 'code-review'] });
-    expect(LANE_RUN_EXITS.gating).toEqual(['brief-check', 'fixing']);
+    expect(LANE_RUN_EXITS.gating).toEqual(['brief-check', 'fixing', 'merged']);
     for (const step of LANE_RUN_REVIEWS_IN_FLIGHT.steps) {
       expect(LANE_RUN_DRAIN_STEPS).not.toContain(step);
     }
@@ -642,6 +649,98 @@ describe('park escalation (CE1)', () => {
         record: rec, state: 'parked', stopMode: null, expectedRevision: rec.revision, history: [], dirtyWorktree: DIRTY,
       }),
     ).toEqual({ ok: true, to: 'fixing', mode: 'commit-pending', journalReasonCode: 'park-escalated', journalDetail: 'commit-pending' });
+  });
+
+  it('checkParkEscalation forwards and validates the three new keys', () => {
+    const rec = record({
+      parked: PARKED_BLOCKER,
+      parkCount: 1,
+      round: 2,
+      attemptIds: ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'],
+    });
+    const base = {
+      record: rec,
+      state: 'parked' as const,
+      stopMode: null,
+      expectedRevision: rec.revision,
+      history: [],
+      escalationSeat: 'seat-b',
+      reviewerModel: 'model-a',
+    };
+    const escalated = {
+      ok: true,
+      to: 'fixing',
+      mode: 'escalation-seat',
+      journalReasonCode: 'park-escalated',
+      journalDetail: 'escalation-seat',
+      seat: 'seat-b',
+      freshSession: true,
+      findings: [],
+    };
+    expect(
+      checkParkEscalation({ ...base, costUsd: 1, costCapUsd: 10, gateFileOwned: true }),
+    ).toEqual(escalated);
+    expect(
+      checkParkEscalation({ ...base, costUsd: 10, costCapUsd: 10, gateFileOwned: true }),
+    ).toEqual({ ok: false, reason: 'escalation-cost-cap' });
+    expect(
+      checkParkEscalation({ ...base, costUsd: 1, costCapUsd: 10, gateFileOwned: false }),
+    ).toEqual({ ok: false, reason: 'gate-file-not-owned' });
+    expect(
+      checkParkEscalation({ ...base, costUsd: null, costCapUsd: 10, gateFileOwned: true }),
+    ).toEqual({ ok: false, reason: 'escalation-cost-cap' });
+    expect(
+      checkParkEscalation({ ...base, costUsd: Number.NaN, costCapUsd: 10, gateFileOwned: true }),
+    ).toEqual({ ok: false, reason: 'escalation-cost-cap' });
+
+    for (const malformed of [
+      { costUsd: '1' },
+      { costUsd: undefined },
+      { costCapUsd: '10' },
+      { costCapUsd: 0 },
+      { costCapUsd: -1 },
+      { costCapUsd: Number.NaN },
+      { costCapUsd: Number.POSITIVE_INFINITY },
+      { gateFileOwned: 'yes' },
+      { gateFileOwned: undefined },
+    ]) {
+      expect(
+        checkParkEscalation({ ...base, ...malformed } as never),
+      ).toEqual({ ok: false, reason: 'malformed-input' });
+    }
+    expect(checkParkEscalation({ ...base, extra: 1 } as never)).toEqual({
+      ok: false,
+      reason: 'malformed-input',
+    });
+
+    let getterRuns = 0;
+    for (const key of ['costUsd', 'costCapUsd', 'gateFileOwned']) {
+      const input = { ...base };
+      Object.defineProperty(input, key, {
+        enumerable: true,
+        get() {
+          getterRuns += 1;
+          return null;
+        },
+      });
+      expect(checkParkEscalation(input as never)).toEqual({ ok: false, reason: 'malformed-input' });
+    }
+    expect(getterRuns).toBe(0);
+
+    for (const key of ['costUsd', 'costCapUsd', 'gateFileOwned']) {
+      const traps: string[] = [];
+      const value = new Proxy({}, {
+        get(t, k) { traps.push('get'); return Reflect.get(t, k); },
+        ownKeys(t) { traps.push('ownKeys'); return Reflect.ownKeys(t); },
+        getOwnPropertyDescriptor(t, k) { traps.push('gopd'); return Reflect.getOwnPropertyDescriptor(t, k); },
+        getPrototypeOf(t) { traps.push('getPrototypeOf'); return Reflect.getPrototypeOf(t); },
+      });
+      expect(checkParkEscalation({ ...base, [key]: value } as never)).toEqual({
+        ok: false,
+        reason: 'malformed-input',
+      });
+      expect(traps).toEqual([]);
+    }
   });
 
   it('returns malformed-input for hostile or malformed transition inputs', () => {

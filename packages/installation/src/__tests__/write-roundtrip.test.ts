@@ -200,7 +200,7 @@ const fullV2File = {
   ],
   chains: {
     implementer: [{ seatId: 'implementer', triggers: ['quota'] }],
-    fix: [{ seatId: 'implementer', triggers: ['429'] }],
+    fix: [{ seatId: 'implementer', triggers: ['429'] }, { seatId: 'escalation' }],
     reviewer: [{ seatId: 'implementer', triggers: ['timeout'] }],
     'high-risk-reviewer': [{ seatId: 'implementer', triggers: ['402'] }],
   },
@@ -222,6 +222,7 @@ const fullV2File = {
       escalationSeat: 'escalation',
       ciFixRounds: 1,
       maxSeatParks: 3,
+      waitAttentionHours: 24,
       reaper: {
         enabled: true,
         intervalMinutes: 10,

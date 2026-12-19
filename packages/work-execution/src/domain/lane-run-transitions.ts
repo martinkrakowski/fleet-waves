@@ -36,21 +36,22 @@ export const LANE_RUN_EXITS = {
   // decides on the collected commit. `lane-run-decider.ts` still decides only `dispatching` from `ready`;
   // the `collecting` entry is the adopter's own conduct entry (`canEnterInitialLaneRunState`).
   ready: ['dispatching', 'collecting'],
-  dispatching: ['running', 'seat-failed'],
-  running: ['collecting', 'seat-failed'],
-  'seat-failed': ['dispatching'],
-  collecting: ['gating', 'seat-failed', 'fixing'],
-  gating: ['brief-check', 'fixing'],
-  'brief-check': ['code-review', 'fixing'],
-  'code-review': ['accepting', 'fixing'],
-  fixing: ['dispatching'],
+  // REM-MERGEDRUN: a PR the forge confirmed merged ends the run from any acting state (not `ready`).
+  dispatching: ['running', 'seat-failed', 'merged'],
+  running: ['collecting', 'seat-failed', 'merged'],
+  'seat-failed': ['dispatching', 'merged'],
+  collecting: ['gating', 'seat-failed', 'fixing', 'merged'],
+  gating: ['brief-check', 'fixing', 'merged'],
+  'brief-check': ['code-review', 'fixing', 'merged'],
+  'code-review': ['accepting', 'fixing', 'merged'],
+  fixing: ['dispatching', 'merged'],
   // AR1: the review-blocked acceptance rejection goes to a fix round.
-  accepting: ['awaiting-premerge', 'opening-pr', 'pushing', 'fixing'],
+  accepting: ['awaiting-premerge', 'opening-pr', 'pushing', 'fixing', 'merged'],
   // R4c: a merged PR carrying the lane head ends the run from `awaiting-premerge`
   // by itself (the decider's G3f), even though the pre-merge pass never ran.
   'awaiting-premerge': ['opening-pr', 'pushing', 'fixing', 'gating', 'merged'],
-  'opening-pr': ['watching-ci', 'gating'],
-  pushing: ['watching-ci', 'gating'],
+  'opening-pr': ['watching-ci', 'gating', 'merged'],
+  pushing: ['watching-ci', 'gating', 'merged'],
   // R4c: a merged PR carrying the lane head ends the run from `watching-ci`
   // by itself (the decider's G3f) without passing through `merging`.
   'watching-ci': ['merging', 'fixing', 'gating', 'merged'],
@@ -609,6 +610,57 @@ function isProxyOrUnknown(isProxy: IsProxy, value: unknown): boolean {
   }
 }
 
+/** Whether the optional run-cost fact has its declared type. */
+function hasValidEscalationCost(snapshot: Record<string, unknown>): boolean {
+  if (!Object.hasOwn(snapshot, 'costUsd')) {
+    return true;
+  }
+  const costUsd = snapshot.costUsd;
+  return costUsd === null || typeof costUsd === 'number';
+}
+
+/** Whether the optional cost cap has its declared finite, positive type. */
+function hasValidEscalationCostCap(snapshot: Record<string, unknown>): boolean {
+  if (!Object.hasOwn(snapshot, 'costCapUsd')) {
+    return true;
+  }
+  const costCapUsd = snapshot.costCapUsd;
+  return typeof costCapUsd === 'number' && Number.isFinite(costCapUsd) && costCapUsd > 0;
+}
+
+/** Whether the optional gate-file ownership fact has its declared type. */
+function hasValidEscalationGateOwnership(snapshot: Record<string, unknown>): boolean {
+  if (!Object.hasOwn(snapshot, 'gateFileOwned')) {
+    return true;
+  }
+  const gateFileOwned = snapshot.gateFileOwned;
+  return gateFileOwned === null || typeof gateFileOwned === 'boolean';
+}
+
+/** Whether all optional escalation facts have their declared types. */
+function hasValidEscalationFacts(snapshot: Record<string, unknown>): boolean {
+  return (
+    hasValidEscalationCost(snapshot) &&
+    hasValidEscalationCostCap(snapshot) &&
+    hasValidEscalationGateOwnership(snapshot)
+  );
+}
+
+/** The new facts copied only when their keys were present in the caller's input. */
+function escalationFacts(snapshot: Record<string, unknown>): Record<string, unknown> {
+  const facts: Record<string, unknown> = {};
+  if (Object.hasOwn(snapshot, 'costUsd')) {
+    facts.costUsd = snapshot.costUsd;
+  }
+  if (Object.hasOwn(snapshot, 'costCapUsd')) {
+    facts.costCapUsd = snapshot.costCapUsd;
+  }
+  if (Object.hasOwn(snapshot, 'gateFileOwned')) {
+    facts.gateFileOwned = snapshot.gateFileOwned;
+  }
+  return facts;
+}
+
 /**
  * The rule the conductor applies before it journals a `park-escalated` result
  * and enters `fixing` (CE1). It follows `checkLaneRunResume`'s exact check
@@ -628,9 +680,11 @@ function isProxyOrUnknown(isProxy: IsProxy, value: unknown): boolean {
  * `escalation-seat`) after the same resume-order guards; a `fix-no-progress`
  * park below the round cap keeps the CE1 dirty-worktree decision. An absent
  * or `null` `escalationSeat` leaves every path above unchanged. A present
- * `escalationSeat`, `reviewerModel` or `isProxy` key that is not the declared
- * type (an own key set to `undefined` included) is `malformed-input`. When
- * `isProxy` is given, a Proxy `record` or `parked` is refused
+ * `escalationSeat`, `reviewerModel`, `costUsd`, `costCapUsd`, `gateFileOwned`
+ * or `isProxy` key that is not the declared type (an own key set to
+ * `undefined` included) is `malformed-input`. The three escalation facts are
+ * copied only when present and reach the seat decision on the seat path
+ * only. When `isProxy` is given, a Proxy `record` or `parked` is refused
  * (`malformed-input`, `malformed-parked-record`) before the guards read it, and
  * a Proxy `history` is refused by `decideSeatEscalation`'s single snapshot
  * (`malformed-history`), so no trap runs. The seat path defaults a missing
@@ -648,13 +702,16 @@ export function checkParkEscalation(input: {
   readonly dirtyWorktree?: unknown;
   readonly escalationSeat?: string | null;
   readonly reviewerModel?: string | null;
+  readonly costUsd?: number | null;
+  readonly costCapUsd?: number;
+  readonly gateFileOwned?: boolean | null;
   readonly isProxy?: IsProxy;
 }): ParkEscalationTransitionCheck {
   try {
     const snapshot = readPlainRecordWithOptionalKeys(
       input,
       ['record', 'state', 'stopMode', 'expectedRevision', 'history'],
-      ['dirtyWorktree', 'escalationSeat', 'reviewerModel', 'isProxy'],
+      ['dirtyWorktree', 'escalationSeat', 'reviewerModel', 'costUsd', 'costCapUsd', 'gateFileOwned', 'isProxy'],
     );
     if (snapshot === null) {
       return { ok: false, reason: 'malformed-input' };
@@ -671,7 +728,8 @@ export function checkParkEscalation(input: {
     if (
       (Object.hasOwn(snapshot, 'escalationSeat') && escalationSeat !== null && typeof escalationSeat !== 'string') ||
       (Object.hasOwn(snapshot, 'reviewerModel') && reviewerModel !== null && typeof reviewerModel !== 'string') ||
-      (Object.hasOwn(snapshot, 'isProxy') && typeof isProxy !== 'function')
+      (Object.hasOwn(snapshot, 'isProxy') && typeof isProxy !== 'function') ||
+      !hasValidEscalationFacts(snapshot)
     ) {
       return { ok: false, reason: 'malformed-input' };
     }
@@ -727,7 +785,14 @@ export function checkParkEscalation(input: {
     const dirtyWorktreeEscalates = parkedReason === 'fix-no-progress' && (round as number) < LANE_RUN_MAX_ROUND;
     if (seatConfigured && !dirtyWorktreeEscalates) {
       const seatDecision = decideSeatEscalation(
-        { parked, history, round, escalationSeat, reviewerModel: reviewerModel ?? null },
+        {
+          parked,
+          history,
+          round,
+          escalationSeat,
+          reviewerModel: reviewerModel ?? null,
+          ...escalationFacts(snapshot),
+        },
         proxyDetector ?? (() => false),
       );
       if (seatDecision.kind === 'stay-parked') {

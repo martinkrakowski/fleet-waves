@@ -23,6 +23,7 @@ const RUN_FOREIGN = createHash('sha256').update('gate-run:foreign').digest('hex'
 const sha = (text: string): string => createHash('sha256').update(text).digest('hex');
 /** 24-hex job hashes that never collide with HASH_A..C. */
 const hashN = (n: number): string => sha(`job-${n}`).slice(0, 24);
+const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 
 /** The pid of a process that has already exited: not alive now. */
 const DEAD_PID = String(spawnSync('true').pid);
@@ -338,9 +339,43 @@ describe('DetachedGateJobs.sweepFinished against a real shell', () => {
     expect(existsSync(join(root, `${HASH_A}-c1`))).toBe(true);
   });
 
-  it('the sweep script removes its temp file on a PIPE signal as well as INT, TERM and HUP', () => {
-    const source = readFileSync(new URL('../DetachedGateJobs.helper.ts', import.meta.url), 'utf8');
-    expect(source).toContain(`trap 'rm -f -- "$rf"; exit 1' INT TERM HUP PIPE`);
+  it('the sweep script removes its temp file on a PIPE signal as well as INT, TERM and HUP', async () => {
+    const local = new LocalExecutor();
+    for (const signal of ['PIPE', 'INT', 'TERM', 'HUP'] as const) {
+      const recordPath = join(base, `signal-${signal}.path`);
+      const tempTemplate = join(base, `signal-${signal}-temp.XXXXXX`);
+      const prefix = [
+        `mktemp() { command mktemp ${shellQuote(tempTemplate)}; }`,
+        `cat() { printf '%s\\n' "$rf" > ${shellQuote(recordPath)}; kill -s ${shellQuote(signal)} "$$"; }`,
+        '',
+      ].join('\n');
+      let outcome: CommandRunResult | undefined;
+      const executor: CommandExecutorPort = {
+        run: async (argv, options) => {
+          const command = argv[0] === 'sh' && argv[1] === '-c'
+            ? ['sh', '-c', prefix + argv[2], ...argv.slice(3)]
+            : argv;
+          outcome = await local.run(command, options);
+          return outcome;
+        },
+      };
+      const result = await new DetachedGateJobs(executor, { root }).sweepFinished({
+        retentionSeconds: 3 * DAY,
+        maxRemovals: 10,
+        dryRun: false,
+        liveKeyHashes: [],
+        knownRunIds: [RUN_OWN],
+      });
+      expect(result).toEqual({ ok: false });
+      expect(outcome?.exitCode).toBe(1);
+      expect(outcome?.signal).toBeNull();
+      expect(outcome?.error).toBeUndefined();
+      expect(existsSync(recordPath)).toBe(true);
+      const tempPath = readFileSync(recordPath, 'utf8').trim();
+      expect(tempPath).not.toBe('');
+      expect(tempPath.startsWith(`${base}/`)).toBe(true);
+      expect(existsSync(tempPath)).toBe(false);
+    }
   });
 
   it('rejects knownRunIds over the cap or with invalid characters without running anything', async () => {

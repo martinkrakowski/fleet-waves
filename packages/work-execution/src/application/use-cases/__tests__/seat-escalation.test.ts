@@ -220,6 +220,41 @@ describe('checkParkEscalation: seat escalation', () => {
     });
   });
 
+  it('keeps a capped seat escalation parked when the run cost or gate file is not eligible', () => {
+    const gating = { ...PARKED, parkedFrom: 'gating' as const };
+    expect(
+      check(seatInput({
+        record: parkedRun(gating),
+        costUsd: 1,
+        costCapUsd: 2,
+        gateFileOwned: true,
+      })),
+    ).toEqual(ESCALATED);
+    expect(
+      check(seatInput({
+        record: parkedRun(gating),
+        costUsd: 2,
+        costCapUsd: 2,
+        gateFileOwned: true,
+      })),
+    ).toEqual({ ok: false, reason: 'escalation-cost-cap' });
+    expect(
+      check(seatInput({
+        record: parkedRun(gating),
+        costUsd: 1,
+        costCapUsd: 2,
+        gateFileOwned: false,
+      })),
+    ).toEqual({ ok: false, reason: 'gate-file-not-owned' });
+    expect(
+      check(seatInput({
+        record: parkedRun(gating),
+        costUsd: 100,
+        gateFileOwned: false,
+      })),
+    ).toEqual(ESCALATED);
+  });
+
   it('does not use the seat path below round 2: a fix-no-progress park keeps the dirty-worktree decision', () => {
     const fixNoProgress = { ...PARKED, reason: 'fix-no-progress' };
     const round1 = parkedRun(fixNoProgress, 1);
@@ -782,6 +817,11 @@ async function journalOf(harness: Harness) {
   return harness.runJournal.listForRun(RUN_ID);
 }
 
+/** The journal without the refusal record (a park-label keyed intent and its `escalation-refused` result): a refused escalation writes nothing else. */
+async function journalWithoutRefusalOf(harness: Harness) {
+  return (await journalOf(harness)).filter((entry) => entry.key === null || !entry.key.includes('/park-label/'));
+}
+
 async function escalationResults(harness: Harness) {
   return (await journalOf(harness)).filter((entry) => entry.kind === 'result' && entry.reasonCode === 'park-escalated');
 }
@@ -886,7 +926,7 @@ describe('AdvanceLaneRunUseCase: seat escalation', () => {
   it('refuses seat escalation when escalationSeat matches reviewerModel', async () => {
     const harness = await parkedHarness({ round: 2 });
     expect(await advance(withSeat(harness, { reviewerModel: 'ESCALATION' }))).toEqual({ outcome: 'waiting', reason: 'parked' });
-    expect(await journalOf(harness)).toHaveLength(1);
+    expect(await journalWithoutRefusalOf(harness)).toHaveLength(1);
     expect((await harness.runRepo.get(RUN_ID))?.parked).not.toBeNull();
     // Control: the same run escalates once the seat differs from the reviewer.
     expect(await advance(withSeat(harness))).toEqual({ outcome: 'entered', state: 'fixing' });
@@ -1005,7 +1045,7 @@ describe('AdvanceLaneRunUseCase: seat escalation', () => {
     const harness = await parkedHarness({ round: 2, reason: 'seat-plan-exhausted', latestState: 'ended' });
     const before = await harness.runRepo.get(RUN_ID);
     expect(await advance(withSeat(harness))).toEqual({ outcome: 'waiting', reason: 'parked' });
-    expect(await journalOf(harness)).toHaveLength(1);
+    expect(await journalWithoutRefusalOf(harness)).toHaveLength(1);
     expect(await escalationResults(harness)).toEqual([]);
     expect(await fixingConducts(harness)).toEqual([]);
     expect(await harness.runRepo.get(RUN_ID)).toEqual(before);
@@ -1020,7 +1060,7 @@ describe('AdvanceLaneRunUseCase: seat escalation', () => {
       const harness = await parkedHarness({ round: 2, firstAttempt: { seatPlan: seatPlan as AttemptRecord['seatPlan'] } });
       const before = await harness.runRepo.get(RUN_ID);
       expect(await advance(withSeat(harness))).toEqual({ outcome: 'waiting', reason: 'parked' });
-      expect(await journalOf(harness)).toHaveLength(1);
+      expect(await journalWithoutRefusalOf(harness)).toHaveLength(1);
       expect(await escalationResults(harness)).toEqual([]);
       expect(await harness.runRepo.get(RUN_ID)).toEqual(before);
     }
@@ -1033,7 +1073,7 @@ describe('AdvanceLaneRunUseCase: seat escalation', () => {
     const harness = await parkedHarness({ round: 2 });
     const before = await harness.runRepo.get(RUN_ID);
     expect(await advance(withSeat(harness, { escalationSeat: 'other-seat' }))).toEqual({ outcome: 'waiting', reason: 'parked' });
-    expect(await journalOf(harness)).toHaveLength(1);
+    expect(await journalWithoutRefusalOf(harness)).toHaveLength(1);
     expect(await escalationResults(harness)).toEqual([]);
     expect(await harness.runRepo.get(RUN_ID)).toEqual(before);
     // Control: the configured seat, which the plan lists as a fix seat, escalates.
