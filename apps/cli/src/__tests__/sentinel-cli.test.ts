@@ -1,4 +1,5 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { types } from 'node:util';
@@ -22,7 +23,7 @@ import {
 } from '@fleet/work-execution';
 
 import { runCli } from '../index.js';
-import { SENTINEL_DEADLINE_MS, driverUnitEnv, readJournalFileEntries, readPendingRuns, sentinelCommand, sentinelHelpRequested, sentinelThresholds } from '../sentinel.js';
+import { SENTINEL_DEADLINE_MS, driverUnitEnv, gateSlotSettings, readJournalFileEntries, readPendingRuns, sentinelCommand, sentinelHelpRequested, sentinelThresholds } from '../sentinel.js';
 
 const NOW = '2026-12-02T12:00:00.000Z';
 const PROBE_ENV = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' } as const;
@@ -406,6 +407,124 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
     expect(row).toBeDefined();
     return { code, verdict: row!.verdict, evidence: row!.evidence, all: parsed.results };
   }
+
+  describe('INV1S gate-slot settings of the composed pass', () => {
+    const slotLine = (c: ReturnType<typeof capture>): string => c.out.join('').split('\n')[0];
+
+    /** Holds the slot lock files `fleet-v2-gate-slot.<i>` with real flocks until the returned stop is called. */
+    async function holdSlots(lockDir: string, indexes: readonly number[]): Promise<() => void> {
+      for (const index of indexes) writeFileSync(join(lockDir, `fleet-v2-gate-slot.${index}`), '', { flag: 'a' });
+      const children = indexes.map((index) =>
+        spawn('flock', ['-n', join(lockDir, `fleet-v2-gate-slot.${index}`), 'sleep', '120'], { stdio: 'ignore' }),
+      );
+      const inodes = indexes.map((index) => statSync(join(lockDir, `fleet-v2-gate-slot.${index}`)).ino);
+      // The lock files exist once flock has opened them; wait until /proc/locks lists every one as held.
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        const table = readFileSync('/proc/locks', 'utf8');
+        if (inodes.every((ino) => new RegExp(`^[0-9]+: (FLOCK|POSIX) .*:${ino} `, 'm').test(table))) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      return () => children.forEach((child) => child.kill());
+    }
+
+    async function pass(env: Record<string, string>, runAge = 10): Promise<ReturnType<typeof capture>> {
+      const stateDir = newDir();
+      const probeDir = newDir();
+      const clone = join(probeDir, 'clone');
+      mkdirSync(clone);
+      await seedRun(stateDir, 'wo-gating-slot', [{ state: 'gating', at: minutesAgo(runAge) }]);
+      const c = capture();
+      // The gate-job listing reads `$HOME/.local/state/fleet-v2/gate-jobs`: point it at an empty one, never the real one.
+      const previousHome = process.env.HOME;
+      const previousState = process.env.XDG_STATE_HOME;
+      const home = newDir();
+      mkdirSync(join(home, '.local', 'state', 'fleet-v2', 'gate-jobs'), { recursive: true, mode: 0o700 });
+      process.env.HOME = home;
+      delete process.env.XDG_STATE_HOME;
+      try {
+        await sentinelCommand(['invariants'], c.io, {
+          stateDir,
+          now: () => NOW,
+          env: {
+            FLEET_SENTINEL_GATE_HOST: 'local',
+            FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-driver.service',
+            FLEET_SENTINEL_WORKTREE_CLONE: clone,
+            FLEET_SENTINEL_WORKTREE_LIMIT: '10',
+            FLEET_SENTINEL_WORKTREE_FS: probeDir,
+            ...env,
+          },
+        });
+      } finally {
+        if (previousHome === undefined) delete process.env.HOME;
+        else process.env.HOME = previousHome;
+        if (previousState === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = previousState;
+      }
+      return c;
+    }
+
+    it.skipIf(!existsSync('/proc/locks'))(
+      'reads the slot count and lock directory from the gate-slot variables: 16 slots, a custom directory, a non-empty state',
+      async () => {
+        const lockDir = newDir();
+        // All sixteen slots are held: the run without a job is queued for a slot, not stalled.
+        const stopAll = await holdSlots(lockDir, Array.from({ length: 16 }, (_, index) => index + 1));
+        try {
+          const queued = await pass({ FLEET_V2_GATE_SLOTS: '16', FLEET_V2_GATE_LOCK_DIR: lockDir });
+          expect(slotLine(queued)).toMatch(/^INV1 \w+ .*stalled=0 .*waitingForSlot=1/);
+        } finally {
+          stopAll();
+        }
+        // Only eight of sixteen are held: a slot is free, so the same run is a stall and is counted as one.
+        const lockDirB = newDir();
+        const stopHalf = await holdSlots(lockDirB, [1, 2, 3, 4, 5, 6, 7, 8]);
+        try {
+          const free = await pass({ FLEET_V2_GATE_SLOTS: '16', FLEET_V2_GATE_LOCK_DIR: lockDirB });
+          expect(slotLine(free)).toMatch(/^INV1 \w+ .*stalled=1 .*waitingForSlot=0/);
+        } finally {
+          stopHalf();
+        }
+      },
+      60_000,
+    );
+
+    it('reads an invalid slot count or lock directory as unknown, never ok', async () => {
+      const lockDir = newDir();
+      for (const env of [
+        { FLEET_V2_GATE_SLOTS: '0', FLEET_V2_GATE_LOCK_DIR: lockDir },
+        { FLEET_V2_GATE_SLOTS: '08', FLEET_V2_GATE_LOCK_DIR: lockDir },
+        { FLEET_V2_GATE_SLOTS: 'many', FLEET_V2_GATE_LOCK_DIR: lockDir },
+        { FLEET_V2_GATE_SLOTS: '-3', FLEET_V2_GATE_LOCK_DIR: lockDir },
+        { FLEET_V2_GATE_SLOTS: '65', FLEET_V2_GATE_LOCK_DIR: lockDir },
+        { FLEET_V2_GATE_SLOTS: '8', FLEET_V2_GATE_LOCK_DIR: 'relative/dir' },
+        { FLEET_V2_GATE_SLOTS: '8', FLEET_V2_GATE_LOCK_DIR: `${lockDir}/../x` },
+      ]) {
+        const c = await pass(env);
+        expect(slotLine(c), JSON.stringify(env)).toMatch(/^INV1 unknown/);
+        // Only INV1 is unknown: the rest of the pass still runs.
+        expect(c.out.join('')).not.toMatch(/refused/);
+      }
+    });
+
+    it('resolves the settings as bin/gate-slot does: the same names and defaults, an empty value is the default', () => {
+      expect(gateSlotSettings({})).toEqual({ gateSlotCount: 8, gateSlotLockDir: '/tmp' });
+      expect(gateSlotSettings({ FLEET_V2_GATE_SLOTS: '', FLEET_V2_GATE_LOCK_DIR: '' })).toEqual({
+        gateSlotCount: 8,
+        gateSlotLockDir: '/tmp',
+      });
+      expect(gateSlotSettings({ FLEET_V2_GATE_SLOTS: '16', FLEET_V2_GATE_LOCK_DIR: '/run/gates' })).toEqual({
+        gateSlotCount: 16,
+        gateSlotLockDir: '/run/gates',
+      });
+      for (const bad of ['0', '08', '-1', '1.5', 'x', ' 4', '4 ', '65']) {
+        expect(gateSlotSettings({ FLEET_V2_GATE_SLOTS: bad }), bad).toBeNull();
+      }
+      for (const bad of ['relative/dir', '/a/../b', '/with space', `/${'a'.repeat(300)}`]) {
+        expect(gateSlotSettings({ FLEET_V2_GATE_LOCK_DIR: bad }), bad).toBeNull();
+      }
+    });
+  });
+
 
   it('fails with category=held and idleMin=90 when the only run finished 90 minutes ago and one work order is held', async () => {
     const dir = newDir();
