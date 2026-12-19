@@ -12,7 +12,7 @@
  * length, a prototype-polluting key or a candidate count over the bound is a
  * typed refusal and never a throw. The Proxy detector is injected (the Node
  * `types.isProxy`); a detector that is not a function or that throws is
- * refused, and without a detector every object input is refused as well,
+ * refused, and so is a missing one (the detector is required),
  * because an object cannot be proven not to be a Proxy.
  */
 import { describe, expect, it } from 'vitest';
@@ -543,7 +543,7 @@ describe('decideFanOutProgress', () => {
 
     // Without a detector no value can be proven not to be a Proxy, so the
     // object input is refused before any reflection runs.
-    expect(decideFanOutProgress(input())).toEqual({ ok: false, reason: 'hostile-input' });
+    expect(decideFanOutProgress(input(), undefined as never)).toEqual({ ok: false, reason: 'hostile-input' });
   });
 
   it('without an injected detector a Proxy input is refused as hostile-input and no trap runs', () => {
@@ -568,17 +568,18 @@ describe('decideFanOutProgress', () => {
         input({
           fanOutCandidates: [candidate({ attemptId: 'attempt-0', seatIndex: 0 }), trapped],
         }),
+        undefined as never,
       ),
     ).toEqual({ ok: false, reason: 'hostile-input' });
     expect(proxyTraps).toBe(0);
 
     // An ordinary object is refused the same way: without a detector it
     // cannot be proven not to be a Proxy.
-    expect(decideFanOutProgress(input())).toEqual({ ok: false, reason: 'hostile-input' });
+    expect(decideFanOutProgress(input(), undefined as never)).toEqual({ ok: false, reason: 'hostile-input' });
 
-    // A primitive never reaches the detector, so it keeps its own reason.
-    expect(decideFanOutProgress(null)).toEqual({ ok: false, reason: 'invalid-input' });
-    expect(decideFanOutProgress(undefined)).toEqual({ ok: false, reason: 'invalid-input' });
+    // The detector is required: a missing one is refused whatever the input.
+    expect(decideFanOutProgress(null, undefined as never)).toEqual({ ok: false, reason: 'hostile-input' });
+    expect(decideFanOutProgress(undefined, undefined as never)).toEqual({ ok: false, reason: 'hostile-input' });
   });
 
   it('unknown phase, dispatch result or gate verdict and duplicate attempt or seat ids are invalid-input', () => {

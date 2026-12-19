@@ -143,16 +143,6 @@ const HOSTILE_SNAPSHOT_REASONS: readonly string[] = [
   'cycle',
 ];
 
-/**
- * The detector used when the caller wires none. It fails closed: without a
- * trusted detector an object cannot be proven not to be a Proxy, so every
- * object is treated as one and refused before any reflection runs and no
- * Proxy trap is ever consulted. The shared snapshot asks the detector about
- * its own limits argument first, which is this module's frozen constant and
- * so the one value that is trusted.
- */
-const REFUSE_ALL_OBJECTS: IsProxy = (value) => value !== FANOUT_CANDIDATE_SNAPSHOT_LIMITS;
-
 function invalidInput(): FanOutProgressResult {
   return { ok: false, reason: 'invalid-input' };
 }
@@ -326,22 +316,22 @@ function progress(
  *
  * `isProxy` is the trusted, accurate, side-effect-free Proxy detector
  * (production: `types.isProxy`, injected by the application caller). It is
- * optional in the type only: without it no value can be proven not to be a
- * Proxy, so every object input is refused as `hostile-input` before any
- * reflection runs and no Proxy trap is ever consulted. A detector that is not
- * a function, or that throws, is refused the same way.
+ * required: without it no value can be proven not to be a Proxy, so the call
+ * is refused as `hostile-input` before the input is read and no Proxy trap is
+ * ever consulted. A detector that is not a function, or that throws, is
+ * refused the same way.
  *
  * Cost: one bounded snapshot (at most `maxNodes` 512 visited nodes, `maxKeys`
  * 32 own keys per object, `maxArrayLength` 3 candidates, `maxStringLength`
  * 1024 characters per string) plus O(candidates) checks. Every refusal is a
  * typed result and nothing ever throws.
  */
-export function decideFanOutProgress(input: unknown, isProxy?: IsProxy): FanOutProgressResult {
+export function decideFanOutProgress(input: unknown, isProxy: IsProxy): FanOutProgressResult {
   try {
-    if (isProxy !== undefined && typeof isProxy !== 'function') {
+    if (typeof isProxy !== 'function') {
       return hostileInput();
     }
-    const detector = isProxy ?? REFUSE_ALL_OBJECTS;
+    const detector = isProxy;
     // A detector that throws is a detector failure and is refused as hostile
     // input. The shared snapshot asks the detector about its own limits
     // argument first and reports a detector that throws there as
