@@ -60,6 +60,11 @@ export const ORCHESTRATOR_TICK_MEMORY_MAX_BYTES = 16_777_216;
 const TICK_ID_PATTERN = /^tick-[0-9A-Z]{26}$/;
 const DAY_FILE_PATTERN = /^ticks-(\d{4}-\d{2}-\d{2})\.jsonl$/;
 const LINE_FEED = 0x0a;
+/**
+ * Strict UTF-8: damaged bytes refuse the line instead of becoming U+FFFD. The BOM is kept, not
+ * swallowed, so a line that starts with one is malformed JSON and rejects too.
+ */
+const LINE_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const LOCK_FILE_NAME = 'ticks.lock';
 const DEFAULT_LOCK_TIMEOUT_MS = 2_000;
 const TAIL_SCAN_BLOCK_BYTES = 65_536;
@@ -1176,7 +1181,7 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
     }
     let validated: ValidatedRecord;
     try {
-      validated = validateRecord(JSON.parse(line.toString('utf8')) as unknown, this.isProxy, true);
+      validated = validateRecord(JSON.parse(LINE_DECODER.decode(line)) as unknown, this.isProxy, true);
     } catch {
       throw new OrchestratorTickJournalUnreadableError();
     }

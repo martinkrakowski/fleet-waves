@@ -449,6 +449,45 @@ describe('FileOrchestratorTickJournalAdapter', () => {
     }
   });
 
+  it('rejects a terminated line with damaged UTF-8 or a byte order mark, and skips a character cut in half in a torn tail', async () => {
+    const good = tick({ tickId: tickId('A') });
+    const next = tick({ tickId: tickId('B'), startedAt: '2026-12-18T11:00:00.000Z', reasoning: 'text é end' });
+    const goodLine = Buffer.from(`${JSON.stringify(good)}\n`, 'utf8');
+    const damaged = Buffer.from(`${JSON.stringify(tick({ tickId: tickId('C'), reasoning: 'damaged XX here' }))}\n`, 'utf8');
+    const at = damaged.indexOf('XX');
+    damaged[at] = 0xff;
+    damaged[at + 1] = 0xfe;
+    const cases: ReadonlyArray<readonly [string, Buffer]> = [
+      ['0xFF inside a string', Buffer.concat([goodLine, damaged])],
+      ['a lone continuation byte', Buffer.concat([goodLine, Buffer.from([0x7b, 0x22, 0x61, 0x22, 0x3a, 0x22, 0x80, 0x22, 0x7d, 0x0a])])],
+      ['a byte order mark before the line', Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), goodLine])],
+    ];
+    for (const [name, content] of cases) {
+      const stateDir = await tempDirectory();
+      const journalDirectory = join(stateDir, JOURNAL_DIRECTORY);
+      await mkdir(journalDirectory, { mode: 0o700 });
+      await writeFile(join(journalDirectory, DAY_FILE), content);
+      const adapter = new FileOrchestratorTickJournalAdapter({ stateDir });
+      await expect(adapter.list({ limit: 10 }), name).rejects.toBeInstanceOf(OrchestratorTickJournalUnreadableError);
+      await expect(adapter.get(good.tickId), name).rejects.toBeInstanceOf(OrchestratorTickJournalUnreadableError);
+    }
+
+    // A multi-byte character cut in half at the end of an unterminated line is a torn tail: skipped and counted.
+    const stateDir = await tempDirectory();
+    const journalDirectory = join(stateDir, JOURNAL_DIRECTORY);
+    await mkdir(journalDirectory, { mode: 0o700 });
+    const torn = Buffer.from(JSON.stringify(next).slice(0, -2), 'utf8');
+    const half = Buffer.concat([torn, Buffer.from('é', 'utf8').subarray(0, 1)]);
+    await writeFile(join(journalDirectory, DAY_FILE), Buffer.concat([goodLine, half]));
+    const adapter = new FileOrchestratorTickJournalAdapter({ stateDir });
+    const listed = await adapter.listWithDiagnostics({ limit: 10 });
+    expect(listed.records).toEqual([good]);
+    expect(listed.skippedMalformedLines).toBe(1);
+    // A valid multi-byte character in a terminated line still reads back intact.
+    expect(await adapter.append(next)).toEqual({ ok: true });
+    expect((await adapter.get(next.tickId))?.reasoning).toBe('text é end');
+  });
+
   it('treats a missing journal directory as an empty journal and an empty day file as no records', async () => {
     const stateDir = await tempDirectory();
     const adapter = new FileOrchestratorTickJournalAdapter({ stateDir });
