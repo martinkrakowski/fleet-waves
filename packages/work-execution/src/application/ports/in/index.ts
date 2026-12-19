@@ -81,6 +81,7 @@ export * from "./RecordSeatObservationPort.in-port.js";
 export * from "./RecordShadowDayPort.in-port.js";
 export * from "./RecordWorkOrderingComparisonPort.in-port.js";
 export * from "./RefreshChainsPort.in-port.js";
+export * from "./RefreshLaneRunSeatPlanPort.in-port.js";
 export * from "./RegisterWorkOrderPort.in-port.js";
 export * from "./ReportSpendPort.in-port.js";
 export * from "./ReportWorkOrderingMetricsPort.in-port.js";
