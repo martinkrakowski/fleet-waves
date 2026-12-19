@@ -15,8 +15,10 @@
  *  - **The reviewed runner is the only executable.** The tick always runs
  *    the reviewed `bin/agy-run` script, pinned to the repository's bundled
  *    copy by absolute path rather than its bare name on the lane host. The
- *    adapter takes no path, no option and no environment variable that could
- *    put another program in its place: a substituted executable may ignore
+ *    adapter takes no path and no option that could put another program in
+ *    its place. The environment allow-list is the lane adapter's and passes
+ *    `AGY_BIN` through to the local process the executor spawns; the remote
+ *    script runs in the lane host's own login environment. A substituted executable may ignore
  *    `--mode plan`, `--sandbox` and the fixed prompt, and the whole boundary
  *    of a tick is that the reviewed script is what runs. An option that names
  *    another executable is refused before a process is spawned, and the bare
@@ -110,6 +112,21 @@ const AGY_RUN_EXIT_TIMEOUT = 124;
 /** The reviewed runner's output cap: a tick's JSON result must not truncate. */
 const AGY_TICK_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 
+/** The longest answer a tick accepts; a longer one is refused, as in the sibling opencode adapter. */
+const AGY_TICK_MAX_ANSWER_BYTES = 1024 * 1024;
+
+/** ssh's own failure exit: the lane host was never reached or the connection broke. */
+const SSH_FAILURE_EXIT = 255;
+
+/** The shortest budget: agy-run takes whole minutes, rounded down so it never outlives the budget. */
+const AGY_TICK_MIN_BUDGET_MS = 60_000;
+
+/** The bound on the remote `--abort` that ends a run whose budget is spent. */
+const AGY_ABORT_TIMEOUT_MS = 30_000;
+
+/** The abort's own output cap: it prints a line or two. */
+const AGY_ABORT_MAX_BUFFER_BYTES = 64 * 1024;
+
 /**
  * The reviewed `bin/agy-run` script, pinned to the repository's bundled copy
  * by absolute path. The tick names the reviewed script and nothing else: a
@@ -189,8 +206,8 @@ function scratchDirRefusal(scratchDir: string): string | null {
 
 /** The reason a tick budget may not be used, or null when it is usable. */
 function timeoutRefusal(timeoutMs: number): string | null {
-  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    return 'the tick budget must be a positive number of milliseconds';
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < AGY_TICK_MIN_BUDGET_MS) {
+    return 'the tick budget must be at least one minute, in milliseconds';
   }
   return null;
 }
@@ -244,9 +261,10 @@ export function agyTickArgv(options: {
   readonly timeoutMs: number;
 }): string[] {
   // agy-run takes whole minutes for its own print timeout, so the budget is
-  // rounded up: the executor's millisecond budget is then never the longer
-  // of the two, and a tick that runs out of time is the executor's timeout.
-  const minutes = Math.max(1, Math.ceil(options.timeoutMs / 60_000));
+  // rounded down: the remote run then ends no later than the executor's
+  // millisecond budget, and a tick that runs out of time never leaves agy
+  // running on the lane host (the budget is at least one minute).
+  const minutes = Math.max(1, Math.floor(options.timeoutMs / 60_000));
   return [
     AGY_RUN_COMMAND,
     '--dir',
@@ -332,26 +350,25 @@ function cleanLine(raw: string): string {
   return raw.replace(AGY_ANSI_CSI, '').trim();
 }
 
-/** Whether a run's output names a provider condition, on any of its lines. */
-function namesProviderCondition(stderr: string, stdout: string): boolean {
-  const sides: Array<{ text: string; skipWrapper: boolean }> = [
-    { text: stderr, skipWrapper: true },
-    { text: stdout, skipWrapper: false },
-  ];
-  for (const side of sides) {
-    for (const raw of side.text.split(/\r?\n/)) {
-      const line = cleanLine(raw);
-      if (line === '') continue;
-      if (side.skipWrapper && line.startsWith(AGY_WRAPPER_PREFIX)) continue;
-      if (AGY_PROVIDER_LINE.test(line)) return true;
-    }
+/** Whether a run's stderr names a provider condition, on any of its lines (agy-run's own prefix lines never do). */
+function namesProviderCondition(stderr: string): boolean {
+  for (const raw of stderr.split(/\r?\n/)) {
+    const line = cleanLine(raw);
+    if (line === '' || line.startsWith(AGY_WRAPPER_PREFIX)) continue;
+    if (AGY_PROVIDER_LINE.test(line)) return true;
   }
   return false;
 }
 
-/** The reason a failed run is refused for, or null when it names no provider condition. */
+/** The reason a failed run is refused for; quota text counts only on stderr, never on the model's answer. */
 function providerReason(run: CommandRunResult): OrchestratorModelUnavailableReason {
-  return namesProviderCondition(run.stderr, run.stdout) ? 'quota' : 'refused';
+  return namesProviderCondition(run.stderr) ? 'quota' : 'refused';
+}
+
+/** The reason of a run that never reported an exit status. */
+function unreportedReason(run: CommandRunResult): OrchestratorModelUnavailableReason {
+  if (run.errorCode === 'timeout') return 'timeout';
+  return run.errorCode === 'max-buffer' ? 'refused' : 'transport';
 }
 
 export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
@@ -413,6 +430,10 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
     });
     const startedAt = Date.now();
     const run = await this.run(argv, budget);
+    if (run.exitCode === null && (run.errorCode === 'timeout' || run.errorCode === 'max-buffer')) {
+      // The executor killed only the local ssh client: end the remote run too.
+      await this.abortRemote();
+    }
     return this.classify(run, Date.now() - startedAt);
   }
 
@@ -422,7 +443,7 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
    */
   private budgetMs(requestTimeoutMs: number): number {
     if (Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0) {
-      return Math.min(requestTimeoutMs, this.options.timeoutMs);
+      return Math.min(Math.max(requestTimeoutMs, AGY_TICK_MIN_BUDGET_MS), this.options.timeoutMs);
     }
     return this.options.timeoutMs;
   }
@@ -450,11 +471,34 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
     }
   }
 
+  /**
+   * End the remote agy run in the scratch worktree through the reviewed
+   * script's own `--abort`, bounded and best effort: its outcome never
+   * changes the tick's result, and a failure here is swallowed.
+   */
+  private async abortRemote(): Promise<void> {
+    try {
+      await this.options.executor.run([AGY_RUN_COMMAND, '--abort', '--dir', this.options.scratchDir], {
+        env: buildAgyRunnerEnv(undefined, { transport: this.options.transport }),
+        timeoutMs: AGY_ABORT_TIMEOUT_MS,
+        killProcessTree: true,
+        maxBufferBytes: AGY_ABORT_MAX_BUFFER_BYTES,
+      });
+    } catch {
+      // Best effort: the remote run ends at its own print timeout at the latest.
+    }
+  }
+
   /** Map one run's outcome onto the port's result. */
   private classify(run: CommandRunResult, durationMs: number): OrchestratorModelResult {
     const code = run.exitCode;
     if (code === null) {
-      return this.unavailable(run.errorCode === 'timeout' ? 'timeout' : 'transport');
+      return this.unavailable(unreportedReason(run));
+    }
+    // Transport failures are typed first: ssh's own exit never carries a
+    // provider condition, whatever its message says ("Connection timed out").
+    if (code === SSH_FAILURE_EXIT) {
+      return this.unavailable('transport');
     }
     if (code === AGY_RUN_EXIT_TIMEOUT) {
       return this.unavailable('timeout');
@@ -466,9 +510,16 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
       return this.unavailable(providerReason(run));
     }
     const record = readAgyRecord(run.stdout);
-    if (record.response === null || record.response.trim() === '') {
+    if (record.response === null) {
+      // No JSON object, or no text response in it: a malformed answer.
+      return this.unavailable(run.stdout.trim() === '' ? 'empty' : 'refused');
+    }
+    if (record.response.trim() === '') {
       // An empty response is never a clean result, whatever the script said.
-      return this.unavailable(providerReason(run));
+      return this.unavailable('empty');
+    }
+    if (Buffer.byteLength(record.response, 'utf8') > AGY_TICK_MAX_ANSWER_BYTES) {
+      return this.unavailable('refused');
     }
     const usage: OrchestratorModelUsage = {
       inputTokens: record.inputTokens,
