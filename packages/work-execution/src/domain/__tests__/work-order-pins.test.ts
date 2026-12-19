@@ -475,4 +475,128 @@ describe('work-order pins', () => {
     );
     expect(expiredCycle.outcome).toBe('ordered');
   });
+
+  describe('evaluation envelope bounds and hostile shapes', () => {
+    function pinList(count: number): WorkOrderPinRecord[] {
+      return Array.from({ length: count }, (_, index) =>
+        recordFor('pin-first', { pinId: `pin-${index}`, workOrderId: `unit-${index}` }),
+      );
+    }
+    const units = (count: number): string[] => Array.from({ length: count }, (_, index) => `unit-${index}`);
+
+    it('evaluates 500 valid pins, refuses 501 with too-many-pins and keeps pins over the ordering bound apart', () => {
+      const ok = evaluateWorkOrderPins(evaluationInput(pinList(500), units(500)), () => false);
+      expect(ok.outcome).toBe('ordered');
+      if (ok.outcome === 'ordered') {
+        expect(ok.pinStatuses).toHaveLength(500);
+        expect(ok.readyUnitIds).toHaveLength(500);
+      }
+      expect(evaluateWorkOrderPins(evaluationInput(pinList(501), units(500)), () => false)).toMatchObject({
+        outcome: 'refused',
+        code: 'too-many-pins',
+      });
+      expect(evaluateWorkOrderPins(evaluationInput(pinList(10), units(501)), () => false)).toMatchObject({
+        outcome: 'refused',
+        code: 'input-too-large',
+      });
+    });
+
+    it('evaluates 500 maximal lock-order pins within the node bound and refuses a larger envelope early', () => {
+      const locked = Array.from({ length: 64 }, (_, index) => `locked-${index}`);
+      const maximal = Array.from({ length: 500 }, (_, index) =>
+        recordFor('lock-order', { pinId: `lock-${index}`, workOrderId: `owner-${index}`, lockedWorkOrderIds: locked }),
+      );
+      const ok = evaluateWorkOrderPins(evaluationInput(maximal, locked), () => false);
+      expect(ok.outcome).toBe('ordered');
+      if (ok.outcome === 'ordered') {
+        expect(ok.readyUnitIds).toEqual(locked);
+      }
+      // A hostile envelope past the node bound is refused as too large before any pin is read.
+      const flood = Array.from({ length: 500 }, (_, index) => ({
+        ...recordFor('lock-order', { pinId: `lock-${index}`, workOrderId: `owner-${index}` }),
+        lockedWorkOrderIds: Array.from({ length: 100 }, (_unused, item) => `locked-${item}`),
+      }));
+      expect(
+        evaluateWorkOrderPins(evaluationInput(flood as unknown as WorkOrderPinRecord[], locked), () => false),
+      ).toMatchObject({ outcome: 'refused', code: 'input-too-large' });
+      const huge = new Array<unknown>(100_000).fill(null);
+      expect(
+        evaluateWorkOrderPins(evaluationInput(huge as unknown as WorkOrderPinRecord[], ['unit-a']), () => false),
+      ).toMatchObject({ outcome: 'refused', code: 'too-many-pins' });
+      let deep: unknown = 'leaf';
+      for (let level = 0; level < 50; level += 1) {
+        deep = { next: deep };
+      }
+      expect(
+        evaluateWorkOrderPins({ ...evaluationInput([], ['unit-a']), pins: deep } as never, () => false),
+      ).toMatchObject({ outcome: 'refused', code: 'input-too-large' });
+    });
+
+    it('refuses duplicate pin ids instead of evaluating both', () => {
+      const twin = recordFor('pin-first', { pinId: 'same', workOrderId: 'unit-a' });
+      expect(
+        evaluateWorkOrderPins(evaluationInput([twin, { ...twin, workOrderId: 'unit-b' }], ['unit-a', 'unit-b']), () => false),
+      ).toMatchObject({ outcome: 'refused', code: 'invalid-input' });
+    });
+
+    it('requires a function detector everywhere and reads a throwing detector as hostile input', () => {
+      const notFunction = undefined as unknown as () => boolean;
+      expect(parseWorkOrderPinRecord(recordFor('pin-first'), notFunction)).toMatchObject({ ok: false, code: 'invalid-input' });
+      expect(parsePinWorkOrderInput(inputFor('pin-first'), NOW_ISO, 'owner', notFunction)).toMatchObject({
+        ok: false,
+        code: 'invalid-input',
+      });
+      expect(evaluateWorkOrderPins(evaluationInput([], ['unit-a']), notFunction)).toMatchObject({
+        outcome: 'refused',
+        code: 'invalid-input',
+      });
+      const throwing = (): boolean => {
+        throw new Error('detector failed');
+      };
+      expect(parseWorkOrderPinRecord(recordFor('pin-first'), throwing)).toMatchObject({ ok: false, code: 'hostile-input' });
+      expect(evaluateWorkOrderPins(evaluationInput([recordFor('pin-first')], ['unit-a']), throwing)).toMatchObject({
+        outcome: 'refused',
+        code: 'hostile-input',
+      });
+    });
+
+    it('reads an unreadable pin as a refusal when asking whether it expired', () => {
+      expect(isWorkOrderPinExpired(null as unknown as WorkOrderPinRecord, NOW_ISO)).toMatchObject({ ok: false });
+      expect(isWorkOrderPinExpired('pin' as unknown as WorkOrderPinRecord, NOW_ISO)).toMatchObject({ ok: false });
+    });
+
+    it('orders pin-after and lock-order pins over the score, and keeps a pin whose target is held back apart', () => {
+      const after = evaluateWorkOrderPins(
+        evaluationInput([recordFor('pin-after', { workOrderId: 'unit-a', targetWorkOrderId: 'unit-c' })], ['unit-a', 'unit-b', 'unit-c']),
+        () => false,
+      );
+      expect(after).toMatchObject({ outcome: 'ordered', readyUnitIds: ['unit-b', 'unit-c', 'unit-a'] });
+      const lock = evaluateWorkOrderPins(
+        evaluationInput([recordFor('lock-order', { lockedWorkOrderIds: ['unit-c', 'unit-a', 'unit-b'] })], ['unit-a', 'unit-b', 'unit-c', 'unit-d']),
+        () => false,
+      );
+      expect(lock).toMatchObject({ outcome: 'ordered', readyUnitIds: ['unit-c', 'unit-a', 'unit-b', 'unit-d'] });
+      const lockCycle = evaluateWorkOrderPins(
+        evaluationInput(
+          [
+            recordFor('lock-order', { pinId: 'lock-1', lockedWorkOrderIds: ['unit-a', 'unit-b'] }),
+            recordFor('pin-before', { pinId: 'before', workOrderId: 'unit-b', targetWorkOrderId: 'unit-a' }),
+          ],
+          ['unit-a', 'unit-b'],
+        ),
+        () => false,
+      );
+      expect(lockCycle).toMatchObject({ outcome: 'refused', code: 'pin-cycle' });
+      const blockedTarget = evaluateWorkOrderPins(
+        evaluationInput([recordFor('pin-before', { workOrderId: 'unit-a', targetWorkOrderId: 'unit-b' })], ['unit-a', 'unit-b'], [
+          { unitId: 'unit-b', constraint: 'H2', detailCode: 'overlap' },
+        ]),
+        () => false,
+      );
+      expect(blockedTarget).toMatchObject({ outcome: 'ordered', readyUnitIds: ['unit-a'] });
+      if (blockedTarget.outcome === 'ordered') {
+        expect(blockedTarget.pinStatuses[0]).toMatchObject({ status: 'pin-blocked', blockingConstraint: 'H2' });
+      }
+    });
+  });
 });

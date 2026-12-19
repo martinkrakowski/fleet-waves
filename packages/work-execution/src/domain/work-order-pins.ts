@@ -21,8 +21,10 @@
  * by name through an exact key allowlist.
  *
  * Cost bound: one `O(N)` `snapshotPlainData` walk bounded by
- * `PIN_SNAPSHOT_LIMITS` (at most 4096 nodes, 500 array items, 16 keys per
- * object, 4 levels deep, 256 characters per string), then `O(P + U)` pin
+ * `PIN_SNAPSHOT_LIMITS` for one pin (at most 4096 nodes, 500 array items, 16
+ * keys per object, 4 levels deep, 256 characters per string) or by
+ * `EVALUATION_SNAPSHOT_LIMITS` for the evaluation envelope (at most 40,960
+ * nodes, the same item, key and string bounds, 5 levels deep), then `O(P + U)` pin
  * evaluation over at most `MAX_WORK_ORDER_PINS` (500) pins and
  * `MAX_ORDERING_UNITS` (500) units, every lookup a `Set` or `Map` index: no
  * nested scan over pin pairs and no nested scan over unit pairs. The ready
@@ -84,6 +86,22 @@ export const PIN_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
   maxKeys: 16,
   maxArrayLength: MAX_WORK_ORDER_PINS,
   maxNodes: 4096,
+  maxStringLength: 256,
+});
+
+/**
+ * The snapshot bounds of the evaluation envelope. The envelope holds up to
+ * `MAX_WORK_ORDER_PINS` pins, each up to 75 nodes (the record, its ten fields
+ * and up to `MAX_LOCK_ORDER_UNITS` locked ids), the candidate order and the hard
+ * blocks (at most `MAX_ORDERING_UNITS` each): at most about 40,005 nodes, so the
+ * walk is capped at 40,960. One pin or one parse input keeps the smaller
+ * `PIN_SNAPSHOT_LIMITS`. A list over 500 items is refused before any item is read.
+ */
+export const EVALUATION_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 5,
+  maxKeys: 16,
+  maxArrayLength: MAX_WORK_ORDER_PINS,
+  maxNodes: 40_960,
   maxStringLength: 256,
 });
 
@@ -251,7 +269,8 @@ function refused(code: WorkOrderPinRefusalCode, reason: string): WorkOrderPinEva
  * valid read into an `invalid-limits` refusal: the limits never reach it.
  */
 function detectorFor(isProxy: IsProxy): IsProxy {
-  return (candidate: unknown) => (candidate === PIN_SNAPSHOT_LIMITS ? false : isProxy(candidate));
+  return (candidate: unknown) =>
+    candidate === PIN_SNAPSHOT_LIMITS || candidate === EVALUATION_SNAPSHOT_LIMITS ? false : isProxy(candidate);
 }
 
 /**
@@ -641,6 +660,9 @@ export function isWorkOrderPinExpired(
   if (!isZonedIsoDateTime(nowIso)) {
     return refusal('unknown-clock', 'the clock must be a zoned ISO time');
   }
+  if (typeof pin !== 'object' || pin === null) {
+    return refusal('invalid-input', 'the pin must be a pin record');
+  }
   const expiresAtIso = pin.expiresAtIso;
   if (expiresAtIso === null || expiresAtIso === undefined) {
     return { ok: true, expired: false };
@@ -853,7 +875,7 @@ export function evaluateWorkOrderPins(
   if (typeof isProxy !== 'function') {
     return refused('invalid-input', 'the proxy detector must be a function');
   }
-  const snapshot = snapshotPlainData(input, detectorFor(isProxy));
+  const snapshot = snapshotPlainData(input, detectorFor(isProxy), EVALUATION_SNAPSHOT_LIMITS);
   if (!snapshot.ok) {
     return refused(
       mapEvaluationSnapshotReason(snapshot.reason, snapshot.path),
@@ -894,11 +916,16 @@ export function evaluateWorkOrderPins(
   }
 
   const pins: WorkOrderPinRecord[] = [];
+  const pinIds = new Set<string>();
   for (const item of pinsValue) {
     const read = readStoredPin(item);
     if (!read.ok) {
       return refused(read.code, read.reason);
     }
+    if (pinIds.has(read.record.pinId)) {
+      return refused('invalid-input', 'every pin id appears once');
+    }
+    pinIds.add(read.record.pinId);
     pins.push(read.record);
   }
 
