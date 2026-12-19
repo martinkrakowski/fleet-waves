@@ -122,7 +122,7 @@ const SSH_FAILURE_EXIT = 255;
 /** The shortest budget: agy-run takes whole minutes, rounded down so it never outlives the budget. */
 const AGY_TICK_MIN_BUDGET_MS = 60_000;
 
-/** The bound on the remote `--abort` that ends a run whose budget is spent. */
+/** The abort's reserve inside the call deadline: the run's limit is what is left minus this, so run plus abort end within the deadline. */
 const AGY_ABORT_TIMEOUT_MS = 30_000;
 
 /** The abort's own output cap: it prints a line or two. */
@@ -436,8 +436,10 @@ export class AgyOrchestratorModelAdapter implements OrchestratorModelPort {
     const written = await this.writeWithinDeadline(request, budget);
     if (written !== null) return written;
     const startedAt = Date.now();
-    const remaining = deadline - startedAt;
-    // agy-run takes whole minutes and enforces at least one: below a minute nothing is left to run in.
+    // The abort has its own reserve inside the deadline: the run's limit is what is left minus that
+    // reserve, so run plus abort always end within the one deadline. agy-run takes whole minutes and
+    // enforces at least one: below a minute plus the reserve nothing is left to run in.
+    const remaining = deadline - startedAt - AGY_ABORT_TIMEOUT_MS;
     if (remaining < AGY_TICK_MIN_BUDGET_MS) return this.unavailable('timeout');
     const argv = agyTickArgv({
       scratchDir: this.options.scratchDir,

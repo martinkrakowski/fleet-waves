@@ -33,12 +33,12 @@ export async function waitWithinDeadline<T>(work: Promise<T>, remainingMs: numbe
     return { kind: 'expired' };
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const expired = new Promise<'expired'>((resolve) => {
-    timer = setTimeout(() => resolve('expired'), remainingMs);
+  const expired = new Promise<DeadlineWait<T>>((resolve) => {
+    timer = setTimeout(() => resolve({ kind: 'expired' }), remainingMs);
   });
   try {
-    const outcome = await Promise.race([work, expired]);
-    return outcome === 'expired' ? { kind: 'expired' } : { kind: 'done', value: outcome };
+    // A tagged result, never a sentinel value: a real value can never be mistaken for the expiry.
+    return await Promise.race([work.then((value): DeadlineWait<T> => ({ kind: 'done', value })), expired]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     work.catch(() => undefined);

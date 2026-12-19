@@ -170,7 +170,7 @@ describe('AgyOrchestratorModelAdapter', () => {
       'plan',
       '--sandbox',
       '--timeout',
-      '45m',
+      '44m',
     ]);
     const env = executor.calls[0]?.options?.env ?? {};
     expect(Object.keys(env).every((key) => AGY_RUNNER_ENV_ALLOWLIST.includes(key))).toBe(true);
@@ -330,10 +330,11 @@ describe('AgyOrchestratorModelAdapter', () => {
     await adapter.ask(request({ timeoutMs: 6 * 60 * 60 * 1000 }));
     await adapter.ask(request({ timeoutMs: 2 * 60 * 1000 }));
 
-    expect(executor.calls[0]?.options?.timeoutMs).toBe(10 * 60 * 1000);
-    expect(executor.calls[0]?.argv).toContain('10m');
-    expect(executor.calls[1]?.options?.timeoutMs).toBe(2 * 60 * 1000);
-    expect(executor.calls[1]?.argv).toContain('2m');
+    // The run's limit is the bound minus the abort's 30 s reserve, rounded down to whole minutes for agy-run.
+    expect(executor.calls[0]?.options?.timeoutMs).toBe(10 * 60 * 1000 - 30_000);
+    expect(executor.calls[0]?.argv).toContain('9m');
+    expect(executor.calls[1]?.options?.timeoutMs).toBe(2 * 60 * 1000 - 30_000);
+    expect(executor.calls[1]?.argv).toContain('1m');
   });
 
   test('treats a malformed or empty answer as unavailable, never as an empty proposal', async () => {
@@ -424,7 +425,7 @@ describe('AgyOrchestratorModelAdapter', () => {
       writeBrief: slowWriter,
       timeoutMs: TICK_BUDGET_MS,
     });
-    expect(reasonOf(await late.ask(request({ timeoutMs: 60_001 })))).toBe('timeout');
+    expect(reasonOf(await late.ask(request({ timeoutMs: 90_001 })))).toBe('timeout');
     expect(tooLate.calls).toHaveLength(0);
 
     const justEnough = new FakeExecutor(answeredRun('a proposal'));
@@ -436,8 +437,9 @@ describe('AgyOrchestratorModelAdapter', () => {
       writeBrief: async (): Promise<void> => undefined,
       timeoutMs: TICK_BUDGET_MS,
     });
-    expect((await enough.ask(request({ timeoutMs: 60_000 }))).kind).toBe('answered');
+    expect((await enough.ask(request({ timeoutMs: 90_000 }))).kind).toBe('answered');
     expect(justEnough.calls[0]?.argv).toContain('1m');
+    expect(justEnough.calls[0]?.options?.timeoutMs).toBe(60_000);
 
     for (const remainingMs of [60_000, 60_001, 119_999, 120_000, 179_999, 45 * 60_000]) {
       const argv = agyTickArgv({ scratchDir: SCRATCH, model: MODEL, timeoutMs: remainingMs });
@@ -453,5 +455,24 @@ describe('AgyOrchestratorModelAdapter', () => {
     const pending = adapter.ask(request({ timeoutMs: 120_000 }));
     await vi.advanceTimersByTimeAsync(121_000 + 31_000);
     expect(reasonOf(await pending)).toBe('timeout');
+  });
+
+  test('returns within the bound with a hung run and a hung abort', async () => {
+    vi.useFakeTimers();
+    const hung: CommandExecutorPort = { run: () => new Promise<CommandRunResult>(() => undefined) };
+    const bound = 150_000;
+    const adapter = adapterOver(hung, new FakeWriter(), { timeoutMs: bound });
+    const startedAt = Date.now();
+    let settledAt: number | null = null;
+    const pending = adapter.ask(request({ timeoutMs: bound })).then((result) => {
+      settledAt = Date.now();
+      return result;
+    });
+    for (let step = 0; step < 200 && settledAt === null; step += 1) {
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    expect(reasonOf(await pending)).toBe('timeout');
+    expect(settledAt).not.toBeNull();
+    expect((settledAt ?? Number.POSITIVE_INFINITY) - startedAt).toBeLessThanOrEqual(bound);
   });
 });
