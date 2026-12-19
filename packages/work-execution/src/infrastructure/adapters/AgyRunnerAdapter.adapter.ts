@@ -467,7 +467,8 @@ const capabilityBooleans: readonly (keyof RunnerIsolationCapabilities)[] = [
 const CAPABILITY_KEYS = new Set<string>(['filesystemScope', 'source', ...capabilityBooleans]);
 
 /** True when every capability key is a known name and every boolean one is absent or a real boolean. */
-function capabilitiesWellFormed(need: Readonly<Record<string, unknown>>): boolean {
+function capabilitiesWellFormed(value: object): boolean {
+  const need = value as Readonly<Record<string, unknown>>;
   const known = Object.keys(need).every((key) => CAPABILITY_KEYS.has(key));
   return (
     known &&

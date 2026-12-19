@@ -1374,7 +1374,8 @@ describe('Hostile input handling', () => {
     expect(await adapter.startSession(unknown)).toEqual(expected);
     expect(spawns).toEqual([]);
     // An absent boolean stays allowed, as before.
-    const { artifactPersistence: _omitted, ...fewer } = requiredCapabilities;
+    const fewer: Record<string, unknown> = { ...requiredCapabilities };
+    delete fewer.artifactPersistence;
     await adapter.startSession(makeStartRequest({ requiredCapabilities: fewer as never }));
     expect(spawns.length).toBe(1);
   });
