@@ -127,12 +127,16 @@ exit 0`;
  * the supervisor both lead their own, so the command, `timeout` and their children die with it).
  */
 const SEQUENCE_STOP_FUNCTIONS = String.raw`MISMATCH=0; KILLED=0
-live_dir() { _ld=$1; _lp=$(cat "$_ld/pid" 2>/dev/null)
+live_dir() { _ld=$1
+  [ -f "$_ld/pid" ] && [ ! -L "$_ld/pid" ] || return 1
+  _lp=$(cat "$_ld/pid" 2>/dev/null)
   case $_lp in ''|0*|*[!0-9]*) return 1;; esac
   kill -0 "$_lp" 2>/dev/null || return 1
   [ -r "/proc/$_lp/cmdline" ] && tr "\000" "\n" < "/proc/$_lp/cmdline" | grep -qxF -- "$_ld"
 }
-stop_dir() { _sd=$1; _sp=$(cat "$_sd/pid" 2>/dev/null)
+stop_dir() { _sd=$1
+  [ -f "$_sd/pid" ] && [ ! -L "$_sd/pid" ] || return 0
+  _sp=$(cat "$_sd/pid" 2>/dev/null)
   case $_sp in ''|0*|*[!0-9]*) return 0;; esac
   kill -0 "$_sp" 2>/dev/null || return 0
   if ! live_dir "$_sd"; then MISMATCH=1; return 0; fi
@@ -142,7 +146,11 @@ stop_dir() { _sd=$1; _sp=$(cat "$_sd/pid" 2>/dev/null)
   KILLED=$((KILLED + 1))
 }
 stop_hash() { _h=$1; _sup=$root/$_h-c900
-  if [ -d "$_sup" ] && [ ! -L "$_sup" ]; then : > "$_sup/stop" 2>/dev/null; stop_dir "$_sup"; fi
+  if [ -d "$_sup" ] && [ ! -L "$_sup" ]; then
+    # The marker is created only when nothing is there (never through a symlink, never opening a FIFO).
+    if [ ! -e "$_sup/stop" ] && [ ! -L "$_sup/stop" ]; then : > "$_sup/stop" 2>/dev/null; fi
+    stop_dir "$_sup"
+  fi
   for _d in "$root"/"$_h"-*; do
     [ -d "$_d" ] && [ ! -L "$_d" ] || continue
     [ "$_d" = "$_sup" ] && continue
@@ -213,6 +221,7 @@ for o in "$root"/*-c900; do
   oh=$(basename -- "$o" | cut -c1-24)
   [ "$oh" != "$myhash" ] || continue
   live_dir "$o" || continue
+  [ -f "$o/plan" ] && [ ! -L "$o/plan" ] || continue
   { read _on owt < "$o/plan"; } 2>/dev/null || continue
   [ "$owt" = "$WT" ] || continue
   stop_hash "$oh"

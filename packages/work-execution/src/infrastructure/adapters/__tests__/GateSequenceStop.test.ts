@@ -4,7 +4,7 @@
 
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -221,6 +221,30 @@ describe('GateSequence stop', () => {
     });
     expect(result.state).toBe('notrun');
   }, 30_000);
+
+  it('neither blocks nor writes through a symlink or a FIFO at the pid or stop marker', async () => {
+    const dir = join(root, sequenceSupervisorRef(HASH_A));
+    mkdirSync(dir, { recursive: true });
+    const outside = join(base, 'outside');
+    writeFileSync(outside, 'keep\n');
+    symlinkSync(outside, join(dir, 'stop'));
+    execFileSync('mkfifo', [join(dir, 'pid')]);
+    const started = Date.now();
+    const result = await jobs.stopByKeyHash({ keyHash: HASH_A });
+    expect(Date.now() - started).toBeLessThan(8000);
+    expect(result.ok).toBe(true);
+    expect(readFileSync(outside, 'utf8')).toBe('keep\n');
+    rmSync(join(dir, 'stop'));
+    rmSync(join(dir, 'pid'));
+    writeFileSync(join(dir, 'pid'), '1\n');
+    symlinkSync(join(base, 'outside'), join(dir, 'plan'));
+    const repo = makeRepo('wt');
+    const answer = await jobs.startSequence(
+      request(HASH_B, repo, [command(HASH_B, 0, 'true'), command(HASH_B, 1, 'true')], 'd4'.repeat(32)),
+    );
+    expect(answer.ok).toBe(true);
+    await waitFor(join(root, sequenceSupervisorRef(HASH_B), 'ended'));
+  }, 40_000);
 
   it('stops plain per-command jobs of the key hash by the same call', async () => {
     const started = await jobs.poll({
