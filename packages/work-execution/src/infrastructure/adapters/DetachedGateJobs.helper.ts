@@ -94,6 +94,8 @@ if [ -z "$root" ]; then
 fi
 dir=$root/$id
 now=$(date +%s)
+# The supervisor of a gate sequence (role c900) is never read as an ordinary job, whatever its directory holds.
+case $id in *-c900) echo "ERROR"; exit 0;; esac
 ${JOB_READ_FUNCTIONS}
 alive() {
   [ -n "$pid" ] || return 1
@@ -258,6 +260,25 @@ for dir in "$root"/$prefix-*/; do
   job_ok "$id" || continue
   dir=$root/$id
   now=$(date +%s)
+  case $id in
+    *-c900)
+      # The supervisor of a gate sequence is never read as an ordinary job: no row of its own, only the rows of the
+      # commands that have no directory yet, and only when seq_state can read it whole (read only).
+      seq_state "$dir"
+      [ "$SS" != bad ] || continue
+      sstart=$SS_START; sdead=$SS_DEAD; sn=$SS_N
+      case $SS in live|grace) sword=QUEUED;; *) sword=NOTRUN;; esac
+      sh=$(printf %s "$id" | cut -c1-24)
+      si=0
+      while [ "$si" -lt "$sn" ]; do
+        if ! any "$root/$sh-c$si"; then
+          if [ "$n" -ge 1024 ]; then echo "J 0 0 0 0"; exit 0; fi
+          echo "J $sh-c$si $sword $sstart $sdead"; n=$((n + 1))
+        fi
+        si=$((si + 1))
+      done
+      continue;;
+  esac
   if odd "$dir/pid" || odd "$dir/exit" || odd "$dir/timed-out"; then echo "J $id DIED 0 0"; n=$((n + 1)); continue; fi
   mm=$(marker "$dir/meta") || { echo "J $id DIED 0 0"; n=$((n + 1)); continue; }
   set -f; set -- $mm; start=$1; deadline=$2; set +f
@@ -273,25 +294,6 @@ for dir in "$root"/$prefix-*/; do
     if alive; then echo "J $id RUNNING $start $deadline"; else echo "J $id DIED $start $deadline"; fi
   fi
   n=$((n + 1))
-  case $id in
-    *-c900)
-      # The supervisor of a gate sequence: report every command that has no directory yet (read only). A linked or
-      # oddly typed marker means nothing is reported (the caller then reads each command and gets unknown); the same
-      # 10 s grace for a pid file that is not written yet as the per-job read.
-      seq_state "$dir"
-      [ "$SS" != bad ] || continue
-      sstart=$SS_START; sdead=$SS_DEAD; sn=$SS_N
-      case $SS in live|grace) sword=QUEUED;; *) sword=NOTRUN;; esac
-      sh=$(printf %s "$id" | cut -c1-24)
-      si=0
-      while [ "$si" -lt "$sn" ]; do
-        if ! any "$root/$sh-c$si"; then
-          if [ "$n" -ge 1024 ]; then echo "J 0 0 0 0"; exit 0; fi
-          echo "J $sh-c$si $sword $sstart $sdead"; n=$((n + 1))
-        fi
-        si=$((si + 1))
-      done;;
-  esac
 done
 done
 echo "END $n"

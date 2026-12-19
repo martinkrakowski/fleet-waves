@@ -54,9 +54,9 @@ in_grace() { start_ok "$1" "$2" && [ "$2" -lt $(($1 + 10)) ]; }
 # and the ended marker through marker, each against its whole grammar (the meta: <start> <deadline> <run id> with the
 # deadline after the start; the plan: <n> <head> <run id> <worktree> with the run id of the meta; the pid: digits; ended:
 # the word, a time and one or two counts), and sets SS to bad (any violation), ended, live, grace or notrun, with
-# SS_START, SS_DEAD, SS_N and SS_HEAD. Every caller maps bad to its fail-closed answer.
+# SS_START, SS_DEAD, SS_N, SS_HEAD and SS_WT. Every caller maps bad to its fail-closed answer.
 seq_state() {
-  _qd=$1; SS=bad; SS_START=; SS_DEAD=; SS_N=; SS_HEAD=
+  _qd=$1; SS=bad; SS_START=; SS_DEAD=; SS_N=; SS_HEAD=; SS_WT=
   for _qf in meta plan pid ended stop; do odd "$_qd/$_qf" && return 0; done
   _qm=$(marker "$_qd/meta") || return 0
   set -f; set -- $_qm; set +f
@@ -77,7 +77,7 @@ seq_state() {
     _qx=$(marker "$_qd/ended") || return 0
     printf %s "$_qx" | grep -Eq '^(done|stopped|failed|head-moved|refused) [0-9]{1,12} [0-9]{1,3}( [0-9]{1,3})?$' || return 0
   fi
-  SS_START=$_qs; SS_DEAD=$_qe; SS_N=$PN; SS_HEAD=$PH
+  SS_START=$_qs; SS_DEAD=$_qe; SS_N=$PN; SS_HEAD=$PH; SS_WT=$PW
   if has "$_qd/ended"; then SS=ended; return 0; fi
   if any "$_qd/stop"; then SS=notrun; return 0; fi
   _qn=$(date +%s); SS=notrun
@@ -91,7 +91,7 @@ has() { [ -f "$1" ] && [ ! -L "$1" ]; }
 marker_is() { has "$1" || return 1; _mw=$(printf '%s\n' "$2" | wc -c); _mz=$(wc -c < "$1" 2>/dev/null) || return 1; [ "$_mw" = "$_mz" ] || return 1; printf '%s\n' "$2" | cmp -s - "$1"; }
 any() { [ -e "$1" ] || [ -L "$1" ]; }
 # plan_read FILE: the whole shape of a plan, one line "<n> <head> <runid> <worktree>" (n 1 to 20, hex head, a run id,
-# a worktree); sets PN, PH and PR. Anything else, including a count alone, is refused.
+# a worktree); sets PN, PH, PR and PW. Anything else, including a count alone, is refused.
 plan_read() {
   _pp=$(marker "$1") || return 1
   [ -n "$_pp" ] && [ "$(printf %s "$_pp" | wc -l)" -eq 0 ] || return 1
@@ -102,7 +102,7 @@ plan_read() {
   printf %s "$2" | grep -Eq '^[0-9a-f]{40}$' || return 1
   printf %s "$3" | grep -Eq '^[0-9a-f]{64}$' || return 1
   case $4 in /*) ;; *) return 1;; esac
-  PN=$1; PH=$2; PR=$3
+  PN=$1; PH=$2; PR=$3; PW=$(printf %s "$_pp" | cut -d' ' -f4-)
 }
 `;
 
@@ -112,30 +112,47 @@ plan_read() {
  */
 export const CLEANED_NAMES: readonly string[] = [
   'CMDPID',
+  'KILLED',
+  'LEFT',
   'METAFAIL',
+  'MISMATCH',
   'PH',
   'PN',
   'PR',
+  'PW',
   'SS',
   'SS_DEAD',
   'SS_HEAD',
   'SS_N',
   'SS_START',
+  'SS_WT',
   'SUM',
+  'TOTLEFT',
   'WT',
   '_argc',
   '_c',
   '_cnt',
+  '_d',
   '_dir',
   '_dl',
+  '_h',
+  '_hh',
   '_i',
+  '_id',
   '_k',
   '_key',
+  '_ks',
+  '_ld',
+  '_lp',
+  '_m',
   '_mc',
   '_ms',
   '_mw',
   '_mz',
   '_n',
+  '_now',
+  '_p',
+  '_pn',
   '_pp',
   '_qd',
   '_qe',
@@ -147,37 +164,14 @@ export const CLEANED_NAMES: readonly string[] = [
   '_qs',
   '_qx',
   '_ref',
-  '_s',
-  '_secs',
-  '_v',
-  'KILLED',
-  'LEFT',
-  'MISMATCH',
-  'TOTLEFT',
-  '_d',
-  '_h',
-  '_hh',
-  '_id',
-  '_ks',
-  '_ld',
-  '_lp',
-  '_m',
-  '_now',
-  '_p',
-  '_pn',
   '_rest',
+  '_s',
   '_sd',
+  '_secs',
   '_sp',
   '_st',
   '_sup',
-  'lm',
-  'myhash',
-  'o',
-  'oh',
-  'oid',
-  'owt',
-  'pl',
-  'wl',
+  '_v',
   'argc',
   'base',
   'bs',
@@ -196,6 +190,7 @@ export const CLEANED_NAMES: readonly string[] = [
   'k',
   'key',
   'kk',
+  'lm',
   'mac',
   'mcount',
   'mdead',
@@ -203,10 +198,16 @@ export const CLEANED_NAMES: readonly string[] = [
   'mm',
   'mrun',
   'mstart',
+  'myhash',
   'n',
   'now',
+  'o',
+  'oh',
+  'oid',
+  'owt',
   'pf',
   'pfile',
+  'pl',
   'ps',
   'py',
   'py3',
@@ -223,6 +224,7 @@ export const CLEANED_NAMES: readonly string[] = [
   'tail',
   'tmo',
   'want',
+  'wl',
   'worktree',
   'wrapper',
 ];
@@ -479,9 +481,10 @@ for o in "$root"/*-c900; do
   job_ok "$oid" || continue
   oh=$(printf %s "$oid" | cut -c1-24)
   [ "$oh" != "$myhash" ] || continue
-  pl=$(marker "$o/plan") || continue
-  owt=$(printf %s "$pl" | cut -d' ' -f4-)
-  [ "$owt" = "$WT" ] || continue
+  # A sequence directory that cannot be read whole cannot be told apart from one of this worktree: not started beside.
+  seq_state "$o"
+  [ "$SS" != bad ] || { echo BUSY; exit 0; }
+  [ "$SS_WT" = "$WT" ] || continue
   stop_hash "$oh"
 done
 if [ "$MISMATCH" -ne 0 ] || [ "$TOTLEFT" -ne 0 ]; then echo BUSY; exit 0; fi

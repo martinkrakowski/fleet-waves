@@ -352,8 +352,9 @@ describe('GateSequence stop', () => {
     writeFileSync(join(dir, 'pid'), '1\n');
     symlinkSync(outside, join(dir, 'plan'));
     const answer = await jobs.startSequence(request(HASH_B, repo, [command(HASH_B, 0, 'true'), command(HASH_B, 1, 'true')], hex()));
-    expect(answer.ok).toBe(true);
-    await waitFor(join(root, sequenceSupervisorRef(HASH_B), 'ended'));
+    // A sibling sequence directory whose plan cannot be read whole is not started beside.
+    expect(answer).toEqual({ ok: false, reason: 'previous-sequence-running' });
+    expect(existsSync(join(root, sequenceSupervisorRef(HASH_B)))).toBe(false);
   }, 40_000);
 
   it('does not signal through a linked supervisor directory', async () => {
