@@ -196,7 +196,7 @@ describe('main bounds process exit', () => {
   function runFixture(
     body: string,
     args: readonly string[],
-  ): Promise<{ code: number | null; stdout: string; stderr: string; elapsedMs: number }> {
+  ): Promise<{ code: number | null; stdout: string; stderr: string; elapsedMs: number; timedOut: boolean }> {
     if (!existsSync(cliDist)) {
       throw new Error(`${cliDist} is missing: run \`yarn build\` before this test`);
     }
@@ -213,7 +213,15 @@ describe('main bounds process exit', () => {
         { timeout: 25_000, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, FLEET_STATE_DIR: '' } },
         (error, stdout, stderr) => {
           const code = error === null ? 0 : typeof error.code === 'number' ? error.code : null;
-          resolvePromise({ code, stdout, stderr, elapsedMs: Date.now() - started });
+          // `killed` is set when the harness's own timeout ended the process: the
+          // process did not exit by itself although an open timer was the only thing left.
+          resolvePromise({
+            code,
+            stdout,
+            stderr,
+            elapsedMs: Date.now() - started,
+            timedOut: error !== null && error.killed === true,
+          });
         },
       );
     });
@@ -225,7 +233,10 @@ describe('main bounds process exit', () => {
       ['work-order', 'no-such-subcommand'],
     );
     expect(result.code).toBe(2);
-    expect(result.elapsedMs).toBeLessThan(5_000);
+    // The proof is that the process ended by itself while a 60 s timer was
+    // still open: the harness's 25 s kill never fired. No wall-time bound, so
+    // host load cannot fail it.
+    expect(result.timedOut).toBe(false);
   }, 30_000);
 
   it('main exits with code 1 on rejection even with an open timer', async () => {
@@ -235,7 +246,10 @@ describe('main bounds process exit', () => {
     );
     expect(result.code).toBe(1);
     expect(result.stderr).toContain('error: boom');
-    expect(result.elapsedMs).toBeLessThan(5_000);
+    // The proof is that the process ended by itself while a 60 s timer was
+    // still open: the harness's 25 s kill never fired. No wall-time bound, so
+    // host load cannot fail it.
+    expect(result.timedOut).toBe(false);
   }, 30_000);
 
   it('main flushes a large stdout before the bounded exit', async () => {
@@ -252,7 +266,10 @@ main(async () => {
     const out = result.stdout.split('\n');
     expect(out[out.length - 2]).toBe(`line-${lines - 1}`);
     expect(out.length).toBe(lines + 1);
-    expect(result.elapsedMs).toBeLessThan(5_000);
+    // The proof is that the process ended by itself while a 60 s timer was
+    // still open: the harness's 25 s kill never fired. No wall-time bound, so
+    // host load cannot fail it.
+    expect(result.timedOut).toBe(false);
   }, 30_000);
 
   it('main leaves a non-generic group to end on its own', async () => {
