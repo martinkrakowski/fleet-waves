@@ -69,6 +69,7 @@ import {
   type ReconcileAttemptUseCase,
   type RunnerForAttemptPort,
   withStopAuthorityEvents,
+  parkCausesOf,
 } from '@fleet/work-execution';
 import type { CoordinationRequestRepositoryAdapter } from '@fleet/operator-coordination';
 
@@ -486,6 +487,7 @@ export function composeConductor(input: ComposeConductorInput) {
       { actor: 'cli', organizationId: null },
     ),
     inspectLaneRuns: new InspectLaneRunsUseCase({
+      parkCauses: (entries, runId, round) => parkCausesOf(entries, runId, round, types.isProxy),
       runRepo: laneRunRepository,
       runJournal: laneRunJournal,
       halt: conductorHalt,

@@ -1,5 +1,5 @@
 import { getEventListeners } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -785,6 +785,71 @@ describe('orchestrator CLI', () => {
       expect(JSON.parse(conflicted.stdout)).toMatchObject({ outcome: 'refused', orchestratorId: ORCH_ID });
       expect(saves).toBe(5);
       expect((await fresh.get(ORCH_ID))?.session.status).toBe('retired');
+    });
+  });
+
+  describe('optional role and topics keys', () => {
+    const shadow = (): OrchestratorSessionRecord =>
+      sessionRecord({
+        orchestratorId: 'orch-01FIXTUREBBBBBBBBBBBBBBBBB',
+        host: 'fixture-host-two',
+        projects: ['fixture-project'],
+        role: 'shadow',
+        topics: ['gate-failed', 'run-parked'],
+      });
+
+    it('an observer session is stored without role and topics (an older build reads it), and an old row without them lists through the CLI', async () => {
+      const old = sessionRecord();
+      await sessions.save(old, 0);
+      const raw = readFileSync(join(stateDir, 'orchestrators.json'), 'utf8');
+      expect(raw).not.toContain('"role"');
+      expect(raw).not.toContain('"topics"');
+      const listed = await run(['status'], realRuntime());
+      expect(listed.code).toBe(0);
+      const entries = (JSON.parse(listed.stdout) as { sessions: { session: Record<string, unknown> }[] }).sessions;
+      expect(entries).toHaveLength(1);
+      expect(entries[0]?.session).toMatchObject({ role: 'observer', topics: [] });
+      // A record with the keys and one without them both pass the CLI reader.
+      const withoutKeys = Object.fromEntries(
+        Object.entries(old).filter(([key]) => key !== 'role' && key !== 'topics'),
+      );
+      expect(snapshotSessionRecord(withoutKeys)).toEqual(old);
+      expect(snapshotSessionRecord(old)).toEqual(old);
+    });
+
+    it('a shadow with topics is stored with both keys', async () => {
+      await sessions.save(shadow(), 0);
+      const raw = readFileSync(join(stateDir, 'orchestrators.json'), 'utf8');
+      expect(raw).toContain('"role": "shadow"');
+      expect(raw).toContain('"gate-failed"');
+    });
+
+    it('a record with role and topics is listed, kept through attach (heartbeat and retire), and read back unchanged', async () => {
+      await sessions.save(shadow(), 0);
+      const listed = await run(['status'], realRuntime());
+      expect(listed.code).toBe(0);
+      const entry = (JSON.parse(listed.stdout) as { sessions: { session: Record<string, unknown> }[] }).sessions[0];
+      expect(entry?.session).toMatchObject({ role: 'shadow', topics: ['gate-failed', 'run-parked'] });
+
+      await seedRequest();
+      const attached = await run(['attach', '--kind', 'agy', '--once', '--project', 'fixture-project'], realRuntime());
+      expect(attached.code).toBe(0);
+      const after = await sessions.get('orch-01FIXTUREBBBBBBBBBBBBBBBBB');
+      expect(after?.session).toMatchObject({ role: 'shadow', topics: ['gate-failed', 'run-parked'] });
+      // The attached (observer) session was heartbeated and retired through the CLI.
+      const own = await sessions.get(ORCH_ID);
+      expect(own?.session).toMatchObject({ status: 'retired', role: 'observer', topics: [] });
+    });
+
+    it('the CLI reader allows exactly the domain keys: an unknown role, an unknown key and a bad topic are refused', () => {
+      expect(snapshotSessionRecord(shadow())).toEqual(shadow());
+      expect(snapshotSessionRecord({ ...shadow(), role: 'owner' })).toBeNull();
+      expect(snapshotSessionRecord({ ...shadow(), topics: ['not-a-topic'] })).toBeNull();
+      expect(snapshotSessionRecord({ ...shadow(), topics: ['gate-failed', 'gate-failed'] })).toBeNull();
+      expect(snapshotSessionRecord({ ...shadow(), extra: 1 })).toBeNull();
+      const withGetter = { ...sessionRecord() };
+      Object.defineProperty(withGetter, 'topics', { enumerable: true, get: () => [] });
+      expect(snapshotSessionRecord(withGetter)).toBeNull();
     });
   });
 

@@ -131,6 +131,7 @@ export * from "./OpencodeApiUsageAdapter.adapter.js";
 export * from "./OpencodeOrchestratorModelAdapter.adapter.js";
 export * from "./OpencodeSessionEventAdapter.adapter.js";
 export * from "./OptimizerPlanFileAdapter.adapter.js";
+export * from "./OrchestratorModelDeadline.helper.js";
 export * from "./OrchestratorScratchWorktree.helper.js";
 export * from "./OrchestratorSnapshotSourceAdapter.adapter.js";
 export * from "./OrphanPullRequestNoticeAdapter.adapter.js";

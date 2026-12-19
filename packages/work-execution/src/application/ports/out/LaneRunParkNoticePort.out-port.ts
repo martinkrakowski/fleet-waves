@@ -6,6 +6,7 @@
  * repeat returns the existing notice.
  */
 
+import type { ParkCause, ParkCausesState } from '../../../domain/park-causes.js';
 import type { LaneRunParkFindingView } from '../../../domain/park-findings-view.js';
 
 /** One parked run's coordinates. `reason` and `qualifier` are codes, never free text. */
@@ -21,6 +22,12 @@ export interface LaneRunParkRequest {
   readonly qualifier?: string;
   /** Bounded, sanitized by the caller; the adapter re-checks the caps. */
   readonly findings?: readonly LaneRunParkFindingView[];
+  /** The park's causes read from the journal at raise time, closed codes only; the adapter re-checks them. */
+  readonly causes?: readonly ParkCause[];
+  /** How the causes read; a value outside the closed set is shown as unreadable, never as none. Absent with no causes: today's text. */
+  readonly causesState?: ParkCausesState;
+  /** The closed code of a refused seat escalation journalled for this park (present on a re-raise); the adapter re-checks it. */
+  readonly escalation?: string;
 }
 
 /**
