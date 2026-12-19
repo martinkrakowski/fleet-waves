@@ -1414,20 +1414,19 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
     };
 
     /**
-     * GAR1: a review at the current head has a conclusive `failed` verdict and the
-     * run still has a fix round (round 0 or 1), so the head's gate is no longer worth
-     * waiting for. A failed review at round 2 parks either way, so it keeps today's path.
+     * GAR1: a review at the current head has a conclusive `failed` verdict, so the
+     * head's gate can no longer change the run's outcome and is not worth waiting
+     * for. This holds at every round; afterFailure chooses the fix round or park.
      */
-    const reviewFailedLeadsToFix = (): boolean =>
-      (facts.briefCheck.verdict === 'failed' || facts.codeReview.verdict === 'failed') &&
-      afterLaneRunFailure(record.round, 'brief-check').kind === 'enter';
+    const reviewFailedAtHead = (): boolean =>
+      facts.briefCheck.verdict === 'failed' || facts.codeReview.verdict === 'failed';
 
     const gatingRules = (): LaneRunDecision => {
       // GAR1: the gate of a head whose review already failed is abandoned or never
       // retried: a gate that is pending, unknown (including one abandoned for this reason)
       // or congested goes straight to the fix round. A decided gate keeps its own rules.
       if (
-        reviewFailedLeadsToFix() &&
+        reviewFailedAtHead() &&
         (facts.gate === 'pending' || facts.gate === 'unknown' || facts.gate === 'congested')
       ) {
         return afterFailure(record.round, 'brief-check');
@@ -1973,7 +1972,7 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       facts.pendingIntent !== null &&
       facts.pendingIntent.step === 'gate' &&
       (facts.pendingIntent.reconciliation === 'unread' || facts.pendingIntent.reconciliation === 'ambiguous') &&
-      reviewFailedLeadsToFix()
+      reviewFailedAtHead()
     ) {
       const parsedGate = parseLaneRunKey(facts.pendingIntent.key);
       if (
