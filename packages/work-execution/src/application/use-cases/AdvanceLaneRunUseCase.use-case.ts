@@ -60,7 +60,8 @@ import type { CollectAttemptArtifactsPort } from '../ports/in/CollectAttemptArti
 import type { CommitEditOnlyAttemptPort } from '../ports/in/CommitEditOnlyAttemptPort.in-port.js';
 import type { EvaluateAttemptGatePort } from '../ports/in/EvaluateAttemptGatePort.in-port.js';
 import type { ReceiptCarryEvidencePort } from '../ports/out/ReceiptCarryEvidencePort.out-port.js';
-import type { EvidenceArchivePort } from '@fleet/evidence-and-acceptance';
+import type { EvidenceArchivePort, ReviewEmbedLimits } from '@fleet/evidence-and-acceptance';
+import type { AttemptDiffFactsPort } from '../ports/out/AttemptDiffFactsPort.out-port.js';
 import type { RunnerForAttemptPort } from '../ports/out/RunnerForAttemptPort.out-port.js';
 import type { ConductorForgeGrantPort } from '../ports/out/ConductorForgeGrantPort.out-port.js';
 import type { ReviewRequestPort } from '../ports/out/ReviewRequestPort.out-port.js';
@@ -195,6 +196,16 @@ export interface AdvanceLaneRunDependencies {
    */
   readonly worktreeRecovery?: Pick<WorkspacePort, 'preserveWorktreeEdits' | 'resetWorktreeToHead'> &
     Partial<Pick<WorkspacePort, 'removeUntrackedFiles'>>;
+  /**
+   * The size of a collected head's review diff. With `reviewEmbedLimits` it lets the collect step
+   * park a head that a required reviewer role cannot take; absent → no check.
+   */
+  readonly attemptDiffFacts?: AttemptDiffFactsPort;
+  /**
+   * What each required reviewer role's seats can embed in a review prompt, built from the
+   * installation's seats and chains; absent → no check (today's behaviour).
+   */
+  readonly reviewEmbedLimits?: ReviewEmbedLimits;
   /** Stop a running attempt (K4-6); absent → `not-wired stop`. */
   readonly stopAttempt?: StopAttemptPort;
   /** Collect an ended attempt's artifacts (K4-6); absent → `not-wired collect`. */
@@ -462,7 +473,9 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       return { outcome: 'waiting', reason: 'facts-inconsistent' };
     }
 
-    let gathered = await gatherFacts(this.ctx, record, entries, request, journalState);
+    // The pass's own time rides on the context of this advance, for the merged-list window and its memo.
+    const passCtx: AdvanceStepContext & { readonly nowIso: string } = { ...this.ctx, nowIso: request.nowIso };
+    let gathered = await gatherFacts(passCtx, record, entries, request, journalState);
     let decisionRecord: LaneRunRecord = record;
     // A parked run whose notice did not land re-raises it under its saved park
     // key on every advance until it lands. For an owner-question reason the

@@ -415,42 +415,51 @@ export function decodeApiVerdict(object: unknown): ApiParsedVerdict {
   }
 }
 
-function decodeChecked(object: unknown): ApiParsedVerdict {
-  if (object === null || object === undefined) {
-    return { result: 'unknown', findings: [], unknownReason: 'empty' };
-  }
+interface VerdictEnvelope {
+  readonly result: string;
+  readonly rawFindings: unknown;
+}
+
+/** Read the top-level verdict envelope without running any provider-controlled code. */
+function readVerdictEnvelope(object: unknown): VerdictEnvelope | null {
   if (!isPlainish(object)) {
-    return { result: 'unknown', findings: [], unknownReason: 'unparseable-verdict' };
+    return null;
   }
   if (!hasOnlyKeys(object, VERDICT_KEYS)) {
-    return { result: 'unknown', findings: [], unknownReason: 'unparseable-verdict' };
+    return null;
   }
 
   const resultRead = readOwn(object, 'result');
   const findingsRead = readOwn(object, 'findings');
   if (resultRead.kind !== 'value' || findingsRead.kind !== 'value') {
-    return { result: 'unknown', findings: [], unknownReason: 'unparseable-verdict' };
+    return null;
   }
 
   const result = resultRead.value;
   if (typeof result !== 'string' || !RESULTS.includes(result)) {
-    return { result: 'unknown', findings: [], unknownReason: 'unparseable-verdict' };
+    return null;
   }
+  return { result, rawFindings: findingsRead.value };
+}
 
-  const rawFindings = findingsRead.value;
-  let length: number;
+/** The bounded length of a real findings array, or null for a malformed one. */
+function readFindingsLength(rawFindings: unknown): number | null {
   try {
     if (!Array.isArray(rawFindings)) {
-      return { result: 'unknown', findings: [], unknownReason: 'unparseable-verdict' };
+      return null;
     }
-    length = rawFindings.length;
+    const length = rawFindings.length;
+    if (!Number.isSafeInteger(length) || length > MAX_API_REVIEW_FINDINGS) {
+      return null;
+    }
+    return length;
   } catch {
-    return { result: 'unknown', findings: [], unknownReason: 'unparseable-verdict' };
+    return null;
   }
-  if (!Number.isSafeInteger(length) || length > MAX_API_REVIEW_FINDINGS) {
-    return { result: 'unknown', findings: [], unknownReason: 'unparseable-verdict' };
-  }
+}
 
+/** Decode every finding by own index, so a sparse or accessor-backed array is refused. */
+function decodeFindingsList(rawFindings: unknown[], length: number): ReviewFindingRecord[] | null {
   const findings: ReviewFindingRecord[] = [];
   for (let index = 0; index < length; index += 1) {
     // A hole in a sparse array is a malformed answer, checked by index because
@@ -458,26 +467,48 @@ function decodeChecked(object: unknown): ApiParsedVerdict {
     // data property so an index-level getter cannot run.
     const element = readOwn(rawFindings as unknown as object, String(index));
     if (element.kind !== 'value') {
-      return { result: 'unknown', findings: [], unknownReason: 'unparseable-verdict' };
+      return null;
     }
     const decoded = decodeFinding(element.value, findings.length);
     if (decoded === 'invalid') {
-      return { result: 'unknown', findings: [], unknownReason: 'unparseable-verdict' };
+      return null;
     }
     findings.push(decoded);
   }
+  return findings;
+}
 
-  if (result === 'unknown') {
+function decodeChecked(object: unknown): ApiParsedVerdict {
+  if (object === null || object === undefined) {
+    return { result: 'unknown', findings: [], unknownReason: 'empty' };
+  }
+
+  const envelope = readVerdictEnvelope(object);
+  if (envelope === null) {
+    return { result: 'unknown', findings: [], unknownReason: 'unparseable-verdict' };
+  }
+
+  const length = readFindingsLength(envelope.rawFindings);
+  if (length === null) {
+    return { result: 'unknown', findings: [], unknownReason: 'unparseable-verdict' };
+  }
+
+  const findings = decodeFindingsList(envelope.rawFindings as unknown[], length);
+  if (findings === null) {
+    return { result: 'unknown', findings: [], unknownReason: 'unparseable-verdict' };
+  }
+
+  if (envelope.result === 'unknown') {
     return { result: 'unknown', findings, unknownReason: 'unparseable-verdict' };
   }
 
   // A failure with nothing to fix is not actionable, and the existing taxonomy
   // already names it. It is never reported as a pass.
-  if (result === 'fail' && findings.length === 0) {
+  if (envelope.result === 'fail' && findings.length === 0) {
     return { result: 'unknown', findings: [], unknownReason: 'no-findings-on-fail' };
   }
 
-  return { result: result as EvidenceResultValue, findings };
+  return { result: envelope.result as EvidenceResultValue, findings };
 }
 
 /** The reason codes a provider failure maps onto; all are existing review codes. */
@@ -668,6 +699,7 @@ function buildPrompt(
   diff: string,
   nonce: string,
   kindPlan: ApiKindPlan | undefined,
+  kind: unknown,
   fixDiff: string | null = null,
 ): string {
   const chunkedDiff = chunkLongLines(diff);
@@ -689,10 +721,213 @@ function buildPrompt(
   if (request.diffSummary !== undefined && request.diffSummary.trim() !== '') {
     sections.push(`Scope: ${request.diffSummary.trim()}`);
   }
-  if (request.reReview !== undefined && request.kind === 'code-review') {
+  if (request.reReview !== undefined && kind === 'code-review') {
     sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
   }
   return sections.join('\n\n');
+}
+
+/** Validate the declared transport configuration in the order the contract requires. */
+function assertTransportOptions(options: ApiReviewTransportOptions): ApiReviewGenerate {
+  if (typeof options.baseURL !== 'string' || options.baseURL.trim() === '') {
+    throw new ReviewTransportError('The api review transport has no base URL configured', 'transport-missing');
+  }
+  if (typeof options.model !== 'string' || options.model.trim() === '') {
+    throw new ReviewTransportError('The api review transport has no model configured', 'transport-missing');
+  }
+  if (!API_SCHEMA_ENFORCEMENT_VALUES.includes(options.schemaEnforcement)) {
+    // Declared, never inferred: without a declaration the adapter cannot say
+    // whether a schema was enforced, so it refuses rather than assume one was.
+    throw new ReviewTransportError(
+      'The api review transport needs a declared schemaEnforcement; it does not infer one',
+      'transport-missing',
+    );
+  }
+  if (options.generate === undefined) {
+    throw new ReviewTransportError('The api review transport has no provider call bound', 'transport-missing');
+  }
+  return options.generate;
+}
+
+/** Read and validate the exact diff that the provider is allowed to see. */
+async function readValidatedDiff(options: ApiReviewTransportOptions, candidateHeadSha: string): Promise<string> {
+  const head = await options.location.readHead();
+  if (head === null) {
+    throw new ReviewTransportError('The attempt head could not be read for review', 'transport-failed');
+  }
+  if (head !== candidateHeadSha) {
+    throw new ReviewTransportError('The attempt head moved before the review call', 'transport-failed');
+  }
+
+  // CRI C6: the diff is computed against the run's recorded base; a stale workspace base is
+  // refused after one re-prepare, so it never produces findings.
+  const base = await resolveReviewBase(options.location, candidateHeadSha);
+  if (base === null) {
+    throw new ReviewTransportError('The workspace base is not the run\'s recorded base', 'review-base-mismatch');
+  }
+  const diff = await options.location.readDiff(base, candidateHeadSha);
+  if (diff === null) {
+    throw new ReviewTransportError('The diff under review could not be read', 'transport-failed');
+  }
+  if (diff.trim() === '') {
+    // A blank diff is reachable in production: when the recorded base equals
+    // the head under review, `git diff X X` prints nothing and exits 0, so the
+    // locator returns '' rather than null. Sending it asks the model to judge
+    // nothing, and the system prompt invites a "pass". The opencode transport
+    // already refuses exactly this in `classifyDiffForEmbedding`; this follows it.
+    throw new ReviewTransportError('The change under review could not be seen', 'transport-failed');
+  }
+  if (Buffer.byteLength(diff, 'utf8') > MAX_API_REVIEW_DIFF_BYTES) {
+    // A truncated diff makes a verdict that reads as complete, so this refuses.
+    throw new ReviewTransportError('The diff under review is larger than this transport forwards', 'transport-failed');
+  }
+  return diff;
+}
+
+/** Refuse a brief that this transport cannot forward without truncation. */
+function assertBriefWithinLimit(briefText: string | undefined): void {
+  if (briefText !== undefined && Buffer.byteLength(briefText, 'utf8') > MAX_API_REVIEW_BRIEF_BYTES) {
+    throw new ReviewTransportError('The brief is larger than this transport forwards', 'transport-failed');
+  }
+}
+
+/**
+ * Default nonce is derived from the head under review so two reviews of the same
+ * head produce byte-identical prompts up to the diff's closing marker. The
+ * nonce's only job is that untrusted text cannot forge the fence; the untrusted
+ * text here is content committed before its own sha existed, so writing the
+ * fence into it needs a preimage of that sha; and `defangMarkerLikeTokens`
+ * already rewrites `<<<` inside the text, making the nonce the second fence.
+ */
+function resolveNonce(options: ApiReviewTransportOptions, headSha: string): string {
+  const makeNonce = options.makeNonce ?? ((sha: string): string => {
+    if (sha === '') {
+      return randomBytes(16).toString('hex');
+    }
+    return createHash('sha256').update('fleet-review-nonce:').update(sha).digest('hex').slice(0, 32);
+  });
+  return makeNonce(headSha);
+}
+
+/** Read the optional fix diff; an unreadable fix diff is simply absent. */
+async function readFixDiff(
+  location: ReviewLocation,
+  request: RunIndependentReviewRequest,
+  kind: unknown,
+): Promise<string | null> {
+  if (request.reReview === undefined || kind !== 'code-review') {
+    return null;
+  }
+  try {
+    return boundedFixDiff(await location.readDiff(request.reReview.fixBaseSha, request.candidateHeadSha));
+  } catch {
+    return null;
+  }
+}
+
+/** Build the prompt under the same provider-failure classification as the call itself. */
+function buildProviderPrompt(
+  request: RunIndependentReviewRequest,
+  diff: string,
+  nonce: string,
+  kindPlan: ApiKindPlan | undefined,
+  kind: unknown,
+  fixDiff: string | null,
+): string {
+  try {
+    return buildPrompt(request, diff, nonce, kindPlan, kind, fixDiff);
+  } catch (error) {
+    const classified = classifyProviderFailure(error);
+    throw new ReviewTransportError(classified.reason, classified.code);
+  }
+}
+
+/** Make the one provider call and map every provider failure onto the transport contract. */
+async function callGenerate(
+  generate: ApiReviewGenerate,
+  system: string,
+  prompt: string,
+  timeoutMs: number,
+): Promise<ApiReviewGenerateResult> {
+  try {
+    return await generate({
+      system,
+      prompt,
+      abortSignal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (error) {
+    const classified = classifyProviderFailure(error);
+    throw new ReviewTransportError(classified.reason, classified.code);
+  }
+}
+
+/** Report usage without allowing a ledger failure to change the review. */
+async function reportApiUsage(
+  options: ApiReviewTransportOptions,
+  answer: ApiReviewGenerateResult,
+  completedAtIso: string,
+  nonce: string,
+): Promise<void> {
+  if (typeof options.onUsage !== 'function') {
+    return;
+  }
+  try {
+    await options.onUsage({
+      ...(typeof answer.usage?.inputTokens === 'number' ? { inputTokens: answer.usage.inputTokens } : {}),
+      ...(typeof answer.usage?.outputTokens === 'number' ? { outputTokens: answer.usage.outputTokens } : {}),
+      recordedAtIso: completedAtIso,
+      nonce,
+    });
+  } catch {
+    // A usage callback failure never fails the review.
+  }
+}
+
+const API_SCHEMA_NOT_ENFORCED_REASON = 'The endpoint did not enforce the declared response schema';
+
+/**
+ * Check the provider's schema tripwire and decode its answer. The warning is
+ * a refusal, never a decoder-only grade.
+ */
+function decodeProviderAnswer(answer: ApiReviewGenerateResult, schemaEnforcement: ApiSchemaEnforcement): ApiParsedVerdict {
+  // A TRIPWIRE, not the guarantee. The declaration is true by construction:
+  // the provider module sets the library's structured-output flag from this
+  // same value, so `native-json-schema` sends a schema and `json-object` does
+  // not, and the library does not emit this warning on the path that reaches
+  // here. The pre-merge re-check was right that an earlier commit message
+  // overstated this as the mechanism catching a false declaration. It is kept
+  // because it costs nothing and would fire if a library change broke that
+  // correspondence.
+  const warnings = answer.warnings ?? [];
+  if (schemaEnforcement !== 'json-object' && warnings.includes('unsupported:responseFormat')) {
+    throw new ReviewTransportError(API_SCHEMA_NOT_ENFORCED_REASON, 'transport-failed');
+  }
+
+  if (answer.noObject === true) {
+    return { result: 'unknown', findings: [], unknownReason: 'unparseable-verdict' };
+  }
+  return decodeApiVerdict(answer.object);
+}
+
+/** Build the receipt copy from the decoded verdict, never from provider text. */
+function serializeRawVerdict(parsed: ApiParsedVerdict): string {
+  let rawOutput: string;
+  try {
+    rawOutput =
+      JSON.stringify({
+        result: parsed.result,
+        ...(parsed.unknownReason !== undefined ? { unknownReason: parsed.unknownReason } : {}),
+        findings: parsed.findings.map((finding) => ({
+          severity: finding.severity,
+          summary: finding.summary,
+          filePath: finding.filePath,
+          line: finding.line,
+        })),
+      }) ?? 'null';
+  } catch {
+    rawOutput = 'null';
+  }
+  return rawOutput.slice(0, MAX_RAW_OUTPUT_LENGTH);
 }
 
 /**
@@ -707,23 +942,7 @@ export function createApiReviewTransport(
   options: ApiReviewTransportOptions,
 ): (request: RunIndependentReviewRequest) => Promise<IndependentReviewTransportResult> {
   return async (request: RunIndependentReviewRequest): Promise<IndependentReviewTransportResult> => {
-    if (typeof options.baseURL !== 'string' || options.baseURL.trim() === '') {
-      throw new ReviewTransportError('The api review transport has no base URL configured', 'transport-missing');
-    }
-    if (typeof options.model !== 'string' || options.model.trim() === '') {
-      throw new ReviewTransportError('The api review transport has no model configured', 'transport-missing');
-    }
-    if (!API_SCHEMA_ENFORCEMENT_VALUES.includes(options.schemaEnforcement)) {
-      // Declared, never inferred: without a declaration the adapter cannot say
-      // whether a schema was enforced, so it refuses rather than assume one was.
-      throw new ReviewTransportError(
-        'The api review transport needs a declared schemaEnforcement; it does not infer one',
-        'transport-missing',
-      );
-    }
-    if (options.generate === undefined) {
-      throw new ReviewTransportError('The api review transport has no provider call bound', 'transport-missing');
-    }
+    const generate = assertTransportOptions(options);
 
     // A kind with no plan, or one this transport cannot serve (brief-verify
     // needs the repository), is refused before the head, the diff or the
@@ -731,65 +950,13 @@ export function createApiReviewTransport(
     const kind: unknown = request.kind;
     const kindPlan = kind === undefined ? undefined : requireApiKindPlan(kind);
 
-    const head = await options.location.readHead();
-    if (head === null) {
-      throw new ReviewTransportError('The attempt head could not be read for review', 'transport-failed');
-    }
-    if (head !== request.candidateHeadSha) {
-      throw new ReviewTransportError('The attempt head moved before the review call', 'transport-failed');
-    }
-
-    // CRI C6: the diff is computed against the run's recorded base; a stale workspace base is
-    // refused after one re-prepare, so it never produces findings.
-    const base = await resolveReviewBase(options.location, request.candidateHeadSha);
-    if (base === null) {
-      throw new ReviewTransportError('The workspace base is not the run\'s recorded base', 'review-base-mismatch');
-    }
-    const diff = await options.location.readDiff(base, request.candidateHeadSha);
-    if (diff === null) {
-      throw new ReviewTransportError('The diff under review could not be read', 'transport-failed');
-    }
-    if (diff.trim() === '') {
-      // A blank diff is reachable in production: when the recorded base equals
-      // the head under review, `git diff X X` prints nothing and exits 0, so the
-      // locator returns '' rather than null. Sending it asks the model to judge
-      // nothing, and the system prompt invites a "pass". The opencode transport
-      // already refuses exactly this in `classifyDiffForEmbedding`; this follows it.
-      throw new ReviewTransportError('The change under review could not be seen', 'transport-failed');
-    }
-    if (Buffer.byteLength(diff, 'utf8') > MAX_API_REVIEW_DIFF_BYTES) {
-      // A truncated diff makes a verdict that reads as complete, so this refuses.
-      throw new ReviewTransportError('The diff under review is larger than this transport forwards', 'transport-failed');
-    }
-    if (
-      request.briefText !== undefined &&
-      Buffer.byteLength(request.briefText, 'utf8') > MAX_API_REVIEW_BRIEF_BYTES
-    ) {
-      throw new ReviewTransportError('The brief is larger than this transport forwards', 'transport-failed');
-    }
-
-    // Default nonce is derived from the head under review so two reviews of the same
-    // head produce byte-identical prompts up to the diff's closing marker. The
-    // nonce's only job is that untrusted text cannot forge the fence; the untrusted
-    // text here is content committed before its own sha existed, so writing the
-    // fence into it needs a preimage of that sha; and `defangMarkerLikeTokens`
-    // already rewrites `<<<` inside the text, making the nonce the second fence.
-    const makeNonce = options.makeNonce ?? ((headSha: string): string => {
-      if (headSha === '') {
-        return randomBytes(16).toString('hex');
-      }
-      return createHash('sha256').update('fleet-review-nonce:').update(headSha).digest('hex').slice(0, 32);
-    });
-    const nonce = makeNonce(request.candidateHeadSha);
-    let fixDiff: string | null = null;
-    if (request.reReview !== undefined && request.kind === 'code-review') {
-      try {
-        fixDiff = boundedFixDiff(await options.location.readDiff(request.reReview.fixBaseSha, request.candidateHeadSha));
-      } catch {
-        fixDiff = null;
-      }
-    }
+    const candidateHeadSha = request.candidateHeadSha;
+    const diff = await readValidatedDiff(options, candidateHeadSha);
+    assertBriefWithinLimit(request.briefText);
+    const nonce = resolveNonce(options, candidateHeadSha);
+    const fixDiff = await readFixDiff(options.location, request, kind);
     const timeoutMs = options.timeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS;
+
     let answer: ApiReviewGenerateResult;
     const startedMs = Date.now();
     // Clamped: a clock step back must not make the span builder refuse the event.
@@ -800,64 +967,44 @@ export function createApiReviewTransport(
       attemptId: request.attemptId,
       ...(kindPlan !== undefined ? { kind: kind as ReviewKind } : {}),
     };
+
     try {
-      answer = await options.generate({
-        system: kindPlan === undefined ? SYSTEM_PROMPT : KIND_SYSTEM_PROMPT,
-        prompt: buildPrompt(request, diff, nonce, kindPlan, fixDiff),
-        abortSignal: AbortSignal.timeout(timeoutMs),
-      });
+      const system = kindPlan === undefined ? SYSTEM_PROMPT : KIND_SYSTEM_PROMPT;
+      const prompt = buildProviderPrompt(request, diff, nonce, kindPlan, kind, fixDiff);
+      answer = await callGenerate(generate, system, prompt, timeoutMs);
     } catch (error) {
-      const classified = classifyProviderFailure(error);
+      const outcome =
+        error instanceof ReviewTransportError && error.code === 'timeout' ? 'timeout' : 'error';
       emitApiReviewTelemetry(options.onTelemetry, {
         ...telemetryBase,
-        outcome: classified.code === 'timeout' ? 'timeout' : 'error',
+        outcome,
         wallSeconds: wallSeconds(),
         nowIso: new Date().toISOString(),
       });
-      throw new ReviewTransportError(classified.reason, classified.code);
+      throw error;
     }
     const callWallSeconds = wallSeconds();
 
     const completedAtIso = new Date().toISOString();
-    if (typeof options.onUsage === 'function') {
-      try {
-        await options.onUsage({
-          ...(typeof answer.usage?.inputTokens === 'number' ? { inputTokens: answer.usage.inputTokens } : {}),
-          ...(typeof answer.usage?.outputTokens === 'number' ? { outputTokens: answer.usage.outputTokens } : {}),
-          recordedAtIso: completedAtIso,
-          nonce,
+    await reportApiUsage(options, answer, completedAtIso, nonce);
+
+    let parsed: ApiParsedVerdict;
+    try {
+      parsed = decodeProviderAnswer(answer, options.schemaEnforcement);
+    } catch (error) {
+      if (
+        error instanceof ReviewTransportError &&
+        error.message === API_SCHEMA_NOT_ENFORCED_REASON
+      ) {
+        emitApiReviewTelemetry(options.onTelemetry, {
+          ...telemetryBase,
+          outcome: 'error',
+          wallSeconds: callWallSeconds,
+          nowIso: completedAtIso,
         });
-      } catch {
-        // A usage callback failure never fails the review.
       }
+      throw error;
     }
-
-    // A TRIPWIRE, not the guarantee. The declaration is true by construction:
-    // the provider module sets the library's structured-output flag from this
-    // same value, so `native-json-schema` sends a schema and `json-object` does
-    // not, and the library does not emit this warning on the path that reaches
-    // here. The pre-merge re-check was right that an earlier commit message
-    // overstated this as the mechanism catching a false declaration. It is kept
-    // because it costs nothing and would fire if a library change broke that
-    // correspondence.
-    const warnings = answer.warnings ?? [];
-    if (options.schemaEnforcement !== 'json-object' && warnings.includes('unsupported:responseFormat')) {
-      emitApiReviewTelemetry(options.onTelemetry, {
-        ...telemetryBase,
-        outcome: 'error',
-        wallSeconds: callWallSeconds,
-        nowIso: completedAtIso,
-      });
-      throw new ReviewTransportError(
-        'The endpoint did not enforce the declared response schema',
-        'transport-failed',
-      );
-    }
-
-    const parsed =
-      answer.noObject === true
-        ? ({ result: 'unknown', findings: [], unknownReason: 'unparseable-verdict' } as const)
-        : decodeApiVerdict(answer.object);
 
     emitApiReviewTelemetry(options.onTelemetry, {
       ...telemetryBase,
@@ -869,29 +1016,8 @@ export function createApiReviewTransport(
       nowIso: completedAtIso,
     });
 
-    // The receipt copy is built from the DECODED verdict, never from the
-    // provider's object: serialising the raw answer would persist any extra
-    // property the model added, which is unreviewed provider text in a record
-    // (review finding 3). Only fields this adapter validated are kept.
-    let rawOutput: string;
-    try {
-      rawOutput =
-        JSON.stringify({
-          result: parsed.result,
-          ...(parsed.unknownReason !== undefined ? { unknownReason: parsed.unknownReason } : {}),
-          findings: parsed.findings.map((finding) => ({
-            severity: finding.severity,
-            summary: finding.summary,
-            filePath: finding.filePath,
-            line: finding.line,
-          })),
-        }) ?? 'null';
-    } catch {
-      rawOutput = 'null';
-    }
-
     return {
-      rawOutput: rawOutput.slice(0, MAX_RAW_OUTPUT_LENGTH),
+      rawOutput: serializeRawVerdict(parsed),
       // Reported by the provider call, never assumed: see `readOnly` above.
       readOnlyVerified: answer.readOnly === true,
       result: parsed.result,
