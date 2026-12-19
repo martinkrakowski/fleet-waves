@@ -43,6 +43,9 @@ marker() {
 }
 odd() { [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; }
 has() { [ -f "$1" ] && [ ! -L "$1" ]; }
+# marker_is FILE TEXT: the file is a real file whose bytes are exactly TEXT and one newline (no substitution, so no
+# trailing newline is lost).
+marker_is() { has "$1" || return 1; _mw=$(printf '%s\n' "$2" | wc -c); _mz=$(wc -c < "$1" 2>/dev/null) || return 1; [ "$_mw" = "$_mz" ] || return 1; printf '%s\n' "$2" | cmp -s - "$1"; }
 any() { [ -e "$1" ] || [ -L "$1" ]; }
 `;
 
@@ -215,17 +218,17 @@ i=0; while [ "$i" -lt "$n" ]; do eval "unset k$i"; i=$((i + 1)); done
 job_ok "$seq" || { echo EXISTS; exit 0; }
 j=0; while ! marker "$sdir/meta" >/dev/null && [ "$j" -lt 10 ]; do sleep 0.2; j=$((j + 1)); done
 mm=$(marker "$sdir/meta") || { echo EXISTS; exit 0; }
-set -f; set -- $mm; mstart=$1; mdead=$2; mrun=$3; set +f
-[ -n "$mrun" ] && [ "$mrun" = "$runid" ] || { echo EXISTS; exit 0; }
+set -f; set -- $mm; mstart=$1; mdead=$2; mrun=$3; mcount=$#; set +f
+[ "$mcount" -eq 3 ] && [ -n "$mrun" ] && [ "$mrun" = "$runid" ] || { echo EXISTS; exit 0; }
 case "$mstart$mdead" in ''|*[!0-9]*) echo EXISTS; exit 0;; esac
 for mf in pid ended stop plan; do
   if odd "$sdir/$mf"; then echo EXISTS; exit 0; fi
 done
-if has "$sdir/ended"; then echo "ENDED $mstart $mdead"; exit 0; fi
-# The plan must be, byte for byte, what this start would write: count, head, run id and worktree.
-pp=$(marker "$sdir/plan") || { echo "NOTRUNNING $mstart $mdead"; exit 0; }
+# First the meta and the plan of exactly this request (byte for byte: count, head, run id, worktree); then ended; then
+# live; then the grace. Anything that does not match is not running.
 want=$(printf '%s %s %s %s' "$n" "$head" "$runid" "$WT")
-[ "$pp" = "$want" ] || { echo "NOTRUNNING $mstart $mdead"; exit 0; }
+marker_is "$sdir/plan" "$want" || { echo "NOTRUNNING $mstart $mdead"; exit 0; }
+if has "$sdir/ended"; then echo "ENDED $mstart $mdead"; exit 0; fi
 sp=
 if has "$sdir/pid"; then sp=$(marker "$sdir/pid") || sp=; fi
 if [ -n "$sp" ]; then

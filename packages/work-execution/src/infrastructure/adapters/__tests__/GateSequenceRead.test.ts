@@ -246,8 +246,9 @@ describe('GateSequence read states', () => {
 
   it('reads no marker in any script of the helper files except through the open and marker functions', () => {
     // Every exported script constant is enumerated, so a new script is checked by itself. The two listed here are the
-    // older listing and sweep scripts, which still read markers directly and are to move onto the functions; any
-    // other script, present or future, must pass.
+    // older listing and sweep scripts, which still read markers directly (the listing's tests use job names that the open
+    // function's name pattern refuses; the sweep is about a hundred lines of refusal counting) and are to move onto the
+    // functions in a unit of their own; any other script, present or future, must pass.
     const legacy = new Set(['LIST_SCRIPT', 'SWEEP_SCRIPT']);
     const scripts: [string, string][] = [];
     for (const module of [detachedModule, sequenceModule] as Record<string, unknown>[]) {
