@@ -1156,6 +1156,10 @@ export const DEFAULT_CONDUCTOR_CI_FIX_ROUNDS = 1;
 export const CONDUCTOR_MAX_SEAT_PARKS_BOUNDS = Object.freeze({ min: 1, max: 20 });
 export const DEFAULT_CONDUCTOR_MAX_SEAT_PARKS = 3;
 
+/** Inclusive bounds and default of `policy.conductor.waitAttentionHours`. */
+export const CONDUCTOR_WAIT_ATTENTION_HOURS_BOUNDS = Object.freeze({ min: 1, max: 168 });
+export const DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS = 24;
+
 /** C2: default minutes an approved work order may wait without a run. */
 export const DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES = 120;
 
@@ -1495,6 +1499,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     premergeMode: 'human-gate',
     ciFixRounds: DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     maxSeatParks: DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
+    waitAttentionHours: DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,
     reaper: freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
   });
@@ -1571,6 +1576,13 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
   );
   if (Object.hasOwn(block, 'maxSeatParks') && maxSeatParks === undefined) {
+    return freshDefaultConductorPolicy();
+  }
+  const waitAttentionHours = readBoundedInteger(
+    readOwnDataProperty(block, 'waitAttentionHours'),
+    CONDUCTOR_WAIT_ATTENTION_HOURS_BOUNDS,
+  );
+  if (Object.hasOwn(block, 'waitAttentionHours') && waitAttentionHours === undefined) {
     return freshDefaultConductorPolicy();
   }
   let approvedTtlMinutes: number | undefined;
@@ -1666,6 +1678,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     premergeMode,
     ciFixRounds: ciFixRounds ?? DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     maxSeatParks: maxSeatParks ?? DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
+    waitAttentionHours: waitAttentionHours ?? DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,
     reaper: reaper ?? freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: approvedTtlMinutes ?? DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
   });

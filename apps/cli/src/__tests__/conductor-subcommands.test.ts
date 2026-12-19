@@ -34,6 +34,7 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor pass-health [--max-age-minutes <n>]
        fleet-v2 conductor refresh-seat-plan <runId>
        fleet-v2 conductor release-due [--checkout <abs>] [--min-interval-minutes <n>]
+       fleet-v2 conductor review-job run --job <abs dir> --request-id <id> --attempt <id> --head <sha> --kind <kind> --digest <sha256>
 
 conductor close-work-order closes a hand-merged work order as merged against a
 pull request the forge confirms, and records a graceful stop for its parked
@@ -83,6 +84,13 @@ conductor release-due is read-only: it prints one JSON document, exits 0 when a
 release is due, 1 when it is not due and 2 on a usage error, and never
 releases, restarts or writes a lock. It never fetches; fetch origin/main in
 the checkout first.
+
+conductor review-job run is the body of one detached review job, started by the
+conductor: it reads one review request on stdin, refuses unless it matches the
+arguments, the digest and the job's record, makes the same review request a
+pass makes and records only the outcome kind and fixed codes in the job's exit
+file (not a review result; only the receipt decides). It exits 0 when an exit
+was recorded, 1 when refused or not recorded and 2 on a usage error.
 
 conductor status --stalled lists the runs held longer than
 policy.daemon.stallAfterMinutes (default 30), oldest first: a parked row is

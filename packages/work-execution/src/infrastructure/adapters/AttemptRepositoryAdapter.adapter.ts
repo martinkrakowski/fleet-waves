@@ -161,6 +161,31 @@ export function parseAttemptStateRecord(raw: unknown): AttemptRecord | undefined
   return parsed.status === 'ok' ? parsed.record : undefined;
 }
 
+/**
+ * The last parsed `attempts.json` per file, keyed by the exact bytes it was parsed from. Every read
+ * still reads the whole file; only the full-file parse and validation are skipped, and only when the
+ * bytes are identical, so another writer's change can never be missed. The map is shared and never
+ * handed out or mutated: callers get copies. At most a few files are kept.
+ */
+interface ParsedSnapshot {
+  readonly bytes: Buffer;
+  readonly records: Map<string, AttemptRecord>;
+  /** Each record's JSON text, made on first use, so a copy is one small parse. */
+  readonly texts: Map<string, string>;
+}
+const PARSED_SNAPSHOTS = new Map<string, ParsedSnapshot>();
+const PARSED_SNAPSHOT_LIMIT = 4;
+
+/** A copy a caller may mutate without reaching the shared snapshot. */
+function detach(snapshot: ParsedSnapshot, record: AttemptRecord): AttemptRecord {
+  let text = snapshot.texts.get(record.id);
+  if (text === undefined) {
+    text = JSON.stringify(record);
+    snapshot.texts.set(record.id, text);
+  }
+  return JSON.parse(text) as AttemptRecord;
+}
+
 export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
   private readonly inMemoryRecords = new Map<string, AttemptRecord>();
   private readonly changeSignal: ChangeSignalPort;
@@ -229,7 +254,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       } catch {
         before = null;
       }
-      const records = await this.readRecordsFromDisk(target);
+      const records = new Map((await this.readRecordsFromDisk(target)).records);
       const existing = records.get(record.id);
       if (existing !== undefined) {
         guardExisting(existing);
@@ -260,8 +285,9 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       return stored === undefined ? null : copyHandoff(stored);
     }
     const target = path.join(stateDir, 'attempts.json');
-    const records = await this.readRecordsFromDisk(target);
-    return records.get(attemptId) ?? null;
+    const snapshot = await this.readRecordsFromDisk(target);
+    const found = snapshot.records.get(attemptId);
+    return found === undefined ? null : detach(snapshot, found);
   }
 
   async listAttemptsByWorkOrder(workOrderId: string): Promise<readonly AttemptRecord[]> {
@@ -273,9 +299,10 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
         .sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso));
     }
     const target = path.join(stateDir, 'attempts.json');
-    const records = await this.readRecordsFromDisk(target);
-    return [...records.values()]
+    const snapshot = await this.readRecordsFromDisk(target);
+    return [...snapshot.records.values()]
       .filter((record) => record.workOrderId === workOrderId)
+      .map((record) => detach(snapshot, record))
       .sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso));
   }
 
@@ -287,13 +314,13 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       );
     }
     const target = path.join(stateDir, 'attempts.json');
-    const records = await this.readRecordsFromDisk(target);
-    return [...records.values()].sort((a, b) =>
+    const snapshot = await this.readRecordsFromDisk(target);
+    return [...snapshot.records.values()].map((record) => detach(snapshot, record)).sort((a, b) =>
       b.updatedAtIso.localeCompare(a.updatedAtIso),
     );
   }
 
-  private async readRecordsFromDisk(target: string): Promise<Map<string, AttemptRecord>> {
+  private async readRecordsFromDisk(target: string): Promise<ParsedSnapshot> {
     const map = new Map<string, AttemptRecord>();
     const finishRead = noteStateRead('attempts');
     try {
@@ -306,9 +333,13 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
           error !== null &&
           (error as { code?: string }).code === 'ENOENT'
         ) {
-          return map;
+          return { bytes: Buffer.alloc(0), records: map, texts: new Map() };
         }
         throw error;
+      }
+      const snapshot = PARSED_SNAPSHOTS.get(target);
+      if (snapshot !== undefined && snapshot.bytes.equals(buffer)) {
+        return snapshot;
       }
       const inspection = inspectVersionedRecordListBytes(buffer, parseVersionedAttemptStateRecord);
       if (inspection.status === 'unknown-version') {
@@ -320,7 +351,15 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       for (const item of inspection.records) {
         map.set(item.id, item);
       }
-      return map;
+      const parsed: ParsedSnapshot = { bytes: buffer, records: map, texts: new Map() };
+      PARSED_SNAPSHOTS.delete(target);
+      PARSED_SNAPSHOTS.set(target, parsed);
+      while (PARSED_SNAPSHOTS.size > PARSED_SNAPSHOT_LIMIT) {
+        const oldest = PARSED_SNAPSHOTS.keys().next().value;
+        if (oldest === undefined) break;
+        PARSED_SNAPSHOTS.delete(oldest);
+      }
+      return parsed;
     } finally {
       finishRead();
     }
