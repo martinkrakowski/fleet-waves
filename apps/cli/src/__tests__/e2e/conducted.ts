@@ -117,6 +117,22 @@ export interface ConductedFixtureOptions {
    * owner's merge.
    */
   readonly autoMerge?: boolean;
+  /**
+   * Q5a: when set, each entry short-circuits the corresponding forge read.
+   * Entries are consumed in order; every later read succeeds normally.
+   * - `timeout`: the forge read answers `{ exitCode: null, stdout: '', stderr: '', error: 'timeout' }`.
+   * - `http-429` / `http-5xx`: the forge read answers a non-zero exit with the status on stderr.
+   * - `malformed`: the forge read answers exit 0 with a truncated JSON body.
+   */
+  readonly forgeOutages?: readonly ('timeout' | 'http-429' | 'http-5xx' | 'malformed')[];
+  /**
+   * Q5a: when set, each entry short-circuits the corresponding review verdict.
+   * Entries are consumed in order; every later review passes normally.
+   * - `timeout`: the review answers `{ exitCode: null, stdout: '', stderr: '', error: 'timeout' }`.
+   * - `http-429` / `http-5xx`: the review answers a non-zero exit with the status on stderr.
+   * - `malformed`: the review answers exit 0 with a truncated JSON body.
+   */
+  readonly reviewOutages?: readonly ('timeout' | 'http-429' | 'http-5xx' | 'malformed')[];
 }
 
 export interface CliRunResult {
@@ -652,13 +668,35 @@ function makeForgeGhRunner(
      * the overlap check is never skipped.
      */
     readonly openPullRequests?: Map<number, readonly string[]>;
+    /**
+     * Q5a: when set, each entry short-circuits the corresponding forge read.
+     * Entries are consumed in order; every later read succeeds normally.
+     */
+    readonly forgeOutages?: readonly ('timeout' | 'http-429' | 'http-5xx' | 'malformed')[];
   } = {},
 ) {
   const calls: string[][] = [];
   const openPullRequests = options.openPullRequests ?? new Map<number, readonly string[]>();
   const flipToOpen = options.prViewOpenAfterCreate === true && options.prCreateMarkerFile !== undefined;
   let postCreateReads = 0;
+  let forgeOutageIndex = 0;
+  const forgeOutages = options.forgeOutages ?? [];
   const forgeGhRunner = async (args: readonly string[]) => {
+    // Q5a: short-circuit on forge outage before any existing answer.
+    if (forgeOutageIndex < forgeOutages.length) {
+      const outage = forgeOutages[forgeOutageIndex];
+      forgeOutageIndex += 1;
+      if (outage === 'timeout') {
+        return { exitCode: -1, stdout: '', stderr: '', error: 'timeout' };
+      }
+      if (outage === 'http-429' || outage === 'http-5xx') {
+        const code = outage === 'http-5xx' ? 500 : 429;
+        return { exitCode: code, stdout: '', stderr: `${outage}` };
+      }
+      if (outage === 'malformed') {
+        return { exitCode: 0, stdout: 'truncated', stderr: '' };
+      }
+    }
     calls.push([...args]);
     // PT1ca: the open-PR list read (`gh api --paginate .../pulls?state=open&base=... --jq ...`),
     // one jq-shaped JSON object per line, as the adapter parses it.
@@ -784,11 +822,28 @@ export function reviewPassTextFor(args: readonly string[]): string {
   return '```json\n' + JSON.stringify({ verdict: 'PASS', findings }) + '\n```';
 }
 
-function makeReviewSpawn(verdicts: readonly ('PASS' | 'FAIL')[]) {
+function makeReviewSpawn(verdicts: readonly ('PASS' | 'FAIL')[], reviewOutages: readonly ('timeout' | 'http-429' | 'http-5xx' | 'malformed')[] = []) {
   const calls: Array<{ file: string; args: readonly string[] }> = [];
   let index = 0;
+  let reviewOutageIndex = 0;
   const reviewSpawn = async (file: string, args: readonly string[]) => {
     calls.push({ file, args });
+    // Q5a: short-circuit on review outage after the --wait probe so the probe
+    // never consumes an outage.
+    if (reviewOutageIndex < reviewOutages.length) {
+      const outage = reviewOutages[reviewOutageIndex];
+      reviewOutageIndex += 1;
+      if (outage === 'timeout') {
+        return { exitCode: null, stdout: '', stderr: '', error: 'timeout' };
+      }
+      if (outage === 'http-429' || outage === 'http-5xx') {
+        const code = outage === 'http-5xx' ? 500 : 429;
+        return { exitCode: code, stdout: '', stderr: `${outage}` };
+      }
+      if (outage === 'malformed') {
+        return { exitCode: 0, stdout: 'truncated', stderr: '' };
+      }
+    }
     // RV4: the transport probes the seat with `ocm-run --wait --dir` before it
     // dispatches a review. Real ocm-run exits 0 when nothing runs there; the
     // probe is not a review, so it consumes no verdict.
@@ -1046,8 +1101,9 @@ export async function startConductedFixture(
       ...(options?.ciChecksPending === true ? { ciChecksPending: true } : {}),
       prMergedMarkerFile: prMergedMarker,
       openPullRequests,
+      forgeOutages: options?.forgeOutages,
     });
-    const review = makeReviewSpawn(options?.reviewVerdicts ?? []);
+    const review = makeReviewSpawn(options?.reviewVerdicts ?? [], options?.reviewOutages);
     // The owner's capability grant is signed with an ephemeral key the runtime pins.
     const capabilityOwnerKey = ephemeralOwnerKey();
     const buildRuntime = (installationForRuntime: FleetInstallationV2): FleetCliRuntime => {
