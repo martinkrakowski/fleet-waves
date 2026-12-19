@@ -667,6 +667,37 @@ function snapshotValue(snapshot: SnapshotRecord, key: string): unknown {
   return value === undefined ? null : value;
 }
 
+/** The keys of `FanOutCandidateFact`: what one candidate of the module's input holds. */
+const FANOUT_CANDIDATE_KEYS: readonly (keyof FanOutCandidateFact)[] = [
+  'attemptId',
+  'round',
+  'seatIndex',
+  'phase',
+  'dispatchResult',
+  'head12',
+  'gate',
+  'gatePassedAtIso',
+  'gateTerminalFailed',
+  'cancellationCleanup',
+];
+
+/**
+ * One candidate reduced to the declared keys it holds. A value the module refuses as a whole (not a record, or with
+ * a polluting key) is passed as it is, and an absent key stays absent, so the module's refusals are unchanged.
+ */
+function declaredCandidate(candidate: unknown): unknown {
+  if (!isSnapshotRecord(candidate) || hasPollutingKey(candidate)) {
+    return candidate;
+  }
+  return Object.fromEntries(
+    FANOUT_CANDIDATE_KEYS.filter((key) => Object.hasOwn(candidate, key)).map((key) => [key, candidate[key]]),
+  );
+}
+
+function declaredCandidates(value: unknown): unknown {
+  return Array.isArray(value) ? value.map(declaredCandidate) : value;
+}
+
 /**
  * The module's input for the run, built from exactly the names the module
  * declares: no other root key is passed, so a stray one can never reach the
@@ -685,7 +716,7 @@ function fanOutModuleInput(
     fanOut: 'best-of-n',
     fanOutN: snapshotValue(record, 'fanOutN'),
     fanOutWinnerAttemptId: snapshotValue(record, 'fanOutWinnerAttemptId'),
-    fanOutCandidates: snapshotValue(facts, 'fanOutCandidates'),
+    fanOutCandidates: declaredCandidates(snapshotValue(facts, 'fanOutCandidates')),
   };
   if (Object.hasOwn(record, 'fanOutBudgetUsd')) {
     input['fanOutBudgetUsd'] = snapshotValue(record, 'fanOutBudgetUsd');

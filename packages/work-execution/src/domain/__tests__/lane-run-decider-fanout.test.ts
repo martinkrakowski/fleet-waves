@@ -1467,6 +1467,18 @@ describe('nextLaneRunFanOutAction', () => {
     });
   });
 
+  it('gives the module each candidate with the declared keys only', () => {
+    const plain = facts({ fanOutCandidates: [candidate({ attemptId: 'attempt-0' }), candidate({ attemptId: 'attempt-1', seatIndex: 1 })] });
+    const wider = {
+      ...plain,
+      fanOutCandidates: (plain.fanOutCandidates ?? []).map((entry) => ({ ...entry, note: 'n'.repeat(1025) })),
+    } as unknown as LaneRunFanOutFacts;
+    const expected = nextLaneRunFanOutAction(bestOfNRecord(), plain, NOW, detector);
+
+    expect(expected.kind).toBe('fan-out-progress');
+    expect(nextLaneRunFanOutAction(bestOfNRecord(), wider, NOW, detector)).toEqual(expected);
+  });
+
   it('passes gatePassedAtIso through unchanged', () => {
     const gatePassedAtIso = '2026-12-19T10:00:00.000Z';
     const candidates = [
