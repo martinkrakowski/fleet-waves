@@ -222,31 +222,42 @@ function readJournalledGateJobs(
 
 /**
  * A gate job record is journalled as five percent-encoded fields joined by
- * spaces (a plain field list, so no JSON is parsed in this layer). Decoding
- * is total: anything that is not exactly five well-formed fields is null.
+ * spaces, optionally followed by the literal `seq` field for a sequence job
+ * (a plain field list, so no JSON is parsed in this layer). Decoding is
+ * total: anything other than five fields, or six ending in `seq`, is null.
  */
-function encodeGateJobRecord(job: GateJobRecord): string | null {
+export function encodeGateJobRecord(job: GateJobRecord): string | null {
   // encodeURIComponent throws a URIError on a lone surrogate; refuse up front.
   const fields = [job.jobRef, job.host, job.startedAtIso, job.deadlineIso, job.key];
+  if (job.sequence !== undefined && job.sequence !== 'seq') {
+    return null;
+  }
   if (!fields.every((field) => typeof field === 'string' && !LONE_SURROGATE.test(field))) {
     return null;
+  }
+  if (job.sequence === 'seq') {
+    fields.push(job.sequence);
   }
   return fields.map(encodeURIComponent).join(' ');
 }
 
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
-function decodeGateJobRecord(detail: unknown): GateJobRecord | null {
+export function decodeGateJobRecord(detail: unknown): GateJobRecord | null {
   if (typeof detail !== 'string' || detail.length > 4096) {
     return null;
   }
   const fields = detail.split(' ');
-  if (fields.length !== 5) {
+  if (fields.length !== 5 && fields.length !== 6) {
+    return null;
+  }
+  if (fields.length === 6 && fields[5] !== 'seq') {
     return null;
   }
   try {
     const [jobRef, host, startedAtIso, deadlineIso, key] = fields.map(decodeURIComponent) as [string, string, string, string, string];
-    return { jobRef, host, startedAtIso, deadlineIso, key };
+    const record = { jobRef, host, startedAtIso, deadlineIso, key };
+    return fields.length === 6 ? { ...record, sequence: 'seq' } : record;
   } catch {
     return null;
   }
