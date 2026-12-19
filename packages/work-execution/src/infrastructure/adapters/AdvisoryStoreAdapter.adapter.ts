@@ -283,9 +283,11 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
   private snapshotRecords(records: readonly AdvisoryConditionRecord[]):
     | { readonly records: readonly AdvisoryConditionRecord[] }
     | { readonly outcome: 'refused'; readonly reasonCode: string } {
-    if (!Array.isArray(records) || records.length > this.maxRecords) {
-      return { outcome: 'refused', reasonCode: 'invalid-records' };
-    }
+    // The batch is snapshotted BEFORE its shape or its length is inspected: `Array.isArray`
+    // throws for a revoked Proxy and a Proxy array's `length` trap can throw, so a pre-snapshot
+    // inspection of the caller's array would let the throw escape `save()` instead of
+    // returning a typed refusal. The snapshot reads the length through its own data-property
+    // descriptor and refuses a Proxy, an accessor or a sparse array without running a trap.
     const limits = {
       maxDepth: 4,
       maxKeys: 24,

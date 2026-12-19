@@ -230,6 +230,16 @@ describe('AdvisoryStoreAdapter', () => {
     const sparse = new Array<unknown>(3);
     sparse[0] = condition();
     sparse[2] = condition({ invariantId: 'INV2' });
+    // A Proxy array whose length trap throws, and a revoked Proxy: reading the length of
+    // either before the snapshot would let the throw escape `save()`.
+    const throwingLength = new Proxy([condition()], {
+      get(target, key, receiver) {
+        if (key === 'length') throw new Error('boom');
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const revoked = Proxy.revocable([condition()], {});
+    revoked.revoke();
     const badValues: unknown[] = [
       null,
       undefined,
@@ -252,6 +262,14 @@ describe('AdvisoryStoreAdapter', () => {
       if (result.outcome === 'refused') {
         expect(['hostile-input', 'invalid-records']).toContain(result.reasonCode);
       }
+    }
+    // The snapshot runs before the length is read, so a throwing length trap and a revoked
+    // Proxy are typed refusals instead of an escaped throw.
+    for (const hostile of [throwingLength, revoked.proxy]) {
+      expect(await adapter.save(hostile as readonly AdvisoryCondition[])).toEqual({
+        outcome: 'refused',
+        reasonCode: 'hostile-input',
+      });
     }
     expect(await adapter.load()).toEqual({ outcome: 'loaded', records: [], revision: 0 });
   });
