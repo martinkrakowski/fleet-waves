@@ -1,0 +1,421 @@
+import { types } from 'node:util';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { planAutoSplit } from '../fan-out.js';
+import { suggestSplits } from '../split-suggestions.js';
+
+const partitionCheck = vi.hoisted(() => ({ calls: 0, reject: false }));
+
+vi.mock('../fan-out.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../fan-out.js')>();
+  return {
+    ...actual,
+    planAutoSplit: (...args: Parameters<typeof actual.planAutoSplit>) => {
+      partitionCheck.calls += 1;
+      if (partitionCheck.reject) {
+        return { kind: 'split-overlap' } as ReturnType<typeof actual.planAutoSplit>;
+      }
+      return actual.planAutoSplit(...args);
+    },
+  };
+});
+
+type UnitStatus = 'queued' | 'briefed' | 'active' | 'parked' | 'merged';
+
+function unit(
+  id: string,
+  ownedPaths: readonly string[],
+  status: UnitStatus = 'queued',
+  dependsOn: readonly string[] = [],
+): Record<string, unknown> {
+  return {
+    id,
+    repository: 'fleet-waves',
+    ownedPaths,
+    dependsOn,
+    tier: 2,
+    venue: 'fleet-waves',
+    seatHints: [],
+    status,
+    briefFile: `.lane/${id}.md`,
+  };
+}
+
+function input(
+  units: unknown,
+  parkCounts: readonly unknown[] = [],
+  maxOwnedFiles: number | undefined = 3,
+): Record<string, unknown> {
+  return {
+    units,
+    parkCounts,
+    limits: maxOwnedFiles === undefined ? {} : { maxOwnedFiles },
+  };
+}
+
+describe('suggestSplits', () => {
+  beforeEach(() => {
+    partitionCheck.calls = 0;
+    partitionCheck.reject = false;
+  });
+
+  it('partitions an oversized unit into disjoint parts that cover every owned path exactly once', () => {
+    const ownedPaths = ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts'];
+    const result = suggestSplits(input([unit('unit1', ownedPaths)]), types.isProxy);
+
+    expect(result).toMatchObject({
+      ok: true,
+      suggestions: [
+        {
+          unitId: 'unit1',
+          reasons: ['too-many-owned-files'],
+          parts: [
+            {
+              partId: 'unit1a',
+              ownedPaths: ['src/a.ts', 'src/b.ts', 'src/c.ts'],
+              landsAfter: [],
+            },
+            {
+              partId: 'unit1b',
+              ownedPaths: ['src/d.ts'],
+              landsAfter: ['unit1a'],
+            },
+          ],
+          mergeOrder: ['unit1a', 'unit1b'],
+        },
+      ],
+      unsplittable: [],
+    });
+    expect(partitionCheck.calls).toBe(1);
+  });
+
+  it('keeps a test file with its source file when both are owned', () => {
+    const ownedPaths = ['src/x.test.ts', 'src/x.test0.ts', 'src/x.ts'];
+    const result = suggestSplits(input([unit('unit1', ownedPaths)], [], 2), types.isProxy);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    expect(result.suggestions).toHaveLength(1);
+    const suggestion = result.suggestions[0];
+    expect(suggestion?.parts[0]?.ownedPaths).toEqual(['src/x.test.ts', 'src/x.ts']);
+    expect(suggestion?.parts[1]?.ownedPaths).toEqual(['src/x.test0.ts']);
+  });
+
+  it('reports a small repeatedly parked unit as fewer-than-two-parts with reason repeated-parks', () => {
+    const result = suggestSplits(
+      input([unit('unit1', ['src/only.ts'])], [{ unitId: 'unit1', parkCount: 3 }]),
+      types.isProxy,
+    );
+
+    expect(result).toMatchObject({
+      ok: true,
+      suggestions: [],
+      unsplittable: [
+        {
+          unitId: 'unit1',
+          reasons: ['repeated-parks'],
+          unsplittable: 'fewer-than-two-parts',
+        },
+      ],
+    });
+    expect(partitionCheck.calls).toBe(0);
+  });
+
+  it('leaves a unit within the rules unsplit', () => {
+    const result = suggestSplits(
+      input([unit('unit1', ['src/one.ts', 'src/two.ts', 'src/three.ts'])], [], undefined),
+      types.isProxy,
+    );
+
+    expect(result).toEqual({ ok: true, suggestions: [], unsplittable: [], parkCountUnknown: ['unit1'] });
+    expect(partitionCheck.calls).toBe(0);
+  });
+
+  it('reports a unit that cannot be split into two parts without calling the partition check', () => {
+    const fewerThanTwo = suggestSplits(
+      input([unit('unit1', ['src/only.ts'])], [{ unitId: 'unit1', parkCount: 4 }]),
+      types.isProxy,
+    );
+
+    expect(fewerThanTwo.ok).toBe(true);
+    if (!fewerThanTwo.ok) {
+      return;
+    }
+    expect(fewerThanTwo.unsplittable).toEqual([
+      {
+        unitId: 'unit1',
+        reasons: ['repeated-parks'],
+        unsplittable: 'fewer-than-two-parts',
+      },
+    ]);
+    expect(partitionCheck.calls).toBe(0);
+
+    const exceedsCap = suggestSplits(
+      input(
+        [unit('unit2', ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts'])],
+        [],
+        1,
+      ),
+      types.isProxy,
+    );
+    expect(exceedsCap.ok).toBe(true);
+    if (!exceedsCap.ok) {
+      return;
+    }
+    expect(exceedsCap.unsplittable).toEqual([
+      {
+        unitId: 'unit2',
+        reasons: ['too-many-owned-files'],
+        unsplittable: 'exceeds-sub-lane-cap',
+      },
+    ]);
+    expect(partitionCheck.calls).toBe(0);
+  });
+
+  it('refuses a stem group larger than maxOwnedFiles with a named reason', () => {
+    const ownedPaths = [
+      'src/feature.ts',
+      'src/feature.test.ts',
+      'src/feature.spec.ts',
+      'src/__tests__/feature.ts',
+    ];
+    const result = suggestSplits(input([unit('unit1', ownedPaths)]), types.isProxy);
+
+    expect(result).toMatchObject({
+      ok: true,
+      suggestions: [],
+      unsplittable: [
+        {
+          unitId: 'unit1',
+          reasons: ['too-many-owned-files'],
+          unsplittable: 'stem-group-too-large',
+        },
+      ],
+    });
+    expect(partitionCheck.calls).toBe(0);
+  });
+
+  it('emits parts that FANOUT\'s partition check accepts', () => {
+    const ownedPaths = ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts'];
+    const result = suggestSplits(input([unit('unit1', ownedPaths)]), types.isProxy);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    const suggestion = result.suggestions[0];
+    expect(suggestion).toBeDefined();
+    if (suggestion === undefined) {
+      return;
+    }
+    const checked = planAutoSplit(
+      {
+        parentOwnedPaths: ownedPaths,
+        parts: suggestion.parts.map((part) => ({
+          partId: part.partId,
+          ownedPaths: part.ownedPaths,
+          landsAfter: part.landsAfter,
+        })),
+      },
+      types.isProxy,
+    );
+    expect(checked.kind).toBe('ok');
+    if (checked.kind === 'ok') {
+      expect(checked.mergeOrder).toEqual(suggestion.mergeOrder);
+    }
+  });
+
+  it('exposes the suggestion parts as a frozen array so no part can be dropped', () => {
+    const ownedPaths = ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts'];
+    const result = suggestSplits(input([unit('unit1', ownedPaths)]), types.isProxy);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    const suggestion = result.suggestions[0];
+    expect(suggestion).toBeDefined();
+    if (suggestion === undefined) {
+      return;
+    }
+
+    expect(Object.isFrozen(suggestion.parts)).toBe(true);
+    const removable = suggestion.parts as unknown as unknown[];
+    expect(() => removable.pop()).toThrow(TypeError);
+    expect(suggestion.parts.map((part) => part.partId)).toEqual(suggestion.mergeOrder);
+  });
+
+  it('splits a unit into three parts with a landing chain and a merge order the partition check produced', () => {
+    const ownedPaths = ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts'];
+    const result = suggestSplits(input([unit('unit1', ownedPaths)], [], 2), types.isProxy);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.suggestions).toHaveLength(1);
+    const [suggestion] = result.suggestions;
+    expect(suggestion?.parts.map((part) => part.partId)).toEqual(['unit1a', 'unit1b', 'unit1c']);
+    expect(suggestion?.parts.map((part) => part.ownedPaths)).toEqual([
+      ['src/a.ts', 'src/b.ts'],
+      ['src/c.ts', 'src/d.ts'],
+      ['src/e.ts'],
+    ]);
+    expect(suggestion?.parts.map((part) => part.landsAfter)).toEqual([[], ['unit1a'], ['unit1b']]);
+    expect(suggestion?.mergeOrder).toEqual(['unit1a', 'unit1b', 'unit1c']);
+    expect(partitionCheck.calls).toBe(1);
+  });
+
+  it('reports a partition the check rejects as partition-rejected and suggests nothing for it', () => {
+    partitionCheck.reject = true;
+    const result = suggestSplits(
+      input([unit('unit1', ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts'])]),
+      types.isProxy,
+    );
+    expect(result).toEqual({
+      ok: true,
+      suggestions: [],
+      unsplittable: [{ unitId: 'unit1', reasons: ['too-many-owned-files'], unsplittable: 'partition-rejected' }],
+      parkCountUnknown: ['unit1'],
+    });
+    expect(partitionCheck.calls).toBe(1);
+  });
+
+  it('judges several units in unit id order and lists the ones without a park count as unknown, not zero', () => {
+    const four = ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts'];
+    const result = suggestSplits(
+      input(
+        [
+          unit('unit3', ['src/only.ts']),
+          unit('unit2', four),
+          unit('unit1', ['src/x.ts', 'src/y.ts'], 'queued'),
+          unit('unit4', four, 'merged'),
+          unit('unit5', ['src/one.ts']),
+        ],
+        [{ unitId: 'unit3', parkCount: 3 }, { unitId: 'unit1', parkCount: 0 }, { unitId: 'unit5', parkCount: 0 }],
+      ),
+      types.isProxy,
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.suggestions.map((suggestion) => suggestion.unitId)).toEqual(['unit2']);
+    expect(result.unsplittable).toEqual([
+      { unitId: 'unit3', reasons: ['repeated-parks'], unsplittable: 'fewer-than-two-parts' },
+    ]);
+    // unit1 and unit5 have a recorded zero; unit2 has no entry, and the merged unit4 is not judged at all.
+    expect(result.parkCountUnknown).toEqual(['unit2']);
+  });
+
+  it('gives a unit whose part id is already another unit an unsplittable code instead of a colliding suggestion', () => {
+    const four = ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts'];
+    const result = suggestSplits(
+      input([unit('unit1', four), unit('unit1a', ['src/other.ts'])]),
+      types.isProxy,
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.suggestions).toEqual([]);
+    expect(result.unsplittable).toEqual([
+      { unitId: 'unit1', reasons: ['too-many-owned-files'], unsplittable: 'part-id-collision' },
+    ]);
+    expect(partitionCheck.calls).toBe(0);
+  });
+
+  it('never suggests a split for an active unit and says so', () => {
+    const four = ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts'];
+    const result = suggestSplits(
+      input([unit('unit1', four, 'active'), unit('unit2', four, 'queued')], [{ unitId: 'unit1', parkCount: 0 }, { unitId: 'unit2', parkCount: 0 }]),
+      types.isProxy,
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.suggestions.map((suggestion) => suggestion.unitId)).toEqual(['unit2']);
+    expect(result.unsplittable).toEqual([
+      { unitId: 'unit1', reasons: ['too-many-owned-files'], unsplittable: 'active-unit' },
+    ]);
+    expect(partitionCheck.calls).toBe(1);
+  });
+
+  it('refuses a Proxy nested inside a unit without running its traps', () => {
+    let trapCalls = 0;
+    const nestedPaths = new Proxy(['src/a.ts', 'src/b.ts'], {
+      get(target, property, receiver) {
+        trapCalls += 1;
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    expect(suggestSplits(input([unit('unit1', nestedPaths)]), types.isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
+    const nestedUnit = new Proxy(unit('unit2', ['src/a.ts']), {
+      get(target, property, receiver) {
+        trapCalls += 1;
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    expect(suggestSplits(input([nestedUnit]), types.isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(trapCalls).toBe(0);
+  });
+
+  it('refuses malformed and adversarial inputs for split suggestions without throwing or invoking getters', () => {
+    const validUnits = [unit('unit1', ['src/one.ts'])];
+    const validInput = input(validUnits);
+    const invalidValues: unknown[] = [
+      null,
+      undefined,
+      42,
+      'not an envelope',
+      input('not an array'),
+      { units: validUnits, parkCounts: { length: 1 }, limits: {} },
+      input({ length: 2 ** 53 - 1, 0: validUnits[0] }),
+      input(new Array(1)),
+      input([{ ...unit('unit1', ['src/one.ts']), id: 7 }]),
+      input(validUnits, [{ unitId: 7, parkCount: 1 }]),
+      input(validUnits, [{ unitId: 'unit1', parkCount: '3' }]),
+      input(validUnits, [{ unitId: 'unit1', parkCount: -1 }]),
+      input(validUnits, [{ unitId: 'unit1', parkCount: 1.5 }]),
+      input(validUnits, [{ unitId: 'unknown', parkCount: 1 }]),
+      input(validUnits, [], 0),
+      input(validUnits, [], 16),
+      input(validUnits, [], 1.5),
+      input(Array.from({ length: 513 }, (_, index) => unit(`unit${index}`, ['src/one.ts']))),
+      input([unit('unit1', Array.from({ length: 257 }, (_, index) => `src/${index}.ts`))]),
+      input([unit('unit1', ['src/one.ts'], 'queued', Array.from({ length: 65 }, (_, index) => `dep${index}`))]),
+      { ...validInput, ['__proto__']: 'polluted' },
+      { ...validInput, constructor: 'polluted' },
+      { ...validInput, prototype: 'polluted' },
+    ];
+
+    for (const invalid of invalidValues) {
+      expect(suggestSplits(invalid, types.isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
+    }
+    expect(suggestSplits(validInput, undefined as never)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(suggestSplits(validInput, 'not a detector' as never)).toEqual({
+      ok: false,
+      reason: 'invalid-input',
+    });
+
+    let getterCalls = 0;
+    const getterInput = { ...validInput };
+    Object.defineProperty(getterInput, 'limits', {
+      enumerable: true,
+      get: () => {
+        getterCalls += 1;
+        throw new Error('hostile getter');
+      },
+    });
+    expect(suggestSplits(getterInput, types.isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(getterCalls).toBe(0);
+
+    let proxyCalls = 0;
+    const proxied = new Proxy(validInput, {
+      get(target, property, receiver) {
+        proxyCalls += 1;
+        return Reflect.get(target, property, receiver);
+      },
+      ownKeys(target) {
+        proxyCalls += 1;
+        return Object.keys(target);
+      },
+    });
+    expect(suggestSplits(proxied, types.isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(proxyCalls).toBe(0);
+  });
+});
