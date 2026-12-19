@@ -1,6 +1,12 @@
 import { createHash } from 'node:crypto';
 
-import { CONDUCTOR_REAPER_REPAIR_KINDS, DEFAULT_CONDUCTOR_POLICY } from './policy.js';
+import {
+  CONDUCTOR_REAPER_REPAIR_KINDS,
+  DEFAULT_CONDUCTOR_AUTO_LAND_CLASSES,
+  DEFAULT_CONDUCTOR_ESCALATION_COST_CAP_USD,
+  DEFAULT_CONDUCTOR_ESCALATION_TRIAGE,
+  DEFAULT_CONDUCTOR_POLICY,
+} from './policy.js';
 import type { ResolvedConductorPolicy } from './types.js';
 
 /** Length of a conductor revision: the first 12 hex characters of sha256. */
@@ -47,7 +53,8 @@ function hasNonDefaultOrchestratorTick(policy: ResolvedConductorPolicy): boolean
 
 /**
  * The canonical JSON the revision hashes: `enabled`, `stopGraceMinutes`, `premergeMode` (only
- * when `'auto-attest'`, so `'human-gate'` and absent hash identically), then `reaper` with
+ * when `'auto-attest'`, so `'human-gate'` and absent hash identically), any non-default escalation
+ * policy keys, then `reaper` with
  * `enabled`, `intervalMinutes`, `graceMinutes`, `staleStopMinutes`, `repairs` (every kind, in
  * CONDUCTOR_REAPER_REPAIR_KINDS order; `park-release` only when it is on), `worktrees` (`retentionHours`, `maxRemovalsPerPass`,
  * `passBudgetSeconds`) and `disk` (`minFreePercent`, `clearFreePercent`), no whitespace. Pass a
@@ -73,6 +80,16 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
     // CB43: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.reviewSeatUnavailableWindowMinutes === 120 ? {} : { reviewSeatUnavailableWindowMinutes: policy.reviewSeatUnavailableWindowMinutes }),
     ...(policy.premergeMode === 'auto-attest' ? { premergeMode: 'auto-attest' } : {}),
+    // Hashed only when they differ from their defaults, so existing installations keep their revision.
+    ...(policy.escalationTriage === DEFAULT_CONDUCTOR_ESCALATION_TRIAGE
+      ? {}
+      : { escalationTriage: policy.escalationTriage }),
+    ...(policy.escalationCostCapUsd === DEFAULT_CONDUCTOR_ESCALATION_COST_CAP_USD
+      ? {}
+      : { escalationCostCapUsd: policy.escalationCostCapUsd }),
+    ...(policy.autoLandClasses.length === DEFAULT_CONDUCTOR_AUTO_LAND_CLASSES.length
+      ? {}
+      : { autoLandClasses: [...policy.autoLandClasses] }),
     // CB41: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.ciFixRounds === 1 ? {} : { ciFixRounds: policy.ciFixRounds }),
     // Hashed only when it differs from the default, so existing installations keep their revision.
