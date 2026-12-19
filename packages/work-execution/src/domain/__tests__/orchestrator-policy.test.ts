@@ -149,6 +149,11 @@ function asInput(value: unknown): OrchestratorPolicyInput {
   return value as OrchestratorPolicyInput;
 }
 
+/** Plain prose of an exact length: nothing in it is shaped like a credential, so no rule rewrites it. */
+function plainText(length: number): string {
+  return 'day state '.repeat(Math.ceil(length / 10)).slice(0, length);
+}
+
 describe('orchestrator proposal policy', () => {
   it('accepts each of the six proposal kinds against a ready snapshot', () => {
     const result = evaluate(
@@ -872,7 +877,7 @@ describe('orchestrator proposal policy', () => {
           units: [{ lane: 'lane-ready', ready: true, hold: false, tier2: false, fableReviewedBrief: false }],
           findings: Array.from({ length: overrides.findings ?? 20 }, (_, index) => ({ id: `finding-${index}`, acked: false })),
           sourcesUnavailable: [],
-          ops: { dayState: 'd'.repeat(overrides.dayStateBytes ?? ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES) },
+          ops: { dayState: plainText(overrides.dayStateBytes ?? ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES) },
         },
         types.isProxy,
       );
@@ -946,7 +951,7 @@ describe('orchestrator proposal policy', () => {
       expect(codes(evaluate([escalate('the owner must decide')], { snapshot: atBound }))).toEqual(['accepted']);
       const above = {
         ...atBound,
-        ops: { ...atBound.ops, dayState: 'd'.repeat(ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES + 1) },
+        ops: { ...atBound.ops, dayState: plainText(ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES + 1) },
       } as unknown as OrchestratorSnapshot;
       expect(evaluate([escalate('the owner must decide')], { snapshot: above })).toEqual({
         ok: false,

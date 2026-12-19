@@ -10,6 +10,7 @@ import {
   type OrchestratorProposal,
   type OrchestratorProposalJsonDecoder,
 } from '../orchestrator-proposal.js';
+import { redactOrchestratorText } from '../orchestrator-redaction.js';
 
 const PREFIX = 'SHADOW-PROPOSALS ';
 const RUN_ID = `run-${'A'.repeat(26)}`;
@@ -74,6 +75,7 @@ describe('parseOrchestratorProposals', () => {
     ];
     expect(result).toEqual({
       ok: true,
+      droppedAcks: 0,
       proposals: expected,
       reasoning: 'brief reasoning\n',
       watchNext: 'look at the queue first',
@@ -96,6 +98,7 @@ describe('parseOrchestratorProposals', () => {
 
     expect(parse(`${PREFIX}{"dispatch":[],"stop":[],"resume":[],"close":[],"acks":[],"escalate_to_owner":[]}`)).toEqual({
       ok: true,
+      droppedAcks: 0,
       proposals: [],
       reasoning: '',
       watchNext: null,
@@ -108,6 +111,7 @@ describe('parseOrchestratorProposals', () => {
       + '"acks": [], "escalate_to_owner": [], "watch_next": "next pass; two queued starts (unit-a, unit-b) launch"}\n\n';
     expect(parse(spaced)).toEqual({
       ok: true,
+      droppedAcks: 0,
       proposals: [],
       reasoning: 'Short state.\n\n**Watch next:** the queue.\n\n',
       watchNext: 'next pass; two queued starts (unit-a, unit-b) launch',
@@ -200,7 +204,14 @@ describe('parseOrchestratorProposals', () => {
       refused('malformed-item'),
     );
     expect(parse(one('dispatch', { lane: 'lane-1', reason: 'x'.repeat(201) }) as string)).toEqual(refused('too-long'));
-    expect(parse(one('acks', { id: 'x'.repeat(257), reason: 'long id' }) as string)).toEqual(refused('too-long'));
+    // An acknowledgement id that fails the shape (here: too long) is dropped and counted, not a refusal.
+    expect(parse(one('acks', { id: 'x'.repeat(257), reason: 'long id' }) as string)).toEqual({
+      ok: true,
+      proposals: [],
+      reasoning: '',
+      watchNext: null,
+      droppedAcks: 1,
+    });
     expect(parse(one('escalate_to_owner', { text: 'x'.repeat(201), reason: 'long text' }) as string)).toEqual(
       refused('too-long'),
     );
@@ -235,18 +246,28 @@ describe('parseOrchestratorProposals', () => {
       expect(parse(proposalLine(keyed({ escalate_to_owner: [{ text: `a${mark}b`, reason: 'fine' }] })))).toEqual(
         refused('malformed-item'),
       );
+    }
+    for (const mark of ['\u0000', '\u000B', '\u000C', '\u001B', '\u007F', '\u0085', '\u009F']) {
+      const result = parse(proposalLine(keyed({}, { watch_next: `a${mark}b` })));
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.watchNext).toBe('ab');
+      }
+    }
+    for (const mark of ['\u202E', '\u200B', '\u034F', '\u2028', '\u2029']) {
       expect(parse(proposalLine(keyed({}, { watch_next: `a${mark}b` })))).toEqual(refused('malformed-item'));
     }
     // Ordinary non-ASCII punctuation stays accepted.
     expect(parse(proposalLine(keyed({ dispatch: [{ lane: 'lane-1', reason: 'a — b ≈ c é' }] }))).ok).toBe(true);
   });
 
-  it('accepts heading-style finding ids and refuses any other shape', () => {
+  it('accepts heading-style finding ids and drops and counts any other shape', () => {
     for (const id of ['2026-12-18 17:05 ET', 'finding-17', 'F_1.2']) {
       expect(parse(proposalLine(keyed({ acks: [{ id, reason: 'handled' }] }))).ok).toBe(true);
     }
     for (const id of [' leading', 'a\u034Fb', 'a\u202Eb', 'é', 'a\nb', 'a/b', '-x']) {
-      expect(parse(proposalLine(keyed({ acks: [{ id, reason: 'handled' }] })))).toEqual(refused('malformed-item'));
+      const dropped = parse(proposalLine(keyed({ acks: [{ id, reason: 'handled' }] })));
+      expect(dropped.ok && dropped.proposals.length === 0 && dropped.droppedAcks === 1, JSON.stringify(id)).toBe(true);
     }
   });
 
@@ -350,5 +371,129 @@ describe('parseOrchestratorProposals', () => {
       throw new Error('detector failed');
     };
     expect(parseOrchestratorProposals(line, decodeJson, throwing).ok).toBe(false);
+  });
+
+  it('parses an optional one-line watch note from the proposal line', () => {
+    const nul = String.fromCharCode(0);
+    const note = `look${nul} at the queue first`;
+    const result = parse(proposalLine(keyed({}, { watch_next: note })));
+
+    expect(result).toEqual({
+      ok: true,
+      droppedAcks: 0,
+      proposals: [],
+      reasoning: '',
+      watchNext: 'look at the queue first',
+    });
+
+    const credential = `sk${'-'}${'A'.repeat(24)}`;
+    const withCredential = parse(proposalLine(keyed({}, { watch_next: `inspect ${credential}` })));
+    expect(withCredential.ok).toBe(true);
+    if (withCredential.ok) {
+      expect(withCredential.watchNext).toBe(`inspect ${credential}`);
+      const redacted = redactOrchestratorText(withCredential.watchNext ?? '', 4096);
+      expect(redacted.text).not.toContain(credential);
+    }
+
+    expect(parse(proposalLine(keyed({}, { watch_next: 7 })))).toEqual(refused('malformed-item'));
+    expect(parse(proposalLine(keyed({}, { watch_next: 'first\nsecond' })))).toEqual(refused('malformed-item'));
+
+  });
+
+  it('parses the object keyed by kind that the prompt asks for, with empty lists and with one dispatch, through the real parser and decoder', () => {
+    const empty = parse(`${PREFIX}{"dispatch":[],"stop":[],"resume":[],"close":[],"acks":[],"escalate_to_owner":[]}`);
+    expect(empty).toEqual({
+      ok: true,
+      droppedAcks: 0,
+      proposals: [],
+      reasoning: '',
+      watchNext: null,
+    });
+
+    const one = parse(`${PREFIX}{"dispatch":[{"lane":"LANE1","reason":"one line"}],"stop":[],"resume":[],"close":[],`
+      + '"acks":[],"escalate_to_owner":[]}');
+    expect(one.ok).toBe(true);
+    if (one.ok) {
+      expect(one.proposals).toEqual([
+        { kind: 'dispatch', lane: 'LANE1', reason: 'one line' },
+      ]);
+      expect(one.watchNext).toBeNull();
+    }
+  });
+
+  it('refuses any unknown key other than the watch note', () => {
+    expect(parse(proposalLine(keyed({ merge: [] })))).toEqual(refused('unknown-key'));
+    expect(parse(proposalLine(keyed({}, { watch_next: 'allowed' }))).ok).toBe(true);
+  });
+
+  it('parses recorded real model answers, spaced and compact, with every list and the watch note', () => {
+    // Answers recorded from the tuned prompt (free text of the two largest replaced by neutral text; shapes and keys kept).
+    const answers = {
+      multiList: String.raw`SHADOW-PROPOSALS {"dispatch": [], "stop": [{"runId": "run-01MA2X26DBQ62VYGA4TVW9FW4H", "reason": "reason text 1"}], "resume": [{"runId": "run-01MA2DW01223MG59XFSG8HF3AE", "reason": "reason text 2"}, {"runId": "run-01MA2XJ40EFST0ND7HNQYRR4V2", "reason": "reason text 3"}, {"runId": "run-01MA4DS2EXFDR6V5B96ZFDHWZV", "reason": "reason text 4"}], "close": [], "acks": [{"id": "2026-12-18 14:05 ET (claude-shadow)", "reason": "reason text 5"}], "escalate_to_owner": [{"text": "owner question 6", "reason": "reason text 7"}, {"text": "owner question 8", "reason": "reason text 9"}, {"text": "owner question 10", "reason": "reason text 11"}]}`,
+      eightStops: String.raw`SHADOW-PROPOSALS {"dispatch": [], "stop": [{"runId": "run-01MA589S3CPE45ATQ8KRGTJC0M", "reason": "reason text 1"}, {"runId": "run-01MA5KFAYPD06MM0XT0ZAAZYHH", "reason": "reason text 2"}, {"runId": "run-01MA5P0Y2DZ3FCZ6XN0MQBKNWR", "reason": "reason text 3"}, {"runId": "run-01MA5P1BJF00ZXXADCETFCGBAN", "reason": "reason text 4"}, {"runId": "run-01MA5P1QX1A1SP4DJ0SV1PK2JD", "reason": "reason text 5"}, {"runId": "run-01MA5Q5DVT8WCQFTP32W314ZWA", "reason": "reason text 6"}, {"runId": "run-01MA5QJZM2FNRDHTVFVGHK051Q", "reason": "reason text 7"}, {"runId": "run-01MA5RS87XB6BNB9E9M7W1GS4W", "reason": "reason text 8"}], "resume": [], "close": [], "acks": [{"id": "2026-12-18 19:05 ET", "reason": "reason text 9"}, {"id": "2026-12-18 18:05 ET", "reason": "reason text 10"}], "escalate_to_owner": [{"text": "owner question 11", "reason": "reason text 12"}, {"text": "owner question 13", "reason": "reason text 14"}]}`,
+      watchOnly: String.raw`SHADOW-PROPOSALS {"dispatch":[],"stop":[],"resume":[],"close":[],"acks":[],"escalate_to_owner":[],"watch_next":"Release cycle recovery (next attempt ~03:24Z) and queued graceful stop on run-01MA60ZPNWPGR9XDJGSYJY46CM"}`,
+      dispatchAndWatch: String.raw`SHADOW-PROPOSALS {"dispatch":[{"lane":"INV1S","reason":"sentinel fix: gate queued for host slot not an INV1 stall; paths free; uses one lane"}],"stop":[],"resume":[],"close":[],"acks":[],"escalate_to_owner":[],"watch_next":"5 gating runs, 4 merging runs with unread merge-enqueue intents, 2 approved orders without runs (agyseat-3, ot-domain-2), 2 held starts"}`,
+      threeDispatches: String.raw`SHADOW-PROPOSALS {"dispatch":[{"lane":"AB-CB9H","reason":"work-execution fix for fixingWalkStep try/catch; conductor reliability, paths free, solstice capacity 14/18"},{"lane":"BA1","reason":"work-execution fix for brief-author refusal detail codes; conductor path, no deps, paths free"},{"lane":"BL02gfix","reason":"operator-coordination fix reading non-shadow auth requests; conductor-adjacent, no deps, paths free"}],"stop":[],"resume":[],"close":[],"acks":[],"escalate_to_owner":[],"watch_next":"run-01MA6DADA9D (ot-domain-2) at 88/135 min; two held starts; wo-fleet-v2-agyseat-3-1218x (113 min approved, no run); #2295 merge just entered merging"}`,
+    };
+    const run = (name: keyof typeof answers) => parse(`short reasoning line\n${answers[name]}`);
+
+    // The recorded answer's one acknowledgement id is a header line with brackets: it is dropped and counted, and
+    // the rest of the answer parses.
+    const multi = run('multiList');
+    expect(multi.ok).toBe(true);
+    if (multi.ok) {
+      expect(multi.proposals.map((proposal) => proposal.kind)).toEqual([
+        'stop', 'resume', 'resume', 'resume', 'escalateToOwner', 'escalateToOwner', 'escalateToOwner',
+      ]);
+      expect(multi.droppedAcks).toBe(1);
+      expect(multi.watchNext).toBeNull();
+    }
+
+    const stops = run('eightStops');
+    expect(stops.ok).toBe(true);
+    if (stops.ok) {
+      expect(stops.proposals.filter((proposal) => proposal.kind === 'stop')).toHaveLength(8);
+      expect(stops.proposals).toHaveLength(12);
+    }
+
+    const watch = run('watchOnly');
+    expect(watch.ok && watch.proposals.length === 0 && typeof watch.watchNext === 'string').toBe(true);
+
+    const mixed = run('dispatchAndWatch');
+    expect(mixed.ok && mixed.proposals.length === 1 && mixed.proposals[0]?.kind === 'dispatch').toBe(true);
+
+    const three = run('threeDispatches');
+    expect(three.ok && three.proposals.length === 3 && three.watchNext !== null).toBe(true);
+  });
+
+  it('drops only an acknowledgement whose id fails the shape and still refuses every other fault', () => {
+    const good = { id: '2026-12-18 14:05 ET', reason: 'seen' };
+    const bad = { id: 'header (with brackets) #1', reason: 'seen' };
+    const mixed = parse(proposalLine(keyed({ acks: [bad, good, bad] })));
+    expect(mixed.ok).toBe(true);
+    if (mixed.ok) {
+      expect(mixed.proposals).toEqual([{ kind: 'ackFinding', id: good.id, reason: good.reason }]);
+      expect(mixed.droppedAcks).toBe(2);
+    }
+    // No other kind is dropped: a bad run id in a stop still refuses the answer.
+    expect(parse(proposalLine(keyed({ stop: [{ runId: 'nope', reason: 'x' }] })))).toEqual(refused('malformed-item'));
+    // An acknowledgement without an id, with a non-string id or with a bad reason still refuses the answer.
+    expect(parse(proposalLine(keyed({ acks: [{ reason: 'x' }] })))).toEqual(refused('malformed-item'));
+    expect(parse(proposalLine(keyed({ acks: [{ id: 7, reason: 'x' }] })))).toEqual(refused('malformed-item'));
+    expect(parse(proposalLine(keyed({ acks: [{ id: good.id, reason: '' }] })))).toEqual(refused('malformed-item'));
+    // A dropped acknowledgement does not count toward the total.
+    const many = Array.from({ length: 50 }, () => bad);
+    const dropped = parse(proposalLine(keyed({ acks: many })));
+    expect(dropped.ok && dropped.droppedAcks === 50 && dropped.proposals.length === 0).toBe(true);
+  });
+
+  it('drops and counts an acknowledgement with a misshapen id even when its reason is empty too, and refuses a non-object item', () => {
+    const both = parse(proposalLine(keyed({ acks: [{ id: 'header (with brackets)', reason: '' }] })));
+    expect(both.ok && both.proposals.length === 0 && both.droppedAcks === 1).toBe(true);
+    const noReason = parse(proposalLine(keyed({ acks: [{ id: 'header (with brackets)' }] })));
+    expect(noReason.ok && noReason.droppedAcks === 1).toBe(true);
+    for (const item of [null, 'text', 7, ['id']]) {
+      expect(parse(proposalLine(keyed({ acks: [item] })))).toEqual(refused('malformed-item'));
+    }
   });
 });
