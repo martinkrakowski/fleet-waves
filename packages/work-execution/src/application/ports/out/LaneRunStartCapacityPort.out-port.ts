@@ -49,9 +49,72 @@ export type LaneRunFirstReservationResult =
       readonly detail?: string;
     };
 
+/** The largest number of slots one opt-in fan-out start may reserve. */
+export const MAX_FANOUT_RESERVATION_SLOTS = 3 as const;
+
+/** One bounded fan-out start: every attempt id must fit on the same host. */
+export interface LaneRunGroupReservationRequest {
+  readonly attemptIds: readonly string[];
+  readonly workOrderId: string;
+  readonly seatTool: RunnerKind;
+  readonly project: ProjectHostScope;
+  readonly nowIso: string;
+}
+
+/** One normalized slot held by a successful group reservation. */
+export interface LaneRunGroupReservedSlot {
+  readonly attemptId: string;
+  readonly hostName: string;
+  readonly hostKind: RunnerKind;
+  readonly worktreePath: string;
+  readonly transport: 'local' | 'ssh';
+  readonly sshAlias: string | null;
+  readonly port: number | null;
+}
+
+/**
+ * The result of a group reservation. A caller receives every requested slot or
+ * none; compensation failures are reported as `reservation-incomplete` so the
+ * caller never mistakes a possibly held slot for a clean rollback.
+ */
+export type LaneRunGroupReservationResult =
+  | {
+      readonly outcome: 'reserved';
+      readonly hostName: string;
+      readonly hostKind: RunnerKind;
+      readonly transport: 'local' | 'ssh';
+      readonly sshAlias: string | null;
+      readonly port: number | null;
+      readonly slots: readonly LaneRunGroupReservedSlot[];
+    }
+  | {
+      readonly outcome: 'no-capacity';
+      readonly reason?: 'dependency-pending';
+      readonly blockedBy?: LaneRunAdmissionBlockers;
+    }
+  | {
+      readonly outcome: 'refused';
+      readonly reason:
+        | 'invalid-request'
+        | 'no-host'
+        | 'no-review-route'
+        | 'no-project-host'
+        | 'reserve-refused'
+        | 'reservation-incomplete';
+      readonly detail?: string;
+    };
+
 /** The first attempt of a new run: global cap and owned-file overlap, then the reserve chooses host and worktree path (K7-D7). */
 export interface LaneRunStartCapacityPort {
   reserveFirst(request: LaneRunFirstReservationRequest): Promise<LaneRunFirstReservationResult>;
+  /**
+   * FANOUT-5b: reserve one bounded fan-out group on one host. The caller gets
+   * all requested slots or none; a failed compensation is reported rather
+   * than hidden behind a clean refusal.
+   */
+  reserveFirstGroup?(
+    request: LaneRunGroupReservationRequest,
+  ): Promise<LaneRunGroupReservationResult>;
   /**
    * CB2b: whether the named host may run the project's lanes. A start that
    * finds a reservation already held (a retry, or one made before the host

@@ -20,6 +20,11 @@
  * excluded attempt never counts against itself.
  */
 
+import { types } from 'node:util';
+
+import { containsSecretShape, snapshotPlainData } from '@fleet/shared';
+
+import { parseSeatTool } from '../../domain/execution-records.js';
 import type { CapacityReservationRecord, RunnerKind } from '../../domain/execution-records.js';
 import { laneRunJournalState } from '../../domain/lane-run-journal.js';
 import { LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunState.vo.js';
@@ -44,10 +49,14 @@ import type {
   ReserveExecutionCapacityResult,
   ReserveExecutionCapacityCandidateHost,
 } from '../../application/ports/in/ReserveExecutionCapacityPort.in-port.js';
-import type {
-  LaneRunStartCapacityPort,
-  LaneRunFirstReservationRequest,
-  LaneRunFirstReservationResult,
+import {
+  MAX_FANOUT_RESERVATION_SLOTS,
+  type LaneRunStartCapacityPort,
+  type LaneRunFirstReservationRequest,
+  type LaneRunFirstReservationResult,
+  type LaneRunGroupReservationRequest,
+  type LaneRunGroupReservationResult,
+  type LaneRunGroupReservedSlot,
 } from '../../application/ports/out/LaneRunStartCapacityPort.out-port.js';
 import type { AttemptRepositoryPort } from '../../application/ports/out/AttemptRepositoryPort.out-port.js';
 import type { LaneRunJournalPort } from '../../application/ports/out/LaneRunJournalPort.out-port.js';
@@ -55,6 +64,170 @@ import type { LaneRunRepositoryPort } from '../../application/ports/out/LaneRunR
 import type { WorkOrderRepositoryPort } from '../../application/ports/out/WorkOrderRepositoryPort.out-port.js';
 import type { ProjectProfileReadPort } from '../../application/ports/out/ProjectProfileReadPort.out-port.js';
 import type { AdmissionSerializer } from './admission-lock.js';
+
+const GROUP_REQUEST_KEYS: readonly string[] = [
+  'attemptIds',
+  'workOrderId',
+  'seatTool',
+  'project',
+  'nowIso',
+];
+const GROUP_PROJECT_KEYS: readonly string[] = ['projectId', 'platform', 'cloneHosts'];
+const PROTOTYPE_POLLUTING_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+
+function hasExactKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {
+  const actual = Object.keys(value);
+  return (
+    actual.length === expected.length &&
+    expected.every((key) => Object.prototype.hasOwnProperty.call(value, key)) &&
+    actual.every((key) => !PROTOTYPE_POLLUTING_KEYS.has(key))
+  );
+}
+
+function isBoundedTrimmedString(
+  value: unknown,
+  maxBytes: number,
+  rejectSecretShape = false,
+): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value === value.trim() &&
+    Buffer.byteLength(value, 'utf8') <= maxBytes &&
+    (!rejectSecretShape || !containsSecretShape(value))
+  );
+}
+
+/**
+ * FANOUT-5b: decode one hostile group request into the narrow typed shape.
+ * The top-level object and its attempt-id array are checked before the
+ * bounded snapshot, so an oversized list is never copied. The shared snapshot
+ * kernel then refuses accessors, sparse arrays, symbols and non-plain values
+ * without invoking a getter or a Proxy trap.
+ */
+function parseGroupReservationRequest(rawRequest: unknown): LaneRunGroupReservationRequest | null {
+  try {
+    if (types.isProxy(rawRequest)) {
+      return null;
+    }
+    if (
+      typeof rawRequest !== 'object' ||
+      rawRequest === null ||
+      Array.isArray(rawRequest)
+    ) {
+      return null;
+    }
+
+    const attemptIdsDescriptor = Object.getOwnPropertyDescriptor(rawRequest, 'attemptIds');
+    if (
+      attemptIdsDescriptor === undefined ||
+      attemptIdsDescriptor.get !== undefined ||
+      attemptIdsDescriptor.set !== undefined ||
+      !('value' in attemptIdsDescriptor)
+    ) {
+      return null;
+    }
+    const rawAttemptIds = attemptIdsDescriptor.value;
+    if (typeof rawAttemptIds !== 'object' || rawAttemptIds === null || types.isProxy(rawAttemptIds)) {
+      return null;
+    }
+    if (!Array.isArray(rawAttemptIds)) {
+      return null;
+    }
+    const lengthDescriptor = Object.getOwnPropertyDescriptor(rawAttemptIds, 'length');
+    if (
+      lengthDescriptor === undefined ||
+      lengthDescriptor.get !== undefined ||
+      lengthDescriptor.set !== undefined ||
+      !('value' in lengthDescriptor) ||
+      typeof lengthDescriptor.value !== 'number' ||
+      !Number.isSafeInteger(lengthDescriptor.value) ||
+      lengthDescriptor.value < 0
+    ) {
+      return null;
+    }
+    if (lengthDescriptor.value > MAX_FANOUT_RESERVATION_SLOTS) {
+      return null;
+    }
+
+    const snapshot = snapshotPlainData(rawRequest, types.isProxy, {
+      maxDepth: 4,
+      maxKeys: 16,
+      maxArrayLength: 256,
+      maxNodes: 512,
+      maxStringLength: 1024,
+    });
+    if (!snapshot.ok || typeof snapshot.value !== 'object' || snapshot.value === null || Array.isArray(snapshot.value)) {
+      return null;
+    }
+    const request = snapshot.value as Record<string, unknown>;
+    if (!hasExactKeys(request, GROUP_REQUEST_KEYS)) {
+      return null;
+    }
+
+    const attemptIds = request.attemptIds;
+    if (!Array.isArray(attemptIds) || attemptIds.length < 1 || attemptIds.length > MAX_FANOUT_RESERVATION_SLOTS) {
+      return null;
+    }
+    const seenAttemptIds = new Set<string>();
+    for (const attemptId of attemptIds) {
+      if (!isBoundedTrimmedString(attemptId, 256, true) || seenAttemptIds.has(attemptId)) {
+        return null;
+      }
+      seenAttemptIds.add(attemptId);
+    }
+
+    const workOrderId = request.workOrderId;
+    if (!isBoundedTrimmedString(workOrderId, 256, true)) {
+      return null;
+    }
+    const seatTool = parseSeatTool(request.seatTool);
+    if (seatTool === undefined) {
+      return null;
+    }
+    const nowIso = request.nowIso;
+    if (!isBoundedTrimmedString(nowIso, 64)) {
+      return null;
+    }
+
+    const projectValue = request.project;
+    if (
+      typeof projectValue !== 'object' ||
+      projectValue === null ||
+      Array.isArray(projectValue) ||
+      !hasExactKeys(projectValue as Record<string, unknown>, GROUP_PROJECT_KEYS)
+    ) {
+      return null;
+    }
+    const project = projectValue as Record<string, unknown>;
+    const projectId = project.projectId;
+    if (!isBoundedTrimmedString(projectId, 1024, true) || typeof project.platform !== 'boolean') {
+      return null;
+    }
+    const cloneHosts = project.cloneHosts;
+    if (!Array.isArray(cloneHosts) || !cloneHosts.every((host) => isBoundedTrimmedString(host, 1024))) {
+      return null;
+    }
+
+    return {
+      attemptIds: [...attemptIds],
+      workOrderId,
+      seatTool,
+      project: {
+        projectId,
+        platform: project.platform,
+        cloneHosts: [...cloneHosts],
+      },
+      nowIso,
+    };
+  } catch {
+    return null;
+  }
+}
 
 export interface LaneRunAdmissionAdapterOptions {
   readonly reserve: ReserveExecutionCapacityPort;
@@ -112,18 +285,24 @@ function isTerminalRunState(state: LaneRunStateValue): boolean {
 }
 
 /**
- * FANOUT-5a: the capacity slots a run holds: one per held reservation of its
- * attempts, and never less than one. A run that holds no reservation (a
+ * FANOUT-5a/5b: the capacity slots a run holds: one per held reservation of
+ * its attempts, and never less than one. Attempt scope counts only held ids
+ * outside the caller's exclusion set. A run that holds no reservation (a
  * record-parked run the journal has moved past, or a run mid-resume) still
  * holds one lane slot, exactly as before.
  */
 function heldSlotCount(
   run: LaneRunRecord,
   heldByAttempt: ReadonlyMap<string, CapacityReservationRecord>,
+  excludeAttemptIds: ReadonlySet<string>,
+  scope: 'run' | 'attempt',
 ): number {
   const held = new Set<string>();
   for (const attemptId of run.attemptIds) {
-    if (heldByAttempt.has(attemptId)) {
+    if (
+      heldByAttempt.has(attemptId) &&
+      (scope === 'run' || !excludeAttemptIds.has(attemptId))
+    ) {
       held.add(attemptId);
     }
   }
@@ -153,22 +332,29 @@ interface InFlightReservation {
   readonly workOrderId: string | null;
 }
 
+interface AdmissionNoCapacityResult {
+  readonly outcome: 'no-capacity';
+  readonly reason?: 'dependency-pending';
+  readonly blockedBy?: LaneRunAdmissionBlockers;
+}
+
+type EligibleHostsResult =
+  | {
+      readonly outcome: 'hosts';
+      readonly hosts: readonly ReserveExecutionCapacityCandidateHost[];
+    }
+  | { readonly outcome: 'no-capacity' }
+  | {
+      readonly outcome: 'refused';
+      readonly reason: 'no-host' | 'no-project-host' | 'no-review-route' | 'reserve-refused';
+      readonly detail?: string;
+    };
+
 export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunStartCapacityPort {
   constructor(private readonly options: LaneRunAdmissionAdapterOptions) {}
 
-  async reserveFirst(request: LaneRunFirstReservationRequest): Promise<LaneRunFirstReservationResult> {
-    const serialize = this.options.admissionSerializer;
-    if (serialize === undefined) {
-      return this.reserveFirstUnserialized(request);
-    }
-    const serialized = await serialize(() => this.reserveFirstUnserialized(request));
-    return serialized.outcome === 'ran' ? serialized.value : { outcome: 'no-capacity' };
-  }
-
-  private async reserveFirstUnserialized(
-    request: LaneRunFirstReservationRequest,
-  ): Promise<LaneRunFirstReservationResult> {
-    const verdict = await this.admissionVerdict(request.workOrderId, new Set([request.attemptId]));
+  /** The common prerequisite and review-queue gates for one start. */
+  private admissionGateResult(verdict: AdmissionVerdict): AdmissionNoCapacityResult | null {
     if (verdict.blocked) {
       return {
         outcome: 'no-capacity',
@@ -183,49 +369,102 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     ) {
       return { outcome: 'no-capacity', blockedBy: { runIds: verdict.reviewRunIds, attemptIds: [] } };
     }
+    return null;
+  }
+
+  /**
+   * The common host gates for one start. A group additionally requires the
+   * requested runner kind and an available host before it can choose; the
+   * single-attempt path keeps its existing behaviour and lets the reserve
+   * make the final kind and availability choice.
+   */
+  private async eligibleHosts(
+    project: ProjectHostScope,
+    seatTool: RunnerKind,
+    nowIso: string,
+    mode: 'single' | 'group',
+  ): Promise<EligibleHostsResult> {
     const candidateHosts = this.options.candidateHosts ?? [];
     if (candidateHosts.length === 0) {
       return { outcome: 'refused', reason: 'no-host' };
     }
-    // CB2b: only a host that serves the run's project is a candidate, so a
-    // project's lane never runs on a server that cannot see its clone. No
-    // such host is a typed refusal, never a fallback to another host.
     const projectHosts = candidateHosts.filter((host) =>
-      hostServesProject(host, request.project, isSoleOpencodeHost(candidateHosts)),
+      hostServesProject(host, project, isSoleOpencodeHost(candidateHosts)),
     );
     if (projectHosts.length === 0) {
       return {
         outcome: 'refused',
         reason: 'no-project-host',
-        detail: noProjectHostDetail(request.project.projectId),
+        detail: noProjectHostDetail(project.projectId),
       };
     }
-    // KF-14b: a host whose remote review route cannot be built (an ssh host
-    // declaring no `runner.authFile`) is never offered to the reserve — a run
-    // must never get far enough to park `review-seat-unavailable` at
-    // brief-check. The original list was non-empty, so this refusal is
-    // distinguishable from `no-host`.
     const routableHosts = projectHosts.filter((host) => host.reviewRoute !== 'no-auth-file');
     if (routableHosts.length === 0) {
       return { outcome: 'refused', reason: 'no-review-route' };
     }
-    // IH1b: a host whose runner tunnel is down is never offered to the
-    // reserve. The exclusion happens here only — `admit` stays unpinned-host
-    // agnostic — so a later attempt of a run already pinned to that host is
-    // never refused or parked because its tunnel is down. Every candidate
-    // host excluded is `no-capacity`: a wait, never a park.
+
+    let availableHosts = routableHosts;
+    if (mode === 'group') {
+      const matchingHosts = availableHosts.filter((host) => host.kind === seatTool);
+      if (matchingHosts.length === 0) {
+        return { outcome: 'refused', reason: 'reserve-refused' };
+      }
+      availableHosts = matchingHosts.filter(
+        (host) => (host.availability ?? 'available') === 'available',
+      );
+    }
     const isHostUp = this.options.isHostUp;
-    const tunnelUpHosts = isHostUp ? routableHosts.filter((host) => isHostUp(host.name)) : routableHosts;
-    // C4: a pair the preflight quarantined is never offered, though it may be up; the pair, not the host.
+    if (isHostUp !== undefined) {
+      availableHosts = availableHosts.filter((host) => isHostUp(host.name));
+    }
     const isPairQuarantined = this.options.isPairQuarantined;
-    let availableHosts = tunnelUpHosts;
-    if (isPairQuarantined) {
-      const quarantine = await Promise.all(tunnelUpHosts.map((host) => isPairQuarantined({ host: host.name, kind: host.kind }, request.nowIso)));
-      availableHosts = tunnelUpHosts.filter((_host, index) => !quarantine[index]);
+    if (isPairQuarantined !== undefined) {
+      const quarantine = await Promise.all(
+        availableHosts.map((host) =>
+          isPairQuarantined(
+            { host: host.name, kind: mode === 'group' ? seatTool : host.kind },
+            nowIso,
+          ),
+        ),
+      );
+      availableHosts = availableHosts.filter((_host, index) => !quarantine[index]);
     }
     if (availableHosts.length === 0) {
       return { outcome: 'no-capacity' };
     }
+    return { outcome: 'hosts', hosts: availableHosts };
+  }
+
+  async reserveFirst(request: LaneRunFirstReservationRequest): Promise<LaneRunFirstReservationResult> {
+    const serialize = this.options.admissionSerializer;
+    if (serialize === undefined) {
+      return this.reserveFirstUnserialized(request);
+    }
+    const serialized = await serialize(() => this.reserveFirstUnserialized(request));
+    return serialized.outcome === 'ran' ? serialized.value : { outcome: 'no-capacity' };
+  }
+
+  private async reserveFirstUnserialized(
+    request: LaneRunFirstReservationRequest,
+  ): Promise<LaneRunFirstReservationResult> {
+    const verdict = await this.admissionVerdict(request.workOrderId, new Set([request.attemptId]));
+    const gate = this.admissionGateResult(verdict);
+    if (gate !== null) {
+      return gate;
+    }
+    const selection = await this.eligibleHosts(
+      request.project,
+      request.seatTool,
+      request.nowIso,
+      'single',
+    );
+    if (selection.outcome === 'refused') {
+      return selection;
+    }
+    if (selection.outcome === 'no-capacity') {
+      return selection;
+    }
+    const availableHosts = selection.hosts;
     const reserved = await this.options.reserve.reserveExecutionCapacity({
       reservationId: this.options.newReservationId(),
       attemptId: request.attemptId,
@@ -271,6 +510,282 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
       }
     }
     return this.firstReservationResultOf(reserved, request);
+  }
+
+  /**
+   * FANOUT-5b: reserve one bounded fan-out group on a single host. The group
+   * is sequential and compensating, not one atomic write: every slot is
+   * reserved on its own and every slot written by this call is released when
+   * a later slot or the post-reserve checks fail.
+   */
+  async reserveFirstGroup(rawRequest: unknown): Promise<LaneRunGroupReservationResult> {
+    const request = parseGroupReservationRequest(rawRequest);
+    if (request === null) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const serialize = this.options.admissionSerializer;
+    if (serialize === undefined) {
+      return this.reserveFirstGroupUnserialized(request);
+    }
+    const serialized = await serialize(() => this.reserveFirstGroupUnserialized(request));
+    return serialized.outcome === 'ran' ? serialized.value : { outcome: 'no-capacity' };
+  }
+
+  private async reserveFirstGroupUnserialized(
+    request: LaneRunGroupReservationRequest,
+  ): Promise<LaneRunGroupReservationResult> {
+    const slotCount = request.attemptIds.length;
+    const excludeAttemptIds = new Set(request.attemptIds);
+    const verdict = await this.admissionVerdict(
+      request.workOrderId,
+      excludeAttemptIds,
+      slotCount,
+      'attempt',
+    );
+    const gate = this.admissionGateResult(verdict);
+    if (gate !== null) {
+      return gate;
+    }
+
+    const heldReservations = await this.options.executionJournal.listActiveReservations();
+    if (
+      heldReservations.some(
+        (reservation) => reservation.held && excludeAttemptIds.has(reservation.attemptId),
+      )
+    ) {
+      return { outcome: 'refused', reason: 'reserve-refused' };
+    }
+
+    const selection = await this.eligibleHosts(
+      request.project,
+      request.seatTool,
+      request.nowIso,
+      'group',
+    );
+    if (selection.outcome === 'refused') {
+      return selection;
+    }
+    if (selection.outcome === 'no-capacity') {
+      return selection;
+    }
+    const availableHosts = selection.hosts;
+
+    const heldByHost = new Map<string, number>();
+    for (const reservation of heldReservations) {
+      if (!reservation.held) {
+        continue;
+      }
+      const hostKey = reservation.hostName ?? reservation.hostId;
+      heldByHost.set(hostKey, (heldByHost.get(hostKey) ?? 0) + 1);
+    }
+    const qualifyingHosts = availableHosts
+      .filter((host) => {
+        const maxLanes = host.maxLanes ?? 1;
+        if (!Number.isSafeInteger(maxLanes) || maxLanes < 1) {
+          return false;
+        }
+        return maxLanes - (heldByHost.get(host.name) ?? 0) >= slotCount;
+      })
+      .map((host, index) => ({ host, index }))
+      .sort((left, right) => {
+        const rankDifference = (left.host.rank ?? 100) - (right.host.rank ?? 100);
+        return rankDifference === 0 ? left.index - right.index : rankDifference;
+      })
+      .map((entry) => entry.host);
+
+    for (const host of qualifyingHosts) {
+      const reservedAttemptIds: string[] = [];
+      const slots: LaneRunGroupReservedSlot[] = [];
+      let retryNextHost = false;
+      for (const attemptId of request.attemptIds) {
+        let reserved: ReserveExecutionCapacityResult;
+        try {
+          reserved = await this.options.reserve.reserveExecutionCapacity({
+            reservationId: this.options.newReservationId(),
+            attemptId,
+            workOrderId: request.workOrderId,
+            seatTool: request.seatTool,
+            candidateHosts: [host],
+            nowIso: request.nowIso,
+          });
+        } catch (error) {
+          const cleanupConfirmed = await this.releaseAllReservations(
+            reservedAttemptIds,
+            request.nowIso,
+          );
+          if (!cleanupConfirmed) {
+            return { outcome: 'refused', reason: 'reservation-incomplete' };
+          }
+          throw error;
+        }
+
+        if (reserved.outcome === 'reserved') {
+          const reservation = reserved.reservation;
+          if (
+            reservation.hostName == null ||
+            reservation.hostKind == null ||
+            reservation.worktreePath == null
+          ) {
+            reservedAttemptIds.push(attemptId);
+            await this.releaseAllReservations(reservedAttemptIds, request.nowIso);
+            return { outcome: 'refused', reason: 'reservation-incomplete' };
+          }
+          if (reservation.hostName !== host.name) {
+            reservedAttemptIds.push(attemptId);
+            const cleanupConfirmed = await this.releaseAllReservations(
+              reservedAttemptIds,
+              request.nowIso,
+            );
+            if (!cleanupConfirmed) {
+              return { outcome: 'refused', reason: 'reservation-incomplete' };
+            }
+            return { outcome: 'refused', reason: 'reserve-refused' };
+          }
+          const sshAlias = reservation.sshAlias?.trim() || null;
+          reservedAttemptIds.push(attemptId);
+          slots.push({
+            attemptId,
+            hostName: reservation.hostName,
+            hostKind: reservation.hostKind,
+            worktreePath: reservation.worktreePath,
+            transport: reservation.transport ?? (sshAlias ? 'ssh' : 'local'),
+            sshAlias,
+            port: reservation.port ?? null,
+          });
+          continue;
+        }
+
+        if (
+          reserved.outcome === 'no-capacity' ||
+          reserved.outcome === 'no-free-slot' ||
+          reserved.outcome === 'busy-worktree'
+        ) {
+          const cleanupConfirmed = await this.releaseAllReservations(
+            reservedAttemptIds,
+            request.nowIso,
+          );
+          if (!cleanupConfirmed) {
+            return { outcome: 'refused', reason: 'reservation-incomplete' };
+          }
+          retryNextHost = true;
+          break;
+        }
+
+        const cleanupConfirmed = await this.releaseAllReservations(reservedAttemptIds, request.nowIso);
+        if (!cleanupConfirmed) {
+          return { outcome: 'refused', reason: 'reservation-incomplete' };
+        }
+        return { outcome: 'refused', reason: 'reserve-refused' };
+      }
+      if (retryNextHost) {
+        continue;
+      }
+
+      let currentReservations: readonly CapacityReservationRecord[];
+      try {
+        currentReservations = await this.options.executionJournal.listActiveReservations();
+      } catch (error) {
+        const cleanupConfirmed = await this.releaseAllReservations(
+          reservedAttemptIds,
+          request.nowIso,
+        );
+        if (!cleanupConfirmed) {
+          return { outcome: 'refused', reason: 'reservation-incomplete' };
+        }
+        throw error;
+      }
+      const everySlotHeldOnHost = request.attemptIds.every((attemptId) => {
+        const matching = currentReservations.filter(
+          (reservation) => reservation.held && reservation.attemptId === attemptId,
+        );
+        return matching.length === 1 && matching[0]?.hostName === host.name;
+      });
+      if (!everySlotHeldOnHost) {
+        const cleanupConfirmed = await this.releaseAllReservations(
+          reservedAttemptIds,
+          request.nowIso,
+        );
+        if (!cleanupConfirmed) {
+          return { outcome: 'refused', reason: 'reservation-incomplete' };
+        }
+        return { outcome: 'no-capacity' };
+      }
+
+      let stillBlocked: AdmissionVerdict;
+      try {
+        stillBlocked = await this.admissionVerdict(
+          request.workOrderId,
+          excludeAttemptIds,
+          slotCount,
+          'attempt',
+        );
+      } catch (error) {
+        const cleanupConfirmed = await this.releaseAllReservations(
+          reservedAttemptIds,
+          request.nowIso,
+        );
+        if (!cleanupConfirmed) {
+          return { outcome: 'refused', reason: 'reservation-incomplete' };
+        }
+        throw error;
+      }
+      if (stillBlocked.blocked) {
+        const cleanupConfirmed = await this.releaseAllReservations(
+          reservedAttemptIds,
+          request.nowIso,
+        );
+        if (!cleanupConfirmed) {
+          return { outcome: 'refused', reason: 'reservation-incomplete' };
+        }
+        return {
+          outcome: 'no-capacity',
+          ...(stillBlocked.reason !== undefined ? { reason: stillBlocked.reason } : {}),
+          blockedBy: stillBlocked.blockers,
+        };
+      }
+
+      const first = slots[0];
+      if (first === undefined) {
+        const cleanupConfirmed = await this.releaseAllReservations(
+          reservedAttemptIds,
+          request.nowIso,
+        );
+        if (!cleanupConfirmed) {
+          return { outcome: 'refused', reason: 'reservation-incomplete' };
+        }
+        return { outcome: 'no-capacity' };
+      }
+      return {
+        outcome: 'reserved',
+        hostName: first.hostName,
+        hostKind: first.hostKind,
+        transport: first.transport,
+        sshAlias: first.sshAlias,
+        port: first.port,
+        slots,
+      };
+    }
+    return { outcome: 'no-capacity' };
+  }
+
+  /**
+   * Release every id even when an earlier release throws. A false journal
+   * answer means nothing was held and is a confirmed release; only a throw
+   * leaves cleanup unconfirmed.
+   */
+  private async releaseAllReservations(
+    attemptIds: readonly string[],
+    nowIso: string,
+  ): Promise<boolean> {
+    let confirmed = true;
+    for (const attemptId of attemptIds) {
+      try {
+        await this.options.executionJournal.releaseCapacityReservation(attemptId, nowIso);
+      } catch {
+        confirmed = false;
+      }
+    }
+    return confirmed;
   }
 
   hostServesProject(
@@ -519,23 +1034,27 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
 
   /**
    * Prerequisites first (check-before-capacity), then the global cap, then
-   * owned-file overlap (K7-D5, KS5). Active runs hold
-   * a reservation for one of their attempts and are not terminal; every run
-   * that lists one of `excludeAttemptIds` is excluded, whole run and not just
-   * the attempt (FANOUT-5a: a fan-out run's sibling slots must not count
-   * against its own later attempt). A parked run counts against
-   * neither the global nor the project cap and holds no owned path (C1); its resume re-checks the overlap.
-   * Work orders are read with `Promise.all`; an unreadable work order counts
-   * as overlapping (fail closed) and names its run or attempt.
+   * owned-file overlap (K7-D5, KS5). In `run` scope, every run that lists one
+   * of `excludeAttemptIds` is excluded, whole run and not just the attempt
+   * (FANOUT-5a: a fan-out run's sibling slots must not count against its own
+   * later attempt). In `attempt` scope, only the listed attempt ids are
+   * exempt: a run remains when another held attempt remains and its held
+   * slot count excludes the request's own ids (FANOUT-5b). A parked run counts
+   * against neither the global nor the project cap and holds no owned path
+   * (C1); its resume re-checks the overlap. Work orders are read with
+   * `Promise.all`; an unreadable work order counts as overlapping (fail
+   * closed) and names its run or attempt.
    *
    * `slotCount` is the capacity the request itself holds (FANOUT-5a): one for
-   * every caller today. The caps count the slots a run holds, so a fan-out run
-   * holding three slots counts three against the global cap.
+   * every caller today and N for a fan-out group. The caps count the slots a
+   * run holds, so a fan-out run holding three slots counts three against the
+   * global cap.
    */
   private async admissionVerdict(
     workOrderId: string,
     excludeAttemptIds: ReadonlySet<string>,
     slotCount = 1,
+    scope: 'run' | 'attempt' = 'run',
   ): Promise<AdmissionVerdict> {
     const [runs, heldReservations] = await Promise.all([
       this.options.runRepo.list(),
@@ -547,7 +1066,12 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
         heldByAttempt.set(reservation.attemptId, reservation);
       }
     }
-    const active = await this.collectActiveRuns(runs, heldByAttempt, excludeAttemptIds);
+    const active = await this.collectActiveRuns(
+      runs,
+      heldByAttempt,
+      excludeAttemptIds,
+      scope,
+    );
     const inFlight = await this.collectInFlightReservations(heldReservations, runs, excludeAttemptIds);
     // A parked run is waiting on something else and runs nothing: it does not
     // count against either cap and (C1) holds no owned path.
@@ -668,25 +1192,39 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   }
 
   /**
-   * Non-terminal runs, excluding every run listing one of `excludeAttemptIds`
-   * (the whole run is excluded, not just the attempt: FANOUT-5a, a fan-out
-   * run's sibling slots must not count against its own later attempt).
-   * `holdsSlot` marks the ones that count against the caps.
-   * CB39: a run whose record carries a park is read too, reservation or not: a parked run gives its
-   * lane slot back (the orphan reaper releases it); a record-parked run whose journal is already past `parked` (a resume mid-crash) still holds.
+   * Non-terminal runs. In `run` scope, a run listing one of
+   * `excludeAttemptIds` is excluded whole (FANOUT-5a). In `attempt` scope,
+   * only those ids are excluded and a run remains while another held attempt
+   * remains (FANOUT-5b). `holdsSlot` marks the ones that count against the
+   * caps. CB39: a run whose record carries a park is read too, reservation or
+   * not: a parked run gives its lane slot back (the orphan reaper releases
+   * it); a record-parked run whose journal is already past `parked` (a resume
+   * mid-crash) still holds.
    */
   private async collectActiveRuns(
     runs: readonly LaneRunRecord[],
     heldByAttempt: ReadonlyMap<string, CapacityReservationRecord>,
     excludeAttemptIds: ReadonlySet<string>,
+    scope: 'run' | 'attempt' = 'run',
   ): Promise<ActiveRun[]> {
-    const considered = runs.filter(
-      (run) =>
-        !run.attemptIds.some((attemptId) => excludeAttemptIds.has(attemptId)) &&
-        // C1: every non-terminal run is an overlap holder, with or without a reservation: a resumed run
-        // has no slot until its next admission, yet it owns its paths again.
-        true,
-    );
+    const considered = runs.filter((run) => {
+      if (scope === 'run') {
+        return !run.attemptIds.some((attemptId) => excludeAttemptIds.has(attemptId));
+      }
+      // FANOUT-5b: a group exempts only its own attempt ids. An unrelated
+      // run remains exactly as it was. A run that names one of the group's
+      // ids remains when another held attempt remains; its excluded slots do
+      // not count.
+      const namesExcludedAttempt = run.attemptIds.some((attemptId) =>
+        excludeAttemptIds.has(attemptId),
+      );
+      if (!namesExcludedAttempt) {
+        return true;
+      }
+      return run.attemptIds.some(
+        (attemptId) => heldByAttempt.has(attemptId) && !excludeAttemptIds.has(attemptId),
+      );
+    });
     // One grouped journal read for every run holding a reservation (EX-3a);
     // infrastructure inlines the fallback the application helper implements.
     const entriesByRun = this.options.runJournal.listForRuns
@@ -708,7 +1246,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
           run,
           state,
           holdsSlot: holdsReservation || (run.parked !== null && run.parked !== undefined),
-          slots: heldSlotCount(run, heldByAttempt),
+          slots: heldSlotCount(run, heldByAttempt, excludeAttemptIds, scope),
         });
       }
     }

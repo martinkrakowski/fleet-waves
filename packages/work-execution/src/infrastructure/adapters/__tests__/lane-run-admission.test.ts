@@ -21,6 +21,7 @@ import type { ReserveExecutionCapacityCandidateHost, ReserveExecutionCapacityPor
 import type { LaneRunAdmissionRequest } from '../../../application/ports/out/LaneRunAdmissionPort.out-port.js';
 import { LaneRunAdmissionAdapter } from '../LaneRunAdmissionAdapter.adapter.js';
 import { createAdmissionSerializer, type AdmissionSerializer } from '../admission-lock.js';
+import { AttemptRepositoryAdapter } from '../AttemptRepositoryAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../ExecutionJournalAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../LaneRunJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../LaneRunRepositoryAdapter.adapter.js';
@@ -31,6 +32,7 @@ import type { AdvanceLaneRunDependencies } from '../../../application/use-cases/
 import { ReapOrphanReservationsUseCase } from '../../../application/use-cases/ReapOrphanReservationsUseCase.use-case.js';
 import { ResumeLaneRunUseCase } from '../../../application/use-cases/ResumeLaneRunUseCase.use-case.js';
 import { performPark } from '../../../application/use-cases/advance-lane-run/step-context.js';
+import { ReserveExecutionCapacityUseCase } from '../../../application/use-cases/ReserveExecutionCapacityUseCase.use-case.js';
 
 const NOW = '2026-10-27T10:00:00.000Z';
 const COMMIT = 'a'.repeat(40);
@@ -178,6 +180,12 @@ interface AdmissionHarnessOptions {
   readonly stateDir?: string;
   /** C4: the preflight's quarantine, by (host, kind) pair. */
   readonly isPairQuarantined?: (pair: { readonly host: string; readonly kind: 'opencode' | 'agy' }, nowIso: string) => boolean | Promise<boolean>;
+  /** Whether the named runner tunnel is up (IH1b); absent means every host is up. */
+  readonly isHostUp?: (hostName: string) => boolean;
+  /** F4: the number of review seats; `0` or absent disables the review queue cap. */
+  readonly reviewSeatCount?: number;
+  /** F4: an explicit review queue threshold, read only with a non-zero seat count. */
+  readonly reviewQueueDepthOverride?: number;
 }
 
 function makeHarness(options: AdmissionHarnessOptions = {}) {
@@ -225,6 +233,11 @@ function makeHarness(options: AdmissionHarnessOptions = {}) {
     ...(options.candidateHosts === undefined ? { candidateHosts: CANDIDATE_HOSTS } : { candidateHosts: options.candidateHosts }),
     ...(options.admissionSerializer === undefined ? {} : { admissionSerializer: options.admissionSerializer }),
     ...(options.isPairQuarantined === undefined ? {} : { isPairQuarantined: options.isPairQuarantined }),
+    ...(options.isHostUp === undefined ? {} : { isHostUp: options.isHostUp }),
+    ...(options.reviewSeatCount === undefined ? {} : { reviewSeatCount: options.reviewSeatCount }),
+    ...(options.reviewQueueDepthOverride === undefined
+      ? {}
+      : { reviewQueueDepthOverride: options.reviewQueueDepthOverride }),
     ...(options.noProfileRead
       ? {}
       : {
@@ -299,6 +312,28 @@ function firstReservationRequest(overrides: Record<string, unknown> = {}) {
     nowIso: NOW,
     ...overrides,
   };
+}
+
+function groupReservationRequest(overrides: Record<string, unknown> = {}) {
+  return {
+    attemptIds: ['attempt-group-1', 'attempt-group-2'],
+    workOrderId: 'wo-example-1',
+    seatTool: 'opencode' as const,
+    project: PLATFORM_SCOPE,
+    nowIso: NOW,
+    ...overrides,
+  };
+}
+
+async function reserveFirstGroup(
+  adapter: LaneRunAdmissionAdapter,
+  request: unknown,
+): Promise<
+  | { readonly outcome: 'reserved' }
+  | { readonly outcome: 'no-capacity' }
+  | { readonly outcome: 'refused' }
+> {
+  return adapter.reserveFirstGroup(request as never);
 }
 
 function admitRequest(overrides: Partial<LaneRunAdmissionRequest> = {}): LaneRunAdmissionRequest {
@@ -2698,5 +2733,713 @@ describe('LaneRunAdmissionAdapter admission serialization (B3)', () => {
     const result = await harness.adapter.admit(admitRequest());
     expect(result).toEqual({ outcome: 'no-capacity' });
     expect(harness.reserveCalls).toHaveLength(0);
+  });
+});
+
+describe('LaneRunAdmissionAdapter reserveFirstGroup (FANOUT-5)', () => {
+  const GROUP_HOSTS = [
+    { ...CANDIDATE_HOSTS[0]!, maxLanes: 3 },
+  ];
+
+  it('reserveFirstGroup refuses an empty, holey, duplicated or over-long attemptIds list as invalid-request before any read or write', async () => {
+    const serializer = vi.fn(async (run: () => Promise<unknown>) => ({
+      outcome: 'ran' as const,
+      value: await run(),
+    }));
+    const harness = makeHarness({
+      maxActiveRuns: 3,
+      candidateHosts: GROUP_HOSTS,
+      admissionSerializer: serializer as unknown as AdmissionSerializer,
+    });
+    const journalSpy = vi.spyOn(harness.executionJournal, 'listActiveReservations');
+    const holey: string[] = ['attempt-group-1'];
+    holey.length = 2;
+
+    const invalidRequests: readonly unknown[] = [
+      groupReservationRequest({ attemptIds: [] }),
+      groupReservationRequest({ attemptIds: holey }),
+      groupReservationRequest({ attemptIds: ['attempt-group-1', 'attempt-group-1'] }),
+      groupReservationRequest({
+        attemptIds: ['attempt-group-1', 'attempt-group-2', 'attempt-group-3', 'attempt-group-4'],
+      }),
+    ];
+
+    for (const request of invalidRequests) {
+      expect(await reserveFirstGroup(harness.adapter, request)).toEqual({
+        outcome: 'refused',
+        reason: 'invalid-request',
+      });
+    }
+    expect(journalSpy).not.toHaveBeenCalled();
+    expect(serializer).not.toHaveBeenCalled();
+    expect(harness.reserveCalls).toHaveLength(0);
+  });
+
+  it('reserveFirstGroup reserves N slots on one host with distinct worktree paths and excludes its own set from overlap', async () => {
+    const executionJournal = new ExecutionJournalAdapter();
+    const attemptRepo = new AttemptRepositoryAdapter();
+    const reserve = new ReserveExecutionCapacityUseCase({
+      journal: executionJournal,
+      attemptRepo,
+    });
+    const runRepo = new LaneRunRepositoryAdapter();
+    const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
+    const workOrder = workOrderFixture();
+    const attemptIds = ['attempt-real-1', 'attempt-real-2'];
+    const adapter = new LaneRunAdmissionAdapter({
+      reserve,
+      runRepo,
+      runJournal,
+      workOrderRepo: {
+        findWorkOrderById: async (workOrderId: string) =>
+          workOrderId === workOrder.id ? workOrder : null,
+      },
+      attemptRepo,
+      executionJournal,
+      maxActiveRuns: 2,
+      candidateHosts: [
+        {
+          ...CANDIDATE_HOSTS[0]!,
+          maxLanes: 2,
+        },
+      ],
+      newReservationId: (() => {
+        let counter = 0;
+        return () => {
+          counter += 1;
+          return `res-real-${String(counter)}`;
+        };
+      })(),
+    });
+    // This run names the group's own attempt ids but holds no slot yet. The
+    // group path must exempt exactly these ids from its owned-path overlap.
+    const created = await runRepo.create(runRecord(RUN_A_ID, attemptIds));
+    expect(created.outcome).toBe('saved');
+
+    const result = await reserveFirstGroup(
+      adapter,
+      groupReservationRequest({ attemptIds }),
+    );
+
+    expect(result).toMatchObject({
+      outcome: 'reserved',
+      hostName: HOST_NAME,
+      hostKind: 'opencode',
+      slots: [
+        { attemptId: attemptIds[0], hostName: HOST_NAME },
+        { attemptId: attemptIds[1], hostName: HOST_NAME },
+      ],
+    });
+    const reservations = (await executionJournal.listActiveReservations()).filter(
+      (reservation) => reservation.held,
+    );
+    expect(reservations).toHaveLength(2);
+    expect(reservations.every((reservation) => reservation.hostName === HOST_NAME)).toBe(true);
+    expect(new Set(reservations.map((reservation) => reservation.slotIndex)).size).toBe(2);
+    expect(new Set(reservations.map((reservation) => reservation.worktreePath)).size).toBe(2);
+  });
+
+  it('reserveFirstGroup refuses no-capacity when maxActiveRuns or maxConcurrentLanes cannot fit N slots', async () => {
+    const globallyCapped = makeHarness({ maxActiveRuns: 1, candidateHosts: GROUP_HOSTS });
+    expect(
+      await reserveFirstGroup(globallyCapped.adapter, groupReservationRequest()),
+    ).toEqual({
+      outcome: 'no-capacity',
+      blockedBy: { runIds: [], attemptIds: [] },
+    });
+    expect(globallyCapped.reserveCalls).toHaveLength(0);
+
+    const projectCapped = makeHarness({
+      maxActiveRuns: 5,
+      candidateHosts: GROUP_HOSTS,
+      profileRead: { maxConcurrentLanes: 1 },
+    });
+    expect(
+      await reserveFirstGroup(projectCapped.adapter, groupReservationRequest()),
+    ).toEqual({
+      outcome: 'no-capacity',
+      blockedBy: { runIds: [], attemptIds: [] },
+    });
+    expect(projectCapped.reserveCalls).toHaveLength(0);
+
+    const dependencyPending = makeHarness({ maxActiveRuns: 3, candidateHosts: GROUP_HOSTS });
+    dependencyPending.workOrders.set(
+      'wo-example-1',
+      workOrderFixture({ prerequisiteWorkOrderIds: ['wo-missing'] }),
+    );
+    expect(
+      await reserveFirstGroup(dependencyPending.adapter, groupReservationRequest()),
+    ).toEqual({
+      outcome: 'no-capacity',
+      reason: 'dependency-pending',
+      blockedBy: { runIds: [], attemptIds: [], pendingDependencies: ['wo-missing'] },
+    });
+    expect(dependencyPending.reserveCalls).toHaveLength(0);
+  });
+
+  it('reserveFirstGroup skips hosts with fewer than N free slots and refuses no-capacity if no single host holds N', async () => {
+    const splitOnly = makeHarness({
+      maxActiveRuns: 3,
+      candidateHosts: [
+        { ...CANDIDATE_HOSTS[0]!, name: 'lane-one', maxLanes: 1 },
+        { ...CANDIDATE_HOSTS[0]!, name: 'lane-two', maxLanes: 1 },
+      ],
+    });
+    expect(await reserveFirstGroup(splitOnly.adapter, groupReservationRequest())).toEqual({
+      outcome: 'no-capacity',
+    });
+    expect(splitOnly.reserveCalls).toHaveLength(0);
+
+    const oneLargeHost = makeHarness({
+      maxActiveRuns: 3,
+      candidateHosts: [
+        { ...CANDIDATE_HOSTS[0]!, name: 'lane-one', maxLanes: 1, rank: 1 },
+        { ...CANDIDATE_HOSTS[0]!, name: 'lane-two', maxLanes: 2, rank: 2 },
+      ],
+    });
+    expect(await reserveFirstGroup(oneLargeHost.adapter, groupReservationRequest())).toMatchObject({
+      outcome: 'reserved',
+      hostName: 'lane-two',
+    });
+    expect(oneLargeHost.reserveCalls).toHaveLength(2);
+    expect(
+      oneLargeHost.reserveCalls.every(
+        (request) => request.candidateHosts?.map((host) => host.name).join(',') === 'lane-two',
+      ),
+    ).toBe(true);
+  });
+
+  it('reserveFirstGroup rolls back all written reservations on partial reserve failure, throw, incomplete slot, or post-reserve re-check failure', async () => {
+    const partial = makeHarness({ maxActiveRuns: 3, candidateHosts: GROUP_HOSTS });
+    partial.setReserveAnswer(async (request) => {
+      if (request.attemptId !== 'attempt-group-1') {
+        return { outcome: 'no-free-slot', heldCount: 1, maxSlots: 3 };
+      }
+      const reservation = reservationFixture(request.attemptId, {
+        hostName: HOST_NAME,
+        workOrderId: request.workOrderId,
+      });
+      await partial.executionJournal.saveCapacityReservation(reservation);
+      return { outcome: 'reserved', reservation };
+    });
+    expect(await reserveFirstGroup(partial.adapter, groupReservationRequest())).toEqual({
+      outcome: 'no-capacity',
+    });
+    expect(await heldFor(partial.executionJournal, 'attempt-group-1')).toBe(false);
+
+    const refused = makeHarness({ maxActiveRuns: 3, candidateHosts: GROUP_HOSTS });
+    refused.setReserveAnswer(async (request) => {
+      if (request.attemptId !== 'attempt-group-1') {
+        return { outcome: 'refused', reason: 'reserve refused' };
+      }
+      const reservation = reservationFixture(request.attemptId, {
+        hostName: HOST_NAME,
+        workOrderId: request.workOrderId,
+      });
+      await refused.executionJournal.saveCapacityReservation(reservation);
+      return { outcome: 'reserved', reservation };
+    });
+    expect(await reserveFirstGroup(refused.adapter, groupReservationRequest())).toEqual({
+      outcome: 'refused',
+      reason: 'reserve-refused',
+    });
+    expect(await heldFor(refused.executionJournal, 'attempt-group-1')).toBe(false);
+
+    const mismatchedHost = makeHarness({ maxActiveRuns: 3, candidateHosts: GROUP_HOSTS });
+    mismatchedHost.setReserveAnswer(async (request) => {
+      if (request.attemptId !== 'attempt-group-1') {
+        const reservation = reservationFixture(request.attemptId, {
+          hostName: 'lane-other',
+          workOrderId: request.workOrderId,
+        });
+        return { outcome: 'reserved', reservation };
+      }
+      const reservation = reservationFixture(request.attemptId, {
+        hostName: HOST_NAME,
+        workOrderId: request.workOrderId,
+      });
+      await mismatchedHost.executionJournal.saveCapacityReservation(reservation);
+      return { outcome: 'reserved', reservation };
+    });
+    expect(await reserveFirstGroup(mismatchedHost.adapter, groupReservationRequest())).toEqual({
+      outcome: 'refused',
+      reason: 'reserve-refused',
+    });
+    expect(await heldFor(mismatchedHost.executionJournal, 'attempt-group-1')).toBe(false);
+
+    const unknownOutcome = makeHarness({ maxActiveRuns: 3, candidateHosts: GROUP_HOSTS });
+    unknownOutcome.setReserveAnswer(async (request) => {
+      if (request.attemptId !== 'attempt-group-1') {
+        return { outcome: 'unknown' } as unknown as ReserveExecutionCapacityResult;
+      }
+      const reservation = reservationFixture(request.attemptId, {
+        hostName: HOST_NAME,
+        workOrderId: request.workOrderId,
+      });
+      await unknownOutcome.executionJournal.saveCapacityReservation(reservation);
+      return { outcome: 'reserved', reservation };
+    });
+    expect(await reserveFirstGroup(unknownOutcome.adapter, groupReservationRequest())).toEqual({
+      outcome: 'refused',
+      reason: 'reserve-refused',
+    });
+    expect(await heldFor(unknownOutcome.executionJournal, 'attempt-group-1')).toBe(false);
+
+    const thrown = makeHarness({ maxActiveRuns: 3, candidateHosts: GROUP_HOSTS });
+    thrown.setReserveAnswer(async (request) => {
+      if (request.attemptId !== 'attempt-group-1') {
+        throw new Error('reserve failed');
+      }
+      const reservation = reservationFixture(request.attemptId, {
+        hostName: HOST_NAME,
+        workOrderId: request.workOrderId,
+      });
+      await thrown.executionJournal.saveCapacityReservation(reservation);
+      return { outcome: 'reserved', reservation };
+    });
+    await expect(
+      reserveFirstGroup(thrown.adapter, groupReservationRequest()),
+    ).rejects.toThrow('reserve failed');
+    expect(await heldFor(thrown.executionJournal, 'attempt-group-1')).toBe(false);
+
+    const incomplete = makeHarness({ maxActiveRuns: 3, candidateHosts: GROUP_HOSTS });
+    incomplete.setReserveAnswer(async (request) => {
+      if (request.attemptId !== 'attempt-group-1') {
+        return {
+          outcome: 'reserved',
+          reservation: reservationFixture(request.attemptId, {
+            hostName: null,
+            hostKind: null,
+            worktreePath: null,
+          }),
+        };
+      }
+      const reservation = reservationFixture(request.attemptId, {
+        hostName: HOST_NAME,
+        workOrderId: request.workOrderId,
+      });
+      await incomplete.executionJournal.saveCapacityReservation(reservation);
+      return { outcome: 'reserved', reservation };
+    });
+    expect(await reserveFirstGroup(incomplete.adapter, groupReservationRequest())).toEqual({
+      outcome: 'refused',
+      reason: 'reservation-incomplete',
+    });
+    expect(await heldFor(incomplete.executionJournal, 'attempt-group-1')).toBe(false);
+
+    const recheck = makeHarness({ maxActiveRuns: 3, candidateHosts: GROUP_HOSTS });
+    const originalList = recheck.executionJournal.listActiveReservations.bind(
+      recheck.executionJournal,
+    );
+    let reads = 0;
+    vi.spyOn(recheck.executionJournal, 'listActiveReservations').mockImplementation(
+      async (...args) => {
+        reads += 1;
+        if (reads === 4) {
+          throw new Error('post-reserve verdict failed');
+        }
+        return originalList(...args);
+      },
+    );
+    await expect(
+      reserveFirstGroup(recheck.adapter, groupReservationRequest()),
+    ).rejects.toThrow('post-reserve verdict failed');
+    expect(await heldFor(recheck.executionJournal, 'attempt-group-1')).toBe(false);
+    expect(await heldFor(recheck.executionJournal, 'attempt-group-2')).toBe(false);
+
+    const cleanupFailure = makeHarness({ maxActiveRuns: 3, candidateHosts: GROUP_HOSTS });
+    cleanupFailure.setReserveAnswer(async (request) => {
+      if (request.attemptId === 'attempt-group-3') {
+        return { outcome: 'no-free-slot', heldCount: 2, maxSlots: 3 };
+      }
+      const reservation = reservationFixture(request.attemptId, {
+        hostName: HOST_NAME,
+        workOrderId: request.workOrderId,
+      });
+      await cleanupFailure.executionJournal.saveCapacityReservation(reservation);
+      return { outcome: 'reserved', reservation };
+    });
+    const originalRelease = cleanupFailure.executionJournal.releaseCapacityReservation.bind(
+      cleanupFailure.executionJournal,
+    );
+    const releaseSpy = vi
+      .spyOn(cleanupFailure.executionJournal, 'releaseCapacityReservation')
+      .mockImplementation(async (attemptId, releasedAtIso) => {
+        if (attemptId === 'attempt-group-1') {
+          throw new Error('release failed');
+        }
+        return originalRelease(attemptId, releasedAtIso);
+      });
+    expect(
+      await reserveFirstGroup(
+        cleanupFailure.adapter,
+        groupReservationRequest({
+          attemptIds: ['attempt-group-1', 'attempt-group-2', 'attempt-group-3'],
+        }),
+      ),
+    ).toEqual({ outcome: 'refused', reason: 'reservation-incomplete' });
+    expect(releaseSpy).toHaveBeenCalledWith('attempt-group-1', NOW);
+    expect(releaseSpy).toHaveBeenCalledWith('attempt-group-2', NOW);
+    expect(await heldFor(cleanupFailure.executionJournal, 'attempt-group-2')).toBe(false);
+  });
+
+  it('reserveFirstGroup keeps owned-path overlap blocking against other active runs, other in-flight reservations, and separate same-order starts', async () => {
+    const activeRun = makeHarness({ maxActiveRuns: 10, candidateHosts: GROUP_HOSTS });
+    activeRun.workOrders.set(
+      'wo-other',
+      workOrderFixture({ id: 'wo-other', ownedPaths: ['packages/example/src'] }),
+    );
+    await activeRun.createRun(runRecord(RUN_A_ID, ['attempt-other'], 'wo-other'));
+    await activeRun.holdReservation('attempt-other', { workOrderId: 'wo-other' });
+    expect(
+      await reserveFirstGroup(activeRun.adapter, groupReservationRequest()),
+    ).toMatchObject({
+      outcome: 'no-capacity',
+      blockedBy: { runIds: [RUN_A_ID], attemptIds: [] },
+    });
+    expect(activeRun.reserveCalls).toHaveLength(0);
+
+    const activeWithoutReservation = makeHarness({
+      maxActiveRuns: 10,
+      candidateHosts: GROUP_HOSTS,
+    });
+    activeWithoutReservation.workOrders.set(
+      'wo-other',
+      workOrderFixture({ id: 'wo-other', ownedPaths: ['packages/example/src'] }),
+    );
+    await activeWithoutReservation.createRun(
+      runRecord(RUN_A_ID, ['attempt-other'], 'wo-other'),
+    );
+    expect(
+      await reserveFirstGroup(activeWithoutReservation.adapter, groupReservationRequest()),
+    ).toMatchObject({
+      outcome: 'no-capacity',
+      blockedBy: { runIds: [RUN_A_ID], attemptIds: [] },
+    });
+    expect(activeWithoutReservation.reserveCalls).toHaveLength(0);
+
+    const requestedIdOnAnotherHeldAttempt = makeHarness({
+      maxActiveRuns: 10,
+      candidateHosts: GROUP_HOSTS,
+    });
+    await requestedIdOnAnotherHeldAttempt.createRun(
+      runRecord(RUN_A_ID, ['attempt-group-1', 'attempt-other-held']),
+    );
+    await requestedIdOnAnotherHeldAttempt.holdReservation('attempt-other-held', {
+      workOrderId: 'wo-example-1',
+    });
+    expect(
+      await reserveFirstGroup(
+        requestedIdOnAnotherHeldAttempt.adapter,
+        groupReservationRequest(),
+      ),
+    ).toMatchObject({
+      outcome: 'no-capacity',
+      blockedBy: { runIds: [RUN_A_ID], attemptIds: [] },
+    });
+    expect(requestedIdOnAnotherHeldAttempt.reserveCalls).toHaveLength(0);
+
+    const inFlight = makeHarness({ maxActiveRuns: 10, candidateHosts: GROUP_HOSTS });
+    inFlight.workOrders.set(
+      'wo-other',
+      workOrderFixture({ id: 'wo-other', ownedPaths: ['packages/example/src'] }),
+    );
+    await inFlight.holdReservation('attempt-in-flight', { workOrderId: 'wo-other' });
+    expect(
+      await reserveFirstGroup(inFlight.adapter, groupReservationRequest()),
+    ).toMatchObject({
+      outcome: 'no-capacity',
+      blockedBy: { runIds: [], attemptIds: ['attempt-in-flight'] },
+    });
+    expect(inFlight.reserveCalls).toHaveLength(0);
+
+    const sameOrder = makeHarness({ maxActiveRuns: 10, candidateHosts: GROUP_HOSTS });
+    await sameOrder.createRun(runRecord(RUN_A_ID, ['attempt-previous']));
+    await sameOrder.holdReservation('attempt-previous', {
+      workOrderId: 'wo-example-1',
+    });
+    expect(
+      await reserveFirstGroup(sameOrder.adapter, groupReservationRequest()),
+    ).toMatchObject({
+      outcome: 'no-capacity',
+      blockedBy: { runIds: [RUN_A_ID], attemptIds: [] },
+    });
+    expect(sameOrder.reserveCalls).toHaveLength(0);
+  });
+
+  it('reserveFirstGroup refuses null, undefined, wrong primitive, array holes, getter or Proxy, lying length, prototype-polluting keys, oversized array, and duplicate attemptIds as invalid-request', async () => {
+    const serializer = vi.fn(async (run: () => Promise<unknown>) => ({
+      outcome: 'ran' as const,
+      value: await run(),
+    }));
+    const harness = makeHarness({
+      maxActiveRuns: 3,
+      candidateHosts: GROUP_HOSTS,
+      admissionSerializer: serializer as unknown as AdmissionSerializer,
+    });
+    const journalSpy = vi.spyOn(harness.executionJournal, 'listActiveReservations');
+    let getterRuns = 0;
+    let proxyTraps = 0;
+    const getterRequest = {
+      workOrderId: 'wo-example-1',
+      seatTool: 'opencode',
+      nowIso: NOW,
+      project: PLATFORM_SCOPE,
+      get attemptIds() {
+        getterRuns += 1;
+        return ['attempt-group-1'];
+      },
+    };
+    const projectGetterRequest = {
+      attemptIds: ['attempt-group-1'],
+      workOrderId: 'wo-example-1',
+      seatTool: 'opencode',
+      nowIso: NOW,
+      get project() {
+        getterRuns += 1;
+        return PLATFORM_SCOPE;
+      },
+    };
+    const proxiedRequest = new Proxy(groupReservationRequest(), {
+      get(target, key, receiver) {
+        proxyTraps += 1;
+        return Reflect.get(target, key, receiver);
+      },
+      getOwnPropertyDescriptor(target, key) {
+        proxyTraps += 1;
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    const revoked = Proxy.revocable(groupReservationRequest(), {});
+    revoked.revoke();
+    const lyingLength = new Proxy(['attempt-group-1'], {
+      get(target, key, receiver) {
+        proxyTraps += 1;
+        if (key === 'length') {
+          return 99;
+        }
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const polluted = { ...groupReservationRequest() } as Record<string, unknown>;
+    Object.defineProperty(polluted, '__proto__', {
+      value: { polluted: true },
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    const oversized = new Array(257).fill('attempt-group-1');
+    const holeyAttemptIds: string[] = ['attempt-group-1'];
+    holeyAttemptIds.length = 2;
+    const cloneHostsHole: string[] = ['lane-example'];
+    cloneHostsHole.length = 2;
+    const secretShape = ['gh', 'p_', 'a'.repeat(20)].join('');
+
+    const invalidRequests: readonly unknown[] = [
+      null,
+      undefined,
+      42,
+      'request',
+      groupReservationRequest({ attemptIds: [] }),
+      groupReservationRequest({ attemptIds: holeyAttemptIds }),
+      groupReservationRequest({ attemptIds: oversized }),
+      groupReservationRequest({
+        attemptIds: ['attempt-group-1', 'attempt-group-1'],
+      }),
+      groupReservationRequest({ attemptIds: ['   '] }),
+      groupReservationRequest({ attemptIds: ['a'.repeat(257)] }),
+      groupReservationRequest({ attemptIds: ['é'.repeat(129)] }),
+      groupReservationRequest({ attemptIds: [secretShape] }),
+      groupReservationRequest({ seatTool: 'other' }),
+      groupReservationRequest({ workOrderId: secretShape }),
+      groupReservationRequest({
+        project: { projectId: secretShape, platform: false, cloneHosts: [] },
+      }),
+      groupReservationRequest({
+        project: { projectId: 'project-example-1', platform: false, cloneHosts: cloneHostsHole },
+      }),
+      getterRequest,
+      projectGetterRequest,
+      proxiedRequest,
+      revoked.proxy,
+      groupReservationRequest({ attemptIds: lyingLength }),
+      polluted,
+      { ...groupReservationRequest(), extra: true },
+      { ...groupReservationRequest(), [Symbol('extra')]: true },
+      new Date(),
+    ];
+
+    for (const request of invalidRequests) {
+      expect(await reserveFirstGroup(harness.adapter, request)).toEqual({
+        outcome: 'refused',
+        reason: 'invalid-request',
+      });
+    }
+    expect(getterRuns).toBe(0);
+    expect(proxyTraps).toBe(0);
+    expect(journalSpy).not.toHaveBeenCalled();
+    expect(serializer).not.toHaveBeenCalled();
+    expect(harness.reserveCalls).toHaveLength(0);
+  });
+
+  it('reserveFirstGroup refuses no-host, no-project-host, no-review-route and seat-kind mismatch, and waits when every host is down', async () => {
+    const noHost = makeHarness({ candidateHosts: [] });
+    expect(await reserveFirstGroup(noHost.adapter, groupReservationRequest({ attemptIds: ['attempt-group-1'] }))).toEqual({
+      outcome: 'refused',
+      reason: 'no-host',
+    });
+
+    const noProjectHost = makeHarness({
+      candidateHosts: [{ ...GROUP_HOSTS[0]!, projects: ['project-other'] }],
+    });
+    expect(
+      await reserveFirstGroup(
+        noProjectHost.adapter,
+        groupReservationRequest({
+          attemptIds: ['attempt-group-1'],
+          project: {
+            projectId: 'project-not-served',
+            platform: false,
+            cloneHosts: ['lane-other'],
+          },
+        }),
+      ),
+    ).toMatchObject({ outcome: 'refused', reason: 'no-project-host' });
+
+    const noReviewRoute = makeHarness({ candidateHosts: [SSH_NO_AUTH_HOST] });
+    expect(
+      await reserveFirstGroup(
+        noReviewRoute.adapter,
+        groupReservationRequest({ attemptIds: ['attempt-group-1'] }),
+      ),
+    ).toEqual({ outcome: 'refused', reason: 'no-review-route' });
+
+    const wrongKind = makeHarness({ candidateHosts: GROUP_HOSTS });
+    expect(
+      await reserveFirstGroup(
+        wrongKind.adapter,
+        groupReservationRequest({
+          attemptIds: ['attempt-group-1'],
+          seatTool: 'agy',
+        }),
+      ),
+    ).toEqual({ outcome: 'refused', reason: 'reserve-refused' });
+
+    const allDown = makeHarness({
+      candidateHosts: GROUP_HOSTS,
+      isHostUp: () => false,
+    });
+    expect(
+      await reserveFirstGroup(
+        allDown.adapter,
+        groupReservationRequest({ attemptIds: ['attempt-group-1'] }),
+      ),
+    ).toEqual({ outcome: 'no-capacity' });
+    expect(noHost.reserveCalls).toHaveLength(0);
+    expect(noProjectHost.reserveCalls).toHaveLength(0);
+    expect(noReviewRoute.reserveCalls).toHaveLength(0);
+    expect(wrongKind.reserveCalls).toHaveLength(0);
+    expect(allDown.reserveCalls).toHaveLength(0);
+  });
+
+  it('reserveFirstGroup handles serializer contention as no-capacity and refuses pre-existing held attempts without releasing them', async () => {
+    const busy = makeHarness({
+      maxActiveRuns: 3,
+      candidateHosts: GROUP_HOSTS,
+      admissionSerializer: async () => ({ outcome: 'busy' }),
+    });
+    expect(await reserveFirstGroup(busy.adapter, groupReservationRequest())).toEqual({
+      outcome: 'no-capacity',
+    });
+    expect(busy.reserveCalls).toHaveLength(0);
+
+    const existing = makeHarness({ maxActiveRuns: 3, candidateHosts: GROUP_HOSTS });
+    await existing.holdReservation('attempt-group-1', { workOrderId: 'wo-example-1' });
+    const releaseSpy = vi.spyOn(existing.executionJournal, 'releaseCapacityReservation');
+    expect(await reserveFirstGroup(existing.adapter, groupReservationRequest())).toEqual({
+      outcome: 'refused',
+      reason: 'reserve-refused',
+    });
+    expect(existing.reserveCalls).toHaveLength(0);
+    expect(releaseSpy).not.toHaveBeenCalled();
+    expect(await heldFor(existing.executionJournal, 'attempt-group-1')).toBe(true);
+  });
+
+  it('reserveFirstGroup defers on the review queue cap and skips a quarantined pair like reserveFirst', async () => {
+    const reviewQueue = makeHarness({
+      maxActiveRuns: 10,
+      candidateHosts: GROUP_HOSTS,
+      reviewSeatCount: 1,
+      reviewQueueDepthOverride: 0,
+    });
+    reviewQueue.workOrders.set(
+      'wo-review',
+      workOrderFixture({ id: 'wo-review', ownedPaths: ['packages/review/src'] }),
+    );
+    await reviewQueue.createRun(runRecord(RUN_A_ID, ['attempt-review'], 'wo-review'));
+    await reviewQueue.holdReservation('attempt-review', { workOrderId: 'wo-review' });
+    const reviewEntry = await reviewQueue.runJournal.append(
+      laneRunConductEntry('01JB0000000000000000000003', RUN_A_ID, 'gating', NOW),
+    );
+    expect(reviewEntry.outcome).toBe('appended');
+    expect(
+      await reserveFirstGroup(reviewQueue.adapter, groupReservationRequest()),
+    ).toEqual({
+      outcome: 'no-capacity',
+      blockedBy: { runIds: [RUN_A_ID], attemptIds: [] },
+    });
+    expect(reviewQueue.reserveCalls).toHaveLength(0);
+
+    const quarantined = makeHarness({
+      maxActiveRuns: 3,
+      candidateHosts: GROUP_HOSTS,
+      isPairQuarantined: () => true,
+    });
+    expect(
+      await reserveFirstGroup(
+        quarantined.adapter,
+        groupReservationRequest({ attemptIds: ['attempt-group-1'] }),
+      ),
+    ).toEqual({ outcome: 'no-capacity' });
+    expect(quarantined.reserveCalls).toHaveLength(0);
+  });
+
+  it('reserveFirstGroup asks the review queue cap once per group exactly as reserveFirst does', async () => {
+    async function deferredHarness() {
+      const harness = makeHarness({
+        maxActiveRuns: 10,
+        candidateHosts: GROUP_HOSTS,
+        reviewSeatCount: 1,
+        reviewQueueDepthOverride: 0,
+      });
+      harness.workOrders.set(
+        'wo-review',
+        workOrderFixture({ id: 'wo-review', ownedPaths: ['packages/review/src'] }),
+      );
+      await harness.createRun(runRecord(RUN_A_ID, ['attempt-review'], 'wo-review'));
+      await harness.holdReservation('attempt-review', { workOrderId: 'wo-review' });
+      const reviewEntry = await harness.runJournal.append(
+        laneRunConductEntry('01JB0000000000000000000004', RUN_A_ID, 'gating', NOW),
+      );
+      expect(reviewEntry.outcome).toBe('appended');
+      return harness;
+    }
+
+    const single = await deferredHarness();
+    const singleList = vi.spyOn(single.runRepo, 'list');
+    expect(await single.adapter.reserveFirst(firstReservationRequest())).toEqual({
+      outcome: 'no-capacity',
+      blockedBy: { runIds: [RUN_A_ID], attemptIds: [] },
+    });
+    expect(singleList).toHaveBeenCalledTimes(1);
+
+    const group = await deferredHarness();
+    const groupList = vi.spyOn(group.runRepo, 'list');
+    expect(await reserveFirstGroup(group.adapter, groupReservationRequest())).toEqual({
+      outcome: 'no-capacity',
+      blockedBy: { runIds: [RUN_A_ID], attemptIds: [] },
+    });
+    expect(groupList).toHaveBeenCalledTimes(1);
+    expect(group.reserveCalls).toHaveLength(0);
   });
 });
