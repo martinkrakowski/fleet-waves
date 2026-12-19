@@ -703,6 +703,30 @@ describe('early oversize park after collect', () => {
     );
   });
 
+  it('parks when the brief alone exceeds the prompt cap, whatever the diff size', async () => {
+    // A negative room is never clamped to zero: an empty diff (0 bytes) and a one-byte diff both park.
+    const cases: [string, ReviewEmbedLimits, number][] = [
+      ['opencode prompt cap', limitsOf({ role: 'reviewer', seats: [OCM] }), 125_000],
+      ['CLI whole-prompt cap', limitsOf({ role: 'reviewer', seats: [CLI] }), 120_000],
+    ];
+    for (const [label, limits, briefBytes] of cases) {
+      for (const patchBytes of [0, 1]) {
+        const { harness, result } = await collectWith({ facts: factsFake(patchBytes).port, limits, briefBytes });
+        expect(result, `${label} with a ${patchBytes}-byte diff`).toEqual({
+          outcome: 'parked',
+          reason: 'diff-too-large',
+          qualifier: null,
+        });
+        expect((await collectResultOf(harness))?.detail, label).toBe(
+          `p${patchBytes}-g0-b${briefBytes}-l0-reviewer`,
+        );
+      }
+    }
+    // A seat with room left for the diff still passes an empty diff: only a negative room parks it.
+    const roomy = await collectWith({ facts: factsFake(0).port, limits: limitsOf({ role: 'reviewer', seats: [OCM] }), briefBytes: 8 });
+    expect(roomy.result).toMatchObject(COLLECTED);
+  });
+
   it('reports generated barrel bytes without subtracting them', async () => {
     const { harness, result } = await collectWith({
       facts: factsFake(200_000, 150_000).port,

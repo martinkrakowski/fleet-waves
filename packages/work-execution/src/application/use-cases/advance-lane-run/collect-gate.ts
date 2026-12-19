@@ -266,13 +266,15 @@ function oversizeDetail(
 
 /** What one role can take of a head: the largest diff any of its seats embeds, given the brief it carries. */
 function roleDiffCapacity(role: ReviewRoleEmbedLimits, briefBytes: number): number {
-  let best = 0;
+  let best = Number.NEGATIVE_INFINITY;
   for (const seat of role.seats) {
     const promptRoom = seat.promptBytes === null ? Infinity : seat.promptBytes - briefBytes - REVIEW_PROMPT_FRAMING_RESERVE_BYTES;
     const capacity = Math.min(seat.diffBytes ?? Infinity, promptRoom);
     best = Math.max(best, capacity);
   }
-  return Math.max(0, best);
+  // Never clamped at zero: a brief that alone exceeds a prompt cap leaves a negative room, and then even an empty
+  // diff does not fit (patch 0 is above a negative capacity).
+  return best;
 }
 
 /** The UTF-8 length of the frozen brief a brief-check prompt carries, or null when it cannot be read and verified. */
