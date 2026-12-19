@@ -21,7 +21,7 @@ import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunSta
 import { parseStopReason, MODEL_REFUSAL_CLASSES } from '../../../domain/value-objects/StopReason.vo.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import type { AdvanceStepContext, AdvanceStepRefusal, GatheredLaneRunFacts } from './step-context.js';
-import { appendConduct, appendRunIntent, appendRunResult, ceilingPark, performPark, refusedResult, saveOrRefuse } from './step-context.js';
+import { appendConduct, appendRunIntent, appendRunResult, ceilingPark, performPark, recordProviderRefusal, refusedResult, saveOrRefuse } from './step-context.js';
 import { manifestExpectedArtifacts, manifestPositiveInteger, manifestTimeLimitSeconds, classifyCollectManifestRead, frozenManifestUnreadableRetryOf, FROZEN_MANIFEST_UNREADABLE_DETAIL } from './frozen-manifest.js';
 import { performFixPrepare } from './review-fix.js';
 import { parkSpentOneWayKey } from './merge.js';
@@ -970,6 +970,8 @@ async function dispatchPastEndpointGate(
   if (resultRefusal !== null) {
     return refusedResult(resultRefusal);
   }
+  // A provider's closed refusal code (billing, auth, rate limit) rides on its own advisory key, so the park names it.
+  await recordProviderRefusal(ctx, request, dispatched.reason);
   // GB3a/GB3c: a refused dispatch whose attempt is a fix seat or a round-0
   // pivot seat and whose detail is a dirty-worktree detail cancels the attempt
   // and hands the worktree UNCHANGED to the next seat — nothing is preserved,
