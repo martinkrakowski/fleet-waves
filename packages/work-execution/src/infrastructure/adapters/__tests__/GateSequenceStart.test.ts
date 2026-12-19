@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import type { CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { DetachedGateJobs, gateResultMacValid } from '../DetachedGateJobs.helper.js';
 import {
   sequenceStartArgs,
@@ -170,6 +171,32 @@ describe('GateSequence start', () => {
     expect(await waitEnded()).toMatch(/^refused \d+ 1$/);
     expect(existsSync(dirOf(1))).toBe(false);
   }, 20_000);
+
+  it('starts from a clean set of variables: an inherited variable of our own names never reaches a command', async () => {
+    const names = ['key', 'k', 'kk', '_key', ...Array.from({ length: 21 }, (_, i) => `k${String(i)}`)];
+    const placeholder = 'PLACEHOLDER-' + hex();
+    const seen = join(base, 'env');
+    const commands = [command(0, `tr '\\000' '\\n' < /proc/$$/environ > "${seen}"`), command(1, 'true')];
+    // The start process itself runs with every one of these names exported.
+    const inherited: Record<string, string> = { PATH: process.env['PATH'] ?? '/usr/bin:/bin' };
+    for (const name of names) {
+      inherited[name] = placeholder;
+    }
+    const inner = new LocalExecutor();
+    const exporting = new DetachedGateJobs(
+      { run: (argv: readonly string[], options?: object) => inner.run(argv, { ...options, env: inherited }) } as unknown as CommandExecutorPort,
+      { root, ptraceScopeFile: ptrace },
+    );
+    await exporting.startSequence(request(commands));
+    expect(await waitEnded()).toMatch(/^done \d+ 2$/);
+    const text = readFileSync(seen, 'utf8');
+    expect(text.length).toBeGreaterThan(10);
+    expect(text.includes(placeholder)).toBe(false);
+    for (const name of names) {
+      expect(text.split('\n').some((line) => line.startsWith(`${name}=`)), name).toBe(false);
+    }
+    expect(text.includes(commands[0]?.key ?? 'x')).toBe(false);
+  }, 30_000);
 
   it('keeps every key off argv, the environment, the files, the process listing and every descriptor a command can read', async () => {
     const seen = join(base, 'seen');

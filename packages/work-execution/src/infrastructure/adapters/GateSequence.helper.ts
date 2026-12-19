@@ -47,6 +47,28 @@ has() { [ -f "$1" ] && [ ! -L "$1" ]; }
 # trailing newline is lost).
 marker_is() { has "$1" || return 1; _mw=$(printf '%s\n' "$2" | wc -c); _mz=$(wc -c < "$1" 2>/dev/null) || return 1; [ "$_mw" = "$_mz" ] || return 1; printf '%s\n' "$2" | cmp -s - "$1"; }
 any() { [ -e "$1" ] || [ -L "$1" ]; }
+# plan_read FILE: the whole shape of a plan, one line "<n> <head> <runid> <worktree>" (n 1 to 20, hex head, a run id,
+# a worktree); sets PN. Anything else, including a count alone, is refused.
+plan_read() {
+  _pp=$(marker "$1") || return 1
+  [ -n "$_pp" ] && [ "$(printf %s "$_pp" | wc -l)" -eq 0 ] || return 1
+  set -f; set -- $_pp; set +f
+  [ "$#" -ge 4 ] || return 1
+  case $1 in ''|*[!0-9]*) return 1;; esac
+  [ "$1" -ge 1 ] && [ "$1" -le 20 ] || return 1
+  case $2 in ''|*[!0-9a-f]*) return 1;; esac
+  [ "$(printf %s "$2" | wc -c)" -ge 40 ] || return 1
+  PN=$1
+}
+`;
+
+/**
+ * Every script starts from a clean set of variables: any variable of the caller's environment that carries one of
+ * our own names is unset before it is assigned (an assignment keeps an inherited export attribute; unset removes it),
+ * so nothing a key is later stored in can reach a command's environment.
+ */
+export const CLEAN_VARIABLES = String.raw`unset key k kk _key _k _pp
+_u=0; while [ "$_u" -lt 21 ]; do eval "unset k$_u"; _u=$((_u + 1)); done; unset _u
 `;
 
 /** The reserved job role of the supervisor; the existing job-reference patterns match it. */
@@ -70,7 +92,7 @@ export const SEQUENCE_DEADLINE_SLACK_SECONDS = 60;
  * installed. Arguments: job directory, limit seconds, deadline, job ref, ptrace-scope file, the MAC script, python3,
  * timeout, then the command.
  */
-export const SEQUENCE_WRAPPER_SCRIPT = String.raw`d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
+export const SEQUENCE_WRAPPER_SCRIPT = String.raw`${CLEAN_VARIABLES}d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
 exec 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-
 read key
 exec </dev/null
@@ -94,7 +116,7 @@ exit "$rc"`;
  * the keys then live only in the supervisor's own non-exported variables (memory a descendant cannot read while
  * the ptrace scope is 1 or more) and each is unset as soon as its command has been started.
  */
-export const SEQUENCE_SUPERVISOR_SCRIPT = String.raw`sdir=$1; root=$2; seq=$3; runid=$4; head=$5; n=$6; pfile=$7; tmo=$8; py3=$9
+export const SEQUENCE_SUPERVISOR_SCRIPT = String.raw`${CLEAN_VARIABLES}sdir=$1; root=$2; seq=$3; runid=$4; head=$5; n=$6; pfile=$7; tmo=$8; py3=$9
 shift 9; git=$1; wrapper=$2; shift 2
 exec 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-
 ulimit -c 0
@@ -245,7 +267,7 @@ echo "STOP $KILLED $MISMATCH $TOTLEFT"`;
  * builtin, and unsets them on every path. Prints one line: `RUNNING <start> <deadline>`, `ENDED <start> <deadline>`
  * (a re-attach to a sequence that already ended), or one refusal word.
  */
-export const SEQUENCE_START_SCRIPT = SEQUENCE_STOP_FUNCTIONS + String.raw`root=$1; seq=$2; runid=$3; head=$4; n=$5; pfile=$6; dirs=$7; sup=$8; wrapper=$9
+export const SEQUENCE_START_SCRIPT = CLEAN_VARIABLES + SEQUENCE_STOP_FUNCTIONS + String.raw`root=$1; seq=$2; runid=$3; head=$4; n=$5; pfile=$6; dirs=$7; sup=$8; wrapper=$9
 shift 9
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi

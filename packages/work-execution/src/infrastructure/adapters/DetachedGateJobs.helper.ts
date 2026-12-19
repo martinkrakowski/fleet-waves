@@ -152,8 +152,8 @@ if ! job_ok "$id"; then
       if odd "$sup/$mf"; then echo "ERROR"; exit 0; fi
     done
     sm=$(marker "$sup/meta") || { echo "ERROR"; exit 0; }
-    sp=$(marker "$sup/plan") || { echo "ERROR"; exit 0; }
-    set -f; set -- $sm; sstart=$1; sdead=$2; set -- $sp; sn=$1; set +f
+    plan_read "$sup/plan" || { echo "ERROR"; exit 0; }
+    set -f; set -- $sm; sstart=$1; sdead=$2; set +f; sn=$PN
     case "$sstart$sdead$sn$idx" in ''|*[!0-9]*) echo "ERROR"; exit 0;; esac
     [ -n "$sstart" ] && [ -n "$sdead" ] && [ -n "$sn" ] || { echo "ERROR"; exit 0; }
     [ "$sn" -le 20 ] && [ "$idx" -lt "$sn" ] || { echo "ERROR"; exit 0; }
@@ -292,8 +292,8 @@ for dir in "$root"/$prefix-*/; do
       # oddly typed marker means nothing is reported (the caller then reads each command and gets unknown); the same
       # 10 s grace for a pid file that is not written yet as the per-job read.
       if odd "$dir/pid" || odd "$dir/ended" || odd "$dir/stop"; then continue; fi
-      sm=$(marker "$dir/meta") && sp=$(marker "$dir/plan") || continue
-      set -f; set -- $sm; sstart=$1; sdead=$2; set -- $sp; sn=$1; set +f
+      sm=$(marker "$dir/meta") && plan_read "$dir/plan" || continue
+      set -f; set -- $sm; sstart=$1; sdead=$2; set +f; sn=$PN
       case "$sstart$sdead$sn" in ''|*[!0-9]*) continue;; esac
       [ "$sn" -le 20 ] || continue
       pid=; if has "$dir/pid"; then pid=$(marker "$dir/pid") || continue; fi

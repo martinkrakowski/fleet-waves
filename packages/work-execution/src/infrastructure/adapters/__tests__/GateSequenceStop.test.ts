@@ -292,7 +292,7 @@ describe('GateSequence stop', () => {
     const finished = join(root, sequenceSupervisorRef(HASH_A));
     mkdirSync(finished);
     writeFileSync(join(finished, 'meta'), `${String(old)} ${String(old + 600)} ${RUN}\n`);
-    writeFileSync(join(finished, 'plan'), '2 /wt\n');
+    writeFileSync(join(finished, 'plan'), `2 ${'ab'.repeat(20)} ${RUN} /wt\n`);
     writeFileSync(join(finished, 'pid'), '999999\n');
     writeFileSync(join(finished, 'ended'), `done ${String(old + 100)} 2\n`);
 
@@ -320,7 +320,7 @@ describe('GateSequence stop', () => {
     const dir = join(root, sequenceSupervisorRef(HASH_A));
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'meta'), `${String(nowSec() - 30)} ${String(nowSec() + 600)} ${RUN}\n`);
-    writeFileSync(join(dir, 'plan'), '3 /wt\n');
+    writeFileSync(join(dir, 'plan'), `3 ${'ab'.repeat(20)} ${RUN} /wt\n`);
     writeFileSync(join(dir, 'pid'), '999999\n');
     const result = await jobs.poll({
       jobRef: `${HASH_A}-c1`,
