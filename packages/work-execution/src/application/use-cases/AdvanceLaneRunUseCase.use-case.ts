@@ -36,6 +36,7 @@
  * one branch in `performDecision`.
  */
 
+import type { ParkCausesReader } from '../../domain/park-causes.js';
 import type {
   AdvanceLaneRunPort,
   AdvanceLaneRunRefusal,
@@ -154,6 +155,8 @@ export interface TargetedGateRerunPort {
 }
 
 export interface AdvanceLaneRunDependencies {
+  /** Reads a park's causes from the run's journal for the notice; optional so unwired callers keep today's notice (no causes). */
+  readonly parkCauses?: ParkCausesReader;
   readonly runRepo: LaneRunRepositoryPort;
   readonly runJournal: LaneRunJournalPort;
   readonly attemptRepo: AttemptRepositoryPort;

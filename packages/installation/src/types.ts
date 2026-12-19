@@ -474,6 +474,8 @@ export interface ConductorOrchestratorTickPolicy {
   readonly timeoutMinutes?: number;
   readonly keepDays?: number;
   readonly scratch?: ConductorOrchestratorTickScratch;
+  /** Absolute normalised directory holding operator-owned tick facts; absent means none. */
+  readonly operatorDir?: string;
 }
 
 /**
@@ -496,6 +498,12 @@ export interface ConductorPolicy {
    * feature is off. Its seat's model must differ from every reviewer seat's model.
    */
   readonly escalationSeat?: string;
+  /** Whether automatic escalation triage is enabled; absent means off. */
+  readonly escalationTriage?: 'off' | 'on';
+  /** Maximum escalation spend in USD; absent or null means no cap. */
+  readonly escalationCostCapUsd?: number | null;
+  /** Automatic landing classes, at most two distinct entries; absent means none. */
+  readonly autoLandClasses?: readonly ('tier-1' | 'tier-2')[];
   /**
    * CB41: how many CI-fix rounds a run gets when its required CI fails only on non-test quality
    * checks after its review rounds are spent; 0..2, default 1, independent of the review rounds.
@@ -611,6 +619,8 @@ export interface ResolvedConductorOrchestratorTickPolicy {
   readonly timeoutMinutes: number;
   readonly keepDays: number;
   readonly scratch: Readonly<Partial<Record<ConductorOrchestratorTickTool, ConductorOrchestratorTickScratchEntry>>>;
+  /** Null when no operator-owned tick directory is configured. */
+  readonly operatorDir: string | null;
 }
 
 /** The effective conductor policy: every field present (`resolveConductorPolicy`). */
@@ -621,6 +631,12 @@ export interface ResolvedConductorPolicy {
   readonly fixNoProgressCapMinutes: number;
   readonly reviewSeatUnavailableWindowMinutes: number;
   readonly premergeMode: ConductorPremergeMode;
+  /** Whether automatic escalation triage is enabled (default off). */
+  readonly escalationTriage: 'off' | 'on';
+  /** Maximum escalation spend in USD (default null, no cap). */
+  readonly escalationCostCapUsd: number | null;
+  /** Automatic landing classes (default empty). */
+  readonly autoLandClasses: readonly ('tier-1' | 'tier-2')[];
   /** CB41: the CI-fix round budget (0..2, default 1). */
   readonly ciFixRounds: number;
   /** The seat-unavailable park cap (1..20, default 3). */

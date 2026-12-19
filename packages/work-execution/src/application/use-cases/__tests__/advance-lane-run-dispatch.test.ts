@@ -809,6 +809,32 @@ describe('AdvanceLaneRunUseCase dispatch, prepare and cancel acts (K4-5)', () =>
     );
   });
 
+  it.each(['provider-billing', 'provider-auth', 'rate-limit'])(
+    'journals the closed provider code %s of a refused start on a park-label key, beside the dispatch refusal',
+    async (code) => {
+      const harness = await makeHarness(runRecord(), [attemptFixture()]);
+      harness.setDispatchAnswer(async () => ({ outcome: 'runner-unavailable', reason: code }));
+      await admit(harness, 'attempt-example-1');
+      expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'dispatch' });
+      const entries = await harness.runJournal.listForRun(RUN_ID);
+      const provider = entries.filter((entry) => entry.reasonCode === 'provider-refused');
+      expect(provider).toHaveLength(1);
+      expect(provider[0]).toMatchObject({ kind: 'result', outcome: 'completed', detail: code });
+      expect(provider[0]?.key).toMatch(/\/park-label\//);
+      expect(entries).toContainEqual(expect.objectContaining({ kind: 'result', outcome: 'refused', reasonCode: 'dispatch-refused' }));
+    },
+  );
+
+  it('journals no provider refusal for any other refusal text, never echoing it', async () => {
+    const harness = await makeHarness(runRecord(), [attemptFixture()]);
+    harness.setDispatchAnswer(async () => ({ outcome: 'runner-unavailable', reason: 'provider-billing: Your credit balance is too low' }));
+    await admit(harness, 'attempt-example-1');
+    await advance(harness);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries.filter((entry) => entry.reasonCode === 'provider-refused')).toEqual([]);
+    expect(JSON.stringify(entries)).not.toContain('credit balance');
+  });
+
   it('test 7: a frozen manifest without stepLimit refuses the dispatch inputs and never calls the runner', async () => {
     const harness = await makeHarness(runRecord(), [attemptFixture()]);
     await harness.setManifest(JSON.stringify({ timeLimitSeconds: 2700 }));

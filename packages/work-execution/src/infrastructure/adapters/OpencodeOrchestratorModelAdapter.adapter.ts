@@ -27,9 +27,15 @@ import type {
   OrchestratorModelPort,
   OrchestratorModelResult,
   OrchestratorModelUnavailableReason,
-  OrchestratorModelUsage,
 } from '../../application/ports/out/OrchestratorModelPort.out-port.js';
 import { buildRunnerEnv, defaultOcmRunPath } from './ExecutionRunnerAdapter.adapter.js';
+import {
+  callBudgetMs,
+  leaseScratchDirectory,
+  runWithinDeadline,
+  scratchDirectoryRefusal,
+  type ScratchLease,
+} from './OrchestratorModelDeadline.helper.js';
 
 /** The only opencode agent names an orchestrator tick may ask. */
 export const ORCHESTRATOR_OPENCODE_AGENTS = ['orchestrator-tick'] as const;
@@ -44,12 +50,21 @@ export const ORCHESTRATOR_OPENCODE_PROMPT =
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/:#@-]{0,127}$/;
 const COMMAND_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const QUOTA_PATTERN = /(?:^|\D)(?:402|429)(?:\D|$)/;
+/**
+ * A quota condition on a failed run's stderr: an HTTP status named as one (`status 429`, `HTTP/1.1 402`,
+ * `code: 429`, `error 429`) or its standard reason phrase. A bare number is never one: `took 429 ms` or a port
+ * named 4290 says nothing about the provider.
+ */
+const STDERR_QUOTA_STATUS =
+  /\b(?:status(?: code)?|http(?:\/\d(?:\.\d)?)?|code|error)\b[ :=#"']{0,4}(?:402|429)\b|\b(?:402 payment required|429 too many requests)\b/i;
 const TOOL_EVENT_TYPES = new Set(['tool', 'tool_use', 'tool_call', 'tool-call', 'execute']);
 const TEXT_EVENT_TYPES = new Set(['text']);
 const QUOTA_STATUS_KEYS = new Set(['status', 'statusCode', 'status_code', 'httpStatus', 'code']);
 const INPUT_TOKEN_KEYS = ['inputTokens', 'input_tokens', 'promptTokens', 'prompt_tokens', 'input'];
 const OUTPUT_TOKEN_KEYS = ['outputTokens', 'output_tokens', 'completionTokens', 'completion_tokens', 'output'];
 const COST_KEYS = ['costUsd', 'cost_usd', 'cost'];
+/** ssh's own failure exit: the lane host was never reached or the connection broke. */
+const SSH_FAILURE_EXIT = 255;
 const AGENT_LIST_RETRIES = 3;
 const AGENT_LIST_RETRY_SLEEP_MS = 3_000;
 const MAX_AGENT_LIST_ROWS = 1_000;
@@ -64,8 +79,6 @@ const MAX_ANSWER_BYTES = 1024 * 1024;
 /** Event lines one run may hold. */
 const MAX_EVENT_LINES = 100_000;
 
-/** Scratch directories with an ask in flight. */
-const activeScratchDirectories = new Set<string>();
 
 /** The lane-runner host fields used to address an orchestrator tick. */
 export interface OpencodeOrchestratorHost {
@@ -129,11 +142,19 @@ interface ResolvedOptions {
   readonly sleep: (ms: number) => Promise<void>;
 }
 
+/** One usage field summed over the steps of a run; unknown as soon as one step lacks it. */
+interface UsageSum {
+  total: number;
+  missing: boolean;
+}
+
 interface StreamState {
   readonly texts: string[];
-  inputTokens: number | null;
-  outputTokens: number | null;
-  costUsd: number | null;
+  /** The number of events that carried usage: each is one step. */
+  usageSteps: number;
+  readonly inputSum: UsageSum;
+  readonly outputSum: UsageSum;
+  readonly costSum: UsageSum;
   quota: boolean;
   unsafeTool: boolean;
 }
@@ -172,11 +193,12 @@ function validatedModel(value: unknown): string {
 }
 
 function validatedScratchDir(value: unknown): string {
-  const scratchDir = requiredText(value, 'scratchDir');
-  if (!path.isAbsolute(scratchDir)) {
-    throw new Error('scratchDir must be absolute');
+  // Exactly its own normalised absolute form: one directory, one spelling, one lease. Never repaired.
+  const refusal = scratchDirectoryRefusal(value);
+  if (refusal !== null) {
+    throw new Error(`scratchDir: ${refusal}`);
   }
-  return path.resolve(scratchDir);
+  return value as string;
 }
 
 function validatedTransport(value: unknown): 'local' | 'ssh' {
@@ -371,22 +393,36 @@ function firstNumber(record: Record<string, unknown>, keys: readonly string[]): 
   return null;
 }
 
-function usageFromContainer(value: unknown): OrchestratorModelUsage | null {
-  if (!isPlainRecord(value)) return null;
-  return {
-    inputTokens: firstNumber(value, INPUT_TOKEN_KEYS),
-    outputTokens: firstNumber(value, OUTPUT_TOKEN_KEYS),
-    costUsd: firstNumber(value, COST_KEYS),
-    durationMs: 0,
-  };
+/** The first usage number any container of one event carries for the given keys. */
+function firstContainerNumber(containers: readonly unknown[], keys: readonly string[]): number | null {
+  for (const container of containers) {
+    if (!isPlainRecord(container)) continue;
+    const value = firstNumber(container, keys);
+    if (value !== null) return value;
+  }
+  return null;
 }
 
-function mergeUsage(state: StreamState, usage: OrchestratorModelUsage): void {
-  if (state.inputTokens === null && usage.inputTokens !== null) state.inputTokens = usage.inputTokens;
-  if (state.outputTokens === null && usage.outputTokens !== null) state.outputTokens = usage.outputTokens;
-  if (state.costUsd === null && usage.costUsd !== null) state.costUsd = usage.costUsd;
+function addToSum(sum: UsageSum, value: number | null): void {
+  if (value === null) {
+    sum.missing = true;
+    return;
+  }
+  sum.total += value;
 }
 
+/** Whether the event closes a step: its usage, even an empty one, is that step's. */
+function isStepFinish(record: Record<string, unknown>): boolean {
+  const part = isPlainRecord(record['part']) ? record['part'] : null;
+  const types = [record['type'], part?.['type']];
+  return types.includes('step_finish') || types.includes('step-finish');
+}
+
+/**
+ * One event's usage is one step: its containers describe the same step, so each field is read once per event,
+ * and the steps are summed. Every finished step counts, with or without usage; a step that lacks a field
+ * makes that field unknown for the whole run.
+ */
 function readEventUsage(record: Record<string, unknown>, state: StreamState): void {
   const part = isPlainRecord(record['part']) ? record['part'] : null;
   const containers: unknown[] = [
@@ -397,10 +433,18 @@ function readEventUsage(record: Record<string, unknown>, state: StreamState): vo
     record,
     part,
   ];
-  for (const container of containers) {
-    const usage = usageFromContainer(container);
-    if (usage !== null) mergeUsage(state, usage);
-  }
+  const input = firstContainerNumber(containers, INPUT_TOKEN_KEYS);
+  const output = firstContainerNumber(containers, OUTPUT_TOKEN_KEYS);
+  const cost = firstContainerNumber(containers, COST_KEYS);
+  if (input === null && output === null && cost === null && !isStepFinish(record)) return;
+  state.usageSteps += 1;
+  addToSum(state.inputSum, input);
+  addToSum(state.outputSum, output);
+  addToSum(state.costSum, cost);
+}
+
+function summedUsage(sum: UsageSum, steps: number): number | null {
+  return steps === 0 || sum.missing ? null : sum.total;
 }
 
 function textValues(record: Record<string, unknown>): readonly string[] {
@@ -533,9 +577,10 @@ function applyEvent(record: Record<string, unknown>, state: StreamState, expecte
 function parseEventStream(stdout: string, expectedSnapshotPath: string): StreamParse {
   const state: StreamState = {
     texts: [],
-    inputTokens: null,
-    outputTokens: null,
-    costUsd: null,
+    usageSteps: 0,
+    inputSum: { total: 0, missing: false },
+    outputSum: { total: 0, missing: false },
+    costSum: { total: 0, missing: false },
     quota: false,
     unsafeTool: false,
   };
@@ -567,6 +612,8 @@ function unavailable(
 export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
   readonly seatId: string;
   private readonly options: ResolvedOptions;
+  /** The hold of the call in flight; at most one call per scratch directory runs, so there is one. */
+  private lease: ScratchLease | null = null;
 
   constructor(options: OpencodeOrchestratorModelAdapterOptions) {
     this.options = resolveOptions(options);
@@ -579,17 +626,20 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
     snapshotText: string;
     timeoutMs: number;
   }): Promise<OrchestratorModelResult> {
-    const scratchDir = this.options.scratchDir;
-    if (activeScratchDirectories.has(scratchDir)) {
+    // Held until the call has answered AND every step it started has settled: a late writer or run must
+    // never overlap a second call in the same scratch directory. Refused at once, nothing started.
+    const lease = leaseScratchDirectory(`opencode:${this.options.host.transport === 'ssh' ? this.options.host.sshAlias : 'local'}`, this.options.scratchDir);
+    if (lease === null) {
       return unavailable(this.seatId, 'transport');
     }
-    activeScratchDirectories.add(scratchDir);
+    this.lease = lease;
     try {
       return await this.askGuarded(request);
     } catch {
-      return unavailable(this.seatId, 'refused');
+      // An unexpected failure before a result is a transport failure, as on the agy port.
+      return unavailable(this.seatId, 'transport');
     } finally {
-      activeScratchDirectories.delete(scratchDir);
+      lease.finish();
     }
   }
 
@@ -602,18 +652,34 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
     if (typeof request.prompt !== 'string' || typeof request.snapshotText !== 'string') {
       return unavailable(this.seatId, 'refused');
     }
-    const refusal = await this.agentRefusal();
+    // One deadline for the whole call: the agent-list reads, their retry waits and the run share it.
+    const budget = callBudgetMs(request.timeoutMs, this.options.timeoutMs);
+    if (budget === null) {
+      // A bound that is present but cannot be kept: a timeout at once, nothing started.
+      return unavailable(this.seatId, 'timeout');
+    }
+    const deadline = Date.now() + budget;
+    const refusal = await this.agentRefusal(deadline);
     if (refusal !== null) return refusal;
+    const written = await this.writeWithinDeadline(request, deadline);
+    if (written !== null) return written;
+    const startedAt = Date.now();
+    let result: CommandRunResult;
     try {
-      await this.options.writeSnapshot(
-        this.options.scratchDir,
-        `${request.prompt}\n\n${request.snapshotText}`,
+      const ran = await runWithinDeadline(
+        deadline,
+        () => this.options.executor.run(this.argv(), this.runOptions(deadline - Date.now())),
+        this.lease,
       );
+      // An executor that ignores its own timeout is still bound by the deadline.
+      result =
+        ran.kind === 'done'
+          ? ran.value
+          : { exitCode: null, signal: null, stdout: '', stderr: '', errorCode: 'timeout' };
     } catch {
+      // An executor that throws never ran the command.
       return unavailable(this.seatId, 'transport');
     }
-    const startedAt = Date.now();
-    const result = await this.options.executor.run(this.argv(), this.runOptions(request.timeoutMs));
     const durationMs = Math.max(0, Date.now() - startedAt);
     return this.classifyResult(result, durationMs);
   }
@@ -623,35 +689,31 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
    * `read`. An empty list from a cold server is asked again (up to 3 more times); a list that cannot be read is
    * `transport`, anything else is `refused`. Nothing is written or run when this refuses.
    */
-  private async agentRefusal(): Promise<OrchestratorModelResult | null> {
+  private async agentRefusal(deadline: number): Promise<OrchestratorModelResult | null> {
     for (let attempt = 0; ; attempt += 1) {
-      const read = await this.readAgentList();
+      const read = await this.readAgentList(deadline);
       if (read.kind === 'failed') return unavailable(this.seatId, read.reason);
       const body = read.body;
       const rows = agentRowsOf(body);
       if (rows !== null && rows.length === 0 && attempt < AGENT_LIST_RETRIES) {
-        await this.options.sleep(AGENT_LIST_RETRY_SLEEP_MS);
+        if (deadline - Date.now() <= AGENT_LIST_RETRY_SLEEP_MS) return unavailable(this.seatId, 'timeout');
+        const slept = await runWithinDeadline(deadline, () => this.options.sleep(AGENT_LIST_RETRY_SLEEP_MS), this.lease);
+        if (slept.kind === 'expired') return unavailable(this.seatId, 'timeout');
         continue;
       }
       return judgeAgent(body, this.options.agent) === 'read-only' ? null : unavailable(this.seatId, 'refused');
     }
   }
 
-  /** One bounded read of the agent list: it may not take longer than the tick's own budget. */
-  private async readAgentList(): Promise<
+  /** One bounded read of the agent list: it may not take longer than what is left of the call's deadline. */
+  private async readAgentList(deadline: number): Promise<
     { readonly kind: 'read'; readonly body: unknown } | { readonly kind: 'failed'; readonly reason: 'timeout' | 'transport' }
   > {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const expired = new Promise<'expired'>((resolve) => {
-      timer = setTimeout(() => resolve('expired'), this.options.timeoutMs);
-    });
     try {
-      const outcome = await Promise.race([this.options.readAgents(this.options.scratchDir), expired]);
-      return outcome === 'expired' ? { kind: 'failed', reason: 'timeout' } : { kind: 'read', body: outcome };
+      const read = await runWithinDeadline(deadline, () => this.options.readAgents(this.options.scratchDir), this.lease);
+      return read.kind === 'expired' ? { kind: 'failed', reason: 'timeout' } : { kind: 'read', body: read.value };
     } catch {
       return { kind: 'failed', reason: 'transport' };
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
     }
   }
 
@@ -670,7 +732,25 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
     ];
   }
 
-  private runOptions(requestTimeoutMs: number): CommandRunOptions {
+  /** Write the snapshot inside the call's deadline; null when it is written, else the unavailable result. */
+  private async writeWithinDeadline(
+    request: { readonly prompt: string; readonly snapshotText: string },
+    deadline: number,
+  ): Promise<OrchestratorModelResult | null> {
+    try {
+      const written = await runWithinDeadline(
+        deadline,
+        () => this.options.writeSnapshot(this.options.scratchDir, `${request.prompt}\n\n${request.snapshotText}`),
+        this.lease,
+      );
+      return written.kind === 'expired' ? unavailable(this.seatId, 'timeout') : null;
+    } catch {
+      return unavailable(this.seatId, 'transport');
+    }
+  }
+
+  /** The run's options; the timeout is what is left of the call's deadline. */
+  private runOptions(remainingMs: number): CommandRunOptions {
     const overrides: Record<string, string> = {
       OCM_HOST: this.options.host.transport === 'ssh' ? this.options.host.sshAlias : '',
       OCM_REMOTE_PORT: String(this.options.host.remotePort),
@@ -681,14 +761,9 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
     const env = buildRunnerEnv(overrides, { transport: this.options.host.transport }) as Readonly<
       Record<string, string>
     >;
-    const requestedTimeout = numberOrNull(requestTimeoutMs);
-    const timeoutMs =
-      requestedTimeout === null || requestedTimeout === 0
-        ? this.options.timeoutMs
-        : Math.min(requestedTimeout, this.options.timeoutMs);
     return {
       env,
-      timeoutMs,
+      timeoutMs: Math.max(1, Math.floor(remainingMs)),
       maxBufferBytes: COMMAND_MAX_BUFFER_BYTES,
     };
   }
@@ -698,8 +773,9 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
       if (result.errorCode === 'timeout') return unavailable(this.seatId, 'timeout');
       return this.classifyNoExitCode(result, durationMs);
     }
-    if (result.exitCode === 75) return unavailable(this.seatId, 'transport');
-    if (result.exitCode === 402 || result.exitCode === 429 || QUOTA_PATTERN.test(result.stderr)) {
+    if (result.exitCode === 75 || result.exitCode === SSH_FAILURE_EXIT) return unavailable(this.seatId, 'transport');
+    // A quota status on stderr counts only on a failed run: a clean exit with such text is not a quota failure.
+    if (result.exitCode !== 0 && STDERR_QUOTA_STATUS.test(result.stderr)) {
       return unavailable(this.seatId, 'quota');
     }
     const parsed =
@@ -710,7 +786,10 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
   }
 
   private classifyNoExitCode(result: CommandRunResult, durationMs: number): OrchestratorModelResult {
-    if (QUOTA_PATTERN.test(result.stderr)) return unavailable(this.seatId, 'quota');
+    if (result.errorCode === 'spawn-error') return unavailable(this.seatId, 'transport');
+    if (STDERR_QUOTA_STATUS.test(result.stderr)) return unavailable(this.seatId, 'quota');
+    // No exit status and no typed cause (and not an output overflow): the transport broke.
+    if (result.errorCode !== 'max-buffer') return unavailable(this.seatId, 'transport');
     const parsed =
       result.stdout.trim() === ''
         ? null
@@ -741,9 +820,9 @@ export class OpencodeOrchestratorModelAdapter implements OrchestratorModelPort {
       seatId: this.seatId,
       text,
       usage: {
-        inputTokens: state.inputTokens,
-        outputTokens: state.outputTokens,
-        costUsd: state.costUsd,
+        inputTokens: summedUsage(state.inputSum, state.usageSteps),
+        outputTokens: summedUsage(state.outputSum, state.usageSteps),
+        costUsd: summedUsage(state.costSum, state.usageSteps),
         durationMs,
       },
     };

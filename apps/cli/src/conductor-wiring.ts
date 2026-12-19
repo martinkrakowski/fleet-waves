@@ -48,6 +48,7 @@ import {
   type RunConductorPassPort,
   type StartLaneRunPort,
   type WorkOrderRepositoryAdapter,
+  parkCausesOf,
 } from '@fleet/work-execution';
 
 import { isSameModelFamily, underlyingModelFamily, EvidenceArchiveAdapter } from '@fleet/evidence-and-acceptance';
@@ -415,6 +416,7 @@ export function buildLiveConductorDriver(
   // PF3: each port below runs its calls in a named phase of the pass timing.
   const passRecorder = new PassPhaseRecorder();
   const advance = new AdvanceLaneRunUseCase({
+    parkCauses: (entries, runId, round) => parkCausesOf(entries, runId, round, types.isProxy),
     runRepo: conductor.laneRunRepository,
     runJournal: passRunJournal,
     attemptRepo: execution.attemptRepository,
@@ -635,6 +637,7 @@ export function buildDryRunConductorDriver(
     attemptRepo: stores.attemptRepo,
   });
   const advance = new AdvanceLaneRunUseCase({
+    parkCauses: (entries, runId, round) => parkCausesOf(entries, runId, round, types.isProxy),
     runRepo: stores.runRepo,
     runJournal: stores.runJournal,
     attemptRepo: stores.attemptRepo,
