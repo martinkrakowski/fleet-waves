@@ -619,6 +619,11 @@ export interface LaneRunFacts {
    * (see `AcceptanceFacts.slowGateRetry`). Read in `accepting` only.
    */
   readonly slowGateRetry?: number | null;
+  /**
+   * An accept that ended `acceptance-unknown` at this head: the accept retry ordinal of a new acceptance (once
+   * automatically before the first park, once more per operator resume), or null/absent when none is due.
+   */
+  readonly acceptUnknownRetry?: number | null;
   /** CB21: in `accepting`, the next eligible reviewer seat for a second code review at this head (an unused seat of another model family); absent or not ok reads as none. */
   readonly secondReviewSeat?: LaneRunSeatFact;
   /** `CiStatePort` at `head12` (PC/K6). */
@@ -1615,6 +1620,21 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       }
       // SLOWGATE: the slow gate phase may owe one more run of its failed commands (or a retry after an
       // infrastructure answer) before the head is rejected or parked; the fact is set only when it does.
+      const retryAccept = (ordinal: unknown): LaneRunDecision | null => {
+        const attempt = facts.attempt;
+        if (attempt === null || typeof ordinal !== 'number' || !Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > LANE_RUN_MAX_RETRY) {
+          return null;
+        }
+        return act({
+          step: 'accept',
+          round: attempt.round,
+          seatIndex: attempt.seatIndex,
+          head12: facts.head12,
+          retry: ordinal,
+          attemptOrdinal: null,
+        });
+      };
+      const unknownRetry = (): LaneRunDecision | null => retryAccept(facts.acceptUnknownRetry);
       const slowRetry = (): LaneRunDecision | null => {
         const ordinal = facts.slowGateRetry;
         const attempt = facts.attempt;
@@ -1631,7 +1651,7 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         });
       };
       if (facts.acceptance === 'unknown') {
-        return park('ambiguous', 'accept');
+        return unknownRetry() ?? park('ambiguous', 'accept');
       }
       if (facts.acceptance === 'rejected') {
         // AR1: a review-blocked acceptance rejection is terminal at this head;
@@ -2078,6 +2098,38 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
           });
         }
         return park('ambiguous', 'gate');
+      }
+      // An accept that ended `acceptance-unknown` gets a new acceptance under the next accept key (once before the
+      // first park, once more per operator resume); the old result stays in the journal.
+      if (
+        facts.pendingIntent.step === 'accept' &&
+        facts.state === 'accepting' &&
+        !facts.halted &&
+        facts.stopMode === null &&
+        facts.attempt !== null &&
+        facts.pendingIntent.uncertain !== true
+      ) {
+        const parsedAccept = parseLaneRunKey(facts.pendingIntent.key);
+        const ordinal = facts.acceptUnknownRetry;
+        if (
+          parsedAccept !== null &&
+          parsedAccept.kind === 'step' &&
+          parsedAccept.step === 'accept' &&
+          parsedAccept.head12 === facts.head12 &&
+          typeof ordinal === 'number' &&
+          Number.isSafeInteger(ordinal) &&
+          ordinal >= 1 &&
+          ordinal <= LANE_RUN_MAX_RETRY
+        ) {
+          return act({
+            step: 'accept',
+            round: facts.attempt.round,
+            seatIndex: facts.attempt.seatIndex,
+            head12: facts.head12,
+            retry: ordinal,
+            attemptOrdinal: null,
+          });
+        }
       }
       // UN1: an uncertain intent (latest result `uncertain` on dispatch, push,
       // merge-enqueue or premerge) extends ambiguous and never retries: the
