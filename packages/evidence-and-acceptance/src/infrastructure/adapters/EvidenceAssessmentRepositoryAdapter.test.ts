@@ -254,6 +254,7 @@ describe('EvidenceAssessmentRepositoryAdapter parsed-snapshot reuse', () => {
   });
   afterEach(async () => {
     vi.restoreAllMocks();
+    vi.useRealTimers();
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   });
 
@@ -298,8 +299,8 @@ describe('EvidenceAssessmentRepositoryAdapter parsed-snapshot reuse', () => {
     const other = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, deltaAppend: false });
     await adapter.saveAssessment(rec('a1', 1));
     const file = path.join(dir, 'assessments.json');
-    const old = new Date(Date.now() - 60_000);
-    await fs.utimes(file, old, old);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 60_000);
     expect((await adapter.findAssessmentById('a1'))?.revision).toBe(1);
     const probe = await fs.open(file, 'r');
     const handleReads = vi.spyOn(Object.getPrototypeOf(probe) as { readFile: () => Promise<Buffer> }, 'readFile');
@@ -311,6 +312,35 @@ describe('EvidenceAssessmentRepositoryAdapter parsed-snapshot reuse', () => {
     handleReads.mockRestore();
     await other.saveAssessment(rec('a1', 2));
     expect((await adapter.findAssessmentById('a1'))?.revision).toBe(2);
+  });
+
+  it('a save reads the file under the lock instead of trusting a settled identity', async () => {
+    const adapter = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, deltaAppend: false });
+    await adapter.saveAssessment(rec('a1', 1));
+    const file = path.join(dir, 'assessments.json');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 60_000);
+      expect((await adapter.findAssessmentById('a1'))?.revision).toBe(1);
+      const probe = await fs.open(file, 'r');
+      const settledIdentity = await probe.stat({ bigint: true });
+      const proto = Object.getPrototypeOf(probe) as { stat: (options?: { bigint?: boolean }) => Promise<unknown> };
+      await probe.close();
+      const records = JSON.parse(await fs.readFile(file, 'utf8')) as EvidenceAssessmentRecord[];
+      records.push(rec('a2', 1));
+      await fs.writeFile(file, `${JSON.stringify(records, null, 2)}\n`, 'utf8');
+      const realStat = proto.stat;
+      vi.spyOn(proto, 'stat').mockImplementation(function (this: unknown, options?: { bigint?: boolean }) {
+        return options?.bigint === true ? Promise.resolve(settledIdentity) : realStat.call(this, options);
+      });
+      await adapter.saveAssessment(rec('a1', 2));
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+    const after = JSON.parse(await fs.readFile(file, 'utf8')) as EvidenceAssessmentRecord[];
+    expect(after.map((record) => record.id).sort()).toEqual(['a1', 'a2']);
+    expect(after.find((record) => record.id === 'a1')?.revision).toBe(2);
   });
 
   it('a save builds on a record another process wrote after this one last read', async () => {
