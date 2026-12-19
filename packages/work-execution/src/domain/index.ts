@@ -39,6 +39,7 @@ export * from "./execution-records.js";
 export * from "./expand-contract-check.js";
 export * from "./failure-classification.js";
 export * from "./fan-out.js";
+export * from "./fan-out-plan.js";
 export * from "./feature-progress.js";
 export * from "./fence-token.js";
 export * from "./forge-credential.js";
