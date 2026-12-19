@@ -202,6 +202,35 @@ export function driverUnitEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   return out;
 }
 
+/** The host gate-slot settings, in the names and with the defaults `bin/gate-slot` reads. */
+const GATE_SLOT_DEFAULT_COUNT = 8;
+const GATE_SLOT_DEFAULT_LOCK_DIR = '/tmp';
+
+/** The shape the snapshot adapter accepts for the lock directory: absolute, plain characters, no `..`. */
+const GATE_SLOT_LOCK_DIR_PATTERN = /^\/[A-Za-z0-9_@%+=:,./-]{0,255}$/;
+
+/**
+ * The host-wide gate-slot count and lock directory the sentinel reads, taken from the variables
+ * `bin/gate-slot` itself reads (`FLEET_V2_GATE_SLOTS`, default 8, and `FLEET_V2_GATE_LOCK_DIR`, default
+ * `/tmp`; an empty value is the default). `null` when either value is one `bin/gate-slot` would refuse or
+ * the adapter cannot use (a count that is not a positive integer without a leading zero, or over 64; a
+ * directory that is not an absolute plain path without `..`): the gating reading is then unknown, never ok.
+ */
+export function gateSlotSettings(
+  env: Readonly<Record<string, string | undefined>>,
+): { readonly gateSlotCount: number; readonly gateSlotLockDir: string } | null {
+  const slots = envValue(env, 'FLEET_V2_GATE_SLOTS');
+  let gateSlotCount = GATE_SLOT_DEFAULT_COUNT;
+  if (slots !== undefined) {
+    if (!/^[1-9][0-9]*$/.test(slots)) return null;
+    gateSlotCount = Number(slots);
+  }
+  if (gateSlotCount > 64) return null;
+  const gateSlotLockDir = envValue(env, 'FLEET_V2_GATE_LOCK_DIR') ?? GATE_SLOT_DEFAULT_LOCK_DIR;
+  if (!GATE_SLOT_LOCK_DIR_PATTERN.test(gateSlotLockDir) || gateSlotLockDir.includes('..')) return null;
+  return { gateSlotCount, gateSlotLockDir };
+}
+
 const BACKLOG_MAX_RECORDS = 4096;
 const BACKLOG_MAX_JOURNAL_ENTRIES = 100_000;
 const BACKLOG_MAX_JOURNAL_BYTES = 256 * 1024 * 1024;
@@ -802,6 +831,9 @@ export function composeSentinelRun(
     }
   };
   readers.defaultBranchCi = (ms) => defaultBranchCiReading(options, ms);
+  // INV1 needs the host's gate-slot settings; values `bin/gate-slot` would refuse leave only INV1 unknown.
+  const slotSettings = gateSlotSettings(env);
+  if (slotSettings === null) readers.gatingRuns = async () => unavailable;
 
   const unit = envValue(env, 'FLEET_SENTINEL_DRIVER_UNIT');
   const fsPath = envValue(env, 'FLEET_SENTINEL_WORKTREE_FS') ?? clone;
@@ -817,6 +849,7 @@ export function composeSentinelRun(
     // The clone and filesystem paths are on the gate/lane host when one is configured.
     ...(gateName === undefined ? {} : { worktreeHostName: gateName }),
     driverUnitEnv: driverUnitEnv(env),
+    ...(slotSettings ?? {}),
     readers,
   });
   const useCase = new RunInvariantChecksUseCase({
