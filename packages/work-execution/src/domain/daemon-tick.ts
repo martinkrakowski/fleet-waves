@@ -466,10 +466,14 @@ function lastServedMap(previousStatus: DaemonStatusRecord | null): Map<string, n
   return map;
 }
 
+type MergePassJob = Extract<ParsedDaemonJobId, { kind: 'merge-pass' }>;
+type ChainRefreshJob = Extract<ParsedDaemonJobId, { kind: 'chain-refresh' }>;
+type ChainSweepJob = Extract<ParsedDaemonJobId, { kind: 'chain-sweep' }>;
+
 /** Never-served first, then ascending serve time, ties by repoDigest code unit. */
 function compareMergePassJobs(
-  a: Extract<ParsedDaemonJobId, { kind: 'merge-pass' }>,
-  b: Extract<ParsedDaemonJobId, { kind: 'merge-pass' }>,
+  a: MergePassJob,
+  b: MergePassJob,
   lastServed: Map<string, number | null>,
 ): number {
   const aMs = lastServed.get(a.repoDigest) ?? null;
@@ -486,6 +490,95 @@ function compareMergePassJobs(
   return byCodeUnit(a.repoDigest, b.repoDigest);
 }
 
+/** Candidate buckets: the three ordered lists plus the two first-wins singletons. */
+interface DaemonJobBuckets {
+  mergePass: MergePassJob[];
+  chainRefresh: ChainRefreshJob[];
+  chainSweep: ChainSweepJob[];
+  notifier: ParsedDaemonJobId | null;
+  replanDigest: ParsedDaemonJobId | null;
+}
+
+/** True for a parsed candidate that is neither unknown, already seen, nor filtered out. */
+function shouldIncludeJob(
+  parsed: ParsedDaemonJobId | null,
+  seen: ReadonlySet<string>,
+  filter: ReadonlySet<string> | null,
+): parsed is ParsedDaemonJobId {
+  if (parsed === null) {
+    return false;
+  }
+  if (seen.has(parsed.jobId)) {
+    return false;
+  }
+  return filter === null || filter.has(parsed.jobId);
+}
+
+/** Files a parsed candidate into its bucket; the first notifier and replan-digest win. */
+function addJobToBuckets(parsed: ParsedDaemonJobId, buckets: DaemonJobBuckets): void {
+  if (parsed.kind === 'merge-pass') {
+    buckets.mergePass.push(parsed);
+    return;
+  }
+  if (parsed.kind === 'chain-refresh') {
+    buckets.chainRefresh.push(parsed);
+    return;
+  }
+  if (parsed.kind === 'chain-sweep') {
+    buckets.chainSweep.push(parsed);
+    return;
+  }
+  if (parsed.kind === 'notifier' && buckets.notifier === null) {
+    buckets.notifier = parsed;
+    return;
+  }
+  if (parsed.kind === 'replan-digest' && buckets.replanDigest === null) {
+    buckets.replanDigest = parsed;
+  }
+}
+
+/** Parses candidates into buckets, dropping unknown ids, duplicates and filtered ids. */
+function collectJobBuckets(
+  candidates: readonly string[],
+  filter: ReadonlySet<string> | null,
+): DaemonJobBuckets {
+  const seen = new Set<string>();
+  const buckets: DaemonJobBuckets = {
+    mergePass: [],
+    chainRefresh: [],
+    chainSweep: [],
+    notifier: null,
+    replanDigest: null,
+  };
+  for (const candidate of candidates) {
+    const parsed = parseDaemonJobId(candidate);
+    if (shouldIncludeJob(parsed, seen, filter)) {
+      seen.add(parsed.jobId);
+      addJobToBuckets(parsed, buckets);
+    }
+  }
+  return buckets;
+}
+
+/** Merge-pass by serve time, then the chain lists by digest, then the singletons. */
+function assembleOrderedJobs(
+  buckets: DaemonJobBuckets,
+  lastServed: Map<string, number | null>,
+): readonly ParsedDaemonJobId[] {
+  const ordered: ParsedDaemonJobId[] = buckets.mergePass.sort((a, b) =>
+    compareMergePassJobs(a, b, lastServed),
+  );
+  ordered.push(...buckets.chainRefresh.sort((a, b) => byCodeUnit(a.repoDigest, b.repoDigest)));
+  ordered.push(...buckets.chainSweep.sort((a, b) => byCodeUnit(a.repoDigest, b.repoDigest)));
+  if (buckets.notifier !== null) {
+    ordered.push(buckets.notifier);
+  }
+  if (buckets.replanDigest !== null) {
+    ordered.push(buckets.replanDigest);
+  }
+  return Object.freeze(ordered);
+}
+
 /**
  * Deterministic tick order (plan §3.1): merge-pass jobs by `lastServedAtIso`
  * ascending from the previous status (never-served first, ties by digest),
@@ -499,44 +592,7 @@ export function orderDaemonJobs(
   jobFilter?: readonly string[],
 ): readonly ParsedDaemonJobId[] {
   const filter = jobFilter === undefined ? null : new Set<string>(jobFilter);
-  const seen = new Set<string>();
-  const mergePass: Extract<ParsedDaemonJobId, { kind: 'merge-pass' }>[] = [];
-  const chainRefresh: Extract<ParsedDaemonJobId, { kind: 'chain-refresh' }>[] = [];
-  const chainSweep: Extract<ParsedDaemonJobId, { kind: 'chain-sweep' }>[] = [];
-  let notifier: ParsedDaemonJobId | null = null;
-  let replanDigest: ParsedDaemonJobId | null = null;
-  for (const candidate of candidates) {
-    const parsed = parseDaemonJobId(candidate);
-    if (parsed === null || seen.has(parsed.jobId)) {
-      continue;
-    }
-    if (filter !== null && !filter.has(parsed.jobId)) {
-      continue;
-    }
-    seen.add(parsed.jobId);
-    if (parsed.kind === 'merge-pass') {
-      mergePass.push(parsed);
-    } else if (parsed.kind === 'chain-refresh') {
-      chainRefresh.push(parsed);
-    } else if (parsed.kind === 'chain-sweep') {
-      chainSweep.push(parsed);
-    } else if (parsed.kind === 'notifier' && notifier === null) {
-      notifier = parsed;
-    } else if (parsed.kind === 'replan-digest' && replanDigest === null) {
-      replanDigest = parsed;
-    }
-  }
-  const lastServed = lastServedMap(previousStatus);
-  const ordered: ParsedDaemonJobId[] = mergePass.sort((a, b) => compareMergePassJobs(a, b, lastServed));
-  ordered.push(...chainRefresh.sort((a, b) => byCodeUnit(a.repoDigest, b.repoDigest)));
-  ordered.push(...chainSweep.sort((a, b) => byCodeUnit(a.repoDigest, b.repoDigest)));
-  if (notifier !== null) {
-    ordered.push(notifier);
-  }
-  if (replanDigest !== null) {
-    ordered.push(replanDigest);
-  }
-  return Object.freeze(ordered);
+  return assembleOrderedJobs(collectJobBuckets(candidates, filter), lastServedMap(previousStatus));
 }
 
 /** True for `paused` and `unreadable`: fail closed (plan §3.1). */

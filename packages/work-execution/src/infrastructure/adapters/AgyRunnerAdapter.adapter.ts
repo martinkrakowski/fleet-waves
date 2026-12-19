@@ -153,7 +153,7 @@ export function buildAgyRunnerEnv(
 }
 
 /** The bundled runner script at the repository's `bin/agy-run`. */
-function resolveBundledAgyRunPath(): string {
+export function resolveBundledAgyRunPath(): string {
   // Works from both the compiled dist tree and vitest's src tree.
   let current = path.dirname(fileURLToPath(import.meta.url));
   const root = path.parse(current).root;

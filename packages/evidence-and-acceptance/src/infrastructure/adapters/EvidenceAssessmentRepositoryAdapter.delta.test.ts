@@ -146,7 +146,9 @@ describe('EvidenceAssessmentRepositoryAdapter delta appends', () => {
     expect(text.endsWith('\n')).toBe(true);
     expect(text).not.toContain('"revis{');
     expect((await reader.findAssessmentById('a-1'))?.revision).toBe(2);
-  });
+    // Real file stores with a durable write per save: the same work as the tests of this file that already carry
+    // 60 s. No timer, clock or concurrency is involved; the default 5 s only measured how busy the host was.
+  }, 60_000);
 
   it('garbage inside the delta is unreadable for a read-only reader, and nothing is written', async () => {
     await seed(2);
@@ -244,6 +246,98 @@ describe('EvidenceAssessmentRepositoryAdapter delta appends', () => {
     const original = await fs.readFile(snapshot);
     expect((await adapter.findAssessmentById('a-3'))?.revision).toBe(2);
     expect(await fs.readFile(snapshot)).toEqual(original);
+  });
+
+  /** Makes every stat of the snapshot file (the handle's `stat`, with or without bigint) answer `captured`. */
+  async function forgeStat(captured: { plain: unknown; big: unknown }): Promise<void> {
+    const probe = await fs.open(snapshot, 'r');
+    const proto = Object.getPrototypeOf(probe) as { stat: (options?: { bigint?: boolean }) => Promise<unknown> };
+    await probe.close();
+    vi.spyOn(proto, 'stat').mockImplementation(function (options?: { bigint?: boolean }) {
+      return Promise.resolve(options?.bigint === true ? captured.big : captured.plain);
+    });
+  }
+  async function captureStat(): Promise<{ plain: unknown; big: unknown }> {
+    const probe = await fs.open(snapshot, 'r');
+    try {
+      return { plain: await probe.stat(), big: await probe.stat({ bigint: true }) };
+    } finally {
+      await probe.close();
+    }
+  }
+
+  it.each([true, false])('a save refuses a stale revision after another writer rewrote the file behind a forged settled stat (delta flag %s)', async (flag) => {
+    await seed(3);
+    const adapter = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, deltaAppend: flag });
+    await adapter.saveAssessment(record('a-0', 2));
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 60_000);
+      expect((await adapter.findAssessmentById('a-1'))?.revision).toBe(1);
+      const captured = await captureStat();
+      // Another process (raw file operations: nothing here runs through this process's adapters) folds the delta
+      // and moves a-1 forward, in place (same inode).
+      const rows = JSON.parse(await fs.readFile(snapshot, 'utf8')) as EvidenceAssessmentRecord[];
+      const folded = rows.map((row) => (row.id === 'a-0' ? record('a-0', 2) : row.id === 'a-1' ? record('a-1', 5) : row));
+      await fs.writeFile(snapshot, JSON.stringify(folded), 'utf8');
+      await fs.rm(delta, { force: true });
+      await forgeStat(captured);
+      await expect(adapter.saveAssessment(record('a-1', 3))).rejects.toBeInstanceOf(EvidenceAssessmentRevisionConflictError);
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+    expect((await off().findAssessmentById('a-1'))?.revision).toBe(5);
+  });
+
+  it('a compaction builds on the file as it is under the lock, behind a forged settled stat', async () => {
+    await seed(3);
+    const adapter = on();
+    await adapter.saveAssessment(record('a-0', 2));
+    await adapter.saveAssessment(record('a-1', 2));
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 60_000);
+      expect((await adapter.findAssessmentById('a-2'))?.revision).toBe(1);
+      const captured = await captureStat();
+      // Another process (raw file operations) folds the delta by hand and adds a record, rewriting the file in
+      // place; the delta file stays.
+      const rows = JSON.parse(await fs.readFile(snapshot, 'utf8')) as EvidenceAssessmentRecord[];
+      const folded = rows.map((row) => (row.id === 'a-0' ? record('a-0', 2) : row.id === 'a-1' ? record('a-1', 2) : row));
+      folded.push(record('a-new', 1));
+      await fs.writeFile(snapshot, JSON.stringify(folded), 'utf8');
+      await forgeStat(captured);
+      await adapter.compactDelta();
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+    const after = JSON.parse(await fs.readFile(snapshot, 'utf8')) as EvidenceAssessmentRecord[];
+    expect(after.map((row) => row.id).sort()).toEqual(['a-0', 'a-1', 'a-2', 'a-new']);
+    await expect(fs.stat(delta)).rejects.toThrow();
+  });
+
+  it('an unlocked read does not trust a retained snapshot whose change time is recent, even when the modification time is old', async () => {
+    await seed(3);
+    const adapter = on();
+    const oldNs = BigInt(Date.now() - 60_000) * 1_000_000n;
+    const freshNs = BigInt(Date.now()) * 1_000_000n;
+    const real = await captureStat();
+    const big = real.big as { dev: bigint; ino: bigint; size: bigint };
+    const forged = { dev: big.dev, ino: big.ino, size: big.size, mtimeNs: oldNs, ctimeNs: freshNs };
+    const probe = await fs.open(snapshot, 'r');
+    const proto = Object.getPrototypeOf(probe) as { stat: (options?: { bigint?: boolean }) => Promise<unknown> };
+    await probe.close();
+    const realStat = proto.stat;
+    vi.spyOn(proto, 'stat').mockImplementation(function (this: unknown, options?: { bigint?: boolean }) {
+      return options?.bigint === true ? Promise.resolve(forged) : realStat.call(this, options);
+    });
+    expect((await adapter.findAssessmentById('a-1'))?.revision).toBe(1);
+    // The stat stays the same (as a coarse clock can make it), the content does not: only the change time term
+    // of the settled rule can tell that this file is not settled yet.
+    const rows = JSON.parse(await fs.readFile(snapshot, 'utf8')) as EvidenceAssessmentRecord[];
+    await fs.writeFile(snapshot, JSON.stringify(rows.map((row) => (row.id === 'a-1' ? { ...row, revision: 7 } : row))), 'utf8');
+    expect((await adapter.findAssessmentById('a-1'))?.revision).toBe(7);
   });
 
   it('state restore refuses while a delta is pending', async () => {

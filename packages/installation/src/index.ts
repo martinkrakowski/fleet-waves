@@ -2,6 +2,7 @@ export * from './types.js';
 export * from './agy-security.js';
 export * from './owner.js';
 export * from './parse.js';
+export * from './chart-values.js';
 export * from './model.js';
 export * from './write.js';
 export * from './load.js';

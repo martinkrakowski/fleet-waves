@@ -24,9 +24,20 @@ import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { readVerifiedFrozenManifest } from './frozen-manifest.js';
 import { PHASED_GATE_PASS_DETAIL, recordGateReceipts } from './collect-gate.js';
+import { nonPassingGatePredicatesOf } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import { isOwnedPath } from '../../../domain/park-class.js';
 
 /** The `acceptance-rejected` detail of a head whose slow gate phase failed (GATEPHASE). */
 export const SLOW_GATE_REJECTION_DETAIL = 'slow-gate';
+
+/**
+ * The `acceptance-rejected` detail of a head whose slow gate phase gave no verdict because of infrastructure (no gate
+ * slot, a killed command, an unreadable host). It is final, so the decider can retry it; it never reaches a fix round.
+ */
+export const SLOW_GATE_INFRA_DETAIL = 'slow-gate-infra';
+
+/** How many infrastructure answers of the slow gate at one head may be retried; they never use up the one retry of a real failure. */
+export const SLOW_GATE_INFRA_RETRIES = 2;
 
 type ActDecision = Extract<LaneRunDecision, { kind: 'act' }>;
 type ReconcileDecision = Extract<LaneRunDecision, { kind: 'reconcile' }>;
@@ -49,7 +60,7 @@ export interface AcceptanceFacts {
   /** KF-23: the accept retry ordinal at `head12`, or null when no retry is due. */
   readonly acceptanceRetry: number | null;
   /** AR1: why the head's acceptance was rejected; `review-findings` only for the review-blocked rejection. */
-  readonly acceptanceRejection: 'review-findings' | 'second-review-required' | 'slow-gate' | 'other';
+  readonly acceptanceRejection: 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'other';
   /**
    * CB21: the accept retry ordinal for a re-assessment of a head rejected only
    * because it needs a second review, or null when none is due. It is due when
@@ -57,6 +68,12 @@ export interface AcceptanceFacts {
    * has produced a final result since.
    */
   readonly secondReviewReassess: number | null;
+  /**
+   * SLOWGATE: the accept retry ordinal that re-runs the slow gate phase at this head (only the commands that did not pass),
+   * or null when none is due: a failure gets one retry unless it names a file the lane owns, an infrastructure answer
+   * gets at most `SLOW_GATE_INFRA_RETRIES`.
+   */
+  readonly slowGateRetry: number | null;
   readonly preMerge: 'none' | 'passed' | 'failed' | 'unknown';
   readonly ci: 'pending' | 'passed' | 'failed' | 'unknown';
   readonly pr: {
@@ -67,6 +84,10 @@ export interface AcceptanceFacts {
     /** U6: the forge's base branch of the PR (a carry qualifies only against the run's own base). */
     readonly baseRef?: string;
     readonly containsLaneHead: boolean;
+    /** REM-MERGEDRUN: the forge confirmed this PR merged by a read at the run's own branch and base. */
+    readonly mergedConfirmed?: boolean;
+    /** With `mergedConfirmed`: whether the PR carries the newest collected head. */
+    readonly carry?: 'carried' | 'answered-false' | 'unavailable';
   } | null;
   readonly merge: MergeFacts;
 }
@@ -264,7 +285,7 @@ function acceptanceRejectionOf(
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
   head12: string | null,
-): 'none' | 'review-findings' | 'second-review-required' | 'slow-gate' | 'unclassified' {
+): 'none' | 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'unclassified' {
   if (head12 === null) {
     return 'none';
   }
@@ -291,6 +312,9 @@ function acceptanceRejectionOf(
   }
   if (final.detail === SLOW_GATE_REJECTION_DETAIL) {
     return 'slow-gate';
+  }
+  if (final.detail === SLOW_GATE_INFRA_DETAIL) {
+    return 'slow-gate-infra';
   }
   return final.detail === 'review-findings' ? 'review-findings' : 'unclassified';
 }
@@ -532,6 +556,147 @@ async function prFactOf(
   }
 }
 
+/** The merged-list window and the memo life; the list only nominates candidates, every merge is confirmed by a read. */
+const MERGED_LIST_WINDOW_MS = 24 * 3_600_000;
+const MERGED_LIST_MEMO_MS = 60_000;
+const MERGED_LIST_LIMIT = 200;
+const PRIOR_ATTEMPT_WALK_MAX = 8;
+/** The states the confirmed-merge read serves (every acting state; `ready` and the terminal states never read). */
+const MERGED_READ_STATES: readonly LaneRunStateValue[] = [
+  'dispatching', 'running', 'seat-failed', 'collecting', 'gating', 'brief-check', 'code-review', 'fixing', 'accepting', 'parked',
+  ...FACT_READ_STATES,
+];
+type MergedListSince = NonNullable<ForgeReadPort['listMergedPullRequestsSince']>;
+type MergedCandidates = Awaited<ReturnType<MergedListSince>>;
+const mergedListMemo = new WeakMap<object, { readonly atMs: number; readonly read: Promise<MergedCandidates> }>();
+
+/** The pass's own time (`request.nowIso`, handed on by the use case); absent or unreadable is no merged read at all. */
+function passTimeMsOf(ctx: AdvanceStepContext): number | null {
+  const nowIso = (ctx as { readonly nowIso?: unknown }).nowIso;
+  const nowMs = typeof nowIso === 'string' ? Date.parse(nowIso) : Number.NaN;
+  return Number.isFinite(nowMs) ? nowMs : null;
+}
+
+/**
+ * One memoized list read per forge object per minute of pass time (a pass time before the memo's renews it); an
+ * unavailable or throwing read is no signal, never an empty list.
+ */
+function mergedListOf(forge: ForgeReadPort, nowMs: number): Promise<MergedCandidates> | null {
+  const list = forge.listMergedPullRequestsSince;
+  if (list === undefined) {
+    return null;
+  }
+  const memo = mergedListMemo.get(forge);
+  if (memo !== undefined && nowMs >= memo.atMs && nowMs - memo.atMs < MERGED_LIST_MEMO_MS) {
+    return memo.read;
+  }
+  const read = Promise.resolve()
+    .then(() => list.call(forge, { sinceIso: new Date(nowMs - MERGED_LIST_WINDOW_MS).toISOString(), limit: MERGED_LIST_LIMIT }))
+    .catch((): MergedCandidates => ({ outcome: 'unavailable', reason: 'unreadable-pull-requests' }));
+  mergedListMemo.set(forge, { atMs: nowMs, read });
+  return read;
+}
+
+/** The newest collected head: the nearest attempt with artifacts, walking `priorAttemptId` from `latest` (at most 8). */
+async function collectedHeadOf(ctx: AdvanceStepContext, latest: AttemptRecord): Promise<string | null> {
+  let attempt: AttemptRecord | null = latest;
+  for (let step = 0; step < PRIOR_ATTEMPT_WALK_MAX && attempt !== null; step += 1) {
+    if (attempt.artifacts !== null) {
+      return attempt.artifacts.headCommit;
+    }
+    const prior: string | null = attempt.priorAttemptId;
+    attempt = prior === null ? null : await ctx.deps.attemptRepo.findAttemptById(prior);
+  }
+  return null;
+}
+
+/** Reads of the ancestry per merged PR: one plus two retries for a transient forge error. */
+const ANCESTRY_READS_MAX = 3;
+
+/**
+ * Three-valued ancestry of the collected head in the merged head: carried, answered-false or unavailable. An
+ * unavailable answer (a transient error, or a head the forge does not know because it was never pushed) is read
+ * at most three times; the decider parks on what remains.
+ */
+async function carryOf(
+  ancestry: ForgeAncestryPort | undefined,
+  collectedHead: string | null,
+  mergedHead: string,
+): Promise<NonNullable<NonNullable<AcceptanceFacts['pr']>['carry']>> {
+  if (collectedHead === null) {
+    return 'answered-false';
+  }
+  if (collectedHead === mergedHead) {
+    return 'carried';
+  }
+  if (ancestry === undefined) {
+    return 'unavailable';
+  }
+  for (let read = 0; read < ANCESTRY_READS_MAX; read += 1) {
+    try {
+      const answer = await ancestry.containsCommit({ ancestorSha: collectedHead, descendantSha: mergedHead });
+      if (answer.outcome === 'answered') {
+        return answer.contains ? 'carried' : 'answered-false';
+      }
+    } catch {
+      // read again, up to the bound
+    }
+  }
+  return 'unavailable';
+}
+
+/**
+ * REM-MERGEDRUN: the PR of a run in any acting state, confirmed merged. The memoized recent-merge list only
+ * nominates a candidate (its head ref equals the run's branch, its base the run's base, its number the recorded one);
+ * ONE read of that number, at the run's branch and base, must say `merged` before anything is set. Any other answer,
+ * a missing method, an unavailable list or a throw reads null: no signal, never a merge.
+ */
+async function confirmedMergedPrOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  forge: ForgeReadPort,
+): Promise<AcceptanceFacts['pr']> {
+  try {
+    const nowMs = passTimeMsOf(ctx);
+    if (nowMs === null) {
+      return null;
+    }
+    const pending = mergedListOf(forge, nowMs);
+    const list = pending === null ? null : await pending;
+    if (list === null || list.outcome !== 'listed') {
+      return null;
+    }
+    const branch = branchRefOf(record, latest).branchName;
+    const base = resolveLaneRunBaseBranch(record);
+    const candidate = list.pullRequests.find(
+      (entry) => entry.headRef === branch && entry.baseRefName === base && (record.prNumber === null || entry.number === record.prNumber),
+    );
+    if (candidate === undefined) {
+      return null;
+    }
+    // The one confirmation read: a merged PR of this repository (never a fork's same-named branch) at the run's own
+    // branch and base. Anything else is no signal.
+    const read = await forge.readPullRequest({ ref: { kind: 'number', number: candidate.number } });
+    if (read.outcome !== 'found') {
+      return null;
+    }
+    const pull = read.pullRequest;
+    const headSha = pull.headSha;
+    const head12 = head12Of(headSha);
+    const confirmed =
+      pull.state === 'merged' && pull.headRef === branch && pull.baseRef === base && pull.isCrossRepository === false &&
+      pull.number === candidate.number;
+    if (!confirmed || head12 === null) {
+      return null;
+    }
+    const carry = await carryOf(ctx.deps.forgeAncestry, await collectedHeadOf(ctx, latest), headSha);
+    return { state: 'merged', head12, headSha, baseRef: pull.baseRef, containsLaneHead: carry === 'carried', mergedConfirmed: true, carry };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The acceptance, read-only PR/CI facts of one advance (K6-5) and the merge
  * facts (K6-7). The acceptance journal facts are read always; the port reads
@@ -542,6 +707,89 @@ async function prFactOf(
  * run reads its PR — by number when one is recorded, else by branch — keeping
  * only a merged PR, for the merged-PR rule only.
  */
+/** The package root of a path (`packages/x`, `apps/x`), or the path itself: a failure inside the lane's own package is the lane's. */
+function packageRootOf(path: string): string {
+  const parts = path.split('/');
+  return (parts[0] === 'packages' || parts[0] === 'apps') && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : path;
+}
+
+/**
+ * SLOWGATE: the accept retry ordinal for the slow gate phase, or null. Read from the journal alone, except for the one
+ * question a failure needs answered: does it name a file of the lane? The latest accept result at the head must be the
+ * slow-gate rejection or the slow-gate unknown. A real failure is retried once, only when every failing file the gate
+ * named lies outside the lane's owned paths and outside the packages those paths belong to; a failure that names no
+ * file is retried once too, and one that cannot be read is never retried (it goes to the fix round as before).
+ * An infrastructure answer is retried up to `SLOW_GATE_INFRA_RETRIES` times without using up that one retry.
+ */
+async function slowGateRetryOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
+  latest: AttemptRecord,
+  head12: string | null,
+): Promise<number | null> {
+  if (head12 === null || latest.artifacts === null) {
+    return null;
+  }
+  const { latestIntentKey, acceptIntentsAtHead } = acceptIntentsOf(entries, record.runId, head12);
+  if (latestIntentKey === null || acceptIntentsAtHead > LANE_RUN_MAX_RETRY) {
+    return null;
+  }
+  let failed = 0;
+  let infra = 0;
+  let latestKind: 'failed' | 'infra' | null = null;
+  for (const entry of entries) {
+    if (entry.kind !== 'intent' || entry.runId !== record.runId || entry.key === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed === null || parsed.kind !== 'step' || parsed.step !== 'accept' || parsed.head12 !== head12) {
+      continue;
+    }
+    const final = finalResultOfKey(entries, entry.key);
+    latestKind = null;
+    if (final !== null && final.reasonCode === 'acceptance-rejected' && final.detail === SLOW_GATE_REJECTION_DETAIL) {
+      failed += 1;
+      latestKind = 'failed';
+    } else if (final !== null && final.reasonCode === 'acceptance-rejected' && final.detail === SLOW_GATE_INFRA_DETAIL) {
+      infra += 1;
+      latestKind = 'infra';
+    }
+  }
+  if (latestKind === null || failed > 1 || infra > SLOW_GATE_INFRA_RETRIES) {
+    return null;
+  }
+  if (latestKind === 'infra') {
+    return infra <= SLOW_GATE_INFRA_RETRIES ? acceptIntentsAtHead : null;
+  }
+  if (failed !== 1 || ctx.deps.executionJournal === undefined || ctx.deps.workOrderRepo === undefined) {
+    return null;
+  }
+  try {
+    const workOrder = await ctx.deps.workOrderRepo.findWorkOrderById(record.workOrderId);
+    if (workOrder === null) {
+      return null;
+    }
+    const owned = [...workOrder.ownedPaths];
+    const roots = new Set(owned.map(packageRootOf));
+    const journal = await ctx.deps.executionJournal.listJournalEntriesForAttempt(latest.id);
+    const failing = nonPassingGatePredicatesOf(journal, latest.id, latest.artifacts.headCommit);
+    if (failing.length === 0) {
+      return null;
+    }
+    for (const predicate of failing) {
+      for (const file of predicate.failingFiles ?? []) {
+        if (isOwnedPath(file, owned) || roots.has(packageRootOf(file))) {
+          return null;
+        }
+      }
+    }
+    return acceptIntentsAtHead;
+  } catch {
+    return null;
+  }
+}
+
 export async function acceptanceFactsOf(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
@@ -559,7 +807,7 @@ export async function acceptanceFactsOf(
   // never while halted. Every failed read parks as today (`other`).
   const rejectionRead = acceptanceRejectionOf(entries, record.runId, head12);
   let acceptanceRejection: AcceptanceFacts['acceptanceRejection'] = 'other';
-  if (rejectionRead === 'review-findings' || rejectionRead === 'second-review-required' || rejectionRead === 'slow-gate') {
+  if (rejectionRead === 'review-findings' || rejectionRead === 'second-review-required' || rejectionRead === 'slow-gate' || rejectionRead === 'slow-gate-infra') {
     acceptanceRejection = rejectionRead;
   } else if (
     rejectionRead === 'unclassified' &&
@@ -573,6 +821,11 @@ export async function acceptanceFactsOf(
   const secondReviewReassess =
     acceptanceRejection === 'second-review-required' && acceptance === 'rejected' && state === 'accepting' && !halted
       ? secondReviewReassessOf(entries, record.runId, head12)
+      : null;
+  const slowGateRetry =
+    state === 'accepting' && !halted && ctx.deps.gatePhases === true && latest !== null && latest.artifacts !== null &&
+    acceptance === 'rejected' && (acceptanceRejection === 'slow-gate' || acceptanceRejection === 'slow-gate-infra')
+      ? await slowGateRetryOf(ctx, record, entries, latest, head12)
       : null;
   const acceptedHead12 = acceptedHead12Of(entries, record.runId);
   let preMerge: AcceptanceFacts['preMerge'] = 'none';
@@ -643,8 +896,11 @@ export async function acceptanceFactsOf(
       pr = lookup.pr;
     }
   }
+  if (pr === null && !halted && latest !== null && ctx.deps.forgeRead !== undefined && MERGED_READ_STATES.includes(state)) {
+    pr = await confirmedMergedPrOf(ctx, record, latest, ctx.deps.forgeRead);
+  }
   const merge = mergeFactsOf(acceptance, ctx.deps.autoMergeEnabled);
-  return { acceptance, acceptanceRetry, acceptanceRejection, secondReviewReassess, acceptedHead12, preMerge, ci, pr, merge };
+  return { acceptance, acceptanceRetry, acceptanceRejection, secondReviewReassess, slowGateRetry, acceptedHead12, preMerge, ci, pr, merge };
 }
 
 /**
@@ -714,9 +970,10 @@ async function runAcceptBody(
     return { outcome: 'waiting', reason: 'gate-pending' };
   }
   if (slow !== 'passed') {
-    const slowReason: LaneRunResultReasonCode = slow === 'failed' ? 'acceptance-rejected' : 'acceptance-unknown';
-    const slowDetail = slow === 'failed' ? SLOW_GATE_REJECTION_DETAIL : null;
-    const slowResult = slow === 'failed' ? 'completed' : 'ambiguous';
+    const rejected = slow === 'failed' || slow === 'infra';
+    const slowReason: LaneRunResultReasonCode = rejected ? 'acceptance-rejected' : 'acceptance-unknown';
+    const slowDetail = slow === 'failed' ? SLOW_GATE_REJECTION_DETAIL : slow === 'infra' ? SLOW_GATE_INFRA_DETAIL : null;
+    const slowResult = rejected ? 'completed' : 'ambiguous';
     const slowRefusal = await appendRunResult(ctx, request, key, slowResult, slowReason, slowDetail);
     if (slowRefusal !== null) {
       return refusedResult(slowRefusal);
@@ -795,7 +1052,7 @@ async function runSlowGatePhase(
   latest: AttemptRecord,
   request: AdvanceLaneRunRequest,
   key: string,
-): Promise<'passed' | 'failed' | 'pending' | 'unknown'> {
+): Promise<'passed' | 'failed' | 'pending' | 'infra' | 'unknown'> {
   const gate = ctx.deps.evaluateAttemptGate;
   if (latest.artifacts === null) {
     return 'passed';
@@ -823,6 +1080,10 @@ async function runSlowGatePhase(
     }
     if (verdict.verdict === 'failed') {
       return 'failed';
+    }
+    if (verdict.verdict === 'unknown' && (verdict as { refused?: unknown }).refused === undefined) {
+      // The gate answered but gave no verdict (no slot, a killed command, an unreachable host): infrastructure.
+      return 'infra';
     }
     if (verdict.verdict !== 'passed') {
       return 'unknown';

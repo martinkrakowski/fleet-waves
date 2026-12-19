@@ -42,9 +42,8 @@ import type {
 import { laneRunAttemptPhaseOf } from '../../../domain/lane-run-decider.js';
 import { implementerRoleFor } from '../../../domain/lane-run-transitions.js';
 import { stopReasonOf, type SameModelFamily } from '../../../domain/seat-selection.js';
-import { fixRoundSpentOf, noOpFixSeatIndexesOf, selectImplementerSeatFromLane } from '../gather-seat-selection-facts.js';
+import { fixRoundSpentOf, noOpFixSeatIndexesOf, runSeatPlanOf, selectImplementerSeatFromLane } from '../gather-seat-selection-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
-import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, performPark } from './step-context.js';
 import { conductorTimeLimitSeconds, manifestTimeLimitSeconds, readVerifiedFrozenManifest } from './frozen-manifest.js';
@@ -444,6 +443,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     reviewSeat: review.reviewSeat,
     secondReviewSeat: review.secondReviewSeat,
     secondReviewReassess: acceptance.secondReviewReassess,
+    slowGateRetry: acceptance.slowGateRetry,
     roundSeatIndexes,
     attempt,
     head12,
@@ -742,12 +742,8 @@ export function implementerSeatOf(
   escalationSeat?: string | null,
   freeSeatBar: readonly string[] = [],
 ): LaneRunSeatFact {
-  const first = attemptRecords[0] ?? null;
-  if (first === null || first.seatPlan === null || first.seatPlan === undefined) {
-    return { ok: false };
-  }
-  const planResult = SeatPlan.create(first.seatPlan);
-  if (!planResult.success || planResult.value === undefined) {
+  const runPlan = runSeatPlanOf(attemptRecords);
+  if (runPlan === null) {
     return { ok: false };
   }
   // R7b: the escalation fix round runs on the configured escalation seat and
@@ -767,7 +763,7 @@ export function implementerSeatOf(
       const seatIndex =
         wanted === '' || freeSeatBar.includes(wanted)
           ? -1
-          : planResult.value.getSeats('fix').findIndex((seat) => seat.id === wanted);
+          : runPlan.getSeats('fix').findIndex((seat) => seat.id === wanted);
       return seatIndex >= 0 ? { ok: true, seatIndex } : { ok: false, escalation: true };
     }
   }
@@ -791,26 +787,26 @@ export function implementerSeatOf(
   if (recorded.kind === 'seat') {
     const inPlan = Number.isSafeInteger(recorded.seatIndex) &&
       recorded.seatIndex >= 0 &&
-      recorded.seatIndex < planResult.value.getSeats(role).length;
+      recorded.seatIndex < runPlan.getSeats(role).length;
     const alreadyNoOp =
       inPlan &&
       role === 'fix' &&
       noOpFixSeatIndexesOf(attemptRecords, entries, record.runId, selectionRound).includes(recorded.seatIndex);
     if (!alreadyNoOp) {
-      const recordedSeat = inPlan ? planResult.value.getSeats(role)[recorded.seatIndex] : undefined;
+      const recordedSeat = inPlan ? runPlan.getSeats(role)[recorded.seatIndex] : undefined;
       if (recordedSeat !== undefined && !freeSeatBar.includes(recordedSeat.id)) {
         return { ok: true, seatIndex: recorded.seatIndex };
       }
       return recordedSeat !== undefined ? { ok: false, transient: true } : { ok: false };
     }
   }
-  if (planResult.value.getSeats('review').length > 0 && sameFamily === undefined) {
+  if (runPlan.getSeats('review').length > 0 && sameFamily === undefined) {
     return { ok: false, transient: true };
   }
   // The history assembly and the pure selection are the shared gathering's
   // (SR4a2): the preview derives the same seat from the same records.
   const selected = selectImplementerSeatFromLane({
-    plan: planResult.value,
+    plan: runPlan,
     role,
     attemptRecords,
     entries,
@@ -823,7 +819,7 @@ export function implementerSeatOf(
   }
   if (freeSeatBar.length > 0) {
     const withoutFreeBar = selectImplementerSeatFromLane({
-      plan: planResult.value,
+      plan: runPlan,
       role,
       attemptRecords,
       entries,
@@ -881,7 +877,11 @@ async function recordAdmissionRefusal(
 /**
  * The `wait admission` hook: reserve once for a prepared attempt, never
  * while halted. A refused admit parks `step-refused dispatch` (the dispatch
- * refusal's park) so the owner sees it; admitted and no-capacity wait.
+ * refusal's park) so the owner sees it. No capacity waits `admission`. An
+ * admitted answer also reports `waiting admission`, marked `admitted: true`:
+ * the reservation was written by this very step, so the run's turn may take
+ * its next step (the dispatch) in the same pass instead of waiting for the
+ * next one. The mark changes no journal row and no state.
  */
 export async function performAdmissionWait(ctx: AdvanceStepContext,
   record: LaneRunRecord,
@@ -904,6 +904,9 @@ export async function performAdmissionWait(ctx: AdvanceStepContext,
     }
     if (admission.outcome === 'no-capacity' && admission.blockedBy !== undefined) {
       return { outcome: 'waiting', reason: 'admission', blockedBy: admission.blockedBy };
+    }
+    if (admission.outcome === 'admitted') {
+      return { outcome: 'waiting', reason: 'admission', admitted: true };
     }
   }
   return { outcome: 'waiting', reason: 'admission' };

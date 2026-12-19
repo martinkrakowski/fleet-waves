@@ -1,8 +1,16 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { LaneRun } from '../entities/LaneRun.js';
 import { LANE_RUN_MAX_PARK_ORDINAL } from '../lane-run-keys.js';
-import { LANE_RUN_PARK_REASONS, LANE_RUN_SCHEMA_VERSION } from '../lane-run-records.js';
+import * as laneRunRecords from '../lane-run-records.js';
+import * as domainBarrel from '../index.js';
+import type { LaneRunLeaseRecord } from '../index.js';
+import {
+  LANE_RUN_PARK_REASONS,
+  LANE_RUN_SCHEMA_VERSION,
+  fanOutWinnerAttemptIdOf,
+  resolveLaneRunFanOutMode,
+} from '../lane-run-records.js';
 import { readLaneRunRecord } from '../entities/LaneRun.js';
 import type { LaneRunParkFindingView } from '../park-findings-view.js';
 import {
@@ -687,6 +695,279 @@ describe('readLaneRunRecord', () => {
   });
 });
 
+describe('LaneRun fan-out fields', () => {
+  it('absent fanOut fields round-trip without inventing keys and resolve as off', () => {
+    const created = LaneRun.create(VALID);
+    expect(created.success).toBe(true);
+    if (!created.success) return;
+    const record = created.value.toRecord();
+    expect(Object.hasOwn(record, 'fanOut')).toBe(false);
+    expect(Object.hasOwn(record, 'fanOutN')).toBe(false);
+    expect(Object.hasOwn(record, 'fanOutBudgetUsd')).toBe(false);
+    expect(Object.hasOwn(record, 'fanOutWinnerAttemptId')).toBe(false);
+    expect(resolveLaneRunFanOutMode(record)).toBe('off');
+    expect(fanOutWinnerAttemptIdOf(record)).toBeNull();
+
+    const read = readLaneRunRecord(VALID);
+    expect(read.ok).toBe(true);
+    if (!read.ok) return;
+    expect(Object.hasOwn(read.record, 'fanOut')).toBe(false);
+    expect(Object.hasOwn(read.record, 'fanOutN')).toBe(false);
+    expect(Object.hasOwn(read.record, 'fanOutBudgetUsd')).toBe(false);
+    expect(Object.hasOwn(read.record, 'fanOutWinnerAttemptId')).toBe(false);
+    expect(resolveLaneRunFanOutMode(read.record)).toBe('off');
+
+    const explicitOff = LaneRun.create({ ...VALID, fanOut: 'off' });
+    expect(explicitOff.success).toBe(true);
+    if (!explicitOff.success) return;
+    expect(explicitOff.value.toRecord().fanOut).toBe('off');
+  });
+
+  it('accepts valid best-of-n LaneRun fields and isolates toRecord copies', () => {
+    const input = {
+      ...VALID,
+      fanOut: 'best-of-n',
+      fanOutN: 3,
+      fanOutBudgetUsd: 1.5,
+      fanOutWinnerAttemptId: 'attempt-example-1',
+    };
+    const created = LaneRun.create(input);
+    expect(created.success).toBe(true);
+    if (!created.success) return;
+    const first = created.value.toRecord();
+    expect(first).toEqual(input);
+    expect(first.attemptIds).not.toBe(input.attemptIds);
+    (first.attemptIds as string[]).push('attempt-not-in-the-aggregate');
+    expect(created.value.toRecord().attemptIds).toEqual(['attempt-example-1']);
+    expect(resolveLaneRunFanOutMode(first)).toBe('best-of-n');
+    expect(fanOutWinnerAttemptIdOf(first)).toBe('attempt-example-1');
+
+    const withoutWinner = LaneRun.create({
+      ...VALID,
+      fanOut: 'best-of-n',
+      fanOutN: 2,
+      fanOutBudgetUsd: 0.25,
+    });
+    expect(withoutWinner.success).toBe(true);
+    if (!withoutWinner.success) return;
+    expect(Object.hasOwn(withoutWinner.value.toRecord(), 'fanOutWinnerAttemptId')).toBe(false);
+
+    const nullWinner = LaneRun.create({
+      ...VALID,
+      fanOut: 'best-of-n',
+      fanOutN: 2,
+      fanOutBudgetUsd: 0.25,
+      fanOutWinnerAttemptId: null,
+    });
+    expect(nullWinner.success).toBe(true);
+    if (!nullWinner.success) return;
+    expect(nullWinner.value.toRecord().fanOutWinnerAttemptId).toBeNull();
+  });
+
+  it('refuses invalid, inconsistent, or hostile fanOut fields on LaneRun', () => {
+    const expectInvalid = (
+      input: unknown,
+      message: string,
+    ): void => {
+      const created = LaneRun.create(input);
+      expect(created.success).toBe(false);
+      if (created.success) return;
+      expect(created.error.message).toBe(message);
+      expect(readLaneRunRecord(input)).toEqual({ ok: false, reason: 'malformed' });
+    };
+
+    expectInvalid(
+      { ...VALID, fanOut: 'other' },
+      'LaneRun fanOut must be off or best-of-n',
+    );
+    expectInvalid(
+      { ...VALID, fanOut: undefined },
+      'LaneRun fanOut must be off or best-of-n',
+    );
+    for (const dependent of ['fanOutN', 'fanOutBudgetUsd', 'fanOutWinnerAttemptId']) {
+      expectInvalid(
+        { ...VALID, [dependent]: dependent === 'fanOutN' ? 2 : dependent === 'fanOutBudgetUsd' ? 1 : null },
+        'LaneRun fanOut fields require fanOut: best-of-n',
+      );
+      expectInvalid(
+        { ...VALID, fanOut: 'off', [dependent]: dependent === 'fanOutN' ? 2 : dependent === 'fanOutBudgetUsd' ? 1 : null },
+        'LaneRun fanOut fields require fanOut: best-of-n',
+      );
+    }
+
+    for (const fanOutN of [1, 4, 2.5, '2', null, undefined, Number.NaN]) {
+      expectInvalid(
+        { ...VALID, fanOut: 'best-of-n', fanOutN, fanOutBudgetUsd: 1 },
+        'LaneRun fanOutN must be 2 or 3',
+      );
+    }
+    for (const fanOutBudgetUsd of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, '1', null, undefined]) {
+      expectInvalid(
+        { ...VALID, fanOut: 'best-of-n', fanOutN: 2, fanOutBudgetUsd },
+        'LaneRun fanOutBudgetUsd must be a positive finite number',
+      );
+    }
+    expectInvalid(
+      {
+        ...VALID,
+        fanOut: 'best-of-n',
+        fanOutN: 2,
+        fanOutBudgetUsd: 1,
+        fanOutWinnerAttemptId: 'attempt-not-in-run',
+      },
+      'LaneRun fanOutWinnerAttemptId must belong to attemptIds',
+    );
+    expectInvalid(
+      {
+        ...VALID,
+        fanOut: 'best-of-n',
+        fanOutN: 2,
+        fanOutBudgetUsd: 1,
+        fanOutWinnerAttemptId: '   ',
+      },
+      'LaneRun fanOutWinnerAttemptId must be a non-empty id of at most 256 bytes',
+    );
+    expectInvalid(
+      {
+        ...VALID,
+        fanOut: 'best-of-n',
+        fanOutN: 2,
+        fanOutBudgetUsd: 1,
+        fanOutWinnerAttemptId: 'a'.repeat(257),
+      },
+      'LaneRun fanOutWinnerAttemptId must be a non-empty id of at most 256 bytes',
+    );
+    expectInvalid(
+      {
+        ...VALID,
+        fanOut: 'best-of-n',
+        fanOutN: 2,
+        fanOutBudgetUsd: 1,
+        fanOutWinnerAttemptId: fakeSecretShape(),
+      },
+      'LaneRun fanOutWinnerAttemptId contains a secret-shaped value and was refused',
+    );
+
+    let getterCalls = 0;
+    for (const key of ['fanOut', 'fanOutN', 'fanOutBudgetUsd', 'fanOutWinnerAttemptId']) {
+      const input = { ...VALID } as Record<string, unknown>;
+      Object.defineProperty(input, key, {
+        enumerable: true,
+        get: () => {
+          getterCalls += 1;
+          return key === 'fanOut' ? 'best-of-n' : key === 'fanOutN' ? 2 : key === 'fanOutBudgetUsd' ? 1 : null;
+        },
+      });
+      const created = LaneRun.create(input);
+      expect(created.success).toBe(false);
+    }
+    expect(getterCalls).toBe(0);
+
+    const trap = (): never => {
+      throw new Error('hostile trap');
+    };
+    const proxy = new Proxy({ ...VALID }, {
+      getPrototypeOf: trap,
+      ownKeys: trap,
+      getOwnPropertyDescriptor: trap,
+    });
+    const proxied = LaneRun.create(proxy, () => true);
+    expect(proxied.success).toBe(false);
+    const readProxied = readLaneRunRecord(proxy);
+    expect(readProxied.ok).toBe(false);
+
+    const sparseAttempts = new Array<string>(2);
+    sparseAttempts[1] = 'attempt-example-1';
+    expect(LaneRun.create({ ...VALID, attemptIds: sparseAttempts, fanOut: 'best-of-n' }).success).toBe(false);
+    expect(
+      LaneRun.create({
+        ...VALID,
+        attemptIds: new Array<string>(1_000_000),
+        fanOut: 'best-of-n',
+      }).success,
+    ).toBe(false);
+  });
+
+  it('resolves lane fan-out mode and winner id without inheriting or running hostile properties', () => {
+    expect(resolveLaneRunFanOutMode({})).toBe('off');
+    expect(resolveLaneRunFanOutMode({ fanOut: undefined })).toBe('off');
+    expect(resolveLaneRunFanOutMode({ fanOut: 'off' })).toBe('off');
+    expect(resolveLaneRunFanOutMode({ fanOut: 'best-of-n' })).toBe('best-of-n');
+    expect(resolveLaneRunFanOutMode({ fanOut: 'other' })).toBe('unknown');
+    for (const input of [null, undefined, 42, 'best-of-n', [], new Date()]) {
+      expect(resolveLaneRunFanOutMode(input)).toBe('unknown');
+    }
+
+    Object.defineProperty(Object.prototype, 'fanOut', {
+      configurable: true,
+      value: 'best-of-n',
+    });
+    let inherited: ReturnType<typeof resolveLaneRunFanOutMode> | undefined;
+    try {
+      inherited = resolveLaneRunFanOutMode({});
+    } finally {
+      delete (Object.prototype as { fanOut?: unknown }).fanOut;
+    }
+    expect(inherited).toBe('off');
+
+    const getterInput = Object.defineProperty({}, 'fanOut', {
+      enumerable: true,
+      get: () => {
+        throw new Error('getter ran');
+      },
+    });
+    expect(resolveLaneRunFanOutMode(getterInput)).toBe('unknown');
+
+    const trap = (): never => {
+      throw new Error('trap ran');
+    };
+    const proxy = new Proxy({}, { getOwnPropertyDescriptor: trap });
+    expect(resolveLaneRunFanOutMode(proxy)).toBe('unknown');
+    const revoked = Proxy.revocable({}, {});
+    revoked.revoke();
+    expect(resolveLaneRunFanOutMode(revoked.proxy)).toBe('unknown');
+
+    expect(
+      fanOutWinnerAttemptIdOf({
+        fanOut: 'best-of-n',
+        fanOutWinnerAttemptId: 'attempt-example-1',
+      }),
+    ).toBe('attempt-example-1');
+    expect(fanOutWinnerAttemptIdOf({ fanOut: 'off', fanOutWinnerAttemptId: 'attempt-example-1' })).toBeNull();
+    expect(fanOutWinnerAttemptIdOf({ fanOut: 'other', fanOutWinnerAttemptId: 'attempt-example-1' })).toBeNull();
+    expect(fanOutWinnerAttemptIdOf({ fanOut: 'best-of-n', fanOutWinnerAttemptId: undefined })).toBeNull();
+    expect(fanOutWinnerAttemptIdOf({ fanOut: 'best-of-n', fanOutWinnerAttemptId: '   ' })).toBeNull();
+    expect(fanOutWinnerAttemptIdOf({ fanOut: 'best-of-n', fanOutWinnerAttemptId: 'a'.repeat(257) })).toBeNull();
+    expect(fanOutWinnerAttemptIdOf({ fanOut: 'best-of-n', fanOutWinnerAttemptId: fakeSecretShape() })).toBeNull();
+    expect(fanOutWinnerAttemptIdOf(getterInput)).toBeNull();
+    expect(fanOutWinnerAttemptIdOf(proxy)).toBeNull();
+    expect(fanOutWinnerAttemptIdOf(revoked.proxy)).toBeNull();
+  });
+
+  it('refuses an oversized winner attempt id before trimming or UTF-8 encoding it', () => {
+    const trim = vi.spyOn(String.prototype, 'trim');
+    const encode = vi.spyOn(TextEncoder.prototype, 'encode');
+    let result: string | null = null;
+    let trimCalls = 0;
+    let encodeCalls = 0;
+    try {
+      result = fanOutWinnerAttemptIdOf({
+        fanOut: 'best-of-n',
+        fanOutWinnerAttemptId: 'a'.repeat(1_000_000),
+      });
+      trimCalls = trim.mock.calls.length;
+      encodeCalls = encode.mock.calls.length;
+    } finally {
+      trim.mockRestore();
+      encode.mockRestore();
+    }
+
+    expect(result).toBeNull();
+    expect(trimCalls).toBe(0);
+    expect(encodeCalls).toBe(0);
+  });
+});
+
 describe('LaneRunState', () => {
   it('lists 18 distinct states in order', () => {
     expect(LANE_RUN_STATES).toEqual([
@@ -732,5 +1013,31 @@ describe('LaneRunState', () => {
     expect(running.value.isTerminal()).toBe(false);
     expect(running.value.equals(stopped.value)).toBe(false);
     expect(running.value.equals(running.value)).toBe(true);
+  });
+});
+
+describe('domain barrel', () => {
+  it('re-exports every runtime name of lane-run-records, not a partial list', () => {
+    // A partial export list silently drops whatever it forgets, so the barrel
+    // must carry every runtime name the module publishes.
+    const missing = Object.keys(laneRunRecords).filter((name) => !(name in domainBarrel));
+    expect(missing).toEqual([]);
+  });
+
+  it('publishes the lane-run branch-name guard through the domain barrel', () => {
+    expect(domainBarrel.isSafeLaneBranchName).toBe(laneRunRecords.isSafeLaneBranchName);
+    expect(domainBarrel.isSafeLaneBranchName('fleet/run-01JB0000000000000000000000')).toBe(true);
+    expect(domainBarrel.isSafeLaneBranchName('../escape')).toBe(false);
+  });
+
+  it('keeps the lane-run record types public through the domain barrel', () => {
+    // The import above is the assertion: a barrel that stops exporting the type
+    // fails `yarn typecheck`, which is part of the gate.
+    const lease: LaneRunLeaseRecord = {
+      holderId: 'lease-example-1',
+      fence: 1,
+      leaseUntilIso: '2026-10-27T10:00:00Z',
+    };
+    expect(lease.fence).toBe(1);
   });
 });
