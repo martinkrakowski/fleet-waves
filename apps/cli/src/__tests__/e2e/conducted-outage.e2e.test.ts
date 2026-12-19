@@ -228,7 +228,7 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted outage over ssh (G
     }, TEST_TIMEOUT_MS);
 
     it.each(['http-429', 'http-5xx'] as const)(
-      '%s leaves the seat busy: the run waits and never journals review-passed for it',
+      '%s leaves the seat busy: the run waits, and a review passes only after that wait is journalled',
       async (kind) => {
         const current = await startFixture({ committingLane: true, reviewOutages: [kind] });
         expect((await current.start(1)).code).toBe(0);
@@ -246,6 +246,18 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted outage over ssh (G
         expect(atWait).toContain('seat-busy');
         for (const later of ['review-passed', 'accepted', 'pr-opened', 'premerge-success']) {
           expect(atWait, `${later} before the wait`).not.toContain(later);
+        }
+        // In every observation, and so in the final journal, a passed review comes after the
+        // wait and never before it (the run may recover later; it may not pass the unread verdict).
+        for (const entry of observed) {
+          const seen = bareCodes(entry.codes);
+          if (seen.includes('review-passed')) {
+            expect(seen.indexOf('seat-busy'), `pass ${entry.pass}: review-passed with no earlier wait`).toBeGreaterThanOrEqual(0);
+            expect(seen.indexOf('seat-busy')).toBeLessThan(seen.indexOf('review-passed'));
+          }
+          if (seen.includes('accepted')) {
+            expect(seen.filter((code) => code === 'review-passed')).toHaveLength(2);
+          }
         }
         // Whatever follows keeps the order: acceptance only after both reviews passed.
         const codes = bareCodes(lastOf(observed).codes);
