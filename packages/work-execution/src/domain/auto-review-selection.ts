@@ -107,8 +107,8 @@ const PULL_REQUEST_KEYS = Object.freeze([
 ] as const);
 const REVIEW_KEYS = Object.freeze(["number", "headSha"] as const);
 const CHECK_KEYS = Object.freeze(["name", "state", "required"] as const);
-const TIER_ONE_LABEL = "tier:1";
 const TIER_TWO_LABEL = "tier:2";
+const TIER_LABEL_RE = /^tier:\d+$/;
 const PREMERGE_CHECK = "premerge";
 const SHA_40 = /^[0-9a-f]{40}$/;
 const NUMBER_RADIX_PASSES = 7;
@@ -298,9 +298,7 @@ function refusalFor(snapshot: PlainDataSnapshot): AutoReviewSelectionResult {
 }
 
 function tierLabels(labels: readonly string[]): readonly string[] {
-  return labels.filter(
-    (label) => label === TIER_ONE_LABEL || label === TIER_TWO_LABEL,
-  );
+  return labels.filter((label) => TIER_LABEL_RE.test(label));
 }
 
 function skipReason(

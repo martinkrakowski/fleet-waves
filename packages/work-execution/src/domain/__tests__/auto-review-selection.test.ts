@@ -223,6 +223,18 @@ describe("selectPullRequestsForAutomaticReview", () => {
     });
   });
 
+  it("skips a pull request with two tier labels, even when only one is tier:2", () => {
+    const result = select([
+      pullRequest(1, { labels: ["tier:2", "tier:3"] }),
+    ]);
+
+    expect(result).toEqual({
+      ok: true,
+      selected: [],
+      skipped: [{ number: 1, reason: "tier-unclear" }],
+    });
+  });
+
   it("selects nothing when maxPerPass is zero", () => {
     expect(select([pullRequest(1)], [], 0)).toEqual({
       ok: true,
