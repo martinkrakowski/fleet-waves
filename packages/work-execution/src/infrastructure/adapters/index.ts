@@ -43,6 +43,7 @@ export * from "./DaemonSingleRecordFile.helper.js";
 export * from "./DaemonStatusFileAdapter.adapter.js";
 export * from "./DeclarationRepositoryAdapter.adapter.js";
 export * from "./DetachedGateJobs.helper.js";
+export * from "./DetachedReviewJobAdapter.adapter.js";
 export * from "./DoctorAttentionAdapter.adapter.js";
 export * from "./DoctorFindingRecord.helper.js";
 export * from "./DoctorNtfyAdapter.adapter.js";
