@@ -74,7 +74,7 @@ function verbCountsOf(timing: TimedPhases | null): VerbCounts {
 }
 
 function runOf(result: PollResult): Extract<PollResult, { run: unknown }>['run'] {
-  if (result.state === 'running') throw new Error('the gate job poll answered running');
+  if (result.state !== 'done' && result.state !== 'unreachable') throw new Error('the gate job poll answered ' + result.state);
   return result.run;
 }
 

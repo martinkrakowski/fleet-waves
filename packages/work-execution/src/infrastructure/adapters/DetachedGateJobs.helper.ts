@@ -127,7 +127,27 @@ if [ "$mode" = start ]; then
   fi
   [ -n "$runid" ] && [ "$mrun" = "$runid" ] || { echo "EXISTS"; exit 0; }
 fi
-[ -d "$dir" ] || { echo "LOST"; exit 0; }
+if [ ! -d "$dir" ]; then
+  # A command of a gate sequence has no directory until its supervisor reaches it (read only; the supervisor
+  # directory is the reserved role c900 of the same key hash).
+  hash=$(printf %s "$id" | cut -c1-24)
+  idx=$(printf %s "$id" | sed -n 's/^[0-9a-f]\{24\}-c\([0-9]\{1,3\}\)$/\1/p')
+  sup=$root/$hash-c900
+  if [ -n "$idx" ] && [ -d "$sup" ]; then
+    if ! { read sstart sdead _srun sn _swt < "$sup/meta" 2>/dev/null; }; then echo "ERROR"; exit 0; fi
+    case "$sstart$sdead$sn$idx" in ''|*[!0-9]*) echo "ERROR"; exit 0;; esac
+    [ -n "$sstart" ] && [ -n "$sdead" ] && [ -n "$sn" ] || { echo "ERROR"; exit 0; }
+    [ "$idx" -lt "$sn" ] || { echo "ERROR"; exit 0; }
+    if [ -f "$sup/ended" ]; then echo "NOTRUN $sstart $sdead"; exit 0; fi
+    spid=$(cat "$sup/pid" 2>/dev/null)
+    salive=0
+    if [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null && [ -r "/proc/$spid/cmdline" ] && tr "\000" "\n" < "/proc/$spid/cmdline" | grep -qxF -- "$sup"; then salive=1; fi
+    if [ -z "$spid" ] && [ "$now" -lt $((sstart + 10)) ]; then salive=1; fi
+    if [ "$salive" -eq 1 ]; then echo "QUEUED $sstart $sdead"; else echo "NOTRUN $sstart $sdead"; fi
+    exit 0
+  fi
+  echo "LOST"; exit 0
+fi
 read start deadline _run < "$dir/meta" || { echo "ERROR"; exit 0; }
 pid=$(cat "$dir/pid" 2>/dev/null)
 if [ -f "$dir/timed-out" ]; then echo "TIMEOUT $start $deadline"; exit 0; fi
@@ -222,6 +242,25 @@ for dir in "$root"/$prefix-*/; do
     if alive; then echo "J $id RUNNING $start $deadline"; else echo "J $id DIED $start $deadline"; fi
   fi
   n=$((n + 1))
+  case $id in
+    *-c900)
+      # The supervisor of a gate sequence: report every command that has no directory yet (read only).
+      if read sstart sdead _srun sn _swt < "$dir/meta" 2>/dev/null; then
+        case "$sstart$sdead$sn" in ''|*[!0-9]*) ;; *)
+          pid=$(cat "$dir/pid" 2>/dev/null)
+          if [ -f "$dir/ended" ]; then sword=NOTRUN; elif alive; then sword=QUEUED; else sword=NOTRUN; fi
+          sh=$(printf %s "$id" | cut -c1-24)
+          si=0
+          while [ "$si" -lt "$sn" ]; do
+            if [ ! -d "$root/$sh-c$si" ]; then
+              if [ "$n" -ge 1024 ]; then echo "J 0 0 0 0"; exit 0; fi
+              echo "J $sh-c$si $sword $sstart $sdead"; n=$((n + 1))
+            fi
+            si=$((si + 1))
+          done;;
+        esac
+      fi;;
+  esac
 done
 done
 echo "END $n"
@@ -385,7 +424,7 @@ const LIST_MAX_JOBS = 512;
 const LIST_MAX_BYTES = 256 * 1024;
 
 /** A batched status line: the job ref is the directory name `<24 hex hash>-<role>` of a gate job only. */
-const BATCH_J_POLLABLE = /^J ([0-9a-f]{24}-(?:c[0-9]{1,6}|install)) (RUNNING|TIMEDOUT|DIED) (\d{1,12}) (\d{1,12})$/;
+const BATCH_J_POLLABLE = /^J ([0-9a-f]{24}-(?:c[0-9]{1,6}|install)) (RUNNING|TIMEDOUT|DIED|QUEUED|NOTRUN) (\d{1,12}) (\d{1,12})$/;
 const BATCH_J_FINISHED = /^J ([0-9a-f]{24}-(?:c[0-9]{1,6}|install)) FINISHED (\d{1,12}) (\d{1,12}) (\d{1,3}) (\d{1,12}) ([0-9a-f]{64})$/;
 /** The same shape the batched status lines carry: `<24 hex hash>-<role>` of a gate job. */
 const JOB_REF_PATTERN = /^[0-9a-f]{24}-(?:c[0-9]{1,6}|install)$/;
@@ -399,7 +438,7 @@ const BATCH_MAX_ENTRIES = 1024;
 const BATCH_MAX_HASHES = 128;
 const BATCH_MAX_BYTES = 256 * 1024;
 
-export type BatchJobState = 'RUNNING' | 'TIMEDOUT' | 'DIED' | 'FINISHED';
+export type BatchJobState = 'RUNNING' | 'TIMEDOUT' | 'DIED' | 'FINISHED' | 'QUEUED' | 'NOTRUN';
 
 /** One job's read-only status from the batched script. The MAC is never verified here. */
 export interface BatchJobStatus {
@@ -450,11 +489,15 @@ export interface DetachedPollRequest {
 export type DetachedPollResult =
   | { readonly state: 'running'; readonly startedAtMs: number; readonly deadlineMs: number }
   | { readonly state: 'done'; readonly run: CommandRunResult; readonly elapsedMs: number }
+  /** A command of a gate sequence that its supervisor has not reached yet; the supervisor lives. Never a result. */
+  | { readonly state: 'queued'; readonly startedAtMs: number; readonly deadlineMs: number }
+  /** A command of a gate sequence that will never run: its supervisor ended, died or was stopped. Never a result. */
+  | { readonly state: 'notrun'; readonly startedAtMs: number; readonly deadlineMs: number }
   /** The poll itself failed (transport); nothing is known about the job. */
   | { readonly state: 'unreachable'; readonly run: CommandRunResult };
 
 interface ParsedStatus {
-  readonly kind: 'RUNNING' | 'FINISHED' | 'TIMEOUT' | 'DIED' | 'LOST' | 'ERROR' | 'EXISTS' | 'NOTOOLS';
+  readonly kind: 'RUNNING' | 'FINISHED' | 'TIMEOUT' | 'DIED' | 'LOST' | 'ERROR' | 'EXISTS' | 'NOTOOLS' | 'QUEUED' | 'NOTRUN';
   readonly startedAtMs: number;
   readonly deadlineMs: number;
   readonly exitCode: number | null;
@@ -472,7 +515,7 @@ function parseStatus(stdout: string): ParsedStatus | null {
   if (kind === 'LOST' || kind === 'ERROR' || kind === 'EXISTS' || kind === 'NOTOOLS') {
     return { kind, ...none };
   }
-  if (kind !== 'RUNNING' && kind !== 'FINISHED' && kind !== 'TIMEOUT' && kind !== 'DIED') {
+  if (kind !== 'RUNNING' && kind !== 'FINISHED' && kind !== 'TIMEOUT' && kind !== 'DIED' && kind !== 'QUEUED' && kind !== 'NOTRUN') {
     return null;
   }
   const start = Number(parts[1]);
@@ -1080,6 +1123,12 @@ export class DetachedGateJobs {
     }
     if (parsed.kind === 'RUNNING') {
       return { state: 'running', startedAtMs: parsed.startedAtMs, deadlineMs: parsed.deadlineMs };
+    }
+    if (parsed.kind === 'QUEUED') {
+      return { state: 'queued', startedAtMs: parsed.startedAtMs, deadlineMs: parsed.deadlineMs };
+    }
+    if (parsed.kind === 'NOTRUN') {
+      return { state: 'notrun', startedAtMs: parsed.startedAtMs, deadlineMs: parsed.deadlineMs };
     }
     if (parsed.kind === 'LOST') {
       return { state: 'done', run: failedRun('gate job record is gone from the host', 'spawn-error'), elapsedMs: 0 };
