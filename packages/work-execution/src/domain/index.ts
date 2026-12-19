@@ -184,6 +184,7 @@ export * from "./work-board.js";
 export * from "./work-board-facts.js";
 export * from "./work-board-steps.js";
 export * from "./work-order-expiry.js";
+export * from "./work-order-pins.js";
 export * from "./work-ordering.js";
 export * from "./work-ordering-metrics.js";
 export * from "./work-ordering-rates.js";
