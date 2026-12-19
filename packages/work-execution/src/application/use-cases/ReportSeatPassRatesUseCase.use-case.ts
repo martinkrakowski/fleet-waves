@@ -3,7 +3,7 @@
  * rates by seat and tier. It writes nothing.
  */
 
-import { seatPassRates } from '../../domain/seat-pass-rates.js';
+import { PROMOTION_MIN_GATE_RATE, PROMOTION_MIN_REVIEW_RATE, seatPassRates } from '../../domain/seat-pass-rates.js';
 import type {
   ReportSeatPassRatesPort,
   ReportSeatPassRatesRequest,
@@ -34,7 +34,12 @@ export class ReportSeatPassRatesUseCase implements ReportSeatPassRatesPort {
       const runs = await this.deps.runRepo.list();
       const journals = await journalsForRuns(this.deps.runJournal, runs.map((run) => run.runId));
       const attempts = await this.deps.attemptRepo.listAllAttempts();
-      return { outcome: 'reported', minSample, seats: seatPassRates({ runs, journals, attempts, minSample }) };
+      return {
+        outcome: 'reported',
+        minSample,
+        rule: { minSample, minGateRate: PROMOTION_MIN_GATE_RATE, minReviewRate: PROMOTION_MIN_REVIEW_RATE },
+        seats: seatPassRates({ runs, journals, attempts, minSample }),
+      };
     } catch {
       return { outcome: 'refused', reason: 'unreadable' };
     }

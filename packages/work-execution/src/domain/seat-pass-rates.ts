@@ -1,12 +1,21 @@
 /**
  * Gate and review pass rates by seat, role and tier, read from run records, run journals and attempt records.
- * Pure. A report only: it proposes nothing to the configuration and changes nothing.
+ * Pure. A report only: its proposal is for an operator to act on, and nothing changes configuration.
+ *
+ * The rule: with at least `minSample` gate verdicts and `minSample` review verdicts, a row whose gate rate and
+ * review rate both reach the bar reads `propose-promotion`, and any other such row `keep`. With fewer of
+ * either it reads `insufficient-sample`.
  */
 
 import type { AttemptRecord } from './execution-records.js';
 import type { LaneRunJournalEntryRecord } from './lane-run-journal.js';
 import type { LaneRunRecord } from './lane-run-records.js';
 import { parseLaneRunKey } from './lane-run-keys.js';
+
+export const PROMOTION_MIN_GATE_RATE = 0.8;
+export const PROMOTION_MIN_REVIEW_RATE = 0.8;
+
+export type SeatProposal = 'propose-promotion' | 'keep' | 'insufficient-sample';
 
 export interface PassCount {
   readonly passed: number;
@@ -23,6 +32,7 @@ export interface SeatPassRateRow {
   readonly review: PassCount;
   /** True when both counts reach the minimum sample size. */
   readonly sampleSufficient: boolean;
+  readonly proposal: SeatProposal;
 }
 
 interface Verdicts {
@@ -44,7 +54,11 @@ function verdictsByAttempt(entries: readonly LaneRunJournalEntryRecord[]): Map<s
       continue;
     }
     const own = verdicts.get(current) ?? {};
-    if (entry.reasonCode === 'gate-passed' || entry.reasonCode === 'gate-failed') {
+    if (
+      (entry.reasonCode === 'gate-passed' || entry.reasonCode === 'gate-failed') &&
+      parsed?.kind === 'step' &&
+      parsed.step === 'gate'
+    ) {
       own.gate = entry.reasonCode === 'gate-passed';
     } else if (
       (entry.reasonCode === 'review-passed' || entry.reasonCode === 'review-failed') &&
@@ -97,13 +111,18 @@ export function seatPassRates(input: {
   });
   return [...counts.keys()].sort().map((key) => {
     const row = counts.get(key)!;
+    const gate = countOf(row.gate);
+    const review = countOf(row.review);
+    const sampleSufficient = gate.rate !== null && review.rate !== null;
+    const meetsBar = (gate.rate ?? 0) >= PROMOTION_MIN_GATE_RATE && (review.rate ?? 0) >= PROMOTION_MIN_REVIEW_RATE;
     return {
       seatId: row.seatId,
       role: row.role,
       tier: row.tier,
-      gate: countOf(row.gate),
-      review: countOf(row.review),
-      sampleSufficient: row.gate[1] >= input.minSample && row.review[1] >= input.minSample,
+      gate,
+      review,
+      sampleSufficient,
+      proposal: !sampleSufficient ? 'insufficient-sample' : meetsBar ? 'propose-promotion' : 'keep',
     };
   });
 }

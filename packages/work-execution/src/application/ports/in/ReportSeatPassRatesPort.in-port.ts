@@ -11,7 +11,13 @@ export interface ReportSeatPassRatesRequest {
 }
 
 export type ReportSeatPassRatesResult =
-  | { readonly outcome: 'reported'; readonly minSample: number; readonly seats: readonly SeatPassRateRow[] }
+  | {
+      readonly outcome: 'reported';
+      readonly minSample: number;
+      /** The bar each row's `proposal` is judged against. */
+      readonly rule: { readonly minSample: number; readonly minGateRate: number; readonly minReviewRate: number };
+      readonly seats: readonly SeatPassRateRow[];
+    }
   | { readonly outcome: 'refused'; readonly reason: 'invalid-request' | 'unreadable' };
 
 export interface ReportSeatPassRatesPort {

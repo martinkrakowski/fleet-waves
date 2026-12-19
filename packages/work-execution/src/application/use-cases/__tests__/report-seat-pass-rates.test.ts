@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
+import { seatPassRates } from '../../../domain/seat-pass-rates.js';
 import { ReportSeatPassRatesUseCase } from '../ReportSeatPassRatesUseCase.use-case.js';
 
 const RUN = 'run-01JB0000000000000000000000';
@@ -52,6 +53,7 @@ describe('ReportSeatPassRatesUseCase', () => {
     expect(await report(1)).toEqual({
       outcome: 'reported',
       minSample: 1,
+      rule: { minSample: 1, minGateRate: 0.8, minReviewRate: 0.8 },
       seats: [
         {
           seatId: 'seat-a',
@@ -60,9 +62,45 @@ describe('ReportSeatPassRatesUseCase', () => {
           gate: { passed: 1, total: 2, rate: 0.5 },
           review: { passed: 1, total: 1, rate: 1 },
           sampleSufficient: true,
+          proposal: 'keep',
         },
       ],
     });
+  });
+
+  it('proposes promotion only with both samples and both rates at the bar', () => {
+    const rows = (gates: readonly boolean[], reviews: readonly boolean[], minSample: number) => {
+      const count = Math.max(gates.length, reviews.length);
+      const entries = Array.from({ length: count }, (_, index) => [
+        intent(`id-${index}`, index + 1),
+        ...(index < gates.length ? [verdict('gate', gates[index] ? 'gate-passed' : 'gate-failed')] : []),
+        ...(index < reviews.length ? [verdict('code-review', reviews[index] ? 'review-passed' : 'review-failed')] : []),
+      ]).flat();
+      return seatPassRates({
+        runs: [{ runId: RUN, tier: 1 }] as never,
+        journals: new Map([[RUN, entries]]),
+        attempts: Array.from({ length: count }, (_, index) => ({
+          id: `id-${index}`,
+          seatSelection: { seatId: 'seat-a', role: 'fix' },
+        })) as never,
+        minSample,
+      })[0]?.proposal;
+    };
+    const fourOfFive = [true, true, true, true, false];
+    expect(rows(fourOfFive, fourOfFive, 5)).toBe('propose-promotion');
+    expect(rows(fourOfFive, [true, true, true, false, false], 5)).toBe('keep');
+    expect(rows([true, true, true, false, false], fourOfFive, 5)).toBe('keep');
+    expect(rows(fourOfFive, [true], 5)).toBe('insufficient-sample');
+  });
+
+  it('counts a gate reason only from a gate step', () => {
+    const [row] = seatPassRates({
+      runs: [{ runId: RUN, tier: 1 }] as never,
+      journals: new Map([[RUN, [intent('one', 1), verdict('code-review', 'gate-passed'), verdict('gate', 'review-passed')]]]),
+      attempts: [{ id: 'one', seatSelection: { seatId: 'seat-a', role: 'fix' } }] as never,
+      minSample: 1,
+    });
+    expect(row).toBeUndefined();
   });
 
   it('shows no rate below the minimum sample and refuses a bad minimum', async () => {
