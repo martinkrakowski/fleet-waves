@@ -659,7 +659,8 @@ export function deriveWorkOrderingComparison(input: unknown, isProxy: IsProxy): 
 
     let idleSlotMinutes: number | null = null;
     let replayedIdleSlotMinutes: number | null = null;
-    if (idleObservations !== null) {
+    // No observation is no measurement: an empty list is unknown, never zero.
+    if (idleObservations !== null && idleObservations.length > 0) {
       let measured = 0;
       let replayed = 0;
       for (const observation of idleObservations) {

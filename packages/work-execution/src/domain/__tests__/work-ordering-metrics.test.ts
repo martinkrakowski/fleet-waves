@@ -852,6 +852,97 @@ describe('deriveWorkOrderingMetricsReport', () => {
       ).toMatchObject({ ok: false, reason: 'invalid-input', path: 'replayedIdleEstimates[1].comparisonId' });
     });
 
+    it('comparison idle totals are null for absent, null and empty observations and numbers only for a complete list', () => {
+      const idle = (idleObservations: unknown): unknown =>
+        deriveWorkOrderingComparison(
+          comparisonInput(idleObservations === undefined ? {} : { idleObservations }),
+          isProxy,
+        );
+      const unknown = { ok: true, comparison: { idleSlotMinutes: null }, replayedIdleSlotMinutes: null };
+      expect(idle(undefined)).toMatchObject(unknown);
+      expect(idle(null)).toMatchObject(unknown);
+      expect(idle([])).toMatchObject(unknown);
+      expect(idle([{ durationMinutes: 10, freeSlots: 2, readyAdmissibleCount: 1 }])).toMatchObject({
+        ok: true,
+        comparison: { idleSlotMinutes: 20 },
+        replayedIdleSlotMinutes: expect.any(Number),
+      });
+    });
+
+    it('every report aggregate reads missing, null, empty and partly unknown inputs as unknown, never measured or fulfilled', () => {
+      const run = (id: string, createdAtIso: string): Record<string, unknown> =>
+        metricRun({ runId: id, workOrderId: `wo-${id}`, createdAtIso, endedAtIso: createdAtIso });
+      const windowRun = run('w', '2026-12-02T00:00:00.000Z');
+      const baselineRun = run('b', '2026-11-25T00:00:00.000Z');
+      const estimate = (comparisonId: string): Record<string, unknown> => ({
+        comparisonId,
+        replayedIdleSlotMinutes: 30,
+      });
+      const cases: {
+        readonly name: string;
+        readonly overrides: Record<string, unknown>;
+        readonly expected: Record<string, unknown>;
+      }[] = [
+        { name: 'no journal entries', overrides: { journalEntries: [] }, expected: {
+          idleSlots: { actualIdleSlotMinutes: null, replayedIdleSlotMinutes: null },
+          agreement: { agreementRate: null } } },
+        { name: 'comparison with null idle total', overrides: { journalEntries: [comparisonEntry({ idleSlotMinutes: null })] }, expected: {
+          idleSlots: { actualIdleSlotMinutes: null, replayedIdleSlotMinutes: null, measuredIdleCount: 0 } } },
+        { name: 'comparison with zero starts', overrides: { journalEntries: [comparisonEntry({ inWave1Count: 0, totalStartedCount: 0 })] }, expected: {
+          agreement: { agreementRate: null } } },
+        { name: 'no replay estimates', overrides: { replayedIdleEstimates: [] }, expected: {
+          idleSlots: { replayedIdleSlotMinutes: null } } },
+        { name: 'replay estimates absent', overrides: { replayedIdleEstimates: undefined }, expected: {
+          idleSlots: { replayedIdleSlotMinutes: null } } },
+        { name: 'replay estimate for only one measured comparison', overrides: {
+          journalEntries: [comparisonEntry(), comparisonEntry({ recordId: 'cmp-2' })],
+          replayedIdleEstimates: [estimate('cmp-1')] }, expected: {
+          idleSlots: { actualIdleSlotMinutes: 120, replayedIdleSlotMinutes: null } } },
+        { name: 'one measured and one unknown idle comparison', overrides: {
+          journalEntries: [comparisonEntry(), comparisonEntry({ recordId: 'cmp-2', idleSlotMinutes: null })] }, expected: {
+          idleSlots: { unknownIdleCount: 1 } } },
+        { name: 'no runs at all', overrides: { runs: [] }, expected: {
+          guardRails: { laneCount: 0, parkRate: null, fixRoundsPerLane: null, overlapWaitsPerLane: null, anyWorse: null } } },
+        { name: 'no baseline runs', overrides: { runs: [windowRun] }, expected: {
+          guardRails: { baselineParkRate: null, baselineFixRoundsPerLane: null, baselineOverlapWaitsPerLane: null, anyWorse: null } } },
+        { name: 'no window runs', overrides: { runs: [baselineRun] }, expected: {
+          guardRails: { laneCount: 0, parkRate: null, anyWorse: null } } },
+        { name: 'a source not read', overrides: { sources: { journal: 'read', runs: 'read', runJournal: 'read', workOrders: 'read', traces: 'not-read' } }, expected: {
+          incomplete: true, guardRails: { anyWorse: null } } },
+      ];
+      for (const row of cases) {
+        const input = goodInput({ runs: [windowRun, baselineRun], ...row.overrides });
+        for (const key of Object.keys(input)) {
+          if (input[key] === undefined) {
+            delete input[key];
+          }
+        }
+        const result = deriveWorkOrderingMetricsReport(input, isProxy);
+        expect(result, row.name).toMatchObject({
+          ok: true,
+          report: { ...row.expected, phase3Gate: { eligible: null } },
+        });
+      }
+      // The complete row is the only one that decides, so the table is not vacuous.
+      expect(deriveWorkOrderingMetricsReport(goodInput(), isProxy)).toMatchObject({
+        ok: true,
+        report: { phase3Gate: { eligible: true } },
+      });
+    });
+
+    it('accepts suggestion wave and position at the cap and refuses one above it', () => {
+      const withWave = (wave: number, position: number): unknown =>
+        deriveWorkOrderingComparison(
+          comparisonInput({
+            suggestion: { ...suggestion(), waves: [{ workOrderId: 'wo-a', wave, position }] },
+          }),
+          isProxy,
+        );
+      expect(withWave(1_000_000, 1_000_000)).toMatchObject({ ok: true });
+      expect(withWave(1_000_001, 1)).toMatchObject({ ok: false, reason: 'invalid-input' });
+      expect(withWave(1, 1_000_001)).toMatchObject({ ok: false, reason: 'invalid-input' });
+    });
+
     it('counts duplicate wave-1 work order ids once', () => {
       const result = deriveWorkOrderingComparison(
         comparisonInput({
