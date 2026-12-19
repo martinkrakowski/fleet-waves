@@ -194,19 +194,19 @@ function isInsideDirectory(directory: string, candidate: string): boolean {
  * fails when anything, a link included, already exists), `iflag=nofollow` reads only a regular file at that name,
  * and `mv -T` renames over the target name (it replaces a link, it never follows one).
  */
-export function exclusiveWriteArgv(path: string): readonly string[] {
+function exclusiveWriteArgv(path: string): readonly string[] {
   return ['dd', `of=${path}`, 'conv=excl,fsync', 'oflag=nofollow', 'status=none'];
 }
 
-export function boundedReadArgv(path: string): readonly string[] {
+function boundedReadArgv(path: string): readonly string[] {
   return ['dd', `if=${path}`, 'iflag=nofollow', 'bs=4096', 'count=1', 'status=none'];
 }
 
-export function fillCreatedFileArgv(path: string): readonly string[] {
+function fillCreatedFileArgv(path: string): readonly string[] {
   return ['dd', `of=${path}`, 'conv=nocreat,notrunc,fsync', 'oflag=nofollow', 'status=none'];
 }
 
-export function replaceFileArgv(temporary: string, target: string): readonly string[] {
+function replaceFileArgv(temporary: string, target: string): readonly string[] {
   return ['mv', '-T', '--', temporary, target];
 }
 
@@ -468,8 +468,8 @@ async function prepareScratch(
   return prepareFreshScratch(options.executor, paths, commit);
 }
 
-/** Exported for the tests: the part of a lane-file write that needs no repository. */
-export async function writePrivateFile(
+/** The part of a lane-file write that follows the checks of `writeLaneFile` (directory, fixed names, size, ownership). */
+async function writePrivateFile(
   executor: CommandExecutorPort,
   laneDir: string,
   fileName: string,

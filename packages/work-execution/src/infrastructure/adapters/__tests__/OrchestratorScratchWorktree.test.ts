@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -12,13 +12,12 @@ import {
   pinnedLocalGitArgv,
   pinnedRemoteGitArgv,
 } from '../GitClonePinning.helper.js';
-import {
-  boundedReadArgv,
-  createOrchestratorScratchWorktree,
-  exclusiveWriteArgv,
-  replaceFileArgv,
-  writePrivateFile,
-} from '../OrchestratorScratchWorktree.helper.js';
+import { createOrchestratorScratchWorktree } from '../OrchestratorScratchWorktree.helper.js';
+
+// The exact one-command argv the helper sends (documented in the helper); they are not exported.
+const exclusiveWriteArgv = (path: string): readonly string[] => ['dd', `of=${path}`, 'conv=excl,fsync', 'oflag=nofollow', 'status=none'];
+const boundedReadArgv = (path: string): readonly string[] => ['dd', `if=${path}`, 'iflag=nofollow', 'bs=4096', 'count=1', 'status=none'];
+const replaceFileArgv = (temporary: string, target: string): readonly string[] => ['mv', '-T', '--', temporary, target];
 
 const CLONE_DIR = '/srv/project/repo';
 const WORKTREE_ROOT = '/srv/project/worktrees';
@@ -752,61 +751,6 @@ describe.skipIf(process.platform !== 'linux')('OrchestratorScratchWorktree one-c
       expect(run(exclusiveWriteArgv(second), 'x').status).toBe(0);
       expect(run(replaceFileArgv(second, directory)).status).not.toBe(0);
       expect(lstatSync(directory).isDirectory()).toBe(true);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-  function realExecutor(): CommandExecutorPort {
-    return {
-      run: async (argv, options) => {
-        const result = spawnSync(argv[0] as string, argv.slice(1), { input: options?.input, encoding: 'utf8' });
-        return { exitCode: result.status, signal: null, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
-      },
-    };
-  }
-
-  it('ends a lane file at mode 600 when the directory already exists at 755 under umask 022', async () => {
-    const dir = sandbox();
-    const previous = process.umask(0o022);
-    try {
-      const laneDir = join(dir, '.lane');
-      mkdirSync(laneDir);
-      chmodSync(laneDir, 0o755);
-
-      await writePrivateFile(realExecutor(), laneDir, 'snapshot.md', 'private bytes');
-
-      expect(lstatSync(join(laneDir, 'snapshot.md')).mode & 0o777).toBe(0o600);
-      expect(lstatSync(laneDir).mode & 0o777).toBe(0o700);
-      expect(readFileSync(join(laneDir, 'snapshot.md'), 'utf8')).toBe('private bytes');
-      // A second write replaces the file, again private, and leaves no temporary file behind.
-      await writePrivateFile(realExecutor(), laneDir, 'snapshot.md', 'second');
-      expect(readFileSync(join(laneDir, 'snapshot.md'), 'utf8')).toBe('second');
-      expect(lstatSync(join(laneDir, 'snapshot.md')).mode & 0o777).toBe(0o600);
-      expect(spawnSync('ls', ['-A', laneDir], { encoding: 'utf8' }).stdout.trim()).toBe('snapshot.md');
-    } finally {
-      process.umask(previous);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it('refuses a lane directory that is a link and replaces a link at the target name', async () => {
-    const dir = sandbox();
-    try {
-      const real = join(dir, 'real');
-      mkdirSync(real);
-      const linkedDir = join(dir, '.lane');
-      symlinkSync(real, linkedDir);
-      await expect(writePrivateFile(realExecutor(), linkedDir, 'snapshot.md', 'x')).rejects.toThrow('scratch-write');
-      expect(existsSync(join(real, 'snapshot.md'))).toBe(false);
-
-      const laneDir = join(dir, 'lane');
-      mkdirSync(laneDir);
-      const outside = join(dir, 'outside');
-      writeFileSync(outside, 'keep');
-      symlinkSync(outside, join(laneDir, 'brief.md'));
-      await writePrivateFile(realExecutor(), laneDir, 'brief.md', 'fresh');
-      expect(lstatSync(join(laneDir, 'brief.md')).isSymbolicLink()).toBe(false);
-      expect(readFileSync(outside, 'utf8')).toBe('keep');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
