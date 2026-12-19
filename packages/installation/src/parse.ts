@@ -3626,6 +3626,24 @@ function parseConductorOrchestratorScratchField(
   return parseConductorOrchestratorScratch(scratch, hosts, errors);
 }
 
+function parseConductorOrchestratorOperatorDirField(
+  value: JsonObject,
+  path: string,
+  errors: string[],
+): string | undefined {
+  if (!Object.hasOwn(value, 'operatorDir')) {
+    return undefined;
+  }
+  const operatorDir = readOwnDataProperty(value as Record<string, unknown>, 'operatorDir');
+  if (!isConductorOrchestratorTickCloneDir(operatorDir)) {
+    errors.push(
+      `${path}.operatorDir: must be an absolute normalised path (not /) with no empty, "." or ".." segment and at most 512 characters`,
+    );
+    return undefined;
+  }
+  return operatorDir;
+}
+
 function parseConductorOrchestratorTick(
   conductor: JsonObject,
   seats: readonly SeatSection[] | undefined,
@@ -3670,6 +3688,7 @@ function parseConductorOrchestratorTick(
     errors,
   );
   const scratch = parseConductorOrchestratorScratchField(value, hosts, errors);
+  const operatorDir = parseConductorOrchestratorOperatorDirField(value, path, errors);
 
   if (errors.length !== before) {
     return undefined;
@@ -3683,6 +3702,7 @@ function parseConductorOrchestratorTick(
     ...(timeoutMinutes !== undefined ? { timeoutMinutes } : {}),
     ...(keepDays !== undefined ? { keepDays } : {}),
     ...(scratch !== undefined ? { scratch } : {}),
+    ...(operatorDir !== undefined ? { operatorDir } : {}),
   };
 }
 
