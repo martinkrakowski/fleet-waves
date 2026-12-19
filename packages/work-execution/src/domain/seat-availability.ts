@@ -3,6 +3,8 @@
  * instant and the seed. A chain with no availability field anywhere comes back exactly as written.
  */
 
+import { parseIsoInstantMs } from '@fleet/shared';
+
 /** The availability fields of one chain step or seat, as a structural subset. */
 export interface SeatAvailabilityFacts {
   readonly state?: string;
@@ -20,9 +22,9 @@ export function isSeatInactive(facts: SeatAvailabilityFacts | undefined, nowIso:
   if (facts?.state !== 'inactive') {
     return false;
   }
-  const end = Date.parse(facts.until ?? '');
-  const now = Date.parse(nowIso);
-  return Number.isNaN(end) || Number.isNaN(now) || now < end;
+  const end = parseIsoInstantMs(facts.until);
+  const now = parseIsoInstantMs(nowIso);
+  return end === null || now === null || now < end;
 }
 
 /** FNV-1a with a final mix: a stable 32-bit draw from a text, so a given run always draws the same. */
@@ -42,17 +44,28 @@ function shareOf(step: SeatAvailabilityFacts): number {
   return Number.isFinite(weight) && weight > 0 ? weight : 0;
 }
 
+/** A 53-bit uniform draw in `[0, 1)` built from two independent 32-bit hashes. */
+function drawUnit(seed: string): number {
+  const high = draw(`${seed}\u0000hi`) >>> 5;
+  const low = draw(`${seed}\u0000lo`) >>> 6;
+  return (high * 67_108_864 + low) / 9_007_199_254_740_992;
+}
+
 /** Orders one priority group: seats are drawn one at a time, in proportion to weight. */
 function drawnByWeight<S extends { readonly seatId: string } & SeatAvailabilityFacts>(group: S[], seed: string): S[] {
   const left = [...group];
   const out: S[] = [];
   while (left.length > 1) {
-    const total = left.reduce((sum, step) => sum + shareOf(step), 0);
-    if (total <= 0) {
+    const shares = left.map(shareOf);
+    const maxWeight = Math.max(...shares);
+    if (maxWeight <= 0) {
       break;
     }
-    let ticket = draw(`${seed}\u0000${out.length}`) % total;
-    const index = left.findIndex((step) => (ticket -= shareOf(step)) < 0);
+    const normalized = shares.map((share) => share / maxWeight);
+    const total = normalized.reduce((sum, share) => sum + share, 0);
+    let ticket = drawUnit(`${seed}\u0000${out.length}`) * total;
+    const found = normalized.findIndex((share) => (ticket -= share) < 0);
+    const index = found < 0 ? left.length - 1 : found;
     out.push(...left.splice(index, 1));
   }
   return [...out, ...left];
