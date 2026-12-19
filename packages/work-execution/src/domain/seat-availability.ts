@@ -36,14 +36,23 @@ function draw(text: string): number {
   return (hash ^ (hash >>> 16)) >>> 0;
 }
 
+/** A step's share: 1 when unset, and nothing for a value that is not a positive number. */
+function shareOf(step: SeatAvailabilityFacts): number {
+  const weight = step.weight ?? 1;
+  return Number.isFinite(weight) && weight > 0 ? weight : 0;
+}
+
 /** Orders one priority group: seats are drawn one at a time, in proportion to weight. */
 function drawnByWeight<S extends { readonly seatId: string } & SeatAvailabilityFacts>(group: S[], seed: string): S[] {
   const left = [...group];
   const out: S[] = [];
   while (left.length > 1) {
-    const total = left.reduce((sum, step) => sum + (step.weight ?? 1), 0);
+    const total = left.reduce((sum, step) => sum + shareOf(step), 0);
+    if (total <= 0) {
+      break;
+    }
     let ticket = draw(`${seed}\u0000${out.length}`) % total;
-    const index = left.findIndex((step) => (ticket -= step.weight ?? 1) < 0);
+    const index = left.findIndex((step) => (ticket -= shareOf(step)) < 0);
     out.push(...left.splice(index, 1));
   }
   return [...out, ...left];

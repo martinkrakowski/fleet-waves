@@ -56,6 +56,21 @@ describe('offeredSteps', () => {
   });
 });
 
+describe('weights that are not positive numbers', () => {
+  it.each([-1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, 0])('are refused by the adapter (%s)', (weight) => {
+    const source = { seats: [{ id: 'a', tool: 'opencode', model: 'm' }], chains: { implementer: [{ seatId: 'a', weight }] } };
+    expect(new SeatCatalogAdapter(source).readSeatCatalog().outcome).toBe('unknown');
+    expect(seatPlanFromCatalog(source, { nowIso: NOW })).toHaveProperty('reason');
+  });
+
+  it('keeps chain order in a group whose weights sum to nothing', () => {
+    const steps = [{ seatId: 'a', priority: 0, weight: -1 }, { seatId: 'b', priority: 0 }, { seatId: 'c', priority: 0, weight: 0 }];
+    for (const seed of seeds.slice(0, 50)) {
+      expect(ids(steps, seed)).toEqual(['b', 'a', 'c']);
+    }
+  });
+});
+
 const seat = (id: string, extra: Record<string, unknown> = {}) => ({ id, tool: 'opencode', model: `model-${id}`, ...extra });
 const catalog = (implementer: Step[], reviewer: Step[] = [{ seatId: 'r' }], fix?: Step[]) => ({
   seats: [seat('a'), seat('b'), seat('r')],
@@ -101,7 +116,7 @@ describe('an unreadable seat catalogue', () => {
 
   it('is reported as unreadable and fails the bar, while no catalogue at all bars nothing', async () => {
     expect(turnedOffSeatsOf(broken, 'reviewer', NOW)).toMatchObject({ unreadable: true });
-    await expect(resolver(broken)('w', 'implementer')).rejects.toThrow('seat-catalogue-unreadable');
+    await expect(resolver(broken)('w', 'implementer')).rejects.toThrow('seat-bar-unreadable');
     expect(await resolver(absent)('w', 'implementer')).toEqual([]);
   });
 
@@ -132,6 +147,23 @@ describe('seatBarResolver', () => {
     expect(await resolve('w')).toEqual(['free']);
     expect(await resolve('w', 'implementer')).toEqual(['free']);
     expect(await resolve('w', 'reviewer')).toEqual(['r']);
+  });
+
+  it('gives no seat when resting is on and the attempts cannot be read', async () => {
+    const failing = (restMinutes: number) =>
+      seatBarResolver({
+        freeSeatBar: async () => [],
+        seatCatalog: new SeatCatalogAdapter(source),
+        attempts: {
+          listAllAttempts: async () => {
+            throw new Error('store');
+          },
+        },
+        restMinutes,
+        nowIso: () => NOW,
+      })('w', 'implementer');
+    await expect(failing(60)).rejects.toThrow('seat-bar-unreadable');
+    await expect(failing(0)).resolves.toEqual([]);
   });
 
   it('rests a refused seat only when asked, and never the last one', async () => {

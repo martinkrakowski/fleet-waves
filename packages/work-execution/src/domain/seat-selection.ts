@@ -865,7 +865,8 @@ function availabilityOf(raw: Record<string, unknown>, states: readonly string[])
     if (value === undefined) {
       continue;
     }
-    if (typeof value !== type) {
+    // Numbers are whole: a priority from 0, a weight from 1. Anything else would break the draw.
+    if (typeof value !== type || (type === 'number' && !(Number.isInteger(value) && (value as number) >= (key === 'weight' ? 1 : 0)))) {
       return null;
     }
     out[key] = value;

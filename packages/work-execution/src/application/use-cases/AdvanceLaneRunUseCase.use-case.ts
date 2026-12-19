@@ -49,6 +49,7 @@ import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-por
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { WorkspacePort } from '../ports/out/WorkspacePort.out-port.js';
+import { SeatBarUnreadableError } from './free-seat-eligibility.js';
 import type { FreeSeatBarResolver, SeatBarRole } from './free-seat-eligibility.js';
 import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { AttemptArtifactPort } from '../ports/out/AttemptArtifactPort.out-port.js';
@@ -488,7 +489,15 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
 
     // The pass's own time rides on the context of this advance, for the merged-list window and its memo.
     const passCtx: AdvanceStepContext & { readonly nowIso: string } = { ...this.ctx, nowIso: request.nowIso };
-    let gathered = await gatherFacts(passCtx, record, entries, request, journalState);
+    let gathered: Awaited<ReturnType<typeof gatherFacts>>;
+    try {
+      gathered = await gatherFacts(passCtx, record, entries, request, journalState);
+    } catch (error) {
+      if (!(error instanceof SeatBarUnreadableError)) {
+        throw error;
+      }
+      return { outcome: 'waiting', reason: 'facts-inconsistent' };
+    }
     let decisionRecord: LaneRunRecord = record;
     // A parked run whose notice did not land re-raises it under its saved park
     // key on every advance until it lands. For an owner-question reason the

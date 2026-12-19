@@ -1,3 +1,4 @@
+import { SeatBarUnreadableError } from '../free-seat-eligibility.js';
 /**
  * Unit tests for K4-5: the conductor acts `prepare` (the round-0 seat pivot),
  * `dispatch` (through `DispatchAttemptPort`, with the pivot's conductor seat
@@ -813,6 +814,18 @@ describe('AdvanceLaneRunUseCase dispatch, prepare and cancel acts (K4-5)', () =>
     const harness = await makeHarness(runRecord(), [attemptFixture()]);
     await admit(harness, 'attempt-example-1');
     Object.assign(harness.deps, { turnedOffSeats: () => ({ off: [], unreadable: true }) });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
+    expect(harness.dispatchRequests).toHaveLength(0);
+  });
+
+  it('waits, neither dispatching nor parking, when the seat bar cannot be read', async () => {
+    const harness = await makeHarness(runRecord(), [attemptFixture()]);
+    await admit(harness, 'attempt-example-1');
+    Object.assign(harness.deps, {
+      freeSeatBar: async () => {
+        throw new SeatBarUnreadableError();
+      },
+    });
     expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
     expect(harness.dispatchRequests).toHaveLength(0);
   });

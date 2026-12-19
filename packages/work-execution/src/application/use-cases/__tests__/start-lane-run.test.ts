@@ -1,3 +1,4 @@
+import { SeatBarUnreadableError } from '../free-seat-eligibility.js';
 /**
  * Unit tests for K7-5b: `StartLaneRunUseCase` (reserve → worktree → brief →
  * attempt → run, in the owner's order) and its crash-and-refusal table. A
@@ -2899,6 +2900,19 @@ describe('free seats and the first pass (CB17)', () => {
 
   it('starts nothing while the seat catalogue cannot be read', async () => {
     const harness = makeHarness({ turnedOffSeats: () => ({ chain: [], off: [], unreadable: true }) });
+    const result = await harness.useCase.startLaneRun(
+      requestFixture({ tier: 2, brief: briefFixture({ seatPlan: freePlan }) }),
+    );
+    expect(result).toMatchObject({ outcome: 'refused', reason: 'no-seat-plan' });
+    expect(harness.briefCalls).toHaveLength(0);
+  });
+
+  it('starts nothing when the seat bar cannot be read', async () => {
+    const harness = makeHarness({
+      freeSeatBar: async () => {
+        throw new SeatBarUnreadableError();
+      },
+    });
     const result = await harness.useCase.startLaneRun(
       requestFixture({ tier: 2, brief: briefFixture({ seatPlan: freePlan }) }),
     );
