@@ -43,6 +43,10 @@ export interface DiagnoseInvariantFailureCounts {
   readonly notifyFailures: number;
   /** True when recent findings could not be read, so the debounce could not be applied. */
   readonly findingsLogUnavailable: boolean;
+  /** Advisories recovered after three consecutive ok verdicts. */
+  readonly recovered?: number;
+  /** True when the advisory store could not be read or written, so the advisory flow failed closed. */
+  readonly advisoryStoreUnavailable?: boolean;
 }
 
 export type DiagnoseInvariantFailureResult =
