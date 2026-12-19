@@ -116,6 +116,8 @@ describe('conductor refresh-seat-plan', () => {
       await runtime.conductor.driverLease.acquire({ holderId: 'driver-other', observedFence: 0, leaseUntilIso: LEASE_UNTIL, nowIso: NOW }),
     ).toMatchObject({ outcome: 'ok' });
     const journalBefore = (await runtime.conductor.laneRunJournal.listForRun(RUN)).length;
+    const runBefore = await runtime.conductor.laneRunRepository.get(RUN);
+    expect(runBefore).not.toBeNull();
     const result = await run(runtime, stateDir, [RUN]);
     expect(result.code).toBe(1);
     expect(JSON.parse(result.out)).toEqual({ outcome: 'refused', reason: 'driver-lease-live' });
@@ -123,13 +125,16 @@ describe('conductor refresh-seat-plan', () => {
     expect(attempt.revision).toBe(1);
     expect(attempt.seatPlan).toEqual(OLD_PLAN);
     expect((await runtime.conductor.laneRunJournal.listForRun(RUN)).length).toBe(journalBefore);
+    expect(await runtime.conductor.laneRunRepository.get(RUN)).toEqual(runBefore);
   });
 
   it('refreshes a parked run through the production wiring: exit 0, one JSON line, the attempt holds the new seats', async () => {
     const { runtime, stateDir } = setup();
     await seedParkedRun(runtime);
+    const runBefore = await runtime.conductor.laneRunRepository.get(RUN);
     const result = await run(runtime, stateDir, [RUN]);
     expect(result.code).toBe(0);
+    expect(await runtime.conductor.laneRunRepository.get(RUN)).toEqual(runBefore);
     expect(result.out.trim().split('\n')).toHaveLength(1);
     expect(JSON.parse(result.out)).toMatchObject({ outcome: 'refreshed', runId: RUN, added: ['impl-c'] });
     const attempt = await attemptOf(runtime);

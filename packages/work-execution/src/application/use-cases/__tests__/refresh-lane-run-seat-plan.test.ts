@@ -143,9 +143,9 @@ async function setup(options: Options = {}) {
     computeDigest: digest,
     newUlid: () => ULID(next++),
   });
-  const refresh = (n: number) => useCase.refresh({ runId: RUN_ID, refreshId: ULID(n), nowIso: NOW });
+  const refresh = (n: number, nowIso: string = NOW) => useCase.refresh({ runId: RUN_ID, refreshId: ULID(n), nowIso });
   const refreshedEntries = async () => (await journal.listForRun(RUN_ID)).filter((entry) => entry.reasonCode === 'seat-plan-refreshed');
-  return { useCase, refresh, repo, journal, attempts, saves: () => saves, refreshedEntries, setCatalog: (c: unknown) => { catalog = c; } };
+  return { useCase, refresh, failNextResult: () => { failResult = true; }, repo, journal, attempts, saves: () => saves, refreshedEntries, setCatalog: (c: unknown) => { catalog = c; } };
 }
 
 describe('RefreshLaneRunSeatPlanUseCase', () => {
@@ -409,5 +409,26 @@ describe('RefreshLaneRunSeatPlanUseCase', () => {
     const broken = await setup({ throwRunRead: true });
     expect(await broken.refresh(50)).toEqual({ outcome: 'refused', reason: 'port-failed' });
     expect(broken.saves()).toBe(0);
+  });
+
+  it('completes the missing result of a refresh back to an earlier plan, not an older refresh with the same digests', async () => {
+    const t = (n: number) => `2026-12-18T10:0${n}:00.000Z`;
+    const { refresh, failNextResult, setCatalog, attempts, journal } = await setup();
+    const first = catalogOf();
+    const second = catalogOf({ reviewerModel: 'zeta/rev' });
+    expect((await refresh(50, t(1))).outcome).toBe('refreshed'); // old -> first
+    setCatalog(second);
+    expect((await refresh(51, t(2))).outcome).toBe('refreshed'); // first -> second
+    setCatalog(first);
+    failNextResult();
+    expect(await refresh(52, t(3))).toEqual({ outcome: 'refused', reason: 'plan-changed-result-missing' }); // second -> first saved, no result
+    const savedRefresh = attempts.get(ATTEMPT_ID)!.seatPlanRefresh!;
+    expect(savedRefresh.refreshedAtIso).toBe(t(3));
+    const retry = await refresh(53, t(4));
+    expect(retry).toMatchObject({ outcome: 'refreshed', toRef: savedRefresh.toRef });
+    const results = (await journal.listForRun(RUN_ID)).filter((entry) => entry.kind === 'result' && entry.reasonCode === 'seat-plan-refreshed');
+    expect(results.map((entry) => entry.recordedAtIso)).toEqual([t(1), t(2), t(3)]);
+    // The completed refresh is now settled: a further call changes nothing.
+    expect(await refresh(54, t(5))).toEqual({ outcome: 'unchanged', runId: RUN_ID });
   });
 });

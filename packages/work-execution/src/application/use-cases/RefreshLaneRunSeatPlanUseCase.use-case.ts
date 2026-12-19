@@ -83,11 +83,13 @@ export function lockedReviewSeatIndexesOf(
   return [...locked];
 }
 
-function resultExists(entries: readonly LaneRunJournalEntryRecord[], runId: string, suffix: string): boolean {
+/** A result for THIS refresh: the same plan digests and the time the attempt's own refresh record carries. */
+function resultExists(entries: readonly LaneRunJournalEntryRecord[], runId: string, suffix: string, atIso: string): boolean {
   return entries.some(
     (entry) =>
       entry.kind === 'result' &&
       entry.runId === runId &&
+      entry.recordedAtIso === atIso &&
       entry.reasonCode === 'seat-plan-refreshed' &&
       typeof entry.detail === 'string' &&
       entry.detail.endsWith(suffix),
@@ -218,14 +220,14 @@ export class RefreshLaneRunSeatPlanUseCase implements RefreshLaneRunSeatPlanPort
     parkId: string,
   ): Promise<RefreshLaneRunSeatPlanResult> {
     const refresh = latest.seatPlanRefresh;
-    if (refresh === undefined || refresh === null || refresh.toRef !== currentRef || resultExists(entries, request.runId, '-to-' + currentRef.slice(0, 12))) {
+    if (refresh === undefined || refresh === null || refresh.toRef !== currentRef || resultExists(entries, request.runId, '-to-' + currentRef.slice(0, 12), refresh.refreshedAtIso)) {
       return { outcome: 'unchanged', runId: request.runId };
     }
     const key = laneRunParkLabelKey(request.runId, request.refreshId);
     if (!key.ok) {
       return refused('invalid-request');
     }
-    const written = await this.appendPair(request, key.key, detailOf(refresh.fromRef, refresh.toRef), parkId);
+    const written = await this.appendPair(request, key.key, detailOf(refresh.fromRef, refresh.toRef), parkId, refresh.refreshedAtIso);
     if (written !== null) {
       return written;
     }
@@ -304,16 +306,17 @@ export class RefreshLaneRunSeatPlanUseCase implements RefreshLaneRunSeatPlanPort
     key: string,
     detail: string,
     parkId: string,
+    atIso: string,
   ): Promise<Refused | null> {
     const options = { precondition: (entries: readonly LaneRunJournalEntryRecord[]) => latestParkedConductId(entries, request.runId) === parkId };
-    const intent = await this.deps.runJournal.append(laneRunIntentEntry(this.deps.newUlid(), request.runId, key, null, request.nowIso), undefined, options);
+    const intent = await this.deps.runJournal.append(laneRunIntentEntry(this.deps.newUlid(), request.runId, key, null, atIso), undefined, options);
     if (intent.outcome !== 'appended') {
       return refused(intent.outcome === 'refused' && intent.reason === 'precondition-failed' ? 'park-changed' : 'journal-refused');
     }
     // The plan was changed by an earlier call; only this result is missing.
     try {
       const result = await this.deps.runJournal.append(
-        laneRunResultEntry(this.deps.newUlid(), request.runId, key, 'completed', 'seat-plan-refreshed', request.nowIso, detail),
+        laneRunResultEntry(this.deps.newUlid(), request.runId, key, 'completed', 'seat-plan-refreshed', atIso, detail),
         undefined,
         options,
       );
