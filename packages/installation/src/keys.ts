@@ -18,6 +18,10 @@ import type {
   ChainStep,
   ChainsSection,
   ClaimTriageSettings,
+  ConductorOrchestratorTickCaps,
+  ConductorOrchestratorTickPolicy,
+  ConductorOrchestratorTickScratch,
+  ConductorOrchestratorTickScratchEntry,
   ConductorPolicy,
   ConductorWorkOrdersPolicy,
   ConductorReaperArchivePolicy,
@@ -447,9 +451,39 @@ export const CONDUCTOR_KEYS: readonly string[] = freezeKeys<ConductorPolicy>()([
   'ciFixRounds',
   'maxSeatParks',
   'waitAttentionHours',
+  'orchestratorTick',
   'reaper',
   'workOrders',
 ]);
+
+export const CONDUCTOR_ORCHESTRATOR_TICK_KEYS: readonly string[] =
+  freezeKeys<ConductorOrchestratorTickPolicy>()([
+    'mode',
+    'actEnabled',
+    'everyPasses',
+    'chain',
+    'caps',
+    'timeoutMinutes',
+    'keepDays',
+    'scratch',
+    'operatorDir',
+  ]);
+
+export const CONDUCTOR_ORCHESTRATOR_TICK_CAPS_KEYS: readonly string[] =
+  freezeKeys<ConductorOrchestratorTickCaps>()([
+    'dispatch',
+    'stop',
+    'resume',
+    'close',
+    'ack',
+    'escalate',
+  ]);
+
+export const CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS: readonly string[] =
+  freezeKeys<ConductorOrchestratorTickScratch>()(['opencode', 'agy']);
+
+export const CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_ENTRY_KEYS: readonly string[] =
+  freezeKeys<ConductorOrchestratorTickScratchEntry>()(['host', 'cloneDir']);
 
 export const CONDUCTOR_WORK_ORDERS_KEYS: readonly string[] = freezeKeys<ConductorWorkOrdersPolicy>()([
   'approvedTtlMinutes',

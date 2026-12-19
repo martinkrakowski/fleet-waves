@@ -24,11 +24,99 @@ export interface ListHeldWorkOrdersDependencies {
   readonly heldRepo: HeldWorkOrderRepositoryPort;
 }
 
+type HeldWorkOrderRecord = Extract<
+  Awaited<ReturnType<HeldWorkOrderRepositoryPort['listHeldWorkOrders']>>,
+  { outcome: 'ok' }
+>['records'][number];
+
 const INVALID_REQUEST: ListHeldWorkOrdersResult = { outcome: 'refused', reason: 'invalid-request' };
 const UNREADABLE: ListHeldWorkOrdersResult = { outcome: 'refused', reason: 'unreadable' };
 
 function compareCodeUnits(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function hasUnexpectedRequestKey(snapshot: Record<string, unknown>): boolean {
+  return Object.keys(snapshot).some((key) => key !== 'nowIso');
+}
+
+function resolveNowMs(request?: ListHeldWorkOrdersRequest): number | null {
+  if (request === undefined) {
+    return Date.now();
+  }
+
+  const snapshot = snapshotPlainDataRecord(request);
+  if (snapshot === null || hasUnexpectedRequestKey(snapshot)) {
+    return null;
+  }
+
+  const requestedNowIso: unknown = snapshot.nowIso;
+  if (requestedNowIso === undefined) {
+    return Date.now();
+  }
+  if (!isCanonicalIso(requestedNowIso)) {
+    return null;
+  }
+  return Date.parse(requestedNowIso);
+}
+
+async function readHeldRecords(
+  heldRepo: HeldWorkOrderRepositoryPort,
+): Promise<readonly HeldWorkOrderRecord[] | null> {
+  let listed;
+  try {
+    listed = await heldRepo.listHeldWorkOrders();
+  } catch {
+    return null;
+  }
+  if (listed.outcome !== 'ok' || listed.records.length > MAX_HELD_WORK_ORDERS) {
+    return null;
+  }
+  return listed.records;
+}
+
+interface HeldRow {
+  readonly heldMs: number;
+  readonly summary: HeldWorkOrderSummary;
+}
+
+function toHeldRow(record: HeldWorkOrderRecord, nowMs: number): HeldRow | null {
+  const ageMinutes = computeHeldAgeMinutes(record.heldAtIso, nowMs);
+  if (ageMinutes === null) {
+    return null;
+  }
+  return {
+    heldMs: Date.parse(record.heldAtIso),
+    summary: {
+      workOrderId: record.workOrderId,
+      blockerKind: record.blockerKind,
+      blockerId: record.blockerId,
+      ageMinutes,
+    },
+  };
+}
+
+function compareHeldRows(left: HeldRow, right: HeldRow): number {
+  return left.heldMs - right.heldMs || compareCodeUnits(left.summary.workOrderId, right.summary.workOrderId);
+}
+
+function buildHeldSummaries(
+  records: readonly HeldWorkOrderRecord[],
+  nowMs: number,
+): readonly HeldWorkOrderSummary[] | null {
+  const rows: HeldRow[] = [];
+  for (const record of records) {
+    if (record.stage !== 'held') {
+      continue;
+    }
+    const row = toHeldRow(record, nowMs);
+    if (row === null) {
+      return null;
+    }
+    rows.push(row);
+  }
+  rows.sort(compareHeldRows);
+  return rows.map((row) => row.summary);
 }
 
 export class ListHeldWorkOrdersUseCase implements ListHeldWorkOrdersPort {
@@ -38,53 +126,21 @@ export class ListHeldWorkOrdersUseCase implements ListHeldWorkOrdersPort {
     if (!this.deps) {
       throw new Error('Not implemented: ListHeldWorkOrdersUseCase');
     }
-    let nowMs = Date.now();
-    if (request !== undefined) {
-      const snapshot = snapshotPlainDataRecord(request);
-      if (snapshot === null || Object.keys(snapshot).some((key) => key !== 'nowIso')) {
-        return INVALID_REQUEST;
-      }
-      const requestedNowIso: unknown = snapshot.nowIso;
-      if (requestedNowIso !== undefined) {
-        if (!isCanonicalIso(requestedNowIso)) {
-          return INVALID_REQUEST;
-        }
-        nowMs = Date.parse(requestedNowIso);
-      }
+
+    const nowMs = resolveNowMs(request);
+    if (nowMs === null) {
+      return INVALID_REQUEST;
     }
 
-    let listed;
-    try {
-      listed = await this.deps.heldRepo.listHeldWorkOrders();
-    } catch {
+    const records = await readHeldRecords(this.deps.heldRepo);
+    if (records === null) {
       return UNREADABLE;
     }
-    if (listed.outcome !== 'ok' || listed.records.length > MAX_HELD_WORK_ORDERS) {
+
+    const held = buildHeldSummaries(records, nowMs);
+    if (held === null) {
       return UNREADABLE;
     }
-    const rows: { readonly heldMs: number; readonly summary: HeldWorkOrderSummary }[] = [];
-    for (const record of listed.records) {
-      if (record.stage !== 'held') {
-        continue;
-      }
-      const ageMinutes = computeHeldAgeMinutes(record.heldAtIso, nowMs);
-      if (ageMinutes === null) {
-        return UNREADABLE;
-      }
-      rows.push({
-        heldMs: Date.parse(record.heldAtIso),
-        summary: {
-          workOrderId: record.workOrderId,
-          blockerKind: record.blockerKind,
-          blockerId: record.blockerId,
-          ageMinutes,
-        },
-      });
-    }
-    rows.sort(
-      (left, right) =>
-        left.heldMs - right.heldMs || compareCodeUnits(left.summary.workOrderId, right.summary.workOrderId),
-    );
-    return { outcome: 'listed', held: rows.map((row) => row.summary) };
+    return { outcome: 'listed', held };
   }
 }
