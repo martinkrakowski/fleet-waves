@@ -809,6 +809,33 @@ describe('deriveWorkOrderingMetricsReport', () => {
           isProxy,
         ),
       ).toMatchObject({ ok: false, reason: 'invalid-input' });
+
+      // Every count is accepted exactly at the cap and refused one above it.
+      const cap = 1_000_000;
+      const ok = { ok: true };
+      const bad = { ok: false, reason: 'invalid-input' };
+      const entry = (overrides: Record<string, unknown>): unknown =>
+        deriveWorkOrderingMetricsReport(goodInput({ journalEntries: [comparisonEntry(overrides)] }), isProxy);
+      expect(entry({ inWave1Count: cap, totalStartedCount: cap })).toMatchObject(ok);
+      expect(entry({ inWave1Count: 1, totalStartedCount: cap })).toMatchObject(ok);
+      expect(entry({ inWave1Count: cap + 1, totalStartedCount: cap + 1 })).toMatchObject(bad);
+      const runCounts = (key: string, value: number): unknown =>
+        deriveWorkOrderingMetricsReport(goodInput({ runs: [metricRun({ [key]: value })] }), isProxy);
+      for (const key of ['parkCount', 'fixRounds', 'overlapWaits']) {
+        expect(runCounts(key, cap)).toMatchObject(ok);
+        expect(runCounts(key, cap + 1)).toMatchObject(bad);
+      }
+      const slots = (key: string, value: number): unknown =>
+        deriveWorkOrderingComparison(
+          comparisonInput({
+            idleObservations: [{ durationMinutes: 1, freeSlots: 1, readyAdmissibleCount: 1, [key]: value }],
+          }),
+          isProxy,
+        );
+      for (const key of ['freeSlots', 'readyAdmissibleCount']) {
+        expect(slots(key, cap)).toMatchObject(ok);
+        expect(slots(key, cap + 1)).toMatchObject(bad);
+      }
     });
 
     it('refuses duplicate replay estimate ids', () => {
