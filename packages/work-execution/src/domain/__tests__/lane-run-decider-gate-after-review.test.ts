@@ -146,9 +146,9 @@ describe('lane run decider: a failed review abandons the pending gate (GAR1)', (
     expect(nextLaneRunAction(record(), facts, NOW)).toEqual({ kind: 'reconcile', step: 'gate', key: GATE_KEY });
   });
 
-  it('a failed review in round 2 keeps today path (no abandon: it would park, not fix)', () => {
+  it('a failed review in round 2 abandons the gate like rounds 0 and 1 (the park follows through afterFailure)', () => {
     const facts = baseFacts({ pendingIntent: gateIntent(), gate: 'pending', briefCheck: failed });
-    expect(nextLaneRunAction(record({ round: 2, attemptIds: ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'], cursors: { 'first-pass': 0, fix: 0, review: null } }), facts, NOW)).toEqual({ kind: 'reconcile', step: 'gate', key: GATE_KEY });
+    expect(nextLaneRunAction(record({ round: 2, attemptIds: ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'], cursors: { 'first-pass': 0, fix: 0, review: null } }), facts, NOW)).toEqual(ABANDON_ON_REVIEW);
   });
 
   it('a passed gate with a failed review still goes through the review step to fixing', () => {

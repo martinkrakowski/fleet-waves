@@ -6,6 +6,7 @@
  * declared coverage. Output never leaks into results.
  */
 
+import { createHash, createHmac } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -15,7 +16,12 @@ import {
   predicateCacheKey,
 } from '../GatePredicateAdapter.adapter.js';
 import { HostdExecutor } from '../HostdExecutor.adapter.js';
-import type { GatePredicateAdapterOptions } from '../GatePredicateAdapter.adapter.js';
+import { hardenedGitArgv } from '../LaneDiffCheckAdapter.adapter.js';
+import { gateJobKeyHash } from '../DetachedGateJobs.helper.js';
+import type {
+  GatePredicateAdapterOptions,
+  GateRelayTrustedRoots,
+} from '../GatePredicateAdapter.adapter.js';
 import type {
   EvaluateGatePredicatesRequest,
 } from '../../../application/ports/out/GatePredicatePort.out-port.js';
@@ -147,8 +153,251 @@ function evaluatedResults(
   return result.results;
 }
 
-describe('GatePredicateAdapter', () => {
-  it('passes when every predicate passes', async () => {
+const RELAY_BARE_PATH = "/srv/repos/fleet.git";
+const RELAY_WORKTREE_ROOT = "/srv/gates";
+const RELAY_HOST = "relay-solstice";
+const RELAY_TRUSTED_ROOTS = {
+  bareRoots: ["/srv/repos"],
+  worktreeRoots: ["/srv/gates"],
+};
+const RELAY_RUNNER = {
+  kind: "opencode",
+  remotePort: 4096,
+  host: RELAY_HOST,
+  hostName: "relay",
+  agent: null,
+  model: null,
+  variant: null,
+};
+const AGY_RUNNER = {
+  kind: "agy",
+  remotePort: null,
+  host: "agy-container",
+  hostName: "agy",
+  agent: null,
+  model: null,
+  variant: null,
+};
+
+interface RelayScriptOptions {
+  readonly addError?: boolean;
+  readonly addExitCode?: number;
+  readonly catFileError?: boolean;
+  readonly catFileExitCode?: number;
+  readonly exists?: boolean;
+  readonly listOutput?: string;
+  readonly probeError?: boolean;
+  readonly probeExitCode?: number;
+  readonly removeError?: boolean;
+  readonly removeExitCode?: number;
+  readonly revParseOutput?: string;
+  readonly symbolicRefExitCode?: number;
+  readonly symlink?: boolean;
+  readonly pollFinished?: boolean;
+}
+
+interface RelayScriptState {
+  detachedPath: string | undefined;
+  exists: boolean;
+  pollFinished: boolean;
+  removed: boolean;
+}
+
+/** A relay fake that answers the worktree lifecycle and the ordinary gate commands. */
+function relayHappyScript(options: RelayScriptOptions = {}): {
+  readonly state: RelayScriptState;
+  readonly script: (argv: readonly string[]) => Partial<CommandRunResult>;
+} {
+  const state: RelayScriptState = {
+    detachedPath: undefined,
+    exists: options.exists === true,
+    pollFinished: options.pollFinished === true,
+    removed: false,
+  };
+  const script = (argv: readonly string[]): Partial<CommandRunResult> => {
+    if (argv[0] === "test") {
+      if (argv.includes("-L")) {
+        return { exitCode: options.symlink === true ? 0 : 1 };
+      }
+      if (argv.includes("-d")) {
+        return { exitCode: 0 };
+      }
+      if (argv.includes("-e")) {
+        if (options.probeError === true) {
+          return { exitCode: null, error: "probe failed", errorCode: "spawn-error" };
+        }
+        return { exitCode: options.probeExitCode ?? (state.exists ? 0 : 1) };
+      }
+    }
+    if (argv.includes("cat-file")) {
+      if (options.catFileError === true) {
+        return { exitCode: null, error: "cat-file failed", errorCode: "spawn-error" };
+      }
+      return { exitCode: options.catFileExitCode ?? 0 };
+    }
+    if (argv.includes("worktree")) {
+      if (argv.includes("add")) {
+        const detachIndex = argv.indexOf("--detach");
+        state.detachedPath =
+          detachIndex < 0 ? undefined : argv[detachIndex + 1];
+        if ((options.addExitCode ?? 0) === 0 && options.addError !== true) {
+          state.exists = true;
+        }
+        if (options.addError === true) {
+          return { exitCode: null, error: "add failed", errorCode: "timeout" };
+        }
+        return { exitCode: options.addExitCode ?? 0 };
+      }
+      if (argv.includes("list")) {
+        return {
+          exitCode: 0,
+          stdout:
+            options.listOutput ??
+            (state.detachedPath === undefined
+              ? ""
+              : `worktree ${state.detachedPath}\nHEAD ${HEAD}\ndetached\n\n`),
+        };
+      }
+      if (argv.includes("remove")) {
+        state.removed = true;
+        if ((options.removeExitCode ?? 0) === 0 && options.removeError !== true) {
+          state.exists = false;
+        }
+        if (options.removeError === true) {
+          return { exitCode: null, error: "remove failed", errorCode: "timeout" };
+        }
+        return { exitCode: options.removeExitCode ?? 0 };
+      }
+    }
+    if (argv.includes("rev-parse")) {
+      return { exitCode: 0, stdout: options.revParseOutput ?? HEAD + "\n" };
+    }
+    if (argv.includes("symbolic-ref")) {
+      return { exitCode: options.symbolicRefExitCode ?? 1 };
+    }
+    if (argv[0] === "sh" && argv[3] === "fleet-gate-status") {
+      return { exitCode: 1 };
+    }
+    if (argv[0] === "sh" && argv[3] === "fleet-gate-poll") {
+      const started = 1_700_000_000;
+      if (!state.pollFinished) {
+        return { exitCode: 0, stdout: `RUNNING ${started} ${started + 60}\n` };
+      }
+      const jobRef = argv[5] ?? "";
+      const ended = started + 5;
+      const mac = createHmac("sha256", "d".repeat(64))
+        .update(`${jobRef}|0|${ended}`)
+        .digest("hex");
+      return {
+        exitCode: 0,
+        stdout: `FINISHED ${started} ${ended} 0 ${ended} ${mac}\n`,
+      };
+    }
+    if (argv[0] === "tail") {
+      return { exitCode: 0, stdout: "" };
+    }
+    return happyGit(argv);
+  };
+  return { state, script };
+}
+
+function relayRequest(
+  extra: Record<string, unknown> = {},
+): EvaluateGatePredicatesRequest {
+  return {
+    ...REQUEST,
+    worktreePath: "/container/attempt",
+    runner: AGY_RUNNER,
+    relay: {
+      runner: RELAY_RUNNER,
+      barePath: RELAY_BARE_PATH,
+      worktreeRoot: RELAY_WORKTREE_ROOT,
+    },
+    ...extra,
+  } as unknown as EvaluateGatePredicatesRequest;
+}
+
+function expectedDetachedPath(request: EvaluateGatePredicatesRequest): string {
+  const suffix = createHash("sha256")
+    .update(
+      request.attemptId +
+        "\0" +
+        request.candidateHeadSha +
+        "\0" +
+        String(request.jobKey ?? ""),
+    )
+    .digest("hex")
+    .slice(0, 24);
+  return `${RELAY_WORKTREE_ROOT}/pf-gate-${suffix}`;
+}
+
+interface RelayHarnessOptions {
+  readonly detached?: boolean;
+  readonly relayResolution?: "ok" | "refused";
+  readonly trustedRoots?: GateRelayTrustedRoots;
+}
+
+function makeRelayHarness(
+  script: (argv: readonly string[]) => Partial<CommandRunResult>,
+  options: RelayHarnessOptions = {},
+): {
+  readonly adapter: GatePredicateAdapter;
+  readonly agyExecutor: ScriptedExecutor;
+  readonly executor: ScriptedExecutor;
+  readonly fakeDiff: FakeLaneDiffCheck;
+  readonly resolverCalls: unknown[];
+} {
+  const agyExecutor = new ScriptedExecutor(() => ({ exitCode: 0 }));
+  const executor = new ScriptedExecutor(script);
+  const fakeDiff = new FakeLaneDiffCheck({ outcome: "clean" });
+  const resolverCalls: unknown[] = [];
+  let now = 0;
+  const wiring: GatePredicateAdapterOptions = {
+    executorForRecordedHost: (runner) => {
+      resolverCalls.push(runner);
+      if (runner?.hostName === "agy") {
+        return { ok: true, executor: agyExecutor };
+      }
+      if (runner?.hostName !== "relay") {
+        return { ok: false, reason: "unknown relay host" };
+      }
+      if (options.relayResolution === "refused") {
+        return { ok: false, reason: "relay host is unavailable" };
+      }
+      return {
+        ok: true,
+        executor,
+        hostSpec: {
+          transport: "ssh",
+          runner: {
+            kind: "opencode",
+            port: 4096,
+            gateSlot: { path: "/usr/local/bin/gate-slot", slots: 2 },
+          },
+        },
+      };
+    },
+    laneDiffCheckFor: () => fakeDiff,
+    nowMs: () => {
+      now += 1;
+      return now;
+    },
+    trustedRelayRoots: options.trustedRoots ?? RELAY_TRUSTED_ROOTS,
+    ...(options.detached === true
+      ? {
+          detachedGateJobs: true,
+          detachedGateJobOptions: { root: "/state/gate-jobs" },
+          gateSettleMs: 0,
+          gateSleep: async () => undefined,
+        }
+      : {}),
+  };
+  const adapter = new GatePredicateAdapter(wiring);
+  return { adapter, agyExecutor, executor, fakeDiff, resolverCalls };
+}
+
+describe("GatePredicateAdapter", () => {
+  it("passes when every predicate passes", async () => {
     const { adapter, executor, fakeDiff } = makeAdapter((argv) => {
       if (argv[0] === 'sh') {
         return { exitCode: 0 };
@@ -1937,6 +2186,611 @@ describe('GatePredicateAdapter owned paths and expected artifacts (OWN1b)', () =
     expect(trapRuns).toBe(0);
     expect(executor.argvRecords).toHaveLength(0);
     expect(fakeDiff.requests).toHaveLength(0);
+  });
+
+  it("refuses agy attempt without a relay target before calling executorForRecordedHost", async () => {
+    const executor = new ScriptedExecutor(() => ({ exitCode: 0 }));
+    let resolverCalls = 0;
+    const adapter = new GatePredicateAdapter({
+      executorForRecordedHost: () => {
+        resolverCalls += 1;
+        return { ok: true, executor };
+      },
+    });
+    const request = {
+      ...REQUEST,
+      runner: AGY_RUNNER,
+    } as unknown as EvaluateGatePredicatesRequest;
+
+    expect(await adapter.evaluateGatePredicates(request)).toEqual({
+      outcome: "unavailable",
+      reason: "agy gate requires a relay target",
+    });
+    expect(resolverCalls).toBe(0);
+    expect(executor.argvRecords).toHaveLength(0);
+  });
+
+  it("evaluates relay gate from a detached worktree on the relay host and reaps it after completion", async () => {
+    const { state, script } = relayHappyScript();
+    const { adapter, agyExecutor, executor, fakeDiff, resolverCalls } =
+      makeRelayHarness(script);
+
+    const results = evaluatedResults(
+      await adapter.evaluateGatePredicates(relayRequest()),
+    );
+
+    expect(results.map((result) => result.verdict)).toEqual([
+      "pass",
+      "pass",
+      "pass",
+    ]);
+    expect(agyExecutor.argvRecords).toHaveLength(0);
+    expect(resolverCalls).toHaveLength(1);
+    expect((resolverCalls[0] as { readonly hostName?: string }).hostName).toBe(
+      "relay",
+    );
+    const detachedWorktreePath = state.detachedPath;
+    expect(detachedWorktreePath).toMatch(
+      /^\/srv\/gates\/pf-gate-[0-9a-f]{24}$/,
+    );
+    if (detachedWorktreePath === undefined) {
+      throw new Error("expected a detached relay worktree path");
+    }
+    expect(executor.argvRecords).toContainEqual(
+      hardenedGitArgv(RELAY_BARE_PATH, ["cat-file", "-e", `${HEAD}^{commit}`]),
+    );
+    expect(executor.argvRecords).toContainEqual([
+      "test",
+      "-e",
+      detachedWorktreePath,
+    ]);
+    expect(executor.argvRecords).toContainEqual(
+      hardenedGitArgv(RELAY_BARE_PATH, [
+        "worktree",
+        "add",
+        "--detach",
+        detachedWorktreePath,
+        HEAD,
+      ]),
+    );
+    expect(fakeDiff.requests[0]?.worktreePath).toBe(detachedWorktreePath);
+    expect(
+      executor.argvRecords.some(
+        (argv) =>
+          argv[0] === "git" &&
+          argv[1] === "-C" &&
+          argv[2] === detachedWorktreePath &&
+          argv.includes("rev-parse") &&
+          argv.includes("HEAD"),
+      ),
+    ).toBe(true);
+    expect(
+      executor.argvRecords.some(
+        (argv) =>
+          argv[0] === "git" &&
+          argv[1] === "-C" &&
+          argv[2] === detachedWorktreePath &&
+          argv.includes("merge-base"),
+      ),
+    ).toBe(true);
+    const command = executor.argvRecords.find(
+      (argv) => argv[0] === "sh" && argv.includes("/usr/local/bin/gate-slot"),
+    );
+    expect(command).toContain(detachedWorktreePath);
+    expect(command).toContain("FLEET_V2_GATE_SLOTS=2");
+    const remove = executor.argvRecords.find(
+      (argv) => argv.includes("worktree") && argv.includes("remove"),
+    );
+    const commandIndex = executor.argvRecords.indexOf(command as string[]);
+    const removeIndex = executor.argvRecords.indexOf(remove as string[]);
+    expect(remove).toEqual(
+      hardenedGitArgv(RELAY_BARE_PATH, [
+        "worktree",
+        "remove",
+        "--force",
+        detachedWorktreePath,
+      ]),
+    );
+    expect(removeIndex).toBeGreaterThan(commandIndex);
+    expect(executor.argvRecords.some((argv) => argv[0] === "rm")).toBe(false);
+
+    const failedReap = relayHappyScript({ removeExitCode: 1 });
+    const failedHarness = makeRelayHarness(failedReap.script);
+    const failedResult =
+      await failedHarness.adapter.evaluateGatePredicates(relayRequest());
+    expect(failedResult).toEqual({
+      outcome: "unavailable",
+      reason: "could not remove relay gate worktree",
+    });
+    expect(
+      failedHarness.executor.argvRecords.some((argv) => argv[0] === "rm"),
+    ).toBe(false);
+    expect(
+      failedHarness.executor.argvRecords.some((argv) => argv.includes("prune")),
+    ).toBe(false);
+
+    const failedReapError = relayHappyScript({ removeError: true });
+    const failedReapErrorHarness = makeRelayHarness(failedReapError.script);
+    expect(
+      await failedReapErrorHarness.adapter.evaluateGatePredicates(relayRequest()),
+    ).toEqual({
+      outcome: "unavailable",
+      reason: "could not remove relay gate worktree",
+    });
+    expect(
+      failedReapErrorHarness.executor.argvRecords.some((argv) => argv[0] === "rm"),
+    ).toBe(false);
+    expect(
+      failedReapErrorHarness.executor.argvRecords.some((argv) =>
+        argv.includes("prune"),
+      ),
+    ).toBe(false);
+  });
+
+  it("relay gate keeps detached worktree while pending and reaps it once evaluated", async () => {
+    const { state, script } = relayHappyScript();
+    const { adapter, executor } = makeRelayHarness(script, { detached: true });
+    const jobKey = "relay-job";
+    const jobRef = gateJobKeyHash(jobKey) + "-c0";
+    const request = relayRequest({
+      jobKey,
+      knownJobs: [
+        {
+          jobRef,
+          host: RELAY_HOST,
+          startedAtIso: "2026-12-18T00:00:00.000Z",
+          deadlineIso: "2099-12-18T00:00:00.000Z",
+          key: "d".repeat(64),
+        },
+      ],
+    });
+
+    const first = await adapter.evaluateGatePredicates(request);
+    expect(first.outcome).toBe("pending");
+    expect(
+      executor.argvRecords.filter(
+        (argv) => argv.includes("worktree") && argv.includes("add"),
+      ),
+    ).toHaveLength(1);
+    expect(
+      executor.argvRecords.filter(
+        (argv) => argv.includes("worktree") && argv.includes("remove"),
+      ),
+    ).toHaveLength(0);
+
+    state.pollFinished = true;
+    const second = await adapter.evaluateGatePredicates(request);
+    expect(second.outcome).toBe("evaluated");
+    expect(
+      executor.argvRecords.filter(
+        (argv) => argv.includes("worktree") && argv.includes("add"),
+      ),
+    ).toHaveLength(1);
+    expect(
+      executor.argvRecords.filter(
+        (argv) => argv.includes("worktree") && argv.includes("remove"),
+      ),
+    ).toHaveLength(1);
+    expect(
+      executor.argvRecords.filter(
+        (argv) => argv.includes("worktree") && argv.includes("list"),
+      ),
+    ).toHaveLength(1);
+    expect(
+      executor.argvRecords.filter(
+        (argv) => argv.includes("--verify") && argv.includes("HEAD"),
+      ),
+    ).toHaveLength(1);
+    expect(
+      executor.argvRecords.filter((argv) => argv.includes("symbolic-ref")),
+    ).toHaveLength(1);
+    const existenceProbes = executor.argvRecords.filter(
+      (argv) => argv[0] === "test" && argv.includes("-e"),
+    );
+    expect(existenceProbes).toHaveLength(2);
+    expect(new Set(existenceProbes.map((argv) => argv[2]))).toEqual(
+      new Set([state.detachedPath]),
+    );
+  });
+
+  it("relay gate refuses malformed, getter-backed, or Proxy relay inputs before any command runs", async () => {
+    let getterRuns = 0;
+    let trapRuns = 0;
+    const validRelay = {
+      runner: RELAY_RUNNER,
+      barePath: RELAY_BARE_PATH,
+      worktreeRoot: RELAY_WORKTREE_ROOT,
+    };
+    const getterRelayRequest = relayRequest();
+    Object.defineProperty(getterRelayRequest, "relay", {
+      enumerable: true,
+      get() {
+        getterRuns += 1;
+        return validRelay;
+      },
+    });
+    const runnerGetterRequest = relayRequest();
+    Object.defineProperty(runnerGetterRequest, "runner", {
+      enumerable: true,
+      get() {
+        getterRuns += 1;
+        return AGY_RUNNER;
+      },
+    });
+    const relayRunnerGetter = {
+      barePath: RELAY_BARE_PATH,
+      worktreeRoot: RELAY_WORKTREE_ROOT,
+    };
+    Object.defineProperty(relayRunnerGetter, "runner", {
+      enumerable: true,
+      get() {
+        getterRuns += 1;
+        return RELAY_RUNNER;
+      },
+    });
+    const proxiedRelay = new Proxy(validRelay, {
+      get(target, property, receiver) {
+        trapRuns += 1;
+        return Reflect.get(target, property, receiver);
+      },
+      getOwnPropertyDescriptor(target, property) {
+        trapRuns += 1;
+        return Reflect.getOwnPropertyDescriptor(target, property);
+      },
+      ownKeys(target) {
+        trapRuns += 1;
+        return Reflect.ownKeys(target);
+      },
+    });
+    const pollutedRelay = { ...validRelay };
+    Object.defineProperty(pollutedRelay, "__proto__", {
+      value: {},
+      enumerable: true,
+    });
+    const nonPlainRelay = Object.assign(
+      Object.create({ inherited: true }) as object,
+      validRelay,
+    );
+    const nonPlainRelayRunner = Object.assign(
+      Object.create({ inherited: true }) as object,
+      RELAY_RUNNER,
+    );
+    const cases: [string, EvaluateGatePredicatesRequest][] = [
+      ["a getter-backed relay", getterRelayRequest],
+      ["a getter-backed request runner", runnerGetterRequest],
+      [
+        "a getter-backed relay runner",
+        relayRequest({ relay: relayRunnerGetter }),
+      ],
+      ["a Proxy relay", relayRequest({ relay: proxiedRelay })],
+      [
+        "a Proxy request runner",
+        relayRequest({
+          runner: new Proxy(AGY_RUNNER, {
+            get(target, property, receiver) {
+              trapRuns += 1;
+              return Reflect.get(target, property, receiver);
+            },
+          }),
+        }),
+      ],
+      ["a primitive request runner", relayRequest({ runner: "agy" })],
+      ["an array request runner", relayRequest({ runner: [] })],
+      [
+        "an invalid request runner kind",
+        relayRequest({ runner: { ...AGY_RUNNER, kind: "other" } }),
+      ],
+      [
+        "a polluted request runner",
+        relayRequest({ runner: { ...AGY_RUNNER, constructor: "bad" } }),
+      ],
+      [
+        "a non-plain request runner",
+        relayRequest({
+          runner: Object.assign(
+            Object.create({ inherited: true }) as object,
+            AGY_RUNNER,
+          ),
+        }),
+      ],
+      ["a null relay", relayRequest({ relay: null })],
+      ["a primitive relay", relayRequest({ relay: "relay" })],
+      ["an array relay", relayRequest({ relay: [] })],
+      [
+        "a null relay runner",
+        relayRequest({ relay: { ...validRelay, runner: null } }),
+      ],
+      [
+        "a primitive relay runner",
+        relayRequest({ relay: { ...validRelay, runner: "relay" } }),
+      ],
+      [
+        "an invalid relay runner port",
+        relayRequest({
+          relay: {
+            ...validRelay,
+            runner: { ...RELAY_RUNNER, remotePort: 1.5 },
+          },
+        }),
+      ],
+      ["a polluted relay", relayRequest({ relay: pollutedRelay })],
+      ["a non-plain relay", relayRequest({ relay: nonPlainRelay })],
+      [
+        "a non-plain relay runner",
+        relayRequest({ relay: { ...validRelay, runner: nonPlainRelayRunner } }),
+      ],
+      [
+        "an agy relay runner",
+        relayRequest({
+          relay: {
+            ...validRelay,
+            runner: { ...RELAY_RUNNER, kind: "agy" },
+          },
+        }),
+      ],
+      [
+        "a relay runner without a host",
+        relayRequest({
+          relay: {
+            ...validRelay,
+            runner: { ...RELAY_RUNNER, host: null, hostName: null },
+          },
+        }),
+      ],
+      [
+        "a lone surrogate in the relay host",
+        relayRequest({
+          relay: {
+            ...validRelay,
+            runner: { ...RELAY_RUNNER, host: "relay\ud800" },
+          },
+        }),
+      ],
+    ];
+    for (const [label, path] of [
+      ["a relative bare path", "repos/fleet.git"],
+      ["the filesystem root", "/"],
+      ["a trailing slash", "/srv/repos/"],
+      ["a doubled separator", "/srv//repos"],
+      ["a parent segment", "/srv/repos/../escape"],
+      ["a NUL byte", "/srv/repos/\0escape"],
+      ["an overlong path", "/x".repeat(300)],
+    ] as const) {
+      cases.push([
+        label,
+        relayRequest({ relay: { ...validRelay, barePath: path } }),
+      ]);
+      cases.push([
+        `an unsafe ${label.replace("bare ", "")}`,
+        relayRequest({ relay: { ...validRelay, worktreeRoot: path } }),
+      ]);
+    }
+    cases.push([
+      "equal relay paths",
+      relayRequest({
+        relay: {
+          ...validRelay,
+          barePath: "/srv/relay",
+          worktreeRoot: "/srv/relay",
+        },
+      }),
+    ]);
+    cases.push([
+      "nested relay paths",
+      relayRequest({
+        relay: {
+          ...validRelay,
+          barePath: "/srv/repos/nested",
+          worktreeRoot: "/srv/repos",
+        },
+      }),
+    ]);
+
+    for (const [label, request] of cases) {
+      const { adapter, executor, resolverCalls } = makeRelayHarness(happyGit);
+      expect(await adapter.evaluateGatePredicates(request), label).toEqual({
+        outcome: "unavailable",
+        reason: "gate predicate request is malformed",
+      });
+      expect(resolverCalls, label).toHaveLength(0);
+      expect(executor.argvRecords, label).toHaveLength(0);
+    }
+    expect(getterRuns).toBe(0);
+    expect(trapRuns).toBe(0);
+
+    const untrusted = makeRelayHarness(happyGit, {
+      trustedRoots: { bareRoots: ["/other"], worktreeRoots: ["/other"] },
+    });
+    expect(
+      await untrusted.adapter.evaluateGatePredicates(relayRequest()),
+    ).toEqual({
+      outcome: "unavailable",
+      reason: "relay target is not trusted",
+    });
+    expect(untrusted.resolverCalls).toHaveLength(0);
+    expect(untrusted.executor.argvRecords).toHaveLength(0);
+
+    const symlinked = relayHappyScript({ symlink: true });
+    const symlinkHarness = makeRelayHarness(symlinked.script);
+    expect(
+      await symlinkHarness.adapter.evaluateGatePredicates(relayRequest()),
+    ).toEqual({
+      outcome: "unavailable",
+      reason: "relay target is not trusted",
+    });
+    expect(
+      symlinkHarness.executor.argvRecords.some(
+        (argv) => argv.includes("worktree") && argv.includes("add"),
+      ),
+    ).toBe(false);
+  });
+
+  it("relay gate refuses missing relayed commit, conflicting existing worktree, or failed worktree add", async () => {
+    const invalid = makeRelayHarness(happyGit);
+    const invalidResult = evaluatedResults(
+      await invalid.adapter.evaluateGatePredicates(
+        relayRequest({ candidateHeadSha: "not-a-sha" }),
+      ),
+    );
+    expect(invalidResult[0]).toMatchObject({
+      name: "commit",
+      verdict: "fail",
+      detail: "invalid base or candidate commit",
+    });
+    expect(invalidResult[1]).toMatchObject({
+      name: "diff-check",
+      verdict: "skipped",
+    });
+    expect(invalidResult[2]).toMatchObject({
+      kind: "command",
+      verdict: "skipped",
+    });
+    expect(invalid.executor.argvRecords).toHaveLength(0);
+    expect(invalid.resolverCalls).toHaveLength(0);
+
+    const missing = relayHappyScript({ catFileExitCode: 1 });
+    const missingHarness = makeRelayHarness(missing.script);
+    expect(
+      await missingHarness.adapter.evaluateGatePredicates(relayRequest()),
+    ).toEqual({
+      outcome: "unavailable",
+      reason: "relayed commit is not present in the bare relay",
+    });
+    expect(
+      missingHarness.executor.argvRecords.some(
+        (argv) => argv.includes("worktree") && argv.includes("add"),
+      ),
+    ).toBe(false);
+    expect(
+      missingHarness.executor.argvRecords.some((argv) => argv[0] === "rm"),
+    ).toBe(false);
+
+    const catFileError = relayHappyScript({ catFileError: true });
+    const catFileErrorHarness = makeRelayHarness(catFileError.script);
+    expect(
+      await catFileErrorHarness.adapter.evaluateGatePredicates(relayRequest()),
+    ).toEqual({
+      outcome: "unavailable",
+      reason: "relayed commit is not present in the bare relay",
+    });
+    expect(
+      catFileErrorHarness.executor.argvRecords.some(
+        (argv) => argv.includes("worktree") && argv.includes("add"),
+      ),
+    ).toBe(false);
+
+    const probe = relayHappyScript({ probeExitCode: 2 });
+    const probeHarness = makeRelayHarness(probe.script);
+    expect(
+      await probeHarness.adapter.evaluateGatePredicates(relayRequest()),
+    ).toEqual({
+      outcome: "unavailable",
+      reason: "relay worktree probe did not complete",
+    });
+    expect(
+      probeHarness.executor.argvRecords.some(
+        (argv) => argv.includes("worktree") && argv.includes("add"),
+      ),
+    ).toBe(false);
+
+    const probeError = relayHappyScript({ probeError: true });
+    const probeErrorHarness = makeRelayHarness(probeError.script);
+    expect(
+      await probeErrorHarness.adapter.evaluateGatePredicates(relayRequest()),
+    ).toEqual({
+      outcome: "unavailable",
+      reason: "relay worktree probe did not complete",
+    });
+    expect(
+      probeErrorHarness.executor.argvRecords.some(
+        (argv) => argv.includes("worktree") && argv.includes("add"),
+      ),
+    ).toBe(false);
+
+    const conflictRequest = relayRequest();
+    const conflictPath = expectedDetachedPath(conflictRequest);
+    const conflicts = [
+      relayHappyScript({ exists: true, listOutput: "" }),
+      relayHappyScript({
+        exists: true,
+        listOutput: `worktree ${conflictPath}\nbranch refs/heads/main\n\n`,
+      }),
+      relayHappyScript({
+        exists: true,
+        listOutput: `worktree ${conflictPath}\nHEAD ${HEAD}\ndetached\n\n`,
+        revParseOutput: "c".repeat(40) + "\n",
+      }),
+      relayHappyScript({
+        exists: true,
+        listOutput: `worktree ${conflictPath}\nHEAD ${HEAD}\ndetached\n\n`,
+        symbolicRefExitCode: 0,
+      }),
+    ];
+    for (const conflict of conflicts) {
+      const harness = makeRelayHarness(conflict.script);
+      expect(
+        await harness.adapter.evaluateGatePredicates(conflictRequest),
+      ).toEqual({
+        outcome: "unavailable",
+        reason: "relay gate worktree path conflict",
+      });
+      expect(
+        harness.executor.argvRecords.some(
+          (argv) => argv.includes("worktree") && argv.includes("remove"),
+        ),
+      ).toBe(false);
+      expect(
+        harness.executor.argvRecords.some((argv) => argv[0] === "rm"),
+      ).toBe(false);
+    }
+
+    const failedAdd = relayHappyScript({ addExitCode: 1 });
+    const failedAddHarness = makeRelayHarness(failedAdd.script);
+    expect(
+      await failedAddHarness.adapter.evaluateGatePredicates(relayRequest()),
+    ).toEqual({
+      outcome: "unavailable",
+      reason: "could not create relay gate worktree",
+    });
+    expect(
+      failedAddHarness.executor.argvRecords.some(
+        (argv) => argv.includes("worktree") && argv.includes("remove"),
+      ),
+    ).toBe(false);
+    expect(
+      failedAddHarness.executor.argvRecords.some((argv) =>
+        argv.includes("prune"),
+      ),
+    ).toBe(false);
+    expect(
+      failedAddHarness.executor.argvRecords.some((argv) => argv[0] === "rm"),
+    ).toBe(false);
+
+    const addError = relayHappyScript({ addError: true });
+    const addErrorHarness = makeRelayHarness(addError.script);
+    expect(
+      await addErrorHarness.adapter.evaluateGatePredicates(relayRequest()),
+    ).toEqual({
+      outcome: "unavailable",
+      reason: "could not create relay gate worktree",
+    });
+    expect(
+      addErrorHarness.executor.argvRecords.some(
+        (argv) => argv.includes("worktree") && argv.includes("remove"),
+      ),
+    ).toBe(false);
+    expect(
+      addErrorHarness.executor.argvRecords.some((argv) => argv[0] === "rm"),
+    ).toBe(false);
+
+    const refused = makeRelayHarness(happyGit, { relayResolution: "refused" });
+    expect(
+      await refused.adapter.evaluateGatePredicates(relayRequest()),
+    ).toEqual({
+      outcome: "unavailable",
+      reason: "relay host is unavailable",
+    });
+    expect(refused.executor.argvRecords).toHaveLength(0);
   });
 });
 

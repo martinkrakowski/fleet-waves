@@ -213,25 +213,31 @@ describe('RegisterWorkOrderUseCase depends', () => {
     };
     const sparse: unknown[] = [];
     sparse[1] = 'wo-proj-dep1-1';
-    const cases: unknown[] = [
-      validRequest({ depends: null }),
-      validRequest({ depends: 5 }),
-      validRequest({ depends: true }),
-      validRequest({ depends: ['DEP1'] }),
-      validRequest({ depends: new Proxy({}, {}) }),
-      validRequest({ depends: { length: 1_000_000_000 } }),
-      validRequest({ prerequisiteWorkOrderIds: sparse }),
-      validRequest({ prerequisiteWorkOrderIds: 'wo-proj-dep1-1' }),
-      validRequest({ prerequisiteWorkOrderIds: [5] }),
-      JSON.parse(JSON.stringify(validRequest({ depends: 'DEP1' })).replace('{', '{"__proto__":{"x":1},')),
-      getterRequest,
-    ];
+    const cases = [
+      { raw: validRequest({ depends: null }), field: 'depends' },
+      { raw: validRequest({ depends: 5 }), field: 'depends' },
+      { raw: validRequest({ depends: true }), field: 'depends' },
+      { raw: validRequest({ depends: ['DEP1'] }), field: 'depends' },
+      { raw: validRequest({ depends: new Proxy({}, {}) }), field: 'depends' },
+      { raw: validRequest({ depends: { length: 1_000_000_000 } }), field: 'depends' },
+      { raw: validRequest({ prerequisiteWorkOrderIds: sparse }), field: 'prerequisiteWorkOrderIds' },
+      { raw: validRequest({ prerequisiteWorkOrderIds: 'wo-proj-dep1-1' }), field: 'prerequisiteWorkOrderIds' },
+      { raw: validRequest({ prerequisiteWorkOrderIds: [5] }), field: 'prerequisiteWorkOrderIds' },
+      {
+        raw: JSON.parse(
+          JSON.stringify(validRequest({ depends: 'DEP1' })).replace('{', '{"__proto__":{"x":1},'),
+        ),
+        field: 'request',
+      },
+      { raw: getterRequest, field: 'request' },
+    ] as const;
     const repo = makeRepo([order({ id: 'wo-proj-dep1-1', state: 'merged' })]);
     const useCase = useCaseFor(repo.port);
-    for (const raw of cases) {
-      expect(await useCase.registerWorkOrder(asRequest(raw))).toEqual({
+    for (const testCase of cases) {
+      expect(await useCase.registerWorkOrder(asRequest(testCase.raw))).toEqual({
         outcome: 'refused',
         reason: 'invalid-request',
+        field: testCase.field,
       });
     }
     expect(getterCalls).toBe(0);
@@ -346,7 +352,11 @@ describe('RegisterWorkOrderUseCase depends', () => {
     const overResult = await useCaseFor(overLimitRepo.port).registerWorkOrder(
       asRequest(validRequest({ prerequisiteWorkOrderIds: overLimit, depends: 'dep2' })),
     );
-    expect(overResult).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(overResult).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+      field: 'prerequisiteWorkOrderIds',
+    });
     expect(overLimitRepo.saves).toHaveLength(0);
   });
 });
