@@ -919,6 +919,28 @@ describe('orchestrator proposal policy', () => {
       expect(codes(evaluate([ack('finding-1')], { snapshot: plan({ truncated: true }) }))).toEqual(['snapshot-truncated']);
     });
 
+    it('refuses every list-dependent action for a dropped count no list accounts for, and only the named lists when it is explained', () => {
+      const snap = builtSnapshot();
+      const plan = (patch: Record<string, unknown>): OrchestratorSnapshot => ({ ...snap, ...patch }) as OrchestratorSnapshot;
+      const runId = `run-${'0'.repeat(26)}`;
+      // `dropped` above zero with every omission count at zero: lost, unexplained.
+      const unexplained = plan({ truncated: false, dropped: 1 });
+      expect(codes(evaluate([dispatch('lane-ready')], { snapshot: unexplained }))).toEqual(['snapshot-truncated']);
+      expect(codes(evaluate([stop(runId)], { snapshot: unexplained }))).toEqual(['snapshot-truncated']);
+      expect(codes(evaluate([ack('finding-1')], { snapshot: unexplained }))).toEqual(['snapshot-truncated']);
+      expect(codes(evaluate([escalate('the owner must decide')], { snapshot: unexplained }))).toEqual(['accepted']);
+      // A loss the counts explain refuses only the lists they name.
+      const explained = plan({ dropped: 3, droppedRuns: 2, droppedUnits: 1, runsOmitted: 2, unitsOmitted: 1 });
+      expect(codes(evaluate([stop(runId)], { snapshot: explained }))).toEqual(['snapshot-truncated']);
+      expect(codes(evaluate([dispatch('lane-ready')], { snapshot: explained }))).toEqual(['snapshot-truncated']);
+      expect(codes(evaluate([ack('finding-1')], { snapshot: explained }))).toEqual(['accepted']);
+      // One more dropped than the counts explain is unexplained again, so even the acknowledgement refuses.
+      const partly = plan({ dropped: 4, droppedRuns: 2, droppedUnits: 1, runsOmitted: 2, unitsOmitted: 1 });
+      expect(codes(evaluate([ack('finding-1')], { snapshot: partly }))).toEqual(['snapshot-truncated']);
+      // A real snapshot with more than six findings and nothing lost still passes.
+      expect(builtSnapshot({ findings: 20 }).dropped).toBe(0);
+    });
+
     it('reads a string at the day-state bound and refuses one above it as malformed', () => {
       const atBound = builtSnapshot({ dayStateBytes: ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES });
       expect(codes(evaluate([escalate('the owner must decide')], { snapshot: atBound }))).toEqual(['accepted']);

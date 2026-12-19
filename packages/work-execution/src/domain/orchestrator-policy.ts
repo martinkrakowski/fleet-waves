@@ -429,6 +429,7 @@ const OMISSION_COUNTS = [
   'runsOmitted',
   'prsOmitted',
   'unitsOmitted',
+  'duplicatesDropped',
 ] as const;
 
 /** Whether a count is a whole, non-negative number. */
@@ -457,6 +458,13 @@ const NONE_CUT: Readonly<Record<OrchestratorFact, boolean>> = Object.freeze({ ru
  * findings the rendered text leaves out although every one is in the list, so
  * that overflow is subtracted). A cut that no list accounts for, and a
  * snapshot without the counts, cut every list. Null is a malformed snapshot.
+ *
+ * `dropped` is the builder's own total of everything it lost: items dropped
+ * from a list, fields dropped from an item, duplicate rows and what the
+ * operations block lost. Only the items and duplicates have a count of their
+ * own (`droppedRuns`, `droppedUnits`, `duplicatesDropped`); a `dropped` above
+ * that sum is a loss no list accounts for, and an unexplained loss never
+ * passes: it cuts every list.
  */
 function parseCuts(
   value: Record<string, unknown>,
@@ -485,7 +493,11 @@ function parseCuts(
     findings: findingsOmitted - renderOverflow > 0,
   };
   const accounted = cut.runs || cut.units || cut.findings || prsOmitted > 0;
-  return value.truncated && !accounted ? ALL_CUT : cut;
+  const explainedDrops = (counts.droppedRuns ?? 0) + (counts.droppedUnits ?? 0) + (counts.duplicatesDropped ?? 0);
+  if ((value.truncated && !accounted) || value.dropped > explainedDrops) {
+    return ALL_CUT;
+  }
+  return cut;
 }
 
 /** Whether the scalar fields every snapshot carries are present and well formed. */
