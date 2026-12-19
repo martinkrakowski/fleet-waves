@@ -6,6 +6,7 @@
  * against a fixed environment and asserts the exact response contract.
  */
 
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { mockReadWebClientApiToken } = vi.hoisted(() => ({
@@ -170,7 +171,7 @@ describe("GET /conductor/watch", () => {
     expect(mockReadWebClientApiToken).not.toHaveBeenCalled();
   });
 
-  it("forwards GET /v1/runs/:id/watch with bearer token and no-store headers, mapping network failures to 502", async () => {
+  it("forwards a validated answer unchanged", async () => {
     process.env.FLEET_API_URL = UPSTREAM_URL;
     mockReadWebClientApiToken.mockReturnValue("test-token-value");
     const body = {
@@ -222,7 +223,7 @@ describe("GET /conductor/watch", () => {
     await expect(failed.json()).resolves.toEqual({ reason: "fetch failed" });
   });
 
-  it("passes a 501 through as not configured and a 404 through with its body", async () => {
+  it("passes a 501 through as not configured", async () => {
     process.env.FLEET_API_URL = UPSTREAM_URL;
     const fetchSpy = vi.spyOn(globalThis, "fetch");
 
@@ -232,27 +233,164 @@ describe("GET /conductor/watch", () => {
     await expect(notImplemented.json()).resolves.toEqual({
       reason: "api boundary is not configured",
     });
+  });
 
-    fetchSpy.mockResolvedValue(jsonResponse(404, { error: "not found" }));
+  it("refuses an upstream body over the bound before reading it all", async () => {
+    process.env.FLEET_API_URL = UPSTREAM_URL;
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    const announced = new Response("{}", {
+      headers: { "content-length": String(1_048_577) },
+    });
+    const announcedReader = vi.spyOn(announced.body!, "getReader");
+    const announcedCancel = vi.spyOn(announced.body!, "cancel");
+    const announcedJson = vi.spyOn(announced, "json");
+    fetchSpy.mockResolvedValue(announced);
+
+    const announcedResult = await GET(sameOriginRequest(`?runId=${RUN_ID}`));
+
+    expect(announcedResult.status).toBe(502);
+    await expect(announcedResult.json()).resolves.toEqual({
+      reason: "api boundary answer too large",
+    });
+    expect(announcedReader).not.toHaveBeenCalled();
+    expect(announcedCancel).toHaveBeenCalledTimes(1);
+    expect(announcedJson).not.toHaveBeenCalled();
+
+    const cancel = vi.fn();
+    const counted = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(1_048_577));
+        },
+        cancel,
+      }),
+    );
+    const countedJson = vi.spyOn(counted, "json");
+    fetchSpy.mockResolvedValue(counted);
+
+    const countedResult = await GET(sameOriginRequest(`?runId=${RUN_ID}`));
+
+    expect(countedResult.status).toBe(502);
+    await expect(countedResult.json()).resolves.toEqual({
+      reason: "api boundary answer too large",
+    });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(countedJson).not.toHaveBeenCalled();
+  });
+
+  it("refuses an upstream answer that parseWatchEnvelope does not recognise", async () => {
+    process.env.FLEET_API_URL = UPSTREAM_URL;
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const oversizedLines = new Array(2001).fill("line");
+    const bodies = [
+      "null",
+      "undefined",
+      "1",
+      '"OK"',
+      "true",
+      "[]",
+      "{}",
+      "[1,,2]",
+      JSON.stringify({ code: "OK", result: null }),
+      JSON.stringify({ code: "OK", result: { outcome: "ok" }, extra: true }),
+      JSON.stringify({
+        code: "OK",
+        result: {
+          outcome: "ok",
+          exitCode: 0,
+          lines: oversizedLines,
+          nextCursor: 1,
+          eof: false,
+          redactedCount: 0,
+        },
+      }),
+      JSON.stringify({
+        code: "INVALID_REQUEST",
+        result: { outcome: "refused", exitCode: 1, reasonCode: "unknown-code" },
+      }),
+      JSON.stringify({
+        code: "UNAVAILABLE",
+        result: { outcome: "unavailable", exitCode: 1, reason: "unknown-reason" },
+      }),
+      '{"code":"OK","result":{"__proto__":{"outcome":"ok"}}}',
+    ];
+
+    for (const body of bodies) {
+      fetchSpy.mockResolvedValue(new Response(body, { status: 200 }));
+      const res = await GET(sameOriginRequest(`?runId=${RUN_ID}`));
+
+      expect(res.status, body.slice(0, 80)).toBe(502);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      await expect(res.json()).resolves.toEqual({
+        reason: "api boundary returned an unrecognised watch answer",
+      });
+    }
+  });
+
+  it("answers 404 with an empty body for an unrecognised 404 and 502 for any other unrecognised answer", async () => {
+    process.env.FLEET_API_URL = UPSTREAM_URL;
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const unrecognised = { error: "not found" };
+
+    fetchSpy.mockResolvedValue(jsonResponse(404, unrecognised));
     const missing = await GET(sameOriginRequest(`?runId=${RUN_ID}`));
     expect(missing.status).toBe(404);
     expect(missing.headers.get("cache-control")).toBe("no-store");
-    await expect(missing.json()).resolves.toEqual({ error: "not found" });
+    await expect(missing.json()).resolves.toEqual({});
+
+    fetchSpy.mockResolvedValue(jsonResponse(200, unrecognised));
+    const other = await GET(sameOriginRequest(`?runId=${RUN_ID}`));
+    expect(other.status).toBe(502);
+    await expect(other.json()).resolves.toEqual({
+      reason: "api boundary returned an unrecognised watch answer",
+    });
+
+    fetchSpy.mockResolvedValue(new Response("not json", { status: 404 }));
+    const malformed = await GET(sameOriginRequest(`?runId=${RUN_ID}`));
+    expect(malformed.status).toBe(502);
+    await expect(malformed.json()).resolves.toEqual({
+      reason: "api boundary returned an unrecognised watch answer",
+    });
+
+    const typedNotFound = {
+      operationId: "operation-1",
+      code: "NOT_FOUND",
+      result: { outcome: "not-found", exitCode: 1 },
+    };
+    fetchSpy.mockResolvedValue(jsonResponse(404, typedNotFound));
+    const typed = await GET(sameOriginRequest(`?runId=${RUN_ID}`));
+    expect(typed.status).toBe(404);
+    await expect(typed.json()).resolves.toEqual(typedNotFound);
   });
 
-  it("maps an unparseable upstream body to 502", async () => {
+  it("refuses a reason or reasonCode over the length cap", async () => {
     process.env.FLEET_API_URL = UPSTREAM_URL;
     const fetchSpy = vi.spyOn(globalThis, "fetch");
-    fetchSpy.mockResolvedValue(
-      new Response("not json", { status: 200, headers: { "content-type": "text/plain" } }),
-    );
+    const overlong = "x".repeat(129);
 
-    const res = await GET(sameOriginRequest(`?runId=${RUN_ID}`));
+    for (const result of [
+      { outcome: "unavailable", exitCode: 1, reason: overlong },
+      { outcome: "refused", exitCode: 1, reasonCode: overlong },
+    ]) {
+      fetchSpy.mockResolvedValue(
+        jsonResponse(200, { operationId: "operation-1", code: "OK", result }),
+      );
+      const res = await GET(sameOriginRequest(`?runId=${RUN_ID}`));
 
-    expect(res.status).toBe(502);
-    expect(res.headers.get("cache-control")).toBe("no-store");
-    await expect(res.json()).resolves.toEqual({
-      reason: "api boundary returned unparseable JSON",
-    });
+      expect(res.status).toBe(502);
+      await expect(res.json()).resolves.toEqual({
+        reason: "api boundary returned an unrecognised watch answer",
+      });
+    }
+  });
+
+  it("documents that the NEXT_PUBLIC origin value is visible to the browser", () => {
+    const source = readFileSync(new URL("./route.ts", import.meta.url), "utf8");
+
+    expect(source).toContain("`FLEET_API_URL` first");
+    expect(source).toContain("`NEXT_PUBLIC_FLEET_API_URL` second");
+    expect(source).toContain("value is visible to the browser");
+    expect(source).not.toContain("browser never learns the API origin");
   });
 });
