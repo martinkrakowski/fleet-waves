@@ -11,7 +11,7 @@ import {
   toNodeListener,
   type EventHandler,
 } from "h3";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type LaneStreamTailPort,
   type LaneStreamTailRequest,
@@ -481,6 +481,59 @@ describe("GET /v1/runs/:id/watch", () => {
       expect(JSON.stringify(body)).not.toContain("host.example");
     }
   });
+
+  it("ages an unsettled read: after six deadlines a new read may start, at most two marks are kept, and a late settle frees only its own", async () => {
+    configureApi("read", "watch-aged-mark");
+    const settlers: ((result: WatchLaneRunResult) => void)[] = [];
+    let calls = 0;
+    configureWatchCall(async () => {
+      calls += 1;
+      if (calls === 2) {
+        return { outcome: "ok", exitCode: 0, lines: [], nextCursor: 0, eof: true, redactedCount: 0 };
+      }
+      return new Promise<WatchLaneRunResult>((resolve) => {
+        settlers.push(resolve);
+      });
+    });
+    const realNow = Date.now.bind(Date);
+    let offsetMs = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + offsetMs);
+    const done = { outcome: "ok", exitCode: 0, lines: [], nextCursor: 0, eof: true, redactedCount: 0 } as const;
+    try {
+      // Read 1 never answers and is cut off at the deadline; its mark stays.
+      expect((await get(`/v1/runs/${RUN_ID}/watch`)).status).toBe(503);
+      expect((await get(`/v1/runs/${RUN_ID}/watch`)).status).toBe(429);
+      expect(calls).toBe(1);
+
+      // Six deadlines later the mark counts as abandoned: a new read starts (read 2 answers).
+      offsetMs = 31_000;
+      expect((await get(`/v1/runs/${RUN_ID}/watch`)).status).toBe(200);
+      expect(calls).toBe(2);
+
+      // Read 3 also never answers: two marks (reads 1 and 3) are now held.
+      expect((await get(`/v1/runs/${RUN_ID}/watch`)).status).toBe(503);
+      expect(calls).toBe(3);
+
+      // Even long after both marks aged, a third mark is not kept.
+      offsetMs = 100_000;
+      expect((await get(`/v1/runs/${RUN_ID}/watch`)).status).toBe(429);
+      expect(calls).toBe(3);
+
+      // Read 1 settles late: it frees only its own mark, so one read may start again.
+      settlers[0]?.(done);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect((await get(`/v1/runs/${RUN_ID}/watch`)).status).toBe(503);
+      expect(calls).toBe(4);
+      // Read 4 holds the second mark again, so the next read is refused.
+      expect((await get(`/v1/runs/${RUN_ID}/watch`)).status).toBe(429);
+      expect(calls).toBe(4);
+    } finally {
+      clock.mockRestore();
+      for (const settle of settlers) {
+        settle(done);
+      }
+    }
+  }, 40_000);
 
   it("allows one read in flight per caller and run: a second read of the same run is refused while the first has not settled", async () => {
     configureApi("read", "watch-in-flight");

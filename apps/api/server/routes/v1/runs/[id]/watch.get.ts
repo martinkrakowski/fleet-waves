@@ -158,12 +158,50 @@ const TIMEOUT_UNAVAILABLE = {
   reason: "timeout",
 } as const;
 
+/** A read still in flight counts as abandoned after this long, so a new read may start. */
+const READ_ABANDONED_AFTER_MS = 6 * WATCH_DEADLINE_MS;
+/** The most unsettled reads kept per caller and run: abandoned reads cannot pile up beyond it. */
+const MAX_READ_MARKS_PER_KEY = 2;
+
+interface ReadMark {
+  readonly startedMs: number;
+}
+
 /**
- * The reads still in flight, one key per caller and run. A read the deadline
- * abandoned stays here until the port settles it, so a caller cannot stack
- * further reads of the same run behind one that has not answered.
+ * The reads still in flight, one list of marks per caller and run. A read the
+ * deadline abandoned keeps its mark until the port settles it, so a caller
+ * cannot stack further reads of the same run behind one that has not answered.
+ * A mark older than `READ_ABANDONED_AFTER_MS` no longer blocks a new read, but
+ * at most `MAX_READ_MARKS_PER_KEY` marks exist per key. Each read releases only
+ * its own mark, so a late settle never frees a newer read's.
  */
-const readsInFlight = new Set<string>();
+const readMarks = new Map<string, ReadMark[]>();
+
+function startRead(key: string, nowMs: number): ReadMark | null {
+  const marks = readMarks.get(key) ?? [];
+  const live = marks.some((mark) => nowMs - mark.startedMs < READ_ABANDONED_AFTER_MS);
+  if (live || marks.length >= MAX_READ_MARKS_PER_KEY) {
+    return null;
+  }
+  const mark: ReadMark = { startedMs: nowMs };
+  marks.push(mark);
+  readMarks.set(key, marks);
+  return mark;
+}
+
+function endRead(key: string, mark: ReadMark): void {
+  const marks = readMarks.get(key);
+  if (marks === undefined) {
+    return;
+  }
+  const index = marks.indexOf(mark);
+  if (index >= 0) {
+    marks.splice(index, 1);
+  }
+  if (marks.length === 0) {
+    readMarks.delete(key);
+  }
+}
 
 // GET /v1/runs/:id/watch - one bounded, redacted read of a lane run's output.
 // The route owns only HTTP validation, caller budget and the response deadline;
@@ -224,14 +262,14 @@ export default defineEventHandler(async (event) => {
     }
 
     const readKey = `${tokenId}\u0000${runId}`;
-    if (readsInFlight.has(readKey)) {
+    const readMark = startRead(readKey, Date.now());
+    if (readMark === null) {
       setResponseStatus(event, 429);
       return envelope(operationId, "RATE_LIMITED", {
         outcome: "budget-exhausted",
         exitCode: 1,
       });
     }
-    readsInFlight.add(readKey);
 
     const request = cursor === undefined ? { runId } : { runId, cursor };
     const portCall = Promise.resolve()
@@ -241,7 +279,7 @@ export default defineEventHandler(async (event) => {
         (error: unknown) => ({ kind: "error" as const, error }),
       )
       .finally(() => {
-        readsInFlight.delete(readKey);
+        endRead(readKey, readMark);
       });
 
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
