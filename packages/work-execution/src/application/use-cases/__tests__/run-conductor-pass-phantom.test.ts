@@ -188,7 +188,11 @@ describe('RunConductorPassUseCase phantom-run guard (PF2)', () => {
 
   it('a probe that outlasts probeDeadlineMs counts as unknown for every requested run, never parks, and the pass proceeds', async () => {
     const f = await setup(
-      [{ n: 0, state: 'running', placement: 'placed' }],
+      [
+        { n: 0, state: 'running', placement: 'placed' },
+        { n: 1, state: 'gating', placement: 'placed' },
+        { n: 2, state: 'fixing', placement: 'placed' },
+      ],
       () => new Promise<readonly WorktreeExistence[]>(() => undefined),
       true,
       20,
@@ -210,8 +214,12 @@ describe('RunConductorPassUseCase phantom-run guard (PF2)', () => {
       const result = await pending;
       expect(result).toMatchObject({ outcome: 'completed' });
       expect(f.probes).toHaveLength(1);
-      // The probe timed out: unknown, never absent, so the run is not parked.
-      expect(f.phantomOf(0)).toBeUndefined();
+      // One batch asked about all three runs; the timeout answers none of them.
+      expect(f.probes[0]).toHaveLength(3);
+      // The probe timed out: unknown, never absent, so no run is parked.
+      for (const n of [0, 1, 2]) {
+        expect(f.phantomOf(n)).toBeUndefined();
+      }
       // The deadline timer is cleared: no timer outlives the pass.
       expect(vi.getTimerCount()).toBe(0);
     } finally {

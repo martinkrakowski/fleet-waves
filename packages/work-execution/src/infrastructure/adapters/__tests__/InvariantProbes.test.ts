@@ -344,6 +344,7 @@ describe('readInvariantActiveRunWorktrees (INV10 input)', () => {
       attempts?: Record<string, unknown>;
       answers?: () => unknown;
       throwAttempt?: boolean;
+      nowMs?: number;
     } = {},
   ) {
     const probes: unknown[][] = [];
@@ -357,6 +358,7 @@ describe('readInvariantActiveRunWorktrees (INV10 input)', () => {
             return (options.attempts?.[id] ?? null) as never;
           },
         },
+        nowMs: () => options.nowMs ?? Date.parse('2026-12-02T10:45:00.000Z'),
         worktreeExistence: {
           probeExistence: async (requests) => {
             probes.push([...requests]);
@@ -428,7 +430,7 @@ describe('readInvariantActiveRunWorktrees (INV10 input)', () => {
     expect(await readInvariantActiveRunWorktrees({} as never, 0)).toEqual(UNAVAILABLE);
   });
 
-  it('skips a run with a pending intent and still assesses a run whose intent is finalized', async () => {
+  it('skips a run whose recent prepare intent is open and still assesses a run whose intent is finalized', async () => {
     const { out, probes } = read(
       [withAttempt(RUN_A), withAttempt(RUN_B)],
       {
@@ -440,12 +442,32 @@ describe('readInvariantActiveRunWorktrees (INV10 input)', () => {
         answers: () => ['present'],
       },
     );
-    // The run whose action is still in flight is not probed and not reported.
+    // The run whose worktree is being created is not probed and not reported.
     expect(await out).toEqual([
       { runId: RUN_B, state: 'running', enteredAtIso: '2026-12-02T11:00:00.000Z', hasPlacement: true, existence: 'present' },
     ]);
     expect(probes).toHaveLength(1);
     expect(probes[0]).toHaveLength(1);
+  });
+
+  it('still counts an absent worktree for an old prepare intent and for any other open intent', async () => {
+    const other = { kind: 'intent', runId: RUN_B, key: `${RUN_B}/r0/collect/0/a1`, recordedAtIso: '2026-12-02T10:44:00.000Z' };
+    const { out, probes } = read(
+      [withAttempt(RUN_A), withAttempt(RUN_B)],
+      {
+        [RUN_A]: [conduct(RUN_A, 'running'), intent(RUN_A)],
+        [RUN_B]: [conduct(RUN_B, 'running'), other],
+      },
+      {
+        attempts: { [`a-${RUN_A}`]: attemptOf(`a-${RUN_A}`), [`a-${RUN_B}`]: attemptOf(`a-${RUN_B}`) },
+        answers: () => ['absent', 'absent'],
+        // The prepare intent was opened at 10:30; at 11:30 it is older than 30 minutes.
+        nowMs: Date.parse('2026-12-02T11:30:00.000Z'),
+      },
+    );
+    const rows = (await out) as readonly { runId: string; existence: string }[];
+    expect(rows.map((row) => [row.runId, row.existence])).toEqual([[RUN_A, 'absent'], [RUN_B, 'absent']]);
+    expect(probes[0]).toHaveLength(2);
   });
 
   it('is unavailable when the pending-intent read throws on a hostile journal entry', async () => {
