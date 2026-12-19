@@ -252,28 +252,48 @@ function containsPollutingKey(value: unknown, depth: number): boolean {
   return false;
 }
 
-/** A nullable string field. An absent value reads as null (unknown), never as a string. */
+/**
+ * A nullable string field. A field the snapshot omitted is malformed: an
+ * absent key never reads as null, because the run record always carries the
+ * field. An explicit null reads as null (unknown), and a wrong primitive reads
+ * as malformed.
+ */
 function nullableString(record: Record<string, unknown>, key: string): string | null | undefined {
+  if (!Object.hasOwn(record, key)) {
+    return undefined;
+  }
   const value = record[key];
-  if (value === undefined || value === null) {
+  if (value === null) {
     return null;
   }
   return typeof value === 'string' ? value : undefined;
 }
 
-/** A nullable boolean field. An absent value reads as null (unknown). */
+/**
+ * A nullable boolean field. An absent key is malformed (never null), an
+ * explicit null reads as null (unknown), and a wrong primitive is malformed.
+ */
 function nullableBoolean(record: Record<string, unknown>, key: string): boolean | null | undefined {
+  if (!Object.hasOwn(record, key)) {
+    return undefined;
+  }
   const value = record[key];
-  if (value === undefined || value === null) {
+  if (value === null) {
     return null;
   }
   return typeof value === 'boolean' ? value : undefined;
 }
 
-/** A nullable positive integer field. An absent value reads as null (unknown). */
+/**
+ * A nullable positive integer field. An absent key is malformed (never null),
+ * an explicit null reads as null (unknown), and a wrong primitive is malformed.
+ */
 function nullableNumber(record: Record<string, unknown>, key: string): number | null | undefined {
+  if (!Object.hasOwn(record, key)) {
+    return undefined;
+  }
   const value = record[key];
-  if (value === undefined || value === null) {
+  if (value === null) {
     return null;
   }
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
@@ -374,6 +394,12 @@ function parseSnapshot(value: unknown): PolicySnapshot | null {
   const sources = parseSources(value.sourcesUnavailable);
   const openPrs = value.openPrs;
   if (runs === null || units === null || findings === null || sources === null) {
+    return null;
+  }
+  // The halt must be exactly one of the two valid states. A missing, wrong or
+  // garbled halt is a malformed snapshot, never a silently assumed halted
+  // conductor: an unreadable halt fails closed as malformed input.
+  if (value.halt !== 'clear' && value.halt !== 'halted') {
     return null;
   }
   // The pull-request list is bounded but never read: a run's own `prNumber`

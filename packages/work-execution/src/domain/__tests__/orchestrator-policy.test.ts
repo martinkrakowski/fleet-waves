@@ -504,6 +504,62 @@ describe('orchestrator proposal policy', () => {
     expect(badCap).toEqual({ ok: false, reason: 'malformed-input' });
   });
 
+  it('refuses a snapshot whose run omits a nullable field instead of reading it as null', () => {
+    // A run whose `prNumber` was dropped from the snapshot must not read as
+    // "no open pull request": a terminal run that still carries an open PR
+    // may not be closed without a same-tick stop, so the omission is malformed.
+    const missingPr = { ...run({ state: 'stopped' }) } as Record<string, unknown>;
+    delete missingPr.prNumber;
+    const omittedPr = evaluateProposals(
+      asInput({
+        proposals: [close(WORK_ORDER_ID)],
+        snapshot: snapshot({ runs: [missingPr as unknown as OrchestratorSnapshotRun] }),
+        mode: 'shadow',
+        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+      }),
+      types.isProxy,
+    );
+    expect(omittedPr).toEqual({ ok: false, reason: 'malformed-input' });
+
+    // An explicit null is the legitimate "no open pull request", not malformed.
+    const explicitNull = evaluate([close(WORK_ORDER_ID)], {
+      snapshot: snapshot({ runs: [run({ state: 'stopped', prNumber: null })] }),
+    });
+    expect(verdict(explicitNull, 0)).toEqual({ index: 0, accepted: true, code: 'accepted' });
+
+    const missingOwnerHold = { ...run() } as Record<string, unknown>;
+    delete missingOwnerHold.ownerHold;
+    const omittedOwnerHold = evaluateProposals(
+      asInput({
+        proposals: [stop(RUN_ID)],
+        snapshot: snapshot({ runs: [missingOwnerHold as unknown as OrchestratorSnapshotRun] }),
+        mode: 'shadow',
+        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+      }),
+      types.isProxy,
+    );
+    expect(omittedOwnerHold).toEqual({ ok: false, reason: 'malformed-input' });
+  });
+
+  it('refuses a snapshot whose halt value is neither clear nor halted', () => {
+    // A garbled halt must fail closed as malformed input, never be read as a
+    // silently assumed "halted" conductor.
+    const garbled = evaluateProposals(
+      asInput({
+        proposals: [dispatch('lane-a'), stop(RUN_ID)],
+        snapshot: snapshot({
+          halt: 'paused' as unknown as 'clear' | 'halted',
+          units: readyUnits('lane-a'),
+          runs: [run()],
+        }),
+        mode: 'shadow',
+        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+      }),
+      types.isProxy,
+    );
+    expect(garbled).toEqual({ ok: false, reason: 'malformed-input' });
+  });
+
   it('reports the first refusing rule in the fixed order of precedence and counts only accepted proposals against a cap', () => {
     const modeFirst = evaluate([dispatch('lane-a')], {
       mode: INVALID_MODE,
