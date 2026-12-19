@@ -20,7 +20,11 @@ import { parseLaneRunKey } from './lane-run-keys.js';
 import { escalationRefusalOf } from './park-label.js';
 import { readBoundedDenseArray } from './plain-record-reads.js';
 
-/** The park reasons whose notice and status view carry causes; every other reason keeps today's output. */
+/**
+ * The park reasons whose notice and status view carry causes; every other reason keeps today's output.
+ * `fix-no-progress` is listed but NOT covered in substance: a fix round that ended without a change records
+ * no reason of its own, so its park shows the refusals around it (or none recorded), never its own cause.
+ */
 export const PARK_CAUSE_PARK_REASONS: readonly string[] = [
   'blocker-after-round-2', 'fix-seats-exhausted', 'fix-no-progress', 'ambiguous', 'step-refused',
 ];
@@ -51,8 +55,12 @@ const COMPLETED_FAILURE_CODES: readonly string[] = [
   'review-failed', 'gate-failed', 'acceptance-rejected', 'diff-too-large',
 ];
 
-/** The closed provider-refusal codes of a refused runner start (the runner adapter's `PROVIDER_REFUSAL_CODES`). */
-export const PARK_CAUSE_PROVIDER_CODES: readonly string[] = ['provider-billing', 'provider-auth', 'rate-limit'];
+/** Closed codes for a provider refusal of a runner start: the one list, read by the runner adapter and by the park causes. */
+export const PROVIDER_REFUSAL_CODES = ['provider-billing', 'provider-auth', 'rate-limit'] as const;
+export type ProviderRefusalCode = (typeof PROVIDER_REFUSAL_CODES)[number];
+
+/** The provider codes as a plain string list for membership checks. */
+export const PARK_CAUSE_PROVIDER_CODES: readonly string[] = PROVIDER_REFUSAL_CODES;
 
 /** The detail tokens a cause may carry, each produced by a fixed journal writer. */
 const DETAIL_TOKENS: readonly string[] = [
@@ -100,6 +108,11 @@ export interface ParkCause {
 }
 
 export interface ParkCauses {
+  /**
+   * False when the journal could not be read (not a list, a hostile or oversize list, a bad argument, a throw):
+   * `causes` is then empty and must be shown as unreadable, never as "none recorded".
+   */
+  readonly readable: boolean;
   /** Newest first, at most `PARK_CAUSES_MAX`. */
   readonly causes: readonly ParkCause[];
   /** The refused seat escalation's closed token, when one is journalled for the current park; else null. */
@@ -112,7 +125,11 @@ export const PARK_CAUSE_ESCALATION_TOKENS: readonly string[] = [
   'escalation-seat-unconfigured', 'escalation-seat-free-barred', 'escalation-seat-unknown',
 ];
 
-const NO_CAUSES: ParkCauses = Object.freeze({ causes: Object.freeze([]), escalation: null });
+/** A readable journal that names no cause. */
+const NO_CAUSES: ParkCauses = Object.freeze({ readable: true, causes: Object.freeze([]), escalation: null });
+
+/** A journal that could not be read: no cause, and never to be shown as none. */
+export const UNREADABLE_CAUSES: ParkCauses = Object.freeze({ readable: false, causes: Object.freeze([]), escalation: null });
 
 type Entry = Pick<LaneRunJournalEntryRecord, 'kind' | 'key' | 'runId' | 'outcome' | 'reasonCode' | 'detail' | 'state'> & {
   readonly entryId: string;
@@ -216,6 +233,30 @@ function isProviderRefusal(entry: Entry, runId: string): boolean {
   return PARK_CAUSE_PROVIDER_CODES.includes(entry.detail) && parseLaneRunKey(entry.key)?.kind === 'park-label';
 }
 
+/** A final result that closes a step for good: completed with a code that is not a failure. */
+function isSuccessResult(entry: Entry): boolean {
+  return entry.outcome === 'completed' && entry.reasonCode !== null && !COMPLETED_FAILURE_CODES.includes(entry.reasonCode)
+    && entry.reasonCode !== 'escalation-refused' && entry.reasonCode !== 'provider-refused' && entry.reasonCode !== 'park-labelled';
+}
+
+/** `<step>@<head12>` of a step key, or null: the identity a later success on another key cures. */
+function stepHeadOf(key: string | null): string | null {
+  const parsed = parseLaneRunKey(key);
+  return parsed === null || parsed.kind !== 'step' ? null : `${parsed.step}@${parsed.head12 ?? ''}`;
+}
+
+/** The index of the latest success per step and head, so a failure that a later retry cured is not a cause. */
+function latestSuccessByStepHead(entries: readonly Entry[], runId: string): Map<string, number> {
+  const latest = new Map<string, number>();
+  for (const [index, entry] of entries.entries()) {
+    const identity = entry.kind === 'result' && entry.runId === runId && isSuccessResult(entry) ? stepHeadOf(entry.key) : null;
+    if (identity !== null) {
+      latest.set(identity, index);
+    }
+  }
+  return latest;
+}
+
 function causesOf(entries: readonly Entry[], runId: string, round: number): ParkCause[] {
   const lastResultOfKey = new Map<string, number>();
   for (const [index, entry] of entries.entries()) {
@@ -224,6 +265,7 @@ function causesOf(entries: readonly Entry[], runId: string, round: number): Park
     }
   }
   const providerFrom = previousParkIndexOf(entries, runId);
+  const cured = latestSuccessByStepHead(entries, runId);
   const minRound = Math.max(0, round - 1);
   const newest: ParkCause[] = [];
   for (const [index, entry] of entries.entries()) {
@@ -237,7 +279,9 @@ function causesOf(entries: readonly Entry[], runId: string, round: number): Park
       const step = stepOf(entry.key, runId, minRound, round);
       // An ambiguous result is open only until a later result closes its key.
       const closed = entry.outcome === 'ambiguous' && lastResultOfKey.get(entry.key) !== index;
-      if (step !== null && !closed) {
+      const identity = stepHeadOf(entry.key);
+      const curedLater = identity !== null && (cured.get(identity) ?? -1) > index;
+      if (step !== null && !closed && !curedLater) {
         cause = causeOf(step, entry.reasonCode, entry.detail);
       }
     }
@@ -261,14 +305,14 @@ export function parkCausesOf(entries: unknown, runId: unknown, round: unknown, i
   try {
     if (typeof isProxy !== 'function' || typeof runId !== 'string' || runId === ''
       || typeof round !== 'number' || !Number.isSafeInteger(round) || round < 0) {
-      return NO_CAUSES;
+      return UNREADABLE_CAUSES;
     }
     if (typeof entries !== 'object' || entries === null || isProxy(entries)) {
-      return NO_CAUSES;
+      return UNREADABLE_CAUSES;
     }
     const dense = readBoundedDenseArray(entries, PARK_CAUSES_ENTRIES_CAP);
     if (dense === null) {
-      return NO_CAUSES;
+      return UNREADABLE_CAUSES;
     }
     const clean: Entry[] = [];
     for (const raw of dense.array) {
@@ -280,9 +324,9 @@ export function parkCausesOf(entries: unknown, runId: unknown, round: unknown, i
     const causes = causesOf(clean, runId, round);
     const token = escalationRefusalOf(clean as unknown as readonly LaneRunJournalEntryRecord[], runId);
     const escalation = token !== null && PARK_CAUSE_ESCALATION_TOKENS.includes(token) ? token : null;
-    return causes.length === 0 && escalation === null ? NO_CAUSES : Object.freeze({ causes: Object.freeze(causes), escalation });
+    return causes.length === 0 && escalation === null ? NO_CAUSES : Object.freeze({ readable: true, causes: Object.freeze(causes), escalation });
   } catch {
-    return NO_CAUSES;
+    return UNREADABLE_CAUSES;
   }
 }
 
@@ -343,6 +387,44 @@ function readCauseRecord(item: unknown, isProxy: IsProxy): ParkCause | null {
     return null;
   }
   return Object.freeze({ step, reasonCode, detail, resumeHelps });
+}
+
+/**
+ * How a park's causes read: `listed` (at least one cause or an escalation refusal), `none` (a readable journal
+ * records none), `unreadable` (the journal could not be read) or `unwired` (no reader is bound). The last three
+ * are shown as fixed text and never as a cause.
+ */
+export const PARK_CAUSES_STATES = ['listed', 'none', 'unreadable', 'unwired'] as const;
+export type ParkCausesState = (typeof PARK_CAUSES_STATES)[number];
+
+/** The inspect view's causes: the read plus its state. */
+export interface ParkCausesView extends ParkCauses {
+  readonly state: ParkCausesState;
+}
+
+/** The state of a read; `null` (no reader bound) is `unwired`. A thrown read is the caller's `UNREADABLE_CAUSES`. */
+export function parkCausesStateOf(read: ParkCauses | null): ParkCausesState {
+  if (read === null) {
+    return 'unwired';
+  }
+  if (!read.readable) {
+    return 'unreadable';
+  }
+  return read.causes.length > 0 || read.escalation !== null ? 'listed' : 'none';
+}
+
+/** The fixed text of a state that names no cause. */
+export function parkCausesStateText(state: ParkCausesState): string {
+  switch (state) {
+    case 'none':
+      return 'causes: none recorded';
+    case 'unwired':
+      return 'causes: not available';
+    case 'listed':
+      return 'causes: listed';
+    default:
+      return 'causes: could not be read';
+  }
 }
 
 /** True when the park reason carries causes. */

@@ -14,7 +14,7 @@ import type { LaneRunParkRequest } from '../../ports/out/LaneRunParkNoticePort.o
 import type { FindLatestReceiptOfKindResult } from '../../ports/out/ReviewRequestPort.out-port.js';
 import type { LaneRunParkFindingView } from '../../../domain/park-findings-view.js';
 import { causingParkFindingsView } from '../../../domain/park-findings-view.js';
-import type { ParkCause } from '../../../domain/park-causes.js';
+import type { ParkCause, ParkCausesState } from '../../../domain/park-causes.js';
 import { PARK_CAUSE_PROVIDER_CODES, parkReasonHasCauses } from '../../../domain/park-causes.js';
 import { preserveParkedWorktree } from './park-preserve.js';
 import { classifyPark } from '../../../domain/park-class.js';
@@ -150,23 +150,32 @@ export function parkNoticeKey(runId: string, parkOrdinal: number): string {
 }
 
 /**
- * The causes a park notice names, derived from the run's journal (never stored): closed codes only. A reason
- * that carries none, an unwired reader, or a journal that cannot be read gives an empty list; the notice then reads as before.
+ * The causes a park notice names, derived from the run's journal (never stored): closed codes only, with how
+ * they read. A reason that carries none returns null; an unwired reader reads `unwired`, and a journal that
+ * cannot be read (or a throwing read) reads `unreadable`: never an invented cause, never "none".
  */
 async function parkCausesFor(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
   reason: LaneRunParkReason,
-): Promise<readonly ParkCause[]> {
+): Promise<{ readonly causes: readonly ParkCause[]; readonly state: ParkCausesState } | null> {
+  if (!parkReasonHasCauses(reason)) {
+    return null;
+  }
   const reader = ctx.deps.parkCauses;
-  if (reader === undefined || !parkReasonHasCauses(reason)) {
-    return [];
+  if (reader === undefined) {
+    return { causes: [], state: 'unwired' };
   }
   try {
     const entries = await ctx.deps.runJournal.listForRun(record.runId);
-    return reader(entries, record.runId, record.round).causes;
+    const read = reader(entries, record.runId, record.round);
+    // The notice names the causes known at park time; an escalation refusal is journalled later.
+    if (!read.readable) {
+      return { causes: [], state: 'unreadable' };
+    }
+    return { causes: read.causes, state: read.causes.length > 0 ? 'listed' : 'none' };
   } catch {
-    return [];
+    return { causes: [], state: 'unreadable' };
   }
 }
 
@@ -206,7 +215,7 @@ export async function raiseParkNotice(
       ...(reason === 'blocker-after-round-2' && parkedFindings !== undefined && parkedFindings !== null && parkedFindings.length > 0
         ? { findings: parkedFindings }
         : {}),
-      ...(causes.length > 0 ? { causes } : {}),
+      ...(causes === null ? {} : { causes: causes.causes, causesState: causes.state }),
     };
     await parkNotice.recordParkAttention(parkRequest);
     if (parkNeedsOwnerQuestion(reason, qualifier)) {

@@ -86,8 +86,8 @@ describe('LaneRunParkNoticeAdapter park causes', () => {
 
   it('names the causes in the summary before the occurrence suffix and says no review findings in the question', async () => {
     const { adapter, attention, questions } = adapterOf();
-    await adapter.recordParkAttention({ ...BLOCKER, causes: [CAUSE] });
-    await adapter.askParkQuestion({ ...BLOCKER, causes: [CAUSE] });
+    await adapter.recordParkAttention({ ...BLOCKER, causes: [CAUSE], causesState: 'listed' });
+    await adapter.askParkQuestion({ ...BLOCKER, causes: [CAUSE], causesState: 'listed' });
     expect(attention[0]!['summary']).toBe(
       'The conductor parked run-42 with reason blocker-after-round-2; causes: collect/edit-only-diff-findings, resume does not help (park 2).',
     );
@@ -99,7 +99,7 @@ describe('LaneRunParkNoticeAdapter park causes', () => {
   it('keeps the findings block and adds only the refusals when the park has findings', async () => {
     const { adapter, questions } = adapterOf();
     const findings = [{ findingId: 'f-1', severity: 'blocker', summary: 'Missing check', filePath: null, line: null }] as const;
-    await adapter.askParkQuestion({ ...BLOCKER, findings, causes: [CAUSE] });
+    await adapter.askParkQuestion({ ...BLOCKER, findings, causes: [CAUSE], causesState: 'listed' });
     const body = String(questions[0]!['body']);
     expect(body).toContain('- [blocker] Missing check');
     expect(body).toContain('\nlast refusals:\n- cause: collect/edit-only-diff-findings');
@@ -116,26 +116,35 @@ describe('LaneRunParkNoticeAdapter park causes', () => {
       null,
       CAUSE, CAUSE, CAUSE, CAUSE,
     ];
-    await adapter.recordParkAttention({ ...BLOCKER, causes: hostile as never });
-    await adapter.askParkQuestion({ ...BLOCKER, causes: hostile as never });
+    await adapter.recordParkAttention({ ...BLOCKER, causes: hostile as never, causesState: 'listed' });
+    await adapter.askParkQuestion({ ...BLOCKER, causes: hostile as never, causesState: 'listed' });
     const text = String(attention[0]!['summary']) + String(questions[0]!['body']);
     expect(text).not.toMatch(/free text|rm -rf|\/home/);
     expect(String(questions[0]!['body']).match(/- cause:/g)).toHaveLength(3);
     // A request whose causes are not a list reads as no causes.
     const none = adapterOf();
-    await none.adapter.recordParkAttention({ ...BLOCKER, causes: 'collect/refused' as never });
-    expect(none.attention[0]!['summary']).toBe('The conductor parked run-42 with reason blocker-after-round-2 (park 2).');
+    await none.adapter.recordParkAttention({ ...BLOCKER, causes: 'collect/refused' as never, causesState: 'listed' });
+    expect(none.attention[0]!['summary']).toBe('The conductor parked run-42 with reason blocker-after-round-2; causes: could not be read (park 2).');
+    // A stated state outside the closed set also reads unreadable, never none.
+    const odd = adapterOf();
+    await odd.adapter.recordParkAttention({ ...BLOCKER, causesState: 'fine' as never });
+    expect(String(odd.attention[0]!['summary'])).toContain('causes: could not be read');
+    for (const [state, text] of [['none', 'none recorded'], ['unreadable', 'could not be read'], ['unwired', 'not available']] as const) {
+      const stated = adapterOf();
+      await stated.adapter.askParkQuestion({ ...BLOCKER, causesState: state });
+      expect(String(stated.questions[0]!['body'])).toContain(`\nno review findings; causes: ${text}`);
+    }
   });
 
   it('adds no causes to a park reason that does not carry them', async () => {
     const { adapter, attention } = adapterOf();
-    await adapter.recordParkAttention({ ...REQUEST, causes: [CAUSE] });
+    await adapter.recordParkAttention({ ...REQUEST, causes: [CAUSE], causesState: 'listed' });
     expect(attention[0]!['summary']).toBe('The conductor parked run-42 with reason owner-merge (park 1).');
   });
 
   it('labels a fix-no-progress question with its refusals but never with the no-findings line', async () => {
     const { adapter, questions } = adapterOf();
-    await adapter.askParkQuestion({ ...REQUEST, reason: 'fix-no-progress', causes: [CAUSE] });
+    await adapter.askParkQuestion({ ...REQUEST, reason: 'fix-no-progress', causes: [CAUSE], causesState: 'listed' });
     const body = String(questions[0]!['body']);
     expect(body).toContain('\nlast refusals:\n- cause:');
     expect(body).not.toContain('no review findings');

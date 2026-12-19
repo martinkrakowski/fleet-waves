@@ -10,6 +10,11 @@ import type { LaneRunResultReasonCode } from '../lane-run-step-facts.js';
 import type { LaneRunJournalOutcome } from '../lane-run-journal.js';
 import {
   boundedParkCauses,
+  PARK_CAUSE_PROVIDER_CODES,
+  PROVIDER_REFUSAL_CODES,
+  parkCausesStateOf,
+  parkCausesStateText,
+  UNREADABLE_CAUSES,
   PARK_CAUSES_ENTRIES_CAP,
   PARK_CAUSES_MAX,
   parkCauseLine,
@@ -147,16 +152,62 @@ describe('parkCausesOf', () => {
 
   it('drops an escalation detail that is not in the allow-list', () => {
     const outside = [parked(), ...result(labelKey(), 'completed', 'escalation-refused', 'some-other-detail')];
-    expect(parkCausesOf(outside, RUN, 2, isProxy)).toEqual({ causes: [], escalation: null });
+    expect(parkCausesOf(outside, RUN, 2, isProxy)).toEqual({ readable: true, causes: [], escalation: null });
     for (const token of ['missing-seat-plan', 'escalation-seat-not-in-plan', 'escalation-seat-unconfigured', 'escalation-seat-free-barred', 'escalation-seat-unknown']) {
       const inside = [parked(), ...result(labelKey(), 'completed', 'escalation-refused', token)];
       expect(parkCausesOf(inside, RUN, 2, isProxy).escalation).toBe(token);
     }
   });
 
+  it('reads the provider codes from the one closed list', () => {
+    expect([...PARK_CAUSE_PROVIDER_CODES]).toEqual([...PROVIDER_REFUSAL_CODES]);
+    expect(PROVIDER_REFUSAL_CODES).toEqual(['provider-billing', 'provider-auth', 'rate-limit']);
+  });
+
+  it('tells none recorded from unreadable and unwired', () => {
+    const none = parkCausesOf([], RUN, 2, isProxy);
+    expect(none).toEqual({ readable: true, causes: [], escalation: null });
+    expect(parkCausesStateOf(none)).toBe('none');
+    expect(parkCausesStateOf(parkCausesOf(null, RUN, 2, isProxy))).toBe('unreadable');
+    expect(parkCausesStateOf(UNREADABLE_CAUSES)).toBe('unreadable');
+    expect(parkCausesStateOf(null)).toBe('unwired');
+    const listed = parkCausesOf(result(stepKey(2, 'collect'), 'refused', 'collect-refused'), RUN, 2, isProxy);
+    expect(parkCausesStateOf(listed)).toBe('listed');
+    expect(new Set(['none', 'unreadable', 'unwired'].map((state) => parkCausesStateText(state as 'none')))).toHaveProperty('size', 3);
+  });
+
+  it('does not list a failure that a later success of the same step and head cured', () => {
+    const entries = [
+      ...result(stepKey(1, 'collect', 1), 'refused', 'collect-refused'),
+      ...result(stepKey(2, 'collect', 2), 'completed', 'collected'),
+      ...result(stepKey(2, 'gate'), 'completed', 'gate-failed'),
+    ];
+    expect(parkCausesOf(entries, RUN, 2, isProxy).causes.map((cause) => cause.step)).toEqual(['gate']);
+    // A success of another step, or of the same step at another head, cures nothing.
+    const other = [
+      ...result(stepKey(2, 'gate'), 'completed', 'gate-failed'),
+      ...result(stepKey(2, 'collect'), 'completed', 'collected'),
+    ];
+    expect(parkCausesOf(other, RUN, 2, isProxy).causes.map((cause) => cause.step)).toEqual(['gate']);
+    const build = (head12: string) => {
+      const built = buildLaneRunStepKey({ runId: RUN, round: 2, step: 'gate', seatIndex: 0, attemptOrdinal: null, head12, retry: null });
+      if (!built.ok) throw new Error('fixture key');
+      return built.key;
+    };
+    const otherHead = [
+      ...result(build('aaaaaaaaaaaa'), 'completed', 'gate-failed'),
+      ...result(build('bbbbbbbbbbbb'), 'completed', 'gate-passed'),
+    ];
+    expect(parkCausesOf(otherHead, RUN, 2, isProxy).causes).toHaveLength(1);
+    // A success that came BEFORE the failure cures nothing.
+    const before = [...result(stepKey(2, 'collect', 2), 'completed', 'collected'), ...result(stepKey(2, 'collect', 3), 'refused', 'collect-refused')];
+    expect(parkCausesOf(before, RUN, 2, isProxy).causes).toHaveLength(1);
+  });
+
   it('refuses a hostile journal list without throwing and without inventing a cause', () => {
     const good = result(stepKey(2, 'collect'), 'refused', 'collect-refused');
-    const empty = { causes: [], escalation: null };
+    // An unreadable input is typed unreadable, never the readable "none recorded".
+    const empty = { readable: false, causes: [], escalation: null };
     const holey = [...good];
     delete (holey as unknown[])[0];
     const withGetter = [...good];

@@ -6,8 +6,8 @@
  * inspection cannot change anything.
  */
 
-import type { ParkCauses, ParkCausesReader } from '../../domain/park-causes.js';
-import { parkReasonHasCauses } from '../../domain/park-causes.js';
+import type { ParkCauses, ParkCausesReader, ParkCausesView } from '../../domain/park-causes.js';
+import { parkCausesStateOf, parkReasonHasCauses, UNREADABLE_CAUSES } from '../../domain/park-causes.js';
 import { ESCALATION_REFUSAL_PARK_REASONS, escalationRefusalOf, latestParkedConductId, parkLabelOf } from '../../domain/park-label.js';
 import type {
   CrashedStartView,
@@ -286,18 +286,25 @@ function parkRefusalDetailOf(record: LaneRunRecord, entries: readonly LaneRunJou
   return latestHeadRefusalDetail(qualifierResultEntries(entries, record.runId, parked.qualifier));
 }
 
-/** The park's causes for a parked run of a reason that carries them, or null when the journal names none. */
+/** The park's causes view for a parked run of a reason that carries them, else null; a throwing reader reads unreadable. */
 function parkCausesViewOf(
   deps: InspectLaneRunsDependencies,
   record: LaneRunRecord,
   entries: readonly LaneRunJournalEntryRecord[],
-): ParkCauses | null {
+): ParkCausesView | null {
   const parked = record.parked;
-  if (deps.parkCauses === undefined || parked === null || !parkReasonHasCauses(parked.reason)) {
+  if (parked === null || !parkReasonHasCauses(parked.reason)) {
     return null;
   }
-  const read = deps.parkCauses(entries, record.runId, record.round);
-  return read.causes.length === 0 && read.escalation === null ? null : read;
+  let read: ParkCauses | null = null;
+  if (deps.parkCauses !== undefined) {
+    try {
+      read = deps.parkCauses(entries, record.runId, record.round);
+    } catch {
+      read = UNREADABLE_CAUSES;
+    }
+  }
+  return { ...(read ?? { readable: true, causes: [], escalation: null }), state: parkCausesStateOf(read) };
 }
 
 /**
