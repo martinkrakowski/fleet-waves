@@ -46,12 +46,29 @@ function stored(id: string, overrides: Partial<WorkOrderRecord> = {}): WorkOrder
   };
 }
 
-async function setup() {
+async function setup(options: { readonly reverseStore?: boolean } = {}) {
   const workOrderRepo = new WorkOrderRepositoryAdapter();
   const inner = new HeldWorkOrderRepositoryAdapter();
   const failures = { list: false };
   const calls = { list: 0 };
   const entries: string[] = [];
+  const listed: string[] = [];
+  // The held store listing, in store order or reversed, remembering the order the pass was handed.
+  const heldRepo = {
+    listHeldWorkOrders: async () => {
+      const result = await inner.listHeldWorkOrders();
+      if (result.outcome !== 'ok') return result;
+      const records = options.reverseStore === true ? [...result.records].reverse() : result.records;
+      listed.splice(0, listed.length, ...records.map((r) => r.workOrderId));
+      return { ...result, records };
+    },
+    findByWorkOrderId: (id: string) => inner.findByWorkOrderId(id),
+    findByIntentId: (id: string) => inner.findByIntentId(id),
+    recordHoldIntent: (r: Parameters<typeof inner.recordHoldIntent>[0]) => inner.recordHoldIntent(r),
+    completeHoldIntent: (i: Parameters<typeof inner.completeHoldIntent>[0]) => inner.completeHoldIntent(i),
+    deleteHeldWorkOrder: (id: string, digest: string) => inner.deleteHeldWorkOrder(id, digest),
+    updateHeldBlocker: (i: Parameters<NonNullable<typeof inner.updateHeldBlocker>>[0]) => inner.updateHeldBlocker!(i),
+  };
   const spyRepo = {
     findWorkOrderById: (id: string) => workOrderRepo.findWorkOrderById(id),
     listWorkOrdersByProject: async (projectId?: string) => {
@@ -63,7 +80,7 @@ async function setup() {
   };
   const useCase = new RegisterWorkOrderUseCase({
     workOrderRepo: spyRepo,
-    heldWorkOrderRepo: inner,
+    heldWorkOrderRepo: heldRepo,
     recordHeldRelease: async (entry) => {
       entries.push(entry.workOrderId);
     },
@@ -75,7 +92,7 @@ async function setup() {
     const current = (await workOrderRepo.findWorkOrderById('wo-a'))!;
     await workOrderRepo.saveWorkOrder({ ...current, state, revision: current.revision + 1 });
   };
-  return { useCase, workOrderRepo, inner, entries, failures, calls, end };
+  return { useCase, workOrderRepo, inner, entries, failures, calls, listed, end };
 }
 
 async function heldStill(inner: HeldWorkOrderRepositoryAdapter): Promise<boolean> {
@@ -157,21 +174,68 @@ describe('releaseHeldWorkOrders: a lane that has moved on', () => {
   });
 
   it('picks one of two requests held at the same instant, the later work order id, whatever the store order', async () => {
-    for (const ids of [['wo-b', 'wo-c'], ['wo-c', 'wo-b']]) {
-      const s = await setup();
+    const seen: string[][] = [];
+    for (const reverseStore of [false, true]) {
+      const s = await setup({ reverseStore });
       // setup() holds wo-b; hold wo-c at the same instant (ids are only compared as strings to break the tie).
       expect(await s.useCase.registerWorkOrder(request({ workOrderId: 'wo-c', taskId: 'task-c' }))).toMatchObject({ held: true });
-      expect(ids.length).toBe(2);
       await s.end();
       expect(await s.useCase.releaseHeldWorkOrders(NOW)).toEqual({ outcome: 'completed', released: ['wo-c'], reheld: [], superseded: ['wo-b'] });
+      seen.push([...s.listed]);
     }
+    // The pass really was handed the two records in opposite orders.
+    expect(seen).toEqual([['wo-b', 'wo-c'], ['wo-c', 'wo-b']]);
   });
 
-  it('supersedes before any blocker or forge check, so a superseded record spends no forge read', async () => {
+  it('spends no forge read on a superseded record: only the later record\'s blocker is read', async () => {
+    const workOrderRepo = new WorkOrderRepositoryAdapter();
+    const inner = new HeldWorkOrderRepositoryAdapter();
+    const prs = new Map<number, { state: 'open' | 'merged'; files: string[] }>([
+      [41, { state: 'open', files: ['packages/a/src/x.ts'] }],
+      [42, { state: 'open', files: ['packages/b/src/y.ts'] }],
+    ]);
+    const reads: number[] = [];
+    const forgeRead = {
+      isConfigured: () => true,
+      readPullRequest: async (read: { ref: unknown }) => {
+        const number = (read.ref as { number: number }).number;
+        reads.push(number);
+        return { outcome: 'found', pullRequest: { number, state: prs.get(number)!.state } } as never;
+      },
+      listOpenPullRequestsByBase: async () => ({
+        outcome: 'listed',
+        pullRequests: [...prs.entries()].filter(([, pr]) => pr.state === 'open').map(([number]) => ({ number, headSha: 'f'.repeat(40), baseRef: 'main' })),
+      }),
+      readPullRequestChangedFiles: async (read: { pullRequestNumber: number }) => ({ outcome: 'found', files: prs.get(read.pullRequestNumber)?.files ?? [] }),
+    } as never;
+    const useCase = new RegisterWorkOrderUseCase({ workOrderRepo, heldWorkOrderRepo: inner, forgeRead, recordHeldRelease: async () => undefined });
+    expect(await useCase.registerWorkOrder(request({ ownedPaths: ['packages/a/src'] }))).toMatchObject({ held: true, blockerId: '41' });
+    expect(await useCase.registerWorkOrder(request({ workOrderId: 'wo-b2', taskId: 'task-2', nowIso: AFTER, ownedPaths: ['packages/b/src'] }))).toMatchObject({ held: true, blockerId: '42' });
+    prs.get(41)!.state = 'merged';
+    prs.get(42)!.state = 'merged';
+    reads.length = 0;
+    expect(await useCase.releaseHeldWorkOrders(NOW)).toMatchObject({ released: ['wo-b2'], superseded: ['wo-b'] });
+    expect(reads).toEqual([42]);
+  });
+
+  it('keeps the request held, without a report, when an order of the project has no readable lane', async () => {
     const s = await setup();
-    expect(await s.useCase.registerWorkOrder(request({ workOrderId: 'wo-a2', taskId: 'task-2', nowIso: AFTER }))).toMatchObject({ held: true });
-    // The blocker has NOT ended: the older record is still reported superseded without looking at it.
-    expect(await s.useCase.releaseHeldWorkOrders(NOW)).toMatchObject({ released: [], superseded: ['wo-b'] });
+    await s.workOrderRepo.saveWorkOrder(stored('wo-nolane', { laneId: undefined as never }));
+    await s.workOrderRepo.saveWorkOrder(stored('wo-otherproject', { projectId: 'proj-2', laneId: undefined as never }));
+    await s.end();
+    expect(await s.useCase.releaseHeldWorkOrders(NOW)).toEqual({ outcome: 'completed', released: [], reheld: [] });
+    expect(await heldStill(s.inner)).toBe(true);
+  });
+
+  it('does not retry a failed order-list read for every record of the pass', async () => {
+    const s = await setup();
+    expect(await s.useCase.registerWorkOrder(request({ workOrderId: 'wo-e', taskId: 'task-e', laneId: 'lane-e', ownedPaths: ['packages/e/src'] }))).toMatchObject({ outcome: 'registered' });
+    expect(await s.useCase.registerWorkOrder(request({ workOrderId: 'wo-f', taskId: 'task-f', laneId: 'lane-f', ownedPaths: ['packages/e/src'] }))).toMatchObject({ held: true });
+    await s.end();
+    s.failures.list = true;
+    s.calls.list = 0;
+    expect(await s.useCase.releaseHeldWorkOrders(NOW)).toEqual({ outcome: 'completed', released: [], reheld: [] });
+    expect(s.calls.list).toBe(1);
   });
 
   it('reads the project orders once per pass, not once per record', async () => {

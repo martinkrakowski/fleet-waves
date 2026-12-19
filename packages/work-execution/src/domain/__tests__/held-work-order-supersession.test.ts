@@ -45,4 +45,9 @@ describe('classifyHeldSupersession', () => {
     expect(classifyHeldSupersession(held, [], [h('wo-n', 'x')])).toBe('unknown');
     expect(classifyHeldSupersession(held, [], [h('wo-n', 'x'), h('wo-m', '2026-11-07T11:00:00.000Z')])).toBe('newer-held-request');
   });
+  it('keeps the request held when an order of the project, or a held request, has no readable lane', () => {
+    expect(classifyHeldSupersession(held, [order({ laneId: undefined as never })])).toBe('unknown');
+    expect(classifyHeldSupersession(held, [order({ laneId: 7 as never, projectId: 'other' })])).toBe('none');
+    expect(classifyHeldSupersession(held, [], [{ workOrderId: 'wo-n', heldAtIso: HELD_AT, projectId: 'p', laneId: null }])).toBe('unknown');
+  });
 });

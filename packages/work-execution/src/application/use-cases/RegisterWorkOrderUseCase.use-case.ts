@@ -1136,7 +1136,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
         this.releaseHeldKeys,
       );
     } catch {
-      this.releaseOrderLists?.delete(snapshot.projectId);
+      // The failed read stays cached for this pass (the cached promise rejects again), so the pass does not retry it per record.
       return 'unknown';
     }
   }

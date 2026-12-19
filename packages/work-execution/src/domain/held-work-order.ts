@@ -794,7 +794,14 @@ export function classifyHeldSupersession(
       doubt = true;
       continue;
     }
-    if (order.id === held.workOrderId || order.projectId !== held.projectId || order.laneId !== held.laneId) {
+    if (order.id === held.workOrderId || order.projectId !== held.projectId) {
+      continue;
+    }
+    if (typeof order.laneId !== 'string') {
+      doubt = true; // an order of the project whose lane cannot be read might be this lane's
+      continue;
+    }
+    if (order.laneId !== held.laneId) {
       continue;
     }
     if (!isCanonicalIso(order.createdAtIso) || !isCanonicalIso(order.updatedAtIso)) {
@@ -813,7 +820,14 @@ export function classifyHeldSupersession(
       doubt = true;
       continue;
     }
-    if (other.workOrderId === held.workOrderId || other.projectId !== held.projectId || other.laneId !== held.laneId) {
+    if (other.workOrderId === held.workOrderId || other.projectId !== held.projectId) {
+      continue;
+    }
+    if (typeof other.laneId !== 'string') {
+      doubt = true;
+      continue;
+    }
+    if (other.laneId !== held.laneId) {
       continue;
     }
     if (!isCanonicalIso(other.heldAtIso) || typeof other.workOrderId !== 'string') {
