@@ -33,6 +33,8 @@ export interface ConductorTraceStep {
   readonly reasonCode?: string | null;
   readonly detail?: string | null;
   readonly decision?: string;
+  /** The journal's typed refusal when the step was refused by the journal. */
+  readonly journalRefusal?: string;
 }
 
 export type ConductorTraceRunReport =
@@ -89,6 +91,7 @@ interface TraceStepBuilder {
   reasonCode?: string | null;
   detail?: string | null;
   decision?: string;
+  journalRefusal?: string;
 }
 
 function isNullableToken(value: unknown): boolean {
@@ -110,9 +113,10 @@ const TRACE_STEP_FIELDS: readonly (readonly [keyof TraceStepBuilder, (value: unk
   ['reasonCode', isNullableToken],
   ['detail', isNullableToken],
   ['decision', isToken],
+  ['journalRefusal', isToken],
 ];
 
-/** One stored step: outcome a token, and only the ten fixed names copied when present. */
+/** One stored step: outcome a token, and only the eleven fixed names copied when present. */
 function readTraceStep(value: unknown): ConductorTraceStep | null {
   if (!isPlainRecord(value)) {
     return null;
