@@ -176,7 +176,7 @@ describe('GateSequence start', () => {
     expect(existsSync(dirOf(1))).toBe(false);
   }, 20_000);
 
-  it('starts from a clean set of variables: an inherited variable of our own names never reaches a command', async () => {
+  it('starts from a clean set of variables', async () => {
     const names = [...CLEANED_NAMES, ...Array.from({ length: 21 }, (_, i) => `k${String(i)}`)];
     const placeholder = 'PLACEHOLDER-' + hex();
     const seen = join(base, 'env');
@@ -202,7 +202,7 @@ describe('GateSequence start', () => {
     expect(text.includes(commands[0]?.key ?? 'x')).toBe(false);
   }, 30_000);
 
-  it('lists every variable name the scripts assign in the clean set, so a new one cannot be forgotten', () => {
+  it('lists every name the scripts assign', () => {
     const assigned = new Set<string>();
     for (const script of [SEQUENCE_WRAPPER_SCRIPT, SEQUENCE_SUPERVISOR_SCRIPT, SEQUENCE_START_SCRIPT]) {
       for (const line of script.split('\n')) {
@@ -220,12 +220,47 @@ describe('GateSequence start', () => {
         }
       }
     }
-    // IFS is not read from the environment by the shell; every other assigned name must be unset first.
+    // IFS is the one assigned name that is left out of the list.
     assigned.delete('IFS');
     const missing = [...assigned].filter((name) => !CLEANED_NAMES.includes(name)).sort();
     expect(missing).toEqual([]);
     for (const name of [SEQUENCE_WRAPPER_SCRIPT, SEQUENCE_SUPERVISOR_SCRIPT, SEQUENCE_START_SCRIPT]) {
-      expect(name.startsWith(`unset ${CLEANED_NAMES.join(' ')}\n`)).toBe(true);
+      expect(name.startsWith(`unset ${CLEANED_NAMES.join(' ')}\nset +a\n`)).toBe(true);
+    }
+  });
+
+  // Runs the command wrapper text on its own with the given shell and environment; returns the command's environment.
+  const runWrapper = (shell: string, env: Record<string, string>, key: string): string => {
+    const dir = join(base, 'wrapper-job');
+    mkdirSync(dir, { recursive: true });
+    const seen = join(base, 'wrapper-env');
+    execFileSync(
+      shell,
+      ['-c', SEQUENCE_WRAPPER_SCRIPT, 'fleet-gate-job', dir, '30', String(Math.floor(Date.now() / 1000) + 30), `${HASH}-c0`, ptrace, 'print(1)', '/usr/bin/python3', '/usr/bin/timeout', 'sh', '-c', `tr '\\000' '\\n' < /proc/$$/environ > "${seen}"`],
+      { env, input: `${key}\n`, timeout: 20_000 },
+    );
+    return readFileSync(seen, 'utf8');
+  };
+
+  it('starts the command wrapper from a clean set of variables', () => {
+    const key = hex();
+    const env: Record<string, string> = { PATH: process.env['PATH'] ?? '/usr/bin:/bin' };
+    for (const name of CLEANED_NAMES) {
+      env[name] = 'x';
+    }
+    const text = runWrapper('sh', env, key);
+    expect(text.length).toBeGreaterThan(10);
+    expect(text.includes(key)).toBe(false);
+    for (const name of CLEANED_NAMES) {
+      expect(text.split('\n').some((line) => line.startsWith(`${name}=`)), name).toBe(false);
+    }
+  });
+
+  it('switches the shell export-all option off in every script', () => {
+    const text = runWrapper('bash', { PATH: process.env['PATH'] ?? '/usr/bin:/bin', SHELLOPTS: 'allexport' }, hex());
+    expect(text.split('\n').some((line) => line.startsWith('key='))).toBe(false);
+    for (const script of [SEQUENCE_WRAPPER_SCRIPT, SEQUENCE_SUPERVISOR_SCRIPT, SEQUENCE_START_SCRIPT]) {
+      expect(script.startsWith(`unset ${CLEANED_NAMES.join(' ')}\nset +a\n`)).toBe(true);
     }
   });
 

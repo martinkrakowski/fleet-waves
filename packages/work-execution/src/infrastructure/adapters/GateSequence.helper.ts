@@ -73,9 +73,8 @@ plan_read() {
 `;
 
 /**
- * Every script starts from a clean set of variables: any variable of the caller's environment that carries one of
- * our own names is unset before it is assigned (an assignment keeps an inherited export attribute; unset removes it),
- * so nothing a key is later stored in can reach a command's environment.
+ * Every name the sequence scripts assign. Each script starts by unsetting all of them and switching the shell's
+ * export-all option off. A test collects the assigned names from the script texts and compares them with this list.
  */
 export const CLEANED_NAMES: readonly string[] = [
   'CMDPID',
@@ -152,7 +151,7 @@ export const CLEANED_NAMES: readonly string[] = [
 
 /** The unset line of every script: all names above, then the numbered key names. */
 export const CLEAN_VARIABLES =
-  `unset ${CLEANED_NAMES.join(' ')}\n` +
+  `unset ${CLEANED_NAMES.join(' ')}\nset +a\n` +
   String.raw`_v=0; while [ "$_v" -lt 21 ]; do eval "unset k$_v"; _v=$((_v + 1)); done; unset _v
 `;
 
