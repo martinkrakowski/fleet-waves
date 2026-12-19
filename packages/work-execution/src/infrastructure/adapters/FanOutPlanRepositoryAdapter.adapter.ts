@@ -33,6 +33,7 @@ import {
   statSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { types } from 'node:util';
 
 import {
   FAN_OUT_PLAN_MAX_BYTES,
@@ -46,6 +47,7 @@ import type {
 import { readFanOutPlanRecord } from '../../domain/fan-out-plan.js';
 import type { FanOutPlanRecord } from '../../domain/fan-out-plan.js';
 import { containsSecretShape } from '@fleet/shared';
+import type { IsProxy } from '@fleet/shared';
 
 const PLANS_DIR = 'fan-out-plans';
 const LOCK_FILE = '.store.lock';
@@ -60,6 +62,8 @@ export interface FanOutPlanRepositoryAdapterOptions {
   readonly stateDir?: string;
   /** The exclusive-store-lock wait cap in milliseconds (default 5000). */
   readonly lockTimeoutMs?: number;
+  /** Proxy detector injected for tests; defaults to `util.types.isProxy`. */
+  readonly isProxy?: IsProxy;
 }
 
 type Refusal =
@@ -113,8 +117,8 @@ function invalidLookupId(value: unknown, maxBytes: number): boolean {
 }
 
 /** Read and validate one incoming plan; `null` when it is not a version-1 plan. */
-function decodePlan(plan: unknown): FanOutPlanRecord | null {
-  const read = readFanOutPlanRecord(plan);
+function decodePlan(plan: unknown, isProxy: IsProxy): FanOutPlanRecord | null {
+  const read = readFanOutPlanRecord(plan, undefined, isProxy);
   return read.ok ? read.record : null;
 }
 
@@ -133,10 +137,13 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
   /** The resolved `fan-out-plans` directory; `null` when memory-only or unusable. */
   private readonly plansDir: string | null;
   private readonly lockTimeoutMs: number;
+  private readonly isProxy: IsProxy;
 
   constructor(options: FanOutPlanRepositoryAdapterOptions = {}) {
     const stateDir = own(options, 'stateDir');
     const lockMs = own(options, 'lockTimeoutMs');
+    const injected = own(options, 'isProxy');
+    this.isProxy = typeof injected === 'function' ? (injected as IsProxy) : types.isProxy;
     this.lockTimeoutMs =
       typeof lockMs === 'number' && Number.isFinite(lockMs) && lockMs > 0
         ? lockMs
@@ -177,7 +184,7 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
 
   async savePlan(plan: unknown): Promise<FanOutPlanSaveDecision> {
     try {
-      const record = decodePlan(plan);
+      const record = decodePlan(plan, this.isProxy);
       if (record === null) return refused('invalid-plan');
       const body = serializeRecord(record);
       if (Buffer.byteLength(body, 'utf8') > FAN_OUT_PLAN_MAX_BYTES) return refused('invalid-plan');
@@ -423,7 +430,7 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
   /** Decode the bytes of one plan file; a domain refusal is reported, `not-valid-json` otherwise. */
   private static parsePlanFile(text: string): FileRead {
     try {
-      const decoded = readFanOutPlanRecord(JSON.parse(text));
+      const decoded = readFanOutPlanRecord(JSON.parse(text), undefined, this.isProxy);
       return decoded.ok ? decoded.record : { ok: false, reason: decoded.reason };
     } catch {
       return { ok: false, reason: 'not-valid-json' };

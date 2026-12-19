@@ -103,6 +103,11 @@ describe.each([['memory'], ['file']] as const)('FanOutPlanRepositoryAdapter (%s)
       { ...record, schemaVersion: 2 },
       new Proxy({}, { get() { throw new Error('trap'); }, ownKeys() { throw new Error('trap'); } }),
     ];
+    // A forwarding Proxy around a valid plan answers like the plan itself, so only the detector refuses it.
+    hostiles.push(new Proxy({ ...record }, {}));
+    // A prototype-polluting key at the top level and inside a part.
+    hostiles.push(JSON.parse(`{"__proto__":{"x":1},"planId":"plan-001","chainName":"c","parts":[],"createdAtIso":"${NOW}"}`));
+    hostiles.push({ ...record, parts: [JSON.parse('{"partId":"a","workOrderId":"w","landsAfter":[],"__proto__":{"y":1}}')] });
     const throwing = {};
     Object.defineProperty(throwing, 'planId', { get() { throw new Error('getter'); } });
     hostiles.push(throwing);
@@ -212,6 +217,17 @@ describe('FanOutPlanRepositoryAdapter (file store)', () => {
     expect(await adapter.findPlanById('plan-001')).toEqual({ status: 'unreadable', reason: 'unknown-schema-version' });
     await fs.writeFile(file, ' '.repeat(FAN_OUT_PLAN_MAX_BYTES + 10));
     expect(await adapter.findPlanById('plan-001')).toEqual({ status: 'unreadable', reason: 'record-too-large' });
+  });
+
+  it('a save never overwrites an unreadable stored file', async () => {
+    const file = await seed();
+    const good = await fs.readFile(file, 'utf8');
+    for (const bytes of [good.slice(0, good.length / 2), JSON.stringify({ ...JSON.parse(good), schemaVersion: 2 })]) {
+      await fs.writeFile(file, bytes);
+      const result = await adapter.savePlan(recordOf());
+      expect(result.outcome).toBe('refused');
+      expect(await fs.readFile(file, 'utf8')).toBe(bytes);
+    }
   });
 
   it('a lookup scan that meets an unreadable file reports unreadable instead of not-found', async () => {
