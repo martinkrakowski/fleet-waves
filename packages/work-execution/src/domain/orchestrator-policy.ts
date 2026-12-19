@@ -1128,6 +1128,10 @@ function decideCapacity(context: PolicyContext, state: TickState): OrchestratorP
   if (!capacityKnown(capacity) || capacity === null) {
     return 'facts-unknown';
   }
+  // Deduplicate by host: each host counts only once, so a duplicate host
+  // entry does not inflate the free-lane pool and let two dispatches slip
+  // through when the host has only one free lane.
+  const seen = new Set<string>();
   let free = 0;
   for (const entry of capacity) {
     const lanesInUse = entry.lanesInUse;
@@ -1135,6 +1139,10 @@ function decideCapacity(context: PolicyContext, state: TickState): OrchestratorP
     if (lanesInUse === null || lanesInUse === undefined || lanesMax === null || lanesMax === undefined) {
       return 'facts-unknown';
     }
+    if (seen.has(entry.host)) {
+      continue;
+    }
+    seen.add(entry.host);
     free += Math.max(0, lanesMax - lanesInUse);
   }
   return free - state.accepted.dispatch > 0 ? null : 'no-capacity';

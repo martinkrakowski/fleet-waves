@@ -1191,6 +1191,24 @@ describe('orchestrator proposal policy', () => {
       ]);
     });
 
+    it('counts each host only once, so a duplicate host does not inflate the free-lane pool', () => {
+      const duplicateHost = snapshot({
+        units: readyUnits('lane-a', 'lane-b'),
+        ops: {
+          releaseRunning: false,
+          // host-a appears twice, each claiming one free lane. The host has only
+          // one free lane, so the second dispatch must be refused.
+          capacity: [
+            { host: 'host-a', lanesInUse: 0, lanesMax: 1, gateSlots: 4 },
+            { host: 'host-a', lanesInUse: 0, lanesMax: 1, gateSlots: 4 },
+          ],
+        },
+      });
+      expect(
+        codes(evaluate([dispatch('lane-a'), dispatch('lane-b')], { snapshot: duplicateHost })),
+      ).toEqual(['accepted', 'no-capacity']);
+    });
+
     it('never lets an unknown operations fact explain a loss of another list', () => {
       const lostRun = snapshot({
         dropped: 1,
