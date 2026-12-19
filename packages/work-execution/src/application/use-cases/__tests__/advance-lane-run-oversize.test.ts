@@ -715,6 +715,26 @@ describe('early oversize park after collect', () => {
     );
   });
 
+  it('parks a head past the measuring limits as too large, while a real read failure still does not park', async () => {
+    const limits = limitsOf({ role: 'reviewer', seats: [API] });
+    const overLimit: AttemptDiffFactsPort = {
+      readAttemptDiffFacts: async () => ({ outcome: 'unavailable', reason: 'too-large' }),
+    };
+    const { harness, result } = await collectWith({ facts: overLimit, limits });
+    expect(result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+    expect((await collectResultOf(harness))?.detail).toBe('over-measuring-limit');
+    expect(harness.gateRequests).toHaveLength(0);
+    // No limits injected: nothing is checked, so a head past the limits is not parked either.
+    expect((await collectWith({ facts: overLimit })).result).toMatchObject(COLLECTED);
+    // Only roles that are required count: a Tier 1 run with only a high-risk entry has none.
+    const onlyHighRisk = await collectWith({ facts: overLimit, limits: limitsOf({ role: 'high-risk-reviewer', seats: [API] }), tier: 1 });
+    expect(onlyHighRisk.result).toMatchObject(COLLECTED);
+    for (const reason of ['unreadable', 'not-configured'] as const) {
+      const failing: AttemptDiffFactsPort = { readAttemptDiffFacts: async () => ({ outcome: 'unavailable', reason }) };
+      expect((await collectWith({ facts: failing, limits })).result).toMatchObject(COLLECTED);
+    }
+  });
+
   it('does not park on an unavailable measurement and lets a resumed park proceed', async () => {
     const limits = limitsOf({ role: 'reviewer', seats: [OCM] });
     const unavailable: AttemptDiffFactsPort = {
@@ -755,6 +775,17 @@ describe('early oversize park after collect', () => {
     }).advanceLaneRun({ runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso: '2026-10-27T10:03:00.000Z' });
     expect(next.outcome).not.toBe('parked');
     expect(next.outcome).not.toBe('refused');
+    // The run moves on until the gate itself is asked (the gate never ran before the resume), and the head is
+    // never measured again.
+    harness.setGateAnswer({ verdict: 'passed' });
+    for (let pass = 0; pass < 4 && harness.gateRequests.length === 0; pass += 1) {
+      await new AdvanceLaneRunUseCase({
+        ...harness.deps,
+        attemptDiffFacts: facts.port,
+        reviewEmbedLimits: limits,
+      }).advanceLaneRun({ runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso: '2026-10-27T10:04:00.000Z' });
+    }
+    expect(harness.gateRequests).toHaveLength(1);
     expect(facts.reads).toHaveLength(1);
   });
 });

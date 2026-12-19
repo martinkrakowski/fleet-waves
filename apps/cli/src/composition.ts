@@ -230,6 +230,7 @@ import {
   type AttemptDiffFactsPort,
   type OcmReviewTransportSpawn,
   type ReviewEmbedLimits,
+  resolveApiReviewSettings,
   OwnerDecisionAdapter,
   RecordFindingDispositionUseCase,
   RecordReviewSupersessionUseCase,
@@ -1797,6 +1798,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     prepareBriefPackage: execution.prepareBriefPackage,
   });
 
+  const reviewApiSettings = resolveApiReviewSettings(options?.env ?? process.env);
   const { conductor } = composeConductor({
     stateDir,
     graceReap: resolveGraceReapConfig(options?.env ?? process.env, options?.installation),
@@ -1834,6 +1836,14 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     mergeRecordRepository: execution.mergeRecordRepository,
     runner,
     executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
+    // The same api review settings the review router is built from.
+    reviewApiRoute: {
+      ...(reviewApiSettings.apiBaseURL !== undefined ? { apiBaseURL: reviewApiSettings.apiBaseURL } : {}),
+      ...(reviewApiSettings.apiSchemaEnforcement !== undefined
+        ? { apiSchemaEnforcement: reviewApiSettings.apiSchemaEnforcement }
+        : {}),
+      ...(reviewApiSettings.problemCode !== undefined ? { apiConfigProblemCode: reviewApiSettings.problemCode } : {}),
+    },
   });
 
   // H21: the orphan pull request reconciliation. Only with forge mode github, over the same

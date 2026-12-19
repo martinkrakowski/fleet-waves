@@ -285,23 +285,42 @@ async function frozenBriefBytesOf(ctx: AdvanceStepContext, latest: AttemptRecord
   }
 }
 
-/** The review diff's byte size and its generated-barrel share, or null when the size is not read. */
-async function collectedPatchBytesOf(
+/** What the diff-facts read answered about the head: its sizes, a diff past the port's own measuring limits, or nothing usable. */
+type CollectedPatchSizes =
+  | { readonly kind: 'sized'; readonly patch: number; readonly generated: number }
+  | { readonly kind: 'over-measuring-limit' };
+
+/**
+ * The journalled detail of a head too large to even measure (over the port's line, file or buffer
+ * limit): such a head exceeds every review seat, so it parks as too large with this fixed token.
+ */
+const OVER_MEASURING_LIMIT_DETAIL = 'over-measuring-limit';
+
+/**
+ * The review diff's byte size and its generated-barrel share. A head past the port's measuring limits
+ * (`unavailable` for being too large) is its own answer; a real read failure, an unconfigured port or
+ * facts without a usable size read as null (no park, as today).
+ */
+async function collectedPatchSizesOf(
   ctx: AdvanceStepContext,
   latest: AttemptRecord,
   headCommit: string,
-): Promise<{ readonly patch: number; readonly generated: number } | null> {
+): Promise<CollectedPatchSizes | null> {
   const port = ctx.deps.attemptDiffFacts;
   if (port === undefined) {
     return null;
   }
   try {
     const facts = await port.readAttemptDiffFacts({ attemptId: latest.id, headCommit });
-    if (facts.outcome !== 'read' || !Number.isSafeInteger(facts.patchBytes) || (facts.patchBytes ?? -1) < 0) {
+    if (facts.outcome === 'unavailable') {
+      return facts.reason === 'too-large' ? { kind: 'over-measuring-limit' } : null;
+    }
+    const patch = facts.patchBytes;
+    if (patch === undefined || !Number.isSafeInteger(patch) || patch < 0) {
       return null;
     }
     const generated = facts.generatedPatchBytes;
-    return { patch: facts.patchBytes ?? 0, generated: Number.isSafeInteger(generated) && (generated ?? -1) >= 0 ? (generated ?? 0) : 0 };
+    return { kind: 'sized', patch, generated: generated !== undefined && Number.isSafeInteger(generated) && generated >= 0 ? generated : 0 };
   } catch {
     return null;
   }
@@ -332,9 +351,12 @@ async function oversizeDetailOf(
   if (roles.length === 0) {
     return null;
   }
-  const sizes = await collectedPatchBytesOf(ctx, latest, headCommit);
+  const sizes = await collectedPatchSizesOf(ctx, latest, headCommit);
   if (sizes === null) {
     return null;
+  }
+  if (sizes.kind === 'over-measuring-limit') {
+    return OVER_MEASURING_LIMIT_DETAIL;
   }
   for (const role of roles) {
     const brief = role.role === 'reviewer' ? await frozenBriefBytesOf(ctx, latest) : 0;

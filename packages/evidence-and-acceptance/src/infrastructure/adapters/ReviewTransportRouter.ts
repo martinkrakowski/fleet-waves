@@ -463,6 +463,12 @@ export function selectReviewerSeat(
   return { ok: true, seat: normalized };
 }
 
+/** The api configuration that decides whether an opted-in opencode seat really runs the api transport first. */
+export type ReviewApiRouteOptions = Pick<
+  ReviewTransportRouterOptions,
+  'apiBaseURL' | 'apiSchemaEnforcement' | 'apiConfigProblemCode'
+>;
+
 /**
  * Bytes a review prompt carries beyond the diff and the brief (the header,
  * instructions, known-false-positive text and reply contract). Measured from the
@@ -499,7 +505,7 @@ export interface ReviewEmbedLimits {
  * `reviewApiModel` and has no variant runs the api transport first and is
  * classed api.
  */
-function embedLimitOfSeat(seat: ParsedSeat): ReviewSeatEmbedLimit | null {
+function embedLimitOfSeat(seat: ParsedSeat, apiRoute: ReviewApiRouteOptions): ReviewSeatEmbedLimit | null {
   if (Object.hasOwn(CLI_REVIEW_ARGV_TEMPLATES, seat.tool)) {
     return { diffBytes: null, promptBytes: MAX_CLI_PROMPT_BYTES };
   }
@@ -507,7 +513,9 @@ function embedLimitOfSeat(seat: ParsedSeat): ReviewSeatEmbedLimit | null {
     return { diffBytes: MAX_API_REVIEW_DIFF_BYTES, promptBytes: null };
   }
   if (seat.tool === 'opencode') {
-    return seat.reviewApiModel !== undefined && seat.variant === undefined
+    // The router's own test decides: an opted-in seat with a variant, an incomplete api configuration or a
+    // wire model of another family really runs opencode, so it is capped like opencode.
+    return apiFirstSeatOf(apiRoute, seat) !== null
       ? { diffBytes: MAX_API_REVIEW_DIFF_BYTES, promptBytes: null }
       : { diffBytes: MAX_OCM_EMBEDDED_DIFF_BYTES, promptBytes: MAX_OCM_PROMPT_BYTES };
   }
@@ -518,11 +526,12 @@ function embedLimitOfSeat(seat: ParsedSeat): ReviewSeatEmbedLimit | null {
 function chainEmbedLimits(
   ids: readonly string[],
   seats: readonly ParsedSeat[],
+  apiRoute: ReviewApiRouteOptions,
 ): readonly ReviewSeatEmbedLimit[] | null {
   const limits: ReviewSeatEmbedLimit[] = [];
   for (const id of ids) {
     const seat = seats.find((candidate) => candidate.id === id);
-    const limit = seat === undefined ? null : embedLimitOfSeat(seat);
+    const limit = seat === undefined ? null : embedLimitOfSeat(seat, apiRoute);
     if (limit === null) {
       return null;
     }
@@ -540,13 +549,14 @@ function chainEmbedLimits(
  * What each required reviewer role's chain can embed, from the installation's
  * seats and chains. A role with an empty chain, a malformed chain, a step that
  * names no configured seat or a seat that cannot be classified is left out (it
- * is not checked, never guessed).
+ * is not checked, never guessed). `apiRoute` is the router's own api configuration: without a complete one an
+ * opted-in opencode seat is capped as opencode, exactly as the router would run it.
  *
  * Cost: linear in the capped inputs (`MAX_REVIEW_SEATS` seats plus
  * `MAX_REVIEW_CHAIN_STEPS` steps per chain). Never throws: any malformed
  * `unknown` input yields no roles; no getter and no Proxy trap is invoked.
  */
-export function reviewEmbedLimitsOf(seats: unknown, chains: unknown): ReviewEmbedLimits {
+export function reviewEmbedLimitsOf(seats: unknown, chains: unknown, apiRoute: ReviewApiRouteOptions = {}): ReviewEmbedLimits {
   const parsedSeats = parseSeats(seats);
   if (parsedSeats === null || !isPlainObject(chains)) {
     return { roles: [] };
@@ -557,7 +567,7 @@ export function reviewEmbedLimitsOf(seats: unknown, chains: unknown): ReviewEmbe
     if (ids === null || ids.length === 0) {
       continue;
     }
-    const limits = chainEmbedLimits(ids, parsedSeats);
+    const limits = chainEmbedLimits(ids, parsedSeats, apiRoute);
     if (limits !== null) {
       roles.push({ role, seats: limits });
     }
@@ -814,7 +824,7 @@ function isApiFallbackCode(code: unknown): code is ReviewFallbackCode {
  * complete api configuration, and a wire model of the seat's own family, since
  * the reviewer model and the same-family check are on `seat.model`.
  */
-function apiFirstSeatOf(options: ReviewTransportRouterOptions, seat: ReviewTransportSeat): ReviewTransportSeat | null {
+function apiFirstSeatOf(options: ReviewApiRouteOptions, seat: ReviewTransportSeat): ReviewTransportSeat | null {
   const apiModel = seat.reviewApiModel;
   if (apiModel === undefined || seat.variant !== undefined) {
     return null;
