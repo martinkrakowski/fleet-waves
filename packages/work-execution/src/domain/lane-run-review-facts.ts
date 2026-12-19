@@ -714,6 +714,16 @@ export function laneRunFreshReviewFact(
 }
 
 /**
+ * Whether a review key already has a final result (any non-ambiguous outcome). Such a key is spent: a
+ * decision that names it again (the decider counts only the latest seat intents, so a seat-busy base key
+ * followed by an unparseable `/retry1` names `/retry1` again) must open the next free retry key instead of
+ * being refused as a duplicate. Pure; never throws.
+ */
+export function laneRunReviewKeyFinalized(entries: readonly LaneRunJournalEntryRecord[], key: string): boolean {
+  return finalReasonCodeOf(entries, key) !== undefined;
+}
+
+/**
  * CB30: whether a review key's intent already ended `review-failed`. Such a key
  * is spent: a fresh review of the same head at the same round and seat (the
  * escalation round repeats the failed review's round) must take the next free
