@@ -12,6 +12,8 @@ import {
   ORCHESTRATOR_SNAPSHOT_RUNS_MAX,
   ORCHESTRATOR_SNAPSHOT_UNITS_MAX,
   ORCHESTRATOR_NOT_STOPPABLE_STATES,
+  ORCHESTRATOR_TEXT_OVER_LIMIT_SIGN,
+  isOrchestratorSnapshotTextOverLimit,
   ORCHESTRATOR_SNAPSHOT_TEXT_MAX_BYTES,
   ORCHESTRATOR_STOPPABLE_STATES,
   buildOrchestratorSnapshot,
@@ -946,5 +948,69 @@ describe('orchestrator snapshot', () => {
     changed[9] = finding({ id: 'finding-9', summary: 'changed' });
     expect(snapshotHash(built(input({ findings: changed })), sha256)).not.toBe(base);
     expect(renderOrchestratorSnapshot(built(input({ findings: findings(10) })))).not.toContain('finding id=finding-9');
+  });
+
+  describe('text bound stages', () => {
+    const big = (length: number): string => 'z'.repeat(length);
+    const handRun = (index: number, state: string, size: number): Record<string, unknown> =>
+      run({ runId: runIdOf(index), state, workOrderId: big(size) });
+    const handPr = (index: number, size: number): Record<string, unknown> =>
+      pullRequest({ number: index + 1, labels: [big(size)] });
+    const handUnit = (index: number, size: number): Record<string, unknown> =>
+      unit({ lane: `lane-${index}`, title: big(size) });
+    const handSnapshot = (parts: Partial<Record<'runs' | 'openPrs' | 'units' | 'findings', unknown[]>>): OrchestratorSnapshot =>
+      ({ ...built(input()), runs: [], openPrs: [], units: [], findings: [], ...parts }) as unknown as OrchestratorSnapshot;
+    const bytes = (text: string): number => Buffer.byteLength(text, 'utf8');
+
+    it('cuts all units first and then pull requests, in that order', () => {
+      const text = renderOrchestratorSnapshot(handSnapshot({
+        runs: [handRun(1, 'running', 10)],
+        units: Array.from({ length: 150 }, (_, index) => handUnit(index, 900)),
+        openPrs: Array.from({ length: 150 }, (_, index) => handPr(index, 900)),
+      }));
+      expect(bytes(text)).toBeLessThanOrEqual(ORCHESTRATOR_SNAPSHOT_TEXT_MAX_BYTES);
+      expect(text).toContain('text limit: 150 units lines omitted');
+      expect(text).not.toContain('unit lane=');
+      const prsCut = /text limit: (\d+) prs lines omitted/.exec(text);
+      expect(prsCut).not.toBeNull();
+      expect(Number(prsCut?.[1])).toBeGreaterThan(0);
+      expect(Number(prsCut?.[1])).toBeLessThan(150);
+      expect(text).toContain('pr number=1 ');
+      expect(isOrchestratorSnapshotTextOverLimit(text)).toBe(false);
+    });
+
+    it('cuts runs that are not live only after every unit and pull request is gone', () => {
+      const text = renderOrchestratorSnapshot(handSnapshot({
+        runs: [handRun(1, 'running', 10), ...Array.from({ length: 300 }, (_, index) => handRun(index + 2, 'parked', 900))],
+        units: Array.from({ length: 10 }, (_, index) => handUnit(index, 20)),
+        openPrs: Array.from({ length: 10 }, (_, index) => handPr(index, 20)),
+      }));
+      expect(bytes(text)).toBeLessThanOrEqual(ORCHESTRATOR_SNAPSHOT_TEXT_MAX_BYTES);
+      expect(text).toContain('text limit: 10 units lines omitted');
+      expect(text).toContain('text limit: 10 prs lines omitted');
+      expect(text).toMatch(/text limit: \d+ runs lines omitted/);
+      expect(text).toContain(`run id=${runIdOf(1)} `);
+      expect(isOrchestratorSnapshotTextOverLimit(text)).toBe(false);
+    });
+
+    it('keeps live runs and findings whole and says the text is over the limit when they alone exceed it', () => {
+      const live = Array.from({ length: 150 }, (_, index) => handRun(index + 1, 'running', 1000));
+      const findings = [finding({ id: 'finding-1', summary: 'kept' }), finding({ id: 'finding-2', acked: true })];
+      const text = renderOrchestratorSnapshot(handSnapshot({
+        runs: live,
+        units: [handUnit(1, 20)],
+        openPrs: [handPr(1, 20)],
+        findings: findings as never,
+      }));
+      expect(bytes(text)).toBeGreaterThan(ORCHESTRATOR_SNAPSHOT_TEXT_MAX_BYTES);
+      expect(text.split('\n').filter((line) => line.startsWith('run id=')).length).toBe(150);
+      expect(text).toContain('finding id=finding-1');
+      expect(text).toContain('finding id=finding-2');
+      expect(text).not.toContain('unit lane=');
+      expect(text).not.toContain('pr number=');
+      expect(text).toContain(ORCHESTRATOR_TEXT_OVER_LIMIT_SIGN);
+      expect(isOrchestratorSnapshotTextOverLimit(text)).toBe(true);
+      expect(isOrchestratorSnapshotTextOverLimit(renderOrchestratorSnapshot(built()))).toBe(false);
+    });
   });
 });

@@ -1964,6 +1964,17 @@ function lineBytes(line: string): number {
   return utf8ByteLength(line) + 1;
 }
 
+/**
+ * The line the text carries when live runs, findings and operations alone are
+ * over the byte bound. A reader decides on this typed fact, never on the size.
+ */
+export const ORCHESTRATOR_TEXT_OVER_LIMIT_SIGN = 'text limit: exceeded, live runs and findings kept whole';
+
+/** True when a rendered snapshot text carries the over-the-limit sign. */
+export function isOrchestratorSnapshotTextOverLimit(text: string): boolean {
+  return typeof text === 'string' && text.split('\n').includes(ORCHESTRATOR_TEXT_OVER_LIMIT_SIGN);
+}
+
 /** The reserved size of one cut sign. */
 const CUT_SIGN_RESERVE_BYTES = 96;
 
@@ -1975,12 +1986,13 @@ function cutSign(section: RenderedSection): string {
 /**
  * Cuts whole lines from the end of the lowest-priority sections until the text
  * fits: units first, then pull requests, then runs that are not live. Live
- * runs, findings and the operations section are never cut.
+ * runs, findings and the operations section are never cut. Returns true when
+ * the text is still over the bound after every cuttable line is gone.
  */
-function applyTextBound(fixedBytes: number, sections: readonly RenderedSection[]): void {
+function applyTextBound(fixedBytes: number, sections: readonly RenderedSection[]): boolean {
   let total = fixedBytes + sections.reduce((sum, section) => sum + section.lines.reduce((inner, line) => inner + lineBytes(line), 0), 0);
   if (total <= ORCHESTRATOR_SNAPSHOT_TEXT_MAX_BYTES) {
-    return;
+    return false;
   }
   for (const name of ['units', 'prs', 'runs'] as const) {
     const section = sections.find((candidate) => candidate.name === name);
@@ -2001,9 +2013,11 @@ function applyTextBound(fixedBytes: number, sections: readonly RenderedSection[]
       total -= CUT_SIGN_RESERVE_BYTES;
     }
     if (total <= ORCHESTRATOR_SNAPSHOT_TEXT_MAX_BYTES) {
-      return;
+      return false;
     }
   }
+  // Live runs, findings and operations alone are over the bound: they stay whole and the text says so.
+  return true;
 }
 
 /** The text of the snapshot. The hash form keeps every finding and replaces running ages with bands. */
@@ -2050,9 +2064,8 @@ function renderLines(snapshot: OrchestratorSnapshot, forHash: boolean): string {
     findings: `findings: ${sectionStatus('findings', snapshot.truncated, unavailable)}`,
   };
   const fixed = [...headers.start, headers.runs, headers.runsOmitted, headers.crashed, headers.prs, headers.prsOmitted, headers.units, headers.unitsOmitted, headers.findings, ...findingLines, ...tail];
-  if (!forHash) {
-    applyTextBound(fixed.reduce((sum, line) => sum + lineBytes(line), 0), [runs, prs, units]);
-  }
+  const overLimit = !forHash
+    && applyTextBound(fixed.reduce((sum, line) => sum + lineBytes(line), 0), [runs, prs, units]);
   const withSign = (section: RenderedSection): string[] => section.cut > 0 ? [...section.lines, cutSign(section)] : section.lines;
   const lines = [
     ...headers.start,
@@ -2069,6 +2082,7 @@ function renderLines(snapshot: OrchestratorSnapshot, forHash: boolean): string {
     headers.findings,
     ...findingLines,
     ...tail,
+    ...(overLimit ? [ORCHESTRATOR_TEXT_OVER_LIMIT_SIGN] : []),
   ];
   return `${lines.join('\n')}\n`;
 }
