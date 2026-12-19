@@ -32,7 +32,7 @@ function canonicalJson(value: JsonValue, depth: number = 0): string {
   }
   const record = value as JsonObject;
   const members = Object.keys(record)
-    .sort()
+    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
     .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key] as JsonValue, depth + 1)}`);
   return `{${members.join(',')}}`;
 }

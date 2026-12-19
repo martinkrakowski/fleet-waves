@@ -81,7 +81,7 @@ function readRepositories(installation: unknown): string[] {
     if (!isPlainObject(merge)) return [];
     const repos = ownData(merge, 'repos');
     if (!isPlainObject(repos)) return [];
-    return Object.keys(repos).sort();
+    return Object.keys(repos).sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
   } catch {
     return [];
   }

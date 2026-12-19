@@ -456,7 +456,7 @@ function buildSealedIndex(
   entries: readonly ActionJournalEntryRecord[],
   lineByteLengths: readonly number[],
 ): { index: SealedSegmentIndex; byteLength: number } {
-  const ids = [...new Set(entries.map((entry) => entry.id))].sort();
+  const ids = [...new Set(entries.map((entry) => entry.id))].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
   const byAttempt: Record<string, { segment: string; offset: number; length: number }[]> = {};
   let offset = 0;
   entries.forEach((entry, position) => {

@@ -243,7 +243,7 @@ export async function verifySealedSegmentIndex(
     throw refuse('the sealed segment line lengths do not add up to the manifest byte length');
   }
 
-  const sortedIds = [...ids].sort();
+  const sortedIds = [...ids].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
   if (index.ids.length !== sortedIds.length || sortedIds.some((id, position) => index.ids[position] !== id)) {
     throw refuse('the sealed index ids differ from the segment entries');
   }
